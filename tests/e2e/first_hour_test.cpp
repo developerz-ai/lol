@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstddef>
+#include <filesystem>
 #include <format>
 #include <memory>
 #include <string>
@@ -225,4 +226,44 @@ TEST_CASE("e2e: without git lol works, and says once what it cannot do", "[e2e]"
     CHECK(ran.out.contains("ANSWERED"));
     CHECK(ran.err.contains("lol: git is not installed"));
     CHECK_FALSE(ran.err.contains("maintenance"));
+}
+
+TEST_CASE("e2e: the first lol on a machine sets itself up, and starts", "[e2e]") {
+    FirstHour first{answers().responder()};
+    first.world.set("ANTHROPIC_API_KEY=");
+    const auto config = first.world.home() / ".lol" / "config.toml";
+    auto lol = first.world.start(first.repo.root(), {}, /*pty=*/true);
+    REQUIRE(lol.has_value());
+    const auto answer = [&lol](std::string_view prompt, std::string_view text) {
+        const bool asked = lol->wait_for_output(prompt, 30s);
+        INFO(lol->out());
+        REQUIRE(asked);
+        REQUIRE(lol->write(text));
+    };
+    SECTION("called off: nothing saved, and it says how to go on") {
+        answer("  > ", "\x04"); // Ctrl-D
+        const auto exit = lol->wait(30s);
+        INFO(lol->out());
+        REQUIRE(exit.has_value());
+        CHECK(exit.value_or(Exit{}).code == 1);
+        CHECK(lol->out().contains("init cancelled; nothing saved"));
+        CHECK_FALSE(std::filesystem::exists(config));
+    }
+    SECTION("answered: the prompt is there, and the next lol asks nothing") {
+        answer("  > ", "7\r");
+        answer("  url ", first.provider->base_url() + "\r");
+        answer("  name [", "\r");
+        answer("  key (", "e2e-key\r");
+        answer("add another", "\r");
+        answer("default model", "\r");
+        const bool ready =
+            lol->wait_for_output("starting lol", 30s) && lol->wait_for_output("❯", 60s, 2);
+        INFO(lol->out());
+        REQUIRE(ready);
+        CHECK(quit(*lol).value_or(Exit{.code = -1}).code == 0);
+        CHECK(std::filesystem::exists(config));
+        const auto again = first.run({"-p", "hello"});
+        INFO(show(again));
+        CHECK(again.exit.code == 0);
+    }
 }

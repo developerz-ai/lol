@@ -54,6 +54,7 @@ struct StaffPicks {
     std::string compact;
     std::vector<Pick> judges;  // good enough to judge, cheapest first; main may be one
     std::vector<Pick> choices; // for `task {model}`: the short list, a ladder, cheapest first
+    double plan_price = 0;     // price_at_mix() of `plan`, when it is not main; 0: not known
 
     bool operator==(const StaffPicks&) const = default;
 

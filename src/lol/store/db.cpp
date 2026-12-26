@@ -116,9 +116,8 @@ constexpr std::string_view kPragmas = "PRAGMA journal_mode = WAL;"
                                       "PRAGMA journal_size_limit = 67108864;"
                                       "PRAGMA mmap_size = 67108864;"
                                       "PRAGMA cache_size = -8000;"
-                                      // PRAGMA optimize (every close) samples 400 rows a
-                                      // table instead of reading all: a close of a big lol.db
-                                      // never holds an exit.
+                                      // PRAGMA optimize (the daily maintenance) samples 400
+                                      // rows a table instead of reading all.
                                       "PRAGMA analysis_limit = 400;";
 
 Result<void> migrate(SQLite::Database& db, const fs::path& path) {
@@ -235,14 +234,7 @@ Db::Db(Db&& other) noexcept = default;
 
 Db& Db::operator=(Db&& other) noexcept = default;
 
-Db::~Db() {
-    if (impl_) {
-        impl_->statements.clear();
-        // Best effort by design: a failed optimize only costs query-plan quality, and a
-        // destructor has nowhere to report it. tryExec returns the code instead of throwing.
-        static_cast<void>(impl_->db.tryExec("PRAGMA optimize"));
-    }
-}
+Db::~Db() = default;
 
 Result<Db> Db::open(const fs::path& path, std::chrono::milliseconds busy_wait) {
     const auto dir = path.parent_path();

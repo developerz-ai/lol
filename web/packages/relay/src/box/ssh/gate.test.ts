@@ -26,6 +26,18 @@ test('after three failures nobody gets to the server for ten minutes', async () 
   expect(dialed).toBe(4);
 });
 
+test('a server nobody waits for, and that nobody failed at of late, is forgotten', async () => {
+  let now = 0;
+  const gate = makeGate(() => now);
+  for (let n = 0; n < 50; n += 1) await gate.pass(`203.0.113.${n} 22`, async () => 'in');
+  expect(gate.size).toBe(0);
+  for (let n = 0; n < 50; n += 1) await gate.pass(`203.0.113.${n} 22`, async (fail) => fail(1));
+  expect(gate.size).toBe(50);
+  now = 10 * 60_000;
+  await gate.pass('203.0.113.99 22', async () => 'in');
+  expect(gate.size).toBe(0);
+});
+
 test('one attempt at a time per server, also after one that threw', async () => {
   const gate = makeGate(() => 0);
   const order: string[] = [];

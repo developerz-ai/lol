@@ -1,0 +1,8 @@
+data: {"id":"gen-1","object":"chat.completion.chunk","created":1765713600,"model":"anthropic/claude-test","provider":"Anthropic","choices":[{"index":0,"delta":{"role":"assistant","content":"The page"},"finish_reason":null}]}
+
+data: {"id":"gen-1","object":"chat.completion.chunk","created":1765713600,"model":"anthropic/claude-test","provider":"Anthropic","choices":[{"index":0,"delta":{"content":"","refusal":"This request was declined."},"finish_reason":"content_filter","native_finish_reason":"refusal"}]}
+
+data: {"id":"gen-1","object":"chat.completion.chunk","created":1765713600,"model":"anthropic/claude-test","provider":"Anthropic","choices":[{"index":0,"delta":{"role":"assistant","content":""},"finish_reason":"content_filter","native_finish_reason":"refusal"}],"usage":{"prompt_tokens":2040,"completion_tokens":18,"total_tokens":2058,"cost":0.0012,"prompt_tokens_details":{"cached_tokens":2000,"cache_write_tokens":0}}}
+
+data: [DONE]
+

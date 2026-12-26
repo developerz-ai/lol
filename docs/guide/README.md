@@ -1,25 +1,25 @@
 # Using lol
 
-Talk to lol as to any coding agent, or give it a goal, big or small, and walk away. These pages say how, and what you find when you come back.
+Talk to lol as to any coding agent, or give it a goal, big or small, and walk away. These pages say how, and what you find when you come back. New here? [Four steps](start.md) lead to a first merged pull request.
 
 ## Short answers
 | You ask | Answer |
 |---|---|
-| Which provider and model? | Any provider you have a key for. lol starts on a strong coding model of it; `/model` changes that. [More](models-and-cost.md#which-model) |
-| I pay for several plans. Can it use them all? | Yes, behind one address: a router you host moves to the next plan when one hits its limit. [More](providers.md#pool-your-subscriptions-and-keys) |
-| What does it cost? | What your provider charges, and no limit unless you set one: `lol --max-cost 5`. Small fixes in one real test cost $0.08 to $0.73. [More](models-and-cost.md#what-a-task-costs) |
-| When does it stop? | After a plain line: when it has answered or done it. After `/goal <what>`: when that is done and checked. [More](big-tasks.md#a-line-or-a-goal) |
-| What happens when I walk away? | A goal works until a judge finds the task done, through outages and limits. It never asks once it has changed something. [More](long-runs.md) |
-| How do I steer it? | Type a line. While it works, it counts as part of the task. [More](big-tasks.md#step-in-or-stop-it) |
-| How do I stop it? | Esc. A goal is paused then, and your next line goes on with it. Ctrl-C twice leaves. [More](big-tasks.md#step-in-or-stop-it) |
-| How do I go on later? | `lol -c` in the same project, also after a crash or a reboot. [More](sessions.md) |
-| I work on several servers. Can I see them all? | Yes, on one page, from the phone too, with a relay you run. [More](web.md) |
+| Which provider and model? | Any provider you have a key for. lol starts on a strong coding model of it; `/model` [changes that](models-and-cost.md#which-model). |
+| I pay for several plans. Can it use them all? | Yes, behind one address: [a router you host](providers.md#pool-your-subscriptions-and-keys) moves to the next plan when one hits its limit. |
+| What does it cost? | What your provider charges, and no limit unless you set one: `lol --max-cost 5`. Small tasks in one real test cost [$0.08 to $0.73](models-and-cost.md#what-a-task-costs). |
+| When does it stop? | After a plain line: when it has answered or done it. [After `/goal <what>`](big-tasks.md#a-line-or-a-goal): when that is done and checked. |
+| What happens when I walk away? | A goal works until a judge finds the task done, [through outages and limits](long-runs.md). It never asks once it has changed something. |
+| How do I steer it? | [Type a line](big-tasks.md#step-in-or-stop-it). While it works, it counts as part of the task. |
+| How do I stop it? | Esc. A goal [is paused then](big-tasks.md#step-in-or-stop-it), and your next line goes on with it. Ctrl-C twice leaves. |
+| How do I go on later? | `lol -c` in the same project, [also after a crash or a reboot](sessions.md). |
+| I work on several servers. Can I see them all? | Yes, [on one page](web.md), from the phone too, with a relay you run. |
 | Can it break something? | It has your rights and never asks for permission, and there is [no undo](trouble.md#there-is-no-undo). Commit first. |
 
 ## Pages
 | Page | Read it to |
 |---|---|
-| [Start](start.md) | install lol, give it a key, run a first task |
+| [Start](start.md) | go from the install to a first merged pull request |
 | [Big tasks](big-tasks.md) | set a goal, follow it, read the report |
 | [When you walk away](long-runs.md) | know what a run does about outages, limits, sleep and restarts |
 | [Models and cost](models-and-cost.md) | pick models, see what was spent, set a limit |

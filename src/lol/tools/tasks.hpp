@@ -42,7 +42,8 @@ struct JobSpec {
     std::chrono::milliseconds silence{120'000}; // zero: never killed for silence (a quiet server)
     // What the silence and the run's length are measured with (a test's own moves when told).
     std::function<std::chrono::steady_clock::time_point()> clock = std::chrono::steady_clock::now;
-    // `until`: the first cleaned output line it accepts wakes whoever waits (bash `until`).
+    // `until`: the first cleaned output line it accepts wakes whoever waits (bash `until`). A line
+    // without its break counts as far as it goes, once nothing has come for half a second.
     std::function<bool(std::string_view line)> until{};
     std::chrono::milliseconds grace{2'000};
     std::chrono::milliseconds pipe_drain{2'000};
@@ -127,7 +128,9 @@ private:
     boost::asio::awaitable<void> do_kill(std::string reason);
     void stop_now(const std::string& reason) noexcept; // the ladder itself; strand or idle only
     void settle();
-    void wake_waiters(); // on the strand
+    void wake_waiters();               // on the strand
+    void offer(std::string_view line); // to `until`
+    void offer_once_quiet();
 
     Strand strand_;
     std::unique_ptr<Child> child_;
@@ -142,6 +145,7 @@ private:
     JobResult result_;
     boost::asio::steady_timer drain_signal_;          // cancelled when the reader hits EOF
     boost::asio::steady_timer watch_timer_;           // the silence watchdog; cancelled on settle
+    boost::asio::steady_timer line_timer_;            // offer_once_quiet(); cancelled on settle
     std::vector<boost::asio::steady_timer*> waiters_; // wait_for() timers, cancelled to wake it
     std::vector<std::function<void(const Job&)>> on_settled_;
     std::optional<std::string> matched_;

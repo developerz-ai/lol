@@ -371,3 +371,24 @@ TEST_CASE("auto staff: beside a main that costs nothing the short list says doll
     CHECK(brief.ends_with("- p/small: 160, $0.5"));
     CHECK(brief.contains("Capability, price per million tokens, main's is $0 (157; "));
 }
+
+TEST_CASE("auto staff: the planner's price stands beside its name, and no job is sent there",
+          "[agent][staff]") {
+    // Failure first: a bare name on the staff line, and "a slice you cannot specify that far goes
+    // to the planner's model": a cheap main sent each hard job there, at 40 times its own price.
+    const std::vector<ServedModel> served{
+        scored("main", 1), scored("small", 0.5), scored("mid", 3), scored("huge", 40)};
+    auto picks = pick_staff("p/main", served, some_scores());
+    REQUIRE(picks.plan == "p/huge");
+    auto staff = Staff::all("p/main");
+    staff.plan = Lineup::one(picks.plan);
+    staff.worker = Lineup::one(picks.worker);
+    const auto brief = staff_brief(staff, picks, false);
+    INFO(brief);
+    CHECK(brief.contains("plan p/huge (40x), worker"));
+    CHECK_FALSE(brief.contains("goes to the planner's model"));
+    // Not known (a session of an earlier lol), or another model by the user's words: no price.
+    CHECK(staff_brief(Staff::all("p/main"), picks, false).contains("plan p/main, worker"));
+    picks.plan_price = 0;
+    CHECK(staff_brief(staff, picks, false).contains("plan p/huge, worker"));
+}

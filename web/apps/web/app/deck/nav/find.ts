@@ -2,7 +2,8 @@
 
 export interface Target {
   readonly id: string;
-  readonly kind: 'session' | 'box' | 'folder' | 'action';
+  /** `start`: something new in one folder, or on one server. */
+  readonly kind: 'session' | 'box' | 'action' | 'start';
   readonly name: string;
   /** What else it is found by: the goal, the host. */
   readonly more: string;
@@ -11,7 +12,7 @@ export interface Target {
   readonly run: () => void;
 }
 
-/** Shown before anything is typed; folders only answer a search. */
+/** Shown before anything is typed; what can be started, on each server, only answers a search. */
 const MOST = 40;
 
 const plain = (text: string): string => text.normalize('NFKD').toLowerCase();
@@ -27,12 +28,12 @@ const wordScore = (word: string, name: string, more: string): number => {
 /** Every word has to fit somewhere. The order given breaks ties: what needs you comes first. */
 export const find = (targets: readonly Target[], typed: string): readonly Target[] => {
   const words = plain(typed).split(/\s+/).filter(Boolean);
-  if (words.length === 0) return targets.filter((one) => one.kind !== 'folder').slice(0, MOST);
+  if (words.length === 0) return targets.filter((one) => one.kind !== 'start').slice(0, MOST);
   return targets
     .map((target) => {
-      const scores = words.map((word) =>
-        wordScore(word, plain(target.name), plain(`${target.on} ${target.more}`)),
-      );
+      const name = plain(target.name);
+      const rest = plain(`${target.on} ${target.more}`);
+      const scores = words.map((word) => wordScore(word, name, rest));
       const fits = scores.every((score) => score > 0);
       return { target, score: fits ? scores.reduce((sum, score) => sum + score, 0) : 0 };
     })

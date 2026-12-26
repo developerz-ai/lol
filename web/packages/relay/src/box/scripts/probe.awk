@@ -1,10 +1,10 @@
 # Turns what probe.sh reads into JSON lines. One process for the whole life of the probe: it keeps
 # the counters of the last reading, and starting an awk per reading would cost more than the reading.
 # A line that starts with { is ready and goes through.
-function text(s) {
+function text(s,  i) {
   gsub(/\\/, "\\\\", s)
   gsub(/"/, "\\\"", s)
-  gsub(/[\001-\037\177]/, " ", s)
+  if (s ~ /[\001-\037]/) for (i = 1; i < 32; i++) gsub(sprintf("%c", i), sprintf("\\u%04x", i), s)
   return "\"" s "\""
 }
 # %d ends at 2^31 in an old mawk.
@@ -14,8 +14,10 @@ function whole(n) { return sprintf("%.0f", n) }
 
 /^@x\t/ {
   split($0, x, "\t")
+  # The folder is last: it may have a tab in its name.
+  path = substr($0, length(x[1] x[2] x[3] x[4]) + 5)
   others = others (others == "" ? "" : ",") "{\"created\":" (x[2] + 0) ",\"name\":" text(x[3]) \
-    ",\"path\":" text(x[4]) ",\"cmd\":" text(x[5]) "}"
+    ",\"path\":" text(path) ",\"cmd\":" text(x[4]) "}"
   next
 }
 /^@others$/ {

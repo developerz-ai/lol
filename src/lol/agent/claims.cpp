@@ -170,6 +170,13 @@ std::string_view status_line(std::string_view report) {
     return {};
 }
 
+std::string_view outcome(std::string_view report) {
+    auto line = status_line(report);
+    line.remove_prefix(std::min(line.size(), std::string_view{"Status:"}.size()));
+    line = trim_chars(line, " \t*`");
+    return line.substr(0, line.find_first_not_of("abcdefghijklmnopqrstuvwxyz"));
+}
+
 std::vector<std::string> unbacked_claims(std::string_view report,
                                          std::string_view agent,
                                          std::span<const CommandRecord> records) {
@@ -204,7 +211,7 @@ std::optional<ReportMail> report_mail(std::string_view text) {
                    .gist = {}};
     while (out.gist.empty() && !text.empty()) {
         const auto said = trim_chars(next_piece(text, '\n'), " \t\r");
-        if (said != "Status: done" && !said.starts_with("```")) {
+        if (!(outcome(said) == "done" && said.ends_with("done")) && !said.starts_with("```")) {
             out.gist = said;
         }
     }

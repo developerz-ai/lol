@@ -67,6 +67,55 @@ describe('the first moment', () => {
     expect([...host.kept]).toEqual([]);
   });
 
+  test('a first visit has the token with the list, and keeps none of it', async () => {
+    const world = aHub();
+    let asked = 0;
+    const access = { token: 'with the list', expiresAt: Number.MAX_SAFE_INTEGER, notify: 'n' };
+    const { host, welcome } = open({
+      ...world,
+      hub: {
+        ...world.hub,
+        start: async () => ({ me: ADA, relays: [{ ...HOME, access }] }),
+        access: async (relay) => {
+          asked += 1;
+          return world.hub.access(relay);
+        },
+      },
+    });
+    await settle();
+    await welcome({ boxes: [aBox('b1')] });
+    expect(host.socket.last('hello')).toMatchObject({ token: 'with the list' });
+    expect(asked).toBe(0);
+    host.show(false);
+    expect(host.read('lol.deck')).toContain('b1');
+    expect([...host.kept.values()].join()).not.toContain('with the list');
+  });
+
+  test('back at a hub that was away: asked when somebody looks, not at the end of a pause', async () => {
+    const world = aHub();
+    let asked = 0;
+    const { host } = open({
+      ...world,
+      hub: {
+        ...world.hub,
+        start: async () => {
+          asked += 1;
+          throw new RangeError('no network');
+        },
+      },
+    });
+    await settle();
+    expect(asked).toBe(1);
+    host.wake();
+    await settle();
+    expect(asked).toBe(2);
+    // One at a time, and the pause begins anew.
+    await host.pass(14_000);
+    expect(asked).toBe(2);
+    await host.pass(1000);
+    expect(asked).toBe(3);
+  });
+
   test('a hub that is away is asked again; what was kept is there meanwhile', async () => {
     const first = open();
     await settle();
@@ -164,6 +213,92 @@ describe('what the relays say', () => {
     await world.welcome({ boxes: [aBox('b1')], sessions: [aSession('s1', 'b1')] }, work);
     return { ...world, home, work };
   };
+
+  test('a relay that was started again does not know its sessions yet: they stay', async () => {
+    const { deck, host, welcome } = open();
+    await settle();
+    const all = [aSession('s1', 'b1'), aSession('s2', 'b1'), aSession('s3', 'b2')];
+    await welcome({ boxes: [aBox('b1'), aBox('b2')], sessions: all });
+    const lists: (readonly string[])[] = [];
+    stops.push(
+      createRoot((dispose) => {
+        createEffect(
+          () => deck.sessionIds(),
+          (ids) => void lists.push(ids),
+        );
+        return dispose;
+      }),
+    );
+    host.socket.drop();
+    await host.pass(1000);
+    // `b2` is known: what is not said of it is over.
+    await welcome({ boxes: [aBox('b1', { state: 'connecting' }), aBox('b2')] });
+    expect(deck.sessionIds()).toEqual(['home/s1', 'home/s2']);
+    // Numbers of a server that is not read yet say nothing of what runs on it.
+    host.socket.push({ t: 'vitals', box: 'b1', vitals: vitals(1000, 5) });
+    flush();
+    expect(deck.sessionIds()).toEqual(['home/s1', 'home/s2']);
+    // One that is said again while its server comes up.
+    host.socket.push({ t: 'session', session: aSession('s2', 'b1', { percent: 50 }) });
+    host.socket.push({ t: 'box', box: aBox('b1') });
+    flush();
+    expect(deck.sessionIds()).toEqual(['home/s1', 'home/s2']);
+    // Its first numbers after that: the other one ended meanwhile.
+    host.socket.push({ t: 'vitals', box: 'b1', vitals: vitals(2000, 5) });
+    flush();
+    expect(deck.sessionIds()).toEqual(['home/s2']);
+    expect(lists.at(-1)).toEqual(['home/s2']);
+    expect(lists).not.toContainEqual([]);
+  });
+
+  test('what is open is asked for again once such a relay has spoken of it, and not before', async () => {
+    const { deck, host, welcome } = open();
+    await settle();
+    await welcome({ boxes: [aBox('b1')], sessions: [aSession('s1', 'b1')] });
+    const ends: unknown[] = [];
+    const silent = { open: () => undefined, data: () => undefined };
+    deck.terminal('home/s1', { cols: 80, rows: 24 }, { ...silent, end: (why) => ends.push(why) });
+    const watch = { start: () => undefined, events: () => undefined };
+    deck.follow('home/s1', { ...watch, failed: (why) => ends.push(why) });
+    await settle();
+    host.socket.drop();
+    await host.pass(1000);
+    await welcome({ boxes: [aBox('b1', { state: 'connecting' })] });
+    await settle();
+    const { socket } = host;
+    expect([socket.last('term.open'), socket.last('session.open')]).toEqual([undefined, undefined]);
+    socket.push({ t: 'session', session: aSession('s1', 'b1') });
+    await settle();
+    expect(socket.last('term.open')).toMatchObject({ session: 's1', cols: 80 });
+    expect(socket.last('session.open')).toMatchObject({ session: 's1' });
+    // Told again it is not asked for again.
+    socket.push({ t: 'session', session: aSession('s1', 'b1', { percent: 50 }) });
+    await settle();
+    expect(socket.asked.filter(({ t }) => t === 'term.open')).toHaveLength(1);
+    expect(ends).toEqual([]);
+  });
+
+  test('a session opened while its server was away is asked for when that is back', async () => {
+    const { deck, host, welcome } = open();
+    await settle();
+    await welcome({
+      boxes: [aBox('b1', { state: 'offline' })],
+      sessions: [aSession('s1', 'b1'), aSession('s2', 'b1')],
+    });
+    const { socket } = host;
+    const watch = { start: () => undefined, events: () => undefined };
+    deck.follow('home/s1', watch);
+    await settle();
+    await socket.refuse('session.open', 'offline');
+    deck.follow('home/s2', watch);
+    await settle();
+    await socket.answer('session.open', { from: 0, todo: [] });
+    socket.push({ t: 'box', box: aBox('b1') });
+    socket.push({ t: 'box', box: aBox('b1', { name: 'other' }) });
+    await settle();
+    const asked = socket.asked.filter(({ t }) => t === 'session.open');
+    expect(asked.map(({ session }) => session)).toEqual(['s1', 's2', 's1']);
+  });
 
   test('is one list: relays in the hub order, boxes and sessions in theirs', async () => {
     const { deck } = await two();

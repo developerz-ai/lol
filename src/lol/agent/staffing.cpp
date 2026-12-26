@@ -174,6 +174,7 @@ StaffPicks by_price(StaffPicks picks,
         fit, {}, [](const Candidate& c) { return std::tie(c.pick.price, c.pick.ref); });
     if (const auto& dearest = fit.back(); dearest.pick.price > self.price) {
         picks.plan = dearest.pick.ref;
+        picks.plan_price = dearest.pick.price;
     }
     // The cheapest in the cheap tier: a cache-cheap model over the input ceiling can rank first
     // at the mix and must not hide one below it.
@@ -299,6 +300,7 @@ StaffPicks pick_staff(std::string_view main_ref,
         }
         if (plan != fit.end()) {
             picks.plan = plan->pick.ref;
+            picks.plan_price = plan->pick.price;
         }
     }
 
@@ -336,13 +338,24 @@ StaffPicks pick_staff(std::string_view main_ref,
 
 std::string staff_brief(const Staff& staff, const StaffPicks& picks, bool judge_named) {
     std::string out;
+    const double main_price = picks.main ? picks.main->price : 0; // 0: a coding plan
+    // `40x` main's price, `$2.5` per million tokens beside a main that costs nothing.
+    const auto against_main = [main_price](double price) {
+        const auto shown = main_price > 0 ? price / main_price : price;
+        const auto number =
+            shown < 10 ? std::format("{:.2g}", shown) : std::format("{:.0f}", shown);
+        return main_price > 0 ? number + "x" : "$" + number;
+    };
     if (picks.any()) {
         const auto& plan = staff.plan.empty() ? staff.main : staff.plan.first();
         const auto& worker = staff.worker.empty() ? staff.main : staff.worker.first();
-        out = std::format("main {}; lol picked by capability and price: plan {}, worker {}, "
+        out = std::format("main {}; lol picked by capability and price: plan {}{}, worker {}, "
                           "explore {}, judge and review {}",
                           staff.main,
                           plan,
+                          plan == picks.plan && picks.plan_price > 0
+                              ? std::format(" ({})", against_main(picks.plan_price))
+                              : std::string{},
                           worker,
                           staff.explore.first(),
                           judge_named ? staff.judge.first() : "of another family than the worker");
@@ -352,8 +365,7 @@ std::string staff_brief(const Staff& staff, const StaffPicks& picks, bool judge_
         }
         if (worker != staff.main) {
             out += "\n  - Workers are cheap: give each one slice with exact files, steps, checks "
-                   "and traps. A slice you cannot specify that far goes to the planner's model, or "
-                   "to you.";
+                   "and traps. A slice you cannot specify that far goes a step up, or to you.";
         }
     } else {
         out = staff.line();
@@ -367,7 +379,6 @@ std::string staff_brief(const Staff& staff, const StaffPicks& picks, bool judge_
     }
     const auto known = [](const Pick& p) { return p.score.value > 0; };
     const bool scored = std::ranges::any_of(picks.choices, known);
-    const double main_price = picks.main ? picks.main->price : 0; // 0: a coding plan
     out += std::format(
         "\n  - Staff each job by what it needs, `task {{model}}`: mechanical → the cheapest that "
         "will do; an everyday slice → the worker; a hard one (design, concurrency, a bug that "
@@ -382,14 +393,11 @@ std::string staff_brief(const Staff& staff, const StaffPicks& picks, bool judge_
                              provider::ScoreIndex::kCredit)
                : std::string{});
     for (const auto& c : picks.choices) {
-        const auto price = main_price > 0 ? c.price / main_price : c.price;
-        const auto number =
-            price < 10 ? std::format("{:.2g}", price) : std::format("{:.0f}", price);
         out += std::format("\n    - {}: ", c.ref);
         if (known(c)) {
             out += std::format("{:.0f}, ", c.score.value);
         }
-        out += main_price > 0 ? number + "x" : "$" + number;
+        out += against_main(c.price);
     }
     return out;
 }

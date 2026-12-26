@@ -30,6 +30,7 @@ struct ToolResult {
     // The call let go for a line of the user's before its command ended: `bash` moved it to the
     // background, or (is_error) never started it.
     bool let_go = false;
+    std::vector<Image> more_images{}; // behind `image`, of a call that shows several
 };
 
 // The longest prefix of `text` of at most `max` bytes that ends on a character boundary: a cut

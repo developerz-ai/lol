@@ -1,6 +1,8 @@
 #include "lol/app/command_line.hpp"
 
 #include "lol/agent/history.hpp"
+#include "lol/guards/shell.hpp"
+#include "lol/tools/line_codes.hpp"
 
 #include <algorithm>
 #include <array>
@@ -203,6 +205,65 @@ std::vector<int> pipe_codes(std::string_view output) {
     return out;
 }
 
+std::string_view between(Then then) {
+    switch (then) {
+    case Then::if_ok:
+        return " && ";
+    case Then::if_failed:
+        return " || ";
+    case Then::pipe:
+        return " | ";
+    case Then::background:
+        return " & ";
+    default:
+        return "; ";
+    }
+}
+
+// The codes of a row are of a line that ended with `exit`: one of its last pipe's, as `pipefail`
+// hands on any of them. Only red or green: an error of the shell's own (`set -u`) ends the line
+// with another code than its command has.
+bool end_with(std::span<const int> codes, int exit) {
+    return std::ranges::any_of(codes, [exit](int code) { return (code == 0) == (exit == 0); });
+}
+
+// The codes of the bash tool's row about a whole line, `[exit codes: npm 1 | tail 0; git -]`, one
+// for each of `commands`, -1 for one that did not run. Empty: no such row, or one that a program
+// printed, of another line: with other names, or that does not end as this one did, with `exit`.
+std::vector<int> line_codes(std::span<const Command> commands, int exit, std::string_view output) {
+    constexpr std::string_view kSaid = "[exit codes: ";
+    const auto at = output.rfind(kSaid);
+    if (at == output.npos) {
+        return {};
+    }
+    output.remove_prefix(at + kSaid.size());
+    std::vector<int> out;
+    for (std::size_t i = 0; i < commands.size(); ++i) {
+        const auto name = output.find_first_of(" \n");
+        const auto command = guards::simple_commands(commands[i].text); // read as the tool does
+        if (name == output.npos || output[name] != ' ' || command.empty() ||
+            output.substr(0, name) != tools::name_of(command.front())) {
+            return {};
+        }
+        output.remove_prefix(name + 1);
+        const auto end = std::min(output.find_first_of(" ;]\n"), output.size());
+        const auto code = output.substr(0, end);
+        out.push_back(code == "-" ? -1 : number(code).value_or(-2));
+        output.remove_prefix(end);
+        const auto behind = i + 1 < commands.size() ? between(commands[i].then) : "]";
+        if (out.back() == -2 || !output.starts_with(behind)) {
+            return {};
+        }
+        output.remove_prefix(behind.size());
+    }
+    auto from = out.size() - 1;
+    while (from > 0 && commands[from - 1].then == Then::pipe) {
+        --from;
+    }
+    return out.back() < 0 || end_with(std::span(out).subspan(from), exit) ? out
+                                                                          : std::vector<int>{};
+}
+
 constexpr std::string_view kStatus = "$?";
 constexpr std::string_view kPiped = "${PIPESTATUS[0]}";
 
@@ -380,14 +441,7 @@ std::string as_written(std::span<const Command> commands, std::size_t first, std
             text += ')';
         }
         out += text;
-        if (i < last) {
-            const auto then = commands[i].then;
-            out += then == Then::if_ok        ? " && "
-                   : then == Then::if_failed  ? " || "
-                   : then == Then::pipe       ? " | "
-                   : then == Then::background ? " & "
-                                              : "; ";
-        }
+        out += i < last ? between(commands[i].then) : "";
     }
     return out;
 }
@@ -487,14 +541,16 @@ std::size_t LineExits::pipe_first(std::size_t i) const {
 LineExits::LineExits(std::span<const Command> commands, int exit, std::string_view output)
     : commands_(commands) {
     split();
-    if (lists_.empty()) {
+    codes_ = commands.empty() ? std::vector<int>{} : line_codes(commands, exit, output);
+    if (lists_.empty() || !codes_.empty()) {
         return;
     }
     if (auto& last = lists_.back();
         commands_.back().then == Then::end && !may_end_before_last(exit)) {
         tell(last, exit);
         const auto from = pipe_first(last.last - 1);
-        if (auto codes = pipe_codes(output); codes.size() == last.last - from && codes.size() > 1) {
+        if (auto codes = pipe_codes(output);
+            codes.size() == last.last - from && codes.size() > 1 && end_with(codes, exit)) {
             last.pipe = std::move(codes);
             last.before = 0; // the pipe ran
         }
@@ -689,6 +745,9 @@ std::pair<std::size_t, std::size_t> LineExits::list_of(std::size_t i) const {
 }
 
 std::optional<int> LineExits::of(std::size_t i) const {
+    if (!codes_.empty()) {
+        return codes_[i] < 0 ? std::nullopt : std::optional{codes_[i]};
+    }
     const auto list =
         std::ranges::find_if(lists_, [i](const List& l) { return i >= l.first && i < l.last; });
     if (list == lists_.end()) {

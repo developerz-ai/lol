@@ -111,10 +111,40 @@ const GIT = [
   ),
   'clean -fde "*.txt"',
 ];
-const BEFORE =
-  'cd src &&|cd out;|cd .. && cd repo &&|cd ../cur &&|cd link &&|cd nowhere;|(cd src);|cd sub/up &&|cd build &&|cd data && cd deep &&|cd src/.. &&|cd out/in &&|cd "$PWD" &&|cd ~/repo/src &&|cd ~/cur &&|cd $PWD/src &&|cd ./src/ &&|cd sub/up/src/.. &&|cd src; cd ..;|cd -P link/.. &&|cd -LP sub/link/.. &&|cd link/.. &&|cd -- src &&|cd -P src &&|cd -L -- src;|cd -P link &&|test -f gone && cd src;|test -d src && cd src &&|test -f gone && cd src && cd ..;|test -f gone && cd data && cd ../out;|pushd src >/dev/null;|pushd out >/dev/null; popd >/dev/null;|cd src &|cd; cd repo;|cd ~; cd repo/src;|true &&|false ||'.split(
+const BEFORE = [
+  ...'cd src &&|cd out;|cd .. && cd repo &&|cd ../cur &&|cd link &&|cd nowhere;|(cd src);|cd sub/up &&|cd build &&|cd data && cd deep &&|cd src/.. &&|cd out/in &&|cd "$PWD" &&|cd ~/repo/src &&|cd ~/cur &&|cd $PWD/src &&|cd ./src/ &&|cd sub/up/src/.. &&|cd src; cd ..;|cd -P link/.. &&|cd -LP sub/link/.. &&|cd link/.. &&|cd -- src &&|cd -P src &&|cd -L -- src;|cd -P link &&|test -f gone && cd src;|test -d src && cd src &&|test -f gone && cd src && cd ..;|test -f gone && cd data && cd ../out;|pushd src >/dev/null;|pushd out >/dev/null; popd >/dev/null;|cd src &|cd; cd repo;|cd ~; cd repo/src;|true &&'.split(
     '|',
-  );
+  ),
+  'false ||',
+  // A `cd` in a block may not run, and one in a subshell ends with it.
+  'if test -f gone; then cd src; fi;',
+  'if cd src; then :; fi;',
+  '{ cd src; ls; } | cat;',
+  'ls | while read -r x; do cd src; done;',
+  'for d in src out; do cd $d; cd ..; done;',
+  'test -f gone && { cd src; };',
+  'go() { cd src; }; go;',
+  'x=$(cd src && pwd);',
+  '(cd out && ls) &&',
+  'case $HOME in x) cd src;; esac;',
+  'S=$PWD; cd $S/src;',
+  // A `cd` that fails, which `&&` tells only what it joins.
+  'cd nowhere && (ls &);',
+  'cd nowhere && { ls; };',
+  'test -f gone && cd src && (ls; ls);',
+  '! cd nowhere &&',
+  'cd src/nowhere/..;',
+  // Back again, to what a glob finds, and into a repository that the line makes.
+  'cd src; cd - >/dev/null;',
+  'pushd src >/dev/null; pushd ../out >/dev/null; popd >/dev/null;',
+  'cd nowhere; cd ..; cd repo;',
+  'mkdir -p p/q && cd p/q; cd ../..;',
+  'cd s*c &&',
+  'for d in */; do cd "$d"; cd ..; done;',
+  'git init -q made && cd made &&',
+  'git clone -q . made && cd made &&',
+  'function go { cd src; }; go;',
+];
 const WRAPPERS = 'nice|timeout 9|timeout -k 1 9|env A=1|nice -n 3|A=1 B=2|command|!|nohup'.split(
   '|',
 );
@@ -168,6 +198,50 @@ export function commandOf(next: () => number): string {
       `echo ${a} | xargs rm -rf`,
       'ls | while read -r f; do rm -f "$f"; done',
       `if rm -rf ${a}; then :; fi`,
+      // One made of another, a default, a place that is asked for.
+      `S=$PWD; d=$S/${a}; rm -rf "$d"`,
+      `d=src; e=$d/new.ts; [ -f gone ] && e=${a}; rm -f $e`,
+      `d=${a}; test -f gone && d=out; rm -rf "\${d}"`,
+      `for i in 1 2; do rm -rf "$d"; d=${a}; done`,
+      `rm -rf "\${NOPE:-${a}}"`,
+      `rm -rf "\${ROOT:?}/${a}"`,
+      `rm -rf $(pwd)/${a}`,
+      `r=$(git rev-parse --show-toplevel); rm -rf "$r"/${a}`,
+      `t=$(mktemp -d -p /work); h=$t/home; [ -f gone ] || h=${a}; rm -rf "$h"`,
+      `d=${a}; t=/work/x-$(date +%s); touch $t; rm -rf $t`,
+      `gone() { rm -rf ./$1; }; gone ${a}`,
+      // A name that the line sets later, not for sure, or takes away again.
+      `${pick(['test -f gone && unset MINE;', 'MINE=out;', 'unset MINE;'])} rm -rf "$MINE"`,
+      `rm -rf "$MINE"; MINE=${a}`,
+      `${pick(['test -f gone &&', 'true &&', 'unset MINE;'])} MINE=out; rm -rf "\${MINE${pick([':-', '-', ':=', '=', ':?'])}${a}}"`,
+      `${pick(['MINE=out &', 'MINE=out && true &', 'MINE=out | cat;', '(MINE=out);'])} rm -rf "$MINE"`,
+      `for i in 1 2; do d=${a} && rm -rf "src/$d" & done; wait`,
+      `go() { ${pick(['MINE=out', 'rm -rf "$MINE"'])}; }; test -f gone && MINE=out; go; rm -f "\${MINE:-x}"`,
+      `${pick(['test -f gone &&', 'test -f gone ||', 'true &&'])} MINE=${a}; rm -rf "$MINE"`,
+      `if test -f gone; then d=${a}; fi; rm -rf "src/$d"`,
+      `test -d src && for d in x ${a}; do rm -rf "src/$d"; done`,
+      `for i in $(seq ${pick(['2', '3 1', '0', '-1 -1'])}); do rm -rf "src/$i"; done`,
+      `rm -rf "src/$(seq ${pick(['2', '3 1', '0', '-1 -1'])})"`,
+      `ls -d ${a} | git checkout-index -f --stdin`,
+      `ls -d ${a} | xargs git checkout-index -f`,
+      `git checkout-index -f ${pick(['-a', a])} --prefix=${pick(['./', 'src/../', '$ROOT/', '../repo/', '../', 'out/', 'src/', '/work/x/', ''])}`,
+      // A program that the line names elsewhere.
+      `RM='rm -rf'; $RM ${a}`,
+      `G=git; $G ${pick(['checkout --', 'clean -fd', 'restore'])} ${a}`,
+      `for c in status 'checkout -- ${a}'; do git $c; done`,
+      `C='rm -rf ${a}'; eval "$C"`,
+      `run() { echo "+ $*"; "$@"; }; run rm -rf ${a}`,
+      `run() { local n=$1; shift; "$@"; }; run n git clean -fd ${a}`,
+      `run() { eval "$*"; }; run rm -rf ${a}`,
+      `function go { rm -rf ${a}; }; go`,
+      `for d in */; do (cd "$d" && rm -rf ${a}); done`,
+      `for d in s* out; do cd $d; rm -f ${a}; cd ..; done`,
+      // A subshell of its own.
+      `(cd ${a} && rm -rf *)`,
+      `(cd ${a} && git checkout -- . && git clean -fdq); rm -f ${b}`,
+      `(cd out; rm -rf ./*); rm -f ${b}`,
+      `d=${a}; find $d -name ${quoted(pick(NAMES))} -delete`,
+      `find $(echo ${a}) -name ${quoted(pick(NAMES))} -delete`,
     ]);
   };
   const r = next();
@@ -268,6 +342,7 @@ export async function fuzz(
     PATH: '/usr/bin:/bin',
     HOME: home,
     ROOT: root,
+    MINE: 'notes.txt', // a name that the line did not set
     LC_ALL: 'C.UTF-8',
     GIT_CONFIG_GLOBAL: '/dev/null',
     GIT_AUTHOR_NAME: 't',

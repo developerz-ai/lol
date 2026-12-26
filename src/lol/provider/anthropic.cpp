@@ -249,14 +249,13 @@ StopReason map_stop(std::string_view reason) {
 
 Usage usage_of(const boost::json::object& u) {
     const auto* creation = json::object_at(u, "cache_creation");
-    return Usage{.in = json::int_at(u, "input_tokens").value_or(0),
-                 .out = json::int_at(u, "output_tokens").value_or(0),
-                 .cache_read = json::int_at(u, "cache_read_input_tokens").value_or(0),
-                 .cache_write = json::int_at(u, "cache_creation_input_tokens").value_or(0),
-                 .cache_write_hour =
-                     creation != nullptr
-                         ? json::int_at(*creation, "ephemeral_1h_input_tokens").value_or(0)
-                         : 0,
+    return Usage{.in = detail::count_at(u, "input_tokens"),
+                 .out = detail::count_at(u, "output_tokens"),
+                 .cache_read = detail::count_at(u, "cache_read_input_tokens"),
+                 .cache_write = detail::count_at(u, "cache_creation_input_tokens"),
+                 .cache_write_hour = creation != nullptr
+                                         ? detail::count_at(*creation, "ephemeral_1h_input_tokens")
+                                         : 0,
                  .cost_usd = detail::billed_usd(u)};
 }
 
@@ -295,16 +294,19 @@ public:
                 if (const auto reason = json::string_at(*d, "stop_reason"); !reason.empty()) {
                     stop_ = map_stop(reason); // reported at message_stop: the body may end first
                 }
+                if (const auto* why = json::object_at(*d, "stop_details")) { // of a refusal
+                    category_ = json::string_at(*why, "category");
+                    said_ = json::string_at(*why, "explanation");
+                }
             }
         } else if (type == "message_stop") {
             done_ = true;
             if (stop_) {
-                out.on_event(Stop{*stop_});
+                out.on_event(Stop{.reason = *stop_, .category = category_, .said = said_});
             }
         } else if (type == "error") {
             const auto* e = json::object_at(*o, "error");
-            const auto kind = e != nullptr ? json::string_at(*e, "type") : std::string_view{};
-            out.on_event(ProviderError{detail::status_for_error_type(kind), data});
+            out.on_event(ProviderError{e != nullptr ? detail::status_of_error(*e) : 400, data});
         }
         // ping: nothing to map.
     }
@@ -368,6 +370,8 @@ private:
 
     std::vector<OpenTool> tools_{};
     std::optional<StopReason> stop_{};
+    std::string category_{}; // Stop::category
+    std::string said_{};     // Stop::said
     bool done_ = false;
 };
 

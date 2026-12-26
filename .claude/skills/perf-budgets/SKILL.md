@@ -10,7 +10,7 @@ The budgets are the spec's (`docs/idea/12-architecture.md` § Memory and speed),
 | Question | Command | Notes |
 |---|---|---|
 | every budget, against the baseline | `heavy bench/run.sh` | grades `build/dist-linux/lol` (the static musl build of `ci/build-musl.sh`, what ships) when it exists, else builds the release preset and reports its glibc size without grading it; fails on a budget missed, a missing baseline or a regression over 20 % (checked for a metric over budget too) |
-| what a release grades | `bin/ci release-bench` | budgets only, on the musl binary: release.yml's `bench` job, before signing |
+| what a release grades | `bin/ci release-bench` | budgets only, on the musl binary: release.yml's `bench` job, before publishing |
 | quick look | `heavy bench/run.sh --fast` | fewer samples |
 | record a new baseline | `heavy bench/run.sh --record` | only in a PR that explains the delta |
 | the bench tooling itself | `bench/selftest` | in the gate's `bench` stage |

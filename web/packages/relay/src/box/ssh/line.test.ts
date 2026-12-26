@@ -1,4 +1,5 @@
-import { afterAll, expect, test } from 'bun:test';
+import { afterAll, expect, spyOn, test } from 'bun:test';
+import { frontOf } from '../testing/front';
 import { testLine } from '../testing/line';
 import { closeLeft, makeTestKey, startSshd } from '../testing/sshd';
 
@@ -153,6 +154,16 @@ test('a script gives its output, its errors and its exit code', async () => {
   expect(ran).toEqual({ code: 7, out: 'in', err: "it's" });
 });
 
+test('of what a script complains the end is kept', async () => {
+  await using sshd = await startSshd();
+  using box = testLine(sshd);
+  box.line.open();
+  await box.next();
+  const { err } = await box.line.run('head -c 200000 /dev/zero | tr "\\0" x >&2; echo why >&2');
+  expect(err.length).toBe(4000);
+  expect(err).toEndWith('why');
+});
+
 test('a script that does not end in time is let go', async () => {
   await using sshd = await startSshd();
   using box = testLine(sshd);
@@ -184,6 +195,74 @@ test('more channels than one connection allows go over a second one', async () =
   await all.promise;
   expect(heard.toSorted()).toEqual([0, 1, 2, 3, 4].map((i) => `${i} here\n`));
   for (const pipe of pipes) pipe.close();
+});
+
+test('while somebody is there a channel is open ahead, and it takes nobody else a place', async () => {
+  await using sshd = await startSshd({ maxSessions: 1 });
+  using box = testLine(sshd);
+  box.line.open();
+  await box.next();
+  box.line.watch(true);
+  while (sshd.commands.length < 1) await Bun.sleep(5);
+  // The one channel this server gives is that one: a script that needs another cannot run here.
+  for (const n of ['1', '2', '3']) expect((await box.line.run(`echo ${n}`)).out).toBe(`${n}\n`);
+  expect(sshd.connections()).toBe(1);
+  box.line.watch(false);
+  const channel = await box.line.terminal('echo mine', [], { cols: 80, rows: 24 });
+  channel.close();
+  expect(sshd.connections()).toBeLessThanOrEqual(2);
+});
+
+test("a connection made for one script is nobody else's", async () => {
+  await using sshd = await startSshd({ maxSessions: 2 });
+  using box = testLine(sshd);
+  box.line.open();
+  await box.next();
+  const alone = box.line.runAnew('until [ -e "$HOME/go" ]; do sleep 0.02; done');
+  while (sshd.connections() < 2 || sshd.commands.length < 1) await Bun.sleep(5);
+  let ended = false;
+  const pipes = await Promise.all(
+    [1, 2, 3].map(() =>
+      box.line.pipe('cat', [], {
+        data: () => undefined,
+        end: () => {
+          ended = true;
+        },
+      }),
+    ),
+  );
+  await sshd.write('go', '');
+  await alone;
+  while (sshd.connections() > 2) await Bun.sleep(5); // its own is gone
+  await box.line.run('true');
+  expect(ended).toBe(false);
+  for (const pipe of pipes) pipe.close();
+});
+
+test('a line that is closed ends the script that has a connection to itself as well', async () => {
+  await using sshd = await startSshd();
+  using box = testLine(sshd);
+  box.line.open();
+  await box.next();
+  const alone = box.line.runAnew('until [ -e "$HOME/go" ]; do sleep 0.02; done');
+  const ended = alone.catch((error: Error) => error.message);
+  while (sshd.connections() < 2 || sshd.commands.length < 1) await Bun.sleep(5);
+  box.line.close();
+  expect(await ended).toContain('not connected');
+  while (sshd.connections() > 0) await Bun.sleep(5);
+});
+
+test('who has little time does not wait for one more connection to be made', async () => {
+  await using sshd = await startSshd();
+  await using front = await frontOf(sshd);
+  using box = testLine(front.sshd);
+  box.line.open();
+  await box.next();
+  const sink = { data: () => undefined, end: () => undefined };
+  for (let n = 0; n < 8; n += 1) await box.line.pipe('cat', [], sink); // all its places
+  front.stand();
+  const run = box.line.run('true', { timeoutMs: 50 }).catch((error: Error) => error.message);
+  expect(await Promise.race([run, Bun.sleep(5000)])).toContain('too long');
 });
 
 test('a big stream goes in whole', async () => {
@@ -240,6 +319,43 @@ test('what a server does not take in is kept up to a megabyte, and then refused'
   expect(pipe.write('y'.repeat(part.length))).toBe(false);
   await sshd.write('go', '');
   pipe.close();
+});
+
+test('a server that never hangs up keeps no socket open here', async () => {
+  await using sshd = await startSshd();
+  await using front = await frontOf(sshd);
+  using box = testLine(front.sshd);
+  box.line.open();
+  await box.next();
+  box.line.close();
+  await front.released();
+});
+
+test('a server that stands still ends what is asked of it in time', async () => {
+  await using sshd = await startSshd();
+  await using front = await frontOf(sshd);
+  using box = testLine(front.sshd);
+  box.line.open();
+  await box.next();
+  front.stand();
+  await expect(box.line.run('true', { timeoutMs: 50 })).rejects.toThrow('too long');
+});
+
+test('one that was steady for a while and is let go has no old pauses to pay for', async () => {
+  await using sshd = await startSshd();
+  using box = testLine(sshd, { pauses: [9999, 9999, 9999, 9999, 0, 9999] });
+  const why = { code: 'too_loud', message: 'It sends too much.' };
+  using clock = spyOn(performance, 'now');
+  let now = 0;
+  clock.mockImplementation(() => now);
+  box.line.open();
+  await box.next();
+  for (let month = 0; month < 3; month += 1) {
+    now += 30 * 24 * 60 * 60_000;
+    box.line.letGo(why);
+    expect(await box.next()).toBe('down too_loud');
+    expect(await box.next()).toBe('up key');
+  }
 });
 
 test('one that is let go comes back later, after longer and longer pauses', async () => {

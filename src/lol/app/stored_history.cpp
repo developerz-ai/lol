@@ -2,6 +2,12 @@
 
 #include "lol/agent/history.hpp"
 #include "lol/app/redact.hpp"
+#include "lol/tools/walk.hpp"
+
+#include <boost/json/array.hpp>
+#include <boost/json/object.hpp>
+#include <boost/json/parse.hpp>
+#include <boost/json/serialize.hpp>
 
 #include <algorithm>
 #include <format>
@@ -126,6 +132,54 @@ provider::Message stored_form(const provider::Message& message, const config::Sc
     auto m = scrub_message(message, scrubber);
     agent::drop_images(m, "[image not kept in the session: read the file again to see it]");
     return m;
+}
+
+std::string typed_to_json(std::span<const ui::Pastes::Piece> line,
+                          const config::Scrubber& scrubber) {
+    boost::json::array out;
+    std::string whole;
+    for (const auto& piece : line) {
+        const auto text = scrub_text(scrubber, piece.text);
+        whole += text;
+        out.push_back(boost::json::object{{piece.pasted ? "pasted" : "typed", text}});
+    }
+    // A key typed up to a paste that holds the rest of it: no piece shows that.
+    if (const auto safe = scrub_text(scrubber, whole); safe != whole) {
+        out = {boost::json::object{{"pasted", safe}}};
+    }
+    return boost::json::serialize(out);
+}
+
+std::optional<std::vector<ui::Pastes::Piece>> typed_from_json(std::string_view json) {
+    boost::system::error_code bad;
+    const auto parsed = boost::json::parse(json, bad);
+    const auto* pieces = bad ? nullptr : parsed.if_array();
+    if (pieces == nullptr || pieces->empty()) {
+        return std::nullopt;
+    }
+    std::vector<ui::Pastes::Piece> out;
+    for (const auto& piece : *pieces) {
+        const auto* object = piece.if_object();
+        const auto* typed = object == nullptr ? nullptr : object->if_contains("typed");
+        const auto* pasted = object == nullptr ? nullptr : object->if_contains("pasted");
+        const auto* text = typed != nullptr ? typed : pasted;
+        if (text == nullptr || !text->is_string()) {
+            return std::nullopt;
+        }
+        out.push_back({.text = std::string{text->get_string()}, .pasted = typed == nullptr});
+    }
+    return out;
+}
+
+std::filesystem::path typed_repo(const std::filesystem::path& checkout) {
+    const auto at = checkout.native().find("/.claude/worktrees/");
+    if (at == std::string::npos) {
+        return checkout;
+    }
+    std::filesystem::path outer = checkout.native().substr(0, at);
+    const auto linked = tools::search::git_dir(checkout).lexically_normal().parent_path();
+    return linked == (tools::search::git_dir(outer) / "worktrees").lexically_normal() ? outer
+                                                                                      : checkout;
 }
 
 store::Tokens tokens_of(const provider::Usage& u) {

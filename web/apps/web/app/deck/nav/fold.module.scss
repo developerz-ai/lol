@@ -1,0 +1,51 @@
+@use '../../../shared/tokens' as t;
+
+.fold {
+  @include t.focus-ring($offset: 0);
+
+  flex: none;
+  display: grid;
+  place-items: center;
+  inline-size: t.space(5);
+  block-size: t.rem(28px);
+  padding: 0;
+  border: 0;
+  border-radius: t.radius(sm);
+  background: none;
+  color: t.role('fg-muted');
+  font-size: t.rem(12px);
+  cursor: pointer;
+
+  > :first-child {
+    @include t.transition(transform);
+  }
+
+  &:hover {
+    color: t.role('fg-strong');
+  }
+
+  @media (pointer: coarse) {
+    inline-size: t.rem(36px);
+    block-size: t.touch(target);
+  }
+}
+
+.open > :first-child {
+  transform: rotate(90deg);
+}
+
+.dab {
+  @include t.marked;
+
+  flex: none;
+  inline-size: t.rem(10px);
+  block-size: t.rem(10px);
+  border-radius: t.radius(sm);
+}
+
+.runs {
+  @include t.type(small);
+
+  flex: none;
+  color: t.role('fg-muted');
+}

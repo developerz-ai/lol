@@ -10,19 +10,31 @@ const MAX_FAILURES = 3;
 interface Door {
   /** The end of the last attempt in the row. */
   last: Promise<unknown>;
+  /** Attempts that run or wait. */
+  row: number;
   failures: number[];
 }
 
 export interface Gate {
   /** Runs `attempt` when it is its turn. `failed` says how many failures the server has seen in it. */
   pass<T>(address: string, attempt: (failed: (count: number) => void) => Promise<T>): Promise<T>;
+  /** Servers something is known of. */
+  readonly size: number;
 }
 
 export const makeGate = (now: () => number = () => performance.now()): Gate => {
   const doors = new Map<string, Door>();
 
+  const recentOf = (door: Door): number[] => door.failures.filter((at) => now() - at < WINDOW_MS);
+
+  const forget = (): void => {
+    for (const [address, door] of doors) {
+      if (door.row === 0 && recentOf(door).length === 0) doors.delete(address);
+    }
+  };
+
   const refuseWhenHot = (door: Door): void => {
-    const recent = door.failures.filter((at) => now() - at < WINDOW_MS);
+    const recent = recentOf(door);
     door.failures = recent;
     const oldest = recent[0];
     if (recent.length < MAX_FAILURES || oldest === undefined) return;
@@ -35,9 +47,13 @@ export const makeGate = (now: () => number = () => performance.now()): Gate => {
   };
 
   return {
+    get size() {
+      return doors.size;
+    },
     pass: async (address, attempt) => {
-      const door = doors.get(address) ?? { last: Promise.resolve(), failures: [] };
+      const door = doors.get(address) ?? { last: Promise.resolve(), row: 0, failures: [] };
       doors.set(address, door);
+      door.row += 1;
       const turn = door.last.then(() => {
         refuseWhenHot(door);
         return attempt((count) => {
@@ -45,7 +61,12 @@ export const makeGate = (now: () => number = () => performance.now()): Gate => {
         });
       });
       door.last = turn.catch(() => undefined);
-      return turn;
+      try {
+        return await turn;
+      } finally {
+        door.row -= 1;
+        forget();
+      }
     },
   };
 };

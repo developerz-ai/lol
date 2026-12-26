@@ -147,6 +147,9 @@ void PrLedger::upsert(const PrEntry& entry) {
         take(e.ci, entry.ci);
         take(e.merged_at, entry.merged_at);
         take(e.url, entry.url);
+        if (e.by.empty()) {
+            e.by = entry.by;
+        }
         if (!entry.gate_cmd.empty()) {
             e.gate_cmd = entry.gate_cmd;
             e.gate_exit = entry.gate_exit;
@@ -232,7 +235,8 @@ json::array to_json(const std::vector<PrEntry>& entries) {
                          {"merged_at", e.merged_at},
                          {"dependents", json::array(e.dependents.begin(), e.dependents.end())},
                          {"reviews", std::move(reviews)},
-                         {"url", e.url}});
+                         {"url", e.url},
+                         {"by", e.by}});
     }
     return out;
 }
@@ -258,7 +262,8 @@ std::vector<PrEntry> pr_entries_from(const json::value& value) {
                   .ci = text_at(*o, "ci"),
                   .review_round = int_at(*o, "review_round", 0),
                   .merged_at = text_at(*o, "merged_at"),
-                  .url = text_at(*o, "url")};
+                  .url = text_at(*o, "url"),
+                  .by = text_at(*o, "by")};
         if (const auto* deps = o->if_contains("dependents"); deps != nullptr && deps->is_array()) {
             for (const auto& d : deps->get_array()) {
                 if (const auto n = d.try_to_number<int>(); n) {

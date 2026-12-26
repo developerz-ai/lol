@@ -19,6 +19,7 @@
 #include <set>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -272,6 +273,44 @@ TEST_CASE("e2e: a model version nobody said is the family the user named, after 
     CHECK(resumed.exit.code == 0);
     CHECK(rig.asked("MORE-CODE", from) == Models{"kimi-k3"});
     CHECK(rig.asked("CHECK-IT", from) == Models{"kimi-k2"}); // named again, knowing better
+}
+
+TEST_CASE("e2e: a dear model waits for the user's word, and lol's own pages are not that",
+          "[e2e][staff]") {
+    Rig rig;
+    rig.on = false;
+    rig.served = {{"glm-e2e", 1}, {"claude-e2e", 40}};
+    const auto on_claude = [](std::string_view id, std::string_view prompt) {
+        return Call{std::string{id},
+                    "task",
+                    std::format(R"({{"prompt":"{}","why":"w","model":"env.anthropic/claude-e2e"}})",
+                                prompt)};
+    };
+    rig.model.main({{on_claude("t1", "CODE-IT")},
+                    {report("built")},
+                    {on_claude("t2", "MORE-CODE")},
+                    {report("built more")},
+                    {on_claude("t3", "CHECK-IT")},
+                    {report("checked")}});
+    rig.start();
+    // Failure first: the page of /goal, which `-p` goes with, says CLAUDE.md, and lol took that for
+    // the user's word.
+    for (const auto& [args, marker, model] :
+         {std::tuple{
+              std::vector<std::string>{
+                  "-m", "env.anthropic/glm-e2e", "-p", std::string{kGoal} + ", see CLAUDE.md"},
+              "CODE-IT",
+              "glm-e2e"},
+          std::tuple{std::vector<std::string>{"-c", "-p", "go on"}, "MORE-CODE", "glm-e2e"},
+          std::tuple{std::vector<std::string>{"-c", "-p", "and claude for the review"},
+                     "CHECK-IT",
+                     "claude-e2e"}}) {
+        const auto result = rig.run(args);
+        INFO(show(result));
+        INFO(rig.model.misses_text());
+        CHECK(result.exit.code == 0);
+        CHECK(rig.asked(marker) == Models{model});
+    }
 }
 
 TEST_CASE("e2e: auto staff: the planner stops at its limit; what has no price is never picked",

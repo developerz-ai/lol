@@ -2,7 +2,7 @@
 // but in a home of its own under a temporary directory, so a test reaches no network and no real
 // home. tmux gets its sockets from there too.
 import { existsSync, readFileSync } from 'node:fs';
-import { mkdir, mkdtemp, rename, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import type { Connection, ServerChannel, Session } from 'ssh2';
@@ -73,6 +73,37 @@ const sameKey = (accept: readonly string[], blob: Buffer): boolean => {
   return accept.some((line) => line.split(' ')[1] === wanted);
 };
 
+/**
+ * Ends all that runs with this home, tmux servers too: a loop that waits for a file there would go
+ * on for days once the folder is gone, and one that writes would make it again.
+ */
+const endAll = async (home: string): Promise<void> => {
+  for (let found = true; found; ) {
+    found = false;
+    for (const pid of await readdir('/proc').catch(() => [])) {
+      if (!/^\d+$/.test(pid)) continue;
+      const env = await readFile(`/proc/${pid}/environ`, 'utf8').catch(() => ''); // somebody else's
+      if (!env.split('\0').includes(`HOME=${home}`)) continue;
+      found = true;
+      try {
+        process.kill(Number(pid), 'SIGKILL');
+      } catch {
+        // It has ended meanwhile.
+      }
+    }
+  }
+};
+
+/** Done to the input of a program that may have ended: it wants none then, and that is no error. */
+const tried = (act: () => number | Promise<number>): Promise<unknown> | null => {
+  try {
+    const done = act();
+    return done instanceof Promise ? done.catch(() => undefined) : null;
+  } catch {
+    return null;
+  }
+};
+
 export const startSshd = async (options: SshdOptions = {}): Promise<Sshd> => {
   const home = await mkdtemp(join(tmpdir(), 'lol-box-'));
   await mkdir(join(home, 'bin'));
@@ -121,18 +152,18 @@ export const startSshd = async (options: SshdOptions = {}): Promise<Sshd> => {
     let gone = false;
     channel.on('data', (bytes: Buffer) => {
       if (gone) return;
-      child.stdin.write(bytes);
+      const written = tried(() => child.stdin.write(bytes));
+      const flushed = tried(() => child.stdin.flush());
       // As a real one: while the program does not read, no more is taken in.
-      const flushed = child.stdin.flush();
-      if (!(flushed instanceof Promise)) return;
+      if (written === null && flushed === null) return;
       channel.pause();
-      void flushed.catch(() => undefined).then(() => channel.resume());
+      void Promise.all([written, flushed]).then(() => channel.resume());
     });
-    channel.on('end', () => void child.stdin.end());
+    channel.on('end', () => void tried(() => child.stdin.end()));
     channel.on('close', () => {
       gone = true;
       // As sshd does it: its pipes close, and what still writes gets a SIGPIPE.
-      void child.stdin.end();
+      void tried(() => child.stdin.end());
     });
     const pump = async (from: ReadableStream<Uint8Array>, to: NodeJS.WritableStream) => {
       for await (const bytes of from) {
@@ -231,15 +262,20 @@ export const startSshd = async (options: SshdOptions = {}): Promise<Sshd> => {
   };
 
   const read = async (path: string): Promise<string | null> => {
-    const file = Bun.file(join(home, path));
-    return (await file.exists()) ? file.text() : null;
+    try {
+      return await readFile(join(home, path), 'utf8');
+    } catch (error) {
+      // Not asked before: it can go between the question and the reading.
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
+      throw error;
+    }
   };
 
   const close = async (): Promise<void> => {
     left.delete(close);
     for (const socket of open) socket.destroy();
     if (inner.listening) await new Promise<void>((resolve) => inner.close(() => resolve()));
-    await shell('tmux -L lol kill-server; tmux kill-server; true');
+    await endAll(home);
     await rm(home, { recursive: true, force: true });
   };
   left.add(close);

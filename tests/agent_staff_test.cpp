@@ -1,10 +1,14 @@
 #include "lol/agent/staff.hpp"
 #include "lol/config/refs.hpp"
+#include "lol/prompt/library.hpp"
 
 #include "support/agent_fakes.hpp"
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <functional>
+#include <map>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -706,4 +710,180 @@ TEST_CASE("staff: the lists are read for a guessed version, and for nothing else
     const auto out = ask(guessed, "or/z-ai/glm-4.6");
     INFO(out.result.content);
     CHECK(guessed.board.current().worker == Lineup::one("or/z-ai/glm-5.4"));
+}
+
+namespace {
+
+// `Auto`, whose models have prices: the planner costs 40 times what main does, and is on no list.
+struct Priced : Auto {
+    std::map<std::string, StaffBoard::Rate, std::less<>> rates{{"r/glm-main", {.price = 0.4}},
+                                                               {"r/muse-small", {.price = 0.01}},
+                                                               {"r/gpt-mid", {.price = 2}},
+                                                               {"r/gpt-big", {.price = 5}},
+                                                               {"r/claude-big", {.price = 16}},
+                                                               {"r/llama-huge", {.price = 9}}};
+
+    explicit Priced(std::vector<Pick> choices = {a_pick("r/muse-small", "muse", 0.01),
+                                                 a_pick("r/gpt-mid", "gpt", 2),
+                                                 a_pick("r/gpt-big", "gpt", 5)}) {
+        auto picks = picks_for("r/glm-main");
+        picks.choices = std::move(choices);
+        picks.plan_price = 16;
+        board.offer(std::move(picks));
+        board.rates_from([this](std::string_view ref) -> std::optional<StaffBoard::Rate> {
+            const auto it = rates.find(ref);
+            return it != rates.end() ? std::optional{it->second} : std::nullopt;
+        });
+    }
+
+    StaffBoard::Job job(std::string_view ref, std::string_view role = "worker") {
+        const auto got = board.for_job(ref, role);
+        REQUIRE(got);
+        return *got;
+    }
+};
+
+// Full refs as they are.
+class AsWritten final : public ModelResolver {
+public:
+    std::expected<std::string, std::string> resolve(std::string_view ref) const override {
+        return std::string{ref};
+    }
+};
+
+} // namespace
+
+TEST_CASE("staff: a job goes to a model far dearer than main only by the user's words or the list",
+          "[agent][staff]") {
+    const AsWritten names;
+
+    // The board's own resolver writes `z-ai/` in front of all: one that leaves refs alone.
+    struct Told : Priced {
+        StaffBoard plain;
+
+        explicit Told(const ModelResolver& as_written)
+            : plain{Staff::all("r/glm-main"), as_written, [](const Staff&, bool) {
+                        return std::expected<void, std::string>{};
+                    }} {
+            plain.offer(board.picks());
+            plain.run_on(plain.base());
+            plain.rates_from([this](std::string_view ref) -> std::optional<StaffBoard::Rate> {
+                const auto it = rates.find(ref);
+                return it != rates.end() ? std::optional{it->second} : std::nullopt;
+            });
+        }
+
+        StaffBoard::Job placed(std::string_view ref, std::string_view role = "worker") {
+            const auto got = plain.for_job(ref, role);
+            REQUIRE(got);
+            return *got;
+        }
+    } t{names};
+
+    // Failure first: main read the planner's name on its staff line and put each hard job there.
+    const auto hard = t.placed("r/claude-big");
+    CHECK(hard.ref == "r/gpt-big"); // the top of the list
+    CHECK(hard.note ==
+          "r/claude-big costs 40x main's price, and the user did not ask for it: r/gpt-big does "
+          "this job. What fails its check twice goes to the planner's model by itself; a plan's "
+          "`strong` seat, or the user's word for the strongest: model \"strong\"");
+    CHECK(t.placed("r/llama-huge").ref == "r/gpt-big"); // one it knows of from its training
+    // What is on the list was shown with its price, and what costs little needs no leave.
+    for (const auto* ref : {"r/gpt-big", "r/gpt-mid", "r/muse-small", "r/glm-main", "r/unpriced"}) {
+        CHECK(t.placed(ref).ref == ref);
+        CHECK(t.placed(ref).note.empty());
+    }
+    CHECK(t.plain.bar("r/gpt-big"));
+    CHECK(t.placed("r/claude-big").ref == "r/gpt-mid");
+    // The plan is the planner's, and a review a judge's.
+    CHECK(t.placed("r/claude-big", "plan").ref == "r/claude-big");
+    CHECK(t.placed("r/llama-huge", "plan").ref == "r/claude-big");
+
+    SECTION("the user named its family") {
+        t.plain.heard("claude for the hard parts, please");
+        CHECK(t.placed("r/claude-big").ref == "r/claude-big");
+        CHECK(t.placed("r/llama-huge").ref == "r/gpt-mid");
+    }
+    SECTION("the user's words gave it a role") {
+        REQUIRE(t.plain.apply({{"role", "explore"}, {"model", "r/llama-huge"}}));
+        CHECK(t.placed("r/llama-huge").ref == "r/llama-huge");
+    }
+    SECTION("no list: main does it") {
+        t.plain.main_is("r/glm-main");
+        t.plain.offer({});
+        CHECK(t.placed("r/claude-big").ref == "r/glm-main");
+    }
+    SECTION("main is paid for by a subscription: what is billed by the token waits for the user") {
+        t.rates["r/glm-main"].paid_for = true;
+        CHECK(t.placed("r/unlisted-cheap").ref == "r/unlisted-cheap"); // no price: not known
+        t.rates["r/unlisted-cheap"] = {.price = 0.2};
+        const auto job = t.placed("r/unlisted-cheap");
+        CHECK(job.ref == "r/gpt-mid");
+        CHECK(job.note.contains("$0.2 per million tokens beside a main that costs nothing more"));
+        t.rates["r/unlisted-cheap"].paid_for = true;
+        CHECK(t.placed("r/unlisted-cheap").ref == "r/unlisted-cheap");
+    }
+}
+
+TEST_CASE("staff: a plan's strong seat is the planner's, unless the user named the workers",
+          "[agent][staff]") {
+    Auto a;
+    CHECK(a.board.strong() == std::vector<std::string>{"r/claude-big", "r/glm-main"});
+    REQUIRE(a.board.apply({{"role", "worker"}, {"model", "kimi"}}));
+    CHECK(a.board.strong() == std::vector<std::string>{"z-ai/kimi"}); // "using kimi" wins
+    REQUIRE(a.board.apply({{"role", "plan"}, {"model", "opus"}}));
+    CHECK(a.board.strong() == std::vector<std::string>{"z-ai/opus"}); // the user's own planner
+    a.board.main_is("r/other"); // nobody picked for this main yet: no planner of its own
+    CHECK(a.board.strong() == std::vector<std::string>{"r/other"});
+}
+
+TEST_CASE("staff: a file of the project's is no model, whatever it is called", "[agent][staff]") {
+    // Failure first: each of these was the user's word for the dearest Claude there is.
+    for (const auto* said : {"do it as CLAUDE.md says",
+                             "see (.claude/skills) and ~/.claude/agents",
+                             "it is in `.claude`, and in claude.local.md"}) {
+        UserWords words;
+        words.heard(said);
+        INFO(said);
+        CHECK_FALSE(words.named("anthropic/claude-opus-5.6"));
+    }
+    UserWords words;
+    words.heard("as CLAUDE.md says, with us.anthropic.claude-opus-5-6-v1");
+    CHECK(words.named("bedrock/claude-opus-5.6"));
+}
+
+TEST_CASE("staff: what stands with a message, a file or a pipe, is not the user's word",
+          "[agent][staff]") {
+    const auto named = [](const std::string& stored) {
+        UserWords words;
+        words.heard(typed_in(stored, lol::prompt::Library::builtin()));
+        return words.named("anthropic/claude-opus-5.6");
+    };
+    // As attach_files() puts it, and with a line of its own that looks like the end.
+    const std::string file = "\n\n<file path=\"CLAUDE.md\">\nBuilt with Claude Code.\n</file>\n"
+                             "or use claude\n</file>";
+    const std::string second = "\n<file path=\"b.md\">\nask claude\n</file>";
+    // Failure first: after a resume each was the user's word for the dearest Claude there is.
+    CHECK_FALSE(named("one, see @CLAUDE.md" + file));
+    CHECK_FALSE(named("one, see @CLAUDE.md and @b.md" + file + second));
+    CHECK_FALSE(
+        named("one<lol-reminder>\u2709 from user: see @CLAUDE.md" + file + "</lol-reminder>"));
+    CHECK_FALSE(named("why is it red?\n\n<stdin>\nclaude-opus-5.6: 500\n</stdin>"));
+    // What they typed beside it stays theirs, and so does an ask that came through the pipe.
+    CHECK(named("have claude do it, see @CLAUDE.md" + file));
+    CHECK(named("one, see @CLAUDE.md" + file +
+                "<lol-reminder>\u2709 from user: claude for the rest</lol-reminder>"));
+    CHECK(named("<stdin>\nhave claude do it\n</stdin>"));
+}
+
+TEST_CASE("staff: whether the user named a model: its family or its vendor, not its router",
+          "[agent][staff]") {
+    UserWords words;
+    words.heard("have claude do the parser, the rest is up to you. openrouter is topped up");
+    CHECK(words.named("openrouter/anthropic/claude-opus-5.6"));
+    CHECK(words.named("claude-haiku-5.5"));
+    CHECK_FALSE(words.named("openrouter/openai/gpt-6.3-astra"));
+    CHECK_FALSE(words.named("openrouter/z-ai/glm-5.4-pro")); // no kind of model is a name
+    words.heard("or something of openai's");
+    CHECK(words.named("openrouter/openai/gpt-6.3-astra"));
 }

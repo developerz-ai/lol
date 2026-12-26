@@ -1,15 +1,18 @@
 #include "lol/update/replace.hpp"
 
+#include "lol/os/fd.hpp"
 #include "lol/os/process.hpp"
+#include "lol/proc/spawn.hpp"
 
 #include <fcntl.h>
 #include <poll.h>
-#include <spawn.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <array>
+#include <cctype>
 #include <cerrno>
 #include <charconv>
 #include <csignal>
@@ -18,9 +21,6 @@
 #include <system_error>
 #include <thread>
 #include <utility>
-
-extern char**
-    environ; // NOLINT(readability-redundant-declaration): POSIX, not in <unistd.h> on all libcs
 
 namespace lol::update {
 
@@ -33,46 +33,13 @@ std::string errno_text(int err) {
 }
 
 Error io_error(std::string_view what, const fs::path& path, int err) {
-    if (err == EACCES || err == EPERM || err == EROFS) {
-        return Error{.code = Code::not_writable,
-                     .message = std::format(
-                         "cannot write {}: {}", path.parent_path().string(), errno_text(err)),
-                     .fix = "sudo lol update"};
-    }
     return Error{.code = Code::io,
                  .message = std::format("{} {}: {}", what, path.string(), errno_text(err)),
-                 .fix = {}};
+                 .fix = err == ENOSPC || err == EDQUOT ? "free 20 MB there, then: lol update" : ""};
 }
 
-// Owns one file descriptor; closes it in the destructor.
-class Fd {
-public:
-    explicit Fd(int fd) : fd_(fd) {}
-
-    Fd(Fd&& other) noexcept : fd_(std::exchange(other.fd_, -1)) {}
-
-    Fd& operator=(Fd&&) = delete;
-    Fd(const Fd&) = delete;
-    Fd& operator=(const Fd&) = delete;
-
-    ~Fd() { reset(); }
-
-    [[nodiscard]] int get() const { return fd_; }
-
-    [[nodiscard]] bool valid() const { return fd_ >= 0; }
-
-    // Closes now and reports the result: close(2) can surface a deferred write error.
-    int reset() {
-        const int rc = fd_ >= 0 ? ::close(fd_) : 0;
-        fd_ = -1;
-        return rc;
-    }
-
-private:
-    int fd_;
-};
-
-// A spawned child: killed and reaped in the destructor unless wait() reaped it.
+// A program with a process group of its own, killed in the destructor with all it started, whether
+// it ended or not.
 class Child {
 public:
     explicit Child(pid_t pid) : pid_(pid) {}
@@ -83,23 +50,21 @@ public:
     Child& operator=(const Child&) = delete;
 
     ~Child() {
-        if (pid_ > 0) {
-            ::kill(pid_, SIGKILL);
-            int status = 0;
-            while (::waitpid(pid_, &status, 0) < 0 && errno == EINTR) {
-            }
+        (void)::kill(-pid_, SIGKILL);
+        int status = 0;
+        while (::waitpid(pid_, &status, 0) < 0 && errno == EINTR) {
         }
     }
 
-    // The raw wait status; ETIMEDOUT when the child is still running at `deadline` (the
-    // destructor then kills it), else the errno of waitpid.
-    [[nodiscard]] std::expected<int, int> wait(std::chrono::steady_clock::time_point deadline) {
+    // Whether it exited with 0; ETIMEDOUT when it is still running at `deadline`, else the errno of
+    // waitid. Not reaped here: until then its number is its group's and nobody else's.
+    [[nodiscard]] std::expected<bool, int> wait(std::chrono::steady_clock::time_point deadline) {
         for (;;) {
-            int status = 0;
-            const pid_t rc = ::waitpid(pid_, &status, WNOHANG);
-            if (rc == pid_) {
-                pid_ = -1;
-                return status;
+            siginfo_t info{};
+            const int rc =
+                ::waitid(P_PID, static_cast<id_t>(pid_), &info, WEXITED | WNOHANG | WNOWAIT);
+            if (rc == 0 && info.si_signo != 0) {
+                return info.si_code == CLD_EXITED && info.si_status == 0;
             }
             if (rc < 0 && errno != EINTR) {
                 return std::unexpected(errno);
@@ -115,36 +80,27 @@ private:
     pid_t pid_;
 };
 
-// Owns posix_spawn_file_actions_t.
-class FileActions {
-public:
-    FileActions() : ok_(::posix_spawn_file_actions_init(&actions_) == 0) {}
-
-    FileActions(FileActions&&) = delete;
-    FileActions& operator=(FileActions&&) = delete;
-    FileActions(const FileActions&) = delete;
-    FileActions& operator=(const FileActions&) = delete;
-
-    ~FileActions() {
-        if (ok_) {
-            ::posix_spawn_file_actions_destroy(&actions_);
-        }
-    }
-
-    [[nodiscard]] bool ok() const { return ok_; }
-
-    posix_spawn_file_actions_t* get() { return &actions_; }
-
-private:
-    posix_spawn_file_actions_t actions_{};
-    bool ok_ = false;
-};
-
 Error smoke_error(const fs::path& binary, std::string_view why) {
     return Error{.code = Code::smoke_failed,
                  .message = std::format(
                      "the downloaded binary failed its smoke test ({}): {}", binary.string(), why),
                  .fix = "report it at https://github.com/developerz-ai/lol/issues"};
+}
+
+// The path as one word of a shell line: as it is when nothing in it needs quotes.
+std::string shell_word(const std::string& path) {
+    const bool plain = std::ranges::all_of(path, [](char c) {
+        return std::isalnum(static_cast<unsigned char>(c)) != 0 ||
+               std::string_view{"/._-"}.contains(c);
+    });
+    if (plain) {
+        return path;
+    }
+    std::string quoted = "'";
+    for (const char c : path) {
+        quoted += c == '\'' ? std::string{R"('\'')"} : std::string(1, c);
+    }
+    return quoted + "'";
 }
 
 constexpr std::string_view kStagePrefix = ".lol.update.";
@@ -209,12 +165,26 @@ std::optional<std::string_view> package_manager_of(const fs::path& exe) {
     return std::nullopt;
 }
 
+std::expected<void, Error> check_writable(const fs::path& exe) {
+    const auto dir = exe.parent_path();
+    if (::access(dir.c_str(), W_OK) == 0) {
+        return {};
+    }
+    const int err = errno;
+    // By its path: sudo has a PATH of its own, without ~/.local/bin.
+    return std::unexpected(
+        Error{.code = Code::not_writable,
+              .message = std::format("cannot write {}: {}", dir.string(), errno_text(err)),
+              .fix = err == EROFS ? "remount it read-write, or update lol where it is built from"
+                                  : std::format("sudo {} update", shell_word(exe.string()))});
+}
+
 std::expected<StagedBinary, Error> StagedBinary::write(const fs::path& dir,
                                                        std::string_view contents) {
     remove_stale_stages(dir);
     auto path = dir / std::format("{}{}", kStagePrefix, ::getpid());
-    Fd fd{::open(path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0700)};
-    if (!fd.valid()) {
+    os::Fd fd{::open(path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0700)};
+    if (!fd) {
         return std::unexpected(io_error("cannot create", path, errno));
     }
     StagedBinary staged{path}; // from here on the destructor removes it
@@ -235,11 +205,7 @@ std::expected<StagedBinary, Error> StagedBinary::write(const fs::path& dir,
     if (::fsync(fd.get()) != 0) {
         return std::unexpected(io_error("cannot fsync", path, errno));
     }
-    // Closed before it runs: exec of a file open for writing fails with ETXTBSY.
-    if (fd.reset() != 0) {
-        return std::unexpected(io_error("cannot close", path, errno));
-    }
-    return staged;
+    return staged; // `fd` closes here: a file that is open for writing cannot be run (ETXTBSY)
 }
 
 StagedBinary::StagedBinary(StagedBinary&& other) noexcept : path_(std::move(other.path_)) {
@@ -257,9 +223,11 @@ std::expected<void, Error> StagedBinary::commit(const fs::path& target) {
         return std::unexpected(io_error("cannot replace", target, errno));
     }
     path_.clear();
-    const Fd dir{::open(target.parent_path().c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC)};
-    if (!dir.valid() || ::fsync(dir.get()) != 0) {
-        return std::unexpected(io_error("cannot fsync", target.parent_path(), errno));
+    // So that a power cut now does not bring the old one back. The new one is in place whatever
+    // this says (a network file system may refuse it), so a failure here is none of the update's.
+    if (const os::Fd dir{
+            ::open(target.parent_path().c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC)}) {
+        (void)::fsync(dir.get());
     }
     return {};
 }
@@ -268,29 +236,21 @@ std::expected<void, Error>
 smoke_test(const fs::path& binary, std::string_view version, std::chrono::milliseconds timeout) {
     std::array<int, 2> pipe_fds{-1, -1};
     if (os::pipe2(pipe_fds.data(), O_CLOEXEC) != 0) {
-        return std::unexpected(Error{
-            .code = Code::io, .message = std::format("pipe: {}", errno_text(errno)), .fix = {}});
+        return std::unexpected(io_error("cannot run", binary, errno));
     }
-    const Fd read_end{pipe_fds[0]};
-    Fd write_end{pipe_fds[1]};
-
-    FileActions actions;
-    if (!actions.ok() ||
-        ::posix_spawn_file_actions_adddup2(actions.get(), write_end.get(), 1) != 0 ||
-        ::posix_spawn_file_actions_addopen(actions.get(), 2, "/dev/null", O_WRONLY, 0) != 0) {
-        return std::unexpected(
-            Error{.code = Code::io, .message = "posix_spawn file actions failed", .fix = {}});
+    const os::Fd read_end{pipe_fds[0]};
+    os::Fd write_end{pipe_fds[1]};
+    // No environment: `--version` needs none, and what it is told here could only change its
+    // answer.
+    const auto pid = proc::spawn({.exe = binary.string(),
+                                  .argv = {binary.string(), "--version"},
+                                  .env = {},
+                                  .out = write_end.get()},
+                                 {});
+    if (!pid) {
+        return std::unexpected(smoke_error(binary, errno_text(pid.error())));
     }
-    std::string program = binary.string();
-    std::string flag = "--version";
-    std::array<char*, 3> argv{program.data(), flag.data(), nullptr};
-    pid_t pid = 0;
-    if (const int rc =
-            ::posix_spawn(&pid, program.c_str(), actions.get(), nullptr, argv.data(), environ);
-        rc != 0) {
-        return std::unexpected(smoke_error(binary, errno_text(rc)));
-    }
-    Child child{pid};
+    Child child{*pid};
     write_end.reset();
 
     std::string out;
@@ -308,9 +268,7 @@ smoke_test(const fs::path& binary, std::string_view version, std::chrono::millis
             continue;
         }
         if (ready < 0) {
-            return std::unexpected(Error{.code = Code::io,
-                                         .message = std::format("poll: {}", errno_text(errno)),
-                                         .fix = {}});
+            return std::unexpected(io_error("cannot poll", binary, errno));
         }
         if (ready == 0) {
             continue; // the deadline check above ends the loop
@@ -320,9 +278,7 @@ smoke_test(const fs::path& binary, std::string_view version, std::chrono::millis
             continue;
         }
         if (n < 0) {
-            return std::unexpected(Error{.code = Code::io,
-                                         .message = std::format("read: {}", errno_text(errno)),
-                                         .fix = {}});
+            return std::unexpected(io_error("cannot read from", binary, errno));
         }
         if (n == 0) {
             break;
@@ -330,17 +286,14 @@ smoke_test(const fs::path& binary, std::string_view version, std::chrono::millis
         out.append(buf.data(), static_cast<std::size_t>(n));
     }
     // stdout closed is not exit: a binary can close it and keep running.
-    const auto status = child.wait(deadline);
-    if (!status && status.error() == ETIMEDOUT) {
+    const auto passed = child.wait(deadline);
+    if (!passed && passed.error() == ETIMEDOUT) {
         return std::unexpected(smoke_error(binary, "timed out"));
     }
-    if (!status) {
-        return std::unexpected(
-            Error{.code = Code::io,
-                  .message = std::format("waitpid: {}", errno_text(status.error())),
-                  .fix = {}});
+    if (!passed) {
+        return std::unexpected(io_error("cannot wait for", binary, passed.error()));
     }
-    if (!WIFEXITED(*status) || WEXITSTATUS(*status) != 0) {
+    if (!*passed) {
         return std::unexpected(smoke_error(binary, "--version did not exit 0"));
     }
     while (out.ends_with('\n') || out.ends_with('\r')) {

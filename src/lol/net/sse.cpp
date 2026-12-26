@@ -32,8 +32,7 @@ void SseParser::feed(std::string_view chunk) {
 bool SseParser::over_limit(std::size_t line) const noexcept {
     // The same sum whether a line arrives whole or split: the line so far, the event's data
     // so far, and the '\n' a further data line would add.
-    const std::size_t data = data_in_buffer_ ? data_.size() : data_view_.size();
-    return line + data + (data_lines_ > 0 ? 1 : 0) > max_event_;
+    return line + data().size() + (data_lines_ > 0 ? 1 : 0) > max_event_;
 }
 
 bool SseParser::skip_bom() {
@@ -118,7 +117,7 @@ std::expected<std::optional<SseEvent>, Error> SseParser::finish() {
         line_.append(kBom.substr(0, bom_seen_)); // the stream ended inside a BOM prefix
     }
     if (!line_.empty()) {
-        // process_line copies what it keeps, so line_ may be cleared afterwards.
+        // process_line copies or takes over what it keeps, so line_ may be cleared afterwards.
         auto event = process_line(line_, false);
         line_.clear();
         if (event) {
@@ -147,13 +146,15 @@ std::optional<SseEvent> SseParser::process_line(std::string_view line, bool stab
     if (field == "data") {
         if (data_lines_ == 0 && stable) {
             data_view_ = value;
+        } else if (data_lines_ == 0) {
+            // `line` is line_: a long one that came in many pieces changes hands, it is not copied.
+            data_from_ = line.size() - value.size(); // the value ends its line
+            data_.swap(line_);
+            data_in_buffer_ = true;
         } else {
             materialize_data();
-            if (data_lines_ > 0) {
-                data_.push_back('\n');
-            }
+            data_.push_back('\n');
             data_.append(value);
-            data_in_buffer_ = true;
         }
         ++data_lines_;
     } else if (field == "event") {
@@ -175,6 +176,10 @@ void SseParser::materialize_data() {
     }
 }
 
+std::string_view SseParser::data() const noexcept {
+    return data_in_buffer_ ? std::string_view(data_).substr(data_from_) : data_view_;
+}
+
 std::optional<SseEvent> SseParser::dispatch() {
     if (data_lines_ == 0) {
         event_.clear();
@@ -183,7 +188,7 @@ std::optional<SseEvent> SseParser::dispatch() {
     reset_pending_ = true;
     return SseEvent{
         .event = event_.empty() ? kDefaultEvent : std::string_view(event_),
-        .data = data_in_buffer_ ? std::string_view(data_) : data_view_,
+        .data = data(),
         .id = id_,
     };
 }
@@ -192,6 +197,7 @@ void SseParser::reset_event() {
     reset_pending_ = false;
     event_.clear();
     data_.clear();
+    data_from_ = 0;
     data_view_ = {};
     data_lines_ = 0;
     data_in_buffer_ = false;

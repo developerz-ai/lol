@@ -51,6 +51,7 @@
 #include "lol/store/paths.hpp"
 #include "lol/store/session_lock.hpp"
 #include "lol/store/sessions.hpp"
+#include "lol/store/typed.hpp"
 #include "lol/store/usage.hpp"
 #include "lol/tools/fs.hpp"
 #include "lol/tools/mcp/config.hpp"
@@ -58,6 +59,7 @@
 #include "lol/tools/tasks.hpp"
 #include "lol/tools/watch.hpp"
 #include "lol/tools/web/search.hpp"
+#include "lol/ui/pastes.hpp"
 
 #include <termios.h>
 
@@ -108,6 +110,8 @@ struct Launch {
     std::optional<termios> terminal{};
     // Hears the session too, from its first event on, beside the `ui` of Session::open.
     agent::Observer* link = nullptr;
+    // Session::own_typed() of the one before it in this process.
+    std::vector<std::int64_t> own_typed{};
 };
 
 // How a run or a plain line ended, mapped to lol's exit codes (contracts § 13).
@@ -193,6 +197,9 @@ public:
 
     // Live subagents, and mail to one of them (or "main", "all") from the user. Any thread.
     [[nodiscard]] std::vector<std::string> agents() const;
+    // What still works between two runs and ends with lol: subagents, and commands in the
+    // background by what they do. Any thread.
+    [[nodiscard]] std::vector<std::string> still_running() const;
     [[nodiscard]] std::expected<std::string, std::string> mail(std::string_view to,
                                                                std::string_view text);
 
@@ -265,6 +272,14 @@ public:
     // Totals per model since `since`, deleted sessions included. Any thread.
     [[nodiscard]] std::expected<std::vector<store::UsageTotal>, std::string>
     usage_since(store::TimePoint since);
+
+    // A line the user entered at the prompt, for ↑ in a later lol: stored after the next save, or
+    // as the session closes.
+    void typed(std::span<const ui::Pastes::Piece> line);
+    // Those entered in this repository in other lols, newest first.
+    [[nodiscard]] std::vector<std::vector<ui::Pastes::Piece>> typed_before();
+    // The rows of the lines this process stored: its prompt's history has them.
+    [[nodiscard]] std::vector<std::int64_t> own_typed();
 
     // What the open run used before now, for the board that shows it from here on; nothing without
     // one, or when `line` begins another. Between two runs.
@@ -350,6 +365,9 @@ public:
     [[nodiscard]] store::Db& db() { return *db_; }
 
     [[nodiscard]] boost::asio::io_context& io() { return io_; }
+
+    // The user types and no run goes on: the first request will find its connection open.
+    void typing();
 
     // Ends every background agent and waits for it. No run may start afterwards.
     void stop_agents();
@@ -455,6 +473,9 @@ private:
     [[nodiscard]] WorkState work_state();
     // Stores work_state() with the session, and its status when given.
     void save_work(std::string_view status = {});
+    // Stores the lines typed since the last save (under db_mutex_), in a transaction of their own:
+    // a full disk undoes a whole one, and a line must never cost what was saved before it.
+    void store_typed();
 
     [[nodiscard]] bool resuming() const { return launch_.resume_id || !launch_.run.resume.empty(); }
 
@@ -561,10 +582,17 @@ private:
     // late on_exit never locks a dead mutex.
     std::mutex db_mutex_;
     std::map<std::uint64_t, pid_t> spawned_; // guarded by db_mutex_
+    // Lines not stored yet. A lock of its own, held for no call: the REPL's thread never waits for
+    // lol.db to take a line. Taken after db_mutex_.
+    std::mutex typed_mutex_;
+    std::vector<std::string> typed_;
 
     Launch launch_;
     std::filesystem::path cwd_;
     std::filesystem::path repo_root_; // empty outside a git repo
+    // Whose typed lines these are (typed_repo). Asked once, at the open: a worktree can be removed
+    // while its session goes on, and then nothing says any more what it was of.
+    std::string typed_repo_;
     std::filesystem::path scratch_dir_;
 
     // Before any member that starts a thread, as the guard is a fork; and so it closes last: its

@@ -34,7 +34,9 @@ constexpr std::size_t kReadChunk = 64UZ * 1024;
 constexpr std::size_t kKeepSettled = 64;
 constexpr std::size_t kReminderLines = 20;
 constexpr std::size_t kReminderBytes = 3000;
-constexpr milliseconds kClaimWait{100}; // kill_sync: for the strand to pick the ladder up
+constexpr std::size_t kReminderFailures = 10; // error lines ahead of those, of a task that failed
+constexpr milliseconds kLineQuiet{500};       // then a line without its break is offered to `until`
+constexpr milliseconds kClaimWait{100};       // kill_sync: for the strand to pick the ladder up
 // Printed between two looks with nothing new in it, it is a loop gone wild, not a sign of work.
 constexpr std::uint64_t kFlood = 1U << 20U;
 
@@ -83,34 +85,46 @@ Job::Job(Strand strand, std::unique_ptr<Child> child, JobSpec spec)
     , child_(std::move(child))
     , pgid_(child_->pid())
     , spec_(std::move(spec))
-    , output_(spec_.log,
-              OutputCapture::Limits{.head_bytes = 8UZ * 1024,
-                                    .tail_bytes = 50UZ * 1024,
-                                    .tail_lines = 2000,
-                                    .novelty_window = 256,
-                                    .always_spill = spec_.log_always,
-                                    .fresh_log = true})
+    , output_(spec_.log, OutputCapture::Limits{.always_spill = spec_.log_always, .fresh_log = true})
     , started_(spec_.clock())
     , last_output_(started_)
     , drain_signal_(strand_)
-    , watch_timer_(strand_) {
+    , watch_timer_(strand_)
+    , line_timer_(strand_) {
     child_->set_grace(spec_.grace);
     if (spec_.until) {
         // on the strand: the capture is fed by read_loop
-        output_.on_line([this](std::string_view line) {
-            if (matched_ || !spec_.until(line)) {
-                return;
-            }
-            matched_ = std::string(line);
-            if (!spec_.silence_after_match) {
-                spec_.silence = milliseconds(0); // ready: a quiet server from here on is fine
-            }
-            wake_waiters();
-            for (auto& fn : std::exchange(on_matched_, {})) {
-                fn(*matched_);
-            }
-        });
+        output_.on_line([this](std::string_view line) { offer(line); });
     }
+}
+
+void Job::offer(std::string_view line) {
+    if (matched_ || !spec_.until(line)) {
+        return;
+    }
+    const auto& matched = matched_.emplace(line);
+    if (!spec_.silence_after_match) {
+        spec_.silence = milliseconds(0); // ready: a quiet server from here on is fine
+    }
+    wake_waiters();
+    for (auto& fn : std::exchange(on_matched_, {})) {
+        fn(matched);
+    }
+}
+
+// `Listening on 3000` with no line break, or with a `\r`, is all there will be: the program waits
+// for what comes next. Not at once, as half a line may match what the whole one would not.
+void Job::offer_once_quiet() {
+    if (matched_ || output_.unfinished().empty()) {
+        return;
+    }
+    line_timer_.expires_after(kLineQuiet); // and the wait before this one is over
+    line_timer_.async_wait([self = shared_from_this(),
+                            seen = output_.raw_bytes()](const boost::system::error_code& ec) {
+        if (!ec && !self->settled_ && !self->killing_ && self->output_.raw_bytes() == seen) {
+            self->offer(self->output_.unfinished());
+        }
+    });
 }
 
 Job::~Job() = default; // child_'s destructor runs the ladder if the job never settled
@@ -140,6 +154,9 @@ asio::awaitable<void> Job::read_loop() {
                                                               asio::as_tuple(asio::use_awaitable));
         if (n > 0 && output_.feed(std::string_view(buf.data(), n))) {
             last_output_ = spec_.clock();
+        }
+        if (n > 0 && spec_.until) {
+            offer_once_quiet();
         }
         if (ec) {
             break; // EOF, or the pipe closed by supervise after the drain window
@@ -191,9 +208,11 @@ asio::awaitable<void> Job::watch_silence() {
             continue;
         }
         const Look look{.at = now, .used = used_by(pgid_), .printed = output_.raw_bytes()};
-        const bool works =
-            look.printed - before->printed < kFlood && worked(before->used, look.used, apart);
-        if (works && quiet < spec_.silence * kWorkingSilences) {
+        const bool flood = look.printed - before->printed >= kFlood;
+        const bool works = !flood && worked(before->used, look.used, apart);
+        // Another machine, or a server on this one, works for it.
+        const auto server = flood ? std::string() : look.used.client;
+        if ((works || !server.empty()) && quiet < spec_.silence * kWorkingSilences) {
             before = look;
             continue;
         }
@@ -202,9 +221,13 @@ asio::awaitable<void> Job::watch_silence() {
             works ? std::format("silence {} s without new output, at work all along: a loop that "
                                 "never ends, or a larger silence_ms is needed",
                                 seconds(spec_.silence * kWorkingSilences))
-                  : std::format("silence {} s without new output, and idle: stuck, or waiting "
-                                "longer than silence_ms allows",
-                                seconds(spec_.silence));
+            : !server.empty()
+                ? std::format("silence {} s without new output: {} waited for an answer all along",
+                              seconds(spec_.silence * kWorkingSilences),
+                              server)
+                : std::format("silence {} s without new output, and idle: stuck, or waiting "
+                              "longer than silence_ms allows",
+                              seconds(spec_.silence));
         if (watches(spec_.command) || watches(output_.render())) {
             reason += kWatchMode;
         }
@@ -217,6 +240,12 @@ asio::awaitable<void> Job::supervise() {
     asio::co_spawn(strand_, read_loop(), asio::detached);
     asio::co_spawn(strand_, watch_silence(), asio::detached);
     (void)co_await child_->wait();
+    // What ends together with it, a helper of git's or the last of a pipe, gets a moment to.
+    asio::steady_timer moment(strand_);
+    for (int i = 0; i < 20 && !child_->gone(); ++i) {
+        moment.expires_after(milliseconds(5));
+        co_await moment.async_wait(asio::as_tuple(asio::use_awaitable));
+    }
     // The leader is gone; anything still in its session is a leftover (`cmd &`, `timeout 60 cmd
     // &`). It dies with it: a run leaves nothing behind. Servers belong in background:true.
     if (!child_->gone()) {
@@ -314,9 +343,12 @@ void Job::settle() {
     result_.elapsed = duration_cast<milliseconds>(spec_.clock() - started_);
     result_.cwd = child_->reported_cwd();
     output_.finish();
+    boost::system::error_code ignored; // read to its end: a settled job holds no descriptor
+    child_->out().close(ignored);
     spec_.heavy.reset(); // the slot is free the moment the command is done
     settled_ = true;
     watch_timer_.cancel();
+    line_timer_.cancel();
     wake_waiters();
     on_matched_.clear(); // settled without a match: never called
     for (auto& fn : std::exchange(on_settled_, {})) {
@@ -387,7 +419,7 @@ asio::awaitable<Job::Waited> Job::wait_for(milliseconds limit, std::function<boo
 std::string render_job(const Job& job) {
     const auto& r = job.result();
     std::string out = std::format("exit={} ({} ms)", r.exit_code, r.elapsed.count());
-    const auto text = job.output().render();
+    const auto text = job.output().render(r.exit_code != 0);
     if (!text.empty()) {
         out += '\n';
         out += text;
@@ -472,7 +504,17 @@ std::expected<void, std::string> TaskTable::adopt(std::string id,
         if (r.killed_by_lol) {
             text += std::format(" [killed by lol: {}]", r.kill_reason);
         }
-        if (const auto tail = j.output().tail_text(kReminderLines, kReminderBytes); !tail.empty()) {
+        const auto tail = j.output().tail_text(kReminderLines, kReminderBytes);
+        if (r.exit_code != 0) { // why, when its last lines do not say it
+            const auto shown = std::ranges::count(tail, '\n') + (tail.empty() ? 0 : 1);
+            if (const auto why =
+                    j.output().failures_before(static_cast<std::size_t>(shown), kReminderFailures);
+                !why.empty()) {
+                text +=
+                    "\nearlier lines of the log that tell of a failure:\n" + why + "last lines:";
+            }
+        }
+        if (!tail.empty()) {
             text += "\n" + tail;
         }
         text += "\n" + j.output().log_note();
@@ -499,8 +541,11 @@ std::vector<TaskInfo> TaskTable::list() const {
 std::string TaskTable::output_of(const std::string& id) const {
     const std::scoped_lock lock(mutex_);
     const auto it = tasks_.find(id);
-    return it != tasks_.end() && it->second.job->settled() ? it->second.job->output().render()
-                                                           : std::string{};
+    if (it == tasks_.end() || !it->second.job->settled()) {
+        return {};
+    }
+    const auto& job = *it->second.job;
+    return job.output().render(job.result().exit_code != 0);
 }
 
 std::size_t TaskTable::running() const {

@@ -364,9 +364,9 @@ TEST_CASE("e2e: lol init takes a pasted key as it is, and never shows it", "[e2e
             REQUIRE(lol->write(text));
         };
         answer("  > ", "7\r");
-        answer("name", "mine\r");
-        answer("url", (*provider)->base_url() + "\r");
-        answer("key ", typed);
+        answer("  url ", (*provider)->base_url() + "\r");
+        answer("  name [", "mine\r");
+        answer("  key (", typed);
         answer("add another", "\r");
         answer("default model", "\r");
         const auto exit = lol->wait(30s);

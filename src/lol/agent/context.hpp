@@ -87,9 +87,10 @@ struct ProjectContext {
 
     // Every file and dir discover() reads, for a tools::FileWatch.
     [[nodiscard]] std::vector<tools::Watched> watched() const;
-    // What discover() reads whatever it finds, to stamp before it reads (stamp, then read);
-    // watched() of what it found adds the rest.
+    // What discover() reads whatever it finds, to stamp before it reads (stamp, then read).
     [[nodiscard]] static std::vector<tools::Watched> watched_before(const imports::Roots& roots);
+    // The rest of watched(), which it had to read to know of: mostly files named there already.
+    [[nodiscard]] std::vector<tools::Watched> found() const;
 };
 
 // The project as it is now, read again when what it read changes (08 § When a change takes

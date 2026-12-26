@@ -4,7 +4,7 @@
 import { describe, expect, test } from 'bun:test';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { CAUSE_CAP, Causes, cleanLine } from './ci-log';
+import { CAUSE_CAP, Causes, cleanLine, saysNothing } from './ci-log';
 
 const fixture = (name: string): Causes => {
   const c = new Causes();
@@ -224,4 +224,35 @@ test('bin/setup missing a tool: its missing: line and the exit code', () => {
     'bin/setup: missing: clang-tidy-19 (sudo apt-get install -y clang-tidy-19)',
     'Process completed with exit code 75.',
   ]);
+});
+
+test("a cause no extractor knows: the failed step's own last lines, not the runner's word for it", () => {
+  // The musl build over its size budget (run 51830386886): the steps after it save caches.
+  const said = [
+    '##[group]Run ci/build-musl.sh',
+    'env:',
+    '##[endgroup]',
+    '##[group]a group of the step itself',
+    'build-musl: 163 misses',
+    '##[endgroup]',
+    'build-musl: build/dist-linux/lol is 17969888 bytes, over the 17 MiB budget (bench/budgets.json)',
+    '##[error]Process completed with exit code 1.',
+    '##[group]Run actions/cache/save@55cc8345',
+    'with:',
+    '##[endgroup]',
+    'Cache saved',
+  ];
+  const c = new Causes();
+  for (const l of said) c.push(`2026-12-25T18:43:28.1Z ${l}`);
+  expect(c.lines().every(saysNothing)).toBe(true);
+  expect(c.tail()).toEqual([
+    'build-musl: 163 misses',
+    'build-musl: build/dist-linux/lol is 17969888 bytes, over the 17 MiB budget (bench/budgets.json)',
+  ]);
+  // A cause that was recognised is shown with the exit code beside it, as before.
+  const known = new Causes();
+  for (const l of ['src/a.cpp:1:2: error: no', '##[error]Process completed with exit code 1.'])
+    known.push(l);
+  expect(known.lines()[0]).toBe('src/a.cpp:1:2: error: no');
+  expect(known.lines().every(saysNothing)).toBe(false);
 });

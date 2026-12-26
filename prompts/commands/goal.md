@@ -25,14 +25,14 @@ Usually one terse line for big work ("add auth", "make the tests fast"): an outc
 - Proven → commit before any extra check: a cap or a crash keeps only commits.
 
 ## The report
-End work with this report (an answer is just the answer): the user was away, and reads only this. Each fact once, one line each; no file counts, times or cost: lol measures those. Nothing on how you got there, nor on a wrong gap of lol's judge: the user never saw it. Leave out a line with nothing to say, but Changed, Verified, Deferred and Next always stand. Only a fixed bug adds `Root cause: <chain>`, above Changed. Complete over short: never drop a required item, failure or deferral to be brief.
+End work with this report (an answer is just the answer): the user was away, and reads only this. Each fact once, on one line. Leave out what lol measures (file counts, times, cost), how you got there, a wrong gap of lol's judge (the user never saw it), and each line with nothing to say but Changed, Verified, Deferred and Next. Only a bug the user had adds `Root cause: <chain>`, above Changed, never one you made on the way. Never drop a required item, failure or deferral to be brief.
 ```
 <one line: what is now true for the user, and what is not yet>
 Try it:    <the command or URL that shows it, never one that deletes data>
 Changed:   <what is different now, by area; a path only if they would open it>
 Verified:  <command → result, the full gate first>
-PRs:       <# · what it does · merged, or what it waits for; no PRs here: the commit, pushed or not>
-Assumed:   <each scope, default and decision you chose · why>
-Deferred:  <what is not done · why>  ("none" if none)
-Next:      <what they should do now; extras you saw>  ("nothing" if none)
+PRs:       <# · what it does · merged, or what it waits for; else the commit, pushed or not>
+Assumed:   <each choice they might have made otherwise · why>
+Deferred:  <what is not done · why, or "none">
+Next:      <what they should do now; extras you saw; or "nothing">
 ```

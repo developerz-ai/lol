@@ -1,10 +1,29 @@
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  utimesSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, relative } from 'node:path';
+import { run } from './exec';
 import { ScriptExit } from './exit';
 import { fakeRunner, line } from './fake-runner';
-import { ctestResult, Digest, digestFile, parseCcacheStats, Steps, timeLimited } from './log';
+import {
+  cpuShare,
+  ctestResult,
+  Digest,
+  digestFile,
+  machineCpu,
+  parseCcacheStats,
+  runName,
+  Steps,
+  timeLimited,
+} from './log';
 
 const digest = (text: string): string[] => {
   const d = new Digest();
@@ -100,6 +119,18 @@ describe('parseCcacheStats', () => {
   });
 });
 
+test("a CI step's share of the machine: busy time over all of it", () => {
+  const core = (user: number, idle: number) => ({
+    model: '',
+    speed: 0,
+    times: { user, nice: 0, sys: 10, idle, irq: 0 },
+  });
+  const before = machineCpu([core(100, 100), core(100, 100)]);
+  const after = machineCpu([core(190, 110), core(150, 150)]);
+  expect(cpuShare(before, after)).toBe(' at 70% cpu');
+  expect(cpuShare(after, after)).toBe(''); // over before a tick of the clock
+});
+
 describe('Steps', () => {
   let root: string;
   let out: string[];
@@ -135,6 +166,25 @@ describe('Steps', () => {
     const b = steps(() => ({})).steps;
     expect(a.logs).not.toBe(b.logs);
     expect(a.logs.startsWith(join(root, 'tmp/lol/t/'))).toBe(true);
+  });
+
+  test('a new run deletes the logs of one a day old, not of one that still writes', () => {
+    const base = join(root, 'tmp/lol/t');
+    const day = 86_400_000;
+    const long = new Date(Date.now() - 3 * day);
+    const name = (pid: number): string =>
+      runName(Date.now() - 3 * day).replace(/-\d+-/, `-${pid}-`);
+    const [ended, running, foreign] = [name(1), name(2), '2024-1215'];
+    for (const dir of [ended, running, foreign]) {
+      mkdirSync(join(base, dir, 'run'), { recursive: true });
+      const logs = [`${dir}/run/01-soak.log`, `${dir}/run`, dir].map((p) => join(base, p));
+      writeFileSync(logs[0] ?? '', 'x');
+      for (const path of logs) utimesSync(path, long, long);
+    }
+    writeFileSync(join(base, running, 'run/01-soak.log'), 'a line of now');
+    steps(() => ({}));
+    const left = readdirSync(base).filter((n) => [ended, running, foreign].includes(n));
+    expect(left.sort()).toEqual([foreign, running].sort());
   });
 
   test('a command that never started has no log: its stderr is the digest', async () => {
@@ -184,6 +234,32 @@ describe('Steps', () => {
     expect(performance.now() - began).toBeLessThan(6000);
   });
 
+  test('a step in a terminal shows how far it is, then leaves one line; to a pipe it is silent', async () => {
+    // The command goes on when its first line was on the screen, however slow the machine is.
+    const drew = join(root, 'drew');
+    const command = `echo "[1/2] a.cpp"; until [ -e '${drew}' ]; do sleep 0.02; done; echo "[2/2] b.cpp"`;
+    const said = async (columns: number): Promise<string> => {
+      const text: string[] = [];
+      const s = new Steps({
+        script: 'bin/t',
+        root,
+        run,
+        env: { LOL_LOGS: join(root, 'progress') },
+        write: (t) => {
+          text.push(t);
+          if (t.includes('a.cpp')) writeFileSync(drew, '');
+        },
+        columns,
+      });
+      await s.step('build', ['sh', '-c', command]);
+      return text.join('');
+    };
+    const drawn = (await said(80)).replaceAll('\r\x1b[K', '<');
+    expect(drawn).toMatch(/^< {2}build \d+s · \[1\/2\] a\.cpp.*< {2}build \d+s\n$/);
+    expect(await said(0)).toBe('');
+    expect(readFileSync(join(root, 'progress/01-build.log'), 'utf8')).toContain('[2/2] b.cpp');
+  });
+
   test('a step cut by Ctrl-C says nothing of red: main prints "interrupted" alone', async () => {
     const stop = new AbortController();
     const fake = fakeRunner(() => {
@@ -215,7 +291,12 @@ describe('Steps', () => {
     await ci.steps.step('build', ['cmake', '--build'], { heavy: true });
     await ci.steps.step('tests', ['ctest']);
     expect(line(ci.fake.calls[0] ?? [])).toBe('cmake --build');
-    expect(readFileSync(join(root, 'sum.md'), 'utf8')).toBe(
+    // Only in CI: on a shared box it would be everybody's.
+    const summary = await ci.steps.summary('green');
+    expect(summary).toMatch(/\(a note before the first step, build 0s( at \d+% cpu)?, tests 0s/);
+    expect(await shared.steps.summary('green')).toContain('(build 0s)');
+    const table = readFileSync(join(root, 'sum.md'), 'utf8').replace(/ at \d+% cpu/g, '');
+    expect(table).toBe(
       '### bin/t\n\n| stage | result | time |\n| --- | --- | --- |\n| build | ok | 0s |\n| tests | ok | 0s |\n',
     );
     expect(out.join('')).toContain('::group::bin/t: build');

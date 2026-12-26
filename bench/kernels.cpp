@@ -286,8 +286,9 @@ std::vector<Case> cases(std::size_t mib) {
                                                      {.head_bytes = text->size() * 2,
                                                       .tail_bytes = text->size() * 2,
                                                       .tail_lines = text->size(),
-                                                      .novelty_window = 256,
-                                                      .always_spill = false});
+                                                      .log_bytes = text->size() * 2,
+                                                      .always_spill = false,
+                                                      .fresh_log = false});
                        constexpr std::size_t kChunk = 64UZ * 1024;
                        for (std::size_t at = 0; at < text->size(); at += kChunk) {
                            (void)cap.feed(std::string_view(*text).substr(at, kChunk));

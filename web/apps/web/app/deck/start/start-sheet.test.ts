@@ -23,6 +23,24 @@ describeStage('start', (it) => {
     expect(it.text('dialog')).not.toContain('box-4');
   });
 
+  test('what a relay says every second changes no choice, and asks no server again', async () => {
+    const chosen = () => it.text('dialog button[aria-expanded="false"]');
+    await it.press('acme/web');
+    await it.press('Do it in several folders');
+    await it.press('acme/infra');
+    await it.press('acme/web, acme/infra');
+    expect(chosen()).toContain('acme/web, acme/infra');
+    const asked = it.asked('box.dirs').length;
+    for (const tokens of [1, 2, 3]) {
+      it.stage().set('home/1', { tokens });
+      await it.settle();
+    }
+    expect(it.asked('box.dirs')).toHaveLength(asked);
+    expect(chosen()).toContain('acme/web, acme/infra');
+    await again();
+    await it.until(() => it.text('dialog').includes('acme/web'));
+  });
+
   test('nothing starts without words', async () => {
     expect(it.button('Start')?.hasAttribute('disabled')).toBe(true);
     await it.key(WHAT, 'Enter');

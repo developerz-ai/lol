@@ -42,7 +42,7 @@ std::string title_text(const TitleState& s) {
         out += std::format(" · {} PR{}", s.prs_open, s.prs_open == 1 ? "" : "s");
     }
     if (s.cost_usd) {
-        out += " · ~" + ui::show::money_short(*s.cost_usd);
+        out += " · " + ui::show::money_short(*s.cost_usd, /*about=*/true);
     }
     return out;
 }

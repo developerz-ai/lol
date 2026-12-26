@@ -1,15 +1,18 @@
 // Terminals: one of our sessions through tmux's control mode, or somebody's own tmux session as
 // `tmux attach` shows it, with their windows, their prefix and their status bar.
-import type { Problem } from '@web/protocol';
-import type { Terminal, TermSink } from '../port';
+import type { TermEnd, Terminal, TermSink } from '../port';
 import { type Line, type Pipe, put, STUCK } from '../ssh/line';
 import { control } from './control';
 import { pace } from './pace';
 
-const OURS = 'tmux -u -L lol -C attach-session -t "=$1"';
+/** With the code of what ran there, when it has ended by itself, as a last line. */
+const OURS = `tmux -u -L lol -C attach-session -t "=$1"
+read -r code 2>/dev/null <~/.lol/web/$1/code && echo "%code $code"`;
 const OTHER = 'exec tmux -u attach-session -t "=$1"';
 
-const LOST: Problem = { code: 'offline', message: 'The connection to the server was lost.' };
+const LOST: TermEnd = {
+  why: { code: 'offline', message: 'The connection to the server was lost.' },
+};
 
 /** What a terminal can have; a page that is just being laid out says 0. */
 const size = (cells: number): number => Math.min(1000, Math.max(2, Math.trunc(cells) || 2));
@@ -27,10 +30,10 @@ export const openTerminal = async (
   sink: TermSink,
 ): Promise<Terminal> => {
   let over = false;
-  const end = (why?: Problem): void => {
+  const end = (how: TermEnd): void => {
     if (over) return;
     over = true;
-    sink.end(why);
+    sink.end(how);
   };
 
   if (!target.ours) {
@@ -54,13 +57,13 @@ export const openTerminal = async (
     channel.on('error', () => undefined);
     channel.on('close', () => {
       going.end();
-      end(ended ? undefined : LOST);
+      end(ended ? {} : LOST);
     });
     return {
       write: (bytes) => {
         if (over || put(channel, bytes)) return;
         going.end();
-        end(STUCK);
+        end({ why: STUCK });
         channel.close();
       },
       resize: (c, r) => channel.setWindow(size(r), size(c), 0, 0),
@@ -88,7 +91,7 @@ export const openTerminal = async (
     send: (command) => {
       if (over || pipe === null || pipe.write(command)) return;
       going.end();
-      end(STUCK);
+      end({ why: STUCK });
       pipe.close();
     },
     data: (bytes) => {
@@ -98,9 +101,9 @@ export const openTerminal = async (
     },
     asked: going.asked,
     answered: going.answered,
-    end: (why) => {
+    end: (how) => {
       going.end();
-      end(why);
+      end(how);
       pipe?.close();
     },
   });
@@ -108,7 +111,7 @@ export const openTerminal = async (
     data: (bytes) => term.feed(bytes),
     end: (code) => {
       going.end();
-      end(code === null ? LOST : undefined);
+      end(code === null ? LOST : {});
     },
     quiet: true, // an empty line would let go of the session
   });

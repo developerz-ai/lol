@@ -32,10 +32,12 @@ describe('the shared vcpkg_installed tree', () => {
   });
   afterEach(() => rmSync(dir, { recursive: true, force: true }));
 
-  const configure = () => {
-    const { VCPKG_INSTALLED_DIR: _, ...env } = process.env;
+  /** `onRunner`: as on GitHub's runners, whatever this one is. */
+  const configure = (onRunner = false) => {
+    const { VCPKG_INSTALLED_DIR: _, GITHUB_ACTIONS: __, ...env } = process.env;
+    const runner = onRunner ? { GITHUB_ACTIONS: 'true' } : {};
     const r = Bun.spawnSync(['cmake', '-B', join(dir, 'b'), dir], {
-      env: { ...env, XDG_CACHE_HOME: join(dir, 'cache') },
+      env: { ...env, ...runner, XDG_CACHE_HOME: join(dir, 'cache') },
     });
     expect(r.exitCode, r.stderr.toString()).toBe(0);
     const said = (name: string) =>
@@ -53,5 +55,13 @@ describe('the shared vcpkg_installed tree', () => {
     expect(second.tree).not.toBe(first.tree);
     expect(second.foo).toBe(`${second.tree}/x64/share/foo`);
     expect(second.mine).toBe('/opt/foo');
+  });
+
+  // Failure first: ccache goes by a header's path, so a patch to one port cost each leg every object.
+  test("on a CI runner the tree is vcpkg's default, under the build dir, whatever changes", () => {
+    writeFileSync(join(dir, 'vcpkg-ports/foo/a.patch'), 'one');
+    expect(configure(true).tree).toBe('');
+    writeFileSync(join(dir, 'vcpkg-ports/foo/a.patch'), 'two');
+    expect(configure(true).tree).toBe('');
   });
 });

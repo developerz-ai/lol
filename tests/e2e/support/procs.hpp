@@ -20,9 +20,6 @@ struct ProcInfo {
 // Every process this user may see. Processes that exit mid-scan are skipped.
 [[nodiscard]] std::vector<ProcInfo> list_processes();
 
-// Processes of session `sid`, except `except` (usually the session leader itself).
-[[nodiscard]] std::vector<ProcInfo> session_members(pid_t sid, pid_t except = 0);
-
 // Every descendant of `root` by parent links, at the moment of the scan.
 [[nodiscard]] std::vector<ProcInfo> descendants_of(pid_t root);
 

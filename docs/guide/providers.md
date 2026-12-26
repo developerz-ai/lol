@@ -2,7 +2,7 @@
 
 A provider is a URL and a key. `lol init` writes them to `~/.lol/config.toml` and checks each one live; you can also write the file by hand. Every recipe below is one table in that file. A key can be the key itself, `"$VAR"` (an environment variable) or `"!pass show name"` (a command that prints it); no `key` line means no key is sent.
 
-lol finds the rest itself: the API format, the model names, their context size, output limit and prices ([how](../idea/02-providers-and-profiles.md#everything-else-automatic)).
+lol [finds the rest itself](../idea/02-providers-and-profiles.md#everything-else-automatic): the API format, the model names, their context size, output limit and prices.
 
 ## Pool your subscriptions and keys
 Two Claude plans, a ChatGPT plan and an API key can work as one provider. [multi-ai-router](https://github.com/developerz-ai/multi-ai-router) is a server you run yourself: you add the accounts to it once, and it gives you one address and one key. When a plan reaches its limit, the router sends the next request to another account that has the model. The logins stay on your server. Pool accounts that are yours to use that way: each plan has its own terms.
@@ -38,7 +38,7 @@ key = "$ROUTER_KEY"
  API
    OpenRouter          cooling until 13:13   $3.10 today
 ```
-How much of a plan's window is used, and what your key used today, comes from a multi-ai-router that tells it (2.99 or newer); an older one shows only which accounts are ready. `/model` has the same facts over each source's models. In a big run the status line shows it too. lol reads it in the background, every 5 minutes while it works, so no request waits for it.
+How much of a plan's window is used, and what your key used today, comes from a multi-ai-router that tells it (2.99 or newer); an older one shows only which accounts are ready. `/model` has the same facts over each source's models. In a big run the status line shows it too. lol reads it in the background, every 5 minutes while it works, so no request waits for it. `/usage` gives the router a moment, and says `not known yet` when it has not answered by then.
 
 **When an account can't go on:**
 
@@ -86,7 +86,7 @@ It uses the coding plan's URL, `https://api.z.ai/api/coding/paas/v4`. Or `lol in
 url = "https://api.deepseek.com"
 key = "$DEEPSEEK_API_KEY"
 ```
-Unlike the four keys on [Start](start.md#give-it-a-key), `DEEPSEEK_API_KEY` is not picked up without this table.
+Unlike the four keys that [need no config](start.md#give-it-a-key), `DEEPSEEK_API_KEY` is not picked up without this table.
 
 ## Ollama
 `lol init`, preset 6, or:

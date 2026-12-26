@@ -55,8 +55,8 @@ export function StartSheet(props: StartSheetProps): JSX.Element {
   const [how, setHow] = createSignal<How>(kept.as ?? 'goal');
   const [picked, setPicked] = createSignal<DeckId | undefined>();
   const [chosen, setChosen] = createSignal<readonly Target[]>([]);
-  /** Chosen by hand here: it goes along to another server. */
-  const [byHand, setByHand] = createSignal(false);
+  /** The folder chosen by hand here, by its name: it goes along to another server. */
+  let byHand: string | undefined;
   const [dirs, setDirs] = createSignal<readonly Dir[] | undefined>();
   const [models, setModels] = createSignal<
     readonly { readonly ref: string; readonly name: string }[] | undefined
@@ -95,14 +95,27 @@ export function StartSheet(props: StartSheetProps): JSX.Element {
     return loads().find(({ box, hasPlace }) => hasPlace && box.state === 'online');
   });
 
+  /** Chosen without asking the server: it told before where work was started there. */
+  const guess = (box: DeckId): readonly Target[] => {
+    const recent = deck.box(box)?.recent ?? [];
+    const dir =
+      byHand !== undefined
+        ? recent.find(({ name }) => name === byHand)
+        : props.dir !== undefined
+          ? recent.find(({ path }) => path === props.dir)
+          : recent[0];
+    return dir === undefined ? [] : [{ is: 'dir', dir: { ...dir, branch: null, usedAt: 0 } }];
+  };
   const readDirs = async (box: DeckId): Promise<void> => {
     try {
       const found = await deck.call(box, 'box.dirs', { box });
       if (boxId() !== box) return;
       setDirs(found);
-      const before = byHand() ? chosen()[0] : undefined;
-      const name = before === undefined ? last.folder : nameOf(before);
-      const first = firstTarget(found, before === undefined ? props.dir : undefined, name);
+      const asked = props.dir ?? deck.box(box)?.recent?.[0]?.path;
+      const first =
+        byHand === undefined
+          ? firstTarget(found, asked, last.folder)
+          : firstTarget(found, undefined, byHand);
       setChosen(first === undefined ? [] : [first]);
     } catch (error) {
       if (boxId() !== box) return;
@@ -110,15 +123,15 @@ export function StartSheet(props: StartSheetProps): JSX.Element {
       setTrouble(problemOf(error));
     }
   };
-  createEffect(
-    () => (online() ? boxId() : undefined),
-    (box) => {
-      if (box === undefined) return;
-      setDirs(undefined);
-      setTrouble(undefined);
-      void readDirs(box);
-    },
-  );
+  // Another one, and not only looked at again: what was chosen stays while the relay talks.
+  const asked = createMemo(() => (online() ? boxId() : undefined));
+  createEffect(asked, (box) => {
+    if (box === undefined) return;
+    setDirs(undefined);
+    setTrouble(undefined);
+    setChosen(guess(box));
+    void readDirs(box);
+  });
 
   const type = (next: string): void => {
     setText(next);
@@ -131,7 +144,7 @@ export function StartSheet(props: StartSheetProps): JSX.Element {
     return isShell() ? [{ is: 'dir', dir: HOME }] : [];
   };
   const ready = (): boolean =>
-    online() && dirs() !== undefined && targets().length > 0 && (isShell() || text().trim() !== '');
+    online() && targets().length > 0 && (isShell() || text().trim() !== '');
 
   const startIn = async (box: DeckId, target: Target): Promise<DeckId> => {
     const dir =
@@ -313,7 +326,7 @@ export function StartSheet(props: StartSheetProps): JSX.Element {
               chosen={chosen()}
               onChange={(next) => {
                 setChosen(next);
-                setByHand(true);
+                byHand = next[0] === undefined ? undefined : nameOf(next[0]);
               }}
               single={isShell()}
             />

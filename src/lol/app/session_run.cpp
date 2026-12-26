@@ -7,6 +7,7 @@
 #include "lol/app/plan_status.hpp"
 #include "lol/app/record_gate.hpp"
 #include "lol/app/redact.hpp"
+#include "lol/app/scratch_left.hpp"
 #include "lol/app/session.hpp"
 #include "lol/app/uncommitted_proof.hpp"
 #include "lol/app/unpushed.hpp"
@@ -28,7 +29,6 @@
 #include <chrono>
 #include <format>
 #include <functional>
-#include <map>
 #include <memory>
 #include <optional>
 #include <ranges>
@@ -168,23 +168,6 @@ asio::awaitable<bool> builds_on(agent::Shell& shell, fs::path cwd, std::string c
     co_return r && r->exit_code == 0;
 }
 
-// Where the copy of a database lies, by its path.
-std::map<std::string, std::string> by_path(const std::vector<DataCopy>& copies) {
-    std::map<std::string, std::string> out;
-    for (const auto& one : copies) {
-        if (!one.copy.empty()) {
-            out.emplace(one.path, one.copy.string());
-        }
-    }
-    return out;
-}
-
-// data_rows() of the databases as they were `before` the run; empty when nobody looked.
-asio::awaitable<std::string>
-data_rows_since(std::optional<DataFiles> before, std::vector<DataCopy> copies, fs::path root) {
-    co_return before ? data_rows(*before, root, by_path(copies)) : std::string{};
-}
-
 // "<fact>: a, b, c, d, e and 2 more.", in lines of 80 columns.
 std::string named(std::string_view fact, std::span<const std::string> names) {
     constexpr std::size_t kColumns = 80;
@@ -295,6 +278,11 @@ std::string data_left(const std::vector<DataChange>& data) {
                          : named("Database files changed since this run began", files);
 }
 
+// The pages it changed that no agent looked at: tests are green on a page that nobody can read.
+std::string pages_unseen(const std::vector<std::string>& pages) {
+    return pages.empty() ? std::string{} : named("Changed, not looked at in a browser", pages);
+}
+
 // `record`, then `after`. A coroutine of its own: a coroutine lambda that captures may outlive what
 // it captured.
 asio::awaitable<void> then(asio::awaitable<agent::EvidenceCollector::Start> record,
@@ -322,7 +310,7 @@ void Session::queue(std::string text, std::string_view typed) {
         const std::scoped_lock lock(agent_mutex_);
         asked_to_remove_.typed(typed);
     }
-    staff_board_->heard(text);
+    staff_board_->heard(typed);
     inbox_->post(agent::Mail{.from = "user", .text = std::move(text), .note = typed.empty()});
 }
 
@@ -382,12 +370,13 @@ void Session::note_sent(const agent::Agent& main, const std::string& model, std:
         return; // no request of its own went out: what the last run sent holds
     }
     const auto& tail = main.system_tail();
+    const auto at = main.sent_at(); // not now: the run may have waited since
     sent_ = Sent{.model = model,
                  .stable = stable,
                  .tail = tail,
                  .told = tail == sent_.tail ? sent_.told : std::string{},
                  .prefix = main.prefix(),
-                 .at = agent::wall_clock_ns()};
+                 .at = at ? std::chrono::nanoseconds{at->time_since_epoch()}.count() : 0};
 }
 
 asio::awaitable<std::expected<void, std::string>>
@@ -638,7 +627,7 @@ Outcome Session::run_input(const std::string& line,
         if (!said) { // blocked: going on by itself would leave out what the user said
             return Outcome{.exit = Exit::stopped, .report = said.error(), .blocked = said.error()};
         }
-        staff_board_->heard(*said);
+        staff_board_->heard(line);
         auto prompt =
             resumed_ ? after_resume(*open, *said, lost_rules(*open)) : after_stop(*open, *said);
         // The judge reads the goal, not the conversation: what the user adds belongs to it.
@@ -662,7 +651,7 @@ Outcome Session::run_input(const std::string& line,
         return Outcome{
             .exit = Exit::stopped, .report = prepared.error(), .blocked = prepared.error()};
     }
-    staff_board_->heard(prepared->prompt);
+    staff_board_->heard(line); // not the page of the command: its CLAUDE.md is no word on a model
     main_tools_.toolbox->state("main")
         .todo.clear(); // the last goal's: compactions would carry it on
     return run({.prompt = std::move(prepared->prompt),
@@ -1004,7 +993,14 @@ Outcome Session::run(Work work) {
         asio::post(recording, [esc] { esc->emit(asio::cancellation_type::terminal); });
     });
     working = &agent;
-    if (auto ok = agent.restore(history_, sent_.model == model ? sent_.prefix : 0); !ok) {
+    const bool same_model = sent_.model == model;
+    const std::chrono::system_clock::time_point sent_at{
+        std::chrono::duration_cast<std::chrono::system_clock::duration>(
+            std::chrono::nanoseconds{sent_.at})};
+    if (auto ok = agent.restore(history_,
+                                same_model ? sent_.prefix : 0,
+                                same_model ? std::optional{sent_at} : std::nullopt);
+        !ok) {
         listen_for_news(); // the agent had taken it over
         return Outcome{.exit = Exit::stopped, .report = ok.error()};
     }
@@ -1149,72 +1145,77 @@ Outcome Session::run(Work work) {
     // The databases that are not as they were: git ignores most, so no diff shows them.
     const auto data_now = [this, &work] {
         const auto& run = work.run.so_far;
-        return run.data ? data_changed(*run.data,
-                                       repo_root_.empty() ? cwd_ : repo_root_,
-                                       by_path(run.copies))
-                        : std::vector<DataChange>{};
+        return data_changed_since(
+            blocking_.get_executor(), run.data, run.copies, repo_root_.empty() ? cwd_ : repo_root_);
     };
     const std::function<asio::awaitable<std::string>()> data = [this, &work] {
         const auto& run = work.run.so_far;
-        return data_rows_since(run.data, run.copies, repo_root_.empty() ? cwd_ : repo_root_);
+        return data_rows_since(
+            blocking_.get_executor(), run.data, run.copies, repo_root_.empty() ? cwd_ : repo_root_);
+    };
+    // The checks as the files are now, and which of them the run broke.
+    const decltype(agent::Judging::checks) checks = [this, run_start] {
+        facts_->began_on(run_start().commit, recorded_work());
+        return judge_checks(checks_now(facts_, blocking_.get_executor()));
     };
     const auto asked = work.prompt;
-    auto result = block_on([](Session& s,
-                              agent::Agent& a,
-                              agent::Goal& g,
-                              agent::Observer& o,
-                              std::string prompt,
-                              bool with_judge,
-                              RecordGate& record,
-                              const agent::EvidenceCollector::Start& from,
-                              std::function<asio::awaitable<std::string>()> loose,
-                              std::function<asio::awaitable<std::string>()> named_hosts,
-                              std::function<asio::awaitable<std::string>()> changed_data,
-                              std::function<asio::awaitable<std::string>()> kept_commits)
-                               -> asio::awaitable<agent::RunResult> {
-        if (!with_judge) {
-            co_return co_await agent::drive(a, g, std::move(prompt), nullptr, o);
-        }
-        // An answer that called nothing is judged too.
-        const auto start = [&record, &from] { return evidence_start(record, from); };
-        agent::EvidenceCollector evidence(*s.shell_, s.cwd_, start);
-        evidence.use_ledger(&s.facts_->ledger()); // the judge asks about the run's own PRs
-        const double spent_before = s.ledger_->totals().cost_usd.value_or(0.0);
-        agent::Judging judging{
-            .judge = *s.judge_,
-            .evidence = evidence,
-            .commands = s.commands_,
-            .running = [&s] { return s.background_work(); },
-            .loosened = std::move(loose),
-            .hosts = std::move(named_hosts),
-            .data = std::move(changed_data),
-            .unpushed = std::move(kept_commits),
-            .checks =
-                [&s] { return judge_checks(checks_now(s.facts_, s.blocking_.get_executor())); },
-            // Ladder rung 3: the planner's model, the strongest auto staff picks. One that is
-            // main's already has had its tries.
-            .strongest =
-                [&s] {
-                    const auto now = s.staff_now();
-                    return now.plan.first() == now.main ? std::string{} : now.plan.first();
-                },
-            .spent =
-                [&s, spent_before] {
-                    return s.ledger_->totals().cost_usd.value_or(0.0) - spent_before;
-                }};
-        co_return co_await agent::drive(a, g, std::move(prompt), &judging, o);
-    }(*this,
-                               agent,
-                               goal,
-                               observer,
-                               std::move(work.prompt),
-                               judged,
-                               tools,
-                               started,
-                               loosened,
-                               hosts,
-                               data,
-                               unpushed));
+    auto result = block_on(
+        [](Session& s,
+           agent::Agent& a,
+           agent::Goal& g,
+           agent::Observer& o,
+           std::string prompt,
+           bool with_judge,
+           RecordGate& record,
+           const agent::EvidenceCollector::Start& from,
+           std::function<asio::awaitable<std::string>()> loose,
+           std::function<asio::awaitable<std::string>()> named_hosts,
+           std::function<asio::awaitable<std::string>()> changed_data,
+           std::function<asio::awaitable<std::string>()> kept_commits,
+           decltype(agent::Judging::checks) known_checks) -> asio::awaitable<agent::RunResult> {
+            if (!with_judge) {
+                co_return co_await agent::drive(a, g, std::move(prompt), nullptr, o);
+            }
+            // An answer that called nothing is judged too.
+            const auto start = [&record, &from] { return evidence_start(record, from); };
+            agent::EvidenceCollector evidence(*s.shell_, s.cwd_, start);
+            evidence.use_ledger(&s.facts_->ledger()); // the judge asks about the run's own PRs
+            const double spent_before = s.ledger_->totals().cost_usd.value_or(0.0);
+            agent::Judging judging{
+                .judge = *s.judge_,
+                .evidence = evidence,
+                .commands = s.commands_,
+                .running = [&s] { return s.background_work(); },
+                .loosened = std::move(loose),
+                .hosts = std::move(named_hosts),
+                .data = std::move(changed_data),
+                .unpushed = std::move(kept_commits),
+                .checks = std::move(known_checks),
+                // Ladder rung 3: the planner's model, the strongest auto staff picks. One that is
+                // main's already has had its tries.
+                .strongest =
+                    [&s] {
+                        const auto now = s.staff_now();
+                        return now.plan.first() == now.main ? std::string{} : now.plan.first();
+                    },
+                .spent =
+                    [&s, spent_before] {
+                        return s.ledger_->totals().cost_usd.value_or(0.0) - spent_before;
+                    }};
+            co_return co_await agent::drive(a, g, std::move(prompt), &judging, o);
+        }(*this,
+                                                          agent,
+                                                          goal,
+                                                          observer,
+                                                          std::move(work.prompt),
+                                                          judged,
+                                                          tools,
+                                                          started,
+                                                          loosened,
+                                                          hosts,
+                                                          data,
+                                                          unpushed,
+                                                          checks));
 
     bool closing = false;
     {
@@ -1395,7 +1396,7 @@ Outcome Session::run(Work work) {
             const auto start = run_start(); // of the run, also when it stopped since
             lines.push_back(block_on(commits_left(run_shell(), cwd_, start.commit, start.at)));
         }
-        const auto changed_data = data_now();
+        const auto changed_data = block_on(data_now());
         const bool cut_short = by_esc || out.exit == Exit::budget;
         // Without git there is nothing to commit to; `changed` names the files. A plain line owes
         // neither a commit nor a push: the user says when.
@@ -1419,20 +1420,19 @@ Outcome Session::run(Work work) {
             copies_text(settle(
                 data_copies_dir(paths_.lol_dir()), work.run.so_far.copies, changed_paths, over)));
         lines.push_back(in_columns(block_on(hosts())));
+        if (!work.plain && !cut_short && !needs_input) { // who types a plain line is there to look
+            lines.push_back(pages_unseen(facts_->unseen_pages()));
+        }
+        lines.push_back(scratch_left(scratch_dir_, run_start().at));
         std::string below;
         for (const auto& line : lines) {
             if (!line.empty()) {
                 below += (below.empty() ? "\n\n" : "\n") + line;
             }
         }
-        if (const auto rows =
-                block_on(loosened_rows(*shell_,
-                                       cwd_,
-                                       run_start(),
-                                       before.loosened,
-                                       cut_short ? kLoosenedWhenCut : kLoosenedShown));
-            !rows.empty()) {
-            below += "\n\nGate loosened by this run:\n" + rows;
+        if (const auto rows = block_on(loosened()); !rows.empty()) {
+            below += "\n\nGate loosened by this run:\n" +
+                     by_file(rows, cut_short ? kLoosenedWhenCut : kLoosenedShown);
         }
         if (!below.empty()) {
             if (cut_short) {

@@ -1,6 +1,7 @@
 // A scripted terminal: echoes, edits a line, and answers a few commands in colour.
+import { posix } from 'node:path';
 import type { LinkEvent } from '@web/protocol';
-import type { Terminal, TermSink } from '../src/box/port';
+import type { TermEnd, Terminal, TermSink } from '../src/box/port';
 import type { Lol } from './lol';
 
 const ESC = '\u001b[';
@@ -32,8 +33,8 @@ class Out {
     else this.sink.data(new TextEncoder().encode(text));
   }
 
-  end(): void {
-    if (!this.closed) this.sink.end();
+  end(how: TermEnd): void {
+    if (!this.closed) this.sink.end(how);
     this.closed = true;
   }
 
@@ -54,12 +55,21 @@ class Out {
 /** A key each: an arrow or a function key is a sequence, any other one character. */
 const KEYS = new RegExp(`${ESC.replace('[', '\\[')}[\\d;]*[A-Za-z~]|[\\s\\S]`, 'gu');
 
-/** Line editing shared by both terminals: enough for typing, backspace and Ctrl+C. */
-const editor = (out: Out, prompt: () => string, entered: (line: string) => void) => {
+/** Line editing shared by both terminals: enough for typing, backspace, Ctrl+C and Ctrl+D. */
+const editor = (
+  out: Out,
+  prompt: () => string,
+  entered: (line: string) => void,
+  /** A program in front takes the key. */
+  taken: (key: string) => boolean = () => false,
+) => {
   let line = '';
   return (bytes: Uint8Array) => {
     for (const key of new TextDecoder().decode(bytes).match(KEYS) ?? []) {
-      if (key === '\r') {
+      if (taken(key)) continue;
+      if (key === '\u0004') {
+        if (line === '') entered('exit');
+      } else if (key === '\r') {
         const done = line;
         line = '';
         out.write('\r\n');
@@ -78,21 +88,44 @@ const editor = (out: Out, prompt: () => string, entered: (line: string) => void)
   };
 };
 
-export const shellTerminal = (
-  host: string,
-  dir: string,
-  cols: number,
-  rows: number,
-  sink: TermSink,
-  exited: () => void,
-): Terminal => {
+export interface ShellEnv {
+  readonly host: string;
+  readonly home: string;
+  readonly dir: string;
+  readonly cols: number;
+  readonly rows: number;
+  readonly later: (millis: number, act: () => void) => void;
+  /** Where it is, and what runs in front, when that changes. */
+  readonly now: (dir: string, runs: string | null) => void;
+  readonly exited: () => void;
+}
+
+const PROGRAMS: Readonly<Record<string, string>> = {
+  htop: `${ESC}2J${ESC}H${blue('htop')} ${dim('q ends it')}\r\n${green('bun')}  48%\r\n${green('lol')}   6%\r\n`,
+};
+
+export const shellTerminal = (sink: TermSink, env: ShellEnv): Terminal => {
+  const { host, home, now } = env;
   const out = new Out(sink);
-  let size = `${cols}x${rows}`;
-  const prompt = () => `${green(`dev@${host}`)}:${blue(dir)}$ `;
+  let { dir } = env;
+  let size = `${env.cols}x${env.rows}`;
+  let runs: string | null = null;
+  const shown = () => (`${dir}/`.startsWith(`${home}/`) ? `~${dir.slice(home.length)}` : dir);
+  const prompt = () => `${green(`dev@${host}`)}:${blue(shown())}$ `;
   const files = ['CHANGELOG.md', 'package.json', 'README.md', blue('src'), blue('tests')];
+  const end = (code: number): void => {
+    out.end({ code });
+    env.exited();
+  };
   const commands: Record<string, (rest: string) => string> = {
-    help: () => 'ls  colors  git  size  flood  echo <text>  clear  exit',
+    help: () =>
+      'ls  cd <folder>  colors  git  size  flood  htop  kill  echo <text>  clear  exit <n>',
     ls: () => files.join('  '),
+    cd: (rest) => {
+      dir = posix.resolve(dir, rest.replace(/^~/, home) || home);
+      now(dir, runs);
+      return '';
+    },
     colors: palette,
     git: () => `On branch ${green('main')}\r\nnothing to commit, working tree clean`,
     size: () => size,
@@ -100,24 +133,39 @@ export const shellTerminal = (
     clear: () => `${ESC}2J${ESC}H`,
     flood: () =>
       Array.from({ length: 5_000 }, (_, i) => `${dim(String(i))} ${'·'.repeat(60)}`).join('\r\n'),
+    /** Later, so that nobody takes it for the answer to Enter. */
+    kill: () => {
+      env.later(3_000, () => end(137));
+      return 'Something else ends this shell in three seconds.';
+    },
   };
   const entered = (line: string) => {
     const [name = '', ...rest] = line.trim().split(/\s+/);
-    if (name === 'exit') {
-      out.end();
-      exited();
-      return;
+    if (name === 'exit') return end(Number(rest[0]) || 0);
+    if (Object.hasOwn(PROGRAMS, name)) {
+      runs = name;
+      out.write(PROGRAMS[name] ?? '');
+      return now(dir, runs);
     }
     const command = Object.hasOwn(commands, name) ? commands[name] : undefined;
     const said = command?.(rest.join(' ')) ?? `${name}: command not found`;
-    out.write(`${name === '' ? '' : `${said}\r\n`}${prompt()}`);
+    out.write(`${name === '' || said === '' ? '' : `${said}\r\n`}${prompt()}`);
+  };
+  const taken = (key: string): boolean => {
+    if (runs === null) return false;
+    if (key === 'q' || key === '\u0003') {
+      runs = null;
+      out.write(`${ESC}2J${ESC}H${prompt()}`);
+      now(dir, runs);
+    }
+    return true;
   };
   out.write(`${dim('A scripted shell. Try: help')}\r\n${prompt()}`);
   return {
     ...out.flow,
-    write: editor(out, prompt, entered),
-    resize: (nextCols, nextRows) => {
-      size = `${nextCols}x${nextRows}`;
+    write: editor(out, prompt, entered, taken),
+    resize: (cols, rows) => {
+      size = `${cols}x${rows}`;
     },
     seen: () => {},
   };

@@ -93,14 +93,19 @@ private:
         if (!request_.system.empty() || !request_.system_tail.empty()) {
             const auto role = q_.developer_role ? "developer" : "system";
             boost::json::object sys{{"role", role}, {"content", detail::whole_system(request_)}};
-            if (cache && !request_.system.empty()) {
+            boost::json::object stable{{"type", "text"}, {"text", request_.system}};
+            const auto unmarked = stable.size();
+            if (cache) {
+                stable["cache_control"] = {{"type", "ephemeral"}};
+            }
+            detail::mark_shared(stable, endpoint_, request_);
+            if (stable.size() > unmarked && !request_.system.empty()) {
                 // The mark ends the stable part; the volatile tail follows it unmarked.
-                sys["content"] = request_.system;
-                mark_cached(sys);
+                boost::json::array content{std::move(stable)};
                 if (!request_.system_tail.empty()) {
-                    sys["content"].as_array().push_back(
-                        {{"type", "text"}, {"text", request_.system_tail}});
+                    content.push_back({{"type", "text"}, {"text", request_.system_tail}});
                 }
+                sys["content"] = std::move(content);
             }
             out.push_back(std::move(sys));
         }
@@ -248,10 +253,13 @@ private:
         return true;
     }
 
+    // The newest call of that id: a result follows its call closely, and some servers number the
+    // calls of each reply from 0.
     std::string_view name_of(std::string_view call_id) const {
+        const auto newest = names_ | std::views::reverse;
         const auto it =
-            std::ranges::find(names_, call_id, &std::pair<std::string, std::string>::first);
-        return it != names_.end() ? std::string_view{it->second} : std::string_view{};
+            std::ranges::find(newest, call_id, &std::pair<std::string, std::string>::first);
+        return it != newest.end() ? std::string_view{it->second} : std::string_view{};
     }
 
     void add_tools(boost::json::object& body) const {
@@ -318,7 +326,9 @@ StopReason map_finish(std::string_view reason) {
     if (reason == "tool_calls" || reason == "function_call") {
         return StopReason::tool_use;
     }
-    if (reason == "length" || reason == "model_context_window_exceeded") {
+    // `model_length` is Mistral's; vLLM ends a reply that repeats itself with `repetition`.
+    if (reason == "length" || reason == "model_context_window_exceeded" ||
+        reason == "model_length" || reason == "repetition") {
         return StopReason::max_tokens;
     }
     if (reason == "content_filter" || reason == "sensitive") {
@@ -328,26 +338,24 @@ StopReason map_finish(std::string_view reason) {
 }
 
 // A finish that is none: the vendor's side failed mid-reply. What came is half a reply, never the
-// model's last word (OpenRouter; z.ai; DeepSeek).
+// model's last word (OpenRouter and Mistral; z.ai; DeepSeek; vLLM, whose engine was paused or
+// went down).
 bool broke_off(std::string_view reason) {
     return reason == "error" || reason == "network_error" ||
-           reason == "insufficient_system_resource" || reason == "aborted";
+           reason == "insufficient_system_resource" || reason == "abort" || reason == "aborted";
 }
 
 // prompt_tokens counts cached input too; split it so Usage::in means uncached input everywhere.
-// Token counts are untrusted: negative ones count as zero, and the cached parts are clamped to
-// the prompt, so the subtraction can neither overflow nor go below zero.
-std::int64_t count_at(const boost::json::object& o, std::string_view key) {
-    return std::max<std::int64_t>(0, json::int_at(o, key).value_or(0));
-}
-
+// The cached parts are clamped to the prompt, so the subtraction cannot go below zero.
 Usage usage_of(const boost::json::object& u) {
+    using detail::count_at;
     const auto prompt = count_at(u, "prompt_tokens");
     std::int64_t cached = count_at(u, "prompt_cache_hit_tokens"); // DeepSeek
     std::int64_t written = 0;
     if (const auto* details = json::object_at(u, "prompt_tokens_details")) {
         cached = std::max(cached, count_at(*details, "cached_tokens"));
-        written = count_at(*details, "cache_write_tokens");
+        written = std::max(count_at(*details, "cache_write_tokens"),
+                           count_at(*details, "cache_creation_input_tokens")); // Alibaba
     }
     cached = std::min(cached, prompt);
     written = std::min(written, prompt - cached);
@@ -426,7 +434,7 @@ private:
                 }
             }
             if (const auto refusal = json::string_at(*delta, "refusal"); !refusal.empty()) {
-                refused_ = true;
+                refusal_ += refusal;
                 out.on_event(TextDelta{refusal});
             }
             if (const auto* legacy = json::object_at(*delta, "function_call")) {
@@ -444,32 +452,34 @@ private:
             }
         }
         if (const auto* error = json::object_at(choice, "error")) { // OpenRouter, mid-reply
-            out.on_event(
-                ProviderError{detail::status_of_error(*error),
-                              boost::json::serialize(boost::json::object{{"error", *error}})});
+            out.on_event(ProviderError{detail::status_of_error(*error),
+                                       json::serialized(boost::json::object{{"error", *error}})});
             return;
         }
         if (const auto reason = json::string_at(choice, "finish_reason"); broke_off(reason)) {
             const auto said = std::format("the provider broke the reply off ({})", reason);
             out.on_event(ProviderError{
-                502, boost::json::serialize(boost::json::object{{"error", {{"message", said}}}})});
+                502, json::serialized(boost::json::object{{"error", {{"message", said}}}})});
         } else if (!reason.empty()) {
             // Some endpoints say "stop" after tool calls; then the calls decide. "length" or
             // "content_filter" win over calls: those calls were cut off.
             auto stop = map_finish(reason);
             if (stop == StopReason::end_turn && !calls_.empty()) {
                 stop = StopReason::tool_use;
-            } else if (stop == StopReason::end_turn && refused_) {
+            } else if (stop == StopReason::end_turn && !refusal_.empty()) {
                 stop = StopReason::refusal;
             }
             close_calls(out);
             if (!details_.empty()) {
                 // Whole now: sent back as it came, it is what the model behind OpenRouter goes on
                 // thinking from (GPT's encrypted reasoning, Gemini's thought signature).
-                const auto kept = boost::json::serialize(std::exchange(details_, {}));
+                const auto kept = json::serialized(std::exchange(details_, {}));
                 out.on_event(ThinkingDelta{.signature = kept});
             }
-            out.on_event(Stop{stop});
+            const bool filtered = map_finish(reason) == StopReason::refusal; // else its own words
+            out.on_event(Stop{.reason = stop,
+                              .category = filtered ? reason : std::string_view{},
+                              .said = refusal_});
         }
     }
 
@@ -538,7 +548,7 @@ private:
             if (const auto* text = args->if_string(); text != nullptr && !text->empty()) {
                 out.on_event(ToolCallArgsDelta{id, *text});
             } else if (args->is_object()) {
-                out.on_event(ToolCallArgsDelta{id, boost::json::serialize(*args)});
+                out.on_event(ToolCallArgsDelta{id, json::serialized(*args)});
             }
         }
     }
@@ -559,7 +569,7 @@ private:
         bool named{}; // the id is the server's, not made up here
     };
 
-    bool refused_ = false;
+    std::string refusal_{}; // the model's own words for no
     bool done_ = false;
 
     std::vector<Call> calls_{};

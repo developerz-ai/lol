@@ -15,6 +15,7 @@
 #include <string>
 #include <string_view>
 #include <utility>
+#include <vector>
 
 namespace lol::tools {
 
@@ -56,24 +57,18 @@ run_web(std::shared_ptr<web::FetchState> state, const Args& args, Ctx& ctx) {
             co_return fail(shaped.error());
         }
         if (clean.contains("look")) {
-            // "desktop" or "phone"; true is taken as "desktop", the shape a model may send.
-            const auto& look = clean.at("look");
-            const bool phone = look.is_string() && look.as_string() == "phone";
-            const bool desktop = (look.is_string() && look.as_string() == "desktop") ||
-                                 (look.is_bool() && look.as_bool());
-            if (!phone && !desktop && !(look.is_bool() && !look.as_bool())) {
-                co_return fail("web: `look` is \"desktop\" (1280×800) or \"phone\" (390×844)");
-            }
-            if (phone || desktop) {
-                const auto& given = clean.at("urls").as_array();
-                if (given.size() != 1) {
-                    co_return fail(
-                        "web: `look` takes one URL (one picture per call): make one call per page");
+            const auto& look = clean.at("look"); // one of the schema's three: repair saw to it
+            std::vector<web::LookAt> pages;
+            for (const auto& url : clean.at("urls").as_array()) {
+                const auto address = web::full_url(url.as_string());
+                if (look != "phone") {
+                    pages.push_back({.url = address, .viewport = web::kDesktop});
                 }
-                co_return co_await web::run_look(web::full_url(given.front().as_string()),
-                                                 phone ? web::kPhone : web::kDesktop,
-                                                 ctx);
+                if (look != "desktop") {
+                    pages.push_back({.url = address, .viewport = web::kPhone});
+                }
             }
+            co_return co_await web::run_look(std::move(pages), ctx);
         }
         co_return co_await web::run_fetch(std::move(state), clean, ctx);
     }
@@ -104,7 +99,7 @@ Tool web::web_tool_on(std::shared_ptr<FetchState> state) {
                 "urls": {"type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems": 20},
                 "queries": {"type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems": 10},
                 "raw": {"type": "boolean", "description": "fetch: the body as is"},
-                "look": {"type": "string", "enum": ["desktop", "phone"], "description": "open one URL in Chrome: outline, console errors, screenshot"},
+                "look": {"type": "string", "enum": ["desktop", "phone", "both"], "description": "open urls in Chrome: outline, console errors, screenshot"},
                 "question": {"type": "string", "description": "fetch: keep only what answers this"},
                 "max": {"type": "integer", "description": "search: results per query, default 8"}
             }

@@ -37,6 +37,7 @@ struct RestoreState {
     std::atomic<bool> owned{false};
     std::atomic<bool> armed{false};
     std::atomic<bool> title_pushed{false};
+    std::atomic<bool> no_escapes{false};
     int fd = -1;  // the input: its mode is restored
     int out = -1; // where the reset bytes go
     termios saved{};
@@ -88,6 +89,9 @@ void restore_terminal(bool cut_off) noexcept {
     // stopped reading cannot hang the exit.
     ::tcsetattr(g_restore.fd, TCSANOW, &g_restore.saved);
     ::tcflush(g_restore.fd, TCIFLUSH); // the rest of a paste is no input for the shell
+    if (g_restore.no_escapes.exchange(false)) {
+        return;
+    }
     // End a synchronized update and bracketed paste, reset colours, show the cursor. Not the scroll
     // margins: lol sets none, and resetting them moves the cursor to the top of the window, over
     // what is there.
@@ -211,25 +215,86 @@ Error io_error(std::string_view what) {
 
 } // namespace
 
-std::expected<void, Error> FdSink::write(std::string_view bytes) {
-    while (!bytes.empty()) {
-        const auto n = ::write(fd_, bytes.data(), bytes.size());
-        if (n < 0) {
-            if (errno == EINTR) {
-                continue;
-            }
-            if (errno == EAGAIN) { // EWOULDBLOCK is EAGAIN on Linux
-                // Left O_NONBLOCK by an earlier program: a full buffer is a wait, not a failure.
-                pollfd out{.fd = fd_, .events = POLLOUT, .revents = 0};
-                if (::poll(&out, 1, -1) >= 0 || errno == EINTR) {
-                    continue;
-                }
-            }
+namespace {
+
+// A write waits this long for a terminal that takes nothing. A slow one takes something sooner.
+constexpr int kPatienceMs = 500;
+// More than this is not kept: the next write waits. Text of days, as frames are not kept.
+constexpr std::size_t kMostBehind = std::size_t{4} << 20U;
+
+} // namespace
+
+FdSink::FdSink(int fd) noexcept : fd_(fd) {
+    std::array<char, 256> name{};
+    if (::ttyname_r(fd, name.data(), name.size()) == 0) {
+        // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): open(2)
+        own_ = ::open(name.data(), O_WRONLY | O_NONBLOCK | O_NOCTTY | O_CLOEXEC);
+    }
+}
+
+FdSink::~FdSink() {
+    // As long as it takes some of it. What a dead terminal does not take has nobody to tell.
+    [[maybe_unused]] const auto rest = put_behind(kPatienceMs);
+    if (own_ >= 0) {
+        ::close(own_);
+    }
+}
+
+std::expected<std::size_t, Error> FdSink::put(std::string_view bytes, int patience_ms) {
+    const int to = own_ >= 0 ? own_ : fd_;
+    std::size_t taken = 0;
+    while (taken < bytes.size()) {
+        const auto n = ::write(to, bytes.data() + taken, bytes.size() - taken);
+        if (n > 0) {
+            taken += static_cast<std::size_t>(n);
+            continue;
+        }
+        if (n < 0 && errno == EINTR) {
+            continue;
+        }
+        if (n < 0 && errno != EAGAIN) { // EWOULDBLOCK is EAGAIN on Linux
             return std::unexpected(io_error("terminal write failed"));
         }
-        bytes.remove_prefix(static_cast<std::size_t>(n));
+        pollfd out{.fd = to, .events = POLLOUT, .revents = 0};
+        const auto ready = ::poll(&out, 1, patience_ms);
+        if (ready == 0) {
+            break;
+        }
+        if (ready < 0 && errno != EINTR) {
+            return std::unexpected(io_error("terminal write failed"));
+        }
     }
+    return taken;
+}
+
+std::expected<void, Error> FdSink::put_behind(int patience_ms) {
+    const auto taken = put(behind_, patience_ms);
+    if (!taken) {
+        return std::unexpected(taken.error());
+    }
+    behind_.erase(0, *taken);
     return {};
+}
+
+std::expected<void, Error> FdSink::write(std::string_view bytes) {
+    if (!behind_.empty()) {
+        behind_ += bytes;
+        return put_behind(behind_.size() > kMostBehind ? -1 : 0);
+    }
+    const auto taken = put(bytes, own_ >= 0 ? kPatienceMs : -1);
+    if (!taken) {
+        return std::unexpected(taken.error());
+    }
+    behind_ = bytes.substr(*taken);
+    return {};
+}
+
+std::expected<bool, Error> FdSink::caught_up() {
+    return put_behind(0).transform([this] { return behind_.empty(); });
+}
+
+std::expected<void, Error> FdSink::catch_up() {
+    return put_behind(-1);
 }
 
 std::size_t FdSink::taken() const {
@@ -375,6 +440,10 @@ Blocking::~Blocking() {
 
 void TerminalGuard::title_pushed(bool pushed) noexcept {
     g_restore.title_pushed.store(pushed);
+}
+
+void TerminalGuard::no_escapes() noexcept {
+    g_restore.no_escapes.store(g_restore.armed.load());
 }
 
 EditorMode::EditorMode() noexcept {

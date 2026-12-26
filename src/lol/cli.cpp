@@ -469,41 +469,43 @@ std::string_view help_text(std::string_view topic) {
     }
     return R"(lol — a coding agent for the terminal: ask it, or give it a goal and walk away
 
-First time: set a provider key, ANTHROPIC_API_KEY, OPENAI_API_KEY,
-OPENROUTER_API_KEY or ZAI_API_KEY, or run `lol init` for any other provider.
-Commit your own work. Then, in your project:
+Commit your own work, then start it in your project. The first time it asks for
+a provider (as `lol init` does), or takes ANTHROPIC_API_KEY, OPENAI_API_KEY,
+OPENROUTER_API_KEY or ZAI_API_KEY from your shell.
 
+  lol                                  type what you want; / lists the commands
   lol "why is the checkout slow?"      answers, or does what you say, and stops
   lol "/goal make the checkout fast"   works until it is done and merged
 
 It runs commands, pushes and merges as you, and never asks for permission.
 
-  lol [prompt]            interactive, in this directory (prompt sent first)
-  lol -p | --print "…"    for scripts: a goal, run to done; prints the report
-  lol -c | --continue     continue the last session here
+Sessions
+  lol -c | --continue     go on with the last session here
   lol -r | --resume [n]   pick a session kept here, or go on with the nth
-  lol --resume=id:<n>     resume exactly session <n>, as a stopped run prints it
-  lol -m | --model <ref>  model: alias | profile/provider/model
-  lol -w | --worktree <n> run in worktree .claude/worktrees/<n>
+  lol --resume=id:<n>     exactly session <n>, as a stopped run prints it
+  lol -m | --model <ref>  another model: an alias, or profile/provider/model
+  lol -w | --worktree <n> work in the worktree .claude/worktrees/<n>
+  lol -- <prompt…>        everything after -- is the prompt, flags too
+
+Scripts
+  lol -p | --print "…"    a goal, run to done; prints the report
   lol --json              with -p: JSON event stream
-  lol --max-cost <usd>    stop at this spend (off unless passed)
-  lol --max-turns <n>     stop after n model turns (off unless passed)
+  lol --max-cost <usd>    stop at this spend
+  lol --max-turns <n>     stop after n model turns
   lol --width <n>         at most n subagents at once (default: by machine)
+  exit: 0 done · 1 stopped · 2 config or provider · 3 budget ·
+        4 needs input: answer with the command it prints
+
+Set-up (lol <subcommand> -h says more)
   lol connect <url> [p]   sign in to a router, as profile p: one link to approve
-  lol init                add or change providers by hand (URL + key)
+  lol init                add, change or remove providers (URL + key)
   lol models [profile]    list the models each provider serves
   lol use [profile]       start on another profile's model, in every repo
   lol update [--pre]      update lol (--pre: to a test version too)
   lol bug [text]          write a bug report for a GitHub issue (sends nothing)
-  lol -- <prompt…>        everything after -- is the prompt, including flags
   lol -v | --version      version
   lol -h | --help         this help
-  lol <subcommand> -h     help for connect, init, models, use, update or bug
 
-Exit codes of -p: 0 done · 1 stopped · 2 config or provider · 3 budget ·
-  4 needs input: it stopped to ask; answer with the command it prints
-
-Inside: /goal /feature /planx /init /resume /model /effort, and / for the rest
 Guide: https://developerz-ai.github.io/lol/guide/
 )";
 }

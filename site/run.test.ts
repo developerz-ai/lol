@@ -43,6 +43,11 @@ test("a clock that ticks flies by, a pause is cut short, a change is shown", () 
   expect(pace(s, 260, 30)).toEqual([30, 260, 260, 260]);
 });
 
+test("a line that has just come stays long enough to be read", () => {
+  const s = cut([screen(0, ["❯ fix"], "a"), screen(300, ["❯ fix", "one"], "b"), screen(600, ["❯ fix", "one"], "c"), screen(900, ["❯ fix", "one", "two"], "d")], "fix", 10);
+  expect(pace(s, 260, 30, 450)).toEqual([450, 450, 260, 450]);
+});
+
 test("a step of the spinner or a clock is a frame every few seconds only", () => {
   const s = cut([
     screen(0, ["❯ fix"], "⠋ 1s"),
@@ -87,7 +92,8 @@ describe("the recording on the landing page", () => {
     });
     test(`${name}: no row is wider than its terminal, and it plays in under 15 s`, () => {
       for (const line of text.split("\n")) expect(Bun.stringWidth(line)).toBeLessThanOrEqual(s.cols);
-      expect(pace(s).reduce((a, b) => a + b, 0)).toBeLessThan(15_000);
+      const delays = JSON.parse(screenHtml(s, name).match(/json">(.*)<\/script>/)?.[1] ?? "").frames.map((f: number[]) => f[0]);
+      expect(delays.reduce((a: number, b: number) => a + b, 0)).toBeLessThan(15_000);
     });
   }
   test("the page holds the last screen as text, and marks the task and what to read", () => {

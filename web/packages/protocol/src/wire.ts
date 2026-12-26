@@ -105,11 +105,19 @@ export interface Calls {
   'session.start': {
     in: {
       readonly box: string;
+      /** The whole path, or from home: `~`, `~/notes`. */
       readonly dir: string;
+      /**
+       * A session on this box: starts in the folder that one is in now, after every `cd`, as a split
+       * does. `dir` counts where nobody can tell, as when that one is off the list, and on a relay
+       * that does not know this. Where that folder is gone too it starts at home.
+       */
+      readonly like?: string;
       readonly kind: SessionKind;
       /** The first line, as typed at lol's prompt: `/goal …`, or a message. */
       readonly line?: string;
       readonly model?: string;
+      /** A lol: this shell is closed with it. A shell here stands for the lol it is beside, if any. */
       readonly beside?: string;
     };
     out: Session;
@@ -144,7 +152,12 @@ export interface Calls {
   /** Ends it and takes it off the list. A queued one is dropped. */
   'session.close': { in: { readonly session: string }; out: null };
 
-  /** Attaches a terminal to a session's tmux. Its number heads the binary frames both ways. */
+  /**
+   * Attaches a terminal to a session's tmux. Its number heads the binary frames both ways. All of a
+   * box share its SSH connection; where the server takes no more on one (sshd: ten), the relay opens
+   * another. Refused with `too_many` when the member has 32 open on all pages, and with `busy` when
+   * the server is full: closing one makes room for the next.
+   */
   'term.open': {
     in: { readonly session: string; readonly cols: number; readonly rows: number };
     out: { readonly term: number };
@@ -229,7 +242,17 @@ export type Push =
       readonly to: number;
       readonly events: readonly LinkEvent[];
     }
-  | { readonly t: 'term.end'; readonly term: number; readonly why?: Problem }
+  | {
+      readonly t: 'term.end';
+      readonly term: number;
+      /** What ran in it ended by itself, with this exit code: `exit`, Ctrl+D. The session goes too. */
+      readonly code?: number;
+      /**
+       * It was cut off: with the code `offline` the session goes on there, and can be opened again
+       * when the box is back. With neither, somebody closed it.
+       */
+      readonly why?: Problem;
+    }
   | { readonly t: 'provider'; readonly provider: Provider }
   | { readonly t: 'provider.gone'; readonly name: string }
   | { readonly t: 'provider.failed'; readonly url: string; readonly why: Problem };

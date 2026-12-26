@@ -51,7 +51,11 @@ public:
     // nullopt: no rule matched; true: ignored; false: re-included by a `!` rule. Last match wins.
     [[nodiscard]] std::optional<bool> match(std::string_view rel, bool is_dir) const;
 
-    [[nodiscard]] bool empty() const noexcept { return rules_.empty(); }
+    [[nodiscard]] bool empty() const noexcept { return rules_.empty() && !rg_differs_; }
+
+    // A line of the file means something else to rg than to git: a lone `!` (nothing to git; to rg
+    // it brings back every name) or a class with a name in it (`[[:digit:]]`).
+    [[nodiscard]] bool rg_differs() const noexcept { return rg_differs_; }
 
 private:
     enum class Shape : std::uint8_t {
@@ -70,9 +74,10 @@ private:
         bool anchored = false;
     };
 
-    [[nodiscard]] static bool hit(const Rule& rule, std::string_view rel);
+    [[nodiscard]] static bool hit(const Rule& rule, std::string_view rel, std::string_view name);
 
     std::vector<Rule> rules_;
+    bool rg_differs_ = false;
 };
 
 // Directory names never entered below the walk root, tracked or not (dependency trees, caches,
@@ -117,8 +122,12 @@ private:
 // the callback is.
 inline constexpr std::size_t kWalkAhead = std::size_t{1} << 16U;
 
-// Whose ignore files (`.gitignore`, `.ignore`) a walk goes by: the root's and those below it, with
-// those above the root and info/exclude (`all`) or without (`own`), or nobody's.
+// The files a directory hides others with, each over those before it wherever they lie, as rg has
+// it: git's, `.ignore`, which every search tool since ag reads, and rg's own.
+[[nodiscard]] std::span<const char* const> ignore_files() noexcept;
+
+// Whose ignore files a walk goes by: the root's and those below it, with those above the root and
+// info/exclude (`all`) or without (`own`), or nobody's.
 enum class Rules : std::uint8_t { all, own, none };
 
 struct WalkEntry {
@@ -165,13 +174,50 @@ struct WalkOptions {
     std::atomic<std::size_t>* held_back = nullptr;
 };
 
+// Names for a note: how many there are, and the first few of them in order. A tree with 100,000
+// such names costs a count.
+struct FirstFew {
+    static constexpr std::size_t kNamed = 5;
+    std::size_t count = 0;
+    std::vector<std::string> names{};
+
+    void add(std::string_view name);
+    void add(const FirstFew& more);
+    [[nodiscard]] std::string list() const; // "a, b and 7 more"
+};
+
+// The newest `most` files of a walk and how many it saw: the oldest one kept is on top of a heap,
+// so a tree of any size costs `most` entries.
+class NewestFiles {
+public:
+    struct File {
+        std::string path;
+        std::int64_t mtime_ns = 0;
+    };
+
+    explicit NewestFiles(std::size_t most) : most_(most) {}
+
+    void add(std::string_view path, std::int64_t mtime_ns);
+
+    [[nodiscard]] std::size_t seen() const noexcept { return seen_; }
+
+    // Newest first, those of one time by path. Takes them out.
+    [[nodiscard]] std::vector<File> take();
+
+private:
+    std::size_t most_;
+    std::size_t seen_ = 0;
+    std::vector<File> heap_;
+};
+
 struct WalkStats {
     std::size_t files = 0;
     std::size_t unreadable = 0; // directories, and files `prepare` threw on: said, never dropped
-    std::vector<std::string> pruned{}; // prunable dirs left out because git tracks nothing there
+    FirstFew pruned{};          // prunable dirs left out because git tracks nothing there
     // What an ignore file hides: files `keep` takes in the directories walked, and directories
     // `enter` names (with a `/`; "" is the root).
-    std::vector<std::string> ignored{};
+    FirstFew ignored{};
+    bool rg_differs = false;    // IgnoreRules::rg_differs of an ignore file it went by
     std::size_t peak_ahead = 0; // the most entries ever listed and not yet emitted
 };
 
@@ -197,9 +243,9 @@ WalkStats walk(const WalkOptions& options, const std::function<bool(const WalkEn
 // those files alone, never the tree below the root.
 [[nodiscard]] bool root_ignored(const WalkOptions& options);
 
-// "N dirs pruned: build, a/dist, … (…)" (at most 5 named), or "" when none was; the tools show
+// "N dirs pruned: build, a/dist and 7 more (…)", or "" when none was; the tools show
 // it in brackets.
-[[nodiscard]] std::string pruned_note(const std::vector<std::string>& pruned);
+[[nodiscard]] std::string pruned_note(const FirstFew& pruned);
 
 // lol's own state dir (~/.lol: provider keys, sessions, logs) as $HOME spells it and with links
 // resolved; empty without HOME. A dotfiles repo at $HOME holds it: every walk skips it, and read,

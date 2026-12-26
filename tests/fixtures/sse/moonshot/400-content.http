@@ -1,0 +1,4 @@
+HTTP/1.1 400 Bad Request
+content-type: application/json
+
+{"error":{"type":"content_filter","message":"The request was rejected because it was considered high risk"}}

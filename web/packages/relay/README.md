@@ -14,7 +14,7 @@ It looks whether the ports are free, puts Docker there when there is none, start
 
 | To | Do |
 |---|---|
-| update | run the same line again. Data, password and settings stay |
+| update | run the same line again. Data, password and settings stay, the old image goes |
 | set something | put it before `sh`: `curl … \| RELAY_HOST=relay.example.com sh`. It is kept for the next time; an empty value (`RELAY_NAME= sh`) clears it |
 | see the join link again | `docker exec lol-relay relay join` |
 | set somebody up from the console | `docker exec -i lol-relay relay setup <github login> < me.json`: see below |
@@ -80,7 +80,7 @@ When a certificate is refused, `relay join` says why instead of printing a link,
 |---|---|
 | Replicas | **one**, strategy `Recreate`: SQLite has one writer, and two relays would work on the same servers twice |
 | Volume | `/data`. The relay does not chown: `fsGroup: 10001` |
-| Security | uid and gid 10001, read-only root, all capabilities dropped, no privilege escalation. It writes `/data` and `/tmp` (an `emptyDir`) |
+| Security | uid and gid 10001, read-only root, all capabilities dropped, no privilege escalation, as `relay.sh` starts it too. It writes `/data` and `/tmp` (an `emptyDir`) |
 | Probes | live `/healthz`, ready `/readyz` (503 from `SIGTERM` on). Neither waits for the hub |
 | Stop | at most 5 s; a grace period of 15 s is plenty. What runs on the servers goes on |
 | Secrets | `RELAY_PASSWORD` and `RELAY_SECRET` from a secret, as value or `_FILE` |
@@ -98,10 +98,11 @@ What one can take from the others is bounded:
 | an address | 32 such sockets; after five that sent what no page does it gets 429, for 2 s, then up to a minute |
 | a member | 20 connected pages and, over all of them, 32 MB nobody has read yet and 32 open terminals: over that the page that lags most is let go, and comes back by itself; when none lags, one more terminal is refused |
 | a member | 2 MB sent at once from all pages, then 256 KB a second; over that the page that sent it is closed |
+| a member | 4 files on their way, in parts of 1 MB, 8 parts read at a time |
 | a member | 20 followed sessions, 6 reads on their servers at a time, 16 MB of what sessions say about themselves (`src/box/bounds.ts`) |
 | a member | 100 servers, 50 providers, 2 model lists read at once (4 MB each), 10,000 models, 20 push messages on their way |
 
-Measured in the image at 512 MB (2026-12-25), each with one member who means harm and 20 pages or 32 terminals of a server that does: 365 MB at most, and `/healthz` answers in 4 ms, at worst in 0.8 s. Idle it takes 13 MB.
+Measured in the image at 512 MB (2026-12-25), each with one member who means harm and 20 pages or 32 terminals of a server that does: 365 MB at most, and `/healthz` answers in 4 ms, at worst in 0.8 s. Idle it takes 10 MB.
 
 ## What it stores
 
@@ -118,10 +119,11 @@ Measured in the image at 512 MB (2026-12-25), each with one member who means har
 | `src/member.ts`, `src/pages.ts`, `src/page.ts` | what is live for a member; the bound over all their pages; what goes to one page, and what waits while it is slow |
 | `src/store/`, `src/secret.ts` | the tables, the seal |
 | `src/providers/`, `src/notify.ts`, `src/uploads.ts` | providers and the router sign-in, push messages, files in parts |
-| `src/box/` | everything that touches SSH; `port.ts` is the line between |
-| `dev/` | the same server with scripted servers behind it |
+| `src/box/` | everything that touches SSH; `port.ts` is the line between. `ssh/line.ts` keeps the connection, `ssh/trunk.ts` the channels on it |
+| `dev/` | the same server with scripted servers behind it; the soak |
 
 ```sh
+bun web/packages/relay/dev/soak.ts   # a minute of servers that are cut or stand still and pages that come and go: 1 when something stays
 bun web/packages/relay/dev/fake-relay.ts --port 4100 --scenario busy   # empty, trouble; --join, --pace 0.1
 cd web && bun test ./packages/relay
 docker buildx build -f docker/relay.Dockerfile --build-arg BUILD_ID=$(git rev-parse HEAD) .   # from web/

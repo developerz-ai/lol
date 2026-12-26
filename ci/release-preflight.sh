@@ -3,7 +3,9 @@
 #   sh ci/release-preflight.sh vX.Y.Z      (in a full clone, origin/main fetched; GITHUB_REPOSITORY, GH_TOKEN)
 # The tag is a version lol releases, annotated, on main, its commit green in ci.yml there, its
 # release build on main not red and not still running (the tag's build takes that one's objects:
-# 2 minutes, not 8), and not published yet (a published version is never tagged again).
+# 2 minutes, not 8), not published yet (a published version is never tagged again), and above every
+# published one: `lol update --pre` takes the highest there is, in the `verify` job as at home, so a
+# lower one would be out before `verify` turned red.
 # Exit codes: 0 the tag may be released · 1 it may not (the reason is printed) · 64 usage
 set -eu
 tag=${1:?usage: release-preflight.sh <tag>}
@@ -39,4 +41,11 @@ case $out in
 *"HTTP 404"*) ;;
 *) fail "cannot tell whether it is published: $out" ;;
 esac
+# SemVer's order is jq's own: numbers below words, a shorter list below a longer, a release above its rcs.
+newer=$(gh api "repos/$repo/releases?per_page=100" --jq '
+    def key: ltrimstr("v") | split("-") | (.[0] | split(".") | map(tonumber)) +
+        if length > 1 then [0, (.[1:] | join("-") | split(".") | map(tonumber? // .))] else [1] end;
+    map(select(.draft | not) | .tag_name | select(key > ("'"$tag"'" | key))) | max_by(key) // empty') ||
+    fail "cannot list the releases: gh api repos/$repo/releases"
+[ -z "$newer" ] || fail "$newer is published and newer: tag a version above it"
 echo "release-preflight: $tag ok ($sha, ci.yml green on main)"

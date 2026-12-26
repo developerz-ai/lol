@@ -1,7 +1,6 @@
 import { afterAll, expect, setDefaultTimeout, test } from 'bun:test';
 import { Duplex } from 'node:stream';
-import type { Problem } from '@web/protocol';
-import type { Terminal } from '../port';
+import type { TermEnd, Terminal } from '../port';
 import type { Line } from '../ssh/line';
 import { startBox, type TestBox } from '../testing/box';
 import { closeLeft } from '../testing/sshd';
@@ -15,7 +14,7 @@ const encoder = new TextEncoder();
 
 const watch = () => {
   let text = '';
-  const ends: (Problem | undefined)[] = [];
+  const ends: TermEnd[] = [];
   let wake = (): void => undefined;
   let tell = (_bytes: number): void => undefined;
   const wait = async (done: () => boolean): Promise<void> => {
@@ -31,8 +30,8 @@ const watch = () => {
       wake();
       tell(text.length);
     },
-    end: (why?: Problem) => {
-      ends.push(why);
+    end: (how: TermEnd) => {
+      ends.push(how);
       wake();
     },
     ends,
@@ -70,7 +69,7 @@ test('a lost connection ends a terminal with its reason, a closed one without a 
   box.sshd.cut();
   await lost.over();
   expect(lost.ends).toEqual([
-    { code: 'offline', message: 'The connection to the server was lost.' },
+    { why: { code: 'offline', message: 'The connection to the server was lost.' } },
   ]);
   expect(closed.ends).toEqual([]);
 });
@@ -95,15 +94,28 @@ test('what is typed gets there, and what scrolled by before is in the scrollback
   for (const n of [1, 100, 200]) expect(lines).toContain(String(n));
 });
 
-test('the end of the shell is the end of its terminal', async () => {
+test('the end of the shell is the end of its terminal, with its code', async () => {
   await using box = await startBox();
-  const { target } = await shell(box);
+  for (const code of [0, 3]) {
+    const { target } = await shell(box);
+    const page = watch();
+    const term = await openTerminal(box.line, target, 80, 24, page);
+    await page.shows('$');
+    term.write(encoder.encode(`exit ${code}\r`));
+    await page.over();
+    expect(page.ends).toEqual([{ code }]);
+  }
+});
+
+test('a session that somebody closes ends its terminals without a code', async () => {
+  await using box = await startBox();
+  const { id, target } = await shell(box);
   const page = watch();
-  const term = await openTerminal(box.line, target, 80, 24, page);
+  await openTerminal(box.line, target, 80, 24, page);
   await page.shows('$');
-  term.write(encoder.encode('exit\r'));
+  await box.sessions.end(id);
   await page.over();
-  expect(page.ends).toEqual([undefined]);
+  expect(page.ends).toEqual([{}]);
 });
 
 test("somebody's own tmux session is shown as they have it", async () => {
@@ -119,7 +131,7 @@ test("somebody's own tmux session is shown as they have it", async () => {
   await page.shows('wide 700');
   await box.sshd.shell('tmux kill-session');
   await page.over();
-  expect(page.ends).toEqual([undefined]);
+  expect(page.ends).toEqual([{}]);
 });
 
 test('a paused terminal tells nothing until it goes on', async () => {
@@ -162,7 +174,7 @@ test('a terminal whose server takes nothing in ends and says why', async () => {
       term.write(new Uint8Array(64 * 1024).fill(120));
       await new Promise((resolve) => setImmediate(resolve));
     }
-    expect(seen.ends).toMatchObject([{ code: 'stuck' }]);
+    expect(seen.ends).toMatchObject([{ why: { code: 'stuck' } }]);
   };
   const seen = watch();
   const ours = await openTerminal(box.line, target, 80, 24, seen);

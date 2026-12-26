@@ -187,7 +187,7 @@ bool edits(const provider::ToolCall& call) {
 
 std::string call_summary(const provider::ToolCall& call) {
     for (const auto* key :
-         {"command", "path", "pattern", "query", "action", "tool", "role", "to"}) {
+         {"command", "path", "paths", "pattern", "query", "action", "tool", "role", "to"}) {
         if (const auto v = arg(call, key); !v.empty()) {
             return agent::opening(v, 120);
         }
@@ -412,6 +412,59 @@ std::optional<EditFact> edit_fact(const provider::ToolCall& call,
     return fact;
 }
 
+std::vector<EditFact> edited_files(const provider::ToolCall& call,
+                                   const provider::ToolResult& result) {
+    auto fact = edit_fact(call, result);
+    if (!fact) {
+        return {};
+    }
+    if (!fact->path.empty()) {
+        return {std::move(*fact)};
+    }
+    std::vector<EditFact> out;
+    const auto name = [&](std::string path) { // the lines go to the first
+        out.push_back({.path = std::move(path),
+                       .added = std::exchange(fact->added, 0),
+                       .removed = std::exchange(fact->removed, 0)});
+    };
+    for (const auto part : std::views::split(printed_by(result.content), '\n')) {
+        const std::string_view row(part); // `  src/a.cpp: 3`, then what was left out
+        if (row.starts_with("  … and ")) {
+            name(arg(call, "paths"));
+        } else if (const auto colon = row.rfind(": "); row.starts_with("  ") && colon != row.npos) {
+            name(std::string(row.substr(2, colon - 2)));
+        }
+    }
+    return out;
+}
+
+bool on_a_page(std::string_view path) {
+    static constexpr std::array<std::string_view, 24> kSeen{
+        "astro", "blade.php", "cshtml", "css",    "ejs",  "erb",   "haml", "hbs",
+        "htm",   "html",      "j2",     "jinja",  "jsx",  "less",  "pug",  "liquid",
+        "razor", "sass",      "scss",   "svelte", "slim", "templ", "tsx",  "vue"};
+    static constexpr std::array<std::string_view, 9> kElsewhere{
+        "__tests__", "doc", "docs", "e2e", "fixtures", "spec", "test", "testdata", "tests"};
+    bool served = false;
+    for (auto rest = path; rest.contains('/');) {
+        const auto dir = rest.substr(0, rest.find('/'));
+        rest.remove_prefix(dir.size() + 1);
+        if (std::ranges::contains(kElsewhere, dir)) {
+            return false;
+        }
+        served = served || dir == "static" || dir == "public";
+    }
+    const auto name = path.substr(path.rfind('/') + 1); // npos + 1 = 0: all of it
+    if (name.contains(".test.") || name.contains(".spec.") || name.contains(".stories.")) {
+        return false;
+    }
+    const auto is = [name](std::string_view ending) {
+        return name.size() > ending.size() && name.ends_with(ending) &&
+               name[name.size() - ending.size() - 1] == '.';
+    };
+    return std::ranges::any_of(kSeen, is) || (served && is("js"));
+}
+
 namespace {
 
 // `cd app`, `rc=$?`, `echo "exit $rc"`: known not to, not guessed.
@@ -422,6 +475,21 @@ bool writes_nothing(std::string_view command) {
     const auto program = program_of(words);
     return command.find_first_of(">(`") == command.npos &&
            (program.empty() || std::ranges::contains(kSilent, program.front()));
+}
+
+// `do make test` → `make test`: the check is the same one in a loop.
+std::string_view past_keywords(std::string_view command) {
+    static constexpr std::array<std::string_view, 9> kKeywords{
+        "do ", "then ", "else ", "if ", "elif ", "while ", "until ", "{ ", "! "};
+    for (;;) {
+        const auto* const found = std::ranges::find_if(
+            kKeywords, [command](std::string_view word) { return command.starts_with(word); });
+        if (found == kKeywords.end()) {
+            return command;
+        }
+        command.remove_prefix(found->size());
+        command.remove_prefix(std::min(command.find_first_not_of(' '), command.size()));
+    }
 }
 
 } // namespace
@@ -535,11 +603,11 @@ std::vector<CheckFact> check_facts(const provider::ToolCall& call,
             const auto weight = tools::weigh(commands[i].text, {});
             const bool suite = script.any || weight == tools::Weight::heavy;
             const bool heavy = suite || weight == tools::Weight::small;
-            if (!heavy && in_pipe) {
+            if ((!heavy && in_pipe) || exits.left_out(i)) {
                 continue;
             }
             const bool moved = places.empty() || places.back().dir != where;
-            const auto name = heavy ? without_redirects(text) : text;
+            const auto name = heavy ? without_redirects(past_keywords(text)) : text;
             const auto there = moved ? in(where, name) : name;
             add(all.name, moved && !places.empty() && there == name ? "cd . && " + name : there);
             if (moved) {

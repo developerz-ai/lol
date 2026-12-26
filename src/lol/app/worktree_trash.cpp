@@ -35,10 +35,10 @@ constexpr std::chrono::hours kStaysWhole{24};
 constexpr std::size_t kNamed = 5; // of the files that stay, in the log's line
 constexpr std::string_view kCutShort = "cut short as lol ended: the next pass goes on";
 
-// What git keeps of a worktree at rest (.git/worktrees/<name>/), and lol's mark that its setup
-// ran. Any other name there is something only that record holds: a merge, a rebase or a bisect that
-// is open, a lock, submodules, settings of its own.
-constexpr std::array<std::string_view, 11> kRecordAtRest{"COMMIT_EDITMSG",
+// What git keeps of a worktree at rest (.git/worktrees/<name>/), and lol's marks that it was made
+// ready. Any other name there is something only that record holds: a merge, a rebase or a bisect
+// that is open, a lock, submodules, settings of its own.
+constexpr std::array<std::string_view, 12> kRecordAtRest{"COMMIT_EDITMSG",
                                                          "FETCH_HEAD",
                                                          "HEAD",
                                                          "MERGE_RR",
@@ -48,7 +48,8 @@ constexpr std::array<std::string_view, 11> kRecordAtRest{"COMMIT_EDITMSG",
                                                          "gitdir",
                                                          "index",
                                                          "logs",
-                                                         "lol-setup-done"};
+                                                         "lol-setup-done",
+                                                         "lol-submodules-done"};
 
 // Are the bytes of `name` in the directory `dir` the git object `oid`? A link's are its target.
 bool holds_blob(int dir, const std::string& name, const struct stat& st, std::string_view oid) {

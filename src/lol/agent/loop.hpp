@@ -92,6 +92,8 @@ struct Services {
     HandOver* hand_over = nullptr;     // null = this agent's work has one phase
     Progress* progress = nullptr; // plan, work done and PRs pinned at a compaction; null = none
     std::function<std::chrono::steady_clock::time_point()> now{}; // unset = steady_clock (tests)
+    std::function<std::chrono::system_clock::time_point()>
+        wall_now{}; // unset = system_clock (tests)
 
     // --max-cost, in USD, and what is left of it now.
     struct Cap {
@@ -134,8 +136,6 @@ inline constexpr std::size_t kSeenResultsKept = 4096; // past it, nothing more i
 inline constexpr std::int64_t kCompactGrowthPercent = 10;
 // A request the window refused is compacted and sent again this often, tighter each time.
 inline constexpr int kOverflowTries = 2;
-// How long a provider keeps a prompt cache warm: a gap past it makes the prefix cold anyway.
-inline constexpr std::chrono::minutes kCacheTtl{5};
 // Steps in a row in which no call ran (refused, malformed, cut) end the turn; one whose calls were
 // cut at the output limit counts double: it paid for a whole reply.
 inline constexpr int kDeadSteps = 8;
@@ -176,11 +176,19 @@ public:
     // Resume (-c/-r): seeds the history from the store. Only before the first run: a live
     // history is never swapped underneath the loop. `prefix`: prefix() of the agent that sent it
     // last; behind the same prompt and tools its signed thinking still holds. 0: nobody knows, and
-    // it goes.
-    [[nodiscard]] std::expected<void, std::string> restore(provider::Messages history,
-                                                           std::uint64_t prefix = 0);
+    // it goes. `sent_at`: when that agent last sent it, to the model this one starts with; behind
+    // the same prefix the vendor may still have it cached. Unset: nobody knows, so it has not.
+    [[nodiscard]] std::expected<void, std::string>
+    restore(provider::Messages history,
+            std::uint64_t prefix = 0,
+            std::optional<std::chrono::system_clock::time_point> sent_at = std::nullopt);
 
     [[nodiscard]] std::uint64_t prefix() const { return prefix_; }
+
+    // When the last reply behind that prefix began; unset: none did.
+    [[nodiscard]] std::optional<std::chrono::system_clock::time_point> sent_at() const {
+        return sent_at_;
+    }
 
     // What its next request carries besides the messages: model, system, tools, thinking, session.
     // A summary on the same model, and a /compact between two runs, ask with the same, so the
@@ -196,11 +204,6 @@ public:
     // agent stays cancelled (run returns at once) until clear_cancel: Esc stops a whole drive,
     // and an agent cancelled while it waited for a slot never starts.
     [[nodiscard]] boost::asio::awaitable<TurnEnd> run(std::string user_text);
-    // The report at the end of a run whose work is accepted: one request, and no call in its reply
-    // runs. Mail and what the user types meanwhile stay unread, for the next run. The error says
-    // why there is none.
-    [[nodiscard]] boost::asio::awaitable<std::expected<std::string, std::string>>
-    closing_report(std::string ask);
     // Waits until a background agent, a `pr` wait or a command started in this run, or since the
     // session began, reports. True: it is in the conversation as the next turn, and run({}) goes on
     // with it, whatever comes between the two. False: nothing is left to wait for, or an Esc came
@@ -300,7 +303,8 @@ private:
     // system prompt). When they differ from the last run's, no thinking made behind those is
     // replayed.
     void take_tools();
-    // Nothing cached would survive anyway: no request yet, a gap past kCacheTtl, another model.
+    // Nothing cached would survive anyway: no request yet, a gap past cache_life(), another model
+    // or another prefix.
     [[nodiscard]] bool cache_cold() const;
     [[nodiscard]] std::chrono::steady_clock::time_point now() const;
     // Compacts where Services::hand_over says the next phase begins. Never ends the turn.
@@ -320,8 +324,6 @@ private:
     boost::asio::awaitable<TurnEnd> run_on_strand(std::string user_text);
     // Model and tools in turn until the turn ends; what it reports on the way goes into `report`.
     boost::asio::awaitable<TurnEnd> take_turns(Report& report);
-    boost::asio::awaitable<std::expected<std::string, std::string>>
-    close_on_strand(std::string ask);
     // One request, to the agent's model, else to the next of its list.
     struct Asked;
     boost::asio::awaitable<Asked> ask_model(provider::Request& req);
@@ -410,8 +412,10 @@ private:
     std::shared_ptr<boost::asio::cancellation_signal> cancel_signal_ =
         std::make_shared<boost::asio::cancellation_signal>();
     std::uint64_t prefix_ = 0; // fnv1a of the system prompt and tools last sent
-    // The last request, for whether its cache is still warm; unset = none sent yet.
-    std::optional<std::chrono::steady_clock::time_point> sent_at_{};
+    // When the last reply behind this prefix began, for whether its cache is still warm; unset =
+    // none did. Not when the call was made: an outage is waited out inside it. Wall time: a lol
+    // that was stopped, and a laptop that was asleep, count.
+    std::optional<std::chrono::system_clock::time_point> sent_at_{};
     std::string sent_model_{};
     std::string cut_text_;         // their text, for the reply that continues them
     std::int64_t reply_limit_ = 0; // what a reply may take after longer ones were cut off; 0 = all
@@ -450,6 +454,11 @@ private:
     int quiet_ = 0;        // steps since its last edit
     bool edited_ = false;
     bool proven_told_ = false; // since its last edit
+    // May Services::proven say yes now? Not after a no, until a command passed or news came: with a
+    // red check left standing, git would be asked at every step.
+    bool proof_moved_ = true;
+    bool pictures_ = false;         // history_ may hold some
+    bool content_left_out_ = false; // the last output was refused, and it was asked without it
     std::size_t open_items_ =
         0;                     // of the last todo list it sent after an edit; older ones are plans
     bool asked_empty_ = false; // an empty final reply was asked again once

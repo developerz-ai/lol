@@ -1,46 +1,10 @@
 #!/usr/bin/env bash
-# Memory tools over the debug build of the unit tests (or of lol itself).
-#
-# Usage: bin/mem valgrind  [catch2 test spec]   memcheck: errors and definite leaks fail the run
-#        bin/mem heaptrack [catch2 test spec]   heap profile; prints the summary and the data file
-#        bin/mem <tool> --lol [lol args]        run lol instead of the tests
-#   Sanitizer builds already catch most of this (bin/check); these give a second, uninstrumented
-#   opinion and allocation profiles. Data files go to tmp/lol/. LOL_SEAT=<name>
-#   builds in build/debug@<name>.
-#
-# Exit codes: 0 clean · 75 the tool or vcpkg is missing · other: errors found or the build failed
+# Memory tools (valgrind, heaptrack) over the debug build of the unit tests, or of lol.
+# The logic is scripts/mem.ts; `bin/mem -h` prints its usage and exit codes. A missing bun
+# exits 75 (refused: a precondition is missing).
 set -euo pipefail
-case ${1:-} in -h | --help) sed -n '2,/^set -euo/p' "$0" | sed '$d; s/^# \{0,1\}//'; exit 0 ;; esac
-cd "$(dirname "$0")/.."
-source bin/lib.sh
-
-tool=${1:-}
-shift || true
-case $tool in
-    valgrind | heaptrack) need "$tool" cmake ninja ;;
-    *) echo "usage: bin/mem valgrind|heaptrack [--lol] [args]" >&2; exit 2 ;;
-esac
-need_vcpkg
-need_cxx
-take_build debug
-configure debug
-step build build debug
-
-target=("$build_dir/lol_tests")
-if [[ ${1:-} == --lol ]]; then
-    shift
-    target=("$build_dir/lol")
+if ! command -v bun > /dev/null; then
+    echo 'bin/mem: bun not found: curl -fsSL https://bun.sh/install | bash (or run bin/setup)' >&2
+    exit 75
 fi
-mkdir -p tmp/lol
-case $tool in
-    valgrind)
-        exec valgrind --tool=memcheck --error-exitcode=99 --leak-check=full \
-            --errors-for-leak-kinds=definite --track-origins=yes --quiet "${target[@]}" "$@"
-        ;;
-    heaptrack)
-        out=tmp/lol/heaptrack.$(basename "${target[0]}").$$
-        heaptrack -o "$out" "${target[@]}" "$@"
-        heaptrack_print "$out".* 2>/dev/null | sed -n '/^total runtime/,/^temporary memory allocations/p'
-        echo "bin/mem: profile in $(ls "$out".*); open with heaptrack_gui" >&2
-        ;;
-esac
+exec bun "$(dirname "$0")/../scripts/mem.ts" "$@"

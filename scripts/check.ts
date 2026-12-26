@@ -23,6 +23,7 @@ import {
   E2E_TARGETS,
   e2eSelection,
   needTestedLabels,
+  onlyBuilt,
 } from './lib/ctest';
 import { type Runner, run } from './lib/exec';
 import { EXIT, main, red, refuse, usage } from './lib/exit';
@@ -112,9 +113,9 @@ tmp/lol/check@<name>/: for a run that nobody should wait for (a soak, other flag
 The scoped gate, for the files you touched: the public-tree scan, clang-format on those files, the
 scripts stage when bin/, scripts/, ci/ or a workflow changed, and for C++: the debug build; the touched files read
 by a second GCC, the one here nearest to CI's 14 (syntax and its warnings, seconds; the summary says
-so when there is none: scripts/gcc-syntax.ts); clang-tidy on the touched .cpp files and those
-including a touched header; and the tests of every module those files belong to (ctest label
-<module> = the Catch2 tag; a module with no tagged test is red). A prompts/ or skills/ change
+so when there is none: scripts/gcc-syntax.ts); the tests of every module those files, and those
+including a touched header, belong to (ctest label <module> = the Catch2 tag; a module with no tagged
+test is red); and last, being the slowest, clang-tidy on all of those. A prompts/ or skills/ change
 builds and runs every fast test (they are compiled in); a tests/e2e/*_test.cpp builds lol_e2e_tests
 and runs that file's cases. A path under web/: x verify's static steps over web/, then the unit
 tests the path reaches (x impact); no container, no browser. A path neither in the tree nor deleted
@@ -229,7 +230,10 @@ async function scriptsStage(c: Ctx): Promise<void> {
   });
   // The tests make build dirs of their own: this run's seat is not theirs.
   const env = { LOL_BUILD_SUFFIX: undefined };
-  await c.steps.step('scripts tests', ['bun', 'test', '--parallel', 'scripts'], {
+  // Bun's own limit of 5 s a test is for a quiet machine: beside a build, one that starts a few
+  // programs takes longer and is not red for it. One that hangs still ends.
+  const tests = ['bun', 'test', '--parallel', '--timeout', '30000', 'scripts'];
+  await c.steps.step('scripts tests', tests, {
     cwd: c.root,
     env,
   });
@@ -404,7 +408,9 @@ export async function full(c: Ctx, stages: readonly Stage[]): Promise<number> {
   if (has('tidy')) {
     // Alone (a CI tidy leg), only the generated headers are needed, not the whole build.
     if (!has('asan'))
-      await build(c.steps, c.root, 'asan', ['generated/lol/embedded.hpp'], 'generated headers');
+      await build(c.steps, c.root, 'asan', ['generated/lol/embedded.hpp'], {
+        name: 'generated headers',
+      });
     const files = await tidyFiles(c, 'asan', shard);
     if (files.length === 0) c.steps.note('clang-tidy: no C++ in scope');
     else await runTidy(c, buildName('asan'), files);
@@ -522,7 +528,6 @@ export async function scoped(c: Ctx, paths: readonly string[]): Promise<number> 
       );
     const lint = reached.filter((f) => built.has(f));
     linted = lint.length;
-    if (lint.length > 0) await runTidy(c, buildName('debug'), lint);
     // Test every module a linted translation unit belongs to, not only the touched files' own.
     for (const m of lint.flatMap((f) => moduleOf(f) ?? []))
       if (!modules.includes(m)) modules.push(m);
@@ -542,9 +547,12 @@ export async function scoped(c: Ctx, paths: readonly string[]): Promise<number> 
       const select = ['-L', `^(${modules.join('|')})$`, ...NOT_NIGHTLY];
       await ctestStep(c.steps, c.run, c.root, 'debug', 'tests', ctest(select), heavyHere);
     }
-    const e2eSelect = await e2eSelection(c.run, c.root, 'debug', e2e, SCRIPT);
+    const filters = onlyBuilt(targets);
+    const e2eSelect = await e2eSelection(c.run, c.root, 'debug', e2e, SCRIPT, filters);
     if (e2eSelect !== undefined)
       await ctestStep(c.steps, c.run, c.root, 'debug', 'e2e tests', ctest(e2eSelect), heavyHere);
+    // Last: the tests say in seconds what is broken, a header's includers take minutes to lint.
+    if (lint.length > 0) await runTidy(c, buildName('debug'), lint);
   }
   const web = rel.filter(isWeb);
   if (web.length > 0 && !cxxGate) await holds.build(); // the run's slot, taken above for C++

@@ -22,7 +22,7 @@ lol: waiting for stdin to close (its text is part of the prompt); if nothing is 
 ## Progress
 On a terminal, `lol -p` prints the status line on stderr every 30 seconds, and a progress pulse every 10 minutes:
 ```
- average of an empty list crashes · 30s · ETA ? · 42.1k tok · $0.07
+ average of an empty list crashes · claude-opus-5-5 · 30s · ETA ? · 42.1k tok · $0.07
 ```
 Into a pipe or a file, stderr gets only the pulses. `--json` sends both as `status` and `pulse` events.
 
@@ -73,6 +73,7 @@ Needs input: lol stopped to ask.
    options: GitHub Pages (recommended) · Netlify
    why: the deploy job differs
 Answer and go on: lol -p --resume=id:13 -- '<answers>'
+lol: stopped · 4s · $0.04 · 8.3k tok
 lol: stopped to ask: the questions are on stdout
 next: lol -p --resume=id:13 -- '<answers>'
 $ echo $?

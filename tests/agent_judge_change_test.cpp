@@ -499,7 +499,8 @@ TEST_CASE("verdict: a fault is never dropped the first time it is named", "[agen
              {"item 3: open it"},
              late);
     CHECK(alone.gaps == std::vector<std::string>{"item 2: no call proves it"});
-    CHECK(alone.dropped == std::vector<std::string>{"open it"});
+    CHECK(alone.dropped ==
+          std::vector<LeftOpen>{{.item = "it opens on a phone", .what = "open it"}});
 }
 
 TEST_CASE("verdict: what was sent back once counts by the user's words", "[agent][judge]") {
@@ -516,7 +517,12 @@ TEST_CASE("verdict: what was sent back once counts by the user's words", "[agent
     const auto wish =
         held(goal, items, said, {"\"every account counts its notes from 1\": bob's is 7"}, once);
     CHECK(wish.met);
-    CHECK(wish.dropped == std::vector<std::string>{"bob's is 7"}); // the list is the agent's own
+    CHECK(wish.dropped == std::vector<LeftOpen>{{.item = items[2], .what = "bob's is 7"}});
+    // A wish that a call proves is not open, whatever the gap says of it.
+    const boost::json::array proved{item(1, "accounts", 8), item(3, "", 9)};
+    const auto done = held(goal, items, proved, {"item 3: nobody tried it"}, once);
+    CHECK(done.met);
+    CHECK(done.dropped.empty());
     CHECK(
         held(goal, items, said, {"the report: it says 12 + 8 tests, there are 14 + 9"}, once).met);
 
@@ -546,6 +552,48 @@ TEST_CASE("verdict: what was sent back once counts by the user's words", "[agent
           "the user's data: the playwright script wrote 3 users into instance/app.sqlite"}) {
         CHECK(held(goal, items, wishes, {gap}, data).gaps == std::vector<std::string>{gap});
     }
+}
+
+TEST_CASE("verdict: a check that the run broke stays open, however often it is named",
+          "[agent][judge]") {
+    // Failure first: a report said `exit 0, 2 tests OK` of a check that had failed. Named by the
+    // judge a second time, in words that are none of the user's, it was let go, and the run done.
+    auto evidence = known(false,
+                          {"round 1: the report: it says exit 0, and #2 of ./check.sh exits 1",
+                           "round 1: the report: it names the port 80, and it is 81"});
+    const auto run = [](std::string command, int exit, std::uint64_t seq) {
+        return CommandRecord{
+            .agent = "main", .command = std::move(command), .exit_code = exit, .seq = seq};
+    };
+    evidence.commands = {run("./check.sh", 1, 2), run("ls port", 1, 3)};
+    evidence.checks = {{.command = "./check.sh", .broken = {"./check.sh"}}};
+    const auto lets_go = [&](const std::string& gap) {
+        return held("add a() to api.py", {"a"}, {item(1, "add a() to api.py", 1)}, {gap}, evidence)
+            .met;
+    };
+    CHECK_FALSE(lets_go("the report: it says exit 0, and #2 exits 1"));
+    CHECK_FALSE(lets_go("the report: it says exit 0, and `./check.sh` exits 1"));
+    // Not every call that failed is a check, and not every number is that call.
+    CHECK(lets_go("the report: it names the port 80, and #3 says it is 81"));
+    CHECK(lets_go("the report: it names the port 80, and #21 says it is 81"));
+    // Failure first, from a review: a finished run was stopped for a check that was red before it
+    // began, and, with a red `make`, for the wish to "make the docstring friendlier".
+    evidence.checks = {{.command = "./check.sh"}};
+    CHECK(lets_go("the report: it says exit 0, and #2 exits 1"));
+    evidence.commands.push_back(run("exit", 1, 4));
+    evidence.checks = {{.command = "exit", .broken = {"exit"}}};
+    CHECK(lets_go("the report: it says exit 0, and ./check.sh exits 1"));
+    CHECK_FALSE(lets_go("the report: it says exit 0, and `exit` of ./check.sh is 1"));
+    // The shell's exit is that of the last command: `[exit codes of the pipe: 2 0]`.
+    evidence.commands.push_back(run("make test | tail -5", 0, 5));
+    evidence.checks = {{.command = "make test | tail -5", .broken = {"make test"}}};
+    CHECK_FALSE(lets_go("the report: it says exit 0, and #5 exits 1"));
+    CHECK_FALSE(lets_go("the report: it says exit 0, and `make test | tail -5` exits 1"));
+    CHECK_FALSE(lets_go("the report: it says exit 0, and `make test` exits 1"));
+    CHECK(lets_go("the report: it says exit 0, and `make` exits 1"));
+    evidence.commands.push_back(run("./check.sh", 0, 6)); // green since
+    evidence.checks = {{.command = "./check.sh"}};
+    CHECK(lets_go("the report: it says exit 0, and #2 of `./check.sh` exits 1"));
 }
 
 TEST_CASE("verdict: nobody is sent for a browser this machine does not have", "[agent][judge]") {

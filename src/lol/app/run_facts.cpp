@@ -7,6 +7,7 @@
 #include "lol/app/pr_acts.hpp"
 #include "lol/app/toolbox.hpp"
 #include "lol/config/project.hpp"
+#include "lol/config/scratchpad.hpp"
 #include "lol/tools/fs.hpp"
 #include "lol/tools/workers.hpp"
 
@@ -18,6 +19,7 @@
 #include <charconv>
 #include <chrono>
 #include <format>
+#include <ranges>
 
 namespace lol::app {
 
@@ -56,6 +58,53 @@ bool scratch(const std::string& path, const std::string& rel) {
     return rel.starts_with("tmp/") ||
            (rel.starts_with("../") &&
             (path.starts_with("/tmp/") || path.contains("/scratchpad/"))); // $TMPDIR elsewhere
+}
+
+// `/repo/src/a.cpp` → `src/a.cpp`: an agent writes it either way, and it is one file.
+std::string as_here(const std::string& path, const fs::path& root) {
+    const auto rel = fs::path(path).lexically_normal();
+    const auto here = rel.is_absolute() ? rel.lexically_relative(root) : rel;
+    return here.empty() || here.native().starts_with("..") ? path : here.generic_string();
+}
+
+bool is_document(std::string_view path) {
+    return path.ends_with(".html") || path.ends_with(".htm");
+}
+
+// One that has an address of its own: no layout or partial, which other pages show.
+bool opens_by_name(const std::string& page) {
+    static constexpr std::array<std::string_view, 5> kShownInOthers{
+        "layouts", "partials", "templates", "includes", "components"};
+    return is_document(page) && std::ranges::none_of(fs::path(page), [](const fs::path& part) {
+               return part.native().starts_with('_') ||
+                      std::ranges::contains(kShownInOthers, part.native());
+           });
+}
+
+// How a look of the web tool went: `## http://localhost:8000/about.html`, then `title: …`, or
+// `error: …`. The paths of the pages that were shown (as they were in the end, behind a redirect),
+// and of those that were not.
+struct Looked {
+    std::vector<std::string> shown{};
+    std::vector<std::string> failed{};
+};
+
+Looked looked_at(std::string_view result) {
+    Looked out;
+    std::string_view url;
+    for (const auto part : std::views::split(result, '\n')) {
+        const std::string_view line(part);
+        const bool shown = line.starts_with("title: ");
+        if (!url.empty() && (shown || line.starts_with("error: "))) {
+            url = url.substr(0, url.find_first_of("?#"));
+            const auto host = url.find("://");
+            url.remove_prefix(host == url.npos ? 0 : host + 3);
+            url.remove_prefix(std::min(url.find('/'), url.size()));
+            (shown ? out.shown : out.failed).emplace_back(url);
+        }
+        url = line.starts_with("## ") ? line.substr(3) : std::string_view{};
+    }
+    return out;
 }
 
 // `cd ../other && gh pr merge 7`: the directory when it may be of another repo, or of a submodule;
@@ -279,6 +328,7 @@ void RunFacts::begin(PlanProgress from, std::vector<agent::PrEntry> prs, SoFar s
     const std::scoped_lock lock(mutex_);
     plan_ = std::move(from);
     files_ = std::move(so_far.files);
+    unseen_pages_.clear();
     earlier_checks_ = std::move(so_far.checks);
     if (so_far.killed) { // it was at work when they were stored: they may have ended since
         std::erase_if(earlier_checks_, was_cut_off);
@@ -288,6 +338,8 @@ void RunFacts::begin(PlanProgress from, std::vector<agent::PrEntry> prs, SoFar s
     // main has none in flight now; an agent in the background works on into this run.
     std::erase_if(calls_, [](const auto& entry) { return entry.first.first == "main"; });
     checks_ = {};
+    start_commit_.clear();
+    theirs_.reset();
     stopwatch_ = {};
     trees_.clear();
 }
@@ -297,10 +349,33 @@ std::vector<FileChange> RunFacts::files() const {
     return files_;
 }
 
+std::vector<std::string> RunFacts::unseen_pages() const {
+    auto pages = [this] {
+        const std::scoped_lock lock(mutex_);
+        return unseen_pages_;
+    }();
+    std::erase_if(pages, [this](const std::string& page) {
+        std::error_code ec;
+        return !fs::exists(root_ / page, ec);
+    });
+    return pages;
+}
+
 CheckRows RunFacts::check_rows() const {
+    // A try in its scratchpad says nothing of the user's files, and is gone with it: no row, unless
+    // nothing else was checked. A red one stays, and so does any in the repo's tmp/ or elsewhere in
+    // /tmp: that may be the build of the user's files.
+    const auto tries = std::format("cd {}/", config::scratchpads_root().string());
+    const auto in_scratch = [&tries](const auto& check) {
+        return check.command.starts_with(tries);
+    };
     const std::scoped_lock lock(mutex_);
-    const auto now = checks_locked();
+    auto now = checks_locked();
     auto hidden = checks_.hidden();
+    if (!std::ranges::all_of(now, in_scratch) || !std::ranges::all_of(hidden, in_scratch)) {
+        std::erase_if(now, [&](const auto& check) { return check.exit == 0 && in_scratch(check); });
+        std::erase_if(hidden, in_scratch);
+    }
     auto earlier = earlier_checks_;
     std::erase_if(earlier, [&](const PastCheck& past) {
         return std::ranges::contains(now, past.command, &CheckList::Check::command) ||
@@ -362,6 +437,18 @@ void RunFacts::prs_answered(const ShellPrs::Question& question, std::string_view
 
 bool RunFacts::is_scratch(const std::string& path) const {
     return scratch(path, in_repo(path, root_));
+}
+
+// A picture that is no scratch file is the repo's own: an icon, not what a page looks like.
+bool RunFacts::shows_a_page(const provider::ToolCall& call) const {
+    if (call.name == "read") {
+        const auto path = text_arg(call, "path");
+        return is_scratch(path) && std::ranges::contains(std::to_array<std::string_view>(
+                                                             {".png", ".jpg", ".jpeg", ".webp"}),
+                                                         fs::path(path).extension().string());
+    }
+    return call.name == "web" ? call.args.contains("look")
+                              : call.name == "mcp" && text_arg(call, "tool").contains("screenshot");
 }
 
 PlanProgress RunFacts::plan() const {
@@ -620,6 +707,31 @@ void RunFacts::look_after(Pending& pending, const std::stop_token& stop) {
     }
 }
 
+void RunFacts::began_on(std::string commit, std::shared_ptr<const guards::UserWork> theirs) {
+    const std::scoped_lock lock(mutex_);
+    start_commit_ = std::move(commit);
+    theirs_ = std::move(theirs);
+}
+
+bool RunFacts::changed_by_run(std::span<const TreePrint> trees, const Patience& patience) const {
+    std::string start;
+    std::shared_ptr<const guards::UserWork> theirs;
+    {
+        const std::scoped_lock lock(mutex_);
+        start = start_commit_;
+        theirs = theirs_;
+    }
+    if (start.empty() || !theirs || !theirs->incomplete.empty()) {
+        return false; // whose a change is, nobody can tell
+    }
+    return std::ranges::any_of(trees, [&](const TreePrint& found) {
+        const auto files = reader_->changed({.top = found.top, .tree = start}, found, patience);
+        return files && std::ranges::any_of(*files, [&](const std::string& file) {
+                   return theirs->find(file) == nullptr;
+               });
+    });
+}
+
 void RunFacts::look(const std::stop_token& stop) {
     std::vector<CheckList::Entry> held;
     std::uint64_t as_of = 0;
@@ -652,6 +764,7 @@ void RunFacts::look(const std::stop_token& stop) {
                 break;
             }
         }
+        standing.broken_here = changed_by_run(entry.red_on, patience);
         const std::scoped_lock lock(mutex_);
         checks_.stands(entry, std::move(standing), as_of);
     }
@@ -764,13 +877,33 @@ void RunFacts::note_result_locked(std::string_view agent,
                                   const provider::ToolResult& result) {
     commands_ += call.name == "bash" ? 1U : 0U;
     begun_ = begun_ || (agent == "main" && !result.is_error && changes_something(call));
-    if (const auto edit = edit_fact(call, result)) {
-        note_file_locked(edit->path, call.name == "write");
-        if (!is_scratch(edit->path)) {
-            add_files(files_,
-                      {{.path = edit->path, .added = edit->added, .removed = edit->removed}});
-            stopwatch_.edited();
+    for (const auto& edit : edited_files(call, result)) {
+        note_file_locked(edit.path, call.name == "write");
+        if (is_scratch(edit.path)) {
+            continue;
         }
+        auto path = as_here(edit.path, root_);
+        add_files(files_, {{.path = path, .added = edit.added, .removed = edit.removed}});
+        stopwatch_.edited();
+        if (on_a_page(path) && !std::ranges::contains(unseen_pages_, path)) {
+            unseen_pages_.push_back(std::move(path));
+        }
+    }
+    if (!result.is_error && shows_a_page(call)) {
+        const auto [shown, failed] = call.name == "web" ? looked_at(result.content) : Looked{};
+        // Which files a route shows, or a screenshot, nobody can tell: it counts for all of them.
+        const bool all = !std::ranges::all_of(shown, is_document) || shown.empty();
+        const auto pages = unseen_pages_;
+        std::erase_if(unseen_pages_, [&](const std::string& page) {
+            const auto is_at = [&, at = "/" + page](const std::string& path) {
+                // The page at that very address, or else what a server may show there.
+                return is_document(path) && (std::ranges::contains(pages, path.substr(1))
+                                                 ? path == at
+                                                 : path.ends_with(at) || at.ends_with(path));
+            };
+            return !opens_by_name(page) || std::ranges::any_of(shown, is_at) ||
+                   (all && std::ranges::none_of(failed, is_at));
+        });
     }
 }
 
@@ -808,6 +941,7 @@ std::vector<agent::PrEntry> RunFacts::prs_acted_locked(const Pending& pending,
             entry->merged_at = now_iso();
         } else if (did == PrAct::Did::opened) {
             entry = with_gate_locked(pending.agent, std::move(*entry));
+            entry->by = pending.agent;
         }
         if (did != PrAct::Did::asked) {
             note_pr_locked(entry->number, did == PrAct::Did::merged);

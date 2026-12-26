@@ -1,15 +1,15 @@
 // What the agent wrote, as it meant it: markdown as elements, every string a text node, so nothing
 // in it can become markup. A block that did not change keeps its element while the last one grows.
 import type { JSX } from '@solidjs/web';
-import { parseMarkdown } from '@ultimat3/ui';
 import { createMemo, For } from 'solid-js';
 import { asSeen } from '../parts/from-relay';
 import { webPage } from '../parts/web-page';
 import { CopyButton } from './copy-button';
 import { equal } from './equal';
 import styles from './prose.module.scss';
+import { type Blocks, createReader } from './reading';
 
-type Block = ReturnType<typeof parseMarkdown>[number];
+type Block = Blocks[number];
 type Inline = Extract<Block, { kind: 'paragraph' }>['children'][number];
 
 /** A model's `javascript:` or a file's path is text. */
@@ -116,9 +116,10 @@ const blockOf = (block: Block): JSX.Element => {
 };
 
 export function Prose(props: { readonly text: string }): JSX.Element {
-  let last: readonly Block[] = [];
+  const read = createReader();
+  let last: Blocks = [];
   const blocks = createMemo(() => {
-    const next = parseMarkdown(props.text);
+    const next = read(props.text);
     // Only the end of a text that streams in is new; `For` keeps the row of the same object.
     last = next.map((block, at) => {
       const before = last[at];

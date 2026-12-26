@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, mock, test } from 'bun:test';
 import type { NavHost } from './nav';
+import type { Place } from './place';
 
 // The browser's Solid: under `bun test` its name answers the server's, where nothing reacts.
 mock.module('solid-js', () => require('../../../../../node_modules/solid-js/dist/solid.js'));
@@ -38,7 +39,17 @@ const aWindow = (hash = '') => {
     addEventListener: (_, listener) => void heard.add(listener),
     removeEventListener: (_, listener) => void heard.delete(listener),
   };
-  return { host, entries: () => entries.length, heard };
+  /** A click on a link: the browser makes the entry, and says so afterwards. */
+  const click = (hash: string): void => {
+    entries.splice(at + 1, entries.length, { state: null, hash });
+    at += 1;
+    for (const each of heard) each();
+  };
+  const forward = (): void => {
+    at = Math.min(entries.length - 1, at + 1);
+    for (const each of heard) each();
+  };
+  return { host, entries: () => entries.length, heard, click, forward };
 };
 
 const stops: (() => void)[] = [];
@@ -72,6 +83,31 @@ describe('back', () => {
     nav.back();
     expect(seen()).toEqual(['#/box/home/b1', undefined]);
     expect(nav.place()).toEqual({ at: 'box', box: 'home/b1' });
+  });
+
+  test('goes where one came from by a link too', () => {
+    const { nav, seen, click } = open('#/box/home/b1');
+    click('#/session/home/s1');
+    click('#/session/home/s2');
+    expect(seen()).toEqual(['#/session/home/s2', undefined]);
+    nav.back();
+    expect(seen()).toEqual(['#/session/home/s1', undefined]);
+    nav.back();
+    nav.back();
+    // Before the first of them lies what was there before the deck.
+    expect(seen()).toEqual(['#/', undefined]);
+  });
+
+  test('passes by what is over, and once only', () => {
+    const { nav, seen, click } = open('#/session/home/s0');
+    const over = (place: Place): boolean => place.at === 'session' && place.session !== 'home/ok';
+    for (const id of ['ok', 's1', 's2']) click(`#/session/home/${id}`);
+    nav.back(over);
+    expect(seen()).toEqual(['#/session/home/ok', undefined]);
+    nav.back();
+    expect(seen()).toEqual(['#/session/home/s0', undefined]);
+    nav.back(over);
+    expect(seen()).toEqual(['#/', undefined]);
   });
 
   test('closes a sheet and stays on the page', () => {
@@ -112,6 +148,105 @@ describe('sheets', () => {
   });
 });
 
+test('the page moves on under a sheet: that stays, with what is typed in it', () => {
+  const { nav, seen, entries } = open('#/session/r/s1');
+  nav.open({ name: 'start', box: 'r/b' });
+  seen();
+  const sheet = nav.sheet();
+  nav.go({ at: 'session', session: 'r/s2' }, { replace: true });
+  expect(seen()).toEqual(['#/session/r/s2', 'start']);
+  // The same one: another object would be drawn anew, and empty.
+  expect(nav.sheet()).toBe(sheet as never);
+  expect(entries()).toBe(2);
+  // Under the sheet is where it went, not where it was: what is there may be over.
+  nav.close();
+  expect(seen()).toEqual(['#/session/r/s2', undefined]);
+  nav.back();
+  expect(seen()).toEqual(['#/', undefined]);
+});
+
+test('the step before a sheet is told once where the page went on: later it knows better', () => {
+  const { nav, seen, forward } = open('#/session/r/s1');
+  nav.open({ name: 'start', box: 'r/b' });
+  nav.go({ at: 'session', session: 'r/s2' }, { replace: true });
+  nav.go({ at: 'session', session: 'r/s3' }, { replace: true });
+  nav.close();
+  expect(seen()).toEqual(['#/session/r/s3', undefined]);
+  nav.go({ at: 'session', session: 'r/s4' }, { replace: true });
+  forward();
+  expect(seen()).toEqual(['#/session/r/s3', 'start']);
+  nav.close();
+  expect(seen()).toEqual(['#/session/r/s4', undefined]);
+});
+
+test('open again by Forward, a sheet is over a page that can go on once more', () => {
+  const { nav, seen, forward } = open('#/session/r/s1');
+  nav.open({ name: 'start', box: 'r/b' });
+  nav.go({ at: 'session', session: 'r/s2' }, { replace: true });
+  nav.close();
+  forward();
+  nav.go({ at: 'session', session: 'r/s3' }, { replace: true });
+  nav.close();
+  expect(seen()).toEqual(['#/session/r/s3', undefined]);
+  // Also when the page went on by itself in between.
+  nav.go({ at: 'session', session: 'r/s4' }, { replace: true });
+  forward();
+  nav.go({ at: 'session', session: 'r/s5' }, { replace: true });
+  nav.close();
+  expect(seen()).toEqual(['#/session/r/s5', undefined]);
+});
+
+test('the page that moved on under a sheet is the one before what comes of the sheet', () => {
+  const page = open('#/');
+  page.nav.go({ at: 'session', session: 'r/s1' });
+  page.nav.open({ name: 'start', box: 'r/b' });
+  page.nav.go({ at: 'session', session: 'r/s2' }, { replace: true });
+  // Also after a reload.
+  page.nav.stop();
+  const nav = createNav(page.host);
+  stops.push(() => nav.stop());
+  nav.open({ name: 'switch' });
+  nav.go({ at: 'session', session: 'r/new' });
+  nav.back();
+  flush();
+  expect(page.host.location.hash).toBe('#/session/r/s2');
+  expect(nav.place()).toEqual({ at: 'session', session: 'r/s2' });
+  nav.back();
+  flush();
+  expect(page.host.location.hash).toBe('#/');
+});
+
+test('a sheet that is answered goes at once, and what comes of it takes its step', () => {
+  const { nav, seen, entries, host } = open('#/');
+  let back = 0;
+  const { history } = host;
+  const usual = history.back;
+  Object.assign(history, {
+    back: () => {
+      back += 1;
+      usual();
+    },
+  });
+  nav.close({ stay: true });
+  nav.open({ name: 'switch', pick: 'terminal' });
+  nav.close({ stay: true });
+  expect(seen()).toEqual(['#/', undefined]);
+  nav.go({ at: 'session', session: 'r/s' });
+  expect(seen()).toEqual(['#/session/r/s', undefined]);
+  expect(entries()).toBe(2);
+  // A browser would take that step only later, from wherever one is then.
+  expect(back).toBe(0);
+  nav.back();
+  expect(seen()).toEqual(['#/', undefined]);
+  // Another sheet in place of the answer: one step as well.
+  nav.open({ name: 'switch' });
+  nav.close({ stay: true });
+  nav.open({ name: 'keys' });
+  nav.close();
+  expect(seen()).toEqual(['#/', undefined]);
+  expect(entries()).toBe(2);
+});
+
 test('going where one is, or in place of it, adds no step', () => {
   const { nav, entries, heard } = open('#/');
   nav.go({ at: 'fleet' });
@@ -134,5 +269,13 @@ test('a new task begins where one is', () => {
     name: 'start',
     box: 'r/b',
     dir: '/srv/shop',
+  });
+  // The button of a server: what is in view counts where it is on that one.
+  expect(startHere(deck, { at: 'session', session: 'r/s' }, 'r/b')).toMatchObject({
+    dir: '/srv/shop',
+  });
+  expect(startHere(deck, { at: 'session', session: 'r/s' }, 'r/b2')).toEqual({
+    name: 'start',
+    box: 'r/b2',
   });
 });

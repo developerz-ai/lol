@@ -22,9 +22,10 @@
 
 // The prompt: isocline line editing with a list of the `/commands` that fit what is typed, and Tab
 // completion for `@path` and `@<agent>` (01-cli § Keys, 10-ui § Layout). Its history, up to 200
-// lines, lives as long as the process, over all its sessions: isocline's own file is never written,
-// as a prompt can hold a key. The input is always live: what is typed while the agent works is
-// handed over at once and the app queues it.
+// lines, goes on over all sessions of the process; the lines of earlier ones are the app's to keep
+// (ReplHandler::earlier): isocline's own file is never written, as a prompt can hold a key. The
+// input is always live: what is typed while the agent works is handed over at once and the app
+// queues it.
 namespace lol::ui {
 
 // One submitted line, classified.
@@ -44,6 +45,8 @@ struct Input {
     // The whole line as it stood on the prompt, long pastes as their marks: to show it, and for
     // ReplHandler::recall(). classify() leaves it empty.
     std::string typed{};
+    // The same line with what is behind the marks, for ReplHandler::earlier() of a later lol.
+    std::vector<Pastes::Piece> pieces{};
     // It came from ReplHandler::sent(): what stands on the prompt has nothing to do with it.
     bool sent = false;
 
@@ -113,6 +116,11 @@ public:
     // user typed; the prompt then holds it, ready to edit. nullopt when nothing is queued (the
     // editor walks the history instead).
     [[nodiscard]] virtual std::optional<std::string> recall() = 0;
+
+    // Asked for once in a process, at the first key that goes back in the history: the lines
+    // entered here in earlier ones, newest first, each as Input::pieces had it.
+    [[nodiscard]] virtual std::vector<std::vector<Pastes::Piece>> earlier() { return {}; }
+
     // True while something runs that interrupt() stops.
     [[nodiscard]] virtual bool busy() const = 0;
 
@@ -166,15 +174,18 @@ public:
     // Replaces what is offered (commands imported, agents started): from the next key on.
     void set_completions(CompletionSource source);
 
-    // Puts a line that was not entered here (`lol "<prompt>"`) into the history, as the newest.
-    void remember(std::string_view line);
+    // Puts a line that was not entered here (`lol "<prompt>"`) into the history, as the newest, and
+    // returns it as Input::pieces.
+    std::vector<Pastes::Piece> remember(std::string_view line);
 
     // Reads lines on this thread until Ctrl-D on an empty prompt, Ctrl-C twice within the quit
     // window, `/exit`, or a handler that is leaving(). Keys: Esc on an empty prompt interrupts a
-    // running turn (on text it clears it); Ctrl-C clears text, else interrupts and arms quit; Enter
-    // on an empty prompt does nothing; ↑ on an empty prompt recalls the last queued message, else ↑
-    // in the first row walks to the older lines entered and ↓ in the last one back; Ctrl-O, Ctrl-T,
-    // Ctrl-S go to the handler. While a command is typed, ↑, ↓, Tab and Enter are its list's.
+    // running turn (on text it clears it, on an older line it goes back to the draft); Ctrl-C
+    // clears text, else interrupts and arms quit; Enter on an empty prompt does nothing; ↑ on an
+    // empty prompt recalls the last queued message, else ↑ in the first row walks to the older
+    // lines entered and ↓ in the last one back, each line as it was left on this prompt; Ctrl-O,
+    // Ctrl-T, Ctrl-S go to the handler. While a command is typed, ↑, ↓, Tab and Enter are its
+    // list's.
     // A line that is sent() goes through between two keys: the prompt keeps its text and cursor.
     [[nodiscard]] std::expected<void, Error> run();
 
@@ -198,6 +209,8 @@ public:
     // It draws (Screen::editor_draws, with what that returns), and it has drawn.
     [[nodiscard]] std::size_t on_draw(std::string_view input, std::size_t rows);
     void on_drawn(std::size_t rows, Cell cursor);
+    // What on_key() said to `key` is about to be done.
+    void after_key(long key, KeyAction action, std::string_view input);
     // The terminal's answer to where the cursor is.
     void on_cursor(std::size_t row);
     // ReplOptions::wake is readable: true when a line came, for which the editor has to stop.
@@ -209,6 +222,7 @@ private:
     Repl(Screen& screen, ReplHandler& handler, Pastes& pastes, ReplOptions options);
 
     void note(std::string_view text);
+    void add_earlier();
     // What pasting `line` puts on the prompt: a long one stands behind its mark.
     [[nodiscard]] std::string as_pasted(std::string_view line);
     [[nodiscard]] CommandList fitting(std::string_view input) const;
@@ -218,6 +232,7 @@ private:
     ReplHandler& handler_;
     Pastes& pastes_;
     ReplOptions options_;
+    bool editing_; // can_edit() this terminal
     mutable std::mutex mutex_;
     CompletionSource source_;
     std::optional<std::chrono::steady_clock::time_point> quit_armed_;
@@ -228,6 +243,7 @@ private:
     bool typing_ = false;               // by hand: not from the history, the queue or a paste
     bool entered_ = false;              // replacement_ is the line entered
     std::optional<std::string> sent_;   // the line the editor stopped for; the draft stays its own
+    std::optional<std::string> ending_; // the input the editor is about to draw last
     std::optional<Error> screen_error_; // a failed screen write inside an isocline callback
 };
 

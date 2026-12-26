@@ -218,7 +218,7 @@ TEST_CASE("app board: pace, ETA and the projected cost come from finished items"
     const auto v = r.board.view({.tokens = 500, .cost_usd = 2.0}, std::nullopt);
     CHECK(v.done == 1);
     CHECK(v.total == 4);
-    CHECK(v.eta == 30min);
+    CHECK(v.eta.value_or(0s) + v.eta_range.value_or(0s) == 50min); // one may be three times as big
     CHECK(v.cost.projected_usd == 5.0); // $1 before the run + $1 for a quarter of it
     r.board.set_eta(20min);             // a pulse said so
     r.now += 5min;
@@ -833,7 +833,9 @@ TEST_CASE("app board: a pulse ETA that ran out gives way to the pace, else to ?"
     r.now += 10min;                                  // past it, and no pulse since
     CHECK_FALSE(r.board.view({}, std::nullopt).eta); // no pace yet: `?`, not `~1m`
     r.todo(R"([{"text":"a","status":"done"},{"text":"b","status":"in_progress"}])");
-    CHECK(r.board.view({}, std::nullopt).eta == 10min); // one item took 10 min: one is left
+    // One item took 10 min, one is left: that may be three times as big.
+    const auto v = r.board.view({}, std::nullopt);
+    CHECK(v.eta.value_or(0s) + v.eta_range.value_or(0s) == 30min);
 }
 
 TEST_CASE("app board: a row has no speed before its first reply and no unknown window", "[app]") {

@@ -3,6 +3,7 @@
 #include "../../support/ui_fakes.hpp"
 #include "fake_provider.hpp"
 #include "fixture_repo.hpp"
+#include "gate.hpp"
 #include "lol.hpp"
 #include "scripted_model.hpp"
 
@@ -18,29 +19,6 @@ namespace lol::e2e {
 
 // What a report must hold so the run goes to the judge at once.
 [[nodiscard]] std::string report(std::string_view text);
-
-// Polls `done` until it holds or `limit` passed; its last answer.
-[[nodiscard]] bool within(std::chrono::milliseconds limit, const std::function<bool()>& done);
-
-// A shell command that holds a run at one point: `command()` tells the test it started and then
-// waits to be let go, so no test depends on how fast anything is.
-class Gate {
-public:
-    Gate(std::filesystem::path dir, std::string name);
-
-    // `then` runs once the gate is open.
-    [[nodiscard]] std::string command(std::string_view then = "true") const;
-    // The JSON input of a bash call running command().
-    [[nodiscard]] std::string bash(std::string_view then = "true") const;
-
-    [[nodiscard]] std::filesystem::path reached() const { return dir_ / (name_ + ".reached"); }
-
-    void open() const;
-
-private:
-    std::filesystem::path dir_;
-    std::string name_;
-};
 
 // lol's REPL on a pty against the scripted model, in a fixture repo.
 class Repl {
@@ -68,7 +46,7 @@ public:
     void press_alone(std::string_view keys);
     // Esc, and the pause that tells it from the start of an escape sequence.
     void esc();
-    // A command waits at `gate`. Reads the terminal meanwhile: lol blocks once it is full.
+    // A command waits at `gate`.
     [[nodiscard]] bool reaches(const Gate& gate);
     // The text showed up on the terminal after the last mark(): in the bytes, or in a row as it
     // then stood, since of a row that changed lol writes only the columns that did.
@@ -85,11 +63,13 @@ public:
 
     [[nodiscard]] bool stopped() { return shows("\x1b]2;✗ lol"); }
 
-    // Only what comes from here on counts for shows() and since().
+    // Only what comes from here on counts for shows(), since() and rows().
     void mark();
 
     // The bytes, then the rows as each update left them.
     [[nodiscard]] std::string since();
+    // Those rows alone: each is whole, and in the order the user saw them.
+    [[nodiscard]] std::string rows();
 
     [[nodiscard]] const std::string& out() { return child().out(); }
 
@@ -107,6 +87,9 @@ public:
     // The model requests so far (the model list not counted), and those that hold `text`.
     [[nodiscard]] std::vector<std::string> asked() const;
     [[nodiscard]] std::size_t asked_with(std::string_view text) const;
+    // Nothing goes to a model any more, after the requests it got so far: not for longer
+    // than a run that starts by itself takes to ask.
+    [[nodiscard]] bool stays_quiet(std::size_t so_far);
     // Reads the terminal until a model request holds `text`: in the run at work or the next one.
     [[nodiscard]] bool sends(std::string_view text,
                              std::chrono::milliseconds limit = std::chrono::seconds{60});

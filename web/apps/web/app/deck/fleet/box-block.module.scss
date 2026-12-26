@@ -16,6 +16,11 @@
   }
 }
 
+// Only its row: nine of them fit on a phone.
+.shut {
+  padding-block: t.space(1);
+}
+
 .box {
   @include t.column(t.space(2));
 
@@ -30,10 +35,18 @@
 .head {
   @include t.row(t.space(3), baseline, space-between);
 
+  // With the arrow that folds it: the name beside that, the rest at the end.
+  @include t.respond-down(md) {
+    align-items: center;
+    gap: t.space(2);
+    margin-inline-start: calc(-1 * #{t.space(2)});
+  }
+
   min-inline-size: 0;
 }
 
 .name {
+  flex: 1;
   @include t.type(body);
   @include t.truncate;
 
@@ -82,6 +95,10 @@
 
 .tasks {
   min-inline-size: 0;
+
+  &[hidden] {
+    display: none;
+  }
 }
 
 .list {

@@ -1,6 +1,6 @@
 // One terminal of the page on one session. The store keeps it through a lost relay; this adds what
 // a person sees of that: the old screen stays until the new one is here, a server that went away
-// is waited for, and a shell that ended says so and can be opened again.
+// is waited for, a shell somebody left is over at once, and one that broke says so.
 import type { Problem } from '@web/protocol';
 import type { TermHandle, TermSink } from '../store/types';
 
@@ -9,8 +9,10 @@ export type AttachState =
   | { readonly at: 'live' }
   /** The way to the server is broken; it comes back by itself. */
   | { readonly at: 'lost' }
-  /** The shell ended, or could not be opened. */
-  | { readonly at: 'ended'; readonly why: Problem | null };
+  /** The shell broke, or could not be opened. `code`: what it ended with. */
+  | { readonly at: 'ended'; readonly why: Problem | null; readonly code: number | null }
+  /** Somebody left it, here or elsewhere: nothing to read, nothing to do. */
+  | { readonly at: 'left' };
 
 export interface Size {
   readonly cols: number;
@@ -43,7 +45,7 @@ export interface Attached {
   type(text: string): void;
   /** Whether relay and server can be reached. */
   way(open: boolean): void;
-  /** Opens it anew after it ended. */
+  /** Opens it anew after it ended, or now in place of after the pause. */
   again(): void;
   dispose(): void;
 }
@@ -52,6 +54,16 @@ export interface Attached {
 const RETRY_MS = 2000;
 /** Long enough to have been at another device. */
 const PAUSE_MS = 5000;
+/** A shell that ends this soon after Enter or Ctrl-D was told to, whatever its code is. */
+const TOLD_MS = 3000;
+const tells = (text: string): boolean => ['\r', '\n', '\x04'].includes(text.at(-1) ?? '');
+/** SIGKILL. On a small machine it is mostly the kernel, out of memory. */
+export const KILLED = 137;
+/** A line that leaves a shell, and is nothing else. */
+const leaves = (line: string): boolean =>
+  line.endsWith('\x04') || /(?:^|[\r\n]) ?(?:exit|logout)(?: \d{1,3})? ?[\r\n]$/.test(line);
+/** So much of a line is kept: more than the longest that leaves, so none is taken for its end. */
+const LINE = 16;
 
 export const attach = ({ open, paper, onState, later }: AttachOptions): Attached => {
   let size: Size | null = null;
@@ -65,9 +77,50 @@ export const attach = ({ open, paper, onState, later }: AttachOptions): Attached
   let callOff = (): void => {};
   let paused = true;
   let unpause = (): void => {};
+  /** Typed before it was there for the first time. Later it is not kept: another screen is there. */
+  let early = '';
+  let live = false;
+  let told = false;
+  /** The last line that was typed, up to its Enter. */
+  let line = '';
+  let untell = (): void => {};
 
   const claim = (): void => {
     if (size !== null) handle?.size(size.cols, size.rows);
+  };
+
+  const type = (text: string): void => {
+    if (!live) {
+      if (!written && !ended && way) early += text;
+      return;
+    }
+    untell();
+    line = `${tells(line) ? '' : line}${text}`.slice(-LINE);
+    told = tells(text);
+    if (told) {
+      untell = later(() => {
+        told = false;
+      }, TOLD_MS);
+    }
+    handle?.write(text);
+  };
+
+  /** What was typed early, once it can be. */
+  const hand = (): void => {
+    if (handle === null || early === '') return;
+    const text = early;
+    early = '';
+    type(text);
+  };
+
+  const over = (why: Problem | undefined, code: number | undefined): void => {
+    ended = true;
+    early = '';
+    // The code of a shell is that of its last command: after `exit` it is nobody's failure. Not so
+    // when a command was sent and the shell itself was killed: that is news.
+    const meant = told && (code !== KILLED || leaves(line));
+    if (why === undefined && (code === undefined || code === 0 || meant)) onState({ at: 'left' });
+    else onState({ at: 'ended', why: why ?? null, code: code ?? null });
   };
 
   const start = (): void => {
@@ -80,7 +133,9 @@ export const attach = ({ open, paper, onState, later }: AttachOptions): Attached
       open() {
         if (mine !== turn) return;
         fresh = written;
+        live = true;
         onState({ at: 'live' });
+        hand();
       },
       data(bytes, drawn) {
         if (mine !== turn) return;
@@ -89,21 +144,22 @@ export const attach = ({ open, paper, onState, later }: AttachOptions): Attached
         written = true;
         paper.write(bytes, drawn);
       },
-      end(why) {
+      end(why, code) {
         if (mine !== turn) return;
         turn += 1;
         handle = null;
+        live = false;
         if (why?.code === 'offline') {
           onState({ at: 'lost' });
           callOff = later(start, RETRY_MS);
-        } else {
-          ended = true;
-          onState({ at: 'ended', why: why ?? null });
-        }
+        } else over(why, code);
       },
     });
     // A refusal may have come before the handle did.
-    if (mine === turn) handle = opened;
+    if (mine !== turn) return;
+    handle = opened;
+    // Nor does it have to wait: opened at once, there was nothing yet to type into.
+    if (live) hand();
   };
 
   return {
@@ -122,16 +178,18 @@ export const attach = ({ open, paper, onState, later }: AttachOptions): Attached
         paused = true;
       }, PAUSE_MS);
     },
-    type: (text) => handle?.write(text),
+    type,
     way(now) {
       if (now === way) return;
       way = now;
       if (ended) return;
-      if (!now) onState({ at: 'lost' });
-      else if (handle === null) start();
+      if (!now) {
+        live = false;
+        early = '';
+        onState({ at: 'lost' });
+      } else if (handle === null) start();
     },
     again() {
-      if (!ended) return;
       ended = false;
       start();
     },
@@ -140,6 +198,7 @@ export const attach = ({ open, paper, onState, later }: AttachOptions): Attached
       ended = true;
       callOff();
       unpause();
+      untell();
       handle?.close();
       handle = null;
     },

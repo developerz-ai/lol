@@ -56,7 +56,7 @@ TEST_CASE("user data: a database that is not as it was is told, whatever git thi
         names(before) ==
         Names{"a.db", "c.sqlite3", "gone.db", "instance/b.sqlite", "new.db", "read.db", "same.db"});
     CHECK(data_changed(before, root).empty());
-    CHECK(data_rows(before, root).empty());
+    CHECK(data_rows(data_changed(before, root), {}, before.whole).empty());
 
     put(root / "a.db", "one more row");
     put(root / "instance/b.sqlite");              // as long as it was: a row changed
@@ -71,11 +71,12 @@ TEST_CASE("user data: a database that is not as it was is told, whatever git thi
                                                 {"gone.db", "deleted"},
                                                 {"instance/b.sqlite", "changed"},
                                                 {"new.db", "replaced"}});
-    CHECK(data_rows(before, root) == "a.db: changed; no copy\n"
-                                     "c.sqlite3: changed; no copy\n"
-                                     "gone.db: deleted; no copy\n"
-                                     "instance/b.sqlite: changed; no copy\n"
-                                     "new.db: replaced; no copy\n");
+    CHECK(data_rows(data_changed(before, root), {}, before.whole) ==
+          "a.db: changed; no copy\n"
+          "c.sqlite3: changed; no copy\n"
+          "gone.db: deleted; no copy\n"
+          "instance/b.sqlite: changed; no copy\n"
+          "new.db: replaced; no copy\n");
 }
 
 TEST_CASE("user data: a package's or a cache's file is nobody's data", "[app]") {
@@ -89,6 +90,21 @@ TEST_CASE("user data: a package's or a cache's file is nobody's data", "[app]") 
     std::ofstream(root / "short.db") << "SQL";
     CHECK(data_files(root).files.empty());
     CHECK(data_files(root / "nowhere").files.empty());
+}
+
+TEST_CASE("user data: an app's own data in a hidden directory is the user's", "[app]") {
+    const lol::test::TempDir dir;
+    const auto& root = dir.path();
+    for (const auto* const file : {".data/app.db",
+                                   ".wrangler/state/v3/d1/x.sqlite",
+                                   ".cache/c.db",
+                                   ".claude/worktrees/x/app.db"}) {
+        put(root / file);
+    }
+    const auto found = data_files(root).files;
+    REQUIRE(found.size() == 2);
+    CHECK(found.front().path == ".data/app.db");
+    CHECK(found.back().path == ".wrangler/state/v3/d1/x.sqlite");
 }
 
 TEST_CASE("user data: a large checkout is looked at from the top, and says that there is more",
@@ -108,10 +124,10 @@ TEST_CASE("user data: a large checkout is looked at from the top, and says that 
     REQUIRE_FALSE(some.files.empty());
     CHECK(some.files.back().path == "z/app.db");
     // Nothing changed: a row would count as a change, in every run in a large checkout.
-    CHECK(data_rows(some, root).empty());
+    CHECK(data_rows(data_changed(some, root), {}, some.whole).empty());
     fs::remove(root / "z/app.db");
-    CHECK(data_rows(all, root) == "z/app.db: deleted; no copy\n");
-    CHECK(data_rows(some, root) ==
+    CHECK(data_rows(data_changed(all, root), {}, all.whole) == "z/app.db: deleted; no copy\n");
+    CHECK(data_rows(data_changed(some, root), {}, some.whole) ==
           "z/app.db: deleted; no copy\nnot looked at: what lies below the first 5000 entries\n");
 }
 
@@ -125,13 +141,13 @@ TEST_CASE("user data: a database that was put back from its copy did not change"
     const std::map<std::string, std::string> copies{{"a.db", copy.string()}};
     put(root / "a.db", "a row nobody asked for");
     CHECK(data_changed(before, root, copies) == Changes{{"a.db", "changed"}});
-    CHECK(data_rows(before, root, copies) ==
+    CHECK(data_rows(data_changed(before, root, copies), copies) ==
           std::format("a.db: changed; as it was: {}\n", copy.string()));
 
     fs::copy_file(copy, root / "a.db", fs::copy_options::overwrite_existing);
     CHECK(data_changed(before, root) == Changes{{"a.db", "changed"}}); // nobody can tell
     CHECK(data_changed(before, root, copies).empty());
-    CHECK(data_rows(before, root, copies).empty());
+    CHECK(data_rows(data_changed(before, root, copies), copies).empty());
 
     std::ofstream(root / "a.db-wal") << "x"; // what is in there comes on top of it
     CHECK(data_changed(before, root, copies) == Changes{{"a.db", "changed"}});

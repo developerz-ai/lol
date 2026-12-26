@@ -22,10 +22,10 @@ constexpr std::size_t kModelMax = 32; // `router/gpt-6.2-sol[400k]`, `anthropic/
 constexpr std::size_t kElapsedCols = 5;
 constexpr std::size_t kTokenCols = 6;
 constexpr std::size_t kActionMin = 8;
-constexpr std::size_t kActionSays = 14; // `bash hea… · 3m`: with less, the speed gives its room
-// What is left beyond this, a long name may have: with main on `anthropic/claude-opus-5-5[1m]` and
-// a speed, 100 columns show `prompt-skill-curation` whole.
-constexpr std::size_t kActionRoomy = 19;
+// `bash heavy bin/… · 3m`. With less for the action other columns give way to it, and what is left
+// beyond it a long name may have: with main on `anthropic/claude-opus-5-5[1m]` and a speed, 100
+// columns show `prompt-skill-curation` whole.
+constexpr std::size_t kActionSays = 19;
 constexpr std::size_t kActionMax = 60; // a wide terminal keeps time and tokens near the action
 constexpr std::chrono::seconds kStepFrom{10}; // what took less is no wait
 constexpr std::size_t kStepBeside = 4;        // of the action, else its time stands for nothing
@@ -71,9 +71,12 @@ struct RowModel {
     [[nodiscard]] std::string plain() const { return provider + name + window; }
 };
 
-RowModel row_model(const AgentRow& row) {
+RowModel row_model(const AgentRow& row, bool whole) {
     const std::string_view ref = row.model;
     RowModel m{.provider = {}, .name = one_line(show::model(ref)), .window = {}};
+    if (!whole) {
+        return m;
+    }
     if (const auto slash = ref.find('/'); slash != std::string_view::npos) {
         auto provider = ref.substr(0, slash);
         if (const auto dot = provider.find('.'); dot != std::string_view::npos) {
@@ -90,8 +93,7 @@ RowModel row_model(const AgentRow& row) {
 
 // `router/gpt-6.2-sol[400k]` fitted to `cols`: provider and window dim, the model in an accent. A
 // cut one is dim whole: its parts no longer line up.
-std::string model_cell(const AgentRow& row, std::size_t cols, const Style& s) {
-    const auto m = row_model(row);
+std::string model_cell(const RowModel& m, std::size_t cols, const Style& s) {
     const auto plain = m.plain();
     const auto w = text::width(plain);
     if (w > cols) {
@@ -131,8 +133,9 @@ std::size_t column(std::span<const AgentRow* const> rows, TextOf text_of, std::s
 // The columns every shown row shares.
 struct Columns {
     std::size_t name = 0;
-    std::size_t model = 0;
+    std::size_t model = 0; // 0: none
     std::size_t speed = 0; // 0: no row has one
+    bool whole = true;     // the model with its provider and its window
 };
 
 constexpr std::size_t kTimesCols = 1 + kElapsedCols + 1 + kTokenCols;
@@ -143,18 +146,34 @@ std::size_t fixed_cols(const Columns& cols) {
            (cols.speed == 0 ? 0 : 3 + cols.speed);
 }
 
-// How wide a name may get, where names of `kNameMax` at most take `usual`: what nothing else of the
-// row needs. Which parts a row has (row_line) stays as with `usual`.
-std::size_t name_cap(const Columns& cols, std::size_t usual, std::size_t width) {
-    const auto fixed = fixed_cols(cols);
-    auto rest = fixed + kActionRoomy;
-    if (fixed + usual + kActionMin > width) { // no action
-        rest = fixed - 3;
-        if (rest + usual > width) { // and no speed
-            rest = fixed_cols({.name = 0, .model = cols.model, .speed = 0}) - 3;
-        }
+// What an agent does says more than how fast it writes, and that more than who serves its model,
+// then than which it is: the status line names them.
+Columns columns_for(std::span<const AgentRow* const> rows, std::size_t width) {
+    const auto name = [](const AgentRow& r) { return one_line(r.name); };
+    const auto model = [&](bool whole) {
+        return column(
+            rows, [&](const AgentRow& r) { return row_model(r, whole).plain(); }, kModelMax);
+    };
+    Columns cols{
+        .name = column(rows, name, kNameMax),
+        .model = model(/*whole=*/true),
+        .speed = column(
+            rows, [](const AgentRow& r) { return speed(r.out_tps); }, kSpeedMax),
+    };
+    const auto short_of = [&] { return fixed_cols(cols) + cols.name + kActionSays > width; };
+    if (short_of()) {
+        cols.speed = 0;
     }
-    return std::clamp(width - std::min(width, rest), kNameMax, kNameWide);
+    if (short_of()) {
+        cols.whole = false;
+        cols.model = model(/*whole=*/false);
+    }
+    if (short_of()) {
+        cols.model = 0;
+    }
+    const auto taken = fixed_cols(cols) + kActionSays;
+    cols.name = column(rows, name, std::clamp(width - std::min(width, taken), kNameMax, kNameWide));
+    return cols;
 }
 
 // `bash heavy bin/check · 3m`, exactly `room` columns: the action is cut, its time never.
@@ -175,44 +194,33 @@ std::string action_cell(const AgentRow& row, std::size_t room, const Style& s) {
     return shown + s.paint(Tone::dim, took) + text::repeat(" ", room - took_w - text::width(shown));
 }
 
-// ` ● name   provider/model[window]   action …   27m   239k · 84 t/s`. When the row is short the
-// speed goes first where the action then has room; else the action does, then the speed, then the
-// time and tokens, then the model: the name stays.
+// ` ● name   provider/model[window]   action …   27m   239k · 84 t/s`. Where no action has room
+// the times stay, then the name alone.
 std::string row_line(const AgentRow& row, const Columns& cols, std::size_t width, const Style& s) {
+    const auto name = one_line(row.name);
+    std::string line = " " + glyph(row.state, s) + " ";
     const auto times = s.paint(Tone::dim,
                                " " + text::fit_right(show::duration(row.elapsed), kElapsedCols) +
                                    " " + text::fit_right(show::tokens(row.tokens), kTokenCols));
-    const std::size_t times_w = kTimesCols;
-    const auto tps = speed(row.out_tps);
-    const auto fast = s.paint(row.out_tps < kSlowTps ? Tone::yellow : Tone::green,
-                              text::fit_right(tps, cols.speed));
-    // A row without a speed ends at its tokens: no trailing blanks.
-    const auto rate =
-        tps.empty() || cols.speed == 0 ? std::string{} : s.paint(Tone::dim, " · ") + fast;
-    const std::size_t rate_w = cols.speed == 0 ? 0 : 3 + cols.speed;
-    const auto model = cols.model == 0 ? std::string{} : "   " + model_cell(row, cols.model, s);
-    const std::size_t model_room = cols.model == 0 ? 0 : 3 + cols.model;
-    const std::size_t named = 3 + cols.name + model_room;
-    std::string line = " " + glyph(row.state, s) + " " +
-                       s.agent(row.name, text::fit(one_line(row.name), cols.name));
-    const std::size_t fixed = fixed_cols(cols) + cols.name;
+    const auto fixed = fixed_cols(cols) + cols.name;
     if (fixed + kActionMin <= width) {
-        line += model;
-        line += "   " + action_cell(row, std::min(width - fixed, kActionMax), s);
-        return line + times + rate;
-    }
-    for (const auto right_w : {times_w + rate_w, times_w}) {
-        if (named + right_w <= width) {
-            line += model;
-            line += text::repeat(" ", width - named - right_w);
-            return line + times + (right_w == times_w ? std::string{} : rate);
+        line += s.agent(row.name, text::fit(name, cols.name));
+        if (cols.model > 0) {
+            line += "   " + model_cell(row_model(row, cols.whole), cols.model, s);
         }
+        line += "   " + action_cell(row, std::min(width - fixed, kActionMax), s) + times;
+        // A row without a speed ends at its tokens: no trailing blanks.
+        if (const auto tps = speed(row.out_tps); !tps.empty() && cols.speed > 0) {
+            line += s.paint(Tone::dim, " · ") +
+                    s.paint(row.out_tps < kSlowTps ? Tone::yellow : Tone::green,
+                            text::fit_right(tps, cols.speed));
+        }
+        return line;
     }
-    if (named <= width) {
-        return line + model;
+    if (const auto named = 3 + cols.name; named + kTimesCols <= width) {
+        return line + s.agent(row.name, text::fit(name, width - kTimesCols - 3)) + times;
     }
-    line = " " + glyph(row.state, s) + " " +
-           s.agent(row.name, text::truncate(one_line(row.name), width > 3 ? width - 3 : 0));
+    line += s.agent(row.name, text::truncate(name, width > 3 ? width - 3 : 0));
     return text::width(line) > width ? text::truncate(text::strip_ansi(line), width) : line;
 }
 
@@ -283,23 +291,7 @@ std::vector<std::string> panel(std::span<const AgentRow> rows,
     }
     const auto shown = live.size() > kPanelMaxRows ? kPanelMaxRows : live.size();
     const auto rows_shown = std::span{live}.first(shown);
-    Columns cols{
-        .name = 0,
-        .model = column(
-            rows_shown, [](const AgentRow& r) { return row_model(r).plain(); }, kModelMax),
-        .speed = column(
-            rows_shown, [](const AgentRow& r) { return speed(r.out_tps); }, kSpeedMax),
-    };
-    const auto name = [](const AgentRow& r) { return one_line(r.name); };
-    const auto usual = column(rows_shown, name, kNameMax);
-    const auto action_room = [&](std::size_t speed) {
-        const auto rest = usual + fixed_cols({.name = 0, .model = cols.model, .speed = speed});
-        return width - std::min(width, rest);
-    };
-    if (action_room(cols.speed) < kActionSays && action_room(0) >= kActionMin) {
-        cols.speed = 0; // what an agent does says more than how fast it writes
-    }
-    cols.name = column(rows_shown, name, name_cap(cols, usual, width));
+    const auto cols = columns_for(rows_shown, width);
     std::vector<std::string> out;
     out.reserve(shown + 1);
     for (std::size_t i = 0; i < shown; ++i) {

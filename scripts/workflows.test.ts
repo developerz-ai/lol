@@ -3,6 +3,7 @@
 // where a wrong line would let a run pass without grading (ci-parity.test.ts holds the legs).
 
 import { afterAll, describe, expect, test } from 'bun:test';
+import { generateKeyPairSync } from 'node:crypto';
 import {
   chmodSync,
   existsSync,
@@ -68,6 +69,7 @@ describe('ci/apt-tools.sh (CI11)', () => {
     writeFileSync(`${sources}/lol-llvm-22.list`, 'deb https://apt.llvm.org/noble/ x main\n');
     writeFileSync(`${sources}/ubuntu.sources`, 'URIs: mirror+file:/etc/apt/apt-mirrors.txt\n');
     writeFileSync(join(dir, 'mirrors'), 'http://azure.example/ubuntu\nhttps://archive.example\n');
+    for (const hook of ['man-db', 'needrestart']) writeFileSync(join(dir, hook), '');
     if (o.cached !== undefined) {
       mkdirSync(debs as string);
       for (const name of o.cached) writeFileSync(`${debs}/${name}`, '');
@@ -90,6 +92,7 @@ esac`,
         APT_ARCHIVES: archives,
         APT_MIRRORS: join(dir, 'mirrors'),
         MAN_DB_TRIGGER: join(dir, 'man-db'),
+        NEEDRESTART_HOOK: join(dir, 'needrestart'),
         LOL_APT_DEBS: debs,
       },
     });
@@ -99,6 +102,7 @@ esac`,
       sources: readdirSync(sources as string).sort(),
       debs: existsSync(debs as string) ? readdirSync(debs as string).sort() : [],
       mirrors: readFileSync(join(dir, 'mirrors'), 'utf8'),
+      hooks: ['man-db', 'needrestart'].filter((hook) => existsSync(join(dir, hook))),
     };
   }
 
@@ -119,6 +123,7 @@ esac`,
     const r = await apt({ cached: ['clang-19.deb', 'libz.deb', 'ninja-build.deb'] });
     expect(r.code).toBe(0);
     expect(r.calls).toHaveLength(1);
+    expect(r.hooks).toEqual([]); // what only a machine that lives on needs
     expect(r.calls[0]).toMatch(
       / -o Dir::State::Lists=\S+ \S+clang-19\.deb \S+libz\.deb \S+ninja-build\.deb ninja-build clang-19$/,
     );
@@ -315,7 +320,7 @@ describe('ci.yml: the legs come from the scope (CI5, CI24-CI27)', () => {
     expect(jobBody(ci, 'changes')).toContain('bun scripts/ci-scope.ts');
     const check = jobBody(ci, 'check');
     expect(check).toContain(`[[ $BUILD == skipped && $LEGS == '[]' ]] && exit 0`);
-    expect(jobBody(ci, 'macos')).toContain("needs.changes.outputs.legs != '[]'");
+    expect(jobBody(ci, 'macos')).toContain(`contains(needs.changes.outputs.legs, '"gcc-14-1"')`);
     expect(check).toContain('[[ $CHANGES == success ]] ||');
   });
 
@@ -353,7 +358,7 @@ describe('ci.yml: the legs come from the scope (CI5, CI24-CI27)', () => {
       ACTION: 'success',
       FORK: 'false',
       WARM: 'false',
-      LEGS: '[{}]',
+      LEGS: '[{"name":"gcc-14-1"},{"name":"bench"}]',
       WEB_LEGS: '[{}]',
       WHY: '',
       TAKEN: '',
@@ -361,6 +366,12 @@ describe('ci.yml: the legs come from the scope (CI5, CI24-CI27)', () => {
     };
     return (await run(['bash', '-e', '-c', body], { env: { ...green, ...over } })).code;
   }
+
+  // Failure first: with always() the check of a superseded run waited 61 s for a runner, and the
+  // push that had superseded it waited for that run to end (runs 51817710685 and 51817731419).
+  test('check: grades red jobs too, and holds no runner in a run that was cancelled', () => {
+    expect(jobBody(ci, 'check')).toContain(`if: ${expr('!cancelled()')}`);
+  });
 
   test('check: red when any job is not green, whatever the others say', async () => {
     expect(await verdict({})).toBe(0);
@@ -379,6 +390,11 @@ describe('ci.yml: the legs come from the scope (CI5, CI24-CI27)', () => {
     const noWeb = { WEB: 'skipped', WEB_VERDICT: 'skipped', WEB_LEGS: '[]' };
     expect(await verdict(noLeg)).toBe(0);
     expect(await verdict(noWeb)).toBe(0);
+    // The bench alone: macOS builds what GCC's legs do, and nothing else.
+    expect(await verdict({ MACOS: 'skipped', LEGS: '[{"name":"bench"}]' })).toBe(0);
+    expect(await verdict({ BUILD: 'skipped', MACOS: 'skipped', LEGS: '[{"name":"bench"}]' })).toBe(
+      1,
+    );
     expect(await verdict({ ...noLeg, ...noWeb })).toBe(0);
     // A red web leg is red also when no C++ leg ran.
     expect(await verdict({ ...noLeg, WEB: 'failure' })).toBe(1);
@@ -397,11 +413,14 @@ describe('the vcpkg clone is cached by baseline (CI10, issue #127)', () => {
 
   test('restored and saved under the same paths and key, never with build trees', () => {
     const restore = paths('Restore vcpkg clone');
-    expect(restore).toContain('~/.cache/lol-vcpkg');
+    // Not the directory's own name: actions/cache then packs all of it, whatever the "!" lines say,
+    // and every leg fetched 180 MB of build trees (517 MB on Linux, 333 on macOS).
+    expect(restore).toContain('~/.cache/lol-vcpkg/*\n');
+    expect(ci).not.toMatch(/lol-vcpkg\n/);
     for (const dir of ['buildtrees', 'packages', 'downloads'])
       expect(restore).toContain(`!~/.cache/lol-vcpkg/${dir}`);
     expect(paths('Save vcpkg clone')).toBe(restore);
-    const key = `key: vcpkg-clone-${expr('steps.keys.outputs.baseline')}`;
+    const key = `key: vcpkg-clone-linux-${expr('steps.keys.outputs.baseline')}`;
     expect(step(build, 'Restore vcpkg clone')).toContain(key);
     expect(step(build, 'Save vcpkg clone')).toContain(key);
   });
@@ -479,10 +498,104 @@ describe("clang-tidy's results are cached per leg (CI4)", () => {
   });
 });
 
-test("the nightly gcc e2e leg reads gcc-14's ccache and never saves a part of it as the whole", () => {
+// A key that leaves one out hits the archives of before the change "exactly": every run then builds
+// the packages anew and saves none.
+test('the key of the packages names all that decides them: manifest, ports and triplets', () => {
+  const hashes = [...ci.matchAll(/key: vcpkg-(?!clone).*hashFiles\((.*?)\) \}\}/g)];
+  expect(hashes.length).toBe(3); // the build legs, macOS, the fuzz run
+  for (const [, files = ''] of hashes) {
+    for (const f of ['vcpkg.json', 'vcpkg-configuration.json', 'vcpkg-ports/**'])
+      expect(files).toContain(`'${f}'`);
+    expect(files).toMatch(/'ci\/triplets\/(\*\*|arm64-osx\.cmake)'/);
+  }
+});
+
+describe('whose caches a run restores', () => {
+  interface Step {
+    readonly id?: string;
+    readonly uses?: string;
+    readonly with?: { readonly key?: string; readonly 'restore-keys'?: string };
+  }
+  /** What the expressions a key begins with stand for, one value for each leg or target. */
+  const legs = parseLegs(ci);
+  const matrix: Record<string, readonly string[]> = {
+    'matrix.name': legs.map((l) => l.name),
+    'env.CCACHE_LEG': legs.map((l) => l.name),
+    'env.CCACHE_KEY': legs.map((l) => `ccache-${l.name}`),
+    'matrix.cc': [...new Set(legs.map((l) => l.cc))],
+    'matrix.target': ['linux-x86_64', 'linux-aarch64'],
+    'steps.tools.outputs.key': ['apt-'], // ci/apt-tools.sh --key
+    'steps.keys.outputs.apt': ['apt-'],
+  };
+
+  /** Each key a workflow's cache steps save, and each they restore, up to its first unknown part. */
+  function heads(text: string): {
+    saved: Set<string>;
+    restored: Set<string>;
+    job: Map<string, Set<string>>;
+  } {
+    const [saved, restored] = [new Set<string>(), new Set<string>()];
+    const job = new Map<string, Set<string>>();
+    const { jobs } = Bun.YAML.parse(text) as { jobs: Record<string, { steps?: Step[] }> };
+    for (const [id, { steps = [] }] of Object.entries(jobs)) {
+      const known = { ...matrix };
+      const own = /"?ccache=(ccache-[a-z]+-)/.exec(jobBody(text, id))?.[1];
+      if (own !== undefined) known['steps.keys.outputs.ccache'] = [own];
+      const headsOf = (template: string): string[] => {
+        const m = /\$\{\{ (.*?) \}\}/.exec(template);
+        if (m === null) return [template];
+        const values = known[m[1] ?? ''];
+        if (values === undefined) return [template.slice(0, m.index)];
+        const put = (value: string): string =>
+          template.slice(0, m.index) + value + template.slice(m.index + m[0].length);
+        return values.flatMap((value) => headsOf(put(value)));
+      };
+      for (const s of steps)
+        if (s.id !== undefined && s.with?.key !== undefined)
+          known[`steps.${s.id}.outputs.cache-primary-key`] = headsOf(s.with.key);
+      for (const s of steps) {
+        if (!/^actions\/cache[/@]/.test(s.uses ?? '')) continue;
+        const key = headsOf(s.with?.key ?? '');
+        const before = (s.with?.['restore-keys'] ?? '').split('\n').filter((k) => k.trim() !== '');
+        if (!/^actions\/cache\/restore@/.test(s.uses ?? '')) for (const k of key) saved.add(k);
+        if (/^actions\/cache\/save@/.test(s.uses ?? '')) continue;
+        const all = [...key, ...before.flatMap((k) => headsOf(k.trim()))];
+        for (const k of all) restored.add(k);
+        job.set(id, new Set([...(job.get(id) ?? []), ...all]));
+      }
+    }
+    return { saved, restored, job };
+  }
+  const meets = (restored: Iterable<string>, saved: Iterable<string>): string[] =>
+    [...restored].flatMap((r) =>
+      [...saved].filter((s) => r.startsWith(s) || s.startsWith(r)).map((s) => `${r} takes ${s}`),
+    );
+  const [ours, theirs] = [heads(ci), heads(release)];
+
+  // Failure first: what a merged pull request compiled runs in main's macOS job, which saved the clone
+  // of vcpkg, its program included, under the name that a release restored it by.
+  test('a release restores nothing that ci.yml or warm.yml saves', () => {
+    expect([...ours.saved]).toContain('ccache-gcc-14-1-'); // and warm.yml's: the same keys (ci-warm.test.ts)
+    expect([...ours.saved]).toContain('tidy-1-');
+    expect([...theirs.restored].length).toBeGreaterThan(5);
+    for (const head of [...ours.saved, ...theirs.restored]) expect(head).toMatch(/^[a-z]+-/);
+    expect(meets(theirs.restored, ours.saved)).toEqual([]);
+  });
+
+  test('no Linux leg takes a clone of vcpkg made on macOS, whose program it cannot run', () => {
+    const mac = [...(ours.job.get('macos') ?? []), ...(theirs.job.get('build-macos') ?? [])];
+    const clones = mac.filter((k) => k.startsWith('vcpkg-clone-'));
+    expect(clones.length).toBeGreaterThan(1);
+    for (const id of ['build', 'fuzz']) expect(meets(ours.job.get(id) ?? [], clones)).toEqual([]);
+  });
+});
+
+test('an e2e leg reads the ccache of the leg that builds as much, and never saves a part of it as the whole', () => {
   const build = jobBody(ci, 'build');
+  // The last part of GCC's tests is the one with the end-to-end suite (cmake/test_part.cmake).
+  expect(parseLegs(ci).find((l) => l.name === 'gcc-14-2')?.part).toBe('2/2');
   expect(build).toContain(
-    `CCACHE_LEG: ${expr("matrix.name == 'gcc-14-e2e' && 'gcc-14' || matrix.name")}`,
+    `CCACHE_LEG: ${expr("matrix.name == 'gcc-14-e2e' && 'gcc-14-2' || matrix.name == 'clang-19-e2e' && 'clang-19' || matrix.name")}`,
   );
   expect(step(build, 'Restore ccache')).toContain(`ccache-${expr('env.CCACHE_LEG')}-`);
   expect(step(build, 'Save ccache')).toContain('env.CCACHE_LEG == matrix.name');
@@ -523,7 +636,8 @@ describe('ci/release-preflight.sh grades the tag before anything is built (CI15)
   };
 
   /**
-   * ci: main's ci.yml run of the commit; published: gh api's answer; musl: its release.yml run.
+   * ci: main's ci.yml run of the commit; published: gh api's answer; musl: its release.yml run;
+   * others: the releases there are, a draft with a "(draft)" behind it, null when gh fails.
    * The fake gh answers as the real one does: the --json fields only, through the --jq filter.
    */
   async function preflight(
@@ -531,10 +645,13 @@ describe('ci/release-preflight.sh grades the tag before anything is built (CI15)
     ci: string,
     published: 'no' | 'yes' | 'error',
     musl = '7 completed success',
+    others: readonly string[] | null = ['v1.1.0', 'v0.9.0'],
   ) {
+    const list = others?.map((o) => ({ tag_name: o.split(' ')[0], draft: o.endsWith('(draft)') }));
     const api = { no: 'echo "HTTP 404: Not Found" >&2; exit 1', yes: 'echo "{}"', error: 'exit 1' };
     const f = fakes({
       gh: `case "$1 $2" in
+  "api repos/o/r/releases?per_page=100") ${list ? `printf '%s' '${JSON.stringify(list)}' | jq -r "$4"` : 'exit 1'} ;;
   "run list") case "$*" in *release.yml*) runs='${runs(musl)}' ;; *) runs='${runs(ci)}' ;; esac
     while [ $# -gt 0 ]; do
       case "$1" in --json) fields=$2 ;; --jq) filter=$2 ;; esac
@@ -556,6 +673,7 @@ esac`,
     await git('init', '-q', '-b', 'main');
     await git('commit', '-q', '--allow-empty', '-m', 'one');
     await git('tag', '-a', 'v1.2.0', '-m', 'v1.2.0');
+    await git('tag', '-a', 'v1.4.0-rc.2', '-m', 'v1.4.0-rc.2');
     await git('tag', 'v1.2.1'); // lightweight
     await git('tag', '-a', 'v1.2', '-m', 'bad version');
     await git('checkout', '-q', '-b', 'side');
@@ -595,6 +713,35 @@ esac`,
     }
   });
 
+  // Failure first: with v1.13.0-rc.1 out, v1.12.0 was published, then its `verify` updated to the rc.
+  test('a version below a published one is refused: `lol update --pre` would take that one', async () => {
+    const graded = async (tag: string, others: readonly string[] | null) =>
+      preflight(tag, '6 completed success', 'no', undefined, others);
+    for (const [tag, others] of [
+      ['v1.2.0', []], // the first one
+      ['v1.2.0', ['v1.2.0-rc.10', 'v1.1.9', 'v0.40.0', 'v3.0.0 (draft)']],
+      ['v1.4.0-rc.2', ['v1.4.0-rc.1', 'v1.4.0-alpha.7', 'v1.3.0']],
+    ] as const)
+      expect({ tag, others, code: (await graded(tag, others)).code }).toEqual({
+        tag,
+        others,
+        code: 0,
+      });
+    for (const [tag, newer] of [
+      ['v1.2.0', 'v1.10.0'], // by number, not by letter
+      ['v1.2.0', 'v1.2.1-rc.1'],
+      ['v1.4.0-rc.2', 'v1.4.0-rc.10'],
+      ['v1.4.0-rc.2', 'v1.4.0'],
+    ] as const) {
+      const r = await graded(tag, ['v1.1.0', newer, 'v0.9.0']);
+      expect({ tag, newer, code: r.code }).toEqual({ tag, newer, code: 1 });
+      expect(r.stderr).toContain(`${newer} is published and newer`);
+    }
+    const unknown = await graded('v1.2.0', null);
+    expect(unknown.code).toBe(1);
+    expect(unknown.stderr).toContain('cannot list the releases');
+  });
+
   test("main's own release build of the commit comes first: its objects make the tag's build short", async () => {
     for (const musl of ['', '7 completed success', '7 completed cancelled'])
       expect({
@@ -609,46 +756,139 @@ esac`,
     expect(red.stderr).toContain('is red: gh run view 7');
   });
 
-  test('release.yml: publish ships the set the previous lol took, and only as it was signed', async () => {
-    const publish = jobBody(release, 'publish');
-    expect(publish).toContain('needs: old-update');
-    const pick = step(publish, "The first candidate every arch's old lol takes")
-      .replace(/^\s*run: \|\n/, '')
-      .replace(/^ {10}/gm, '');
-    for (const [now, code] of [
-      ['tar', 0],
-      ['changed since', 1],
-    ] as const) {
-      const cwd = mkdtempSync(join(scratch, 'publish-'));
-      mkdirSync(join(cwd, 'passed'));
-      for (const target of ['linux-x86_64', 'linux-aarch64'])
-        writeFileSync(join(cwd, 'passed', `passed-${target}`), 'candidates/9\ncandidates/8\n');
-      writeFileSync(join(cwd, 'passed', 'passed-macos-aarch64'), 'candidates/8\n'); // it decides
-      mkdirSync(join(cwd, 'candidates', '8'), { recursive: true });
-      writeFileSync(join(cwd, 'candidates', '8', 'lol.gz'), 'gz');
-      writeFileSync(join(cwd, 'candidates', 'lol.tar.gz'), now);
-      const sum = (text: string): string =>
-        new Bun.CryptoHasher('sha256').update(text).digest('hex');
-      writeFileSync(
-        join(cwd, 'candidates', '8', 'SHA256SUMS'),
-        `${sum('gz')}  lol.gz\n${sum('tar')}  lol.tar.gz\n`,
-      );
-      // As GitHub runs a step without a `shell:`.
-      const r = await run(['bash', '-e', '-c', pick], { cwd });
-      expect({ now, code: r.code }).toEqual({ now, code });
-    }
+  /** The script of a step of release.yml, run as GitHub runs one without a `shell:`. */
+  async function runStep(
+    job: string,
+    name: string,
+    o: { cwd: string; env?: Record<string, string> },
+  ) {
+    const jobs = (Bun.YAML.parse(release) as Workflow).jobs;
+    const script = jobs[job]?.steps.find((s) => s.name === name)?.run;
+    if (script === undefined) throw new Error(`release.yml: no step "${name}" in ${job}`);
+    expect(script).not.toContain(expr('').trim().slice(0, 3)); // no expression in a shell
+    return run(['bash', '-e', '-c', script], { cwd: o.cwd, env: { ...env, ...o.env } });
+  }
+  interface Workflow {
+    readonly jobs: Record<string, { steps: { name?: string; run?: string }[] }>;
+  }
+
+  /** A checkout in the signing job: the three builds, install.sh with the key's public half. */
+  async function built() {
+    const cwd = mkdtempSync(join(scratch, 'sign-'));
+    const temp = join(cwd, 'temp');
+    for (const dir of ['dist', 'temp', 'ci']) mkdirSync(join(cwd, dir));
+    writeFileSync(join(cwd, 'ci/ssh-sign.sh'), read('ci/ssh-sign.sh'));
+    for (const target of ['linux-x86_64', 'linux-aarch64', 'macos-aarch64'])
+      for (const kind of ['gz', 'tar.gz'])
+        writeFileSync(join(cwd, `dist/lol-${target}.${kind}`), `${target} ${kind}`);
+    const { publicKey, privateKey } = generateKeyPairSync('ed25519');
+    const pem = publicKey.export({ type: 'spki', format: 'pem' }).toString().trim();
+    const raw = publicKey.export({ type: 'spki', format: 'der' }).subarray(-32);
+    const ssh = Buffer.concat([Buffer.from('\0\0\0\x0bssh-ed25519\0\0\0\x20', 'latin1'), raw]);
+    writeFileSync(
+      join(cwd, 'install.sh'),
+      read('install.sh')
+        .replace(/-----BEGIN PUBLIC KEY-----[\s\S]*?-----END PUBLIC KEY-----/, pem)
+        .replace(/^ssh_pubkey='.*'$/m, `ssh_pubkey='ssh-ed25519 ${ssh.toString('base64')}'`),
+    );
+    const key = privateKey.export({ type: 'pkcs8', format: 'pem' }).toString().trim();
+    const sign = (with_ = key) =>
+      runStep('sign', 'Checksums + Ed25519 signatures', {
+        cwd,
+        env: { RUNNER_TEMP: temp, LOL_RELEASE_SIGNING_KEY: with_ },
+      });
+    return { cwd, temp, sign };
+  }
+
+  test('release.yml: signs all three builds and install.sh, with the key install.sh trusts', async () => {
+    if (Bun.which('shred') === null) return; // the job runs on Linux
+    const b = await built();
+    const other = generateKeyPairSync('ed25519').privateKey;
+    const wrong = await b.sign(other.export({ type: 'pkcs8', format: 'pem' }).toString());
+    expect(wrong.code).not.toBe(0);
+    expect(readdirSync(b.temp)).not.toContain('release-key.pem');
+    const good = await b.sign();
+    expect({ code: good.code, err: good.stderr }).toMatchObject({ code: 0 });
+    expect(good.stdout).toContain('Good "lol-release" signature');
+    expect(readdirSync(b.temp)).not.toContain('release-key.pem');
+    const sums = readFileSync(join(b.cwd, 'dist/SHA256SUMS'), 'utf8');
+    expect(sums.trim().split('\n')).toHaveLength(7);
+    const ships = () =>
+      runStep('publish', 'What was signed is what ships', { cwd: b.cwd }).then((r) => r.code);
+    expect(await ships()).toBe(0);
+    writeFileSync(join(b.cwd, 'dist/lol-linux-x86_64.tar.gz'), 'changed since');
+    expect(await ships()).not.toBe(0);
   });
 
-  test('release.yml: every target is built, signed for, tried by the old lol and verified', () => {
-    const targets = 'linux-x86_64 linux-aarch64 macos-aarch64';
+  test('release.yml: a build that is missing is not signed around', async () => {
+    if (Bun.which('shred') === null) return;
+    const b = await built();
+    rmSync(join(b.cwd, 'dist/lol-macos-aarch64.gz'));
+    expect((await b.sign()).code).not.toBe(0);
+    expect(existsSync(join(b.cwd, 'dist/SHA256SUMS'))).toBe(false);
+  });
+
+  test('release.yml: nobody is given a release before it was verified, and a second try goes on', async () => {
+    const cwd = mkdtempSync(join(scratch, 'publish-'));
+    mkdirSync(join(cwd, 'dist'));
+    mkdirSync(join(cwd, 'ci'));
+    writeFileSync(join(cwd, 'dist/SHA256SUMS'), 'sums\n');
+    writeFileSync(join(cwd, 'ci/release-notes.sh'), 'echo notes\n');
+    const create = async (tag: string, published: string | null) => {
+      const f = fakes({
+        git: ':',
+        gh: `case "$1 $2" in
+  "api "*) ${published === null ? 'echo "HTTP 404" >&2; exit 1' : ':'} ;;
+  "release download") printf '%s' '${published ?? ''}' ;;
+esac`,
+      });
+      const r = await runStep('publish', 'Create the release', {
+        cwd,
+        env: {
+          PATH: `${f.dir}:${process.env['PATH']}`,
+          RUNNER_TEMP: cwd,
+          GITHUB_REPOSITORY: 'o/r',
+          GITHUB_REF_NAME: tag,
+        },
+      });
+      return { code: r.code, creates: f.calls().filter((c) => c.startsWith('gh release create')) };
+    };
+    const first = await create('v1.2.0', null);
+    expect(first.code).toBe(0);
+    expect(first.creates).toHaveLength(1);
+    expect(first.creates[0]).toEndWith('--verify-tag --latest=false');
+    expect((await create('v1.2.0-rc.1', null)).creates[0]).toEndWith('--verify-tag --prerelease');
+    // The job is run again after a later step of it failed.
+    expect(await create('v1.2.0', 'sums\n')).toEqual({ code: 0, creates: [] });
+    expect(await create('v1.2.0', 'other\n')).toMatchObject({ code: 1, creates: [] });
+
+    const major = jobBody(release, 'major');
+    expect(major).toContain('needs: [verify, verify-macos]');
+    expect(major.indexOf('ci/release-major.sh')).toBeLessThan(major.indexOf('--latest'));
+    expect(major).toContain(
+      'gh release edit "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --latest',
+    );
+    expect(step(jobBody(release, 'publish'), 'Rebuild the site (changelog)')).toContain(
+      'continue-on-error: true',
+    );
+  });
+
+  test('release.yml: every target is built, tried by the old lol and verified', () => {
     expect(jobBody(release, 'build-macos')).toContain('sh ci/build-macos.sh');
-    const sign = jobBody(release, 'sign');
-    expect(sign).toContain(`for target in ${targets}; do`);
-    expect(sign).toContain('sh ci/ssh-sign.sh "$key" "$c/SHA256SUMS" > "$c/SHA256SUMS.sshsig"');
-    expect(jobBody(release, 'publish')).toContain(`for target in ${targets}; do`);
-    for (const target of targets.split(' '))
+    for (const target of ['linux-x86_64', 'linux-aarch64', 'macos-aarch64'])
       expect(jobBody(release, 'old-update')).toContain(`{ target: ${target}, runner: `);
+    expect(jobBody(release, 'publish')).toContain('needs: [old-update, bench]');
     expect(jobBody(release, 'verify-macos')).toContain('runner: [macos-15, macos-26]');
+  });
+
+  // Failure first: two tags passed their preflights before either was out, and the `verify` of the
+  // lower one updated to the higher one.
+  test('release.yml: one tag at a time, from its preflight to the latest; nothing cancels one that runs', () => {
+    const { concurrency } = Bun.YAML.parse(release) as { concurrency: Record<string, string> };
+    expect(concurrency).toEqual({
+      group: `release-${expr("startsWith(github.ref, 'refs/tags/') && 'tags' || github.ref")}`,
+      'cancel-in-progress': expr("github.event_name == 'pull_request'"),
+    });
   });
 
   test('release.yml: preflight is the first job of a tag; everything else waits on it', () => {

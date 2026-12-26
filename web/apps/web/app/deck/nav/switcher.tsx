@@ -15,13 +15,14 @@ import {
 } from 'solid-js';
 import { IconButton } from '../parts/button';
 import { SessionStateView } from '../parts/session-state';
-import { goalOf } from '../parts/state';
+import { goalOf, terminalName } from '../parts/state';
 import { useT } from '../parts/text';
 import { useDeck } from '../store/context';
 import { quiet } from '../store/relay';
 import type { DeckId } from '../store/types';
 import { find, type Target } from './find';
 import { useNav } from './nav';
+import { placeOfShell, useOpener } from './new-terminal';
 import { startHere } from './start-here';
 import styles from './switcher.module.scss';
 
@@ -31,10 +32,15 @@ interface Folder {
   readonly name: string;
 }
 
-export function Switcher(props: { readonly onClose: () => void }): JSX.Element {
+export function Switcher(props: {
+  /** Only servers, for a new terminal on one of them. */
+  readonly pick?: 'terminal' | undefined;
+  readonly onClose: () => void;
+}): JSX.Element {
   const t = useT();
   const deck = useDeck();
   const nav = useNav();
+  const opener = useOpener();
   const id = createUniqueId();
   const [typed, setTyped] = createSignal('');
   const [at, setAt] = createSignal(0);
@@ -44,6 +50,7 @@ export function Switcher(props: { readonly onClose: () => void }): JSX.Element {
 
   onSettled(() => {
     dialog?.showModal();
+    if (props.pick !== undefined) return;
     for (const box of deck.boxIds()) {
       if (deck.box(box)?.state !== 'online') continue;
       void deck
@@ -58,21 +65,55 @@ export function Switcher(props: { readonly onClose: () => void }): JSX.Element {
   });
 
   const boxName = (box: DeckId): string => deck.box(box)?.name ?? '';
+  const online = createMemo(() => deck.boxIds().filter((box) => deck.box(box)?.state === 'online'));
+  const terminalOn = (box: DeckId, name: string, on: string): Target => ({
+    id: `terminal ${box}`,
+    kind: 'start',
+    name,
+    more: '',
+    on,
+    run: () => opener.open(box),
+  });
+  const action = (id: string, name: string, run: () => void): Target => ({
+    id,
+    kind: 'action',
+    name,
+    more: '',
+    on: '',
+    run,
+  });
+  /** What is on a server is what one knows it by, more than its name. */
+  const worksOn = (box: DeckId): string => {
+    const names = deck.sessionIds(box).map((one) => deck.session(one)?.name ?? '');
+    return names.length === 0 ? t('deck.switch.free') : [...new Set(names)].join(', ');
+  };
   const targets = createMemo((): readonly Target[] => {
-    const waiting = deck.needs();
-    const sessions = [...waiting, ...deck.sessionIds().filter((one) => !waiting.includes(one))];
+    if (props.pick !== undefined) {
+      return online().map((box) => ({
+        ...terminalOn(box, boxName(box), ''),
+        kind: 'box',
+        more: worksOn(box),
+      }));
+    }
+    const sessions = new Set([
+      ...deck.needs(),
+      ...deck.sessionIds().flatMap((one) => [one, ...deck.beside(one)]),
+    ]);
     return [
-      ...sessions.flatMap((one): Target[] => {
+      ...[...sessions].flatMap((one): Target[] => {
         const session = deck.session(one);
         if (session === undefined) return [];
+        const isShell = session.kind === 'shell';
+        const name = isShell ? terminalName(session) : session.name;
+        const also = isShell ? session.name : goalOf(session);
         return [
           {
             id: one,
             kind: 'session',
-            name: session.name,
-            more: goalOf(session) ?? '',
+            name,
+            more: also === null || also === name ? '' : also,
             on: boxName(session.box),
-            run: () => nav.go({ at: 'session', session: one }),
+            run: () => nav.go(isShell ? placeOfShell(session) : { at: 'session', session: one }),
           },
         ];
       }),
@@ -86,34 +127,25 @@ export function Switcher(props: { readonly onClose: () => void }): JSX.Element {
           run: () => nav.go({ at: 'box', box }),
         }),
       ),
-      {
-        id: 'new',
-        kind: 'action',
-        name: t('deck.newTask'),
-        more: '',
-        on: '',
-        run: () => nav.open(startHere(deck, nav.place())),
-      },
-      {
-        id: 'add',
-        kind: 'action',
-        name: t('deck.addServer'),
-        more: '',
-        on: '',
-        run: () => nav.open({ name: 'add-box' }),
-      },
-      {
-        id: 'settings',
-        kind: 'action',
-        name: t('deck.nav.settings'),
-        more: '',
-        on: '',
-        run: () => nav.go({ at: 'settings' }),
-      },
+      action('new', t('deck.newTask'), () => nav.open(startHere(deck, nav.place()))),
+      action('terminal', t('deck.newTerminal'), () => opener.open()),
+      action('add', t('deck.addServer'), () => nav.open({ name: 'add-box' })),
+      action('settings', t('deck.nav.settings'), () => nav.go({ at: 'settings' })),
+      ...online().flatMap((box) => [
+        terminalOn(box, t('deck.newTerminal'), boxName(box)),
+        {
+          id: `task ${box}`,
+          kind: 'start' as const,
+          name: t('deck.newTask'),
+          more: '',
+          on: boxName(box),
+          run: () => nav.open(startHere(deck, nav.place(), box)),
+        },
+      ]),
       ...folders().map(
         (dir): Target => ({
           id: `${dir.box}:${dir.path}`,
-          kind: 'folder',
+          kind: 'start',
           name: dir.name,
           more: t('deck.switch.folder'),
           on: boxName(dir.box),
@@ -160,8 +192,8 @@ export function Switcher(props: { readonly onClose: () => void }): JSX.Element {
           aria-expanded="true"
           aria-controls={id}
           aria-activedescendant={found().length === 0 ? undefined : `${id}-${picked()}`}
-          aria-label={t('deck.switch.open')}
-          placeholder={t('deck.switch.placeholder')}
+          aria-label={t(props.pick === undefined ? 'deck.switch.open' : 'deck.switch.pick')}
+          placeholder={t(props.pick === undefined ? 'deck.switch.placeholder' : 'deck.switch.pick')}
           autocomplete="off"
           autocapitalize="none"
           spellcheck="false"

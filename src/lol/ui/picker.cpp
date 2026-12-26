@@ -91,24 +91,6 @@ std::optional<int> term_score(std::string_view term, std::string_view cand) {
     return top;
 }
 
-void append_utf8(std::string& out, char32_t cp) {
-    if (cp < 0x80) {
-        out += static_cast<char>(cp);
-    } else if (cp < 0x800) {
-        out += static_cast<char>(0xC0U | (cp >> 6U));
-        out += static_cast<char>(0x80U | (cp & 0x3FU));
-    } else if (cp < 0x10000) {
-        out += static_cast<char>(0xE0U | (cp >> 12U));
-        out += static_cast<char>(0x80U | ((cp >> 6U) & 0x3FU));
-        out += static_cast<char>(0x80U | (cp & 0x3FU));
-    } else {
-        out += static_cast<char>(0xF0U | (cp >> 18U));
-        out += static_cast<char>(0x80U | ((cp >> 12U) & 0x3FU));
-        out += static_cast<char>(0x80U | ((cp >> 6U) & 0x3FU));
-        out += static_cast<char>(0x80U | (cp & 0x3FU));
-    }
-}
-
 void pop_utf8(std::string& s) {
     while (!s.empty() && (static_cast<unsigned char>(s.back()) & 0xC0U) == 0x80U) {
         s.pop_back();
@@ -209,7 +191,7 @@ FormState Picker::key(const Key& key) {
         }
         [[fallthrough]];
     case KeyKind::pasted:
-        append_utf8(query_, key.ch);
+        text::append(query_, key.ch);
         refilter();
         return FormState::open;
     case KeyKind::backspace:

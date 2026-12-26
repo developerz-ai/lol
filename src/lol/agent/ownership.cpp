@@ -185,6 +185,12 @@ std::string Ownership::resolve_claim(std::string_view glob) const {
     return real + std::string(rest);
 }
 
+bool Ownership::covers(const std::vector<std::string>& globs, std::string_view path) const {
+    return std::ranges::any_of(globs, [&](const std::string& glob) {
+        return glob_match_anchored(resolve_claim(normalize_claim(glob)), path);
+    });
+}
+
 std::expected<std::string, std::string> Ownership::claim(std::string agent,
                                                          std::vector<std::string> globs) {
     std::vector<Glob> asked;

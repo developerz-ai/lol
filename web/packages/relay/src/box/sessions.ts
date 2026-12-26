@@ -2,9 +2,10 @@
 // files, so a relay that starts anew, or a second one, knows as much as the one before.
 import type { Session, SessionState } from '@web/protocol';
 import { problemIn, refuse } from '../problem';
+import { Tally } from './bounds';
+import { absolute, folderIn, nameLike, newId, newMeta } from './new-session';
 import type { Notes, StartSession } from './port';
-import { type Meta, type Other, readMeta, type Seen, type SeenSession } from './probe';
-import { parse, text } from './read';
+import type { Front, Meta, Other, Seen, SeenSession } from './probe';
 import common from './scripts/common.sh' with { type: 'text' };
 import into from './scripts/into.sh' with { type: 'text' };
 import runText from './scripts/run.sh' with { type: 'text' };
@@ -14,12 +15,12 @@ import { quote } from './ssh/command';
 import type { Ran, RunOptions } from './ssh/line';
 import { failed, inputLine, Talk } from './talk';
 import { markOf, otherName, viewOf, viewOfOther } from './view';
+import { Waiting } from './waiting';
 
 const script = `run_text=${quote((into + runText).trimEnd())}
 conf_text=${quote(confText.trimEnd())}
 ${common}${into}${sessionScript}`;
 
-const GOAL_CHARS = 2000;
 /** A run that died longer ago than this is not taken up by itself any more. */
 const FRESH_MS = 7 * 24 * 60 * 60_000;
 /** A session that ends this soon after the kernel killed something for memory died of that. */
@@ -29,8 +30,9 @@ const MAX_TRIES = 3;
 const MAX_SESSIONS = 200;
 /** Two relays can make a few more at the same moment. So many are no sessions of ours any more. */
 const TOO_MANY = 250;
+/** Bytes a start answers with at most: its folder, and why it did not begin. */
+const ANSWER = 8 * 1024;
 const GONE = 'The server was installed anew.';
-const ANEW = 'anew';
 
 export interface SessionsEnv {
   readonly box: string;
@@ -51,10 +53,11 @@ const UNFINISHED = new Set<SessionState>(['working', 'asking', 'parked']);
 
 export class Sessions {
   readonly #env: SessionsEnv;
+  readonly #kept: Waiting;
   #home = '/';
-  /** Bytes the box said about each. */
-  readonly #sizes = new Map<string, number>();
+  readonly #tally: Tally;
   #seen = new Map<string, SeenSession>();
+  readonly #fronts = new Map<string, Front>();
   #others: readonly Other[] = [];
   /** What the page has of each, as text, so that only a change is told. */
   readonly #told = new Map<string, string>();
@@ -75,10 +78,11 @@ export class Sessions {
   #filling = false;
   /** What is typed to the lols. */
   readonly talk: Talk;
-  #count = 0;
 
   constructor(env: SessionsEnv) {
     this.#env = env;
+    this.#kept = new Waiting(env.notes);
+    this.#tally = new Tally((bytes) => env.keep(bytes));
     this.talk = new Talk({
       find: (id) => this.#find(id),
       run: (text, options) => env.run(text, options),
@@ -105,21 +109,17 @@ export class Sessions {
     this.#complete = false;
   }
 
-  /**
-   * The server was installed anew: its files, and with them the sessions, are gone. Kept as a note,
-   * as the relay may start anew too before what waited is there again.
-   */
+  /** The server was installed anew: its files, and with them the sessions, are gone. */
   reinstalled(): void {
-    this.#env.notes.set(ANEW, 'yes');
+    this.#kept.anew = true;
   }
 
   /** The setup is through: only now is there a tmux and a lol for what waits since before. */
   settled(): void {
-    const { notes } = this.#env;
-    if (notes.get(ANEW) === null || !this.#complete) return;
-    notes.set(ANEW, null);
+    if (!this.#kept.anew || !this.#complete) return;
+    this.#kept.anew = false;
     for (const id of this.#waiting) {
-      const kept = readKept(notes.get(`queue.${id}`));
+      const kept = this.#kept.get(id);
       if (kept === null) continue;
       void this.#make(id, kept.meta, kept.line).catch((error: unknown) =>
         this.#lose(id, kept.meta, problemIn(error)?.message ?? GONE),
@@ -130,12 +130,13 @@ export class Sessions {
 
   /** `false`: it says more than can be kept of it. */
   hear(what: Seen, size = 0): boolean {
+    const known = 'id' in what && this.#seen.has(what.id);
     if (what.t === 'session') {
-      const more = size - (this.#sizes.get(what.id) ?? 0);
-      if (!this.#sizes.has(what.id) && this.#sizes.size >= TOO_MANY) return false;
-      if (!this.#env.keep(more)) return false;
-      this.#sizes.set(what.id, size);
+      if (!known && this.#seen.size >= TOO_MANY) return false;
+      if (!this.#tally.set(what.id, size)) return false;
     }
+    if (what.t === 'front' && known && !this.#tally.set(`front ${what.id}`, size)) return false;
+    if (what.t === 'others' && !this.#tally.set('others of the user', size)) return false;
     this.#take(what);
     return true;
   }
@@ -149,6 +150,7 @@ export class Sessions {
         // The clock of the box, to the second: two readings of it differ by a little.
         this.#bootedAt = Date.now() - what.up * 1000;
         for (const seen of this.#seen.values()) this.#revive(seen);
+        this.fill(); // what could not begin, on a full disk for one, may by now
         return;
       case 'oom':
         this.#oomAt = Date.now();
@@ -159,9 +161,17 @@ export class Sessions {
       case 'gone':
         this.#drop(what.id);
         return;
+      case 'front':
+        if (!this.#seen.has(what.id)) return;
+        this.#fronts.set(what.id, {
+          dir: what.dir ?? this.#fronts.get(what.id)?.dir ?? null,
+          runs: what.runs,
+        });
+        this.#tell(what.id);
+        return;
       case 'ready':
         this.#complete = true;
-        if (this.#env.notes.get(ANEW) !== null) this.#moveOn();
+        if (this.#kept.anew) this.#moveOn();
         else for (const id of this.#unheard) this.#drop(id);
         this.#unheard.clear();
         this.fill();
@@ -171,7 +181,7 @@ export class Sessions {
         this.#reviving.delete(what.id);
         this.#lost.delete(what.id);
         this.#seen.set(what.id, what);
-        if (!what.queued) this.#env.notes.set(`queue.${what.id}`, null);
+        if (!what.queued) this.#kept.drop(what.id);
         this.#revive(what); // first, so nobody is told that it ended when it goes on
         this.#tell(what.id);
         this.#tidy(what);
@@ -181,10 +191,8 @@ export class Sessions {
 
   /** On a server that was installed anew: what waited goes on to wait, what ran has ended. */
   #moveOn(): void {
-    for (const name of this.#env.notes.names('queue.')) {
-      const id = name.slice('queue.'.length);
-      const kept = readKept(this.#env.notes.get(name));
-      if (kept === null || (this.#seen.has(id) && !this.#unheard.has(id))) continue;
+    for (const [id, kept] of this.#kept.all()) {
+      if (this.#seen.has(id) && !this.#unheard.has(id)) continue;
       this.#unheard.delete(id);
       this.#waiting.add(id);
       this.#seen.set(id, {
@@ -200,7 +208,7 @@ export class Sessions {
   }
 
   #lose(id: string, meta: Meta, said: string): void {
-    this.#env.notes.set(`queue.${id}`, null);
+    this.#kept.drop(id);
     this.#lost.add(id);
     const state = this.#seen.get(id)?.state ?? null;
     this.#seen.set(id, {
@@ -234,6 +242,7 @@ export class Sessions {
       home: this.#home,
       note: notes.get(`note.${seen.id}`),
       mark: notes.get(`seen.${seen.id}`),
+      front: this.#fronts.get(seen.id),
     });
   }
 
@@ -252,13 +261,14 @@ export class Sessions {
   #drop(id: string): void {
     const { box, notes } = this.#env;
     this.#seen.delete(id);
-    this.#env.keep(-(this.#sizes.get(id) ?? 0));
-    this.#sizes.delete(id);
+    this.#fronts.delete(id);
+    this.#tally.drop(id);
+    this.#tally.drop(`front ${id}`);
     this.talk.forget(id);
     this.#givenUp.delete(id);
     notes.set(`note.${id}`, null);
     notes.set(`seen.${id}`, null);
-    notes.set(`queue.${id}`, null);
+    this.#kept.drop(id);
     this.#lost.delete(id);
     if (this.#told.delete(`${box}.${id}`)) this.#env.gone(`${box}.${id}`);
   }
@@ -369,57 +379,55 @@ export class Sessions {
     return { id: seen.id, dir: seen.meta.dir };
   }
 
-  absolute(dir: string): string {
-    const path = dir === '~' || dir.startsWith('~/') ? this.#home + dir.slice(1) : dir;
-    if (!path.startsWith('/')) throw refuse('invalid', 'The folder needs its whole path.');
-    return path.length > 1 ? path.replace(/\/+$/, '') : path;
-  }
-
-  /** Rises with time, so the queue is in order: the box sorts by name. */
-  #newId(): string {
-    this.#count = (this.#count + 1) % 1296;
-    const random = crypto.getRandomValues(new Uint32Array(1))[0] ?? 0;
-    const tail = (random % 1_679_616).toString(36).padStart(4, '0');
-    return `${Date.now().toString(36)}${this.#count.toString(36).padStart(2, '0')}${tail}`;
-  }
-
   async start(input: StartSession): Promise<Session> {
-    const { kind } = input;
     if (this.#seen.size >= MAX_SESSIONS) {
       throw refuse('too_many', `There are ${MAX_SESSIONS} sessions here. Close some first.`);
     }
     const line = input.line?.trim() ? input.line : undefined;
-    const dir = this.absolute(input.dir);
     const first = line === undefined ? '' : inputLine({ t: 'line', text: line });
-    const model = kind === 'lol' ? (input.model ?? this.#env.model()) : null;
-    const meta: Meta = {
-      v: 1,
-      kind,
-      dir,
-      beside: input.beside === undefined ? null : this.#find(input.beside).id,
-      goal: line?.slice(0, GOAL_CHARS) ?? null,
-      model,
-      created: Date.now(),
-    };
-    return this.#make(this.#newId(), meta, first);
+    const meta = newMeta(
+      { kind: input.kind, dir: absolute(input.dir, this.#home), ...(line ? { line } : {}) },
+      {
+        beside: input.beside === undefined ? null : this.#lolOf(input.beside),
+        model: input.model ?? this.#env.model(),
+      },
+    );
+    const like = nameLike(input.like, (id) => this.#seen.has(id));
+    return this.#make(newId(), meta, first, like);
   }
 
-  async #make(id: string, meta: Meta, line: string): Promise<Session> {
-    const { kind, dir, model } = meta;
+  /** What a shell opened beside this one stands beside: it goes with a lol, not with a shell. */
+  #lolOf(id: string): string | null {
+    const { id: local, meta } = this.#find(id);
+    return meta.kind === 'shell' ? meta.beside : local;
+  }
+
+  async #make(id: string, meta: Meta, line: string, like = ''): Promise<Session> {
+    const { kind, dir, model, ...rest } = meta;
     const limit = String(this.#env.limit());
-    const about = JSON.stringify(meta);
-    const ran = await this.#script('new', id, kind, dir, model ?? '', about, line, limit);
-    const session = this.#after(id, meta, ran);
+    const about = JSON.stringify({ ...rest, kind, model });
+    if (!this.#tally.set(id, about.length + ANSWER)) {
+      throw refuse('too_many', 'Your servers have too much to say already. Close some sessions.');
+    }
+    let ran: Ran;
+    try {
+      ran = await this.#script('new', id, kind, dir, model ?? '', about, line, limit, like);
+    } catch (error) {
+      if (!this.#seen.has(id)) this.#tally.drop(id);
+      throw error;
+    }
+    const made = { ...meta, dir: folderIn(ran.out) ?? dir };
+    const session = this.#after(id, made, ran);
     // Kept here as well while it waits, so it waits on also when the server is installed anew.
     if (session.state === 'queued') {
-      this.#env.notes.set(`queue.${id}`, JSON.stringify({ meta, line }));
+      this.#kept.keep(id, { meta: made, line });
     }
     return session;
   }
 
   /** The session as it is after a start: the probe confirms it a moment later. */
   #after(id: string, meta: Meta, ran: Ran): Session {
-    const queued = ran.out.includes('queued');
+    const queued = ran.out.startsWith('queued');
     const said = ran.err === '' ? null : ran.err;
     const known = this.#seen.get(id);
     // The probe may have been quicker, and then it knows better.
@@ -489,10 +497,3 @@ export class Sessions {
     this.#env.poke();
   }
 }
-
-const readKept = (note: string | null): { readonly meta: Meta; readonly line: string } | null => {
-  const kept = parse(note ?? '');
-  const meta = readMeta(kept?.meta);
-  const line = text(kept?.line);
-  return meta === null || line === null ? null : { meta, line };
-};

@@ -129,6 +129,8 @@ public:
     // asked, all at once, unless it answered in the last minutes. One that takes too long is not
     // waited for: it shows the next time.
     void read_accounts(const ModelListing& listing);
+    // The same for one provider. False: it took too long, so nobody knows how it stands.
+    [[nodiscard]] bool read_account(std::string_view provider);
     // The provider a full ref names; empty when `text` is no full ref.
     [[nodiscard]] std::string provider_of(std::string_view text) const;
     // `opus`, `glm 5.4 from z.ai` or a full ref → `provider/model`; ties go to the profile in use.
@@ -159,7 +161,8 @@ private:
     static boost::asio::awaitable<void> read_catalogs(Models& m, std::vector<std::string> names);
     static boost::asio::awaitable<ModelListing> list_on_pool(Models& m,
                                                              std::vector<std::string> wanted);
-    [[nodiscard]] ModelListing list_once(std::string_view only);
+    // `alone`: nobody else can answer, so a slow list is waited for.
+    [[nodiscard]] ModelListing list_from(const std::vector<config::Provider>& asked, bool alone);
     [[nodiscard]] std::vector<std::string> fuzzy_names(const boost::json::object& args) const;
 
     ModelHub& hub_;

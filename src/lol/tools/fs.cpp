@@ -175,6 +175,12 @@ void UniqueFd::reset() noexcept {
     }
 }
 
+TempFile::~TempFile() {
+    if (mine_) {
+        (void)::unlink(path_.c_str()); // what it was for has failed; this only tidies
+    }
+}
+
 std::string safe_stem(std::string_view id) {
     constexpr std::size_t kMaxStem = 64;
     const bool plain = !id.empty() && id.size() <= kMaxStem && std::ranges::all_of(id, [](char c) {
@@ -303,25 +309,6 @@ std::expected<std::filesystem::path, std::string> write_target(const std::filesy
 
 namespace {
 
-// Removes a temp file this object made unless it was handed on (renamed in, or owned elsewhere).
-struct TempGuard {
-    std::filesystem::path path;
-    bool armed = true;
-
-    explicit TempGuard(std::filesystem::path p) : path(std::move(p)) {}
-
-    TempGuard(const TempGuard&) = delete;
-    TempGuard& operator=(const TempGuard&) = delete;
-    TempGuard(TempGuard&&) = delete;
-    TempGuard& operator=(TempGuard&&) = delete;
-
-    ~TempGuard() {
-        if (armed) {
-            (void)::unlink(path.c_str()); // the write already failed; this only tidies
-        }
-    }
-};
-
 // What fills a staged temp file; returns the hash of the bytes it wrote.
 using Fill =
     std::function<std::expected<std::uint64_t, std::string>(int fd, const std::filesystem::path&)>;
@@ -390,7 +377,7 @@ std::expected<Staged, std::string> stage_file(const std::filesystem::path& p,
     if (!fd) {
         return std::unexpected(sys_error(tmp, "create"));
     }
-    TempGuard guard(tmp);
+    TempFile made(tmp);
     if (how.made) {
         how.made(tmp);
     }
@@ -418,17 +405,17 @@ std::expected<Staged, std::string> stage_file(const std::filesystem::path& p,
     if (::close(fd.release()) != 0) {
         return std::unexpected(sys_error(tmp, "close"));
     }
-    guard.armed = false;
+    made.keep();
     return Staged{.target = target, .tmp = std::move(tmp), .hash = *hash, .synced = sync};
 }
 
 std::expected<void, std::string> install(const Staged& staged,
                                          const SyncFs& sync_fs = sync_file_system) {
-    TempGuard guard(staged.tmp);
+    TempFile staged_file(staged.tmp);
     if (::rename(staged.tmp.c_str(), staged.target.c_str()) != 0) {
         return std::unexpected(sys_error(staged.target, "rename"));
     }
-    guard.armed = false;
+    staged_file.keep();
     if (auto synced = sync_dir(staged.target.parent_path(), staged.target, sync_fs); !synced) {
         return std::unexpected(std::format("{} was written, but making it durable failed: {}",
                                            staged.target.string(),
@@ -1078,7 +1065,8 @@ std::expected<MappedFile, std::string> MappedFile::open(const std::filesystem::p
     install_bus_handler();
     MappedFile m;
     m.path_ = p;
-    m.fd_ = UniqueFd(::open(p.c_str(), O_RDONLY | O_CLOEXEC));
+    // O_NONBLOCK: a FIFO that took the file's place is refused below, not waited on.
+    m.fd_ = UniqueFd(::open(p.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK));
     if (!m.fd_) {
         return std::unexpected(sys_error(p, "open"));
     }

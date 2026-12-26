@@ -6,16 +6,21 @@
 #include <sys/resource.h>
 
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <csignal>
 #include <cstddef>
+#include <expected>
 #include <filesystem>
 #include <format>
+#include <fstream>
 #include <span>
 #include <string>
 #include <string_view>
+#include <system_error>
 
 using namespace lol::app;
 using namespace lol::app::test;
@@ -78,11 +83,102 @@ struct SlowCheckout : Pruning {
     }
 };
 
+// A repo with a submodule `sub`, and `sub/deep` below it. Git can be killed as it writes the second
+// file of either, or as it clones.
+struct WithSubmodules : Pruning {
+    fs::path tree = root / ".claude/worktrees/x";
+    fs::path git_dir = root / ".git/worktrees/x";
+
+    WithSubmodules() {
+        config({});
+        const auto deep = repo("deep", "inner");
+        const auto sub = repo("sub", "outer");
+        git.git(sub, {"submodule", "add", "-q", deep.string(), "deep"});
+        git.git(sub, {"commit", "-q", "-m", "deep"});
+        git.git(root, {"submodule", "add", "-q", sub.string(), "sub"});
+        git.git(root, {"commit", "-q", "-m", "sub"});
+    }
+
+    // Git's config, the user's own: every repository reads it.
+    void config(const std::string& more) const {
+        write_file(dir.path() / ".gitconfig", "[protocol \"file\"]\n\tallow = always\n" + more);
+    }
+
+    // The process group goes at once, as with a kill -9 of all lol started.
+    static std::string killed_in(std::string_view filter) {
+        return std::format("[filter \"{}\"]\n\tsmudge = kill -9 0\n\tclean = cat\n", filter);
+    }
+
+    [[nodiscard]] std::string killed_cloning() const {
+        return std::format(
+            "[url \"ssh://x/\"]\n\tinsteadOf = {}/\n[core]\n\tsshCommand = kill -9 0; "
+            "true\n",
+            dir.path().string());
+    }
+
+    std::expected<Worktree, Error> open() {
+        return ensure_worktree(root, "x", git.runner(), git.runner());
+    }
+
+    // The worktree without its submodules: lol was killed before it had begun with them.
+    void none_yet() {
+        const RunCommand dies = [](std::span<const std::string>,
+                                   const fs::path&) -> std::expected<CommandResult, std::string> {
+            throw Killed{};
+        };
+        CHECK_THROWS_AS(ensure_worktree(root, "x", git.runner(), dies).has_value(), Killed);
+        REQUIRE(fs::is_empty(tree / "sub"));
+    }
+
+    // Whole, and as an older lol left it, which set no mark.
+    void unmarked() {
+        REQUIRE(open().has_value());
+        REQUIRE(fs::remove(git_dir / "lol-submodules-done"));
+    }
+
+    // The submodule `name` of `in` as `git clone X name && git submodule add X name` leaves it: its
+    // git dir is a directory in it, and none is below the git dir of `in`.
+    void embed(const fs::path& in, const std::string& name) {
+        git.git(in, {"submodule", "deinit", "-q", "-f", name});
+        const auto its = git.git(in, {"rev-parse", "--path-format=absolute", "--git-dir"});
+        fs::remove_all(fs::path{its.substr(0, its.find('\n'))} / "modules");
+        git.git(in, {"clone", "-q", (dir.path() / name).string(), name});
+        REQUIRE(fs::is_directory(in / name / ".git"));
+    }
+
+    void check_whole() {
+        for (const auto* file : {"sub/1.txt", "sub/2.txt", "sub/deep/1.txt", "sub/deep/2.txt"}) {
+            INFO(file);
+            CHECK(slurp(tree / file) == "one of three\n");
+        }
+        CHECK(git.git(tree, {"status", "--porcelain", "--ignore-submodules=none"}).empty());
+        CHECK(git.git(tree / "sub", {"status", "--porcelain"}).empty());
+        CHECK(git.git(tree / "sub/deep", {"status", "--porcelain"}).empty());
+    }
+
+private:
+    fs::path repo(const std::string& name, std::string_view filter) {
+        const auto at = dir.path() / name;
+        fs::create_directories(at);
+        git.git(at, {"init", "-q", "-b", "main"});
+        write_file(at / ".gitattributes", std::format("2.txt filter={}\n", filter));
+        for (int i = 1; i <= 3; ++i) {
+            write_file(at / std::format("{}.txt", i), "one of three\n");
+        }
+        git.git(at, {"add", "-A"});
+        git.git(at, {"commit", "-q", "-m", name});
+        return at;
+    }
+};
+
 } // namespace
 
 TEST_CASE("app: a checkout that git was killed in is made anew, never worked in as it is",
           "[app][worktree]") {
     SlowCheckout p;
+    if (GENERATE(false, true)) {
+        p.sign(); // failure first: the signature was taken for another commit HEAD had been on
+    }
     const auto tree = p.half_made();
 
     // Failure first: it was reused, every file of the commit staged as deleted in it, and the next
@@ -118,6 +214,335 @@ TEST_CASE("app: a half made checkout with something of somebody's in it is refus
     CHECK(again.error().message.contains(mine.filename().string()));
     CHECK(again.error().fix.contains("worktree remove --force --force"));
     CHECK(slurp(mine) == "found nowhere else\n");
+}
+
+TEST_CASE("app: killed at a worktree's submodules, the next open has them whole, once",
+          "[app][worktree]") {
+    WithSubmodules p;
+    // Failure first, each of them: the worktree was given out as it was, `sub` empty or every file
+    // of it staged as deleted, and nobody was told.
+    SECTION("before the first") {
+        p.none_yet();
+    }
+    SECTION("as one was cloned") {
+        p.config(p.killed_cloning());
+        CHECK_FALSE(p.open().has_value());
+    }
+    SECTION("as one was checked out") {
+        p.config(WithSubmodules::killed_in("outer"));
+        CHECK_FALSE(p.open().has_value());
+        REQUIRE(fs::exists(p.tree / "sub/1.txt"));
+        REQUIRE_FALSE(fs::exists(p.tree / "sub/3.txt"));
+    }
+    SECTION("as one below it was") {
+        p.config(WithSubmodules::killed_in("inner"));
+        CHECK_FALSE(p.open().has_value());
+        REQUIRE(fs::exists(p.tree / "sub/3.txt"));
+        REQUIRE(fs::exists(p.tree / "sub/deep/1.txt"));
+        REQUIRE_FALSE(fs::exists(p.tree / "sub/deep/3.txt"));
+    }
+    p.config({});
+    const auto next = p.open();
+    INFO((next ? std::string{} : next.error().message));
+    REQUIRE(next.has_value());
+    CHECK_FALSE(next->created);
+    p.check_whole();
+
+    // From here on they are the user's: one they put away stays away.
+    p.git.git(p.tree, {"submodule", "deinit", "-q", "-f", "sub"});
+    REQUIRE(p.open().has_value());
+    CHECK(fs::is_empty(p.tree / "sub"));
+}
+
+TEST_CASE("app: a submodule that is there is never touched for one that is missing below it",
+          "[app][worktree]") {
+    // A worktree of an older lol: no mark, `sub` is there with a commit of a worker's in it that is
+    // on no branch, and `sub/deep` never came.
+    WithSubmodules p;
+    p.unmarked();
+    const auto sub = p.tree / "sub";
+    p.git.git(sub, {"submodule", "deinit", "-q", "-f", "deep"});
+    p.git.git(sub, {"checkout", "-q", "--detach"});
+    write_file(sub / "1.txt", "the worker's\n");
+    p.git.git(sub, {"commit", "-q", "-am", "work"});
+    const auto work = p.git.git(sub, {"rev-parse", "HEAD"});
+
+    SECTION("it comes") {
+    }
+    SECTION("it does not, and the fix leaves the other alone too") {
+        p.config(WithSubmodules::killed_in("inner"));
+        const auto failed = p.open();
+        REQUIRE_FALSE(failed.has_value());
+        CHECK(failed.error().fix == std::format("git -C {} submodule update --init --recursive -- "
+                                                "deep",
+                                                sub.string()));
+        p.config({});
+    }
+    // Failure first: `sub` itself was updated, back to the commit its superproject has.
+    const auto next = p.open();
+    INFO((next ? std::string{} : next.error().message));
+    REQUIRE(next.has_value());
+    CHECK(p.git.git(sub, {"rev-parse", "HEAD"}) == work);
+    CHECK(slurp(sub / "1.txt") == "the worker's\n");
+    CHECK(slurp(sub / "deep/2.txt") == "one of three\n");
+}
+
+TEST_CASE("app: a submodule that lost its index keeps every commit made in it", "[app][worktree]") {
+    // Its files are as its superproject has them, so it looks like one git was killed in.
+    WithSubmodules p;
+    p.unmarked();
+    const auto deep = p.tree / "sub/deep";
+    const auto pinned = p.git.git(deep, {"rev-parse", "HEAD"});
+    p.git.git(deep, {"checkout", "-q", "-b", "work"});
+    write_file(deep / "1.txt", "the worker's\n");
+    p.git.git(deep, {"commit", "-q", "-am", "work"});
+    const auto work = p.git.git(deep, {"rev-parse", "HEAD"});
+    const auto index = p.git_dir / "modules/sub/modules/deep/index";
+
+    // Failure first, both: its git dir was deleted, and the only copy of the commit with it.
+    SECTION("on a branch: made anew around it") {
+        p.git.git(deep, {"checkout", "-q", "--detach", "HEAD~"});
+        REQUIRE(fs::remove(index));
+        const auto next = p.open();
+        INFO((next ? std::string{} : next.error().message));
+        REQUIRE(next.has_value());
+        CHECK(p.git.git(deep, {"rev-parse", "HEAD"}) == pinned);
+        p.check_whole();
+    }
+    SECTION("in the reflog of HEAD alone, no ref left: kept with it") {
+        p.git.git(deep, {"checkout", "-q", "--detach", "HEAD~"});
+        const auto git_dir = index.parent_path();
+        fs::remove(git_dir / "packed-refs");
+        for (const auto* refs : {"refs/heads", "refs/remotes"}) {
+            REQUIRE(fs::remove_all(git_dir / refs) > 0);
+        }
+        REQUIRE(p.git.git(deep, {"for-each-ref"}).empty());
+        REQUIRE(fs::remove(index));
+        const auto next = p.open();
+        INFO((next ? std::string{} : next.error().message));
+        REQUIRE(next.has_value());
+        CHECK(p.git.git(deep, {"log", "-g", "--format=%H", "HEAD"}).contains(work));
+        p.check_whole();
+    }
+    SECTION("on none: refused, and the fix brings the index back") {
+        p.git.git(deep, {"checkout", "-q", "--detach"});
+        p.git.git(deep, {"branch", "-q", "-D", "work"});
+        write_file(deep / "1.txt", "one of three\n");
+        REQUIRE(fs::remove(index));
+        const auto next = p.open();
+        REQUIRE_FALSE(next.has_value());
+        CHECK(next.error().message.contains(work.substr(0, 12)));
+        CHECK(next.error().fix == std::format("git -C {} reset", deep.string()));
+        p.git.git(deep, {"reset", "-q"});
+        REQUIRE(p.open().has_value());
+        CHECK(p.git.git(deep, {"rev-parse", "HEAD"}) == work);
+    }
+    CHECK(p.git.git(deep, {"cat-file", "-t", work.substr(0, 40)}) == "commit\n");
+}
+
+TEST_CASE("app: a worktree that lost its index keeps the commits that only its reflog has",
+          "[app][worktree]") {
+    Pruning p;
+    const auto open = [&p] { return ensure_worktree(p.root, "x", p.git.runner(), p.git.runner()); };
+    REQUIRE(open().has_value());
+    const auto tree = p.root / ".claude/worktrees/x";
+    p.git.git(tree, {"checkout", "-q", "--detach"});
+    p.git.git(tree, {"commit", "-q", "--allow-empty", "-m", "a try"});
+    const auto work = p.git.git(tree, {"rev-parse", "HEAD"});
+    p.git.git(tree, {"checkout", "-q", "lol/x"});
+    REQUIRE(fs::remove(p.root / ".git/worktrees/x/index"));
+    // Failure first: its files are as committed, so it was made anew, its reflog too.
+    const auto next = open();
+    REQUIRE_FALSE(next.has_value());
+    CHECK(next.error().message.contains(tree.string() + " has lost its index"));
+    CHECK(next.error().fix == std::format("git -C {} reset", tree.string()));
+    p.git.git(tree, {"reset", "-q"});
+    CHECK(open().has_value());
+    CHECK(p.git.git(tree, {"log", "-g", "--format=%H", "HEAD"}).contains(work));
+}
+
+TEST_CASE("app: a checkout with submodules in it was finished once, whatever became of its index",
+          "[app][worktree]") {
+    // Failure first, both: it was taken away as half made, and what stood in its submodules, which
+    // nobody had looked at, with it.
+    WithSubmodules p;
+    p.unmarked();
+    const bool itself = GENERATE(true, false); // the worktree, or `sub` in it
+    const auto at = itself ? p.tree : p.tree / "sub";
+    const auto git_dir = itself ? p.git_dir : p.git_dir / "modules/sub";
+    const auto mine = p.tree / "sub/deep/1.txt";
+    write_file(mine, "found nowhere else\n");
+    REQUIRE(fs::remove(git_dir / "index"));
+    const auto next = p.open();
+    REQUIRE_FALSE(next.has_value());
+    CHECK(next.error().message.contains(at.string() + " has lost its index"));
+    CHECK(next.error().fix == std::format("git -C {} reset", at.string()));
+    REQUIRE(fs::exists(mine));
+    CHECK(slurp(mine) == "found nowhere else\n");
+    p.git.git(at, {"reset", "-q"});
+    CHECK(p.open().has_value());
+    CHECK(slurp(mine) == "found nowhere else\n");
+}
+
+TEST_CASE("app: no repository in a checkout is taken away with it, wherever its git dir is",
+          "[app][worktree]") {
+    WithSubmodules p;
+    p.unmarked();
+    const auto sub = p.tree / "sub";
+    const auto deep = sub / "deep";
+    fs::path at;   // what lost its index
+    fs::path mine; // where the only copy of a commit is
+    SECTION("a submodule's own, in it") {
+        p.embed(sub, "deep");
+        at = mine = deep;
+    }
+    SECTION("of a submodule of the worktree") {
+        p.embed(p.tree, "sub");
+        at = p.tree;
+        mine = sub;
+    }
+    SECTION("of a submodule of a submodule") {
+        p.embed(sub, "deep");
+        at = sub;
+        mine = deep;
+    }
+    SECTION("a submodule's, which another worktree of it works with") {
+        at = deep;
+        mine = p.dir.path() / "beside";
+        p.git.git(deep, {"worktree", "add", "-q", "--detach", mine.string()});
+    }
+    if (mine != p.dir.path() / "beside") {
+        p.git.git(mine, {"checkout", "-q", "-b", "work"});
+    }
+    p.git.git(mine, {"commit", "-q", "--allow-empty", "-m", "work"});
+    const auto work = p.git.git(mine, {"rev-parse", "HEAD"});
+    const auto index =
+        p.git.git(at, {"rev-parse", "--path-format=absolute", "--git-path", "index"});
+    REQUIRE(fs::remove(index.substr(0, index.find('\n'))));
+
+    // Failure first: the first three were deleted, the commit with them.
+    const auto next = p.open();
+    REQUIRE_FALSE(next.has_value());
+    CHECK(next.error().message.contains(at.string() + " has lost its index"));
+    CHECK(next.error().fix == std::format("git -C {} reset", at.string()));
+    REQUIRE(fs::exists(mine / ".git"));
+    CHECK(p.git.git(mine, {"rev-parse", "HEAD"}) == work);
+    p.git.git(at, {"reset", "-q"});
+    const auto mended = p.open();
+    INFO((mended ? std::string{} : mended.error().message));
+    CHECK(mended.has_value());
+    CHECK(p.git.git(mine, {"rev-parse", "HEAD"}) == work);
+}
+
+TEST_CASE("app: what git says beside its answer is no failure", "[app][worktree]") {
+    WithSubmodules p;
+    p.none_yet();
+    // GIT_TRACE, an LD_PRELOAD that is gone: a line on stderr from every command.
+    const RunCommand noisy = [&p](std::span<const std::string> argv, const fs::path& cwd) {
+        auto r = p.git.runner()(argv, cwd);
+        if (r) {
+            r->err += "trace: built-in: git\n";
+        }
+        return r;
+    };
+    if (GENERATE(false, true)) { // a .gitmodules that names none
+        write_file(p.tree / ".gitmodules", "");
+    }
+    // Failure first: no worktree with submodules opened again.
+    const auto next = ensure_worktree(p.root, "x", noisy, p.git.runner());
+    INFO((next ? std::string{} : next.error().message));
+    CHECK(next.has_value());
+}
+
+TEST_CASE("app: what git cannot say of the submodules is never taken for none", "[app][worktree]") {
+    WithSubmodules p;
+    p.none_yet();
+    auto run = p.git.runner();
+    fs::path broken;
+    SECTION("its index is corrupt") {
+        broken = p.git_dir / "index";
+    }
+    SECTION(".gitmodules is") {
+        broken = p.tree / ".gitmodules";
+    }
+    SECTION("lol may not read it") {
+        fs::permissions(p.tree / ".gitmodules", fs::perms::none);
+        if (std::ifstream{p.tree / ".gitmodules"}) {
+            SKIP("root reads every file");
+        }
+    }
+    SECTION("the list was cut short") {
+        run = [&p](std::span<const std::string> argv, const fs::path& cwd) {
+            auto r = p.git.runner()(argv, cwd);
+            if (r && std::ranges::contains(argv, "ls-files")) {
+                r->out.clear();
+                r->truncated = true;
+            }
+            return r;
+        };
+    }
+    SECTION("one is there that git cannot read") {
+        write_file(p.tree / "sub/.git", "gitdir: nowhere\n");
+    }
+    const auto was = broken.empty() ? std::string{} : slurp(broken);
+    if (!broken.empty()) {
+        write_file(broken, "[submodule \"sub\"\n");
+    }
+    // Failure first, each: "done" for good, the submodules empty, and nobody was told.
+    const auto next = ensure_worktree(p.root, "x", run, p.git.runner());
+    CHECK_FALSE(next.has_value());
+    CHECK_FALSE(fs::exists(p.git_dir / "lol-submodules-done"));
+    if (!broken.empty()) {
+        write_file(broken, was);
+    }
+    std::error_code ec;
+    fs::remove(p.tree / "sub/.git", ec);
+    fs::permissions(p.tree / ".gitmodules", fs::perms::owner_read | fs::perms::owner_write);
+    const auto mended = p.open();
+    INFO((mended ? std::string{} : mended.error().message));
+    REQUIRE(mended.has_value());
+    p.check_whole();
+}
+
+TEST_CASE("app: a half made submodule with something of somebody's in it is refused, and stays",
+          "[app][worktree]") {
+    WithSubmodules p;
+    std::string mine = "sub/notes.txt";
+    // Its git dir may hold what nobody else has: the fix leaves it, but for the lock of the dead
+    // git.
+    bool cloned = true;
+    SECTION("cloned, and its files on their way") {
+        p.config(WithSubmodules::killed_in("outer"));
+    }
+    SECTION("an edit there") {
+        p.config(WithSubmodules::killed_in("outer"));
+        mine = "sub/1.txt";
+    }
+    SECTION("on its way here") {
+        p.config(p.killed_cloning());
+        cloned = false;
+    }
+    CHECK_FALSE(p.open().has_value());
+    p.config({});
+    write_file(p.tree / mine, "found nowhere else\n");
+    std::string fix;
+    for (int i = 0; i < 2; ++i) {
+        const auto next = p.open();
+        REQUIRE_FALSE(next.has_value());
+        CHECK(next.error().message.contains(fs::path{mine}.filename().string() +
+                                            " in it is not as committed"));
+        fix = next.error().fix;
+        CHECK(fix.contains("rm -rf " + (p.tree / "sub").string() + " "));
+        CHECK(fix.ends_with(cloned ? "modules/sub/index.lock" : "modules/sub"));
+        CHECK(slurp(p.tree / mine) == "found nowhere else\n");
+    }
+    const auto then = fix.find("rm -rf ");
+    REQUIRE(then != std::string::npos);
+    REQUIRE(
+        p.git.runner()(std::array{std::string{"sh"}, std::string{"-c"}, fix.substr(then)}, p.root)
+            .has_value());
+    REQUIRE(p.open().has_value());
+    p.check_whole();
 }
 
 TEST_CASE("app: killed at any step of making a worktree, the next open has it whole",

@@ -1,5 +1,11 @@
+# How vcpkg builds the dependencies, and where to. Included before project(), where the vcpkg
+# toolchain reads both.
+#
+# lol's own triplets, in every build: dev and CI test the SQLite and the OpenSSL that ship, and each
+# package is built once, not a second time at -O0.
+set(VCPKG_OVERLAY_TRIPLETS ${CMAKE_CURRENT_LIST_DIR}/../ci/triplets CACHE STRING "lol's own vcpkg triplets")
+
 # One vcpkg_installed tree per dependency set, shared by every checkout and worktree on the box.
-# Included before project(), where the vcpkg toolchain reads VCPKG_INSTALLED_DIR.
 #
 # A new worktree would otherwise unpack every package from the binary cache into its own
 # build/vcpkg_installed (about 40 s and 1 GB each). The tree is keyed by everything that decides
@@ -10,8 +16,17 @@
 # The key is recomputed on every configure (a normal variable, which the toolchain prefers over its
 # cache entry), so switching branches in one checkout follows the manifest. -DLOL_SHARED_VCPKG=OFF
 # keeps vcpkg's default, build/vcpkg_installed.
-
-option(LOL_SHARED_VCPKG "Share vcpkg_installed across checkouts, keyed by the dependency set" ON)
+#
+# A CI runner has one checkout and shares nothing, and the key would cost it its caches: ccache and
+# clang-tidy's cache go by a header's path, so one patch to one port (#171, isocline) moved every
+# header and every leg compiled all of lol anew. Under the build dir the path stays, and only what
+# includes a header that changed is compiled.
+if(DEFINED ENV{GITHUB_ACTIONS})
+  set(lol_share_vcpkg OFF)
+else()
+  set(lol_share_vcpkg ON)
+endif()
+option(LOL_SHARED_VCPKG "Share vcpkg_installed across checkouts, keyed by the dependency set" ${lol_share_vcpkg})
 if(NOT LOL_SHARED_VCPKG)
   return()
 endif()

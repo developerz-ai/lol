@@ -58,7 +58,7 @@ public:
     Db& operator=(Db&& other) noexcept;
     Db(const Db&) = delete;
     Db& operator=(const Db&) = delete;
-    ~Db(); // runs PRAGMA optimize
+    ~Db(); // writes nothing: an exit never waits for another lol's lock
 
     [[nodiscard]] Result<void> exec(std::string_view sql);
 

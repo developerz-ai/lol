@@ -218,6 +218,8 @@ test('a session: started, followed, steered, closed', async () => {
   expect(host.follows.at(-1)?.closed).toBe(true);
   const beside = { box: id, dir: '/w', kind: 'shell' as const, beside: 'other.1' };
   expect((await page.refused('session.start', beside)).code).toBe('not_found');
+  const like = { box: id, dir: '/w', kind: 'shell' as const, like: 'other.1' };
+  expect((await page.refused('session.start', like)).code).toBe('not_found');
 });
 
 test('a leave that overtakes its open wins', async () => {
@@ -268,7 +270,7 @@ test('a terminal: bytes both ways, numbers of its own socket, an end', async () 
   expect(host.calls.at(-1)).toBe('seen 1006');
   const other = await world.page();
   expect((await other.refused('term.size', { term, cols: 1, rows: 1 })).code).toBe('not_found');
-  shell?.sink.end({ code: 'offline', message: 'gone' });
+  shell?.sink.end({ why: { code: 'offline', message: 'gone' } });
   await page.until(() => page.of('term.end').length === 1);
   expect((await page.refused('term.close', { term })).code).toBe('not_found');
 

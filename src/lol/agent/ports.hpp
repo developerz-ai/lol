@@ -44,6 +44,7 @@ struct Failure {
     enum class Cause : std::uint8_t {
         other,
         provider, // the provider refused or never answered
+        content,  // its filter refused what was sent: the same request gets the same answer
         human     // and only a person can change that: payment, a refused key
     };
 
@@ -122,6 +123,8 @@ struct CallOutcome {
     // It let go for a line of the user's before its command ended, which still runs or (is_error)
     // never started: what stands behind it in the reply was written for after that command.
     bool let_go = false;
+    // Behind `image`, of a call that shows several (`web {look}` of two pages).
+    std::vector<provider::Image> more_images{};
 };
 
 class Toolbox {

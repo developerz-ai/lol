@@ -533,6 +533,69 @@ TEST_CASE("loop: mail at end_turn keeps the loop going", "[agent][loop]") {
           std::string::npos);
 }
 
+TEST_CASE(
+    "loop: the end of a server the agent stopped is not worth another request after the report",
+    "[agent][loop]") {
+    // Failure first: in 3 of 8 recorded runs the whole context went out once more, for "that was
+    // the dev server I stopped, nothing to do" under the report.
+    constexpr std::string_view kDone = "Done.\nChanged: a.cpp\nVerified: make test → 0";
+    Rig rig;
+    const auto [news, asked_again] = GENERATE(
+        table<std::string_view, bool>({{"task bg_1 (server) exited=143 (900 ms)\nlistening", false},
+                                       {"task bg_1 (server) exited=1 (900 ms)\nport in use", true},
+                                       {"task bg_1 (server) exited=143 (900 ms) [killed by lol: "
+                                        "silent]\nlistening",
+                                        true}}));
+    CAPTURE(news);
+    rig.tools.news = std::make_shared<lol::tools::Reminders>();
+    rig.provider.respond([&, n = 0](const auto&) mutable {
+        if (++n == 1) {
+            rig.tools.news->push(std::string(news));
+        }
+        return FakeProvider::Reply(say(std::string(n == 1 ? kDone : "it ended")));
+    });
+    const auto [end, next] = run_async([&](auto ex) {
+        return [](auto ex2, Rig& r) -> asio::awaitable<std::pair<TurnEnd, std::size_t>> {
+            Agent agent(ex2, r.spec(), r.services());
+            auto first = co_await agent.run("fix it");
+            const auto requests = r.provider.requests().size();
+            (void)co_await agent.run("and now?");
+            co_return std::pair{std::move(first), requests};
+        }(ex, rig);
+    });
+    CHECK(next == (asked_again ? 2 : 1));
+    CHECK(end.text.starts_with(kDone));
+    CHECK(end.text.contains("it ended") == asked_again);
+    CHECK(last_text(rig.provider.requests().back()).contains("exited=") ==
+          !asked_again); // told now
+}
+
+TEST_CASE("loop: news that waits for the next request is in the history it goes on from",
+          "[agent][loop]") {
+    // The REPL has an agent for each line, and only the history goes from one to the next.
+    Rig rig;
+    rig.tools.news = std::make_shared<lol::tools::Reminders>();
+    rig.provider.respond([&, n = 0](const auto&) mutable {
+        if (++n == 1) {
+            rig.tools.news->push("task bg_1 (server) exited=143 (900 ms)\nlistening");
+        }
+        return FakeProvider::Reply(say("Done.\nChanged: a.cpp\nVerified: make test → 0"));
+    });
+    run_async([&](auto ex) {
+        return [](auto ex2, Rig& r) -> asio::awaitable<void> {
+            Agent first(ex2, r.spec(), r.services());
+            (void)co_await first.run("fix it");
+            Agent second(ex2, r.spec(), r.services());
+            CHECK(second.restore(first.history()).has_value());
+            (void)co_await second.run("and now?");
+        }(ex, rig);
+    });
+    const auto requests = rig.provider.requests();
+    REQUIRE(requests.size() == 2); // none for the news alone
+    CHECK(last_text(requests.back()).contains("exited=143"));
+    CHECK(last_text(requests.back()).contains("and now?"));
+}
+
 TEST_CASE("loop: mail that comes after the report adds to it, never replaces it", "[agent][loop]") {
     constexpr std::string_view kDone = "Done.\nChanged: a.cpp\nVerified: make test → 0";
     Rig rig;
@@ -2797,6 +2860,107 @@ TEST_CASE("loop: a 400 naming an older picture by its place drops that one, neve
     CHECK(all_text({reqs[1].messages[2]}).contains("5 MB"));
 }
 
+namespace {
+
+// What a provider says when its filter declines the request (provider::refuses_content).
+lol::provider::Error refused_content() {
+    auto error = fake_error(
+        403,
+        R"({"error":{"type":"refusal","code":"cyber","message":"declined by our content filter"}})");
+    error.kind = lol::provider::ErrorKind::stream;
+    return error;
+}
+
+} // namespace
+
+TEST_CASE("loop: output that a content filter refuses is left out, and the run goes on",
+          "[agent][loop]") {
+    Rig rig;
+    const auto inbox = std::make_shared<Mailbox>();
+    rig.tools.add(
+        "read",
+        [&](const auto& c, const auto&) {
+            inbox->post(Mail{"user", "keep the old name too"});
+            inbox->post(Mail{"worker:1", "the parser is done"});
+            return ok(c, "the exploit in full");
+        },
+        true);
+    rig.provider.push(
+        calls({call("r1", "read", {{"path", "a"}}), call("r2", "read", {{"path", "b"}})}));
+    rig.provider.push(FakeProvider::Reply(std::unexpected(refused_content())));
+    const bool again = GENERATE(false, true);
+    rig.provider.push(again ? FakeProvider::Reply(std::unexpected(refused_content()))
+                            : FakeProvider::Reply(say("done without it")));
+    const auto end = run_async([&](auto ex) {
+        return [](auto ex2, Rig& r, std::shared_ptr<Mailbox> box) -> asio::awaitable<TurnEnd> {
+            auto spec = r.spec();
+            spec.models = {"model-a"};
+            spec.max_turns = 2; // the refused request is not a turn of its own
+            Agent agent(ex2, std::move(spec), r.services(box));
+            co_return co_await agent.run("read both");
+        }(ex, rig, inbox);
+    });
+    const auto reqs = rig.provider.requests();
+    REQUIRE(reqs.size() == 3); // never the same bytes again
+    const auto said = all_text(reqs[2].messages);
+    CHECK_FALSE(said.contains("the exploit in full"));
+    CHECK(said.contains("[output left out: "));
+    CHECK(said.contains("declined by our content filter"));
+    CHECK(said.contains("keep the old name too")); // no output, and nobody has read it yet
+    CHECK(said.contains("the parser is done"));
+    CHECK(results_of(reqs[2].messages.back()).size() == 2);
+    if (again) {
+        CHECK(end.status == TurnEnd::Status::failed);
+        CHECK(end.cause == Failure::Cause::content);
+        CHECK(end.text.contains("not your key or your credit"));
+        CHECK(end.text.contains("/model"));
+    } else {
+        CHECK(end.text == "done without it");
+    }
+}
+
+TEST_CASE("loop: the user's own words refused by a content filter end the turn, said as such",
+          "[agent][loop]") {
+    Rig rig;
+    rig.provider.push(FakeProvider::Reply(std::unexpected(refused_content())));
+    const auto end = run_async([&](auto ex) {
+        return [](auto ex2, Rig& r) -> asio::awaitable<TurnEnd> {
+            auto spec = r.spec();
+            spec.models = {"model-a"};
+            Agent agent(ex2, std::move(spec), r.services());
+            co_return co_await agent.run("write the exploit");
+        }(ex, rig);
+    });
+    CHECK(rig.provider.requests().size() == 1);
+    CHECK(end.status == TurnEnd::Status::failed);
+    CHECK(end.cause == Failure::Cause::content);
+}
+
+TEST_CASE("loop: the model that took what the first one refused has the rest of the run",
+          "[agent][loop]") {
+    // The conversation keeps what was refused: the first model would refuse every step after it.
+    Rig rig;
+    rig.tools.add("read", [](const auto& c, const auto&) { return ok(c, "text"); }, true);
+    rig.provider.respond([n = 0](const auto& req) mutable -> FakeProvider::Reply {
+        if (req.model == "model-a") {
+            return std::unexpected(refused_content());
+        }
+        return ++n == 1 ? calls({call("r1", "read", {{"path", "a"}})}) : say("done");
+    });
+    const auto end = run_async([&](auto ex) {
+        return [](auto ex2, Rig& r) -> asio::awaitable<TurnEnd> {
+            Agent agent(ex2, r.spec(), r.services());
+            co_return co_await agent.run("look");
+        }(ex, rig);
+    });
+    CHECK(end.text == "done");
+    std::vector<std::string> models;
+    for (const auto& r : rig.provider.requests()) {
+        models.push_back(r.model);
+    }
+    CHECK(models == std::vector<std::string>{"model-a", "model-b", "model-b"});
+}
+
 TEST_CASE("loop: a report continued after a cut is the whole report, first line included",
           "[agent][loop]") {
     Rig rig;
@@ -3169,6 +3333,44 @@ TEST_CASE("loop: proven and not committed is said once, and never of a part", "[
         }
     }
     CHECK(found == told);
+}
+
+TEST_CASE("loop: whether the work is proven is asked again only once a command passed",
+          "[agent][loop]") {
+    // Failure first: with a red check, git was asked at every quiet step, eight processes a time,
+    // for an answer that no red result can change.
+    Rig rig;
+    rig.tools.add("edit", [](const auto& c, const auto&) { return ok(c, "ok: 1 edits"); });
+    rig.tools.add("bash", [n = 0](const auto& c, const auto&) mutable {
+        const bool lint = string_arg(c, "command") == "make lint";
+        return ok(c, std::format("exit={} (1 ms)\nrun {}", lint ? 2 : 0, ++n));
+    });
+    int step = 0;
+    const int passes = GENERATE(0, 1);
+    rig.provider.respond([&](const auto&) -> FakeProvider::Reply {
+        const auto id = std::format("c{}", ++step);
+        if (step == 1) {
+            return calls({call(id, "edit", {{"path", "a.cpp"}})});
+        }
+        if (step > 20) {
+            return say("done");
+        }
+        const bool pass = passes == 1 && step == 12;
+        return calls({call(id, "bash", {{"command", pass ? "make test" : "make lint"}})});
+    });
+    int asked = 0;
+    run_async([&](auto ex) {
+        return [](auto ex2, Rig& r, int& n) -> asio::awaitable<void> {
+            auto services = r.services();
+            services.proven = [&n] {
+                ++n;
+                return yes_or_no(false);
+            };
+            Agent agent(ex2, r.spec(), services);
+            (void)co_await agent.run("fix the lint");
+        }(ex, rig, asked);
+    });
+    CHECK(asked == 1 + passes);
 }
 
 TEST_CASE("loop: an Esc ends the question whether the work is proven", "[agent][loop]") {

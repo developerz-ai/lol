@@ -23,6 +23,7 @@
 #include <algorithm>
 #include <array>
 #include <cerrno>
+#include <charconv>
 #include <chrono>
 #include <cstddef>
 #include <exception>
@@ -30,13 +31,15 @@
 #include <filesystem>
 #include <format>
 #include <fstream>
+#include <functional>
 #include <iterator>
 #include <memory>
 #include <mutex>
-#include <ranges>
+#include <span>
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <unordered_set>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -47,9 +50,8 @@ namespace asio = boost::asio;
 
 namespace {
 
-constexpr std::chrono::milliseconds kGitDeadline{30'000}; // a probe: answers at once or never
 constexpr std::chrono::milliseconds kGitSilence{120'000}; // a diff of any size, as git writes on
-constexpr std::size_t kMostRead = 1UZ << 20U;             // of a message, or a list of commits
+constexpr std::size_t kMostRead = 1UZ << 20U;             // of a message
 
 // Of a shell that asks, in its directory: where it stands and the words, each ended by a NUL.
 constexpr const char* kAskFile = "ask";
@@ -89,9 +91,144 @@ std::vector<std::string> git_with(const guards::GitAsk& ask, std::vector<std::st
 constexpr std::array<const char*, 5> kPlainDiff{
     "--no-color", "--no-ext-diff", "--no-textconv", "--no-relative", "-U0"};
 
+// Git's error when it did not do as told; empty: it did.
+std::string failed(const std::expected<StreamEnd, std::string>& ran) {
+    if (!ran) {
+        return ran.error();
+    }
+    return ran->stopped || ran->exit_code == 0
+               ? std::string()
+               : std::format("git exit {}: {}", ran->exit_code, ran->err);
+}
+
+// Hands each whole line that comes in pieces to `take`.
+class Lines {
+public:
+    explicit Lines(std::function<void(std::string_view)> take) : take_(std::move(take)) {}
+
+    bool operator()(std::string_view chunk) {
+        for (auto end = chunk.find('\n'); end != std::string_view::npos; end = chunk.find('\n')) {
+            begun_ += chunk.substr(0, end);
+            take_(begun_);
+            begun_.clear();
+            chunk.remove_prefix(end + 1);
+        }
+        begun_ += chunk;
+        return true;
+    }
+
+private:
+    std::function<void(std::string_view)> take_;
+    std::string begun_;
+};
+
 std::string message_refused(std::string_view why) {
     return std::format("not committed: the commit message is public text, and {}", why);
 }
+
+// Did this step of a reflog (`commit (amend): fix it`) make the commit that HEAD or a branch then
+// stood at? The others go to one that was there.
+bool makes_commit(std::string_view step) {
+    const auto how = step.substr(0, step.find(": "));
+    const auto what = step.substr(std::min(how.size() + 2, step.size()));
+    constexpr std::array<std::string_view, 7> kMakes{
+        "commit", "revert", "cherry-pick", "am", "merge ", "pull", "rebase"};
+    return std::ranges::any_of(kMakes, [&how](auto one) { return how.starts_with(one); }) &&
+           !how.ends_with("(start)") && !how.ends_with("(finish)") && !how.ends_with("(abort)") &&
+           what != "Fast-forward" && what != "fast-forward";
+}
+
+// What a push sends, read as `git log -p` prints it, the oldest commit first, up to the first one
+// that must not go. It holds one message at a time, and of the changes nothing.
+class Outgoing {
+public:
+    // The NUL that starts a commit stands where a line starts: no line of a diff has one there.
+    static constexpr const char* kFormat = "--format=%x00%H %P%n%B%x00";
+
+    explicit Outgoing(const config::Scrubber* known) : known_(known) {}
+
+    // False: no more is needed.
+    bool feed(std::string_view chunk) {
+        while (!chunk.empty() && refusal_.empty()) {
+            auto end = chunk.find('\0');
+            if (in_head_) {
+                head_ += chunk.substr(0, end);
+                if (head_.size() > kMostRead) {
+                    refusal_ = "not pushed: lol could not check it for secrets first (more than 1 "
+                               "MiB of commit message).";
+                } else if (end != std::string_view::npos) {
+                    in_head_ = line_starts_ = false;
+                    read_message();
+                }
+            } else {
+                while (end != std::string_view::npos &&
+                       (end == 0 ? !line_starts_ : chunk[end - 1] != '\n')) {
+                    end = chunk.find('\0', end + 1); // a file's own
+                }
+                const auto changes = chunk.substr(0, end);
+                changes_->feed(changes);
+                line_starts_ = changes.empty() ? line_starts_ : changes.ends_with('\n');
+                if (end != std::string_view::npos) {
+                    read_changes();
+                    in_head_ = true;
+                    head_.clear();
+                }
+            }
+            chunk.remove_prefix(std::min(end, chunk.size() - 1) + 1);
+        }
+        return refusal_.empty();
+    }
+
+    // Why it must not go, once all of it was read; empty: it may.
+    std::string finish() && {
+        if (refusal_.empty()) {
+            read_changes();
+        }
+        return std::move(refusal_);
+    }
+
+private:
+    [[nodiscard]] std::string_view commit() const { return std::string_view(head_).substr(0, 12); }
+
+    void read_message() {
+        const auto message = std::string_view(head_).substr(head_.find('\n') + 1);
+        if (const auto bad = guards::scan_public_text(message, known_)) {
+            refusal_ = std::format(
+                "not pushed: the message of a commit it sends ({0}) is public text; {1}. Write it "
+                "anew: `git commit --amend -m '…'` when it is the last one, else `git reset --soft "
+                "{0}~1` on its branch (the files stay as they are) and commit again.",
+                commit(),
+                *bad);
+        }
+    }
+
+    // All of them were read: those of the commit whose head came last.
+    void read_changes() {
+        const auto hits = std::move(*changes_).finish();
+        changes_ = std::make_unique<guards::SecretScanner>(known_);
+        if (hits.empty()) {
+            return;
+        }
+        // Its parents stand behind it on the first line.
+        const bool first = head_.find(' ') + 1 == head_.find('\n');
+        refusal_ = guards::secrets_pushed(
+            hits,
+            std::format("commit {} holds that, and a later one that removes it leaves it in the "
+                        "history. Take it back with {} on its branch (the files stay as they "
+                        "are), ",
+                        commit(),
+                        first ? std::string("`git update-ref -d HEAD`")
+                              : std::format("`git reset --soft {}~1`", commit())));
+    }
+
+    const config::Scrubber* known_;
+    std::unique_ptr<guards::SecretScanner> changes_ = // of the commit being read
+        std::make_unique<guards::SecretScanner>(known_);
+    std::string head_; // `<commit> <parents>`, then the message
+    bool in_head_ = false;
+    bool line_starts_ = true;
+    std::string refusal_;
+};
 
 } // namespace
 
@@ -310,19 +447,6 @@ asio::awaitable<GitStop::Answer> GitStop::answer(std::filesystem::path at) {
     if (ask.git.empty()) {
         co_return go; // `git log commit`
     }
-    // Outside a repository git says so itself, and does nothing.
-    // (each argv named first: GCC 16 crashes on a braced list inside a co_await's call)
-    auto where = git_with(ask, {"rev-parse", "--git-dir"});
-    auto inside = co_await ask_git(std::move(where), cwd, env, 4096);
-    if (!inside) {
-        co_return stop(
-            std::format("stopped before git ran: lol could not ask git what it takes, to "
-                        "check it for secrets ({}).",
-                        inside.error()));
-    }
-    if (inside->exit_code != 0) {
-        co_return go;
-    }
     if (ask.scope == guards::CommitScope::none) {
         auto why = co_await read_push(ask, cwd, env);
         co_return why.empty() ? go : stop(std::move(why));
@@ -352,37 +476,15 @@ asio::awaitable<GitStop::Answer> GitStop::answer(std::filesystem::path at) {
     co_return why.empty() ? go : stop(std::move(why));
 }
 
-asio::awaitable<std::expected<CommandOutput, std::string>>
-GitStop::ask_git(std::vector<std::string> argv,
+// What a git command prints goes to `on_out` as it comes, which returns false once it has enough.
+// No size limit, only the silence window: a git that stops writing is stuck.
+asio::awaitable<std::expected<StreamEnd, std::string>>
+GitStop::run_git(std::vector<std::string> argv,
                  const std::filesystem::path& cwd,
                  const std::vector<std::string>& env,
-                 std::size_t most) {
+                 std::function<bool(std::string_view)> on_out) {
     SpawnSpec spec{.argv = std::move(argv), .cwd = cwd, .env = env, .hooks = spec_.hooks};
-    co_return co_await run_command(std::move(spec), most, kGitDeadline);
-}
-
-// A git command's diff streamed through the secret scanner: no size limit, only the silence window
-// (a git that stops writing is stuck). Unexpected when it cannot be read whole.
-asio::awaitable<std::expected<std::vector<guards::SecretHit>, std::string>>
-GitStop::scan(std::vector<std::string> argv,
-              const std::filesystem::path& cwd,
-              const std::vector<std::string>& env) {
-    SpawnSpec spec{.argv = std::move(argv), .cwd = cwd, .env = env, .hooks = spec_.hooks};
-    guards::SecretScanner scanner(known());
-    auto diff = co_await stream_command(
-        std::move(spec),
-        [&scanner](std::string_view chunk) { // the stream ends before this frame does
-            scanner.feed(chunk);
-            return true;
-        },
-        kGitSilence);
-    if (!diff) {
-        co_return std::unexpected(diff.error());
-    }
-    if (diff->exit_code != 0) {
-        co_return std::unexpected(std::format("git exit {}: {}", diff->exit_code, diff->err));
-    }
-    co_return std::move(scanner).finish();
+    co_return co_await stream_command(std::move(spec), std::move(on_out), kGitSilence);
 }
 
 // Why a commit must not be made; empty: it may.
@@ -402,12 +504,22 @@ asio::awaitable<std::string> GitStop::read_commit(const guards::GitAsk& ask,
     }
     for (auto& args : diffs) {
         std::ranges::copy(kPlainDiff, std::back_inserter(args));
-        const auto found = co_await scan(git_with(ask, std::move(args)), cwd, env);
-        if (!found) {
-            co_return std::format("not committed: lol could not check it for secrets first ({}).",
-                                  found.error());
+        guards::SecretScanner scanner(known());
+        const std::function<bool(std::string_view)> scan = [&scanner](std::string_view chunk) {
+            scanner.feed(chunk);
+            return true;
+        };
+        const auto diff = co_await run_git(git_with(ask, std::move(args)), cwd, env, scan);
+        if (const auto why = failed(diff); !why.empty()) {
+            // Outside a repository git says so itself, and does nothing.
+            auto where = git_with(ask, {"rev-parse", "--git-dir"});
+            const auto repo =
+                co_await run_git(std::move(where), cwd, env, [](std::string_view) { return true; });
+            co_return repo && repo->exit_code != 0
+                ? std::string()
+                : std::format("not committed: lol could not check it for secrets first ({}).", why);
         }
-        const auto verdict = guards::secrets_verdict(*found);
+        const auto verdict = guards::secrets_verdict(std::move(scanner).finish());
         if (const auto* const refused = std::get_if<guards::Redirect>(&verdict)) {
             co_return refused->message;
         }
@@ -415,9 +527,66 @@ asio::awaitable<std::string> GitStop::read_commit(const guards::GitAsk& ask,
     co_return std::string();
 }
 
+// The commits a push sends that no remote-tracking branch has and that were made since `since`, the
+// oldest first. None for a name git does not know: the push says so itself.
+asio::awaitable<std::expected<std::vector<std::string>, std::string>>
+GitStop::unsent(const guards::GitAsk& ask,
+                const std::filesystem::path& cwd,
+                const std::vector<std::string>& env) {
+    std::vector<std::string> out;
+    std::unordered_set<std::string> made; // since then, whatever date they say
+    bool older = false;
+    const auto list = [&] {
+        auto argv = git_with(ask, {"rev-list", "--reverse", "--timestamp"});
+        std::ranges::copy(ask.revs, std::back_inserter(argv));
+        std::ranges::copy(std::array{"--not", "--remotes", "--"}, std::back_inserter(argv));
+        return run_git(std::move(argv), cwd, env, Lines([&](std::string_view line) {
+                           std::int64_t at = 0;
+                           (void)std::from_chars(line.data(), line.data() + line.size(), at);
+                           if (std::string hash(line.substr(line.find(' ') + 1));
+                               at >= spec_.since || made.contains(hash)) {
+                               out.push_back(std::move(hash));
+                           } else {
+                               older = true;
+                           }
+                       }));
+    };
+    auto listed = co_await list();
+    if (listed && older) {
+        // `git am` and a rebase can keep an old date: a reflog has the time of the step.
+        auto steps = git_with(ask,
+                              {"log",
+                               "-g",
+                               "--no-show-signature",
+                               std::format("--since=@{}", spec_.since),
+                               "--format=%H %gs",
+                               "HEAD",
+                               "--branches"});
+        const auto read = co_await run_git(
+            std::move(steps), cwd, env, Lines([&made](std::string_view line) {
+                const auto hash = line.substr(0, line.find(' '));
+                if (makes_commit(line.substr(std::min(hash.size() + 1, line.size())))) {
+                    made.emplace(hash);
+                }
+            }));
+        if (const auto why = failed(read); !why.empty()) {
+            co_return std::unexpected(why);
+        }
+        std::ranges::for_each(out, [&made](const std::string& hash) { made.erase(hash); });
+        if (!made.empty()) {
+            out.clear();
+            listed = co_await list();
+        }
+    }
+    if (!listed) {
+        co_return std::unexpected(listed.error());
+    }
+    co_return out;
+}
+
 // Why a push must not go: a commit no remote has yet holds a secret, however it was made (a script,
-// a rebase, a hook that added a file). Empty: it may. Of a merge only what settling its conflicts
-// added is read (`--remerge-diff`): what it brings has commits of its own.
+// a rebase, a hook that added a file). Empty: it may. Of a merge its message is read and what
+// settling its conflicts added (`--remerge-diff`): what it brings has commits of its own.
 asio::awaitable<std::string> GitStop::read_push(const guards::GitAsk& ask,
                                                 const std::filesystem::path& cwd,
                                                 const std::vector<std::string>& env) {
@@ -427,73 +596,38 @@ asio::awaitable<std::string> GitStop::read_push(const guards::GitAsk& ask,
     if (ask.revs.empty()) {
         co_return std::string();
     }
-    const auto log = [&](std::vector<std::string> how) {
-        auto argv = git_with(ask, {"log", std::format("--since={}", spec_.since)});
-        std::ranges::move(how, std::back_inserter(argv));
-        std::ranges::copy(ask.revs, std::back_inserter(argv));
-        std::ranges::copy(std::array{"--not", "--remotes", "--"}, std::back_inserter(argv));
-        return argv;
-    };
-    auto ids = log({"--format=%H"});
-    const auto list = co_await ask_git(std::move(ids), cwd, env, kMostRead);
-    if (!list) {
-        co_return cannot(list.error());
+    const auto commits = co_await unsent(ask, cwd, env);
+    if (!commits) {
+        co_return cannot(commits.error());
     }
-    if (list->exit_code != 0) {
-        co_return std::string(); // nothing goes by a name git does not know: the push says so
-    }
-    const auto commits = split(list->out, '\n');
-    if (commits.empty()) {
-        co_return std::string();
-    }
-    auto messages = log({"--no-merges", "--format=%B"});
-    const auto said = co_await ask_git(std::move(messages), cwd, env, kMostRead);
-    if (!said || said->exit_code != 0 || said->truncated || list->truncated) {
-        co_return cannot(!said                  ? said.error()
-                         : said->exit_code != 0 ? said->err
-                                                : "more than 1 MiB of commit messages");
-    }
-    if (const auto bad = guards::scan_public_text(said->out, known())) {
-        co_return std::format("not pushed: the message of a commit it sends is public text; {} "
-                              "Write it anew first: `git commit --amend -m '…'` for the last one.",
-                              *bad);
-    }
-    std::vector<std::string> how{"-p", "--format="};
+    constexpr std::size_t kAtOnce = 5'000; // of the names that one command line can hold
+    std::vector<std::string> how{
+        "log", "--no-walk=unsorted", "--no-show-signature", "--root", "-p", Outgoing::kFormat};
     std::ranges::copy(kPlainDiff, std::back_inserter(how));
     how.emplace_back("--remerge-diff");
-    auto all = co_await scan(log(how), cwd, env);
-    if (!all) { // git before 2.35 has no such option: of a merge it then prints nothing
-        how.pop_back();
-        all = co_await scan(log(how), cwd, env);
-    }
-    if (!all) {
-        co_return cannot(all.error());
-    }
-    if (all->empty()) {
-        co_return std::string();
-    }
-    // Which of them, the oldest first: taking that one back takes the others along.
-    for (const auto& commit : commits | std::views::reverse) {
-        std::vector<std::string> show{"show"};
-        std::ranges::copy(how, std::back_inserter(show));
-        show.push_back(commit);
-        const auto found = co_await scan(git_with(ask, std::move(show)), cwd, env);
-        if (found && !found->empty()) {
-            auto before = git_with(ask, {"rev-parse", "-q", "--verify", commit + "^"});
-            const auto parent = co_await ask_git(std::move(before), cwd, env, 4096);
-            const auto back = parent && parent->exit_code == 0
-                                  ? std::format("`git reset --soft {}~1`", commit.substr(0, 12))
-                                  : std::string("`git update-ref -d HEAD`");
-            co_return guards::secrets_pushed(
-                *found,
-                std::format("commit {} holds that, and a later one that removes it leaves it in "
-                            "the history. Take it back with {} on its branch (the files stay as "
-                            "they are), ",
-                            commit.substr(0, 12),
-                            back));
+    for (auto left = std::span(*commits); !left.empty();) {
+        const auto some = left.first(std::min(left.size(), kAtOnce));
+        Outgoing sent(known());
+        auto argv = git_with(ask, how);
+        std::ranges::copy(some, std::back_inserter(argv));
+        argv.emplace_back("--");
+        const auto read =
+            co_await run_git(std::move(argv), cwd, env, [&sent](std::string_view chunk) {
+                return sent.feed(chunk);
+            });
+        if (read && read->exit_code != 0 && !read->stopped && how.back() == "--remerge-diff") {
+            how.pop_back(); // git before 2.35 has no such option: of a merge it prints no changes
+            continue;
         }
+        if (const auto why = failed(read); !why.empty()) {
+            co_return cannot(why);
+        }
+        if (auto why = std::move(sent).finish(); !why.empty()) {
+            co_return why;
+        }
+        left = left.subspan(some.size());
     }
-    co_return guards::secrets_pushed(*all, "take that commit back, ");
+    co_return std::string();
 }
 
 } // namespace lol::tools

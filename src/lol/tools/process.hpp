@@ -5,6 +5,8 @@
 // (SIGTERM the group → grace → SIGKILL → confirm gone) that the destructor runs when the owner
 // never reaped it. Shared by bash, background tasks and MCP stdio servers.
 
+#include "lol/os/fd.hpp"
+
 #include <sys/types.h>
 
 #include <boost/asio/any_io_executor.hpp>
@@ -28,10 +30,12 @@ namespace lol::tools {
 // Tells the app about every process group lol starts, so a restart after lol itself was SIGKILLed
 // can take down what it left (pdeathsig only reaches the leader). Both must not throw.
 struct SpawnHooks {
-    // Right after the spawn: the group id (the leader's pid) and the executable's name (never the
-    // arguments: they may carry a credential); returns a token.
+    // Before the program runs: the group id (the leader's pid) and the executable's name (never the
+    // arguments: they may carry a credential); returns a token. The program starts only once this
+    // has returned, and never when lol dies before: nothing it leaves is unknown.
     std::function<std::uint64_t(pid_t pgid, std::string_view cmd)> on_spawn{};
-    // Once, with that token, when the leader is reaped and no process of the group is left.
+    // Once, with that token: the leader is reaped and no process of the group is left, or the
+    // program could not be started.
     std::function<void(std::uint64_t token)> on_exit{};
 };
 
@@ -119,7 +123,7 @@ private:
     boost::asio::readable_pipe out_;
     std::optional<boost::asio::readable_pipe> err_;
     std::optional<boost::asio::writable_pipe> in_;
-    int cwd_fd_ = -1;
+    os::Fd cwd_; // what report_cwd is read from
     std::optional<int> exit_code_;
     int term_signal_ = 0;
     bool killed_by_us_ = false;
@@ -165,6 +169,7 @@ stream_command(SpawnSpec spec,
 struct Used {
     std::chrono::milliseconds cpu{0};
     std::uint64_t written = 0; // bytes, to files, pipes and sockets
+    std::string client{};      // one of them that waits for a server's answer: "ssh", "psql"
 };
 
 // By every process of the session `leader` leads (a Child's pid) and every descendant of one, from

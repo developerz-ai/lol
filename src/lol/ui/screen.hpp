@@ -21,7 +21,7 @@
 // redrawn in place:
 //
 //   … scrollback (printed once, never touched again)
-//   preview   the open markdown block, raw (≤ 6 rows)
+//   preview   the open markdown block, as it will stand there
 //   ──────    rule        ┐ the prompt block, while the line editor runs; the editor (isocline)
 //   ❯ input               ┘ draws the input itself, the Screen only keeps room for it
 //   ──────    rule        ┐ the frame: flight map, status line, agent rows, queued messages
@@ -56,7 +56,14 @@ public:
     Sink& operator=(Sink&&) = delete;
     virtual ~Sink() = default;
 
+    // In order, and all of it in the end: what a terminal does not take now can wait.
     [[nodiscard]] virtual std::expected<void, Error> write(std::string_view bytes) = 0;
+
+    // Whether the terminal took all that was written; tries again with the rest of it.
+    [[nodiscard]] virtual std::expected<bool, Error> caught_up() { return true; }
+
+    // Waits until it did: before another writer has the terminal.
+    [[nodiscard]] virtual std::expected<void, Error> catch_up() { return {}; }
 
     // How large the terminal is right now; nullopt when it does not say.
     [[nodiscard]] virtual std::optional<Size> size() const { return std::nullopt; }
@@ -66,7 +73,15 @@ public:
     [[nodiscard]] virtual std::size_t taken() const { return 0; }
 };
 
-inline constexpr std::size_t kPreviewMaxRows = 6;
+// What a print is: lines that do not belong together have a blank row between them.
+enum class Voice : std::uint8_t {
+    plain, // brings its own
+    asked, // what the user entered: an event or a block right under it is the answer
+    event, // a row that says what happened: those that follow one another are one group
+    block, // rows that belong together: a list, a report
+    prose, // the start of a message
+    more,  // the rest of it
+};
 
 class Screen {
 public:
@@ -78,7 +93,11 @@ public:
         Style style{};
         std::string prompt_marker = "❯ "; // what the line editor draws before the input
         bool sync = true;                 // wrap updates in ESC[?2026h … ESC[?2026l
-        bool asks = true; // the line editor hands on what the terminal answers (cursor_at)
+        bool wraps_anew = true; // a narrower window wraps its rows, else it cuts them (links.hpp)
+        bool asks = true;       // the line editor hands on what the terminal answers (cursor_at)
+        // false: a terminal that knows no escape codes (`TERM=dumb`). It gets lines, one under the
+        // other: what is printed, a question and a picker, and none of what changes in place.
+        bool live = true;
         std::chrono::milliseconds min_frame{100};
         Links links{}; // of the lines in the scrollback
     };
@@ -102,13 +121,15 @@ public:
 
     // Appends lines to the scrollback, above the live area. Immediate (not rate-limited); before
     // open() they wait for it.
-    [[nodiscard]] std::expected<void, Error> print(std::span<const std::string> lines);
+    [[nodiscard]] std::expected<void, Error> print(std::span<const std::string> lines,
+                                                   Voice voice = Voice::plain);
 
     // From now on `name` (`#12`) in a printed line is a link to `url`.
     void learn_link(std::string name, std::string url);
 
-    // Replaces the preview rows (the open markdown block); painted by the next tick().
-    void set_preview(std::span<const std::string> lines);
+    // Replaces the preview, what will be printed next in `voice` (the open markdown block);
+    // painted by the next tick(). Of a long one the last rows show.
+    void set_preview(std::span<const std::string> lines, Voice voice = Voice::plain);
 
     // Replaces the frame rows under the prompt; painted by the next tick(). An open list of
     // commands stands in place of all but the first `held`.
@@ -127,16 +148,26 @@ public:
     // Paints pending preview/frame/title changes when `min_frame` has passed since the last
     // paint. Returns whether it painted.
     [[nodiscard]] std::expected<bool, Error> tick(std::chrono::steady_clock::time_point now);
+    // Whether the last tick() left something to paint, or did not look: it came too soon, the
+    // editor had the terminal, or that was behind. The next one is due after `min_frame`.
+    [[nodiscard]] bool owes_frame() const;
 
     // Paints pending changes now (pickers, the final frame).
     [[nodiscard]] std::expected<void, Error> paint_now();
 
+    // Not on a terminal that is not live: it may show the character.
     [[nodiscard]] std::expected<void, Error> bell();
 
     // Around each line-editor call: make room for the prompt and leave the cursor on its row; give
     // the room back once it returned.
     [[nodiscard]] std::expected<void, Error> begin_input();
     [[nodiscard]] std::expected<void, Error> end_input();
+    // Between the two the editor writes to the terminal, and only one may at a time: lines that
+    // others print meanwhile wait, and so do frames. Before it does, the terminal has taken all
+    // that lol wrote; the wait for one that takes nothing holds up nobody but the editor. It is
+    // about to write without saying when it is done: its prompt, the end of its last row. The ticks
+    // take the terminal back.
+    [[nodiscard]] std::expected<void, Error> lend();
     // The editor is about to draw `input`, and to write or clear up to `rows` rows with it and a
     // menu under it: makes room for them, and returns how many it may use.
     [[nodiscard]] std::expected<std::size_t, Error> editor_draws(std::string_view input,
@@ -204,10 +235,24 @@ private:
     bool resized();
     bool taken();
     [[nodiscard]] std::expected<void, Error> give_rows(std::size_t rows);
+    // Nobody but this thread writes until lent_ is false again; waits, with the lock released, for
+    // the terminal to take what is written so far.
+    [[nodiscard]] std::expected<void, Error> hand_over(std::unique_lock<std::mutex>& lock);
     [[nodiscard]] Cell input_cursor() const;
     [[nodiscard]] std::size_t cursor_down() const;
     [[nodiscard]] std::size_t cursor_down_at(std::size_t cols) const;
     [[nodiscard]] std::expected<void, Error> emit(const std::string& bytes);
+    // Whether a blank row comes before `first`, printed next in `voice`.
+    [[nodiscard]] bool parted(Voice voice, std::string_view first) const;
+    // The rows the preview may take: the text above it stays in sight.
+    [[nodiscard]] std::size_t preview_most() const;
+    // For a terminal that is not live: lines under what is there.
+    [[nodiscard]] std::expected<void, Error> append(std::span<const std::string> lines);
+    // The same with the frame's first `rows`, when they say something new: a count alone does not.
+    [[nodiscard]] std::expected<bool, Error> append_frame(std::size_t rows);
+    // The prompt, once nothing was printed for a moment: not after each paragraph.
+    [[nodiscard]] std::expected<void, Error>
+    append_prompt(std::chrono::steady_clock::time_point now);
 
     mutable std::mutex mutex_;
     Sink& sink_;
@@ -221,8 +266,12 @@ private:
     // Another program wrote to the terminal: the next redraw() starts at the cursor, on what may
     // still stand there and below.
     bool over_other_ = false;
-    std::size_t taken_ = 0;          // Sink::taken() at the last look
-    std::vector<std::string> early_; // printed before open()
+    std::size_t taken_ = 0;            // Sink::taken() at the last look
+    std::vector<std::string> waiting_; // printed before open(), or while the terminal is lent_
+    Voice last_ = Voice::plain;        // of the last print
+    bool blank_last_ = true;           // it ended in a blank row, or nothing is printed yet
+    bool prompted_ = false;            // the last row is the prompt's (append_prompt)
+    std::string appended_;             // what append_frame() said last
 
     // Geometry of what is on screen now.
     std::size_t blank_below_ = 0; // when placed: blank rows under the live area
@@ -243,7 +292,10 @@ private:
     std::size_t held_ = 0; // of its rows, those the list leaves
     CommandList list_;
     bool input_active_ = false;
-    bool drawing_ = false; // the editor is about to draw its input and menu
+    bool lent_ = false;   // the editor writes, or is about to
+    bool unsaid_ = false; // it will not say when it is done
+    bool rings_ = false;  // the bell, meanwhile
+    std::optional<std::chrono::steady_clock::time_point> lent_since_; // of an unsaid_ one
     std::string input_;
     // The width the editor laid it out at: after a resize the old one, until its next key.
     std::size_t input_cols_ = 0;
@@ -255,6 +307,7 @@ private:
     // Set to another title since the last paint, even if it is back: a run quicker than a frame
     // still shows that it ended to whoever watches the title.
     bool title_moved_ = false;
+    bool owes_ = false; // what owes_frame() says
     bool layout_dirty_ = false;
     std::optional<std::chrono::steady_clock::time_point> last_paint_;
     std::size_t frames_ = 0;

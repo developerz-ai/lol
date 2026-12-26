@@ -5,8 +5,18 @@
 #include <unistd.h>
 
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 
+#include <chrono>
+#include <csignal>
+#include <cstdlib>
+#include <filesystem>
 #include <format>
+#include <string>
+#include <string_view>
+#include <thread>
+#include <variant>
+#include <vector>
 
 using namespace lol::update;
 using test::FakeHttp;
@@ -74,6 +84,7 @@ TEST_CASE("update refuses a release whose SHA256SUMS signature is wrong", "[upda
     }
     const auto e = f.fails();
     CHECK((e.code == Code::bad_signature || e.code == Code::no_asset));
+    CHECK(e.fix.contains(kReleasesPage));
     f.untouched();
 }
 
@@ -155,10 +166,21 @@ TEST_CASE("update refuses an unwritable directory with the sudo hint", "[update]
         return f.fails();
     }();
     CHECK(e.code == Code::not_writable);
-    CHECK(e.fix == "sudo lol update");
+    CHECK(e.message == std::format("cannot write {}: Permission denied", f.dir.string()));
+    // By its path: sudo's own PATH has no ~/.local/bin.
+    CHECK(e.fix == std::format("sudo {} update", f.exe.string()));
     // Fails before downloading anything big.
     CHECK(f.http.requests().size() == 1);
     f.untouched();
+
+    // The line is pasted into a shell.
+    const auto odd = f.tmp.path() / "o'brien's $(bin)";
+    std::filesystem::create_directory(odd);
+    const test::ReadOnlyDir read_only{odd};
+    const auto refused = check_writable(odd / "lol");
+    REQUIRE_FALSE(refused.has_value());
+    CHECK(refused.error().fix.starts_with("sudo '/"));
+    CHECK(refused.error().fix.ends_with(R"(/o'\''brien'\''s $(bin)/lol' update)"));
 }
 
 TEST_CASE("update refuses a package-managed binary", "[update]") {
@@ -191,7 +213,9 @@ TEST_CASE("update reports network and API failures", "[update]") {
         newer().publish(f.http, f.signer);
         f.http.fail("https://cdn.test/v0.2.0/" + binary_asset_name(kTarget),
                     Error{.code = Code::network, .message = "connection reset", .fix = {}});
-        CHECK(f.fails().code == Code::network);
+        const auto e = f.fails();
+        CHECK(e.code == Code::network);
+        CHECK(e.fix == "lol update"); // a second try may do
     }
     SECTION("this build's version is not semver") {
         newer().publish(f.http, f.signer);
@@ -226,12 +250,89 @@ TEST_CASE("update installs a newer release atomically", "[update]") {
     const auto& updated = std::get<Updated>(*r);
     CHECK(updated.from == "0.1.0");
     CHECK(updated.to == "0.2.0");
-    CHECK(describe(*r) == "lol 0.1.0 → 0.2.0\n## What's changed\n* feat: faster\n");
+    CHECK(describe(*r) == "lol 0.1.0 → 0.2.0\n## What's changed\n\n* feat: faster\n");
     CHECK(test::read_file(f.exe) == release.binary);
     CHECK(test::listing(f.dir) == std::vector<std::string>{"lol"});
     const auto perms = std::filesystem::status(f.exe).permissions();
     CHECK((perms & std::filesystem::perms::owner_exec) != std::filesystem::perms::none);
     REQUIRE(smoke_test(f.exe, "0.2.0", std::chrono::milliseconds{5000}).has_value());
+}
+
+TEST_CASE("update that is in place is a success, though its directory cannot be read", "[update]") {
+    if (::geteuid() == 0) {
+        SKIP("root reads anywhere");
+    }
+    Fixture f;
+    const auto release = newer();
+    release.publish(f.http, f.signer);
+    using std::filesystem::perms;
+    std::filesystem::permissions(f.dir, perms::owner_write | perms::owner_exec);
+    const auto r = self_update(f.options(), f.http);
+    std::filesystem::permissions(f.dir, perms::owner_all);
+    INFO((r ? std::string{} : r.error().message));
+    CHECK(r.has_value());
+    CHECK(test::read_file(f.exe) == release.binary);
+}
+
+TEST_CASE("update says that it downloads, once it knows what", "[update]") {
+    Fixture f;
+    newer().publish(f.http, f.signer);
+    auto options = f.options();
+    std::vector<std::string> said;
+    std::size_t asked = 0;
+    options.say = [&](std::string_view line) {
+        said.emplace_back(line);
+        asked = f.http.requests().size();
+    };
+    REQUIRE(self_update(options, f.http).has_value());
+    CHECK(said == std::vector<std::string>{"downloading lol 0.2.0"});
+    CHECK(asked == f.http.requests().size() - 1); // before the one that takes the time
+    CHECK(std::holds_alternative<UpToDate>(*[&] {
+        options.current_version = "0.2.0";
+        return self_update(options, f.http);
+    }()));
+    CHECK(said.size() == 1);
+}
+
+TEST_CASE("update leaves another update's file alone", "[update]") {
+    Fixture f;
+    newer().publish(f.http, f.signer);
+    const auto other = std::format(".lol.update.{}", ::getppid()); // alive as long as we are
+    test::write_file(f.dir / other, "half of it", 0600);
+    REQUIRE(self_update(f.options(), f.http).has_value());
+    CHECK(test::listing(f.dir) == std::vector<std::string>{other, "lol"});
+}
+
+TEST_CASE("update's smoke test hands the new binary no environment and ends all it started",
+          "[update]") {
+    const TempDir tmp;
+    const auto binary = tmp.path() / "lol";
+    SECTION("no environment") {
+        REQUIRE(::setenv("LOL_TEST_KEY", "secret", 1) == 0); // NOLINT(concurrency-mt-unsafe)
+        test::write_file(binary, "#!/bin/sh\necho \"lol ${LOL_TEST_KEY:-0.2.0}\"\n", 0755);
+        const auto r = smoke_test(binary, "0.2.0", std::chrono::milliseconds{5000});
+        ::unsetenv("LOL_TEST_KEY"); // NOLINT(concurrency-mt-unsafe)
+        INFO((r ? std::string{} : r.error().message));
+        CHECK(r.has_value());
+    }
+    SECTION("its children") {
+        const auto pid_file = tmp.path() / "child";
+        const bool hangs = GENERATE(true, false);
+        INFO((hangs ? "it hangs" : "it passes and leaves one behind"));
+        test::write_file(binary,
+                         std::format("#!/bin/sh\nsleep 30 >/dev/null &\necho $! > '{}'\n{}\n",
+                                     pid_file.string(),
+                                     hangs ? "wait" : "echo 'lol 0.2.0'"),
+                         0755);
+        const auto limit = std::chrono::milliseconds{hangs ? 500 : 5000};
+        CHECK(smoke_test(binary, "0.2.0", limit).has_value() != hangs);
+        const auto child = static_cast<pid_t>(std::stol(test::read_file(pid_file)));
+        const auto gone = [child] { return ::kill(child, 0) != 0; };
+        for (int tries = 0; tries < 250 && !gone(); ++tries) { // whoever adopts it reaps it
+            std::this_thread::sleep_for(std::chrono::milliseconds{20});
+        }
+        CHECK(gone());
+    }
 }
 
 TEST_CASE("update --pre considers pre-releases", "[update]") {

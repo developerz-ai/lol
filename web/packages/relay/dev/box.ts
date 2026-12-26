@@ -132,6 +132,7 @@ export class ScriptedBox extends ScriptedSessions implements BoxHost {
       ...(this.why === undefined ? {} : { why: this.why }),
       order,
       limit,
+      recent: this.folderList(),
       ...(this.facts === undefined ? {} : { facts: this.facts }),
       ...(this.vitals === undefined ? {} : { vitals: this.vitals }),
       setup: this.steps,

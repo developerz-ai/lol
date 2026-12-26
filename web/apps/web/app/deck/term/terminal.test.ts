@@ -3,7 +3,6 @@ import { expect, test } from '@ultimat3/testing';
 import { fakeXterm } from '../../../test/fake-xterm';
 import { describeStage } from '../../../test/stage';
 
-const SHELL = 'home/6';
 const PLACE = '[data-state] > div';
 
 const browser = () => {
@@ -127,57 +126,29 @@ describeStage(
       expect(it.stage().sizes.length).toBe(before + 1);
     });
 
-    test('the tabs: agent, terminal, the shells; one that was opened stays', async () => {
-      await it.press('Agent');
-      expect(it.stage().nav.place()).toEqual({ at: 'session', session: 'home/1' });
-      await it.press('Shell');
-      expect(it.stage().nav.place()).toMatchObject({ tab: SHELL });
-      await it.until(() => desk.fake.terminals.length === 2);
-      await it.press('Terminal');
-      // The same one, not another.
-      expect(desk.fake.terminals).toHaveLength(2);
-      expect(desk.fake.terminals.map(({ disposed }) => disposed)).toEqual([false, false]);
-      expect(desk.load.asked).toBe(3);
-    });
-
-    test('+ opens a shell in the same folder, and one that is refused says why', async () => {
-      it.stage().answer('session.start', () => {
-        throw it.stage().refuse({ code: 'offline', message: 'box-1 does not answer.' });
-      });
-      await it.press('Open a shell here');
-      expect(it.text()).toContain('box-1 does not answer.');
-      const task = it.stage().deck.session('home/1');
-      expect(it.asked('session.start')).toEqual([
-        { box: 'home/box-1', dir: task?.dir, kind: 'shell', beside: 'home/1' },
-      ]);
-      const shell = it.stage().deck.session(SHELL);
-      it.stage().answer('session.start', () => {
-        const made = { ...shell, id: 'home/99' } as NonNullable<typeof shell>;
-        it.stage().add(made);
-        return made;
-      });
-      await it.press('Open a shell here');
-      await it.until(() => it.stage().nav.place().at === 'session');
-      expect(it.stage().nav.place()).toMatchObject({ tab: 'home/99' });
-      expect(it.text('main')).toContain('Shell 2');
-    });
-
-    test('closing a shell goes to the one beside it; a refused close changes nothing', async () => {
-      it.stage().answer('session.close', () => {
-        throw it.stage().refuse({ code: 'offline', message: 'It is gone.' });
-      });
-      await it.press('Close Shell 2');
-      expect(it.asked('session.close')).toEqual([]);
-      await it.press('Close the terminal');
-      expect(it.text('dialog')).toContain('It is gone.');
-      expect(it.stage().nav.place()).toMatchObject({ tab: 'home/99' });
-      it.stage().answer('session.close', ({ session }) => {
-        it.stage().drop(session);
-        return null;
-      });
-      await it.press('Close the terminal');
-      expect(it.stage().nav.place()).toMatchObject({ tab: SHELL });
-      expect(it.text('main')).not.toContain('Shell 2');
+    test('Enter opens lol’s own terminal again; Enter while it is lost tries now', async () => {
+      const opened = () => it.stage().sizes.length;
+      const before = opened();
+      said()?.end({ code: 'busy', message: 'The server takes no more.' });
+      await it.settle();
+      desk.fake.terminals[0]?.input('x');
+      expect(opened()).toBe(before);
+      desk.fake.terminals[0]?.input('\r');
+      expect(opened()).toBe(before + 1);
+      it.stage().setRelay('home', { state: 'lost' });
+      await it.settle();
+      desk.fake.terminals[0]?.input('\r');
+      await it.settle();
+      // Not at the end of a pause that grew while a laptop slept.
+      expect(it.stage().deck.relayOf('home')?.state()).toBe('connecting');
+      it.stage().setRelay('home', { state: 'online' });
+      it.stage().setBox('home/box-1', { state: 'offline' });
+      await it.settle();
+      expect(state()).toBe('lost');
+      desk.fake.terminals[0]?.input('\r');
+      expect(it.asked('box.reconnect')).toEqual([{ box: 'home/box-1' }]);
+      it.stage().setBox('home/box-1', { state: 'online' });
+      await it.settle();
     });
   },
   { globals: desk.globals },

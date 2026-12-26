@@ -1,6 +1,7 @@
 #include "lol/provider/quirks.hpp"
 
 #include "lol/provider/json_util.hpp"
+#include "lol/provider/message.hpp"
 #include "lol/provider/reasoning.hpp"
 
 #include <boost/json/parse.hpp>
@@ -231,6 +232,15 @@ bool says_vendor(std::string_view model) {
 bool cached_by_mark(std::string_view model) {
     const auto* vendor = vendor_of(model);
     return vendor != nullptr && vendor->cache_marks;
+}
+
+std::chrono::minutes cache_life(std::string_view model, const Usage& last) {
+    using std::chrono::minutes;
+    if (pays_to_cache(model)) {
+        return minutes{30};
+    }
+    const bool cached = last.cache_read + last.cache_write > 0;
+    return cached && last.cache_write <= last.cache_write_hour ? minutes{60} : minutes{5};
 }
 
 bool pays_to_cache(std::string_view model) {
@@ -476,7 +486,7 @@ bool learn_from_400(std::string_view raw_body, std::string_view sent, Quirks& qu
     if (refused("developer")) {
         quirks.developer_role = false;
     }
-    if (refused("prompt_cache_options")) {
+    if (refused("prompt_cache_options") || refused("prompt_cache_breakpoint")) {
         quirks.cache_options = false; // the key of its older models is another parameter
     }
     if (refused("prompt_cache_key")) {

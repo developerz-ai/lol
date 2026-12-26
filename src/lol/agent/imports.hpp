@@ -88,7 +88,6 @@ private:
                    const std::filesystem::path& root,
                    const std::filesystem::path& scope,
                    std::vector<Loaded>& out);
-    static std::string dedup_paragraphs(std::string_view body, std::set<std::uint64_t>& seen);
 
     Roots roots_;
     std::vector<Instruction> always_;
@@ -107,6 +106,9 @@ private:
 // depth is the depth discovery reads it to.
 [[nodiscard]] std::vector<tools::Watched> instruction_paths(const Roots& roots,
                                                             const InstructionSet& set);
+// Of those, what `set` names: the files it loaded, and what a config imports.
+[[nodiscard]] std::vector<tools::Watched> found_instructions(const Roots& roots,
+                                                             const InstructionSet& set);
 // The instruction files alone, never a config that names some (opencode.json, .aider.conf.yml):
 // the only ones whose text goes to the model as an edit reminder. The files a config imports are
 // instructions too (their text is in the prompt): `set`'s loaded and declared files are in it.
@@ -123,11 +125,11 @@ class InstructionEdits {
 public:
     InstructionEdits() = default;
 
-    InstructionEdits(const Roots& roots, const InstructionSet& set)
-        : roots_(roots), watch_(instruction_files(roots, set)) {}
+    InstructionEdits(const Roots& roots, const InstructionSet& set);
 
     // One reminder per path that changed since the last call: a file's new text (over the 32 KB
-    // budget: its size, to read), or that it is gone.
+    // budget: its size, to read), or that it is gone. None for a file written anew with the text
+    // the model has: a branch left and come back to, a formatter.
     [[nodiscard]] std::vector<std::string> reminders();
 
     // Stamp, then read: the files of a discovery after the stamps, exactly. One it kept keeps its
@@ -138,6 +140,13 @@ public:
 private:
     Roots roots_;
     tools::FileWatch watch_;
+
+    struct Shown {
+        std::string path;
+        std::uint64_t text = 0; // its hash; 0: the model has no text of it
+    };
+
+    std::vector<Shown> shown_;
 };
 
 struct CommandDef {

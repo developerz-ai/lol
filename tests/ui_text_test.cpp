@@ -6,6 +6,7 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include <cstdint>
+#include <format>
 #include <random>
 #include <string>
 #include <string_view>
@@ -204,6 +205,82 @@ TEST_CASE("ui text: the code points terminals draw in two cells count two", "[ui
     CHECK(text::width("🟢 ok") == 5);
 }
 
+TEST_CASE("ui text: a picture of several code points is one character of two columns", "[ui]") {
+    // As tmux, kitty, Ghostty, WezTerm, iTerm2 and Windows Terminal draw them.
+    for (const std::string_view one :
+         {"⚠️", "❤️", "✔️", "1️⃣", "👩‍💻", "🏳️‍🌈", "👍🏽", "🇩🇪", "✅"}) {
+        INFO(one);
+        CHECK(text::width(one) == 2);
+        CHECK(text::width("ab " + std::string{one} + "x") == 6);
+    }
+    CHECK(text::width("⚠") == 1);        // the sign, not its picture
+    CHECK(text::width("a\uFE0F") == 1);  // there is no picture of a letter
+    CHECK(text::width("क\u200Dक") == 2); // joined letters are still two
+    CHECK(text::width("👩\u200D") == 2); // a chunk of a stream ends here
+    // None is cut in two.
+    using V = std::vector<std::string>;
+    CHECK(text::split_cols("ab⚠️", 3) == V{"ab", "⚠️"});
+    CHECK(text::split_cols("👩‍💻👩‍💻", 3) == V{"👩‍💻", "👩‍💻"});
+    CHECK(text::first_row("👩‍💻!", 1) == "👩‍💻");
+    CHECK(text::truncate("a👩‍💻bc", 3) == "a…");
+    // An older terminal counts them otherwise. Where its row ends is not known then, and a word
+    // must not end up torn: a real line break.
+    CHECK(text::soft_rows(V{"⚠️ careful", "it breaks", "twice"}, 12) ==
+          "⚠️ careful\nit breaks   twice");
+}
+
+TEST_CASE("ui text: each row of a wrapped line has the attributes it needs", "[ui]") {
+    using V = std::vector<std::string>;
+    CHECK(text::styled_rows("abcdef", 4) == V{"abcd", "ef"});
+    CHECK(text::styled_rows("", 4) == V{""});
+    CHECK(text::styled_rows("\x1b[1mabcdef\x1b[0mgh", 4) ==
+          V{"\x1b[1mabcd\x1b[0m", "\x1b[0;1mef\x1b[0mgh"});
+    CHECK(text::styled_rows("\x1b[1m\x1b[36mabc\x1b[0m", 2) ==
+          V{"\x1b[1m\x1b[36mab\x1b[0m", "\x1b[0;1;36mc\x1b[0m"});
+}
+
+TEST_CASE("ui text: the rows of a line with many colours cost no more than its text", "[ui]") {
+    std::string line; // code: a colour for each word
+    for (int i = 0; line.size() < 8'000; ++i) {
+        line += std::format("\x1b[3{}mword\x1b[39m ", 1 + i % 6);
+    }
+    std::size_t bytes = 0;
+    const auto rows = text::styled_rows(line, 80);
+    for (const auto& row : rows) {
+        bytes += row.size();
+    }
+    CHECK(bytes <= line.size() + rows.size() * 16); // each began with all colours so far
+}
+
+TEST_CASE("ui text: a joiner makes one picture of pictures, and of nothing else", "[ui]") {
+    for (const std::string_view one : {"👩\u200d💻",
+                                       "👩\u200d⚕\ufe0f",
+                                       "🐈\u200d⬛",
+                                       "❤\ufe0f\u200d🔥",
+                                       "🙂\u200d↔\ufe0f",
+                                       "🙂\u200d↕\ufe0f",
+                                       "👨\u200d👩\u200d👧",
+                                       "🏃🏽\u200d♀\ufe0f\u200d➡\ufe0f"}) {
+        INFO(one);
+        CHECK(text::width(one) == 2);
+        CHECK(text::first_row(one, 2) == one);
+    }
+    CHECK(text::width("👩\u200d界") == 4);
+    CHECK(text::width("界\u200d👩") == 4);
+    CHECK(text::width("👩\u200d한국") == 6);
+    CHECK(text::width("👩\u200da") == 3);
+    CHECK(text::split_cols("👩\u200d界", 2).size() == 2);
+}
+
+TEST_CASE("ui text: marks of every script are on the character before them", "[ui]") {
+    CHECK(text::width("शब्द और क्या स्थिति है अब") == 21);
+    CHECK(text::width("தமிழ் எழுத்துக்கள்") == 14);
+    CHECK(text::width("กดปุ่มนี้เพื่อเริ่มใหม่") == 14);
+    CHECK(text::width("שָׁלוֹם") == 4);
+    CHECK(text::width("مُحَمَّد") == 4);
+    CHECK(text::width("ᠠ᠋ བོད") == 4);
+}
+
 TEST_CASE("ui text: what a carriage return drew over is gone, as on a terminal", "[ui]") {
     CHECK(text::overprinted("a\r\nb\r\n") == "a\nb\n");
     CHECK(text::overprinted("progress 1\rprogress 2\rdone\nnext") == "doneress 2\nnext");
@@ -239,17 +316,6 @@ TEST_CASE("ui text: what a carriage return drew over is gone, as on a terminal",
     CHECK(text::overprinted("50%\r100%\r") == "100%");
     CHECK(text::overprinted("plain\ntext") == "plain\ntext");
     CHECK(text::overprinted("") == "");
-}
-
-TEST_CASE("ui text: the tail that fills the last rows, never more", "[ui]") {
-    CHECK(text::tail_rows("a\nb\nc\nd", 2, 80) == "c\nd");
-    CHECK(text::tail_rows("a\nb", 6, 80) == "a\nb");
-    // One long line: at most rows × cols × 4 bytes, cut where a character starts.
-    const std::string euros(3000, 'x');
-    CHECK(text::tail_rows(euros, 2, 10).size() == 80);
-    const auto cut = text::tail_rows("\xe2\x82\xac\xe2\x82\xac\xe2\x82\xac", 1, 1);
-    CHECK(cut == "\xe2\x82\xac");
-    CHECK(text::tail_rows("", 6, 80).empty());
 }
 
 TEST_CASE("ui text: a line of prose breaks between words, its later rows indented", "[ui]") {

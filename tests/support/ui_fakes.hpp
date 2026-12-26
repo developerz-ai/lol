@@ -66,6 +66,9 @@ public:
     // Row `r` goes on in the next one: the terminal wrapped a line, so a copy joins them.
     [[nodiscard]] bool wraps(std::size_t r) const { return grid_.at(r).wraps; }
 
+    // A terminal that cuts its rows when it becomes narrower and wraps none anew, as xterm does.
+    void cuts_rows() { cuts_ = true; }
+
     // The window's new size, with the cursor kept on its character.
     void resize(std::size_t rows, std::size_t cols) {
         while (rows_ > rows) {
@@ -77,7 +80,13 @@ public:
             }
             --rows_;
         }
-        if (cols != cols_) {
+        if (cols != cols_ && cuts_) {
+            for (auto& r : grid_) {
+                r.cells.resize(cols);
+            }
+            col_ = std::min(col_, cols - 1);
+            cols_ = cols;
+        } else if (cols != cols_) {
             wrap_at(cols);
         }
         for (rows_ = grid_.size(); rows_ < rows; ++rows_) {
@@ -550,6 +559,7 @@ private:
     std::size_t row_ = 0;
     std::size_t col_ = 0;
     bool wrap_pending_ = false;
+    bool cuts_ = false;
     std::pair<std::size_t, std::size_t> saved_{0, 0};
     std::string seen_;
     std::string title_;

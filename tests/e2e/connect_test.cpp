@@ -132,7 +132,7 @@ TEST_CASE("e2e: lol connect <url> <profile> asks nothing, on a terminal too", "[
         INFO(lol->out());
         REQUIRE(exit.has_value());
         CHECK(exit.value_or(Exit{}).code == 0);
-        CHECK(lol->out().contains("in any browser")); // no screen here, so none is opened
+        CHECK(lol->out().contains("in any browser")); // nobody sits at this machine
     }
     const auto saved = text_of(world.home() / ".lol" / "config.toml");
     CHECK(saved.contains("[work.router]"));
@@ -159,6 +159,7 @@ TEST_CASE("e2e: lol connect opens the browser where there is a screen", "[e2e]")
     world.set("DISPLAY=:0");
     const auto link = router.server->base_url() + "/connect?code=WDJB-MJHT";
     SECTION("here") {
+        world.set("SSH_CONNECTION=");
         auto lol =
             world.start(cwd.path(), {"connect", router.server->base_url(), "work"}, /*pty=*/true);
         REQUIRE(lol.has_value());
@@ -169,8 +170,7 @@ TEST_CASE("e2e: lol connect opens the browser where there is a screen", "[e2e]")
         CHECK(lol->out().contains(link)); // all the same: it may be another browser's
         CHECK(text_of(opened) == "1:" + link);
     }
-    SECTION("over ssh there is nobody to see it") {
-        world.set("SSH_CONNECTION=192.0.2.1 5 192.0.2.2 22");
+    SECTION("over ssh there is nobody to see it") { // as in every other test
         auto lol =
             world.start(cwd.path(), {"connect", router.server->base_url(), "work"}, /*pty=*/true);
         REQUIRE(lol.has_value());

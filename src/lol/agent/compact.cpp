@@ -4,6 +4,7 @@
 #include "lol/agent/failover.hpp"
 #include "lol/agent/history.hpp"
 #include "lol/agent/repeat.hpp"
+#include "lol/provider/quirks.hpp"
 #include "lol/tools/todo_list.hpp"
 
 #include <boost/json/serialize.hpp>
@@ -18,6 +19,7 @@
 #include <memory_resource>
 #include <ranges>
 #include <unordered_map>
+#include <utility>
 
 namespace lol::agent {
 
@@ -313,6 +315,12 @@ bool has_reading(const provider::Messages& history) {
     return last_reading(history) < history.size();
 }
 
+std::chrono::minutes cache_life(const provider::Messages& history) {
+    const auto at = last_reading(history);
+    return at < history.size() ? provider::cache_life(history[at].model, history[at].usage)
+                               : std::chrono::minutes{5};
+}
+
 double token_density(const provider::Messages& history, std::int64_t prefix) {
     const auto at = last_reading(history);
     if (at >= history.size()) {
@@ -426,6 +434,31 @@ std::size_t elide_old_tool_output(provider::Messages& history, std::size_t keep_
         discount_usage(history, reading, saved);
     }
     return elided;
+}
+
+bool leave_out_last_output(provider::Messages& history, std::string_view why) {
+    const auto result = [](const provider::Part& part) {
+        return std::holds_alternative<provider::ToolResult>(part);
+    };
+    if (history.empty() || std::ranges::none_of(history.back().parts, result)) {
+        return false;
+    }
+    auto& last = history.edit(history.size() - 1);
+    (void)drop_images(last, "");
+    auto note = std::format("[output left out: {}. The call ran, and what it did stands. Do not "
+                            "read the same text again: take another source or a part of it, or go "
+                            "on without it.]",
+                            why);
+    for (auto& part : last.parts) {
+        if (auto* r = std::get_if<provider::ToolResult>(&part)) {
+            const auto lasts = lasting_in(r->content, false);
+            r->content = std::exchange(note, "[left out too]");
+            if (!lasts.empty()) {
+                r->content += "\n" + lasts;
+            }
+        }
+    }
+    return true;
 }
 
 namespace {
@@ -624,7 +657,7 @@ std::string Pins::goal_with_user_lines() const {
     return std::format("{}\n\n{}", goal, user_lines_block(user_lines));
 }
 
-std::string lasting_in(std::string_view text) {
+std::string lasting_in(std::string_view text, bool was_read) {
     constexpr std::string_view kOpen = "<lol-reminder>";
     constexpr std::string_view kClose = "</lol-reminder>";
     constexpr std::string_view kFromUser = "\u2709 from user: ";
@@ -634,7 +667,7 @@ std::string lasting_in(std::string_view text) {
         const auto stop = end == std::string_view::npos ? text.size() : end + kClose.size();
         const auto block = text.substr(at, stop - at);
         const auto said = block.substr(kOpen.size());
-        if (said.starts_with(kFromUser) || said.starts_with(kPathRules)) {
+        if (!was_read || said.starts_with(kFromUser) || said.starts_with(kPathRules)) {
             out += (out.empty() ? "" : "\n");
             out += block;
             at = stop;
@@ -825,7 +858,7 @@ Compactor::summarise(provider::Messages& history,
     const auto room = cached || budget <= 0 ? 0 : std::max<std::int64_t>(budget - reserved, 1);
     auto request = [&](provider::Messages msgs, std::string_view prompt) {
         msgs = fit_input(std::move(msgs), room);
-        if (!sees) {
+        if (!sees && !cached) { // that model has taken them, and they are in what it has cached
             (void)drop_images(msgs, "[image left out of what is summarised]");
         }
         // The agent's tools ride along for the cache: the answer is text all the same.

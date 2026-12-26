@@ -39,8 +39,8 @@ test('accents do not matter, and equals keep the order they came in', () => {
   expect(names(find([target('Café'), target('cafe')], 'cafe'))).toEqual(['Café', 'cafe']);
 });
 
-test('before anything is typed folders are left out, and it is never endless', () => {
-  const folders = [target('acme/docs', '', '', 'folder')];
+test('before anything is typed what could be started is left out, and it is never endless', () => {
+  const folders = [target('acme/docs', '', '', 'start')];
   expect(find(folders, '')).toEqual([]);
   expect(find(folders, 'docs')).toHaveLength(1);
   const many = Array.from({ length: 90 }, (_, at) => target(`task ${at}`));

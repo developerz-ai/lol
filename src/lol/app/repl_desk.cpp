@@ -72,7 +72,7 @@ std::string spent_text(const Ledger::Totals& t) {
     auto out =
         ui::show::tokens(static_cast<std::uint64_t>(std::max<std::int64_t>(t.tokens, 0))) + " tok";
     if (t.cost_usd) {
-        out += (t.estimated ? " · ~" : " · ") + ui::show::money(*t.cost_usd);
+        out += " · " + ui::show::money(*t.cost_usd, t.estimated);
     }
     return out;
 }
@@ -285,6 +285,7 @@ void ReplDesk::submit(ui::Input input) {
     if (link_ != nullptr) {
         link_->say(typed_text(input));
     }
+    session_.typed(input.pieces); // none for argv's prompt: run_session() stored it
     switch (input.kind) {
     case K::shell:
         shell(input.text);
@@ -720,6 +721,14 @@ void ReplDesk::say_end(const Job& job, const Outcome& outcome) {
         return;
     }
     auto full = report;
+    const bool goes_on = [this] { // a line that waits starts the next run at once
+        const std::scoped_lock lock(mutex_);
+        return std::ranges::any_of(queued_,
+                                   [](const Queued& q) { return q.kind != Queued::Kind::note; });
+    }();
+    if (!goes_on) {
+        full.running = session_.still_running();
+    }
     full.outcome = outcome.exit == Exit::done     ? "done"
                    : outcome.exit == Exit::budget ? "stopped: budget"
                                                   : "stopped";
@@ -1094,14 +1103,14 @@ std::optional<std::size_t> ReplDesk::choose(std::string title,
         say(keys.error().message);
         return std::nullopt;
     }
-    set_picking(true);
     ui::Choice choice{std::move(title), std::move(ends), std::move(options), now};
     // A question of main's waits only so long: the slider must not hide it.
-    const auto picked = ui::run_choice(screen_, **keys, choice, style_, [this] {
-        return picks_.waiting() > 0 || wanted_elsewhere();
-    });
-    screen_.set_frame({});
-    set_picking(false);
+    const auto picked = [&] {
+        const Picking mine{*this};
+        return ui::run_choice(screen_, **keys, choice, style_, [this] {
+            return picks_.waiting() > 0 || wanted_elsewhere();
+        });
+    }();
     if (!picked && picked.error().code != ui::Code::cancelled) {
         say(picked.error().message);
     }
@@ -1164,11 +1173,8 @@ std::expected<ui::ModelChoice, ui::Error> ReplDesk::pick_model(ModelListing list
         return std::unexpected(std::move(keys.error()));
     }
     LeavingKeys leaving(**keys, [this] { return wanted_elsewhere(); });
-    set_picking(true);
-    auto picked = ui::run_model_picker(screen_, leaving, choices, sources, style_);
-    screen_.set_frame({});
-    set_picking(false);
-    return picked;
+    const Picking mine{*this};
+    return ui::run_model_picker(screen_, leaving, choices, sources, style_);
 }
 
 void ReplDesk::set_picking(bool on) {
@@ -1197,10 +1203,11 @@ void ReplDesk::resume(const std::string& args) {
         }
         --index;
     } else if (recent->size() > 1) {
-        set_picking(true);
-        const auto picked =
-            pick_session(screen_, style_, *recent, {}, [this] { return wanted_elsewhere(); });
-        set_picking(false);
+        const auto picked = [&] {
+            const Picking mine{*this};
+            return pick_session(
+                screen_, style_, *recent, {}, [this] { return wanted_elsewhere(); });
+        }();
         if (!picked) {
             say("/resume: " + picked.error().message);
             return;
@@ -1277,9 +1284,15 @@ void ReplDesk::usage() {
                             t.model));
         }
     }
-    if (const auto account = session_.account(); !account.empty()) {
+    const auto provider = session_.models().provider_of(session_.model());
+    const bool answered = session_.models().read_account(provider);
+    if (const auto account = session_.account(); account.empty()) {
+        if (!answered) {
+            lines.push_back(
+                std::format(" account  {} · not known yet, ask again in a moment", provider));
+        }
+    } else {
         lines.push_back(" account  " + account);
-        const auto provider = session_.models().provider_of(session_.model());
         if (const auto reading = session_.account_reading(provider);
             reading && !reading->sources.empty()) {
             auto pool = source_facts(reading->sources);
@@ -1481,9 +1494,9 @@ void ReplDesk::poke_locked() {
     tick_.notify_all();
 }
 
-void ReplDesk::wait_tick(const std::stop_token& stop) {
+void ReplDesk::wait_tick(const std::stop_token& stop, bool owed) {
     std::unique_lock lock(mutex_);
-    const bool moving = has_run_locked() || shell_command_;
+    const bool moving = owed || has_run_locked() || shell_command_;
     (void)tick_.wait_for(lock, stop, moving ? kBusyTick : kIdleTick, [this] { return poked_; });
     poked_ = false;
 }

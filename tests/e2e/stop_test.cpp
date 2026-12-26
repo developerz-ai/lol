@@ -7,10 +7,8 @@
 #include "lol/ui/text.hpp"
 
 #include "support/repl.hpp"
-#include <fcntl.h>
 #include <signal.h> // NOLINT(modernize-deprecated-headers): kill(2)
 #include <sys/stat.h>
-#include <unistd.h>
 
 #include <catch2/catch_test_macros.hpp>
 
@@ -26,7 +24,6 @@ using namespace std::chrono_literals;
 namespace {
 
 constexpr const char* kModel = "claude-e2e-1";
-constexpr auto kQuiet = 1500ms; // long enough for a wake run to have asked the model
 
 // `task` for a worker that works on beside main.
 Call background(const char* id, std::string_view marker) {
@@ -34,12 +31,6 @@ Call background(const char* id, std::string_view marker) {
         id,
         "task",
         std::format(R"({{"role":"worker","prompt":"{}","why":"test","background":true}})", marker)};
-}
-
-// Nothing goes to a model any more, after the `asked` requests it got so far.
-bool stays_quiet(Repl& repl, std::size_t asked) {
-    (void)repl.reads_until(kQuiet, [] { return false; });
-    return repl.asked().size() == asked;
 }
 
 bool ends(const std::filesystem::path& pid_file) {
@@ -71,16 +62,7 @@ public:
         return repl.reads_until(60s, [&] { return std::filesystem::exists(dir_ / "held"); });
     }
 
-    // Opens the pipe only once the script reads it: a plain open would wait for ever if it died.
-    void release() const {
-        int fd = -1;
-        REQUIRE(within(20s, [&] {
-            fd = ::open((dir_ / "go").c_str(), O_WRONLY | O_NONBLOCK | O_CLOEXEC);
-            return fd >= 0;
-        }));
-        CHECK(::write(fd, "go\n", 3) == 3);
-        ::close(fd);
-    }
+    void release() const { REQUIRE(release_fifo(dir_ / "go")); }
 
 private:
     std::filesystem::path dir_;
@@ -236,7 +218,7 @@ TEST_CASE("e2e: Esc on the agents of a failed run pauses it for lol -c too", "[e
     CHECK(repl.quit());
     repl.start({"-c"});
     CHECK(repl.shows("⏸ paused · go"));
-    CHECK(stays_quiet(repl, asked));
+    CHECK(repl.stays_quiet(asked));
     CHECK(repl.quit());
 }
 
@@ -350,7 +332,7 @@ TEST_CASE("e2e: Esc after a failed run stops its background agents", "[e2e]") {
     const auto asked = repl.asked().size();
     repl.esc();
     CHECK(repl.shows("stopped before it finished", 20s));
-    CHECK(stays_quiet(repl, asked)); // its end is no reason to ask the model
+    CHECK(repl.stays_quiet(asked)); // its end is no reason to ask the model
     repl.type("go on");
     CHECK(repl.shows("judge: met"));
     CHECK(repl.quit());
@@ -461,7 +443,7 @@ TEST_CASE("e2e: Esc on a run the background work started leaves nothing that sta
     const auto asked = repl.asked().size();
     repl.esc();
     REQUIRE(repl.shows("⏸ paused"));
-    CHECK(stays_quiet(repl, asked)); // B's end came too
+    CHECK(repl.stays_quiet(asked)); // B's end came too
     CHECK(repl.quit());
     auto db = lol::store::Db::open(repl.world().home() / ".lol" / "lol.db");
     REQUIRE(db.has_value());
@@ -470,7 +452,7 @@ TEST_CASE("e2e: Esc on a run the background work started leaves nothing that sta
     CHECK(stored->status == "paused"); // what /resume and lol -r show
     repl.start({"-c"});
     CHECK(repl.shows("⏸ paused"));
-    CHECK(stays_quiet(repl, asked));
+    CHECK(repl.stays_quiet(asked));
     CHECK(repl.quit());
 }
 

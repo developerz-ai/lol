@@ -31,7 +31,7 @@ struct SseEvent {
 //   }
 //
 // Zero-copy when an event's only `data:` line lies inside one chunk (the common
-// case): `data` then points into that chunk. Otherwise the bytes are copied into
+// case): `data` then points into that chunk. Otherwise the bytes are copied, once, into
 // buffers that keep their capacity, so after warm-up the parser never allocates.
 // Handles LF, CRLF and lone CR line ends, CR/LF split across chunks, comments,
 // multi-line data, fields without a colon, partial lines across reads, and one leading
@@ -57,20 +57,23 @@ public:
     [[nodiscard]] std::expected<std::optional<SseEvent>, Error> finish();
 
 private:
+    // `stable`: `line` is part of the fed chunk; else it is line_, whose buffer may be taken.
     std::optional<SseEvent> process_line(std::string_view line, bool stable);
     std::optional<SseEvent> dispatch();
     void reset_event();
     void materialize_data();
+    [[nodiscard]] std::string_view data() const noexcept; // the event's, so far
     [[nodiscard]] bool over_limit(std::size_t line) const noexcept;
     bool skip_bom(); // true once the stream start is past any BOM
 
     std::string_view in_;
     std::size_t pos_ = 0;
     std::size_t max_event_;
-    std::pmr::string line_;  // partial line carried across chunks
-    std::pmr::string data_;  // joined data when it can't be a view into the chunk
-    std::pmr::string event_; // current `event:` value
-    std::pmr::string id_;    // last event id
+    std::pmr::string line_;     // partial line carried across chunks
+    std::pmr::string data_;     // joined data, from data_from_ on, when it can't be a view
+    std::pmr::string event_;    // current `event:` value
+    std::pmr::string id_;       // last event id
+    std::size_t data_from_ = 0; // past the `data: ` of a line whose buffer was taken
     std::string_view data_view_;
     std::size_t data_lines_ = 0;
     bool data_in_buffer_ = false;

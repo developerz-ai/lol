@@ -20,7 +20,18 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size
             if (span.begin > span.end || span.end > text.size()) {
                 __builtin_trap(); // a span is always a slice of the text searched
             }
-            (void)em::reindent(text.substr(span.begin, span.end - span.begin), old, old);
+            auto matched = text.substr(span.begin, span.end - span.begin);
+            (void)em::reindent(matched, old, old);
+            if (m->rung == em::Rung::trailing_ws || m->rung == em::Rung::whitespace) {
+                // Nothing changed: the file's own bytes, but for a line break it may end without.
+                const auto kept = em::keep_blanks(matched, old, old, old).value_or("");
+                std::string_view same = kept;
+                same.remove_suffix(same.ends_with('\n') ? 1 : 0);
+                matched.remove_suffix(matched.ends_with('\n') ? 1 : 0);
+                if (same != matched) {
+                    __builtin_trap();
+                }
+            }
         }
     }
     (void)em::miss_hint(text, old, old);

@@ -7,6 +7,7 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <array>
 #include <cstdlib>
 #include <format>
 #include <optional>
@@ -141,6 +142,63 @@ private:
 
 } // namespace
 
+TEST_CASE("ui repl: nobody writes between the editor's last redraw and the end of its row",
+          "[ui][pty]") {
+    struct Case {
+        long key;
+        Repl::KeyAction action;
+        std::string_view input;
+        std::string_view drawn; // the editor's next redraw
+        bool last;
+    };
+
+    using enum Repl::KeyAction;
+    static constexpr std::array kCases{
+        Case{13, pass, "hi", "hi", true},
+        Case{13, pass, "hi\\", "hi\n", false}, // Enter as a line break
+        Case{13, enter, "/fe", "/fe", true},
+        Case{3, pass, "hi", "", true}, // Ctrl-C clears it
+        Case{3, quit, "", "", true},
+        Case{4, pass, "", "", true}, // Ctrl-D
+        Case{4, pass, "hi", "hi", false},
+        Case{27, pass, "hi", "", false}, // Esc clears it and stays
+        Case{'x', pass, "hi", "hix", false},
+    };
+    // In a process of its own, as isocline's state is the process's.
+    test::PtyChild child{24, 60, [] {
+                             test::VtSink sink{24, 60};
+                             Screen screen{sink, {.size = {.rows = 24, .cols = 60}, .style = {}}};
+                             EchoHandler handler{screen};
+                             Pastes pastes;
+                             auto repl = Repl::create(screen, handler, pastes, {.color = false});
+                             if (!repl || !screen.open(1)) {
+                                 return 100;
+                             }
+                             int nth = 0;
+                             for (const auto& c : kCases) {
+                                 ++nth;
+                                 if (!screen.begin_input()) {
+                                     return 100;
+                                 }
+                                 (*repl)->after_key(c.key, c.action, c.input);
+                                 if ((*repl)->on_draw(c.drawn, 1) == 0) {
+                                     return 100;
+                                 }
+                                 (*repl)->on_drawn(1, {.row = 0, .col = 2});
+                                 const auto writes = sink.writes();
+                                 const V line{"a line"};
+                                 const bool waits = screen.print(line) && sink.writes() == writes;
+                                 if (waits != c.last || !screen.end_input() ||
+                                     sink.writes() == writes) {
+                                     return nth;
+                                 }
+                             }
+                             return 0;
+                         }};
+    REQUIRE(child.ok());
+    CHECK(child.wait_exit() == 0); // else the case that failed, from 1
+}
+
 TEST_CASE("ui repl: typing while busy queues; Esc interrupts; keys reach the app; Ctrl-C ×2 quits",
           "[ui][pty][slow]") {
     test::PtyChild child{
@@ -162,7 +220,7 @@ TEST_CASE("ui repl: typing while busy queues; Esc interrupts; keys reach the app
             }
             (*repl)->set_completions({.commands = {{.name = "feature"}, {.name = "planx"}}});
             (*repl)->remember("from\tthe shell"); // the editor cannot show a tab: its mark can
-            // Nor a line this long, and behind a mark it would be no command any more: left out.
+            // Nor a line this long: its name stays in front of the mark, so it is a command still.
             (*repl)->remember("/feature " + std::string(1000, 'x'));
             if (!(*repl)->run()) {
                 return 13;
@@ -226,7 +284,9 @@ TEST_CASE("ui repl: typing while busy queues; Esc interrupts; keys reach the app
     REQUIRE(child.wait_raw());
     child.type("\x1b[A"); // it is queued, so it is taken back first
     REQUIRE(seen("[recall hello]", std::chrono::seconds{10}, child.output().find("[queued 3")));
-    child.type("\x1b[A\x1b[A\r"); // `hello again`, then what the shell gave, whole behind its mark
+    child.type("\x1b[A\x1b[A"); // `hello again`, then the long command
+    REQUIRE(seen("❯ /feature [pasted\u00a0#2:\u00a01000\u00a0characters]"));
+    child.type("\x1b[A\r"); // what the shell gave, whole behind its mark
     REQUIRE(seen("[queued 4: prompt from    the shell]"));
     REQUIRE(child.wait_raw());
 

@@ -60,7 +60,7 @@ if [ "$(cat "$VCPKG_ROOT/.lol-bootstrapped" 2>/dev/null)" != "$baseline" ] || [ 
     echo "$baseline" >"$VCPKG_ROOT/.lol-bootstrapped"
 fi
 
-cmake --preset dist-linux -DVCPKG_OVERLAY_TRIPLETS="$PWD/ci/triplets" -DLOL_VERSION_STRING="$LOL_VERSION"
+cmake --preset dist-linux -DLOL_VERSION_STRING="$LOL_VERSION"
 # lol only: the kernel bench in this preset is graded elsewhere (bench/run.sh, CI's kernel bench).
 ccache --zero-stats >/dev/null
 cmake --build --preset dist-linux --target lol

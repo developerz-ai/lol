@@ -7,6 +7,7 @@
 #include "lol/config/host_order.hpp"
 #include "lol/store/kv.hpp"
 #include "lol/store/sessions.hpp"
+#include "lol/store/typed.hpp"
 #include "lol/store/usage.hpp"
 #include "lol/tools/todo_list.hpp"
 
@@ -18,6 +19,7 @@
 #include <charconv>
 #include <chrono>
 #include <format>
+#include <iterator>
 #include <utility>
 
 namespace lol::app {
@@ -28,6 +30,8 @@ namespace asio = boost::asio;
 namespace {
 
 constexpr std::size_t kOtherGoalShown = 80; // of what another lol here works on
+// A longer line is a file, not something to send again: its session has it.
+constexpr std::size_t kTypedKept = std::size_t{256} << 10U;
 
 } // namespace
 
@@ -190,15 +194,8 @@ void Session::tell_of_others() {
 }
 
 std::size_t Session::first_not_held(std::span<const store::Session> recent) {
-    const std::scoped_lock lock(db_mutex_);
-    const auto held = store::sessions::held(*db_, paths_.locks());
-    if (!held) {
-        log::warn("sessions held: {}", held.error().message);
-        return 0;
-    }
-    const auto it = std::ranges::find_if(recent, [&](const store::Session& s) {
-        return std::ranges::none_of(*held, [&](const store::Session& h) { return h.id == s.id; });
-    });
+    const auto it = std::ranges::find_if(
+        recent, [&](const store::Session& s) { return !open_elsewhere(s.id); });
     return it == recent.end() ? 0 : static_cast<std::size_t>(it - recent.begin());
 }
 
@@ -565,13 +562,91 @@ void Session::save_work(std::string_view status) {
     auto work = work_state();
     const std::scoped_lock lock(db_mutex_);
     work.sent = saved_sent_; // the stored messages' own, whatever was sent since
-    auto ok = store::sessions::set_run(*db_, session_id_, to_json(work));
-    if (ok && !status.empty()) {
-        ok = store::sessions::set_status(*db_, session_id_, scrubber_->scrub(status));
-    }
-    if (!ok) {
+    const auto save = [&]() -> store::Result<void> {
+        auto txn = store::Txn::begin(*db_);
+        if (!txn) {
+            return std::unexpected(txn.error());
+        }
+        auto ok = store::sessions::set_run(*db_, session_id_, to_json(work));
+        if (ok && !status.empty()) {
+            ok = store::sessions::set_status(*db_, session_id_, scrubber_->scrub(status));
+        }
+        return ok ? txn->commit() : ok;
+    };
+    if (const auto ok = save(); !ok) {
         log::warn("saving the run: {}", ok.error().message);
+        return;
     }
+    store_typed();
+}
+
+void Session::typed(std::span<const ui::Pastes::Piece> line) {
+    std::size_t size = 0;
+    for (const auto& piece : line) {
+        size += piece.text.size();
+    }
+    if (size < 2 || size > kTypedKept) { // the prompt's history has none of one letter either
+        return;
+    }
+    auto json = typed_to_json(line, *scrubber_);
+    const std::scoped_lock lock(typed_mutex_);
+    typed_.push_back(std::move(json));
+}
+
+void Session::store_typed() {
+    const auto lines = [this] {
+        const std::scoped_lock lock(typed_mutex_);
+        return std::exchange(typed_, {});
+    }();
+    if (lines.empty()) {
+        return;
+    }
+    const auto save = [&]() -> store::Result<std::vector<std::int64_t>> {
+        auto txn = store::Txn::begin(*db_);
+        if (!txn) {
+            return std::unexpected(txn.error());
+        }
+        std::vector<std::int64_t> ids;
+        for (const auto& line : lines) {
+            const auto id = store::typed::add(*db_, session_id_, typed_repo_, line);
+            if (!id) {
+                return std::unexpected(id.error());
+            }
+            ids.push_back(*id);
+        }
+        if (auto ok = txn->commit(); !ok) {
+            return std::unexpected(ok.error());
+        }
+        return ids;
+    };
+    const auto ids = save();
+    if (!ids) { // these are lost to a later ↑: lol.db may have had no room for their table
+        log::warn("typed lines: {}", ids.error().message);
+        return;
+    }
+    launch_.own_typed.insert(launch_.own_typed.end(), ids->begin(), ids->end());
+}
+
+std::vector<std::vector<ui::Pastes::Piece>> Session::typed_before() {
+    const std::scoped_lock lock(db_mutex_);
+    const auto stored = store::typed::lines(*db_, typed_repo_, launch_.own_typed);
+    if (!stored) {
+        log::warn("typed lines: {}", stored.error().message);
+        return {};
+    }
+    std::vector<std::vector<ui::Pastes::Piece>> out;
+    out.reserve(stored->size());
+    for (const auto& json : *stored) {
+        if (auto line = typed_from_json(json)) {
+            out.push_back(std::move(*line));
+        }
+    }
+    return out;
+}
+
+std::vector<std::int64_t> Session::own_typed() {
+    const std::scoped_lock lock(db_mutex_);
+    return launch_.own_typed;
 }
 
 void Session::title_session(std::string_view line) {
@@ -690,6 +765,7 @@ bool Session::save_messages(const provider::Messages& history,
     saved_messages_ = history.size();
     saved_last_ = history.empty() ? provider::Message{} : history.back();
     compacted_ = false;
+    store_typed();
     return true;
 }
 

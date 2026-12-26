@@ -5,6 +5,7 @@
 #include "lol/app/worktree_trash.hpp"
 
 #include <fcntl.h>
+#include <sys/stat.h>
 
 #include <algorithm>
 #include <chrono>
@@ -29,6 +30,22 @@ using worktrees::main_checkout;
 using worktrees::trim;
 
 namespace {
+
+// A worktree nobody has committed in for this long after it was made is one that was given up: a
+// worker that failed at once, a name typed and forgotten.
+constexpr std::chrono::days kGivenUp{14};
+
+// How long ago HEAD last moved in the worktree at `tree`: its making, a switch, a commit. Not the
+// index: a look at the status writes that. nullopt = not known.
+std::optional<std::chrono::system_clock::duration> head_still_for(
+    const fs::path& tree, std::chrono::system_clock::time_point now, const RunCommand& run) {
+    const auto git_dir = worktrees::rev_parse_path(run, tree, "--git-dir");
+    struct stat st{};
+    if (!git_dir || !*git_dir || ::stat((**git_dir / "logs" / "HEAD").c_str(), &st) != 0) {
+        return std::nullopt;
+    }
+    return now - std::chrono::system_clock::from_time_t(st.st_mtim.tv_sec);
+}
 
 // The first file in the ignored `rel` (a dir ends with '/') that nothing proves is no only copy;
 // nullopt when every file in it is proven.
@@ -145,7 +162,11 @@ std::expected<std::optional<std::string>, Error> keep_reason(const fs::path& rep
         return std::optional<std::string>{
             std::format("{} is not merged into {}", wt.branch, *base)};
     }
-    if (!worktrees::has_own_commits(wt.path, wt.branch, run)) {
+    if (const auto begun = worktrees::work_begun(wt.path, wt.branch, run);
+        begun != worktrees::Begun::yes &&
+        (begun == worktrees::Begun::unknown ||
+         head_still_for(wt.path, options.now, run)
+                 .value_or(std::chrono::system_clock::duration::zero()) < kGivenUp)) {
         return std::optional<std::string>{std::format(
             "{} has no commits of its own yet: work not started is not merged", wt.branch)};
     }

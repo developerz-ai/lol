@@ -1,5 +1,6 @@
 #pragma once
 
+#include "lol/os/process.hpp"
 #include "lol/store/clock.hpp"
 #include "lol/store/paths.hpp"
 
@@ -111,12 +112,22 @@ inline constexpr int kLowestNice = 19;
 // connects as it would have, and says why if it cannot.
 class Prewarm {
 public:
-    Prewarm(net::HttpsClient& client, boost::asio::io_context& io, std::string url);
+    // `since_boot`: the clock of again(); tests pass a fake.
+    Prewarm(net::HttpsClient& client,
+            boost::asio::io_context& io,
+            std::string url,
+            std::function<std::chrono::nanoseconds()> since_boot = os::since_boot);
     ~Prewarm();
     Prewarm(const Prewarm&) = delete;
     Prewarm& operator=(const Prewarm&) = delete;
     Prewarm(Prewarm&&) = delete;
     Prewarm& operator=(Prewarm&&) = delete;
+
+    // The user types, and `url` is where the next request goes: /model may have changed it. Most
+    // model APIs closed the connection of the start 15 s after it. Warms once more, unless one is
+    // pooled, a warm is under way or, to the same url, opened one in the last 10 s or failed (no
+    // network: the request will say so). Cheap enough for every key. Any thread.
+    void again(std::string url);
 
     // Cancels a warm still in flight (the run ended); the destructor does it too. Any thread.
     void cancel();

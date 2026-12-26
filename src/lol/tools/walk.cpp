@@ -3,6 +3,7 @@
 #include "lol/config/config.hpp"
 #include "lol/config/env.hpp"
 #include "lol/os/file.hpp"
+#include "lol/simd/utf8.hpp"
 #include "lol/tools/fs.hpp"
 #include "lol/tools/workers.hpp"
 
@@ -28,7 +29,6 @@
 #include <stop_token>
 #include <string>
 #include <system_error>
-#include <unordered_set>
 #include <utility>
 
 namespace lol::tools::search {
@@ -113,159 +113,76 @@ bool match_class(std::string_view p, std::size_t& i, char c, bool& hit) {
     return true;
 }
 
-// Failed (pattern rest, path rest) pairs, keyed by their remaining lengths: every recursive call
-// gets a suffix of the original pattern and path, so a pair is tried at most once and many stars
-// cost O(pattern × path), never a combinatorial retry.
-class Memo {
-public:
-    explicit Memo(std::size_t path_size) : cols_(path_size + 1) {}
-
-    [[nodiscard]] bool failed(std::string_view p, std::string_view s) const {
-        return failed_.contains(key(p, s));
+// Whether the pattern's element at p[i] (a character, `?`, a class, an escape) takes `c`; moves i
+// past it.
+bool takes(std::string_view p, std::size_t& i, char c) {
+    if (p[i] == '[') {
+        bool hit = false;
+        if (match_class(p, i, c, hit)) {
+            return hit;
+        }
     }
-
-    void fail(std::string_view p, std::string_view s) { failed_.insert(key(p, s)); }
-
-private:
-    [[nodiscard]] std::size_t key(std::string_view p, std::string_view s) const {
-        return (p.size() * cols_) + s.size();
+    const bool any = p[i] == '?';
+    if (p[i] == '\\' && i + 1 < p.size()) {
+        ++i;
     }
-
-    std::size_t cols_;
-    std::unordered_set<std::size_t> failed_;
-};
-
-bool wm(std::string_view p, std::string_view s, Memo& memo);
-
-bool wm_once(std::string_view p, std::string_view s, Memo& memo) {
-    if (memo.failed(p, s)) {
-        return false;
-    }
-    if (wm(p, s, memo)) {
-        return true;
-    }
-    memo.fail(p, s);
-    return false;
+    const char literal = p[i++];
+    return any || literal == c;
 }
 
-bool wm(std::string_view p, std::string_view s, Memo& memo) {
+// One segment of a pattern against one of a path: `*` is any run of characters. A miss goes back to
+// the last star alone: what an earlier one could take more of, that one can too.
+bool segment_match(std::string_view p, std::string_view s) {
     std::size_t pi = 0;
     std::size_t si = 0;
-    while (pi < p.size()) {
-        const char c = p[pi];
-        if (c == '*') {
-            std::size_t q = pi;
-            while (q < p.size() && p[q] == '*') {
-                ++q;
-            }
-            const bool segment = (pi == 0 || p[pi - 1] == '/') && (q == p.size() || p[q] == '/');
-            if (q - pi >= 2 && segment) {
-                if (q == p.size()) {
-                    return true; // trailing "**": everything below
-                }
-                const auto rest = p.substr(q + 1); // "**/" = zero or more directories
-                for (std::size_t k = si;;) {
-                    if (wm_once(rest, s.substr(k), memo)) {
-                        return true;
-                    }
-                    const auto slash = s.find('/', k);
-                    if (slash == std::string_view::npos) {
-                        return false;
-                    }
-                    k = slash + 1;
-                }
-            }
-            const auto rest = p.substr(q);
-            for (std::size_t k = si;; ++k) {
-                if (wm_once(rest, s.substr(k), memo)) {
-                    return true;
-                }
-                if (k >= s.size() || s[k] == '/') {
-                    return false;
-                }
-            }
-        }
-        if (si >= s.size()) {
-            return false;
-        }
-        if (c == '?') {
-            if (s[si] == '/') {
-                return false;
-            }
-            ++pi;
-            ++si;
-            continue;
-        }
-        if (c == '[') {
-            bool hit = false;
-            if (match_class(p, pi, s[si], hit)) {
-                if (!hit) {
-                    return false;
-                }
-                ++si;
-                continue;
-            }
-        }
-        char lit = c;
-        if (c == '\\' && pi + 1 < p.size()) {
-            lit = p[++pi];
-        }
-        if (lit != s[si]) {
-            return false;
-        }
-        ++pi;
-        ++si;
-    }
-    return si == s.size();
-}
-
-// A pattern of literals, `*` and `?` only: `*` never crosses '/', so pattern and path have the
-// same segments, each matched alone by the classic one-star backtrack, with no memo to allocate.
-// That is every common .gitignore line; `**`, classes and escapes take wm().
-bool simple_pattern(std::string_view p) noexcept {
-    return p.find("**") == std::string_view::npos &&
-           p.find_first_of("[\\") == std::string_view::npos;
-}
-
-bool segment_match(std::string_view p, std::string_view s) noexcept {
-    std::size_t pi = 0;
-    std::size_t si = 0;
-    std::size_t star = std::string_view::npos;
+    std::size_t star = std::string_view::npos; // after it in the pattern
     std::size_t mark = 0;
     while (si < s.size()) {
         // The star first: a literal `*` in the name must not use it up as an equal character.
         if (pi < p.size() && p[pi] == '*') {
-            star = pi++;
+            star = ++pi;
             mark = si;
-        } else if (pi < p.size() && (p[pi] == '?' || p[pi] == s[si])) {
-            ++pi;
+            continue;
+        }
+        if (pi < p.size() && takes(p, pi, s[si])) {
             ++si;
-        } else if (star != std::string_view::npos) {
-            pi = star + 1;
-            si = ++mark;
-        } else {
+            continue;
+        }
+        if (star == std::string_view::npos) {
             return false;
         }
+        pi = star;
+        si = ++mark;
     }
-    while (pi < p.size() && p[pi] == '*') {
-        ++pi;
-    }
-    return pi == p.size();
+    return p.find_first_not_of('*', pi) == std::string_view::npos;
 }
 
-bool simple_match(std::string_view p, std::string_view s) noexcept {
-    for (;;) {
-        const auto ps = p.find('/');
-        const auto ss = s.find('/');
-        if (!segment_match(p.substr(0, ps), s.substr(0, ss))) {
-            return false;
-        }
-        if (ps == std::string_view::npos || ss == std::string_view::npos) {
-            return ps == ss;
-        }
-        p.remove_prefix(ps + 1);
-        s.remove_prefix(ss + 1);
+// The segments of a pattern or a path still to come.
+struct Segments {
+    std::string_view text;
+    bool more = true;
+
+    // The first of them ends at `end`, before a '/' or a pattern's `\/`: the rest.
+    [[nodiscard]] Segments after(std::size_t end) const {
+        return end >= text.size()
+                   ? Segments{.text = {}, .more = false}
+                   : Segments{.text = text.substr(end + (text[end] == '\\' ? 2 : 1))};
     }
+};
+
+// Where the first segment of a pattern ends: a '/' in a class is part of the class.
+std::size_t pattern_segment(std::string_view p) {
+    const auto slash = std::min(p.find('/'), p.size());
+    if (p.substr(0, slash).find_first_of("[\\") == std::string_view::npos) {
+        return slash;
+    }
+    for (std::size_t i = 0; i < p.size();) {
+        if (p[i] == '/' || p.substr(i).starts_with("\\/")) {
+            return i;
+        }
+        (void)takes(p, i, '/');
+    }
+    return p.size();
 }
 
 std::string_view basename(std::string_view rel) {
@@ -322,19 +239,33 @@ std::filesystem::path git_common_dir(const std::filesystem::path& tree) {
     return common.empty() ? own : (own / common).lexically_normal();
 }
 
+constexpr std::array<const char*, 3> kIgnoreFiles{".gitignore", ".ignore", ".rgignore"};
+
 struct Scope {
     IgnoreRules rules;
     std::string lead;      // prepended to the walk-relative path (scopes above the walk root)
     std::size_t strip = 0; // walk-relative prefix length removed (scopes inside the walk)
+    std::size_t kind = 0;  // of its file, in kIgnoreFiles
 };
 
-// The scopes in force in one directory, innermost first, shared with every directory below it.
+// The scopes in force in one directory, shared with every directory below it: by kind, the last
+// first, and of one kind the innermost first. The first with a verdict decides.
 struct ScopeChain {
     Scope scope;
     std::shared_ptr<const ScopeChain> outer;
 };
 
 using Scopes = std::shared_ptr<const ScopeChain>;
+
+// `scopes` with one more, of a directory further in.
+Scopes with_scope(const Scopes& scopes, Scope scope) {
+    if (!scopes || scopes->scope.kind <= scope.kind) {
+        return std::make_shared<const ScopeChain>(
+            ScopeChain{.scope = std::move(scope), .outer = scopes});
+    }
+    return std::make_shared<const ScopeChain>(
+        ScopeChain{.scope = scopes->scope, .outer = with_scope(scopes->outer, std::move(scope))});
+}
 
 // `buf` is the caller's scratch for scopes above the walk root (their lead is prepended), so a
 // lookup allocates only while the buffer grows.
@@ -412,10 +343,6 @@ unsigned char type_of(int dir, const char* name, unsigned char listed) {
     return S_ISDIR(st.st_mode) ? DT_DIR : (S_ISREG(st.st_mode) ? DT_REG : DT_LNK);
 }
 
-// The files a directory hides others with: git's, and `.ignore`, which every search tool since ag
-// reads and which wins over it.
-constexpr std::array<const char*, 2> kIgnoreFiles{".gitignore", ".ignore"};
-
 // `outer` with the rules of the directory just listed. `strip`: how much of a walk-relative path
 // leads to it.
 Scopes with_own_rules(Scopes outer, int dir, const Listing& listing, std::size_t strip) {
@@ -432,9 +359,8 @@ Scopes with_own_rules(Scopes outer, int dir, const Listing& listing, std::size_t
         }
         auto rules = rules_from(UniqueFd(::openat(dir, kIgnoreFiles.at(i), kIgnoreOpen)));
         if (!rules.empty()) {
-            outer = std::make_shared<const ScopeChain>(
-                ScopeChain{.scope = Scope{.rules = std::move(rules), .lead = {}, .strip = strip},
-                           .outer = std::move(outer)});
+            outer = with_scope(
+                outer, Scope{.rules = std::move(rules), .lead = {}, .strip = strip, .kind = i});
         }
     }
     return outer;
@@ -545,10 +471,14 @@ public:
             load_ancestors();
             if (opt_.root_may_be_ignored && root_ignored()) {
                 WalkStats none;
-                none.ignored.resize(opt_.name_ignored ? 1 : 0);
+                if (opt_.name_ignored) {
+                    none.ignored.add("");
+                }
                 return none;
             }
             scopes = chained();
+            rg_differs_ = std::ranges::any_of(ancestors_,
+                                              [](const Scope& s) { return s.rules.rg_differs(); });
         }
         // Lane 0 is the calling thread's; helpers come from the blocking pool, bounded by the
         // cores (and by `threads` when the caller asks for fewer).
@@ -572,9 +502,8 @@ public:
         stats.peak_ahead = peak_ahead_.load();
         stats.unreadable = unreadable_.load();
         stats.pruned = std::move(pruned_);
-        std::ranges::sort(stats.pruned);
         stats.ignored = std::move(ignored_);
-        std::ranges::sort(stats.ignored);
+        stats.rg_differs = rg_differs_.load();
         return stats;
     }
 
@@ -604,7 +533,7 @@ private:
         return std::string(path.substr(root.size() + 1));
     }
 
-    // The ancestors' scopes, the innermost first.
+    // The ancestors' scopes as a chain.
     [[nodiscard]] Scopes chained() const {
         Scopes scopes;
         for (const auto& s : ancestors_) {
@@ -658,17 +587,19 @@ private:
             }
         }
         for (const auto& dir : std::views::reverse(chain)) {
-            for (const auto name : kIgnoreFiles) {
-                auto rules = load_rules(dir / name);
+            for (std::size_t kind = 0; kind < kIgnoreFiles.size(); ++kind) {
+                auto rules = load_rules(dir / kIgnoreFiles.at(kind));
                 if (!rules.empty()) {
-                    ancestors_.push_back(Scope{.rules = std::move(rules), .lead = lead_of(dir)});
+                    ancestors_.push_back(
+                        Scope{.rules = std::move(rules), .lead = lead_of(dir), .kind = kind});
                 }
             }
         }
+        std::ranges::stable_sort(ancestors_, {}, &Scope::kind); // the last with a verdict decides
     }
 
     // Whether the root or a directory between it and the repo is ignored by the ancestor scopes,
-    // judged as the walk judges a directory it meets (innermost scope with a verdict wins).
+    // judged as the walk judges a directory it meets.
     [[nodiscard]] bool root_ignored() const {
         auto depth_of = [](std::string_view lead) {
             return static_cast<std::size_t>(std::ranges::count(lead, '/'));
@@ -897,12 +828,19 @@ private:
         auto scopes = std::move(task.scopes);
         const bool obey = opt_.rules != Rules::none;
         if (obey) {
+            const auto outer = scopes;
             scopes = with_own_rules(
                 std::move(scopes), dir.get(), listing, at_root ? 0 : task.rel.size() + 1);
+            for (const auto* in = scopes == outer ? nullptr : scopes.get(); in != nullptr;
+                 in = in->outer.get()) {
+                if (in->scope.rules.rg_differs()) {
+                    rg_differs_.store(true);
+                }
+            }
         }
         std::vector<Node::Item> items;
-        std::vector<std::string> pruned;
-        std::vector<std::string> ignored;
+        FirstFew pruned;
+        FirstFew ignored;
         std::string names;
         std::string lead_buf; // ignored_in's scratch
         // One buffer for every child's path: the directory's own, then each name in turn.
@@ -930,7 +868,7 @@ private:
                 }
                 if (obey && ignored_in(scopes, rel, true, lead_buf)) {
                     if (gate == Enter::named && opt_.name_ignored) {
-                        ignored.push_back(rel + "/");
+                        ignored.add(rel + "/");
                     }
                     return true;
                 }
@@ -939,7 +877,7 @@ private:
                         return true;
                     }
                     if (prunable_name(name) && !tracked(&Tracked::dirs, rel)) {
-                        pruned.push_back(rel);
+                        pruned.add(rel);
                         return true;
                     }
                 }
@@ -952,7 +890,7 @@ private:
                     return true;
                 }
                 if (hidden) {
-                    ignored.push_back(rel);
+                    ignored.add(rel);
                     return true;
                 }
                 if (opt_.mtime || opt_.over > 0) {
@@ -982,10 +920,10 @@ private:
         }
         // What can fail (the lists, building each task) is done before any child is published: a
         // worker may hold a queued child from then on.
-        if (!pruned.empty() || !ignored.empty()) {
+        if (pruned.count + ignored.count > 0) {
             const std::scoped_lock lock(said_m_);
-            std::ranges::move(pruned, std::back_inserter(pruned_));
-            std::ranges::move(ignored, std::back_inserter(ignored_));
+            pruned_.add(pruned);
+            ignored_.add(ignored);
         }
         // Last pushed is taken first by this worker: queued in reverse, so the first subdirectory
         // (the one the emitting thread waits for next) is listed first.
@@ -1099,7 +1037,7 @@ private:
     UniqueFd root_fd_;
     std::vector<std::string> skip_;       // below the root, relative to it
     std::vector<std::string> skip_files_; // lol_state_files(): never listed
-    std::vector<Scope> ancestors_;        // the outermost first
+    std::vector<Scope> ancestors_;        // by kind, of one kind the outermost first
     Node root_;
     std::vector<std::unique_ptr<Lane>> lanes_;
     std::atomic<std::size_t> pending_{0}; // tasks queued or being done
@@ -1109,8 +1047,9 @@ private:
     std::atomic<std::size_t> held_{0};       // entries listed and not yet emitted
     std::atomic<std::size_t> peak_ahead_{0}; // the most held_ reached
     std::mutex said_m_;
-    std::vector<std::string> pruned_;
-    std::vector<std::string> ignored_;
+    FirstFew pruned_;
+    FirstFew ignored_;
+    std::atomic<bool> rg_differs_{false};
     std::atomic<std::size_t> asleep_{0};
     std::mutex idle_m_;
     std::condition_variable idle_;
@@ -1121,12 +1060,39 @@ private:
 
 } // namespace
 
+// The same walk as segment_match, a segment for a character and `**` for the star: at worst the
+// pattern's length times the path's, and nothing allocated.
 bool wildmatch(std::string_view pattern, std::string_view path) {
-    if (simple_pattern(pattern)) {
-        return simple_match(pattern, path);
+    Segments p{.text = pattern};
+    Segments s{.text = path};
+    std::optional<Segments> star; // after the last `**/`
+    Segments mark{};              // where it has taken up to
+    while (s.more) {
+        const auto end = p.more ? pattern_segment(p.text) : 0;
+        const auto want = p.text.substr(0, end);
+        if (p.more && want.size() > 1 && want.find_first_not_of('*') == std::string_view::npos) {
+            star = p.after(end);
+            if (!star->more) {
+                return true; // everything below
+            }
+            p = *star;
+            mark = s;
+            continue;
+        }
+        const auto slash = std::min(s.text.find('/'), s.text.size());
+        if (p.more && segment_match(want, s.text.substr(0, slash))) {
+            p = p.after(end);
+            s = s.after(slash);
+            continue;
+        }
+        if (!star) {
+            return false;
+        }
+        p = *star;
+        mark = mark.after(std::min(mark.text.find('/'), mark.text.size()));
+        s = mark;
     }
-    Memo memo(path.size());
-    return wm(pattern, path, memo);
+    return !p.more;
 }
 
 namespace {
@@ -1313,6 +1279,7 @@ IgnoreRules IgnoreRules::parse(std::string_view text) {
         if (line.empty() || line.front() == '#') {
             continue;
         }
+        out.rg_differs_ = out.rg_differs_ || line == "!" || line.contains("[:");
         Rule r;
         if (line.front() == '!') {
             r.negate = true;
@@ -1354,8 +1321,8 @@ IgnoreRules IgnoreRules::parse(std::string_view text) {
     return out;
 }
 
-bool IgnoreRules::hit(const Rule& rule, std::string_view rel) {
-    auto subject = rule.anchored ? rel : basename(rel);
+bool IgnoreRules::hit(const Rule& rule, std::string_view rel, std::string_view name) {
+    auto subject = rule.anchored ? rel : name;
     switch (rule.shape) {
     case Shape::literal:
         return subject == rule.fixed;
@@ -1374,11 +1341,12 @@ bool IgnoreRules::hit(const Rule& rule, std::string_view rel) {
 }
 
 std::optional<bool> IgnoreRules::match(std::string_view rel, bool is_dir) const {
+    const auto name = basename(rel);
     for (const auto& rule : std::views::reverse(rules_)) {
         if (rule.dir_only && !is_dir) {
             continue;
         }
-        if (hit(rule, rel)) {
+        if (hit(rule, rel, name)) {
             return !rule.negate;
         }
     }
@@ -1456,6 +1424,10 @@ std::filesystem::path git_dir(const std::filesystem::path& tree) {
     return line.starts_with(kMark) ? tree / line.substr(kMark.size()) : std::filesystem::path();
 }
 
+std::span<const char* const> ignore_files() noexcept {
+    return kIgnoreFiles;
+}
+
 std::filesystem::path enclosing_repo(const std::filesystem::path& dir) {
     std::error_code ec;
     for (auto d = dir;; d = d.parent_path()) {
@@ -1487,23 +1459,69 @@ WalkStats walk(const WalkOptions& options, const std::function<bool(const WalkEn
     return Walker(options, on_file).run();
 }
 
-std::string pruned_note(const std::vector<std::string>& pruned) {
-    if (pruned.empty()) {
+void FirstFew::add(std::string_view name) {
+    ++count;
+    if (names.size() < kNamed || name < names.back()) {
+        names.emplace(std::ranges::upper_bound(names, name), name);
+        names.resize(std::min(names.size(), kNamed));
+    }
+}
+
+void FirstFew::add(const FirstFew& more) {
+    const auto unnamed = more.count - more.names.size();
+    for (const auto& name : more.names) {
+        add(name);
+    }
+    count += unnamed;
+}
+
+std::string FirstFew::list() const {
+    std::string out;
+    for (const auto& name : names) {
+        out += out.empty() ? "" : ", ";
+        out += name;
+    }
+    return count > names.size() ? std::format("{} and {} more", out, count - names.size()) : out;
+}
+
+namespace {
+
+bool newer(std::int64_t a_ns, std::string_view a, std::int64_t b_ns, std::string_view b) noexcept {
+    return a_ns != b_ns ? a_ns > b_ns : a < b;
+}
+
+constexpr auto kNewestFirst = [](const NewestFiles::File& a, const NewestFiles::File& b) {
+    return newer(a.mtime_ns, a.path, b.mtime_ns, b.path);
+};
+
+} // namespace
+
+void NewestFiles::add(std::string_view path, std::int64_t mtime_ns) {
+    ++seen_;
+    if (heap_.size() >= most_) {
+        if (!newer(mtime_ns, path, heap_.front().mtime_ns, heap_.front().path)) {
+            return;
+        }
+        std::ranges::pop_heap(heap_, kNewestFirst);
+        heap_.pop_back();
+    }
+    heap_.push_back(File{.path = std::string(path), .mtime_ns = mtime_ns});
+    std::ranges::push_heap(heap_, kNewestFirst);
+}
+
+std::vector<NewestFiles::File> NewestFiles::take() {
+    std::ranges::sort_heap(heap_, kNewestFirst);
+    return std::move(heap_);
+}
+
+std::string pruned_note(const FirstFew& pruned) {
+    if (pruned.count == 0) {
         return {};
-    }
-    constexpr std::size_t kNamed = 5;
-    std::string names;
-    for (std::size_t i = 0; i < pruned.size() && i < kNamed; ++i) {
-        names += i == 0 ? "" : ", ";
-        names += pruned[i];
-    }
-    if (pruned.size() > kNamed) {
-        names += ", …";
     }
     return std::format("{} dirs pruned: {} (untracked build output or vendored code; name one as "
                        "the path to search it)",
-                       pruned.size(),
-                       names);
+                       pruned.count,
+                       pruned.list());
 }
 
 std::vector<std::filesystem::path> lol_state_dirs() {
@@ -1571,41 +1589,6 @@ std::string lol_state_refused(std::string_view shown) {
 
 namespace {
 
-// The length of the valid UTF-8 character at s[i] (RFC 3629: no overlong form, no surrogate,
-// nothing past U+10FFFF), 0 when the byte starts none.
-std::size_t char_length(std::string_view s, std::size_t i) {
-    const auto at = [&](std::size_t k) { return static_cast<unsigned char>(s[i + k]); };
-    const auto b0 = at(0);
-    if (b0 < 0x80U) {
-        return 1;
-    }
-    std::size_t n = 0;
-    unsigned char lo = 0x80U;
-    unsigned char hi = 0xBFU;
-    if (b0 >= 0xC2U && b0 <= 0xDFU) {
-        n = 2;
-    } else if (b0 >= 0xE0U && b0 <= 0xEFU) {
-        n = 3;
-        lo = b0 == 0xE0U ? 0xA0U : 0x80U;
-        hi = b0 == 0xEDU ? 0x9FU : 0xBFU;
-    } else if (b0 >= 0xF0U && b0 <= 0xF4U) {
-        n = 4;
-        lo = b0 == 0xF0U ? 0x90U : 0x80U;
-        hi = b0 == 0xF4U ? 0x8FU : 0xBFU;
-    } else {
-        return 0;
-    }
-    if (i + n > s.size() || at(1) < lo || at(1) > hi) {
-        return 0;
-    }
-    for (std::size_t k = 2; k < n; ++k) {
-        if (at(k) < 0x80U || at(k) > 0xBFU) {
-            return 0;
-        }
-    }
-    return n;
-}
-
 bool control(unsigned char c) {
     return c < 0x20U || c == 0x7FU;
 }
@@ -1615,7 +1598,7 @@ bool control(unsigned char c) {
 std::string quoted_name(std::string_view name) {
     bool plain = !name.starts_with('"');
     for (std::size_t i = 0; plain && i < name.size();) {
-        const auto n = char_length(name, i);
+        const auto n = simd::character_at(name.substr(i)).size;
         plain = n != 0 && !control(static_cast<unsigned char>(name[i]));
         i += std::max<std::size_t>(n, 1);
     }
@@ -1625,7 +1608,7 @@ std::string quoted_name(std::string_view name) {
     std::string out = "\"";
     for (std::size_t i = 0; i < name.size();) {
         const auto c = static_cast<unsigned char>(name[i]);
-        const auto n = char_length(name, i);
+        const auto n = simd::character_at(name.substr(i)).size;
         if (n > 1) {
             out += name.substr(i, n);
             i += n;

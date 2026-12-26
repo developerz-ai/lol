@@ -6,6 +6,7 @@
 #include "lol/guards/guards.hpp"
 #include "lol/guards/shell.hpp"
 
+#include <cstddef>
 #include <string_view>
 
 namespace lol::guards {
@@ -15,6 +16,7 @@ namespace lol::guards {
 [[nodiscard]] Verdict keeps_user_work(std::string_view command,
                                       const Parsed& parsed,
                                       const Where& where,
-                                      const UserWork& work);
+                                      const UserWork& work,
+                                      std::size_t* looks = nullptr); // what the reading took
 
 } // namespace lol::guards

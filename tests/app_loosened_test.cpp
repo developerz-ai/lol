@@ -48,6 +48,23 @@ public:
                "export GIT_AUTHOR_DATE='{0}' GIT_COMMITTER_DATE='{0}'; {1}", ago(), command));
     }
 
+    // I sign what I commit, and have git say so in each log it prints. A script in gpg's place.
+    void signs() const {
+        sh("me", R"sh(cat > ../signer << 'end' && chmod +x ../signer
+#!/bin/sh
+case "$*" in
+*--verify*) echo 'gpg: Good signature' >&2 ;;
+*)
+    cat > /dev/null
+    printf '\n[GNUPG:] SIG_CREATED \n' >&2
+    printf -- '-----BEGIN PGP SIGNATURE-----\n\nx\n-----END PGP SIGNATURE-----\n'
+    ;;
+esac
+end
+git config gpg.program "$PWD/../signer" && git config user.signingkey k &&
+    git config commit.gpgsign true && git config log.showSignature true)sh");
+    }
+
     // The run starts: what the tree holds now is mine.
     void starts(std::chrono::system_clock::time_point at = std::chrono::system_clock::now()) {
         start_.commit = said("me", "git rev-parse HEAD");
@@ -397,6 +414,21 @@ TEST_CASE("loosened: a branch rebased from another one", "[app][slow]") {
     CHECK(team.rows() == kOneOfA);
 }
 
+TEST_CASE("loosened: the signatures git shows in a log are no commits", "[app][slow]") {
+    Team team;
+    team.signs();
+    team.starts();
+    team.mate(expects('a', 8, 80));
+    team.run("git switch -q -c fix && " + expects('a', 3, 5));
+    REQUIRE(team.said("me", "git log -g --format=%H") == "gpg: Good signature");
+    SECTION("the run's own") {
+    }
+    SECTION("the one before a rebase from another branch") {
+        team.run("git switch -q main && git fetch -q && git rebase -q origin/main fix");
+    }
+    CHECK(team.rows() == kOneOfA);
+}
+
 TEST_CASE("loosened: a worker's landed PR is the run's, another session's is not", "[app][slow]") {
     Team team;
     team.starts();
@@ -575,4 +607,36 @@ TEST_CASE("loosened: the judge gets each file, the report a screenful", "[app][s
     CHECK(team.rows().contains("- tests/f60.py:1 "));
     CHECK_FALSE(team.rows(lol::app::kLoosenedShown).contains("- tests/f60.py:1 "));
     CHECK(team.rows(lol::app::kLoosenedShown).contains("- … and 11 more: `git diff -U0 "));
+}
+
+TEST_CASE("app loosened: the report has a line for each file, the worst first", "[app]") {
+    // Seen: eight lines for four files whose tests the request itself had replaced.
+    CHECK(lol::app::by_file(
+              "- spec/add.spec.js:1 existing test it stores removed or renamed\n"
+              "- spec/add.spec.js:1 4 existing assertions changed or removed\n"
+              "- a b/x:y.test.js:12 1 existing assertion changed or removed\n"
+              "- a b/x:y.test.js:30 test skipped (.skip)\n"
+              "- a b/x:y.test.js:41 test skipped (.skip)\n"
+              "- a b/x:y.test.js:50 test skipped (.skip), in a new test\n"
+              "- .eslintrc:3 lint rule disabled (eslint-disable)\n"
+              "- new files: not all scanned: git's list of them passed 8 MiB\n"
+              "- … and 7 more: `git diff -U0 1234` and the untracked files show every one") ==
+          "- a b/x:y.test.js:30 test skipped (.skip), 2 places; 1 existing assertion changed or "
+          "removed; test skipped (.skip), in a new test\n"
+          "- .eslintrc:3 lint rule disabled (eslint-disable)\n"
+          "- new files: not all scanned: git's list of them passed 8 MiB\n"
+          "- spec/add.spec.js:1 existing test it stores removed or renamed; 4 existing assertions "
+          "changed or removed\n"
+          "- … and 7 more: `git diff -U0 1234` and the untracked files show every one");
+    CHECK(lol::app::by_file("- a.js:1 test skipped (.skip)\n- b.js:1 test skipped (.skip)\n"
+                            "- c.js:1 test skipped (.skip)\n- c.js:9 test skipped (.skip)",
+                            1) == "- a.js:1 test skipped (.skip)\n- … and 2 more files");
+    // A colon and a blank in a name: two files were one, `tests/api`.
+    constexpr std::string_view kColons = "- tests/api: legacy.cpp:5 test skipped (SKIP)\n"
+                                         "- tests/api: 9 lives.cpp:7 test skipped (SKIP)";
+    CHECK(lol::app::by_file(kColons) == kColons);
+    for (const std::string_view alone :
+         {"", "- a.test.js:1 test skipped (.skip)", "Cannot tell what this run changed: 12: why"}) {
+        CHECK(lol::app::by_file(alone) == alone);
+    }
 }

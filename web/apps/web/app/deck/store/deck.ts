@@ -1,6 +1,5 @@
 // The deck's one store: all relays behind one interface (`types.ts`).
 
-import { visibleInterval } from '@ultimat3/core/page';
 import type { Box, Me, Problem, Sample, Session, Vitals } from '@web/protocol';
 import { createMemo, createRoot } from 'solid-js';
 import { needsYou } from '../parts/state';
@@ -141,7 +140,11 @@ export const createDeck = (input: DeckInput): Deck & { stop(): void } =>
       me.write(kept.me);
       setAll(kept.relays.map((relay) => make(relay, kept)));
     }
+    /** Calls off the next try of a hub that did not answer; `undefined` while none waits. */
+    let hubLater: (() => void) | undefined;
     const begin = async (): Promise<void> => {
+      hubLater?.();
+      hubLater = undefined;
       try {
         const start = await hub.start();
         if (stopped) return;
@@ -163,8 +166,8 @@ export const createDeck = (input: DeckInput): Deck & { stop(): void } =>
               (relay) => relay.id === each.id && relay.address === each.address,
             );
             if (known === undefined) {
-              const made = make(each, mine);
-              made.connection.start();
+              const made = make({ id: each.id, name: each.name, address: each.address }, mine);
+              made.connection.start(each.access === undefined ? {} : { access: each.access });
               return made;
             }
             known.rename(each.name);
@@ -178,17 +181,28 @@ export const createDeck = (input: DeckInput): Deck & { stop(): void } =>
         if (stopped || problemOf(error).code === 'signed_out') return;
         // Without the hub there is no new token, but a relay may still be there.
         ready.write(true);
-        host.later(() => void begin(), HUB_AGAIN_MS);
+        hubLater = host.later(() => void begin(), HUB_AGAIN_MS);
       }
     };
     for (const relay of all) relay.connection.start();
     void begin();
 
+    let untick: (() => void) | undefined;
+    /** What says how long ago something was; a page nobody sees needs none. */
+    const tick = (): void => {
+      untick?.();
+      if (!host.visible()) return;
+      now.write(host.now());
+      untick = host.later(tick, TICK_MS);
+    };
+    untick = host.later(tick, TICK_MS);
     const undo = [
       host.onWake(() => {
+        if (hubLater !== undefined) void begin();
         for (const relay of all) relay.connection.wake();
       }),
       host.onVisible(() => {
+        tick();
         resting?.();
         resting = undefined;
         if (host.visible()) {
@@ -206,13 +220,14 @@ export const createDeck = (input: DeckInput): Deck & { stop(): void } =>
         }
         for (const relay of all) relay.sendWatched();
       }),
-      visibleInterval(() => now.write(host.now()), TICK_MS),
+      () => untick?.(),
       onForgotten(host, goAway),
     ];
     const stop = (): void => {
       if (stopped) return;
       keepNow();
       stopped = true;
+      hubLater?.();
       for (const each of undo) each();
       for (const relay of all) relay.connection.stop();
       dispose();
@@ -239,7 +254,12 @@ export const createDeck = (input: DeckInput): Deck & { stop(): void } =>
       tables.sessions.watch();
       const sorted = tables.sessions
         .values()
-        .toSorted((a, b) => a.startedAt - b.startedAt || (a.id < b.id ? -1 : 1));
+        .toSorted(
+          (a, b) =>
+            Number(a.kind === 'shell') - Number(b.kind === 'shell') ||
+            a.startedAt - b.startedAt ||
+            (a.id < b.id ? -1 : 1),
+        );
       const under = new Map<DeckId, DeckId[]>();
       const add = (key: DeckId, id: DeckId): void => {
         const list = under.get(key);

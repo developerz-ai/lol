@@ -1342,7 +1342,10 @@ TEST_CASE("fingerprint: hash-object commands are bounded, and a path is one word
     names.emplace_back("it's here");
     names.emplace_back("two\nlines");
     std::vector<std::string_view> paths(names.begin(), names.end());
-    const auto commands = hash_object_commands(paths);
+    std::vector<std::string> commands;
+    for (auto& batch : hash_object_batches(paths)) {
+        commands.push_back(std::move(batch.command));
+    }
     REQUIRE(commands.size() >= 5);
     std::size_t words = 0;
     for (const auto& c : commands) {

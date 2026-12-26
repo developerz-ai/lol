@@ -381,6 +381,8 @@ private:
         }
     }
 
+    // Outlives the threads: what an agent spills is written beside the walk, maybe after its end.
+    TempDir dir_;
     asio::any_io_executor io_;
     mutable std::mutex mu_;
     std::mt19937_64 dice_;
@@ -406,10 +408,9 @@ private:
 };
 
 asio::awaitable<void> HiveWalk::go() {
-    const TempDir dir;
     RecordingObserver observer;
     PostOffice post{observer};
-    Ownership ownership{dir.path()};
+    Ownership ownership{dir_.path()};
     const AnyModel resolver;
     StaffBoard staff{Staff::all("m"), resolver, [](const Staff&, bool) {
                          return std::expected<void, std::string>{};
@@ -430,8 +431,8 @@ asio::awaitable<void> HiveWalk::go() {
                                   .staff = staff,
                                   .resolver = resolver,
                                   .roles = {},
-                                  .cwd = dir.path(),
-                                  .scratch_dir = dir.path() / "tmp/lol"},
+                                  .cwd = dir_.path(),
+                                  .scratch_dir = dir_.path() / "tmp/lol"},
                          setup);
     for (auto steps = 10 + pick(40); steps > 0; --steps) {
         step();

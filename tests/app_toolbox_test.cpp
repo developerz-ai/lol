@@ -349,6 +349,34 @@ TEST_CASE("toolbox: the time a call stood in the heavy queue reaches the loop", 
     CHECK(outcome.waited == std::chrono::seconds{90}); // the watchdog leaves it out
 }
 
+TEST_CASE("toolbox: every picture of a call reaches the loop", "[app]") {
+    test::ToolHarness h;
+    tools::Registry registry;
+    REQUIRE(registry.add(
+        {.name = "gallery",
+         .description = "shows two",
+         .schema = {{"type", "object"}, {"properties", json::object{}}},
+         .run = [](const tools::Args&, tools::Ctx&) -> boost::asio::awaitable<tools::ToolResult> {
+             auto result = tools::ok("two pages");
+             result.image = tools::Image{.media_type = "image/png", .base64 = "Zmlyc3Q="};
+             result.more_images.push_back({.media_type = "image/jpeg", .base64 = "c2Vjb25k"});
+             co_return result;
+         }}));
+    tools::LocalExecutor executor{registry};
+    app::RegistryToolbox box{registry, executor, h.services, {{}, h.dir.path(), "s"}};
+    provider::ToolCall call;
+    call.id = "c";
+    call.name = "gallery";
+    agent::CallContext ctx;
+    ctx.agent = "main";
+    ctx.cwd = h.cwd;
+    const auto outcome = test::run(h.io, box.call(call, ctx));
+    CHECK(test::must(outcome.image).base64 == "Zmlyc3Q=");
+    REQUIRE(outcome.more_images.size() == 1);
+    CHECK(outcome.more_images.front().media_type == "image/jpeg");
+    CHECK(outcome.more_images.front().base64 == "c2Vjb25k");
+}
+
 TEST_CASE("toolbox: only a line the user typed takes an agent from its foreground command",
           "[app][concurrency]") {
     test::ToolHarness h;

@@ -87,7 +87,7 @@ describeStage('task-works', (it) => {
     expect(it.text('div[role="listbox"]')).toContain('/goalwork until it is done');
     expect(await it.key(FIELD, 'Escape')).toBe(true);
     expect(it.page().find('div[role="listbox"]')).toBeNull();
-    const view = it.page().find('main div[role="tabpanel"] > div');
+    const view = it.page().find('main [data-pane="agent"] > div');
     const field = it.page().find(FIELD);
     it.page().fire(view, 'keydown', { key: 'Escape', target: field });
     await it.settle();
@@ -267,12 +267,11 @@ describeStage('task-gone', (it) => {
     expect(it.button('All servers')?.getAttribute('href')).toBe('#/');
   });
 
-  test('a shell is a terminal and nothing else', async () => {
+  test('a link to a shell beside a task is the page of that task, with the shell in front', async () => {
     it.stage().nav.go({ at: 'session', session: 'home/6' });
-    await it.settle();
-    expect(it.page().find('main textarea')).toBeNull();
-    await it.pick('More for this task', 'Close');
-    expect(it.text('dialog')).toContain('What runs in it ends.');
+    await it.until(() => it.text('main').includes('Agent'));
+    expect(it.text('[role="tab"][aria-selected="true"]')).toBe('Shell');
+    expect(it.text('main h1')).toBe('acme/shop');
   });
 });
 

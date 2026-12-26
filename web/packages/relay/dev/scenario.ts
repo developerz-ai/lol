@@ -75,6 +75,7 @@ const busy: Scenario = {
           forever: true,
         },
         { name: 'acme/api', goal: '', until: 0.02, shell: true },
+        { name: 'acme/gateway', goal: '', until: 0.02, shell: true },
       ],
     }),
     box('mobile', 13, {

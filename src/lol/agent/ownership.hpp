@@ -38,6 +38,9 @@ public:
     // What it held goes to the next live claim that matches.
     void release(std::string_view agent);
 
+    // Would a claim of `globs` have `path`, relative to the root? Whoever holds what now.
+    [[nodiscard]] bool covers(const std::vector<std::string>& globs, std::string_view path) const;
+
     // The agent holding `path` (absolute or relative to the root); nullopt = unclaimed.
     [[nodiscard]] std::optional<std::string> owner_of(const std::filesystem::path& path) const;
 

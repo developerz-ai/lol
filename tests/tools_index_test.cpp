@@ -438,6 +438,43 @@ TEST_CASE("grep: a vendor dir with one handwritten file among generated ones is 
     CHECK(r.content.find("vendor/z.cpp") != std::string::npos);
 }
 
+TEST_CASE("grep: a .gitattributes counts from the next search on, wherever it is",
+          "[tools][index][grep]") {
+    ToolHarness h;
+    h.repo_root = h.dir.path();
+    (void)put(h.dir, "app/vendor/lib/a.cpp", "int needle_a = 1;\n");
+    (void)put(h.dir, "app/vendor/lib/.gitattributes", "*.md text\n");
+    (void)put(h.dir, "app/web/b.min.js", "var needle_b = 1;\n");
+    REQUIRE_FALSE(h.call(bash_tool(), cmd("git init -q && git add -A")).is_error);
+    int gits = 0;
+    h.services.on_spawn = [&gits](pid_t, std::string_view program) {
+        gits += program == "git" ? 1 : 0;
+        return std::uint64_t{1};
+    };
+    const auto found = [&h](std::string_view name, const std::string& in = ".") {
+        return h.call(grep_tool(), {{"pattern", "needle_"}, {"path", in}}).content.contains(name);
+    };
+    CHECK(found("a.cpp"));
+    CHECK(found("b.min.js"));
+    gits = 0;
+    CHECK(found("a.cpp"));
+    CHECK(gits == 0); // nothing changed: git is not asked again
+    // A new one beside the vendored directory, one on the way to a bundle, and the one git tracks
+    // inside: before, each of them counted from the next `git add` on.
+    (void)put(h.dir, "app/.gitattributes", "vendor/** linguist-generated\n");
+    CHECK_FALSE(found("a.cpp"));
+    CHECK_FALSE(found("a.cpp", "app")); // asked from below the top as well
+    (void)put(h.dir, "app/web/.gitattributes", "*.min.js linguist-generated\n");
+    CHECK_FALSE(found("b.min.js"));
+    (void)put(h.dir, "app/vendor/lib/.gitattributes", "*.cpp -linguist-generated\n");
+    CHECK(found("a.cpp"));
+    std::filesystem::remove(h.dir / "app/web/.gitattributes");
+    CHECK(found("b.min.js"));
+    gits = 0;
+    CHECK(found("b.min.js"));
+    CHECK(gits == 0);
+}
+
 TEST_CASE("grep {def}: an edit staged while git is asked never pairs new bytes with an old blob",
           "[tools][index][grep]") {
     ToolHarness h;

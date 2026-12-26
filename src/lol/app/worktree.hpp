@@ -69,9 +69,11 @@ struct SetupCommand {
 // gitignored top-level `.env*` files that the worktree lacks (each made ignored in the
 // worktree first, never copied where git would show it), then runs the setup command when
 // CLAUDE.md names one, until it has succeeded once. A failed setup is an error: a worktree
-// without its deps fails its first gate for the wrong reason. An existing checkout is reused
-// only when it is a worktree of this repo on lol/<name>. One that git was killed in the middle of
-// checking out is made anew when all in it is in its commit too, else refused. `run` is git's;
+// without its deps fails its first gate for the wrong reason; so is a submodule that could not be
+// checked out, and the next open gets what is missing. An existing checkout is reused only when it
+// is a worktree of this repo on lol/<name>. One that git was killed in the middle of checking out,
+// or a submodule in it, is made anew when all in it is in its commit too, else refused. `run` is
+// git's;
 // `setup` runs only the project's setup line: an install or a first build, so the caller gives it
 // kSetupTimeout and a heavy slot, never git's short limit.
 [[nodiscard]] std::expected<Worktree, Error> ensure_worktree(const std::filesystem::path& repo_root,
@@ -152,17 +154,20 @@ using MergedPr = agent::Worktrees::MergedPr;
 class GitWorktrees final : public agent::Worktrees {
 public:
     // `heavy`: the queue a worktree's setup waits in (none: it runs at once). `secrets`: the env
-    // names a setup never gets, as they are when it starts; it outlives this.
+    // names a setup never gets, as they are when it starts; it outlives this. `hooks`: told of the
+    // process group of a setup or a submodule checkout, so that all it started ends with lol.
     GitWorktrees(std::filesystem::path repo_root,
                  RunCommand run,
                  boost::asio::any_io_executor blocking,
                  tools::HeavyGate* heavy = nullptr,
-                 const SecretEnv* secrets = nullptr)
+                 const SecretEnv* secrets = nullptr,
+                 tools::SpawnHooks hooks = {})
         : repo_root_(std::move(repo_root))
         , run_(std::move(run))
         , blocking_(std::move(blocking))
         , heavy_(heavy)
-        , secrets_(secrets) {}
+        , secrets_(secrets)
+        , hooks_(std::move(hooks)) {}
 
     // Git work runs on the blocking pool; the setup as an async child behind the heavy queue.
     // The lease's hold is a shared flock on the worktree's directory: pruning keeps it while held.
@@ -171,13 +176,12 @@ public:
     restack(std::filesystem::path tree, std::string base, MergedPr merged) override;
 
 private:
-    [[nodiscard]] tools::ChildEnv setup_env() const;
-
     std::filesystem::path repo_root_;
     RunCommand run_;
     boost::asio::any_io_executor blocking_;
     tools::HeavyGate* heavy_;
     const SecretEnv* secrets_;
+    tools::SpawnHooks hooks_;
 };
 
 // A worktree's setup: an install or a first build may take long, and is killed only past this.

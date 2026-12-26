@@ -69,7 +69,7 @@ const start = async (config: Config): Promise<void> => {
   await (await running).ready;
 };
 
-if (import.meta.main) {
+const main = async (): Promise<void> => {
   try {
     const code = await runCommand(process.argv.slice(2), {
       env: process.env,
@@ -88,4 +88,7 @@ if (import.meta.main) {
     console.error(thrown instanceof Error ? thrown.message : String(thrown));
     process.exit(1);
   }
-}
+};
+
+// No `await` out here: the image holds this as bytecode, and that takes none.
+if (import.meta.main) void main();

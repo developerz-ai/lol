@@ -14,6 +14,7 @@
 namespace {
 
 using lol::test::net::AwaitClose;
+using lol::test::net::Close;
 using lol::test::net::FakeServer;
 using lol::test::net::http_response;
 using lol::test::net::Received;
@@ -80,7 +81,7 @@ TEST_CASE("github http: API and download failures are update errors", "[update]"
         const auto r = http.get(api.url("/repos/o/lol/releases/latest"), kLimit);
         REQUIRE(!r.has_value());
         CHECK(r.error().message == "GitHub API rate limit reached");
-        CHECK(r.error().fix == "export GITHUB_TOKEN=<token>");
+        CHECK(r.error().fix == "wait an hour, or: GITHUB_TOKEN=$(gh auth token) lol update");
     }
     SECTION("errors never show a URL's credentials") {
         const auto cdn = serving(f.ca, http_response(500, "oops"));
@@ -138,6 +139,24 @@ TEST_CASE("github http: API and download failures are update errors", "[update]"
         const auto took = std::chrono::steady_clock::now() - start;
         REQUIRE(!r.has_value());
         CHECK(r.error().message.contains("over 1024 bytes"));
+        CHECK(took < idle / 2);
+    }
+    SECTION("a download that was cut off is no download") {
+        const FakeServer cdn(
+            [](const Received&) {
+                return Script{Send{"HTTP/1.1 200 OK\r\nContent-Length: 1000\r\n\r\nhalf of it"},
+                              Close{}};
+            },
+            &f.ca);
+        // The close ends it, not the wait for the bytes that never come.
+        const auto idle = std::chrono::seconds{10};
+        GithubHttp http(f.options, std::nullopt, "https://api.invalid", idle);
+        const auto start = std::chrono::steady_clock::now();
+        const auto r = http.get(cdn.url("/file.gz"), kLimit);
+        const auto took = std::chrono::steady_clock::now() - start;
+        REQUIRE(!r.has_value());
+        CHECK(r.error().code == Code::network);
+        CHECK(r.error().message.contains("closed by peer"));
         CHECK(took < idle / 2);
     }
     SECTION("nothing listening") {

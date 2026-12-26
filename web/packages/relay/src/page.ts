@@ -1,8 +1,8 @@
 // One connected page: what goes out to it, and what it has open. A slow phone must not grow the
 // relay's memory, so while its socket is full only the latest of each state is kept, and the
 // streams behind it are held.
-import { type Answer, type Millis, type Problem, type Push, termFrame } from '@web/protocol';
-import type { Flow, Follow, Terminal } from './box/port';
+import { type Answer, type Millis, type Push, termFrame } from '@web/protocol';
+import type { Flow, Follow, TermEnd, Terminal } from './box/port';
 import { refuse } from './problem';
 import { turns } from './turns';
 
@@ -29,8 +29,9 @@ export class Page {
   readonly terms = new Map<number, OpenTerm>();
   watching: ReadonlySet<string> = new Set();
   private readonly latest = new Map<string, Push>();
-  /** Counts the opens and leaves of a session: an open that is overtaken by a leave is let go. */
+  /** The last open of each session: one that a later open or a leave has overtaken is let go. */
   private readonly turns = new Map<string, number>();
+  private opens = 0;
   /** Asked for and not yet open: many may be asked for at once. */
   private readonly starting = new Set<number>();
   private held = false;
@@ -155,11 +156,15 @@ export class Page {
 
   /** Before the box is asked to follow: what `follow` is told. The one open until now ends. */
   turn(session: string): number {
-    this.follows.get(session)?.close();
-    this.follows.delete(session);
-    const turn = (this.turns.get(session) ?? 0) + 1;
-    this.turns.set(session, turn);
-    return turn;
+    this.unfollow(session);
+    this.opens += 1;
+    this.turns.set(session, this.opens);
+    return this.opens;
+  }
+
+  /** The box refused that open. */
+  giveUp(session: string, turn: number): void {
+    if (this.turns.get(session) === turn) this.turns.delete(session);
   }
 
   follow(session: string, turn: number, follow: Follow): void {
@@ -172,7 +177,9 @@ export class Page {
   }
 
   unfollow(session: string): void {
-    this.turn(session);
+    this.follows.get(session)?.close();
+    this.follows.delete(session);
+    this.turns.delete(session);
   }
 
   /** The number of a terminal that starts: `attach` or `detach` follows. */
@@ -195,9 +202,9 @@ export class Page {
   }
 
   /** The terminal ended by itself. */
-  ended(term: number, why?: Problem): void {
+  ended(term: number, how: TermEnd = {}): void {
     this.terms.delete(term);
-    this.stream(why === undefined ? { t: 'term.end', term } : { t: 'term.end', term, why });
+    this.stream({ t: 'term.end', term, ...how });
   }
 
   /** Whether somebody looks at this session here. */
@@ -208,12 +215,12 @@ export class Page {
   }
 
   /** A session or its box is gone. */
-  forget(isGone: (session: string) => boolean, why?: Problem): void {
+  forget(isGone: (session: string) => boolean): void {
     for (const session of [...this.turns.keys()]) if (isGone(session)) this.unfollow(session);
     for (const [term, open] of [...this.terms]) {
       if (!isGone(open.session)) continue;
       open.terminal.close();
-      this.ended(term, why);
+      this.ended(term);
     }
   }
 

@@ -1,5 +1,6 @@
 #include "lol/agent/user_words.hpp"
 
+#include "lol/agent/commands.hpp"
 #include "lol/config/host_order.hpp"
 
 #include <algorithm>
@@ -13,7 +14,7 @@ namespace lol::agent {
 
 namespace {
 
-// The user's own words come first in a message, before the files it attaches; the oldest go first.
+// Of one line, a paste in it included; of all, the oldest go first.
 constexpr std::size_t kMessageKept = std::size_t{32} * 1024;
 constexpr std::size_t kWordsKept = std::size_t{256} * 1024;
 
@@ -30,6 +31,40 @@ std::string lower(std::string_view s) {
     std::ranges::transform(out, out.begin(), [](char c) {
         return c >= 'A' && c <= 'Z' ? static_cast<char>(c - 'A' + 'a') : c;
     });
+    return out;
+}
+
+// `text` up to what lol put behind the words: from `open` to `close`.
+std::string_view before(std::string_view text, std::string_view open, std::string_view close) {
+    const auto at = text.find(open);
+    return at != text.npos && text.contains(close) ? text.substr(0, at) : text;
+}
+
+// Without the files attach_files() put behind it: up to the last end, as a file may hold that line.
+std::string without_files(std::string text) {
+    constexpr std::string_view kEnd = "\n</file>";
+    const auto from = text.find("\n\n<file path=\"");
+    const auto to = text.rfind(kEnd);
+    if (from != text.npos && to != text.npos && to > from) {
+        text.erase(from, to + kEnd.size() - from);
+    }
+    return text;
+}
+
+// `CLAUDE.md`, `CLAUDE.local.md` and `.claude/` with that word blanked.
+std::string without_file_names(std::string_view text) {
+    constexpr std::string_view kWord = "claude";
+    std::string out{text};
+    const auto low = lower(text);
+    for (auto at = low.find(kWord); at != low.npos; at = low.find(kWord, at + kWord.size())) {
+        const auto after = std::string_view{low}.substr(at + kWord.size());
+        // Not `us.anthropic.claude-opus`: there a word stands before the dot.
+        const bool hidden = at > 0 && low[at - 1] == '.' &&
+                            (at == 1 || (!letter(low[at - 2]) && !digit(low[at - 2])));
+        if (hidden || after.starts_with(".md") || after.starts_with(".local.md")) {
+            out.replace(at, kWord.size(), kWord.size(), ' ');
+        }
+    }
     return out;
 }
 
@@ -194,12 +229,50 @@ bool says(std::span<const Part> said,
 
 } // namespace
 
+std::string typed_in(std::string_view message, const prompt::Library& library) {
+    constexpr std::string_view kOpen = "<lol-reminder>";
+    constexpr std::string_view kClose = "</lol-reminder>";
+    constexpr std::string_view kTyped = "\u2709 from user: "; // render_mail()
+    std::string out;
+    std::string mail;
+    for (;;) {
+        const auto at = message.find(kOpen);
+        out += message.substr(0, at);
+        if (at == message.npos) {
+            return without_prompts(without_files(std::move(out)), library) + mail;
+        }
+        message.remove_prefix(at + kOpen.size());
+        const auto block = message.substr(0, message.find(kClose));
+        if (block.starts_with(kTyped)) {
+            mail += '\n' + without_files(std::string{block.substr(kTyped.size())});
+        }
+        message.remove_prefix(std::min(message.size(), block.size() + kClose.size()));
+    }
+}
+
 void UserWords::heard(std::string_view text) {
-    text_ += text.substr(0, kMessageKept);
+    text = before(text, "\n\n<stdin>\n", "</stdin>"); // piped in beside the words (with_stdin)
+    text_ += without_file_names(text.substr(0, kMessageKept));
     text_ += '\n';
     if (text_.size() > kWordsKept) {
         text_.erase(0, text_.size() - kWordsKept);
     }
+}
+
+bool UserWords::named(std::string_view ref) const {
+    const auto said = parts_of(text_);
+    const auto slash = ref.rfind('/');
+    const auto model = parts_of(ref.substr(slash + 1)); // npos + 1 == 0
+    if (std::ranges::any_of(model, [&](const Part& p) {
+            return !names_a_kind(p.word) && std::ranges::contains(said, p.word, &Part::word);
+        })) {
+        return true;
+    }
+    if (slash == std::string_view::npos) {
+        return false;
+    }
+    const auto vendor = ref.substr(0, slash);
+    return !vendor_said(said, vendor.substr(vendor.rfind('/') + 1)).empty();
 }
 
 std::optional<UserWords::Reading> UserWords::without_guess(std::string_view name) const {

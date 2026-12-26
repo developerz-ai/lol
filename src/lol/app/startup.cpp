@@ -265,48 +265,95 @@ prune_merged_worktrees(store::Db& db, const store::Paths& paths, const std::stop
 }
 
 struct Prewarm::State {
-    explicit State(asio::io_context& io) : strand(asio::make_strand(io)) {}
+    State(net::HttpsClient& c,
+          asio::io_context& io,
+          std::string u,
+          std::function<std::chrono::nanoseconds()> clock)
+        : client(c)
+        , url(std::move(u))
+        , since_boot(std::move(clock))
+        , strand(asio::make_strand(io)) {}
 
+    net::HttpsClient& client;
+    std::string url; // of the last warm, or the one under way
+    const std::function<std::chrono::nanoseconds()> since_boot;
     asio::strand<asio::io_context::executor_type> strand;
-    asio::cancellation_signal cancel; // touched on the strand only
+    asio::cancellation_signal cancel; // touched on the strand only, as the next two and url
+    bool over = false;                // cancel() was called
+    std::optional<std::chrono::nanoseconds> tried; // when it last had to connect to url
     std::atomic<bool> ended{false};
     std::mutex mutex;
     std::string outcome; // under mutex
+
+    // On the strand.
+    static void warm(const std::shared_ptr<State>& state) {
+        state->ended = false;
+        // The coroutine records the outcome and completes with nothing: a completion carrying the
+        // expected<void, net::Error> trips GCC 14's -Wmaybe-uninitialized inside co_spawn.
+        // Captureless: its state comes in as a parameter, which the coroutine frame owns.
+        constexpr auto warm_into = [](std::shared_ptr<State> s) -> asio::awaitable<void> {
+            const auto now = s->since_boot();
+            const auto done = co_await s->client.warm(s->url);
+            if (!done || *done) {
+                s->tried = now;
+            }
+            const std::scoped_lock lock(s->mutex);
+            s->outcome = done ? std::string{} : done.error().message;
+        };
+        asio::co_spawn(state->strand,
+                       warm_into(state),
+                       asio::bind_cancellation_slot(
+                           state->cancel.slot(), [state](const std::exception_ptr& thrown) {
+                               if (thrown) {
+                                   const std::scoped_lock lock(state->mutex);
+                                   state->outcome = "the pre-warm threw";
+                               }
+                               state->ended = true;
+                           }));
+    }
 };
 
-Prewarm::Prewarm(net::HttpsClient& client, asio::io_context& io, std::string url)
-    : state_(std::make_shared<State>(io)) {
-    // The coroutine records the outcome and completes with nothing: a completion carrying the
-    // expected<void, net::Error> trips GCC 14's -Wmaybe-uninitialized inside co_spawn.
-    // Captureless: its state comes in as parameters, which the coroutine frame owns.
-    constexpr auto warm_into = [](net::HttpsClient& c,
-                                  std::string u,
-                                  std::shared_ptr<State> state) -> asio::awaitable<void> {
-        const auto done = co_await c.warm(std::move(u));
-        const std::scoped_lock lock(state->mutex);
-        state->outcome = done ? std::string{} : done.error().message;
-    };
-    asio::co_spawn(state_->strand,
-                   warm_into(client, std::move(url), state_),
-                   asio::bind_cancellation_slot(state_->cancel.slot(),
-                                                [state = state_](const std::exception_ptr& thrown) {
-                                                    if (thrown) {
-                                                        const std::scoped_lock lock(state->mutex);
-                                                        state->outcome = "the pre-warm threw";
-                                                    }
-                                                    state->ended = true;
-                                                }));
+Prewarm::Prewarm(net::HttpsClient& client,
+                 asio::io_context& io,
+                 std::string url,
+                 std::function<std::chrono::nanoseconds()> since_boot)
+    : state_(std::make_shared<State>(client, io, std::move(url), std::move(since_boot))) {
+    asio::post(state_->strand, [state = state_] { State::warm(state); });
 }
 
 Prewarm::~Prewarm() {
     cancel();
 }
 
+void Prewarm::again(std::string url) {
+    static constexpr std::chrono::seconds kApart{10};
+    asio::post(state_->strand, [state = state_, url = std::move(url)]() mutable {
+        if (state->over || !state->ended) {
+            return;
+        }
+        {
+            const std::scoped_lock lock(state->mutex);
+            if (url != state->url) { // what came of the other one says nothing of this one
+                state->url = std::move(url);
+                state->tried.reset();
+                state->outcome.clear();
+            }
+            if (!state->outcome.empty() ||
+                (state->tried && state->since_boot() - *state->tried < kApart)) {
+                return;
+            }
+        }
+        State::warm(state);
+    });
+}
+
 void Prewarm::cancel() {
     // On the strand, as the warm's own handlers: a signal is not thread-safe. An io_context that
     // has stopped runs nothing more, and the warm goes with it.
-    asio::post(state_->strand,
-               [state = state_] { state->cancel.emit(asio::cancellation_type::terminal); });
+    asio::post(state_->strand, [state = state_] {
+        state->over = true;
+        state->cancel.emit(asio::cancellation_type::terminal);
+    });
 }
 
 bool Prewarm::ended() const {

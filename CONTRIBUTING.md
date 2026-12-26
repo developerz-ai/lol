@@ -7,6 +7,7 @@ By taking part you agree to the [code of conduct](CODE_OF_CONDUCT.md). A securit
 ## Before you write code
 - **A bug:** open an issue with the file `lol bug` writes, or send the fix with a test that fails without it.
 - **A small fix, a doc, a test:** just send it.
+- **Looking for something to do?** What lol knowingly lacks is listed under [Limits](docs/idea/00-thesis.md#limits), each with its reason.
 - **Anything a user would notice:** open a [feature issue](https://github.com/developerz-ai/lol/issues/new?template=feature.yml) first and describe the problem. The design in [`docs/idea/`](docs/idea/README.md) is the spec: a change to behaviour changes its page in the same pull request.
 
 ## What is refused
@@ -25,6 +26,7 @@ Each of these was decided once, with its reason. A new argument is welcome in an
 ## From clone to pull request
 On Linux, with GCC 14+ or Clang 19+, CMake 3.28+, Ninja and [Bun](https://bun.sh); on a Mac with Apple silicon and macOS 15 or newer, with `brew install cmake ninja llvm@22 ccache pkgconf ripgrep` and Bun:
 ```bash
+gh repo fork developerz-ai/lol --clone && cd lol
 bin/setup              # checks the tools and says how to get what is missing
 bin/dev -v             # builds lol and runs it
 bin/test --changed     # the fast tests of the modules you touched

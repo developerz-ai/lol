@@ -245,6 +245,7 @@ Session::~Session() {
     // mark the live window's session done.
     if (session_id_ != 0 && lock_) {
         const std::scoped_lock lock(db_mutex_);
+        bool deleted = false;
         // Else the status says how its run ended, or that its end is not in lol.db.
         if (!unfinished_ && end_saved_) {
             // Opened and left without a word: nothing to come back to (07 § Retention).
@@ -258,6 +259,10 @@ Session::~Session() {
                     log::warn("session status: {}", ok.error().message);
                 }
             }
+            deleted = unused.value_or(false);
+        }
+        if (!deleted) {
+            store_typed();
         }
     }
     // One line per exit: where a slow one spent its time.
@@ -443,6 +448,7 @@ std::expected<void, Error> Session::open_config() {
         cwd_ = wt->path;
         repo_root_ = wt->path;
     }
+    typed_repo_ = typed_repo(store::scope_of(cwd_.string(), repo_root_.string())).string();
     auto scratch = config::scratch_dir(repo_root_.empty() ? cwd_ : repo_root_, env);
     if (!scratch) {
         return std::unexpected(setup_error(scratch.error().message, scratch.error().fix));
@@ -844,8 +850,13 @@ std::expected<void, Error> Session::open_agent(agent::Observer* ui) {
                 return run_command(argv, cwd, kCommandTimeout, owner);
             },
             blocking_.get_executor(),
-            heavy_.get(),  // a worktree's setup waits for a heavy slot like any build
-            &secret_env_); // no provider key in its setup
+            heavy_.get(), // a worktree's setup waits for a heavy slot like any build
+            &secret_env_, // no provider key in its setup
+            // The guard and lol.db know it, as every tool's: a kill -9 leaves none of it running.
+            tools::SpawnHooks{
+                .on_spawn = [this](pid_t pgid,
+                                   std::string_view cmd) { return on_spawn(pgid, cmd); },
+                .on_exit = [this](std::uint64_t token) { on_exit(token); }});
     }
     auto helpers = make_helpers();
     if (!helpers) {
@@ -1014,6 +1025,16 @@ std::vector<std::string> Session::agents() const {
     auto names = post_->names();
     std::erase(names, "main");
     return names;
+}
+
+std::vector<std::string> Session::still_running() const {
+    auto out = agents();
+    for (auto& task : tasks_.list()) {
+        if (task.running) {
+            out.push_back(std::move(task.description));
+        }
+    }
+    return out;
 }
 
 std::expected<std::string, std::string> Session::mail(std::string_view to, std::string_view text) {

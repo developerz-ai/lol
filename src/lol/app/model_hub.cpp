@@ -10,8 +10,6 @@
 #include "lol/provider/quirks.hpp"
 
 #include <boost/asio/as_tuple.hpp>
-#include <boost/asio/cancel_after.hpp>
-#include <boost/asio/co_spawn.hpp>
 #include <boost/asio/error.hpp>
 #include <boost/asio/this_coro.hpp>
 #include <boost/asio/use_awaitable.hpp>
@@ -43,15 +41,15 @@ constexpr std::array<std::chrono::milliseconds, 5> kCutGaps{std::chrono::seconds
                                                             std::chrono::seconds{60},
                                                             std::chrono::seconds{120}};
 
+// Of an outage, whatever `retry-after` a page put up in a hurry says: asking costs nothing.
+constexpr std::chrono::milliseconds kLongestGap{std::chrono::hours{1}};
+
+// Before a list that a call missed something in is looked at again.
+constexpr std::chrono::minutes kListAgain{5};
+
 double roll() {
     std::random_device device;
     return std::uniform_real_distribution<double>{0.0, 1.0}(device);
-}
-
-std::string why_down(const provider::Error& error) {
-    return error.status != 0       ? std::to_string(error.status)
-           : error.message.empty() ? std::string{provider::to_string(error.kind)}
-                                   : error.message;
 }
 
 // The routers_ key of a chain's members: "a/x|b/y".
@@ -127,7 +125,7 @@ std::string failover_line(const provider::Error& error, const provider::Target& 
                        error.model,
                        next.provider != nullptr ? next.provider->name() : std::string{},
                        next.model,
-                       why_down(error));
+                       provider::in_brief(error));
 }
 
 std::int64_t dear_from(const provider::ModelInfo& model) {
@@ -636,6 +634,27 @@ ModelHub::models(std::string_view provider_name) {
     co_return std::move(listed->models);
 }
 
+boost::asio::awaitable<std::expected<std::vector<provider::ModelInfo>, provider::Error>>
+ModelHub::models_in_time(std::string provider_name) {
+    return models_within(deps_.list_wait, std::move(provider_name));
+}
+
+boost::asio::awaitable<std::expected<std::vector<provider::ModelInfo>, provider::Error>>
+ModelHub::models_within(std::chrono::milliseconds limit, std::string provider_name) {
+    auto listed = co_await within(limit, models(provider_name));
+    if (listed) {
+        co_return std::move(*listed);
+    }
+    if (deps_.on_stale) {
+        deps_.on_stale(provider_name);
+    }
+    co_return std::unexpected(
+        provider::Error{.kind = provider::ErrorKind::transport,
+                        .message = std::format("no model list within {} s",
+                                               std::chrono::duration<double>(limit).count()),
+                        .provider = std::move(provider_name)});
+}
+
 boost::asio::awaitable<std::expected<void, provider::Error>>
 ModelHub::refresh(std::string_view provider_name) {
     auto ep = co_await endpoint(provider_name, "");
@@ -852,12 +871,13 @@ ModelHub::stream(const provider::Request& request, provider::EventSink& sink) {
             sink.on_restart();
             gap = kCutGaps.at(cuts++);
         } else if (provider::is_retryable(error) && request.wait_out_outages) {
-            // A limit is the host answering: the URL and the network work, so it is waited out. A
-            // 429 (free tiers send it all the time), or a 403 or 402, which is_retryable() takes
-            // only for a plan's window that is used up and for money other requests still hold. So
-            // is the outage of a fallback that has carried the run since its first ref was found
-            // dead.
-            if (!known_to_work(*ref) &&
+            // A limit is the host answering, and so is when to come back: the URL and the network
+            // work, so it is waited out. A 429 (free tiers send it all the time), or a 403 or 402,
+            // which is_retryable() takes only for a plan's window that is used up and for money
+            // other requests still hold. So is the outage of a fallback that has carried the run
+            // since its first ref was found dead.
+            const auto told = provider::retry_after(error.headers, deps_.clock.now());
+            if (!told && !known_to_work(*ref) &&
                 !known_to_work({.provider = error.provider, .model = error.model}) &&
                 error.status != 429 && error.status != 403 && error.status != 402) {
                 const auto configured = find(ref->provider);
@@ -874,13 +894,12 @@ ModelHub::stream(const provider::Request& request, provider::EventSink& sink) {
                 if (provider::gateway_verdict(error)) {
                     co_await read_account(ref->provider); // the screen says how the pool stands
                 }
-                waiting.emplace(outages_, ref->provider, deps_.clock.now(), why_down(error));
+                waiting.emplace(
+                    outages_, ref->provider, deps_.clock.now(), provider::in_brief(error));
             }
             gap = outage_gap(tries++, deps_.roll ? deps_.roll() : roll());
-            // A gateway that walked all its accounts says when one is free again.
-            if (const auto verdict = provider::gateway_verdict(error);
-                verdict && verdict->retry_after) {
-                gap = std::max<std::chrono::milliseconds>(gap, *verdict->retry_after);
+            if (told) { // by a server, or a gateway in its body (the router puts it in a header)
+                gap = std::max(gap, std::min(*told, kLongestGap));
             }
         } else {
             co_return reply;
@@ -1062,15 +1081,8 @@ asio::awaitable<std::expected<bool, provider::Error>> ModelHub::look_up(const Mo
         // Cut short only when somebody else can answer: a slow list beats no run at all.
         const auto limit =
             alone ? std::chrono::milliseconds{std::chrono::minutes{2}} : deps_.list_wait;
-        const auto listed = co_await within(limit, models(ref.provider));
-        if (!listed) {
-            co_return std::unexpected(provider::Error{
-                .kind = provider::ErrorKind::transport,
-                .message = std::format("no model list within {} s",
-                                       std::chrono::duration<double>(limit).count())});
-        }
-        if (!*listed) {
-            co_return std::unexpected(listed->error());
+        if (const auto listed = co_await models_within(limit, ref.provider); !listed) {
+            co_return std::unexpected(listed.error());
         }
     }
     co_return priced();
@@ -1083,14 +1095,25 @@ asio::awaitable<void> ModelHub::list_once(const ModelRef& ref) {
             co_return;
         }
         std::shared_ptr<Done> busy;
+        bool later = false;
         {
             const std::scoped_lock lock(mutex_);
-            if (listed_.contains(ref.provider)) {
-                co_return;
-            }
-            if (const auto [at, first] = listing_.try_emplace(ref.provider, mine); !first) {
+            if (const auto it = listed_.find(ref.provider); it != listed_.end()) {
+                // It never came, or lacks the model. A run can go on for days, and without a price
+                // and a window: looked at again now and then, and no call waits for it.
+                const auto now = deps_.clock.now();
+                if (now - it->second < kListAgain || !deps_.on_stale) {
+                    co_return;
+                }
+                it->second = now;
+                later = true;
+            } else if (const auto [at, first] = listing_.try_emplace(ref.provider, mine); !first) {
                 busy = at->second;
             }
+        }
+        if (later) {
+            deps_.on_stale(ref.provider);
+            co_return;
         }
         if (!busy) {
             break;
@@ -1098,32 +1121,24 @@ asio::awaitable<void> ModelHub::list_once(const ModelRef& ref) {
         // No longer than its list_wait. When an Esc stopped it, this one asks.
         (void)co_await busy->async_receive(asio::as_tuple(asio::use_awaitable));
     }
-    std::exception_ptr stopped;
+    std::exception_ptr esc; // the time limit is no exception: within()
     try {
-        auto listed =
-            co_await asio::co_spawn(co_await asio::this_coro::executor,
-                                    models(ref.provider),
-                                    asio::cancel_after(deps_.list_wait, asio::use_awaitable));
-        if (!listed) {
+        if (const auto listed = co_await models_in_time(ref.provider); !listed) {
             log::warn("prices and limits of {}: {}", ref.str(), listed.error().message);
         }
-    } catch (const std::exception& e) {
-        stopped = std::current_exception();
-        log::warn("prices and limits of {}: {}", ref.str(), e.what());
+    } catch (const std::exception&) {
+        esc = std::current_exception();
     }
-    // Esc, not the time limit: the next turn may ask again.
-    const bool by_user = stopped && (co_await asio::this_coro::cancellation_state).cancelled() !=
-                                        asio::cancellation_type::none;
     {
         const std::scoped_lock lock(mutex_);
-        if (!by_user) {
-            listed_.insert(ref.provider);
+        if (!esc) { // else the next turn may ask again
+            listed_.insert_or_assign(ref.provider, deps_.clock.now());
         }
         listing_.erase(ref.provider);
     }
     mine->close();
-    if (by_user) {
-        std::rethrow_exception(stopped);
+    if (esc) {
+        std::rethrow_exception(esc);
     }
 }
 

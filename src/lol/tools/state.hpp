@@ -129,8 +129,8 @@ public:
         std::optional<Digest> now{};
     };
 
-    // The kWatched most recent paths.
-    [[nodiscard]] std::vector<Probe> probes() const;
+    // The most recent paths, newest first.
+    [[nodiscard]] std::vector<Probe> probes(std::size_t most = kWatched) const;
     // Applies a scan's findings (on the strand). A path recorded again since its probe was taken
     // is skipped: the new record is newer than the scan. A change already returned is not
     // returned again until the bytes change once more.

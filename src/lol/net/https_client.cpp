@@ -38,6 +38,7 @@
 #include <atomic>
 #include <cctype>
 #include <cerrno>
+#include <charconv>
 #include <cstdlib>
 #include <deque>
 #include <format>
@@ -79,6 +80,13 @@ constexpr std::size_t kMaxWrite = std::size_t{1} << 20U;    // offered to the so
 constexpr int kKeepAliveIdleSeconds = 30;
 constexpr int kKeepAliveEverySeconds = 10;
 constexpr unsigned kGoneAfterMs = 90'000;
+// A peer that is there was heard kKeepAliveIdleSeconds ago at most, and a round trip.
+constexpr std::chrono::seconds kHeardLately{kKeepAliveIdleSeconds + 5};
+// How long before the server closes an idle connection it is no longer used: a request takes a
+// while to get there.
+constexpr std::chrono::seconds kBeforeItCloses{1};
+// The clock that counts sleep and the one that does not differ by no more while a machine is awake.
+constexpr std::chrono::seconds kAsleep{1};
 constexpr std::size_t kMaxIdleTotal = 64;      // idle sockets across every origin
 constexpr std::size_t kMaxCachedSessions = 64; // TLS sessions, one per host
 constexpr std::size_t kMaxDnsEntries = 256;
@@ -180,17 +188,34 @@ Error to_error(const boost::system::error_code& ec, std::string_view what, Code 
     return make_error(fallback, std::format("{}: {}", what, ec.message()));
 }
 
-// True when an idle pooled socket is still usable: no EOF and no unexpected bytes. A connection
-// that was opened and never used (a pre-warm) may hold the TLS 1.3 session tickets the server
-// sent after the handshake, which look like any other record from outside OpenSSL: bytes are
+// True when an idle pooled socket is still usable: not closed by the peer, and no unexpected bytes.
+// A connection that was opened and never used (a pre-warm) may hold the TLS 1.3 session tickets the
+// server sent after the handshake, which look like any other record from outside OpenSSL: bytes are
 // expected there, and the next request's read takes them in.
 bool idle_socket_alive(tcp::socket& socket, bool unused_tls) {
+    if (os::peer_closed(socket.native_handle())) {
+        return false;
+    }
     char byte = 0;
     const auto n = ::recv(socket.native_handle(), &byte, 1, MSG_PEEK | MSG_DONTWAIT);
     if (n == 1) {
         return unused_tls;
     }
     return n < 0 && errno == EAGAIN; // EWOULDBLOCK is the same value on Linux
+}
+
+// The `timeout=5` of a reply's Keep-Alive header, in seconds: how long the server keeps the
+// connection once it is idle.
+std::optional<std::chrono::seconds> keep_alive_of(std::string_view header) {
+    constexpr std::string_view kKey = "timeout=";
+    const auto at = header.find(kKey);
+    if (at == std::string_view::npos) {
+        return std::nullopt;
+    }
+    header.remove_prefix(at + kKey.size());
+    unsigned seconds = 0;
+    const auto read = std::from_chars(header.data(), header.data() + header.size(), seconds);
+    return read.ec == std::errc{} ? std::optional(std::chrono::seconds{seconds}) : std::nullopt;
 }
 
 void tune_socket(tcp::socket& socket) {
@@ -225,8 +250,10 @@ struct Connection {
     std::string host;               // for the TLS session cache
     Transport transport;
     beast::flat_buffer buffer;
-    std::unique_ptr<std::array<char, kReadBuffer>> body; // allocated on first body read
-    std::chrono::nanoseconds idle_since{};               // ClientOptions::since_boot
+    std::unique_ptr<std::array<char, kReadBuffer>> body;    // allocated on first body read
+    std::chrono::nanoseconds idle_since{};                  // ClientOptions::since_boot
+    Clock::time_point idle_from{};                          // the same moment, sleep not counted
+    std::chrono::seconds kept_for = std::chrono::hours{24}; // idle, by the server's own word
     Clock::time_point deadline = Clock::time_point::max();
     // Never pooled. An operation ended past its deadline: Beast's timeout handler for it may still
     // be queued on that request's strand and reads the stream's state when it runs, and on a pooled
@@ -264,6 +291,19 @@ struct Connection {
     [[nodiscard]] TlsStream* tls() noexcept {
         auto* held = std::get_if<std::unique_ptr<TlsStream>>(&transport);
         return held != nullptr ? held->get() : nullptr;
+    }
+
+    // Into the pool. Its read buffers, 128 KiB, wait for no reply there.
+    void rest(std::chrono::nanoseconds now) {
+        idle_since = now;
+        idle_from = Clock::now();
+        body.reset();
+        buffer.shrink_to_fit(); // empty: a connection with bytes left over is never pooled
+    }
+
+    // Whether the machine slept since rest().
+    [[nodiscard]] bool slept(std::chrono::nanoseconds now) const {
+        return (now - idle_since) - (Clock::now() - idle_from) > kAsleep;
     }
 
     // Puts TLS over the plain socket; the handshake is the caller's.
@@ -537,8 +577,10 @@ struct ClientCore : std::enable_shared_from_this<ClientCore> {
     };
 
     std::expected<Trust, Error> trust(bool bundle);
-    std::unique_ptr<Connection> take_idle(const std::string& key);
-    void release(std::unique_ptr<Connection> conn);
+    // `again`: the request may be sent a second time (ClientOptions::pool_idle_most).
+    std::unique_ptr<Connection> take_idle(const std::string& key, bool again);
+    void release(std::unique_ptr<Connection> conn); // used: idle from now on
+    void keep(std::unique_ptr<Connection> conn);    // into the pool, as old as it is
     void collect_stale(std::vector<std::unique_ptr<Connection>>& out);
     void discard(std::vector<std::unique_ptr<Connection>>& conns);
     void remember_session(Connection& conn);
@@ -668,14 +710,25 @@ std::expected<ClientCore::Trust, Error> ClientCore::trust(bool bundle) {
     return Trust{.context = &*ctx, .other = directory.has_value()};
 }
 
+namespace {
+
+// Whether the peer of a connection that rested for long is known to be there still.
+bool still_there(Connection& conn, std::chrono::nanoseconds now) {
+    const auto heard = os::last_heard(conn.tcp().socket().native_handle());
+    return heard && *heard <= kHeardLately && !conn.slept(now);
+}
+
+} // namespace
+
 // Under `mutex`: moves out every expired idle connection, of any origin, then the oldest
 // ones beyond kMaxIdleTotal, so origins visited once don't keep their sockets forever.
 void ClientCore::collect_stale(std::vector<std::unique_ptr<Connection>>& out) {
     const auto now = options.since_boot();
+    const auto most = std::max(options.pool_idle_most, options.pool_idle_timeout);
     std::size_t total = 0;
     for (auto it = pool.begin(); it != pool.end();) {
         auto& idle = it->second; // oldest first
-        while (!idle.empty() && now - idle.front()->idle_since >= options.pool_idle_timeout) {
+        while (!idle.empty() && now - idle.front()->idle_since >= most) {
             out.push_back(std::move(idle.front()));
             idle.pop_front();
         }
@@ -702,26 +755,36 @@ void ClientCore::discard(std::vector<std::unique_ptr<Connection>>& conns) {
     conns.clear();
 }
 
-std::unique_ptr<Connection> ClientCore::take_idle(const std::string& key) {
+std::unique_ptr<Connection> ClientCore::take_idle(const std::string& key, bool again) {
     std::vector<std::unique_ptr<Connection>> stale;
     for (;;) {
+        const auto now = options.since_boot();
+        bool rested = false; // for longer than any request may trust without a look
+        bool closing = false;
         std::unique_ptr<Connection> conn;
         {
             const std::scoped_lock lock(mutex);
             collect_stale(stale);
             const auto it = pool.find(key);
             if (it != pool.end()) {
-                conn = std::move(it->second.back()); // most recently used first
-                it->second.pop_back();
-                if (it->second.empty()) {
-                    pool.erase(it);
+                auto& latest = it->second.back(); // most recently used first
+                const auto idle = now - latest->idle_since;
+                rested = idle >= options.pool_idle_timeout;
+                closing = idle >= latest->kept_for - kBeforeItCloses;
+                if (again || !rested) {
+                    conn = std::move(latest);
+                    it->second.pop_back();
+                    if (it->second.empty()) {
+                        pool.erase(it);
+                    }
                 }
             }
         }
         discard(stale);
-        // The liveness probe is a syscall: made outside the lock.
+        // The liveness probes are syscalls: made outside the lock.
         if (!conn ||
-            idle_socket_alive(conn->tcp().socket(), conn->unused && conn->tls() != nullptr)) {
+            (!closing && (!rested || still_there(*conn, now)) &&
+             idle_socket_alive(conn->tcp().socket(), conn->unused && conn->tls() != nullptr))) {
             return conn;
         }
         stale.push_back(std::move(conn));
@@ -808,7 +871,11 @@ void ClientCore::forget_context(const asio::execution_context* context) {
 
 void ClientCore::release(std::unique_ptr<Connection> conn) {
     remember_session(*conn);
-    conn->idle_since = options.since_boot();
+    conn->rest(options.since_boot());
+    keep(std::move(conn));
+}
+
+void ClientCore::keep(std::unique_ptr<Connection> conn) {
     bool first_in_context = false;
     {
         const std::scoped_lock lock(mutex);
@@ -1207,6 +1274,9 @@ struct Stream::Impl {
         if (!error && !conn->unfit && parser->is_done() && parser->keep_alive() &&
             conn->buffer.size() == 0 &&
             parser->get().result() != http::status::switching_protocols) {
+            if (const auto kept = keep_alive_of(parser->get()[http::field::keep_alive])) {
+                conn->kept_for = *kept;
+            }
             client->release(std::move(conn));
         } else {
             client->remember_session(*conn);
@@ -1302,7 +1372,7 @@ asio::awaitable<std::expected<std::span<const char>, Error>> Stream::read() {
         co_return std::unexpected(*s.error);
     }
     if (!s.conn->body) {
-        s.conn->body = std::make_unique<std::array<char, kReadBuffer>>();
+        s.conn->body = std::make_unique_for_overwrite<std::array<char, kReadBuffer>>();
     }
     auto& buffer = s.conn->buffer;
     while (!s.parser->is_done()) {
@@ -1399,7 +1469,7 @@ ClientCore::open_once(std::shared_ptr<ClientCore> self, const Url& url, const Re
                             request.replay_unanswered;
     bool sent = false; // in either attempt
     for (int attempt = 0; attempt < 2; ++attempt) {
-        auto conn = attempt == 0 ? take_idle(key) : nullptr;
+        auto conn = attempt == 0 ? take_idle(key, replayable) : nullptr;
         const bool was_reused = conn != nullptr;
         if (was_reused) {
             ++reused;
@@ -1613,7 +1683,7 @@ asio::awaitable<std::expected<Stream, Error>> HttpsClient::open(Request request)
     }
 }
 
-asio::awaitable<std::expected<void, Error>> HttpsClient::warm(std::string url_text) {
+asio::awaitable<std::expected<bool, Error>> HttpsClient::warm(std::string url_text) {
     auto url = parse_url(url_text);
     if (!url) {
         co_return std::unexpected(std::move(url.error()));
@@ -1625,9 +1695,9 @@ asio::awaitable<std::expected<void, Error>> HttpsClient::warm(std::string url_te
     const auto ex = co_await asio::this_coro::executor;
     asio::execution_context* const owner = &asio::query(ex, asio::execution::context);
     std::string key = pool_key(*url, *proxy, owner);
-    if (auto idle = impl_->take_idle(key)) {
-        impl_->release(std::move(idle));
-        co_return std::expected<void, Error>{};
+    if (auto idle = impl_->take_idle(key, true)) {
+        impl_->keep(std::move(idle));
+        co_return false;
     }
     auto conn = co_await or_cancelled(impl_->connect(*url, *proxy, std::move(key), owner));
     if (!conn) {
@@ -1641,7 +1711,7 @@ asio::awaitable<std::expected<void, Error>> HttpsClient::warm(std::string url_te
         (*conn)->unused = true;
         impl_->release(std::move(*conn));
     }
-    co_return std::expected<void, Error>{};
+    co_return true;
 }
 
 asio::awaitable<std::expected<Response, Error>> HttpsClient::request(Request request) {

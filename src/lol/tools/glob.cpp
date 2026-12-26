@@ -21,6 +21,7 @@
 #include <string_view>
 #include <system_error>
 #include <tuple>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -31,12 +32,6 @@ namespace {
 namespace asio = boost::asio;
 
 constexpr std::size_t kMaxResults = 500;
-
-struct Found {
-    std::string path; // from the walk's root
-    std::int64_t mtime_ns = 0;
-    const std::filesystem::path* root = nullptr;
-};
 
 // The alternatives that start under the walk base share one walk from it: it enters only the
 // directories on the way to, or below, their literal prefixes, and one file is matched against
@@ -84,7 +79,8 @@ asio::awaitable<ToolResult> run_glob(const Args& args, Ctx& ctx) {
     }
     std::error_code ec;
     if (!std::filesystem::is_directory(base, ec)) {
-        const auto near = std::filesystem::exists(base, ec) ? std::nullopt : nearest_path(base);
+        const auto near =
+            std::filesystem::exists(base, ec) ? std::nullopt : nearest_path(base, ctx.cwd);
         co_return fail(std::format(
             "{}: not a directory{}",
             search::display_path(base, ctx.cwd),
@@ -148,10 +144,14 @@ asio::awaitable<ToolResult> run_glob(const Args& args, Ctx& ctx) {
                            .patterns = &patterns,
                            .shown = search::display_path(root, ctx.cwd)});
     }
-    std::vector<Found> found;
+    // Walks from two roots (an outside one may lie above the base) can list a file twice, saved in
+    // between with two times: then every path is kept, absolute, before the newest are taken.
+    const bool many = jobs.size() > 1;
+    std::unordered_map<std::string, std::int64_t> met; // to its mtime
+    search::NewestFiles newest(kMaxResults);
     std::size_t unreadable = 0;
-    std::vector<std::string> pruned;
-    std::vector<std::string> ignored; // what would match, were it not for an ignore file
+    search::FirstFew pruned;
+    search::FirstFew ignored; // what would match, were it not for an ignore file
     const auto& pool = ctx.services.blocking;
     co_await offload(pool, [&](std::stop_token stop) {
         for (auto& job : jobs) {
@@ -162,40 +162,35 @@ asio::awaitable<ToolResult> run_glob(const Args& args, Ctx& ctx) {
                     *patterns, [rel](const std::string& p) { return search::wildmatch(p, rel); });
             };
             auto stats = search::walk(job.options, [&](const search::WalkEntry& e) {
-                found.push_back(Found{
-                    .path = std::string(e.rel), .mtime_ns = e.mtime_ns, .root = &job.options.root});
+                if (many) {
+                    met.insert_or_assign(e.path().native(), e.mtime_ns);
+                } else {
+                    newest.add(e.rel, e.mtime_ns);
+                }
                 return true;
             });
             unreadable += stats.unreadable;
-            for (auto& p : stats.pruned) {
-                pruned.push_back(job.shown.empty() ? std::move(p)
-                                                   : std::format("{}/{}", job.shown, p));
+            for (auto& name : stats.pruned.names) {
+                name = job.shown.empty() ? name : std::format("{}/{}", job.shown, name);
             }
-            for (const auto& i : stats.ignored) {
-                ignored.push_back(search::display_path(job.options.root / i, ctx.cwd));
+            pruned.add(stats.pruned);
+            for (auto& name : stats.ignored.names) {
+                name = search::display_path(job.options.root / name, ctx.cwd);
             }
+            ignored.add(stats.ignored);
         }
         return true;
     });
-    const auto newest_first = [](const Found& a, const Found& b) {
-        return std::tie(b.mtime_ns, *a.root, a.path) < std::tie(a.mtime_ns, *b.root, b.path);
-    };
-    if (jobs.size() > 1) { // two walks (an outside root under the base) may list a file twice
-        for (auto& f : found) {
-            f.path = (*f.root / f.path).string();
-            f.root = &jobs.front().options.root;
-        }
-        std::ranges::sort(found, {}, &Found::path);
-        const auto dup = std::ranges::unique(found, {}, &Found::path);
-        found.erase(dup.begin(), dup.end());
+    for (const auto& [path, mtime_ns] : met) {
+        newest.add(path, mtime_ns);
     }
-    const auto shown = std::min(found.size(), kMaxResults);
-    std::ranges::partial_sort(
-        found, found.begin() + static_cast<std::ptrdiff_t>(shown), newest_first);
+    const auto total = newest.seen();
+    const auto found = newest.take();
     std::string out;
     std::string first_quoted;
-    for (const auto& f : std::span(found).first(shown)) {
-        auto name = search::quoted_name(search::display_path(*f.root / f.path, ctx.cwd));
+    for (const auto& f : found) {
+        const auto path = many ? std::filesystem::path(f.path) : jobs.front().options.root / f.path;
+        auto name = search::quoted_name(search::display_path(path, ctx.cwd));
         if (first_quoted.empty() && name.starts_with('"')) {
             first_quoted = name;
         }
@@ -207,20 +202,16 @@ asio::awaitable<ToolResult> run_glob(const Args& args, Ctx& ctx) {
         if (pattern.find('/') == std::string::npos) { // `*.ts` looks in this directory only
             out += std::format("[in subdirectories too: glob {{pattern: \"**/{}\"}}]\n", pattern);
         }
-        if (!ignored.empty()) { // "no files" alone reads as "there is none"
-            std::string named;
-            for (const auto& i : std::span(ignored).first(std::min(ignored.size(), 5UZ))) {
-                named += std::format("{}{}", named.empty() ? "" : ", ", search::quoted_name(i));
+        if (ignored.count > 0) { // "no files" alone reads as "there is none"
+            for (auto& name : ignored.names) {
+                name = search::quoted_name(name);
             }
-            out += std::format("[not listed, .gitignore hides it: {}{}]\n",
-                               named,
-                               ignored.size() > 5 ? std::format(" and {} more", ignored.size() - 5)
-                                                  : "");
+            out += std::format("[not listed, .gitignore hides it: {}]\n", ignored.list());
         }
-    } else if (found.size() > kMaxResults) {
+    } else if (total > found.size()) {
         out += std::format("{} more; narrow the pattern (a directory prefix, an extension) or "
                            "search inside one: glob {{pattern: \"{}\", path: \"<dir>\"}}\n",
-                           found.size() - kMaxResults,
+                           total - found.size(),
                            pattern);
     }
     if (!first_quoted.empty()) {

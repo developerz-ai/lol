@@ -21,11 +21,12 @@ namespace lol::ui::show {
 [[nodiscard]] std::string eta(std::optional<std::chrono::seconds> d,
                               std::optional<std::chrono::seconds> range = {});
 
-// Dollars: $0.84 · $3.10 · $41 (no cents from $100 up); `<$0.01` below a cent.
-[[nodiscard]] std::string money(double usd);
+// Dollars: $0.84 · $3.10 · $41 (no cents from $100 up); `<$0.01` below a cent. One that is only
+// `about` that much has a `~`, but for `<`, which says as much.
+[[nodiscard]] std::string money(double usd, bool about = false);
 
 // Whole dollars, rounded, for tight spots: `$3`, `$120`; `<$1` below a dollar.
-[[nodiscard]] std::string money_short(double usd);
+[[nodiscard]] std::string money_short(double usd, bool about = false);
 
 // What a million tokens cost: `$2.50` · `$15` · `$0.075`: to the cent, below a dollar to a tenth
 // of one.

@@ -64,20 +64,25 @@ test('the folders, the one used last first, each with its branch', async () => {
     find workspace api notes -exec touch -h -d @1700000000 {} +
     touch -d @1700000300 workspace/tool/.git/HEAD
     touch -d @1700000200 workspace/acme/shop/.git/HEAD
-    mkdir -p .lol/web/one && echo "$HOME/notes" >.lol/web/one/dir && touch -d @1700000100 notes`);
+    mkdir -p .lol/web/one && echo "$HOME/notes" >.lol/web/one/dir
+    touch -d @1700000100 .lol/web/one/dir
+    # A task that is closed was work in its folder all the same; the latest one counts.
+    mkdir -p .lol/web/two .lol/web/three && touch .lol/web/two/closed .lol/web/three/closed
+    echo "$HOME/api" | tee .lol/web/two/dir >.lol/web/three/dir
+    touch -d @1700000400 .lol/web/three/dir && touch -d @1700000500 .lol/web/two/dir`);
   const dirs = await listDirs(at.line, at.sshd.home);
   expect(
     dirs.map(({ name, branch, usedAt }) => [name, branch, usedAt / 1000 - 1700000000]),
   ).toEqual([
+    ['api', 'main', 500],
     ['workspace/tool', 'dev', 300],
     ['acme/shop', 'main', 200],
     ['notes', null, 100],
-    ['api', 'main', 0],
     ['acme/plain', null, 0],
     ['acme/tree', 'feat/tree', 0],
     ["x/it's 1", null, 0],
   ]);
-  expect(dirs[0]?.path).toBe(`${at.sshd.home}/workspace/tool`);
+  expect(dirs[1]?.path).toBe(`${at.sshd.home}/workspace/tool`);
 });
 
 test('no folders is no error', async () => {

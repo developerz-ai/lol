@@ -598,12 +598,14 @@ private:
         if (step == kTyped) {
             return {Call{id, "bash", typing_.bash()}};
         }
-        if (step <= kAfter) { // long outputs: the window fills
-            return {Call{id,
-                         "bash",
-                         std::format(R"({{"command":"seq {} {}"}})",
-                                     step * 100'000LL,
-                                     (step * 100'000LL) + 4000)}};
+        if (step <= kAfter) { // long outputs, of lines as wide as a log's: the window fills
+            return {
+                Call{id,
+                     "bash",
+                     std::format(R"({{"command":"seq -f 'line %.0f of the long log of a build' )"
+                                 R"({} {}"}})",
+                                 step * 100'000LL,
+                                 (step * 100'000LL) + 1000)}};
         }
         // What the three lines changed, read from what the model is shown at this point: after
         // two compactions, so they must have survived them.

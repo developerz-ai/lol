@@ -115,9 +115,23 @@ nearest(std::string_view want, std::span<const std::string> candidates, std::siz
     return out;
 }
 
-std::optional<std::filesystem::path> nearest_path(const std::filesystem::path& missing) {
-    auto path = missing.lexically_normal();
+std::optional<std::filesystem::path> nearest_path(const std::filesystem::path& missing,
+                                                  const std::filesystem::path& cwd) {
+    const auto path = missing.lexically_normal();
     std::error_code ec;
+    if (std::filesystem::exists(path, ec)) {
+        return std::nullopt;
+    }
+    const auto below = path.lexically_relative(cwd);
+    const auto rel = below.empty() || *below.begin() == ".." ? path.relative_path() : below;
+    for (auto dir = cwd; !dir.empty(); dir = dir.parent_path()) {
+        if (auto there = dir / rel; std::filesystem::exists(there, ec)) {
+            return there;
+        }
+        if (dir == dir.root_path()) {
+            break;
+        }
+    }
     auto base = path;
     while (!base.empty() && !std::filesystem::exists(base, ec)) {
         if (base == base.parent_path()) {
@@ -125,7 +139,7 @@ std::optional<std::filesystem::path> nearest_path(const std::filesystem::path& m
         }
         base = base.parent_path();
     }
-    if (base.empty() || base == path) {
+    if (base.empty()) {
         return std::nullopt;
     }
     auto out = base;

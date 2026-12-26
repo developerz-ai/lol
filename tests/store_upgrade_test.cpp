@@ -7,6 +7,7 @@
 #include "lol/store/db.hpp"
 #include "lol/store/kv.hpp"
 #include "lol/store/sessions.hpp"
+#include "lol/store/typed.hpp"
 #include "lol/store/usage.hpp"
 
 #include "support/store_fakes.hpp"
@@ -120,9 +121,10 @@ TEST_CASE("upgrade: a newer lol.db than this lol is refused, not changed", "[sto
 
 TEST_CASE("upgrade: lol.db of an earlier release opens, migrated, with nothing lost",
           "[store][upgrade]") {
-    const auto release = GENERATE(as<std::string>{}, "v0.1.0", "v0.1.3", "v1.0.0", "v1.1.0");
+    const auto release =
+        GENERATE(as<std::string>{}, "v0.1.0", "v0.1.3", "v1.0.0", "v1.1.0", "v1.10.0");
     // v1.0.0 carried v0.1.3's rows up and archived one message in a compaction; v1.1.0 carried
-    // those up and gave the session a secret.
+    // those up and gave the session a secret; v1.10.0 carried them on.
     const int archived_before = release >= "v1.0.0" ? 1 : 0;
     INFO(release);
     const TempDir dir;
@@ -145,6 +147,7 @@ TEST_CASE("upgrade: lol.db of an earlier release opens, migrated, with nothing l
     CHECK(count(*db, "catalog") == 2);
     CHECK(count(*db, "kv") == 3);
     CHECK(count(*db, "messages_archive") == archived_before);
+    CHECK(count(*db, "typed") == 0); // what an older lol was told is not known apart
     CHECK(kv::get(*db, "autocompact").value() == "80%");
     CHECK(kv::get(*db, "default_model").value() == "work/claude-x");
     const auto spent = db->raw().execAndGet("SELECT SUM(cost_usd) FROM usage").getDouble();
@@ -183,7 +186,7 @@ TEST_CASE("upgrade: lol.db of an earlier release opens, migrated, with nothing l
     CHECK(messages::archived(*db, session.id).value().size() ==
           5 + static_cast<std::size_t>(archived_before));
     // RT1: a session of an older lol gets its secret when it is resumed, and keeps it.
-    const bool had_secret = release == "v1.1.0";
+    const bool had_secret = release.starts_with("v1.1");
     CHECK(session_secret_empty(*db, session.id) != had_secret);
     const auto secret = sessions::secret(*db, session.id).value();
     CHECK(secret.size() == 32);
@@ -205,16 +208,26 @@ TEST_CASE("upgrade: lol.db of an earlier release opens, migrated, with nothing l
 
 TEST_CASE("upgrade: a lol killed in the middle of the migration loses nothing",
           "[store][upgrade]") {
-    // Each step of v6, and what makes it final.
-    const auto killed_at = GENERATE(as<std::string>{},
-                                    "INSERT INTO kv_by_rowid",
-                                    "DROP TABLE kv",
-                                    "ALTER TABLE kv_by_rowid",
-                                    "PRAGMA user_version = 6",
-                                    "COMMIT");
-    INFO(killed_at);
+    struct Kill {
+        std::string at;
+        std::string release;
+        int version; // of its lol.db
+    };
+
+    // Each step of v6 and of v7, and what makes it final.
+    const auto [killed_at, release, version] =
+        GENERATE(Kill{"INSERT INTO kv_by_rowid", "v1.1.0", 5},
+                 Kill{"DROP TABLE kv", "v1.1.0", 5},
+                 Kill{"ALTER TABLE kv_by_rowid", "v1.1.0", 5},
+                 Kill{"PRAGMA user_version = 6", "v1.1.0", 5},
+                 Kill{"COMMIT", "v1.1.0", 5},
+                 Kill{"CREATE INDEX typed_by_repo", "v1.10.0", 6},
+                 Kill{"CREATE INDEX typed_by_session", "v1.10.0", 6},
+                 Kill{"PRAGMA user_version = 7", "v1.10.0", 6},
+                 Kill{"COMMIT", "v1.10.0", 6});
+    INFO(release << " at " << killed_at);
     const TempDir dir;
-    const auto path = restore(dir, "v1.1.0");
+    const auto path = restore(dir, release);
     Child upgrade([&] {
         kill_before = killed_at;
         sqlite3_auto_extension(reinterpret_cast<void (*)()>(&watch_statements)); // NOLINT
@@ -224,7 +237,7 @@ TEST_CASE("upgrade: a lol killed in the middle of the migration loses nothing",
 
     {
         SQLite::Database raw(path.string(), SQLite::OPEN_READWRITE);
-        CHECK(raw.execAndGet("PRAGMA user_version").getInt() == 5);
+        CHECK(raw.execAndGet("PRAGMA user_version").getInt() == version);
     }
     auto db = Db::open(path);
     REQUIRE(db.has_value());
@@ -238,7 +251,8 @@ TEST_CASE("upgrade: a lol killed in the middle of the migration loses nothing",
 
 TEST_CASE("upgrade: many lols upgrade one lol.db at once, some killed, beside an older one at work",
           "[store][upgrade][concurrency]") {
-    const auto release = GENERATE(as<std::string>{}, "v0.1.0", "v0.1.3", "v1.0.0", "v1.1.0");
+    const auto release =
+        GENERATE(as<std::string>{}, "v0.1.0", "v0.1.3", "v1.0.0", "v1.1.0", "v1.10.0");
     constexpr unsigned kSeed = 20261223;
     INFO(release << ", seed " << kSeed);
     std::mt19937 rng(kSeed);
@@ -333,6 +347,30 @@ TEST_CASE("upgrade: a disk without room for the faster kv keeps the one it has",
     CHECK(db->user_version().value() == schema_version());
     CHECK(count(*db, "kv") == 3);
     CHECK(kv::get(*db, "autocompact").value() == "70%");
+}
+
+TEST_CASE("upgrade: a disk without room for the typed lines keeps all else at work",
+          "[store][upgrade]") {
+    const TempDir dir;
+    const auto path = restore(dir, "v1.10.0");
+    Child upgrade([&] {
+        sqlite3_auto_extension(reinterpret_cast<void (*)()>(&no_room_to_grow)); // NOLINT
+        auto db = Db::open(path);
+        if (!db || db->user_version().value() != 6 || typed::lines(*db, kRepo)) {
+            return 1;
+        }
+        // A line that finds no table costs the transaction it is in nothing.
+        auto txn = Txn::begin(*db);
+        const bool kept = txn && sessions::set_title(*db, 1, "goes on") &&
+                          !typed::add(*db, 1, kRepo, "[]") && txn->commit();
+        return kept && sessions::get(*db, 1).value().title == "goes on" ? 0 : 1;
+    });
+    CHECK(upgrade.wait() == 0);
+    auto db = Db::open(path); // there is room again
+    REQUIRE(db.has_value());
+    CHECK(db->user_version().value() == schema_version());
+    CHECK(sessions::get(*db, 1).value().title == "goes on");
+    CHECK(typed::add(*db, 1, kRepo, "[]"));
 }
 
 TEST_CASE("upgrade: a schema the code needs is still an error on a full disk", "[store][upgrade]") {

@@ -1,5 +1,7 @@
 #include "lol/tools/mcp/client.hpp"
 
+#include "lol/version.hpp"
+
 #include <boost/json/serialize.hpp>
 
 #include <algorithm>
@@ -196,7 +198,7 @@ boost::asio::awaitable<std::expected<void, RpcError>>
 Client::initialize(Clock::time_point deadline) {
     json::object params{{"protocolVersion", kProtocol},
                         {"capabilities", json::object{}},
-                        {"clientInfo", json::object{{"name", "lol"}, {"version", "0.1.0"}}}};
+                        {"clientInfo", json::object{{"name", "lol"}, {"version", kVersion}}}};
     auto init = co_await transport_->request("initialize", std::move(params), deadline);
     if (!init) {
         co_return std::unexpected(init.error());

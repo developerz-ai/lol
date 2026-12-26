@@ -3,9 +3,11 @@
 // the oracle is the same reply sent whole.
 #include "lol/net/https_client.hpp"
 #include "lol/net/sse.hpp"
+#include "lol/os/process.hpp"
 
 #include "support/compress.hpp"
 #include "support/net_fakes.hpp"
+#include "support/platform.hpp"
 #include "support/sse_spec.hpp"
 #include "support/temp_dir.hpp"
 #include <netinet/in.h>
@@ -421,6 +423,104 @@ TEST_CASE("wire: the kernel notices a peer that is gone within two minutes", "[n
     CHECK(give_up_ms <= 120'000);
 }
 
+// ---- connections that rest in the pool ----------------------------------------------------
+
+TEST_CASE("wire: a warmed connection the server gave up on is not used",
+          "[net][client][pool][tls]") {
+    // Most model APIs close one that brought no request within 15 s. The session tickets they sent
+    // before are still unread then, so it does not look closed.
+    const auto ca = TestCa::generate();
+    const TempDir dir;
+    asio::ssl::context tls(asio::ssl::context::tls_server);
+    tls.use_certificate_chain(asio::buffer(ca.leaf_pem));
+    tls.use_private_key(asio::buffer(ca.leaf_key_pem), asio::ssl::context::pem);
+    std::atomic<int> connections{0};
+    const RawServer server([&](tcp::socket& socket) {
+        asio::ssl::stream<tcp::socket&> stream(socket, tls);
+        boost::system::error_code ec;
+        stream.handshake(asio::ssl::stream_base::server, ec);
+        if (ec || ++connections == 1) {
+            return;
+        }
+        std::array<char, 4096> request{};
+        (void)stream.read_some(asio::buffer(request), ec);
+        asio::write(stream, asio::buffer(http_response(200, "ok")), ec);
+    });
+    HttpsClient client({.ca_file = ca.write_ca(dir.path())});
+    const auto url = std::format("https://127.0.0.1:{}/", server.port());
+    asio::io_context ioc;
+    REQUIRE(run(ioc, client.warm(url)).has_value());
+    const int fd = client_fd(server.port());
+    REQUIRE(fd >= 0);
+    const auto end = std::chrono::steady_clock::now() + 20s;
+    while (!lol::os::peer_closed(fd) && std::chrono::steady_clock::now() < end) {
+        std::this_thread::sleep_for(1ms);
+    }
+    // Never sent twice: on the closed one it would be lost.
+    const auto res = run(ioc, client.request({.method = Method::post, .url = url, .body = "$"}));
+    REQUIRE(res.has_value());
+    CHECK(res->body == "ok");
+    CHECK(client.stats().reused == 0);
+}
+
+TEST_CASE("wire: a connection idle for long serves a request that may be sent twice, and no other",
+          "[net][client][pool]") {
+    const FakeServer server([](const Received&) { return Script{Send{http_response(200, "ok")}}; });
+    HttpsClient client({.pool_idle_timeout = 0ms}); // any is idle for long
+    asio::io_context ioc;
+    const auto ask = [&](Method method, bool again) {
+        const auto res = run(
+            ioc,
+            client.request({.method = method, .url = server.url(), .replay_unanswered = again}));
+        REQUIRE(res.has_value());
+        return client.stats().connects;
+    };
+    CHECK(ask(Method::post, false) == 1);
+    CHECK(ask(Method::post, false) == 2);
+    const int kept = client_fd(server.port());
+    REQUIRE(kept >= 0);
+    if (!lol::os::last_heard(kept)) {
+        SKIP("this kernel does not say when a peer was last heard: no old connection is trusted");
+    }
+    CHECK(ask(Method::post, true) == 2); // a model call
+    CHECK(ask(Method::get, false) == 2);
+    CHECK(client.stats().reused == 2);
+}
+
+TEST_CASE("wire: a server's word on how long it keeps a connection is taken",
+          "[net][client][pool]") {
+    // Node's servers close after 5 s. One used in that very moment loses the request.
+    const auto [header, reused] =
+        GENERATE(std::pair{"Keep-Alive: timeout=5\r\n", 0U}, // idle for 4.5 s below
+                 std::pair{"Keep-Alive: timeout=5, max=100\r\n", 0U},
+                 std::pair{"Keep-Alive: timeout=0\r\n", 0U},
+                 std::pair{"Keep-Alive: timeout=60\r\n", 1U},
+                 std::pair{"Keep-Alive: max=100\r\n", 1U},
+                 std::pair{"Keep-Alive: timeout=soon\r\n", 1U},
+                 std::pair{"", 1U});
+    const FakeServer server(
+        [&](const Received&) { return Script{Send{http_response(200, "ok", header)}}; });
+    std::atomic<int> ms{0};
+    HttpsClient client({.since_boot = [&] { return std::chrono::milliseconds{ms.load()}; }});
+    asio::io_context ioc;
+    REQUIRE(run(ioc, client.request({.url = server.url()})).has_value());
+    ms = 4'500;
+    REQUIRE(run(ioc, client.request({.url = server.url()})).has_value());
+    INFO(header);
+    CHECK(client.stats().reused == reused);
+}
+
+TEST_CASE("wire: a connection the machine slept on is as old as the night", "[net][client][pool]") {
+    const FakeServer server([](const Received&) { return Script{Send{http_response(200, "ok")}}; });
+    std::atomic<int> minutes{0}; // since boot; the steady clock stands still
+    HttpsClient client({.since_boot = [&] { return std::chrono::minutes{minutes.load()}; }});
+    asio::io_context ioc;
+    REQUIRE(run(ioc, client.request({.url = server.url()})).has_value());
+    minutes = 1; // less than what a machine that stays awake keeps one for
+    REQUIRE(run(ioc, client.request({.url = server.url()})).has_value());
+    CHECK(client.stats().reused == 0);
+}
+
 // ---- names and addresses -----------------------------------------------------------------
 
 namespace {
@@ -611,6 +711,7 @@ void cancel_everywhere(const std::function<HttpsClient()>& make, const Ask& ask)
 
 TEST_CASE("wire: an Esc at any step of a request is Code::cancelled, never an exception",
           "[net][client][cancel]") {
+    const auto open_before = lol::test::open_descriptors(::getpid());
     const auto plain = [](const Received& r) {
         return r.target == "/moved" ? Script{Send{http_response(302, "", "Location: /\r\n")}}
                                     : Script{Send{chunked_head(200, "text/event-stream")},
@@ -655,6 +756,7 @@ TEST_CASE("wire: an Esc at any step of a request is Code::cancelled, never an ex
         cancel_everywhere([&] { return HttpsClient({.ca_file = ca_file}); },
                           [&](HttpsClient& client) { return warmed(&client, server.url()); });
     }
+    CHECK(lol::test::open_descriptors(::getpid()) == open_before);
 }
 
 // ---- replies cut anywhere --------------------------------------------------------------------

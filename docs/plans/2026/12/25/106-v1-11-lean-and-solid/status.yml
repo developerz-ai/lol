@@ -1,0 +1,31 @@
+plan: 106-v1-11-lean-and-solid
+title: "v1.11: lean and solid"
+status: in_progress
+created_by: "claude (opus 5.6), coordinator"
+worked_by: "claude (opus 5.6), coordinator + 20 seats"
+owner: developerz-ai
+percent: 96
+current_focus: "PR 177: round 2 of its review (21 threads) is mended and pushed; its answers are not posted yet"
+slices:
+  - { file: overview.md, status: in_progress, percent: 96 }
+prs:
+  - { id: 1, slices: [overview.md], base: main, depends_on: [], gate: "bin/check, by CI's legs", number: 177, state: draft }
+evidence:
+  - "local, 2026-12-26 05:08: every unit and end-to-end case in 14 shards on the shared build, none red"
+  - "macOS: every unit case green on ec72286e (ci run 51891915209)"
+  - "musl x86_64 15.77 MiB (v1.10.0: 16.95), release run 51882812599; first token 5.56 ms (7.28), idle 12.15 MiB (13.09); peak of a first start 54 to 57 MiB (74 to 92)"
+  - "a line typed one minute later into a long conversation: input price $0.0591 at $5/M (v1.10.0: $0.5210); 200 mixed steps: 24 % fewer input units"
+  - "guard fuzz: 6,000 lines of seed 80001, 0 lost (v1.10.0: 13); the final guards on two fresh seeds, 14,000 commands, 0 lost"
+  - "relay soak, servers cut at random: 0 pages, connections and streams left (before: 46, 47, 136); a new terminal in 2.7 round trips (about 7)"
+  - "five real tasks, two runs each, gpt-6-luna: v1.10.0 passed 7 of 10 for $0.322, v1.11 6 of 10 for $0.352: no difference that ten runs can show (evals/results/2026-12-26-v1.10-v1.11-gpt-6-luna.md)"
+works:
+  - "the draft PR as compile farm: every compiler's errors in 10 minutes"
+  - "a reviewer per area who did not write the code and may run the real binary: over 50 proven findings, among them a run that ended done with a red suite and a line that hung lol"
+tried_failed:
+  - "20 seats before the shared build was green once: a pass of under 3 minutes took over an hour"
+  - "every seat building for itself: 45 compilers took 18 GB of 24 on 2026-12-25 at 19:06; since then one build, in a cgroup with MemoryMax"
+  - "a judge that mends a figure or a changed test's reason in place (G31, G34): the reviewers showed that it let planted defects through; taken out whole, the judge is v1.10.0's word for word"
+deviations:
+  - "judge row: G31 and G34 stay open, both cost a round as before (00-thesis.md, Limits)"
+next_step: "1. PR 177: CI of the head green (the full local suite did not run on the last mends in guards, worktree, markdown, gate_baseline), then post the 21 answers, the next review, bin/pr-merge. 2. v1.11.0-rc.1 (release.yml changed), then v1.11.0, the web images and the relay looked at live, the numbers PR with the landing page recorded on the released binary. 3. Close 166 after a green nightly: on 106b50ec all 4,488 tests passed on a Mac, by hand."
+last_updated: 2026-12-26

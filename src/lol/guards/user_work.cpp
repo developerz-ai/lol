@@ -1,5 +1,7 @@
 #include "lol/guards/user_work.hpp"
 
+#include "lol/guards/expand.hpp"
+
 #include <fnmatch.h>
 
 #include <algorithm>
@@ -74,6 +76,29 @@ bool matches(const Target& target, const fs::path& file, int flags) {
     for (auto rest = file.lexically_relative(target.literal); !rest.empty();
          rest = rest.parent_path()) {
         if (::fnmatch(target.pattern.c_str(), rest.c_str(), flags) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// May a pathspec's glob, whose `*` crosses directories, name something in the untracked directory
+// `dir`? Its files are not listed. In one too big to look through: yes.
+bool reaches_into(const Target& target, const fs::path& dir) {
+    constexpr int kWalked = 20'000;
+    if (target.pattern.empty() || !in(dir, target.literal)) {
+        return false;
+    }
+    std::error_code ec;
+    int walked = 0;
+    const auto from = target.literal.native().size() + (target.literal.has_filename() ? 1 : 0);
+    for (fs::recursive_directory_iterator
+             at(dir, fs::directory_options::skip_permission_denied, ec),
+         end;
+         !ec && at != end;
+         at.increment(ec)) {
+        const auto name = at->path().native().substr(from);
+        if (++walked > kWalked || ::fnmatch(target.pattern.c_str(), name.c_str(), 0) == 0) {
             return true;
         }
     }
@@ -577,10 +602,20 @@ std::vector<std::string> lost_with(const UserWork& work,
             }
             continue;
         }
+        const bool none =
+            target.pattern.empty()
+                ? !is_there(target.literal)
+                : glob == Glob::shell && globbed(target.pattern, target.literal).size() == 1;
+        if (none) {
+            continue; // also in a directory that is the user's as a whole
+        }
         for (const auto& file : work.files) {
             const auto path = work.root / bare(file);
-            if ((file.untracked || !untracked_only) && matches(target, path, flags) &&
-                is_there(path) && !std::ranges::contains(out, file.path)) {
+            const bool named = (file.untracked || !untracked_only) &&
+                               (matches(target, path, flags) ||
+                                (glob == Glob::pathspec && file.path.ends_with('/') &&
+                                 reaches_into(target, path)));
+            if (named && is_there(path) && !std::ranges::contains(out, file.path)) {
                 out.push_back(file.path);
                 if (out.size() == most) {
                     return out;

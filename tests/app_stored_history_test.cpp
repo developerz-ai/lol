@@ -1,11 +1,15 @@
 #include "lol/app/stored_history.hpp"
 #include "lol/app/unfinished.hpp"
 
+#include "support/temp_dir.hpp"
+
 #include <boost/json/serialize.hpp>
 #include <catch2/catch_test_macros.hpp>
 
 #include <algorithm>
 #include <cstdint>
+#include <filesystem>
+#include <fstream>
 #include <string>
 #include <utility>
 #include <variant>
@@ -82,6 +86,65 @@ TEST_CASE("stored history: what was saved comes back as it was", "[app]") {
     CHECK(back.messages == said);
     CHECK(back.lost == 0);
     CHECK_FALSE(back.changed);
+}
+
+TEST_CASE("stored history: a line that was typed comes back as typed, without keys", "[app]") {
+    using Line = std::vector<ui::Pastes::Piece>;
+    const std::string key = "configured-key-value";
+    const config::Scrubber scrubber(std::vector<std::string>{key});
+    const auto again = [&](const Line& line) {
+        return app::typed_from_json(app::typed_to_json(line, scrubber));
+    };
+    const Line line{{.text = "why \"this\"?\n\t"}, {.text = "row 1\nrow 2\n", .pasted = true}};
+    CHECK(again(line) == line);
+    CHECK(again({{.text = "/goal fix it"}}) == Line{{.text = "/goal fix it"}});
+    CHECK(again({{.text = "use "}, {.text = "k=" + key + "\n", .pasted = true}}) ==
+          Line{{.text = "use "}, {.text = "k=«redacted»\n", .pasted = true}});
+    // Begun by hand, and the rest of it pasted: no half of it stays.
+    CHECK(again({{.text = "use " + key.substr(0, 9)}, {.text = key.substr(9), .pasted = true}}) ==
+          Line{{.text = "use «redacted»", .pasted = true}});
+    // Not a line this lol knows.
+    for (const auto* bad :
+         {"", "[]", "{}", "[1]", "[{\"typed\":1}]", "[{\"drawn\":\"x\"}]", "[{"}) {
+        INFO(bad);
+        CHECK_FALSE(app::typed_from_json(bad));
+    }
+}
+
+TEST_CASE("typed lines: only a worktree of the repository shares them", "[app]") {
+    namespace fs = std::filesystem;
+    const test::TempDir dir;
+    const auto repo = dir.path() / "repo";
+    const auto write = [](const fs::path& file, const std::string& text) {
+        fs::create_directories(file.parent_path());
+        std::ofstream(file) << text;
+    };
+    const auto trees = repo / ".claude" / "worktrees";
+    write(repo / ".git" / "HEAD", "ref: refs/heads/main\n");
+    CHECK(app::typed_repo(repo) == repo);
+
+    const auto links = [&write](const fs::path& tree, const std::string& to) {
+        write(tree / ".git", "gitdir: " + to + "\n");
+        return tree;
+    };
+    const auto git = (repo / ".git").string();
+    CHECK(app::typed_repo(links(trees / "fix", git + "/worktrees/fix")) == repo);
+    // git's worktree.useRelativePaths, and one made from inside another.
+    CHECK(app::typed_repo(links(trees / "near", "../../../.git/worktrees/near")) == repo);
+    CHECK(app::typed_repo(links(trees / "fix/.claude/worktrees/b", git + "/worktrees/b")) == repo);
+
+    // Cloned there, or a submodule there: repositories of their own.
+    const auto clone = trees / "fix" / "vendor";
+    write(clone / ".git" / "HEAD", "ref: refs/heads/main\n");
+    CHECK(app::typed_repo(clone) == clone);
+    write(trees / "clone" / ".git" / "HEAD", "ref: refs/heads/main\n");
+    CHECK(app::typed_repo(trees / "clone") == trees / "clone");
+    const auto module = links(trees / "fix" / "sub", git + "/worktrees/fix/modules/sub");
+    CHECK(app::typed_repo(module) == module);
+    // No repository around it.
+    const auto lone = dir.path() / ".claude" / "worktrees" / "x";
+    fs::create_directories(lone);
+    CHECK(app::typed_repo(lone) == lone);
 }
 
 TEST_CASE("stored history: a call that ends it is answered when a row before was lost", "[app]") {

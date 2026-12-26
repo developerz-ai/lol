@@ -18,7 +18,9 @@ namespace {
 // The root, what the index marks (files git was told not to look at, submodules), and the tree.
 // The copy keeps the index's time: by it git tells a file written in the same moment from one it
 // has read. No file above 100 MiB, no more than 512 MiB in one look, and no look once that much is
-// kept, so that nobody's disk fills up. What Git LFS copies goes with the look.
+// kept, so that nobody's disk fills up. What Git LFS copies goes with the look. The agent's notes
+// in tmp/ are no part of either. They are named by a pattern: `git add` fails on the very name of
+// what git ignores, also of what it is told to leave out (seen with 2.43).
 constexpr std::string_view kRead = R"sh(
 export GIT_OPTIONAL_LOCKS=0 # a submodule's index is not refreshed
 top=$(git rev-parse --show-toplevel) && cd "$top" || exit
@@ -38,11 +40,12 @@ trap 'rm -rf "$mine" "$mine.lock" "$mine.lfs"' EXIT
 [ ! -e "$real" ] || cp -p "$real" "$mine" || exit
 GIT_ALTERNATE_OBJECT_DIRECTORIES=$(git rev-parse --git-path objects)
 export GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_OBJECT_DIRECTORY="$0/objects" GIT_INDEX_FILE="$mine"
-sum=$(git "$@" ls-files -z -m -o --exclude-standard -- . ':(exclude)tmp' |
+files() { git "$@" -- . ':(exclude,glob)tm[p]' ':(exclude,glob)tm[p]/**'; }
+sum=$(files "$@" ls-files -z -m -o --exclude-standard |
     xargs -0 stat -c %s -- 2>/dev/null | # none of those that are gone
     awk '{ sum += $1 } END { printf "%.0f", sum }')
 [ "${sum:-0}" -lt 536870912 ] || exit 90
-git "$@" add -A $sparse -- . ':(exclude)tmp' || exit
+files "$@" add -A $sparse || exit
 case $marks in
 *160000*) git "$@" diff-files --quiet --ignore-submodules=untracked || exit 91 ;;
 esac

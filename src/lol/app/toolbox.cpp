@@ -13,6 +13,7 @@
 #include <array>
 #include <cstdint>
 #include <functional>
+#include <iterator>
 #include <stop_token>
 #include <string>
 #include <string_view>
@@ -276,11 +277,16 @@ boost::asio::awaitable<agent::CallOutcome> RegistryToolbox::call(const provider:
     }
     // Unknown tools and args that fail schema repair count toward the agent's model switch.
     const bool malformed = result.is_error && (!known || !call.raw_args.empty());
+    const auto shown = [](tools::Image& image) {
+        return provider::Image{.media_type = std::move(image.media_type),
+                               .base64 = std::move(image.base64)};
+    };
     std::optional<provider::Image> image;
     if (result.image) {
-        image = provider::Image{.media_type = std::move(result.image->media_type),
-                                .base64 = std::move(result.image->base64)};
+        image = shown(*result.image);
     }
+    std::vector<provider::Image> more;
+    std::ranges::transform(result.more_images, std::back_inserter(more), shown);
     co_return agent::CallOutcome{.result =
                                      provider::ToolResult{.call_id = call.id,
                                                           .content = std::move(result.content),
@@ -290,7 +296,8 @@ boost::asio::awaitable<agent::CallOutcome> RegistryToolbox::call(const provider:
                                  .tool = std::move(ran.tool),
                                  .forget_paths = std::move(result.forget_on_spill),
                                  .waited = result.waited,
-                                 .let_go = result.let_go};
+                                 .let_go = result.let_go,
+                                 .more_images = std::move(more)};
 }
 
 } // namespace lol::app

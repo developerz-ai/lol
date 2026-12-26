@@ -85,9 +85,9 @@ std::string cost_text(const Cost& cost, bool on_map) {
     if (!cost.usd) {
         return {};
     }
-    std::string out = (on_map || cost.estimated ? "~" : "") + show::money(*cost.usd);
+    auto out = show::money(*cost.usd, on_map || cost.estimated);
     if (on_map && cost.projected_usd) {
-        out += " → ~" + show::money_short(*cost.projected_usd);
+        out += " → " + show::money_short(*cost.projected_usd, /*about=*/true);
     }
     return out;
 }

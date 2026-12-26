@@ -306,8 +306,10 @@ Parsed parse_commands(std::string_view text) {
     bool in_word = false;
     std::vector<bool> flags; // one per word
     bool expanding = false;  // the current word
+    bool cut = false;        // Parsed::cut of the command that is being read
     bool quoted = false;     // the current word has a quote or a backslash: never a fd number
     std::string inside;      // Parsed::inside of the command that is being read
+    std::string brackets;    // Parsed::brackets of it
     std::vector<Redir> redirs;
     std::optional<Redir> to; // an operator waiting for its word
     auto end_word = [&] {
@@ -332,19 +334,23 @@ Parsed parse_commands(std::string_view text) {
         if (!words.empty() || !redirs.empty()) {
             out.commands.push_back(std::exchange(words, {}));
             out.expands.push_back(std::exchange(flags, {}));
+            out.cut.push_back(std::exchange(cut, false));
             out.redirects.push_back(std::exchange(redirs, {}));
             out.inside.push_back(std::exchange(inside, {}));
+            out.brackets.push_back(std::exchange(brackets, {}));
             out.links.push_back(link);
         }
     };
     // A bare `$(…)` ends the command here: its output lands in the word before it.
-    auto splice = [&] {
+    auto splice = [&](char bracket = '(') {
         out.nested = true;
         end_word();
-        if (!flags.empty()) {
+        if (bracket == '(' && !flags.empty()) {
             flags.back() = true;
+            cut = true;
         }
         end_command(Link::next);
+        brackets += bracket;
     };
     // The word before an operator is its fd when it is a bare number (`2>`).
     auto take_fd = [&] {
@@ -366,6 +372,7 @@ Parsed parse_commands(std::string_view text) {
     char quote = 0;
     Substitutions substitutions(text);
     std::vector<Heredoc> pending; // opened on this line, their bodies start after the newline
+    std::size_t line_from = 0;    // the first command of this line
     for (std::size_t i = 0; i < text.size(); ++i) {
         const char c = text[i];
         if (c == '#' && quote == 0 && !in_word) { // to the end of the line, or of its backticks
@@ -498,7 +505,7 @@ Parsed parse_commands(std::string_view text) {
                     return (r.op == "<<" || r.op == "<<-") && r.body.empty() &&
                            r.target == h.delimiter;
                 };
-                for (std::size_t k = 0; k < out.redirects.size(); ++k) {
+                for (std::size_t k = line_from; k < out.redirects.size(); ++k) {
                     const auto r = std::ranges::find_if(out.redirects[k], its);
                     if (r != out.redirects[k].end()) {
                         r->body = std::string(body);
@@ -509,11 +516,12 @@ Parsed parse_commands(std::string_view text) {
                 }
             }
             pending.clear();
+            line_from = out.commands.size();
             break;
         }
         case '`':
             ticked = !ticked;
-            splice();
+            splice(ticked ? '(' : ')');
             break;
         case '&':
             if (at("&>>") || at("&>")) {
@@ -536,8 +544,12 @@ Parsed parse_commands(std::string_view text) {
             break;
         case '(':
         case ')':
+            // `rm !(keep)`: with `extglob` the shell finds what that names.
+            cut = cut || (c == '(' && !words.empty() && !word.empty() &&
+                          std::string_view("!?*+@").contains(word.back()));
             out.nested = true;
             end_command(Link::next);
+            brackets += c;
             break;
         case ';':
             end_command(Link::next);
@@ -579,12 +591,13 @@ bool is_assignment(std::string_view w) {
 namespace {
 
 std::size_t past_keywords(const Words& w, std::size_t i) {
-    static constexpr std::array<std::string_view, 9> kKeywords{
-        "if", "while", "until", "do", "then", "else", "elif", "{", "!"};
-    while (i < w.size() && (is_assignment(w[i]) || std::ranges::contains(kKeywords, w[i]))) {
-        ++i;
+    static constexpr std::array<std::string_view, 10> kKeywords{
+        "if", "while", "until", "do", "then", "else", "elif", "{", "!", "coproc"};
+    while (i < w.size() &&
+           (is_assignment(w[i]) || w[i] == "function" || std::ranges::contains(kKeywords, w[i]))) {
+        i += w[i] == "function" ? 2U : 1U; // `function f { rm x; }`
     }
-    return i;
+    return std::min(i, w.size());
 }
 
 } // namespace
@@ -604,12 +617,13 @@ std::size_t command_index(const Words& w) {
         std::size_t operands = 0;
     };
 
-    static constexpr std::array<Wrapper, 14> kWrappers{{{"sudo", "ughpCrtTDRU"},
+    static constexpr std::array<Wrapper, 15> kWrappers{{{"sudo", "ughpCrtTDRU"},
                                                         {"doas", "uC"},
                                                         {"env", "uC"},
                                                         {"nice", "n"},
                                                         {"ionice", "cnpPu"},
                                                         {"timeout", "ks", 1},
+                                                        {"flock", "wE", 1},
                                                         {"stdbuf", "ioe"},
                                                         {"setsid", ""},
                                                         {"nohup", ""},
@@ -850,6 +864,16 @@ std::optional<std::filesystem::path> named_dir(std::string_view word,
     return path;
 }
 
+Block block_word(std::string_view word) {
+    static constexpr std::array<std::string_view, 7> kOpen{
+        "if", "while", "until", "for", "case", "select", "{"};
+    static constexpr std::array<std::string_view, 4> kClose{"fi", "done", "esac", "}"};
+    return std::ranges::contains(kOpen, word)    ? Block::opens
+           : word == "else" || word == "elif"    ? Block::parts
+           : std::ranges::contains(kClose, word) ? Block::closes
+                                                 : Block::none;
+}
+
 bool opens_block(const Words& w) {
     static constexpr std::array<std::string_view, 16> kKeywords{"for",
                                                                 "while",
@@ -932,8 +956,10 @@ cd_path(const Words& w, const std::filesystem::path& from, const std::filesystem
         physical = last == std::string::npos ? physical : w[k][last] == 'P';
     }
     std::error_code ec;
-    return physical ? std::filesystem::weakly_canonical(from / to, ec)
-                    : (from / to).lexically_normal();
+    const auto dir = physical ? std::filesystem::weakly_canonical(from / to, ec)
+                              : (from / to).lexically_normal();
+    // `a/..` leaves a slash at the end: the same place by another name.
+    return dir.has_filename() || !dir.has_relative_path() ? dir : dir.parent_path();
 }
 
 std::optional<std::filesystem::path> cd_to(const Words& w, const std::filesystem::path& from) {

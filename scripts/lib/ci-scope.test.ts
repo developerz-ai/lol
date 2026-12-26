@@ -1,7 +1,15 @@
 import { describe, expect, test } from 'bun:test';
-import { readFileSync } from 'node:fs';
+import { readFileSync, statSync } from 'node:fs';
 import { join, posix } from 'node:path';
-import { ciScope, gateFiles, kindOf, matrixJson, TIDY_FILES_PER_LEG, tidyLegs } from './ci-scope';
+import {
+  ciScope,
+  compiles,
+  gateFiles,
+  kindOf,
+  matrixJson,
+  TIDY_FILES_PER_LEG,
+  tidyLegs,
+} from './ci-scope';
 import { WEB_GATE_FILES, WEB_READS } from './web';
 import { parseLegs } from './workflow';
 
@@ -28,8 +36,9 @@ const running = (changed: readonly string[] | undefined, event?: string): string
     .map((c) => (c.leg.name.startsWith('tidy') ? `${c.leg.name}@${c.leg.shard}` : c.leg.name));
 
 /** What a code change runs; the nightly adds the legs marked so in ci.yml. */
-const every = ['gcc-14', 'clang-19', 'bench', 'tsan'];
-const nightly = ['gcc-14', 'gcc-14-e2e', 'clang-19', 'bench', 'tsan'];
+const every = ['gcc-14-1', 'gcc-14-2', 'clang-19', 'clang-19-e2e', 'bench', 'tsan'];
+const nightly = [...every.slice(0, 2), 'gcc-14-e2e', ...every.slice(2)];
+const withoutBench = every.filter((name) => name !== 'bench');
 const everyTidy = Array.from({ length: 8 }, (_, k) => `tidy-${k + 1}@${k + 1}/8`);
 
 describe('path → legs', () => {
@@ -69,20 +78,38 @@ describe('path → legs', () => {
       // LOL_E2E_FIXTURES "/../../../docs/x.md", ${CMAKE_CURRENT_LIST_DIR}/../ci/x
       for (const m of text.matchAll(/\/(?:\.\.\/)+((?:docs|ci|bin|scripts|site)\/[\w./-]+)/g))
         opened.add(m[1] ?? '');
+      // ${CMAKE_SOURCE_DIR}/bench/kernels.json
+      for (const m of text.matchAll(/\$\{CMAKE_SOURCE_DIR\}\/((?:bench|evals)\/[\w./-]+)/g))
+        opened.add(m[1] ?? '');
     }
     for (const f of [
+      'bench/kernels.json',
+      'bench/kernels_selftest',
+      'evals/judge.py',
+      'evals/tool-selection/surface.json',
       'docs/tool-inventory.md',
       'docs/idea/15-contracts.md',
       'docs/guide/recipes.md',
       'ci/triplets',
     ])
       expect([...opened]).toContain(f);
-    const isDir = (p: string): boolean => !/\.\w+$/.test(p);
+    const isDir = (p: string): boolean =>
+      statSync(join(root, p), { throwIfNoEntry: false })?.isDirectory() === true;
     const unseen = [...opened].filter((p) =>
-      ['prose', 'tooling'].includes(kindOf(isDir(p) ? `${p}/x` : p)),
+      ['prose', 'tooling', 'bench'].includes(kindOf(isDir(p) ? `${p}/x` : p)),
     );
     expect(unseen).toEqual([]);
-    expect(running(['docs/guide/recipes.md'])).toEqual(['gcc-14', 'clang-19', 'tsan']);
+    expect(running(['docs/guide/recipes.md'])).toEqual(withoutBench);
+  });
+
+  // Failure first: the numbers of a release (bench/history.json) ran every leg, 9 minutes on two
+  // releases in a row and 23 on another, and no program of those legs opens the file.
+  test("the bench's own numbers and scripts run the bench leg alone", () => {
+    for (const f of ['bench/history.json', 'bench/baseline.json', 'bench/run.sh', 'bench/selftest'])
+      expect({ f, legs: running([f, 'README.md']) }).toEqual({ f, legs: ['bench'] });
+    expect(running(['bench/history.json', 'tests/net_test.cpp'])).toEqual([...every, 'tidy-1@1/1']);
+    for (const f of ['bench/kernels.json', 'bench/kernels_selftest', 'bench/harness.cpp'])
+      expect({ f, legs: running([f]).slice(0, 6) }).toEqual({ f, legs: every });
   });
 
   test('every script a build leg starts is part of the gate', () => {
@@ -121,11 +148,34 @@ describe('path → legs', () => {
       'bin/tidy',
       'scripts/ci-scope.ts',
     ])
-      expect({ f, legs: running([f]) }).toEqual({ f, legs: [...nightly, ...everyTidy] });
+      expect({ f, legs: running([f]) }).toEqual({ f, legs: [...nightly, 'tidy-1@1/1'] });
+  });
+
+  // Failure first: eight machines were set up for 5 s of "no C++ in scope" each (run 51817731419).
+  test('a change to the gate has as many tidy legs as files to lint, and one to prove they work', () => {
+    const tidied = (changed: string[]): string[] =>
+      running(changed).filter((name) => name.startsWith('tidy'));
+    expect(tidied(['scripts/tidy.ts'])).toEqual(['tidy-1@1/1']);
+    expect(scope(['scripts/tidy.ts']).why).toBe(
+      'scripts/tidy.ts is part of the gate: every leg; tidy: 0 file(s), 1 leg(s)',
+    );
+    expect(tidied(['scripts/tidy.ts', 'src/lol/net/a.hpp'])).toEqual(['tidy-1@1/1']);
+    const many = new Map(
+      Array.from({ length: 2 * TIDY_FILES_PER_LEG }, (_, i) => [`src/lol/net/${i}.cpp`, '']),
+    );
+    const s = ciScope(legs, {
+      event: 'pull_request',
+      changed: ['scripts/tidy.ts', '.clang-tidy'],
+      deleted: [],
+      sources: many,
+      gate,
+    });
+    const shards = s.legs.filter((c) => c.runs && c.leg.name.startsWith('tidy'));
+    expect(shards.map((c) => c.leg.shard)).toEqual(['1/2', '2/2']);
   });
 
   test('ci.yml defines every leg, so it runs every leg; other workflows, the action, ci/, site/ none', () => {
-    expect(running(['.github/workflows/ci.yml'])).toEqual([...nightly, ...everyTidy]);
+    expect(running(['.github/workflows/ci.yml'])).toEqual([...nightly, 'tidy-1@1/1']);
     for (const f of [
       '.github/workflows/release.yml',
       '.github/dependabot.yml',
@@ -138,11 +188,11 @@ describe('path → legs', () => {
   });
 
   test('ci/apt-tools.sh installs every leg its tools: it runs every leg', () => {
-    expect(running(['ci/apt-tools.sh'])).toEqual([...nightly, ...everyTidy]);
+    expect(running(['ci/apt-tools.sh'])).toEqual([...nightly, 'tidy-1@1/1']);
   });
 
   test('C++ tests only: no bench; their files are linted', () => {
-    expect(running(['tests/net_test.cpp'])).toEqual(['gcc-14', 'clang-19', 'tsan', 'tidy-1@1/1']);
+    expect(running(['tests/net_test.cpp'])).toEqual([...withoutBench, 'tidy-1@1/1']);
   });
 
   test('a header: every build leg, tidy over its includers in one leg', () => {
@@ -242,7 +292,7 @@ describe('path → legs', () => {
     expect(running(['some/new/thing.xyz'])).toEqual(every);
   });
 
-  test('no base, the nightly, a run by hand: every leg, tidy in four', () => {
+  test('no base, the nightly, a run by hand: every leg, tidy in eight', () => {
     expect(running(undefined)).toEqual([...nightly, ...everyTidy]);
     expect(running(['README.md'], 'schedule')).toEqual([...nightly, ...everyTidy]);
     expect(running(['README.md'], 'workflow_dispatch')).toEqual([...nightly, ...everyTidy]);
@@ -268,18 +318,53 @@ test('tidy legs grow with the files to lint: 0, 5, 200', () => {
   expect(tidyLegs(200, 4)).toBe(4);
 });
 
-test("the matrix JSON is CI's include list: args one string, shard always set", () => {
+test("the matrix JSON is CI's include list: args one string, shard and part always set", () => {
   const json = JSON.parse(matrixJson(scope(['tests/net_test.cpp']))) as Record<string, string>[];
-  expect(json.map((l) => l['name'])).toEqual(['gcc-14', 'clang-19', 'tsan', 'tidy-1']);
+  expect(json.map((l) => l['name'])).toEqual([...withoutBench, 'tidy-1']);
   expect(json[0]).toEqual({
-    name: 'gcc-14',
+    name: 'gcc-14-1',
     cc: 'gcc-14',
     cxx: 'g++-14',
     args: '--only asan',
     shard: '1/1',
+    part: '1/2',
   });
-  expect(json.at(-1)?.['shard']).toBe('1/1');
+  expect(json.at(-1)).toMatchObject({ shard: '1/1', part: '1/1' });
   expect(matrixJson(scope(['README.md']))).toBe('[]');
+});
+
+test('what a compiler or clang-tidy reads has a cache to fill; numbers, prose and scripts have none', () => {
+  for (const f of [
+    'src/lol/net/a.cpp',
+    'src/lol/net/a.hpp',
+    'tests/net_test.cpp',
+    'tests/support/net_fakes.hpp',
+    'bench/kernels.cpp',
+    'CMakeLists.txt',
+    'CMakePresets.json',
+    'cmake/speed.cmake',
+    'vcpkg.json',
+    'vcpkg-ports/isocline/portfile.cmake',
+    'ci/triplets/x64-linux.cmake',
+    'prompts/system.md', // compiled in
+    'skills/x/SKILL.md',
+    '.clang-tidy',
+    'some/new/thing.xyz', // unknown: it might
+  ])
+    expect({ f, compiles: compiles(f) }).toEqual({ f, compiles: true });
+  for (const f of [
+    'README.md',
+    'docs/guide/recipes.md', // a test reads it, no compiler does
+    'bench/history.json',
+    'bench/kernels.json',
+    'evals/judge.py',
+    'tests/fixtures/judge/x.json',
+    'tests/e2e/fixtures/calc/a.py',
+    'scripts/check.ts',
+    '.github/workflows/ci.yml',
+    'web/bun.lock',
+  ])
+    expect({ f, compiles: compiles(f) }).toEqual({ f, compiles: false });
 });
 
 test('the gate closure follows imports from the entry points', () => {

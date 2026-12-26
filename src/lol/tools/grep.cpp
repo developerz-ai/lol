@@ -53,6 +53,8 @@ namespace search {
 namespace {
 
 constexpr std::size_t kMaxFileBytes = 5UZ * 1024 * 1024;
+// A file the call names is searched up to this, read whole: a log of a build is over 5 MiB.
+constexpr std::size_t kMaxNamedBytes = 256UZ * 1024 * 1024;
 constexpr std::size_t kMaxLineChars = 500;
 
 // Files whose name says they hold no text: not searched, nor named among those left out for size.
@@ -88,34 +90,13 @@ std::string binary_note(std::string_view shown) {
     return std::format("{} is a binary file: not searched (bash: `grep -a`)", shown);
 }
 
-// The files a search skipped for size: how many, the first few by name (in walk order).
-struct BigFiles {
-    static constexpr std::size_t kNamed = 5;
-    std::size_t count = 0;
-    std::vector<std::string> named;
-
-    void add(std::string path) {
-        if (named.size() < kNamed) {
-            named.push_back(std::move(path));
-        }
-        ++count;
-    }
-
-    [[nodiscard]] std::string note() const {
-        std::string names;
-        for (const auto& n : named) {
-            names += names.empty() ? "" : ", ";
-            names += n;
-        }
-        return std::format(
-            "{} files over {} MiB not searched: {}{} (search one with bash: `grep -n "
-            "<pattern> <file>`)",
-            count,
-            kMaxFileBytes >> 20U,
-            names,
-            count > named.size() ? ", …" : "");
-    }
-};
+// The files a search skipped for size.
+std::string big_note(const FirstFew& big) {
+    return std::format("{} files over {} MiB not searched: {} (name one as the path to search it)",
+                       big.count,
+                       kMaxFileBytes >> 20U,
+                       big.list());
+}
 
 // A single rg JSON line past this is not held: the rest of the search is cut with a note.
 constexpr std::size_t kMaxJsonLine = 32UZ * 1024 * 1024;
@@ -242,6 +223,9 @@ struct Matcher {
     // to the engine, and one with it is a match when that is all of the pattern.
     std::string literal;
     bool only_literal = false;
+    // For a line with more than ASCII in it: the engine takes a byte for a character.
+    std::optional<Alphabet> alphabet;
+    boost::regex narrow_re;
 };
 
 // No regex syntax: the pattern is its own literal.
@@ -251,15 +235,18 @@ bool is_literal(std::string_view pattern) {
 
 // Match lines of one file plus `context` lines around each. At most `budget` of them are kept, and
 // the first past it sets `more` and ends the search of this file (it stays in `out`, shown as
-// context when inside the window of the last kept one). Returns how many matched.
+// context when inside the window of the last kept one). `too_long`: a line of over kMaxFileBytes
+// with more than ASCII in it was left out. Returns how many matched.
 std::size_t search_text(std::string_view text,
                         const Matcher& matcher,
                         int context,
                         FileHits& out,
                         std::size_t budget,
-                        bool& more) {
+                        bool& more,
+                        bool& too_long) {
     std::vector<LineHit> hits;
     boost::cmatch m;
+    std::string narrowed;
     std::uint64_t number = 1; // of the line that starts at `counted`
     std::size_t counted = 0;
     for (std::size_t begin = 0; begin < text.size();) {
@@ -280,8 +267,23 @@ std::size_t search_text(std::string_view text,
             // A CRLF line ends before its CR: `foo;$` matches it, as rg --crlf does.
             auto line = text.substr(begin, end - begin);
             line.remove_suffix(line.ends_with('\r') ? 1 : 0);
-            hit = boost::regex_search(line.data(), line.data() + line.size(), m, matcher.re);
+            const bool wide = matcher.alphabet && !is_ascii(line);
+            if (wide && line.size() > kMaxFileBytes) {
+                too_long = true; // it needs as much room again
+                begin = end + 1;
+                continue;
+            }
+            std::string_view subject = line;
+            if (wide) {
+                matcher.alphabet->narrow(line, narrowed);
+                subject = narrowed;
+            }
+            hit = boost::regex_search(subject.data(),
+                                      subject.data() + subject.size(),
+                                      m,
+                                      wide ? matcher.narrow_re : matcher.re);
             at = hit ? static_cast<std::size_t>(m.position()) : 0;
+            at = hit && wide ? offset_of(line, at) : at;
         }
         if (hit) {
             number += static_cast<std::uint64_t>(
@@ -302,13 +304,14 @@ std::size_t search_text(std::string_view text,
     return hits.size();
 }
 
-// Whether a pattern asks for a line break: `\n` (or the character) outside a class, where
+// Whether a pattern asks for a line break: `\n`, `\R` (or the character) outside a class, where
 // `[^\n]` is common and harmless. Neither engine matches past the end of a line.
 bool spans_lines(std::string_view pattern) {
     bool in_class = false;
     for (std::size_t i = 0; i < pattern.size(); ++i) {
         const bool escaped = pattern[i] == '\\' && i + 1 < pattern.size();
-        if (!in_class && (pattern[i] == '\n' || (escaped && pattern[i + 1] == 'n'))) {
+        if (!in_class &&
+            (pattern[i] == '\n' || (escaped && (pattern[i + 1] == 'n' || pattern[i + 1] == 'R')))) {
             return true;
         }
         if (escaped) {
@@ -333,6 +336,8 @@ std::string bad_regex(std::string_view pattern, std::string_view reason) {
                pattern.find("(?<=") != std::string_view::npos ||
                pattern.find("(?<!") != std::string_view::npos) {
         hint = "; look-around needs PCRE2: run `rg -P` through bash, or match without it";
+    } else if (reason.contains("backreferences")) {
+        hint = "; run `grep -nE` through bash";
     } else if (reason.find("group") != std::string_view::npos ||
                reason.find("parenthesis") != std::string_view::npos) {
         hint = "; to match a literal parenthesis, escape it: `\\(`, `\\)`";
@@ -555,20 +560,22 @@ struct Searched {
     What what = What::done;
     std::vector<HitLine> lines{};
     std::size_t matches = 0;
-    bool more = false; // a match past the budget
+    bool more = false;     // a match past the budget
+    bool too_long = false; // a line was left out for its length
 };
 
-// A regular file whole, in one read(2) (procfs says its files hold nothing: those until they end).
-// A file truncated meanwhile gives short data, never a fault inside the regex engine.
-Searched::What load(const std::filesystem::path& p, std::string& out) {
-    constexpr std::size_t kLimit = kMaxFileBytes + 1;
+// A regular file of at most `most` bytes whole, in one read(2) (procfs says its files hold nothing:
+// those until they end). A file truncated meanwhile gives short data, never a fault inside the
+// regex engine.
+Searched::What load(const std::filesystem::path& p, std::size_t most, std::string& out) {
+    const auto limit = most + 1;
     const UniqueFd fd(::open(p.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK));
     struct stat st{};
     if (!fd || ::fstat(fd.get(), &st) != 0) {
         return Searched::What::unreadable;
     }
     const auto size = static_cast<std::size_t>(std::max<off_t>(st.st_size, 0));
-    for (auto room = std::max(size + 1, 4096UZ); size < kLimit; room = std::min(2 * room, kLimit)) {
+    for (auto room = std::max(size + 1, 4096UZ); size < limit; room = std::min(2 * room, limit)) {
         const auto had = out.size();
         ssize_t n = 0;
         out.resize_and_overwrite(room, [&](char* data, std::size_t) {
@@ -583,7 +590,7 @@ Searched::What load(const std::filesystem::path& p, std::string& out) {
         if (n == 0 || (size > 0 && out.size() < room)) {
             return Searched::What::done;
         }
-        if (out.size() >= kLimit) {
+        if (out.size() >= limit) {
             break;
         }
     }
@@ -593,9 +600,10 @@ Searched::What load(const std::filesystem::path& p, std::string& out) {
 Searched search_file(const std::filesystem::path& p,
                      const Matcher& matcher,
                      int context,
-                     std::size_t budget) {
+                     std::size_t budget,
+                     std::size_t most = kMaxFileBytes) {
     std::string content;
-    Searched out{.what = load(p, content)};
+    Searched out{.what = load(p, most, content)};
     if (out.what != Searched::What::done) {
         return out;
     }
@@ -605,7 +613,11 @@ Searched search_file(const std::filesystem::path& p,
     }
     FileHits hits;
     try {
-        out.matches = search_text(content, matcher, context, hits, budget, out.more);
+        // As rg: the first line starts behind a BOM, where `^` finds it.
+        const std::string_view text = content;
+        const auto start = text.starts_with(kUtf8Bom) ? kUtf8Bom.size() : 0;
+        out.matches =
+            search_text(text.substr(start), matcher, context, hits, budget, out.more, out.too_long);
     } catch (const std::runtime_error&) {
         out.what = Searched::What::too_complex; // Boost.Regex's own backtracking limit tripped
     }
@@ -620,11 +632,21 @@ std::expected<Matcher, std::string> matcher_of(const GrepQuery& q) {
     if (spans_lines(q.pattern)) {
         return std::unexpected(bad_regex(q.pattern, "a match cannot cross a line break"));
     }
+    if (refers_back(q.pattern)) { // as rg: two characters may look the same to this engine
+        return std::unexpected(bad_regex(q.pattern, "backreferences are not supported"));
+    }
     Matcher out;
+    const auto flags = static_cast<boost::regex::flag_type>(
+        boost::regex::perl | (q.case_insensitive ? boost::regex::icase : 0));
     try {
-        out.re.assign(q.pattern,
-                      static_cast<boost::regex::flag_type>(
-                          boost::regex::perl | (q.case_insensitive ? boost::regex::icase : 0)));
+        out.re.assign(q.pattern, flags);
+        out.alphabet = Alphabet::of(q.pattern, q.case_insensitive);
+        if (out.alphabet) {
+            out.narrow_re.assign(out.alphabet->pattern(), flags);
+        }
+        if (out.alphabet && !is_ascii(q.pattern)) {
+            out.re = out.narrow_re; // `é?` finds a line of ASCII too: a character, not a byte
+        }
     } catch (const boost::regex_error& err) {
         const std::string_view what = err.what();
         const auto reason = what.substr(0, what.find(".  ")); // without the echoed pattern
@@ -633,6 +655,9 @@ std::expected<Matcher, std::string> matcher_of(const GrepQuery& q) {
     if (!q.case_insensitive) {
         out.only_literal = !q.pattern.empty() && is_literal(q.pattern);
         out.literal = out.only_literal ? q.pattern : required_literal(q.pattern);
+    }
+    if (!out.alphabet && (q.case_insensitive || !exact_in_bytes(q.pattern))) {
+        return std::unexpected(bad_regex(q.pattern, kTooManyOwn));
     }
     return out;
 }
@@ -651,7 +676,7 @@ std::expected<GrepFindings, std::string> grep_fallback(const GrepQuery& q) {
     out.context = q.context > 0;
     out.context_lines = q.context;
     std::size_t unreadable = 0;
-    BigFiles big;
+    FirstFew big;
     bool too_complex = false;
     const GlobFilter filter(q.glob);
     const auto max = q.max == 0 ? std::numeric_limits<std::size_t>::max() : q.max;
@@ -667,7 +692,13 @@ std::expected<GrepFindings, std::string> grep_fallback(const GrepQuery& q) {
         case Searched::What::done:
             break;
         case Searched::What::big:
-            big.add(display_path(p, q.cwd));
+            if (one_file) {
+                out.notes.push_back(std::format("{} is over {} MiB: not searched (bash: `grep -n`)",
+                                                display_path(p, q.cwd),
+                                                kMaxNamedBytes >> 20U));
+            } else {
+                big.add(display_path(p, q.cwd));
+            }
             break;
         case Searched::What::binary:
             if (one_file) {
@@ -681,6 +712,12 @@ std::expected<GrepFindings, std::string> grep_fallback(const GrepQuery& q) {
             too_complex = true;
             return false;
         }
+        if (found.too_long) { // only in a file that was named: no other is as big as such a line
+            out.notes.push_back(std::format("{} has lines over {} MiB with characters outside "
+                                            "ASCII: those not searched (bash: `grep -n`)",
+                                            display_path(p, q.cwd),
+                                            kMaxFileBytes >> 20U));
+        }
         budget -= std::min(budget, found.matches);
         out.more = found.more;
         if (!found.lines.empty()) {
@@ -691,7 +728,7 @@ std::expected<GrepFindings, std::string> grep_fallback(const GrepQuery& q) {
     };
     if (one_file) {
         // An explicitly named file is searched whatever the glob says (as rg does).
-        (void)take(q.root, search_file(q.root, *matcher, q.context, max));
+        (void)take(q.root, search_file(q.root, *matcher, q.context, max, kMaxNamedBytes));
     } else {
         const PrefixGate gate(filter.narrowing().prefixes);
         WalkOptions options{
@@ -730,7 +767,7 @@ std::expected<GrepFindings, std::string> grep_fallback(const GrepQuery& q) {
         out.notes.push_back(std::format("{} paths could not be read", unreadable));
     }
     if (big.count > 0 && !out.more) { // a result cut by max is partial, and says that alone
-        out.notes.push_back(big.note());
+        out.notes.push_back(big_note(big));
     }
     return out;
 }
@@ -867,8 +904,9 @@ bool tracks_dir_named(const search::Tracked* tracked, std::string_view name) {
 // engines say the same): the prunable directories it never enters and the files over its size cap.
 // Lists the directories and stats each kept file on the helpers; reads no file.
 struct LeftOut {
-    std::vector<std::string> pruned;
-    search::BigFiles big;
+    search::FirstFew pruned;
+    search::FirstFew big;
+    bool rg_differs = false; // rg takes a line of an ignore file otherwise than git
 };
 
 LeftOut left_out_by_rg(const search::GrepQuery& q,
@@ -894,6 +932,7 @@ LeftOut left_out_by_rg(const search::GrepQuery& q,
         return true;
     });
     out.pruned = std::move(stats.pruned);
+    out.rg_differs = stats.rg_differs;
     return out;
 }
 
@@ -985,16 +1024,40 @@ by_walk(const search::GrepQuery& q, const Ctx& ctx) {
     });
 }
 
-// Is there a .gitignore below `cwd` and above `root`?
-bool ignores_between(const std::filesystem::path& cwd, const std::filesystem::path& root) {
-    std::error_code ec;
-    for (auto dir = root.parent_path(); dir != cwd && search::within(dir, cwd);
-         dir = dir.parent_path()) {
-        if (std::filesystem::exists(dir / ".gitignore", ec)) {
+bool any_of_files(const std::filesystem::path& dir, std::span<const char* const> names) {
+    return std::ranges::any_of(names, [&dir](const char* name) {
+        std::error_code ec;
+        return std::filesystem::exists(dir / name, ec);
+    });
+}
+
+// Whether rg goes by other ignore files above `root` than the walk does. In a repository (its top)
+// rg reads `.ignore` and `.rgignore` up to `/`, the walk none above the top. Outside one rg is told
+// of no file above its roots but the cwd's .gitignore (one it is given it reads as lying in the
+// cwd, where `/gen` is another file); the walk goes by all of them from the cwd on.
+bool rg_differs_above(const std::filesystem::path& root,
+                      const std::filesystem::path& cwd,
+                      const std::filesystem::path& top) {
+    const auto all = search::ignore_files();
+    const auto over_git = all.subspan(1);
+    if (!top.empty()) {
+        for (auto dir = top; dir != dir.root_path();) {
+            dir = dir.parent_path();
+            if (any_of_files(dir, over_git)) {
+                return true;
+            }
+        }
+        return false;
+    }
+    if (root == cwd || !search::within(root, cwd)) {
+        return false;
+    }
+    for (auto dir = root.parent_path(); dir != cwd; dir = dir.parent_path()) {
+        if (any_of_files(dir, all)) {
             return true;
         }
     }
-    return false;
+    return any_of_files(cwd, over_git);
 }
 
 asio::awaitable<std::expected<search::GrepFindings, std::string>>
@@ -1132,12 +1195,14 @@ grep_rg(const search::GrepQuery& q, const std::filesystem::path& rg, const Ctx& 
     if (roots.empty()) {
         co_return search::GrepFindings{}; // no prefix exists: nothing to search (rg would read .)
     }
-    // Outside a repository rg is told of no .gitignore above its roots but the cwd's: it reads one
-    // it is given as lying in the cwd, where `/gen` is another file. The walk takes them right.
-    if (!one_file && q.rules == search::Rules::all && search::enclosing_repo(q.root).empty() &&
+    const auto top = search::enclosing_repo(q.root);
+    if (!one_file && q.rules == search::Rules::all &&
         std::ranges::any_of(roots,
-                            [&q](const auto& root) { return ignores_between(q.cwd, root); })) {
-        co_return co_await by_walk(q, ctx);
+                            [&](const auto& root) { return rg_differs_above(root, q.cwd, top); })) {
+        if (roots.size() > 1 || roots.front() != top) {
+            co_return co_await by_walk(q, ctx);
+        }
+        argv.emplace_back("--no-ignore-parent"); // searched from its top, the repo has no others
     }
     argv.emplace_back("-e");
     argv.push_back(q.pattern);
@@ -1190,6 +1255,9 @@ grep_rg(const search::GrepQuery& q, const std::filesystem::path& rg, const Ctx& 
     using namespace asio::experimental::awaitable_operators;
     auto [findings, left] =
         co_await (rg_findings(argv, q, q.max + kSpare, keep, ctx, cut) && std::move(walk));
+    if (left.rg_differs) {
+        co_return co_await by_walk(q, ctx); // git's way
+    }
     if (findings && findings->more) {
         // Far more: again in path order, on one thread and stopped at max, which is soon there.
         const std::vector<std::string> sorted{"--sort", "path"};
@@ -1213,7 +1281,7 @@ grep_rg(const search::GrepQuery& q, const std::filesystem::path& rg, const Ctx& 
         findings->notes.push_back(note);
     }
     if (left.big.count > 0) {
-        findings->notes.push_back(left.big.note());
+        findings->notes.push_back(search::big_note(left.big));
     }
     co_return std::move(*findings);
 }
@@ -1479,8 +1547,14 @@ asio::awaitable<ToolResult> run_grep(const Args& args, Ctx& ctx) {
     q.max = static_cast<std::size_t>(std::clamp<std::int64_t>(
         args.contains("max") ? args.at("max").as_int64() : kDefaultMax, 1, kMaxMax));
     std::error_code ec;
-    if (!std::filesystem::exists(q.root, ec)) {
-        const auto near = nearest_path(q.root);
+    const auto status = std::filesystem::status(q.root, ec);
+    if (std::filesystem::exists(status) && !std::filesystem::is_directory(status) &&
+        !std::filesystem::is_regular_file(status)) { // a FIFO would be waited on for ever
+        co_return fail(std::format("{} is neither a file nor a directory",
+                                   search::display_path(q.root, q.cwd)));
+    }
+    if (!std::filesystem::exists(status)) {
+        const auto near = nearest_path(q.root, q.cwd);
         co_return fail(std::format(
             "{}: no such file or directory{}",
             search::display_path(q.root, q.cwd),

@@ -1,5 +1,6 @@
 #include "lol/config/scrub.hpp"
 #include "lol/tools/builtin.hpp"
+#include "lol/tools/executor.hpp"
 #include "lol/tools/forge/ci_logs.hpp"
 #include "lol/tools/forge/common.hpp"
 #include "lol/tools/forge/gh.hpp"
@@ -1549,6 +1550,63 @@ TEST_CASE("pr logs digests every failed job of the PR and saves the full log", "
     CHECK(has(r.content, "full log: " + saved.string()));
     CHECK(std::filesystem::file_size(saved) > 1000);
     CHECK(f.gh.count("actions/jobs/101/logs") == 0); // only failed jobs
+    // Asked again: the log of a job that is over never changes, and GitHub counts each download.
+    CHECK(f.h.call(forge::pr_tool(), {{"action", "logs"}, {"pr", 12}}).content == r.content);
+    CHECK(f.gh.count("actions/jobs/102/logs") == 1);
+}
+
+TEST_CASE("pr logs of a job that still runs is never taken for its whole log", "[tools][forge]") {
+    ForgeHarness f;
+    const std::vector<std::string> jobs{"actions/runs/4242/jobs"};
+    f.gh.on_json(jobs, R"({"total_count":1,"jobs":[{"id":700,"name":"test","conclusion":null}]})");
+    f.gh.on_json(jobs,
+                 R"({"total_count":1,"jobs":[{"id":700,"name":"test","conclusion":"failure"}]})");
+    f.gh.on({"actions/jobs/700/logs"}, {.exit_code = 0, .out = "step 1\n", .err = {}});
+    f.gh.on({"actions/jobs/700/logs"},
+            {.exit_code = 0, .out = "step 1\na.cpp:1:1: error: boom\n", .err = {}});
+    const auto ask = [&f] {
+        return f.h.call(forge::pr_tool(), {{"action", "logs"}, {"run", 4242}, {"job", "test"}})
+            .content;
+    };
+    const auto dir = f.h.dir.path() / "tmp" / "lol" / "ci";
+    const auto running = ask();
+    CHECK(has(running, "log so far: " + (dir / "4242-700-test-so-far.log").string()));
+    const auto over = ask();
+    CHECK(has(over, "error: boom"));
+    CHECK(has(over, "full log: " + (dir / "4242-700-test.log").string()));
+    CHECK(ask() == over);
+    CHECK(f.gh.count("actions/jobs/700/logs") == 2);
+}
+
+TEST_CASE("pr logs of several failed jobs shows the errors of each", "[tools][forge]") {
+    // Four long digests were cut to the two ends of them all: the second and the third job's
+    // errors were gone.
+    ForgeHarness f;
+    boost::json::array jobs;
+    for (int j = 0; j < 4; ++j) {
+        jobs.push_back(boost::json::object{
+            {"id", 700 + j}, {"name", std::format("shard {}", j)}, {"conclusion", "failure"}});
+        std::string log;
+        for (int i = 0; i < 2000; ++i) {
+            log +=
+                std::format("step {:04} of a job that prints much on every one of its lines\n", i);
+            log += i % 9 == 0 ? std::format("warning: error {} may be nothing at all\n", i) : "";
+        }
+        log += std::format("src/s{}.cpp:4:1: error: shard {} is broken\n", j, j);
+        log += std::string(200'000, 'm') + "\n"; // a minified script
+        for (int i = 0; i < 200; ++i) {
+            log += std::format("cleaning up {}\n", i);
+        }
+        f.gh.on({std::format("actions/jobs/{}/logs", 700 + j)},
+                {.exit_code = 0, .out = std::move(log), .err = {}});
+    }
+    f.gh.on_json({"actions/runs/4242/jobs"},
+                 boost::json::serialize(boost::json::object{{"total_count", 4}, {"jobs", jobs}}));
+    const auto r = f.h.call(forge::pr_tool(), {{"action", "logs"}, {"run", 4242}});
+    CHECK(r.content.size() < lol::tools::kResultCapBytes);
+    for (int j = 0; j < 4; ++j) {
+        CHECK(has(r.content, std::format("src/s{}.cpp:4:1: error: shard {} is broken", j, j)));
+    }
 }
 
 TEST_CASE("pr logs reads a coloured log, with gh of today and an older one", "[tools][forge]") {
@@ -2917,7 +2975,7 @@ TEST_CASE("digest_log ranks the real error over earlier noise, and keeps the las
           "[tools][forge]") {
     std::string log;
     for (int i = 0; i < 900; ++i) {
-        log += std::format("warning: error-prone call deprecated, noise {:03}\n", i);
+        log += std::format("warning: an error of no weight, noise {:03}\n", i);
     }
     log += "src/parse.cpp:12:5: error: no member named 'x' in 'Token'\n";
     for (int i = 0; i < 150; ++i) {
@@ -2934,7 +2992,7 @@ TEST_CASE("digest_log ranks the real error over earlier noise, and keeps the las
     // ##[error] lines outrank plain noise as well.
     std::string marked = "##[error]the build broke here\n";
     for (int i = 0; i < 900; ++i) {
-        marked += std::format("error-prone noise {:03}\n", i);
+        marked += std::format("an error in noise {:03}\n", i);
     }
     for (int i = 0; i < 150; ++i) {
         marked += std::format("step output {}\n", i);

@@ -1,6 +1,7 @@
 #include "lol/store/session_lock.hpp"
 
 #include "lol/config/private_dir.hpp"
+#include "lol/os/fd.hpp"
 #include "lol/store/process.hpp"
 
 #include <fcntl.h>
@@ -8,13 +9,16 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <cerrno>
+#include <charconv>
 #include <chrono>
 #include <cstdint>
 #include <cstring>
 #include <format>
 #include <fstream>
 #include <string>
+#include <system_error>
 #include <thread>
 #include <utility>
 
@@ -23,30 +27,6 @@ namespace lol::store {
 namespace fs = std::filesystem;
 
 namespace {
-
-// An fd closed on every exit path of acquire(), unless handed over.
-class Fd {
-public:
-    explicit Fd(int fd) : fd_(fd) {}
-
-    Fd(const Fd&) = delete;
-    Fd& operator=(const Fd&) = delete;
-    Fd(Fd&&) = delete;
-    Fd& operator=(Fd&&) = delete;
-
-    ~Fd() {
-        if (fd_ >= 0) {
-            ::close(fd_);
-        }
-    }
-
-    [[nodiscard]] int get() const { return fd_; }
-
-    [[nodiscard]] int release() { return std::exchange(fd_, -1); }
-
-private:
-    int fd_;
-};
 
 enum class Taken : std::uint8_t { yes, held, probed, failed };
 
@@ -89,21 +69,15 @@ std::string errno_text() {
 
 } // namespace
 
-SessionLock::SessionLock(fs::path path, int fd) : path_(std::move(path)), fd_(fd) {
-}
-
-SessionLock::SessionLock(SessionLock&& other) noexcept
-    : path_(std::move(other.path_)), fd_(std::exchange(other.fd_, -1)) {
+SessionLock::SessionLock(fs::path path, os::Fd fd) : path_(std::move(path)), fd_(std::move(fd)) {
 }
 
 SessionLock::~SessionLock() {
-    if (fd_ < 0) {
-        return;
+    // Unlink while still holding the flock, which goes with fd_: a waiter that opened the old
+    // inode sees it unlinked after it gets the lock and retries on a fresh file.
+    if (fd_) {
+        ::unlink(path_.c_str());
     }
-    // Unlink while still holding the flock, then close: a waiter that opened the old inode sees
-    // it unlinked after it gets the lock and retries on a fresh file.
-    ::unlink(path_.c_str());
-    ::close(fd_);
 }
 
 Result<SessionLock> SessionLock::acquire(const fs::path& locks_dir, std::int64_t session_id) {
@@ -113,7 +87,7 @@ Result<SessionLock> SessionLock::acquire(const fs::path& locks_dir, std::int64_t
     }
     const fs::path path = locks_dir / std::format("{}.lock", session_id);
     for (;;) {
-        Fd fd(::open(path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600));
+        os::Fd fd(::open(path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600));
         if (fd.get() < 0) {
             return fail(Code::io, std::format("cannot open {}: {}", path.string(), errno_text()));
         }
@@ -148,8 +122,26 @@ Result<SessionLock> SessionLock::acquire(const fs::path& locks_dir, std::int64_t
             ::pwrite(fd.get(), body.data(), body.size(), 0) != static_cast<ssize_t>(body.size())) {
             return fail(Code::io, std::format("cannot write {}: {}", path.string(), errno_text()));
         }
-        return SessionLock(path, fd.release());
+        return SessionLock(path, std::move(fd));
     }
+}
+
+Result<std::vector<std::int64_t>> SessionLock::all_held(const fs::path& locks_dir) {
+    std::vector<std::int64_t> ids;
+    std::error_code ec;
+    for (fs::directory_iterator it(locks_dir, ec), end; !ec && it != end; it.increment(ec)) {
+        const auto name = it->path().stem().string();
+        std::int64_t id = 0;
+        const auto [last, bad] = std::from_chars(name.data(), name.data() + name.size(), id);
+        if (bad == std::errc{} && last == name.data() + name.size() && held(locks_dir, id)) {
+            ids.push_back(id);
+        }
+    }
+    if (ec && ec != std::errc::no_such_file_or_directory) { // a doubt is not "none"
+        return fail(Code::io, std::format("cannot read {}: {}", locks_dir.string(), ec.message()));
+    }
+    std::ranges::sort(ids);
+    return ids;
 }
 
 bool SessionLock::held_by_me(const fs::path& locks_dir, std::int64_t session_id) {
@@ -161,7 +153,7 @@ bool SessionLock::held_by_me(const fs::path& locks_dir, std::int64_t session_id)
 
 bool SessionLock::held(const fs::path& locks_dir, std::int64_t session_id) {
     const fs::path path = locks_dir / std::format("{}.lock", session_id);
-    const Fd fd(::open(path.c_str(), O_RDONLY | O_CLOEXEC));
+    const os::Fd fd(::open(path.c_str(), O_RDONLY | O_CLOEXEC));
     if (fd.get() < 0) {
         // No file: nobody holds it. Any other failure (EMFILE, EACCES) is a doubt, and a doubt
         // never lets retention delete a session.

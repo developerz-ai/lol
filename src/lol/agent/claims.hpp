@@ -13,6 +13,8 @@ namespace lol::agent {
 
 // Its `Status:` line, trimmed; empty without one.
 [[nodiscard]] std::string_view status_line(std::string_view report);
+// The word it begins with: `done`, `partial`, `blocked`; empty without one.
+[[nodiscard]] std::string_view outcome(std::string_view report);
 
 // The commands it says passed (`Ran: <command> → <result>`) whose last bash call by `agent` in
 // `records` did not exit 0, or that it never ran: each quoted in backticks. Only a plain line is

@@ -18,16 +18,20 @@
 #include <boost/asio/use_awaitable.hpp>
 #include <catch2/catch_test_macros.hpp>
 
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <csignal>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
 #include <format>
 #include <mutex>
 #include <optional>
 #include <stop_token>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -340,6 +344,63 @@ TEST_CASE("a child dies when its parent is SIGKILLed (pdeathsig)", "[tools][proc
     CHECK(gone(grandchild));
 }
 
+TEST_CASE("a command runs only once whoever ends it knows its group", "[tools][process]") {
+    // A middle process is killed while it is told of the group. What the command would have put in
+    // the background by then ran on: nobody had written it down.
+    const lol::test::TempDir dir;
+    const auto ran = dir.path() / "ran";
+    int fds[2];
+    REQUIRE(::pipe(fds) == 0);
+    const pid_t middle = ::fork();
+    REQUIRE(middle >= 0);
+    if (middle == 0) {
+        ::close(fds[0]);
+        asio::io_context io;
+        auto spec = sh(std::format("sleep 30 & : > '{}'; sleep 30", ran.string()));
+        spec.hooks.on_spawn = [&](pid_t pgid, std::string_view) -> std::uint64_t {
+            for (int i = 0; i < 20 && !std::filesystem::exists(ran); ++i) {
+                std::this_thread::sleep_for(milliseconds(10)); // time enough to run too early
+            }
+            (void)!::write(fds[1], &pgid, sizeof pgid);
+            ::raise(SIGKILL);
+            return 0;
+        };
+        ::_exit(Child::spawn(io.get_executor(), spec) ? 2 : 1); // never comes here
+    }
+    ::close(fds[1]);
+    pid_t pgid = -1;
+    CHECK(::read(fds[0], &pgid, sizeof pgid) == sizeof pgid);
+    ::close(fds[0]);
+    int status = 0;
+    REQUIRE(::waitpid(middle, &status, 0) == middle);
+    CHECK(WTERMSIG(status) == SIGKILL);
+    REQUIRE(pgid > 0);
+    CHECK(gone(pgid));
+    (void)::kill(-pgid, SIGKILL); // a red run leaves nothing either
+    CHECK_FALSE(std::filesystem::exists(ran));
+}
+
+TEST_CASE("a program that could not start is told as ended", "[tools][process]") {
+    asio::io_context io;
+    const lol::test::TempDir dir;
+    const auto script = put(dir, "not-executable.sh", "#!/bin/sh\necho hi\n");
+    std::vector<pid_t> started;
+    std::vector<std::uint64_t> ended;
+    auto c = Child::spawn(
+        io.get_executor(),
+        SpawnSpec{.argv = {script.string()},
+                  .cwd = "/",
+                  .hooks = {.on_spawn =
+                                [&](pid_t pgid, std::string_view) {
+                                    started.push_back(pgid);
+                                    return std::uint64_t{7};
+                                },
+                            .on_exit = [&](std::uint64_t token) { ended.push_back(token); }}});
+    REQUIRE_FALSE(c);
+    CHECK(started.size() == 1);
+    CHECK(ended == std::vector<std::uint64_t>{7});
+}
+
 TEST_CASE("reported_cwd reads fd 3", "[tools][process]") {
     asio::io_context io;
     lol::test::TempDir dir;
@@ -410,17 +471,26 @@ TEST_CASE("200 spawns while other threads allocate never hang between fork and e
     // lol is multithreaded: a child that allocates after fork can deadlock on a lock another
     // thread held at that instant (malloc's, ASan's). The child must run only
     // async-signal-safe calls, so this never hangs, however busy the other threads are.
-    // A watchdog fails the test at the deadline even if a spawn never returns.
-    std::jthread watchdog([](const std::stop_token& done) {
+    // A watchdog ends the test when a spawn never returns: by the spawns, as a loaded machine may
+    // take minutes for all of them.
+    std::atomic<int> spawned = 0;
+    std::jthread watchdog([&spawned](const std::stop_token& done) {
         std::mutex m;
         std::condition_variable_any cv;
         std::unique_lock lock(m);
-        if (!cv.wait_for(lock, done, std::chrono::seconds(90), [] { return false; }) &&
-            !done.stop_requested()) {
-            std::fputs("200 spawns did not finish in 90 s: a child hung between fork and exec\n",
-                       stderr);
-            std::abort();
+        for (int before = -1; before != spawned;) {
+            before = spawned;
+            cv.wait_for(lock, done, std::chrono::seconds(60), [] { return false; });
+            if (done.stop_requested()) {
+                return;
+            }
         }
+        std::fputs(std::format("no spawn in 60 s after {} of 200: a child hung between fork and "
+                               "exec\n",
+                               spawned.load())
+                       .c_str(),
+                   stderr);
+        std::abort();
     });
     std::vector<std::jthread> churn; // destroyed first: stop requested, then joined
     for (int t = 0; t < 4; ++t) {
@@ -436,9 +506,12 @@ TEST_CASE("200 spawns while other threads allocate never hang between fork and e
     }
     asio::io_context io;
     for (int i = 0; i < 200; ++i) {
-        auto c = Child::spawn(io.get_executor(), sh("exit 3"));
+        auto spec = sh("exit 3");
+        spec.hooks.on_spawn = [](pid_t, std::string_view) { return std::uint64_t{1}; };
+        auto c = Child::spawn(io.get_executor(), spec); // held at its exec until the hook is done
         REQUIRE(c);
         CHECK(lol::test::run(io, (*c)->wait()) == 3);
+        ++spawned;
     }
 }
 

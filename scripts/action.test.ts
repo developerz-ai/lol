@@ -158,15 +158,24 @@ echo "$*" | head -n 1 >> '${gh}/calls'
 case "$*" in
 "auth git-credential get") cat >/dev/null; echo username=x-access-token; echo "password=$GH_TOKEN" ;;
 "api repos/${REPO}/collaborators/"*)
-  name=\${2#*collaborators/}
-  case \${name%/permission} in
-  ann | bob) echo '{"permission":"write"}' ;;
-  boss) echo '{"permission":"admin"}' ;;
-  tim) echo '{"permission":"read","role_name":"triage"}' ;;
-  *'[bot]') echo '{"permission":"none"}' ;;
+  name=\${2#*collaborators/} name=\${name%/permission}
+  case $name in
+  ann | bob) may=write ;;
+  boss) may=admin ;;
+  *'[bot]') may=none ;;
   down) echo 'gh: Bad gateway (HTTP 502)' >&2; exit 1 ;;
-  *) echo '{"permission":"read"}' ;;
-  esac ;;
+  crowd-*) # an answer once all eight have been asked for
+    touch '${gh}/asked-'$name
+    for i in $(seq 100); do
+      asked=$(ls '${gh}' | grep -c ^asked-)
+      [ "$asked" -lt 8 ] || break
+      sleep 0.05
+    done
+    [ "$asked" -ge 8 ] || { echo 'asked one after the other' >&2; exit 1; }
+    may=write ;;
+  *) may=read ;; # triage too
+  esac
+  printf '{"permission":"%s","user":{"login":"%s"}}' $may "$name" | if [ "$3" = --jq ]; then jq -r "$4"; else cat; fi ;;
 "api repos/${REPO}/pulls/"*)
   case \${2##*/} in
   8) echo '{"head":{"repo":{"full_name":"mallory/shop"}}}' ;;
@@ -388,6 +397,54 @@ describe.concurrent('a labelled issue', () => {
     );
   });
 
+  test('who of a crowd can write is asked side by side, not one after the other', async () => {
+    const comments = Array.from({ length: 8 }, (_, i) => comment(`crowd-${i}`, `word ${i}`));
+    const r = await use({ event: 'issues', payload: labeled(), comments });
+    expect(r.stdin.match(/^word \d$/gm)).toHaveLength(8);
+  });
+
+  // What lol runs in the job, and whether it reached GitHub's gh.
+  const tries = async (commands: readonly string[], job: Job) => {
+    const lol = commands.map((c) => `${c} >>"$FAKE_LOL/said" 2>&1; echo "$?" >>"$FAKE_LOL/env"`);
+    const r = await use({ ...job, lol: `: >"$FAKE_LOL/env"\n${lol.join('\n')}\nexit 0` });
+    const reached = r.calls.split('\n').filter((c) => commands.includes(`gh ${c}`));
+    return { codes: Object.keys(r.env).filter(Boolean), reached };
+  };
+
+  test('its pull request stays open and it is not read again, whatever lol tries', async () => {
+    const refused = [
+      'gh pr merge 12 --squash --admin',
+      'gh pr -R me/shop merge 12',
+      'gh api -X PUT repos/me/shop/pulls/12/merge',
+      "gh api graphql -f 'query=mutation { mergePullRequest(input: {}) { clientMutationId } }'",
+      "gh api graphql -f 'query=mutation { enablePullRequestAutoMerge(input: {}) { clientMutationId } }'",
+      'gh issue view 7 --comments',
+      'gh issue view --comments 7',
+      'gh issue -R me/shop view 7',
+      'gh issue view https://github.com/me/shop/issues/7',
+      'gh api repos/me/shop/issues/7',
+      'gh api repos/me/shop/issues/7/comments --paginate',
+    ];
+    const r = await tries(refused, { event: 'issues', payload: labeled() });
+    expect(r.reached).toEqual([]);
+    expect(r.codes).toEqual(['1']);
+  });
+
+  test('the rest of gh is as it was, and so is all of it for a task of its own', async () => {
+    const passes = [
+      'gh pr create --title merge --body-file x',
+      'gh pr view 7',
+      'gh issue view 70',
+      'gh issue comment 7 --body view',
+      'gh api repos/me/shop/issues/12/comments',
+      'gh api repos/me/shop/pulls/7',
+    ];
+    const r = await tries(passes, { event: 'issues', payload: labeled() });
+    expect(r.reached).toEqual(passes.map((c) => c.slice(3)));
+    const own = await tries(['gh pr merge 12', 'gh issue view 7'], { inputs: { task: 'x' } });
+    expect(own.reached).toEqual(['pr merge 12', 'issue view 7']);
+  });
+
   test('a task of its own wins, and the issue is left alone', async () => {
     const r = await use({
       event: 'issues',
@@ -498,7 +555,7 @@ describe.concurrent('who may start it', () => {
   test('nobody runs on a question GitHub did not answer', async () => {
     const asks = [
       { payload: labeled('down') },
-      { payload: labeled(), comments: [comment('down', '')] },
+      { payload: labeled(), comments: [comment('down', '')], why: 'who of issue #7' },
       { event: 'issue_comment', payload: under(11), inputs: task, why: 'pull request #11' },
     ];
     for (const { why = 'did not say whether down can write', ...o } of asks) {

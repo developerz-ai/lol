@@ -28,8 +28,19 @@ public:
     // typed by hand are not a mark, and Ctrl-W deletes one whole.
     [[nodiscard]] std::string keep(std::string text);
 
-    // `line` with every whole mark replaced by its text. An edited one is only the characters it
-    // shows; a mark inside a pasted text is part of that text.
+    struct Piece {
+        std::string text;
+        bool pasted = false;
+
+        friend bool operator==(const Piece&, const Piece&) = default;
+    };
+
+    // `line` in pieces, none of them empty: the words typed, and the text behind each whole mark.
+    // An edited one is only the characters it shows; a mark inside a pasted text is part of that
+    // text.
+    [[nodiscard]] std::vector<Piece> pieces(std::string_view line) const;
+
+    // `line` with every whole mark replaced by its text.
     [[nodiscard]] std::string expand(std::string_view line) const;
 
     // The same for a model, which cannot see where the user's own words end: each paste is a block,

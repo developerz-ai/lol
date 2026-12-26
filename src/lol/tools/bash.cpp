@@ -8,6 +8,7 @@
 #include "lol/tools/builtin.hpp"
 #include "lol/tools/git_stop.hpp"
 #include "lol/tools/heavy.hpp"
+#include "lol/tools/line_codes.hpp"
 #include "lol/tools/listening.hpp"
 #include "lol/tools/process.hpp"
 #include "lol/tools/regex_guard.hpp"
@@ -364,11 +365,27 @@ private:
     std::shared_ptr<Job> job_;
 };
 
+bool runs_a_check(const Words& command, std::span<const std::string> gate_commands) {
+    std::string line;
+    for (const auto& word : command) {
+        line += (line.empty() ? "" : " ") + word;
+    }
+    return !only_answers(command) &&
+           (weigh_one(command) != Weight::light ||
+            std::ranges::any_of(gate_commands, [&line](const std::string& gate) {
+                return !gate.empty() && line.starts_with(gate);
+            }));
+}
+
 // `pipe_codes`: a build or a test whose last pipe had more than one command also says how each of
 // them ended, as the last line of the output. Its own exit code is the last command's alone:
-// `make test | tail` ends with 0 however the tests went.
+// `make test | tail` ends with 0 however the tests went. One that stands further ahead on the line
+// has the codes of the whole line told (line_codes.hpp).
 // `prelude`: what stops it before git commits or pushes (git_stop.hpp).
-std::string wrap(std::string_view command, bool pipe_codes, std::string_view prelude) {
+std::string wrap(std::string_view command,
+                 bool pipe_codes,
+                 std::span<const std::string> gate_commands,
+                 std::string_view prelude) {
     // fd 3 carries the final cwd back without touching the model-visible output. An EXIT trap,
     // so `cd sub; exit 0` reports it too; bash keeps the command's own exit status.
     constexpr std::string_view kCodes =
@@ -379,10 +396,19 @@ std::string wrap(std::string_view command, bool pipe_codes, std::string_view pre
     // line reads its codes and exits with the command's own. A here-document without its end, or a
     // last backslash, would take that line for its own.
     constexpr std::string_view kLast = "\n__lol=(\"$?\" \"${PIPESTATUS[@]}\"); exit \"$__lol\"";
+    // Not after an `exec > run.log`: the row would be a line of the user's own file.
+    pipe_codes = pipe_codes && !moves_its_output(command);
     const bool last = pipe_codes && !guards::ends_in_heredoc(command) && !command.ends_with('\\');
-    return std::format("trap '{}pwd -P >&3 2>/dev/null' EXIT; {}\n{}{}",
-                       pipe_codes ? kCodes : std::string_view(),
+    const auto is_check = [gate_commands](const Words& words) {
+        return runs_a_check(words, gate_commands);
+    };
+    const auto noted = last ? note_codes(command, is_check) : std::string();
+    return std::format("trap '{}pwd -P >&3 2>/dev/null' EXIT; {}{}\n{}{}",
+                       !pipe_codes     ? std::string_view()
+                       : noted.empty() ? kCodes
+                                       : kSayCodes,
                        prelude,
+                       noted,
                        command,
                        last ? kLast : std::string_view());
 }
@@ -747,7 +773,8 @@ asio::awaitable<ToolResult> run_bash(const Args& args, Ctx& ctx, std::int64_t st
     const auto weight = weigh(command, svc.bash.gate_commands);
     const bool heavy = weight != Weight::light;
     // Not in its own argv: `pkill -f <pattern>` matched the line it stood in, and ended the call.
-    env.push_back("__LOL_RUN=" + wrap(command, heavy, stop ? stop->prelude(stops) : ""));
+    env.push_back("__LOL_RUN=" +
+                  wrap(command, heavy, svc.bash.gate_commands, stop ? stop->prelude(stops) : ""));
     std::vector<std::string> argv{"bash", "-c", R"(eval "unset __LOL_RUN; $__LOL_RUN")"};
     std::unique_ptr<HeavyLease> lease;
     std::chrono::steady_clock::duration waited_in_queue{};
@@ -949,14 +976,14 @@ Tool bash_tool() {
     return Tool{
         .name = "bash",
         .description =
-            "Run a shell command in the session cwd: builds, tests, git, any program. Not for "
-            "files (read, grep, glob, edit, write), GitHub (pr, pr_write) or the web (web). cd "
-            "persists in the repo; stdin is /dev/null. No time limit: killed only when silent and "
-            "idle for silence_ms, moved to the background after 10 min. background: for servers "
-            "and watchers; returns a task id, and a reminder comes when it ends: never poll with "
-            "sleep. until: a regex; the call returns at the first output line that matches, the "
-            "command keeps running (a server's ready line). Long output keeps its tail and the "
-            "log's path.",
+            "Run a shell command: builds, tests, git, any program. Not for files (read, grep, "
+            "glob, edit, write), GitHub (pr, pr_write) or the web (web). cd persists in the repo; "
+            "stdin is /dev/null. No time limit: killed only when silent and idle for silence_ms, "
+            "moved to the background after 10 min. background: for servers and watchers; returns a "
+            "task id, a reminder comes when it ends: never poll with sleep. until: a regex; "
+            "returns at the first output line that matches, the command keeps running (a server's "
+            "ready line). Long output: its start, error lines and end, whole in a log; no `| "
+            "tail`.",
         .schema = schema(R"json({
             "type": "object",
             "properties": {

@@ -97,9 +97,14 @@ struct ClientOptions {
     // Empty = the kernel's; tests pass a fake.
     std::function<std::chrono::nanoseconds()> since_boot{};
     std::size_t max_idle_per_host = 8;
-    // Below the keep-alive timeout of common servers and proxies (often 30-60 s): a socket idle
-    // longer is likely closed on the far side, so it is dropped rather than reused.
+    // How long a connection may have been idle for a request that is never sent twice: below the
+    // keep-alive of common servers (25 s and more), as one closed in the moment it is written to
+    // would lose the request. Less when the server says so (`Keep-Alive: timeout=5`).
     std::chrono::milliseconds pool_idle_timeout{std::chrono::seconds{20}};
+    // Any other request gets one idle for as long as this, if the peer answered the kernel's last
+    // question (os::last_heard) and the machine did not sleep since. Most model APIs keep an idle
+    // connection for 200 to 400 s; a new one costs three round trips where this costs one.
+    std::chrono::milliseconds pool_idle_most{std::chrono::minutes{4}};
     // After Next::done the end of the body may be a packet away (OpenRouter: 0.1 to 1.6 ms after
     // `data: [DONE]`), and a new connection costs two round trips or more. An origin that lets the
     // wait run out once is not waited for again by this client.
@@ -203,8 +208,8 @@ public:
     // proxy's CONNECT when there is one), and leaves the connection in the pool for the first
     // request to that origin. Nothing is sent. Does nothing when an idle connection is pooled
     // already. Honours the awaiting coroutine's cancellation. Run it on the io_context the
-    // requests run on: sockets are pooled per io_context.
-    [[nodiscard]] boost::asio::awaitable<std::expected<void, Error>> warm(std::string url);
+    // requests run on: sockets are pooled per io_context. Whether it opened one.
+    [[nodiscard]] boost::asio::awaitable<std::expected<bool, Error>> warm(std::string url);
 
     [[nodiscard]] ClientStats stats() const;
 

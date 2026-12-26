@@ -531,6 +531,10 @@ TEST_CASE("stream: an in-stream error type maps onto the status the router decid
         Case{Dialect::openai_chat, "openrouter/error.sse", 502, true, true},
         Case{Dialect::openai_responses, "openai/context_length.sse", 413, false, false},
         Case{Dialect::openai_responses, "openai/insufficient_quota.sse", 402, false, true},
+        Case{Dialect::openai_responses, "openai/error_wrapped.sse", 402, false, true},
+        // Before: `server_error`, waited out as an outage without end.
+        Case{Dialect::openai_responses, "openrouter/responses_refused_key.sse", 401, false, true},
+        Case{Dialect::openai_responses, "openrouter/responses_no_credit.sse", 402, false, true},
         Case{Dialect::openai_responses, "openai/error.sse", 500, true, true});
     CAPTURE(c.fixture);
     FakeTransport transport;
@@ -1021,6 +1025,20 @@ TEST_CASE("stream: a read that fails after the last event keeps the reply", "[pr
     REQUIRE(r.has_value());
     CHECK(text_of(*r) == "Hello from lol.");
     CHECK(transport.calls == 1);
+}
+
+TEST_CASE("stream: a chat reply is whole with its finish_reason, whatever ends the connection",
+          "[provider][stream]") {
+    // Failure first: a connection that broke between the finish and [DONE] cost the whole reply
+    // again.
+    auto body = fixture("openrouter/text.sse").body;
+    body.resize(body.find("data: [DONE]"));
+    BodyThenError transport(body);
+    Provider p(endpoint_for(Dialect::openai_chat), {.transport = transport});
+    RecordingSink sink;
+    const auto r = run(p.stream(hello(), sink));
+    REQUIRE(r.has_value());
+    CHECK(text_of(*r) == "Hello from lol.");
 }
 
 TEST_CASE("stream: a body cut at any byte of its last event is truncated or whole, never broken",

@@ -5,9 +5,17 @@
 #include <string_view>
 
 // Text that leaves lol (a request body, a stored message, a JSON event) must be UTF-8: a strict
-// API refuses anything else, and a stored row that is not UTF-8 no longer parses. These two are the
-// one place that rule is kept (RFC 3629: no overlong form, no surrogate, nothing past U+10FFFF).
+// API refuses anything else, and a stored row that is not UTF-8 no longer parses. This is the one
+// place that rule is kept (RFC 3629: no overlong form, no surrogate, nothing past U+10FFFF).
 namespace lol::simd {
+
+struct Character {
+    char32_t code = 0;
+    std::size_t size = 0; // in bytes
+};
+
+// The character `s` starts with; size 0 when it starts with none.
+[[nodiscard]] Character character_at(std::string_view s) noexcept;
 
 // `s` with every byte that starts no valid character replaced by U+FFFD. Already valid text (the
 // common case) is returned as is, without a copy: ASCII runs are skipped with the SIMD scan.

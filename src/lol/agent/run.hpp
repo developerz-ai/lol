@@ -54,9 +54,9 @@ struct RunResult {
     std::vector<Verdict> verdicts;
 };
 
-// Spend and wall time per closed done-when item (14 § Watchdog): an item that takes far more than
-// the run's median is escalated on the ladder, whatever progress the judge sees. Not thread-safe:
-// drive() owns it.
+// Spend and wall time per closed done-when item (03 § Watchdog): the gap turn names an item that
+// takes far more than the run's median, whatever progress the judge sees. Not thread-safe: drive()
+// owns it.
 class Watchdog {
 public:
     struct Sample {
@@ -73,14 +73,14 @@ public:
     // evenly and joins the closed ones; the next starts now.
     void close(Sample now, std::size_t items = 1);
     // The open item is past kFactor × the median (wall time or spend); once per doubling after
-    // that, so one slow item is escalated rung by rung, not every round. Says how far, or nothing.
+    // that, so one slow item is not named every round. Says how far, or nothing.
     [[nodiscard]] std::optional<std::string> overdue(Sample now);
 
     [[nodiscard]] std::size_t closed() const { return walls_.size(); }
 
 private:
     Sample open_since_;
-    double scale_ = 1;          // doubles with each escalation of the open item
+    double scale_ = 1;          // doubles each time the open item is named
     std::vector<double> walls_; // seconds per closed item
     std::vector<double> spends_;
 };
@@ -108,9 +108,9 @@ struct Judging {
     // How long the first wait for what still runs lasts, each one after it twice as long: one that
     // keeps printing and never reports (a server) would hold the run for ever.
     std::chrono::milliseconds end_wait{std::chrono::minutes{10}};
-    // A judge reply that fails is asked again after this, doubling, kJudgeTries times in all; one
-    // that is cut at once, with more room (Judge::cuts). A judge that cannot answer defers the run,
-    // never fails it.
+    // A judge whose provider fails is asked again after this, doubling, kJudgeTries times in all;
+    // one whose reply holds no verdict, or was cut, at once, the cut one with more room
+    // (Judge::cuts). A judge that cannot answer defers the run, never fails it.
     std::chrono::milliseconds judge_backoff{std::chrono::seconds{2}};
     // The staff's strongest model: a piece that ran out of rungs goes to it once before it is
     // deferred (ladder rung 3, 03 § The escalation ladder). Empty or unset: none.

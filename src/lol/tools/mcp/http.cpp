@@ -42,6 +42,7 @@ constexpr std::size_t kMinSecret = 4;
 constexpr std::string_view kRedacted = "[redacted]";
 // How long the notifications/cancelled for an abandoned request may take.
 constexpr auto kCancelNotice = milliseconds(2'000);
+constexpr std::int64_t kInvalidParams = -32602;
 
 bool iequals(std::string_view a, std::string_view b) {
     return std::ranges::equal(a, b, [](char x, char y) {
@@ -247,7 +248,10 @@ public:
                     // The server's own text is never forwarded: it may echo a credential that no
                     // redaction can recognise (a short token, a derived value). Code and method.
                     auto error = *in->error;
-                    error.message = method;
+                    error.message = error.code == kInvalidParams
+                                        ? method + ": the server refused the arguments, compare "
+                                                   "them with the tool's schema"
+                                        : method;
                     answer = std::unexpected(std::move(error));
                 } else {
                     answer = std::move(in->result);

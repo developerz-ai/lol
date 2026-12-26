@@ -98,11 +98,34 @@ void add_link(std::string& out, std::string_view target, std::string_view shown)
 
 } // namespace
 
-LinkSupport link_support(const std::function<const char*(const char*)>& env) {
-    const auto get = [&env](const char* name) -> std::string_view {
+namespace {
+
+// An environment variable; empty when it is not set.
+auto reader(const std::function<const char*(const char*)>& env) {
+    return [&env](const char* name) -> std::string_view {
         const char* const value = env(name);
         return value == nullptr ? std::string_view{} : std::string_view{value};
     };
+}
+
+} // namespace
+
+bool wraps_anew(const std::function<const char*(const char*)>& env) {
+    const auto get = reader(env);
+    if (!get("TMUX").empty()) {
+        return true; // whatever it runs in
+    }
+    const auto term = get("TERM");
+    // A terminal started from an xterm inherits that one's variable, and says who it is.
+    const bool xterm = !get("XTERM_VERSION").empty() && term.starts_with("xterm") &&
+                       term != "xterm-kitty" && term != "xterm-ghostty" &&
+                       get("TERM_PROGRAM").empty() && get("VTE_VERSION").empty() &&
+                       get("KONSOLE_VERSION").empty();
+    return !xterm && term != "linux" && !term.starts_with("screen") && get("STY").empty();
+}
+
+LinkSupport link_support(const std::function<const char*(const char*)>& env) {
+    const auto get = reader(env);
     const auto term = get("TERM");
     const auto program = get("TERM_PROGRAM");
     if (term.empty() || term == "dumb") {

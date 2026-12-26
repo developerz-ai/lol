@@ -1,4 +1,5 @@
 #include "lol/app/run_facts.hpp"
+#include "lol/config/scratchpad.hpp"
 
 #include "support/app_fakes.hpp"
 #include "support/temp_dir.hpp"
@@ -8,10 +9,13 @@
 #include <boost/asio/use_future.hpp>
 #include <catch2/catch_test_macros.hpp>
 
+#include <algorithm>
 #include <chrono>
 #include <expected>
 #include <filesystem>
 #include <format>
+#include <fstream>
+#include <initializer_list>
 #include <memory>
 #include <set>
 #include <string>
@@ -448,6 +452,20 @@ TEST_CASE("run facts: a gate that another agent overruled goes as it stands now"
     CHECK(pr.gate_exit == 1); // in the same checkout: not the 0 main saw
 }
 
+TEST_CASE("run facts: a PR is the one's who opened it, whoever merges it", "[app][ledger]") {
+    RunFacts facts{"/repo"};
+    facts.read_with(std::make_unique<app::test::FakeTrees>());
+    facts.begin({});
+    ran(facts,
+        "worker:a",
+        with_args("1", "bash", {{"command", "gh pr create --fill"}}),
+        "exit=0 (1 s)\nhttps://github.com/o/r/pull/12");
+    ran(facts, "main", with_args("2", "bash", {{"command", "gh pr merge 12"}}), "exit=0 (1 s)");
+    ran(facts, "main", with_args("3", "bash", {{"command", "gh pr merge 9"}}), "exit=0 (1 s)");
+    CHECK(facts.ledger().find(12).value_or(agent::PrEntry{}).by == "worker:a");
+    CHECK(facts.ledger().find(9).value_or(agent::PrEntry{}).by.empty()); // nobody said who did
+}
+
 TEST_CASE("run facts: a PR goes with the gate that ran last, a red one too", "[app][ledger]") {
     RunFacts facts{"/repo"};
     facts.read_with(std::make_unique<app::test::FakeTrees>());
@@ -490,4 +508,140 @@ TEST_CASE("run facts: a command timed before and after an edit, not over a scrat
     r.end("main", r.start("main", "edit", {{"path", "/repo/report.py"}}), "edited /repo/report.py");
     report("exit=0 (200 ms)");
     CHECK(r.facts->timings() == std::vector<std::string>{"python3 report.py 33 s → 0.2 s"});
+}
+
+TEST_CASE("run facts: a page that nobody looked at since it changed is named", "[app]") {
+    // Seen in three runs: new pages, no browser on the machine, "Deferred: none" in the report.
+    const lol::test::TempDir dir;
+    RunFacts facts{dir.path()};
+    facts.begin({});
+    int n = 0;
+    const auto done = [&](std::string name, boost::json::object args, bool error = false) {
+        auto c = call(std::to_string(++n), std::move(name));
+        c.args = std::move(args);
+        facts.on_tool("main", c);
+        facts.on_tool_result("main", result(c.id, error));
+    };
+    using Paths = std::vector<std::string>;
+    std::filesystem::create_directories(dir / "templates");
+    for (const auto* const file : {"templates/a.html", "style.css", "gone.css", "app.py"}) {
+        std::ofstream(dir / file) << "x";
+        done("write", {{"path", file}});
+    }
+    std::filesystem::remove(dir / "gone.css");
+    done("edit", {{"path", (dir / "style.css").string()}}); // the same file, named another way
+    CHECK(facts.unseen_pages() == Paths{"templates/a.html", "style.css"});
+    CHECK(facts.files().size() == 4);
+
+    done("web", {{"urls", "http://127.0.0.1:5000"}, {"look", "phone"}}, true); // no browser here
+    done("web", {{"urls", "http://127.0.0.1:5000"}});                          // its text alone
+    done("read", {{"path", "logo.png"}});
+    CHECK(facts.unseen_pages().size() == 2);
+    const std::vector<std::pair<std::string, boost::json::object>> looks{
+        {"web", {{"urls", "http://127.0.0.1:5000"}, {"look", "phone"}}},
+        {"mcp", {{"server", "browser"}, {"tool", "browser_take_screenshot"}}},
+        {"read", {{"path", "tmp/shot.png"}}}};
+    for (const auto& [name, args] : looks) {
+        CAPTURE(name);
+        done(name, args);
+        CHECK(facts.unseen_pages().empty());
+        done("edit", {{"path", "style.css"}}); // and changed again
+        CHECK(facts.unseen_pages() == Paths{"style.css"});
+    }
+    // A page that was shown under the name of its file is that one, with the styles it has; which
+    // files a route shows nobody can tell. The web tool says of each address how it went.
+    const auto write = [&](std::initializer_list<std::string_view> files) {
+        for (const auto file : files) {
+            std::filesystem::create_directories((dir / file).parent_path());
+            std::ofstream(dir / file) << "x";
+            done("write", {{"path", file}});
+        }
+    };
+    const auto shown = [](std::string_view path) {
+        return std::format("## http://localhost:5000{}\ntitle: T\nviewport: 390×844 (phone)\n\n"
+                           "outline:\n- heading \"T\"\n\nscreenshot: /tmp/a.png\n\n",
+                           path);
+    };
+    const auto failed = [](std::string_view path) {
+        return std::format("## http://localhost:5000{}\nerror: no answer in 20 s\n\n", path);
+    };
+    const auto look = [&](std::string said) {
+        auto c = call(std::to_string(++n), "web");
+        c.args = {{"urls", boost::json::array{"localhost:5000"}}, {"look", "phone"}};
+        facts.on_tool("main", c);
+        facts.on_tool_result("main", {.call_id = c.id, .content = std::move(said)});
+        return facts.unseen_pages();
+    };
+    write({"index.html", "about.html", "docs.html", "style.css"});
+    CHECK(look(shown("/about.html?a=1#top")) == Paths{"index.html", "docs.html"});
+    CHECK(look(shown("/site/docs.html")) == Paths{"index.html"});
+    CHECK(look(shown("/")).empty());
+    // One that failed was not looked at, whatever else the call showed.
+    write({"index.html", "about.html", "docs.html"});
+    CHECK(look(shown("/about.html") + failed("/docs.html")) == Paths{"index.html", "docs.html"});
+    CHECK(look(shown("/") + failed("/docs.html")) == Paths{"docs.html"});
+    CHECK(look(failed("/docs.html") + shown("/docs.html")).empty()); // on a phone, not a desktop
+    // Of two with one name it is the one at that address. A layout is opened by no name of its own.
+    write({"index.html",
+           "blog/index.html",
+           "_layouts/default.html",
+           "src/includes/head.html",
+           "about.html"});
+    CHECK(look(shown("/index.html")) == Paths{"blog/index.html", "about.html"});
+    CHECK(look(shown("/blog/index.html")) == Paths{"about.html"});
+    CHECK(look(shown("/about.html")).empty());
+    done("edit", {{"path", "style.css"}});
+    facts.begin({});
+    CHECK(facts.unseen_pages().empty());
+}
+
+TEST_CASE("run facts: a check in the scratchpad has no row beside one of the user's files",
+          "[app]") {
+    // Seen under a green run: `unknown  cd /tmp/…/scratchpad/… && npx playwright … (exit 0), not
+    // known whether it still holds: this folder is not in a git repository`.
+    RunFacts facts{"/repo"};
+    facts.begin({});
+    int n = 0;
+    const auto ran = [&](std::string line, std::string said) {
+        auto c = call(std::to_string(++n), "bash");
+        c.args = {{"command", std::move(line)}};
+        facts.on_tool("main", c);
+        facts.on_tool_result("main", {.call_id = c.id, .content = std::move(said)});
+    };
+    const auto pad = "cd " + (lol::config::scratchpads_root() / "4f").string() + " && ";
+    ran(pad + "npm test", "exit=0 (3 ms)");
+    ran(pad + "for i in 1 2; do make test; done", "exit=0 (3 ms)");
+    CHECK(facts.check_rows().unknown.size() == 2); // all there is
+    ran("npm test", "exit=0 (3 ms)");
+    const auto rows = facts.check_rows().unknown;
+    REQUIRE(rows.size() == 1);
+    CHECK(rows[0].starts_with("npm test (exit 0)"));
+    ran(pad + "make lint", "exit=2 (3 ms)"); // red: that may well be news
+    CHECK(std::ranges::any_of(facts.check_rows().unknown,
+                              [](const auto& row) { return row.contains("make lint (exit 2)"); }));
+}
+
+TEST_CASE("run facts: a red check in the repo's tmp/ or elsewhere in /tmp keeps its row", "[app]") {
+    // Seen: `cd tmp/build && ./test.sh` ended red, and the report had only the green one after it.
+    for (const std::string_view dir : {"tmp/build", "/tmp/build", "/tmp/x/scratchpad/build"}) {
+        CAPTURE(dir);
+        RunFacts facts{"/repo"};
+        facts.begin({});
+        for (const auto& [line, said] :
+             {std::pair{std::format("cd {} && make test", dir), "exit=3 (3 ms)"},
+              std::pair{std::format("cd {} && make lint", dir), "exit=0 (3 ms)"},
+              std::pair{std::string{"npm test"}, "exit=0 (3 ms)"}}) {
+            auto c = call(line, "bash");
+            c.args = {{"command", line}};
+            facts.on_tool("main", c);
+            facts.on_tool_result("main", {.call_id = c.id, .content = said});
+        }
+        const auto rows = facts.check_rows().unknown;
+        const auto has = [&](std::string_view what) {
+            return std::ranges::any_of(rows, [&](const auto& row) { return row.contains(what); });
+        };
+        CHECK(has("make test (exit 3)"));
+        CHECK(has("make lint (exit 0)"));
+        CHECK(has("npm test (exit 0)"));
+    }
 }

@@ -3,7 +3,7 @@
 lol works in any project as it is. What you write down saves it from guessing.
 
 ## Your rules
-lol reads the instruction files of other coding agents too: `CLAUDE.md`, `AGENTS.md`, `GEMINI.md`, `.cursor/rules`, `.github/copilot-instructions.md` and [more](../idea/08-prompts-and-skills.md#instructions-always-in-context). You don't have to convert anything.
+lol reads the instruction files of other coding agents too: `CLAUDE.md`, `AGENTS.md`, `GEMINI.md`, `.cursor/rules`, `.github/copilot-instructions.md` and [a few others](../idea/08-prompts-and-skills.md#instructions-always-in-context). You don't have to convert anything.
 
 If there is none, `/init` writes a `CLAUDE.md` from what it finds in the project: versions, commands, layout, conventions. It corrects an existing file instead of replacing it. In an empty directory, `/init <your idea>` starts a new project.
 

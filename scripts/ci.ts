@@ -7,7 +7,7 @@ import { scopeHere } from './ci-scope';
 import { flagBool, onlyFlags, parseArgs } from './lib/args';
 import type { CiScope } from './lib/ci-scope';
 import { run } from './lib/exec';
-import { EXIT, main, refuse, usage } from './lib/exit';
+import { EXIT, main, refuse, shutdown, usage } from './lib/exit';
 import { needCxx } from './lib/toolchain';
 import { type Leg, parseLegs, parseWebLegs, type WebLeg } from './lib/workflow';
 
@@ -15,8 +15,9 @@ export const HELP = `Usage: bin/ci <leg> [--any-compiler] | bin/ci --list
   --list           every leg and job, one per line: whether CI runs it for this change (against
                    origin/main, committed or not) and why (scripts/lib/ci-scope.ts, the module CI's
                    changes job asks); then the script and release jobs
-  <leg>            e.g. gcc-14, clang-19, tidy-1, web-unit, or a job of its own: lint, revert-guard [<pr>],
+  <leg>            e.g. gcc-14-1, clang-19, tidy-1, web-unit, or a job of its own: lint, revert-guard [<pr>],
                    fuzz, macos (on whatever machine this is), or release-bench (release.yml's bench job, on ci/build-musl.sh's binary)
+                   Without its number, all of a stage that CI spreads over machines: gcc-14, tidy
   --any-compiler   grade with the C++23 compiler bin/setup picks when the leg's is not installed
                    (it says so: the result is then not the leg's)
 
@@ -52,8 +53,9 @@ export const RELEASE_JOBS: Readonly<Record<string, readonly string[]>> = {
   'release-budgets': ['bench/run.sh', '--budgets-only', '--memory', '--lol', MUSL_BINARY],
 };
 
-/** Runs what a job runs, attached to this terminal, and exits with its code; says what it runs. */
-function passThrough(
+/** Runs what a job runs, attached to this terminal, and exits with its code; says what it runs. A
+ * signal to this script stops it: SIGTERM, on which bin/check ends its own commands. */
+export function passThrough(
   job: string,
   argv: readonly string[],
   root: string,
@@ -65,6 +67,7 @@ function passThrough(
     cwd: root,
     env: { ...process.env, ...env },
     stdio: ['inherit', 'inherit', 'inherit'],
+    signal: shutdown.signal,
   }).exited;
 }
 
@@ -76,8 +79,17 @@ export interface Plan {
 /** What bin/check is run with for a leg. */
 export const planFor = (leg: Leg, cxx = leg.cxx, cc = leg.cc): Plan => ({
   argv: ['bin/check', ...leg.args],
-  env: { CC: cc, CXX: cxx, LOL_TIDY_SHARD: leg.shard },
+  env: { CC: cc, CXX: cxx, LOL_TIDY_SHARD: leg.shard, LOL_TEST_PART: leg.part },
 });
+
+/** The leg of that name, or the whole of the stage whose legs are `<name>-1`, `<name>-2`, … */
+export function legNamed(legs: readonly Leg[], name: string): Leg | undefined {
+  const first = legs.find((l) => l.name === `${name}-1`);
+  return (
+    legs.find((l) => l.name === name) ??
+    (first === undefined ? undefined : { ...first, name, shard: '1/1', part: '1/1' })
+  );
+}
 
 /** What bin/check is run with for a leg of web/'s gate. */
 export const webPlanFor = (leg: WebLeg): Plan => ({
@@ -139,7 +151,7 @@ if (import.meta.main) {
       const { argv, env } = webPlanFor(web);
       return passThrough(name, argv, root, env);
     }
-    const leg = legs.find((l) => l.name === name);
+    const leg = legNamed(legs, name);
     if (args.positional.length !== 1 || leg === undefined) {
       throw usage(
         `bin/ci: no leg ${name || '(none given)'} in ${WORKFLOW}; legs: ${[...legs, ...webLegs].map((l) => l.name).join(' ')}`,

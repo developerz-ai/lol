@@ -455,9 +455,11 @@ TEST_CASE("batch: Esc during a batch still answers it once", "[agent][loop]") {
 
 namespace {
 
-// Two pictures, one per read: what a model that can see them gets behind the batch's result.
+// Pictures, one per read: what a model that can see them gets behind the result.
 class PictureTools final : public Toolbox {
 public:
+    std::size_t more = 0; // of one call, behind its first
+
     std::vector<lol::provider::ToolDef> defs() const override {
         return {{"read", "read", json::object{{"type", "object"}}},
                 {"batch", "batch", json::object{{"type", "object"}}}};
@@ -467,12 +469,26 @@ public:
 
     asio::awaitable<CallOutcome> call(const lol::provider::ToolCall& c,
                                       const CallContext& /*ctx*/) override {
-        co_return CallOutcome{.result = lol::provider::ToolResult{c.id, "picture " + c.id, false},
-                              .malformed = false,
-                              .image =
-                                  lol::provider::Image{.media_type = "image/png", .base64 = c.id}};
+        CallOutcome out{.result = lol::provider::ToolResult{c.id, "picture " + c.id, false},
+                        .malformed = false,
+                        .image = lol::provider::Image{.media_type = "image/png", .base64 = c.id}};
+        for (std::size_t i = 0; i < more; ++i) {
+            out.more_images.push_back(
+                {.media_type = "image/png", .base64 = std::format("{}+{}", c.id, i + 1)});
+        }
+        co_return out;
     }
 };
+
+std::vector<std::string> pictures_in(const Message& message) {
+    std::vector<std::string> out;
+    for (const auto& part : message.parts) {
+        if (const auto* image = std::get_if<lol::provider::Image>(&part)) {
+            out.push_back(image->base64);
+        }
+    }
+    return out;
+}
 
 } // namespace
 
@@ -495,6 +511,25 @@ TEST_CASE("batch: pictures follow the batch's one result, in call order", "[agen
     REQUIRE(second != nullptr);
     CHECK(first->base64 == "b1#1");
     CHECK(second->base64 == "b1#2");
+}
+
+TEST_CASE("loop: a call that shows several pictures has all of them right behind its result",
+          "[agent][loop]") {
+    // Failure first: `web {look}` of two pages could hand over one picture only.
+    PictureTools pictures;
+    pictures.more = 1;
+    Rig rig;
+    rig.provider.push(
+        calls({call("r1", "read", {{"path", "a.png"}}), call("r2", "read", {{"path", "b.png"}})}));
+    rig.provider.push(calls(
+        {batch("b1", {inner("read", {{"path", "c.png"}}), inner("read", {{"path", "d.png"}})})}));
+    rig.provider.push(say("done"));
+    const auto history = rig.run(&pictures);
+
+    REQUIRE(history[2].parts.size() == 6);
+    CHECK(std::holds_alternative<lol::provider::ToolResult>(history[2].parts[3])); // of r2
+    CHECK(pictures_in(history[2]) == std::vector<std::string>{"r1", "r1+1", "r2", "r2+1"});
+    CHECK(pictures_in(history[4]) == std::vector<std::string>{"b1#1", "b1#1+1", "b1#2", "b1#2+1"});
 }
 
 TEST_CASE("batch: a label keeps at most 64 bytes of a call's name", "[agent]") {

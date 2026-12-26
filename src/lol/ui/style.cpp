@@ -1,7 +1,9 @@
 #include "lol/ui/style.hpp"
 
 #include <array>
+#include <charconv>
 #include <cstdint>
+#include <format>
 
 namespace lol::ui {
 
@@ -87,6 +89,41 @@ std::string Style::agent(std::string_view name, std::string_view shown) const {
         hash = (hash ^ static_cast<unsigned char>(c)) * 16777619U;
     }
     return paint(kTones.at(hash % kTones.size()), shown);
+}
+
+bool Look::apply(std::string_view sgr) noexcept {
+    std::size_t code = 0; // `ESC [ m` is `ESC [ 0 m`
+    const auto digits = sgr.substr(2, sgr.size() - 3);
+    const auto* const first = digits.data();
+    const auto* const end = first + digits.size();
+    if (!digits.empty() && std::from_chars(first, end, code).ptr != end) {
+        return false; // several at once
+    }
+    const auto bit = [](std::size_t n) { return std::size_t{1} << n; };
+    if (code == 0) {
+        *this = {};
+    } else if ((code >= 1 && code <= 4) || code == 9) {
+        flags |= bit(code);
+    } else if (code == 22) {
+        flags &= ~(bit(1) | bit(2));
+    } else if (code == 23 || code == 24 || code == 29) {
+        flags &= ~bit(code - 20);
+    } else if (code >= 30 && code <= 37) {
+        color = code;
+    } else if (code == 39) {
+        color = 0;
+    } else {
+        return false;
+    }
+    return true;
+}
+
+std::string Look::sgr() const {
+    std::string out = "\x1b[0";
+    for (std::size_t code = 1; code <= 9; ++code) {
+        out += (flags >> code & 1U) != 0 ? std::format(";{}", code) : "";
+    }
+    return out + (color != 0 ? std::format(";{}m", color) : "m");
 }
 
 bool color_enabled(bool is_tty, const char* no_color, const char* term) noexcept {

@@ -16,6 +16,7 @@
 #include "support/provider_fakes.hpp"
 #include "support/temp_dir.hpp"
 
+#include <boost/asio/as_tuple.hpp>
 #include <boost/asio/executor_work_guard.hpp>
 #include <boost/asio/experimental/awaitable_operators.hpp>
 #include <boost/asio/io_context.hpp>
@@ -75,12 +76,25 @@ constexpr std::string_view kAnthropicView = R"json({"data":[
 
 constexpr std::string_view kBase = "https://openrouter.ai/api/v1";
 
+// Nothing comes for `silence`. True when the call was cancelled meanwhile: net::HttpsClient says
+// that with a value, kCancelled, and throws nothing.
+boost::asio::awaitable<bool> cancelled_in(std::chrono::milliseconds silence) {
+    boost::asio::steady_timer timer(co_await boost::asio::this_coro::executor, silence);
+    const auto [ec] = co_await timer.async_wait(boost::asio::as_tuple(boost::asio::use_awaitable));
+    co_return static_cast<bool>(ec);
+}
+
+net::Error cancelled_call() {
+    return net::make_error(net::Code::cancelled, "request cancelled");
+}
+
 // Answers by path and headers, as the router does, instead of by a script.
 class OpenRouter final : public provider::Transport {
 public:
     std::vector<net::Request> requests;
     bool lists = true;
     bool hangs = false;        // the list never comes
+    std::string hangs_at;      // the same for one of several
     bool gateway = false;      // its models have a billing class: it has a pool status too
     bool pool_hangs = false;   // that status never comes
     std::string pool_hangs_at; // the same for one of several
@@ -106,21 +120,20 @@ public:
         }
         if (url.contains("/providers")) {
             if (pool_hangs || (!pool_hangs_at.empty() && url.starts_with(pool_hangs_at))) {
-                boost::asio::steady_timer forever(co_await boost::asio::this_coro::executor,
-                                                  std::chrono::minutes{1});
-                co_await forever.async_wait(boost::asio::use_awaitable);
+                if (co_await cancelled_in(std::chrono::minutes{1})) {
+                    co_return std::unexpected(cancelled_call());
+                }
             }
             co_return said_now(pool_status, pool);
         }
         if (url.contains("/models")) {
-            if (hangs) {
-                boost::asio::steady_timer forever(co_await boost::asio::this_coro::executor,
-                                                  std::chrono::minutes{1});
-                co_await forever.async_wait(boost::asio::use_awaitable);
+            if (hangs || (!hangs_at.empty() && url.starts_with(hangs_at))) {
+                if (co_await cancelled_in(std::chrono::minutes{1})) {
+                    co_return std::unexpected(cancelled_call());
+                }
             }
-            if (slow.count() > 0) {
-                boost::asio::steady_timer late(co_await boost::asio::this_coro::executor, slow);
-                co_await late.async_wait(boost::asio::use_awaitable);
+            if (slow.count() > 0 && co_await cancelled_in(slow)) {
+                co_return std::unexpected(cancelled_call());
             }
             std::string list{anthropic ? kAnthropicView : kList};
             const std::string_view id = R"("id":"z-ai/glm-5.3",)";
@@ -357,7 +370,7 @@ TEST_CASE("hub: a screen that gave up on a slow account leaves it to the refresh
     };
     const auto [known, refreshed] =
         run(gives_up(hub, r.net.pool_hangs) && hub.refresh("openrouter"));
-    CHECK_FALSE(known.has_value());
+    CHECK_FALSE(known.value_or(false)); // the call was cancelled: it knows nothing yet
     CHECK(must(r.gauge.reading("openrouter")).label == "pool 1/1 ready");
     CHECK(run(hub.account("openrouter")));
 }
@@ -518,8 +531,61 @@ TEST_CASE("models: one slow router holds no screen, and the others' accounts are
     CHECK(r.gauge.reading("home.router").has_value());
     CHECK(r.gauge.reading("lab.router").has_value());
     CHECK_FALSE(r.gauge.reading("work.router").has_value());
+    CHECK(models.read_account("home.router"));
+    CHECK(models.read_account("nobody")); // it has no account to wait for
+    CHECK_FALSE(models.read_account("work.router"));
     work.reset();
     blocking.join();
+}
+
+TEST_CASE("models: a provider whose list hangs holds up the others' for a moment, once",
+          "[app][provider][concurrency]") {
+    // Failure first: `/model glm` waited two minutes for a host that accepts and never answers,
+    // and two more when the name matched nothing.
+    Rig r;
+    r.net.hangs_at = "https://slow.example.com";
+    const auto entry = [](std::string name, std::string url) {
+        return config::Provider{
+            .name = std::move(name), .profile = "", .url = std::move(url), .key = "not-a-key"};
+    };
+    std::vector<std::string> later;
+    app::ModelHub hub{{entry("slow", "https://slow.example.com/v1"),
+                       entry("home", "https://router.example.com/v1")},
+                      r.keys,
+                      app::HubDeps{.transport = r.net,
+                                   .cache = r.kv,
+                                   .clock = r.clock,
+                                   .gauge = r.gauge,
+                                   .catalog = r.catalog,
+                                   .on_stale = [&](const std::string& p) { later.push_back(p); },
+                                   .list_wait = std::chrono::milliseconds{100}}};
+    app::LiveScrubber scrubber;
+    scrubber.use({});
+    boost::asio::io_context io;
+    boost::asio::thread_pool blocking{1};
+    app::Models models{app::ModelsDeps{.hub = hub,
+                                       .catalog = r.catalog,
+                                       .scrubber = scrubber,
+                                       .io = io,
+                                       .blocking = blocking,
+                                       .main_model = [] { return std::string{"home/x"}; }}};
+    auto work = boost::asio::make_work_guard(io);
+    std::jthread thread([&] { io.run(); });
+    const std::vector<std::string> wanted{"no such model"};
+    const auto start = std::chrono::steady_clock::now();
+    const auto listing = models.list({}, wanted);
+    CHECK(std::chrono::steady_clock::now() - start < std::chrono::seconds{20}); // it hangs for 60
+    work.reset();
+    thread.join();
+    blocking.join();
+    REQUIRE(listing.providers.size() == 1);
+    CHECK(listing.providers[0].name == "home");
+    REQUIRE(listing.failed.size() == 1);
+    CHECK(listing.failed[0].line == "slow: no model list within 0.1 s");
+    CHECK(std::ranges::count(later, "slow") == 1); // it comes in the background
+    CHECK(std::ranges::count_if(r.net.requests, [](const net::Request& q) {
+              return q.url.starts_with("https://slow.example.com");
+          }) == 1);
 }
 
 TEST_CASE("hub: OpenRouter is asked what is left of the key's credit, and nobody else is",
@@ -916,6 +982,52 @@ TEST_CASE("hub: a list that fails leaves the cost unknown and the turn running",
     CHECK_FALSE(r.usage.records[0].cost_usd.has_value());
 }
 
+TEST_CASE("hub: a list that failed at the start is looked at again, and no call waits for it",
+          "[app][provider]") {
+    // Failure first: a list that was down for the first minute left a run of days without a
+    // price and a window.
+    Rig r;
+    std::vector<std::string> told;
+    r.on_stale = [&](const std::string& p) { told.push_back(p); };
+    r.kv.put(provider::probe_cache_key("openrouter", kBase),
+             R"({"anthropic":true,"openai_chat":true,"openai_responses":false})");
+    r.net.lists = false;
+    auto hub = r.hub(false);
+    CHECK(run(hub.limits("openrouter/z-ai/glm-5.3")).window == 0);
+    r.net.lists = true;
+    CHECK(run(hub.limits("openrouter/z-ai/glm-5.3")).window == 0);
+    CHECK(told.empty()); // not at every step
+
+    r.clock.advance(std::chrono::minutes{5});
+    const auto asked = r.net.requests.size();
+    CHECK(run(hub.limits("openrouter/z-ai/glm-5.3")).window == 0);
+    CHECK(r.net.requests.size() == asked);
+    CHECK(told == std::vector<std::string>{"openrouter"});
+    // models.dev is down in this rig: an old copy stands in for it.
+    r.kv.put("models.dev:v5", "{}");
+    r.kv.put("models.dev:v5:fetched", R"({"at":1,"etag":""})");
+    REQUIRE(run(hub.refresh("openrouter")).has_value());
+    CHECK(run(hub.limits("openrouter/z-ai/glm-5.3")).window == 1048576);
+}
+
+TEST_CASE("hub: an Esc while a list is read leaves the list to the next call", "[app][provider]") {
+    // Failure first: the call it ended counted as an answer without a list, so the run went on
+    // without a price and a window.
+    Rig r;
+    std::vector<std::string> told;
+    r.on_stale = [&](const std::string& p) { told.push_back(p); };
+    r.kv.put(provider::probe_cache_key("openrouter", kBase),
+             R"({"anthropic":true,"openai_chat":true,"openai_responses":false})");
+    r.net.hangs = true;
+    auto hub = r.hub(false);
+    const auto cut = run(
+        app::within(std::chrono::milliseconds{20}, hub.limits("openrouter/z-ai/glm-5.3"))); // Esc
+    CHECK_FALSE(cut.has_value());
+    CHECK(told.empty()); // nobody was kept waiting too long
+    r.net.hangs = false;
+    CHECK(run(hub.limits("openrouter/z-ai/glm-5.3")).window == 1048576);
+}
+
 TEST_CASE("hub: a list that never comes does not fail the turn", "[app][provider]") {
     // Proves: a turn asks for the list, gives it up after the hub's list wait, and goes on with
     // the cost unknown.
@@ -951,8 +1063,16 @@ void down(Rig& r, int calls) {
     }
 }
 
-std::chrono::milliseconds slept(const Rig& r) {
-    return std::ranges::fold_left(r.clock.sleeps, std::chrono::milliseconds{0}, std::plus{});
+std::chrono::milliseconds slept(const auto& rig) {
+    return std::ranges::fold_left(rig.clock.sleeps, std::chrono::milliseconds{0}, std::plus{});
+}
+
+// A gateway whose accounts all cool down, which says so in the body alone.
+net::Response cooling(std::string_view seconds) {
+    return response(503,
+                    std::format(R"({{"error":{{"type":"overloaded_error","message":"cooling down",)"
+                                R"("router":{{"retryable":true,"retry_after_s":{}}}}}}})",
+                                seconds));
 }
 
 } // namespace
@@ -966,6 +1086,59 @@ TEST_CASE("hub: an outage of hours is a pause, said once", "[app][provider]") {
     CHECK(slept(r) > std::chrono::hours{2});
     CHECK(slept(r) < std::chrono::hours{5});
     CHECK(r.seen.events() == std::vector<std::string>{"wait openrouter 503", "over openrouter 1"});
+}
+
+TEST_CASE("hub: a server that says when it is back is not asked before, nor left alone for days",
+          "[app][provider]") {
+    using std::chrono::hours;
+    using std::chrono::minutes;
+    const auto [told, waited] = GENERATE(table<const char*, std::chrono::milliseconds>(
+        {{"600", minutes{10}}, {"400000", std::chrono::milliseconds{hours{1}}}}));
+    CAPTURE(told);
+    Rig r;
+    auto hub = r.hub(false);
+    REQUIRE(ask(hub, "openrouter/z-ai/glm-5.3").has_value()); // known to work
+    r.net.script.emplace_back(response(503, "maintenance", {{"retry-after", told}}));
+    REQUIRE(ask(hub, "openrouter/z-ai/glm-5.3").has_value());
+    CHECK(slept(r) == waited);
+    CHECK(r.seen.events() == std::vector<std::string>{"wait openrouter 503", "over openrouter 1"});
+}
+
+TEST_CASE("hub: a gateway is asked when it says, after an hour at the latest", "[app][provider]") {
+    // Failure first: a pool that cools for five hours was five hours of sleep, and in a new run it
+    // was taken for a typo in the URL.
+    using std::chrono::seconds;
+    const auto [told, waited] = GENERATE(table<const char*, seconds>(
+        {{"240", seconds{240}}, {"18000", seconds{3600}}, {"9000000000000000", seconds{3600}}}));
+    const bool worked_before = GENERATE(true, false);
+    CAPTURE(told, worked_before);
+    Rig r;
+    auto hub = r.hub(false);
+    if (worked_before) {
+        REQUIRE(ask(hub, "openrouter/z-ai/glm-5.3").has_value());
+    }
+    r.net.script.emplace_back(cooling(told));
+    REQUIRE(ask(hub, "openrouter/z-ai/glm-5.3").has_value());
+    CHECK(slept(r) == waited);
+}
+
+TEST_CASE(
+    "hub: a host that says when to come back has answered, so it is waited for from the start",
+    "[app][provider]") {
+    // Failure first: the first call of a run ended after one request with "no reply yet from".
+    // A minute is no matter for the quick tries; 30 seconds are, so all five are used up first.
+    const auto [status, told, times] = GENERATE(
+        table<unsigned, const char*, int>({{503U, "60", 1}, {503U, "30", 5}, {529U, "30", 5}}));
+    CAPTURE(status, told);
+    Rig r;
+    auto hub = r.hub(false);
+    for (int i = 0; i < times; ++i) {
+        r.net.script.emplace_back(response(status, "busy", {{"retry-after", told}}));
+    }
+    REQUIRE(ask(hub, "openrouter/z-ai/glm-5.3").has_value());
+    CHECK(r.net.script.empty());
+    CHECK(r.seen.events() ==
+          std::vector<std::string>{std::format("wait openrouter {}", status), "over openrouter 1"});
 }
 
 TEST_CASE("hub: an Esc during an outage ends the call as cancelled, and the wait with it",
@@ -1437,9 +1610,9 @@ public:
                 hook();
             }
             if (hangs) {
-                boost::asio::steady_timer silence(co_await boost::asio::this_coro::executor,
-                                                  std::chrono::seconds{5});
-                co_await silence.async_wait(boost::asio::use_awaitable);
+                if (co_await cancelled_in(std::chrono::seconds{5})) {
+                    co_return std::unexpected(cancelled_call());
+                }
                 waited_out = true;
             }
             co_return std::unexpected(net_error(net::Code::connect, "connection refused"));
@@ -1940,6 +2113,22 @@ TEST_CASE("failover: a run its fallback has carried waits out an outage of that 
     const auto reply = ask(hub, "dead/z-ai/glm-5.3");
     REQUIRE(reply.has_value());
     CHECK(reply->provider == "openrouter");
+}
+
+TEST_CASE("failover: a gateway that cools down does not hold up a model that is back sooner",
+          "[app][provider][failover]") {
+    // Failure first: the time in the gateway's body outlasted the shorter one of the other's
+    // header.
+    FailoverRig r;
+    auto hub =
+        r.hub({{.ref = "openrouter/z-ai/glm-5.3", .then = {"openrouter/anthropic/claude-test"}}});
+    r.router.script.emplace_back(cooling("240"));
+    r.router.script.emplace_back(response(429, "slow down", {{"retry-after", "62"}}));
+    r.router.script.emplace_back(cooling("178")); // asked first again; then the other answers
+    const auto reply = ask(hub, "openrouter/z-ai/glm-5.3");
+    REQUIRE(reply.has_value());
+    CHECK(reply->model == "anthropic/claude-test");
+    CHECK(slept(r) == std::chrono::seconds{62});
 }
 
 TEST_CASE("failover: a host that answered before is retried, then the router fails over",

@@ -24,8 +24,8 @@ export interface RunOptions {
   readonly survivesShutdown?: boolean;
   /** stdout and stderr, interleaved as they arrive, are written here instead of kept in memory. */
   readonly logFile?: string;
-  /** With logFile: also stream the output to this process's stderr (CI, LOL_VERBOSE). */
-  readonly tee?: boolean;
+  /** With logFile: each piece of the output as it is logged. */
+  readonly onOutput?: (chunk: Uint8Array) => void;
 }
 
 export interface RunResult {
@@ -158,7 +158,7 @@ export const run: Runner = async (argv, options = {}) => {
       const out = fd;
       const sink = (chunk: Uint8Array): void => {
         writeSync(out, chunk);
-        if (options.tee === true) process.stderr.write(chunk);
+        options.onOutput?.(chunk);
       };
       await Promise.all([
         pump(proc.stdout, sink, stopReading),

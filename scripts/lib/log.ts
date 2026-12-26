@@ -1,24 +1,26 @@
 // Steps of a script: each one's output goes to tmp/lol/<script>/NN-<step>.log, the terminal gets
-// one line per step (on a TTY; the whole output with LOL_VERBOSE=1 or in CI), a failure prints a
+// one line per step (on a TTY, where a running step shows how far it is; the whole output with
+// LOL_VERBOSE=1 or in CI), a failure prints a
 // digest of what broke, and the script ends with one summary line. In GitHub Actions each step
 // is a folded group and a row of the job summary.
 
 import {
   appendFileSync,
-  type Dirent,
   existsSync,
+  lstatSync,
   mkdirSync,
   readdirSync,
   renameSync,
   rmSync,
-  statSync,
   symlinkSync,
 } from 'node:fs';
+import { cpus } from 'node:os';
 import { join, relative } from 'node:path';
 import type { Runner, RunOptions, RunResult } from './exec';
 import { EXIT, ScriptExit, shutdown } from './exit';
 import { heavyWrap } from './heavy';
 import type { Lock } from './lock';
+import { Progress } from './progress';
 
 const MAX_FILES = 200;
 const MAX_HITS = 60;
@@ -119,31 +121,50 @@ export async function ctestResult(path: string): Promise<{ passed: string; faile
 /** Run logs older than this are pruned when a new run of the same script starts. */
 const KEEP_RUNS_MS = 24 * 3600 * 1000;
 
-/** A run's own directory: <stamp>-<pid>-<hex> (Steps), <pid>-<hex> (bin/integrate). */
-const RUN_DIR = /^(\d{8}T\d{6}-)?\d+-[0-9a-f]{4,8}$/;
+/** A run's own directory: <UTC stamp>-<pid>-<hex>, so nobody else's name looks like one. */
+const RUN_DIR = /^\d{8}T\d{6}-\d+-[0-9a-f]{4}$/;
+
+/** A new one's name. */
+export function runName(now = Date.now()): string {
+  const stamp = new Date(now).toISOString().replace(/[-:]/g, '').replace(/\..*/, '');
+  return `${stamp}-${process.pid}-${crypto.randomUUID().slice(0, 4)}`;
+}
+
+/** When something in `path` was last written, links not followed; what cannot be
+ * read, or goes meanwhile (another run prunes too), is new. */
+function lastWrite(path: string): number {
+  const stat = lstatSync(path, { throwIfNoEntry: false });
+  if (stat === undefined) return Number.POSITIVE_INFINITY;
+  if (!stat.isDirectory()) return stat.mtimeMs;
+  try {
+    const inside = readdirSync(path).map((name) => lastWrite(join(path, name)));
+    return Math.max(stat.mtimeMs, ...inside);
+  } catch {
+    return Number.POSITIVE_INFINITY;
+  }
+}
 
 /**
- * Deletes the run dirs under `base` untouched for a day (a live run writes its logs, so its dir is
- * fresh), and nothing with another name. Another run pruning the same dir at once is fine: a
- * vanished entry is skipped.
+ * The run dirs under `base` in which nothing was written for a day, with their age: a run that is
+ * still going writes its logs, though its directory looks as old as its last new file. Nothing
+ * with another name, and nothing through a link.
  */
-export function pruneRuns(base: string, now = Date.now()): void {
-  let entries: Dirent[];
-  try {
-    entries = readdirSync(base, { withFileTypes: true });
-  } catch {
-    return;
-  }
-  for (const entry of entries) {
+export function oldRuns(base: string): Map<string, number> {
+  const now = Date.now();
+  const old = new Map<string, number>();
+  if (lstatSync(base, { throwIfNoEntry: false })?.isDirectory() !== true) return old;
+  for (const entry of readdirSync(base, { withFileTypes: true })) {
     if (!entry.isDirectory() || !RUN_DIR.test(entry.name)) continue;
     const path = join(base, entry.name);
-    try {
-      if (now - statSync(path).mtimeMs > KEEP_RUNS_MS)
-        rmSync(path, { recursive: true, force: true });
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
-    }
+    const age = now - lastWrite(path);
+    if (age > KEEP_RUNS_MS) old.set(path, age);
   }
+  return old;
+}
+
+/** Deletes them. */
+export function pruneRuns(base: string): void {
+  for (const path of oldRuns(base).keys()) rmSync(path, { recursive: true, force: true });
 }
 
 /** ccache's counters, from `ccache --print-stats`. */
@@ -168,6 +189,8 @@ export interface StepsOptions {
   readonly env?: Readonly<Record<string, string | undefined>>;
   /** Where messages go (stderr by default). */
   readonly write?: (text: string) => void;
+  /** The width of the terminal they go to, 0 for none (stderr's by default). */
+  readonly columns?: number;
   /** Ctrl-C (exit.ts's shutdown by default): a step it cut is not red, just over. */
   readonly signal?: AbortSignal;
 }
@@ -181,6 +204,30 @@ export interface StepOptions extends Pick<RunOptions, 'cwd' | 'env' | 'timeoutMs
    * must not hold a slot for ever.
    */
   readonly limitMs?: number;
+}
+
+/** The processor time of the whole machine so far, all of it and what was not idle. */
+export function machineCpu(cores = cpus()): { busy: number; total: number } {
+  let busy = 0;
+  let total = 0;
+  for (const { times } of cores) {
+    const all = times.user + times.nice + times.sys + times.idle + times.irq;
+    total += all;
+    busy += all - times.idle;
+  }
+  return { busy, total };
+}
+
+/**
+ * How busy the machine was in between, for a step's time: a CI runner has one job, so it was the
+ * step. Below some 80% it mostly waited, and could run more processes than there are cores.
+ */
+export function cpuShare(
+  before: ReturnType<typeof machineCpu>,
+  after: ReturnType<typeof machineCpu>,
+): string {
+  const total = after.total - before.total;
+  return total <= 0 ? '' : ` at ${Math.round((100 * (after.busy - before.busy)) / total)}% cpu`;
 }
 
 /** coreutils timeout's exit when the limit hit. */
@@ -207,6 +254,7 @@ export class Steps {
   private readonly name: string;
   private readonly env: Readonly<Record<string, string | undefined>>;
   private readonly write: (text: string) => void;
+  private readonly columns: number;
   private readonly started = performance.now();
   private readonly times: string[] = [];
   /** The job summary's table has its header (GitHub Actions). */
@@ -219,6 +267,8 @@ export class Steps {
     this.name = options.script.replace(/^bin\//, '');
     this.env = options.env ?? process.env;
     this.write = options.write ?? ((text) => process.stderr.write(text));
+    const { isTTY, columns } = process.stderr;
+    this.columns = options.columns ?? (isTTY && options.write === undefined ? columns || 80 : 0);
     // LOL_LOGS: a caller that deletes this checkout afterwards (bin/integrate) keeps the logs.
     const given = this.env['LOL_LOGS'];
     if (given !== undefined && given !== '') {
@@ -229,10 +279,8 @@ export class Steps {
     // One directory per run: two runs in one checkout never truncate each other's logs.
     const base = join(options.root, 'tmp', 'lol', this.name);
     mkdirSync(base, { recursive: true });
-    const now = Date.now();
-    pruneRuns(base, now);
-    const stamp = new Date(now).toISOString().replace(/[-:]/g, '').replace(/\..*/, '');
-    this.logs = join(base, `${stamp}-${process.pid}-${crypto.randomUUID().slice(0, 4)}`);
+    pruneRuns(base);
+    this.logs = join(base, runName());
     mkdirSync(this.logs, { recursive: true });
     // <name>/last: the newest run, swapped in atomically.
     const link = join(base, `last.${process.pid}`);
@@ -267,19 +315,19 @@ export class Steps {
     const limit = options.limitMs;
     const bounded = limit === undefined ? argv : timeLimited(argv, limit);
     const command = options.heavy === true ? heavyWrap(bounded, this.env) : bounded;
-    const result = await this.options.run(command, {
+    const before = machineCpu();
+    const result = await this.watched(name, log, command, {
       ...(options.cwd === undefined ? {} : { cwd: options.cwd }),
       ...(options.env === undefined ? {} : { env: options.env }),
       ...(options.input === undefined ? {} : { input: options.input }),
       ...(options.timeoutMs === undefined ? {} : { timeoutMs: options.timeoutMs }),
       fds: this.locks.map((l) => l.fd),
-      logFile: log,
-      tee: this.verbose,
     });
     if (this.ci) this.write('::endgroup::\n');
     const secs = Math.round(result.ms / 1000);
-    this.times.push(`${name} ${secs}s`);
-    this.summaryRow(name, result.code, secs);
+    const took = `${secs}s${this.ci ? cpuShare(before, machineCpu()) : ''}`;
+    this.times.push(`${name} ${took}`);
+    this.summaryRow(name, result.code, took);
     const where = relative(this.options.root, log);
     if (result.code !== 0 && (this.options.signal ?? shutdown.signal).aborted) {
       // Cut by Ctrl-C: main prints "interrupted" and exits 130; a digest or "is red" would lie.
@@ -303,8 +351,28 @@ export class Steps {
         `${this.options.script}: ${name} ${why} after ${secs}s${cap} · log ${where}`,
       );
     }
-    if (!this.verbose && process.stderr.isTTY) this.write(`  ${name} ${secs}s\n`);
+    if (!this.verbose && this.columns > 0) this.write(`  ${name} ${secs}s\n`);
     return result;
+  }
+
+  /** Runs a step's command: all it says goes to `log`, and here too, whole or as its progress. */
+  private async watched(
+    name: string,
+    log: string,
+    argv: readonly string[],
+    options: RunOptions,
+  ): Promise<RunResult> {
+    if (this.verbose) {
+      const onOutput = (chunk: Uint8Array): void => void process.stderr.write(chunk);
+      return this.options.run(argv, { ...options, logFile: log, onOutput });
+    }
+    using progress = new Progress(name, relative(this.options.root, log), {
+      columns: this.columns,
+      write: this.write,
+    });
+    const onOutput = (chunk: Uint8Array): void => progress.push(chunk);
+    // Awaited here: the progress line goes when the command is over, not before.
+    return await this.options.run(argv, { ...options, logFile: log, onOutput });
   }
 
   /** The log file of the step named `name` in this run. */
@@ -345,7 +413,7 @@ export class Steps {
     return line;
   }
 
-  private summaryRow(name: string, code: number, secs: number): void {
+  private summaryRow(name: string, code: number, took: string): void {
     const file = this.env['GITHUB_STEP_SUMMARY'];
     if (file === undefined || file === '') return;
     if (!this.summaryTable) {
@@ -353,6 +421,6 @@ export class Steps {
       const head = '| stage | result | time |\n| --- | --- | --- |\n';
       appendFileSync(file, `### ${this.options.script}\n\n${head}`);
     }
-    appendFileSync(file, `| ${name} | ${code === 0 ? 'ok' : `exit ${code}`} | ${secs}s |\n`);
+    appendFileSync(file, `| ${name} | ${code === 0 ? 'ok' : `exit ${code}`} | ${took} |\n`);
   }
 }

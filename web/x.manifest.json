@@ -1,9 +1,9 @@
 {
   "manifestVersion": 1,
-  "buildId": "661cd8a6270a521a",
+  "buildId": "4e42bcca9fb872c3",
   "app": {
     "name": "web",
-    "version": "0.1.0"
+    "version": "1.0.0"
   },
   "routes": [
     {
@@ -294,12 +294,35 @@
                 "address": {
                   "type": "string",
                   "minLength": 1
+                },
+                "access": {
+                  "type": "object",
+                  "properties": {
+                    "token": {
+                      "type": "string",
+                      "minLength": 1
+                    },
+                    "expiresAt": {
+                      "type": "number"
+                    },
+                    "notify": {
+                      "type": "string",
+                      "minLength": 1
+                    }
+                  },
+                  "required": [
+                    "token",
+                    "expiresAt",
+                    "notify"
+                  ],
+                  "additionalProperties": false
                 }
               },
               "required": [
                 "id",
                 "name",
-                "address"
+                "address",
+                "access"
               ],
               "additionalProperties": false
             }

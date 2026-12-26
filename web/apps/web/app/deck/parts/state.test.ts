@@ -1,6 +1,6 @@
 import { expect, test } from 'bun:test';
 import type { SessionState } from '@web/protocol';
-import { goalOf, isRunning, needsYou, takesPlace } from './state';
+import { goalOf, isRunning, needsYou, takesPlace, terminalName } from './state';
 
 const STATES: readonly SessionState[] = [
   'queued',
@@ -43,4 +43,10 @@ test('a goal is what was asked, without the command, on one line', () => {
   expect(goalOf({ goal: '/goal   ' })).toBeNull();
   expect(goalOf({ goal: '/feature sell\n  more' })).toBe('sell more');
   expect(goalOf({ goal: '/init the docs' })).toBe('/init the docs');
+});
+
+test('a terminal is called by what runs in it, else by where it is', () => {
+  expect(terminalName({ name: 'acme/api' })).toBe('acme/api');
+  expect(terminalName({ name: 'acme/api', runs: null })).toBe('acme/api');
+  expect(terminalName({ name: 'acme/api', runs: 'htop' })).toBe('htop');
 });

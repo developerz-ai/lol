@@ -3,6 +3,7 @@
 #   vitals    each reading; oom: a program the kernel killed for memory
 #   others    tmux sessions that are not lol's, when they changed
 #   session   one of ours, when anything about it changed; gone: it is off the list
+#   front     of a shell: the folder it is in and what runs there, when that changed
 #   ready     after the first look at all sessions
 # Its input is its remote control: `fast`, `slow`, `now` (look at the sessions), `all` (and at the
 # rest), or an empty line (still there). When that ends, or nothing comes for five minutes, it ends too.
@@ -36,22 +37,35 @@ vitals() { # full
   brief
   if [[ -n $1 ]]; then
     cat "$proc/vmstat" "$proc"/[0-9]*/stat 2>/dev/null
-    stat -f -c '@disk %S %b %f %a' "$disk"
+    # A network drive that is gone hangs; the numbers of the last look stay then.
+    timeout 2 stat -f -c '@disk %S %b %f %a' "$disk"
   fi
   echo @end
   [[ -z $1 ]] || others
 }
 
+# When it hangs, nothing is said about what is in it. Not into our own output: tmux hands that on to
+# its server, and of one that stands still the awk behind it would never see the end.
 others() {
-  [[ -S $sock ]] && tmux -u list-sessions \
-    -F $'@x\t#{session_created}\t#{session_name}\t#{pane_current_path}\t#{pane_current_command}' 2>/dev/null
-  echo @others
+  local line
+  if [[ -S $sock ]]; then
+    while IFS= read -r -t 3 line; do
+      printf '%s\n' "$line"
+      [[ $line != @others ]] || return
+    done < <(
+      timeout 2 tmux -u list-sessions \
+        -F $'@x\t#{session_created}\t#{session_name}\t#{pane_current_command}\t#{pane_current_path}' 2>/dev/null
+      (($? == 124)) || echo @others
+    )
+  else
+    echo @others
+  fi
 }
 
-declare -A was=()
+declare -A was=() fronts=() ran=()
 # No process is started for a session that did not change: this runs every few seconds.
 sessions() {
-  local m d id meta state queued live code tries bye said last key here=' '
+  local m d id meta state queued live code tries bye said last key kind here=' ' shells=()
   for m in "$web"/*/meta.json; do
     d=${m%/meta.json} id=${m%/meta.json}
     id=${id##*/}
@@ -60,7 +74,7 @@ sessions() {
     meta= state= code=null tries=0 queued=false live=false bye=false
     [[ -r $d/state.json ]] && IFS= read -r -d '' state <"$d/state.json"
     [[ -e $d/queued ]] && queued=true
-    alive "$id" && live=true
+    alive "$id" && live=true && read -r kind <"$d/kind" && [[ $kind == shell ]] && shells+=("$id")
     [[ -r $d/code ]] && read -r code <"$d/code"
     [[ -r $d/tries ]] && read -r tries <"$d/tries"
     key=$queued$live$code$tries$state
@@ -73,7 +87,7 @@ sessions() {
         # It never got to work: what lol said about it, or what stood on the screen.
         said=$(tail -c 16384 "$d/events.jsonl" 2>/dev/null | grep -a '^{.*"t":"notice".*}$' | tail -n 1)
         [[ -r $d/last ]] && IFS= read -r -d '' last <"$d/last"
-        last=${last//\\/\\\\} last=${last//\"/\\\"} last=${last//$'\n'/\\n} last=${last//[[:cntrl:]]/ }
+        to_json "$last" && last=$json
       fi
     fi
     IFS= read -r -d '' meta <"$m"
@@ -83,13 +97,38 @@ sessions() {
   done
   for id in "${!was[@]}"; do
     [[ $here == *" $id "* ]] && continue
-    unset "was[$id]"
+    unset "was[$id]" "fronts[$id]" "ran[$id]"
     printf '{"t":"gone","id":"%s"}\n' "$id"
   done
+  ((${#shells[@]} == 0)) || tell_fronts "${shells[@]}"
 }
 
-home=${HOME//\\/\\\\}
-printf '{"t":"home","home":"%s"}\n' "${home//\"/\\\"}"
+# One process for all shells together, and none while they do nothing: a folder can only be read off
+# a link, and going there instead would hang with a network drive that is gone.
+tell_fronts() {
+  local id at front runs json now links=()
+  local -A who=() names=()
+  for id in "$@"; do
+    front_of "$id" || continue
+    # How long it has run, in nanoseconds: the same number is the same folder.
+    now= && read -r now 2>/dev/null <"/proc/$front/schedstat"
+    [[ $now && ${ran[$id]-} == "$front $now" ]] && continue
+    ran[$id]="$front $now"
+    who[$front]=$id names[$id]=null links+=("$front/cwd")
+    [[ -z $runs ]] || { to_json "$runs" && names[$id]="\"$json\""; }
+  done
+  ((${#links[@]})) || return 0
+  while IFS= read -r -d '' at; do
+    id=${who[${at%%/*}]-}
+    to_json "${at#* }"
+    [[ -z $id || ${fronts[$id]-} == "$json ${names[$id]}" ]] && continue
+    fronts[$id]="$json ${names[$id]}"
+    printf '{"t":"front","id":"%s","dir":"%s","runs":%s}\n' "$id" "$json" "${names[$id]}"
+  done < <(cd /proc && find "${links[@]}" -maxdepth 0 -printf '%p %l\0' 2>/dev/null)
+}
+
+to_json "$HOME"
+printf '{"t":"home","home":"%s"}\n' "$json"
 sessions
 echo '{"t":"ready"}'
 vitals full

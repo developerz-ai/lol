@@ -90,6 +90,12 @@ void FindNames::read(std::span<const std::string> args) {
     for (std::size_t k = 0; k < args.size(); ++k) {
         const std::string_view a = args[k];
         const bool more = k + 1 < args.size();
+        if (is_one_of(kNot, a) && k + 2 < args.size() &&
+            (is_one_of(kLast, args[k + 1]) || is_one_of(kWhole, args[k + 1]) ||
+             args[k + 1] == "-type")) {
+            k += 2; // `-not -path './venv/*'` only takes away: read past, like the other tests
+            continue;
+        }
         turned = turned || is_one_of(kNot, a);
         if (is_one_of(kNext, a)) {
             either = true;

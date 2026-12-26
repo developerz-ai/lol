@@ -53,7 +53,7 @@ export function ticks(top: number): number[] {
   return Array.from({ length: Math.floor(top / step) + 1 }, (_, i) => i * step);
 }
 
-const [WIDTH, HEIGHT, LEFT, RIGHT, TOP, BOTTOM] = [340, 190, 26, 10, 26, 24];
+const [WIDTH, HEIGHT, LEFT, RIGHT, TOP, BOTTOM] = [340, 206, 26, 10, 42, 24];
 const num = (n: number) => String(Number(n.toFixed(1)));
 
 // One metric over the releases, on one scale from 0. Pointing at a release shows its number at the
@@ -69,15 +69,14 @@ export function chart(metric: Metric, runs: Run[], budgets: Budgets): string {
   const y = (v: number) => HEIGHT - BOTTOM - ((HEIGHT - BOTTOM - TOP) * v) / top;
   const joins = (i: number) => i > 0 && (metric.joined === "always" || (metric.joined === "machine" && shown[i]?.machine === shown[i - 1]?.machine));
   const line = shown.map((run, i) => `${joins(i) ? "L" : "M"}${num(x(i))} ${num(y(value(run)))}`).join("");
-  // The budget's number stands on its line: a step that would run through it is left out.
-  const grid = ticks(top).filter((t) => t <= limit || y(limit) - y(t) > 16).map((t) => `<path class="grid" d="M${LEFT} ${num(y(t))}H${WIDTH - RIGHT}"/><text class="tick" x="${LEFT - 6}" y="${num(y(t) + 3.5)}">${t}</text>`);
+  const grid = ticks(top).map((t) => `<path class="grid" d="M${LEFT} ${num(y(t))}H${WIDTH - RIGHT}"/><text class="tick" x="${LEFT - 6}" y="${num(y(t) + 3.5)}">${t}</text>`);
   const read = (run: Run) => `<text class="read" x="${WIDTH - RIGHT}" y="13"><tspan class="dim">${esc(run.release)}, ${run.date} </tspan>${value(run).toFixed(1)} ${metric.unit}</text>`;
   const points = shown.map((run, i) => `<g class="point"><rect x="${num(LEFT + slot * i)}" y="${TOP}" width="${num(slot)}" height="${HEIGHT - TOP}"/><path class="cross" d="M${num(x(i))} ${TOP}V${HEIGHT - BOTTOM}"/><circle cx="${num(x(i))}" cy="${num(y(value(run)))}" r="4.5"/>${read(run)}</g>`);
   const [first, last] = [shown[0] as Run, shown.at(-1) as Run];
   const says = `${metric.short}: ${value(first).toFixed(1)} ${metric.unit} in ${first.release}, ${value(last).toFixed(1)} ${metric.unit} in ${last.release}, budget ${limit} ${metric.unit}. Every number is in the table.`;
   return `<figure><figcaption><strong>${metric.short}</strong> ${metric.what}</figcaption>
 <svg viewBox="0 0 ${WIDTH} ${HEIGHT}" role="img" aria-label="${esc(says)}">${grid.join("")}
-<path class="budget" d="M${LEFT} ${num(y(limit))}H${WIDTH - RIGHT}"/><text class="limit" x="${WIDTH - RIGHT}" y="${num(y(limit) - 5)}">budget ${limit} ${metric.unit}</text>
+<path class="budget" d="M${LEFT} ${num(y(limit))}H${WIDTH - RIGHT}"/><path class="budget" d="M${WIDTH - RIGHT - 22} 26h22"/><text class="limit" x="${WIDTH - RIGHT - 28}" y="30">budget ${limit} ${metric.unit}</text>
 ${metric.joined === "never" ? "" : `<path class="line" d="${line}"/>`}<g class="now">${read(last)}</g>
 ${points.join("\n")}
 <text class="from" x="${LEFT}" y="${HEIGHT - 6}">${esc(first.release)}</text><text class="to" x="${WIDTH - RIGHT}" y="${HEIGHT - 6}">${esc(last.release)}</text></svg></figure>`;
@@ -85,7 +84,7 @@ ${points.join("\n")}
 
 export function measuredPage(runs: Run[], budgets: Budgets): string {
   const charts = METRICS.map((metric) => chart(metric, runs, budgets)).filter(Boolean);
-  const head = METRICS.map(({ short, unit }) => `<th scope="col">${short}, ${unit}</th>`).join("");
+  const head = METRICS.map(({ short, unit }) => `<th scope="col">${short} <small>${unit}</small></th>`).join("");
   const cell = (run: Run, metric: Metric) => {
     const value = run.metrics[metric.key];
     return `<td>${value === undefined ? "not measured" : `${value.toFixed(1)}${value > limitOf(metric, budgets) ? MISSED : ""}`}</td>`;
@@ -93,7 +92,7 @@ export function measuredPage(runs: Run[], budgets: Budgets): string {
   const row = (run: Run) => `<tr><th scope="row"><a href="${esc(run.source)}">${esc(run.release)}</a></th><td><time>${run.date}</time></td>${METRICS.map((m) => cell(run, m)).join("")}<td>${esc(run.machine)}</td></tr>`;
   return `<h1>Measured</h1>
 <p class="lead">What lol takes from your machine, release by release. Each number is from the release's own workflow run, on the binary people installed. A name in the table links to its run.</p>
-${charts.length > 0 ? `<div class="charts">\n${charts.join("\n")}\n</div>\n<p class="muted">Times are points without a line: GitHub gives each run another processor, so read them against the budget, not against each other.</p>` : ""}
+${charts.length > 0 ? `<div class="charts">\n${charts.join("\n")}\n</div>\n<p class="muted">A line joins what can be compared. GitHub gives each run another processor, so read a time against its budget, not against another time, and memory only along its line.</p>` : ""}
 <h2 id="numbers">Every number</h2>
 <div class="wide runs" tabindex="0"><table>
 <thead><tr><th scope="col">Release</th><th scope="col">Date</th>${head}<th scope="col">Machine</th></tr></thead>

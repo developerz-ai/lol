@@ -3,7 +3,7 @@ import type { Problem, Proc, SessionKind, Vitals } from '@web/protocol';
 import { makeBudget } from './bounds';
 import { makeLines } from './lines';
 import type { State } from './read';
-import { type Fields, fields, list, number, parse, readState, short, text } from './read';
+import { type Fields, fields, list, MAX_PATH, number, parse, readState, short, text } from './read';
 import common from './scripts/common.sh' with { type: 'text' };
 import awk from './scripts/probe.awk' with { type: 'text' };
 import script from './scripts/probe.sh' with { type: 'text' };
@@ -39,6 +39,14 @@ export interface SeenSession {
   readonly said: string | null;
 }
 
+/** Of a shell that lives. */
+export interface Front {
+  /** The folder it is in, `null` when it is another user's by now. */
+  readonly dir: string | null;
+  /** The program that has its terminal, `null` at its prompt. */
+  readonly runs: string | null;
+}
+
 export interface Other {
   readonly name: string;
   readonly path: string;
@@ -54,6 +62,7 @@ export type Seen =
   | { readonly t: 'oom'; readonly name: string }
   | { readonly t: 'others'; readonly list: readonly Other[] }
   | { readonly t: 'gone'; readonly id: string }
+  | ({ readonly t: 'front'; readonly id: string } & Front)
   | SeenSession;
 
 /** A session with a long goal and its questions is some ten KB; a line over this is none of ours. */
@@ -62,7 +71,7 @@ const MAX_LINE = 128 * 1024;
 const BYTES = { atOnce: 4 * 1024 * 1024, aSecond: 64 * 1024 };
 const LINES = { atOnce: 2000, aSecond: 50 };
 const MAX_OTHERS = 100;
-const [NAME, WORDS, PATH] = [300, 4000, 4096];
+const [NAME, WORDS] = [300, 4000];
 const MAX_TOP = 5;
 
 /** Why a server is let go that does not stop talking. */
@@ -77,7 +86,7 @@ const ID = /^[a-z0-9]{1,40}$/;
 export const readMeta = (value: unknown): Meta | null => {
   const raw = fields(value);
   const dir = text(raw?.dir);
-  if (raw === null || dir === null || dir.length > PATH) return null;
+  if (raw === null || dir === null || dir.length > MAX_PATH) return null;
   return {
     v: 1,
     kind: raw.kind === 'shell' ? 'shell' : 'lol',
@@ -128,7 +137,7 @@ const readOther = (value: unknown): readonly Other[] => {
     : [
         {
           name,
-          path: short(raw.path, PATH) ?? '',
+          path: short(raw.path, MAX_PATH) ?? '',
           cmd: short(raw.cmd, NAME) ?? '',
           created: number(raw.created),
         },
@@ -141,7 +150,7 @@ export const readSeen = (line: string): Seen | null => {
   const id = text(raw?.id) ?? '';
   switch (raw?.t) {
     case 'home':
-      return { t: 'home', home: short(raw.home, PATH) ?? '/' };
+      return { t: 'home', home: short(raw.home, MAX_PATH) ?? '/' };
     case 'ready':
       return { t: 'ready' };
     case 'vitals':
@@ -152,6 +161,10 @@ export const readSeen = (line: string): Seen | null => {
       return { t: 'others', list: list(raw.list).slice(0, MAX_OTHERS).flatMap(readOther) };
     case 'gone':
       return ID.test(id) ? { t: 'gone', id } : null;
+    case 'front':
+      return ID.test(id)
+        ? { t: 'front', id, dir: short(raw.dir, MAX_PATH) || null, runs: short(raw.runs, NAME) }
+        : null;
     case 'session': {
       const meta = readMeta(raw.meta);
       if (meta === null || !ID.test(id)) return null;

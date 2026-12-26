@@ -257,6 +257,29 @@ describeStage('box', (it) => {
     expect(it.asked('box.remove')).toEqual([{ box: BOX }, { box: BOX }]);
   });
 
+  test('while it is asked for, the question stays: a refusal has somebody to read it', async () => {
+    it.stage().nav.go({ at: 'box', box: BOX });
+    await it.settle();
+    const { promise, resolve } = Promise.withResolvers<void>();
+    it.stage().answer('box.remove', async () => {
+      await promise;
+      throw it.stage().refuse(NO);
+    });
+    const asked = it.asked('box.remove').length;
+    await it.pick('More for this server', 'Remove server');
+    // Enter by mistake keeps it.
+    expect(document.activeElement?.textContent).toBe('Keep it');
+    await it.press('Remove server');
+    await it.press('Remove server');
+    await it.press('Keep it');
+    expect(it.text('dialog')).toContain('Remove box-2?');
+    resolve();
+    await it.until(() => it.text('dialog').includes('It is off. Turn it on.'));
+    expect(it.asked('box.remove')).toHaveLength(asked + 1);
+    await it.press('Keep it');
+    expect(it.page().find('dialog')).toBeNull();
+  });
+
   test('a link to one that is gone says so', async () => {
     it.stage().nav.go({ at: 'box', box: 'home/nothing' });
     await it.settle();
@@ -268,7 +291,8 @@ describeStage('box-offline', (it) => {
   test('says why, shows no buttons that cannot work, and tries again when asked', async () => {
     await it.settle();
     expect(it.text('main')).toContain('box-4 does not answer since 09:12.');
-    expect(it.button('Terminal')).toBeUndefined();
+    const inside = [...it.page().all('main button')].map((each) => each.textContent);
+    expect(inside).not.toContain('Terminal');
     await it.press('Try again');
     expect(it.asked('box.reconnect')).toEqual([{ box: 'home/box-4' }]);
     it.stage().setBox('home/box-4', { why: undefined });

@@ -124,7 +124,10 @@ private:
     [[nodiscard]] std::string entries(std::string_view format, std::string_view of) const {
         const auto since =
             std::chrono::duration_cast<std::chrono::seconds>(start_.at.time_since_epoch());
-        return std::format("git log -g --format='{}' --since=@{} {}", format, since.count(), of);
+        return std::format("git log -g --no-show-signature --format='{}' --since=@{} {}",
+                           format,
+                           since.count(),
+                           of);
     }
 
     asio::awaitable<Answer<void>> read_commits(const Hashes& tips) {
@@ -200,9 +203,9 @@ private:
         if (name == std::string::npos) {
             co_return std::string();
         }
-        const auto all =
-            co_await lines(std::format("git log -g --format='%H %gs' {} -- 2>/dev/null",
-                                       agent::shell_quote(finish.substr(name))));
+        const auto all = co_await lines(
+            std::format("git log -g --no-show-signature --format='%H %gs' {} -- 2>/dev/null",
+                        agent::shell_quote(finish.substr(name))));
         if (!all) {
             co_return std::unexpected(all.error());
         }

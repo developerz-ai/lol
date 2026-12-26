@@ -22,9 +22,8 @@ TEST_CASE("e2e: /feature on a failing test loops until the judge says met", "[e2
             "edit",
             R"j({"path":"calc.sh","edits":[{"old":"echo $(($1 - $2))","new":"echo $(($1 + $2))"}]})j"}},
         {Call{"t3", "bash", R"({"command":"./test.sh"})"}},
-        {Say{"Changed: calc.sh adds.\nVerified: ./test.sh exit 0.\nDeferred: nothing.\nNext: "
-             "nothing."}},
-        // The work changed after the first report: once met, lol asks for one that holds.
+        // The work changed, so this is the whole report again. It is the one that is accepted, and
+        // nobody asks for another.
         {Say{
             "The adder adds.\nChanged: calc.sh.\nVerified: ./test.sh exit 0.\nDeferred: nothing."}},
     });
@@ -45,6 +44,7 @@ TEST_CASE("e2e: /feature on a failing test loops until the judge says met", "[e2
     CHECK(model.judge_calls() == 2);
     CHECK(result->out.starts_with("The adder adds.\nChanged: calc.sh."));
     CHECK_FALSE(result->out.contains("Since then:"));
+    CHECK_FALSE(result->out.contains("Done: the adder works.")); // the claim that was sent back
 
     // The judge's gap came back to the model as the next user turn (contracts § 4).
     bool gap_injected = false;

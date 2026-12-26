@@ -432,6 +432,7 @@ ui::Report RunBoard::report(std::string outcome, const Ledger::Totals& spent) co
     const std::scoped_lock lock(mutex_);
     ui::Report r;
     r.outcome = std::move(outcome);
+    r.plain = run_.plain;
     const auto& earlier = run_.earlier;
     r.elapsed = elapsed_locked() + std::chrono::duration_cast<std::chrono::seconds>(earlier.worked);
     r.tokens = unsigned_of(spent.tokens - run_.before.tokens) + unsigned_of(earlier.tokens);
@@ -832,6 +833,9 @@ ui::Report scrubbed(ui::Report report, const std::function<std::string(std::stri
         for (auto& item : *items) {
             item = scrub(item);
         }
+    }
+    if (report.running) {
+        std::ranges::transform(*report.running, report.running->begin(), scrub);
     }
     return report;
 }

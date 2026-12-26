@@ -129,6 +129,17 @@ write_settings() {
 	[ -z "$kept" ] || say "kept from before:$kept (to clear one: ${kept##* }= in front of sh)"
 }
 
+image_of() { docker_ inspect --format '{{.Image}}' "$name" 2>/dev/null || true; }
+
+# The image that was replaced, when nothing else runs on it: they would pile up with the updates.
+# One that still has a tag is somebody's way back, and `rmi` by the id would take the tag along.
+drop_old() {
+	[ -n "$1" ] && [ "$1" != "$(image_of)" ] || return 0
+	[ "$(docker_ image inspect --format '{{len .RepoTags}}' "$1" 2>/dev/null)" = 0 ] || return 0
+	docker_ rmi "$1" >/dev/null 2>&1 || true
+}
+
+# It needs to write to its data and to /tmp, and to become nobody else.
 # The addresses are written out: Docker can be set to publish on 127.0.0.1 alone when they are not.
 start() {
 	set -- -p 0.0.0.0:80:80 -p 0.0.0.0:443:443 -p 0.0.0.0:443:443/udp
@@ -138,6 +149,7 @@ start() {
 	docker_ rm -f "$name" >/dev/null 2>&1 || true
 	docker_ run -d --name "$name" --restart unless-stopped "$@" \
 		-v "$volume:/data" --env-file "$env_file" \
+		--read-only --tmpfs /tmp --cap-drop ALL --security-opt no-new-privileges \
 		--log-opt max-size=10m --log-opt max-file=3 \
 		"$image" >/dev/null || die 'the container did not start' "docker logs $name"
 }
@@ -205,9 +217,11 @@ main() {
 	docker_ pull -q "$image" >/dev/null || die "$image cannot be downloaded"
 	open_firewall
 	write_settings
+	old_image=$(image_of)
 	start
 	say 'starting, and getting a certificate (up to three minutes) ...'
 	wait_for_link
+	drop_old "$old_image"
 	check_from_outside
 	say ''
 	say "Your relay runs at $origin"

@@ -96,6 +96,57 @@ TEST_CASE("app checks: a red check is no more current than a green one after the
     CHECK(r.facts->checks().front().exit == 2);
 }
 
+TEST_CASE("app checks: a check that was red as the run found it is not the run's to answer for",
+          "[app]") {
+    Rig r;
+    r.trees->put("notes.txt", "the user's, not committed");
+    const auto broken = [&r] {
+        r.facts->look({});
+        return for_judge(r.facts->checks()).at(0).broken == Names{"make test"};
+    };
+    const auto check = [&r](bool green) {
+        r.end(r.start("bash", {{"command", "make test"}}),
+              green ? "exit=0 (3 ms)" : "exit=2 (3 ms)");
+    };
+    const auto begin = [&r](bool known) {
+        r.facts->begin({});
+        guards::UserWork theirs{.root = "/repo", .files = {{.path = "notes.txt"}}};
+        theirs.incomplete = known ? "" : "git was too slow";
+        // The commit the run began on: the files without the user's own change.
+        const auto user_has = std::exchange(r.trees->disk["/repo"], {});
+        const auto commit = r.trees->read("/repo", {}).value_or(TreePrint{}).tree;
+        r.trees->disk["/repo"] = user_has;
+        r.facts->began_on(commit, std::make_shared<const guards::UserWork>(std::move(theirs)));
+    };
+    begin(true);
+    check(false);
+    CHECK_FALSE(broken());
+    r.bash("sed -i s/a/b/ src/a.cpp", {"src/a.cpp"});
+    check(false);
+    CHECK_FALSE(broken()); // still red, as it was
+    check(true);
+    check(false);
+    CHECK(broken()); // the run had it green
+    r.trees->put("src/a.cpp", "");
+
+    begin(true);
+    check(true);
+    r.bash("sed -i s/a/b/ src/a.cpp", {"src/a.cpp"});
+    check(false);
+    CHECK(broken());
+    begin(true); // a file that the run changed: the check never ran before
+    check(false);
+    CHECK(broken());
+    // What nobody can tell is not held against the run.
+    begin(false);
+    check(false);
+    CHECK_FALSE(broken());
+    begin(true);
+    r.trees->fails = "git is not installed";
+    check(false);
+    CHECK_FALSE(broken());
+}
+
 TEST_CASE("app checks: what a check changes itself does not make it old", "[app]") {
     for (const auto* const line : {"make test",             // a snapshot, a formatter
                                    "git pull && make test", // what it brought was checked
@@ -518,6 +569,24 @@ TEST_CASE("app checks: the judge gets each call by its whole line, with the wors
     CHECK(facts[1].detail == "a, b, c and 1 more");
     CHECK(facts[2].tree == Tree::unknown);
     CHECK(facts[2].detail == "a changed meanwhile");
+    // One that the run broke is not forgotten for another of the line, whichever comes first.
+    const auto red = [](std::string command, Still still, bool broken) {
+        return CheckList::Check{
+            .command = command,
+            .whole = command,
+            .line = "make a; make b",
+            .exit = 2,
+            .standing = {.still = still, .files = {"a"}, .broken_here = broken}};
+    };
+    const std::vector<CheckList::Check> broken_first{red("make a", Still::changed, true),
+                                                     red("make b", Still::changed, false)};
+    CHECK(for_judge(broken_first).at(0).broken == Names{"make a"});
+    const std::vector<CheckList::Check> broken_last{red("make a", Still::unknown, false),
+                                                    red("make b", Still::changed, true)};
+    CHECK(for_judge(broken_last).at(0).broken == Names{"make b"});
+    const std::vector<CheckList::Check> neither{red("make a", Still::changed, false),
+                                                red("make b", Still::unknown, false)};
+    CHECK(for_judge(neither).at(0).broken.empty());
 }
 
 namespace {

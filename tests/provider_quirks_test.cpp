@@ -15,7 +15,7 @@ namespace {
 constexpr std::string_view kSentAll =
     R"({"max_tokens":1,"max_completion_tokens":1,"stream_options":{},"role":"developer",)"
     R"("prompt_cache_key":"k","prompt_cache_options":{},"reasoning_effort":"high","reasoning":{},)"
-    R"("reasoning_content":"x",)"
+    R"("reasoning_content":"x","prompt_cache_breakpoint":{},)"
     R"("thinking":{},"enable_thinking":true,"cache_control":{}})";
 
 } // namespace
@@ -84,6 +84,9 @@ TEST_CASE("learn_from_400 flips the flag the body names", "[provider][quirks]") 
              no_developer},
         Case{"Unknown parameter: 'prompt_cache_key'.", openai, no_cache_key},
         Case{"Unknown parameter: 'prompt_cache_options'.", openai, no_cache_options},
+        Case{"Unknown parameter: 'input[0].content[0].prompt_cache_breakpoint'.",
+             openai,
+             no_cache_options},
         Case{"Unrecognized request argument supplied: reasoning_effort", generic, no_effort},
         Case{"reasoning is not supported for this model", openrouter, no_or_reasoning},
         Case{"Invalid request: reasoning_content is not allowed in messages", zai, no_replay},

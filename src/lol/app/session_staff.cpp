@@ -150,9 +150,27 @@ void Session::open_staff() {
             }
             return {};
         });
+    staff_board_->rates_from(
+        [this](std::string_view ref) -> std::optional<agent::StaffBoard::Rate> {
+            const auto split = split_ref(ref);
+            const auto price =
+                split ? catalog_->run_price(split->provider, split->model) : std::nullopt;
+            if (!price) {
+                return std::nullopt;
+            }
+            // The list says how it is billed, or the provider's address does.
+            const auto info = catalog_->find(split->provider, split->model);
+            std::string billing = info ? info->billing : std::string{};
+            if (const auto known = hub_->providers(); billing.empty()) {
+                const auto at = std::ranges::find(*known, split->provider, &config::Provider::name);
+                billing = at != known->end() ? provider::billing_at(at->url) : std::string_view{};
+            }
+            return agent::StaffBoard::Rate{.price = agent::price_at_mix(price->cap),
+                                           .paid_for = billing == "subscription"};
+        });
     for (const auto& message : history_) { // resumed: what the user said before
         if (message.role == provider::Role::user) {
-            staff_board_->heard(provider::text_of(message));
+            staff_board_->heard(agent::typed_in(provider::text_of(message), library_));
         }
     }
     // Picks saved by a run with auto staff on are not taken up while it is off.
@@ -582,6 +600,18 @@ std::expected<void, Error> Session::switch_model(const std::string& ref) {
 
 void Session::refresh_list(const std::string& provider) {
     refresher_->want(provider, [this, provider] { return hub_->refresh(provider); });
+}
+
+void Session::typing() {
+    const auto ref = prewarm_ ? split_ref(model()) : std::nullopt;
+    if (!ref) {
+        return;
+    }
+    const auto providers = hub_->providers(); // not providers_: a run may read the config again
+    const auto it = std::ranges::find(*providers, ref->provider, &config::Provider::name);
+    if (it != providers->end() && !it->url.empty()) {
+        prewarm_->again(it->url);
+    }
 }
 
 std::string Session::model() const {

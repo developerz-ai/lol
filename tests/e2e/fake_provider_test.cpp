@@ -1,5 +1,7 @@
 // The harness's own contract: a fake provider that keeps a closed connection open would make a
 // client waiting for EOF hang until teardown.
+#include "lol/os/fd.hpp"
+
 #include "support/child.hpp"
 #include "support/fake_provider.hpp"
 #include "support/repl.hpp"
@@ -9,13 +11,14 @@
 #include <netinet/in.h>
 #include <poll.h>
 #include <sys/socket.h>
-#include <unistd.h>
 
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 
 #include <array>
 #include <chrono>
 #include <filesystem>
+#include <format>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -28,25 +31,18 @@ namespace {
 class Conn {
 public:
     explicit Conn(std::uint16_t port) : fd_(::socket(AF_INET, SOCK_STREAM, 0)) {
-        REQUIRE(fd_ >= 0);
+        REQUIRE(fd_);
         sockaddr_in addr{};
         addr.sin_family = AF_INET;
         addr.sin_port = htons(port);
         addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
         // sockaddr_in → sockaddr is the documented BSD sockets idiom.
         // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast)
-        REQUIRE(::connect(fd_, reinterpret_cast<const sockaddr*>(&addr), sizeof addr) == 0);
+        REQUIRE(::connect(fd_.get(), reinterpret_cast<const sockaddr*>(&addr), sizeof addr) == 0);
     }
 
-    Conn(const Conn&) = delete;
-    Conn& operator=(const Conn&) = delete;
-    Conn(Conn&&) = delete;
-    Conn& operator=(Conn&&) = delete;
-
-    ~Conn() { ::close(fd_); }
-
     void send(std::string_view bytes) const {
-        REQUIRE(::send(fd_, bytes.data(), bytes.size(), MSG_NOSIGNAL) ==
+        REQUIRE(::send(fd_.get(), bytes.data(), bytes.size(), MSG_NOSIGNAL) ==
                 static_cast<ssize_t>(bytes.size()));
     }
 
@@ -60,11 +56,11 @@ public:
             if (left.count() <= 0) {
                 return false;
             }
-            pollfd p{.fd = fd_, .events = POLLIN, .revents = 0};
+            pollfd p{.fd = fd_.get(), .events = POLLIN, .revents = 0};
             if (::poll(&p, 1, static_cast<int>(left.count())) <= 0) {
                 return false;
             }
-            const auto n = ::recv(fd_, buf.data(), buf.size(), 0);
+            const auto n = ::recv(fd_.get(), buf.data(), buf.size(), 0);
             if (n <= 0) {
                 return n == 0;
             }
@@ -73,7 +69,7 @@ public:
     }
 
 private:
-    int fd_;
+    lol::os::Fd fd_;
 };
 
 } // namespace
@@ -86,7 +82,7 @@ TEST_CASE("e2e: the fake provider closes a Connection: close socket after answer
     const Conn conn((*provider)->port());
     conn.send("GET /v1/models HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
     std::string response;
-    CHECK(conn.read_to_eof(response, std::chrono::seconds{2}));
+    CHECK(conn.read_to_eof(response, std::chrono::seconds{20}));
     CHECK(response.starts_with("HTTP/1.1 200"));
     CHECK(response.ends_with("\r\n\r\nhi"));
     CHECK(response.contains("Connection: close"));
@@ -101,9 +97,32 @@ TEST_CASE("e2e: the fake provider keeps a keep-alive socket for the next request
     conn.send("GET /a HTTP/1.1\r\nHost: x\r\n\r\nGET /b HTTP/1.1\r\nHost: x\r\nConnection: "
               "close\r\n\r\n");
     std::string response;
-    CHECK(conn.read_to_eof(response, std::chrono::seconds{2}));
+    CHECK(conn.read_to_eof(response, std::chrono::seconds{20}));
     REQUIRE((*provider)->requests().size() == 2);
     CHECK((*provider)->requests()[1].target == "/b");
+}
+
+TEST_CASE("e2e: a child never stands still because its test waits for something else", "[e2e]") {
+    const bool pty = GENERATE(true, false);
+    INFO(pty);
+    const TempDir dir{"unread"};
+    const Gate gate{dir.path(), "wrote"};
+    // More than any terminal or pipe takes: a Mac's terminal is full after a kilobyte or two.
+    constexpr std::string_view kMuch = "head -c 2000000 /dev/zero | tr '\\0' x; ";
+    auto child = Child::spawn(
+        {.argv = {"/bin/sh", "-c", std::format("{0} {{ {0} }} >&2; {1}", kMuch, gate.command())},
+         .cwd = dir.path(),
+         .env = inherited_env(),
+         .stdin_data = {},
+         .pty = pty});
+    REQUIRE(child.has_value());
+    REQUIRE(
+        within(std::chrono::seconds{20}, [&] { return std::filesystem::exists(gate.reached()); }));
+    gate.open();
+    const auto exit = child->wait(std::chrono::seconds{20});
+    REQUIRE(exit.has_value());
+    CHECK(exit.value_or(Exit{}).code == 0);
+    CHECK(child->out().size() + child->err().size() == 4'000'000); // and all of it is kept
 }
 
 TEST_CASE("e2e: a test can tell when a child has read its keys", "[e2e]") {

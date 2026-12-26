@@ -9,8 +9,11 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <algorithm>
 #include <array>
 #include <chrono>
+#include <format>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -146,6 +149,65 @@ TEST_CASE("ui terminal: FdSink writes everything to a non-blocking fd whose read
     CHECK(sink.write(frame).has_value());
     reader.join();
     CHECK(got == frame.size());
+}
+
+TEST_CASE("ui terminal: a terminal that nobody reads holds no run up, and gets all of it later",
+          "[ui]") {
+    const Pty pty;
+    const auto flags = ::fcntl(pty.slave, F_GETFL);
+    FdSink sink{pty.slave};
+    std::string sent;
+    const auto t0 = std::chrono::steady_clock::now();
+    for (int i = 0; i < 20'000; ++i) { // far more than any terminal has room for
+        const auto line = std::format("line {} of a run that goes on\n", i);
+        sent += line;
+        REQUIRE(sink.write(line));
+    }
+    CHECK(std::chrono::steady_clock::now() - t0 < 30s); // it used to stand still for good
+    CHECK(sink.caught_up() == false);
+    CHECK(::fcntl(pty.slave, F_GETFL) == flags); // as the program that started lol has it
+
+    std::string got;
+    std::thread reader([&] {
+        std::array<char, 4096> buf{};
+        while (std::ranges::count(got, '\n') < 20'000) {
+            const auto n = ::read(pty.master, buf.data(), buf.size());
+            if (n <= 0) {
+                return;
+            }
+            got.append(buf.data(), static_cast<std::size_t>(n));
+        }
+    });
+    const auto all = sink.catch_up();
+    reader.join();
+    REQUIRE(all);
+    CHECK(sink.caught_up() == true);
+    std::erase(got, '\r'); // the terminal's own
+    CHECK(got == sent);
+}
+
+TEST_CASE("ui terminal: what a slow terminal has not taken yet reaches it when lol leaves",
+          "[ui]") {
+    const Pty pty;
+    std::string got;
+    std::optional<FdSink> sink{std::in_place, pty.slave};
+    while (sink->caught_up() == true) {
+        REQUIRE(sink->write(std::string(1'000, 'x')));
+    }
+    REQUIRE(sink->write("the last words\n"));
+    std::thread reader([&] {
+        std::array<char, 4096> buf{};
+        while (!got.contains("words")) {
+            const auto n = ::read(pty.master, buf.data(), buf.size());
+            if (n <= 0) {
+                return;
+            }
+            got.append(buf.data(), static_cast<std::size_t>(n));
+        }
+    });
+    sink.reset();
+    reader.join();
+    CHECK(got.contains("the last words"));
 }
 
 TEST_CASE("ui terminal: raw mode is undone by its destructor, also after a move", "[ui]") {

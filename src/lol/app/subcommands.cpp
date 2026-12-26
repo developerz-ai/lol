@@ -9,16 +9,22 @@
 #include "lol/app/profiles.hpp"
 #include "lol/app/provider_fix.hpp"
 #include "lol/app/run.hpp"
+#include "lol/app/within.hpp"
 #include "lol/config/env.hpp"
 #include "lol/config/env_profile.hpp"
+#include "lol/config/host_order.hpp"
 #include "lol/config/private_dir.hpp"
 #include "lol/net/https_client.hpp"
 #include "lol/net/proxy.hpp"
+#include "lol/provider/fuel.hpp"
 #include "lol/provider/net_transport.hpp"
 #include "lol/store/kv.hpp"
 #include "lol/store/paths.hpp"
 #include "lol/store/process.hpp"
 #include "lol/ui/format.hpp"
+#include "lol/ui/markdown.hpp"
+#include "lol/ui/style.hpp"
+#include "lol/ui/terminal.hpp"
 #include "lol/update/github_http.hpp"
 #include "lol/update/replace.hpp"
 #include "lol/update/self_update.hpp"
@@ -28,7 +34,6 @@
 #include <unistd.h>
 
 #include <boost/asio/bind_cancellation_slot.hpp>
-#include <boost/asio/cancel_after.hpp>
 #include <boost/asio/cancellation_signal.hpp>
 #include <boost/asio/co_spawn.hpp>
 #include <boost/asio/detached.hpp>
@@ -186,7 +191,15 @@ public:
                 return std::unexpected(std::move(ok.error()));
             }
         }
-        return ids(p);
+        auto listed = ids(p);
+        if (listed && config::at_openrouter(p.url)) { // which lists its models to anybody
+            const auto taken =
+                with_hub(p, [&](ModelHub& hub) { return known_there(transport_, hub, p.name); });
+            if (!taken) {
+                return std::unexpected(taken.error());
+            }
+        }
+        return listed;
     }
 
     // However old the list is: `lol use` works offline.
@@ -233,15 +246,32 @@ public:
 private:
     static asio::awaitable<std::expected<void, provider::Error>> bounded_refresh(ModelHub& hub,
                                                                                  std::string name) {
-        try {
-            co_return co_await asio::co_spawn(
-                co_await asio::this_coro::executor,
-                hub.refresh(name),
-                asio::cancel_after(std::chrono::seconds{5}, asio::use_awaitable));
-        } catch (const std::exception& e) {
-            co_return std::unexpected(
-                provider::Error{.kind = provider::ErrorKind::cancelled, .message = e.what()});
+        constexpr std::chrono::seconds kLimit{5};
+        auto refreshed = co_await within(kLimit, hub.refresh(name));
+        if (refreshed) {
+            co_return std::move(*refreshed);
         }
+        co_return std::unexpected(
+            provider::Error{.kind = provider::ErrorKind::transport,
+                            .message = std::format("no model list within {}", kLimit),
+                            .provider = std::move(name)});
+    }
+
+    // Whether the account behind `name`'s key refuses it. Any other trouble proves nothing.
+    static asio::awaitable<std::expected<void, provider::Error>>
+    known_there(provider::NetTransport& transport, ModelHub& hub, std::string name) {
+        const auto at = co_await hub.endpoint(name, {});
+        if (!at) {
+            co_return std::unexpected(at.error());
+        }
+        const auto account = co_await provider::read_account(transport, *at);
+        if (!account && account.error().status == 401) {
+            co_return std::unexpected(provider::Error{.kind = provider::ErrorKind::http,
+                                                      .status = 401,
+                                                      .message = "the key was refused",
+                                                      .provider = name});
+        }
+        co_return std::expected<void, provider::Error>{};
     }
 
     template <class Ask>
@@ -418,7 +448,7 @@ int run_use(const cli::Use& use) {
     return 0;
 }
 
-int run_init_command(const cli::Init& init) {
+int run_init_command(const cli::Init& init, bool goes_on) {
     close_home();
     auto path = config::default_path(config::process_env());
     if (!path) {
@@ -441,6 +471,9 @@ int run_init_command(const cli::Init& init) {
         k.warm();
     }
     auto io = terminal_io();
+    if (goes_on) {
+        io.next = "starting lol";
+    }
     if (::isatty(STDIN_FILENO) == 0) { // nobody to ask: a second `lol init` would end the same way
         io.unattended =
             init.url.empty()
@@ -487,6 +520,19 @@ int run_init_command(const cli::Init& init) {
     return 0;
 }
 
+std::optional<int> set_up_first() {
+    const auto env = config::process_env();
+    const auto path = config::default_path(env);
+    std::error_code unknown; // then the session says what is wrong with it
+    if (!path || std::filesystem::exists(*path, unknown) || unknown ||
+        !config::all_providers({}, env).empty()) {
+        return std::nullopt;
+    }
+    std::println(stderr, "lol needs a model provider. This is asked once:");
+    const int status = run_init_command({}, true);
+    return status == 0 ? std::nullopt : std::optional{status};
+}
+
 int run_bug(const cli::Bug& bug, const std::filesystem::path& cwd) {
     for (const auto& line : file_bug_report({.text = bug.text, .cwd = cwd})) {
         std::println("{}", line);
@@ -520,13 +566,24 @@ int run_update(const cli::Update& command) {
     options.current_version = kVersion;
     options.exe = *exe;
     options.pre = command.pre;
+    options.say = [](std::string_view line) { std::println(stderr, "{}", line); };
     auto outcome = update::self_update(options, http);
     if (!outcome) {
         print_error(outcome.error().message, outcome.error().fix);
         return code(Exit::stopped);
     }
     const auto told = update::describe(*outcome); // release notes may end without a newline
-    std::print("{}{}", told, told.ends_with('\n') ? "" : "\n");
+    if (::isatty(STDOUT_FILENO) == 0) {
+        std::print("{}{}", told, told.ends_with('\n') ? "" : "\n");
+        return 0;
+    }
+    const auto* const no_color = std::getenv("NO_COLOR"); // NOLINT(concurrency-mt-unsafe)
+    const auto* const term = std::getenv("TERM");         // NOLINT(concurrency-mt-unsafe)
+    const ui::Style style{.color = ui::color_enabled(true, no_color, term)};
+    const auto width = ui::terminal_size(STDOUT_FILENO).value_or(ui::Size{}).cols;
+    for (const auto& line : ui::render_markdown(told, width, style)) {
+        std::println("{}", line);
+    }
     return 0;
 }
 

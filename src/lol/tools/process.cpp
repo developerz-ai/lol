@@ -62,11 +62,13 @@ struct ChildPlan {
     int stderr_fd = -1;
     int cwd_fd = -1;    // becomes fd 3
     int report_fd = -1; // CLOEXEC: the child writes errno here when it fails before exec
+    int go_fd = -1;     // CLOEXEC: a byte here lets the child exec, its end does not; -1: at once
 };
 
 // Child side of fork. Never returns.
 [[noreturn]] void run_child(const ChildPlan& plan) noexcept {
-    // The report pipe moves above the stdio targets first: its number may be one of 0-3.
+    // The report pipe moves above the stdio targets first: its number may be one of 0-3. `go`
+    // above it, so that the closing below goes around both in order.
     const int report = ::fcntl(plan.report_fd, F_DUPFD_CLOEXEC, 10);
     if (report < 0) {
         // No room above 10 (a tiny RLIMIT_NOFILE): say so through the pipe as it is.
@@ -79,6 +81,10 @@ struct ChildPlan {
         (void)!::write(report, &e, sizeof e);
         ::_exit(127);
     };
+    const int go = plan.go_fd < 0 ? -1 : ::fcntl(plan.go_fd, F_DUPFD_CLOEXEC, report + 1);
+    if (plan.go_fd >= 0 && go < 0) {
+        fail();
+    }
     // Own session, so its own process group (a tree kill is kill(-pgid)) and no controlling
     // terminal: a prompt on /dev/tty (sudo, ssh-keygen, pinentry) fails at once instead of painting
     // over lol's screen and taking the line the user types next.
@@ -135,9 +141,12 @@ struct ChildPlan {
     }
     // Nothing else crosses exec: a descriptor some library opened without CLOEXEC included.
     const unsigned first = plan.cwd_fd >= 0 ? 4U : 3U;
-    // The report pipe (CLOEXEC, >= 10 > first) stays open until exec closes it.
+    // The report pipe (CLOEXEC, >= 10 > first) and `go` stay open until exec closes them.
     const auto keep = static_cast<unsigned>(report);
-    if (os::close_range(first, keep - 1U) != 0 || os::close_range(keep + 1U, ~0U) != 0) {
+    const auto last = go < 0 ? keep : static_cast<unsigned>(go);
+    if (os::close_range(first, keep - 1U) != 0 ||
+        (last > keep + 1U && os::close_range(keep + 1U, last - 1U) != 0) ||
+        os::close_range(last + 1U, ~0U) != 0) {
         // A kernel before 5.9 has no close_range: close one by one up to the descriptor limit.
         rlimit lim{};
         if (::getrlimit(RLIMIT_NOFILE, &lim) != 0) {
@@ -145,9 +154,21 @@ struct ChildPlan {
         }
         const auto top = lim.rlim_cur == RLIM_INFINITY ? 1UL << 20U : lim.rlim_cur;
         for (auto fd = static_cast<rlim_t>(first); fd < top; ++fd) {
-            if (fd != keep) {
+            if (fd != keep && fd != last) {
                 (void)::close(static_cast<int>(fd));
             }
+        }
+    }
+    // Only once whoever stops this group should lol die knows of it. Nothing but its own pipes is
+    // open here any more, so no other spawn waits for this one.
+    if (go >= 0) {
+        char byte = 0;
+        ssize_t got = 0;
+        do {
+            got = ::read(go, &byte, 1);
+        } while (got < 0 && errno == EINTR);
+        if (got != 1) {
+            ::_exit(127); // lol is gone
         }
     }
     proc::limit_open_files(); // after the closing above, which goes by lol's own limit
@@ -171,8 +192,7 @@ std::expected<Pipe, std::string> make_pipe() {
 
 // A live (non-zombie) member: a zombie is dead, and in a container whose PID 1 never reaps
 // orphans it stays forever, so it must not read as a survivor. kill(0) answers for nothing left
-// at once; the scan of every process (about 20 ms on a busy box) only when `scan` and something
-// answered.
+// at once; the scan for its members only when `scan` and something answered.
 bool group_alive(pid_t pgid, bool scan = true) noexcept {
     if (::kill(-pgid, 0) != 0 && errno != EPERM) {
         return false;
@@ -281,6 +301,14 @@ Child::spawn(const asio::any_io_executor& executor, const SpawnSpec& spec) {
     if (!report) {
         return std::unexpected(report.error());
     }
+    std::optional<Pipe> go;
+    if (spec.hooks.on_spawn) {
+        auto p = make_pipe();
+        if (!p) {
+            return std::unexpected(p.error());
+        }
+        go = std::move(*p);
+    }
     const ChildPlan plan{
         .exe = exe_path.c_str(),
         .argv = argv.data(),
@@ -293,6 +321,7 @@ Child::spawn(const asio::any_io_executor& executor, const SpawnSpec& spec) {
         .stderr_fd = err ? err->write.get() : out->write.get(),
         .cwd_fd = cwd ? cwd->write.get() : -1,
         .report_fd = report->write.get(),
+        .go_fd = go ? go->read.get() : -1,
     };
     if (!os::prepare_tether()) {
         return std::unexpected(std::format(
@@ -315,6 +344,13 @@ Child::spawn(const asio::any_io_executor& executor, const SpawnSpec& spec) {
         return std::unexpected(std::format(
             "{}: fork: {}", spec.argv.front(), std::generic_category().message(fork_errno)));
     }
+    std::unique_ptr<Child> child(new Child(executor, pid)); // ends it, whatever fails below
+    if (go) {
+        child->token_ = spec.hooks.on_spawn(pid, exe.filename().string());
+        child->on_exit_ = spec.hooks.on_exit;
+        // Fits: the pipe is empty, and its read end open here.
+        (void)!::write(go->write.get(), "", 1);
+    }
     // The report pipe closes on exec (CLOEXEC); an errno arrives only when the child failed first.
     report->write = UniqueFd();
     int child_errno = 0;
@@ -323,13 +359,13 @@ Child::spawn(const asio::any_io_executor& executor, const SpawnSpec& spec) {
         got = ::read(report->read.get(), &child_errno, sizeof child_errno);
     } while (got < 0 && errno == EINTR);
     if (got == static_cast<ssize_t>(sizeof child_errno)) {
-        int status = 0;
+        int status = 0; // it ends by itself
         while (::waitpid(pid, &status, 0) < 0 && errno == EINTR) {
         }
+        child->record_status(status);
         return std::unexpected(
             std::format("{}: {}", spec.argv.front(), std::generic_category().message(child_errno)));
     }
-    std::unique_ptr<Child> child(new Child(executor, pid));
     child->out_.assign(out->read.release());
     if (err) {
         child->err_.emplace(executor).assign(err->read.release());
@@ -338,11 +374,7 @@ Child::spawn(const asio::any_io_executor& executor, const SpawnSpec& spec) {
         child->in_.emplace(executor).assign(in->write.release());
     }
     if (cwd) {
-        child->cwd_fd_ = cwd->read.release();
-    }
-    if (spec.hooks.on_spawn) {
-        child->token_ = spec.hooks.on_spawn(pid, exe.filename().string());
-        child->on_exit_ = spec.hooks.on_exit;
+        child->cwd_ = os::Fd(cwd->read.release());
     }
     return child;
 }
@@ -352,9 +384,6 @@ Child::~Child() {
     (void)try_reap();
     if (!exit_code_ || !group_gone()) {
         (void)kill_tree_sync(grace_); // a group that survives SIGKILL stays reported as alive
-    }
-    if (cwd_fd_ >= 0) {
-        (void)::close(cwd_fd_);
     }
 }
 
@@ -447,23 +476,21 @@ asio::awaitable<int> Child::wait() {
 }
 
 std::optional<std::filesystem::path> Child::reported_cwd() {
-    if (cwd_fd_ < 0) {
+    const auto fd = std::move(cwd_);
+    if (!fd) {
         return std::nullopt;
     }
     std::string text;
     std::array<char, 4096> buf{};
-    const int flags = ::fcntl(cwd_fd_, F_GETFL);
-    (void)::fcntl(
-        cwd_fd_, F_SETFL, flags | O_NONBLOCK); // a holder that never closes cannot hang us
+    // A holder that never closes cannot hang us.
+    (void)::fcntl(fd.get(), F_SETFL, ::fcntl(fd.get(), F_GETFL) | O_NONBLOCK);
     for (;;) {
-        const auto n = ::read(cwd_fd_, buf.data(), buf.size());
+        const auto n = ::read(fd.get(), buf.data(), buf.size());
         if (n <= 0) {
             break;
         }
         text.append(buf.data(), static_cast<std::size_t>(n));
     }
-    (void)::close(cwd_fd_);
-    cwd_fd_ = -1;
     while (!text.empty() && (text.back() == '\n' || text.back() == '\r')) {
         text.pop_back();
     }
@@ -672,7 +699,7 @@ asio::awaitable<void> deadline_kill(std::weak_ptr<Child> weak,
             break;
         }
         const auto now = used_by(live->pid());
-        if (!worked(before, now, silence)) {
+        if (!worked(before, now, silence) && now.client.empty()) {
             break;
         }
         before = now;
@@ -821,25 +848,37 @@ stream_command(SpawnSpec spec,
 
 namespace {
 
-template <typename Pred>
-std::vector<pid_t> pids_where(Pred pred) {
-    std::vector<pid_t> out;
-    for (const auto& [pid, process] : os::processes()) {
-        if (pred(process)) {
-            out.push_back(pid);
-        }
-    }
-    return out;
-}
-
 std::vector<pid_t> other_groups(pid_t leader) {
     std::set<pid_t> out;
-    for (const auto& [pid, process] : os::processes()) {
-        if (process.session == leader && process.pgrp != leader && !process.zombie) {
+    for (const auto& [pid, process] : os::session_of(leader)) {
+        if (process.pgrp != leader) {
             out.insert(process.pgrp);
         }
     }
     return {out.begin(), out.end()};
+}
+
+// Programs that wait while a server or another machine does their work: a container's build, a
+// migration, a command over ssh. Not the ssh of git, which moves data or is stuck.
+constexpr std::array<std::string_view, 12> kClients{"docker",
+                                                    "docker-buildx",
+                                                    "docker-compose",
+                                                    "kubectl",
+                                                    "mariadb",
+                                                    "mongosh",
+                                                    "mysql",
+                                                    "nerdctl",
+                                                    "podman",
+                                                    "psql",
+                                                    "sqlcmd",
+                                                    "ssh"};
+
+bool is_client(const os::Process& process, const std::map<pid_t, os::Process>& all) {
+    if (process.zombie || !std::ranges::contains(kClients, process.name)) {
+        return false;
+    }
+    const auto parent = all.find(process.ppid);
+    return process.name != "ssh" || parent == all.end() || parent->second.name != "git";
 }
 
 } // namespace
@@ -859,6 +898,9 @@ Used used_by(pid_t leader) {
     std::chrono::nanoseconds cpu{};
     Used out;
     for (const auto pid : ours) {
+        if (out.client.empty() && is_client(all.at(pid), all)) {
+            out.client = all.at(pid).name;
+        }
         if (const auto used = os::usage_of(pid, all.at(pid).started)) {
             cpu += used->cpu;
             out.written += used->written;
@@ -881,12 +923,24 @@ bool worked(const Used& before, const Used& now, std::chrono::milliseconds apart
 
 std::vector<pid_t> group_members(pid_t pgid) {
     // zombies are dead: whoever parents them reaps them (zombie_children() checks ours)
-    return pids_where([pgid](const os::Process& p) { return p.pgrp == pgid && !p.zombie; });
+    std::vector<pid_t> out;
+    for (const auto& [pid, process] : os::group_of(pgid)) {
+        if (!process.zombie) {
+            out.push_back(pid);
+        }
+    }
+    return out;
 }
 
 std::vector<pid_t> zombie_children() {
     const pid_t self = ::getpid();
-    return pids_where([self](const os::Process& p) { return p.ppid == self && p.zombie; });
+    std::vector<pid_t> out;
+    for (const auto& [pid, process] : os::processes()) {
+        if (process.ppid == self && process.zombie) {
+            out.push_back(pid);
+        }
+    }
+    return out;
 }
 
 namespace {

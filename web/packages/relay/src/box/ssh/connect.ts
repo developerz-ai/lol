@@ -1,4 +1,5 @@
 // One attempt to sign in at a server: a ready client, or a `Problem` that says what to do.
+import { connect as connectTcp } from 'node:net';
 import type { Problem } from '@web/protocol';
 import type { AuthHandlerMiddleware, Client as ClientType, ConnectConfig } from 'ssh2';
 import { Client } from 'ssh2';
@@ -21,6 +22,8 @@ export interface Attempt {
 
 export interface Opened {
   readonly client: ClientType;
+  /** Says goodbye, and lets go of the socket a moment later whatever the server does. */
+  hangUp(): void;
   readonly hostKey: string;
   readonly by: 'key' | 'password';
 }
@@ -34,6 +37,12 @@ export interface Failure {
   /** The host key that was accepted, also when the sign-in after it failed. */
   readonly accepted?: string;
 }
+
+/**
+ * For the goodbye to get out. ssh2 itself waits after it until the server hangs up too, and one
+ * that stands still, or means harm, never does.
+ */
+const GOODBYE_MS = 1000;
 
 const HOST_KEY_ALGORITHMS = [
   'ssh-ed25519',
@@ -161,6 +170,7 @@ export const connect = (
 ): Promise<Opened> =>
   new Promise((resolve, reject) => {
     const client = new Client();
+    const socket = connectTcp({ host: attempt.address, port: attempt.port });
     const tried: string[] = [];
     let hostKey = '';
     /** From here on a connection that ends without a sign-in is one a server may count. */
@@ -173,7 +183,7 @@ export const connect = (
     const fail = (error: Refusal, refused: boolean, failures: number): void => {
       if (settled) return;
       settled = true;
-      client.destroy();
+      socket.destroy();
       const why = { ...(problemIn(error) as Problem), ...(changed ? { seen } : {}) };
       onFailure({ why, refused, failures, ...(accepted ? { accepted: hostKey } : {}) });
       reject(error);
@@ -206,12 +216,16 @@ export const connect = (
       if (settled) return;
       settled = true;
       client.setNoDelay(true);
-      resolve({ client, hostKey, by: tried.at(-1) === 'publickey' ? 'key' : 'password' });
+      const hangUp = (): void => {
+        client.end();
+        const timer = setTimeout(() => socket.destroy(), GOODBYE_MS);
+        socket.once('close', () => clearTimeout(timer));
+      };
+      resolve({ client, hangUp, hostKey, by: tried.at(-1) === 'publickey' ? 'key' : 'password' });
     });
 
     const config: ConnectConfig = {
-      host: attempt.address,
-      port: attempt.port,
+      sock: socket,
       username: attempt.user,
       privateKey: attempt.privateKey,
       readyTimeout: attempt.timeoutMs ?? 20_000,

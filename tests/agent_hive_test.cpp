@@ -55,6 +55,9 @@ public:
             asio::steady_timer timer(co_await asio::this_coro::executor, open_delay);
             co_await timer.async_wait(asio::use_awaitable);
         }
+        if (on_open) {
+            on_open();
+        }
         std::scoped_lock lock(mu_);
         opened.push_back(name);
         auto path = root_ / ".claude/worktrees" / name;
@@ -92,6 +95,7 @@ public:
     std::vector<std::string> restacked;
     std::map<std::string, std::weak_ptr<void>> holds;
     std::chrono::milliseconds open_delay{0};
+    std::function<void()> on_open; // what comes while git makes the worktree
     bool restack_throws = false;
     std::shared_ptr<std::promise<void>> restack_gate;
     std::atomic<int> restacking{0};
@@ -198,7 +202,10 @@ struct Rig {
             PrEntry pr;
             pr.number = number;
             pr.base = "main";
-            pr.head_sha = shell.heads.at(ctx.cwd).substr(0, 12);
+            // `moved`: the forge updated the branch before the merge, and no worktree has that.
+            const bool moved = c.args.contains("moved");
+            pr.head_sha = moved ? "ffffffffffff" : shell.heads.at(ctx.cwd).substr(0, 12);
+            pr.by = ctx.agent;
             pr.state = "merged";
             pr.gate_cmd = "bin/check";
             pr.gate_exit = 0;
@@ -1500,6 +1507,203 @@ TEST_CASE("hive: a word to one whose follow-up waits for a slot is read when it 
     CHECK((read || said.at(1).contains("use b")));
 }
 
+namespace {
+
+// One slot, held by one; four more wait for it: two workers, a reader, and a follow-up.
+asio::awaitable<void> fill_the_line(std::shared_ptr<Hive> hive, Rig& rig) {
+    const auto box = rig.post.join("main");
+    (void)co_await task(hive, {{"prompt", "began"}, {"files_owned", {"o/**"}}});
+    (void)co_await task(hive,
+                        {{"prompt", "hold"}, {"files_owned", {"h/**"}}, {"background", true}});
+    (void)co_await wait_until([&] { return rig.arrived.load() == 1; });
+    const auto order = [](std::shared_ptr<Hive> to,
+                          boost::json::object args) -> asio::awaitable<void> {
+        args["background"] = true;
+        (void)co_await task(to, std::move(args));
+    };
+    co_await order(hive, {{"prompt", "first"}, {"files_owned", {"a/**"}}});
+    co_await order(hive, {{"prompt", "second"}, {"files_owned", {"b/**"}}});
+    co_await order(hive, {{"prompt", "stopped"}, {"files_owned", {"c/**"}}});
+    co_await order(hive, {{"prompt", "reader"}, {"role", "explore"}});
+    co_await order(hive, {{"id", "worker:o"}, {"prompt", "follow-up"}});
+    co_await order(hive, {{"prompt", "third"}, {"files_owned", {"d/**"}}});
+    (void)co_await task(hive, {{"id", "worker:c"}, {"stop", true}});
+    rig.release = true;
+    for (int reports = 0; reports < 7; ++reports) {
+        (void)co_await next_mail(box);
+    }
+}
+
+} // namespace
+
+TEST_CASE("hive: of those that wait, a slice under way goes first, then readers, then main's order",
+          "[agent][hive][concurrency]") {
+    Rig rig;
+    rig.width = 1;
+    std::vector<std::string> ran; // one at a time
+    rig.provider.respond([&ran](const auto& req) -> FakeProvider::Reply {
+        ran.push_back(last_text(req));
+        return ran.back() == "hold" ? calls({call("h", "hold", {})}) : say("Status: done");
+    });
+    (void)with_hive(rig, [&rig](std::shared_ptr<Hive> hive) {
+        return [](std::shared_ptr<Hive> h, Rig& r) -> asio::awaitable<int> {
+            co_await fill_the_line(std::move(h), r);
+            co_return 0;
+        }(std::move(hive), rig);
+    });
+    // Failure first: as they came, so the follow-up and the reader waited for every worker.
+    CHECK(ran == std::vector<std::string>{
+                     "began", "hold", "held\n", "follow-up", "reader", "first", "second", "third"});
+}
+
+TEST_CASE("hive: new work for a cheap worker is no failed check, and brings no dearer model",
+          "[agent][hive][staff]") {
+    Rig rig;
+    rig.staff.main_is("main-m");
+    rig.staff.offer({.main = Pick{.ref = "main-m", .family = "main", .score = {}, .price = 1},
+                     .plan = "smart-m",
+                     .worker = "cheap-m",
+                     .explore = "cheap-m",
+                     .compact = "cheap-m",
+                     .judges = {},
+                     .choices = {}});
+    rig.staff.run_on(rig.staff.base());
+    std::string status = "Status: done";
+    rig.provider.respond([&](const auto& req) -> FakeProvider::Reply {
+        if (first_text(req).starts_with("review")) {
+            return say("Status: done\nFindings:   src/a.cpp:3: it leaks");
+        }
+        if (last_text(req) == "dies") {
+            return std::unexpected(fake_error(400, "no"));
+        }
+        return say(last_text(req) == "no key" ? "Status:     blocked (needs one)" : status);
+    });
+    const auto main_ran = [&rig] {
+        rig.commands.record(CommandRecord{.agent = "main", .command = "make test", .exit_code = 0});
+        // No check: it found nothing.
+        rig.commands.record(
+            CommandRecord{.agent = "main", .command = "grep -rn old src", .exit_code = 1});
+    };
+    const auto models = with_hive(rig, [&](std::shared_ptr<Hive> hive) {
+        return [](std::shared_ptr<Hive> h,
+                  Rig& r,
+                  const auto& ran,
+                  std::string& says) -> asio::awaitable<std::vector<std::string>> {
+            const auto next = [](std::shared_ptr<Hive> to,
+                                 std::string prompt) -> asio::awaitable<void> {
+                (void)co_await task(to, {{"id", "worker:src"}, {"prompt", std::move(prompt)}});
+            };
+            (void)co_await task(h, {{"prompt", "slice 1"}, {"files_owned", {"src/**"}}});
+            // Failure first: the third of these ran on the planner's model, 40 times as dear, and
+            // the user was told of two failed checks.
+            for (const auto* prompt :
+                 {"slice 2", "slice 3", "dies", "slice 4", "no key", "slice 5"}) {
+                ran();
+                co_await next(h, prompt);
+            }
+            says = "Status:     partial (half done)";
+            co_await next(h, "slice 6");
+            says = "Status: done";
+            co_await next(h, "the red one"); // a first failure: it said so itself
+            (void)co_await task(h, {{"role", "review"}, {"prompt", "review src"}});
+            co_await next(h, "it leaks"); // the second: a reviewer did
+            std::vector<std::string> out;
+            for (const auto& asked : r.provider.requests()) {
+                out.push_back(asked.model);
+            }
+            co_return out;
+        }(std::move(hive), rig, main_ran, status);
+    });
+    REQUIRE(models.size() >= 11);
+    CHECK(std::ranges::count(models, "smart-m") == 1);
+    CHECK(models.back() == "smart-m");
+    REQUIRE(rig.observer.notices.size() >= 1);
+    CHECK(rig.observer.notices.back() ==
+          "worker:src failed its check 2 times on cheap-m: smart-m takes over");
+}
+
+TEST_CASE(
+    "hive: a worker whose slice turned main's own check red twice goes to the planner's model",
+    "[agent][hive][staff]") {
+    Rig rig;
+    rig.staff.main_is("main-m");
+    rig.staff.offer({.main = Pick{.ref = "main-m", .family = "main", .score = {}, .price = 1},
+                     .plan = "smart-m",
+                     .worker = "cheap-m",
+                     .explore = "cheap-m",
+                     .compact = "cheap-m",
+                     .judges = {},
+                     .choices = {}});
+    rig.staff.run_on(rig.staff.base());
+    rig.provider.respond([](const auto&) { return FakeProvider::Reply(say("Status: done")); });
+    (void)with_hive(rig, [&rig](std::shared_ptr<Hive> hive) {
+        return [](std::shared_ptr<Hive> h, Rig& r) -> asio::awaitable<int> {
+            (void)co_await task(h, {{"prompt", "x"}, {"files_owned", {"src/**"}}});
+            for (int i = 0; i < 2; ++i) {
+                r.commands.record(CommandRecord{.agent = "main",
+                                                .command = "make test",
+                                                .exit_code = 1,
+                                                .output = "src/a.cpp:3: error: no"});
+                (void)co_await task(h, {{"id", "worker:src"}, {"prompt", "still red"}});
+            }
+            co_return 0;
+        }(std::move(hive), rig);
+    });
+    const auto asked = rig.provider.requests();
+    REQUIRE(asked.size() == 3);
+    CHECK(asked[1].model == "cheap-m");
+    CHECK(asked[2].model == "smart-m");
+}
+
+TEST_CASE("hive: a worker answers for its own files, not for what another broke",
+          "[agent][hive][staff]") {
+    Rig rig;
+    rig.staff.main_is("main-m");
+    rig.staff.offer({.main = Pick{.ref = "main-m", .family = "main", .score = {}, .price = 1},
+                     .plan = "smart-m",
+                     .worker = "cheap-m",
+                     .explore = "cheap-m",
+                     .compact = "cheap-m",
+                     .judges = {},
+                     .choices = {}});
+    rig.staff.run_on(rig.staff.base());
+    std::string found;
+    std::vector<std::string> ran; // worker:a's model, slice by slice
+    rig.provider.respond([&](const auto& req) -> FakeProvider::Reply {
+        if (first_text(req).starts_with("review")) {
+            return say("Status:     done\nFindings:   " + found + "\nNot done:   none");
+        }
+        ran.push_back(req.model);
+        return say("Status:     done");
+    });
+    (void)with_hive(rig, [&](std::shared_ptr<Hive> hive) {
+        return [](std::shared_ptr<Hive> h, Rig& r, std::string& finding) -> asio::awaitable<int> {
+            (void)co_await task(h, {{"prompt", "slice 1"}, {"files_owned", {"a/**"}}});
+            const auto red = [](Rig& on, std::string output) {
+                on.commands.record(CommandRecord{.agent = "main",
+                                                 .command = "make test",
+                                                 .exit_code = 2,
+                                                 .output = std::move(output)});
+            };
+            // Failure first: two of these, and the best cheap worker went to the dearest model.
+            for (const auto* other : {"b/x.py:3: it leaks", "None", "none", "None of note"}) {
+                finding = other;
+                (void)co_await task(h, {{"role", "review"}, {"prompt", "review b"}});
+                red(r, "b/x.py:3: error: no");
+                (void)co_await task(h, {{"id", "worker:a"}, {"prompt", "new work"}});
+            }
+            finding = "a/x.py:7: it leaks";
+            (void)co_await task(h, {{"role", "review"}, {"prompt", "review a"}});
+            (void)co_await task(h, {{"id", "worker:a"}, {"prompt", "it leaks"}});
+            red(r, "FAILED (" + (r.dir.path() / "a/x.py").string() + ":7): no");
+            (void)co_await task(h, {{"id", "worker:a"}, {"prompt", "still red"}});
+            co_return 0;
+        }(std::move(hive), rig, found);
+    });
+    CHECK(ran == std::vector<std::string>{
+                     "cheap-m", "cheap-m", "cheap-m", "cheap-m", "cheap-m", "cheap-m", "smart-m"});
+}
+
 // ---- one big ask -------------------------------------------------------------------------------
 
 namespace {
@@ -1861,6 +2065,56 @@ TEST_CASE("hive: an agent stopped while it waits for a slot ends at once, with i
 
 namespace {
 
+// One slot: `worker:one` stands in line for it once. Then main calls it again, and an Esc comes
+// before that run begins.
+asio::awaitable<std::vector<std::string>> esc_on_the_second_call(std::shared_ptr<Hive> hive,
+                                                                 Rig& rig) {
+    const auto box = rig.post.join("main");
+    (void)co_await task(hive, {{"prompt", "hang"}, {"background", true}}, "h");
+    (void)co_await wait_until([&rig] { return rig.provider.requests().size() == 1; });
+    (void)co_await task(hive, {{"prompt", "land"}, {"worktree", "one"}, {"background", true}}, "l");
+    (void)co_await task(hive, {{"id", "worker:1"}, {"stop", true}}, "s");
+    std::vector<std::string> said;
+    said.push_back(co_await next_mail(box, "agent worker:one"));
+    rig.worktrees.on_open = [hive = hive.get()] { hive->cancel_all(); };
+    for (const auto* prompt : {"again", "and again"}) {
+        auto got = co_await task(hive, {{"id", "worker:one"}, {"prompt", prompt}}, prompt);
+        said.push_back(std::move(got.result.content));
+    }
+    co_return said;
+}
+
+} // namespace
+
+TEST_CASE("hive: an Esc on a worker that once stood in line reaches nothing of that wait",
+          "[agent][hive][concurrency]") {
+    Rig rig;
+    rig.width = 1;
+    rig.shell.heads[rig.dir.path() / ".claude/worktrees/one"] = std::string(40, 'c');
+    rig.provider.push_hang();
+    rig.provider.respond([](const auto& req) -> FakeProvider::Reply {
+        // Landed, its worktree is let go: the next call opens it anew, a moment for the Esc.
+        return last_text(req) == "land"
+                   ? FakeProvider::Reply(calls({call("p", "pr_write", {{"number", 7}})}))
+                   : FakeProvider::Reply(say("Status: done"));
+    });
+    // Failure first, for a sanitizer or valgrind: the slot kept the handler of the wait that was
+    // over, and the Esc called it on a channel that was gone. One thread: no race is needed.
+    const auto said = with_hive(
+        rig,
+        [&rig](std::shared_ptr<Hive> hive) { return esc_on_the_second_call(std::move(hive), rig); },
+        1);
+    REQUIRE(said.size() == 3);
+    INFO(said[0]);
+    CHECK(said[0].contains("PR #7 merged")); // it did stand in line, and got its turn
+    INFO(said[1]);
+    CHECK(said[1].contains("cancelled before it started"));
+    INFO(said[2]);
+    CHECK(said[2].contains("Status: done"));
+}
+
+namespace {
+
 // A background worker has ended, but its report waits for the history of another to be saved: what
 // `task` answers main meanwhile.
 asio::awaitable<std::string> task_before_the_report(std::shared_ptr<Hive> hive,
@@ -2004,6 +2258,109 @@ TEST_CASE("hive: a worktree is let go once its PR landed, and opened again for a
     CHECK(all_text(rig.provider.requests().back().messages)
               .contains("lol: your PR landed, so your worktree was let go; it is open again on "
                         "lol/one, maybe a fresh branch: look at it first.\n\none more thing"));
+}
+
+TEST_CASE("hive: a PR whose head the forge moved is still the one of the worker that opened it",
+          "[agent][hive]") {
+    Rig rig;
+    rig.shell.heads[rig.dir.path() / ".claude/worktrees/one"] = std::string(40, 'c');
+    rig.provider.respond([](const auto& req) -> FakeProvider::Reply {
+        return req.messages.size() == 1
+                   ? FakeProvider::Reply(
+                         calls({call("p", "pr_write", {{"number", 12}, {"moved", true}})}))
+                   : FakeProvider::Reply(say("Status: done\nChanged: auth"));
+    });
+
+    struct Said {
+        std::string first;
+        std::string second;
+        bool let_go = false;
+    };
+
+    const auto said = with_hive(rig, [&rig](std::shared_ptr<Hive> hive) {
+        return [](std::shared_ptr<Hive> h, Rig& r) -> asio::awaitable<Said> {
+            Said out;
+            auto got = co_await task(h, {{"prompt", "land"}, {"worktree", "one"}});
+            out.first = got.result.content;
+            out.let_go = r.worktrees.holds.at("one").expired();
+            got = co_await task(h, {{"id", "worker:one"}, {"prompt", "and more"}}, "t2");
+            out.second = got.result.content;
+            co_return out;
+        }(std::move(hive), rig);
+    });
+    // Failure first: main read of no PR, and the worktree was held to the end of the run.
+    INFO(said.first);
+    CHECK(said.first.contains("PR #12 merged base=main head=ffffffffffff"));
+    CHECK(said.first.contains("Changed: auth")); // whole: work may be in no PR yet
+    CHECK(said.let_go);
+    INFO(said.second);
+    CHECK_FALSE(said.second.contains("PR #12")); // told once: what came after is not in it
+}
+
+TEST_CASE("hive: a worker has no part in what a namesake landed before it", "[agent][hive]") {
+    // As after a resume: the ledger is the run's, the workers are new.
+    Rig rig;
+    rig.shell.heads[rig.dir.path() / ".claude/worktrees/one"] = std::string(40, 'c');
+    const auto of_the_old_one = [&rig](int number, std::string state) {
+        rig.ledger.upsert(PrEntry{.number = number,
+                                  .base = "main",
+                                  .head_sha = "ffffffffffff",
+                                  .state = std::move(state),
+                                  .by = "worker:one"});
+    };
+    of_the_old_one(12, "merged");
+    of_the_old_one(9, "open");
+    rig.provider.respond([](const auto& req) -> FakeProvider::Reply {
+        return last_text(req) == "land 9"
+                   ? FakeProvider::Reply(
+                         calls({call("p", "pr_write", {{"number", 9}, {"moved", true}})}))
+                   : FakeProvider::Reply(say("Status: done\nChanged: auth"));
+    });
+
+    struct Said {
+        std::string first;
+        std::string second;
+        bool let_go = false;
+    };
+
+    const auto said = with_hive(rig, [&rig](std::shared_ptr<Hive> hive) {
+        return [](std::shared_ptr<Hive> h, Rig& r) -> asio::awaitable<Said> {
+            Said out;
+            auto got = co_await task(h, {{"prompt", "look"}, {"worktree", "one"}});
+            out.first = got.result.content;
+            out.let_go = r.worktrees.holds.at("one").expired();
+            got = co_await task(h, {{"id", "worker:one"}, {"prompt", "land 9"}}, "t2");
+            out.second = got.result.content;
+            co_return out;
+        }(std::move(hive), rig);
+    });
+    // Failure first: its first report was "PR #12 merged", and its worktree was let go at work.
+    INFO(said.first);
+    CHECK_FALSE(said.first.contains("PR #12"));
+    CHECK(said.first.contains("PR #9 open")); // its branch's, for main to know
+    CHECK_FALSE(said.let_go);
+    INFO(said.second);
+    CHECK(said.second.contains("PR #9 merged")); // whatever landed before it has a higher number
+    CHECK_FALSE(said.second.contains("PR #12"));
+}
+
+TEST_CASE("hive: a report in the shape workers are shown is one line per PR, too",
+          "[agent][hive]") {
+    Rig rig;
+    rig.shell.heads[rig.dir.path() / ".claude/worktrees/one"] = std::string(40, 'c');
+    rig.provider.respond([](const auto& req) -> FakeProvider::Reply {
+        return req.messages.size() == 1
+                   ? FakeProvider::Reply(calls({call("p", "pr_write", {{"number", 12}})}))
+                   : FakeProvider::Reply(say("Status:     done\nChanged:    a long story"));
+    });
+    const auto out = with_hive(rig, [](std::shared_ptr<Hive> hive) -> asio::awaitable<std::string> {
+        co_return (co_await task(hive, {{"prompt", "land"}, {"worktree", "one"}})).result.content;
+    });
+    // Failure first: only `Status: done` with one space was known, and main paid for the story.
+    INFO(out);
+    CHECK(out.contains("PR #12 merged base=main head=cccccccccccc"));
+    CHECK(out.contains("Status:     done"));
+    CHECK_FALSE(out.contains("a long story"));
 }
 
 TEST_CASE("hive: a key in a worktree's name is refused before the branch exists", "[agent][hive]") {

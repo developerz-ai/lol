@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test';
-import { type Problem, type Push, readTermFrame, type Snapshot } from '@web/protocol';
+import { type Problem, type Push, readTermFrame, type Snapshot, termFrame } from '@web/protocol';
 import { aSnapshot, FakeHost, settle } from '../../../test/relay';
 import { type Access, Connection } from './connection';
 import { problemOf } from './error';
@@ -266,6 +266,71 @@ describe('a lost connection', () => {
     await host.pass(6000);
     expect(host.socket.last('renew')).toMatchObject({ token: 't1' });
     expect(states.at(-1)).toBe('online');
+    await host.pass(5000);
+    expect(states.at(-1)).toBe('lost');
+  });
+
+  test('that slept with the laptop is made anew at once, and nobody is told it is lost', async () => {
+    const { host, connection, states, signIn } = setup();
+    connection.start();
+    await signIn();
+    // Timers stood still, or the silence would have been looked into long ago.
+    host.time += 3_600_000;
+    connection.wake();
+    expect(host.sockets).toHaveLength(2);
+    expect(states.at(-1)).toBe('connecting');
+    await signIn();
+    expect(states).toEqual(['online', 'connecting', 'online']);
+  });
+
+  test('that began before the sleep and got nowhere is begun again', async () => {
+    const { host, connection } = setup();
+    connection.start();
+    connection.wake();
+    // Only just begun: let it.
+    expect(host.sockets).toHaveLength(1);
+    host.time += 600_000;
+    connection.wake();
+    expect(host.sockets).toHaveLength(2);
+  });
+
+  test('that misses once more after waking is tried again soon, not after the old pause', async () => {
+    const { host, connection } = setup();
+    connection.start();
+    for (let round = 0; round < 8; round += 1) {
+      host.socket.drop();
+      await host.pass(30_000);
+    }
+    host.socket.drop();
+    connection.wake();
+    // The network is not there yet.
+    host.socket.drop();
+    const sockets = host.sockets.length;
+    await host.pass(500);
+    expect(host.sockets).toHaveLength(sockets + 1);
+  });
+
+  test('that changed networks is found out within seconds of waking', async () => {
+    const { host, connection, states, signIn } = setup();
+    connection.start();
+    await signIn();
+    connection.wake();
+    await host.pass(2500);
+    expect(states.at(-1)).toBe('lost');
+  });
+
+  test('that is slow and speaks is not cut when somebody comes back to the tab', async () => {
+    const { host, connection, states, signIn } = setup();
+    connection.start();
+    await signIn();
+    connection.wake();
+    // A build that writes a lot over a phone's network: the answer waits behind it.
+    for (let round = 0; round < 12; round += 1) {
+      await host.pass(250);
+      host.socket.onmessage?.({ data: termFrame(1, new Uint8Array(64)).buffer });
+    }
+    expect(states).toEqual(['online']);
+    // Then it falls silent.
     await host.pass(5000);
     expect(states.at(-1)).toBe('lost');
   });

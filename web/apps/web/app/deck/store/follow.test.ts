@@ -79,8 +79,8 @@ describe('following', () => {
     followers.add('r/s', sink('a'));
     await settle();
     followers.hear('r/s', batch(100, 150));
-    followers.reopen(() => true);
-    followers.reopen(() => false);
+    followers.reopen();
+    followers.reopen('r/other');
     await settle();
     followers.hear('r/s', batch(150, 160));
     followers.hear('r/s', batch(140, 160));
@@ -122,7 +122,7 @@ describe('following', () => {
     followers.add('r/t', sink('b'))();
     expect(left).toEqual(['r/s']);
     go(true);
-    followers.reopen(() => true);
+    followers.reopen();
     await settle();
     expect(opened).toEqual([undefined, 100]);
   });

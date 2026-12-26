@@ -15,6 +15,11 @@ std::optional<std::chrono::seconds> left_of(const std::optional<Eta::Estimate>& 
     return estimate ? std::optional{estimate->left} : std::nullopt;
 }
 
+// The end of the range; -1 without an estimate.
+std::chrono::seconds most_of(const std::optional<Eta::Estimate>& estimate) {
+    return estimate ? estimate->left + estimate->range : -1s;
+}
+
 // The range as a part of what is left; -1 without an estimate.
 std::int64_t percent_of(const std::optional<Eta::Estimate>& estimate) {
     return estimate ? estimate->range * 100 / estimate->left : -1;
@@ -36,10 +41,24 @@ TEST_CASE("app eta: no evidence is no number", "[app]") {
 TEST_CASE("app eta: the open item's time counts, and an overrun makes it longer", "[app]") {
     Eta eta;
     eta.finished(1, 10min);
-    CHECK(left_of(eta.left(3, 10min)) == 30min);
-    CHECK(left_of(eta.left(3, 14min)) == 26min);
+    CHECK(most_of(eta.left(3, 10min)) == 50min); // one of the three may take three times as long
+    CHECK(most_of(eta.left(3, 14min)) == 46min);
     // It never sits at a minute: an item three times over its time is not about to be done.
     CHECK(eta.left(1, 40min) == Eta::Estimate{.left = 15min, .range = 15min});
+}
+
+TEST_CASE("app eta: a last item three times as big as the others is in the range", "[app]") {
+    Eta eta;
+    for (const auto at : {5min, 10min, 15min, 20min}) {
+        eta.finished(1, at);
+    }
+    // It ends at 35 min: at no look before that was the range over sooner.
+    for (auto now = 20min; now < 35min; ++now) {
+        INFO(now.count() << " min in");
+        CHECK(now + most_of(eta.left(1, now)) >= 35min);
+    }
+    // With much left it counts for little: the estimate stays one number (show::eta).
+    CHECK(percent_of(eta.left(20, 20min)) < 25);
 }
 
 TEST_CASE("app eta: the range is how much the items' times differ", "[app]") {

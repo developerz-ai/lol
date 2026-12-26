@@ -1,33 +1,43 @@
 #pragma once
 
-// Bounded capture of a child's output (16 § Memory "tool output never fully in RAM"): a head
-// buffer, a tail ring and, from the first overflow on, the whole sanitized stream appended to a log
-// file. Sanitizing happens before any cut: ANSI escapes stripped, `\r` redraws collapsed to their
-// final segment, stray control bytes dropped, binary output detected by git's NUL-in-8-KiB rule. A
-// line over 4 KiB is shown as its start and its end.
+// Bounded capture of a child's output (16 § Memory "tool output never fully in RAM"): its first
+// lines, its last ones, the lines between them that tell of a failure and, from the first overflow
+// on, the whole sanitized stream appended to a log file. One pass, whatever the size. Sanitizing
+// happens before any cut: ANSI escapes stripped, `\r` redraws collapsed to their final segment,
+// stray control bytes dropped, binary output detected by git's NUL-in-8-KiB rule. A line over 4 KiB
+// is shown as its start and its end.
 
 #include "lol/tools/fs.hpp"
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
-#include <deque>
 #include <filesystem>
 #include <functional>
-#include <memory>
 #include <string>
 #include <string_view>
 #include <vector>
 
 namespace lol::tools {
 
+// Whether a line of a log says that something went wrong: `error:`, `TypeError`, `2 failed`,
+// `--- FAIL`, `panicked`, `assertion`, `✗`. Not a count of none (`0 failed`), a flag (`-Werror`),
+// nor a name that holds the word (`error.cpp.o`, `test_error_codes`).
+[[nodiscard]] bool tells_failure(std::string_view line);
+// Whether it names a place in a file: `src/a.cpp:12`, `(tests/b.py:40)`.
+[[nodiscard]] bool names_place(std::string_view line);
+
 class OutputCapture {
 public:
+    // The head and the tail together stay under one result's cap (executor.hpp), with room for
+    // the failure lines: past it the executor would cut them once more, to 10 KB.
     struct Limits {
-        std::size_t head_bytes = 8UZ * 1024;
-        std::size_t tail_bytes = 50UZ * 1024;
-        std::size_t tail_lines = 2000;
-        std::size_t novelty_window = 256; // a line is "new" if its hash is not among the last N
-        bool always_spill = false;        // log from the first byte (background tasks)
+        std::size_t head_bytes = 6UZ * 1024;
+        std::size_t tail_bytes = 20UZ * 1024;
+        std::size_t tail_lines = 500;
+        // The log's: a loop gone wild must not fill the disk.
+        std::uint64_t log_bytes = std::uint64_t{1} << 30U;
+        bool always_spill = false; // log from the first byte (background tasks)
         bool fresh_log = false; // never append to a log that exists: take `<stem>.<n>.log` instead
     };
 
@@ -52,17 +62,27 @@ public:
     // piece of a longer one would fake a line start or end to `^`, `$`, `\A` and `\z`.
     void on_line(std::function<void(std::string_view)> fn) { on_line_ = std::move(fn); }
 
+    // The line as far as it goes, without its break: a prompt, or what a last `\r` left standing.
+    // Empty for none, and for one whose start is no longer held (see on_line).
+    [[nodiscard]] std::string_view unfinished() const {
+        return partial_ ? std::string_view() : std::string_view(line_);
+    }
+
     // Opens the log now and writes every line held so far: a job moved to the background
     // announces its log path, which must then exist and hold the whole output.
     void start_spill();
 
-    // Model-visible text: everything when it fits, else head + "… N lines elided; full output:
-    // <path>" + tail.
-    [[nodiscard]] std::string render() const;
+    // Model-visible text: everything when it fits, else the head, "… N lines elided (from line L
+    // of the log)", the tail and the log's path. `failed`: with the lines of the gap that say what
+    // went wrong, by their number.
+    [[nodiscard]] std::string render(bool failed = false) const;
     // Where the whole output is, or why there is no log: binary output is never logged.
     [[nodiscard]] std::string log_note() const;
     // The last max_lines lines (≤ max_bytes), for a background task's wake-up reminder.
     [[nodiscard]] std::string tail_text(std::size_t max_lines, std::size_t max_bytes) const;
+    // The first lines that tell of a failure, but for the last `shown` lines (tail_text's), each as
+    // `  <number>: <line>`; empty: none.
+    [[nodiscard]] std::string failures_before(std::size_t shown, std::size_t max_lines) const;
 
     [[nodiscard]] bool truncated() const { return elided_lines_ > 0 || cut_line_; }
 
@@ -72,7 +92,7 @@ public:
 
     [[nodiscard]] std::uint64_t lines() const { return line_count_; }
 
-    [[nodiscard]] bool spilled() const { return static_cast<bool>(spill_); }
+    [[nodiscard]] bool spilled() const { return logs_; }
 
     [[nodiscard]] const std::filesystem::path& spill_path() const { return spill_path_; }
 
@@ -83,7 +103,8 @@ private:
     void sanitize(std::string_view raw);
     [[nodiscard]] bool in_escape(unsigned char c);
     void end_line();
-    void push_line(std::string line, bool to_spill);
+    void push_line(std::string_view line); // with its newline
+    void trim_tail();
     void spill_partial();
     void keep_partial_end();
     void overflow_to_disk();
@@ -91,7 +112,27 @@ private:
     void write_spill(std::string_view text);
     [[nodiscard]] bool novel(std::string_view line);
 
+    // A line that tells of a failure, by its number.
+    struct Failure {
+        std::uint64_t number = 0;
+        std::string line;
+    };
+
+    // The first of each kind: those that name a place in a file say more than the rest.
+    struct Failures {
+        std::vector<Failure> placed;
+        std::vector<Failure> others;
+
+        // Those of `text`, whose first line has the number `first`.
+        void look(std::string_view text, std::uint64_t first);
+        [[nodiscard]] std::string text(std::size_t max_lines) const;
+    };
+
+    static constexpr std::size_t kNovelty = 256; // a line is new if it is not among the last N
+
     // Ordered large to small (clang-analyzer optin.performance.Padding).
+    std::array<std::uint64_t, kNovelty> recent_{}; // hashes of the last new lines, a ring
+    std::array<std::uint16_t, 2048> buckets_{};    // how many of them have these low bits
     std::filesystem::path spill_path_;
     Limits limits_;
     std::string line_; // the line being assembled, carried across chunks
@@ -100,19 +141,20 @@ private:
     std::string partial_head_;
     std::string partial_end_;
     std::string last_line_; // the last completed line (its first kMaxLineInRam bytes)
-    std::vector<std::string> head_;
-    std::deque<std::string> tail_;
-    std::deque<std::uint64_t> recent_; // hashes of recent lines (novelty)
+    std::string head_;      // whole lines, each with its newline
+    std::string tail_;      // the same: what came after them, less what was let go
+    Failures gone_;         // of the lines let go
     std::function<void(std::string_view)> on_line_;
     UniqueFd spill_;
     std::string spill_buf_; // written out by flush_spill() at the end of feed() and finish()
     std::string spill_error_;
-    std::size_t head_size_ = 0;
-    std::size_t tail_size_ = 0;
+    std::uint64_t head_lines_ = 0;
+    std::uint64_t tail_lines_ = 0;
     std::uint64_t elided_lines_ = 0;
-    std::uint64_t first_elided_line_ = 0; // 1-based line number where the gap starts
     std::uint64_t raw_bytes_ = 0;
     std::uint64_t line_count_ = 0;
+    std::uint64_t logged_ = 0;
+    std::uint64_t new_lines_ = 0; // so far: where recent_ goes on
     // The unfinished line's longest length at the end of a feed: growing past it is progress
     // (test dots), an overwrite that does not reach past it is not (a spinner).
     std::size_t reach_ = 0;
@@ -124,6 +166,8 @@ private:
     bool pending_cr_ = false;
     bool head_full_ = false;
     bool cut_line_ = false;
+    bool logs_ = false; // the log was opened: it has everything from the first byte on
+    bool finished_ = false;
     bool binary_ = false;
     bool saw_novel_ = false;
     bool partial_ = false; // line_ continues a line whose start is already in the spill

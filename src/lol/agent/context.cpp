@@ -428,23 +428,25 @@ ProjectContext ProjectContext::discover(const imports::Roots& roots,
 }
 
 std::vector<tools::Watched> ProjectContext::watched() const {
-    auto out = imports::instruction_paths(roots, instructions);
-    const auto append = [&out](std::vector<tools::Watched> more) {
-        std::ranges::move(more, std::back_inserter(out));
-    };
-    append(imports::command_paths(roots));
-    append(imports::role_paths(roots));
-    append(imports::skill_paths(roots));
-    for (const auto& source : mcp.sources) {
-        out.push_back({.path = source, .depth = 0});
-    }
+    auto out = watched_before(roots);
+    std::ranges::move(found(), std::back_inserter(out));
     return out;
 }
 
 std::vector<tools::Watched> ProjectContext::watched_before(const imports::Roots& roots) {
-    ProjectContext nothing_found;
-    nothing_found.roots = roots;
-    return nothing_found.watched();
+    auto out = imports::instruction_paths(roots, {});
+    for (auto rows : {&imports::command_paths, &imports::role_paths, &imports::skill_paths}) {
+        std::ranges::move(rows(roots), std::back_inserter(out));
+    }
+    return out;
+}
+
+std::vector<tools::Watched> ProjectContext::found() const {
+    auto out = imports::found_instructions(roots, instructions);
+    for (const auto& source : mcp.sources) {
+        out.push_back({.path = source, .depth = 0});
+    }
+    return out;
 }
 
 LiveProject::LiveProject(imports::Roots roots,
@@ -459,7 +461,11 @@ LiveProject::LiveProject(imports::Roots roots,
     if (after_read_) {
         after_read_();
     }
-    context_watch_.set(found.watched()); // found after the stamps: what is new is read again
+    const auto known = context_watch_.paths();
+    if (!std::ranges::all_of(found.found(),
+                             [&](const auto& w) { return std::ranges::contains(known, w); })) {
+        context_watch_.set(found.watched()); // found after the stamps: what is new is read again
+    }
     project_ = std::make_shared<const ProjectContext>(std::move(found));
 }
 

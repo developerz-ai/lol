@@ -19,10 +19,12 @@ import { BoxPage } from './box/box-page';
 import { Fleet } from './fleet/fleet';
 import { BottomBar } from './nav/bottom-bar';
 import { type Nav, NavContext, useNav } from './nav/nav';
+import { COMING, createOpener, OpenerContext } from './nav/new-terminal';
 import type { SettingsSection } from './nav/place';
 import { PlainNav } from './nav/plain-nav';
 import { RelayLines } from './nav/relay-lines';
 import { Shortcuts } from './nav/shortcuts';
+import { createSide, SideContext, useSide } from './nav/side';
 import { Sidebar } from './nav/sidebar';
 import { TabTitle } from './nav/tab-title';
 import { Button } from './parts/button';
@@ -35,8 +37,10 @@ import { ToastRegion, useToast } from './parts/toast';
 import { DeckContext, useDeck } from './store/context';
 import { quiet } from './store/relay';
 import type { Deck, DeckId } from './store/types';
+import { EarlyKeys } from './term/early-keys';
 
 const SessionPage = part(() => import('./session/session-page'), 'SessionPage');
+const ShellsPage = part(() => import('./term/shells-page'), 'ShellsPage');
 const StartSheet = part(() => import('./start/start-sheet'), 'StartSheet');
 const Settings = part(() => import('./setup/settings'), 'Settings');
 const FirstSteps = part(() => import('./setup/first-steps'), 'FirstSteps');
@@ -59,9 +63,13 @@ export function DeckApp(props: DeckAppProps): JSX.Element {
       <Kit>
         <DeckContext value={props.deck}>
           <NavContext value={props.nav}>
-            <ToastRegion>
-              <Frame />
-            </ToastRegion>
+            <SideContext value={createSide(() => localStorage)}>
+              <ToastRegion>
+                <Opening>
+                  <Frame />
+                </Opening>
+              </ToastRegion>
+            </SideContext>
           </NavContext>
         </DeckContext>
       </Kit>
@@ -69,11 +77,25 @@ export function DeckApp(props: DeckAppProps): JSX.Element {
   );
 }
 
+/** One place that opens terminals, for every button and key that asks for one. */
+function Opening(props: { readonly children: JSX.Element }): JSX.Element {
+  const opener = createOpener(useDeck(), useNav(), useToast());
+  return (
+    <OpenerContext value={opener}>
+      {props.children}
+      <Show when={opener.opening() !== undefined}>
+        <EarlyKeys early={opener.early} place={COMING} />
+      </Show>
+    </OpenerContext>
+  );
+}
+
 function Frame(): JSX.Element {
   const nav = useNav();
+  const side = useSide();
   const onSession = (): boolean => nav.place().at === 'session';
   return (
-    <div class={styles.frame}>
+    <div class={[styles.frame, { [styles.narrow ?? '']: side.narrow() }] as string[]}>
       <Apart instead={<PlainNav />}>
         <Sidebar />
       </Apart>
@@ -107,7 +129,7 @@ function Frame(): JSX.Element {
 }
 
 function Ahead(): null {
-  ahead(Switcher, StartSheet, SessionPage);
+  ahead(Switcher, StartSheet, SessionPage, ShellsPage);
   return null;
 }
 
@@ -150,9 +172,25 @@ function Apart(props: {
 function Pages(): JSX.Element {
   const deck = useDeck();
   const nav = useNav();
-  const sessionId = createMemo((): DeckId | undefined => {
+  /** The server whose terminals are in view; one that ended a moment ago is still one of them. */
+  const shellsOf = createMemo(
+    (before: { readonly shell: DeckId; readonly box: DeckId } | undefined) => {
+      const place = nav.place();
+      if (place.at !== 'session') return undefined;
+      const { session: shell } = place;
+      const session = deck.session(shell);
+      if (session === undefined) return before?.shell === shell ? before : undefined;
+      const isOwn = session.kind === 'shell' && session.beside === null;
+      return isOwn ? { shell, box: session.box } : undefined;
+    },
+    { equals: (a, b) => a?.shell === b?.shell && a?.box === b?.box },
+  );
+  const shellsBox = createMemo(() => shellsOf()?.box);
+  /** A task, also where the link names a shell beside it. */
+  const taskId = createMemo((): DeckId | undefined => {
     const place = nav.place();
-    return place.at === 'session' ? place.session : undefined;
+    if (place.at !== 'session' || shellsOf() !== undefined) return undefined;
+    return deck.session(place.session)?.beside ?? place.session;
   });
   const boxId = createMemo((): DeckId | undefined => {
     const place = nav.place();
@@ -176,13 +214,17 @@ function Pages(): JSX.Element {
     >
       <Loading fallback={<div class={styles.wait} />}>
         <Switch fallback={<Fleet />}>
-          <Match when={sessionId()} keyed>
+          <Match when={shellsBox()} keyed>
+            {(box) => <ShellsPage box={box} shell={shellsOf()?.shell ?? ''} />}
+          </Match>
+          <Match when={taskId()} keyed>
             {(id) => {
-              const tab = (): string | undefined => {
+              const tab = (): string => {
                 const place = nav.place();
-                return place.at === 'session' ? place.tab : undefined;
+                if (place.at !== 'session') return 'agent';
+                return place.session === id ? (place.tab ?? 'agent') : place.session;
               };
-              return <SessionPage id={id} tab={tab() ?? 'agent'} />;
+              return <SessionPage id={id} tab={tab()} />;
             }}
           </Match>
           <Match when={boxId()} keyed>
@@ -256,7 +298,7 @@ function Sheets(): JSX.Element {
             case 'add-box':
               return <AddBox relay={sheet.relay} onClose={close} />;
             case 'switch':
-              return <Switcher onClose={close} />;
+              return <Switcher pick={sheet.pick} onClose={close} />;
             case 'keys':
               return <KeySheet onClose={close} />;
           }

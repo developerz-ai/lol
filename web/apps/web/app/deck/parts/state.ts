@@ -33,3 +33,7 @@ export const goalOf = (session: Pick<Session, 'goal'>): string | null => {
     .trim();
   return words === undefined || words === '' ? null : words;
 };
+
+/** What a terminal is called: by the program that runs in it, at its prompt by its folder. */
+export const terminalName = (shell: Pick<Session, 'runs' | 'name'>): string =>
+  shell.runs ?? shell.name;

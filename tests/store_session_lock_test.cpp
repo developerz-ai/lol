@@ -1,4 +1,6 @@
+#include "lol/store/db.hpp"
 #include "lol/store/session_lock.hpp"
+#include "lol/store/sessions.hpp"
 #include "lol/tools/fs.hpp"
 
 #include "support/platform.hpp"
@@ -13,6 +15,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <cstdint>
 #include <filesystem>
 #include <format>
 #include <fstream>
@@ -20,10 +23,13 @@
 #include <string>
 #include <system_error>
 #include <thread>
+#include <vector>
 
 using namespace lol::store;
 using lol::store::test::Child;
+using lol::store::test::FakeClock;
 using lol::store::test::TempDir;
+using lol::store::test::write_file;
 
 TEST_CASE("session lock: a second taker is refused with the holder's pid", "[store]") {
     const TempDir dir;
@@ -191,5 +197,39 @@ TEST_CASE("session lock: another lol's probe never makes a free session look liv
         INFO(i << ": " << (taken ? std::string{} : taken.error().message));
         REQUIRE(taken);
         std::ofstream(locks / "1.lock") << "0 0\n"; // its release unlinked it
+    }
+}
+
+TEST_CASE("session lock: the sessions held are found by their lock files", "[store]") {
+    const TempDir dir;
+    const auto locks = dir.path() / "locks";
+    CHECK(SessionLock::all_held(locks).value().empty()); // no locks dir yet
+    const auto ten = SessionLock::acquire(locks, 10);
+    const auto two = SessionLock::acquire(locks, 2);
+    REQUIRE(ten);
+    REQUIRE(two);
+    {
+        const auto over = SessionLock::acquire(locks, 5);
+        REQUIRE(over);
+    }
+    write_file(locks / "3.lock", "123 456\n"); // of a lol that was killed
+    write_file(locks / "notes.txt", "");
+    write_file(locks / "4x.lock", "");
+    CHECK(SessionLock::all_held(locks).value() == std::vector<std::int64_t>{2, 10});
+
+    // lol.db says which of them it has.
+    auto db = Db::open(dir.path() / "lol.db").value();
+    REQUIRE(sessions::create(db, {.cwd = "/a"}, FakeClock{}.at()));
+    REQUIRE(sessions::create(db, {.cwd = "/b"}, FakeClock{}.at()));
+    const auto held = sessions::held(db, locks).value();
+    REQUIRE(held.size() == 1);
+    CHECK(held.front().cwd == "/b");
+
+    // A directory that cannot be read is a doubt, never "none".
+    if (::geteuid() != 0) {
+        std::filesystem::permissions(locks, std::filesystem::perms::none);
+        CHECK_FALSE(SessionLock::all_held(locks));
+        CHECK_FALSE(sessions::held(db, locks));
+        std::filesystem::permissions(locks, std::filesystem::perms::owner_all);
     }
 }

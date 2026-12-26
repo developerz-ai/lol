@@ -76,11 +76,21 @@ public:
     void interrupt() override;
     void key(ui::ReplKey key) override;
     [[nodiscard]] std::optional<std::string> recall() override;
+
+    [[nodiscard]] std::vector<std::vector<ui::Pastes::Piece>> earlier() override {
+        return session_.typed_before();
+    }
+
     [[nodiscard]] bool busy() const override;
 
     [[nodiscard]] bool pick(ui::PicksKey key) override { return picks_.key(key); }
 
-    void typing(std::string_view input) override { picks_.typing(input); }
+    void typing(std::string_view input) override {
+        picks_.typing(input);
+        if (!input.empty() && !busy()) {
+            session_.typing();
+        }
+    }
 
     // What came through LOL_LINK: an Esc and an answer are done with here.
     [[nodiscard]] std::optional<std::string> sent() override;
@@ -105,8 +115,9 @@ public:
     // The live rows, the title, the 10-minute pulse and what the prompt offers: called by the
     // ticker.
     void tick();
-    // Blocks the ticker until the next tick is due: 10 Hz while something moves, slow otherwise.
-    void wait_tick(const std::stop_token& stop);
+    // Blocks the ticker until the next tick is due: 10 Hz while something moves or the screen has
+    // something to paint (`owed`), slow otherwise.
+    void wait_tick(const std::stop_token& stop, bool owed);
 
 private:
     // Tells the prompt what it can offer: lol's commands with the words they know, those of files_,
@@ -144,6 +155,25 @@ private:
         Claim& operator=(const Claim&) = delete;
         Claim(Claim&&) = delete;
         Claim& operator=(Claim&&) = delete;
+
+    private:
+        ReplDesk& desk_;
+    };
+
+    // A picker has the frame rows for as long as this lives; then they are the ticker's again.
+    class Picking {
+    public:
+        explicit Picking(ReplDesk& desk) : desk_(desk) { desk_.set_picking(true); }
+
+        ~Picking() {
+            desk_.screen_.set_frame({});
+            desk_.set_picking(false);
+        }
+
+        Picking(const Picking&) = delete;
+        Picking& operator=(const Picking&) = delete;
+        Picking(Picking&&) = delete;
+        Picking& operator=(Picking&&) = delete;
 
     private:
         ReplDesk& desk_;

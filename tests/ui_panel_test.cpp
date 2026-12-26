@@ -77,11 +77,10 @@ TEST_CASE("ui panel: a name is cut only when the action needs the room", "[ui]")
     rows[1] = {.name = "worker:src/lol/provider/openai_chat.cpp", .model = "z/glm-5.4"};
     CHECK(panel(rows, kNow, 100, Style{}).front().starts_with(" ● worker:checkout.py  "));
     CHECK(panel(rows, kNow, 100, Style{}).back().starts_with(" ● worker:src/lol/provider/ope…  "));
-    CHECK(
-        panel(rows, kNow, 60, Style{}).front().starts_with(" ● worker:checko…   z/glm-5.4   read"));
-    // No room for the action: then what it would have had is the name's.
     CHECK(panel(rows, kNow, 48, Style{}).front() ==
-          " ● worker:checkout.py     z/glm-5.4    0s      0");
+          " ● worker:checko…   read a.py          0s      0");
+    // No room for the action: then what it would have had is the name's.
+    CHECK(panel(rows, kNow, 36, Style{}).front() == " ● worker:checkout.py      0s      0");
     for (const std::size_t width : {60UZ, 72UZ, 100UZ, 200UZ}) {
         for (const auto& row : panel(rows, kNow, width, Style{})) {
             CHECK(text::width(row) <= width);
@@ -362,11 +361,12 @@ TEST_CASE("ui panel: a row shows provider/model[window] and its output speed", "
           std::string::npos);
 }
 
-TEST_CASE("ui panel: a short row sheds the action, the speed, the time, the model; never the "
+TEST_CASE("ui panel: a short row sheds the speed, the provider, the model, the action; never the "
           "name",
           "[ui]") {
     const std::vector<AgentRow> rows{{.name = "worker:x",
-                                      .action = "edit a.cpp",
+                                      .action = "bash heavy bin/check",
+                                      .step = 3min,
                                       .elapsed = 27min,
                                       .tokens = 239'000,
                                       .model = "work.router/openai/gpt-6.2-sol",
@@ -378,10 +378,14 @@ TEST_CASE("ui panel: a short row sheds the action, the speed, the time, the mode
         CHECK(text::width(lines[0]) <= w);
         return lines[0];
     };
-    // ` ● worker:x   work/gpt-6.2-sol[400k]` is 36 columns; time and tokens 13, the speed 9.
-    CHECK(at(58) == " ● worker:x   work/gpt-6.2-sol[400k]   27m   239k · 84 t/s");
-    CHECK(at(49) == " ● worker:x   work/gpt-6.2-sol[400k]   27m   239k");
-    CHECK(at(36) == " ● worker:x   work/gpt-6.2-sol[400k]");
+    CHECK(at(80) == " ● worker:x   work/gpt-6.2-sol[400k]   bash heavy bi… · 3m   27m   239k · "
+                    "84 t/s");
+    CHECK(at(79) ==
+          " ● worker:x   work/gpt-6.2-sol[400k]   bash heavy bin/check · 3m     27m   239k");
+    CHECK(at(70) == " ● worker:x   gpt-6.2-sol   bash heavy bin/check · 3m       27m   239k");
+    CHECK(at(59) == " ● worker:x   bash heavy bin/check · 3m          27m   239k");
+    CHECK(at(40) == " ● worker:x   bash he… · 3m   27m   239k");
+    CHECK(at(30) == " ● worker:x         27m   239k");
     CHECK(at(20) == " ● worker:x");
     CHECK(at(8) == " ● work…");
 }
@@ -400,8 +404,8 @@ TEST_CASE("ui panel: an action that takes long says how long, and is cut before 
     CHECK(at(100).ends_with("27m   239k"));
     rows[0].step = 3min;
     CHECK(at(50) == " ● main   p/m   bash heavy bin/… · 3m   27m   239k");
-    CHECK(at(38) == " ● main   p/m   bas… · 3m   27m   239k"); // whole, or not there at all
-    CHECK(at(37) == " ● main   p/m   bash he…   27m   239k");
+    CHECK(at(32) == " ● main   bas… · 3m   27m   239k"); // whole, or not there at all
+    CHECK(at(31) == " ● main   bash he…   27m   239k");
     rows[0].action = "edit src/lol/provider/dialects/openai_chat.cpp";
     CHECK(at(60).contains("edit …/openai_chat.cpp · 3m"));
     rows[0].action.clear();
@@ -466,7 +470,7 @@ TEST_CASE("ui panel: a specialist's name reads whole beside main's row from 100 
     CHECK(wide.at(0).contains("waiting for 2 ag… · 3m"));
 }
 
-TEST_CASE("ui panel: 80 columns keep what main does now, not how fast it writes", "[ui]") {
+TEST_CASE("ui panel: 80 columns keep what main does now, not who serves its model", "[ui]") {
     std::vector<AgentRow> rows{{.name = "main",
                                 .action = "bash heavy bin/check",
                                 .step = 3min,
@@ -477,12 +481,12 @@ TEST_CASE("ui panel: 80 columns keep what main does now, not how fast it writes"
                                 .out_tps = 84},
                                {.name = "provider-dialects", .model = "zai/glm-5.4"}};
     CHECK(panel(rows, kNow, 80, Style{}).at(0) ==
-          " ● main             anthropic/claude-opus-5-5[1m]   bash heav… · 3m   27m   239k");
-    CHECK(panel(rows, kNow, 88, Style{})
+          " ● main                claude-opus-5-5   bash heavy bin/check · 3m    27m   239k");
+    CHECK(panel(rows, kNow, 93, Style{})
               .at(0)
-              .contains("   bash hea… · 3m   27m   239k · 84 t/s")); // room for both
-    // No room for an action, with or without it.
-    CHECK(panel(rows, kNow, 72, Style{}).at(0).ends_with("[1m]   27m   239k · 84 t/s"));
+              .contains("[1m]   bash heavy bi… · 3m   27m   239k · 84 t/s")); // room for all
+    CHECK(panel(rows, kNow, 60, Style{}).at(0) ==
+          " ● main                bash heavy bin/che… · 3m   27m   239k");
 }
 
 TEST_CASE("ui panel: the speed is a whole number under 1000, then compact", "[ui]") {

@@ -308,9 +308,14 @@ Result<Session> get(Db& db, std::int64_t id) {
 
 Result<std::vector<Session>> latest(Db& db, std::string_view scope, int limit) {
     return guard([&] {
-        auto q = db.stmt("SELECT " LOL_SESSION_COLUMNS " FROM sessions"
-                         " WHERE id IN (" LOL_SESSIONS_KEPT_FIRST " LIMIT ?2)"
-                         " ORDER BY updated_at DESC, id DESC");
+        // The first of them is the one used last, whatever the others are. Each new session asks
+        // for it before its first request: ranking them all cost a million instructions there.
+        auto q = db.stmt(limit == 1 ? "SELECT " LOL_SESSION_COLUMNS " FROM " LOL_SESSIONS_OF_SCOPE
+                                      " AND " LOL_SESSION_USED
+                                      " ORDER BY updated_at DESC, id DESC LIMIT ?2"
+                                    : "SELECT " LOL_SESSION_COLUMNS " FROM sessions"
+                                      " WHERE id IN (" LOL_SESSIONS_KEPT_FIRST " LIMIT ?2)"
+                                      " ORDER BY updated_at DESC, id DESC");
         q->bind(1, std::string(scope));
         q->bind(2, limit);
         return read_sessions(*q);
@@ -339,14 +344,20 @@ Result<std::vector<std::string>> scopes(Db& db) {
 }
 
 Result<std::vector<Session>> held(Db& db, const fs::path& locks_dir) {
+    const auto ids = SessionLock::all_held(locks_dir);
+    if (!ids) {
+        return std::unexpected(ids.error());
+    }
     return guard([&] {
-        auto q = db.stmt("SELECT " LOL_SESSION_COLUMNS " FROM sessions WHERE parent_id IS NULL"
-                         " ORDER BY id");
+        auto q = db.stmt("SELECT " LOL_SESSION_COLUMNS " FROM sessions"
+                         " WHERE id = ? AND parent_id IS NULL");
         std::vector<Session> out;
-        while (q->executeStep()) {
-            if (SessionLock::held(locks_dir, q->getColumn(0).getInt64())) {
+        for (const auto id : *ids) {
+            q->bind(1, id);
+            if (q->executeStep()) {
                 out.push_back(read_session(*q));
             }
+            q->reset();
         }
         return out;
     });

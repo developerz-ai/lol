@@ -31,6 +31,9 @@ std::vector<std::string> LolWorld::env(bool terminal) const {
     env.push_back("HTTPS_PROXY=http://127.0.0.1:9");
     env.push_back("HTTP_PROXY=http://127.0.0.1:9");
     env.push_back("NO_PROXY=127.0.0.1,localhost");
+    // Nobody sits here: else a sign-in opens the browser of whoever runs the tests, on a Mac always
+    // (open_in_browser).
+    env.push_back("SSH_CONNECTION=192.0.2.1 5 192.0.2.2 22");
     env.push_back(terminal ? "TERM=xterm-256color" : "TERM=dumb");
     env.push_back("NO_COLOR=1");
     for (const auto& kv : extra_) {
@@ -85,7 +88,7 @@ LolWorld::start(const std::filesystem::path& cwd, std::vector<std::string> args,
 }
 
 std::optional<Exit> quit(Child& repl) {
-    for (int i = 0; i < 5; ++i) {
+    for (int i = 0; i < 30; ++i) {
         (void)repl.write("/exit\r"); // fails once lol is gone: the wait says so
         if (auto exit = repl.wait(std::chrono::seconds{2})) {
             return exit;

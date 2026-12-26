@@ -243,6 +243,70 @@ bool held_by_others(const Error& error) {
     return error.status == 402 && error.body.contains("in_flight_budget_exhausted");
 }
 
+// The codes and types that say "content refused", from the vendors' error pages (2026-12-25), each
+// matched whole and only where a body names its error.
+constexpr std::array<std::string_view, 11> kRefusals{
+    "refusal",                  // OpenRouter's error_type; what Provider::stream makes of a stop
+    "content_policy_violation", // OpenRouter, OpenAI
+    "image_content_policy_violation",
+    "content_filter", // Kimi, Azure
+    "bio_policy",     // OpenAI: this and the next two
+    "cyber_policy",
+    "misalignment_policy_violation",
+    "1301",                   // z.ai
+    "data_inspection_failed", // Alibaba, in both of its spellings
+    "DataInspectionFailed",
+    "ResponsibleAIPolicyViolation", // Azure's inner error
+};
+
+// The same in words, where the code says no more than "bad request". Read in the message alone and
+// under a 400 or 403 alone.
+constexpr std::array<std::string_view, 6> kRefusalWords{
+    "content filtering policy",         // Anthropic
+    "flagged as potentially violating", // OpenAI: invalid_prompt, which is also a wrong input
+    "limited access to this content for safety reasons",
+    "Content Exists Risk",  // DeepSeek
+    "Request blocked:",     // OpenRouter: a guardrail of the key's owner
+    "considered high risk", // Kimi, through a gateway that drops the type
+};
+
+// Where a body holds its error, and what it holds of the upstream's: nothing else is searched, as a
+// failed response repeats the request's tools and prompt.
+bool names_refusal(const boost::json::object& o, bool by_words, int depth = 0) {
+    constexpr int kDeepest = 5;
+    if (depth == kDeepest) {
+        return false;
+    }
+    for (const auto* key : {"code", "type", "error_type", "provider_code"}) {
+        if (std::ranges::contains(kRefusals, json::string_at(o, key))) {
+            return true;
+        }
+    }
+    if (o.contains("flagged_input")) { // OpenRouter's moderation
+        return true;
+    }
+    if (const auto code = json::int_at(o, "status_code"); code == 1026 || code == 1027) {
+        return true; // MiniMax's base_resp: what went in, what came out
+    }
+    const auto said = json::string_at(o, "message");
+    if (by_words && std::ranges::any_of(kRefusalWords, [&](auto w) { return said.contains(w); })) {
+        return true;
+    }
+    for (const auto* key : {"error", "response", "metadata", "innererror", "base_resp"}) {
+        if (const auto* inner = json::object_at(o, key);
+            inner != nullptr && names_refusal(*inner, by_words, depth + 1)) {
+            return true;
+        }
+    }
+    if (const auto raw = json::string_at(o, "raw"); !raw.empty()) { // OpenRouter: the upstream's
+        boost::system::error_code ec{};
+        const auto inner = boost::json::parse(raw, ec);
+        const auto* upstream = ec ? nullptr : inner.if_object();
+        return upstream != nullptr && names_refusal(*upstream, by_words, depth + 1);
+    }
+    return false;
+}
+
 bool gateway_refuses(const Error& error) {
     const auto verdict = gateway_verdict(error);
     return verdict && !verdict->retryable;
@@ -255,7 +319,7 @@ bool passes_by_itself(const Error& error) {
         return true;
     case ErrorKind::http:
     case ErrorKind::stream:
-        if (gateway_refuses(error)) {
+        if (gateway_refuses(error) || refuses_content(error)) {
             return false;
         }
         if (window_spent(error) || held_by_others(error)) {
@@ -295,6 +359,16 @@ bool out_of_credit(const Error& error) {
            });
 }
 
+bool refuses_content(const Error& error) {
+    if (error.kind != ErrorKind::http && error.kind != ErrorKind::stream) {
+        return false;
+    }
+    boost::system::error_code ec{};
+    const auto body = boost::json::parse(error.body, ec);
+    const auto* o = ec ? nullptr : body.if_object();
+    return o != nullptr && names_refusal(*o, error.status == 400 || error.status == 403);
+}
+
 bool over_rate_size(const Error& error) {
     return (error.status == 413 || error.status == 429) &&
            error.body.contains("Request too large") && error.body.contains("tokens per min");
@@ -309,6 +383,9 @@ bool is_cut_off(const Error& error) {
 }
 
 bool can_fail_over(const Error& error) {
+    if (refuses_content(error)) {
+        return true;
+    }
     if (error.output_started) {
         return false;
     }
@@ -409,7 +486,7 @@ Said said_by(const boost::json::value& v, int status) {
     if (o == nullptr) {
         return {};
     }
-    for (const auto* wrapper : {"error", "response"}) {
+    for (const auto* wrapper : {"error", "response", "base_resp"}) { // the last: MiniMax
         if (const auto* inner = o->if_contains(wrapper); inner != nullptr && inner->is_object()) {
             if (auto said = said_by(*inner, status); !said.message.empty()) {
                 return said;
@@ -417,7 +494,7 @@ Said said_by(const boost::json::value& v, int status) {
         }
     }
     Said said{};
-    for (const auto* key : {"message", "error", "detail"}) {
+    for (const auto* key : {"message", "error", "detail", "status_msg"}) {
         if (said.message = json::string_at(*o, key); !said.message.empty()) {
             break;
         }
@@ -503,18 +580,31 @@ std::string describe(const Error& error) {
     if (!out.empty()) {
         out += error.model.empty() ? ": " : std::format("/{}: ", error.model);
     }
-    if (error.status != 0) {
+    const bool refused = refuses_content(error);
+    if (refused) { // a status would send the user to a key that is in order
+        out += "refused the content";
+    } else if (error.status != 0) {
         out += std::format("{}", error.status);
     }
     // What kind of failure it was, only where neither a status nor the server says more.
-    if (!error.message.empty() || error.status == 0 || error.body.empty()) {
+    if (!refused && (!error.message.empty() || error.status == 0 || error.body.empty())) {
         out += error.status != 0 ? " " : "";
         out += error.message.empty() ? std::string{to_string(error.kind)} : error.message;
     }
     if (!error.body.empty()) {
         out += std::format(" — {}", body_line(error));
     }
+    if (refused && out.ends_with('.')) { // what to do is said behind it
+        out.pop_back();
+    }
     return out;
+}
+
+std::string in_brief(const Error& error) {
+    return refuses_content(error)  ? "content refused"
+           : error.status != 0     ? std::to_string(error.status)
+           : error.message.empty() ? std::string{to_string(error.kind)}
+                                   : error.message;
 }
 
 } // namespace lol::provider

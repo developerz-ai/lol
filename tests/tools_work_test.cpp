@@ -12,6 +12,7 @@
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>
 
+#include <algorithm>
 #include <chrono>
 #include <csignal>
 #include <filesystem>
@@ -91,6 +92,17 @@ struct Silent {
 
 } // namespace
 
+TEST_CASE("tests: what held once is not asked again", "[tools][bash]") {
+    // A count that can fall, like the CPU of a command whose child is just ending, was enough at
+    // one look and too little at the next: red on macOS, one run in three.
+    int asked = 0;
+    const auto once = [&asked] { return ++asked == 1; };
+    CHECK(lol::test::poll_until(once, milliseconds(0)));
+    asked = 0;
+    boost::asio::io_context io;
+    CHECK(lol::test::run_until(io, once, milliseconds(0)));
+}
+
 TEST_CASE("silence: a command at work is let live, up to a bound", "[tools][bash]") {
     // A user's own slow script, and 200 test runs that print at their end, were killed at 120 s.
     const auto script = GENERATE(std::string(kShortLived),
@@ -125,6 +137,68 @@ TEST_CASE("silence: a command that only waits is killed at the window", "[tools]
     }
     s.to_the_end();
     CHECK(s.job->result().kill_reason.starts_with("silence 0.1 s without new output, and idle"));
+}
+
+TEST_CASE("silence: a client that waits for a server's answer is at work", "[tools][bash]") {
+    // A build on a Docker daemon, a migration over ssh: killed after two silent minutes, half done.
+    struct Row {
+        std::string_view program;
+        std::string_view parent; // empty: the shell
+        bool lives;
+        bool real = false; // the machine's own program, not a script of that name
+    };
+
+    const auto row = GENERATE(
+        Row{.program = "docker", .parent = "", .lives = true},
+        Row{.program = "ssh", .parent = "make", .lives = true},
+        // Its other end is a `sleep`, which never says hello: no network, no file of the user's.
+        Row{.program = "ssh", .parent = "", .lives = true, .real = true},
+        // It moves data, or is stuck.
+        Row{.program = "ssh", .parent = "git", .lives = false},
+        Row{.program = "sshfoo", .parent = "", .lives = false});
+    CAPTURE(row.program, row.parent, row.real);
+#if defined(__APPLE__)
+    if (row.lives && !row.real) {
+        SKIP("a script goes by its interpreter's name here, and is no client");
+    }
+#endif
+    if (row.real && find_program("ssh").empty()) {
+        SKIP("no ssh on this machine");
+    }
+    std::string script =
+        std::format("printf '#!/bin/sh\\nsleep 600\\n' > {0}; chmod +x {0}; ", row.program);
+    if (!row.parent.empty()) {
+        script += std::format("printf '#!/bin/sh\\n./{}; true\\n' > {}; chmod +x {}; ",
+                              row.program,
+                              row.parent,
+                              row.parent);
+    }
+    script += std::format("./{}; true", row.parent.empty() ? row.program : row.parent);
+    if (row.real) {
+        script = "ssh -T -F /dev/null -o IdentityFile=none -o ProxyCommand='sleep 600' nowhere; "
+                 "true";
+    }
+    Silent s(script);
+    REQUIRE(lol::test::poll_until([&] { // the client runs
+        const auto all = lol::os::session_of(s.job->pgid());
+        return std::ranges::any_of(all, [&](const auto& p) { return p.second.name == "sleep"; });
+    }));
+    int halves = 0;
+    for (; halves < 2 * kWorkingSilences + 4 && s.job->result().kill_reason.empty(); ++halves) {
+        s.half_a_window();
+    }
+    s.to_the_end();
+    const auto& reason = s.job->result().kill_reason;
+    CAPTURE(reason);
+    if (row.lives) {
+        CHECK(halves >= 2 * kWorkingSilences - 2);
+        CHECK(reason == std::format("silence 1.5 s without new output: {} waited for an answer all "
+                                    "along",
+                                    row.program));
+    } else {
+        CHECK(halves <= 5);
+        CHECK(reason.starts_with("silence 0.1 s without new output, and idle"));
+    }
 }
 
 TEST_CASE("silence: a watch mode's kill names the way out", "[tools][bash]") {

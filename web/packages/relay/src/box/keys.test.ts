@@ -8,14 +8,17 @@ import { makeKey, readKey } from './keys';
 // An RSA key takes its time on a busy machine.
 setDefaultTimeout(30_000);
 
+const temporary = async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'lol-key-'));
+  return { dir, [Symbol.asyncDispose]: () => rm(dir, { recursive: true }) };
+};
+
 /** A key made by OpenSSH itself, as a member brings it. */
 const made = async (type: string, passphrase: string): Promise<{ key: string; pub: string }> => {
-  const dir = await mkdtemp(join(tmpdir(), 'lol-key-'));
-  const file = join(dir, 'k');
+  await using at = await temporary();
+  const file = join(at.dir, 'k');
   await Bun.$`ssh-keygen -q -t ${type} -N ${passphrase} -C ${'me@example.com'} -f ${file}`.quiet();
-  const [key, pub] = [await Bun.file(file).text(), await Bun.file(`${file}.pub`).text()];
-  await rm(dir, { recursive: true });
-  return { key, pub };
+  return { key: await Bun.file(file).text(), pub: await Bun.file(`${file}.pub`).text() };
 };
 
 test('what is no private key is refused, each with its reason', async () => {
@@ -42,10 +45,9 @@ for (const type of ['ed25519', 'ecdsa', 'rsa']) {
     if (open instanceof Error) throw open;
     expect(open.verify(data, signature)).toBe(true);
     // OpenSSH reads it as well, so a member can take it elsewhere.
-    const dir = await mkdtemp(join(tmpdir(), 'lol-key-'));
-    await writeFile(join(dir, 'k'), pair.privateKey, { mode: 0o600 });
-    const read = await Bun.$`ssh-keygen -y -f ${join(dir, 'k')}`.text();
-    await rm(dir, { recursive: true });
+    await using at = await temporary();
+    await writeFile(join(at.dir, 'k'), pair.privateKey, { mode: 0o600 });
+    const read = await Bun.$`ssh-keygen -y -f ${join(at.dir, 'k')}`.text();
     expect(read.split(' ')[1]?.trim()).toBe(pub.split(' ')[1]?.trim() ?? '');
   });
 }

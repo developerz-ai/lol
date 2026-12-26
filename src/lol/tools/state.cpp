@@ -332,11 +332,11 @@ fresh(const std::filesystem::path& path, const FileState::Seen& seen, std::uint6
                                        who(stamp ? writer_of(path, *stamp) : std::nullopt)));
 }
 
-std::vector<FileState::Probe> FileState::probes() const {
+std::vector<FileState::Probe> FileState::probes(std::size_t most) const {
     std::vector<Probe> out;
-    out.reserve(std::min(entries_.size(), kWatched));
+    out.reserve(std::min(entries_.size(), most));
     for (const auto& [key, e] : entries_) {
-        if (out.size() == kWatched) {
+        if (out.size() == most) {
             break;
         }
         out.push_back(Probe{.path = key, .stamp = e.stamp, .stamped_at = e.stamped_at});

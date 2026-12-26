@@ -4,16 +4,19 @@
 #include "lol/store/heavy.hpp"
 
 #include "support/fake_provider.hpp"
-#include "support/fifo_gate.hpp"
 #include "support/fixture_repo.hpp"
+#include "support/gate.hpp"
+#include "support/held_git.hpp"
 #include "support/lol.hpp"
 #include "support/requests.hpp"
 #include "support/scripted_model.hpp"
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>
 
+#include <algorithm>
 #include <atomic>
 #include <charconv>
 #include <chrono>
@@ -22,6 +25,7 @@
 #include <format>
 #include <fstream>
 #include <functional>
+#include <iterator>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -388,7 +392,7 @@ TEST_CASE("e2e: lol -p waits for a background command whose result the goal need
             std::this_thread::sleep_for(10ms);
         }
         if (!over.stop_requested()) {
-            (void)lol::test::release_fifo(gate); // unreleased, the CI-IS-GREEN check below fails
+            (void)release_fifo(gate); // unreleased, the CI-IS-GREEN check below fails
         }
     });
     const auto result = r.run({"-p", "land it"});
@@ -437,14 +441,20 @@ TEST_CASE("e2e: lol -p waits for a background subagent, report or not", "[e2e]")
         {report("too early")},
         {report("the worker is in")},
     });
+    const Gate gate{r.world.home(), "worker"};
     r.model.agent("SLOW-ONE",
-                  {{Call{"w", "bash", R"({"command":"sleep 1"})"}},
-                   {Say{"Status: done\nWORKER-SAYS all fine"}}});
-    const auto result = r.run({"-p", "go"});
-    INFO(show(result));
+                  {{Call{"w", "bash", gate.bash()}}, {Say{"Status: done\nWORKER-SAYS all fine"}}});
+    auto lol = r.world.start(r.repo.root(), {"-p", "go"}, /*pty=*/false);
+    REQUIRE(lol.has_value());
+    REQUIRE(lol->read_until(60s, [&] {
+        return std::filesystem::exists(gate.reached()) && r.model.main_served() >= 2;
+    }));
+    gate.open(); // main has said its report by now
+    const auto exit = lol->wait(60s);
+    INFO(lol->out() << lol->err());
     INFO(r.model.misses_text());
-    CHECK(result.exit.code == 0);
-    CHECK(result.out.contains("the worker is in"));
+    CHECK(exit.value_or(Exit{}).code == 0); // Exit{} is -1: fails when missing
+    CHECK(lol->out().contains("the worker is in"));
 }
 
 TEST_CASE("e2e: lol -p waits for the verdict a `pr` wait brings", "[e2e]") {
@@ -454,13 +464,24 @@ TEST_CASE("e2e: lol -p waits for the verdict a `pr` wait brings", "[e2e]") {
         {report("merged view")},
     });
     REQUIRE(r.repo.git({"remote", "add", "origin", "https://github.com/acme/widget.git"}));
-    add_gh(r, "sleep 2; cat '" LOL_E2E_FIXTURES "/../../fixtures/gh/status_green.json'");
+    const Gate gate{r.world.home(), "checks"};
+    add_gh(r,
+           std::format("[ -e '{}' ] || {{ {}; }}; cat '" LOL_E2E_FIXTURES
+                       "/../../fixtures/gh/status_green.json'",
+                       gate.reached().string(),
+                       gate.command()));
 
-    const auto result = r.run({"-p", "wait for the PR"});
-    INFO(show(result));
+    auto lol = r.world.start(r.repo.root(), {"-p", "wait for the PR"}, /*pty=*/false);
+    REQUIRE(lol.has_value());
+    REQUIRE(lol->read_until(60s, [&] {
+        return std::filesystem::exists(gate.reached()) && r.model.main_served() >= 2;
+    }));
+    gate.open(); // main's turn is over by now
+    const auto exit = lol->wait(60s);
+    INFO(lol->out() << lol->err());
     INFO(r.model.misses_text());
-    CHECK(result.exit.code == 0);
-    CHECK(result.out.contains("merged view"));
+    CHECK(exit.value_or(Exit{}).code == 0); // Exit{} is -1: fails when missing
+    CHECK(lol->out().contains("merged view"));
     CHECK(r.requests_with("PR #12 is no longer pending") >= 1);
     CHECK(r.model.judge_calls() == 1); // a `pr` wait ends by itself: nobody is asked
 }
@@ -959,17 +980,11 @@ TEST_CASE("e2e: a codemod that loosens many gates gets a report section of one s
     const auto& out = result.out;
     REQUIRE(out.contains("Gate loosened by this run:"));
     const auto from = out.find("Gate loosened by this run:");
-    const auto to = out.find("- … and", from);
-    REQUIRE(to != std::string::npos);
-    const auto section = out.substr(from, to - from); // the first one, should it show twice
-    std::size_t lines = 0;
-    for (auto at = section.find("\n- calc.sh:"); at != std::string::npos;
-         at = section.find("\n- calc.sh:", at + 1)) {
-        ++lines;
-    }
-    CHECK(lines == 40);
-    CHECK(out.substr(to).starts_with("- … and 10 more: `git diff -U0 "));
-    CHECK(out.substr(to).contains("` and the untracked files show every one"));
+    // One line for the file, with the number of places in it.
+    const auto section = out.substr(from, out.find("\n\n", from) - from);
+    CHECK(section.contains("\n- calc.sh:"));
+    CHECK(section.contains(" lint rule disabled (NOLINT), 50 places"));
+    CHECK(std::ranges::count(section, '\n') <= 2);
 }
 
 TEST_CASE("e2e: a finished run is not done again when lol dies in its last git call", "[e2e]") {
@@ -1021,16 +1036,20 @@ TEST_CASE("e2e: a gate loosened by the first edit is reported however slow git i
         {Call{"b", "bash", R"({"command":"echo '# NOLINT' >> calc.sh"})"}},
         {report("done")},
     });
-    const auto bin = r.world.home() / "bin";
-    std::filesystem::create_directories(bin);
-    std::ofstream(bin / "git") << std::format("#!/bin/sh\n[ \"$1 $2\" = 'diff -U0' ] && sleep 2\n"
-                                              "PATH='{}' exec git \"$@\"\n",
-                                              hermetic_path());
-    std::filesystem::permissions(bin / "git", std::filesystem::perms::owner_all);
-    r.world.path_first(bin);
-    const auto result = r.run({"-p", "go"});
-    INFO(show(result));
-    CHECK(result.out.contains("Gate loosened by this run:"));
+    const HeldGit git{r.world, "diff -U0"};
+    auto lol = r.world.start(r.repo.root(), {"-p", "go"}, /*pty=*/false);
+    REQUIRE(lol.has_value());
+    // Time for the edit to get there first, as it once did.
+    REQUIRE(lol->read_until(60s, [&] { return git.held() && r.model.main_served() >= 1; }));
+    const auto edited = [&r] {
+        std::ifstream in(r.repo.root() / "calc.sh");
+        return std::string{std::istreambuf_iterator<char>(in), {}}.contains("NOLINT");
+    };
+    CHECK_FALSE(lol->read_until(500ms, edited));
+    git.release();
+    CHECK(lol->wait(60s).has_value());
+    INFO(lol->out() << lol->err());
+    CHECK(lol->out().contains("Gate loosened by this run:"));
 }
 
 TEST_CASE("e2e: an unfinished run goes on after a resume with its goal, list and gaps", "[e2e]") {
@@ -1204,7 +1223,7 @@ TEST_CASE("e2e: the judge sees what was read, what was said before and how backg
                 std::this_thread::sleep_for(10ms);
             }
             if (!over.stop_requested()) {
-                (void)lol::test::release_fifo(gate); // unreleased, the READY-77 check fails
+                (void)release_fifo(gate); // unreleased, the READY-77 check fails
             }
         });
         REQUIRE(r.run({"-p", "look at calc.sh"}).exit.code == 0);

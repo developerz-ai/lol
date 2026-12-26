@@ -7,11 +7,14 @@
 
 #include <boost/json/value.hpp>
 
+#include <chrono>
 #include <cstdint>
 #include <optional>
 #include <string_view>
 
 namespace lol::provider {
+
+struct Usage; // message.hpp
 
 enum class MaxTokensField : std::uint8_t { max_tokens, max_completion_tokens };
 
@@ -98,6 +101,12 @@ enum class ThinkingForm : std::uint8_t {
 // GPT-5.6 and later: what is written to the cache costs a quarter more than plain input, and is
 // written unless the request says no.
 [[nodiscard]] bool pays_to_cache(std::string_view model);
+
+// How long what `last`, a reply of `model`, read or wrote stays in the vendor's cache when nobody
+// asks again. By the vendors' docs of 2026-12-25: five minutes or an hour for a mark, half an hour
+// for a pays_to_cache() model. The others promise nothing and keep it from minutes to a day: an
+// hour, as taking a warm cache for a cold one costs more than the reverse.
+[[nodiscard]] std::chrono::minutes cache_life(std::string_view model, const Usage& last);
 
 // Flips the flag a 400 body names as unsupported, or turns on what the body asks for:
 // reasoning_content back (and on every turn, when it was sent already), tools beside a tool

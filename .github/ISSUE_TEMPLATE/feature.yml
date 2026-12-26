@@ -9,7 +9,7 @@ body:
 
         Already decided, and closed unless you bring a new argument:
         - permission prompts, allow lists, a safe mode, hooks ([002](https://github.com/developerz-ai/lol/blob/main/docs/decisions/002-yolo-only.md))
-        - more commands than the five ([003](https://github.com/developerz-ai/lol/blob/main/docs/decisions/003-five-commands.md))
+        - a new command or flag ([003](https://github.com/developerz-ai/lol/blob/main/docs/decisions/003-five-commands.md))
         - a full-screen interface, a GUI, an IDE plugin, a plugin marketplace, telemetry ([not building](https://github.com/developerz-ai/lol/blob/main/docs/idea/00-thesis.md#not-building))
         - `/undo` ([010](https://github.com/developerz-ai/lol/blob/main/docs/decisions/010-no-undo.md))
 

@@ -1,33 +1,43 @@
 # When something goes wrong
 
-Most errors come with a `fix:` line. Try that first.
+Most errors come with a `fix:` line. Try that first. For the rest, find what lol said: [installing](#installing), [the provider](#the-provider), [starting](#starting), [during a run](#during-a-run).
+
+## Installing
+| lol says | Do this |
+|---|---|
+| `lol: command not found` | the shell you installed from does not have the new `PATH` yet: open a new one, or run the `export PATH=…` line the installer printed last |
+| `cannot write …` (install.sh) | mostly a `sudo` that left `~/.local/bin` to root: run the command after `fix:`, or set `LOL_INSTALL_DIR` to a directory of yours |
+| `cannot write …: is the disk full?` (install.sh) | it needs 30 MB where it unpacks and 20 MB where it installs: make room, or run the line it prints, with `TMPDIR` in your home directory |
+| `there is no …; the versions there are, and their builds: …` (install.sh) | `LOL_VERSION` names a version that does not exist, or one without a build for your system: the address behind it lists them |
+| `another user can replace files in …; nothing was installed` (install.sh) | the installer works only where no other user can swap the file it just checked. If the directory it names is yours (0775 is what umask 002 makes; from v1.5 on that is fine below `$HOME` when the group is yours alone, as on Ubuntu), run the `chmod go-w …` in its `fix:` line and then the installer again: it names one directory at a time, the outermost first; else take another directory: `curl … \| TMPDIR=$HOME sh` |
+| `the downloaded binary does not run on this machine` (install.sh) | the installer runs it from `$TMPDIR`, the system temp dir by default; where that is mounted noexec, run it again with `TMPDIR` set to a directory of yours |
+
+## The provider
+| lol says | Do this |
+|---|---|
+| `no provider configured` | a script and `lol models` cannot ask for one, as `lol` in a terminal does. The `fix:` line says both ways: `export OPENROUTER_API_KEY=…` (or another provider's key) in the shell, or `lol init` ([which key](start.md#give-it-a-key)) |
+| `no provider answered: … 401 the key was refused` | the key is wrong, expired or revoked. Run the `lol connect <url>` of the `fix:` line: it signs you in again, or asks for a new key. If the key came from a variable, the line names it |
+| `key $WORK_KEY is not set` | export the variable in the shell that starts lol, or let lol keep a key of its own: `lol connect <url> <profile>`, as the `fix:` line has it |
+| `no provider answered: … Connection refused` | nothing answers at that URL. The `fix:` line names what lol tried: the proxy in `HTTPS_PROXY`, a local server that is not running, or a `curl` line that shows more |
+| `… model list is not JSON`, `404 model list` | the URL is a web page, not an API: it often ends in `/v1` or `/api/v1` ([recipes](providers.md)) |
+| `provider error: … 402 …`, `… credit balance is too low` | add credit, or go on with another model: the `fix:` line has the command, and the run is kept |
+| `the code expired before anybody signed in`, `the sign-in was denied at …` | nothing was saved. Run `lol connect <url>` again and approve within the time it says; the code on the page must be the one in your terminal |
+| `its sign-in is at https://…, not at https://…` | the router calls itself by another address than the one you typed. If you know it, run the command in the `fix:` line; else set the router's own public URL |
+| `work.router is at https://…` | that profile already has a router, at another address. Give this one another profile: `lol connect <url> <profile>` |
+| `/model` shows no accounts of a router | look under `not connected` at the end of the list: Enter on it says why and what to do |
 
 ## Starting
 | lol says | Do this |
 |---|---|
-| `no provider configured` | the `fix:` line under it says both ways: `export OPENROUTER_API_KEY=…` (or another provider's key) in the shell, or `lol init` ([Start](start.md#give-it-a-key)) |
-| `no provider answered: … 401 the key was refused` | the key is wrong, expired or revoked. Run the `lol connect <url>` of the `fix:` line: it signs you in again, or asks for a new key. If the key came from a variable, the line names that too |
-| `the code expired before anybody signed in`, `the sign-in was denied at …` | nothing was saved. Run `lol connect <url>` again and approve within the time it says; the code on the page must be the one in your terminal |
-| `its sign-in is at https://…, not at https://…` | the router calls itself by another address than the one you typed. If you know it, run the command in the `fix:` line; else set the router's own public URL |
-| `no provider answered: … Connection refused` | nothing answers at that URL. The `fix:` line names what lol tried: the proxy in `HTTPS_PROXY`, a local server that is not running, or a `curl` line that shows more |
-| `… model list is not JSON`, `404 model list` | the URL is a web page, not an API: it often ends in `/v1` or `/api/v1` ([recipes](providers.md)) |
-| `provider error: … 402 …`, `… credit balance is too low` | add credit, or go on with another model: the `fix:` line has the command, and the run is kept |
-| `cannot write …` (install.sh) | mostly a `sudo` that left `~/.local/bin` to root: run the command after `fix:`, or set `LOL_INSTALL_DIR` to a directory of yours |
-| `lol: command not found` | the shell you installed from does not have the new `PATH` yet: open a new one, or run the `export PATH=…` line the installer printed last |
-| `key $WORK_KEY is not set` | export the variable in the shell that starts lol, or let lol keep a key of its own: `lol connect <url> <profile>`, as the `fix:` line has it |
-| `work.router is at https://…` | that profile already has a router, at another address. Give this one another profile: `lol connect <url> <profile>` |
-| `/model` shows no accounts of a router | look under `not connected` at the end of the list: Enter on it says why and what to do |
-| `unknown key "model" in [work] — only url and key are read` | delete that line from `~/.lol/config.toml` |
-| `no model matches "opsu": did you mean …?` | `lol models` lists the names |
 | `no command modles: did you mean lol models?` | one mistyped word is not sent to a model. If it is your prompt: `lol -- modles` |
+| `no model matches "opsu": did you mean …?` | `lol models` lists the names |
+| `unknown key "model" in [work] — only url and key are read` | delete that line from `~/.lol/config.toml` |
+| `the REPL needs a terminal` | use `lol -p "…"` in scripts |
+| `session 1 is live in pid 768` | it is open in another window. Use that one, or start a new session with `lol` |
 | `git is not installed` | lol works, but makes no branches, commits or pull requests: install `git` |
 | `cannot create …/.lol` | lol keeps its state in your home directory, and cannot write there (common in containers): `export HOME=…` to a directory you can write |
 | `database or disk is full` | free some space where `~/.lol` is: `df -h ~/.lol` |
 | `lol.db is damaged` | run the `fix:` line it prints: it moves `lol.db` with its `-wal` and `-shm` into a new `~/.lol/broken-lol.db.*` directory, and lol starts a fresh one. You lose your sessions and the usage history, not your code |
-| `another user can replace files in …; nothing was installed` (install.sh) | the installer works only where no other user can swap the file it just checked. If the directory it names is yours (0775 is what umask 002 makes; from v1.5 on that is fine below `$HOME` when the group is yours alone, as on Ubuntu), run the `chmod go-w …` in its `fix:` line and then the installer again: it names one directory at a time, the outermost first; else take another directory: `curl … \| TMPDIR=$HOME sh` |
-| `the downloaded binary does not run on this machine` (install.sh) | the installer runs it from `$TMPDIR`, the system temp dir by default; where that is mounted noexec, run it again with `TMPDIR` set to a directory of yours |
-| `session 1 is live in pid 768` | it is open in another window. Use that one, or start a new session with `lol` |
-| `the REPL needs a terminal` | use `lol -p "…"` in scripts |
 
 ## During a run
 **It waits.** `⏸ waiting for work since 14:05` means the provider is down: lol asks again every few minutes and goes on by itself, also overnight. Esc ends the wait. When a run waits and when it ends instead: [When you walk away](long-runs.md#the-provider-is-down).
@@ -35,6 +45,8 @@ Most errors come with a `fix:` line. Try that first.
 **It goes in the wrong direction.** Press Esc and write what is wrong. The run goes on from there.
 
 **It seems stuck.** Look at the agent rows: they say what each agent does and since when, `bash make test · 3m`. A command that prints nothing for 2 minutes and does no work either is stopped; one that works without a word gets 30. `/status` prints where the run is.
+
+**The provider refused the content.** `mar/claude-opus-5-5: refused the content — …` is no matter of your key or your credit: a filter of the provider, or the model itself, declined something in the conversation, mostly a page or a file lol had read. By then lol has asked the models you named to stand in, and has tried once without that text. Another model mostly takes it: `/model <name>`, then "go on"; in a script `lol -c -m <model>`. With [one that stands in](models-and-cost.md#a-model-that-stands-in-when-one-goes-down), `/model opus, then glm 5.4`, the run goes on by itself as long as one of them takes it; it ends when all refuse and the try without that text fails too.
 
 **It stopped and said why.** Fix what it names, then type "go on", or `lol -c` if you have left. Nothing that was finished is lost.
 
@@ -48,10 +60,9 @@ So commit before you start, or let lol work somewhere else with `lol -w <name>`.
 ## Limits you will notice
 - **The judge is a model, and can be wrong.** It holds the report against what lol read, but a claim about something no command showed can pass. If a number or a name matters, check it, or ask lol to show where it comes from.
 - **Your provider sees what lol sees.** If a command prints a password or a file contains one, it is sent to the model. lol only keeps your provider keys out of its own logs, database and screen.
-- **The report can miss a check** that runs inside a script. One whose result the shell line throws away (`make test || true`) it names, but cannot say how it ended.
+- **The report can miss a check** that runs inside a script. One whose result the shell line hides (in a loop, behind an `if`) it names, but cannot say how it ended.
 - **Linux and macOS on Apple silicon only**, and pull requests only on GitHub.
 - **On macOS, a company's own root certificate** that is only in the keychain is not seen: export it to a PEM file and set `SSL_CERT_FILE`.
-- **`lol update` from a build older than v0.1.0** (`lol -v` says `0.0.0-ci…`) can fail with `corrupt download: need buffers`. Run the [install line](start.md#install) again; it installs the latest version. From v0.1.0 on, `lol update` works: every release is checked against the previous release's updater before it is published.
 
 The full list: [known limits](../idea/00-thesis.md#limits).
 
@@ -74,7 +85,7 @@ If lol crashed or does not start, run `lol bug "what went wrong"` in a shell ins
 ```bash
 lol update
 ```
-`lol -v` prints the version you have. lol looks for a new version once a day and shows a line when there is one. It never installs it by itself. `LOL_NO_UPDATE_CHECK=1` turns the check off. `lol update --pre` also takes test versions.
+`lol -v` prints the version you have. lol looks for a new version once a day and shows a line when there is one. It never installs it by itself. Where lol was installed as root, the `fix:` line has the `sudo` command to run. `LOL_NO_UPDATE_CHECK=1` turns the check off. `lol update --pre` also takes test versions.
 
 ## Remove
 ```bash

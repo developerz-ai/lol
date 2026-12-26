@@ -1,10 +1,14 @@
 #include "lol/provider/events.hpp"
+#include "lol/provider/json_util.hpp"
 #include "lol/provider/message.hpp"
 
 #include <boost/json/parse.hpp>
 #include <boost/json/serialize.hpp>
 #include <catch2/catch_test_macros.hpp>
 
+#include <cstddef>
+#include <cstdint>
+#include <random>
 #include <string>
 
 using namespace lol::provider;
@@ -209,4 +213,33 @@ TEST_CASE("is_output counts only model output", "[provider][assembler]") {
     CHECK_FALSE(is_output(UsageEvent{}));
     CHECK_FALSE(is_output(Stop{}));
     CHECK_FALSE(is_output(ProviderError{}));
+}
+
+TEST_CASE("json: a request is written as Boost writes it, byte for byte", "[provider]") {
+    std::mt19937 dice{7};
+    const auto up_to = [&](unsigned n) { return dice() % (n + 1); };
+    // Every byte at every place of the eight that are looked at together, and what is around it.
+    for (unsigned byte = 0; byte < 256; ++byte) {
+        for (std::size_t at = 0; at < 17; ++at) {
+            std::string text(17, 'a');
+            text[at] = static_cast<char>(byte);
+            for (std::size_t size = at + 1; size <= text.size(); ++size) {
+                const boost::json::value v(boost::json::string_view{text.data(), size});
+                REQUIRE(json::serialized(v) == boost::json::serialize(v));
+            }
+        }
+    }
+    for (int round = 0; round < 200; ++round) {
+        std::string text;
+        for (auto left = up_to(200); left > 0; --left) { // half of it is what JSON escapes
+            text += static_cast<char>(up_to(1) == 0 ? up_to(255) : up_to(0x22));
+        }
+        const boost::json::object nested{{text, {1, -2, 0.5, 1e300, true, nullptr, text}},
+                                         {"", boost::json::object{}},
+                                         {"most", std::uint64_t{0xFFFFFFFFFFFFFFFFU}},
+                                         {"none", boost::json::array{}}};
+        const boost::json::value v{nested, text};
+        REQUIRE(json::serialized(v) == boost::json::serialize(v));
+        REQUIRE(json::serialized(nested) == boost::json::serialize(nested));
+    }
 }

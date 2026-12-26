@@ -1,18 +1,21 @@
 // bin/doctor [--prune]: is this checkout and box fit to build lol? Run it after a reboot, a
 // toolchain upgrade, or when a build fails for no reason in the diff. Read-only unless --prune.
 
-import { existsSync, lstatSync, readdirSync, readFileSync, statfsSync, statSync } from 'node:fs';
+import { existsSync, lstatSync, readFileSync, statfsSync, statSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join, relative } from 'node:path';
 import { flagBool, onlyFlags, parseArgs } from './lib/args';
-import { BUILD_LOCK, DEPS_RECORD, dependencySet } from './lib/cmake';
+import { BUILD_LOCK, cacheValue, DEPS_RECORD, dependencySet } from './lib/cmake';
 import { type Runner, run } from './lib/exec';
 import { EXIT, main, ScriptExit, usage } from './lib/exit';
 import { Git } from './lib/git';
+import { scratchDir, subdirs, testDirs, vcpkgTrees } from './lib/leftovers';
 import { clangTidy } from './lib/llvm';
 import { tryLock } from './lib/lock';
 import { PINNED_TOOLS, pinnedTool, type ToolName, type Which } from './lib/pinned-tools';
 import { quotas, utcClock } from './lib/quota';
-import { type RunTmpOptions, runTmp } from './lib/run-tmp';
+import { DAY_MS, fix, note, ok, type Report, report } from './lib/report';
+import { type RunTmpOptions, runTmp, TMPFS } from './lib/run-tmp';
 import { shq } from './lib/terminal';
 import { cacheDir, KEEP_MS, TidyCache } from './lib/tidy-cache';
 import { configureLine, NEEDS_BUN, pickCxx, vcpkgRoot } from './lib/toolchain';
@@ -29,30 +32,17 @@ needs) and bin/tidy's cache of clean results; build dirs whose toolchain file or
 (a cleared /tmp, an upgrade), that no preset makes, that hold another user's files (a build in docker
 as root), or that nobody built in for 2 days (a seat's, LOL_SEAT: build/<preset>@<seat>, or one
 configured by hand); web/'s packages, and the Docker and Chrome its gate needs; git locks left by a
-killed git; .claude/worktrees whose PR merged
-or closed, whose pushed branch is gone from origin, or that landed on origin/main; disk use under
-tmp/ and free space.
-  --prune   remove what it lists as stale:
+killed git; .claude/worktrees whose PR merged or closed, whose pushed branch is gone from origin, or
+that landed on origin/main; what killed tests left in the temp dirs and what nobody touched for 2
+days in tmp/lol (named with their size, never removed); free space.
+  --prune   remove what it lists as stale, each named with its size and age before it goes:
             worktrees: a clean one only (a dirty one is named and kept), and its branch only when
             the tip is kept elsewhere (origin/main, a remote branch, or the exact head GitHub
             merged); otherwise the branch stays
-            clang-tidy results unused for 14 days
+            clang-tidy results and shared vcpkg trees unused for 14 days
+            the scripts' run logs older than a day
 
 Exit codes: 0 healthy · 1 something to fix (each FIX line names it) · 75 git is missing`;
-
-const DAY_MS = 86_400_000;
-
-export interface Report {
-  readonly lines: string[];
-  fixes: number;
-}
-
-const ok = (r: Report, text: string): void => void r.lines.push(`  ok    ${text}`);
-const note = (r: Report, text: string): void => void r.lines.push(`  note  ${text}`);
-const fix = (r: Report, text: string): void => {
-  r.lines.push(`  FIX   ${text}`);
-  r.fixes += 1;
-};
 
 async function du(run: Runner, path: string): Promise<string> {
   const result = await run(['du', '-sh', path]);
@@ -119,7 +109,8 @@ export async function linters(
   }
 }
 
-async function vcpkg(r: Report, run: Runner, root: string): Promise<void> {
+async function vcpkg(r: Report, run: Runner, roots: Roots, prune: boolean): Promise<void> {
+  const root = roots.checkout;
   r.lines.push('vcpkg');
   const vroot = vcpkgRoot();
   const baseline =
@@ -135,13 +126,8 @@ async function vcpkg(r: Report, run: Runner, root: string): Promise<void> {
   if (existsSync(archives)) ok(r, `binary cache ${archives}: ${await du(run, archives)}`);
   else
     note(r, `no vcpkg binary cache yet (${archives}): the first configure builds every dependency`);
-  const shared = join(cache, 'lol-vcpkg-installed');
-  if (existsSync(shared)) {
-    ok(
-      r,
-      `shared vcpkg_installed trees: ${readdirSync(shared).length}, ${await du(run, shared)} (one per dependency set; delete an old one freely)`,
-    );
-  }
+  const checkouts = (await new Git(run, root).worktrees()).map((w) => w.path);
+  await vcpkgTrees(r, run, roots.vcpkgTrees, checkouts, prune);
 }
 
 const GIB_IN_KIB = 1024 * 1024;
@@ -188,10 +174,15 @@ export async function tidyCache(
     note(r, `none yet (${dir}): bin/tidy makes it`);
     return;
   }
-  const { kept, stale } = new TidyCache(dir).prune(KEEP_MS, prune);
+  const cache = new TidyCache(dir);
+  const { kept, stale } = cache.prune(KEEP_MS, false);
   ok(r, `${dir}: ${prune ? kept : kept + stale} clean results, ${await du(run, dir)}`);
   if (stale === 0) return;
-  const what = `${stale} unused for ${KEEP_MS / DAY_MS} days`;
+  const what = `${stale} clang-tidy results unused for ${KEEP_MS / DAY_MS} days`;
+  if (prune) {
+    r.say(`removing ${what}`);
+    cache.prune(KEEP_MS, true);
+  }
   note(r, prune ? `removed ${what}` : `${what}: bin/doctor --prune`);
 }
 
@@ -264,8 +255,7 @@ export async function builds(r: Report, run: Runner, root: string): Promise<void
       fix(r, `${stray} at the repo root (ctest/cmake run outside a preset): rm -rf ${stray}`);
   }
   const buildDir = join(root, 'build');
-  if (!existsSync(buildDir)) return;
-  const names = readdirSync(buildDir).filter((name) => name !== 'vcpkg_installed');
+  const names = subdirs(buildDir).filter((name) => name !== 'vcpkg_installed');
   // Each reads a whole tree: side by side, a checkout of twenty takes as long as its largest.
   const looked = await Promise.all(
     names.map(async (name) => {
@@ -304,9 +294,8 @@ export async function builds(r: Report, run: Runner, root: string): Promise<void
       note(r, `build/${name} (${size}) was never configured: ${configureLine(name)}`);
       continue;
     }
-    const cache = readFileSync(cachePath, 'utf8');
     const gone = ['CMAKE_TOOLCHAIN_FILE', 'CMAKE_CXX_COMPILER'].flatMap((key) => {
-      const value = new RegExp(`^${key}:[A-Z]*=(.*)$`, 'm').exec(cache)?.[1];
+      const value = cacheValue(dir, key);
       return value !== undefined && value !== '' && !existsSync(value)
         ? [`${key} (${value}) is gone`]
         : [];
@@ -549,6 +538,7 @@ async function worktrees(r: Report, run: Runner, git: Git, prune: boolean): Prom
       );
       continue;
     }
+    r.say(`removing ${rel} (${size}, ${why})`);
     await git.out(['worktree', 'remove', tree.path]);
     // Only what is live decides: the exact head GitHub merged, or freshly fetched origin/main.
     const keptElsewhere = (pr?.state === 'MERGED' && tip === pr.head) || onMain;
@@ -571,33 +561,66 @@ async function worktrees(r: Report, run: Runner, git: Git, prune: boolean): Prom
   if (stale === 0) ok(r, 'no stale worktrees under .claude/worktrees');
 }
 
-async function disk(r: Report, run: Runner, root: string): Promise<void> {
+async function disk(r: Report, run: Runner, roots: Roots, prune: boolean): Promise<void> {
+  const root = roots.checkout;
   r.lines.push('disk');
-  const tmp = join(root, 'tmp');
-  if (existsSync(tmp)) ok(r, `tmp/: ${await du(run, tmp)}`);
-  else ok(r, 'tmp/: empty');
+  await scratchDir(r, run, root, prune);
+  await testDirs(r, run, roots.temps);
   const fs = statfsSync(root);
   const freeGiB = Math.floor((fs.bavail * fs.bsize) / 2 ** 30);
   if (freeGiB < 10) fix(r, `only ${freeGiB} GiB free on this disk: a cold build needs about 10`);
   else ok(r, `${freeGiB} GiB free`);
 }
 
-export async function doctor(run: Runner, root: string, prune: boolean): Promise<Report> {
-  const r: Report = { lines: [], fixes: 0 };
+/** Where it looks, and --prune deletes. All of them are given, none has a default: a test that
+ * forgot one would clean the machine it runs on. */
+export interface Roots {
+  readonly checkout: string;
+  /** Where killed tests leave their directories; only looked at. */
+  readonly temps: readonly string[];
+  readonly tidyCache: string;
+  readonly vcpkgTrees: string;
+}
+
+export async function doctor(
+  run: Runner,
+  roots: Roots,
+  prune: boolean,
+  say: Report['say'],
+): Promise<Report> {
+  const root = roots.checkout;
   const git = new Git(run, root);
-  await toolchain(r, run);
-  await linters(r, run);
-  await testDir(r, run);
-  await github(r, run);
-  await vcpkg(r, run, root);
-  await ccache(r, run);
-  await tidyCache(r, run, cacheDir(), prune);
-  await builds(r, run, root);
-  await web(r, run, root);
-  await locks(r, run, git);
-  await worktrees(r, run, git, prune);
-  await disk(r, run, root);
-  return r;
+  // Side by side: most of them wait for a disk or for GitHub. The report keeps this order.
+  const parts = await Promise.all(
+    [
+      async (r: Report) => {
+        await toolchain(r, run);
+        await linters(r, run);
+        await testDir(r, run);
+        await github(r, run);
+      },
+      (r: Report) => vcpkg(r, run, roots, prune),
+      (r: Report) => ccache(r, run),
+      (r: Report) => tidyCache(r, run, roots.tidyCache, prune),
+      (r: Report) => builds(r, run, root),
+      (r: Report) => web(r, run, root),
+      async (r: Report) => {
+        await locks(r, run, git); // before the fetch below, which takes some
+        await worktrees(r, run, git, prune);
+      },
+      (r: Report) => disk(r, run, roots, prune),
+    ].map(async (check) => {
+      const r = report(say);
+      await check(r);
+      return r;
+    }),
+  );
+  const all = report(say);
+  for (const part of parts) {
+    all.lines.push(...part.lines);
+    all.fixes += part.fixes;
+  }
+  return all;
 }
 
 if (import.meta.main) {
@@ -612,10 +635,19 @@ if (import.meta.main) {
       throw usage(
         `bin/doctor: unexpected ${args.positional.join(' ')} (it takes no arguments; see -h)`,
       );
-    const report = await doctor(run, join(import.meta.dir, '..'), flagBool(args, 'prune'));
-    process.stdout.write(`${report.lines.join('\n')}\n`);
-    if (report.fixes > 0) {
-      process.stderr.write(`bin/doctor: ${report.fixes} thing(s) to fix (FIX lines)\n`);
+    const caches = process.env['XDG_CACHE_HOME'] ?? join(process.env['HOME'] ?? '', '.cache');
+    const roots: Roots = {
+      checkout: join(import.meta.dir, '..'),
+      temps: [...new Set([TMPFS, tmpdir()])],
+      tidyCache: cacheDir(),
+      vcpkgTrees: join(caches, 'lol-vcpkg-installed'),
+    };
+    const found = await doctor(run, roots, flagBool(args, 'prune'), (text) =>
+      process.stdout.write(`${text}\n`),
+    );
+    process.stdout.write(`${found.lines.join('\n')}\n`);
+    if (found.fixes > 0) {
+      process.stderr.write(`bin/doctor: ${found.fixes} thing(s) to fix (FIX lines)\n`);
       return EXIT.red;
     }
     process.stdout.write('bin/doctor: healthy\n');

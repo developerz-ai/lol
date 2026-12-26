@@ -92,7 +92,7 @@ Small tasks stay on your model. With one model in the profile, or a list without
 
 It holds for this task, unless you say "from now on". The main agent can't change in the middle of a task: use `/model` before you start. It is one model, never a mix: "kimi then glm orchestrates" gives it a fallback instead. `/model` shows a role with a list as its first model and how many more (`worker ds-4 +2`). More wordings: [the commands](../idea/04-commands.md#dynamic-say-it-in-words-per-command).
 
-Name none, and the main agent decides job by job. It knows your profile's models as a short list, cheapest first, each with its capability and its price against your own model: mechanical work goes to the cheapest that will do, a hard job a step up. "Use a subagent per problem and decide yourself which model each one runs on" has it do so for every one of them.
+Name none, and the main agent decides job by job. It knows your profile's models as a short list, cheapest first, each with its capability and its price against your own model: mechanical work goes to the cheapest that will do, a hard job a step up. A model that costs more than ten times yours does a job only when you name it ("claude for the parser"), when a plan marks the job as hard, or when a slice has failed its check twice; one line then says what it costs: `worker:src/net runs on claude-fable-5.2: 40x main's price`. "Use a subagent per problem and decide yourself which model each one runs on" has it do so for every one of them.
 
 ## A model that stands in when one goes down
 A model can have fallbacks, tried in order when it fails ([decision 016](../decisions/016-provider-failover-words.md)). Say it in words; the first model is the one used, the rest stand in:
@@ -104,7 +104,7 @@ The comma is optional and each part is any name `/model` takes, `glm fastest` to
 [fallback]
 "zai/glm-5.1" = ["openrouter/z-ai/glm-5.1"]
 ```
-A fallback in another profile is refused, so a work key never pays for a personal account. Each switch is shown as one line, `▶ failover: zai/glm-5.1 → openrouter/z-ai/glm-5.1 (503)`, and the run's `models:` line ends with how many there were (`· 1 failover`). A model lol picked for a role that goes down is not waited for: your model takes that call over. A model known to be out of quota is passed over without being asked, told once a run.
+A fallback in another profile is refused, so a work key never pays for a personal account. Each switch is shown as one line, `▶ failover: zai/glm-5.1 → openrouter/z-ai/glm-5.1 (503)`, and the run's `models:` line ends with how many there were (`· 1 failover`). One that [refuses the content](trouble.md#during-a-run) of a request is passed over too, `(content refused)`, as long as the conversation holds what it refused. A model lol picked for a role that goes down is not waited for: your model takes that call over. A model known to be out of quota is passed over without being asked, told once a run.
 
 ## See what was spent
 The status line under the prompt is always there. While a task runs it shows that task's time, ETA, tokens and cost; between tasks it shows the model and what the session spent so far:

@@ -206,9 +206,18 @@ const legs: Leg[] = [
     cxx: 'c++',
     args: ['--only', 'asan,e2e'],
     shard: '1/1',
+    part: '1/1',
     nightly: false,
   },
-  { name: 'gcc-14', cc: 'g', cxx: 'g++', args: ['--only', 'asan'], shard: '1/1', nightly: false },
+  {
+    name: 'gcc-14',
+    cc: 'g',
+    cxx: 'g++',
+    args: ['--only', 'asan'],
+    shard: '1/1',
+    part: '1/1',
+    nightly: false,
+  },
 ];
 
 test('an error of its own runs every leg (fails closed), and says so', async () => {
@@ -226,8 +235,8 @@ const webLegs: WebLeg[] = [{ name: 'web-unit', part: 'unit,job' }];
 
 test('stdout is exactly the four output lines', () => {
   expect(outputLines(everyLeg(legs, 'x'), webLegs, undefined)).toBe(
-    'legs=[{"name":"clang-19","cc":"c","cxx":"c++","args":"--only asan,e2e","shard":"1/1"},' +
-      '{"name":"gcc-14","cc":"g","cxx":"g++","args":"--only asan","shard":"1/1"}]\n' +
+    'legs=[{"name":"clang-19","cc":"c","cxx":"c++","args":"--only asan,e2e","shard":"1/1","part":"1/1"},' +
+      '{"name":"gcc-14","cc":"g","cxx":"g++","args":"--only asan","shard":"1/1","part":"1/1"}]\n' +
       'web=[{"name":"web-unit","part":"unit,job"}]\nwhy=x: every leg\ntaken=\n',
   );
   // Taken: every leg's verdict. The lint job is none of them and runs again.
@@ -238,7 +247,7 @@ test('stdout is exactly the four output lines', () => {
 
 test('warm: the legs with a cache that a taken verdict left out, else none', () => {
   const every = everyLeg(
-    ['clang-19', 'bench', 'tidy-1'].map((name) => ({ ...legs[0], name }) as Leg),
+    ['clang-19', 'clang-19-e2e', 'bench', 'tidy-1'].map((name) => ({ ...legs[0], name }) as Leg),
     'x',
   );
   const names = (out: string) =>

@@ -1,7 +1,5 @@
 #include "fake_provider.hpp"
 
-#include "lol/os/process.hpp"
-
 #include "../../support/strict_wire.hpp"
 #include <arpa/inet.h>
 #include <fcntl.h>
@@ -68,9 +66,9 @@ std::string_view reason(int status) {
 }
 
 // Waits until `fd` is readable or the server stops; false when stopping.
-bool wait_readable(int fd, int wake_fd) {
+bool wait_readable(int fd, int stop_fd) {
     std::array<pollfd, 2> fds{pollfd{.fd = fd, .events = POLLIN, .revents = 0},
-                              pollfd{.fd = wake_fd, .events = POLLIN, .revents = 0}};
+                              pollfd{.fd = stop_fd, .events = POLLIN, .revents = 0}};
     while (true) {
         const int r = ::poll(fds.data(), fds.size(), -1);
         if (r < 0 && errno == EINTR) {
@@ -120,11 +118,11 @@ bool client_read_all(int fd) {
 }
 
 // `fd` with the close-on-exec flag, which macOS's socket() and accept() take no argument for.
-int cloexec(int fd) {
+os::Fd cloexec(int fd) {
     if (fd >= 0) {
         (void)::fcntl(fd, F_SETFD, FD_CLOEXEC);
     }
-    return fd;
+    return os::Fd{fd};
 }
 
 bool send_all(int fd, std::string_view bytes) {
@@ -181,8 +179,8 @@ std::string HttpRequest::header(std::string_view name) const {
 }
 
 std::expected<std::unique_ptr<FakeProvider>, std::string> FakeProvider::start(Responder responder) {
-    const int fd = cloexec(::socket(AF_INET, SOCK_STREAM, 0));
-    if (fd < 0) {
+    auto listener = cloexec(::socket(AF_INET, SOCK_STREAM, 0));
+    if (!listener) {
         return std::unexpected(std::format("socket: {}", std::generic_category().message(errno)));
     }
     sockaddr_in addr{};
@@ -192,42 +190,24 @@ std::expected<std::unique_ptr<FakeProvider>, std::string> FakeProvider::start(Re
     socklen_t len = sizeof addr;
     // sockaddr_in → sockaddr is the documented BSD sockets idiom; no other way to call bind.
     auto* const sa = reinterpret_cast<sockaddr*>(&addr); // NOLINT(*-reinterpret-cast)
-    if (::bind(fd, sa, sizeof addr) != 0 || ::listen(fd, 64) != 0 ||
-        ::getsockname(fd, sa, &len) != 0) {
-        const auto err =
-            std::format("bind/listen 127.0.0.1:0: {}", std::generic_category().message(errno));
-        ::close(fd);
-        return std::unexpected(err);
-    }
-    std::array<int, 2> wake{-1, -1}; // a byte in it stays: every loop sees it
-    if (os::pipe2(wake.data(), O_CLOEXEC) != 0) {
-        const auto err = std::format("pipe: {}", std::generic_category().message(errno));
-        ::close(fd);
-        return std::unexpected(err);
+    if (::bind(listener.get(), sa, sizeof addr) != 0 || ::listen(listener.get(), 64) != 0 ||
+        ::getsockname(listener.get(), sa, &len) != 0) {
+        return std::unexpected(
+            std::format("bind/listen 127.0.0.1:0: {}", std::generic_category().message(errno)));
     }
     return std::unique_ptr<FakeProvider>(
-        new FakeProvider(fd, wake, ntohs(addr.sin_port), std::move(responder)));
+        new FakeProvider(std::move(listener), ntohs(addr.sin_port), std::move(responder)));
 }
 
-FakeProvider::FakeProvider(int listen_fd,
-                           std::array<int, 2> wake,
-                           std::uint16_t port,
-                           Responder responder)
-    : listen_fd_(listen_fd)
-    , wake_fd_(wake[0])
-    , wake_write_(wake[1])
+FakeProvider::FakeProvider(os::Fd listener, std::uint16_t port, Responder responder)
+    : listener_(std::move(listener))
     , port_(port)
     , responder_(std::move(responder))
     , acceptor_([this] { accept_loop(); }) {
 }
 
 FakeProvider::~FakeProvider() {
-    stopping_ = true;
-    const std::uint64_t one = 1;
-    if (::write(wake_write_, &one, sizeof one) != sizeof one) {
-        // Every loop also checks stopping_ after its poll; shutdown below unblocks reads.
-        std::perror("e2e: fake provider wake");
-    }
+    stop_.stop();
     acceptor_.join();
     {
         const std::scoped_lock lock(mutex_);
@@ -238,9 +218,6 @@ FakeProvider::~FakeProvider() {
     for (auto& t : threads_) {
         t.join(); // each worker closed its own socket on the way out
     }
-    ::close(listen_fd_);
-    ::close(wake_fd_);
-    ::close(wake_write_);
 }
 
 std::string FakeProvider::base_url() const {
@@ -273,35 +250,35 @@ std::string FakeProvider::refusals_text() const {
 }
 
 void FakeProvider::accept_loop() {
-    while (!stopping_ && wait_readable(listen_fd_, wake_fd_)) {
-        const int fd = cloexec(::accept(listen_fd_, nullptr, nullptr));
-        if (fd < 0) {
+    while (wait_readable(listener_.get(), stop_.fd())) {
+        auto connection = cloexec(::accept(listener_.get(), nullptr, nullptr));
+        if (!connection) {
             continue;
         }
         const std::scoped_lock lock(mutex_);
-        conns_.push_back(fd);
-        threads_.emplace_back([this, fd] { serve(fd); });
+        conns_.push_back(connection.get());
+        threads_.emplace_back(&FakeProvider::serve, this, std::move(connection));
     }
 }
 
-void FakeProvider::serve(int fd) {
-    serve_requests(fd);
+void FakeProvider::serve(os::Fd connection) {
+    serve_requests(connection.get());
     // Close as soon as the connection is done (a client waiting for EOF after
     // `Connection: close` sees it now); under the lock, so the destructor never shuts down an fd
     // number that was closed and reused.
     const std::scoped_lock lock(mutex_);
-    std::erase(conns_, fd);
-    ::close(fd);
+    std::erase(conns_, connection.get());
+    connection.reset();
 }
 
 void FakeProvider::serve_requests(int fd) {
     std::string buf;
     std::array<char, 16384> chunk{};
-    while (!stopping_) {
+    for (;;) {
         // Head.
         std::size_t head_end = std::string::npos;
         while ((head_end = buf.find("\r\n\r\n")) == std::string::npos) {
-            if (buf.size() > kMaxRequest || !wait_readable(fd, wake_fd_)) {
+            if (buf.size() > kMaxRequest || !wait_readable(fd, stop_.fd())) {
                 return;
             }
             const auto n = ::recv(fd, chunk.data(), chunk.size(), 0);
@@ -328,7 +305,7 @@ void FakeProvider::serve_requests(int fd) {
             return;
         }
         while (buf.size() < length) {
-            if (!wait_readable(fd, wake_fd_)) {
+            if (!wait_readable(fd, stop_.fd())) {
                 return;
             }
             const auto n = ::recv(fd, chunk.data(), chunk.size(), 0);
@@ -371,7 +348,7 @@ void FakeProvider::serve_requests(int fd) {
         if (res.reset_after > 0) {
             if (send_all(fd, std::string_view{res.body}.substr(0, res.reset_after))) {
                 const auto give_up = std::chrono::steady_clock::now() + std::chrono::seconds{10};
-                pollfd wake{.fd = wake_fd_, .events = POLLIN, .revents = 0};
+                pollfd wake{.fd = stop_.fd(), .events = POLLIN, .revents = 0};
                 while (!client_read_all(fd) && std::chrono::steady_clock::now() < give_up &&
                        ::poll(&wake, 1, 1) == 0) {
                 }
@@ -389,7 +366,7 @@ void FakeProvider::serve_requests(int fd) {
             }
             body.remove_prefix(cut);
             if (!body.empty()) {
-                pollfd wake{.fd = wake_fd_, .events = POLLIN, .revents = 0};
+                pollfd wake{.fd = stop_.fd(), .events = POLLIN, .revents = 0};
                 if (::poll(&wake, 1, static_cast<int>(res.event_gap.count())) != 0) {
                     return; // stopping
                 }

@@ -1,0 +1,324 @@
+isocline: an older line that is changed leaves the draft alone, and the application can add older
+lines while the editor runs.
+Applies after wake.patch.
+
+Why: upstream has one place for what was changed, the newest entry, which is the draft's. ↑ to an
+older line, one key typed into it, and the draft was gone (docs/idea/10-ui.md § Implementation). And
+lol reads the lines of earlier sessions only at the first ↑, when the editor is at work.
+
+What: each line that is left changed is remembered for as long as this readline lasts, the draft
+like the others, and the history itself has only what was entered. Esc on an older line goes back to
+the draft; on the draft it clears it, as before. What is changed is told by its text, so a draft
+that an undo took back is kept, too. A wake handler that stops the editor on an older line gets the
+draft back behind it. A step passes over a line that is the same as the one that stands there: with
+the draft no longer in the history, its double is. `ic_history_add_older(entry)` adds an entry
+behind the oldest one, unless it is there or there is no room: the entries keep their places,
+counted from the newest.
+
+diff --git a/include/isocline.h b/include/isocline.h
+index f497e52e..88813635 100644
+--- a/include/isocline.h
++++ b/include/isocline.h
+@@ -140,6 +140,10 @@ void ic_history_clear(void);
+ /// Add an entry to the history
+ void ic_history_add( const char* entry );
+ 
++/// Add an entry behind the oldest one, also from a key handler: what is being edited, and where in
++/// the history it stands, stay. Nothing happens when it is there already, or when there is no room.
++void ic_history_add_older( const char* entry );
++
+ /// \}
+ 
+ //--------------------------------------------------------------
+diff --git a/src/editline.c b/src/editline.c
+index 50290bda..928be8a8 100644
+--- a/src/editline.c
++++ b/src/editline.c
+@@ -23,6 +23,14 @@
+ 
+ 
+ 
++// A line of the history as it was changed on this prompt. It is gone with the prompt: the history
++// itself has only what was entered.
++typedef struct histedit_s {
++  struct histedit_s* next;
++  ssize_t       idx;
++  const char*   text;
++} histedit_t;
++
+ // editor state
+ typedef struct editor_s {
+   stringbuf_t*  input;        // current user input
+@@ -33,9 +41,9 @@ typedef struct editor_s {
+   ssize_t       cur_rows;     // current used rows to display our content (including extra content)
+   ssize_t       cur_row;      // current row that has the cursor (0 based, relative to the prompt)
+   ssize_t       termw;
+-  bool          modified;     // has a modification happened? (used for history navigation for example)  
+   bool          disable_undo; // temporarily disable auto undo (for history search)
+-  ssize_t       history_idx;  // current index in the history 
++  ssize_t       history_idx;  // current index in the history (0: the draft)
++  histedit_t*   edits;        // the lines that were changed, the draft too
+   editstate_t*  undo;         // undo buffer  
+   editstate_t*  redo;         // redo buffer
+   const char*   prompt_text;  // text of the prompt before the prompt marker    
+@@ -98,7 +106,6 @@ static void editor_restore(editor_t* eb, editstate_t** from, editstate_t** to )
+   if (!editstate_restore( eb->mem, from, &input, &eb->pos )) return;
+   sbuf_replace( eb->input, input );
+   mem_free(eb->mem, input);
+-  eb->modified = false;
+ }
+ 
+ static void editor_undo_restore(editor_t* eb, bool with_redo ) {
+@@ -107,13 +114,11 @@ static void editor_undo_restore(editor_t* eb, bool with_redo ) {
+ 
+ static void editor_redo_restore(editor_t* eb ) {
+   editor_restore(eb, &eb->redo, &eb->undo);
+-  eb->modified = false;
+ }
+ 
+ static void editor_start_modify(editor_t* eb ) {
+   editor_undo_capture(eb);
+   editstate_done(eb->mem, &eb->redo);  // clear redo
+-  eb->modified = true;
+ }
+ 
+ 
+@@ -864,7 +869,6 @@ static char* edit_line( ic_env_t* env, const char* prompt_text )
+   eb.pos      = 0;
+   eb.cur_rows = 1; 
+   eb.cur_row  = 0; 
+-  eb.modified = false;  
+   eb.prompt_text   = (prompt_text != NULL ? prompt_text : "");
+   eb.history_idx   = 0;  
+   editstate_init(&eb.undo);
+@@ -889,9 +893,14 @@ static char* edit_line( ic_env_t* env, const char* prompt_text )
+   if (env->kept_input != NULL) {
+     sbuf_replace(eb.input, env->kept_input);
+     eb.pos = env->kept_pos;
+-    eb.modified = true;
+     mem_free(env->mem, env->kept_input);
+     env->kept_input = NULL;
++    if (env->kept_draft != NULL) {    // it goes on as the newest line, changed
++      edit_history_set(&eb, 0, env->kept_draft);
++      mem_free(env->mem, env->kept_draft);
++      env->kept_draft = NULL;
++      eb.history_idx = 1;
++    }
+     edit_refresh(env, &eb);
+   }
+ 
+@@ -955,6 +964,9 @@ static char* edit_line( ic_env_t* env, const char* prompt_text )
+       if (sbuf_len(eb.input) > 0) {
+         env->kept_input = sbuf_strdup(eb.input);
+         env->kept_pos = eb.pos;
++        if (eb.history_idx > 0) {
++          env->kept_draft = mem_strdup(env->mem, edit_history_entry(env, &eb, 0));
++        }
+       }
+       sbuf_clear(eb.input);           // it is not what was entered: it leaves the rows, too
+       eb.pos = 0;
+@@ -1009,7 +1021,12 @@ static char* edit_line( ic_env_t* env, const char* prompt_text )
+     }
+     else if (c == KEY_ESC) {
+       if (eb.pos == 0 && editor_pos_is_at_end(&eb)) break;  // ESC on empty input returns with empty input
+-      edit_delete_all(env,&eb);      // otherwise delete the current input
++      if (eb.history_idx > 0) {
++        edit_history_draft(env,&eb); // an older line gives way to the draft
++      }
++      else {
++        edit_delete_all(env,&eb);    // otherwise delete the current input
++      }
+       // edit_delete_line(env,&eb);  // otherwise delete the current line
+     }
+     else if (c == KEY_BELL /* ^G */ || c == KEY_CTRL_C) {
+@@ -1196,6 +1213,7 @@ static char* edit_line( ic_env_t* env, const char* prompt_text )
+   // free resources 
+   editstate_done(env->mem, &eb.undo);
+   editstate_done(env->mem, &eb.redo);
++  edit_history_done(&eb);
+   attrbuf_free(eb.attrs);
+   attrbuf_free(eb.attrs_extra);
+   sbuf_free(eb.input);
+diff --git a/src/editline_history.c b/src/editline_history.c
+index dd23b5ce..318c7835 100644
+--- a/src/editline_history.c
++++ b/src/editline_history.c
+@@ -9,20 +9,76 @@
+ // History search: this file is included in editline.c
+ //-------------------------------------------------------------
+ 
++// Remember `text` as what line `idx` of the history is on this prompt.
++static void edit_history_set(editor_t* eb, ssize_t idx, const char* text)
++{
++  histedit_t* e = eb->edits;
++  while (e != NULL && e->idx != idx) { e = e->next; }
++  if (e == NULL) {
++    e = mem_zalloc_tp(eb->mem, histedit_t);
++    if (e == NULL) return;
++    e->idx = idx;
++    e->next = eb->edits;
++    eb->edits = e;
++  }
++  mem_free(eb->mem, e->text);
++  e->text = mem_strdup(eb->mem, text);
++}
++
++// Line `idx` as it was left on this prompt, else as it was entered. NULL when there is none.
++static const char* edit_history_entry(ic_env_t* env, editor_t* eb, ssize_t idx)
++{
++  for (const histedit_t* e = eb->edits; e != NULL; e = e->next) {
++    if (e->idx == idx) return e->text;
++  }
++  return history_get(env->history, idx);
++}
++
++// Before another line takes its place: what stands on the prompt, when it was changed.
++static void edit_history_keep(ic_env_t* env, editor_t* eb)
++{
++  const char* entry = edit_history_entry(env, eb, eb->history_idx);
++  if (entry == NULL || strcmp(entry, sbuf_string(eb->input)) != 0) {
++    edit_history_set(eb, eb->history_idx, sbuf_string(eb->input));
++  }
++}
++
++static void edit_history_done(editor_t* eb)
++{
++  while (eb->edits != NULL) {
++    histedit_t* next = eb->edits->next;
++    mem_free(eb->mem, eb->edits->text);
++    mem_free(eb->mem, eb->edits);
++    eb->edits = next;
++  }
++}
++
++// Leave the history: the draft stands there again, as it was left.
++static void edit_history_draft(ic_env_t* env, editor_t* eb)
++{
++  editor_start_modify(eb);
++  const char* draft = edit_history_entry(env, eb, 0);
++  sbuf_replace(eb->input, (draft == NULL ? "" : draft));
++  eb->pos = sbuf_len(eb->input);
++  eb->history_idx = 0;
++  edit_refresh(env, eb);
++}
++
+ static void edit_history_at(ic_env_t* env, editor_t* eb, int ofs ) 
+ {
+-  if (eb->modified) { 
+-    history_update(env->history, sbuf_string(eb->input)); // update first entry if modified
+-    eb->history_idx = 0;          // and start again 
+-    eb->modified = false;    
++  edit_history_keep(env, eb);
++  ssize_t idx = eb->history_idx + ofs;
++  const char* entry = edit_history_entry(env, eb, idx);
++  while (idx > 0 && entry != NULL && strcmp(entry, sbuf_string(eb->input)) == 0) {
++    idx += ofs;   // the same line again (a draft that was entered before) would look like no step
++    entry = edit_history_entry(env, eb, idx);
+   }
+-  const char* entry = history_get(env->history,eb->history_idx + ofs);
+   // debug_msg( "edit: history: at: %d + %d, found: %s\n", eb->history_idx, ofs, entry);
+   if (entry == NULL) {
+     term_beep(env->term);
+   }
+   else {
+-    eb->history_idx += ofs;
++    eb->history_idx = idx;
+     sbuf_replace(eb->input, entry);
+     if (ofs > 0) {
+       // at end of first line when scrolling up
+@@ -89,12 +145,7 @@ static void edit_history_search(ic_env_t* env, editor_t* eb, char* initial ) {
+     return;
+   }
+ 
+-  // update history
+-  if (eb->modified) { 
+-    history_update(env->history, sbuf_string(eb->input)); // update first entry if modified
+-    eb->history_idx = 0;               // and start again 
+-    eb->modified = false;
+-  }
++  edit_history_keep(env, eb);
+ 
+   // set a search prompt and remember the previous state
+   editor_undo_capture(eb);
+@@ -175,7 +226,6 @@ again:
+     editor_undo_forget(eb);
+     sbuf_replace( eb->input, hentry );
+     eb->pos = sbuf_len(eb->input);
+-    eb->modified = false;
+     eb->history_idx = hidx;
+   }  
+   else if (c == KEY_BACKSP || c == KEY_CTRL_Z) {
+diff --git a/src/env.h b/src/env.h
+index de5aa7fb..74551eb7 100644
+--- a/src/env.h
++++ b/src/env.h
+@@ -41,6 +41,7 @@ struct ic_env_s {
+   void*           wake_handler_arg; // user state for the wake handler.
+   char*           kept_input;       // the input a wake handler stopped the editor on; NULL otherwise
+   ssize_t         kept_pos;         // and the cursor in it
++  char*           kept_draft;       // the draft, when that input was an older line; NULL otherwise
+   char*           key_input;        // set by ic_set_input from a key handler; NULL otherwise
+   ic_paste_handler_fun_t* paste_handler; // paste callback, says what a paste inserts
+   void*           paste_handler_arg; // user state for the paste handler.
+diff --git a/src/history.c b/src/history.c
+index 08d961d8..1007669a 100644
+--- a/src/history.c
++++ b/src/history.c
+@@ -96,6 +96,21 @@ ic_private bool history_push( history_t* h, const char* entry ) {
+ }
+ 
+ 
++// Add `entry` as the oldest one: what stands in the history keeps its place, counted from the newest.
++ic_private void history_push_older( history_t* h, const char* entry ) {
++  if (h->count >= h->len || entry==NULL) return;
++  for( ssize_t i = 0; i < h->count; i++) {
++    if (strcmp(h->elems[i],entry) == 0) return;
++  }
++  const char* copy = mem_strdup(h->mem,entry);
++  if (copy == NULL) return;
++  for( ssize_t i = h->count; i > 0; i--) {
++    h->elems[i] = h->elems[i-1];
++  }
++  h->elems[0] = copy;
++  h->count++;
++}
++
+ static void history_remove_last_n( history_t* h, ssize_t n ) {
+   if (n <= 0) return;
+   if (n > h->count) n = h->count;
+diff --git a/src/history.h b/src/history.h
+index 76a37160..38b81ab2 100644
+--- a/src/history.h
++++ b/src/history.h
+@@ -29,6 +29,7 @@ ic_private void     history_save( const history_t* h );
+ 
+ ic_private bool     history_push( history_t* h, const char* entry );
+ ic_private bool     history_update( history_t* h, const char* entry );
++ic_private void     history_push_older( history_t* h, const char* entry );
+ ic_private const char* history_get( const history_t* h, ssize_t n );
+ ic_private void     history_remove_last(history_t* h);
+ 
+diff --git a/src/isocline.c b/src/isocline.c
+index 4c3897dc..630955b5 100644
+--- a/src/isocline.c
++++ b/src/isocline.c
+@@ -226,6 +226,11 @@ ic_public void ic_history_add( const char* entry ) {
+   history_push( env->history, entry );
+ }
+ 
++ic_public void ic_history_add_older( const char* entry ) {
++  ic_env_t* env = ic_get_env(); if (env==NULL) return;
++  history_push_older( env->history, entry );
++}
++
+ ic_public void ic_history_clear(void) {
+   ic_env_t* env = ic_get_env(); if (env==NULL) return;
+   history_clear(env->history);
+@@ -553,6 +558,7 @@ static void ic_env_free(ic_env_t* env) {
+   mem_free(env->mem, env->auto_braces);
+   mem_free(env->mem, env->key_input);
+   mem_free(env->mem, env->kept_input);
++  mem_free(env->mem, env->kept_draft);
+   env->prompt_marker = NULL;
+ 
+   // and deallocate ourselves

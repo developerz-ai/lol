@@ -1,0 +1,300 @@
+// Tabs, panes and what `exit` does, as a browser runs them, over xterm without a screen.
+import { expect, test } from '@ultimat3/testing';
+import { browser } from '../../../test/browser';
+import { type Driver, describeStage } from '../../../test/stage';
+import { ROOMY } from '../parts/media';
+
+const TASK = 'home/1';
+const SHELL = 'home/6';
+const HTOP = 'home/9';
+
+const about = (it: Driver) => {
+  const tabs = () => [...it.page().all('[role="tab"]')].map((tab) => tab.textContent);
+  /** The panes that are seen, and which of them has the keys. */
+  const panes = () =>
+    [...it.page().all('[data-pane]')]
+      .filter((pane) => !pane.hasAttribute('hidden'))
+      .map((pane) => pane.getAttribute('data-pane'));
+  return {
+    tabs,
+    panes,
+    choose: async (words: string) => {
+      const tab = [...it.page().all('[role="tab"]')].find((each) => each.textContent === words);
+      if (tab === undefined) expect.unreachable(`no tab ${words}: ${tabs().join()}`);
+      it.page().fire(tab, 'click');
+      await it.settle();
+    },
+    /** Gives every terminal that waits for it a room, as a browser does at the first drawing. */
+    layOut: async () => {
+      for (const place of it.page().all('[data-state] > div')) {
+        it.page().resize(place, { width: 600, height: 300 });
+      }
+      await it.settle();
+    },
+  };
+};
+
+const task = browser();
+describeStage(
+  'terminal',
+  (it) => {
+    const { tabs, panes, choose, layOut } = about(it);
+
+    test('a split that is refused says why and leaves the page as it was', async () => {
+      await it.until(() => task.fake.terminals.length === 1);
+      it.stage().answer('session.start', () => {
+        throw it.stage().refuse({ code: 'offline', message: 'box-1 does not answer.' });
+      });
+      await it.press('Split to the right');
+      expect(it.text()).toContain('box-1 does not answer.');
+      expect(tabs()).toEqual(['Agent', 'Terminal', 'Shell']);
+      expect(panes()).toEqual(['term']);
+      const { dir } = it.stage().deck.session(TASK) ?? {};
+      expect(it.asked('session.start')).toEqual([
+        { box: 'home/box-1', dir, kind: 'shell', beside: TASK },
+      ]);
+    });
+
+    test('going from tab to tab makes no terminal anew', async () => {
+      await choose('Shell');
+      expect(it.stage().nav.place()).toMatchObject({ tab: SHELL });
+      await it.until(() => task.fake.terminals.length === 2);
+      await choose('Agent');
+      expect(it.stage().nav.place()).toEqual({ at: 'session', session: TASK });
+      await choose('Shell');
+      expect(task.fake.terminals.map(({ disposed }) => disposed)).toEqual([false, false]);
+    });
+
+    test('a key splits from inside a terminal, in the folder that one is in now', async () => {
+      it.stage().answer('session.start', it.stage().usual('session.start'));
+      expect(task.hold('R').defaultPrevented).toBe(true);
+      await it.until(() => panes().length === 2 && !panes().includes('new:2'));
+      const [left, fresh] = panes();
+      expect(left).toBe(SHELL);
+      expect(it.stage().nav.place()).toMatchObject({ session: TASK, tab: fresh ?? '' });
+      expect(it.asked('session.start').at(-1)).toMatchObject({ like: SHELL, beside: TASK });
+      expect(tabs()).toEqual(['Agent', 'Terminal', 'Shell | Shell 2']);
+      // The one that was there is the same.
+      await it.until(() => task.fake.terminals.length === 3);
+      expect(task.fake.terminals[1]?.disposed).toBe(false);
+      expect(it.kept.get('lol.desks')).toContain(fresh ?? 'nothing');
+      expect(it.page().find('[role="separator"]')?.getAttribute('aria-valuenow')).toBe('50');
+    });
+
+    test('keys and the line itself move the focus and the size', async () => {
+      const share = () => it.page().find('[role="separator"]')?.getAttribute('aria-valuenow');
+      task.hold('ArrowLeft');
+      await it.settle();
+      expect(it.stage().nav.place()).toMatchObject({ tab: SHELL });
+      task.hold('+');
+      await it.settle();
+      expect(share()).toBe('55');
+      await it.key('[role="separator"]', 'ArrowRight');
+      expect(share()).toBe('57');
+      expect(await it.key('[role="separator"]', 'ArrowUp')).toBe(false);
+      it.page().fire('[role="separator"]', 'dblclick');
+      await it.settle();
+      expect(share()).toBe('50');
+    });
+
+    test('exit closes the pane at once, whatever the last command said', async () => {
+      await layOut();
+      const fresh = panes()[1] ?? '';
+      task.hold('ArrowRight');
+      await it.until(() => it.stage().term(fresh) !== undefined);
+      task.fake.terminals[2]?.input('\r');
+      it.stage().term(fresh)?.end(undefined, 127);
+      await it.settle();
+      expect(panes()).toEqual([SHELL]);
+      expect(it.stage().nav.place()).toMatchObject({ tab: SHELL });
+      expect(tabs()).toEqual(['Agent', 'Terminal', 'Shell']);
+      expect(it.asked('session.close').at(-1)).toEqual({ session: fresh });
+    });
+
+    test('a shell that broke stays with its reason, and Enter starts one in its place', async () => {
+      await it.until(() => it.stage().term(SHELL) !== undefined);
+      it.stage().term(SHELL)?.end(undefined, 137);
+      it.stage().drop(SHELL);
+      await it.settle();
+      expect(tabs()).toEqual(['Agent', 'Terminal', 'Shell']);
+      expect(it.text('[role="alert"]')).toContain('killed (code 137)');
+      task.fake.terminals[1]?.input('\r');
+      await it.until(() => it.page().find('[role="alert"]') === null);
+      expect(it.asked('session.start').at(-1)).toMatchObject({ like: SHELL });
+      expect(tabs()).toEqual(['Agent', 'Terminal', 'Shell']);
+      expect(it.stage().nav.place()).not.toMatchObject({ tab: SHELL });
+    });
+
+    test('a line that is moved takes no key from it, and tells the server no size', async () => {
+      const count = task.fake.terminals.length;
+      task.hold('R');
+      await it.until(() => panes().length === 2 && !panes().some((id) => id?.startsWith('new:')));
+      await it.until(() => task.fake.terminals.length > count);
+      await layOut();
+      await it.until(() => it.stage().term(panes()[1] ?? '') !== undefined);
+      const seen = () => [it.stage().sizes.length, task.fake.terminals.map((one) => one.focused)];
+      const before = seen();
+      for (let round = 0; round < 4; round += 1) await it.key('[role="separator"]', 'ArrowLeft');
+      expect(it.page().find('[role="separator"]')?.getAttribute('aria-valuenow')).toBe('42');
+      expect(seen()).toEqual(before);
+      // Nor does a server that says how it is.
+      it.stage().setBox('home/box-1', { name: 'box-1' });
+      await it.settle();
+      expect(seen()).toEqual(before);
+    });
+
+    test('closed through the question, the next one has the keys', async () => {
+      const [left = '', right = ''] = panes().map((id) => id ?? '');
+      it.stage().set(right, { runs: 'htop' });
+      await it.settle();
+      const next = task.fake.terminals.at(-2);
+      if (next === undefined) expect.unreachable('two terminals');
+      // As in a browser: what lies under an open dialog takes no focus.
+      let given = 0;
+      const focus = next.focus.bind(next);
+      next.focus = () => {
+        focus();
+        if (it.page().find('dialog') === null) given += 1;
+      };
+      await it.press('Close htop');
+      await it.press('Close the terminal');
+      await it.until(() => it.page().find('dialog') === null);
+      expect(panes()).toEqual([left]);
+      expect(given).toBeGreaterThan(0);
+    });
+
+    test('after Enter it asks until the server was looked at again: a program may run by now', async () => {
+      const [id = ''] = panes().map((pane) => pane ?? '');
+      const look = async (at: number): Promise<void> => {
+        const { vitals } = it.stage().deck.box('home/box-1') ?? {};
+        if (vitals === undefined) expect.unreachable('box-1 has numbers');
+        it.stage().setBox('home/box-1', { vitals: { ...vitals, at } });
+        await it.settle();
+      };
+      expect(it.stage().watched()).toContain('home/box-1');
+      task.fake.terminals.at(-2)?.input('bun run build\r');
+      const closed = it.asked('session.close').length;
+      // The first look may have begun before the key.
+      for (const at of [1, 2]) {
+        task.hold('X');
+        await it.until(() => it.page().find('dialog') !== null);
+        expect(it.text('dialog')).toContain('What runs in it ends.');
+        await it.press('Keep it');
+        await it.until(() => it.page().find('dialog') === null);
+        await look(at);
+      }
+      expect(it.asked('session.close')).toHaveLength(closed);
+      expect(panes()).toEqual([id]);
+    });
+
+    test('one at its prompt closes at a press; where something runs it asks', async () => {
+      const place = it.stage().nav.place();
+      const id = place.at === 'session' ? (place.tab ?? '') : '';
+      it.stage().set(id, { runs: 'htop' });
+      await it.settle();
+      expect(tabs()).toEqual(['Agent', 'Terminal', 'htop']);
+      const closed = it.asked('session.close').length;
+      await it.press('Close htop');
+      expect(it.text('dialog')).toContain('What runs in it ends.');
+      expect(it.asked('session.close')).toHaveLength(closed);
+      await it.press('Keep it');
+      it.stage().set(id, { runs: null });
+      await it.settle();
+      task.hold('X');
+      await it.settle();
+      expect(it.asked('session.close').at(-1)).toEqual({ session: id });
+      expect(tabs()).toEqual(['Agent', 'Terminal']);
+      // Back to what was in front before it.
+      expect(panes()).toEqual(['agent']);
+    });
+  },
+  { globals: task.globals, media: [ROOMY] },
+);
+
+const server = browser();
+describeStage(
+  'shells',
+  (it) => {
+    const { tabs, panes, layOut } = about(it);
+
+    test('the terminals of a server have one page: another one is a tab of it', async () => {
+      await it.until(() => server.fake.terminals.length === 1);
+      expect(it.text('main h1')).toBe('box-2');
+      expect(it.text('main header')).toContain('htop · /home/me');
+      expect(tabs()).toEqual(['htop']);
+      await it.press('New terminal (Alt Shift T)');
+      await it.until(() => server.fake.terminals.length === 2);
+      expect(server.fake.terminals[0]?.disposed).toBe(false);
+      expect(it.asked('session.start')).toEqual([
+        { box: 'home/box-2', dir: '/home/me', kind: 'shell', like: HTOP },
+      ]);
+      expect(tabs()).toHaveLength(2);
+    });
+
+    test('a tmux of somebody else is looked at: no agent, and nothing here ends it', async () => {
+      const place = it.stage().nav.place();
+      it.stage().set(HTOP, { external: true });
+      it.stage().nav.go({ at: 'session', session: HTOP }, { replace: true });
+      await it.settle();
+      expect(panes()).toEqual([HTOP]);
+      expect(it.text('main')).not.toContain('Agent');
+      expect(it.button('Close htop')).toBeUndefined();
+      server.hold('X');
+      await it.settle();
+      expect(it.page().find('dialog')).toBeNull();
+      expect(it.asked('session.close')).toEqual([]);
+      it.stage().set(HTOP, { external: false });
+      await it.settle();
+      expect(it.button('Close htop')).toBeDefined();
+      it.stage().nav.go(place, { replace: true });
+    });
+
+    test('after the last one is where one came from', async () => {
+      await layOut();
+      for (const shell of [panes()[0] ?? '', HTOP]) {
+        await it.until(() => it.stage().term(shell) !== undefined);
+        it.stage().term(shell)?.end(undefined, 0);
+        await it.settle();
+        await layOut();
+      }
+      expect(it.stage().nav.place()).toEqual({ at: 'fleet' });
+    });
+  },
+  { globals: server.globals, media: [ROOMY] },
+);
+
+const phone = browser();
+describeStage(
+  'terminal-phone',
+  (it) => {
+    const { tabs, panes, choose } = about(it);
+
+    test('on a phone every pane is a tab, and nothing is split', async () => {
+      await it.until(() => tabs().length === 3);
+      expect(tabs()).toEqual(['Agent', 'Terminal', 'Shell']);
+      expect(panes()).toEqual(['term']);
+      expect(it.button('Split to the right')).toBeUndefined();
+      phone.hold('R');
+      await it.settle();
+      expect(it.asked('session.start')).toEqual([]);
+      const seen: (string | null)[] = [];
+      for (const tab of it.page().all('[role="tab"]')) {
+        Object.assign(tab, { scrollIntoView: () => seen.push(tab.textContent) });
+      }
+      await choose('Shell');
+      expect(panes()).toEqual([SHELL]);
+      expect(it.page().find('[role="separator"]')).toBeNull();
+      // Of many tabs the one in front may lie beyond the edge.
+      expect(seen).toEqual(['Shell']);
+    });
+  },
+  {
+    globals: phone.globals,
+    media: ['(pointer: coarse)'],
+    kept: {
+      'lol.desks': JSON.stringify([
+        [TASK, [{ way: 'row', at: 0.5, first: 'term', second: SHELL }]],
+      ]),
+    },
+  },
+);

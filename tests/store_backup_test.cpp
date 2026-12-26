@@ -5,10 +5,10 @@
 #include <SQLiteCpp/Database.h>
 #include <catch2/catch_test_macros.hpp>
 
+#include <atomic>
 #include <chrono>
 #include <filesystem>
 #include <set>
-#include <stop_token>
 #include <string>
 #include <thread>
 
@@ -60,14 +60,37 @@ TEST_CASE("backup: a program that begins to write in the middle tears no copy",
     open(file).exec("PRAGMA journal_mode=WAL; CREATE TABLE t(v, fill);"
                     "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 2000)"
                     "INSERT INTO t SELECT 0, zeroblob(12000) FROM n");
-    const std::jthread program([&file](const std::stop_token& stop) {
-        while (!stop.stop_requested()) {
-            open(file).exec(
-                "PRAGMA synchronous=OFF; UPDATE t SET v = v + 1 WHERE rowid IN (1, 2000)");
-            std::this_thread::sleep_for(60ms); // closed: the file lies there alone
+    // It writes a few times for each copy, then waits for the next one: however slow the machine,
+    // a copy that met a write finds the file alone in the end.
+    constexpr int kOver = -1;
+    std::atomic<int> copies = 0;
+    const std::jthread program([&file, &copies] {
+        for (int seen = 0;;) {
+            copies.wait(seen);
+            seen = copies;
+            if (seen == kOver) {
+                return;
+            }
+            for (int n = 0; n < 3; ++n) {
+                open(file).exec(
+                    "PRAGMA synchronous=OFF; UPDATE t SET v = v + 1 WHERE rowid IN (1, 2000)");
+                std::this_thread::sleep_for(3ms); // closed: the file lies there alone
+            }
         }
     });
+
+    struct Ends { // the program, also when a check below throws
+        std::atomic<int>& copies;
+
+        ~Ends() {
+            copies = kOver;
+            copies.notify_one();
+        }
+    } const ends{copies};
+
     for (int i = 0; i < 25; ++i) {
+        copies = i + 1;
+        copies.notify_one();
         const auto to = dir.path() / ("copy" + std::to_string(i));
         const auto copied = back_up(file, to, 10s);
         INFO((copied ? "" : copied.error().message));

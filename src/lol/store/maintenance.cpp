@@ -8,15 +8,18 @@
 #include "lol/store/sessions.hpp"
 #include "lol/store/sql.hpp"
 
+#include <dirent.h>
 #include <fcntl.h>
 #include <sqlite3.h>
 #include <sys/stat.h>
 
 #include <algorithm>
 #include <array>
+#include <cerrno>
 #include <charconv>
 #include <format>
 #include <iterator>
+#include <memory>
 #include <optional>
 #include <set>
 #include <string>
@@ -88,10 +91,11 @@ struct Swept {
     std::string why{}; // of the first of them
 };
 
-// Deletes entries older than `cutoff` under `root`, then empty dirs below it, except `exempt`
-// files. Never follows a directory symlink nor enters a mount, so nothing outside `root` is
-// reachable. A file that cannot go (a container's, written as root) stops nothing. A stop request
-// ends the walk before anything is deleted.
+// Deletes entries older than `cutoff` under `root`, except `exempt` files, then the empty dirs that
+// are as old or that this emptied: a fresh one is a running lol's, which writes into it next. Never
+// follows a directory symlink nor enters a mount, so nothing outside `root` is reachable. A file
+// that cannot go (a container's, written as root) stops nothing. A stop request ends the walk
+// before anything is deleted.
 Result<void> sweep_old(const fs::path& root,
                        TimePoint cutoff,
                        const std::set<std::string, std::less<>>& exempt,
@@ -103,8 +107,15 @@ Result<void> sweep_old(const fs::path& root,
     }
     const config::Fd top{::open(root.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)};
     const auto mount = top ? config::mount_id(top.get()) : config::MountId{};
+
+    struct Dir {
+        fs::path path;
+        bool old = false;
+    };
+
     std::vector<fs::path> files;
-    std::vector<fs::path> dirs;
+    std::vector<Dir> dirs;
+    std::set<fs::path> emptied; // something in it went
     // An unreadable directory below (EACCES) is skipped: one of them must not stop the cleaning of
     // everything else for good.
     for (fs::recursive_directory_iterator
@@ -125,7 +136,8 @@ Result<void> sweep_old(const fs::path& root,
                 it.disable_recursion_pending(); // mounted here from elsewhere: not lol's scratch
                 continue;
             }
-            dirs.push_back(it->path());
+            const auto at = modified(it->path());
+            dirs.push_back({.path = it->path(), .old = at && *at < cutoff});
         } else if (const auto at = modified(it->path());
                    at && *at < cutoff && !exempt.contains(it->path().string())) {
             files.push_back(it->path());
@@ -138,17 +150,19 @@ Result<void> sweep_old(const fs::path& root,
         fs::remove(file, ec); // gone since the walk is as good
         if (!ec) {
             ++swept.removed;
+            emptied.insert(file.parent_path());
         } else if (swept.left++ == 0) {
             swept.why = std::format("cannot remove {}: {}", file.string(), ec.message());
         }
     }
     // Deepest first, so a dir emptied by its children's removal goes too.
-    std::ranges::sort(dirs, std::ranges::greater{}, [](const fs::path& p) {
-        return std::ranges::distance(p.begin(), p.end());
+    std::ranges::sort(dirs, std::ranges::greater{}, [](const Dir& d) {
+        return std::ranges::distance(d.path.begin(), d.path.end());
     });
-    for (const fs::path& dir : dirs) {
-        if (fs::is_empty(dir, ec) && !ec) {
-            fs::remove(dir, ec);
+    for (const Dir& dir : dirs) {
+        if ((dir.old || emptied.contains(dir.path)) && fs::is_empty(dir.path, ec) && !ec &&
+            fs::remove(dir.path, ec)) {
+            emptied.insert(dir.path.parent_path());
         }
         ec.clear();
     }
@@ -405,16 +419,40 @@ Result<std::string> Maintenance::scratchpads() {
     std::string stayed; // what could not go, by pad: never silent
     // Not in a signal: the walk's room is on the heap, so it goes deep on a thread's small stack.
     std::vector<config::DirLevel> walk(config::kSweepDepth);
-    std::error_code ec;
-    // The names come by path; what is done with one, through `pads`.
-    for (fs::directory_iterator it(root, ec), end; !ec && it != end; it.increment(ec)) {
+
+    struct Close {
+        void operator()(DIR* d) const { ::closedir(d); }
+    };
+
+    // Names alone, through `pads`: a /tmp may hold thousands of other homes' (tests make one each),
+    // and a path built and taken apart for each was most of this job.
+    config::Fd again{::openat(pads.get(), ".", kDirFlags)};
+    const std::unique_ptr<DIR, Close> names(again ? ::fdopendir(again.get()) : nullptr);
+    const auto cannot_walk = [&root] {
+        const std::error_code why(errno, std::generic_category());
+        return fail(Code::io, std::format("cannot walk {}: {}", root.string(), why.message()));
+    };
+    if (!names) {
+        return cannot_walk();
+    }
+    (void)again.release(); // closedir's now
+    for (;;) {
         if (stop_.stop_requested()) {
             return fail(Code::interrupted, std::format("stopped walking {}", root.string()));
         }
-        const auto name = it->path().filename().string();
-        if (!name.starts_with(home)) {
+        errno = 0;
+        const auto* entry = ::readdir(names.get()); // NOLINT(concurrency-mt-unsafe): its own DIR
+        if (entry == nullptr) {
+            if (errno != 0) {
+                return cannot_walk();
+            }
+            break;
+        }
+        const std::string_view found{&entry->d_name[0]};
+        if (!found.starts_with(home)) {
             continue; // not one of this home's
         }
+        const std::string name{found};
         std::int64_t id = 0;
         const char* const stop = name.data() + name.size();
         const auto [last, bad] = std::from_chars(name.data() + home.size(), stop, id);
@@ -438,9 +476,6 @@ Result<std::string> Maintenance::scratchpads() {
         } else {
             ++removed;
         }
-    }
-    if (ec) {
-        return fail(Code::io, std::format("cannot walk {}: {}", root.string(), ec.message()));
     }
     return std::format("removed {} scratchpads{}", removed, stayed);
 }
@@ -500,7 +535,7 @@ Result<std::string> Maintenance::database() {
         if (stop_.stop_requested()) {
             return stopped();
         }
-        db.exec("PRAGMA optimize");
+        db.exec("PRAGMA optimize = 0x10002"); // every table, not only those this connection read
         const auto free_pages = db.execAndGet("PRAGMA freelist_count").getInt64();
         const auto pages = db.execAndGet("PRAGMA page_count").getInt64();
         const auto page_size = db.execAndGet("PRAGMA page_size").getInt64();

@@ -1,5 +1,13 @@
 import { afterAll, expect, test } from 'bun:test';
-import { closeSync, existsSync, mkdtempSync, openSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  closeSync,
+  existsSync,
+  mkdtempSync,
+  openSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -75,3 +83,32 @@ test('Ctrl-C ends a script whose reader stopped reading: 130', async () => {
     closeSync(unread);
   }
 });
+
+test.each(['SIGINT', 'SIGTERM', 'SIGHUP'] as const)(
+  '%s (Ctrl-C, a kill, a closed terminal) ends the command it runs, then cleans up: 130',
+  async (signal) => {
+    const [pid, clean] = [join(root, `pid-${signal}`), join(root, `clean-${signal}`)];
+    const busy = join(root, 'busy.ts');
+    writeFileSync(
+      busy,
+      `import { writeFileSync } from 'node:fs';
+import { run } from '${join(import.meta.dir, 'exec.ts')}';
+import { main } from '${join(import.meta.dir, 'exit.ts')}';
+const [pid = '', clean = ''] = process.argv.slice(2);
+await main(async () => {
+  try {
+    return (await run(['sh', '-c', 'echo $$ > "$0"; exec sleep 60', pid])).code;
+  } finally {
+    writeFileSync(clean, '');
+  }
+});
+`,
+    );
+    const child = Bun.spawn(['bun', busy, pid, clean], { stderr: 'ignore' });
+    while (!existsSync(pid) || readFileSync(pid, 'utf8') === '') await Bun.sleep(5);
+    child.kill(signal);
+    expect(await child.exited).toBe(130);
+    expect(existsSync(clean)).toBe(true);
+    expect(() => process.kill(Number(readFileSync(pid, 'utf8')), 0)).toThrow();
+  },
+);

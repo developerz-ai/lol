@@ -210,6 +210,10 @@ TEST_CASE("maintenance: scratch deletes only old files, only inside tmp/lol and 
     }
     set_mtime(scratch / "out" / "new.log", fresh);
     set_mtime(scratch / "escape", fresh);
+    fs::create_directories(scratch / "left" / "empty");
+    set_mtime(scratch / "left" / "empty", old);
+    fs::create_directories(scratch / "at-work" / "empty"); // a running lol writes into it next
+    set_mtime(scratch / "at-work" / "empty", fresh);
 
     auto done = f.maintenance.scratch();
     REQUIRE(done);
@@ -217,6 +221,8 @@ TEST_CASE("maintenance: scratch deletes only old files, only inside tmp/lol and 
     CHECK_FALSE(fs::exists(scratch / "out" / "old.log"));
     CHECK(fs::exists(scratch / "out" / "new.log"));
     CHECK_FALSE(fs::exists(scratch / "clones")); // emptied dirs go too
+    CHECK_FALSE(fs::exists(scratch / "left"));
+    CHECK(fs::exists(scratch / "at-work" / "empty"));
     CHECK(fs::exists(scratch / "kept" / "theirs.txt"));
     CHECK(fs::exists(repo / "tmp" / "keep-me.txt"));
     CHECK(fs::exists(repo / "src" / "old-source.cpp"));

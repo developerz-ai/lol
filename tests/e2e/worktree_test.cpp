@@ -1,18 +1,29 @@
 // `lol -w <name>` end to end: creates the worktree, runs there, reuses it; a later start moves a
-// merged, clean one to the trash and never deletes one (fixture with a bare remote).
+// merged, clean one to the trash and never deletes one (fixture with a bare remote). A worker's
+// setup ends with lol, however lol ends.
+#include "../support/platform.hpp" // shared with the unit tests
 #include "support/fake_provider.hpp"
 #include "support/fixture_repo.hpp"
+#include "support/live_session.hpp"
 #include "support/lol.hpp"
+#include "support/repl.hpp"
 #include "support/scripted_model.hpp"
+#include <sys/types.h>
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <chrono>
+#include <csignal>
+#include <expected>
+#include <filesystem>
 #include <fstream>
 #include <optional>
 #include <string>
+#include <thread>
 #include <vector>
 
 using namespace lol::e2e;
+using namespace std::chrono_literals;
 
 namespace {
 
@@ -205,4 +216,81 @@ TEST_CASE("e2e: a start never deletes a merged worktree or its branch; one with 
         CHECK(branches->contains("done1"));
         CHECK(std::filesystem::exists(kept / "LOCAL-NOTES"));
     }
+}
+
+namespace {
+
+// Main starts a worker in a worktree whose setup starts a program of its own and never ends.
+struct EndlessSetup {
+    ScriptedModel model{"claude-e2e-1"};
+    std::expected<FixtureRepo, std::string> repo =
+        FixtureRepo::create("calc", {.with_origin = false});
+
+    EndlessSetup() {
+        model.main({{Call{"t0", "task", R"({"worktree":"w1","prompt":"AGENT-W do it"})"}},
+                    {Say{"Stopped.\nChanged: nothing.\nVerified: nothing to run.\nDeferred: "
+                         "nothing.\nNext: nothing."}}});
+        REQUIRE(repo.has_value());
+        std::ofstream(repo->root() / "CLAUDE.md")
+            << "## Commands\n```\n./setup.sh   # setup\n```\n";
+        std::ofstream(repo->root() / "setup.sh")
+            << "#!/bin/sh\nsleep 1000 &\necho $! > pid.new && mv pid.new pid\nwait\n";
+        std::filesystem::permissions(repo->root() / "setup.sh", std::filesystem::perms::owner_all);
+        REQUIRE(repo->git({"add", "CLAUDE.md", "setup.sh"}).has_value());
+        REQUIRE(repo->git({"commit", "-q", "-m", "setup"}).has_value());
+    }
+
+    // The program its setup started; 0 = none yet.
+    [[nodiscard]] pid_t started() const {
+        pid_t pid = 0;
+        std::ifstream(repo->root() / ".claude/worktrees/w1/pid") >> pid;
+        return pid;
+    }
+};
+
+} // namespace
+
+TEST_CASE("e2e: a kill -9 while a worker's worktree is set up leaves nothing of the setup running",
+          "[e2e]") {
+    EndlessSetup setup;
+    auto provider = FakeProvider::start(setup.model.responder());
+    REQUIRE(provider.has_value());
+    const LolWorld world{(*provider)->base_url()};
+    auto lol = world.start(setup.repo->root(), {"-p", "ship it"}, /*pty=*/false);
+    REQUIRE(lol.has_value());
+    const bool began = lol->read_until(60s, [&] { return setup.started() != 0; });
+    INFO("stderr so far:\n" << lol->err());
+    INFO(setup.model.misses_text());
+    REQUIRE(began);
+    const auto pid = setup.started();
+    REQUIRE_FALSE(lol::test::ended(pid));
+    lol->signal(SIGKILL);
+    // Failure first: only the shell died with lol, and what it had started ran on.
+    const bool ended = within(3s, [pid] { return lol::test::ended(pid); });
+    CHECK(ended);
+    if (!ended) {
+        ::kill(pid, SIGKILL); // ours to clean up, then
+    }
+    REQUIRE(lol->wait(10s).has_value());
+}
+
+TEST_CASE("e2e: a session that ends while a worktree is set up ends the setup before itself",
+          "[app][e2e][concurrency]") {
+    EndlessSetup setup;
+    auto provider = FakeProvider::start(setup.model.responder());
+    REQUIRE(provider.has_value());
+    const LolWorld world{(*provider)->base_url()};
+    const SealedEnv env{world};
+    pid_t pid = 0;
+    {
+        const auto session = open_session(setup.repo->root());
+        const std::jthread esc([&] { // once there is something to end
+            (void)within(60s, [&] { return setup.started() != 0; });
+            pid = setup.started();
+            session->cancel();
+        });
+        (void)session->run_line("/goal ship it");
+    } // who is told of its end (the guard, lol.db) is still there: a sanitizer would say
+    REQUIRE(pid != 0);
+    CHECK(lol::test::ended(pid));
 }

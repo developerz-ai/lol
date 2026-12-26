@@ -49,6 +49,30 @@ private:
     int fd_ = -1;
 };
 
+// Removes the file at `path` in its destructor, unless keep() was called: it was renamed to where
+// it belongs, or is another's to tidy by now.
+class TempFile {
+public:
+    explicit TempFile(std::filesystem::path path) : path_(std::move(path)) {}
+
+    TempFile(const TempFile&) = delete;
+    TempFile& operator=(const TempFile&) = delete;
+    TempFile(TempFile&&) = delete;
+    TempFile& operator=(TempFile&&) = delete;
+    ~TempFile();
+
+    void keep() noexcept { mine_ = false; }
+
+    [[nodiscard]] const std::filesystem::path& path() const noexcept { return path_; }
+
+private:
+    std::filesystem::path path_;
+    bool mine_ = true;
+};
+
+// UTF-8's byte order mark at the start of a file: no part of its text.
+inline constexpr std::string_view kUtf8Bom = "\xEF\xBB\xBF";
+
 inline constexpr std::size_t kBinarySniffBytes = 8UZ * 1024;
 // Edits of files up to this size are planned in RAM (the whole matching ladder); bigger files take
 // exact matches only, found through a MappedFile and written as splices.

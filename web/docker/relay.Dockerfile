@@ -28,7 +28,8 @@ COPY packages/relay packages/relay
 # writes, so that every build has a time of its own.
 ARG BUILD_ID=dev
 ENV BUILD_ID=${BUILD_ID}
-RUN bun build packages/relay/main.ts --compile --minify --sourcemap=inline \
+# Bytecode, as `relay health` starts it twice a minute: a start costs half the CPU, for 4 MB more.
+RUN bun build packages/relay/main.ts --compile --minify --bytecode --sourcemap=inline \
       --external cpu-features --outfile /out/relay \
  && mkdir -p /out/data \
  && printf %s "$BUILD_ID" > /out/build-id

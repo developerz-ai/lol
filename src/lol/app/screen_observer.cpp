@@ -44,12 +44,24 @@ void ScreenObserver::on_text(std::string_view agent, std::string_view delta) {
         said_.clear();
     }
     said_ += delta;
-    const auto lines = markdown_.feed(delta);
-    // Only what can fill the preview's rows: the whole open block, at each delta, is O(n²).
-    const std::vector<std::string> preview{std::string{
-        ui::text::tail_rows(markdown_.pending(), ui::kPreviewMaxRows, screen_.size().cols)}};
-    screen_.set_preview(preview); // first: a finished line never shows beside its raw copy
-    print(lines);
+    unseen_ = true; // for the next frame, not at each delta: the whole open block is rendered
+    if (const auto lines = markdown_.feed(delta); !lines.empty()) {
+        const auto voice = std::exchange(speaks_, true) ? ui::Voice::more : ui::Voice::prose;
+        show_open_locked(); // first: a finished line never shows beside its preview
+        print(lines, voice);
+    }
+}
+
+void ScreenObserver::show_open() {
+    const std::scoped_lock lock(mutex_);
+    if (unseen_) {
+        show_open_locked();
+    }
+}
+
+void ScreenObserver::show_open_locked() {
+    unseen_ = false;
+    screen_.set_preview(markdown_.preview(), speaks_ ? ui::Voice::more : ui::Voice::prose);
 }
 
 void ScreenObserver::on_usage(std::string_view agent,
@@ -126,8 +138,8 @@ void ScreenObserver::on_judge(const agent::Verdict& verdict) {
     const std::scoped_lock lock(mutex_);
     flush_text();
     judged_ = std::exchange(said_, {});
-    if (verdict.met) { // the run is over: a blank row between what main said and what lol adds
-        print({"", style_.paint(ui::Tone::green, "✓") + " judge: met"});
+    if (verdict.met) {
+        print({"", style_.paint(ui::Tone::green, "✓") + " judge: met"}); // the run is over
         return;
     }
     const std::string line = verdict.wait.value_or(false)
@@ -234,9 +246,11 @@ void ScreenObserver::end_run(std::string_view report) {
     // reply can be the answer to a gap: then the report shows whole.
     // Whole lines only: "Added auth" is not how "Added authentication" starts.
     auto rest = trimmed(report);
+    auto voice = ui::Voice::prose;
     if (const auto& start = judged.empty() ? said : judged;
         !start.empty() && (std::string{rest} + "\n").starts_with(start + "\n")) {
         rest.remove_prefix(start.size());
+        voice = ui::Voice::event; // lol's own words: one group with the verdict
         if (!judged.empty() && rest.ends_with("\n" + said)) {
             rest.remove_suffix(said.size());
         }
@@ -244,12 +258,19 @@ void ScreenObserver::end_run(std::string_view report) {
     }
     auto lines = markdown_.feed(rest);
     std::ranges::move(markdown_.finish(), std::back_inserter(lines));
-    print(lines);
+    print(lines, voice);
+    ended_ = true;
 }
 
 void ScreenObserver::show_all(const std::vector<std::string>& lines) {
     const std::scoped_lock lock(mutex_);
-    print(lines);
+    print_all(lines);
+}
+
+void ScreenObserver::print_all(const std::vector<std::string>& lines) {
+    // What lol measured of a run stands right under the verdict.
+    const bool of_the_end = std::exchange(ended_, false);
+    print(lines, lines.size() > 1 && !of_the_end ? ui::Voice::block : ui::Voice::event);
 }
 
 void ScreenObserver::say_all(const std::vector<std::string>& lines) {
@@ -258,7 +279,7 @@ void ScreenObserver::say_all(const std::vector<std::string>& lines) {
         text += (text.empty() ? "" : "\n") + line;
     }
     const std::scoped_lock lock(mutex_);
-    print(lines);
+    print_all(lines);
     told(text);
 }
 
@@ -270,8 +291,9 @@ void ScreenObserver::told(std::string_view text) const {
 
 void ScreenObserver::flush_text() {
     const auto rest = markdown_.finish();
+    unseen_ = false;
     screen_.set_preview({}); // first, as in on_text
-    print(rest);
+    print(rest, std::exchange(speaks_, false) ? ui::Voice::more : ui::Voice::prose);
 }
 
 void ScreenObserver::say_line(std::string_view line) {
@@ -287,11 +309,8 @@ void ScreenObserver::say_row(const std::string& head, std::string_view rest) {
                        : ui::text::truncate(ui::text::strip_ansi(head) + std::string{rest}, cols)});
 }
 
-void ScreenObserver::print(const std::vector<std::string>& lines) {
-    if (lines.empty()) {
-        return;
-    }
-    if (auto ok = screen_.print(lines); !ok) {
+void ScreenObserver::print(const std::vector<std::string>& lines, ui::Voice voice) {
+    if (auto ok = screen_.print(lines, voice); !ok) {
         log::warn("screen: {}", ok.error().message);
     }
 }

@@ -1,0 +1,6 @@
+event: response.created
+data: {"type":"response.created","sequence_number":1,"response":{"id":"resp_1","object":"response","status":"in_progress","output":[]}}
+
+event: error
+data: {"type":"error","sequence_number":2,"error":{"type":"invalid_request_error","code":"cyber_policy","message":"This request was flagged for possible cybersecurity risk.","param":null}}
+

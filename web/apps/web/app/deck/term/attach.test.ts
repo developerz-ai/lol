@@ -63,7 +63,7 @@ test('a refusal is said, and nothing is tried again until somebody asks', () => 
   const gone: Problem = { code: 'not_found', message: 'That session is gone.' };
   const it = stage(gone);
   it.terminal.size(small);
-  expect(it.last()).toEqual({ at: 'ended', why: gone });
+  expect(it.last()).toEqual({ at: 'ended', why: gone, code: null });
   it.terminal.type('ls\r');
   it.terminal.way(false);
   it.terminal.way(true);
@@ -161,12 +161,63 @@ test('the server is known to be away: it waits for it, not for the clock', () =>
   expect(it.timers[0]?.off).toBe(true);
 });
 
+test('a shell that broke stays with its code; one that was left is over', () => {
+  const ends = (typed: string, code?: number, pass = false): AttachState | undefined => {
+    const it = stage();
+    it.terminal.size(small);
+    it.sinks[0]?.open();
+    // As somebody types: one key after the other.
+    for (const key of typed) it.terminal.type(key);
+    if (pass) it.timers.at(-1)?.fn();
+    it.sinks[0]?.end(undefined, code);
+    return it.last();
+  };
+  const broke = (code: number): AttachState => ({ at: 'ended', why: null, code });
+  // Killed, or it never started.
+  expect(ends('', 137)).toEqual(broke(137));
+  expect(ends('ls', 1)).toEqual(broke(1));
+  // `exit` after a command that failed, and Ctrl-D: the code is not its own.
+  expect(ends('exit\r', 127)).toEqual({ at: 'left' });
+  expect(ends('\x04', 130)).toEqual({ at: 'left' });
+  // Killed by a server without memory, soon after Enter: only a word of leaving says it was meant.
+  expect(ends('make\r', 137)).toEqual(broke(137));
+  expect(ends('exit\rmake\r', 137)).toEqual(broke(137));
+  for (const line of [
+    'echo exit',
+    'git commit -m exit 1',
+    `make ${' '.repeat(20)}exit`,
+    'exit-all',
+  ]) {
+    expect(ends(`${line}\r`, 137)).toEqual(broke(137));
+  }
+  expect(ends('make\rexit\r', 137)).toEqual({ at: 'left' });
+  expect(ends(' logout \r', 137)).toEqual({ at: 'left' });
+  expect(ends('exit 137\r', 137)).toEqual({ at: 'left' });
+  expect(ends('\x04', 137)).toEqual({ at: 'left' });
+  // Enter was long ago: that was the start of what broke.
+  expect(ends('make\r', 137, true)).toEqual(broke(137));
+  expect(ends('', 0)).toEqual({ at: 'left' });
+  // Closed somewhere else, or an older relay.
+  expect(ends('')).toEqual({ at: 'left' });
+});
+
+test('Enter while it is lost tries now, and not a second time after the pause', () => {
+  const it = stage();
+  it.terminal.size(small);
+  it.sinks[0]?.end(offline);
+  it.terminal.again();
+  expect(it.log).toEqual(['open 80x24', 'open 80x24']);
+  expect(it.timers[0]?.off).toBe(true);
+  it.terminal.again();
+  expect(it.log).toHaveLength(2);
+});
+
 test('the shell ends; what it still says is not heard', () => {
   const it = stage();
   it.terminal.size(small);
   it.sinks[0]?.open();
   it.sinks[0]?.end();
-  expect(it.last()).toEqual({ at: 'ended', why: null });
+  expect(it.last()).toEqual({ at: 'left' });
   it.say(0, 'late');
   it.sinks[0]?.open();
   it.sinks[0]?.end();
@@ -183,4 +234,38 @@ test('closed by the page', () => {
   it.terminal.way(false);
   expect(it.log).toEqual(['open 80x24', 'close 1']);
   expect(it.states).toHaveLength(1);
+});
+
+test('what is typed before it is there arrives with it, and only then', () => {
+  const it = stage();
+  it.terminal.type('l');
+  it.terminal.size(small);
+  it.terminal.type('s\r');
+  expect(it.log).toEqual(['open 80x24']);
+  it.sinks[0]?.open();
+  it.terminal.type('x');
+  expect(it.log).toEqual(['open 80x24', 'write 1 ls\r', 'write 1 x']);
+});
+
+test('into a line that broke nothing is typed: what runs there may be another by now', () => {
+  const it = stage();
+  it.terminal.size(small);
+  it.sinks[0]?.open();
+  it.say(0, '$ ');
+  it.sinks[0]?.end(offline);
+  it.terminal.type('rm x\r');
+  it.timers.at(-1)?.fn();
+  it.terminal.type('rm y\r');
+  it.sinks[1]?.open();
+  expect(it.log).toEqual(['open 80x24', 'open 80x24']);
+});
+
+test('typed before a refusal is not kept for the next try', () => {
+  const it = stage({ code: 'busy', message: 'The server takes no more.' });
+  it.terminal.type('ls\r');
+  it.terminal.size(small);
+  expect(it.last()).toMatchObject({ at: 'ended' });
+  it.terminal.again();
+  it.sinks[1]?.open();
+  expect(it.log).toEqual(['open 80x24', 'open 80x24']);
 });

@@ -28,6 +28,8 @@ export interface Stage {
     readonly cols: number;
     readonly rows: number;
   }[];
+  /** The servers somebody looks at. */
+  watched(): readonly DeckId[];
   /** Answers a call from now on; one that throws refuses it. */
   answer<C extends Call>(name: C, run: Answer<C>): void;
   /** What a relay does by itself, for an answer that does it only now and then. */
@@ -60,6 +62,7 @@ export const fakeDeck = (scene: Scene): Stage => {
   const refusals: { [H in Hubs]?: Error | undefined } = {};
   const answers: Answers = {};
   const sinks = new Map<DeckId, Set<FollowSink>>();
+  const watched = new Set<DeckId>();
   const terms = new Map<DeckId, TermSink>();
   const events = new Map<DeckId, readonly LinkEvent[]>(Object.entries(scene.events));
 
@@ -173,10 +176,14 @@ export const fakeDeck = (scene: Scene): Stage => {
     vitals: (id) => boxes().find((each) => each.id === id)?.vitals,
     history: (id) => histories.get(id) ?? [],
     loadHistory: async () => undefined,
-    watch: () => () => undefined,
+    watch: (id) => {
+      watched.add(id);
+      return () => void watched.delete(id);
+    },
     sessionIds: (at) =>
       sessions()
-        .filter((each) => at === undefined || each.box === at)
+        .filter((each) => each.beside === null && (at === undefined || each.box === at))
+        .toSorted((a, b) => Number(a.kind === 'shell') - Number(b.kind === 'shell'))
         .map((each) => each.id),
     session: (id) => sessions().find((each) => each.id === id),
     beside: (id) =>
@@ -237,6 +244,7 @@ export const fakeDeck = (scene: Scene): Stage => {
     deck,
     asked,
     typed,
+    watched: () => [...watched],
     sizes,
     refuseTo: (name, error) => {
       refusals[name] = error;

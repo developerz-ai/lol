@@ -48,6 +48,7 @@ bool same(const agent::StaffPicks& a, const agent::StaffPicks& b) {
     };
     return a.main && b.main && pick(*a.main, *b.main) && a.plan == b.plan && a.worker == b.worker &&
            a.explore == b.explore && a.compact == b.compact &&
+           std::abs(a.plan_price - b.plan_price) < 1e-9 &&
            std::ranges::equal(a.judges, b.judges, pick) &&
            std::ranges::equal(a.choices, b.choices, pick);
 }

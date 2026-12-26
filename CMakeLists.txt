@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.28)
 
-include(cmake/macos.cmake) # before project(): the deployment target and the triplet
-include(cmake/vcpkg_installed.cmake) # before project(): the vcpkg toolchain reads it there
+include(cmake/macos.cmake) # before project(): the deployment target
+include(cmake/vcpkg_installed.cmake) # before project(): the triplets and the packages' tree
 
 # The version is the last release tag's, so a dev build says what it was built after
 # (`<tag>-dev`); a release passes its own with -DLOL_VERSION_STRING. 0.0.0 without tags (a shallow
@@ -161,7 +161,8 @@ file(GLOB LOL_KERNEL_SOURCES CONFIGURE_DEPENDS
   ${CMAKE_SOURCE_DIR}/src/lol/simd/*.cpp ${CMAKE_SOURCE_DIR}/src/lol/proc/*.cpp
   ${CMAKE_SOURCE_DIR}/src/lol/os/*.cpp
   ${CMAKE_SOURCE_DIR}/src/lol/config/*.cpp ${CMAKE_SOURCE_DIR}/src/lol/guards/*.cpp)
-foreach(name IN ITEMS net/sse tools/fs tools/output tools/state tools/walk tools/workers ui/text)
+foreach(name IN ITEMS net/sse tools/fs tools/output tools/state tools/walk tools/workers ui/style
+        ui/text)
   list(APPEND LOL_KERNEL_SOURCES ${CMAKE_SOURCE_DIR}/src/lol/${name}.cpp)
 endforeach()
 list(REMOVE_ITEM LOL_CORE_SOURCES ${LOL_KERNEL_SOURCES})
@@ -236,6 +237,7 @@ if(LOL_BUILD_TESTS)
   find_package(Catch2 3 CONFIG REQUIRED)
   include(cmake/discover_tests.cmake)
   file(GLOB LOL_TEST_SOURCES CONFIGURE_DEPENDS ${CMAKE_SOURCE_DIR}/tests/*_test.cpp)
+  include(cmake/test_part.cmake) # CI's gcc-14 legs build a part of them each (LOL_TEST_PART)
   add_executable(lol_tests ${LOL_TEST_SOURCES})
   target_include_directories(lol_tests PRIVATE tests)
   target_link_libraries(lol_tests PRIVATE lol_core Catch2::Catch2WithMain)
@@ -339,7 +341,9 @@ if(LOL_BUILD_TESTS)
   set_tests_properties(unknown_flag_fails PROPERTIES WILL_FAIL TRUE)
 
   # The real binary against a recorded provider, fixture repos in temp dirs: label e2e.
-  add_subdirectory(tests/e2e)
+  if(LOL_TEST_PART_E2E)
+    add_subdirectory(tests/e2e)
+  endif()
 endif()
 
 # ---- precompiled headers (cmake/pch.cmake) -----------------------------------------------

@@ -1,9 +1,14 @@
 #include "lol/app/data_copies.hpp"
 
+#include "lol/app/log.hpp"
 #include "lol/config/private_dir.hpp"
 #include "lol/store/backup.hpp"
+#include "lol/store/process.hpp"
+#include "lol/tools/fs.hpp"
 #include "lol/tools/workers.hpp"
 
+#include <fcntl.h>
+#include <sys/file.h>
 #include <unistd.h>
 
 #include <boost/asio/error.hpp>
@@ -12,10 +17,12 @@
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
-#include <charconv>
-#include <csignal>
+#include <expected>
 #include <format>
 #include <fstream>
+#include <map>
+#include <optional>
+#include <set>
 #include <string_view>
 #include <system_error>
 #include <utility>
@@ -33,18 +40,64 @@ std::string new_name() {
     return std::format("{:%Y%m%d-%H%M%S}-{}-{}", now, ::getpid(), ++made);
 }
 
+// Before the name of a run's directory while it is deleted. One that is there later was left by a
+// lol that was killed.
+constexpr std::string_view kGoing = ".gone-";
+// Before that of one that a build of v1.11 was making. It took a moment, and said whose it is.
+constexpr std::string_view kMaking = ".";
+constexpr std::chrono::minutes kMoment{5};
+
+// Waits for, then holds, the flock of `under` until destroyed: no lol takes a directory away while
+// another one makes it or goes on with its run. Held for a moment only, never while files are read
+// or deleted. The directory itself is locked, so no file is left behind. Where a filesystem cannot
+// do that (NFS), it goes on without, and logs it.
+tools::UniqueFd lock(const fs::path& under) {
+    tools::UniqueFd fd(::open(under.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC));
+    if (!fd && errno == ENOENT) {
+        return fd; // nor a directory in it
+    }
+    int locked = fd ? ::flock(fd.get(), LOCK_EX) : -1;
+    while (locked != 0 && errno == EINTR) {
+        locked = ::flock(fd.get(), LOCK_EX);
+    }
+    if (locked != 0) {
+        log::warn("data copies: cannot lock {}: {}",
+                  under.string(),
+                  std::generic_category().message(errno));
+    }
+    return fd;
+}
+
 // In the directory of a run: the lol that works on it, which need not be the one that made the
-// copies. A run that is over has none.
+// copies, by its pid and when it started, as another program may have the pid by now. (A lol before
+// v1.11 wrote the pid alone.) A run that is over has none.
 constexpr std::string_view kOwner = ".lol";
 
-void own(const fs::path& run) {
-    std::ofstream(run / kOwner) << ::getpid();
+std::expected<void, std::string> own(const fs::path& run) {
+    const auto self = store::self();
+    return tools::write_private(run / kOwner, std::format("{} {}\n", self.pid, self.start));
+}
+
+store::ProcessId owner_of(const fs::path& run) {
+    store::ProcessId owner;
+    std::ifstream(run / kOwner) >> owner.pid >> owner.start;
+    return owner;
 }
 
 bool still_runs(const fs::path& run) {
-    pid_t pid = 0;
-    std::ifstream(run / kOwner) >> pid;
-    return pid > 0 && (::kill(pid, 0) == 0 || errno == EPERM);
+    return store::alive(owner_of(run));
+}
+
+// Makes the directory of a run, which says whose it is before any other lol looks at it.
+std::expected<void, std::string> make_run(const fs::path& dir) {
+    if (const auto error = config::create_private_dir(dir.parent_path())) {
+        return std::unexpected(error.message());
+    }
+    const auto locked = lock(dir.parent_path());
+    if (const auto error = config::create_private_dir(dir)) {
+        return std::unexpected(error.message());
+    }
+    return own(dir);
 }
 
 // The directory that a run has under `under`, by one of its copies. nullopt: there is no copy, or
@@ -120,6 +173,13 @@ std::vector<DataCopy> copy_data(const fs::path& under,
         return error || (disk.available > size && disk.available - size >= caps.free);
     };
     const auto dir = under / new_name();
+    // Whose it is comes first, or another lol that makes room takes a large copy away half made.
+    std::string no_place;
+    if (std::ranges::any_of(out, [](const DataCopy& one) { return one.why_not.empty(); })) {
+        if (const auto made = make_run(dir); !made) {
+            no_place = made.error();
+        }
+    }
     for (auto& one : out) {
         if (stop.stop_requested()) {
             break; // whoever asked for that throws them all away
@@ -129,19 +189,66 @@ std::vector<DataCopy> copy_data(const fs::path& under,
         }
         const auto from = root / one.path;
         const auto to = dir / one.path;
-        if (!fits(size_of(from))) {
+        if (!no_place.empty()) {
+            one.why_not = no_place;
+        } else if (!fits(size_of(from))) {
             one.why_not = "the disk is nearly full";
         } else if (const auto error = config::create_private_dir(to.parent_path())) {
             one.why_not = error.message();
         } else if (const auto made = store::back_up(from, to, caps.wait); !made) {
             one.why_not = made.error().message;
-            drop(to, under);
+            drop(to, dir);
         } else {
             one.copy = to;
-            own(dir);
+        }
+    }
+    if (std::ranges::all_of(out, [](const DataCopy& one) { return one.copy.empty(); })) {
+        drop(dir / kOwner, under);
+    }
+    return out;
+}
+
+namespace {
+
+// Where the copy of a database lies, by its path.
+std::map<std::string, std::string> by_path(const std::vector<DataCopy>& copies) {
+    std::map<std::string, std::string> out;
+    for (const auto& one : copies) {
+        if (!one.copy.empty()) {
+            out.emplace(one.path, one.copy.string());
         }
     }
     return out;
+}
+
+} // namespace
+
+boost::asio::awaitable<std::vector<DataChange>>
+data_changed_since(boost::asio::any_io_executor pool,
+                   std::optional<DataFiles> before,
+                   std::vector<DataCopy> copies,
+                   fs::path root) {
+    if (!before) {
+        co_return std::vector<DataChange>{};
+    }
+    std::stop_token asked;
+    // It uses what this coroutine holds: offload() waits for it, cancelled or not.
+    auto changed = co_await tools::offload(pool, [&](const std::stop_token& stop) {
+        asked = stop;
+        return data_changed(*before, root, by_path(copies), stop);
+    });
+    if (asked.stop_requested()) { // not all of it was read
+        throw boost::system::system_error(boost::asio::error::operation_aborted);
+    }
+    co_return changed;
+}
+
+boost::asio::awaitable<std::string> data_rows_since(boost::asio::any_io_executor pool,
+                                                    std::optional<DataFiles> before,
+                                                    std::vector<DataCopy> copies,
+                                                    fs::path root) {
+    const auto changed = co_await data_changed_since(pool, before, copies, root);
+    co_return data_rows(changed, by_path(copies), !before || before->whole);
 }
 
 boost::asio::awaitable<DataBefore>
@@ -165,11 +272,21 @@ data_before(boost::asio::any_io_executor pool, fs::path under, fs::path root) {
 }
 
 void keep_copies(const fs::path& under, const std::vector<DataCopy>& copies) {
+    std::set<fs::path> runs; // one, but for a run that went on without some of them
     for (const auto& one : copies) {
-        if (const auto run = run_of(one.copy, under)) {
-            own(*run);
-            std::error_code gone; // settle() tells it
-            fs::last_write_time(*run, fs::file_time_type::clock::now(), gone);
+        if (auto run = run_of(one.copy, under)) {
+            runs.insert(std::move(*run));
+        }
+    }
+    const auto locked = lock(under);
+    for (const auto& run : runs) {
+        std::error_code gone; // settle() tells it
+        fs::last_write_time(run, fs::file_time_type::clock::now(), gone);
+        if (gone || owner_of(run) == store::self()) {
+            continue;
+        }
+        if (const auto owned = own(run); !owned) {
+            log::warn("data copies: {}", owned.error());
         }
     }
 }
@@ -227,6 +344,7 @@ std::string copies_text(const std::vector<DataCopy>& told) {
 
 void prune_data_copies(const fs::path& under, fs::file_time_type now, std::uintmax_t most) {
     struct Run {
+        bool whole = true; // false: what a killed lol left of it
         fs::file_time_type at;
         fs::path dir;
         std::uintmax_t size = 0;
@@ -241,17 +359,31 @@ void prune_data_copies(const fs::path& under, fs::file_time_type now, std::uintm
         const auto at = fs::last_write_time(it->path(), gone);
         const auto size = size_below(it->path());
         all += size;
-        if (!gone && !still_runs(it->path())) {
-            ended.push_back({.at = at, .dir = it->path(), .size = size});
+        const auto name = it->path().filename().string();
+        const bool whole = !name.starts_with(kMaking);
+        const bool made = whole || now - at > kMoment;
+        if (!gone && (name.starts_with(kGoing) || (made && !still_runs(it->path())))) {
+            ended.push_back({.whole = whole, .at = at, .dir = it->path(), .size = size});
         }
     }
-    std::ranges::sort(ended, {}, &Run::at);
+    std::ranges::sort(ended, {}, [](const Run& run) { return std::pair(run.whole, run.at); });
     for (const auto& run : ended) {
-        if (now - run.at <= kDataKept && all <= most) {
+        if (run.whole && now - run.at <= kDataKept && all <= most) {
             break;
         }
         std::error_code gone;
-        fs::remove_all(run.dir, gone);
+        auto going = run.dir;
+        if (run.whole) {
+            const auto locked = lock(under);
+            if (still_runs(run.dir) || fs::last_write_time(run.dir, gone) != run.at || gone) {
+                continue; // one went on with it since it was looked at, and may be through already
+            }
+            going = under / (std::string(kGoing) + run.dir.filename().string());
+            fs::rename(run.dir, going, gone);
+        }
+        if (!gone) { // else another lol was first
+            fs::remove_all(going, gone);
+        }
         all -= run.size;
     }
 }

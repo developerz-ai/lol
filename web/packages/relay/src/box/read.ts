@@ -22,6 +22,9 @@ export const short = (value: unknown, longest: number): string | null => {
   const whole = text(value);
   return whole !== null && whole.length > longest ? `${whole.slice(0, longest)}…` : whole;
 };
+/** No path of Linux is longer. */
+export const MAX_PATH = 4096;
+
 const NAME = 300;
 const WORDS = 4000;
 const MAX_PRS = 50;

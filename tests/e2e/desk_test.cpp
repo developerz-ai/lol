@@ -104,27 +104,21 @@ TEST_CASE("e2e: the rows under the prompt are never those of the line before", "
     model.main(std::move(turns));
     Repl repl{model};
     repl.start();
-    // The idle line as last drawn. With a new total the run is over: one shorter than a frame has
-    // no title and no rows of its own to wait for.
-    const auto idle = [&repl] {
-        const auto rows = repl.since();
-        const auto at = rows.rfind(std::format("\n {} · ", kModel));
-        const auto row = at == std::string::npos
-                             ? std::string{}
-                             : rows.substr(at, rows.find_first_of("\n\x1b", at + 1) - at);
-        return row.ends_with(" tok") ? row : std::string{};
+    // The run is over: the idle line, below what the run ended with. One shorter than a frame has
+    // no title of its own to wait for, and the idle line is painted again while the next is typed.
+    const auto over = [&repl] {
+        const auto rows = repl.rows();
+        const auto done = rows.rfind("done · ");
+        return done != std::string::npos &&
+               rows.find(std::format("\n {} · ", kModel), done) != std::string::npos;
     };
-    REQUIRE(repl.shows("0 tok"));
-    auto total = idle();
     std::string before = "ETA"; // what an unset board says
     for (int i = 0; i < kLines; ++i) {
         INFO("line " << i);
         repl.mark();
         repl.type(std::format("LINE-{}.", i));
-        REQUIRE(repl.reads_until(std::chrono::seconds{60},
-                                 [&] { return !idle().empty() && idle() != total; }));
+        REQUIRE(repl.reads_until(std::chrono::seconds{60}, over));
         CHECK_FALSE(repl.since().contains(before));
-        total = idle();
         before = std::format("LINE-{}. · ", i);
     }
     CHECK(repl.quit());

@@ -795,7 +795,7 @@ TEST_CASE("client: sequential requests reuse one keep-alive connection", "[net][
 TEST_CASE("client: idle connections expire from the pool", "[net][client][pool]") {
     const FakeServer server([](const Received&) { return ok(); });
     asio::io_context ioc;
-    HttpsClient client(ClientOptions{.pool_idle_timeout = 1ms});
+    HttpsClient client(ClientOptions{.pool_idle_timeout = 1ms, .pool_idle_most = 1ms});
     REQUIRE(run(ioc, client.request({.url = server.url()})).has_value());
     std::this_thread::sleep_for(5ms);
     REQUIRE(run(ioc, client.request({.url = server.url()})).has_value());
@@ -1861,12 +1861,12 @@ TEST_CASE("prewarm: a cancelled warm stops in its lookup and pools nothing",
     asio::io_context ioc;
     HttpsClient client(ClientOptions{.resolver = dns.resolver(), .connect_timeout = 10s});
     asio::cancellation_signal cancel;
-    std::optional<std::expected<void, lol::net::Error>> result;
+    std::optional<std::expected<bool, lol::net::Error>> result;
     // Completes with nothing: a completion carrying the expected trips GCC 14's
     // -Wmaybe-uninitialized inside co_spawn. Captureless; its state comes in as parameters.
     constexpr auto warm_into =
         [](HttpsClient& c,
-           std::optional<std::expected<void, lol::net::Error>>& out) -> asio::awaitable<void> {
+           std::optional<std::expected<bool, lol::net::Error>>& out) -> asio::awaitable<void> {
         out.emplace(co_await c.warm("http://slow.test:9/"));
     };
     asio::co_spawn(ioc,

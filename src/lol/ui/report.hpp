@@ -44,6 +44,9 @@ struct Report {
     std::vector<std::string> deferred{}; // what was left and why
     std::vector<std::string> plan{};     // `4 of 6 done`, then what was dropped and what is open
     std::vector<std::string> unknown{};  // what it did that nobody kept: in no number here
+    bool plain = false;                  // the answer to a message: nobody walked away from it
+    // In a lol that stays open: the commands that closing it ends. Empty: nothing holds the user.
+    std::optional<std::vector<std::string>> running{};
 };
 
 // NOLINTEND(readability-redundant-member-init)
@@ -57,6 +60,7 @@ struct Report {
 // changed   src/tui/status.cpp, src/core/usage.cpp (+312 −40, 9 files)
 // PRs       #12 merged · #13 open https://github.com/acme/shop/pull/13
 // failed    make lint (exit 2)
+// running   npm run dev (ends when you close lol)
 // done · 1 PR merged · 1 open · 41m · $6.10 · 1.2M tok (subs 860k)
 // ```
 // The head is the last row, as a test runner's: however long the rest is, whether it is done, where

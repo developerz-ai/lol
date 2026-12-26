@@ -2,6 +2,7 @@
 // can read it.
 import { type Dir, MAX_UPLOAD_BYTES } from '@web/protocol';
 import { refuse } from '../problem';
+import { MAX_PATH } from './read';
 import cloneScript from './scripts/clone.sh' with { type: 'text' };
 import common from './scripts/common.sh' with { type: 'text' };
 import dirsScript from './scripts/dirs.sh' with { type: 'text' };
@@ -94,5 +95,6 @@ export const putFile = async (
   });
   if (/no space left/i.test(ran.err)) throw refuse('disk_full', 'The disk of the server is full.');
   if (ran.code !== 0) throw refuse('box_failed', ran.err || 'The file could not be written there.');
+  if (ran.out.length > MAX_PATH) throw refuse('box_failed', 'The server did not say where it is.');
   return { path: ran.out };
 };

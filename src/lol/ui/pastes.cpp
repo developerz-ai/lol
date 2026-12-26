@@ -120,15 +120,29 @@ Pastes::find(std::string_view line) const {
     return std::nullopt;
 }
 
-std::string Pastes::expand(std::string_view line) const {
-    std::string out;
+std::vector<Pastes::Piece> Pastes::pieces(std::string_view line) const {
+    std::vector<Piece> out;
+    const auto add = [&out](std::string_view text, bool pasted) {
+        if (!text.empty()) {
+            out.push_back({.text = std::string{text}, .pasted = pasted});
+        }
+    };
     while (const auto found = find(line)) {
         const auto& [at, paste] = *found;
-        out += line.substr(0, at);
-        out += paste->text;
+        add(line.substr(0, at), false);
+        add(paste->text, true);
         line.remove_prefix(at + paste->mark.size());
     }
-    return out += line;
+    add(line, false);
+    return out;
+}
+
+std::string Pastes::expand(std::string_view line) const {
+    std::string out;
+    for (const auto& piece : pieces(line)) {
+        out += piece.text;
+    }
+    return out;
 }
 
 std::string Pastes::expand_marked(std::string_view line) const {

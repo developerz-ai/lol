@@ -21,7 +21,7 @@ export const sessionIn = (relay: string, session: Session): Session => ({
   beside: session.beside === null ? null : deckId(relay, session.beside),
 });
 
-const ID_FIELDS = ['box', 'session', 'beside'] as const;
+const ID_FIELDS = ['box', 'session', 'beside', 'like'] as const;
 
 /** A request with its ids as the relay knows them. */
 export const inputOut = (input: object): object => {

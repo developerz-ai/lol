@@ -2,14 +2,19 @@
 
 import type { JSX } from '@solidjs/web';
 import { iconPlus } from '@ultimat3/ui/icons/plus';
+import { iconTerminal } from '@ultimat3/ui/icons/terminal';
 import type { Box } from '@web/protocol';
-import { createMemo, For, Match, onSettled, Show, Switch } from 'solid-js';
+import { createMemo, createUniqueId, For, Match, onSettled, Show, Switch } from 'solid-js';
 import { Alerts } from '../box/alerts';
 import { stepWord } from '../box/steps';
+import { FoldArrow, Folded } from '../nav/fold';
 import { useNav } from '../nav/nav';
+import { useOpener } from '../nav/new-terminal';
 import { linkOf } from '../nav/place';
+import { useSide } from '../nav/side';
 import { Button, LinkButton } from '../parts/button';
 import { bytes, duration, percent, share } from '../parts/format';
+import { createMedia, ROOMY } from '../parts/media';
 import { Meter } from '../parts/meter';
 import { takesPlace } from '../parts/state';
 import { useT } from '../parts/text';
@@ -24,6 +29,12 @@ export function BoxBlock(props: { readonly id: DeckId }): JSX.Element {
   const t = useT();
   const deck = useDeck();
   const nav = useNav();
+  const opener = useOpener();
+  const side = useSide();
+  const roomy = createMedia(ROOMY);
+  const tasksId = createUniqueId();
+  /** Where there is no sidebar this page is it, and folds as it does. */
+  const isShut = (): boolean => !roomy() && sessions().length > 0 && side.isShut(props.id);
   const box = createMemo(() => deck.box(props.id));
   onSettled(() => deck.watch(props.id));
   const sessions = createMemo(() => deck.sessionIds(props.id));
@@ -35,9 +46,12 @@ export function BoxBlock(props: { readonly id: DeckId }): JSX.Element {
   return (
     <Show when={box()}>
       {(one) => (
-        <li class={styles.block}>
+        <li class={[styles.block, { [styles.shut ?? '']: isShut() }] as string[]}>
           <div class={styles.box}>
             <div class={styles.head}>
+              <Show when={!roomy() && sessions().length > 0}>
+                <FoldArrow id={props.id} controls={tasksId} />
+              </Show>
               <h2 class={styles.name}>
                 <a class={styles.link} href={linkOf({ at: 'box', box: props.id })}>
                   {one().name}
@@ -46,8 +60,17 @@ export function BoxBlock(props: { readonly id: DeckId }): JSX.Element {
               <Show when={one().state === 'connecting'}>
                 <span class={styles.dim}>{t('deck.box.connecting')}</span>
               </Show>
+              <Show when={isShut()}>
+                <Folded id={props.id} />
+              </Show>
             </div>
-            <Switch fallback={<Meters id={props.id} />}>
+            <Switch
+              fallback={
+                <Show when={!isShut()}>
+                  <Meters id={props.id} />
+                </Show>
+              }
+            >
               <Match when={one().state === 'offline' || one().state === 'refused'}>
                 <Offline box={one()} />
               </Match>
@@ -57,7 +80,7 @@ export function BoxBlock(props: { readonly id: DeckId }): JSX.Element {
             </Switch>
             <Alerts id={props.id} />
           </div>
-          <div class={styles.tasks}>
+          <div class={styles.tasks} id={tasksId} hidden={isShut()}>
             <ul class={styles.list}>
               <For each={sessions()}>{(id) => <SessionRow id={id} />}</For>
             </ul>
@@ -70,6 +93,15 @@ export function BoxBlock(props: { readonly id: DeckId }): JSX.Element {
                   onClick={() => nav.open({ name: 'start', box: props.id })}
                 >
                   {t('deck.newTask')}
+                </Button>
+                <Button
+                  small
+                  kind="quiet"
+                  icon={iconTerminal}
+                  busy={opener.opening() === props.id}
+                  onClick={() => opener.open(props.id)}
+                >
+                  {t('deck.terminal')}
                 </Button>
                 <Show when={busy() >= one().limit}>
                   <span class={styles.dim}>{t('deck.box.full')}</span>

@@ -88,8 +88,13 @@ std::expected<bool, Error> on_mainline(const fs::path& tree,
     if (!in_base || !*in_base) {
         return in_base;
     }
-    auto since = git_ok(
-        run, tree, {"log", "--first-parent", "--format=%P", std::format("{}..{}", commit, base)});
+    auto since = git_ok(run,
+                        tree,
+                        {"log",
+                         "--first-parent",
+                         "--no-show-signature",
+                         "--format=%P",
+                         std::format("{}..{}", commit, base)});
     if (!since) {
         return std::unexpected(since.error());
     }

@@ -3,12 +3,15 @@
 // How the guards read a command line: simple commands, their words and their redirections. Not a
 // shell parser: enough to see what a command runs, and where it writes. Internal to src/lol/guards.
 
+#include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace lol::guards {
@@ -33,12 +36,16 @@ struct Parsed {
     std::vector<Words> commands;
     std::vector<std::vector<bool>>
         expands; // per word: the shell expands something in (or after) it
+    // Per command: words of it come from another one: `rm $(…)`, `rm a-$(…)`, and `rm !(a)`.
+    std::vector<bool> cut;
     std::vector<std::vector<Redir>> redirects; // per command
     std::vector<Link> links;                   // per command: what joins it to the next one
     // Per command: the lines of every `"$(…)"` in its words, and of those in a here-document of its
     // own that the shell expands. They run before it, in a subshell. An unquoted `$(…)` stands
     // among the commands.
     std::vector<std::string> inside;
+    // Per command: the brackets right before it, those of a `$(` and of a `case`'s label as well.
+    std::vector<std::string> brackets;
     std::string heredocs; // every here-document body, one after the other
     bool open = false;    // the last here-document has no end: whatever follows would be its text
     bool nested = false;  // a subshell or a substitution: a `cd` in it ends with it
@@ -67,6 +74,124 @@ struct Written {
 };
 
 [[nodiscard]] Written written_before(const Parsed& parsed, std::size_t at, std::string_view file);
+
+// Is `word`, where a command starts, one that opens a block, parts it (`else`) or closes it?
+enum class Block : std::uint8_t { none, opens, parts, closes };
+
+[[nodiscard]] Block block_word(std::string_view word);
+
+// Of the places a line may stand in each once, and no more than anyone can follow: the newest.
+// False: there were more. Every `cd` that may not run would double them.
+inline constexpr std::size_t kMostPlaces = 128;
+
+template <class Place>
+[[nodiscard]] bool keep_few(std::vector<Place>& places, std::size_t most = kMostPlaces) {
+    std::vector<Place> few;
+    bool all = true;
+    for (auto at = places.rbegin(); at != places.rend() && all; ++at) {
+        if (!std::ranges::contains(few, *at)) {
+            all = few.size() < most;
+            if (all) {
+                few.push_back(std::move(*at));
+            }
+        }
+    }
+    std::ranges::reverse(few);
+    places = std::move(few);
+    return all;
+}
+
+// What reading one line may cost, each command in each place it may run in, in every shell and
+// substitution. A line that people or models write takes some hundred of 20,000.
+class Looks {
+public:
+    static constexpr std::size_t kMost = 20'000;
+
+    // False from the look on that is one too many.
+    bool take(std::size_t looks) {
+        taken_ = looks < kMost - taken_ ? taken_ + looks : kMost;
+        return taken_ < kMost;
+    }
+
+    [[nodiscard]] std::size_t taken() const { return taken_; }
+
+private:
+    std::size_t taken_ = 0;
+};
+
+// Where the commands of a line may run, as its brackets and blocks say. A subshell's `cd` ends with
+// it. What is in an `if`, a loop, a function or a `{ … } | x` may not run, or not here: behind it
+// the shell stands where one of its `cd`s led, or where it stood before.
+template <class Place>
+class Blocks {
+public:
+    // Before command `at` is looked at, with the places the one before it left. `failed`: where the
+    // shell stands had a `cd` before it failed. A subshell starts in none of them, but behind it
+    // they count: whether `&&` or `;` stands there is not known here.
+    void enter(const Parsed& parsed,
+               std::size_t at,
+               std::vector<Place>& places,
+               const std::vector<Place>& failed = {}) {
+        // `name() {`, `name() (`, and what stands in one.
+        bool function = in_function() || parsed.brackets[at].contains("()");
+        for (const char bracket : parsed.brackets[at]) {
+            if (bracket == '(') {
+                open_.push_back({.subshell = true, .function = function, .before = places});
+                auto& before = open_.back().before;
+                before.insert(before.end(), failed.begin(), failed.end());
+            } else if (!open_.empty() && open_.back().subshell) {
+                places = std::move(open_.back().before);
+                open_.pop_back();
+                function = in_function() || parsed.brackets[at].contains("()");
+            } else { // a label of a `case`
+                skipped(places);
+            }
+        }
+        const auto& words = parsed.commands[at];
+        for (std::size_t k = 0; k < words.size(); ++k) {
+            const auto is = block_word(words[k]);
+            if (is == Block::opens) {
+                open_.push_back({.function = function, .before = places});
+            } else if (is != Block::none) {
+                skipped(places);
+                if (is == Block::closes && !open_.empty() && !open_.back().subshell) {
+                    open_.pop_back();
+                }
+            } else if (words[k] == "function") {
+                function = true;
+                ++k; // its name
+            } else if (!std::ranges::contains(kBefore, words[k])) {
+                break; // the command itself
+            }
+        }
+    }
+
+    // In a function's body, which runs where it is called from.
+    [[nodiscard]] bool in_function() const { return !open_.empty() && open_.back().function; }
+
+private:
+    static constexpr std::array<std::string_view, 5> kBefore{"then", "do", "!", "time", "coproc"};
+
+    // What stands in the innermost block may not have run.
+    void skipped(std::vector<Place>& places) const {
+        if (open_.empty() || open_.back().subshell) {
+            return;
+        }
+        for (const auto& place : open_.back().before) {
+            if (!std::ranges::contains(places, place)) {
+                places.push_back(place);
+            }
+        }
+    }
+
+    struct Open {
+        bool subshell = false;
+        bool function = false;
+        std::vector<Place> before;
+    };
+
+    std::vector<Open> open_;
+};
 
 // Does the shell perhaps stand where it stood, behind the list that `cd` `at` is in? It may be
 // skipped (`test -d x && cd x; rm y`), or a subshell of its own (`cd x | y`, `cd x && y & rm z`).

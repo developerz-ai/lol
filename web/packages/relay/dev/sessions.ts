@@ -1,6 +1,7 @@
 // The sessions of a scripted server: started, queued, talked to, looked at. `box.ts` is the rest.
-import type { Dir, Session } from '@web/protocol';
+import type { Box, Dir, Session } from '@web/protocol';
 import type { BoxEvents, BoxSpec, EventSink, StartSession, TermSink } from '../src/box/port';
+import { nameOf } from '../src/box/view';
 import { refuse } from '../src/problem';
 import { Lol, type Past } from './lol';
 import { lolTerminal, shellTerminal } from './shell';
@@ -30,6 +31,7 @@ interface Live {
 
 export abstract class ScriptedSessions {
   protected abstract readonly folders: Dir[];
+  private recent: string[] = [];
   private readonly live = new Map<string, Live>();
   private readonly timers = new Set<ReturnType<typeof setTimeout>>();
   private numbers = 0;
@@ -44,6 +46,13 @@ export abstract class ScriptedSessions {
   /** Throws `offline` while nothing can be asked of the server. */
   protected abstract ready(): void;
   protected abstract get hostname(): string;
+  abstract box(): Box;
+
+  /** The folders something was started in, the latest first. */
+  protected folderList(): NonNullable<Box['recent']> {
+    const latest = [...new Set(this.recent)].slice(0, 8);
+    return latest.map((path) => ({ path, name: nameOf(path, HOME) }));
+  }
 
   protected later(millis: number, act: () => void | Promise<void>): void {
     const timer = setTimeout(() => {
@@ -69,17 +78,18 @@ export abstract class ScriptedSessions {
   private add(input: StartSession, plot?: SessionPlot): Live {
     this.numbers += 1;
     const id = `${this.spec.id}.${this.numbers}`;
-    const dir = this.folders.find((one) => one.path === input.dir);
+    const dir = this.dirOf(input);
     const now = Date.now();
     const queued = plot?.queued ?? (input.kind === 'lol' && plot === undefined && !this.hasRoom());
     const session: Session = {
       id,
       box: this.spec.id,
       kind: input.kind,
-      beside: input.beside ?? null,
+      beside: this.besideOf(input.beside),
       external: plot?.external ?? false,
-      dir: input.dir,
-      name: dir?.name ?? input.dir.replace(`${HOME}/workspace/`, '').replace(`${HOME}/`, ''),
+      dir,
+      name: nameOf(dir, HOME),
+      ...(input.kind === 'shell' ? { runs: null } : {}),
       state: queued ? 'queued' : input.kind === 'lol' ? 'starting' : 'idle',
       goal: input.kind === 'lol' ? (input.line?.replace(/^\/goal /, '') ?? null) : null,
       percent: null,
@@ -96,12 +106,21 @@ export abstract class ScriptedSessions {
       unseen: plot?.unseen ?? false,
     };
     const lol =
-      input.kind === 'lol'
-        ? new Lol(input.dir, () => this.update(id), this.pace, input.model)
-        : null;
+      input.kind === 'lol' ? new Lol(dir, () => this.update(id), this.pace, input.model) : null;
     const live: Live = { session, lol, line: input.line ?? null };
     this.live.set(id, live);
     return live;
+  }
+
+  private dirOf({ dir, like }: StartSession): string {
+    const there = like === undefined ? undefined : this.live.get(like)?.session.dir;
+    return there ?? dir.replace(/^~/, HOME);
+  }
+
+  /** A shell beside a shell is beside the lol of that one. */
+  private besideOf(id: string | undefined): string | null {
+    const other = id === undefined ? undefined : this.live.get(id)?.session;
+    return other?.kind === 'shell' ? other.beside : (other?.id ?? null);
   }
 
   private update(id: string): void {
@@ -120,6 +139,7 @@ export abstract class ScriptedSessions {
     const dir = `${HOME}/workspace/${plot.name}`;
     const kind = plot.shell ? 'shell' : 'lol';
     const live = this.add({ dir, kind, line: `/goal ${plot.goal}` }, plot);
+    this.recent.push(dir);
     if (live.lol === null || plot.queued) return;
     live.lol.past({ rounds: 1, ...plot });
     if (plot.rest !== undefined) live.lol.rest(plot.rest, plot.reason, plot.report);
@@ -176,7 +196,9 @@ export abstract class ScriptedSessions {
     this.ready();
     await this.takes(300);
     const live = this.add(input);
+    if (input.like === undefined) this.recent = [live.session.dir, ...this.recent];
     this.events.session(live.session);
+    this.events.box(this.box());
     if (live.session.state === 'starting') this.begin(live);
     return live.session;
   }
@@ -249,9 +271,17 @@ export abstract class ScriptedSessions {
     const { lol, session } = this.find(id);
     if (session.state === 'queued') throw refuse('invalid', 'It waits for its turn.');
     if (lol !== null) return lolTerminal(lol, sink);
-    const folder = session.dir.replace(HOME, '~');
-    return shellTerminal(this.hostname, folder, cols, rows, sink, () => {
-      if (!session.external) void this.end(id);
+    return shellTerminal(sink, {
+      ...{ host: this.hostname, home: HOME, dir: session.dir, cols, rows },
+      later: (millis, act) => this.later(millis, act),
+      now: (dir, runs) => {
+        const live = this.find(id);
+        live.session = { ...live.session, dir, name: nameOf(dir, HOME), runs };
+        this.events.session(live.session);
+      },
+      exited: () => {
+        if (!session.external) void this.end(id);
+      },
     });
   }
 

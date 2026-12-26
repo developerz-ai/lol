@@ -6,7 +6,13 @@ mkdir -p "$web" && exec 9>"$web/.lock" && flock -w 60 9 || exit 75
 
 put() { printf '%s\n' "$2" >"$1.new" && mv -f "$1.new" "$1"; }
 
-t() { tmux -u -L lol "$@"; }
+# Whoever holds the lock waits for nobody without an end: a tmux that stands still (stopped, or its
+# server out of memory) would hold up every start and every close. Ours has longer than the user's:
+# a slow answer of theirs costs a folder, one of ours a start. And what tmux says is taken by
+# `read -t`, never by `$(…)`: tmux hands its output on to its server, so of one that stands still that
+# has no end, also when the client was killed.
+t() { timeout 5 tmux -u -L lol "$@"; }
+SILENT='tmux on the server does not answer.'
 
 # The lol of before is gone from session $1. Its window can end a moment before it does, and a second
 # lol in one directory does not start.
@@ -23,23 +29,29 @@ settle() {
   done
 }
 
+# Fails, with the session still in the queue, when the disk takes nothing: one that runs and has no
+# number here would be taken for dead, and begun a second time beside itself.
 launch() {
-  local id=$1 d=$web/$1 server=() pid i
+  local id=$1 d=$web/$1 server=() pid i runs
   settle "$id"
+  t list-sessions &>/dev/null
+  runs=$?
+  ((runs != 124)) || { echo "$SILENT" >&2; return 1; }
   [[ -e $d/state.json ]] && mv -f "$d/state.json" "$d/was.json"
   rm -f "$d/in" "$d/code" "$d/last" "$d/pid"
   [[ $(cat "$web/run" 2>/dev/null) == "$run_text" ]] || put "$web/run" "$run_text"
   [[ $(cat "$web/tmux.conf" 2>/dev/null) == "$conf_text" ]] || put "$web/tmux.conf" "$conf_text"
-  if ! t list-sessions &>/dev/null; then
+  if ((runs != 0)); then
     # The tmux server in a scope of its own: one started plainly can end with this sign-in.
     export XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR:-/run/user/$UID}
     server=(systemd-run --user --scope --quiet --collect)
     "${server[@]}" true &>/dev/null </dev/null || server=()
   fi
   # 9>&-: the tmux server would keep the lock for as long as it runs.
-  if pid=$("${server[@]}" tmux -u -L lol -f "$web/tmux.conf" new-session -d -P -F '#{pane_pid}' \
-    -s "$id" -x 120 -y 40 bash "$web/run" "$id" 2>&1 </dev/null 9>&-); then
-    put "$d/pid" "$pid"
+  read -r -t 21 pid < <(timeout 20 "${server[@]}" tmux -u -L lol -f "$web/tmux.conf" new-session -d \
+    -P -F '#{pane_pid}' -s "$id" -x 120 -y 40 bash "$web/run" "$id" 2>&1 </dev/null 9>&-)
+  if [[ $pid =~ ^[0-9]+$ ]]; then
+    put "$d/pid" "$pid" || { t kill-session -t "=$id" &>/dev/null; return 1; }
     # Until it is what it will be: on a slow server that takes seconds, and one that is neither
     # queued nor alive in between would be taken for dead and started twice.
     for ((i = 0; i < 600; i++)); do
@@ -48,7 +60,10 @@ launch() {
     done
     ((${#server[@]} == 0)) || protect
   else
-    put "$d/last" "$pid"
+    # Without a word it may have begun all the same. With one, such as a name that is taken, what is
+    # there under it is not ours to end.
+    [[ $pid ]] || t kill-session -t "=$id" &>/dev/null
+    put "$d/last" "${pid:-$SILENT}"
     put "$d/code" 125
   fi
   rm -f "$d/queued"
@@ -57,7 +72,7 @@ launch() {
 # Where we may, the OOM killer is told to spare the tmux server: with it every session would go.
 protect() {
   local pid
-  pid=$(t display-message -p '#{pid}') && ((pid > 1)) &&
+  read -r -t 5 pid < <(t display-message -p '#{pid}') && ((pid > 1)) &&
     if ((UID == 0)); then echo -600 >"/proc/$pid/oom_score_adj"; else
       sudo -n sh -c 'echo -600 >"/proc/$1/oom_score_adj"' _ "$pid"
     fi
@@ -77,7 +92,7 @@ fill() {
   for d in "$web"/*/queued; do
     ((busy < limit)) && [[ -e $d ]] || break
     d=${d%/queued}
-    launch "${d##*/}"
+    launch "${d##*/}" || return
     busy=$((busy + 1))
   done
 }
@@ -85,17 +100,30 @@ fill() {
 need_tmux() { command -v tmux >/dev/null || exit 5; }
 
 case $1 in
-new) # id kind dir model meta line limit
+new) # id kind dir model meta line limit like: prints how it went, and the folder it is in
   need_tmux
-  d=$web/$2
-  [[ -d $4 ]] || exit 4
-  mkdir "$d" && : >"$d/queued" && put "$d/kind" "$3" && put "$d/dir" "$4" || exit 1
-  [[ -z $5 ]] || put "$d/model" "$5"
-  [[ -z $7 ]] || put "$d/line" "$7"
-  # Last: from here on the probe sees it, and it must not look like one that has ended.
-  put "$d/meta.json" "$6" || exit 1
-  if [[ $3 == shell ]]; then launch "$2"; else fill "$8"; fi
-  [[ ! -e $d/queued ]] || echo queued
+  d=$web/$2 dir=$4 now=
+  # Where session $9 is now: one of ours, or after `x-` one of the user's own tmux. When nobody can
+  # tell, the folder that was given; and home when that is gone too, as nobody chose it.
+  if [[ $9 == x-* ]]; then
+    IFS= read -r -d '' -t 2 now < <(timeout 2 tmux -u display-message -p -t "=${9#x-}:" '#{pane_current_path}')
+  elif [[ $9 ]]; then
+    front_of "$9" && now=$(readlink "/proc/$front/cwd")
+  fi
+  now=${now%$'\n'}
+  [[ $now && -d $now ]] && dir=$now
+  [[ -d $dir || -z $9 ]] || dir=$HOME
+  [[ -d $dir ]] || exit 4
+  to_json "$dir"
+  mkdir "$d" || exit 1 # one that is there already is not ours to tidy away
+  # The meta last: from there on the probe sees it, and it must not look like one that has ended.
+  : >"$d/queued" && put "$d/kind" "$3" && put "$d/dir" "$dir" &&
+    { [[ -z $5 ]] || put "$d/model" "$5"; } && { [[ -z $7 ]] || put "$d/line" "$7"; } &&
+    put "$d/meta.json" "{\"dir\":\"$json\",${6#\{}" &&
+    { [[ $3 != shell ]] || launch "$2"; } || { rm -rf -- "${d:?}"; exit 1; }
+  [[ $3 == shell ]] || fill "$8"
+  if [[ -e $d/queued ]]; then echo queued; else echo; fi
+  printf %s "$dir"
   [[ ! -e $d/last ]] || cat "$d/last" >&2
   ;;
 fill) # limit
@@ -111,19 +139,18 @@ resume) # id lol-session by-itself limit
     if ! alive "$2" && [[ ! -e $d/queued ]]; then
       tries=$(cat "$d/tries" 2>/dev/null)
       ((${tries:-0} < 3)) || exit 6
-      : >"$d/queued" # first: nobody is to see it neither queued nor alive
-      put "$d/tries" $((${tries:-0} + 1))
-      [[ -z $3 ]] || put "$d/resume" "$3"
+      # The queue first: nobody is to see it neither queued nor alive. And counted, or not at all.
+      : >"$d/queued" && put "$d/tries" $((${tries:-0} + 1)) &&
+        { [[ -z $3 ]] || put "$d/resume" "$3"; } || { rm -f "$d/queued"; exit 1; }
     fi
   else
     rm -f "$d/tries"
     if [[ -e $d/queued ]]; then
       # Somebody does not want to wait: now, over the limit. It counts as working from here on, and
       # the lock lets it leave the queue only once.
-      launch "$2"
+      launch "$2" || exit 1
     elif ! alive "$2"; then
-      [[ -z $3 ]] || put "$d/resume" "$3"
-      : >"$d/queued"
+      { [[ -z $3 ]] || put "$d/resume" "$3"; } && : >"$d/queued" || exit 1
     fi
   fi
   fill "$5"

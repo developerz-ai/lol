@@ -22,7 +22,10 @@ interface Job {
  * A PR whose head has one ci run (41, attempt 1) and a passing pages run. `attempt2`: the jobs of
  * a re-run someone started after this command read the run, which must never be read.
  */
-const world = (jobs: Job[], options: { status?: string; attempt2?: Job[]; repo?: string } = {}) => {
+const world = (
+  jobs: Job[],
+  options: { status?: string; attempt2?: Job[]; repo?: string; oldGh?: boolean } = {},
+) => {
   const state = { logReads: 0, jobReads: [] as string[] };
   const ci = '.github/workflows/ci.yml';
   const runs = [
@@ -84,6 +87,8 @@ const world = (jobs: Job[], options: { status?: string; attempt2?: Job[]; repo?:
     }
     const log = /actions\/jobs\/(\d+)\/logs/.exec(cmd)?.[1];
     if (log !== undefined) {
+      if (options.oldGh === true && cmd.includes('--allow-escape-sequences'))
+        return { code: 1, stderr: 'unknown flag: --allow-escape-sequences\n\nUsage:  gh api …\n' };
       state.logReads += 1;
       const job = [...jobs, ...(options.attempt2 ?? [])].find((j) => j.id === log);
       if (job?.log === undefined) return { code: 1, stderr: 'HTTP 502: Bad Gateway' };
@@ -240,10 +245,19 @@ test('--json: stdout is only the array, the summary on stderr', async () => {
   expect(w.notes.join('')).toBe('bin/ci-failures: run 41: 1 failed job(s)\n');
 });
 
+test('an older gh without the flag for escape sequences is asked again without it', async () => {
+  const w = world([setup], { oldGh: true });
+  await ciFailures(w.deps, { run: '41' }, plain);
+  expect(w.text()).toContain('fatal: unable to access');
+  expect(w.text()).not.toContain('log unavailable');
+});
+
 test('a log GitHub fails to serve says so, and the other jobs are still read', async () => {
   const w = world([{ ...setup, log: undefined }, tsan]);
   expect(await ciFailures(w.deps, { pr: 7 }, plain)).toBe(1);
-  expect(w.text()).toContain('  log unavailable: gh api --allow-escape-sequences');
+  expect(w.text()).toMatch(
+    /log unavailable: gh api .*jobs\/102\/logs failed \(1\): HTTP 502: Bad Gateway/,
+  );
   expect(w.text()).toContain('WARNING: ThreadSanitizer');
 });
 

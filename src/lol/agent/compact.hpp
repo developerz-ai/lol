@@ -10,6 +10,7 @@
 #include <boost/asio/awaitable.hpp>
 
 #include <algorithm>
+#include <chrono>
 #include <cstdint>
 #include <expected>
 #include <functional>
@@ -51,10 +52,14 @@ inline constexpr int kConciseSectionLines = 8;
 inline constexpr std::int64_t kSummaryFloor = 1'000;
 // The shares below are of the compaction threshold, not of the window, so on a big window they
 // still come before the compaction they lead up to.
-// After a compaction the history should sit below this share of the threshold (in %): above it,
-// the next turns would compact again at once. So elision alone is enough only below it (each one
-// writes the cache anew), and past it after a summary, tool output is elided harder.
+// After a summary the history should sit below this share of the threshold (in %): above it, the
+// next turns would compact again at once, so tool output is elided harder.
 inline constexpr std::int64_t kAfterCompactPercent = 60;
+// Elision alone is enough only below this share of the threshold (in %). What it leaves is written
+// to the cache anew, at 1.25 of a fresh token. A summary reads the history at a tenth, and costs
+// about 15k tokens' worth of output and 1.25 of the 30k it leaves: 60k in all for a history of
+// 150k. Above 40 % elision costs more than that, and the next compaction is due sooner.
+inline constexpr std::int64_t kElisionEnoughPercent = 40;
 // From this share of the threshold (in %), superseded and stale reads are elided early.
 inline constexpr std::int64_t kEarlyElidePercent = 50;
 
@@ -72,6 +77,10 @@ inline constexpr std::int64_t kEarlyElidePercent = 50;
 // Does a reply in it say what the provider counted? Not right after a summary: then
 // estimate_tokens() knows nothing of the system prompt and the tools.
 [[nodiscard]] bool has_reading(const provider::Messages& history);
+
+// How long the vendor keeps what the last reply says it cached (provider::cache_life); five minutes
+// when there is no such reply.
+[[nodiscard]] std::chrono::minutes cache_life(const provider::Messages& history);
 
 // What the provider counted for the last request it answered, over what `prefix` tokens of system
 // prompt and tools and the bytes of the messages come to: dense text (JSON, code, CJK) is more
@@ -95,6 +104,11 @@ std::size_t elide_old_tool_output(provider::Messages& history,
 std::int64_t elide_superseded_reads(provider::Messages& history,
                                     std::int64_t min_tokens,
                                     std::pmr::memory_resource& arena);
+
+// The provider refused the content of a request that ends with tool output: that output, all of the
+// last step's, becomes a note with its reason, `why`; the mail and the reminders on it stay. False:
+// the request ends with something else, and nothing changed.
+bool leave_out_last_output(provider::Messages& history, std::string_view why);
 
 // What survives every compaction word for word: a judged run's rules, the goal, the done-when list,
 // the judge's last gaps, the plan, what is done, the run's PRs and the todo list (docs/idea/03 §
@@ -132,8 +146,8 @@ struct Pins {
 
 // What of a tool result outlives it, joined by newlines; empty when nothing does. The lines the
 // user typed, as render_mail wrote them onto it, are part of the goal; the rules of a directory
-// hold as long as the work there.
-[[nodiscard]] std::string lasting_in(std::string_view text);
+// hold as long as the work there. Of a result that the model never read, every reminder on it.
+[[nodiscard]] std::string lasting_in(std::string_view text, bool was_read = true);
 // How the rules of the directory a call touched begin, in a reminder behind its result.
 inline constexpr std::string_view kPathRules = "Instructions for this path:\n";
 

@@ -26,14 +26,17 @@
 #include <boost/asio/executor_work_guard.hpp>
 #include <boost/asio/use_future.hpp>
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 
 #include <atomic>
 #include <cerrno>
 #include <chrono>
 #include <csignal>
+#include <cstdint>
 #include <filesystem>
 #include <format>
 #include <fstream>
+#include <functional>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -408,6 +411,15 @@ struct IoThread {
     }
 };
 
+// Whether `done` says so within 5 s.
+bool eventually(const std::function<bool()>& done) {
+    const auto give_up = std::chrono::steady_clock::now() + 5s;
+    while (!done() && std::chrono::steady_clock::now() < give_up) {
+        std::this_thread::sleep_for(1ms);
+    }
+    return done();
+}
+
 } // namespace
 
 TEST_CASE("app: a pre-warm pools a connection that the first request reuses",
@@ -421,11 +433,7 @@ TEST_CASE("app: a pre-warm pools a connection that the first request reuses",
     auto& io = thread.io;
     {
         const lol::app::Prewarm warm(client, io, server.url());
-        const auto give_up = std::chrono::steady_clock::now() + 5s;
-        while (!warm.ended() && std::chrono::steady_clock::now() < give_up) {
-            std::this_thread::sleep_for(1ms);
-        }
-        REQUIRE(warm.ended());
+        REQUIRE(eventually([&] { return warm.ended(); }));
         CHECK(warm.outcome().empty());
     }
     auto answer =
@@ -433,6 +441,101 @@ TEST_CASE("app: a pre-warm pools a connection that the first request reuses",
     REQUIRE(answer.get().has_value());
     CHECK(client.stats().connects == 1);
     CHECK(client.stats().reused == 1);
+}
+
+TEST_CASE("app: a pre-warm that failed is not tried again while the user types",
+          "[app][net][concurrency]") {
+    const lol::test::net::FakeResolver dns({}); // a machine without a network
+    lol::net::HttpsClient client({.resolver = dns.resolver()});
+    std::atomic<int> seconds{0};
+    IoThread thread;
+    {
+        lol::app::Prewarm warm(client, thread.io, "https://api.test/", [&] {
+            return std::chrono::seconds{seconds.load()};
+        });
+        REQUIRE(eventually([&] { return warm.ended(); }));
+        CHECK_FALSE(warm.outcome().empty());
+        seconds = 60;
+        warm.again("https://api.test/");
+    }
+    thread.drain();
+    CHECK(dns.calls("api.test") == 1);
+}
+
+TEST_CASE("app: the first request finds its connection open however long the user typed",
+          "[app][net][concurrency]") {
+    const auto ca = lol::test::net::TestCa::generate();
+    const lol::store::test::TempDir dir;
+    const lol::test::net::FakeServer server(
+        [](const lol::test::net::Received&) {
+            return lol::test::net::Script{
+                lol::test::net::Send{lol::test::net::http_response(200, "ok", {})}};
+        },
+        &ca);
+    std::atomic<int> seconds{0}; // since boot, for the client and for the pre-warm
+    const auto since_boot = [&] { return std::chrono::seconds{seconds.load()}; };
+    lol::net::HttpsClient client({.ca_file = ca.write_ca(dir.path()), .since_boot = since_boot});
+    IoThread thread;
+    lol::app::Prewarm warm(client, thread.io, server.url(), since_boot);
+    const auto warmed = [&](std::uint64_t handshakes) {
+        return eventually(
+            [&] { return client.stats().tls_handshakes == handshakes && warm.ended(); });
+    };
+    REQUIRE(warmed(1));
+    const auto handshakes_inside_a_request = [&] {
+        const auto before = client.stats().tls_handshakes;
+        auto answer = boost::asio::co_spawn(
+            thread.io, client.request({.url = server.url()}), boost::asio::use_future);
+        REQUIRE(answer.get().has_value());
+        return client.stats().tls_handshakes - before;
+    };
+    seconds = 20; // the one of the start is of no use any more
+    SECTION("no key was pressed since") {
+        CHECK(handshakes_inside_a_request() == 1);
+    }
+    SECTION("a key opens another") {
+        warm.again(server.url());
+        REQUIRE(warmed(2));
+        for (int key = 0; key < 100; ++key) {
+            warm.again(server.url());
+        }
+        seconds = 25;
+        warm.again(server.url()); // it is there
+        CHECK(handshakes_inside_a_request() == 0);
+        CHECK(server.connections() == 2);
+    }
+}
+
+TEST_CASE("app: the pre-warm goes with the model to another provider", "[app][net][concurrency]") {
+    const auto ok = [](const lol::test::net::Received&) {
+        return lol::test::net::Script{
+            lol::test::net::Send{lol::test::net::http_response(200, "ok", {})}};
+    };
+    const lol::test::net::FakeServer first(ok);
+    const lol::test::net::FakeServer second(ok);
+    const lol::test::net::FakeResolver dns({{"down.test", "no address"}});
+    std::atomic<int> seconds{100};
+    const auto since_boot = [&] { return std::chrono::seconds{seconds.load()}; };
+    lol::net::HttpsClient client({.resolver = dns.resolver(), .since_boot = since_boot});
+    IoThread thread;
+    const bool failed = GENERATE(false, true); // the provider the user leaves, perhaps for that
+    lol::app::Prewarm warm(
+        client, thread.io, failed ? "http://down.test/" : first.url(), since_boot);
+    REQUIRE(eventually([&] { return warm.ended() && (failed || first.connections() == 1); }));
+    CHECK(warm.outcome().empty() == !failed);
+
+    warm.again(second.url()); // `/model`, and the next key at once: no 10 s after the other's
+    REQUIRE(eventually([&] { return second.connections() == 1 && warm.ended(); }));
+    const auto connects = client.stats().connects;
+    auto answer = boost::asio::co_spawn(
+        thread.io, client.request({.url = second.url()}), boost::asio::use_future);
+    REQUIRE(answer.get().has_value());
+    CHECK(client.stats().connects == connects);
+
+    seconds = 200; // no connection of before is of use, and the user types on
+    warm.again(second.url());
+    REQUIRE(eventually([&] { return second.connections() == 2 && warm.ended(); }));
+    CHECK(first.connections() == (failed ? 0U : 1U)); // the start's alone
 }
 
 TEST_CASE("app: ending the run cancels a pre-warm still in flight", "[app][net][concurrency]") {

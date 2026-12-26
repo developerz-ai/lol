@@ -33,6 +33,7 @@
 #include <format>
 #include <functional>
 #include <future>
+#include <iterator>
 #include <memory>
 #include <mutex>
 #include <stdexcept>
@@ -199,8 +200,114 @@ TEST_CASE("bash: a check piped into another command says how the check itself en
           "exit=0\ntwo\n[exit codes of the pipe: 3 0]");
     CHECK(output_of("./check.sh | tail -1 # seen \\") == "exit=0\ntwo"); // never a broken line
     CHECK(output_of("./check.sh") == "exit=3\none\ntwo"); // no pipe: its own code says it
-    CHECK(output_of("./check.sh | tail -1; true") == "exit=0\ntwo"); // the pipe is not the last
-    CHECK(output_of("false | echo hi") == "exit=0\nhi");             // no check: no word about it
+    CHECK(output_of("false | echo hi") == "exit=0\nhi");  // no check: no word about it
+}
+
+TEST_CASE("bash: a check with more commands behind it says how it ended, too", "[tools][bash]") {
+    // Seen in 10 of 33 runs of a suite: `npx jest | tail; git status`. The report then had it as
+    // `unknown`, under a green run.
+    lol::test::ToolHarness h;
+    h.services.bash.gate_commands = {"./check.sh"};
+    std::filesystem::permissions(put(h.dir, "check.sh", "#!/bin/sh\necho one\nexit ${1:-3}\n"),
+                                 std::filesystem::perms::owner_all);
+    const auto said = [&h](std::string c) {
+        const auto r = h.call(bash_tool(), cmd(std::move(c)));
+        INFO(r.content);
+        CHECK(r.content.starts_with("exit=0 ("));
+        const auto at = r.content.rfind("[exit codes");
+        return at == r.content.npos ? std::string("nothing") : r.content.substr(at);
+    };
+    CHECK(said("./check.sh 2>&1 | tail -1; true") == "[exit codes: check.sh 3 | tail 0; true 0]");
+    CHECK(said("./check.sh || true") == "[exit codes: check.sh 3 || true 0]");
+    // The repo's own gate, whatever it is called.
+    std::filesystem::copy_file(h.dir / "check.sh", h.dir / "gate");
+    h.services.bash.gate_commands = {"./gate"};
+    CHECK(said("./gate | tail -1; true") == "[exit codes: gate 3 | tail 0; true 0]");
+    CHECK(said("X=1 ./check.sh 0 | cat && A=2; false\ncat <<'EOF' | cat # both\nx; y\nEOF") ==
+          "[exit codes: check.sh 0 | cat 0 && A= 0; false 1; cat 0 | cat 0]");
+    // What did not run says so, whatever stands around it.
+    CHECK(said("false && ./check.sh | cat || true; ./check.sh 0; ls | cat | cat; true") ==
+          "[exit codes: false 1 && check.sh - | cat - || true 0; check.sh 0; ls 0 | cat 0 | cat 0; "
+          "true 0]");
+    CHECK(said("[ a = b ] && ./check.sh; true") == "[exit codes: [ 1 && check.sh -; true 0]");
+    CHECK(said("set -o pipefail; IFS=0; ./check.sh | cat || true; true") ==
+          "[exit codes: set 0; IFS= 0; check.sh 3 | cat 0 || true 0; true 0]");
+    // The next command still reads the codes of the pipe itself.
+    const auto own = h.call(bash_tool(), cmd("./check.sh | cat; echo \"${PIPESTATUS[0]}\"; true"));
+    CAPTURE(own.content);
+    const bool old_bash =
+        h.call(bash_tool(), cmd("echo \"${BASH_VERSINFO[0]}\"")).content.ends_with("\n3");
+    CHECK(own.content.ends_with(old_bash
+                                    ? "\n3" // macOS's own: only by leaving the line alone
+                                    : "\n3\n[exit codes: check.sh 3 | cat 0; echo 0; true 0]"));
+    // A cd still lasts, and the line's own code is the line's.
+    std::filesystem::create_directories(h.dir / "sub");
+    const auto red = h.call(bash_tool(), cmd("./check.sh; cd sub; false"));
+    CHECK(red.content.starts_with("exit=1 ("));
+    CHECK(red.content.ends_with("[exit codes: check.sh 3; cd 0; false 1]"));
+    CHECK(h.cwd.filename() == "sub");
+    (void)h.call(bash_tool(), cmd("cd .."));
+    // Stopped by `set -e`, the rest never ran.
+    CHECK(h.call(bash_tool(), cmd("set -e; ./check.sh 0; ./check.sh; true"))
+              .content.ends_with("[exit codes: set 0; check.sh 0; check.sh 3; true -]"));
+    // Nothing hidden, no check, or a line whose commands nobody can count before it runs. Read as
+    // two commands, a `[[ a && b ]]` moved every code by one: `check.sh 0` for a check that failed.
+    for (const auto* const quiet : {"cd . && ./check.sh 0",
+                                    "true; ./check.sh 0",
+                                    "false; true",
+                                    "for i in 1 2; do ./check.sh; done; true",
+                                    "(./check.sh; true); true",
+                                    "f() { ./check.sh; }; f; true",
+                                    "eval './check.sh; true'; true",
+                                    "./check.sh & wait",
+                                    "[[ -n \"$HOME\" && -d . ]]; ./check.sh; ls -d .",
+                                    "./check.sh; [[ -z \"$HOME\" || -d . ]]; true",
+                                    "(( 1 && 1 )); ./check.sh; true",
+                                    "case a in a|b) ./check.sh;; esac; true",
+                                    "if ./check.sh; then true; fi; true",
+                                    "{ ./check.sh; true; }; true",
+                                    "./check.sh > >(cat); true",
+                                    "! ./check.sh; true",
+                                    "command eval './check.sh; true'; true",
+                                    "exec > run.log; ./check.sh; true",
+                                    "exec > run.log; true; ./check.sh | cat",
+                                    "set -a; ./check.sh; true",
+                                    "echo ': x' > env.sh; . ./env.sh; ./check.sh; true",
+                                    "C=./check.sh; $C; ./check.sh; true",
+                                    "echo $(./check.sh; true); true"}) {
+        CAPTURE(quiet);
+        CHECK(said(quiet) == "nothing");
+    }
+    CHECK(slurp(h.dir, "run.log") == "one\n"); // the row was a line of the user's file
+}
+
+TEST_CASE("bash: a line runs as written beside the row of its codes", "[tools][bash]") {
+    // `mkdir -p build && cd $_` went to a directory named 0, and a `readonly i` printed an error at
+    // every command behind it.
+    lol::test::ToolHarness h;
+    h.services.bash.gate_commands = {"./check.sh"};
+    std::filesystem::permissions(put(h.dir, "check.sh", "#!/bin/sh\nexit 3\n"),
+                                 std::filesystem::perms::owner_all);
+    const auto [line, printed] = GENERATE(table<std::string, std::string>({
+        {"mkdir -p a/b && cd $_ && pwd | tail -c 5 && cd ../..; ./check.sh; true",
+         "/a/b\n[exit codes: mkdir 0 && cd 0 && pwd 0 | tail 0 && cd 0; check.sh 3; true 0]"},
+        {"echo one two; echo \"$_\"; ./check.sh; true",
+         "one two\ntwo\n[exit codes: echo 0; echo 0; check.sh 3; true 0]"},
+        {"readonly i=1 r=2 o=3; ./check.sh; echo $i$r$o",
+         "123\n[exit codes: readonly 0; check.sh 3; echo 0]"},
+        {"./check.sh; env | grep -c __lol; true",
+         "0\n[exit codes: check.sh 3; env 0 | grep 1; true 0]"},
+    }));
+    CAPTURE(line);
+    const auto r = h.call(bash_tool(), cmd(line));
+    CHECK(r.content.substr(r.content.find('\n') + 1) == printed);
+    // What the first command finds in `$_` is what it finds without a row.
+    const auto first = [&h](std::string_view then) {
+        const auto said = h.call(bash_tool(), cmd(std::format("echo \"<$_>\"; {}", then)));
+        return said.content.substr(said.content.find('<'),
+                                   said.content.find('>') - said.content.find('<'));
+    };
+    CHECK(first("./check.sh; true") == first("true; true"));
 }
 
 TEST_CASE("bash: no pkill -f or pgrep -f finds the line it stands in", "[tools][bash]") {
@@ -491,6 +598,64 @@ TEST_CASE("a background command without a description goes by how it starts", "[
     REQUIRE(list.size() == 2);
     CHECK(list.front().description == "sleep 30; echo one two …"); // no half word: it may be a key
     CHECK(list.back().description == "sleep 30 # serve");
+}
+
+TEST_CASE("command after command leaves no descriptor, process or zombie", "[tools][bash]") {
+    // A run is thousands of commands long. A task that had ended kept its log and its pipe open
+    // for as long as it was listed: up to 64 of them.
+    lol::test::ToolHarness h;
+    h.services.bash.fast_fail_window = milliseconds(1);
+    std::size_t notes = 0;
+    h.agent.reminders->on_push([&] { ++notes; });
+    const auto open_descriptors = [] {
+        return std::distance(std::filesystem::directory_iterator("/dev/fd"),
+                             std::filesystem::directory_iterator{});
+    };
+    const auto round = [&] {
+        CHECK(h.call(bash_tool(), cmd("seq 1 3000")).content.contains("lines elided"));
+        CHECK(h.call(bash_tool(), cmd("sleep 30 & exit 3")).content.starts_with("exit=3"));
+        auto args = cmd("sleep 0.05; echo done");
+        args["background"] = true;
+        const auto due = notes + 1;
+        if (h.call(bash_tool(), args).content.contains("started")) { // else it had ended by then
+            REQUIRE(lol::test::run_until(h.io, [&] { return notes >= due; }));
+        }
+    };
+    round(); // what is opened once
+    const auto before = open_descriptors();
+    for (int i = 0; i < 12; ++i) {
+        round();
+    }
+    CHECK(open_descriptors() <= before);
+    CHECK(h.tasks.running() == 0);
+    CHECK(lol::test::run_until(h.io, [] { return zombie_children().empty(); }));
+}
+
+TEST_CASE("a failed command's long output shows its error lines", "[tools][bash]") {
+    lol::test::ToolHarness h;
+    const auto noisy = [](int code) {
+        return cmd(
+            std::format("seq 1 4000; echo 'src/a.cpp:7:2: error: no member x'; seq 4001 9000; "
+                        "exit {}",
+                        code));
+    };
+    const auto red = h.call(bash_tool(), noisy(2));
+    CHECK(red.content.contains("; of them:\n  4001: src/a.cpp:7:2: error: no member x\n…\n"));
+    CHECK_FALSE(h.call(bash_tool(), noisy(0)).content.contains("no member x"));
+
+    h.services.bash.fast_fail_window = milliseconds(1);
+    auto args = noisy(2);
+    args["command"] = "sleep 0.2; " + std::string(args["command"].as_string());
+    args["background"] = true;
+    int notes = 0;
+    h.agent.reminders->on_push([&] { ++notes; });
+    REQUIRE(h.call(bash_tool(), args).content.contains("started"));
+    REQUIRE(lol::test::run_until(h.io, [&] { return notes > 0; }));
+    const auto said = h.agent.reminders->drain();
+    REQUIRE(said.size() == 1);
+    CAPTURE(said[0]);
+    CHECK(said[0].contains("earlier lines of the log that tell of a failure:\n"
+                           "  4001: src/a.cpp:7:2: error: no member x\nlast lines:\n"));
 }
 
 TEST_CASE("background tasks are listed in the order they were started", "[tools][bash]") {
@@ -1040,6 +1205,51 @@ TEST_CASE("until sees the ready line of a Python server when it is printed",
     const auto r = call->result.get();
     INFO(r.content);
     CHECK(r.content.starts_with("matched: Serving on 8000\nstill running as bg_1"));
+}
+
+TEST_CASE("until sees a ready line that nobody ends", "[tools][bash][concurrency]") {
+    // `printf 'Listening on 3000'`, or a last redraw that ends in `\r`: the server was killed as
+    // stuck after its silence, with the ready text in its output. The clock stands still: no
+    // silence ends the call here.
+    const auto* const text = GENERATE("Listening on 3000", "wait\\rListening on 3000\\r");
+    CAPTURE(text);
+    lol::test::FakeSteadyClock clock;
+    lol::test::ToolHarness h;
+    h.services.bash.clock = clock.fn();
+    h.services.bash.default_silence = kQuiet;
+    auto args = cmd(std::format("echo booting; printf '{}'; sleep 30", text));
+    args["until"] = R"(Listening on \d+)";
+    const auto call = h.start(bash_tool(), args);
+    REQUIRE(lol::test::run_until(h.io, [&] { return call->done(); }));
+    const auto r = call->result.get();
+    INFO(r.content);
+    CHECK(r.content.starts_with("matched: Listening on 3000\nstill running as bg_1"));
+    long_silence(h, clock); // as after any match: a ready server may be quiet
+    CHECK(h.tasks.running() == 1);
+}
+
+TEST_CASE("until matches a prompt once, not again when its line ends",
+          "[tools][bash][concurrency]") {
+    lol::test::ToolHarness h;
+    h.services.bash.fast_fail_window = milliseconds(1);
+    lol::test::TalkPipe talk(h.dir);
+    auto args = cmd(std::format("cat '{}'", talk.path()));
+    args["background"] = true;
+    args["until"] = "name: ?$";
+    REQUIRE(h.call(bash_tool(), args).content.starts_with("task bg_1 started"));
+    std::vector<std::string> notes;
+    const auto noted = [&](std::size_t n) {
+        std::ranges::move(h.agent.reminders->drain(), std::back_inserter(notes));
+        return notes.size() >= n;
+    };
+    REQUIRE(talk.say("your name: "));
+    REQUIRE(lol::test::run_until(h.io, [&] { return noted(1); }));
+    CHECK(notes.front() == "task bg_1 matched: your name: ");
+    REQUIRE(talk.say("\nyour name: \n"));
+    talk.close();
+    REQUIRE(lol::test::run_until(h.io, [&] { return noted(2); })); // its end, and nothing between
+    REQUIRE(notes.size() == 2);
+    CHECK(notes.back().contains(" exited=0 ("));
 }
 
 TEST_CASE("until that never matches says so when the command ends", "[tools][bash]") {
@@ -1631,10 +1841,10 @@ TEST_CASE("a commit that cannot be read in time is not made", "[tools][bash]") {
     Clone c;
     // A clean filter that hangs hangs git's own look at the file, too.
     REQUIRE_FALSE(
-        c.run("git config filter.slow.clean 'sleep 30; cat' && echo '*.bin filter=slow' > "
-              ".gitattributes && echo x > x.bin && git add .gitattributes && git "
-              "update-index --add --cacheinfo 100644,$(echo y | git hash-object -w "
-              "--stdin),x.bin && git commit -qm bin")
+        c.run("echo '*.bin filter=slow' > .gitattributes && echo x > x.bin && git add "
+              ".gitattributes && git update-index --add --cacheinfo 100644,$(echo y | git "
+              "hash-object -w --stdin),x.bin && git commit -qm bin && git config "
+              "filter.slow.clean 'sleep 30; cat'") // last: this commit would wait for it, too
             .is_error);
     const auto quick = std::chrono::steady_clock::now();
     c.h.services.bash.git_stop = milliseconds(300);

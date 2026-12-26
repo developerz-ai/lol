@@ -505,6 +505,36 @@ TEST_CASE("stringified JSON arguments are parsed", "[tools][repair]") {
     CHECK(json::serialize(rep->args) == R"({"command":"ls","silence_ms":500})");
 }
 
+TEST_CASE("web: `look` as models send it opens the page", "[tools][repair]") {
+    Registry r;
+    REQUIRE(r.add(web_tool()));
+    // The address in `look`, `true` and "mobile" were refused, and cost a turn each.
+    for (const auto& [sent, meant] : std::vector<std::pair<std::string_view, std::string_view>>{
+             {R"({"look":"http://localhost:3000/a"})",
+              R"({"urls":["http://localhost:3000/a"],"look":"desktop"})"},
+             {R"({"url":"localhost:3000","look":"localhost:3000"})",
+              R"({"urls":["localhost:3000"],"look":"desktop"})"},
+             {R"({"urls":["a.example"],"look":"b.example"})",
+              R"({"urls":["a.example","b.example"],"look":"desktop"})"},
+             {R"({"urls":["a.example"],"look":true})",
+              R"({"urls":["a.example"],"look":"desktop"})"},
+             {R"({"urls":["a.example"],"look":false})", R"({"urls":["a.example"]})"},
+             {R"({"urls":["a.example"],"look":["desktop","phone"]})",
+              R"({"urls":["a.example"],"look":"both"})"},
+             {R"({"urls":["a.example"],"look":"mobile"})",
+              R"({"urls":["a.example"],"look":"phone"})"},
+             {R"({"urls":["a.example"],"look":["mobile"]})",
+              R"({"urls":["a.example"],"look":"phone"})"},
+             {R"({"look":["localhost:3000"]})",
+              R"({"urls":["localhost:3000"],"look":"desktop"})"}}) {
+        INFO(sent);
+        CHECK(args_of(r, "web", sent) == json::parse(meant).as_object());
+    }
+    const auto tablet = repair(r, "web", json::parse(R"({"urls":["a.example"],"look":"tablet"})"));
+    REQUIRE_FALSE(tablet);
+    CHECK(tablet.error().contains(R"(look must be one of ["desktop","phone","both"])"));
+}
+
 TEST_CASE("other harnesses' edit shapes become edits[]", "[tools][repair]") {
     const auto r = registry();
     // Compared as JSON values: object key order is not part of the contract.

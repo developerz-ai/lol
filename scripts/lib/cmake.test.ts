@@ -1,7 +1,16 @@
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  utimesSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import {
   BUILD_LOCK,
   buildDir,
@@ -11,6 +20,7 @@ import {
   dependencySet,
   lockBuild,
   provenCxx,
+  TREE_USED,
   useSeat,
 } from './cmake';
 import type { ScriptExit } from './exit';
@@ -68,6 +78,72 @@ describe('configure', () => {
     const fake = fakeRunner(() => ({}));
     await configure(harness(fake), root, 'asan', compiler);
     expect(line(fake.calls[0] ?? [])).toContain('--fresh');
+  });
+
+  test('a shared vcpkg tree somebody deleted is unpacked again: a fresh configure', async () => {
+    const toolchain = join(root, 'vcpkg.cmake');
+    writeFileSync(toolchain, '');
+    const tree = join(root, 'trees', '0123456789abcdef');
+    mkdirSync(tree, { recursive: true });
+    writeFileSync(
+      join(build, 'CMakeCache.txt'),
+      `${cache(toolchain)}\nLOL_SHARED_VCPKG_DIR:INTERNAL=${tree}\n`,
+    );
+    writeFileSync(join(build, 'build.ninja'), '');
+    writeFileSync(join(build, DEPS_RECORD), `${dependencySet(root)}\n`);
+    const there = fakeRunner(() => ({}));
+    await configure(harness(there), root, 'asan', compiler);
+    expect(there.calls).toEqual([]);
+    // Another clone's bin/doctor --prune sees no build dir of ours, only this.
+    expect(readdirSync(tree)).toEqual([TREE_USED]);
+    // Each later build says so again, one that configures nothing too: it goes by the age.
+    const old = new Date(Date.now() - 30 * 86_400_000);
+    utimesSync(join(tree, TREE_USED), old, old);
+    await configure(harness(there), root, 'asan', compiler);
+    expect(there.calls).toEqual([]);
+    expect(Date.now() - statSync(join(tree, TREE_USED)).mtimeMs).toBeLessThan(86_400_000);
+    rmSync(tree, { recursive: true });
+    const gone = fakeRunner(() => ({}));
+    await configure(harness(gone), root, 'asan', compiler);
+    expect(line(gone.calls[0] ?? [])).toContain('--preset asan --log-level=WARNING --fresh');
+  });
+
+  test('a download that a server could not serve is tried again; another failure is not', async () => {
+    const said = (code: string) => `error: curl operation failed with response code ${code}.`;
+    const busy = fakeRunner(() => (busy.calls.length < 3 ? { code: 1, stdout: said('503') } : {}));
+    await configure(harness(busy), root, 'asan', compiler, true, [1, 1]);
+    expect(busy.calls).toHaveLength(3);
+    expect(out.join('')).toContain('a server could not serve a download: again in');
+    const down = fakeRunner(() => ({ code: 1, stdout: said('502') }));
+    const tried = configure(harness(down), root, 'asan', compiler, true, [1, 1]);
+    await expect(tried).rejects.toThrow('asan configure is red');
+    expect(down.calls).toHaveLength(3);
+    const wrong = fakeRunner(() => ({ code: 1, stdout: said('404') }));
+    const once = configure(harness(wrong), root, 'asan', compiler, true, [1, 1]);
+    await expect(once).rejects.toThrow('asan configure is red');
+    expect(wrong.calls).toHaveLength(1);
+  });
+
+  test('each file that decides the vcpkg tree configures again: a port, a triplet of our own', async () => {
+    const toolchain = join(root, 'vcpkg.cmake');
+    writeFileSync(toolchain, '');
+    writeFileSync(join(build, 'CMakeCache.txt'), cache(toolchain));
+    writeFileSync(join(build, 'build.ninja'), '');
+    const inputs = ['vcpkg.json', 'vcpkg-ports/foo/a.patch', 'ci/triplets/x64-linux.cmake'];
+    for (const path of inputs) {
+      mkdirSync(dirname(join(root, path)), { recursive: true });
+      writeFileSync(join(root, path), 'old');
+    }
+    for (const path of inputs) {
+      writeFileSync(join(build, DEPS_RECORD), `${dependencySet(root)}\n`);
+      const same = fakeRunner(() => ({}));
+      await configure(harness(same), root, 'asan', compiler);
+      expect([path, same.calls.length]).toEqual([path, 0]);
+      writeFileSync(join(root, path), 'new');
+      const changed = fakeRunner(() => ({}));
+      await configure(harness(changed), root, 'asan', compiler);
+      expect([path, changed.calls.length]).toEqual([path, 1]);
+    }
   });
 
   test('only a build dir these scripts configured proves its compiler', () => {
@@ -154,22 +230,6 @@ describe('dependencySet', () => {
     root = mkdtempSync(join(tmpdir(), 'lol-deps-'));
   });
   afterEach(() => rmSync(root, { recursive: true, force: true }));
-
-  test('bin/lib.sh computes the same hash, so bin/dev and bin/test share the record', async () => {
-    writeFileSync(join(root, 'vcpkg.json'), '{"name":"lol"}\n');
-    writeFileSync(join(root, 'vcpkg-configuration.json'), '{}\n');
-    mkdirSync(join(root, 'vcpkg-ports', 'isocline'), { recursive: true });
-    mkdirSync(join(root, 'vcpkg-ports', 'a-port'), { recursive: true });
-    writeFileSync(join(root, 'vcpkg-ports', 'isocline', 'portfile.cmake'), 'x');
-    writeFileSync(join(root, 'vcpkg-ports', 'isocline', 'Key.patch'), 'y');
-    writeFileSync(join(root, 'vcpkg-ports', 'a-port', 'usage'), 'z');
-    const lib = join(import.meta.dir, '..', '..', 'bin', 'lib.sh');
-    const sh = Bun.spawnSync(['bash', '-c', 'source "$1" && deps_hash', 'bash', lib], {
-      cwd: root,
-    });
-    expect(sh.exitCode).toBe(0);
-    expect(sh.stdout.toString().trim()).toBe(dependencySet(root));
-  });
 
   test('a port file changes it', () => {
     mkdirSync(join(root, 'vcpkg-ports', 'p'), { recursive: true });
@@ -278,84 +338,6 @@ describe('lockBuild', () => {
     expect(said[0]).toContain('waiting for another run to leave build/debug');
     held?.[Symbol.dispose]();
     (await mine)[Symbol.dispose]();
-  });
-
-  test("bin/lib.sh's take_build means the same directory and the same lock (bin/dev, bin/mem)", async () => {
-    const lib = join(import.meta.dir, '..', '..', 'bin', 'lib.sh');
-    const take = (seat: string, more: Record<string, string | undefined> = {}) =>
-      Bun.spawn(
-        ['bash', '-c', 'source "$1" && take_build debug && echo "$build_dir"', 'bin/dev', lib],
-        {
-          cwd: root,
-          env: { ...process.env, ULTIMATE_HEAVY_HOLD: undefined, LOL_SEAT: seat, ...more },
-          stdout: 'pipe',
-          stderr: 'pipe',
-        },
-      );
-    const env = { LOL_BUILD_SUFFIX: '@ui' };
-    const held = await lockBuild(steps, root, 'debug', 'bin/test', { ...queueing, env });
-    const waiting = take('ui');
-    const first = await waiting.stderr.getReader().read();
-    expect(new TextDecoder().decode(first.value)).toContain('waiting for another run to leave');
-    // Inside a heavy slot it must not wait: the holder may be waiting for a slot itself.
-    const slotted = take('ui', { ULTIMATE_HEAVY_HOLD: '/x' });
-    expect(await new Response(slotted.stderr).text()).toMatch(
-      /^bin\/dev: build\/debug@ui is in use by another run, .*LOL_SEAT=<name>/,
-    );
-    expect(await slotted.exited).toBe(75);
-    held[Symbol.dispose]();
-    expect(await new Response(waiting.stdout).text()).toBe('build/debug@ui\n');
-    const bad = take('a/b');
-    expect(await bad.exited).toBe(64);
-  });
-
-  test('take_build never keeps the lock of a directory that was pruned while it waited', async () => {
-    const lib = join(import.meta.dir, '..', '..', 'bin', 'lib.sh');
-    const dir = join(root, 'build', 'debug');
-    const doctor = await lockBuild(steps, root, 'debug', 'bin/doctor', queueing);
-    // Holds the build dir until its stdin closes, as bin/dev does for as long as it runs.
-    const dev = Bun.spawn(
-      ['bash', '-c', 'source "$1" && take_build debug && echo locked && cat', 'bin/dev', lib],
-      {
-        cwd: root,
-        env: { ...process.env, ULTIMATE_HEAVY_HOLD: undefined, LOL_SEAT: undefined },
-        stdin: 'pipe',
-        stdout: 'pipe',
-        stderr: 'pipe',
-      },
-    );
-    await dev.stderr.getReader().read(); // it waits
-    rmSync(dir, { recursive: true });
-    doctor[Symbol.dispose]();
-    await dev.stdout.getReader().read(); // it has a lock: the one the next run asks for?
-    const next = tryLock(join(dir, BUILD_LOCK));
-    dev.stdin.end();
-    await dev.exited;
-    expect(next).toBeUndefined();
-  });
-
-  test('take_build: a directory gone before its lock is open is made again; another error ends it', async () => {
-    const lib = join(import.meta.dir, '..', '..', 'bin', 'lib.sh');
-    // bin/doctor renames the directory away right after the first mkdir.
-    const race = `mkdir() { command mkdir "$@"; [[ -e raced ]] || { : >raced; rm -r "$2"; }; }`;
-    const take = (before: string) =>
-      Bun.spawnSync(
-        [
-          'bash',
-          '-c',
-          `set -euo pipefail; source "$1"; ${before}; take_build debug; echo locked`,
-          'bin/dev',
-          lib,
-        ],
-        { cwd: root, env: { ...process.env, LOL_SEAT: undefined }, timeout: 4000 },
-      );
-    const raced = take(race);
-    expect([raced.stdout.toString(), raced.stderr.toString()]).toEqual(['locked\n', '']);
-    rmSync(join(root, 'build'), { recursive: true });
-    mkdirSync(join(root, 'build', 'debug', BUILD_LOCK), { recursive: true }); // not a file
-    const bad = take(':');
-    expect(bad.exitCode).toBe(1);
-    expect(bad.stderr.toString()).toContain('Is a directory');
   });
 
   test('Ctrl-C ends the wait', async () => {

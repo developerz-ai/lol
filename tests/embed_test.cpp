@@ -204,7 +204,7 @@ TEST_CASE("embed: the prompts carry the signal-not-noise response rules", "[embe
     contains("prompts/system.md", "Say \"not verified\" for a claim no tool result");
     contains("prompts/system.md", "Plain words, for someone who was not watching");
     contains("prompts/system.md", "only when it changes what the user would do");
-    contains("prompts/commands/goal.md", "Complete over short: never drop a required item");
+    contains("prompts/commands/goal.md", "Never drop a required item, failure or deferral");
     contains("prompts/subagent.md", "Fields only, one line per item, no prose");
     contains("prompts/subagent.md", "Never drop an item to be brief");
     contains("prompts/judge.md", "Then one instruction, with the exact path, command or PR");
@@ -241,10 +241,11 @@ TEST_CASE("embed: the agent and its judge go by the same rules", "[embed]") {
     for (const auto* run : {"prompts/commands/goal.md", "prompts/commands/feature.md"}) {
         CHECK_FALSE(lol::embedded::get(run).value_or("").contains("\nRoot cause:"));
     }
-    contains("prompts/commands/goal.md",
-             "Only a fixed bug adds `Root cause: <chain>`, above Changed.");
-    contains("prompts/commands/goal.md",
-             "nor on a wrong gap of lol's judge: the user never saw it");
+    // Nor the cause of a fault that the run itself had made, told as if the user's program had it.
+    contains(
+        "prompts/commands/goal.md",
+        "Only a bug the user had adds `Root cause: <chain>`, above Changed, never one you made");
+    contains("prompts/commands/goal.md", "a wrong gap of lol's judge (the user never saw it)");
     contains("prompts/commands/goal.md", "never one that deletes data");
 }
 
@@ -344,15 +345,13 @@ TEST_CASE("embed: the prompts aim the work at the people who use it", "[embed]")
     contains("prompts/system.md", "judge it as they will meet it, not as the diff reads");
     // The owner (2026-12-20): lol is about solving root problems, said once, up front.
     contains("prompts/system.md", "a fix that only hides the error is not done");
-    contains("prompts/system.md",
-             "symptom → mechanism → cause before you fix, and name it in the report");
+    contains("prompts/system.md", "symptom → mechanism → cause before you fix");
     contains("prompts/system.md", "# What you ship is used");
     contains("prompts/system.md", "Name who uses it and what for before you build");
     contains("prompts/system.md", "Why: tests prove the code; use proves the product.");
     contains("prompts/system.md", "The paths nobody demos end in a clear state or message");
     contains("prompts/system.md", "Depth follows the ask");
     contains("prompts/system.md", "A line the user types mid-run is part of the goal");
-    contains("prompts/system.md", "`bash {until:");
     contains("prompts/system.md", "A page: `web {look}`, \"desktop\" and \"phone\"");
     contains("prompts/commands/goal.md", "Try it:");
     contains("prompts/judge.md", "The user added while it ran");
@@ -611,6 +610,6 @@ TEST_CASE("embed: the skill descriptions stay within their size budget", "[embed
 // is not added on top, and one that only a run needs goes into the run's prompt, sent once.
 TEST_CASE("embed: the system prompt and the prompt of a run stay within their size budgets",
           "[embed]") {
-    CHECK(lol::embedded::get("prompts/system.md").value_or("").size() <= 13'200);
-    CHECK(lol::embedded::get("prompts/commands/goal.md").value_or("").size() <= 4'900);
+    CHECK(lol::embedded::get("prompts/system.md").value_or("").size() <= 13'100);
+    CHECK(lol::embedded::get("prompts/commands/goal.md").value_or("").size() <= 4'800);
 }

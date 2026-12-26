@@ -255,6 +255,40 @@ TEST_CASE("mcp http: a short token echoed in a JSON-RPC error is not forwarded",
     CHECK(said.find("xyz") == std::string::npos);
 }
 
+TEST_CASE("mcp http: that a call's arguments are wrong is told, not in the server's words",
+          "[tools][mcp]") {
+    // In lol's words: the server's can hold a token in a shape no redaction knows, here a part of
+    // the URL's path.
+    boost::asio::io_context io;
+    FakeHttp http;
+    http.replies.push_back([](const lol::tools::web::HttpRequest& req)
+                               -> std::expected<lol::tools::web::HttpResponse, std::string> {
+        const auto sent = boost::json::parse(req.body);
+        lol::tools::web::HttpResponse r;
+        r.status = 200;
+        r.headers = {{"Content-Type", "application/json"}};
+        r.body = boost::json::serialize(boost::json::object{
+            {"jsonrpc", "2.0"},
+            {"id", sent.at("id")},
+            {"error",
+             {{"code", -32602},
+              {"message",
+               "Invalid arguments for tool get_issue: owner is required, not pathtok-9a8b7c"}}}});
+        return r;
+    });
+    auto c = http_config();
+    c.url = "https://example.com/mcp/pathtok-9a8b7c/sse";
+    c.headers = {};
+    Client client(start_http(http, c));
+    const auto got =
+        lol::test::run(io, client.call("get_issue", {}, Clock::now() + std::chrono::seconds(5)));
+    REQUIRE_FALSE(got);
+    CHECK(
+        describe(got.error()) ==
+        "server error -32602: tools/call: the server refused the arguments, compare them with the "
+        "tool's schema");
+}
+
 TEST_CASE("mcp http: an HTTP error surfaces with its status, never its body", "[tools][mcp]") {
     boost::asio::io_context io;
     FakeHttp http;

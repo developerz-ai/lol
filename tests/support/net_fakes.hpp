@@ -14,6 +14,7 @@
 #include <openssl/bio.h>
 #include <openssl/evp.h>
 #include <openssl/pem.h>
+#include <openssl/ssl.h>
 #include <openssl/x509.h>
 #include <openssl/x509v3.h>
 
@@ -302,14 +303,21 @@ class FakeServer {
 public:
     using Handler = std::function<Script(const Received&)>;
 
-    // Plain HTTP unless `ca` is given (then TLS with its leaf certificate).
-    explicit FakeServer(Handler handler, const TestCa* ca = nullptr)
+    // Plain HTTP unless `ca` is given (then TLS with its leaf certificate). `tls_version`: the only
+    // one it speaks (TLS1_2_VERSION); 0 = any.
+    explicit FakeServer(Handler handler, const TestCa* ca = nullptr, int tls_version = 0)
         : handler_(std::move(handler))
         , acceptor_(ioc_, tcp::endpoint(asio::ip::make_address("127.0.0.1"), 0)) {
         if (ca != nullptr) {
             tls_.emplace(ssl::context::tls_server);
             tls_->use_certificate_chain(asio::buffer(ca->leaf_pem));
             tls_->use_private_key(asio::buffer(ca->leaf_key_pem), ssl::context::pem);
+            if (tls_version != 0) {
+                detail::check(
+                    SSL_CTX_set_min_proto_version(tls_->native_handle(), tls_version) == 1 &&
+                        SSL_CTX_set_max_proto_version(tls_->native_handle(), tls_version) == 1,
+                    "TLS version");
+            }
         }
         asio::co_spawn(ioc_, accept_loop(), asio::detached);
         thread_ = std::thread([this] { ioc_.run(); });

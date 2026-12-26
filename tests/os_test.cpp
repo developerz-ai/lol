@@ -16,6 +16,7 @@
 #include <unistd.h>
 
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 
 #include <algorithm>
 #include <array>
@@ -26,12 +27,14 @@
 #include <filesystem>
 #include <format>
 #include <fstream>
+#include <functional>
 #include <iterator>
 #include <map>
 #include <optional>
 #include <set>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace fs = std::filesystem;
@@ -90,6 +93,32 @@ private:
     pid_t pid_;
 };
 
+#if defined(__linux__)
+// Called with a process's pid between the look at its group or session number and what lol does
+// next. The seam is libc's: the two calls below, this program's own, win over it.
+std::function<void(pid_t)> after_number;
+
+class AfterNumber {
+public:
+    explicit AfterNumber(std::function<void(pid_t)> act) { after_number = std::move(act); }
+
+    AfterNumber(const AfterNumber&) = delete;
+    AfterNumber& operator=(const AfterNumber&) = delete;
+    AfterNumber(AfterNumber&&) = delete;
+    AfterNumber& operator=(AfterNumber&&) = delete;
+
+    ~AfterNumber() { after_number = nullptr; }
+};
+
+pid_t number_of(long call, pid_t pid) {
+    const auto number = static_cast<pid_t>(::syscall(call, pid));
+    if (after_number) {
+        after_number(pid);
+    }
+    return number;
+}
+#endif
+
 bool readable_within(int fd, int ms) {
     pollfd p{.fd = fd, .events = POLLIN, .revents = 0};
     return ::poll(&p, 1, ms) == 1;
@@ -109,6 +138,16 @@ std::pair<os::Fd, int> listener(int family, Address address, in_port_t Address::
 }
 
 } // namespace
+
+#if defined(__linux__)
+extern "C" pid_t getpgid(pid_t pid) noexcept {
+    return number_of(SYS_getpgid, pid);
+}
+
+extern "C" pid_t getsid(pid_t pid) noexcept {
+    return number_of(SYS_getsid, pid);
+}
+#endif
 
 TEST_CASE("os: a tethered child ends with its parent, across its exec", "[os]") {
     std::array<int, 2> pipe{-1, -1};
@@ -249,6 +288,114 @@ TEST_CASE("os: processes tells who this process is, and a zombie from a live chi
     CHECK_FALSE(os::start_time(child.pid()));
 }
 
+TEST_CASE("os: a group is who is in it, zombies too, a session who still runs in it", "[os]") {
+    const Forked other([] { ::pause(); }); // in this process's group and session
+    std::array<int, 2> ready{-1, -1};
+    REQUIRE(os::pipe2(ready.data(), O_CLOEXEC) == 0);
+    const os::Fd told{ready[0]};
+    os::Fd tell{ready[1]};
+    std::array<int, 2> held{-1, -1};
+    REQUIRE(os::pipe2(held.data(), O_CLOEXEC) == 0);
+    const os::Fd hold{held[0]};
+    const os::Fd let_go{held[1]}; // the end of the test, however it comes, ends the member
+    const Forked leader([&] {
+        ::setsid();
+        if (::fork() == 0) { // the session's, in a group of its own
+            ::setpgid(0, 0);
+            ::close(held[1]);
+            const pid_t self = ::getpid();
+            (void)!::write(tell.get(), &self, sizeof self);
+            char none = 0;
+            (void)!::read(hold.get(), &none, 1);
+            ::_exit(0);
+        }
+        ::_exit(0); // a zombie from here on
+    });
+    tell.reset(); // with no member to write its number, the read below ends
+    pid_t member = 0;
+    REQUIRE(::read(told.get(), &member, sizeof member) == static_cast<ssize_t>(sizeof member));
+    siginfo_t info{};
+    REQUIRE(::waitid(P_PID, static_cast<id_t>(leader.pid()), &info, WEXITED | WNOWAIT) == 0);
+
+    const auto group = os::group_of(leader.pid());
+    REQUIRE(group.size() == 1);
+    REQUIRE(group.contains(leader.pid()));
+    CHECK(group.at(leader.pid()).zombie);
+
+    const auto session = os::session_of(leader.pid());
+    CHECK(session.size() == 1); // not the leader: a zombie, whose session macOS does not say
+    REQUIRE(session.contains(member));
+    CHECK(session.at(member).pgrp == member);
+    CHECK_FALSE(session.at(member).zombie);
+
+    CHECK(os::group_of(::getpgrp()).contains(other.pid()));
+    CHECK(os::session_of(::getsid(0)).contains(other.pid()));
+}
+
+TEST_CASE("os: who leaves a group or a session while it is read is not in it", "[os]") {
+    // Listed with the group it had gone to, it was signalled there.
+#if defined(__linux__)
+    const bool of_session = GENERATE(false, true);
+    CAPTURE(of_session);
+    const pid_t ours = of_session ? ::getsid(0) : ::getpgrp();
+    std::array<int, 2> ends{-1, -1};
+    REQUIRE(::socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, ends.data()) == 0);
+    const os::Fd here{ends[0]};
+    os::Fd there{ends[1]};
+    const Forked leaver([&there] { // told to, it leaves both, and says so
+        char word = 0;
+        (void)!::read(there.get(), &word, 1);
+        ::setsid();
+        (void)!::write(there.get(), &word, 1);
+        ::pause();
+    });
+    there.reset(); // should it end, the read below does too
+    bool left = false;
+    const AfterNumber leave([&](pid_t pid) {
+        if (pid == leaver.pid() && !left) {
+            char word = 'x';
+            left = ::write(here.get(), &word, 1) == 1 && ::read(here.get(), &word, 1) == 1;
+        }
+    });
+    const auto found = of_session ? os::session_of(ours) : os::group_of(ours);
+    CHECK(left);
+    CHECK(found.contains(::getpid()));
+    CHECK_FALSE(found.contains(leaver.pid()));
+#else
+    // The kernel looks twice itself, and nothing gets in between by a plan: only by chance.
+    const Forked wanderer([home = ::getpgrp()] {
+        for (;;) {
+            ::setpgid(0, 0);
+            ::setpgid(0, home);
+        }
+    });
+    for (int i = 0; i < 500; ++i) {
+        const auto group = os::group_of(::getpgrp());
+        const auto it = group.find(wanderer.pid());
+        REQUIRE((it == group.end() || it->second.pgrp == ::getpgrp()));
+    }
+#endif
+}
+
+TEST_CASE("os: a process has the name of the program it runs", "[os]") {
+    // Until its exec it has this one's.
+    const Forked child([] {
+        ::setsid();
+        ::execlp("sleep", "sleep", "100", nullptr);
+    });
+    const auto named = [&](const std::map<pid_t, os::Process>& found) {
+        const auto it = found.find(child.pid());
+        return it == found.end() ? std::string{} : it->second.name;
+    };
+    const auto end = std::chrono::steady_clock::now() + 5s;
+    while (named(os::session_of(child.pid())) != "sleep" &&
+           std::chrono::steady_clock::now() < end) {
+        std::this_thread::sleep_for(1ms);
+    }
+    CHECK(named(os::session_of(child.pid())) == "sleep");
+    CHECK(named(os::processes()) == "sleep");
+}
+
 TEST_CASE("os: what an ended child used counts until somebody waits for it", "[os]") {
     // Not counted on macOS, a command whose child had just ended seemed to have worked less.
     Forked child([] {
@@ -330,6 +477,37 @@ TEST_CASE("os: the time since boot goes on, and is no less than the time awake",
     CHECK(first >= awake - 1s);
     std::this_thread::sleep_for(2ms);
     CHECK(os::since_boot() - first >= 2ms);
+}
+
+TEST_CASE("os: a peer that closed is told from one that only wrote, and when it was last heard",
+          "[os]") {
+    sockaddr_in v4{};
+    v4.sin_family = AF_INET;
+    v4.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    const auto [server, port] = listener(AF_INET, v4, &sockaddr_in::sin_port);
+    REQUIRE(server);
+    v4.sin_port = htons(static_cast<in_port_t>(port));
+    const os::Fd client{::socket(AF_INET, SOCK_STREAM, 0)};
+    // NOLINTNEXTLINE(*-reinterpret-cast): BSD sockets
+    REQUIRE(::connect(client.get(), reinterpret_cast<const sockaddr*>(&v4), sizeof v4) == 0);
+    os::Fd peer{::accept(server.get(), nullptr, nullptr)};
+    REQUIRE(peer);
+    CHECK_FALSE(os::peer_closed(client.get()));
+    REQUIRE(::write(peer.get(), "x", 1) == 1);
+    REQUIRE(readable_within(client.get(), 5000));
+    CHECK_FALSE(os::peer_closed(client.get()));
+#if defined(__linux__)
+    REQUIRE(os::last_heard(client.get()).has_value());
+    CHECK(os::last_heard(client.get()) < 5s);
+#else
+    CHECK_FALSE(os::last_heard(client.get()));
+#endif
+    peer.reset(); // what it wrote is still unread
+    const auto end = std::chrono::steady_clock::now() + 5s;
+    while (!os::peer_closed(client.get()) && std::chrono::steady_clock::now() < end) {
+        std::this_thread::sleep_for(1ms);
+    }
+    CHECK(os::peer_closed(client.get()));
 }
 
 TEST_CASE("os: a connection is asked whether its other end is there, and gives up", "[os]") {

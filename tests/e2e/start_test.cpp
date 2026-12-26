@@ -6,6 +6,7 @@
 
 #include "support/fake_provider.hpp"
 #include "support/fixture_repo.hpp"
+#include "support/gate.hpp"
 #include "support/held_git.hpp"
 #include "support/lol.hpp"
 #include "support/repl.hpp"
@@ -63,8 +64,8 @@ std::vector<std::string> posts(const FakeProvider& provider) {
 TEST_CASE("e2e: a git that hangs holds the first request, not the prompt", "[e2e]") {
     Repl repl{answers(2)};
     const HeldGit git{repl.world(), kStatus};
-    repl.start(); // the prompt, while git hangs
-    CHECK(git.held());
+    repl.start();                                   // the prompt, while git hangs
+    CHECK(within(60s, [&] { return git.held(); })); // it may start after the prompt
     repl.type("THE-GOAL");
     CHECK_FALSE(repl.sends("THE-GOAL", 1s)); // it holds the checkout's state, or says why not
     git.release();
@@ -115,7 +116,7 @@ TEST_CASE("e2e: a line entered just before /exit is there for lol -c", "[e2e]") 
     CHECK(repl.quit());
 }
 
-TEST_CASE("e2e: only the first start in a checkout waits for gh's login", "[e2e]") {
+TEST_CASE("e2e: a start waits for gh's login until gh has said yes here once", "[e2e]") {
     const auto model = answers(1);
     auto provider = FakeProvider::start(model.responder());
     REQUIRE(provider.has_value());
@@ -128,15 +129,17 @@ TEST_CASE("e2e: only the first start in a checkout waits for gh's login", "[e2e]
     const HeldProgram gh{
         world, "gh", "auth token", std::format("[ -e '{}' ]; exit $?", ok.string())};
 
-    const auto ask = [&] {
+    const auto ask = [&](bool gh_hangs = false) {
         const auto before = posts(**provider).size();
-        const auto ran = world.run(repo->root(), {"-p", "hello"});
-        REQUIRE(ran.has_value());
-        INFO(show(*ran));
-        CHECK(ran->exit.code == 0);
-        const auto all = posts(**provider);
-        REQUIRE(all.size() > before);
-        return all[before].contains(kOffersPr);
+        auto lol = world.start(repo->root(), {"-p", "hello"}, false);
+        REQUIRE(lol.has_value());
+        REQUIRE(lol->read_until(
+            60s, [&] { return posts(**provider).size() > before && (!gh_hangs || gh.held()); }));
+        gh.release(); // held, it had no say in the first request
+        const auto exit = lol->wait(60s);
+        INFO(lol->out() << lol->err());
+        CHECK(exit.value_or(Exit{}).code == 0); // Exit{} is -1: fails when missing
+        return posts(**provider)[before].contains(kOffersPr);
     };
 
     gh.release();
@@ -144,21 +147,15 @@ TEST_CASE("e2e: only the first start in a checkout waits for gh's login", "[e2e]
     CHECK(posts(**provider).front().contains(kNobodyThere));
 
     gh.hold();
-    const auto before = posts(**provider).size();
-    auto lol = world.start(repo->root(), {"-p", "hello"}, false);
-    REQUIRE(lol.has_value());
-    REQUIRE(within(20s, [&] { return posts(**provider).size() > before; })); // gh hangs meanwhile
-    CHECK(gh.held());
-    CHECK(posts(**provider)[before].contains(kOffersPr));
-    gh.release();
-    CHECK(lol->wait(60s).has_value());
+    CHECK(ask(/*gh_hangs=*/true));
 
-    // Logged out: that start finds out beside its first request, and the next one offers none,
-    // without waiting either.
+    // Logged out: that start finds out beside its first request, and the next one offers none.
     std::filesystem::remove(ok);
-    (void)ask();
-    gh.hold();
+    CHECK(ask());
     CHECK_FALSE(ask());
+    // A no is asked again and waited for: the user may have logged in since.
+    std::ofstream(ok) << "";
+    CHECK(ask());
 }
 
 TEST_CASE("e2e: a provider key in GITHUB_TOKEN is still gh's login; another one gh never sees",

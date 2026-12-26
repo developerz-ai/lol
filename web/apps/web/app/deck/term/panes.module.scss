@@ -1,0 +1,97 @@
+@use '../../../shared/tokens' as t;
+
+.panes {
+  position: relative;
+  flex: 1;
+  min-block-size: 0;
+  overflow: hidden;
+}
+
+// Where and how large: four shares, from the tree.
+.pane {
+  position: absolute;
+  inset-block-start: var(--y);
+  inset-inline-start: var(--x);
+  inline-size: var(--w);
+  block-size: var(--h);
+  overflow: hidden;
+
+  &[hidden] {
+    display: none;
+  }
+}
+
+// The one with the keys, where there are several.
+.front::before {
+  content: '';
+  position: absolute;
+  inset-block-start: 0;
+  inset-inline: 0;
+  z-index: t.z(raised);
+  block-size: t.stroke(thick);
+  background: t.role('accent');
+  pointer-events: none;
+}
+
+// A hairline to look at, and room around it for a hand.
+.line {
+  --grip: #{t.space(2)};
+
+  position: absolute;
+  z-index: t.z(raised);
+  touch-action: none;
+
+  &::after {
+    content: '';
+    position: absolute;
+    background: t.role('line');
+    @include t.transition(background-color);
+  }
+
+  &:hover::after,
+  &:active::after {
+    background: t.role('fg-muted');
+  }
+
+  &:focus-visible {
+    outline: none;
+
+    &::after {
+      background: t.role('accent');
+      outline: t.stroke(thick) solid t.role('accent');
+      outline-offset: 0;
+    }
+  }
+
+  @media (pointer: coarse) {
+    --grip: #{t.space(6)};
+  }
+}
+
+.beside {
+  inset-block-start: var(--y);
+  inset-inline-start: calc(var(--x) - var(--grip) / 2);
+  inline-size: var(--grip);
+  block-size: var(--h);
+  cursor: col-resize;
+
+  &::after {
+    inset-block: 0;
+    inset-inline-start: calc(50% - #{t.stroke(hairline)} / 2);
+    inline-size: t.stroke(hairline);
+  }
+}
+
+.below {
+  inset-block-start: calc(var(--y) - var(--grip) / 2);
+  inset-inline-start: var(--x);
+  inline-size: var(--w);
+  block-size: var(--grip);
+  cursor: row-resize;
+
+  &::after {
+    inset-inline: 0;
+    inset-block-start: calc(50% - #{t.stroke(hairline)} / 2);
+    block-size: t.stroke(hairline);
+  }
+}

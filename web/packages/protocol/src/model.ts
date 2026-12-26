@@ -115,6 +115,10 @@ export interface Care {
   readonly lastClean?: { readonly at: Millis; readonly freed: number; readonly auto: boolean };
 }
 
+/**
+ * `online`: all its sessions were told before this was, and `session.gone` for those that ended
+ * meanwhile. Until then the list may lack some. An older relay says it as soon as it is connected.
+ */
 export type BoxState = 'connecting' | 'setup' | 'online' | 'offline' | 'refused';
 
 export interface Box {
@@ -130,6 +134,8 @@ export interface Box {
   readonly order: number;
   /** How many lols work here at once; more wait in the queue. */
   readonly limit: number;
+  /** Where tasks and terminals were started from here, the latest first, at most eight. */
+  readonly recent?: readonly Pick<Dir, 'path' | 'name'>[];
   readonly facts?: Facts;
   readonly vitals?: Vitals;
   readonly setup: readonly Step[];
@@ -139,7 +145,7 @@ export interface Box {
 export interface Dir {
   /** Absolute. */
   readonly path: string;
-  /** `org/repo` when it lies at `~/workspace/<org>/<repo>`, else the path from home. */
+  /** `org/repo` when it lies at `~/workspace/<org>/<repo>` (`org/repo/src`), else the path from home. */
   readonly name: string;
   readonly branch: string | null;
   readonly usedAt: Millis;
@@ -196,9 +202,12 @@ export interface Session {
   readonly beside: string | null;
   /** A tmux session somebody else started on this box; it can be looked at, not closed. */
   readonly external: boolean;
+  /** Of a shell: where it is now. */
   readonly dir: string;
   /** As `Dir.name`. */
   readonly name: string;
+  /** Of a shell: the program in front, `htop`; `null` at its prompt. Unset where nobody can tell. */
+  readonly runs?: string | null;
   readonly state: SessionState;
   readonly reason?: string;
   /** What it was asked to do, as typed. */

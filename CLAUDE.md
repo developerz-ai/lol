@@ -2,7 +2,7 @@
 
 The coding agent CLI built for elite devs, with full access: it gets things done, efficient (good value per dollar), fast, good to build with. Yolo by design (no permission prompts), unattended from one ask to merged PRs. One C++23 binary, any OpenAI/Anthropic-compatible provider, seven commands (`/goal`, `/planx`, `/feature`, `/init`, `/resume`, `/model`, `/effort`; a line without one is a message, answered without a judge), yolo only, asks only at the start (before main's first change; headless, it stops with exit 4 instead of guessing); one ask from a 100-line fix to a program of many large PRs.
 
-**Status `As of 2026-12-24`:** v1.8 on `main` (last plan `docs/plans/2026/12/23/105-v1-4-everywhere/`; what is released: `git describe --tags --abbrev=0 origin/main`), every module wired in `src/lol/app/`; next: `next_step` in plan 105's `status.yml`; the paid M7 and A/B eval runs (auto staff's too) were skipped (§ Limits). What is not built or not met is in `docs/idea/00-thesis.md` § Limits, the one list: read it, and never describe unbuilt behaviour as existing.
+**Status `As of 2026-12-26`:** v1.11 on `main` (last plan `docs/plans/2026/12/25/106-v1-11-lean-and-solid/`; what is released: `git describe --tags --abbrev=0 origin/main`), every module wired in `src/lol/app/`, lol on the web in `web/`; next: `next_step` in plan 106's `status.yml`; the paid M7 runs were skipped (§ Limits). What is not built or not met is in `docs/idea/00-thesis.md` § Limits, the one list: read it, and never describe unbuilt behaviour as existing.
 
 ## Response rules
 Execute, no preamble. Read before speculating. Disagree when wrong. Terse. Final report: changed · verified · PRs · deferred · next.
@@ -47,8 +47,8 @@ Ask the `ulsp` MCP server before a grep and read loop: `explore` for where somet
 ```bash
 bin/setup                                  # toolchain + bun check, vcpkg bootstrap, bun install (exit 75 + the fix line when a precondition is missing)
 bin/doctor [--prune]                       # after a reboot or a weird failure: toolchain, caches, stale build dirs and worktrees
-bin/dev -v                                 # debug build + run with args
-bin/test [--changed] [ctest args]          # inner loop: debug build (shared ccache, mold), fast tests (-LE slow|e2e|fuzz); --changed = touched modules only
+bin/dev -v                                 # builds lol alone (debug) and runs it where you are, with these args
+bin/test [--changed] [ctest args]          # inner loop: debug build (shared ccache, mold), fast tests (-LE slow|e2e|fuzz); --changed = touched modules only (a changed test file: its own cases)
 bin/check <paths>                          # scoped gate: those files + their modules' tests; exit 79 = passed, CI grades the rest
 bin/check                                  # THE gate (queues itself through heavy): public tree, format, scripts, ASan+UBSan+LSan -Werror, tidy, TSan, bench
 bin/check-public-tree [--self-test]        # no private names, secrets or third-party source in the tree (a stage of bin/check)

@@ -1,6 +1,6 @@
 @use '../../../shared/tokens' as t;
 
-.page {
+.desk {
   display: flex;
   flex-direction: column;
   block-size: 100%;
@@ -12,7 +12,7 @@
   display: flex;
   align-items: center;
   gap: t.space(3);
-  padding-inline: t.space(6);
+  padding-inline: t.space(6) t.space(4);
   @include t.rule;
 
   @media (pointer: coarse) {
@@ -21,21 +21,17 @@
   }
 }
 
-.end {
+.tools {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: t.space(1);
   margin-inline-start: auto;
 }
 
-.panels {
-  flex: 1;
-  min-block-size: 0;
-}
-
-.panel {
+.coming {
+  display: grid;
   block-size: 100%;
-  min-block-size: 0;
-  overflow: hidden;
-
-  &[hidden] {
-    display: none;
-  }
+  place-items: center;
+  color: t.role('fg-muted');
 }

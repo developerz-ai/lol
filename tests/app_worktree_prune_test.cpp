@@ -16,6 +16,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdint>
 #include <expected>
 #include <format>
 #include <fstream>
@@ -25,8 +26,10 @@
 #include <memory>
 #include <span>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <utility>
+#include <vector>
 
 using namespace lol::app;
 using namespace lol::app::test;
@@ -895,6 +898,23 @@ TEST_CASE("app: two prunes at once move a worktree once and lose nothing",
     CHECK_FALSE(std::filesystem::exists(done));
 }
 
+TEST_CASE("app: a signature that git shows in a log is no commit of a worktree's",
+          "[app][worktree]") {
+    Pruning p;
+    p.sign();
+    const auto fresh = ensure_worktree(p.root, "fresh", p.git.runner(), p.git.runner());
+    REQUIRE(fresh.has_value());
+    const auto merged = p.worktree("merged");
+    p.land(merged);
+    const auto r = p.prune();
+    // Failure first: a reflog of one entry and its signature passed for work, and that had landed:
+    // the worktree went to the trash before anybody had begun in it.
+    CHECK(p.kept_why(r, fresh->path) ==
+          "lol/fresh has no commits of its own yet: work not started is not merged");
+    CHECK(p.kept_why(r, merged).empty());
+    CHECK_FALSE(std::filesystem::exists(merged));
+}
+
 TEST_CASE("app: a worktree never committed to is not merged, only cut from the base",
           "[app][worktree]") {
     Pruning p;
@@ -905,6 +925,36 @@ TEST_CASE("app: a worktree never committed to is not merged, only cut from the b
     CHECK(p.kept_why(r, fresh->path) ==
           "lol/fresh has no commits of its own yet: work not started is not merged");
     CHECK(std::filesystem::exists(fresh->path));
+}
+
+TEST_CASE("app: a worktree nobody ever committed in goes to the trash after two weeks, if clean",
+          "[app][worktree]") {
+    Pruning p;
+    const auto opened = [&p](const std::string& name) {
+        const auto wt = ensure_worktree(p.root, name, p.git.runner(), p.git.runner());
+        REQUIRE(wt.has_value());
+        return wt->path;
+    };
+    // Failure first: a worker that failed at once left its checkout and its build dir for good.
+    const auto given_up = opened("given-up");
+    cmake_tree(given_up / "build/debug", {"out"});
+    const auto noted = opened("noted");
+    write_file(noted / "NOTES", "mine\n");
+    const auto edited = opened("edited");
+    write_file(edited / "README.md", "an edit\n");
+    const auto unknown = opened("unknown");
+    std::filesystem::remove(p.root / ".git/logs/refs/heads/lol/unknown");
+
+    const auto now = std::chrono::system_clock::now();
+    CHECK(p.prune({.now = now + std::chrono::days{13}}).quarantined.empty());
+    const auto r = p.prune({.now = now + std::chrono::days{15}});
+    REQUIRE(r.quarantined.size() == 1);
+    CHECK(listed(r, given_up));
+    CHECK(std::filesystem::exists(r.quarantined.front() / "build/debug/out")); // whole, for a day
+    CHECK(p.kept_why(r, noted) == "untracked NOTES would be lost");
+    CHECK(p.kept_why(r, edited) == "changed README.md would be lost");
+    CHECK(p.kept_why(r, unknown).contains("has no commits of its own yet"));
+    CHECK(ensure_worktree(p.root, "given-up", p.git.runner(), p.git.runner()).has_value());
 }
 
 namespace {
@@ -999,6 +1049,46 @@ TEST_CASE("app: a worker that waits for another lol's setup of its worktree hold
     REQUIRE(lol::test::run_until(io, opened));
     CHECK(opening.get().has_value());
     CHECK(gate.labels.size() == 1);
+    pool.join();
+}
+
+TEST_CASE("app: whoever ends what lol started is told of what makes a worker's worktree ready",
+          "[app][worktree][concurrency]") {
+    Pruning p;
+    write_file(p.dir.path() / ".gitconfig", "[protocol \"file\"]\n\tallow = always\n");
+    const auto sub = p.dir.path() / "subrepo";
+    std::filesystem::create_directories(sub);
+    p.git.git(sub, {"init", "-q", "-b", "main"});
+    write_file(sub / "s.txt", "from the submodule\n");
+    p.git.git(sub, {"add", "-A"});
+    p.git.git(sub, {"commit", "-q", "-m", "s"});
+    write_file(p.root / "CLAUDE.md", "## Commands\n```\ntrue   # setup\n```\n");
+    p.git.git(p.root, {"submodule", "add", "-q", sub.string(), "sub"});
+    p.git.git(p.root, {"add", "-A"});
+    p.git.git(p.root, {"commit", "-q", "-m", "sub"});
+    // One that is done without: this process's own git may not clone from a path.
+    p.git.git(p.root, {"config", "submodule.sub.update", "none"});
+
+    boost::asio::io_context io;
+    boost::asio::thread_pool pool{2};
+    std::vector<std::string> started;
+    std::vector<std::uint64_t> ended;
+    const lol::tools::SpawnHooks hooks{
+        .on_spawn =
+            [&started](pid_t /*pgid*/, std::string_view cmd) {
+                started.emplace_back(cmd);
+                return started.size();
+            },
+        .on_exit = [&ended](std::uint64_t token) { ended.push_back(token); }};
+    GitWorktrees trees{p.root, p.git.runner(), pool.get_executor(), nullptr, nullptr, hooks};
+    // Failure first: nobody was told, so after a kill -9 of lol all they had started ran on.
+    for (int i = 0; i < 2; ++i) { // the second time all is there
+        const auto lease = lol::test::run(io, trees.open("x"));
+        INFO((lease ? std::string{} : lease.error()));
+        REQUIRE(lease.has_value());
+        CHECK(started == std::vector<std::string>{"git", "sh"});
+        CHECK(ended == std::vector<std::uint64_t>{1, 2});
+    }
     pool.join();
 }
 
@@ -1219,7 +1309,7 @@ TEST_CASE("app: a failed submodule checkout fails the open with the fix and keep
     REQUIRE(std::filesystem::exists(path / "README.md"));
     CHECK(git.git(root, {"worktree", "list"}).contains(path.string()));
 
-    // Work another open put there meanwhile is never touched; the fix fills the submodule.
+    // Work another open put there meanwhile is never touched; what was missing comes.
     write_file(path / "notes.txt", "mine\n");
     std::filesystem::rename(away, sub);
     const auto again = ensure_worktree(root, "wt", git.runner(), git.runner());
@@ -1227,7 +1317,7 @@ TEST_CASE("app: a failed submodule checkout fails the open with the fix and keep
     REQUIRE(again.has_value());
     CHECK_FALSE(again->created);
     CHECK(slurp(path / "notes.txt") == "mine\n");
-    git.git(path, {"submodule", "update", "-q", "--init", "--recursive"});
+    // Failure first: given out with sub/ empty, and not a word.
     CHECK(slurp(path / "sub/s.txt") == "from the submodule\n");
 }
 

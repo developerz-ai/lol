@@ -1,17 +1,15 @@
 #include "lol/agent/failover.hpp"
 
+#include <algorithm>
 #include <format>
+#include <utility>
 
 namespace lol::agent {
 
 OnSwitch failover_notice(Observer& observer) {
     return [&observer](std::string_view from, std::string_view to, const provider::Error& why) {
-        observer.on_notice(std::format("▶ failover: {} → {} ({})",
-                                       from,
-                                       to,
-                                       why.status != 0
-                                           ? std::to_string(why.status)
-                                           : std::string{provider::to_string(why.kind)}));
+        observer.on_notice(
+            std::format("▶ failover: {} → {} ({})", from, to, provider::in_brief(why)));
     };
 }
 
@@ -25,17 +23,30 @@ stream_through(Model& model,
     if (models.empty()) {
         models.push_back(request.model);
     }
-    for (std::size_t i = 0;; ++i) {
+    std::vector<std::string> failed; // who answered so, maybe in another's place: not asked again
+    for (std::size_t i = 0;;) {
         request.model = models[i];
         if (answered != nullptr) {
             *answered = request.model;
         }
         auto reply = co_await model.stream(request, sink);
-        if (reply || i + 1 == models.size() || !provider::can_fail_over(reply.error())) {
+        if (reply || !provider::can_fail_over(reply.error())) {
             co_return reply;
         }
+        const auto& why = reply.error();
+        failed.push_back(std::format("{}/{}", why.provider, why.model));
+        const auto last = std::exchange(i, i + 1);
+        while (i < models.size() && std::ranges::contains(failed, models[i])) {
+            ++i;
+        }
+        if (i == models.size()) {
+            co_return reply;
+        }
+        if (why.output_started) {
+            sink.on_restart(); // what came of that reply is void
+        }
         if (on_switch) {
-            on_switch(models[i], models[i + 1], reply.error());
+            on_switch(models[last], models[i], why);
         }
     }
 }

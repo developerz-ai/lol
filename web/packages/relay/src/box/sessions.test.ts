@@ -1,5 +1,9 @@
-import { afterAll, expect, setDefaultTimeout, test } from 'bun:test';
-import { startBox } from './testing/box';
+import { afterAll, expect, setDefaultTimeout, spyOn, test } from 'bun:test';
+import type { Session } from '@web/protocol';
+import { vitals } from '../testing/host';
+import { Sessions } from './sessions';
+import { quote } from './ssh/command';
+import { makeNotes, startBox, type TestBox } from './testing/box';
 import { closeLeft } from './testing/sshd';
 
 // Each starts real processes, a login shell and tmux among them, on a machine that may be busy.
@@ -87,7 +91,8 @@ test('a queued one that somebody will not wait for starts over the limit, once',
   const [two, three] = [await start(2), await start(3)];
   expect([two.state, three.state]).toEqual(['queued', 'queued']);
   const now = await Promise.all([box.sessions.resume(two.id), box.sessions.resume(two.id)]);
-  expect(now.map((each) => each.state)).toEqual(['starting', 'starting']);
+  // 'starting', or what it says itself where the answer took longer than its start.
+  expect(now.map((each) => each.state)).not.toContain('queued');
   await box.until(two.id, 'working');
   expect(((await box.sshd.read('lol-args')) ?? '').split('\n')).toHaveLength(3);
   // Two work now, with a limit of one: the end of one makes no place yet.
@@ -121,6 +126,52 @@ test('lol that dies with work left goes on by itself, three times and no more', 
   await box.until(id, 'working');
 });
 
+/** From now on these files of a session cannot be written there, as on a full disk. */
+const full = (box: TestBox, ...names: readonly string[]) =>
+  box.sshd.write(
+    'bin/mv',
+    `#!/bin/sh
+case "$*" in ${names.map((name) => `*/${name}.new*`).join(' | ')})
+  echo 'mv: No space left on device' >&2; exit 1 ;;
+esac
+exec /usr/bin/mv "$@"
+`,
+    0o755,
+  );
+
+test('on a full disk nothing begins that nobody would know of', async () => {
+  await using box = await startBox();
+  const web = () => box.sshd.shell('ls .lol/web');
+  await full(box, 'meta.json');
+  const lol = { dir: DIR, kind: 'lol', line: '/goal x' } as const;
+  await expect(box.sessions.start(lol)).rejects.toThrow('disk of the server is full');
+  expect(await web()).toBe('');
+  await full(box, 'pid');
+  const shell = { dir: DIR, kind: 'shell' } as const;
+  await expect(box.sessions.start(shell)).rejects.toThrow('disk of the server is full');
+  expect(await box.sshd.shell('tmux -L lol ls 2>&1')).not.toContain('window');
+  // A task waits until there is room, and then begins by itself, once.
+  const { id, state } = await box.sessions.start(lol);
+  expect(state).toBe('queued');
+  expect(await box.sshd.shell('tmux -L lol ls 2>&1')).not.toContain('window');
+  await box.sshd.shell('rm bin/mv');
+  box.sessions.hear({ t: 'vitals', up: 1, vitals: vitals(0) }); // the next look at the box
+  await box.until(id, 'working');
+  expect((await box.sshd.read('lol-args'))?.split('\n')).toHaveLength(2);
+});
+
+test('lol that died on a full disk is not begun again and again', async () => {
+  await using box = await startBox();
+  const { id } = await box.sessions.start({ dir: DIR, kind: 'lol', line: '/goal long work' });
+  await box.until(id, 'working');
+  await full(box, 'tries');
+  await box.sessions.talk.say(id, 'die');
+  const over = (s: Session) => s.state === 'ended' && s.reason?.includes('could not go on');
+  const ended = await box.until(id, (s) => over(s) === true);
+  expect(ended.reason).toContain('The disk of the server is full.');
+  expect(await box.sshd.read('lol-args')).toBe('\n');
+});
+
 test('on a server so slow that a start takes seconds, one death is one restart', async () => {
   await using box = await startBox();
   // The process of the window is there at once, but only later what it is to be.
@@ -136,6 +187,21 @@ test('on a server so slow that a start takes seconds, one death is one restart',
   await box.until(id, (s) => s.state === 'working' && s.changedAt > changedAt);
   expect(await box.sshd.read(`.lol/web/${id.split('.')[1]}/tries`)).toBe('1\n');
   expect(await box.sshd.read('lol-args')).toBe('\n--resume=id:83\n');
+});
+
+test('a start whose name is taken there says so, and ends nothing', async () => {
+  await using box = await startBox();
+  const { id } = await box.sessions.start({ dir: DIR, kind: 'lol' });
+  await box.until(id, 'idle');
+  await box.sessions.talk.say(id, 'die');
+  await box.until(id, 'ended');
+  const name = id.split('.')[1];
+  await box.sshd.shell(`tmux -L lol new-session -d -s ${name} sleep 100`);
+  expect(await box.sessions.resume(id)).toMatchObject({
+    state: 'ended',
+    reason: expect.stringContaining('duplicate session'),
+  });
+  expect(await box.sshd.shell(`tmux -L lol has-session -t =${name} && echo there`)).toBe('there\n');
 });
 
 test('a resume waits until the lol of before is really gone', async () => {
@@ -217,6 +283,184 @@ test('closing sends /exit, takes the shells beside it along, and frees the place
   await expect(box.sessions.end(lol.id)).rejects.toThrow('not there any more');
 });
 
+/** Types a line into a shell there, as a terminal of the page would. */
+const type = (box: TestBox, id: string, line: string) =>
+  box.sshd.shell(`tmux -L lol send-keys -t ${id.split('.')[1]} ${quote(line)} Enter`);
+
+test('a shell is named by where it is now and by what runs in front', async () => {
+  await using box = await startBox();
+  const odd = `it's "odd" \\ {"t":"gone"}`;
+  await box.sshd.shell(`mkdir -p ${quote(odd)}`);
+  const { id } = await box.sessions.start({ dir: '~', kind: 'shell' });
+  const at = await box.until(id, (s) => s.runs === null);
+  expect(at.name).toBe('~');
+  await type(box, id, `cd ${quote(odd)}`);
+  expect((await box.until(id, (s) => s.name === odd)).dir).toBe(`${box.sshd.home}/${odd}`);
+  await type(box, id, 'cd ~/workspace/acme/shop && sleep 100');
+  expect(await box.until(id, (s) => s.runs === 'sleep')).toMatchObject({ name: 'acme/shop' });
+  // A script of the shell's own kind is work too: nobody may take it for the prompt.
+  await box.sshd.write('work.sh', 'sleep 100; true\n');
+  await box.sshd.shell(`tmux -L lol send-keys -t ${id.split('.')[1]} C-c`);
+  await box.until(id, (s) => s.runs === null);
+  await type(box, id, 'bash ~/work.sh');
+  await box.until(id, (s) => s.runs === 'bash');
+  // A relay that starts anew knows it again.
+  await box.again();
+  await box.until(id, (s) => s.runs === 'bash' && s.name === 'acme/shop');
+});
+
+test('a split starts where the other one is now, and neither ends with the other', async () => {
+  await using box = await startBox();
+  const lol = await box.sessions.start({ dir: DIR, kind: 'lol' });
+  const first = await box.sessions.start({ dir: '~', kind: 'shell', beside: lol.id });
+  await type(box, first.id, 'mkdir -p deep/er && cd deep/er && touch there');
+  while ((await box.sshd.read('deep/er/there')) === null) await Bun.sleep(5);
+  const like = { dir: '~', kind: 'shell', like: first.id } as const;
+  const split = await box.sessions.start({ ...like, beside: first.id });
+  expect(split).toMatchObject({ name: 'deep/er', beside: lol.id });
+  // Its folder is gone meanwhile: the one that was given is taken.
+  await box.sshd.shell('rm -r deep');
+  expect((await box.sessions.start(like)).name).toBe('~');
+  await type(box, first.id, 'exit');
+  await box.untilGone(first.id);
+  expect(box.gone).toEqual([first.id]);
+});
+
+test('a shell that broke is off the list, and a new one starts where it was', async () => {
+  await using box = await startBox();
+  const { id } = await box.sessions.start({ dir: '~', kind: 'shell' });
+  await type(box, id, 'cd workspace/acme/shop');
+  const { dir } = await box.until(id, ({ name }) => name === 'acme/shop');
+  await box.sessions.end(id);
+  const again = await box.sessions.start({ dir, kind: 'shell', like: id });
+  expect(again.name).toBe('acme/shop');
+});
+
+test('a split of a shell whose folder was deleted starts at home', async () => {
+  await using box = await startBox();
+  const { id } = await box.sessions.start({ dir: '~', kind: 'shell' });
+  await type(box, id, 'mkdir deep && cd deep && rmdir ../deep');
+  const { dir } = await box.until(id, (session) => session.dir.includes('deleted'));
+  const like = { dir, kind: 'shell', like: id } as const;
+  expect((await box.sessions.start(like)).name).toBe('~');
+  await box.sessions.end(id);
+  expect((await box.sessions.start(like)).name).toBe('~');
+  // Without one to go by, the folder was somebody's choice.
+  await expect(box.sessions.start({ dir, kind: 'shell' })).rejects.toThrow('not on the server');
+});
+
+test('a start under an id that is there already leaves that session as it is', async () => {
+  await using box = await startBox();
+  const run = spyOn(box.line, 'run');
+  const { id } = await box.sessions.start({ dir: DIR, kind: 'lol', line: '/goal x' });
+  await box.until(id, 'working');
+  const again = run.mock.calls.find(([, options]) => options?.args?.[0] === 'new');
+  if (again === undefined) return expect.unreachable();
+  expect((await box.line.run(...again)).code).toBe(1);
+  expect(await box.sshd.read(`.lol/web/${id.split('.')[1]}/meta.json`)).toContain('/goal x');
+  expect((await box.until(id, 'working')).goal).toBe('working');
+});
+
+test('a folder may be named with any sign there is', async () => {
+  await using box = await startBox();
+  const name = 'a\tb\u0001c"d\\e';
+  await box.sshd.shell(`mkdir -p ${quote(name)}/${quote(name)}`);
+  const { id } = await box.sessions.start({ dir: `~/${name}`, kind: 'shell' });
+  const pid = async () => (await box.sshd.read(`.lol/web/${id.split('.')[1]}/pid`)) !== null;
+  while (!(await pid())) await Bun.sleep(5);
+  await box.until(id, (session) => session.runs === null && session.name === name);
+  await type(box, id, 'cd *');
+  await box.until(id, (session) => session.name === `${name}/${name}`);
+  // A new relay knows it from what is written there.
+  const [known] = (await box.again()).list();
+  expect(known?.dir).toBe(`${box.sshd.home}/${name}/${name}`);
+  // tmux writes the rarer ones out by itself, but not a tab.
+  const work = 'a\tb"c\\d';
+  await box.sshd.shell(
+    `mkdir ${quote(work)} && tmux new-session -d -s work -c "$HOME"/${quote(work)}`,
+  );
+  const theirs = (await box.again()).list().find(({ external }) => external);
+  expect(theirs).toMatchObject({ name: work, goal: 'work', runs: null });
+  // The list has a line for each, so a line break ends the name there; the box itself knows better.
+  await box.sshd.shell(
+    `mkdir up $'up\\ndown' && tmux new-session -d -s two -c "$HOME"/$'up\\ndown'`,
+  );
+  const sessions = await box.again();
+  const two = sessions.list().find(({ goal }) => goal === 'two');
+  expect(two?.name).toBe('up');
+  const split = await sessions.start({ dir: '~/up', kind: 'shell', like: two?.id ?? '' });
+  expect(split.name).toBe('up\ndown');
+});
+
+test('a tmux that stands still holds up nobody', async () => {
+  await using box = await startBox();
+  await box.sshd.shell('tmux new-session -d -s work');
+  const sessions = await box.again();
+  const theirs = sessions.list().find(({ external }) => external)?.id ?? '';
+  const stand = async (tmux: string): Promise<Disposable> => {
+    const pid = Number(await box.sshd.shell(`${tmux} display-message -p '#{pid}'`));
+    process.kill(pid, 'SIGSTOP');
+    return { [Symbol.dispose]: () => void process.kill(pid, 'SIGCONT') };
+  };
+  {
+    using _ = await stand('tmux');
+    const shell = { dir: '~', kind: 'shell' } as const;
+    const both = [sessions.start({ ...shell, like: theirs }), sessions.start(shell)];
+    expect((await Promise.all(both)).map(({ name }) => name)).toEqual(['~', '~']);
+  }
+  using _ = await stand('tmux -L lol');
+  await expect(sessions.start({ dir: '~', kind: 'shell' })).rejects.toThrow('does not answer');
+  // A task waits in the queue, with nothing of it lost.
+  const task = await sessions.start({ dir: DIR, kind: 'lol', line: '/goal x' });
+  expect(task.state).toBe('queued');
+});
+
+test('a server that answers with anything but a folder is not believed', async () => {
+  const folder = `/${'a'.repeat(250_000)}`;
+  for (const out of [`\n${folder}`, `queued\n${folder}`, '\nelsewhere', '']) {
+    const kept = new Map<string, string>();
+    const told: string[] = [];
+    const sessions = new Sessions({
+      box: 'b1',
+      notes: makeNotes(kept),
+      limit: () => 2,
+      model: () => null,
+      run: () => Promise.resolve({ code: 0, out, err: '' }),
+      keep: () => true,
+      poke: () => undefined,
+      changed: (session) => void told.push(JSON.stringify(session)),
+      gone: () => undefined,
+    });
+    expect((await sessions.start({ dir: '/srv/shop', kind: 'lol' })).dir).toBe('/srv/shop');
+    expect([...kept.values(), ...told].join('').length).toBeLessThan(2000);
+  }
+});
+
+test('all a server says of its sessions is counted, and let go with them', () => {
+  let bytes = 0;
+  const sessions = new Sessions({
+    box: 'b1',
+    notes: makeNotes(),
+    limit: () => 2,
+    model: () => null,
+    run: () => Promise.reject(new Error('not asked')),
+    keep: (more) => {
+      bytes += more;
+      return bytes <= 10_000;
+    },
+    poke: () => undefined,
+    changed: () => undefined,
+    gone: () => undefined,
+  });
+  const other = { name: 'work', path: '/srv', cmd: 'vim', created: 1 };
+  expect(sessions.hear({ t: 'others', list: [other] }, 4000)).toBe(true);
+  expect(sessions.hear({ t: 'others', list: [] }, 100)).toBe(true);
+  expect(bytes).toBe(100);
+  expect(sessions.hear({ t: 'front', id: 'nobody', dir: '/srv', runs: null }, 4000)).toBe(true);
+  expect(bytes).toBe(100);
+  expect(sessions.hear({ t: 'others', list: [other] }, 20_000)).toBe(false);
+});
+
 test('a shell the user leaves is off the list by itself', async () => {
   await using box = await startBox();
   const { id } = await box.sessions.start({ dir: '~', kind: 'shell' });
@@ -229,11 +473,13 @@ test('a new relay finds what the old one started, and tmux sessions of the user'
   await using box = await startBox();
   const lol = await box.sessions.start({ dir: DIR, kind: 'lol', line: '/goal x' });
   await box.until(lol.id, 'working');
-  await box.sshd.shell(`tmux new-session -d -s "my work" -c "$HOME/workspace"`);
+  await box.sshd.shell(`tmux new-session -d -s "it's my work" -c "$HOME/workspace"`);
   const sessions = await box.again();
   const [ours, other] = sessions.list();
   expect(ours).toMatchObject({ id: lol.id, state: 'working', goal: 'working' });
-  expect(other).toMatchObject({ external: true, goal: 'my work', name: 'workspace' });
-  expect(sessions.tmux(other?.id ?? '')).toEqual({ name: 'my work', ours: false });
+  expect(other).toMatchObject({ external: true, goal: "it's my work", name: 'workspace' });
+  expect(sessions.tmux(other?.id ?? '')).toEqual({ name: "it's my work", ours: false });
+  const beside = await sessions.start({ dir: '~', kind: 'shell', like: other?.id ?? '' });
+  expect(beside.name).toBe('workspace');
   await expect(sessions.end(other?.id ?? '')).rejects.toThrow('not started by lol');
 });

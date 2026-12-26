@@ -51,11 +51,31 @@ Tools and Memory need root, or `sudo` without a password. Without it, the page s
 
 A server works on two tasks at a time. The next one waits in line and starts by itself. The limit is a setting of each server, but memory runs out long before your models do.
 
-A task's page shows what lol says and does, its questions as buttons, and at the end the report and the pull requests. **Terminal** shows the same lol as it looks in a terminal, and you can open shells beside it. Afterwards: **New task here** in the same folder, or **Close**.
+A task's page shows what lol says and does, its questions as buttons, and at the end the report and the pull requests. **Terminal** shows the same lol as it looks in a terminal. Afterwards: **New task here** in the same folder, or **Close**.
 
 **Yellow means it needs you**: a question, a finished task you have not looked at, or something only you can fix. Nothing else is yellow.
 
+**The sidebar** has what waits for you on top, then every server with what is on it: each task with how far it is, each terminal by the program that runs in it. The arrow folds a server, and the button beside **Switch** folds the whole sidebar to icons.
+
+## Terminals, side by side
+**Terminal** at the top of the sidebar opens a shell on the server you are looking at, in the same folder. The two small buttons at a server's name start a terminal or a task on that one. Split a terminal to the right or down, drag the line between the two, and give each its own work: `htop` in one, the logs in the other.
+
+`exit` or Ctrl-D closes a terminal at once, and the one beside it gets the room. One that ended with an error stays, says why, and Enter starts a new one in the same folder. Closing one by hand asks while a program runs in it, or may have just started.
+
+| Alt+Shift+ | Does |
+|---|---|
+| T, N | new terminal, new task |
+| R, D | split to the right, split down |
+| an arrow | go to the terminal on that side |
+| +, - | larger, smaller |
+| X | close |
+| B | fold the sidebar |
+
+These work inside a terminal too, where every other key is the shell's. Outside of one, `?` shows all keys. The layout is there again after a reload, in the same browser only.
+
 ## On the phone
+There is no sidebar: the page of all servers is that list, and terminals that stand side by side are tabs.
+
 Open the page and add it to the home screen. In Settings, under **This device**, switch on **Tell this device when a task needs you**: a question, a finished run or one that is stuck, and nothing else, also when the page is closed. A tap opens the task. On an iPhone or iPad this works only from the home screen.
 
 ## What it does for your servers

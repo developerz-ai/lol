@@ -53,8 +53,8 @@ Error status_error(const std::string& url,
     if (rate_limited) {
         return Error{.code = Code::network,
                      .message = "GitHub API rate limit reached",
-                     .fix = authed ? "wait for the reset, or use another GITHUB_TOKEN"
-                                   : "export GITHUB_TOKEN=<token>"};
+                     .fix = authed ? "wait an hour, or use another GITHUB_TOKEN"
+                                   : "wait an hour, or: GITHUB_TOKEN=$(gh auth token) lol update"};
     }
     if (response.status == 404 && from_api) {
         return Error{.code = Code::network,

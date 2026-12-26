@@ -5,7 +5,11 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include <chrono>
+#include <filesystem>
+#include <format>
+#include <stop_token>
 #include <string>
+#include <thread>
 
 using lol::test::put;
 using lol::test::ToolHarness;
@@ -258,6 +262,40 @@ TEST_CASE("glob: a file .gitignore hides is no \"there is none\"", "[tools][glob
     CHECK(h.call(glob_tool(), {{"pattern", "**/.env.local"}}).content ==
           "no files match **/.env.local\n[not listed, .gitignore hides it: api/.env.local]");
     CHECK(h.call(glob_tool(), {{"pattern", "**/.env*"}}).content == ".env.example");
+    for (int i = 0; i < 9; ++i) {
+        (void)put(h.dir, std::format("box{}/.env.box", i), "x");
+    }
+    CHECK(h.call(glob_tool(), {{"pattern", "**/.env.box"}}).content ==
+          "no files match **/.env.box\n[not listed, .gitignore hides it: box0/.env.box, "
+          "box1/.env.box, box2/.env.box, box3/.env.box, box4/.env.box and 4 more]");
+}
+
+TEST_CASE("glob: a pattern outside the path is listed from its own root", "[tools][glob]") {
+    ToolHarness h;
+    touch(put(h.dir, "a/in.ts", "x"), 3);
+    touch(put(h.dir, "b/out.ts", "x"), 2);
+    touch(put(h.dir, "a/new.ts", "x"), 1);
+    CHECK(h.call(glob_tool(), {{"pattern", "../b/*.ts"}, {"path", "a"}}).content == "b/out.ts");
+    // Two walks meet the files of `a`: each is listed, and counted, once.
+    CHECK(h.call(glob_tool(), {{"pattern", "{../**/*.ts,*.ts}"}, {"path", "a"}}).content ==
+          "a/new.ts\nb/out.ts\na/in.ts");
+}
+
+TEST_CASE("glob: a file saved between two walks is listed once", "[tools][glob]") {
+    // With another time in each walk its two entries were not side by side, and both stayed.
+    ToolHarness h;
+    const auto saved = put(h.dir, "a/in.ts", "x");
+    touch(put(h.dir, "b/out.ts", "x"), 5);
+    const std::jthread saving([&saved](const std::stop_token& stop) {
+        for (int minutes = 1; !stop.stop_requested(); minutes = 10 - minutes) {
+            touch(saved, minutes);
+        }
+    });
+    for (int i = 0; i < 40; ++i) {
+        const auto r =
+            h.call(glob_tool(), {{"pattern", "{../**/*.ts,*.ts}"}, {"path", "a"}}).content;
+        CHECK((r == "a/in.ts\nb/out.ts" || r == "b/out.ts\na/in.ts"));
+    }
 }
 
 TEST_CASE("glob: a directory named as the path is listed, whatever hides it", "[tools][glob]") {

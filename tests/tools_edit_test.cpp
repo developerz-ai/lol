@@ -632,22 +632,471 @@ TEST_CASE("edit: whitespace rung shifts new by the file's indentation, or refuse
                one_edit(p, "    def g():\n        return 1\n", "    def g():\n        return 2\n"));
     REQUIRE_FALSE(r.is_error);
     CHECK(slurp(h.dir, "b.py") == "def g():\n    return 2\n");
-    // Tabs in the file, spaces in old: refused with the lines to copy.
+    // Tabs in the file, spaces in old: tabs in what is written.
     p = put(h.dir, "c.py", "\tif x:\n\t\ty()\n");
     read_it(h, p);
     r = h.call(lol::tools::edit_tool(),
                one_edit(p, "    if x:\n        y()\n", "    if x:\n        z()\n"));
-    CHECK(r.is_error);
-    CHECK(has(r.content, "no uniform way"));
-    CHECK(has(r.content, "1: \tif x:"));
-    CHECK(slurp(h.dir, "c.py") == "\tif x:\n\t\ty()\n");
-    // Lines shifted by different amounts: refused, nothing written.
+    INFO(r.content);
+    CHECK_FALSE(r.is_error);
+    CHECK(slurp(h.dir, "c.py") == "\tif x:\n\t\tz()\n");
+    // Lines shifted by different amounts: refused with the lines to copy, nothing written.
     p = put(h.dir, "d.py", "def f():\n    return 1\n");
     read_it(h, p);
     r = h.call(lol::tools::edit_tool(),
                one_edit(p, "def f():\n  return 1\n", "def f():\n    return 2\n"));
     CHECK(r.is_error);
+    CHECK(has(r.content, "no uniform way"));
+    CHECK(r.content.ends_with("copy them exactly:\n2:     return 1"));
     CHECK(slurp(h.dir, "d.py") == "def f():\n    return 1\n");
+}
+
+TEST_CASE("edit: a loose match writes no line anew that the model left as it was",
+          "[tools][edit]") {
+    // `old` quoted with other blanks took the file's along: a string lost a space, a Markdown line
+    // its break, a table its columns.
+    ToolHarness h;
+
+    struct Case {
+        std::string_view file;
+        std::string_view old;
+        std::string_view with;
+        std::string_view after; // empty: refused, with the file's line
+    };
+
+    const std::vector<Case> cases{
+        {"print(\"a  b\")\nfoo()\n",
+         "print(\"a b\")\nfoo()\n",
+         "print(\"a b\")\nbar()\n",
+         "print(\"a  b\")\nbar()\n"},
+        {"line one  \nline two\n",
+         "line one\nline two",
+         "line one\nline 2",
+         "line one  \nline 2\n"},
+        {"| a    | b  |\n| c    | d  |\nend\n",
+         "| a | b |\n| c | d |\n",
+         "| a | b |\n| c | e |\n",
+         "| a    | b  |\n| c    | e  |\nend\n"},
+        // Between two changes, in a line that goes one deeper, in one that moves.
+        {"a = 1\ns = \"x  y\"  \nb = 1\n",
+         "a = 1\ns = \"x y\"\nb = 1\n",
+         "a = 2\ns = \"x y\"\nb = 2\n",
+         "a = 2\ns = \"x  y\"  \nb = 2\n"},
+        {"s = \"a  b\"\nt()\n",
+         "s = \"a b\"\nt()\n",
+         "if x:\n    s = \"a b\"\n    t()\n",
+         "if x:\n    s = \"a  b\"\n    t()\n"},
+        {"p(\"a  b\")\nq()\n", "p(\"a b\")\nq()\n", "q()\np(\"a b\")\n", "q()\np(\"a  b\")\n"},
+        {"\tp(\"a  b\")\n\tq()\n",
+         "    p(\"a b\")\n    q()\n",
+         "    p(\"a b\")\n    r()\n",
+         "\tp(\"a  b\")\n\tr()\n"},
+        // In a line that changes: before and after the change, with a new line above it.
+        {"x  = f(1)  # one\n",
+         "x = f(1) # one\n",
+         "# note\nx = f(2) # one\n",
+         "# note\nx  = f(2)  # one\n"},
+        // The change takes the blanks in and `new` repeats them: nobody can say which are meant.
+        {"log(\"a  b\", 1)\n", "log(\"a b\", 1)\n", "say(\"a b\", 2)\n", ""},
+        {"x()\ns = \"a  b\"\n", "x()\ns = \"a b\"\n", "t = [\"a b\", 1]\n", ""},
+        // It repeats nothing of them.
+        {"log(\"a  b\", 1)\n", "log(\"a b\", 1)\n", "pass\n", "pass\n"},
+        {"\u201ca\u201d\nx = 1\n\u201cb\u201d\ny = 1\n",
+         "\"a\"\nx = 1\n\"b\"\ny = 1\n",
+         "\"a\"\nx = 2\n\"b\"\ny = 2\n",
+         "\u201ca\u201d\nx = 2\n\u201cb\u201d\ny = 2\n"},
+    };
+    for (const auto& c : cases) {
+        const auto p = put(h.dir, "a.txt", c.file);
+        read_it(h, p);
+        const auto r = h.call(lol::tools::edit_tool(), one_edit(p, c.old, c.with));
+        INFO(c.file << "->\n" << c.with << "=>\n" << r.content);
+        CHECK(r.is_error == c.after.empty());
+        CHECK(slurp(h.dir, "a.txt") == (c.after.empty() ? c.file : c.after));
+        CHECK((!r.is_error || has(r.content, "a  b")));
+    }
+}
+
+TEST_CASE("edit: an old that an all:true edit writes in many places is not unique",
+          "[tools][edit]") {
+    // [{foo -> bar, all}, {bar -> baz}] on three `foo` gave three `baz`.
+    ToolHarness h;
+    const auto p = put(h.dir, "a.txt", "foo\nfoo\nfoo\n");
+    read_it(h, p);
+    json::object second{{"old", "bar"}, {"new", "baz"}};
+    const auto call = [&] {
+        return h.call(
+            lol::tools::edit_tool(),
+            json::object{{"path", p.string()},
+                         {"edits",
+                          json::array{json::object{{"old", "foo"}, {"new", "bar"}, {"all", true}},
+                                      second}}});
+    };
+    auto r = call();
+    INFO(r.content);
+    CHECK(r.is_error);
+    CHECK(has(r.content, "all:true"));
+    CHECK(slurp(h.dir, "a.txt") == "foo\nfoo\nfoo\n");
+    second["all"] = true;
+    r = call();
+    CHECK_FALSE(r.is_error);
+    CHECK(slurp(h.dir, "a.txt") == "baz\nbaz\nbaz\n");
+}
+
+TEST_CASE("edit: an old that an earlier edit writes and the file has in another way is refused",
+          "[tools][edit]") {
+    // `&lt;tag&gt;` is what the first edit writes, and it may stand for the file's `<tag>`. Either
+    // guess was wrong for somebody.
+    ToolHarness h;
+
+    struct Case {
+        std::string_view file;
+        std::string_view first;
+        std::string_view second;
+        std::string_view there; // named in the refusal
+    };
+
+    const std::vector<Case> cases{
+        {"x\n<tag>\n", "&lt;tag&gt;", "&lt;tag&gt;", "line 2: <tag>"},
+        {"x\nfoo\n", "2: foo", "2: foo", "line 2: foo"},
+        {"x\nbar baz\n", "bar  baz", "bar  baz", "line 2: bar baz"},
+        {"x\nit\u2019s\n", "it's", "it's", "line 2: it\u2019s"},
+    };
+    for (const auto& c : cases) {
+        const auto p = put(h.dir, "a.txt", c.file);
+        read_it(h, p);
+        const auto r =
+            h.call(lol::tools::edit_tool(),
+                   json::object{{"path", p.string()},
+                                {"edits",
+                                 json::array{json::object{{"old", "x"}, {"new", c.first}},
+                                             json::object{{"old", c.second}, {"new", "y"}}}}});
+        INFO(r.content);
+        CHECK(r.is_error);
+        CHECK(has(r.content, "edit 2: old is in what edit 1 writes"));
+        CHECK(has(r.content, c.there));
+        CHECK(slurp(h.dir, "a.txt") == c.file);
+    }
+}
+
+TEST_CASE("edit: a typographic match takes no character nobody sees along", "[tools][edit]") {
+    ToolHarness h;
+    const auto edited = [&h](std::string_view file, std::string_view old, std::string_view with) {
+        const auto p = put(h.dir, "a.txt", file);
+        read_it(h, p);
+        const auto r = h.call(lol::tools::edit_tool(), one_edit(p, old, with));
+        INFO(r.content);
+        CHECK_FALSE(r.is_error);
+        return slurp(h.dir, "a.txt");
+    };
+    const std::string file = "\u201ca\u201d\u200Bnext\n";
+    CHECK(edited(file, "\"a\"", "b") == "b\u200Bnext\n");
+    CHECK(edited(file, "\"a\"next", "bnext") == "b\u200Bnext\n");
+    CHECK(edited(file, "\"a\"", "\"ab\"") == "\u201cab\u201d\u200Bnext\n");
+    CHECK(edited("\u00e9\u2019\u200B\n", "\u00e9'", "\u00e8'") == "\u00e8\u2019\u200B\n");
+    // One that `old` holds is the model's to change, and nothing beside it.
+    CHECK(edited(file, "\"a\"\u200Bnext", "\"a\"next") == "\u201ca\u201dnext\n");
+    CHECK(edited(file, "\"a\"\u200B", "\"a\"") == "\u201ca\u201dnext\n");
+    CHECK(edited(file, "\"a\"\u200B", "\"b\"\u200B") == "\u201cb\u201d\u200Bnext\n");
+    CHECK(edited("\u200Bit\u2019s\n", "\u200Bit's", "it's") == "it\u2019s\n");
+    CHECK(edited("it\u2019s co\u00ADop\n", "it's co\u00ADop", "it's coop") == "it\u2019s coop\n");
+    CHECK(edited("it\u2019s\u200B\u200C ok\n", "it's\u200C ok", "it's ok") ==
+          "it\u2019s\u200B ok\n");
+    CHECK(edited("it\u2019s ok\n", "it's", "it's\u200B") == "it\u2019s\u200B ok\n");
+    CHECK(edited("x \u201ca\u201d\u200B\ny \u201cb\u201d\n",
+                 "x \"a\"\u200B\ny \"b\"\n",
+                 "x \"a\"\ny \"b\"\n") == "x \u201ca\u201d\ny \u201cb\u201d\n");
+}
+
+TEST_CASE("edit: an edit that changes no byte is never ok", "[tools][edit]") {
+    ToolHarness h;
+    // What `old` has too much is not in the file, or `new` is what stands there.
+    for (const auto& [file, old, with] : std::vector<std::array<std::string_view, 3>>{
+             {"it\u2019s ok\n", "it's\u200B ok", "it's ok"},
+             {"a  b\n", "a b\n", "a  b\n"},
+             {"a  \n", "a\n", "a  \n"}}) {
+        const auto p = put(h.dir, "a.txt", file);
+        read_it(h, p);
+        const auto r = h.call(lol::tools::edit_tool(), one_edit(p, old, with));
+        INFO(r.content);
+        CHECK(r.is_error);
+        CHECK(has(r.content, "nothing to change"));
+        CHECK(slurp(h.dir, "a.txt") == file);
+    }
+    const auto p = put(h.dir, "a.txt", "a  b\nx\n");
+    read_it(h, p);
+    auto r = h.call(lol::tools::edit_tool(),
+                    json::object{{"path", p.string()},
+                                 {"edits",
+                                  json::array{json::object{{"old", "a b\n"}, {"new", "a  b\n"}},
+                                              json::object{{"old", "x"}, {"new", "y"}}}}});
+    INFO(r.content);
+    CHECK(r.content.starts_with("ok: 1 edits, +1 \u22121\nedit 1 changes nothing"));
+    CHECK(slurp(h.dir, "a.txt") == "a  b\ny\n");
+    // A codemod that ran before.
+    const auto twice = [&h](std::string_view old, std::string_view with) {
+        return h.call(lol::tools::edit_tool(),
+                      json::object{{"path", "a.txt"},
+                                   {"edits",
+                                    json::array{json::object{
+                                        {"old", old}, {"new", with}, {"regex", true}}}}});
+    };
+    CHECK(twice("(a) +(b)|(y)", "$1  $2$3").content.starts_with("ok: 1 replacements"));
+    CHECK(slurp(h.dir, "a.txt") == "a  b\n  y\n");
+    r = twice("(a) +(b)", "$1  $2");
+    INFO(r.content);
+    CHECK(r.is_error);
+    CHECK(has(r.content, "is already what new writes"));
+}
+
+TEST_CASE("edit: a regex never takes one character for another", "[tools][edit]") {
+    // Two characters the pattern does not name look the same to the engine: `(.)\\1` rewrote
+    // `\u00e9\u00f6`.
+    ToolHarness h;
+
+    struct Case {
+        std::string file;
+        std::string old;
+        std::string after; // each match as `#`; empty: refused, nothing written
+    };
+
+    std::string many;
+    for (char32_t c = 0; c < 40; ++c) {
+        many += "\xD0";
+        many += static_cast<char>(0x90 + c);
+    }
+    const std::string many_and = many + " 'x' oo\n";
+    // Plain words are matched by bytes as well as by characters, however many they are.
+    std::string words;
+    for (std::size_t i = 0; i < many.size(); i += 4) {
+        words += (i == 0 ? "" : "|") + many.substr(i, 4);
+    }
+    const std::vector<Case> cases{
+        {many, "(" + words + "|a+)$", many.substr(0, many.size() - 4) + "#"},
+        {many, "(?:" + words + "){2}$", many.substr(0, many.size() - 8) + "#"},
+        {many, words + "+", ""}, // the `+` is for a character
+        {many, words + "|[\u0436]", ""},
+        {"\u00e9\u00f6 \u00e9\u00e9 oo\n", "(.)\\1", "\u00e9\u00f6 # #\n"},
+        {"\u00e9\u00f6 \u00e9\u00e9\n", "(?<c>.)\\k<c>", "\u00e9\u00f6 #\n"},
+        {"\u00e9\u00f6 \u00e9\u00e9\n", "(.)\\g{1}", "\u00e9\u00f6 #\n"},
+        {"\u00c9\u00e9 \u00c9\u00f6\n", "(?i)(.)\\1", "# \u00c9\u00f6\n"},
+        // More characters than there are bytes for: what the match holds must tell.
+        {many, "(.)\\1", ""},
+        // Case ignored in a part of a pattern that refers back.
+        {"\u00c9\u00e9 oo\n", "(?i)(?-i)(.)\\1", ""},
+        {"\u00c9\u00e9 oo\n", "(.)(?i:\\1)", ""},
+        {"Oo oo\n", "(?i)(?-i)(.)\\1", "Oo #\n"},
+        {"\\\u00c9\u00e9 \\oo\n", "\\\\(?i:(.)\\1)", ""}, // the group is not escaped
+        {"\u00e9\u00e9(i:\n", "(.)\\1\\(?i:", "#\n"}, // this one is: a bracket that may be there
+        {many_and, "(['\"])x\\1", many + " # oo\n"},
+        {many_and, "(.)\\1$", many + " 'x' #\n"},
+        {many_and, "(o)(?!\\1)", ""},                    // no match says nothing here
+        {many_and, "(?:(.)\\1)+$", ""},                  // nor does the last of several captures
+        {many_and, "(.)\\1*+$", ""},                     // nor a match that gives nothing back
+        {"\xE9 'x' oo\n", "(['\"])x\\1", "\xE9 # oo\n"}, // Latin-1
+        {"oo\n", "(.)\\1", "#\n"},
+        // Escapes that look into the bytes, or mean something else to this engine.
+        {"\u00e9 Hello\n", "\\p{L}+", ""},
+        {"\u00e9 Hello\n", "[\\p{L}]+", ""},
+        {"A2014 \u2014\n", "\\u2014", ""},
+        {"\u00e9a\n", "\\x80", ""},
+        {"a\u00e9\u0436\n", "[\\x80-\\xFF]", ""},
+        {"a\u00e9\u0436\n", "[\\x{80}-\\x{FF}]", ""},
+        {"a\u00e9\u0436\n", "\\0351", ""},
+        {"a\u00e9\u0436\n", "[^\\x00-\\x7F]", "a##\n"},
+        {"a\u00e9\u0436\n", "[^\\0a\\x{0A}]", "a##\n"},
+        {"\u00e9\u2014x\n\u00e9\n", "\u00e9\\R", "\u00e9\u2014x\n#"},
+        // A word ends where a word ends.
+        {"caf\u00e9 caf\n", "\\<caf\\>", "caf\u00e9 #\n"},
+        {"\u00e9caf caf\u00e9\n", "\\<caf", "\u00e9caf #\u00e9\n"},
+        {"\u00c9\u00e9\u00f6\n", "(?i)\u00e9", "##\u00f6\n"},
+        {"\u00c9\u00e9\u00f6\n", "(?i)[^\u00e9\\n]", "\u00c9\u00e9#\n"},
+        {"\u00c9\u00e9\n", "a|(?i:\u00e9)", ""}, // case ignored in a part
+        {"\u00e9 a.b\\w axb\n", "\\Qa.b\\w\\E", "\u00e9 # axb\n"},
+        {"\u00e9 \\p{L} L\n", "\\Q\\p{L}\\E", "\u00e9 # L\n"},
+        {many, many + "(.)", ""}, // over 31 of its own: matched by bytes, it cut one in half
+    };
+    for (const auto& c : cases) {
+        (void)put(h.dir, "a.txt", c.file);
+        const auto r =
+            h.call(lol::tools::edit_tool(),
+                   json::object{
+                       {"path", "a.txt"},
+                       {"edits",
+                        json::array{json::object{{"old", c.old}, {"new", "#"}, {"regex", true}}}}});
+        INFO(c.old << " on " << c.file << ": " << r.content);
+        CHECK(r.is_error == c.after.empty());
+        CHECK(slurp(h.dir, "a.txt") == (c.after.empty() ? c.file : c.after));
+    }
+}
+
+TEST_CASE("edit paths: a file without a match stops no backreference", "[tools][edit]") {
+    // One file with a Russian alphabet in a comment refused a codemod over the whole tree.
+    ToolHarness h;
+    std::string many = "// ";
+    for (char32_t c = 0; c < 40; ++c) {
+        many += "\xD0";
+        many += static_cast<char>(0x90 + c);
+    }
+    (void)put(h.dir, "src/a.ts", "import x from 'lodash'\n");
+    (void)put(h.dir, "src/b.ts", many + "\n");
+    (void)put(h.dir, "src/c.ts", "// caf\xE9\n");
+    const auto r = h.call(lol::tools::edit_tool(),
+                          json::object{{"paths", "src/**/*.ts"},
+                                       {"edits",
+                                        json::array{json::object{{"old", "(['\"])lodash\\1"},
+                                                                 {"new", "$1lodash-es$1"},
+                                                                 {"regex", true}}}}});
+    INFO(r.content);
+    CHECK_FALSE(r.is_error);
+    CHECK(slurp(h.dir, "src/a.ts") == "import x from 'lodash-es'\n");
+}
+
+TEST_CASE("edit: a regex finds the first line of a file with a BOM", "[tools][edit]") {
+    ToolHarness h;
+    (void)put(h.dir, "a.cs", "\xEF\xBB\xBFusing A;\r\nusing B;\r\n");
+    const auto r = h.call(
+        lol::tools::edit_tool(),
+        json::object{
+            {"path", "a.cs"},
+            {"edits",
+             json::array{json::object{{"old", "^using"}, {"new", "import"}, {"regex", true}}}}});
+    INFO(r.content);
+    CHECK_FALSE(r.is_error);
+    CHECK(slurp(h.dir, "a.cs") == "\xEF\xBB\xBFimport A;\r\nimport B;\r\n");
+}
+
+TEST_CASE("edit: an old that an earlier edit of the call writes changes what that one writes",
+          "[tools][edit]") {
+    // Seen in a run: edit 2 replaced a part of the test edit 1 had just added, and both were lost.
+    ToolHarness h;
+    const auto p = put(h.dir, "a.py", "def a():\n    pass\n");
+    read_it(h, p);
+    const auto two = [&p](std::string_view old, std::string_view with) {
+        return json::object{
+            {"path", p.string()},
+            {"edits",
+             json::array{json::object{{"old", "    pass\n"},
+                                      {"new", "    pass\n\ndef b():\n    check(13)\n"}},
+                         json::object{{"old", old}, {"new", with}}}}};
+    };
+    auto r = h.call(lol::tools::edit_tool(), two("check(14)", "check(15)"));
+    CHECK(r.is_error); // in neither: a miss like any other
+    CHECK(slurp(h.dir, "a.py") == "def a():\n    pass\n");
+    r = h.call(lol::tools::edit_tool(), two("    check(13)", "    check(14)"));
+    INFO(r.content);
+    CHECK_FALSE(r.is_error);
+    CHECK(r.content == "ok: 1 edits, +4 −1\nedit 2 changed what edit 1 writes");
+    CHECK(slurp(h.dir, "a.py") == "def a():\n    pass\n\ndef b():\n    check(14)\n");
+}
+
+TEST_CASE("edit: an old that is in another file the agent saw names that file", "[tools][edit]") {
+    // Seen in two runs: one edit of four was for another file. "none of its lines occur in the
+    // file; read the file again" sent the agent to read what it had read.
+    ToolHarness h;
+    const auto cli = put(h.dir, "src/cli.py", "import setup\nrun()\n");
+    const auto setup = put(h.dir, "setup.py", "entry_points={'x': ['a.b:main']},\r\nz\r\n");
+    read_it(h, setup);
+    read_it(h, cli);
+    auto r =
+        h.call(lol::tools::edit_tool(), one_edit(cli, "entry_points={'x': ['a.b:main']},\nz", "y"));
+    INFO(r.content);
+    CHECK(r.is_error);
+    CHECK(r.content ==
+          "edit 1: `old` is not in this file but in setup.py: send it there, in a call "
+          "of its own");
+    r = h.call(lol::tools::edit_tool(), one_edit(cli, "entry_points={'y'", "y"));
+    CHECK(has(r.content, "`old` not found"));
+    // Close to a place in this file too: both are said.
+    const auto twin = put(h.dir, "src/twin.py", "import setup\nrun(verbose=True)\n");
+    read_it(h, twin);
+    r = h.call(lol::tools::edit_tool(), one_edit(cli, "import setup\nrun(verbose=True)", "y"));
+    CHECK(has(r.content, "the closest region is lines 1-2"));
+    CHECK(has(r.content, "\n(`old` as you sent it is in src/twin.py)\n"));
+}
+
+TEST_CASE("edit: an omission placeholder in new is refused, one that was there stays",
+          "[tools][edit]") {
+    // write refused it, edit put it in the place of the code it stood for.
+    ToolHarness h;
+    const auto p = put(h.dir, "a.ts", "f() {\n  a();\n  b();\n}\n// ... rest of the API\ng();\n");
+    read_it(h, p);
+    auto r = h.call(lol::tools::edit_tool(),
+                    one_edit(p, "  a();\n  b();\n", "  // ... existing code ...\n  c();\n"));
+    INFO(r.content);
+    CHECK(r.is_error);
+    CHECK(r.content.starts_with("edit 1: line 1 of new is an omission placeholder"));
+    r = h.call(lol::tools::edit_tool(),
+               one_edit(p, "// ... rest of the API\ng();", "// ... rest of the API\nh();"));
+    INFO(r.content);
+    CHECK_FALSE(r.is_error);
+    CHECK(slurp(h.dir, "a.ts").ends_with("// ... rest of the API\nh();\n"));
+}
+
+TEST_CASE("edit: the same edit sent twice is that edit", "[tools][edit]") {
+    // "edits 1 and 2 overlap; merge them into one edit": one turn more for nothing.
+    ToolHarness h;
+    const auto p = put(h.dir, "a.txt", "one\ntwo\n");
+    read_it(h, p);
+    auto args = one_edit(p, "two", "2");
+    auto& edits = args["edits"].as_array();
+    const json::value again = edits.front();
+    edits.push_back(again);
+    const auto r = h.call(lol::tools::edit_tool(), args);
+    INFO(r.content);
+    CHECK(r.content == "ok: 1 edits, +1 −1");
+    CHECK(slurp(h.dir, "a.txt") == "one\n2\n");
+}
+
+TEST_CASE("edit: a loose match in a file not read shows the lines to copy", "[tools][edit]") {
+    // "read it first" cost a read and one more edit; the lines that differ are enough for the edit.
+    ToolHarness h;
+    const auto p = put(h.dir, "a.py", "def f():\n    x = 1  \n    return x\n");
+    const auto edit =
+        one_edit(p, "def f():\n    x = 1\n    return x\n", "def f():\n    return 1\n");
+    auto r = h.call(lol::tools::edit_tool(), edit);
+    INFO(r.content);
+    CHECK(r.is_error);
+    CHECK(r.content ==
+          "edit 1: only a unique exact match may edit this file: you have not read it. "
+          "These lines are different in the file, copy them exactly:\n2:     x = 1  ");
+    CHECK_FALSE(
+        h.call(lol::tools::edit_tool(),
+               one_edit(p, "def f():\n    x = 1  \n    return x\n", "def f():\n    return 1\n"))
+            .is_error);
+    CHECK(slurp(h.dir, "a.py") == "def f():\n    return 1\n");
+}
+
+TEST_CASE("edit: a regex takes a character whole, whatever its bytes", "[tools][edit]") {
+    // `caf.` matched one byte of the é and left the other: the file was no text any more.
+    ToolHarness h;
+    const auto p = put(h.dir, "a.txt", "caf\u00e9 \u2014 na\u00efve\r\ncafe\r\n");
+    const auto regex = [&](std::string_view old, std::string_view with) {
+        return h.call(lol::tools::edit_tool(),
+                      json::object{{"path", p.string()},
+                                   {"edits",
+                                    json::array{json::object{
+                                        {"old", old}, {"new", with}, {"regex", true}}}}});
+    };
+    auto r = regex("caf(.)", "tea$1");
+    INFO(r.content);
+    CHECK_FALSE(r.is_error);
+    CHECK(slurp(h.dir, "a.txt") == "tea\u00e9 \u2014 na\u00efve\r\nteae\r\n");
+    CHECK_FALSE(regex("\\b(\\w+)ve\\b", "[$1|$&]").is_error);
+    CHECK(slurp(h.dir, "a.txt") == "tea\u00e9 \u2014 [na\u00ef|na\u00efve]\r\nteae\r\n");
+    CHECK_FALSE(regex("[^\\x00-\\x7f]", "?").is_error);
+    CHECK(slurp(h.dir, "a.txt") == "tea? ? [na?|na?ve]\r\nteae\r\n");
+    // A quantifier is for the character, in a file of ASCII as well.
+    const auto ascii = put(h.dir, "b.txt", "cafs cafe\n");
+    const auto r2 = h.call(
+        lol::tools::edit_tool(),
+        json::object{
+            {"path", ascii.string()},
+            {"edits",
+             json::array{json::object{{"old", "caf\u00e9?s"}, {"new", "bars"}, {"regex", true}}}}});
+    INFO(r2.content);
+    CHECK_FALSE(r2.is_error);
+    CHECK(slurp(h.dir, "b.txt") == "bars cafe\n");
 }
 
 TEST_CASE("edit: CRLF file keeps CRLF, BOM kept, untouched lines byte-identical", "[tools][edit]") {

@@ -66,7 +66,11 @@ const open = async (
         },
       },
       localStorage: Object.assign(Object.fromEntries(local), memory(local)),
-      matchMedia: () => ({ matches: false, addEventListener: () => undefined }),
+      matchMedia: () => ({
+        matches: false,
+        addEventListener: () => undefined,
+        removeEventListener: () => undefined,
+      }),
       location: {
         get hash() {
           return place.hash;

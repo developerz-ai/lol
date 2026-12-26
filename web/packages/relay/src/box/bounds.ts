@@ -131,6 +131,25 @@ export const shareOf = (name: string): Share => {
   };
 };
 
+/** What is kept of each thing a box speaks of: its last word takes the place of the one before. */
+export class Tally {
+  readonly #sizes = new Map<string, number>();
+
+  constructor(private readonly keep: Share['keep']) {}
+
+  /** `false`, and as it was, when that is too much. */
+  set(name: string, bytes: number): boolean {
+    if (!this.keep(bytes - (this.#sizes.get(name) ?? 0))) return false;
+    this.#sizes.set(name, bytes);
+    return true;
+  }
+
+  drop(name: string): void {
+    this.keep(-(this.#sizes.get(name) ?? 0));
+    this.#sizes.delete(name);
+  }
+}
+
 /** One run for all who ask while it runs. */
 export const once = <T>(work: () => Promise<T>): (() => Promise<T>) => {
   let running: Promise<T> | null = null;

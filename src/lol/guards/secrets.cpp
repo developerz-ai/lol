@@ -4,6 +4,7 @@
 #include "lol/guards/diff.hpp"
 #include "lol/guards/guards.hpp"
 #include "lol/guards/shell.hpp"
+#include "lol/simd/simd.hpp"
 
 #include <algorithm>
 #include <array>
@@ -36,22 +37,43 @@ std::size_t distinct_bytes(std::string_view body) {
     return seen.count();
 }
 
-bool random_looking(std::string_view body) {
-    const bool digit = std::ranges::any_of(
-        body, [](char c) { return std::isdigit(static_cast<unsigned char>(c)) != 0; });
-    const bool alpha = std::ranges::any_of(
-        body, [](char c) { return std::isalpha(static_cast<unsigned char>(c)) != 0; });
-    return digit && alpha && distinct_bytes(body) >= 8;
-}
-
 bool word_char(char c) {
     return std::isalnum(static_cast<unsigned char>(c)) != 0 || c == '_';
 }
 
+// The run of characters a key may hold that goes on from a key's start: read once, for all the keys
+// that start in it (`sk-sk-sk-…`).
+struct KeyRun {
+    std::size_t end = 0;
+    std::size_t digits = 0; // where the last digit ends, and the last letter
+    std::size_t letters = 0;
+
+    KeyRun() = default;
+
+    KeyRun(std::string_view text, std::size_t from) : end(from) {
+        for (; end < text.size() && (word_char(text[end]) || text[end] == '-'); ++end) {
+            const auto c = static_cast<unsigned char>(text[end]);
+            digits = std::isdigit(c) != 0 ? end + 1 : digits;
+            letters = std::isalpha(c) != 0 ? end + 1 : letters;
+        }
+    }
+};
+
 // The kind of the first key of config::kKeyShapes in `text`. A documented example (AWS's
 // `…EXAMPLE` key) and a placeholder (`sk-xxxx…`) are no key.
 std::optional<std::string_view> key_shape_in(std::string_view text) {
-    for (std::size_t i = 0; i < text.size(); ++i) {
+    static constexpr std::string_view kExample = "EXAMPLE";
+    constexpr std::size_t kLooked = 128; // at a key's start, for characters that differ
+    // Every added line of a commit comes by here: what cannot start a key is passed over.
+    static const simd::MultiLiteral kStarts([] {
+        std::vector<std::string> prefixes;
+        for (const auto& s : config::kKeyShapes) {
+            prefixes.emplace_back(s.prefix);
+        }
+        return prefixes;
+    }());
+    KeyRun run;
+    for (auto i = kStarts.find(text); i != simd::kNpos; i = kStarts.find(text, i + 1)) {
         if (i > 0 && word_char(text[i - 1])) {
             continue; // a shape starts a word: "task-…" holds "sk-"
         }
@@ -65,16 +87,21 @@ std::optional<std::string_view> key_shape_in(std::string_view text) {
         if (shape == nullptr) {
             continue;
         }
-        auto end = i + shape->prefix.size();
-        while (end < text.size() && (word_char(text[end]) || text[end] == '-')) {
-            ++end;
+        if (i >= run.end) {
+            run = KeyRun(text, i);
         }
-        const auto tail = text.substr(i + shape->prefix.size(), end - i - shape->prefix.size());
-        if (tail.size() >= shape->min_tail &&
-            (shape->mixed ? random_looking(tail) : distinct_bytes(tail) >= 8) &&
-            !tail.contains("EXAMPLE")) {
+        const auto from = i + shape->prefix.size();
+        const auto tail = text.substr(from, run.end - from);
+        if (tail.size() < shape->min_tail ||
+            (shape->mixed && (run.digits <= from || run.letters <= from)) ||
+            distinct_bytes(tail.substr(0, kLooked)) < 8) {
+            continue;
+        }
+        const auto example = tail.rfind(kExample);
+        if (example == std::string_view::npos) {
             return shape->kind;
         }
+        i = from + example; // the ones before it are examples like this one
     }
     return std::nullopt;
 }
