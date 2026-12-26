@@ -47,6 +47,8 @@ export class Page {
     private readonly wire: Wire,
     /** When its token runs out. */
     public until: Millis,
+    /** When it came. */
+    readonly since: Millis = 0,
   ) {}
 
   get gone(): boolean {

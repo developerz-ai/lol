@@ -37,12 +37,6 @@
   font-weight: t.weight(medium);
 }
 
-.icon {
-  margin-inline-end: t.space(1);
-  color: t.role('fg-muted');
-  vertical-align: middle;
-}
-
 // At its prompt: nothing runs there.
 .quiet {
   color: t.role('fg-muted');

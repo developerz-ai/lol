@@ -452,7 +452,7 @@ test('all a server says of its sessions is counted, and let go with them', () =>
     changed: () => undefined,
     gone: () => undefined,
   });
-  const other = { name: 'work', path: '/srv', cmd: 'vim', created: 1 };
+  const other = { name: 'work', path: '/srv', cmd: 'vim', began: 1000 };
   expect(sessions.hear({ t: 'others', list: [other] }, 4000)).toBe(true);
   expect(sessions.hear({ t: 'others', list: [] }, 100)).toBe(true);
   expect(bytes).toBe(100);
@@ -481,5 +481,6 @@ test('a new relay finds what the old one started, and tmux sessions of the user'
   expect(sessions.tmux(other?.id ?? '')).toEqual({ name: "it's my work", ours: false });
   const beside = await sessions.start({ dir: '~', kind: 'shell', like: other?.id ?? '' });
   expect(beside.name).toBe('workspace');
-  await expect(sessions.end(other?.id ?? '')).rejects.toThrow('not started by lol');
+  // Nothing of ours is in it, so there is no agent to talk to.
+  await expect(sessions.talk.say(other?.id ?? '', 'hi')).rejects.toThrow('not started from here');
 });

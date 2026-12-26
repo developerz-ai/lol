@@ -55,12 +55,16 @@ A task's page shows what lol says and does, its questions as buttons, and at the
 
 **Yellow means it needs you**: a question, a finished task you have not looked at, or something only you can fix. Nothing else is yellow.
 
-**The sidebar** has what waits for you on top, then every server by name, with what is on it. Each row has two lines: what the task was asked to do or the program that runs in the terminal, and under it the folder. What is bold is at work or waits for you; grey is a terminal at its prompt. Each online server has two buttons: the terminal opens a shell there, and **+** opens the new lol task dialog. Home and End jump to the ends of the list. The arrow folds a server, and the button beside **Switch** folds the sidebar. The numbered links take you to the servers in the same order; hover for their names.
+**The sidebar** has what waits for you on top, then every server by name, with what is on it. Each row has two lines: what the task was asked to do or the program that runs in the terminal, and under it the folder. What is bold is at work or waits for you; grey is a terminal at its prompt. Each online server has two buttons: the terminal opens a shell there, and **+** opens the new lol task dialog. Terminals that stand side by side are held together by a line. The cross on a terminal's row closes it, also from another page. Home and End jump to the ends of the list. The arrow folds a server, and the button beside **Switch** folds the sidebar. The numbered links take you to the servers in the same order; hover for their names.
 
 ## Terminals, side by side
 **Terminal** at the top of the sidebar opens a shell on the server you are looking at, in the same folder. Use the arrow beside **Terminal** to pick another server without leaving your work. Split a terminal to the right or down, drag the line between the two, and give each its own work: `htop` in one, the logs in the other.
 
-The keyboard button beside the tabs shows shortcuts. Use the close button in the task header for the whole task, or the one beside the tabs for a shell started by lol. External tmux sessions have no close button.
+The keyboard button beside the tabs shows shortcuts. Every terminal has a cross, on its tab and on its row in the sidebar; the middle mouse button on a tab does the same. The one in the task header closes the whole task. A tmux session that was not started from here, by VS Code for one, can be closed too: that always asks, as somebody may still use it.
+
+Going to a terminal on another server and back is at once: the last six you left stay open for a quarter of an hour.
+
+**A link** in a terminal or in what lol wrote shows its whole address first: open it in a new tab, or copy it. With Ctrl or Cmd held, a link in lol's text opens at once.
 
 `exit` or Ctrl-D closes a terminal at once, and the one beside it gets the room. One that ended with an error stays, says why, and Enter starts a new one in the same folder. Closing one by hand asks while a program runs in it, or may have just started.
 
@@ -86,7 +90,7 @@ Open the page and add it to the home screen. In Settings, under **This device**,
 | a disk is over 80 % full | tells you, and shows what can go and how much that is |
 | a disk is over 90 % full | says so on top. The button frees the caches of apt, npm, Bun, pnpm, pip, uv, cargo, Go and ccache, Docker's build cache unused for a week and images without a name, older test browsers, old system logs and crash dumps. Nothing goes before you press it, and never a file of a repository, a volume or an image with a name |
 | memory or load stays high | tells you |
-| memory runs out | ends the task that took it, not the server |
+| memory runs out | ends the task that took it, not the server, and says which program that was and when. One that reached a limit of its own is told as that: the server is not full then |
 | the server restarts | starts unfinished tasks again, at most three times each |
 
 ## Behind an ingress
@@ -103,6 +107,7 @@ Your ingress must pass WebSockets on. Every setting, and what a Kubernetes deplo
 ## Update and remove
 - **Update the relay**: run the same `curl` line again. Your data and the password stay.
 - **See the link again**: `docker exec lol-relay relay join`. Who is in: `docker exec lol-relay relay members`.
+- **A connection is bad**: `docker logs lol-relay` has a line each time a server is lost, with the reason and how long it had been there, when it is back, and when a page lost its connection.
 - **Take somebody out**: `docker exec lol-relay relay remove <github login>`, or the `gh:…` that `relay members` shows when two have the same login. Their keys and servers go from the relay at once. Change the password too, or the old link lets them back in: `curl -fsSL https://lol.developerz.ai/relay.sh | RELAY_PASSWORD=<new> sh`.
 - **Remove a server**: its menu, **Remove server**. The relay forgets it. Nothing is stopped or deleted there: tasks go on, and `tmux -L lol ls` shows them.
 - **Leave a relay**: Settings, **Leave relay**. It deletes your servers, providers and key there.

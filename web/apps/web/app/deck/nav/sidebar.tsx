@@ -11,6 +11,7 @@ import { iconSettings } from '@ultimat3/ui/icons/settings';
 import { iconTerminal } from '@ultimat3/ui/icons/terminal';
 import { createMemo, For, Show } from 'solid-js';
 import { Button, IconButton } from '../parts/button';
+import { Count } from '../parts/count';
 import { Keys } from '../parts/keys';
 import { Logo } from '../parts/logo';
 import { useT } from '../parts/text';
@@ -59,18 +60,6 @@ function Home(props: { readonly children: JSX.Element }): JSX.Element {
     >
       {props.children}
     </a>
-  );
-}
-
-function Count(): JSX.Element {
-  const t = useT();
-  const deck = useDeck();
-  return (
-    <Show when={deck.needs().length > 0}>
-      <span class={styles.count} title={t('deck.needs.count', { count: deck.needs().length })}>
-        {deck.needs().length}
-      </span>
-    </Show>
   );
 }
 
@@ -184,7 +173,7 @@ export function SideList(props: {
         aria-current={here({ at: 'fleet' })}
       >
         <span class={styles.name}>{t('deck.fleet.title')}</span>
-        <Count />
+        <Count of={deck.needs().length} />
       </a>
       {/* The page of all servers begins with the same. */}
       <Show when={deck.needs().length > 0 && (props.over === true || nav.place().at !== 'fleet')}>
@@ -230,7 +219,7 @@ function Rail(): JSX.Element {
   return (
     <nav class={styles.rail} aria-label={t('deck.nav.label')}>
       <Home>
-        <Count />
+        <Count of={deck.needs().length} />
         <Show when={deck.needs().length === 0}>
           <Logo lit={false} />
         </Show>

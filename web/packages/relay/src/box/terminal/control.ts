@@ -33,6 +33,11 @@ export interface ControlOptions {
 }
 
 export interface Control {
+  /**
+   * Asks for the screen, once `send` leads somewhere. tmux reads that after it has attached, and
+   * waiting for its word would be one more way to the server and back.
+   */
+  begin(): void;
   /** What tmux writes, cut anywhere. */
   feed(chunk: Uint8Array): void;
   /** What was typed or pasted. */
@@ -358,13 +363,13 @@ export const control = (options: ControlOptions): Control => {
     waiting.shift()?.(lines, refused);
   };
 
-  waiting.push(() => {
-    claim(options.cols, options.rows);
-    ask(`refresh-client -f pause-after=${LAG}`, ignore);
-    paint(false);
-  });
-
   return {
+    begin() {
+      waiting.push(ignore);
+      claim(options.cols, options.rows);
+      ask(`refresh-client -f pause-after=${LAG}`, ignore);
+      paint(false);
+    },
     feed(chunk) {
       let from = 0;
       for (let at = chunk.indexOf(NEWLINE); at >= 0 && !ended; at = chunk.indexOf(NEWLINE, from)) {

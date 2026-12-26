@@ -8,6 +8,38 @@
   scrollbar-width: none;
 }
 
+.cell {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+}
+
+.close {
+  @include t.focus-ring($offset: 0);
+
+  display: grid;
+  place-items: center;
+  inline-size: t.space(6);
+  block-size: t.space(6);
+  margin-inline-start: t.space(1);
+  padding: 0;
+  border: 0;
+  border-radius: t.radius(sm);
+  background: none;
+  color: t.role('fg-muted');
+  cursor: pointer;
+
+  &:hover {
+    background: t.role('fg', 0.11);
+    color: t.role('fg-strong');
+  }
+
+  @media (pointer: coarse) {
+    inline-size: t.rem(36px);
+    block-size: t.rem(36px);
+  }
+}
+
 .tab {
   @include t.type(body);
   @include t.focus-ring($offset: 0);

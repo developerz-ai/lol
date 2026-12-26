@@ -202,12 +202,12 @@ test('while somebody is there a channel is open ahead, and it takes nobody else 
   using box = testLine(sshd);
   box.line.open();
   await box.next();
-  box.line.watch(true);
+  box.line.expect(true);
   while (sshd.commands.length < 1) await Bun.sleep(5);
   // The one channel this server gives is that one: a script that needs another cannot run here.
   for (const n of ['1', '2', '3']) expect((await box.line.run(`echo ${n}`)).out).toBe(`${n}\n`);
   expect(sshd.connections()).toBe(1);
-  box.line.watch(false);
+  box.line.expect(false);
   const channel = await box.line.terminal('echo mine', [], { cols: 80, rows: 24 });
   channel.close();
   expect(sshd.connections()).toBeLessThanOrEqual(2);

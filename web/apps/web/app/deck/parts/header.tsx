@@ -10,6 +10,7 @@ import { useNav } from '../nav/nav';
 import { inView } from '../nav/new-terminal';
 import { useDeck } from '../store/context';
 import { IconButton } from './button';
+import { Count } from './count';
 import styles from './header.module.scss';
 import { useT } from './text';
 
@@ -60,11 +61,7 @@ export function PageHeader(props: PageHeaderProps): JSX.Element {
             {props.title}
           </span>
           <Icon glyph={iconChevronsUpDown} class={styles.arrows} />
-          <Show when={elsewhere() > 0}>
-            <span class={styles.count} title={t('deck.needs.count', { count: elsewhere() })}>
-              {elsewhere()}
-            </span>
-          </Show>
+          <Count of={elsewhere()} />
         </button>
         <Show when={props.sub}>
           <div class={styles.sub}>{props.sub}</div>

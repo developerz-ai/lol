@@ -103,7 +103,7 @@ export function Halted(props: { readonly busy: boolean }): JSX.Element {
         <Button kind="primary" busy={props.busy} onClick={() => actions.goOn()}>
           {t('session.end.goOn')}
         </Button>
-        <Button onClick={() => actions.close()}>{t('session.end.close')}</Button>
+        <Button onClick={() => actions.close()}>{t('session.head.close')}</Button>
       </div>
     </section>
   );
@@ -121,9 +121,9 @@ export function Ended(props: { readonly busy: boolean }): JSX.Element {
       <p class={styles.words}>{t('session.ended.words')}</p>
       <div class={styles.actions}>
         <Button kind="primary" busy={props.busy} onClick={() => actions.goOn()}>
-          {t('session.ended.resume')}
+          {t('session.end.goOn')}
         </Button>
-        <Button onClick={() => actions.close()}>{t('session.end.close')}</Button>
+        <Button onClick={() => actions.close()}>{t('session.head.close')}</Button>
       </div>
     </section>
   );

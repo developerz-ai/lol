@@ -8,6 +8,8 @@ import { IconButton } from '../parts/button';
 import { useT } from '../parts/text';
 import { useDeck } from '../store/context';
 import type { DeckId } from '../store/types';
+import { type Desk, readDesk } from '../term/desk';
+import { type Row, shellRows, taskRows, useDesks } from '../term/splits';
 import { FoldArrow, Folded } from './fold';
 import { useFollow } from './follow';
 import { useNav } from './nav';
@@ -23,12 +25,12 @@ const ALERT_WORDS = {
   disk: 'deck.short.disk',
   memory: 'deck.short.memory',
   load: 'deck.short.load',
-  oom: 'deck.short.memory',
 } as const;
 
 export function BoxGroup(props: { readonly id: DeckId }): JSX.Element {
   const t = useT();
   const deck = useDeck();
+  const desks = useDesks();
   const nav = useNav();
   const side = useSide();
   const opener = useOpener();
@@ -38,22 +40,33 @@ export function BoxGroup(props: { readonly id: DeckId }): JSX.Element {
   const box = createMemo(() => deck.box(props.id));
   const name = (): string => box()?.name ?? '';
   /** Each task with the terminals beside it, then the server's own. */
-  const rows = createMemo((): readonly DeckId[] =>
-    deck.sessionIds(props.id).flatMap((id) => [id, ...deck.beside(id)]),
-  );
+  const rows = createMemo((): readonly Row[] => {
+    const all = deck.sessionIds(props.id);
+    const isShell = (id: DeckId): boolean => deck.session(id)?.kind === 'shell';
+    const kept = (of: DeckId): Desk => readDesk(() => desks, of);
+    return [
+      ...all.filter((id) => !isShell(id)).flatMap((id) => taskRows(kept(id), id, deck.beside(id))),
+      ...shellRows(kept(props.id), all.filter(isShell)),
+    ];
+  });
   const isShut = (): boolean => side.isShut(props.id);
   /** Folded it still shows the one in view: where one is is never hidden. */
-  const shown = createMemo((): readonly DeckId[] => {
+  const shown = createMemo((): readonly Row[] => {
     if (!isShut()) return rows();
     const here = inView(deck, nav.place())?.id;
-    return here !== undefined && rows().includes(here) ? [here] : [];
+    return rows()
+      .filter(({ id }) => id === here)
+      .map(({ id }) => ({ id }));
   });
   const trouble = (): string | undefined => {
     const state = box()?.state;
     if (state === 'offline') return t('deck.box.offline');
     if (state === 'refused') return t('deck.box.refused');
-    const worst = box()?.care.alerts.find((alert) => alert.level === 'bad');
-    return worst === undefined ? undefined : t(ALERT_WORDS[worst.kind]);
+    // What is so now. A program that was killed is over: the server's page tells it, with its time.
+    for (const { kind, level } of box()?.care.alerts ?? []) {
+      if (level === 'bad' && kind !== 'oom') return t(ALERT_WORDS[kind]);
+    }
+    return undefined;
   };
   const here = (): 'page' | undefined => {
     const place = nav.place();
@@ -125,7 +138,9 @@ export function BoxGroup(props: { readonly id: DeckId }): JSX.Element {
         </Show>
       </div>
       <div id={listId} hidden={shown().length === 0}>
-        <For each={shown()}>{(id) => <SessionLink id={id} onKey={fold} />}</For>
+        <For each={shown()} keyed={(row) => row.id}>
+          {(row) => <SessionLink id={row().id} side={row().side} onKey={fold} />}
+        </For>
       </div>
     </div>
   );

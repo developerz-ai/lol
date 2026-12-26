@@ -54,9 +54,9 @@ const LaneView = (props: { readonly lane: Lane }): JSX.Element => {
   const over = (): string | undefined => {
     const { at, endedAt, calls } = props.lane;
     // Its lol is gone, and nobody wrote that this one ended with it.
-    if (endedAt === null) return isRunning(session()) ? undefined : t('session.call.cut');
+    if (endedAt === null) return isRunning(session()) ? undefined : t('deck.state.stopped');
     return [
-      t('session.agents.done'),
+      t('deck.state.done'),
       calls > 0 ? t('session.agents.calls', { count: calls }) : undefined,
       lasted(t, at, endedAt),
     ]
@@ -78,7 +78,7 @@ const LaneView = (props: { readonly lane: Lane }): JSX.Element => {
         <span class={styles.name}>{props.lane.id}</span>
         <span class={styles.doing}>
           <Show when={over() === undefined} fallback={over()}>
-            <Show when={props.lane.items.at(-1)} keyed fallback={t('session.agents.starts')}>
+            <Show when={props.lane.items.at(-1)} keyed fallback={t('deck.state.starting')}>
               {(item) => <Doing item={item} />}
             </Show>
           </Show>

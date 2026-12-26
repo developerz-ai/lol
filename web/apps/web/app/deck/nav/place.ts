@@ -30,7 +30,9 @@ export type Sheet =
   | { readonly name: 'switch'; readonly pick?: 'terminal' | undefined }
   /** The sidebar, where there is no room for it beside the page. */
   | { readonly name: 'side' }
-  | { readonly name: 'keys' };
+  | { readonly name: 'keys' }
+  /** A link to another site was pressed. `href`: of a web page. */
+  | { readonly name: 'link'; readonly href: string };
 
 const SECTIONS: readonly SettingsSection[] = ['relays', 'providers', 'key', 'look', 'account'];
 

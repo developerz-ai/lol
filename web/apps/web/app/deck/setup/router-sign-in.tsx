@@ -115,7 +115,7 @@ export function RouterSignIn(props: {
               {t('setup.provider.open', { host: new URL(now().page).host })}
             </LinkButton>
             <Button kind="quiet" onClick={() => setWaiting(undefined)}>
-              {t('setup.provider.cancel')}
+              {t('deck.cancel')}
             </Button>
           </div>
           <p class={styles.words} role="status">

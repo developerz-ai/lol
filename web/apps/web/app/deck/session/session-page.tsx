@@ -138,7 +138,7 @@ export function SessionPage(props: SessionPageProps): JSX.Element {
               <Empty
                 title={t('session.gone.title')}
                 action={
-                  <LinkButton href={linkOf({ at: 'fleet' })}>{t('session.gone.fleet')}</LinkButton>
+                  <LinkButton href={linkOf({ at: 'fleet' })}>{t('deck.nav.home')}</LinkButton>
                 }
               >
                 {t('session.gone.words')}

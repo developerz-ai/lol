@@ -29,21 +29,16 @@ export function SessionWords(props: {
   const isAlive = (): boolean => isActive(props.session) || needsYou(props.session);
   return (
     <span class={styles.words}>
-      <span class={styles.line}>
+      <span class={[styles.command, { [styles.alive ?? '']: isAlive() }] as string[]}>
         <Show when={isShell()}>
           <Icon glyph={iconTerminal} class={styles.icon} />
         </Show>
-        <span class={[styles.command, { [styles.alive ?? '']: isAlive() }] as string[]}>
-          {commandOf(t, props.session)}
-        </span>
-        <Show when={!isShell()}>
-          {' '}
-          <span class={styles.state}>
-            <SessionStateView session={props.session} short />
-          </span>
-        </Show>
+        {commandOf(t, props.session)}
       </span>{' '}
-      <span class={[styles.line, styles.folder] as string[]}>
+      <Show when={!isShell()}>
+        <SessionStateView session={props.session} short />{' '}
+      </Show>
+      <span class={styles.folder}>
         <PathText path={props.session.name} />{' '}
         <Show when={props.on}>{(name) => <span class={styles.on}>{name()}</span>}</Show>
       </span>

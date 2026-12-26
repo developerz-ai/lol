@@ -79,8 +79,10 @@ test('what was called off does not happen', async () => {
   expect(did).toEqual(['on']);
 });
 
+const ACTS = { copy: () => undefined, visit: () => undefined };
+
 test('the terminal gets the page’s colours and font as they are at that moment', () => {
-  const host = browserHost({} as HTMLElement, () => undefined);
+  const host = browserHost({} as HTMLElement, ACTS);
   expect(host.font).toBe('monospace');
   expect(host.hand).toBe(true);
   colours['--color-bg'] = '10 20 30';
@@ -88,12 +90,7 @@ test('the terminal gets the page’s colours and font as they are at that moment
   colours['--color-bg'] = '1 2 3';
   expect(host.theme().background).toBe('rgba(1, 2, 3, 1)');
   colours['--font-mono'] = ' "JetBrains Mono" ';
-  expect(browserHost({} as HTMLElement, () => undefined).font).toBe('"JetBrains Mono"');
-});
-
-test('a link opens beside this page and cannot reach back into it', () => {
-  browserHost({} as HTMLElement, () => undefined).visit('https://example.com');
-  expect(opened).toEqual([['https://example.com', '_blank', 'noopener,noreferrer']]);
+  expect(browserHost({} as HTMLElement, ACTS).font).toBe('"JetBrains Mono"');
 });
 
 test('light and dark are told whoever turns them, until nobody listens', () => {

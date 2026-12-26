@@ -1,13 +1,13 @@
 // A phone's way around, under the thumb.
 
 import type { JSX } from '@solidjs/web';
-import { Icon } from '@ultimat3/ui';
+import { Icon, type IconGlyph } from '@ultimat3/ui';
 import { iconArrowRightLeft } from '@ultimat3/ui/icons/arrow-right-left';
 import { iconPlus } from '@ultimat3/ui/icons/plus';
 import { iconServer } from '@ultimat3/ui/icons/server';
 import { iconSettings } from '@ultimat3/ui/icons/settings';
 import { iconTerminal } from '@ultimat3/ui/icons/terminal';
-import { Show } from 'solid-js';
+import { Count } from '../parts/count';
 import { useT } from '../parts/text';
 import { useDeck } from '../store/context';
 import styles from './bottom-bar.module.scss';
@@ -15,6 +15,23 @@ import { useNav } from './nav';
 import { useOpener } from './new-terminal';
 import { linkOf } from './place';
 import { startHere } from './start-here';
+
+/** What one of them looks like: links and buttons alike. */
+function Face(props: {
+  readonly glyph: IconGlyph;
+  readonly count?: number | undefined;
+  readonly children: string;
+}): JSX.Element {
+  return (
+    <>
+      <span class={styles.icon}>
+        <Icon glyph={props.glyph} />
+        <Count of={props.count ?? 0} />
+      </span>
+      {props.children}
+    </>
+  );
+}
 
 export function BottomBar(): JSX.Element {
   const t = useT();
@@ -28,29 +45,19 @@ export function BottomBar(): JSX.Element {
         href={linkOf({ at: 'fleet' })}
         aria-current={nav.place().at === 'fleet' ? 'page' : undefined}
       >
-        <span class={styles.icon}>
-          <Icon glyph={iconServer} />
-          <Show when={deck.needs().length > 0}>
-            <span class={styles.count}>{deck.needs().length}</span>
-          </Show>
-        </span>
-        {t('deck.fleet.title')}
+        <Face glyph={iconServer} count={deck.needs().length}>
+          {t('deck.fleet.title')}
+        </Face>
       </a>
       <button type="button" class={styles.item} onClick={() => nav.open({ name: 'side' })}>
-        <span class={styles.icon}>
-          <Icon glyph={iconArrowRightLeft} />
-        </span>
-        {t('deck.switch.short')}
+        <Face glyph={iconArrowRightLeft}>{t('deck.switch.short')}</Face>
       </button>
       <button
         type="button"
         class={styles.item}
         onClick={() => nav.open(startHere(deck, nav.place()))}
       >
-        <span class={styles.icon}>
-          <Icon glyph={iconPlus} />
-        </span>
-        {t('deck.newTask')}
+        <Face glyph={iconPlus}>{t('deck.newTask')}</Face>
       </button>
       <button
         type="button"
@@ -58,20 +65,14 @@ export function BottomBar(): JSX.Element {
         disabled={opener.opening() !== undefined}
         onClick={() => opener.open()}
       >
-        <span class={styles.icon}>
-          <Icon glyph={iconTerminal} />
-        </span>
-        {t('deck.terminal')}
+        <Face glyph={iconTerminal}>{t('deck.terminal')}</Face>
       </button>
       <a
         class={styles.item}
         href={linkOf({ at: 'settings' })}
         aria-current={nav.place().at === 'settings' ? 'page' : undefined}
       >
-        <span class={styles.icon}>
-          <Icon glyph={iconSettings} />
-        </span>
-        {t('deck.nav.settings')}
+        <Face glyph={iconSettings}>{t('deck.nav.settings')}</Face>
       </a>
     </nav>
   );

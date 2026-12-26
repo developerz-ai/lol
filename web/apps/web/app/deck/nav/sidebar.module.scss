@@ -166,6 +166,56 @@
   display: flex;
 }
 
+// A task or a terminal, and what closes it.
+.row {
+  position: relative;
+  display: flex;
+  align-items: center;
+
+  > .link {
+    flex: 1;
+    min-inline-size: 0;
+  }
+}
+
+// Beside the command: the folder below keeps the whole width.
+.close {
+  position: absolute;
+  inset-block-start: 0;
+  inset-inline-end: 0;
+  display: flex;
+
+  // Where a mouse points: the list stays a list.
+  @media (hover: hover) {
+    .row:not(:hover, :focus-within) > & {
+      opacity: 0;
+    }
+  }
+}
+
+// Terminals that stand side by side: one line along all of them, with its ends turned in.
+.split::before {
+  content: '';
+  position: absolute;
+  inset-block: 0;
+  inset-inline-start: t.space(3);
+  inline-size: t.space(2);
+  border-inline-start: t.stroke(hairline) solid t.role('fg-muted');
+  pointer-events: none;
+}
+
+.first::before {
+  inset-block-start: 50%;
+  border-block-start: t.stroke(hairline) solid t.role('fg-muted');
+  border-start-start-radius: t.radius(sm);
+}
+
+.last::before {
+  inset-block-end: 50%;
+  border-block-end: t.stroke(hairline) solid t.role('fg-muted');
+  border-end-start-radius: t.radius(sm);
+}
+
 .session {
   padding-inline-start: t.space(6);
 }
@@ -189,18 +239,6 @@
 
 .bad {
   color: t.role('danger');
-}
-
-.count {
-  @include t.marked;
-  @include t.figures;
-
-  flex: none;
-  min-inline-size: t.space(5);
-  padding-inline: t.space(1);
-  border-radius: t.radius(sm);
-  font-weight: t.weight(semibold);
-  text-align: center;
 }
 
 .foot {

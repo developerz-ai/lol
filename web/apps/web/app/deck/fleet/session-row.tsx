@@ -1,8 +1,6 @@
 // One task of a server on the bird's-eye view: where, what, how far.
 
 import type { JSX } from '@solidjs/web';
-import { Icon } from '@ultimat3/ui';
-import { iconTerminal } from '@ultimat3/ui/icons/terminal';
 import type { Session } from '@web/protocol';
 import { createMemo, Show } from 'solid-js';
 import { placeOfShell } from '../nav/new-terminal';
@@ -41,9 +39,7 @@ export function SessionRow(props: { readonly id: DeckId }): JSX.Element {
                 [styles.name, { [styles.quiet ?? '']: isShell() && !isActive(one()) }] as string[]
               }
             >
-              <Show when={isShell()} fallback={one().name}>
-                <Icon glyph={iconTerminal} class={styles.icon} /> {commandOf(t, one())}
-              </Show>
+              {isShell() ? commandOf(t, one()) : one().name}
             </span>
             {/* What it was asked to do, or where a terminal is. */}
             <span
@@ -56,8 +52,8 @@ export function SessionRow(props: { readonly id: DeckId }): JSX.Element {
             </span>
             <span class={styles.prs}>{prWords(t, one())}</span>
             <span class={styles.state}>
-              {/* Its first words say that it is a terminal. */}
-              <Show when={!isShell() || one().state !== 'idle'}>
+              {/* At its prompt its first words say that it is a terminal. */}
+              <Show when={!isShell() || isActive(one())}>
                 <SessionStateView session={one()} />
               </Show>
             </span>

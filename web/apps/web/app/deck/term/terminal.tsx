@@ -1,9 +1,21 @@
-// A terminal on a session, filling what holds it. It stays as it is while it is not seen.
+// A terminal on a session, filling what holds it. It stays as it is while it is not seen, and a
+// shell for a while also when its page is left (`pool.ts`).
 
 import type { JSX } from '@solidjs/web';
 import { Icon } from '@ultimat3/ui';
 import { iconCheck } from '@ultimat3/ui/icons/check';
-import { createEffect, createMemo, createSignal, Match, onCleanup, Show, Switch } from 'solid-js';
+import {
+  createEffect,
+  createMemo,
+  createSignal,
+  Match,
+  onCleanup,
+  Show,
+  Switch,
+  untrack,
+} from 'solid-js';
+import { askLink } from '../nav/away-link';
+import { useNav } from '../nav/nav';
 import { Button } from '../parts/button';
 import { Keys } from '../parts/keys';
 import { useT } from '../parts/text';
@@ -11,15 +23,17 @@ import { useDeck } from '../store/context';
 import { problemOf } from '../store/error';
 import { quiet } from '../store/relay';
 import type { DeckId } from '../store/types';
-import { type Attached, type AttachState, attach, KILLED } from './attach';
-import { browserHost, later, onHand, onReturn, onTheme } from './browser-host';
+import { type AttachState, KILLED } from './attach';
+import { later, onHand, onReturn, onTheme } from './browser-host';
 import type { Early } from './early';
 import { EarlyKeys } from './early-keys';
 import { chosenFont, keepFont } from './font';
 import { KeyBar } from './key-bar';
 import { onCovered } from './keyboard';
 import { nextSticky, type Sticky, spent, withCtrl } from './keys';
-import { openScreen, type Screen } from './screen';
+import { type LiveTerminal, type Owner, openLive } from './live';
+import { usePool } from './pool';
+import type { Screen } from './screen';
 import styles from './terminal.module.scss';
 import { useXterm } from './xterm-source';
 
@@ -35,6 +49,8 @@ export interface TerminalProps {
   /** What becomes of a shell that is over. Unset for lol's own terminal, which is opened again. */
   readonly shell?:
     | {
+        /** Not started from here: it goes on when somebody leaves it (Ctrl-B D), and is not closed. */
+        readonly theirs: boolean;
         /** Somebody left it, or has read why it broke. */
         readonly left: () => void;
         /** It ended with an error and stays to be read. */
@@ -55,19 +71,26 @@ type Note = 'copied' | 'refused' | null;
 
 /** The server has no such shell any more; for any other reason the same one is opened again. */
 const GONE: ReadonlySet<string> = new Set(['not_found', 'not_running']);
+/** The relay has as many open for this person as it may. */
+const TOO_MANY = 'too_many';
 
 export function Terminal(props: TerminalProps): JSX.Element {
   const deck = useDeck();
   const t = useT();
+  const nav = useNav();
   const load = useXterm();
+  const pool = usePool();
   const hand = matchMedia('(pointer: coarse)').matches;
-  const [state, setState] = createSignal<AttachState>({ at: 'opening' });
+  const session = untrack(() => props.session);
+  let live: LiveTerminal | null = pool.take(session) ?? null;
+  const [state, setState] = createSignal<AttachState>(live?.state() ?? { at: 'opening' });
   const [sticky, setSticky] = createSignal<Sticky>('off');
   const [note, setNote] = createSignal<Note>(null);
   const [screen, setScreen] = createSignal<Screen | null>(null);
   let root: HTMLElement | undefined;
-  let el: HTMLElement | undefined;
-  let attached: Attached | null = null;
+  /** What xterm draws in: it goes along to the next page that shows this terminal. */
+  const el = live?.el ?? document.createElement('div');
+  const isShell = untrack(() => props.shell !== undefined);
   let begun = false;
   let gone = false;
   let font = chosenFont(localStorage);
@@ -93,16 +116,21 @@ export function Terminal(props: TerminalProps): JSX.Element {
   };
 
   const online = createMemo((): boolean => {
-    const box = deck.session(props.session)?.box;
+    const box = deck.session(session)?.box;
     return (
-      deck.relayOf(props.session)?.state() === 'online' &&
+      deck.relayOf(session)?.state() === 'online' &&
       (box === undefined || deck.box(box)?.state !== 'offline')
     );
   });
 
   const became = (next: AttachState): void => {
-    if (next.at === 'left' && props.shell !== undefined) {
+    if (next.at === 'left' && props.shell?.theirs === false) {
       props.shell.left();
+      return;
+    }
+    // Those that nobody looks at make room.
+    if (next.at === 'ended' && next.why?.code === TOO_MANY && pool.clear() > 0) {
+      live?.attached.again();
       return;
     }
     setState(next.at === 'left' ? { at: 'ended', why: null, code: null } : next);
@@ -114,7 +142,7 @@ export function Terminal(props: TerminalProps): JSX.Element {
 
   const give = (text: string): void => {
     if (/[\r\n]/.test(text)) props.shell?.told();
-    attached?.type(text);
+    live?.attached.type(text);
   };
   const typed = (text: string): void => {
     const { at } = state();
@@ -127,51 +155,52 @@ export function Terminal(props: TerminalProps): JSX.Element {
     if (held !== 'off' && text.length === 1) setSticky(spent(held));
   };
 
-  const begin = async (place: HTMLElement, frame: HTMLElement): Promise<void> => {
-    const xterm = await load();
-    if (gone) return;
-    const host = browserHost(place, copy);
-    const terminal = attach({
-      open: (size, sink) => deck.terminal(props.session, size, sink),
-      paper: { write: (bytes, drawn) => paper.write(bytes, drawn), wipe: () => paper.wipe() },
-      onState: became,
-      later,
-    });
-    const paper = openScreen({
-      el: place,
-      xterm,
-      host,
-      onInput: typed,
-      onSize: (size) => terminal.size(size),
-      onFont: (size) => {
-        font = size;
-        keepFont(localStorage, size);
-        paper.fit(font);
-      },
-    });
-    attached = terminal;
+  const owner: Owner = {
+    became,
+    typed,
+    font: (size) => {
+      font = size;
+      keepFont(localStorage, size);
+      screen()?.fit(font);
+    },
+    copy,
+    visit: (link) => void askLink(nav, link),
+  };
+  // From here on it is ours, also what happens before it is seen.
+  live?.give(owner);
+
+  const begin = async (frame: HTMLElement): Promise<void> => {
+    if (live === null) {
+      const xterm = await load();
+      if (gone) return;
+      live = openLive({
+        el,
+        xterm,
+        open: (size, sink) => deck.terminal(session, size, sink),
+        owner,
+      });
+    }
+    const { attached, paper } = live;
     let unfit = (): void => {};
     const sizes = new ResizeObserver(() => {
       unfit();
       unfit = later(() => paper.fit(font), SIZE_MS);
     });
-    sizes.observe(place);
+    sizes.observe(el);
     undo.push(
       () => unfit(),
       () => sizes.disconnect(),
       onTheme(() => paper.restyle()),
       onReturn(() => {
-        if (props.shown) terminal.claim();
+        if (props.shown) attached.claim();
       }),
-      onHand(frame, () => terminal.here()),
+      onHand(frame, () => attached.here()),
       onCovered(frame, visualViewport, (pixels) => {
         frame.style.setProperty('--term-covered', `${pixels}px`);
       }),
-      () => terminal.dispose(),
-      () => paper.dispose(),
     );
-    terminal.way(online());
-    give(props.early.take(props.session));
+    attached.way(online());
+    give(props.early.take(session));
     setScreen(paper);
     props.onKeys(() => paper.focus());
   };
@@ -184,9 +213,11 @@ export function Terminal(props: TerminalProps): JSX.Element {
 
   // xterm comes when a terminal is looked at for the first time, not before.
   createEffect(shown, (shown) => {
-    if (!shown || begun || el === undefined || root === undefined) return;
+    if (!shown || begun || root === undefined) return;
     begun = true;
-    begin(el, root).catch(failed);
+    // It may have become light or dark meanwhile.
+    live?.paper.restyle();
+    begin(root).catch(failed);
   });
   createEffect(
     () => ({ paper: screen(), on: lives() }),
@@ -198,18 +229,27 @@ export function Terminal(props: TerminalProps): JSX.Element {
       // What is over is not drawn anew: its last picture stays without the graphics card.
       if (!on) return;
       paper.fit(font);
-      attached?.claim();
+      live?.attached.claim();
     },
   );
   // On a phone the keyboard would come up over what one wants to read.
   createEffect(taking, (paper) => {
     if (!hand) paper?.focus();
   });
-  createEffect(online, (way) => attached?.way(way));
+  const isAway = createMemo(() => state().at === 'lost' || state().at === 'ended');
+  createEffect(isAway, (away) => {
+    el.className = [styles.screen, away && styles.away].filter(Boolean).join(' ');
+  });
+  createEffect(online, (way) => live?.attached.way(way));
   onCleanup(() => {
     gone = true;
     unsay();
     for (const each of undo) each();
+    if (live === null) return;
+    // A relay takes an open terminal for somebody who looks, and sends no message then that lol has
+    // a question: lol's own goes with its page.
+    if (isShell) pool.put(session, live);
+    else live.dispose();
   });
 
   const why = (): string => {
@@ -233,8 +273,8 @@ export function Terminal(props: TerminalProps): JSX.Element {
   };
   /** What lies between here and the server is tried now, not at the end of its pause. */
   const wake = (): void => {
-    const relay = deck.relayOf(props.session);
-    const box = deck.session(props.session)?.box;
+    const relay = deck.relayOf(session);
+    const box = deck.session(session)?.box;
     if (relay?.state() === 'lost') relay.retry();
     else if (box !== undefined && deck.box(box)?.state === 'offline') {
       void deck.call(box, 'box.reconnect', { box }).catch(quiet);
@@ -247,10 +287,10 @@ export function Terminal(props: TerminalProps): JSX.Element {
     }
     if (state().at === 'lost') wake();
     // xterm itself did not come: everything from the start.
-    if (attached === null && el !== undefined && root !== undefined) {
+    if (live === null && root !== undefined) {
       setState({ at: 'opening' });
-      begin(el, root).catch(failed);
-    } else attached?.again();
+      begin(root).catch(failed);
+    } else live?.attached.again();
     if (!hand) screen()?.focus();
   };
 
@@ -262,19 +302,9 @@ export function Terminal(props: TerminalProps): JSX.Element {
       }}
       data-state={state().at}
     >
-      <div
-        class={
-          [
-            styles.screen,
-            { [styles.away ?? '']: state().at === 'lost' || state().at === 'ended' },
-          ] as string[]
-        }
-        ref={(node) => {
-          el = node;
-        }}
-      />
+      {el}
       <Show when={props.shown && props.focused && screen() === null && state().at === 'opening'}>
-        <EarlyKeys early={props.early} place={props.session} />
+        <EarlyKeys early={props.early} place={session} />
       </Show>
       <div role="status">
         <Switch>
@@ -283,7 +313,7 @@ export function Terminal(props: TerminalProps): JSX.Element {
               <Show when={note() === 'copied'}>
                 <Icon glyph={iconCheck} />
               </Show>
-              {note() === 'copied' ? t('term.copied') : t('term.clipboardRefused')}
+              {note() === 'copied' ? t('deck.copied') : t('term.clipboardRefused')}
             </span>
           </Match>
           <Match when={state().at === 'lost'}>
@@ -321,7 +351,7 @@ export function Terminal(props: TerminalProps): JSX.Element {
             </Button>
           </Show>
           <Button onClick={again}>
-            {isGone() ? t('term.anew') : t('term.again')} <Keys combo="enter" />
+            {isGone() ? t('deck.newTerminal') : t('term.again')} <Keys combo="enter" />
           </Button>
         </div>
       </Show>

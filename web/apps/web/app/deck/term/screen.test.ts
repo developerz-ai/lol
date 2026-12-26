@@ -155,16 +155,9 @@ test('only a terminal that is seen has a graphics card, and one that loses it go
   expect(fake.cards).toBe(0);
 });
 
-test('a link that is no web page is not opened', () => {
+test('a link is handed on, one in the text and one that a program made', () => {
   const { terminal, fake, did } = setup();
-  const activate = terminal.options.linkHandler?.activate as unknown as (
-    event: null,
-    link: string,
-  ) => void;
-  activate(null, 'javascript:alert(1)');
-  activate(null, 'file:///etc/passwd');
-  expect(did.visits).toEqual([]);
-  activate(null, 'https://example.com/1');
+  terminal.activate('https://example.com/1');
   fake.follow('https://example.com/2');
   expect(did.visits).toEqual(['https://example.com/1', 'https://example.com/2']);
 });

@@ -37,7 +37,7 @@ const Strip = (props: { readonly onOpen: () => void }): JSX.Element => {
     const { done, total } = now().todo.length > 0 ? countOf(now().todo) : session().todo;
     const prs = now().prs.length > 0 ? now().prs : session().prs;
     return [
-      total === 0 ? undefined : t('session.rail.progress', { done, total }),
+      total === 0 ? undefined : t('deck.ofSteps', { done, total }),
       prs.length === 0 ? undefined : t('deck.prs', { count: prs.length }),
     ]
       .filter((each) => each !== undefined)

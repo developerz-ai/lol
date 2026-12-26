@@ -4,7 +4,7 @@ import type { JSX } from '@solidjs/web';
 import type { Alert, Vitals } from '@web/protocol';
 import { createMemo, createSignal, For, Show } from 'solid-js';
 import { Button } from '../parts/button';
-import { bytes, decimal } from '../parts/format';
+import { bytes, decimal, duration } from '../parts/format';
 import { type DeckTranslator, useT } from '../parts/text';
 import { useToast } from '../parts/toast';
 import { useDeck } from '../store/context';
@@ -16,7 +16,19 @@ const left = (
 ): number | undefined =>
   meter === undefined || meter.total === 0 ? undefined : meter.total - meter.used;
 
-const alertWords = (t: DeckTranslator, alert: Alert, vitals: Vitals | undefined): string => {
+/** Without a name nobody knows why either. */
+const OOM = {
+  bad: 'deck.alert.oom',
+  warn: 'deck.alert.oomOwn',
+  plain: 'deck.alert.oomPlain',
+} as const;
+
+const alertWords = (
+  t: DeckTranslator,
+  alert: Alert,
+  vitals: Vitals | undefined,
+  now: number,
+): string => {
   switch (alert.kind) {
     case 'disk': {
       const free = left(vitals?.disk);
@@ -34,7 +46,10 @@ const alertWords = (t: DeckTranslator, alert: Alert, vitals: Vitals | undefined)
     case 'load':
       return t('deck.alert.load', { load: decimal(t.locale, Number(alert.value)) });
     case 'oom':
-      return t('deck.alert.oom', { name: String(alert.value) });
+      return t(OOM[alert.value === '' ? 'plain' : alert.level], {
+        name: String(alert.value),
+        time: duration(t.locale, (now - alert.at) / 1000),
+      });
   }
 };
 
@@ -86,7 +101,7 @@ export function Alerts(props: { readonly id: DeckId }): JSX.Element {
     <For each={alerts()} keyed={(alert) => alert.kind}>
       {(alert) => (
         <div class={[styles.alert, { [styles.bad ?? '']: alert().level === 'bad' }] as string[]}>
-          <span>{alertWords(t, alert(), deck.vitals(props.id))}</span>
+          <span>{alertWords(t, alert(), deck.vitals(props.id), deck.now())}</span>
           <Show when={alert().kind === 'disk'}>
             <FreeSpace id={props.id} />
           </Show>

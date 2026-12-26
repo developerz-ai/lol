@@ -51,15 +51,16 @@ export interface Other {
   readonly name: string;
   readonly path: string;
   readonly cmd: string;
-  /** Unix seconds. */
-  readonly created: number;
+  /** When it began, in ms: tmux tells the second, the rest is its number there. */
+  readonly began: number;
 }
 
 export type Seen =
   | { readonly t: 'home'; readonly home: string }
   | { readonly t: 'ready' }
   | { readonly t: 'vitals'; readonly up: number; readonly vitals: Omit<Vitals, 'at'> }
-  | { readonly t: 'oom'; readonly name: string }
+  /** `capped`: it was at the ceiling of its own cgroup, and the server has memory left. */
+  | { readonly t: 'oom'; readonly name: string; readonly capped: boolean | null }
   | { readonly t: 'others'; readonly list: readonly Other[] }
   | { readonly t: 'gone'; readonly id: string }
   | ({ readonly t: 'front'; readonly id: string } & Front)
@@ -79,6 +80,13 @@ export const TOO_LOUD: Problem = {
   code: 'too_loud',
   message:
     'This server sends far more than its sessions can explain, so the relay hung up. It tries again later.',
+};
+
+/** And one that says nothing any more. */
+export const SILENT: Problem = {
+  code: 'silent',
+  message: 'The server is there, but nothing on it answers any more.',
+  fix: 'It may be out of memory, or one of its disks hangs. The relay tries again by itself.',
 };
 
 const ID = /^[a-z0-9]{1,40}$/;
@@ -139,7 +147,7 @@ const readOther = (value: unknown): readonly Other[] => {
           name,
           path: short(raw.path, MAX_PATH) ?? '',
           cmd: short(raw.cmd, NAME) ?? '',
-          created: number(raw.created),
+          began: number(raw.began),
         },
       ];
 };
@@ -156,7 +164,11 @@ export const readSeen = (line: string): Seen | null => {
     case 'vitals':
       return readVitals(raw);
     case 'oom':
-      return { t: 'oom', name: short(raw.name, NAME) ?? '' };
+      return {
+        t: 'oom',
+        name: short(raw.name, NAME) ?? '',
+        capped: typeof raw.capped === 'boolean' ? raw.capped : null,
+      };
     case 'others':
       return { t: 'others', list: list(raw.list).slice(0, MAX_OTHERS).flatMap(readOther) };
     case 'gone':

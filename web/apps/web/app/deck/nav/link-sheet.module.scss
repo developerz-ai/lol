@@ -1,0 +1,14 @@
+@use '../../../shared/tokens' as t;
+
+// All of it, however long: what is cut off could be what matters.
+.address {
+  @include t.type(body);
+
+  margin: 0;
+  max-block-size: 40dvh;
+  overflow-y: auto;
+  font-family: var(--font-mono);
+  color: t.role('fg');
+  overflow-wrap: anywhere;
+  user-select: all;
+}

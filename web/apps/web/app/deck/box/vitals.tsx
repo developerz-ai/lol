@@ -45,7 +45,7 @@ export function Vitals(props: {
         most={100}
       />
       <Vital
-        label={t('deck.vital.memory')}
+        label={t('deck.step.memory')}
         now={percent(t.locale, share(vitals()?.mem ?? { used: 0, total: 0 }))}
         note={t('deck.vital.of', {
           used: bytes(t.locale, vitals()?.mem.used ?? 0),

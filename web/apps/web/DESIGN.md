@@ -100,14 +100,14 @@ Nothing moves to be seen. 120 ms for colour, 220 ms for something that arrives (
 
 ## Parts
 
-In `app/deck/parts/`; take them before you make one. `Button`, `LinkButton`, `IconButton` · `TextField`, `SelectField`, `Choice`, `Switch` · `Sheet`, `Confirm` · `PageHeader`, `Tabs`, `Menu` · `Meter`, `Bar`, `SessionStateView` · `SessionWords` (a task or terminal on two lines), `PathText` (a folder, cut in its middle) · `Empty`, `Trouble`, `useToast` · `CopyCode`, `Keys` · `format.ts` for every number a user reads.
+In `app/deck/parts/`; take them before you make one. `Button`, `LinkButton`, `IconButton` · `TextField`, `SelectField`, `Choice`, `Switch` · `Sheet`, `Confirm` · `PageHeader`, `Tabs`, `Menu` · `Meter`, `Bar`, `SessionStateView` · `Count` (how many wait), `SessionWords` (a task or terminal on two lines), `PathText` (a folder, cut in its middle) · `Empty`, `Trouble`, `useToast` · `CopyCode`, `Keys` · `format.ts` for every number a user reads.
 
 They stand on the kit, `@ultimat3/ui`, wherever it can carry this look and does at least as much for a keyboard and a screen reader. A class of ours on a part of the kit goes through `t.on-kit`: the kit's sheets come after ours and weigh the same.
 
 | Part | From | Why |
 |---|---|---|
 | `Button`, `LinkButton`, `IconButton`, `Bar`, `Keys` | kit | in our sizes; on the first picture |
-| `Menu`, `Sheet` (`Dialog`, on a phone `Drawer` from the bottom), `Confirm` (a `Sheet` with two buttons), `useToast` (`Toaster`) | kit | one chunk, `parts/over.tsx`, fetched when the page stands idle or at the first press |
+| `Menu`, `Sheet` (`Dialog`, on a phone at the bottom, by its stylesheet alone), `Confirm` (a `Sheet` with two buttons), `useToast` (`Toaster`) | kit | one chunk, `parts/over.tsx`, fetched when the page stands idle or at the first press |
 | `SelectField`, `Choice` (`Radio`, segmented), `Switch` | kit | the chosen part is shaded, not filled: it is not the button |
 | `TextField` | ours | the kit's `Field` makes the input anew when an error appears: focus and typed text are gone |
 | `Tabs` | ours | the kit's makes every panel anew when a tab is added: a second terminal would end the first |

@@ -41,7 +41,7 @@ const Outcome = (props: { readonly call: ToolCall }): JSX.Element => {
     const { exit, lines, seconds, said } = outcomeOf(props.call);
     const bad = wentWrong(props.call);
     return [
-      props.call.state === 'cut' ? t('session.call.cut') : undefined,
+      props.call.state === 'cut' ? t('deck.state.stopped') : undefined,
       props.call.state === 'runs' ? t('session.call.runs') : undefined,
       exit === null ? undefined : t('session.call.exit', { code: exit }),
       bad && exit === null ? said || t('session.call.failed') : undefined,

@@ -97,20 +97,6 @@
   font-size: t.rem(14px);
 }
 
-.count {
-  @include t.type(micro);
-  @include t.marked;
-  @include t.figures;
-
-  flex: none;
-  min-inline-size: t.space(4);
-  margin-inline-start: t.space(1);
-  padding-inline: t.space(1);
-  border-radius: t.radius(sm);
-  font-weight: t.weight(semibold);
-  text-align: center;
-}
-
 .sub {
   @include t.type(small);
   @include t.truncate;
