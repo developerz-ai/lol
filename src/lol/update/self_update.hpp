@@ -87,11 +87,16 @@ public:
     get(std::string_view key) = 0;
     [[nodiscard]] virtual std::expected<void, Error> set(std::string_view key,
                                                          std::string_view value) = 0;
+    // Sets `key` only when it still holds `expected` (nullopt: nothing), as one step no other lol
+    // comes between. Whether it did.
+    [[nodiscard]] virtual std::expected<bool, Error>
+    replace_if(std::string_view key,
+               const std::optional<std::string>& expected,
+               std::string_view value) = 0;
 };
 
 inline constexpr std::string_view kCheckedAtKey = "update.checked_at";
 inline constexpr std::string_view kLatestKey = "update.latest";
-inline constexpr std::string_view kTriedKey = "update.tried"; // `<version> <when>`
 
 struct PassiveOptions {
     std::string_view current_version;
@@ -112,13 +117,26 @@ passive_check(const PassiveOptions& options, Kv& kv, Http& http);
                                    std::string_view newer,
                                    const std::filesystem::path& exe);
 
-// Takes the one try per `interval` at installing `version` unasked: false when it was taken. Noted
-// before the try, so that one a crash or a kill -9 cut short counts too.
-[[nodiscard]] std::expected<bool, Error>
-take_try(const PassiveOptions& options, std::string_view version, Kv& kv);
+// Where lol.db has the last try at an update of the lol at `exe`, as `<version> <when>`: two copies
+// of lol under one HOME are updated each by itself.
+[[nodiscard]] std::string tried_key(const std::filesystem::path& exe);
 
-// The try just taken was none: lol ended it itself, as it closes.
-[[nodiscard]] std::expected<void, Error> give_back_try(Kv& kv);
+// A try that was taken: `claim` stands at `key` for as long as it is this lol's.
+struct Try {
+    std::string key;
+    std::string claim;
+};
+
+// Takes the one try per `interval` at putting `version` in the place of `exe` unasked: nullopt when
+// it was taken, by whichever lol. Noted before the try, so that one a crash or a kill -9 cut short
+// counts too.
+[[nodiscard]] std::expected<std::optional<Try>, Error> take_try(const PassiveOptions& options,
+                                                                std::string_view version,
+                                                                const std::filesystem::path& exe,
+                                                                Kv& kv);
+
+// `mine` was no try: lol ended it itself, as it closes. Another lol's claim stays.
+[[nodiscard]] std::expected<void, Error> give_back_try(const Try& mine, Kv& kv);
 
 inline constexpr std::string_view kNoCheckEnv = "LOL_NO_UPDATE_CHECK";
 
@@ -131,8 +149,9 @@ inline constexpr std::string_view kNoCheckEnv = "LOL_NO_UPDATE_CHECK";
 // The same once it is in place: `lol 0.4.0 installed · the next start has it`.
 [[nodiscard]] std::string installed_line(std::string_view version);
 
-// lol's word to the `lol update` it starts itself that nobody typed it (Options::unasked). No
-// setting: lol sets it for that one process.
+// lol's word to the `lol update` it starts itself that nobody typed it (Options::unasked), and the
+// seconds after which that one ends by itself: by then the lol that watches it may have been
+// killed. No setting: lol sets it for that one process.
 inline constexpr std::string_view kUnaskedEnv = "LOL_UPDATE_UNASKED";
 
 } // namespace lol::update

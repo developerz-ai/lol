@@ -3,7 +3,9 @@
 #include "lol/agent/history.hpp"
 #include "lol/app/command.hpp"
 #include "lol/app/log.hpp"
+#include "lol/app/worktree_git.hpp"
 #include "lol/config/env.hpp"
+#include "lol/tools/process.hpp"
 #include "lol/ui/format.hpp"
 #include "lol/update/replace.hpp"
 #include "lol/update/semver.hpp"
@@ -15,6 +17,7 @@
 #include <expected>
 #include <format>
 #include <string_view>
+#include <system_error>
 #include <utility>
 #include <vector>
 
@@ -22,7 +25,8 @@ namespace lol::app {
 
 namespace {
 
-// For the slowest line that still gets there; a server that says nothing ends it long before.
+// For the slowest line that still gets there; a server that says nothing ends it long before. The
+// update holds itself to it as well: after a kill -9 of lol it goes on alone.
 constexpr std::chrono::minutes kInstallTimeout{30};
 constexpr std::chrono::seconds kVersionTimeout{10};
 // Asked while the user waits for an answer; it takes a few ms.
@@ -31,7 +35,8 @@ constexpr std::chrono::seconds kAskTimeout{2};
 // All that `lol update` needs of lol's environment. No key, and no GITHUB_TOKEN: nobody asked lol
 // to send it.
 std::vector<std::string> update_env() {
-    std::vector<std::string> env{std::format("{}=1", update::kUnaskedEnv)};
+    std::vector<std::string> env{
+        std::format("{}={}", update::kUnaskedEnv, std::chrono::seconds{kInstallTimeout}.count())};
     const auto ours = config::process_env();
     for (const std::string_view name : {"HTTPS_PROXY",
                                         "https_proxy",
@@ -89,23 +94,50 @@ std::expected<std::string, Failure> version_at(const std::filesystem::path& exe,
     return std::string{line.substr(kName.size())};
 }
 
-// Updates the lol at `exe`; the version that is there now, asked of it: the release may be a later
-// one than the check saw.
+bool is_newer(std::string_view version, std::string_view current) {
+    const auto theirs = update::parse_semver(version);
+    const auto ours = update::parse_semver(current);
+    return theirs && ours && std::is_gt(update::compare(*theirs, *ours));
+}
+
+// Updates the lol at `exe`; the version that is there now.
 std::expected<std::string, Failure>
 install(const std::filesystem::path& exe, std::string_view current, const std::stop_token& stop) {
     const auto updated =
         run_lol(exe, "update", kInstallTimeout, {.stop = stop, .env = update_env()});
     if (!updated) {
         update::remove_stale_stages(exe.parent_path()); // killed, it could not do it itself
+    }
+    if (!updated && updated.error().cut_off) {
         return std::unexpected(updated.error());
     }
-    log::info("update: {}", ui::show::one_line(agent::first_line(*updated))); // though lol closes
-    auto version = version_at(exe, kVersionTimeout, stop);
-    if (version && *version == current) {
-        return std::unexpected(
-            Failure{.why = std::format("after lol update, {} is still {}", exe.string(), current)});
+    // Asked of it: the release may be a later one than the check saw, and an update that failed may
+    // have found that somebody else's was quicker.
+    const auto there = version_at(exe, kVersionTimeout, stop);
+    const bool newer = there && is_newer(*there, current);
+    if (updated || newer) { // though lol closes now
+        log::info("update: {}",
+                  ui::show::one_line(updated ? agent::first_line(*updated)
+                                             : std::string_view{updated.error().why}));
     }
-    return version;
+    if (newer) {
+        return *there;
+    }
+    if (!updated || !there) {
+        return std::unexpected(!updated ? updated.error() : there.error());
+    }
+    return std::unexpected(
+        Failure{.why = std::format("after lol update, {} is still {}", exe.string(), *there)});
+}
+
+// What starts the lol at `exe` in the shell this one was started from: `lol`, unless that is
+// another one there, or none.
+std::string command_of(const std::filesystem::path& exe) {
+    const auto on_path = tools::find_program("lol");
+    std::error_code unknown; // then its path is right in any case
+    return !on_path.empty() && std::filesystem::equivalent(on_path, exe, unknown)
+               ? std::string{"lol"}
+               : worktrees::shell_word(exe.string());
 }
 
 } // namespace
@@ -127,16 +159,16 @@ std::optional<std::string> new_release_line(const update::PassiveOptions& check,
     if (!update::installs_itself(check.current_version, version, exe)) {
         return update::banner_line(version);
     }
-    const auto first = update::take_try(check, version, kv);
-    if (!first) {
-        log::warn("update: {}", first.error().message);
+    const auto mine = update::take_try(check, version, exe, kv);
+    if (!mine) {
+        log::warn("update: {}", mine.error().message);
     }
-    if (!first || !*first) {
+    if (!mine || !*mine) {
         return update::banner_line(version);
     }
     const auto installed = install(exe, check.current_version, stop);
     if (!installed && installed.error().cut_off) {
-        if (const auto ok = update::give_back_try(kv); !ok) {
+        if (const auto ok = update::give_back_try(**mine, kv); !ok) {
             log::warn("update: {}", ok.error().message);
         }
         return std::nullopt; // no word over a screen that closes
@@ -148,28 +180,27 @@ std::optional<std::string> new_release_line(const update::PassiveOptions& check,
     return update::installed_line(*installed);
 }
 
-std::optional<std::string> newer_in_place(const std::filesystem::path& exe,
-                                          std::string_view current) {
+std::optional<NewerLol> newer_in_place(const std::filesystem::path& exe, std::string_view current) {
     auto there = version_at(exe, kAskTimeout);
     if (!there) {
         log::warn("update: {}", ui::show::one_line(there.error().why));
         return std::nullopt;
     }
-    const auto theirs = update::parse_semver(*there);
-    const auto ours = update::parse_semver(current);
-    if (!theirs || !ours || std::is_lteq(update::compare(*theirs, *ours))) {
+    if (!is_newer(*there, current)) {
         return std::nullopt;
     }
-    return std::move(*there);
+    return NewerLol{.version = std::move(*there), .command = command_of(exe)};
 }
 
-Error db_error(store::Error error, std::string_view again) {
+Error db_error(store::Error error, const WayOn& way_on) {
     if (error.code == store::Code::newer_schema) {
         const auto exe = update::current_exe();
         if (!exe) {
             log::warn("update: {}", exe.error().message);
-        } else if (const auto version = newer_in_place(*exe, kVersion)) {
-            error.fix = std::format("lol is {} now: {}", *version, again);
+        } else if (const auto newer = newer_in_place(*exe, kVersion)) {
+            error.fix = std::format("lol is {} now: {}",
+                                    newer->version,
+                                    way_on ? way_on(newer->command) : "run it again");
         }
     }
     return setup_error(std::move(error.message), std::move(error.fix));

@@ -23,10 +23,13 @@
 #include <filesystem>
 #include <format>
 #include <fstream>
+#include <functional>
 #include <map>
 #include <memory>
+#include <optional>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace lol::update::test {
@@ -260,6 +263,9 @@ public:
 
     [[nodiscard]] std::expected<void, Error> set(std::string_view key,
                                                  std::string_view value) override {
+        if (const auto now = std::exchange(meanwhile_, {})) {
+            now();
+        }
         if (key == refused_) {
             return std::unexpected(
                 Error{.code = Code::io, .message = "database is locked", .fix = {}});
@@ -268,8 +274,24 @@ public:
         return {};
     }
 
+    [[nodiscard]] std::expected<bool, Error> replace_if(std::string_view key,
+                                                        const std::optional<std::string>& expected,
+                                                        std::string_view value) override {
+        if (const auto now = std::exchange(meanwhile_, {})) {
+            now();
+        }
+        const auto it = values_.find(key);
+        if ((it == values_.end() ? std::nullopt : std::optional{it->second}) != expected) {
+            return false;
+        }
+        return set(key, value).transform([] { return true; });
+    }
+
     // From now on `key` cannot be written.
     void refuse(std::string_view key) { refused_ = key; }
+
+    // What another lol does right before the next write: after whatever was read for it.
+    void meanwhile(std::function<void()> other) { meanwhile_ = std::move(other); }
 
     [[nodiscard]] const std::map<std::string, std::string, std::less<>>& values() const {
         return values_;
@@ -277,6 +299,7 @@ public:
 
 private:
     std::string refused_;
+    std::function<void()> meanwhile_;
     std::map<std::string, std::string, std::less<>> values_;
 };
 

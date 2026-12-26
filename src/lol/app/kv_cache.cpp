@@ -58,4 +58,10 @@ std::expected<void, update::Error> DbUpdateKv::set(std::string_view key, std::st
     return {};
 }
 
+std::expected<bool, update::Error> DbUpdateKv::replace_if(
+    std::string_view key, const std::optional<std::string>& expected, std::string_view value) {
+    const std::scoped_lock lock(mutex_);
+    return store::kv::replace_if(db_, key, expected, value).transform_error(io_error);
+}
+
 } // namespace lol::app

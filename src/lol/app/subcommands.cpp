@@ -48,6 +48,7 @@
 
 #include <atomic>
 #include <cerrno>
+#include <charconv>
 #include <chrono>
 #include <csignal>
 #include <cstdio>
@@ -59,6 +60,7 @@
 #include <print>
 #include <stop_token>
 #include <string>
+#include <string_view>
 #include <system_error>
 #include <thread>
 #include <type_traits>
@@ -555,7 +557,27 @@ std::optional<std::string> github_token() {
     return std::string{token};
 }
 
+// Whether this process now ends after `limit` seconds, whatever holds it: each of its waits has a
+// timeout, but a server that sends a byte now and then keeps them all from passing. The kernel does
+// it, and what is half written goes with the next update.
+bool ends_after(std::string_view limit) {
+    unsigned seconds = 0;
+    const auto [end, ec] = std::from_chars(limit.data(), limit.data() + limit.size(), seconds);
+    if (ec != std::errc{} || end != limit.data() + limit.size() || seconds == 0 ||
+        std::signal(SIGALRM, SIG_DFL) == SIG_ERR) {
+        return false;
+    }
+    (void)::alarm(seconds);
+    return true;
+}
+
 int run_update(const cli::Update& command) {
+    const auto unasked = config::process_env()(update::kUnaskedEnv);
+    if (unasked && !ends_after(*unasked)) {
+        print_error(std::format("{} is for lol itself", update::kUnaskedEnv),
+                    std::format("unset {}", update::kUnaskedEnv));
+        return code(Exit::config);
+    }
     auto exe = update::current_exe();
     if (!exe) {
         print_error(exe.error().message, exe.error().fix);
@@ -566,7 +588,7 @@ int run_update(const cli::Update& command) {
     options.current_version = kVersion;
     options.exe = *exe;
     options.pre = command.pre;
-    options.unasked = config::process_env()(update::kUnaskedEnv).has_value();
+    options.unasked = unasked.has_value();
     options.say = [](std::string_view line) { std::println(stderr, "{}", line); };
     auto outcome = update::self_update(options, http);
     if (!outcome) {

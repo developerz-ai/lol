@@ -75,6 +75,10 @@ bool is_fresh(std::string_view stamp, const PassiveOptions& options) {
 
 } // namespace
 
+std::string tried_key(const std::filesystem::path& exe) {
+    return "update.tried:" + exe.string();
+}
+
 std::expected<Release, Error> latest_release(Http& http, std::string_view api, bool pre) {
     if (pre) {
         auto body = http.get(std::format("{}/releases?per_page=30", api), kApiLimit);
@@ -95,6 +99,7 @@ std::expected<Outcome, Error> self_update(const Options& options, Http& http) {
     if (!current) {
         return std::unexpected(current.error());
     }
+    const auto began_with = file_at(options.exe); // before the first wait
     auto release = latest_release(http, options.api, options.pre);
     if (!release) {
         return std::unexpected(release.error());
@@ -110,6 +115,9 @@ std::expected<Outcome, Error> self_update(const Options& options, Http& http) {
     }
     if (auto ok = check_replaceable(options.exe); !ok) {
         return std::unexpected(ok.error());
+    }
+    if (!began_with) {
+        return std::unexpected(began_with.error());
     }
 
     // Signature first: a checksum from the same release only proves the bytes arrived intact.
@@ -172,7 +180,7 @@ std::expected<Outcome, Error> self_update(const Options& options, Http& http) {
     if (auto ok = smoke_test(staged->path(), to, options.smoke_timeout); !ok) {
         return std::unexpected(ok.error());
     }
-    if (auto ok = staged->commit(options.exe); !ok) {
+    if (auto ok = staged->commit(options.exe, *began_with); !ok) {
         return std::unexpected(ok.error());
     }
     return Updated{.from = current->str(),
@@ -239,25 +247,32 @@ bool installs_itself(std::string_view current_version,
            check_replaceable(exe).has_value();
 }
 
-std::expected<bool, Error>
-take_try(const PassiveOptions& options, std::string_view version, Kv& kv) {
-    const auto tried = kv.get(kTriedKey);
-    if (!tried) {
-        return std::unexpected(tried.error());
+std::expected<std::optional<Try>, Error> take_try(const PassiveOptions& options,
+                                                  std::string_view version,
+                                                  const std::filesystem::path& exe,
+                                                  Kv& kv) {
+    Try mine{.key = tried_key(exe),
+             .claim = std::format("{} {}", version, seconds_of(options.now))};
+    const auto last = kv.get(mine.key);
+    if (!last) {
+        return std::unexpected(last.error());
     }
     const auto prefix = std::format("{} ", version);
-    if (*tried && (*tried)->starts_with(prefix) &&
-        is_fresh(std::string_view{**tried}.substr(prefix.size()), options)) {
-        return false;
+    if (*last && (*last)->starts_with(prefix) &&
+        is_fresh(std::string_view{**last}.substr(prefix.size()), options)) {
+        return std::nullopt;
     }
-    if (auto ok = kv.set(kTriedKey, std::format("{}{}", prefix, seconds_of(options.now))); !ok) {
-        return std::unexpected(ok.error());
+    // Of two lols that both came here, one finds what it has just read.
+    const auto taken = kv.replace_if(mine.key, *last, mine.claim);
+    if (!taken) {
+        return std::unexpected(taken.error());
     }
-    return true;
+    return *taken ? std::optional{std::move(mine)} : std::nullopt;
 }
 
-std::expected<void, Error> give_back_try(Kv& kv) {
-    return kv.set(kTriedKey, "");
+std::expected<void, Error> give_back_try(const Try& mine, Kv& kv) {
+    // Not there any more: another lol has a later version in hand, and that is its try.
+    return kv.replace_if(mine.key, mine.claim, "").transform([](bool /*was_mine*/) {});
 }
 
 bool passive_check_disabled(const char* env_value) {

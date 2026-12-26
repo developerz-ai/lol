@@ -2,19 +2,26 @@
 // 032): it goes on, opens no other session, and says what does.
 #include "lol/store/db.hpp"
 
+#include "../../src/lol/os/fd.hpp"
 #include "support/repl.hpp"
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
 
 #include <SQLiteCpp/Column.h>
 #include <SQLiteCpp/Database.h>
 #include <SQLiteCpp/Statement.h>
+#include <boost/json/parse.hpp>
 #include <catch2/catch_test_macros.hpp>
 
 #include <chrono>
+#include <csignal>
 #include <filesystem>
 #include <format>
 #include <fstream>
 #include <string>
 #include <string_view>
+#include <vector>
 
 using namespace lol::e2e;
 using namespace std::chrono_literals;
@@ -39,9 +46,38 @@ void put_in_place(const std::filesystem::path& exe, std::string_view version) {
     std::filesystem::rename(next, exe);
 }
 
+// Who reads along gets each line whole, however wide the terminal is.
+std::filesystem::path events_of(const LolWorld& world) {
+    return world.home() / "link" / "events.jsonl";
+}
+
+void link(Repl& repl) {
+    repl.world().set("LOL_LINK=" + events_of(repl.world()).parent_path().string());
+}
+
+// What lol says to `command`, a line that no model gets.
+std::string answer(Repl& repl, std::string_view command) {
+    const auto notices = [&] {
+        std::vector<std::string> out;
+        std::ifstream in(events_of(repl.world()));
+        for (std::string line; std::getline(in, line) && !in.eof();) { // its last may be unfinished
+            const auto event = boost::json::parse(line);
+            if (event.at("t").as_string() == "notice") {
+                out.emplace_back(event.at("text").as_string());
+            }
+        }
+        return out;
+    };
+    const auto before = notices().size();
+    repl.type(command);
+    REQUIRE(repl.reads_until(60s, [&] { return notices().size() > before; }));
+    return notices().back();
+}
+
 ScriptedModel answers_three() {
     ScriptedModel model{"claude-e2e-1"};
     model.main({{Say{report("one")}}, {Say{report("two")}}, {Say{report("three")}}});
+    model.judge({ScriptedModel::met()});
     return model;
 }
 
@@ -51,6 +87,7 @@ TEST_CASE("e2e: after an update, /clear and /resume name the way on, and the ses
           "[e2e]") {
     Repl repl{answers_three()};
     const auto exe = repl.world().own_binary();
+    link(repl);
     repl.start();
     repl.type("FIRST-LINE");
     REQUIRE(repl.done());
@@ -62,15 +99,15 @@ TEST_CASE("e2e: after an update, /clear and /resume name the way on, and the ses
     put_in_place(exe, "99.0.0");
     migrate_ahead(repl.world());
 
-    repl.mark();
-    repl.type("/clear");
-    CHECK(repl.shows("lol is 99.0.0 now"));
-    CHECK(repl.shows("--resume=id:2"));
-    repl.mark();
-    repl.type("/resume 1");
-    CHECK(repl.shows("lol is 99.0.0 now"));
-    CHECK(repl.shows("--resume=id:1"));
-    CHECK_FALSE(repl.out().contains("lol update"));
+    // `lol` on this PATH is none, or another one: the one that is newer has a path.
+    CHECK(
+        answer(repl, "/clear")
+            .ends_with(std::format("(fix: lol is 99.0.0 now: /exit, then {0}; this session goes on "
+                                   "with {0} --resume=id:2)",
+                                   exe.string())));
+    CHECK(answer(repl, "/resume 1")
+              .ends_with(std::format("(fix: lol is 99.0.0 now: /exit, then {} --resume=id:1)",
+                                     exe.string())));
 
     repl.mark();
     repl.type("THIRD-LINE");
@@ -84,16 +121,68 @@ TEST_CASE("e2e: after an update, /clear and /resume name the way on, and the ses
     CHECK(kept.getColumn(0).getInt() == 1);
 }
 
-TEST_CASE("e2e: a session with no line yet is not named as one to go back to", "[e2e]") {
+TEST_CASE("e2e: the way on after an update keeps the worktree, and works", "[e2e]") {
     Repl repl{answers_three()};
     const auto exe = repl.world().own_binary();
-    repl.start();
+    repl.world().path_first(exe.parent_path());
+    link(repl);
+    repl.start({"-w", "feat"});
     put_in_place(exe, "99.0.0");
     migrate_ahead(repl.world());
-    repl.type("/clear");
-    CHECK(repl.shows("lol is 99.0.0 now"));
-    CHECK_FALSE(repl.rows().contains("--resume")); // lol deletes it as it leaves
+    // One without a line is no session to go back to: lol deletes it as it leaves.
+    CHECK(answer(repl, "/clear").ends_with("(fix: lol is 99.0.0 now: /exit, then lol -w feat)"));
+    repl.mark();
+    repl.type("FIRST-LINE");
+    REQUIRE(repl.done());
+    CHECK(answer(repl, "/clear")
+              .ends_with("(fix: lol is 99.0.0 now: /exit, then lol -w feat; this session goes on "
+                         "with lol --resume=id:1 -w feat)"));
     CHECK(repl.quit());
+
+    // What was named, by a lol that knows this lol.db; without -w it is another project's session.
+    raw_db(repl.world())
+        .exec(std::format("PRAGMA user_version = {}", lol::store::schema_version()));
+    std::filesystem::remove(exe);
+    std::filesystem::create_hard_link(lol_binary(), exe);
+    const auto lost = repl.world().run(repl.root(), {"--resume=id:1", "-p", "SECOND-LINE"});
+    REQUIRE(lost.has_value());
+    CHECK(lost->exit.code == 2);
+    const auto on =
+        repl.world().run(repl.root(), {"--resume=id:1", "-w", "feat", "-p", "SECOND-LINE"});
+    REQUIRE(on.has_value());
+    INFO(show(*on));
+    CHECK(on->exit.code == 0);
+}
+
+TEST_CASE("e2e: an update that nobody typed ends after its time, though nobody watches it",
+          "[e2e]") {
+    // A proxy that takes the connection and never says a word.
+    const lol::os::Fd listener{::socket(AF_INET, SOCK_STREAM, 0)};
+    sockaddr_in address{};
+    address.sin_family = AF_INET;
+    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    socklen_t size = sizeof address;
+    auto* const any = reinterpret_cast<sockaddr*>(&address); // NOLINT: the sockets API
+    REQUIRE(::bind(listener.get(), any, size) == 0);
+    REQUIRE(::listen(listener.get(), 8) == 0);
+    REQUIRE(::getsockname(listener.get(), any, &size) == 0);
+    LolWorld world{"http://127.0.0.1:9"};
+    world.set(std::format("HTTPS_PROXY=http://127.0.0.1:{}", ntohs(address.sin_port)));
+    const TempDir here{"update"};
+    world.set("LOL_UPDATE_UNASKED=1");
+    const auto ended = world.run(here.path(), {"update"});
+    REQUIRE(ended.has_value());
+    INFO(show(*ended));
+    CHECK(ended->exit.signal == SIGALRM);
+
+    for (const auto* unreadable : {"yes", "0", "-1", "1s"}) {
+        world.set(std::format("LOL_UPDATE_UNASKED={}", unreadable));
+        const auto refused = world.run(here.path(), {"update"});
+        REQUIRE(refused.has_value());
+        INFO(show(*refused));
+        CHECK(refused->exit.code == 2);
+        CHECK(refused->err.contains("LOL_UPDATE_UNASKED is for lol itself"));
+    }
 }
 
 TEST_CASE("e2e: a /clear that a newer lol.db refuses stops no agent", "[e2e]") {

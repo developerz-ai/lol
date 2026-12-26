@@ -156,6 +156,19 @@ std::expected<void, Error> check_writable(const fs::path& exe) {
                                   : std::format("sudo {} update", shell_word(exe.string()))});
 }
 
+std::expected<FileId, Error> file_at(const fs::path& path) {
+    struct stat st{};
+    if (::stat(path.c_str(), &st) != 0) {
+        return std::unexpected(io_error("cannot look at", path, errno));
+    }
+    const auto modified =
+        std::chrono::seconds{st.st_mtim.tv_sec} + std::chrono::nanoseconds{st.st_mtim.tv_nsec};
+    return FileId{.device = st.st_dev,
+                  .inode = st.st_ino,
+                  .size = st.st_size,
+                  .modified_ns = modified.count()};
+}
+
 void remove_stale_stages(const fs::path& dir) {
     std::error_code ec;
     for (const auto& entry : fs::directory_iterator(dir, ec)) {
@@ -217,7 +230,18 @@ StagedBinary::~StagedBinary() {
     }
 }
 
-std::expected<void, Error> StagedBinary::commit(const fs::path& target) {
+std::expected<void, Error> StagedBinary::commit(const fs::path& target, const FileId& replaces) {
+    const auto there = file_at(target);
+    if (!there) {
+        return std::unexpected(there.error());
+    }
+    if (*there != replaces) {
+        return std::unexpected(Error{
+            .code = Code::overtaken,
+            .message = std::format("another update of {} was quicker; this one installed nothing",
+                                   target.string()),
+            .fix = "lol update"});
+    }
     if (::rename(path_.c_str(), target.c_str()) != 0) {
         return std::unexpected(io_error("cannot replace", target, errno));
     }

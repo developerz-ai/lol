@@ -321,6 +321,42 @@ TEST_CASE("update says that it downloads, once it knows what", "[update]") {
     CHECK(said.size() == 1);
 }
 
+TEST_CASE("a slow update never replaces what a quicker one installed", "[update]") {
+    Fixture f;
+    newer().publish(f.http, f.signer);
+    auto options = f.options();
+    const auto later = test::fake_binary("0.3.0");
+    // While it downloads 0.2.0: somebody types `lol update`, and 0.3.0 is out by then.
+    SECTION("by a rename, as lol and install.sh do it") {
+        options.say = [&](std::string_view) {
+            test::write_file(f.dir / "other", later, 0755);
+            std::filesystem::rename(f.dir / "other", f.exe);
+        };
+    }
+    SECTION("into the same file") {
+        options.say = [&](std::string_view) { test::write_file(f.exe, later, 0755); };
+    }
+    const auto r = self_update(options, f.http);
+    REQUIRE_FALSE(r.has_value());
+    CHECK(r.error().code == Code::overtaken);
+    CHECK(r.error().message == std::format("another update of {} was quicker; this one installed "
+                                           "nothing",
+                                           f.exe.string()));
+    CHECK(test::read_file(f.exe) == later);
+    CHECK(test::listing(f.dir) == std::vector<std::string>{"lol"});
+}
+
+TEST_CASE("an update does not bring back a lol that was removed meanwhile", "[update]") {
+    Fixture f;
+    newer().publish(f.http, f.signer);
+    auto options = f.options();
+    options.say = [&](std::string_view) { std::filesystem::remove(f.exe); };
+    const auto r = self_update(options, f.http);
+    REQUIRE_FALSE(r.has_value());
+    CHECK(r.error().code == Code::io);
+    CHECK(test::listing(f.dir).empty());
+}
+
 TEST_CASE("update leaves another update's file alone", "[update]") {
     Fixture f;
     newer().publish(f.http, f.signer);

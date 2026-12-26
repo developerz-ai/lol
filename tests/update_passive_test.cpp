@@ -9,6 +9,8 @@ using namespace std::chrono_literals;
 
 namespace {
 
+constexpr const char* kExe = "/opt/lol/lol";
+
 struct Fixture {
     test::TestSigner signer;
     test::FakeHttp http;
@@ -32,6 +34,13 @@ public:
 
     [[nodiscard]] std::expected<void, Error> set(std::string_view /*key*/,
                                                  std::string_view /*value*/) override {
+        return std::unexpected(Error{.code = Code::io, .message = "database is locked", .fix = {}});
+    }
+
+    [[nodiscard]] std::expected<bool, Error>
+    replace_if(std::string_view /*key*/,
+               const std::optional<std::string>& /*expected*/,
+               std::string_view /*value*/) override {
         return std::unexpected(Error{.code = Code::io, .message = "database is locked", .fix = {}});
     }
 };
@@ -96,30 +105,63 @@ TEST_CASE("what lol installs by itself: a release's own binary, within its major
 TEST_CASE("one try a day at installing a version, whatever came of it", "[update]") {
     Fixture f;
     BrokenKv broken;
+    const auto tries = [&f](std::string_view version) {
+        return take_try(f.options(), version, kExe, f.kv).value().has_value();
+    };
     // A try that cannot be noted would be made again at every start.
-    CHECK(take_try(f.options(), "0.4.0", broken).error().code == Code::io);
+    CHECK(take_try(f.options(), "0.4.0", kExe, broken).error().code == Code::io);
 
-    CHECK(take_try(f.options(), "0.4.0", f.kv).value());
-    CHECK_FALSE(take_try(f.options(), "0.4.0", f.kv).value());
+    CHECK(tries("0.4.0"));
+    CHECK_FALSE(tries("0.4.0"));
     f.now += 23h;
-    CHECK_FALSE(take_try(f.options(), "0.4.0", f.kv).value());
-    CHECK(take_try(f.options(), "0.4.10", f.kv).value()); // another one
-    CHECK_FALSE(take_try(f.options(), "0.4.10", f.kv).value());
+    CHECK_FALSE(tries("0.4.0"));
+    CHECK(tries("0.4.10")); // another one
+    CHECK_FALSE(tries("0.4.10"));
     f.now += 25h;
-    CHECK(take_try(f.options(), "0.4.10", f.kv).value());
-
-    REQUIRE(give_back_try(f.kv));
-    CHECK(take_try(f.options(), "0.4.10", f.kv).value());
-    CHECK_FALSE(take_try(f.options(), "0.4.10", f.kv).value());
-    CHECK(give_back_try(broken).error().code == Code::io);
+    CHECK(tries("0.4.10"));
 
     f.now -= 48h; // the clock went back: the stamp is in the future
-    CHECK(take_try(f.options(), "0.4.10", f.kv).value());
+    CHECK(tries("0.4.10"));
     for (const auto* unreadable : {"garbage", "0.4.10", "0.4.10 ", "0.4.10 soon", ""}) {
         INFO(unreadable);
-        REQUIRE(f.kv.set(kTriedKey, unreadable));
-        CHECK(take_try(f.options(), "0.4.10", f.kv).value());
+        REQUIRE(f.kv.set(tried_key(kExe), unreadable));
+        CHECK(tries("0.4.10"));
     }
+}
+
+TEST_CASE("two copies of lol under one HOME have a try each", "[update]") {
+    Fixture f;
+    CHECK(take_try(f.options(), "0.4.0", kExe, f.kv).value());
+    CHECK(take_try(f.options(), "0.4.0", "/opt/other/lol", f.kv).value());
+    CHECK_FALSE(take_try(f.options(), "0.4.0", kExe, f.kv).value());
+    CHECK_FALSE(take_try(f.options(), "0.4.0", "/opt/other/lol", f.kv).value());
+}
+
+TEST_CASE("two lols that start together take one try", "[update]") {
+    Fixture f;
+    Try theirs;
+    // Between this one's look at the last try and its claim.
+    f.kv.meanwhile([&] { theirs = take_try(f.options(), "0.4.0", kExe, f.kv).value().value(); });
+    CHECK_FALSE(take_try(f.options(), "0.4.0", kExe, f.kv).value());
+    CHECK(theirs.key == tried_key(kExe));
+    CHECK(f.kv.values().at(tried_key(kExe)) == theirs.claim);
+}
+
+TEST_CASE("a try is given back by the lol that took it, and only its own", "[update]") {
+    Fixture f;
+    const auto taken = [&f](std::string_view version) {
+        return take_try(f.options(), version, kExe, f.kv).value().value();
+    };
+    REQUIRE(give_back_try(taken("0.4.0"), f.kv));
+    const auto mine = taken("0.4.0"); // so there is one again
+
+    // Another lol found a later release meanwhile, and is at it.
+    const auto theirs = taken("0.4.1");
+    REQUIRE(give_back_try(mine, f.kv));
+    CHECK_FALSE(take_try(f.options(), "0.4.1", kExe, f.kv).value());
+
+    BrokenKv broken;
+    CHECK(give_back_try(theirs, broken).error().code == Code::io);
 }
 
 TEST_CASE("banner line and env opt-out", "[update]") {

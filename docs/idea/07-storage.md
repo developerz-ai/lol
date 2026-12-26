@@ -34,7 +34,7 @@ typed      (id, session_id, repo, line_json)   -- what a person entered at the p
 usage      (id, session_id, profile, provider, model, tokens_in, tokens_out, tokens_cached, cost_usd, at)
 usage_daily(day, profile, provider, model, tokens_in, tokens_out, tokens_cached, cost_usd)  -- rollups of pruned sessions
 catalog    (profile, provider, model_id, context, price_in, price_out, fetched_at)
-kv         (key, value)                 -- default_model, last_model:<profile>, update.checked_at, update.latest, update.tried, maintenance_at,
+kv         (key, value)                 -- default_model, last_model:<profile>, update.checked_at, update.latest, update.tried:<path of the lol>, maintenance_at,
                                         -- forge:<repo root> (did gh work here at the last start),
                                         -- repo:<main checkout> (what was measured there, below), …
 heavy_slots(id, pid, pid_start, host, repo, cmd, started_at)
@@ -78,7 +78,7 @@ Runs once a day: on the first lol start after the `kv.maintenance_at` stamp is >
 | worktrees | prune with a quarantine: a worktree under `.claude/worktrees/` whose branch is merged (squashed and rebased PRs too), with no live session lock, no process inside and every ignored file proven regenerable ([06](06-worktrees-and-queues.md) § What can be made again: one rule per tool) moves to `.claude/worktrees/.trash/`, whole. A day later it is emptied there, file by file, of what is no only copy (its bytes are in its branch's commit, or that same evidence); it goes when nothing else was in it, and else the log names what is left ([06](06-worktrees-and-queues.md) § Removal). No branch is deleted, nothing is copied. A dirty, unmerged or unpushed one, or one holding any ignored file without that evidence (the report names it), is reported and left |
 | heavy | delete `heavy_slots` rows whose pid is dead (and this process's own whose release failed on a full disk; its next heavy command does the same) |
 | catalog | no job: a model list older than 6 h is refreshed in the background when lol uses it ([02](02-providers-and-profiles.md) § Fresh without waiting) |
-| update | no job: the REPL checks for a new version on a thread of its own, at most daily, and installs it in a process of its own, one try per version and day, not counting one that lol cut off as it closed (`kv` `update.checked_at`, `update.latest`, `update.tried`; [11](11-release-and-site.md)) |
+| update | no job: the REPL checks for a new version on a thread of its own, at most daily, and installs it in a process of its own, one try per copy of lol, version and day, not counting one that lol cut off as it closed (`kv` `update.checked_at`, `update.latest`, `update.tried:<its path>`; [11](11-release-and-site.md)) |
 A job's failure is logged and shown once as a dim banner line; it never blocks a session.
 
 ## Limits

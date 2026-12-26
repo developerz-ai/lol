@@ -26,7 +26,8 @@ private:
     store::Db db_;
 };
 
-// update::Kv (the passive update check's timestamp and answer) on the same kv table.
+// update::Kv (the passive update check's timestamp and answer, the tries at an update) on the same
+// kv table.
 class DbUpdateKv final : public update::Kv {
 public:
     explicit DbUpdateKv(store::Db db) : db_(std::move(db)) {}
@@ -35,6 +36,10 @@ public:
     get(std::string_view key) override;
     [[nodiscard]] std::expected<void, update::Error> set(std::string_view key,
                                                          std::string_view value) override;
+    [[nodiscard]] std::expected<bool, update::Error>
+    replace_if(std::string_view key,
+               const std::optional<std::string>& expected,
+               std::string_view value) override;
 
 private:
     std::mutex mutex_;

@@ -1222,22 +1222,22 @@ void ReplDesk::clear() {
     switch_to(std::nullopt, session_.model());
 }
 
-// What does a /resume (of session `id`) or a /clear once only a lol started anew can.
-std::string ReplDesk::way_on(std::optional<std::int64_t> id) {
-    const auto resume = [this](std::int64_t session) {
-        return std::format("lol --resume={}{}{}",
-                           cli::kSessionId,
-                           session,
-                           flags_.worktree.empty() ? "" : " -w " + flags_.worktree);
+// What does a /resume (of session `id`) or a /clear once only a lol started anew can: `lol` starts
+// it, and a session of `lol -w` is found only from its worktree.
+std::string ReplDesk::way_on(std::string_view lol, std::optional<std::int64_t> id) {
+    const auto where = flags_.worktree.empty() ? "" : " -w " + flags_.worktree;
+    const auto resume = [&](std::int64_t session) {
+        return std::format("{} --resume={}{}{}", lol, cli::kSessionId, session, where);
     };
     if (id) {
         return "/exit, then " + resume(*id);
     }
+    const auto anew = std::format("/exit, then {}{}", lol, where);
     // One without a line is deleted as lol leaves.
     const auto kept = session_.recent();
     return kept && std::ranges::contains(*kept, session_.id(), &store::Session::id)
-               ? "/exit, then lol; this session goes on with " + resume(session_.id())
-               : std::string{"/exit, then lol"};
+               ? anew + "; this session goes on with " + resume(session_.id())
+               : anew;
 }
 
 // The next session opens beside this one, so a failure leaves the user where they were. The
@@ -1249,7 +1249,9 @@ void ReplDesk::switch_to(std::optional<std::int64_t> id, std::string model) {
     }
     const std::string_view command = id ? "resume" : "clear";
     if (auto ok = session_.opens_another(); !ok) { // nor is anything stopped for this
-        say(std::format("/{}: {}", command, with_fix(db_error(std::move(ok.error()), way_on(id)))));
+        const auto told =
+            db_error(std::move(ok.error()), [&](std::string_view lol) { return way_on(lol, id); });
+        say(std::format("/{}: {}", command, with_fix(told)));
         return;
     }
     auto run = flags_;

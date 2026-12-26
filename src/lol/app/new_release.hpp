@@ -5,6 +5,7 @@
 #include "lol/update/self_update.hpp"
 
 #include <filesystem>
+#include <functional>
 #include <optional>
 #include <stop_token>
 #include <string>
@@ -24,13 +25,22 @@ namespace lol::app {
                                                           update::Http& http,
                                                           const std::stop_token& stop);
 
-// The version of the lol at `exe` when it is newer than `current`, the running one: it was updated,
-// by itself or by hand, since this one started.
-[[nodiscard]] std::optional<std::string> newer_in_place(const std::filesystem::path& exe,
-                                                        std::string_view current);
+// The lol that stands at the running one's path by now, when it is newer: it was updated since, by
+// itself or by hand.
+struct NewerLol {
+    std::string version;
+    std::string command; // what starts it: `lol`, or its path where `lol` on PATH is not this file
+};
+
+[[nodiscard]] std::optional<NewerLol> newer_in_place(const std::filesystem::path& exe,
+                                                     std::string_view current);
+
+// What to do with a newer lol, given the command that starts it.
+using WayOn = std::function<std::string(std::string_view lol)>;
 
 // Why lol.db did not open, for the user. One that a newer lol has migrated needs no `lol update`
-// where that lol is in this one's place already: the fix is then `again`, for the one there now.
-[[nodiscard]] Error db_error(store::Error error, std::string_view again = "run it again");
+// where that lol is in this one's place already: the fix is then `way_on`, by default to run the
+// same command again.
+[[nodiscard]] Error db_error(store::Error error, const WayOn& way_on = {});
 
 } // namespace lol::app

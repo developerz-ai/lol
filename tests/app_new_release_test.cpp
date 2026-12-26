@@ -1,6 +1,8 @@
+#include "lol/app/kv_cache.hpp"
 #include "lol/app/log.hpp"
 #include "lol/app/new_release.hpp"
 #include "lol/config/scrub.hpp"
+#include "lol/store/db.hpp"
 
 #include "support/process_state.hpp"
 #include "support/tools_fakes.hpp"
@@ -15,10 +17,12 @@
 #include <filesystem>
 #include <format>
 #include <future>
+#include <latch>
 #include <optional>
 #include <stop_token>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 using namespace std::chrono_literals;
@@ -173,7 +177,7 @@ TEST_CASE("new release: what lol leaves to the user has the line and no attempt"
     }
     CHECK(f.line() == want);
     CHECK(f.ran().empty());
-    CHECK_FALSE(f.kv.values().contains(update::kTriedKey));
+    CHECK_FALSE(f.kv.values().contains(update::tried_key(f.exe)));
 }
 
 TEST_CASE("new release: installed by `lol update`, the line names what the next start runs",
@@ -204,7 +208,7 @@ TEST_CASE("new release: its `lol update` gets the way out of this network and no
     INFO(got);
     CHECK(got.contains("HTTPS_PROXY=http://proxy.test:3128\n"));
     CHECK(got.contains("SSL_CERT_FILE=/etc/our-ca.pem\n"));
-    CHECK(got.contains(std::format("{}=1\n", update::kUnaskedEnv)));
+    CHECK(got.contains(std::format("{}=1800\n", update::kUnaskedEnv))); // it ends itself then
     CHECK_FALSE(got.contains("ANTHROPIC"));
     CHECK_FALSE(got.contains("GITHUB_TOKEN"));
     CHECK(std::filesystem::exists(f.tmp.path() / "terminal"));
@@ -238,9 +242,50 @@ TEST_CASE("new release: an update killed by somebody else was the day's try", "[
     CHECK(f.ran() == "update\n");
 }
 
+TEST_CASE("new release: an update that somebody else's overtook is installed all the same",
+          "[app]") {
+    Installed f("cp ../next lol.new && mv lol.new lol\n"
+                "echo 'lol: another update was quicker' >&2; exit 1");
+    f.old = std::format("#!/bin/sh\ncd '{}'\n{}", f.dir.string(), f.old);
+    fake::write_file(f.exe, f.old, 0755);
+    fake::write_file(f.next, fake::fake_binary("1.13.0"), 0755);
+    CHECK(f.line() == "lol 1.13.0 installed · the next start has it");
+    CHECK(f.logged().contains("another update was quicker"));
+}
+
+TEST_CASE("new release: of many lols that start together, one takes the try", "[app]") {
+    const fake::TempDir tmp;
+    const auto path = tmp.path() / "lol.db";
+    REQUIRE(lol::store::Db::open(path)); // made before the others come
+    const update::PassiveOptions options{.current_version = "1.11.0",
+                                         .now = std::chrono::system_clock::now()};
+    constexpr int kLols = 8;
+    std::latch together{kLols};
+    std::vector<std::future<std::optional<update::Try>>> lols;
+    lols.reserve(kLols);
+    for (int i = 0; i < kLols; ++i) {
+        lols.push_back(std::async(std::launch::async, [&] {
+            lol::app::DbUpdateKv kv{lol::store::Db::open(path).value()};
+            together.arrive_and_wait();
+            return update::take_try(options, "1.12.0", "/opt/lol/lol", kv).value();
+        }));
+    }
+    std::vector<update::Try> taken;
+    for (auto& lol : lols) {
+        if (auto mine = lol.get()) {
+            taken.push_back(std::move(*mine));
+        }
+    }
+    REQUIRE(taken.size() == 1);
+    lol::app::DbUpdateKv kv{lol::store::Db::open(path).value()};
+    CHECK(kv.get(taken.front().key).value() == taken.front().claim);
+    REQUIRE(update::give_back_try(taken.front(), kv));
+    CHECK(update::take_try(options, "1.12.0", "/opt/lol/lol", kv).value());
+}
+
 TEST_CASE("new release: a try that cannot be noted first is not made", "[app]") {
     Installed f("exit 1"); // else a lol that is killed meanwhile downloads at every start
-    f.kv.refuse(update::kTriedKey);
+    f.kv.refuse(update::tried_key(f.exe));
     CHECK(f.line() == kAvailable);
     CHECK(f.ran().empty());
     CHECK(f.logged().contains("database is locked"));
@@ -249,18 +294,41 @@ TEST_CASE("new release: a try that cannot be noted first is not made", "[app]") 
 TEST_CASE("newer in place: only a lol that says it is newer, and says it in time", "[app]") {
     const fake::TempDir tmp;
     const auto exe = tmp.path() / "lol";
-    CHECK(lol::app::newer_in_place(exe, "1.11.0") == std::nullopt); // it was removed
+    CHECK_FALSE(lol::app::newer_in_place(exe, "1.11.0")); // it was removed
     const auto says = [&](std::string_view script) {
         fake::write_file(exe, std::format("#!/bin/sh\n{}\n", script), 0755);
-        return lol::app::newer_in_place(exe, "1.11.0");
+        const auto newer = lol::app::newer_in_place(exe, "1.11.0");
+        return newer ? newer->version : "none";
     };
-    CHECK(says("echo 'lol 1.11.0'") == std::nullopt);
-    CHECK(says("echo 'lol 1.10.9'") == std::nullopt);
-    CHECK(says("echo 'lol 1.12.0'; exit 1") == std::nullopt);
-    CHECK(says("echo 'something 2.0.0'") == std::nullopt);
-    CHECK(says("echo 'lol soon'") == std::nullopt);
+    CHECK(says("echo 'lol 1.11.0'") == "none");
+    CHECK(says("echo 'lol 1.10.9'") == "none");
+    CHECK(says("echo 'lol 1.12.0'; exit 1") == "none");
+    CHECK(says("echo 'something 2.0.0'") == "none");
+    CHECK(says("echo 'lol soon'") == "none");
     CHECK(says("[ \"$*\" = --version ] && [ ! -t 0 ] && echo 'lol 1.12.0'") == "1.12.0");
     const auto asked = std::chrono::steady_clock::now();
-    CHECK(says("exec sleep 30") == std::nullopt);
+    CHECK(says("exec sleep 30") == "none");
     CHECK(std::chrono::steady_clock::now() - asked < 10s);
+}
+
+TEST_CASE("newer in place: it is `lol` only where PATH says so", "[app]") {
+    const fake::TempDir tmp;
+    const auto exe = tmp.path() / "my own" / "lol";
+    const auto other = tmp.path() / "other";
+    const auto linked = tmp.path() / "linked";
+    for (const auto& dir : {exe.parent_path(), other, linked}) {
+        std::filesystem::create_directory(dir);
+    }
+    fake::write_file(exe, fake::fake_binary("1.12.0"), 0755);
+    fake::write_file(other / "lol", fake::fake_binary("1.12.0"), 0755); // as new, and not this one
+    std::filesystem::create_symlink(exe, linked / "lol");
+    const auto command = [&](const std::filesystem::path& on_path) {
+        const auto path = std::format("{}:/usr/bin:/bin", on_path.string());
+        const ScopedEnv env{{"PATH", path.c_str()}};
+        return lol::app::newer_in_place(exe, "1.11.0").value().command;
+    };
+    CHECK(command(other) == std::format("'{}'", exe.string()));
+    CHECK(command(tmp.path() / "nowhere") == std::format("'{}'", exe.string()));
+    CHECK(command(exe.parent_path()) == "lol");
+    CHECK(command(linked) == "lol");
 }
