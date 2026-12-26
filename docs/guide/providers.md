@@ -38,7 +38,7 @@ key = "$ROUTER_KEY"
  API
    OpenRouter          cooling until 13:13   $3.10 today
 ```
-How much of a plan's window is used, and what your key used today, comes from a multi-ai-router that tells it (2.99 or newer); an older one shows only which accounts are ready. `/model` has the same facts over each source's models. In a big run the status line shows it too. lol reads it in the background, every 5 minutes while it works, so no request waits for it.
+How much of a plan's window is used, and what your key used today, comes from a multi-ai-router that tells it (2.99 or newer); an older one shows only which accounts are ready. `/model` has the same facts over each source's models. In a big run the status line shows it too. lol reads it in the background, every 5 minutes while it works, so no request waits for it. `/usage` gives the router a moment, and says `not known yet` when it has not answered by then.
 
 **When an account can't go on:**
 

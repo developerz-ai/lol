@@ -2,7 +2,7 @@
 // but in a home of its own under a temporary directory, so a test reaches no network and no real
 // home. tmux gets its sockets from there too.
 import { existsSync, readFileSync } from 'node:fs';
-import { mkdir, mkdtemp, rename, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import type { Connection, ServerChannel, Session } from 'ssh2';
@@ -71,6 +71,27 @@ export const closeLeft = async (): Promise<void> => {
 const sameKey = (accept: readonly string[], blob: Buffer): boolean => {
   const wanted = blob.toString('base64');
   return accept.some((line) => line.split(' ')[1] === wanted);
+};
+
+/**
+ * Ends all that runs with this home, tmux servers too: a loop that waits for a file there would go
+ * on for days once the folder is gone, and one that writes would make it again.
+ */
+const endAll = async (home: string): Promise<void> => {
+  for (let found = true; found; ) {
+    found = false;
+    for (const pid of await readdir('/proc').catch(() => [])) {
+      if (!/^\d+$/.test(pid)) continue;
+      const env = await readFile(`/proc/${pid}/environ`, 'utf8').catch(() => ''); // somebody else's
+      if (!env.split('\0').includes(`HOME=${home}`)) continue;
+      found = true;
+      try {
+        process.kill(Number(pid), 'SIGKILL');
+      } catch {
+        // It has ended meanwhile.
+      }
+    }
+  }
 };
 
 /** Done to the input of a program that may have ended: it wants none then, and that is no error. */
@@ -249,7 +270,7 @@ export const startSshd = async (options: SshdOptions = {}): Promise<Sshd> => {
     left.delete(close);
     for (const socket of open) socket.destroy();
     if (inner.listening) await new Promise<void>((resolve) => inner.close(() => resolve()));
-    await shell('tmux -L lol kill-server; tmux kill-server; true');
+    await endAll(home);
     await rm(home, { recursive: true, force: true });
   };
   left.add(close);

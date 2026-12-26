@@ -122,8 +122,12 @@ private:
 // the callback is.
 inline constexpr std::size_t kWalkAhead = std::size_t{1} << 16U;
 
-// Whose ignore files (`.gitignore`, `.ignore`) a walk goes by: the root's and those below it, with
-// those above the root and info/exclude (`all`) or without (`own`), or nobody's.
+// The files a directory hides others with, each over those before it wherever they lie, as rg has
+// it: git's, `.ignore`, which every search tool since ag reads, and rg's own.
+[[nodiscard]] std::span<const char* const> ignore_files() noexcept;
+
+// Whose ignore files a walk goes by: the root's and those below it, with those above the root and
+// info/exclude (`all`) or without (`own`), or nobody's.
 enum class Rules : std::uint8_t { all, own, none };
 
 struct WalkEntry {

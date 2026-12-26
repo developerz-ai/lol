@@ -1,11 +1,11 @@
 // One more terminal in one press: where it opens follows from what is in view.
 import type { Input, Session } from '@web/protocol';
-import { createContext, createSignal, useContext } from 'solid-js';
+import { createContext, createSignal, untrack, useContext } from 'solid-js';
 import type { Toasts } from '../parts/toast';
 import type { Deck, DeckId } from '../store/types';
 import { createEarly, type Early } from '../term/early';
 import type { Nav } from './nav';
-import type { Place } from './place';
+import { linkOf, type Place } from './place';
 
 export type NewShell = Input<'session.start'>;
 
@@ -61,23 +61,40 @@ export interface Opener {
   opening(): DeckId | undefined;
   /** On this server, or on the one in view; where none is it asks which. */
   open(box?: DeckId): void;
+  /**
+   * Whose a letter is that nothing on the page has the focus for: the page with terminals says how
+   * the one in front takes it. Answers how to call that off.
+   */
+  serve(take: () => boolean): () => void;
+  /** `false`: nobody's. */
+  take(): boolean;
 }
 
 export const createOpener = (deck: Deck, nav: Nav, toast: Pick<Toasts, 'fail'>): Opener => {
   const [opening, setOpening] = createSignal<DeckId | undefined>();
   const early = createEarly();
+  let front = (): boolean => false;
   const start = async (input: NewShell): Promise<void> => {
     const before = document.activeElement as HTMLElement | null;
+    // The picker has its answer: from now on the letters are the terminal's.
+    nav.close({ stay: true });
     setOpening(input.box);
+    const from = linkOf(untrack(nav.place));
+    /** Somebody who went on, or opened a sheet to write in, is not called back. */
+    const stays = (): boolean =>
+      linkOf(untrack(nav.place)) === from && untrack(nav.sheet) === undefined;
     try {
       const shell = await deck.call(input.box, 'session.start', input);
-      early.moved(COMING, shell.id);
-      nav.go(placeOfShell(shell));
+      if (stays()) {
+        early.moved(COMING, shell.id);
+        nav.go(placeOfShell(shell));
+      }
     } catch (error) {
-      early.drop(COMING);
       toast.fail(error);
-      before?.focus?.();
+      if (stays()) before?.focus?.();
     } finally {
+      // Not kept for later: it would run when nobody thinks of it any more.
+      early.drop(COMING);
       setOpening(undefined);
     }
   };
@@ -90,6 +107,13 @@ export const createOpener = (deck: Deck, nav: Nav, toast: Pick<Toasts, 'fail'>):
       if (input === undefined) nav.open({ name: 'switch', pick: 'terminal' });
       else void start(input);
     },
+    serve: (take) => {
+      front = take;
+      return () => {
+        if (front === take) front = () => false;
+      };
+    },
+    take: () => front(),
   };
 };
 

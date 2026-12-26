@@ -98,7 +98,18 @@ TEST_CASE("ui links: the terminals that cut their rows when they become narrower
     CHECK_FALSE(wraps({{"TERM", "screen-256color"}, {"STY", "1.a"}}));
     // tmux wraps them itself; and a terminal started from an xterm is none.
     CHECK(wraps({{"TERM", "screen-256color"}, {"TMUX", "/tmp/t"}, {"XTERM_VERSION", "XTerm"}}));
-    CHECK(wraps({{"TERM", "xterm-256color"}, {"XTERM_VERSION", "X"}, {"TERM_PROGRAM", "vscode"}}));
+    for (const Env& other : {Env{{"TERM", "xterm-256color"}, {"TERM_PROGRAM", "vscode"}},
+                             Env{{"TERM", "xterm-kitty"}},
+                             Env{{"TERM", "xterm-ghostty"}},
+                             Env{{"TERM", "foot"}},
+                             Env{{"TERM", "alacritty"}},
+                             Env{{"TERM", "xterm-256color"}, {"VTE_VERSION", "7800"}},
+                             Env{{"TERM", "xterm-256color"}, {"KONSOLE_VERSION", "240202"}}}) {
+        auto env = other;
+        env["XTERM_VERSION"] = "XTerm(390)";
+        INFO(env["TERM"]);
+        CHECK(wraps(env));
+    }
 }
 
 TEST_CASE("ui links: a URL without the sentence around it", "[ui]") {

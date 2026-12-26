@@ -2,7 +2,7 @@
 // made anew.
 
 import type { JSX } from '@solidjs/web';
-import { createMemo, untrack } from 'solid-js';
+import { createEffect, createMemo, createSignal, untrack } from 'solid-js';
 import { useNav } from '../nav/nav';
 import { linkOf, type Place } from '../nav/place';
 import { LinkButton } from '../parts/button';
@@ -31,6 +31,12 @@ export function ShellsPage(props: {
     const session = untrack(() => deck.session(place.session));
     return session === undefined || (session.kind === 'shell' && session.box === box);
   };
+  const [empty, setEmpty] = createSignal(false);
+  // A step back would close a sheet that somebody writes in: the page waits for it.
+  const leaves = createMemo(() => empty() && nav.sheet() === undefined);
+  createEffect(leaves, (now) => {
+    if (now) nav.back(isOver);
+  });
   /** What runs in front, and where. */
   const where = createMemo((before: string | undefined) => {
     const shell = deck.session(props.shell);
@@ -54,7 +60,7 @@ export function ShellsPage(props: {
           panes={shells()}
           asked={props.shell}
           onGo={(session) => nav.go({ at: 'session', session }, { replace: true })}
-          onEmpty={() => nav.back(isOver)}
+          onEmpty={() => setEmpty(true)}
         />
       </div>
     </div>

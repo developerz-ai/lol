@@ -239,19 +239,33 @@ std::filesystem::path git_common_dir(const std::filesystem::path& tree) {
     return common.empty() ? own : (own / common).lexically_normal();
 }
 
+constexpr std::array<const char*, 3> kIgnoreFiles{".gitignore", ".ignore", ".rgignore"};
+
 struct Scope {
     IgnoreRules rules;
     std::string lead;      // prepended to the walk-relative path (scopes above the walk root)
     std::size_t strip = 0; // walk-relative prefix length removed (scopes inside the walk)
+    std::size_t kind = 0;  // of its file, in kIgnoreFiles
 };
 
-// The scopes in force in one directory, innermost first, shared with every directory below it.
+// The scopes in force in one directory, shared with every directory below it: by kind, the last
+// first, and of one kind the innermost first. The first with a verdict decides.
 struct ScopeChain {
     Scope scope;
     std::shared_ptr<const ScopeChain> outer;
 };
 
 using Scopes = std::shared_ptr<const ScopeChain>;
+
+// `scopes` with one more, of a directory further in.
+Scopes with_scope(const Scopes& scopes, Scope scope) {
+    if (!scopes || scopes->scope.kind <= scope.kind) {
+        return std::make_shared<const ScopeChain>(
+            ScopeChain{.scope = std::move(scope), .outer = scopes});
+    }
+    return std::make_shared<const ScopeChain>(
+        ScopeChain{.scope = scopes->scope, .outer = with_scope(scopes->outer, std::move(scope))});
+}
 
 // `buf` is the caller's scratch for scopes above the walk root (their lead is prepended), so a
 // lookup allocates only while the buffer grows.
@@ -329,10 +343,6 @@ unsigned char type_of(int dir, const char* name, unsigned char listed) {
     return S_ISDIR(st.st_mode) ? DT_DIR : (S_ISREG(st.st_mode) ? DT_REG : DT_LNK);
 }
 
-// The files a directory hides others with: git's, and `.ignore`, which every search tool since ag
-// reads and which wins over it.
-constexpr std::array<const char*, 2> kIgnoreFiles{".gitignore", ".ignore"};
-
 // `outer` with the rules of the directory just listed. `strip`: how much of a walk-relative path
 // leads to it.
 Scopes with_own_rules(Scopes outer, int dir, const Listing& listing, std::size_t strip) {
@@ -349,9 +359,8 @@ Scopes with_own_rules(Scopes outer, int dir, const Listing& listing, std::size_t
         }
         auto rules = rules_from(UniqueFd(::openat(dir, kIgnoreFiles.at(i), kIgnoreOpen)));
         if (!rules.empty()) {
-            outer = std::make_shared<const ScopeChain>(
-                ScopeChain{.scope = Scope{.rules = std::move(rules), .lead = {}, .strip = strip},
-                           .outer = std::move(outer)});
+            outer = with_scope(
+                outer, Scope{.rules = std::move(rules), .lead = {}, .strip = strip, .kind = i});
         }
     }
     return outer;
@@ -524,7 +533,7 @@ private:
         return std::string(path.substr(root.size() + 1));
     }
 
-    // The ancestors' scopes, the innermost first.
+    // The ancestors' scopes as a chain.
     [[nodiscard]] Scopes chained() const {
         Scopes scopes;
         for (const auto& s : ancestors_) {
@@ -578,17 +587,19 @@ private:
             }
         }
         for (const auto& dir : std::views::reverse(chain)) {
-            for (const auto name : kIgnoreFiles) {
-                auto rules = load_rules(dir / name);
+            for (std::size_t kind = 0; kind < kIgnoreFiles.size(); ++kind) {
+                auto rules = load_rules(dir / kIgnoreFiles.at(kind));
                 if (!rules.empty()) {
-                    ancestors_.push_back(Scope{.rules = std::move(rules), .lead = lead_of(dir)});
+                    ancestors_.push_back(
+                        Scope{.rules = std::move(rules), .lead = lead_of(dir), .kind = kind});
                 }
             }
         }
+        std::ranges::stable_sort(ancestors_, {}, &Scope::kind); // the last with a verdict decides
     }
 
     // Whether the root or a directory between it and the repo is ignored by the ancestor scopes,
-    // judged as the walk judges a directory it meets (innermost scope with a verdict wins).
+    // judged as the walk judges a directory it meets.
     [[nodiscard]] bool root_ignored() const {
         auto depth_of = [](std::string_view lead) {
             return static_cast<std::size_t>(std::ranges::count(lead, '/'));
@@ -820,8 +831,9 @@ private:
             const auto outer = scopes;
             scopes = with_own_rules(
                 std::move(scopes), dir.get(), listing, at_root ? 0 : task.rel.size() + 1);
-            for (const auto* own = scopes.get(); own != outer.get(); own = own->outer.get()) {
-                if (own->scope.rules.rg_differs()) {
+            for (const auto* in = scopes == outer ? nullptr : scopes.get(); in != nullptr;
+                 in = in->outer.get()) {
+                if (in->scope.rules.rg_differs()) {
                     rg_differs_.store(true);
                 }
             }
@@ -1025,7 +1037,7 @@ private:
     UniqueFd root_fd_;
     std::vector<std::string> skip_;       // below the root, relative to it
     std::vector<std::string> skip_files_; // lol_state_files(): never listed
-    std::vector<Scope> ancestors_;        // the outermost first
+    std::vector<Scope> ancestors_;        // by kind, of one kind the outermost first
     Node root_;
     std::vector<std::unique_ptr<Lane>> lanes_;
     std::atomic<std::size_t> pending_{0}; // tasks queued or being done
@@ -1410,6 +1422,10 @@ std::filesystem::path git_dir(const std::filesystem::path& tree) {
     const auto line = first_line_of(dot_git);
     constexpr std::string_view kMark = "gitdir: ";
     return line.starts_with(kMark) ? tree / line.substr(kMark.size()) : std::filesystem::path();
+}
+
+std::span<const char* const> ignore_files() noexcept {
+    return kIgnoreFiles;
 }
 
 std::filesystem::path enclosing_repo(const std::filesystem::path& dir) {

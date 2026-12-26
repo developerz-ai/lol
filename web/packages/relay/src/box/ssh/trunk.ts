@@ -49,6 +49,7 @@ export class Trunk {
       this.#closed = true;
       clearTimeout(this.#idle);
     });
+    this.#rest(); // whoever it was made for may have found room elsewhere
   }
 
   onClose(act: () => void): void {
@@ -134,6 +135,10 @@ export class Trunk {
   #free(): void {
     this.#used -= 1;
     this.#prepare();
+    this.#rest();
+  }
+
+  #rest(): void {
     if (this.#used > 0 || !this.#spare || this.#closed) return;
     this.#idle = setTimeout(this.hangUp, SPARE_IDLE_MS);
   }

@@ -27,6 +27,8 @@ namespace {
 std::atomic<bool> g_repl_live{false}; // NOLINT(cppcoreguidelines-avoid-non-const-global-variables)
 
 constexpr long kCtrlC = 3;
+constexpr long kCtrlD = 4;
+constexpr long kCtrlG = 7;
 constexpr long kTab = 9;
 constexpr long kEnter = 13;
 constexpr long kCtrlN = 14;
@@ -251,7 +253,9 @@ void cursor_hook(long row, long /*col*/, void* arg) {
 
 ic_key_action_t key_hook(long key, const char* input, void* arg) {
     auto* repl = static_cast<Repl*>(arg);
-    switch (repl->on_key(key, input, std::chrono::steady_clock::now())) {
+    const auto action = repl->on_key(key, input, std::chrono::steady_clock::now());
+    repl->after_key(key, action, input);
+    switch (action) {
     case Repl::KeyAction::pass:
         return IC_KEY_DEFAULT;
     case Repl::KeyAction::handled:
@@ -277,7 +281,11 @@ const char* paste_hook(const char* text, long len, const char* input, void* arg)
 } // namespace
 
 Repl::Repl(Screen& screen, ReplHandler& handler, Pastes& pastes, ReplOptions options)
-    : screen_(screen), handler_(handler), pastes_(pastes), options_(std::move(options)) {
+    : screen_(screen)
+    , handler_(handler)
+    , pastes_(pastes)
+    , options_(std::move(options))
+    , editing_(can_edit(std::getenv("TERM"))) { // NOLINT(concurrency-mt-unsafe)
 }
 
 std::expected<std::unique_ptr<Repl>, Error>
@@ -287,7 +295,9 @@ Repl::create(Screen& screen, ReplHandler& handler, Pastes& pastes, ReplOptions o
             Error{.code = Code::busy, .message = "a prompt is already running", .fix = ""});
     }
     std::unique_ptr<Repl> repl{new Repl{screen, handler, pastes, std::move(options)}};
-    ic_set_prompt_marker("❯ ", "  ");
+    // Without its editor isocline keeps what it writes to itself until lol ends: the screen has the
+    // prompt then.
+    ic_set_prompt_marker(repl->editing_ ? "❯ " : "", "  ");
     ic_enable_color(repl->options_.color);
     ic_enable_hint(false); // hints and inline help draw rows the Screen does not track
     ic_enable_inline_help(false);
@@ -345,6 +355,9 @@ std::size_t Repl::on_draw(std::string_view input, std::size_t rows) {
         handler_.typing(input);
         list_ = typing_ ? fitting(input) : CommandList{};
     }
+    if (ending_ != input) {
+        ending_.reset(); // `\` before Enter: a line break
+    }
     const auto room = screen_.editor_draws(input, rows);
     if (!room) {
         const std::scoped_lock lock{mutex_};
@@ -363,6 +376,9 @@ void Repl::on_drawn(std::size_t rows, Cell cursor) {
     if (r) {
         r = screen_.set_list(list_);
     }
+    if (r && ending_) {
+        r = screen_.lend(); // it ends its row next
+    }
     if (!r) {
         const std::scoped_lock lock{mutex_};
         screen_error_ = std::move(r.error());
@@ -375,7 +391,21 @@ void Repl::on_cursor(std::size_t row) {
 
 bool Repl::on_wake() {
     sent_ = handler_.sent();
+    if (sent_) {
+        ending_ = "";
+    }
     return sent_.has_value();
+}
+
+void Repl::after_key(long key, KeyAction action, std::string_view input) {
+    ending_.reset();
+    if (action == KeyAction::enter || action == KeyAction::quit ||
+        (action == KeyAction::pass && key == kEnter)) {
+        ending_ = input;
+    } else if (action == KeyAction::pass &&
+               (key == kCtrlC || key == kCtrlG || (key == kCtrlD && input.empty()))) {
+        ending_ = "";
+    }
 }
 
 const std::string& Repl::on_paste(std::string_view bytes, std::string_view input) {
@@ -551,7 +581,6 @@ Repl::on_key(long key, std::string_view input, std::chrono::steady_clock::time_p
 
 std::expected<void, Error> Repl::run() {
     const auto style = Style{.color = options_.color};
-    const bool editing = can_edit(std::getenv("TERM")); // NOLINT(concurrency-mt-unsafe)
     while (true) {
         // A new prompt starts empty, and no redraw says so before a key: the last line is gone.
         // Not so after a line that was sent: the draft stands there again.
@@ -562,16 +591,20 @@ std::expected<void, Error> Repl::run() {
         if (auto r = screen_.begin_input(); !r) {
             return r;
         }
+        if (auto r = screen_.lend(); !r) { // it writes its prompt
+            return r;
+        }
         std::optional<EditorMode> mode;
-        if (editing) {
+        if (editing_) {
             mode.emplace();
         }
         char* raw = ic_readline("");
         mode.reset();
+        ending_.reset();
         // Without its editor isocline has no text for an empty line either.
         const bool entered = std::exchange(entered_, false);
         const bool closed = !entered && !sent_ && raw == nullptr &&
-                            (editing || std::feof(stdin) != 0 || std::ferror(stdin) != 0);
+                            (editing_ || std::feof(stdin) != 0 || std::ferror(stdin) != 0);
         const std::string line = entered ? replacement_
                                  : sent_ ? as_pasted(*sent_)
                                          : (raw == nullptr ? "" : raw);

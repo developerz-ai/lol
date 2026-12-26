@@ -2,7 +2,8 @@
 // files, so a relay that starts anew, or a second one, knows as much as the one before.
 import type { Session, SessionState } from '@web/protocol';
 import { problemIn, refuse } from '../problem';
-import { absolute, newId, newMeta } from './new-session';
+import { Tally } from './bounds';
+import { absolute, folderIn, nameLike, newId, newMeta } from './new-session';
 import type { Notes, StartSession } from './port';
 import type { Front, Meta, Other, Seen, SeenSession } from './probe';
 import common from './scripts/common.sh' with { type: 'text' };
@@ -29,6 +30,8 @@ const MAX_TRIES = 3;
 const MAX_SESSIONS = 200;
 /** Two relays can make a few more at the same moment. So many are no sessions of ours any more. */
 const TOO_MANY = 250;
+/** Bytes a start answers with at most: its folder, and why it did not begin. */
+const ANSWER = 8 * 1024;
 const GONE = 'The server was installed anew.';
 
 export interface SessionsEnv {
@@ -52,8 +55,7 @@ export class Sessions {
   readonly #env: SessionsEnv;
   readonly #kept: Waiting;
   #home = '/';
-  /** Bytes the box said about each. */
-  readonly #sizes = new Map<string, number>();
+  readonly #tally: Tally;
   #seen = new Map<string, SeenSession>();
   readonly #fronts = new Map<string, Front>();
   #others: readonly Other[] = [];
@@ -80,6 +82,7 @@ export class Sessions {
   constructor(env: SessionsEnv) {
     this.#env = env;
     this.#kept = new Waiting(env.notes);
+    this.#tally = new Tally((bytes) => env.keep(bytes));
     this.talk = new Talk({
       find: (id) => this.#find(id),
       run: (text, options) => env.run(text, options),
@@ -127,12 +130,13 @@ export class Sessions {
 
   /** `false`: it says more than can be kept of it. */
   hear(what: Seen, size = 0): boolean {
+    const known = 'id' in what && this.#seen.has(what.id);
     if (what.t === 'session') {
-      const more = size - (this.#sizes.get(what.id) ?? 0);
-      if (!this.#sizes.has(what.id) && this.#sizes.size >= TOO_MANY) return false;
-      if (!this.#env.keep(more)) return false;
-      this.#sizes.set(what.id, size);
+      if (!known && this.#seen.size >= TOO_MANY) return false;
+      if (!this.#tally.set(what.id, size)) return false;
     }
+    if (what.t === 'front' && known && !this.#tally.set(`front ${what.id}`, size)) return false;
+    if (what.t === 'others' && !this.#tally.set('others of the user', size)) return false;
     this.#take(what);
     return true;
   }
@@ -258,8 +262,8 @@ export class Sessions {
     const { box, notes } = this.#env;
     this.#seen.delete(id);
     this.#fronts.delete(id);
-    this.#env.keep(-(this.#sizes.get(id) ?? 0));
-    this.#sizes.delete(id);
+    this.#tally.drop(id);
+    this.#tally.drop(`front ${id}`);
     this.talk.forget(id);
     this.#givenUp.delete(id);
     notes.set(`note.${id}`, null);
@@ -388,7 +392,8 @@ export class Sessions {
         model: input.model ?? this.#env.model(),
       },
     );
-    return this.#make(newId(), meta, first, this.#near(input.like));
+    const like = nameLike(input.like, (id) => this.#seen.has(id));
+    return this.#make(newId(), meta, first, like);
   }
 
   /** What a shell opened beside this one stands beside: it goes with a lol, not with a shell. */
@@ -397,19 +402,21 @@ export class Sessions {
     return meta.kind === 'shell' ? meta.beside : local;
   }
 
-  /** A session as session.sh wants it named, to begin where that one is. */
-  #near(like: string | undefined): string {
-    if (like === undefined) return '';
-    const name = otherName(like.slice(like.indexOf('.') + 1));
-    return name === null ? this.#find(like).id : `x-${name}`;
-  }
-
   async #make(id: string, meta: Meta, line: string, like = ''): Promise<Session> {
     const { kind, dir, model, ...rest } = meta;
     const limit = String(this.#env.limit());
     const about = JSON.stringify({ ...rest, kind, model });
-    const ran = await this.#script('new', id, kind, dir, model ?? '', about, line, limit, like);
-    const made = { ...meta, dir: ran.out.slice(ran.out.indexOf('\n') + 1) };
+    if (!this.#tally.set(id, about.length + ANSWER)) {
+      throw refuse('too_many', 'Your servers have too much to say already. Close some sessions.');
+    }
+    let ran: Ran;
+    try {
+      ran = await this.#script('new', id, kind, dir, model ?? '', about, line, limit, like);
+    } catch (error) {
+      if (!this.#seen.has(id)) this.#tally.drop(id);
+      throw error;
+    }
+    const made = { ...meta, dir: folderIn(ran.out) ?? dir };
     const session = this.#after(id, made, ran);
     // Kept here as well while it waits, so it waits on also when the server is installed anew.
     if (session.state === 'queued') {

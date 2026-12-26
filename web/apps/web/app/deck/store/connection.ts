@@ -377,6 +377,11 @@ export class Connection {
 
   #watchdog(ms: number): void {
     this.#cancelProbe?.();
-    this.#cancelProbe = this.#in.host.later(() => this.#lose(), ms);
+    const since = this.#in.host.now();
+    this.#cancelProbe = this.#in.host.later(() => {
+      // Slow and alive: the answer waits behind what a terminal writes.
+      if (this.#heardAt > since) this.#watchdog(ms);
+      else this.#lose();
+    }, ms);
   }
 }

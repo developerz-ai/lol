@@ -1,0 +1,352 @@
+// 09 § The user's uncommitted work: long lines, functions, and commands that a line does not write
+// out. What reading a line takes is bounded by count, never by the clock.
+#include "lol/guards/guards.hpp"
+#include "lol/guards/keeper.hpp"
+#include "lol/guards/shell.hpp"
+
+#include "support/tools_fakes.hpp"
+
+#include <catch2/catch_test_macros.hpp>
+
+#include <algorithm>
+#include <array>
+#include <cstddef>
+#include <filesystem>
+#include <format>
+#include <functional>
+#include <random>
+#include <string>
+#include <string_view>
+#include <variant>
+#include <vector>
+
+using namespace lol::guards;
+using lol::test::put;
+
+namespace {
+
+namespace fs = std::filesystem;
+
+struct Checkout {
+    lol::test::TempDir dir;
+    UserWork work;
+
+    Checkout() {
+        for (const auto* path : {".git/HEAD",
+                                 "calc.py",
+                                 "notes.txt",
+                                 "src/new.ts",
+                                 "data/a.csv",
+                                 "docs/x.md",
+                                 "own.txt",
+                                 "build/x.o"}) {
+            put(dir, path, "x");
+        }
+        work.root = fs::canonical(dir.path());
+        work.files = {{.path = "calc.py", .hash = 1, .untracked = false},
+                      {.path = "data/", .hash = {}, .untracked = true},
+                      {.path = "notes.txt", .hash = 1, .untracked = true},
+                      {.path = "src/new.ts", .hash = 1, .untracked = true}};
+    }
+
+    [[nodiscard]] Where where() const {
+        return {.repo_root = work.root,
+                .cwd = work.root,
+                .scratch = work.root / "tmp" / "lol",
+                .user_work = &work};
+    }
+
+    [[nodiscard]] std::string refusal(std::string_view command) const {
+        const auto v = inspect_command(command, where());
+        const auto* r = std::get_if<Redirect>(&v);
+        return r == nullptr ? std::string{} : r->message;
+    }
+
+    struct Read {
+        std::size_t looks = 0;
+        bool refused = false;
+    };
+
+    [[nodiscard]] Read read(const std::string& line) const {
+        Read out;
+        const auto v = keeps_user_work(line, parse_commands(line), where(), work, &out.looks);
+        out.refused = std::holds_alternative<Redirect>(v);
+        return out;
+    }
+};
+
+std::string repeated(int times, const std::function<std::string(int)>& piece) {
+    std::string out;
+    for (int i = 0; i < times; ++i) {
+        out += piece(i);
+    }
+    return out;
+}
+
+} // namespace
+
+TEST_CASE("guards: each package of a line costs what the first one did", "[guards]") {
+    const Checkout c;
+    const auto packages = [](int n) {
+        return repeated(
+            n, [](int i) { return std::format("mkdir -p p{0} && cd p{0}; touch x; cd ..; ", i); });
+    };
+    const auto ten = c.read(packages(10));
+    const auto forty = c.read(packages(40));
+    CAPTURE(ten.looks, forty.looks);
+    CHECK_FALSE(ten.refused);
+    CHECK_FALSE(forty.refused);
+    // Four commands each, in some places at once: linear, where it doubled with each package.
+    CHECK(forty.looks < 40 * 4 * kMostPlaces);
+    CHECK(forty.looks < 8 * ten.looks);
+    // It still knows where the last command may run.
+    CHECK(c.read(packages(40) + "rm -f calc.py").refused);
+}
+
+TEST_CASE(
+    "guards: no line takes more than a line may take, and one that would is told how to go on",
+    "[guards]") {
+    const Checkout c;
+    const auto deep = [](std::string line) {
+        for (int k = 0; k < 3; ++k) {
+            line = repeated(20, [](int i) { return std::format("test -d s{0} && cd s{0}; ", i); }) +
+                   "echo \"$(" + line + ")\"";
+        }
+        return line;
+    };
+    const auto cds = repeated(3000, [](int i) { return std::format("cd d{}; ", i); });
+    for (const auto& line :
+         {cds + "rm x",
+          repeated(3000, [](int i) { return std::format("test -d d{0} && cd d{0}; ", i); }) +
+              "rm x",
+          deep("rm x"),
+          "while read x; do " +
+              repeated(1500, [](int i) { return std::format("a{}=$a{}; ", i, i + 1); }) +
+              "a1500=z; done; rm $a0",
+          "a0=xxxxxxxxxxxxxxxx; " +
+              repeated(60, [](int i) { return std::format("a{1}=$a{0}$a{0}; ", i, i + 1); }) +
+              "rm $a60",
+          std::string("for a in 1 2 3 4 5 6 7; do for b in 1 2 3 4 5 6 7; do for c in 1 2 3 4 5 6 "
+                      "7; do rm $a$b$c; done; done; done")}) {
+        CAPTURE(line.substr(0, 80));
+        const auto read = c.read(line);
+        CHECK(read.looks <= Looks::kMost);
+        CHECK(read.refused);
+    }
+    CHECK(c.refusal(cds + "rm x").contains("calls of their own"));
+    CHECK(std::get<Redirect>(
+              keeps_user_work(cds + "rm x", parse_commands(cds + "rm x"), c.where(), c.work))
+              .message.contains("in a call of its own"));
+    // Nothing in it deletes: nothing to refuse.
+    CHECK_FALSE(c.read(cds + "ls").refused);
+}
+
+TEST_CASE("guards: long ordinary lines are read to their end", "[guards]") {
+    // Each piece as people and models write it, 40 to 160 of them on one line, by chance.
+    static constexpr std::array<std::string_view, 24> kPieces{
+        "mkdir -p pkg/p@ && cd pkg/p@; npm init -y; cd ../..; ",
+        "cd src && ls && cd ..; ",
+        "(cd build && make -j8 2>&1 | tail -5); ",
+        "S=/tmp/x@; H=$S/home; rm -rf \"$H\"; mkdir -p \"$H\"; ",
+        "if [ -d build ]; then echo yes; else echo no; fi; ",
+        "for f in a@ b@ c@; do echo \"$f\"; rm -f \"/tmp/$f\"; done; ",
+        "out=$(git status --short | wc -l); echo \"$out\"; ",
+        "echo \"now $(git log -1 --format=%h) at $(date +%s)\"; ",
+        "git add -A && git commit -qm 'step @'; ",
+        "cat > /tmp/n@ <<'EOF'\nline @\nEOF\n",
+        "rm -f /tmp/build/x@.o; ",
+        "test -f gone && cd src; ls; cd \"$PWD\"; ",
+        "T@=$(mktemp -d); cp -r docs \"$T@\"/ && rm -rf \"$T@\"; ",
+        "find /tmp/build -name '*.o' -delete; ",
+        "run@() { echo \"+ $*\"; \"$@\"; }; run@ make test; ",
+        "while read -r l; do echo \"$l\"; done < own.txt; ",
+        "bash -c 'cd build && ls'; ",
+        "X@=$PWD/build; [ -d \"$X@\" ] && ls \"$X@\"; ",
+        "pushd src > /dev/null; ls; popd > /dev/null; ",
+        "case $HOME in /x) echo x;; *) echo y;; esac; ",
+        "git -C . log --oneline -3 | head -1; ",
+        "python3 - <<'EOF'\nprint(@)\nEOF\n",
+        "npm test || npm test; ",
+        "{ echo a; echo b; } | sort; "};
+    const Checkout c;
+    std::mt19937 random(20261226); // NOLINT(*-msc51-cpp): the same lines every time
+    std::size_t most = 0;
+    for (int line = 0; line < 150; ++line) {
+        std::string text;
+        const auto pieces = 40 + random() % 120;
+        for (std::size_t k = 0; k < pieces; ++k) {
+            for (const char at : kPieces.at(random() % kPieces.size())) {
+                text += at == '@' ? std::to_string(k) : std::string(1, at);
+            }
+        }
+        CAPTURE(line, text);
+        const auto read = c.read(text);
+        most = std::max(most, read.looks);
+        CHECK(read.looks < Looks::kMost / 2);
+        REQUIRE_FALSE(read.refused);
+        CHECK(c.read(text + "rm -f calc.py").refused);
+    }
+    CAPTURE(most);
+    CHECK(most > 0);
+}
+
+TEST_CASE("guards: what a function is given is not known in it", "[guards]") {
+    const Checkout c;
+    for (const auto* refused : {"clean() { local d=\"$1\"; rm -rf \"$d\"; }; clean data",
+                                "clean() { local d=$1; rm -rf \"$d\"; }; clean data",
+                                "clean() { d=$1; rm -rf \"$d\"/*; }; clean data",
+                                "clean() { for d in \"$@\"; do rm -rf \"$d\"; done; }; clean data",
+                                "clean() { for d in $*; do rm -rf \"$d\"; done; }; clean data",
+                                "f() { local f=$1; git checkout -- \"$f\"; }; f calc.py",
+                                "f() { local d=${1}; git clean -fd \"$d\"; }; f data",
+                                "set -- data; for d in \"$@\"; do rm -rf \"$d\"; done",
+                                "bash -c 'd=$1; rm -rf \"$d\"' _ data",
+                                // The first command of a body.
+                                "function clean { rm -rf data; }; clean",
+                                "function clean { git checkout .; }; clean",
+                                "function clean() { rm notes.txt; }; clean",
+                                "coproc rm notes.txt; wait"}) {
+        CAPTURE(refused);
+        CHECK(c.refusal(refused).starts_with("refused: "));
+    }
+    for (const auto* runs : {"clean() { local d=\"$1\"; rm -rf \"/tmp/x/$d\"; }; clean a",
+                             "greet() { local n=\"$1\"; echo \"$n\"; }; greet a; rm -f own.txt",
+                             "function build { make \"$1\"; }; build all"}) {
+        CAPTURE(runs);
+        CHECK(c.refusal(runs).empty());
+    }
+}
+
+TEST_CASE("guards: a command that a variable or a function's arguments name is read", "[guards]") {
+    const Checkout c;
+    for (const auto* refused :
+         {"RM='rm -rf'; $RM data",
+          "RM=rm; $RM -rf data",
+          "GIT=\"git -C $PWD\"; $GIT checkout -- .",
+          "G=git; $G reset --hard",
+          "\"$(which git)\" checkout .",
+          "for c in status 'checkout .'; do git $c; done",
+          "CMD='git checkout .'; $CMD",
+          "CMD='git checkout .'; eval \"$CMD\"",
+          "CMD='rm notes.txt'; bash -c \"$CMD\"",
+          "run() { echo \"+ $*\"; \"$@\"; }; run git reset --hard",
+          "run() { echo \"+ $*\"; \"$@\"; }\nrun rm -rf data",
+          "run() { local n=$1; shift; \"$@\" || true; }; run clean rm -rf data",
+          "run() { local o; o=$(\"$@\" 2>&1); }; run rm data/a.csv",
+          "run() { local o; o=\"$(\"$@\")\"; }; run rm data/a.csv",
+          "run() { eval \"$*\"; }; run 'rm notes.txt'",
+          "run() { timeout 9 \"$@\"; }; run git clean -fd",
+          "g() { git -C . \"$@\"; }; g checkout .",
+          "g() { git \"$1\" .; }; g checkout",
+          "bash -c '\"$@\"' _ rm notes.txt"}) {
+        CAPTURE(refused);
+        CHECK(c.refusal(refused).starts_with("refused: "));
+    }
+    for (const auto* runs : {"run() { echo \"+ $*\"; \"$@\"; }; run npm test; run rm -rf build",
+                             "run() { \"$@\" || exit 1; }; run git add own.txt; run git status",
+                             "g() { git -C . \"$@\"; }; g status; g log -1",
+                             "BIN=./build/app; $BIN --help && \"$BIN\" run",
+                             "$LOL_NOBODY_SET_THIS --version",
+                             "\"$(pwd)/build/app\" --help",
+                             "for c in status diff; do git $c; done",
+                             "PY=python3; $PY -c 'print(1)'; rm -f own.txt"}) {
+        CAPTURE(runs);
+        CHECK(c.refusal(runs).empty());
+    }
+    // The other rules hold for them, too.
+    CHECK(c.refusal("G=git; $G stash").contains("stash"));
+    CHECK(c.refusal("run() { \"$@\"; }; run git push --force origin main").contains("force-push"));
+}
+
+TEST_CASE("guards: a `cd` to what a glob finds, and one back, lead there", "[guards]") {
+    const Checkout c;
+    CHECK(c.refusal("for d in */; do (cd \"$d\" && rm -f *.csv); done").contains("data/"));
+    CHECK(c.refusal("for d in s*; do cd $d; rm new.ts; cd ..; done").contains("src/new.ts"));
+    CHECK(c.refusal("cd d*a && rm a.csv").contains("data/"));
+    CHECK(c.refusal("cd src && cd - && rm notes.txt").contains("notes.txt"));
+    CHECK(c.refusal("cd src; ls; cd -; cd docs; rm x.md").empty());
+    CHECK(c.refusal("for d in */; do (cd \"$d\" && rm -rf dist); done").empty());
+    CHECK(c.refusal("for d in b*; do (cd \"$d\" && rm -f *.o); done").empty());
+}
+
+TEST_CASE("guards: a checkout that the line makes is nobody's yet", "[guards]") {
+    const Checkout c;
+    const std::string add = "git worktree add -q .claude/worktrees/x -b x";
+    const std::string reset = "cd .claude/worktrees/x && git reset --hard HEAD";
+    const std::string clone = "git clone -q https://example.com/a/lib.git";
+    for (const auto& runs :
+         {add + " && " + reset,
+          add + " && git -C .claude/worktrees/x clean -fdx",
+          std::string("D=$(mktemp -d) && git clone -q . \"$D/r\" && cd \"$D/r\" && git reset "
+                      "--hard HEAD"),
+          std::string("D=/tmp/lol-line-test; git clone -q . $D && git -C $D checkout -f other"),
+          clone + " tmp/lol/lib && cd tmp/lol/lib && git reset --hard",
+          "cd docs && " + clone + " && cd lib && git checkout .",
+          std::string("mkdir -p /tmp/lol-line-test && cd /tmp/lol-line-test && git init -q && git "
+                      "reset --hard")}) {
+        CAPTURE(runs);
+        CHECK(c.refusal(runs).empty());
+    }
+    fs::create_directories(c.work.root / "tmp/lol");
+    fs::create_directories(c.work.root / ".claude/worktrees/taken/sub");
+    for (const std::string refused :
+         {"cd tmp/lol && git reset --hard", // the user's checkout
+                                            // One that git does not make: something is there.
+          "git worktree add .claude/worktrees/taken && cd .claude/worktrees/taken && git reset "
+          "--hard",
+          "cd data && git init && git clean -fd",
+          "git init && git reset --hard"}) {
+        CAPTURE(refused);
+        CHECK(c.refusal(refused).contains("uncommitted work"));
+    }
+    // Where making it may have failed, the line runs on in the user's checkout, and is told so.
+    const auto told = c.refusal(add + "; cd .claude/worktrees/x; git reset --hard");
+    CHECK(told.contains("when the `cd` before it fails"));
+    CHECK(told.contains("Join them with `&&`"));
+}
+
+TEST_CASE("guards: git's plumbing that writes the tree counts as a revert", "[guards]") {
+    const Checkout c;
+    for (const auto* refused : {"git read-tree -u --reset HEAD",
+                                "git checkout-index -f -a",
+                                "git checkout-index -af",
+                                "git checkout-index -f -- calc.py"}) {
+        CAPTURE(refused);
+        CHECK(c.refusal(refused).contains("calc.py"));
+    }
+    CHECK(c.refusal("git read-tree HEAD").empty());
+    CHECK(c.refusal("git checkout-index -f docs/x.md").empty());
+}
+
+TEST_CASE("guards: a pathspec's glob reaches into an untracked directory", "[guards]") {
+    // It is one entry of the record when it holds very many files.
+    const Checkout c;
+    CHECK(c.refusal("git clean -fd -- '*.csv'").contains("data/"));
+    CHECK(c.refusal("git clean -fd '*/a.*'").contains("data/"));
+    CHECK(c.refusal("git clean -fd -- '*.log'").empty());
+}
+
+TEST_CASE("guards: a git that a variable names is stopped before it commits or pushes",
+          "[guards]") {
+    const auto calls = [](std::string_view line, std::string_view program) {
+        const auto stops = git_stops(line);
+        CHECK(stops.refusal.empty());
+        return std::ranges::contains(stops.programs, program);
+    };
+    for (const auto* line : {"G=git; $G push -q origin feat",
+                             "G=git; $G add -A && \"$G\" commit -qm x",
+                             "run() { echo \"+ $*\"; \"$@\"; }; run git push origin feat",
+                             "for c in 'commit -qm x' 'push -q'; do git $c; done",
+                             "g() { git -C . \"$@\"; }; g push",
+                             "CMD='git push'; eval \"$CMD\"",
+                             "CMD='git push'; bash -c \"$CMD\""}) {
+        CAPTURE(line);
+        CHECK(calls(line, "git"));
+    }
+    CHECK(calls("G=/usr/bin/git; $G push", "/usr/bin/git"));
+    CHECK(calls("G=git; timeout 60 $G push", "timeout"));
+    // Nothing on the line can be a commit or a push: no stop to set up.
+    CHECK(git_stops("BIN=./app; $BIN --help").programs.empty());
+    CHECK(git_stops("run() { \"$@\"; }; run npm test").programs.empty());
+    CHECK(git_stops("sh -c '$BIN push'").refusal.empty());
+}

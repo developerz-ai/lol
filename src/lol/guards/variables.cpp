@@ -28,6 +28,9 @@ constexpr std::string_view kNew = "LOL_NEW";         // kNewPlace
 constexpr std::string_view kUnknown = "LOL_UNKNOWN"; // never set
 constexpr std::string_view kNumber = "[0-9]*";
 
+constexpr std::size_t kMostTexts = 256; // that a name is followed through, or a word
+constexpr std::size_t kLongest = 4096;  // of a text: no path is longer
+
 // What stands in a line for `$(asks)`. nullopt: it may be anything, or do something.
 std::optional<std::string> answer(std::string_view asks) {
     using Pair = std::pair<std::string_view, std::string_view>;
@@ -113,15 +116,22 @@ bool named(char c) {
 std::string places_named(std::string_view line, bool all) {
     std::string out;
     bool ticked = false; // between two backticks of another command
+    // So much of the line stands behind the last one that closes: nobody looks for one there.
+    const auto brackets = line.size() - (line.rfind(')') + 1); // npos + 1 is 0
+    const auto ticks = line.size() - (line.rfind('`') + 1);
     while (!line.empty()) {
-        const auto at = std::min({line.find("$("), line.find('`'), line.size()});
+        auto at = line.find_first_of("$`");
+        while (at != line.npos && line[at] == '$' && !line.substr(at).starts_with("$(")) {
+            at = line.find_first_of("$`", at + 1);
+        }
         out += line.substr(0, at);
-        line.remove_prefix(at);
+        line.remove_prefix(std::min(at, line.size()));
         if (line.empty()) {
             break;
         }
         const std::size_t open = line.front() == '$' ? 2 : 1;
-        const auto close = line.find(open == 2 ? ')' : '`', open);
+        const bool closes = line.size() - open > (open == 2 ? brackets : ticks);
+        const auto close = closes ? line.find(open == 2 ? ')' : '`', open) : line.npos;
         if (const auto known = ticked || close == std::string_view::npos
                                    ? std::nullopt
                                    : answer(line.substr(open, close - open))) {
@@ -146,11 +156,18 @@ bool names_place(std::string_view word) {
 void Variables::learn(const Parsed& parsed, const std::filesystem::path& cwd) {
     // In a loop or a function `H=$S/x` may run again, after an `S=/y` behind it.
     static constexpr std::array<std::string_view, 5> kAgain{"for", "while", "until", "select", "{"};
+    constexpr int kRounds = 8; // more than that a name goes through in no line that people write
     const bool again = std::ranges::any_of(parsed.commands, [](const Words& w) {
         return std::ranges::any_of(
             w, [](const auto& word) { return std::ranges::contains(kAgain, word); });
     });
-    while (learn_once(parsed, cwd, again) && again) { // it ends: each holds so many texts at most
+    for (int round = 1; learn_once(parsed, cwd, again) && again; ++round) {
+        if (round == kRounds) {
+            for (auto& [name, held] : known_) {
+                held = {.values = {""}, .cut = true};
+            }
+            return;
+        }
     }
 }
 
@@ -177,7 +194,8 @@ bool Variables::learn_once(const Parsed& parsed, const std::filesystem::path& cw
             if (!sure && names_place(word)) {
                 return unknown;
             }
-            const bool plain = !expands[k] && !word.contains("$$");
+            // `$1` and `$@` as well, which no `expands` tells.
+            const bool plain = !expands[k] && !word.contains('$');
             auto out = plain ? Filled{.values = {std::string(word)}} : filled(word, dir);
             // A `$(…)` without quotes is no part of its word any more.
             out.cut = out.cut || (parsed.cut[at] && k + 1 == w.size());
@@ -240,10 +258,9 @@ bool Variables::learn_once(const Parsed& parsed, const std::filesystem::path& cw
 
 // One more text, or some, that `name` may hold; whether it is news.
 bool Variables::add(const std::string& name, Filled more) {
-    constexpr std::size_t kMost = 64;
     const auto [at, fresh] = known_.try_emplace(name);
     auto& [values, cut] = at->second;
-    if (values.size() > kMost) {
+    if (values.size() > kMostTexts) {
         return false; // too many to follow: only the shell knows
     }
     const auto before = values.size();
@@ -254,8 +271,8 @@ bool Variables::add(const std::string& name, Filled more) {
     }
     const bool news = fresh || values.size() > before || (more.cut && !cut);
     cut = cut || more.cut;
-    if (values.size() > kMost) {
-        values.assign(kMost + 1, "");
+    if (values.size() > kMostTexts) {
+        values.assign(kMostTexts + 1, "");
         cut = true;
     }
     return news;
@@ -285,7 +302,6 @@ Variables::Filled Variables::value_of(std::string_view name,
 }
 
 Variables::Filled Variables::filled(std::string_view word, const std::filesystem::path& dir) const {
-    constexpr std::size_t kMost = 64;
     Filled out{.values = {""}};
     const auto cut = [&out] {
         out.cut = true;
@@ -331,8 +347,14 @@ Variables::Filled Variables::filled(std::string_view word, const std::filesystem
                 return cut(); // `${x%.*}`
             }
         }
-        if (more.values.empty() || more.values.size() * out.values.size() > kMost) {
+        if (more.values.empty() || more.values.size() * out.values.size() > kMostTexts) {
             return cut(); // nobody set it, as far as anybody can see
+        }
+        const auto longest = [](const Words& texts) {
+            return std::ranges::max(texts, {}, &std::string::size).size();
+        };
+        if (longest(out.values) + longest(more.values) > kLongest) {
+            return cut(); // `b=$a$a; c=$b$b; …`
         }
         Words next;
         for (const auto& value : out.values) {

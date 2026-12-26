@@ -8,7 +8,10 @@
 
 #include <algorithm>
 #include <array>
+#include <condition_variable>
 #include <format>
+#include <future>
+#include <mutex>
 #include <random>
 #include <thread>
 
@@ -32,6 +35,56 @@ void edited(Screen& screen, std::string_view input, Cell cursor, std::size_t row
     REQUIRE(screen.editor_draws(input, rows));
     REQUIRE(screen.editor_drew(rows, cursor));
 }
+
+// A terminal that is slow to take what is written: it has it once the screen waited for that, which
+// does not end while the terminal is stalled.
+class SlowSink final : public Sink {
+public:
+    SlowSink(std::size_t rows, std::size_t cols) : to_(rows, cols) {}
+
+    std::expected<void, Error> write(std::string_view bytes) override {
+        const std::scoped_lock lock{mutex_};
+        behind_ += bytes;
+        return {};
+    }
+
+    std::expected<bool, Error> caught_up() override {
+        const std::scoped_lock lock{mutex_};
+        return behind_.empty();
+    }
+
+    std::expected<void, Error> catch_up() override {
+        std::unique_lock lock{mutex_};
+        waited_for_ = true;
+        moved_.notify_all();
+        moved_.wait(lock, [this] { return !stalled_; });
+        return to_.write(std::exchange(behind_, {}));
+    }
+
+    [[nodiscard]] std::optional<Size> size() const override { return to_.size(); }
+
+    void stall(bool stalled) {
+        const std::scoped_lock lock{mutex_};
+        stalled_ = stalled;
+        waited_for_ = false;
+        moved_.notify_all();
+    }
+
+    void until_waited_for() {
+        std::unique_lock lock{mutex_};
+        moved_.wait(lock, [this] { return waited_for_; });
+    }
+
+    [[nodiscard]] const test::Vt& vt() const { return to_.vt(); }
+
+private:
+    test::VtSink to_;
+    std::mutex mutex_;
+    std::condition_variable moved_;
+    std::string behind_;
+    bool stalled_ = false;
+    bool waited_for_ = false;
+};
 
 // The terminal answers what it was asked.
 void answer(Screen& screen, test::Vt& vt) {
@@ -227,6 +280,141 @@ TEST_CASE("ui screen: what comes after a block that needed no byte goes below it
     CHECK(sink.bytes().size() == before); // it stands there as it is
     REQUIRE(screen.print(V{"done"}));
     CHECK(sink.vt().screen() == V{"One.", "Two.", "done", rule(20), "", "", "", ""});
+}
+
+TEST_CASE("ui screen: a row is written again when it is done, unless it is sure to stand right",
+          "[ui]") {
+    // Terminals differ in how wide these are. Counted otherwise, columns of the preview were off.
+    for (const std::string row :
+         {"see \u324f\u324f below", "the \u2630 button", "शब्द और", "• one"}) {
+        INFO(row);
+        test::VtSink sink{8, 30};
+        Screen screen{sink, opts(8, 30)};
+        REQUIRE(screen.open(1));
+        const V block{"plain", row};
+        screen.set_preview(block);
+        REQUIRE(screen.paint_now());
+        const auto before = sink.bytes().size();
+        screen.set_preview({});
+        REQUIRE(screen.print(block));
+        CHECK(sink.bytes().substr(before).contains(row));
+        CHECK_FALSE(sink.bytes().substr(before).contains("plain"));
+        CHECK(sink.vt().screen().at(1) == row);
+    }
+}
+
+TEST_CASE("ui screen: a row with a character of unsure width changes whole", "[ui]") {
+    test::VtSink sink{8, 30};
+    Screen screen{sink, opts(8, 30)};
+    REQUIRE(screen.open(1));
+    for (const std::string sign : {"\u2630", "\u324f", "\u4dc0", "का", "⌚"}) {
+        INFO(sign);
+        screen.set_frame({"press the " + sign + " key"});
+        REQUIRE(screen.paint_now());
+        const auto before = sink.bytes().size();
+        screen.set_frame({"press the " + sign + " button"});
+        REQUIRE(screen.paint_now());
+        CHECK(sink.bytes().substr(before).contains("press the " + sign + " button"));
+    }
+    // Of one that every terminal counts alike only what changed.
+    screen.set_frame({"● 日本語 über 1s"});
+    REQUIRE(screen.paint_now());
+    const auto before = sink.bytes().size();
+    screen.set_frame({"● 日本語 über 2s"});
+    REQUIRE(screen.paint_now());
+    CHECK_FALSE(sink.bytes().substr(before).contains("日"));
+}
+
+TEST_CASE("ui screen: the line editor gets the terminal once it took all of lol's update", "[ui]") {
+    SlowSink sink{24, 40};
+    Screen screen{sink, opts(24, 40)};
+    REQUIRE(screen.open(1));
+    REQUIRE(screen.begin_input());
+    CHECK(sink.caught_up() == true);
+    REQUIRE(screen.print(V{"a line"}));
+    CHECK(sink.caught_up() == false);
+    REQUIRE(screen.editor_draws("one\ntwo", 2)); // makes room for a row more
+    CHECK(sink.caught_up() == true);
+}
+
+TEST_CASE("ui screen: while the line editor writes, what others print waits", "[ui]") {
+    test::VtSink sink{8, 20};
+    Screen screen{sink, opts(8, 20)};
+    REQUIRE(screen.open(1));
+    screen.set_frame({"status"});
+    REQUIRE(screen.begin_input());
+    REQUIRE(screen.editor_draws("x", 1));
+    const auto writes = sink.writes();
+    REQUIRE(screen.print(V{"one"}));
+    screen.set_frame({"status 2"});
+    CHECK(screen.tick(std::chrono::steady_clock::now()) == false);
+    REQUIRE(screen.paint_now());
+    REQUIRE(screen.relayout());
+    REQUIRE(screen.bell());
+    REQUIRE(screen.print(V{"two"}));
+    CHECK(sink.writes() == writes);
+    REQUIRE(screen.editor_drew(1, {.row = 0, .col = 3}));
+    REQUIRE(screen.paint_now());
+    CHECK(sink.vt().screen() == V{"one", "two", rule(20), "", rule(20), "status 2", "", ""});
+    CHECK(sink.bytes().contains('\a'));
+}
+
+TEST_CASE("ui screen: a lent terminal comes back with the end of the input, or after a moment",
+          "[ui]") {
+    test::VtSink sink{8, 20};
+    Screen screen{sink, opts(8, 20)};
+    REQUIRE(screen.open(1));
+    REQUIRE(screen.begin_input());
+    REQUIRE(screen.lend()); // the editor writes its prompt, and says nothing
+    REQUIRE(screen.print(V{"one"}));
+    test::FakeClock clock;
+    CHECK(screen.tick(clock.now) == false);
+    CHECK_FALSE(sink.bytes().contains("one"));
+    clock.advance(100ms);
+    CHECK(screen.tick(clock.now) == true);
+    CHECK(sink.bytes().contains("one"));
+    REQUIRE(screen.lend()); // it ends its row
+    REQUIRE(screen.print(V{"two"}));
+    CHECK_FALSE(sink.bytes().contains("two"));
+    REQUIRE(screen.end_input());
+    CHECK(sink.bytes().contains("two"));
+}
+
+TEST_CASE("ui screen: a key at a terminal that takes nothing holds no run up",
+          "[ui][concurrency]") {
+    for (const bool entered : {false, true}) {
+        INFO("a line was entered: " << entered);
+        SlowSink sink{24, 40};
+        Screen screen{sink, opts(24, 40)};
+        REQUIRE(screen.open(1));
+        REQUIRE(screen.begin_input());
+        if (entered) {
+            REQUIRE(screen.end_input());
+        }
+        REQUIRE(screen.print(V{"one"}));
+        sink.stall(true);
+        auto editor = std::async(std::launch::async, [&] {
+            return entered ? screen.begin_input().has_value()
+                           : screen.editor_draws("x", 1).has_value();
+        });
+        sink.until_waited_for();
+        auto run = std::async(std::launch::async, [&] {
+            return screen.print(V{"two"}).has_value() &&
+                   screen.tick(std::chrono::steady_clock::now()).has_value();
+        });
+        CHECK(run.wait_for(10s) == std::future_status::ready); // it used to wait, too
+        sink.stall(false);
+        CHECK(run.get());
+        CHECK(editor.get());
+        if (!entered) {
+            REQUIRE(screen.editor_drew(1, {.row = 0, .col = 3}));
+        }
+        REQUIRE(sink.catch_up());
+        const auto rows = sink.vt().transcript();
+        CHECK(std::ranges::count(rows, "one") == 1);
+        CHECK(std::ranges::count(rows, "two") == 1);
+        CHECK(std::ranges::find(rows, "one") < std::ranges::find(rows, "two"));
+    }
 }
 
 TEST_CASE("ui screen: a block that is done stands where its preview stood", "[ui]") {

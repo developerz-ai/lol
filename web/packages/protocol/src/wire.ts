@@ -109,7 +109,8 @@ export interface Calls {
       readonly dir: string;
       /**
        * A session on this box: starts in the folder that one is in now, after every `cd`, as a split
-       * does. `dir` counts where nobody can tell, and on a relay that does not know this.
+       * does. `dir` counts where nobody can tell, as when that one is off the list, and on a relay
+       * that does not know this. Where that folder is gone too it starts at home.
        */
       readonly like?: string;
       readonly kind: SessionKind;

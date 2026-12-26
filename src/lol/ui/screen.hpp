@@ -158,6 +158,12 @@ public:
     // the room back once it returned.
     [[nodiscard]] std::expected<void, Error> begin_input();
     [[nodiscard]] std::expected<void, Error> end_input();
+    // Between the two the editor writes to the terminal, and only one may at a time: lines that
+    // others print meanwhile wait, and so do frames. Before it does, the terminal has taken all
+    // that lol wrote; the wait for one that takes nothing holds up nobody but the editor. It is
+    // about to write without saying when it is done: its prompt, the end of its last row. The ticks
+    // take the terminal back.
+    [[nodiscard]] std::expected<void, Error> lend();
     // The editor is about to draw `input`, and to write or clear up to `rows` rows with it and a
     // menu under it: makes room for them, and returns how many it may use.
     [[nodiscard]] std::expected<std::size_t, Error> editor_draws(std::string_view input,
@@ -225,6 +231,9 @@ private:
     bool resized();
     bool taken();
     [[nodiscard]] std::expected<void, Error> give_rows(std::size_t rows);
+    // Nobody but this thread writes until lent_ is false again; waits, with the lock released, for
+    // the terminal to take what is written so far.
+    [[nodiscard]] std::expected<void, Error> hand_over(std::unique_lock<std::mutex>& lock);
     [[nodiscard]] Cell input_cursor() const;
     [[nodiscard]] std::size_t cursor_down() const;
     [[nodiscard]] std::size_t cursor_down_at(std::size_t cols) const;
@@ -253,12 +262,12 @@ private:
     // Another program wrote to the terminal: the next redraw() starts at the cursor, on what may
     // still stand there and below.
     bool over_other_ = false;
-    std::size_t taken_ = 0;          // Sink::taken() at the last look
-    std::vector<std::string> early_; // printed before open()
-    Voice last_ = Voice::plain;      // of the last print
-    bool blank_last_ = true;         // it ended in a blank row, or nothing is printed yet
-    std::string appended_;           // what append_frame() said last
-    bool prompted_ = false;          // the last row is the prompt's (append_prompt)
+    std::size_t taken_ = 0;            // Sink::taken() at the last look
+    std::vector<std::string> waiting_; // printed before open(), or while the terminal is lent_
+    Voice last_ = Voice::plain;        // of the last print
+    bool blank_last_ = true;           // it ended in a blank row, or nothing is printed yet
+    std::string appended_;             // what append_frame() said last
+    bool prompted_ = false;            // the last row is the prompt's (append_prompt)
 
     // Geometry of what is on screen now.
     std::size_t blank_below_ = 0; // when placed: blank rows under the live area
@@ -279,7 +288,10 @@ private:
     std::size_t held_ = 0; // of its rows, those the list leaves
     CommandList list_;
     bool input_active_ = false;
-    bool drawing_ = false; // the editor is about to draw its input and menu
+    bool lent_ = false;   // the editor writes, or is about to
+    bool unsaid_ = false; // it will not say when it is done
+    std::optional<std::chrono::steady_clock::time_point> lent_since_; // of an unsaid_ one
+    bool rings_ = false;                                              // the bell, meanwhile
     std::string input_;
     // The width the editor laid it out at: after a resize the old one, until its next key.
     std::size_t input_cols_ = 0;

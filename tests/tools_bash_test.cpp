@@ -1207,6 +1207,51 @@ TEST_CASE("until sees the ready line of a Python server when it is printed",
     CHECK(r.content.starts_with("matched: Serving on 8000\nstill running as bg_1"));
 }
 
+TEST_CASE("until sees a ready line that nobody ends", "[tools][bash][concurrency]") {
+    // `printf 'Listening on 3000'`, or a last redraw that ends in `\r`: the server was killed as
+    // stuck after its silence, with the ready text in its output. The clock stands still: no
+    // silence ends the call here.
+    const auto* const text = GENERATE("Listening on 3000", "wait\\rListening on 3000\\r");
+    CAPTURE(text);
+    lol::test::FakeSteadyClock clock;
+    lol::test::ToolHarness h;
+    h.services.bash.clock = clock.fn();
+    h.services.bash.default_silence = kQuiet;
+    auto args = cmd(std::format("echo booting; printf '{}'; sleep 30", text));
+    args["until"] = R"(Listening on \d+)";
+    const auto call = h.start(bash_tool(), args);
+    REQUIRE(lol::test::run_until(h.io, [&] { return call->done(); }));
+    const auto r = call->result.get();
+    INFO(r.content);
+    CHECK(r.content.starts_with("matched: Listening on 3000\nstill running as bg_1"));
+    long_silence(h, clock); // as after any match: a ready server may be quiet
+    CHECK(h.tasks.running() == 1);
+}
+
+TEST_CASE("until matches a prompt once, not again when its line ends",
+          "[tools][bash][concurrency]") {
+    lol::test::ToolHarness h;
+    h.services.bash.fast_fail_window = milliseconds(1);
+    lol::test::TalkPipe talk(h.dir);
+    auto args = cmd(std::format("cat '{}'", talk.path()));
+    args["background"] = true;
+    args["until"] = "name: ?$";
+    REQUIRE(h.call(bash_tool(), args).content.starts_with("task bg_1 started"));
+    std::vector<std::string> notes;
+    const auto noted = [&](std::size_t n) {
+        std::ranges::move(h.agent.reminders->drain(), std::back_inserter(notes));
+        return notes.size() >= n;
+    };
+    REQUIRE(talk.say("your name: "));
+    REQUIRE(lol::test::run_until(h.io, [&] { return noted(1); }));
+    CHECK(notes.front() == "task bg_1 matched: your name: ");
+    REQUIRE(talk.say("\nyour name: \n"));
+    talk.close();
+    REQUIRE(lol::test::run_until(h.io, [&] { return noted(2); })); // its end, and nothing between
+    REQUIRE(notes.size() == 2);
+    CHECK(notes.back().contains(" exited=0 ("));
+}
+
 TEST_CASE("until that never matches says so when the command ends", "[tools][bash]") {
     lol::test::ToolHarness h;
     auto args = cmd("echo starting; echo crashed");

@@ -80,6 +80,45 @@ enum class Block : std::uint8_t { none, opens, parts, closes };
 
 [[nodiscard]] Block block_word(std::string_view word);
 
+// Of the places a line may stand in each once, and no more than anyone can follow: the newest.
+// False: there were more. Every `cd` that may not run would double them.
+inline constexpr std::size_t kMostPlaces = 64;
+
+template <class Place>
+[[nodiscard]] bool keep_few(std::vector<Place>& places) {
+    std::vector<Place> few;
+    bool all = true;
+    for (auto at = places.rbegin(); at != places.rend() && all; ++at) {
+        if (!std::ranges::contains(few, *at)) {
+            all = few.size() < kMostPlaces;
+            if (all) {
+                few.push_back(std::move(*at));
+            }
+        }
+    }
+    std::ranges::reverse(few);
+    places = std::move(few);
+    return all;
+}
+
+// What reading one line may cost, each command in each place it may run in, in every shell and
+// substitution. A line that people or models write takes some hundred of 20,000.
+class Looks {
+public:
+    static constexpr std::size_t kMost = 20'000;
+
+    // False from the look on that is one too many.
+    bool take(std::size_t looks) {
+        taken_ = looks < kMost - taken_ ? taken_ + looks : kMost;
+        return taken_ < kMost;
+    }
+
+    [[nodiscard]] std::size_t taken() const { return taken_; }
+
+private:
+    std::size_t taken_ = 0;
+};
+
 // Where the commands of a line may run, as its brackets and blocks say. A subshell's `cd` ends with
 // it. What is in an `if`, a loop, a function or a `{ … } | x` may not run, or not here: behind it
 // the shell stands where one of its `cd`s led, or where it stood before.

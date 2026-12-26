@@ -197,6 +197,12 @@ constexpr auto kRuns = std::to_array<std::string_view>({
     "for i in $(seq 1 3); do rm -f /tmp/lol-everyday-$i.log; done",
     "find . -name '*.pyc' -not -path './node_modules/*' -delete",
     "find $PWD/build -name '*.o' -delete",
+    // helpers, and checkouts of the run's own
+    "run() { echo \"+ $*\"; \"$@\"; }; run npm ci; run npm test; run rm -rf build",
+    "G=\"git -C sub\"; $G status && $G add -A",
+    "git worktree add .claude/worktrees/y -b y && cd .claude/worktrees/y && git reset --hard HEAD",
+    "git clone -q . tmp/lol/c && cd tmp/lol/c && git checkout . && git clean -fdx",
+    "for d in */; do (cd \"$d\" && rm -rf dist); done",
 });
 
 // What the guards are for: refused, the refusal holding `refused`.

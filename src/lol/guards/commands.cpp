@@ -1,6 +1,7 @@
 // bash, before it runs: worktree placement, git stash, pushes to the default branch, poll loops,
 // GitHub text through a shell.
 
+#include "lol/guards/by_name.hpp"
 #include "lol/guards/git.hpp"
 #include "lol/guards/guards.hpp"
 #include "lol/guards/keeper.hpp"
@@ -467,8 +468,18 @@ std::optional<Redirect> check_gh(const Parsed& parsed,
     return std::nullopt;
 }
 
-Verdict inspect_one(const Parsed& parsed, const Where& start, const Variables& known, int depth) {
+// What is known of the line as a whole, and what reading it took so far.
+struct Line {
+    Variables known{};
+    Runners runners{};
+    Looks looks{};
+};
+
+Verdict inspect_one(const Parsed& parsed, const Where& start, Line& whole, int depth) {
+    constexpr int kDeepest = 3;
+    const auto& known = whole.known;
     const auto& commands = parsed.commands;
+    whole.runners.learn(parsed);
     // Where each command may run: `cd <literal dir>` moves there, but one that fails goes nowhere,
     // and one may not run at all: then both places count (as Keeper::change_dir).
     std::vector<Where> wheres{start};
@@ -479,13 +490,19 @@ Verdict inspect_one(const Parsed& parsed, const Where& start, const Variables& k
             wheres.insert(wheres.end(), stayed.begin(), stayed.end());
             stayed.clear();
         }
-        blocks.enter(parsed, at, wheres);
+        blocks.enter(parsed, at, wheres, stayed);
+        (void)keep_few(wheres);
+        if (!whole.looks.take(wheres.size() + parsed.inside[at].size() / 256)) {
+            return Redirect{"not run: this line goes through more directories and shells than lol "
+                            "can follow. Split it into calls of their own."};
+        }
         const auto& w = commands[at];
         const auto i = command_index(w);
-        if (const auto inside = parse_commands(depth < 3 ? parsed.inside[at] : std::string());
+        if (const auto inside =
+                parse_commands(depth < kDeepest ? parsed.inside[at] : std::string());
             !inside.commands.empty()) {
             for (const auto& where : wheres) {
-                if (auto v = inspect_one(inside, where, known, depth + 1); !allowed(v)) {
+                if (auto v = inspect_one(inside, where, whole, depth + 1); !allowed(v)) {
                     return v;
                 }
             }
@@ -493,32 +510,22 @@ Verdict inspect_one(const Parsed& parsed, const Where& start, const Variables& k
         const Words called(w.begin() + static_cast<std::ptrdiff_t>(i), w.end());
         if (cd_target(called)) {
             std::vector<Where> next;
-            const auto add = [&next](Where place) {
-                if (!std::ranges::contains(next, place)) {
-                    next.push_back(std::move(place));
-                }
-            };
             if (cd_may_not_last(parsed, at)) {
                 stayed.insert(stayed.end(), wheres.begin(), wheres.end());
+                (void)keep_few(stayed);
             }
             for (const auto& where : wheres) {
                 const auto to = cd_to(called, where.cwd);
                 std::error_code ec;
                 if (cd_may_be_left_out(parsed, at) || i > 0 || called.front() == "pushd" || !to ||
                     !std::filesystem::is_directory(*to, ec)) {
-                    add(where);
+                    next.push_back(where);
                 }
                 if (to) {
                     auto moved = where;
                     moved.cwd = *to;
-                    add(std::move(moved));
+                    next.push_back(std::move(moved));
                 }
-            }
-            // A line of many relative cds that may not run doubles them each time: the newest
-            // count.
-            constexpr std::size_t kMostPlaces = 32;
-            if (next.size() > kMostPlaces) {
-                next.erase(next.begin(), next.end() - static_cast<std::ptrdiff_t>(kMostPlaces));
             }
             wheres = std::move(next);
             continue;
@@ -526,15 +533,26 @@ Verdict inspect_one(const Parsed& parsed, const Where& start, const Variables& k
         if (auto r = check_gh(parsed, at, wheres, known)) {
             return *r;
         }
-        const auto inner =
-            depth < 3 && i < w.size() ? parse_commands(inner_line(parsed, at, i)) : Parsed{};
+        const auto line = i < w.size() ? inner_line(parsed, at, i) : std::string();
+        const auto inner = parse_commands(depth < kDeepest ? line : std::string());
+        const auto called_by_name = depth < kDeepest ? whole.runners.called(called) : Words{};
         // `timeout 60 bash -c 'until …; do sleep 1; done'` has an end.
         const bool bounded = std::ranges::contains(std::span(w).first(i), "timeout");
         for (const auto& where : wheres) {
             if (!inner.commands.empty()) {
                 auto there = where;
                 there.background = there.background || bounded;
-                if (auto v = inspect_one(inner, there, known, depth + 1); !allowed(v)) {
+                if (auto v = inspect_one(inner, there, whole, depth + 1); !allowed(v)) {
+                    return v;
+                }
+            }
+            const auto held = [&](std::string_view word) { return known.filled(word, where.cwd); };
+            auto anew = depth < kDeepest ? by_name(called, line, blocks.in_function(), held).lines
+                                         : Words{};
+            anew.insert(anew.end(), called_by_name.begin(), called_by_name.end());
+            for (const auto& again : anew) {
+                if (auto v = inspect_one(parse_commands(again), where, whole, depth + 1);
+                    !allowed(v)) {
                     return v;
                 }
             }
@@ -561,11 +579,11 @@ Verdict inspect_one(const Parsed& parsed, const Where& start, const Variables& k
 
 Verdict inspect_command(std::string_view command, const Where& where) {
     const auto parsed = parse_commands(command);
-    Variables known;
+    Line whole;
     if (command.contains('$')) {
-        known.learn(parse_commands(places_named(command, false)), where.cwd);
+        whole.known.learn(parse_commands(places_named(command, false)), where.cwd);
     }
-    if (auto v = inspect_one(parsed, where, known, 0); !allowed(v) || where.user_work == nullptr) {
+    if (auto v = inspect_one(parsed, where, whole, 0); !allowed(v) || where.user_work == nullptr) {
         return v;
     }
     return keeps_user_work(command, parsed, where, *where.user_work);

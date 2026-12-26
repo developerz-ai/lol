@@ -7,6 +7,7 @@
 #include "lol/app/pr_acts.hpp"
 #include "lol/app/toolbox.hpp"
 #include "lol/config/project.hpp"
+#include "lol/config/scratchpad.hpp"
 #include "lol/tools/fs.hpp"
 #include "lol/tools/workers.hpp"
 
@@ -319,17 +320,17 @@ std::vector<std::string> RunFacts::unseen_pages() const {
 
 CheckRows RunFacts::check_rows() const {
     // A try in its scratchpad says nothing of the user's files, and is gone with it: no row, unless
-    // nothing else was checked.
-    const auto in_scratch = [this](const auto& check) {
-        const std::string_view name = check.command;
-        return name.starts_with("cd ") &&
-               is_scratch(std::string{name.substr(3, name.find(" && ") - 3)});
+    // nothing else was checked. A red one stays, and so does any in the repo's tmp/ or elsewhere in
+    // /tmp: that may be the build of the user's files.
+    const auto tries = std::format("cd {}/", config::scratchpads_root().string());
+    const auto in_scratch = [&tries](const auto& check) {
+        return check.command.starts_with(tries);
     };
     const std::scoped_lock lock(mutex_);
     auto now = checks_locked();
     auto hidden = checks_.hidden();
     if (!std::ranges::all_of(now, in_scratch) || !std::ranges::all_of(hidden, in_scratch)) {
-        std::erase_if(now, in_scratch);
+        std::erase_if(now, [&](const auto& check) { return check.exit == 0 && in_scratch(check); });
         std::erase_if(hidden, in_scratch);
     }
     auto earlier = earlier_checks_;

@@ -117,7 +117,10 @@ bool wraps_anew(const std::function<const char*(const char*)>& env) {
     }
     const auto term = get("TERM");
     // A terminal started from an xterm inherits that one's variable, and says who it is.
-    const bool xterm = !get("XTERM_VERSION").empty() && get("TERM_PROGRAM").empty();
+    const bool xterm = !get("XTERM_VERSION").empty() && term.starts_with("xterm") &&
+                       term != "xterm-kitty" && term != "xterm-ghostty" &&
+                       get("TERM_PROGRAM").empty() && get("VTE_VERSION").empty() &&
+                       get("KONSOLE_VERSION").empty();
     return !xterm && term != "linux" && !term.starts_with("screen") && get("STY").empty();
 }
 

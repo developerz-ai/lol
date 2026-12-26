@@ -107,6 +107,8 @@ TEST_CASE("e2e: without a line editor the terminal still echoes and edits what i
         CHECK(lol->out().contains("/statuX"));
         CHECK_FALSE(lol->out().contains("\x1b[6n"));
         CHECK(quit(*lol).has_value());
+        // The line editor kept its prompts for the end: they landed on the shell's line.
+        CHECK_FALSE(lol->out().contains("❯ ❯"));
     }
 }
 

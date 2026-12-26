@@ -568,6 +568,47 @@ TEST_CASE("grep: a linked config under any directory name is never searched, by 
     });
 }
 
+TEST_CASE("grep: the first line of a file with a BOM starts behind it, by either engine",
+          "[tools][grep]") {
+    ToolHarness h;
+    (void)put(h.dir, "a.cs", "\xEF\xBB\xBFusing A;\nusing B;\n");
+    with_each_engine([&](bool with_rg) {
+        for (const auto* pattern : {"^using", "using", "^using [A-Z];$"}) {
+            const auto r = h.call(grep_tool(), {{"pattern", pattern}});
+            INFO(with_rg << " " << pattern << ": " << r.content);
+            CHECK(r.content == "a.cs\n1:using A;\n2:using B;");
+        }
+    });
+}
+
+TEST_CASE("grep: .rgignore and .ignore hide the same with rg and without", "[tools][grep]") {
+    ToolHarness h;
+    const auto hides = [&h](const char* path, std::string_view found) {
+        with_each_engine([&](bool with_rg) {
+            const auto r = h.call(grep_tool(), {{"pattern", "needle"}, {"path", path}});
+            INFO(with_rg << " " << path << ": " << r.content);
+            CHECK(r.content == found);
+        });
+    };
+    for (const auto* name : {"a.txt", "b.txt", "c.txt"}) {
+        (void)put(h.dir, std::format("repo/sub/{}", name), "needle\n");
+    }
+    // Outside a repository, from the directory the search runs in on.
+    (void)put(h.dir, ".rgignore", "a.txt\n");
+    (void)put(h.dir, "repo/.ignore", "b.txt\n");
+    hides("repo/sub", "repo/sub/c.txt\n1:needle");
+    hides(".", "repo/sub/c.txt\n1:needle");
+    // In one, nothing above it counts; .rgignore wins over .ignore, that over .gitignore, wherever
+    // each lies.
+    REQUIRE_FALSE(h.call(bash_tool(), {{"command", "git init -q repo"}}).is_error);
+    hides("repo/sub", "repo/sub/a.txt\n1:needle\n\nrepo/sub/c.txt\n1:needle");
+    hides("repo", "repo/sub/a.txt\n1:needle\n\nrepo/sub/c.txt\n1:needle");
+    (void)put(h.dir, "repo/.rgignore", "c.txt\n!b.txt\n");
+    (void)put(h.dir, "repo/sub/.ignore", "!c.txt\n");
+    (void)put(h.dir, "repo/sub/.gitignore", "b.txt\n");
+    hides("repo/sub", "repo/sub/a.txt\n1:needle\n\nrepo/sub/b.txt\n1:needle");
+}
+
 TEST_CASE("grep: a path that is not text is shown quoted, by either engine", "[tools][grep]") {
     // GX4: a name with a newline split one match line in two.
     ToolHarness h;

@@ -30,6 +30,8 @@ export interface TerminalProps {
   readonly focused: boolean;
   /** What was typed for it before it was there. */
   readonly early: Early;
+  /** How this one is given the keys, once it can take them. */
+  readonly onKeys: (focus: () => void) => void;
   /** What becomes of a shell that is over. Unset for lol's own terminal, which is opened again. */
   readonly shell?:
     | {
@@ -39,6 +41,8 @@ export interface TerminalProps {
         readonly broke: () => void;
         /** One in its place, in the same folder. */
         readonly anew: () => void;
+        /** A line went to it: something may run in it by now. */
+        readonly told: () => void;
       }
     | undefined;
 }
@@ -110,6 +114,10 @@ export function Terminal(props: TerminalProps): JSX.Element {
     setState({ at: 'ended', why: problemOf(error), code: null });
   };
 
+  const give = (text: string): void => {
+    if (/[\r\n]/.test(text)) props.shell?.told();
+    attached?.type(text);
+  };
   const typed = (text: string): void => {
     const { at } = state();
     if (at === 'lost' || at === 'ended') {
@@ -117,7 +125,7 @@ export function Terminal(props: TerminalProps): JSX.Element {
       return;
     }
     const held = sticky();
-    attached?.type(held === 'off' ? text : withCtrl(text));
+    give(held === 'off' ? text : withCtrl(text));
     if (held !== 'off' && text.length === 1) setSticky(spent(held));
   };
 
@@ -165,39 +173,40 @@ export function Terminal(props: TerminalProps): JSX.Element {
       () => paper.dispose(),
     );
     terminal.way(online());
-    terminal.type(props.early.take(props.session));
+    give(props.early.take(props.session));
     setScreen(paper);
+    props.onKeys(() => paper.focus());
   };
 
+  // Each as a memo: an effect runs again when what it reads is told anew, also when it is the same,
+  // and a line that is dragged would give the terminal the keys and its size at every pixel.
+  const shown = createMemo(() => props.shown);
+  const lives = createMemo(() => shown() && state().at !== 'ended');
+  const taking = createMemo(() => (shown() && props.focused ? screen() : null));
+
   // xterm comes when a terminal is looked at for the first time, not before.
-  createEffect(
-    () => props.shown,
-    (shown) => {
-      if (!shown || begun || el === undefined || root === undefined) return;
-      begun = true;
-      begin(el, root).catch(failed);
-    },
-  );
+  createEffect(shown, (shown) => {
+    if (!shown || begun || el === undefined || root === undefined) return;
+    begun = true;
+    begin(el, root).catch(failed);
+  });
   createEffect(
     // What is over is not drawn anew: its last picture stays without the graphics card.
-    () => ({ paper: screen(), on: props.shown && state().at !== 'ended' }),
+    () => ({ paper: screen(), on: lives() }),
     ({ paper, on }) => paper?.show(on),
   );
   createEffect(
-    () => ({ paper: screen(), shown: props.shown }),
+    () => ({ paper: screen(), shown: shown() }),
     ({ paper, shown }) => {
       if (paper === null || !shown) return;
       paper.fit(font);
       attached?.claim();
     },
   );
-  createEffect(
-    () => (props.shown && props.focused ? screen() : null),
-    // On a phone the keyboard would come up over what one wants to read.
-    (paper) => {
-      if (!hand) paper?.focus();
-    },
-  );
+  // On a phone the keyboard would come up over what one wants to read.
+  createEffect(taking, (paper) => {
+    if (!hand) paper?.focus();
+  });
   createEffect(online, (way) => attached?.way(way));
   onCleanup(() => {
     gone = true;

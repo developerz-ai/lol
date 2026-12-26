@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test';
-import { type Problem, type Push, readTermFrame, type Snapshot } from '@web/protocol';
+import { type Problem, type Push, readTermFrame, type Snapshot, termFrame } from '@web/protocol';
 import { aSnapshot, FakeHost, settle } from '../../../test/relay';
 import { type Access, Connection } from './connection';
 import { problemOf } from './error';
@@ -316,6 +316,22 @@ describe('a lost connection', () => {
     await signIn();
     connection.wake();
     await host.pass(2500);
+    expect(states.at(-1)).toBe('lost');
+  });
+
+  test('that is slow and speaks is not cut when somebody comes back to the tab', async () => {
+    const { host, connection, states, signIn } = setup();
+    connection.start();
+    await signIn();
+    connection.wake();
+    // A build that writes a lot over a phone's network: the answer waits behind it.
+    for (let round = 0; round < 12; round += 1) {
+      await host.pass(250);
+      host.socket.onmessage?.({ data: termFrame(1, new Uint8Array(64)).buffer });
+    }
+    expect(states).toEqual(['online']);
+    // Then it falls silent.
+    await host.pass(5000);
     expect(states.at(-1)).toBe('lost');
   });
 

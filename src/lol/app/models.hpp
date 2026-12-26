@@ -129,6 +129,8 @@ public:
     // asked, all at once, unless it answered in the last minutes. One that takes too long is not
     // waited for: it shows the next time.
     void read_accounts(const ModelListing& listing);
+    // The same for one provider. False: it took too long, so nobody knows how it stands.
+    [[nodiscard]] bool read_account(std::string_view provider);
     // The provider a full ref names; empty when `text` is no full ref.
     [[nodiscard]] std::string provider_of(std::string_view text) const;
     // `opus`, `glm 5.4 from z.ai` or a full ref → `provider/model`; ties go to the profile in use.

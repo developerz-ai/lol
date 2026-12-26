@@ -8,16 +8,18 @@ import { type Shortcut, shortcutOf } from './shortcut-of';
 import { useSide } from './side';
 import { startHere } from './start-here';
 
-/** A letter means something else here: text, or in a menu the row that begins with it. */
-const isTyping = (target: EventTarget | null): boolean => {
-  // Without a focus the press comes from the page as a whole, or from the window itself.
-  if (!(target instanceof Element)) return false;
-  return (
-    (target as HTMLElement).isContentEditable ||
-    /^(?:INPUT|TEXTAREA|SELECT)$/.test(target.tagName) ||
-    target.closest('dialog, [role="menu"]') !== null
-  );
-};
+// Without a focus a press comes from the page as a whole, or from the window itself.
+const isField = (target: EventTarget | null): boolean =>
+  target instanceof Element &&
+  ((target as HTMLElement).isContentEditable ||
+    /^(?:INPUT|TEXTAREA|SELECT)$/.test(target.nodeName));
+
+/** A letter means something else here: in a menu the row that begins with it. */
+const isOver = (target: EventTarget | null): boolean =>
+  target instanceof Element && target.closest('dialog, [role="menu"]') !== null;
+
+/** So long after a letter the next one belongs to the same word, wherever the focus went. */
+const WORD_MS = 1000;
 
 export function Shortcuts(): null {
   const deck = useDeck();
@@ -53,8 +55,32 @@ export function Shortcuts(): null {
         return false;
     }
   };
+  let typedAt = Number.NEGATIVE_INFINITY;
+  /** The word began in a pane, whose keys may go on to the one in front. */
+  let inPane = false;
+  /** Answers whether a letter is no shortcut: it is text here, or for what is about to take it. */
+  const isTaken = (event: KeyboardEvent): boolean => {
+    const { target, timeStamp } = event;
+    const goesOn = timeStamp - typedAt < WORD_MS;
+    const field = isField(target);
+    if (field || goesOn) typedAt = timeStamp;
+    if (field) inPane = (target as Element).closest('[data-pane]') !== null;
+    if (isOver(target)) return true;
+    if (nav.sheet() !== undefined) {
+      // Asked for and not drawn yet: until it is, a letter would go into what lies under it.
+      event.preventDefault();
+      event.stopPropagation();
+      return true;
+    }
+    if (field || opener.opening() !== undefined) return true;
+    const nowhere = !(target instanceof Element) || target === document.body;
+    return (nowhere && (inPane || !goesOn) && opener.take()) || goesOn;
+  };
   const press = (event: KeyboardEvent): void => {
-    const shortcut = shortcutOf(event, nav.sheet() !== undefined || isTyping(event.target));
+    const isLetter =
+      !(event.altKey || event.ctrlKey || event.metaKey) &&
+      (event.key.length === 1 || event.key === 'Enter');
+    const shortcut = shortcutOf(event, isLetter && isTaken(event));
     if (shortcut === undefined || !does(shortcut)) return;
     event.preventDefault();
     event.stopPropagation();

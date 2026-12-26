@@ -163,3 +163,14 @@ test('gh is signed in with a code, and a code nobody types is a failed step', as
   await it.until(() => it.host.box().facts?.gh === 'octo');
   expect(await sshd.read('gh-did')).toContain('setup-git');
 });
+
+test('a gh that talks and talks is no gh', async () => {
+  await using sshd = await startSshd();
+  await furnish(sshd);
+  await using it = startHost(sshd);
+  sshd.accept.add(it.key.publicKey);
+  it.host.open();
+  await online(it);
+  await sshd.write('bin/gh', '#!/bin/sh\nexec yes "wait a moment"\n', 0o755);
+  await expect(it.host.github()).rejects.toThrow('gave no code');
+});

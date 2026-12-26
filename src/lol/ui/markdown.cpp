@@ -312,11 +312,6 @@ std::vector<Line> wrapped(const std::vector<Piece>& pieces, std::size_t cols, bo
     return Wrapper{cols, cut}.wrap(pieces);
 }
 
-std::string without_trailing_spaces(std::string line) {
-    line.resize(line.find_last_not_of(' ') + 1);
-    return line;
-}
-
 std::string_view attr(const MD_ATTRIBUTE& a) {
     return a.text == nullptr ? std::string_view{} : std::string_view{a.text, a.size};
 }
@@ -714,7 +709,7 @@ private:
             prefix += c.first_pending ? c.first : c.cont;
             c.first_pending = false;
         }
-        return line.empty() ? without_trailing_spaces(prefix) : prefix + line;
+        return line.empty() ? text::without_end_blanks(prefix) : prefix + line;
     }
 
     void push(std::string line) {
@@ -826,7 +821,7 @@ private:
                             std::string(after, ' ');
                     filled = part.cols > 0;
                 }
-                emit(filled ? line : without_trailing_spaces(line));
+                emit(filled ? line : text::without_end_blanks(line));
             }
             if (r + 1 == header_rows_) {
                 std::string rule;

@@ -5,6 +5,7 @@
 
 #include "lol/guards/shell.hpp"
 
+#include <cstddef>
 #include <filesystem>
 #include <functional>
 #include <map>
@@ -40,6 +41,8 @@ public:
 
     // `word` where the shell stands in `dir`. A number (`$$`, `$RANDOM`) is a glob for one.
     [[nodiscard]] Filled filled(std::string_view word, const std::filesystem::path& dir) const;
+
+    [[nodiscard]] std::size_t size() const { return known_.size(); }
 
 private:
     bool learn_once(const Parsed& parsed, const std::filesystem::path& cwd, bool again);

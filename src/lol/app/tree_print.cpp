@@ -18,7 +18,10 @@ namespace {
 // The root, what the index marks (files git was told not to look at, submodules), and the tree.
 // The copy keeps the index's time: by it git tells a file written in the same moment from one it
 // has read. No file above 100 MiB, no more than 512 MiB in one look, and no look once that much is
-// kept, so that nobody's disk fills up. What Git LFS copies goes with the look.
+// kept, so that nobody's disk fills up. What Git LFS copies goes with the look. The agent's notes
+// in tmp/ are left out by name only where git does not ignore them: `git add` fails on the name of
+// what it ignores, also of what it is told to leave out (seen with 2.43). A file in it is asked
+// about, as tmp/ may not be there yet, or be a link.
 constexpr std::string_view kRead = R"sh(
 export GIT_OPTIONAL_LOCKS=0 # a submodule's index is not refreshed
 top=$(git rev-parse --show-toplevel) && cd "$top" || exit
@@ -42,7 +45,9 @@ sum=$(git "$@" ls-files -z -m -o --exclude-standard -- . ':(exclude)tmp' |
     xargs -0 stat -c %s -- 2>/dev/null | # none of those that are gone
     awk '{ sum += $1 } END { printf "%.0f", sum }')
 [ "${sum:-0}" -lt 536870912 ] || exit 90
-git "$@" add -A $sparse -- . ':(exclude)tmp' || exit
+notes=':(exclude)tmp'
+if git "$@" check-ignore -q tmp/x 2>/dev/null || git "$@" check-ignore -q tmp; then notes=; fi
+git "$@" add -A $sparse -- . ${notes:+"$notes"} || exit
 case $marks in
 *160000*) git "$@" diff-files --quiet --ignore-submodules=untracked || exit 91 ;;
 esac

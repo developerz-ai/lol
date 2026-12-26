@@ -35,6 +35,7 @@ constexpr std::size_t kKeepSettled = 64;
 constexpr std::size_t kReminderLines = 20;
 constexpr std::size_t kReminderBytes = 3000;
 constexpr std::size_t kReminderFailures = 10; // error lines ahead of those, of a task that failed
+constexpr milliseconds kLineQuiet{500};       // then a line without its break is offered to `until`
 constexpr milliseconds kClaimWait{100};       // kill_sync: for the strand to pick the ladder up
 // Printed between two looks with nothing new in it, it is a loop gone wild, not a sign of work.
 constexpr std::uint64_t kFlood = 1U << 20U;
@@ -88,24 +89,42 @@ Job::Job(Strand strand, std::unique_ptr<Child> child, JobSpec spec)
     , started_(spec_.clock())
     , last_output_(started_)
     , drain_signal_(strand_)
-    , watch_timer_(strand_) {
+    , watch_timer_(strand_)
+    , line_timer_(strand_) {
     child_->set_grace(spec_.grace);
     if (spec_.until) {
         // on the strand: the capture is fed by read_loop
-        output_.on_line([this](std::string_view line) {
-            if (matched_ || !spec_.until(line)) {
-                return;
-            }
-            matched_ = std::string(line);
-            if (!spec_.silence_after_match) {
-                spec_.silence = milliseconds(0); // ready: a quiet server from here on is fine
-            }
-            wake_waiters();
-            for (auto& fn : std::exchange(on_matched_, {})) {
-                fn(*matched_);
-            }
-        });
+        output_.on_line([this](std::string_view line) { offer(line); });
     }
+}
+
+void Job::offer(std::string_view line) {
+    if (matched_ || !spec_.until(line)) {
+        return;
+    }
+    matched_ = std::string(line);
+    if (!spec_.silence_after_match) {
+        spec_.silence = milliseconds(0); // ready: a quiet server from here on is fine
+    }
+    wake_waiters();
+    for (auto& fn : std::exchange(on_matched_, {})) {
+        fn(*matched_);
+    }
+}
+
+// `Listening on 3000` with no line break, or with a `\r`, is all there will be: the program waits
+// for what comes next. Not at once, as half a line may match what the whole one would not.
+void Job::offer_once_quiet() {
+    if (matched_ || output_.unfinished().empty()) {
+        return;
+    }
+    line_timer_.expires_after(kLineQuiet); // and the wait before this one is over
+    line_timer_.async_wait([self = shared_from_this(),
+                            seen = output_.raw_bytes()](const boost::system::error_code& ec) {
+        if (!ec && !self->settled_ && !self->killing_ && self->output_.raw_bytes() == seen) {
+            self->offer(self->output_.unfinished());
+        }
+    });
 }
 
 Job::~Job() = default; // child_'s destructor runs the ladder if the job never settled
@@ -135,6 +154,9 @@ asio::awaitable<void> Job::read_loop() {
                                                               asio::as_tuple(asio::use_awaitable));
         if (n > 0 && output_.feed(std::string_view(buf.data(), n))) {
             last_output_ = spec_.clock();
+        }
+        if (n > 0 && spec_.until) {
+            offer_once_quiet();
         }
         if (ec) {
             break; // EOF, or the pipe closed by supervise after the drain window
@@ -326,6 +348,7 @@ void Job::settle() {
     spec_.heavy.reset(); // the slot is free the moment the command is done
     settled_ = true;
     watch_timer_.cancel();
+    line_timer_.cancel();
     wake_waiters();
     on_matched_.clear(); // settled without a match: never called
     for (auto& fn : std::exchange(on_settled_, {})) {

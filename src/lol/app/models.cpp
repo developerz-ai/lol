@@ -291,6 +291,11 @@ void Models::read_accounts(const ModelListing& listing) {
     }
 }
 
+bool Models::read_account(std::string_view provider) {
+    std::ignore = start(io_, within(accounts_wait_, hub_.account(std::string{provider}))).get();
+    return !hub_.account_due(provider); // given up on, it is still to be asked
+}
+
 // --max-cost fails closed: a cap on a model whose price lol does not know would cap nothing.
 std::expected<void, Error> Models::check_price(const std::string& model) {
     if (priced_only_) {

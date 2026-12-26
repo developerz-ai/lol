@@ -144,6 +144,51 @@ describe('sheets', () => {
   });
 });
 
+test('the page moves on under a sheet: that stays, with what is typed in it', () => {
+  const { nav, seen, entries } = open('#/session/r/s1');
+  nav.open({ name: 'start', box: 'r/b' });
+  seen();
+  const sheet = nav.sheet();
+  nav.go({ at: 'session', session: 'r/s2' }, { replace: true });
+  expect(seen()).toEqual(['#/session/r/s2', 'start']);
+  // The same one: another object would be drawn anew, and empty.
+  expect(nav.sheet()).toBe(sheet as never);
+  expect(entries()).toBe(2);
+  nav.close();
+  expect(seen()[1]).toBeUndefined();
+});
+
+test('a sheet that is answered goes at once, and what comes of it takes its step', () => {
+  const { nav, seen, entries, host } = open('#/');
+  let back = 0;
+  const { history } = host;
+  const usual = history.back;
+  Object.assign(history, {
+    back: () => {
+      back += 1;
+      usual();
+    },
+  });
+  nav.close({ stay: true });
+  nav.open({ name: 'switch', pick: 'terminal' });
+  nav.close({ stay: true });
+  expect(seen()).toEqual(['#/', undefined]);
+  nav.go({ at: 'session', session: 'r/s' });
+  expect(seen()).toEqual(['#/session/r/s', undefined]);
+  expect(entries()).toBe(2);
+  // A browser would take that step only later, from wherever one is then.
+  expect(back).toBe(0);
+  nav.back();
+  expect(seen()).toEqual(['#/', undefined]);
+  // Another sheet in place of the answer: one step as well.
+  nav.open({ name: 'switch' });
+  nav.close({ stay: true });
+  nav.open({ name: 'keys' });
+  nav.close();
+  expect(seen()).toEqual(['#/', undefined]);
+  expect(entries()).toBe(2);
+});
+
 test('going where one is, or in place of it, adds no step', () => {
   const { nav, entries, heard } = open('#/');
   nav.go({ at: 'fleet' });

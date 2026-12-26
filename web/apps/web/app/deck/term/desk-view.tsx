@@ -6,7 +6,15 @@ import { iconColumns2 } from '@ultimat3/ui/icons/columns-2';
 import { iconPlus } from '@ultimat3/ui/icons/plus';
 import { iconRows2 } from '@ultimat3/ui/icons/rows-2';
 import { iconX } from '@ultimat3/ui/icons/x';
-import { createEffect, createMemo, createSignal, onSettled, Show, untrack } from 'solid-js';
+import {
+  createEffect,
+  createMemo,
+  createSignal,
+  onCleanup,
+  onSettled,
+  Show,
+  untrack,
+} from 'solid-js';
 import { useNav } from '../nav/nav';
 import { shellBy, useOpener } from '../nav/new-terminal';
 import { type PaneShortcut, shortcutOf } from '../nav/shortcut-of';
@@ -137,10 +145,24 @@ export function Desk(props: DeskProps): JSX.Element {
     desk.enter(roomy() && tab !== undefined ? desk.lastIn(tab) : value);
   };
 
+  /** How often the server was looked at, and after which look one knows what a line started. */
+  let looks = 0;
+  const sureAt = new Map<DeckId, number>();
   const shellOf = (pane: DeckId) => ({
     left: () => desk.close(pane),
     broke: () => desk.broke(pane),
     anew: () => void desk.anew(pane),
+    // The next look may have begun before the line went there.
+    told: () => void sureAt.set(pane, looks + 2),
+  });
+  const box = createMemo(() =>
+    props.task === undefined ? props.of : deck.session(props.task)?.box,
+  );
+  // Looked at, a server says every other second what runs, and not twice a minute.
+  createEffect(box, (id) => (id === undefined ? undefined : deck.watch(id)));
+  const lookedAt = createMemo(() => deck.vitals(box() ?? '')?.at);
+  createEffect(lookedAt, () => {
+    looks += 1;
   });
 
   /** The shell in front that can be closed here. */
@@ -156,7 +178,8 @@ export function Desk(props: DeskProps): JSX.Element {
     if (pane === undefined) return;
     // At its prompt, or gone already: nothing is lost.
     const session = deck.session(pane);
-    if (session === undefined || session.runs === null || session.state === 'ended') {
+    const idle = session?.runs === null && looks >= (sureAt.get(pane) ?? 0);
+    if (session === undefined || idle || session.state === 'ended') {
       desk.close(pane);
     } else setClosing(pane);
   };
@@ -167,11 +190,32 @@ export function Desk(props: DeskProps): JSX.Element {
       root?.querySelector<HTMLElement>('[data-pane="agent"] textarea')?.focus();
     }
   };
-  // The terminal that had them is gone, and nobody has them now.
-  createEffect(desk.front, (pane, before) => {
-    const nobody = document.activeElement === document.body;
-    if (before !== undefined && nobody && !matchMedia('(pointer: coarse)').matches) toAgent(pane);
+  const keys = new Map<PaneId, () => void>();
+  /** While something lies over the page the keys are not to be had. */
+  const top = createMemo(() =>
+    closing() === undefined && nav.sheet() === undefined ? desk.front() : undefined,
+  );
+  // The terminal that had them is gone, or what lay over the page, and nobody has them now.
+  let had: PaneId | undefined;
+  createEffect(top, (pane) => {
+    if (pane === undefined) return;
+    const before = had;
+    had = pane;
+    const active = document.activeElement;
+    const nobody = active === null || active === document.body;
+    if (!nobody || matchMedia('(pointer: coarse)').matches) return;
+    if (pane !== 'agent') keys.get(pane)?.();
+    // Its page also has shortcuts of one letter: it takes the keys only from a pane that went.
+    else if (before !== undefined && before !== pane) toAgent(pane);
   });
+  onCleanup(
+    opener.serve(() => {
+      const pane = untrack(desk.front);
+      if (pane === undefined || pane === 'agent') return false;
+      keys.get(pane)?.();
+      return true;
+    }),
+  );
   const does = (shortcut: PaneShortcut): void => {
     if (shortcut.does === 'close') close();
     else if (shortcut.does === 'split') {
@@ -275,6 +319,7 @@ export function Desk(props: DeskProps): JSX.Element {
                 shown={is.shown()}
                 focused={is.focused()}
                 early={opener.early}
+                onKeys={(focus) => keys.set(pane, focus)}
                 shell={pane === 'term' ? undefined : shellOf(pane)}
               />
             </Show>

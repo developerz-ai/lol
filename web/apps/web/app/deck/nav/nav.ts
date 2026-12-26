@@ -19,11 +19,18 @@ export interface NavHost {
 export interface Nav {
   place(): Place;
   sheet(): Sheet | undefined;
-  /** From inside a sheet it takes the sheet's place: back does not open it again. */
+  /**
+   * From inside a sheet it takes the sheet's place: back does not open it again. With `replace` it
+   * is the page that moves on, and a sheet over it stays.
+   */
   go(place: Place, how?: { readonly replace?: boolean }): void;
   /** Opens a sheet over the place, or puts this one where another is. */
   open(sheet: Sheet): void;
-  close(): void;
+  /**
+   * `stay`: it was answered, and what comes of it takes its step in the history. It is gone when
+   * this returns; a step back comes later, and might take along where one is by then.
+   */
+  close(how?: { readonly stay?: boolean }): void;
   /**
    * To where one came from; the fleet when the link was opened from outside. Places that are
    * `over`, a terminal that ended for one, are passed by.
@@ -35,12 +42,17 @@ interface Entry {
   /** How many of our own places lie before this one. */
   readonly depth: number;
   readonly sheet?: Sheet | undefined;
+  /** Had a sheet that was answered: the next place or sheet comes here. */
+  readonly spare?: boolean | undefined;
 }
 
 const entryOf = (state: unknown): Entry => {
   const deck = (state as { deck?: Entry } | null)?.deck;
   return deck ?? { depth: 0 };
 };
+
+/** Its step is free for what comes next. */
+const takes = ({ sheet, spare }: Entry): boolean => sheet !== undefined || spare === true;
 
 export const createNav = (host: NavHost): Nav & { stop(): void } => {
   const [place, setPlace] = createSignal<Place>(placeOf(host.location.hash), {
@@ -94,18 +106,28 @@ export const createNav = (host: NavHost): Nav & { stop(): void } => {
     go: (next, how) => {
       const entry = entryOf(host.history.state);
       const url = linkOf(next);
-      const replace =
-        how?.replace === true || entry.sheet !== undefined || url === host.location.hash;
+      if (how?.replace === true) {
+        // Not read again: the history gives a copy, and drawn anew it would lose what is typed in it.
+        host.history.replaceState({ deck: entry }, '', url);
+        at = { hash: host.location.hash, depth: entry.depth };
+        setPlace(placeOf(host.location.hash));
+        return;
+      }
+      const replace = takes(entry) || url === host.location.hash;
       write({ depth: replace ? entry.depth : entry.depth + 1 }, replace, url);
     },
     open: (next) => {
       const entry = entryOf(host.history.state);
-      const over = entry.sheet !== undefined;
+      const over = takes(entry);
       write({ depth: over ? entry.depth : entry.depth + 1, sheet: next }, over);
     },
-    close: () => {
+    close: (how) => {
       const entry = entryOf(host.history.state);
       if (entry.sheet === undefined) return;
+      if (how?.stay === true) {
+        write({ depth: entry.depth, spare: true }, true);
+        return;
+      }
       // Reloaded with a sheet open there may be nothing of ours before it.
       if (entry.depth > 0) host.history.back();
       else write({ depth: 0 }, true);

@@ -318,28 +318,44 @@ std::expected<std::vector<Planned>, std::string> plan_one(std::string_view text,
         }
         return Planned{.edit = n, .span = sp, .replacement = std::move(with)};
     };
-    if (match->rung == edit::Rung::whitespace) {
-        // `new` takes the file's indentation where `old` was written at another depth.
-        std::string shifted;
+    if (match->rung == edit::Rung::whitespace || match->rung == edit::Rung::trailing_ws) {
+        // `new` takes the file's indentation where `old` was written at another depth, and the
+        // file's own blanks where it changes nothing.
+        std::string_view shifted;
+        std::string_view own;
         SharedReplacements shared(plan_bytes);
         for (const auto& sp : match->spans) {
             const auto matched = text.substr(sp.begin, sp.end - sp.begin);
+            const auto refused = [&](std::string_view why) {
+                return std::unexpected(
+                    std::format("edit {}: old matches lines {}-{} only with {}; nothing was "
+                                "changed. {}",
+                                n,
+                                edit::line_of(text, sp.begin),
+                                edit::line_of(text, sp.end == sp.begin ? sp.end : sp.end - 1),
+                                why,
+                                differing_lines(text, sp, old)));
+            };
             auto with = shared.get(matched, n, [&]() -> std::expected<std::string, std::string> {
-                auto as_file = edit::reindent(matched, old, replacement);
+                const auto as_file = match->rung == edit::Rung::whitespace
+                                         ? edit::reindent(matched, old, replacement)
+                                         : std::optional(replacement);
                 if (!as_file) {
-                    return std::unexpected(std::format(
-                        "edit {}: old matches lines {}-{} only with indentation ignored, "
-                        "and the file indents them differently in no uniform way; nothing "
-                        "was changed. {}",
-                        n,
-                        edit::line_of(text, sp.begin),
-                        edit::line_of(text, sp.end == sp.begin ? sp.end : sp.end - 1),
-                        differing_lines(text, sp, old)));
+                    return refused("indentation ignored, and the file indents them differently in "
+                                   "no uniform way");
+                }
+                auto kept = edit::keep_blanks(matched, old, replacement, *as_file);
+                if (!kept) {
+                    return refused("blanks ignored, and new repeats some that the file has "
+                                   "otherwise inside a line");
                 }
                 if (*as_file != replacement) {
                     shifted = "; new re-indented as the file is";
                 }
-                return std::move(*as_file);
+                if (*kept != *as_file) {
+                    own = "; the file's own blanks were kept around the change";
+                }
+                return std::move(*kept);
             });
             if (!with) {
                 return std::unexpected(std::move(with.error()));
@@ -347,7 +363,7 @@ std::expected<std::vector<Planned>, std::string> plan_one(std::string_view text,
             planned.push_back(placed(sp, std::move(*with)));
         }
         notes.push_back(
-            std::format("edit {} matched {}{}", n, edit::to_string(match->rung), shifted));
+            std::format("edit {} matched {}{}{}", n, edit::to_string(match->rung), shifted, own));
         return planned;
     }
     if (match->rung == edit::Rung::typographic) {
@@ -368,10 +384,6 @@ std::expected<std::vector<Planned>, std::string> plan_one(std::string_view text,
                                     edit::to_string(match->rung)));
         return planned;
     }
-    if (match->rung != edit::Rung::exact) {
-        notes.push_back(
-            std::format("edit {} matched {}; check the result", n, edit::to_string(match->rung)));
-    }
     plan_bytes += replacement.size();
     if (plan_bytes > kMaxPlanBytes) {
         return std::unexpected(too_many(std::format("edit {}", n)));
@@ -383,11 +395,18 @@ std::expected<std::vector<Planned>, std::string> plan_one(std::string_view text,
     return planned;
 }
 
+// What became of an edit whose `old` an earlier one of the call writes.
+enum class Fold : std::uint8_t {
+    no,         // it is an edit of the file
+    done,       // it changed that edit's `new`
+    many_places // that edit is written in every place it matches, and this one asks for one
+};
+
 // An `old` that only an earlier edit of the call writes means the file as that edit leaves it: it
-// changes that edit's `new` and is done. Which edits those are.
-std::vector<bool>
+// changes that edit's `new` and is done.
+std::vector<Fold>
 fold_into_earlier(std::string_view text, std::span<Spec> specs, std::vector<std::string>& notes) {
-    std::vector<bool> done(specs.size(), false);
+    std::vector<Fold> folds(specs.size(), Fold::no);
     for (std::size_t i = 1; i < specs.size(); ++i) {
         const auto& old = specs[i].old;
         if (old.empty() || simd::find_literal(text, old) != simd::kNpos) {
@@ -400,13 +419,17 @@ fold_into_earlier(std::string_view text, std::span<Spec> specs, std::vector<std:
             host->replacement.find(old) != host->replacement.rfind(old) || edit::find(text, old)) {
             continue; // in no `new`, in more than one place, or in the file but for its blanks
         }
+        if (host->all && !specs[i].all) {
+            folds[i] = Fold::many_places;
+            continue;
+        }
         host->replacement.replace(host->replacement.find(old), old.size(), specs[i].replacement);
-        done[i] = true;
+        folds[i] = Fold::done;
         notes.push_back(std::format("edit {} changed what edit {} writes",
                                     i + 1,
                                     std::distance(earlier.begin(), host) + 1));
     }
-    return done;
+    return folds;
 }
 
 // Every edit's plan in file order, or why none is applied: each failing edit with its own hint, so
@@ -417,7 +440,7 @@ std::expected<std::vector<Planned>, std::string> plan(std::string_view text,
                                                       const Elsewhere& elsewhere,
                                                       std::vector<std::string>& notes) {
     std::vector<Spec> specs(sent.begin(), sent.end());
-    const auto folded = fold_into_earlier(text, specs, notes);
+    const auto folds = fold_into_earlier(text, specs, notes);
     constexpr std::size_t kMaxWhy = 4UZ * 1024; // past it an edit is named without its hint
     std::vector<Planned> planned;
     std::size_t plan_bytes = 0;
@@ -425,14 +448,19 @@ std::expected<std::vector<Planned>, std::string> plan(std::string_view text,
     std::string why;
     std::string unshown;
     for (std::size_t i = 0; i < specs.size(); ++i) {
-        if (folded[i]) {
+        if (folds[i] == Fold::done) {
             continue;
         }
         if (specs[i].old == specs[i].replacement && !specs[i].old.empty()) {
             notes.push_back(no_op(i + 1));
             continue;
         }
-        auto one = plan_one(text, specs[i], i + 1, basis, elsewhere, plan_bytes, notes);
+        auto one = folds[i] == Fold::many_places
+                       ? std::unexpected(std::format(
+                             "edit {}: old is only in what an earlier edit with all:true writes; "
+                             "set all:true here too, or write it into that edit's new",
+                             i + 1))
+                       : plan_one(text, specs[i], i + 1, basis, elsewhere, plan_bytes, notes);
         if (one) {
             planned.insert(planned.end(),
                            std::make_move_iterator(one->begin()),
@@ -1307,9 +1335,12 @@ plan_file(const std::filesystem::path& f,
             return p;
         }
         p.whole = seen && basis_of(f, seen, hash_bytes(p.bytes)).whole;
-        auto splices = matches_in(p.bytes,
+        // `^` finds the first line behind a BOM, as grep does.
+        const auto conventions = edit::conventions_of(p.bytes);
+        const auto start = conventions.bom ? kUtf8Bom.size() : 0;
+        auto splices = matches_in(std::string_view(p.bytes).substr(start),
                                   rules,
-                                  edit::conventions_of(p.bytes).crlf,
+                                  conventions.crlf,
                                   p.owned,
                                   per_rule,
                                   p.added,
@@ -1318,6 +1349,10 @@ plan_file(const std::filesystem::path& f,
             return std::unexpected(std::format("{}: {}", f.string(), splices.error()));
         }
         p.splices = std::move(*splices);
+        for (auto& splice : p.splices) {
+            splice.begin += start;
+            splice.end += start;
+        }
         return p;
     }
     if (std::ranges::any_of(rules, [](const Rule& rule) { return rule.re.has_value(); })) {

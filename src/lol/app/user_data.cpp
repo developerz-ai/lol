@@ -32,11 +32,16 @@ bool is_sqlite(const fs::path& file) {
            std::string_view{first.data(), first.size()} == kHeader;
 }
 
-// Packages, builds and caches: nobody typed in what they hold.
+// Packages, builds and caches: nobody typed in what they hold. By name, also the hidden ones: an
+// app's own data lies in `.data`, `.wrangler` and the like.
 bool is_made(std::string_view dir) {
-    static constexpr std::array<std::string_view, 5> kMade{
-        "node_modules", "venv", "vendor", "target", "__pycache__"};
-    return dir.starts_with('.') || std::ranges::find(kMade, dir) != kMade.end();
+    static constexpr std::array<std::string_view, 28> kMade{
+        "node_modules", "venv",        "vendor",     "target",       "__pycache__",   ".git",
+        ".hg",          ".jj",         ".svn",       ".claude",      ".venv",         ".tox",
+        ".nox",         ".eggs",       ".cache",     ".mypy_cache",  ".pytest_cache", ".ruff_cache",
+        ".ccache",      ".gradle",     ".cargo",     ".next",        ".nuxt",         ".turbo",
+        ".yarn",        ".pnpm-store", ".dart_tool", ".parcel-cache"};
+    return std::ranges::contains(kMade, dir);
 }
 
 // How `path` under `root` is now.

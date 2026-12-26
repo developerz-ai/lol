@@ -92,6 +92,21 @@ TEST_CASE("user data: a package's or a cache's file is nobody's data", "[app]") 
     CHECK(data_files(root / "nowhere").files.empty());
 }
 
+TEST_CASE("user data: an app's own data in a hidden directory is the user's", "[app]") {
+    const lol::test::TempDir dir;
+    const auto& root = dir.path();
+    for (const auto* const file : {".data/app.db",
+                                   ".wrangler/state/v3/d1/x.sqlite",
+                                   ".cache/c.db",
+                                   ".claude/worktrees/x/app.db"}) {
+        put(root / file);
+    }
+    const auto found = data_files(root).files;
+    REQUIRE(found.size() == 2);
+    CHECK(found.front().path == ".data/app.db");
+    CHECK(found.back().path == ".wrangler/state/v3/d1/x.sqlite");
+}
+
 TEST_CASE("user data: a large checkout is looked at from the top, and says that there is more",
           "[app]") {
     const lol::test::TempDir dir;

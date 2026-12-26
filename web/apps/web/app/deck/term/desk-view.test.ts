@@ -1,46 +1,12 @@
 // Tabs, panes and what `exit` does, as a browser runs them, over xterm without a screen.
 import { expect, test } from '@ultimat3/testing';
-import { fakeXterm } from '../../../test/fake-xterm';
+import { browser } from '../../../test/browser';
 import { type Driver, describeStage } from '../../../test/stage';
 import { ROOMY } from '../parts/media';
 
 const TASK = 'home/1';
 const SHELL = 'home/6';
 const HTOP = 'home/9';
-
-const browser = () => {
-  const fake = fakeXterm();
-  const win = new EventTarget();
-  const globals = {
-    lolXterm: async () => fake.module,
-    getComputedStyle: () => ({ getPropertyValue: () => '10 20 30' }),
-    MutationObserver: class {
-      observe(): void {}
-      disconnect(): void {}
-    },
-    CSSStyleSheet: class {
-      replaceSync(): void {}
-    },
-    visualViewport: Object.assign(new EventTarget(), { scale: 1, offsetTop: 0, height: 800 }),
-    addEventListener: win.addEventListener.bind(win),
-    removeEventListener: win.removeEventListener.bind(win),
-    navigator: { userAgent: '', platform: 'Linux', clipboard: {} },
-  };
-  /** A key as the window hears it, before anything else does. */
-  const hold = (key: string): Event => {
-    const event = Object.assign(new Event('keydown', { cancelable: true }), {
-      key,
-      code: '',
-      altKey: true,
-      shiftKey: true,
-      ctrlKey: false,
-      metaKey: false,
-    });
-    win.dispatchEvent(event);
-    return event;
-  };
-  return { fake, globals, hold };
-};
 
 const about = (it: Driver) => {
   const tabs = () => [...it.page().all('[role="tab"]')].map((tab) => tab.textContent);
@@ -157,6 +123,60 @@ describeStage(
       expect(it.asked('session.start').at(-1)).toMatchObject({ like: SHELL });
       expect(tabs()).toEqual(['Agent', 'Terminal', 'Shell']);
       expect(it.stage().nav.place()).not.toMatchObject({ tab: SHELL });
+    });
+
+    test('a line that is moved takes no key from it, and tells the server no size', async () => {
+      const count = task.fake.terminals.length;
+      task.hold('R');
+      await it.until(() => panes().length === 2 && !panes().some((id) => id?.startsWith('new:')));
+      await it.until(() => task.fake.terminals.length > count);
+      await layOut();
+      await it.until(() => it.stage().term(panes()[1] ?? '') !== undefined);
+      const seen = () => [it.stage().sizes.length, task.fake.terminals.map((one) => one.focused)];
+      const before = seen();
+      for (let round = 0; round < 4; round += 1) await it.key('[role="separator"]', 'ArrowLeft');
+      expect(it.page().find('[role="separator"]')?.getAttribute('aria-valuenow')).toBe('42');
+      expect(seen()).toEqual(before);
+      // Nor does a server that says how it is.
+      it.stage().setBox('home/box-1', { name: 'box-1' });
+      await it.settle();
+      expect(seen()).toEqual(before);
+    });
+
+    test('closed through the question, the next one has the keys', async () => {
+      const [left = '', right = ''] = panes().map((id) => id ?? '');
+      it.stage().set(right, { runs: 'htop' });
+      await it.settle();
+      const { focused = 0 } = task.fake.terminals.at(-2) ?? {};
+      await it.press('Close htop');
+      await it.press('Close the terminal');
+      await it.until(() => it.page().find('dialog') === null);
+      expect(panes()).toEqual([left]);
+      expect(task.fake.terminals.at(-2)?.focused).toBeGreaterThan(focused);
+    });
+
+    test('after Enter it asks until the server was looked at again: a program may run by now', async () => {
+      const [id = ''] = panes().map((pane) => pane ?? '');
+      const look = async (at: number): Promise<void> => {
+        const { vitals } = it.stage().deck.box('home/box-1') ?? {};
+        if (vitals === undefined) expect.unreachable('box-1 has numbers');
+        it.stage().setBox('home/box-1', { vitals: { ...vitals, at } });
+        await it.settle();
+      };
+      expect(it.stage().watched()).toContain('home/box-1');
+      task.fake.terminals.at(-2)?.input('bun run build\r');
+      const closed = it.asked('session.close').length;
+      // The first look may have begun before the key.
+      for (const at of [1, 2]) {
+        task.hold('X');
+        await it.until(() => it.page().find('dialog') !== null);
+        expect(it.text('dialog')).toContain('What runs in it ends.');
+        await it.press('Keep it');
+        await it.until(() => it.page().find('dialog') === null);
+        await look(at);
+      }
+      expect(it.asked('session.close')).toHaveLength(closed);
+      expect(panes()).toEqual([id]);
     });
 
     test('one at its prompt closes at a press; where something runs it asks', async () => {

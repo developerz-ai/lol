@@ -1284,9 +1284,15 @@ void ReplDesk::usage() {
                             t.model));
         }
     }
-    if (const auto account = session_.account(); !account.empty()) {
+    const auto provider = session_.models().provider_of(session_.model());
+    const bool answered = session_.models().read_account(provider);
+    if (const auto account = session_.account(); account.empty()) {
+        if (!answered) {
+            lines.push_back(
+                std::format(" account  {} · not known yet, ask again in a moment", provider));
+        }
+    } else {
         lines.push_back(" account  " + account);
-        const auto provider = session_.models().provider_of(session_.model());
         if (const auto reading = session_.account_reading(provider);
             reading && !reading->sources.empty()) {
             auto pool = source_facts(reading->sources);

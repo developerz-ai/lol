@@ -651,6 +651,112 @@ TEST_CASE("edit: whitespace rung shifts new by the file's indentation, or refuse
     CHECK(slurp(h.dir, "d.py") == "def f():\n    return 1\n");
 }
 
+TEST_CASE("edit: a loose match writes no line anew that the model left as it was",
+          "[tools][edit]") {
+    // `old` quoted with other blanks took the file's along: a string lost a space, a Markdown line
+    // its break, a table its columns.
+    ToolHarness h;
+
+    struct Case {
+        std::string_view file;
+        std::string_view old;
+        std::string_view with;
+        std::string_view after; // empty: refused, with the file's line
+    };
+
+    const std::vector<Case> cases{
+        {"print(\"a  b\")\nfoo()\n",
+         "print(\"a b\")\nfoo()\n",
+         "print(\"a b\")\nbar()\n",
+         "print(\"a  b\")\nbar()\n"},
+        {"line one  \nline two\n",
+         "line one\nline two",
+         "line one\nline 2",
+         "line one  \nline 2\n"},
+        {"| a    | b  |\n| c    | d  |\nend\n",
+         "| a | b |\n| c | d |\n",
+         "| a | b |\n| c | e |\n",
+         "| a    | b  |\n| c    | e  |\nend\n"},
+        // Between two changes, in a line that goes one deeper, in one that moves.
+        {"a = 1\ns = \"x  y\"  \nb = 1\n",
+         "a = 1\ns = \"x y\"\nb = 1\n",
+         "a = 2\ns = \"x y\"\nb = 2\n",
+         "a = 2\ns = \"x  y\"  \nb = 2\n"},
+        {"s = \"a  b\"\nt()\n",
+         "s = \"a b\"\nt()\n",
+         "if x:\n    s = \"a b\"\n    t()\n",
+         "if x:\n    s = \"a  b\"\n    t()\n"},
+        {"p(\"a  b\")\nq()\n", "p(\"a b\")\nq()\n", "q()\np(\"a b\")\n", "q()\np(\"a  b\")\n"},
+        {"\tp(\"a  b\")\n\tq()\n",
+         "    p(\"a b\")\n    q()\n",
+         "    p(\"a b\")\n    r()\n",
+         "\tp(\"a  b\")\n\tr()\n"},
+        // In a line that changes: before and after the change, with a new line above it.
+        {"x  = f(1)  # one\n",
+         "x = f(1) # one\n",
+         "# note\nx = f(2) # one\n",
+         "# note\nx  = f(2)  # one\n"},
+        // The change takes the blanks in and `new` repeats them: nobody can say which are meant.
+        {"log(\"a  b\", 1)\n", "log(\"a b\", 1)\n", "say(\"a b\", 2)\n", ""},
+        {"x()\ns = \"a  b\"\n", "x()\ns = \"a b\"\n", "t = [\"a b\", 1]\n", ""},
+        // It repeats nothing of them.
+        {"log(\"a  b\", 1)\n", "log(\"a b\", 1)\n", "pass\n", "pass\n"},
+        {"\u201ca\u201d\nx = 1\n\u201cb\u201d\ny = 1\n",
+         "\"a\"\nx = 1\n\"b\"\ny = 1\n",
+         "\"a\"\nx = 2\n\"b\"\ny = 2\n",
+         "\u201ca\u201d\nx = 2\n\u201cb\u201d\ny = 2\n"},
+    };
+    for (const auto& c : cases) {
+        const auto p = put(h.dir, "a.txt", c.file);
+        read_it(h, p);
+        const auto r = h.call(lol::tools::edit_tool(), one_edit(p, c.old, c.with));
+        INFO(c.file << "->\n" << c.with << "=>\n" << r.content);
+        CHECK(r.is_error == c.after.empty());
+        CHECK(slurp(h.dir, "a.txt") == (c.after.empty() ? c.file : c.after));
+        CHECK((!r.is_error || has(r.content, "a  b")));
+    }
+}
+
+TEST_CASE("edit: an old that an all:true edit writes in many places is not unique",
+          "[tools][edit]") {
+    // [{foo -> bar, all}, {bar -> baz}] on three `foo` gave three `baz`.
+    ToolHarness h;
+    const auto p = put(h.dir, "a.txt", "foo\nfoo\nfoo\n");
+    read_it(h, p);
+    json::object second{{"old", "bar"}, {"new", "baz"}};
+    const auto call = [&] {
+        return h.call(
+            lol::tools::edit_tool(),
+            json::object{{"path", p.string()},
+                         {"edits",
+                          json::array{json::object{{"old", "foo"}, {"new", "bar"}, {"all", true}},
+                                      second}}});
+    };
+    auto r = call();
+    INFO(r.content);
+    CHECK(r.is_error);
+    CHECK(has(r.content, "all:true"));
+    CHECK(slurp(h.dir, "a.txt") == "foo\nfoo\nfoo\n");
+    second["all"] = true;
+    r = call();
+    CHECK_FALSE(r.is_error);
+    CHECK(slurp(h.dir, "a.txt") == "baz\nbaz\nbaz\n");
+}
+
+TEST_CASE("edit: a regex finds the first line of a file with a BOM", "[tools][edit]") {
+    ToolHarness h;
+    (void)put(h.dir, "a.cs", "\xEF\xBB\xBFusing A;\r\nusing B;\r\n");
+    const auto r = h.call(
+        lol::tools::edit_tool(),
+        json::object{
+            {"path", "a.cs"},
+            {"edits",
+             json::array{json::object{{"old", "^using"}, {"new", "import"}, {"regex", true}}}}});
+    INFO(r.content);
+    CHECK_FALSE(r.is_error);
+    CHECK(slurp(h.dir, "a.cs") == "\xEF\xBB\xBFimport A;\r\nimport B;\r\n");
+}
+
 TEST_CASE("edit: an old that an earlier edit of the call writes changes what that one writes",
           "[tools][edit]") {
     // Seen in a run: edit 2 replaced a part of the test edit 1 had just added, and both were lost.

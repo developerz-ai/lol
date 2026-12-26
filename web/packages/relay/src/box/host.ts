@@ -263,7 +263,7 @@ export class Host implements BoxHost {
       this.#line.open();
       return;
     }
-    this.#become(this.#steps.fresh() ? 'setup' : 'online', 'done');
+    this.#become(this.#steps.fresh() ? 'setup' : 'connecting', 'done');
     // First of all, also before a setup: from here on a session can start, and waits for this.
     this.syncProviders();
     this.#listen();
@@ -335,7 +335,11 @@ export class Host implements BoxHost {
   #hear(what: Seen, size: number): void {
     this.#listen();
     if (!this.#sessions.hear(what, size)) this.#line.letGo(TOO_LOUD);
-    if (what.t === 'ready') this.#ready.resolve();
+    if (what.t === 'ready') {
+      this.#ready.resolve();
+      // Not before: the sessions of a box that is online are taken for all it has.
+      if (this.#state === 'connecting') this.#become('online', 'done');
+    }
     if (what.t === 'oom') this.#keeper.oom(what.name);
     if (what.t !== 'vitals') return;
     this.#vitals = { at: Date.now(), ...what.vitals };

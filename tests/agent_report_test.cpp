@@ -86,6 +86,84 @@ TEST_CASE("report: a later whole report that still names everything takes its pl
     CHECK(joined({kWhole, kLater}) == kLater);
 }
 
+TEST_CASE("report: one about a part gives way to a newer one about it, the whole one stays",
+          "[agent][run]") {
+    // Seen: the whole report and its deferral went with the part, and the user read `none`.
+    const auto whole = std::format("{}\nDeferred: the migration is not run", kWhole);
+    const auto part = [](std::string_view what) {
+        return std::format("{} refused now.\nChanged: src/api/parse.cpp\nVerified: make test → 0\n"
+                           "Deferred: none",
+                           what);
+    };
+    CHECK(joined({whole, part("NaN is"), part("NaN and Inf are")}) ==
+          std::format("{}\n\nReported before that:\n{}", part("NaN and Inf are"), whole));
+    // And one of the whole run leaves out the older of its kind, not the part it does not name.
+    const std::string anew = "Search is live, and fast.\nChanged: src/api/search.cpp, "
+                             "docs/search.md\nVerified: make test → 0\nPRs: #12 merged";
+    CHECK(joined({kWhole, part("NaN is"), anew}) ==
+          std::format("{}\n\nReported before that:\n{}", anew, part("NaN is")));
+}
+
+TEST_CASE("report: one that names no file is replaced only by its own words", "[agent][run]") {
+    constexpr std::string_view kFirst =
+        "Sign-in needs a token now.\nChanged: the login route, its docs\nVerified: the whole "
+        "suite, "
+        "green\nDeferred: old sessions are not migrated: everybody has to sign in again";
+    constexpr std::string_view kPart =
+        "The error for a bad token says what to do now.\nChanged: the wording of one error\n"
+        "Verified: the whole suite, green\nDeferred: none";
+    CHECK(joined({kFirst, kPart}) == std::format("{}\n\nReported before that:\n{}", kPart, kFirst));
+    const std::string again = std::format("{}. The error says so, too.", kFirst);
+    CHECK(joined({kFirst, again}) == again);
+}
+
+TEST_CASE("report: what was deferred or warned of is never lost, only said again", "[agent][run]") {
+    constexpr std::string_view kNone = "Search is live.\nChanged: search.cpp, search.md\nVerified: "
+                                       "#12, make test → 0\nDeferred: none";
+    const auto left = [&](std::string_view first, std::string_view then) {
+        const auto text = joined({first, then});
+        REQUIRE(text.starts_with(then));
+        return text.substr(then.size());
+    };
+    const auto with = [](std::string_view more) {
+        return std::format("Search is there.\nChanged: search.cpp, search.md\nVerified: #12\n{}",
+                           more);
+    };
+    constexpr std::string_view kHead = "\nDeferred or warned of earlier, and not named since: ";
+    using Pair = std::pair<std::string_view, std::string_view>;
+    for (const auto& [said, stays] :
+         {Pair{"Deferred: the old sessions are not migrated; set FEE_MODE first",
+               "the old sessions are not migrated; set FEE_MODE first"},
+          Pair{"## Deferred\n\n- the docs\n- macOS has no\n  runner\n\n## Next\nship it",
+               "the docs; macOS has no runner"},
+          Pair{"Deferred: none, but the docs", "none, but the docs"},
+          Pair{"Deferred: nonexistent keys pass", "nonexistent keys pass"},
+          Pair{"Deferred:\n- **macOS**: no runner\n- src/**/x: a **slow** one",
+               "macOS: no runner; src/**/x: a **slow** one"},
+          Pair{"Deferred: none\n**Warning:** restart the workers", "Warning: restart the workers"},
+          Pair{"Warning:\nrestart the workers\nNext: nothing", "restart the workers"},
+          Pair{"Next: you have to restart the workers", "you have to restart the workers"}}) {
+        CHECK(left(with(said), kNone) == std::format("{}{}", kHead, stays));
+    }
+    for (const std::string_view nothing : {"Deferred: none",
+                                           "Deferred: Nothing.",
+                                           "Deferred: none (all of it is in)",
+                                           "Deferred: not stated",
+                                           "Next: tell the team"}) {
+        CHECK(left(with(nothing), kNone).empty());
+    }
+
+    // Said again in other words, or done: no line. Said of something else in the same words: one.
+    const auto first = with("Deferred: the migration of the old sessions is not run");
+    CHECK(left(first, with("Deferred: sessions: the migration has to run")).empty());
+    CHECK(left(first, with("Assumed: the migration of old sessions may run now")).empty());
+    CHECK(left(with("Deferred: the docs are not written"), with("The tests are not flaky."))
+              .ends_with(": the docs are not written"));
+    // It stays however many reports follow, and with what was added to the older one.
+    CHECK(joined({first, "Note: the key is old.", kNone, with("Deferred: nothing")})
+              .ends_with("the migration of the old sessions is not run; Note: the key is old"));
+}
+
 TEST_CASE("report: what the judge sent back stands, whatever its form", "[agent][run]") {
     // As a cheap model wrote it on a real run: no `Changed`, no `Verified`.
     constexpr std::string_view kFree =

@@ -115,6 +115,10 @@ export interface Care {
   readonly lastClean?: { readonly at: Millis; readonly freed: number; readonly auto: boolean };
 }
 
+/**
+ * `online`: all its sessions were told before this was, and `session.gone` for those that ended
+ * meanwhile. Until then the list may lack some. An older relay says it as soon as it is connected.
+ */
 export type BoxState = 'connecting' | 'setup' | 'online' | 'offline' | 'refused';
 
 export interface Box {

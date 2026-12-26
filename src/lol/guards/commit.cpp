@@ -139,7 +139,13 @@ std::vector<std::string> pushed_revs(std::span<const std::string> args) {
     return revs;
 }
 
-// Is there a `git commit` or a `git push` in `w` from word `from` on? Its words, `git` first.
+// `$G`, `"$@"`: what it names, only the shell knows.
+bool in_variable(std::string_view word) {
+    return word.starts_with('$') || word.starts_with('`');
+}
+
+// Is there a `git commit` or a `git push` in `w` from word `from` on, or a `git $x` that may be
+// one? Its words, `git` first.
 std::span<const std::string> stop_in(std::span<const std::string> w, std::size_t from) {
     for (auto k = from; k < w.size(); ++k) {
         if (basename(w[k]) != "git") {
@@ -147,7 +153,7 @@ std::span<const std::string> stop_in(std::span<const std::string> w, std::size_t
         }
         const Words called(w.begin() + static_cast<std::ptrdiff_t>(k), w.end());
         const auto g = git_call(called, {});
-        if (g && (g->sub == "commit" || g->sub == "push")) {
+        if (g && (g->sub == "commit" || g->sub == "push" || in_variable(g->sub))) {
             return w.subspan(k);
         }
     }
@@ -260,12 +266,21 @@ bool can_name(std::string_view word) {
     });
 }
 
+// What find_stops finds: the stops, and the programs that may call git where a variable holds
+// what they run (`G=git; $G push`, `run() { "$@"; }; run git push`). Once the shell has filled it
+// in, the function by that name is what it calls.
+struct Stops {
+    GitStops sure{};
+    std::vector<std::string> maybe{};
+};
+
 // `outer`: the variables of the line that `command` is a `"$(…)"` of.
 void find_stops(std::string_view command,
                 int depth,
                 const Names& outer,
                 const config::Scrubber* known,
-                GitStops& out) {
+                Stops& found) {
+    auto& out = found.sure;
     constexpr int kDeepest = 3;
     const auto parsed = parse_commands(command);
     auto names = names_set(parsed);
@@ -273,7 +288,7 @@ void find_stops(std::string_view command,
     for (std::size_t at = 0; at < parsed.commands.size() && out.refusal.empty(); ++at) {
         const auto& w = parsed.commands[at];
         if (!parsed.inside[at].empty() && depth < kDeepest) { // in a subshell, functions and all
-            find_stops(parsed.inside[at], depth + 1, names, known, out);
+            find_stops(parsed.inside[at], depth + 1, names, known, found);
         }
         const auto i = program_index(w);
         if (i >= w.size() || !out.refusal.empty()) {
@@ -282,7 +297,7 @@ void find_stops(std::string_view command,
         const std::span words(w);
         const auto program = basename(w[i]);
         if (program == "eval" && depth < kDeepest) { // in this very shell
-            find_stops(inner_line(parsed, at, i), depth + 1, {}, known, out);
+            find_stops(inner_line(parsed, at, i), depth + 1, {}, known, found);
             continue;
         }
         const bool passes = program == "command" || program == "builtin" || program == "exec";
@@ -292,15 +307,21 @@ void find_stops(std::string_view command,
             if (line.empty() || depth == kDeepest) {
                 continue;
             }
-            GitStops inner;
-            find_stops(line, depth + 1, {}, known, inner);
+            Stops in_shell;
+            find_stops(line, depth + 1, {}, known, in_shell);
+            auto& inner = in_shell.sure;
+            const bool exports = basename(w[k]) == "bash" && program != "sudo";
+            if (exports && !in_shell.maybe.empty()) {
+                out.in_shells = true;
+                std::ranges::move(in_shell.maybe, std::back_inserter(found.maybe));
+            }
             if (inner.programs.empty() && inner.refusal.empty()) {
                 continue;
             }
-            const bool stops = basename(w[k]) == "bash" && program != "sudo" &&
-                               std::ranges::none_of(inner.programs, [](const std::string& name) {
-                                   return name.contains('/'); // no function to export
-                               });
+            const bool stops =
+                exports && std::ranges::none_of(inner.programs, [](const std::string& name) {
+                    return name.contains('/'); // no function to export
+                });
             if (inner.refusal.empty() && !stops) {
                 inner.refusal = std::format(
                     "not run: lol reads what `git commit` takes and `git push` sends right before "
@@ -313,7 +334,17 @@ void find_stops(std::string_view command,
             std::ranges::move(inner.programs, std::back_inserter(out.programs));
         }
         const auto stop = program == "git" || runner ? stop_in(words, i) : words.first(0);
-        if (stop.empty() || !out.refusal.empty()) {
+        const auto g = git_call(Words(stop.begin(), stop.end()), {});
+        if (const auto k = command_index(w);
+            (g && in_variable(g->sub)) || (!g && k < w.size() && in_variable(w[k]))) {
+            if (!g && k == i) {
+                found.maybe.emplace_back("git");
+            } else if (!passes && can_name(w[i]) && (runner || program == "git")) {
+                found.maybe.push_back(w[i]);
+            }
+            continue;
+        }
+        if (!g || !out.refusal.empty()) {
             continue;
         }
         if (passes || !can_name(w[i])) {
@@ -324,8 +355,7 @@ void find_stops(std::string_view command,
             continue;
         }
         out.programs.push_back(w[i]);
-        const auto g = git_call(Words(stop.begin(), stop.end()), {});
-        if (g && g->sub == "commit") {
+        if (g->sub == "commit") {
             out.refusal = message_refusal(parsed, at, w.size() - g->args.size(), names, known);
         }
     }
@@ -334,8 +364,18 @@ void find_stops(std::string_view command,
 } // namespace
 
 GitStops git_stops(std::string_view command, const config::Scrubber* known) {
-    GitStops out;
-    find_stops(command, 0, {}, known, out);
+    // A `$G` may be any of these.
+    static constexpr std::array<std::string_view, 3> kPaths{
+        "/usr/bin/git", "/usr/local/bin/git", "/opt/homebrew/bin/git"};
+    Stops found;
+    find_stops(command, 0, {}, known, found);
+    auto& out = found.sure;
+    if (!found.maybe.empty() && (command.contains("commit") || command.contains("push"))) {
+        if (!out.in_shells && std::ranges::contains(found.maybe, "git")) { // none to export
+            out.programs.insert(out.programs.end(), kPaths.begin(), kPaths.end());
+        }
+        std::ranges::move(found.maybe, std::back_inserter(out.programs));
+    }
     std::ranges::sort(out.programs);
     const auto same = std::ranges::unique(out.programs);
     out.programs.erase(same.begin(), same.end());

@@ -23,6 +23,10 @@ void append(std::string& out, char32_t cp);
 // Whether `s` has a character that terminals do not agree on how wide it is.
 [[nodiscard]] bool uncertain(std::string_view s) noexcept;
 
+// Whether every terminal gives this one character the columns that `width` does: not a sign that is
+// wide only since a late Unicode (`☰`) or in some fonts (`㉏`), nor a letter with marks on it.
+[[nodiscard]] bool same_everywhere(std::string_view glyph) noexcept;
+
 // `s` cut to at most `max` columns; a cut ends in `…`. Plain text only (no escapes).
 [[nodiscard]] std::string truncate(std::string_view s, std::size_t max);
 
@@ -73,10 +77,8 @@ wrap_line(std::string_view s, std::size_t cols, std::size_t indent);
 // whole.
 [[nodiscard]] std::string overprinted(std::string_view s);
 
-// The end of `s` that can fill its last `rows` rows of `cols` columns: no more than `rows` lines
-// and rows × cols × 4 bytes (the most a row's characters take), starting where a character
-// starts. What a preview of a growing text needs, at a cost that does not grow with it.
-[[nodiscard]] std::string_view tail_rows(std::string_view s, std::size_t rows, std::size_t cols);
+// `row` without the blanks it ends in, those under a colour too: a copy would have them.
+[[nodiscard]] std::string without_end_blanks(std::string_view row);
 
 // Splits on '\n'; a trailing newline does not add an empty last line.
 [[nodiscard]] std::vector<std::string_view> lines(std::string_view s);

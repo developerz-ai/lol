@@ -13,12 +13,14 @@ type Runs = Pick<Line, 'run'>;
 const script = `exec 3<&0\n${common}${githubScript}`;
 const CODE = /\b([A-Z0-9]{4}-[A-Z0-9]{4})\b/;
 const CODE_TIMEOUT_MS = 60_000;
+/** gh says some lines. What goes on and on is not gh. */
+const MAX_SAID = 64 * 1024;
 
 /** `null` when it is not signed in there. */
 export const readToken = async (line: Runs): Promise<string | null> => {
   const ran = await line.run(script, { args: ['token'] });
   const token = ran.out.trim();
-  return ran.code === 0 && /^\S+$/.test(token) ? token : null;
+  return ran.code === 0 && /^\S{1,500}$/.test(token) ? token : null;
 };
 
 /** The `github` step: as it is, or signed in with `token`. */
@@ -45,7 +47,8 @@ export const startLogin = async (line: Pick<Line, 'terminal'>): Promise<Login> =
   const done = Promise.withResolvers<boolean>();
   let text = '';
   let answered = 0;
-  const timer = setTimeout(() => {
+  const giveUp = (): void => {
+    text = '';
     code.reject(
       refuse(
         'no_code',
@@ -54,11 +57,13 @@ export const startLogin = async (line: Pick<Line, 'terminal'>): Promise<Login> =
       ),
     );
     channel.close();
-  }, CODE_TIMEOUT_MS);
+  };
+  const timer = setTimeout(giveUp, CODE_TIMEOUT_MS);
   let status: number | null = null;
   channel.on('data', (bytes: Buffer) => {
     // biome-ignore lint/suspicious/noControlCharactersInRegex: the colours of a terminal
     text += bytes.toString('utf8').replace(/\x1b\[[\d;?]*[A-Za-z]/g, '');
+    if (text.length > MAX_SAID) return giveUp();
     const found = CODE.exec(text)?.[1];
     if (found !== undefined) {
       clearTimeout(timer);

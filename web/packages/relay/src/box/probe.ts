@@ -3,7 +3,7 @@ import type { Problem, Proc, SessionKind, Vitals } from '@web/protocol';
 import { makeBudget } from './bounds';
 import { makeLines } from './lines';
 import type { State } from './read';
-import { type Fields, fields, list, number, parse, readState, short, text } from './read';
+import { type Fields, fields, list, MAX_PATH, number, parse, readState, short, text } from './read';
 import common from './scripts/common.sh' with { type: 'text' };
 import awk from './scripts/probe.awk' with { type: 'text' };
 import script from './scripts/probe.sh' with { type: 'text' };
@@ -71,7 +71,7 @@ const MAX_LINE = 128 * 1024;
 const BYTES = { atOnce: 4 * 1024 * 1024, aSecond: 64 * 1024 };
 const LINES = { atOnce: 2000, aSecond: 50 };
 const MAX_OTHERS = 100;
-const [NAME, WORDS, PATH] = [300, 4000, 4096];
+const [NAME, WORDS] = [300, 4000];
 const MAX_TOP = 5;
 
 /** Why a server is let go that does not stop talking. */
@@ -86,7 +86,7 @@ const ID = /^[a-z0-9]{1,40}$/;
 export const readMeta = (value: unknown): Meta | null => {
   const raw = fields(value);
   const dir = text(raw?.dir);
-  if (raw === null || dir === null || dir.length > PATH) return null;
+  if (raw === null || dir === null || dir.length > MAX_PATH) return null;
   return {
     v: 1,
     kind: raw.kind === 'shell' ? 'shell' : 'lol',
@@ -137,7 +137,7 @@ const readOther = (value: unknown): readonly Other[] => {
     : [
         {
           name,
-          path: short(raw.path, PATH) ?? '',
+          path: short(raw.path, MAX_PATH) ?? '',
           cmd: short(raw.cmd, NAME) ?? '',
           created: number(raw.created),
         },
@@ -150,7 +150,7 @@ export const readSeen = (line: string): Seen | null => {
   const id = text(raw?.id) ?? '';
   switch (raw?.t) {
     case 'home':
-      return { t: 'home', home: short(raw.home, PATH) ?? '/' };
+      return { t: 'home', home: short(raw.home, MAX_PATH) ?? '/' };
     case 'ready':
       return { t: 'ready' };
     case 'vitals':
@@ -163,7 +163,7 @@ export const readSeen = (line: string): Seen | null => {
       return ID.test(id) ? { t: 'gone', id } : null;
     case 'front':
       return ID.test(id)
-        ? { t: 'front', id, dir: short(raw.dir, PATH) || null, runs: short(raw.runs, NAME) }
+        ? { t: 'front', id, dir: short(raw.dir, MAX_PATH) || null, runs: short(raw.runs, NAME) }
         : null;
     case 'session': {
       const meta = readMeta(raw.meta);

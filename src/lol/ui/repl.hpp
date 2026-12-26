@@ -209,6 +209,8 @@ public:
     // It draws (Screen::editor_draws, with what that returns), and it has drawn.
     [[nodiscard]] std::size_t on_draw(std::string_view input, std::size_t rows);
     void on_drawn(std::size_t rows, Cell cursor);
+    // What on_key() said to `key` is about to be done.
+    void after_key(long key, KeyAction action, std::string_view input);
     // The terminal's answer to where the cursor is.
     void on_cursor(std::size_t row);
     // ReplOptions::wake is readable: true when a line came, for which the editor has to stop.
@@ -230,6 +232,7 @@ private:
     ReplHandler& handler_;
     Pastes& pastes_;
     ReplOptions options_;
+    bool editing_; // can_edit() this terminal
     mutable std::mutex mutex_;
     CompletionSource source_;
     std::optional<std::chrono::steady_clock::time_point> quit_armed_;
@@ -240,6 +243,7 @@ private:
     bool typing_ = false;               // by hand: not from the history, the queue or a paste
     bool entered_ = false;              // replacement_ is the line entered
     std::optional<std::string> sent_;   // the line the editor stopped for; the draft stays its own
+    std::optional<std::string> ending_; // the input the editor is about to draw last
     std::optional<Error> screen_error_; // a failed screen write inside an isocline callback
 };
 

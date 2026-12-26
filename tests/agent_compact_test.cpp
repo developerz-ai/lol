@@ -2026,7 +2026,9 @@ TEST_CASE("summary: the pictures of a cached conversation stay in it", "[agent][
                 spec,
                 Services{m, t, o, d.path(), d.path(), nullptr, nullptr, &compactor, nullptr});
             (void)co_await agent.run("look at a.png");
-            REQUIRE(co_await agent.compact_now());
+            // Never co_await inside the macro: GCC 14 awaits it twice (catchorg/Catch2#2925).
+            const auto compacted = co_await agent.compact_now();
+            REQUIRE(compacted);
         }(ex, model, tools, obs, dir);
     });
     const auto reqs = model.requests();

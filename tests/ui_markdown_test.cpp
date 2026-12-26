@@ -446,6 +446,16 @@ TEST_CASE("ui markdown: a fence at the margin ends the item or the table above i
           V{"a", "─", "b", "", "make"});
 }
 
+TEST_CASE("ui markdown: a table's row whose last cells are empty ends in no blank", "[ui]") {
+    for (const bool color : {false, true}) {
+        const auto rows = render_markdown(
+            "| a | b | c |\n|---|---|---|\n| one |  |  |\n| two | x | y |\n", 60, {.color = color});
+        REQUIRE(rows.size() == 4);
+        CHECK(text::strip_ansi(rows[2]) == "one │   │");
+        CHECK(text::strip_ansi(rows[3]) == "two │ x │ y");
+    }
+}
+
 TEST_CASE("ui markdown: a long code block is never held or rendered again", "[ui]") {
     MarkdownStream stream{80, Style{.color = true}};
     std::size_t lines = stream.feed("```cpp\n").size();

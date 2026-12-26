@@ -76,6 +76,8 @@ export class Relay implements RelayLink {
   /** As the relay sent them, by its own ids: what is kept for the next visit. */
   readonly #boxes = new Map<string, Box>();
   readonly #sessions = new Map<string, Session>();
+  /** Sessions this relay has not spoken of since it began, of servers it has yet to look at. */
+  readonly #unsure = new Set<string>();
   #kept: { readonly name: string; readonly info: RelayInfo | null; readonly seenAt: number | null };
   me: Me | undefined;
 
@@ -114,7 +116,7 @@ export class Relay implements RelayLink {
     });
     const { connection } = this;
     this.followers = new Followers({
-      online: (session) => this.#owns(session) && connection.online && !this.#resting,
+      online: (session) => this.#knows(session) && connection.online && !this.#resting,
       open: (session, from) =>
         connection.call('session.open', {
           session: wireId(session),
@@ -124,7 +126,7 @@ export class Relay implements RelayLink {
         void connection.call('session.leave', { session: wireId(session) }).catch(quiet),
     });
     this.terminals = new Terminals({
-      online: () => connection.online && !this.#resting,
+      online: (session) => this.#knows(session) && connection.online && !this.#resting,
       open: (session, cols, rows) =>
         connection.call('term.open', { session: wireId(session), cols, rows }),
       size: (term, cols, rows) =>
@@ -209,8 +211,12 @@ export class Relay implements RelayLink {
   }
 
   putSession(session: Session): void {
+    const again = this.#unsure.has(session.id);
     this.#putSession(session);
     this.#in.changed();
+    if (!again) return;
+    this.followers.reopen(deckId(this.id, session.id));
+    this.terminals.reopen();
   }
 
   dropBox(id: string): void {
@@ -219,10 +225,12 @@ export class Relay implements RelayLink {
     this.#in.tables.boxes.drop(at);
     this.#in.tables.vitals.drop(at);
     this.#in.tables.history.drop(at);
+    this.#sure(id);
     this.#in.changed();
   }
 
   dropSession(id: string): void {
+    this.#unsure.delete(id);
     if (!this.#sessions.delete(id)) return;
     this.#in.tables.sessions.drop(deckId(this.id, id));
     this.#in.changed();
@@ -267,8 +275,7 @@ export class Relay implements RelayLink {
   #resting = false;
 
   #takeUp(): void {
-    if (this.#resting) return;
-    this.followers.reopen((session) => this.#owns(session));
+    this.followers.reopen();
     this.terminals.reopen();
   }
 
@@ -277,8 +284,9 @@ export class Relay implements RelayLink {
     void this.connection.call('box.watch', { boxes: this.#in.watched() }).catch(quiet);
   }
 
-  #owns(id: string): boolean {
-    return id.startsWith(`${this.id}/`);
+  /** Asked for one it has yet to read, a relay would say that there is none. */
+  #knows(id: string): boolean {
+    return id.startsWith(`${this.id}/`) && !this.#unsure.has(wireId(id));
   }
 
   #become(state: RelayState, why?: Problem): void {
@@ -327,6 +335,7 @@ export class Relay implements RelayLink {
   }
 
   #putSession(session: Session): void {
+    this.#unsure.delete(session.id);
     this.#sessions.set(session.id, session);
     const mine = sessionIn(this.id, session);
     this.#in.tables.sessions.put(mine.id, mine);
@@ -336,7 +345,15 @@ export class Relay implements RelayLink {
     const boxes = new Set(snapshot.boxes.map((box) => box.id));
     const sessions = new Set(snapshot.sessions.map((session) => session.id));
     for (const id of [...this.#boxes.keys()]) if (!boxes.has(id)) this.dropBox(id);
-    for (const id of [...this.#sessions.keys()]) if (!sessions.has(id)) this.dropSession(id);
+    // One that was just started knows its servers before their sessions, and those go on.
+    const unread = new Set(
+      snapshot.boxes.filter(({ state }) => state !== 'online').map(({ id }) => id),
+    );
+    for (const { id, box } of [...this.#sessions.values()]) {
+      if (sessions.has(id)) continue;
+      if (unread.has(box)) this.#unsure.add(id);
+      else this.dropSession(id);
+    }
     for (const box of snapshot.boxes) this.#putBox(box);
     for (const session of snapshot.sessions) this.#putSession(session);
     this.me = snapshot.me;
@@ -354,16 +371,30 @@ export class Relay implements RelayLink {
     });
   }
 
+  /**
+   * A look at a server that is online told its sessions first: what was not told by now is over.
+   * Not when it becomes online: an older relay says that before it has read them.
+   */
+  #sure(box: string): void {
+    for (const id of [...this.#unsure]) {
+      if (this.#sessions.get(id)?.box === box) this.dropSession(id);
+    }
+  }
+
   #hear(push: Push): void {
     switch (push.t) {
-      case 'box':
+      case 'box': {
+        const before = this.#boxes.get(push.box.id)?.state;
         this.putBox(push.box);
+        if (push.box.state === 'online' && before !== 'online') this.followers.retry();
         break;
+      }
       case 'box.gone':
         this.dropBox(push.box);
         break;
       case 'vitals':
         this.#putVitals(deckId(this.id, push.box), push.vitals);
+        if (this.#boxes.get(push.box)?.state === 'online') this.#sure(push.box);
         this.#seen();
         break;
       case 'session':

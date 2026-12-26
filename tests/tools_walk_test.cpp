@@ -588,6 +588,11 @@ TEST_CASE("walk: an .ignore file hides like .gitignore and wins over it", "[tool
     (void)put(t, "sub/a.txt", "x");
     (void)put(t, "sub/.ignore", "a.txt\n");
     CHECK(walked(t / "sub") == std::vector<std::string>{".ignore"});
+    // And .rgignore over both, wherever they lie.
+    (void)put(t, ".rgignore", "secret.txt\n!a.txt\n");
+    CHECK(
+        walked(t.path()) ==
+        std::vector<std::string>{".gitignore", ".ignore", ".rgignore", "sub/.ignore", "sub/a.txt"});
 }
 
 TEST_CASE("rules_for: a directory that git ignores is searched without what hides it",

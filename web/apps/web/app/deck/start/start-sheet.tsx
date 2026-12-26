@@ -123,16 +123,15 @@ export function StartSheet(props: StartSheetProps): JSX.Element {
       setTrouble(problemOf(error));
     }
   };
-  createEffect(
-    () => (online() ? boxId() : undefined),
-    (box) => {
-      if (box === undefined) return;
-      setDirs(undefined);
-      setTrouble(undefined);
-      setChosen(guess(box));
-      void readDirs(box);
-    },
-  );
+  // Another one, and not only looked at again: what was chosen stays while the relay talks.
+  const asked = createMemo(() => (online() ? boxId() : undefined));
+  createEffect(asked, (box) => {
+    if (box === undefined) return;
+    setDirs(undefined);
+    setTrouble(undefined);
+    setChosen(guess(box));
+    void readDirs(box);
+  });
 
   const type = (next: string): void => {
     setText(next);

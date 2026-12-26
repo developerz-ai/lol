@@ -531,6 +531,9 @@ TEST_CASE("models: one slow router holds no screen, and the others' accounts are
     CHECK(r.gauge.reading("home.router").has_value());
     CHECK(r.gauge.reading("lab.router").has_value());
     CHECK_FALSE(r.gauge.reading("work.router").has_value());
+    CHECK(models.read_account("home.router"));
+    CHECK(models.read_account("nobody")); // it has no account to wait for
+    CHECK_FALSE(models.read_account("work.router"));
     work.reset();
     blocking.join();
 }

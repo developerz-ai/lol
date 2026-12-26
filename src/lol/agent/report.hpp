@@ -26,9 +26,11 @@ namespace lol::agent {
 
 // What a run delivers over several closing replies (a judge's gap, mail after the report): one
 // text, the last state first.
-// - A report that is as whole as the one before takes its place, with everything said since: the
-//   judge reads it, so what the user gets is what was accepted.
-// - One about a part goes above it, as what it says is newer.
+// - A report that is as whole as one before takes its place, with everything said since: the judge
+//   reads it, so what the user gets is what was accepted. What that one deferred or warned of, and
+//   the new one does not name, stands below it in a line: it is never lost.
+// - One about a part goes above the others, as what it says is newer, and takes the place of an
+//   earlier one about that part alone.
 // - A word about one gap, or a report of a round that changed nothing, goes below it.
 // - An answer given again in other words is delivered once, as the later one has it, and a reply
 //   that stands word for word in what was said last adds nothing.
@@ -51,10 +53,15 @@ public:
     [[nodiscard]] bool kept() const { return whole_ || stands_; }
 
 private:
-    std::string text_;     // all of it
-    std::string standing_; // the report, or the answer, it opens with
-    std::string last_;     // what was said last
-    bool whole_ = false;   // standing_ is a final report
+    struct Part {
+        std::string said;    // a report, or an answer
+        std::string since{}; // and what was added to it
+    };
+
+    std::vector<Part> parts_; // the newest first
+    std::string text_;        // all of them
+    std::string last_;        // what was said last
+    bool whole_ = false;      // one of them is a final report
     bool stands_ = false;
 };
 

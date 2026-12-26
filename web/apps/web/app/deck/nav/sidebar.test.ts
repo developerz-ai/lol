@@ -67,6 +67,27 @@ describeStage(
       expect(await it.key(server, 'ArrowLeft', { altKey: true })).toBe(false);
     });
 
+    test('the list goes to the row in view once, and not again while its task works', async () => {
+      let moved = 0;
+      for (const each of it.page().all('aside nav a[data-row]')) {
+        Object.assign(each, {
+          scrollIntoView: () => {
+            moved += 1;
+          },
+        });
+      }
+      for (const percent of [58, 59, 60]) {
+        it.stage().set(TASK, { percent });
+        await it.settle();
+      }
+      expect(moved).toBe(0);
+      it.stage().nav.go({ at: 'session', session: 'home/3' });
+      await it.until(() => lit().join() === '#/session/home/3');
+      expect(moved).toBe(1);
+      it.stage().nav.go({ at: 'session', session: TASK });
+      await it.until(() => lit().join() === '#/session/home/1');
+    });
+
     test('each server starts a task or a terminal on itself, whatever is in view', async () => {
       await it.press('New task on box-2');
       expect(it.stage().nav.sheet()).toMatchObject({ name: 'start', box: 'home/box-2' });

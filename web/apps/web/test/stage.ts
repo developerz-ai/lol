@@ -59,13 +59,15 @@ const PATIENCE_MS = 4000;
 /** What the deck calls on elements beyond the micro-DOM, on the class all of them have. */
 const METHODS: Readonly<Record<string, (this: Element, ...given: never[]) => unknown>> = {
   closest(selector: string) {
-    // A tag, or a role.
+    // A tag, a role, or an attribute it has.
     const fits = selector.split(', ').map((one) => /^\[role="(.+)"\]$/.exec(one)?.[1] ?? one);
+    const has = fits.flatMap((one) => /^\[([\w-]+)\]$/.exec(one)?.[1] ?? []);
     return (
       [...within(this)].find(
         (node) =>
           fits.includes(node.nodeName.toLowerCase()) ||
-          fits.includes(node.getAttribute?.('role') ?? ''),
+          fits.includes(node.getAttribute?.('role') ?? '') ||
+          has.some((name) => node.hasAttribute?.(name)),
       ) ?? null
     );
   },

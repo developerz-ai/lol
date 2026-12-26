@@ -599,7 +599,10 @@ Searched search_file(const std::filesystem::path& p,
     }
     FileHits hits;
     try {
-        out.matches = search_text(content, matcher, context, hits, budget, out.more);
+        // As rg: the first line starts behind a BOM, where `^` finds it.
+        const std::string_view text = content;
+        const auto start = text.starts_with(kUtf8Bom) ? kUtf8Bom.size() : 0;
+        out.matches = search_text(text.substr(start), matcher, context, hits, budget, out.more);
     } catch (const std::runtime_error&) {
         out.what = Searched::What::too_complex; // Boost.Regex's own backtracking limit tripped
     }
@@ -995,16 +998,40 @@ by_walk(const search::GrepQuery& q, const Ctx& ctx) {
     });
 }
 
-// Is there a .gitignore below `cwd` and above `root`?
-bool ignores_between(const std::filesystem::path& cwd, const std::filesystem::path& root) {
-    std::error_code ec;
-    for (auto dir = root.parent_path(); dir != cwd && search::within(dir, cwd);
-         dir = dir.parent_path()) {
-        if (std::filesystem::exists(dir / ".gitignore", ec)) {
+bool any_of_files(const std::filesystem::path& dir, std::span<const char* const> names) {
+    return std::ranges::any_of(names, [&dir](const char* name) {
+        std::error_code ec;
+        return std::filesystem::exists(dir / name, ec);
+    });
+}
+
+// Whether rg goes by other ignore files above `root` than the walk does. In a repository (its top)
+// rg reads `.ignore` and `.rgignore` up to `/`, the walk none above the top. Outside one rg is told
+// of no file above its roots but the cwd's .gitignore (one it is given it reads as lying in the
+// cwd, where `/gen` is another file); the walk goes by all of them from the cwd on.
+bool rg_differs_above(const std::filesystem::path& root,
+                      const std::filesystem::path& cwd,
+                      const std::filesystem::path& top) {
+    const auto all = search::ignore_files();
+    const auto over_git = all.subspan(1);
+    if (!top.empty()) {
+        for (auto dir = top; dir != dir.root_path();) {
+            dir = dir.parent_path();
+            if (any_of_files(dir, over_git)) {
+                return true;
+            }
+        }
+        return false;
+    }
+    if (root == cwd || !search::within(root, cwd)) {
+        return false;
+    }
+    for (auto dir = root.parent_path(); dir != cwd; dir = dir.parent_path()) {
+        if (any_of_files(dir, all)) {
             return true;
         }
     }
-    return false;
+    return any_of_files(cwd, over_git);
 }
 
 asio::awaitable<std::expected<search::GrepFindings, std::string>>
@@ -1142,12 +1169,14 @@ grep_rg(const search::GrepQuery& q, const std::filesystem::path& rg, const Ctx& 
     if (roots.empty()) {
         co_return search::GrepFindings{}; // no prefix exists: nothing to search (rg would read .)
     }
-    // Outside a repository rg is told of no .gitignore above its roots but the cwd's: it reads one
-    // it is given as lying in the cwd, where `/gen` is another file. The walk takes them right.
-    if (!one_file && q.rules == search::Rules::all && search::enclosing_repo(q.root).empty() &&
+    const auto top = search::enclosing_repo(q.root);
+    if (!one_file && q.rules == search::Rules::all &&
         std::ranges::any_of(roots,
-                            [&q](const auto& root) { return ignores_between(q.cwd, root); })) {
-        co_return co_await by_walk(q, ctx);
+                            [&](const auto& root) { return rg_differs_above(root, q.cwd, top); })) {
+        if (roots.size() > 1 || roots.front() != top) {
+            co_return co_await by_walk(q, ctx);
+        }
+        argv.emplace_back("--no-ignore-parent"); // searched from its top, the repo has no others
     }
     argv.emplace_back("-e");
     argv.push_back(q.pattern);

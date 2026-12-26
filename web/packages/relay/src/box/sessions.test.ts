@@ -1,8 +1,9 @@
 import { afterAll, expect, setDefaultTimeout, test } from 'bun:test';
 import type { Session } from '@web/protocol';
 import { vitals } from '../testing/host';
+import { Sessions } from './sessions';
 import { quote } from './ssh/command';
-import { startBox, type TestBox } from './testing/box';
+import { makeNotes, startBox, type TestBox } from './testing/box';
 import { closeLeft } from './testing/sshd';
 
 // Each starts real processes, a login shell and tmux among them, on a machine that may be busy.
@@ -188,6 +189,21 @@ test('on a server so slow that a start takes seconds, one death is one restart',
   expect(await box.sshd.read('lol-args')).toBe('\n--resume=id:83\n');
 });
 
+test('a start whose name is taken there says so, and ends nothing', async () => {
+  await using box = await startBox();
+  const { id } = await box.sessions.start({ dir: DIR, kind: 'lol' });
+  await box.until(id, 'idle');
+  await box.sessions.talk.say(id, 'die');
+  await box.until(id, 'ended');
+  const name = id.split('.')[1];
+  await box.sshd.shell(`tmux -L lol new-session -d -s ${name} sleep 100`);
+  expect(await box.sessions.resume(id)).toMatchObject({
+    state: 'ended',
+    reason: expect.stringContaining('duplicate session'),
+  });
+  expect(await box.sshd.shell(`tmux -L lol has-session -t =${name} && echo there`)).toBe('there\n');
+});
+
 test('a resume waits until the lol of before is really gone', async () => {
   await using box = await startBox();
   const { id } = await box.sessions.start({ dir: DIR, kind: 'lol', line: '/goal x' });
@@ -308,6 +324,98 @@ test('a split starts where the other one is now, and neither ends with the other
   await type(box, first.id, 'exit');
   await box.untilGone(first.id);
   expect(box.gone).toEqual([first.id]);
+});
+
+test('a shell that broke is off the list, and a new one starts where it was', async () => {
+  await using box = await startBox();
+  const { id } = await box.sessions.start({ dir: '~', kind: 'shell' });
+  await type(box, id, 'cd workspace/acme/shop');
+  const { dir } = await box.until(id, ({ name }) => name === 'acme/shop');
+  await box.sessions.end(id);
+  const again = await box.sessions.start({ dir, kind: 'shell', like: id });
+  expect(again.name).toBe('acme/shop');
+});
+
+test('a split of a shell whose folder was deleted starts at home', async () => {
+  await using box = await startBox();
+  const { id } = await box.sessions.start({ dir: '~', kind: 'shell' });
+  await type(box, id, 'mkdir deep && cd deep && rmdir ../deep');
+  const { dir } = await box.until(id, (session) => session.dir.includes('deleted'));
+  const like = { dir, kind: 'shell', like: id } as const;
+  expect((await box.sessions.start(like)).name).toBe('~');
+  await box.sessions.end(id);
+  expect((await box.sessions.start(like)).name).toBe('~');
+  // Without one to go by, the folder was somebody's choice.
+  await expect(box.sessions.start({ dir, kind: 'shell' })).rejects.toThrow('not on the server');
+});
+
+test('a tmux that stands still holds up nobody', async () => {
+  await using box = await startBox();
+  await box.sshd.shell('tmux new-session -d -s work');
+  const sessions = await box.again();
+  const theirs = sessions.list().find(({ external }) => external)?.id ?? '';
+  const stand = async (tmux: string): Promise<Disposable> => {
+    const pid = Number(await box.sshd.shell(`${tmux} display-message -p '#{pid}'`));
+    process.kill(pid, 'SIGSTOP');
+    return { [Symbol.dispose]: () => void process.kill(pid, 'SIGCONT') };
+  };
+  {
+    using _ = await stand('tmux');
+    const shell = { dir: '~', kind: 'shell' } as const;
+    const both = [sessions.start({ ...shell, like: theirs }), sessions.start(shell)];
+    expect((await Promise.all(both)).map(({ name }) => name)).toEqual(['~', '~']);
+  }
+  using _ = await stand('tmux -L lol');
+  await expect(sessions.start({ dir: '~', kind: 'shell' })).rejects.toThrow('does not answer');
+  // A task waits in the queue, with nothing of it lost.
+  const task = await sessions.start({ dir: DIR, kind: 'lol', line: '/goal x' });
+  expect(task.state).toBe('queued');
+});
+
+test('a server that answers with anything but a folder is not believed', async () => {
+  const folder = `/${'a'.repeat(250_000)}`;
+  for (const out of [`\n${folder}`, `queued\n${folder}`, '\nelsewhere', '']) {
+    const kept = new Map<string, string>();
+    const told: string[] = [];
+    const sessions = new Sessions({
+      box: 'b1',
+      notes: makeNotes(kept),
+      limit: () => 2,
+      model: () => null,
+      run: () => Promise.resolve({ code: 0, out, err: '' }),
+      keep: () => true,
+      poke: () => undefined,
+      changed: (session) => void told.push(JSON.stringify(session)),
+      gone: () => undefined,
+    });
+    expect((await sessions.start({ dir: '/srv/shop', kind: 'lol' })).dir).toBe('/srv/shop');
+    expect([...kept.values(), ...told].join('').length).toBeLessThan(2000);
+  }
+});
+
+test('all a server says of its sessions is counted, and let go with them', () => {
+  let bytes = 0;
+  const sessions = new Sessions({
+    box: 'b1',
+    notes: makeNotes(),
+    limit: () => 2,
+    model: () => null,
+    run: () => Promise.reject(new Error('not asked')),
+    keep: (more) => {
+      bytes += more;
+      return bytes <= 10_000;
+    },
+    poke: () => undefined,
+    changed: () => undefined,
+    gone: () => undefined,
+  });
+  const other = { name: 'work', path: '/srv', cmd: 'vim', created: 1 };
+  expect(sessions.hear({ t: 'others', list: [other] }, 4000)).toBe(true);
+  expect(sessions.hear({ t: 'others', list: [] }, 100)).toBe(true);
+  expect(bytes).toBe(100);
+  expect(sessions.hear({ t: 'front', id: 'nobody', dir: '/srv', runs: null }, 4000)).toBe(true);
+  expect(bytes).toBe(100);
+  expect(sessions.hear({ t: 'others', list: [other] }, 20_000)).toBe(false);
 });
 
 test('a shell the user leaves is off the list by itself', async () => {

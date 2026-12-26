@@ -19,7 +19,9 @@
 #include <ranges>
 #include <span>
 #include <system_error>
+#include <unordered_set>
 #include <utility>
+#include <vector>
 
 namespace lol::tools::edit {
 
@@ -263,6 +265,94 @@ bool too_large(std::string_view text, Span s, std::string_view old) {
            span.size() > std::max(old.size() + 500, 4 * old.size());
 }
 
+constexpr std::size_t kNewLine = std::string_view::npos; // origins_of: a line that is in no `old`
+constexpr std::size_t kMaxPairs = 1UZ << 20;             // of changed lines compared, 8 MiB
+constexpr std::size_t kAlikeChars = 256;                 // of a line's start, and of its end
+
+// How alike two lines are: the same one above all, else by the characters their words share at
+// the start and at the end.
+std::uint64_t alike(std::string_view a, std::string_view b) {
+    if (a == b) {
+        return std::uint64_t{1} << 32U;
+    }
+    a = trim(a);
+    b = trim(b);
+    const auto most = std::min(a.size(), b.size());
+    std::size_t head = 0;
+    while (head < std::min(most, kAlikeChars) && a[head] == b[head]) {
+        ++head;
+    }
+    std::size_t tail = 0;
+    while (tail < std::min(most - head, kAlikeChars) &&
+           a[a.size() - 1 - tail] == b[b.size() - 1 - tail]) {
+        ++tail;
+    }
+    return head + tail;
+}
+
+// For each line of `new` the line of `old` it is, or that it was changed from: in order, as many
+// that are the same as there can be, then the most alike; then those that only moved. Past
+// kMaxPairs only the lines before the first change and after the last one are told apart from new.
+std::vector<std::size_t> origins_of(std::span<const std::string_view> old,
+                                    std::span<const std::string_view> now) {
+    std::vector<std::size_t> from(now.size(), kNewLine);
+    std::size_t head = 0;
+    while (head < old.size() && head < now.size() && old[head] == now[head]) {
+        from[head] = head;
+        ++head;
+    }
+    std::size_t tail = 0;
+    while (tail < old.size() - head && tail < now.size() - head &&
+           old[old.size() - 1 - tail] == now[now.size() - 1 - tail]) {
+        ++tail;
+        from[now.size() - tail] = old.size() - tail;
+    }
+    const auto a = old.subspan(head, old.size() - head - tail);
+    const auto b = now.subspan(head, now.size() - head - tail);
+    if (a.empty() || b.empty() || a.size() > kMaxPairs / b.size()) {
+        return from;
+    }
+    const auto width = b.size() + 1;
+    std::vector<std::uint64_t> best((a.size() + 1) * width, 0); // of a[i..] and b[j..]
+    for (auto i = a.size(); i-- > 0;) {
+        for (auto j = b.size(); j-- > 0;) {
+            best[i * width + j] = std::max({best[(i + 1) * width + j],
+                                            best[i * width + j + 1],
+                                            best[(i + 1) * width + j + 1] + alike(a[i], b[j])});
+        }
+    }
+    std::vector<bool> taken(a.size(), false);
+    for (std::size_t i = 0, j = 0; i < a.size() && j < b.size();) {
+        const auto pair = alike(a[i], b[j]);
+        const auto here = best[i * width + j];
+        if (pair > 0 && here == best[(i + 1) * width + j + 1] + pair) {
+            from[head + j++] = head + i;
+            taken[i++] = true;
+        } else if (here == best[(i + 1) * width + j]) {
+            ++i;
+        } else {
+            ++j;
+        }
+    }
+    for (std::size_t j = 0; j < b.size(); ++j) {
+        for (std::size_t i = 0; from[head + j] == kNewLine && i < a.size(); ++i) {
+            if (!taken[i] && a[i] == b[j]) {
+                from[head + j] = head + i;
+                taken[i] = true;
+            }
+        }
+    }
+    return from;
+}
+
+std::vector<std::string_view> lines_of(std::string_view text) {
+    std::vector<std::string_view> out;
+    for (const auto& l : split_lines(text)) {
+        out.push_back(text_of(text, l));
+    }
+    return out;
+}
+
 std::string lower(std::string_view s) {
     std::string out(s);
     for (auto& c : out) {
@@ -355,8 +445,11 @@ std::optional<std::string> xml_unescape(std::string_view s) {
     return out;
 }
 
+namespace {
+
+// keep_typography of one stretch: what stands before the first and after the last change is kept.
 std::string
-keep_typography(std::string_view matched, std::string_view old, std::string_view replacement) {
+keep_around(std::string_view matched, std::string_view old, std::string_view replacement) {
     const auto fm = fold(matched);
     const auto fo = fold(old);
     const auto fn = fold(replacement);
@@ -386,7 +479,94 @@ keep_typography(std::string_view matched, std::string_view old, std::string_view
     return out;
 }
 
-namespace {
+// A line in three: its indentation, its words, the blanks behind them.
+struct Parts {
+    std::string_view lead;
+    std::string_view words;
+    std::string_view tail;
+};
+
+Parts parts_of(std::string_view line) {
+    const auto lead = static_cast<std::size_t>(
+        std::ranges::distance(line.begin(), std::ranges::find_if_not(line, is_space)));
+    const auto words = trim(line);
+    return {.lead = line.substr(0, lead), .words = words, .tail = line.substr(lead + words.size())};
+}
+
+// The run of blanks that starts at `at`, or the one character there.
+std::string_view unit_at(std::string_view s, std::size_t at) {
+    auto end = at + 1;
+    while (is_space(s[at]) && end < s.size() && is_space(s[end])) {
+        ++end;
+    }
+    return s.substr(at, end - at);
+}
+
+// The same, ending at `end`.
+std::string_view unit_before(std::string_view s, std::size_t end) {
+    auto at = end - 1;
+    while (is_space(s[at]) && at > 0 && is_space(s[at - 1])) {
+        --at;
+    }
+    return s.substr(at, end - at);
+}
+
+// One line of `new` that comes from one of `old`, put together from the file's own.
+struct KeptLine {
+    std::string text;
+    // The words of the line in `old` that the change takes away, and where the file has them.
+    std::size_t old_from = 0;
+    std::size_t old_to = 0;
+    std::size_t file_from = 0;
+    // What of `new` is written as it was sent, with the character on either side.
+    std::string_view sent;
+};
+
+// `file` and `old` are the same words; `written` is `now` indented as the file is.
+KeptLine keep_line(std::string_view file,
+                   std::string_view old,
+                   std::string_view now,
+                   std::string_view written) {
+    const auto f = parts_of(file);
+    const auto o = parts_of(old);
+    const auto n = parts_of(now);
+    std::size_t in_file = 0;
+    std::size_t in_old = 0;
+    std::size_t in_now = 0;
+    while (in_old < o.words.size() && in_now < n.words.size()) {
+        const auto unit = unit_at(o.words, in_old);
+        if (unit != unit_at(n.words, in_now)) {
+            break;
+        }
+        in_file += unit_at(f.words, in_file).size();
+        in_old += unit.size();
+        in_now += unit.size();
+    }
+    auto file_end = f.words.size();
+    auto old_end = o.words.size();
+    auto now_end = n.words.size();
+    while (old_end > in_old && now_end > in_now) {
+        const auto unit = unit_before(o.words, old_end);
+        if (unit != unit_before(n.words, now_end)) {
+            break;
+        }
+        file_end -= unit_before(f.words, file_end).size();
+        old_end -= unit.size();
+        now_end -= unit.size();
+    }
+    KeptLine out{.text = std::string(o.lead == n.lead ? f.lead : parts_of(written).lead),
+                 .old_from = in_old,
+                 .old_to = old_end,
+                 .file_from = in_file,
+                 .sent = {}};
+    out.text += f.words.substr(0, in_file);
+    out.text += n.words.substr(in_now, now_end - in_now);
+    out.text += f.words.substr(file_end);
+    out.text += o.tail == n.tail ? f.tail : n.tail;
+    const auto before = in_now - std::min(in_now, 1UZ);
+    out.sent = n.words.substr(before, now_end + 1 - before);
+    return out;
+}
 
 std::string_view lead_of(std::string_view line) {
     return line.substr(0, line.find_first_not_of(" \t"));
@@ -398,9 +578,10 @@ bool all(std::string_view s, char c) {
 
 // How the indentation of a line of `old` becomes that of the file's.
 struct Shift {
-    enum class Kind : std::uint8_t { add, remove, to_tabs, to_spaces };
+    enum class Kind : std::uint8_t { add, remove, one, to_tabs, to_spaces };
     Kind kind = Kind::add;
-    std::string_view run{}; // added or removed
+    std::string_view run{}; // added or removed; of `one`, the only indentation it knows
+    std::string_view as{};  // of `one`: what that is in the file
     std::size_t width = 0;  // of a tab, in spaces
 
     [[nodiscard]] std::optional<std::string> of(std::string_view lead) const {
@@ -417,6 +598,8 @@ struct Shift {
         case Kind::to_spaces:
             return all(lead, '\t') ? std::optional(std::string(lead.size() * width, ' '))
                                    : std::nullopt;
+        case Kind::one:
+            return lead == run ? std::optional(std::string(as)) : std::nullopt;
         }
         return std::nullopt;
     }
@@ -443,10 +626,17 @@ std::optional<Shift> shift_for(std::span<const Leads> lines) {
         lines, [](const Leads& l) { return !l.file.empty() && !l.old.empty(); });
     if (both != lines.end()) {
         const auto [f, o] = *both;
-        if (all(f, '\t') && all(o, ' ')) {
-            tries.push_back({.kind = Shift::Kind::to_tabs, .width = o.size() / f.size()});
-        } else if (all(f, ' ') && all(o, '\t')) {
-            tries.push_back({.kind = Shift::Kind::to_spaces, .width = f.size() / o.size()});
+        const bool tabs = all(f, '\t') && all(o, ' ');
+        const auto width = tabs ? o.size() / f.size() : f.size() / o.size();
+        // Four spaces for two tabs, and no other line to tell: a tab may be two spaces wide, or
+        // four with `old` a level short.
+        const bool guess = width < 4 && std::min(f.size(), o.size()) > 1 &&
+                           std::ranges::all_of(lines, [&](const Leads& l) { return l.file == f; });
+        if (tabs || (all(f, ' ') && all(o, '\t'))) {
+            tries.push_back(
+                guess ? Shift{.kind = Shift::Kind::one, .run = o, .as = f}
+                      : Shift{.kind = tabs ? Shift::Kind::to_tabs : Shift::Kind::to_spaces,
+                              .width = width});
         }
     }
     const auto right = std::ranges::find_if(tries, [&](const Shift& shift) {
@@ -497,6 +687,80 @@ reindent(std::string_view matched, std::string_view old, std::string_view replac
             out += replacement.substr(l.begin + lead.size(), l.next - l.begin - lead.size());
         } else {
             out += replacement.substr(l.begin, l.next - l.begin);
+        }
+    }
+    return out;
+}
+
+std::string
+keep_typography(std::string_view matched, std::string_view old, std::string_view replacement) {
+    const auto file = lines_of(matched);
+    const auto was = lines_of(old);
+    const auto now = lines_of(replacement);
+    const auto from = origins_of(was, now);
+    // A part of one line may become two: taken whole, both ends of it are kept.
+    if (was.size() < 2 || file.size() != was.size()) {
+        return keep_around(matched, old, replacement);
+    }
+    std::string out;
+    for (std::size_t j = 0; j < now.size(); ++j) {
+        const auto i = from[j];
+        out += j == 0 ? "" : "\n";
+        out += i == kNewLine ? std::string(now[j]) : keep_around(file[i], was[i], now[j]);
+    }
+    out += replacement.ends_with('\n') ? "\n" : "";
+    return out;
+}
+
+std::optional<std::string> keep_blanks(std::string_view matched,
+                                       std::string_view old,
+                                       std::string_view replacement,
+                                       std::string_view written) {
+    auto file = lines_of(matched);
+    const auto was = lines_of(old);
+    const auto now = lines_of(replacement);
+    auto put = lines_of(written);
+    file.resize(was.size()); // a blank last line of `old` may stand for an empty one
+    put.resize(now.size());
+    const auto from = origins_of(was, now);
+    std::string out;
+    std::string sent; // what of `new` is written as it was sent
+    std::vector<KeptLine> kept(was.size());
+    for (std::size_t i = 0; i < was.size(); ++i) {
+        kept[i].old_to = trim(was[i]).size(); // goes whole, unless a line of `new` comes from it
+    }
+    for (std::size_t j = 0; j < now.size(); ++j) {
+        const auto i = from[j];
+        out += j == 0 ? "" : "\n";
+        if (i == kNewLine) {
+            out += put[j];
+            sent += trim(now[j]);
+        } else {
+            kept[i] = keep_line(file[i], was[i], now[j], put[j]);
+            out += kept[i].text;
+            sent += kept[i].sent;
+        }
+        sent += '\n';
+    }
+    out += replacement.ends_with('\n') ? "\n" : "";
+    std::unordered_set<std::string_view> repeated; // blanks with the character on either side
+    for (std::size_t at = 0; at < sent.size(); at += unit_at(sent, at).size()) {
+        if (is_space(sent[at]) && at > 0) {
+            repeated.insert(std::string_view(sent).substr(at - 1, unit_at(sent, at).size() + 2));
+        }
+    }
+    for (std::size_t i = 0; i < was.size(); ++i) {
+        const auto o = trim(was[i]);
+        const auto f = trim(file[i]);
+        auto in_file = kept[i].file_from;
+        for (auto at = kept[i].old_from; at < kept[i].old_to;) {
+            const auto blanks = unit_at(o, at);
+            const auto in_its = unit_at(f, in_file);
+            if (blanks != in_its && repeated.contains(o.substr(at - 1, blanks.size() + 2))) {
+                return std::nullopt;
+            }
+            at += blanks.size();
+            in_file += in_its.size();
         }
     }
     return out;
@@ -896,7 +1160,7 @@ find_unnumbered(std::string_view text, std::string_view old, std::string_view re
 
 Conventions conventions_of(std::string_view raw) noexcept {
     Conventions conv;
-    if (raw.starts_with("\xEF\xBB\xBF")) {
+    if (raw.starts_with(kUtf8Bom)) {
         conv.bom = true;
         raw.remove_prefix(3);
     }
@@ -910,7 +1174,7 @@ Conventions conventions_of(std::string_view raw) noexcept {
 }
 
 Normalized::Normalized(std::string_view raw) {
-    if (raw.starts_with("\xEF\xBB\xBF")) {
+    if (raw.starts_with(kUtf8Bom)) {
         conv_.bom = true;
         raw.remove_prefix(3);
     }

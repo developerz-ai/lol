@@ -372,6 +372,7 @@ Parsed parse_commands(std::string_view text) {
     char quote = 0;
     Substitutions substitutions(text);
     std::vector<Heredoc> pending; // opened on this line, their bodies start after the newline
+    std::size_t line_from = 0;    // the first command of this line
     for (std::size_t i = 0; i < text.size(); ++i) {
         const char c = text[i];
         if (c == '#' && quote == 0 && !in_word) { // to the end of the line, or of its backticks
@@ -504,7 +505,7 @@ Parsed parse_commands(std::string_view text) {
                     return (r.op == "<<" || r.op == "<<-") && r.body.empty() &&
                            r.target == h.delimiter;
                 };
-                for (std::size_t k = 0; k < out.redirects.size(); ++k) {
+                for (std::size_t k = line_from; k < out.redirects.size(); ++k) {
                     const auto r = std::ranges::find_if(out.redirects[k], its);
                     if (r != out.redirects[k].end()) {
                         r->body = std::string(body);
@@ -515,6 +516,7 @@ Parsed parse_commands(std::string_view text) {
                 }
             }
             pending.clear();
+            line_from = out.commands.size();
             break;
         }
         case '`':
@@ -589,12 +591,13 @@ bool is_assignment(std::string_view w) {
 namespace {
 
 std::size_t past_keywords(const Words& w, std::size_t i) {
-    static constexpr std::array<std::string_view, 9> kKeywords{
-        "if", "while", "until", "do", "then", "else", "elif", "{", "!"};
-    while (i < w.size() && (is_assignment(w[i]) || std::ranges::contains(kKeywords, w[i]))) {
-        ++i;
+    static constexpr std::array<std::string_view, 10> kKeywords{
+        "if", "while", "until", "do", "then", "else", "elif", "{", "!", "coproc"};
+    while (i < w.size() &&
+           (is_assignment(w[i]) || w[i] == "function" || std::ranges::contains(kKeywords, w[i]))) {
+        i += w[i] == "function" ? 2U : 1U; // `function f { rm x; }`
     }
-    return i;
+    return std::min(i, w.size());
 }
 
 } // namespace

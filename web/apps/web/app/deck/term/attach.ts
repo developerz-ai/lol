@@ -95,6 +95,14 @@ export const attach = ({ open, paper, onState, later }: AttachOptions): Attached
     handle?.write(text);
   };
 
+  /** What was typed early, once it can be. */
+  const hand = (): void => {
+    if (handle === null || early === '') return;
+    const text = early;
+    early = '';
+    type(text);
+  };
+
   const over = (why: Problem | undefined, code: number | undefined): void => {
     ended = true;
     early = '';
@@ -115,9 +123,7 @@ export const attach = ({ open, paper, onState, later }: AttachOptions): Attached
         fresh = written;
         live = true;
         onState({ at: 'live' });
-        const text = early;
-        early = '';
-        if (text !== '') type(text);
+        hand();
       },
       data(bytes, drawn) {
         if (mine !== turn) return;
@@ -138,7 +144,10 @@ export const attach = ({ open, paper, onState, later }: AttachOptions): Attached
       },
     });
     // A refusal may have come before the handle did.
-    if (mine === turn) handle = opened;
+    if (mine !== turn) return;
+    handle = opened;
+    // Nor does it have to wait: opened at once, there was nothing yet to type into.
+    if (live) hand();
   };
 
   return {

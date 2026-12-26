@@ -2,11 +2,11 @@
 // the relay is back; tmux then draws the whole screen anew.
 import type { Problem } from '@web/protocol';
 import { problemOf } from './error';
-import { isPassing } from './follow';
 import type { DeckId, TermHandle, TermSink } from './types';
 
 export interface TermPort {
-  online(): boolean;
+  /** Whether the relay can be asked for it now. */
+  online(session: DeckId): boolean;
   open(session: DeckId, cols: number, rows: number): Promise<{ readonly term: number }>;
   size(term: number, cols: number, rows: number): void;
   /** So many bytes of it are drawn, all together. Rejects when the relay refuses it. */
@@ -21,6 +21,8 @@ interface Attached {
   cols: number;
   rows: number;
   term: number | undefined;
+  /** Asked for over this connection: open, or on its way. */
+  asked: boolean;
   /** One more with each connection: an answer to an older one is not ours any more. */
   turn: number;
   /** Bytes on the screen since it was attached, and from how many on the relay is told. */
@@ -61,12 +63,13 @@ export class Terminals {
       sink,
       ...size,
       term: undefined,
+      asked: false,
       turn: 0,
       drawn: 0,
       tellAt: 1,
     };
     this.#all.add(one);
-    if (this.#port.online()) void this.#open(one);
+    if (this.#port.online(session)) void this.#open(one);
     return {
       write: (data) => {
         if (one.term === undefined) return;
@@ -87,7 +90,10 @@ export class Terminals {
   }
 
   reopen(): void {
-    for (const one of this.#all) void this.#open(one);
+    // The page can be quicker: it hears `online` first.
+    for (const one of this.#all) {
+      if (!one.asked && this.#port.online(one.session)) void this.#open(one);
+    }
   }
 
   /** Lets go of all of them; `reopen` attaches them again. */
@@ -101,7 +107,10 @@ export class Terminals {
     this.#early.clear();
     // It may be a newer relay when it comes back.
     this.#telling = true;
-    for (const one of this.#all) one.term = undefined;
+    for (const one of this.#all) {
+      one.term = undefined;
+      one.asked = false;
+    }
   }
 
   data(term: number, bytes: Uint8Array): void {
@@ -151,6 +160,7 @@ export class Terminals {
 
   async #open(one: Attached): Promise<void> {
     one.turn += 1;
+    one.asked = true;
     const { turn, cols, rows } = one;
     try {
       const { term } = await this.#port.open(one.session, cols, rows);
@@ -171,9 +181,12 @@ export class Terminals {
       one.drawn = early.left;
       for (const bytes of early.kept) this.#give(one, term, bytes);
     } catch (error) {
+      if (one.turn !== turn) return;
       const why = problemOf(error);
-      if (isPassing(why) || !this.#all.delete(one)) return;
-      one.sink.end(why);
+      const lost = !one.asked || why.code === 'interrupted' || !this.#port.online(one.session);
+      one.asked = false;
+      // Lost with the connection: `reopen` asks again.
+      if (!lost && this.#all.delete(one)) one.sink.end(why);
     }
   }
 }

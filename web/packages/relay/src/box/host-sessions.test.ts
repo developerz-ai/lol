@@ -44,6 +44,27 @@ test('events go on over a lost connection, and the box comes back by itself', as
   expect(page.from).toBe(0);
 });
 
+test('a relay that starts anew calls a box online once it knows its sessions', async () => {
+  await using sshd = await startSshd();
+  await furnish(sshd);
+  const kept = new Map<string, string>();
+  await using before = startHost(sshd, { kept });
+  sshd.accept.add(before.key.publicKey);
+  before.host.open();
+  await online(before);
+  await before.host.start({ dir: '~', kind: 'shell' });
+  await before.host.close();
+  await using it = startHost(sshd, { kept });
+  sshd.accept.add(it.key.publicKey);
+  const known: number[] = [];
+  it.host.open();
+  await it.until(() => {
+    if (it.host.box().state === 'online') known.push(it.host.sessions().length);
+    return known.length > 0;
+  });
+  expect(known).toEqual([1]);
+});
+
 test('a session that is looked at and left, again and again, leaves nothing here', async () => {
   await using sshd = await startSshd();
   await furnish(sshd);
@@ -135,6 +156,27 @@ test('what stays on a server starts again when it was killed there', async () =>
   await it.host.say(id, 'still there?');
   while (!got.some((event) => event.t === 'say')) await Bun.sleep(5);
   expect(got.filter((event) => event.t === 'hello')).toHaveLength(1);
+});
+
+test('the look at a server starts again also beside a tmux of the user that stands still', async () => {
+  await using sshd = await startSshd();
+  await furnish(sshd);
+  await sshd.shell('tmux new-session -d -s work');
+  const tmux = Number(await sshd.shell(`tmux display-message -p '#{pid}'`));
+  await using it = startHost(sshd);
+  sshd.accept.add(it.key.publicKey);
+  process.kill(tmux, 'SIGSTOP');
+  try {
+    it.host.open();
+    await online(it);
+    await it.until(() => it.vitals > 0); // the question to tmux goes out right behind them
+    await Bun.sleep(300);
+    await sshd.shell(`pkill -9 -P ${process.pid} -f 'eval "[$]s"'; true`);
+    it.vitals = 0;
+    await it.until(() => it.vitals > 0);
+  } finally {
+    process.kill(tmux, 'SIGCONT');
+  }
 });
 
 test('events go on when what sends them is killed again before it has said a word', async () => {

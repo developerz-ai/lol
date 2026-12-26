@@ -5,11 +5,17 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include <algorithm>
+#include <cstddef>
 #include <filesystem>
+#include <format>
 #include <optional>
+#include <random>
+#include <ranges>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <utility>
+#include <vector>
 
 using namespace lol::tools::edit;
 using lol::test::must;
@@ -109,6 +115,13 @@ TEST_CASE("reindent: one rule for every line, or none", "[tools][edit_match]") {
                    "    if x:\n\n        z()\n") == "\tif x:\n\n\t\tz()\n");
     CHECK(reindent("  a {\n    b\n", "\ta {\n\t\tb\n", "\ta {\n\t\t\tc\n") == "  a {\n      c\n");
     CHECK_FALSE(reindent("\tx\n", "    x\n", "      y\n")); // no whole tab
+    // Four spaces for two tabs do not say what a deeper line is; eight do, and so does a second
+    // line.
+    CHECK(reindent("\t\tr()\n", "    r()\n", "    s()\n") == "\t\ts()\n");
+    CHECK_FALSE(reindent("\t\tr()\n", "    r()\n", "    if x:\n        r()\n"));
+    CHECK(reindent("\t\tr()\n", "        r()\n", "        if x:\n            r()\n") ==
+          "\t\tif x:\n\t\t\tr()\n");
+    CHECK(reindent("\t\ta\n\tb\n", "    a\n  b\n", "      c\n") == "\t\t\tc\n");
     // Quoted from its first word on, every later line as it is.
     CHECK(reindent("    def f():\n        return 1\n",
                    "def f():\n        return 1 \n",
@@ -356,6 +369,73 @@ TEST_CASE("write's placeholder checks pass real files", "[tools][edit_match]") {
     CHECK(omission_placeholder("/**\n * Keeps the rest of the options... and drops the others.\n "
                                "*/\n") == 0);
     CHECK(omission_placeholder("  // rest of the handlers ...\n") == 1);
+}
+
+TEST_CASE("keep_blanks: a line the model left alone is the file's, whatever changed around it",
+          "[tools][edit_match]") {
+    std::mt19937 dice(11);
+    const auto one_in = [&dice](unsigned n) { return dice() % n == 0; };
+    std::size_t refused = 0;
+    for (int round = 0; round < 3'000; ++round) {
+        std::string file;
+        std::string old;
+        std::string now;
+        std::vector<std::string> expected; // "": a line that changed, or a new one
+        const auto lines = 1 + dice() % 7;
+        for (unsigned i = 0; i < lines; ++i) {
+            // `old` has one blank where the file has some, and none at the end.
+            std::string has = std::format("w{}", i);
+            std::string sent = has;
+            for (auto words = dice() % 4; words > 0; --words) {
+                const auto word = std::string(1, static_cast<char>('a' + dice() % 3));
+                has += std::string(1 + dice() % 3, one_in(4) ? '\t' : ' ') + word;
+                sent += " " + word;
+            }
+            has += std::string(one_in(3) ? 2 : 0, ' ');
+            file += has + "\n";
+            old += sent + "\n";
+            if (one_in(5)) {
+                now += std::format("new{} a b\n", i);
+                expected.emplace_back();
+            }
+            if (one_in(6)) {
+                continue; // deleted
+            }
+            const bool changed = one_in(4);
+            now += changed ? sent + "!\n" : sent + "\n";
+            expected.push_back(changed ? "" : has);
+        }
+        INFO("file:\n" << file << "old:\n" << old << "new:\n" << now);
+        const auto kept = keep_blanks(file, old, now, now);
+        if (!kept) {
+            ++refused;
+            CHECK(std::ranges::contains(expected, ""));
+            continue;
+        }
+        std::vector<std::string> got;
+        for (const auto line : std::views::split(*kept, '\n')) {
+            got.emplace_back(std::string_view(line));
+        }
+        REQUIRE(got.size() == expected.size() + (now.empty() ? 0 : 1));
+        for (std::size_t i = 0; i < expected.size(); ++i) {
+            CHECK((expected[i].empty() || got[i] == expected[i]));
+        }
+    }
+    CHECK(refused > 0);
+    CHECK(refused < 1'500);
+}
+
+TEST_CASE("keep_blanks: what the change takes in", "[tools][edit_match]") {
+    const auto keep = [](std::string_view file, std::string_view old, std::string_view now) {
+        return keep_blanks(file, old, now, now);
+    };
+    CHECK(keep("x  = f(a,  b)", "x = f(a, b)", "x = f(a, c)") == "x  = f(a,  c)");
+    CHECK(keep("x  = 1", "x = 1", "name = 2") == "name = 2"); // rewritten: nothing is repeated
+    CHECK_FALSE(keep("f(a,  b, c)", "f(a, b, c)", "g(a, b, d)"));
+    CHECK(keep("f(a,  b, c)", "f(a, b, c)", "g(a,  b, d)") == "g(a,  b, d)"); // as the file has it
+    CHECK(keep("f(a,  b)", "f(a, b)", "") == "");
+    // A blank last line of `old` that is an empty one in the file, after the match.
+    CHECK(keep("a  b\n", "a b\n  ", "a b\n  \nc") == "a  b\n\nc");
 }
 
 TEST_CASE("keep_typography: the file's curly quotes stay around the change",

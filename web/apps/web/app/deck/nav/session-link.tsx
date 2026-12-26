@@ -29,8 +29,9 @@ export function SessionLink(props: {
     const one = session();
     return one?.kind === 'shell' ? placeOfShell(one) : { at: 'session', session: props.id };
   });
-  const here = (): 'page' | undefined =>
-    inView(deck, nav.place())?.id === props.id ? 'page' : undefined;
+  const here = createMemo((): 'page' | undefined =>
+    inView(deck, nav.place())?.id === props.id ? 'page' : undefined,
+  );
   let row: HTMLElement | undefined;
   // With many of them the list scrolls: the one in view is seen there, however one came to it.
   createEffect(here, (is) => {

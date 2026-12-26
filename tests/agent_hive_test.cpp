@@ -55,6 +55,9 @@ public:
             asio::steady_timer timer(co_await asio::this_coro::executor, open_delay);
             co_await timer.async_wait(asio::use_awaitable);
         }
+        if (on_open) {
+            on_open();
+        }
         std::scoped_lock lock(mu_);
         opened.push_back(name);
         auto path = root_ / ".claude/worktrees" / name;
@@ -92,6 +95,7 @@ public:
     std::vector<std::string> restacked;
     std::map<std::string, std::weak_ptr<void>> holds;
     std::chrono::milliseconds open_delay{0};
+    std::function<void()> on_open; // what comes while git makes the worktree
     bool restack_throws = false;
     std::shared_ptr<std::promise<void>> restack_gate;
     std::atomic<int> restacking{0};
@@ -2057,6 +2061,56 @@ TEST_CASE("hive: an agent stopped while it waits for a slot ends at once, with i
     INFO(out.followed);
     CHECK(out.followed.contains("start over"));
     CHECK_FALSE(out.followed.contains("use the pool")); // told once, not again as news
+}
+
+namespace {
+
+// One slot: `worker:one` stands in line for it once. Then main calls it again, and an Esc comes
+// before that run begins.
+asio::awaitable<std::vector<std::string>> esc_on_the_second_call(std::shared_ptr<Hive> hive,
+                                                                 Rig& rig) {
+    const auto box = rig.post.join("main");
+    (void)co_await task(hive, {{"prompt", "hang"}, {"background", true}}, "h");
+    (void)co_await wait_until([&rig] { return rig.provider.requests().size() == 1; });
+    (void)co_await task(hive, {{"prompt", "land"}, {"worktree", "one"}, {"background", true}}, "l");
+    (void)co_await task(hive, {{"id", "worker:1"}, {"stop", true}}, "s");
+    std::vector<std::string> said;
+    said.push_back(co_await next_mail(box, "agent worker:one"));
+    rig.worktrees.on_open = [hive = hive.get()] { hive->cancel_all(); };
+    for (const auto* prompt : {"again", "and again"}) {
+        auto got = co_await task(hive, {{"id", "worker:one"}, {"prompt", prompt}}, prompt);
+        said.push_back(std::move(got.result.content));
+    }
+    co_return said;
+}
+
+} // namespace
+
+TEST_CASE("hive: an Esc on a worker that once stood in line reaches nothing of that wait",
+          "[agent][hive][concurrency]") {
+    Rig rig;
+    rig.width = 1;
+    rig.shell.heads[rig.dir.path() / ".claude/worktrees/one"] = std::string(40, 'c');
+    rig.provider.push_hang();
+    rig.provider.respond([](const auto& req) -> FakeProvider::Reply {
+        // Landed, its worktree is let go: the next call opens it anew, a moment for the Esc.
+        return last_text(req) == "land"
+                   ? FakeProvider::Reply(calls({call("p", "pr_write", {{"number", 7}})}))
+                   : FakeProvider::Reply(say("Status: done"));
+    });
+    // Failure first, for a sanitizer or valgrind: the slot kept the handler of the wait that was
+    // over, and the Esc called it on a channel that was gone. One thread: no race is needed.
+    const auto said = with_hive(
+        rig,
+        [&rig](std::shared_ptr<Hive> hive) { return esc_on_the_second_call(std::move(hive), rig); },
+        1);
+    REQUIRE(said.size() == 3);
+    INFO(said[0]);
+    CHECK(said[0].contains("PR #7 merged")); // it did stand in line, and got its turn
+    INFO(said[1]);
+    CHECK(said[1].contains("cancelled before it started"));
+    INFO(said[2]);
+    CHECK(said[2].contains("Status: done"));
 }
 
 namespace {

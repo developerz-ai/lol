@@ -1,4 +1,5 @@
 #include "lol/app/run_facts.hpp"
+#include "lol/config/scratchpad.hpp"
 
 #include "support/app_fakes.hpp"
 #include "support/temp_dir.hpp"
@@ -8,6 +9,7 @@
 #include <boost/asio/use_future.hpp>
 #include <catch2/catch_test_macros.hpp>
 
+#include <algorithm>
 #include <chrono>
 #include <expected>
 #include <filesystem>
@@ -562,11 +564,40 @@ TEST_CASE("run facts: a check in the scratchpad has no row beside one of the use
         facts.on_tool("main", c);
         facts.on_tool_result("main", {.call_id = c.id, .content = std::move(said)});
     };
-    ran("cd /tmp/lol-1/scratchpad/4f && npm test", "exit=0 (3 ms)");
-    ran("cd /tmp/lol-1/scratchpad/4f && for i in 1 2; do make test; done", "exit=0 (3 ms)");
+    const auto pad = "cd " + (lol::config::scratchpads_root() / "4f").string() + " && ";
+    ran(pad + "npm test", "exit=0 (3 ms)");
+    ran(pad + "for i in 1 2; do make test; done", "exit=0 (3 ms)");
     CHECK(facts.check_rows().unknown.size() == 2); // all there is
     ran("npm test", "exit=0 (3 ms)");
     const auto rows = facts.check_rows().unknown;
     REQUIRE(rows.size() == 1);
     CHECK(rows[0].starts_with("npm test (exit 0)"));
+    ran(pad + "make lint", "exit=2 (3 ms)"); // red: that may well be news
+    CHECK(std::ranges::any_of(facts.check_rows().unknown,
+                              [](const auto& row) { return row.contains("make lint (exit 2)"); }));
+}
+
+TEST_CASE("run facts: a red check in the repo's tmp/ or elsewhere in /tmp keeps its row", "[app]") {
+    // Seen: `cd tmp/build && ./test.sh` ended red, and the report had only the green one after it.
+    for (const std::string_view dir : {"tmp/build", "/tmp/build", "/tmp/x/scratchpad/build"}) {
+        CAPTURE(dir);
+        RunFacts facts{"/repo"};
+        facts.begin({});
+        for (const auto& [line, said] :
+             {std::pair{std::format("cd {} && make test", dir), "exit=3 (3 ms)"},
+              std::pair{std::format("cd {} && make lint", dir), "exit=0 (3 ms)"},
+              std::pair{std::string{"npm test"}, "exit=0 (3 ms)"}}) {
+            auto c = call(line, "bash");
+            c.args = {{"command", line}};
+            facts.on_tool("main", c);
+            facts.on_tool_result("main", {.call_id = c.id, .content = said});
+        }
+        const auto rows = facts.check_rows().unknown;
+        const auto has = [&](std::string_view what) {
+            return std::ranges::any_of(rows, [&](const auto& row) { return row.contains(what); });
+        };
+        CHECK(has("make test (exit 3)"));
+        CHECK(has("make lint (exit 0)"));
+        CHECK(has("npm test (exit 0)"));
+    }
 }

@@ -48,9 +48,20 @@ struct Match {
 [[nodiscard]] std::optional<std::string>
 reindent(std::string_view matched, std::string_view old, std::string_view replacement);
 
+// After a whole-line match of `old` on `matched` with blanks ignored: `written` (`new`, line for
+// line, indented as the file is) with the file's own bytes where the model changed nothing. That is
+// every line of `new` that is a line of `old`, and in a changed one what stands before and after
+// the change. nullopt: the change takes in blanks inside a line that the file has otherwise than
+// `old`, and `new` repeats them. In a string they are data and nothing says which are meant, so the
+// caller refuses.
+[[nodiscard]] std::optional<std::string> keep_blanks(std::string_view matched,
+                                                     std::string_view old,
+                                                     std::string_view replacement,
+                                                     std::string_view written);
+
 // After a typographic-rung match of `old` on `matched`: `new` with the file's own bytes kept
-// where `old` and `new` agree (its curly quotes, dashes and NBSPs before and after the change), so
-// only what the model changed is written in its spelling.
+// where `old` and `new` agree (its curly quotes, dashes and NBSPs, line by line before and after
+// the change), so only what the model changed is written in its spelling.
 [[nodiscard]] std::string
 keep_typography(std::string_view matched, std::string_view old, std::string_view replacement);
 

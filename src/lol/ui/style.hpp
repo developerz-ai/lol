@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <string>
 #include <string_view>
@@ -37,6 +38,20 @@ struct Style {
     // The SGR that turns `tone` on / off; empty when colour is off.
     [[nodiscard]] std::string_view on(Tone tone) const noexcept;
     [[nodiscard]] std::string_view off(Tone tone) const noexcept;
+};
+
+// The attributes a character has. Only what Style paints with is told apart.
+struct Look {
+    std::size_t color = 0; // its SGR code, 0 without
+    std::size_t flags = 0; // a bit per code: bold 1, dim 2, italic 3, underline 4, strike 9
+
+    friend bool operator==(const Look&, const Look&) = default;
+
+    // Applies `ESC [ … m`; false when it is not one of Style's.
+    bool apply(std::string_view sgr) noexcept;
+
+    // The sequence that sets these attributes and no other.
+    [[nodiscard]] std::string sgr() const;
 };
 
 // Colour is on for a TTY unless `NO_COLOR` is set (to anything non-empty) or `TERM` is `dumb`.

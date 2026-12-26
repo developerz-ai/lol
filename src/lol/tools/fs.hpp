@@ -70,6 +70,9 @@ private:
     bool mine_ = true;
 };
 
+// UTF-8's byte order mark at the start of a file: no part of its text.
+inline constexpr std::string_view kUtf8Bom = "\xEF\xBB\xBF";
+
 inline constexpr std::size_t kBinarySniffBytes = 8UZ * 1024;
 // Edits of files up to this size are planned in RAM (the whole matching ladder); bigger files take
 // exact matches only, found through a MappedFile and written as splices.

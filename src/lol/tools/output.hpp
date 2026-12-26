@@ -62,6 +62,12 @@ public:
     // piece of a longer one would fake a line start or end to `^`, `$`, `\A` and `\z`.
     void on_line(std::function<void(std::string_view)> fn) { on_line_ = std::move(fn); }
 
+    // The line as far as it goes, without its break: a prompt, or what a last `\r` left standing.
+    // Empty for none, and for one whose start is no longer held (see on_line).
+    [[nodiscard]] std::string_view unfinished() const {
+        return partial_ ? std::string_view() : std::string_view(line_);
+    }
+
     // Opens the log now and writes every line held so far: a job moved to the background
     // announces its log path, which must then exist and hold the whole output.
     void start_spill();

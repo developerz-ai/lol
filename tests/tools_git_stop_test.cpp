@@ -84,6 +84,23 @@ TEST_CASE("a push reads the message of a merge commit as well", "[tools][git_sto
     CHECK(c.run("git log -1 --format=%P").content.contains(' '));
 }
 
+TEST_CASE("a push that a variable or a function's arguments name is stopped as well",
+          "[tools][git_stop]") {
+    for (const auto* push : {"G=git; $G push -q",
+                             "G=$(command -v git); \"$G\" push -q",
+                             "run() { echo \"+ $*\"; \"$@\"; }; run git push -q",
+                             "for c in 'status -s' 'push -q'; do git $c; done",
+                             "CMD='git push -q'; bash -c \"$CMD\""}) {
+        CAPTURE(push);
+        Clone c;
+        c.by_script("echo 'K=" + kKey + "' >> a.txt; git commit -qam keyed\n");
+        const auto r = c.run(push);
+        CHECK(r.is_error);
+        CHECK(r.content.contains("- a.txt:2: "));
+        CHECK(c.run("git status -sb").content.contains("ahead 1"));
+    }
+}
+
 TEST_CASE("a push names the commit whose message must not go, and the line in it",
           "[tools][git_stop]") {
     Clone c;

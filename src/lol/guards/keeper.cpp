@@ -1,5 +1,6 @@
 #include "lol/guards/keeper.hpp"
 
+#include "lol/guards/by_name.hpp"
 #include "lol/guards/expand.hpp"
 #include "lol/guards/find_names.hpp"
 #include "lol/guards/git.hpp"
@@ -45,27 +46,42 @@ public:
     [[nodiscard]] std::optional<Redirect>
     check(const Parsed& parsed, const std::filesystem::path& cwd, int depth) {
         const auto outer = std::exchange(variables_, {});
-        variables_.learn(parsed, cwd);
-        auto refused = check_all(parsed, cwd, depth);
+        auto refused = check_inside(parsed, cwd, depth);
         variables_ = outer;
         return refused;
     }
 
+    [[nodiscard]] std::size_t looks() const { return looks_.taken(); }
+
 private:
     using Found = std::optional<Redirect>;
+
+    static constexpr int kDeepest = 3; // shells and substitutions in one another
 
     // A `"$(…)"` of the line that is being read: a subshell, which knows the line's variables.
     Found check_inside(const Parsed& parsed, const std::filesystem::path& cwd, int depth) {
         const auto outer = variables_;
         variables_.learn(parsed, cwd);
+        look(parsed.commands.size() + variables_.size() / 8);
+        runners_.learn(parsed);
         auto refused = check_all(parsed, cwd, depth);
         variables_ = outer;
         return refused;
     }
 
+    // Reads on as long as anybody can follow the line; from then on what deletes is refused unread.
+    void look(std::size_t looks) const { lost_ = !looks_.take(looks) || lost_; }
+
+    // A line in a shell or a substitution of its own; empty past the deepest.
+    [[nodiscard]] Parsed read(const std::string& line, int depth) const {
+        look(line.size() / 256);
+        return parse_commands(depth < kDeepest && !lost_ ? line : std::string());
+    }
+
     Found check_all(const Parsed& parsed, const std::filesystem::path& cwd, int depth) {
         std::vector<Stand> dirs{{.dir = cwd}}; // where the next command may run
         std::vector<Stand> stayed;             // and where, had a `cd` been skipped
+        std::vector<Stand> left;               // where it stood before: `cd -`
         Blocks<Stand> blocks;
         for (std::size_t at = 0; at < parsed.commands.size(); ++at) {
             if (at > 0 && parsed.links[at - 1] != Link::and_then) {
@@ -73,7 +89,17 @@ private:
                 stayed.clear();
             }
             blocks.enter(parsed, at, dirs, stayed);
-            const auto inside = parse_commands(depth < 3 ? parsed.inside[at] : std::string());
+            lost_ = !keep_few(dirs) || lost_;
+            // First what the line means to do, then what it does when a `cd` fails.
+            std::ranges::stable_partition(dirs, std::logical_not{}, &Stand::fell);
+            look(dirs.size());
+            if (lost_) {
+                if (may_take(parsed, at)) {
+                    return too_long();
+                }
+                continue;
+            }
+            const auto inside = read(parsed.inside[at], depth);
             for (const auto& stand : dirs) {
                 stand_in(stand, blocks.in_function());
                 if (const auto here = dir_; !inside.commands.empty()) {
@@ -95,40 +121,25 @@ private:
             const auto name = basename(w.front());
             if (name == "cd" || name == "pushd") {
                 if (cd_may_not_last(parsed, at) || name == "pushd") { // which a popd takes back
-                    stayed.insert(stayed.end(), dirs.begin(), dirs.end());
+                    std::ranges::transform(dirs, std::back_inserter(stayed), &Stand::fallen_back);
                 }
-                auto failed = change_dir(w, cd_may_be_left_out(parsed, at), dirs);
+                const auto from = dirs;
+                auto failed = change_dir(w, cd_may_be_left_out(parsed, at), dirs, left);
+                left.insert(left.end(), from.begin(), from.end());
+                lost_ = !keep_few(left) || lost_;
                 const bool inverted = std::ranges::contains(std::span(line).first(i), "!");
                 auto& then = parsed.links[at] == Link::and_then && !inverted ? stayed : dirs;
                 std::ranges::move(failed, std::back_inserter(then));
+                lost_ = !keep_few(stayed) || lost_;
                 continue;
             }
-            const Words args(w.begin() + 1, w.end());
-            const auto inner =
-                parse_commands(depth < 3 ? inner_line(parsed, at, i) : std::string());
+            const auto called = inner_line(parsed, at, i);
+            const auto inner = read(called, depth);
             for (const auto& stand : dirs) {
                 stand_in(stand, blocks.in_function());
-                if (const auto here = dir_; !inner.commands.empty()) {
-                    if (auto refused = check(inner, here, depth + 1)) {
-                        return refused;
-                    }
-                }
-                const bool spliced = parsed.cut[at];
-                if (name == "xargs") {
-                    if (auto refused = xargs(args, fed_by(parsed, at))) {
-                        return refused;
-                    }
-                } else if (auto refused = spliced && name == "find" ? cut_find(parsed, at)
-                                                                    : one(name, w, args, spliced)) {
+                if (auto refused =
+                        command(parsed, at, w, called, inner, blocks.in_function(), depth)) {
                     return refused;
-                }
-                // `git show HEAD:x > x` puts back what was committed: a revert by another name.
-                // Any other `>` writes the file as the run means to, like the write tool.
-                const auto g = git_in(w);
-                if (g && (g->sub == "show" || g->sub == "cat-file")) {
-                    if (auto refused = written_over("git " + g->sub + " >", parsed.redirects[at])) {
-                        return refused;
-                    }
                 }
             }
             if (name == "eval") { // which may hold a `cd`
@@ -138,16 +149,90 @@ private:
         return std::nullopt;
     }
 
+    // Command `at`, `w` from its program on, where the shell stands now. `inner`: `called` read,
+    // the line it has a shell run.
+    Found command(const Parsed& parsed,
+                  std::size_t at,
+                  const Words& w,
+                  const std::string& called,
+                  const Parsed& inner,
+                  bool in_function,
+                  int depth) {
+        const auto here = stand_;
+        if (!inner.commands.empty()) {
+            if (auto refused = check(inner, dir_, depth + 1)) {
+                return refused;
+            }
+            stand_in(here, in_function);
+        }
+        if (depth < kDeepest) {
+            auto anew = by_name(
+                w, called, in_function, [this](std::string_view word) { return filled(word); });
+            std::ranges::move(runners_.called(w), std::back_inserter(anew.lines));
+            for (const auto& line : anew.lines) {
+                if (auto refused = check_inside(read(line, depth), dir_, depth + 1)) {
+                    return refused;
+                }
+                stand_in(here, in_function);
+            }
+            if (anew.unseen) {
+                return unseen("command");
+            }
+        }
+        const auto name = basename(w.front());
+        const Words args(w.begin() + 1, w.end());
+        const bool spliced = parsed.cut[at];
+        if (auto refused = name == "xargs"             ? xargs(args, fed_by(parsed, at))
+                           : spliced && name == "find" ? cut_find(parsed, at)
+                                                       : one(name, w, args, spliced)) {
+            return refused;
+        }
+        // `git show HEAD:x > x` puts back what was committed: a revert by another name. Any other
+        // `>` writes the file as the run means to, like the write tool.
+        const auto g = git_in(w);
+        return g && (g->sub == "show" || g->sub == "cat-file")
+                   ? written_over("git " + g->sub + " >", parsed.redirects[at])
+                   : std::nullopt;
+    }
+
+    // Might command `at` take a file away? By its words alone, also those of a shell it starts.
+    static bool may_take(const Parsed& parsed, std::size_t at) {
+        static constexpr std::array<std::string_view, 5> kDeletes{
+            "rm", "unlink", "shred", "-delete", "eval"};
+        static constexpr std::array<std::string_view, 5> kReverts{
+            "checkout", "restore", "reset", "clean", "switch"};
+        auto text = parsed.inside[at];
+        for (const auto& word : parsed.commands[at]) {
+            text += word + " ";
+        }
+        std::ranges::replace_if(
+            text, [](char c) { return std::string_view("\n;&|()\"'`/").contains(c); }, ' ');
+        const auto words = by_blanks(text);
+        const auto names = [&words](const auto& some) {
+            return std::ranges::any_of(
+                words, [&some](const auto& word) { return std::ranges::contains(some, word); });
+        };
+        return names(kDeletes) || (std::ranges::contains(words, "git") && names(kReverts));
+    }
+
     // Where the shell stands. `guess`: behind a `cd` to where only the shell knows, it is where it
     // was before.
     struct Stand {
         std::filesystem::path dir;
         bool guess = false;
+        bool fell = false; // only when a `cd` before failed or was skipped
 
         bool operator==(const Stand&) const = default;
+
+        [[nodiscard]] Stand fallen_back() const {
+            auto out = *this;
+            out.fell = true;
+            return out;
+        }
     };
 
     void stand_in(const Stand& stand, bool in_function) {
+        stand_ = stand;
         // The shell remembers the links it came through, the kernel does not.
         dir_ = std::filesystem::weakly_canonical(stand.dir, ignored_);
         guess_ = stand.guess || in_function;
@@ -170,43 +255,72 @@ private:
         return text.find_first_of(" \t\n") != std::string_view::npos;
     }
 
+    // The directories that the word of a `cd` may lead to from here: also those that a glob finds
+    // (`for d in */; do cd "$d"`). nullopt: only the shell knows.
+    [[nodiscard]] std::optional<Words> cd_words(const std::string& word) const {
+        const auto to = spelled_out(word);
+        if (!to || to->empty()) {
+            return std::nullopt;
+        }
+        Words out;
+        std::error_code ec;
+        for (const auto& each : *to) {
+            if (each.find_first_of("*?[") == std::string::npos) {
+                if (!literal_cd({"cd", each})) {
+                    return std::nullopt;
+                }
+                out.push_back(each);
+                continue;
+            }
+            for (const auto& found : globbed(each, dir_)) {
+                if (found == each || std::filesystem::is_directory(dir_ / found, ec)) {
+                    out.push_back(found);
+                }
+            }
+        }
+        return out;
+    }
+
     // `both`: what follows may run where it was as well. Returns where the shell stands when the
     // `cd` fails, which is no place for what `&&` joins to it.
-    std::vector<Stand> change_dir(const Words& w, bool both, std::vector<Stand>& dirs) {
-        constexpr std::size_t kMost = 16;
+    std::vector<Stand> change_dir(const Words& w,
+                                  bool both,
+                                  std::vector<Stand>& dirs,
+                                  const std::vector<Stand>& left) {
         const auto word = cd_target(w);
         std::vector<Stand> next;
         std::vector<Stand> failed;
+        if (word == "-" && !left.empty()) {
+            next = left;
+        }
         for (const auto& from : dirs) {
-            dir_ = from.dir;
-            guess_ = from.guess;
-            const auto to = word ? spelled_out(*word) : std::nullopt;
-            const bool known =
-                to && !to->empty() && to->size() <= kMost &&
-                std::ranges::all_of(*to, [](const auto& dir) { return literal_cd({"cd", dir}); });
-            if (!known) {
-                if (!sure_ || both) { // what follows is checked against where it was
-                    next.push_back({.dir = from.dir, .guess = true});
+            stand_in(from, false);
+            if (both) {
+                next.push_back(from.fallen_back());
+            }
+            if (word == "-" && !left.empty()) {
+                continue;
+            }
+            const auto to = word ? cd_words(*word) : std::nullopt;
+            if (!to) {
+                if (!sure_) { // what follows is checked against where it was
+                    next.push_back({.dir = from.dir, .guess = true, .fell = from.fell});
                 }
                 continue;
             }
-            if (both) {
-                next.push_back(from);
-            }
+            look(to->size());
             for (const auto& each : *to) {
                 auto dir = cd_path(w, from.dir, each);
                 // `cd gone/..` fails, though `dir` is there.
                 const bool there = std::filesystem::is_directory(dir, ignored_) &&
                                    std::filesystem::is_directory(from.dir / each, ignored_);
                 if (!both && dir != kNewPlace && !there) {
-                    failed.push_back(from);
+                    failed.push_back(from.fallen_back());
                 }
-                next.push_back({.dir = std::move(dir), .guess = from.guess});
+                next.push_back({.dir = std::move(dir), .guess = from.guess, .fell = from.fell});
             }
         }
-        if (next.size() > kMost) { // each may double them: the newest count
-            next.erase(next.begin(), next.end() - static_cast<std::ptrdiff_t>(kMost));
-        }
+        lost_ = !keep_few(next) || !keep_few(failed) || lost_;
         dirs = std::move(next);
         return failed;
     }
@@ -260,6 +374,17 @@ private:
         }
         if (g->sub == "reset" && (has(g->args, "--hard") || has(g->args, "--merge"))) {
             return whole_tree(*g, "git reset --hard", false);
+        }
+        if (g->sub == "read-tree" && flag(g->args, 'u', "-u")) {
+            return whole_tree(*g, what, false);
+        }
+        if (g->sub == "checkout-index" && flag(g->args, 'f', "--force")) {
+            return flag(g->args, 'a', "--all") ? whole_tree(*g, what, false)
+                                               : paths(*g, what, operands(g->args));
+        }
+        if (g->sub == "clone" || g->sub == "init" || g->sub == "worktree") {
+            makes_checkout(*g);
+            return std::nullopt;
         }
         if (g->sub == "clean") {
             return clean(*g);
@@ -463,6 +588,10 @@ private:
         if (!work_.incomplete.empty() && lols_own(dir_ / path)) {
             return std::nullopt;
         }
+        look(1 + work_.files.size() / 64);
+        if (lost_) {
+            return too_long();
+        }
         return refuse(what, lost_with(work_, dir_, path, glob, untracked_only, most()));
     }
 
@@ -519,12 +648,59 @@ private:
         return refuse(what, std::move(lost));
     }
 
+    // A checkout of its own that the line makes, for what `&&` joins to it.
+    void makes_checkout(const GitCall& g) {
+        static constexpr std::array<std::string_view, 16> kWithValue{"-b",
+                                                                     "-B",
+                                                                     "--branch",
+                                                                     "--initial-branch",
+                                                                     "--reason",
+                                                                     "-o",
+                                                                     "--origin",
+                                                                     "-u",
+                                                                     "--upload-pack",
+                                                                     "--reference",
+                                                                     "--depth",
+                                                                     "-c",
+                                                                     "-j",
+                                                                     "--jobs",
+                                                                     "--filter",
+                                                                     "--template"};
+        const auto words = operands(g.args, kWithValue);
+        const std::size_t at = g.sub == "init" ? 0 : 1; // behind the URL, or `add`
+        if (g.sub != "init" && words.empty()) {
+            return;
+        }
+        std::string to = ".";
+        if (at < words.size()) {
+            to = words[at];
+        } else if (g.sub == "clone") {
+            const std::string_view url = words.front();
+            const auto name = basename(url.substr(0, url.find_last_not_of('/') + 1));
+            to = name.substr(0, name.ends_with(".git") ? name.size() - 4 : name.size());
+        }
+        const auto each = spelled_out(to);
+        if (!each || each->size() != 1 || (g.sub == "worktree" && words.front() != "add")) {
+            return;
+        }
+        const auto dir =
+            std::filesystem::weakly_canonical(g.dir / home_path(each->front()), ignored_);
+        std::error_code ec;
+        if (g.sub == "init" || !std::filesystem::exists(dir, ec) ||
+            std::filesystem::is_empty(dir, ec)) { // else git refuses
+            made_.push_back(dir);
+        }
+    }
+
+    // Is this a checkout with nothing of the user's: a worktree or a clone that the run made?
     [[nodiscard]] bool other_checkout(const GitCall& g) const {
         std::error_code ec;
         auto top = std::filesystem::weakly_canonical(g.dir, ec);
-        while (!ec && !top.empty() && !std::filesystem::exists(top / ".git", ec)) {
+        const bool outside = !under(top, work_.root);
+        while (!ec && !top.empty() && !std::ranges::contains(made_, top) &&
+               !std::filesystem::exists(top / ".git", ec)) {
             if (top == top.parent_path()) {
-                return false;
+                return outside; // a repository that is still to come, or none
             }
             top = top.parent_path();
         }
@@ -632,6 +808,7 @@ private:
                 return true;
             }
         }
+        look(static_cast<std::size_t>(walked) / 64);
         return false;
     }
 
@@ -753,6 +930,7 @@ private:
                      at.increment(ec)) {
                     lost = ++walked > kWalked || find.may_take(at->path(), top);
                 }
+                look(static_cast<std::size_t>(walked) / 64);
             }
             if (lost) {
                 out.push_back(file);
@@ -765,6 +943,10 @@ private:
     Found hits(const FindNames& find) {
         if (!find.known()) {
             return unseen("find");
+        }
+        look(1 + work_.files.size() / 64);
+        if (lost_) {
+            return too_long();
         }
         if (!where_.scratch.empty() &&
             !taken(find, where_.scratch, {std::format("{}/", kKeptDir)}).empty()) {
@@ -822,6 +1004,7 @@ private:
                 }
             }
         }
+        look(static_cast<std::size_t>(walked) / 64);
         return std::nullopt;
     }
 
@@ -932,6 +1115,13 @@ private:
         return work_.asked.empty() ? 3 : std::numeric_limits<std::size_t>::max();
     }
 
+    static Redirect too_long() {
+        return Redirect{
+            "refused: this line goes through more directories, variables or shells than lol can "
+            "follow, so it cannot see what it would delete or revert. Run what deletes or reverts "
+            "in a call of its own, from the root, with the files named."};
+    }
+
     Found unseen(std::string_view what) {
         if (sure_) {
             return std::nullopt;
@@ -979,6 +1169,14 @@ private:
         });
     }
 
+    static std::string in_list(const std::vector<std::string>& files) {
+        std::string out;
+        for (const auto& file : files) {
+            out += (out.empty() ? "" : ", ") + file;
+        }
+        return out;
+    }
+
     Found refuse(std::string_view what, std::vector<std::string> files) {
         if (files.empty()) {
             return std::nullopt;
@@ -989,6 +1187,14 @@ private:
         }
         if (files.size() > 3) {
             files.resize(3);
+        }
+        if (stand_.fell && work_.incomplete.empty()) {
+            return Redirect{std::format(
+                "refused: when the `cd` before it fails or is skipped, this {} runs in {} and "
+                "loses the user's uncommitted work: {}. Join them with `&&`: `cd <dir> && …`.",
+                what,
+                dir_.string(),
+                in_list(files))};
         }
         const auto keep = shell_word((where_.scratch / kKeptDir).string());
         if (!work_.incomplete.empty()) {
@@ -1011,10 +1217,8 @@ private:
                 keep,
                 all)};
         }
-        std::string named;
         std::string moved; // as a call of its own, in the cwd, names them
         for (const auto& file : files) {
-            named += (named.empty() ? "" : ", ") + file;
             const auto path = (work_.root / file).lexically_normal();
             const auto near = path.lexically_relative(where_.cwd);
             moved += " " + shell_word(near.empty() || *near.begin() == ".." ? path.string()
@@ -1034,7 +1238,7 @@ private:
             "in the report where it is now:\n"
             "mkdir -p {} && mv -n{} {}/",
             what,
-            named,
+            in_list(files),
             asked,
             keep,
             moved,
@@ -1060,6 +1264,11 @@ private:
     bool sure_;
     std::filesystem::path dir_;
     bool guess_ = false; // Stand::guess of it
+    Stand stand_;
+    Runners runners_;
+    mutable Looks looks_;
+    mutable bool lost_ = false;               // the line is longer than anybody can follow
+    std::vector<std::filesystem::path> made_; // the checkouts that the line made so far
     // The names a walk looks at before it gives up.
     static constexpr int kWalked = 50'000;
     // Directories asked about by hides(): is there a link on the way?
@@ -1075,11 +1284,16 @@ private:
 Verdict keeps_user_work(std::string_view command,
                         const Parsed& parsed,
                         const Where& where,
-                        const UserWork& work) {
+                        const UserWork& work,
+                        std::size_t* looks) {
     const auto line = places_named(command, false);
     Keeper keeper(where, work);
-    if (auto refused =
-            keeper.check(line == command ? parsed : parse_commands(line), where.cwd, 0)) {
+    const auto refused =
+        keeper.check(line == command ? parsed : parse_commands(line), where.cwd, 0);
+    if (looks != nullptr) {
+        *looks = keeper.looks();
+    }
+    if (refused) {
         return *refused;
     }
     auto allow = std::move(keeper).allow();
@@ -1091,8 +1305,8 @@ Verdict keeps_user_work(std::string_view command,
     }
     const UserWork no_files{.root = work.root};
     Keeper again(where, no_files, true);
-    if (auto refused = again.check(parse_commands(named), where.cwd, 0)) {
-        return *refused;
+    if (const auto too = again.check(parse_commands(named), where.cwd, 0)) {
+        return *too;
     }
     for (auto& file : std::move(again).allow().unasked) {
         if (!std::ranges::contains(allow.keep, file) &&

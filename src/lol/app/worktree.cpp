@@ -851,6 +851,7 @@ struct Step {
     std::string_view mark{};         // the file in its git dir that says it is done, for good
     std::string line{};              // and what stands in it
     bool heavy = false;              // the project's setup, an install or a build
+    std::string fix{};               // the submodules' own command, for the user when it fails
 };
 
 // What is still to be done, maybe by whoever this start waited for; without a mark = nothing.
@@ -860,9 +861,12 @@ std::expected<Step, Error> next_step(const Prepared& p, const RunCommand& run) {
         if (!due) {
             return std::unexpected(due.error());
         }
-        Step step{.mark = kSubmodulesDone, .line = "done"};
-        if (!due->empty()) {
-            step.argv = {"sh", "-c", std::move(*due)};
+        Step step{.mark = kSubmodulesDone, .line = "done", .fix = std::move(*due)};
+        if (p.wt.created) {
+            step.argv = {
+                "git", "-C", p.wt.path.string(), "submodule", "update", "--init", "--recursive"};
+        } else if (!step.fix.empty()) {
+            step.argv = {"sh", "-c", step.fix}; // a git for each checkout that lacks some
         }
         return step;
     }
@@ -882,7 +886,7 @@ std::expected<void, Error> end_step(const Prepared& p, const Step& step, std::st
     }
     return std::unexpected(step.heavy && p.setup
                                ? setup_failed(p.wt.path, *p.setup, failed)
-                               : submodules_failed(p.wt.path, step.argv.back(), tail(failed, 300)));
+                               : submodules_failed(p.wt.path, step.fix, tail(failed, 300)));
 }
 
 } // namespace

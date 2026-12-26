@@ -28,7 +28,7 @@ export interface FollowPort {
 
 /** Gone for now; asked again when the relay is back. */
 const PASSING: ReadonlySet<string> = new Set(['offline', 'interrupted']);
-export const isPassing = (why: Problem): boolean => PASSING.has(why.code);
+const isPassing = (why: Problem): boolean => PASSING.has(why.code);
 
 export class Followers {
   readonly #port: FollowPort;
@@ -56,11 +56,17 @@ export class Followers {
     }
   }
 
-  /** The relay is back, or somebody looks again. */
-  reopen(of: (session: DeckId) => boolean): void {
+  /** The relay is back, or somebody looks again; or it knows this one again. */
+  reopen(session?: DeckId): void {
     for (const follower of this.#all) {
-      if (of(follower.session)) void this.#open(follower);
+      const { session: its } = follower;
+      if ((session ?? its) === its && this.#port.online(its)) void this.#open(follower);
     }
+  }
+
+  /** A server is back: those that were never answered. The relay goes on with the others itself. */
+  retry(): void {
+    for (const { at, session } of this.#all) if (at === undefined) this.reopen(session);
   }
 
   hear(session: DeckId, batch: Batch): void {

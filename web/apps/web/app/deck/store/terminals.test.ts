@@ -58,6 +58,42 @@ const text = (words: string): Uint8Array => new TextEncoder().encode(words);
 const SIZE = { cols: 80, rows: 24 };
 
 describe('terminals', () => {
+  test('asked for while the relay greets, one is opened once', async () => {
+    const { terminals, log, sink, set } = setup();
+    let answer = (_: { term: number }): void => undefined;
+    set(() => new Promise((done) => (answer = done)));
+    // The page hears `online` first, and then the relay takes up what was open.
+    terminals.add('r/s', SIZE, sink);
+    terminals.reopen();
+    answer({ term: 1 });
+    await settle();
+    terminals.reopen();
+    expect(log).toEqual(['open r/s 80x24', 'opened']);
+  });
+
+  test('one whose request was lost on the way is asked for again', async () => {
+    const { terminals, log, sink, set, go } = setup();
+    set(async () => {
+      throw relayError({ code: 'interrupted', message: 'The connection was lost.' });
+    });
+    terminals.add('r/s', SIZE, sink);
+    go(false);
+    await settle();
+    go(true);
+    terminals.reopen();
+    expect(log).toEqual(['open r/s 80x24', 'open r/s 80x24']);
+  });
+
+  test('refused because its server is away, it is told: nobody else would ask again', async () => {
+    const { terminals, log, sink, set } = setup();
+    set(async () => {
+      throw relayError({ code: 'offline', message: 'The server does not answer.' });
+    });
+    terminals.add('r/s', SIZE, sink);
+    await settle();
+    expect(log).toEqual(['open r/s 80x24', 'end offline']);
+  });
+
   test('one that cannot be opened ends with the reason', async () => {
     const { terminals, log, sink, set } = setup();
     set(async () => {

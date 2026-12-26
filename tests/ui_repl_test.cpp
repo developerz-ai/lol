@@ -141,6 +141,47 @@ private:
 
 } // namespace
 
+TEST_CASE("ui repl: nobody writes between the editor's last redraw and the end of its row",
+          "[ui]") {
+    test::VtSink sink{24, 60};
+    Screen screen{sink, {.size = {.rows = 24, .cols = 60}, .style = {}, .sync = false}};
+    REQUIRE(screen.open(1));
+    EchoHandler handler{screen};
+    Pastes pastes;
+    const auto repl = Repl::create(screen, handler, pastes, {.color = false});
+    REQUIRE(repl.has_value());
+
+    struct Case {
+        long key;
+        Repl::KeyAction action;
+        std::string_view input;
+        std::string_view drawn; // the editor's next redraw
+        bool last;
+    };
+
+    using enum Repl::KeyAction;
+    for (const auto& c : {Case{13, pass, "hi", "hi", true},
+                          Case{13, pass, "hi\\", "hi\n", false}, // Enter as a line break
+                          Case{13, enter, "/fe", "/fe", true},
+                          Case{3, pass, "hi", "", true}, // Ctrl-C clears it
+                          Case{3, quit, "", "", true},
+                          Case{4, pass, "", "", true}, // Ctrl-D
+                          Case{4, pass, "hi", "hi", false},
+                          Case{27, pass, "hi", "", false}, // Esc clears it and stays
+                          Case{'x', pass, "hi", "hix", false}}) {
+        INFO("key " << c.key << " on `" << c.input << "`");
+        REQUIRE(screen.begin_input());
+        (*repl)->after_key(c.key, c.action, c.input);
+        CHECK((*repl)->on_draw(c.drawn, 1) > 0);
+        (*repl)->on_drawn(1, {.row = 0, .col = 2});
+        const auto writes = sink.writes();
+        REQUIRE(screen.print(std::vector<std::string>{"a line"}));
+        CHECK((sink.writes() == writes) == c.last);
+        REQUIRE(screen.end_input());
+        CHECK(sink.writes() > writes);
+    }
+}
+
 TEST_CASE("ui repl: typing while busy queues; Esc interrupts; keys reach the app; Ctrl-C ×2 quits",
           "[ui][pty][slow]") {
     test::PtyChild child{

@@ -135,6 +135,8 @@ public:
     // it, asked now unless it was in the last minutes, whatever came of it then. True when it is
     // known. Given up on, it is left to refresh().
     [[nodiscard]] boost::asio::awaitable<bool> account(std::string provider_name);
+    // It tells that, and was last asked minutes ago, or has not answered yet.
+    [[nodiscard]] bool account_due(std::string_view provider_name) const;
 
     // A provider that is down, or cuts a reply off, does not end the call: it waits and asks again
     // (docs/idea/15-contracts.md § 2). Only what waiting can't cure comes back as an error.
@@ -196,8 +198,6 @@ private:
     boost::asio::awaitable<void> read_account(std::string provider_name);
     boost::asio::awaitable<std::expected<std::optional<provider::FuelReading>, provider::Error>>
     ask_account(std::string_view provider_name);
-    // It tells that, and was last asked minutes ago.
-    [[nodiscard]] bool account_due(std::string_view provider_name) const;
     // It was asked in the last minutes, and answered or failed.
     [[nodiscard]] bool account_read(std::string_view provider_name) const;
 

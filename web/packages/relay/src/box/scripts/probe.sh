@@ -44,13 +44,22 @@ vitals() { # full
   [[ -z $1 ]] || others
 }
 
+# When it hangs, nothing is said about what is in it. Not into our own output: tmux hands that on to
+# its server, and of one that stands still the awk behind it would never see the end.
 others() {
+  local line
   if [[ -S $sock ]]; then
-    timeout 2 tmux -u list-sessions \
-      -F $'@x\t#{session_created}\t#{session_name}\t#{pane_current_path}\t#{pane_current_command}' 2>/dev/null
-    (($? != 124)) || return # it hangs, and says nothing about what is in it
+    while IFS= read -r -t 3 line; do
+      printf '%s\n' "$line"
+      [[ $line != @others ]] || return
+    done < <(
+      timeout 2 tmux -u list-sessions \
+        -F $'@x\t#{session_created}\t#{session_name}\t#{pane_current_path}\t#{pane_current_command}' 2>/dev/null
+      (($? == 124)) || echo @others
+    )
+  else
+    echo @others
   fi
-  echo @others
 }
 
 declare -A was=() fronts=() ran=()

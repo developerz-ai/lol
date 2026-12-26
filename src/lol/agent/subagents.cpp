@@ -476,6 +476,9 @@ public:
         if (!has_slot()) {
             (void)co_await called_.async_receive(
                 asio::bind_cancellation_slot(leave, asio::as_tuple(asio::use_awaitable)));
+            // asio leaves its handler in there, and a stop may be on its way still: it would find
+            // `called_` gone with this Turn.
+            leave.clear();
         }
         co_return has_slot();
     }

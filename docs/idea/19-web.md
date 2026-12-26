@@ -37,7 +37,7 @@ Added with an address (`root@203.0.113.7`, several lines at once). The relay sig
 | github | `gh` signed in: from another box of the same member, or by a code the page shows |
 | workspace | `~/workspace` |
 
-A lost connection comes back by itself, after longer and longer pauses. A box that is there and says nothing for 90 seconds (out of memory, a disk that hangs) counts as offline too, with that as the reason. What the relay itself runs there (the look at the box, the events of an open session) is begun again each time the server kills it, for as long as the connection is up. While a page shows a box, one shell waits on it for the next request, so that this has one way to go and not three; it goes with the page.
+A lost connection comes back by itself, after longer and longer pauses. A box counts as online once all its sessions are read, so a page knows when its list is whole; until then the page keeps the sessions it knew, and a relay that starts again throws nobody out of a terminal. A box that is there and says nothing for 90 seconds (out of memory, a disk that hangs) counts as offline too, with that as the reason. What the relay itself runs there (the look at the box, the events of an open session) is begun again each time the server kills it, for as long as the connection is up. While a page shows a box, one shell waits on it for the next request, so that this has one way to go and not three; it goes with the page.
 
 ## Work
 A **session** is a lol or a plain shell in its own tmux window on a socket of its own (`tmux -L lol`), so it outlives the browser, the relay and the network. Two tasks run on a box at a time by default (`limit`): a server is out of CPU and memory long before a model is out of tokens. The next one waits in the box's queue and starts by itself.
@@ -60,7 +60,7 @@ On every page from 768 px on, the same at each. It answers "what runs where, and
 - A server's row has the same two buttons (under a mouse when it is there, on a touch screen always) and an arrow that folds it. Folded it says how many run and whether one waits, and still shows the one in view: that one is never hidden, and a long list scrolls to it. The sidebar as a whole folds to a rail of icons, which leaves the width to terminals. Both are kept in the browser.
 - **Keyboard**: up and down walk it, left and right fold and unfold. A phone has no sidebar: the page of all servers is it, with the same buttons and folded the same way, and the bar at the bottom has both buttons.
 
-A new terminal opens in the folder of what is in view on that server (where a shell is by now, not where it began), beside the task when that is a task; else at home. A new task has the folder filled in that was used last on that server, before the server has answered.
+A new terminal opens in the folder of what is in view on that server (where a shell is by now, not where it began), beside the task when that is a task; else at home, also when that folder is gone. A new task has the folder filled in that was used last on that server, before the server has answered.
 
 ## Terminals
 Each terminal is a tmux session of its own. Which stand side by side is the page's business, kept in the browser: a relay or a server knows nothing of it, and closing one never ends another.
@@ -70,8 +70,9 @@ Each terminal is a tmux session of its own. Which stand side by side is the page
 - **Keys**, the same everywhere, also inside a terminal, where every other key is the shell's: `Alt+Shift+` with `T` new terminal, `N` new task, `R` split to the right, `D` split down, an arrow to the pane on that side, `+` and `-` for a larger or smaller pane, `X` close, `B` the sidebar. A line between panes takes the focus and the arrow keys as well.
 - **`exit` closes the pane at once**, as Ctrl-D does. The neighbour gets its room and the focus; after the last pane one is where one came from. The code a shell ends with is that of its last command, so after `exit` it is nobody's failure.
 - **A shell that ended by itself with an error stays**, with its last screen and the reason, and Enter starts a new one in the same folder. One whose connection was lost says so and comes back by itself; Enter tries now.
-- **What is typed before a new terminal is there arrives in it**, and never in the one that had the keys before. Into a connection that was lost nothing is typed: another screen may be there when it is back.
-- Closing one by hand asks only while a program runs in it.
+- **What is typed before a new terminal is there arrives in it**, and never in the one that had the keys before. Who went on meanwhile, to another place or into a sheet, stays there: the terminal waits in the sidebar, and what was typed for it is let go. Into a connection that was lost nothing is typed: another screen may be there when it is back.
+- **A letter always has an owner.** An open sheet keeps the keys and its text, whatever ends or arrives behind it. With nothing over the page, a letter goes to the terminal in front, also when nothing has the focus. The page's shortcuts of one letter count only where no terminal is in front, and not within a second of typing.
+- Closing one by hand asks while a program runs in it, and after a line went to it until the server was looked at twice: one may run by now.
 
 ## Care of the box
 Whoever brings a server mostly does not watch it. The relay does:
