@@ -246,25 +246,31 @@ test('a document that is none changes nothing and quotes nothing', async () => {
   expect(said.join()).not.toContain('secret');
 });
 
-test('whoever stops listening ends it, and the next one is served', async () => {
-  const { world, setup, path } = await make();
+test('whoever stops listening ends it: what was not begun is not done, and the next is served', async () => {
+  const held = Promise.withResolvers<void>();
+  const { world, setup, path } = await make({
+    fetch: async (url) => {
+      if (url.includes('openrouter')) await held.promise;
+      return Response.json({ data: [{ id: 'm1' }] });
+    },
+  });
   await using _ = world;
   await world.page(1);
-  const stop = new AbortController();
+  const mine = world.store.of('gh:1');
   const answer = await fetch('http://relay/?who=user1', {
     method: 'POST',
     unix: path,
     body: JSON.stringify(FULL),
-    signal: stop.signal,
   });
   const reader = answer.body?.getReader();
-  expect((await reader?.read())?.done).toBe(false);
+  expect(new TextDecoder().decode((await reader?.read())?.value)).toContain('key  SHA256');
+  // It waits for the first provider now. The model and the servers come after those.
   await reader?.cancel();
-  stop.abort();
-  // Asks for what the first did not: that it is there is the work of this one.
-  const { said, code } = await setup('user1', { ...FULL, model: 'openrouter/m1', boxes: [] });
-  expect([code, said.at(-1)]).toEqual([0, 'model  openrouter/m1']);
-  expect(world.store.of('gh:1').model()).toBe('openrouter/m1');
+  const next = { boxes: [{ host: '203.0.113.9' }] };
+  expect((await setup('user1', next)).code).toBe(0);
+  held.resolve();
+  expect((await setup('user1', next)).code).toBe(0);
+  expect([mine.model(), hosts(world, 'gh:1')]).toEqual([null, ['203.0.113.9 root@203.0.113.9:22']]);
 });
 
 test('it is heard on a file of the own user alone, and never through the port', async () => {

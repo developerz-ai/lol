@@ -113,6 +113,8 @@ test('a lol in a terminal goes by its repo, and by no folder that may name a ser
       '/run/user/1000/gvfs/sftp:host=db.example.com',
       '/run/user/1000/gvfs/sftp:host=db.example.com',
     ],
+    ['/home/me/workspace/db.example.com/data', 'db.example.com/data'],
+    ['/home/me/workspace/203.0.113.7/data', '203.0.113.7/data'],
     ['/home/me', '~'],
   ] as const) {
     expect(titleIn(dir, name)).toBe('lol: done');

@@ -30,12 +30,15 @@ const lasted = (millis: number): string => {
   return hours === 0 ? `${minutes} min` : `${hours} h ${minutes % 60} min`;
 };
 
+/** As GitHub allows an owner: without a dot, so that no address of a server passes for one. */
+const REPO = /^[A-Za-z0-9][A-Za-z0-9-]*\/[A-Za-z0-9._-]+/;
+
 /**
  * What a lol is called that somebody runs in a terminal: its repo, or no name. A terminal can be in
  * any folder, and the path of one may name a server, as that of a mounted one does.
  */
 const placeOf = ({ dir, name }: Session): string =>
-  dir.endsWith(`/workspace/${name}`) ? name.split('/').slice(0, 2).join('/') : 'lol';
+  (dir.endsWith(`/workspace/${name}`) ? REPO.exec(name)?.[0] : undefined) ?? 'lol';
 
 /**
  * No word of the agent and no server address: the hub sees neither (docs/idea/19-web.md). A box
