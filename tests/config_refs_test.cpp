@@ -229,6 +229,21 @@ TEST_CASE("refs: deepseek as people write it, and never a variant nobody asked f
     CHECK(found("ds coder") == "acme/ds-coder"); // one that is called so
     CHECK(found("ds 9") == "no model matches \"ds 9\"");
     CHECK(near("ds 9", providers, "", 1).at(0).model.starts_with("deepseek/"));
+
+    // Nor with nothing else to pick, or in use: but one that costs nothing is a model like others.
+    const std::vector<CatalogProvider> alone{
+        {.name = "openrouter",
+         .profile = "",
+         .url = "https://openrouter.ai/api/v1",
+         .models = {{.id = "deepseek/deepseek-v4.1-flash-1214:batch", .created = 95},
+                    {.id = "z-ai/glm-5.3", .created = 80},
+                    {.id = "z-ai/glm-5.3:free", .created = 81}}}};
+    const std::string batch = "openrouter/deepseek/deepseek-v4.1-flash-1214:batch";
+    CHECK_FALSE(resolve("ds 1214", alone, "").has_value());
+    CHECK_FALSE(resolve("ds 1214", alone, "", batch).has_value());
+    CHECK(resolve("ds 1214 batch", alone, "").value().ref() == batch);
+    CHECK(resolve(batch, alone, "").value().ref() == batch);
+    CHECK(resolve("glm", alone, "").value().model == "z-ai/glm-5.3:free");
 }
 
 TEST_CASE("refs: a full ref that a provider lacks falls back to an exact id only",

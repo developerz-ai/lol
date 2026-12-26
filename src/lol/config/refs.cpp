@@ -368,6 +368,16 @@ bool all_tokens(std::string_view name, const CatalogProvider& provider, const Ca
     return of_the_model;
 }
 
+// A model in a slower or dearer way, `…:batch` or `…:tee`, which is for who says that word.
+bool unasked_variant(std::string_view name, const CatalogModel& model) {
+    constexpr std::array<std::string_view, 2> kAskedFor{"batch", "tee"};
+    const std::string_view id = model.id;
+    const auto colon = id.rfind(':');
+    return colon != std::string_view::npos &&
+           std::ranges::contains(kAskedFor, id.substr(colon + 1)) &&
+           !std::ranges::contains(tokens(name), id.substr(colon + 1));
+}
+
 // The name's letters and digits are a run of the id's: "opus5" → "claude-opus-5-5".
 bool compact_run(std::string_view name,
                  const CatalogProvider& provider,
@@ -396,16 +406,6 @@ pick(std::vector<Candidate> candidates, std::string_view default_profile, std::s
         std::erase_if(candidates,
                       [&](const Candidate& c) { return c.provider->profile != default_profile; });
     }
-    // The same model in a slower or dearer way (`:batch`, `:tee`) is for who asks for that.
-    std::vector<std::string> plain;
-    for (const auto& c : candidates) {
-        plain.push_back(c.provider->name + "/" + c.model->id);
-    }
-    std::erase_if(candidates, [&](const Candidate& c) {
-        const auto ending = c.model->id.rfind(':');
-        return ending != std::string::npos &&
-               std::ranges::contains(plain, c.provider->name + "/" + c.model->id.substr(0, ending));
-    });
     const auto newer = [](const Candidate& a, const Candidate& b) {
         if (a.model->created != b.model->created) {
             return a.model->created > b.model->created;
@@ -456,7 +456,7 @@ std::expected<Resolution, Error> resolve_listed(std::string_view name,
         for (const auto& provider : catalog) {
             for (const auto& model : provider.models) {
                 if ((profile == nullptr || provider.profile == *profile) &&
-                    match(model_part, provider, model) &&
+                    match(model_part, provider, model) && !unasked_variant(model_part, model) &&
                     from_there(words, catalog, provider, model)) {
                     candidates.push_back(
                         Candidate{.provider = &provider, .model = &model, .order = order});

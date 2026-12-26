@@ -274,7 +274,7 @@ std::vector<Case> broken_of(const std::vector<Case>& all) {
         for (++next; next != plan.end() && next->first <= Clock::now(); ++next) {
             due += " \\; " + next->second;
         }
-        tmux.ask(due);
+        REQUIRE(tmux.ask(due).empty()); // tmux only speaks up when a step failed
     }
 
     std::this_thread::sleep_for(700ms); // they rest, and are drawn

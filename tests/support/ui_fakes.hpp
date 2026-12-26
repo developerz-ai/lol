@@ -262,7 +262,7 @@ private:
                 Row next{.cells = {line.begin() + static_cast<std::ptrdiff_t>(from),
                                    line.begin() + static_cast<std::ptrdiff_t>(to)},
                          .wraps = to < line.size()};
-                next.used = next.cells.size();
+                next.used = std::min(next.cells.size(), cols); // a wide character in one column
                 next.cells.resize(cols);
                 if (at && *at >= from) { // the last row that begins before the cursor has it
                     cursor = out.size();
