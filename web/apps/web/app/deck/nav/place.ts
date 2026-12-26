@@ -28,6 +28,8 @@ export type Sheet =
   | { readonly name: 'add-box'; readonly relay?: string | undefined }
   /** `pick`: for a new terminal, where no server is in view. */
   | { readonly name: 'switch'; readonly pick?: 'terminal' | undefined }
+  /** The sidebar, where there is no room for it beside the page. */
+  | { readonly name: 'side' }
   | { readonly name: 'keys' }
   /** A link to another site was pressed. `href`: of a web page. */
   | { readonly name: 'link'; readonly href: string };

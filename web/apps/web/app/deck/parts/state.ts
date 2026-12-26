@@ -10,6 +10,10 @@ const RUNNING: ReadonlySet<SessionState> = new Set(['starting', 'working', 'aski
 /** Its work goes on, or will by itself. */
 export const isRunning = (session: Pick<Session, 'state'>): boolean => RUNNING.has(session.state);
 
+/** Something is going on there: a task's work, or a program in a terminal. */
+export const isActive = (session: Pick<Session, 'state' | 'kind' | 'runs'>): boolean =>
+  session.kind === 'shell' ? typeof session.runs === 'string' : isRunning(session);
+
 const TAKES_PLACE: ReadonlySet<SessionState> = new Set([
   'starting',
   'idle',

@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test';
-import { bytes, count, decimal, duration, percent, rate, share } from './format';
+import { bytes, count, cutAt, decimal, duration, percent, rate, share } from './format';
 
 describe('sizes', () => {
   test.each([
@@ -47,4 +47,13 @@ test('numbers follow the reader', () => {
   expect(count('en', 658_800)).toBe('658.8K');
   expect(decimal('en', 1)).toBe('1.0');
   expect(decimal('de', 1.25, 2)).toBe('1,25');
+});
+
+test('a path is cut where its end still says which folder it is', () => {
+  const cut = (path: string) => [path.slice(0, cutAt(path)), path.slice(cutAt(path))];
+  expect(cut('acme/shop')).toEqual(['acme', '/shop']);
+  expect(cut('~')).toEqual(['', '~']);
+  // Alike up to the last letters, with a slash before them or without.
+  expect(cut('acme/checkout-service-v1')).toEqual(['acme/checkou', 't-service-v1']);
+  expect(cut('checkout-service-v2')).toEqual(['checkou', 't-service-v2']);
 });

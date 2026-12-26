@@ -62,10 +62,13 @@ describeStage(
       expect(home()?.name).toBe('relay.example.com');
     });
 
-    test('servers move, and one is removed only after a question', async () => {
-      const [first, second] = names();
-      await it.pick(`More for ${first}`, 'Move down');
-      expect(names().slice(0, 2)).toEqual([second, first]);
+    test('servers stand by name, and one is removed only after a question', async () => {
+      const [, second] = names();
+      it.stage().setBox('home/box-1', { name: 'zoo' });
+      await it.settle();
+      expect(names().at(-1)).toBe('zoo');
+      it.stage().setBox('home/box-1', { name: 'box-1' });
+      await it.settle();
       await it.pick(`More for ${second}`, 'Remove');
       expect(it.text('dialog')).toContain(`Remove ${second}`);
       await it.press('Keep');

@@ -4,7 +4,6 @@
 import type { JSX } from '@solidjs/web';
 import {
   Dialog,
-  Drawer,
   type IconGlyph,
   Menu as KitMenu,
   Toaster,
@@ -64,9 +63,6 @@ export function MenuOver(
   );
 }
 
-/** As the stylesheet's `respond-down(md)`: a phone, or a window as narrow. */
-const NARROW = '(width < 48rem)';
-
 /**
  * Closes the dialog in it when it is taken away: only then does the browser give the focus back to
  * who opened it, and "Back" takes a sheet away without a word. `focus` has it first.
@@ -83,33 +79,17 @@ const closedOnLeaving = (focus: string | undefined): ((el: HTMLElement) => void)
 };
 
 export function SheetOver(props: SheetProps): JSX.Element {
-  // Read once: a dialog that turned into a drawer would lose what is typed in it.
-  const { matches: narrow } = matchMedia(NARROW);
   return (
     <span class={sheet.around} ref={closedOnLeaving(untrack(() => props.focus))}>
-      {narrow ? (
-        <Drawer
-          open
-          side="block-end"
-          size="auto"
-          class={sheet.drawer}
-          title={props.title}
-          footer={props.footer}
-          onClose={() => props.onClose()}
-        >
-          {props.children}
-        </Drawer>
-      ) : (
-        <Dialog
-          open
-          class={props.broad === true ? `${sheet.dialog} ${sheet.broad}` : sheet.dialog}
-          title={props.title}
-          footer={props.footer}
-          onClose={() => props.onClose()}
-        >
-          {props.children}
-        </Dialog>
-      )}
+      <Dialog
+        open
+        class={props.broad === true ? `${sheet.dialog} ${sheet.broad}` : sheet.dialog}
+        title={props.title}
+        footer={props.footer}
+        onClose={() => props.onClose()}
+      >
+        {props.children}
+      </Dialog>
     </span>
   );
 }

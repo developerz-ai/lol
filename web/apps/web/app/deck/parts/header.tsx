@@ -1,13 +1,16 @@
 // The top of a page: where one is, and what can be done there. On a phone it carries the way back
-// and its title opens the switcher; on a desktop the sidebar does both.
+// and its words open the list of everything else; on a desktop the sidebar does both.
 
 import type { JSX } from '@solidjs/web';
 import { Icon } from '@ultimat3/ui';
 import { iconChevronLeft } from '@ultimat3/ui/icons/chevron-left';
 import { iconChevronsUpDown } from '@ultimat3/ui/icons/chevrons-up-down';
-import { Show } from 'solid-js';
+import { createMemo, Show } from 'solid-js';
 import { useNav } from '../nav/nav';
+import { inView } from '../nav/new-terminal';
+import { useDeck } from '../store/context';
 import { IconButton } from './button';
+import { Count } from './count';
 import styles from './header.module.scss';
 import { useT } from './text';
 
@@ -33,6 +36,14 @@ export function BackButton(): JSX.Element {
 export function PageHeader(props: PageHeaderProps): JSX.Element {
   const t = useT();
   const nav = useNav();
+  const deck = useDeck();
+  /** What waits elsewhere. A task's page has no bar below that says it. */
+  const elsewhere = createMemo((): number => {
+    const place = nav.place();
+    if (place.at !== 'session') return 0;
+    const here = inView(deck, place)?.id;
+    return deck.needs().filter((id) => id !== here).length;
+  });
   return (
     <header class={styles.header}>
       <Show when={props.noBack !== true}>
@@ -44,12 +55,13 @@ export function PageHeader(props: PageHeaderProps): JSX.Element {
           type="button"
           class={styles.switch}
           aria-label={t('deck.switch.open')}
-          onClick={() => nav.open({ name: 'switch' })}
+          onClick={() => nav.open({ name: 'side' })}
         >
           <span class={styles.title} aria-hidden="true">
             {props.title}
           </span>
           <Icon glyph={iconChevronsUpDown} class={styles.arrows} />
+          <Count of={elsewhere()} />
         </button>
         <Show when={props.sub}>
           <div class={styles.sub}>{props.sub}</div>

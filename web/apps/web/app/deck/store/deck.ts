@@ -4,6 +4,7 @@ import type { Box, Me, Problem, Sample, Session, Vitals } from '@web/protocol';
 import { createMemo, createRoot } from 'solid-js';
 import { needsYou } from '../parts/state';
 import type { Host } from './browser';
+import { byName } from './by-name';
 import { forgetKept, type Kept, onForgotten, readKept, writeKept } from './cache';
 import type { OwnCode } from './connection';
 import { problemOf, relayError } from './error';
@@ -42,7 +43,7 @@ export const createDeck = (input: DeckInput): Deck & { stop(): void } =>
   createRoot((dispose) => {
     const { host, words } = input;
     const tables = {
-      boxes: createTable<Box>((box) => String(box.order)),
+      boxes: createTable<Box>((box) => box.name),
       vitals: createTable<Vitals>(() => ''),
       history: createTable<readonly Sample[]>(() => ''),
       sessions: createTable<Session>((one) => `${one.box} ${one.beside} ${one.startedAt}`),
@@ -236,15 +237,9 @@ export const createDeck = (input: DeckInput): Deck & { stop(): void } =>
     const boxIds = createMemo<readonly DeckId[]>(
       () => {
         tables.boxes.watch();
-        const place = new Map(relays.read().map((relay, at) => [relay.id, at]));
         return tables.boxes
           .values()
-          .toSorted(
-            (a, b) =>
-              (place.get(relayPart(a.id)) ?? 0) - (place.get(relayPart(b.id)) ?? 0) ||
-              a.order - b.order ||
-              (a.id < b.id ? -1 : 1),
-          )
+          .toSorted(byName)
           .map((box) => box.id);
       },
       { equals: sameList },

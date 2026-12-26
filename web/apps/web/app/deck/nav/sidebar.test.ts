@@ -24,13 +24,26 @@ describeStage(
     test('what waits is on top with its server, then each server with what is on it', async () => {
       await it.until(() => rows().length > 8);
       expect(rows()[0]).toContain('Servers');
-      expect(rows()[1]).toContain('acme/docs box-2');
-      expect(it.page().all('aside nav section a > span[title]')[2]?.textContent).toBe('box-2');
+      // What it does, and under it the folder and the server.
+      expect(rows()[1]).toMatch(/^The docs get a site .* acme\/docs box-2$/);
       expect(it.page().all('aside nav h2')[0]?.textContent).toBe('Waits for you');
       const shown = rows().join('\n');
-      expect(shown).toMatch(/box-1\nacme\/shop The cart.*57%\nacme\/shop/);
-      // A terminal is called by what runs in it, with its folder after that.
+      expect(shown).toMatch(/box-1\nThe cart.*57% acme\/shop\nterminal acme\/shop/);
+      // A terminal is called by what runs in it, with its folder under that.
       expect(shown).toMatch(/htop ~/);
+      // Whatever is cut stands in full where one points at it.
+      it.stage().set('home/9', { goal: 'my-tmux' });
+      await it.settle();
+      const titles = it
+        .page()
+        .all('aside nav a[title]')
+        .map((each) => each.getAttribute('title'));
+      expect(titles).toContain('my-tmux\nhtop\n/home/me');
+      expect(titles).toContain(
+        'invoices as PDF\n/home/me/workspace/acme/billing-and-subscriptions-service',
+      );
+      it.stage().set('home/9', { goal: null });
+      await it.settle();
       // No numbers of a server that is well, a word for one that is not.
       expect(shown).not.toContain('cpu');
       expect(shown).toMatch(/box-4.*(offline|away)/);
@@ -43,6 +56,10 @@ describeStage(
       expect(rows()[at]).toContain('1 runs');
       expect(rows()[at + 1]).toContain('acme/shop');
       expect(rows()[at + 2]).toMatch(/^box-2/);
+      // A program in a terminal is something that goes on as well as a task is.
+      await it.press('Fold box-2');
+      expect(rows()[at + 2]).toContain('2 run');
+      await it.press('Unfold box-2');
       expect(lit()).toEqual(['#/session/home/1']);
       expect(JSON.parse(it.kept.get('lol.side') ?? '').shut).toEqual(['home/box-1']);
       it.stage().nav.go({ at: 'box', box: 'home/box-2' });

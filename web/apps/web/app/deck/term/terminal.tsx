@@ -220,14 +220,14 @@ export function Terminal(props: TerminalProps): JSX.Element {
     begin(root).catch(failed);
   });
   createEffect(
-    // What is over is not drawn anew: its last picture stays without the graphics card.
     () => ({ paper: screen(), on: lives() }),
-    ({ paper, on }) => paper?.show(on),
-  );
-  createEffect(
-    () => ({ paper: screen(), shown: shown() }),
-    ({ paper, shown }) => {
-      if (paper === null || !shown) return;
+    ({ paper, on }) => {
+      if (paper === null) return;
+      // The card before the size: with it a letter is whole pixels wide, and another number of them
+      // fits. Opened in the wrong one, a terminal is drawn twice.
+      paper.show(on);
+      // What is over is not drawn anew: its last picture stays without the graphics card.
+      if (!on) return;
       paper.fit(font);
       live?.attached.claim();
     },

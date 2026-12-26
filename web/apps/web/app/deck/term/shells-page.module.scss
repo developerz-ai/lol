@@ -13,6 +13,16 @@
 }
 
 .where {
-  @include t.truncate;
   @include t.machine;
+
+  display: flex;
+  min-inline-size: 0;
+  white-space: pre;
+}
+
+// On a phone the folder needs the room, and the list the title opens leads there as well.
+.server {
+  @include t.respond-down(md) {
+    display: none;
+  }
 }

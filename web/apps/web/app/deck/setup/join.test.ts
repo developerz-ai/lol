@@ -73,8 +73,11 @@ describeStage(
       await it.fill('Servers', 'root@203.0.113.77');
       await it.fill('Password of the server', 'once');
       await it.press('Add server');
-      const added = it.stage().deck.boxIds().at(-1) ?? '';
-      expect(added).toStartWith('new/');
+      const added = it
+        .stage()
+        .deck.boxIds()
+        .find((id) => id.startsWith('new/'));
+      if (added === undefined) expect.unreachable('no server on the new relay');
       await it.arrives({ at: 'box', box: added });
       expect(it.stage().nav.sheet()).toBeUndefined();
     });

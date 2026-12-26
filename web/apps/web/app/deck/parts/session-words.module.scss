@@ -1,0 +1,52 @@
+@use '../../../shared/tokens' as t;
+
+.words {
+  flex: 1;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  column-gap: t.space(2);
+  align-items: center;
+  min-inline-size: 0;
+  padding-block: t.space(1);
+}
+
+.command {
+  @include t.truncate;
+
+  color: t.role('fg-muted');
+}
+
+// The cross that closes a terminal stands at the end of this line, not of the folder's.
+.command:has(> .icon) {
+  padding-inline-end: t.rem(36px);
+}
+
+.alive {
+  color: t.role('fg-strong');
+  font-weight: t.weight(semibold);
+}
+
+.icon {
+  margin-inline-end: t.space(2);
+  color: t.role('fg-muted');
+  vertical-align: middle;
+}
+
+.folder {
+  @include t.type(micro);
+
+  grid-column: 1 / -1;
+  display: flex;
+  gap: t.space(2);
+  min-inline-size: 0;
+  color: t.role('fg');
+}
+
+.on {
+  @include t.truncate;
+
+  flex: none;
+  max-inline-size: 50%;
+  margin-inline-start: auto;
+  color: t.role('fg-muted');
+}

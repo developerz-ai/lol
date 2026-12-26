@@ -96,6 +96,8 @@ export interface FakeXterm {
   readonly terminals: FakeTerminal[];
   /** The room each has; `undefined`: it cannot tell. */
   room: { cols: number; rows: number } | undefined;
+  /** The room with a graphics card, whose letters are whole pixels wide; unset: the same. */
+  drawn: { cols: number; rows: number } | undefined;
   /** Whether the page gets a graphics card. */
   card: boolean;
   /** How many draw with the graphics card now. */
@@ -111,7 +113,12 @@ export const fakeXterm = (): FakeXterm => {
   const terminals: FakeTerminal[] = [];
   const lost: (() => void)[] = [];
   const links: ((event: null, link: string) => void)[] = [];
-  const fake = { room: { cols: 100, rows: 30 } as FakeXterm['room'], card: true, cards: 0 };
+  const fake = {
+    room: { cols: 100, rows: 30 } as FakeXterm['room'],
+    drawn: undefined as FakeXterm['drawn'],
+    card: true,
+    cards: 0,
+  };
   const module = {
     Terminal: class extends FakeTerminal {
       constructor(options: ITerminalOptions) {
@@ -120,7 +127,7 @@ export const fakeXterm = (): FakeXterm => {
       }
     },
     FitAddon: class {
-      proposeDimensions = () => fake.room;
+      proposeDimensions = () => (fake.cards > 0 ? (fake.drawn ?? fake.room) : fake.room);
     },
     Unicode11Addon: class {},
     WebLinksAddon: class {

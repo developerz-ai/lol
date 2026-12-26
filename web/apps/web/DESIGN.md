@@ -57,7 +57,7 @@ The reader's system font, by name first (`-apple-system`, Segoe UI, Roboto …) 
 | `t.type(…)` | Size / line | For |
 |---|---|---|
 | `micro` | 12 / 16 | labels of meters, keys, column heads |
-| `small` | 13 / 20 | second lines, notes, rows of the sidebar |
+| `small` | 13 / 20 | second lines, notes, the command in a row of the sidebar; its folder is `micro` in ink, not grey: it is read |
 | `body` | 14 / 22 | everything else |
 | `read` | 16 / 24 | page titles, what is read: the agent's words, the report; every input on a phone |
 | `title` | 18 / 24 | the head of the first steps |
@@ -75,7 +75,7 @@ Steps of 4 px (`t.space(1…16)`). Inside a group 4 to 8, between groups 16 to 2
 
 | From | Shape |
 |---|---|
-| 0 | one column, header with the way back, bar with Servers, Switch, Terminal, New task at the bottom; a task's page has its composer there instead. A server folds here as in the sidebar; every terminal is a tab |
+| 0 | one column, header with the way back, bar with Servers, Switch, Terminal, New task at the bottom; a task's page has its composer there instead, and its head opens the list. The sidebar is a sheet from the bottom, opened by Switch or a head. A server folds here as in the sidebar; every terminal is a tab |
 | `md` 768 | sidebar with every server, its tasks and terminals, or folded to a rail of icons; terminals side by side; dialogs instead of sheets |
 | `lg` 1024 | a server's block has two columns: its meters, its tasks; a task is one line instead of two |
 | `xl` 1280 | a server's page gets two columns |
@@ -100,14 +100,14 @@ Nothing moves to be seen. 120 ms for colour, 220 ms for something that arrives (
 
 ## Parts
 
-In `app/deck/parts/`; take them before you make one. `Button`, `LinkButton`, `IconButton` · `TextField`, `SelectField`, `Choice`, `Switch` · `Sheet`, `Confirm` · `PageHeader`, `Tabs`, `Menu` · `Meter`, `Bar`, `SessionStateView` · `Empty`, `Trouble`, `useToast` · `CopyCode`, `Keys` · `format.ts` for every number a user reads.
+In `app/deck/parts/`; take them before you make one. `Button`, `LinkButton`, `IconButton` · `TextField`, `SelectField`, `Choice`, `Switch` · `Sheet`, `Confirm` · `PageHeader`, `Tabs`, `Menu` · `Meter`, `Bar`, `SessionStateView` · `Count` (how many wait), `SessionWords` (a task or terminal on two lines), `PathText` (a folder, cut in its middle) · `Empty`, `Trouble`, `useToast` · `CopyCode`, `Keys` · `format.ts` for every number a user reads.
 
 They stand on the kit, `@ultimat3/ui`, wherever it can carry this look and does at least as much for a keyboard and a screen reader. A class of ours on a part of the kit goes through `t.on-kit`: the kit's sheets come after ours and weigh the same.
 
 | Part | From | Why |
 |---|---|---|
 | `Button`, `LinkButton`, `IconButton`, `Bar`, `Keys` | kit | in our sizes; on the first picture |
-| `Menu`, `Sheet` (`Dialog`, on a phone `Drawer` from the bottom), `Confirm` (a `Sheet` with two buttons), `useToast` (`Toaster`) | kit | one chunk, `parts/over.tsx`, fetched when the page stands idle or at the first press |
+| `Menu`, `Sheet` (`Dialog`, on a phone at the bottom, by its stylesheet alone), `Confirm` (a `Sheet` with two buttons), `useToast` (`Toaster`) | kit | one chunk, `parts/over.tsx`, fetched when the page stands idle or at the first press |
 | `SelectField`, `Choice` (`Radio`, segmented), `Switch` | kit | the chosen part is shaded, not filled: it is not the button |
 | `TextField` | ours | the kit's `Field` makes the input anew when an error appears: focus and typed text are gone |
 | `Tabs` | ours | the kit's makes every panel anew when a tab is added: a second terminal would end the first |

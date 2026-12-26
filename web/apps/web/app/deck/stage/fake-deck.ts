@@ -2,6 +2,7 @@
 // a call answers what a relay would, or what the test says it does.
 import type { Box, Call, LinkEvent, Sample, Session } from '@web/protocol';
 import { createSignal } from 'solid-js';
+import { byName } from '../store/by-name';
 import { relayError } from '../store/error';
 import type { Deck, DeckId, FollowSink, TermSink } from '../store/types';
 import { type Answer, type Answers, fakeRelays } from './relays';
@@ -171,7 +172,10 @@ export const fakeDeck = (scene: Scene): Stage => {
     leave: (id) => hub('leave', id, undefined, () => relays.deck.leave(id)),
     forget: () => undefined,
     distrust: () => void asked.push({ at: '', name: 'distrust', input: undefined }),
-    boxIds: () => boxes().map((each) => each.id),
+    boxIds: () =>
+      boxes()
+        .toSorted(byName)
+        .map((each) => each.id),
     box: (id) => boxes().find((each) => each.id === id),
     vitals: (id) => boxes().find((each) => each.id === id)?.vitals,
     history: (id) => histories.get(id) ?? [],
