@@ -24,6 +24,7 @@ struct Standing {
     Files files{};     // changed since the check; when unknown: while it ran
     Files committed{}; // those of them HEAD has: the names of others are nobody else's to read
     std::string why{}; // unknown, and not for the files
+    bool broken_here = false; // agent::CheckFact::broken_here
 };
 
 // `src/a.cpp, src/b.cpp and 3 more`
@@ -74,6 +75,8 @@ public:
         CheckFact check;
         Ran ran{};
         std::vector<std::string> checks{}; // in the command: `make a && make b` is of two
+        // When it is red: what the first of its red runs in a row ran on; empty: not known.
+        std::vector<TreePrint> red_on{};
         Standing standing{};
     };
 

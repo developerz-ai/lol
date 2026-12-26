@@ -1153,63 +1153,69 @@ Outcome Session::run(Work work) {
         return data_rows_since(
             blocking_.get_executor(), run.data, run.copies, repo_root_.empty() ? cwd_ : repo_root_);
     };
+    // The checks as the files are now, and which of them the run broke.
+    const decltype(agent::Judging::checks) checks = [this, run_start] {
+        facts_->began_on(run_start().commit, recorded_work());
+        return judge_checks(checks_now(facts_, blocking_.get_executor()));
+    };
     const auto asked = work.prompt;
-    auto result = block_on([](Session& s,
-                              agent::Agent& a,
-                              agent::Goal& g,
-                              agent::Observer& o,
-                              std::string prompt,
-                              bool with_judge,
-                              RecordGate& record,
-                              const agent::EvidenceCollector::Start& from,
-                              std::function<asio::awaitable<std::string>()> loose,
-                              std::function<asio::awaitable<std::string>()> named_hosts,
-                              std::function<asio::awaitable<std::string>()> changed_data,
-                              std::function<asio::awaitable<std::string>()> kept_commits)
-                               -> asio::awaitable<agent::RunResult> {
-        if (!with_judge) {
-            co_return co_await agent::drive(a, g, std::move(prompt), nullptr, o);
-        }
-        // An answer that called nothing is judged too.
-        const auto start = [&record, &from] { return evidence_start(record, from); };
-        agent::EvidenceCollector evidence(*s.shell_, s.cwd_, start);
-        evidence.use_ledger(&s.facts_->ledger()); // the judge asks about the run's own PRs
-        const double spent_before = s.ledger_->totals().cost_usd.value_or(0.0);
-        agent::Judging judging{
-            .judge = *s.judge_,
-            .evidence = evidence,
-            .commands = s.commands_,
-            .running = [&s] { return s.background_work(); },
-            .loosened = std::move(loose),
-            .hosts = std::move(named_hosts),
-            .data = std::move(changed_data),
-            .unpushed = std::move(kept_commits),
-            .checks =
-                [&s] { return judge_checks(checks_now(s.facts_, s.blocking_.get_executor())); },
-            // Ladder rung 3: the planner's model, the strongest auto staff picks. One that is
-            // main's already has had its tries.
-            .strongest =
-                [&s] {
-                    const auto now = s.staff_now();
-                    return now.plan.first() == now.main ? std::string{} : now.plan.first();
-                },
-            .spent =
-                [&s, spent_before] {
-                    return s.ledger_->totals().cost_usd.value_or(0.0) - spent_before;
-                }};
-        co_return co_await agent::drive(a, g, std::move(prompt), &judging, o);
-    }(*this,
-                               agent,
-                               goal,
-                               observer,
-                               std::move(work.prompt),
-                               judged,
-                               tools,
-                               started,
-                               loosened,
-                               hosts,
-                               data,
-                               unpushed));
+    auto result = block_on(
+        [](Session& s,
+           agent::Agent& a,
+           agent::Goal& g,
+           agent::Observer& o,
+           std::string prompt,
+           bool with_judge,
+           RecordGate& record,
+           const agent::EvidenceCollector::Start& from,
+           std::function<asio::awaitable<std::string>()> loose,
+           std::function<asio::awaitable<std::string>()> named_hosts,
+           std::function<asio::awaitable<std::string>()> changed_data,
+           std::function<asio::awaitable<std::string>()> kept_commits,
+           decltype(agent::Judging::checks) known_checks) -> asio::awaitable<agent::RunResult> {
+            if (!with_judge) {
+                co_return co_await agent::drive(a, g, std::move(prompt), nullptr, o);
+            }
+            // An answer that called nothing is judged too.
+            const auto start = [&record, &from] { return evidence_start(record, from); };
+            agent::EvidenceCollector evidence(*s.shell_, s.cwd_, start);
+            evidence.use_ledger(&s.facts_->ledger()); // the judge asks about the run's own PRs
+            const double spent_before = s.ledger_->totals().cost_usd.value_or(0.0);
+            agent::Judging judging{
+                .judge = *s.judge_,
+                .evidence = evidence,
+                .commands = s.commands_,
+                .running = [&s] { return s.background_work(); },
+                .loosened = std::move(loose),
+                .hosts = std::move(named_hosts),
+                .data = std::move(changed_data),
+                .unpushed = std::move(kept_commits),
+                .checks = std::move(known_checks),
+                // Ladder rung 3: the planner's model, the strongest auto staff picks. One that is
+                // main's already has had its tries.
+                .strongest =
+                    [&s] {
+                        const auto now = s.staff_now();
+                        return now.plan.first() == now.main ? std::string{} : now.plan.first();
+                    },
+                .spent =
+                    [&s, spent_before] {
+                        return s.ledger_->totals().cost_usd.value_or(0.0) - spent_before;
+                    }};
+            co_return co_await agent::drive(a, g, std::move(prompt), &judging, o);
+        }(*this,
+                                                          agent,
+                                                          goal,
+                                                          observer,
+                                                          std::move(work.prompt),
+                                                          judged,
+                                                          tools,
+                                                          started,
+                                                          loosened,
+                                                          hosts,
+                                                          data,
+                                                          unpushed,
+                                                          checks));
 
     bool closing = false;
     {

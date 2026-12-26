@@ -4,10 +4,12 @@
 #include "lol/agent/staff.hpp"
 #include "lol/provider/error.hpp"
 #include "lol/provider/message.hpp"
+#include "lol/provider/messages.hpp"
 #include "lol/provider/router.hpp"
 
 #include <functional>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <set>
@@ -53,16 +55,30 @@ public:
     [[nodiscard]] double spent_above() const;
 
 private:
+    struct Refusal {
+        provider::Error why{};
+        // The request's last message then: what was refused is sent again while this is.
+        std::weak_ptr<const provider::Message> newest{};
+    };
+
+    struct Refusals {
+        std::map<std::string, Refusal, std::less<>> by; // the model
+        bool main_too = false; // main refused what the agent's last request held
+    };
+
+    // acting(), for a request that holds `messages`; null = for the agent's last one.
+    [[nodiscard]] std::string
+    acting_for(std::string_view ref, std::string_view agent, const provider::Messages* messages);
     [[nodiscard]] bool over_limit(std::string_view agent) const; // under mutex_
     [[nodiscard]] bool dearer(std::string_view ref) const;
     void say_who_plans(std::string_view ref);
     void say_stands_in(const std::string& ref, const provider::Error& why);
-    // What `ref` refused stays in `agent`'s conversation: it is not sent there again in this run.
-    // True the first time.
-    bool note_refusal(const std::string& ref, const std::string& agent, const provider::Error& why);
-    // Why neither the pick `ref` nor main, in its place, is asked for `agent`: both refused before.
-    [[nodiscard]] std::optional<provider::Error> refused_by_both(const std::string& ref,
-                                                                 const std::string& agent) const;
+    // The model of `request` refused what it holds. True the first time for its agent.
+    bool note_refusal(const provider::Request& request, const provider::Error& why);
+    // Why neither the pick that `request` is for nor main, in its place, is asked: both refused
+    // what it holds.
+    [[nodiscard]] std::optional<provider::Error>
+    refused_by_both(const provider::Request& request) const;
 
     Deps deps_;
     const StaffLimits limits_;
@@ -72,9 +88,7 @@ private:
     bool told_ = false;             // the notice that a limit is reached
     bool planning_ = false;         // the one that says who plans
     std::set<std::string> refused_; // whose account was refused in this run, each told once
-    // By agent: the models that refused what is in its conversation, and how.
-    std::map<std::string, std::map<std::string, provider::Error, std::less<>>, std::less<>>
-        refusals_;
+    std::map<std::string, Refusals, std::less<>> refusals_; // by agent
 };
 
 } // namespace lol::app

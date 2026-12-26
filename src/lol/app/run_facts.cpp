@@ -297,6 +297,8 @@ void RunFacts::begin(PlanProgress from, std::vector<agent::PrEntry> prs, SoFar s
     // main has none in flight now; an agent in the background works on into this run.
     std::erase_if(calls_, [](const auto& entry) { return entry.first.first == "main"; });
     checks_ = {};
+    start_commit_.clear();
+    theirs_.reset();
     stopwatch_ = {};
     trees_.clear();
 }
@@ -664,6 +666,31 @@ void RunFacts::look_after(Pending& pending, const std::stop_token& stop) {
     }
 }
 
+void RunFacts::began_on(std::string commit, std::shared_ptr<const guards::UserWork> theirs) {
+    const std::scoped_lock lock(mutex_);
+    start_commit_ = std::move(commit);
+    theirs_ = std::move(theirs);
+}
+
+bool RunFacts::changed_by_run(std::span<const TreePrint> trees, const Patience& patience) const {
+    std::string start;
+    std::shared_ptr<const guards::UserWork> theirs;
+    {
+        const std::scoped_lock lock(mutex_);
+        start = start_commit_;
+        theirs = theirs_;
+    }
+    if (start.empty() || !theirs || !theirs->incomplete.empty()) {
+        return false; // whose a change is, nobody can tell
+    }
+    return std::ranges::any_of(trees, [&](const TreePrint& found) {
+        const auto files = reader_->changed({.top = found.top, .tree = start}, found, patience);
+        return files && std::ranges::any_of(*files, [&](const std::string& file) {
+                   return theirs->find(file) == nullptr;
+               });
+    });
+}
+
 void RunFacts::look(const std::stop_token& stop) {
     std::vector<CheckList::Entry> held;
     std::uint64_t as_of = 0;
@@ -696,6 +723,7 @@ void RunFacts::look(const std::stop_token& stop) {
                 break;
             }
         }
+        standing.broken_here = changed_by_run(entry.red_on, patience);
         const std::scoped_lock lock(mutex_);
         checks_.stands(entry, std::move(standing), as_of);
     }

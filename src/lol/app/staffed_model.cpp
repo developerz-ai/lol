@@ -61,6 +61,12 @@ bool StaffedModel::over_limit(std::string_view agent) const {
 }
 
 std::string StaffedModel::acting(std::string_view ref, std::string_view agent) {
+    return acting_for(ref, agent, nullptr);
+}
+
+std::string StaffedModel::acting_for(std::string_view ref,
+                                     std::string_view agent,
+                                     const provider::Messages* messages) {
     if (!deps_.staff.picked(ref)) {
         return std::string{ref};
     }
@@ -70,9 +76,15 @@ std::string StaffedModel::acting(std::string_view ref, std::string_view agent) {
     }
     {
         const std::scoped_lock lock(mutex_);
-        if (const auto it = refusals_.find(agent);
-            it != refusals_.end() && it->second.contains(ref) && !it->second.contains(main)) {
-            return main;
+        if (const auto it = refusals_.find(agent); it != refusals_.end()) {
+            auto& known = it->second;
+            if (messages != nullptr) {
+                const auto mains = known.by.find(main);
+                known.main_too = mains != known.by.end() && messages->holds(mains->second.newest);
+            }
+            if (known.by.contains(ref) && !known.main_too) {
+                return main;
+            }
         }
     }
     if (!dearer(ref)) {
@@ -132,25 +144,36 @@ void StaffedModel::say_stands_in(const std::string& ref, const provider::Error& 
                              deps_.staff.running().main));
 }
 
-bool StaffedModel::note_refusal(const std::string& ref,
-                                const std::string& agent,
-                                const provider::Error& why) {
+bool StaffedModel::note_refusal(const provider::Request& request, const provider::Error& why) {
     const std::scoped_lock lock(mutex_);
-    const auto [it, first] = refusals_[agent].try_emplace(ref, why);
-    it->second.output_started = false; // of the reply that was, not of one to come
+    const auto [it, first] = refusals_[request.agent].by.try_emplace(request.model);
+    auto& known = it->second;
+    // One that the conversation still holds outlives that of a summary, whose messages go with it.
+    if (known.newest.expired() && !request.messages.empty()) {
+        known = {.why = why, .newest = request.messages.watch(request.messages.size() - 1)};
+        known.why.output_started = false; // of the reply that was, not of one to come
+    }
     return first;
 }
 
-std::optional<provider::Error> StaffedModel::refused_by_both(const std::string& ref,
-                                                             const std::string& agent) const {
+std::optional<provider::Error>
+StaffedModel::refused_by_both(const provider::Request& request) const {
     const auto main = deps_.staff.running().main;
+    if (request.model == main || !deps_.staff.picked(request.model)) {
+        return std::nullopt; // what the user named is asked itself
+    }
     const std::scoped_lock lock(mutex_);
-    const auto by = refusals_.find(agent);
-    if (ref == main || by == refusals_.end() || !by->second.contains(main)) {
+    const auto known = refusals_.find(request.agent);
+    if (known == refusals_.end()) {
         return std::nullopt;
     }
-    const auto it = by->second.find(ref);
-    return it != by->second.end() ? std::optional{it->second} : std::nullopt;
+    const auto& by = known->second.by;
+    const auto own = by.find(request.model);
+    const auto mains = by.find(main);
+    const bool both = own != by.end() && mains != by.end() &&
+                      request.messages.holds(own->second.newest) &&
+                      request.messages.holds(mains->second.newest);
+    return both ? std::optional{own->second.why} : std::nullopt;
 }
 
 void StaffedModel::give_up(std::string_view ref, std::string_view why) {
@@ -164,11 +187,11 @@ void StaffedModel::give_up(std::string_view ref, std::string_view why) {
 
 boost::asio::awaitable<std::expected<provider::Message, provider::Error>>
 StaffedModel::stream(const provider::Request& request, provider::EventSink& sink) {
-    if (auto known = refused_by_both(request.model, request.agent)) {
+    if (auto known = refused_by_both(request)) {
         co_return std::unexpected(std::move(*known)); // the next of the agent's list answers
     }
     auto sent = request;
-    sent.model = acting(request.model, request.agent);
+    sent.model = acting_for(request.model, request.agent, &request.messages);
     sent.deny_data_collection = deps_.staff.picked(sent.model);
     // A pick has main to turn to: its provider being down is no reason to wait.
     sent.wait_out_outages =
@@ -185,13 +208,13 @@ StaffedModel::stream(const provider::Request& request, provider::EventSink& sink
         // main answers this call, the pick stays.
         std::string goes_on; // told once main has taken it
         if (declined) {
-            if (note_refusal(sent.model, sent.agent, reply.error())) {
+            if (note_refusal(sent, reply.error())) {
                 goes_on = std::format("{}: {} goes on with {}",
                                       provider::describe(reply.error()),
                                       sent.agent.empty() ? sent.model : sent.agent,
                                       deps_.staff.running().main);
             }
-            if (refused_by_both(sent.model, sent.agent)) {
+            if (refused_by_both(sent)) {
                 co_return reply; // main has refused it in another's place
             }
             if (reply.error().output_started) {
@@ -214,7 +237,7 @@ StaffedModel::stream(const provider::Request& request, provider::EventSink& sink
         }
     }
     if (!reply && provider::refuses_content(reply.error())) {
-        (void)note_refusal(sent.model, sent.agent, reply.error());
+        (void)note_refusal(sent, reply.error());
     }
     co_return reply;
 }

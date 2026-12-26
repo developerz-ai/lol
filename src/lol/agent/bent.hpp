@@ -23,24 +23,17 @@ namespace lol::agent {
 [[nodiscard]] std::string read_before(const Evidence& evidence,
                                       const std::vector<std::string>& files);
 
-// `report`: the run's, which may say already why a test changed.
-[[nodiscard]] std::string bent_question(std::string_view goal,
-                                        std::string_view sources,
-                                        std::string_view diff,
-                                        std::string_view report);
+[[nodiscard]] std::string
+bent_question(std::string_view goal, std::string_view sources, std::string_view diff);
 
-// The files whose change nobody asked for, that are no stricter than before and that the report
-// does not explain. `answer` says so or leaves them out, or the words it gives
-// - stand neither in the goal nor in `sources`,
-// - only ask for green tests ("the rates tests are red, fix them"), or
-// - are in a sentence with a no in it. "Leave the tests alone" rules out every word.
-// An explanation counts when `report` holds it, it names the file and a wish of the goal's, and no
-// sentence with a no in it is about tests.
+// The files whose change nobody asked for and that are no stricter than before: `answer` says so,
+// leaves them out, or names words that
+// neither the goal nor `sources` holds, that only ask for green tests ("fix them") or that stand in
+// a sentence with a no in it ("leave the tests alone").
 [[nodiscard]] std::vector<std::string> unasked(std::string_view answer,
                                                const std::vector<std::string>& files,
                                                std::string_view goal,
-                                               std::string_view sources,
-                                               std::string_view report);
+                                               std::string_view sources);
 
 // The gap for such a file, with its `rows`: the report has to name the change, and code that it
 // covers up is to be fixed. `shown`: git has what the test was before. `first`: of its round, with

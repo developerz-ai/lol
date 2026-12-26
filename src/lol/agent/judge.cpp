@@ -631,19 +631,20 @@ bool names_data(std::string_view gap, std::string_view data) {
     });
 }
 
-// A check whose newest run failed, by the `#n` of that run or by its command. `gap` folded.
-bool names_red_check(std::string_view gap, const Evidence& evidence) {
+// A check that failed on what the run had changed, by the `#n` of its newest run or by its command
+// in backticks, whole: `make` is also a word. `gap` folded.
+bool names_broken_check(std::string_view gap, const Evidence& evidence) {
     return std::ranges::any_of(evidence.checks, [&](const CheckFact& check) {
         const auto line = shown_call("bash", check.command);
         const auto last =
             std::ranges::find_last_if(evidence.commands, [&](const CommandRecord& call) {
                 return call.tool.starts_with("bash") && call.command == line;
             });
-        if (last.empty() || last.front().exit_code == 0) {
+        if (!check.broken_here || last.empty() || last.front().exit_code == 0) {
             return false;
         }
         const auto number = std::format("#{}", last.front().seq);
-        return gap.contains(folded(line)) ||
+        return gap.contains(std::format("`{}`", folded(line))) ||
                std::ranges::any_of(gap | std::views::split(' '), [&](auto part) {
                    return trim_chars(std::string_view(part), "()[]\"'`,:;.") == number;
                });
@@ -677,7 +678,7 @@ Verdict without_wishes(Verdict verdict,
 
     // Whatever the judge copies under `asked`, a fault may hang on the gap: it goes back once
     // (`round 2: <gap>`). Named again it is not worth another round, unless the user's words ask
-    // for it, or it names a check that is red; a judge that never copies those does not tell.
+    // for it, or it names a check the run broke; a judge that never copies those does not tell.
     // Below, two kinds go at once: what the judge itself calls a wish, and a look for which there
     // is no browser.
     // Read once, not for each gap: a run of days has sent hundreds back.
@@ -700,7 +701,7 @@ Verdict without_wishes(Verdict verdict,
         const bool again = std::ranges::any_of(before, [&](const Sent& sent) {
             return opening.item != 0 ? sent.item == opening.item : said_in(words, sent.words) >= 60;
         });
-        return again && !names_red_check(gap, evidence);
+        return again && !names_broken_check(gap, evidence);
     };
     std::set<std::size_t> let_go;
     const auto drop = [&](const Opening& opening, std::string_view what) {

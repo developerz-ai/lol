@@ -554,7 +554,7 @@ TEST_CASE("verdict: what was sent back once counts by the user's words", "[agent
     }
 }
 
-TEST_CASE("verdict: a check that failed last stays open, however often it is named",
+TEST_CASE("verdict: a check that the run broke stays open, however often it is named",
           "[agent][judge]") {
     // Failure first: a report said `exit 0, 2 tests OK` of a check that had failed. Named by the
     // judge a second time, in words that are none of the user's, it was let go, and the run done.
@@ -566,7 +566,7 @@ TEST_CASE("verdict: a check that failed last stays open, however often it is nam
             .agent = "main", .command = std::move(command), .exit_code = exit, .seq = seq};
     };
     evidence.commands = {run("./check.sh", 1, 2), run("ls port", 1, 3)};
-    evidence.checks = {{.command = "./check.sh"}};
+    evidence.checks = {{.command = "./check.sh", .broken_here = true}};
     const auto lets_go = [&](const std::string& gap) {
         return held("add a() to api.py", {"a"}, {item(1, "add a() to api.py", 1)}, {gap}, evidence)
             .met;
@@ -576,8 +576,17 @@ TEST_CASE("verdict: a check that failed last stays open, however often it is nam
     // Not every call that failed is a check, and not every number is that call.
     CHECK(lets_go("the report: it names the port 80, and #3 says it is 81"));
     CHECK(lets_go("the report: it names the port 80, and #21 says it is 81"));
-    evidence.commands.push_back(run("./check.sh", 0, 4)); // green since
-    CHECK(lets_go("the report: it says exit 0, and #2 of ./check.sh exits 1"));
+    // Failure first, from a review: a finished run was stopped for a check that was red before it
+    // began, and, with a red `make`, for the wish to "make the docstring friendlier".
+    evidence.checks = {{.command = "./check.sh"}};
+    CHECK(lets_go("the report: it says exit 0, and #2 exits 1"));
+    evidence.commands.push_back(run("exit", 1, 4));
+    evidence.checks = {{.command = "exit", .broken_here = true}};
+    CHECK(lets_go("the report: it says exit 0, and ./check.sh exits 1"));
+    CHECK_FALSE(lets_go("the report: it says exit 0, and `exit` of ./check.sh is 1"));
+    evidence.checks = {{.command = "./check.sh", .broken_here = true}};
+    evidence.commands.push_back(run("./check.sh", 0, 5)); // green since
+    CHECK(lets_go("the report: it says exit 0, and #2 of `./check.sh` exits 1"));
 }
 
 TEST_CASE("verdict: nobody is sent for a browser this machine does not have", "[agent][judge]") {

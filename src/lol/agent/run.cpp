@@ -357,16 +357,14 @@ boost::asio::awaitable<std::vector<std::string>> bent_gaps(Agent& agent,
     const auto goal = pins.goal_with_user_lines();
     const auto sources = read_before(evidence, files);
     const auto answer = co_await on_behalf(
-        agent,
-        judging.judge.ask(bent_question(goal, sources, change, evidence.final_text),
-                          failover_notice(observer)));
+        agent, judging.judge.ask(bent_question(goal, sources, change), failover_notice(observer)));
     if (!answer || !*answer) {
         // The judge that said `met` a moment ago is gone: its verdict stands, and the report says
         // which checks the run loosened.
         co_return std::vector<std::string>{};
     }
     std::vector<std::string> gaps;
-    for (const auto& file : unasked(**answer, files, goal, sources, evidence.final_text)) {
+    for (const auto& file : unasked(**answer, files, goal, sources)) {
         gaps.push_back(name_change(file,
                                    rows_of(evidence.loosened, {file}),
                                    !part_about(diff, file).empty(),
@@ -467,7 +465,7 @@ drive(Agent& agent, Goal& goal, std::string prompt, Judging* judging, Observer& 
     }
 
     const auto conversation = judging == nullptr ? std::string{} : said_before(agent.history());
-    // What the run delivers, and what the judge reads.
+    // What the run delivers, and, without lol's own word in it, what the judge reads.
     auto report =
         judging == nullptr ? Report{} : report_before_stop(agent.history(), goal.pins().goal);
     // Esc, or a signal that ends lol like one: a report that was written is still delivered.
@@ -523,7 +521,7 @@ drive(Agent& agent, Goal& goal, std::string prompt, Judging* judging, Observer& 
         observer.on_judging();
         // Esc during evidence or judging aborts them and ends the drive; a late verdict is dropped.
         auto collected = co_await on_behalf(
-            agent, judging->evidence.collect(report.text(), judging->commands, pins.goal));
+            agent, judging->evidence.collect(report.said(), judging->commands, pins.goal));
         if (agent.cancelled()) {
             co_return cancelled();
         }
@@ -613,7 +611,7 @@ drive(Agent& agent, Goal& goal, std::string prompt, Judging* judging, Observer& 
         observer.on_judge(verdict);
         result.verdicts.push_back(verdict);
         if (verdict.met) {
-            result.report = with_all_sections(report.text()) + left_open(open);
+            result.report = with_all_sections(report.said()) + report.owed() + left_open(open);
             result.status = RunResult::Status::met;
             co_return result;
         }

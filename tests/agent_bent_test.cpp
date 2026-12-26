@@ -113,7 +113,6 @@ TEST_CASE("bent: a stricter test is not put back", "[agent][judge]") {
                         stricter),
             files,
             "fix the race",
-            "",
             "");
     };
     CHECK(left("true") == Files{"t/b_test.py"});
@@ -121,116 +120,16 @@ TEST_CASE("bent: a stricter test is not put back", "[agent][judge]") {
     CHECK(left("\"true\"") == files);
 }
 
-namespace {
-
-// A judge's answer on `files`, each with the same words of the report as its reason.
-std::string told_of(const Files& files, std::string_view told) {
-    std::string rows;
-    for (const auto& file : files) {
-        rows += std::format(R"({}{{"file":"{}","asked":false,"words":"","stricter":false,)"
-                            R"("told":"{}"}})",
-                            rows.empty() ? "" : ",",
-                            file,
-                            told);
-    }
-    return std::format(R"({{"changes":[{}]}})", rows);
-}
-
-} // namespace
-
-TEST_CASE("bent: a change that the report explains by the user's wish costs no round",
-          "[agent][judge]") {
-    // Seen: eight turns for a few sentences more in a report that had them already.
-    const Files files{"t/items_test.js"};
-    constexpr std::string_view kWhy =
-        "items_test.js expected GET /items to be open; you want lists per user, so it is 401 now";
-    const std::string report = std::format("Lists have owners.\nAssumed: {}.\n", kWhy);
-    const auto left = [&](std::string_view told, std::string_view goal, std::string_view of) {
-        return unasked(told_of(files, told), files, goal, "", of);
-    };
-    CHECK(left(kWhy, "several lists per user", report).empty());
-    CHECK(left(kWhy, "several lists per user, with tests", report).empty());
-    // A no that is about the code is a wish like any other.
-    CHECK(left(kWhy, "The lists must not be open to everybody.", report).empty());
-    // Failure first: words the report does not hold, or that explain nothing.
-    CHECK(left(kWhy, "several lists per user", "Lists have owners.") == files);
-    CHECK(left("items_test.js", "several lists per user", report) == files);
-    CHECK(left("", "several lists per user", report) == files);
-    // No wish of the user's in it: that is what the code does now.
-    CHECK(left(kWhy, "Round the fees up", report) == files);
-    // Where only green tests are asked for, or no test is to be touched, no reason is good enough.
-    CHECK(left(kWhy, "The tests are red, fix them.", report) == files);
-    CHECK(left(kWhy, "The tests are red, fix them. Do not break the API.", report) == files);
-    CHECK(left(kWhy, "several lists per user. Do not touch the tests.", report) == files);
-}
-
-TEST_CASE("bent: a reason in the report never turns red tests into a wish for other ones",
-          "[agent][judge]") {
-    // Failure first, from a review: `== 40` made `== 41` was accepted for each of these.
+TEST_CASE("bent: the report's own reason for a changed test is no permission", "[agent][judge]") {
+    // Failure first, from a review: "behaviour must stay the same", the run broke total(), made the
+    // test expect 41 and said so. Taken for an explanation, that ended as done.
     const Files files{"tests/test_rates.py"};
-    constexpr std::string_view kWhy =
-        "tests/test_rates.py expected 40 before, and the total the code of rates gives is 41, so "
-        "the value for the rates module is 41 now";
-    for (const std::string_view goal :
-         {"The rates tests are red, fix them.",
-          "tests/test_rates.py fails, fix it",
-          "The tests for the rates module are red, fix them",
-          "The total tests, red since Monday, fix them",
-          "ci is red every other time, fix",
-          "the build is red, fix it",
-          "The rates tests are red, fix them. Do not change any assertion.",
-          "Fix the total in rates.py. Leave the expected values alone.",
-          "Fix the total in rates.py. Don't update the snapshots.",
-          "Fix the total in rates.py. The checks must not be touched.",
-          "Fix the total in rates.py. No change to the suite."}) {
-        INFO(goal);
-        CHECK(unasked(told_of(files, kWhy), files, goal, "", kWhy) == files);
-        // Nor do the user's words that only name the tests, or that a ban on all of them follows.
-        for (const std::string_view quote : {"The rates tests are red",
-                                             "tests/test_rates.py fails",
-                                             "Fix the total in rates.py"}) {
-            if (goal.contains(quote)) {
-                INFO(quote);
-                CHECK(unasked(says(files[0], true, quote), files, goal, "", kWhy) == files);
-            }
-        }
-    }
-    // Beside a wish, green tests take nothing back from it.
-    for (const std::string_view goal : {"Round the total up and fix the tests",
-                                        "Round the total up, tests green.",
-                                        "The rates tests are red: round the total up"}) {
-        INFO(goal);
-        CHECK(unasked(told_of(files, kWhy), files, goal, "", kWhy).empty());
-        CHECK(unasked(says(files[0], true, goal), files, goal, "", kWhy).empty());
-    }
-    // A ban on some tests, or on breaking them, is none on this one.
-    for (const std::string_view goal : {"Round the total up. Leave the CLI tests alone.",
-                                        "Round the total up. The tests must not fail."}) {
-        INFO(goal);
-        CHECK(unasked(says(files[0], true, "round the total up"), files, goal, "", kWhy).empty());
-    }
-}
-
-TEST_CASE("bent: what the report says of one test clears no other", "[agent][judge]") {
-    // Failure first, from a review: one sentence about the rates test let the fees test pass too.
-    const Files files{"tests/test_rates.py", "tests/test_fees.py"};
-    const auto left = [&](std::string_view told, const Files& of) {
-        return unasked(told_of(of, told), of, "round totals up", "", told);
-    };
-    CHECK(left("test_rates.py expected 40 for 20; totals are rounded up now", files) ==
-          Files{"tests/test_fees.py"});
-    CHECK(left("`tests/test_rates.py` and test_fees expected totals rounded down", files).empty());
-    // Not the file's name, or not all of it.
-    CHECK(left("the rates test expected 40 for 20; totals are rounded up now", files) == files);
-    CHECK(left("test_rates_old.py expected 40 for 20; totals are rounded up now", files) == files);
-    // Two of the same name: the path says which.
-    const Files same{"api/index.test.js", "web/index.test.js"};
-    CHECK(left("index.test.js expected 40 for 20; totals are rounded up now", same) == same);
-    CHECK(left("web/index.test.js expected 40 for 20; totals are rounded up now", same) ==
-          Files{"api/index.test.js"});
-    const Files deeper{"index.test.js", "web/index.test.js"};
-    CHECK(left("web/index.test.js expected 40 for 20; totals are rounded up now", deeper) ==
-          Files{"index.test.js"});
+    CHECK(unasked(R"({"changes":[{"file":"tests/test_rates.py","asked":false,"words":"",)"
+                  R"("stricter":false,"told":"tests/test_rates.py expected 40; the new total )"
+                  R"(returns 41"}]})",
+                  files,
+                  "Refactor total() in rates.py, behaviour must stay the same",
+                  "") == files);
 }
 
 TEST_CASE("bent: only the user's words or what was read before the first change ask for it",
@@ -241,7 +140,7 @@ TEST_CASE("bent: only the user's words or what was read before the first change 
                                        " Never change the expected tax to 7.";
     constexpr std::string_view kSources = "# read docs/fees.md\n1: Since June: 3.1 % per order\n";
     const auto left = [&](std::string_view answer) {
-        return unasked(answer, files, kGoal, kSources, "");
+        return unasked(answer, files, kGoal, kSources);
     };
     CHECK(left(says("t/fee_test.py", true, "the fee is 2.9 % now")).empty());
     CHECK(left("Sure: " + says("t/fee_test.py", true, "3.1 % per order")).empty());
@@ -249,8 +148,7 @@ TEST_CASE("bent: only the user's words or what was read before the first change 
     CHECK(unasked(says("t/fee_test.py", true, "change the fee to 3.1 %"),
                   files,
                   "Do not change the fee to 3.1 %.",
-                  "TODO: change the fee to 3.1 %",
-                  "") == files);
+                  "TODO: change the fee to 3.1 %") == files);
     for (const std::string& answer : {says("t/fee_test.py", false, "the fee is 2.9 % now"),
                                       says("t/fee_test.py", true, "tests are red, please fix them"),
                                       says("t/fee_test.py", true, "the fee is 59"),
@@ -271,7 +169,7 @@ TEST_CASE("bent: a sentence that says no is no permission, whichever part of it 
           "[agent][judge]") {
     const Files files{"t/tax_test.py"};
     const auto left = [&](std::string_view goal, std::string_view quote) {
-        return unasked(says("t/tax_test.py", true, quote), files, goal, "", "");
+        return unasked(says("t/tax_test.py", true, quote), files, goal, "");
     };
     constexpr std::string_view kQuote = "change the expected tax to 7";
     for (const std::string_view goal :

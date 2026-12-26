@@ -225,6 +225,34 @@ TEST_CASE("run: the user gets the report that was accepted, and nobody writes it
     }
 }
 
+TEST_CASE("run: what only an earlier report deferred is told to the user, and not to the judge",
+          "[agent][run][judge]") {
+    // Seen: the judge took lol's line for a claim of the agent, who could not take it out, and a
+    // finished run ended as `Not proven`.
+    const std::string first = "Notes export as CSV.\nChanged: a.cpp\nVerified: make test → 0\n"
+                              "Deferred: macOS builds · no runner";
+    const std::string last = "Notes export as CSV, and fast.\nChanged: a.cpp\n"
+                             "Verified: make test → 0\nDeferred: none";
+    Rig rig;
+    SECTION("a round before") {
+        rig.model.push(say(std::string(first)));
+        rig.judge_model.push(say(verdict(false, {"it is slow"})));
+    }
+    SECTION("in the same turn, beside a call") {
+        rig.model.push(calls({call("p", "bash", {{"command", "git push"}})}, std::string(first)));
+    }
+    rig.model.push(say(std::string(last)));
+    rig.judge_model.push(say(verdict(true)));
+    const auto result = drive_rig(rig, "go");
+    CHECK(result.status == RunResult::Status::met);
+    CHECK(result.report ==
+          last + "\n\nDeferred in an earlier report of this run; lol cannot tell whether it was "
+                 "done since: macOS builds · no runner");
+    const auto read = last_text(rig.judge_model.requests().back());
+    CHECK(read.contains("> Deferred: none"));
+    CHECK_FALSE(read.contains("lol cannot tell"));
+}
+
 TEST_CASE("run: stopped by hand, it leaves the last whole report and not the older ones",
           "[agent][run]") {
     // Seen: four reports, 75 lines, the first of which said that the old routes were gone, and the

@@ -98,6 +98,9 @@ struct CheckFact {
     std::string command{}; // as the agent sent it, whole; its newest run is meant
     Tree tree = Tree::unknown;
     std::string detail{}; // the files that changed, or why it is not known
+    // Red, and first so on files this run had changed: green before that, or not run. False also
+    // when that is not known.
+    bool broken_here = false;
 };
 
 inline constexpr std::size_t kExcerptMax = 1200;

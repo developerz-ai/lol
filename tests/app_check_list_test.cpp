@@ -96,6 +96,57 @@ TEST_CASE("app checks: a red check is no more current than a green one after the
     CHECK(r.facts->checks().front().exit == 2);
 }
 
+TEST_CASE("app checks: a check that was red as the run found it is not the run's to answer for",
+          "[app]") {
+    Rig r;
+    r.trees->put("notes.txt", "the user's, not committed");
+    const auto broken = [&r] {
+        r.facts->look({});
+        return for_judge(r.facts->checks()).at(0).broken_here;
+    };
+    const auto check = [&r](bool green) {
+        r.end(r.start("bash", {{"command", "make test"}}),
+              green ? "exit=0 (3 ms)" : "exit=2 (3 ms)");
+    };
+    const auto begin = [&r](bool known) {
+        r.facts->begin({});
+        guards::UserWork theirs{.root = "/repo", .files = {{.path = "notes.txt"}}};
+        theirs.incomplete = known ? "" : "git was too slow";
+        // The commit the run began on: the files without the user's own change.
+        const auto user_has = std::exchange(r.trees->disk["/repo"], {});
+        const auto commit = r.trees->read("/repo", {}).value_or(TreePrint{}).tree;
+        r.trees->disk["/repo"] = user_has;
+        r.facts->began_on(commit, std::make_shared<const guards::UserWork>(std::move(theirs)));
+    };
+    begin(true);
+    check(false);
+    CHECK_FALSE(broken());
+    r.bash("sed -i s/a/b/ src/a.cpp", {"src/a.cpp"});
+    check(false);
+    CHECK_FALSE(broken()); // still red, as it was
+    check(true);
+    check(false);
+    CHECK(broken()); // the run had it green
+    r.trees->put("src/a.cpp", "");
+
+    begin(true);
+    check(true);
+    r.bash("sed -i s/a/b/ src/a.cpp", {"src/a.cpp"});
+    check(false);
+    CHECK(broken());
+    begin(true); // a file that the run changed: the check never ran before
+    check(false);
+    CHECK(broken());
+    // What nobody can tell is not held against the run.
+    begin(false);
+    check(false);
+    CHECK_FALSE(broken());
+    begin(true);
+    r.trees->fails = "git is not installed";
+    check(false);
+    CHECK_FALSE(broken());
+}
+
 TEST_CASE("app checks: what a check changes itself does not make it old", "[app]") {
     for (const auto* const line : {"make test",             // a snapshot, a formatter
                                    "git pull && make test", // what it brought was checked

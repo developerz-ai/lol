@@ -21,6 +21,7 @@
 #include <map>
 #include <optional>
 #include <ranges>
+#include <set>
 #include <span>
 #include <sstream>
 #include <string>
@@ -319,9 +320,17 @@ private:
 
     void stand_in(const Stand& stand, bool in_function) {
         stand_ = stand;
-        // The shell remembers the links it came through, the kernel does not.
-        dir_ = std::filesystem::weakly_canonical(stand.dir, ignored_);
+        dir_ = kernel_dir(stand.dir);
         guess_ = stand.guess || in_function;
+    }
+
+    // The shell remembers the links it came through, the kernel does not.
+    const std::filesystem::path& kernel_dir(const std::filesystem::path& dir) {
+        const auto [at, first] = kernel_dirs_.try_emplace(dir.native());
+        if (first) {
+            at->second = std::filesystem::weakly_canonical(dir, ignored_);
+        }
+        return at->second;
     }
 
     [[nodiscard]] Variables::Filled filled(std::string_view word) const {
@@ -419,6 +428,10 @@ private:
                 }
                 if (from.fell) {
                     dir = without_name(dir);
+                    if (dir.filename() == kGone && !under(kernel_dir(dir), work_.root)) {
+                        add_fallen(failed, {from});
+                        continue; // nothing of the user's is near: it stays where it is
+                    }
                     // Up from the deepest level is any level, as nobody counted them.
                     for (auto up = from.dir; deepest(from.dir) && under(up, dir) && up != dir;
                          up = up.parent_path()) {
@@ -592,8 +605,16 @@ private:
         }
         const auto paths = spelled_out(word);
         return !paths ? unseen(what) : first_of(*paths, [&](const std::string& p) {
+            // An absolute path that loses nothing from one place loses nothing from the next.
+            if (loses_nothing_.contains(p)) {
+                return Found{};
+            }
             auto refused = no_copy_anywhere(what, p);
-            return refused ? refused : target(what, p, Glob::shell);
+            refused = refused ? refused : target(what, p, Glob::shell);
+            if (!refused && p.starts_with('/')) {
+                loses_nothing_.insert(p);
+            }
+            return refused;
         });
     }
 
@@ -1374,6 +1395,8 @@ private:
     std::filesystem::path dir_;
     bool guess_ = false; // Stand::guess of it
     Stand stand_;
+    std::map<std::string, std::filesystem::path, std::less<>> kernel_dirs_; // of each Stand::dir
+    std::set<std::string, std::less<>> loses_nothing_;
     Runners runners_;
     mutable Looks looks_;
     mutable bool lost_ = false;               // the line is longer than anybody can follow

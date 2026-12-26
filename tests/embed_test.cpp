@@ -394,8 +394,6 @@ TEST_CASE("embed: the prompts say what a run was seen to trip on", "[embed]") {
     // "Tests are red, fix them" was met by a guessed rate, a changed expectation and a mock where
     // the test asked for the real service; the report said "Deferred: none".
     contains("prompts/system.md", "What an existing test expects, or the real call it makes,");
-    // Only a reason that names the file spares a round (agent/bent.cpp).
-    contains("prompts/system.md", "said under Assumed with its file, what it expected and");
     contains("prompts/system.md", "Never loosen a rule, skip a test or narrow the gate");
     contains("prompts/system.md", "Nor fit the code to one expected number");
     contains("prompts/system.md", "A service that does not answer is a finding to report");

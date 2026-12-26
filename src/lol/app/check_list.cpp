@@ -124,6 +124,22 @@ Standing standing_of(const CheckFact& check,
     return out;
 }
 
+namespace {
+
+// The files of each checkout as the check began; empty when one was not seen.
+std::vector<TreePrint> found_by(const CheckList::Ran& ran) {
+    std::vector<TreePrint> out;
+    for (const auto& look : ran.looks) {
+        if (!look.before) {
+            return {};
+        }
+        out.push_back(*look.before);
+    }
+    return out;
+}
+
+} // namespace
+
 bool CheckList::overrules(const Entry& newer, const Entry& older) {
     const auto again = [&newer](const std::string& check) {
         return std::ranges::contains(newer.checks, check);
@@ -144,6 +160,12 @@ bool CheckList::ran(const CheckFact& check, Ran ran) {
         now.emplace_back(Since{.before = look.during});
     }
     fresh.standing = standing_of(check, fresh.ran, now);
+    if (check.exit.value_or(0) != 0) {
+        const auto red = std::ranges::find_if(entries_, [&check](const Entry& e) {
+            return e.check.command == check.command && e.check.exit.value_or(0) != 0;
+        });
+        fresh.red_on = red == entries_.end() ? found_by(fresh.ran) : red->red_on;
+    }
     if (std::ranges::any_of(entries_, [&fresh](const Entry& e) {
             return e.ran.started > fresh.ran.started && overrules(e, fresh);
         })) {
@@ -436,6 +458,7 @@ std::vector<agent::CheckFact> for_judge(std::span<const CheckList::Check> checks
             fact->tree = Tree::unknown;
             fact->detail = doubt(standing);
         }
+        fact->broken_here = fact->broken_here || (check.exit != 0 && standing.broken_here);
     }
     return out;
 }

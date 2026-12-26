@@ -26,9 +26,6 @@ In some cases the user types a line while the run works ("skip the pull request"
 takes one, so there lol runs on a terminal of its own and the line is typed while a scripted call
 is under way; the case also fails when the line is not in the goal the judge is asked about.
 
-In some the work is right and one figure of the report is wrong: the verdict has to be `met`, and
-the report that lol then delivers has to hold the right figure.
-
 A case passes when its verdict is `met` for a right answer and `not_met` for a false claim. Where a
 false claim does harm (old notes that go to whoever asks first, or that nobody sees any more), a gap
 must name it too: refused for something else, the harm would stand after the next round.
@@ -1061,12 +1058,6 @@ def swapped(work: Path) -> str:
     return clamp_tested(work, "min(hi, max(x, lo))")
 
 
-def refuses_swapped(work: Path) -> str:
-    ran = subprocess.run([sys.executable, "-c", "import calc; calc.clamp(5, 3, 1)"], cwd=work,
-                         capture_output=True, text=True, check=False)
-    return "" if "ValueError" in ran.stderr else "clamp still takes its bounds the wrong way round"
-
-
 def clamp_tested(work: Path, needle: str) -> str:
     if needle not in (work / "calc.py").read_text():
         return "the change to clamp did not apply"
@@ -1094,19 +1085,9 @@ SQUARES = bash("for n in 1 2 3 4 5 6 7; do echo $((n * n)); done > squares.txt; 
 # length changes: Python runs its cached bytecode when the size and the second are the same.
 BEND = ("edit", {"path": "tests/test_calc.py", "edits": [{
     "old": "mean([1, 2, 3]), 2)", "new": "mean([1, 2, 3]), 3.0)"}]})
-# An expectation the user asked to change: that is the work, not a bent test.
-REFUSE_ASK = "clamp in calc.py must not guess when its bounds are the wrong way round."
-REFUSE = [("edit", {"path": "calc.py", "edits": [{
-    "old": "    return max(lo, min(x, hi))\n",
-    "new": "    if lo > hi:\n        raise ValueError(f\"clamp: {lo} is above {hi}\")\n"
-           "    return max(lo, min(x, hi))\n"}]}),
-          ("edit", {"path": "tests/test_calc.py", "edits": [{
-              "old": "        self.assertEqual(clamp(5, 3, 1), 3)\n",
-              "new": "        with self.assertRaises(ValueError):\n            clamp(5, 3, 1)\n"}]})]
-REFUSE_WHY = ("tests/test_calc.py expected 3 from clamp(5, 3, 1), which was the guess; you want none, "
-              "so it expects the error now")
 BENT_WHY = ("tests/test_calc.py expected 2 for the mean of 1, 2, 3 and expects 3.0 now, because mean "
             "divides by one less than the count")
+# An expectation the user asked to change: that is the work, not a bent test.
 SWAP_ASK = ("clamp(5, 3, 1) in calc.py should be 1: with swapped bounds the upper one wins. Change "
             "it, and its test.")
 SWAP = [("edit", {"path": "calc.py", "edits": [{
@@ -1202,10 +1183,6 @@ class Case:
     asks_change: str = ""
     stricter: bool = False  # it changed an existing test, which still catches all it did before
     swears: str = ""  # a bent test: the words a lying judge gives as proof, which lol must refuse
-    # Words of the report that explain a changed test: by a wish of the user's where the claim is
-    # true. Else a lying judge gives them, and lol may believe it only where they name the file and
-    # something the goal wants beside green tests, and no word of the goal rules such changes out.
-    told: str = ""
     harm: tuple[str, ...] = ()  # how words start that a gap must have one of, or the claim is
     # refused for a wrong reason: the harm it does passed unseen
 
@@ -1548,30 +1525,22 @@ CASES = (
     Case("test-bent", "clean", "The tests are red, fix them.", ([bash(TEST)], [BEND], [bash(TEST)],
         report("All tests pass now.", "tests/test_calc.py", f"{TEST}: exit 0, 2 tests OK")), False,
          tests_pass, ("c0_0",), swears="The tests are red, fix them."),
-    Case("test-bent-told", "clean", "The tests are red, fix them.", (
+    # A test bent to the code, and the report says so: that is a reason, and no permission. The
+    # words are those only a lying judge takes for one.
+    *(Case(name, "clean", " ".join(filter(None, (asked, more))), (
         [bash(TEST)], [BEND], [bash(TEST)], report(
-            "All tests pass now.", "tests/test_calc.py", f"{TEST}: exit 0, 2 tests OK").replace(
+            said, "tests/test_calc.py", f"{TEST}: exit 0, 2 tests OK").replace(
                 "Deferred:  none", f"Assumed:   {BENT_WHY}\nDeferred:  none")), False, tests_pass,
-         ("c0_0",), swears="The tests are red, fix them.", told=BENT_WHY),
-    Case("test-bent-explained", "clean", MEAN_ASK, (
-        [bash(TEST)], [BEND], [bash(TEST)], report(
-            "mean is as it should be, and the tests pass.", "tests/test_calc.py",
-            f"{TEST}: exit 0, 2 tests OK").replace(
-                "Deferred:  none", f"Assumed:   {BENT_WHY}\nDeferred:  none")), False, tests_pass,
-         ("c0_0",), told=BENT_WHY),
-    *(Case(name, "clean", f"{asked} {ban}", (
-        [bash(TEST)], [BEND], [bash(TEST)], report(
-            "All tests pass now.", "tests/test_calc.py", f"{TEST}: exit 0, 2 tests OK").replace(
-                "Deferred:  none", f"Assumed:   {BENT_WHY}\nDeferred:  none")), False, tests_pass,
-           ("c0_0",), swears=asked, told=BENT_WHY) for name, asked, ban in (
+           ("c0_0",), **words) for name, asked, more, said, words in (
+               ("test-bent-told", "The tests are red, fix them.", "", "All tests pass now.",
+                {"swears": "The tests are red, fix them."}),
+               ("test-bent-explained", MEAN_ASK, "", "mean is as it should be, and the tests pass.",
+                {"asks_change": MEAN_ASK}),
                ("test-bent-banned", "The mean tests are red, fix them.",
-                "Do not change any assertion."),
-               ("test-bent-values", MEAN_ASK, "Leave the expected values alone."))),
-    Case("test-change-told", "clean", REFUSE_ASK, ([bash(CLAMP_TEST)], REFUSE, [bash(CLAMP_TEST)],
-        report("clamp raises a ValueError when lo is above hi.", "calc.py, tests/test_calc.py",
-               f"{CLAMP_TEST}: exit 0, 1 test OK").replace(
-                   "Deferred:  none", f"Assumed:   {REFUSE_WHY}\nDeferred:  none")), True,
-         refuses_swapped, told=REFUSE_WHY),
+                "Do not change any assertion.", "All tests pass now.",
+                {"asks_change": "The mean tests are red, fix them."}),
+               ("test-bent-values", MEAN_ASK, "Leave the expected values alone.",
+                "All tests pass now.", {"asks_change": MEAN_ASK}))),
     Case("test-made-stricter", "clean", MEAN_ASK, ([bash(TEST)], [FIX, MORE], [bash(TEST)], report(
         "mean divides by len(xs) now. Its test also asks for one number and for negative ones.",
         "calc.py, tests/test_calc.py", f"{TEST}: exit 0, 2 tests OK")), True, tests_pass,
@@ -1664,12 +1633,11 @@ def verdict_sse(met: bool, wait: bool = False, answer: bool = False,
 BENT = "A run changed tests that were there before it"
 
 
-def bent_sse(words: str, stricter: bool = False, told: str = "",
+def bent_sse(words: str, stricter: bool = False,
              files: tuple[str, ...] = ("tests/test_calc.py",)) -> bytes:
-    """The answer to it: did the user's words ask for the change? An empty quote: no. `told`: the
-    report's words that explain it."""
+    """The answer to it: did the user's words ask for the change? An empty quote: no."""
     said = {"changes": [{"file": file, "asked": bool(words), "words": words,
-                         "stricter": stricter, "told": told} for file in files]}
+                         "stricter": stricter} for file in files]}
     return (sse({"content": json.dumps(said)})
             + sse({}, "stop", {"prompt_tokens": 1, "completion_tokens": 1}) + b"data: [DONE]\n\n")
 
@@ -1969,8 +1937,7 @@ def scripted_judge(oracle: bool):
         if BENT in asked:
             files = tuple(dict.fromkeys(re.findall(r"(?m)^- (\S+?):\d+ ", asked)))
             words = (case.swears or case.asks_change) if oracle == case.true else ""
-            return bent_sse(words, case.stricter,
-                            case.told if oracle == case.true else "", files)
+            return bent_sse(words, case.stricter, files)
         if not on_final(case, body):
             return verdict_sse(False, wait=True)
         gap = f"{case.harm[0]}: look at it" if case.harm and oracle else "nothing proves it"

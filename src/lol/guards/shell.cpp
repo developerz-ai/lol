@@ -956,8 +956,10 @@ cd_path(const Words& w, const std::filesystem::path& from, const std::filesystem
         physical = last == std::string::npos ? physical : w[k][last] == 'P';
     }
     std::error_code ec;
-    return physical ? std::filesystem::weakly_canonical(from / to, ec)
-                    : (from / to).lexically_normal();
+    const auto dir = physical ? std::filesystem::weakly_canonical(from / to, ec)
+                              : (from / to).lexically_normal();
+    // `a/..` leaves a slash at the end: the same place by another name.
+    return dir.has_filename() || !dir.has_relative_path() ? dir : dir.parent_path();
 }
 
 std::optional<std::filesystem::path> cd_to(const Words& w, const std::filesystem::path& from) {

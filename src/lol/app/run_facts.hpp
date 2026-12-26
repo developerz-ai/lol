@@ -8,6 +8,7 @@
 #include "lol/app/stopwatch.hpp"
 #include "lol/app/tool_facts.hpp"
 #include "lol/app/tree_print.hpp"
+#include "lol/guards/user_work.hpp"
 
 #include <boost/asio/any_io_executor.hpp>
 #include <boost/asio/awaitable.hpp>
@@ -95,6 +96,10 @@ public:
     // The commands that got clearly faster or slower over its edits, a row each.
     [[nodiscard]] std::vector<std::string> timings() const;
 
+    // The commit the run began on and what the user had changed by then, for Standing::broken_here:
+    // without them it stays false.
+    void began_on(std::string commit, std::shared_ptr<const guards::UserWork> theirs);
+
     // Reads the files checks run on. Without one no check is known to hold. Before the first call.
     void read_with(std::unique_ptr<TreeReader> trees) { reader_ = std::move(trees); }
 
@@ -172,6 +177,9 @@ private:
     void meet_locked(Pending& fresh);
     // Of a copy, outside the lock: the files of each check now, beside the ones it began with.
     void look_after(Pending& pending, const std::stop_token& stop);
+    // Was a file of these not as the run found it?
+    [[nodiscard]] bool changed_by_run(std::span<const TreePrint> trees,
+                                      const Patience& patience) const;
     [[nodiscard]] std::vector<CheckList::Check> checks_locked() const;
     // main waits for each of its calls: once it has ended, one without a result was cut off.
     // Without those that `known` has as red, which is not forgotten for a run that did not end.
@@ -209,6 +217,8 @@ private:
     std::uint64_t started_ = 0;  // calls so far
     std::uint64_t writers_ = 0;  // and those that may write
     std::unique_ptr<TreeReader> reader_;
+    std::string start_commit_;
+    std::shared_ptr<const guards::UserWork> theirs_;
     CheckList checks_;
     Stopwatch stopwatch_;
     std::set<std::string> trees_;

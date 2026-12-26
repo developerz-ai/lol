@@ -12,7 +12,8 @@ class Library;
 namespace lol::agent {
 
 // What the user typed in a message of a stored conversation: without the page of a command
-// (without_prompts), and of what lol hung on it only the lines they typed meanwhile.
+// (without_prompts) and the files attached to it, and of what lol hung on it only the lines they
+// typed meanwhile.
 [[nodiscard]] std::string typed_in(std::string_view message, const prompt::Library& library);
 
 // What the user said in a conversation, asked about the models main names. A model knows the
@@ -20,8 +21,9 @@ namespace lol::agent {
 // user never said is such a guess (docs/idea/04 § Dynamic). Not thread-safe.
 class UserWords {
 public:
-    // One line of the user's, as typed: no page of a command, no file it attaches. What it calls
-    // `CLAUDE.md` or `.claude/` is a file, and names no model.
+    // One line of the user's, as typed: no page of a command, no file it attaches. What is piped in
+    // beside it is not theirs; what it calls `CLAUDE.md` or `.claude/` is a file, and names no
+    // model.
     void heard(std::string_view text);
 
     // The project's instructions, in place of the ones before. A version may be said in them; what

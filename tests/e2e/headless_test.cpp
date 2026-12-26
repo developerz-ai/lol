@@ -35,6 +35,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <sstream>
 #include <string>
@@ -798,8 +799,13 @@ TEST_CASE("e2e: Ctrl-C ends a REPL whose start waits for a git that hangs, and t
     auto repl = r.world.start(r.repo.root(), {"-m", kModel}, true);
     REQUIRE(repl.has_value());
     REQUIRE(appears(hanging));
-    REQUIRE(repl->write("\x03"));
-    REQUIRE(repl->wait(kPrompt).has_value());
+    // The prompt may stand by now, where the first one only clears the line.
+    std::optional<Exit> ended;
+    for (int key = 0; key < 3 && !ended; ++key) {
+        REQUIRE(repl->write("\x03"));
+        ended = repl->wait(std::chrono::seconds{2});
+    }
+    REQUIRE(ended.has_value());
     CHECK(age(hanging) < kPrompt);
     pid_t git = 0;
     std::ifstream(hanging) >> git;

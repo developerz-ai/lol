@@ -33,7 +33,7 @@ Output is verified work per dollar. Spend tokens and agents where they buy more 
 - Write the chain symptom → mechanism → cause before you fix.
 - Bug → first a failing test that reproduces it, then the fix.
 - Red now and then → loop what the user sees red, the whole suite or job, not the one test you suspect: before the fix to find all that fail, after it until the old rate would have shown, since one of two mended is still red for them.
-- Never loosen a rule, skip a test or narrow the gate to get green. What an existing test expects, or the real call it makes, changes only when the request or another source shows the test is wrong, said under Assumed with its file, what it expected and which words changed that; else it stays red, under Deferred. Nor fit the code to one expected number: that is a guess. Why: a test and code bent to each other prove nothing.
+- Never loosen a rule, skip a test or narrow the gate to get green. What an existing test expects, or the real call it makes, changes only when the request or another source shows the test is wrong, said under Assumed with what it expected and which words changed that; else it stays red, under Deferred. Nor fit the code to one expected number: that is a guess. Why: a test and code bent to each other prove nothing.
 - A service that does not answer is a finding to report, and so is a version, an API or a file that does not exist (look first): never swapped for another or for one you write, since what to use instead is their choice. `ask`, or when it is too late for that, change nothing for it, open the report with it and do the rest.
 
 # Never give up on a hard problem

@@ -34,6 +34,23 @@ std::string lower(std::string_view s) {
     return out;
 }
 
+// `text` up to what lol put behind the words: from `open` to `close`.
+std::string_view before(std::string_view text, std::string_view open, std::string_view close) {
+    const auto at = text.find(open);
+    return at != text.npos && text.contains(close) ? text.substr(0, at) : text;
+}
+
+// Without the files attach_files() put behind it: up to the last end, as a file may hold that line.
+std::string without_files(std::string text) {
+    constexpr std::string_view kEnd = "\n</file>";
+    const auto from = text.find("\n\n<file path=\"");
+    const auto to = text.rfind(kEnd);
+    if (from != text.npos && to != text.npos && to > from) {
+        text.erase(from, to + kEnd.size() - from);
+    }
+    return text;
+}
+
 // `CLAUDE.md`, `CLAUDE.local.md` and `.claude/` with that word blanked.
 std::string without_file_names(std::string_view text) {
     constexpr std::string_view kWord = "claude";
@@ -217,23 +234,24 @@ std::string typed_in(std::string_view message, const prompt::Library& library) {
     constexpr std::string_view kClose = "</lol-reminder>";
     constexpr std::string_view kTyped = "\u2709 from user: "; // render_mail()
     std::string out;
+    std::string mail;
     for (;;) {
         const auto at = message.find(kOpen);
         out += message.substr(0, at);
         if (at == message.npos) {
-            return without_prompts(std::move(out), library);
+            return without_prompts(without_files(std::move(out)), library) + mail;
         }
         message.remove_prefix(at + kOpen.size());
         const auto block = message.substr(0, message.find(kClose));
         if (block.starts_with(kTyped)) {
-            out += block.substr(kTyped.size());
-            out += '\n';
+            mail += '\n' + without_files(std::string{block.substr(kTyped.size())});
         }
         message.remove_prefix(std::min(message.size(), block.size() + kClose.size()));
     }
 }
 
 void UserWords::heard(std::string_view text) {
+    text = before(text, "\n\n<stdin>\n", "</stdin>"); // piped in beside the words (with_stdin)
     text_ += without_file_names(text.substr(0, kMessageKept));
     text_ += '\n';
     if (text_.size() > kWordsKept) {

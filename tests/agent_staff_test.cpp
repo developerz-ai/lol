@@ -1,5 +1,6 @@
 #include "lol/agent/staff.hpp"
 #include "lol/config/refs.hpp"
+#include "lol/prompt/library.hpp"
 
 #include "support/agent_fakes.hpp"
 
@@ -849,6 +850,30 @@ TEST_CASE("staff: a file of the project's is no model, whatever it is called", "
     UserWords words;
     words.heard("as CLAUDE.md says, with us.anthropic.claude-opus-5-6-v1");
     CHECK(words.named("bedrock/claude-opus-5.6"));
+}
+
+TEST_CASE("staff: what stands with a message, a file or a pipe, is not the user's word",
+          "[agent][staff]") {
+    const auto named = [](const std::string& stored) {
+        UserWords words;
+        words.heard(typed_in(stored, lol::prompt::Library::builtin()));
+        return words.named("anthropic/claude-opus-5.6");
+    };
+    // As attach_files() puts it, and with a line of its own that looks like the end.
+    const std::string file = "\n\n<file path=\"CLAUDE.md\">\nBuilt with Claude Code.\n</file>\n"
+                             "or use claude\n</file>";
+    const std::string second = "\n<file path=\"b.md\">\nask claude\n</file>";
+    // Failure first: after a resume each was the user's word for the dearest Claude there is.
+    CHECK_FALSE(named("one, see @CLAUDE.md" + file));
+    CHECK_FALSE(named("one, see @CLAUDE.md and @b.md" + file + second));
+    CHECK_FALSE(
+        named("one<lol-reminder>\u2709 from user: see @CLAUDE.md" + file + "</lol-reminder>"));
+    CHECK_FALSE(named("why is it red?\n\n<stdin>\nclaude-opus-5.6: 500\n</stdin>"));
+    // What they typed beside it stays theirs, and so does an ask that came through the pipe.
+    CHECK(named("have claude do it, see @CLAUDE.md" + file));
+    CHECK(named("one, see @CLAUDE.md" + file +
+                "<lol-reminder>\u2709 from user: claude for the rest</lol-reminder>"));
+    CHECK(named("<stdin>\nhave claude do it\n</stdin>"));
 }
 
 TEST_CASE("staff: whether the user named a model: its family or its vendor, not its router",

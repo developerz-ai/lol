@@ -71,7 +71,7 @@ TEST_CASE("report: a later whole one takes the place of all before it", "[agent]
     // A variable that it no longer names may be one the user has to set.
     const auto set = std::format("{}\nSet FEE_MODE first.", kWhole);
     CHECK(joined({set, kAnew}) ==
-          std::format("{}\nAlso named earlier in the run: FEE_MODE", kAnew));
+          std::format("{}\n\nAlso named earlier in the run: FEE_MODE", kAnew));
     // A stub is no report of the run, whatever it names.
     const auto stub = joined({std::format("{}\nAssumed: {}", kWhole, std::string(400, 'a')),
                               "Changed: search.cpp, search.md\nVerified: #12"});
@@ -117,51 +117,121 @@ TEST_CASE("report: one that names no file is replaced only by its own words", "[
     CHECK(joined({kFirst, again}) == again);
 }
 
-TEST_CASE("report: what was deferred or warned of is never lost, only said again", "[agent][run]") {
-    constexpr std::string_view kNone = "Search is live.\nChanged: search.cpp, search.md\nVerified: "
-                                       "#12, make test → 0\nDeferred: none";
-    const auto left = [&](std::string_view first, std::string_view then) {
-        const auto text = joined({first, then});
-        REQUIRE(text.starts_with(then));
-        return text.substr(then.size());
-    };
-    const auto with = [](std::string_view more) {
-        return std::format("Search is there.\nChanged: search.cpp, search.md\nVerified: #12\n{}",
-                           more);
-    };
-    constexpr std::string_view kHead = "\nDeferred or warned of earlier, and not named since: ";
-    using Pair = std::pair<std::string_view, std::string_view>;
+namespace {
+
+constexpr std::string_view kDeferred =
+    "\n\nDeferred in an earlier report of this run; lol cannot tell whether it was done since: ";
+constexpr std::string_view kWarned =
+    "\n\nWarned of in an earlier report of this run; lol cannot tell whether it still holds: ";
+
+// A report of the whole run, as every one below is: only `more` differs.
+std::string with(std::string_view more, std::string_view opens = "Search is there.") {
+    return std::format(
+        "{}\nChanged: search.cpp, search.md\nVerified: #12, make test → 0\n{}", opens, more);
+}
+
+// What lol says below `then`, which takes the place of `first`.
+std::string left(std::string_view first, std::string_view then) {
+    Report report;
+    report.add(std::string(first));
+    report.add(std::string(then));
+    CHECK(report.said() == then); // and that is all the judge reads
+    return report.owed();
+}
+
+} // namespace
+
+TEST_CASE("report: what was deferred or warned of is never lost", "[agent][run]") {
+    const auto none = with("Deferred: none", "Search is live.");
+    using Pair = std::pair<std::string_view, std::string>;
     for (const auto& [said, stays] :
-         {Pair{"Deferred: the old sessions are not migrated; set FEE_MODE first",
-               "the old sessions are not migrated; set FEE_MODE first"},
+         {Pair{"Deferred: old sessions are not migrated; set FEE_MODE first",
+               std::format("{}old sessions are not migrated; set FEE_MODE first", kDeferred)},
           Pair{"## Deferred\n\n- the docs\n- macOS has no\n  runner\n\n## Next\nship it",
-               "the docs; macOS has no runner"},
-          Pair{"Deferred: none, but the docs", "none, but the docs"},
-          Pair{"Deferred: nonexistent keys pass", "nonexistent keys pass"},
+               std::format("{}the docs; macOS has no runner", kDeferred)},
+          Pair{"Deferred: none, but the docs", std::format("{}the docs", kDeferred)},
+          Pair{"Deferred: nonexistent keys pass",
+               std::format("{}nonexistent keys pass", kDeferred)},
+          Pair{"Deferred: none of the keys expire",
+               std::format("{}none of the keys expire", kDeferred)},
           Pair{"Deferred:\n- **macOS**: no runner\n- src/**/x: a **slow** one",
-               "macOS: no runner; src/**/x: a **slow** one"},
-          Pair{"Deferred: none\n**Warning:** restart the workers", "Warning: restart the workers"},
-          Pair{"Warning:\nrestart the workers\nNext: nothing", "restart the workers"},
-          Pair{"Next: you have to restart the workers", "you have to restart the workers"}}) {
-        CHECK(left(with(said), kNone) == std::format("{}{}", kHead, stays));
+               std::format("{}macOS: no runner; src/**/x: a **slow** one", kDeferred)},
+          Pair{"Deferred: #13", std::format("{}#13", kDeferred)},
+          Pair{"Deferred: the docs\n**Warning:** restart the workers",
+               std::format(
+                   "{}the docs{}Warning: restart the workers", kDeferred, kWarned.substr(1))},
+          Pair{"Warning:\nrestart the workers\nNext: nothing",
+               std::format("{}restart the workers", kWarned)},
+          Pair{"Next: you have to restart the workers",
+               std::format("{}you have to restart the workers", kWarned)}}) {
+        CHECK(left(with(said), none) == stays);
     }
     for (const std::string_view nothing : {"Deferred: none",
                                            "Deferred: Nothing.",
+                                           "Deferred: (none)",
+                                           "Deferred: -",
+                                           "Deferred: —",
+                                           "Deferred: n/a",
+                                           "Deferred: nothing is left",
                                            "Deferred: none (all of it is in)",
                                            "Deferred: not stated",
                                            "Next: tell the team"}) {
-        CHECK(left(with(nothing), kNone).empty());
+        CAPTURE(nothing);
+        CHECK(left(with(nothing), none).empty());
     }
+    // It stays however many reports follow, with what was added to an older one, once; until
+    // something said since speaks of it, a word about a gap too.
+    Report report;
+    report.add(with("Deferred: PDF export"));
+    report.add("Note: the key is old.");
+    report.add(none);
+    report.add(with("Deferred: nothing"));
+    CHECK(report.owed() ==
+          std::format("{}PDF export{}Note: the key is old", kDeferred, kWarned.substr(1)));
+    report.add("The export to PDF works now.");
+    CHECK(report.owed() == std::format("{}Note: the key is old", kWarned));
+}
 
-    // Said again in other words, or done: no line. Said of something else in the same words: one.
+TEST_CASE("report: what a later one speaks of is not told again as deferred", "[agent][run]") {
+    // Seen: finished work told as open for the reason that had stood beside it.
+    CHECK(left(with("Deferred: PDF export · it needs a headless browser, and there is none"),
+               with("Deferred: none", "Notes can be exported as CSV and PDF."))
+              .empty());
+    CHECK(left(with("Deferred: the PR is not merged: CI is still running"),
+               with("PRs: #14 import · merged\nDeferred: none"))
+              .empty());
     const auto first = with("Deferred: the migration of the old sessions is not run");
-    CHECK(left(first, with("Deferred: sessions: the migration has to run")).empty());
+    CHECK(left(first, with("Deferred: the migration of\n  old sessions has to run")).empty());
     CHECK(left(first, with("Assumed: the migration of old sessions may run now")).empty());
-    CHECK(left(with("Deferred: the docs are not written"), with("The tests are not flaky."))
-              .ends_with(": the docs are not written"));
-    // It stays however many reports follow, and with what was added to the older one.
-    CHECK(joined({first, "Note: the key is old.", kNone, with("Deferred: nothing")})
-              .ends_with("the migration of the old sessions is not run; Note: the key is old"));
+    CHECK(left(with("Deferred: docs"), with("Deferred: docs")).empty());
+
+    // The same words of something else: a line too many claims nothing, one too few is a loss.
+    const auto tests = with("Deferred: tests for the login route are not written");
+    CHECK(left(tests,
+               "It is in.\nChanged: search.cpp, search.md\nVerified: #12, the login route answers "
+               "and all old tests pass, those written by hand too\nDeferred: none")
+              .ends_with(": tests for the login route are not written"));
+    CHECK(left(tests, with("Deferred: none", "The login route answers and old tests pass."))
+              .ends_with(": tests for the login route are not written"));
+    CHECK(
+        left(with("Deferred: docs"), with("Assumed: the docs are in English")).ends_with(": docs"));
+    CHECK(left(with("Deferred: Linux, macOS and Windows builds"), with("Assumed: Linux on x64"))
+              .ends_with(": Linux, macOS and Windows builds"));
+}
+
+TEST_CASE("report: one that goes on with another's text keeps lol's word out of what is said",
+          "[agent][run]") {
+    Report turn; // a turn has a report of its own, whose text the run goes on with
+    turn.add(with("Deferred: PDF export; set FEE_MODE\nWarning: the key is old"));
+    turn.add(with("Deferred: none", "Search is live."));
+    Report run;
+    run.add(turn.text());
+    CHECK(run.said() == turn.said());
+    CHECK(run.owed() == turn.owed());
+    CHECK(run.text() == turn.text());
+    run.add(with("Deferred: the PDF export", "Search is live, and fast."));
+    CHECK_FALSE(run.owed().contains("PDF export"));
+    CHECK(run.owed().contains("set FEE_MODE"));
 }
 
 TEST_CASE("report: what the judge sent back stands, whatever its form", "[agent][run]") {

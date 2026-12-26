@@ -11,6 +11,8 @@
 #include <iterator>
 #include <optional>
 #include <ranges>
+#include <set>
+#include <span>
 #include <utility>
 
 namespace lol::agent {
@@ -158,12 +160,15 @@ std::string_view past(std::string_view text, std::string_view marks) {
     return text.substr(std::min(text.find_first_not_of(marks), text.size()));
 }
 
-// `- **Deferred**: x` → `Deferred**: x`, `1. the docs` → `the docs`.
+// `- **Deferred**: x` → `Deferred**: x`, `1. the docs` → `the docs`, `## Next` → `Next`; not `#12`.
 std::string_view past_bullet(std::string_view line) {
-    constexpr std::string_view kMarks = " \t\r#*_->";
+    constexpr std::string_view kMarks = " \t\r*_->";
     line = past(line, kMarks);
     if (line.starts_with("•")) {
         line = past(line.substr(std::string_view{"•"}.size()), kMarks);
+    }
+    if (const auto text = past(line, "#"); text.starts_with(' ')) {
+        line = past(text, kMarks);
     }
     const auto number = std::min(line.find_first_not_of("0123456789"), line.size());
     const auto then = line.substr(number);
@@ -201,24 +206,77 @@ std::optional<std::string_view> behind(std::string_view sentence, std::string_vi
     return rest.front() == ':' ? std::optional{past_bullet(rest.substr(1))} : std::nullopt;
 }
 
-// `none`, `Nothing.`, `none (all of it is in)`; not `none of the sessions`, `none, but the docs`.
-bool nothing_said(std::string_view sentence) {
-    const auto text = folded(sentence);
-    if (std::ranges::none_of(
-            text, [](char c) { return letter(c) || static_cast<unsigned char>(c) >= 0x80; })) {
-        return true;
-    }
-    for (const std::string_view no : {"none", "nothing", "not stated"}) {
-        const auto rest = text.substr(std::min(no.size(), text.size()));
-        if (text.starts_with(no) && (rest.empty() || !letter(rest.front()))) {
-            return std::ranges::none_of(
-                       std::to_array<std::string_view>(
-                           {" of ", " is ", " are ", " was ", " has ", " in ", " on "}),
-                       [&](std::string_view goes_on) { return rest.starts_with(goes_on); }) &&
-                   !rest.contains(" but ") && !rest.contains(" except ");
+struct Sentence {
+    std::string_view section{}; // it stands in: `Deferred`; empty before the first
+    std::string says{};         // without the section's name, or a mark before it
+};
+
+// A line that is indented under another goes on with it.
+std::vector<Sentence> read(std::string_view text) {
+    constexpr std::array<std::string_view, 9> kSections{"Try it",
+                                                        "Root cause",
+                                                        "Changed",
+                                                        "Verified",
+                                                        "PRs",
+                                                        "Assumed",
+                                                        "Deferred",
+                                                        "Next",
+                                                        "Since then"};
+    std::vector<Sentence> out;
+    std::string_view section;
+    for (const auto part : std::views::split(text, '\n')) {
+        const std::string_view line(part);
+        const auto bare = past_bullet(line);
+        bool goes_on = !line.starts_with(bare) && past(line, " \t") == bare;
+        for (const auto sentence : sentences(bare)) {
+            auto says = past_bullet(sentence);
+            for (const auto name : kSections) {
+                if (const auto rest = behind(says, name)) {
+                    section = name;
+                    says = *rest;
+                    goes_on = false;
+                    break;
+                }
+            }
+            says = says.substr(0, says.find_last_not_of(" \t\r.*_") + 1);
+            if (std::exchange(goes_on, false) && !out.empty() && !out.back().says.empty()) {
+                out.back().says += std::format(" {}", says);
+            } else {
+                out.push_back({.section = section, .says = std::string(says)});
+            }
         }
     }
-    return false;
+    return out;
+}
+
+bool starts_with_any(std::string_view text, std::span<const std::string_view> words) {
+    return std::ranges::any_of(words, [&](std::string_view w) { return text.starts_with(w); });
+}
+
+// What a sentence under `Deferred` puts off: nothing for `none`, `(nothing)`, `none (all of it is
+// in)` and `-`; `the docs` for `none, but the docs`; all of `none of the sessions are migrated`.
+std::string_view put_off(std::string_view says) {
+    constexpr std::array<std::string_view, 7> kGoesOn{
+        " of ", " is ", " are ", " was ", " has ", " in ", " on "};
+    const auto opens = past(says, " (*_`\"'");
+    for (const std::string_view no : {"none", "nothing", "not stated", "n/a"}) {
+        const auto rest = opens.substr(std::min(no.size(), opens.size()));
+        if (folded(opens.substr(0, no.size())) != no || (!rest.empty() && letter(rest.front()))) {
+            continue;
+        }
+        for (const std::string_view but : {" but ", " except "}) {
+            if (const auto at = rest.find(but); at != rest.npos) {
+                return rest.substr(at + but.size());
+            }
+        }
+        const bool all_in = rest.contains(" deferred") || rest.contains(" left") ||
+                            rest.contains(" open") || rest.contains(" missing");
+        return starts_with_any(rest, kGoesOn) && !all_in ? says : std::string_view{};
+    }
+    const bool words = std::ranges::any_of(says, [](char c) {
+        return letter(c) || digit(c) || static_cast<unsigned char>(c) >= 0x80;
+    });
+    return words && says != "—" && says != "–" ? says : std::string_view{};
 }
 
 // `macOS**: no runner`, as past_bullet() took the mark before it, without the other half.
@@ -235,20 +293,24 @@ std::string whole_marks(std::string_view sentence) {
     return out;
 }
 
-constexpr std::string_view kOwed = "Deferred or warned of earlier, and not named since";
-constexpr std::string_view kVariables = "Also named earlier in the run";
+struct OwedLine {
+    Owed::Kind kind;
+    std::string_view head;
+    std::string_view between;
+};
 
-// What the user must not miss: each thing deferred, and each warning, a sentence each.
-std::vector<std::string> owed_in(std::string_view text) {
-    constexpr std::array<std::string_view, 9> kOthers{"Try it",
-                                                      "Root cause",
-                                                      "Changed",
-                                                      "Verified",
-                                                      "PRs",
-                                                      "Assumed",
-                                                      "Next",
-                                                      "Since then",
-                                                      kVariables};
+// Only what lol knows: that it was said, and by whom.
+constexpr std::array<OwedLine, 3> kOwed{
+    {{Owed::Kind::deferred,
+      "Deferred in an earlier report of this run; lol cannot tell whether it was done since",
+      "; "},
+     {Owed::Kind::warned,
+      "Warned of in an earlier report of this run; lol cannot tell whether it still holds",
+      "; "},
+     {Owed::Kind::variable, "Also named earlier in the run", ", "}}};
+
+// What the user must not miss of a report: each thing deferred, and each warning.
+std::vector<Owed> owed_in(std::string_view text) {
     constexpr std::array<std::string_view, 16> kWarns{"warning",
                                                       "⚠",
                                                       "caution",
@@ -265,85 +327,99 @@ std::vector<std::string> owed_in(std::string_view text) {
                                                       "do not",
                                                       "don't",
                                                       "make sure"};
-    const auto other = [&](std::string_view sentence) {
-        std::optional<std::string_view> says;
-        for (const auto name : kOthers) {
-            says = says ? says : behind(sentence, name);
-        }
-        return says;
-    };
-    std::vector<std::string> out;
-    bool inside = false;
-    bool goes_on = false; // the line before ended in one of them
-    for (const auto part : std::views::split(text, '\n')) {
-        const std::string_view line(part);
-        const auto bare = past_bullet(line);
-        const bool wraps = !bare.empty() && line.find_first_not_of(" \t") == line.find(bare) &&
-                           !line.starts_with(bare);
-        if (goes_on && wraps && !other(bare) && !behind(bare, "Deferred")) {
-            out.back() += std::format(" {}", bare);
+    std::vector<Owed> out;
+    std::string_view section;
+    bool below = false; // a `Warning:` that has its line to itself
+    for (const auto& sentence : read(text)) {
+        below = below && sentence.section == section;
+        section = sentence.section;
+        const bool warns = starts_with_any(folded(sentence.says), kWarns);
+        if (warns && sentence.says.ends_with(':')) {
+            below = true;
             continue;
         }
-        goes_on = false;
-        for (const auto sentence : sentences(bare)) {
-            auto says = past_bullet(sentence);
-            const auto owes = behind(says, "Deferred").or_else([&] { return behind(says, kOwed); });
-            if (owes) {
-                inside = true;
-                says = *owes;
-            } else if (const auto rest = other(says)) {
-                inside = false; // but for a warning in it
-                says = *rest;
-            }
-            const auto opens = folded(says.substr(0, 16));
-            const bool warns = std::ranges::any_of(
-                kWarns, [&](std::string_view word) { return opens.starts_with(word); });
-            says = says.substr(0, says.find_last_not_of(" \t\r.*_") + 1);
-            if (warns && says.ends_with(':')) { // what it warns of is below
-                inside = true;
-            } else if ((inside || warns) && !nothing_said(says)) {
-                out.push_back(whole_marks(says));
-                goes_on = true;
-            }
+        const bool deferred = section == "Deferred" && !warns;
+        const auto what = deferred ? put_off(sentence.says) : std::string_view(sentence.says);
+        if (!what.empty() && (deferred || warns || below)) {
+            out.push_back({.kind = warns || below ? Owed::Kind::warned : Owed::Kind::deferred,
+                           .what = whole_marks(what)});
         }
     }
     return out;
 }
 
-// Whether one sentence of `text` says it, in whatever words: three of five that carry meaning.
-bool told_in(std::string_view text, std::string_view owed) {
-    constexpr std::array<std::string_view, 20> kSmall{
-        "the",  "and",  "are", "not", "was",  "were", "has",   "have", "for",  "with",
-        "that", "this", "its", "but", "from", "all",  "still", "now",  "will", "you"};
-    auto words = words_of(owed);
-    std::erase_if(words,
-                  [&](const std::string& word) { return std::ranges::contains(kSmall, word); });
-    return std::ranges::any_of(sentences(text), [&](std::string_view sentence) {
-        return said_in(words, words_of(sentence)) >= 60;
-    });
+// Its words that carry meaning.
+std::set<std::string> meaning(std::string_view text) {
+    constexpr std::array<std::string_view, 43> kSmall{
+        "the",  "and",  "are", "not",  "was", "were", "has",   "have", "for", "with", "that",
+        "this", "its",  "but", "from", "all", "any",  "still", "yet",  "now", "will", "you",
+        "can",  "none", "is",  "it",   "to",  "of",   "in",    "on",   "at",  "by",   "as",
+        "an",   "or",   "no",  "so",   "be",  "do",   "if",    "a",    "i",   "we"};
+    std::set<std::string> out;
+    std::string word;
+    for (const char c : folded(text) + ' ') {
+        if (letter(c) || digit(c) || c == '_' || static_cast<unsigned char>(c) >= 0x80) {
+            word += c;
+        } else if (!word.empty()) {
+            if (!std::ranges::contains(kSmall, word)) {
+                out.insert(word);
+            }
+            word.clear();
+        }
+    }
+    return out;
 }
 
-// What the user would miss of `earlier` with only `later` to read, a line for each kind: what was
-// deferred or warned of, and the variables of a report, as one may be to set. PRs have a row of
-// lol's own.
-std::string still_owed(std::string_view later, std::string_view earlier) {
-    std::string owed;
-    for (const auto& one : owed_in(earlier)) {
-        if (std::ranges::none_of(std::views::split(later, '\n'), [&](const auto line) {
-                return told_in(std::string_view(line), one);
-            })) {
-            owed += std::format("{}{}", owed.empty() ? "" : "; ", one);
-        }
+// `export` and `exported`, `PR` and `PRs`.
+bool same_word(std::string_view one, std::string_view other) {
+    if (one.size() > other.size()) {
+        std::swap(one, other);
     }
-    auto out = owed.empty() ? std::string{} : std::format("\n{}: {}", kOwed, owed);
-    std::string names;
-    if (is_final_report(later)) {
-        for (const auto name :
-             left_out(std::format("{}{}", later, out), earlier) | std::views::filter(variable)) {
-            names += std::format("{}{}", names.empty() ? "" : ", ", name);
-        }
+    if (!other.starts_with(one)) {
+        return false;
     }
-    return names.empty() ? out : std::format("{}\n{}: {}", out, kVariables, names);
+    const auto ending = other.substr(one.size());
+    return ending.empty() || ending == "s" ||
+           (one.size() > 3 &&
+            (ending == "es" || ending == "d" || ending == "ed" || ending == "ing"));
+}
+
+// The thing itself, without the reason: `PDF export · it needs a browser`, `PDF export, no browser
+// here`; all of `Linux, macOS and Windows`.
+std::set<std::string> thing(const Owed& owed) {
+    std::string_view what = owed.what;
+    if (const auto head = what.find(": "); owed.kind == Owed::Kind::warned && head < 16) {
+        what.remove_prefix(head + 2); // `Warning: `
+    }
+    for (const std::string_view then : {" · ", ": ", " because ", " (", " — "}) {
+        what = what.substr(0, what.find(then));
+    }
+    auto first = meaning(what.substr(0, what.find(", ")));
+    return first.size() > 1 ? first : meaning(what);
+}
+
+// Whether `text` speaks of it: a sentence with four of five of its words. Not one under `Verified`,
+// where a test of something else has the same words; and one word alone is no more than a mention,
+// but where the text defers it, too. What is wrongly not found costs a line, which claims nothing;
+// what is wrongly found would be lost.
+bool speaks_of(const std::vector<Sentence>& text, const Owed& owed) {
+    if (owed.kind == Owed::Kind::variable) {
+        return std::ranges::any_of(text,
+                                   [&](const Sentence& s) { return names(s.says, owed.what); });
+    }
+    const auto words = thing(owed);
+    return !words.empty() && std::ranges::any_of(text, [&](const Sentence& sentence) {
+        if (sentence.section == "Verified" ||
+            (words.size() == 1 && sentence.section != "Deferred")) {
+            return false;
+        }
+        const auto told =
+            meaning(std::format("{}{}", sentence.section == "PRs" ? "PR " : "", sentence.says));
+        const auto shared = std::ranges::count_if(words, [&](const auto& word) {
+            return std::ranges::any_of(told, [&](const auto& t) { return same_word(word, t); });
+        });
+        return static_cast<std::size_t>(shared) * 5 >= words.size() * 4;
+    });
 }
 
 // Whether `later` tells all of what `earlier` told, as things stand now. A report does when it
@@ -353,7 +429,7 @@ std::string still_owed(std::string_view later, std::string_view earlier) {
 bool replaces(std::string_view later, std::string_view earlier) {
     const auto gone = left_out(later, earlier);
     if (is_final_report(earlier)) {
-        const auto count = [](const auto& names) { // still_owed() tells those
+        const auto count = [](const auto& names) { // owed() tells those
             return std::ranges::count_if(names, std::not_fn(variable));
         };
         const auto named = count(left_out({}, earlier));
@@ -409,34 +485,90 @@ bool ends_with_report(const provider::Message& reply) {
 }
 
 void Report::add(std::string said) {
+    if (!kept()) {
+        parts_.clear();
+        owed_.clear();
+    }
+    take_owed(said);
     if (blank(said) || (kept() && in_sentences(last_).contains(in_sentences(said)))) {
         return; // what was said before the last word may be what this takes back: that is news
     }
     const bool report = is_final_report(said);
     last_ = said;
-    if (!kept()) {
-        parts_.clear();
-    }
-    std::string old;
+    const auto tells = read(said);
+    bool replaced = false;
     // An answer is one to what was said last; a report may be of the whole run.
     const auto last = report || parts_.empty() ? parts_.end() : std::next(parts_.begin());
     const auto goes = std::remove_if(parts_.begin(), last, [&](const Part& part) {
-        const bool replaced = replaces(said, part.said);
-        old += replaced ? std::format("{}{}\n", part.said, part.since) : "";
-        return replaced;
+        if (!replaces(said, part.said)) {
+            return false;
+        }
+        replaced = true;
+        const auto since = read(part.since);
+        for (auto& owed : owed_in(part.said)) {
+            if (!speaks_of(since, owed)) {
+                owed_.push_back(std::move(owed));
+            }
+        }
+        std::ranges::move(owed_in(part.since), std::back_inserter(owed_));
+        if (report) { // one may be to set; PRs have a row of lol's own
+            const auto old = part.said + part.since;
+            for (const auto name : left_out(said, old) | std::views::filter(variable)) {
+                owed_.push_back({.kind = Owed::Kind::variable, .what = std::string(name)});
+            }
+        }
+        return true;
     });
     parts_.erase(goes, last);
-    if (old.empty() && !parts_.empty() && (!report || changed_nothing(said))) {
+    if (!replaced && !parts_.empty() && (!report || changed_nothing(said))) {
         parts_.front().since += std::format("{}{}", kSince, said);
     } else {
-        said += still_owed(said, old);
         parts_.insert(parts_.begin(), Part{.said = std::move(said)});
         whole_ = whole_ || report;
     }
-    text_.clear();
+    std::erase_if(owed_, [&](const Owed& owed) { return speaks_of(tells, owed); });
+    said_.clear();
     for (const auto& part : parts_) {
-        text_ += std::format("{}{}{}", text_.empty() ? "" : kBefore, part.said, part.since);
+        said_ += std::format("{}{}{}", said_.empty() ? "" : kBefore, part.said, part.since);
     }
+}
+
+void Report::take_owed(std::string& said) {
+    for (const auto& [kind, head, between] : kOwed) {
+        const auto line = std::format("\n{}: ", head);
+        const auto at = said.rfind(line);
+        if (at == said.npos) {
+            continue;
+        }
+        const auto end = std::min(said.find('\n', at + 1), said.size());
+        const auto from = at + line.size();
+        for (const auto what :
+             std::views::split(std::string_view(said).substr(from, end - from), between)) {
+            owed_.push_back({.kind = kind, .what = std::string(std::string_view(what))});
+        }
+        said.erase(at, end - at);
+        said.erase(said.find_last_not_of('\n') + 1);
+    }
+}
+
+std::string Report::owed() const {
+    std::string out;
+    for (const auto& [kind, head, between] : kOwed) {
+        std::vector<std::string_view> told; // each once
+        for (const auto& owed : owed_) {
+            const bool there =
+                kind == Owed::Kind::variable && std::ranges::any_of(owed_, [&](const Owed& other) {
+                    return other.kind != kind && names(other.what, owed.what);
+                });
+            if (owed.kind == kind && !there && !std::ranges::contains(told, owed.what)) {
+                out += told.empty() ? std::format("{}{}: ", out.empty() ? "\n\n" : "\n", head)
+                                    : std::string(between);
+                out += owed.what;
+                told.push_back(owed.what);
+            }
+        }
+    }
+    return out;
 }
 
 Report report_before_stop(const provider::Messages& history, std::string_view goal) {
