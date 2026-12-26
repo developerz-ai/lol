@@ -165,4 +165,30 @@ refused run --lol /bin/true --slow 1e20
 if "$bench_harness" run --lol /bin/false --only startup_ms --runs 1 --out "$tmp/false.json" 2>/dev/null; then
   fail "a failing lol -v was measured as a success"
 fi
+# bench/beside.py: a program is measured from its start to its answer, and one that shows no prompt
+# is an error, not a number.
+cat >"$tmp/typed" <<'FAKE'
+#!/usr/bin/env python3
+import os, sys, time, urllib.request
+def ask(line):
+    urllib.request.urlopen(os.environ["ANTHROPIC_BASE_URL"] + "/v1/messages", line.encode()).read()
+if sys.argv[1:] == ["--version"]:
+    sys.exit(print("typed 1.0"))
+if sys.argv[-1].startswith("LINE"):
+    ask(sys.argv[-1])
+else:
+    ask(input("❯ "))
+    print("beside-answer", flush=True)
+time.sleep(60)
+FAKE
+chmod +x "$tmp/typed"
+beside() { bench/beside.py --lol "$1" --claude '' --codex '' --runs 1 --settle 0 --json >"$tmp/beside.json" 2>"$tmp/beside.log"; }
+beside "$tmp/typed" || { cat "$tmp/beside.log" >&2; fail "beside.py against a program that answers"; }
+for m in version asked prompt idle used size; do
+  grep -Eq "\"$m\": [0-9]" "$tmp/beside.json" || fail "beside.py misses $m"
+done
+sed -i 's/❯/$/' "$tmp/typed"
+sed -i 's/^    ask(input/    sys.exit(3); ask(input/' "$tmp/typed"
+if beside "$tmp/typed"; then fail "a program without a prompt was measured"; fi
+grep -q "no prompt" "$tmp/beside.log" || { cat "$tmp/beside.log" >&2; fail "no prompt not reported as such"; }
 echo "bench/selftest: green"
