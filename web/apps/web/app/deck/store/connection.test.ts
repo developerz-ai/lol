@@ -392,6 +392,58 @@ describe('a lost connection', () => {
     expect(states.at(-1)).toBe('lost');
   });
 
+  /** One that fell silent, and another that is signing in beside it. */
+  const signingIn = async () => {
+    const it = setup();
+    it.connection.start();
+    await it.signIn();
+    it.connection.wake();
+    const asked = failure(it.connection.call('box.dirs', { box: 'b' }));
+    await it.host.pass(2500);
+    const [first, second] = it.host.sockets;
+    if (first === undefined || second === undefined) expect.unreachable('no second connection');
+    second.onopen?.();
+    await settle();
+    return { ...it, asked, first, second };
+  };
+
+  test('that ends while another signs in leaves the place to that one', async () => {
+    const { host, connection, states, asked, first, second } = await signingIn();
+    first.drop();
+    expect(await asked).toBe('interrupted');
+    expect([second.closed, states.at(-1)]).toEqual([false, 'connecting']);
+    const later = connection.call('box.dirs', { box: 'b' });
+    await second.answer('hello', aSnapshot());
+    await second.answer('box.dirs', []);
+    expect(await later).toEqual([]);
+    expect(states).toEqual(['online', 'connecting', 'online']);
+    expect(host.sockets).toHaveLength(2);
+  });
+
+  test('that ends for another which then says nothing is lost in the time that one had', async () => {
+    const { host, states, first } = await signingIn();
+    await host.pass(6000);
+    first.drop();
+    await host.pass(7000);
+    expect(states).toEqual(['online', 'connecting', 'lost']);
+  });
+
+  test('hears no answer to its questions from another that is not in yet', async () => {
+    const { asked, first, second, pushes, terms } = await signingIn();
+    const re = first.last('box.dirs')?.id;
+    const why = { code: 'forged', message: 'No.' };
+    second.onmessage?.({ data: JSON.stringify({ re, ok: false, why }) });
+    second.push({ t: 'box.gone', box: 'x' });
+    second.onmessage?.({ data: termFrame(1, new Uint8Array([65])).buffer });
+    await second.answer(
+      'hello',
+      aSnapshot({ relay: { id: 'stranger', name: 'home', version: '1' } }),
+    );
+    expect([first.closed, second.closed, pushes, terms]).toEqual([false, true, [], []]);
+    first.onmessage?.({ data: JSON.stringify({ re, ok: true, out: [] }) });
+    expect(await asked).toBe('it worked');
+  });
+
   test('that is slow and speaks is not cut when somebody comes back to the tab', async () => {
     const { host, connection, states, signIn } = setup();
     connection.start();
