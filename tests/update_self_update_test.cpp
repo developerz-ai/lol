@@ -9,6 +9,8 @@
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>
 
+#include <algorithm>
+#include <array>
 #include <chrono>
 #include <csignal>
 #include <cstdlib>
@@ -372,27 +374,25 @@ TEST_CASE("of two updates that end at once the second looks when the first is th
     test::write_file(exe, "0.1.0", 0755);
     auto began_with = file_at(exe).value();
     auto slow = StagedBinary::write(dir.path(), "0.2.0").value();
-    // Either is enough for an update, and so for its lock.
-    auto locked = exe;
+    // The quicker one is root's, to whom both are open, and is between its look and its rename.
+    const std::array held{::open(dir.path().c_str(), O_RDONLY | O_CLOEXEC),
+                          ::open(exe.c_str(), O_RDONLY | O_CLOEXEC)};
+    for (const int each : held) {
+        REQUIRE(::flock(each, LOCK_EX) == 0);
+    }
+    // Either is enough for this one, and so for its lock.
     SECTION("in a folder that nobody can list") {
         std::filesystem::permissions(dir.path(), std::filesystem::perms{0300});
     }
     SECTION("of a file that one can run and not read") {
-        if (::geteuid() == 0) {
-            SKIP("root can read it");
-        }
         std::filesystem::permissions(exe, std::filesystem::perms{0111});
         began_with = file_at(exe).value();
-        locked = dir.path();
     }
-    // The quicker one is between its look and its rename.
-    const int held = ::open(locked.c_str(), O_RDONLY | O_CLOEXEC);
-    REQUIRE(::flock(held, LOCK_EX) == 0);
     auto ended = std::async(std::launch::async, [&] { return slow.commit(exe, began_with); });
     CHECK(ended.wait_for(std::chrono::milliseconds{200}) == std::future_status::timeout);
     test::write_file(dir.path() / "other", "0.3.0", 0755);
     std::filesystem::rename(dir.path() / "other", exe);
-    ::close(held);
+    std::ranges::for_each(held, ::close);
     const auto r = ended.get();
     std::filesystem::permissions(dir.path(), std::filesystem::perms{0700});
     REQUIRE_FALSE(r.has_value());
