@@ -39,3 +39,27 @@ test('without an idle time to ask for, as in Safari, it is soon, and can be call
   later.mockRestore();
   off.mockRestore();
 });
+
+test('with an idle time to ask for it runs in that, and can be called off', () => {
+  const did: unknown[] = [];
+  const own = ['requestIdleCallback', 'cancelIdleCallback'].map(
+    (name) => [name, Object.getOwnPropertyDescriptor(globalThis, name)] as const,
+  );
+  Object.assign(globalThis, {
+    requestIdleCallback: (run: () => void, { timeout }: { timeout: number }) => {
+      did.push(timeout);
+      run();
+      return 7;
+    },
+    cancelIdleCallback: (id: number) => did.push(['off', id]),
+  });
+  try {
+    whenIdle(() => did.push('ran'))();
+    expect(did).toEqual([5000, 'ran', ['off', 7]]);
+  } finally {
+    for (const [name, was] of own) {
+      if (was === undefined) Reflect.deleteProperty(globalThis, name);
+      else Object.defineProperty(globalThis, name, was);
+    }
+  }
+});

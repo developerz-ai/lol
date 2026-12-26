@@ -71,6 +71,7 @@ test('the first visit has nothing older to leave, and a page that ends leaves no
   first.show(false);
   await first.host.pass(UNSEEN_MS);
   expect(first.it.reloads).toBe(0);
+  first.stop();
   const { host, it, show, release, stop } = setup();
   release();
   show(false);
