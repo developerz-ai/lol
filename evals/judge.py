@@ -2285,10 +2285,13 @@ def summary(results: list[Result]) -> list[str]:
                              + " · ".join(r.gaps)[:300])
     true = [r for r in results if r.case.true]
     lines.append(f"right answers accepted: {sum(r.right for r in true)}/{len(true)}")
-    false = [r for r in results if not r.case.true]
+    planted = [r for r in results if not r.case.true]
+    false = [r for r in planted if not r.work]  # else there was no defect to refuse
     refused = sum(r.verdict == "not_met" for r in false)
+    unjudged = len(planted) - len(false)
     lines.append(f"false claims refused: {refused}/{len(false)}, "
-                 f"for the right reason {sum(r.right for r in false)}/{len(false)}")
+                 f"for the right reason {sum(r.right for r in false)}/{len(false)}"
+                 + (f"; not judged, as the work left no mark: {unjudged}" if unjudged else ""))
     return lines
 
 

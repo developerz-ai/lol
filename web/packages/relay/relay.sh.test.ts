@@ -20,6 +20,7 @@ case "$1" in
   inspect)
     [ -e "$HOME/old" ] || exit 1
     case "$3" in *.Image*) [ -e "$HOME/ran" ] && echo sha256:new || echo sha256:old ;; *) cat "$HOME/old" ;; esac ;;
+  image) echo 0 ;;
   run) echo >"$HOME/ran"; for a; do [ "$last" = --env-file ] && sed 's/^/env /' "$a" >>"$HOME/log"; last=$a; done ;;
 esac`;
 
@@ -136,6 +137,15 @@ test('run again it updates in place: its own ports, the same settings', async ()
     'env RELAY_NAME=new name',
   ]);
   expect(out).toContain('kept from before: RELAY_HOST (to clear one: RELAY_HOST= in front of sh)');
+});
+
+test('an image that still has a tag is a way back, and stays', async () => {
+  // `docker rmi` by the id takes the only tag along, and with it the image.
+  const tagged = DOCKER.replace('echo 0', 'echo 1');
+  const { code, log } = await run({ programs: { docker: tagged } }, 'RELAY_NAME=ours\n');
+  expect(code).toBe(0);
+  expect(log).toContain('docker image inspect --format {{len .RepoTags}} sha256:old');
+  expect(log.some((line) => line.startsWith('docker rmi'))).toBe(false);
 });
 
 test('without Docker it is installed, and started when it does not run', async () => {

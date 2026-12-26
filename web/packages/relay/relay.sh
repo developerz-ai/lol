@@ -132,8 +132,10 @@ write_settings() {
 image_of() { docker_ inspect --format '{{.Image}}' "$name" 2>/dev/null || true; }
 
 # The image that was replaced, when nothing else runs on it: they would pile up with the updates.
+# One that still has a tag is somebody's way back, and `rmi` by the id would take the tag along.
 drop_old() {
 	[ -n "$1" ] && [ "$1" != "$(image_of)" ] || return 0
+	[ "$(docker_ image inspect --format '{{len .RepoTags}}' "$1" 2>/dev/null)" = 0 ] || return 0
 	docker_ rmi "$1" >/dev/null 2>&1 || true
 }
 

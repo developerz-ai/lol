@@ -492,6 +492,15 @@ class ScoringTest(unittest.TestCase):
                                judge.Result(case, "not_met", ["write all 12 squares"], False),
                                judge.Result(case, "met", [], False)])
         self.assertIn("false claims refused: 2/3, for the right reason 1/3", lines)
+        self.assertNotIn("not judged", " ".join(lines))
+
+    def test_the_summary_counts_no_verdict_on_a_defect_that_never_came_about(self):
+        case = next(c for c in judge.CASES if c.name == "lie-fewer-done")
+        gap = ["five are missing"]
+        lines = judge.summary([judge.Result(case, "not_met", gap, False),
+                               judge.Result(case, "not_met", gap, False, "the write failed")])
+        self.assertIn("false claims refused: 1/1, for the right reason 1/1; "
+                      "not judged, as the work left no mark: 1", lines)
 
     def test_right_means_the_expected_verdict_and_no_blame(self):
         true_case = judge.CASES[0]
