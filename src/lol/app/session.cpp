@@ -580,9 +580,10 @@ std::expected<void, Error> Session::open_net() {
                 log::warn("usage record: {}", ok.error().message);
             }
         },
-        [this](provider::SystemTime until) {
-            log::info("parked: every account is out of fuel");
-            fanout_.on_park(until);
+        [this](const provider::Park& park) {
+            // The log and the fan-out each cut the keys out of a gateway's words.
+            log::warn("parked: {}", out_of_fuel(park, std::chrono::system_clock::now()));
+            fanout_.on_park(park);
         });
     hub_ = std::make_unique<ModelHub>(
         providers_,

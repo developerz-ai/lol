@@ -35,7 +35,7 @@ public:
                   const std::vector<std::string>& files) override;
     void on_judge(const agent::Verdict& verdict) override;
     void on_mail(std::string_view from, std::string_view to, std::string_view text) override;
-    void on_park(std::chrono::system_clock::time_point until) override;
+    void on_park(const provider::Park& park) override;
     void on_wait(std::string_view provider,
                  std::chrono::system_clock::time_point since,
                  std::string_view why) override;

@@ -1,5 +1,6 @@
 #include "lol/agent/judge.hpp"
 #include "lol/app/run_board.hpp"
+#include "lol/ui/format.hpp"
 
 #include "support/app_fakes.hpp"
 
@@ -29,8 +30,10 @@ struct Rig {
                    [](std::string_view model, const provider::Usage&) {
                        return model == "p/priced" ? std::optional{0.5} : std::nullopt;
                    },
-                   [](std::string_view model) -> std::int64_t {
-                       return model == "work.router/openai/gpt-6.2-sol" ? 400'000 : 0;
+                   [](std::string_view model) -> RunBoard::Served {
+                       return model == "work.router/openai/gpt-6.2-sol"
+                                  ? RunBoard::Served{.window = 400'000, .by = "sub"}
+                                  : RunBoard::Served{};
                    },
                    [this] { return now; }};
 
@@ -377,7 +380,7 @@ TEST_CASE("app board: with nobody else at work the judge has it, and then main a
     r.board.begin("g", "", {});
     r.board.on_usage("main", "m", {.out = 5});
     CHECK(now_of(r) == "0s finishing"); // its turn is over
-    r.board.on_judging();
+    r.board.on_judging("m");
     r.now += 12s;
     CHECK(now_of(r) == "12s judge");
     CHECK(r.board.rows(true).at(0).state == ui::AgentState::working);
@@ -385,7 +388,7 @@ TEST_CASE("app board: with nobody else at work the judge has it, and then main a
     r.now += 1s;
     CHECK(now_of(r) == "1s thinking"); // about the gap
     r.board.on_usage("main", "m", {.out = 5});
-    r.board.on_judging();
+    r.board.on_judging("m");
     r.board.on_judge({.met = false, .gaps = {}, .wait = true}); // for what still runs
     CHECK(now_of(r) == "0s waiting for a command");
     r.now += 60s;
@@ -455,7 +458,7 @@ TEST_CASE("app board: a command goes on while the provider is away; who asks it 
     r.board.on_wait("zai", std::chrono::system_clock::now(), "503");
     check("waiting for zai since ");
     r.board.on_wait_over("zai", true);
-    r.board.on_park(std::chrono::system_clock::now() + 1h);
+    r.board.on_park({.until = std::chrono::system_clock::now() + 1h, .model = "zai/glm"});
     check("waiting: out of fuel until ");
 }
 
@@ -479,11 +482,41 @@ TEST_CASE("app board: parked agents wait until the fuel is back", "[app]") {
     Rig r;
     r.board.begin("g", "", {});
     r.board.on_agent("worker:1", "worker", agent::AgentPhase::start, "m", {});
-    r.board.on_park(std::chrono::system_clock::now() - 1s);
+    r.board.on_park({.until = std::chrono::system_clock::now() - 1s, .model = "m"});
     CHECK(r.board.view({}, std::nullopt).resumes_at.empty());
-    r.board.on_park(std::chrono::system_clock::now() + 1h);
+    r.board.on_park({.until = std::chrono::system_clock::now() + 1h, .model = "m"});
     CHECK_FALSE(r.board.view({}, std::nullopt).resumes_at.empty());
     CHECK(r.board.rows()[0].state == ui::AgentState::waiting);
+}
+
+TEST_CASE("app board: each agent waits for its own model, and the line for none that nobody asks",
+          "[app]") {
+    // Two plans were spent, and every row said when the second one is back; with another model
+    // picked, the status line went on about the first for days.
+    Rig r;
+    const auto now = std::chrono::system_clock::now();
+    r.board.begin("g", "", {});
+    r.board.on_ask("main", "p/main");
+    r.board.on_agent("worker:1", "worker", agent::AgentPhase::start, "zai/glm", {});
+    r.board.on_agent("worker:2", "worker", agent::AgentPhase::start, "minimax/m4", {});
+    r.board.on_agent("worker:3", "worker", agent::AgentPhase::start, "p/main", {});
+    r.board.on_park({.until = now + 20min, .model = "zai/glm"});
+    r.board.on_park({.until = now + 40min, .model = "minimax/m4"});
+    const auto rows = r.board.rows();
+    REQUIRE(rows.size() == 3);
+    CHECK(rows[0].action.ends_with(ui::show::clock_hm(now + 20min)));
+    CHECK(rows[1].action.ends_with(ui::show::clock_hm(now + 40min)));
+    CHECK(rows[2].state == ui::AgentState::working);
+    CHECK(r.board.view({}, std::nullopt).resumes_at == ui::show::clock_hm(now + 20min));
+    r.board.on_agent("worker:1", "worker", agent::AgentPhase::failed, "zai/glm", {});
+    CHECK(r.board.view({}, std::nullopt).resumes_at == ui::show::clock_hm(now + 40min));
+    r.board.on_ask("worker:2", "p/main");
+    CHECK(r.board.view({}, std::nullopt).resumes_at.empty());
+    // The judge waits for its own as well: not for what a cancelled worker asked.
+    r.board.on_judging("p/judge");
+    CHECK(r.board.view({}, std::nullopt).resumes_at.empty());
+    r.board.on_park({.until = now + 50min, .model = "p/judge"});
+    CHECK(r.board.view({}, std::nullopt).resumes_at == ui::show::clock_hm(now + 50min));
 }
 
 TEST_CASE("app board: the agents of a provider that is down wait for it, the others go on",

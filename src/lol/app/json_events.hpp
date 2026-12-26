@@ -1,6 +1,7 @@
 #pragma once
 
 #include "lol/app/redact.hpp"
+#include "lol/provider/error.hpp"
 
 #include <chrono>
 #include <cstdint>
@@ -108,7 +109,7 @@ public:
     void pulse(const Pulse& p);
     void judge(bool met, const std::vector<std::string>& gaps, bool waits = false);
     // Nothing runs until `until` (RFC 3339, UTC): every account is out of fuel.
-    void park(std::chrono::system_clock::time_point until);
+    void park(const provider::Park& park);
     // The provider is down and the run waits for it, until wait_over.
     void wait(std::string_view provider,
               std::chrono::system_clock::time_point since,

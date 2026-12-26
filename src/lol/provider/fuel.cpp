@@ -657,9 +657,17 @@ void FuelGauge::update(std::string_view provider, FuelReading reading) {
 
 void FuelGauge::mark_exhausted(std::string_view provider,
                                std::string_view model,
-                               SystemTime until) {
+                               SystemTime until,
+                               std::string accounts) {
     const std::scoped_lock lock(mutex_);
-    spent_.insert_or_assign({std::string{provider}, std::string{model}}, until);
+    spent_.insert_or_assign({std::string{provider}, std::string{model}},
+                            Spent{.until = until, .accounts = std::move(accounts)});
+}
+
+std::string FuelGauge::accounts_of(std::string_view provider, std::string_view model) const {
+    const std::scoped_lock lock(mutex_);
+    const auto it = spent_.find({std::string{provider}, std::string{model}});
+    return it != spent_.end() ? it->second.accounts : std::string{};
 }
 
 void FuelGauge::forget(std::string_view provider) {
@@ -683,7 +691,7 @@ std::optional<SystemTime> FuelGauge::exhausted_until(std::string_view provider,
     std::optional<SystemTime> until{};
     if (const auto it = spent_.find({std::string{provider}, std::string{model}});
         it != spent_.end()) {
-        until = it->second;
+        until = it->second.until;
     }
     if (const auto it = readings_.find(provider);
         it != readings_.end() && it->second.exhausted && it->second.reset_at) {

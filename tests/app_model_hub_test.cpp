@@ -196,7 +196,7 @@ struct Usage final : provider::RouterListener {
 
     void on_usage(const provider::UsageRecord& record) override { records.push_back(record); }
 
-    void on_park(provider::SystemTime /*until*/) override {}
+    void on_park(const provider::Park& /*park*/) override {}
 
     void on_failover(const provider::Error& /*error*/, const provider::Target& /*next*/) override {}
 };
@@ -1399,6 +1399,24 @@ TEST_CASE("hub: a caller with another model to turn to is not made to wait", "[a
     CHECK(r.seen.events().empty());
 }
 
+TEST_CASE("hub: a quota that is back too late is an error that says when, and whose it is",
+          "[app][provider]") {
+    Rig r;
+    auto hub = r.hub(false);
+    r.gauge.mark_exhausted(
+        "openrouter", "z-ai/glm-5.3", r.clock.now() + std::chrono::hours{120}, "team plan");
+    provider::Request request;
+    request.model = "openrouter/z-ai/glm-5.3";
+    request.longest_park = std::chrono::hours{1};
+    RecordingSink sink;
+    const auto failed = run(hub.stream(request, sink));
+    REQUIRE_FALSE(failed.has_value());
+    const auto said = provider::describe(failed.error());
+    CHECK(said.starts_with("openrouter/z-ai/glm-5.3: 429 out of quota until "));
+    CHECK(said.ends_with("(5d00h): team plan"));
+    CHECK(slept(r) == std::chrono::seconds{0});
+}
+
 TEST_CASE("hub: six cuts in a row end the call; an outage between two does not start it again",
           "[app][provider]") {
     Rig r;
@@ -1481,12 +1499,14 @@ TEST_CASE("outages: the gaps grow to five minutes, a fifth up or down", "[app]")
 
 TEST_CASE("ledger: agents that park for the same reset say it once", "[app]") {
     std::vector<provider::SystemTime> parks;
-    app::Ledger ledger{{}, {}, {}, [&](provider::SystemTime t) { parks.push_back(t); }};
+    app::Ledger ledger{{}, {}, {}, [&](const provider::Park& p) { parks.push_back(p.until); }};
     const provider::SystemTime reset{std::chrono::hours{1}};
-    ledger.on_park(reset);
-    ledger.on_park(reset + std::chrono::seconds{2});
-    ledger.on_park(reset + std::chrono::hours{5});
-    CHECK(parks.size() == 2);
+    ledger.on_park({.until = reset, .model = "zai/glm"});
+    ledger.on_park({.until = reset + std::chrono::seconds{2}, .model = "zai/glm"});
+    CHECK(parks.size() == 1);
+    ledger.on_park({.until = reset + std::chrono::hours{5}, .model = "zai/glm"});
+    ledger.on_park({.until = reset, .model = "minimax/m4"}); // another model: news
+    CHECK(parks.size() == 3);
 }
 
 TEST_CASE("ledger: a reply of unknown cost blanks the total and still counts toward the cap",
@@ -2146,7 +2166,7 @@ TEST_CASE("failover: a host that answered before is retried, then the router fai
 
         void on_usage(const provider::UsageRecord& record) override { next.on_usage(record); }
 
-        void on_park(provider::SystemTime /*until*/) override {}
+        void on_park(const provider::Park& /*park*/) override {}
 
         void on_failover(const provider::Error& /*error*/,
                          const provider::Target& /*next*/) override {

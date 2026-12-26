@@ -76,8 +76,8 @@ public:
     virtual ~RouterListener() = default;
 
     virtual void on_usage(const UsageRecord& record) = 0;
-    // Every target is out of fuel: nothing runs until `until` ("⏸ resumes 14:05").
-    virtual void on_park(SystemTime until) = 0;
+    // Every target is out of fuel: this call waits ("⏸ resumes 14:05").
+    virtual void on_park(const Park& park) = 0;
     // A target failed and the next one takes over.
     virtual void on_failover(const Error& error, const Target& next) = 0;
 

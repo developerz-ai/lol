@@ -190,12 +190,12 @@ void ScreenObserver::on_mail(std::string_view from, std::string_view to, std::st
             ui::text::sanitize(agent::opening(text, text.size())));
 }
 
-void ScreenObserver::on_park(std::chrono::system_clock::time_point until) {
+void ScreenObserver::on_park(const provider::Park& park) {
     const std::scoped_lock lock(mutex_);
     const auto now = std::chrono::system_clock::now();
-    say_line(std::format("⏸ out of fuel until {}: goes on by itself{}",
-                         until_text(until, now),
-                         until - now < std::chrono::hours{1}
+    say_line(std::format("⏸ {}. Goes on by itself{}",
+                         ui::text::sanitize(out_of_fuel(park, now)),
+                         park.until - now < std::chrono::hours{1}
                              ? ""
                              : "; now with another model: Esc, /model, then type on"));
 }
