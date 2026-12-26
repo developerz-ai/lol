@@ -40,6 +40,8 @@ export interface RelayInput {
   readonly changed: () => void;
   /** Boxes somebody looks at, as the relay knows them. */
   readonly watched: () => readonly string[];
+  /** Sessions in front of somebody, the same way. */
+  readonly looked: () => readonly string[];
 }
 
 /** Twenty minutes, as the relay keeps them, whatever the pace they come at. */
@@ -284,6 +286,8 @@ export class Relay implements RelayLink {
   sendWatched(): void {
     if (!this.connection.online) return;
     void this.connection.call('box.watch', { boxes: this.#in.watched() }).catch(quiet);
+    // An older relay does not know this, and takes what is open for what is looked at.
+    void this.connection.call('session.look', { sessions: this.#in.looked() }).catch(quiet);
   }
 
   /** Asked for one it has yet to read, a relay would say that there is none. */

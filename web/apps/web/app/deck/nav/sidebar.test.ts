@@ -49,6 +49,21 @@ describeStage(
       expect(shown).toMatch(/box-4.*(offline|away)/);
     });
 
+    test('a lol in a terminal says how it goes there, and waits for a person as a task does', async () => {
+      it.stage().set('home/9', { runs: 'lol', state: 'working' });
+      await it.settle();
+      const row = () => rows().find((words) => /^lol .*~/.test(words));
+      expect(row()).toContain('works');
+      const waited = it.stage().deck.needs().length;
+      it.stage().set('home/9', { state: 'done', unseen: true });
+      await it.settle();
+      expect(it.stage().deck.needs()).toHaveLength(waited + 1);
+      expect(row()).toContain('done');
+      it.stage().set('home/9', { runs: 'htop', state: 'idle', unseen: false });
+      await it.settle();
+      expect(rows().join('\n')).toMatch(/htop ~/);
+    });
+
     test('a server folds to its row, says what it hides, and keeps the one in view', async () => {
       expect(lit()).toEqual(['#/session/home/1']);
       await it.press('Fold box-1');

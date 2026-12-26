@@ -4,6 +4,7 @@
 #   others    tmux sessions that are not lol's, when they changed
 #   session   one of ours, when anything about it changed; gone: it is off the list
 #   front     of a shell: the folder it is in and what runs there, when that changed
+#   says      of a shell with a lol in it: that one's state, at each look
 #   ready     after the first look at all sessions
 # Its input is its remote control: `fast`, `slow`, `now` (look at the sessions), `all` (and at the
 # rest), or an empty line (still there). When that ends, or nothing comes for five minutes, it ends too.
@@ -41,7 +42,7 @@ vitals() { # full
     timeout 2 stat -f -c '@disk %S %b %f %a' "$disk"
   fi
   echo @end
-  [[ -z $1 ]] || others
+  [[ -z $1 ]] || { others; says; }
 }
 
 # When it hangs, nothing is said about what is in it. Not into our own output: tmux hands that on to
@@ -54,12 +55,24 @@ others() {
       [[ $line != @others ]] || return
     done < <(
       timeout 2 tmux -u list-sessions \
-        -F $'@x\t#{session_created} #{session_id}\t#{session_name}\t#{pane_current_command}\t#{pane_current_path}' 2>/dev/null
+        -F $'@x\t#{session_created} #{session_id}\t#{session_name}\t#{pane_current_command}\t#{pane_title}\t#{pane_current_path}' 2>/dev/null
       (($? == 124)) || echo @others
     )
   else
     echo @others
   fi
+}
+
+# A lol that somebody runs in a terminal has no link to us, but its title tells how it goes. One
+# process, and only while there is one.
+says() {
+  local line
+  [[ ${fronts[*]} == *' "lol"'* ]] || return 0
+  while IFS= read -r -t 3 line; do
+    printf '%s\n' "$line"
+  done < <(
+    timeout 2 tmux -u -L lol list-sessions -F $'@t\t#{session_name}\t#{pane_title}' 2>/dev/null </dev/null
+  )
 }
 
 declare -A was=() fronts=() ran=()

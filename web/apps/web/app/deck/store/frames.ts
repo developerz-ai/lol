@@ -86,6 +86,7 @@ const ANSWERS: { readonly [C in Call]: Fit<Output<C>> } = {
   'session.reset': heard,
   'session.resume': session,
   'session.seen': heard,
+  'session.look': heard,
   'session.close': heard,
   'term.open': row<Output<'term.open'>>({ term: amount }, {}),
   'term.size': heard,

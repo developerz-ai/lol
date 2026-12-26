@@ -34,7 +34,11 @@ describe('the browser', () => {
     Object.defineProperty(globalThis, name, { value, configurable: true, writable: true });
   };
   const page = () => {
-    const target = Object.assign(new EventTarget(), { visibilityState: 'visible' });
+    const target = Object.assign(new EventTarget(), {
+      visibilityState: 'visible',
+      focused: true,
+      hasFocus: () => target.focused,
+    });
     const windowEvents = new EventTarget();
     put('document', target);
     put('addEventListener', windowEvents.addEventListener.bind(windowEvents));
@@ -127,6 +131,24 @@ describe('the browser', () => {
     windowEvents.dispatchEvent(new Event('online'));
     target.dispatchEvent(new Event('visibilitychange'));
     expect(seen).toHaveLength(5);
+  });
+
+  test('is looked at while it is visible and its window has the focus', () => {
+    const { target, windowEvents } = page();
+    const host = browserHost();
+    const seen: boolean[] = [];
+    const stop = host.onVisible(() => seen.push(host.looked()));
+    target.focused = false;
+    windowEvents.dispatchEvent(new Event('blur'));
+    expect(host.visible()).toBe(true);
+    target.focused = true;
+    windowEvents.dispatchEvent(new Event('focus'));
+    target.visibilityState = 'hidden';
+    target.dispatchEvent(new Event('visibilitychange'));
+    expect(seen).toEqual([false, true, false]);
+    stop();
+    windowEvents.dispatchEvent(new Event('blur'));
+    expect(seen).toHaveLength(3);
   });
 
   test('a part of a file carries the relay’s token and nothing of the hub', async () => {

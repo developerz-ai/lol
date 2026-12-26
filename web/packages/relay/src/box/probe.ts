@@ -1,5 +1,5 @@
 // The probe on a box, and what it says. The script is in scripts/probe.sh.
-import type { Problem, Proc, SessionKind, Vitals } from '@web/protocol';
+import type { Problem, Proc, SessionKind, SessionState, Vitals } from '@web/protocol';
 import { makeBudget } from './bounds';
 import { makeLines } from './lines';
 import type { State } from './read';
@@ -51,6 +51,8 @@ export interface Other {
   readonly name: string;
   readonly path: string;
   readonly cmd: string;
+  /** Of a lol in it, `null` when there is none. */
+  readonly says: SessionState | null;
   /** When it began, in ms: tmux tells the second, the rest is its number there. */
   readonly began: number;
 }
@@ -64,6 +66,8 @@ export type Seen =
   | { readonly t: 'others'; readonly list: readonly Other[] }
   | { readonly t: 'gone'; readonly id: string }
   | ({ readonly t: 'front'; readonly id: string } & Front)
+  /** What the lol says that somebody runs in this shell. */
+  | { readonly t: 'says'; readonly id: string; readonly says: SessionState }
   | SeenSession;
 
 /** A session with a long goal and its questions is some ten KB; a line over this is none of ours. */
@@ -90,6 +94,12 @@ export const SILENT: Problem = {
 };
 
 const ID = /^[a-z0-9]{1,40}$/;
+
+const SAID: ReadonlySet<string> = new Set<SessionState>([
+  ...(['idle', 'working', 'asking', 'paused', 'parked', 'done', 'blocked', 'stopped'] as const),
+]);
+const stateIn = (value: unknown): SessionState | null =>
+  typeof value === 'string' && SAID.has(value) ? (value as SessionState) : null;
 
 export const readMeta = (value: unknown): Meta | null => {
   const raw = fields(value);
@@ -147,6 +157,7 @@ const readOther = (value: unknown): readonly Other[] => {
           name,
           path: short(raw.path, MAX_PATH) ?? '',
           cmd: short(raw.cmd, NAME) ?? '',
+          says: stateIn(raw.says),
           began: number(raw.began),
         },
       ];
@@ -177,6 +188,10 @@ export const readSeen = (line: string): Seen | null => {
       return ID.test(id)
         ? { t: 'front', id, dir: short(raw.dir, MAX_PATH) || null, runs: short(raw.runs, NAME) }
         : null;
+    case 'says': {
+      const says = stateIn(raw.says);
+      return ID.test(id) && says !== null ? { t: 'says', id, says } : null;
+    }
     case 'session': {
       const meta = readMeta(raw.meta);
       if (meta === null || !ID.test(id)) return null;

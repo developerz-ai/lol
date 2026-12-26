@@ -24,6 +24,7 @@ import { CloserContext, createCloser } from './nav/closer';
 import { LinkSheet } from './nav/link-sheet';
 import { type Nav, NavContext, useNav } from './nav/nav';
 import { COMING, createOpener, OpenerContext } from './nav/new-terminal';
+import { staysNewest } from './nav/newest';
 import type { SettingsSection } from './nav/place';
 import { PlainNav } from './nav/plain-nav';
 import { RelayLines } from './nav/relay-lines';
@@ -144,6 +145,7 @@ function Frame(): JSX.Element {
       </Apart>
       <Apart>
         <SeenWhenLookedAt />
+        <StaysNewest />
       </Apart>
       <Ahead />
     </div>
@@ -350,5 +352,24 @@ function SeenWhenLookedAt(): null {
   createEffect(unseen, (session) => {
     if (session !== undefined) void deck.call(session, 'session.seen', { session }).catch(quiet);
   });
+  return null;
+}
+
+function StaysNewest(): null {
+  const nav = useNav();
+  onSettled(() =>
+    'serviceWorker' in navigator
+      ? staysNewest({
+          worker: navigator.serviceWorker,
+          page: document,
+          isFree: () => nav.sheet() === undefined,
+          reload: () => location.reload(),
+          later: (run, ms) => {
+            const id = setTimeout(run, ms);
+            return () => clearTimeout(id);
+          },
+        })
+      : undefined,
+  );
   return null;
 }

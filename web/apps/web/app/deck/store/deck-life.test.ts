@@ -39,6 +39,30 @@ describe('looking and not looking', () => {
     expect(asked().at(-1)?.boxes).toEqual(['b1']);
   });
 
+  test('what is in front of somebody is named to the relay, and nothing while they are elsewhere', async () => {
+    const { deck, host } = await start();
+    const looked = () => host.socket.last('session.look')?.sessions;
+    expect(looked()).toEqual([]);
+    const stop = [deck.look('home/s1'), deck.look('home/s1')];
+    await settle();
+    expect(looked()).toEqual(['s1']);
+    // Another window has the focus, and this one may still be seen beside it.
+    host.worked = false;
+    host.show(true);
+    expect(looked()).toEqual([]);
+    expect(host.socket.last('box.watch')?.boxes).toEqual([]);
+    host.worked = true;
+    host.show(true);
+    expect(looked()).toEqual(['s1']);
+    // At once, and not when the page lets go of its terminals half a minute later.
+    host.show(false);
+    expect(looked()).toEqual([]);
+    host.show(true);
+    for (const each of stop) each();
+    await settle();
+    expect(looked()).toEqual([]);
+  });
+
   test('hidden for a while it lets go of what it follows, and comes back to the same byte', async () => {
     const { deck, host } = await start();
     const heard: string[] = [];

@@ -193,3 +193,50 @@ describeStage('start', (it) => {
     await it.until(() => it.stage().nav.sheet()?.name === 'add-box');
   });
 });
+
+describeStage('start', (it) => {
+  test('a task offers to tell this device when it is done, where that is off and can be on', async () => {
+    const NAMES = ['Notification', 'PushManager'] as const;
+    const before = NAMES.map((name) => Object.getOwnPropertyDescriptor(globalThis, name));
+    const worker = Object.getOwnPropertyDescriptor(navigator, 'serviceWorker');
+    const { querySelector } = document;
+    await it.until(() => it.page().find('dialog') !== null);
+    expect(it.text('dialog')).not.toContain('Tell this device');
+    for (const name of NAMES) {
+      Object.defineProperty(globalThis, name, {
+        configurable: true,
+        // Functions, as a browser has them.
+        value: Object.assign(() => undefined, {
+          permission: 'default',
+          requestPermission: async () => 'denied',
+        }),
+      });
+    }
+    Object.defineProperty(navigator, 'serviceWorker', {
+      configurable: true,
+      value: { ready: Promise.resolve({}), getRegistration: async () => ({ pushManager: {} }) },
+    });
+    // The hub's key for messages stands in the page.
+    document.querySelector = (() => ({ getAttribute: () => 'AAAA' })) as never;
+    try {
+      it.stage().nav.close();
+      await it.settle();
+      it.stage().nav.open({ name: 'start' });
+      await it.until(() => it.text('dialog').includes('Tell this device when a task needs you'));
+      await it.press('Tell this device when a task needs you');
+      // It was refused: why, and what to do, stays to be read.
+      await it.until(() => it.text('dialog').includes('This browser refuses notifications'));
+      await it.press('Terminal');
+      expect(it.text('dialog')).not.toContain('Tell this device');
+    } finally {
+      document.querySelector = querySelector;
+      for (const [i, name] of NAMES.entries()) {
+        const was = before[i];
+        if (was === undefined) Reflect.deleteProperty(globalThis, name);
+        else Object.defineProperty(globalThis, name, was);
+      }
+      if (worker === undefined) Reflect.deleteProperty(navigator, 'serviceWorker');
+      else Object.defineProperty(navigator, 'serviceWorker', worker);
+    }
+  });
+});

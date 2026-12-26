@@ -82,7 +82,7 @@ These work inside a terminal too, where every other key is the shell's. Outside 
 ## On the phone
 **Switch** at the bottom opens the same list as the sidebar, with the one you are looking at marked: tap a row to go there. On the page of a task or a terminal, tap its name at the top. A yellow number beside the name says how many others wait for you. The field on top of the list searches tasks, servers and folders. Terminals that stand side by side are tabs.
 
-Open the page and add it to the home screen. In Settings, under **This device**, switch on **Tell this device when a task needs you**: a question, a finished run or one that is stuck, and nothing else, also when the page is closed. A tap opens the task. On an iPhone or iPad this works only from the home screen.
+Open the page and add it to the home screen. Where you start a task, or in Settings under **This device**, switch on **Tell this device when a task needs you**: a question, a finished run or one that is stuck, and nothing else, also when the page is closed. A tap opens the task. A `lol` you started yourself in a terminal is told the same way, half a minute later at most. On an iPhone or iPad this works only from the home screen.
 
 ## What it does for your servers
 | When | It |

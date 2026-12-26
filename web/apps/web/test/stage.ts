@@ -161,6 +161,7 @@ export const furnish = (): void => {
   });
   fake.head = document.createElement('head');
   fake.visibilityState = 'visible';
+  fake.hasFocus = () => true;
 };
 
 const memory = (all: Map<string, string>): Pick<Storage, 'getItem' | 'setItem' | 'removeItem'> => ({

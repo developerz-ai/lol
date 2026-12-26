@@ -16,8 +16,8 @@ export interface Wire {
 /** Bytes waiting in the socket from which on a page counts as slow, and until it does not. */
 export const FULL = 512 * 1024;
 const LOW = 64 * 1024;
-/** Below this, deflate costs more than it saves. */
-const WORTH = 256;
+/** Below this, deflate saves nothing, also where it remembers what went before. */
+const WORTH = 32;
 
 export interface OpenTerm {
   readonly session: string;
@@ -28,6 +28,8 @@ export class Page {
   readonly follows = new Map<string, Follow>();
   readonly terms = new Map<number, OpenTerm>();
   watching: ReadonlySet<string> = new Set();
+  /** What is in front of somebody, once the page has said it. */
+  looking: ReadonlySet<string> | null = null;
   private readonly latest = new Map<string, Push>();
   /** The last open of each session: one that a later open or a leave has overtaken is let go. */
   private readonly turns = new Map<string, number>();
@@ -211,6 +213,8 @@ export class Page {
 
   /** Whether somebody looks at this session here. */
   sees(session: string): boolean {
+    // A terminal stays open for a while after it was left, and so does all of a page behind another.
+    if (this.looking !== null) return this.looking.has(session);
     if (this.follows.has(session)) return true;
     for (const open of this.terms.values()) if (open.session === session) return true;
     return false;

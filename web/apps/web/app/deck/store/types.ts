@@ -124,6 +124,11 @@ export interface Deck {
   loadHistory(id: DeckId): Promise<void>;
   /** Vitals of this box every 2 s until the returned function is called. */
   watch(id: DeckId): () => void;
+  /**
+   * This session is in front of whoever is here, until the returned function is called: no message
+   * about it goes to their devices then.
+   */
+  look(session: DeckId): () => void;
 
   /**
    * Of one box, or all of them: its lols, then its own terminals, each oldest first. A shell that

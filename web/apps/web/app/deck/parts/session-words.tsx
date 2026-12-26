@@ -35,7 +35,7 @@ export function SessionWords(props: {
         </Show>
         {commandOf(t, props.session)}
       </span>{' '}
-      <Show when={!isShell()}>
+      <Show when={!isShell() || props.session.state !== 'idle'}>
         <SessionStateView session={props.session} short />{' '}
       </Show>
       <span class={styles.folder}>

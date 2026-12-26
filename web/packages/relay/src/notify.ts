@@ -39,7 +39,8 @@ export const noticeOf = (session: Session, box: Box): Notice => {
   const parts = [
     box.name === box.host ? null : box.name,
     prs === 0 ? null : prs === 1 ? '1 pull request' : `${prs} pull requests`,
-    lasted(session.changedAt - session.startedAt),
+    // Since when a lol has worked in somebody's own terminal is not known.
+    session.kind === 'shell' ? null : lasted(session.changedAt - session.startedAt),
   ];
   return {
     title: `${session.name}: ${WORDS[session.state] ?? session.state}`,

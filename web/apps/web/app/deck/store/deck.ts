@@ -56,6 +56,9 @@ export const createDeck = (input: DeckInput): Deck & { stop(): void } =>
     let who: Me | undefined;
     let stopped = false;
     const watching = new Map<DeckId, number>();
+    const looking = new Map<DeckId, number>();
+    const partOf = (all: ReadonlyMap<DeckId, number>, relay: string): readonly string[] =>
+      [...all.keys()].filter((id) => relayPart(id) === relay).map(wireId);
     const telling = new Set<Relay>();
 
     let resting: (() => void) | undefined;
@@ -118,10 +121,8 @@ export const createDeck = (input: DeckInput): Deck & { stop(): void } =>
         access: () => hub.access(relay.id),
         words: (code, address) => words(code, { address: hostOf(address) }),
         changed: keep,
-        watched: () =>
-          host.visible()
-            ? [...watching.keys()].filter((id) => relayPart(id) === relay.id).map(wireId)
-            : [],
+        watched: () => (host.visible() ? partOf(watching, relay.id) : []),
+        looked: () => (host.looked() ? partOf(looking, relay.id) : []),
       });
     const linkOf = (id: DeckId): Relay | undefined => {
       const relay = relayPart(id);
@@ -312,6 +313,18 @@ export const createDeck = (input: DeckInput): Deck & { stop(): void } =>
       });
     };
 
+    /** One more place that shows it, until the returned function is called. */
+    const count = (all: Map<DeckId, number>, id: DeckId): (() => void) => {
+      all.set(id, (all.get(id) ?? 0) + 1);
+      tell(id);
+      return () => {
+        const left = (all.get(id) ?? 1) - 1;
+        if (left > 0) all.set(id, left);
+        else all.delete(id);
+        tell(id);
+      };
+    };
+
     return {
       me: me.read,
       ready: ready.read,
@@ -352,16 +365,8 @@ export const createDeck = (input: DeckInput): Deck & { stop(): void } =>
       loadHistory: async (id) => {
         await linkOf(id)?.loadHistory(wireId(id));
       },
-      watch: (id) => {
-        watching.set(id, (watching.get(id) ?? 0) + 1);
-        tell(id);
-        return () => {
-          const left = (watching.get(id) ?? 1) - 1;
-          if (left > 0) watching.set(id, left);
-          else watching.delete(id);
-          tell(id);
-        };
-      },
+      watch: (id) => count(watching, id),
+      look: (id) => count(looking, id),
       sessionIds,
       session: (id) => tables.sessions.get(id),
       beside: (id) => groups().get(id) ?? NONE,

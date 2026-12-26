@@ -44,9 +44,11 @@ export interface Host {
   /** 0 to 1: relays that were lost together are not tried together. */
   random(): number;
   visible(): boolean;
+  /** Visible, and what somebody works in: not a window behind or beside another. */
+  looked(): boolean;
   /** The network is back, or somebody looks at the page again: a good moment to try. */
   onWake(run: () => void): () => void;
-  /** Shown or hidden; also when it goes away for good. */
+  /** Shown or hidden, worked in or not; also when it goes away for good. */
   onVisible(run: () => void): () => void;
   read(key: string): string | null;
   write(key: string, value: string): void;
@@ -85,6 +87,7 @@ export const browserHost = (): Host => {
     },
     random: () => Math.random(),
     visible: () => document.visibilityState === 'visible',
+    looked: () => document.visibilityState === 'visible' && document.hasFocus(),
     onWake: (run) => {
       const seen = (): void => {
         if (document.visibilityState === 'visible') run();
@@ -97,11 +100,12 @@ export const browserHost = (): Host => {
       };
     },
     onVisible: (run) => {
+      const its = ['pagehide', 'focus', 'blur'];
       document.addEventListener('visibilitychange', run);
-      addEventListener('pagehide', run);
+      for (const name of its) addEventListener(name, run);
       return () => {
         document.removeEventListener('visibilitychange', run);
-        removeEventListener('pagehide', run);
+        for (const name of its) removeEventListener(name, run);
       };
     },
     read: (key) => {
