@@ -99,24 +99,13 @@ test('the message holds neither the words of the agent nor the address of the se
   });
 });
 
-test('a lol in a terminal goes by its repo, and by no folder that may name a server', () => {
+test('a lol in a terminal goes by no folder: the path of one may name a server', () => {
   const box = { name: 'shop', host: '203.0.113.7' } as unknown as Box;
-  const titleIn = (dir: string, name: string) =>
-    noticeOf({ id: 'b.1', kind: 'shell', state: 'done', prs: [], dir, name } as never, box).title;
-  expect(titleIn('/home/me/workspace/acme/shop', 'acme/shop')).toBe('acme/shop: done');
-  expect(titleIn('/home/me/workspace/acme/shop/src/web', 'acme/shop/src/web')).toBe(
-    'acme/shop: done',
-  );
-  for (const [dir, name] of [
-    ['/home/me/mnt/db.example.com/data', 'mnt/db.example.com/data'],
-    [
-      '/run/user/1000/gvfs/sftp:host=db.example.com',
-      '/run/user/1000/gvfs/sftp:host=db.example.com',
-    ],
-    ['/home/me/workspace/db.example.com/data', 'db.example.com/data'],
-    ['/home/me/workspace/203.0.113.7/data', '203.0.113.7/data'],
-    ['/home/me', '~'],
-  ] as const) {
-    expect(titleIn(dir, name)).toBe('lol: done');
+  for (const name of ['acme/shop', 'mnt/db.example.com/data', '~']) {
+    const session = { id: 'b.1', kind: 'shell', state: 'done', prs: [], name, dir: `/w/${name}` };
+    const { title, body } = noticeOf(session as never, box);
+    expect(title).toBe('lol: done');
+    expect(body).toContain('shop');
+    expect(body).not.toContain(name);
   }
 });

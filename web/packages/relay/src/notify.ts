@@ -30,15 +30,11 @@ const lasted = (millis: number): string => {
   return hours === 0 ? `${minutes} min` : `${hours} h ${minutes % 60} min`;
 };
 
-/** As GitHub allows an owner: without a dot, so that no address of a server passes for one. */
-const REPO = /^[A-Za-z0-9][A-Za-z0-9-]*\/[A-Za-z0-9._-]+/;
-
 /**
- * What a lol is called that somebody runs in a terminal: its repo, or no name. A terminal can be in
- * any folder, and the path of one may name a server, as that of a mounted one does.
+ * A lol that somebody runs in a terminal goes by no name: a terminal can be in any folder, and the
+ * path of one may name a server, as that of a mounted one does.
  */
-const placeOf = ({ dir, name }: Session): string =>
-  (dir.endsWith(`/workspace/${name}`) ? REPO.exec(name)?.[0] : undefined) ?? 'lol';
+const nameOf = ({ kind, name }: Session): string => (kind === 'shell' ? 'lol' : name);
 
 /**
  * No word of the agent and no server address: the hub sees neither (docs/idea/19-web.md). A box
@@ -53,7 +49,7 @@ export const noticeOf = (session: Session, box: Box): Notice => {
     session.kind === 'shell' ? null : lasted(session.changedAt - session.startedAt),
   ];
   return {
-    title: `${session.kind === 'shell' ? placeOf(session) : session.name}: ${WORDS[session.state] ?? session.state}`,
+    title: `${nameOf(session)}: ${WORDS[session.state] ?? session.state}`,
     body: parts.filter((part) => part !== null).join(' · '),
     session: session.id,
   };
