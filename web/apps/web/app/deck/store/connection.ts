@@ -101,6 +101,7 @@ export class Connection {
   #asked = 0;
   #tries = 0;
   #heardAt = 0;
+  #dialledAt = 0;
   #stopped = false;
   /** What waits for an answer, and on which connection: another has none to give. */
   readonly #open = new Map<
@@ -206,6 +207,7 @@ export class Connection {
   #dial(): Socket {
     const socket = this.#in.host.connect(`${this.#in.address.replace(/^http/, 'ws')}/ws`);
     socket.binaryType = 'arraybuffer';
+    this.#dialledAt = this.#in.host.now();
     const mine = (): boolean => this.#socket === socket;
     const spare = (): boolean => this.#spare === socket;
     // Both at once: on a slow line each is a trip around the world.
@@ -252,6 +254,8 @@ export class Connection {
     const gone = this.#socket;
     this.#spare = undefined;
     this.#socket = spare;
+    // Its own time runs: whoever comes back to the tab does not begin it anew, and it gets no more.
+    this.#heardAt = this.#dialledAt;
     this.#cancelRenew?.();
     this.#cancelRenew = undefined;
     this.#become('connecting');

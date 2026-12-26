@@ -170,6 +170,19 @@ describe('a silent connection', () => {
     expect(host.sockets).toHaveLength(2);
   });
 
+  test('that was idle for long and ends: who comes back to the tab does not begin anew', async () => {
+    const { host, connection, states, signIn } = setup();
+    connection.start();
+    await signIn();
+    while (host.sockets.length === 1) await host.pass(1000);
+    const [first, second] = host.sockets;
+    first?.drop();
+    connection.wake();
+    expect([second?.closed, host.sockets.length]).toEqual([false, 2]);
+    await signIn();
+    expect(states).toEqual(['online', 'connecting', 'online']);
+  });
+
   test('that ends for another which then says nothing is lost in the time that one had', async () => {
     const { host, states, first } = await signingIn();
     await host.pass(6000);
