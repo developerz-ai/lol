@@ -1,6 +1,6 @@
 import { afterEach, spyOn } from 'bun:test';
 import { expect, test } from '@ultimat3/testing';
-import { loadOver, once, setOver, whenIdle } from './later';
+import { isUnloaded, loadOver, once, part, setOver, whenIdle } from './later';
 
 const over = {} as Awaited<ReturnType<typeof loadOver>>;
 
@@ -62,4 +62,18 @@ test('with an idle time to ask for it runs in that, and can be called off', () =
       else Object.defineProperty(globalThis, name, was);
     }
   }
+});
+
+test('a script that did not come is told as that, whoever asks for it', async () => {
+  const gone = once(async () => {
+    throw new TypeError('Failed to fetch');
+  });
+  const error: unknown = await gone().catch((thrown: unknown) => thrown);
+  expect(isUnloaded(error)).toBe(true);
+  expect(isUnloaded(new TypeError('Failed to fetch'))).toBe(false);
+  // Found out already: it is not wrapped once more on its way through a part.
+  const Late = part(async (): Promise<{ readonly Sheet: () => null }> => {
+    throw error;
+  }, 'Sheet');
+  expect(await Late.preload().catch((thrown: unknown) => thrown)).toBe(error);
 });

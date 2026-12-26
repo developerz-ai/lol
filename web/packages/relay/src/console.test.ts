@@ -246,6 +246,25 @@ test('a document that is none changes nothing and quotes nothing', async () => {
   expect(said.join()).not.toContain('secret');
 });
 
+test('whoever stops listening ends it, and the next one is served', async () => {
+  const { world, setup, path } = await make();
+  await using _ = world;
+  const stop = new AbortController();
+  const answer = await fetch('http://relay/?who=ann', {
+    method: 'POST',
+    unix: path,
+    body: JSON.stringify(FULL),
+    signal: stop.signal,
+  });
+  const reader = answer.body?.getReader();
+  expect((await reader?.read())?.done).toBe(false);
+  await reader?.cancel();
+  stop.abort();
+  const { said } = await setup('ann', { ...FULL, boxes: [] });
+  expect(said.join(' ')).not.toContain('secret');
+  expect(world.store.of('gh:1').boxes().length).toBeLessThanOrEqual(FULL.boxes.length);
+});
+
 test('it is heard on a file of the own user alone, and never through the port', async () => {
   const { world, setup, path } = await make();
   allowHost(world.url);

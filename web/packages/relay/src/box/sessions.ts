@@ -8,21 +8,12 @@ import { absolute, folderIn, nameLike, newId, newMeta } from './new-session';
 import { Others } from './others';
 import type { Notes, StartSession } from './port';
 import type { Meta, Seen, SeenSession } from './probe';
-import common from './scripts/common.sh' with { type: 'text' };
-import into from './scripts/into.sh' with { type: 'text' };
-import runText from './scripts/run.sh' with { type: 'text' };
-import sessionScript from './scripts/session.sh' with { type: 'text' };
-import confText from './scripts/tmux.conf' with { type: 'text' };
+import { script } from './session-script';
 import { Shells } from './shells';
-import { quote } from './ssh/command';
 import type { Ran, RunOptions } from './ssh/line';
 import { failed, inputLine, Talk } from './talk';
 import { markOf, otherName, viewOf } from './view';
 import { Waiting } from './waiting';
-
-const script = `run_text=${quote((into + runText).trimEnd())}
-conf_text=${quote(confText.trimEnd())}
-${common}${into}${sessionScript}`;
 
 /** A run that died longer ago than this is not taken up by itself any more. */
 const FRESH_MS = 7 * 24 * 60 * 60_000;
