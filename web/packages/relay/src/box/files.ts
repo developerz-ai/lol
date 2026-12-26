@@ -1,0 +1,122 @@
+// The files of a box, for a look and a small change from the page: what a folder holds, what git
+// sees changed there, and one file of text.
+import { type ChangedFile, type FileList, MAX_FILE_BYTES } from '@web/protocol';
+import { refuse } from '../problem';
+import { MAX_PATH } from './read';
+import script from './scripts/files.sh' with { type: 'text' };
+import type { Line, Ran } from './ssh/line';
+
+/** Names shown at most. */
+const MOST = 2000;
+const MOST_CHANGED = 1000;
+/** Names of 255 bytes each, and what stands beside them. */
+const ANSWER = 1024 * 1024;
+
+export interface Files {
+  list(dir: string): Promise<FileList>;
+  changed(dir: string): Promise<readonly ChangedFile[]>;
+  read(path: string): Promise<{ readonly text: string; readonly stamp: string }>;
+  /** Refused with `changed` when the file is no more what `stamp` was given for. */
+  write(path: string, text: string, stamp: string): Promise<{ readonly stamp: string }>;
+}
+
+const failed = (ran: Ran): ReturnType<typeof refuse> => {
+  switch (ran.code) {
+    case 3:
+      return refuse('not_found', 'It is not there any more.');
+    case 4:
+      return refuse('not_allowed', 'You may not do this there with the user you sign in as.');
+    case 6:
+      return refuse('too_big', `This shows files of up to ${MAX_FILE_BYTES / 1024} KB.`);
+    case 11:
+      return refuse(
+        'changed',
+        'The file has changed on the server meanwhile, so nothing was saved.',
+        'Copy your text, open the file again and put it in there.',
+      );
+    default:
+      return /no space left/i.test(ran.err)
+        ? refuse('disk_full', 'The disk of the server is full.')
+        : refuse('box_failed', ran.err || 'The files could not be read there.');
+  }
+};
+
+/** Absolute, and nothing in it that ends an argument. */
+const checked = (path: string): string => {
+  if (!path.startsWith('/') || path.includes('\0') || path.length > MAX_PATH) {
+    throw refuse('invalid', 'This is no path on a server.');
+  }
+  return path;
+};
+
+const byName = new Intl.Collator('en', { numeric: true, sensitivity: 'base' });
+
+const stateOf = (mark: string): ChangedFile['state'] => {
+  if (mark === '??' || mark.includes('A')) return 'new';
+  return mark.includes('D') ? 'gone' : 'changed';
+};
+
+/** `XY <path>`, and after one that was renamed the name it had. */
+const readStatus = (root: string, parts: readonly string[]): readonly ChangedFile[] => {
+  const out: ChangedFile[] = [];
+  for (let at = 0; at < parts.length; at += 1) {
+    const [, mark = '', path = ''] = /^(..) (.+)$/s.exec(parts[at] ?? '') ?? [];
+    if (path === '') continue;
+    out.push({ path: `${root === '/' ? '' : root}/${path}`, name: path, state: stateOf(mark) });
+    if (/[RC]/.test(mark)) at += 1;
+  }
+  return out;
+};
+
+export const filesOf = (line: Pick<Line, 'run'>): Files => {
+  const run = async (args: readonly string[], input?: Uint8Array, max = ANSWER): Promise<Ran> => {
+    const ran = await line.run(script, { args, max, ...(input === undefined ? {} : { input }) });
+    if (ran.code !== 0) throw failed(ran);
+    return ran;
+  };
+  return {
+    async list(dir) {
+      const { out } = await run(['list', checked(dir)]);
+      const [at = dir, ...rest] = out.split('\0');
+      const all = rest.flatMap((each) => {
+        const [, kind, size, name] = /^([df]) (\d+) (.+)$/s.exec(each) ?? [];
+        if (name === undefined) return [];
+        return [{ name, kind: kind === 'd' ? 'dir' : 'file', size: Number(size) } as const];
+      });
+      return {
+        dir: at,
+        entries: all
+          .slice(0, MOST)
+          .toSorted((a, b) => a.kind.localeCompare(b.kind) || byName.compare(a.name, b.name)),
+        more: all.length > MOST,
+      };
+    },
+    async changed(dir) {
+      const [root = '', ...parts] = (await run(['changed', checked(dir)])).out.split('\0');
+      return root === '' ? [] : readStatus(root, parts).slice(0, MOST_CHANGED);
+    },
+    async read(path) {
+      const { out } = await run(
+        ['read', checked(path), String(MAX_FILE_BYTES)],
+        undefined,
+        MAX_FILE_BYTES * 2,
+      );
+      const [stamp = '', packed = ''] = out.split('\n');
+      try {
+        const text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(
+          Buffer.from(packed, 'base64'),
+        );
+        if (!text.includes('\0')) return { text, stamp };
+      } catch {
+        // Bytes that are no text: said below, as for one with a NUL.
+      }
+      throw refuse('not_text', 'This is no text file, so it cannot be shown here.');
+    },
+    async write(path, text, stamp) {
+      const bytes = new TextEncoder().encode(text);
+      if (bytes.length > MAX_FILE_BYTES) throw failed({ code: 6, out: '', err: '' });
+      const { out } = await run(['write', checked(path), stamp, String(bytes.length)], bytes);
+      return { stamp: out };
+    },
+  };
+};

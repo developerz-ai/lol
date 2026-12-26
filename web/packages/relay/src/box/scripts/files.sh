@@ -1,0 +1,41 @@
+# The files of a folder, for the page: list <dir>, changed <dir>, read <path> <most>, or write
+# <path> <stamp> <bytes> with the new text on stdin. Every answer begins with a line, or a NUL ends
+# each part of it. 3: not there. 4: not allowed. 6: too large. 11: it is not what was read before.
+stamp() { local sum; sum=$(sha256sum <"$1") && printf %s "${sum%% *}"; }
+
+case $1 in
+  list)
+    [[ -d $2 ]] || exit 3
+    cd -- "$2" 2>/dev/null && [[ -r . ]] || exit 4
+    printf '%s\0' "$PWD"
+    # A link counts as what it leads to; one that leads nowhere is left out, as a socket is.
+    find -L . -mindepth 1 -maxdepth 1 \( -type d -o -type f \) -printf '%y %s %f\0' 2>/dev/null | head -zn 2001
+    ;;
+  changed)
+    # An agent may be at work there: git writes nothing for this, not even its index.
+    root=$(git -C "$2" rev-parse --show-toplevel 2>/dev/null) || exit 0
+    printf '%s\0' "$root"
+    timeout 10 git --no-optional-locks -C "$root" status --porcelain=v1 -z -uall 2>/dev/null | head -zn 1001
+    ;;
+  read)
+    [[ -f $2 ]] || exit 3
+    [[ -r $2 ]] || exit 4
+    (($(stat -Lc %s "$2") <= $3)) || exit 6
+    # In one go: what is told is what the stamp is of, also while somebody writes.
+    part=$(mktemp) && trap 'rm -f -- "$part"' EXIT || exit 1
+    cat -- "$2" >"$part" && stamp "$part" && echo && base64 -w0 "$part"
+    ;;
+  write)
+    to=$(realpath -e -- "$2" 2>/dev/null) && [[ -f $to ]] || exit 3
+    [[ -w $to && -w ${to%/*}/ ]] || exit 4
+    umask 077
+    part=$(mktemp "${to%/*}/.lol.XXXXXX") || exit 1
+    trap 'rm -f -- "$part"' EXIT
+    head -c "$4" >"$part" || exit 1
+    [[ $(stat -c %s "$part") == "$4" ]] || { echo 'It was cut off on its way.' >&2; exit 1; }
+    chmod --reference="$to" "$part" && { chown --reference="$to" "$part" 2>/dev/null || true; }
+    new=$(stamp "$part")
+    [[ $(stamp "$to") == "$3" ]] || exit 11
+    mv -fT -- "$part" "$to" && printf %s "$new"
+    ;;
+esac

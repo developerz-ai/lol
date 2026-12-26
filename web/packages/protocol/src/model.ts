@@ -155,6 +155,31 @@ export interface Dir {
   readonly usedAt: Millis;
 }
 
+export interface FileEntry {
+  readonly name: string;
+  /** Of a link: what it leads to. */
+  readonly kind: 'dir' | 'file';
+  readonly size: number;
+}
+
+export interface FileList {
+  /** Absolute. */
+  readonly dir: string;
+  /** Folders first, each by name. */
+  readonly entries: readonly FileEntry[];
+  /** There are more than are told. */
+  readonly more: boolean;
+}
+
+/** What git sees changed since the last commit, or not in it yet. */
+export interface ChangedFile {
+  /** Absolute. */
+  readonly path: string;
+  /** From the root of the repo. */
+  readonly name: string;
+  readonly state: 'new' | 'changed' | 'gone';
+}
+
 export type SessionKind = 'lol' | 'shell';
 
 export type SessionState =

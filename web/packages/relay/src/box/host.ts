@@ -16,6 +16,7 @@ import { once, type Share, shareOf } from './bounds';
 import { Keeper } from './care';
 import { earlier } from './events';
 import { readFacts } from './facts';
+import { type Files, filesOf } from './files';
 import { cloneRepo, listDirs, putFile } from './folders';
 import { Follows } from './follows';
 import { readToken } from './github';
@@ -63,6 +64,7 @@ export class Host implements BoxHost {
   readonly #env: BoxEnv;
   readonly #events: BoxEvents;
   readonly #line: Line;
+  readonly files: Files;
   readonly #share: Share;
   /** The line for what a page asks to be read: a few at a time. */
   readonly #reader: Pick<Line, 'run'>;
@@ -119,6 +121,7 @@ export class Host implements BoxHost {
       },
       options,
     );
+    this.files = filesOf(this.#line);
     this.#share = shareOf(env.member);
     this.#follows = new Follows(this.#line, this.#share, this.#againMs);
     this.#reader = {

@@ -83,7 +83,13 @@ export function SheetOver(props: SheetProps): JSX.Element {
     <span class={sheet.around} ref={closedOnLeaving(untrack(() => props.focus))}>
       <Dialog
         open
-        class={props.small === true ? `${sheet.dialog} ${sheet.small}` : sheet.dialog}
+        class={[
+          sheet.dialog,
+          props.small === true && sheet.small,
+          props.wide === true && sheet.wide,
+        ]
+          .filter(Boolean)
+          .join(' ')}
         title={props.title}
         footer={props.footer}
         onClose={() => props.onClose()}

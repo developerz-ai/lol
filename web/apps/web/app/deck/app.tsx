@@ -17,6 +17,7 @@ import {
 } from 'solid-js';
 import styles from './app.module.scss';
 import { BoxPage } from './box/box-page';
+import { hasDrafts } from './files/drafts';
 import { Fleet } from './fleet/fleet';
 import { BottomBar } from './nav/bottom-bar';
 import { CloseQuestion } from './nav/close-question';
@@ -56,6 +57,7 @@ const FirstSteps = part(() => import('./setup/first-steps'), 'FirstSteps');
 const Join = part(() => import('./setup/join'), 'Join');
 const AddBox = part(() => import('./setup/add-box'), 'AddBox');
 const Switcher = part(() => import('./nav/switcher'), 'Switcher');
+const FilesWindow = part(() => import('./files/files-window'), 'FilesWindow');
 const KeySheet = part(() => import('./nav/key-sheet'), 'KeySheet');
 
 setOver(() => import('./parts/over'));
@@ -327,6 +329,8 @@ function Sheets(): JSX.Element {
               return <Switcher pick={sheet.pick} onClose={close} />;
             case 'side':
               return <SideSheet onClose={close} />;
+            case 'files':
+              return <FilesWindow box={sheet.box} dir={sheet.dir} onClose={close} />;
             case 'keys':
               return <KeySheet onClose={close} />;
             case 'link':
@@ -364,9 +368,12 @@ function StaysNewest(): null {
       ? staysNewest({
           worker: navigator.serviceWorker,
           page: document,
-          // Also a question that belongs to no sheet: whether to close a task, for one.
+          // Also a question that belongs to no sheet: whether to close a task, for one. And what
+          // somebody has changed in a file and not saved is kept in this tab alone.
           isFree: () =>
-            nav.sheet() === undefined && document.querySelector('dialog[open]') === null,
+            nav.sheet() === undefined &&
+            document.querySelector('dialog[open]') === null &&
+            !hasDrafts(),
           reload: () => location.reload(),
           later: (run, ms) => {
             const id = setTimeout(run, ms);

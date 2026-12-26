@@ -63,6 +63,22 @@
     "title": "About",
     "uptime": "Up for"
   },
+  "files": {
+    "anew": "Open what is on the server",
+    "changed": "changed",
+    "changedTitle": "Changed",
+    "empty": "Nothing in here",
+    "gone": "gone",
+    "mixed": "Its lines end in two ways, so it can only be read here: a save would change lines nobody touched.",
+    "more": "There are more. Look for them in the terminal.",
+    "new": "new",
+    "pick": "Pick a file",
+    "save": "Save",
+    "saved": "Saved",
+    "title": "Files",
+    "unsaved": "Not saved",
+    "up": "The folder above"
+  },
   "fleet": {
     "connecting": "Connecting to your servers.",
     "title": "Servers"

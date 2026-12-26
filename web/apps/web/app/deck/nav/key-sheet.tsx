@@ -22,6 +22,7 @@ export function KeySheet(props: { readonly onClose: () => void }): JSX.Element {
     { combos: ['alt+shift+d'], does: t('term.panes.down') },
     { combos: ['alt+shift+arrows'], does: t('deck.keys.move') },
     { combos: ['alt+shift+plus', 'alt+shift+minus'], does: t('deck.keys.grow') },
+    { combos: ['alt+shift+f'], does: t('deck.files.title') },
     { combos: ['alt+shift+x'], does: t('term.tabs.closeAction') },
   ];
   const List = (list: { readonly rows: typeof rows }): JSX.Element => (

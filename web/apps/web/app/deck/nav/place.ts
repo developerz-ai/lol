@@ -33,6 +33,8 @@ export type Sheet =
   /** The sidebar, where there is no room for it beside the page. */
   | { readonly name: 'side' }
   | { readonly name: 'keys' }
+  /** What is in the folder of a terminal; `dir` is absolute. */
+  | { readonly name: 'files'; readonly box: DeckId; readonly dir: string }
   /** A link to another site was pressed. `href`: of a web page. */
   | { readonly name: 'link'; readonly href: string };
 

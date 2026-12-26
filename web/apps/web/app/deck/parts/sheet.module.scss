@@ -91,6 +91,33 @@
   }
 }
 
+.wide {
+  @include t.on-kit {
+    --dialog-max: #{t.rem(1600px)};
+
+    inline-size: calc(100vw - #{t.space(12)});
+    block-size: calc(100dvh - #{t.space(12)});
+    max-block-size: none;
+
+    @include t.respond-down(md) {
+      inline-size: 100%;
+      block-size: calc(100dvh - #{t.space(10)});
+    }
+
+    > div {
+      block-size: 100%;
+    }
+
+    > div > div {
+      flex: 1;
+      min-block-size: 0;
+      display: flex;
+      padding: 0;
+      overflow: hidden;
+    }
+  }
+}
+
 .question {
   @include t.type(body);
 

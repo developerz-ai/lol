@@ -18,8 +18,10 @@ import {
 import { events } from './fit-events';
 import {
   box,
+  changedFile,
   defaults,
   dir,
+  fileList,
   junk,
   key,
   me,
@@ -73,6 +75,10 @@ const ANSWERS: { readonly [C in Call]: Fit<Output<C>> } = {
   'box.history': list(sample),
   'box.dirs': list(dir),
   'box.clone': dir,
+  'files.list': fileList,
+  'files.changed': list(changedFile),
+  'files.read': row<Output<'files.read'>>({ text, stamp: text }, {}),
+  'files.write': row<Output<'files.write'>>({ stamp: text }, {}),
   'box.reclaim': junk,
   'box.clean': row<Output<'box.clean'>>({ freed: amount }, {}),
   'box.github': row<Output<'box.github'>>({ url: text, code: text }, {}),

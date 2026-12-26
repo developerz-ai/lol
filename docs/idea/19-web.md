@@ -99,7 +99,14 @@ Whoever brings a server mostly does not watch it. The relay does:
 | load | tells it; the queue already keeps a third task away |
 
 ## Files, git, code
-Not on the first screen. The page shows results: pull requests, todo list, report. A terminal is one tap away for the rest.
+The page shows results: pull requests, todo list, report. Files are for a look and a small change while an agent works, not for a day's work in an editor.
+
+- **A folder button beside the split buttons**, and `Alt+Shift+F`, on a terminal's page and a task's: a window over the page with the folder the terminal in front is in. Nothing of it is in the sidebar or on a first screen, and its script is loaded when it is opened.
+- **What git sees changed comes first**, then the folder as a tree, each folder read when it is opened. `.git` is not shown. git is asked without taking its lock, so an agent's own git is not disturbed.
+- **One file of text at a time**, up to 256 KB, in a plain field with a Save. No colours, no completion: whoever wants those has an editor.
+- **A save never overwrites what somebody else wrote.** It goes through only when the file is still what was read (by its SHA-256), and it keeps rights, owner, link and the ends of lines. A file whose lines end in both ways can only be read here.
+- **What was typed and not saved stays** when the window is closed, in this tab alone, and the tab does not load itself anew as long as there is some.
+- **It goes the way of the terminals**: from the browser to the member's own relay, over SSH, as the user they sign in as. The hub sees none of it, and the relay keeps none of it.
 
 ## Limits
 What is not built or not met stands in [00 § Limits](00-thesis.md#limits).
