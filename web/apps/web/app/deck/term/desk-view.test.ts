@@ -80,6 +80,14 @@ describeStage(
       await it.until(() => task.fake.terminals.length === 3);
       expect(task.fake.terminals[1]?.disposed).toBe(false);
       expect(it.kept.get('lol.desks')).toContain(fresh ?? 'nothing');
+      // The sidebar has the two as one group, and nothing else in it.
+      const grouped = [...it.page().all('aside nav a[data-row]')].filter((row) =>
+        row.getAttribute('title')?.endsWith('side by side with others'),
+      );
+      expect(grouped.map((row) => row.getAttribute('href'))).toEqual([
+        expect.stringContaining(encodeURIComponent(SHELL.split('/')[1] ?? '')),
+        expect.stringContaining(encodeURIComponent(fresh?.split('/')[1] ?? '')),
+      ]);
       expect(it.page().find('[role="separator"]')?.getAttribute('aria-valuenow')).toBe('50');
     });
 

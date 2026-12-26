@@ -9,9 +9,9 @@ test('while a page is open each server has a channel ready, one it does not show
   await using world = await makeWorld();
   const page = await world.page();
   const { id } = await page.ask('box.add', box);
-  const other = await world.page();
   const server = world.ssh.at(id);
   expect(server.expected).toBe(true);
+  const other = await world.page();
   expect(server.calls).not.toContain('watch true');
   page.socket.close();
   await other.ask('box.watch', { boxes: [] });

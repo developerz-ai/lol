@@ -119,6 +119,7 @@ export class Member {
       },
     });
     this.hosts.set(id, host);
+    host.expect(this.pages.any);
     this.pasts.set(id, new History());
     return host;
   }

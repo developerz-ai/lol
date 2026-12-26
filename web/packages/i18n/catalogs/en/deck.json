@@ -167,7 +167,7 @@
     "runs_one": "1 runs",
     "runs_other": "{count} run",
     "show": "Unfold {name}",
-    "split": "Side by side with {names}",
+    "split": "{what}, side by side with others",
     "unfold": "Show the sidebar"
   },
   "state": {

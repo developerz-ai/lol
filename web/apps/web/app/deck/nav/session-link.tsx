@@ -4,6 +4,7 @@ import type { JSX } from '@solidjs/web';
 import { Icon } from '@ultimat3/ui';
 import { iconTerminal } from '@ultimat3/ui/icons/terminal';
 import { iconX } from '@ultimat3/ui/icons/x';
+import type { Session } from '@web/protocol';
 import { createEffect, createMemo, Show } from 'solid-js';
 import { IconButton } from '../parts/button';
 import { SessionStateView } from '../parts/session-state';
@@ -41,6 +42,7 @@ export function SessionLink(props: {
   const here = createMemo((): 'page' | undefined =>
     inView(deck, nav.place())?.id === props.id ? 'page' : undefined,
   );
+  const about = (one: Session): string => goalOf(one) ?? one.dir;
   const close = (): void => {
     const one = session();
     if (one !== undefined) closer.close(one.id, terminalName(one));
@@ -82,7 +84,9 @@ export function SessionLink(props: {
             }}
             href={linkOf(place())}
             aria-current={here()}
-            title={goalOf(one()) ?? one().dir}
+            title={
+              props.side === undefined ? about(one()) : t('deck.side.split', { what: about(one()) })
+            }
           >
             <Show when={isShell()}>
               <Icon glyph={iconTerminal} class={styles.icon} />
