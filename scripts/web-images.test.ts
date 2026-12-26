@@ -171,9 +171,10 @@ describe("the inputs are all of the image's own files", () => {
   });
 
   test("the hub's files name nothing of the relay's that its inputs leave out", () => {
-    // Not the tools in dev/: they start the relay of a checkout, and no hub that runs reads them.
+    // Run by hand in a checkout, where it starts the relay of that; nothing imports it.
+    const tool = 'web/apps/web/dev/deck-pictures.ts';
     const hub = files('web/apps', 'web/packages').filter(
-      (f) => !f.startsWith('web/packages/relay/') && !f.startsWith('web/apps/web/dev/'),
+      (f) => !f.startsWith('web/packages/relay/') && f !== tool,
     );
     const used = hub.flatMap((f) => [
       ...[...text(f).matchAll(/packages\/relay\/([\w./-]+)/g)].map((m) => m[1] ?? ''),
