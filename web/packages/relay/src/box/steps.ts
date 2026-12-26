@@ -19,13 +19,19 @@ const IDS: readonly StepId[] = [
 ];
 const NOTE = 'setup';
 /** lol gets better by the week, and nobody signs in on a server to bring it up to date. */
-export const LOL_EACH_MS = 24 * 60 * 60_000;
+const LOL_EACH_MS = 24 * 60 * 60_000;
+/** A release of lol that is not out yet, or a download that failed. */
+const LOL_AGAIN_MS = 30 * 60_000;
 const STATES: ReadonlySet<string> = new Set<StepState>(['done', 'skipped', 'failed']);
 
 export interface StepsEnv {
   readonly line: Line;
   readonly notes: Notes;
-  readonly installer?: string;
+  readonly options: {
+    readonly installer?: string;
+    readonly lolAgainMs?: number;
+    readonly lolEachMs?: number;
+  };
   providers(): readonly ProviderSecret[];
   githubToken(): Promise<string | null>;
   changed(): void;
@@ -85,6 +91,13 @@ export class Steps {
     return this.#steps.get(id) ?? { id, state: 'todo' };
   }
 
+  /** So long until lol is looked at again: when it failed soon, else a day after the last time. */
+  lolDueIn(): number {
+    const { lolAgainMs = LOL_AGAIN_MS, lolEachMs = LOL_EACH_MS } = this.#env.options;
+    if (this.get('lol').state === 'failed') return lolAgainMs;
+    return Math.max(0, this.#lolAt + lolEachMs - Date.now());
+  }
+
   /** The setup was never through: it is not a box one can count on yet. */
   fresh(): boolean {
     return this.list().some(({ id, state }) => id !== 'connect' && state === 'todo');
@@ -114,7 +127,7 @@ export class Steps {
     for (const id of IDS) {
       const state = this.#steps.get(id)?.state;
       // A step that was cut off by a lost connection still says `doing`.
-      const isOld = id === 'lol' && state === 'done' && Date.now() - this.#lolAt >= LOL_EACH_MS;
+      const isOld = id === 'lol' && state === 'done' && this.lolDueIn() === 0;
       const due = state === 'todo' || state === 'doing' || isOld;
       if (id === 'connect') continue;
       if (id === 'providers') {
@@ -124,7 +137,9 @@ export class Steps {
         // Somebody may have signed another box in since.
         if (due || state === 'skipped') await this.#step(id, () => this.#github());
       } else if (due) {
-        await this.#step(id, () => runStep(this.#env.line, id, this.#env.installer ?? INSTALLER));
+        await this.#step(id, () =>
+          runStep(this.#env.line, id, this.#env.options.installer ?? INSTALLER),
+        );
       }
     }
   }

@@ -122,9 +122,9 @@ export class Sessions {
     this.#kept.anew = true;
   }
 
-  /** Before the first look at a server: the shells that ended with a restart of it are there again. */
-  async again(): Promise<void> {
-    await this.#script('again');
+  /** Before the first look: what a restart of the server ended is there again. `true`: ask once more. */
+  async again(seconds = 20): Promise<boolean> {
+    return (await this.#script('again', String(seconds))).out.startsWith('more');
   }
 
   /** The setup is through: only now is there a tmux and a lol for what waits since before. */
@@ -312,7 +312,7 @@ export class Sessions {
     if (seen.live || seen.queued || seen.said !== null || !this.#complete) return;
     const state = seen.state?.state;
     const over = seen.meta.kind === 'shell' || (seen.bye && (state === 'idle' || state === 'done'));
-    if (over) void this.#end(seen.id, 'yes').catch(() => undefined);
+    if (over) void this.#endWith(seen, 'yes').catch(() => undefined);
   }
 
   /** Starts what waits when there is room. The box counts again, under its lock. */
@@ -470,12 +470,17 @@ export class Sessions {
   async end(id: string, startedAt?: number): Promise<void> {
     const theirs = otherName(id.slice(id.indexOf('.') + 1));
     if (theirs !== null) return this.#others.end(theirs, startedAt);
-    const seen = this.#find(id);
-    const beside = [...this.#seen.values()].filter((other) => other.meta.beside === seen.id);
-    await Promise.all([seen, ...beside].map((each) => this.#end(each.id)));
+    await this.#endWith(this.#find(id));
   }
 
-  async #end(id: string, byItself = ''): Promise<void> {
+  async #endWith({ id }: SeenSession, byItself = ''): Promise<void> {
+    const beside = [...this.#seen.values()].filter((other) => other.meta.beside === id);
+    await Promise.all(
+      [id, ...beside.map((each) => each.id)].map((each) => this.#end(each, byItself)),
+    );
+  }
+
+  async #end(id: string, byItself: string): Promise<void> {
     if (this.#ending.has(id)) return;
     this.#ending.add(id);
     if (this.#told.delete(`${this.#env.box}.${id}`)) this.#env.gone(`${this.#env.box}.${id}`);

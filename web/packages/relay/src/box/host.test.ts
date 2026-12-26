@@ -1,4 +1,5 @@
 import { afterAll, expect, setDefaultTimeout, test } from 'bun:test';
+import { advanceClock } from '@ultimat3/testing';
 import { furnish, online, startHost, step, type TestHost } from './testing/host';
 import { closeLeft, startSshd } from './testing/sshd';
 
@@ -166,6 +167,19 @@ test('lol there is brought up to date once a day, and one built by hand is left 
   await sshd.write('lol-version', '10.0.0-dev');
   await sshd.write('lol-new', '11.0.0');
   expect(await comesBack(1)).toBe('lol 10.0.0-dev');
+});
+
+test('a server that stays connected gets the new lol as well', async () => {
+  await using sshd = await startSshd();
+  await furnish(sshd);
+  await using it = startHost(sshd, { lolEachMs: 1500 });
+  sshd.accept.add(it.key.publicKey);
+  it.host.open();
+  await it.until(() => step(it, 'lol')?.detail === 'lol 9.9.9');
+  await sshd.write('lol-new', '10.0.0');
+  advanceClock(1500);
+  await it.until(() => step(it, 'lol')?.detail === 'lol 9.9.9 → 10.0.0');
+  expect(it.boxes.filter(({ state }) => state === 'offline')).toEqual([]);
 });
 
 test('gh is signed in with a code, and a code nobody types is a failed step', async () => {

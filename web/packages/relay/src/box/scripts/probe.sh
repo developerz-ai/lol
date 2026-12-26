@@ -76,7 +76,7 @@ sessions() {
     [[ -e $d/queued ]] && queued=true
     alive "$id" && live=true && read -r kind <"$d/kind" && [[ $kind == shell ]] && shells+=("$id")
     [[ -r $d/code ]] && read -r code <"$d/code"
-    [[ -r $d/tries ]] && read -r tries <"$d/tries"
+    tries_of "$id"
     key=$queued$live$code$tries$state
     [[ ${was[$id]-} == "$key" ]] && continue
     was[$id]=$key

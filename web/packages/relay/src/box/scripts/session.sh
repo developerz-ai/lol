@@ -151,11 +151,11 @@ fill) # limit
   need_tmux
   fill "$2"
   ;;
-again) # the shells that a restart of the server has ended, each where it was
+again) # seconds: the shells that a restart of the server has ended, each where it was; one at least,
+  # and `more` when the time is up before the last
   command -v tmux >/dev/null || exit 0
+  began=0
   while read -r word booted; do [[ $word != btime ]] || break; done </proc/stat
-  # What went on by itself three times in one day goes round in circles; in a year it does not.
-  find "$web" -mindepth 2 -maxdepth 2 -name tries -mtime +0 -delete
   for d in "$web"/*/; do
     d=${d%/} id=${d##*/}
     [[ -s $d/pid && ! -e $d/closed && ! -e $d/code && $(<"$d/kind") == shell ]] || continue
@@ -164,7 +164,12 @@ again) # the shells that a restart of the server has ended, each where it was
     at= ran=
     [[ -r $d/at ]] && IFS= read -r -d '' at <"$d/at"
     [[ -r $d/ran ]] && IFS= read -r -d '' ran <"$d/ran"
-    if [[ $at && -d $at ]]; then put "$d/dir" "$at"; elif [[ ! -d $(<"$d/dir") ]]; then put "$d/dir" "$HOME"; fi
+    ((SECONDS < $2 || !began)) || { echo more; break; }
+    began=1
+    # Where it was last, or began when it never went anywhere; home when that is gone.
+    at=${at:-$(<"$d/dir")}
+    [[ -d $at ]] || at=$HOME
+    put "$d/dir" "$at"
     put "$d/hello" "The server was restarted. This is a new terminal${ran:+; ${ran//[[:cntrl:]]/} ran in the last}."
     launch "$id" || exit 1
   done
@@ -176,10 +181,10 @@ resume) # id lol-session by-itself limit
   [[ -d $(<"$d/dir") ]] || exit 4
   if [[ $4 == yes ]]; then
     if ! alive "$2" && [[ ! -e $d/queued ]]; then
-      tries=$(cat "$d/tries" 2>/dev/null)
-      ((${tries:-0} < 3)) || exit 6
+      tries_of "$2"
+      ((tries < 3)) || exit 6
       # The queue first: nobody is to see it neither queued nor alive. And counted, or not at all.
-      : >"$d/queued" && put "$d/tries" $((${tries:-0} + 1)) &&
+      : >"$d/queued" && put "$d/tries" "$((tries + 1)) $(date +%s)" &&
         { [[ -z $3 ]] || put "$d/resume" "$3"; } || { rm -f "$d/queued"; exit 1; }
     fi
   else

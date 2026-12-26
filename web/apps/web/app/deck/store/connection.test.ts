@@ -316,14 +316,20 @@ describe('a lost connection', () => {
   });
 
   test('that changed networks is found out within seconds of waking', async () => {
-    const { host, connection, states, signIn } = setup();
+    const { host, connection, states, pushes, signIn } = setup();
     connection.start();
     await signIn();
     connection.wake();
     const asked = failure(connection.call('box.dirs', { box: 'b' }));
     await host.pass(2500);
     expect(host.sockets).toHaveLength(2);
-    await signIn();
+    host.socket.onopen?.();
+    await settle();
+    // Open is not in: the one before may still have the answer.
+    expect([host.sockets[0]?.closed, states.at(-1)]).toEqual([false, 'online']);
+    host.socket.push({ t: 'box.gone', box: 'early' });
+    expect(pushes).toEqual([]);
+    await host.socket.answer('hello', aSnapshot());
     expect(host.sockets[0]?.closed).toBe(true);
     expect(await asked).toBe('interrupted');
     expect(states).toEqual(['online', 'connecting', 'online']);
@@ -356,15 +362,34 @@ describe('a lost connection', () => {
     expect(host.sockets).toHaveLength(2);
   });
 
-  test('that is silent while the relay cannot be dialled either is lost at once', async () => {
+  test('that is silent outlives another one that comes to nothing, but not a network that is gone', async () => {
     const { host, connection, states, signIn } = setup();
     connection.start();
     await signIn();
     connection.wake();
     await host.pass(2500);
+    host.socket.onopen?.();
+    await settle();
+    // Signed in just before the first one speaks again: its answer is nobody's any more.
+    const [first, second] = host.sockets;
+    first?.push({ t: 'box.gone', box: 'x' });
+    expect(second?.closed).toBe(true);
+    await second?.answer('hello', aSnapshot());
+    expect(states).toEqual(['online']);
+
+    await host.pass(2500);
+    host.sockets.at(-1)?.drop();
+    expect([first?.closed, states.at(-1)]).toEqual([false, 'online']);
+    await host.pass(12_000);
+    expect(states.at(-1)).toBe('lost');
+
+    await host.pass(1000);
+    await signIn();
+    connection.wake();
+    await host.pass(2500);
+    host.network = false;
     host.socket.drop();
     expect(states.at(-1)).toBe('lost');
-    expect(host.sockets[0]?.closed).toBe(true);
   });
 
   test('that is slow and speaks is not cut when somebody comes back to the tab', async () => {

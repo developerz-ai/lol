@@ -41,9 +41,11 @@ test('a shell is there again after a restart of the server, in the folder it was
 
 test('a shell whose folder is gone after a restart is at home', async () => {
   await using box = await startBox();
-  const { id } = await box.sessions.start({ dir: '~/workspace/acme/shop', kind: 'shell' });
-  await box.until(id, 'idle');
+  const { id } = await box.sessions.start({ dir: '~/workspace', kind: 'shell' });
+  await type(box, id, 'cd acme/shop');
+  await box.until(id, ({ name }) => name === 'acme/shop');
   await restart(box);
+  // The one it began in is still there, and is not where it was.
   await box.sshd.shell('rm -r workspace/acme/shop');
   await box.sessions.again();
   const [back] = (await box.again()).list();
@@ -61,21 +63,34 @@ test('a shell that was killed while the server ran on is not begun again', async
 
 test("the user's own tmux that a restart ended is off the list", async () => {
   await using box = await startBox();
-  await box.sshd.shell('tmux new-session -d -s mine');
-  await box.again();
-  box.sessions.hear({
-    t: 'others',
-    list: [{ name: 'mine', path: '/', cmd: 'bash', began: 1 }],
-  });
-  await box.sshd.shell('tmux kill-server');
-  const told: unknown[] = [];
+  const { sessions } = box;
+  await box.again(); // the probe of these is over
+  sessions.hear({ t: 'others', list: [{ name: 'mine', path: '/', cmd: 'bash', began: 1 }] });
+  expect(sessions.list()).toHaveLength(1);
+  sessions.begin();
   const probe = await startProbe(
     box.line,
-    (what) => void told.push(what),
+    (what, size) => sessions.hear(what, size),
     () => undefined,
     () => undefined,
   );
-  while (!told.some((what) => (what as { t: string }).t === 'others')) await Bun.sleep(5);
+  while (sessions.list().length > 0) await Bun.sleep(5);
   probe.close();
-  expect(told).toContainEqual({ t: 'others', list: [] });
+  expect(box.gone).toHaveLength(1);
+});
+
+test('more shells than there is time for come in several goes', async () => {
+  await using box = await startBox();
+  const ids: string[] = [];
+  for (let n = 0; n < 3; n += 1) {
+    ids.push((await box.sessions.start({ dir: '~', kind: 'shell' })).id);
+  }
+  await restart(box);
+  let more = 0;
+  while (await box.sessions.again(0)) more += 1;
+  expect(more).toBe(2);
+  const back = (await box.again()).list();
+  expect(back.map(({ id, state }) => [id, state]).toSorted()).toEqual(
+    ids.map((id) => [id, 'idle']).toSorted(),
+  );
 });

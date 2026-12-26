@@ -38,7 +38,7 @@ import { Recent } from './recent';
 import { Sessions } from './sessions';
 import { Line, type LineOptions } from './ssh/line';
 import { OFFLINE } from './ssh/trunk';
-import { LOL_EACH_MS, Steps } from './steps';
+import { Steps } from './steps';
 import { openTerminal } from './terminal/open';
 
 /** Before a script that stays is started again on a connection that is still there. */
@@ -46,9 +46,6 @@ const AGAIN_MS = 1000;
 
 /** Without a word of the probe, which speaks every half minute at least. */
 const SILENT_MS = 90_000;
-
-/** A release of lol that is not out yet, or a download that failed. */
-const LOL_AGAIN_MS = 30 * 60_000;
 
 const HOST_KEY = 'hostkey';
 const FACTS = 'facts';
@@ -59,6 +56,7 @@ export interface HostOptions extends LineOptions {
   readonly againMs?: number;
   readonly silentMs?: number;
   readonly lolAgainMs?: number;
+  readonly lolEachMs?: number;
 }
 
 export class Host implements BoxHost {
@@ -76,7 +74,6 @@ export class Host implements BoxHost {
   readonly #steps: Steps;
   readonly #againMs: number;
   readonly #silentMs: number;
-  readonly #lolAgainMs: number;
   #spec: BoxSpec;
   #state: BoxState = 'connecting';
   #why: Problem | undefined;
@@ -102,7 +99,6 @@ export class Host implements BoxHost {
     this.#spec = env.spec;
     this.#againMs = options.againMs ?? AGAIN_MS;
     this.#silentMs = options.silentMs ?? SILENT_MS;
-    this.#lolAgainMs = options.lolAgainMs ?? LOL_AGAIN_MS;
     this.#ready.promise.catch(() => undefined);
     const { notes } = env;
     const facts = notes.get(FACTS);
@@ -154,7 +150,7 @@ export class Host implements BoxHost {
       notes,
       providers: () => env.providers(),
       githubToken: () => env.githubToken(),
-      ...(options.installer === undefined ? {} : { installer: options.installer }),
+      options,
       changed: () => this.#tell(),
     });
   }
@@ -252,12 +248,21 @@ export class Host implements BoxHost {
     // First of all, also before a setup: from here on a session can start, and waits for this.
     this.syncProviders();
     this.#listen();
-    void this.#sessions
-      .again()
-      .catch(() => undefined) // then they are told as ended, and can be opened anew
-      .then(() => (turn === this.#turn ? this.#watchOver(turn) : undefined));
+    void this.#comeBack(turn);
     this.#follows.resume();
     await this.#prepare(turn);
+  }
+
+  async #comeBack(turn: number): Promise<void> {
+    try {
+      while (await this.#sessions.again()) {
+        if (turn !== this.#turn) return;
+        this.#listen(); // it talks: a hundred shells take longer than a server may be silent
+      }
+    } catch {
+      // Then they are told as ended, and can be opened anew.
+    }
+    if (turn === this.#turn) await this.#watchOver(turn);
   }
 
   /** The setup steps that are due, and what the box is after them. */
@@ -273,17 +278,13 @@ export class Host implements BoxHost {
     }
     if (turn !== this.#turn) return;
     this.#become('online', 'done');
-    const failed = this.#steps.get('lol').state === 'failed';
-    if (!failed) this.#sessions.settled();
+    if (this.#steps.get('lol').state !== 'failed') this.#sessions.settled();
     clearTimeout(this.#lolAgain);
-    this.#lolAgain = setTimeout(
-      () => {
-        if (turn !== this.#turn) return;
-        this.#steps.retry('lol');
-        void this.#prepare(turn);
-      },
-      failed ? this.#lolAgainMs : LOL_EACH_MS,
-    );
+    this.#lolAgain = setTimeout(() => {
+      if (turn !== this.#turn) return;
+      this.#steps.retry('lol');
+      void this.#prepare(turn);
+    }, this.#steps.lolDueIn());
   }
 
   async #learn(turn: number): Promise<void> {

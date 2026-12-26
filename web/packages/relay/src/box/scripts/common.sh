@@ -4,7 +4,7 @@
 #   queued      waits for a free place    closed   taken off the list, deleted after a week
 #   pid code last    of the process in its window: number, exit code, last words when it failed
 #   at ran      of a shell: the folder it was in last and the program in front
-#   resume tries     lol's own session to go on with, and how often it did by itself
+#   resume tries     lol's own session to go on with; how often it did by itself, and when last
 #   events.jsonl state.json in   lol's link (docs/idea/15-contracts.md § 14)
 web=$HOME/.lol/web
 
@@ -30,6 +30,16 @@ front_of() {
   front=${stat[5]} stat=(${line##*) })
   [[ ${stat[1]} == "$pid" ]] && return
   runs=${line#*(} runs=${runs%)*}
+}
+
+# How often session $1 went on by itself of late, in `tries`: a day after the last time it is none.
+# What goes round in circles does so within the hour.
+tries_of() {
+  local at= now
+  tries=0
+  [[ -r $web/$1/tries ]] && read -r tries at <"$web/$1/tries"
+  printf -v now '%(%s)T' -1
+  ((now - ${at:-0} < 86400)) || tries=0
 }
 
 # $1 as the inside of a JSON string, in `json`: all of it, as a folder may be named with any sign.
