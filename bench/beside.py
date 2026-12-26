@@ -44,7 +44,7 @@ import time
 
 ANSWER = "beside-answer"
 MODEL = "claude-opus-5-6"  # a name all three take; nobody by that name is asked
-KEY = "sk-ant-api03-beside-bench-0000000000000000000000000000"
+KEY = "no-real-key-of-the-bench"
 
 
 class Server(http.server.ThreadingHTTPServer):
