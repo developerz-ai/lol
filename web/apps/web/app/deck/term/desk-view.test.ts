@@ -45,6 +45,8 @@ describeStage(
       it.stage().answer('session.start', () => {
         throw it.stage().refuse({ code: 'offline', message: 'box-1 does not answer.' });
       });
+      expect(it.button('Split to the right')?.textContent).toContain('Split to the right');
+      expect(it.button('Split down')?.textContent).toContain('Split down');
       await it.press('Split to the right');
       expect(it.text()).toContain('box-1 does not answer.');
       expect(tabs()).toEqual(['Agent', 'Terminal', 'Shell']);
@@ -286,6 +288,10 @@ describeStage(
       expect(it.page().find('[role="separator"]')).toBeNull();
       // Of many tabs the one in front may lie beyond the edge.
       expect(seen).toEqual(['Shell']);
+      expect(it.button('Close Shell')).toBeDefined();
+      await it.press('Keys');
+      expect(it.stage().nav.sheet()).toEqual({ name: 'keys' });
+      expect(it.asked('session.close')).toEqual([]);
     });
   },
   {

@@ -65,14 +65,19 @@ export function SessionLink(props: {
           </Show>
           <span class={styles.name}>
             {isShell() ? terminalName(one()) : one().name}{' '}
-            <span class={styles.goal}>
-              {props.waits === true
-                ? deck.box(one().box)?.name
-                : isShell()
-                  ? one().runs != null && one().name
-                  : goalOf(one())}
-            </span>
+            <Show when={!props.waits}>
+              <span class={styles.goal}>
+                {isShell() ? one().runs != null && one().name : goalOf(one())}
+              </span>
+            </Show>
           </span>
+          <Show when={props.waits && deck.box(one().box)?.name}>
+            {(name) => (
+              <span class={styles.dim} title={name()}>
+                {name()}
+              </span>
+            )}
+          </Show>
           <Show when={!isShell()}>
             <span class={styles.state}>
               <SessionStateView session={one()} short />

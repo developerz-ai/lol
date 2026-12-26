@@ -1,5 +1,4 @@
 import { defineIslandStates } from '@ultimat3/testing';
-import { RELAY_INSTALL } from '../shared/relay-install';
 import type { CopyProps } from './copy.island';
 
 export const copyStates = defineIslandStates({
@@ -9,7 +8,7 @@ export const copyStates = defineIslandStates({
       id: 'default',
       title: 'before it was pressed',
       props: {
-        value: RELAY_INSTALL,
+        value: 'curl -fsSL https://lol.developerz.ai/relay.sh | sh',
         copied: 'Copied',
       } satisfies CopyProps,
     },

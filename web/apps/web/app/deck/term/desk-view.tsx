@@ -3,6 +3,7 @@
 
 import type { JSX } from '@solidjs/web';
 import { iconColumns2 } from '@ultimat3/ui/icons/columns-2';
+import { iconKeyboard } from '@ultimat3/ui/icons/keyboard';
 import { iconPlus } from '@ultimat3/ui/icons/plus';
 import { iconRows2 } from '@ultimat3/ui/icons/rows-2';
 import { iconX } from '@ultimat3/ui/icons/x';
@@ -11,7 +12,8 @@ import { useNav } from '../nav/nav';
 import { shellBy, useOpener } from '../nav/new-terminal';
 import { shortcutOf } from '../nav/shortcut-of';
 import { hearKeys } from '../nav/shortcuts';
-import { IconButton } from '../parts/button';
+import { Button, IconButton } from '../parts/button';
+import { isApple, keyNames } from '../parts/key-names';
 import { createMedia, ROOMY } from '../parts/media';
 import { Confirm } from '../parts/sheet';
 import { terminalName } from '../parts/state';
@@ -243,23 +245,33 @@ export function Desk(props: DeskProps): JSX.Element {
         />
         <span class={styles.tools}>
           <Show when={roomy()}>
-            <IconButton
+            <Button
               small
+              kind="quiet"
               icon={iconColumns2}
-              label={t('term.panes.right')}
-              keys="alt+shift+r"
+              title={keyNames('alt+shift+r', isApple(navigator.platform))}
               disabled={desk.busy()}
               onClick={() => void desk.split('row')}
-            />
-            <IconButton
+            >
+              {t('term.panes.right')}
+            </Button>
+            <Button
               small
+              kind="quiet"
               icon={iconRows2}
-              label={t('term.panes.down')}
-              keys="alt+shift+d"
+              title={keyNames('alt+shift+d', isApple(navigator.platform))}
               disabled={desk.busy()}
               onClick={() => void desk.split('column')}
-            />
+            >
+              {t('term.panes.down')}
+            </Button>
           </Show>
+          <IconButton
+            small
+            icon={iconKeyboard}
+            label={t('deck.keys.title')}
+            onClick={() => nav.open({ name: 'keys' })}
+          />
           <Show when={shell()}>
             {(pane) => (
               <IconButton

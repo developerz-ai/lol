@@ -1,12 +1,13 @@
 // A task's page: its head, and below it the agent and its terminals. What can be done with a task
 // is here, so that its head, its report and its keys do the same.
 import type { JSX } from '@solidjs/web';
+import { iconX } from '@ultimat3/ui/icons/x';
 import type { Session } from '@web/protocol';
 import { createMemo, createSignal, Show } from 'solid-js';
 import { useNav } from '../nav/nav';
 import type { SessionTab } from '../nav/place';
 import { linkOf } from '../nav/place';
-import { LinkButton } from '../parts/button';
+import { IconButton, LinkButton } from '../parts/button';
 import { Empty } from '../parts/empty';
 import { PageHeader } from '../parts/header';
 import { Menu, type MenuItem } from '../parts/menu';
@@ -153,7 +154,17 @@ export function SessionPage(props: SessionPageProps): JSX.Element {
             <PageHeader
               title={one().name}
               sub={<Facts session={one()} />}
-              actions={<Menu label={t('session.head.menu')} items={items(one())} />}
+              actions={
+                <>
+                  <IconButton
+                    icon={iconX}
+                    label={t('session.close.action')}
+                    disabled={busy()}
+                    onClick={actions.close}
+                  />
+                  <Menu label={t('session.head.menu')} items={items(one())} />
+                </>
+              }
             />
             <div class={styles.body}>
               <Desk

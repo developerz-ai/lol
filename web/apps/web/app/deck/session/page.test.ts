@@ -105,6 +105,15 @@ describeStage('task-works', (it) => {
     expect(columns()).toContain('main   29K');
   });
 
+  test('the task header offers close directly and cancelling leaves work running', async () => {
+    expect(it.page().find('main header button[aria-label="Close the task"]')).not.toBeNull();
+    await it.press('Close the task');
+    expect(it.text('dialog')).toContain('lol is still working.');
+    await it.press('Keep it');
+    expect(it.asked('session.close')).toEqual([]);
+    expect(it.page().find('dialog[open]')).toBeNull();
+  });
+
   test('closing one that works asks first', async () => {
     await it.pick('More for this task', 'Close');
     expect(it.text('dialog')).toContain('lol is still working.');
