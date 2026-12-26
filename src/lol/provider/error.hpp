@@ -103,11 +103,12 @@ struct GatewayVerdict {
 };
 
 // A call waits: `model`, as it was asked for (`provider/model`), and what stands in for it have
-// used up their quota. The first one of them is back at `until`; `accounts` are that one's, by name
-// (`team plan, spare key`), where a gateway says them.
+// used up their quota. The first one of them is back at `until`: the model itself, or `stand_in`.
+// `accounts` are that one's, by name (`team plan, spare key`), where a gateway says them.
 struct Park {
     std::chrono::system_clock::time_point until{};
     std::string model{};
+    std::string stand_in{};
     std::string accounts{};
 };
 

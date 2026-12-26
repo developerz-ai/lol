@@ -847,8 +847,9 @@ TEST_CASE("router: with every target out of fuel the pause ends with whoever is 
     World w;
     Lookups known{.fallbacks = {Target{&w.second, "glm-b"}}, .asked = {}};
     auto router = known.router(w, {{&w.first, "glm"}});
-    w.gauge.mark_exhausted("zai", "glm", w.clock.now() + std::chrono::hours{2});
-    w.gauge.mark_exhausted("openrouter", "glm-b", w.clock.now() + std::chrono::hours{1});
+    w.gauge.mark_exhausted("zai", "glm", w.clock.now() + std::chrono::hours{2}, "team plan");
+    w.gauge.mark_exhausted(
+        "openrouter", "glm-b", w.clock.now() + std::chrono::hours{1}, "spare key");
     w.transport.push_fixture("openrouter/text.sse");
     RecordingSink sink;
     const auto r = run(router.stream(hello(), sink));
@@ -857,6 +858,10 @@ TEST_CASE("router: with every target out of fuel the pause ends with whoever is 
     CHECK(w.listener.parks.size() == 1);
     CHECK(known.asked.size() == 1);
     CHECK(w.listener.skips == std::vector<std::string>{"glm → glm-b"});
+    // The pause is the asked model's, the time and the account are those of who is back first.
+    CHECK(w.listener.parked.model == "zai/glm");
+    CHECK(w.listener.parked.stand_in == "openrouter/glm-b");
+    CHECK(w.listener.parked.accounts == "spare key");
 }
 
 constexpr std::string_view kPoolEmpty = R"({"error":{"message":"rate limited","router":{
@@ -875,6 +880,7 @@ TEST_CASE("router: a pause says which model is out of fuel, and whose accounts",
     REQUIRE(run(router.stream(hello(), sink)).has_value());
     CHECK(w.listener.parks.size() == 1);
     CHECK(w.listener.parked.model == "zai/glm");
+    CHECK(w.listener.parked.stand_in.empty());
     // Not the one that does not serve it. Without a name its provider has to do.
     CHECK(w.listener.parked.accounts == "team plan, zai");
 }

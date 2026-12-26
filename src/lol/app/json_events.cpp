@@ -214,9 +214,12 @@ void JsonEvents::park(const provider::Park& park) {
     boost::json::object event{
         {"t", "park"},
         {"until", std::format("{:%FT%TZ}", std::chrono::floor<std::chrono::seconds>(park.until))},
-        {"model", park.model}};
+        {"model", clean(park.model)}};
+    if (!park.stand_in.empty()) {
+        event["stand_in"] = clean(park.stand_in);
+    }
     if (!park.accounts.empty()) {
-        event["accounts"] = park.accounts;
+        event["accounts"] = clean(park.accounts);
     }
     emit(std::move(event));
 }

@@ -50,7 +50,7 @@ public:
                  std::chrono::system_clock::time_point since,
                  std::string_view why) override;
     void on_wait_over(std::string_view provider, bool answered) override;
-    void on_judging() override;
+    void on_judging(std::string_view model) override;
     void on_ask(std::string_view agent, std::string_view model) override;
     void on_restart(std::string_view agent) override;
     void on_notice(std::string_view text) override;

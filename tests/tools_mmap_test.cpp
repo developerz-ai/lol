@@ -283,6 +283,8 @@ enum class Ran : std::uint8_t { stopped, to_its_end, untraceable };
 constexpr int kStride = 5;
 // So many ends in a row, and there is no later moment to try: one alone may be a slow test.
 constexpr int kEnds = 20;
+// A slow disk has thousands of moments: past a minute, this many at once.
+constexpr int kHurry = 25;
 
 // The `n`-th moment. Even steps up to 5 ms, then each is a hundredth of the time gone by: a disk
 // that took 70 ms for what takes 14 made even steps to its end last two minutes.
@@ -330,6 +332,7 @@ Ran stopped_at_call(int n, F&& f, Then&& then) {
 constexpr int kPasses = 2;
 constexpr int kStride = 1;
 constexpr int kEnds = 1;
+constexpr int kHurry = 1; // each call, however long that takes
 
 template <class F, class Then>
 Ran stopped_at_call(int n, F&& f, Then&& then) {
@@ -494,13 +497,12 @@ TEST_CASE("FileBatch: killed at any system call, it is swept to all of the files
     const std::array<std::string, 3> names{"a.txt", "b.txt", "c.txt"};
     bool told = false; // the half-done batch whose file someone worked on
     int half = 0;
-    // Where a moment is no system call (macOS) a slow disk has thousands of them: once each kind of
-    // half was seen, a minute of them is enough.
-    const auto enough = std::chrono::steady_clock::now() + std::chrono::minutes{1};
-    const auto goes_on = [&] {
-        return !told || half == 0 || std::chrono::steady_clock::now() < enough;
+    // Not before a half-done batch was seen for each of the two: the one worked on, the one swept.
+    const auto in_a_minute = std::chrono::steady_clock::now() + std::chrono::minutes{1};
+    const auto hurries = [&] {
+        return told && half > 1 && std::chrono::steady_clock::now() >= in_a_minute;
     };
-    for (int n = 0, ends = 0; ends < kEnds && goes_on(); ++n) {
+    for (int n = 0, ends = 0; ends < (hurries() ? 1 : kEnds); n += hurries() ? kHurry : 1) {
         TempDir dir;
         const TempDir scratch;
         const auto journals = FileBatch::journals(scratch.path());

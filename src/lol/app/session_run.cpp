@@ -127,7 +127,7 @@ public:
         inner_.on_compact(agent, before, after);
     }
 
-    void on_judging() override { inner_.on_judging(); }
+    void on_judging(std::string_view model) override { inner_.on_judging(model); }
 
     void on_ask(std::string_view agent, std::string_view model) override {
         inner_.on_ask(agent, model);

@@ -501,10 +501,14 @@ boost::asio::awaitable<std::expected<Message, Error>> Router::stream_targets(Req
                                             .back_at = back});
         }
         if (deps_.listener != nullptr) {
+            const auto ref = [](const Target& target) {
+                return std::format("{}/{}", target.provider->name(), target.model);
+            };
             const auto& asked = targets_.front();
             deps_.listener->on_park(
                 {.until = back,
-                 .model = std::format("{}/{}", asked.provider->name(), asked.model),
+                 .model = ref(asked),
+                 .stand_in = spent == &asked ? std::string{} : ref(*spent),
                  .accounts = deps_.gauge.accounts_of(spent->provider->name(), spent->model)});
         }
         if (!co_await sleep_until(deps_.clock, back)) {

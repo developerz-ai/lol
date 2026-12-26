@@ -139,7 +139,7 @@ asio::awaitable<ToolResult> pr_wait_action(const Args& args, Ctx& ctx) {
                    asio::detached);
     co_return ok(std::format("task {} waits on PR #{}; one reminder with the new status arrives "
                              "when its verdict leaves pending. Keep working meanwhile, or end your "
-                             "turn: it wakes you. Never poll.",
+                             "turn if nothing else can go on: it wakes you. Never poll.",
                              id,
                              *pr));
 }

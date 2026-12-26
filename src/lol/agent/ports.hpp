@@ -226,8 +226,8 @@ public:
                           std::string_view /*model*/,
                           const provider::Usage& /*usage*/) {}
 
-    // Main's work goes to the judge: the evidence is collected, then on_judge().
-    virtual void on_judging() {}
+    // Main's work goes to the judge, who is that model: the evidence is collected, then on_judge().
+    virtual void on_judging(std::string_view /*model*/) {}
 
     virtual void on_judge(const Verdict& /*verdict*/) {}
 

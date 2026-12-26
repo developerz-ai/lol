@@ -13,6 +13,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include <boost/json.hpp>
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>
 
@@ -555,16 +556,69 @@ TEST_CASE("e2e: a run parked on a rate limit says until when", "[e2e]") {
         // An hour ahead: a reset past 8 days is no reset, only an outage (NP12).
         const auto reset = std::chrono::floor<std::chrono::seconds>(
             std::chrono::system_clock::now() + std::chrono::hours{1});
-        return error_of(429,
-                        "rate_limit_error",
-                        std::format("session limit reached, resets at {:%FT%TZ}", reset));
+        // As a router says it: whose account it is, too.
+        return HttpResponse{
+            .status = 429,
+            .content_type = "application/json",
+            .body = std::format(
+                R"({{"type":"error","error":{{"type":"rate_limit_error","message":"no account left",)"
+                R"("router":{{"retryable":true,"reset_at":"{0:%FT%TZ}","accounts":[{{"account":"a1",)"
+                R"("label":"team plan","state":"cooling-down","reset_at":"{0:%FT%TZ}"}}]}}}}}})",
+                reset),
+            .event_gap = {}};
     });
     auto lol = r.world.start(r.repo.root(), {"-p", "--json", "go"}, /*pty=*/false);
     REQUIRE(lol.has_value());
-    const bool parked = lol->wait_for_output(R"({"t":"park","until":")", 30s);
+    const std::string_view event = R"({"t":"park","until":")";
+    const bool parked = lol->read_until(30s, [&] {
+        const auto at = lol->out().find(event);
+        return at != std::string::npos && lol->out().find('\n', at) != std::string::npos;
+    });
     INFO(lol->out() << "\n" << lol->err());
     REQUIRE(parked);
-    CHECK(lol->read_until(30s, [&] { return lol->err().contains(" is out of fuel until "); }));
+    const auto line = lol->out().substr(lol->out().find(event));
+    const auto park = boost::json::parse(line.substr(0, line.find('\n')));
+    CHECK(park.at("model").as_string() == std::format("env.anthropic/{}", kModel));
+    CHECK(park.at("accounts").as_string() == "team plan");
+    CHECK(lol->read_until(30s, [&] {
+        return lol->err().contains(" is out of fuel until ") && lol->err().contains(": team plan;");
+    }));
+}
+
+TEST_CASE("e2e: a worker whose model is back in 90 minutes does not sit them out", "[e2e]") {
+    auto r =
+        rig({{Call{"t",
+                   "task",
+                   R"({"prompt":"THE-SLICE","why":"test","model":"env.anthropic/claude-spent"})"}},
+             {report("the slice is in")}},
+            [](const HttpRequest& q) -> std::optional<HttpResponse> {
+                if (q.method == "GET" && q.target.contains("/models")) {
+                    return HttpResponse{
+                        .status = 200,
+                        .content_type = "application/json",
+                        .body = std::format(R"({{"data":[{{"id":"{}","type":"model"}},)"
+                                            R"({{"id":"claude-spent","type":"model"}}]}})",
+                                            kModel),
+                        .event_gap = {}};
+                }
+                if (q.method != "POST" || !q.body.contains(R"("model":"claude-spent")")) {
+                    return std::nullopt;
+                }
+                return error_of(429,
+                                "rate_limit_error",
+                                std::format("session limit reached, resets at {:%FT%TZ}",
+                                            std::chrono::floor<std::chrono::seconds>(
+                                                std::chrono::system_clock::now() + 90min)));
+            });
+    r.model.agent("THE-SLICE", {{Say{"Status: done\nTHE-STAND-IN did it"}}});
+    const auto result = r.run({"-m", std::format("env.anthropic/{}", kModel), "-p", "go"});
+    INFO(show(result));
+    CHECK(result.exit.code == 0);
+    CHECK_FALSE(result.err.contains("is out of fuel until ")); // nobody waits
+    const auto told = r.result_of("t");
+    INFO(told.text);
+    CHECK(told.text.contains("THE-STAND-IN did it"));
+    CHECK(r.requests_with(R"("model":"claude-spent")") > 0); // it was asked first
 }
 
 TEST_CASE("e2e: read shows a picture to a model that sees, and says so to one that does not",

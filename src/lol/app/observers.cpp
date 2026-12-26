@@ -159,8 +159,13 @@ void Fanout::on_compact(std::string_view agent, std::int64_t before, std::int64_
 }
 
 void Fanout::on_park(const provider::Park& park) {
+    // A gateway's words: whoever named an account there may have named it by its key.
+    const provider::Park shown{.until = park.until,
+                               .model = clean(park.model),
+                               .stand_in = clean(park.stand_in),
+                               .accounts = clean(park.accounts)};
     for (auto* s : sinks_) {
-        s->on_park(park);
+        s->on_park(shown);
     }
 }
 
@@ -179,9 +184,9 @@ void Fanout::on_wait_over(std::string_view provider, bool answered) {
     }
 }
 
-void Fanout::on_judging() {
+void Fanout::on_judging(std::string_view model) {
     for (auto* s : sinks_) {
-        s->on_judging();
+        s->on_judging(model);
     }
 }
 
@@ -601,8 +606,11 @@ void StderrObserver::on_park(const provider::Park& park) {
 }
 
 std::string out_of_fuel(const provider::Park& park, std::chrono::system_clock::time_point now) {
-    return std::format("{} is out of fuel until {}{}{}",
+    return std::format("{} is out of fuel{} until {}{}{}",
                        park.model,
+                       park.stand_in.empty()
+                           ? ""
+                           : std::format(", and {}, which stands in for it,", park.stand_in),
                        until_text(park.until, now),
                        park.accounts.empty() ? "" : ": ",
                        park.accounts);

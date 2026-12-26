@@ -380,7 +380,7 @@ TEST_CASE("app board: with nobody else at work the judge has it, and then main a
     r.board.begin("g", "", {});
     r.board.on_usage("main", "m", {.out = 5});
     CHECK(now_of(r) == "0s finishing"); // its turn is over
-    r.board.on_judging();
+    r.board.on_judging("m");
     r.now += 12s;
     CHECK(now_of(r) == "12s judge");
     CHECK(r.board.rows(true).at(0).state == ui::AgentState::working);
@@ -388,7 +388,7 @@ TEST_CASE("app board: with nobody else at work the judge has it, and then main a
     r.now += 1s;
     CHECK(now_of(r) == "1s thinking"); // about the gap
     r.board.on_usage("main", "m", {.out = 5});
-    r.board.on_judging();
+    r.board.on_judging("m");
     r.board.on_judge({.met = false, .gaps = {}, .wait = true}); // for what still runs
     CHECK(now_of(r) == "0s waiting for a command");
     r.now += 60s;
@@ -512,6 +512,11 @@ TEST_CASE("app board: each agent waits for its own model, and the line for none 
     CHECK(r.board.view({}, std::nullopt).resumes_at == ui::show::clock_hm(now + 40min));
     r.board.on_ask("worker:2", "p/main");
     CHECK(r.board.view({}, std::nullopt).resumes_at.empty());
+    // The judge waits for its own as well: not for what a cancelled worker asked.
+    r.board.on_judging("p/judge");
+    CHECK(r.board.view({}, std::nullopt).resumes_at.empty());
+    r.board.on_park({.until = now + 50min, .model = "p/judge"});
+    CHECK(r.board.view({}, std::nullopt).resumes_at == ui::show::clock_hm(now + 50min));
 }
 
 TEST_CASE("app board: the agents of a provider that is down wait for it, the others go on",

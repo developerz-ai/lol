@@ -198,7 +198,8 @@ TEST_CASE("loop: a worker whose model is out of quota for days says so, and main
     CHECK(end.text.contains("until Dec 31 14:13 (4d20h): team plan"));
     CHECK(end.text.contains("`task {model}`") == !main);
     // Main waits until it is back: nobody else could go on.
-    CHECK(rig.provider.requests().at(0).longest_park.has_value() == !main);
+    CHECK(rig.provider.requests().at(0).longest_park ==
+          (main ? std::nullopt : std::optional{std::chrono::minutes{60}}));
 }
 
 TEST_CASE("loop: a 400 is no reason to try the next model", "[agent][loop]") {

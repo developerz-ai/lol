@@ -109,7 +109,7 @@ public:
                   const std::vector<std::string>& files) override;
     void
     on_usage(std::string_view agent, std::string_view model, const provider::Usage& usage) override;
-    void on_judging() override;
+    void on_judging(std::string_view model) override;
     void on_judge(const agent::Verdict& verdict) override;
     void on_mail(std::string_view from, std::string_view to, std::string_view text) override;
     void on_text(std::string_view agent, std::string_view delta) override;
@@ -139,6 +139,7 @@ private:
         // A command or a `pr` wait of its own went to the background. No event says when it ends.
         bool left_running = false;
         bool judged = false; // main's: the judge has its work now
+        std::string judge{}; // and that is its model
         std::string asks;    // the model it asks first; its row's is the one that answered last
     };
 

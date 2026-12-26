@@ -394,8 +394,9 @@ RunBoard::parked_locked(std::string_view model) const {
 std::optional<std::chrono::system_clock::time_point> RunBoard::resumes_locked() const {
     const auto asked = [this](std::string_view model) {
         return std::ranges::any_of(run_.agents, [model](const Agent& a) {
-            return a.judged || (a.row.state == ui::AgentState::working &&
-                                (a.asks.empty() ? a.row.model : a.asks) == model);
+            return a.judged ? a.judge == model
+                            : a.row.state == ui::AgentState::working &&
+                                  (a.asks.empty() ? a.row.model : a.asks) == model;
         });
     };
     std::optional<std::chrono::system_clock::time_point> first;
@@ -776,11 +777,12 @@ void RunBoard::on_restart(std::string_view agent) {
     asks_locked(agent_locked(agent)); // the cut reply's time is no part of the next one
 }
 
-void RunBoard::on_judging() {
+void RunBoard::on_judging(std::string_view model) {
     const std::scoped_lock lock(mutex_);
     auto& main = agent_locked(kMain);
     main.replied = clock_();
     main.judged = true;
+    main.judge = model;
 }
 
 void RunBoard::on_judge(const agent::Verdict& verdict) {
