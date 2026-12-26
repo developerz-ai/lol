@@ -124,6 +124,11 @@ export class Sessions {
     this.#kept.anew = true;
   }
 
+  /** Before the first look at a server: the shells that ended with a restart of it are there again. */
+  async again(): Promise<void> {
+    await this.#script('again');
+  }
+
   /** The setup is through: only now is there a tmux and a lol for what waits since before. */
   settled(): void {
     if (!this.#kept.anew || !this.#complete) return;
@@ -315,7 +320,7 @@ export class Sessions {
     if (seen.live || seen.queued || seen.said !== null || !this.#complete) return;
     const state = seen.state?.state;
     const over = seen.meta.kind === 'shell' || (seen.bye && (state === 'idle' || state === 'done'));
-    if (over) void this.end(`${this.#env.box}.${seen.id}`).catch(() => undefined);
+    if (over) void this.#end(seen.id, 'yes').catch(() => undefined);
   }
 
   /** Starts what waits when there is room. The box counts again, under its lock. */
@@ -478,13 +483,13 @@ export class Sessions {
     await Promise.all([seen, ...beside].map((each) => this.#end(each.id)));
   }
 
-  async #end(id: string): Promise<void> {
+  async #end(id: string, byItself = ''): Promise<void> {
     if (this.#ending.has(id)) return;
     this.#ending.add(id);
     if (this.#told.delete(`${this.#env.box}.${id}`)) this.#env.gone(`${this.#env.box}.${id}`);
     try {
       if (!this.#lost.has(id) && !this.#waiting.delete(id))
-        await this.#script('end', id, String(this.#env.limit()));
+        await this.#script('end', id, String(this.#env.limit()), byItself);
       this.#drop(id);
     } catch (error) {
       this.#ending.delete(id);

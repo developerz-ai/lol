@@ -3,6 +3,7 @@
 #   kind dir model   the same, for bash; line: the first line, until lol has it
 #   queued      waits for a free place    closed   taken off the list, deleted after a week
 #   pid code last    of the process in its window: number, exit code, last words when it failed
+#   at ran      of a shell: the folder it was in last and the program in front
 #   resume tries     lol's own session to go on with, and how often it did by itself
 #   events.jsonl state.json in   lol's link (docs/idea/15-contracts.md § 14)
 web=$HOME/.lol/web

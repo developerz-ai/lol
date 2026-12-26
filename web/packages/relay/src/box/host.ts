@@ -38,7 +38,7 @@ import { Recent } from './recent';
 import { Sessions } from './sessions';
 import { Line, type LineOptions } from './ssh/line';
 import { OFFLINE } from './ssh/trunk';
-import { Steps } from './steps';
+import { LOL_EACH_MS, Steps } from './steps';
 import { openTerminal } from './terminal/open';
 
 /** Before a script that stays is started again on a connection that is still there. */
@@ -261,7 +261,10 @@ export class Host implements BoxHost {
     // First of all, also before a setup: from here on a session can start, and waits for this.
     this.syncProviders();
     this.#listen();
-    void this.#watchOver(turn);
+    void this.#sessions
+      .again()
+      .catch(() => undefined) // then they are told as ended, and can be opened anew
+      .then(() => (turn === this.#turn ? this.#watchOver(turn) : undefined));
     this.#follows.resume();
     await this.#prepare(turn);
   }
@@ -279,13 +282,17 @@ export class Host implements BoxHost {
     }
     if (turn !== this.#turn) return;
     this.#become('online', 'done');
-    if (this.#steps.get('lol').state !== 'failed') return this.#sessions.settled();
+    const failed = this.#steps.get('lol').state === 'failed';
+    if (!failed) this.#sessions.settled();
     clearTimeout(this.#lolAgain);
-    this.#lolAgain = setTimeout(() => {
-      if (turn !== this.#turn) return;
-      this.#steps.retry('lol');
-      void this.#prepare(turn);
-    }, this.#lolAgainMs);
+    this.#lolAgain = setTimeout(
+      () => {
+        if (turn !== this.#turn) return;
+        this.#steps.retry('lol');
+        void this.#prepare(turn);
+      },
+      failed ? this.#lolAgainMs : LOL_EACH_MS,
+    );
   }
 
   async #learn(turn: number): Promise<void> {

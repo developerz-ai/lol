@@ -151,6 +151,24 @@ fill) # limit
   need_tmux
   fill "$2"
   ;;
+again) # the shells that a restart of the server has ended, each where it was
+  command -v tmux >/dev/null || exit 0
+  while read -r word booted; do [[ $word != btime ]] || break; done </proc/stat
+  # What went on by itself three times in one day goes round in circles; in a year it does not.
+  find "$web" -mindepth 2 -maxdepth 2 -name tries -mtime +0 -delete
+  for d in "$web"/*/; do
+    d=${d%/} id=${d##*/}
+    [[ -s $d/pid && ! -e $d/closed && ! -e $d/code && $(<"$d/kind") == shell ]] || continue
+    # One that was killed since then was ended by somebody, or by the kernel.
+    alive "$id" || (($(stat -c %Y "$d/pid") >= booted)) && continue
+    at= ran=
+    [[ -r $d/at ]] && IFS= read -r -d '' at <"$d/at"
+    [[ -r $d/ran ]] && IFS= read -r -d '' ran <"$d/ran"
+    if [[ $at && -d $at ]]; then put "$d/dir" "$at"; elif [[ ! -d $(<"$d/dir") ]]; then put "$d/dir" "$HOME"; fi
+    put "$d/hello" "The server was restarted. This is a new terminal${ran:+; ${ran//[[:cntrl:]]/} ran in the last}."
+    launch "$id" || exit 1
+  done
+  ;;
 resume) # id lol-session by-itself limit
   need_tmux
   d=$web/$2
@@ -193,9 +211,11 @@ end-other) # name began: the session of the user's own tmux that has this name s
     *) echo "${said:-tmux on the server failed.}" >&2; exit 1 ;;
   esac
   ;;
-end) # id limit
+end) # id limit by-itself
   d=$web/$2
   [[ -d $d ]] || exit 3
+  # The server is on its way down and has ended it: `again` begins it after that.
+  [[ $4 != yes || $(systemctl is-system-running 2>/dev/null) != stopping ]] || exit 1
   : >"$d/closed"
   rm -f "$d/queued"
   flock -u 9

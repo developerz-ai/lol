@@ -7,6 +7,9 @@ function text(s,  i) {
   if (s ~ /[\001-\037]/) for (i = 1; i < 32; i++) gsub(sprintf("%c", i), sprintf("\\u%04x", i), s)
   return "\"" s "\""
 }
+# None at all is news as well: those of before a restart of the server are gone.
+BEGIN { told = "-" }
+
 # %d ends at 2^31 in an old mawk.
 function whole(n) { return sprintf("%.0f", n) }
 

@@ -77,6 +77,8 @@ const SILENT_MS = 45_000;
 const PROBE_MS = 5000;
 /** The same when somebody has just come back to it: they wait for the answer. */
 const WAKE_PROBE_MS = 2500;
+/** No answer yet: another one is dialled beside it, and either may speak for so long. */
+const DOUBT_MS = 12_000;
 /** A machine that is off says nothing at all: a connect is given up after this. */
 const CONNECT_MS = 15_000;
 
@@ -91,6 +93,8 @@ interface Waiting {
 export class Connection {
   readonly #in: ConnectionInput;
   #socket: Socket | undefined;
+  /** Dialled while the other is silent, which may only be slow: the first that is there stays. */
+  #spare: Socket | undefined;
   #access: Access | undefined;
   #password: string | undefined;
   #state: RelayState = 'connecting';
@@ -190,17 +194,23 @@ export class Connection {
   #connect(): void {
     this.#cancelRetry?.();
     this.#cancelRetry = undefined;
+    this.#socket = this.#dial();
+    this.#heardAt = this.#in.host.now();
+    this.#watchdog(CONNECT_MS);
+  }
+
+  #dial(): Socket {
     const socket = this.#in.host.connect(`${this.#in.address.replace(/^http/, 'ws')}/ws`);
     socket.binaryType = 'arraybuffer';
-    this.#socket = socket;
-    this.#heardAt = this.#in.host.now();
     const mine = (): boolean => this.#socket === socket;
+    const spare = (): boolean => this.#spare === socket;
     // Both at once: on a slow line each is a trip around the world.
     const token = this.token();
     token.catch((error: unknown) => {
-      if (mine()) this.#lose(problemOf(error));
+      if (mine() || spare()) this.#lose(problemOf(error));
     });
     socket.onopen = () => {
+      if (spare()) this.#change(socket);
       void token.then(
         () => {
           if (mine()) this.#hello();
@@ -212,11 +222,27 @@ export class Connection {
       if (mine()) this.#hear(event.data);
     };
     socket.onclose = ({ code }) => {
-      if (!mine()) return;
+      if (!mine() && !spare()) return;
       if (code === CLOSED_FOR_TOKEN) this.#access = undefined;
       this.#lose();
     };
+    return socket;
+  }
+
+  /** The other one is there and this one still silent. */
+  #change(socket: Socket): void {
+    this.#spare = undefined;
+    this.#become('connecting');
+    this.#drop();
+    this.#socket = socket;
+    this.#heardAt = this.#in.host.now();
     this.#watchdog(CONNECT_MS);
+  }
+
+  #dropSpare(): void {
+    const spare = this.#spare;
+    this.#spare = undefined;
+    spare?.close();
   }
 
   #hello(): void {
@@ -279,6 +305,7 @@ export class Connection {
 
   #hear(data: unknown): void {
     this.#heardAt = this.#in.host.now();
+    this.#dropSpare();
     if (data instanceof ArrayBuffer) {
       const frame = readTermFrame(new Uint8Array(data));
       if (frame !== null && this.online) this.#in.on.term(frame.term, frame.data);
@@ -322,6 +349,7 @@ export class Connection {
     this.#cancelRetry = undefined;
     this.#cancelRenew = undefined;
     this.#cancelProbe = undefined;
+    this.#dropSpare();
     const socket = this.#socket;
     this.#socket = undefined;
     socket?.close();
@@ -364,8 +392,11 @@ export class Connection {
 
   #probe(ms: number): void {
     const token = this.#access?.token;
-    if (token === undefined) return;
-    this.#watchdog(ms);
+    if (token === undefined || this.#spare !== undefined) return;
+    this.#watchdog(ms, () => {
+      this.#spare = this.#dial();
+      this.#watchdog(DOUBT_MS);
+    });
     void this.call('renew', { token }).then(
       () => {
         this.#cancelProbe?.();
@@ -375,13 +406,13 @@ export class Connection {
     );
   }
 
-  #watchdog(ms: number): void {
+  #watchdog(ms: number, silent = (): void => this.#lose()): void {
     this.#cancelProbe?.();
     const since = this.#in.host.now();
     this.#cancelProbe = this.#in.host.later(() => {
       // Slow and alive: the answer waits behind what a terminal writes.
-      if (this.#heardAt > since) this.#watchdog(ms);
-      else this.#lose();
+      if (this.#heardAt > since) this.#watchdog(ms, silent);
+      else silent();
     }, ms);
   }
 }

@@ -4,7 +4,7 @@ import { problemIn, refuse } from '../problem';
 import { syncConfig } from './config';
 import { type Login, signIn, startLogin } from './github';
 import type { Notes, ProviderSecret } from './port';
-import { fields, list, parse, text } from './read';
+import { fields, list, number, parse, text } from './read';
 import { INSTALLER, type Outcome, runStep } from './setup';
 import type { Line } from './ssh/line';
 
@@ -18,6 +18,8 @@ const IDS: readonly StepId[] = [
   'workspace',
 ];
 const NOTE = 'setup';
+/** lol gets better by the week, and nobody signs in on a server to bring it up to date. */
+export const LOL_EACH_MS = 24 * 60 * 60_000;
 const STATES: ReadonlySet<string> = new Set<StepState>(['done', 'skipped', 'failed']);
 
 export interface StepsEnv {
@@ -34,13 +36,17 @@ export class Steps {
   #steps = new Map<StepId, Step>();
   #running: Promise<void> | null = null;
   #login: Login | null = null;
+  /** When it was last seen to that lol is the newest there. */
+  #lolAt = 0;
   /** One at a time: two syncs of the providers must not cross. */
   #syncing: Promise<unknown> = Promise.resolve();
 
   constructor(env: StepsEnv) {
     this.#env = env;
     this.forget();
-    for (const kept of list(parse(env.notes.get(NOTE) ?? '')?.steps)) {
+    const noted = parse(env.notes.get(NOTE) ?? '');
+    this.#lolAt = number(noted?.lolAt);
+    for (const kept of list(noted?.steps)) {
       const id = IDS.find((each) => each === fields(kept)?.id);
       const state = text(fields(kept)?.state);
       if (id === undefined || id === 'connect' || state === null || !STATES.has(state)) continue;
@@ -86,9 +92,10 @@ export class Steps {
 
   set(id: StepId, state: StepState, detail?: string): void {
     this.#steps.set(id, { id, state, ...(detail ? { detail } : {}) });
+    if (id === 'lol' && state === 'done') this.#lolAt = Date.now();
     if (id !== 'connect') {
       const steps = this.list().filter((step) => STATES.has(step.state));
-      this.#env.notes.set(NOTE, JSON.stringify({ steps }));
+      this.#env.notes.set(NOTE, JSON.stringify({ steps, lolAt: this.#lolAt }));
     }
     this.#env.changed();
   }
@@ -107,7 +114,8 @@ export class Steps {
     for (const id of IDS) {
       const state = this.#steps.get(id)?.state;
       // A step that was cut off by a lost connection still says `doing`.
-      const due = state === 'todo' || state === 'doing';
+      const isOld = id === 'lol' && state === 'done' && Date.now() - this.#lolAt >= LOL_EACH_MS;
+      const due = state === 'todo' || state === 'doing' || isOld;
       if (id === 'connect') continue;
       if (id === 'providers') {
         // Always: they may have changed while the box was away.

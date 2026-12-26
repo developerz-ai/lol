@@ -107,14 +107,14 @@ sessions() {
 # a link, and going there instead would hang with a network drive that is gone.
 tell_fronts() {
   local id at front runs json now links=()
-  local -A who=() names=()
+  local -A who=() names=() words=()
   for id in "$@"; do
     front_of "$id" || continue
     # How long it has run, in nanoseconds: the same number is the same folder.
     now= && read -r now 2>/dev/null <"/proc/$front/schedstat"
     [[ $now && ${ran[$id]-} == "$front $now" ]] && continue
     ran[$id]="$front $now"
-    who[$front]=$id names[$id]=null links+=("$front/cwd")
+    who[$front]=$id names[$id]=null words[$id]=$runs links+=("$front/cwd")
     [[ -z $runs ]] || { to_json "$runs" && names[$id]="\"$json\""; }
   done
   ((${#links[@]})) || return 0
@@ -123,6 +123,8 @@ tell_fronts() {
     to_json "${at#* }"
     [[ -z $id || ${fronts[$id]-} == "$json ${names[$id]}" ]] && continue
     fronts[$id]="$json ${names[$id]}"
+    # For a restart of the server: `again` in session.sh.
+    printf %s "${at#* }" >"$web/$id/at" && printf %s "${words[$id]}" >"$web/$id/ran"
     printf '{"t":"front","id":"%s","dir":"%s","runs":%s}\n' "$id" "$json" "${names[$id]}"
   done < <(cd /proc && find "${links[@]}" -maxdepth 0 -printf '%p %l\0' 2>/dev/null)
 }

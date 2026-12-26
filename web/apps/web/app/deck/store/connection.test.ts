@@ -267,7 +267,12 @@ describe('a lost connection', () => {
     expect(host.socket.last('renew')).toMatchObject({ token: 't1' });
     expect(states.at(-1)).toBe('online');
     await host.pass(5000);
+    // It may only be slow: another one is dialled, and this one is still listened to.
+    expect(host.sockets).toHaveLength(2);
+    expect(states.at(-1)).toBe('online');
+    await host.pass(12_000);
     expect(states.at(-1)).toBe('lost');
+    expect(host.sockets.slice(0, 2).map(({ closed }) => closed)).toEqual([true, true]);
   });
 
   test('that slept with the laptop is made anew at once, and nobody is told it is lost', async () => {
@@ -315,8 +320,51 @@ describe('a lost connection', () => {
     connection.start();
     await signIn();
     connection.wake();
+    const asked = failure(connection.call('box.dirs', { box: 'b' }));
     await host.pass(2500);
+    expect(host.sockets).toHaveLength(2);
+    await signIn();
+    expect(host.sockets[0]?.closed).toBe(true);
+    expect(await asked).toBe('interrupted');
+    expect(states).toEqual(['online', 'connecting', 'online']);
+    await host.pass(20_000);
+    expect(host.sockets).toHaveLength(2);
+  });
+
+  test('that only stalled goes on, and the one dialled beside it is let go', async () => {
+    const { host, connection, states, signIn } = setup();
+    connection.start();
+    await signIn();
+    connection.wake();
+    const asked = connection.call('box.dirs', { box: 'b' });
+    await host.pass(9000);
+    const [first, second] = host.sockets;
+    // Whoever comes back once more meanwhile changes nothing.
+    connection.wake();
+    expect(host.sockets).toHaveLength(2);
+    for (const name of ['renew', 'box.dirs'] as const) {
+      const re = first?.last(name)?.id;
+      first?.onmessage?.({
+        data: JSON.stringify({ re, ok: true, out: name === 'renew' ? null : [] }),
+      });
+    }
+    expect(await asked).toEqual([]);
+    expect([first?.closed, second?.closed]).toEqual([false, true]);
+    second?.onopen?.();
+    await host.pass(30_000);
+    expect(states).toEqual(['online']);
+    expect(host.sockets).toHaveLength(2);
+  });
+
+  test('that is silent while the relay cannot be dialled either is lost at once', async () => {
+    const { host, connection, states, signIn } = setup();
+    connection.start();
+    await signIn();
+    connection.wake();
+    await host.pass(2500);
+    host.socket.drop();
     expect(states.at(-1)).toBe('lost');
+    expect(host.sockets[0]?.closed).toBe(true);
   });
 
   test('that is slow and speaks is not cut when somebody comes back to the tab', async () => {
@@ -331,8 +379,9 @@ describe('a lost connection', () => {
     }
     expect(states).toEqual(['online']);
     // Then it falls silent.
+    expect(host.sockets).toHaveLength(1);
     await host.pass(5000);
-    expect(states.at(-1)).toBe('lost');
+    expect(host.sockets).toHaveLength(2);
   });
 
   test('that is alive answers and stays', async () => {
