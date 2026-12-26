@@ -75,11 +75,11 @@ Beside Claude Code and Codex, by [`bench/beside.py`](bench/beside.py): the middl
 
 | | lol 1.12.0 | Claude Code 2.1.358 | Codex 0.180.0 |
 |---|---|---|---|
-| memory, waiting for you | 11.0 MiB | 145.9 MiB | 231.9 MiB |
-| memory, after one answer | 12.6 MiB | 163.9 MiB | 246.1 MiB |
-| from start to the prompt | 16 ms | 110 ms | 21 ms |
-| from start until the line you gave it is at the model | 143 ms | 182 ms | 170 ms |
-| `--version`, from start to exit | 1.2 ms | 7.3 ms | 6.5 ms |
+| memory, waiting for you | 11.0 MiB | 145.9 MiB | 231.5 MiB |
+| memory, after one answer | 12.6 MiB | 164.1 MiB | 245.8 MiB |
+| from start to the prompt | 12 ms | 111 ms | 21 ms |
+| from start until the line you gave it is at the model | 144 ms | 184 ms | 164 ms |
+| `--version`, from start to exit | 1.4 ms | 7.5 ms | 7.1 ms |
 | the installed program | 15.9 MiB | 311.3 MiB | 302.7 MiB |
 
 These are the programs, not the work they do: with a real model, most of the time is the model's.

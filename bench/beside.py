@@ -13,9 +13,10 @@ One after the other, on an idle machine, Linux only (/proc). `--claude ''` leave
   version  start to exit of `--version`
   asked    start in a terminal, with a line as the argument, until that line is at the model
   prompt   start until the prompt takes a line, in a terminal
-  idle     memory of the program and all it started, --settle seconds after that (PSS: a page that two
-           of them share counts once; each program runs from a copy of its own, so that none is
-           shared with another session on the machine)
+  idle     memory of the program and all it started, --settle seconds after that: PSS, where a page
+           that several processes map counts once among them. Each program runs from a copy of its
+           own, so another session on the machine shares no page of it; one that maps the system's
+           libraries still shares those
   used     the same after one line was answered
   size     the installed program
 
@@ -93,8 +94,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             {"id": MODEL, "object": "model", "type": "model", "display_name": MODEL}]}))
 
     def do_POST(self):
-        now = time.monotonic()
         raw = self.rfile.read(int(self.headers.get("content-length") or 0))
+        now = time.monotonic()  # the line is in the body
         path = self.path.split("?")[0]
         if path.endswith("/count_tokens"):
             return self.send('{"input_tokens": 10}')
@@ -274,11 +275,18 @@ def fail(program, what, shown=b""):
     sys.exit(f"beside: {program.name}: {what}\n{text}")
 
 
+def version_of(program, **options):
+    try:
+        return subprocess.run([program.binary, "--version"], capture_output=True, text=True,
+                              check=True, timeout=60, **options).stdout.strip()
+    except (OSError, subprocess.SubprocessError) as error:
+        fail(program, f"no --version: {error}")
+
+
 def once(program, server, repo, env, settle):
     """One round of all that takes a start."""
     start = time.monotonic()
-    subprocess.run([program.binary, "--version"], env=env, cwd=repo, capture_output=True,
-                   check=True)
+    version_of(program, env=env, cwd=repo)
     version = time.monotonic() - start
 
     server.asked.clear()
@@ -318,7 +326,7 @@ def end_all_of(home):
 
 
 def measure(program, runs, settle):
-    said = subprocess.run([program.binary, "--version"], capture_output=True, text=True, check=True)
+    says = version_of(program)
     size = os.path.getsize(program.binary) / 1024 / 1024
     server = Server()
     with tempfile.TemporaryDirectory(prefix="beside-", ignore_cleanup_errors=True) as name:
@@ -333,7 +341,7 @@ def measure(program, runs, settle):
             end_all_of(name)
     server.shutdown()
     medians = {key: round(statistics.median(r[key] for r in rounds), 1) for key in rounds[0]}
-    return {"name": program.name, "says": said.stdout.strip(), **medians, "size": round(size, 1)}
+    return {"name": program.name, "says": says, **medians, "size": round(size, 1)}
 
 
 def main():

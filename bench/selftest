@@ -184,11 +184,16 @@ FAKE
 chmod +x "$tmp/typed"
 beside() { bench/beside.py --lol "$1" --claude '' --codex '' --runs 1 --settle 0 --json >"$tmp/beside.json" 2>"$tmp/beside.log"; }
 beside "$tmp/typed" || { cat "$tmp/beside.log" >&2; fail "beside.py against a program that answers"; }
-for m in version asked prompt idle used size; do
-  grep -Eq "\"$m\": [0-9]" "$tmp/beside.json" || fail "beside.py misses $m"
-done
+python3 -c '
+import json, sys
+[row] = json.load(open(sys.argv[1]))
+low = [m for m in ("version", "asked", "prompt", "idle", "used") if not row[m] > 0]
+sys.exit(f"not above 0: {low}" if low or row["size"] != 0 else 0) # a script of some lines: 0.0 MiB
+' "$tmp/beside.json" || fail "beside.py's numbers of a program that answers"
 sed -i 's/❯/$/' "$tmp/typed"
 sed -i 's/^    ask(input/    sys.exit(3); ask(input/' "$tmp/typed"
 if beside "$tmp/typed"; then fail "a program without a prompt was measured"; fi
 grep -q "no prompt" "$tmp/beside.log" || { cat "$tmp/beside.log" >&2; fail "no prompt not reported as such"; }
+if beside /bin/false; then fail "a program that fails --version was measured"; fi
+grep -q "no --version" "$tmp/beside.log" || { cat "$tmp/beside.log" >&2; fail "no --version not reported as such"; }
 echo "bench/selftest: green"
