@@ -15,7 +15,7 @@ import confText from './scripts/tmux.conf' with { type: 'text' };
 import { quote } from './ssh/command';
 import type { Ran, RunOptions } from './ssh/line';
 import { failed, inputLine, Talk } from './talk';
-import { markOf, otherName, viewOf } from './view';
+import { markOf, OOM_WORDS, otherName, viewOf } from './view';
 import { Waiting } from './waiting';
 
 const script = `run_text=${quote((into + runText).trimEnd())}
@@ -76,7 +76,7 @@ export class Sessions {
   /** Could not be started again: a person has to look. */
   readonly #givenUp = new Set<string>();
   #bootedAt = 0;
-  #oom = { at: Number.NEGATIVE_INFINITY, capped: false };
+  #oom = { at: Number.NEGATIVE_INFINITY, words: '' };
   #filling = false;
   /** What is typed to the lols. */
   readonly talk: Talk;
@@ -90,7 +90,7 @@ export class Sessions {
       home: () => this.#home,
       changed: (session) => this.#tellOnce(session),
       gone: (id) => void (this.#told.delete(id) && env.gone(id)),
-      end: (name) => this.#script('end-other', name),
+      end: (name, created) => this.#script('end-other', name, String(created)),
     });
     this.talk = new Talk({
       find: (id) => this.#find(id),
@@ -163,7 +163,7 @@ export class Sessions {
         this.fill(); // what could not begin, on a full disk for one, may by now
         return;
       case 'oom':
-        this.#oom = { at: Date.now(), capped: what.capped };
+        this.#oom = { at: Date.now(), words: OOM_WORDS[`${what.capped}`] };
         return;
       case 'others':
         this.#others.hear(what.list);
@@ -272,9 +272,7 @@ export class Sessions {
   #cause(seen: SeenSession): string {
     const last = seen.state === null ? seen.meta.created : seen.state.changed_at * 1000;
     if (last < this.#bootedAt) return 'The server was restarted.';
-    const oom = Date.now() - this.#oom.at < OOM_MS;
-    if (oom && this.#oom.capped) return 'It used all the memory that one task may have here.';
-    if (oom) return 'The server ran out of memory.';
+    if (Date.now() - this.#oom.at < OOM_MS) return this.#oom.words;
     return 'lol was cut off in the middle of its work.';
   }
 
@@ -472,9 +470,9 @@ export class Sessions {
   }
 
   /** Off the list at once; the shells opened beside it go with it. */
-  async end(id: string): Promise<void> {
+  async end(id: string, startedAt?: number): Promise<void> {
     const theirs = otherName(id.slice(id.indexOf('.') + 1));
-    if (theirs !== null) return this.#others.end(theirs);
+    if (theirs !== null) return this.#others.end(theirs, startedAt);
     const seen = this.#find(id);
     const beside = [...this.#seen.values()].filter((other) => other.meta.beside === seen.id);
     await Promise.all([seen, ...beside].map((each) => this.#end(each.id)));

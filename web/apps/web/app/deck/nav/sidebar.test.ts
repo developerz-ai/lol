@@ -125,6 +125,17 @@ describeStage(
       expect(it.text('dialog')).toContain('Close vim?');
       await it.press('Keep it');
       expect(it.asked('session.close')).toHaveLength(1);
+      // A refusal is told where one said yes, and that stays open.
+      it.stage().answer('session.close', () => {
+        throw it.stage().refuse({ code: 'offline', message: 'box-1 does not answer.' });
+      });
+      await it.press('Close vim');
+      await it.until(() => it.page().find('dialog') !== null);
+      await it.press('Close the terminal');
+      expect(it.text('dialog')).toContain('box-1 does not answer.');
+      expect(rows().join()).toContain('vim');
+      await it.press('Keep it');
+      it.stage().answer('session.close', it.stage().usual('session.close'));
     });
 
     test('each server starts a task or a terminal on itself, whatever is in view', async () => {

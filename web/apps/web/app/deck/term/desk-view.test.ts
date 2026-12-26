@@ -307,6 +307,29 @@ describeStage(
       expect(it.text('dialog')).toContain('It was not started from here');
       await it.press('Keep it');
       expect(it.asked('session.close')).toEqual([]);
+      // Left with a key of its own (Ctrl-B D) it goes on without us: nothing is closed by that.
+      await layOut();
+      await it.until(() => it.stage().term(HTOP) !== undefined);
+      it.stage().term(HTOP)?.end(undefined, undefined);
+      await it.settle();
+      expect(it.asked('session.close')).toEqual([]);
+      expect(panes()).toEqual([HTOP]);
+      await it.press('Open again');
+      expect(it.button('Open again')).toBeUndefined();
+      // Said yes to, it is the one that was there at the question, whoever has its name by then.
+      const { startedAt } = it.stage().deck.session(HTOP) ?? {};
+      const before = tabs();
+      server.hold('X');
+      await it.until(() => it.page().find('dialog') !== null);
+      it.stage().set(HTOP, { startedAt: (startedAt ?? 0) + 60_000 });
+      it.stage().answer('session.close', () => {
+        throw it.stage().refuse({ code: 'not_ours', message: 'It was left alone.' });
+      });
+      await it.press('Close the terminal');
+      expect(it.asked('session.close')).toEqual([{ session: HTOP, startedAt }]);
+      expect(it.text()).toContain('It was left alone.');
+      expect(tabs()).toEqual(before);
+      it.stage().answer('session.close', it.stage().usual('session.close'));
       it.stage().set(HTOP, { external: false, runs: 'htop' });
       await it.settle();
       it.stage().nav.go(place, { replace: true });

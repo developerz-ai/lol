@@ -147,7 +147,8 @@ export function Desk(props: DeskProps): JSX.Element {
   };
 
   const shellOf = (pane: DeckId) => ({
-    left: () => desk.close(pane),
+    theirs: known(pane)?.external === true,
+    left: () => void desk.close(pane),
     broke: () => desk.broke(pane),
     anew: () => void desk.anew(pane),
     told: () => closer.told(pane),

@@ -13,7 +13,7 @@ export const config = defineRoute({
   // It is the page: it starts as soon as it is there.
   hydrate: 'visible',
   offline: 'precache',
-  // measured: 975830 B (x build --target static) — why: the whole deck, and it counts what is
+  // measured: 975836 B (x build --target static) — why: the whole deck, and it counts what is
   // loaded later too: 503 kB of it is the terminal, 61 kB the kit, the owner’s wish. What somebody
   // waits for is the first picture, and `deck.test.ts` holds that: 87 kB gzip. Room: none. What
   // comes next takes something away first, or this number is decided anew.

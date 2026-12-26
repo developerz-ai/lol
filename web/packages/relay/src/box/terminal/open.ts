@@ -8,10 +8,18 @@ import { pace } from './pace';
 /** With the code of what ran there, when it has ended by itself, as a last line. */
 const OURS = `tmux -u -L lol -C attach-session -t "=$1"
 read -r code 2>/dev/null <~/.lol/web/$1/code && echo "%code $code"`;
-const OTHER = 'exec tmux -u attach-session -t "=$1"';
+/** What it ends with when there is no such session; `attach` says 1 for that and for more. */
+const NO_SESSION = 3;
+const OTHER = `tmux -u has-session -t "=$1" 2>/dev/null
+[ $? != 1 ] || exit ${NO_SESSION}
+exec tmux -u attach-session -t "=$1"`;
 
 const LOST: TermEnd = {
   why: { code: 'offline', message: 'The connection to the server was lost.' },
+};
+
+const GONE: TermEnd = {
+  why: { code: 'not_found', message: 'This tmux session is not there any more.' },
 };
 
 /** What a terminal can have; a page that is just being laid out says 0. */
@@ -45,19 +53,19 @@ export const openTerminal = async (
       pipe: { pause: () => void channel.pause(), resume: () => void channel.resume() },
       later,
     });
-    let ended = false;
+    let how: TermEnd = LOST;
     channel.on('data', (bytes: Uint8Array) => {
       if (over) return;
       sink.data(bytes);
       going.sent(bytes.length);
     });
-    channel.on('exit', () => {
-      ended = true;
+    channel.on('exit', (code: number | null) => {
+      how = code === NO_SESSION ? GONE : {};
     });
     channel.on('error', () => undefined);
     channel.on('close', () => {
       going.end();
-      end(ended ? {} : LOST);
+      end(how);
     });
     return {
       write: (bytes) => {

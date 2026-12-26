@@ -115,9 +115,16 @@ describeStage(
       await it.until(() => it.page().find('dialog') !== null);
       await it.press('Open in a new tab');
       expect(it.stage().nav.sheet()).toBeUndefined();
-      // A program can call anything a link.
-      desk.fake.follow('javascript:alert(1)');
-      await it.settle();
+      // A program can call anything a link: only a web page is asked about.
+      for (const link of ['javascript:alert(1)', 'file:///etc/passwd', 'data:text/html,x', '']) {
+        desk.fake.follow(link);
+        desk.fake.terminals[0]?.activate(link);
+        await it.settle();
+        expect(it.stage().nav.sheet()).toBeUndefined();
+      }
+      desk.fake.terminals[0]?.activate(href);
+      await it.until(() => it.stage().nav.sheet() !== undefined);
+      await it.press('Cancel');
       expect(it.stage().nav.sheet()).toBeUndefined();
     });
 

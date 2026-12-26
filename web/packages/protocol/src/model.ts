@@ -99,7 +99,8 @@ export interface Alert {
   readonly level: 'warn' | 'bad';
   /**
    * Percent for disk and memory, load per core for load, the killed program for oom: `bad` when the
-   * server was out of memory, `warn` when that program was at a ceiling of its own.
+   * server was out of memory, `warn` when that program was at a ceiling of its own. Empty when the
+   * kernel's words cannot be read: then nobody knows which program it was, or why.
    */
   readonly value: number | string;
   readonly at: Millis;

@@ -44,7 +44,7 @@ A **session** is a lol or a plain shell in its own tmux window on a socket of it
 
 - **New task**: box, folder (the ones used here last at once, all of `~/workspace/*/*` latest first, or `org/repo` to clone), what to do. It is a `/goal` unless you say "just a message".
 - **Session page**: the agent (its words, its tool calls folded, the questions it asks as buttons, the report at the end) and the terminal are two views of the same lol, both live ([15 § 14](15-contracts.md)). More shells open beside it (§ Terminals).
-- **Terminals**: as many as you open, each in a tmux of its own, listed with the box. One is named by the folder it is in now and by the program in front. A split starts in the folder of the one beside it, and no terminal ends with another. `exit` ends it here and there at once, with its exit code; when only the connection is lost it goes on there and comes back. A tmux session of the user's own is shown, typed into, split beside and closed like any other, and closing it always asks: an editor may hang on it. All of a box share its SSH connection; where the server takes no more on one (sshd's `MaxSessions`, ten), the relay opens another, six at most, and then says that the server is full. A member has 32 open at a time.
+- **Terminals**: as many as you open, each in a tmux of its own, listed with the box. One is named by the folder it is in now and by the program in front. A split starts in the folder of the one beside it, and no terminal ends with another. `exit` ends it here and there at once, with its exit code; when only the connection is lost it goes on there and comes back. A tmux session of the user's own is shown, typed into, split beside and closed like any other, and closing it always asks: an editor may hang on it. The answer names the one that was there at the question, by when it began: another one that has its name since is left alone, and to leave one with tmux's own key closes nothing. All of a box share its SSH connection; where the server takes no more on one (sshd's `MaxSessions`, ten), the relay opens another, six at most, and then says that the server is full. A member has 32 open at a time.
 - **Done**: the report, the pull requests, and two buttons: **New task here** (`/clear`, same folder) and **Close**.
 - lol that died with its server (a reboot, the OOM killer) with work left goes on by itself, `lol --resume=id:<n>`, at most three times.
 
@@ -83,7 +83,7 @@ Whoever brings a server mostly does not watch it. The relay does:
 |---|---|
 | disk over 80 % | warns, with what can be freed and how much |
 | disk over 90 % | offers to free package caches, dangling images, build cache unused for a week, old browsers, journals and crash dumps; nothing goes by itself yet (`AUTO_CLEAN`). Never a file of a repo, a volume, a tagged image |
-| memory | each session runs in a cgroup of its own with a ceiling below the machine's, so a runaway test dies and not the server. A kill by the kernel is told with its time: for six hours when the server was full, for half an hour when a program was at a ceiling of its own, and never past a restart of the server |
+| memory | each session runs in a cgroup of its own with a ceiling below the machine's, so a runaway test dies and not the server. A kill by the kernel is told with its time: for six hours when the server was full, for half an hour when a program was at a ceiling of its own or nobody can read why, and never past a restart of the server |
 | load | tells it; the queue already keeps a third task away |
 
 ## Files, git, code

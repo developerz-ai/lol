@@ -462,8 +462,8 @@ export class Host implements BoxHost {
     this.#sessions.seen(session);
   }
 
-  end(session: string): Promise<void> {
-    return this.#sessions.end(session);
+  end(session: string, startedAt?: number): Promise<void> {
+    return this.#sessions.end(session, startedAt);
   }
 
   follow(session: string, from: number | undefined, sink: EventSink): Promise<Follow> {

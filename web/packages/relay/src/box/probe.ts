@@ -60,7 +60,7 @@ export type Seen =
   | { readonly t: 'ready' }
   | { readonly t: 'vitals'; readonly up: number; readonly vitals: Omit<Vitals, 'at'> }
   /** `capped`: it was at the ceiling of its own cgroup, and the server has memory left. */
-  | { readonly t: 'oom'; readonly name: string; readonly capped: boolean }
+  | { readonly t: 'oom'; readonly name: string; readonly capped: boolean | null }
   | { readonly t: 'others'; readonly list: readonly Other[] }
   | { readonly t: 'gone'; readonly id: string }
   | ({ readonly t: 'front'; readonly id: string } & Front)
@@ -164,7 +164,11 @@ export const readSeen = (line: string): Seen | null => {
     case 'vitals':
       return readVitals(raw);
     case 'oom':
-      return { t: 'oom', name: short(raw.name, NAME) ?? '', capped: raw.capped === true };
+      return {
+        t: 'oom',
+        name: short(raw.name, NAME) ?? '',
+        capped: typeof raw.capped === 'boolean' ? raw.capped : null,
+      };
     case 'others':
       return { t: 'others', list: list(raw.list).slice(0, MAX_OTHERS).flatMap(readOther) };
     case 'gone':

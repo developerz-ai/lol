@@ -10,8 +10,8 @@ export interface OthersEnv {
   home(): string;
   changed(session: Session): void;
   gone(id: string): void;
-  /** Ends the one with this name there. */
-  end(name: string): Promise<unknown>;
+  /** Ends the one that has this name there since `created`, and no other. */
+  end(name: string, created: number): Promise<unknown>;
 }
 
 const GONE = () => refuse('not_found', 'This tmux session is not there any more.');
@@ -21,8 +21,8 @@ export class Others {
   #list: readonly Other[] = [];
   /** This connection has told them. */
   #told = false;
-  /** Closed here; a look that began before that may still tell them. */
-  readonly #ended = new Set<string>();
+  /** Closed here, and when each began; a look that began before that may still tell them. */
+  readonly #ended = new Map<string, number>();
 
   constructor(env: OthersEnv) {
     this.#env = env;
@@ -39,10 +39,10 @@ export class Others {
 
   hear(told: readonly Other[]): void {
     this.#told = true;
-    for (const name of this.#ended) {
-      if (!told.some((other) => other.name === name)) this.#ended.delete(name);
-    }
-    this.#keep(told.filter(({ name }) => !this.#ended.has(name)));
+    const isEnded = ({ name, created }: Other): boolean => this.#ended.get(name) === created;
+    const stale = new Set(told.filter(isEnded).map(({ name }) => name));
+    for (const name of this.#ended.keys()) if (!stale.has(name)) this.#ended.delete(name);
+    this.#keep(told.filter((other) => !isEnded(other)));
   }
 
   /**
@@ -54,12 +54,19 @@ export class Others {
     return { name, ours: false };
   }
 
-  /** The page has asked whether somebody means it. */
-  async end(name: string): Promise<void> {
-    if (!this.#has(name)) throw GONE();
-    await this.#env.end(name);
-    this.#ended.add(name);
-    this.#keep(this.#list.filter((other) => other.name !== name));
+  /**
+   * The page has asked whether somebody means it, and says which one that was: an editor may have
+   * begun another one under the same name since, with work in it.
+   */
+  async end(name: string, startedAt: number | undefined): Promise<void> {
+    const other = this.#list.find((each) => each.name === name);
+    if (other === undefined) throw GONE();
+    if (this.#view(other).startedAt !== startedAt) {
+      throw refuse('not_ours', 'Another terminal has this name by now. It was left alone.');
+    }
+    await this.#env.end(name, other.created);
+    this.#ended.set(name, other.created);
+    this.#keep(this.#list.filter((each) => each.name !== name || each.created !== other.created));
   }
 
   #has(name: string): boolean {

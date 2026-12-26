@@ -109,7 +109,7 @@ export function FirstSteps(): JSX.Element {
       <div class={page.page}>
         <p class={form.words}>{t('setup.intro')}</p>
 
-        <Step number={1} title={t('setup.step.relay')} done={relay() !== undefined}>
+        <Step number={1} title={t('setup.server.relay')} done={relay() !== undefined}>
           <Show when={named() === null}>
             <p class={form.words}>{t('setup.relay.is')}</p>
             <RelayForm address={deck.relays()[0]?.address} onJoined={() => undefined} />

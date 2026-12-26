@@ -120,3 +120,10 @@ export const viewOfOther = (other: Other, box: string, home: string): Session =>
   ask: null,
   unseen: false,
 });
+
+/** Why a session is gone after a kill, by what the kernel said of it (`capped` of the probe). */
+export const OOM_WORDS: Readonly<Record<'true' | 'false' | 'null', string>> = {
+  true: 'It used all the memory that one task may have here.',
+  false: 'The server ran out of memory.',
+  null: 'Memory ran out, for it or for the whole server.',
+};

@@ -44,18 +44,22 @@ const start = async (options: Parameters<typeof startSshd>[0] = {}) => {
 test.each([
   ['Out of memory', false],
   ['Memory cgroup out of memory', true],
+  // Not for this user to read: neither which program it was, nor why.
+  [null, null],
 ] as const)(
   'what the machine says, counted from one look to the next: %s',
   async (killed, capped) => {
     const { sshd, box } = await start();
     await sshd.write(
       'bin/dmesg',
-      '#!/bin/sh\necho "[1.2] KILLED: Killed process 77 (bad) guy) total-vm:1kB"\n'.replace(
-        'KILLED',
-        killed,
-      ),
+      killed === null
+        ? '#!/bin/sh\nexit 1\n'
+        : `#!/bin/sh\necho "[1.2] ${killed}: Killed process 77 (bad) guy) total-vm:1kB"\n`,
       0o755,
     );
+    for (const other of killed === null ? ['sudo', 'journalctl'] : []) {
+      await sshd.write(`bin/${other}`, '#!/bin/sh\nexit 1\n', 0o755);
+    }
     // The disk is the last thing of a look at the machine, and the first look comes after `ready`.
     await sshd.write('bin/stat', '#!/bin/sh\necho >>~/looked\nexec /usr/bin/stat "$@"\n', 0o755);
     await machine(sshd, 100, 100, 3, [
@@ -107,7 +111,8 @@ test.each([
         ],
       },
     });
-    expect(await got('oom')).toEqual({ t: 'oom', name: 'bad) guy', capped });
+    const name = killed === null ? '' : 'bad) guy';
+    expect(await got('oom')).toEqual({ t: 'oom', name, capped });
     pipe.close();
     box[Symbol.dispose]();
   },

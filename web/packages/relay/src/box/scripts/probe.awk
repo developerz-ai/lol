@@ -122,8 +122,9 @@ function find_top(  span, k, p, best, high, score, out) {
       " [ -n \"$l\" ] && echo \"$l\" && break; done"
     look | getline who
     close(look)
-    # At the ceiling of its own cgroup: the server itself has memory left.
-    capped = who ~ /Memory cgroup out of memory/ ? "true" : "false"
+    # At the ceiling of its own cgroup: the server itself has memory left. Where the kernel's words
+    # cannot be read nobody knows.
+    capped = who == "" ? "null" : who ~ /Memory cgroup out of memory/ ? "true" : "false"
     if (match(who, /Killed process [0-9]+ \(.*\)/)) {
       who = substr(who, RSTART, RLENGTH)
       sub(/^[^(]*\(/, "", who)

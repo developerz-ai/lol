@@ -39,6 +39,8 @@ const alertWords = (
     case 'load':
       return t('deck.alert.load', { load: decimal(t.locale, Number(alert.value)) });
     case 'oom':
+      // Without a name nobody knows why either.
+      if (alert.value === '') return t('deck.alert.oomPlain');
       return t(alert.level === 'bad' ? 'deck.alert.oom' : 'deck.alert.oomOwn', {
         name: String(alert.value),
         time: duration(t.locale, (now - alert.at) / 1000),

@@ -185,7 +185,8 @@ export interface BoxHost {
   reset(session: string): Promise<void>;
   resume(session: string): Promise<Session>;
   seen(session: string): void;
-  end(session: string): Promise<void>;
+  /** `startedAt`: which one is meant, of those that are not ours. */
+  end(session: string, startedAt?: number): Promise<void>;
   /** From byte `from` on; unset: the last part of it. */
   follow(session: string, from: number | undefined, sink: EventSink): Promise<Follow>;
   earlier(

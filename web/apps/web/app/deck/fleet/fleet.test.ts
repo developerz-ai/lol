@@ -167,10 +167,16 @@ describeStage('fleet', (it) => {
     ];
     it.stage().setBox('home/box-2', { care: { alerts: killed('warn') } });
     await it.settle();
-    expect(main()).toContain('tsc was ended 40s ago: it reached the memory limit it runs under');
+    expect(main()).toContain('tsc was ended 40s ago: it reached its own memory limit');
     it.stage().setBox('home/box-2', { care: { alerts: killed('bad') } });
     await it.settle();
     expect(it.text('aside')).not.toContain('memory full');
+    // The server's user may not read the kernel's words: then nobody says why.
+    it.stage().setBox('home/box-2', {
+      care: { alerts: [{ kind: 'oom', level: 'warn', value: '', at }] },
+    });
+    await it.settle();
+    expect(main()).toContain('A program was ended: out of memory');
   });
 
   test('a full server says that the next task waits', async () => {

@@ -152,13 +152,16 @@ export class Keeper {
     };
   }
 
-  /** The kernel killed `name` for its memory; `capped`: only that program was at its ceiling. */
-  oom(name: string, capped: boolean): void {
+  /**
+   * The kernel killed `name` for its memory; `capped`: only that program was at its ceiling, `null`
+   * when nobody can tell. That is no reason to say that the server was full.
+   */
+  oom(name: string, capped: boolean | null): void {
     const at = this.#now();
-    const level = capped ? 'warn' : 'bad';
+    const level = capped === false ? 'bad' : 'warn';
     const before = this.#alerts.find((alert) => alert.kind === 'oom');
     // A server that was full is the worse news, and stays.
-    if (capped && before?.level === 'bad') return;
+    if (level === 'warn' && before?.level === 'bad') return;
     this.#set([
       ...this.#alerts.filter((alert) => alert !== before),
       { kind: 'oom', level, value: name, at },

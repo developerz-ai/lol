@@ -57,7 +57,8 @@ export interface DeskState {
   /** Broke: the relay takes it off its list, here it stays until somebody has read why. */
   broke(pane: PaneId): void;
   /** Off this page at once, and ended on its server where it is not over yet. */
-  close(pane: PaneId): void;
+  /** Off the page at once; done when the server has answered. */
+  close(pane: PaneId): Promise<unknown> | undefined;
   move(to: Side): PaneId | undefined;
   grow(by: 1 | -1): void;
   /** Moves a line of the tab in front; kept once `done`. */
@@ -183,7 +184,7 @@ export const createDesk = (input: DeskInput): DeskState => {
       keepDesk(store, of, next);
       setComing(undefined);
       if (!gone && untrack(ahead) === fresh) enter(made);
-      if (old !== undefined) close(old);
+      if (old !== undefined) void close(old);
     } catch (error) {
       input.typed(fresh);
       setKept(sure(untrack(kept)));
@@ -196,10 +197,10 @@ export const createDesk = (input: DeskInput): DeskState => {
     }
   };
 
-  const close = (pane: PaneId): void => {
+  const close = (pane: PaneId): Promise<unknown> | undefined => {
     setClosed((all) => added(all, pane));
-    if (!untrack(input.listed).includes(pane)) return;
-    input.end(pane).catch((error: unknown) => {
+    if (!untrack(input.listed).includes(pane)) return undefined;
+    return input.end(pane).catch((error: unknown) => {
       // It is still there, so it is here again.
       setClosed((all) => removed(all, pane));
       input.fail(error);

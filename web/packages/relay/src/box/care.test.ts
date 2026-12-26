@@ -105,6 +105,13 @@ test('a program at a ceiling of its own is no full server, and is told for half 
   it.keep.oom('node', false);
   expect(kinds(it)).toEqual(['oom bad node']);
 
+  // Nobody can tell why: that is no word of a full server, and hides none.
+  it.keep.oom('', null);
+  expect(kinds(it)).toEqual(['oom bad node']);
+  const unknown = keeper();
+  unknown.keep.oom('', null);
+  expect(kinds(unknown)).toEqual(['oom warn ']);
+
   const small = keeper();
   small.keep.oom('tsc', true);
   small.state.now = 30 * 60_000;

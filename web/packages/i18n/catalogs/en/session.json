@@ -21,7 +21,6 @@
     "waits": "It waits for you."
   },
   "call": {
-    "cut": "stopped",
     "exit": "exit {code}",
     "failed": "failed",
     "failed_one": "{count} failed",

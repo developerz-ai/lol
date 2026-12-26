@@ -178,7 +178,6 @@
     "later": "After step 1.",
     "provider": "AI provider",
     "providerIs": "Who runs the models. The relay checks the key at once and gives it to your servers.",
-    "relay": "Relay",
     "serversIs": "Where lol works. The relay installs what is missing and shows each step."
   },
   "title": "Set up lol"

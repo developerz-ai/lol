@@ -49,6 +49,8 @@ export interface TerminalProps {
   /** What becomes of a shell that is over. Unset for lol's own terminal, which is opened again. */
   readonly shell?:
     | {
+        /** Not started from here: it goes on when somebody leaves it (Ctrl-B D), and is not closed. */
+        readonly theirs: boolean;
         /** Somebody left it, or has read why it broke. */
         readonly left: () => void;
         /** It ended with an error and stays to be read. */
@@ -122,7 +124,7 @@ export function Terminal(props: TerminalProps): JSX.Element {
   });
 
   const became = (next: AttachState): void => {
-    if (next.at === 'left' && props.shell !== undefined) {
+    if (next.at === 'left' && props.shell?.theirs === false) {
       props.shell.left();
       return;
     }

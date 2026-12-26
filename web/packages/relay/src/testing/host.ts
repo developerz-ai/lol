@@ -196,9 +196,9 @@ export class FakeHost implements BoxHost {
     this.has(session);
     this.note('seen', session);
   }
-  async end(session: string): Promise<void> {
+  async end(session: string, startedAt?: number): Promise<void> {
     this.has(session);
-    this.note('end', session);
+    this.note('end', session, ...(startedAt === undefined ? [] : [startedAt]));
     this.list.delete(session);
     this.events.sessionGone(session);
   }

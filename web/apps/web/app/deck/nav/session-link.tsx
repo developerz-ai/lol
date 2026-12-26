@@ -59,9 +59,8 @@ export function SessionLink(props: {
           class={
             [
               styles.row,
-              { [styles.split ?? '']: props.side !== undefined },
-              props.side === 'first' && styles.first,
-              props.side === 'last' && styles.last,
+              // One in the middle has nothing more than the line.
+              props.side && [styles.split, styles[props.side]],
             ] as string[]
           }
         >

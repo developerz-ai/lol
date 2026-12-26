@@ -149,8 +149,15 @@ export interface Calls {
   /** Goes on with one whose lol is gone; a queued one starts now, over the box's limit. */
   'session.resume': { in: { readonly session: string }; out: Session };
   'session.seen': { in: { readonly session: string }; out: null };
-  /** Ends it and takes it off the list. A queued one is dropped. */
-  'session.close': { in: { readonly session: string }; out: null };
+  /**
+   * Ends it and takes it off the list. A queued one is dropped. One that is `external` is ended only
+   * with the `startedAt` of the one somebody meant: its id is made of its name, and another one may
+   * have that by now. That one is left alone, and so is one closed without it: `not_ours`.
+   */
+  'session.close': {
+    in: { readonly session: string; readonly startedAt?: number | undefined };
+    out: null;
+  };
 
   /**
    * Attaches a terminal to a session's tmux. Its number heads the binary frames both ways. All of a

@@ -89,7 +89,8 @@ export function DeckApp(props: DeckAppProps): JSX.Element {
  * what is not in view.
  */
 function Terminals(props: { readonly children: JSX.Element }): JSX.Element {
-  const [deck, toast] = [useDeck(), useToast()];
+  const deck = useDeck();
+  const toast = useToast();
   const opener = createOpener(deck, useNav(), toast);
   const pool = createPool(later);
   onCleanup(() => pool.clear());

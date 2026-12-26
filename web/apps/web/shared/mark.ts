@@ -32,7 +32,7 @@ export const ON_DARK: MarkColours = { bars: PAPER, face: SMILE, mouth: INK };
 export const ON_LIGHT: MarkColours = { bars: INK, face: SMILE, mouth: INK };
 
 /** The mark's own shapes, for a picture outside a page. */
-export const markShapes = (colours: MarkColours, mouth: string = MOUTH): string => {
+export const markShapes = (colours: MarkColours, mouth: string): string => {
   const bars = BARS.map(
     (x) => `<rect x="${x}" width="${BAR.width}" height="${BAR.height}" rx="${BAR.rx}"/>`,
   ).join('');
@@ -43,25 +43,24 @@ export const markShapes = (colours: MarkColours, mouth: string = MOUTH): string 
 export interface Tile {
   readonly ground: string;
   readonly colours: MarkColours;
-  /** How much of the tile the mark takes: 1 leaves one step on each side. */
-  readonly scale?: number;
+  /** Where the mark stands: `scaled(…)`; by default it leaves one step on each side. */
+  readonly place?: string;
   /** 0 for a system that cuts its own corners. */
   readonly corner?: number;
-  readonly mouth?: string;
+  readonly mouth: string;
 }
 
-/** The mark on a tile of 16 by 16, as one SVG file. */
-export const tile = (of: Tile): string => {
-  const scale = of.scale ?? 1;
+/** The mark in the middle of its tile, smaller than the grid has it: for the files alone. */
+export const scaled = (scale: number): string => {
   const at = (middle: number): number => Number((8 - middle * scale).toFixed(3));
-  // On the grid it stands half a step above the middle; every other size is free to be there.
-  const place = scale === 1 ? 'translate(1 2)' : `translate(${at(7)} ${at(5.5)}) scale(${scale})`;
-  return (
-    `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" role="img" aria-label="lol">` +
-    `<title>lol</title><rect width="16" height="16" rx="${of.corner ?? 3.5}" fill="${of.ground}"/>` +
-    `<g transform="${place}">${markShapes(of.colours, of.mouth)}</g></svg>`
-  );
+  return `translate(${at(7)} ${at(5.5)}) scale(${scale})`;
 };
+
+/** The mark on a tile of 16 by 16, as one SVG file. On the grid it is half a step above the middle. */
+export const tile = (of: Tile): string =>
+  `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" role="img" aria-label="lol">` +
+  `<title>lol</title><rect width="16" height="16" rx="${of.corner ?? 3.5}" fill="${of.ground}"/>` +
+  `<g transform="${of.place ?? 'translate(1 2)'}">${markShapes(of.colours, of.mouth)}</g></svg>`;
 
 /** The picture of the tab, wherever nobody waits for anything. */
 export const TAB: Tile = { ground: INK, colours: ON_DARK, mouth: MOUTH_SMALL };
