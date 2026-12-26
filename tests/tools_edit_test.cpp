@@ -886,6 +886,8 @@ TEST_CASE("edit: a regex never takes one character for another", "[tools][edit]"
         {"\u00c9\u00e9 oo\n", "(?i)(?-i)(.)\\1", ""},
         {"\u00c9\u00e9 oo\n", "(.)(?i:\\1)", ""},
         {"Oo oo\n", "(?i)(?-i)(.)\\1", "Oo #\n"},
+        {"\\\u00c9\u00e9 \\oo\n", "\\\\(?i:(.)\\1)", ""}, // the group is not escaped
+        {"\u00e9\u00e9(i:\n", "(.)\\1\\(?i:", "#\n"}, // this one is: a bracket that may be there
         {many_and, "(['\"])x\\1", many + " # oo\n"},
         {many_and, "(.)\\1$", many + " 'x' #\n"},
         {many_and, "(o)(?!\\1)", ""},                    // no match says nothing here

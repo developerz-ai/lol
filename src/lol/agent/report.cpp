@@ -405,9 +405,20 @@ std::set<std::string> thing(std::string_view what) {
     return first.size() > 1 ? first : meaning(what);
 }
 
+// Whether `head` says only that a warning follows: `Warning`, `⚠ Caution`. `Do not deploy` says
+// more.
+bool warning_label(std::string_view head) {
+    constexpr std::array<std::string_view, 6> kLabels{
+        "warning", "warnings", "caution", "attention", "important", "note"};
+    const auto text = folded(head);
+    const auto word = std::ranges::find_if(text, letter);
+    return std::ranges::contains(kLabels, std::string_view(word, text.end()));
+}
+
 // `Warning: Do not **stop** it!` → `do not stop it`.
 std::string bare_words(std::string_view warning) {
-    if (const auto head = warning.find(": "); head < 16) {
+    if (const auto head = warning.find(": ");
+        head != warning.npos && warning_label(warning.substr(0, head))) {
         warning.remove_prefix(head + 2);
     }
     std::string out;

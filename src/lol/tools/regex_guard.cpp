@@ -223,10 +223,15 @@ bool starts_ignoring_case(std::string_view p) {
 } // namespace
 
 bool ignores_case_in_part(std::string_view p) {
+    // Two backslashes are one that is meant, and escape nothing behind them.
+    const auto escaped = [p](std::size_t at) {
+        const auto before = p.substr(0, at);
+        return (at - (before.find_last_not_of('\\') + 1)) % 2 == 1;
+    };
     const std::size_t from = starts_ignoring_case(p) ? 2 : 0;
     for (auto at = p.find("(?", from); at != std::string_view::npos; at = p.find("(?", at + 2)) {
         const auto end = std::min(p.find_first_not_of(kFlagLetters, at + 2), p.size());
-        if ((at == 0 || p[at - 1] != '\\') && p.substr(at + 2, end - at - 2).contains('i')) {
+        if (!escaped(at) && p.substr(at + 2, end - at - 2).contains('i')) {
             return true;
         }
     }

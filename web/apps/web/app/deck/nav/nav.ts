@@ -44,8 +44,11 @@ interface Entry {
   readonly sheet?: Sheet | undefined;
   /** Had a sheet that was answered: the next place or sheet comes here. */
   readonly spare?: boolean | undefined;
-  /** The page went on under a sheet: the step before this one goes from the one address to the other. */
-  readonly below?: { readonly from: string; readonly to: string } | undefined;
+  /**
+   * The page went on under a sheet: the address of the step before this one, which cannot be told
+   * from here. Good until somebody has been there.
+   */
+  readonly below?: string | undefined;
 }
 
 const entryOf = (state: unknown): Entry => {
@@ -74,9 +77,13 @@ export const createNav = (host: NavHost): Nav & { stop(): void } => {
     if (host.history.state === null && hash !== at.hash) {
       host.history.replaceState({ deck: { depth: at.depth + 1 } }, '');
     }
-    // Only now that one is there it can be told, and once: it may have gone on by itself since.
-    if (here().depth === at.depth - 1 && hash === at.below?.from) {
-      host.history.replaceState(host.history.state, '', at.below.to);
+    const { depth, below } = here();
+    if (at.below !== undefined && depth === at.depth - 1) {
+      host.history.replaceState(host.history.state, '', at.below);
+    } else if (below !== undefined && depth > at.depth) {
+      // One comes from there: it has been told, and may have gone on by itself since.
+      const entry = entryOf(host.history.state);
+      host.history.replaceState({ deck: { ...entry, below: undefined } }, '');
     }
     at = here();
     setPlace(placeOf(at.hash));
@@ -115,8 +122,7 @@ export const createNav = (host: NavHost): Nav & { stop(): void } => {
       const url = linkOf(next);
       if (how?.replace === true) {
         // Not read again: the history gives a copy, and drawn anew it would lose what is typed in it.
-        const from = entry.below?.from ?? host.location.hash;
-        const deck = takes(entry) ? { ...entry, below: { from, to: url } } : entry;
+        const deck = takes(entry) ? { ...entry, below: url } : entry;
         host.history.replaceState({ deck }, '', url);
         at = here();
         setPlace(placeOf(at.hash));

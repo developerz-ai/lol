@@ -42,11 +42,15 @@ std::string new_name() {
 
 // Before the name of a run's directory while it is deleted. One that is there later was left by a
 // lol that was killed.
-constexpr std::string_view kGoing = ".";
+constexpr std::string_view kGoing = ".gone-";
+// Before that of one that a build of v1.11 was making. It took a moment, and said whose it is.
+constexpr std::string_view kMaking = ".";
+constexpr std::chrono::minutes kMoment{5};
 
 // Waits for, then holds, the flock of `under` until destroyed: no lol takes a directory away while
-// another one makes it or goes on with its run. The directory itself is locked, so no file is left
-// behind. Where a filesystem cannot do that (NFS), it goes on without, and logs it.
+// another one makes it or goes on with its run. Held for a moment only, never while files are read
+// or deleted. The directory itself is locked, so no file is left behind. Where a filesystem cannot
+// do that (NFS), it goes on without, and logs it.
 tools::UniqueFd lock(const fs::path& under) {
     tools::UniqueFd fd(::open(under.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC));
     if (!fd && errno == ENOENT) {
@@ -346,7 +350,6 @@ void prune_data_copies(const fs::path& under, fs::file_time_type now, std::uintm
         std::uintmax_t size = 0;
     };
 
-    const auto locked = lock(under);
     std::vector<Run> ended;
     std::uintmax_t all = 0;
     std::error_code error;
@@ -356,9 +359,11 @@ void prune_data_copies(const fs::path& under, fs::file_time_type now, std::uintm
         const auto at = fs::last_write_time(it->path(), gone);
         const auto size = size_below(it->path());
         all += size;
-        const bool going = it->path().filename().native().starts_with(kGoing);
-        if (!gone && (going || !still_runs(it->path()))) {
-            ended.push_back({.whole = !going, .at = at, .dir = it->path(), .size = size});
+        const auto name = it->path().filename().string();
+        const bool whole = !name.starts_with(kMaking);
+        const bool made = whole || now - at > kMoment;
+        if (!gone && (name.starts_with(kGoing) || (made && !still_runs(it->path())))) {
+            ended.push_back({.whole = whole, .at = at, .dir = it->path(), .size = size});
         }
     }
     std::ranges::sort(ended, {}, [](const Run& run) { return std::pair(run.whole, run.at); });
@@ -366,10 +371,19 @@ void prune_data_copies(const fs::path& under, fs::file_time_type now, std::uintm
         if (run.whole && now - run.at <= kDataKept && all <= most) {
             break;
         }
-        const auto going = under / (std::string(kGoing) + run.dir.filename().string());
         std::error_code gone;
-        fs::rename(run.dir, going, gone);
-        fs::remove_all(gone ? run.dir : going, gone);
+        auto going = run.dir;
+        if (run.whole) {
+            const auto locked = lock(under);
+            if (still_runs(run.dir)) {
+                continue; // one went on with it since it was looked at
+            }
+            going = under / (std::string(kGoing) + run.dir.filename().string());
+            fs::rename(run.dir, going, gone);
+        }
+        if (!gone) { // else another lol was first
+            fs::remove_all(going, gone);
+        }
         all -= run.size;
     }
 }

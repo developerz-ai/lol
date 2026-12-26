@@ -179,6 +179,23 @@ test('the step before a sheet is told once where the page went on: later it know
   expect(seen()).toEqual(['#/session/r/s4', undefined]);
 });
 
+test('open again by Forward, a sheet is over a page that can go on once more', () => {
+  const { nav, seen, forward } = open('#/session/r/s1');
+  nav.open({ name: 'start', box: 'r/b' });
+  nav.go({ at: 'session', session: 'r/s2' }, { replace: true });
+  nav.close();
+  forward();
+  nav.go({ at: 'session', session: 'r/s3' }, { replace: true });
+  nav.close();
+  expect(seen()).toEqual(['#/session/r/s3', undefined]);
+  // Also when the page went on by itself in between.
+  nav.go({ at: 'session', session: 'r/s4' }, { replace: true });
+  forward();
+  nav.go({ at: 'session', session: 'r/s5' }, { replace: true });
+  nav.close();
+  expect(seen()).toEqual(['#/session/r/s5', undefined]);
+});
+
 test('the page that moved on under a sheet is the one before what comes of the sheet', () => {
   const page = open('#/');
   page.nav.go({ at: 'session', session: 'r/s1' });

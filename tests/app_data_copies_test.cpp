@@ -6,6 +6,7 @@
 #include "support/tools_fakes.hpp"
 #include <fcntl.h>
 #include <sys/file.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include <SQLiteCpp/Database.h>
@@ -20,6 +21,7 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <filesystem>
@@ -397,7 +399,7 @@ TEST_CASE("data copies: what a lol killed while it made room left goes before an
     const auto size = fs::file_size(r.file) + 32; // and whose it is
     const auto good = r.old_copy(3);
     const auto run = r.old_copy(2)[0].copy.parent_path().parent_path();
-    const auto left = r.kept / ("." + run.filename().string());
+    const auto left = r.kept / (".gone-" + run.filename().string());
     fs::rename(run, left);
     SECTION("they are over the cap") {
         prune_data_copies(r.kept, now, size);
@@ -408,6 +410,49 @@ TEST_CASE("data copies: what a lol killed while it made room left goes before an
     CHECK_FALSE(fs::exists(left));
     CHECK(fs::exists(good[0].copy));
 }
+
+TEST_CASE("data copies: one that an earlier build is making is not taken for a remnant", "[app]") {
+    const Rig r;
+    const auto now = fs::file_time_type::clock::now();
+    const auto making = r.kept / ".20261226-100000-999999999-9"; // it says whose it is in a moment
+    const auto living = r.kept / ".20261226-100000-999999999-8";
+    fs::create_directories(making);
+    fs::create_directories(living);
+    const auto self = lol::store::self();
+    std::ofstream(living / ".lol") << self.pid << ' ' << self.start << '\n';
+    prune_data_copies(r.kept, now, 0);
+    CHECK(fs::exists(making));
+    prune_data_copies(r.kept, now + 10min, 0);
+    CHECK_FALSE(fs::exists(making)); // that build was killed
+    CHECK(fs::exists(living));
+}
+
+#ifdef __linux__ // only its /proc tells that somebody waits for a lock
+
+namespace {
+
+// Another lol that holds the lock of the copies, until reset.
+lol::tools::UniqueFd locked(const fs::path& under) {
+    lol::tools::UniqueFd fd(::open(under.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC));
+    REQUIRE(::flock(fd.get(), LOCK_EX) == 0);
+    return fd;
+}
+
+// Does anybody wait for it?
+bool awaited(const fs::path& under) {
+    struct stat dir{};
+    REQUIRE(::stat(under.c_str(), &dir) == 0);
+    const auto inode = std::format(":{} ", dir.st_ino);
+    std::ifstream locks("/proc/locks");
+    for (std::string line; std::getline(locks, line);) {
+        if (line.contains("-> FLOCK") && line.contains(inode)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+} // namespace
 
 TEST_CASE("data copies: a run that goes on and a lol that makes room take turns",
           "[app][concurrency]") {
@@ -420,12 +465,11 @@ TEST_CASE("data copies: a run that goes on and a lol that makes room take turns"
         std::ifstream(run / ".lol") >> pid;
         return pid;
     };
-    lol::tools::UniqueFd other(::open(r.kept.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC));
-    REQUIRE(::flock(other.get(), LOCK_EX) == 0);
+    auto other = locked(r.kept);
     SECTION("room is made when the other one is through") {
         std::jthread prunes(
             [&r] { prune_data_copies(r.kept, fs::file_time_type::clock::now(), 0); });
-        std::this_thread::sleep_for(50ms); // enough for one that does not wait
+        CHECK(lol::test::poll_until([&r] { return awaited(r.kept); }));
         CHECK(fs::exists(copies[0].copy));
         const auto self = lol::store::self();
         std::ofstream(run / ".lol") << self.pid << ' ' << self.start << '\n'; // it goes on
@@ -435,13 +479,35 @@ TEST_CASE("data copies: a run that goes on and a lol that makes room take turns"
     }
     SECTION("a run goes on when the other one is through") {
         std::jthread claims([&] { keep_copies(r.kept, copies); });
-        std::this_thread::sleep_for(50ms);
+        CHECK(lol::test::poll_until([&r] { return awaited(r.kept); }));
         CHECK(owner() == 999999999);
         other.reset();
         claims.join();
         CHECK(owner() == ::getpid());
     }
 }
+
+TEST_CASE("data copies: nobody waits while a lol looks through them or deletes",
+          "[app][concurrency]") {
+    const Rig r;
+    const auto good = r.old_copy(3);
+    const auto left = r.kept / ".gone-20261226-100000-999999999-9";
+    fs::create_directories(left / "instance");
+    auto other = locked(r.kept);
+    std::atomic<bool> through = false;
+    std::jthread prunes([&] {
+        prune_data_copies(r.kept, fs::file_time_type::clock::now());
+        through = true;
+    });
+    CHECK(lol::test::poll_until([&] { return through || awaited(r.kept); }));
+    CHECK(through);
+    other.reset();
+    prunes.join();
+    CHECK_FALSE(fs::exists(left));
+    CHECK(fs::exists(good[0].copy));
+}
+
+#endif
 
 TEST_CASE("data copies: a process that has the pid of a lol that is gone keeps nothing", "[app]") {
     const Rig r;

@@ -851,8 +851,12 @@ private:
         }
         const auto top = other_checkout(g) ? g.dir : work_.root;
         return first_of(each->empty() ? Words{""} : *each, [&](const std::string& p) {
-            const auto dir = (top / p.substr(0, p.rfind('/') + 1)).lexically_normal();
-            const bool beside = under(work_.root, dir) && !under(dir, work_.root); // `../`
+            const auto name = p.rfind('/') + 1; // npos + 1 is 0
+            const auto dir = (top / p.substr(0, name)).lexically_normal();
+            // `../` and a `repo/x` of the index are the `x` of a checkout in `repo`. `../out` is
+            // not the start of its path.
+            const bool beside = under(work_.root, dir) && !under(dir, work_.root) &&
+                                !work_.root.native().starts_with(dir.native() + p.substr(name));
             return beside ? std::nullopt : target(what, dir, Glob::pathspec);
         });
     }

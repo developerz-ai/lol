@@ -242,6 +242,11 @@ TEST_CASE("report: a warning stands until one that says the same, word for word"
         CAPTURE(then);
         CHECK(left(first, with(then)).empty());
     }
+    // What stands before a colon is part of it, unless it is only the word for a warning.
+    const auto deploy = with("Deferred: none\nDo not deploy: restart workers");
+    CHECK(left(deploy, with("Deferred: none\nWarning: restart workers")) ==
+          std::format("{}Do not deploy: restart workers", kWarned));
+    CHECK(left(deploy, with("Deferred: none\nCaution: do not deploy: restart workers")).empty());
 }
 
 TEST_CASE("report: one that goes on with another's text keeps lol's word out of what is said",

@@ -493,7 +493,7 @@ TEST_CASE("guards: git's plumbing that writes the tree counts as a revert", "[gu
     for (const auto* prefix : {"./", "src/", "''", "../", "$X", "src/n"}) {
         CAPTURE(prefix);
         const auto line = std::format("git checkout-index -f -a --prefix={}", prefix);
-        CHECK(c.refusal(line).empty() == (prefix == std::string_view("../")));
+        CHECK_FALSE(c.refusal(line).empty());
     }
     CHECK_FALSE(c.refusal("git checkout-index -f --prefix ./ calc.py").empty());
     CHECK_FALSE(c.refusal(std::format("git checkout-index -af --prefix={}/", c.work.root.string()))
@@ -501,6 +501,8 @@ TEST_CASE("guards: git's plumbing that writes the tree counts as a revert", "[gu
     for (const auto* runs :
          {"git checkout-index -a -f --prefix=/tmp/lol-line-test/",
           "git checkout-index -a -f --prefix=build/out/",
+          "git checkout-index -a -f --prefix=../out/",
+          "git checkout-index -a -f --prefix=../out",
           "git ls-files | git checkout-index -f --stdin --prefix=\"$(mktemp -d)/\""}) {
         CAPTURE(runs);
         CHECK(c.refusal(runs).empty());
