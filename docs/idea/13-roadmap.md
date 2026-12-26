@@ -13,6 +13,7 @@ Each milestone ends usable. Each is one `/planx` → `/feature` run.
 | 6 | Linux releases (x86_64, aarch64 static), `lol update`, `install.sh`, Pages site | `curl … | sh && lol update` on a fresh box ✓ every release since v0.1.0 is published by `release.yml`, whose `verify` job runs exactly that on four distros per arch |
 | 7 | Eval: 20 real tasks on public repos, lol vs Claude Code + `/goal` | lol finishes more tasks with fewer human messages, at ≤ the token cost; plus the big-task track (tasks 41–43: a 2k-file rename, a 10k-line migration, a stacked two-PR program). planned (plan 2026/12/18/101): 20 tasks frozen in `evals/m7.txt`, lol vs Claude Code + `/goal`, same model via OpenRouter; the harness and its dry runs are built, the paid runs are deferred |
 | 8 | macOS arm64 ([decision 022](../decisions/022-macos-arm64.md)) | release + CI on macOS ✓ v1.4: `ci.yml`'s `macos` job, `release.yml`'s `verify-macos` |
+| 9 | lol on the web ([19](19-web.md), [decision 029](../decisions/029-web-and-relay.md)): the page, your own relay, every server's tasks and terminals | the page and a relay are live ✓ the relay's tests start tasks and open terminals in a real tmux on a stand-in for a server (`web/packages/relay`); no test yet drives the live page and a live relay together |
 
 Parked, not scheduled: client/server ([17](17-client-server.md)).
 

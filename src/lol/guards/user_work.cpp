@@ -1,5 +1,7 @@
 #include "lol/guards/user_work.hpp"
 
+#include "lol/guards/expand.hpp"
+
 #include <fnmatch.h>
 
 #include <algorithm>
@@ -600,7 +602,11 @@ std::vector<std::string> lost_with(const UserWork& work,
             }
             continue;
         }
-        if (target.pattern.empty() && !is_there(target.literal)) {
+        const bool none =
+            target.pattern.empty()
+                ? !is_there(target.literal)
+                : glob == Glob::shell && globbed(target.pattern, target.literal).size() == 1;
+        if (none) {
             continue; // also in a directory that is the user's as a whole
         }
         for (const auto& file : work.files) {

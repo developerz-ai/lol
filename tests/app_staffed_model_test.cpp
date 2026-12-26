@@ -122,10 +122,10 @@ struct Rig {
     }
 
     // One that refuses what it is sent next.
-    void refuses(std::string model) {
+    void refuses(std::string name) {
         auto refusal = fake_error(403, R"({"error":{"code":"content_filter","message":"no"}})");
         refusal.provider = "r";
-        refusal.model = std::move(model);
+        refusal.model = std::move(name);
         hub.push(FakeProvider::Reply(std::unexpected(refusal)));
     }
 

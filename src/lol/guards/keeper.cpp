@@ -84,6 +84,7 @@ private:
         std::vector<Stand> stayed;              // and where, had a `cd` been skipped
         std::vector<Stand> left;                // where it stood before: `cd -`
         std::vector<std::vector<Stand>> pushed; // and before each `pushd`
+        std::vector<Loop> loops;
         Blocks<Stand> blocks;
         for (std::size_t at = 0; at < parsed.commands.size(); ++at) {
             if (at > 0 && parsed.links[at - 1] != Link::and_then) {
@@ -92,6 +93,10 @@ private:
             }
             blocks.enter(parsed, at, dirs, stayed);
             keep(dirs);
+            if (runs_again(parsed.commands[at], at, dirs, blocks, loops)) {
+                at = loops.back().at;
+                continue;
+            }
             // First what the line means to do, then what it does when a `cd` fails.
             std::ranges::stable_partition(dirs, std::logical_not{}, &Stand::fell);
             look(1);
@@ -254,6 +259,51 @@ private:
         }
     };
 
+    // A loop that stands open: where its first command is, where it started and how the blocks
+    // were.
+    struct Loop {
+        std::size_t at = 0;
+        std::vector<Stand> from{};
+        Blocks<Stand> blocks{};
+        std::vector<Stand> after{}; // where its first round led, while it is read again
+    };
+
+    // Is command `at` the `done` of a loop to read once more, from where its first round led? In
+    // `for d in x src; do cd $d; …; cd ..; done` the second one starts higher when the first `cd`
+    // failed.
+    bool runs_again(const Words& line,
+                    std::size_t at,
+                    std::vector<Stand>& dirs,
+                    Blocks<Stand>& blocks,
+                    std::vector<Loop>& loops) {
+        const auto i = command_index(line);
+        const auto before = std::span(line).first(i);
+        const std::string_view name = i < line.size() ? std::string_view(line[i]) : "";
+        if (name == "for" || name == "select" || std::ranges::contains(before, "while") ||
+            std::ranges::contains(before, "until")) {
+            loops.push_back({.at = at, .from = dirs, .blocks = blocks});
+        } else if (name == "done" && !loops.empty()) {
+            auto& loop = loops.back();
+            if (loop.after.empty()) {
+                auto next = dirs;
+                std::erase_if(next, [&](const Stand& stand) {
+                    return std::ranges::contains(loop.from, stand);
+                });
+                if (!next.empty()) {
+                    loop.after = std::exchange(dirs, std::move(next));
+                    blocks = loop.blocks;
+                    again_ = true;
+                    return true;
+                }
+            }
+            dirs.insert(dirs.end(), loop.after.begin(), loop.after.end());
+            keep(dirs);
+            loops.pop_back();
+            again_ = std::ranges::any_of(loops, [](const Loop& l) { return !l.after.empty(); });
+        }
+        return false;
+    }
+
     // A directory that is not there, by no name of its own.
     static constexpr std::string_view kGone = "LOL_GONE";
     static constexpr int kGoneDeepest = 3; // so many levels of them, or more
@@ -367,10 +417,19 @@ private:
                 out.push_back(each);
                 continue;
             }
-            for (const auto& found : globbed(each, dir_)) {
-                if (found == each || std::filesystem::is_directory(dir_ / found, ec)) {
-                    out.push_back(found);
+            // The list of a loop is made where its first round starts, not where the next ones do.
+            const bool listed = word.contains('$');
+            const auto found = listed && again_ ? Words{each} : globbed(each, dir_);
+            bool fails = found.size() == 1 || (!listed && found.size() > 2); // to none, to two
+            for (const auto& one : found | std::views::drop(1)) {
+                if (std::filesystem::is_directory(dir_ / one, ec)) {
+                    out.push_back(one);
+                } else {
+                    fails = true;
                 }
+            }
+            if (fails) {
+                out.push_back(each);
             }
         }
         return out;
@@ -1394,6 +1453,7 @@ private:
     bool sure_;
     std::filesystem::path dir_;
     bool guess_ = false; // Stand::guess of it
+    bool again_ = false; // in the second round of a loop
     Stand stand_;
     std::map<std::string, std::filesystem::path, std::less<>> kernel_dirs_; // of each Stand::dir
     std::set<std::string, std::less<>> loses_nothing_;

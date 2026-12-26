@@ -274,6 +274,12 @@ TEST_CASE("guards: a `cd` to what a glob finds, and one back, lead there", "[gua
     CHECK(c.refusal("cd d*a && rm a.csv").contains("data/"));
     CHECK(c.refusal("cd src && cd - && rm notes.txt").contains("notes.txt"));
     CHECK(c.refusal("cd src; ls; cd -; cd docs; rm x.md").empty());
+    // To a file or to two directories a `cd` fails, and the line goes on where it was.
+    CHECK(c.refusal("for f in *; do cd $f; rm -f notes.txt; done").contains("notes.txt"));
+    CHECK(c.refusal("cd d*; rm -f notes.txt").contains("notes.txt"));
+    CHECK(c.refusal("cd b*; rm -f notes.txt; for d in s*; do cd $d; rm -f calc.py; done").empty());
+    // `data/` is the user's as a whole, but nothing in it matches.
+    CHECK(c.refusal("for d in */; do (cd \"$d\" && rm -f *.o); done").empty());
     CHECK(c.refusal("for d in */; do (cd \"$d\" && rm -rf dist); done").empty());
     CHECK(c.refusal("for d in b*; do (cd \"$d\" && rm -f *.o); done").empty());
 }
@@ -297,18 +303,40 @@ TEST_CASE("guards: `popd` leads back to where `pushd` was called", "[guards]") {
 
 TEST_CASE("guards: where a `cd` that went wrong may lead is still looked at", "[guards]") {
     const Checkout c;
+    // By a name: in a list, a literal in two parts looks like a missing comma.
+    static constexpr const char* kUpAndBack =
+        "test -d x && cd a; cd b/c/d/e/f; cd ../..; cd ../..; cd ..; cd src; rm -f new.ts";
     for (const auto* refused : {"test -d x && cd src; rm -f new.ts",
                                 "cd gone; cd src; cd ..; cd src; rm -f new.ts",
                                 "cd gone; cd src; rm ../calc.py",
                                 "cd gone; mkdir -p a && cd a; rm -f ../calc.py",
                                 "cd gone; cd a/b/c/d/e; cd ../..; cd ../..; cd ..; rm calc.py",
                                 "test -d x && cd a; cd b/c/d/e/f; cd ../../../../..; rm -f calc.py",
-                                "test -d x && cd a; cd b/c/d/e/f; cd ../..; cd ../..; cd ..; cd "
-                                "src; rm -f new.ts"}) {
+                                kUpAndBack}) {
         CAPTURE(refused);
         const auto told = c.refusal(refused);
         CHECK(told.starts_with("refused: "));
         CHECK_FALSE(told.contains("LOL_"));
+    }
+}
+
+TEST_CASE("guards: the next round of a loop starts where the one before ended", "[guards]") {
+    const Checkout c;
+    for (const auto* refused :
+         {"cd build && for d in gone src; do cd $d; rm -f new.ts; cd ..; done",
+          "cd build && for d in a b; do rm -f calc.py; cd ..; done",
+          "cd build; while read -r x; do rm -f notes.txt; cd ..; done < list",
+          "(cd build; for d in a b; do for e in a b; do rm -f new.ts; done; cd ../src; done)"}) {
+        CAPTURE(refused);
+        CHECK(c.refusal(refused).starts_with("refused: "));
+    }
+    for (const auto* runs :
+         {"for d in */; do cd \"$d\"; rm -f *.o; cd ..; done",
+          "for d in b*; do cd $d; rm -f *.o calc.py; cd ..; done",
+          "for d in docs build; do cd $d && rm -rf dist && cd ..; done; ls",
+          "for a in 1 2; do for b in 1 2; do cd build; rm -f x.o; cd ..; done; done"}) {
+        CAPTURE(runs);
+        CHECK(c.refusal(runs).empty());
     }
 }
 
