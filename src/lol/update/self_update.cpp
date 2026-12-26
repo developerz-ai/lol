@@ -57,6 +57,22 @@ std::expected<void, Error> check_replaceable(const std::filesystem::path& exe) {
     return check_writable(exe);
 }
 
+long long seconds_of(std::chrono::system_clock::time_point at) {
+    return std::chrono::duration_cast<std::chrono::seconds>(at.time_since_epoch()).count();
+}
+
+// Whether `stamp`, seconds since the epoch, is less than `interval` ago. One that cannot be read or
+// is in the future (the clock went back) is not.
+bool is_fresh(std::string_view stamp, const PassiveOptions& options) {
+    long long then = 0;
+    const auto [end, ec] = std::from_chars(stamp.data(), stamp.data() + stamp.size(), then);
+    if (ec != std::errc{} || end != stamp.data() + stamp.size()) {
+        return false;
+    }
+    const auto age = std::chrono::seconds{seconds_of(options.now) - then};
+    return age >= std::chrono::seconds{0} && age < options.interval;
+}
+
 } // namespace
 
 std::expected<Release, Error> latest_release(Http& http, std::string_view api, bool pre) {
@@ -85,6 +101,12 @@ std::expected<Outcome, Error> self_update(const Options& options, Http& http) {
     }
     if (std::is_lteq(compare(release->version, *current))) {
         return UpToDate{.version = current->str()};
+    }
+    if (options.unasked && release->version.major != current->major) {
+        return std::unexpected(
+            Error{.code = Code::other_major,
+                  .message = std::format("lol {} is another major version", release->version.str()),
+                  .fix = std::string{kAgain}});
     }
     if (auto ok = check_replaceable(options.exe); !ok) {
         return std::unexpected(ok.error());
@@ -174,29 +196,12 @@ passive_check(const PassiveOptions& options, Kv& kv, Http& http) {
     if (!current) {
         return std::unexpected(current.error());
     }
-    const auto now_s =
-        std::chrono::duration_cast<std::chrono::seconds>(options.now.time_since_epoch()).count();
-
     auto checked_at = kv.get(kCheckedAtKey);
     if (!checked_at) {
         return std::unexpected(checked_at.error());
     }
     std::optional<std::string> latest;
-    long long last = 0;
-    const bool fresh = [&] {
-        if (!*checked_at) {
-            return false;
-        }
-        const auto& text = **checked_at;
-        const auto [end, ec] = std::from_chars(text.data(), text.data() + text.size(), last);
-        if (ec != std::errc{} || end != text.data() + text.size()) {
-            return false; // unreadable stamp: check again and overwrite it
-        }
-        const auto age = std::chrono::seconds{now_s - last};
-        return age >= std::chrono::seconds{0} && age < options.interval;
-    }();
-
-    if (fresh) {
+    if (*checked_at && is_fresh(**checked_at, options)) {
         auto cached = kv.get(kLatestKey);
         if (!cached) {
             return std::unexpected(cached.error());
@@ -211,7 +216,7 @@ passive_check(const PassiveOptions& options, Kv& kv, Http& http) {
         if (auto ok = kv.set(kLatestKey, *latest); !ok) {
             return std::unexpected(ok.error());
         }
-        if (auto ok = kv.set(kCheckedAtKey, std::to_string(now_s)); !ok) {
+        if (auto ok = kv.set(kCheckedAtKey, std::to_string(seconds_of(options.now))); !ok) {
             return std::unexpected(ok.error());
         }
     }
@@ -225,12 +230,46 @@ passive_check(const PassiveOptions& options, Kv& kv, Http& http) {
     return parsed->str();
 }
 
+bool installs_itself(std::string_view current_version,
+                     std::string_view newer,
+                     const std::filesystem::path& exe) {
+    const auto from = parse_semver(current_version);
+    const auto to = parse_semver(newer);
+    return from && to && from->pre.empty() && from->major == to->major &&
+           check_replaceable(exe).has_value();
+}
+
+std::expected<bool, Error>
+take_try(const PassiveOptions& options, std::string_view version, Kv& kv) {
+    const auto tried = kv.get(kTriedKey);
+    if (!tried) {
+        return std::unexpected(tried.error());
+    }
+    const auto prefix = std::format("{} ", version);
+    if (*tried && (*tried)->starts_with(prefix) &&
+        is_fresh(std::string_view{**tried}.substr(prefix.size()), options)) {
+        return false;
+    }
+    if (auto ok = kv.set(kTriedKey, std::format("{}{}", prefix, seconds_of(options.now))); !ok) {
+        return std::unexpected(ok.error());
+    }
+    return true;
+}
+
+std::expected<void, Error> give_back_try(Kv& kv) {
+    return kv.set(kTriedKey, "");
+}
+
 bool passive_check_disabled(const char* env_value) {
     return env_value != nullptr && *env_value != '\0' && std::string_view{env_value} != "0";
 }
 
 std::string banner_line(std::string_view newer_version) {
     return std::format("lol {} available · lol update", newer_version);
+}
+
+std::string installed_line(std::string_view version) {
+    return std::format("lol {} installed · the next start has it", version);
 }
 
 } // namespace lol::update

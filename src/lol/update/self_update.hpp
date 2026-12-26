@@ -39,6 +39,7 @@ struct Options {
     std::string_view current_version; // lol::kVersion
     std::filesystem::path exe;        // current_exe()
     bool pre = false;                 // consider pre-releases (`lol update --pre`)
+    bool unasked = false;             // nobody typed it: another major version is refused
     std::string_view target = kTarget;
     std::span<const unsigned char, 32> public_key = kReleasePublicKey;
     std::string_view api = kReleasesApi;
@@ -90,6 +91,7 @@ public:
 
 inline constexpr std::string_view kCheckedAtKey = "update.checked_at";
 inline constexpr std::string_view kLatestKey = "update.latest";
+inline constexpr std::string_view kTriedKey = "update.tried"; // `<version> <when>`
 
 struct PassiveOptions {
     std::string_view current_version;
@@ -99,9 +101,24 @@ struct PassiveOptions {
 };
 
 // The passive check behind the REPL banner: asks the API at most once per `interval` (timestamp
-// and answer cached in kv) and returns the newer version when there is one. Never installs.
+// and answer cached in kv) and returns the newer version when there is one.
 [[nodiscard]] std::expected<std::optional<std::string>, Error>
 passive_check(const PassiveOptions& options, Kv& kv, Http& http);
+
+// Whether lol may put `newer` in the place of `exe` without being asked (decision 032). Not for a
+// pre-release or a build by hand (`-dev`), nor to another major version, nor where `lol update`
+// would refuse: a package manager's binary, a directory that cannot be written.
+[[nodiscard]] bool installs_itself(std::string_view current_version,
+                                   std::string_view newer,
+                                   const std::filesystem::path& exe);
+
+// Takes the one try per `interval` at installing `version` unasked: false when it was taken. Noted
+// before the try, so that one a crash or a kill -9 cut short counts too.
+[[nodiscard]] std::expected<bool, Error>
+take_try(const PassiveOptions& options, std::string_view version, Kv& kv);
+
+// The try just taken was none: lol ended it itself, as it closes.
+[[nodiscard]] std::expected<void, Error> give_back_try(Kv& kv);
 
 inline constexpr std::string_view kNoCheckEnv = "LOL_NO_UPDATE_CHECK";
 
@@ -111,5 +128,11 @@ inline constexpr std::string_view kNoCheckEnv = "LOL_NO_UPDATE_CHECK";
 
 // The dim banner line: `lol 0.4.0 available · lol update`.
 [[nodiscard]] std::string banner_line(std::string_view newer_version);
+// The same once it is in place: `lol 0.4.0 installed · the next start has it`.
+[[nodiscard]] std::string installed_line(std::string_view version);
+
+// lol's word to the `lol update` it starts itself that nobody typed it (Options::unasked). No
+// setting: lol sets it for that one process.
+inline constexpr std::string_view kUnaskedEnv = "LOL_UPDATE_UNASKED";
 
 } // namespace lol::update

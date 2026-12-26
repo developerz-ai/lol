@@ -5,10 +5,11 @@
 
 namespace lol::e2e {
 
-// A fresh directory under $TMPDIR (else /tmp), removed with everything in it by the destructor.
+// A fresh directory under $TMPDIR (else /tmp) or in `parent`, removed with everything in it by the
+// destructor.
 class TempDir {
 public:
-    explicit TempDir(std::string_view prefix);
+    explicit TempDir(std::string_view prefix, const std::filesystem::path& parent = {});
     ~TempDir();
     TempDir(TempDir&& other) noexcept;
     TempDir& operator=(TempDir&& other) noexcept;

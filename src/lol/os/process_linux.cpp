@@ -426,10 +426,20 @@ Libc libc() {
 std::expected<std::filesystem::path, std::string> executable() {
     std::error_code ec;
     auto path = std::filesystem::canonical("/proc/self/exe", ec);
-    if (ec) {
-        return std::unexpected(std::format("cannot resolve /proc/self/exe: {}", ec.message()));
+    if (!ec) {
+        return path;
     }
-    return path;
+    const auto why = ec.message();
+    // Another file was put in its place, by an update: the kernel calls the old one so.
+    constexpr std::string_view kGone = " (deleted)";
+    auto was = std::filesystem::read_symlink("/proc/self/exe", ec).string();
+    if (was.ends_with(kGone)) {
+        was.resize(was.size() - kGone.size());
+        if (std::filesystem::exists(was, ec)) {
+            return was;
+        }
+    }
+    return std::unexpected(std::format("cannot resolve /proc/self/exe: {}", why));
 }
 
 bool random_bytes(std::span<char> out) noexcept {

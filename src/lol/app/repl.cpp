@@ -11,7 +11,6 @@
 #include "lol/ui/screen.hpp"
 #include "lol/ui/style.hpp"
 #include "lol/ui/terminal.hpp"
-#include "lol/update/self_update.hpp"
 
 #include <poll.h>
 #include <termios.h>
@@ -330,11 +329,12 @@ int run_repl(const cli::Run& run,
     }
     board = watch(**session);
     greet(window, **session, "");
-    // Off the REPL thread: the banner line arrives when the (cached, 24 h) check answers. Its
-    // stop token cancels the request in flight, so exit never waits on the network.
+    // Off the REPL thread: the banner line arrives when the (cached, 24 h) check answers and what
+    // it installs is in place. Its stop token cancels the request in flight and ends the update,
+    // so exit never waits on the network.
     std::jthread update_check([&out](const std::stop_token& stop) {
-        if (const auto newer = newer_release(stop)) {
-            out.show_all({update::banner_line(*newer)});
+        if (const auto line = update_line(stop)) {
+            out.show_all({*line});
         }
     });
 
@@ -364,7 +364,7 @@ int run_repl(const cli::Run& run,
         board = watch(**session);
         greet(window, **session, " · session " + std::to_string((*session)->id()));
     }
-    update_check.request_stop(); // cancels a check still in flight
+    update_check.request_stop(); // cancels a check or an update still in flight
     update_check.join();         // its banner line needs the screen still open
     (*session)->finish_background();
     if (auto closed = screen.close(); !closed) {

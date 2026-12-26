@@ -5,7 +5,7 @@ lol update
 ```
 The sections below say what changed; start at the version you have (`lol -v`) and read upwards.
 
-`lol update` checks the release signature, replaces the binary in place and keeps your config, your repos and your sessions. `lol.db` only moves forward: once a newer lol has opened it, keep using that one or a newer one.
+`lol update` checks the release signature, replaces the binary in place and keeps your config, your repos and your sessions. lol also does it by itself when you open it, within the major version you have ([how, and how to turn it off](trouble.md#update)). `lol.db` only moves forward: once a newer lol has opened it, keep using that one or a newer one.
 
 ## What stays the same
 These only break in a major version (2.0), never in a 1.x update ([decision 014](../decisions/014-v1-stability.md)):

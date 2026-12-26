@@ -13,9 +13,12 @@
 
 namespace lol::e2e {
 
-TempDir::TempDir(std::string_view prefix) {
-    const char* base = std::getenv("TMPDIR"); // NOLINT(concurrency-mt-unsafe): tests never setenv
-    std::string tmpl = std::format("{}/lol-e2e-{}-XXXXXX", base && *base ? base : "/tmp", prefix);
+TempDir::TempDir(std::string_view prefix, const std::filesystem::path& parent) {
+    const char* set = std::getenv("TMPDIR"); // NOLINT(concurrency-mt-unsafe): tests never setenv
+    const std::string base = !parent.empty()                  ? parent.string()
+                             : set != nullptr && *set != '\0' ? std::string{set}
+                                                              : "/tmp";
+    std::string tmpl = std::format("{}/lol-e2e-{}-XXXXXX", base, prefix);
     if (::mkdtemp(tmpl.data()) == nullptr) {
         // Test setup boundary: a test without its temp dir cannot run, so this throws.
         throw std::system_error(errno, std::generic_category(), "mkdtemp " + tmpl);

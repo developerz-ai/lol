@@ -78,8 +78,53 @@ TEST_CASE("passive check re-checks after an unreadable or future stamp", "[updat
     CHECK(f.http.requests().size() == 2);
 }
 
+TEST_CASE("what lol installs by itself: a release's own binary, within its major version",
+          "[update]") {
+    const test::TempDir tmp;
+    const auto exe = tmp.path() / "lol";
+    CHECK_FALSE(installs_itself("1.11.0-dev", "1.12.0", exe)); // built by hand
+    CHECK_FALSE(installs_itself("1.12.0-rc.1", "1.12.0", exe));
+    CHECK_FALSE(installs_itself("0.0.0-ci.7", "0.1.0", exe));
+    CHECK_FALSE(installs_itself("dev", "1.12.0", exe));
+    CHECK_FALSE(installs_itself("1.11.0", "2.0.0", exe)); // may break something (decision 014)
+    CHECK_FALSE(installs_itself("1.11.0", "1.12.0", "/usr/bin/lol"));
+    CHECK_FALSE(installs_itself("1.11.0", "1.12.0", tmp.path() / "gone" / "lol"));
+    CHECK_FALSE(installs_itself("1.11.0", "1.12.0", {})); // nobody knows where lol is
+    CHECK(installs_itself("1.11.0", "1.12.0", exe));
+}
+
+TEST_CASE("one try a day at installing a version, whatever came of it", "[update]") {
+    Fixture f;
+    BrokenKv broken;
+    // A try that cannot be noted would be made again at every start.
+    CHECK(take_try(f.options(), "0.4.0", broken).error().code == Code::io);
+
+    CHECK(take_try(f.options(), "0.4.0", f.kv).value());
+    CHECK_FALSE(take_try(f.options(), "0.4.0", f.kv).value());
+    f.now += 23h;
+    CHECK_FALSE(take_try(f.options(), "0.4.0", f.kv).value());
+    CHECK(take_try(f.options(), "0.4.10", f.kv).value()); // another one
+    CHECK_FALSE(take_try(f.options(), "0.4.10", f.kv).value());
+    f.now += 25h;
+    CHECK(take_try(f.options(), "0.4.10", f.kv).value());
+
+    REQUIRE(give_back_try(f.kv));
+    CHECK(take_try(f.options(), "0.4.10", f.kv).value());
+    CHECK_FALSE(take_try(f.options(), "0.4.10", f.kv).value());
+    CHECK(give_back_try(broken).error().code == Code::io);
+
+    f.now -= 48h; // the clock went back: the stamp is in the future
+    CHECK(take_try(f.options(), "0.4.10", f.kv).value());
+    for (const auto* unreadable : {"garbage", "0.4.10", "0.4.10 ", "0.4.10 soon", ""}) {
+        INFO(unreadable);
+        REQUIRE(f.kv.set(kTriedKey, unreadable));
+        CHECK(take_try(f.options(), "0.4.10", f.kv).value());
+    }
+}
+
 TEST_CASE("banner line and env opt-out", "[update]") {
     CHECK(banner_line("0.4.0") == "lol 0.4.0 available · lol update");
+    CHECK(installed_line("0.4.0") == "lol 0.4.0 installed · the next start has it");
     CHECK(!passive_check_disabled(nullptr));
     CHECK(!passive_check_disabled(""));
     CHECK(!passive_check_disabled("0"));

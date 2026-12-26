@@ -183,6 +183,33 @@ TEST_CASE("update refuses an unwritable directory with the sudo hint", "[update]
     CHECK(refused.error().fix.ends_with(R"(/o'\''brien'\''s $(bin)/lol' update)"));
 }
 
+TEST_CASE("an update that nobody typed stays within the major version", "[update]") {
+    // Whatever the REPL's check saw: the newest release may be another one by now.
+    Fixture f;
+    const FakeRelease major{.version = "1.0.0", .binary = test::fake_binary("1.0.0")};
+    major.publish(f.http, f.signer);
+    auto options = f.options();
+    options.unasked = true;
+    const auto refused = self_update(options, f.http);
+    REQUIRE_FALSE(refused.has_value());
+    CHECK(refused.error().code == Code::other_major);
+    CHECK(refused.error().fix == "lol update");
+    CHECK(f.http.requests().size() == 1); // before any download
+    f.untouched();
+
+    REQUIRE(self_update(f.options(), f.http).has_value()); // typed, it is what was asked for
+    CHECK(test::read_file(f.exe) == major.binary);
+}
+
+TEST_CASE("an update that nobody typed takes the next minor version", "[update]") {
+    Fixture f;
+    newer().publish(f.http, f.signer);
+    auto options = f.options();
+    options.unasked = true;
+    REQUIRE(self_update(options, f.http).has_value());
+    CHECK(test::read_file(f.exe) == newer().binary);
+}
+
 TEST_CASE("update refuses a package-managed binary", "[update]") {
     Fixture f;
     newer().publish(f.http, f.signer);

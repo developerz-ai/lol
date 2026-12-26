@@ -15,6 +15,7 @@
 #include <cctype>
 #include <cerrno>
 #include <charconv>
+#include <chrono>
 #include <csignal>
 #include <cstring>
 #include <format>
@@ -105,30 +106,6 @@ std::string shell_word(const std::string& path) {
 
 constexpr std::string_view kStagePrefix = ".lol.update.";
 
-// A `lol update` killed mid-way (kill -9, power loss) leaves its stage file: remove those whose
-// pid is gone or is ours. Another live pid is another update in flight and is left alone.
-void remove_stale_stages(const fs::path& dir) {
-    std::error_code ec;
-    for (const auto& entry : fs::directory_iterator(dir, ec)) {
-        const auto name = entry.path().filename().string();
-        if (!name.starts_with(kStagePrefix)) {
-            continue;
-        }
-        const std::string_view digits = std::string_view{name}.substr(kStagePrefix.size());
-        pid_t pid = 0;
-        const auto [end, perr] = std::from_chars(digits.data(), digits.data() + digits.size(), pid);
-        if (perr != std::errc{} || end != digits.data() + digits.size() || pid <= 0) {
-            continue;
-        }
-        // Our own pid: an earlier lol that had it died mid-update (a container restarts lol with
-        // the same low pid), and nobody else writes a file by this name.
-        if (pid == ::getpid() || (::kill(pid, 0) != 0 && errno == ESRCH)) {
-            ::unlink(entry.path().c_str());
-        }
-    }
-    // A directory we cannot list is reported by the open() that follows.
-}
-
 } // namespace
 
 std::expected<fs::path, Error> current_exe() {
@@ -177,6 +154,28 @@ std::expected<void, Error> check_writable(const fs::path& exe) {
               .message = std::format("cannot write {}: {}", dir.string(), errno_text(err)),
               .fix = err == EROFS ? "remount it read-write, or update lol where it is built from"
                                   : std::format("sudo {} update", shell_word(exe.string()))});
+}
+
+void remove_stale_stages(const fs::path& dir) {
+    std::error_code ec;
+    for (const auto& entry : fs::directory_iterator(dir, ec)) {
+        const auto name = entry.path().filename().string();
+        if (!name.starts_with(kStagePrefix)) {
+            continue;
+        }
+        const std::string_view digits = std::string_view{name}.substr(kStagePrefix.size());
+        pid_t pid = 0;
+        const auto [end, perr] = std::from_chars(digits.data(), digits.data() + digits.size(), pid);
+        if (perr != std::errc{} || end != digits.data() + digits.size() || pid <= 0) {
+            continue;
+        }
+        // Our own pid: an earlier lol that had it died mid-update (a container restarts lol with
+        // the same low pid), and nobody else writes a file by this name.
+        if (pid == ::getpid() || (::kill(pid, 0) != 0 && errno == ESRCH)) {
+            ::unlink(entry.path().c_str());
+        }
+    }
+    // A directory we cannot list is reported by the open() that follows.
 }
 
 std::expected<StagedBinary, Error> StagedBinary::write(const fs::path& dir,
@@ -245,7 +244,9 @@ smoke_test(const fs::path& binary, std::string_view version, std::chrono::millis
     const auto pid = proc::spawn({.exe = binary.string(),
                                   .argv = {binary.string(), "--version"},
                                   .env = {},
-                                  .out = write_end.get()},
+                                  .out = write_end.get(),
+                                  // Should this lol be killed meanwhile, nobody else ends it.
+                                  .ends_after = std::chrono::ceil<std::chrono::seconds>(timeout)},
                                  {});
     if (!pid) {
         return std::unexpected(smoke_error(binary, errno_text(pid.error())));

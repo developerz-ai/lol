@@ -3,6 +3,7 @@
 #include "lol/agent/user_work.hpp"
 #include "lol/app/check_list.hpp"
 #include "lol/app/log.hpp"
+#include "lol/app/new_release.hpp"
 #include "lol/app/reaper.hpp"
 #include "lol/app/stored_history.hpp"
 #include "lol/app/worktree.hpp"
@@ -309,7 +310,7 @@ std::expected<void, Error> Session::open_store() {
     }
     auto db = store::Db::open(paths_.db()); // creates ~/.lol when it is not there
     if (!db) {
-        return std::unexpected(setup_error(db.error().message, db.error().fix));
+        return std::unexpected(db_error(std::move(db.error())));
     }
     db_ = std::make_unique<store::Db>(std::move(*db));
     sweep_stale_locks(paths_.locks());
@@ -547,7 +548,7 @@ std::expected<void, Error> Session::open_net() {
     transport_ = std::make_unique<provider::NetTransport>(*http_client_);
     auto cache_db = store::Db::open(paths_.db());
     if (!cache_db) {
-        return std::unexpected(setup_error(cache_db.error().message, cache_db.error().fix));
+        return std::unexpected(db_error(std::move(cache_db.error())));
     }
     kv_cache_ = std::make_unique<DbKvCache>(std::move(*cache_db));
     catalog_ = std::make_unique<provider::Catalog>(*transport_, *kv_cache_, clock_);

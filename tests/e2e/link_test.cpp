@@ -1,10 +1,13 @@
 // LOL_LINK (contracts § 14): the second window of a REPL, which a program reads and writes while
 // somebody may sit at the terminal.
+#include "lol/store/db.hpp"
+
 #include "../../src/lol/os/fd.hpp"
 #include "support/repl.hpp"
 #include <fcntl.h>
 #include <unistd.h>
 
+#include <SQLiteCpp/Database.h>
 #include <boost/json/object.hpp>
 #include <boost/json/parse.hpp>
 #include <boost/json/serialize.hpp>
@@ -336,6 +339,23 @@ TEST_CASE("e2e: what the old session's agents still tell stands before the new o
     REQUIRE(kinds.size() >= 3);
     CHECK(std::vector<std::string>(kinds.end() - 3, kinds.end()) ==
           std::vector<std::string>{"session", "state", "bye"});
+}
+
+TEST_CASE("e2e: a /clear that a newer lol.db refuses is told through the link, whole", "[e2e]") {
+    Linked linked{ScriptedModel{kModel}};
+    auto& repl = linked.repl;
+    repl.start();
+    const auto path = repl.world().home() / ".lol" / "lol.db";
+    SQLite::Database{path.string(), SQLite::OPEN_READWRITE, 10'000}.exec(
+        std::format("PRAGMA user_version = {}", lol::store::schema_version() + 1));
+    linked.enter("/clear");
+    REQUIRE(repl.reads_until(60s, [&] { return !linked.said("notice", "text").empty(); }));
+    CHECK(linked.said("notice", "text").front() ==
+          std::format("/clear: {} has schema v{}, this lol knows up to v{} (fix: lol update)",
+                      path.string(),
+                      lol::store::schema_version() + 1,
+                      lol::store::schema_version()));
+    CHECK(repl.quit());
 }
 
 TEST_CASE("e2e: a terminal that dies under a run leaves no bye", "[e2e]") {

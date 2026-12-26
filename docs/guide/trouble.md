@@ -37,6 +37,7 @@ Most errors come with a `fix:` line. Try that first. For the rest, find what lol
 | `git is not installed` | lol works, but makes no branches, commits or pull requests: install `git` |
 | `cannot create …/.lol` | lol keeps its state in your home directory, and cannot write there (common in containers): `export HOME=…` to a directory you can write |
 | `database or disk is full` | free some space where `~/.lol` is: `df -h ~/.lol` |
+| `lol.db has schema v8, this lol knows up to v7` | a newer lol has used your `~/.lol`. The `fix:` line says what to do: `lol update`, or, when lol was updated while this window was open, leave it and start lol again. The session in the window goes on until then; only `/clear` and `/resume` are refused, and they name the command that does it in the new lol |
 | `lol.db is damaged` | run the `fix:` line it prints: it moves `lol.db` with its `-wal` and `-shm` into a new `~/.lol/broken-lol.db.*` directory, and lol starts a fresh one. You lose your sessions and the usage history, not your code |
 
 ## During a run
@@ -85,7 +86,18 @@ If lol crashed or does not start, run `lol bug "what went wrong"` in a shell ins
 ```bash
 lol update
 ```
-`lol -v` prints the version you have. lol looks for a new version once a day and shows a line when there is one. It never installs it by itself. Where lol was installed as root, the `fix:` line has the `sudo` command to run. `LOL_NO_UPDATE_CHECK=1` turns the check off. `lol update --pre` also takes test versions.
+`lol -v` prints the version you have. You rarely need the command: when you open lol, it looks for a new version, at most once a day, and installs it the same way. A line says so, and the session you are in goes on with the old one:
+```
+lol 1.12.0 installed · the next start has it
+```
+When the line is `lol 1.12.0 available · lol update` instead, the update is yours to run:
+
+- a new major version (2.0), which may change what you rely on;
+- a lol you built yourself, or a test version;
+- a lol from a package manager, or in a directory you cannot write: `lol update` prints the command to run;
+- lol tried and failed. Why is in `~/.lol/logs/lol.log`; it tries again a day later.
+
+`LOL_NO_UPDATE_CHECK=1` turns all of this off. `lol -p` never looks for a new version. `lol update --pre` also takes test versions.
 
 ## Remove
 ```bash

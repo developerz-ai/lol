@@ -260,15 +260,23 @@ public:
 
     [[nodiscard]] std::expected<void, Error> set(std::string_view key,
                                                  std::string_view value) override {
+        if (key == refused_) {
+            return std::unexpected(
+                Error{.code = Code::io, .message = "database is locked", .fix = {}});
+        }
         values_.insert_or_assign(std::string{key}, std::string{value});
         return {};
     }
+
+    // From now on `key` cannot be written.
+    void refuse(std::string_view key) { refused_ = key; }
 
     [[nodiscard]] const std::map<std::string, std::string, std::less<>>& values() const {
         return values_;
     }
 
 private:
+    std::string refused_;
     std::map<std::string, std::string, std::less<>> values_;
 };
 

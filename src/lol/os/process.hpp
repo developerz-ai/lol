@@ -130,7 +130,8 @@ struct Libc {
 
 [[nodiscard]] Libc libc();
 
-// The real path of the running binary, symlinks resolved; or why there is none.
+// The real path of the running binary, symlinks resolved; or why there is none. Where an update has
+// put another file in its place since, that one's.
 [[nodiscard]] std::expected<std::filesystem::path, std::string> executable();
 
 // Fills `out` (256 bytes at most) from the kernel's generator. False: a sandbox refused the call.

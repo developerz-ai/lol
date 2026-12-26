@@ -17,6 +17,7 @@ enum class Code : std::uint8_t {
     not_writable,    // the binary's directory is not writable
     io,              // a filesystem call failed
     smoke_failed,    // the new binary did not print the expected version
+    other_major,     // nobody asked for the update, and the release may break something
 };
 
 struct Error {

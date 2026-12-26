@@ -6,6 +6,7 @@
 #include "lol/app/kv_cache.hpp"
 #include "lol/app/log.hpp"
 #include "lol/app/model_hub.hpp"
+#include "lol/app/new_release.hpp"
 #include "lol/app/profiles.hpp"
 #include "lol/app/provider_fix.hpp"
 #include "lol/app/run.hpp"
@@ -148,8 +149,7 @@ public:
         auto cache_db = store::Db::open(paths->db()); // creates ~/.lol when it is not there
         auto kv_db = store::Db::open(paths->db());
         if (!cache_db || !kv_db) {
-            const auto& why = !cache_db ? cache_db.error() : kv_db.error();
-            return std::unexpected(setup_error(why.message, why.fix));
+            return std::unexpected(db_error(!cache_db ? cache_db.error() : kv_db.error()));
         }
         return std::unique_ptr<NetKit>(new NetKit(std::move(*cache_db), std::move(*kv_db)));
     }
@@ -566,6 +566,7 @@ int run_update(const cli::Update& command) {
     options.current_version = kVersion;
     options.exe = *exe;
     options.pre = command.pre;
+    options.unasked = config::process_env()(update::kUnaskedEnv).has_value();
     options.say = [](std::string_view line) { std::println(stderr, "{}", line); };
     auto outcome = update::self_update(options, http);
     if (!outcome) {
@@ -675,7 +676,7 @@ private:
 
 } // namespace
 
-std::optional<std::string> newer_release(const std::stop_token& stop) {
+std::optional<std::string> update_line(const std::stop_token& stop) {
     const std::string name{update::kNoCheckEnv};
     // NOLINTNEXTLINE(concurrency-mt-unsafe): read before any thread of lol writes the env
     if (update::passive_check_disabled(std::getenv(name.c_str()))) {
@@ -686,7 +687,8 @@ std::optional<std::string> newer_release(const std::stop_token& stop) {
         log::warn("update check: {}", paths.error().message);
         return std::nullopt;
     }
-    auto db = store::Db::open(paths->db());
+    // A check that finds lol.db busy waits for the next start; a REPL that closes waits for this.
+    auto db = store::Db::open(paths->db(), std::chrono::seconds{1});
     if (!db) {
         log::warn("update check: {}", db.error().message);
         return std::nullopt;
@@ -697,12 +699,11 @@ std::optional<std::string> newer_release(const std::stop_token& stop) {
     update::PassiveOptions options{};
     options.current_version = kVersion;
     options.now = std::chrono::system_clock::now();
-    auto newer = update::passive_check(options, kv, http);
-    if (!newer) {
-        log::warn("update check: {}", newer.error().message); // offline is normal: never shown
-        return std::nullopt;
+    const auto exe = update::current_exe();
+    if (!exe) {
+        log::warn("update: {}", exe.error().message); // then nothing is installed
     }
-    return *newer;
+    return new_release_line(options, exe.value_or(std::filesystem::path{}), kv, http, stop);
 }
 
 } // namespace lol::app

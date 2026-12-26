@@ -4,6 +4,7 @@
 #include <sys/resource.h>
 #include <sys/types.h>
 
+#include <chrono>
 #include <expected>
 #include <functional>
 #include <string>
@@ -58,6 +59,9 @@ struct Program {
     std::string cwd{}; // empty: lol's
     int out = -1;      // -1: /dev/null, like stdin
     int err = -1;
+    // Past it the kernel ends the program itself (SIGALRM), also when lol, which watches it, was
+    // killed. 0: no limit.
+    std::chrono::seconds ends_after{0};
 };
 
 // Starts `program` as the leader of a session of its own, and so of a process group, with no

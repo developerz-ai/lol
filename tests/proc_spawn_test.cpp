@@ -10,6 +10,7 @@
 
 #include <array>
 #include <cerrno>
+#include <chrono>
 #include <csignal>
 #include <string>
 #include <vector>
@@ -152,4 +153,14 @@ TEST_CASE("a program runs in the directory it was given", "[proc]") {
     out.close_write();
     CHECK(out.drain() == "/\n");
     CHECK(reap(*r) == 0);
+}
+
+TEST_CASE("a program given a time ends by itself, though who watched it is gone", "[proc]") {
+    const auto r = lol::proc::spawn({.exe = "/bin/sleep",
+                                     .argv = {"sleep", "30"},
+                                     .env = {},
+                                     .ends_after = std::chrono::seconds{1}},
+                                    {});
+    REQUIRE(r);
+    CHECK(reap(*r) == 128 + SIGALRM);
 }
