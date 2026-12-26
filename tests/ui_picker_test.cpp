@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <format>
+#include <utility>
 
 using namespace lol::ui;
 using namespace std::chrono_literals;
@@ -185,6 +186,42 @@ TEST_CASE("ui picker: in a window that shrank no key is taken for a row that is 
     const auto r = run_picker(screen, keys, picker, Style{});
     REQUIRE(r.has_value());
     CHECK(std::ranges::find(keys.shown, " ▸ " + items[*r]) != keys.shown.end());
+}
+
+TEST_CASE("ui picker: Enter takes the marked item, also when the window shrinks with that key",
+          "[ui]") {
+    // The mark is on an item, not on a row: what was marked when Enter was pressed is meant.
+    test::VtSink sink{24, 40};
+    auto options = opts(24, 40);
+    options.rest = 20ms;
+    Screen screen{sink, options};
+    REQUIRE(screen.open());
+    std::vector<std::string> items;
+    for (int i = 1; i <= 10; ++i) {
+        items.push_back(std::format("item {}", i));
+    }
+
+    struct ShrinksWithEnter final : KeySource {
+        test::VtSink& sink;
+        bool down = false;
+
+        explicit ShrinksWithEnter(test::VtSink& s) : sink{s} {}
+
+        std::expected<std::vector<Key>, Error> read(std::chrono::milliseconds /*wait*/) override {
+            if (!std::exchange(down, true)) {
+                return std::vector<Key>(9, key(KeyKind::down));
+            }
+            CHECK(std::ranges::contains(sink.vt().screen(), " ▸ item 10")); // the user saw it
+            sink.resize_untold(6, 40);
+            sink.tell();
+            return std::vector<Key>{key(KeyKind::enter)};
+        }
+    } keys{sink};
+
+    Picker picker{"pick", items};
+    const auto r = run_picker(screen, keys, picker, Style{});
+    REQUIRE(r.has_value());
+    CHECK(items[*r] == "item 10");
 }
 
 TEST_CASE("ui picker: options cannot drive the terminal", "[ui]") {
