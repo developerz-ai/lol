@@ -373,14 +373,17 @@ TEST_CASE("of two updates that end at once the second looks when the first is th
     const auto began_with = file_at(exe).value();
     auto slow = StagedBinary::write(dir.path(), "0.2.0").value();
     // The quicker one is between its look and its rename.
-    const int held = ::open(dir.path().c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    const int held = ::open(exe.c_str(), O_RDONLY | O_CLOEXEC);
     REQUIRE(::flock(held, LOCK_EX) == 0);
+    // Nobody can list the folder: that is enough for an update, and so for its lock.
+    std::filesystem::permissions(dir.path(), std::filesystem::perms{0300});
     auto ended = std::async(std::launch::async, [&] { return slow.commit(exe, began_with); });
     CHECK(ended.wait_for(std::chrono::milliseconds{200}) == std::future_status::timeout);
     test::write_file(dir.path() / "other", "0.3.0", 0755);
     std::filesystem::rename(dir.path() / "other", exe);
     ::close(held);
     const auto r = ended.get();
+    std::filesystem::permissions(dir.path(), std::filesystem::perms{0700});
     REQUIRE_FALSE(r.has_value());
     CHECK(r.error().code == Code::overtaken);
     CHECK(test::read_file(exe) == "0.3.0");

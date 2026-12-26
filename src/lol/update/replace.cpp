@@ -232,10 +232,11 @@ StagedBinary::~StagedBinary() {
 }
 
 std::expected<void, Error> StagedBinary::commit(const fs::path& target, const FileId& replaces) {
-    const os::Fd dir{::open(target.parent_path().c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC)};
-    // From the look to the rename nobody else's: of two updates one looks when the other is
-    // through. On a file system without locks only the look is left. Closed, `dir` gives it back.
-    while (dir && ::flock(dir.get(), LOCK_EX) != 0 && errno == EINTR) {
+    // From the look to the rename the file there is nobody else's: of two updates one looks when
+    // the other is through, and finds another file. On a file system without locks only the look is
+    // left. Closed, `old` gives the lock back.
+    const os::Fd old{::open(target.c_str(), O_RDONLY | O_CLOEXEC)};
+    while (old && ::flock(old.get(), LOCK_EX) != 0 && errno == EINTR) {
     }
     const auto there = file_at(target);
     if (!there) {
@@ -254,7 +255,8 @@ std::expected<void, Error> StagedBinary::commit(const fs::path& target, const Fi
     path_.clear();
     // So that a power cut now does not bring the old one back. The new one is in place whatever
     // this says (a network file system may refuse it), so a failure here is none of the update's.
-    if (dir) {
+    if (const os::Fd dir{
+            ::open(target.parent_path().c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC)}) {
         (void)::fsync(dir.get());
     }
     return {};
