@@ -28,6 +28,10 @@ namespace lol::tools::search {
 // Whether a pattern asks for text it has matched before: `(.)\1`, `\g{-1}`, `\k<name>`.
 [[nodiscard]] bool refers_back(std::string_view pattern);
 
+// Whether case is ignored for a part of a pattern only: `(?i:…)`, `(?-i)`, or a `(?i)` that is not
+// its start. An Alphabet folds the letters outside ASCII for all of it or for nothing.
+[[nodiscard]] bool ignores_case_in_part(std::string_view pattern);
+
 // For a pattern that refers back, matched where different characters may look the same (Alphabet):
 // whether finding nothing means that there is nothing, and a match whose groups are ASCII is a true
 // one. Not when something must not match (`(?!\1)`), gives nothing back (`(?>…)`, `\1*+`) or

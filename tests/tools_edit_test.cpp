@@ -882,6 +882,10 @@ TEST_CASE("edit: a regex never takes one character for another", "[tools][edit]"
         {"\u00c9\u00e9 \u00c9\u00f6\n", "(?i)(.)\\1", "# \u00c9\u00f6\n"},
         // More characters than there are bytes for: what the match holds must tell.
         {many, "(.)\\1", ""},
+        // Case ignored in a part of a pattern that refers back.
+        {"\u00c9\u00e9 oo\n", "(?i)(?-i)(.)\\1", ""},
+        {"\u00c9\u00e9 oo\n", "(.)(?i:\\1)", ""},
+        {"Oo oo\n", "(?i)(?-i)(.)\\1", "Oo #\n"},
         {many_and, "(['\"])x\\1", many + " # oo\n"},
         {many_and, "(.)\\1$", many + " 'x' #\n"},
         {many_and, "(o)(?!\\1)", ""},                    // no match says nothing here

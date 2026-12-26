@@ -1,5 +1,14 @@
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  utimesSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import {
@@ -87,6 +96,12 @@ describe('configure', () => {
     expect(there.calls).toEqual([]);
     // Another clone's bin/doctor --prune sees no build dir of ours, only this.
     expect(readdirSync(tree)).toEqual([TREE_USED]);
+    // Each later build says so again, one that configures nothing too: it goes by the age.
+    const old = new Date(Date.now() - 30 * 86_400_000);
+    utimesSync(join(tree, TREE_USED), old, old);
+    await configure(harness(there), root, 'asan', compiler);
+    expect(there.calls).toEqual([]);
+    expect(Date.now() - statSync(join(tree, TREE_USED)).mtimeMs).toBeLessThan(86_400_000);
     rmSync(tree, { recursive: true });
     const gone = fakeRunner(() => ({}));
     await configure(harness(gone), root, 'asan', compiler);

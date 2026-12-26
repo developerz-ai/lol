@@ -283,6 +283,34 @@ std::string hides(std::string_view word) {
                        word);
 }
 
+// Goes past the functions that the stops are.
+bool passes_by(std::string_view program) {
+    return program == "command" || program == "builtin" || program == "exec";
+}
+
+// Does `w` run a commit or a push, by itself or through a program like `timeout`?
+bool runs_stop(const Words& w) {
+    const auto i = program_index(w);
+    return i < w.size() && (basename(w[i]) == "git" || runs_its_words(basename(w[i]))) &&
+           !stop_in(w, i).empty();
+}
+
+// `w` as it is when the shell finds git behind a variable or a `"$(…)"` that names its program.
+Words as_git(Words w) {
+    if (const auto k = command_index(w); k < w.size() && in_variable(w[k])) {
+        w[k] = "git";
+    }
+    return w;
+}
+
+// Is command `at` what stands behind an unquoted `$(…)` that may be git: `$(which git) push`?
+bool behind_git(const Parsed& parsed, std::size_t at) {
+    Words w{"git"};
+    w.insert(w.end(), parsed.commands[at].begin(), parsed.commands[at].end());
+    return parsed.brackets[at].contains(')') && w.size() > 1 &&
+           (w[1].starts_with('-') || w[1] == "commit" || w[1] == "push") && runs_stop(w);
+}
+
 // Is a function of the line that runs what it is given (`run() { command "$@"; }`) given a commit
 // or a push?
 bool hands_on_stop(const Parsed& parsed) {
@@ -290,9 +318,16 @@ bool hands_on_stop(const Parsed& parsed) {
     runners.learn(parsed);
     const auto hands_on = [&runners](const Words& w) {
         const auto called = std::span(w).subspan(command_index(w));
-        return runners.calls(Words(called.begin(), called.end())) &&
-               (std::ranges::contains(called, "commit") || std::ranges::contains(called, "push"));
+        const auto lines = runners.called(Words(called.begin(), called.end()));
+        return std::ranges::any_of(lines, [](const std::string& line) {
+            return std::ranges::any_of(simple_commands(line), runs_stop, as_git);
+        });
     };
+    for (std::size_t at = 0; at < parsed.commands.size(); ++at) {
+        if (behind_git(parsed, at)) {
+            return true;
+        }
+    }
     return std::ranges::any_of(parsed.commands, hands_on) ||
            std::ranges::any_of(parsed.inside, [&](const std::string& line) {
                return std::ranges::any_of(simple_commands(line), hands_on);
@@ -315,6 +350,19 @@ void find_stops(std::string_view command,
         if (!parsed.inside[at].empty() && depth < kDeepest) { // in a subshell, functions and all
             find_stops(parsed.inside[at], depth + 1, names, known, found);
         }
+        if (behind_git(parsed, at)) {
+            found.maybe.emplace_back("git");
+            for (std::size_t p = 0; p < at; ++p) { // `command $(which git) push`
+                const auto& before = parsed.commands[p];
+                const auto k = parsed.cut[p] ? program_index(before) : before.size();
+                if (k < before.size() && passes_by(before[k])) {
+                    found.hidden = hides(before[k]);
+                } else if (k < before.size() && runs_its_words(basename(before[k])) &&
+                           can_name(before[k])) {
+                    found.maybe.push_back(before[k]);
+                }
+            }
+        }
         const auto i = program_index(w);
         if (i >= w.size() || !out.refusal.empty()) {
             continue;
@@ -325,7 +373,7 @@ void find_stops(std::string_view command,
             find_stops(inner_line(parsed, at, i), depth + 1, {}, known, found);
             continue;
         }
-        const bool passes = program == "command" || program == "builtin" || program == "exec";
+        const bool passes = passes_by(program);
         const bool runner = passes || runs_its_words(program);
         for (auto k = i; k < (runner ? w.size() : i + 1); ++k) {
             const auto line = inner_line(parsed, at, k);
@@ -366,11 +414,9 @@ void find_stops(std::string_view command,
             if (!g && k == i) {
                 found.maybe.emplace_back("git");
             } else if (passes || !can_name(w[i])) { // `command git $c` goes past every stop
-                const auto then = words.subspan(std::min(k + 1, w.size()));
-                const bool stops = positional(g ? g->sub : w[k])
-                                       ? hands_on_stop(parsed)
-                                       : g || std::ranges::contains(then, "push") ||
-                                             std::ranges::contains(then, "commit");
+                const Words called(w.begin() + static_cast<std::ptrdiff_t>(k), w.end());
+                const bool stops = positional(g ? g->sub : w[k]) ? hands_on_stop(parsed)
+                                                                 : g || runs_stop(as_git(called));
                 if (stops) { // else it runs another program: `command -v $tool`
                     found.hidden = hides(w[i]);
                 }

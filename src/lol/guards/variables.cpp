@@ -158,18 +158,29 @@ bool holds_argument(std::string_view word) {
     return false;
 }
 
-// The names that `word` has the shell fill in, but for those it has another value ready for:
-// `${x:-y}`.
-void names_read(std::string_view word, Names& names) {
+// The names that a word has the shell fill in.
+struct Reads {
+    Names all{};
+    Names bare{};  // where one that nobody set is nothing: `$x`, but not `${x:-y}`
+    Names given{}; // it sets them if nobody did: `${x:=y}`
+};
+
+void names_read(std::string_view word, Reads& reads) {
     for (auto at = word.find('$'); at != word.npos; at = word.find('$', at + 1)) {
         const bool braced = word.substr(at + 1).starts_with('{');
         const auto rest = word.substr(at + (braced ? 2 : 1));
         const auto name = rest.substr(
             0, static_cast<std::size_t>(std::ranges::find_if_not(rest, named) - rest.begin()));
-        const auto then = rest.substr(name.size());
-        const bool ready = braced && !then.empty() && std::string_view(":-=+?").contains(then[0]);
-        if (!name.empty() && !ready) {
-            names.emplace(name);
+        if (name.empty()) {
+            continue;
+        }
+        auto then = rest.substr(name.size());
+        then.remove_prefix(then.starts_with(':') ? 1 : 0);
+        reads.all.emplace(name);
+        if (!braced || then.empty() || !std::string_view("-=+?").contains(then[0])) {
+            reads.bare.emplace(name);
+        } else if (then[0] == '=') {
+            reads.given.emplace(name);
         }
     }
 }
@@ -199,9 +210,20 @@ Names names_set(const Words& w, std::size_t i) {
     return name.empty() || std::ranges::contains(kGive, name) ? names_given(w) : Names{};
 }
 
+// Is command `at` in a list that goes into the background as a whole (`S=x && y &`), a shell of its
+// own?
+bool in_background(const Parsed& parsed, std::size_t at) {
+    while (at < parsed.links.size() && parsed.links[at] != Link::next &&
+           parsed.links[at] != Link::background) {
+        ++at;
+    }
+    return at < parsed.links.size() && parsed.links[at] == Link::background;
+}
+
 // The names that a line sets, but reads where it may not have done so yet: `[ -d x ] && D=x; rm
-// -rf "out/$D"`, `rm $F; F=x`. A function's body is read as if all of the line had run.
-Names read_early(const Parsed& parsed, const std::filesystem::path& cwd) {
+// -rf "out/$D"`, `rm $F; F=x`. When a function runs nobody knows here: a name that it reads or
+// sets counts as read early, but not as one that may be nothing.
+Reads read_early(const Parsed& parsed, const std::filesystem::path& cwd) {
     static constexpr std::array<std::string_view, 6> kOnlyLook{
         "echo", "printf", "test", "[", "[[", "case"};
     // A bit for each name, by its number: a long line copies very many of these. One that gets no
@@ -215,9 +237,10 @@ Names read_early(const Parsed& parsed, const std::filesystem::path& cwd) {
     Blocks<Sure> blocks;
     std::vector<Sure> here(1); // what is set for sure by now, on each way that may lead here
     std::vector<Sure> stayed;  // and on the one where the `&&` before it did not go on
-    Names early;
+    Sure behind;               // what is set until the `&` that this list ends in
+    Reads early;
     Names all;
-    Names called;        // set in a function: nobody knows here when it is called
+    Names called;        // set in a function
     bool goes_on = true; // nothing before the next `&&` can fail: `cd <a directory> && S=x`
     for (std::size_t at = 0; at < parsed.commands.size(); ++at) {
         const auto before = at > 0 ? parsed.links[at - 1] : Link::next;
@@ -234,16 +257,21 @@ Names read_early(const Parsed& parsed, const std::filesystem::path& cwd) {
         const auto& w = parsed.commands[at];
         const auto i = command_index(w);
         const bool looks = i < w.size() && std::ranges::contains(kOnlyLook, w[i]);
-        if (!blocks.in_function() && (!looks || !parsed.inside[at].empty())) {
-            Names read;
+        if (!looks || !parsed.inside[at].empty()) {
+            Reads read;
             for (std::size_t k = 0; k < w.size(); ++k) {
                 if (parsed.expands[at][k]) {
                     names_read(w[k], read);
                 }
             }
-            std::ranges::copy_if(read,
-                                 std::inserter(early, early.end()),
-                                 [&](const std::string& name) { return !is_set(sure, name); });
+            for (const auto& name : read.all) {
+                if (!is_set(sure, name)) {
+                    early.all.insert(name);
+                    if (read.bare.contains(name) && !blocks.in_function()) {
+                        early.bare.insert(name);
+                    }
+                }
+            }
         }
         const auto set = names_set(w, i);
         all.merge(names_given(std::span(w).first(i)));
@@ -263,18 +291,26 @@ Names read_early(const Parsed& parsed, const std::filesystem::path& cwd) {
         goes_on = goes_on && !opens &&
                   ((i == w.size() && !parsed.cut[at] && parsed.inside[at].empty()) ||
                    (to && std::filesystem::is_directory(*to, ec)));
-        if (opens || (before != Link::or_else && before != Link::pipe)) {
+        if (opens || (before != Link::or_else && before != Link::pipe && !parsed.pipes(at))) {
             for (const auto& name : set) {
-                if (numbered.size() < kMostTexts || numbered.contains(name)) {
-                    sure.set(numbered.try_emplace(name, numbered.size()).first->second);
+                if (numbered.size() == kMostTexts && !numbered.contains(name)) {
+                    continue;
                 }
+                const auto bit = numbered.try_emplace(name, numbered.size()).first->second;
+                if (!sure.test(bit) && in_background(parsed, at)) {
+                    behind.set(bit);
+                }
+                sure.set(bit);
             }
+        }
+        if (parsed.links[at] == Link::background) {
+            sure &= ~behind;
+            behind.reset();
         }
         here.assign(1, sure);
     }
-    std::erase_if(early, [&](const std::string& name) {
-        return !all.contains(name) || called.contains(name);
-    });
+    std::erase_if(early.all, [&](const std::string& name) { return !all.contains(name); });
+    std::erase_if(early.bare, [&](const std::string& name) { return called.contains(name); });
     return early;
 }
 
@@ -329,11 +365,13 @@ void Variables::learn(const Parsed& parsed, const std::filesystem::path& cwd) {
             w, [](const auto& word) { return std::ranges::contains(kAgain, word); });
     });
     // What such a name held before the line, or nothing.
-    for (const auto& name : read_early(parsed, cwd)) {
-        if (!known_.contains(name)) {
-            auto held = value_of(name, cwd);
-            add(name, held.values.empty() ? Filled{.values = {""}} : std::move(held));
+    const auto early = read_early(parsed, cwd);
+    for (const auto& name : early.all) {
+        auto held = value_of(name, cwd);
+        if (known_.contains(name) || (held.values.empty() && !early.bare.contains(name))) {
+            continue;
         }
+        add(name, held.values.empty() ? Filled{.values = {""}} : std::move(held));
     }
     for (int round = 1; learn_once(parsed, cwd, again) && again; ++round) {
         if (round == kRounds) {
@@ -392,6 +430,13 @@ bool Variables::learn_once(const Parsed& parsed, const std::filesystem::path& cw
             if (const auto plus = word.find("+=");
                 plus != word.npos && is_assignment(word.substr(0, plus) + "=")) {
                 learned(word.substr(0, plus), unknown); // `S+=x`
+            }
+            if (word.contains("${") && word.contains('=')) {
+                Reads reads;
+                names_read(word, reads);
+                for (const auto& given : reads.given) {
+                    learned(given, unknown); // `: "${S:=x}"`
+                }
             }
         }
         if ((name == "for" || name == "select") && i + 2 < w.size() && w[i + 2] == "in") {
@@ -515,7 +560,12 @@ Variables::Filled Variables::filled(std::string_view word, const std::filesystem
             }
             word.remove_prefix(braced ? then.size() + 1 : 0);
             more = value_of(name, dir);
-            then.remove_prefix(then.starts_with(':') ? 1 : 0);
+            if (then.starts_with(':')) {
+                then.remove_prefix(1);
+                if (!more.cut && (then.starts_with('-') || then.starts_with('?'))) {
+                    std::erase(more.values, ""); // of an empty one the shell makes the other
+                }
+            }
             if (then.starts_with('-')) {
                 auto otherwise = filled(then.substr(1), dir);
                 std::ranges::move(otherwise.values, std::back_inserter(more.values));

@@ -102,7 +102,7 @@ TEST_CASE("app checks: a check that was red as the run found it is not the run's
     r.trees->put("notes.txt", "the user's, not committed");
     const auto broken = [&r] {
         r.facts->look({});
-        return for_judge(r.facts->checks()).at(0).broken_here;
+        return for_judge(r.facts->checks()).at(0).broken == Names{"make test"};
     };
     const auto check = [&r](bool green) {
         r.end(r.start("bash", {{"command", "make test"}}),
@@ -570,22 +570,23 @@ TEST_CASE("app checks: the judge gets each call by its whole line, with the wors
     CHECK(facts[2].tree == Tree::unknown);
     CHECK(facts[2].detail == "a changed meanwhile");
     // One that the run broke is not forgotten for another of the line, whichever comes first.
-    const auto red = [](Still still, bool broken) {
+    const auto red = [](std::string command, Still still, bool broken) {
         return CheckList::Check{
-            .command = "make",
+            .command = command,
+            .whole = command,
             .line = "make a; make b",
             .exit = 2,
             .standing = {.still = still, .files = {"a"}, .broken_here = broken}};
     };
-    const std::vector<CheckList::Check> broken_first{red(Still::changed, true),
-                                                     red(Still::changed, false)};
-    CHECK(for_judge(broken_first).at(0).broken_here);
-    const std::vector<CheckList::Check> broken_last{red(Still::unknown, false),
-                                                    red(Still::changed, true)};
-    CHECK(for_judge(broken_last).at(0).broken_here);
-    const std::vector<CheckList::Check> neither{red(Still::changed, false),
-                                                red(Still::unknown, false)};
-    CHECK_FALSE(for_judge(neither).at(0).broken_here);
+    const std::vector<CheckList::Check> broken_first{red("make a", Still::changed, true),
+                                                     red("make b", Still::changed, false)};
+    CHECK(for_judge(broken_first).at(0).broken == Names{"make a"});
+    const std::vector<CheckList::Check> broken_last{red("make a", Still::unknown, false),
+                                                    red("make b", Still::changed, true)};
+    CHECK(for_judge(broken_last).at(0).broken == Names{"make b"});
+    const std::vector<CheckList::Check> neither{red("make a", Still::changed, false),
+                                                red("make b", Still::unknown, false)};
+    CHECK(for_judge(neither).at(0).broken.empty());
 }
 
 namespace {

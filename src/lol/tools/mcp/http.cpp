@@ -37,13 +37,12 @@ using std::chrono::milliseconds;
 
 namespace {
 
-// A configured value shorter than this is not redacted: it would hit common words.
+// A configured value shorter than this is not treated as a secret (it would redact common words).
 constexpr std::size_t kMinSecret = 4;
 constexpr std::string_view kRedacted = "[redacted]";
 // How long the notifications/cancelled for an abandoned request may take.
 constexpr auto kCancelNotice = milliseconds(2'000);
 constexpr std::int64_t kInvalidParams = -32602;
-constexpr std::size_t kMaxReason = 600; // of the server's words about them
 
 bool iequals(std::string_view a, std::string_view b) {
     return std::ranges::equal(a, b, [](char x, char y) {
@@ -67,13 +66,12 @@ std::string endpoint_label(const ServerConfig& c) {
     return std::format("{} ({}{})", c.name, url.substr(0, host_at), authority);
 }
 
-// Every configured value that may carry a credential, also those too short to redact: header values
-// (and the token after a scheme word like "Bearer"), env values, and the URL's userinfo and query
-// values.
+// Every configured value that may carry a credential: header values (and the token after a
+// scheme word like "Bearer"), env values, and the URL's userinfo and query values.
 std::vector<std::string> secrets_of(const ServerConfig& c) {
     std::vector<std::string> out;
     const auto keep = [&out](std::string_view v) {
-        if (!v.empty()) {
+        if (v.size() >= kMinSecret) {
             out.emplace_back(v);
         }
     };
@@ -104,8 +102,7 @@ std::vector<std::string> secrets_of(const ServerConfig& c) {
     // segment.
     keep(url);
     if (const auto scheme = url.find("://"); scheme != std::string_view::npos) {
-        if (const auto path = url.find('/', scheme + 3);
-            path != std::string_view::npos && url.size() - path >= kMinSecret) {
+        if (const auto path = url.find('/', scheme + 3); path != std::string_view::npos) {
             keep(url.substr(path));
         }
     }
@@ -248,16 +245,13 @@ public:
                 on_notification_(in->method, in->params);
             } else if (in->kind == Incoming::Kind::response && id_of(in->id) == id) {
                 if (in->error) {
-                    // The server's own text is not forwarded: it may echo a credential that no
+                    // The server's own text is never forwarded: it may echo a credential that no
                     // redaction can recognise (a short token, a derived value). Code and method.
-                    // But for what is wrong with the arguments, those the agent sent itself, where
-                    // no configured value is that short.
                     auto error = *in->error;
-                    const auto why = redact(std::move(error.message));
-                    error.message =
-                        error.code == kInvalidParams && redacts_all() && !why.empty()
-                            ? std::format("{}: {}", method, utf8_prefix(why, kMaxReason))
-                            : method;
+                    error.message = error.code == kInvalidParams
+                                        ? method + ": the server refused the arguments, compare "
+                                                   "them with the tool's schema"
+                                        : method;
                     answer = std::unexpected(std::move(error));
                 } else {
                     answer = std::move(in->result);
@@ -351,19 +345,12 @@ private:
     // server's error message) has every configured credential replaced.
     [[nodiscard]] std::string redact(std::string text) const {
         for (const auto& secret : secrets_) {
-            if (secret.size() < kMinSecret) {
-                break; // longest first
-            }
             for (auto at = text.find(secret); at != std::string::npos;
                  at = text.find(secret, at + kRedacted.size())) {
                 text.replace(at, secret.size(), kRedacted);
             }
         }
         return text;
-    }
-
-    [[nodiscard]] bool redacts_all() const {
-        return std::ranges::all_of(secrets_, [](const auto& s) { return s.size() >= kMinSecret; });
     }
 
     [[nodiscard]] web::Headers base_headers() const {

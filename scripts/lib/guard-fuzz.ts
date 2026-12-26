@@ -213,6 +213,10 @@ export function commandOf(next: () => number): string {
       // A name that the line sets later, not for sure, or takes away again.
       `${pick(['test -f gone && unset MINE;', 'MINE=out;', 'unset MINE;'])} rm -rf "$MINE"`,
       `rm -rf "$MINE"; MINE=${a}`,
+      `${pick(['test -f gone &&', 'true &&', 'unset MINE;'])} MINE=out; rm -rf "\${MINE${pick([':-', '-', ':=', '=', ':?'])}${a}}"`,
+      `${pick(['MINE=out &', 'MINE=out && true &', 'MINE=out | cat;', '(MINE=out);'])} rm -rf "$MINE"`,
+      `for i in 1 2; do d=${a} && rm -rf "src/$d" & done; wait`,
+      `go() { ${pick(['MINE=out', 'rm -rf "$MINE"'])}; }; test -f gone && MINE=out; go; rm -f "\${MINE:-x}"`,
       `${pick(['test -f gone &&', 'test -f gone ||', 'true &&'])} MINE=${a}; rm -rf "$MINE"`,
       `if test -f gone; then d=${a}; fi; rm -rf "src/$d"`,
       `test -d src && for d in x ${a}; do rm -rf "src/$d"; done`,
@@ -220,6 +224,7 @@ export function commandOf(next: () => number): string {
       `rm -rf "src/$(seq ${pick(['2', '3 1', '0', '-1 -1'])})"`,
       `ls -d ${a} | git checkout-index -f --stdin`,
       `ls -d ${a} | xargs git checkout-index -f`,
+      `git checkout-index -f ${pick(['-a', a])} --prefix=${pick(['./', 'src/../', '$ROOT/', '../repo/', '../', 'out/', 'src/', '/work/x/', ''])}`,
       // A program that the line names elsewhere.
       `RM='rm -rf'; $RM ${a}`,
       `G=git; $G ${pick(['checkout --', 'clean -fd', 'restore'])} ${a}`,

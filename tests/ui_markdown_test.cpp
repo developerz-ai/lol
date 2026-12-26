@@ -456,6 +456,43 @@ TEST_CASE("ui markdown: a table's row whose last cells are empty ends in no blan
     }
 }
 
+TEST_CASE("ui markdown: a link by reference stands as typed, and so does its address", "[ui]") {
+    // What refers to it is out long before the definition: in a stream there are none.
+    static constexpr std::string_view kText =
+        "See [the guide][1].\n\n- [guide][ref]\n- [ref]: https://example.com/in\n- c\n"
+        "  - [n]: https://example.com/deep\n  - d\n\nThe end.\n\n"
+        "[1]: https://example.com/guide\n[2]: https://example.com/b\nThat is all.\n\n"
+        "> [3]: <https://example.com/q> \"t\"\n\n- code\n\n  ```\n  [4]: x\n  ```\n";
+    for (const std::size_t chunk : {1UZ, 5UZ, 7UZ, 60UZ, 4096UZ}) {
+        INFO("chunks of " << chunk);
+        CHECK(stream_all(kText, chunk, 80, Style{}) == V{"See [the guide][1].",
+                                                         "",
+                                                         "• [guide][ref]",
+                                                         "• [ref]: https://example.com/in",
+                                                         "• c",
+                                                         "  • [n]: https://example.com/deep",
+                                                         "  • d",
+                                                         "",
+                                                         "The end.",
+                                                         "",
+                                                         "[1]: https://example.com/guide",
+                                                         "[2]: https://example.com/b",
+                                                         "That is all.",
+                                                         "",
+                                                         "│ [3]: https://example.com/q \"t\"",
+                                                         "",
+                                                         "• code",
+                                                         "",
+                                                         "[4]: x"});
+    }
+    MarkdownStream stream{80, Style{}};
+    (void)stream.feed("a\n\n[1]: https://exam");
+    CHECK(stream.preview() == V{"", "[1]: https://exam"});
+    // Text that is there as a whole has the link.
+    CHECK(render_markdown("[a][1]\n\n[1]: https://example.com\n", 80, Style{}) ==
+          V{"a (https://example.com)"});
+}
+
 TEST_CASE("ui markdown: a long code block is never held or rendered again", "[ui]") {
     MarkdownStream stream{80, Style{.color = true}};
     std::size_t lines = stream.feed("```cpp\n").size();

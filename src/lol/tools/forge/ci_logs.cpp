@@ -404,8 +404,11 @@ asio::awaitable<ToolResult> pr_logs_action(const Args& args, Ctx& ctx) {
     const auto tail = std::max<std::size_t>(100 / share, 15);
     for (const auto& job : jobs) {
         // The job id keeps names that sanitize alike (`lint (a)`, `lint [a]`) apart.
-        const auto path =
-            dir / std::format("{}-{}-{}.log", job.run_id, job.id, safe_name(job.name));
+        const auto path = dir / std::format("{}-{}-{}{}.log",
+                                            job.run_id,
+                                            job.id,
+                                            safe_name(job.name),
+                                            job.over ? "" : "-so-far");
         // The log of a job that is over never changes, and a re-run has an id of its own.
         std::expected<std::string, std::string> log = std::unexpected(std::string());
         if (job.over) {
@@ -430,8 +433,9 @@ asio::awaitable<ToolResult> pr_logs_action(const Args& args, Ctx& ctx) {
                 unsaved = w.error();
             }
         }
-        out +=
-            unsaved.empty() ? "\nfull log: " + path.string() : "\nfull log not saved: " + unsaved;
+        const std::string_view what = job.over ? "full log" : "log so far";
+        out += unsaved.empty() ? std::format("\n{}: {}", what, path.string())
+                               : std::format("\n{} not saved: {}", what, unsaved);
     }
     co_return ok(out + elsewhere);
 }

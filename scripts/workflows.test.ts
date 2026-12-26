@@ -864,11 +864,6 @@ esac`,
 
     const major = jobBody(release, 'major');
     expect(major).toContain('needs: [verify, verify-macos]');
-    // Two tags at once: one moves v1 and the latest, then the other; never one between the two steps
-    // of the other. The older one that comes second is refused by git (ci/release-major.sh).
-    expect(major).toMatch(
-      /\n {4}concurrency:\n {6}group: release-major\n {6}cancel-in-progress: false\n/,
-    );
     expect(major.indexOf('ci/release-major.sh')).toBeLessThan(major.indexOf('--latest'));
     expect(major).toContain(
       'gh release edit "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --latest',
@@ -884,6 +879,16 @@ esac`,
       expect(jobBody(release, 'old-update')).toContain(`{ target: ${target}, runner: `);
     expect(jobBody(release, 'publish')).toContain('needs: [old-update, bench]');
     expect(jobBody(release, 'verify-macos')).toContain('runner: [macos-15, macos-26]');
+  });
+
+  // Failure first: two tags passed their preflights before either was out, and the `verify` of the
+  // lower one updated to the higher one.
+  test('release.yml: one tag at a time, from its preflight to the latest; nothing cancels one that runs', () => {
+    const { concurrency } = Bun.YAML.parse(release) as { concurrency: Record<string, string> };
+    expect(concurrency).toEqual({
+      group: `release-${expr("startsWith(github.ref, 'refs/tags/') && 'tags' || github.ref")}`,
+      'cancel-in-progress': expr("github.event_name == 'pull_request'"),
+    });
   });
 
   test('release.yml: preflight is the first job of a tag; everything else waits on it', () => {

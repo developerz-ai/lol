@@ -395,18 +395,30 @@ bool same_word(std::string_view one, std::string_view other) {
             (ending == "es" || ending == "d" || ending == "ed" || ending == "ing"));
 }
 
-// The thing itself, without the reason: `PDF export · it needs a browser`, `PDF export, no browser
-// here`; all of `Linux, macOS and Windows`.
-std::set<std::string> thing(const Owed& owed) {
-    std::string_view what = owed.what;
-    if (const auto head = what.find(": "); owed.kind == Owed::Kind::warned && head < 16) {
-        what.remove_prefix(head + 2); // `Warning: `
-    }
+// The thing deferred, without the reason: `PDF export · it needs a browser`, `PDF export, no
+// browser here`; all of `Linux, macOS and Windows`.
+std::set<std::string> thing(std::string_view what) {
     for (const std::string_view then : {" · ", ": ", " because ", " (", " — "}) {
         what = what.substr(0, what.find(then));
     }
     auto first = meaning(what.substr(0, what.find(", ")));
     return first.size() > 1 ? first : meaning(what);
+}
+
+// `Warning: Do not **stop** it!` → `do not stop it`.
+std::string bare_words(std::string_view warning) {
+    if (const auto head = warning.find(": "); head < 16) {
+        warning.remove_prefix(head + 2);
+    }
+    std::string out;
+    for (const char c : folded(warning)) {
+        if (letter(c) || digit(c) || c == '_' || static_cast<unsigned char>(c) >= 0x80) {
+            out += c;
+        } else if (!out.empty() && out.back() != ' ') {
+            out += ' ';
+        }
+    }
+    return out.substr(0, out.find_last_not_of(' ') + 1);
 }
 
 // Four of five of `words` are in `text`.
@@ -418,29 +430,22 @@ bool has(const std::set<std::string>& words, std::string_view text) {
     return !words.empty() && static_cast<std::size_t>(shared) * 5 >= words.size() * 4;
 }
 
-bool says_no(std::string_view text) {
-    const auto words = std::format(" {} ", folded(text));
-    return words.contains(" not ") || words.contains("n't ") || words.contains(" never ") ||
-           words.contains(" no ");
-}
-
 // Whether a later text speaks of it: in one sentence. Not in one under `Verified`, where a test of
 // something else has the same words; one word alone is no more than a mention, but where the text
-// defers it, too. A warning goes only for a warning of the same: the advice it warns against has
-// its words as well. What is wrongly not found costs a line, which claims nothing; what is wrongly
-// found would be lost.
+// defers it, too. A warning goes only for the same one, word for word: other advice, and its very
+// opposite, has its words as well. What is wrongly not found costs a line, which claims nothing;
+// what is wrongly found would be lost.
 bool speaks_of(const Told& later, const Owed& owed) {
     if (owed.kind == Owed::Kind::variable) {
         return std::ranges::any_of(later.sentences,
                                    [&](const Sentence& s) { return names(s.says, owed.what); });
     }
-    const auto words = thing(owed);
     if (owed.kind == Owed::Kind::warned) {
         return std::ranges::any_of(later.owed, [&](const Owed& now) {
-            return now.kind == owed.kind && says_no(now.what) == says_no(owed.what) &&
-                   has(words, now.what);
+            return now.kind == owed.kind && bare_words(now.what) == bare_words(owed.what);
         });
     }
+    const auto words = thing(owed.what);
     return std::ranges::any_of(later.sentences, [&](const Sentence& sentence) {
         return sentence.section != "Verified" &&
                (words.size() > 1 || sentence.section == "Deferred") &&

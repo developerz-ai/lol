@@ -48,6 +48,23 @@ public:
                "export GIT_AUTHOR_DATE='{0}' GIT_COMMITTER_DATE='{0}'; {1}", ago(), command));
     }
 
+    // I sign what I commit, and have git say so in each log it prints. A script in gpg's place.
+    void signs() const {
+        sh("me", R"sh(cat > ../signer << 'end' && chmod +x ../signer
+#!/bin/sh
+case "$*" in
+*--verify*) echo 'gpg: Good signature' >&2 ;;
+*)
+    cat > /dev/null
+    printf '\n[GNUPG:] SIG_CREATED \n' >&2
+    printf -- '-----BEGIN PGP SIGNATURE-----\n\nx\n-----END PGP SIGNATURE-----\n'
+    ;;
+esac
+end
+git config gpg.program "$PWD/../signer" && git config user.signingkey k &&
+    git config commit.gpgsign true && git config log.showSignature true)sh");
+    }
+
     // The run starts: what the tree holds now is mine.
     void starts(std::chrono::system_clock::time_point at = std::chrono::system_clock::now()) {
         start_.commit = said("me", "git rev-parse HEAD");
@@ -393,6 +410,21 @@ TEST_CASE("loosened: a branch rebased from another one", "[app][slow]") {
     SECTION("from a branch with work of its own") {
         team.run("git switch -q -c third && " + expects('b', 3, 5) +
                  " && git fetch -q && git rebase -q origin/main fix");
+    }
+    CHECK(team.rows() == kOneOfA);
+}
+
+TEST_CASE("loosened: the signatures git shows in a log are no commits", "[app][slow]") {
+    Team team;
+    team.signs();
+    team.starts();
+    team.mate(expects('a', 8, 80));
+    team.run("git switch -q -c fix && " + expects('a', 3, 5));
+    REQUIRE(team.said("me", "git log -g --format=%H") == "gpg: Good signature");
+    SECTION("the run's own") {
+    }
+    SECTION("the one before a rebase from another branch") {
+        team.run("git switch -q main && git fetch -q && git rebase -q origin/main fix");
     }
     CHECK(team.rows() == kOneOfA);
 }

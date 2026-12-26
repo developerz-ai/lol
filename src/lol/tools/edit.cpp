@@ -1256,6 +1256,13 @@ std::expected<std::vector<Splice>, std::string> matches_in(std::string_view text
             // Characters of the file share a byte: `\\1` may match too much, never too little.
             bool by_gap = false;
             if (wide) {
+                if (r.refers_back && search::ignores_case_in_part(r.old)) {
+                    return std::unexpected(std::format(
+                        "edit {}: a pattern with a backreference ignores case as a whole or not at "
+                        "all in a file with characters outside ASCII: start it with `(?i)`, once, "
+                        "or leave that out; nothing was changed",
+                        i + 1));
+                }
                 auto own = r.refers_back ? search::Alphabet::of(r.old, false, text) : std::nullopt;
                 if (own) {
                     own_re.assign(own->pattern(), kRegexFlags);

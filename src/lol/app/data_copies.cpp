@@ -7,6 +7,8 @@
 #include "lol/tools/fs.hpp"
 #include "lol/tools/workers.hpp"
 
+#include <fcntl.h>
+#include <sys/file.h>
 #include <unistd.h>
 
 #include <boost/asio/error.hpp>
@@ -14,6 +16,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <expected>
 #include <format>
 #include <fstream>
@@ -37,11 +40,29 @@ std::string new_name() {
     return std::format("{:%Y%m%d-%H%M%S}-{}-{}", now, ::getpid(), ++made);
 }
 
-// Before the name of a run's directory while nobody can tell yet whose it is, or while it goes.
-// Whoever makes room passes over it: a rename is what makes it a run's, or takes it from one. Both
-// take a moment, so one that is older was left by a lol that was killed.
-constexpr std::string_view kNobodys = ".";
-constexpr std::chrono::minutes kMoment{5};
+// Before the name of a run's directory while it is deleted. One that is there later was left by a
+// lol that was killed.
+constexpr std::string_view kGoing = ".";
+
+// Waits for, then holds, the flock of `under` until destroyed: no lol takes a directory away while
+// another one makes it or goes on with its run. The directory itself is locked, so no file is left
+// behind. Where a filesystem cannot do that (NFS), it goes on without, and logs it.
+tools::UniqueFd lock(const fs::path& under) {
+    tools::UniqueFd fd(::open(under.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC));
+    if (!fd && errno == ENOENT) {
+        return fd; // nor a directory in it
+    }
+    int locked = fd ? ::flock(fd.get(), LOCK_EX) : -1;
+    while (locked != 0 && errno == EINTR) {
+        locked = ::flock(fd.get(), LOCK_EX);
+    }
+    if (locked != 0) {
+        log::warn("data copies: cannot lock {}: {}",
+                  under.string(),
+                  std::generic_category().message(errno));
+    }
+    return fd;
+}
 
 // In the directory of a run: the lol that works on it, which need not be the one that made the
 // copies, by its pid and when it started, as another program may have the pid by now. (A lol before
@@ -63,24 +84,16 @@ bool still_runs(const fs::path& run) {
     return store::alive(owner_of(run));
 }
 
-// Makes the directory of a run, which says whose it is from the moment it has its name.
+// Makes the directory of a run, which says whose it is before any other lol looks at it.
 std::expected<void, std::string> make_run(const fs::path& dir) {
-    const auto first = dir.parent_path() / (std::string(kNobodys) + dir.filename().string());
-    if (const auto error = config::create_private_dir(first)) {
+    if (const auto error = config::create_private_dir(dir.parent_path())) {
         return std::unexpected(error.message());
     }
-    auto made = own(first);
-    std::error_code error;
-    if (made) {
-        fs::rename(first, dir, error);
+    const auto locked = lock(dir.parent_path());
+    if (const auto error = config::create_private_dir(dir)) {
+        return std::unexpected(error.message());
     }
-    if (error) {
-        made = std::unexpected(error.message());
-    }
-    if (!made) {
-        fs::remove_all(first, error);
-    }
-    return made;
+    return own(dir);
 }
 
 // The directory that a run has under `under`, by one of its copies. nullopt: there is no copy, or
@@ -261,6 +274,7 @@ void keep_copies(const fs::path& under, const std::vector<DataCopy>& copies) {
             runs.insert(std::move(*run));
         }
     }
+    const auto locked = lock(under);
     for (const auto& run : runs) {
         std::error_code gone; // settle() tells it
         fs::last_write_time(run, fs::file_time_type::clock::now(), gone);
@@ -326,12 +340,13 @@ std::string copies_text(const std::vector<DataCopy>& told) {
 
 void prune_data_copies(const fs::path& under, fs::file_time_type now, std::uintmax_t most) {
     struct Run {
-        bool whole = true; // false: what a killed lol left of one
+        bool whole = true; // false: what a killed lol left of it
         fs::file_time_type at;
         fs::path dir;
         std::uintmax_t size = 0;
     };
 
+    const auto locked = lock(under);
     std::vector<Run> ended;
     std::uintmax_t all = 0;
     std::error_code error;
@@ -341,9 +356,9 @@ void prune_data_copies(const fs::path& under, fs::file_time_type now, std::uintm
         const auto at = fs::last_write_time(it->path(), gone);
         const auto size = size_below(it->path());
         all += size;
-        const bool nobodys = it->path().filename().native().starts_with(kNobodys);
-        if (!gone && !still_runs(it->path()) && (!nobodys || now - at > kMoment)) {
-            ended.push_back({.whole = !nobodys, .at = at, .dir = it->path(), .size = size});
+        const bool going = it->path().filename().native().starts_with(kGoing);
+        if (!gone && (going || !still_runs(it->path()))) {
+            ended.push_back({.whole = !going, .at = at, .dir = it->path(), .size = size});
         }
     }
     std::ranges::sort(ended, {}, [](const Run& run) { return std::pair(run.whole, run.at); });
@@ -351,18 +366,10 @@ void prune_data_copies(const fs::path& under, fs::file_time_type now, std::uintm
         if (run.whole && now - run.at <= kDataKept && all <= most) {
             break;
         }
-        const auto going =
-            under / (std::string(kNobodys) + run.dir.filename().string()); // nobody's by now
+        const auto going = under / (std::string(kGoing) + run.dir.filename().string());
         std::error_code gone;
         fs::rename(run.dir, going, gone);
-        if (gone) {
-            continue; // another lol was first
-        }
-        if (still_runs(going)) { // one went on with it since it was looked at
-            fs::rename(going, run.dir, gone);
-            continue;
-        }
-        fs::remove_all(going, gone);
+        fs::remove_all(gone ? run.dir : going, gone);
         all -= run.size;
     }
 }

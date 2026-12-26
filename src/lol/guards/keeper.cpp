@@ -560,8 +560,11 @@ private:
             return whole_tree(*g, what, false);
         }
         if (g->sub == "checkout-index" && flag(g->args, 'f', "--force")) {
-            if (has(options(g->args), "--prefix") || has(options(g->args), "--temp")) {
-                return std::nullopt; // an export: it writes beside the tree
+            if (has(options(g->args), "--temp")) {
+                return std::nullopt; // it makes files of new names
+            }
+            if (const auto prefix = value(g->args, "--prefix")) {
+                return exported(*g, what, *prefix);
             }
             if (spliced || has(options(g->args), "--stdin")) {
                 return unseen(what);
@@ -603,6 +606,18 @@ private:
         const auto name = a.substr(0, a.find('='));
         return a == option ||
                (option.starts_with("--") && name.size() >= kShortest && option.starts_with(name));
+    }
+
+    // `--option=value`, `--option value`.
+    static std::optional<std::string> value(const Words& args, std::string_view option) {
+        const auto all = options(args);
+        const auto at =
+            std::ranges::find_if(all, [&](const std::string& a) { return is_option(a, option); });
+        if (at == all.end()) {
+            return std::nullopt;
+        }
+        const auto eq = at->find('=');
+        return eq != at->npos ? at->substr(eq + 1) : at + 1 == all.end() ? "" : *(at + 1);
     }
 
     // Up to the `--` past which every word is a path.
@@ -825,6 +840,21 @@ private:
         });
         dir_ = dir;
         return refused;
+    }
+
+    // `git checkout-index --prefix=<prefix>`: from the top of its checkout it writes each file to
+    // `<prefix><path>`, `./` in place.
+    Found exported(const GitCall& g, std::string_view what, const std::string& prefix) {
+        const auto each = spelled_out(prefix);
+        if (!each) {
+            return unseen(what);
+        }
+        const auto top = other_checkout(g) ? g.dir : work_.root;
+        return first_of(each->empty() ? Words{""} : *each, [&](const std::string& p) {
+            const auto dir = (top / p.substr(0, p.rfind('/') + 1)).lexically_normal();
+            const bool beside = under(work_.root, dir) && !under(dir, work_.root); // `../`
+            return beside ? std::nullopt : target(what, dir, Glob::pathspec);
+        });
     }
 
     // Commands over a whole checkout: another one (a worktree of the run's own) is not the user's.

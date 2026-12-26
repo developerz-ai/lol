@@ -459,7 +459,9 @@ std::vector<agent::CheckFact> for_judge(std::span<const CheckList::Check> checks
             fact->tree = Tree::unknown;
             fact->detail = doubt(standing);
         }
-        fact->broken_here = fact->broken_here || (check.exit != 0 && standing.broken_here);
+        if (check.exit != 0 && standing.broken_here) {
+            fact->broken.push_back(check.whole);
+        }
     }
     return out;
 }

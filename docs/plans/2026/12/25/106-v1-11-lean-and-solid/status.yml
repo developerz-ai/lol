@@ -5,7 +5,7 @@ created_by: "claude (opus 5.6), coordinator"
 worked_by: "claude (opus 5.6), coordinator + 20 seats"
 owner: developerz-ai
 percent: 96
-current_focus: "all rows built, reviewed twice and mended; PR 177 waits for its review, then rc.1 and v1.11.0"
+current_focus: "PR 177: round 2 of its review (21 threads) is mended and pushed; its answers are not posted yet"
 slices:
   - { file: overview.md, status: in_progress, percent: 96 }
 prs:
@@ -27,5 +27,5 @@ tried_failed:
   - "a judge that mends a figure or a changed test's reason in place (G31, G34): the reviewers showed that it let planted defects through; taken out whole, the judge is v1.10.0's word for word"
 deviations:
   - "judge row: G31 and G34 stay open, both cost a round as before (00-thesis.md, Limits)"
-next_step: "1. PR 177: threads answered, bin/pr-merge. 2. v1.11.0-rc.1 (release.yml changed), then v1.11.0, the web images, the numbers PR with the landing page recorded on the released binary. 3. Close 166 after a green nightly."
+next_step: "1. PR 177: CI of the head green (the full local suite did not run on the last mends in guards, worktree, markdown, gate_baseline), then post the 21 answers, the next review, bin/pr-merge. 2. v1.11.0-rc.1 (release.yml changed), then v1.11.0, the web images and the relay looked at live, the numbers PR with the landing page recorded on the released binary. 3. Close 166 after a green nightly: on 106b50ec all 4,488 tests passed on a Mac, by hand."
 last_updated: 2026-12-26

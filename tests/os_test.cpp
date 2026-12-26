@@ -16,6 +16,7 @@
 #include <unistd.h>
 
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 
 #include <algorithm>
 #include <array>
@@ -26,12 +27,14 @@
 #include <filesystem>
 #include <format>
 #include <fstream>
+#include <functional>
 #include <iterator>
 #include <map>
 #include <optional>
 #include <set>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace fs = std::filesystem;
@@ -90,6 +93,32 @@ private:
     pid_t pid_;
 };
 
+#if defined(__linux__)
+// Called with a process's pid between the look at its group or session number and what lol does
+// next. The seam is libc's: the two calls below, this program's own, win over it.
+std::function<void(pid_t)> after_number;
+
+class AfterNumber {
+public:
+    explicit AfterNumber(std::function<void(pid_t)> act) { after_number = std::move(act); }
+
+    AfterNumber(const AfterNumber&) = delete;
+    AfterNumber& operator=(const AfterNumber&) = delete;
+    AfterNumber(AfterNumber&&) = delete;
+    AfterNumber& operator=(AfterNumber&&) = delete;
+
+    ~AfterNumber() { after_number = nullptr; }
+};
+
+pid_t number_of(long call, pid_t pid) {
+    const auto number = static_cast<pid_t>(::syscall(call, pid));
+    if (after_number) {
+        after_number(pid);
+    }
+    return number;
+}
+#endif
+
 bool readable_within(int fd, int ms) {
     pollfd p{.fd = fd, .events = POLLIN, .revents = 0};
     return ::poll(&p, 1, ms) == 1;
@@ -109,6 +138,16 @@ std::pair<os::Fd, int> listener(int family, Address address, in_port_t Address::
 }
 
 } // namespace
+
+#if defined(__linux__)
+extern "C" pid_t getpgid(pid_t pid) noexcept {
+    return number_of(SYS_getpgid, pid);
+}
+
+extern "C" pid_t getsid(pid_t pid) noexcept {
+    return number_of(SYS_getsid, pid);
+}
+#endif
 
 TEST_CASE("os: a tethered child ends with its parent, across its exec", "[os]") {
     std::array<int, 2> pipe{-1, -1};
@@ -293,8 +332,37 @@ TEST_CASE("os: a group is who is in it, zombies too, a session who still runs in
     CHECK(os::session_of(::getsid(0)).contains(other.pid()));
 }
 
-TEST_CASE("os: who leaves a group while it is read is not in it", "[os]") {
+TEST_CASE("os: who leaves a group or a session while it is read is not in it", "[os]") {
     // Listed with the group it had gone to, it was signalled there.
+#if defined(__linux__)
+    const bool of_session = GENERATE(false, true);
+    CAPTURE(of_session);
+    const pid_t ours = of_session ? ::getsid(0) : ::getpgrp();
+    std::array<int, 2> ends{-1, -1};
+    REQUIRE(::socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, ends.data()) == 0);
+    const os::Fd here{ends[0]};
+    os::Fd there{ends[1]};
+    const Forked leaver([&there] { // told to, it leaves both, and says so
+        char word = 0;
+        (void)!::read(there.get(), &word, 1);
+        ::setsid();
+        (void)!::write(there.get(), &word, 1);
+        ::pause();
+    });
+    there.reset(); // should it end, the read below does too
+    bool left = false;
+    const AfterNumber leave([&](pid_t pid) {
+        if (pid == leaver.pid() && !left) {
+            char word = 'x';
+            left = ::write(here.get(), &word, 1) == 1 && ::read(here.get(), &word, 1) == 1;
+        }
+    });
+    const auto found = of_session ? os::session_of(ours) : os::group_of(ours);
+    CHECK(left);
+    CHECK(found.contains(::getpid()));
+    CHECK_FALSE(found.contains(leaver.pid()));
+#else
+    // The kernel looks twice itself, and nothing gets in between by a plan: only by chance.
     const Forked wanderer([home = ::getpgrp()] {
         for (;;) {
             ::setpgid(0, 0);
@@ -306,6 +374,7 @@ TEST_CASE("os: who leaves a group while it is read is not in it", "[os]") {
         const auto it = group.find(wanderer.pid());
         REQUIRE((it == group.end() || it->second.pgrp == ::getpgrp()));
     }
+#endif
 }
 
 TEST_CASE("os: a process has the name of the program it runs", "[os]") {

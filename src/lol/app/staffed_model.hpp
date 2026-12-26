@@ -75,10 +75,9 @@ private:
     void say_stands_in(const std::string& ref, const provider::Error& why);
     // The model of `request` refused what it holds. True the first time for its agent.
     bool note_refusal(const provider::Request& request, const provider::Error& why);
-    // Why neither the pick that `request` is for nor main, in its place, is asked: both refused
-    // what it holds.
-    [[nodiscard]] std::optional<provider::Error>
-    refused_by_both(const provider::Request& request) const;
+    // What `ref` said when it refused what `request` holds; nullopt = it did not.
+    [[nodiscard]] std::optional<provider::Error> refusal(std::string_view ref,
+                                                         const provider::Request& request) const;
 
     Deps deps_;
     const StaffLimits limits_;

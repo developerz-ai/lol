@@ -2,7 +2,7 @@
 // and go in the middle of everything. The relay is the real one with its SSH, and what is left of it
 // at rest is counted: a page, a view or a connection that stays is a relay that grows for months.
 //   bun web/packages/relay/dev/soak.ts [--seconds 60] [--boxes 12]     ends with 1 when it grew
-import { readdirSync } from 'node:fs';
+import { existsSync, readdirSync } from 'node:fs';
 import { parseArgs } from 'node:util';
 import { Host } from '../src/box/host';
 import { ssh } from '../src/box/index';
@@ -86,6 +86,10 @@ const WORK_WITHIN = 60_000;
 /** To count is to stop everything for a while, those timers too: not more often than this. */
 const COUNT_EVERY = 3_000;
 
+/** Only Linux has them in /proc; all else a soak looks at is the same on macOS. */
+export const descriptors = (dir = '/proc/self/fd'): string =>
+  existsSync(dir) ? `${readdirSync(dir).length}` : 'not counted (no /proc here)';
+
 /** What is left once the pages are gone. */
 export const soak = async (options: SoakOptions): Promise<readonly Left[]> => {
   const { seconds, boxes, apart, log, workWithin = WORK_WITHIN } = options;
@@ -95,8 +99,7 @@ export const soak = async (options: SoakOptions): Promise<readonly Left[]> => {
     Bun.gc(true);
     const { rss, heapUsed } = process.memoryUsage();
     const [mb, kb] = [Math.round(rss / 1024 / 1024), Math.round(heapUsed / 1024)];
-    const fds = readdirSync('/proc/self/fd').length;
-    log(`${when.padStart(8)}  rss ${mb} MB  heap ${kb} KB  descriptors ${fds}`);
+    log(`${when.padStart(8)}  rss ${mb} MB  heap ${kb} KB  descriptors ${descriptors()}`);
   };
   try {
     side = await (apart ? startApart : startSide)(relay.port, boxes, workWithin);

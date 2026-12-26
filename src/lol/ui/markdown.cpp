@@ -1098,6 +1098,27 @@ std::string as_if_ended(std::string_view text) {
     return out;
 }
 
+// `markdown` in which no line defines a link (`[1]: https://…`). In a stream what refers to one is
+// out before it comes, and md4c shows nothing of it: the address would be lost. An escape sequence
+// keeps label and colon apart; text::sanitize takes it out of all that md4c returns.
+std::string without_definitions(std::string_view markdown) {
+    std::string out;
+    while (!markdown.empty()) {
+        const auto line =
+            markdown.substr(0, std::min(markdown.find('\n'), markdown.size() - 1) + 1);
+        const auto label = line.find_first_not_of(" \t>*+-.)0123456789"); // behind marks
+        const auto end = line.find(']', std::min(label, line.size()));
+        const bool defines = end != std::string_view::npos && line[label] == '[' &&
+                             line.substr(end + 1).starts_with(':');
+        const auto cut = defines ? end + 1 : line.size();
+        out += line.substr(0, cut);
+        out += defines ? "\x1b=" : "";
+        out += line.substr(cut);
+        markdown.remove_prefix(line.size());
+    }
+    return out;
+}
+
 struct Blocks {
     std::vector<std::string> lines;
     ListEnd list_end;
@@ -1246,7 +1267,8 @@ MarkdownStream::MarkdownStream(std::size_t width, Style style) noexcept
 }
 
 std::vector<std::string> MarkdownStream::render(std::string_view markdown, bool list_goes_on) {
-    auto [lines, end] = render_blocks(markdown, width_, style_, emitted_, list_);
+    auto [lines, end] =
+        render_blocks(without_definitions(markdown), width_, style_, emitted_, list_);
     emitted_ = emitted_ || !lines.empty();
     list_ = list_goes_on ? std::optional{end} : std::nullopt;
     return lines;
@@ -1268,7 +1290,8 @@ std::vector<std::string> MarkdownStream::preview() const {
     if (open.size() > kMost) { // what shows of it is its end
         open.remove_prefix(simd::utf8_floor(open, open.size() - kMost));
     }
-    return render_blocks(as_if_ended(open), width_, style_, emitted_, list_).lines;
+    return render_blocks(without_definitions(as_if_ended(open)), width_, style_, emitted_, list_)
+        .lines;
 }
 
 std::vector<std::string> MarkdownStream::feed(std::string_view delta) {

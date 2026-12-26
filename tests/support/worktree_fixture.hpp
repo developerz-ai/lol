@@ -83,6 +83,28 @@ struct Pruning {
         git.git(root, {"push", "-q", "origin", "main"});
     }
 
+    // A user who signs, and has git say so in each log it prints (log.showSignature). The base's
+    // newest commit is a signed one, too.
+    void sign() {
+        const auto signer = dir.path() / "signer"; // in gpg's place
+        write_file(
+            signer,
+            "#!/bin/sh\n"
+            "case \"$*\" in\n"
+            "*--verify*) echo 'gpg: Good signature' >&2 ;;\n"
+            "*) cat > /dev/null; printf '\\n[GNUPG:] SIG_CREATED \\n' >&2\n"
+            "printf -- '-----BEGIN PGP SIGNATURE-----\\n\\nx\\n-----END PGP SIGNATURE-----\\n' ;;\n"
+            "esac\n");
+        std::filesystem::permissions(signer, std::filesystem::perms::owner_all);
+        write_file(dir.path() / ".gitconfig",
+                   "[user]\n\tsigningkey = k\n[commit]\n\tgpgsign = true\n[log]\n\tshowSignature = "
+                   "true\n[gpg]\n\tprogram = " +
+                       signer.string() + "\n");
+        git.git(root, {"commit", "-q", "--allow-empty", "-m", "signed"});
+        git.git(root, {"push", "-q", "origin", "main"});
+        REQUIRE(git.git(root, {"log", "-1", "--format=%H"}).starts_with("gpg: Good signature"));
+    }
+
     std::filesystem::path worktree(const std::string& name) {
         auto wt = ensure_worktree(root, name, git.runner(), git.runner());
         REQUIRE(wt.has_value());

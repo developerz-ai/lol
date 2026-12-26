@@ -12,7 +12,6 @@
 #include <boost/json/parse.hpp>
 #include <boost/json/serialize.hpp>
 #include <catch2/catch_test_macros.hpp>
-#include <catch2/generators/catch_generators.hpp>
 
 #include <algorithm>
 #include <chrono>
@@ -256,17 +255,13 @@ TEST_CASE("mcp http: a short token echoed in a JSON-RPC error is not forwarded",
     CHECK(said.find("xyz") == std::string::npos);
 }
 
-TEST_CASE("mcp http: what is wrong with a call's arguments is told", "[tools][mcp]") {
-    // "server error -32602: tools/call" left the agent to guess. But no redaction knows a token as
-    // short as the second one: the text stays out.
-    const auto token = GENERATE(as<std::string>{}, "longtoken", "xyz");
-    const std::string_view told =
-        token == "xyz" ? "server error -32602: tools/call"
-                       : "server error -32602: tools/call: Invalid arguments for tool get_issue: "
-                         "owner is required, not [redacted]";
+TEST_CASE("mcp http: that a call's arguments are wrong is told, not in the server's words",
+          "[tools][mcp]") {
+    // In lol's words: the server's can hold a token in a shape no redaction knows, here a part of
+    // the URL's path.
     boost::asio::io_context io;
     FakeHttp http;
-    http.replies.push_back([&token](const lol::tools::web::HttpRequest& req)
+    http.replies.push_back([](const lol::tools::web::HttpRequest& req)
                                -> std::expected<lol::tools::web::HttpResponse, std::string> {
         const auto sent = boost::json::parse(req.body);
         lol::tools::web::HttpResponse r;
@@ -278,16 +273,20 @@ TEST_CASE("mcp http: what is wrong with a call's arguments is told", "[tools][mc
             {"error",
              {{"code", -32602},
               {"message",
-               "Invalid arguments for tool get_issue: owner is required, not " + token}}}});
+               "Invalid arguments for tool get_issue: owner is required, not pathtok-9a8b7c"}}}});
         return r;
     });
     auto c = http_config();
-    c.headers = {{"Authorization", "Bearer " + token}};
+    c.url = "https://example.com/mcp/pathtok-9a8b7c/sse";
+    c.headers = {};
     Client client(start_http(http, c));
     const auto got =
         lol::test::run(io, client.call("get_issue", {}, Clock::now() + std::chrono::seconds(5)));
     REQUIRE_FALSE(got);
-    CHECK(describe(got.error()) == told);
+    CHECK(
+        describe(got.error()) ==
+        "server error -32602: tools/call: the server refused the arguments, compare them with the "
+        "tool's schema");
 }
 
 TEST_CASE("mcp http: an HTTP error surfaces with its status, never its body", "[tools][mcp]") {

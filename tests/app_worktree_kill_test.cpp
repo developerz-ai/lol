@@ -176,6 +176,9 @@ private:
 TEST_CASE("app: a checkout that git was killed in is made anew, never worked in as it is",
           "[app][worktree]") {
     SlowCheckout p;
+    if (GENERATE(false, true)) {
+        p.sign(); // failure first: the signature was taken for another commit HEAD had been on
+    }
     const auto tree = p.half_made();
 
     // Failure first: it was reused, every file of the commit staged as deleted in it, and the next
@@ -306,6 +309,21 @@ TEST_CASE("app: a submodule that lost its index keeps every commit made in it", 
         CHECK(p.git.git(deep, {"rev-parse", "HEAD"}) == pinned);
         p.check_whole();
     }
+    SECTION("in the reflog of HEAD alone, no ref left: kept with it") {
+        p.git.git(deep, {"checkout", "-q", "--detach", "HEAD~"});
+        const auto git_dir = index.parent_path();
+        fs::remove(git_dir / "packed-refs");
+        for (const auto* refs : {"refs/heads", "refs/remotes"}) {
+            REQUIRE(fs::remove_all(git_dir / refs) > 0);
+        }
+        REQUIRE(p.git.git(deep, {"for-each-ref"}).empty());
+        REQUIRE(fs::remove(index));
+        const auto next = p.open();
+        INFO((next ? std::string{} : next.error().message));
+        REQUIRE(next.has_value());
+        CHECK(p.git.git(deep, {"log", "-g", "--format=%H", "HEAD"}).contains(work));
+        p.check_whole();
+    }
     SECTION("on none: refused, and the fix brings the index back") {
         p.git.git(deep, {"checkout", "-q", "--detach"});
         p.git.git(deep, {"branch", "-q", "-D", "work"});
@@ -320,6 +338,27 @@ TEST_CASE("app: a submodule that lost its index keeps every commit made in it", 
         CHECK(p.git.git(deep, {"rev-parse", "HEAD"}) == work);
     }
     CHECK(p.git.git(deep, {"cat-file", "-t", work.substr(0, 40)}) == "commit\n");
+}
+
+TEST_CASE("app: a worktree that lost its index keeps the commits that only its reflog has",
+          "[app][worktree]") {
+    Pruning p;
+    const auto open = [&p] { return ensure_worktree(p.root, "x", p.git.runner(), p.git.runner()); };
+    REQUIRE(open().has_value());
+    const auto tree = p.root / ".claude/worktrees/x";
+    p.git.git(tree, {"checkout", "-q", "--detach"});
+    p.git.git(tree, {"commit", "-q", "--allow-empty", "-m", "a try"});
+    const auto work = p.git.git(tree, {"rev-parse", "HEAD"});
+    p.git.git(tree, {"checkout", "-q", "lol/x"});
+    REQUIRE(fs::remove(p.root / ".git/worktrees/x/index"));
+    // Failure first: its files are as committed, so it was made anew, its reflog too.
+    const auto next = open();
+    REQUIRE_FALSE(next.has_value());
+    CHECK(next.error().message.contains(tree.string() + " has lost its index"));
+    CHECK(next.error().fix == std::format("git -C {} reset", tree.string()));
+    p.git.git(tree, {"reset", "-q"});
+    CHECK(open().has_value());
+    CHECK(p.git.git(tree, {"log", "-g", "--format=%H", "HEAD"}).contains(work));
 }
 
 TEST_CASE("app: a checkout with submodules in it was finished once, whatever became of its index",

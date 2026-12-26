@@ -220,7 +220,8 @@ bool starts_ignoring_case(std::string_view p) {
     return flags.contains('i') && !flags.contains('-') && p.substr(end).starts_with(')');
 }
 
-// Whether a flag turns that on or off for a part.
+} // namespace
+
 bool ignores_case_in_part(std::string_view p) {
     const std::size_t from = starts_ignoring_case(p) ? 2 : 0;
     for (auto at = p.find("(?", from); at != std::string_view::npos; at = p.find("(?", at + 2)) {
@@ -231,8 +232,6 @@ bool ignores_case_in_part(std::string_view p) {
     }
     return false;
 }
-
-} // namespace
 
 bool refers_back(std::string_view pattern) {
     bool found = pattern.contains("(?P=");

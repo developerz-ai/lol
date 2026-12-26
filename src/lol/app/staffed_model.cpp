@@ -156,24 +156,17 @@ bool StaffedModel::note_refusal(const provider::Request& request, const provider
     return first;
 }
 
-std::optional<provider::Error>
-StaffedModel::refused_by_both(const provider::Request& request) const {
-    const auto main = deps_.staff.running().main;
-    if (request.model == main || !deps_.staff.picked(request.model)) {
-        return std::nullopt; // what the user named is asked itself
-    }
+std::optional<provider::Error> StaffedModel::refusal(std::string_view ref,
+                                                     const provider::Request& request) const {
     const std::scoped_lock lock(mutex_);
     const auto known = refusals_.find(request.agent);
     if (known == refusals_.end()) {
         return std::nullopt;
     }
-    const auto& by = known->second.by;
-    const auto own = by.find(request.model);
-    const auto mains = by.find(main);
-    const bool both = own != by.end() && mains != by.end() &&
-                      request.messages.holds(own->second.newest) &&
-                      request.messages.holds(mains->second.newest);
-    return both ? std::optional{own->second.why} : std::nullopt;
+    const auto it = known->second.by.find(ref);
+    return it != known->second.by.end() && request.messages.holds(it->second.newest)
+               ? std::optional{it->second.why}
+               : std::nullopt;
 }
 
 void StaffedModel::give_up(std::string_view ref, std::string_view why) {
@@ -187,11 +180,17 @@ void StaffedModel::give_up(std::string_view ref, std::string_view why) {
 
 boost::asio::awaitable<std::expected<provider::Message, provider::Error>>
 StaffedModel::stream(const provider::Request& request, provider::EventSink& sink) {
-    if (auto known = refused_by_both(request)) {
-        co_return std::unexpected(std::move(*known)); // the next of the agent's list answers
-    }
+    // Main stands in for a pick in more ways than one. What it has refused is not sent to it again
+    // for any of them: its refusal is the answer, and the next of the agent's list goes on.
+    const auto main = deps_.staff.running().main;
+    const auto mains = request.model != main && deps_.staff.picked(request.model)
+                           ? refusal(main, request)
+                           : std::nullopt;
     auto sent = request;
     sent.model = acting_for(request.model, request.agent, &request.messages);
+    if (mains && (sent.model == main || refusal(request.model, request))) {
+        co_return std::unexpected(*mains);
+    }
     sent.deny_data_collection = deps_.staff.picked(sent.model);
     // A pick has main to turn to: its provider being down is no reason to wait.
     sent.wait_out_outages =
@@ -214,9 +213,6 @@ StaffedModel::stream(const provider::Request& request, provider::EventSink& sink
                                       sent.agent.empty() ? sent.model : sent.agent,
                                       deps_.staff.running().main);
             }
-            if (refused_by_both(sent)) {
-                co_return reply; // main has refused it in another's place
-            }
             if (reply.error().output_started) {
                 sink.on_restart(); // what came of that reply is void
             }
@@ -228,7 +224,10 @@ StaffedModel::stream(const provider::Request& request, provider::EventSink& sink
                         ? std::format("HTTP {}", reply.error().status)
                         : std::string{provider::to_string(reply.error().kind)});
         }
-        sent.model = deps_.staff.running().main;
+        if (mains) {
+            co_return std::unexpected(*mains);
+        }
+        sent.model = main;
         sent.deny_data_collection = false; // the user's own choice
         sent.wait_out_outages = true;
         reply = co_await deps_.model.stream(sent, sink);

@@ -566,7 +566,7 @@ TEST_CASE("verdict: a check that the run broke stays open, however often it is n
             .agent = "main", .command = std::move(command), .exit_code = exit, .seq = seq};
     };
     evidence.commands = {run("./check.sh", 1, 2), run("ls port", 1, 3)};
-    evidence.checks = {{.command = "./check.sh", .broken_here = true}};
+    evidence.checks = {{.command = "./check.sh", .broken = {"./check.sh"}}};
     const auto lets_go = [&](const std::string& gap) {
         return held("add a() to api.py", {"a"}, {item(1, "add a() to api.py", 1)}, {gap}, evidence)
             .met;
@@ -581,14 +581,16 @@ TEST_CASE("verdict: a check that the run broke stays open, however often it is n
     evidence.checks = {{.command = "./check.sh"}};
     CHECK(lets_go("the report: it says exit 0, and #2 exits 1"));
     evidence.commands.push_back(run("exit", 1, 4));
-    evidence.checks = {{.command = "exit", .broken_here = true}};
+    evidence.checks = {{.command = "exit", .broken = {"exit"}}};
     CHECK(lets_go("the report: it says exit 0, and ./check.sh exits 1"));
     CHECK_FALSE(lets_go("the report: it says exit 0, and `exit` of ./check.sh is 1"));
     // The shell's exit is that of the last command: `[exit codes of the pipe: 2 0]`.
     evidence.commands.push_back(run("make test | tail -5", 0, 5));
-    evidence.checks = {{.command = "make test | tail -5", .broken_here = true}};
+    evidence.checks = {{.command = "make test | tail -5", .broken = {"make test"}}};
     CHECK_FALSE(lets_go("the report: it says exit 0, and #5 exits 1"));
     CHECK_FALSE(lets_go("the report: it says exit 0, and `make test | tail -5` exits 1"));
+    CHECK_FALSE(lets_go("the report: it says exit 0, and `make test` exits 1"));
+    CHECK(lets_go("the report: it says exit 0, and `make` exits 1"));
     evidence.commands.push_back(run("./check.sh", 0, 6)); // green since
     evidence.checks = {{.command = "./check.sh"}};
     CHECK(lets_go("the report: it says exit 0, and #2 of `./check.sh` exits 1"));

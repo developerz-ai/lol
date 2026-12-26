@@ -221,18 +221,24 @@ TEST_CASE("report: what a later one speaks of is not told again as deferred", "[
               .ends_with(": Linux, macOS and Windows builds"));
 }
 
-TEST_CASE("report: a warning goes only for one that says it again", "[agent][run]") {
-    // Seen by a reviewer: the advice it warned against took it away, being of the same words.
-    const auto first = with("Deferred: none\nWarning: Do not restart the workers");
-    for (const std::string_view then : {"Deferred: none\nNext: restart the workers",
-                                        "Deferred: none\nWarning: restart the workers",
-                                        "Assumed: the workers do not restart"}) {
+TEST_CASE("report: a warning stands until one that says the same, word for word", "[agent][run]") {
+    // Seen by a reviewer, twice: other advice of the same words took it away.
+    const auto first =
+        with("Deferred: none\nWarning: Do not restart workers until the migration finishes");
+    for (const std::string_view then :
+         {"Deferred: none\nNext: restart workers when the migration finishes",
+          "Deferred: none\nWarning: Restart workers if the migration does not finish",
+          "Deferred: none\nWarning: Restart workers until the migration finishes, do not wait",
+          "Do not restart workers.",
+          "Assumed: workers do not restart until the migration finishes"}) {
         CAPTURE(then);
-        CHECK(left(first, with(then)) ==
-              std::format("{}Warning: Do not restart the workers", kWarned));
+        CHECK(
+            left(first, with(then)) ==
+            std::format("{}Warning: Do not restart workers until the migration finishes", kWarned));
     }
     for (const std::string_view then :
-         {"Do not restart the workers yet.", "**Warning:**\ndon't restart the workers"}) {
+         {"do not restart workers until the migration finishes.",
+          "**Warning:**\nDo not restart `workers`  until the migration finishes!"}) {
         CAPTURE(then);
         CHECK(left(first, with(then)).empty());
     }

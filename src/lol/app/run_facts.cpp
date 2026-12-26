@@ -19,6 +19,7 @@
 #include <charconv>
 #include <chrono>
 #include <format>
+#include <ranges>
 
 namespace lol::app {
 
@@ -80,25 +81,28 @@ bool opens_by_name(const std::string& page) {
            });
 }
 
-// The pages that a look opened by the names of their files: `http://localhost:8000/about.html` →
-// `/about.html`. Empty when one of them is a route, or for a screenshot: nobody can tell then which
-// files that shows.
-std::vector<std::string> opened_files(const provider::ToolCall& look) {
-    std::vector<std::string> out;
-    const auto* const urls = look.args.if_contains("urls");
-    if (urls == nullptr || !urls->is_array()) {
-        return out;
-    }
-    for (const auto& url : urls->get_array()) {
-        std::string_view path = url.is_string() ? std::string_view(url.get_string()) : "";
-        path = path.substr(0, path.find_first_of("?#"));
-        const auto host = path.find("://");
-        path.remove_prefix(host == path.npos ? 0 : host + 3);
-        path.remove_prefix(std::min(path.find('/'), path.size()));
-        if (!is_document(path)) {
-            return {};
+// How a look of the web tool went: `## http://localhost:8000/about.html`, then `title: …`, or
+// `error: …`. The paths of the pages that were shown (as they were in the end, behind a redirect),
+// and of those that were not.
+struct Looked {
+    std::vector<std::string> shown{};
+    std::vector<std::string> failed{};
+};
+
+Looked looked_at(std::string_view result) {
+    Looked out;
+    std::string_view url;
+    for (const auto part : std::views::split(result, '\n')) {
+        const std::string_view line(part);
+        const bool shown = line.starts_with("title: ");
+        if (!url.empty() && (shown || line.starts_with("error: "))) {
+            url = url.substr(0, url.find_first_of("?#"));
+            const auto host = url.find("://");
+            url.remove_prefix(host == url.npos ? 0 : host + 3);
+            url.remove_prefix(std::min(url.find('/'), url.size()));
+            (shown ? out.shown : out.failed).emplace_back(url);
         }
-        out.emplace_back(path);
+        url = line.starts_with("## ") ? line.substr(3) : std::string_view{};
     }
     return out;
 }
@@ -886,17 +890,19 @@ void RunFacts::note_result_locked(std::string_view agent,
         }
     }
     if (!result.is_error && shows_a_page(call)) {
-        const auto opened = opened_files(call);
+        const auto [shown, failed] = call.name == "web" ? looked_at(result.content) : Looked{};
+        // Which files a route shows, or a screenshot, nobody can tell: it counts for all of them.
+        const bool all = !std::ranges::all_of(shown, is_document) || shown.empty();
         const auto pages = unseen_pages_;
         std::erase_if(unseen_pages_, [&](const std::string& page) {
-            const auto at = "/" + page;
-            return opened.empty() || !opens_by_name(page) ||
-                   std::ranges::any_of(opened, [&](const std::string& path) {
-                       // The page at that very address, or else what a server may show there.
-                       return std::ranges::contains(pages, path.substr(1))
-                                  ? path == at
-                                  : path.ends_with(at) || at.ends_with(path);
-                   });
+            const auto is_at = [&, at = "/" + page](const std::string& path) {
+                // The page at that very address, or else what a server may show there.
+                return is_document(path) && (std::ranges::contains(pages, path.substr(1))
+                                                 ? path == at
+                                                 : path.ends_with(at) || at.ends_with(path));
+            };
+            return !opens_by_name(page) || std::ranges::any_of(shown, is_at) ||
+                   (all && std::ranges::none_of(failed, is_at));
         });
     }
 }

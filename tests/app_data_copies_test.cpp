@@ -1,7 +1,12 @@
 #include "lol/app/data_copies.hpp"
+#include "lol/store/process.hpp"
+#include "lol/tools/fs.hpp"
 
 #include "support/temp_dir.hpp"
 #include "support/tools_fakes.hpp"
+#include <fcntl.h>
+#include <sys/file.h>
+#include <unistd.h>
 
 #include <SQLiteCpp/Database.h>
 #include <SQLiteCpp/Transaction.h>
@@ -394,8 +399,6 @@ TEST_CASE("data copies: what a lol killed while it made room left goes before an
     const auto run = r.old_copy(2)[0].copy.parent_path().parent_path();
     const auto left = r.kept / ("." + run.filename().string());
     fs::rename(run, left);
-    const auto making = r.kept / ".20261226-100000-999999999-9"; // it says whose it is in a moment
-    fs::create_directories(making);
     SECTION("they are over the cap") {
         prune_data_copies(r.kept, now, size);
     }
@@ -404,10 +407,40 @@ TEST_CASE("data copies: what a lol killed while it made room left goes before an
     }
     CHECK_FALSE(fs::exists(left));
     CHECK(fs::exists(good[0].copy));
-    CHECK(fs::exists(making));
-    prune_data_copies(r.kept, now + 10min, 9 * size);
-    CHECK_FALSE(fs::exists(making));
-    CHECK(fs::exists(good[0].copy));
+}
+
+TEST_CASE("data copies: a run that goes on and a lol that makes room take turns",
+          "[app][concurrency]") {
+    // Before, one took a directory for ended while the other one claimed it.
+    const Rig r;
+    const auto copies = r.old_copy(3);
+    const auto run = copies[0].copy.parent_path().parent_path();
+    const auto owner = [&run] {
+        int pid = 0;
+        std::ifstream(run / ".lol") >> pid;
+        return pid;
+    };
+    lol::tools::UniqueFd other(::open(r.kept.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC));
+    REQUIRE(::flock(other.get(), LOCK_EX) == 0);
+    SECTION("room is made when the other one is through") {
+        std::jthread prunes(
+            [&r] { prune_data_copies(r.kept, fs::file_time_type::clock::now(), 0); });
+        std::this_thread::sleep_for(50ms); // enough for one that does not wait
+        CHECK(fs::exists(copies[0].copy));
+        const auto self = lol::store::self();
+        std::ofstream(run / ".lol") << self.pid << ' ' << self.start << '\n'; // it goes on
+        other.reset();
+        prunes.join();
+        CHECK(fs::exists(copies[0].copy));
+    }
+    SECTION("a run goes on when the other one is through") {
+        std::jthread claims([&] { keep_copies(r.kept, copies); });
+        std::this_thread::sleep_for(50ms);
+        CHECK(owner() == 999999999);
+        other.reset();
+        claims.join();
+        CHECK(owner() == ::getpid());
+    }
 }
 
 TEST_CASE("data copies: a process that has the pid of a lol that is gone keeps nothing", "[app]") {

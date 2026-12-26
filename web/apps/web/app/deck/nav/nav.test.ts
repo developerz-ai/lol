@@ -45,7 +45,11 @@ const aWindow = (hash = '') => {
     at += 1;
     for (const each of heard) each();
   };
-  return { host, entries: () => entries.length, heard, click };
+  const forward = (): void => {
+    at = Math.min(entries.length - 1, at + 1);
+    for (const each of heard) each();
+  };
+  return { host, entries: () => entries.length, heard, click, forward };
 };
 
 const stops: (() => void)[] = [];
@@ -159,6 +163,20 @@ test('the page moves on under a sheet: that stays, with what is typed in it', ()
   expect(seen()).toEqual(['#/session/r/s2', undefined]);
   nav.back();
   expect(seen()).toEqual(['#/', undefined]);
+});
+
+test('the step before a sheet is told once where the page went on: later it knows better', () => {
+  const { nav, seen, forward } = open('#/session/r/s1');
+  nav.open({ name: 'start', box: 'r/b' });
+  nav.go({ at: 'session', session: 'r/s2' }, { replace: true });
+  nav.go({ at: 'session', session: 'r/s3' }, { replace: true });
+  nav.close();
+  expect(seen()).toEqual(['#/session/r/s3', undefined]);
+  nav.go({ at: 'session', session: 'r/s4' }, { replace: true });
+  forward();
+  expect(seen()).toEqual(['#/session/r/s3', 'start']);
+  nav.close();
+  expect(seen()).toEqual(['#/session/r/s4', undefined]);
 });
 
 test('the page that moved on under a sheet is the one before what comes of the sheet', () => {

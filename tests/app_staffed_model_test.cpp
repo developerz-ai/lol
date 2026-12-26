@@ -400,6 +400,34 @@ provider::Request conversation() {
 
 } // namespace
 
+TEST_CASE("staffed model: what main refused is not sent to it again in any pick's place",
+          "[app][staff]") {
+    const auto spent = GENERATE(false, true); // what picks may spend above main
+    Rig rig{spent ? app::StaffLimits{.plan = 1, .above = 0} : app::StaffLimits{}};
+    const auto request = conversation();
+    rig.refuses("cheap");
+    rig.refuses("main");
+    Refs asked{"r/cheap", "r/main"};
+    if (!spent) { // the next one is asked, and is down, or not served at all
+        const auto status = GENERATE(503, 404);
+        rig.hub.push(FakeProvider::Reply(std::unexpected(fake_error(status, "not now"))));
+        asked.emplace_back("r/smart");
+    }
+    // Failure first: main got the same request for each pick that did not answer, and for its own
+    // place at the end of the list, billed each time.
+    for (int i = 0; i < 2; ++i) {
+        const auto reply = rig.ask(request, {"r/cheap", "r/smart", "r/main"});
+        REQUIRE_FALSE(reply.has_value());
+        CHECK(provider::refuses_content(reply.error())); // so the agent leaves the output out
+        CHECK(rig.asked() == asked);
+        if (!spent) {
+            break; // asked anew each time: it may be back
+        }
+    }
+    CHECK_FALSE(rig.ask(request, {"r/cheap", "r/main"}).has_value());
+    CHECK(rig.asked() == asked);
+}
+
 TEST_CASE("staffed model: once what was refused is left out, a model is asked again",
           "[app][staff]") {
     // Failure first: the refusal was the agent's for the rest of the run, so "going on without the

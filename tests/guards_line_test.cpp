@@ -396,6 +396,22 @@ TEST_CASE("guards: a name that the line may not have set yet holds what it held 
                                 "rm -f \"$LOL_F\"; LOL_F=x",
                                 "LOL_F=x make; rm -f \"$LOL_F\"",
                                 "D=$PWD/$LOL_F; LOL_F=x; rm -f \"$D\"",
+                                // However it is read.
+                                "test -f gone && LOL_F=x; rm -f \"${LOL_F:-other}\"",
+                                "test -f gone && LOL_F=x; rm -f \"${LOL_F-other}\"",
+                                "test -f gone && LOL_F=x; rm -f \"${LOL_F:?}\"",
+                                "test -f gone && LOL_F=x; rm -f \"${LOL_F:=other}\"",
+                                "test -f gone && LOL_F=x; rm -f \"${LOL_F%.bak}\"",
+                                "D=; : \"${D:=a.csv}\"; rm -f \"data/$D\"",
+                                // Set in another shell, or by a function that did not run.
+                                "LOL_F=x & rm -f \"$LOL_F\"",
+                                "LOL_F=x && ls & rm -f \"$LOL_F\"",
+                                "for i in 1 2; do D=x && ls & rm -rf \"data/$D\"; done",
+                                "LOL_F=x | cat; rm -f \"$LOL_F\"",
+                                "{ LOL_F=x; } & rm -f \"$LOL_F\"",
+                                "(LOL_F=x); rm -f \"$LOL_F\"",
+                                "go() { LOL_F=x; }; rm -f \"$LOL_F\"",
+                                "go() { rm -f \"$LOL_F\"; }; test -f gone && LOL_F=x; go",
                                 "cd gone && D=x; rm -rf \"data/$D\"",
                                 // Nothing: it is the directory itself.
                                 "test -f gone && D=x; rm -rf \"data/$D\""}) {
@@ -409,6 +425,12 @@ TEST_CASE("guards: a name that the line may not have set yet holds what it held 
                              "for d in x y; do f=$d.o; rm -rf \"data/$f\"; done",
                              "test -d docs && for d in x y; do rm -rf \"data/$d\"; done",
                              "D=${D:-x}; rm -rf \"data/$D\"",
+                             "test -d gone && D=x; rm -rf \"data/${D:-y}\"",
+                             "test -d gone && D=x; rm -rf \"data/${D:?}\"",
+                             "D=x; ls & rm -rf \"data/$D\"",
+                             // Until the list ends it is set in the shell that runs it.
+                             "for i in 1 2; do D=x$i && rm -rf \"data/$D\" & done; wait",
+                             "D=x && rm -rf \"data/$D\" && mkdir \"data/$D\" &",
                              "cd ~/docs && D=x; rm -rf \"../data/$D\"",
                              "go() { D=x; }; go; rm -rf \"data/$D\""}) {
         CAPTURE(runs);
@@ -467,7 +489,22 @@ TEST_CASE("guards: git's plumbing that writes the tree counts as a revert", "[gu
     }
     CHECK(c.refusal("git read-tree HEAD").empty());
     CHECK(c.refusal("git checkout-index -f docs/x.md").empty());
-    CHECK(c.refusal("git checkout-index -a -f --prefix=/tmp/lol-line-test/").empty());
+    // An export goes where its prefix says, from the top.
+    for (const auto* prefix : {"./", "src/", "''", "../", "$X", "src/n"}) {
+        CAPTURE(prefix);
+        const auto line = std::format("git checkout-index -f -a --prefix={}", prefix);
+        CHECK(c.refusal(line).empty() == (prefix == std::string_view("../")));
+    }
+    CHECK_FALSE(c.refusal("git checkout-index -f --prefix ./ calc.py").empty());
+    CHECK_FALSE(c.refusal(std::format("git checkout-index -af --prefix={}/", c.work.root.string()))
+                    .empty());
+    for (const auto* runs :
+         {"git checkout-index -a -f --prefix=/tmp/lol-line-test/",
+          "git checkout-index -a -f --prefix=build/out/",
+          "git ls-files | git checkout-index -f --stdin --prefix=\"$(mktemp -d)/\""}) {
+        CAPTURE(runs);
+        CHECK(c.refusal(runs).empty());
+    }
     CHECK(c.refusal("ls | git checkout-index --stdin").empty()); // it keeps what is there
 }
 
@@ -498,11 +535,22 @@ TEST_CASE("guards: a git that a variable names is stopped before it commits or p
     }
     CHECK(calls("G=/usr/bin/git; $G push", "/usr/bin/git"));
     CHECK(calls("G=git; timeout 60 $G push", "timeout"));
+    CHECK(calls("$(which git) push -q", "git"));
+    CHECK(calls("timeout 60 $(which git) -C . push", "timeout"));
     // No stop reaches it behind these.
     for (const auto* line : {"for c in 'push -q'; do command git $c; done",
                              "G=git; command $G push -q",
+                             "command $(which git) push -q",
                              "run() { command \"$@\"; }; run git push",
                              "run() { command \"$@\"; }; echo \"$(run git push)\"",
+                             "run() { command \"$@\"; }; run timeout 9 git push",
+                             "G=git; run() { command \"$@\"; }; run $G commit -qm x",
+                             "G=git; run() { command \"$@\"; }; run \"$G\" -C . push",
+                             "G=git; run() { command \"$@\"; }; run timeout 9 $G push",
+                             "run() { command \"$@\"; }; run \"$(which git)\" push",
+                             "run() { command \"$@\"; }; run $(which git) push",
+                             "run() { command \"$@\"; }; run $(which git) -C . commit -qm x",
+                             "run() { shift; command \"$@\"; }; run label git -C . commit -qm x",
                              "git() { echo git; command git \"$@\"; }; git push",
                              "bash -c 'X=push; exec git $X'"}) {
         CAPTURE(line);
@@ -512,6 +560,11 @@ TEST_CASE("guards: a git that a variable names is stopped before it commits or p
                              "command \"$BIN\" --help; git commit -qm x",
                              "run() { command \"$@\"; }; run npm test; git commit -qm x",
                              "g() { command git \"$@\"; }; g status; git push",
+                             "run() { command \"$@\"; }; run echo push",
+                             "run() { command \"$@\"; }; run $BIN --help; (ls); echo push",
+                             "run() { command \"$@\"; }; run git log --grep push",
+                             "run() { command \"$@\"; }; run npm run push; git commit -qm x",
+                             "command $BIN run push",
                              "for c in status diff; do command git $c; done"}) {
         CAPTURE(line);
         CHECK(git_stops(line).refusal.empty());

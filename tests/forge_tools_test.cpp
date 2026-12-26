@@ -1555,6 +1555,29 @@ TEST_CASE("pr logs digests every failed job of the PR and saves the full log", "
     CHECK(f.gh.count("actions/jobs/102/logs") == 1);
 }
 
+TEST_CASE("pr logs of a job that still runs is never taken for its whole log", "[tools][forge]") {
+    ForgeHarness f;
+    const std::vector<std::string> jobs{"actions/runs/4242/jobs"};
+    f.gh.on_json(jobs, R"({"total_count":1,"jobs":[{"id":700,"name":"test","conclusion":null}]})");
+    f.gh.on_json(jobs,
+                 R"({"total_count":1,"jobs":[{"id":700,"name":"test","conclusion":"failure"}]})");
+    f.gh.on({"actions/jobs/700/logs"}, {.exit_code = 0, .out = "step 1\n", .err = {}});
+    f.gh.on({"actions/jobs/700/logs"},
+            {.exit_code = 0, .out = "step 1\na.cpp:1:1: error: boom\n", .err = {}});
+    const auto ask = [&f] {
+        return f.h.call(forge::pr_tool(), {{"action", "logs"}, {"run", 4242}, {"job", "test"}})
+            .content;
+    };
+    const auto dir = f.h.dir.path() / "tmp" / "lol" / "ci";
+    const auto running = ask();
+    CHECK(has(running, "log so far: " + (dir / "4242-700-test-so-far.log").string()));
+    const auto over = ask();
+    CHECK(has(over, "error: boom"));
+    CHECK(has(over, "full log: " + (dir / "4242-700-test.log").string()));
+    CHECK(ask() == over);
+    CHECK(f.gh.count("actions/jobs/700/logs") == 2);
+}
+
 TEST_CASE("pr logs of several failed jobs shows the errors of each", "[tools][forge]") {
     // Four long digests were cut to the two ends of them all: the second and the third job's
     // errors were gone.

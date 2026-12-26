@@ -182,7 +182,16 @@ test('a shell that broke stays with its code; one that was left is over', () => 
   // Killed by a server without memory, soon after Enter: only a word of leaving says it was meant.
   expect(ends('make\r', 137)).toEqual(broke(137));
   expect(ends('exit\rmake\r', 137)).toEqual(broke(137));
+  for (const line of [
+    'echo exit',
+    'git commit -m exit 1',
+    `make ${' '.repeat(20)}exit`,
+    'exit-all',
+  ]) {
+    expect(ends(`${line}\r`, 137)).toEqual(broke(137));
+  }
   expect(ends('make\rexit\r', 137)).toEqual({ at: 'left' });
+  expect(ends(' logout \r', 137)).toEqual({ at: 'left' });
   expect(ends('exit 137\r', 137)).toEqual({ at: 'left' });
   expect(ends('\x04', 137)).toEqual({ at: 'left' });
   // Enter was long ago: that was the start of what broke.

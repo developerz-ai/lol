@@ -631,11 +631,11 @@ bool names_data(std::string_view gap, std::string_view data) {
     });
 }
 
-// A check that failed on what the run had changed, by the `#n` of its newest run or by its command
-// in backticks, whole: `make` is also a word. `gap` folded.
+// A check that failed on what the run had changed, by the `#n` of its newest run, or in backticks,
+// as `make` is also a word: the whole line, or the check alone. `gap` folded.
 bool names_broken_check(std::string_view gap, const Evidence& evidence) {
     return std::ranges::any_of(evidence.checks, [&](const CheckFact& check) {
-        if (!check.broken_here) { // the exit of its call may be another's: `make test | tail`
+        if (check.broken.empty()) { // the exit of its call may be another's: `make test | tail`
             return false;
         }
         const auto line = shown_call("bash", check.command);
@@ -644,7 +644,10 @@ bool names_broken_check(std::string_view gap, const Evidence& evidence) {
                 return call.tool.starts_with("bash") && call.command == line;
             });
         const auto number = last.empty() ? "" : std::format("#{}", last.front().seq);
-        return gap.contains(std::format("`{}`", folded(line))) ||
+        const auto named = [gap](std::string_view command) {
+            return gap.contains(std::format("`{}`", folded(command)));
+        };
+        return named(line) || std::ranges::any_of(check.broken, named) ||
                std::ranges::any_of(gap | std::views::split(' '), [&](auto part) {
                    const auto word = trim_chars(std::string_view(part), "()[]\"'`,:;.");
                    return !word.empty() && word == number;

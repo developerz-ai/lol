@@ -45,8 +45,11 @@ on:
   pull_request:
     paths: *build-inputs
 
+# One tag at a time, the whole run: `verify` updates to the highest release there is, so no other may
+# come out meanwhile, and the next tag's preflight sees what this one published. A second tag waits. A
+# third cancels the run of the one that waits: that one is run again (the release skill).
 concurrency:
-  group: release-${{ github.ref }}
+  group: release-${{ startsWith(github.ref, 'refs/tags/') && 'tags' || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
@@ -556,14 +559,10 @@ jobs:
 
   # Once it installs everywhere, a full release is what people get: `latest` for install.sh and
   # `lol update`, the branch v1 for developerz-ai/lol@v1 (docs/decisions/023-github-action.md). v1
-  # first: git refuses to move it back, so a tag of an older commit never becomes the latest. One tag
-  # at a time: between the two steps of one no other moves either.
+  # first: git refuses to move it back, so a tag of an older commit never becomes the latest.
   major:
     if: startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-')
     needs: [verify, verify-macos]
-    concurrency:
-      group: release-major
-      cancel-in-progress: false
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:

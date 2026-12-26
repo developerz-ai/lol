@@ -351,15 +351,16 @@ base_ref(const fs::path& root, const std::string& named, const RunCommand& run) 
 }
 
 Begun work_begun(const fs::path& tree, const std::string& branch, const RunCommand& run) {
-    const auto log = git(run, tree, {"reflog", "show", "--format=%H", "refs/heads/" + branch});
+    const auto log = git(run, tree, {"rev-list", "-g", "refs/heads/" + branch, "--"});
     const auto entries = log && log->exit == 0 ? std::ranges::count(log->out, '\n') : 0;
     return entries == 0 ? Begun::unknown : entries == 1 ? Begun::no : Begun::yes;
 }
 
 std::expected<std::optional<std::string>, Error>
 stray_commit(const fs::path& tree, const std::string& branch, const RunCommand& run) {
-    auto head = git_ok(run, tree, {"reflog", "show", "--format=%H %gs", "HEAD"});
-    auto own = git_ok(run, tree, {"reflog", "show", "--format=%H", "refs/heads/" + branch});
+    // Only `log` has the reason of an entry, and it may print signatures between them.
+    auto head = git_ok(run, tree, {"log", "-g", "--no-show-signature", "--format=%H %gs", "HEAD"});
+    auto own = git_ok(run, tree, {"rev-list", "-g", "refs/heads/" + branch, "--"});
     if (!head || !own) {
         return std::unexpected(!head ? head.error() : own.error());
     }

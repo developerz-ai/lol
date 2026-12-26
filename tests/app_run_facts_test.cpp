@@ -15,6 +15,7 @@
 #include <filesystem>
 #include <format>
 #include <fstream>
+#include <initializer_list>
 #include <memory>
 #include <set>
 #include <string>
@@ -547,37 +548,48 @@ TEST_CASE("run facts: a page that nobody looked at since it changed is named", "
         done("edit", {{"path", "style.css"}}); // and changed again
         CHECK(facts.unseen_pages() == Paths{"style.css"});
     }
-    // A page that was opened by the name of its file is that one, with the styles it shows; which
-    // files a route shows nobody can tell.
-    for (const auto* const file : {"index.html", "about.html", "docs.html", "style.css"}) {
-        std::ofstream(dir / file) << "x";
-        done("write", {{"path", file}});
-    }
-    done("web",
-         {{"urls", boost::json::array{"http://127.0.0.1:5000/about.html?a=1#top"}},
-          {"look", "phone"}});
-    CHECK(facts.unseen_pages() == Paths{"index.html", "docs.html"});
-    done("web", {{"urls", boost::json::array{"localhost:5000/site/docs.html"}}, {"look", "phone"}});
-    CHECK(facts.unseen_pages() == Paths{"index.html"});
-    done("web", {{"urls", boost::json::array{"http://127.0.0.1:5000/"}}, {"look", "phone"}});
-    CHECK(facts.unseen_pages().empty());
-    // Of two with one name it is the one at that address. A layout is opened by no name of its own.
-    const auto look = [&](std::string_view url) {
-        done("web", {{"urls", boost::json::array{url}}, {"look", "phone"}});
+    // A page that was shown under the name of its file is that one, with the styles it has; which
+    // files a route shows nobody can tell. The web tool says of each address how it went.
+    const auto write = [&](std::initializer_list<std::string_view> files) {
+        for (const auto file : files) {
+            std::filesystem::create_directories((dir / file).parent_path());
+            std::ofstream(dir / file) << "x";
+            done("write", {{"path", file}});
+        }
+    };
+    const auto shown = [](std::string_view path) {
+        return std::format("## http://localhost:5000{}\ntitle: T\nviewport: 390×844 (phone)\n\n"
+                           "outline:\n- heading \"T\"\n\nscreenshot: /tmp/a.png\n\n",
+                           path);
+    };
+    const auto failed = [](std::string_view path) {
+        return std::format("## http://localhost:5000{}\nerror: no answer in 20 s\n\n", path);
+    };
+    const auto look = [&](std::string said) {
+        auto c = call(std::to_string(++n), "web");
+        c.args = {{"urls", boost::json::array{"localhost:5000"}}, {"look", "phone"}};
+        facts.on_tool("main", c);
+        facts.on_tool_result("main", {.call_id = c.id, .content = std::move(said)});
         return facts.unseen_pages();
     };
-    for (const auto* const file : {"index.html",
-                                   "blog/index.html",
-                                   "_layouts/default.html",
-                                   "src/includes/head.html",
-                                   "about.html"}) {
-        std::filesystem::create_directories((dir / file).parent_path());
-        std::ofstream(dir / file) << "x";
-        done("write", {{"path", file}});
-    }
-    CHECK(look("http://localhost:5000/index.html") == Paths{"blog/index.html", "about.html"});
-    CHECK(look("http://localhost:5000/blog/index.html") == Paths{"about.html"});
-    CHECK(look("http://localhost:5000/about.html").empty());
+    write({"index.html", "about.html", "docs.html", "style.css"});
+    CHECK(look(shown("/about.html?a=1#top")) == Paths{"index.html", "docs.html"});
+    CHECK(look(shown("/site/docs.html")) == Paths{"index.html"});
+    CHECK(look(shown("/")).empty());
+    // One that failed was not looked at, whatever else the call showed.
+    write({"index.html", "about.html", "docs.html"});
+    CHECK(look(shown("/about.html") + failed("/docs.html")) == Paths{"index.html", "docs.html"});
+    CHECK(look(shown("/") + failed("/docs.html")) == Paths{"docs.html"});
+    CHECK(look(failed("/docs.html") + shown("/docs.html")).empty()); // on a phone, not a desktop
+    // Of two with one name it is the one at that address. A layout is opened by no name of its own.
+    write({"index.html",
+           "blog/index.html",
+           "_layouts/default.html",
+           "src/includes/head.html",
+           "about.html"});
+    CHECK(look(shown("/index.html")) == Paths{"blog/index.html", "about.html"});
+    CHECK(look(shown("/blog/index.html")) == Paths{"about.html"});
+    CHECK(look(shown("/about.html")).empty());
     done("edit", {{"path", "style.css"}});
     facts.begin({});
     CHECK(facts.unseen_pages().empty());

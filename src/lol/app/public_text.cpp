@@ -35,6 +35,7 @@ constexpr std::array kShapes{
     "compacting after a merge: {e}"sv,
     "config read again: {n} providers"sv,
     "config: {e}"sv,
+    "data copies: cannot lock {}: {e}"sv,
     "data copies: {e}"sv,
     "exit after {n} ms (tasks {n} ms, agents and mcp {n} ms)"sv,
     "exit: {n} process groups stopped, {n} tasks still running"sv,

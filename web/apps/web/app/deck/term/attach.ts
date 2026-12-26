@@ -59,10 +59,10 @@ const TOLD_MS = 3000;
 const tells = (text: string): boolean => ['\r', '\n', '\x04'].includes(text.at(-1) ?? '');
 /** SIGKILL. On a small machine it is mostly the kernel, out of memory. */
 export const KILLED = 137;
-/** The end of a line that leaves a shell. */
+/** A line that leaves a shell, and is nothing else. */
 const leaves = (line: string): boolean =>
-  line.endsWith('\x04') || /\b(?:exit|logout)[ \d]*[\r\n]$/.test(line);
-/** As much of a line as that needs. */
+  line.endsWith('\x04') || /(?:^|[\r\n]) ?(?:exit|logout)(?: \d{1,3})? ?[\r\n]$/.test(line);
+/** So much of a line is kept: more than the longest that leaves, so none is taken for its end. */
 const LINE = 16;
 
 export const attach = ({ open, paper, onState, later }: AttachOptions): Attached => {

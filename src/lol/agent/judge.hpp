@@ -98,9 +98,10 @@ struct CheckFact {
     std::string command{}; // as the agent sent it, whole; its newest run is meant
     Tree tree = Tree::unknown;
     std::string detail{}; // the files that changed, or why it is not known
-    // Red, and first so on files this run had changed: green before that, or not run. False also
-    // when that is not known.
-    bool broken_here = false;
+    // Its checks that are red, and first so on files this run had changed: green before that, or
+    // not run. Each as its own command, `make test` of `make test | tail`. Without those of which
+    // that is not known.
+    std::vector<std::string> broken{};
 };
 
 inline constexpr std::size_t kExcerptMax = 1200;

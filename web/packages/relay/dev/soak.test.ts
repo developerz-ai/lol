@@ -1,5 +1,5 @@
 import { expect, setDefaultTimeout, test } from 'bun:test';
-import { soak } from './soak';
+import { descriptors, soak } from './soak';
 
 setDefaultTimeout(180_000);
 
@@ -15,4 +15,8 @@ test('pages that come and go, over servers that are cut, leave nothing behind', 
 test('a soak in which nobody got to work is none', async () => {
   const none = soak({ seconds: 1, boxes: 0, apart: false, log: () => undefined, workWithin: 500 });
   await expect(none).rejects.toThrow('no terminal');
+});
+
+test('where there is no /proc, as on macOS, a soak says so and goes on', () => {
+  expect(descriptors('/proc/none')).toContain('not counted');
 });

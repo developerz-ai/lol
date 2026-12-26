@@ -898,6 +898,23 @@ TEST_CASE("app: two prunes at once move a worktree once and lose nothing",
     CHECK_FALSE(std::filesystem::exists(done));
 }
 
+TEST_CASE("app: a signature that git shows in a log is no commit of a worktree's",
+          "[app][worktree]") {
+    Pruning p;
+    p.sign();
+    const auto fresh = ensure_worktree(p.root, "fresh", p.git.runner(), p.git.runner());
+    REQUIRE(fresh.has_value());
+    const auto merged = p.worktree("merged");
+    p.land(merged);
+    const auto r = p.prune();
+    // Failure first: a reflog of one entry and its signature passed for work, and that had landed:
+    // the worktree went to the trash before anybody had begun in it.
+    CHECK(p.kept_why(r, fresh->path) ==
+          "lol/fresh has no commits of its own yet: work not started is not merged");
+    CHECK(p.kept_why(r, merged).empty());
+    CHECK_FALSE(std::filesystem::exists(merged));
+}
+
 TEST_CASE("app: a worktree never committed to is not merged, only cut from the base",
           "[app][worktree]") {
     Pruning p;

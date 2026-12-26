@@ -520,6 +520,18 @@ drop_half_made(const fs::path& repo_root, const fs::path& tree, const RunCommand
     if (auto ok = refuse_with_repositories(tree, *git_dir); !ok) {
         return ok;
     }
+    // Its reflog goes with it. The HEAD of one that git was killed in has seen one commit only.
+    const auto been = git_ok(run, tree, {"rev-list", "-g", "HEAD", "--"});
+    if (!been) {
+        return std::unexpected(been.error());
+    }
+    const auto now = been->substr(0, been->find('\n'));
+    for (const auto part : std::views::split(std::string_view{*been}, '\n')) {
+        if (const std::string_view commit{part}; !commit.empty() && commit != now) {
+            return std::unexpected(
+                index_lost(tree, std::format("its HEAD was on {} once", commit.substr(0, 12))));
+        }
+    }
     auto only = only_in_half_made(tree, *git_dir, "HEAD", run);
     if (!only) {
         return std::unexpected(only.error());
@@ -632,13 +644,14 @@ std::string update_submodules(const fs::path& tree) {
 
 // Takes a submodule away that git was killed in, as drop_half_made() does a worktree: `git
 // submodule update` would pass over it, every file of its commit staged as deleted. Its git dir
-// goes only when it was still being cloned: one with refs may hold commits that are nowhere else,
-// and git checks the submodule out from it again.
+// goes only when it was still being cloned and has no object yet: a commit that is nowhere else may
+// be in any other, on a ref, in a reflog or on neither, and git checks the submodule out from it
+// again.
 std::expected<void, Error> drop_half_made_submodule(const fs::path& at,
                                                     const fs::path& git_dir,
                                                     const std::string& commit,
                                                     const RunCommand& run) {
-    const auto refs = git_ok(run, at, {"for-each-ref", "--count=1"});
+    const auto objects = git_ok(run, at, {"count-objects", "-v"});
     // What HEAD alone has: checked out anew, nothing would show it any more.
     const auto adrift = git_ok(run,
                                at,
@@ -651,20 +664,21 @@ std::expected<void, Error> drop_half_made_submodule(const fs::path& at,
                                 "--tags",
                                 "--remotes",
                                 commit});
-    if (!refs || !adrift) {
-        return std::unexpected(!refs ? refs.error() : adrift.error());
+    if (!objects || !adrift) {
+        return std::unexpected(!objects ? objects.error() : adrift.error());
     }
     if (!adrift->empty()) {
         return std::unexpected(
             index_lost(at, std::format("its commit {} is on no branch", adrift->substr(0, 12))));
     }
-    const auto rest = refs->empty() ? git_dir : git_dir / "index.lock"; // the killed git's own
+    const bool empty = objects->starts_with("count: 0\n") && objects->contains("\nin-pack: 0\n");
+    const auto rest = empty ? git_dir : git_dir / "index.lock"; // the killed git's own
     if (auto ok = refuse_with_repositories(at, rest); !ok) {
         return ok;
     }
     std::error_code ec;
     const auto from = fs::relative(git_dir, at, ec);
-    if (!refs->empty() &&
+    if (!empty &&
         (from.empty() || *from.begin() != "..")) { // `git clone X at`, not git's own doing
         return std::unexpected(index_lost(at, "its git directory is in it"));
     }
