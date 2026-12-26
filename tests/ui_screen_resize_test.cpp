@@ -163,11 +163,27 @@ std::vector<Case> cases() {
          .size = {50, 188},
          .above = 60,
          .steps = {{{48, 188}, 50ms}, {{46, 188}, 50ms}, {{48, 188}, 0ms}}},
+        // The same terminal on a phone, and at the desk again.
+        {.name = "to-the-desk",
+         .size = {38, 56},
+         .above = 40,
+         .streams = true,
+         .steps = {{{50, 222}, 0ms}}},
+        {.name = "to-the-phone",
+         .size = {50, 222},
+         .above = 40,
+         .streams = true,
+         .steps = {{{38, 56}, 0ms}}},
+        {.name = "phone-and-back",
+         .size = {50, 222},
+         .above = 40,
+         .streams = true,
+         .steps = {{{38, 56}, 900ms}, {{50, 222}, 0ms}}},
     };
     // NOLINTNEXTLINE(cert-msc32-c,cert-msc51-cpp): the same ones each time
     std::mt19937 rng{20261226};
     const auto one_of = [&rng](const auto& all) { return all.at(rng() % all.size()); };
-    constexpr std::array<std::size_t, 7> kCols{80, 100, 133, 160, 188, 212, 218};
+    constexpr std::array<std::size_t, 9> kCols{45, 56, 80, 100, 133, 160, 188, 212, 222};
     constexpr std::array<std::size_t, 4> kRows{30, 36, 44, 52};
     constexpr std::array kPauses{0ms, 20ms, 60ms, 100ms, 200ms, 260ms, 400ms};
     for (int i = 0; i < 21; ++i) {

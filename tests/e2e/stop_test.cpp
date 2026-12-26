@@ -10,6 +10,7 @@
 #include <signal.h> // NOLINT(modernize-deprecated-headers): kill(2)
 #include <sys/stat.h>
 
+#include <boost/regex.hpp>
 #include <catch2/catch_test_macros.hpp>
 
 #include <algorithm>
@@ -567,7 +568,10 @@ TEST_CASE("e2e: a key split by colour codes is redacted all the same", "[e2e]") 
     repl.mark();
     repl.type("and?");
     REQUIRE(repl.done());
-    CHECK_FALSE(lol::ui::text::sanitize(repl.out()).contains("e2e-not-a-real-key"));
+    // Only the colours go: a jump of the cursor stands for what was on the row already, as the
+    // blank between the two words of the model's command.
+    const boost::regex colours{R"(\x1b\[[0-9;]*m)"};
+    CHECK_FALSE(boost::regex_replace(repl.out(), colours, "").contains("e2e-not-a-real-key"));
     CHECK(repl.asked_with("«redacted»") > 0);
     for (auto body : repl.asked()) {
         for (auto at = body.find("\\u001b"); at != std::string::npos;
