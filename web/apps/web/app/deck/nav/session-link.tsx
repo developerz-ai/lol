@@ -42,8 +42,9 @@ export function SessionLink(props: {
   const here = createMemo((): 'page' | undefined =>
     inView(deck, nav.place())?.id === props.id ? 'page' : undefined,
   );
-  /** What may be cut, in full: what it does or how its tmux is called, and its folder. */
-  const about = (one: Session): string => [goalOf(one), one.dir].filter(Boolean).join('\n');
+  /** What may be cut, in full: what it does or how its tmux is called, what runs, its folder. */
+  const about = (one: Session): string =>
+    [goalOf(one), one.runs, one.dir].filter(Boolean).join('\n');
   const close = (): void => {
     const one = session();
     if (one !== undefined) closer.close(one.id, terminalName(one));

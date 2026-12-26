@@ -16,6 +16,11 @@
   color: t.role('fg-muted');
 }
 
+// The cross that closes a terminal stands at the end of this line, not of the folder's.
+.command:has(> .icon) {
+  padding-inline-end: t.rem(36px);
+}
+
 .alive {
   color: t.role('fg-strong');
   font-weight: t.weight(semibold);

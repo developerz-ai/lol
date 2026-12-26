@@ -38,7 +38,7 @@ describeStage(
         .page()
         .all('aside nav a[title]')
         .map((each) => each.getAttribute('title'));
-      expect(titles).toContain('my-tmux\n/home/me');
+      expect(titles).toContain('my-tmux\nhtop\n/home/me');
       expect(titles).toContain(
         'invoices as PDF\n/home/me/workspace/acme/billing-and-subscriptions-service',
       );

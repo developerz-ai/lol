@@ -7,13 +7,10 @@
 
 .start {
   @include t.truncate;
-
-  // Gives way before the end does.
-  flex: 0 1000 auto;
 }
 
+// A few letters, never cut.
 .end {
-  @include t.truncate;
-
-  flex: 0 1 auto;
+  flex: none;
+  white-space: nowrap;
 }

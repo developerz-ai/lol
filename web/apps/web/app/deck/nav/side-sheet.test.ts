@@ -5,7 +5,8 @@ import { describeStage } from '../../../test/stage';
 describeStage('side-phone', (it) => {
   const HERE = 'home/1';
   const rows = () => [...it.page().all('dialog a[data-row]')];
-  const tap = async (href: string) => {
+  /** Answers whether the browser was kept from following the link itself. */
+  const tap = async (href: string, held = {}) => {
     let stopped = false;
     const row = rows().findLast((each) => each.getAttribute('href') === href);
     if (row === undefined) expect.unreachable(`no row leads to ${href}`);
@@ -13,6 +14,7 @@ describeStage('side-phone', (it) => {
       preventDefault: () => {
         stopped = true;
       },
+      ...held,
     });
     await it.settle();
     return stopped;
@@ -53,8 +55,9 @@ describeStage('side-phone', (it) => {
   });
 
   test('the row one is on closes it, and what is held with Ctrl is the browser’s', async () => {
-    it.page().fire(rows()[0] as never, 'click', { ctrlKey: true });
-    await it.settle();
+    for (const key of ['ctrlKey', 'metaKey', 'shiftKey']) {
+      expect(await tap('#/session/home/9', { [key]: true })).toBe(false);
+    }
     expect(it.stage().nav.sheet()).toEqual({ name: 'side' });
     await tap('#/session/home/1');
     expect(it.stage().nav.sheet()).toBeUndefined();
