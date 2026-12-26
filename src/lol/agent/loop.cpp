@@ -260,6 +260,9 @@ bool tells_of_a_stop(std::string_view reminder) {
            (line.contains(" exited=143 (") || line.contains(" exited=130 ("));
 }
 
+// How long a subagent waits for a quota: main waits for it meanwhile.
+constexpr std::chrono::hours kLongestPark{1};
+
 constexpr std::string_view kNoImages =
     "[image left out: this model cannot see images. Pick one that can (/model), or read it with "
     "a tool that describes it.]";
@@ -580,6 +583,9 @@ provider::Request Agent::request_shape() const {
         req.max_tokens = std::min(req.max_tokens, reply_limit_);
     }
     req.agent = spec_.name;
+    if (spec_.role != "main") {
+        req.longest_park = kLongestPark;
+    }
     if (spec_.thinking) {
         req.reasoning = *spec_.thinking;
         req.reasoning_chosen = true;
@@ -1784,6 +1790,10 @@ asio::awaitable<TurnEnd> Agent::take_turns(Report& report) {
                     why.message +=
                         std::format(": {}, after `/model` with another model", spec_.go_on);
                 }
+            }
+            if (reply.error().back_at && spec_.role != "main") {
+                why.message += ". Give its work to another model: `task {model}`, or `set_models` "
+                               "for all that come";
             }
             if (refused && spec_.role == "main") {
                 why.message += std::format(

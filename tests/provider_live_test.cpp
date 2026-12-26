@@ -270,7 +270,7 @@ public:
 
     void on_usage(const UsageRecord& /*record*/) override {}
 
-    void on_park(SystemTime /*until*/) override {}
+    void on_park(const Park& /*park*/) override {}
 };
 
 } // namespace
