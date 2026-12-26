@@ -617,12 +617,13 @@ std::size_t command_index(const Words& w) {
         std::size_t operands = 0;
     };
 
-    static constexpr std::array<Wrapper, 14> kWrappers{{{"sudo", "ughpCrtTDRU"},
+    static constexpr std::array<Wrapper, 15> kWrappers{{{"sudo", "ughpCrtTDRU"},
                                                         {"doas", "uC"},
                                                         {"env", "uC"},
                                                         {"nice", "n"},
                                                         {"ionice", "cnpPu"},
                                                         {"timeout", "ks", 1},
+                                                        {"flock", "wE", 1},
                                                         {"stdbuf", "ioe"},
                                                         {"setsid", ""},
                                                         {"nohup", ""},

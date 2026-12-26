@@ -355,7 +355,7 @@ TEST_CASE("ui screen: while the line editor writes, what others print waits", "[
     CHECK(sink.writes() == writes);
     REQUIRE(screen.editor_drew(1, {.row = 0, .col = 3}));
     REQUIRE(screen.paint_now());
-    CHECK(sink.vt().screen() == V{"one", "two", rule(20), "", rule(20), "status 2", "", ""});
+    CHECK(sink.vt().screen() == V{"one", "two", rule(20), "❯ x", rule(20), "status 2", "", ""});
     CHECK(sink.bytes().contains('\a'));
 }
 

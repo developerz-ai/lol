@@ -33,7 +33,7 @@ struct DataFiles {
 inline constexpr std::size_t kDataEntries = 5'000;
 
 // The SQLite files under `root` by name (`*.db`, `*.sqlite`, …) and first bytes, those near the top
-// first. Not those of packages, caches and hidden directories (`node_modules`, `.venv`).
+// first. Not those of packages and caches (`node_modules`, `.venv`).
 [[nodiscard]] DataFiles data_files(const std::filesystem::path& root,
                                    std::size_t most = kDataEntries);
 

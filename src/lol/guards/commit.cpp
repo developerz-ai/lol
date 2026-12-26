@@ -139,9 +139,10 @@ std::vector<std::string> pushed_revs(std::span<const std::string> args) {
     return revs;
 }
 
-// `$G`, `"$@"`: what it names, only the shell knows.
+// `$G`, `"$@"`, `"$(which git)"`: what it names, only the shell knows.
 bool in_variable(std::string_view word) {
-    return word.starts_with('$') || word.starts_with('`');
+    return word.size() > 1 && word.starts_with('$') &&
+           (!word.starts_with("$(") || word.ends_with(')'));
 }
 
 // Is there a `git commit` or a `git push` in `w` from word `from` on, or a `git $x` that may be

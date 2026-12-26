@@ -147,12 +147,20 @@ describeStage(
       const [left = '', right = ''] = panes().map((id) => id ?? '');
       it.stage().set(right, { runs: 'htop' });
       await it.settle();
-      const { focused = 0 } = task.fake.terminals.at(-2) ?? {};
+      const next = task.fake.terminals.at(-2);
+      if (next === undefined) expect.unreachable('two terminals');
+      // As in a browser: what lies under an open dialog takes no focus.
+      let given = 0;
+      const focus = next.focus.bind(next);
+      next.focus = () => {
+        focus();
+        if (it.page().find('dialog') === null) given += 1;
+      };
       await it.press('Close htop');
       await it.press('Close the terminal');
       await it.until(() => it.page().find('dialog') === null);
       expect(panes()).toEqual([left]);
-      expect(task.fake.terminals.at(-2)?.focused).toBeGreaterThan(focused);
+      expect(given).toBeGreaterThan(0);
     });
 
     test('after Enter it asks until the server was looked at again: a program may run by now', async () => {

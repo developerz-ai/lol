@@ -74,6 +74,14 @@ export function Switcher(props: {
     on,
     run: () => opener.open(box),
   });
+  const action = (id: string, name: string, run: () => void): Target => ({
+    id,
+    kind: 'action',
+    name,
+    more: '',
+    on: '',
+    run,
+  });
   /** What is on a server is what one knows it by, more than its name. */
   const worksOn = (box: DeckId): string => {
     const names = deck.sessionIds(box).map((one) => deck.session(one)?.name ?? '');
@@ -95,27 +103,17 @@ export function Switcher(props: {
       ...[...sessions].flatMap((one): Target[] => {
         const session = deck.session(one);
         if (session === undefined) return [];
-        if (session.kind === 'shell') {
-          const name = terminalName(session);
-          return [
-            {
-              id: one,
-              kind: 'session',
-              name,
-              more: name === session.name ? '' : session.name,
-              on: boxName(session.box),
-              run: () => nav.go(placeOfShell(session)),
-            },
-          ];
-        }
+        const isShell = session.kind === 'shell';
+        const name = isShell ? terminalName(session) : session.name;
+        const also = isShell ? session.name : goalOf(session);
         return [
           {
             id: one,
             kind: 'session',
-            name: session.name,
-            more: goalOf(session) ?? '',
+            name,
+            more: also === null || also === name ? '' : also,
             on: boxName(session.box),
-            run: () => nav.go({ at: 'session', session: one }),
+            run: () => nav.go(isShell ? placeOfShell(session) : { at: 'session', session: one }),
           },
         ];
       }),
@@ -129,38 +127,10 @@ export function Switcher(props: {
           run: () => nav.go({ at: 'box', box }),
         }),
       ),
-      {
-        id: 'new',
-        kind: 'action',
-        name: t('deck.newTask'),
-        more: '',
-        on: '',
-        run: () => nav.open(startHere(deck, nav.place())),
-      },
-      {
-        id: 'terminal',
-        kind: 'action',
-        name: t('deck.newTerminal'),
-        more: '',
-        on: '',
-        run: () => opener.open(),
-      },
-      {
-        id: 'add',
-        kind: 'action',
-        name: t('deck.addServer'),
-        more: '',
-        on: '',
-        run: () => nav.open({ name: 'add-box' }),
-      },
-      {
-        id: 'settings',
-        kind: 'action',
-        name: t('deck.nav.settings'),
-        more: '',
-        on: '',
-        run: () => nav.go({ at: 'settings' }),
-      },
+      action('new', t('deck.newTask'), () => nav.open(startHere(deck, nav.place()))),
+      action('terminal', t('deck.newTerminal'), () => opener.open()),
+      action('add', t('deck.addServer'), () => nav.open({ name: 'add-box' })),
+      action('settings', t('deck.nav.settings'), () => nav.go({ at: 'settings' })),
       ...online().flatMap((box) => [
         terminalOn(box, t('deck.newTerminal'), boxName(box)),
         {

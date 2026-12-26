@@ -20,7 +20,7 @@ import { Followers } from './follow';
 import { boxIn, deckId, sessionIn, wireId } from './ids';
 import { createCell, type Table } from './table';
 import { Terminals } from './terminals';
-import type { HubRelay, RelayLink, RelayState } from './types';
+import type { DeckId, HubRelay, RelayLink, RelayState } from './types';
 
 export interface Tables {
   readonly boxes: Table<Box>;
@@ -115,8 +115,10 @@ export class Relay implements RelayLink {
       },
     });
     const { connection } = this;
+    const online = (session: DeckId): boolean =>
+      this.#knows(session) && connection.online && !this.#resting;
     this.followers = new Followers({
-      online: (session) => this.#knows(session) && connection.online && !this.#resting,
+      online,
       open: (session, from) =>
         connection.call('session.open', {
           session: wireId(session),
@@ -126,7 +128,7 @@ export class Relay implements RelayLink {
         void connection.call('session.leave', { session: wireId(session) }).catch(quiet),
     });
     this.terminals = new Terminals({
-      online: (session) => this.#knows(session) && connection.online && !this.#resting,
+      online,
       open: (session, cols, rows) =>
         connection.call('term.open', { session: wireId(session), cols, rows }),
       size: (term, cols, rows) =>

@@ -6,18 +6,11 @@ import { iconColumns2 } from '@ultimat3/ui/icons/columns-2';
 import { iconPlus } from '@ultimat3/ui/icons/plus';
 import { iconRows2 } from '@ultimat3/ui/icons/rows-2';
 import { iconX } from '@ultimat3/ui/icons/x';
-import {
-  createEffect,
-  createMemo,
-  createSignal,
-  onCleanup,
-  onSettled,
-  Show,
-  untrack,
-} from 'solid-js';
+import { createEffect, createMemo, createSignal, onCleanup, Show, untrack } from 'solid-js';
 import { useNav } from '../nav/nav';
 import { shellBy, useOpener } from '../nav/new-terminal';
-import { type PaneShortcut, shortcutOf } from '../nav/shortcut-of';
+import { shortcutOf } from '../nav/shortcut-of';
+import { hearKeys } from '../nav/shortcuts';
 import { IconButton } from '../parts/button';
 import { createMedia, ROOMY } from '../parts/media';
 import { Confirm } from '../parts/sheet';
@@ -184,13 +177,10 @@ export function Desk(props: DeskProps): JSX.Element {
     } else setClosing(pane);
   };
 
-  /** A terminal takes the keys itself when it comes to the front; the agent's line is given them. */
-  const toAgent = (pane: PaneId | undefined): void => {
-    if (pane === 'agent') {
-      root?.querySelector<HTMLElement>('[data-pane="agent"] textarea')?.focus();
-    }
-  };
-  const keys = new Map<PaneId, () => void>();
+  /** How each pane is given the keys. */
+  const keys = new Map<PaneId, () => void>([
+    ['agent', () => root?.querySelector<HTMLElement>('[data-pane="agent"] textarea')?.focus()],
+  ]);
   /** While something lies over the page the keys are not to be had. */
   const top = createMemo(() =>
     closing() === undefined && nav.sheet() === undefined ? desk.front() : undefined,
@@ -204,9 +194,8 @@ export function Desk(props: DeskProps): JSX.Element {
     const active = document.activeElement;
     const nobody = active === null || active === document.body;
     if (!nobody || matchMedia('(pointer: coarse)').matches) return;
-    if (pane !== 'agent') keys.get(pane)?.();
-    // Its page also has shortcuts of one letter: it takes the keys only from a pane that went.
-    else if (before !== undefined && before !== pane) toAgent(pane);
+    // The agent's page also has shortcuts of one letter: it takes them only from a pane that went.
+    if (pane !== 'agent' || (before !== undefined && before !== pane)) keys.get(pane)?.();
   });
   onCleanup(
     opener.serve(() => {
@@ -216,32 +205,26 @@ export function Desk(props: DeskProps): JSX.Element {
       return true;
     }),
   );
-  const does = (shortcut: PaneShortcut): void => {
-    if (shortcut.does === 'close') close();
-    else if (shortcut.does === 'split') {
-      if (roomy()) void desk.split(shortcut.way);
-    } else if (shortcut.does === 'grow') desk.grow(shortcut.by);
-    else toAgent(desk.move(shortcut.to));
-  };
-  onSettled(() => {
-    const press = (event: KeyboardEvent): void => {
-      if (nav.sheet() !== undefined || closing() !== undefined) return;
-      const shortcut = shortcutOf(event, true);
-      if (
-        shortcut?.does !== 'close' &&
-        shortcut?.does !== 'split' &&
-        shortcut?.does !== 'grow' &&
-        shortcut?.does !== 'move'
-      ) {
-        return;
-      }
-      event.preventDefault();
-      event.stopPropagation();
-      does(shortcut);
-    };
-    // Before the terminal hears it.
-    window.addEventListener('keydown', press, { capture: true });
-    return () => window.removeEventListener('keydown', press, { capture: true });
+  // Before the terminal hears it.
+  hearKeys((event) => {
+    if (nav.sheet() !== undefined || closing() !== undefined) return false;
+    const shortcut = shortcutOf(event, true);
+    switch (shortcut?.does) {
+      case 'close':
+        close();
+        return true;
+      case 'split':
+        if (roomy()) void desk.split(shortcut.way);
+        return true;
+      case 'grow':
+        desk.grow(shortcut.by);
+        return true;
+      case 'move':
+        keys.get(desk.move(shortcut.to) ?? '')?.();
+        return true;
+      default:
+        return false;
+    }
   });
 
   return (

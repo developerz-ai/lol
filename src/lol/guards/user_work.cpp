@@ -600,6 +600,9 @@ std::vector<std::string> lost_with(const UserWork& work,
             }
             continue;
         }
+        if (target.pattern.empty() && !is_there(target.literal)) {
+            continue; // also in a directory that is the user's as a whole
+        }
         for (const auto& file : work.files) {
             const auto path = work.root / bare(file);
             const bool named = (file.untracked || !untracked_only) &&

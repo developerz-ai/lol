@@ -132,7 +132,8 @@ public:
                std::size_t at,
                std::vector<Place>& places,
                const std::vector<Place>& failed = {}) {
-        bool function = parsed.brackets[at].contains("()"); // `name() {`, `name() (`
+        // `name() {`, `name() (`, and what stands in one.
+        bool function = in_function() || parsed.brackets[at].contains("()");
         for (const char bracket : parsed.brackets[at]) {
             if (bracket == '(') {
                 open_.push_back({.subshell = true, .function = function, .before = places});
@@ -141,6 +142,7 @@ public:
             } else if (!open_.empty() && open_.back().subshell) {
                 places = std::move(open_.back().before);
                 open_.pop_back();
+                function = in_function() || parsed.brackets[at].contains("()");
             } else { // a label of a `case`
                 skipped(places);
             }
@@ -165,7 +167,7 @@ public:
     }
 
     // In a function's body, which runs where it is called from.
-    [[nodiscard]] bool in_function() const { return std::ranges::any_of(open_, &Open::function); }
+    [[nodiscard]] bool in_function() const { return !open_.empty() && open_.back().function; }
 
 private:
     static constexpr std::array<std::string_view, 5> kBefore{"then", "do", "!", "time", "coproc"};

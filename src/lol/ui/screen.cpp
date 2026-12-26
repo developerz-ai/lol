@@ -403,10 +403,10 @@ std::expected<void, Error> Screen::update(std::span<const std::string> committed
         // ASCII: a terminal that counts its columns otherwise has it wrong, and it stays.
         if (takes != 1 || at >= was || linked != line || !ascii(line) ||
             fit_row(line) != fit_row(drawn_preview_[at])) {
-            for (std::size_t i = 0; i < takes; ++i) {
+            for (auto i = takes; i-- > 0;) { // the first last: the cursor is there then
                 out += erase(at + i);
             }
-            out += cup(top + at, 1);
+            out += at < was ? "" : cup(top + at, 1);
             out += linked;
         }
         at += takes;

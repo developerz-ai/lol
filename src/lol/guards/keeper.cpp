@@ -89,7 +89,7 @@ private:
                 stayed.clear();
             }
             blocks.enter(parsed, at, dirs, stayed);
-            lost_ = !keep_few(dirs) || lost_;
+            keep(dirs);
             // First what the line means to do, then what it does when a `cd` fails.
             std::ranges::stable_partition(dirs, std::logical_not{}, &Stand::fell);
             look(dirs.size());
@@ -126,11 +126,11 @@ private:
                 const auto from = dirs;
                 auto failed = change_dir(w, cd_may_be_left_out(parsed, at), dirs, left);
                 left.insert(left.end(), from.begin(), from.end());
-                lost_ = !keep_few(left) || lost_;
+                keep(left);
                 const bool inverted = std::ranges::contains(std::span(line).first(i), "!");
                 auto& then = parsed.links[at] == Link::and_then && !inverted ? stayed : dirs;
                 std::ranges::move(failed, std::back_inserter(then));
-                lost_ = !keep_few(stayed) || lost_;
+                keep(stayed);
                 continue;
             }
             const auto called = inner_line(parsed, at, i);
@@ -222,7 +222,9 @@ private:
         bool guess = false;
         bool fell = false; // only when a `cd` before failed or was skipped
 
-        bool operator==(const Stand&) const = default;
+        bool operator==(const Stand& other) const {
+            return dir == other.dir && guess == other.guess;
+        }
 
         [[nodiscard]] Stand fallen_back() const {
             auto out = *this;
@@ -230,6 +232,12 @@ private:
             return out;
         }
     };
+
+    // Each place once; where both a `cd` that fails and one that does not lead there, the latter.
+    void keep(std::vector<Stand>& places) const {
+        std::ranges::stable_partition(places, &Stand::fell);
+        lost_ = !keep_few(places) || lost_;
+    }
 
     void stand_in(const Stand& stand, bool in_function) {
         stand_ = stand;
@@ -311,16 +319,22 @@ private:
             look(to->size());
             for (const auto& each : *to) {
                 auto dir = cd_path(w, from.dir, each);
-                // `cd gone/..` fails, though `dir` is there.
-                const bool there = std::filesystem::is_directory(dir, ignored_) &&
-                                   std::filesystem::is_directory(from.dir / each, ignored_);
+                // `cd gone/..` fails, though `dir` is there. Out of a directory that is not there
+                // yet, which the line made then, the way up is open.
+                const bool made = !std::filesystem::exists(from.dir, ignored_);
+                const bool there =
+                    made ? each.find_first_not_of("./") == std::string::npos ||
+                               std::filesystem::is_directory(dir, ignored_)
+                         : std::filesystem::is_directory(dir, ignored_) &&
+                               std::filesystem::is_directory(from.dir / each, ignored_);
                 if (!both && dir != kNewPlace && !there) {
                     failed.push_back(from.fallen_back());
                 }
                 next.push_back({.dir = std::move(dir), .guess = from.guess, .fell = from.fell});
             }
         }
-        lost_ = !keep_few(next) || !keep_few(failed) || lost_;
+        keep(next);
+        keep(failed);
         dirs = std::move(next);
         return failed;
     }

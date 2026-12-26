@@ -31,7 +31,8 @@ struct Checkout {
     lol::test::TempDir dir;
     UserWork work;
 
-    Checkout() {
+    // `below`: as far down as a checkout may lie; `cd ..` may lead to each directory above it.
+    explicit Checkout(const std::string& below = "") {
         for (const auto* path : {".git/HEAD",
                                  "calc.py",
                                  "notes.txt",
@@ -40,9 +41,9 @@ struct Checkout {
                                  "docs/x.md",
                                  "own.txt",
                                  "build/x.o"}) {
-            put(dir, path, "x");
+            put(dir, below + path, "x");
         }
-        work.root = fs::canonical(dir.path());
+        work.root = fs::canonical(dir / below);
         work.files = {{.path = "calc.py", .hash = 1, .untracked = false},
                       {.path = "data/", .hash = {}, .untracked = true},
                       {.path = "notes.txt", .hash = 1, .untracked = true},
@@ -75,6 +76,8 @@ struct Checkout {
     }
 };
 
+constexpr const char* kDeep = "home/me/work/a/b/c/d/e/";
+
 std::string repeated(int times, const std::function<std::string(int)>& piece) {
     std::string out;
     for (int i = 0; i < times; ++i) {
@@ -86,7 +89,7 @@ std::string repeated(int times, const std::function<std::string(int)>& piece) {
 } // namespace
 
 TEST_CASE("guards: each package of a line costs what the first one did", "[guards]") {
-    const Checkout c;
+    const Checkout c(kDeep);
     const auto packages = [](int n) {
         return repeated(
             n, [](int i) { return std::format("mkdir -p p{0} && cd p{0}; touch x; cd ..; ", i); });
@@ -168,7 +171,7 @@ TEST_CASE("guards: long ordinary lines are read to their end", "[guards]") {
         "python3 - <<'EOF'\nprint(@)\nEOF\n",
         "npm test || npm test; ",
         "{ echo a; echo b; } | sort; "};
-    const Checkout c;
+    const Checkout c(kDeep);
     std::mt19937 random(20261226); // NOLINT(*-msc51-cpp): the same lines every time
     std::size_t most = 0;
     for (int line = 0; line < 150; ++line) {
@@ -209,6 +212,7 @@ TEST_CASE("guards: what a function is given is not known in it", "[guards]") {
         CAPTURE(refused);
         CHECK(c.refusal(refused).starts_with("refused: "));
     }
+    CHECK(c.refusal("flock /tmp/x rm notes.txt").contains("notes.txt"));
     for (const auto* runs : {"clean() { local d=\"$1\"; rm -rf \"/tmp/x/$d\"; }; clean a",
                              "greet() { local n=\"$1\"; echo \"$n\"; }; greet a; rm -f own.txt",
                              "function build { make \"$1\"; }; build all"}) {

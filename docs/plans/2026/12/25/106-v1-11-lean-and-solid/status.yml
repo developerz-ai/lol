@@ -4,10 +4,10 @@ status: in_progress
 created_by: "claude (opus 5.6), coordinator"
 worked_by: "claude (opus 5.6), coordinator + 20 seats"
 owner: developerz-ai
-percent: 85
-current_focus: "round 2: all rows are built; seven independent reviews ran on them and what they found is being mended, each with a test that was red first"
+percent: 90
+current_focus: "stopped by a usage limit on 2026-12-26 at 03:16: all rows are built, seven reviews ran, most of what they found is mended; draft PR 177 holds the tree"
 slices:
-  - { file: overview.md, status: in_progress, percent: 85 }
+  - { file: overview.md, status: in_progress, percent: 90 }
 prs:
   - { id: 1, slices: [overview.md], base: main, depends_on: [], gate: "bin/check, by CI's legs", number: 177, state: draft }
 evidence:
@@ -25,5 +25,5 @@ tried_failed:
   - "20 seats before the shared build was green once: a pass of under 3 minutes took over an hour"
   - "every seat building for itself: 45 compilers took 18 GB of 24 on 2026-12-25 at 19:06; since then one build, in a cgroup with MemoryMax"
 deviations: []
-next_step: "1. The findings of the reviews are mended (tmp/lol/v111/BRIEF.md has the seats' rules). 2. Full suite on the shared build, snapshot 9, CI green on every leg with the Mac's end-to-end step (issue 166). 3. The same five eval tasks on v1.10.0 and on this (tmp/lol/v111/ab). 4. The landing's run recorded again; README, guide and roadmap true. 5. PR 177 out of draft, the bot's threads answered, bin/pr-merge. 6. v1.11.0-rc.1 first (release.yml changed), then v1.11.0, the web images, the numbers PR; close 166 after a green nightly."
+next_step: "1. CI of the newest snapshot: compile and tidy errors first (snapshot 9 had red tidy, bench, tsan and clang legs). 2. Finish four rows. guards: the review list of 8 is in, the last fuzz and guards_line_test 186, 268, guards_test 402 are not checked. ui: the review list of 9 is in, 120 end-to-end cases green; the reviewer scripts once more on the final binary; ui_repl_screen_test, ui_repl_test 225, ui_screen_test 358, app_screen_observer_test 148 were red on the build of 02:54. deck: the review list of 9 is in, but the script of the deck page is 0.7 KB over its budget. relay: done, the web gate is red in that budget only. 3. The reviewers of report, agent and net run their own scripts again on the mended binary (they were stopped in it). 4. Full suite, then CI green on every leg with the end-to-end step of the Mac (issue 166). 5. The v1.11 half of the comparison (tmp/lol/v111/ab/arm.sh; v1.10.0 passed 7 of 10 for $0.31). 6. The run on the landing page recorded again; README, guide, roadmap true. 7. PR 177 out of draft with the body in tmp/lol/v111/PR.md, threads answered, bin/pr-merge. 8. v1.11.0-rc.1 first (release.yml changed), then v1.11.0, the web images, the numbers PR; close 166 after a green nightly. Builds and suites only through a cgroup with MemoryMax (tmp/lol/v111/cap.sh)."
 last_updated: 2026-12-26

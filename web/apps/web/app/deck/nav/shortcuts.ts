@@ -21,6 +21,19 @@ const isOver = (target: EventTarget | null): boolean =>
 /** So long after a letter the next one belongs to the same word, wherever the focus went. */
 const WORD_MS = 1000;
 
+/** Before anything on the page hears it, a terminal included. Answers whether it was a key of ours. */
+export const hearKeys = (press: (event: KeyboardEvent) => boolean): void => {
+  const hear = (event: KeyboardEvent): void => {
+    if (!press(event)) return;
+    event.preventDefault();
+    event.stopPropagation();
+  };
+  onSettled(() => {
+    window.addEventListener('keydown', hear, { capture: true });
+    return () => window.removeEventListener('keydown', hear, { capture: true });
+  });
+};
+
 export function Shortcuts(): null {
   const deck = useDeck();
   const nav = useNav();
@@ -59,35 +72,23 @@ export function Shortcuts(): null {
   /** The word began in a pane, whose keys may go on to the one in front. */
   let inPane = false;
   /** Answers whether a letter is no shortcut: it is text here, or for what is about to take it. */
-  const isTaken = (event: KeyboardEvent): boolean => {
-    const { target, timeStamp } = event;
+  const isTaken = ({ target, timeStamp }: KeyboardEvent): boolean => {
     const goesOn = timeStamp - typedAt < WORD_MS;
     const field = isField(target);
     if (field || goesOn) typedAt = timeStamp;
     if (field) inPane = (target as Element).closest('[data-pane]') !== null;
-    if (isOver(target)) return true;
-    if (nav.sheet() !== undefined) {
-      // Asked for and not drawn yet: until it is, a letter would go into what lies under it.
-      event.preventDefault();
-      event.stopPropagation();
-      return true;
-    }
-    if (field || opener.opening() !== undefined) return true;
+    if (field || isOver(target) || opener.opening() !== undefined) return true;
     const nowhere = !(target instanceof Element) || target === document.body;
     return (nowhere && (inPane || !goesOn) && opener.take()) || goesOn;
   };
-  const press = (event: KeyboardEvent): void => {
+  hearKeys((event) => {
     const isLetter =
       !(event.altKey || event.ctrlKey || event.metaKey) &&
       (event.key.length === 1 || event.key === 'Enter');
+    // A sheet asked for and not drawn yet: until it is, a letter would go into what lies under it.
+    if (isLetter && nav.sheet() !== undefined && !isOver(event.target)) return true;
     const shortcut = shortcutOf(event, isLetter && isTaken(event));
-    if (shortcut === undefined || !does(shortcut)) return;
-    event.preventDefault();
-    event.stopPropagation();
-  };
-  onSettled(() => {
-    window.addEventListener('keydown', press, { capture: true });
-    return () => window.removeEventListener('keydown', press, { capture: true });
+    return shortcut !== undefined && does(shortcut);
   });
   return null;
 }

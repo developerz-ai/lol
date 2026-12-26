@@ -56,6 +56,9 @@ const within = function* (from: Element | null): Generator<Element> {
 /** A file is there after some turns of the event loop, on a busy machine after many. */
 const PATIENCE_MS = 4000;
 
+const pageOf = (element: Element): Element | undefined => [...within(element)].at(-1);
+let focused: { readonly on: Element; readonly page: Element | undefined } | undefined;
+
 /** What the deck calls on elements beyond the micro-DOM, on the class all of them have. */
 const METHODS: Readonly<Record<string, (this: Element, ...given: never[]) => unknown>> = {
   closest(selector: string) {
@@ -75,7 +78,7 @@ const METHODS: Readonly<Record<string, (this: Element, ...given: never[]) => unk
     return [...within(other)].includes(this);
   },
   focus() {
-    (document as { activeElement: unknown }).activeElement = this;
+    focused = { on: this, page: pageOf(this) };
   },
   setSelectionRange() {},
   scrollIntoView() {},
@@ -149,6 +152,13 @@ export const furnish = (): void => {
     });
   }
   fake.querySelector = () => null;
+  focused = undefined;
+  // With the element that had it the focus goes, and nobody has it.
+  Object.defineProperty(fake, 'activeElement', {
+    configurable: true,
+    get: () =>
+      focused !== undefined && pageOf(focused.on) === focused.page ? focused.on : document.body,
+  });
   fake.head = document.createElement('head');
   fake.visibilityState = 'visible';
 };
