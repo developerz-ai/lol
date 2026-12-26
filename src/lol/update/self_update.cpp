@@ -99,7 +99,8 @@ std::expected<Outcome, Error> self_update(const Options& options, Http& http) {
     if (!current) {
         return std::unexpected(current.error());
     }
-    const auto began_with = file_at(options.exe); // before the first wait
+    // Before the first wait. Only the lol that runs is replaced: `current` is its version.
+    const auto began_with = file_at(options.running.empty() ? options.exe : options.running);
     auto release = latest_release(http, options.api, options.pre);
     if (!release) {
         return std::unexpected(release.error());

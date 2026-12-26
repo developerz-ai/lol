@@ -442,6 +442,10 @@ std::expected<std::filesystem::path, std::string> executable() {
     return std::unexpected(std::format("cannot resolve /proc/self/exe: {}", why));
 }
 
+std::expected<std::filesystem::path, std::string> running_file() {
+    return "/proc/self/exe";
+}
+
 bool random_bytes(std::span<char> out) noexcept {
     ssize_t got = 0;
     do {

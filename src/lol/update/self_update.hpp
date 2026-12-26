@@ -38,6 +38,7 @@ public:
 struct Options {
     std::string_view current_version; // lol::kVersion
     std::filesystem::path exe;        // current_exe()
+    std::filesystem::path running{};  // leads to the file that runs, when `exe` may be another
     bool pre = false;                 // consider pre-releases (`lol update --pre`)
     bool unasked = false;             // nobody typed it: another major version is refused
     std::string_view target = kTarget;

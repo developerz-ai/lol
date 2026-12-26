@@ -17,6 +17,7 @@
 #include "lol/config/private_dir.hpp"
 #include "lol/net/https_client.hpp"
 #include "lol/net/proxy.hpp"
+#include "lol/os/process.hpp"
 #include "lol/provider/fuel.hpp"
 #include "lol/provider/net_transport.hpp"
 #include "lol/store/kv.hpp"
@@ -587,6 +588,7 @@ int run_update(const cli::Update& command) {
     update::Options options{};
     options.current_version = kVersion;
     options.exe = *exe;
+    options.running = os::running_file().value_or(*exe);
     options.pre = command.pre;
     options.unasked = unasked.has_value();
     options.say = [](std::string_view line) { std::println(stderr, "{}", line); };

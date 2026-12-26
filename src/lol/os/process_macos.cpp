@@ -508,6 +508,10 @@ std::expected<std::filesystem::path, std::string> executable() {
     return path;
 }
 
+std::expected<std::filesystem::path, std::string> running_file() {
+    return executable();
+}
+
 bool random_bytes(std::span<char> out) noexcept {
     return ::getentropy(out.data(), out.size()) == 0;
 }
