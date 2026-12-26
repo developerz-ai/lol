@@ -2,6 +2,7 @@
 // that knows xterm's API is here; what it is attached to is `attach.ts`.
 import type { ITheme, Terminal } from '@xterm/xterm';
 import { asSeen } from '../parts/from-relay';
+import { lettersAhead } from './ahead';
 import type { Paper, Size } from './attach';
 import { answerTo } from './desk-keys';
 import { fontFor, pinched } from './fit';
@@ -32,6 +33,7 @@ export interface ScreenHost {
   /** Whatever a program called a link: it may be no web page. */
   readonly visit: (link: string) => void;
   readonly later: (fn: () => void, ms: number) => () => void;
+  readonly now: () => number;
   /** Calls `tick` once a frame until the returned function is called. */
   readonly frames: (tick: (ms: number) => void) => () => void;
 }
@@ -57,6 +59,8 @@ export interface Screen extends Paper {
   press(key: BarKey, ctrl: boolean): void;
   type(text: string): void;
   paste(text: string): void;
+  /** What was typed last does not get there. */
+  cut(): void;
   dispose(): void;
 }
 
@@ -119,7 +123,12 @@ export const openScreen = (options: ScreenOptions): Screen => {
     if (text !== '') host.copy(text);
   };
 
-  terminal.onData(onInput);
+  const drawnIn = (): HTMLElement => el.querySelector<HTMLElement>('.xterm-screen') ?? el;
+  const ahead = lettersAhead(terminal, host.page, drawnIn, host.now);
+  terminal.onData((text) => {
+    ahead.typed(text);
+    onInput(text);
+  });
   terminal.onBinary(onInput);
   terminal.parser.registerOscHandler(52, (data) => {
     const text = copied(data);
@@ -145,7 +154,7 @@ export const openScreen = (options: ScreenOptions): Screen => {
   undo.push(() => host.page.defaultView?.removeEventListener('mouseup', copySelection));
 
   const cellAt = (finger: Finger): Cell => {
-    const box = (el.querySelector('.xterm-screen') ?? el).getBoundingClientRect();
+    const box = drawnIn().getBoundingClientRect();
     const within = (value: number, size: number, count: number): number =>
       Math.min(count - 1, Math.max(0, Math.floor((value / Math.max(1, size)) * count)));
     return {
@@ -153,8 +162,7 @@ export const openScreen = (options: ScreenOptions): Screen => {
       row: within(finger.y - box.top, box.height, terminal.rows) + terminal.buffer.active.viewportY,
     };
   };
-  const lineHeight = (): number =>
-    (el.querySelector('.xterm-screen') ?? el).getBoundingClientRect().height / terminal.rows;
+  const lineHeight = (): number => drawnIn().getBoundingClientRect().height / terminal.rows;
 
   let under: Finger = { x: 0, y: 0 };
   const turnWheel = (by: number): void => {
@@ -166,7 +174,7 @@ export const openScreen = (options: ScreenOptions): Screen => {
       bubbles: true,
       cancelable: true,
     });
-    (el.querySelector('.xterm-screen') ?? el).dispatchEvent(wheel);
+    drawnIn().dispatchEvent(wheel);
   };
 
   let rest = 0;
@@ -273,8 +281,15 @@ export const openScreen = (options: ScreenOptions): Screen => {
 
   let told: Size | null = null;
   return {
-    write: (bytes, drawn) => terminal.write(bytes, drawn),
-    wipe: () => terminal.write('\x1bc'),
+    write: (bytes, drawn) =>
+      terminal.write(bytes, () => {
+        ahead.drawn();
+        drawn();
+      }),
+    wipe: () => {
+      ahead.forget();
+      terminal.write('\x1bc');
+    },
     fit(font) {
       if (el.clientWidth === 0 || el.clientHeight === 0) return;
       const size = font ?? fontFor(el.clientWidth, ADVANCE, host.hand);
@@ -283,6 +298,7 @@ export const openScreen = (options: ScreenOptions): Screen => {
       if (room === undefined || !(room.cols > 1) || !(room.rows > 1)) return;
       if (terminal.cols !== room.cols || terminal.rows !== room.rows) {
         terminal.resize(room.cols, room.rows);
+        ahead.forget();
       }
       if (told?.cols === room.cols && told.rows === room.rows) return;
       told = { cols: room.cols, rows: room.rows };
@@ -297,6 +313,7 @@ export const openScreen = (options: ScreenOptions): Screen => {
       terminal.input(barKey(key, ctrl, terminal.modes.applicationCursorKeysMode)),
     type: (text) => terminal.input(text),
     paste: (text) => terminal.paste(text),
+    cut: () => ahead.forget(),
     dispose() {
       halt();
       touch.cancel();

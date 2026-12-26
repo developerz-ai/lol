@@ -50,6 +50,7 @@ const setup = (over: { readonly hand?: boolean; readonly mac?: boolean } = {}) =
         did.held.push(fn);
         return () => did.held.splice(did.held.indexOf(fn), 1);
       },
+      now: () => 0,
       frames: (tick) => {
         did.ticks.push(tick);
         return () => did.ticks.splice(did.ticks.indexOf(tick), 1);

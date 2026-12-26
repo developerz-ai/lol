@@ -13,7 +13,13 @@ export class FakeTerminal {
     active: {
       type: 'normal',
       viewportY: 100,
-      getLine: (row: number) => ({ translateToString: () => this.lines[row] ?? '' }),
+      baseY: 100,
+      cursorX: 0,
+      cursorY: 0,
+      getLine: (row: number) => ({
+        translateToString: (_trim = false, from = 0, to?: number) =>
+          (this.lines[row] ?? '').slice(from, to),
+      }),
     },
   };
   readonly textarea = { setAttribute: (name: string, value: string) => (this.field[name] = value) };

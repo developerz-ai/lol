@@ -64,6 +64,8 @@ On top stands how the server does: cpu, memory and disk, in percent and in GB. A
 
 The keyboard button beside the tabs shows shortcuts. Every terminal has a cross, on its tab and on its row in the sidebar; the middle mouse button on a tab does the same. The one in the task header closes the whole task. A tmux session that was not started from here, by VS Code for one, can be closed too: that always asks, as somebody may still use it.
 
+On a slow line, a plane for one, the letters you type show at once and the server catches up. A password never shows.
+
 Going to a terminal on another server and back is at once: the last six you left stay open for a quarter of an hour.
 
 **A link** in a terminal or in what lol wrote shows its whole address first: open it in a new tab, or copy it. With Ctrl or Cmd held, a link in lol's text opens at once.
