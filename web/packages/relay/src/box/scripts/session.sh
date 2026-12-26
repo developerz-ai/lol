@@ -181,8 +181,10 @@ resume) # id lol-session by-itself limit
 end-other) # name began: the session of the user's own tmux that has this name since then
   one='' was="$3 $2"
   theirs list-sessions -F '#{session_id} #{session_created} #{session_name}'
-  # By its number, which tmux gives to no other: the name may be another one's a moment later.
-  [[ $code != 0 || ! $one ]] || theirs kill-session -t "$one"
+  # By its number, as the name may be another one's a moment later. A tmux that was started again since
+  # gives the numbers anew, so it looks at the second once more, in one step with the end.
+  [[ $code != 0 || ! $one ]] ||
+    theirs if-shell -F -t "$one" "#{==:#{session_created},${3%???}}" "kill-session -t '$one'"
   case $code:$said in
     0:*) ;;
     # Gone already is what was wanted.

@@ -52,17 +52,47 @@ test('another one that took the name since is left alone, before the next look a
   // It has the name, but it is not the one that was closed: the next look shows it.
   const seen = (await box.again()).list().find(({ goal }) => goal === 'work');
   const now = seen?.startedAt ?? 0;
+  // tmux counts in seconds: its number of the session is the rest. `keep` was 0, the first one 1.
+  const second = await box.sshd.shell(`tmux display-message -p -t =work: '#{session_created}'`);
+  expect([began % 1000, now]).toEqual([1, Number(second) * 1000 + 2]);
   sessions.hear({ t: 'others', list: [{ ...other, began: now }] });
   expect(work()).toMatchObject({ id, startedAt: now });
   await expect(sessions.end(id, began)).rejects.toThrow('left alone');
   expect(await names()).toBe('keep\nwork\n');
-  // tmux counts in seconds: one that began in the same second had another number.
+  // So one that began in the same second is another one.
   sessions.hear({ t: 'others', list: [{ ...other, began: now - 1 }] });
   await sessions.end(id, now - 1);
   expect(await names()).toBe('keep\nwork\n');
   sessions.hear({ t: 'others', list: [{ ...other, began: now }] });
   await sessions.end(id, now);
   expect(await names()).toBe('keep\n');
+});
+
+test('a tmux that is started again between the look and the end loses nothing', async () => {
+  await using box = await startBox();
+  await box.sshd.shell('tmux new-session -d -s work');
+  const sessions = await box.again();
+  const [work] = sessions.list();
+  // The first session of the new one has the number that the closed one had.
+  await box.sshd.write(
+    'bin/tmux',
+    `#!/bin/sh
+case "$*" in *"_id} #{session_created}"*)
+  /usr/bin/tmux "$@"
+  old=$(/usr/bin/tmux display-message -p '#{pid}')
+  /usr/bin/tmux kill-server
+  while kill -0 "$old" 2>/dev/null; do sleep 0.02; done
+  until [ "$(date +%s)" -gt ${Math.floor((work?.startedAt ?? 0) / 1000)} ]; do sleep 0.02; done
+  /usr/bin/tmux new-session -d -s other >/dev/null 2>&1
+  exit 0 ;;
+esac
+exec /usr/bin/tmux "$@"
+`,
+    0o755,
+  );
+  await sessions.end(work?.id ?? '', work?.startedAt);
+  const left = await box.sshd.shell(`tmux list-sessions -F '#{session_id} #{session_name}'`);
+  expect(left).toBe('$0 other\n');
 });
 
 test.each([
