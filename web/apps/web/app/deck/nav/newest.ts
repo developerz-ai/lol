@@ -10,15 +10,15 @@ export interface Newest {
     'controller' | 'addEventListener' | 'removeEventListener'
   >;
   readonly page: Pick<Document, 'visibilityState' | 'addEventListener' | 'removeEventListener'>;
-  /** Nothing is open that is written in: the place is in the address, and drafts are kept. */
+  /** Nothing is open that waits for an answer: the place is in the address, and drafts are kept. */
   readonly isFree: () => boolean;
   readonly reload: () => void;
   readonly later: (run: () => void, ms: number) => () => void;
 }
 
 export const staysNewest = ({ worker, page, isFree, reload, later }: Newest): (() => void) => {
-  // The first one a browser gets is not a newer one.
-  if (worker.controller === null) return () => undefined;
+  /** The first one a browser gets is not a newer one; those after it are. */
+  let isKept = worker.controller !== null;
   let isOld = false;
   let callOff: (() => void) | undefined;
   const look = (): void => {
@@ -30,7 +30,8 @@ export const staysNewest = ({ worker, page, isFree, reload, later }: Newest): ((
     }, UNSEEN_MS);
   };
   const changed = (): void => {
-    isOld = true;
+    isOld = isKept;
+    isKept = true;
     look();
   };
   worker.addEventListener('controllerchange', changed);

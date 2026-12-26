@@ -7,14 +7,19 @@ import { type Said, Told } from './told';
 export class Shells {
   readonly #fronts = new Map<string, Front>();
   readonly #says = new Told();
+  /** Those a lol was begun in while this relay looked. */
+  readonly #begun = new Set<string>();
 
   front(id: string, { dir, runs }: Front): void {
     this.#fronts.set(id, { dir: dir ?? this.#fronts.get(id)?.dir ?? null, runs });
-    if (runs !== 'lol') this.#says.hear(id, null, 0);
+    if (runs === 'lol') return;
+    this.#says.hear(id, null, 0);
+    this.#begun.add(id);
   }
 
   says(id: string, state: SessionState, began: number): void {
-    if (this.#fronts.get(id)?.runs === 'lol') this.#says.hear(id, state, began);
+    if (this.#fronts.get(id)?.runs === 'lol')
+      this.#says.hear(id, state, began, this.#begun.has(id));
   }
 
   of(id: string): { readonly front: Front | undefined; readonly said: Said | undefined } {
@@ -28,5 +33,6 @@ export class Shells {
   drop(id: string): void {
     this.#fronts.delete(id);
     this.#says.hear(id, null, 0);
+    this.#begun.delete(id);
   }
 }

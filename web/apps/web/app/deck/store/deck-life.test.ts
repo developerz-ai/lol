@@ -63,6 +63,22 @@ describe('looking and not looking', () => {
     expect(looked()).toEqual([]);
   });
 
+  test('going from one terminal to the next has the relay look at no server anew', async () => {
+    const { deck, host } = await start();
+    const count = (name: 'box.watch' | 'session.look'): number =>
+      host.socket.asked.filter(({ t }) => t === name).length;
+    const stop = deck.look('home/s1');
+    await settle();
+    const [watched, looked] = [count('box.watch'), count('session.look')];
+    stop();
+    deck.look('home/s2');
+    await settle();
+    expect([count('box.watch') - watched, count('session.look') - looked]).toEqual([0, 1]);
+    deck.watch('home/b1');
+    await settle();
+    expect([count('box.watch') - watched, count('session.look') - looked]).toEqual([1, 1]);
+  });
+
   test('hidden for a while it lets go of what it follows, and comes back to the same byte', async () => {
     const { deck, host } = await start();
     const heard: string[] = [];

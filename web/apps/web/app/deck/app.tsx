@@ -362,7 +362,9 @@ function StaysNewest(): null {
       ? staysNewest({
           worker: navigator.serviceWorker,
           page: document,
-          isFree: () => nav.sheet() === undefined,
+          // Also a question that belongs to no sheet: whether to close a task, for one.
+          isFree: () =>
+            nav.sheet() === undefined && document.querySelector('dialog[open]') === null,
           reload: () => location.reload(),
           later: (run, ms) => {
             const id = setTimeout(run, ms);

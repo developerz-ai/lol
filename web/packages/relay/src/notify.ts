@@ -31,6 +31,13 @@ const lasted = (millis: number): string => {
 };
 
 /**
+ * What a lol is called that somebody runs in a terminal: its repo, or no name. A terminal can be in
+ * any folder, and the path of one may name a server, as that of a mounted one does.
+ */
+const placeOf = ({ dir, name }: Session): string =>
+  dir.endsWith(`/workspace/${name}`) ? name.split('/').slice(0, 2).join('/') : 'lol';
+
+/**
  * No word of the agent and no server address: the hub sees neither (docs/idea/19-web.md). A box
  * that has only its address as a name is left out.
  */
@@ -43,7 +50,7 @@ export const noticeOf = (session: Session, box: Box): Notice => {
     session.kind === 'shell' ? null : lasted(session.changedAt - session.startedAt),
   ];
   return {
-    title: `${session.name}: ${WORDS[session.state] ?? session.state}`,
+    title: `${session.kind === 'shell' ? placeOf(session) : session.name}: ${WORDS[session.state] ?? session.state}`,
     body: parts.filter((part) => part !== null).join(' · '),
     session: session.id,
   };

@@ -249,8 +249,9 @@ test('a document that is none changes nothing and quotes nothing', async () => {
 test('whoever stops listening ends it, and the next one is served', async () => {
   const { world, setup, path } = await make();
   await using _ = world;
+  await world.page(1);
   const stop = new AbortController();
-  const answer = await fetch('http://relay/?who=ann', {
+  const answer = await fetch('http://relay/?who=user1', {
     method: 'POST',
     unix: path,
     body: JSON.stringify(FULL),
@@ -260,9 +261,10 @@ test('whoever stops listening ends it, and the next one is served', async () => 
   expect((await reader?.read())?.done).toBe(false);
   await reader?.cancel();
   stop.abort();
-  const { said } = await setup('ann', { ...FULL, boxes: [] });
-  expect(said.join(' ')).not.toContain('secret');
-  expect(world.store.of('gh:1').boxes().length).toBeLessThanOrEqual(FULL.boxes.length);
+  // Asks for what the first did not: that it is there is the work of this one.
+  const { said, code } = await setup('user1', { ...FULL, model: 'openrouter/m1', boxes: [] });
+  expect([code, said.at(-1)]).toEqual([0, 'model  openrouter/m1']);
+  expect(world.store.of('gh:1').model()).toBe('openrouter/m1');
 });
 
 test('it is heard on a file of the own user alone, and never through the port', async () => {

@@ -286,6 +286,10 @@ export class Relay implements RelayLink {
   sendWatched(): void {
     if (!this.connection.online) return;
     void this.connection.call('box.watch', { boxes: this.#in.watched() }).catch(quiet);
+  }
+
+  sendLooked(): void {
+    if (!this.connection.online) return;
     // An older relay does not know this, and takes what is open for what is looked at.
     void this.connection.call('session.look', { sessions: this.#in.looked() }).catch(quiet);
   }
@@ -373,6 +377,7 @@ export class Relay implements RelayLink {
     // The state says `online` right after this; what was open goes on then.
     queueMicrotask(() => {
       this.sendWatched();
+      this.sendLooked();
       this.#takeUp();
     });
   }

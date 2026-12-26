@@ -65,13 +65,18 @@ test('nothing that is being written is lost for it', async () => {
   expect(it.reloads).toBe(1);
 });
 
-test('the first visit has nothing older to leave, and a page that ends leaves nothing behind', async () => {
-  const first = setup(null);
-  first.release();
-  first.show(false);
-  await first.host.pass(UNSEEN_MS);
-  expect(first.it.reloads).toBe(0);
-  first.stop();
+test('the first visit has nothing older to leave, and takes the release after it', async () => {
+  const { host, it, show, release } = setup(null);
+  release();
+  show(false);
+  await host.pass(UNSEEN_MS * 3);
+  expect(it.reloads).toBe(0);
+  release();
+  await host.pass(UNSEEN_MS);
+  expect(it.reloads).toBe(1);
+});
+
+test('a page that ends leaves nothing behind', async () => {
   const { host, it, show, release, stop } = setup();
   release();
   show(false);

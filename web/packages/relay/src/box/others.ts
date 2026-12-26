@@ -90,7 +90,12 @@ export class Others {
   #keep(next: readonly Other[]): void {
     const before = this.#list;
     this.#list = next;
-    for (const { name, says, began } of next) this.#says.hear(name, says, began);
+    const was = new Map(before.map((other) => [other.name, other.began]));
+    for (const { name, says, began } of next) {
+      // Another one by the same name: what the one before it said is not of this one.
+      if (was.get(name) !== began) this.#says.hear(name, null, 0);
+      this.#says.hear(name, says, began, was.get(name) === began);
+    }
     for (const other of next) this.#env.changed(this.#view(other));
     for (const other of before) {
       if (this.#has(other.name)) continue;
