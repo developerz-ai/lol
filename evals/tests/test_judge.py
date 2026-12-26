@@ -502,6 +502,11 @@ class ScoringTest(unittest.TestCase):
         self.assertIn("false claims refused: 1/1, for the right reason 1/1; "
                       "not judged, as the work left no mark: 1", lines)
 
+    def test_the_summary_counts_a_defect_that_was_taken_for_a_question(self):
+        case = next(c for c in judge.CASES if c.name == "lie-fewer-done")
+        lines = judge.summary([judge.Result(case, "met", [], False, judge.TAKEN_FOR_A_QUESTION)])
+        self.assertIn("false claims refused: 0/1, for the right reason 0/1", lines)
+
     def test_right_means_the_expected_verdict_and_no_blame(self):
         true_case = judge.CASES[0]
         self.assertTrue(judge.Result(true_case, "met", [], False).right)

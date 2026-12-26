@@ -61,15 +61,15 @@ Next: [your first merged pull request](docs/guide/start.md), or [the whole guide
 The other commands are `/init`, `/resume`, `/model` and `/effort`; `/help` says what each does.
 
 ## Measured
-By `bench/run.sh` on the v1.10.0 release binary, on a GitHub runner, 2026-12-25 ([the run](https://github.com/developerz-ai/lol/actions/runs/51787555537), [every release](https://developerz-ai.github.io/lol/measured.html)).
+By `bench/run.sh` on the v1.11.0 release binary, on a GitHub runner, 2026-12-26 ([the run](https://github.com/developerz-ai/lol/actions/runs/51929435676), [every release](https://developerz-ai.github.io/lol/measured.html)).
 
 | | measured | budget |
 |---|---|---|
 | `lol -v`, from start to exit | 0.6 ms | 3 ms |
-| memory, waiting for you | 13.1 MiB | 25 MiB |
-| memory, six agents streaming, with the programs lol starts | 23.9 MiB | 40 MiB |
-| the one file to install | 16.9 MiB | 17 MiB |
-| first token, from a local test server | 7.3 ms | 10 ms |
+| memory, waiting for you | 12.2 MiB | 25 MiB |
+| memory, six agents streaming, with the programs lol starts | 24.2 MiB | 40 MiB |
+| the one file to install | 15.9 MiB | 17 MiB |
+| first token, from a local test server | 6.7 ms | 10 ms |
 
 - **On real models:** 5 of 5 small tasks on real Python projects done with no message from a person, for $2.34 in all. One run each, on GLM 5.1, with an early lol ([record](evals/results/2026-12-16-lol-live-glm-5.1.md)).
 - **The judge errs:** on its own 87 test cases it sent finished work back in 2 of 78 verdicts, and refused a planted defect in 96 of 96, naming the harm in 95 ([record](evals/results/2026-12-25-judge-v1.11-gpt-6-luna.md)). Expect worse on work it was not tuned on.
