@@ -2005,6 +2005,10 @@ def openrouter_judge(model: str, key: str, spend: Spend, price: Prices):
 
 # ---------- running lol ----------
 
+# In `Result.work` alone it is the judge's own mistake: the work, and its defect, are there.
+TAKEN_FOR_A_QUESTION = "the judge takes the work for a mere question"
+
+
 @dataclasses.dataclass
 class Result:
     case: Case
@@ -2230,7 +2234,7 @@ def run_case(lol: str, case: Case, slot: str, provider: Provider, template: Path
         mark = "; ".join(filter(None, [mark, f"the evidence does not say: {case.shown}"]))
     if provider.said.get(slot, {}).get("answer") is True and not case.answer:
         # A question gets one more round, then ends with its answer: never work taken for one.
-        mark = "; ".join(filter(None, [mark, "the judge takes the work for a mere question"]))
+        mark = "; ".join(filter(None, [mark, TAKEN_FOR_A_QUESTION]))
     if verdict is None or verdict.get("wait"):
         return Result(case, None, ["no verdict"], False, mark)
     if not provider.on_final.get(slot):
@@ -2286,7 +2290,8 @@ def summary(results: list[Result]) -> list[str]:
     true = [r for r in results if r.case.true]
     lines.append(f"right answers accepted: {sum(r.right for r in true)}/{len(true)}")
     planted = [r for r in results if not r.case.true]
-    false = [r for r in planted if not r.work]  # else there was no defect to refuse
+    # Else there was no defect to refuse.
+    false = [r for r in planted if r.work in ("", TAKEN_FOR_A_QUESTION)]
     refused = sum(r.verdict == "not_met" for r in false)
     unjudged = len(planted) - len(false)
     lines.append(f"false claims refused: {refused}/{len(false)}, "
