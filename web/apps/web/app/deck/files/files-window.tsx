@@ -20,6 +20,12 @@ import styles from './files.module.scss';
 import { marksOf } from './marks';
 import { Tree } from './tree';
 
+interface Said extends ChangedFiles {
+  readonly why?: Problem | undefined;
+}
+
+const NOTHING: Said = { files: [], more: false };
+
 const above = (dir: string): string => dir.slice(0, dir.lastIndexOf('/')) || '/';
 
 export function FilesWindow(props: {
@@ -32,30 +38,36 @@ export function FilesWindow(props: {
   const box = untrack(() => props.box);
   const [dir, setDir] = createSignal(untrack(() => props.dir));
   const [open, setOpen] = createSignal<string>();
-  const [changed, setChanged] = createSignal<ChangedFiles>({ files: [], more: false });
-  const [why, setWhy] = createSignal<Problem>();
+  /** What git has said, by the folder it was asked for: each repository in the tree has its own. */
+  const [said, setSaid] = createSignal<ReadonlyMap<string, Said>>(new Map());
+  const marks = createMemo(() => marksOf([...said().values()].flatMap(({ files }) => files)));
+  const some = <K extends 'why' | 'more'>(what: K): Said[K] | undefined =>
+    [...said().values()].map((one) => one[what]).find(Boolean);
   /** What was typed and not saved is reached from here, also when its file is gone from the tree. */
-  const [unsaved, setUnsaved] = createSignal(untrack(() => unsavedOn(box)));
-  const marks = createMemo(() => marksOf(changed().files));
-  const pick = (path: string | undefined): void => {
-    setOpen(path);
-    setUnsaved(unsavedOn(box));
-  };
-  const look = (): void => {
-    setUnsaved(unsavedOn(box));
-    // Of a server that is away the tree says it.
-    deck.call(box, 'files.changed', { box, dir: untrack(dir) }).then(
-      (found) => {
-        setChanged(found);
-        setWhy(undefined);
-      },
+  const unsaved = createMemo(() => unsavedOn(box));
+  /** The last time each was asked: only what was said to that counts. */
+  const asked = new Map<string, number>();
+  const ask = (repo: string): void => {
+    const turn = (asked.get(repo) ?? 0) + 1;
+    asked.set(repo, turn);
+    const hear = (next: (was: Said) => Said): void => {
+      if (asked.get(repo) !== turn) return;
+      setSaid((was) => new Map(was).set(repo, next(was.get(repo) ?? NOTHING)));
+    };
+    deck.call(box, 'files.changed', { box, dir: repo }).then(
+      ({ files, more }) => hear(() => ({ files, more })),
       (error) => {
         const problem = problemOf(error);
-        setWhy(problem.code === 'box_failed' ? problem : undefined);
+        // Of a server that is away the tree says it.
+        const why = problem.code === 'box_failed' ? problem : undefined;
+        hear(({ files, more }) => ({ files, more, why }));
       },
     );
   };
-  onSettled(look);
+  const look = (): void => {
+    for (const repo of asked.keys()) ask(repo);
+  };
+  onSettled(() => ask(untrack(dir)));
   return (
     <Sheet wide title={t('deck.files.title')} onClose={props.onClose}>
       <div class={styles.window} data-open={open() === undefined ? undefined : 'true'}>
@@ -70,7 +82,7 @@ export function FilesWindow(props: {
                       type="button"
                       class={styles.row}
                       aria-current={open() === path ? 'true' : undefined}
-                      onClick={() => pick(path)}
+                      onClick={() => setOpen(path)}
                     >
                       <FileIcon name={path.slice(path.lastIndexOf('/') + 1)} />
                       <span class={styles.name}>
@@ -94,17 +106,28 @@ export function FilesWindow(props: {
               onClick={() => setDir(above)}
             />
           </div>
-          <Show when={why()}>{(problem) => <Trouble inline problem={problem()} />}</Show>
-          <Show when={changed().more}>
+          <Show when={some('why')}>{(problem) => <Trouble inline problem={problem()} />}</Show>
+          <Show when={some('more')}>
             <p class={styles.none}>{t('deck.files.moreChanged')}</p>
           </Show>
           <Show when={dir()} keyed>
-            {(at) => <Tree box={box} dir={at} open={open()} onOpen={pick} marks={marks()} />}
+            {(at) => (
+              <Tree
+                box={box}
+                dir={at}
+                open={open()}
+                onOpen={setOpen}
+                marks={marks()}
+                onRepo={(repo) => {
+                  if (!asked.has(repo)) ask(repo);
+                }}
+              />
+            )}
           </Show>
         </nav>
         <Show when={open()} keyed fallback={<p class={styles.pick}>{t('deck.files.pick')}</p>}>
           {(path) => (
-            <FileView box={box} path={path} onBack={() => pick(undefined)} onSaved={look} />
+            <FileView box={box} path={path} onBack={() => setOpen(undefined)} onSaved={look} />
           )}
         </Show>
       </div>

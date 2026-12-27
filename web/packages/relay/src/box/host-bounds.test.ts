@@ -94,14 +94,16 @@ test('what a member may follow and read at once is counted, and given back', asy
 
 test('a processor is told as far as the server knows it', async () => {
   const cpuOf = async (...said: readonly string[]) => {
-    const out = ['h', 'Ubuntu', 'x86_64', '16', '1', '1', '1', 'yes', 'yes', '1.0', 'me', ...said];
+    const out = ['h', 'Ubuntu', 'x86_64', '2', '1', '1', '1', 'yes', 'yes', '1.0', 'me', ...said];
     const run = async () => ({ code: 0, out: `${out.join('\0')}\0`, err: '' });
     return (await readFacts({ run })).cpu;
   };
   const model = 'AMD Ryzen 7 5700U';
-  expect(await cpuOf(model, '8', '4373.8579')).toEqual({ model, cores: 8, threads: 16, mhz: 4374 });
-  expect(await cpuOf(model, '0', '')).toEqual({ model, cores: 16, threads: 16, mhz: null });
-  expect(await cpuOf('', '8', '1')).toBeUndefined();
+  // Of the machine, also where this user may use two threads of it.
+  const whole = { model, cores: 8, threads: 16, mhz: 4374 };
+  expect(await cpuOf(model, '8', '16', '4373.8579')).toEqual(whole);
+  expect(await cpuOf(model, '0', '0', '')).toEqual({ model, cores: 2, threads: 2, mhz: null });
+  expect(await cpuOf('', '8', '16', '1')).toBeUndefined();
 });
 
 test('a server that says too much about itself is cut short', async () => {

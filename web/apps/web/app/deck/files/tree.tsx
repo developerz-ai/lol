@@ -7,7 +7,7 @@ import { iconChevronRight } from '@ultimat3/ui/icons/chevron-right';
 import { iconFolder } from '@ultimat3/ui/icons/folder';
 import { iconFolderOpen } from '@ultimat3/ui/icons/folder-open';
 import type { FileList } from '@web/protocol';
-import { createSignal, For, onSettled, Show, untrack } from 'solid-js';
+import { createMemo, createSignal, For, onSettled, Show, untrack } from 'solid-js';
 import { type DeckTranslator, useT } from '../parts/text';
 import { Trouble } from '../parts/trouble';
 import { useDeck } from '../store/context';
@@ -15,7 +15,9 @@ import { problemOf } from '../store/error';
 import type { DeckId } from '../store/types';
 import { FileIcon } from './file-icon';
 import styles from './files.module.scss';
-import type { Mark, Marks } from './marks';
+import { type Mark, type Marks, rowsOf } from './marks';
+
+const NOTHING: Pick<FileList, 'entries' | 'more'> = { entries: [], more: false };
 
 export const inFolder = (dir: string, name: string): string => `${dir === '/' ? '' : dir}/${name}`;
 
@@ -35,6 +37,10 @@ export interface TreeProps {
   readonly onOpen: (path: string) => void;
   /** What git says of the files and folders in it. */
   readonly marks: Marks;
+  /** This folder is a repository of its own, whose changes nobody has asked for yet, maybe. */
+  readonly onRepo: (dir: string) => void;
+  /** The folder is not there any more: git alone knows what was in it. */
+  readonly isGone?: boolean | undefined;
   readonly level?: number | undefined;
 }
 
@@ -45,9 +51,20 @@ export function Tree(props: TreeProps): JSX.Element {
   const [why, setWhy] = createSignal<ReturnType<typeof problemOf>>();
   const [unfolded, setUnfolded] = createSignal<ReadonlySet<string>>(new Set());
   const level = (): number => props.level ?? 0;
+  const rows = createMemo(() => {
+    const list = props.isGone === true || why() !== undefined ? NOTHING : found();
+    return list === undefined ? [] : rowsOf(props.dir, list, props.marks);
+  });
   onSettled(() => {
-    const { box, dir } = untrack(() => ({ box: props.box, dir: props.dir }));
-    deck.call(box, 'files.list', { box, dir }).then(setFound, (error) => setWhy(problemOf(error)));
+    const { box, dir, isGone } = untrack(() => ({ ...props }));
+    if (isGone === true) return;
+    deck.call(box, 'files.list', { box, dir }).then(
+      (list) => {
+        setFound(list);
+        if (list.entries.some(({ name }) => name === '.git')) props.onRepo(dir);
+      },
+      (error) => setWhy(problemOf(error)),
+    );
   });
   const toggle = (name: string): void => {
     setUnfolded((was) => {
@@ -65,11 +82,15 @@ export function Tree(props: TreeProps): JSX.Element {
           </li>
         )}
       </Show>
-      {/* What git keeps for itself is nothing to read, and nothing to change by hand. */}
-      <For each={found()?.entries.filter(({ name }) => name !== '.git') ?? []}>
-        {(entry) => {
-          const path = inFolder(props.dir, entry.name);
-          const isOpen = (): boolean => unfolded().has(entry.name);
+      {/* A folder that is open stays so when git has said something new. */}
+      <For each={rows()} keyed={({ kind, name }) => `${kind} ${name}`}>
+        {(row) => {
+          const { name, kind } = untrack(row);
+          const path = inFolder(
+            untrack(() => props.dir),
+            name,
+          );
+          const isOpen = (): boolean => unfolded().has(name);
           const mark = (): Mark | undefined => props.marks.get(path);
           return (
             <li>
@@ -78,30 +99,34 @@ export function Tree(props: TreeProps): JSX.Element {
                 class={styles.row}
                 style={{ '--level': `${level()}` }}
                 data-state={mark()?.state}
+                data-gone={row().isGone ? 'true' : undefined}
+                disabled={kind === 'file' && row().isGone}
                 title={markWords(t, mark())}
-                aria-expanded={entry.kind === 'dir' ? (isOpen() ? 'true' : 'false') : undefined}
+                aria-expanded={kind === 'dir' ? (isOpen() ? 'true' : 'false') : undefined}
                 aria-current={props.open === path ? 'true' : undefined}
-                onClick={() => (entry.kind === 'dir' ? toggle(entry.name) : props.onOpen(path))}
+                onClick={() => (kind === 'dir' ? toggle(name) : props.onOpen(path))}
               >
                 <span class={styles.fold}>
-                  <Show when={entry.kind === 'dir'}>
+                  <Show when={kind === 'dir'}>
                     <Icon glyph={isOpen() ? iconChevronDown : iconChevronRight} />
                   </Show>
                 </span>
-                <Show when={entry.kind === 'dir'} fallback={<FileIcon name={entry.name} />}>
+                <Show when={kind === 'dir'} fallback={<FileIcon name={name} />}>
                   <span class={[styles.sign, styles.grey] as string[]} aria-hidden="true">
                     <Icon glyph={isOpen() ? iconFolderOpen : iconFolder} />
                   </span>
                 </Show>
-                <span class={styles.name}>{entry.name}</span>
+                <span class={styles.name}>{name}</span>
               </button>
-              <Show when={entry.kind === 'dir' && isOpen()}>
+              <Show when={kind === 'dir' && isOpen()}>
                 <Tree
                   box={props.box}
                   dir={path}
                   open={props.open}
                   onOpen={props.onOpen}
                   marks={props.marks}
+                  onRepo={props.onRepo}
+                  isGone={row().isGone}
                   level={level() + 1}
                 />
               </Show>
@@ -109,7 +134,7 @@ export function Tree(props: TreeProps): JSX.Element {
           );
         }}
       </For>
-      <Show when={found()?.entries.length === 0}>
+      <Show when={found()?.entries.length === 0 && rows().length === 0}>
         <li class={styles.none}>{t('deck.files.empty')}</li>
       </Show>
       <Show when={found()?.more}>

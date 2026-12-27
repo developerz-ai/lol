@@ -1,8 +1,9 @@
 // Colours of a text: they may be wrong now and then, the text never.
 import { expect, test } from 'bun:test';
+import { MAX_FILE_BYTES } from '@web/protocol';
 import { Glob } from 'bun';
 import { kindOf, languageIn } from './kinds';
-import { marksOf } from './marks';
+import { marksOf, rowsOf } from './marks';
 import { paint } from './paint';
 
 const textOf = (lines: ReturnType<typeof paint>): string =>
@@ -40,14 +41,30 @@ test('no letter is lost or moved, in any language, also where a text or comment 
   }
 });
 
-test('a file at its largest is painted before anybody notices, whatever is in it', () => {
-  for (const piece of ['"', "'", '`', '/*', '<', '<!--', '#', '$(', 'r"', '[', '"""', 'a.', '- '])
-    for (const name of ['a.ts', 'a.html', 'a.yml', 'a.py', 'a.rs', 'a.md', 'a.cpp', 'a.sh']) {
-      const text = piece.repeat(64 * 1024);
+test('no text makes a pattern start over again and again', () => {
+  const names = ['a.ts', 'a.html', 'a.yml', 'a.py', 'a.rs', 'a.md', 'a.cpp', 'a.sh'];
+  const pieces = ['"', "'", '`', '~', '/*', '<', '<!--', '#', '$(', 'r"', '[', '"""', 'a.', '- '];
+  for (const piece of [...pieces, ' ', '\t', '\\', '```\n', '\n', '``` \n   ']) {
+    // On one line, and on as many as are painted: a line over 2000 letters is not.
+    const long = piece.repeat(Math.ceil(MAX_FILE_BYTES / 4 / piece.length));
+    const lines = (long.match(/[\s\S]{1,1900}/g) ?? []).join('\n');
+    for (const name of names) {
       const from = performance.now();
-      paint(text, kindOf(name).language);
+      for (const text of [long, lines]) paint(text, kindOf(name).language);
       expect([name, piece, performance.now() - from < 1000]).toEqual([name, piece, true]);
     }
+  }
+});
+
+test('a file at its largest is painted before anybody notices, and in colours', async () => {
+  const one = await Bun.file(`${import.meta.dir}/files-window.tsx`).text();
+  const text = one.repeat(Math.ceil(MAX_FILE_BYTES / one.length)).slice(0, MAX_FILE_BYTES);
+  const from = performance.now();
+  const lines = paint(text, 'script');
+  expect(performance.now() - from).toBeLessThan(1000);
+  const coloured = lines.filter((line) => line.some(([colour]) => colour !== undefined));
+  expect(coloured.length).toBeGreaterThan(lines.length / 2);
+  expect(textOf(lines)).toBe(text);
 });
 
 test('comments, texts, numbers and words, and none of them inside another', () => {
@@ -102,6 +119,19 @@ test('code in Markdown has the colours of its language', () => {
   ]);
 });
 
+test('a fence ends with its own mark, or never; what looks like one is text', () => {
+  expect(painted('a.md', '~~~~sh\n# a\n~~~\n~~~~\n# b')).toEqual([
+    'comment:~~~~sh',
+    'comment:# a',
+    'comment:~~~~',
+    'heading:# b',
+  ]);
+  expect(painted('a.md', `\`\`\`ts\n${' '.repeat(300)}\nconst`)).toEqual([
+    'comment:```ts',
+    'keyword:const',
+  ]);
+});
+
 test('a line made for a machine is left as it is', () => {
   expect(paint(`a = "${'b'.repeat(3000)}";`, 'script')[0]).toHaveLength(1);
 });
@@ -126,12 +156,39 @@ test('a folder tells what is somewhere in it: new only while all of it is', () =
     { path: '/w/a/new/two.ts', name: 'a/new/two.ts', state: 'new' },
     { path: '/w/a/old.ts', name: 'a/old.ts', state: 'gone' },
   ]);
-  expect(Object.fromEntries(marks)).toEqual({
-    '/w/a/new/one.ts': { state: 'new' },
-    '/w/a/new/two.ts': { state: 'new' },
-    '/w/a/old.ts': { state: 'gone' },
-    '/w/a/new': { state: 'new', inside: 2 },
-    '/w/a': { state: 'changed', inside: 3 },
-    '/w': { state: 'changed', inside: 3 },
-  });
+  const of = (path: string) => marks.get(path);
+  expect(of('/w/a/new/one.ts')).toEqual({ state: 'new' });
+  expect(of('/w/a/old.ts')).toEqual({ state: 'gone' });
+  expect(of('/w/a/new')).toMatchObject({ state: 'new', inside: 2 });
+  expect(of('/w/a')).toMatchObject({ state: 'changed', inside: 3 });
+  expect(of('/w')).toMatchObject({ state: 'changed', inside: 3 });
+  // Told twice, by the folder and by the repository it is in.
+  const twice = { path: '/w/a.ts', name: 'a.ts', state: 'new' } as const;
+  expect(marksOf([twice, twice]).get('/w')?.inside).toBe(1);
+});
+
+test('what is gone has a row, and so has a changed file that a long list left out', () => {
+  const marks = marksOf([
+    { path: '/w/old/deep/a.ts', name: 'old/deep/a.ts', state: 'gone' },
+    { path: '/w/b.ts', name: 'b.ts', state: 'gone' },
+    { path: '/w/z.ts', name: 'z.ts', state: 'changed' },
+    { path: '/wide/no.ts', name: '../wide/no.ts', state: 'new' },
+  ]);
+  const entries = ['.git', 'src', 'c.ts'].map(
+    (name) => ({ name, kind: name === 'c.ts' ? 'file' : 'dir', size: 1 }) as const,
+  );
+  const rows = (dir: string, more = false) =>
+    rowsOf(dir, { entries, more }, marks).map(
+      ({ name, kind, isGone }) => `${kind} ${name}${isGone ? ' gone' : ''}`,
+    );
+  expect(rows('/w')).toEqual([
+    'dir old gone',
+    'dir src',
+    'file b.ts gone',
+    'file c.ts',
+    'file z.ts',
+  ]);
+  // Of a list that is cut nobody knows whether the folder is only left out.
+  expect(rows('/w', true)[0]).toBe('dir old');
+  expect(rows('/')).toEqual(['dir src', 'dir w', 'dir wide', 'file c.ts']);
 });

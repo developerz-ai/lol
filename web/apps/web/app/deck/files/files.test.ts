@@ -107,10 +107,60 @@ describeStage('shells', (it) => {
       ['changed', '1 changed'],
       ['', ''],
     ]);
-    expect(it.text('dialog')).not.toMatch(/changed|old\.ts/i);
+    expect(it.text('dialog')).not.toMatch(/changed/i);
+    // Gone, so it is only seen.
+    expect(seen('old.ts')).toEqual(['gone', 'gone']);
+    expect(it.button('old.ts')?.hasAttribute('disabled')).toBe(true);
     await it.press('src');
     await it.until(() => it.button('a.ts') !== undefined);
     expect(seen('a.ts')).toEqual(['changed', 'changed']);
+  });
+
+  test('each repository in the tree is asked for its own changes, and an open folder stays open', async () => {
+    await open();
+    const { box, dir = '' } = it.stage().deck.session('home/9') ?? {};
+    const other = `${dir}/other`;
+    it.stage().answer('files.list', ({ dir: asked }) => ({
+      dir: asked,
+      entries:
+        asked === dir
+          ? [{ name: 'other', kind: 'dir', size: 1 }]
+          : ['.git', 'b.ts'].map((name) => ({ name, kind: 'file', size: 1 }) as const),
+      more: false,
+    }));
+    const late = Promise.withResolvers<void>();
+    it.stage().answer('files.changed', async ({ dir: asked }) => {
+      await late.promise;
+      const name = asked === other ? 'b.ts' : 'none.ts';
+      return { files: [{ path: `${asked}/${name}`, name, state: 'new' }], more: false };
+    });
+    it.stage().nav.close();
+    await it.settle();
+    const before = it.asked('files.changed').length;
+    await it.press('Files');
+    await it.until(() => it.button('other') !== undefined);
+    await it.press('other');
+    await it.until(() => it.button('b.ts') !== undefined);
+    expect(it.asked('files.changed').slice(before)).toEqual([
+      { box, dir },
+      { box, dir: other },
+    ]);
+    const lists = it.asked('files.list').length;
+    late.resolve();
+    await it.until(() => it.button('b.ts')?.getAttribute('data-state') === 'new');
+    expect(it.button('other')?.getAttribute('data-state')).toBe('new');
+    expect(it.asked('files.list')).toHaveLength(lists);
+  });
+
+  test('what is not saved is listed from its first letter on, until it is saved', async () => {
+    await open();
+    await change();
+    const listed = () => it.button(`${it.stage().deck.session('home/9')?.dir}/src/a.ts`);
+    expect(listed()).toBeUndefined();
+    await it.type('dialog textarea', 'mine\n');
+    expect(listed()).toBeDefined();
+    await it.press('Save');
+    await it.until(() => listed() === undefined);
   });
 
   test('a file is there to be read, in colours, and is changed only when somebody asks', async () => {
@@ -119,11 +169,10 @@ describeStage('shells', (it) => {
     await pick();
     await it.until(() => code() !== '');
     expect([code(), text(), it.button('Save')]).toEqual(['const a = 1;\n', null, undefined]);
-    const lines = [...it.page().all('dialog pre [data-n]')];
-    expect(lines.map((line) => line.getAttribute('data-n'))).toEqual(['1', '2']);
-    expect([...(lines[0]?.querySelectorAll('span') ?? [])].map((each) => each.textContent)).toEqual(
-      ['const', '1'],
-    );
+    const [part] = it.page().all('dialog pre [data-n]');
+    expect(part?.getAttribute('data-n')).toBe('1\n2');
+    const coloured = it.page().all('dialog pre [data-n] > span > span');
+    expect(coloured.map((each) => each.textContent)).toEqual(['const', '1']);
     await it.press('Edit');
     await it.until(() => text()?.value === kept);
     await it.type('dialog textarea', 'const b = 2;\n');

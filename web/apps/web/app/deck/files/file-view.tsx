@@ -200,7 +200,9 @@ export function FileView(props: {
         </Show>
         <Show
           when={writes() && ends() !== null}
-          fallback={<Code ref={show} text={text()} language={languageIn(name, text())} />}
+          fallback={
+            <Code ref={show} text={text()} language={languageIn(name, text())} label={path} />
+          }
         >
           <textarea
             ref={show}

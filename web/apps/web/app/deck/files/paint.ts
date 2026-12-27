@@ -81,21 +81,35 @@ function* piecesOf(text: string, name: LanguageName): Generator<Piece> {
   yield* wordsOf(text.slice(at), name);
 }
 
+/** The first line of a piece of code, or its last: how it is marked, and in which language it is. */
+const FENCE = /^[ \t]*(`{3,}|~{3,})[ \t]*([\w+#.-]*)/;
+/** A line with more than this on it is none. */
+const FENCE_MOST = 200;
+
 /** The code in a page of Markdown has the colours of its own language. */
 function* withFences(text: string): Generator<Piece> {
-  let at = 0;
-  for (const found of text.matchAll(
-    /^([ \t]*(`{3,}|~{3,})[ \t]*([\w+#.-]*)[^\n`~]*\n)([\s\S]*?)(^[ \t]*\2[ \t]*$|$(?![\s\S]))/gm,
-  )) {
-    const [whole, open = '', , word = '', code = '', close = ''] = found;
-    yield* piecesOf(text.slice(at, found.index), 'markdown');
-    at = found.index + whole.length;
-    yield ['comment', open];
+  /** Where the text begins that is not told yet. */
+  let from = 0;
+  let inside: { readonly mark: string; readonly language: LanguageName | undefined } | undefined;
+  const told = (to: number): Iterable<Piece> => {
+    const part = text.slice(from, to);
+    if (inside === undefined) return piecesOf(part, 'markdown');
+    return inside.language === undefined ? [[undefined, part]] : piecesOf(part, inside.language);
+  };
+  for (let at = 0, next = 0; at < text.length; at = next) {
+    const end = text.indexOf('\n', at);
+    next = end < 0 ? text.length : end + 1;
+    if (next - at > FENCE_MOST) continue;
+    const line = text.slice(at, next);
+    const [, mark, word = ''] = FENCE.exec(line) ?? [];
+    if (mark === undefined || (inside !== undefined && line.trim() !== inside.mark)) continue;
+    yield* told(at);
+    yield ['comment', line];
     const language = kindOf(`a.${word}`).language ?? kindOf(word).language;
-    yield* language === undefined ? [[undefined, code] as const] : piecesOf(code, language);
-    if (close !== '') yield ['comment', close];
+    inside = inside === undefined ? { mark, language } : undefined;
+    from = next;
   }
-  yield* piecesOf(text.slice(at), 'markdown');
+  yield* told(text.length);
 }
 
 /** Without a language, as it is. */
