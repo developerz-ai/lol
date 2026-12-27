@@ -61,6 +61,8 @@ test('saved, it keeps its rights, a link stays one, and the next save needs no n
   const path = `${at.home}/shop/link.sh`;
   const first = await at.files.read(path);
   const second = await at.files.write(path, '#!/bin/sh\r\necho ü 🚀\n', first.stamp);
+  // It says which file that was.
+  expect(second.path).toBe(`${at.home}/shop/run.sh`);
   await at.files.write(path, 'echo "$HOME" `id`\n', second.stamp);
   expect(
     await at.sshd.shell('cat shop/run.sh; stat -c %a shop/run.sh; readlink shop/link.sh'),
@@ -189,6 +191,14 @@ test('a file whose owner cannot be given to another one is written itself, and s
   expect((await readdir(at.dir)).toSorted()).toEqual(['bin', 'config']);
 });
 
+test('a list that is cut still says that the folder is a repository', async () => {
+  // So many that chance does not put it among the first.
+  await using at = await start('mkdir many && cd many && seq 20000 | xargs touch && touch .git');
+  const { entries, more } = await at.files.list(`${at.home}/many`);
+  expect([entries.length, more]).toEqual([2000, true]);
+  expect(entries.filter(({ name }) => name === '.git')).toHaveLength(1);
+});
+
 test('of more than a thousand the first are told, and that there are more', async () => {
   await using at = await start(`${REPO} seq -f 'n%g' 1100 | xargs touch`);
   const { files, more } = await at.files.changed(`${at.home}/shop`);
@@ -244,7 +254,8 @@ test('of two saves at once one is refused, and one whose answer was lost is no c
     expect(codes.toSorted((a, b) => a - b)).toEqual([0, 11]);
   }
   const held = await Bun.file(join(at.dir, 'a')).text();
-  expect(await at.write('a', held, stamp)).toEqual({ code: 0, out: await at.stampOf('a') });
+  const out = `${await at.stampOf('a')}\n${join(at.dir, 'a')}`;
+  expect(await at.write('a', held, stamp)).toEqual({ code: 0, out });
   // A name that ends in a new line is not the one without it.
   expect((await at.write('b\n', 'y', await at.stampOf('b\n'))).code).toBe(0);
   expect(await Bun.file(join(at.dir, 'b')).text()).toBe('x');

@@ -38,6 +38,13 @@
   "close": "Close",
   "copied": "Copied",
   "copy": "Copy",
+  "cpu": {
+    "cores_one": "1 core",
+    "cores_other": "{count} cores",
+    "title": "Processor",
+    "threads_one": "1 thread",
+    "threads_other": "{count} threads"
+  },
   "disk": {
     "cleanGoal": "Free disk space on this server. Look at what takes the most: build directories, old git worktrees, caches of compilers and package managers, Docker images, logs. List what can go, how much it is and why nothing is lost, and ask me before you delete anything. Never touch uncommitted work, databases or volumes.",
     "cleaned": "{size} freed {time} ago",
@@ -66,12 +73,18 @@
   "files": {
     "anew": "Open what is on the server",
     "changed": "changed",
-    "changedTitle": "Changed",
+    "changedInside_one": "1 changed",
+    "changedInside_other": "{count} changed",
+    "edit": "Edit",
     "empty": "Nothing in here",
     "gone": "gone",
+    "look": "Read",
     "mixed": "Its lines end in two ways, so it can only be read here: a save would change lines nobody touched.",
     "more": "There are more. Look for them in the terminal.",
+    "moreChanged": "More has changed here than is coloured.",
     "new": "new",
+    "newInside_one": "1 new",
+    "newInside_other": "{count} new",
     "pick": "Pick a file",
     "save": "Save",
     "saved": "Saved",

@@ -329,7 +329,9 @@ test('files: a small repo in each folder, and a save that meets another one', as
   const box = world.boxes.find(({ state }) => state === 'online')?.id ?? '';
   const dir = '/home/me/workspace/acme/api';
   const { entries } = await page.ask('files.list', { box, dir });
-  expect(entries.map(({ name }) => name)).toEqual(['src', 'tests', 'README.md', 'package.json']);
+  expect(entries.map(({ name }) => name).join(' ')).toBe(
+    '.github bin db src tests Dockerfile README.md package.json',
+  );
   const { files } = await page.ask('files.changed', { box, dir: `${dir}/src` });
   const [first] = files;
   const path = first?.path ?? '';

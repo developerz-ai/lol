@@ -12,6 +12,15 @@ const START: Readonly<Record<string, string>> = {
     "import type { Order } from './order';\n\n/** Only until it is packed. */\nexport const canChange = (order: Order): boolean => order.packedAt === null;\n",
   'src/order.ts':
     'export interface Order {\n  readonly packedAt: number | null;\n  readonly lines: readonly { readonly refunded: number }[];\n}\n',
+  'src/receipt.tsx':
+    'import { cents, type Money } from \'./money\';\n\nconst TAX = 0.19;\n\n// One line for each thing that was sent back.\nexport function Receipt(props: { readonly total: Money }) {\n  const due = Math.round(cents(props.total) * TAX);\n  return <p class="receipt">{due / 100} EUR</p>;\n}\n',
+  'src/receipt.css': '.receipt {\n  color: #1a7f37;\n  margin: 0 auto; /* in the middle */\n}\n',
+  'db/schema.sql':
+    "-- What is given back, and why.\ncreate table refunds (\n  id uuid primary key,\n  cents bigint not null check (cents > 0),\n  reason text default 'damaged'\n);\n",
+  'bin/deploy': '#!/usr/bin/env bash\nset -euo pipefail\n\necho "to $1" # stage or live\n',
+  '.github/workflows/ci.yml':
+    'name: ci\non: [push]\njobs:\n  test:\n    runs-on: ubuntu-24.04 # as the servers\n    steps:\n      - run: bun test\n',
+  Dockerfile: 'FROM oven/bun:1.5\nWORKDIR /app\nCOPY . .\nCMD ["bun", "src/index.ts"]\n',
   'tests/refund.test.ts': "import { expect, test } from 'bun:test';\n",
 };
 

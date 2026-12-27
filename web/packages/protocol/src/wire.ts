@@ -112,7 +112,8 @@ export interface Calls {
       readonly text: string;
       readonly stamp: string;
     };
-    out: { readonly stamp: string };
+    /** `path`: what was written, another file where that is a link; an older relay does not say. */
+    out: { readonly stamp: string; readonly path?: string };
   };
   /** What could be freed. */
   'box.reclaim': { in: { readonly box: string }; out: readonly Reclaim[] };
