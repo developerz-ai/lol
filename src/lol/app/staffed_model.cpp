@@ -241,7 +241,8 @@ StaffedModel::stream_main(const provider::Request& request, provider::EventSink&
         log::warn("auto staff: {} is out: {}", ref, provider::describe(why));
         (void)deps_.staff.bar(ref);
     }
-    if (!down.empty()) { // an outage is a pause for whoever answers for main, too
+    // An outage is a pause for whoever answers for main, too. What the others said may be billed.
+    if (!down.empty() && !too_dear(down, request.agent)) {
         sent.model = down;
         sent.wait_out_outages = true;
         auto reply = co_await ask_stand_in(sent, sink, *declined);

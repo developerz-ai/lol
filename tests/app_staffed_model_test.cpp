@@ -589,6 +589,27 @@ TEST_CASE("staffed model: whoever stands in for main may be down, dear or not se
     }
 }
 
+TEST_CASE("staffed model: one that was down is not asked again past what may be spent above main",
+          "[app][staff]") {
+    // Failure first: the limit was checked before each first try only, so the wait for the one that
+    // was down went on after another's billed refusal had used it up.
+    Rig rig;
+    offer_others(rig);
+    rig.prices.insert_or_assign("r/glm",
+                                provider::Pricing{.in = 0, .out = 50'000, .cache_read = 2});
+    rig.refuses("main");
+    rig.hub.push(FakeProvider::Reply(std::unexpected(fake_error(503, "not now"))));
+    auto billed = fake_error(403, R"({"error":{"code":"content_filter","message":"no"}})");
+    billed.provider = "r";
+    billed.model = "gpt";
+    billed.at_most.out = GENERATE(10, 50); // $0.50, and $2.50 of the $2.00 there are
+    const bool left = billed.at_most.out == 10;
+    rig.hub.push(FakeProvider::Reply(std::unexpected(billed)));
+    CHECK(rig.ask(mains_request(), {"r/main"}).has_value() == left);
+    CHECK(rig.asked() ==
+          (left ? Refs{"r/main", "r/glm", "r/gpt", "r/glm"} : Refs{"r/main", "r/glm", "r/gpt"}));
+}
+
 TEST_CASE("failover: the next model starts anew after one that refused in mid-reply",
           "[app][staff]") {
     struct Restarts final : provider::EventSink {
