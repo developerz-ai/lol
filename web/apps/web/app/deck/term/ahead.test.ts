@@ -170,7 +170,16 @@ test('letters are drawn again when they or their place change, and not with each
   expect(it.over()?.children[0]).toBe(canvas as Drawn);
   it.type('d');
   expect(it.over()?.children[0]).not.toBe(canvas as Drawn);
-  // Gone and typed again: the same letters in the same place, on a new element.
+});
+
+test('a letter that is gone and typed again in the same place shows again', () => {
+  const it = setup({ ratio: 1, height: 480 });
+  it.type('a');
   it.ahead.forget();
   expect(it.over()).toBeUndefined();
+  it.shows('$ ');
+  it.type('git ');
+  it.shows('$ git ');
+  it.type('a');
+  expect(it.over()?.children[0]?.letters).toHaveLength(1);
 });
