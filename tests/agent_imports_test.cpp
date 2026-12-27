@@ -693,17 +693,20 @@ TEST_CASE("imports: a link to nothing is named, wherever it stands", "[agent][im
     };
     r.dir.write(".aider.conf.yml", "read: [READ.md, never-made.md]\n");
     r.dir.write("opencode.json", R"({"instructions": ["docs/one.md", "docs/many/*.md"]})");
-    const std::vector<std::string> rules{"AGENTS.md",
-                                         "READ.md",
-                                         "docs/one.md",
-                                         "docs/many/two.md",
-                                         ".cursor/rules",
-                                         ".github/instructions/three.instructions.md"};
+    std::vector<std::string> rules{"AGENTS.md",
+                                   "READ.md",
+                                   "docs/one.md",
+                                   "docs/many/two.md",
+                                   ".cursor/rules",
+                                   ".github/instructions/three.instructions.md"};
     const std::vector<std::string> roles{".claude/agents", ".opencode/agent/web.md"};
     const std::vector<std::string> skills{".claude/skills", ".agents/skills/deploy"};
     std::ranges::for_each(rules, broken);
-    std::error_code there; // a Mac has it already: there it is the same file, which is named once
+    std::error_code there; // on a Mac: the names are one there, which is named once
     fs::create_symlink("moved", r.dir.path() / "AGENTS.MD", there);
+    if (!there) {
+        rules.emplace_back("AGENTS.MD");
+    }
     std::ranges::for_each(roles, broken);
     std::ranges::for_each(skills, broken);
 
@@ -724,6 +727,48 @@ TEST_CASE("imports: a link to nothing is named, wherever it stands", "[agent][im
                          r.roots(), lol::prompt::Library(std::span<const lol::embedded::Entry>{}))
                          .problems),
                UnorderedEquals(skills));
+}
+
+TEST_CASE("imports: a folder on the way that links to nothing is named, once", "[agent][imports]") {
+    Repo r;
+    r.dir.write(".aider.conf.yml", "read: style/READ.md\n");
+    r.dir.write("opencode.json",
+                R"({"instructions": ["docs/one.md", "docs/many/*.md", "guides/more/**/*.md"]})");
+    for (const auto* const folder : {".claude", ".opencode", "style", "docs", "guides"}) {
+        fs::create_symlink("moved", r.dir.path() / folder);
+    }
+    const auto named = [&r](std::span<const imports::Listed> files) {
+        std::vector<std::string> out;
+        for (const auto& file : files) {
+            CHECK(file.why == "links to a path that is not there; not loaded");
+            out.push_back(fs::path(file.path).lexically_relative(r.dir.path()).generic_string());
+        }
+        return out;
+    };
+    using Names = std::vector<std::string>;
+    CHECK(named(imports::InstructionSet::discover(r.roots()).listed()) ==
+          Names{".claude", "style", "docs", "guides"});
+    CHECK(named(imports::discover_roles(r.roots()).problems) == Names{".claude", ".opencode"});
+    CHECK(named(imports::discover_skills(
+                    r.roots(), lol::prompt::Library(std::span<const lol::embedded::Entry>{}))
+                    .problems) == Names{".claude", ".opencode"});
+}
+
+TEST_CASE("imports: the folder of an opencode pattern may be a link in the repo, not out of it",
+          "[agent][imports]") {
+    // Failure first: the walk went past a linked folder, and nobody heard of its files.
+    Repo r;
+    TempDir outside;
+    outside.write("private.md", "SECRET");
+    r.dir.write("real/tabs.md", "Use tabs.");
+    r.dir.write("opencode.json", R"({"instructions": ["docs/*.md", "out/**/*.md"]})");
+    fs::create_symlink("real", r.dir.path() / "docs");
+    fs::create_symlink(outside.path(), r.dir.path() / "out");
+    const auto set = imports::InstructionSet::discover(r.roots());
+    CHECK(sources(set, r.dir.path()) == std::vector<std::string>{"docs/tabs.md"});
+    REQUIRE(set.listed().size() == 1);
+    CHECK(set.listed()[0].path == (r.dir.path() / "out").string());
+    CHECK(set.listed()[0].why.starts_with("resolves outside "));
 }
 
 TEST_CASE("imports: a problem in lol's own MCP configs is named, another agent's is not",

@@ -8,6 +8,8 @@
 #include "lol/tools/mcp/config.hpp"
 #include "lol/tools/skill.hpp"
 
+#include <sys/stat.h>
+
 #include <boost/json.hpp>
 #include <toml++/toml.hpp>
 
@@ -214,9 +216,25 @@ bool is_dir(const fs::path& p) {
     return fs::is_directory(p, ec);
 }
 
-bool same_but_case(std::string_view a, std::string_view b) {
-    const auto lower = [](char c) { return c >= 'A' && c <= 'Z' ? static_cast<char>(c + 32) : c; };
-    return std::ranges::equal(a, b, {}, lower, lower);
+// `base / rel`, or the link to nothing on the way there (`.claude` for all that is in it): what
+// reads that finds out and says so.
+fs::path led_to(const fs::path& base, const fs::path& rel) {
+    auto at = base;
+    for (const auto& part : rel) {
+        at /= part;
+        if (is_broken_link(at)) {
+            break;
+        }
+    }
+    return at;
+}
+
+// One entry of one folder, a link not followed: on a Mac `AGENTS.MD` is `AGENTS.md` once more.
+bool is_same_entry(const fs::path& a, const fs::path& b) {
+    struct stat one{};
+    struct stat other{};
+    return a == b || (::lstat(a.c_str(), &one) == 0 && ::lstat(b.c_str(), &other) == 0 &&
+                      one.st_dev == other.st_dev && one.st_ino == other.st_ino);
 }
 
 std::uintmax_t size_of(const fs::path& p) {
@@ -231,6 +249,11 @@ fs::path canonical_or_self(const fs::path& p) {
     return ec ? p.lexically_normal() : c;
 }
 
+bool resolves_inside(const fs::path& root, const fs::path& p) {
+    const auto rel = canonical_or_self(p).lexically_relative(canonical_or_self(root));
+    return !rel.empty() && *rel.begin() != "..";
+}
+
 // Why a file was not loaded: it resolves (through a symlink or `..`) outside `root`, the tree it
 // was found for; it links to nothing; it is over the limit; or the OS failed. `too_large` lets a
 // caller list a big instruction file instead of reporting it as a problem.
@@ -240,8 +263,12 @@ struct Unloaded {
     bool too_large = false;
 };
 
-Listed unread(const fs::path& file, Unloaded reason) {
-    return {file.string(), std::move(reason.why), std::move(reason.fix)};
+// Once, also where several rows of a table lead to it.
+void name_unread(std::vector<Listed>& named, const fs::path& file, Unloaded reason) {
+    if (std::ranges::none_of(named,
+                             [&file](const Listed& l) { return is_same_entry(l.path, file); })) {
+        named.push_back({file.string(), std::move(reason.why), std::move(reason.fix)});
+    }
 }
 
 // `file`'s text, read through read_head_inside: containment is checked on the open descriptor
@@ -251,7 +278,8 @@ std::expected<std::string, Unloaded>
 load_inside(const fs::path& file, const fs::path& root, std::size_t limit) {
     auto head = read_head_inside(root, file, limit);
     if (!head) {
-        if (head.error().kind == ContainedError::Kind::outside) {
+        if (head.error().kind == ContainedError::Kind::outside ||
+            (is_dir(file) && !resolves_inside(root, file))) {
             return std::unexpected(
                 Unloaded{std::format("resolves outside {}; not loaded", root.string()),
                          "put the file itself there"});
@@ -304,15 +332,29 @@ std::vector<fs::path> files_in(const fs::path& dir, std::string_view suffix, boo
     return out;
 }
 
-// Files under `base` whose relative path matches `pattern` (or the one file it names).
-std::vector<fs::path> expand_glob(const fs::path& base, std::string_view pattern) {
-    if (pattern.find_first_of("*?[{") == std::string_view::npos) {
-        auto p = base / pattern;
+// The dir that `pattern` names before its first wildcard, which is at `wildcard`: there the walk
+// begins. Empty: at the base.
+std::string_view glob_dir(std::string_view pattern, std::size_t wildcard) {
+    const auto slash = pattern.rfind('/', wildcard);
+    return slash == std::string_view::npos ? std::string_view{} : pattern.substr(0, slash);
+}
+
+// Files under `base` whose relative path matches `pattern` (or the one file it names). The dir a
+// pattern begins with may be a link; one to nothing or out of `root` is the one entry, not walked.
+std::vector<fs::path>
+expand_glob(const fs::path& base, std::string_view pattern, const fs::path& root) {
+    const auto wildcard = pattern.find_first_of("*?[{");
+    if (wildcard == std::string_view::npos) {
+        auto p = led_to(base, pattern);
         return is_given(p) ? std::vector<fs::path>{p} : std::vector<fs::path>{};
+    }
+    const auto dir = led_to(base, glob_dir(pattern, wildcard));
+    if (is_broken_link(dir) || (is_dir(dir) && !resolves_inside(root, dir))) {
+        return {dir};
     }
     std::vector<fs::path> out;
     std::error_code ec;
-    for (auto it = fs::recursive_directory_iterator(base, ec);
+    for (auto it = fs::recursive_directory_iterator(dir, ec);
          !ec && it != fs::recursive_directory_iterator();
          it.increment(ec)) {
         std::error_code fec;
@@ -335,12 +377,10 @@ std::vector<fs::path> expand_glob(const fs::path& base, std::string_view pattern
 // Where a glob searches: the dir before its first wildcard, to as many levels as the pattern has
 // after it (every level with `**`).
 tools::Watched glob_root(const fs::path& base, std::string_view pattern, std::size_t wildcard) {
-    const auto slash = pattern.rfind('/', wildcard);
-    const auto prefix =
-        slash == std::string_view::npos ? std::string_view{} : pattern.substr(0, slash);
-    const auto rest = slash == std::string_view::npos ? pattern : pattern.substr(slash + 1);
+    const auto dir = glob_dir(pattern, wildcard);
+    const auto rest = pattern.substr(dir.empty() ? 0 : dir.size() + 1);
     const auto levels = static_cast<int>(std::ranges::count(rest, '/')) + 1;
-    return tools::Watched{.path = prefix.empty() ? base : base / prefix,
+    return tools::Watched{.path = dir.empty() ? base : base / dir,
                           .depth = levels,
                           .recursive = rest.contains("**"),
                           .skip = &skipped_dir}; // what the glob's walk skips, the watch too
@@ -479,13 +519,7 @@ void InstructionSet::load_file(const fs::path& file,
     // its target seen, or the target is skipped when its own discovery reaches it.
     auto text = load_inside(file, root, kMaxInlineFile);
     if (!text && !text.error().too_large) {
-        // On a Mac `AGENTS.MD` is `AGENTS.md` once more: said once.
-        auto lost = unread(file, std::move(text.error()));
-        if (!std::ranges::any_of(listed_, [&lost](const Listed& l) {
-                return l.why == lost.why && same_but_case(l.path, lost.path);
-            })) {
-            listed_.push_back(std::move(lost));
-        }
+        name_unread(listed_, file, std::move(text.error()));
         return;
     }
     if (!seen_paths_.insert(canonical_or_self(file)).second) {
@@ -506,7 +540,7 @@ void InstructionSet::load_dir(const fs::path& dir, std::vector<Loaded>& out) {
         return;
     }
     for (const auto& src : kInstructionSources) {
-        auto p = dir / src.path;
+        const auto p = led_to(dir, src.path);
         switch (src.shape) {
         case Shape::file:
             if (is_given(p)) {
@@ -530,7 +564,7 @@ void InstructionSet::load_dir(const fs::path& dir, std::vector<Loaded>& out) {
                 }
                 auto text = load_inside(f, roots_.git_root, kMaxInlineFile);
                 if (!text && !text.error().too_large) {
-                    listed_.push_back(unread(f, std::move(text.error())));
+                    name_unread(listed_, f, std::move(text.error()));
                     continue;
                 }
                 if (!seen_paths_.insert(canonical_or_self(f)).second) {
@@ -595,13 +629,13 @@ void InstructionSet::load_dir(const fs::path& dir, std::vector<Loaded>& out) {
             if (is_given(p)) {
                 auto text = load_inside(p, roots_.git_root, kMaxConfigFile);
                 if (!text) {
-                    listed_.push_back(unread(p, std::move(text.error())));
+                    name_unread(listed_, p, std::move(text.error()));
                     break;
                 }
                 for (const auto& rel : aider_read_list(*text)) {
                     declared_.push_back(dir / rel); // watched also while it is not there
-                    if (is_given(dir / rel)) {
-                        load_file(dir / rel, src.ecosystem, roots_.git_root, dir, out);
+                    if (const auto file = led_to(dir, rel); is_given(file)) {
+                        load_file(file, src.ecosystem, roots_.git_root, dir, out);
                     }
                 }
             }
@@ -610,7 +644,7 @@ void InstructionSet::load_dir(const fs::path& dir, std::vector<Loaded>& out) {
             if (is_given(p)) {
                 auto text = load_inside(p, roots_.git_root, kMaxConfigFile);
                 if (!text) {
-                    listed_.push_back(unread(p, std::move(text.error())));
+                    name_unread(listed_, p, std::move(text.error()));
                     break;
                 }
                 auto json = parse_jsonc(*text);
@@ -634,7 +668,7 @@ void InstructionSet::load_dir(const fs::path& dir, std::vector<Loaded>& out) {
                     } else {
                         glob_roots_.push_back(glob_root(dir, named, glob));
                     }
-                    for (const auto& f : expand_glob(dir, std::string_view(item.get_string()))) {
+                    for (const auto& f : expand_glob(dir, named, roots_.git_root)) {
                         load_file(f, src.ecosystem, roots_.git_root, dir, out);
                     }
                 }
@@ -650,7 +684,7 @@ InstructionSet InstructionSet::discover(const Roots& roots) {
     std::vector<Loaded> loaded;
     if (!roots.home.empty()) {
         for (const auto& src : kUserInstructions) {
-            auto p = roots.home / src.path;
+            const auto p = led_to(roots.home, src.path);
             if (is_given(p)) {
                 set.load_file(p, src.ecosystem, roots.home, roots.home, loaded);
             }
@@ -1127,7 +1161,7 @@ RoleCatalog discover_roles(const Roots& roots) {
         for (const auto& f : files_in(base, ".md", false)) {
             auto text = load_inside(f, trust, kMaxInlineFile);
             if (!text) {
-                cat.problems.push_back(unread(f, std::move(text.error())));
+                name_unread(cat.problems, f, std::move(text.error()));
                 continue;
             }
             auto fm = parse_frontmatter(*text);
@@ -1149,12 +1183,12 @@ RoleCatalog discover_roles(const Roots& roots) {
     };
     for (const auto& dir : project_dirs(roots)) {
         for (const auto& src : kRoleDirs) {
-            collect(dir / src.dir, roots.git_root, src.strip);
+            collect(led_to(dir, src.dir), roots.git_root, src.strip);
         }
     }
     if (!roots.home.empty()) {
         for (const auto& src : kUserRoleDirs) {
-            collect(roots.home / src.dir, roots.home, src.strip);
+            collect(led_to(roots.home, src.dir), roots.home, src.strip);
         }
     }
     return cat;
@@ -1225,7 +1259,7 @@ SkillCatalog discover_skills(const Roots& roots, const prompt::Library& builtins
             }
             auto text = load_inside(file, trust, kMaxInlineFile);
             if (!text) {
-                cat.problems.push_back(unread(file, std::move(text.error())));
+                name_unread(cat.problems, file, std::move(text.error()));
                 continue;
             }
             auto fm = parse_frontmatter(*text);
@@ -1237,12 +1271,12 @@ SkillCatalog discover_skills(const Roots& roots, const prompt::Library& builtins
     };
     for (const auto& dir : project_dirs(roots)) {
         for (auto d : kSkillDirs) {
-            from_dir(dir / d, roots.git_root);
+            from_dir(led_to(dir, d), roots.git_root);
         }
     }
     if (!roots.home.empty()) {
         for (auto d : kUserSkillDirs) {
-            from_dir(roots.home / d, roots.home);
+            from_dir(led_to(roots.home, d), roots.home);
         }
     }
     for (const auto& e : builtins.under("skills/")) {

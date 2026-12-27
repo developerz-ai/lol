@@ -201,6 +201,7 @@ TEST_CASE("e2e: rules that lol does not read are named on stderr", "[e2e]") {
     link("moved.md", "AGENTS.md"); // to nothing: these were not even listed
     link("moved.md", ".claude/agents/web.md");
     link("moved", ".claude/skills/deploy");
+    link("moved", ".opencode"); // roles and skills are looked for in it
     std::ofstream{root / ".claude/agents/big.md"} << std::string(600'000, 'x');
     // A second name for a file that is read is no loss, and nothing is said of it.
     std::ofstream{root / "QWEN.md"} << "Use spaces.\n";
@@ -232,6 +233,9 @@ TEST_CASE("e2e: rules that lol does not read are named on stderr", "[e2e]") {
     CHECK(said_of("/.claude/agents/big.md: ").contains("too large: "));
     CHECK(said_of("/.claude/agents/big.md: ")
               .ends_with("Nothing in it is followed: make it smaller"));
+    const auto opencode = result->err.find("/.opencode: ");
+    CHECK(opencode != std::string::npos);
+    CHECK(result->err.find("/.opencode: ", opencode + 1) == std::string::npos); // said once
     CHECK(said_of("GEMINI.md").empty());
     CHECK(said_of("QWEN.md").empty());
     // Not every request has rules: some have no body, and a judge gets none.
