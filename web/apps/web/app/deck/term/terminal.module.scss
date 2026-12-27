@@ -150,6 +150,22 @@
     }
   }
 
+  // Letters that show before their echo (`ahead.ts`), and the cursor behind the last of them.
+  :global(.ahead) {
+    position: absolute;
+    z-index: t.z(raised);
+    box-sizing: content-box;
+    display: grid;
+    grid-auto-flow: column;
+    white-space: pre;
+    pointer-events: none;
+
+    canvas {
+      inline-size: 100%;
+      block-size: 100%;
+    }
+  }
+
   :global(.xterm-char-measure-element) {
     position: absolute;
     inset-block-start: 0;

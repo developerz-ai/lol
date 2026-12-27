@@ -803,7 +803,9 @@ TEST_CASE("ui repl: a key in a long prompt draws its own row and no other", "[ui
     INFO(middle);
     CHECK(middle.find("abcdefghijklmnop") == std::string::npos);
     CHECK(middle.find("qrsX") < middle.find("fghi"));
-    CHECK(middle.find("fghi") < middle.find("\x1b[?2026l"));
+    const auto end = middle.find("\x1b[?2026l");
+    REQUIRE(end != std::string::npos);
+    CHECK(middle.find("fghi") < end);
 }
 
 TEST_CASE("ui repl: whatever is typed where, the rows are those of the text", "[ui][pty]") {

@@ -31,7 +31,7 @@ const paint = (
   canvas: HTMLCanvasElement,
   text: string,
   cell: { readonly width: number; readonly height: number },
-  { fontFamily, fontSize = 0, theme }: Terminal['options'],
+  { fontFamily, fontSize = 0, theme = {} }: Terminal['options'],
   ratio: number,
 ): void => {
   const pen = canvas.getContext('2d', { alpha: false });
@@ -39,14 +39,15 @@ const paint = (
   pen.font = `${fontSize}px ${fontFamily}`;
   const { fontBoundingBoxAscent, fontBoundingBoxDescent } = pen.measureText('W');
   const letter = Math.ceil((fontBoundingBoxAscent + fontBoundingBoxDescent) * ratio);
-  Object.assign(canvas, { width: text.length * cell.width, height: cell.height });
-  pen.fillStyle = theme?.background ?? '#000';
+  canvas.width = text.length * cell.width;
+  canvas.height = cell.height;
+  pen.fillStyle = theme.background ?? '';
   pen.fillRect(0, 0, canvas.width, canvas.height);
-  pen.fillStyle = theme?.foreground ?? '#fff';
+  pen.fillStyle = theme.foreground ?? '';
   pen.font = `${fontSize * ratio}px ${fontFamily}`;
   pen.textBaseline = navigator.userAgent.includes('Firefox') ? 'bottom' : 'ideographic';
   const foot = Math.round((cell.height - letter) / 2) + letter;
-  for (const [at, one] of [...text].entries()) pen.fillText(one, at * cell.width, foot);
+  for (let at = 0; at < text.length; at += 1) pen.fillText(text.charAt(at), at * cell.width, foot);
 };
 
 export const lettersAhead = (
@@ -60,12 +61,13 @@ export const lettersAhead = (
   card: () => Card | null,
 ): Ahead => {
   const guess = guessing(() => {
-    const { baseY, cursorX, cursorY, getLine } = terminal.buffer.active;
-    const row = baseY + cursorY;
-    const line = getLine.call(terminal.buffer.active, row);
-    return { row, before: line?.translateToString(false, 0, cursorX) ?? '' };
+    const { active } = terminal.buffer;
+    const row = active.baseY + active.cursorY;
+    return { row, before: active.getLine(row)?.translateToString(false, 0, active.cursorX) ?? '' };
   }, now);
   let over: HTMLElement | undefined;
+  /** What `over` was made from. */
+  let made = '';
   let stop = (): void => undefined;
 
   const draw = (): void => {
@@ -92,33 +94,33 @@ export const lettersAhead = (
     const height = whole((box.height * ratio) / terminal.rows);
     const lower = tall - terminal.rows * height;
     const points = (pixels: number): string => `${pixels / ratio}px`;
+    const { theme = {}, fontFamily, fontSize } = terminal.options;
+    const style = {
+      left: points(cursorX * width),
+      top: points(row * height + lower),
+      width: points(text.length * width),
+      height: points(height),
+      gridAutoColumns: points(width),
+      font: `${fontSize}px/${points(height)} ${fontFamily}`,
+      color: theme.foreground,
+      background: theme.background,
+      // The cursor, which stays where the server knows it, is under the first of them.
+      borderInlineEnd: `2px solid ${theme.cursor ?? 'currentColor'}`,
+    };
+    // The terminal calls for each picture of its own; most of them change nothing here.
+    const from = JSON.stringify([text, style, drawing]);
+    if (over !== undefined && from === made) return;
+    made = from;
     if (over === undefined) {
       over = page.createElement('div');
+      over.className = 'ahead'; // in terminal.module.scss, with what xterm draws
       over.ariaHidden = 'true';
       at.append(over);
     }
-    const { theme, fontFamily, fontSize } = terminal.options;
-    Object.assign(over.style, {
-      position: 'absolute',
-      zIndex: '5',
-      pointerEvents: 'none',
-      display: 'grid',
-      gridAutoFlow: 'column',
-      gridAutoColumns: points(width),
-      left: points(cursorX * width),
-      top: points(row * height + lower),
-      height: points(height),
-      font: `${fontSize}px/${points(height)} ${fontFamily}`,
-      whiteSpace: 'pre',
-      color: theme?.foreground ?? '',
-      background: theme?.background ?? '',
-      // The cursor, which stays where the server knows it, is under the first of them.
-      borderInlineEnd: `2px solid ${theme?.cursor ?? 'currentColor'}`,
-    });
+    Object.assign(over.style, style);
     if (drawing !== null) {
       const canvas = page.createElement('canvas');
       paint(canvas, text, { width, height }, terminal.options, ratio);
-      Object.assign(canvas.style, { width: points(text.length * width), height: points(height) });
       over.replaceChildren(canvas);
       return;
     }

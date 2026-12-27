@@ -1,6 +1,6 @@
 {
   "manifestVersion": 1,
-  "buildId": "8f392bde00511928",
+  "buildId": "7254ffcd46319b35",
   "app": {
     "name": "web",
     "version": "1.0.0"
@@ -27,7 +27,7 @@
       "revalidateTags": [],
       "surface": "app",
       "budget": {
-        "js": "1010kb"
+        "js": "1006kb"
       },
       "permissions": "public",
       "cache": "shared"

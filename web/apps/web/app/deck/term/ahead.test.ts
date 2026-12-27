@@ -91,9 +91,9 @@ test('stands at the cursor, one letter a cell, and is gone when the letters are 
   expect(it.over()?.style).toMatchObject({
     left: '60px',
     top: '40px',
+    width: '30px',
     height: '20px',
     gridAutoColumns: '10px',
-    pointerEvents: 'none',
     background: 'white',
   });
   it.shows('$ git ad');
@@ -152,11 +152,25 @@ test('over the graphics card a letter has the pixels the real one will have', ()
   const { style, children } = it.over() ?? new Drawn();
   expect(style.left).toBe(`${(6 * 9) / 1.25}px`);
   expect(style.top).toBe(`${(2 * 22 + 1) / 1.25}px`);
+  // The canvas takes no room of its own: without this the cursor stood before the letters.
+  expect([style.width, style.height]).toEqual([`${18 / 1.25}px`, `${22 / 1.25}px`]);
   const [canvas] = children;
   expect(canvas).toMatchObject({ width: 2 * 9, height: 22 });
-  expect(canvas?.style).toMatchObject({ width: `${18 / 1.25}px`, height: `${22 / 1.25}px` });
   expect(canvas?.letters).toEqual([
     ['a', 0, 2 + 19],
     ['d', 9, 2 + 19],
   ]);
+});
+
+test('letters are drawn again when they or their place change, and not with each picture', () => {
+  const it = setup({ ratio: 1, height: 480 });
+  it.type('ad');
+  const [canvas] = it.over()?.children ?? [];
+  it.ahead.moved();
+  expect(it.over()?.children[0]).toBe(canvas as Drawn);
+  it.type('d');
+  expect(it.over()?.children[0]).not.toBe(canvas as Drawn);
+  // Gone and typed again: the same letters in the same place, on a new element.
+  it.ahead.forget();
+  expect(it.over()).toBeUndefined();
 });
