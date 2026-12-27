@@ -1,0 +1,173 @@
+isocline: a letter that is typed draws its own row, and several rows show at once. Applies last.
+
+Why: for each key the editor went up to the first row of the input and wrote all of them again. In a
+long prompt that was seen, the text drawn from its top to the letter time after time, and on a slow
+line each key cost as many bytes as the whole input.
+
+What: after a letter that was typed or taken away, the rows before the first one that differs stay as
+they are; as many rows as before, no menu and no colours are the condition, else all are drawn. Where
+more than one row is written, synchronized output (`ESC [ ? 2026 h` … `l`) has the terminal show them
+together; one that does not know it does nothing with it.
+
+A row that goes on in the next one ends in the same mark on macOS as elsewhere: lol draws these rows
+too, and with a mark of its own there the two stood beside each other once a row was left as it is.
+
+diff --git a/src/editline.c b/src/editline.c
+index 928be8a..3669b2c 100644
+--- a/src/editline.c
++++ b/src/editline.c
+@@ -48,6 +48,8 @@ typedef struct editor_s {
+   editstate_t*  redo;         // redo buffer
+   const char*   prompt_text;  // text of the prompt before the prompt marker    
+   alloc_t*      mem;          // allocator
++  bool          typed;        // the refresh to come is for a letter that was typed or taken away
++  stringbuf_t*  drawn;        // the input as the rows on the screen show it
+   // caches
+   attrbuf_t*    attrs;        // reuse attribute buffers 
+   attrbuf_t*    attrs_extra; 
+@@ -230,11 +232,7 @@ static bool edit_refresh_rows_iter(
+   // write line ending
+   if (row < info->last_row) {
+     if (is_wrap && tty_is_utf8(info->env->tty)) {       
+-      #ifndef __APPLE__
+       bbcode_print( info->env->bbcode, "[ic-dim]\xE2\x86\x90");  // left arrow 
+-      #else
+-      bbcode_print( info->env->bbcode, "[ic-dim]\xE2\x86\xB5" ); // return symbol
+-      #endif
+     }
+     term_clear_to_end_of_line(term);
+     term_writeln(term, "");
+@@ -261,6 +259,34 @@ static void edit_refresh_rows(ic_env_t* env, editor_t* eb, stringbuf_t* input, a
+ }
+ 
+ 
++// The first row that is not as it was drawn: the one that has the first letter that differs, or that
++// ends right before it, as its mark for a wrapped line comes and goes with what follows.
++typedef struct changed_row_s {
++  ssize_t at;   // where the inputs part
++  ssize_t row;
++} changed_row_t;
++
++static bool edit_changed_row_iter(
++    const char* s,
++    ssize_t row, ssize_t row_start, ssize_t row_len, 
++    ssize_t startw, bool is_wrap, const void* arg, void* res)
++{
++  ic_unused(s); ic_unused(startw); ic_unused(is_wrap); ic_unused(arg);
++  changed_row_t* changed = (changed_row_t*)res;
++  changed->row = row;
++  return (row_start + row_len >= changed->at);
++}
++
++static ssize_t edit_changed_row(ic_env_t* env, editor_t* eb, ssize_t promptw, ssize_t cpromptw) {
++  ic_unused(env);
++  const char* now = sbuf_string(eb->input);
++  const char* was = sbuf_string(eb->drawn);
++  changed_row_t changed = { 0, 0 };
++  while (now[changed.at] != 0 && now[changed.at] == was[changed.at]) changed.at++;
++  sbuf_for_each_row( eb->input, eb->termw, promptw, cpromptw, &edit_changed_row_iter, NULL, &changed );
++  return changed.row;
++}
++
+ static void edit_refresh(ic_env_t* env, editor_t* eb) 
+ {
+   // calculate the new cursor row and total rows needed
+@@ -323,17 +349,30 @@ static void edit_refresh(ic_env_t* env, editor_t* eb)
+     last_row = first_row + termh - 1;
+   }
+   assert(last_row - first_row < termh);
++
++  // A letter that is typed leaves the rows above it as they are: with all of them written again
++  // for each key, a long input was drawn from its top to its end each time.
++  ssize_t from_row = first_row;
++  if (eb->typed && first_row == 0 && rows == eb->cur_rows && extra == NULL && sbuf_len(eb->hint) == 0 &&
++      (env->no_highlight || env->highlighter == NULL) && env->no_bracematch) 
++  {
++    from_row = edit_changed_row(env, eb, promptw, cpromptw);
++    if (from_row > eb->cur_row) from_row = eb->cur_row;
++  }
++  eb->typed = false;
++  const bool sync = (last_row > from_row);   // several rows: the terminal shows them at once
+   
+   // reduce flicker
+   buffer_mode_t bmode = term_set_buffer_mode(env->term, BUFFERED);        
+ 
+   // back up to the first line
++  if (sync) term_write(env->term, "\x1B[?2026h");
+   term_start_of_line(env->term);
+-  term_up(env->term, (eb->cur_row >= termh ? termh-1 : eb->cur_row) );
++  term_up(env->term, (eb->cur_row >= termh ? termh-1 : eb->cur_row) - (from_row - first_row) );
+   // term_clear_lines_to_end(env->term);  // gives flicker in old Windows cmd prompt 
+ 
+   // render rows
+-  edit_refresh_rows( env, eb, eb->input, eb->attrs, promptw, cpromptw, false, first_row, last_row );  
++  edit_refresh_rows( env, eb, eb->input, eb->attrs, promptw, cpromptw, false, from_row, last_row );  
+   if (rows_extra > 0 && last_row >= rows_input) {
+     assert(extra != NULL);
+     const ssize_t first_rowx = (first_row > rows_input ? first_row - rows_input : 0);
+@@ -357,6 +396,8 @@ static void edit_refresh(ic_env_t* env, editor_t* eb)
+   term_start_of_line(env->term);
+   term_up(env->term, first_row + rrows - 1 - rc.row );
+   term_right(env->term, rc.col + (rc.row == 0 ? promptw : cpromptw));
++  if (sync) term_write(env->term, "\x1B[?2026l");
++  sbuf_replace(eb->drawn, sbuf_string(eb->input));
+ 
+   // and refresh
+   term_flush(env->term);
+@@ -635,6 +676,7 @@ static void edit_backspace(ic_env_t* env, editor_t* eb) {
+   if (eb->pos <= 0) return;
+   editor_start_modify(eb);
+   eb->pos = sbuf_delete_char_before(eb->input,eb->pos);
++  eb->typed = true;
+   edit_refresh(env,eb);
+ }
+ 
+@@ -642,6 +684,7 @@ static void edit_delete_char(ic_env_t* env, editor_t* eb) {
+   if (eb->pos >= sbuf_len(eb->input)) return;
+   editor_start_modify(eb);
+   sbuf_delete_char_at(eb->input,eb->pos);
++  eb->typed = true;
+   edit_refresh(env,eb);
+ }
+ 
+@@ -779,6 +822,7 @@ static void edit_insert_unicode(ic_env_t* env, editor_t* eb, unicode_t u) {
+   editor_start_modify(eb);
+   ssize_t nextpos = sbuf_insert_unicode_at(eb->input, u, eb->pos);
+   if (nextpos >= 0) eb->pos = nextpos;  
++  eb->typed = true;
+   edit_refresh_hint(env, eb);
+ }
+ 
+@@ -829,6 +873,7 @@ static void edit_insert_char(ic_env_t* env, editor_t* eb, char c) {
+   if (c=='\n') {
+     editor_auto_indent(eb, "{", "}");  // todo: custom auto indent tokens?
+   }
++  eb->typed = true;
+   edit_refresh_hint(env,eb);  
+ }
+ 
+@@ -865,6 +910,7 @@ static char* edit_line( ic_env_t* env, const char* prompt_text )
+   eb.extra    = sbuf_new(env->mem);
+   eb.hint     = sbuf_new(env->mem);
+   eb.hint_help= sbuf_new(env->mem);
++  eb.drawn    = sbuf_new(env->mem);
+   eb.termw    = term_get_width(env->term);  
+   eb.pos      = 0;
+   eb.cur_rows = 1; 
+@@ -873,7 +919,7 @@ static char* edit_line( ic_env_t* env, const char* prompt_text )
+   eb.history_idx   = 0;  
+   editstate_init(&eb.undo);
+   editstate_init(&eb.redo);
+-  if (eb.input==NULL || eb.extra==NULL || eb.hint==NULL || eb.hint_help==NULL) {
++  if (eb.input==NULL || eb.extra==NULL || eb.hint==NULL || eb.hint_help==NULL || eb.drawn==NULL) {
+     return NULL;
+   }
+ 
+@@ -1220,6 +1266,7 @@ static char* edit_line( ic_env_t* env, const char* prompt_text )
+   sbuf_free(eb.extra);
+   sbuf_free(eb.hint);
+   sbuf_free(eb.hint_help);
++  sbuf_free(eb.drawn);
+ 
+   return res;
+ }

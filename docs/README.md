@@ -7,6 +7,7 @@
 | [decisions/](decisions/README.md) | one record per one-way door |
 | [research/coding-agents.md](research/coding-agents.md) | 8 coding agents distilled: prompts, tools, config, loops |
 | [research/cpp-stack.md](research/cpp-stack.md) | C++23 stack research: libraries, versions, CMake, release workflow |
+| [research/terminal-ui.md](research/terminal-ui.md) | drawing in a terminal: what keeps it fast and still, letters before their echo |
 | [plans/](plans/) | `/planx` output: `YYYY/MM/DD/1NN-slug/` with `status.yml` |
 
 ## Plans

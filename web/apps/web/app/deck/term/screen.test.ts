@@ -41,6 +41,7 @@ const setup = (over: { readonly hand?: boolean; readonly mac?: boolean } = {}) =
   const element = () => ({
     style: {},
     textContent: '',
+    getContext: () => null,
     append: () => undefined,
     remove: () => {
       ahead.texts = [];
@@ -341,16 +342,48 @@ test('the key bar, paste, colours and the end go through', () => {
   expect(did.copies).toEqual([]);
 });
 
-test('letters on their way over a slow line stand there until the server has them', () => {
-  const { screen, terminal, did, ahead } = setup();
+/** Half a second later the server has written so much of the line. */
+const slowly = ({ screen, terminal, did }: ReturnType<typeof setup>) => {
   const { active } = terminal.buffer;
   const row = active.baseY + active.cursorY;
-  const server = (line: string): void => {
+  return (line: string): void => {
     did.clock += 500;
     terminal.lines[row] = line;
     Object.assign(active, { cursorX: line.length });
     screen.write(new Uint8Array(1), () => undefined);
   };
+};
+
+test('a letter on its way is drawn as the graphics card draws, while that one does', () => {
+  const it = setup();
+  const over: { readonly style: Record<string, string> }[] = [];
+  // 100 × 30 cells of 9 × 22 pixels at 1.25 to a point, in a picture that is one pixel taller.
+  const card = { height: 30 * 22 + 1 };
+  const screen = {
+    append: (one: (typeof over)[number]) => over.push(one),
+    querySelector: (what: string) => (what === 'canvas:not([class])' ? card : null),
+    getBoundingClientRect: () => ({ width: 720, height: 529 }),
+  };
+  Object.assign(it.el, { querySelector: () => screen });
+  Object.assign(it.view, { devicePixelRatio: 1.25 });
+  Object.assign(it.terminal, { cols: 100, rows: 30 });
+  it.screen.show(true);
+  const server = slowly(it);
+  server('$ ');
+  for (const letter of 'git ') it.screen.type(letter);
+  server('$ git ');
+  it.screen.type('a');
+  expect(over.at(-1)?.style.top).toBe(`${1 / 1.25}px`);
+  it.fake.loseCard();
+  it.terminal.render();
+  expect(over.at(-1)?.style.top).toBe('0px');
+});
+
+test('letters on their way over a slow line stand there until the server has them', () => {
+  const it = setup();
+  const { screen, terminal, did, ahead } = it;
+  const { active } = terminal.buffer;
+  const server = slowly(it);
   server('$ ');
   for (const letter of 'git ') screen.type(letter);
   server('$ git ');
