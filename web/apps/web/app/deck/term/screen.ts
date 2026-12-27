@@ -2,7 +2,7 @@
 // that knows xterm's API is here; what it is attached to is `attach.ts`.
 import type { ITheme, Terminal } from '@xterm/xterm';
 import { asSeen } from '../parts/from-relay';
-import { lettersAhead } from './ahead';
+import { type Card, lettersAhead } from './ahead';
 import type { Paper, Size } from './attach';
 import { answerTo } from './desk-keys';
 import { fontFor, pinched } from './fit';
@@ -124,7 +124,15 @@ export const openScreen = (options: ScreenOptions): Screen => {
   };
 
   const drawnIn = (): HTMLElement => el.querySelector<HTMLElement>('.xterm-screen') ?? el;
-  const ahead = lettersAhead(terminal, host.page, drawnIn, host.now, host.later);
+  let card: { dispose(): void } | null = null;
+  const drawing = (): Card | null => {
+    if (card === null) return null;
+    // Beside it is one for the line under a link, which has a class.
+    const canvas = drawnIn().querySelector<HTMLCanvasElement>('canvas:not([class])');
+    const ratio = host.page.defaultView?.devicePixelRatio ?? 1;
+    return canvas === null ? null : { ratio, height: canvas.height };
+  };
+  const ahead = lettersAhead(terminal, host.page, drawnIn, host.now, host.later, drawing);
   terminal.onData((text) => {
     ahead.typed(text);
     onInput(text);
@@ -257,7 +265,6 @@ export const openScreen = (options: ScreenOptions): Screen => {
   // Held with a finger the browser would open its menu over the selection.
   if (host.hand) on('contextmenu', (event) => event.preventDefault());
 
-  let card: { dispose(): void } | null = null;
   const plain = (): void => {
     const was = card;
     card = null;

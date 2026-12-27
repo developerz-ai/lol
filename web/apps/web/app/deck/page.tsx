@@ -13,11 +13,11 @@ export const config = defineRoute({
   // It is the page: it starts as soon as it is there.
   hydrate: 'visible',
   offline: 'precache',
-  // measured: 1025995 B (x build --target static) — why: the whole deck, and it counts what is
+  // measured: 1030115 B (x build --target static) — why: the whole deck, and it counts what is
   // loaded later too: 503 kB of it is the terminal, 78 kB the kit, the owner’s wish. Lists one
-  // types into were 16 kB of that, letters that show before their echo 2 kB, the files of a folder
+  // types into were 16 kB of that, letters that show before their echo 3 kB, the files of a folder
   // 9 kB and their icons and colours in 40 languages 24 kB, for the same reason. What somebody
-  // waits for is the first picture, and `deck.test.ts` holds that: 87 kB gzip. Room: 4 kB. What
+  // waits for is the first picture, and `deck.test.ts` holds that: 87 kB gzip. Room: none. What
   // comes next takes something away first, or this number is decided anew.
   budget: { js: '1006kb' },
   meta: ({ t }) => ({

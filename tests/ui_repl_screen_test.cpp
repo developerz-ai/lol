@@ -13,10 +13,12 @@
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
 #include <csignal>
+#include <cstdint>
 #include <cstdlib>
 #include <format>
 #include <functional>
@@ -34,11 +36,7 @@ using V = std::vector<std::string>;
 namespace {
 
 // How the line editor ends a row that goes on in the next.
-#if defined(__APPLE__)
-constexpr std::string_view kGoesOn = "↵";
-#else
 constexpr std::string_view kGoesOn = "←";
-#endif
 
 constexpr std::string_view kUpKey = "\x1b[A";
 constexpr std::string_view kDownKey = "\x1b[B";
@@ -776,6 +774,107 @@ TEST_CASE("ui repl: up and down move over the rows of a wrapped line first", "[u
     CHECK(window.shows(sent + prompt({"❯ one"})));
     window.type(kDownKey);
     CHECK(window.shows(sent + prompt({"❯ abcefghijklmnopq" + std::string{kGoesOn}, "  rst"})));
+}
+
+TEST_CASE("ui repl: a key in a long prompt draws its own row and no other", "[ui][pty]") {
+    // Failure first: for each key all rows were written, from the first one down, and seen to be.
+    Window window{12, 20};
+    const auto prompt = [](const V& input) { return V{rule(20)} + input + V{rule(20), "status"}; };
+    REQUIRE(window.shows(prompt({"❯"})));
+    const std::string goes_on{kGoesOn};
+    const V above{"❯ abcdefghijklmnop" + goes_on, "  qrstuvwxyzabcdef" + goes_on};
+    window.type("abcdefghijklmnopqrstuvwxyzabcdefgh");
+    REQUIRE(window.shows(prompt(above + V{"  gh"})));
+
+    const auto before = window.child().output().size();
+    window.type("i");
+    REQUIRE(window.shows(prompt(above + V{"  ghi"})));
+    const auto last = window.child().output().substr(before);
+    INFO(last);
+    CHECK(last.find("abc") == std::string::npos);
+    CHECK(last.find("\x1b[1A") == std::string::npos); // it stays in its row
+
+    // One in the middle moves what follows: from its row on, and the terminal shows it at once.
+    window.type(std::string{kUpKey} + "X");
+    REQUIRE(window.shows(prompt({above[0], "  qrsXtuvwxyzabcde" + goes_on, "  fghi"})));
+    const auto& all = window.child().output();
+    const auto middle =
+        all.substr(all.rfind("\x1b[?2026h")); // the letter's; the arrow has one, too
+    INFO(middle);
+    CHECK(middle.find("abcdefghijklmnop") == std::string::npos);
+    CHECK(middle.find("qrsX") < middle.find("fghi"));
+    const auto end = middle.find("\x1b[?2026l");
+    REQUIRE(end != std::string::npos);
+    CHECK(middle.find("fghi") < end);
+}
+
+TEST_CASE("ui repl: whatever is typed where, the rows are those of the text", "[ui][pty]") {
+    // What stands on the screen against a model of it, after each burst of random keys.
+    constexpr std::size_t kCols = 20;
+    constexpr std::size_t kTextCols = 16; // the prompt, the mark at the end, and the cursor's cell
+    Window window{30, kCols};
+    std::string text;
+    std::size_t at = 0;
+    std::uint32_t dice = GENERATE(1U, 2U, 3U);
+    const auto roll = [&dice](std::uint32_t sides) {
+        dice = dice * 1664525U + 1013904223U;
+        return (dice >> 16U) % sides;
+    };
+    const auto shown = [&text] {
+        V rows{rule(kCols)};
+        std::size_t from = 0;
+        do {
+            const auto end = std::min(text.find('\n', from), text.size());
+            const auto here = std::min(from + kTextCols, end);
+            const bool goes_on = here < end;
+            auto row = (from == 0 ? "❯ " : "  ") + text.substr(from, here - from);
+            row.erase(row.find_last_not_of(' ') + 1);
+            rows.push_back(goes_on ? (from == 0 ? "❯ " : "  ") + text.substr(from, here - from) +
+                                         std::string{kGoesOn}
+                                   : row);
+            from = goes_on ? here : here + 1;
+        } while (from <= text.size());
+        return rows + V{rule(kCols), "status"};
+    };
+    REQUIRE(window.shows(shown()));
+    for (int burst = 0; burst < 60; ++burst) {
+        std::string keys;
+        for (auto count = 1 + roll(6); count > 0; --count) {
+            switch (roll(10)) {
+            case 0:
+                if (at > 0) {
+                    keys += "\x1b[D";
+                    --at;
+                }
+                break;
+            case 1:
+                if (at < text.size()) {
+                    keys += "\x1b[C";
+                    ++at;
+                }
+                break;
+            case 2:
+                if (at > 0) {
+                    keys += '\x7f';
+                    text.erase(--at, 1);
+                }
+                break;
+            case 3:
+                if (at < text.size()) {
+                    keys += "\x1b[3~";
+                    text.erase(at, 1);
+                }
+                break;
+            default:
+                const auto letter = static_cast<char>('a' + roll(26));
+                keys += letter;
+                text.insert(at++, 1, letter);
+            }
+        }
+        window.type(keys);
+        INFO("burst " << burst << ", text " << text << ", cursor at " << at);
+        REQUIRE(window.shows(shown()));
+    }
 }
 
 TEST_CASE("ui repl: the history has a message once, and a long paste as its mark", "[ui][pty]") {
