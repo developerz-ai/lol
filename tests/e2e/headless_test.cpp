@@ -198,6 +198,10 @@ TEST_CASE("e2e: rules that lol does not read are named on stderr", "[e2e]") {
     };
     link("../shared.md", "CLAUDE.md");
     link("../../../shared.md", ".claude/agents/db.md");
+    link("moved.md", "AGENTS.md"); // to nothing: these were not even listed
+    link("moved.md", ".claude/agents/web.md");
+    link("moved", ".claude/skills/deploy");
+    std::ofstream{root / ".claude/agents/big.md"} << std::string(600'000, 'x');
     // A second name for a file that is read is no loss, and nothing is said of it.
     std::ofstream{root / "QWEN.md"} << "Use spaces.\n";
     link("QWEN.md", "GEMINI.md");
@@ -205,10 +209,42 @@ TEST_CASE("e2e: rules that lol does not read are named on stderr", "[e2e]") {
     REQUIRE(result.has_value());
     INFO(show(*result));
     CHECK(result->exit.code == 0);
-    CHECK(result->err.contains("/CLAUDE.md: resolves outside "));
-    CHECK(result->err.contains("/.claude/agents/db.md: resolves outside "));
-    CHECK(result->err.contains("put the file itself there"));
-    CHECK_FALSE(result->err.contains("GEMINI.md"));
+    const auto said_of = [&result](std::string_view file) {
+        std::istringstream lines{result->err};
+        for (std::string line; std::getline(lines, line);) {
+            if (line.contains(file)) {
+                return line;
+            }
+        }
+        return std::string{};
+    };
+    for (const std::string_view file : {"/CLAUDE.md: ", "/.claude/agents/db.md: "}) {
+        INFO(file);
+        CHECK(said_of(file).contains("resolves outside "));
+        CHECK(said_of(file).ends_with("Nothing in it is followed: put the file itself there"));
+    }
+    for (const std::string_view file :
+         {"/AGENTS.md: ", "/.claude/agents/web.md: ", "/.claude/skills/deploy: "}) {
+        INFO(file);
+        CHECK(said_of(file).contains("links to a file that is not there; not loaded"));
+    }
+    CHECK(said_of("/.claude/agents/big.md: ").contains("too large: "));
+    CHECK(said_of("/.claude/agents/big.md: ")
+              .ends_with("Nothing in it is followed: make it smaller"));
+    CHECK(said_of("GEMINI.md").empty());
+    CHECK(said_of("QWEN.md").empty());
+    // Not every request has rules: some have no body, and a judge gets none.
+    std::size_t with_rules = 0;
+    for (const auto& request : r.provider->requests()) {
+        const auto at = request.body.find("Use spaces.");
+        if (at == std::string::npos) {
+            continue;
+        }
+        ++with_rules;
+        CHECK(request.body.find("Use spaces.", at + 1) ==
+              std::string::npos); // once, under two names
+    }
+    CHECK(with_rules > 0);
 }
 
 TEST_CASE("e2e: lol -p fixes a fixture repo, runs its test and exits 0", "[e2e]") {

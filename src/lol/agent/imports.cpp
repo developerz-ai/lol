@@ -192,6 +192,17 @@ bool is_file(const fs::path& p) {
     return fs::is_regular_file(p, ec);
 }
 
+// A link to a file that was moved or deleted, or that nobody lets us look at.
+bool is_broken_link(const fs::path& p) {
+    std::error_code ec;
+    return fs::is_symlink(fs::symlink_status(p, ec)) && !fs::exists(p, ec);
+}
+
+// There for whoever put it there: a broken link is found, so that what is wrong with it is said.
+bool is_given(const fs::path& p) {
+    return is_file(p) || is_broken_link(p);
+}
+
 bool is_dir(const fs::path& p) {
     std::error_code ec;
     return fs::is_directory(p, ec);
@@ -210,29 +221,43 @@ fs::path canonical_or_self(const fs::path& p) {
 }
 
 // Why a file was not loaded: it resolves (through a symlink or `..`) outside `root`, the tree it
-// was found for; it is over the limit; or the OS failed. `too_large` lets a caller list a big
-// instruction file instead of reporting it as a problem.
+// was found for; it links to nothing; it is over the limit; or the OS failed. `too_large` lets a
+// caller list a big instruction file instead of reporting it as a problem.
 struct Unloaded {
     std::string why;
+    std::string fix; // for the user
     bool too_large = false;
 };
+
+Listed unread(const fs::path& file, Unloaded reason) {
+    return {file.string(), std::move(reason.why), std::move(reason.fix)};
+}
 
 // `file`'s text, read through read_head_inside: containment is checked on the open descriptor
 // and the text read from that same one, so a link to a private file (or one swapped in after the
 // check) never reaches the model's context, and at most `limit` bytes are ever read.
 std::expected<std::string, Unloaded>
 load_inside(const fs::path& file, const fs::path& root, std::size_t limit) {
+    constexpr std::string_view kNoLink = "put the file itself there";
     auto head = read_head_inside(root, file, limit);
     if (!head) {
         if (head.error().kind == ContainedError::Kind::outside) {
             return std::unexpected(
-                Unloaded{std::format("resolves outside {}; not loaded", root.string())});
+                Unloaded{std::format("resolves outside {}; not loaded", root.string()),
+                         std::string{kNoLink}});
         }
-        return std::unexpected(Unloaded{std::move(head.error().message)});
+        if (head.error().kind == ContainedError::Kind::missing && is_broken_link(file)) {
+            return std::unexpected(
+                Unloaded{"links to a file that is not there; not loaded", std::string{kNoLink}});
+        }
+        return std::unexpected(
+            Unloaded{std::move(head.error().message), "see to it that lol can read it"});
     }
     if (head->size > limit) {
-        return std::unexpected(Unloaded{
-            std::format("too large: {} bytes, limit {}; not loaded", head->size, limit), true});
+        return std::unexpected(
+            Unloaded{std::format("too large: {} bytes, limit {}; not loaded", head->size, limit),
+                     "make it smaller",
+                     true});
     }
     return std::move(head->text);
 }
@@ -246,7 +271,8 @@ std::vector<fs::path> files_in(const fs::path& dir, std::string_view suffix, boo
     }
     auto add = [&](const fs::directory_entry& e) {
         std::error_code fec;
-        if (e.is_regular_file(fec) && e.path().filename().string().ends_with(suffix)) {
+        if (e.path().filename().string().ends_with(suffix) &&
+            (e.is_regular_file(fec) || is_broken_link(e.path()))) {
             out.push_back(e.path());
         }
     };
@@ -441,7 +467,7 @@ void InstructionSet::load_file(const fs::path& file,
     // its target seen, or the target is skipped when its own discovery reaches it.
     auto text = load_inside(file, root, kMaxInlineFile);
     if (!text && !text.error().too_large) {
-        listed_.push_back(Listed{file.string(), std::move(text.error().why), true});
+        listed_.push_back(unread(file, std::move(text.error())));
         return;
     }
     if (!seen_paths_.insert(canonical_or_self(file)).second) {
@@ -465,12 +491,12 @@ void InstructionSet::load_dir(const fs::path& dir, std::vector<Loaded>& out) {
         auto p = dir / src.path;
         switch (src.shape) {
         case Shape::file:
-            if (is_file(p)) {
+            if (is_given(p)) {
                 load_file(p, src.ecosystem, roots_.git_root, dir, out);
             }
             break;
         case Shape::file_or_dir:
-            if (is_file(p)) {
+            if (is_given(p)) {
                 load_file(p, src.ecosystem, roots_.git_root, dir, out);
             } else {
                 for (const auto& f : files_in(p, src.suffix, false)) {
@@ -486,7 +512,7 @@ void InstructionSet::load_dir(const fs::path& dir, std::vector<Loaded>& out) {
                 }
                 auto text = load_inside(f, roots_.git_root, kMaxInlineFile);
                 if (!text && !text.error().too_large) {
-                    listed_.push_back(Listed{f.string(), std::move(text.error().why), true});
+                    listed_.push_back(unread(f, std::move(text.error())));
                     continue;
                 }
                 if (!seen_paths_.insert(canonical_or_self(f)).second) {
@@ -548,10 +574,10 @@ void InstructionSet::load_dir(const fs::path& dir, std::vector<Loaded>& out) {
             }
             break;
         case Shape::aider_conf:
-            if (is_file(p)) {
+            if (is_given(p)) {
                 auto text = load_inside(p, roots_.git_root, kMaxConfigFile);
                 if (!text) {
-                    listed_.push_back(Listed{p.string(), std::move(text.error().why), true});
+                    listed_.push_back(unread(p, std::move(text.error())));
                     break;
                 }
                 for (const auto& rel : aider_read_list(*text)) {
@@ -563,10 +589,10 @@ void InstructionSet::load_dir(const fs::path& dir, std::vector<Loaded>& out) {
             }
             break;
         case Shape::opencode_json:
-            if (is_file(p)) {
+            if (is_given(p)) {
                 auto text = load_inside(p, roots_.git_root, kMaxConfigFile);
                 if (!text) {
-                    listed_.push_back(Listed{p.string(), std::move(text.error().why), true});
+                    listed_.push_back(unread(p, std::move(text.error())));
                     break;
                 }
                 auto json = parse_jsonc(*text);
@@ -607,7 +633,7 @@ InstructionSet InstructionSet::discover(const Roots& roots) {
     if (!roots.home.empty()) {
         for (const auto& src : kUserInstructions) {
             auto p = roots.home / src.path;
-            if (is_file(p)) {
+            if (is_given(p)) {
                 set.load_file(p, src.ecosystem, roots.home, roots.home, loaded);
             }
         }
@@ -1083,7 +1109,7 @@ RoleCatalog discover_roles(const Roots& roots) {
         for (const auto& f : files_in(base, ".md", false)) {
             auto text = load_inside(f, trust, kMaxInlineFile);
             if (!text) {
-                cat.problems.push_back(Listed{f.string(), std::move(text.error().why), true});
+                cat.problems.push_back(unread(f, std::move(text.error())));
                 continue;
             }
             auto fm = parse_frontmatter(*text);
@@ -1175,13 +1201,13 @@ SkillCatalog discover_skills(const Roots& roots, const prompt::Library& builtins
         }
         std::ranges::sort(dirs);
         for (const auto& d : dirs) {
-            auto file = d / "SKILL.md";
-            if (!is_file(file)) {
+            const auto file = is_broken_link(d) ? d : d / "SKILL.md";
+            if (!is_given(file)) {
                 continue;
             }
             auto text = load_inside(file, trust, kMaxInlineFile);
             if (!text) {
-                cat.problems.push_back(Listed{file.string(), std::move(text.error().why), true});
+                cat.problems.push_back(unread(file, std::move(text.error())));
                 continue;
             }
             auto fm = parse_frontmatter(*text);
