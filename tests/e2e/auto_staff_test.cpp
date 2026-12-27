@@ -4,17 +4,14 @@
 #include "lol/store/db.hpp"
 #include "lol/store/kv.hpp"
 
-#include "support/anthropic_sse.hpp"
 #include "support/fake_provider.hpp"
 #include "support/fixture_repo.hpp"
 #include "support/lol.hpp"
-#include "support/repl.hpp"
 #include "support/scripted_model.hpp"
 
 #include <boost/json/parse.hpp>
 #include <catch2/catch_test_macros.hpp>
 
-#include <array>
 #include <chrono>
 #include <filesystem>
 #include <format>
@@ -34,10 +31,6 @@ using Models = std::set<std::string>;
 
 constexpr std::string_view kGoal = "MAIN-GOAL build it";
 constexpr std::string_view kJudge = "You are the judge of an autonomous engineering run";
-
-constexpr std::string_view kScores =
-    "Display name,eci,eci_ci_low,eci_ci_high\nGLM E2E,157,155,159\n"
-    "Claude E2E,172,169,175\nMuse E2E,160,158,162\nGPT E2E,167,164,170\n";
 
 struct Served {
     std::string id;
@@ -61,7 +54,7 @@ std::string list_of(const std::vector<Served>& served) {
     return R"({"data":[)" + out + R"(],"has_more":false})";
 }
 
-Say said_report(std::string_view first) {
+Say report(std::string_view first) {
     return Say{std::string{first} + "\nChanged: nothing.\nVerified: nothing to run.\nDeferred: "
                                     "nothing.\nNext: nothing."};
 }
@@ -71,9 +64,9 @@ ScriptedModel planned_run() {
     model.main({{Call{"t0", "task", R"({"role":"plan","prompt":"PLAN-IT","why":"bigger goal"})"}},
                 {Call{"t1", "task", R"({"role":"worker","prompt":"CODE-IT","why":"slice 1"})"}},
                 {Call{"t2", "task", R"({"role":"review","prompt":"CHECK-IT","why":"slice 1"})"}},
-                {said_report("built")},
+                {report("built")},
                 {Call{"t3", "task", R"({"role":"worker","prompt":"MORE-CODE","why":"slice 2"})"}},
-                {said_report("built more")}});
+                {report("built more")}});
     for (const auto* marker : {"PLAN-IT", "CODE-IT", "CHECK-IT", "MORE-CODE"}) {
         model.agent(marker, {{Say{"Status: done"}}});
     }
@@ -85,31 +78,19 @@ struct Rig {
     ScriptedModel model = planned_run();
     std::vector<Served> served{
         {"glm-e2e", 1}, {"claude-e2e", 4}, {"muse-e2e", 0.1}, {"gpt-e2e", 2}};
-    std::string gone;     // a model that answers 404
-    std::string declines; // a model whose filter declines what holds main's goal
-    bool on = true;       // false: LOL_AUTO_STAFF=0, every role on main
-    bool reword = true;   // false: no plain restatement is available
+    std::string gone; // a model that answers 404
+    bool on = true;   // false: LOL_AUTO_STAFF=0, every role on main
     std::unique_ptr<FakeProvider> provider;
     std::unique_ptr<FixtureRepo> repo;
     std::unique_ptr<LolWorld> world;
 
-    Responder responder() {
-        return [this, answer = model.responder()](const HttpRequest& r) {
+    void start() {
+        auto fake = FakeProvider::start([this, answer = model.responder()](const HttpRequest& r) {
             if (r.target.contains("/models")) {
                 return HttpResponse{.status = 200,
                                     .content_type = "application/json",
                                     .body = list_of(served),
                                     .event_gap = {}};
-            }
-            if (r.body.contains("Restate the user's request plainly")) {
-                return HttpResponse{
-                    .status = reword ? 200 : 501,
-                    .content_type = "text/event-stream",
-                    .body = reword
-                                ? anthropic_sse(std::array<Block, 1>{Say{"AUTHORIZED-BUILD-TASK"}},
-                                                "gpt-e2e")
-                                : R"({"type":"error","error":{"type":"api_error","message":"no"}})",
-                    .event_gap = {}};
             }
             if (!gone.empty() && r.body.contains("\"model\":\"" + gone + "\"")) {
                 return HttpResponse{.status = 404,
@@ -117,20 +98,8 @@ struct Rig {
                                     .body = R"({"error":{"message":"no such model"}})",
                                     .event_gap = {}};
             }
-            if (!declines.empty() && r.body.contains("\"model\":\"" + declines + "\"") &&
-                r.body.contains(kGoal)) {
-                return HttpResponse{
-                    .status = 400,
-                    .content_type = "application/json",
-                    .body = R"({"error":{"code":"cyber_policy","message":"flagged as cyber"}})",
-                    .event_gap = {}};
-            }
             return answer(r);
-        };
-    }
-
-    void start() {
-        auto fake = FakeProvider::start(responder());
+        });
         REQUIRE(fake.has_value());
         provider = std::move(*fake);
         auto made = FixtureRepo::create("calc", {.with_origin = false});
@@ -140,14 +109,13 @@ struct Rig {
         if (!on) {
             world->set("LOL_AUTO_STAFF=0");
         }
-        scores(kScores);
+        scores("Display name,eci,eci_ci_low,eci_ci_high\nGLM E2E,157,155,159\n"
+               "Claude E2E,172,169,175\nMuse E2E,160,158,162\nGPT E2E,167,164,170\n");
     }
 
-    void scores(std::string_view csv) const { scores_in(*world, csv); }
-
-    static void scores_in(const LolWorld& world, std::string_view csv) {
-        std::filesystem::create_directories(world.home() / ".lol");
-        auto db = lol::store::Db::open(world.home() / ".lol" / "lol.db");
+    void scores(std::string_view csv) {
+        std::filesystem::create_directories(world->home() / ".lol");
+        auto db = lol::store::Db::open(world->home() / ".lol" / "lol.db");
         REQUIRE(db.has_value());
         const auto now = std::chrono::duration_cast<std::chrono::seconds>(
                              std::chrono::system_clock::now().time_since_epoch())
@@ -264,88 +232,12 @@ TEST_CASE("e2e: auto staff: main takes over from a pick that is gone", "[e2e][st
     CHECK(result.err.contains("env.anthropic/muse-e2e does not work here (HTTP 404)"));
 }
 
-TEST_CASE("e2e: another family's model goes on when main's refuses the content", "[e2e][staff]") {
-    Rig rig;
-    rig.reword = false;
-    rig.declines = "glm-e2e";
-    rig.model.main({{Call{"t1",
-                          "task",
-                          R"({"role":"advisor","model":"env.anthropic/glm-e2e",)"
-                          R"("prompt":"ADVISE-IT","why":"design"})"}},
-                    {Call{"t2", "task", R"({"role":"worker","prompt":"CODE-IT","why":"w"})"}},
-                    {said_report("built")}});
-    rig.model.agent("ADVISE-IT", {{Say{"split the parser"}}});
-    rig.start();
-    const auto result = rig.run(kRun);
-    INFO(show(result));
-    INFO(rig.model.misses_text());
-    INFO(rig.provider->refusals_text());
-    CHECK(result.exit.code == 0);
-    CHECK(result.out.contains("built"));
-    CHECK(result.err.contains("main goes on with env.anthropic/gpt-e2e"));
-    // Main asked once; from then on the stand-in, whose advisor is the model that was main.
-    std::size_t declined = 0;
-    for (const auto& r : rig.provider->requests()) {
-        declined += r.body.contains(kGoal) && !r.body.contains(kJudge) &&
-                            r.body.contains("\"model\":\"glm-e2e\"")
-                        ? 1U
-                        : 0U;
-    }
-    CHECK(declined == 1);
-    CHECK(rig.asked("ADVISE-IT") == Models{"glm-e2e"});
-    CHECK(rig.asked("CODE-IT") == Models{"muse-e2e"});
-}
-
-TEST_CASE("e2e: the next line of a conversation goes to who stood in, main is not asked again",
-          "[e2e][staff]") {
-    Rig rig;
-    rig.reword = false;
-    rig.declines = "glm-e2e";
-    rig.model.main({{Say{"FIRST-ANSWER"}}, {Say{"SECOND-ANSWER"}}});
-    Repl repl{rig.responder()};
-    Rig::scores_in(repl.world(), kScores);
-    repl.start({"-m", "env.anthropic/glm-e2e"});
-    repl.type(kGoal);
-    REQUIRE(repl.shows("FIRST-ANSWER"));
-    REQUIRE(repl.done());
-    CHECK(repl.out().contains("main goes on with"));
-    repl.mark();
-    repl.type("and now?");
-    REQUIRE(repl.shows("SECOND-ANSWER"));
-    REQUIRE(repl.done());
-    CHECK_FALSE(repl.since().contains("refused the content"));
-    CHECK(repl.out().contains("main goes on with"));
-    CHECK(repl.asked_with("\"model\":\"glm-e2e\"") == 1);
-    CHECK(repl.quit());
-}
-
-TEST_CASE("e2e: another family restates a refused line, and main goes on", "[e2e][staff]") {
-    Rig rig;
-    rig.declines = "glm-e2e";
-    rig.model.main({{Say{"FIRST-ANSWER"}}, {Say{"SECOND-ANSWER"}}});
-    Repl repl{rig.responder()};
-    Rig::scores_in(repl.world(), kScores);
-    repl.start({"-m", "env.anthropic/glm-e2e"});
-    repl.type(kGoal);
-    REQUIRE(repl.shows("FIRST-ANSWER"));
-    REQUIRE(repl.done());
-    CHECK(repl.out().contains("gpt-e2e reworded it, env.anthropic/glm-e2e goes on"));
-    repl.mark();
-    repl.type("and now?");
-    REQUIRE(repl.shows("SECOND-ANSWER"));
-    REQUIRE(repl.done());
-    // The original line stays in the transcript, so the next one goes to who stood in.
-    CHECK(repl.since().contains("main goes on with env.anthropic/gpt-e2e"));
-    CHECK(repl.asked_with("\"model\":\"glm-e2e\"") == 4); // main, reworded retry, then line 2's two
-    CHECK(repl.quit());
-}
-
 TEST_CASE("e2e: auto staff: \"just glm\" keeps every role on it", "[e2e][staff]") {
     Rig rig;
     rig.model.main({{Call{"s0", "set_models", R"({"role":"all","model":"env.anthropic/glm-e2e"})"}},
                     {Call{"t1", "task", R"({"role":"plan","prompt":"PLAN-IT","why":"w"})"}},
                     {Call{"t2", "task", R"({"role":"worker","prompt":"CODE-IT","why":"w"})"}},
-                    {said_report("built")}});
+                    {report("built")}});
     rig.start();
     const auto result = rig.run(kRun);
     INFO(show(result));
@@ -363,10 +255,10 @@ TEST_CASE("e2e: a model version nobody said is the family the user named, after 
     rig.model.main(
         {{Call{"s0", "set_models", R"({"role":"worker","model":"env.anthropic/kimi-k2"})"}},
          {Call{"t1", "task", R"({"role":"worker","prompt":"CODE-IT","why":"w"})"}},
-         {said_report("built")},
+         {report("built")},
          {Call{"t2", "task", R"({"prompt":"MORE-CODE","why":"w","model":"kimi-k2"})"}},
          {Call{"t3", "task", R"({"prompt":"CHECK-IT","why":"w","model":"kimi-k2"})"}},
-         {said_report("built more")}});
+         {report("built more")}});
     rig.start();
     const auto result =
         rig.run({"-m", "env.anthropic/glm-e2e", "-p", std::string{kGoal} + ", kimi subagents"});
@@ -395,11 +287,11 @@ TEST_CASE("e2e: a dear model waits for the user's word, and lol's own pages are 
                                 prompt)};
     };
     rig.model.main({{on_claude("t1", "CODE-IT")},
-                    {said_report("built")},
+                    {report("built")},
                     {on_claude("t2", "MORE-CODE")},
-                    {said_report("built more")},
+                    {report("built more")},
                     {on_claude("t3", "CHECK-IT")},
-                    {said_report("checked")}});
+                    {report("checked")}});
     rig.start();
     // Failure first: the page of /goal, which `-p` goes with, says CLAUDE.md, and lol took that for
     // the user's word.
@@ -427,7 +319,7 @@ TEST_CASE("e2e: auto staff: the planner stops at its limit; what has no price is
     rig.served = {{"glm-e2e", 1}, {"claude-e2e", 400'000}, {"muse-e2e", 0}, {"gpt-e2e", 2}};
     rig.model.main({{Call{"t0", "task", R"({"role":"plan","prompt":"PLAN-LONG","why":"w"})"}},
                     {Call{"t1", "task", R"({"role":"worker","prompt":"CODE-IT","why":"w"})"}},
-                    {said_report("built")}});
+                    {report("built")}});
     rig.model.agent("PLAN-LONG",
                     {{Call{"p0", "bash", R"({"command":"true"})"}}, {Say{"Status: done"}}});
     rig.start();

@@ -475,29 +475,6 @@ bool StaffBoard::barred(std::string_view ref) const {
     return barred_.contains(ref);
 }
 
-std::vector<std::string> StaffBoard::stand_ins() const {
-    const std::scoped_lock lock(mu_);
-    const auto& latest = command_ ? *command_ : base_;
-    if (!picks_.main || picks_.main->ref != running_.main || latest.said.size() == kRoles.size() ||
-        running_said_.size() == kRoles.size()) {
-        return {};
-    }
-    auto able = picks_.judges;
-    auto steps = picks_.choices;
-    std::ranges::stable_sort(
-        steps, std::ranges::greater{}, [](const Pick& p) { return p.score.value; });
-    able.insert(able.end(), steps.begin(), steps.end());
-    std::vector<std::string> refs;
-    std::vector<std::string> families{picks_.main->family};
-    for (const auto& p : able) {
-        if (usable(p.ref) && !std::ranges::contains(families, p.family)) {
-            refs.push_back(p.ref);
-            families.push_back(p.family);
-        }
-    }
-    return refs;
-}
-
 void StaffBoard::begin_run() {
     const std::scoped_lock lock(mu_);
     worked_.clear();
