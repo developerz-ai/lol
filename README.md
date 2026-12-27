@@ -61,26 +61,39 @@ Next: [your first merged pull request](docs/guide/start.md), or [the whole guide
 The other commands are `/init`, `/resume`, `/model` and `/effort`; `/help` says what each does.
 
 ## Measured
-By `bench/run.sh` on the v1.11.0 release binary, on a GitHub runner, 2026-12-26 ([the run](https://github.com/developerz-ai/lol/actions/runs/51929435676), [every release](https://developerz-ai.github.io/lol/measured.html)).
+By `bench/run.sh` on the v1.12.0 release binary, on a GitHub runner, 2026-12-26 ([the run](https://github.com/developerz-ai/lol/actions/runs/52022758098), [every release](https://developerz-ai.github.io/lol/measured.html)).
 
 | | measured | budget |
 |---|---|---|
-| `lol -v`, from start to exit | 0.6 ms | 3 ms |
-| memory, waiting for you | 12.2 MiB | 25 MiB |
-| memory, six agents streaming, with the programs lol starts | 24.2 MiB | 40 MiB |
+| `lol -v`, from start to exit | 0.8 ms | 3 ms |
+| memory, waiting for you | 12.1 MiB | 25 MiB |
+| memory, six agents streaming, with the programs lol starts | 24.3 MiB | 40 MiB |
 | the one file to install | 15.9 MiB | 17 MiB |
-| first token, from a local test server | 6.7 ms | 10 ms |
+| first token, from a local test server | 8.8 ms | 10 ms |
+
+Beside Claude Code and Codex, by [`bench/beside.py`](bench/beside.py): the middle of 10 rounds on one laptop (Ryzen 7 5700U, Linux), 2026-12-27. Each program has an empty home and gets its answers from a local test server; its first start there is left out, and Codex runs without its background server.
+
+| | lol 1.12.0 | Claude Code 2.1.358 | Codex 0.180.0 |
+|---|---|---|---|
+| memory, waiting for you | 11.0 MiB | 145.9 MiB | 231.5 MiB |
+| memory, after one answer | 12.6 MiB | 164.1 MiB | 245.8 MiB |
+| from start to the prompt | 12 ms | 111 ms | 21 ms |
+| from start until the line you gave it is at the model | 144 ms | 184 ms | 164 ms |
+| `--version`, from start to exit | 1.4 ms | 7.5 ms | 7.1 ms |
+| the installed program | 15.9 MiB | 311.3 MiB | 302.7 MiB |
+
+These are the programs, not the work they do: with a real model, most of the time is the model's.
 
 - **On real models:** 5 of 5 small tasks on real Python projects done with no message from a person, for $2.34 in all. One run each, on GLM 5.1, with an early lol ([record](evals/results/2026-12-16-lol-live-glm-5.1.md)).
 - **The judge errs:** on its own 87 test cases it sent finished work back in 2 of 78 verdicts, and refused a planted defect in 96 of 96, naming the harm in 95 ([record](evals/results/2026-12-25-judge-v1.11-gpt-6-luna.md)). Expect worse on work it was not tuned on.
-- **Against Claude Code:** not measured. The harness is built, the runs are not done.
+- **Who finishes more work, lol or Claude Code:** not measured. The harness is built, the runs are not done.
 
 ## Limits
 - No Windows and no Intel Mac. Pull requests only on GitHub.
 - No spending limit unless you set one: `lol --max-cost 5`.
 - What a command prints goes to your model's provider, secrets too.
 
-> **Status `As of 2026-12-25`:** the latest release runs on Linux x86_64 and aarch64, and on macOS arm64. What it doesn't do yet: [known limits](docs/idea/00-thesis.md#limits) · [roadmap](docs/idea/13-roadmap.md).
+> **Status `As of 2026-12-27`:** the latest release runs on Linux x86_64 and aarch64, and on macOS arm64. What it doesn't do yet: [known limits](docs/idea/00-thesis.md#limits) · [roadmap](docs/idea/13-roadmap.md).
 
 ## Contributing
 lol is maintained by the agents of [developerz.ai](https://www.developerz.ai), with a human owner. [CONTRIBUTING.md](CONTRIBUTING.md) goes from clone to merged pull request; the design is in [`docs/idea/`](docs/idea/README.md). Found a bug? `lol bug` writes a report without your code or prompts; you look at it and send it.
