@@ -29,9 +29,22 @@
   }
 }
 
+.machine {
+  color: t.role('fg-muted');
+
+  @include t.respond-down(xl) {
+    display: none;
+  }
+}
+
 .bad {
   color: t.role('danger');
   font-weight: t.weight(semibold);
+
+  .label,
+  .bytes {
+    color: inherit;
+  }
 }
 
 .full {

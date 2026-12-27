@@ -89,6 +89,7 @@ export const box = (
     os: 'Ubuntu 26.04',
     arch: 'x86_64',
     cores: 8,
+    cpu: { model: 'AMD EPYC Processor (with IBPB)', cores: 4, threads: 8, mhz: 2795 },
     ram: 16 * GB,
     disk: 320 * GB,
     bootedAt: now - 40 * 24 * 3600 * 1000,

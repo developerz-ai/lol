@@ -61,6 +61,20 @@ describeStage('shells', (it) => {
       return { stamp: `of ${kept}` };
     });
   };
+  /** What a file says while it is only read. */
+  const code = (): string => it.page().find('dialog pre')?.textContent ?? '';
+  /** By way of the tree. */
+  const pick = async (): Promise<void> => {
+    await it.press('src');
+    await it.until(() => it.button('a.ts') !== undefined);
+    await it.press('a.ts');
+  };
+  const change = async (): Promise<void> => {
+    await pick();
+    await it.until(() => it.button('Edit') !== undefined);
+    await it.press('Edit');
+    await it.until(() => text() !== null);
+  };
   const open = async (): Promise<void> => {
     await it.until(() => it.stage().deck.session('home/9') !== undefined);
     serve();
@@ -72,25 +86,41 @@ describeStage('shells', (it) => {
     await it.settle();
   });
 
-  test('from the folder of the terminal: what changed, then the tree, folder by folder', async () => {
+  test('what is not saved is listed from its first letter on, until it is saved', async () => {
     await open();
-    const { box, dir } = it.stage().deck.session('home/9') ?? {};
-    expect(it.asked('files.list')).toEqual([{ box, dir }]);
-    expect(it.text('dialog')).toMatch(
-      /Changed.*src\/a\.ts.*changed.*old\.ts.*gone.*src.*README\.md/,
-    );
-    expect(it.text('dialog')).not.toContain('.git');
-    await it.press('src');
-    await it.until(() => it.asked('files.list').length === 2);
-    expect(it.asked('files.list').at(-1)).toEqual({ box, dir: `${dir}/src` });
-    expect(it.button('a.ts')).toBeDefined();
-    expect(it.button('old.ts')?.hasAttribute('disabled')).toBe(true);
+    await change();
+    const listed = () => it.button(`${it.stage().deck.session('home/9')?.dir}/src/a.ts`);
+    expect(listed()).toBeUndefined();
+    await it.type('dialog textarea', 'mine\n');
+    expect(listed()).toBeDefined();
+    await it.press('Save');
+    await it.until(() => listed() === undefined);
+  });
+
+  test('a file is there to be read, in colours, and is changed only when somebody asks', async () => {
+    await open();
+    kept = 'const a = 1;\n';
+    await pick();
+    await it.until(() => code() !== '');
+    expect([code(), text(), it.button('Save')]).toEqual(['const a = 1;\n', null, undefined]);
+    const [part] = it.page().all('dialog pre [data-n]');
+    expect(part?.getAttribute('data-n')).toBe('1\n2');
+    const coloured = it.page().all('dialog pre [data-n] > span > span');
+    expect(coloured.map((each) => each.textContent)).toEqual(['const', '1']);
+    await it.press('Edit');
+    await it.until(() => text()?.value === kept);
+    await it.type('dialog textarea', 'const b = 2;\n');
+    await it.press('Read');
+    expect([code(), text()]).toEqual(['const b = 2;\n', null]);
+    expect(it.text('dialog')).toContain('Not saved');
+    await it.press('Save');
+    await it.until(() => it.text('dialog').includes('Saved'));
+    expect(kept).toBe('const b = 2;\n');
   });
 
   test('a small change is saved with the ends of its lines, and Ctrl+S does it', async () => {
     await open();
-    await it.press('src/a.ts');
-    await it.until(() => text() !== null);
+    await change();
     expect(text()?.value).toBe('one\ntwo\n');
     expect(it.button('Save')?.hasAttribute('disabled')).toBe(true);
     await it.type('dialog textarea', 'one\n2\n');
@@ -105,8 +135,7 @@ describeStage('shells', (it) => {
 
   test('closed without a save the text is there again, also when the file is another by then', async () => {
     await open();
-    await it.press('src/a.ts');
-    await it.until(() => text() !== null);
+    await change();
     await it.type('dialog textarea', 'mine\n');
     it.stage().nav.close();
     await it.settle();
@@ -125,8 +154,7 @@ describeStage('shells', (it) => {
   /** Opened, written in and closed again. */
   const leave = async (words: string): Promise<void> => {
     await open();
-    await it.press('src/a.ts');
-    await it.until(() => text() !== null);
+    await change();
     await it.type('dialog textarea', words);
     it.stage().nav.close();
     await it.settle();
@@ -159,7 +187,7 @@ describeStage('shells', (it) => {
     await again('src/a.ts');
     expect(text()?.value).toBe('mine\n');
     await it.until(() => it.text('dialog').includes('It is not there any more.'));
-    expect(it.text('dialog')).toContain('There are more.');
+    expect(it.text('dialog')).toContain('More has changed here');
     // One that git never knew is in no list of its.
     it.stage().answer('files.changed', () => ({ files: [], more: false }));
     await again(`${dir}/src/a.ts`);
@@ -178,10 +206,10 @@ describeStage('shells', (it) => {
     kept = 'a\r\nb\n';
     await again('src/a.ts');
     await it.until(() => it.asked('files.read').length > 1);
-    expect([text()?.value, text()?.hasAttribute('readonly')]).toEqual(['mine\n', false]);
+    expect(text()?.value).toBe('mine\n');
     await it.press('Save');
     await it.press('Open what is on the server');
-    await it.until(() => text()?.hasAttribute('readonly') === true);
+    await it.until(() => text() === null && code() === 'a\nb\n');
   });
 
   test('typed back to what the server has, the next change is one of that', async () => {
@@ -248,8 +276,7 @@ describeStage('shells', (it) => {
 
   test('typed on in a new window while a save is on its way, the next save goes through', async () => {
     await open();
-    await it.press('src/a.ts');
-    await it.until(() => text() !== null);
+    await change();
     await it.type('dialog textarea', 'one\n2\n');
     const answer = Promise.withResolvers<void>();
     const saves = it.asked('files.write').length;
@@ -297,8 +324,7 @@ describeStage('shells', (it) => {
 
   test('typed back while a save is on its way, that is what stands there', async () => {
     await open();
-    await it.press('src/a.ts');
-    await it.until(() => text() !== null);
+    await change();
     await it.type('dialog textarea', 'one\n2\n');
     const answer = Promise.withResolvers<void>();
     it.stage().answer('files.write', async ({ text: next }) => {
@@ -325,7 +351,7 @@ describeStage('shells', (it) => {
     });
     await it.press('Files');
     await it.until(() => it.text('dialog').includes('README.md'));
-    expect(it.text('dialog')).toMatch(/Changed.*git could not say it\..*README\.md/);
+    expect(it.text('dialog')).toMatch(/git could not say it\..*README\.md/);
   });
 
   test('what cannot be read says why, and one with two kinds of ends cannot be written', async () => {
@@ -337,9 +363,8 @@ describeStage('shells', (it) => {
     await it.until(() => it.text('dialog').includes('This is no text file.'));
     expect(text()).toBeNull();
     it.stage().answer('files.read', () => ({ text: 'a\r\nb\n', stamp: 'x' }));
-    await it.press('src/a.ts');
-    await it.until(() => text() !== null);
-    expect(text()?.hasAttribute('readonly')).toBe(true);
-    expect(it.button('Save')).toBeUndefined();
+    await pick();
+    await it.until(() => code() === 'a\nb\n');
+    expect([it.button('Edit'), it.button('Save')]).toEqual([undefined, undefined]);
   });
 });

@@ -13,7 +13,7 @@ Read before drawing anything under `apps/web`. The CLI's site (`site/style.css` 
 
 - **Yellow is the highlighter, and it means "this needs you"**: a question, a finished run nobody looked at, one that only a person can move. It marks the words themselves, as a pen does, with ink on it in both themes, but only once: in the list on top of the servers, on the question of a task, in the count. Everywhere else, in the rows below and in the sidebar, the same thing has a dab, a square of 10 px. On a working screen nothing else is yellow: not a hover, not a selection, not a warning, not the logo while nothing waits. If you want to use it for something else, the answer is no.
 - **After yellow, work is what is alive**: a task at work has a bar in ink, its percent in bold and the time that is left; without a guess, how long it has been at it. Never a number nobody measured.
-- **What is fine is quiet.** No green dots, no "healthy". A meter is grey; from 80 % its number is bold ink; from 90 % it is red. Red is something broken or lost, and the button that repairs it stands beside it.
+- **What is fine is quiet.** No green dots, no "healthy". A meter is grey; from 80 % its number is bold ink; above 85 % it is red. Red is something broken or lost, and the button that repairs it stands beside it.
 - **What can be pressed is ink**: filled for the one main action of a screen, a hairline edge for the rest, plain grey words inside lists.
 - **Rules, not cards.** A group is made by space and one hairline. No card in a card, no shadow under something that does not lie on top, no gradient, no icon as decoration, no illustration.
 - **The logo is l☺l**, drawn once in `shared/mark.ts` on a grid of 14 by 11; `bun apps/web/dev/pictures.ts` writes every file of it. It is sharp at heights that are multiples of 11: 22 in the sidebar, 44 on the front page. Its face is `#ffcc00` with a mouth of ink on both grounds and has no ring. That is not the highlighter (`#ffe14a`): the highlighter lies under words, the face stands alone and must hold its edge on white. In the deck the face is yellow only while something needs somebody; the tab has an ink tile with a white face, and a yellow tile when there is work for you.
@@ -44,11 +44,13 @@ Roles of `@ultimat3/ui`, through `t.role('…')`. Both themes are measured by `d
 | `fg-strong` / `fg` / `fg-muted` | names and figures / text / labels, times, what is fine |
 | `line` | edges of controls; at 65 % (`t.rule`) between things |
 | `accent` | ink again: the main action, focus, a switch that is on |
-| `danger`, `danger-soft` | broken, lost, over 90 %; the button that deletes |
+| `danger`, `danger-soft` | broken, lost, over 85 %; the button that deletes |
 | `success` | only what a machine says itself: a merged pull request, a check that passed |
 | `t.mark()`, `t.marked` | the highlighter, see above |
 
-`warning`, `info` and the chart colours are not used. History lines are ink.
+`warning` and `info` are not used. History lines are ink.
+
+**Files are the one place with hues**, because every developer reads them there: `chart-1` blue is changed, `chart-3` green is new, and code and the signs of files have those two, `chart-5` purple, and an orange and a teal mixed from the chart's. All reach 4.5:1 on both grounds. No yellow, and no red.
 
 ## Type
 
@@ -57,7 +59,7 @@ The reader's system font, by name first (`-apple-system`, Segoe UI, Roboto …) 
 | `t.type(…)` | Size / line | For |
 |---|---|---|
 | `micro` | 12 / 16 | labels of meters, keys, column heads |
-| `small` | 13 / 20 | second lines, notes, the command in a row of the sidebar; its folder is `micro` in ink, not grey: it is read |
+| `small` | 13 / 20 | second lines, notes, the command in a row of the sidebar; its folder is `micro` in ink, not grey: it is read; a server's address there is `micro` and grey |
 | `body` | 14 / 22 | everything else |
 | `read` | 16 / 24 | page titles, what is read: the agent's words, the report; every input on a phone |
 | `title` | 18 / 24 | the head of the first steps |

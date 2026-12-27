@@ -6,6 +6,7 @@ import type {
   Care,
   ChangedFile,
   ChangedFiles,
+  Cpu,
   Defaults,
   Dir,
   Facts,
@@ -132,7 +133,9 @@ export const box = row<Box>(
         lol: orNull(text),
         gh: orNull(text),
       },
-      {},
+      {
+        cpu: row<Cpu>({ model: text, cores: amount, threads: amount, mhz: orNull(amount) }, {}),
+      },
     ),
   },
 );

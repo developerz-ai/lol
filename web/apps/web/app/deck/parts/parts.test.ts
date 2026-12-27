@@ -1,5 +1,5 @@
 import { expect, test } from 'bun:test';
-import { addressOf } from './address';
+import { addressOf, hostBeside } from './address';
 import { favicon } from './favicon';
 import { isApple, keyNames } from './key-names';
 import { levelOf } from './level';
@@ -23,7 +23,7 @@ test('keys are named as on the keyboard in front of one', () => {
 });
 
 test('a meter is loud only when it is time', () => {
-  expect([null, 79, 80, 89, 90].map(levelOf)).toEqual(['calm', 'calm', 'high', 'high', 'bad']);
+  expect([null, 79, 80, 85, 86].map(levelOf)).toEqual(['calm', 'calm', 'high', 'high', 'bad']);
 });
 
 test('the browser’s tab is yellow only while something needs a person', () => {
@@ -51,4 +51,10 @@ test('a server is written as after ssh, its port only when it is another one', (
   );
   expect(addressOf({ user: 'me', host: '2001:db8::1', port: 22 })).toBe('me@2001:db8::1');
   expect(addressOf({ user: 'me', host: '2001:db8::1', port: 23 })).toBe('me@[2001:db8::1]:23');
+  // Not twice for a server that nobody has given a name.
+  const host = 'box-1.example.com';
+  expect([hostBeside({ name: 'one', host }), hostBeside({ name: host, host })]).toEqual([
+    host,
+    undefined,
+  ]);
 });
