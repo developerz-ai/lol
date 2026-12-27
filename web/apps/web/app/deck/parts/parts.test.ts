@@ -23,7 +23,7 @@ test('keys are named as on the keyboard in front of one', () => {
 });
 
 test('a meter is loud only when it is time', () => {
-  expect([null, 79, 80, 89, 90].map(levelOf)).toEqual(['calm', 'calm', 'high', 'high', 'bad']);
+  expect([null, 79, 80, 85, 86].map(levelOf)).toEqual(['calm', 'calm', 'high', 'high', 'bad']);
 });
 
 test('the browser’s tab is yellow only while something needs a person', () => {

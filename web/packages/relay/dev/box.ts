@@ -203,6 +203,7 @@ export class ScriptedBox extends ScriptedSessions implements BoxHost {
       os: 'Ubuntu 26.04 LTS',
       arch: 'x86_64',
       cores,
+      cpu: { model: 'AMD EPYC-Milan Processor', cores: cores / 2, threads: cores, mhz: 3245 },
       ram: ram * GB,
       disk: this.total,
       bootedAt: Date.now() - 12.5 * 86_400_000,

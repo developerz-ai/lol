@@ -60,9 +60,9 @@ A task's page shows what lol says and does, its questions as buttons, and at the
 ## Terminals, side by side
 **Terminal** at the top of the sidebar opens a shell on the server you are looking at, in the same folder. Use the arrow beside **Terminal** to pick another server without leaving your work. Split a terminal to the right or down, drag the line between the two, and give each its own work: `htop` in one, the logs in the other.
 
-On top stands how the server does: cpu, memory and disk, in percent and in GB. A disk over 85 % is red. Press it to have lol clean up: it opens a new task with the request written, and lol asks before it deletes anything.
+On top stands how the server does: cpu, with the processor it has, memory and disk, in percent and in GB. Memory or a disk over 85 % is red. Press the red disk to have lol clean up: it opens a new task with the request written, and lol asks before it deletes anything.
 
-**Files**: the folder button beside the tabs, or `Alt+Shift+F`, opens the folder you are in over the page: what changed since the last commit first, then everything as a tree. Pick a file to read it, change a little and save with `Ctrl+S`. If an agent has written the file meanwhile, nothing is overwritten and you are told. Esc takes you back to the terminal, and what you typed and did not save is still there when you open the file again.
+**Files**: the folder button beside the tabs, or `Alt+Shift+F`, opens the folder you are in over the page, as a tree. Colours are git's: blue is changed since the last commit, green is new, and a folder has the colour of what is in it. Pick a file to read it, with line numbers and coloured code. **Edit** lets you change a little and save with `Ctrl+S`. If an agent has written the file meanwhile, nothing is overwritten and you are told. Esc takes you back to the terminal, and what you typed and did not save is still there when you open the file again.
 
 The keyboard button beside the tabs shows shortcuts. Every terminal has a cross, on its tab and on its row in the sidebar; the middle mouse button on a tab does the same. The one in the task header closes the whole task. A tmux session that was not started from here, by VS Code for one, can be closed too: that always asks, as somebody may still use it.
 

@@ -76,6 +76,10 @@ test('a new box is set up step by step, and a second time nothing is done again'
   expect(step(it, 'lol')?.detail).toBe('lol 9.9.9');
   expect(step(it, 'github')?.detail).toBe('Signed in as octo');
   expect(it.host.box().facts).toMatchObject({ lol: '9.9.9', gh: 'octo', sudo: false });
+  // Read off this very machine.
+  const { cpu, cores: threads } = it.host.box().facts ?? expect.unreachable('no facts');
+  expect(cpu).toMatchObject({ model: expect.stringMatching(/./), threads });
+  expect(cpu?.cores).toBeGreaterThan(0);
   expect(await sshd.read('gh-token')).toBe('token-of-another-box\n');
   expect(await sshd.shell('git config --global user.email')).toBe(
     '42+octo@users.noreply.github.com\n',

@@ -1,5 +1,5 @@
-// The files of the folder a terminal is in: what git sees changed there first, then the tree, and
-// the file that was picked beside them. A look and a small change, no editor for a day's work.
+// The files of the folder a terminal is in, as a tree in git's colours, and the file that was picked
+// beside it. A look, no editor for a day's work.
 
 import type { JSX } from '@solidjs/web';
 import { iconCornerLeftUp } from '@ultimat3/ui/icons/corner-left-up';
@@ -13,24 +13,12 @@ import { Trouble } from '../parts/trouble';
 import { useDeck } from '../store/context';
 import { problemOf } from '../store/error';
 import type { DeckId } from '../store/types';
-import { draftOf, unsavedOn } from './drafts';
+import { unsavedOn } from './drafts';
+import { FileIcon } from './file-icon';
 import { FileView } from './file-view';
 import styles from './files.module.scss';
+import { marksOf } from './marks';
 import { Tree } from './tree';
-
-interface Row {
-  readonly path: string;
-  readonly name: string;
-  readonly mark: 'new' | 'changed' | 'gone' | 'unsaved';
-}
-
-/** What was typed and not saved is reached from here, also when its file is gone from the tree. */
-const rowsOf = (box: DeckId, { files }: ChangedFiles): readonly Row[] => [
-  ...unsavedOn(box)
-    .filter((path) => files.every((file) => file.path !== path))
-    .map((path) => ({ path, name: path, mark: 'unsaved' as const })),
-  ...files.map(({ path, name, state }) => ({ path, name, mark: state })),
-];
 
 const above = (dir: string): string => dir.slice(0, dir.lastIndexOf('/')) || '/';
 
@@ -46,8 +34,15 @@ export function FilesWindow(props: {
   const [open, setOpen] = createSignal<string>();
   const [changed, setChanged] = createSignal<ChangedFiles>({ files: [], more: false });
   const [why, setWhy] = createSignal<Problem>();
-  const rows = createMemo(() => rowsOf(box, changed()));
+  /** What was typed and not saved is reached from here, also when its file is gone from the tree. */
+  const [unsaved, setUnsaved] = createSignal(untrack(() => unsavedOn(box)));
+  const marks = createMemo(() => marksOf(changed().files));
+  const pick = (path: string | undefined): void => {
+    setOpen(path);
+    setUnsaved(unsavedOn(box));
+  };
   const look = (): void => {
+    setUnsaved(unsavedOn(box));
     // Of a server that is away the tree says it.
     deck.call(box, 'files.changed', { box, dir: untrack(dir) }).then(
       (found) => {
@@ -55,7 +50,6 @@ export function FilesWindow(props: {
         setWhy(undefined);
       },
       (error) => {
-        setChanged((was) => ({ ...was })); // what is unsaved is looked at anew
         const problem = problemOf(error);
         setWhy(problem.code === 'box_failed' ? problem : undefined);
       },
@@ -66,31 +60,26 @@ export function FilesWindow(props: {
     <Sheet wide title={t('deck.files.title')} onClose={props.onClose}>
       <div class={styles.window} data-open={open() === undefined ? undefined : 'true'}>
         <nav class={styles.side} aria-label={t('deck.files.title')}>
-          <Show when={rows().length > 0 || why() !== undefined}>
-            <h3 class={styles.group}>{t('deck.files.changedTitle')}</h3>
-            <Show when={why()}>{(problem) => <Trouble inline problem={problem()} />}</Show>
+          <Show when={unsaved().length > 0}>
+            <h3 class={styles.group}>{t('deck.files.unsaved')}</h3>
             <ul class={styles.rows}>
-              <For each={rows()}>
-                {(file) => (
+              <For each={unsaved()}>
+                {(path) => (
                   <li>
                     <button
                       type="button"
                       class={styles.row}
-                      disabled={file.mark === 'gone' && draftOf(box, file.path) === undefined}
-                      aria-current={open() === file.path ? 'true' : undefined}
-                      onClick={() => setOpen(file.path)}
+                      aria-current={open() === path ? 'true' : undefined}
+                      onClick={() => pick(path)}
                     >
+                      <FileIcon name={path.slice(path.lastIndexOf('/') + 1)} />
                       <span class={styles.name}>
-                        <PathText path={file.name} />
+                        <PathText path={path} />
                       </span>
-                      <span class={styles.mark}>{t(`deck.files.${file.mark}`)}</span>
                     </button>
                   </li>
                 )}
               </For>
-              <Show when={changed().more}>
-                <li class={styles.none}>{t('deck.files.more')}</li>
-              </Show>
             </ul>
           </Show>
           <div class={styles.where}>
@@ -105,13 +94,17 @@ export function FilesWindow(props: {
               onClick={() => setDir(above)}
             />
           </div>
+          <Show when={why()}>{(problem) => <Trouble inline problem={problem()} />}</Show>
+          <Show when={changed().more}>
+            <p class={styles.none}>{t('deck.files.moreChanged')}</p>
+          </Show>
           <Show when={dir()} keyed>
-            {(at) => <Tree box={box} dir={at} open={open()} onOpen={setOpen} />}
+            {(at) => <Tree box={box} dir={at} open={open()} onOpen={pick} marks={marks()} />}
           </Show>
         </nav>
         <Show when={open()} keyed fallback={<p class={styles.pick}>{t('deck.files.pick')}</p>}>
           {(path) => (
-            <FileView box={box} path={path} onBack={() => setOpen(undefined)} onSaved={look} />
+            <FileView box={box} path={path} onBack={() => pick(undefined)} onSaved={look} />
           )}
         </Show>
       </div>

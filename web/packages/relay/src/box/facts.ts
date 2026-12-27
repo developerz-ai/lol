@@ -10,14 +10,26 @@ const NAME = 300;
 
 export const readFacts = async (line: Pick<Line, 'run'>): Promise<Facts> => {
   const ran = await line.run(`${common}${factsScript}`);
-  const [hostname, os, arch, cores, ram, disk, booted, sudo, docker, lol, gh] = ran.out.split('\0');
+  const [hostname, os, arch, threads, ram, disk, booted, sudo, docker, lol, gh, model, cores, mhz] =
+    ran.out.split('\0');
   if (gh === undefined) throw refuse('box_failed', ran.err || 'The server did not say what it is.');
   const name = (value: string | undefined): string => short(value, NAME) ?? '';
+  const all = Math.max(1, Number(threads) || 1);
   return {
     hostname: name(hostname),
     os: name(os),
     arch: name(arch),
-    cores: Math.max(1, Number(cores) || 1),
+    cores: all,
+    ...(name(model) === ''
+      ? {}
+      : {
+          cpu: {
+            model: name(model),
+            cores: Number(cores) || all,
+            threads: all,
+            mhz: Math.round(Number(mhz)) || null,
+          },
+        }),
     ram: Number(ram) || 0,
     disk: Number(disk) || 0,
     bootedAt: (Number(booted) || 0) * 1000,
