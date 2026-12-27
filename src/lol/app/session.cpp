@@ -799,6 +799,20 @@ std::expected<void, Error> Session::open_agent(agent::Observer* ui) {
         *staffed_, [this] { return staff_board_->model_for("explore"); }, std::string{*reader_md});
     tool_services_->skills = skills_.get();
     tool_services_->summarizer = page_reader_.get();
+    // Else the user believes that their rules are followed: the model alone would hear of it.
+    const auto tell_unread = [this](std::span<const agent::imports::Listed> files) {
+        for (const auto& file : files) {
+            if (file.unread) {
+                warnings_.push_back(std::format("{}: {}. Nothing in it is followed: put the file "
+                                                "itself there",
+                                                file.path,
+                                                file.why));
+            }
+        }
+    };
+    tell_unread(project->instructions.listed());
+    tell_unread(project->roles.problems);
+    tell_unread(project->skills.problems);
     for (const auto& file : project->instructions.always()) {
         std::ranges::move(gate_commands(file.body),
                           std::back_inserter(tool_services_->bash.gate_commands));

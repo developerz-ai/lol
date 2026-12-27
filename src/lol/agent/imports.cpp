@@ -441,7 +441,7 @@ void InstructionSet::load_file(const fs::path& file,
     // its target seen, or the target is skipped when its own discovery reaches it.
     auto text = load_inside(file, root, kMaxInlineFile);
     if (!text && !text.error().too_large) {
-        listed_.push_back(Listed{file.string(), std::move(text.error().why)});
+        listed_.push_back(Listed{file.string(), std::move(text.error().why), true});
         return;
     }
     if (!seen_paths_.insert(canonical_or_self(file)).second) {
@@ -486,7 +486,7 @@ void InstructionSet::load_dir(const fs::path& dir, std::vector<Loaded>& out) {
                 }
                 auto text = load_inside(f, roots_.git_root, kMaxInlineFile);
                 if (!text && !text.error().too_large) {
-                    listed_.push_back(Listed{f.string(), std::move(text.error().why)});
+                    listed_.push_back(Listed{f.string(), std::move(text.error().why), true});
                     continue;
                 }
                 if (!seen_paths_.insert(canonical_or_self(f)).second) {
@@ -551,7 +551,7 @@ void InstructionSet::load_dir(const fs::path& dir, std::vector<Loaded>& out) {
             if (is_file(p)) {
                 auto text = load_inside(p, roots_.git_root, kMaxConfigFile);
                 if (!text) {
-                    listed_.push_back(Listed{p.string(), std::move(text.error().why)});
+                    listed_.push_back(Listed{p.string(), std::move(text.error().why), true});
                     break;
                 }
                 for (const auto& rel : aider_read_list(*text)) {
@@ -566,7 +566,7 @@ void InstructionSet::load_dir(const fs::path& dir, std::vector<Loaded>& out) {
             if (is_file(p)) {
                 auto text = load_inside(p, roots_.git_root, kMaxConfigFile);
                 if (!text) {
-                    listed_.push_back(Listed{p.string(), std::move(text.error().why)});
+                    listed_.push_back(Listed{p.string(), std::move(text.error().why), true});
                     break;
                 }
                 auto json = parse_jsonc(*text);
@@ -1083,7 +1083,7 @@ RoleCatalog discover_roles(const Roots& roots) {
         for (const auto& f : files_in(base, ".md", false)) {
             auto text = load_inside(f, trust, kMaxInlineFile);
             if (!text) {
-                cat.problems.push_back(Listed{f.string(), std::move(text.error().why)});
+                cat.problems.push_back(Listed{f.string(), std::move(text.error().why), true});
                 continue;
             }
             auto fm = parse_frontmatter(*text);
@@ -1181,7 +1181,7 @@ SkillCatalog discover_skills(const Roots& roots, const prompt::Library& builtins
             }
             auto text = load_inside(file, trust, kMaxInlineFile);
             if (!text) {
-                cat.problems.push_back(Listed{file.string(), std::move(text.error().why)});
+                cat.problems.push_back(Listed{file.string(), std::move(text.error().why), true});
                 continue;
             }
             auto fm = parse_frontmatter(*text);

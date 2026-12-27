@@ -15,6 +15,8 @@ What helps most in that file:
 
 Rules for all your projects go into `~/.lol/AGENTS.md`. `~/.claude/CLAUDE.md` is read as well.
 
+Symlinks work: with `AGENTS.md` linked to `CLAUDE.md` the text is read once. A link that leaves the repo, or your home for a file there, is not followed, and lol says so when it starts.
+
 ## Your commands
 A text you type often can become a command. Put it into a Markdown file, here `.claude/commands/prices.md`:
 ```

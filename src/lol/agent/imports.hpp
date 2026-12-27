@@ -39,6 +39,7 @@ struct Instruction {
 struct Listed {
     std::string path;
     std::string why; // "over the 32 KB budget", "612 KB, too large to inline", a rule description
+    bool unread = false; // a link out of its tree, or the system refused it: the user is told
 };
 
 // A rule that applies only to matching paths (Cursor `globs`, Copilot `applyTo`).

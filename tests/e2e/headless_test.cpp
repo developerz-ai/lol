@@ -186,6 +186,31 @@ TEST_CASE("e2e: a broken .mcp.json is named on stderr with where it breaks", "[e
     CHECK_FALSE(named->err.contains("\x1b]0;"));
 }
 
+TEST_CASE("e2e: rules that lol does not read are named on stderr", "[e2e]") {
+    // Failure first: only the model heard of them, and the user believed that they were followed.
+    auto r = rig(fix_calc_script());
+    const auto& root = r.repo.root();
+    std::ofstream{root.parent_path() / "shared.md"} << "---\nname: db\n---\nUse tabs.\n";
+    const auto link = [&root](std::string_view to, std::string_view from) {
+        std::filesystem::create_directories((root / from).parent_path());
+        std::filesystem::remove(root / from);
+        std::filesystem::create_symlink(to, root / from);
+    };
+    link("../shared.md", "CLAUDE.md");
+    link("../../../shared.md", ".claude/agents/db.md");
+    // A second name for a file that is read is no loss, and nothing is said of it.
+    std::ofstream{root / "QWEN.md"} << "Use spaces.\n";
+    link("QWEN.md", "GEMINI.md");
+    const auto result = r.world.run(root, {"-p", "make ./test.sh pass"});
+    REQUIRE(result.has_value());
+    INFO(show(*result));
+    CHECK(result->exit.code == 0);
+    CHECK(result->err.contains("/CLAUDE.md: resolves outside "));
+    CHECK(result->err.contains("/.claude/agents/db.md: resolves outside "));
+    CHECK(result->err.contains("put the file itself there"));
+    CHECK_FALSE(result->err.contains("GEMINI.md"));
+}
+
 TEST_CASE("e2e: lol -p fixes a fixture repo, runs its test and exits 0", "[e2e]") {
     auto r = rig(fix_calc_script());
     const auto result = r.world.run(r.repo.root(), {"-p", "make ./test.sh pass"});
