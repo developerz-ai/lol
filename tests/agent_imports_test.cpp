@@ -5,6 +5,7 @@
 #include "support/agent_fakes.hpp"
 
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 #include <catch2/matchers/catch_matchers_vector.hpp>
 
 #include <algorithm>
@@ -769,6 +770,32 @@ TEST_CASE("imports: the folder of an opencode pattern may be a link in the repo,
     REQUIRE(set.listed().size() == 1);
     CHECK(set.listed()[0].path == (r.dir.path() / "out").string());
     CHECK(set.listed()[0].why.starts_with("resolves outside "));
+}
+
+TEST_CASE("imports: a pattern that begins in a dir no walk enters finds nothing there",
+          "[agent][imports]") {
+    // Another branch's checkout has rules of its own, and what a build wrote has none.
+    Repo r;
+    r.dir.write(".claude/worktrees/other/docs/STYLE.md", "Theirs.");
+    r.dir.write("build/docs/STYLE.md", "Copied.");
+    r.dir.write("docs/STYLE.md", "Ours.");
+    fs::create_symlink(".claude/worktrees/other", r.dir.path() / "theirs");
+    const auto [pattern, found] = GENERATE(table<std::string, std::vector<std::string>>({
+        {".claude/worktrees/**/*.md", {}},
+        {".claude/worktrees/other/**/*.md", {}},
+        {"theirs/docs/*.md", {}},
+        {"build/**/*.md", {}},
+        {"docs/*.md", {"docs/STYLE.md"}},
+    }));
+    INFO(pattern);
+    r.dir.write("opencode.json", std::format(R"({{"instructions": ["{}"]}})", pattern));
+    CHECK(sources(imports::InstructionSet::discover(r.roots()), r.dir.path()) == found);
+
+    // Who works in such a dir means it.
+    fs::remove(r.dir.path() / "opencode.json");
+    r.dir.write("build/opencode.json", R"({"instructions": ["docs/*.md"]})");
+    CHECK(sources(imports::InstructionSet::discover(r.roots("build")), r.dir.path()) ==
+          std::vector<std::string>{"build/docs/STYLE.md"});
 }
 
 TEST_CASE("imports: a problem in lol's own MCP configs is named, another agent's is not",

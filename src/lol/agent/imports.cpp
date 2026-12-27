@@ -249,9 +249,13 @@ fs::path canonical_or_self(const fs::path& p) {
     return ec ? p.lexically_normal() : c;
 }
 
-bool resolves_inside(const fs::path& root, const fs::path& p) {
-    const auto rel = canonical_or_self(p).lexically_relative(canonical_or_self(root));
-    return !rel.empty() && *rel.begin() != "..";
+// Where `p` really is, from `root`; nothing when that is outside.
+std::optional<fs::path> place_in(const fs::path& root, const fs::path& p) {
+    auto rel = canonical_or_self(p).lexically_relative(canonical_or_self(root));
+    if (rel.empty() || *rel.begin() == "..") {
+        return std::nullopt;
+    }
+    return rel;
 }
 
 // Why a file was not loaded: it resolves (through a symlink or `..`) outside `root`, the tree it
@@ -279,7 +283,7 @@ load_inside(const fs::path& file, const fs::path& root, std::size_t limit) {
     auto head = read_head_inside(root, file, limit);
     if (!head) {
         if (head.error().kind == ContainedError::Kind::outside ||
-            (is_dir(file) && !resolves_inside(root, file))) {
+            (is_dir(file) && !place_in(root, file))) {
             return std::unexpected(
                 Unloaded{std::format("resolves outside {}; not loaded", root.string()),
                          "put the file itself there"});
@@ -339,6 +343,23 @@ std::string_view glob_dir(std::string_view pattern, std::size_t wildcard) {
     return slash == std::string_view::npos ? std::string_view{} : pattern.substr(0, slash);
 }
 
+// A dir that a walk goes past: what a build wrote, or another branch's checkout (lol -w, a worktree
+// worker), whose files are not this one's.
+bool is_passed_over(const fs::path& dir) {
+    return skipped_dir(dir.filename().string()) ||
+           (dir.filename() == "worktrees" && dir.parent_path().filename() == ".claude");
+}
+
+// One of them, or in one.
+bool is_in_passed_over(fs::path dir) {
+    for (; dir.has_relative_path(); dir = dir.parent_path()) {
+        if (is_passed_over(dir)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 // Files under `base` whose relative path matches `pattern` (or the one file it names). The dir a
 // pattern begins with may be a link; one to nothing or out of `root` is the one entry, not walked.
 std::vector<fs::path>
@@ -348,9 +369,17 @@ expand_glob(const fs::path& base, std::string_view pattern, const fs::path& root
         auto p = led_to(base, pattern);
         return is_given(p) ? std::vector<fs::path>{p} : std::vector<fs::path>{};
     }
-    const auto dir = led_to(base, glob_dir(pattern, wildcard));
-    if (is_broken_link(dir) || (is_dir(dir) && !resolves_inside(root, dir))) {
+    const auto named = glob_dir(pattern, wildcard);
+    const auto dir = led_to(base, named);
+    const auto place = place_in(root, dir);
+    if (is_broken_link(dir) || (is_dir(dir) && !place)) {
         return {dir};
+    }
+    // A config that is in such a dir itself means what is there.
+    const auto own = place_in(root, base);
+    const bool from_there = own && is_in_passed_over(*own);
+    if (is_in_passed_over(named) || (place && is_in_passed_over(*place) && !from_there)) {
+        return {};
     }
     std::vector<fs::path> out;
     std::error_code ec;
@@ -358,10 +387,7 @@ expand_glob(const fs::path& base, std::string_view pattern, const fs::path& root
          !ec && it != fs::recursive_directory_iterator();
          it.increment(ec)) {
         std::error_code fec;
-        // Another branch's checkout (lol -w, a worktree worker): its files are not this one's.
-        if (it->is_directory(fec) && (skipped_dir(it->path().filename().string()) ||
-                                      (it->path().filename() == "worktrees" &&
-                                       it->path().parent_path().filename() == ".claude"))) {
+        if (it->is_directory(fec) && is_passed_over(it->path())) {
             it.disable_recursion_pending();
             continue;
         }
