@@ -18,6 +18,11 @@ These only break in a major version (2.0), never in a 1.x update ([decision 014]
 
 Free to change in any release: the prompts, the tools the model is given, the screen (status line, panel, messages), and which model a role picks by default. A script that wants a stable surface reads `--json` and the exit code, not the transcript.
 
+## From 1.12 to 1.13
+Nothing to do: your config, your sessions, your repos' `.claude/` and `lol.db` are kept, and 1.12 can still open that `lol.db`.
+
+- **A model that declines a request no longer ends the run.** When your model's safety check stops a step, a model of another maker on the same account goes on with it, one line says so, and your own model is back once that text has left the conversation or with your next task ([more](trouble.md#during-a-run)). To have your model alone, as before: "just opus".
+
 ## From 1.11 to 1.12
 Your config, your sessions, your repos' `.claude/` and `lol.db` are kept, and 1.11 can still open that `lol.db`.
 
