@@ -216,14 +216,17 @@ def tree(pid):
     return found
 
 
-def memory_mib(pid):
+def memory_mib(program, terminal):
     total = 0
-    for p in tree(pid):
+    for p in tree(terminal.pid):
         try:
-            total += int(re.search(r"^Pss:\s+(\d+)",
-                                   pathlib.Path(f"/proc/{p}/smaps_rollup").read_text(), re.M)[1])
+            rollup = pathlib.Path(f"/proc/{p}/smaps_rollup").read_text()
         except OSError:
-            continue  # it ended meanwhile
+            rollup = ""  # it ended meanwhile
+        if pss := re.search(r"^Pss:\s+(\d+)", rollup, re.M):
+            total += int(pss[1])
+        elif p == terminal.pid:
+            fail(program, "it ended before its memory was read", terminal.seen)
     return total / 1024
 
 
@@ -301,7 +304,7 @@ def once(program, server, repo, env, settle):
     if prompt is None:
         fail(program, "no prompt", terminal.seen)
     terminal.until(lambda _: False, settle)
-    idle = memory_mib(terminal.pid)
+    idle = memory_mib(program, terminal)
     # That it was the prompt, and no question of a first start: a line is answered.
     os.write(terminal.fd, b"LINE-OF-THE-USER")
     terminal.until(lambda _: False, 0.5)
@@ -309,7 +312,7 @@ def once(program, server, repo, env, settle):
     if terminal.until(lambda seen: ANSWER.encode() in seen, 60) is None:
         fail(program, "a typed line got no answer", terminal.seen)
     terminal.until(lambda _: False, 2)
-    used = memory_mib(terminal.pid)
+    used = memory_mib(program, terminal)
     terminal.end()
     return {"version": version * 1000, "asked": asked * 1000, "prompt": prompt * 1000,
             "idle": idle, "used": used}
