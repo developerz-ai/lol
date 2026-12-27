@@ -91,7 +91,7 @@ export function Shortcuts(): null {
     const shortcut = shortcutOf(event, isLetter && isTaken(event));
     if (shortcut === undefined) return false;
     // Somebody writes in it. Nor may the browser have the key: its Ctrl+K leads away as well.
-    if (sheet === 'start' || sheet === 'add-box') return true;
+    if (sheet === 'start' || sheet === 'add-box' || sheet === 'files') return true;
     return does(shortcut);
   });
   return null;

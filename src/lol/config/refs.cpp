@@ -69,6 +69,36 @@ std::vector<std::string> tokens(std::string_view s) {
     return out;
 }
 
+// The letters of a word that may go on with a version: "hy4" → "hy".
+std::string_view stem(std::string_view word) {
+    return word.substr(0, std::min(word.find_first_of("0123456789"), word.size()));
+}
+
+// What people write for a family that is no part of its name.
+constexpr std::string_view kShort = "ds";
+constexpr std::string_view kLong = "deepseek";
+
+// The words of a name as people type it: "dsv4.1" → ds, 4, 1.
+std::vector<std::string> said_tokens(std::string_view name) {
+    std::vector<std::string> out;
+    for (auto& word : tokens(name)) {
+        const auto family = stem(word);
+        if (family.size() < word.size() && (family == kShort || family == "dsv")) {
+            out.emplace_back(kShort);
+            word.erase(0, family.size());
+        }
+        out.push_back(std::move(word));
+    }
+    return out;
+}
+
+// A word of an id is the one somebody said: "v4" is "4" as well.
+bool is_said(std::string_view have, std::string_view said) {
+    return have == said || (said == kShort && have == kLong) ||
+           (!said.empty() && is_digit(said.front()) && have.starts_with('v') &&
+            have.substr(1) == said);
+}
+
 std::string_view trim(std::string_view s) {
     const auto first = s.find_first_not_of(" \t\r\n");
     if (first == std::string_view::npos) {
@@ -312,13 +342,13 @@ bool same_letters(std::string_view name,
 
 // Every word of the name is a token of the id, or names who sells it: "kimi k3" →
 // "moonshotai/kimi-k3", "glm/zai" → "z-ai/glm-5.4", "chatgpt". Numbers in a row are one version:
-// "opus 5.5" is not "claude-opus-5.6".
+// "opus 5.5" is not "claude-opus-5.6". "ds 4.1" → "deepseek/deepseek-v4.1".
 bool all_tokens(std::string_view name, const CatalogProvider& provider, const CatalogModel& model) {
     if (std::ranges::contains(model.sold_as, compact(name), compact)) { // "z.ai" is two tokens
         return true;
     }
     const auto have = tokens(model.id);
-    const auto wanted = tokens(name);
+    const auto wanted = said_tokens(name);
     bool of_the_model = false; // a provider's name alone would be every model it has
     // "k3.1" is k3, 1: one version. "70b" is a size and "0731" a date, wherever they stand.
     const auto goes_on = [](const std::string& t) {
@@ -328,7 +358,7 @@ bool all_tokens(std::string_view name, const CatalogProvider& provider, const Ca
         const bool version = std::ranges::any_of(*at, is_digit) && at->back() != 'b';
         const auto end =
             version ? std::find_if_not(std::next(at), wanted.end(), goes_on) : std::next(at);
-        const bool in_id = std::search(have.begin(), have.end(), at, end) != have.end();
+        const bool in_id = std::search(have.begin(), have.end(), at, end, is_said) != have.end();
         if (!in_id && !names_seller(*at, provider, model)) {
             return false;
         }
@@ -338,6 +368,16 @@ bool all_tokens(std::string_view name, const CatalogProvider& provider, const Ca
     return of_the_model;
 }
 
+// A model in a slower or dearer way, `…:batch` or `…:tee`, which is for who says that word.
+bool unasked_variant(std::string_view name, const CatalogModel& model) {
+    constexpr std::array<std::string_view, 2> kAskedFor{"batch", "tee"};
+    const std::string_view id = model.id;
+    const auto colon = id.rfind(':');
+    return colon != std::string_view::npos &&
+           std::ranges::contains(kAskedFor, id.substr(colon + 1)) &&
+           !std::ranges::contains(tokens(name), id.substr(colon + 1));
+}
+
 // The name's letters and digits are a run of the id's: "opus5" → "claude-opus-5-5".
 bool compact_run(std::string_view name,
                  const CatalogProvider& provider,
@@ -345,11 +385,6 @@ bool compact_run(std::string_view name,
     const auto id = compact(model.id);
     const auto alone = without_seller(name, provider, model);
     return id.contains(compact(name)) || (!alone.empty() && id.contains(alone));
-}
-
-// The letters of a word that may go on with a version: "hy4" → "hy".
-std::string_view stem(std::string_view word) {
-    return word.substr(0, std::min(word.find_first_of("0123456789"), word.size()));
 }
 
 Error no_match(std::string_view what) {
@@ -421,7 +456,7 @@ std::expected<Resolution, Error> resolve_listed(std::string_view name,
         for (const auto& provider : catalog) {
             for (const auto& model : provider.models) {
                 if ((profile == nullptr || provider.profile == *profile) &&
-                    match(model_part, provider, model) &&
+                    match(model_part, provider, model) && !unasked_variant(model_part, model) &&
                     from_there(words, catalog, provider, model)) {
                     candidates.push_back(
                         Candidate{.provider = &provider, .model = &model, .order = order});
@@ -600,7 +635,7 @@ std::vector<Resolution> near(std::string_view name,
     const auto wish = host_wish(name);
     const auto [model_part, from_part] = split_from(wish.name);
     auto said = narrowing_words(from_part);
-    const auto wanted = tokens(model_part);
+    const auto wanted = said_tokens(model_part);
     said.insert(said.end(), wanted.begin(), wanted.end());
     const auto there = [&](const CatalogProvider& p) {
         return std::ranges::any_of(said, [&](const auto& word) { return is_place(word, p); });
@@ -628,8 +663,12 @@ std::vector<Resolution> near(std::string_view name,
                     continue; // all of an account's models share that
                 }
                 const auto root = stem(word);
-                shared += std::ranges::contains(have, word) ? 2 * weight : 0;
-                shared += root.size() > 1 && std::ranges::contains(have, root, stem) ? weight : 0;
+                const bool in_id = std::ranges::any_of(
+                    have, [&](const auto& each) { return is_said(each, word); });
+                shared += in_id ? 2 * weight : 0;
+                const bool of_family = std::ranges::any_of(
+                    have, [&](const auto& each) { return is_said(stem(each), root); });
+                shared += root.size() > 1 && of_family ? weight : 0;
                 weight = 1;
             }
             if (shared > 0) {

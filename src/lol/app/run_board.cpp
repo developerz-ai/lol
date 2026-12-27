@@ -42,10 +42,10 @@ int merged_of(const std::vector<ui::PrState>& prs) {
 
 } // namespace
 
-RunBoard::RunBoard(std::shared_ptr<const RunFacts> facts, Price price, Window window, Clock clock)
+RunBoard::RunBoard(std::shared_ptr<const RunFacts> facts, Price price, About about, Clock clock)
     : facts_(std::move(facts))
     , price_(std::move(price))
-    , window_(std::move(window))
+    , about_(std::move(about))
     , clock_(std::move(clock)) {
 }
 
@@ -329,7 +329,7 @@ ui::RunView RunBoard::view(const Ledger::Totals& spent, std::optional<std::int64
     }
     v.stages = stages_locked();
     v.compacting = compact_at && run_.main_context * 10 >= *compact_at * 9;
-    if (const auto until = parked_locked()) {
+    if (const auto until = resumes_locked()) {
         v.resumes_at = until_text(*until, std::chrono::system_clock::now());
     }
     for (const auto& [provider, since] : down_) {
@@ -346,10 +346,10 @@ std::string RunBoard::held_up_locked(const Agent& agent, const Doing& now) const
     if (now.calls || now.waits || agent.streaming) {
         return {}; // none of that needs a provider, or one answers it
     }
-    if (const auto until = parked_locked()) {
+    const std::string_view asks = agent.asks.empty() ? agent.row.model : agent.asks;
+    if (const auto until = parked_locked(asks)) {
         return "waiting: out of fuel until " + until_text(*until, std::chrono::system_clock::now());
     }
-    const std::string_view asks = agent.asks.empty() ? agent.row.model : agent.asks;
     const auto down = down_.find(asks.substr(0, asks.find('/')));
     return down == down_.end() ? std::string{} : "waiting for " + down->second;
 }
@@ -383,8 +383,30 @@ std::vector<ui::AgentRow> RunBoard::rows(bool main) const {
     return out;
 }
 
-std::optional<std::chrono::system_clock::time_point> RunBoard::parked_locked() const {
-    return parked_ && *parked_ > std::chrono::system_clock::now() ? parked_ : std::nullopt;
+std::optional<std::chrono::system_clock::time_point>
+RunBoard::parked_locked(std::string_view model) const {
+    const auto it = parked_.find(model);
+    return it != parked_.end() && it->second > std::chrono::system_clock::now()
+               ? std::optional{it->second}
+               : std::nullopt;
+}
+
+std::optional<std::chrono::system_clock::time_point> RunBoard::resumes_locked() const {
+    const auto asked = [this](std::string_view model) {
+        return std::ranges::any_of(run_.agents, [model](const Agent& a) {
+            return a.judged ? a.judge == model
+                            : a.row.state == ui::AgentState::working &&
+                                  (a.asks.empty() ? a.row.model : a.asks) == model;
+        });
+    };
+    std::optional<std::chrono::system_clock::time_point> first;
+    for (const auto& [model, _] : parked_) {
+        const auto until = parked_locked(model);
+        if (until && (!first || *until < *first) && asked(model)) {
+            first = until;
+        }
+    }
+    return first;
 }
 
 ui::PulseSnapshot RunBoard::pulse_state() const {
@@ -545,11 +567,6 @@ std::vector<ui::ToolLine> RunBoard::recent() const {
     return {recent_.begin(), recent_.end()};
 }
 
-std::optional<std::chrono::system_clock::time_point> RunBoard::parked_until() const {
-    const std::scoped_lock lock(mutex_);
-    return parked_locked();
-}
-
 void RunBoard::set_todo_locked(const provider::ToolCall& call) {
     const auto* items = call.args.if_contains("items");
     if (items == nullptr || !items->is_array()) {
@@ -685,11 +702,12 @@ void RunBoard::on_agent(std::string_view name,
                         agent::AgentPhase state,
                         std::string_view model,
                         const std::vector<std::string>& /*files*/) {
-    const auto window = window_ ? window_(model) : 0;
+    auto served = about_ ? about_(model) : Served{};
     const std::scoped_lock lock(mutex_);
     auto& a = agent_locked(name);
     a.row.model = model;
-    a.row.context_window = unsigned_of(window);
+    a.row.context_window = unsigned_of(served.window);
+    a.row.served_by = std::move(served.by);
     if (state == agent::AgentPhase::start) {
         asks_locked(a);
         a.left_running = false; // it waits for no command of an earlier brief
@@ -709,12 +727,13 @@ void RunBoard::on_usage(std::string_view agent,
                         std::string_view model,
                         const provider::Usage& usage) {
     const auto cost = price_ ? price_(model, usage) : std::nullopt;
-    const auto window = window_ ? window_(model) : 0;
+    auto served = about_ ? about_(model) : Served{};
     const std::scoped_lock lock(mutex_);
     auto& a = agent_locked(agent);
     auto& row = a.row;
     row.model = model;
-    row.context_window = unsigned_of(window);
+    row.context_window = unsigned_of(served.window);
+    row.served_by = std::move(served.by);
     const auto now = clock_();
     const std::chrono::duration<double> streamed = now - a.streaming.value_or(a.asked);
     if (usage.out > 0 && streamed.count() > 0) {
@@ -758,11 +777,12 @@ void RunBoard::on_restart(std::string_view agent) {
     asks_locked(agent_locked(agent)); // the cut reply's time is no part of the next one
 }
 
-void RunBoard::on_judging() {
+void RunBoard::on_judging(std::string_view model) {
     const std::scoped_lock lock(mutex_);
     auto& main = agent_locked(kMain);
     main.replied = clock_();
     main.judged = true;
+    main.judge = model;
 }
 
 void RunBoard::on_judge(const agent::Verdict& verdict) {
@@ -800,9 +820,9 @@ void RunBoard::on_compact(std::string_view agent, std::int64_t /*before*/, std::
     }
 }
 
-void RunBoard::on_park(std::chrono::system_clock::time_point until) {
+void RunBoard::on_park(const provider::Park& park) {
     const std::scoped_lock lock(mutex_);
-    parked_ = until;
+    parked_.insert_or_assign(park.model, park.until);
 }
 
 void RunBoard::on_wait(std::string_view provider,

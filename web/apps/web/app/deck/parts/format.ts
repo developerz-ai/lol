@@ -71,3 +71,10 @@ export const duration = (locale: string, seconds: number): string => {
 /** Of a used and total: whole percent, 0 where the total is not known. */
 export const share = (part: { readonly used: number; readonly total: number }): number =>
   part.total > 0 ? Math.min(100, Math.round((part.used / part.total) * 100)) : 0;
+
+/** So many letters tell folders apart whose names begin alike. */
+const END = 12;
+
+/** Where a path is cut when it is too long: before its last folder, or within it if that is long too. */
+export const cutAt = (path: string): number =>
+  Math.max(0, path.lastIndexOf('/'), path.length - END);

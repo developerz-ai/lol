@@ -13,6 +13,25 @@
 }
 
 .where {
-  @include t.truncate;
   @include t.machine;
+
+  display: flex;
+  min-inline-size: 0;
+  white-space: pre;
+}
+
+// The sidebar says it too: here only where there is room beside the server's numbers.
+.host {
+  flex: none;
+
+  @include t.respond-down(2xl) {
+    display: none;
+  }
+}
+
+// On a phone the folder needs the room, and the list the title opens leads there as well.
+.server {
+  @include t.respond-down(md) {
+    display: none;
+  }
 }

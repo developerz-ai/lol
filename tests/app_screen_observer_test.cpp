@@ -19,10 +19,14 @@ namespace {
 
 struct Scrollback {
     ui::test::VtSink sink{24, 60};
-    ui::Screen screen{sink, {.size = {.rows = 24, .cols = 60}, .style = {}, .sync = false}};
+    ui::Screen screen{sink,
+                      {.size = {.rows = 24, .cols = 60},
+                       .style = {},
+                       .sync = false,
+                       .rest = std::chrono::milliseconds{0}}}; // no ticks here to wait for
     app::ScreenObserver out{screen, ui::Style{}, 60};
 
-    Scrollback() { REQUIRE(screen.open(1)); }
+    Scrollback() { REQUIRE(screen.open()); }
 
     void starts(std::string_view agent, std::string_view command) {
         provider::ToolCall call;
@@ -123,7 +127,7 @@ TEST_CASE("app screen: a delta costs the same at the end of a reply as at its st
         ui::test::VtSink sink{40, 100};
         ui::Screen screen{sink, {.size = {.rows = 40, .cols = 100}, .style = {}, .sync = false}};
         app::ScreenObserver out{screen, ui::Style{}, 100};
-        REQUIRE(screen.open(1));
+        REQUIRE(screen.open());
         std::vector<double> per_part;
         for (std::size_t part = 0; part < 10; ++part) {
             const auto before = sink.bytes().size();
@@ -339,7 +343,7 @@ TEST_CASE("app screen: a mail whose names fill the row is still one row", "[app]
     const ui::Style style{.color = true};
     ui::Screen screen{sink, {.size = {.rows = 24, .cols = 24}, .style = style, .sync = false}};
     app::ScreenObserver out{screen, style, 24};
-    REQUIRE(screen.open(1));
+    REQUIRE(screen.open());
     out.on_mail("worker:src/lol/ui/panel.cpp", "main", "It turns.");
     out.say("next");
     const auto rows = sink.vt().transcript();
@@ -420,7 +424,7 @@ TEST_CASE("app screen: the end of a run stands off from what main said, its mark
     const ui::Style style{.color = true};
     ui::Screen screen{sink, {.size = {.rows = 24, .cols = 40}, .style = style, .sync = false}};
     app::ScreenObserver out{screen, style, 40};
-    REQUIRE(screen.open(1));
+    REQUIRE(screen.open());
     // Too long for its row: the text is cut, the colours of what stays are not.
     out.on_mail("worker:a",
                 "main",
@@ -449,7 +453,7 @@ TEST_CASE("app screen: a PR's number leads to it once lol saw it opened", "[app]
                        .sync = false,
                        .links = ui::Links{{.urls = true}, "."}}};
     app::ScreenObserver out{screen, ui::Style{}, 60};
-    REQUIRE(screen.open(1));
+    REQUIRE(screen.open());
     out.say("before #12");
     CHECK(sink.vt().links().empty()); // a number alone is no PR
     provider::ToolCall call;

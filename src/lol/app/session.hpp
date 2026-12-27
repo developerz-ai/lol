@@ -25,6 +25,7 @@
 #include "lol/app/new_hosts.hpp"
 #include "lol/app/observers.hpp"
 #include "lol/app/pulser.hpp"
+#include "lol/app/run_board.hpp"
 #include "lol/app/run_facts.hpp"
 #include "lol/app/secret_env.hpp"
 #include "lol/app/shell.hpp"
@@ -212,6 +213,9 @@ public:
 
     // Between runs: an unfinished run waits for the user's next line, after a resume too.
     void pause();
+    // Can another session be opened here? Not once a newer lol has migrated lol.db; this one goes
+    // on with it.
+    [[nodiscard]] store::Result<void> opens_another();
     // Does another lol have that session open?
     [[nodiscard]] bool open_elsewhere(std::int64_t id) const;
     // Is a subagent running? Any thread.
@@ -349,6 +353,8 @@ public:
                                               const provider::Usage& usage) const;
     // A model ref's context window in tokens, as far as the catalog knows; 0 = unknown.
     [[nodiscard]] std::int64_t context_window(std::string_view model_ref) const;
+    // That, and whose accounts serve it behind a gateway.
+    [[nodiscard]] RunBoard::Served served(std::string_view model_ref) const;
 
     [[nodiscard]] Fanout& observers() { return fanout_; }
 

@@ -24,11 +24,13 @@ import { CloserContext, createCloser } from './nav/closer';
 import { LinkSheet } from './nav/link-sheet';
 import { type Nav, NavContext, useNav } from './nav/nav';
 import { COMING, createOpener, OpenerContext } from './nav/new-terminal';
+import { nothingOpen, staysNewest } from './nav/newest';
 import type { SettingsSection } from './nav/place';
 import { PlainNav } from './nav/plain-nav';
 import { RelayLines } from './nav/relay-lines';
 import { Shortcuts } from './nav/shortcuts';
 import { createSide, SideContext, useSide } from './nav/side';
+import { SideSheet } from './nav/side-sheet';
 import { Sidebar } from './nav/sidebar';
 import { TabTitle } from './nav/tab-title';
 import { Button } from './parts/button';
@@ -54,6 +56,7 @@ const FirstSteps = part(() => import('./setup/first-steps'), 'FirstSteps');
 const Join = part(() => import('./setup/join'), 'Join');
 const AddBox = part(() => import('./setup/add-box'), 'AddBox');
 const Switcher = part(() => import('./nav/switcher'), 'Switcher');
+const FilesWindow = part(() => import('./files/files-window'), 'FilesWindow');
 const KeySheet = part(() => import('./nav/key-sheet'), 'KeySheet');
 
 setOver(() => import('./parts/over'));
@@ -143,6 +146,7 @@ function Frame(): JSX.Element {
       </Apart>
       <Apart>
         <SeenWhenLookedAt />
+        <StaysNewest />
       </Apart>
       <Ahead />
     </div>
@@ -315,11 +319,17 @@ function Sheets(): JSX.Element {
         {(sheet) => {
           switch (sheet.name) {
             case 'start':
-              return <StartSheet box={sheet.box} dir={sheet.dir} onClose={close} />;
+              return (
+                <StartSheet box={sheet.box} dir={sheet.dir} text={sheet.text} onClose={close} />
+              );
             case 'add-box':
               return <AddBox relay={sheet.relay} onClose={close} />;
             case 'switch':
               return <Switcher pick={sheet.pick} onClose={close} />;
+            case 'side':
+              return <SideSheet onClose={close} />;
+            case 'files':
+              return <FilesWindow box={sheet.box} dir={sheet.dir} onClose={close} />;
             case 'keys':
               return <KeySheet onClose={close} />;
             case 'link':
@@ -347,5 +357,24 @@ function SeenWhenLookedAt(): null {
   createEffect(unseen, (session) => {
     if (session !== undefined) void deck.call(session, 'session.seen', { session }).catch(quiet);
   });
+  return null;
+}
+
+function StaysNewest(): null {
+  const nav = useNav();
+  onSettled(() =>
+    'serviceWorker' in navigator
+      ? staysNewest({
+          worker: navigator.serviceWorker,
+          page: document,
+          isFree: () => nothingOpen(nav.sheet(), document),
+          reload: () => location.reload(),
+          later: (run, ms) => {
+            const id = setTimeout(run, ms);
+            return () => clearTimeout(id);
+          },
+        })
+      : undefined,
+  );
   return null;
 }

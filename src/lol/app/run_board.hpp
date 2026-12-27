@@ -39,12 +39,19 @@ public:
     // The price of a usage on a model ref, when the catalog knows it.
     using Price = std::function<std::optional<double>(std::string_view model_ref,
                                                       const provider::Usage& usage)>;
-    // The context window of a model ref in tokens, when the catalog knows it; 0 = unknown.
-    using Window = std::function<std::int64_t(std::string_view model_ref)>;
+
+    // What the catalog knows of a model ref: its context window in tokens (0 = unknown), and whose
+    // accounts serve it behind a gateway (ui::served_by; empty: no gateway, or it does not say).
+    struct Served {
+        std::int64_t window = 0;
+        std::string by{};
+    };
+
+    using About = std::function<Served(std::string_view model_ref)>;
 
     // `facts` says how far the run's plan is; it hears of an event before the board does.
     RunBoard(
-        std::shared_ptr<const RunFacts> facts, Price price, Window window, Clock clock = [] {
+        std::shared_ptr<const RunFacts> facts, Price price, About about, Clock clock = [] {
             return std::chrono::steady_clock::now();
         });
 
@@ -92,8 +99,6 @@ public:
     [[nodiscard]] std::vector<tools::TodoItem> todo() const;
     // The last tool calls, newest last (Ctrl-O).
     [[nodiscard]] std::vector<ui::ToolLine> recent() const;
-    // Out of fuel until then; unset when the time has passed or nothing is parked.
-    [[nodiscard]] std::optional<std::chrono::system_clock::time_point> parked_until() const;
 
     void on_tool(std::string_view agent, const provider::ToolCall& call) override;
     void on_tool_result(std::string_view agent, const provider::ToolResult& result) override;
@@ -104,14 +109,14 @@ public:
                   const std::vector<std::string>& files) override;
     void
     on_usage(std::string_view agent, std::string_view model, const provider::Usage& usage) override;
-    void on_judging() override;
+    void on_judging(std::string_view model) override;
     void on_judge(const agent::Verdict& verdict) override;
     void on_mail(std::string_view from, std::string_view to, std::string_view text) override;
     void on_text(std::string_view agent, std::string_view delta) override;
     void on_ask(std::string_view agent, std::string_view model) override;
     void on_restart(std::string_view agent) override;
     void on_compact(std::string_view agent, std::int64_t before, std::int64_t after) override;
-    void on_park(std::chrono::system_clock::time_point until) override;
+    void on_park(const provider::Park& park) override;
     void on_wait(std::string_view provider,
                  std::chrono::system_clock::time_point since,
                  std::string_view why) override;
@@ -134,6 +139,7 @@ private:
         // A command or a `pr` wait of its own went to the background. No event says when it ends.
         bool left_running = false;
         bool judged = false; // main's: the judge has its work now
+        std::string judge{}; // and that is its model
         std::string asks;    // the model it asks first; its row's is the one that answered last
     };
 
@@ -175,7 +181,12 @@ private:
     };
 
     [[nodiscard]] std::chrono::seconds elapsed_locked() const;
-    [[nodiscard]] std::optional<std::chrono::system_clock::time_point> parked_locked() const;
+    // Until when this model is out of fuel; unset once the time has passed.
+    [[nodiscard]] std::optional<std::chrono::system_clock::time_point>
+    parked_locked(std::string_view model) const;
+    // When the first of them is back that somebody asks now: an agent, or the judge, who has no
+    // row.
+    [[nodiscard]] std::optional<std::chrono::system_clock::time_point> resumes_locked() const;
     [[nodiscard]] std::vector<ui::Stage> stages_locked() const;
     // Done and all of them; {0, 0} of a list that is old.
     [[nodiscard]] std::pair<int, int> progress_locked() const;
@@ -198,7 +209,7 @@ private:
 
     std::shared_ptr<const RunFacts> facts_;
     Price price_;
-    Window window_;
+    About about_;
     Clock clock_;
     mutable std::mutex mutex_;
     Run run_;
@@ -206,7 +217,7 @@ private:
     std::optional<TimePoint> since_;                            // unset: the clock stands still
     std::map<std::pair<std::string, std::string>, Call> calls_; // by agent, call id
     std::deque<ui::ToolLine> recent_;
-    std::optional<std::chrono::system_clock::time_point> parked_;
+    std::map<std::string, std::chrono::system_clock::time_point, std::less<>> parked_; // by model
     std::map<std::string, std::string, std::less<>> down_; // provider → "openrouter since 14:05"
 };
 

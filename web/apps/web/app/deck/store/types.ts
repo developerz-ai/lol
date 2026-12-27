@@ -113,7 +113,7 @@ export interface Deck {
   /** Something here made the page fail: the next visit starts without it. */
   distrust(): void;
 
-  /** In the order of the list: never reorders because something changed. */
+  /** By name, over all relays: never reorders because something else changed. */
   boxIds(): readonly DeckId[];
   box(id: DeckId): Box | undefined;
   /** Newer than `Box.vitals`: this is the one to show. */
@@ -124,6 +124,11 @@ export interface Deck {
   loadHistory(id: DeckId): Promise<void>;
   /** Vitals of this box every 2 s until the returned function is called. */
   watch(id: DeckId): () => void;
+  /**
+   * This session is in front of whoever is here, until the returned function is called: no message
+   * about it goes to their devices then.
+   */
+  look(session: DeckId): () => void;
 
   /**
    * Of one box, or all of them: its lols, then its own terminals, each oldest first. A shell that

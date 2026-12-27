@@ -13,7 +13,7 @@ Read before drawing anything under `apps/web`. The CLI's site (`site/style.css` 
 
 - **Yellow is the highlighter, and it means "this needs you"**: a question, a finished run nobody looked at, one that only a person can move. It marks the words themselves, as a pen does, with ink on it in both themes, but only once: in the list on top of the servers, on the question of a task, in the count. Everywhere else, in the rows below and in the sidebar, the same thing has a dab, a square of 10 px. On a working screen nothing else is yellow: not a hover, not a selection, not a warning, not the logo while nothing waits. If you want to use it for something else, the answer is no.
 - **After yellow, work is what is alive**: a task at work has a bar in ink, its percent in bold and the time that is left; without a guess, how long it has been at it. Never a number nobody measured.
-- **What is fine is quiet.** No green dots, no "healthy". A meter is grey; from 80 % its number is bold ink; from 90 % it is red. Red is something broken or lost, and the button that repairs it stands beside it.
+- **What is fine is quiet.** No green dots, no "healthy". A meter is grey; from 80 % its number is bold ink; above 85 % it is red. Red is something broken or lost, and the button that repairs it stands beside it.
 - **What can be pressed is ink**: filled for the one main action of a screen, a hairline edge for the rest, plain grey words inside lists.
 - **Rules, not cards.** A group is made by space and one hairline. No card in a card, no shadow under something that does not lie on top, no gradient, no icon as decoration, no illustration.
 - **The logo is l☺l**, drawn once in `shared/mark.ts` on a grid of 14 by 11; `bun apps/web/dev/pictures.ts` writes every file of it. It is sharp at heights that are multiples of 11: 22 in the sidebar, 44 on the front page. Its face is `#ffcc00` with a mouth of ink on both grounds and has no ring. That is not the highlighter (`#ffe14a`): the highlighter lies under words, the face stands alone and must hold its edge on white. In the deck the face is yellow only while something needs somebody; the tab has an ink tile with a white face, and a yellow tile when there is work for you.
@@ -44,11 +44,13 @@ Roles of `@ultimat3/ui`, through `t.role('…')`. Both themes are measured by `d
 | `fg-strong` / `fg` / `fg-muted` | names and figures / text / labels, times, what is fine |
 | `line` | edges of controls; at 65 % (`t.rule`) between things |
 | `accent` | ink again: the main action, focus, a switch that is on |
-| `danger`, `danger-soft` | broken, lost, over 90 %; the button that deletes |
+| `danger`, `danger-soft` | broken, lost, over 85 %; the button that deletes |
 | `success` | only what a machine says itself: a merged pull request, a check that passed |
 | `t.mark()`, `t.marked` | the highlighter, see above |
 
-`warning`, `info` and the chart colours are not used. History lines are ink.
+`warning` and `info` are not used. History lines are ink.
+
+**Files are the one place with hues**, because every developer reads them there: `chart-1` blue is changed, `chart-3` green is new, and code and the signs of files have those two, `chart-5` purple, and an orange and a teal mixed from the chart's. All reach 4.5:1 on both grounds. No yellow, and no red.
 
 ## Type
 
@@ -57,7 +59,7 @@ The reader's system font, by name first (`-apple-system`, Segoe UI, Roboto …) 
 | `t.type(…)` | Size / line | For |
 |---|---|---|
 | `micro` | 12 / 16 | labels of meters, keys, column heads |
-| `small` | 13 / 20 | second lines, notes, rows of the sidebar |
+| `small` | 13 / 20 | second lines, notes, the command in a row of the sidebar; its folder is `micro` in ink, not grey: it is read; a server's address there is `micro` and grey |
 | `body` | 14 / 22 | everything else |
 | `read` | 16 / 24 | page titles, what is read: the agent's words, the report; every input on a phone |
 | `title` | 18 / 24 | the head of the first steps |
@@ -75,7 +77,7 @@ Steps of 4 px (`t.space(1…16)`). Inside a group 4 to 8, between groups 16 to 2
 
 | From | Shape |
 |---|---|
-| 0 | one column, header with the way back, bar with Servers, Switch, Terminal, New task at the bottom; a task's page has its composer there instead. A server folds here as in the sidebar; every terminal is a tab |
+| 0 | one column, header with the way back, bar with Servers, Switch, Terminal, New task at the bottom; a task's page has its composer there instead, and its head opens the list. The sidebar is a sheet from the bottom, opened by Switch or a head. A server folds here as in the sidebar; every terminal is a tab |
 | `md` 768 | sidebar with every server, its tasks and terminals, or folded to a rail of icons; terminals side by side; dialogs instead of sheets |
 | `lg` 1024 | a server's block has two columns: its meters, its tasks; a task is one line instead of two |
 | `xl` 1280 | a server's page gets two columns |
@@ -100,14 +102,14 @@ Nothing moves to be seen. 120 ms for colour, 220 ms for something that arrives (
 
 ## Parts
 
-In `app/deck/parts/`; take them before you make one. `Button`, `LinkButton`, `IconButton` · `TextField`, `SelectField`, `Choice`, `Switch` · `Sheet`, `Confirm` · `PageHeader`, `Tabs`, `Menu` · `Meter`, `Bar`, `SessionStateView` · `Empty`, `Trouble`, `useToast` · `CopyCode`, `Keys` · `format.ts` for every number a user reads.
+In `app/deck/parts/`; take them before you make one. `Button`, `LinkButton`, `IconButton` · `TextField`, `SelectField`, `Choice`, `Switch` · `Sheet`, `Confirm` · `PageHeader`, `Tabs`, `Menu` · `Meter`, `Bar`, `SessionStateView` · `Count` (how many wait), `SessionWords` (a task or terminal on two lines), `PathText` (a folder, cut in its middle) · `Empty`, `Trouble`, `useToast` · `CopyCode`, `Keys` · `format.ts` for every number a user reads.
 
 They stand on the kit, `@ultimat3/ui`, wherever it can carry this look and does at least as much for a keyboard and a screen reader. A class of ours on a part of the kit goes through `t.on-kit`: the kit's sheets come after ours and weigh the same.
 
 | Part | From | Why |
 |---|---|---|
 | `Button`, `LinkButton`, `IconButton`, `Bar`, `Keys` | kit | in our sizes; on the first picture |
-| `Menu`, `Sheet` (`Dialog`, on a phone `Drawer` from the bottom), `Confirm` (a `Sheet` with two buttons), `useToast` (`Toaster`) | kit | one chunk, `parts/over.tsx`, fetched when the page stands idle or at the first press |
+| `Menu`, `Sheet` (`Dialog`, on a phone at the bottom, by its stylesheet alone), `Confirm` (a `Sheet` with two buttons), `useToast` (`Toaster`) | kit | one chunk, `parts/over.tsx`, fetched when the page stands idle or at the first press |
 | `SelectField`, `Choice` (`Radio`, segmented), `Switch` | kit | the chosen part is shaded, not filled: it is not the button |
 | `TextField` | ours | the kit's `Field` makes the input anew when an error appears: focus and typed text are gone |
 | `Tabs` | ours | the kit's makes every panel anew when a tab is added: a second terminal would end the first |

@@ -56,7 +56,7 @@ It looks whether the ports are free, puts Docker there when there is none, start
     { "kind": "router", "name": "work", "url": "https://router.example.com", "key": "<key>" }
   ],
   "model": "work/<model>",
-  "boxes": [{ "host": "203.0.113.7", "user": "root", "port": 22, "name": "eu-3" }]
+  "boxes": [{ "host": "203.0.113.7", "user": "root", "port": 22, "name": "box-1" }]
 }
 ```
 

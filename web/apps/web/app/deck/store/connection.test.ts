@@ -1,51 +1,7 @@
 import { describe, expect, test } from 'bun:test';
-import { type Problem, type Push, readTermFrame, type Snapshot, termFrame } from '@web/protocol';
-import { aSnapshot, FakeHost, settle } from '../../../test/relay';
-import { type Access, Connection } from './connection';
-import { problemOf } from './error';
-
-const setup = (access?: () => Promise<Access>) => {
-  const host = new FakeHost();
-  const states: string[] = [];
-  const why: (Problem | undefined)[] = [];
-  const pushes: Push[] = [];
-  const snapshots: Snapshot[] = [];
-  const terms: [number, string][] = [];
-  let tokens = 0;
-  const connection = new Connection({
-    address: 'https://relay.example.com',
-    host,
-    access:
-      access ??
-      (async () => {
-        tokens += 1;
-        return { token: `t${tokens}`, expiresAt: host.time + 3_600_000, notify: 'n' };
-      }),
-    words: (code) => ({ code, message: code }),
-    admits: ({ id }) => (id === 'relay' ? undefined : { code: 'relay_changed', message: id }),
-    on: {
-      state: (state, because) => {
-        states.push(state);
-        why.push(because);
-      },
-      snapshot: (snapshot) => snapshots.push(snapshot),
-      push: (push) => pushes.push(push),
-      term: (term, data) => terms.push([term, new TextDecoder().decode(data)]),
-    },
-  });
-  const signIn = async (): Promise<void> => {
-    host.socket.onopen?.();
-    await settle();
-    await host.socket.answer('hello', aSnapshot());
-  };
-  return { host, connection, states, why, pushes, snapshots, terms, signIn };
-};
-
-const failure = async (promise: Promise<unknown>): Promise<string> =>
-  promise.then(
-    () => 'it worked',
-    (error: unknown) => problemOf(error).code,
-  );
+import { readTermFrame } from '@web/protocol';
+import { failure, setup } from '../../../test/connection';
+import { aSnapshot, settle } from '../../../test/relay';
 
 describe('what does not fit', () => {
   test('a frame that is none, or of a kind nobody knows, is passed over', async () => {
@@ -253,86 +209,6 @@ describe('a lost connection', () => {
     host.socket.onclose = null;
     await host.pass(8000);
     expect(await late).toBe('offline');
-  });
-
-  test('that died without a word is found out by asking', async () => {
-    const { host, connection, states, signIn } = setup();
-    connection.start();
-    await signIn();
-    await host.pass(44_000);
-    host.socket.push({ t: 'box.gone', box: 'x' });
-    await host.pass(40_000);
-    expect(host.socket.last('renew')).toBeUndefined();
-    await host.pass(6000);
-    expect(host.socket.last('renew')).toMatchObject({ token: 't1' });
-    expect(states.at(-1)).toBe('online');
-    await host.pass(5000);
-    expect(states.at(-1)).toBe('lost');
-  });
-
-  test('that slept with the laptop is made anew at once, and nobody is told it is lost', async () => {
-    const { host, connection, states, signIn } = setup();
-    connection.start();
-    await signIn();
-    // Timers stood still, or the silence would have been looked into long ago.
-    host.time += 3_600_000;
-    connection.wake();
-    expect(host.sockets).toHaveLength(2);
-    expect(states.at(-1)).toBe('connecting');
-    await signIn();
-    expect(states).toEqual(['online', 'connecting', 'online']);
-  });
-
-  test('that began before the sleep and got nowhere is begun again', async () => {
-    const { host, connection } = setup();
-    connection.start();
-    connection.wake();
-    // Only just begun: let it.
-    expect(host.sockets).toHaveLength(1);
-    host.time += 600_000;
-    connection.wake();
-    expect(host.sockets).toHaveLength(2);
-  });
-
-  test('that misses once more after waking is tried again soon, not after the old pause', async () => {
-    const { host, connection } = setup();
-    connection.start();
-    for (let round = 0; round < 8; round += 1) {
-      host.socket.drop();
-      await host.pass(30_000);
-    }
-    host.socket.drop();
-    connection.wake();
-    // The network is not there yet.
-    host.socket.drop();
-    const sockets = host.sockets.length;
-    await host.pass(500);
-    expect(host.sockets).toHaveLength(sockets + 1);
-  });
-
-  test('that changed networks is found out within seconds of waking', async () => {
-    const { host, connection, states, signIn } = setup();
-    connection.start();
-    await signIn();
-    connection.wake();
-    await host.pass(2500);
-    expect(states.at(-1)).toBe('lost');
-  });
-
-  test('that is slow and speaks is not cut when somebody comes back to the tab', async () => {
-    const { host, connection, states, signIn } = setup();
-    connection.start();
-    await signIn();
-    connection.wake();
-    // A build that writes a lot over a phone's network: the answer waits behind it.
-    for (let round = 0; round < 12; round += 1) {
-      await host.pass(250);
-      host.socket.onmessage?.({ data: termFrame(1, new Uint8Array(64)).buffer });
-    }
-    expect(states).toEqual(['online']);
-    // Then it falls silent.
-    await host.pass(5000);
-    expect(states.at(-1)).toBe('lost');
   });
 
   test('that is alive answers and stays', async () => {

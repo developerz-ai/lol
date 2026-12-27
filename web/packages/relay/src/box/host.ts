@@ -11,11 +11,12 @@ import type {
   Vitals,
 } from '@web/protocol';
 import { problemIn, refuse } from '../problem';
-import { distrust, trust } from './authorized';
+import { distrust, STILL_REFUSED, trust } from './authorized';
 import { once, type Share, shareOf } from './bounds';
 import { Keeper } from './care';
 import { earlier } from './events';
 import { readFacts } from './facts';
+import { type Files, filesOf } from './files';
 import { cloneRepo, listDirs, putFile } from './folders';
 import { Follows } from './follows';
 import { readToken } from './github';
@@ -47,9 +48,6 @@ const AGAIN_MS = 1000;
 /** Without a word of the probe, which speaks every half minute at least. */
 const SILENT_MS = 90_000;
 
-/** A release of lol that is not out yet, or a download that failed. */
-const LOL_AGAIN_MS = 30 * 60_000;
-
 const HOST_KEY = 'hostkey';
 const FACTS = 'facts';
 
@@ -59,12 +57,14 @@ export interface HostOptions extends LineOptions {
   readonly againMs?: number;
   readonly silentMs?: number;
   readonly lolAgainMs?: number;
+  readonly lolEachMs?: number;
 }
 
 export class Host implements BoxHost {
   readonly #env: BoxEnv;
   readonly #events: BoxEvents;
   readonly #line: Line;
+  readonly files: Files;
   readonly #share: Share;
   /** The line for what a page asks to be read: a few at a time. */
   readonly #reader: Pick<Line, 'run'>;
@@ -76,7 +76,6 @@ export class Host implements BoxHost {
   readonly #steps: Steps;
   readonly #againMs: number;
   readonly #silentMs: number;
-  readonly #lolAgainMs: number;
   #spec: BoxSpec;
   #state: BoxState = 'connecting';
   #why: Problem | undefined;
@@ -102,7 +101,6 @@ export class Host implements BoxHost {
     this.#spec = env.spec;
     this.#againMs = options.againMs ?? AGAIN_MS;
     this.#silentMs = options.silentMs ?? SILENT_MS;
-    this.#lolAgainMs = options.lolAgainMs ?? LOL_AGAIN_MS;
     this.#ready.promise.catch(() => undefined);
     const { notes } = env;
     const facts = notes.get(FACTS);
@@ -128,6 +126,7 @@ export class Host implements BoxHost {
     this.#reader = {
       run: (script, run) => this.#share.use(() => this.#line.run(script, run)),
     };
+    this.files = filesOf(this.#reader);
     this.#listDirs = once(() => listDirs(this.#reader, this.#sessions.home));
     this.#sessions = new Sessions({
       box: env.spec.id,
@@ -154,7 +153,7 @@ export class Host implements BoxHost {
       notes,
       providers: () => env.providers(),
       githubToken: () => env.githubToken(),
-      ...(options.installer === undefined ? {} : { installer: options.installer }),
+      options,
       changed: () => this.#tell(),
     });
   }
@@ -226,16 +225,7 @@ export class Host implements BoxHost {
 
   #leave(why: Problem, refused: boolean): void {
     this.#over();
-    const told =
-      this.#trusted && why.code === 'refused_key'
-        ? (problemIn(
-            refuse(
-              'refused_key',
-              'Your key was added there, but the server still refuses it.',
-              'Look for PubkeyAuthentication and AuthorizedKeysFile in its sshd settings.',
-            ),
-          ) ?? why)
-        : why;
+    const told = this.#trusted && why.code === 'refused_key' ? STILL_REFUSED : why;
     this.#become(refused ? 'refused' : 'offline', 'failed', told);
   }
 
@@ -261,9 +251,21 @@ export class Host implements BoxHost {
     // First of all, also before a setup: from here on a session can start, and waits for this.
     this.syncProviders();
     this.#listen();
-    void this.#watchOver(turn);
+    void this.#comeBack(turn);
     this.#follows.resume();
     await this.#prepare(turn);
+  }
+
+  async #comeBack(turn: number): Promise<void> {
+    try {
+      while (await this.#sessions.again()) {
+        if (turn !== this.#turn) return;
+        this.#listen(); // it talks: a hundred shells take longer than a server may be silent
+      }
+    } catch {
+      // Then they are told as ended, and can be opened anew.
+    }
+    if (turn === this.#turn) await this.#watchOver(turn);
   }
 
   /** The setup steps that are due, and what the box is after them. */
@@ -279,13 +281,13 @@ export class Host implements BoxHost {
     }
     if (turn !== this.#turn) return;
     this.#become('online', 'done');
-    if (this.#steps.get('lol').state !== 'failed') return this.#sessions.settled();
+    if (this.#steps.get('lol').state !== 'failed') this.#sessions.settled();
     clearTimeout(this.#lolAgain);
     this.#lolAgain = setTimeout(() => {
       if (turn !== this.#turn) return;
       this.#steps.retry('lol');
       void this.#prepare(turn);
-    }, this.#lolAgainMs);
+    }, this.#steps.lolDueIn());
   }
 
   async #learn(turn: number): Promise<void> {

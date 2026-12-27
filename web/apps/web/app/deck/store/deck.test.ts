@@ -201,7 +201,7 @@ describe('what the relays say', () => {
     if (home === undefined || work === undefined) throw new RangeError('two sockets');
     await world.welcome(
       {
-        boxes: [aBox('b1', { order: 2 }), aBox('b2', { order: 1 })],
+        boxes: [aBox('b1', { name: 'web-10' }), aBox('b2', { name: 'Web-2' })],
         sessions: [
           aSession('s2', 'b1', { startedAt: 5 }),
           aSession('s1', 'b1', { startedAt: 2 }),
@@ -300,9 +300,13 @@ describe('what the relays say', () => {
     expect(asked.map(({ session }) => session)).toEqual(['s1', 's2', 's1']);
   });
 
-  test('is one list: relays in the hub order, boxes and sessions in theirs', async () => {
-    const { deck } = await two();
-    expect(deck.boxIds()).toEqual(['home/b2', 'home/b1', 'work/b1']);
+  test('is one list: servers by name over all relays, sessions in the order they came', async () => {
+    const { deck, home } = await two();
+    // As a person counts, and whatever the case: `b1`, `Web-2`, `web-10`.
+    expect(deck.boxIds()).toEqual(['work/b1', 'home/b2', 'home/b1']);
+    home.push({ t: 'box', box: aBox('b1', { name: 'api', order: 7 }) });
+    await settle();
+    expect(deck.boxIds()).toEqual(['home/b1', 'work/b1', 'home/b2']);
     expect(deck.sessionIds('home/b1')).toEqual(['home/s1', 'home/s2']);
     expect(deck.sessionIds('home/none')).toEqual([]);
     expect(deck.sessionIds()).toEqual(['home/s1', 'home/s2', 'work/s1']);

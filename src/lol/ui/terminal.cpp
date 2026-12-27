@@ -11,7 +11,6 @@
 #include <array>
 #include <atomic>
 #include <cerrno>
-#include <charconv>
 #include <csignal>
 #include <cstdint>
 #include <cstdlib>
@@ -28,7 +27,7 @@ namespace {
 
 constexpr std::array kFatalSignals{
     SIGTERM, SIGHUP, SIGINT, SIGQUIT, SIGSEGV, SIGBUS, SIGFPE, SIGILL, SIGABRT};
-constexpr std::array kJobSignals{SIGCONT, SIGTSTP};
+constexpr std::array kScreenSignals{SIGCONT, SIGTSTP, SIGWINCH};
 
 // Process-wide restore state, read by signal handlers: only lock-free atomics and plain data
 // written before `armed` is set. `owned` is taken first, atomically, so two installs can never
@@ -42,9 +41,10 @@ struct RestoreState {
     int out = -1; // where the reset bytes go
     termios saved{};
     std::array<struct sigaction, kFatalSignals.size()> previous{};
-    std::array<struct sigaction, kJobSignals.size()> previous_job{};
+    std::array<struct sigaction, kScreenSignals.size()> previous_screen{};
     bool alone = false; // lol leads the session: no shell that could take the terminal
     std::atomic<std::size_t> taken{0};
+    std::atomic<std::size_t> resizes{0};
     // The modes lol had the terminal in last, `now` the latest (-1: none yet). One thread at a time
     // writes, always a slot that `now` does not name, so a signal reads a whole one.
     std::array<termios, 4> modes{};
@@ -92,12 +92,13 @@ void restore_terminal(bool cut_off) noexcept {
     if (g_restore.no_escapes.exchange(false)) {
         return;
     }
-    // End a synchronized update and bracketed paste, reset colours, show the cursor. Not the scroll
-    // margins: lol sets none, and resetting them moves the cursor to the top of the window, over
-    // what is there.
-    static constexpr std::string_view kReset = "\x1b[?2026l\x1b[?2004l\x1b[0m\x1b[?25h";
+    // End a synchronized update and bracketed paste, wrap long lines, reset colours, show the
+    // cursor. Not the scroll margins: lol sets none, and resetting them moves the cursor to the top
+    // of the window, over what is there.
+    static constexpr std::string_view kReset = "\x1b[?2026l\x1b[?2004l\x1b[?7h\x1b[0m\x1b[?25h";
     // On a line of its own, with the rows that were below it gone: the shell goes on there.
-    static constexpr std::string_view kCutOff = "\x1b[?2026l\x1b[?2004l\x1b[0m\r\n\x1b[J\x1b[?25h";
+    static constexpr std::string_view kCutOff =
+        "\x1b[?2026l\x1b[?2004l\x1b[?7h\x1b[0m\r\n\x1b[J\x1b[?25h";
     const auto reset = cut_off ? kCutOff : kReset;
     // The title from before lol, which Screen pushed: else the tab keeps lol's last one.
     static constexpr std::string_view kPopTitle = "\x1b]2;\x07\x1b[23;2t";
@@ -196,14 +197,19 @@ void on_job(int sig) {
     errno = kept;
 }
 
-// The handlers there were before, the first `fatal` and `job` ones.
-void put_back(std::size_t fatal, std::size_t job) noexcept {
+// The handlers there were before, the first `fatal` and `screen` ones.
+void put_back(std::size_t fatal, std::size_t screen) noexcept {
     for (std::size_t i = 0; i < fatal; ++i) {
         ::sigaction(kFatalSignals.at(i), &g_restore.previous.at(i), nullptr);
     }
-    for (std::size_t i = 0; i < job; ++i) {
-        ::sigaction(kJobSignals.at(i), &g_restore.previous_job.at(i), nullptr);
+    for (std::size_t i = 0; i < screen; ++i) {
+        ::sigaction(kScreenSignals.at(i), &g_restore.previous_screen.at(i), nullptr);
     }
+}
+
+// The size alone does not tell of a window that changed and changed back between two looks.
+void on_resize(int /*sig*/) {
+    g_restore.resizes.fetch_add(1);
 }
 
 Error io_error(std::string_view what) {
@@ -301,6 +307,10 @@ std::size_t FdSink::taken() const {
     return g_restore.taken.load();
 }
 
+std::size_t FdSink::resizes() const {
+    return g_restore.resizes.load();
+}
+
 std::optional<Size> terminal_size(int fd) noexcept {
     winsize ws{};
     if (::ioctl(fd, TIOCGWINSZ, &ws) != 0 || ws.ws_row == 0 || ws.ws_col == 0) {
@@ -386,12 +396,13 @@ std::expected<TerminalGuard, Error> TerminalGuard::install(int fd, int out) {
     }
 
     g_restore.alone = ::getsid(0) == ::getpgrp();
-    struct sigaction job{};
-    job.sa_handler = &on_job;
-    job.sa_flags = SA_RESTART;
-    sigemptyset(&job.sa_mask);
-    for (std::size_t i = 0; i < kJobSignals.size(); ++i) {
-        if (::sigaction(kJobSignals.at(i), &job, &g_restore.previous_job.at(i)) != 0) {
+    struct sigaction screen{};
+    screen.sa_flags = SA_RESTART;
+    sigemptyset(&screen.sa_mask);
+    for (std::size_t i = 0; i < kScreenSignals.size(); ++i) {
+        const int sig = kScreenSignals.at(i);
+        screen.sa_handler = sig == SIGWINCH ? &on_resize : &on_job;
+        if (::sigaction(sig, &screen, &g_restore.previous_screen.at(i)) != 0) {
             const auto err = io_error("could not install a signal handler");
             put_back(kFatalSignals.size(), i);
             g_restore.owned.store(false);
@@ -418,7 +429,7 @@ TerminalGuard::~TerminalGuard() {
     }
     drop_input(g_restore.fd);
     restore_terminal(/*cut_off=*/false);
-    put_back(kFatalSignals.size(), kJobSignals.size());
+    put_back(kFatalSignals.size(), kScreenSignals.size());
     g_restore.owned.store(false); // only now may another guard take the record
 }
 
@@ -458,28 +469,6 @@ EditorMode::~EditorMode() {
 
 namespace {
 
-// Takes the first complete `ESC [ row ; col R` out of `reply` and returns its row; other bytes
-// (keys the user typed, a lone `R`) stay.
-std::optional<std::size_t> take_cursor_report(std::string& reply) {
-    for (auto at = reply.find("\x1b["); at != std::string_view::npos;
-         at = reply.find("\x1b[", at + 1)) {
-        std::size_t row = 0;
-        std::size_t col = 0;
-        const auto* first = reply.data() + at + 2;
-        const auto* end = reply.data() + reply.size();
-        const auto r = std::from_chars(first, end, row);
-        if (r.ec != std::errc{} || r.ptr == first || r.ptr == end || *r.ptr != ';') {
-            continue;
-        }
-        const auto c = std::from_chars(r.ptr + 1, end, col);
-        if (c.ec == std::errc{} && c.ptr != r.ptr + 1 && c.ptr != end && *c.ptr == 'R') {
-            reply.erase(at, static_cast<std::size_t>(c.ptr + 1 - (reply.data() + at)));
-            return row;
-        }
-    }
-    return std::nullopt;
-}
-
 // Waits up to `timeout` for input on `fd`: true when there is some.
 std::expected<bool, Error> wait_readable(int fd, std::chrono::milliseconds timeout) {
     pollfd p{.fd = fd, .events = POLLIN, .revents = 0};
@@ -495,42 +484,8 @@ std::expected<bool, Error> wait_readable(int fd, std::chrono::milliseconds timeo
 
 } // namespace
 
-std::expected<void, Error> ask_cursor(Sink& out) {
-    return out.write("\x1b[6n");
-}
-
 std::expected<void, Error> mark_pastes(Sink& out) {
     return out.write("\x1b[?2004h");
-}
-
-std::expected<CursorAnswer, Error> cursor_row(int in,
-                                              std::chrono::steady_clock::time_point deadline) {
-    std::string reply;
-    while (true) {
-        if (const auto row = take_cursor_report(reply)) {
-            return CursorAnswer{.row = row, .typed = std::move(reply)};
-        }
-        const auto left = std::chrono::ceil<std::chrono::milliseconds>(
-            deadline - std::chrono::steady_clock::now());
-        // Past the deadline only what is there already counts, and no more than a few answers long.
-        static constexpr std::size_t kMaxReply = 4096;
-        const auto ready = wait_readable(in, left);
-        if (!ready) {
-            return std::unexpected(ready.error());
-        }
-        if (!*ready || reply.size() > kMaxReply) {
-            if (left.count() > 0 && reply.size() <= kMaxReply) {
-                continue;
-            }
-            return CursorAnswer{.row = std::nullopt, .typed = std::move(reply)};
-        }
-        std::array<char, 64> buf{};
-        const auto n = ::read(in, buf.data(), buf.size());
-        if (n <= 0) {
-            return std::unexpected(io_error("reading the cursor position failed"));
-        }
-        reply.append(buf.data(), static_cast<std::size_t>(n));
-    }
 }
 
 std::expected<std::vector<Key>, Error>

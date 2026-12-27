@@ -37,11 +37,20 @@
   font-weight: t.weight(medium);
 }
 
+// At its prompt: nothing runs there.
+.quiet {
+  color: t.role('fg-muted');
+}
+
 .goal {
   @include t.truncate;
 
   grid-area: goal;
   color: t.role('fg-muted');
+}
+
+.folder {
+  color: t.role('fg');
 }
 
 .prs {

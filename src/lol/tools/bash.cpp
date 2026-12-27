@@ -886,7 +886,9 @@ asio::awaitable<ToolResult> run_bash(const Args& args, Ctx& ctx, std::int64_t st
         }
         const auto log = co_await log_note_of(*job);
         co_return with_kept(
-            ok(std::format("task {} started (pgid {}); a reminder arrives {}when it exits\n"
+            ok(std::format("task {} started (pgid {}); a reminder arrives {}when it exits. "
+                           "Keep working meanwhile, or end your turn if nothing else can go on: "
+                           "it wakes you\n"
                            "{}\nstop it: kill -TERM -{}",
                            id,
                            (*job)->pgid(),

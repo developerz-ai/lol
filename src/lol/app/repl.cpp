@@ -11,7 +11,6 @@
 #include "lol/ui/screen.hpp"
 #include "lol/ui/style.hpp"
 #include "lol/ui/terminal.hpp"
-#include "lol/update/self_update.hpp"
 
 #include <poll.h>
 #include <termios.h>
@@ -33,11 +32,6 @@
 namespace lol::app {
 
 namespace {
-
-// The answer to where the cursor is takes a round trip to the terminal: the session opens
-// meanwhile, and only what is left of this is waited for. A terminal that never answers, or over a
-// slower line, gets the prompt on its last row.
-constexpr std::chrono::milliseconds kCursorAnswer{50};
 
 struct Window {
     ui::Screen& screen;
@@ -120,7 +114,7 @@ std::unique_ptr<RunBoard> watch(Session& session) {
         [&session](std::string_view model, const provider::Usage& usage) {
             return session.price(model, usage);
         },
-        [&session](std::string_view model) { return session.context_window(model); });
+        [&session](std::string_view model) { return session.served(model); });
     session.observers().add(*board);
     return board;
 }
@@ -240,10 +234,9 @@ int run_repl(const cli::Run& run,
             return code(Exit::config);
         }
     }
-    const auto early = edits ? typed_before(STDIN_FILENO) : std::string{};
+    auto typed = edits ? typed_before(STDIN_FILENO) : std::string{};
     ui::FdSink sink(STDOUT_FILENO);
-    const bool asked = edits && ui::mark_pastes(sink) && ui::ask_cursor(sink);
-    const auto answer_by = std::chrono::steady_clock::now() + kCursorAnswer;
+    const auto marked = edits ? ui::mark_pastes(sink) : std::expected<void, ui::Error>{};
     const auto size = ui::terminal_size(STDOUT_FILENO).value_or(ui::Size{});
     // --width is the subagent cap (docs/idea/05-subagents.md), the session's business; the
     // render width is the terminal's.
@@ -271,13 +264,9 @@ int run_repl(const cli::Run& run,
     }
     // Once: for the picker, else when the session is there.
     std::optional<std::expected<void, ui::Error>> opened;
-    std::string typed;
     const auto open_screen = [&] {
         if (!opened) {
-            auto answer = asked ? ui::cursor_row(STDIN_FILENO, answer_by) : ui::CursorAnswer{};
-            // Without an answer yet it draws from where the cursor is; without a question, low.
-            opened = screen.open(asked && answer ? answer->row : std::optional{size.rows});
-            typed = early + (answer ? answer->typed : "");
+            opened = marked ? screen.open() : marked;
         }
         return *opened;
     };
@@ -330,11 +319,12 @@ int run_repl(const cli::Run& run,
     }
     board = watch(**session);
     greet(window, **session, "");
-    // Off the REPL thread: the banner line arrives when the (cached, 24 h) check answers. Its
-    // stop token cancels the request in flight, so exit never waits on the network.
+    // Off the REPL thread: the banner line arrives when the (cached, 24 h) check answers and what
+    // it installs is in place. Its stop token cancels the request in flight and ends the update,
+    // so exit never waits on the network.
     std::jthread update_check([&out](const std::stop_token& stop) {
-        if (const auto newer = newer_release(stop)) {
-            out.show_all({update::banner_line(*newer)});
+        if (const auto line = update_line(stop)) {
+            out.show_all({*line});
         }
     });
 
@@ -364,7 +354,7 @@ int run_repl(const cli::Run& run,
         board = watch(**session);
         greet(window, **session, " · session " + std::to_string((*session)->id()));
     }
-    update_check.request_stop(); // cancels a check still in flight
+    update_check.request_stop(); // cancels a check or an update still in flight
     update_check.join();         // its banner line needs the screen still open
     (*session)->finish_background();
     if (auto closed = screen.close(); !closed) {

@@ -11,12 +11,14 @@ import { iconSettings } from '@ultimat3/ui/icons/settings';
 import { iconTerminal } from '@ultimat3/ui/icons/terminal';
 import { createMemo, For, Show } from 'solid-js';
 import { Button, IconButton } from '../parts/button';
+import { Count } from '../parts/count';
 import { Keys } from '../parts/keys';
 import { Logo } from '../parts/logo';
 import { useT } from '../parts/text';
 import { useDeck } from '../store/context';
 import type { DeckId } from '../store/types';
 import { BoxGroup } from './box-group';
+import { useFollow } from './follow';
 import { useNav } from './nav';
 import { inView, useOpener } from './new-terminal';
 import { linkOf, type Place } from './place';
@@ -61,18 +63,6 @@ function Home(props: { readonly children: JSX.Element }): JSX.Element {
   );
 }
 
-function Count(): JSX.Element {
-  const t = useT();
-  const deck = useDeck();
-  return (
-    <Show when={deck.needs().length > 0}>
-      <span class={styles.count} title={t('deck.needs.count', { count: deck.needs().length })}>
-        {deck.needs().length}
-      </span>
-    </Show>
-  );
-}
-
 function useCurrentBox(): () => DeckId | undefined {
   const nav = useNav();
   const deck = useDeck();
@@ -88,7 +78,6 @@ function Whole(): JSX.Element {
   const nav = useNav();
   const side = useSide();
   const opener = useOpener();
-  const here = useHere();
   const current = useCurrentBox();
   const at = (): string | undefined => {
     const box = current();
@@ -144,23 +133,7 @@ function Whole(): JSX.Element {
           />
         </Show>
       </div>
-      <nav class={styles.list} aria-label={t('deck.nav.label')}>
-        <a
-          class={styles.link}
-          data-row
-          onKeyDown={walk}
-          href={linkOf({ at: 'fleet' })}
-          aria-current={here({ at: 'fleet' })}
-        >
-          <span class={styles.name}>{t('deck.fleet.title')}</span>
-          <Count />
-        </a>
-        {/* The page of all servers begins with the same. */}
-        <Show when={deck.needs().length > 0 && nav.place().at !== 'fleet'}>
-          <Waiting />
-        </Show>
-        <For each={deck.boxIds()}>{(id) => <BoxGroup id={id} />}</For>
-      </nav>
+      <SideList />
       <div class={styles.foot}>
         <a
           class={styles.link}
@@ -176,9 +149,45 @@ function Whole(): JSX.Element {
   );
 }
 
+/** What waits, then every server with what runs on it. */
+export function SideList(props: {
+  /** In a sheet over the page. */
+  readonly over?: boolean | undefined;
+}): JSX.Element {
+  const t = useT();
+  const deck = useDeck();
+  const nav = useNav();
+  const here = useHere();
+  const follow = useFollow();
+  return (
+    <nav
+      class={[styles.list, { [styles.over ?? '']: props.over === true }] as string[]}
+      aria-label={t('deck.nav.label')}
+    >
+      <a
+        class={styles.link}
+        data-row
+        onKeyDown={walk}
+        onClick={follow}
+        href={linkOf({ at: 'fleet' })}
+        aria-current={here({ at: 'fleet' })}
+      >
+        <span class={styles.name}>{t('deck.fleet.title')}</span>
+        <Count of={deck.needs().length} />
+      </a>
+      {/* The page of all servers begins with the same. */}
+      <Show when={deck.needs().length > 0 && (props.over === true || nav.place().at !== 'fleet')}>
+        <Waiting />
+      </Show>
+      <For each={deck.boxIds()}>{(id) => <BoxGroup id={id} />}</For>
+    </nav>
+  );
+}
+
 function Waiting(): JSX.Element {
   const t = useT();
   const deck = useDeck();
+  const follow = useFollow();
   const shown = createMemo((): readonly DeckId[] => deck.needs().slice(0, MOST));
   const more = (): number => deck.needs().length - shown().length;
   return (
@@ -190,6 +199,7 @@ function Waiting(): JSX.Element {
           class={[styles.link, styles.dim] as string[]}
           data-row
           onKeyDown={walk}
+          onClick={follow}
           href={linkOf({ at: 'fleet' })}
         >
           {t('deck.needs.more', { count: more() })}
@@ -209,7 +219,7 @@ function Rail(): JSX.Element {
   return (
     <nav class={styles.rail} aria-label={t('deck.nav.label')}>
       <Home>
-        <Count />
+        <Count of={deck.needs().length} />
         <Show when={deck.needs().length === 0}>
           <Logo lit={false} />
         </Show>

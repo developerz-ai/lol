@@ -341,7 +341,7 @@ TEST_CASE("e2e: a run stopped while its quota is out says what it was waiting fo
         30s, [&] { return child->err().contains("with another model: -m <ref>"); });
     INFO(child->err());
     REQUIRE(told);
-    CHECK(child->err().contains("rate limited; resumes "));
+    CHECK(child->err().contains(" is out of fuel until "));
     CHECK(child->err().contains("(16h00m)"));
     child->signal(SIGTERM);
     REQUIRE(child->wait(30s).has_value());

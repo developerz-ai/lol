@@ -16,6 +16,7 @@ import type {
   TodoItem,
   Vitals,
 } from '@web/protocol';
+import type { Files } from './files';
 
 /** What the relay stores of a box. */
 export interface BoxSpec {
@@ -173,6 +174,7 @@ export interface BoxHost {
 
   dirs(): Promise<readonly Dir[]>;
   clone(repo: string): Promise<Dir>;
+  readonly files: Files;
   reclaim(): Promise<readonly Reclaim[]>;
   clean(ids: readonly string[]): Promise<{ readonly freed: number }>;
   github(): Promise<{ readonly url: string; readonly code: string }>;

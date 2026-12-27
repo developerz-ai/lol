@@ -48,6 +48,11 @@ struct SourceFacts {
 // How a billing class is called: `subscription`, `API` for metered, `free`; any other as it is.
 [[nodiscard]] std::string_view billing_word(std::string_view billing) noexcept;
 
+// Whose accounts serve a model, for a glance: `sub`, `free`, else the one that sells it by the
+// token (`openrouter`; `api` when the gateway does not name it). Empty when it does not say.
+[[nodiscard]] std::string_view served_by(std::string_view billing,
+                                         std::string_view source) noexcept;
+
 // The heading of what is billed so: `subscriptions`, else billing_word().
 [[nodiscard]] std::string_view billing_title(std::string_view billing) noexcept;
 

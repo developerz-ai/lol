@@ -54,7 +54,7 @@ void Repl::launch(std::vector<std::string> args, std::string_view typed_ahead) {
     read_ = 0;
     seen_mark_ = 0;
     if (!typed_ahead.empty()) {
-        REQUIRE(child_->wait_for_output("\x1b[6n", 60s)); // lol's first word to the terminal
+        REQUIRE(child_->wait_for_output("\x1b[?2004h", 60s)); // lol's first word to the terminal
         REQUIRE(child_->write(typed_ahead));
     }
 }

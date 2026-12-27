@@ -377,3 +377,26 @@ test('one that is let go comes back later, after longer and longer pauses', asyn
   box.line.open();
   expect(await box.next()).toBe('up key');
 });
+
+test('a server that starts up and cuts the sign-in is not asked again at once', async () => {
+  await using sshd = await startSshd();
+  await using front = await frontOf(sshd);
+  front.cut();
+  // Three failures lock the relay out for ten minutes: the quick pauses are not for this.
+  using box = testLine(front.sshd, { pauses: [0, 0, 0, 0, 9999] });
+  box.line.open();
+  expect(await box.next()).toBe('down cut');
+  await Bun.sleep(50);
+  expect(box.told).toHaveLength(1);
+});
+
+test('one that is away is tried at once when somebody comes to look', async () => {
+  await using sshd = await startSshd();
+  await sshd.listen(false);
+  using box = testLine(sshd, { pauses: [9999] });
+  box.line.open();
+  expect(await box.next()).toBe('down no_ssh');
+  await sshd.listen(true);
+  box.line.expect(true);
+  expect(await box.next()).toBe('up key');
+});

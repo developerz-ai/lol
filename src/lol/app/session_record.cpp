@@ -394,6 +394,11 @@ std::expected<void, Error> Session::resume_model(const std::string& model) {
     return models_->check_price(main_model_);
 }
 
+store::Result<void> Session::opens_another() {
+    const std::scoped_lock lock(db_mutex_);
+    return db_->opens_again();
+}
+
 bool Session::open_elsewhere(std::int64_t id) const {
     return store::SessionLock::held(paths_.locks(), id);
 }

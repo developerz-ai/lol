@@ -226,8 +226,8 @@ public:
                           std::string_view /*model*/,
                           const provider::Usage& /*usage*/) {}
 
-    // Main's work goes to the judge: the evidence is collected, then on_judge().
-    virtual void on_judging() {}
+    // Main's work goes to the judge, who is that model: the evidence is collected, then on_judge().
+    virtual void on_judging(std::string_view /*model*/) {}
 
     virtual void on_judge(const Verdict& /*verdict*/) {}
 
@@ -238,9 +238,9 @@ public:
     virtual void
     on_compact(std::string_view /*agent*/, std::int64_t /*before*/, std::int64_t /*after*/) {}
 
-    // Every account of the provider is out of fuel: nothing runs until `until`. There is no end
-    // event; it is over once that time has passed or the run ended.
-    virtual void on_park(std::chrono::system_clock::time_point /*until*/) {}
+    // Out of fuel: whoever asks this model waits. There is no end event; it is over once that time
+    // has passed or the run ended.
+    virtual void on_park(const provider::Park& /*park*/) {}
 
     // The provider is down and the run waits for it, without an end: once per outage, however many
     // agents wait. `why`: "503", or what the connection said.

@@ -27,10 +27,11 @@ run_repl(const cli::Run& run, const std::filesystem::path& cwd, const std::files
 // `lol update [--pre]`: install the newest signed release over this binary.
 [[nodiscard]] int run_update(const cli::Update& update);
 
-// The REPL banner's passive check: the newer release, when there is one and the 24 h cache
-// says to ask (LOL_NO_UPDATE_CHECK turns it off). Blocking until it answers or `stop` is
-// requested, which cancels the request in flight; never an error the user sees.
-[[nodiscard]] std::optional<std::string> newer_release(const std::stop_token& stop);
+// The REPL banner's line about a newer release, which it installs first where it may
+// (app/new_release.hpp): GitHub is asked once a day, LOL_NO_UPDATE_CHECK turns all of it off.
+// Blocking until that is done or `stop` is requested, which cancels the request or the update in
+// flight; never an error the user sees.
+[[nodiscard]] std::optional<std::string> update_line(const std::stop_token& stop);
 
 // `lol bug [text]`: a report for an issue (docs/idea/01-cli.md § Bug reports). `cwd` is empty when
 // it cannot be read.

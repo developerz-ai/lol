@@ -254,7 +254,9 @@ export const startRelay = (options: RelayOptions): Relay => {
       return new Response(null, { status: 500 });
     },
     websocket: {
-      perMessageDeflate: true,
+      // Each page has a memory of what it got: the numbers of a server are like the last ones, and go
+      // in a fifth of the bytes. 0.1 MB a page.
+      perMessageDeflate: { compress: 'dedicated', decompress: 'shared' },
       maxPayloadLength: FRAME_BYTES,
       backpressureLimit: STUCK_BYTES,
       closeOnBackpressureLimit: true,

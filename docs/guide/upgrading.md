@@ -5,7 +5,7 @@ lol update
 ```
 The sections below say what changed; start at the version you have (`lol -v`) and read upwards.
 
-`lol update` checks the release signature, replaces the binary in place and keeps your config, your repos and your sessions. `lol.db` only moves forward: once a newer lol has opened it, keep using that one or a newer one.
+`lol update` checks the release signature, replaces the binary in place and keeps your config, your repos and your sessions. lol also does it by itself when you open it, within the major version you have ([how, and how to turn it off](trouble.md#update)). `lol.db` only moves forward: once a newer lol has opened it, keep using that one or a newer one.
 
 ## What stays the same
 These only break in a major version (2.0), never in a 1.x update ([decision 014](../decisions/014-v1-stability.md)):
@@ -17,6 +17,16 @@ These only break in a major version (2.0), never in a 1.x update ([decision 014]
 - the paths under `.claude/` that lol reads.
 
 Free to change in any release: the prompts, the tools the model is given, the screen (status line, panel, messages), and which model a role picks by default. A script that wants a stable surface reads `--json` and the exit code, not the transcript.
+
+## From 1.11 to 1.12
+Your config, your sessions, your repos' `.claude/` and `lol.db` are kept, and 1.11 can still open that `lol.db`.
+
+- **lol updates itself from here on.** Opened, it looks for a new version at most once a day, installs it and says so; the session you are in goes on with the old one. A new major version, a build of your own and a lol from a package manager stay with you. `LOL_NO_UPDATE_CHECK=1` turns it off ([how](trouble.md#update)). To 1.12 itself you still go by hand, with `lol update`.
+- **A model that is out of quota is named, with its account**: `⏸ work.router/glm-5.4 is out of fuel until Dec 31 14:13 (4d20h): team plan`. A worker waits for it an hour at most, then the main agent gives its work to another model. The account's name needs a router that says it.
+- **Behind a router an agent's row says who pays**: `work/sub/claude-opus-5-6[1m]` is a subscription, `work/openrouter/deepseek-v4.1-flash[1m]` is billed by the token.
+- **A window whose size changes keeps its text**: narrower, wider, or the same terminal on a phone and at the desk again, the prompt and the agents' rows are there once and nothing above them is overwritten.
+- **`/model ds` finds DeepSeek**, and a variant such as `:batch` is picked only when you say it.
+- **[lol on the web](web.md)** tells you when a goal is done or needs you, also in a terminal where you started lol yourself. It keeps a line that stalls, brings your terminals back after a restart of the server, shows letters at once on a slow line, shows the server's cpu, memory and disk, and opens the files of a folder.
 
 ## From 1.10 to 1.11
 Your config, your sessions and your repos' `.claude/` are kept.

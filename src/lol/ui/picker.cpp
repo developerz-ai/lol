@@ -219,7 +219,6 @@ FormState Picker::key(const Key& key) {
         return FormState::cancelled;
     case KeyKind::left:
     case KeyKind::right:
-    case KeyKind::cursor:
     case KeyKind::other:
         return FormState::open;
     }
@@ -342,7 +341,6 @@ FormState ModelPicker::key(const Key& key) {
     case KeyKind::backspace:
     case KeyKind::left:
     case KeyKind::right:
-    case KeyKind::cursor:
     case KeyKind::other:
         return FormState::open;
     }
@@ -403,15 +401,14 @@ run_form(Screen& screen, KeySource& keys, Form& form, const Style& style) {
         if (auto p = screen.paint_now(); !p) {
             return std::unexpected(std::move(p.error()));
         }
+        if (screen.frame_room() != room || screen.size() != size) {
+            continue; // the window changed meanwhile, and the marked row may be cut off: no key yet
+        }
         const auto got = keys.read(kKeyWait);
         if (!got) {
             return std::unexpected(got.error());
         }
         for (const auto& key : *got) {
-            if (key.kind == KeyKind::cursor) {
-                screen.cursor_at(key.ch);
-                continue;
-            }
             switch (form.key(key)) {
             case FormState::open:
                 break;

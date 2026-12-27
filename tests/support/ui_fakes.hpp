@@ -15,6 +15,9 @@
 #include <deque>
 #include <filesystem>
 #include <fstream>
+#include <functional>
+#include <iterator>
+#include <limits>
 #include <optional>
 #include <set>
 #include <sstream>
@@ -26,10 +29,11 @@
 namespace lol::ui::test {
 
 // The subset of a VT100/xterm the UI emits: printable UTF-8 with autowrap, CR, LF (scrolling into
-// a history), BEL, DECSC/DECRC, CUP, CUU/CUD/CUF/CUB, CHA, VPA, ED 0, EL 0/2, IL, DL, SGR (kept
-// with each cell), private modes (counted), OSC 2 (title), OSC 8 (links). Unknown sequences fail
-// the test: the UI should not emit them. Where terminals differ it is tmux: what a clear from the
-// first cell removes goes to the history, and resize() drops, scrolls and wraps rows as tmux does.
+// a history), BEL, IND, DECSC/DECRC, CUP, CUU/CUD/CUF/CUB, CHA, VPA, ED 0, EL 0/2, IL, DL, SGR
+// (kept with each cell), private modes (counted; autowrap), OSC 2 (title), OSC 8 (links). Unknown
+// sequences fail the test: the UI should not emit them. Where terminals differ it is tmux: what a
+// clear from the first cell removes goes to the history, resize() drops, scrolls and wraps rows as
+// tmux does, and cells that were cleared, but for a whole row's, still count when a row wraps.
 class Vt {
 public:
     Vt(std::size_t rows, std::size_t cols) : rows_(rows), cols_(cols), grid_(rows, blank_row()) {}
@@ -69,7 +73,8 @@ public:
     // A terminal that cuts its rows when it becomes narrower and wraps none anew, as xterm does.
     void cuts_rows() { cuts_ = true; }
 
-    // The window's new size, with the cursor kept on its character.
+    // The window's new size, with the cursor kept on its character, as long as that stays on the
+    // screen: tmux's screen_resize().
     void resize(std::size_t rows, std::size_t cols) {
         while (rows_ > rows) {
             if (row_ + 1 < rows_) { // first what is under the cursor
@@ -80,32 +85,25 @@ public:
             }
             --rows_;
         }
+        for (; rows_ < rows; ++rows_) {
+            if (history_.empty()) {
+                grid_.push_back(blank_row());
+            } else {
+                grid_.push_front(std::move(history_.back()));
+                grid_.front().cells.resize(cols_);
+                history_.pop_back();
+                ++row_;
+            }
+        }
         if (cols != cols_ && cuts_) {
             for (auto& r : grid_) {
                 r.cells.resize(cols);
+                r.used = std::min(r.used, cols);
             }
             col_ = std::min(col_, cols - 1);
             cols_ = cols;
         } else if (cols != cols_) {
             wrap_at(cols);
-        }
-        for (rows_ = grid_.size(); rows_ < rows; ++rows_) {
-            if (history_.empty()) {
-                grid_.push_back(blank_row());
-            } else {
-                grid_.push_front(row_of(trimmed(history_.back())));
-                history_.pop_back();
-                ++row_;
-            }
-        }
-        while (rows_ > rows) {
-            scroll_off();
-            --rows_;
-            if (row_ > 0) {
-                --row_;
-            } else {
-                col_ = 0; // its own row went: the first cell
-            }
         }
         wrap_pending_ = false;
     }
@@ -196,6 +194,7 @@ private:
 
     struct Row {
         std::vector<Glyph> cells;
+        std::size_t used = 0; // cells that were written since the whole row was blank
         bool wraps = false;
         bool written = false; // since the last update ended
     };
@@ -216,26 +215,6 @@ private:
 
     [[nodiscard]] Row blank_row() const { return {.cells = std::vector<Glyph>(cols_)}; }
 
-    [[nodiscard]] Row row_of(std::string_view shown) const {
-        auto out = blank_row();
-        std::size_t col = 0;
-        while (!shown.empty() && col < cols_) {
-            std::size_t len = 1;
-            while (len < shown.size() &&
-                   (static_cast<unsigned char>(shown[len]) & 0xC0U) == 0x80U) {
-                ++len;
-            }
-            out.cells[col].text = shown.substr(0, len);
-            const auto width = text::width(shown.substr(0, len));
-            if (width == 2 && col + 1 < cols_) {
-                out.cells[col + 1].text = "";
-            }
-            col += width;
-            shown.remove_prefix(len);
-        }
-        return out;
-    }
-
     void see(Row& r) {
         if (std::exchange(r.written, false)) {
             seen_ += trimmed(r) + "\n";
@@ -248,24 +227,31 @@ private:
         grid_.pop_front();
     }
 
-    // Lines the terminal wrapped are joined, and every line is cut at `cols`.
+    // Lines the terminal wrapped are joined, and every line is cut at `cols`, those in the history
+    // too. What is too much for the screen then goes to the history from the top, whatever is blank
+    // at the bottom. A cursor behind a line's last cell is at its end then.
     void wrap_at(std::size_t cols) {
+        std::deque<Row> all{std::make_move_iterator(history_.begin()),
+                            std::make_move_iterator(history_.end())};
+        const auto cursor_was = all.size() + row_;
+        std::ranges::move(grid_, std::back_inserter(all));
         std::deque<Row> out;
         std::size_t cursor = 0;
-        for (std::size_t r = 0; r < grid_.size(); ++r) {
+        for (std::size_t r = 0; r < all.size(); ++r) {
             std::vector<Glyph> line;
             std::optional<std::size_t> at; // the cursor in this line
             for (;; ++r) {
-                if (r == row_) {
-                    at = line.size() + col_;
+                const auto used = static_cast<std::ptrdiff_t>(all[r].used);
+                if (r == cursor_was) {
+                    at = col_ < all[r].used ? line.size() + col_ : kLineEnd;
                 }
-                line.insert(line.end(), grid_[r].cells.begin(), grid_[r].cells.end());
-                if (!grid_[r].wraps || r + 1 == grid_.size()) {
+                line.insert(line.end(), all[r].cells.begin(), all[r].cells.begin() + used);
+                if (!all[r].wraps || r + 1 == all.size()) {
                     break;
                 }
             }
-            while (!line.empty() && line.back().text == " ") {
-                line.pop_back();
+            if (at) {
+                at = std::min(*at, line.size());
             }
             std::size_t from = 0;
             do {
@@ -276,18 +262,26 @@ private:
                 Row next{.cells = {line.begin() + static_cast<std::ptrdiff_t>(from),
                                    line.begin() + static_cast<std::ptrdiff_t>(to)},
                          .wraps = to < line.size()};
+                next.used = std::min(next.cells.size(), cols); // a wide character in one column
                 next.cells.resize(cols);
-                out.push_back(std::move(next));
                 if (at && *at >= from) { // the last row that begins before the cursor has it
-                    cursor = out.size() - 1;
+                    cursor = out.size();
                     col_ = std::min(*at - from, cols - 1);
                 }
+                out.push_back(std::move(next));
                 from = to;
             } while (from < line.size());
         }
-        grid_ = std::move(out);
         cols_ = cols;
-        row_ = cursor;
+        while (out.size() < rows_) {
+            out.push_back(blank_row());
+        }
+        const auto top = out.size() - rows_;
+        const auto first = out.begin() + static_cast<std::ptrdiff_t>(top);
+        history_.assign(std::make_move_iterator(out.begin()), std::make_move_iterator(first));
+        grid_.assign(std::make_move_iterator(first), std::make_move_iterator(out.end()));
+        row_ = cursor >= top ? cursor - top : 0;
+        col_ = cursor >= top ? col_ : 0; // its own row went: the first cell
     }
 
     void line_feed() {
@@ -314,26 +308,31 @@ private:
             grid_[row_].cells[c].text += glyph;
             return;
         }
-        if (col_ + width > cols_) {
+        if (col_ + width > cols_ && autowrap_) {
             col_ = 0;
             grid_[row_].wraps = true;
             line_feed();
         }
+        col_ = std::min(col_, cols_ - std::min(width, cols_)); // else over the last ones
         grid_[row_].written = true;
         grid_[row_].cells[col_] = {.text = std::string{glyph}, .look = look_};
         if (width == 2 && col_ + 1 < cols_) {
             grid_[row_].cells[col_ + 1] = {.text = "", .look = look_};
         }
         col_ += width;
+        grid_[row_].used = std::max(grid_[row_].used, std::min(col_, cols_));
         if (col_ >= cols_) {
             col_ = cols_ - 1;
-            wrap_pending_ = true;
+            wrap_pending_ = autowrap_;
         }
     }
 
     void erase_line_from(std::size_t r, std::size_t c) {
         for (auto k = c; k < cols_; ++k) {
             grid_[r].cells[k] = {};
+        }
+        if (c == 0) {
+            grid_[r].used = 0;
         }
         grid_[r].wraps = false;
     }
@@ -361,7 +360,9 @@ private:
         const auto ps = params(priv ? p.substr(1) : p);
         const auto n = std::max<std::size_t>(ps.at(0), 1);
         if (priv) {
-            if (final == 'h' && ps.at(0) == 2026) {
+            if (ps.at(0) == 7) {
+                autowrap_ = final == 'h';
+            } else if (final == 'h' && ps.at(0) == 2026) {
                 ++sync_begins_;
             } else if (final == 'l' && ps.at(0) == 2026) {
                 std::ranges::for_each(grid_, [this](Row& r) { see(r); });
@@ -481,6 +482,11 @@ private:
             if (s.size() < 2) {
                 return 0;
             }
+            if (s[1] == 'D') {
+                wrap_pending_ = false;
+                line_feed();
+                return 2;
+            }
             if (s[1] == '7') {
                 saved_ = {row_, col_};
                 return 2;
@@ -550,6 +556,8 @@ private:
         return len;
     }
 
+    static constexpr auto kLineEnd = std::numeric_limits<std::size_t>::max();
+
     std::size_t rows_;
     std::size_t cols_;
     std::deque<Row> grid_;
@@ -559,6 +567,7 @@ private:
     std::size_t row_ = 0;
     std::size_t col_ = 0;
     bool wrap_pending_ = false;
+    bool autowrap_ = true;
     bool cuts_ = false;
     std::pair<std::size_t, std::size_t> saved_{0, 0};
     std::string seen_;
@@ -588,9 +597,36 @@ public:
         return {};
     }
 
-    [[nodiscard]] std::optional<Size> size() const override { return vt_.size(); }
+    [[nodiscard]] std::optional<Size> size() const override { return told_.value_or(vt_.size()); }
 
     [[nodiscard]] std::size_t taken() const override { return taken_; }
+
+    [[nodiscard]] std::size_t resizes() const override { return signals_ ? resizes_ : 0; }
+
+    // What happens once, while the line editor waits for the terminal to take what was written.
+    void meanwhile(std::function<void()> what) { meanwhile_ = std::move(what); }
+
+    std::expected<void, Error> catch_up() override {
+        if (const auto what = std::exchange(meanwhile_, nullptr)) {
+            what();
+        }
+        return {};
+    }
+
+    // The window changes at once, as in tmux, and lol hears of it with the next tell().
+    void resize_untold(std::size_t rows, std::size_t cols) {
+        told_ = size();
+        vt_.resize(rows, cols);
+    }
+
+    // It has the size of now, and a SIGWINCH for it.
+    void tell() {
+        told_.reset();
+        ++resizes_;
+    }
+
+    // No SIGWINCH reaches lol: only the size tells of a change.
+    void no_signals() { signals_ = false; }
 
     // lol is stopped, a shell writes `shown` to the terminal, and lol goes on.
     void stop(std::string_view shown) {
@@ -613,6 +649,10 @@ private:
     bool fail_ = false;
     int writes_ = 0;
     std::size_t taken_ = 0;
+    std::optional<Size> told_; // when it is not the window's
+    std::function<void()> meanwhile_;
+    std::size_t resizes_ = 0;
+    bool signals_ = true;
     std::string bytes_;
 };
 

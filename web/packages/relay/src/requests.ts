@@ -1,6 +1,6 @@
 // What a page may send, checked before anything looks at it. Unknown keys are dropped.
 import { t } from '@ultimat3/schema';
-import type { Call, Input } from '@web/protocol';
+import { type Call, type Input, MAX_FILE_BYTES } from '@web/protocol';
 import { refuse } from './problem';
 
 const id = t.string.min(1).max(200);
@@ -11,6 +11,7 @@ const user = t.string.max(64).pattern(/^[A-Za-z0-9_][A-Za-z0-9_.-]*\$?$/);
 const name = t.string.min(1).max(80);
 const cells = t.number.int().min(1).max(1000);
 const none = t.object({});
+const path = t.string.min(1).max(4096);
 const ofBox = t.object({ box: id });
 const ofSession = t.object({ session: id });
 
@@ -63,6 +64,15 @@ const SHAPES: { readonly [C in Call]: unknown } = {
     box: id,
     repo: t.string.max(200).pattern(/^[A-Za-z0-9_][A-Za-z0-9_.-]*\/[A-Za-z0-9_.][A-Za-z0-9_.-]*$/),
   }),
+  'files.list': t.object({ box: id, dir: path }),
+  'files.changed': t.object({ box: id, dir: path }),
+  'files.read': t.object({ box: id, path }),
+  'files.write': t.object({
+    box: id,
+    path,
+    text: t.string.max(MAX_FILE_BYTES),
+    stamp: t.string.pattern(/^[0-9a-f]{64}$/),
+  }),
   'box.reclaim': ofBox,
   'box.clean': t.object({ box: id, ids: t.array(id, { max: 50 }) }),
   'box.github': ofBox,
@@ -87,6 +97,7 @@ const SHAPES: { readonly [C in Call]: unknown } = {
   'session.reset': ofSession,
   'session.resume': ofSession,
   'session.seen': ofSession,
+  'session.look': t.object({ sessions: t.array(id, { max: 200 }) }),
   'session.close': t.object({ session: id, startedAt: t.number.int().min(0).optional() }),
   'term.open': t.object({ session: id, cols: cells, rows: cells }),
   'term.size': t.object({ term: t.number.int().min(1), cols: cells, rows: cells }),

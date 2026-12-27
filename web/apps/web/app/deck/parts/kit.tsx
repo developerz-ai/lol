@@ -2,7 +2,7 @@
 // the few words they say by themselves, in the deck's own.
 
 import type { JSX } from '@solidjs/web';
-import type { Translator } from '@ultimat3/i18n';
+import type { TranslateVars, Translator } from '@ultimat3/i18n';
 import { setSolidRuntime, UiProvider } from '@ultimat3/ui';
 import {
   createContext,
@@ -43,12 +43,17 @@ const SAYS = {
   'ui.dismiss': 'deck.close',
   'ui.cancel': 'deck.keep',
   'ui.loading': 'deck.busy',
+  'ui.results.empty': 'deck.select.none',
+  'ui.select.clear': 'deck.select.clear',
+  'ui.select.more': 'deck.select.more',
+  'ui.select.none': 'deck.select.pick',
 } as const;
 const isSaid = (key: string): key is keyof typeof SAYS => Object.hasOwn(SAYS, key);
 
 /** One it asks for and this table has not is loud, as everywhere: `⟦ui.…⟧`. */
 export const kitWords = (t: DeckTranslator): Translator => {
-  const say = (key: string): string => (isSaid(key) ? t(SAYS[key]) : `⟦${key}⟧`);
+  const say = (key: string, vars?: TranslateVars): string =>
+    isSaid(key) ? t(SAYS[key], vars as never) : `⟦${key}⟧`;
   return Object.assign(say, {
     has: isSaid,
     raw: (key: string) => (isSaid(key) ? t.raw(SAYS[key]) : undefined),

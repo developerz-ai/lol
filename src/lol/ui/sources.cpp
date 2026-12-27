@@ -210,6 +210,16 @@ std::string_view billing_word(std::string_view billing) noexcept {
     return billing == "metered" ? "API" : billing;
 }
 
+std::string_view served_by(std::string_view billing, std::string_view source) noexcept {
+    if (billing == "subscription") {
+        return "sub";
+    }
+    if (billing == "metered") {
+        return source.empty() ? "api" : source;
+    }
+    return billing == "free" ? billing : source;
+}
+
 std::string_view billing_title(std::string_view billing) noexcept {
     return billing == "subscription" ? "subscriptions" : billing_word(billing);
 }

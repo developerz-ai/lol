@@ -211,8 +211,6 @@ public:
     void on_drawn(std::size_t rows, Cell cursor);
     // What on_key() said to `key` is about to be done.
     void after_key(long key, KeyAction action, std::string_view input);
-    // The terminal's answer to where the cursor is.
-    void on_cursor(std::size_t row);
     // ReplOptions::wake is readable: true when a line came, for which the editor has to stop.
     [[nodiscard]] bool on_wake();
     // What a paste (its raw bytes) puts on the prompt that now holds `input`: the text or its mark.

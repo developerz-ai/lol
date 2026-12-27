@@ -3,8 +3,10 @@
 import type { LinkEvent, TodoItem } from './link';
 import type {
   Box,
+  ChangedFiles,
   Defaults,
   Dir,
+  FileList,
   Me,
   Problem,
   Provider,
@@ -90,6 +92,29 @@ export interface Calls {
   'box.dirs': { in: { readonly box: string }; out: readonly Dir[] };
   /** Clones `org/repo` to `~/workspace/org/repo`. */
   'box.clone': { in: { readonly box: string; readonly repo: string }; out: Dir };
+  /** What a folder holds. Paths are absolute, here and in the three calls after it. */
+  'files.list': { in: { readonly box: string; readonly dir: string }; out: FileList };
+  /** Of the repo the folder is in, at most 1000; none outside of one. */
+  'files.changed': {
+    in: { readonly box: string; readonly dir: string };
+    out: ChangedFiles;
+  };
+  /** One file of text, up to `MAX_FILE_BYTES`. `stamp` stands for what was in it. */
+  'files.read': {
+    in: { readonly box: string; readonly path: string };
+    out: { readonly text: string; readonly stamp: string };
+  };
+  /** Refused with `changed` when it is no more what `stamp` was given for: nothing is written. */
+  'files.write': {
+    in: {
+      readonly box: string;
+      readonly path: string;
+      readonly text: string;
+      readonly stamp: string;
+    };
+    /** `path`: what was written, another file where that is a link; an older relay does not say. */
+    out: { readonly stamp: string; readonly path?: string };
+  };
   /** What could be freed. */
   'box.reclaim': { in: { readonly box: string }; out: readonly Reclaim[] };
   'box.clean': {
@@ -149,6 +174,11 @@ export interface Calls {
   /** Goes on with one whose lol is gone; a queued one starts now, over the box's limit. */
   'session.resume': { in: { readonly session: string }; out: Session };
   'session.seen': { in: { readonly session: string }; out: null };
+  /**
+   * All that somebody has in front of them on this page now, none while they are elsewhere: about
+   * these no message goes to their devices. Until a page says it, what it has open counts.
+   */
+  'session.look': { in: { readonly sessions: readonly string[] }; out: null };
   /**
    * Ends it and takes it off the list. A queued one is dropped. One that is `external` is ended only
    * with the `startedAt` of the one somebody meant: its id is made of its name, and another one may
@@ -281,6 +311,8 @@ export interface Uploaded {
 export const UPLOAD_PART_BYTES = 1024 * 1024;
 
 export const MAX_UPLOAD_BYTES = 25 * 1024 * 1024;
+/** Of a file that is shown and saved here. */
+export const MAX_FILE_BYTES = 256 * 1024;
 
 const TERM_HEAD = 4;
 

@@ -15,9 +15,14 @@ export type {
   Box,
   BoxState,
   Care,
+  ChangedFile,
+  ChangedFiles,
+  Cpu,
   Defaults,
   Dir,
   Facts,
+  FileEntry,
+  FileList,
   Me,
   Meter,
   Millis,
@@ -52,6 +57,7 @@ export type {
   Uploaded,
 } from './wire';
 export {
+  MAX_FILE_BYTES,
   MAX_UPLOAD_BYTES,
   PROTOCOL,
   readTermFrame,

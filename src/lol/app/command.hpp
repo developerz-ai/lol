@@ -5,9 +5,11 @@
 #include <expected>
 #include <filesystem>
 #include <functional>
+#include <optional>
 #include <span>
 #include <stop_token>
 #include <string>
+#include <vector>
 
 namespace lol::app {
 
@@ -24,13 +26,15 @@ class SecretEnv;
 // a `grace` the stop asks the group to end first (TERM), and what it printed until then is the
 // result; without one it is killed at once. `secrets`: the env vars the command does not get, as of
 // its start: a project's setup script, a git hook or a command file's `!cmd` is not lol's code.
-// `out_cap`: how much of its stdout is kept, for a caller that needs all of a long list.
+// `out_cap`: how much of its stdout is kept, for a caller that needs all of a long list. `env`: its
+// whole environment (KEY=VALUE), in place of lol's less `secrets`.
 struct CommandOwner {
     std::stop_token stop{};
     ProcessGuard* guard = nullptr;
     std::chrono::milliseconds grace{};
     const SecretEnv* secrets = nullptr;
     std::size_t out_cap = kOutputCap;
+    std::optional<std::vector<std::string>> env{};
 };
 
 struct CommandResult {

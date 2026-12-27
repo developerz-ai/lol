@@ -238,7 +238,11 @@ export function Switcher(props: {
               <span class={styles.more}>{target().more}</span>
               <span class={styles.on}>{target().on}</span>
               <Show when={target().kind === 'session' ? deck.session(target().id) : undefined}>
-                {(session) => <SessionStateView session={session()} short />}
+                {(session) => (
+                  <span class={styles.state}>
+                    <SessionStateView session={session()} short />
+                  </span>
+                )}
               </Show>
             </button>
           )}

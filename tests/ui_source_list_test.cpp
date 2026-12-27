@@ -361,7 +361,7 @@ TEST_CASE("ui source list: no row is wider than the terminal, nor drives it", "[
 TEST_CASE("ui model picker: on a screen, with keys typed ahead of it", "[ui]") {
     test::VtSink sink{16, 80};
     Screen on{sink, {.size = {.rows = 16, .cols = 80}, .style = {}, .sync = false}};
-    REQUIRE(on.open(1));
+    REQUIRE(on.open());
     const auto all = models();
     // In one read: open ChatGPT, then the better of its models.
     test::ScriptedKeys keys{{{key(KeyKind::up), key(KeyKind::enter), key(KeyKind::enter)}}};

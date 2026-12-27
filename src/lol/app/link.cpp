@@ -398,8 +398,8 @@ void Link::on_compact(std::string_view agent, std::int64_t before, std::int64_t 
     after_text_of(agent, [&] { json_.on_compact(agent, before, after); });
 }
 
-void Link::on_park(std::chrono::system_clock::time_point until) {
-    after_all([&] { json_.on_park(until); });
+void Link::on_park(const provider::Park& park) {
+    after_all([&] { json_.on_park(park); });
 }
 
 void Link::on_wait(std::string_view provider,

@@ -15,7 +15,7 @@ test("one of the user's own tmux is closed, and off the list though an older loo
   await sessions.end(id, began);
   expect(sessions.list().map(({ goal }) => goal)).toEqual(["it's my work"]);
   expect(await box.sshd.shell(`tmux list-sessions -F '#{session_name}'`)).toBe("it's my work\n");
-  const other = { path: '/', cmd: 'bash' };
+  const other = { path: '/', cmd: 'bash', says: null };
   const both = [
     { ...other, name: "it's", began },
     { ...other, name: "it's my work", began: work?.startedAt ?? 0 },
@@ -45,7 +45,7 @@ test('another one that took the name since is left alone, before the next look a
   // Whoever does not say which one is meant ends none: a page that only left it, for one.
   await expect(sessions.end(id)).rejects.toThrow('left alone');
   await box.sshd.shell('tmux kill-session -t =work; tmux new-session -d -s work');
-  const other = { name: 'work', path: '/', cmd: 'bash' };
+  const other = { name: 'work', path: '/', cmd: 'bash', says: null };
   sessions.hear({ t: 'others', list: [{ ...other, began }] });
   await sessions.end(id, began);
   expect(await names()).toBe('keep\nwork\n');

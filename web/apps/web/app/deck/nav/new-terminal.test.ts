@@ -1,7 +1,7 @@
-import { expect, test } from 'bun:test';
+import { afterEach, describe, expect, test } from 'bun:test';
 import type { Box, Session } from '@web/protocol';
-import { placeOfShell, shellHere } from './new-terminal';
-import type { Place } from './place';
+import { createOpener, placeOfShell, shellHere } from './new-terminal';
+import { linkOf, type Place } from './place';
 
 const session = (id: string, more: Partial<Session> = {}): Session =>
   ({ id, box: 'r/a', kind: 'lol', beside: null, dir: '/srv/shop', ...more }) as Session;
@@ -59,4 +59,113 @@ test('a shell beside a task is on the page of the task', () => {
   const [, beside, own] = SESSIONS as [Session, Session, Session];
   expect(placeOfShell(beside)).toEqual({ at: 'session', session: 'r/1', tab: 'r/2' });
   expect(placeOfShell(own)).toEqual({ at: 'session', session: 'r/3' });
+});
+
+describe('opening one', () => {
+  const world = () => {
+    let place: Place = { at: 'box', box: 'home/b1' };
+    let sheet: unknown;
+    const did: unknown[] = [];
+    const answers: { ok: (shell: unknown) => void; no: (error: Error) => void }[] = [];
+    const opener = createOpener(
+      {
+        session: () => undefined,
+        box: () => ({ state: 'online' }),
+        boxIds: () => ['home/b1', 'home/b2'],
+        call: (at: string, name: string) =>
+          new Promise((ok, no) => {
+            did.push([name, at]);
+            answers.push({ ok, no });
+          }),
+      } as never,
+      {
+        place: () => place,
+        sheet: () => sheet,
+        close: () => undefined,
+        open: (next: { name: string }) => did.push(['sheet', next.name]),
+        go: (to: Place) => did.push(['go', linkOf(to)]),
+      } as never,
+      { fail: (error) => did.push(['fail', (error as Error).message]) },
+    );
+    put('document', { activeElement: { focus: () => did.push(['focus']) } });
+    return {
+      opener,
+      did,
+      answers,
+      goes: (to: Place) => {
+        place = to;
+      },
+      writes: () => {
+        sheet = { name: 'start' };
+      },
+    };
+  };
+  const undo: (() => void)[] = [];
+  afterEach(() => {
+    for (const each of undo.splice(0)) each();
+  });
+  const put = (name: string, value: unknown): void => {
+    const was = Object.getOwnPropertyDescriptor(globalThis, name);
+    undo.push(() => {
+      if (was === undefined) Reflect.deleteProperty(globalThis, name);
+      else Object.defineProperty(globalThis, name, was);
+    });
+    Object.defineProperty(globalThis, name, { value, configurable: true });
+  };
+  const shell = { id: 'home/s9', beside: null };
+
+  test('goes to it once it is there, and a second press meanwhile opens no other', async () => {
+    const { opener, did, answers } = world();
+    opener.open();
+    await Bun.sleep(0);
+    expect(opener.opening()).toBe('home/b1');
+    opener.open();
+    expect(answers).toHaveLength(1);
+    answers[0]?.ok(shell);
+    await Bun.sleep(0);
+    expect(did).toEqual([
+      ['session.start', 'home/b1'],
+      ['go', '#/session/home/s9'],
+    ]);
+    expect(opener.opening()).toBeUndefined();
+  });
+
+  test('whoever went on, or writes in a sheet, is not called back', async () => {
+    for (const leave of ['goes', 'writes'] as const) {
+      const it = world();
+      it.opener.open();
+      if (leave === 'goes') it.goes({ at: 'settings' });
+      else it.writes();
+      it.answers[0]?.ok(shell);
+      await Bun.sleep(0);
+      expect(it.did).toEqual([['session.start', 'home/b1']]);
+    }
+  });
+
+  test('a refusal is said, and the focus is where it was', async () => {
+    const { opener, did, answers } = world();
+    opener.open('home/b2');
+    answers[0]?.no(new RangeError('full'));
+    await Bun.sleep(0);
+    expect(did).toEqual([['session.start', 'home/b2'], ['fail', 'full'], ['focus']]);
+  });
+
+  test('with several servers and none in view it asks which', () => {
+    const { opener, did, goes } = world();
+    goes({ at: 'fleet' });
+    opener.open();
+    expect(did).toEqual([['sheet', 'switch']]);
+  });
+
+  test('a letter is the terminal’s in front, for as long as there is one', () => {
+    const { opener } = world();
+    expect(opener.take()).toBe(false);
+    const first = opener.serve(() => true);
+    expect(opener.take()).toBe(true);
+    const second = opener.serve(() => true);
+    first(); // the one before leaves later than the next one comes
+    expect(opener.take()).toBe(true);
+    second();
+    expect(opener.take()).toBe(false);
+  });
 });

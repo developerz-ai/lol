@@ -96,9 +96,7 @@ function Relay(props: { readonly relay: RelayLink }): JSX.Element {
       </Show>
       <ul class={styles.rows}>
         <For each={boxes()} keyed={(box) => box.id}>
-          {(box, index) => (
-            <Server box={box()} at={index()} of={boxes().length} online={online()} />
-          )}
+          {(box) => <Server box={box()} online={online()} />}
         </For>
       </ul>
       <Show when={online()}>
@@ -165,30 +163,15 @@ function Rename(props: { readonly relay: RelayLink; readonly onClose: () => void
 
 function Server(props: {
   readonly box: Box;
-  readonly at: number;
-  readonly of: number;
   /** Whether its relay can be told anything. */
   readonly online: boolean;
 }): JSX.Element {
   const t = useT();
   const deck = useDeck();
-  const toast = useToast();
   const [over, setOver] = createSignal<'edit' | 'remove' | undefined>();
-  const move = (order: number): void =>
-    void deck.call(props.box.id, 'box.edit', { box: props.box.id, order }).catch(toast.fail);
   const remove = () => deck.call(props.box.id, 'box.remove', { box: props.box.id });
   const items = (): readonly MenuItem[] => [
     { label: t('deck.edit.title'), onSelect: () => setOver('edit') },
-    {
-      label: t('setup.server.up'),
-      disabled: props.at === 0,
-      onSelect: () => move(props.at - 1),
-    },
-    {
-      label: t('setup.server.down'),
-      disabled: props.at === props.of - 1,
-      onSelect: () => move(props.at + 1),
-    },
     { label: t('setup.server.remove'), danger: true, onSelect: () => setOver('remove') },
   ];
   return (

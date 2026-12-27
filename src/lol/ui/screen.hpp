@@ -30,6 +30,10 @@
 // Every update is one write() wrapped in synchronized output, so the editor's own writes never
 // interleave with it. The frame repaints at most every `min_frame` (10 Hz), and of a row only the
 // columns that changed: a terminal drops the mouse's selection once a cell under it is written.
+//
+// No row is ever named by its number on the screen: the terminal moves its rows when the window
+// changes, and says so later. Every place is counted from the cursor, which stays on its character,
+// so what lol writes for a window that is gone still lands in the live area, not in the scrollback.
 namespace lol::ui {
 
 struct Size {
@@ -71,6 +75,9 @@ public:
     // How often lol was stopped (`kill -STOP`) while another program, the shell, could write to the
     // terminal, and went on: each time the cursor is where that one left it.
     [[nodiscard]] virtual std::size_t taken() const { return 0; }
+
+    // How often the window was said to change its size: also back to the one it had.
+    [[nodiscard]] virtual std::size_t resizes() const { return 0; }
 };
 
 // What a print is: lines that do not belong together have a blank row between them.
@@ -94,11 +101,15 @@ public:
         std::string prompt_marker = "❯ "; // what the line editor draws before the input
         bool sync = true;                 // wrap updates in ESC[?2026h … ESC[?2026l
         bool wraps_anew = true; // a narrower window wraps its rows, else it cuts them (links.hpp)
-        bool asks = true;       // the line editor hands on what the terminal answers (cursor_at)
+        bool asks = true;       // the terminal answers what it is asked (`ESC [ 6 n`)
         // false: a terminal that knows no escape codes (`TERM=dumb`). It gets lines, one under the
         // other: what is printed, a question and a picker, and none of what changes in place.
         bool live = true;
         std::chrono::milliseconds min_frame{100};
+        // Nothing is drawn before the window kept its size for `rest`: tmux wraps its rows at once,
+        // and tells the size up to 250 ms later. One that never rests is drawn after `at_most`.
+        std::chrono::milliseconds rest{300};
+        std::chrono::milliseconds at_most{2000};
         Links links{}; // of the lines in the scrollback
     };
 
@@ -114,13 +125,12 @@ public:
     ~Screen();
 
     // Takes over the bottom of the terminal, from the cursor's row on: everything below it is
-    // assumed blank. `cursor_row` is 1-based; nullopt when the terminal was asked and has not
-    // answered yet (cursor_at).
-    [[nodiscard]] std::expected<void, Error> open(std::optional<std::size_t> cursor_row);
+    // assumed blank.
+    [[nodiscard]] std::expected<void, Error> open();
     [[nodiscard]] std::expected<void, Error> close();
 
     // Appends lines to the scrollback, above the live area. Immediate (not rate-limited); before
-    // open() they wait for it.
+    // open() they wait for it, and while the window changes its size for a tick().
     [[nodiscard]] std::expected<void, Error> print(std::span<const std::string> lines,
                                                    Voice voice = Voice::plain);
 
@@ -152,7 +162,8 @@ public:
     // editor had the terminal, or that was behind. The next one is due after `min_frame`.
     [[nodiscard]] bool owes_frame() const;
 
-    // Paints pending changes now (pickers, the final frame).
+    // Paints pending changes now (pickers, the final frame). This and all that follows wait while
+    // the window changes its size (Options::rest).
     [[nodiscard]] std::expected<void, Error> paint_now();
 
     // Not on a terminal that is not live: it may show the character.
@@ -174,8 +185,6 @@ public:
                                                                  std::size_t rows);
     // It did: there are `rows` now, which get exactly that room, and its cursor is there in them.
     [[nodiscard]] std::expected<void, Error> editor_drew(std::size_t rows, Cell cursor);
-    // The terminal's answer (1-based) to where the cursor is.
-    void cursor_at(std::size_t row);
     // Whether the whole of `input` has room on the prompt.
     [[nodiscard]] bool fits_input(std::string_view input) const;
 
@@ -209,7 +218,8 @@ private:
 
     [[nodiscard]] Fit fit() const;
     [[nodiscard]] std::size_t max_block_rows() const;
-    [[nodiscard]] Input input_rows(std::string_view input, std::size_t laid) const;
+    [[nodiscard]] Input
+    input_rows(std::string_view input, std::size_t laid, std::size_t cols) const;
     [[nodiscard]] std::vector<std::string> live_rows(std::span<const std::string> preview,
                                                      std::size_t block,
                                                      std::span<const std::string> frame) const;
@@ -226,14 +236,29 @@ private:
     [[nodiscard]] std::expected<void, Error> redraw(std::span<const std::string> committed,
                                                     Cursor cursor);
     // The same with the rows under the preview left alone but for the frame's changed ones: they
-    // move, by scrolling and insert-line. redraw() when the input takes more rows or fewer.
+    // move, by scrolling and insert-line. redraw() when the input takes more rows or fewer, and
+    // after a resize.
     [[nodiscard]] std::expected<void, Error> update(std::span<const std::string> committed);
     [[nodiscard]] std::expected<void, Error> paint_locked();
     [[nodiscard]] Size window() const;
-    // Whether the window changed size since the last look, or another program had the terminal:
-    // then redraw() has to be next, as it takes note of where the cursor went.
-    bool resized();
-    bool taken();
+
+    // What the terminal says of the window: its size, and how often that changed.
+    struct Told {
+        Size size;
+        std::size_t changes = 0;
+
+        friend bool operator==(const Told&, const Told&) = default;
+    };
+
+    // Whether the window changed since the live area was drawn, so that nothing may be yet. When
+    // another program had the terminal the live area begins anew, and may.
+    bool moving();
+    void taken();
+    // Whether the live area may be drawn at `now`. After a change redraw() has to be next: this
+    // takes note of the new size and of where the cursor went with it.
+    bool rested(std::chrono::steady_clock::time_point now);
+    // Waits for that, with the lock released.
+    void await_rest(std::unique_lock<std::mutex>& lock);
     [[nodiscard]] std::expected<void, Error> give_rows(std::size_t rows);
     // Nobody but this thread writes until lent_ is false again; waits, with the lock released, for
     // the terminal to take what is written so far.
@@ -259,13 +284,13 @@ private:
     Options options_;
     bool open_ = false;
     bool closed_ = false;
-    // Whether the rows the live area is in are known. After a resize they are not, as terminals
-    // wrap, drop and pull back rows each in their way: until the terminal says where the cursor is,
-    // everything is drawn from there.
-    bool placed_ = false;
+    bool moving_ = false; // the window changed since the live area was drawn, for options_.size
     // Another program wrote to the terminal: the next redraw() starts at the cursor, on what may
     // still stand there and below.
     bool over_other_ = false;
+    Told told_;                                                        // at the last look
+    std::optional<std::chrono::steady_clock::time_point> still_since_; // the last change
+    std::optional<std::chrono::steady_clock::time_point> moving_since_;
     std::size_t taken_ = 0;            // Sink::taken() at the last look
     std::vector<std::string> waiting_; // printed before open(), or while the terminal is lent_
     Voice last_ = Voice::plain;        // of the last print
@@ -274,15 +299,12 @@ private:
     std::string appended_;             // what append_frame() said last
 
     // Geometry of what is on screen now.
-    std::size_t blank_below_ = 0; // when placed: blank rows under the live area
     std::size_t drawn_height_ = 0;
     std::size_t drawn_block_top_ = 0; // offset of the prompt block inside the live area
     std::size_t drawn_block_ = 0;     // its input rows
     // How far the cursor is below the live area's first row, when it is not where cursor_down()
     // says: after a resize, and around the editor's time. The next redraw() takes it.
     std::optional<std::size_t> cursor_down_;
-    std::size_t asked_ = 0;      // answers the terminal still owes
-    std::size_t asked_down_ = 0; // cursor_down() when it was last asked
     std::vector<std::string> drawn_frame_;
     std::vector<std::string> drawn_preview_;
 
@@ -292,6 +314,7 @@ private:
     std::size_t held_ = 0; // of its rows, those the list leaves
     CommandList list_;
     bool input_active_ = false;
+    bool cuts_ = false;   // a row of the input that is longer than the window is cut, not wrapped
     bool lent_ = false;   // the editor writes, or is about to
     bool unsaid_ = false; // it will not say when it is done
     bool rings_ = false;  // the bell, meanwhile

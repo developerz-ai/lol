@@ -4,9 +4,14 @@ import type {
   Ask,
   Box,
   Care,
+  ChangedFile,
+  ChangedFiles,
+  Cpu,
   Defaults,
   Dir,
   Facts,
+  FileEntry,
+  FileList,
   Me,
   Meter,
   Pr,
@@ -128,7 +133,9 @@ export const box = row<Box>(
         lol: orNull(text),
         gh: orNull(text),
       },
-      {},
+      {
+        cpu: row<Cpu>({ model: text, cores: amount, threads: amount, mhz: orNull(amount) }, {}),
+      },
     ),
   },
 );
@@ -197,6 +204,20 @@ export const sample = row<Sample>(
   {},
 );
 export const dir = row<Dir>({ path: text, name: text, branch: orNull(text), usedAt: moment }, {});
+
+export const fileList = row<FileList>(
+  {
+    dir: text,
+    entries: list(row<FileEntry>({ name: text, kind: oneOf('dir', 'file'), size: amount }, {})),
+    more: flag,
+  },
+  {},
+);
+const changedFile = row<ChangedFile>(
+  { path: text, name: text, state: oneOf('new', 'changed', 'gone') },
+  {},
+);
+export const changedFiles = row<ChangedFiles>({ files: list(changedFile), more: flag }, {});
 
 export const todo = list(
   row<TodoItem>({ text, state: oneOf('pending', 'in_progress', 'done', 'dropped') }, { pr: text }),

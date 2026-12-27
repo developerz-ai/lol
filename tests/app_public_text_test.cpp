@@ -72,6 +72,9 @@ TEST_CASE("public text: a log line keeps what helps", "[app]") {
           "saving messages: lol.db is busy: database is locked");
     CHECK(shown("listing mar: mar/opus-1: 429 slow down, jane") == "listing … HTTP 429 …");
     CHECK(shown("update check: GET https://x.test/a: HTTP 503") == "update check: … HTTP 503");
+    CHECK(shown("update: /home/user/bin/lol update: exit 1: lol: SHA256SUMS of v1.12.0 is not "
+                "signed by the lol release key") ==
+          "update: … is not signed by the lol release key");
     CHECK(shown("guard: " + std::generic_category().message(ENOSPC)) ==
           "guard: " + std::generic_category().message(ENOSPC));
     CHECK(shown("maintenance: database disk image is malformed") ==

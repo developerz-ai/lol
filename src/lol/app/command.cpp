@@ -244,14 +244,15 @@ std::expected<CommandResult, std::string> run_command(std::span<const std::strin
 
     const auto exe = argv[0].contains('/') ? argv[0] : tools::find_program(argv[0]).string();
     const auto watch = guard_watch(owner.guard);
-    const auto started = exe.empty() ? std::unexpected(ENOENT)
-                                     : proc::spawn({.exe = exe,
-                                                    .argv = {argv.begin(), argv.end()},
-                                                    .env = child_env(owner.secrets),
-                                                    .cwd = cwd.string(),
-                                                    .out = out_write.get(),
-                                                    .err = err_write.get()},
-                                                   watch);
+    const auto started =
+        exe.empty() ? std::unexpected(ENOENT)
+                    : proc::spawn({.exe = exe,
+                                   .argv = {argv.begin(), argv.end()},
+                                   .env = owner.env ? *owner.env : child_env(owner.secrets),
+                                   .cwd = cwd.string(),
+                                   .out = out_write.get(),
+                                   .err = err_write.get()},
+                                  watch);
     if (!started) {
         return std::unexpected(errno_text(std::format("spawn {}", argv[0]), started.error()));
     }

@@ -5,6 +5,7 @@ import { refuse } from '../../problem';
 import type { Notes } from '../port';
 import { type Probe, startProbe, TOO_LOUD } from '../probe';
 import { Sessions } from '../sessions';
+import { quote } from '../ssh/command';
 import { testLine } from './line';
 import fakeLol from './lol.sh' with { type: 'text' };
 import { type Sshd, type SshdOptions, startSshd } from './sshd';
@@ -28,6 +29,8 @@ export interface TestBox extends AsyncDisposable {
   /** Waits until the session is so, and gives it. */
   until(id: string, state: SessionState | ((session: Session) => boolean)): Promise<Session>;
   untilGone(id: string): Promise<void>;
+  /** The probe looks at everything, as it does by itself every ten seconds. */
+  all(): void;
   /** A second relay: nothing in memory, the same box. */
   again(): Promise<Sessions>;
 }
@@ -117,6 +120,7 @@ export const startBox = async (
         waiting.add(check);
         check();
       }),
+    all: () => probes.at(-1)?.all(),
     again: async () => {
       for (const probe of probes.splice(0)) probe.close();
       return watch();
@@ -129,3 +133,7 @@ export const startBox = async (
   Object.assign(box, { sessions: await watch() });
   return box;
 };
+
+/** Types a line into a shell, as somebody does. */
+export const type = (box: TestBox, id: string, line: string): Promise<string> =>
+  box.sshd.shell(`tmux -L lol send-keys -t ${id.split('.')[1]} ${quote(line)} Enter`);

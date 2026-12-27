@@ -165,4 +165,39 @@ refused run --lol /bin/true --slow 1e20
 if "$bench_harness" run --lol /bin/false --only startup_ms --runs 1 --out "$tmp/false.json" 2>/dev/null; then
   fail "a failing lol -v was measured as a success"
 fi
+# bench/beside.py: a program is measured from its start to its answer, and one that shows no prompt
+# is an error, not a number.
+cat >"$tmp/typed" <<'FAKE'
+#!/usr/bin/env python3
+import os, sys, time, urllib.request
+def ask(line):
+    urllib.request.urlopen(os.environ["ANTHROPIC_BASE_URL"] + "/v1/messages", line.encode()).read()
+if sys.argv[1:] == ["--version"]:
+    sys.exit(print("typed 1.0"))
+if sys.argv[-1].startswith("LINE"):
+    ask(sys.argv[-1])
+else:
+    ask(input("❯ "))
+    print("beside-answer", flush=True)
+time.sleep(60)
+FAKE
+chmod +x "$tmp/typed"
+beside() { bench/beside.py --lol "$1" --claude '' --codex '' --runs 1 --settle 0 --json >"$tmp/beside.json" 2>"$tmp/beside.log"; }
+beside "$tmp/typed" || { cat "$tmp/beside.log" >&2; fail "beside.py against a program that answers"; }
+python3 -c '
+import json, sys
+[row] = json.load(open(sys.argv[1]))
+low = [m for m in ("version", "asked", "prompt", "idle", "used") if not row[m] > 0]
+sys.exit(f"not above 0: {low}" if low or row["size"] != 0 else 0) # a script of some lines: 0.0 MiB
+' "$tmp/beside.json" || fail "beside.py's numbers of a program that answers"
+sed 's/print("beside-answer", flush=True)/&; time.sleep(0.5); sys.exit()/' "$tmp/typed" >"$tmp/leaves"
+chmod +x "$tmp/leaves"
+if beside "$tmp/leaves"; then fail "the memory of a program that is gone was measured"; fi
+grep -q "ended before its memory" "$tmp/beside.log" || { cat "$tmp/beside.log" >&2; fail "a program that is gone not reported as such"; }
+sed -i 's/❯/$/' "$tmp/typed"
+sed -i 's/^    ask(input/    sys.exit(3); ask(input/' "$tmp/typed"
+if beside "$tmp/typed"; then fail "a program without a prompt was measured"; fi
+grep -q "no prompt" "$tmp/beside.log" || { cat "$tmp/beside.log" >&2; fail "no prompt not reported as such"; }
+if beside /bin/false; then fail "a program that fails --version was measured"; fi
+grep -q "no --version" "$tmp/beside.log" || { cat "$tmp/beside.log" >&2; fail "no --version not reported as such"; }
 echo "bench/selftest: green"

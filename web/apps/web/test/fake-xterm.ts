@@ -13,7 +13,13 @@ export class FakeTerminal {
     active: {
       type: 'normal',
       viewportY: 100,
-      getLine: (row: number) => ({ translateToString: () => this.lines[row] ?? '' }),
+      baseY: 100,
+      cursorX: 0,
+      cursorY: 0,
+      getLine: (row: number) => ({
+        translateToString: (_trim = false, from = 0, to?: number) =>
+          (this.lines[row] ?? '').slice(from, to),
+      }),
     },
   };
   readonly textarea = { setAttribute: (name: string, value: string) => (this.field[name] = value) };
@@ -37,6 +43,7 @@ export class FakeTerminal {
   /** What the page's own keys are asked first. */
   key: (event: KeyboardEvent) => boolean = () => true;
   readonly #data: Listener[] = [];
+  readonly #pictures: (() => void)[] = [];
 
   constructor(options: ITerminalOptions) {
     this.options = options;
@@ -57,6 +64,13 @@ export class FakeTerminal {
     this.#data.push(listener);
   }
   onBinary(): void {}
+  onRender(listener: () => void): void {
+    this.#pictures.push(listener);
+  }
+  /** Drawn anew: scrolled, for one. */
+  render(): void {
+    for (const listener of this.#pictures) listener();
+  }
   attachCustomKeyEventHandler(run: (event: KeyboardEvent) => boolean): void {
     this.key = run;
   }
@@ -96,6 +110,8 @@ export interface FakeXterm {
   readonly terminals: FakeTerminal[];
   /** The room each has; `undefined`: it cannot tell. */
   room: { cols: number; rows: number } | undefined;
+  /** The room with a graphics card, whose letters are whole pixels wide; unset: the same. */
+  drawn: { cols: number; rows: number } | undefined;
   /** Whether the page gets a graphics card. */
   card: boolean;
   /** How many draw with the graphics card now. */
@@ -111,7 +127,12 @@ export const fakeXterm = (): FakeXterm => {
   const terminals: FakeTerminal[] = [];
   const lost: (() => void)[] = [];
   const links: ((event: null, link: string) => void)[] = [];
-  const fake = { room: { cols: 100, rows: 30 } as FakeXterm['room'], card: true, cards: 0 };
+  const fake = {
+    room: { cols: 100, rows: 30 } as FakeXterm['room'],
+    drawn: undefined as FakeXterm['drawn'],
+    card: true,
+    cards: 0,
+  };
   const module = {
     Terminal: class extends FakeTerminal {
       constructor(options: ITerminalOptions) {
@@ -120,7 +141,7 @@ export const fakeXterm = (): FakeXterm => {
       }
     },
     FitAddon: class {
-      proposeDimensions = () => fake.room;
+      proposeDimensions = () => (fake.cards > 0 ? (fake.drawn ?? fake.room) : fake.room);
     },
     Unicode11Addon: class {},
     WebLinksAddon: class {

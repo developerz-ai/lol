@@ -120,6 +120,15 @@ constexpr std::string_view kPragmas = "PRAGMA journal_mode = WAL;"
                                       // rows a table instead of reading all.
                                       "PRAGMA analysis_limit = 400;";
 
+std::unexpected<Error> newer_schema(const fs::path& path, int version) {
+    return fail(Code::newer_schema,
+                std::format("{} has schema v{}, this lol knows up to v{}",
+                            path.string(),
+                            version,
+                            schema_version()),
+                "lol update");
+}
+
 Result<void> migrate(SQLite::Database& db, const fs::path& path) {
     const auto steps = detail::migrations();
     const auto latest = static_cast<int>(steps.size());
@@ -134,11 +143,7 @@ Result<void> migrate(SQLite::Database& db, const fs::path& path) {
         SQLite::Transaction txn(db, SQLite::TransactionBehavior::IMMEDIATE);
         const int version = db.execAndGet("PRAGMA user_version").getInt();
         if (version > latest) {
-            return fail(
-                Code::newer_schema,
-                std::format(
-                    "{} has schema v{}, this lol knows up to v{}", path.string(), version, latest),
-                "lol update");
+            return newer_schema(path, version);
         }
         if (version == latest) {
             txn.commit();
@@ -308,6 +313,15 @@ Result<void> Db::exec(std::string_view sql) {
 
 Result<int> Db::user_version() {
     return detail::guard([&] { return impl_->db.execAndGet("PRAGMA user_version").getInt(); });
+}
+
+Result<void> Db::opens_again() {
+    const auto version = user_version();
+    if (!version) {
+        return std::unexpected(version.error());
+    }
+    return *version > schema_version() ? Result<void>{newer_schema(path(), *version)}
+                                       : Result<void>{};
 }
 
 const fs::path& Db::path() const {

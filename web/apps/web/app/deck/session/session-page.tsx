@@ -3,7 +3,7 @@
 import type { JSX } from '@solidjs/web';
 import { iconX } from '@ultimat3/ui/icons/x';
 import type { Session } from '@web/protocol';
-import { createMemo, createSignal, Show } from 'solid-js';
+import { createMemo, createSignal, onSettled, Show } from 'solid-js';
 import { useNav } from '../nav/nav';
 import type { SessionTab } from '../nav/place';
 import { linkOf } from '../nav/place';
@@ -61,6 +61,7 @@ export function SessionPage(props: SessionPageProps): JSX.Element {
   let agent: AgentHandle | undefined;
   let desk: DeskHandle | undefined;
   const session = createMemo(() => deck.session(id));
+  onSettled(() => deck.look(id));
   /** The relay has not said yet what there is. */
   const early = (): boolean => {
     const state = deck.relayOf(id)?.state();

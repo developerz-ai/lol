@@ -68,6 +68,7 @@ own_scope
 # bash would write "Killed", with its command line, on the screen of one that was.
 exec 5>&2 2>/dev/null
 if [[ $(<"$d/kind") == shell ]]; then
+  [[ ! -s $d/hello ]] || { printf '\e[2m%s\e[0m\n' "$(<"$d/hello")" && rm -f "$d/hello"; }
   "${scope[@]}" "$SHELL" -l 2>&5 5>&-
 else
   shell=$SHELL

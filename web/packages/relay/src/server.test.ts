@@ -162,6 +162,19 @@ test('boxes: added once, edited, moved, watched by any page, removed', async () 
   expect(world.ssh.at(a.id).calls.at(-1)).toBe('open {}');
   await page.ask('box.dirs', { box: a.id });
   await page.ask('box.clone', { box: a.id, repo: 'acme/shop' });
+  await page.ask('files.list', { box: a.id, dir: '/w' });
+  await page.ask('files.changed', { box: a.id, dir: '/w' });
+  const { stamp } = await page.ask('files.read', { box: a.id, path: '/w/a' });
+  await page.ask('files.write', { box: a.id, path: '/w/a', text: 'secret words', stamp });
+  expect(world.ssh.at(a.id).calls.slice(-4)).toEqual([
+    'files.list "/w"',
+    'files.changed "/w"',
+    'files.read "/w/a"',
+    'files.write "/w/a"',
+  ]);
+  expect(world.logs.join('\n')).not.toContain('secret words');
+  const wrong = { box: a.id, path: '/w/a', text: '', stamp: 'none' };
+  expect((await page.refused('files.write', wrong)).code).toBe('invalid');
   await page.ask('box.reclaim', { box: a.id });
   expect(await page.ask('box.clean', { box: a.id, ids: ['x'] })).toEqual({ freed: 7 });
   expect(await page.ask('box.github', { box: a.id })).toMatchObject({ code: 'AB-CD' });

@@ -139,17 +139,10 @@ export const fakeRelays = (parts: {
         parts.setBoxes((all) => all.filter((each) => each.id !== id));
         return null;
       },
-      'box.edit': ({ box: id, name, limit, order }) => {
+      'box.edit': ({ box: id, name, limit }) => {
         const old = parts.boxes().find((each) => each.id === id) as Box;
         const edited = { ...old, name: name ?? old.name, limit: limit ?? old.limit };
-        parts.setBoxes((all) => {
-          const others = all.filter((each) => each.id !== id);
-          const place = order ?? all.findIndex((each) => each.id === id);
-          return [...others.slice(0, place), edited, ...others.slice(place)].map((each, index) => ({
-            ...each,
-            order: index,
-          }));
-        });
+        parts.setBoxes((all) => all.map((each) => (each.id === id ? edited : each)));
         return edited;
       },
       'provider.set': ({ name, url, key, sort }, at) => {

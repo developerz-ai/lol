@@ -4,6 +4,7 @@
 import type { JSX } from '@solidjs/web';
 import type { IconGlyph } from '@ultimat3/ui';
 import { iconColumns2 } from '@ultimat3/ui/icons/columns-2';
+import { iconFolder } from '@ultimat3/ui/icons/folder';
 import { iconKeyboard } from '@ultimat3/ui/icons/keyboard';
 import { iconPlus } from '@ultimat3/ui/icons/plus';
 import { iconRows2 } from '@ultimat3/ui/icons/rows-2';
@@ -210,6 +211,8 @@ export function Desk(props: DeskProps): JSX.Element {
       case 'split':
         if (roomy()) void desk.split(shortcut.way);
         return true;
+      case 'files':
+        return files();
       case 'grow':
         desk.grow(shortcut.by);
         return true;
@@ -220,6 +223,14 @@ export function Desk(props: DeskProps): JSX.Element {
         return false;
     }
   });
+
+  /** Of the folder the one in front is in; answers whether there is one. */
+  const files = (): boolean => {
+    const session = known(desk.front() ?? 'agent');
+    if (session === undefined) return false;
+    nav.open({ name: 'files', box: session.box, dir: session.dir });
+    return true;
+  };
 
   const Split = (one: {
     readonly way: Way;
@@ -271,6 +282,13 @@ export function Desk(props: DeskProps): JSX.Element {
               {t('term.panes.down')}
             </Split>
           </Show>
+          <IconButton
+            small
+            icon={iconFolder}
+            label={t('deck.files.title')}
+            keys="alt+shift+f"
+            onClick={files}
+          />
           <IconButton
             small
             icon={iconKeyboard}

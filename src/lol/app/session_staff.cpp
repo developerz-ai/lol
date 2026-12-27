@@ -7,6 +7,7 @@
 #include "lol/store/kv.hpp"
 #include "lol/store/sessions.hpp"
 #include "lol/tools/mcp/config.hpp"
+#include "lol/ui/sources.hpp"
 
 #include <boost/json/serialize.hpp>
 
@@ -672,6 +673,16 @@ std::optional<double> Session::price(std::string_view model_ref,
 
 std::int64_t Session::context_window(std::string_view model_ref) const {
     return hub_->known_limits(model_ref).window;
+}
+
+RunBoard::Served Session::served(std::string_view model_ref) const {
+    RunBoard::Served out{.window = context_window(model_ref)};
+    if (const auto ref = split_ref(model_ref)) {
+        if (const auto info = catalog_->find(ref->provider, ref->model)) {
+            out.by = ui::served_by(info->billing, info->source);
+        }
+    }
+    return out;
 }
 
 } // namespace lol::app

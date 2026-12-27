@@ -20,7 +20,7 @@ export interface StageProps {
   readonly at: string;
   readonly scene?: SceneName;
   /** A sheet that lies over it. */
-  readonly sheet?: 'start' | 'add-box' | 'switch' | 'keys';
+  readonly sheet?: 'start' | 'add-box' | 'switch' | 'side' | 'keys';
 }
 
 /** What a test gets to hold: it is called with the stage before anything is drawn. */

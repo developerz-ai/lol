@@ -37,7 +37,7 @@ A piece of your ssh config works too. The relay signs in with an SSH key it made
 |---|---|
 | Tools | installs what is missing of tmux, git, curl, ripgrep and gh |
 | Memory | a swap file of 2 to 8 GB where there is no swap, and earlyoom, which ends the program that eats the memory before the server hangs |
-| lol | installs or updates it |
+| lol | installs it, and keeps it up to date: it looks once a day |
 | Providers | writes your providers into `~/.lol/config.toml`, between two marks. What you wrote there yourself stays, and wins over an entry of the same name from here |
 | GitHub | signs `gh` in: as on another server of yours, or with a code you type at GitHub |
 | Folder for work | `~/workspace` |
@@ -47,7 +47,7 @@ Tools and Memory need root, or `sudo` without a password. Without it, the page s
 **4. Add a provider**: a key, a router you sign in to, or any address that speaks one of the APIs lol knows, one on the server itself too. The relay checks it at once and gives it to all your servers. From then on the page shows only the end of a key.
 
 ## Give it work
-**New task**: pick a server and a folder, or write `org/repo` to clone one, and say what to do. It is a `/goal`: lol works until it is done and checked. As a **Message** it answers and stops. You can close the page: it goes on.
+**New task**: pick a server and a folder, or write `org/repo` to clone one, and say what to do. It is a `/goal`: lol works until it is done and checked. As a **Message** it answers and stops. Type into the server or the model to find one. You can close the page: it goes on.
 
 A server works on two tasks at a time. The next one waits in line and starts by itself. The limit is a setting of each server, but memory runs out long before your models do.
 
@@ -55,12 +55,18 @@ A task's page shows what lol says and does, its questions as buttons, and at the
 
 **Yellow means it needs you**: a question, a finished task you have not looked at, or something only you can fix. Nothing else is yellow.
 
-**The sidebar** has what waits for you on top, then every server with what is on it: each task with how far it is, each terminal by the program that runs in it. Each online server has two buttons: the terminal opens a shell there, and **+** opens the new lol task dialog. Terminals that stand side by side are held together by a line. The cross on a terminal's row closes it, also from another page. Home and End jump to the ends of the list. The arrow folds a server, and the button beside **Switch** folds the sidebar. The numbered links take you to servers in list order; hover for their names.
+**The sidebar** has what waits for you on top, then every server by name, with its address under that and what is on it. Each row has two lines: what the task was asked to do or the program that runs in the terminal, and under it the folder. What is bold is at work or waits for you; grey is a terminal at its prompt. Each online server has two buttons: the terminal opens a shell there, and **+** opens the new lol task dialog. Terminals that stand side by side are held together by a line. The cross on a terminal's row closes it, also from another page. Home and End jump to the ends of the list. The arrow folds a server, and the button beside **Switch** folds the sidebar. The numbered links take you to the servers in the same order; hover for their names.
 
 ## Terminals, side by side
 **Terminal** at the top of the sidebar opens a shell on the server you are looking at, in the same folder. Use the arrow beside **Terminal** to pick another server without leaving your work. Split a terminal to the right or down, drag the line between the two, and give each its own work: `htop` in one, the logs in the other.
 
+On top stands how the server does: cpu, with the processor it has, memory and disk, in percent and in GB. Memory or a disk over 85 % is red. Press the red disk to have lol clean up: it opens a new task with the request written, and lol asks before it deletes anything.
+
+**Files**: the folder button beside the tabs, or `Alt+Shift+F`, opens the folder you are in over the page, as a tree. Colours are git's: blue is changed since the last commit, green is new, what is gone is struck through, and a folder has the colour of what is in it. Pick a file to read it, with line numbers and coloured code. **Edit** lets you change a little and save with `Ctrl+S`. If an agent has written the file meanwhile, nothing is overwritten and you are told. Esc takes you back to the terminal, and what you typed and did not save is still there when you open the file again.
+
 The keyboard button beside the tabs shows shortcuts. Every terminal has a cross, on its tab and on its row in the sidebar; the middle mouse button on a tab does the same. The one in the task header closes the whole task. A tmux session that was not started from here, by VS Code for one, can be closed too: that always asks, as somebody may still use it.
+
+On a slow line, a plane for one, the letters you type show at once and the server catches up. What a program asks for without showing it, a password for one, is not drawn.
 
 Going to a terminal on another server and back is at once: the last six you left stay open for a quarter of an hour.
 
@@ -76,13 +82,14 @@ Going to a terminal on another server and back is at once: the last six you left
 | +, - | larger, smaller |
 | X | close |
 | B | fold the sidebar |
+| F | the files of this folder |
 
 These work inside a terminal too, where every other key is the shell's. Outside of one, `?` shows all keys. The layout is there again after a reload, in the same browser only.
 
 ## On the phone
-There is no sidebar: the page of all servers is that list, and terminals that stand side by side are tabs.
+**Switch** at the bottom opens the same list as the sidebar, with the one you are looking at marked: tap a row to go there. On the page of a task or a terminal, tap its name at the top. A yellow number beside the name says how many others wait for you. The field on top of the list searches tasks, servers and folders. Terminals that stand side by side are tabs.
 
-Open the page and add it to the home screen. In Settings, under **This device**, switch on **Tell this device when a task needs you**: a question, a finished run or one that is stuck, and nothing else, also when the page is closed. A tap opens the task. On an iPhone or iPad this works only from the home screen.
+Open the page and add it to the home screen. Where you start a task, or in Settings under **This device**, switch on **Tell this device when a task needs you**: a question, a finished run or one that is stuck, and nothing else, also when the page is closed. A tap opens the task. A `lol` you started yourself in a terminal is told the same way, half a minute later at most, as `lol: done` with the name of the server. Two things are not told: a run that ends together with its lol, as `lol -p` does, and one that was over before your relay saw that terminal for the first time. On an iPhone or iPad this works only from the home screen.
 
 ## What it does for your servers
 | When | It |
@@ -91,7 +98,7 @@ Open the page and add it to the home screen. In Settings, under **This device**,
 | a disk is over 90 % full | says so on top. The button frees the caches of apt, npm, Bun, pnpm, pip, uv, cargo, Go and ccache, Docker's build cache unused for a week and images without a name, older test browsers, old system logs and crash dumps. Nothing goes before you press it, and never a file of a repository, a volume or an image with a name |
 | memory or load stays high | tells you |
 | memory runs out | ends the task that took it, not the server, and says which program that was and when. One that reached a limit of its own is told as that: the server is not full then |
-| the server restarts | starts unfinished tasks again, at most three times each |
+| the server restarts | starts unfinished tasks again, at most three times a day each, and opens your terminals again in the folders they were in. The programs that ran in them are not started again |
 
 ## Behind an ingress
 If something else already answers on 443, let it do the TLS:

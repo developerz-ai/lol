@@ -373,3 +373,31 @@ test('a session that starts during a new setup begins with the providers of now'
   expect(it.host.box().state).toBe('setup'); // its own step has not come to them yet
   await sshd.write('named', '');
 });
+
+test('after a restart of the server its shells are there before the page asks for them', async () => {
+  await using sshd = await startSshd();
+  await furnish(sshd);
+  await using it = startHost(sshd);
+  sshd.accept.add(it.key.publicKey);
+  it.host.open();
+  await online(it);
+  const { id } = await it.host.start({ dir: '~', kind: 'shell' });
+  await it.until(() => it.session(id)?.state === 'idle');
+  await sshd.listen(false);
+  sshd.cut();
+  await it.until(() => it.host.box().state === 'offline');
+  await sshd.shell('tmux -L lol kill-server; touch -d @1000000000 .lol/web/*/pid');
+  const from = it.boxes.length;
+  await sshd.listen(true);
+  await it.until(() => it.boxes.slice(from).some(({ state }) => state === 'online'));
+  expect(it.session(id)?.state).toBe('idle');
+  expect(it.gone).toEqual([]);
+  const ends: TermEnd[] = [];
+  const terminal = await it.host.terminal(id, 80, 24, {
+    data: () => undefined,
+    end: (how) => void ends.push(how),
+  });
+  await Bun.sleep(300);
+  expect(ends).toEqual([]);
+  terminal.close();
+});

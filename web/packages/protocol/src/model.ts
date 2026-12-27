@@ -58,11 +58,23 @@ export interface Sample {
   readonly tx: number;
 }
 
+export interface Cpu {
+  /** As it calls itself: `AMD Ryzen 7 5700U with Radeon Graphics`. */
+  readonly model: string;
+  /** Those that are there; `threads` is what they do at a time. */
+  readonly cores: number;
+  readonly threads: number;
+  /** The most it runs at, `null` when it does not say. */
+  readonly mhz: number | null;
+}
+
 export interface Facts {
   readonly hostname: string;
   readonly os: string;
   readonly arch: string;
   readonly cores: number;
+  /** Not told by a relay from before 2026-12-27, nor by a server that does not know it. */
+  readonly cpu?: Cpu;
   readonly ram: number;
   readonly disk: number;
   readonly bootedAt: Millis;
@@ -155,6 +167,37 @@ export interface Dir {
   readonly usedAt: Millis;
 }
 
+export interface FileEntry {
+  readonly name: string;
+  /** Of a link: what it leads to. */
+  readonly kind: 'dir' | 'file';
+  readonly size: number;
+}
+
+export interface FileList {
+  /** Absolute. */
+  readonly dir: string;
+  /** Folders first, each by name. */
+  readonly entries: readonly FileEntry[];
+  /** There are more than are told. */
+  readonly more: boolean;
+}
+
+export interface ChangedFiles {
+  readonly files: readonly ChangedFile[];
+  /** There are more than this shows. */
+  readonly more: boolean;
+}
+
+/** What git sees changed since the last commit, or not in it yet. */
+export interface ChangedFile {
+  /** Absolute. */
+  readonly path: string;
+  /** From the root of the repo. */
+  readonly name: string;
+  readonly state: 'new' | 'changed' | 'gone';
+}
+
 export type SessionKind = 'lol' | 'shell';
 
 export type SessionState =
@@ -212,6 +255,7 @@ export interface Session {
   readonly name: string;
   /** Of a shell: the program in front, `htop`; `null` at its prompt. Unset where nobody can tell. */
   readonly runs?: string | null;
+  /** Of a shell `idle`, or what the lol says that somebody runs in it by hand. */
   readonly state: SessionState;
   readonly reason?: string;
   /** What it was asked to do, as typed. */

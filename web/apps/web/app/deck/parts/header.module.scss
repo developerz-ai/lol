@@ -42,6 +42,7 @@
   gap: t.space(3);
 
   @include t.respond-down(md) {
+    position: relative;
     display: grid;
     gap: 0;
   }
@@ -80,6 +81,13 @@
     font: inherit;
     text-align: start;
     cursor: pointer;
+
+    // The line below it too: a thumb needs more than one line of text.
+    &::after {
+      content: '';
+      position: absolute;
+      inset: 0;
+    }
   }
 }
 

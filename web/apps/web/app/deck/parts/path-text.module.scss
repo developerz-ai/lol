@@ -1,0 +1,16 @@
+@use '../../../shared/tokens' as t;
+
+.path {
+  display: flex;
+  min-inline-size: 0;
+}
+
+.start {
+  @include t.truncate;
+}
+
+// A few letters, never cut.
+.end {
+  flex: none;
+  white-space: nowrap;
+}

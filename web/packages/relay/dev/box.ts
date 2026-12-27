@@ -14,6 +14,7 @@ import type {
 } from '@web/protocol';
 import type { BoxEnv, BoxEvents, BoxHost, BoxSpec } from '../src/box/port';
 import { refuse } from '../src/problem';
+import { scriptedFiles } from './files';
 import { HOME, ScriptedSessions, type SessionPlot } from './sessions';
 
 const GB = 1024 ** 3;
@@ -202,6 +203,7 @@ export class ScriptedBox extends ScriptedSessions implements BoxHost {
       os: 'Ubuntu 26.04 LTS',
       arch: 'x86_64',
       cores,
+      cpu: { model: 'AMD EPYC-Milan Processor', cores: cores / 2, threads: cores, mhz: 3245 },
       ram: ram * GB,
       disk: this.total,
       bootedAt: Date.now() - 12.5 * 86_400_000,
@@ -358,6 +360,8 @@ export class ScriptedBox extends ScriptedSessions implements BoxHost {
     await this.takes(250);
     return [...this.folders].sort((a, b) => b.usedAt - a.usedAt);
   }
+
+  readonly files = scriptedFiles(() => this.ready());
 
   async clone(repo: string): Promise<Dir> {
     this.ready();

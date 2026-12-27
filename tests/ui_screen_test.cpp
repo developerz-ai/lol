@@ -21,7 +21,7 @@ using namespace std::chrono_literals;
 namespace {
 
 Screen::Options opts(std::size_t rows, std::size_t cols) {
-    return {.size = {.rows = rows, .cols = cols}, .style = Style{}, .sync = false};
+    return {.size = {.rows = rows, .cols = cols}, .style = Style{}, .sync = false, .rest = 0ms};
 }
 
 std::string rule(std::size_t cols) {
@@ -86,20 +86,274 @@ private:
     bool waited_for_ = false;
 };
 
-// The terminal answers what it was asked.
-void answer(Screen& screen, test::Vt& vt) {
-    for (const auto row : vt.take_asked()) {
-        screen.cursor_at(row);
+// lol at work with its prompt open: text above, and under it a frame that has news every 100 ms.
+// The window rests as long as for the real one before anything is drawn.
+class AtWork {
+public:
+    AtWork(std::size_t rows, std::size_t cols, int lines)
+        : sink{rows, cols}, screen{sink, {.size = {.rows = rows, .cols = cols}, .sync = false}} {
+        REQUIRE(screen.open());
+        for (int i = 1; i <= lines; ++i) { // some take two rows once the window is narrower
+            say(std::format(
+                "text {} {}", i, std::string(static_cast<std::size_t>(1 + (i * 7 % 22)), 'x')));
+        }
+        REQUIRE(screen.begin_input());
+        sink.vt().feed("❯ hi");
+        edited(screen, "hi", {.row = 0, .col = 4});
+        tick();
+    }
+
+    void say(const std::string& line) {
+        text.push_back(line);
+        REQUIRE(screen.print(V{line}));
+    }
+
+    void tick(int times = 1) {
+        while (times-- > 0) {
+            clock.advance(100ms);
+            ++news_;
+            screen.set_frame(frame());
+            REQUIRE(screen.tick(clock.now));
+        }
+    }
+
+    // As if nothing had been there before.
+    [[nodiscard]] V clean() const {
+        V out;
+        for (const auto& row : test::rows_of(text, sink.vt().size().cols)) {
+            out.push_back(row);
+        }
+        const auto line = rule(sink.vt().size().cols);
+        out.insert(out.end(), {line, "❯ hi", line});
+        std::ranges::copy(frame(), std::back_inserter(out));
+        return out;
+    }
+
+    // What is there: a row that goes on in the next one ends in ` ↩`, as rows_of() has it.
+    [[nodiscard]] V shown() const {
+        return test::rows_of(sink.vt().copied(), sink.vt().size().cols);
+    }
+
+    // The lines of text that are no more what was printed.
+    [[nodiscard]] V damaged() const {
+        const auto all = sink.vt().copied();
+        V out;
+        std::ranges::copy_if(text, std::back_inserter(out), [&all](const auto& line) {
+            return std::ranges::count(all, line) != 1;
+        });
+        return out;
+    }
+
+    test::VtSink sink;
+    Screen screen;
+    test::FakeClock clock{std::chrono::steady_clock::now()};
+    V text;
+
+private:
+    [[nodiscard]] V frame() const {
+        const auto last = std::to_string(news_ * 7);
+        return {std::format("⠋ goal · {}s", news_),
+                "agent" + std::string(screen.size().cols - 5 - last.size(), ' ') + last};
+    }
+
+    int news_ = 0;
+};
+
+constexpr std::array kOtherWindows{Size{10, 40},
+                                   Size{18, 40},
+                                   Size{14, 25},
+                                   Size{14, 60},
+                                   Size{9, 25},
+                                   Size{20, 60},
+                                   Size{9, 60},
+                                   Size{20, 25}};
+
+} // namespace
+
+TEST_CASE("ui screen: a frame for a window that is gone by then leaves the text alone", "[ui]") {
+    // tmux has the new window at once and tells its size up to 250 ms later.
+    for (const int lines : {4, 30}) { // high on the screen, and with a history
+        for (const auto& other : kOtherWindows) {
+            INFO(lines << " lines, " << other.rows << " × " << other.cols);
+            AtWork lol{14, 40, lines};
+            lol.sink.resize_untold(other.rows, other.cols);
+            lol.tick(3);
+            CHECK(lol.damaged() == V{});
+            lol.sink.tell();
+            lol.tick(5);
+            CHECK(lol.shown() == lol.clean());
+            CHECK(lol.sink.vt().row(lol.sink.vt().cursor_row()) == "❯ hi");
+            CHECK(lol.sink.vt().cursor_col() == 4);
+        }
     }
 }
 
-} // namespace
+TEST_CASE("ui screen: a window that changed and changed back between two looks is drawn anew",
+          "[ui]") {
+    for (const int lines : {4, 30}) {
+        for (const auto& other : kOtherWindows) {
+            INFO(lines << " lines, " << other.rows << " × " << other.cols);
+            AtWork lol{14, 40, lines};
+            lol.sink.resize_untold(other.rows, other.cols);
+            lol.tick();
+            lol.sink.resize_untold(14, 40);
+            lol.sink.tell(); // the size is what it was
+            lol.tick(5);
+            CHECK(lol.shown() == lol.clean());
+        }
+    }
+}
+
+TEST_CASE("ui screen: nothing is drawn before the window has kept its size for a while", "[ui]") {
+    AtWork lol{14, 60, 30};
+    lol.sink.resize_untold(14, 57);
+    lol.sink.tell();
+    lol.sink.resize_untold(14, 30); // 57 is told, and gone
+    const auto before = lol.sink.bytes().size();
+    lol.tick(2);
+    lol.say("said meanwhile");
+    lol.sink.tell();
+    lol.tick(3);
+    CHECK(lol.sink.bytes().size() == before);
+    CHECK(lol.screen.owes_frame());
+    lol.tick(1);
+    CHECK(lol.shown() == lol.clean());
+    CHECK(std::ranges::count(lol.shown(), "said meanwhile") == 1);
+}
+
+TEST_CASE("ui screen: without a SIGWINCH the size alone tells of a change", "[ui]") {
+    for (const auto& other : kOtherWindows) {
+        INFO(other.rows << " × " << other.cols);
+        AtWork lol{14, 40, 30};
+        lol.sink.no_signals();
+        lol.sink.vt().resize(other.rows, other.cols);
+        lol.tick(5);
+        CHECK(lol.shown() == lol.clean());
+    }
+}
+
+TEST_CASE("ui screen: a window that never rests is drawn every two seconds, and takes no text",
+          "[ui]") {
+    AtWork lol{14, 40, 30};
+    for (int i = 1; i <= 60; ++i) {
+        // Told each time, but never what is there by the time lol draws.
+        lol.sink.resize_untold(14, i % 2 == 0 ? 40 : 25);
+        lol.sink.tell();
+        lol.sink.resize_untold(14, i % 2 == 0 ? 25 : 40);
+        const auto before = lol.sink.writes();
+        lol.tick();
+        INFO(i);
+        CHECK((lol.sink.writes() > before) == (i % 21 == 0));
+        CHECK(lol.damaged() == V{});
+    }
+    lol.sink.tell();
+    lol.tick(5);
+    CHECK(std::ranges::count(lol.shown(), "❯ hi") == 1);
+}
+
+TEST_CASE("ui screen: a preview row that got shorter counts as one row in a narrower window",
+          "[ui]") {
+    AtWork lol{14, 60, 30};
+    lol.screen.set_preview(V{std::string(55, 'p')});
+    lol.tick();
+    lol.screen.set_preview(V{"short"});
+    lol.tick();
+    lol.sink.vt().resize(14, 30);
+    lol.screen.set_preview({});
+    lol.tick(5);
+    CHECK(lol.shown() == lol.clean());
+}
+
+TEST_CASE("ui screen: a key pressed while the window changes shows once it rests", "[ui]") {
+    test::VtSink sink{16, 40};
+    auto o = opts(16, 40);
+    o.rest = 30ms;
+    Screen screen{sink, o};
+    REQUIRE(screen.open());
+    screen.set_frame({"status"});
+    const V text{"1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12"};
+    REQUIRE(screen.print(text));
+    REQUIRE(screen.begin_input());
+    const std::string typed(60, 'a');
+    REQUIRE(screen.editor_draws(typed, 2));
+    sink.vt().feed("\r❯ " + std::string(36, 'a') + "←\r\n  " + std::string(24, 'a'));
+    REQUIRE(screen.editor_drew(2, {.row = 1, .col = 26}));
+
+    // At the key the editor lays the input out for 30 columns, where its cursor is two rows down,
+    // and before it writes that the window is at 20.
+    sink.vt().resize(16, 30);
+    sink.tell();
+    sink.meanwhile([&sink] {
+        sink.vt().resize(16, 20);
+        sink.tell();
+    });
+    REQUIRE(screen.editor_draws(typed + "b", 3));
+    sink.vt().feed("\r\x1b[2A❯ " + std::string(26, 'a') + "←\x1b[K\r\n  " + std::string(26, 'a') +
+                   "←\x1b[K\r\n  " + std::string(8, 'a') + "b\x1b[K");
+    REQUIRE(screen.editor_drew(3, {.row = 2, .col = 11}));
+    REQUIRE_FALSE(sink.vt().take_asked().empty()); // the answer has it do so again, for 20
+    V want = text;
+    want.insert(want.end(),
+                {rule(20),
+                 "❯ " + std::string(18, 'a'),
+                 std::string(8, 'a') + "←",
+                 "  " + std::string(18, 'a'),
+                 std::string(8, 'a') + "←",
+                 "  " + std::string(8, 'a') + "b",
+                 rule(20),
+                 "status"});
+    CHECK(sink.vt().transcript() == want);
+
+    REQUIRE(screen.editor_draws(typed + "b", 5));
+    sink.vt().feed("\r\x1b[4A❯ " + std::string(16, 'a') + "←\x1b[K\r\n  " + std::string(16, 'a') +
+                   "←\x1b[K\r\n  " + std::string(16, 'a') + "←\x1b[K\r\n  " + std::string(12, 'a') +
+                   "b\x1b[K\r\n\x1b[K\x1b[1A");
+    REQUIRE(screen.editor_drew(4, {.row = 3, .col = 15}));
+    want = text;
+    want.insert(want.end(),
+                {rule(20),
+                 "❯ " + std::string(16, 'a') + "←",
+                 "  " + std::string(16, 'a') + "←",
+                 "  " + std::string(16, 'a') + "←",
+                 "  " + std::string(12, 'a') + "b",
+                 rule(20),
+                 "status"});
+    CHECK(sink.vt().transcript() == want);
+}
+
+TEST_CASE("ui screen: what is printed while the window changes is there when lol ends at once",
+          "[ui]") {
+    test::VtSink sink{12, 40};
+    auto o = opts(12, 40);
+    o.rest = 30ms;
+    Screen screen{sink, o};
+    REQUIRE(screen.open());
+    screen.set_frame({"status"});
+    REQUIRE(screen.print(V{"one"}));
+    sink.vt().resize(12, 30);
+    REQUIRE(screen.print(V{"the report"})); // and no tick comes any more
+    REQUIRE(screen.close());
+    CHECK(sink.vt().transcript() == V{"one", "the report"});
+}
+
+TEST_CASE("ui screen: a key pressed in a window that never rests is not held up for ever", "[ui]") {
+    test::VtSink sink{12, 40};
+    auto o = opts(12, 40);
+    o.rest = 1h;
+    o.at_most = 50ms;
+    Screen screen{sink, o};
+    REQUIRE(screen.open());
+    REQUIRE(screen.begin_input());
+    sink.vt().resize(12, 30);
+    edited(screen, "a", {.row = 0, .col = 3}); // comes back at all
+    CHECK(sink.vt().row(0) == rule(30));
+}
 
 TEST_CASE("ui screen: a dead terminal is an error, not a crash", "[ui]") {
     test::VtSink sink{8, 20};
     sink.fail_writes();
     Screen screen{sink, opts(8, 20)};
-    const auto r = screen.open(1);
+    const auto r = screen.open();
     REQUIRE_FALSE(r.has_value());
     CHECK(r.error().code == Code::io);
     const V line{"x"};
@@ -115,7 +369,7 @@ TEST_CASE("ui screen: nothing is written before open; what was printed comes wit
     screen.set_frame({"status"});
     CHECK(screen.tick(std::chrono::steady_clock::now()) == false);
     CHECK(sink.writes() == 0);
-    REQUIRE(screen.open(1));
+    REQUIRE(screen.open());
     CHECK(sink.vt().screen().front() == "x");
     REQUIRE(screen.close());
     const auto writes = sink.writes();
@@ -127,7 +381,7 @@ TEST_CASE("ui screen: the live area sits under the scrollback and stays at the b
     test::VtSink sink{6, 20};
     Screen screen{sink, opts(6, 20)};
     sink.vt().feed("$ lol\r\n"); // the shell's last line, cursor now on row 2
-    REQUIRE(screen.open(2));
+    REQUIRE(screen.open());
     screen.set_frame({"status"});
     REQUIRE(screen.paint_now());
     CHECK(sink.vt().screen() == V{"$ lol", rule(20), "status", "", "", ""});
@@ -155,7 +409,7 @@ TEST_CASE("ui screen: the live area sits under the scrollback and stays at the b
 TEST_CASE("ui screen: the prompt keeps its cursor while scrollback and frames change", "[ui]") {
     test::VtSink sink{10, 20};
     Screen screen{sink, opts(10, 20)};
-    REQUIRE(screen.open(1));
+    REQUIRE(screen.open());
     screen.set_frame({"status", "agent a"});
     REQUIRE(screen.paint_now());
     REQUIRE(screen.begin_input());
@@ -200,7 +454,8 @@ TEST_CASE("ui screen: the prompt keeps its cursor while scrollback and frames ch
 TEST_CASE("ui screen: input wider than a row makes room before the editor draws it", "[ui]") {
     test::VtSink sink{6, 10};
     Screen screen{sink, opts(6, 10)};
-    REQUIRE(screen.open(4));
+    sink.vt().move_to(3, 0);
+    REQUIRE(screen.open());
     screen.set_frame({"status"});
     REQUIRE(screen.begin_input());
     // rows: 3 rule, 4 prompt, 5 rule, 6 status (1-based); no blank rows left below.
@@ -218,13 +473,14 @@ TEST_CASE("ui screen: input wider than a row makes room before the editor draws 
 TEST_CASE("ui screen: a prompt on a short terminal hides frame rows, never loses them", "[ui]") {
     test::VtSink sink{6, 20};
     Screen screen{sink, opts(6, 20)};
-    REQUIRE(screen.open(1));
+    REQUIRE(screen.open());
     screen.set_frame({"a", "b", "c"});
     REQUIRE(screen.paint_now());
     CHECK(screen.frame_room() == 4);
     REQUIRE(screen.begin_input());
     CHECK(screen.frame_room() == 2);
     CHECK(sink.vt().screen() == V{rule(20), "❯", rule(20), "a", "b", ""});
+    sink.vt().feed("\r\n");
     REQUIRE(screen.end_input());
     CHECK(sink.vt().screen() == V{rule(20), "a", "b", "c", "", ""});
 }
@@ -232,7 +488,7 @@ TEST_CASE("ui screen: a prompt on a short terminal hides frame rows, never loses
 TEST_CASE("ui screen: a paste taller than the terminal keeps the live area inside it", "[ui]") {
     test::VtSink sink{6, 10};
     Screen screen{sink, opts(6, 10)};
-    REQUIRE(screen.open(1));
+    REQUIRE(screen.open());
     screen.set_frame({"status"});
     REQUIRE(screen.begin_input());
     const std::string paste(70, 'x');
@@ -243,6 +499,7 @@ TEST_CASE("ui screen: a paste taller than the terminal keeps the live area insid
     CHECK(shown == V{rule(10), "  xxxxxx←", "  xxxxxx←", "  xxxx", rule(10), ""});
     // ↑ the end of the paste; the frame gave its row up
     CHECK(sink.vt().cursor_row() < 6);
+    sink.vt().feed("\r\n");
     REQUIRE(screen.end_input());
     CHECK(sink.vt().screen() == V{rule(10), "status", "", "", "", ""});
 }
@@ -250,7 +507,7 @@ TEST_CASE("ui screen: a paste taller than the terminal keeps the live area insid
 TEST_CASE("ui screen: the preview shows the open block and gives way to committed text", "[ui]") {
     test::VtSink sink{8, 20};
     Screen screen{sink, opts(8, 20)};
-    REQUIRE(screen.open(1));
+    REQUIRE(screen.open());
     const V preview{"Some **bold"};
     screen.set_preview(preview);
     REQUIRE(screen.paint_now());
@@ -270,7 +527,7 @@ TEST_CASE("ui screen: the preview shows the open block and gives way to committe
 TEST_CASE("ui screen: what comes after a block that needed no byte goes below it", "[ui]") {
     test::VtSink sink{8, 20};
     Screen screen{sink, opts(8, 20)};
-    REQUIRE(screen.open(1));
+    REQUIRE(screen.open());
     const V block{"One.", "Two."};
     screen.set_preview(block);
     REQUIRE(screen.paint_now());
@@ -290,7 +547,7 @@ TEST_CASE("ui screen: a row is written again when it is done, unless it is sure 
         INFO(row);
         test::VtSink sink{8, 30};
         Screen screen{sink, opts(8, 30)};
-        REQUIRE(screen.open(1));
+        REQUIRE(screen.open());
         const V block{"plain", row};
         screen.set_preview(block);
         REQUIRE(screen.paint_now());
@@ -306,7 +563,7 @@ TEST_CASE("ui screen: a row is written again when it is done, unless it is sure 
 TEST_CASE("ui screen: a row with a character of unsure width changes whole", "[ui]") {
     test::VtSink sink{8, 30};
     Screen screen{sink, opts(8, 30)};
-    REQUIRE(screen.open(1));
+    REQUIRE(screen.open());
     for (const std::string sign : {"\u2630", "\u324f", "\u4dc0", "का", "⌚"}) {
         INFO(sign);
         screen.set_frame({"press the " + sign + " key"});
@@ -328,7 +585,7 @@ TEST_CASE("ui screen: a row with a character of unsure width changes whole", "[u
 TEST_CASE("ui screen: the line editor gets the terminal once it took all of lol's update", "[ui]") {
     SlowSink sink{24, 40};
     Screen screen{sink, opts(24, 40)};
-    REQUIRE(screen.open(1));
+    REQUIRE(screen.open());
     REQUIRE(screen.begin_input());
     CHECK(sink.caught_up() == true);
     REQUIRE(screen.print(V{"a line"}));
@@ -340,7 +597,7 @@ TEST_CASE("ui screen: the line editor gets the terminal once it took all of lol'
 TEST_CASE("ui screen: while the line editor writes, what others print waits", "[ui]") {
     test::VtSink sink{8, 20};
     Screen screen{sink, opts(8, 20)};
-    REQUIRE(screen.open(1));
+    REQUIRE(screen.open());
     screen.set_frame({"status"});
     REQUIRE(screen.begin_input());
     REQUIRE(screen.editor_draws("x", 1));
@@ -363,7 +620,7 @@ TEST_CASE("ui screen: a lent terminal comes back with the end of the input, or a
           "[ui]") {
     test::VtSink sink{8, 20};
     Screen screen{sink, opts(8, 20)};
-    REQUIRE(screen.open(1));
+    REQUIRE(screen.open());
     REQUIRE(screen.begin_input());
     REQUIRE(screen.lend()); // the editor writes its prompt, and says nothing
     REQUIRE(screen.print(V{"one"}));
@@ -383,7 +640,7 @@ TEST_CASE("ui screen: a lent terminal comes back with the end of the input, or a
 TEST_CASE("ui screen: what a tick held back is owed until one finds nothing to paint", "[ui]") {
     test::VtSink sink{8, 20};
     Screen screen{sink, opts(8, 20)};
-    REQUIRE(screen.open(1));
+    REQUIRE(screen.open());
     test::FakeClock clock;
     screen.set_frame({"busy"});
     CHECK(screen.tick(clock.now) == true);
@@ -410,7 +667,7 @@ TEST_CASE("ui screen: what a tick held back is owed until one finds nothing to p
 TEST_CASE("ui screen: the title and the bell come after what they are about", "[ui]") {
     test::VtSink sink{8, 40};
     Screen screen{sink, opts(8, 40)};
-    REQUIRE(screen.open(1));
+    REQUIRE(screen.open());
     REQUIRE(screen.begin_input());
     REQUIRE(screen.lend());
     REQUIRE(screen.print(V{"the reply"})); // it waits, as the editor writes
@@ -434,7 +691,7 @@ TEST_CASE("ui screen: a key at a terminal that takes nothing holds no run up",
         INFO("a line was entered: " << entered);
         SlowSink sink{24, 40};
         Screen screen{sink, opts(24, 40)};
-        REQUIRE(screen.open(1));
+        REQUIRE(screen.open());
         REQUIRE(screen.begin_input());
         if (entered) {
             REQUIRE(screen.end_input());
@@ -471,7 +728,7 @@ TEST_CASE("ui screen: a block that is done stands where its preview stood", "[ui
     auto o = opts(16, 20);
     o.style = color;
     Screen screen{sink, o};
-    REQUIRE(screen.open(1));
+    REQUIRE(screen.open());
     screen.set_frame({"status"});
     REQUIRE(screen.print(V{"❯ and?"}, Voice::asked));
     const V block{color.paint(Tone::bold, "A title"), "", "- and a row that is longer"};
@@ -518,7 +775,7 @@ TEST_CASE("ui screen: groups have a blank row between them, and none has two", "
     test::VtSink sink{40, 20};
     Screen screen{sink, opts(40, 20)};
     REQUIRE(screen.print(V{"banner"}, Voice::event)); // nothing above it
-    REQUIRE(screen.open(1));
+    REQUIRE(screen.open());
     const auto say = [&](std::string_view line, Voice voice) {
         REQUIRE(screen.print(V{std::string{line}}, voice));
     };
@@ -553,7 +810,7 @@ TEST_CASE("ui screen: a terminal that knows no escape codes gets lines and none 
     {
         Screen screen{sink, o};
         REQUIRE(screen.print(V{"banner"}, Voice::event));
-        REQUIRE(screen.open(20));
+        REQUIRE(screen.open());
         screen.set_title("lol");
         screen.set_frame({" status 1s"});
         screen.set_preview(V{"an open line"});
@@ -604,7 +861,7 @@ TEST_CASE("ui screen: a preview that changes in place repaints its rows, not the
           "[ui]") {
     test::VtSink sink{8, 20};
     Screen screen{sink, opts(8, 20)};
-    REQUIRE(screen.open(1));
+    REQUIRE(screen.open());
     screen.set_preview(V{"line one", "line tw"});
     REQUIRE(screen.paint_now());
     const auto before = sink.bytes().size();
@@ -622,7 +879,7 @@ TEST_CASE("ui screen: a preview that changes in place repaints its rows, not the
 TEST_CASE("ui screen: frames repaint at most 10 times a second", "[ui]") {
     test::VtSink sink{10, 40};
     Screen screen{sink, opts(10, 40)};
-    REQUIRE(screen.open(1));
+    REQUIRE(screen.open());
     test::FakeClock clock;
     int painted = 0;
     for (int ms = 0; ms < 1000; ++ms) {
@@ -646,7 +903,7 @@ TEST_CASE("ui screen: title, bell, synchronized output, close", "[ui]") {
     o.sync = true;
     sink.vt().feed("\x1b]2;my shell\x07");
     Screen screen{sink, o};
-    REQUIRE(screen.open(1));
+    REQUIRE(screen.open());
     screen.set_title("lol · sales · \x1b[2Jbuild 60%");
     screen.set_frame({"status"});
     REQUIRE(screen.paint_now());
@@ -672,7 +929,7 @@ TEST_CASE("ui screen: a title that changed and changed back between two paints i
           "[ui]") {
     test::VtSink sink{6, 20};
     Screen screen{sink, opts(6, 20)};
-    REQUIRE(screen.open(1));
+    REQUIRE(screen.open());
     const auto sent = [&] {
         std::size_t n = 0;
         for (auto at = sink.bytes().find("\x1b]2;✓ lol"); at != std::string::npos;
@@ -697,7 +954,7 @@ TEST_CASE("ui screen: a title that changed and changed back between two paints i
 TEST_CASE("ui screen: resize re-lays out at the new width", "[ui]") {
     test::VtSink sink{6, 20};
     Screen screen{sink, opts(6, 20)};
-    REQUIRE(screen.open(1));
+    REQUIRE(screen.open());
     screen.set_frame({"a status line that is long"});
     REQUIRE(screen.paint_now());
     CHECK(sink.vt().screen()[1] == "a status line that…");
@@ -710,7 +967,7 @@ TEST_CASE("ui screen: resize re-lays out at the new width", "[ui]") {
 TEST_CASE("ui screen: a printed line moves the live area, it does not redraw it", "[ui]") {
     test::VtSink sink{8, 20};
     Screen screen{sink, opts(8, 20)};
-    REQUIRE(screen.open(1));
+    REQUIRE(screen.open());
     screen.set_frame({"status", "agent a"});
     REQUIRE(screen.begin_input());
     sink.vt().feed("❯ hi");
@@ -745,7 +1002,7 @@ TEST_CASE("ui screen: a printed line moves the live area, it does not redraw it"
 TEST_CASE("ui screen: a finished line takes its preview's row, and nothing moves", "[ui]") {
     test::VtSink sink{8, 20};
     Screen screen{sink, opts(8, 20)};
-    REQUIRE(screen.open(1));
+    REQUIRE(screen.open());
     screen.set_frame({"status"});
     screen.set_preview(V{"  int x"});
     REQUIRE(screen.paint_now());
@@ -766,7 +1023,7 @@ TEST_CASE("ui screen: a finished line takes its preview's row, and nothing moves
 TEST_CASE("ui screen: a line wider than the window stays one line for the terminal", "[ui]") {
     test::VtSink sink{8, 20};
     Screen screen{sink, opts(8, 20)};
-    REQUIRE(screen.open(1));
+    REQUIRE(screen.open());
     const V url{"https://example.com/a/long/path"};
     REQUIRE(screen.print(url));
     CHECK(sink.vt().screen()[0] == "https://example.com/");
@@ -784,7 +1041,7 @@ TEST_CASE("ui screen: a sentence of several rows is one line, wherever it is pri
         "日本 日本 日本 and say what you found.";
     test::VtSink sink{9, 20};
     Screen screen{sink, opts(9, 20)};
-    REQUIRE(screen.open(1));
+    REQUIRE(screen.open());
     screen.set_frame({"status", "agent"});
     screen.set_preview(V{"an open line"});
     REQUIRE(screen.begin_input());
@@ -815,7 +1072,6 @@ TEST_CASE("ui screen: a sentence of several rows is one line, wherever it is pri
         if (cols != sink.vt().size().cols) {
             sink.vt().resize(9, cols);
             REQUIRE(screen.relayout());
-            answer(screen, sink.vt());
         }
         for (const auto& lines : {V{"short"}, line, V{line[0], line[0]}, V{"after"}}) {
             const auto had = sink.vt().copied().size();
@@ -837,7 +1093,7 @@ TEST_CASE("ui screen: a link covers its text, not the blanks that fill its row",
     o.links = Links{{.urls = true}, {}};
     Screen screen{sink, o};
     screen.learn_link("#12", "https://example.com/pull/12");
-    REQUIRE(screen.open(1));
+    REQUIRE(screen.open());
     const std::string url = "https://example.com/" + std::string(40, 'x');
     REQUIRE(screen.print(
         render_markdown("one two three four five six seven #12 eight nine " + url + " ten\n",
@@ -855,7 +1111,7 @@ TEST_CASE("ui screen: a step of the live area writes the columns that changed, n
     auto o = opts(10, 100);
     o.style = color;
     Screen screen{sink, o};
-    REQUIRE(screen.open(1));
+    REQUIRE(screen.open());
     const auto frame = [&](std::string_view spinner, int seconds, std::string_view action) {
         const auto row = [&](std::string_view name) {
             return " " + color.paint(Tone::green, spinner) + " " +
@@ -924,7 +1180,7 @@ TEST_CASE("ui screen: rows of the live area drawn a step at a time end as if dra
     auto o = opts(6, 30);
     o.style = color;
     Screen screen{sink, o};
-    REQUIRE(screen.open(1));
+    REQUIRE(screen.open());
     V now{"", ""};
     screen.set_frame(now);
     screen.set_preview(V{"p"});
@@ -952,7 +1208,7 @@ TEST_CASE("ui screen: no row of the live area ends in blanks a copy would have",
     const Style color{.color = true};
     test::VtSink sink{8, 20};
     Screen screen{sink, opts(8, 20)};
-    REQUIRE(screen.open(1));
+    REQUIRE(screen.open());
     screen.set_frame({"status   ", color.paint(Tone::dim, "agent   ") + "  ", "   "});
     REQUIRE(screen.paint_now());
     screen.set_frame({"status 1   ", color.paint(Tone::dim, "agents   ") + "  ", " "});
@@ -969,7 +1225,7 @@ TEST_CASE("ui screen: no row of the live area ends in blanks a copy would have",
 TEST_CASE("ui screen: a live area on the first row leaves no copy in the history", "[ui]") {
     test::VtSink sink{6, 20};
     Screen screen{sink, opts(6, 20)};
-    REQUIRE(screen.open(1));
+    REQUIRE(screen.open());
     screen.set_frame({"status"});
     REQUIRE(screen.paint_now());
     REQUIRE(screen.begin_input());
@@ -981,7 +1237,8 @@ TEST_CASE("ui screen: a narrower window leaves no old rule behind", "[ui]") {
         INFO(blank << " blank rows below");
         test::VtSink sink{12, 40};
         Screen screen{sink, opts(12, 40)};
-        REQUIRE(screen.open(7 - blank));
+        sink.vt().move_to(6 - blank, 0);
+        REQUIRE(screen.open());
         screen.set_frame({"status that is about thirty wide"});
         screen.set_preview(V{"an open line of the reply, 40 wide or so"});
         REQUIRE(screen.print(V{"one", "two"}));
@@ -1007,7 +1264,7 @@ TEST_CASE("ui screen: a narrower window leaves no old rule behind", "[ui]") {
 TEST_CASE("ui screen: a narrower window makes room for all rows of the input", "[ui]") {
     test::VtSink sink{12, 40};
     Screen screen{sink, opts(12, 40)};
-    REQUIRE(screen.open(1));
+    REQUIRE(screen.open());
     screen.set_frame({"status"});
     REQUIRE(screen.print(V{"1", "2", "3", "4"}));
     REQUIRE(screen.begin_input());
@@ -1028,7 +1285,7 @@ TEST_CASE("ui screen: a terminal that cuts its rows loses no text above the prom
     auto o = opts(12, 40);
     o.wraps_anew = false;
     Screen screen{sink, o};
-    REQUIRE(screen.open(1));
+    REQUIRE(screen.open());
     screen.set_frame({"status that is about thirty wide", "an agent, and what it does now"});
     REQUIRE(screen.print(V{"1", "2", "3", "4"}));
     REQUIRE(screen.begin_input());
@@ -1038,7 +1295,6 @@ TEST_CASE("ui screen: a terminal that cuts its rows loses no text above the prom
         INFO(cols);
         sink.vt().resize(12, cols);
         REQUIRE(screen.relayout());
-        answer(screen, sink.vt());
         const auto all = sink.vt().transcript();
         REQUIRE(all.size() == 9);
         CHECK(V{all.begin(), all.begin() + 4} == V{"1", "2", "3", "4"});
@@ -1064,7 +1320,7 @@ TEST_CASE("ui screen: after a resize the line editor's next key finds its rows",
         INFO(c.from << " to " << c.to << " columns");
         test::VtSink sink{16, c.from};
         Screen screen{sink, opts(16, c.from)};
-        REQUIRE(screen.open(1));
+        REQUIRE(screen.open());
         screen.set_frame({"status"});
         const V text{"1", "2", "3", "4", "5", "6"};
         REQUIRE(screen.print(text));
@@ -1105,14 +1361,16 @@ TEST_CASE("ui screen: after a resize the line editor's next key finds its rows",
 TEST_CASE("ui screen: Ctrl-L takes no text away, wherever the cursor is in the input", "[ui]") {
     test::VtSink sink{10, 20};
     Screen screen{sink, opts(10, 20)};
-    REQUIRE(screen.open(1));
+    REQUIRE(screen.open());
     screen.set_frame({"status"});
     REQUIRE(screen.print(V{"one", "two"}));
     REQUIRE(screen.begin_input());
     edited(screen, "abcdefghijklmnopqrstuvwxyz", {.row = 1, .col = 12}, 2);
     const auto shown = sink.vt().transcript();
     for (const std::size_t row : {3UZ, 4UZ}) { // the input's first and its last
+        REQUIRE(screen.editor_draws("abcdefghijklmnopqrstuvwxyz", 2));
         sink.vt().move_to(row, 5);
+        REQUIRE(screen.editor_drew(2, {.row = row - 3, .col = 5}));
         REQUIRE(screen.relayout());
         CHECK(sink.vt().transcript() == shown);
         CHECK(sink.vt().cursor_row() == row);
@@ -1126,7 +1384,7 @@ TEST_CASE("ui screen: the fake terminal keeps what a user saw, of a row written 
     auto o = opts(8, 40);
     o.sync = true;
     Screen screen{sink, o};
-    REQUIRE(screen.open(1));
+    REQUIRE(screen.open());
     screen.set_frame({"build · 0/4 done"});
     REQUIRE(screen.paint_now());
     const auto before = sink.vt().seen().size();
@@ -1140,7 +1398,7 @@ TEST_CASE("ui screen: the fake terminal takes a character wider than its window"
     test::Vt vt{2, 4};
     vt.feed("a界b");
     vt.resize(4, 1);
-    CHECK(vt.screen() == V{"a", "界", "b", ""});
+    CHECK(vt.transcript() == V{"a", "界", "b"});
 
     test::Vt wide{2, 8}; // the cursor stays on its character, also behind a short row
     wide.feed("ab界c\x1b[1D");
@@ -1153,7 +1411,7 @@ TEST_CASE("ui screen: the fake terminal takes a character wider than its window"
 TEST_CASE("ui screen: a lower window loses no text and keeps the prompt under the cursor", "[ui]") {
     test::VtSink sink{12, 20};
     Screen screen{sink, opts(12, 20)};
-    REQUIRE(screen.open(1));
+    REQUIRE(screen.open());
     screen.set_frame({"status"});
     REQUIRE(screen.print(V{"1", "2", "3", "4", "5", "6"}));
     REQUIRE(screen.begin_input());
@@ -1173,7 +1431,7 @@ TEST_CASE("ui screen: a higher window shows one live area, whatever tmux pulls b
     // What a run went through (dogfood R4): narrower and lower twice, then large at once.
     test::VtSink sink{42, 130};
     Screen screen{sink, opts(42, 130)};
-    REQUIRE(screen.open(1));
+    REQUIRE(screen.open());
     V text;
     for (int i = 1; i <= 20; ++i) {
         text.push_back(std::format("text {}", i));
@@ -1207,7 +1465,7 @@ TEST_CASE("ui screen: a higher window early in a session leaves no blank rows ov
     test::VtSink sink{10, 20};
     Screen screen{sink, opts(10, 20)};
     sink.vt().feed("$ 1\r\n$ 2\r\n$ 3\r\n$ lol\r\n");
-    REQUIRE(screen.open(5));
+    REQUIRE(screen.open());
     REQUIRE(screen.print(V{"a", "b"}));
     screen.set_frame({"status"});
     REQUIRE(screen.begin_input());
@@ -1223,8 +1481,7 @@ TEST_CASE("ui screen: a higher window early in a session leaves no blank rows ov
         CHECK(sink.vt().transcript() == want);
         CHECK(sink.vt().row(sink.vt().cursor_row()) == "❯ hi");
         CHECK(sink.vt().cursor_col() == 4);
-        // Once the terminal said where that is, a line costs little more than its text again.
-        answer(screen, sink.vt());
+        // A line costs little more than its text again.
         const auto before = sink.bytes().size();
         REQUIRE(screen.print(V{std::format("at {}", rows)}));
         want.insert(want.end() - 4, std::format("at {}", rows));
@@ -1240,7 +1497,7 @@ TEST_CASE("ui screen: a line printed right after a resize finds the new size out
         INFO(cols << " columns");
         test::VtSink sink{12, 20};
         Screen screen{sink, opts(12, 20)};
-        REQUIRE(screen.open(1));
+        REQUIRE(screen.open());
         screen.set_frame({"status"});
         REQUIRE(screen.print(V{"1", "2", "3", "4", "5", "6"}));
         screen.set_preview(V{"a raw line, 18 wid"});
@@ -1271,7 +1528,7 @@ TEST_CASE("ui screen: a line printed right after a resize finds the new size out
 TEST_CASE("ui screen: a resize with the cursor high in a long input takes no text away", "[ui]") {
     test::VtSink sink{16, 20};
     Screen screen{sink, opts(16, 20)};
-    REQUIRE(screen.open(1));
+    REQUIRE(screen.open());
     screen.set_frame({"status"});
     REQUIRE(screen.print(V{"1", "2", "3", "4", "5", "6", "7", "8", "9", "10"}));
     REQUIRE(screen.begin_input());
@@ -1294,68 +1551,23 @@ TEST_CASE("ui screen: a resize with the cursor high in a long input takes no tex
     }
 }
 
-TEST_CASE("ui screen: only the answer to its last question tells the screen where it is", "[ui]") {
+TEST_CASE("ui screen: it begins at the cursor, whatever stands on the screen by then", "[ui]") {
     test::VtSink sink{10, 20};
     Screen screen{sink, opts(10, 20)};
-    REQUIRE(screen.open(1));
+    sink.vt().feed("$ lol\r\n");
     screen.set_frame({"status"});
-    REQUIRE(screen.begin_input());
-    sink.vt().feed("❯ hi");
-    edited(screen, "hi", {.row = 0, .col = 4});
-    sink.vt().resize(12, 20);
-    REQUIRE(screen.relayout());
-    V want;
-    for (int i = 1; i <= 9; ++i) { // it scrolls meanwhile
-        want.push_back(std::format("line {}", i));
-        REQUIRE(screen.print(V{want.back()}));
-    }
-    const auto asked = sink.vt().take_asked();
-    REQUIRE(asked.size() == 10);
-    for (const auto row : asked) {
-        screen.cursor_at(row);
-        REQUIRE(screen.print(V{}));
-    }
-    screen.cursor_at(1); // nobody asked
-    REQUIRE(screen.print(V{"last"}));
-    want.insert(want.end(), {"last", rule(20), "❯ hi", rule(20), "status"});
-    CHECK(sink.vt().transcript() == want);
-    CHECK(sink.vt().row(sink.vt().cursor_row()) == "❯ hi");
-    CHECK(sink.vt().take_asked().empty());
-    // The line is sent while its place is not known: the editor ends its row, then the block goes.
-    sink.vt().resize(11, 20);
-    REQUIRE(screen.relayout());
-    sink.vt().feed("\r\n");
-    REQUIRE(screen.end_input());
-    REQUIRE(screen.print(V{"❯ hi"}));
-    want.resize(want.size() - 4);
-    want.insert(want.end(), {"❯ hi", rule(20), "status"});
-    CHECK(sink.vt().transcript() == want);
-    REQUIRE(screen.close());
-    want.resize(want.size() - 2);
-    CHECK(sink.vt().transcript() == want);
-}
-
-TEST_CASE("ui screen: a terminal that has not answered yet gets the prompt where its cursor is",
-          "[ui]") {
-    test::VtSink sink{10, 20};
-    Screen screen{sink, opts(10, 20)};
-    sink.vt().feed("$ lol\r\n\x1b[6n"); // the app's own question
-    screen.set_frame({"status"});
-    REQUIRE(screen.open(std::nullopt));
+    REQUIRE(screen.open());
     REQUIRE(screen.print(V{"lol · model"}));
     REQUIRE(screen.begin_input());
     sink.vt().feed("❯ ");
+    const auto before = sink.bytes().size();
     REQUIRE(screen.print(V{"warning"}));
+    CHECK(sink.bytes().size() - before < 40);
     const V want{"$ lol", "lol · model", "warning", rule(20), "❯", rule(20), "status", "", "", ""};
     CHECK(sink.vt().screen() == want);
     CHECK(sink.vt().cursor_row() == 4);
     CHECK(sink.vt().cursor_col() == 2);
-    answer(screen, sink.vt());
-    const auto before = sink.bytes().size();
-    REQUIRE(screen.print(V{"more"}));
-    CHECK(sink.bytes().size() - before < 40);
-    CHECK(sink.vt().screen()[3] == "more");
-    CHECK(sink.vt().row(sink.vt().cursor_row()) == "❯");
+    CHECK(sink.vt().take_asked().empty()); // it need not know where that is
 }
 
 TEST_CASE("ui screen: a terminal that cannot answer is not asked", "[ui]") {
@@ -1363,7 +1575,7 @@ TEST_CASE("ui screen: a terminal that cannot answer is not asked", "[ui]") {
     auto o = opts(10, 20);
     o.asks = false;
     Screen screen{sink, o};
-    REQUIRE(screen.open(10));
+    REQUIRE(screen.open());
     REQUIRE(screen.begin_input());
     sink.vt().resize(12, 20);
     REQUIRE(screen.relayout());
@@ -1374,7 +1586,7 @@ TEST_CASE("ui screen: a terminal that cannot answer is not asked", "[ui]") {
 TEST_CASE("ui screen: a menu under the input has its rows, and they go with it", "[ui]") {
     test::VtSink sink{10, 20};
     Screen screen{sink, opts(10, 20)};
-    REQUIRE(screen.open(1));
+    REQUIRE(screen.open());
     screen.set_frame({"status"});
     REQUIRE(screen.begin_input());
     sink.vt().feed("❯ /");
@@ -1420,7 +1632,8 @@ TEST_CASE("ui screen: the list of commands stands in the frame's place, and give
           "[ui]") {
     test::VtSink sink{10, 40};
     Screen screen{sink, opts(10, 40)};
-    REQUIRE(screen.open(10)); // at the bottom: what comes needs rows
+    sink.vt().move_to(9, 0); // at the bottom: what comes needs rows
+    REQUIRE(screen.open());
     screen.set_frame({"question", "status", "agent"}, 1);
     REQUIRE(screen.begin_input());
     REQUIRE(screen.print(V{"one", "two"}));
@@ -1486,7 +1699,7 @@ TEST_CASE("ui screen: the list of commands stands in the frame's place, and give
 TEST_CASE("ui screen: the list of commands follows the window, and goes with the input", "[ui]") {
     test::VtSink sink{16, 60};
     Screen screen{sink, opts(16, 60)};
-    REQUIRE(screen.open(1));
+    REQUIRE(screen.open());
     screen.set_frame({"status"});
     REQUIRE(screen.begin_input());
     sink.vt().feed("❯ /");
@@ -1496,9 +1709,9 @@ TEST_CASE("ui screen: the list of commands follows the window, and goes with the
     CHECK(sink.vt().screen()[11] == "   ↓ 12 more");
     sink.vt().resize(8, 24); // low and narrow
     REQUIRE(screen.tick(std::chrono::steady_clock::now()));
-    answer(screen, sink.vt());
     CHECK(sink.vt().screen() ==
           V{rule(24), "❯ /", rule(24), " ▸ /c00", "   /c01", "   /c02", "   ↓ 17 more", ""});
+    sink.vt().feed("\r\n");
     REQUIRE(screen.end_input());
     CHECK(sink.vt().screen() == V{rule(24), "status", "", "", "", "", "", ""});
 }
@@ -1507,7 +1720,8 @@ TEST_CASE("ui screen: rows that come and go under the prompt end as if drawn who
     std::mt19937 rng(20261225);
     test::VtSink sink{12, 20};
     Screen screen{sink, opts(12, 20)};
-    REQUIRE(screen.open(3));
+    sink.vt().move_to(2, 0);
+    REQUIRE(screen.open());
     bool input = false;
     int printed = 0;
     V all;
@@ -1529,6 +1743,7 @@ TEST_CASE("ui screen: rows that come and go under the prompt end as if drawn who
         all.insert(all.end(), lines.begin(), lines.end());
         if (rng() % 10 == 0) {
             input = !input;
+            sink.vt().feed(input ? "" : "\r\n");
             REQUIRE((input ? screen.begin_input() : screen.end_input()));
             sink.vt().feed(input ? "❯ " : "");
             if (input) {
@@ -1561,7 +1776,7 @@ TEST_CASE("ui screen: the app thread and the line editor's thread write through 
           "[ui][concurrency]") {
     test::VtSink sink{12, 40};
     Screen screen{sink, opts(12, 40)};
-    REQUIRE(screen.open(1));
+    REQUIRE(screen.open());
     REQUIRE(screen.begin_input());
     constexpr int kLines = 200;
     int editor_failures = 0;  // Catch2 assertions are not thread-safe: count, check after join
@@ -1582,6 +1797,7 @@ TEST_CASE("ui screen: the app thread and the line editor's thread write through 
     }
     editor.join();
     CHECK(editor_failures == 0);
+    sink.vt().feed("\r\n");
     REQUIRE(screen.end_input());
     const auto transcript = sink.vt().transcript();
     for (int i = 0; i < kLines; ++i) {
@@ -1594,14 +1810,13 @@ TEST_CASE("ui screen: after a stop it draws under what the shell wrote", "[ui]")
     Screen screen{sink, opts(14, 30)};
     screen.set_title("lol · shop");
     screen.set_frame({"status", "agent"});
-    REQUIRE(screen.open(1));
+    REQUIRE(screen.open());
     const V said{"one"};
     REQUIRE(screen.print(said));
     REQUIRE(screen.begin_input());
     edited(screen, "typed", {.row = 0, .col = 7});
     sink.vt().feed("\r❯ typed"); // the editor writes that itself
     REQUIRE(screen.paint_now());
-    answer(screen, sink.vt());
     REQUIRE(
         sink.vt().screen() ==
         V{"one", rule(30), "❯ typed", rule(30), "status", "agent", "", "", "", "", "", "", "", ""});
@@ -1620,7 +1835,6 @@ TEST_CASE("ui screen: after a stop it draws under what the shell wrote", "[ui]")
     CHECK(sink.vt().cursor_col() == 7);
     CHECK(sink.vt().title() == "lol · shop");
     CHECK(sink.bytes().substr(before).contains("\x1b[?2004h")); // the shell turned them off
-    answer(screen, sink.vt());
     // From there on all is as ever: a line more goes over the prompt, a key into it.
     const V last{"three"};
     REQUIRE(screen.print(last));
@@ -1634,11 +1848,10 @@ TEST_CASE("ui screen: a window that changed size while lol was stopped", "[ui]")
     test::VtSink sink{12, 30};
     Screen screen{sink, opts(12, 30)};
     screen.set_frame({"status"});
-    REQUIRE(screen.open(1));
+    REQUIRE(screen.open());
     REQUIRE(screen.begin_input());
     edited(screen, "", {.row = 0, .col = 2});
     REQUIRE(screen.paint_now());
-    answer(screen, sink.vt());
     sink.vt().resize(12, 20);
     sink.stop("\x1b[1;1H\x1b[J$ fg\r\nlol\r\n"); // after a `clear`
     const auto from = sink.vt().history().size();

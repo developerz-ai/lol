@@ -213,6 +213,7 @@ private:
     void resume(const std::string& args);
     void clear();
     void switch_to(std::optional<std::int64_t> id, std::string model);
+    [[nodiscard]] std::string way_on(std::string_view lol, std::optional<std::int64_t> id);
     void effort(const std::string& typed);
     void autocompact(const std::string& typed);
     // What they take, and what each word comes to here.

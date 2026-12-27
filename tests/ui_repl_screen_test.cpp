@@ -155,7 +155,6 @@ struct Stop {
 
 // lol's own loop around the prompt, without a session.
 int repl_child(const CompletionSource& offers,
-               bool asks_first,
                Stop how = {},
                int elsewhere = -1,
                bool been_here = false) {
@@ -168,12 +167,12 @@ int repl_child(const CompletionSource& offers,
     auto guard = TerminalGuard::install(STDIN_FILENO);
     const auto quiet = RawMode::quiet(STDIN_FILENO);
     FdSink out{STDOUT_FILENO};
-    if (!guard || !quiet || (asks_first && !ask_cursor(out))) {
+    if (!guard || !quiet) {
         return 10;
     }
     Screen screen{out, {.size = terminal_size(STDIN_FILENO).value_or(Size{}), .style = Style{}}};
     screen.set_frame({"status"});
-    if (!screen.open(asks_first ? std::nullopt : std::optional<std::size_t>{1})) {
+    if (!screen.open()) {
         return 11;
     }
     Obeys handler{screen, elsewhere, been_here};
@@ -227,7 +226,7 @@ int shell_child(Stop how = {}) {
         while (::tcgetpgrp(STDIN_FILENO) != ::getpgrp()) {
             std::this_thread::sleep_for(1ms);
         }
-        ::_exit(repl_child({}, false, how));
+        ::_exit(repl_child({}, how));
     }
     ::signal(SIGTTOU, SIG_IGN); // a shell may set the terminal from the background
     ::setpgid(job, job);
@@ -270,11 +269,8 @@ int shell_child(Stop how = {}) {
 // The child's terminal: plays what it writes, and answers what it asks.
 class Window {
 public:
-    Window(unsigned short rows,
-           unsigned short cols,
-           CompletionSource offers = {},
-           bool asks_first = false)
-        : Window(rows, cols, [=] { return repl_child(offers, asks_first); }) {}
+    Window(unsigned short rows, unsigned short cols, CompletionSource offers = {})
+        : Window(rows, cols, [=] { return repl_child(offers); }) {}
 
     Window(unsigned short rows, unsigned short cols, const std::function<int()>& child)
         : vt_(rows, cols), child_(rows, cols, child) {}
@@ -716,7 +712,7 @@ TEST_CASE("ui repl: a draft that reads like the line before: each step shows ano
 }
 
 TEST_CASE("ui repl: up goes on into the lines of earlier lols", "[ui][pty]") {
-    Window window{20, 60, [] { return repl_child({}, false, {}, -1, true); }};
+    Window window{20, 60, [] { return repl_child({}, {}, -1, true); }};
     const auto prompt = [](const V& input) { return V{rule(60)} + input + V{rule(60), "status"}; };
     REQUIRE(window.shows(prompt({"❯"})));
     window.type("one\r");
@@ -864,8 +860,10 @@ TEST_CASE("ui repl: the arrows are the questions' while some are on the screen",
 }
 
 TEST_CASE("ui repl: a slow terminal's answer is no key, and takes none away", "[ui][pty]") {
-    Window window{12, 40, {}, /*asks_first=*/true};
+    Window window{12, 30};
+    REQUIRE(window.shows({rule(30), "❯", rule(30), "status"}));
     window.hold_answers();
+    window.resize(12, 40);
     REQUIRE(window.shows({rule(40), "❯", rule(40), "status"})); // no answer needed for that
     REQUIRE(window.asked());
     window.type("hi");
@@ -973,7 +971,7 @@ struct Linked {
             if (term != nullptr) {
                 ::setenv("TERM", term, 1); // NOLINT(concurrency-mt-unsafe): one thread
             }
-            return repl_child(offers, false, {}, pipe[0]);
+            return repl_child(offers, {}, pipe[0]);
         }) {}
 
     ~Linked() {

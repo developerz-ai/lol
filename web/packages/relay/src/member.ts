@@ -136,7 +136,6 @@ export class Member {
 
   private changed(host: BoxHost, session: Session): void {
     this.push(`session:${session.id}`, { t: 'session', session });
-    if (session.kind !== 'lol') return;
     const before = this.store.state(session.id);
     if (before === session.state) return;
     this.store.setState(session.box, session.id, session.state);

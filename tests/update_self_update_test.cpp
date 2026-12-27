@@ -2,6 +2,8 @@
 #include "lol/update/self_update.hpp"
 
 #include "support/update_fakes.hpp"
+#include <fcntl.h>
+#include <sys/file.h>
 #include <unistd.h>
 
 #include <catch2/catch_test_macros.hpp>
@@ -12,6 +14,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <format>
+#include <future>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -183,6 +186,33 @@ TEST_CASE("update refuses an unwritable directory with the sudo hint", "[update]
     CHECK(refused.error().fix.ends_with(R"(/o'\''brien'\''s $(bin)/lol' update)"));
 }
 
+TEST_CASE("an update that nobody typed stays within the major version", "[update]") {
+    // Whatever the REPL's check saw: the newest release may be another one by now.
+    Fixture f;
+    const FakeRelease major{.version = "1.0.0", .binary = test::fake_binary("1.0.0")};
+    major.publish(f.http, f.signer);
+    auto options = f.options();
+    options.unasked = true;
+    const auto refused = self_update(options, f.http);
+    REQUIRE_FALSE(refused.has_value());
+    CHECK(refused.error().code == Code::other_major);
+    CHECK(refused.error().fix == "lol update");
+    CHECK(f.http.requests().size() == 1); // before any download
+    f.untouched();
+
+    REQUIRE(self_update(f.options(), f.http).has_value()); // typed, it is what was asked for
+    CHECK(test::read_file(f.exe) == major.binary);
+}
+
+TEST_CASE("an update that nobody typed takes the next minor version", "[update]") {
+    Fixture f;
+    newer().publish(f.http, f.signer);
+    auto options = f.options();
+    options.unasked = true;
+    REQUIRE(self_update(options, f.http).has_value());
+    CHECK(test::read_file(f.exe) == newer().binary);
+}
+
 TEST_CASE("update refuses a package-managed binary", "[update]") {
     Fixture f;
     newer().publish(f.http, f.signer);
@@ -292,6 +322,102 @@ TEST_CASE("update says that it downloads, once it knows what", "[update]") {
         return self_update(options, f.http);
     }()));
     CHECK(said.size() == 1);
+}
+
+TEST_CASE("a slow update never replaces what a quicker one installed", "[update]") {
+    Fixture f;
+    newer().publish(f.http, f.signer);
+    auto options = f.options();
+    const auto later = test::fake_binary("0.3.0");
+    // While it downloads 0.2.0: somebody types `lol update`, and 0.3.0 is out by then.
+    SECTION("by a rename, as lol and install.sh do it") {
+        options.say = [&](std::string_view) {
+            test::write_file(f.dir / "other", later, 0755);
+            std::filesystem::rename(f.dir / "other", f.exe);
+        };
+    }
+    SECTION("into the same file") {
+        options.say = [&](std::string_view) { test::write_file(f.exe, later, 0755); };
+    }
+    const auto r = self_update(options, f.http);
+    REQUIRE_FALSE(r.has_value());
+    CHECK(r.error().code == Code::overtaken);
+    CHECK(r.error().message == std::format("another update of {} was quicker; this one installed "
+                                           "nothing",
+                                           f.exe.string()));
+    CHECK(test::read_file(f.exe) == later);
+    CHECK(test::listing(f.dir) == std::vector<std::string>{"lol"});
+}
+
+TEST_CASE("a lol that was replaced as its update began is none that the update may replace",
+          "[update]") {
+    Fixture f;
+    newer().publish(f.http, f.signer);
+    auto options = f.options();
+    // The one that runs is 0.1.0 still; 0.3.0 stands at its path already.
+    options.running = f.dir / "running";
+    std::filesystem::rename(f.exe, options.running);
+    const auto later = test::fake_binary("0.3.0");
+    test::write_file(f.exe, later, 0755);
+    const auto r = self_update(options, f.http);
+    REQUIRE_FALSE(r.has_value());
+    CHECK(r.error().code == Code::overtaken);
+    CHECK(test::read_file(f.exe) == later);
+}
+
+TEST_CASE("of two updates that end at once the second looks when the first is through",
+          "[update][concurrency]") {
+    const TempDir dir;
+    const auto exe = dir.path() / "lol";
+    test::write_file(exe, "0.1.0", 0755);
+    const auto began_with = file_at(exe).value();
+    auto slow = StagedBinary::write(dir.path(), "0.2.0").value();
+    // The quicker one is between its look and its rename.
+    const auto lock = dir.path() / ".lol.update.lock";
+    const int held = ::open(lock.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+    REQUIRE(::flock(held, LOCK_EX) == 0);
+    auto ended = std::async(std::launch::async, [&] { return slow.commit(exe, began_with); });
+    CHECK(ended.wait_for(std::chrono::milliseconds{200}) == std::future_status::timeout);
+    test::write_file(dir.path() / "other", "0.3.0", 0755);
+    std::filesystem::rename(dir.path() / "other", exe);
+    std::filesystem::remove(lock);
+    ::close(held);
+    const auto r = ended.get();
+    REQUIRE_FALSE(r.has_value());
+    CHECK(r.error().code == Code::overtaken);
+    CHECK(test::read_file(exe) == "0.3.0");
+    CHECK_FALSE(std::filesystem::exists(lock));
+}
+
+TEST_CASE("an update that cannot have the lock replaces nothing, and an old one is no hindrance",
+          "[update]") {
+    const TempDir dir;
+    const auto exe = dir.path() / "lol";
+    const auto lock = dir.path() / ".lol.update.lock";
+    test::write_file(exe, "0.1.0", 0755);
+    const auto began_with = file_at(exe).value();
+    auto staged = StagedBinary::write(dir.path(), "0.2.0").value();
+    std::filesystem::create_directory(lock);
+    const auto r = staged.commit(exe, began_with);
+    REQUIRE_FALSE(r.has_value());
+    CHECK(r.error().code == Code::io);
+    CHECK(test::read_file(exe) == "0.1.0");
+    std::filesystem::remove(lock);
+    test::write_file(lock, "", 0600); // of an update that was killed
+    REQUIRE(staged.commit(exe, began_with).has_value());
+    CHECK(test::read_file(exe) == "0.2.0");
+    CHECK(test::listing(dir.path()) == std::vector<std::string>{"lol"});
+}
+
+TEST_CASE("an update does not bring back a lol that was removed meanwhile", "[update]") {
+    Fixture f;
+    newer().publish(f.http, f.signer);
+    auto options = f.options();
+    options.say = [&](std::string_view) { std::filesystem::remove(f.exe); };
+    const auto r = self_update(options, f.http);
+    REQUIRE_FALSE(r.has_value());
+    CHECK(r.error().code == Code::io);
+    CHECK(test::listing(f.dir).empty());
 }
 
 TEST_CASE("update leaves another update's file alone", "[update]") {

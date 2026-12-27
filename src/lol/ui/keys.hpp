@@ -25,8 +25,7 @@ enum class KeyKind : std::uint8_t {
     right,
     ctrl_c,
     ctrl_d,
-    cursor, // no key: the terminal's answer to where the cursor is, its row (1-based) in `ch`
-    other,  // an escape sequence or control key lol does not use
+    other, // an escape sequence or control key lol does not use
 };
 
 struct Key {

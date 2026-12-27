@@ -4,7 +4,7 @@ import type { JSX } from '@solidjs/web';
 import { Icon } from '@ultimat3/ui';
 import { iconChevronRight } from '@ultimat3/ui/icons/chevron-right';
 import { createMemo, Show } from 'solid-js';
-import { isRunning, needsYou } from '../parts/state';
+import { isActive, needsYou } from '../parts/state';
 import { useT } from '../parts/text';
 import { useDeck } from '../store/context';
 import type { DeckId } from '../store/types';
@@ -32,20 +32,20 @@ export function FoldArrow(props: { readonly id: DeckId; readonly controls: strin
   );
 }
 
-/** Whether one of its tasks waits for a person, and how many run. */
+/** Whether one of its tasks waits for a person, and in how many something goes on. */
 export function Folded(props: { readonly id: DeckId }): JSX.Element {
   const t = useT();
   const deck = useDeck();
-  const tasks = createMemo(() =>
+  const all = createMemo(() =>
     deck
       .sessionIds(props.id)
-      .map((id) => deck.session(id))
-      .filter((one) => one?.kind === 'lol'),
+      .flatMap((id) => [id, ...deck.beside(id)])
+      .flatMap((id) => deck.session(id) ?? []),
   );
-  const runs = (): number => tasks().filter((one) => one !== undefined && isRunning(one)).length;
+  const runs = (): number => all().filter(isActive).length;
   return (
     <>
-      <Show when={tasks().some((one) => one !== undefined && needsYou(one))}>
+      <Show when={all().some(needsYou)}>
         <span class={styles.dab} title={t('deck.needs.title')} />
       </Show>
       <Show when={runs() > 0}>

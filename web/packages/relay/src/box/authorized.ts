@@ -1,4 +1,5 @@
 // Who may sign in at a box: the member's key goes into its authorized_keys, and an old one out.
+import type { Problem } from '@web/protocol';
 import { refuse } from '../problem';
 import { sameKey } from './keys';
 import type { KeyPair } from './port';
@@ -37,4 +38,11 @@ export const distrust = async (
     throw refuse('no_new_key', 'Your new key is not on this server, so the old one stays there.');
   }
   throw refuse('box_failed', `The old key could not be taken off: ${ran.err || 'try again'}`);
+};
+
+/** For a key that `trust` has put there. */
+export const STILL_REFUSED: Problem = {
+  code: 'refused_key',
+  message: 'Your key was added there, but the server still refuses it.',
+  fix: 'Look for PubkeyAuthentication and AuthorizedKeysFile in its sshd settings.',
 };

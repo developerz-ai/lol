@@ -40,6 +40,7 @@ export const openLive = ({ el, xterm, open, owner: first }: LiveInput): LiveTerm
     paper: { write: (bytes, drawn) => paper.write(bytes, drawn), wipe: () => paper.wipe() },
     onState: (next) => {
       state = next;
+      if (next.at !== 'live') paper.cut();
       owner.became(next);
     },
     later,

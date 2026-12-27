@@ -404,6 +404,12 @@ public:
     // time, for the rest of the run. The same request again would only be paid twice.
     [[nodiscard]] int cuts() const { return cuts_; }
 
+    // Who is asked first.
+    [[nodiscard]] std::string model() const {
+        const auto models = model_();
+        return models.empty() ? std::string{} : models.front();
+    }
+
     // The session's secret (Sessions::secret): the judge's requests carry it as agent `judge`.
     void set_session(std::string secret) { session_ = std::move(secret); }
 

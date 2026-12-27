@@ -6,6 +6,7 @@
 
 #include <fcntl.h>
 #include <poll.h>
+#include <sys/file.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -15,6 +16,7 @@
 #include <cctype>
 #include <cerrno>
 #include <charconv>
+#include <chrono>
 #include <csignal>
 #include <cstring>
 #include <format>
@@ -104,29 +106,30 @@ std::string shell_word(const std::string& path) {
 }
 
 constexpr std::string_view kStagePrefix = ".lol.update.";
+// Beside the binary: whoever may replace that may write here, and a lock on NFS needs a file that
+// is open for writing. One that a killed update left is taken by the next one.
+constexpr std::string_view kLock = ".lol.update.lock";
 
-// A `lol update` killed mid-way (kill -9, power loss) leaves its stage file: remove those whose
-// pid is gone or is ours. Another live pid is another update in flight and is left alone.
-void remove_stale_stages(const fs::path& dir) {
-    std::error_code ec;
-    for (const auto& entry : fs::directory_iterator(dir, ec)) {
-        const auto name = entry.path().filename().string();
-        if (!name.starts_with(kStagePrefix)) {
-            continue;
+std::expected<os::Fd, Error> lock_file(const fs::path& path) {
+    for (;;) {
+        os::Fd fd{::open(path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600)};
+        if (!fd) {
+            return std::unexpected(io_error("cannot open", path, errno));
         }
-        const std::string_view digits = std::string_view{name}.substr(kStagePrefix.size());
-        pid_t pid = 0;
-        const auto [end, perr] = std::from_chars(digits.data(), digits.data() + digits.size(), pid);
-        if (perr != std::errc{} || end != digits.data() + digits.size() || pid <= 0) {
-            continue;
+        while (::flock(fd.get(), LOCK_EX) != 0) {
+            if (errno != EINTR) {
+                return std::unexpected(io_error("cannot lock", path, errno));
+            }
         }
-        // Our own pid: an earlier lol that had it died mid-update (a container restarts lol with
-        // the same low pid), and nobody else writes a file by this name.
-        if (pid == ::getpid() || (::kill(pid, 0) != 0 && errno == ESRCH)) {
-            ::unlink(entry.path().c_str());
+        struct stat st{};
+        if (::fstat(fd.get(), &st) != 0 && errno != ESTALE) {
+            return std::unexpected(io_error("cannot look at", path, errno));
         }
+        if (st.st_nlink > 0) {
+            return fd;
+        }
+        // The one before has removed it, and somebody may have made another by now.
     }
-    // A directory we cannot list is reported by the open() that follows.
 }
 
 } // namespace
@@ -179,6 +182,41 @@ std::expected<void, Error> check_writable(const fs::path& exe) {
                                   : std::format("sudo {} update", shell_word(exe.string()))});
 }
 
+std::expected<FileId, Error> file_at(const fs::path& path) {
+    struct stat st{};
+    if (::stat(path.c_str(), &st) != 0) {
+        return std::unexpected(io_error("cannot look at", path, errno));
+    }
+    const auto modified =
+        std::chrono::seconds{st.st_mtim.tv_sec} + std::chrono::nanoseconds{st.st_mtim.tv_nsec};
+    return FileId{.device = st.st_dev,
+                  .inode = st.st_ino,
+                  .size = st.st_size,
+                  .modified_ns = modified.count()};
+}
+
+void remove_stale_stages(const fs::path& dir) {
+    std::error_code ec;
+    for (const auto& entry : fs::directory_iterator(dir, ec)) {
+        const auto name = entry.path().filename().string();
+        if (!name.starts_with(kStagePrefix)) {
+            continue;
+        }
+        const std::string_view digits = std::string_view{name}.substr(kStagePrefix.size());
+        pid_t pid = 0;
+        const auto [end, perr] = std::from_chars(digits.data(), digits.data() + digits.size(), pid);
+        if (perr != std::errc{} || end != digits.data() + digits.size() || pid <= 0) {
+            continue;
+        }
+        // Our own pid: an earlier lol that had it died mid-update (a container restarts lol with
+        // the same low pid), and nobody else writes a file by this name.
+        if (pid == ::getpid() || (::kill(pid, 0) != 0 && errno == ESRCH)) {
+            ::unlink(entry.path().c_str());
+        }
+    }
+    // A directory we cannot list is reported by the open() that follows.
+}
+
 std::expected<StagedBinary, Error> StagedBinary::write(const fs::path& dir,
                                                        std::string_view contents) {
     remove_stale_stages(dir);
@@ -218,7 +256,32 @@ StagedBinary::~StagedBinary() {
     }
 }
 
-std::expected<void, Error> StagedBinary::commit(const fs::path& target) {
+std::expected<void, Error> StagedBinary::commit(const fs::path& target, const FileId& replaces) {
+    // From the look to the rename one update at a time: the next one looks when this is through,
+    // and finds another file.
+    const auto lock = target.parent_path() / kLock;
+    const auto held = lock_file(lock);
+    if (!held) {
+        return std::unexpected(held.error());
+    }
+    auto done = rename_over(target, replaces);
+    ::unlink(lock.c_str()); // before `held` lets go: whoever waits for it sees that it is gone
+    return done;
+}
+
+std::expected<void, Error> StagedBinary::rename_over(const fs::path& target,
+                                                     const FileId& replaces) {
+    const auto there = file_at(target);
+    if (!there) {
+        return std::unexpected(there.error());
+    }
+    if (*there != replaces) {
+        return std::unexpected(Error{
+            .code = Code::overtaken,
+            .message = std::format("another update of {} was quicker; this one installed nothing",
+                                   target.string()),
+            .fix = "lol update"});
+    }
     if (::rename(path_.c_str(), target.c_str()) != 0) {
         return std::unexpected(io_error("cannot replace", target, errno));
     }
@@ -245,7 +308,9 @@ smoke_test(const fs::path& binary, std::string_view version, std::chrono::millis
     const auto pid = proc::spawn({.exe = binary.string(),
                                   .argv = {binary.string(), "--version"},
                                   .env = {},
-                                  .out = write_end.get()},
+                                  .out = write_end.get(),
+                                  // Should this lol be killed meanwhile, nobody else ends it.
+                                  .ends_after = std::chrono::ceil<std::chrono::seconds>(timeout)},
                                  {});
     if (!pid) {
         return std::unexpected(smoke_error(binary, errno_text(pid.error())));

@@ -4,6 +4,7 @@ import type { JSX } from '@solidjs/web';
 import { iconPlus } from '@ultimat3/ui/icons/plus';
 import { iconTerminal } from '@ultimat3/ui/icons/terminal';
 import { createMemo, createUniqueId, For, Show } from 'solid-js';
+import { hostBeside } from '../parts/address';
 import { IconButton } from '../parts/button';
 import { useT } from '../parts/text';
 import { useDeck } from '../store/context';
@@ -11,6 +12,7 @@ import type { DeckId } from '../store/types';
 import { type Desk, readDesk } from '../term/desk';
 import { type Row, shellRows, taskRows, useDesks } from '../term/splits';
 import { FoldArrow, Folded } from './fold';
+import { useFollow } from './follow';
 import { useNav } from './nav';
 import { inView, useOpener } from './new-terminal';
 import { linkOf } from './place';
@@ -33,6 +35,7 @@ export function BoxGroup(props: { readonly id: DeckId }): JSX.Element {
   const nav = useNav();
   const side = useSide();
   const opener = useOpener();
+  const follow = useFollow();
   const listId = createUniqueId();
   let head: HTMLElement | undefined;
   const box = createMemo(() => deck.box(props.id));
@@ -94,26 +97,33 @@ export function BoxGroup(props: { readonly id: DeckId }): JSX.Element {
             walk(event);
             fold(event);
           }}
+          onClick={follow}
           href={linkOf({ at: 'box', box: props.id })}
+          title={hostBeside(box())}
           aria-current={here()}
         >
-          <span class={styles.name}>{name()}</span>
-          <Show
-            when={trouble()}
-            fallback={
-              <Show
-                when={box()?.state === 'setup'}
-                fallback={
-                  <Show when={isShut()}>
-                    <Folded id={props.id} />
-                  </Show>
-                }
-              >
-                <span class={styles.dim}>{t('deck.box.settingUp')}</span>
-              </Show>
-            }
-          >
-            {(says) => <span class={[styles.dim, styles.bad] as string[]}>{says()}</span>}
+          <span class={styles.first}>
+            <span class={styles.name}>{name()}</span>
+            <Show
+              when={trouble()}
+              fallback={
+                <Show
+                  when={box()?.state === 'setup'}
+                  fallback={
+                    <Show when={isShut()}>
+                      <Folded id={props.id} />
+                    </Show>
+                  }
+                >
+                  <span class={styles.dim}>{t('deck.box.settingUp')}</span>
+                </Show>
+              }
+            >
+              {(says) => <span class={[styles.dim, styles.bad] as string[]}>{says()}</span>}
+            </Show>
+          </span>{' '}
+          <Show when={hostBeside(box())}>
+            {(host) => <span class={styles.host}>{host()}</span>}
           </Show>
         </a>
         <Show when={box()?.state === 'online'}>

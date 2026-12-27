@@ -64,6 +64,10 @@ public:
 
     [[nodiscard]] Result<int> user_version();
 
+    // Whether open() would still take this lol.db: Code::newer_schema, as open() says it, once a
+    // newer lol has migrated it. This connection goes on with it either way.
+    [[nodiscard]] Result<void> opens_again();
+
     [[nodiscard]] const std::filesystem::path& path() const;
 
     // Store internals: the cached prepared statement for `sql`, bindings cleared. Throws

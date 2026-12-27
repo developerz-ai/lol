@@ -5,8 +5,10 @@ import type { Session } from '@web/protocol';
 import { createMemo, Show } from 'solid-js';
 import { placeOfShell } from '../nav/new-terminal';
 import { linkOf } from '../nav/place';
+import { PathText } from '../parts/path-text';
 import { SessionStateView } from '../parts/session-state';
-import { goalOf, terminalName } from '../parts/state';
+import { commandOf } from '../parts/session-words';
+import { goalOf, isActive } from '../parts/state';
 import { type DeckTranslator, useT } from '../parts/text';
 import { useDeck } from '../store/context';
 import type { DeckId } from '../store/types';
@@ -23,30 +25,37 @@ export function SessionRow(props: { readonly id: DeckId }): JSX.Element {
   const t = useT();
   const deck = useDeck();
   const session = createMemo(() => deck.session(props.id));
-  /** What it was asked to do, or where a terminal is when its name is a program's. */
-  const more = (one: Session): string => {
-    if (one.kind === 'shell') return terminalName(one) === one.name ? '' : one.name;
-    return goalOf(one) ?? t('deck.noGoal');
-  };
+  const isShell = (): boolean => session()?.kind === 'shell';
   return (
     <Show when={session()}>
       {(one) => (
         <li>
           <a
             class={styles.row}
-            href={linkOf(
-              one().kind === 'shell' ? placeOfShell(one()) : { at: 'session', session: props.id },
-            )}
+            href={linkOf(isShell() ? placeOfShell(one()) : { at: 'session', session: props.id })}
           >
-            <span class={styles.name}>
-              {one().kind === 'shell' ? terminalName(one()) : one().name}
+            <span
+              class={
+                [styles.name, { [styles.quiet ?? '']: isShell() && !isActive(one()) }] as string[]
+              }
+            >
+              {isShell() ? commandOf(t, one()) : one().name}
             </span>
-            <span class={styles.goal} title={goalOf(one()) ?? undefined}>
-              {more(one())}
+            {/* What it was asked to do, or where a terminal is. */}
+            <span
+              class={[styles.goal, { [styles.folder ?? '']: isShell() }] as string[]}
+              title={isShell() ? one().dir : (goalOf(one()) ?? undefined)}
+            >
+              <Show when={isShell()} fallback={commandOf(t, one())}>
+                <PathText path={one().name} />
+              </Show>
             </span>
             <span class={styles.prs}>{prWords(t, one())}</span>
             <span class={styles.state}>
-              <SessionStateView session={one()} />
+              {/* At its prompt its first words say that it is a terminal. */}
+              <Show when={!isShell() || isActive(one())}>
+                <SessionStateView session={one()} />
+              </Show>
             </span>
           </a>
         </li>

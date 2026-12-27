@@ -83,6 +83,11 @@ export const calls: Handlers = {
   'box.history': ({ member }, { box }) => member.history(box),
   'box.dirs': ({ member }, { box }) => member.host(box).dirs(),
   'box.clone': ({ member }, { box, repo }) => member.host(box).clone(repo),
+  'files.list': ({ member }, { box, dir }) => member.host(box).files.list(dir),
+  'files.changed': ({ member }, { box, dir }) => member.host(box).files.changed(dir),
+  'files.read': ({ member }, { box, path }) => member.host(box).files.read(path),
+  'files.write': ({ member }, { box, path, text, stamp }) =>
+    member.host(box).files.write(path, text, stamp),
   'box.reclaim': ({ member }, { box }) => member.host(box).reclaim(),
   'box.clean': ({ member }, { box, ids }) => member.host(box).clean(ids),
   'box.github': ({ member }, { box }) => member.host(box).github(),
@@ -141,6 +146,10 @@ export const calls: Handlers = {
   'session.resume': ({ member }, { session }) => member.hostOf(session).resume(session),
   'session.seen': ({ member }, { session }) => {
     member.hostOf(session).seen(session);
+    return null;
+  },
+  'session.look': ({ page }, { sessions }) => {
+    page.looking = new Set(sessions);
     return null;
   },
   'session.close': async ({ member }, { session, startedAt }) => {

@@ -2,11 +2,15 @@
 // made anew.
 
 import type { JSX } from '@solidjs/web';
-import { createEffect, createMemo, createSignal, untrack } from 'solid-js';
+import type { Session } from '@web/protocol';
+import { createEffect, createMemo, createSignal, Show, untrack } from 'solid-js';
 import { useNav } from '../nav/nav';
 import { linkOf, type Place } from '../nav/place';
+import { hostBeside } from '../parts/address';
 import { LinkButton } from '../parts/button';
 import { PageHeader } from '../parts/header';
+import { PathText } from '../parts/path-text';
+import { ServerNow } from '../parts/server-now';
 import { useT } from '../parts/text';
 import { useDeck } from '../store/context';
 import type { DeckId } from '../store/types';
@@ -38,20 +42,33 @@ export function ShellsPage(props: {
     if (now) nav.back(isOver);
   });
   /** What runs in front, and where. */
-  const where = createMemo((before: string | undefined) => {
-    const shell = deck.session(props.shell);
-    if (shell === undefined) return before;
-    return shell.runs == null ? shell.dir : `${shell.runs} · ${shell.dir}`;
-  });
+  const front = createMemo((before: Session | undefined) => deck.session(props.shell) ?? before);
   return (
     <div class={styles.page}>
       <PageHeader
         title={deck.box(box)?.name ?? t('deck.terminal')}
-        sub={<span class={styles.where}>{where()}</span>}
+        sub={
+          <Show when={front()}>
+            {(shell) => (
+              <span class={styles.where} title={shell().dir}>
+                <Show when={hostBeside(deck.box(box))}>
+                  {(host) => <span class={styles.host}>{host()} · </span>}
+                </Show>
+                <Show when={shell().runs}>{(runs) => <span>{runs()} · </span>}</Show>
+                <PathText path={shell().name} />
+              </span>
+            )}
+          </Show>
+        }
         actions={
-          <LinkButton small kind="quiet" href={linkOf({ at: 'box', box })}>
-            {t('session.head.server', { box: deck.box(box)?.name ?? '' })}
-          </LinkButton>
+          <>
+            <ServerNow box={box} />
+            <span class={styles.server}>
+              <LinkButton small kind="quiet" href={linkOf({ at: 'box', box })}>
+                {t('session.head.server', { box: deck.box(box)?.name ?? '' })}
+              </LinkButton>
+            </span>
+          </>
         }
       />
       <div class={styles.body}>

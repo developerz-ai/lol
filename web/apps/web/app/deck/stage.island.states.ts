@@ -20,6 +20,12 @@ export const stageStates = defineIslandStates({
     ...at('box', 'one server, its disk almost full', { at: '#/box/home/box-2' }),
     ...at('box-offline', 'a server that does not answer', { at: '#/box/home/box-4' }),
     ...at('switch', 'anywhere in a few letters', { at: '#/', sheet: 'switch' }),
+    {
+      id: 'side-phone',
+      title: 'from one task to any other, on a phone',
+      props: { at: '#/session/home/1', sheet: 'side' },
+      viewport: PHONE,
+    },
     ...at('keys', 'the keys', { at: '#/', sheet: 'keys' }),
     ...at('task-works', 'a task in the middle of its work', { at: '#/session/home/1' }),
     ...at('task-asks', 'lol asks two things', { at: '#/session/home/2' }),

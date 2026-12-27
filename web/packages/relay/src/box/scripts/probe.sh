@@ -4,6 +4,7 @@
 #   others    tmux sessions that are not lol's, when they changed
 #   session   one of ours, when anything about it changed; gone: it is off the list
 #   front     of a shell: the folder it is in and what runs there, when that changed
+#   says      of a shell with a lol in it: that one's state, at each look
 #   ready     after the first look at all sessions
 # Its input is its remote control: `fast`, `slow`, `now` (look at the sessions), `all` (and at the
 # rest), or an empty line (still there). When that ends, or nothing comes for five minutes, it ends too.
@@ -41,7 +42,7 @@ vitals() { # full
     timeout 2 stat -f -c '@disk %S %b %f %a' "$disk"
   fi
   echo @end
-  [[ -z $1 ]] || others
+  [[ -z $1 ]] || { others; says; }
 }
 
 # When it hangs, nothing is said about what is in it. Not into our own output: tmux hands that on to
@@ -54,12 +55,24 @@ others() {
       [[ $line != @others ]] || return
     done < <(
       timeout 2 tmux -u list-sessions \
-        -F $'@x\t#{session_created} #{session_id}\t#{session_name}\t#{pane_current_command}\t#{pane_current_path}' 2>/dev/null
+        -F $'@x\t#{session_created} #{session_id}\t#{session_name}\t#{pane_current_command}\t#{pane_title}\t#{pane_current_path}' 2>/dev/null
       (($? == 124)) || echo @others
     )
   else
     echo @others
   fi
+}
+
+# A lol that somebody runs in a terminal has no link to us, but its title tells how it goes. One
+# process, and only while there is one.
+says() {
+  local line
+  [[ ${fronts[*]} == *' "lol"'* ]] || return 0
+  while IFS= read -r -t 3 line; do
+    printf '%s\n' "$line"
+  done < <(
+    timeout 2 tmux -u -L lol list-sessions -F $'@t\t#{session_name}\t#{pane_title}' 2>/dev/null </dev/null
+  )
 }
 
 declare -A was=() fronts=() ran=()
@@ -76,7 +89,7 @@ sessions() {
     [[ -e $d/queued ]] && queued=true
     alive "$id" && live=true && read -r kind <"$d/kind" && [[ $kind == shell ]] && shells+=("$id")
     [[ -r $d/code ]] && read -r code <"$d/code"
-    [[ -r $d/tries ]] && read -r tries <"$d/tries"
+    tries_of "$id"
     key=$queued$live$code$tries$state
     [[ ${was[$id]-} == "$key" ]] && continue
     was[$id]=$key
@@ -107,14 +120,14 @@ sessions() {
 # a link, and going there instead would hang with a network drive that is gone.
 tell_fronts() {
   local id at front runs json now links=()
-  local -A who=() names=()
+  local -A who=() names=() words=()
   for id in "$@"; do
     front_of "$id" || continue
     # How long it has run, in nanoseconds: the same number is the same folder.
     now= && read -r now 2>/dev/null <"/proc/$front/schedstat"
     [[ $now && ${ran[$id]-} == "$front $now" ]] && continue
     ran[$id]="$front $now"
-    who[$front]=$id names[$id]=null links+=("$front/cwd")
+    who[$front]=$id names[$id]=null words[$id]=$runs links+=("$front/cwd")
     [[ -z $runs ]] || { to_json "$runs" && names[$id]="\"$json\""; }
   done
   ((${#links[@]})) || return 0
@@ -123,6 +136,8 @@ tell_fronts() {
     to_json "${at#* }"
     [[ -z $id || ${fronts[$id]-} == "$json ${names[$id]}" ]] && continue
     fronts[$id]="$json ${names[$id]}"
+    # For a restart of the server: `again` in session.sh.
+    printf %s "${at#* }" >"$web/$id/at" && printf %s "${words[$id]}" >"$web/$id/ran"
     printf '{"t":"front","id":"%s","dir":"%s","runs":%s}\n' "$id" "$json" "${names[$id]}"
   done < <(cd /proc && find "${links[@]}" -maxdepth 0 -printf '%p %l\0' 2>/dev/null)
 }

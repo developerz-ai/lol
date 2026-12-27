@@ -1,5 +1,6 @@
 // A `BoxHost` that notes what it is asked and says what a test makes it say.
 import type { Box, LinkEvent, Session, SessionState, Vitals } from '@web/protocol';
+import type { Files } from '../box/files';
 import type {
   BoxEnv,
   BoxEvents,
@@ -151,6 +152,24 @@ export class FakeHost implements BoxHost {
     this.note('dirs');
     return [];
   }
+  readonly files: Files = {
+    list: async (dir) => {
+      this.note('files.list', dir);
+      return { dir, entries: [], more: false };
+    },
+    changed: async (dir) => {
+      this.note('files.changed', dir);
+      return { files: [], more: false };
+    },
+    read: async (path) => {
+      this.note('files.read', path);
+      return { text: '', stamp: '0'.repeat(64) };
+    },
+    write: async (path) => {
+      this.note('files.write', path);
+      return { stamp: '1'.repeat(64) };
+    },
+  };
   async clone(repo: string) {
     this.note('clone', repo);
     return { path: `/w/${repo}`, name: repo, branch: 'main', usedAt: 0 };

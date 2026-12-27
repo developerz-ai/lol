@@ -8,6 +8,8 @@ trap 'rm -f "$log"' EXIT
 lol=$(command -v lol) || lol=$HOME/.local/bin/lol
 if [[ -x $lol ]]; then
   before=$(version "$lol")
+  # Never in the place of somebody's own work.
+  [[ $before != *-dev* ]] || { echo "lol $before"; exit 0; }
   if timeout 300 "$lol" update &>"$log"; then
     after=$(version "$lol")
     new_enough "$after" "$2" || old "$after" "$2"

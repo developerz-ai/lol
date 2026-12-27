@@ -48,6 +48,7 @@ struct ChildPlan {
     int err = -1;
     int go = -1;     // a byte comes once `watch` knows the child
     int report = -1; // CLOEXEC: errno, when the child fails before its exec
+    unsigned ends_after = 0;
 };
 
 // Closes every descriptor from 3 up but `keep` (-1 for none). Async-signal-safe: no allocation.
@@ -124,6 +125,7 @@ void close_all_but(std::array<int, 4> keep) noexcept {
         // From here on it is the watcher's, which may ask with TERM before it kills.
         os::untether()) {
         limit_open_files();
+        (void)::alarm(plan.ends_after); // an exec keeps it; 0 sets none
         ::execve(plan.exe, plan.argv, plan.envp);
     }
     const int why = errno;
@@ -181,7 +183,8 @@ std::expected<pid_t, int> spawn(Program program, const GroupWatch& watch) {
                              .out = program.out,
                              .err = program.err,
                              .go = go->read.get(),
-                             .report = report->write.get()};
+                             .report = report->write.get(),
+                             .ends_after = static_cast<unsigned>(program.ends_after.count())};
         pid = ::fork();
         if (pid == 0) {
             run_child(plan);
