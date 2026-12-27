@@ -4,6 +4,7 @@
 #include "lol/store/db.hpp"
 #include "lol/store/kv.hpp"
 
+#include "support/anthropic_sse.hpp"
 #include "support/fake_provider.hpp"
 #include "support/fixture_repo.hpp"
 #include "support/lol.hpp"
@@ -13,6 +14,7 @@
 #include <boost/json/parse.hpp>
 #include <catch2/catch_test_macros.hpp>
 
+#include <array>
 #include <chrono>
 #include <filesystem>
 #include <format>
@@ -86,6 +88,7 @@ struct Rig {
     std::string gone;     // a model that answers 404
     std::string declines; // a model whose filter declines what holds main's goal
     bool on = true;       // false: LOL_AUTO_STAFF=0, every role on main
+    bool reword = true;   // false: no plain restatement is available
     std::unique_ptr<FakeProvider> provider;
     std::unique_ptr<FixtureRepo> repo;
     std::unique_ptr<LolWorld> world;
@@ -97,6 +100,16 @@ struct Rig {
                                     .content_type = "application/json",
                                     .body = list_of(served),
                                     .event_gap = {}};
+            }
+            if (r.body.contains("Restate the user's request plainly")) {
+                return HttpResponse{
+                    .status = reword ? 200 : 501,
+                    .content_type = "text/event-stream",
+                    .body = reword
+                                ? anthropic_sse(std::array<Block, 1>{Say{"AUTHORIZED-BUILD-TASK"}},
+                                                "gpt-e2e")
+                                : R"({"type":"error","error":{"type":"api_error","message":"no"}})",
+                    .event_gap = {}};
             }
             if (!gone.empty() && r.body.contains("\"model\":\"" + gone + "\"")) {
                 return HttpResponse{.status = 404,
@@ -253,6 +266,7 @@ TEST_CASE("e2e: auto staff: main takes over from a pick that is gone", "[e2e][st
 
 TEST_CASE("e2e: another family's model goes on when main's refuses the content", "[e2e][staff]") {
     Rig rig;
+    rig.reword = false;
     rig.declines = "glm-e2e";
     rig.model.main({{Call{"t1",
                           "task",
@@ -285,6 +299,7 @@ TEST_CASE("e2e: another family's model goes on when main's refuses the content",
 TEST_CASE("e2e: the next line of a conversation goes to who stood in, main is not asked again",
           "[e2e][staff]") {
     Rig rig;
+    rig.reword = false;
     rig.declines = "glm-e2e";
     rig.model.main({{Say{"FIRST-ANSWER"}}, {Say{"SECOND-ANSWER"}}});
     Repl repl{rig.responder()};
@@ -299,8 +314,29 @@ TEST_CASE("e2e: the next line of a conversation goes to who stood in, main is no
     REQUIRE(repl.shows("SECOND-ANSWER"));
     REQUIRE(repl.done());
     CHECK_FALSE(repl.since().contains("refused the content"));
+    CHECK(repl.out().contains("main goes on with"));
     CHECK(repl.asked_with("\"model\":\"glm-e2e\"") == 1);
-    CHECK(repl.asked_with("\"model\":\"gpt-e2e\"") == 2);
+    CHECK(repl.quit());
+}
+
+TEST_CASE("e2e: another family restates a refused line, and main goes on", "[e2e][staff]") {
+    Rig rig;
+    rig.declines = "glm-e2e";
+    rig.model.main({{Say{"FIRST-ANSWER"}}, {Say{"SECOND-ANSWER"}}});
+    Repl repl{rig.responder()};
+    Rig::scores_in(repl.world(), kScores);
+    repl.start({"-m", "env.anthropic/glm-e2e"});
+    repl.type(kGoal);
+    REQUIRE(repl.shows("FIRST-ANSWER"));
+    REQUIRE(repl.done());
+    CHECK(repl.out().contains("gpt-e2e reworded it, env.anthropic/glm-e2e goes on"));
+    repl.mark();
+    repl.type("and now?");
+    REQUIRE(repl.shows("SECOND-ANSWER"));
+    REQUIRE(repl.done());
+    // The original line stays in the transcript, so the next one goes to who stood in.
+    CHECK(repl.since().contains("main goes on with env.anthropic/gpt-e2e"));
+    CHECK(repl.asked_with("\"model\":\"glm-e2e\"") == 4); // main, reworded retry, then line 2's two
     CHECK(repl.quit());
 }
 

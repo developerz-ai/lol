@@ -70,6 +70,7 @@ private:
         std::map<std::string, Refusal, std::less<>> by; // the model
         bool main_too = false;        // main refused what the agent's last request held
         std::string in_mains_place{}; // who answers what the agent asks of main; empty: main
+        bool rewound = false;         // a reword was already tried for the newest refused message
     };
 
     // acting(), for a request that holds `messages`; null = for the agent's last one.
@@ -84,6 +85,12 @@ private:
     // Who can still be asked in main's place; those whose window holds the request first.
     boost::asio::awaitable<std::vector<std::string>> stand_ins(const provider::Request& request,
                                                                const provider::Error& why);
+    // Have another family's model restate what main refused plainly, and ask main once more with
+    // that wording. nullopt = no reword was tried; else main's answer to the reworded request.
+    boost::asio::awaitable<std::optional<std::expected<provider::Message, provider::Error>>>
+    reword_and_retry(const provider::Request& request,
+                     const provider::Error& why,
+                     provider::EventSink& sink);
     void goes_on_with(const std::string& ref,
                       const provider::Request& request,
                       const provider::Error& why);
@@ -107,6 +114,7 @@ private:
     bool planning_ = false;         // the one that says who plans
     std::set<std::string> refused_; // whose account was refused in this run, each told once
     std::map<std::string, Refusals, std::less<>> refusals_; // by agent
+    int rewords_ = 0;                                       // rewords tried in this run
 };
 
 } // namespace lol::app

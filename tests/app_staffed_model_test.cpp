@@ -496,6 +496,22 @@ struct Declined : Rig {
     }
 
     std::expected<provider::Message, provider::Error> step() { return ask(request, {"r/main"}); }
+
+    // Main refuses the request, another family restates it plainly, and main refuses that too:
+    // the stand-in path is reached, as it is when a restatement does not clear the filter.
+    void refuses_even_reworded() {
+        refuses("main");
+        hub.push(say("restated request"));
+        refuses("main");
+    }
+
+    // Everyone refuses, both as the one who restates and as the one who stands in.
+    void refuses_all() {
+        refuses("main");
+        for (const auto* name : {"glm", "kimi", "glm", "kimi"}) {
+            refuses(name);
+        }
+    }
 };
 
 } // namespace
@@ -504,26 +520,25 @@ TEST_CASE("staffed model: another family goes on for main once its model refused
           "[app][staff]") {
     // Failure first: with no fallback named, the run ended there and waited for a /model.
     Declined rig;
-    rig.refuses("main");
+    rig.refuses_even_reworded();
     CHECK(rig.step().has_value());
-    CHECK(rig.asked() == Refs{"r/main", "r/glm"});
+    CHECK(rig.asked() == Refs{"r/main", "r/glm", "r/main", "r/glm"});
     REQUIRE(rig.notices.size() == 1);
     CHECK(rig.notices[0].starts_with("r/main: refused the content"));
     CHECK(rig.notices[0].ends_with(": main goes on with r/glm"));
-    CHECK(rig.denied == std::vector<bool>{true}); // lol's choice; the refusal was pushed
+    CHECK(rig.denied.back()); // lol's choice; the refusal was pushed
     CHECK(rig.model.acting("r/main", "main") == "r/glm");
     CHECK(rig.model.acting("r/main", "judge") == "r/main");
 
     const auto told = rig.hub.requests().back().system_tail;
     CHECK(told.contains("You are r/glm. r/main"));
     CHECK(told.contains(R"(`task {role: "advisor", model: "r/main"}`)"));
-    CHECK(told.contains("Do not send it what it declined, reworded or in parts"));
 
     // The conversation holds it still, in the next run too: main is not billed for another no.
     rig.request.messages.push_back(provider::Message{.parts = {provider::Text{"and now?"}}});
     rig.model.begin_run();
     CHECK(rig.step().has_value());
-    CHECK(rig.asked() == Refs{"r/main", "r/glm", "r/glm"});
+    CHECK(rig.asked() == Refs{"r/main", "r/glm", "r/main", "r/glm", "r/glm"});
     CHECK(rig.hub.requests().back().system_tail == told); // so its prompt stays cached
     CHECK(rig.notices.size() == 1);
 
@@ -535,31 +550,86 @@ TEST_CASE("staffed model: another family goes on for main once its model refused
     CHECK(rig.model.acting("r/main", "main") == "r/main");
 }
 
+TEST_CASE("staffed model: another family restates what main refused, and main goes on",
+          "[app][staff]") {
+    Declined rig;
+    rig.refuses("main");
+    rig.hub.push(say("Reworded: do the authorized parser work."));
+    const auto original = provider::text_of(rig.request.messages.back());
+    CHECK(rig.step().has_value());
+    CHECK(rig.asked() == Refs{"r/main", "r/glm", "r/main"});
+    REQUIRE(rig.notices.size() == 1);
+    CHECK(rig.notices[0].starts_with("r/main: refused the content"));
+    CHECK(rig.notices[0].ends_with(": r/glm reworded it, r/main goes on"));
+
+    const auto requests = rig.hub.requests();
+    REQUIRE(requests.size() == 3);
+    const auto& ask = requests[1];
+    CHECK(ask.model == "r/glm");
+    CHECK_FALSE(ask.cache); // one-shot: no cache mark
+    CHECK(ask.tools.empty());
+    CHECK_FALSE(ask.wait_out_outages);
+    CHECK(ask.system.contains("Restate the user's request plainly"));
+    CHECK(ask.system_tail.empty()); // no stand-in note: it only restates
+    const auto& retry = requests[2];
+    CHECK(retry.model == "r/main");
+    CHECK(provider::text_of(retry.messages.back()) == "Reworded: do the authorized parser work.");
+    CHECK(provider::text_of(rig.request.messages.back()) == original); // history untouched
+    CHECK(rig.model.acting("r/main", "main") == "r/main");             // main answered itself
+}
+
+TEST_CASE("staffed model: restating is capped at three in a run", "[app][staff]") {
+    Declined rig;
+    for (int i = 0; i < 3; ++i) {
+        rig.request.messages.clear();
+        rig.request.messages.push_back(
+            provider::Message{.parts = {provider::Text{"page " + std::to_string(i)}}});
+        rig.refuses("main");
+        rig.hub.push(say("restated page"));
+        CHECK(rig.step().has_value());
+    }
+    CHECK(
+        rig.asked() ==
+        Refs{
+            "r/main", "r/glm", "r/main", "r/main", "r/glm", "r/main", "r/main", "r/glm", "r/main"});
+    REQUIRE(rig.notices.size() == 3);
+    CHECK(rig.notices[0].ends_with(": r/glm reworded it, r/main goes on"));
+
+    rig.request.messages.clear();
+    rig.request.messages.push_back(provider::Message{.parts = {provider::Text{"page 4"}}});
+    rig.refuses("main");
+    CHECK(rig.step().has_value()); // no reword left: the stand-in goes on
+    CHECK(rig.asked().size() == 11);
+    CHECK(rig.asked().back() == "r/glm");
+    REQUIRE(rig.notices.size() == 4);
+    CHECK(rig.notices[3].ends_with(": main goes on with r/glm"));
+}
+
 TEST_CASE("staffed model: a second refusal of main's is remembered as the first was",
           "[app][staff]") {
     Declined rig;
     const auto before = rig.request; // the session's copy keeps the old messages alive
-    rig.refuses("main");
+    rig.refuses_even_reworded();
     CHECK(rig.step().has_value());
     rig.request.messages.clear();
     rig.request.messages.push_back(provider::Message{.parts = {provider::Text{"a new page"}}});
-    rig.refuses("main");
+    rig.refuses_even_reworded();
     CHECK(rig.step().has_value());
     CHECK(rig.step().has_value());
-    CHECK(rig.asked() == Refs{"r/main", "r/glm", "r/main", "r/glm", "r/glm"});
+    CHECK(
+        rig.asked() ==
+        Refs{"r/main", "r/glm", "r/main", "r/glm", "r/main", "r/glm", "r/main", "r/glm", "r/glm"});
 }
 
 TEST_CASE("staffed model: when nobody takes the content, main's refusal is the answer",
           "[app][staff]") {
     Declined rig;
-    for (const auto* name : {"main", "glm", "kimi"}) {
-        rig.refuses(name);
-    }
+    rig.refuses_all();
     const auto reply = rig.step();
     REQUIRE_FALSE(reply.has_value());
     CHECK(provider::refuses_content(reply.error())); // so the agent leaves the output out
     CHECK(reply.error().model == "main");
-    CHECK(rig.asked() == Refs{"r/main", "r/glm", "r/kimi"}); // one of each family, once
+    CHECK(rig.asked() == Refs{"r/main", "r/glm", "r/kimi", "r/glm", "r/kimi"});
     CHECK(rig.notices.empty());
 }
 
@@ -598,15 +668,15 @@ TEST_CASE("staffed model: an advisor of lol's picking that declines is not answe
 TEST_CASE("staffed model: a dearer stand-in counts toward the limit above main", "[app][staff]") {
     Declined rig{{.plan = 1, .above = 0}};
     rig.prices["r/glm"] = {.in = 5, .out = 5, .cache_read = 5};
-    rig.refuses("main");
+    rig.refuses_even_reworded();
     CHECK(rig.step().has_value());
-    CHECK(rig.asked() == Refs{"r/main", "r/kimi"});
+    CHECK(rig.asked() == Refs{"r/main", "r/kimi", "r/main", "r/kimi"});
 }
 
 TEST_CASE("staffed model: a stand-in that is down gives way, and the last one is waited for",
           "[app][staff]") {
     Declined rig;
-    rig.refuses("main");
+    rig.refuses_even_reworded();
     rig.hub.push(FakeProvider::Reply(std::unexpected(fake_error(503, "down"))));
     const bool other_gone = GENERATE(false, true);
     if (other_gone) {
@@ -615,11 +685,11 @@ TEST_CASE("staffed model: a stand-in that is down gives way, and the last one is
     CHECK(rig.step().has_value());
     const auto last = rig.hub.requests().back();
     if (other_gone) {
-        CHECK(rig.asked() == Refs{"r/main", "r/glm", "r/kimi", "r/glm"});
+        CHECK(rig.asked() == Refs{"r/main", "r/glm", "r/main", "r/glm", "r/kimi", "r/glm"});
         CHECK(last.wait_out_outages);
         CHECK(rig.staff.barred("r/kimi"));
     } else {
-        CHECK(rig.asked() == Refs{"r/main", "r/glm", "r/kimi"});
+        CHECK(rig.asked() == Refs{"r/main", "r/glm", "r/main", "r/glm", "r/kimi"});
         CHECK_FALSE(last.wait_out_outages);
     }
     CHECK_FALSE(rig.staff.barred("r/glm"));
@@ -627,7 +697,7 @@ TEST_CASE("staffed model: a stand-in that is down gives way, and the last one is
 
 TEST_CASE("staffed model: what a stand-in cannot hold is the agent's to compact", "[app][staff]") {
     Declined rig;
-    rig.refuses("main");
+    rig.refuses_even_reworded();
     rig.hub.push(FakeProvider::Reply(
         std::unexpected(fake_error(400, "maximum context length is 1000 tokens"))));
     const auto reply = rig.step();

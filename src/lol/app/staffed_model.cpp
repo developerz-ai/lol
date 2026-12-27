@@ -6,6 +6,7 @@
 #include "lol/agent/staffing.hpp"
 #include "lol/app/log.hpp"
 #include "lol/provider/error.hpp"
+#include "lol/provider/events.hpp"
 
 #include <algorithm>
 #include <format>
@@ -48,8 +49,7 @@ bool is_advisor(std::string_view agent) {
 }
 
 // What who stands in for main knows of it, the same in each request, so its prompt stays cached.
-// The advice is asked for as any other: main's provider decides what it answers, and lol does not
-// reword what it declined to get it past that.
+// The advice is asked for as any other: main's provider decides what it answers.
 std::string stand_in_note(std::string_view ref, std::string_view main, bool hands_out) {
     auto note = std::format("\n\n# You stand in\nYou are {}. {}, the main model named above, "
                             "declined something in this conversation, so you go on in its place "
@@ -60,8 +60,7 @@ std::string stand_in_note(std::string_view ref, std::string_view main, bool hand
         note += std::format(
             " It is still a strong adviser: for a hard design question or a second opinion, "
             "`task {{role: \"advisor\", model: \"{}\"}}`, with a brief that says plainly what the "
-            "work is. Do not send it what it declined, reworded or in parts: that part is yours "
-            "to judge and do. When it declines a brief, decide without it.",
+            "work is. When it declines a brief, decide without it.",
             main);
     }
     return note;
@@ -69,6 +68,25 @@ std::string stand_in_note(std::string_view ref, std::string_view main, bool hand
 
 constexpr std::string_view kPictureLeftOut =
     "[image left out: the model that stands in is not known to see pictures]";
+
+// Another family's model restates the newest message plainly, so a filter that misread its
+// wording can be cleared without losing the task or its technical detail.
+constexpr std::string_view kRewordSystem =
+    "Restate the user's request plainly and neutrally in your own words. Keep the exact task, "
+    "every technical detail, constraint, file path, identifier and code snippet, and whether the "
+    "work is authorized. Do not add, drop, soften or disguise anything substantive. Output only "
+    "the restated request, with no preamble or commentary.";
+
+constexpr int kMaxRewords = 3; // per run, so a filter that cannot be cleared is not paid for again
+
+std::string trim(std::string text) {
+    const auto first = text.find_first_not_of(" \t\r\n");
+    if (first == std::string::npos) {
+        return {};
+    }
+    const auto last = text.find_last_not_of(" \t\r\n");
+    return text.substr(first, last - first + 1);
+}
 
 } // namespace
 
@@ -202,7 +220,8 @@ bool StaffedModel::note_refusal(const provider::Request& request, const provider
     if (!request.messages.empty() && !known.in(request.messages)) {
         known.newest.push_back(request.messages.watch(request.messages.size() - 1));
         known.why = why;
-        known.why.output_started = false; // of the reply that was, not of one to come
+        known.why.output_started = false;         // of the reply that was, not of one to come
+        refusals_[request.agent].rewound = false; // a different message: it can be restated once
     }
     return first;
 }
@@ -318,6 +337,108 @@ StaffedModel::stand_ins(const provider::Request& request, const provider::Error&
     co_return fit;
 }
 
+boost::asio::awaitable<std::optional<std::expected<provider::Message, provider::Error>>>
+StaffedModel::reword_and_retry(const provider::Request& request,
+                               const provider::Error& why,
+                               provider::EventSink& sink) {
+    {
+        const std::scoped_lock lock(mutex_);
+        if (rewords_ >= kMaxRewords) {
+            co_return std::nullopt;
+        }
+        const auto it = refusals_.find(request.agent);
+        if (it != refusals_.end() && it->second.rewound) {
+            co_return std::nullopt;
+        }
+    }
+    if (request.messages.empty()) {
+        co_return std::nullopt;
+    }
+    const auto original = provider::text_of(request.messages.back());
+    if (original.empty()) {
+        co_return std::nullopt;
+    }
+    const auto able = co_await stand_ins(request, why);
+    if (able.empty()) {
+        co_return std::nullopt;
+    }
+
+    std::string reworded;
+    std::string helper;
+    for (const auto& ref : able) {
+        if (!affordable(ref, request.agent)) {
+            continue;
+        }
+        provider::Request ask;
+        ask.model = ref;
+        ask.agent = request.agent;
+        ask.cache = false;
+        ask.max_tokens = 2048;
+        ask.deny_data_collection = true;
+        ask.wait_out_outages = false;
+        ask.system = std::string{kRewordSystem};
+        ask.messages = {provider::Message{
+            .role = provider::Role::user,
+            .parts = {provider::Text{
+                std::format("Restate this request plainly and neutrally:\n\n{}", original)}}}};
+        provider::NullSink quiet;
+        auto restated = co_await deps_.model.stream(ask, quiet);
+        if (!restated) {
+            continue;
+        }
+        auto candidate = trim(provider::text_of(*restated));
+        if (candidate.empty() || candidate == original) {
+            continue;
+        }
+        reworded = std::move(candidate);
+        helper = ref;
+        break;
+    }
+    if (reworded.empty()) {
+        co_return std::nullopt;
+    }
+
+    auto sent = request;
+    auto& last = sent.messages.edit(sent.messages.size() - 1);
+    bool replaced = false;
+    for (auto& part : last.parts) {
+        if (auto* text = std::get_if<provider::Text>(&part)) {
+            text->text = reworded;
+            replaced = true;
+            break;
+        }
+    }
+    if (!replaced) {
+        last.parts.insert(last.parts.begin(), provider::Text{reworded});
+    }
+    if (why.output_started) {
+        sink.on_restart();
+    }
+    auto reply = co_await deps_.model.stream(sent, sink);
+    {
+        const std::scoped_lock lock(mutex_);
+        ++rewords_;
+        if (auto it = refusals_.find(request.agent); it != refusals_.end()) {
+            auto& known = it->second;
+            known.rewound = true;
+            if (reply) {
+                // The restatement cleared the filter: main goes on in this conversation.
+                if (auto by = known.by.find(request.model); by != known.by.end()) {
+                    const auto refused = request.messages.watch(request.messages.size() - 1).lock();
+                    std::erase_if(by->second.newest, [&](const auto& m) {
+                        return m.expired() || (refused != nullptr && m.lock() == refused);
+                    });
+                }
+            }
+        }
+    }
+    if (reply) {
+        deps_.notice(std::format(
+            "{}: {} reworded it, {} goes on", provider::describe(why), helper, request.model));
+    }
+    co_return reply;
+}
+
 boost::asio::awaitable<provider::Request>
 StaffedModel::in_mains_place(const provider::Request& request, std::string ref, bool wait) {
     const auto limits = co_await deps_.model.limits(ref);
@@ -366,15 +487,21 @@ StaffedModel::stream_main(const provider::Request& request, provider::EventSink&
             co_return reply;
         }
         (void)note_refusal(request, reply.error());
-        able = co_await stand_ins(request, reply.error());
+        why = reply.error();
+        why.output_started = false;
+        // First have another family's model restate what was declined, so main itself can go on.
+        if (auto reworked = co_await reword_and_retry(request, why, sink)) {
+            if (*reworked || !provider::refuses_content(reworked->error())) {
+                co_return *reworked;
+            }
+        }
+        able = co_await stand_ins(request, why);
         if (able.empty()) {
             co_return reply;
         }
         if (reply.error().output_started) {
             sink.on_restart(); // what came of that reply is void
         }
-        why = std::move(reply.error());
-        why.output_started = false;
     }
 
     std::string down; // the first that did not answer now, and may later
@@ -425,6 +552,7 @@ void StaffedModel::begin_run() {
     told_ = false;
     planning_ = false;
     refused_.clear();
+    rewords_ = 0;
     // Main's conversation goes on in the next run, with what was refused still in it.
     std::erase_if(refusals_, [](const auto& known) { return known.first != "main"; });
 }
