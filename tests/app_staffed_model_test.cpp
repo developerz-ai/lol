@@ -407,6 +407,23 @@ TEST_CASE("staffed model: a refusal of main's is terminal too, with no model in 
     CHECK(rig.asked() == Refs{"r/main"});
 }
 
+TEST_CASE("staffed model: main's refusal of a pick's fallback is remembered", "[app][staff]") {
+    Rig rig;
+    const auto request = conversation();
+    rig.hub.push(FakeProvider::Reply(std::unexpected(fake_error(503, "down"))));
+    rig.refuses("main");
+    const auto first = rig.ask(request, {"r/cheap"});
+    REQUIRE_FALSE(first.has_value());
+    CHECK(provider::refuses_content(first.error()));
+    CHECK(rig.asked() == Refs{"r/cheap", "r/main"});
+    // The pick is still down, and main has refused this: it is not asked again.
+    rig.hub.push(FakeProvider::Reply(std::unexpected(fake_error(503, "down"))));
+    const auto again = rig.ask(request, {"r/cheap"});
+    REQUIRE_FALSE(again.has_value());
+    CHECK(provider::refuses_content(again.error()));
+    CHECK(rig.asked() == Refs{"r/cheap", "r/main", "r/cheap"});
+}
+
 TEST_CASE("staffed model: a refused request is not sent again unchanged", "[app][staff]") {
     Rig rig;
     const auto request = conversation();
@@ -480,7 +497,7 @@ TEST_CASE("failover: the next model starts anew after one that refused in mid-re
         [](FakeProvider& m, provider::Request& req, Restarts& out, Observer& told)
             -> asio::awaitable<std::expected<provider::Message, provider::Error>> {
             co_return co_await stream_through(
-                m, req, out, {"r/a", "r/b", "r/c"}, nullptr, failover_notice(told), true);
+                m, req, out, {"r/a", "r/b", "r/c"}, nullptr, failover_notice(told), 3);
         },
         hub,
         request,

@@ -20,10 +20,11 @@ stream_through(Model& model,
                std::vector<std::string> models,
                std::string* answered,
                OnSwitch on_switch,
-               bool allow_content_failover) {
+               std::size_t user_chain) {
     if (models.empty()) {
         models.push_back(request.model);
     }
+    user_chain = std::min(user_chain, models.size());
     std::vector<std::string> failed; // who answered so, maybe in another's place: not asked again
     for (std::size_t i = 0;;) {
         request.model = models[i];
@@ -32,7 +33,7 @@ stream_through(Model& model,
         }
         auto reply = co_await model.stream(request, sink);
         if (reply || !provider::can_fail_over(reply.error()) ||
-            (provider::refuses_content(reply.error()) && !allow_content_failover)) {
+            (provider::refuses_content(reply.error()) && i + 1 >= user_chain)) {
             co_return reply;
         }
         const auto& why = reply.error();

@@ -42,8 +42,9 @@ struct AgentSpec {
     std::string name = "main";
     std::string role = "main";
     std::vector<std::string> models; // the role's list; three malformed calls in a row → next
-    // True when `models` is a chain the user named: only then does refused content move on to it.
-    bool content_failover = false;
+    // How many leading models of `models` are a chain the user named: only they may go on to their
+    // next model after a content refusal.
+    std::size_t content_failover = 0;
     std::string system;
     // The volatile end of the system prompt (split_volatile: date, staff, git, tree): sent after
     // the cached block, so a resume or a staff change keeps the long stable part warm.

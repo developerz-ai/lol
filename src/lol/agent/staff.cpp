@@ -421,10 +421,16 @@ std::vector<std::string> StaffBoard::models_for(std::string_view role) {
     return order;
 }
 
-bool StaffBoard::role_named(std::string_view role) const {
+std::size_t StaffBoard::user_chain_length(std::string_view role) const {
     const std::scoped_lock lock(mu_);
-    const auto& latest = command_ ? *command_ : base_;
-    return latest.said.contains(role);
+    const auto& words = command_ ? *command_ : base_;
+    const auto key = lineup_key(role);
+    const auto s = filled(words);
+    const auto lineup = key == "judge" ? judge_for(words) : role_of(s, key);
+    const bool user_named = key == "judge"
+                                ? words.said.contains("judge") || !words.staff.judge.empty()
+                                : words.said.contains(key);
+    return user_named ? lineup.all().size() : 0;
 }
 
 void StaffBoard::end_command() {

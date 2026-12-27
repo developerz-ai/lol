@@ -2,6 +2,7 @@
 
 #include "lol/agent/ports.hpp"
 
+#include <cstddef>
 #include <functional>
 #include <string>
 #include <string_view>
@@ -20,11 +21,11 @@ using OnSwitch =
 // Sends `request` to each of `models` in turn (none: to request.model alone) and returns the first
 // answer. The next model is asked only when the last failed the way a ref's fallback chain moves
 // on for: before any output a 429, 5xx, no connection, 401/403/404 or no credit
-// (provider::can_fail_over). Refused content stops an automatic list: only a list the user named
-// (`allow_content_failover`) goes on to its next model for that. Else, or after the last, its
-// error. Never one that has just failed at it, standing in for the model before it. The same
-// request goes to each, never copied: only its `model` changes, left on the one that answered, as
-// is `answered`, when given. The caller keeps `request` alive until this is done.
+// (provider::can_fail_over). Refused content stops an automatic list: only the `user_chain` leading
+// entries of `models` (a chain the user named) go on to their next model for that. Else, or after
+// the last, its error. Never one that has just failed at it, standing in for the model before it.
+// The same request goes to each, never copied: only its `model` changes, left on the one that
+// answered, as is `answered`, when given. The caller keeps `request` alive until this is done.
 [[nodiscard]] boost::asio::awaitable<std::expected<provider::Message, provider::Error>>
 stream_through(Model& model,
                provider::Request& request,
@@ -32,6 +33,6 @@ stream_through(Model& model,
                std::vector<std::string> models,
                std::string* answered = nullptr,
                OnSwitch on_switch = {},
-               bool allow_content_failover = false);
+               std::size_t user_chain = 0);
 
 } // namespace lol::agent

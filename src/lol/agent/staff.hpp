@@ -139,8 +139,8 @@ public:
     // its fallbacks; a pick of lol's is followed by main, which takes over when it does not work.
     // A role nobody names (a custom one) is the workers'; "review" is the judge's.
     [[nodiscard]] std::vector<std::string> models_for(std::string_view role);
-    // True when the user named this role's models, so its list is a chain they configured.
-    [[nodiscard]] bool role_named(std::string_view role) const;
+    // How many leading models of models_for(role) come from a chain the user named.
+    [[nodiscard]] std::size_t user_chain_length(std::string_view role) const;
     [[nodiscard]] std::string model_for(std::string_view role);
     // The role's mix alone, without who stands in for it.
     [[nodiscard]] std::vector<std::string> seats_for(std::string_view role) const;
