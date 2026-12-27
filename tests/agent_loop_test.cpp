@@ -2988,6 +2988,43 @@ TEST_CASE("loop: the model that took what the first one refused has the rest of 
     CHECK(models == std::vector<std::string>{"model-a", "model-b", "model-b"});
 }
 
+TEST_CASE("loop: a sliced user chain stops before the automatic main tail", "[agent][loop]") {
+    Rig rig;
+    rig.tools.add("read", [](const auto& c, const auto&) { return ok(c, "text"); }, true);
+    int main_calls = 0;
+    int b_turn = 0;
+    rig.provider.respond([&](const auto& req) mutable -> FakeProvider::Reply {
+        if (req.model == "model-main") {
+            ++main_calls;
+            return say("done");
+        }
+        if (req.model == "model-a") {
+            return std::unexpected(refused_content());
+        }
+        return ++b_turn == 1 ? FakeProvider::Reply{calls({call("r1", "read", {{"path", "a"}})})}
+                             : FakeProvider::Reply{std::unexpected(refused_content())};
+    });
+    const auto end = run_async([&](auto ex) {
+        return [](auto ex2, Rig& r) -> asio::awaitable<TurnEnd> {
+            auto spec = r.spec();
+            spec.models = {"model-a", "model-b", "model-main"};
+            spec.content_failover = 2; // a, b named; main appended automatically
+            spec.max_turns = 3;
+            Agent agent(ex2, std::move(spec), r.services());
+            co_return co_await agent.run("look");
+        }(ex, rig);
+    });
+    CHECK(end.status == TurnEnd::Status::failed);
+    CHECK(end.cause == Failure::Cause::content);
+    CHECK(main_calls == 0); // the sliced list still knows where the user chain ends
+    std::vector<std::string> models;
+    for (const auto& r : rig.provider.requests()) {
+        models.push_back(r.model);
+    }
+    CHECK(models ==
+          std::vector<std::string>{"model-a", "model-b", "model-b", "model-b"}); // main never
+}
+
 TEST_CASE("loop: a report continued after a cut is the whole report, first line included",
           "[agent][loop]") {
     Rig rig;
