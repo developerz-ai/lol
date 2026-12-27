@@ -139,6 +139,10 @@ public:
     // its fallbacks; a pick of lol's is followed by main, which takes over when it does not work.
     // A role nobody names (a custom one) is the workers'; "review" is the judge's.
     [[nodiscard]] std::vector<std::string> models_for(std::string_view role);
+    // How many leading models of models_for(role) come from a chain the user named.
+    [[nodiscard]] std::size_t user_chain_length(std::string_view role) const;
+    // The same for strong(), which takes the planner's or the worker's lineup.
+    [[nodiscard]] std::size_t strong_user_chain() const;
     [[nodiscard]] std::string model_for(std::string_view role);
     // The role's mix alone, without who stands in for it.
     [[nodiscard]] std::vector<std::string> seats_for(std::string_view role) const;
@@ -240,6 +244,7 @@ private:
 
     [[nodiscard]] bool usable(const std::string& ref) const { return !barred_.contains(ref); }
 
+    [[nodiscard]] std::size_t user_chain_length_locked(std::string_view role) const;
     [[nodiscard]] bool picks_hold(const Words& words) const;
     [[nodiscard]] Staff filled(const Words& words) const;
     [[nodiscard]] Lineup judge_for(const Words& words) const;

@@ -146,6 +146,7 @@ struct Recorded {
     std::int64_t max_tokens = 0;
     provider::Reasoning reasoning = provider::Reasoning::off;
     bool reasoning_chosen = false;
+    std::string system_tail{};
 };
 
 // The text the model was just told: the last message's text and tool results.
@@ -260,6 +261,7 @@ public:
             for (const auto& t : req.tools) {
                 rec.tools.push_back(t.name);
             }
+            rec.system_tail = req.system_tail;
             requests_.push_back(std::move(rec));
             if (auto refusal = strict_refusal(req)) {
                 step.reply = std::unexpected(fake_error(refusal->status, std::move(refusal->body)));

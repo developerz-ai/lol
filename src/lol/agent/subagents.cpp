@@ -80,6 +80,14 @@ void lead_with(std::vector<std::string>& models, const std::string& id) {
     models.insert(models.begin(), id);
 }
 
+// An advisor's model named for the job is asked for its own view: nobody answers in its name.
+void name_model(std::vector<std::string>& models, const std::string& id, bool advises) {
+    if (advises) {
+        models.clear();
+    }
+    lead_with(models, id);
+}
+
 // What an advisor is given in place of the tools: none. Its answer comes from the brief.
 class NoTools final : public Toolbox {
 public:
@@ -368,7 +376,8 @@ struct Hive::Member {
     std::vector<std::string> files; // as claimed: under its worktree's directory there
     std::string shared;             // what of `files` stayed with others when it last claimed them
     std::vector<std::string> models;
-    std::string note; // what main has to know of its `task {model}`, a line
+    std::size_t content_failover = 0; // leading models of `models` from a chain the user named
+    std::string note;                 // what main has to know of its `task {model}`, a line
     std::optional<provider::Reasoning> thinking; // `task {thinking}`; unset = tier and role
     std::string brief;  // what it works on now: its own compactions keep it word for word
     std::string system; // prompts/subagent.md, rendered at its spawn
@@ -1079,6 +1088,7 @@ void Hive::build(const std::shared_ptr<Member>& member) {
     spec.name = member->name;
     spec.role = member->role;
     spec.models = member->models;
+    spec.content_failover = member->content_failover;
     auto system = split_volatile(member->system); // what one of a role wrote to the cache, all read
     spec.system = std::move(system.stable);
     spec.system_tail = std::move(system.tail);
@@ -1488,6 +1498,8 @@ Hive::spawn(const boost::json::object& args) {
     // Models: an explicit `model`, then the role file's, then the staff's list for the role.
     const auto kind = job_of(*member);
     const auto pick = arg_string(args, "model");
+    member->content_failover =
+        pick == kStrong ? deps_.staff.strong_user_chain() : deps_.staff.user_chain_length(kind);
     member->models = pick == kStrong ? deps_.staff.strong() : deps_.staff.models_for(kind);
     if (!pick.empty() && pick != kStrong && pick != kCheap) {
         co_await deps_.staff.read_lists_for(pick);
@@ -1495,10 +1507,15 @@ Hive::spawn(const boost::json::object& args) {
         if (!job) {
             co_return std::unexpected(std::format("model {}: {}", pick, job.error()));
         }
-        lead_with(member->models, job->ref);
+        name_model(member->models, job->ref, advises);
+        member->content_failover = 1; // the one model named for this task
         member->note = std::move(job->note);
     } else if (role_def != nullptr) {
+        const auto before = member->models.size();
         co_await use_role_model(*role_def, member->models);
+        if (member->models.size() > before) {
+            member->content_failover = 1; // the one model named by the role file
+        }
     }
 
     // An advisor's whole context is prompts/advisor.md and main's brief: no repo, no environment.
@@ -1980,6 +1997,7 @@ asio::awaitable<std::expected<void, std::string>> Hive::restaff(std::shared_ptr<
         co_return std::expected<void, std::string>{};
     }
     auto models = member->models;
+    std::size_t user_chain = 0;
     if (pick == kCheap) {
         const auto job = job_of(*member);
         const auto mix = deps_.staff.seats_for(job);
@@ -1993,12 +2011,18 @@ asio::awaitable<std::expected<void, std::string>> Hive::restaff(std::shared_ptr<
         if (std::ranges::contains(seats, member->agent->model())) {
             co_return std::expected<void, std::string>{};
         }
+        user_chain = deps_.staff.user_chain_length(job);
         models = deps_.staff.models_for(job); // takes a seat: asked for only when it moves
         if (member->role_def != nullptr) {
+            const auto before = models.size();
             co_await use_role_model(*member->role_def, models);
+            if (models.size() > before) {
+                user_chain = 1; // its file's model, and no other
+            }
         }
     } else if (pick == kStrong) {
         models = deps_.staff.strong();
+        user_chain = deps_.staff.strong_user_chain();
     } else {
         co_await deps_.staff.read_lists_for(pick);
         if (const auto meant = deps_.staff.named(pick);
@@ -2010,12 +2034,14 @@ asio::awaitable<std::expected<void, std::string>> Hive::restaff(std::shared_ptr<
         if (!job) {
             co_return std::unexpected(std::format("model {}: {}", pick, job.error()));
         }
-        lead_with(models, job->ref);
+        name_model(models, job->ref, member->advises);
+        user_chain = 1; // the one model named for this task
         member->note = std::move(job->note);
     }
     if (models.front() == member->agent->model()) {
         co_return std::expected<void, std::string>{};
     }
+    member->content_failover = user_chain;
     member->models = models;
     if (!member->read_only && !member->plans) {
         deps_.staff.worked(models.front());

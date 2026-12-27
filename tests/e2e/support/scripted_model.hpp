@@ -20,7 +20,7 @@ namespace lol::e2e {
 // - GET …/models                           → the model ids
 // - the judge prompt (prompts/judge.md)    → the next verdict
 // - compact / pulse prompts                → a short canned summary
-// - a subagent (prompts/subagent.md) whose task carries an agent marker → that agent's turns
+// - a subagent (prompts/subagent.md, advisor.md) whose task carries a marker → that agent's turns
 // - anything else is the main agent: turn N answers the request whose history already holds
 //   N assistant messages, so a retried request gets the same answer.
 // A request the script has no answer for gets a 501 naming why, and is listed by misses().

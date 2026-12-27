@@ -291,26 +291,28 @@ TEST_CASE("staffed model: a reply that was cut off is billed, and counts toward 
     CHECK(rig.model.acting("r/smart", "plan") == "r/main");
 }
 
-TEST_CASE("staffed model: a pick that refuses the content leaves that agent to main, and stays",
+TEST_CASE("staffed model: a content refusal stops before any automatic switch or retry",
           "[app][staff]") {
-    // Failure first: "does not work here (HTTP 403)", and out for the whole run.
+    // Failure first: main was asked the same declined request, and could run tools on it.
     Rig rig;
     auto refusal = fake_error(403, R"({"error":{"code":"content_filter","message":"no"}})");
     refusal.output_started = GENERATE(false, true);
     refusal.provider = "r";
     refusal.model = "cheap";
     rig.hub.push(FakeProvider::Reply(std::unexpected(refusal)));
-    for (int i = 0; i < 2; ++i) { // what it refused is in each later request of that agent, too
-        CHECK(rig.ask("r/cheap", "worker:a").has_value());
-    }
-    CHECK(rig.ask("r/cheap", "worker:b").has_value());
-    CHECK(rig.asked() == Refs{"r/cheap", "r/main", "r/main", "r/cheap"});
+    const auto reply = rig.ask("r/cheap", "worker:a");
+    REQUIRE_FALSE(reply.has_value());
+    CHECK(provider::refuses_content(reply.error()));
+    CHECK(rig.asked() == Refs{"r/cheap"}); // nobody else is called, no tools run
     CHECK_FALSE(rig.staff.barred("r/cheap"));
-    REQUIRE(rig.notices.size() == 1);
-    CHECK(rig.notices[0].starts_with("r/cheap: refused the content"));
-    CHECK(rig.notices[0].ends_with(": worker:a goes on with r/main"));
-    rig.model.begin_run();
+    CHECK(rig.notices.empty());
+    // No model is substituted for one that refused; the model stays picked.
     CHECK(rig.model.acting("r/cheap", "worker:a") == "r/cheap");
+    CHECK(rig.model.acting("r/cheap", "worker:b") == "r/cheap");
+    // Availability failover is untouched: an outage still hands the call to main.
+    rig.hub.push(FakeProvider::Reply(std::unexpected(fake_error(503, "down"))));
+    CHECK(rig.ask("r/cheap", "worker:c").has_value());
+    CHECK(rig.asked() == Refs{"r/cheap", "r/cheap", "r/main"});
 }
 
 TEST_CASE("staffed model: main is not asked again for what it has just refused in a pick's place",
@@ -341,51 +343,39 @@ TEST_CASE("staffed model: main is not asked again for what it has just refused i
         request,
         switched);
     CHECK_FALSE(reply.has_value());
-    CHECK(rig.asked() == Refs{"r/cheap", "r/main"});
+    CHECK(provider::refuses_content(reply.error()));
+    CHECK(rig.asked() == Refs{"r/cheap"}); // the automatic list stops at the refusal
     CHECK(switched.empty());
 }
 
-TEST_CASE("staffed model: once main has refused too, the next pick answers for itself",
-          "[app][staff]") {
+TEST_CASE("staffed model: a content refusal ends the automatic failover chain", "[app][staff]") {
     Rig rig;
     rig.refuses("cheap");
-    rig.refuses("main");
-    const bool last_too = GENERATE(false, true);
-    if (last_too) {
-        rig.refuses("smart");
-    }
     std::vector<std::string> switched;
     provider::Request request; // the conversation: the same messages in each request
     request.agent = "worker:a";
     request.messages = {provider::Message{.parts = {provider::Text{"go"}}}}; // else a 400
-    const auto ask = [&rig, &switched, &request] {
-        return run_co(
-            [](app::StaffedModel& m, provider::Request& req, std::vector<std::string>& to)
-                -> asio::awaitable<std::expected<provider::Message, provider::Error>> {
-                provider::NullSink sink;
-                co_return co_await stream_through(
-                    m,
-                    req,
-                    sink,
-                    {"r/cheap", "r/smart", "r/main"},
-                    nullptr,
-                    [&to](auto, auto next, const auto&) { to.emplace_back(next); });
-            },
-            rig.model,
-            request,
-            switched);
-    };
-    // Failure first: main in the second one's place too, billed for the same refusal again, and the
-    // user read of a failover to a model that nobody asked.
-    CHECK(ask().has_value() == !last_too);
-    CHECK(rig.asked() == Refs{"r/cheap", "r/main", "r/smart"});
-    CHECK(switched == Refs{"r/smart"});
-    if (!last_too) {
-        CHECK(ask().has_value()); // what two have refused is in its next request, too
-        CHECK(rig.asked() == Refs{"r/cheap", "r/main", "r/smart", "r/smart"});
-        rig.model.begin_run();
-        CHECK(rig.model.acting("r/cheap", "worker:a") == "r/cheap");
-    }
+    const auto reply = run_co(
+        [](app::StaffedModel& m, provider::Request& req, std::vector<std::string>& to)
+            -> asio::awaitable<std::expected<provider::Message, provider::Error>> {
+            provider::NullSink sink;
+            co_return co_await stream_through(
+                m,
+                req,
+                sink,
+                {"r/cheap", "r/smart", "r/main"},
+                nullptr,
+                [&to](auto, auto next, const auto&) { to.emplace_back(next); });
+        },
+        rig.model,
+        request,
+        switched);
+    // Failure first: main answered in the pick's place and the user read of a failover nobody
+    // asked for. Now the refusal ends the chain: one provider call and no switch.
+    REQUIRE_FALSE(reply.has_value());
+    CHECK(provider::refuses_content(reply.error()));
+    CHECK(rig.asked() == Refs{"r/cheap"});
+    CHECK(switched.empty());
 }
 
 namespace {
@@ -400,32 +390,51 @@ provider::Request conversation() {
 
 } // namespace
 
-TEST_CASE("staffed model: what main refused is not sent to it again in any pick's place",
+TEST_CASE("staffed model: a refusal of main's is terminal too, with no model in its place",
           "[app][staff]") {
-    const auto spent = GENERATE(false, true); // what picks may spend above main
-    Rig rig{spent ? app::StaffLimits{.plan = 1, .above = 0} : app::StaffLimits{}};
+    Rig rig;
+    const auto request = conversation();
+    rig.refuses("main");
+    const auto reply = rig.ask(request, {"r/main"});
+    REQUIRE_FALSE(reply.has_value());
+    CHECK(provider::refuses_content(reply.error())); // so the agent leaves the output out
+    CHECK(rig.asked() == Refs{"r/main"});            // no helper, stand-in or retry
+    CHECK(rig.notices.empty());
+    // Calling it again with the unchanged request does not send it back to the provider.
+    const auto again = rig.ask(request, {"r/main"});
+    REQUIRE_FALSE(again.has_value());
+    CHECK(provider::refuses_content(again.error()));
+    CHECK(rig.asked() == Refs{"r/main"});
+}
+
+TEST_CASE("staffed model: main's refusal of a pick's fallback is remembered", "[app][staff]") {
+    Rig rig;
+    const auto request = conversation();
+    rig.hub.push(FakeProvider::Reply(std::unexpected(fake_error(503, "down"))));
+    rig.refuses("main");
+    const auto first = rig.ask(request, {"r/cheap"});
+    REQUIRE_FALSE(first.has_value());
+    CHECK(provider::refuses_content(first.error()));
+    CHECK(rig.asked() == Refs{"r/cheap", "r/main"});
+    // The pick is still down, and main has refused this: it is not asked again.
+    rig.hub.push(FakeProvider::Reply(std::unexpected(fake_error(503, "down"))));
+    const auto again = rig.ask(request, {"r/cheap"});
+    REQUIRE_FALSE(again.has_value());
+    CHECK(provider::refuses_content(again.error()));
+    CHECK(rig.asked() == Refs{"r/cheap", "r/main", "r/cheap"});
+}
+
+TEST_CASE("staffed model: a refused request is not sent again unchanged", "[app][staff]") {
+    Rig rig;
     const auto request = conversation();
     rig.refuses("cheap");
-    rig.refuses("main");
-    Refs asked{"r/cheap", "r/main"};
-    if (!spent) { // the next one is asked, and is down, or not served at all
-        const auto status = GENERATE(503, 404);
-        rig.hub.push(FakeProvider::Reply(std::unexpected(fake_error(status, "not now"))));
-        asked.emplace_back("r/smart");
-    }
-    // Failure first: main got the same request for each pick that did not answer, and for its own
-    // place at the end of the list, billed each time.
-    for (int i = 0; i < 2; ++i) {
-        const auto reply = rig.ask(request, {"r/cheap", "r/smart", "r/main"});
-        REQUIRE_FALSE(reply.has_value());
-        CHECK(provider::refuses_content(reply.error())); // so the agent leaves the output out
-        CHECK(rig.asked() == asked);
-        if (!spent) {
-            break; // asked anew each time: it may be back
-        }
-    }
-    CHECK_FALSE(rig.ask(request, {"r/cheap", "r/main"}).has_value());
-    CHECK(rig.asked() == asked);
+    const auto first = rig.ask(request, {"r/cheap"});
+    REQUIRE_FALSE(first.has_value());
+    CHECK(provider::refuses_content(first.error()));
+    const auto again = rig.ask(request, {"r/cheap"});
+    REQUIRE_FALSE(again.has_value());
+    CHECK(provider::refuses_content(again.error()));
+    CHECK(rig.asked() == Refs{"r/cheap"}); // no second provider call
 }
 
 TEST_CASE("staffed model: once what was refused is left out, a model is asked again",
@@ -437,16 +446,14 @@ TEST_CASE("staffed model: once what was refused is left out, a model is asked ag
     const std::string first = GENERATE("cheap", "named"); // lol's pick, and one the user named
     const Refs list{"r/" + first, "r/main"};
     rig.refuses(first);
-    rig.refuses("main");
     CHECK_FALSE(rig.ask(request, list).has_value());
-    REQUIRE(rig.asked() == list);
+    REQUIRE(rig.asked() == Refs{list[0]}); // the automatic list stops at the refusal
 
     request.messages.edit(1).parts = {provider::Text{"[left out]"}};
     CHECK(rig.ask(request, list).has_value());
-    // Main goes on for a pick that refused; what the user named is asked itself.
-    const std::string next = first == "cheap" ? "r/main" : "r/named";
-    CHECK(rig.asked() == Refs{list[0], "r/main", next});
-    CHECK(rig.model.acting(list[0], "worker:a") == next);
+    // Once what was refused is left out, the pick is asked itself again; nobody is substituted.
+    CHECK(rig.asked() == Refs{list[0], list[0]});
+    CHECK(rig.model.acting(list[0], "worker:a") == list[0]);
 }
 
 TEST_CASE("staffed model: a summary without what was refused is asked for", "[app][staff]") {
@@ -455,22 +462,64 @@ TEST_CASE("staffed model: a summary without what was refused is asked for", "[ap
     Rig rig;
     const auto request = conversation();
     rig.refuses("cheap");
-    rig.refuses("main");
     CHECK_FALSE(rig.ask(request, {"r/cheap", "r/main"}).has_value());
+    CHECK(rig.asked() == Refs{"r/cheap"});
 
     provider::Request summary;
     summary.agent = "worker:a";
     summary.messages = {provider::Message{.parts = {provider::Text{"go\n\nSummarise this"}}}};
-    const bool refused_too = GENERATE(false, true);
-    if (refused_too) {
-        rig.refuses("main");
-    }
-    CHECK(rig.ask(summary, {"r/cheap"}).has_value() == !refused_too);
-    const Refs so_far{"r/cheap", "r/main", "r/main"};
-    REQUIRE(rig.asked() == so_far);
-    // The conversation still holds it: neither is sent it again, whatever came of the summary.
-    CHECK_FALSE(rig.ask(request, {"r/cheap"}).has_value());
-    CHECK(rig.asked() == so_far);
+    CHECK(rig.ask(summary, {"r/cheap"}).has_value());
+    CHECK(rig.asked() == Refs{"r/cheap", "r/cheap"});
+}
+
+TEST_CASE("failover: a refusal from a stand-in does not reach the automatic tail", "[app][staff]") {
+    FakeProvider hub;
+    auto refusal = fake_error(403, R"({"error":{"code":"content_filter","message":"no"}})");
+    refusal.provider = "r";
+    refusal.model = "b"; // the second ref stood in for the first
+    hub.push(FakeProvider::Reply(std::unexpected(refusal)));
+    hub.push(say("ok")); // would be the automatic tail, if reached
+    provider::Request request;
+    request.messages = {provider::Message{.parts = {provider::Text{"go"}}}};
+    provider::NullSink sink;
+    const auto reply = run_co(
+        [](FakeProvider& m, provider::Request& req, provider::EventSink& out)
+            -> asio::awaitable<std::expected<provider::Message, provider::Error>> {
+            co_return co_await stream_through(
+                m, req, out, {"r/a", "r/b", "r/main"}, nullptr, {}, 2);
+        },
+        hub,
+        request,
+        sink);
+    REQUIRE_FALSE(reply.has_value());
+    CHECK(provider::refuses_content(reply.error()));
+    CHECK(hub.requests().size() == 1);
+}
+
+TEST_CASE("failover: a remembered refusal stops before the automatic tail after an outage",
+          "[app][staff]") {
+    FakeProvider hub;
+    auto refusal = fake_error(403, R"({"error":{"code":"content_filter","message":"no"}})");
+    refusal.provider = "r";
+    refusal.model = "a";
+    hub.push(FakeProvider::Reply(std::unexpected(refusal)));
+    hub.push(FakeProvider::Reply(std::unexpected(fake_error(503, "down"))));
+    hub.push(say("ok")); // the automatic tail, if reached
+    provider::Request request;
+    request.messages = {provider::Message{.parts = {provider::Text{"go"}}}};
+    provider::NullSink sink;
+    const auto reply = run_co(
+        [](FakeProvider& m, provider::Request& req, provider::EventSink& out)
+            -> asio::awaitable<std::expected<provider::Message, provider::Error>> {
+            co_return co_await stream_through(
+                m, req, out, {"r/a", "r/b", "r/main"}, nullptr, {}, 2);
+        },
+        hub,
+        request,
+        sink);
+    REQUIRE_FALSE(reply.has_value());
+    CHECK(provider::refuses_content(reply.error()));
+    CHECK(hub.requests().size() == 2); // r/a refused, r/b was down, main was never called
 }
 
 TEST_CASE("failover: the next model starts anew after one that refused in mid-reply",
@@ -498,7 +547,7 @@ TEST_CASE("failover: the next model starts anew after one that refused in mid-re
         [](FakeProvider& m, provider::Request& req, Restarts& out, Observer& told)
             -> asio::awaitable<std::expected<provider::Message, provider::Error>> {
             co_return co_await stream_through(
-                m, req, out, {"r/a", "r/b", "r/c"}, nullptr, failover_notice(told));
+                m, req, out, {"r/a", "r/b", "r/c"}, nullptr, failover_notice(told), 3);
         },
         hub,
         request,

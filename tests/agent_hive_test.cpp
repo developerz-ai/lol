@@ -733,6 +733,30 @@ TEST_CASE("hive: an advisor gets main's brief and nothing else: no tools, no rep
     CHECK(rig.shell.asked == 0);
 }
 
+TEST_CASE("hive: an advisor named by model that declines the brief says so, and nobody answers "
+          "in its name",
+          "[agent][hive]") {
+    // Failure first: the planner's model answered, and main took it for the named one's view.
+    Rig rig;
+    rig.provider.respond([](const auto& req) -> FakeProvider::Reply {
+        if (req.model == "other-m") {
+            return std::unexpected(fake_error(
+                403, R"({"error":{"code":"content_filter","message":"not this brief"}})"));
+        }
+        return say("idea");
+    });
+    const auto out = with_hive(rig, [](std::shared_ptr<Hive> hive) -> asio::awaitable<std::string> {
+        auto named = co_await task(
+            hive, {{"role", "advisor"}, {"model", "other-m"}, {"prompt", "which design?"}});
+        co_return named.result.content;
+    });
+    INFO(out);
+    CHECK(out.contains("refused the content"));
+    CHECK(out.contains("not this brief"));
+    REQUIRE(rig.provider.requests().size() == 1);
+    CHECK(rig.provider.requests()[0].model == "other-m");
+}
+
 TEST_CASE("hive: a member's brief lists the skills it can use, not main's own workflows",
           "[agent][hive]") {
     Rig rig;
@@ -2534,12 +2558,12 @@ TEST_CASE("hive: a follow-up is told what others took of its files since", "[age
     });
     const auto said = with_hive(rig, [&rig](std::shared_ptr<Hive> hive) {
         return [](std::shared_ptr<Hive> hv, Rig& r) -> asio::awaitable<std::string> {
-            (void)co_await in_background(
-                hv, r, {Order{{"prompt", "x"}, {"files_owned", {"lib/**"}}}});
+            // Named, not braced in the call: GCC 13 crashes on such a list inside a co_await.
+            std::vector<Order> first{Order{{"prompt", "x"}, {"files_owned", {"lib/**"}}}};
+            std::vector<Order> next{Order{{"id", "worker:lib"}, {"prompt", "more"}}};
+            (void)co_await in_background(hv, r, std::move(first));
             (void)r.ownership.claim("worker:other", {"lib/a.cpp"}).value();
-            co_return (
-                co_await in_background(hv, r, {Order{{"id", "worker:lib"}, {"prompt", "more"}}}))
-                .at(0);
+            co_return (co_await in_background(hv, r, std::move(next))).at(0);
         }(std::move(hive), rig);
     });
     INFO(said);
