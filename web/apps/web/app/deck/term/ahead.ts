@@ -12,7 +12,42 @@ export interface Ahead {
   forget(): void;
 }
 
+/** What the graphics card draws the terminal into. */
+export interface Card {
+  /** Its pixels to a point. */
+  readonly ratio: number;
+  /** In pixels: at a ratio like 1.25 it can be one more or one less than the rows need. */
+  readonly height: number;
+}
+
 const LOOK_MS = 1000;
+
+/**
+ * The letters as xterm draws them on the graphics card. It rounds their height in a way of its own,
+ * up to two pixels from where CSS puts them, and each letter would hop when the real one comes. The
+ * numbers are those of `WebglRenderer._updateDimensions` and `TextureAtlas`.
+ */
+const paint = (
+  canvas: HTMLCanvasElement,
+  text: string,
+  cell: { readonly width: number; readonly height: number },
+  { fontFamily, fontSize = 0, theme }: Terminal['options'],
+  ratio: number,
+): void => {
+  const pen = canvas.getContext('2d', { alpha: false });
+  if (pen === null) return;
+  pen.font = `${fontSize}px ${fontFamily}`;
+  const { fontBoundingBoxAscent, fontBoundingBoxDescent } = pen.measureText('W');
+  const letter = Math.ceil((fontBoundingBoxAscent + fontBoundingBoxDescent) * ratio);
+  Object.assign(canvas, { width: text.length * cell.width, height: cell.height });
+  pen.fillStyle = theme?.background ?? '#000';
+  pen.fillRect(0, 0, canvas.width, canvas.height);
+  pen.fillStyle = theme?.foreground ?? '#fff';
+  pen.font = `${fontSize * ratio}px ${fontFamily}`;
+  pen.textBaseline = navigator.userAgent.includes('Firefox') ? 'bottom' : 'ideographic';
+  const foot = Math.round((cell.height - letter) / 2) + letter;
+  for (const [at, one] of [...text].entries()) pen.fillText(one, at * cell.width, foot);
+};
 
 export const lettersAhead = (
   terminal: Terminal,
@@ -21,6 +56,8 @@ export const lettersAhead = (
   screen: () => HTMLElement,
   now: () => number,
   later: (fn: () => void, ms: number) => () => void,
+  /** Null while the page draws the terminal. */
+  card: () => Card | null,
 ): Ahead => {
   const guess = guessing(() => {
     const { baseY, cursorX, cursorY, getLine } = terminal.buffer.active;
@@ -46,7 +83,15 @@ export const lettersAhead = (
     stop = later(draw, LOOK_MS);
     const at = screen();
     const box = at.getBoundingClientRect();
-    const [width, height] = [box.width / terminal.cols, box.height / terminal.rows];
+    const drawing = card();
+    const { ratio, height: tall } = drawing ?? { ratio: 1, height: box.height };
+    // In pixels. There a cell has whole ones, and the last row stands on the lower edge, not the
+    // first at the upper one.
+    const whole = drawing === null ? (size: number) => size : Math.round;
+    const width = whole((box.width * ratio) / terminal.cols);
+    const height = whole((box.height * ratio) / terminal.rows);
+    const lower = tall - terminal.rows * height;
+    const points = (pixels: number): string => `${pixels / ratio}px`;
     if (over === undefined) {
       over = page.createElement('div');
       over.ariaHidden = 'true';
@@ -59,17 +104,24 @@ export const lettersAhead = (
       pointerEvents: 'none',
       display: 'grid',
       gridAutoFlow: 'column',
-      gridAutoColumns: `${width}px`,
-      left: `${cursorX * width}px`,
-      top: `${row * height}px`,
-      height: `${height}px`,
-      font: `${fontSize}px/${height}px ${fontFamily}`,
+      gridAutoColumns: points(width),
+      left: points(cursorX * width),
+      top: points(row * height + lower),
+      height: points(height),
+      font: `${fontSize}px/${points(height)} ${fontFamily}`,
       whiteSpace: 'pre',
       color: theme?.foreground ?? '',
       background: theme?.background ?? '',
       // The cursor, which stays where the server knows it, is under the first of them.
       borderInlineEnd: `2px solid ${theme?.cursor ?? 'currentColor'}`,
     });
+    if (drawing !== null) {
+      const canvas = page.createElement('canvas');
+      paint(canvas, text, { width, height }, terminal.options, ratio);
+      Object.assign(canvas.style, { width: points(text.length * width), height: points(height) });
+      over.replaceChildren(canvas);
+      return;
+    }
     over.replaceChildren(
       ...[...text].map((letter) => {
         const cell = page.createElement('span');
