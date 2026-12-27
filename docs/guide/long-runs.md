@@ -6,6 +6,7 @@ Start a big task with `/goal`, leave, come back tomorrow. The run ends when a ju
 |---|---|---|
 | the provider is down | waits, asks again, goes on | nothing |
 | a usage limit | switches to a [fallback](models-and-cost.md#a-model-that-stands-in-when-one-goes-down), or waits until the time the provider names | nothing |
+| a model that declines a request | goes on with one of another maker on the same account ([more](trouble.md#during-a-run)) | nothing |
 | a reply is cut off | asks for it again | nothing |
 | a key expired | runs the key's command again, if it has one | with a plain key: put in a new one, `lol -c` |
 | no credit left (402), and no word on when it is back | ends, with the reason | top up, `lol -c` |

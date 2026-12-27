@@ -164,6 +164,10 @@ public:
     [[nodiscard]] StaffPicks picks() const;
     // `ref` is in use, or offered, on lol's own account.
     [[nodiscard]] bool picked(std::string_view ref) const;
+    // Who answers for main when it declines what a request holds: lol's picks of other makers, one
+    // of each and three at most, those no dearer than main first, then the strongest. None when the
+    // user's words fill every role ("just X").
+    [[nodiscard]] std::vector<std::string> stand_ins() const;
     // It does not work here: main does its job until lol exits. True the first time.
     bool bar(const std::string& ref);
     [[nodiscard]] bool barred(std::string_view ref) const;

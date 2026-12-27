@@ -75,18 +75,20 @@ struct Rig {
                   {"r/cheap", {.in = 0.1, .out = 0.1, .cache_read = 0.1}},
                   {"r/smart", {.in = 0, .out = 50'000, .cache_read = 2}}}; // a reply costs $0.50
     std::vector<std::string> notices;
+    app::StaffLimits limits;
     Billed billed{hub, prices};
     app::StaffedModel model;
 
-    explicit Rig(app::StaffLimits limits = {})
-        : model({.model = billed,
+    explicit Rig(app::StaffLimits spend = {})
+        : limits(spend)
+        , model({.model = billed,
                  .staff = staff,
                  .price = [this](std::string_view ref) -> std::optional<provider::Pricing> {
                      const auto it = prices.find(ref);
                      return it != prices.end() ? std::optional{it->second} : std::nullopt;
                  },
                  .notice = [this](const std::string& n) { notices.push_back(n); }},
-                limits) {
+                spend) {
         billed.bill = [this](const provider::UsageRecord& r) { model.on_usage(r); };
         staff.offer({.main = pick("r/main", "main", 1),
                      .plan = "r/smart",
@@ -471,6 +473,120 @@ TEST_CASE("staffed model: a summary without what was refused is asked for", "[ap
     // The conversation still holds it: neither is sent it again, whatever came of the summary.
     CHECK_FALSE(rig.ask(request, {"r/cheap"}).has_value());
     CHECK(rig.asked() == so_far);
+}
+
+namespace {
+
+// What the profile serves beside main: a cheaper one of its own maker, and two of other makers.
+void offer_others(Rig& rig) {
+    rig.prices.insert({{"r/glm", {.in = 0.5, .out = 0.5, .cache_read = 0.5}},
+                       {"r/gpt", {.in = 0, .out = 50'000, .cache_read = 2}}});
+    rig.staff.offer({.main = pick("r/main", "main", 1),
+                     .plan = "r/main",
+                     .worker = "r/main",
+                     .explore = "r/main",
+                     .compact = "r/main",
+                     .judges = {pick("r/mini", "main", 0.1),
+                                pick("r/glm", "glm", 0.5),
+                                pick("r/main", "main", 1),
+                                pick("r/gpt", "gpt", 9)},
+                     .choices = {}});
+}
+
+provider::Request mains_request() {
+    auto request = conversation();
+    request.agent = "main";
+    return request;
+}
+
+} // namespace
+
+TEST_CASE("staffed model: what main declines another maker's model takes, as it is",
+          "[app][staff]") {
+    // Failure first: the run ended there, "after `/model` with another model".
+    Rig rig;
+    offer_others(rig);
+    auto request = mains_request();
+    rig.refuses("main");
+    REQUIRE(rig.ask(request, {"r/main"}).has_value());
+    CHECK(rig.asked() == Refs{"r/main", "r/glm"}); // not its own maker's
+    CHECK(rig.hub.requests()[1].messages == request.messages);
+    CHECK(rig.denied == std::vector{true}); // lol's pick: a host that keeps nothing
+    REQUIRE(rig.notices.size() == 1);
+    CHECK(rig.notices[0].starts_with("r/main: refused the content"));
+    CHECK(rig.notices[0].ends_with(": main goes on with r/glm until that has left the "
+                                   "conversation"));
+
+    // It is in each later request, too: main is not billed for the same refusal again.
+    request.messages.push_back(provider::Message{.parts = {provider::Text{"go on"}}});
+    REQUIRE(rig.ask(request, {"r/main"}).has_value());
+    CHECK(rig.asked() == Refs{"r/main", "r/glm", "r/glm"});
+    CHECK(rig.model.acting("r/main", "main") == "r/glm");
+    CHECK(rig.model.acting("r/main", "worker:a") == "r/main"); // another conversation
+    CHECK(rig.notices.size() == 1);
+
+    request.messages.edit(1).parts = {provider::Text{"[summarised]"}};
+    REQUIRE(rig.ask(request, {"r/main"}).has_value());
+    CHECK(rig.asked().back() == "r/main");
+    CHECK(rig.model.acting("r/main", "main") == "r/main");
+}
+
+TEST_CASE("staffed model: what every maker declines ends as main's refusal, each asked once",
+          "[app][staff]") {
+    Rig rig;
+    offer_others(rig);
+    const auto request = mains_request();
+    for (const auto* name : {"main", "glm", "gpt"}) {
+        rig.refuses(name);
+    }
+    for (int i = 0; i < 2; ++i) {
+        const auto reply = rig.ask(request, {"r/main"});
+        REQUIRE_FALSE(reply.has_value());
+        CHECK(provider::refuses_content(reply.error())); // so the agent leaves the output out
+        CHECK(reply.error().model == "main");
+        CHECK(rig.asked() == Refs{"r/main", "r/glm", "r/gpt"});
+    }
+    CHECK(rig.notices.empty());
+}
+
+TEST_CASE("staffed model: nobody stands in for main when the user wants no other model",
+          "[app][staff]") {
+    Rig rig;
+    offer_others(rig);
+    rig.staff.keep_all_on_main();
+    rig.refuses("main");
+    CHECK_FALSE(rig.ask(mains_request(), {"r/main"}).has_value());
+    CHECK(rig.asked() == Refs{"r/main"});
+}
+
+TEST_CASE("staffed model: whoever stands in for main may be down, dear or not served",
+          "[app][staff]") {
+    Rig rig{GENERATE(false, true) ? app::StaffLimits{} : app::StaffLimits{.plan = 1, .above = 0}};
+    const bool may_spend = rig.limits.above > 0;
+    offer_others(rig);
+    const auto request = mains_request();
+    rig.refuses("main");
+    SECTION("down: the next one, and with nobody left it is waited for") {
+        rig.hub.push(FakeProvider::Reply(std::unexpected(fake_error(503, "not now"))));
+        REQUIRE(rig.ask(request, {"r/main"}).has_value());
+        CHECK(rig.asked().back() == (may_spend ? "r/gpt" : "r/glm"));
+        CHECK(rig.hub.requests().back().wait_out_outages == !may_spend);
+        CHECK_FALSE(rig.staff.barred("r/glm"));
+    }
+    SECTION("not served: out for the session") {
+        rig.hub.push(FakeProvider::Reply(std::unexpected(fake_error(404, "no such model"))));
+        CHECK(rig.ask(request, {"r/main"}).has_value() == may_spend);
+        CHECK(rig.staff.barred("r/glm"));
+    }
+    SECTION("Esc ends it there") {
+        auto esc = fake_error(0, "");
+        esc.kind = provider::ErrorKind::cancelled;
+        rig.hub.push(FakeProvider::Reply(std::unexpected(esc)));
+        const auto reply = rig.ask(request, {"r/main"});
+        REQUIRE_FALSE(reply.has_value());
+        CHECK(reply.error().kind == provider::ErrorKind::cancelled);
+        CHECK(rig.asked() == Refs{"r/main", "r/glm"});
+    }
 }
 
 TEST_CASE("failover: the next model starts anew after one that refused in mid-reply",

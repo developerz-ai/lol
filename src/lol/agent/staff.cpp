@@ -9,6 +9,8 @@
 #include <array>
 #include <charconv>
 #include <format>
+#include <set>
+#include <utility>
 
 namespace lol::agent {
 
@@ -463,6 +465,31 @@ bool StaffBoard::picked(std::string_view ref) const {
     return ref == picks_.plan || ref == picks_.worker || ref == picks_.explore ||
            ref == picks_.compact || std::ranges::any_of(picks_.judges, is) ||
            std::ranges::any_of(picks_.choices, is);
+}
+
+std::vector<std::string> StaffBoard::stand_ins() const {
+    const std::scoped_lock lock(mu_);
+    const auto& latest = command_ ? *command_ : base_;
+    if (!picks_.main || picks_.main->ref != running_.main || latest.said.size() == kRoles.size()) {
+        return {};
+    }
+    const auto& main = *picks_.main;
+    auto able = picks_.judges;
+    able.insert(able.end(), picks_.choices.begin(), picks_.choices.end());
+    std::erase_if(able, [&](const Pick& p) {
+        return p.family == main.family || p.ref == main.ref || barred_.contains(p.ref);
+    });
+    std::ranges::stable_sort(
+        able, {}, [&](const Pick& p) { return std::pair{p.price > main.price, -p.score.value}; });
+    constexpr std::size_t kMost = 3; // who declines as well may bill it
+    std::vector<std::string> out;
+    std::set<std::string> makers;
+    for (const auto& p : able) {
+        if (out.size() < kMost && makers.insert(p.family).second) {
+            out.push_back(p.ref);
+        }
+    }
+    return out;
 }
 
 bool StaffBoard::bar(const std::string& ref) {

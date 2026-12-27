@@ -60,6 +60,14 @@ bool StaffedModel::over_limit(std::string_view agent) const {
     return above_spent_ >= limits_.above || (is_planner(agent) && plan_spent_ >= limits_.plan);
 }
 
+bool StaffedModel::too_dear(std::string_view ref, std::string_view agent) const {
+    if (!dearer(ref)) {
+        return false;
+    }
+    const std::scoped_lock lock(mutex_);
+    return over_limit(agent);
+}
+
 std::string StaffedModel::acting(std::string_view ref, std::string_view agent) {
     return acting_for(ref, agent, nullptr);
 }
@@ -67,10 +75,15 @@ std::string StaffedModel::acting(std::string_view ref, std::string_view agent) {
 std::string StaffedModel::acting_for(std::string_view ref,
                                      std::string_view agent,
                                      const provider::Messages* messages) {
+    const auto main = deps_.staff.running().main;
+    if (ref == main) {
+        const std::scoped_lock lock(mutex_);
+        const auto it = refusals_.find(agent);
+        return it != refusals_.end() && !it->second.stand_in.empty() ? it->second.stand_in : main;
+    }
     if (!deps_.staff.picked(ref)) {
         return std::string{ref};
     }
-    const auto main = deps_.staff.running().main;
     if (deps_.staff.barred(ref)) {
         return main;
     }
@@ -178,14 +191,97 @@ void StaffedModel::give_up(std::string_view ref, std::string_view why) {
     deps_.notice(std::format("{} does not work here ({}): {} takes over", ref, why, main));
 }
 
+bool StaffedModel::stands_in(const std::string& agent, const std::string& ref) {
+    const std::scoped_lock lock(mutex_);
+    const auto it = refusals_.find(agent);
+    return it != refusals_.end() && std::exchange(it->second.stand_in, ref) != ref;
+}
+
+boost::asio::awaitable<StaffedModel::Reply>
+StaffedModel::stream_main(const provider::Request& request, provider::EventSink& sink) {
+    auto sent = request;
+    sent.deny_data_collection = false; // the user's own choice
+    sent.wait_out_outages = true;
+    const auto others = deps_.staff.stand_ins();
+    auto declined = refusal(request.model, request);
+    if (!declined || others.empty()) {
+        auto reply = co_await deps_.model.stream(sent, sink);
+        if (reply || !provider::refuses_content(reply.error())) {
+            if (reply) {
+                (void)stands_in(request.agent, {});
+            }
+            co_return reply;
+        }
+        (void)note_refusal(sent, reply.error());
+        declined = std::move(reply.error());
+    }
+    sent.deny_data_collection = true; // from here on lol's picks
+    std::string down;                 // the first that is only not there right now
+    for (const auto& ref : others) {
+        if (refusal(ref, request) || too_dear(ref, request.agent)) {
+            continue;
+        }
+        sent.model = ref;
+        sent.wait_out_outages = false;
+        auto reply = co_await ask_stand_in(sent, sink, *declined);
+        if (reply) {
+            co_return reply;
+        }
+        const auto& why = reply.error();
+        if (provider::refuses_content(why) || account_refused(why)) {
+            continue;
+        }
+        if (provider::is_retryable(why) && !why.output_started) {
+            down = down.empty() ? ref : down;
+            continue;
+        }
+        if (provider::refuses_thinking(why) || !pick_to_blame(why, sent)) {
+            co_return reply; // Esc, or what the agent cures and asks again: too long, a picture
+        }
+        log::warn("auto staff: {} is out: {}", ref, provider::describe(why));
+        (void)deps_.staff.bar(ref);
+    }
+    if (!down.empty()) { // an outage is a pause for whoever answers for main, too
+        sent.model = down;
+        sent.wait_out_outages = true;
+        auto reply = co_await ask_stand_in(sent, sink, *declined);
+        if (reply || !provider::refuses_content(reply.error())) {
+            co_return reply;
+        }
+    }
+    co_return std::unexpected(std::move(*declined));
+}
+
+boost::asio::awaitable<StaffedModel::Reply> StaffedModel::ask_stand_in(
+    const provider::Request& request, provider::EventSink& sink, provider::Error& declined) {
+    if (std::exchange(declined.output_started, false)) {
+        sink.on_restart(); // what came of the reply before is void
+    }
+    auto reply = co_await deps_.model.stream(request, sink);
+    if (reply) {
+        if (stands_in(request.agent, request.model)) {
+            const auto main = deps_.staff.running().main;
+            deps_.notice(std::format("{}: {} goes on with {} until that has left the conversation",
+                                     provider::describe(declined),
+                                     request.agent.empty() ? main : request.agent,
+                                     request.model));
+        }
+    } else if (provider::refuses_content(reply.error())) {
+        (void)note_refusal(request, reply.error());
+        declined.output_started = reply.error().output_started;
+    }
+    co_return reply;
+}
+
 boost::asio::awaitable<std::expected<provider::Message, provider::Error>>
 StaffedModel::stream(const provider::Request& request, provider::EventSink& sink) {
     // Main stands in for a pick in more ways than one. What it has refused is not sent to it again
     // for any of them: its refusal is the answer, and the next of the agent's list goes on.
     const auto main = deps_.staff.running().main;
-    const auto mains = request.model != main && deps_.staff.picked(request.model)
-                           ? refusal(main, request)
-                           : std::nullopt;
+    if (request.model == main) {
+        co_return co_await stream_main(request, sink);
+    }
+    const auto mains = deps_.staff.picked(request.model) ? refusal(main, request) : std::nullopt;
     auto sent = request;
     sent.model = acting_for(request.model, request.agent, &request.messages);
     if (mains && (sent.model == main || refusal(request.model, request))) {

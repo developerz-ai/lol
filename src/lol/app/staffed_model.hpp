@@ -17,7 +17,8 @@
 #include <string_view>
 
 // What keeps lol's own model picks safe to make (docs/idea/04 § Auto staff): a pick that does not
-// work gives its job to main, and what picks dearer than main may spend in a run is bounded.
+// work gives its job to main, and what picks dearer than main may spend in a run is bounded. The
+// other way round, a pick answers for main when main declines what a request holds.
 // Models the user named pass through untouched.
 namespace lol::app {
 
@@ -63,14 +64,30 @@ private:
 
     struct Refusals {
         std::map<std::string, Refusal, std::less<>> by; // the model
-        bool main_too = false; // main refused what the agent's last request held
+        bool main_too = false;  // main refused what the agent's last request held
+        std::string stand_in{}; // who answers for main since it declined; empty: main itself
     };
+
+    using Reply = std::expected<provider::Message, provider::Error>;
+
+    // A request for main itself. What main declines goes, as it is, to one of the picks of another
+    // maker, and so does each later request that still holds it: the run does not end there.
+    boost::asio::awaitable<Reply> stream_main(const provider::Request& request,
+                                              provider::EventSink& sink);
+    // `request` to one of them; `declined` is what main said, for the line the user reads.
+    boost::asio::awaitable<Reply> ask_stand_in(const provider::Request& request,
+                                               provider::EventSink& sink,
+                                               provider::Error& declined);
+    // Who answers for main from here on; empty: main itself. True when that is news.
+    bool stands_in(const std::string& agent, const std::string& ref);
 
     // acting(), for a request that holds `messages`; null = for the agent's last one.
     [[nodiscard]] std::string
     acting_for(std::string_view ref, std::string_view agent, const provider::Messages* messages);
     [[nodiscard]] bool over_limit(std::string_view agent) const; // under mutex_
     [[nodiscard]] bool dearer(std::string_view ref) const;
+    // Dearer than main, with nothing left of what that may cost in this run.
+    [[nodiscard]] bool too_dear(std::string_view ref, std::string_view agent) const;
     void say_who_plans(std::string_view ref);
     void say_stands_in(const std::string& ref, const provider::Error& why);
     // The model of `request` refused what it holds. True the first time for its agent.
