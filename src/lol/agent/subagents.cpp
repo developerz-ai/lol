@@ -1498,7 +1498,8 @@ Hive::spawn(const boost::json::object& args) {
     // Models: an explicit `model`, then the role file's, then the staff's list for the role.
     const auto kind = job_of(*member);
     const auto pick = arg_string(args, "model");
-    member->content_failover = deps_.staff.user_chain_length(kind);
+    member->content_failover =
+        pick == kStrong ? deps_.staff.strong_user_chain() : deps_.staff.user_chain_length(kind);
     member->models = pick == kStrong ? deps_.staff.strong() : deps_.staff.models_for(kind);
     if (!pick.empty() && pick != kStrong && pick != kCheap) {
         co_await deps_.staff.read_lists_for(pick);
@@ -2021,6 +2022,7 @@ asio::awaitable<std::expected<void, std::string>> Hive::restaff(std::shared_ptr<
         }
     } else if (pick == kStrong) {
         models = deps_.staff.strong();
+        user_chain = deps_.staff.strong_user_chain();
     } else {
         co_await deps_.staff.read_lists_for(pick);
         if (const auto meant = deps_.staff.named(pick);

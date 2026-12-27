@@ -421,8 +421,7 @@ std::vector<std::string> StaffBoard::models_for(std::string_view role) {
     return order;
 }
 
-std::size_t StaffBoard::user_chain_length(std::string_view role) const {
-    const std::scoped_lock lock(mu_);
+std::size_t StaffBoard::user_chain_length_locked(std::string_view role) const {
     const auto& words = command_ ? *command_ : base_;
     const auto key = lineup_key(role);
     const auto s = filled(words);
@@ -431,6 +430,18 @@ std::size_t StaffBoard::user_chain_length(std::string_view role) const {
                                 ? words.said.contains("judge") || !words.staff.judge.empty()
                                 : words.said.contains(key);
     return user_named ? lineup.all().size() : 0;
+}
+
+std::size_t StaffBoard::user_chain_length(std::string_view role) const {
+    const std::scoped_lock lock(mu_);
+    return user_chain_length_locked(role);
+}
+
+std::size_t StaffBoard::strong_user_chain() const {
+    const std::scoped_lock lock(mu_);
+    const auto& said = (command_ ? *command_ : base_).said;
+    return user_chain_length_locked(said.contains("worker") && !said.contains("plan") ? "worker"
+                                                                                      : "plan");
 }
 
 void StaffBoard::end_command() {

@@ -32,8 +32,7 @@ stream_through(Model& model,
             *answered = request.model;
         }
         auto reply = co_await model.stream(request, sink);
-        if (reply || !provider::can_fail_over(reply.error()) ||
-            (provider::refuses_content(reply.error()) && i + 1 >= user_chain)) {
+        if (reply || !provider::can_fail_over(reply.error())) {
             co_return reply;
         }
         const auto& why = reply.error();
@@ -42,7 +41,9 @@ stream_through(Model& model,
         while (i < models.size() && std::ranges::contains(failed, models[i])) {
             ++i;
         }
-        if (i == models.size()) {
+        // Check the destination after skipping who stood in: an automatic tail is never sent what
+        // was refused, even when the refusal came from a stand-in instead of models[last].
+        if (i == models.size() || (provider::refuses_content(why) && i >= user_chain)) {
             co_return reply;
         }
         if (why.output_started) {

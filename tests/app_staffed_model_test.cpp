@@ -472,6 +472,30 @@ TEST_CASE("staffed model: a summary without what was refused is asked for", "[ap
     CHECK(rig.asked() == Refs{"r/cheap", "r/cheap"});
 }
 
+TEST_CASE("failover: a refusal from a stand-in does not reach the automatic tail", "[app][staff]") {
+    FakeProvider hub;
+    auto refusal = fake_error(403, R"({"error":{"code":"content_filter","message":"no"}})");
+    refusal.provider = "r";
+    refusal.model = "b"; // the second ref stood in for the first
+    hub.push(FakeProvider::Reply(std::unexpected(refusal)));
+    hub.push(say("ok")); // would be the automatic tail, if reached
+    provider::Request request;
+    request.messages = {provider::Message{.parts = {provider::Text{"go"}}}};
+    provider::NullSink sink;
+    const auto reply = run_co(
+        [](FakeProvider& m, provider::Request& req, provider::EventSink& out)
+            -> asio::awaitable<std::expected<provider::Message, provider::Error>> {
+            co_return co_await stream_through(
+                m, req, out, {"r/a", "r/b", "r/main"}, nullptr, {}, 2);
+        },
+        hub,
+        request,
+        sink);
+    REQUIRE_FALSE(reply.has_value());
+    CHECK(provider::refuses_content(reply.error()));
+    CHECK(hub.requests().size() == 1);
+}
+
 TEST_CASE("failover: the next model starts anew after one that refused in mid-reply",
           "[app][staff]") {
     struct Restarts final : provider::EventSink {
