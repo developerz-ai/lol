@@ -16,14 +16,12 @@
 #include <catch2/generators/catch_generators.hpp>
 
 #include <array>
-#include <atomic>
 #include <chrono>
 #include <filesystem>
 #include <format>
 #include <fstream>
 #include <string>
 #include <string_view>
-#include <thread>
 #include <vector>
 
 using namespace lol::e2e;
@@ -151,26 +149,20 @@ TEST_CASE("e2e: the REPL fixture waits for the editor's mode, not for a second p
     }
     std::filesystem::permissions(exe, std::filesystem::perms::owner_all);
 
-    std::atomic<bool> started{false};
-    bool reached = false;
-    bool blocked = false;
-    bool opened = false;
-    // Only the main thread touches the REPL and Catch assertions. Always release the gate,
-    // including when start returns too early, so a failed check cannot strand the child.
-    std::jthread release_mode{[&] {
-        reached = within(std::chrono::seconds{20},
-                         [&] { return std::filesystem::exists(mode.reached()); });
-        if (reached) {
-            blocked = !within(std::chrono::seconds{1}, [&] { return started.load(); });
-            opened = release_fifo(repl.root().parent_path() / "mode.open");
+    std::vector<bool> terminal_checks;
+    // Release the child only from start()'s first cooked-terminal observation. No elapsed-time
+    // inference or worker scheduling can stand in for the readiness check itself.
+    repl.start({}, {}, [&](bool raw) {
+        terminal_checks.push_back(raw);
+        if (terminal_checks.size() == 1) {
+            REQUIRE_FALSE(raw);
+            REQUIRE(within(std::chrono::seconds{20},
+                           [&] { return std::filesystem::exists(mode.reached()); }));
+            mode.open();
         }
-    }};
-    repl.start(); // no key or redraw can produce a second prompt
-    started.store(true);
-    release_mode.join();
-    REQUIRE(reached);
-    REQUIRE(opened);
-    CHECK(blocked); // before type(), whose own raw-mode wait must not mask a broken start()
+    }); // no key or redraw can produce a second prompt
+    REQUIRE(terminal_checks.size() >= 2);
+    REQUIRE(terminal_checks.back()); // before type(), whose raw-mode wait could mask early return
     repl.type("READY");
     REQUIRE(repl.shows("accepted:READY"));
     CHECK(repl.left()); // the process ended and restored the terminal
