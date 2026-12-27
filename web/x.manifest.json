@@ -1,6 +1,5 @@
 {
   "manifestVersion": 1,
-  "buildId": "7254ffcd46319b35",
   "app": {
     "name": "web",
     "version": "1.0.0"
@@ -221,6 +220,7 @@
         ],
         "additionalProperties": false
       },
+      "records": false,
       "policy": "deck:use",
       "permissions": [
         "deck:use"
@@ -334,6 +334,7 @@
         ],
         "additionalProperties": false
       },
+      "records": false,
       "policy": "deck:use",
       "permissions": [
         "deck:use"
@@ -377,6 +378,7 @@
         ],
         "additionalProperties": false
       },
+      "records": false,
       "policy": "public",
       "permissions": [],
       "cacheInvalidates": [],
@@ -415,6 +417,7 @@
         ],
         "additionalProperties": false
       },
+      "records": false,
       "policy": "deck:use",
       "permissions": [
         "deck:use"
@@ -497,6 +500,7 @@
         ],
         "additionalProperties": false
       },
+      "records": false,
       "policy": "deck:use",
       "permissions": [
         "deck:use"
@@ -584,6 +588,7 @@
         ],
         "additionalProperties": false
       },
+      "records": false,
       "policy": "deck:use",
       "permissions": [
         "deck:use"
@@ -636,6 +641,7 @@
         ],
         "additionalProperties": false
       },
+      "records": false,
       "policy": "deck:use",
       "permissions": [
         "deck:use"
@@ -678,6 +684,7 @@
         ],
         "additionalProperties": false
       },
+      "records": false,
       "policy": "deck:use",
       "permissions": [
         "deck:use"
@@ -737,6 +744,7 @@
         ],
         "additionalProperties": false
       },
+      "records": false,
       "policy": "deck:use",
       "permissions": [
         "deck:use"
@@ -792,6 +800,7 @@
         ],
         "additionalProperties": false
       },
+      "records": false,
       "policy": "deck:use",
       "permissions": [
         "deck:use"
@@ -989,6 +998,10 @@
     },
     {
       "code": "X_FOCUS_VISIBLE",
+      "package": "@ultimat3/cli"
+    },
+    {
+      "code": "X_FROZEN_CLOCK_LIMIT",
       "package": "@ultimat3/cli"
     },
     {
