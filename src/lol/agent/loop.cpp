@@ -1558,9 +1558,11 @@ asio::awaitable<Agent::Asked> Agent::ask_model(provider::Request& req) {
     // This call tries the agent's model, then the rest of its list, in order: the next one
     // stands in for this call only (docs/idea/04 § Dynamic).
     std::vector<std::string> models;
+    std::size_t offset = 0;
     if (!spec_.models.empty()) {
-        const auto from = std::min(model_index_, spec_.models.size() - 1);
-        models.assign(spec_.models.begin() + static_cast<std::ptrdiff_t>(from), spec_.models.end());
+        offset = std::min(model_index_, spec_.models.size() - 1);
+        models.assign(spec_.models.begin() + static_cast<std::ptrdiff_t>(offset),
+                      spec_.models.end());
     }
     services_.observer.on_ask(spec_.name, models.empty() ? req.model : models.front());
     const auto switched = [this, tell = failover_notice(services_.observer)](
@@ -1575,7 +1577,13 @@ asio::awaitable<Agent::Asked> Agent::ask_model(provider::Request& req) {
     try {
         out.reply = co_await asio::co_spawn(
             strand_,
-            stream_through(services_.model, req, sink, std::move(models), &out.model, switched),
+            stream_through(services_.model,
+                           req,
+                           sink,
+                           std::move(models),
+                           &out.model,
+                           switched,
+                           spec_.content_failover > offset ? spec_.content_failover - offset : 0),
             asio::bind_cancellation_slot(sig->slot(), asio::use_awaitable));
     } catch (const std::exception& e) {
         out.threw = e.what(); // Esc aborts the stream by throwing operation_aborted

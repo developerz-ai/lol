@@ -63,12 +63,9 @@ private:
 
     struct Refusals {
         std::map<std::string, Refusal, std::less<>> by; // the model
-        bool main_too = false; // main refused what the agent's last request held
     };
 
-    // acting(), for a request that holds `messages`; null = for the agent's last one.
-    [[nodiscard]] std::string
-    acting_for(std::string_view ref, std::string_view agent, const provider::Messages* messages);
+    [[nodiscard]] std::string acting_for(std::string_view ref, std::string_view agent);
     [[nodiscard]] bool over_limit(std::string_view agent) const; // under mutex_
     [[nodiscard]] bool dearer(std::string_view ref) const;
     void say_who_plans(std::string_view ref);
