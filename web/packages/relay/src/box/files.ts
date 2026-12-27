@@ -17,7 +17,11 @@ export interface Files {
   changed(dir: string): Promise<ChangedFiles>;
   read(path: string): Promise<{ readonly text: string; readonly stamp: string }>;
   /** Refused with `changed` when the file is no more what `stamp` was given for. */
-  write(path: string, text: string, stamp: string): Promise<{ readonly stamp: string }>;
+  write(
+    path: string,
+    text: string,
+    stamp: string,
+  ): Promise<{ readonly stamp: string; readonly path?: string }>;
 }
 
 const failed = (ran: Ran): ReturnType<typeof refuse> => {
@@ -126,7 +130,8 @@ export const filesOf = (line: Pick<Line, 'run'>): Files => {
       if (text.includes('\0')) throw noText();
       if (bytes.length > MAX_FILE_BYTES) throw failed({ code: 6, out: '', err: '' });
       const { out } = await run(['write', checked(path), stamp, String(bytes.length)], bytes);
-      return { stamp: out };
+      const [now = '', ...written] = out.split('\n');
+      return { stamp: now, path: written.join('\n') };
     },
   };
 };

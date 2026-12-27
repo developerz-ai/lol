@@ -8,8 +8,10 @@ case $1 in
     [[ -d $2 ]] || exit 3
     cd -- "$2" 2>/dev/null && [[ -r . ]] || exit 4
     printf '%s\0' "$PWD"
-    # A link counts as what it leads to; one that leads nowhere is left out, as a socket is.
-    find -L . -mindepth 1 -maxdepth 1 \( -type d -o -type f \) -printf '%y %s %f\0' 2>/dev/null | head -zn 2001
+    # A link counts as what it leads to; one that leads nowhere is left out, as a socket is. First
+    # what makes it a repository: the page asks git about each, also where the list is cut.
+    here() { find -L . -mindepth 1 -maxdepth 1 "$@" \( -type d -o -type f \) -printf '%y %s %f\0' 2>/dev/null; }
+    { here -name .git; here ! -name .git; } | head -zn 2001
     ;;
   changed)
     # An agent may be at work there: git writes nothing for this, not even its index.
@@ -43,7 +45,7 @@ case $1 in
     { exec 9<"$dir" 8<"$to" && flock -w 10 9 && flock -w 10 8; } || { echo 'Another save there takes too long.' >&2 && exit 1; }
     now=$(stamp "$to")
     # The answer to this very save was lost on its way.
-    [[ $now == "$new" ]] && { printf %s "$new"; exit 0; }
+    [[ $now == "$new" ]] && { printf '%s\n%s' "$new" "$to"; exit 0; }
     [[ $now == "$3" ]] || exit 11
     # In one step, as long as the new file can be all that the old one is: its owner, its group and
     # its rights, those beyond the usual ones too, and no other name leads to that one. Else into the
@@ -54,6 +56,6 @@ case $1 in
       cat -- "$to" >"$old" || exit 1
       cat -- "$part" >"$to" || { cat -- "$old" >"$to"; exit 1; }
     fi
-    printf %s "$new"
+    printf '%s\n%s' "$new" "$to"
     ;;
 esac

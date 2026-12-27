@@ -28,7 +28,7 @@ describeStage(
       expect(rows()[1]).toMatch(/^The docs get a site .* acme\/docs box-2$/);
       expect(it.page().all('aside nav h2')[0]?.textContent).toBe('Waits for you');
       const shown = rows().join('\n');
-      expect(shown).toMatch(/box-1\nThe cart.*57% acme\/shop\nterminal acme\/shop/);
+      expect(shown).toMatch(/box-1 203\.0\.113\.10\nThe cart.*57% acme\/shop\nterminal acme\/shop/);
       // A terminal is called by what runs in it, with its folder under that.
       expect(shown).toMatch(/htop ~/);
       // Whatever is cut stands in full where one points at it.

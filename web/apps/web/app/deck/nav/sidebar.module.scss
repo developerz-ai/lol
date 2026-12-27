@@ -138,17 +138,49 @@
   flex: 1;
 }
 
-// A server: the arrow that folds it, its name, and what can be started.
+// A server: the arrow that folds it, its name, and what can be started. Its address below has the
+// whole width, as a folder has.
 .box {
+  --tools: #{t.rem(56px)};
+
+  position: relative;
   display: flex;
-  align-items: center;
+  align-items: start;
 
   > .link {
     flex: 1;
     min-inline-size: 0;
+    flex-direction: column;
+    align-items: stretch;
+    justify-content: center;
+    gap: 0;
     padding-inline-start: t.space(1);
     font-weight: t.weight(semibold);
   }
+
+  @media (pointer: coarse) {
+    --tools: #{t.rem(88px)};
+  }
+}
+
+.first {
+  display: flex;
+  align-items: center;
+  gap: t.space(2);
+  min-block-size: t.rem(28px);
+
+  :has(+ .tools) > & {
+    padding-inline-end: calc(var(--tools) - #{t.space(2)});
+  }
+}
+
+.host {
+  @include t.type(micro);
+  @include t.truncate;
+
+  padding-block-end: t.space(1);
+  color: t.role('fg-muted');
+  font-weight: t.weight(normal);
 }
 
 // Where another server has the arrow that folds it.
@@ -162,7 +194,9 @@
 }
 
 .tools {
-  flex: none;
+  position: absolute;
+  inset-block-start: 0;
+  inset-inline-end: 0;
   display: flex;
 }
 

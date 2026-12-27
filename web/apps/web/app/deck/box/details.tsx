@@ -1,8 +1,9 @@
 // The quieter facts of a server: its disk and what could go, who uses it, what it is.
 
 import type { JSX } from '@solidjs/web';
-import type { Box, Facts as BoxFacts, Reclaim } from '@web/protocol';
+import type { Box, Facts as BoxFacts, Cpu, Reclaim } from '@web/protocol';
 import { createMemo, createSignal, For, onSettled, Show } from 'solid-js';
+import { cpuName, cpuSize } from '../parts/cpu';
 import { bytes, duration, percent, share } from '../parts/format';
 import { levelOf } from '../parts/level';
 import { Bar } from '../parts/meter';
@@ -131,6 +132,7 @@ export function Processes(props: { readonly id: DeckId }): JSX.Element {
 export function Facts(props: { readonly facts: BoxFacts; readonly limit: number }): JSX.Element {
   const t = useT();
   const deck = useDeck();
+  const cpuWords = (cpu: Cpu): string => `${cpuName(cpu.model)} · ${cpuSize(t, cpu)}`;
   const rows = (): readonly { readonly name: string; readonly value: string }[] => [
     {
       name: t('deck.facts.uptime'),
@@ -143,6 +145,9 @@ export function Facts(props: { readonly facts: BoxFacts; readonly limit: number 
         ram: bytes(t.locale, props.facts.ram),
       }),
     },
+    ...(props.facts.cpu === undefined
+      ? []
+      : [{ name: t('deck.cpu.title'), value: cpuWords(props.facts.cpu) }]),
     { name: t('deck.facts.system'), value: `${props.facts.os} ${props.facts.arch}` },
     { name: t('deck.step.lol'), value: props.facts.lol ?? t('deck.facts.none') },
     { name: t('deck.step.github'), value: props.facts.gh ?? t('deck.facts.signedOut') },

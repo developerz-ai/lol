@@ -17,6 +17,7 @@ export type {
   Care,
   ChangedFile,
   ChangedFiles,
+  Cpu,
   Defaults,
   Dir,
   Facts,

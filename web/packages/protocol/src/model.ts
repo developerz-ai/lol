@@ -58,11 +58,23 @@ export interface Sample {
   readonly tx: number;
 }
 
+export interface Cpu {
+  /** As it calls itself: `AMD Ryzen 7 5700U with Radeon Graphics`. */
+  readonly model: string;
+  /** Those that are there; `threads` is what they do at a time. */
+  readonly cores: number;
+  readonly threads: number;
+  /** The most it runs at, `null` when it does not say. */
+  readonly mhz: number | null;
+}
+
 export interface Facts {
   readonly hostname: string;
   readonly os: string;
   readonly arch: string;
   readonly cores: number;
+  /** Not told by a relay from before 2026-12-27, nor by a server that does not know it. */
+  readonly cpu?: Cpu;
   readonly ram: number;
   readonly disk: number;
   readonly bootedAt: Millis;

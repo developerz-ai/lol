@@ -1,6 +1,7 @@
 // What somebody has changed in a file and not saved. It outlives the window: closed with Esc, by
 // "Back" or for a look at the terminal, the text is there again when the file is opened. It is kept
 // in this tab alone, and as long as there is some, the tab does not load itself anew.
+import { createSignal } from 'solid-js';
 import type { DeckId } from '../store/types';
 import type { Ends } from './line-ends';
 
@@ -12,6 +13,8 @@ export interface Draft {
 }
 
 const drafts = new Map<string, Draft>();
+/** Changes when a file gets a draft or loses it, not with each letter. */
+const [files, setFiles] = createSignal<readonly string[]>([]);
 const keyOf = (box: DeckId, path: string): string => `${box}\n${path}`;
 
 export const draftOf = (box: DeckId, path: string): Draft | undefined =>
@@ -19,15 +22,18 @@ export const draftOf = (box: DeckId, path: string): Draft | undefined =>
 
 /** `undefined`: saved, or as it is on the server. */
 export const keepDraft = (box: DeckId, path: string, draft: Draft | undefined): void => {
-  if (draft === undefined) drafts.delete(keyOf(box, path));
-  else drafts.set(keyOf(box, path), draft);
+  const key = keyOf(box, path);
+  const isNews = drafts.has(key) !== (draft !== undefined);
+  if (draft === undefined) drafts.delete(key);
+  else drafts.set(key, draft);
+  if (isNews) setFiles([...drafts.keys()]);
 };
 
 export const hasDrafts = (): boolean => drafts.size > 0;
 
-/** The files of that server which somebody has typed in and not saved. */
+/** The files of that server which somebody has typed in and not saved; whoever shows them is told. */
 export const unsavedOn = (box: DeckId): readonly string[] =>
-  [...drafts.keys()]
+  files()
     .filter((key) => key.startsWith(`${box}\n`))
     .map((key) => key.slice(box.length + 1));
 
