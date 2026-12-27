@@ -790,12 +790,27 @@ TEST_CASE("imports: a pattern that begins in a dir no walk enters finds nothing 
     INFO(pattern);
     r.dir.write("opencode.json", std::format(R"({{"instructions": ["{}"]}})", pattern));
     CHECK(sources(imports::InstructionSet::discover(r.roots()), r.dir.path()) == found);
+}
 
-    // Who works in such a dir means it.
-    fs::remove(r.dir.path() / "opencode.json");
-    r.dir.write("build/opencode.json", R"({"instructions": ["docs/*.md"]})");
-    CHECK(sources(imports::InstructionSet::discover(r.roots("build")), r.dir.path()) ==
-          std::vector<std::string>{"build/docs/STYLE.md"});
+TEST_CASE("imports: a config in a dir no walk enters means that dir, and no other of them",
+          "[agent][imports]") {
+    Repo r;
+    r.dir.write(".claude/worktrees/other/docs/STYLE.md", "Theirs.");
+    r.dir.write("build/docs/STYLE.md", "Ours.");
+    r.dir.write("build/tmp/STYLE.md", "Scratch.");
+    fs::create_symlink(".claude/worktrees/other", r.dir.path() / "theirs");
+    fs::create_symlink("../.claude/worktrees/other/docs", r.dir.path() / "build/alias");
+    const auto [pattern, found] = GENERATE(table<std::string, std::vector<std::string>>({
+        {"alias/*.md", {}},
+        {"../theirs/docs/*.md", {}},
+        {"../.claude/worktrees/other/docs/*.md", {}},
+        {"tmp/*.md", {}},
+        {"docs/*.md", {"build/docs/STYLE.md"}},
+        {"docs/**/*.md", {"build/docs/STYLE.md"}},
+    }));
+    INFO(pattern);
+    r.dir.write("build/opencode.json", std::format(R"({{"instructions": ["{}"]}})", pattern));
+    CHECK(sources(imports::InstructionSet::discover(r.roots("build")), r.dir.path()) == found);
 }
 
 TEST_CASE("imports: a problem in lol's own MCP configs is named, another agent's is not",

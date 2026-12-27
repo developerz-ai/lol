@@ -350,10 +350,15 @@ bool is_passed_over(const fs::path& dir) {
            (dir.filename() == "worktrees" && dir.parent_path().filename() == ".claude");
 }
 
-// One of them, or in one.
-bool is_in_passed_over(fs::path dir) {
+// In one of them that does not hold `from` too: who works in such a dir means what is in it. Both
+// from the root.
+bool is_in_passed_over(fs::path dir, const fs::path& from) {
+    const auto holds_from = [&from](const fs::path& d) {
+        const auto rel = from.lexically_relative(d);
+        return !rel.empty() && *rel.begin() != "..";
+    };
     for (; dir.has_relative_path(); dir = dir.parent_path()) {
-        if (is_passed_over(dir)) {
+        if (is_passed_over(dir) && !holds_from(dir)) {
             return true;
         }
     }
@@ -375,10 +380,10 @@ expand_glob(const fs::path& base, std::string_view pattern, const fs::path& root
     if (is_broken_link(dir) || (is_dir(dir) && !place)) {
         return {dir};
     }
-    // A config that is in such a dir itself means what is there.
-    const auto own = place_in(root, base);
-    const bool from_there = own && is_in_passed_over(*own);
-    if (is_in_passed_over(named) || (place && is_in_passed_over(*place) && !from_there)) {
+    // By the name that was given, and by where it leads.
+    const auto from = place_in(root, base).value_or(".");
+    if (is_in_passed_over((from / named).lexically_normal(), from) ||
+        (place && is_in_passed_over(*place, from))) {
         return {};
     }
     std::vector<fs::path> out;
