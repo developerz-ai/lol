@@ -45,8 +45,16 @@ const TRIPLE = String.raw`[a-zA-Z]{0,2}(?:"""[\s\S]*?(?:"""|$(?![\s\S]))|'''[\s\
 const ANNOTATION = ['call', String.raw`@[\w.]+`] as const;
 const DOLLAR = ['tag', String.raw`\$(?:\{[^}\n]*\}?|[\w?@#*!$-])[\w]*`] as const;
 
-const C_WORDS =
-  'auto break case char const continue default do double else enum extern float for goto if inline int long register restrict return short signed sizeof static struct switch typedef union unsigned void volatile while bool true false NULL nullptr';
+/**
+ * Words several languages have. In an object, because the bundler writes a constant out again at
+ * every place that names it, and the browser would load each list as often.
+ */
+const WORDS = {
+  flow: 'break case const continue default do else enum false for if return static switch true void while',
+  classes:
+    'abstract as catch class extends finally implements instanceof interface namespace new null private protected public readonly string this throw try var yield',
+  c: 'auto char double extern float goto inline int long register restrict short signed sizeof struct typedef union unsigned volatile bool NULL nullptr',
+};
 
 const SCRIPT: Language = {
   comment: SLASHES,
@@ -63,8 +71,7 @@ const SCRIPT: Language = {
     ANNOTATION,
   ],
   wordChars: '$',
-  words:
-    'abstract any as asserts async await boolean break case catch class const continue debugger declare default delete do else enum export extends false finally for from function get if implements import in infer instanceof interface is keyof let module namespace never new null number object of override private protected public readonly return satisfies set static string super switch symbol this throw true try type typeof undefined unique unknown using var void while with yield',
+  words: `${WORDS.flow} ${WORDS.classes} any asserts async await boolean debugger declare delete export from function get import in infer is keyof let module never number object of override satisfies set super symbol type typeof undefined unique unknown using with`,
 };
 
 const MARKUP: Language = {
@@ -175,14 +182,14 @@ const LANGUAGES = {
       ['keyword', String.raw`(?<=^[ \t]*)#[ \t]*\w+`],
       ['string', String.raw`(?<=#[ \t]*include[ \t]*)<[^>\n]*>?`],
     ],
-    words: `${C_WORDS} alignas alignof catch class concept consteval constexpr constinit co_await co_return co_yield decltype delete explicit export final friend mutable namespace new noexcept operator override private protected public requires static_assert static_cast template this thread_local throw try typeid typename using virtual`,
+    words: `${WORDS.flow} ${WORDS.c} alignas alignof catch class concept consteval constexpr constinit co_await co_return co_yield decltype delete explicit export final friend mutable namespace new noexcept operator override private protected public requires static_assert static_cast template this thread_local throw try typeid typename using virtual`,
   },
   /** Java, Kotlin, C#, Swift, Scala, Dart: near enough to each other for a look. */
   curly: {
     comment: SLASHES,
     string: `${TRIPLE}|${QUOTES}`,
     extra: [ANNOTATION],
-    words: `${C_WORDS} abstract as async await base boolean byte catch class companion data def delegate extends extension fileprivate final finally foreach fun func guard implements import in init instanceof interface internal is lazy let match namespace native new nil null object open operator out override package private protected protocol public readonly record sealed self some string super suspend synchronized this throw throws trait transient try type typealias using val var virtual when where with yield`,
+    words: `${WORDS.flow} ${WORDS.c} ${WORDS.classes} async await base boolean byte companion data def delegate extension fileprivate final foreach fun func guard import in init internal is lazy let match native nil object open operator out override package protocol record sealed self some super suspend synchronized throws trait transient type typealias using val virtual when where with`,
   },
   php: {
     comment: `${SLASHES}|#(?!\\[)[^\\n]*`,
@@ -191,8 +198,7 @@ const LANGUAGES = {
       ['tag', String.raw`\$\w+`],
       ['keyword', String.raw`<\?(?:php|=)?|\?>`],
     ],
-    words:
-      'abstract array as bool break callable case catch class clone const continue declare default do echo else elseif enum extends false final finally float fn for foreach function global if implements include instanceof int interface isset list match mixed namespace new null private protected public readonly require require_once return self static string switch this throw trait true try unset use var void while yield',
+    words: `${WORDS.flow} ${WORDS.classes} array bool callable clone declare echo elseif final float fn foreach function global include int isset list match mixed require require_once self trait unset use`,
   },
   sql: {
     comment: `${DASHES}|${SLASHES}`,
