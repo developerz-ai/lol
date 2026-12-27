@@ -40,6 +40,10 @@
       {
         "glob": "packages/relay/main.ts",
         "why": "the relay's container entry point: wiring and signals, it lives as long as the process; commands.ts and run.ts hold what it does and are tested, the image's start test runs it"
+      },
+      {
+        "glob": "apps/web/dev/letters-in-place.ts",
+        "why": "it measures a real xterm on a graphics card in Chrome, which no unit test has: run by hand after each new xterm; ahead.test.ts holds the numbers it found"
       }
     ]
   },
