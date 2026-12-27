@@ -36,11 +36,7 @@ using V = std::vector<std::string>;
 namespace {
 
 // How the line editor ends a row that goes on in the next.
-#if defined(__APPLE__)
-constexpr std::string_view kGoesOn = "↵";
-#else
 constexpr std::string_view kGoesOn = "←";
-#endif
 
 constexpr std::string_view kUpKey = "\x1b[A";
 constexpr std::string_view kDownKey = "\x1b[B";

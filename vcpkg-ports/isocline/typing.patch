@@ -9,8 +9,11 @@ they are; as many rows as before, no menu and no colours are the condition, else
 more than one row is written, synchronized output (`ESC [ ? 2026 h` … `l`) has the terminal show them
 together; one that does not know it does nothing with it.
 
+A row that goes on in the next one ends in the same mark on macOS as elsewhere: lol draws these rows
+too, and with a mark of its own there the two stood beside each other once a row was left as it is.
+
 diff --git a/src/editline.c b/src/editline.c
-index 928be8a..aeb1008 100644
+index 928be8a..3669b2c 100644
 --- a/src/editline.c
 +++ b/src/editline.c
 @@ -48,6 +48,8 @@ typedef struct editor_s {
@@ -22,7 +25,19 @@ index 928be8a..aeb1008 100644
    // caches
    attrbuf_t*    attrs;        // reuse attribute buffers 
    attrbuf_t*    attrs_extra; 
-@@ -261,6 +263,34 @@ static void edit_refresh_rows(ic_env_t* env, editor_t* eb, stringbuf_t* input, a
+@@ -230,11 +232,7 @@ static bool edit_refresh_rows_iter(
+   // write line ending
+   if (row < info->last_row) {
+     if (is_wrap && tty_is_utf8(info->env->tty)) {       
+-      #ifndef __APPLE__
+       bbcode_print( info->env->bbcode, "[ic-dim]\xE2\x86\x90");  // left arrow 
+-      #else
+-      bbcode_print( info->env->bbcode, "[ic-dim]\xE2\x86\xB5" ); // return symbol
+-      #endif
+     }
+     term_clear_to_end_of_line(term);
+     term_writeln(term, "");
+@@ -261,6 +259,34 @@ static void edit_refresh_rows(ic_env_t* env, editor_t* eb, stringbuf_t* input, a
  }
  
  
@@ -57,7 +72,7 @@ index 928be8a..aeb1008 100644
  static void edit_refresh(ic_env_t* env, editor_t* eb) 
  {
    // calculate the new cursor row and total rows needed
-@@ -323,17 +353,30 @@ static void edit_refresh(ic_env_t* env, editor_t* eb)
+@@ -323,17 +349,30 @@ static void edit_refresh(ic_env_t* env, editor_t* eb)
      last_row = first_row + termh - 1;
    }
    assert(last_row - first_row < termh);
@@ -90,7 +105,7 @@ index 928be8a..aeb1008 100644
    if (rows_extra > 0 && last_row >= rows_input) {
      assert(extra != NULL);
      const ssize_t first_rowx = (first_row > rows_input ? first_row - rows_input : 0);
-@@ -357,6 +400,8 @@ static void edit_refresh(ic_env_t* env, editor_t* eb)
+@@ -357,6 +396,8 @@ static void edit_refresh(ic_env_t* env, editor_t* eb)
    term_start_of_line(env->term);
    term_up(env->term, first_row + rrows - 1 - rc.row );
    term_right(env->term, rc.col + (rc.row == 0 ? promptw : cpromptw));
@@ -99,7 +114,7 @@ index 928be8a..aeb1008 100644
  
    // and refresh
    term_flush(env->term);
-@@ -635,6 +680,7 @@ static void edit_backspace(ic_env_t* env, editor_t* eb) {
+@@ -635,6 +676,7 @@ static void edit_backspace(ic_env_t* env, editor_t* eb) {
    if (eb->pos <= 0) return;
    editor_start_modify(eb);
    eb->pos = sbuf_delete_char_before(eb->input,eb->pos);
@@ -107,7 +122,7 @@ index 928be8a..aeb1008 100644
    edit_refresh(env,eb);
  }
  
-@@ -642,6 +688,7 @@ static void edit_delete_char(ic_env_t* env, editor_t* eb) {
+@@ -642,6 +684,7 @@ static void edit_delete_char(ic_env_t* env, editor_t* eb) {
    if (eb->pos >= sbuf_len(eb->input)) return;
    editor_start_modify(eb);
    sbuf_delete_char_at(eb->input,eb->pos);
@@ -115,7 +130,7 @@ index 928be8a..aeb1008 100644
    edit_refresh(env,eb);
  }
  
-@@ -779,6 +826,7 @@ static void edit_insert_unicode(ic_env_t* env, editor_t* eb, unicode_t u) {
+@@ -779,6 +822,7 @@ static void edit_insert_unicode(ic_env_t* env, editor_t* eb, unicode_t u) {
    editor_start_modify(eb);
    ssize_t nextpos = sbuf_insert_unicode_at(eb->input, u, eb->pos);
    if (nextpos >= 0) eb->pos = nextpos;  
@@ -123,7 +138,7 @@ index 928be8a..aeb1008 100644
    edit_refresh_hint(env, eb);
  }
  
-@@ -829,6 +877,7 @@ static void edit_insert_char(ic_env_t* env, editor_t* eb, char c) {
+@@ -829,6 +873,7 @@ static void edit_insert_char(ic_env_t* env, editor_t* eb, char c) {
    if (c=='\n') {
      editor_auto_indent(eb, "{", "}");  // todo: custom auto indent tokens?
    }
@@ -131,7 +146,7 @@ index 928be8a..aeb1008 100644
    edit_refresh_hint(env,eb);  
  }
  
-@@ -865,6 +914,7 @@ static char* edit_line( ic_env_t* env, const char* prompt_text )
+@@ -865,6 +910,7 @@ static char* edit_line( ic_env_t* env, const char* prompt_text )
    eb.extra    = sbuf_new(env->mem);
    eb.hint     = sbuf_new(env->mem);
    eb.hint_help= sbuf_new(env->mem);
@@ -139,7 +154,7 @@ index 928be8a..aeb1008 100644
    eb.termw    = term_get_width(env->term);  
    eb.pos      = 0;
    eb.cur_rows = 1; 
-@@ -873,7 +923,7 @@ static char* edit_line( ic_env_t* env, const char* prompt_text )
+@@ -873,7 +919,7 @@ static char* edit_line( ic_env_t* env, const char* prompt_text )
    eb.history_idx   = 0;  
    editstate_init(&eb.undo);
    editstate_init(&eb.redo);
@@ -148,7 +163,7 @@ index 928be8a..aeb1008 100644
      return NULL;
    }
  
-@@ -1220,6 +1270,7 @@ static char* edit_line( ic_env_t* env, const char* prompt_text )
+@@ -1220,6 +1266,7 @@ static char* edit_line( ic_env_t* env, const char* prompt_text )
    sbuf_free(eb.extra);
    sbuf_free(eb.hint);
    sbuf_free(eb.hint_help);
