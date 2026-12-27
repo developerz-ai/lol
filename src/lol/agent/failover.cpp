@@ -19,7 +19,8 @@ stream_through(Model& model,
                provider::EventSink& sink,
                std::vector<std::string> models,
                std::string* answered,
-               OnSwitch on_switch) {
+               OnSwitch on_switch,
+               bool allow_content_failover) {
     if (models.empty()) {
         models.push_back(request.model);
     }
@@ -30,7 +31,8 @@ stream_through(Model& model,
             *answered = request.model;
         }
         auto reply = co_await model.stream(request, sink);
-        if (reply || !provider::can_fail_over(reply.error())) {
+        if (reply || !provider::can_fail_over(reply.error()) ||
+            (provider::refuses_content(reply.error()) && !allow_content_failover)) {
             co_return reply;
         }
         const auto& why = reply.error();

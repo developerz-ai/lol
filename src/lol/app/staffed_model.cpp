@@ -180,6 +180,10 @@ StaffedModel::stream(const provider::Request& request, provider::EventSink& sink
     // A pick has main to turn to: its provider being down is no reason to wait.
     sent.wait_out_outages =
         !deps_.staff.picked(sent.model) || sent.model == deps_.staff.running().main;
+    if (const auto known = refusal(sent.model, request)) {
+        // What this model refused is still in the conversation: never send it the same thing again.
+        co_return std::unexpected(*known);
+    }
     if (is_planner(request.agent) && deps_.staff.picked(sent.model)) {
         say_who_plans(sent.model);
     }

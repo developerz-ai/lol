@@ -376,7 +376,8 @@ struct Hive::Member {
     std::vector<std::string> files; // as claimed: under its worktree's directory there
     std::string shared;             // what of `files` stayed with others when it last claimed them
     std::vector<std::string> models;
-    std::string note; // what main has to know of its `task {model}`, a line
+    bool content_failover = false; // `models` is a chain the user named
+    std::string note;              // what main has to know of its `task {model}`, a line
     std::optional<provider::Reasoning> thinking; // `task {thinking}`; unset = tier and role
     std::string brief;  // what it works on now: its own compactions keep it word for word
     std::string system; // prompts/subagent.md, rendered at its spawn
@@ -1087,6 +1088,7 @@ void Hive::build(const std::shared_ptr<Member>& member) {
     spec.name = member->name;
     spec.role = member->role;
     spec.models = member->models;
+    spec.content_failover = member->content_failover;
     auto system = split_volatile(member->system); // what one of a role wrote to the cache, all read
     spec.system = std::move(system.stable);
     spec.system_tail = std::move(system.tail);
@@ -1496,6 +1498,8 @@ Hive::spawn(const boost::json::object& args) {
     // Models: an explicit `model`, then the role file's, then the staff's list for the role.
     const auto kind = job_of(*member);
     const auto pick = arg_string(args, "model");
+    const bool explicit_pick = !pick.empty() && pick != kStrong && pick != kCheap;
+    member->content_failover = explicit_pick || role_def != nullptr || deps_.staff.role_named(kind);
     member->models = pick == kStrong ? deps_.staff.strong() : deps_.staff.models_for(kind);
     if (!pick.empty() && pick != kStrong && pick != kCheap) {
         co_await deps_.staff.read_lists_for(pick);

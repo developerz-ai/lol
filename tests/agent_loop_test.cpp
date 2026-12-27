@@ -2949,7 +2949,9 @@ TEST_CASE("loop: the model that took what the first one refused has the rest of 
     });
     const auto end = run_async([&](auto ex) {
         return [](auto ex2, Rig& r) -> asio::awaitable<TurnEnd> {
-            Agent agent(ex2, r.spec(), r.services());
+            auto spec = r.spec();
+            spec.content_failover = true; // a list the user named: its next model is asked
+            Agent agent(ex2, std::move(spec), r.services());
             co_return co_await agent.run("look");
         }(ex, rig);
     });

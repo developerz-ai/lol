@@ -421,6 +421,12 @@ std::vector<std::string> StaffBoard::models_for(std::string_view role) {
     return order;
 }
 
+bool StaffBoard::role_named(std::string_view role) const {
+    const std::scoped_lock lock(mu_);
+    const auto& latest = command_ ? *command_ : base_;
+    return latest.said.contains(role);
+}
+
 void StaffBoard::end_command() {
     const std::scoped_lock lock(mu_);
     command_.reset();

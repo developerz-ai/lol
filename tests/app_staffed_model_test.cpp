@@ -344,8 +344,8 @@ TEST_CASE("staffed model: main is not asked again for what it has just refused i
         switched);
     CHECK_FALSE(reply.has_value());
     CHECK(provider::refuses_content(reply.error()));
-    CHECK(rig.asked() == Refs{"r/cheap", "r/main"}); // each of the agent's list, once
-    CHECK(switched == Refs{"r/main"});
+    CHECK(rig.asked() == Refs{"r/cheap"}); // the automatic list stops at the refusal
+    CHECK(switched.empty());
 }
 
 TEST_CASE("staffed model: a content refusal ends the automatic failover chain", "[app][staff]") {
@@ -371,10 +371,11 @@ TEST_CASE("staffed model: a content refusal ends the automatic failover chain", 
         request,
         switched);
     // Failure first: main answered in the pick's place and the user read of a failover nobody
-    // asked for. Now the next model of the agent's list is asked for itself, and nothing more.
-    CHECK(reply.has_value());
-    CHECK(rig.asked() == Refs{"r/cheap", "r/smart"});
-    CHECK(switched == Refs{"r/smart"});
+    // asked for. Now the refusal ends the chain: one provider call and no switch.
+    REQUIRE_FALSE(reply.has_value());
+    CHECK(provider::refuses_content(reply.error()));
+    CHECK(rig.asked() == Refs{"r/cheap"});
+    CHECK(switched.empty());
 }
 
 namespace {
@@ -399,6 +400,24 @@ TEST_CASE("staffed model: a refusal of main's is terminal too, with no model in 
     CHECK(provider::refuses_content(reply.error())); // so the agent leaves the output out
     CHECK(rig.asked() == Refs{"r/main"});            // no helper, stand-in or retry
     CHECK(rig.notices.empty());
+    // Calling it again with the unchanged request does not send it back to the provider.
+    const auto again = rig.ask(request, {"r/main"});
+    REQUIRE_FALSE(again.has_value());
+    CHECK(provider::refuses_content(again.error()));
+    CHECK(rig.asked() == Refs{"r/main"});
+}
+
+TEST_CASE("staffed model: a refused request is not sent again unchanged", "[app][staff]") {
+    Rig rig;
+    const auto request = conversation();
+    rig.refuses("cheap");
+    const auto first = rig.ask(request, {"r/cheap"});
+    REQUIRE_FALSE(first.has_value());
+    CHECK(provider::refuses_content(first.error()));
+    const auto again = rig.ask(request, {"r/cheap"});
+    REQUIRE_FALSE(again.has_value());
+    CHECK(provider::refuses_content(again.error()));
+    CHECK(rig.asked() == Refs{"r/cheap"}); // no second provider call
 }
 
 TEST_CASE("staffed model: once what was refused is left out, a model is asked again",
@@ -410,14 +429,13 @@ TEST_CASE("staffed model: once what was refused is left out, a model is asked ag
     const std::string first = GENERATE("cheap", "named"); // lol's pick, and one the user named
     const Refs list{"r/" + first, "r/main"};
     rig.refuses(first);
-    rig.refuses("main");
     CHECK_FALSE(rig.ask(request, list).has_value());
-    REQUIRE(rig.asked() == list);
+    REQUIRE(rig.asked() == Refs{list[0]}); // the automatic list stops at the refusal
 
     request.messages.edit(1).parts = {provider::Text{"[left out]"}};
     CHECK(rig.ask(request, list).has_value());
     // Once what was refused is left out, the pick is asked itself again; nobody is substituted.
-    CHECK(rig.asked() == Refs{list[0], "r/main", list[0]});
+    CHECK(rig.asked() == Refs{list[0], list[0]});
     CHECK(rig.model.acting(list[0], "worker:a") == list[0]);
 }
 
@@ -427,14 +445,14 @@ TEST_CASE("staffed model: a summary without what was refused is asked for", "[ap
     Rig rig;
     const auto request = conversation();
     rig.refuses("cheap");
-    rig.refuses("main");
     CHECK_FALSE(rig.ask(request, {"r/cheap", "r/main"}).has_value());
+    CHECK(rig.asked() == Refs{"r/cheap"});
 
     provider::Request summary;
     summary.agent = "worker:a";
     summary.messages = {provider::Message{.parts = {provider::Text{"go\n\nSummarise this"}}}};
     CHECK(rig.ask(summary, {"r/cheap"}).has_value());
-    CHECK(rig.asked() == Refs{"r/cheap", "r/main", "r/cheap"});
+    CHECK(rig.asked() == Refs{"r/cheap", "r/cheap"});
 }
 
 TEST_CASE("failover: the next model starts anew after one that refused in mid-reply",
@@ -462,7 +480,7 @@ TEST_CASE("failover: the next model starts anew after one that refused in mid-re
         [](FakeProvider& m, provider::Request& req, Restarts& out, Observer& told)
             -> asio::awaitable<std::expected<provider::Message, provider::Error>> {
             co_return co_await stream_through(
-                m, req, out, {"r/a", "r/b", "r/c"}, nullptr, failover_notice(told));
+                m, req, out, {"r/a", "r/b", "r/c"}, nullptr, failover_notice(told), true);
         },
         hub,
         request,
