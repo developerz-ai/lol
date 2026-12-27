@@ -43,7 +43,13 @@ Repl::Repl(Responder responder)
 
 void Repl::start(std::vector<std::string> args, std::string_view typed_ahead) {
     launch(std::move(args), typed_ahead);
-    REQUIRE(child_->wait_for_output("❯", 60s, 2)); // the editor's own prompt: it owns the tty now
+    // The screen can draw the prompt before the editor takes the tty. Redraw counts are not
+    // readiness: wait for both the prompt and the editor's mode within one deadline.
+    const bool ready = reads_until(60s, [this] {
+        return child().out().contains("❯") && child().raw_terminal();
+    });
+    INFO("REPL startup output:\n" << child().out());
+    REQUIRE(ready);
 }
 
 void Repl::launch(std::vector<std::string> args, std::string_view typed_ahead) {

@@ -19,6 +19,7 @@
 #include <chrono>
 #include <filesystem>
 #include <format>
+#include <fstream>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -123,6 +124,33 @@ TEST_CASE("e2e: a child never stands still because its test waits for something 
     REQUIRE(exit.has_value());
     CHECK(exit.value_or(Exit{}).code == 0);
     CHECK(child->out().size() + child->err().size() == 4'000'000); // and all of it is kept
+}
+
+TEST_CASE("e2e: the REPL fixture accepts one prompt when the editor reads keys", "[e2e]") {
+    Repl repl{ScriptedModel{"claude-e2e-1"}};
+    const auto exe = repl.world().own_binary();
+    // own_binary is a hard link: replace it, never truncate the real lol binary.
+    REQUIRE(std::filesystem::remove(exe));
+    {
+        std::ofstream program{exe};
+        program << "#!/bin/sh\n"
+                   "saved=$(stty -g) || exit 1\n"
+                   "stty raw -echo -iexten icrnl || exit 1\n"
+                   "printf '❯ '\n"
+                   "IFS= read -r line || exit 1\n"
+                   "printf 'accepted:%s\\n' \"$line\"\n"
+                   "stty \"$saved\"\n";
+        program.close();
+        REQUIRE(program.good());
+    }
+    std::filesystem::permissions(exe, std::filesystem::perms::owner_all);
+
+    repl.start(); // no key or redraw can produce a second prompt
+    repl.type("READY");
+    REQUIRE(repl.shows("accepted:READY"));
+    CHECK(repl.left()); // the process ended and restored the terminal
+    REQUIRE(repl.out().contains("❯"));
+    CHECK(repl.out().find("❯") == repl.out().rfind("❯"));
 }
 
 TEST_CASE("e2e: a test can tell when a child has read its keys", "[e2e]") {
