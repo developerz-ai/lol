@@ -65,8 +65,10 @@ export function FilesWindow(props: {
     );
   };
   /** After a save: only what the file is in can have changed by it. */
-  const look = (saved: string): void => {
-    for (const repo of asked.keys()) if (saved.startsWith(inFolder(repo, ''))) ask(repo);
+  const look = (saved: readonly string[]): void => {
+    for (const repo of asked.keys()) {
+      if (saved.some((path) => path.startsWith(inFolder(repo, '')))) ask(repo);
+    }
   };
   onSettled(() => ask(untrack(dir)));
   return (
@@ -132,7 +134,7 @@ export function FilesWindow(props: {
               box={box}
               path={path}
               onBack={() => setOpen(undefined)}
-              onSaved={() => look(path)}
+              onSaved={(written) => look([path, written])}
             />
           )}
         </Show>

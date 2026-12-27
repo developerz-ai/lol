@@ -7,7 +7,7 @@ import { iconChevronRight } from '@ultimat3/ui/icons/chevron-right';
 import { iconFolder } from '@ultimat3/ui/icons/folder';
 import { iconFolderOpen } from '@ultimat3/ui/icons/folder-open';
 import type { FileList } from '@web/protocol';
-import { createEffect, createMemo, createSignal, For, onSettled, Show, untrack } from 'solid-js';
+import { createEffect, createMemo, createSignal, For, Show, untrack } from 'solid-js';
 import { type DeckTranslator, useT } from '../parts/text';
 import { Trouble } from '../parts/trouble';
 import { useDeck } from '../store/context';
@@ -66,23 +66,22 @@ export function Tree(props: TreeProps): JSX.Element {
       (error) => setWhy(problemOf(error)),
     );
   };
-  onSettled(() => {
-    if (untrack(() => props.isGone) !== true) read();
-  });
-  // Git was asked after this was read, and misses something of it: what is there is looked at anew.
+  let isRead = false;
+  /** What git had said when the folder was read once more for it: once is enough. */
+  let checked: Marks | undefined;
   createEffect(
-    () => props.marks,
-    (marks) => {
-      const list = untrack(found);
-      if (
-        list !== undefined &&
-        areOld(
-          untrack(() => props.dir),
-          list.entries,
-          marks,
-        )
-      )
+    () => ({ isGone: props.isGone === true, marks: props.marks, list: found() }),
+    ({ isGone, marks, list }) => {
+      if (isGone) {
+        isRead = false; // should it come back
+      } else if (!isRead) {
+        isRead = true;
         read();
+      } else if (list !== undefined && checked !== marks && areOld(list, marks)) {
+        // Something of it is gone, says git: one of the two is older than the other.
+        checked = marks;
+        read();
+      }
     },
   );
   const toggle = (name: string): void => {

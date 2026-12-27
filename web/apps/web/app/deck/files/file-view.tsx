@@ -30,7 +30,8 @@ export function FileView(props: {
   readonly path: string;
   /** On a phone the tree is gone while a file is there. */
   readonly onBack: () => void;
-  readonly onSaved: () => void;
+  /** With the file it has written: another one, where this is a link. */
+  readonly onSaved: (written: string) => void;
 }): JSX.Element {
   const t = useT();
   const deck = useDeck();
@@ -95,7 +96,7 @@ export function FileView(props: {
   };
   const write = async (mine: Draft): Promise<void> => {
     try {
-      const { stamp } = await deck.call(box, 'files.write', {
+      const { stamp, path: written = path } = await deck.call(box, 'files.write', {
         box,
         path,
         text: withEnds(mine.text, mine.ends),
@@ -107,7 +108,7 @@ export function FileView(props: {
       keep(now === undefined || now.text === mine.text ? undefined : { ...now, stamp });
       setKnown({ text: mine.text, stamp, ends: mine.ends });
       setIsSaved(true);
-      props.onSaved();
+      props.onSaved(written);
     } catch (error) {
       setWhy(problemOf(error));
     } finally {
@@ -132,7 +133,7 @@ export function FileView(props: {
   };
   const throwAway = (): void => {
     keep(undefined);
-    props.onSaved();
+    props.onSaved(path);
     props.onBack();
   };
   return (

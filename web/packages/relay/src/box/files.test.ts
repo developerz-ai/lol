@@ -61,6 +61,8 @@ test('saved, it keeps its rights, a link stays one, and the next save needs no n
   const path = `${at.home}/shop/link.sh`;
   const first = await at.files.read(path);
   const second = await at.files.write(path, '#!/bin/sh\r\necho ü 🚀\n', first.stamp);
+  // It says which file that was.
+  expect(second.path).toBe(`${at.home}/shop/run.sh`);
   await at.files.write(path, 'echo "$HOME" `id`\n', second.stamp);
   expect(
     await at.sshd.shell('cat shop/run.sh; stat -c %a shop/run.sh; readlink shop/link.sh'),
@@ -252,7 +254,8 @@ test('of two saves at once one is refused, and one whose answer was lost is no c
     expect(codes.toSorted((a, b) => a - b)).toEqual([0, 11]);
   }
   const held = await Bun.file(join(at.dir, 'a')).text();
-  expect(await at.write('a', held, stamp)).toEqual({ code: 0, out: await at.stampOf('a') });
+  const out = `${await at.stampOf('a')}\n${join(at.dir, 'a')}`;
+  expect(await at.write('a', held, stamp)).toEqual({ code: 0, out });
   // A name that ends in a new line is not the one without it.
   expect((await at.write('b\n', 'y', await at.stampOf('b\n'))).code).toBe(0);
   expect(await Bun.file(join(at.dir, 'b')).text()).toBe('x');

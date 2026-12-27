@@ -63,6 +63,9 @@ describeStage('shells', (it) => {
   };
   /** What a file says while it is only read. */
   const code = (): string => it.page().find('dialog pre')?.textContent ?? '';
+  /** The folders that were asked about. */
+  const dirsOf = (call: 'files.list' | 'files.changed'): readonly string[] =>
+    it.asked(call).map((input) => (input as { readonly dir: string }).dir);
   /** By way of the tree. */
   const pick = async (): Promise<void> => {
     await it.press('src');
@@ -189,6 +192,87 @@ describeStage('shells', (it) => {
       { box, dir },
       { box, dir: `${dir}/one` },
     ]);
+  });
+
+  test('git and a list that disagree: the folder is read once more, whichever came first', async () => {
+    const { dir = '' } = it.stage().deck.session('home/9') ?? {};
+    const reads = () => dirsOf('files.list').filter((each) => each === `${dir}/src`).length;
+    serve();
+    let names = ['a.ts', 'old.ts'];
+    let state: 'gone' | 'new' = 'gone';
+    const first = Promise.withResolvers<void>();
+    it.stage().answer('files.list', async ({ dir: asked }) => {
+      const now = names; // as it is when it is asked for
+      if (asked !== dir) await first.promise;
+      const kind = asked === dir ? 'dir' : 'file';
+      return {
+        dir: asked,
+        entries: (asked === dir ? ['src'] : now).map((name) => ({ name, kind, size: 1 }) as const),
+        more: false,
+      };
+    });
+    it.stage().answer('files.changed', () => ({
+      files: ['src/old.ts', 'lost/b.ts'].map((name) => ({ path: `${dir}/${name}`, name, state })),
+      more: false,
+    }));
+    await it.press('Files');
+    await it.until(() => it.button('src')?.getAttribute('data-state') === 'changed');
+    const before = reads();
+    await it.press('src');
+    names = ['a.ts'];
+    first.resolve();
+    await it.until(() => it.button('old.ts')?.hasAttribute('disabled') === true);
+    expect(reads() - before).toBe(2);
+    // One that git forgot but that is there is no reason to read for ever.
+    names = ['a.ts', 'old.ts'];
+    await it.press('a.ts');
+    await it.until(() => it.button('Edit') !== undefined);
+    await it.press('Edit');
+    await it.type('dialog textarea', 'mine\n');
+    await it.press('Save');
+    await it.until(() => it.text('dialog').includes('Saved'));
+    await it.settle();
+    expect(reads() - before).toBeLessThan(4);
+    // A folder that comes back is read.
+    await it.press('lost');
+    await it.until(() => it.button('b.ts')?.hasAttribute('disabled') === true);
+    const lost = () => dirsOf('files.list').filter((each) => each === `${dir}/lost`);
+    expect(lost()).toEqual([]);
+    state = 'new';
+    await it.type('dialog textarea', 'mine too\n');
+    await it.press('Save');
+    await it.until(() => lost().length > 0);
+    expect(lost()).toEqual([`${dir}/lost`]);
+  });
+
+  test('a save through a link asks the repository of the file that it leads to', async () => {
+    const { dir = '' } = it.stage().deck.session('home/9') ?? {};
+    serve();
+    it.stage().answer('files.list', ({ dir: asked }) => ({
+      dir: asked,
+      entries:
+        asked === dir
+          ? ['one', 'two'].map((name) => ({ name, kind: 'dir', size: 1 }) as const)
+          : ['.git', 'a.ts'].map((name) => ({ name, kind: 'file', size: 1 }) as const),
+      more: false,
+    }));
+    it.stage().answer('files.write', ({ stamp }) => ({ stamp, path: `${dir}/two/real.ts` }));
+    await it.press('Files');
+    await it.until(() => it.button('two') !== undefined);
+    await it.press('two');
+    await it.until(() => it.button('a.ts') !== undefined);
+    await it.press('two');
+    await it.press('one');
+    await it.until(() => it.button('a.ts') !== undefined);
+    await it.press('a.ts');
+    await it.until(() => it.button('Edit') !== undefined);
+    await it.press('Edit');
+    await it.type('dialog textarea', 'mine\n');
+    const before = it.asked('files.changed').length;
+    await it.press('Save');
+    await it.until(() => it.text('dialog').includes('Saved'));
+    const asked = dirsOf('files.changed').slice(before);
+    expect(asked).toEqual([dir, `${dir}/two`, `${dir}/one`]);
   });
 
   test('what is not saved is listed from its first letter on, until it is saved', async () => {

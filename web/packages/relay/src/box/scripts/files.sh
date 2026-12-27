@@ -45,7 +45,7 @@ case $1 in
     { exec 9<"$dir" 8<"$to" && flock -w 10 9 && flock -w 10 8; } || { echo 'Another save there takes too long.' >&2 && exit 1; }
     now=$(stamp "$to")
     # The answer to this very save was lost on its way.
-    [[ $now == "$new" ]] && { printf %s "$new"; exit 0; }
+    [[ $now == "$new" ]] && { printf '%s\n%s' "$new" "$to"; exit 0; }
     [[ $now == "$3" ]] || exit 11
     # In one step, as long as the new file can be all that the old one is: its owner, its group and
     # its rights, those beyond the usual ones too, and no other name leads to that one. Else into the
@@ -56,6 +56,6 @@ case $1 in
       cat -- "$to" >"$old" || exit 1
       cat -- "$part" >"$to" || { cat -- "$old" >"$to"; exit 1; }
     fi
-    printf %s "$new"
+    printf '%s\n%s' "$new" "$to"
     ;;
 esac

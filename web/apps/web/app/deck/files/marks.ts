@@ -33,8 +33,8 @@ export const marksOf = (files: readonly ChangedFile[]): Marks => {
   return marks;
 };
 
-/** Git says that some of these are not there any more. */
-export const areOld = (dir: string, entries: readonly FileEntry[], marks: Marks): boolean =>
+/** Git says that something in this list is not there any more. */
+export const areOld = ({ dir, entries }: FileList, marks: Marks): boolean =>
   entries.some(({ name }) => {
     const mark = marks.get(`${dir === '/' ? '' : dir}/${name}`);
     return mark?.state === 'gone' || mark?.isLost === true;
