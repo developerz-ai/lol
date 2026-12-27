@@ -59,7 +59,7 @@ The reader's system font, by name first (`-apple-system`, Segoe UI, Roboto …) 
 | `t.type(…)` | Size / line | For |
 |---|---|---|
 | `micro` | 12 / 16 | labels of meters, keys, column heads |
-| `small` | 13 / 20 | second lines, notes, the command in a row of the sidebar; its folder is `micro` in ink, not grey: it is read |
+| `small` | 13 / 20 | second lines, notes, the command in a row of the sidebar; its folder is `micro` in ink, not grey: it is read; a server's address there is `micro` and grey |
 | `body` | 14 / 22 | everything else |
 | `read` | 16 / 24 | page titles, what is read: the agent's words, the report; every input on a phone |
 | `title` | 18 / 24 | the head of the first steps |

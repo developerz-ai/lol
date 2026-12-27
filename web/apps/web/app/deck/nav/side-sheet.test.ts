@@ -24,7 +24,9 @@ describeStage('side-phone', (it) => {
     const words = rows().map((row) => row.textContent.trim());
     expect(words[0]).toContain('Servers');
     expect(words[1]).toContain('acme/docs box-2');
-    expect(words.join('\n')).toMatch(/box-1\nThe cart.*57% acme\/shop\nterminal acme\/shop/);
+    expect(words.join('\n')).toMatch(
+      /box-1 203\.0\.113\.10\nThe cart.*57% acme\/shop\nterminal acme\/shop/,
+    );
     const lit = rows().filter((row) => row.getAttribute('aria-current') === 'page');
     expect(lit.map((row) => row.getAttribute('href'))).toEqual(['#/session/home/1']);
     // A field would bring the keyboard up over the list.

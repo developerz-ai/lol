@@ -1,5 +1,5 @@
 import { expect, test } from 'bun:test';
-import { addressOf } from './address';
+import { addressOf, hostBeside } from './address';
 import { favicon } from './favicon';
 import { isApple, keyNames } from './key-names';
 import { levelOf } from './level';
@@ -51,4 +51,10 @@ test('a server is written as after ssh, its port only when it is another one', (
   );
   expect(addressOf({ user: 'me', host: '2001:db8::1', port: 22 })).toBe('me@2001:db8::1');
   expect(addressOf({ user: 'me', host: '2001:db8::1', port: 23 })).toBe('me@[2001:db8::1]:23');
+  // Not twice for a server that nobody has given a name.
+  const host = 'box-1.example.com';
+  expect([hostBeside({ name: 'one', host }), hostBeside({ name: host, host })]).toEqual([
+    host,
+    undefined,
+  ]);
 });
