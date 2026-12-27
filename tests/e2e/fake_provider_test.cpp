@@ -16,12 +16,14 @@
 #include <catch2/generators/catch_generators.hpp>
 
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <filesystem>
 #include <format>
 #include <fstream>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 using namespace lol::e2e;
@@ -129,20 +131,17 @@ TEST_CASE("e2e: a child never stands still because its test waits for something 
 TEST_CASE("e2e: the REPL fixture waits for the editor's mode, not for a second prompt", "[e2e]") {
     Repl repl{ScriptedModel{"claude-e2e-1"}};
     const auto exe = repl.world().own_binary();
-    const auto switched = repl.root().parent_path() / "switched";
+    const Gate mode{repl.root().parent_path(), "mode"};
     // own_binary is a hard link: replace it, never truncate the real lol binary.
     REQUIRE(std::filesystem::remove(exe));
     {
         std::ofstream program{exe};
-        // The prompt is there a second before the mode. The file comes before the mode, so a start
-        // that waited for the mode always finds it, however slow the machine.
+        // Hold the mode switch after the only prompt until the test releases it.
         program << "#!/bin/sh\n"
                    "saved=$(stty -g) || exit 1\n"
                    "printf '❯ '\n"
-                   "sleep 1\n"
-                   ": >'"
-                << switched.string()
-                << "'\n"
+                << mode.command()
+                << "\n"
                    "stty raw -echo -iexten icrnl || exit 1\n"
                    "IFS= read -r line || exit 1\n"
                    "printf 'accepted:%s\\n' \"$line\"\n"
@@ -152,8 +151,26 @@ TEST_CASE("e2e: the REPL fixture waits for the editor's mode, not for a second p
     }
     std::filesystem::permissions(exe, std::filesystem::perms::owner_all);
 
+    std::atomic<bool> started{false};
+    bool reached = false;
+    bool blocked = false;
+    bool opened = false;
+    // Only the main thread touches the REPL and Catch assertions. Always release the gate,
+    // including when start returns too early, so a failed check cannot strand the child.
+    std::jthread release_mode{[&] {
+        reached = within(std::chrono::seconds{20},
+                         [&] { return std::filesystem::exists(mode.reached()); });
+        if (reached) {
+            blocked = !within(std::chrono::seconds{1}, [&] { return started.load(); });
+            opened = release_fifo(repl.root().parent_path() / "mode.open");
+        }
+    }};
     repl.start(); // no key or redraw can produce a second prompt
-    REQUIRE(std::filesystem::exists(switched));
+    started.store(true);
+    release_mode.join();
+    REQUIRE(reached);
+    REQUIRE(opened);
+    CHECK(blocked); // before type(), whose own raw-mode wait must not mask a broken start()
     repl.type("READY");
     REQUIRE(repl.shows("accepted:READY"));
     CHECK(repl.left()); // the process ended and restored the terminal
