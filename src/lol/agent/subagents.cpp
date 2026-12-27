@@ -80,6 +80,14 @@ void lead_with(std::vector<std::string>& models, const std::string& id) {
     models.insert(models.begin(), id);
 }
 
+// An advisor's model named for the job is asked for its own view: nobody answers in its name.
+void name_model(std::vector<std::string>& models, const std::string& id, bool advises) {
+    if (advises) {
+        models.clear();
+    }
+    lead_with(models, id);
+}
+
 // What an advisor is given in place of the tools: none. Its answer comes from the brief.
 class NoTools final : public Toolbox {
 public:
@@ -1495,7 +1503,7 @@ Hive::spawn(const boost::json::object& args) {
         if (!job) {
             co_return std::unexpected(std::format("model {}: {}", pick, job.error()));
         }
-        lead_with(member->models, job->ref);
+        name_model(member->models, job->ref, advises);
         member->note = std::move(job->note);
     } else if (role_def != nullptr) {
         co_await use_role_model(*role_def, member->models);
@@ -2010,7 +2018,7 @@ asio::awaitable<std::expected<void, std::string>> Hive::restaff(std::shared_ptr<
         if (!job) {
             co_return std::unexpected(std::format("model {}: {}", pick, job.error()));
         }
-        lead_with(models, job->ref);
+        name_model(models, job->ref, member->advises);
         member->note = std::move(job->note);
     }
     if (models.front() == member->agent->model()) {

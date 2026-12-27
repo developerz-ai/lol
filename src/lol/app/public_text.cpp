@@ -114,6 +114,7 @@ constexpr std::array kShapes{
     "worktrees: the submodule {} was never finished: made anew"sv,
     "worktrees: {e}"sv,
     "{} not refreshed: {e}"sv,
+    "{} cannot stand in: {e}"sv,
     "{} left out of this call: {e}"sv,
     "{} refused its key, and no new one came: {e}"sv,
     "{} refused its key: going on with a new one from its command"sv,

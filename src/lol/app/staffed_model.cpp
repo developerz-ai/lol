@@ -1,5 +1,8 @@
 #include "lol/app/staffed_model.hpp"
 
+#include "lol/agent/compact.hpp"
+#include "lol/agent/history.hpp"
+#include "lol/agent/loop.hpp"
 #include "lol/agent/staffing.hpp"
 #include "lol/app/log.hpp"
 #include "lol/provider/error.hpp"
@@ -39,7 +42,39 @@ bool pick_to_blame(const provider::Error& error, const provider::Request& reques
     return error.status != 400 || !pictures; // the agent takes them out and asks again
 }
 
+// It was asked for this very model's view: another one's in its name would be no second opinion.
+bool is_advisor(std::string_view agent) {
+    return agent == "advisor" || agent.starts_with("advisor:");
+}
+
+// What who stands in for main knows of it, the same in each request, so its prompt stays cached.
+// The advice is asked for as any other: main's provider decides what it answers, and lol does not
+// reword what it declined to get it past that.
+std::string stand_in_note(std::string_view ref, std::string_view main, bool hands_out) {
+    auto note = std::format("\n\n# You stand in\nYou are {}. {}, the main model named above, "
+                            "declined something in this conversation, so you go on in its place "
+                            "with the user's request.",
+                            ref,
+                            main);
+    if (hands_out) {
+        note += std::format(
+            " It is still a strong adviser: for a hard design question or a second opinion, "
+            "`task {{role: \"advisor\", model: \"{}\"}}`, with a brief that says plainly what the "
+            "work is. Do not send it what it declined, reworded or in parts: that part is yours "
+            "to judge and do. When it declines a brief, decide without it.",
+            main);
+    }
+    return note;
+}
+
+constexpr std::string_view kPictureLeftOut =
+    "[image left out: the model that stands in is not known to see pictures]";
+
 } // namespace
+
+bool StaffedModel::Refusal::in(const provider::Messages& messages) const {
+    return std::ranges::any_of(newest, [&](const auto& m) { return messages.holds(m); });
+}
 
 StaffLimits StaffLimits::under(std::optional<double> max_cost) {
     StaffLimits out;
@@ -60,6 +95,14 @@ bool StaffedModel::over_limit(std::string_view agent) const {
     return above_spent_ >= limits_.above || (is_planner(agent) && plan_spent_ >= limits_.plan);
 }
 
+bool StaffedModel::affordable(std::string_view ref, std::string_view agent) const {
+    if (!dearer(ref)) {
+        return true;
+    }
+    const std::scoped_lock lock(mutex_);
+    return !over_limit(agent);
+}
+
 std::string StaffedModel::acting(std::string_view ref, std::string_view agent) {
     return acting_for(ref, agent, nullptr);
 }
@@ -67,10 +110,17 @@ std::string StaffedModel::acting(std::string_view ref, std::string_view agent) {
 std::string StaffedModel::acting_for(std::string_view ref,
                                      std::string_view agent,
                                      const provider::Messages* messages) {
+    const auto main = deps_.staff.running().main;
+    if (ref == main) {
+        const std::scoped_lock lock(mutex_);
+        const auto it = refusals_.find(agent);
+        return it != refusals_.end() && !it->second.in_mains_place.empty()
+                   ? it->second.in_mains_place
+                   : main;
+    }
     if (!deps_.staff.picked(ref)) {
         return std::string{ref};
     }
-    const auto main = deps_.staff.running().main;
     if (deps_.staff.barred(ref)) {
         return main;
     }
@@ -80,9 +130,9 @@ std::string StaffedModel::acting_for(std::string_view ref,
             auto& known = it->second;
             if (messages != nullptr) {
                 const auto mains = known.by.find(main);
-                known.main_too = mains != known.by.end() && messages->holds(mains->second.newest);
+                known.main_too = mains != known.by.end() && mains->second.in(*messages);
             }
-            if (known.by.contains(ref) && !known.main_too) {
+            if (known.by.contains(ref) && !known.main_too && !is_advisor(agent)) {
                 return main;
             }
         }
@@ -148,9 +198,10 @@ bool StaffedModel::note_refusal(const provider::Request& request, const provider
     const std::scoped_lock lock(mutex_);
     const auto [it, first] = refusals_[request.agent].by.try_emplace(request.model);
     auto& known = it->second;
-    // One that the conversation still holds outlives that of a summary, whose messages go with it.
-    if (known.newest.expired() && !request.messages.empty()) {
-        known = {.why = why, .newest = request.messages.watch(request.messages.size() - 1)};
+    std::erase_if(known.newest, [](const auto& m) { return m.expired(); });
+    if (!request.messages.empty() && !known.in(request.messages)) {
+        known.newest.push_back(request.messages.watch(request.messages.size() - 1));
+        known.why = why;
         known.why.output_started = false; // of the reply that was, not of one to come
     }
     return first;
@@ -164,7 +215,7 @@ std::optional<provider::Error> StaffedModel::refusal(std::string_view ref,
         return std::nullopt;
     }
     const auto it = known->second.by.find(ref);
-    return it != known->second.by.end() && request.messages.holds(it->second.newest)
+    return it != known->second.by.end() && it->second.in(request.messages)
                ? std::optional{it->second.why}
                : std::nullopt;
 }
@@ -183,6 +234,9 @@ StaffedModel::stream(const provider::Request& request, provider::EventSink& sink
     // Main stands in for a pick in more ways than one. What it has refused is not sent to it again
     // for any of them: its refusal is the answer, and the next of the agent's list goes on.
     const auto main = deps_.staff.running().main;
+    if (request.model == main && !is_advisor(request.agent)) {
+        co_return co_await stream_main(request, sink);
+    }
     const auto mains = request.model != main && deps_.staff.picked(request.model)
                            ? refusal(main, request)
                            : std::nullopt;
@@ -201,6 +255,9 @@ StaffedModel::stream(const provider::Request& request, provider::EventSink& sink
     auto reply = co_await deps_.model.stream(sent, sink);
     const bool declined = !reply && provider::refuses_content(reply.error());
     const bool refused = !reply && account_refused(reply.error());
+    if (declined && is_advisor(request.agent)) {
+        co_return reply;
+    }
     if (!reply && deps_.staff.picked(sent.model) &&
         (declined || refused || pick_to_blame(reply.error(), sent))) {
         // Down for now (a 5xx, a 429, no connection), not paid for, or not willing to read this:
@@ -241,6 +298,119 @@ StaffedModel::stream(const provider::Request& request, provider::EventSink& sink
     co_return reply;
 }
 
+boost::asio::awaitable<std::vector<std::string>>
+StaffedModel::stand_ins(const provider::Request& request, const provider::Error& why) {
+    std::vector<std::string> fit;
+    std::vector<std::string> tight; // the agent compacts for them
+    const auto size = agent::estimate_tokens(request.messages);
+    const auto refused = std::format("{}/{}", why.provider, why.model); // the user's own fallback
+    for (auto& ref : deps_.staff.stand_ins()) {
+        if (ref == refused || refusal(ref, request)) {
+            continue;
+        }
+        if (!affordable(ref, request.agent)) {
+            continue;
+        }
+        const auto window = (co_await deps_.model.limits(ref)).window;
+        (window > 0 && size >= window ? tight : fit).push_back(std::move(ref));
+    }
+    fit.insert(fit.end(), tight.begin(), tight.end());
+    co_return fit;
+}
+
+boost::asio::awaitable<provider::Request>
+StaffedModel::in_mains_place(const provider::Request& request, std::string ref, bool wait) {
+    const auto limits = co_await deps_.model.limits(ref);
+    auto sent = request;
+    sent.max_tokens = agent::reply_room(limits, sent.max_tokens);
+    if (limits.images != true) {
+        (void)agent::drop_images(sent.messages, kPictureLeftOut);
+    }
+    const bool hands_out = std::ranges::contains(sent.tools, "task", &provider::ToolDef::name);
+    sent.system_tail += stand_in_note(ref, request.model, hands_out);
+    sent.deny_data_collection = true; // lol's choice, not the user's
+    sent.wait_out_outages = wait;
+    sent.model = std::move(ref);
+    co_return sent;
+}
+
+void StaffedModel::goes_on_with(const std::string& ref,
+                                const provider::Request& request,
+                                const provider::Error& why) {
+    {
+        const std::scoped_lock lock(mutex_);
+        if (std::exchange(refusals_[request.agent].in_mains_place, ref) == ref) {
+            return;
+        }
+    }
+    deps_.notice(std::format("{}: {} goes on with {}",
+                             provider::describe(why),
+                             request.agent.empty() ? request.model : request.agent,
+                             ref));
+}
+
+boost::asio::awaitable<std::expected<provider::Message, provider::Error>>
+StaffedModel::stream_main(const provider::Request& request, provider::EventSink& sink) {
+    const auto known = refusal(request.model, request);
+    auto why = known.value_or(provider::Error{});
+    auto able = known ? co_await stand_ins(request, why) : std::vector<std::string>{};
+    if (able.empty()) { // it has not refused this, or there is nobody else to ask
+        {
+            const std::scoped_lock lock(mutex_);
+            if (const auto it = refusals_.find(request.agent); it != refusals_.end()) {
+                it->second.in_mains_place.clear();
+            }
+        }
+        auto reply = co_await deps_.model.stream(request, sink);
+        if (reply || !provider::refuses_content(reply.error())) {
+            co_return reply;
+        }
+        (void)note_refusal(request, reply.error());
+        able = co_await stand_ins(request, reply.error());
+        if (able.empty()) {
+            co_return reply;
+        }
+        if (reply.error().output_started) {
+            sink.on_restart(); // what came of that reply is void
+        }
+        why = std::move(reply.error());
+        why.output_started = false;
+    }
+
+    std::string down; // the first that did not answer now, and may later
+    for (std::size_t i = 0; i < able.size() || !down.empty(); ++i) {
+        const bool wait = i >= able.size(); // nobody else is left: its outage is waited out
+        const auto ref = wait ? std::exchange(down, {}) : able[i];
+        if (!affordable(ref, request.agent)) { // a refusal of the one before may be billed
+            continue;
+        }
+        const auto sent = co_await in_mains_place(request, ref, wait);
+        auto reply = co_await deps_.model.stream(sent, sink);
+        if (reply) {
+            goes_on_with(ref, request, why);
+            co_return reply;
+        }
+        const auto& error = reply.error();
+        if (provider::refuses_content(error)) {
+            auto asked = request; // as the conversation holds it, for the next request to compare
+            asked.model = ref;
+            (void)note_refusal(asked, error);
+            if (error.output_started) {
+                sink.on_restart();
+            }
+        } else if (wait || provider::refuses_thinking(error) ||
+                   (!account_refused(error) && !pick_to_blame(error, sent))) {
+            co_return reply; // the agent's to handle: too long, cut off, an Esc
+        } else if (provider::is_retryable(error)) {
+            down = down.empty() ? ref : down;
+        } else if (!account_refused(error)) {
+            log::warn("{} cannot stand in: {}", ref, provider::describe(error));
+            (void)deps_.staff.bar(ref);
+        }
+    }
+    co_return std::unexpected(std::move(why));
+}
+
 boost::asio::awaitable<agent::ModelLimits> StaffedModel::limits(std::string ref) {
     if (deps_.staff.picked(ref) && deps_.staff.barred(ref)) {
         ref = deps_.staff.running().main;
@@ -255,7 +425,8 @@ void StaffedModel::begin_run() {
     told_ = false;
     planning_ = false;
     refused_.clear();
-    refusals_.clear();
+    // Main's conversation goes on in the next run, with what was refused still in it.
+    std::erase_if(refusals_, [](const auto& known) { return known.first != "main"; });
 }
 
 double StaffedModel::spent_above() const {

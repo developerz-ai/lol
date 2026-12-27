@@ -168,6 +168,12 @@ public:
     bool bar(const std::string& ref);
     [[nodiscard]] bool barred(std::string_view ref) const;
 
+    // Who does main's work when its model refuses the content of a request and the user named
+    // nobody for that: of lol's picks the cheapest that is good enough to judge, then the most
+    // capable of the short list; one of each family other than main's. None once the user's words
+    // leave no role to lol ("just X").
+    [[nodiscard]] std::vector<std::string> stand_ins() const;
+
     // Who wrote this run's changes. begin_run(): nobody yet.
     void begin_run();
     void worked(const std::string& ref);

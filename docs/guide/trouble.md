@@ -46,7 +46,13 @@ Most errors come with a `fix:` line. Try that first. For the rest, find what lol
 
 **It seems stuck.** Look at the agent rows: they say what each agent does and since when, `bash make test · 3m`. A command that prints nothing for 2 minutes and does no work either is stopped; one that works without a word gets 30. `/status` prints where the run is.
 
-**The provider refused the content.** `mar/claude-opus-5-5: refused the content — …` is no matter of your key or your credit: a filter of the provider, or the model itself, declined something in the conversation, mostly a page or a file lol had read. By then lol has asked the models you named to stand in, and has tried once without that text. Another model mostly takes it: `/model <name>`, then "go on"; in a script `lol -c -m <model>`. With [one that stands in](models-and-cost.md#a-model-that-stands-in-when-one-goes-down), `/model opus, then glm 5.4`, the run goes on by itself as long as one of them takes it; it ends when all refuse and the try without that text fails too.
+**The provider refused the content.** `mar/claude-opus-5-5: refused the content — …` is no matter of your key or your credit: a filter of the provider, or the model itself, declined something in the conversation, mostly a page or a file lol had read. Anthropic's and OpenAI's filters for security work are two examples; lol treats every provider's the same. It goes on by itself where it can: the models you named to stand in are asked first; without any, a capable model of another vendor in your profile takes the conversation over, and one line says so:
+```
+mar/claude-opus-5-5: refused the content — …: main goes on with mar/glm-5.4
+```
+It does the work from there, and can ask the model you had for ideas as its [advisor](models-and-cost.md). lol does not reword what was refused to get it past the filter. Your model is back once that text has left the conversation (a compaction).
+
+The run ends on it only when every model refuses and a try without that text fails too, or when lol has no other model to pick (one vendor in the profile, "just opus", `LOL_AUTO_STAFF=0`). Another model mostly takes it: `/model <name>`, then "go on"; in a script `lol -c -m <model>`. With [one that stands in](models-and-cost.md#a-model-that-stands-in-when-one-goes-down), `/model opus, then glm 5.4`, the run goes on by itself as long as one of them takes it; it ends when all refuse and the try without that text fails too.
 
 **It stopped and said why.** Fix what it names, then type "go on", or `lol -c` if you have left. Nothing that was finished is lost.
 

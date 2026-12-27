@@ -9,6 +9,7 @@ namespace {
 
 constexpr std::string_view kJudgeMarker = "You are the judge of an autonomous engineering run";
 constexpr std::string_view kSubagentMarker = "agent on a team run by a coordinator";
+constexpr std::string_view kAdvisorMarker = "You advise a coordinating engineer";
 constexpr std::string_view kCompactMarker = "Summarise this session so an agent";
 constexpr std::string_view kPulseMarker = "Write a progress pulse";
 
@@ -211,7 +212,7 @@ HttpResponse ScriptedModel::answer(State& state, const HttpRequest& request) {
         return reply;
     }
     const auto turn = assistant_turns(body);
-    if (body.find(kSubagentMarker) != std::string_view::npos) {
+    if (body.contains(kSubagentMarker) || body.contains(kAdvisorMarker)) {
         for (const auto& agent : state.agents) {
             if (body.find(agent.marker) == std::string_view::npos) {
                 continue;

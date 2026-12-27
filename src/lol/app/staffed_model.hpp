@@ -15,10 +15,12 @@
 #include <set>
 #include <string>
 #include <string_view>
+#include <vector>
 
 // What keeps lol's own model picks safe to make (docs/idea/04 § Auto staff): a pick that does not
 // work gives its job to main, and what picks dearer than main may spend in a run is bounded.
-// Models the user named pass through untouched.
+// Models the user named pass through untouched, but for one case: when main's refuses the content
+// of a request, another family's model goes on in its place (docs/idea/15 § 2).
 namespace lol::app {
 
 struct StaffLimits {
@@ -57,20 +59,37 @@ public:
 private:
     struct Refusal {
         provider::Error why{};
-        // The request's last message then: what was refused is sent again while this is.
-        std::weak_ptr<const provider::Message> newest{};
+        // The last message of each request it refused: what was refused is sent again while one
+        // of them is. A conversation and its summary are two.
+        std::vector<std::weak_ptr<const provider::Message>> newest{};
+
+        [[nodiscard]] bool in(const provider::Messages& messages) const;
     };
 
     struct Refusals {
         std::map<std::string, Refusal, std::less<>> by; // the model
-        bool main_too = false; // main refused what the agent's last request held
+        bool main_too = false;        // main refused what the agent's last request held
+        std::string in_mains_place{}; // who answers what the agent asks of main; empty: main
     };
 
     // acting(), for a request that holds `messages`; null = for the agent's last one.
     [[nodiscard]] std::string
     acting_for(std::string_view ref, std::string_view agent, const provider::Messages* messages);
+    // A request to main's own model: main answers, or who stands in once it refused the content.
+    boost::asio::awaitable<std::expected<provider::Message, provider::Error>>
+    stream_main(const provider::Request& request, provider::EventSink& sink);
+    // `request` as `ref` gets it in main's place.
+    boost::asio::awaitable<provider::Request>
+    in_mains_place(const provider::Request& request, std::string ref, bool wait);
+    // Who can still be asked in main's place; those whose window holds the request first.
+    boost::asio::awaitable<std::vector<std::string>> stand_ins(const provider::Request& request,
+                                                               const provider::Error& why);
+    void goes_on_with(const std::string& ref,
+                      const provider::Request& request,
+                      const provider::Error& why);
     [[nodiscard]] bool over_limit(std::string_view agent) const; // under mutex_
     [[nodiscard]] bool dearer(std::string_view ref) const;
+    [[nodiscard]] bool affordable(std::string_view ref, std::string_view agent) const;
     void say_who_plans(std::string_view ref);
     void say_stands_in(const std::string& ref, const provider::Error& why);
     // The model of `request` refused what it holds. True the first time for its agent.
