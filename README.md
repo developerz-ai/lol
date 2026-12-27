@@ -74,7 +74,7 @@ Each opens your browser and shows a code. Sign in, compare the code, approve. Th
 | see which one you are on | `lol use` |
 | pick a model of any of them | `/model`, and type part of its name |
 | use one for a single run | `lol -m work.router/glm-5.4` |
-| mix them in one task | say so: `/goal build the import page, workers gpt from work` |
+| mix them in one task | you are on `work`, the workers come from the other: `/goal build the import page, workers gpt from home` |
 
 No router yet? [Set one up](https://github.com/developerz-ai/multi-ai-router#-quick-start), it is open source. More on [two routers side by side](docs/guide/providers.md#two-orgs-two-routers), and on [other providers](docs/guide/providers.md).
 
