@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <format>
+#include <optional>
 #include <utility>
 
 namespace lol::agent {
@@ -26,6 +27,8 @@ stream_through(Model& model,
     }
     user_chain = std::min(user_chain, models.size());
     std::vector<std::string> failed; // who answered so, maybe in another's place: not asked again
+    std::optional<provider::Error>
+        content_refusal; // remembered so an outage cannot cross the chain
     for (std::size_t i = 0;;) {
         request.model = models[i];
         if (answered != nullptr) {
@@ -36,15 +39,18 @@ stream_through(Model& model,
             co_return reply;
         }
         const auto& why = reply.error();
+        if (provider::refuses_content(why)) {
+            content_refusal = why;
+        }
         failed.push_back(std::format("{}/{}", why.provider, why.model));
         const auto last = std::exchange(i, i + 1);
         while (i < models.size() && std::ranges::contains(failed, models[i])) {
             ++i;
         }
         // Check the destination after skipping who stood in: an automatic tail is never sent what
-        // was refused, even when the refusal came from a stand-in instead of models[last].
-        if (i == models.size() || (provider::refuses_content(why) && i >= user_chain)) {
-            co_return reply;
+        // was refused, even when the refusal came from a stand-in or an outage followed it.
+        if (i == models.size() || (content_refusal && i >= user_chain)) {
+            co_return content_refusal ? std::unexpected(std::move(*content_refusal)) : reply;
         }
         if (why.output_started) {
             sink.on_restart(); // what came of that reply is void

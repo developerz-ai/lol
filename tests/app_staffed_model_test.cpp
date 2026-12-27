@@ -496,6 +496,32 @@ TEST_CASE("failover: a refusal from a stand-in does not reach the automatic tail
     CHECK(hub.requests().size() == 1);
 }
 
+TEST_CASE("failover: a remembered refusal stops before the automatic tail after an outage",
+          "[app][staff]") {
+    FakeProvider hub;
+    auto refusal = fake_error(403, R"({"error":{"code":"content_filter","message":"no"}})");
+    refusal.provider = "r";
+    refusal.model = "a";
+    hub.push(FakeProvider::Reply(std::unexpected(refusal)));
+    hub.push(FakeProvider::Reply(std::unexpected(fake_error(503, "down"))));
+    hub.push(say("ok")); // the automatic tail, if reached
+    provider::Request request;
+    request.messages = {provider::Message{.parts = {provider::Text{"go"}}}};
+    provider::NullSink sink;
+    const auto reply = run_co(
+        [](FakeProvider& m, provider::Request& req, provider::EventSink& out)
+            -> asio::awaitable<std::expected<provider::Message, provider::Error>> {
+            co_return co_await stream_through(
+                m, req, out, {"r/a", "r/b", "r/main"}, nullptr, {}, 2);
+        },
+        hub,
+        request,
+        sink);
+    REQUIRE_FALSE(reply.has_value());
+    CHECK(provider::refuses_content(reply.error()));
+    CHECK(hub.requests().size() == 2); // r/a refused, r/b was down, main was never called
+}
+
 TEST_CASE("failover: the next model starts anew after one that refused in mid-reply",
           "[app][staff]") {
     struct Restarts final : provider::EventSink {
