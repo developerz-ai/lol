@@ -5,11 +5,14 @@
 #include "support/agent_fakes.hpp"
 
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/matchers/catch_matchers_vector.hpp>
 
 #include <algorithm>
 #include <array>
 #include <format>
+#include <span>
 #include <string>
+#include <vector>
 
 namespace {
 
@@ -678,6 +681,49 @@ TEST_CASE("imports: aider and opencode configs linked from outside are not read"
     CHECK(std::ranges::all_of(set.listed(), [](const imports::Listed& l) {
         return l.why.find("resolves outside") != std::string::npos;
     }));
+}
+
+TEST_CASE("imports: a link to nothing is named, wherever it stands", "[agent][imports]") {
+    // Failure first: it was passed over like a file nobody made, and its rules were missed by none.
+    Repo r;
+    const auto broken = [&r](std::string_view at) {
+        const auto link = r.dir.path() / at;
+        fs::create_directories(link.parent_path());
+        fs::create_symlink("moved", link);
+    };
+    r.dir.write(".aider.conf.yml", "read: [READ.md, never-made.md]\n");
+    r.dir.write("opencode.json", R"({"instructions": ["docs/one.md", "docs/many/*.md"]})");
+    const std::vector<std::string> rules{"AGENTS.md",
+                                         "READ.md",
+                                         "docs/one.md",
+                                         "docs/many/two.md",
+                                         ".cursor/rules",
+                                         ".github/instructions/three.instructions.md"};
+    const std::vector<std::string> roles{".claude/agents", ".opencode/agent/web.md"};
+    const std::vector<std::string> skills{".claude/skills", ".agents/skills/deploy"};
+    std::ranges::for_each(rules, broken);
+    std::error_code there; // a Mac has it already: there it is the same file, which is named once
+    fs::create_symlink("moved", r.dir.path() / "AGENTS.MD", there);
+    std::ranges::for_each(roles, broken);
+    std::ranges::for_each(skills, broken);
+
+    const auto named = [&r](std::span<const imports::Listed> files) {
+        std::vector<std::string> out;
+        for (const auto& file : files) {
+            CHECK(file.why == "links to a path that is not there; not loaded");
+            CHECK(file.fix == "correct the link");
+            out.push_back(fs::path(file.path).lexically_relative(r.dir.path()).generic_string());
+        }
+        return out;
+    };
+    using Catch::Matchers::UnorderedEquals;
+    CHECK_THAT(named(imports::InstructionSet::discover(r.roots()).listed()),
+               UnorderedEquals(rules));
+    CHECK_THAT(named(imports::discover_roles(r.roots()).problems), UnorderedEquals(roles));
+    CHECK_THAT(named(imports::discover_skills(
+                         r.roots(), lol::prompt::Library(std::span<const lol::embedded::Entry>{}))
+                         .problems),
+               UnorderedEquals(skills));
 }
 
 TEST_CASE("imports: a problem in lol's own MCP configs is named, another agent's is not",

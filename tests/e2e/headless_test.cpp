@@ -226,7 +226,8 @@ TEST_CASE("e2e: rules that lol does not read are named on stderr", "[e2e]") {
     for (const std::string_view file :
          {"/AGENTS.md: ", "/.claude/agents/web.md: ", "/.claude/skills/deploy: "}) {
         INFO(file);
-        CHECK(said_of(file).contains("links to a file that is not there; not loaded"));
+        CHECK(said_of(file).ends_with("links to a path that is not there; not loaded. Nothing in "
+                                      "it is followed: correct the link"));
     }
     CHECK(said_of("/.claude/agents/big.md: ").contains("too large: "));
     CHECK(said_of("/.claude/agents/big.md: ")

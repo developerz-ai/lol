@@ -192,7 +192,7 @@ bool is_file(const fs::path& p) {
     return fs::is_regular_file(p, ec);
 }
 
-// A link to a file that was moved or deleted, or that nobody lets us look at.
+// A link to a file or folder that was moved or deleted, or that nobody lets us look at.
 bool is_broken_link(const fs::path& p) {
     std::error_code ec;
     return fs::is_symlink(fs::symlink_status(p, ec)) && !fs::exists(p, ec);
@@ -203,9 +203,20 @@ bool is_given(const fs::path& p) {
     return is_file(p) || is_broken_link(p);
 }
 
+// The same for an entry of a walk, which mostly knows what it is without a look at the disk.
+bool is_given(const fs::directory_entry& e) {
+    std::error_code ec;
+    return e.is_regular_file(ec) || (e.is_symlink(ec) && !e.exists(ec));
+}
+
 bool is_dir(const fs::path& p) {
     std::error_code ec;
     return fs::is_directory(p, ec);
+}
+
+bool same_but_case(std::string_view a, std::string_view b) {
+    const auto lower = [](char c) { return c >= 'A' && c <= 'Z' ? static_cast<char>(c + 32) : c; };
+    return std::ranges::equal(a, b, {}, lower, lower);
 }
 
 std::uintmax_t size_of(const fs::path& p) {
@@ -238,17 +249,16 @@ Listed unread(const fs::path& file, Unloaded reason) {
 // check) never reaches the model's context, and at most `limit` bytes are ever read.
 std::expected<std::string, Unloaded>
 load_inside(const fs::path& file, const fs::path& root, std::size_t limit) {
-    constexpr std::string_view kNoLink = "put the file itself there";
     auto head = read_head_inside(root, file, limit);
     if (!head) {
         if (head.error().kind == ContainedError::Kind::outside) {
             return std::unexpected(
                 Unloaded{std::format("resolves outside {}; not loaded", root.string()),
-                         std::string{kNoLink}});
+                         "put the file itself there"});
         }
         if (head.error().kind == ContainedError::Kind::missing && is_broken_link(file)) {
             return std::unexpected(
-                Unloaded{"links to a file that is not there; not loaded", std::string{kNoLink}});
+                Unloaded{"links to a path that is not there; not loaded", "correct the link"});
         }
         return std::unexpected(
             Unloaded{std::move(head.error().message), "see to it that lol can read it"});
@@ -262,17 +272,19 @@ load_inside(const fs::path& file, const fs::path& root, std::size_t limit) {
     return std::move(head->text);
 }
 
-// Sorted so discovery order never depends on the filesystem's.
+// Sorted so discovery order never depends on the filesystem's. A `dir` that links to nothing is its
+// own one entry: what reads it finds out and says so.
 std::vector<fs::path> files_in(const fs::path& dir, std::string_view suffix, bool recursive) {
     std::vector<fs::path> out;
     std::error_code ec;
+    if (is_broken_link(dir)) {
+        return {dir};
+    }
     if (!is_dir(dir)) {
         return out;
     }
     auto add = [&](const fs::directory_entry& e) {
-        std::error_code fec;
-        if (e.path().filename().string().ends_with(suffix) &&
-            (e.is_regular_file(fec) || is_broken_link(e.path()))) {
+        if (e.path().filename().string().ends_with(suffix) && is_given(e)) {
             out.push_back(e.path());
         }
     };
@@ -296,7 +308,7 @@ std::vector<fs::path> files_in(const fs::path& dir, std::string_view suffix, boo
 std::vector<fs::path> expand_glob(const fs::path& base, std::string_view pattern) {
     if (pattern.find_first_of("*?[{") == std::string_view::npos) {
         auto p = base / pattern;
-        return is_file(p) ? std::vector<fs::path>{p} : std::vector<fs::path>{};
+        return is_given(p) ? std::vector<fs::path>{p} : std::vector<fs::path>{};
     }
     std::vector<fs::path> out;
     std::error_code ec;
@@ -311,7 +323,7 @@ std::vector<fs::path> expand_glob(const fs::path& base, std::string_view pattern
             it.disable_recursion_pending();
             continue;
         }
-        if (it->is_regular_file(fec) &&
+        if (is_given(*it) &&
             glob_match(pattern, it->path().lexically_relative(base).generic_string())) {
             out.push_back(it->path());
         }
@@ -467,7 +479,13 @@ void InstructionSet::load_file(const fs::path& file,
     // its target seen, or the target is skipped when its own discovery reaches it.
     auto text = load_inside(file, root, kMaxInlineFile);
     if (!text && !text.error().too_large) {
-        listed_.push_back(unread(file, std::move(text.error())));
+        // On a Mac `AGENTS.MD` is `AGENTS.md` once more: said once.
+        auto lost = unread(file, std::move(text.error()));
+        if (!std::ranges::any_of(listed_, [&lost](const Listed& l) {
+                return l.why == lost.why && same_but_case(l.path, lost.path);
+            })) {
+            listed_.push_back(std::move(lost));
+        }
         return;
     }
     if (!seen_paths_.insert(canonical_or_self(file)).second) {
@@ -582,7 +600,7 @@ void InstructionSet::load_dir(const fs::path& dir, std::vector<Loaded>& out) {
                 }
                 for (const auto& rel : aider_read_list(*text)) {
                     declared_.push_back(dir / rel); // watched also while it is not there
-                    if (is_file(dir / rel)) {
+                    if (is_given(dir / rel)) {
                         load_file(dir / rel, src.ecosystem, roots_.git_root, dir, out);
                     }
                 }
@@ -1190,10 +1208,10 @@ SkillCatalog discover_skills(const Roots& roots, const prompt::Library& builtins
         }
     };
     auto from_dir = [&](const fs::path& base, const fs::path& trust) {
-        if (!is_dir(base)) {
-            return;
-        }
         std::vector<fs::path> dirs;
+        if (is_broken_link(base)) {
+            dirs.push_back(base);
+        }
         std::error_code ec;
         for (auto it = fs::directory_iterator(base, ec); !ec && it != fs::directory_iterator();
              it.increment(ec)) {
