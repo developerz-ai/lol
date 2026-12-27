@@ -152,6 +152,45 @@ describeStage('shells', (it) => {
     expect(it.asked('files.list')).toHaveLength(lists);
   });
 
+  test('gone since its folder was read, it is no more a way to a file; a save asks its own repository alone', async () => {
+    const { box, dir = '' } = it.stage().deck.session('home/9') ?? {};
+    let isGone = false;
+    const file = (name: string) => ({ name, kind: 'file', size: 1 }) as const;
+    serve();
+    it.stage().answer('files.list', ({ dir: asked }) => ({
+      dir: asked,
+      entries:
+        asked === dir
+          ? ['one', 'two'].map((name) => ({ name, kind: 'dir', size: 1 }) as const)
+          : ['.git', 'a.ts', ...(isGone ? [] : ['old.ts'])].map(file),
+      more: false,
+    }));
+    it.stage().answer('files.changed', ({ dir: asked }) => ({
+      files: isGone ? [{ path: `${asked}/old.ts`, name: 'old.ts', state: 'gone' }] : [],
+      more: false,
+    }));
+    await it.press('Files');
+    await it.until(() => it.button('one') !== undefined);
+    await it.press('two');
+    await it.until(() => it.button('a.ts') !== undefined);
+    await it.press('two');
+    await it.press('one');
+    await it.until(() => it.button('old.ts') !== undefined);
+    expect(it.button('old.ts')?.hasAttribute('disabled')).toBe(false);
+    await it.press('a.ts');
+    await it.until(() => it.button('Edit') !== undefined);
+    await it.press('Edit');
+    await it.type('dialog textarea', 'mine\n');
+    const before = it.asked('files.changed').length;
+    isGone = true;
+    await it.press('Save');
+    await it.until(() => it.button('old.ts')?.hasAttribute('disabled') === true);
+    expect(it.asked('files.changed').slice(before)).toEqual([
+      { box, dir },
+      { box, dir: `${dir}/one` },
+    ]);
+  });
+
   test('what is not saved is listed from its first letter on, until it is saved', async () => {
     await open();
     await change();

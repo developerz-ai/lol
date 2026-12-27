@@ -189,6 +189,14 @@ test('a file whose owner cannot be given to another one is written itself, and s
   expect((await readdir(at.dir)).toSorted()).toEqual(['bin', 'config']);
 });
 
+test('a list that is cut still says that the folder is a repository', async () => {
+  // So many that chance does not put it among the first.
+  await using at = await start('mkdir many && cd many && seq 20000 | xargs touch && touch .git');
+  const { entries, more } = await at.files.list(`${at.home}/many`);
+  expect([entries.length, more]).toEqual([2000, true]);
+  expect(entries.filter(({ name }) => name === '.git')).toHaveLength(1);
+});
+
 test('of more than a thousand the first are told, and that there are more', async () => {
   await using at = await start(`${REPO} seq -f 'n%g' 1100 | xargs touch`);
   const { files, more } = await at.files.changed(`${at.home}/shop`);

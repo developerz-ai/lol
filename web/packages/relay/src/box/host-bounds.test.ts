@@ -106,6 +106,27 @@ test('a processor is told as far as the server knows it', async () => {
   expect(await cpuOf('', '8', '16', '1')).toBeUndefined();
 });
 
+test('of a machine that one may use only a part of, both numbers are the machine’s', async () => {
+  await using sshd = await startSshd();
+  await sshd.shell(`mkdir -p bin
+    printf '#!/bin/sh\\necho 1\\n' >bin/nproc
+    cat >bin/lscpu <<'END'
+#!/bin/sh
+case $1 in
+  -p=*) printf '# Socket,Core\\n0,0\\n0,0\\n0,1\\n0,1\\n1,0\\n1,0\\n' ;;
+  *) printf 'Model name:   Some CPU\\n  CPU max MHz:   3000.5\\n' ;;
+esac
+END
+    chmod 755 bin/*`);
+  const run = async (script: string) => {
+    const out = await sshd.shell(`export PATH=$PWD/bin:$PATH\n${script}`);
+    return { code: 0, out, err: '' };
+  };
+  const { cores, cpu } = await readFacts({ run });
+  expect(cores).toBe(1);
+  expect(cpu).toEqual({ model: 'Some CPU', cores: 3, threads: 6, mhz: 3001 });
+});
+
 test('a server that says too much about itself is cut short', async () => {
   const line = (out: string) => ({ run: async () => ({ code: 0, out, err: '' }) });
   const long = 'x'.repeat(100_000);

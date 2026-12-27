@@ -8,8 +8,10 @@ case $1 in
     [[ -d $2 ]] || exit 3
     cd -- "$2" 2>/dev/null && [[ -r . ]] || exit 4
     printf '%s\0' "$PWD"
-    # A link counts as what it leads to; one that leads nowhere is left out, as a socket is.
-    find -L . -mindepth 1 -maxdepth 1 \( -type d -o -type f \) -printf '%y %s %f\0' 2>/dev/null | head -zn 2001
+    # A link counts as what it leads to; one that leads nowhere is left out, as a socket is. First
+    # what makes it a repository: the page asks git about each, also where the list is cut.
+    here() { find -L . -mindepth 1 -maxdepth 1 "$@" \( -type d -o -type f \) -printf '%y %s %f\0' 2>/dev/null; }
+    { here -name .git; here ! -name .git; } | head -zn 2001
     ;;
   changed)
     # An agent may be at work there: git writes nothing for this, not even its index.

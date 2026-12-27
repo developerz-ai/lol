@@ -7,7 +7,7 @@ import { iconChevronRight } from '@ultimat3/ui/icons/chevron-right';
 import { iconFolder } from '@ultimat3/ui/icons/folder';
 import { iconFolderOpen } from '@ultimat3/ui/icons/folder-open';
 import type { FileList } from '@web/protocol';
-import { createMemo, createSignal, For, onSettled, Show, untrack } from 'solid-js';
+import { createEffect, createMemo, createSignal, For, onSettled, Show, untrack } from 'solid-js';
 import { type DeckTranslator, useT } from '../parts/text';
 import { Trouble } from '../parts/trouble';
 import { useDeck } from '../store/context';
@@ -15,7 +15,7 @@ import { problemOf } from '../store/error';
 import type { DeckId } from '../store/types';
 import { FileIcon } from './file-icon';
 import styles from './files.module.scss';
-import { type Mark, type Marks, rowsOf } from './marks';
+import { areOld, type Mark, type Marks, rowsOf } from './marks';
 
 const NOTHING: Pick<FileList, 'entries' | 'more'> = { entries: [], more: false };
 
@@ -55,17 +55,36 @@ export function Tree(props: TreeProps): JSX.Element {
     const list = props.isGone === true || why() !== undefined ? NOTHING : found();
     return list === undefined ? [] : rowsOf(props.dir, list, props.marks);
   });
-  onSettled(() => {
-    const { box, dir, isGone } = untrack(() => ({ ...props }));
-    if (isGone === true) return;
+  const read = (): void => {
+    const { box, dir } = untrack(() => ({ box: props.box, dir: props.dir }));
     deck.call(box, 'files.list', { box, dir }).then(
       (list) => {
         setFound(list);
+        setWhy(undefined);
         if (list.entries.some(({ name }) => name === '.git')) props.onRepo(dir);
       },
       (error) => setWhy(problemOf(error)),
     );
+  };
+  onSettled(() => {
+    if (untrack(() => props.isGone) !== true) read();
   });
+  // Git was asked after this was read, and misses something of it: what is there is looked at anew.
+  createEffect(
+    () => props.marks,
+    (marks) => {
+      const list = untrack(found);
+      if (
+        list !== undefined &&
+        areOld(
+          untrack(() => props.dir),
+          list.entries,
+          marks,
+        )
+      )
+        read();
+    },
+  );
   const toggle = (name: string): void => {
     setUnfolded((was) => {
       const next = new Set(was);

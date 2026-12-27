@@ -18,7 +18,7 @@ import { FileIcon } from './file-icon';
 import { FileView } from './file-view';
 import styles from './files.module.scss';
 import { marksOf } from './marks';
-import { Tree } from './tree';
+import { inFolder, Tree } from './tree';
 
 interface Said extends ChangedFiles {
   readonly why?: Problem | undefined;
@@ -64,8 +64,9 @@ export function FilesWindow(props: {
       },
     );
   };
-  const look = (): void => {
-    for (const repo of asked.keys()) ask(repo);
+  /** After a save: only what the file is in can have changed by it. */
+  const look = (saved: string): void => {
+    for (const repo of asked.keys()) if (saved.startsWith(inFolder(repo, ''))) ask(repo);
   };
   onSettled(() => ask(untrack(dir)));
   return (
@@ -127,7 +128,12 @@ export function FilesWindow(props: {
         </nav>
         <Show when={open()} keyed fallback={<p class={styles.pick}>{t('deck.files.pick')}</p>}>
           {(path) => (
-            <FileView box={box} path={path} onBack={() => setOpen(undefined)} onSaved={look} />
+            <FileView
+              box={box}
+              path={path}
+              onBack={() => setOpen(undefined)}
+              onSaved={() => look(path)}
+            />
           )}
         </Show>
       </div>
