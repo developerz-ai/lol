@@ -8,6 +8,8 @@
 #
 #   * RAM: the data is on a tmpfs, nothing is left behind by `down`.
 #   * No durability: a test database that survives a crash is one nobody asked for.
+#   * Asked rarely: each second until it answers, then twice a minute. It stays up between runs, and
+#     a check a second costs a tenth of a processor. `start_interval` needs Docker Engine 25.
 #   * Silent: to watch one that does not start, run it attached (`up postgres`).
 #
 # The port is on 127.0.0.1 only: the password is in this file.
@@ -44,11 +46,16 @@ services:
         -c max_connections=400
         -c min_wal_size=32MB
         -c max_wal_size=256MB
+    # Postgres keeps statistics per database here, and a test server holds hundreds: Docker's 64 MB
+    # runs out near 400, and then every connection is refused (53100).
+    shm_size: 256mb
     tmpfs: [/var/lib/postgresql]
     ports: ['127.0.0.1:55703:5432']
     healthcheck:
       # TCP, never the socket: the entrypoint's temporary init server listens on the socket only.
       test: ['CMD-SHELL', 'pg_isready -U web -h 127.0.0.1 -p 5432']
-      interval: 1s
+      start_period: 60s
+      start_interval: 1s
+      interval: 30s
       timeout: 3s
-      retries: 60
+      retries: 3

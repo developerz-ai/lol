@@ -238,6 +238,9 @@ describeStage('start', (it) => {
       await it.press('Tell this device when a task needs you');
       // It was refused: why, and what to do, stays to be read.
       await it.until(() => it.text('dialog').includes('This browser refuses notifications'));
+      // The browser ticked it at the press, and nothing is on.
+      const tick = it.page().find('dialog input[role="switch"]');
+      expect((tick as { checked?: boolean } | null)?.checked).toBe(false);
       await it.press('Terminal');
       expect(it.text('dialog')).not.toContain('Tell this device');
     } finally {
