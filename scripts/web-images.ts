@@ -70,7 +70,8 @@ export const IMAGES: readonly Image[] = [
     archs: ['amd64'],
     inputs: new RegExp(
       // The hub hands out the relay's installer (relay.sh); its package.json is in the lockfile.
-      `^web/(apps/|packages/(?!relay/)|packages/relay/(relay\\.sh|package\\.json)$|types/|docker/Dockerfile|app\\.config\\.ts$|x\\.manifest\\.json$|openapi\\.json$|${SHARED})`,
+      // Its ignore list leaves out every `test/`, what only tests start.
+      `^web/(?!.+/test/)(apps/|packages/(?!relay/)|packages/relay/(relay\\.sh|package\\.json)$|types/|docker/Dockerfile|app\\.config\\.ts$|x\\.manifest\\.json$|openapi\\.json$|${SHARED})`,
     ),
     build: /^web\/(docker\/Dockerfile|bun\.lock$)/,
   },

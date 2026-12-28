@@ -77,6 +77,7 @@ describe('which images are due after a merge', () => {
       'web/packages/relay/src/token.test.ts',
       'web/packages/relay/dev/box.ts',
       'web/packages/relay/src/box/testing/sshd.ts',
+      'web/apps/web/test/stage.ts',
       'web/x.verify.json',
       'scripts/web-images.ts',
     ];
@@ -174,8 +175,9 @@ describe("the inputs are all of the image's own files", () => {
     // Run by hand in a checkout, where it starts the relay of that; nothing imports it.
     const tool = 'web/apps/web/dev/deck-pictures.ts';
     const hub = files('web/apps', 'web/packages').filter(
-      (f) => !f.startsWith('web/packages/relay/') && f !== tool,
+      (f) => isStale(image('lol-web'), [f]) && f !== tool,
     );
+    expect(hub.length).toBeGreaterThan(300);
     const used = hub.flatMap((f) => [
       ...[...text(f).matchAll(/packages\/relay\/([\w./-]+)/g)].map((m) => m[1] ?? ''),
       ...[...text(f).matchAll(/from\s+'@web\/relay([\w./-]*)/g)].map((m) => `src${m[1]}`),
