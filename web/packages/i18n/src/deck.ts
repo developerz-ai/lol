@@ -6,16 +6,7 @@ import session from '../catalogs/en/session.json';
 import setup from '../catalogs/en/setup.json';
 import start from '../catalogs/en/start.json';
 import term from '../catalogs/en/term.json';
-
-interface Nested {
-  readonly [key: string]: string | Nested;
-}
-
-/** `{ deck: { title } }` as `deck.title`: the framework's own does it on the server only. */
-const flat = (from: Nested, prefix = ''): [string, string][] =>
-  Object.entries(from).flatMap(([key, value]): [string, string][] =>
-    typeof value === 'string' ? [[prefix + key, value]] : flat(value, `${prefix}${key}.`),
-  );
+import { flat } from './flat';
 
 /** A new namespace of the deck gets its line here. */
 export const deckStrings: CatalogSubset = {

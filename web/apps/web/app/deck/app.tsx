@@ -329,7 +329,7 @@ function Sheets(): JSX.Element {
             case 'side':
               return <SideSheet onClose={close} />;
             case 'files':
-              return <FilesWindow box={sheet.box} dir={sheet.dir} onClose={close} />;
+              return <FilesWindow sheet={sheet} onClose={close} />;
             case 'keys':
               return <KeySheet onClose={close} />;
             case 'link':

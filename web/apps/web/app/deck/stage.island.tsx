@@ -4,7 +4,7 @@ import { mountOver } from '@ultimat3/render/client';
 import { deckStrings } from '@web/i18n/deck';
 import { flush } from 'solid-js';
 import { DeckApp } from './app';
-import { createNav, type Nav } from './nav/nav';
+import { createNav, type Nav, type NavHost } from './nav/nav';
 import { startKit } from './parts/kit';
 import { setOver } from './parts/later';
 import { fakeDeck, type Stage } from './stage/fake-deck';
@@ -25,7 +25,14 @@ export interface StageProps {
 
 /** What a test gets to hold: it is called with the stage before anything is drawn. */
 export interface StageHook {
-  lolStage?: (stage: Stage & { readonly nav: Nav; readonly flush: () => void }) => void;
+  lolStage?: (
+    stage: Stage & {
+      readonly nav: Nav;
+      /** What a browser has for the page when it is loaded again. */
+      readonly history: Pick<NavHost['history'], 'state'>;
+      readonly flush: () => void;
+    },
+  ) => void;
   /** Where terminals come from; unset, as for a picture: the real ones. */
   lolXterm?: LoadXterm;
   /** Where menus, dialogs and notices come from, for a script that does not come. */
@@ -41,10 +48,11 @@ const SCENES: Readonly<Record<SceneName, () => Scene>> = {
 export function mount(el: HTMLElement, props: StageProps): () => void {
   startKit();
   const stage = fakeDeck(SCENES[props.scene ?? 'sample']());
-  const nav = createNav(memoryHost(props.at));
+  const host = memoryHost(props.at);
+  const nav = createNav(host);
   if (props.sheet !== undefined) nav.open({ name: props.sheet });
   const hook = globalThis as StageHook;
-  hook.lolStage?.({ ...stage, nav, flush });
+  hook.lolStage?.({ ...stage, nav, history: host.history, flush });
   const app = (): JSX.Element => <DeckApp deck={stage.deck} nav={nav} strings={deckStrings} />;
   const { lolXterm, lolOver } = hook;
   if (lolOver !== undefined) setOver(lolOver);

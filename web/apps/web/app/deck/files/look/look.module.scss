@@ -1,0 +1,553 @@
+@use '../../../../shared/tokens' as t;
+
+// Not imported by any script: `styles.build.ts` compiles it into `styles.gen.ts`, see `styles.ts`.
+
+.look {
+  @include t.focus-ring($offset: t.rem(-2px));
+
+  position: relative;
+  flex: 1;
+  min-block-size: 0;
+  display: flex;
+  flex-direction: column;
+  background: t.role('bg');
+  color: t.role('fg');
+}
+
+.place {
+  flex: 1;
+  min-block-size: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.about {
+  @include t.type(small);
+  @include t.figures;
+
+  flex: none;
+  color: t.role('fg-muted');
+  white-space: nowrap;
+
+  // The name of the file needs the room.
+  @include t.respond-down(md) {
+    display: none;
+
+    &[role='status'] {
+      display: inline;
+    }
+  }
+}
+
+.waiting {
+  @include t.type(small);
+  @include t.figures;
+
+  position: absolute;
+  inset: 0;
+  margin: auto;
+  inline-size: max-content;
+  block-size: max-content;
+  color: t.role('fg-muted');
+
+  &:empty {
+    display: none;
+  }
+}
+
+.trouble {
+  position: absolute;
+  inset-block-start: 0;
+  inset-inline: 0;
+  padding: t.space(4);
+}
+
+// Of a download, over what is looked at and not in its place.
+.lost {
+  flex: none;
+  padding: t.space(2) t.space(4);
+}
+
+// Over what is looked at, in the corner a thumb reaches.
+.zoom {
+  @include t.figures;
+
+  position: absolute;
+  inset-block-end: t.space(4);
+  inset-inline-end: t.space(4);
+  display: flex;
+  align-items: center;
+  border: t.stroke(hairline) solid t.role('line');
+  border-radius: t.radius(md);
+  background: t.role('surface-raised');
+}
+
+.value {
+  @include t.type(small);
+  @include t.focus-ring;
+
+  min-inline-size: t.space(14);
+  min-block-size: t.space(8);
+  padding: 0;
+  border: 0;
+  background: none;
+  color: t.role('fg');
+  font-family: inherit;
+  font-variant-numeric: inherit;
+  cursor: pointer;
+
+  @media (pointer: coarse) {
+    min-block-size: t.touch(target);
+  }
+}
+
+.link {
+  @include t.type(small);
+
+  position: absolute;
+  inset-block-end: 0;
+  inset-inline: 0;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: t.space(2);
+  padding: t.space(3) t.space(4);
+  border-block-start: t.stroke(hairline) solid t.role('line');
+  background: t.role('surface-raised');
+}
+
+.address {
+  @include t.machine;
+
+  flex: 1 1 t.rem(240px);
+  max-block-size: t.space(16);
+  overflow: auto;
+  overflow-wrap: anywhere;
+}
+
+// ---- What nothing draws ----
+
+.other {
+  margin: auto;
+  padding: t.space(6);
+  text-align: center;
+}
+
+.kind {
+  @include t.type(read);
+
+  margin: 0 0 t.space(1);
+  color: t.role('fg-strong');
+  font-weight: t.weight(semibold);
+}
+
+.note {
+  @include t.type(small);
+
+  margin: 0;
+  color: t.role('fg-muted');
+}
+
+// ---- Pictures ----
+
+.surface {
+  position: relative;
+  flex: 1;
+  min-block-size: 0;
+  overflow: hidden;
+  cursor: grab;
+  touch-action: none;
+  user-select: none;
+
+  &[data-fitted='true'] {
+    cursor: zoom-in;
+  }
+
+  &:active {
+    cursor: grabbing;
+  }
+}
+
+.picture {
+  // Seen where the picture lets it through: neither as white nor as black as a drawing may be, by
+  // day and by night. The squares keep their size, whatever the zoom is.
+  $dark: color-mix(in srgb, Canvas, CanvasText 50%);
+  $light: color-mix(in srgb, Canvas, CanvasText 44%);
+
+  position: absolute;
+  inset-block-start: 50%;
+  inset-inline-start: 50%;
+  max-inline-size: none;
+  max-block-size: none;
+  background: repeating-conic-gradient(#{$dark} 0 25%, #{$light} 0 50%) 0
+    0 / calc(#{t.space(4)} / var(--scale, 1)) calc(#{t.space(4)} / var(--scale, 1));
+}
+
+// ---- What is scrolled: pages of a PDF or a Word file ----
+
+.scroller {
+  @include t.custom-scrollbar;
+
+  flex: 1;
+  min-block-size: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+  // Over everything in it, whatever that says of itself.
+  contain: layout paint;
+  background: t.role('bg-soft');
+}
+
+.pages {
+  --zoom: 1;
+
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: t.space(3);
+  inline-size: max-content;
+  min-inline-size: 100%;
+  padding-block: t.space(3);
+}
+
+// Paper is white in the dark, too: its ink was chosen for that.
+.page {
+  position: relative;
+  flex: none;
+  inline-size: calc(var(--width) * var(--zoom));
+  block-size: calc(var(--height) * var(--zoom));
+  background: Canvas;
+  color-scheme: only light;
+}
+
+.sheet {
+  display: block;
+  inline-size: 100%;
+  block-size: 100%;
+}
+
+// The words of a page over their picture: seen by a mark and by a screen reader, not drawn. The
+// names of the properties are pdf.js's, which places each piece of text by them.
+.words {
+  --total-scale-factor: calc(var(--zoom) * 96 / 72);
+  --scale-round-x: #{t.rem(1px)};
+  --scale-round-y: #{t.rem(1px)};
+  --min-font-size: 1;
+
+  position: absolute;
+  inset: 0;
+  isolation: isolate;
+  overflow: clip;
+  line-height: 1;
+  text-align: initial;
+  text-size-adjust: none;
+  forced-color-adjust: none;
+  transform-origin: 0 0;
+
+  span,
+  br {
+    position: absolute;
+    z-index: t.z(raised);
+    color: transparent;
+    white-space: pre;
+    cursor: text;
+    transform-origin: 0% 0%;
+  }
+
+  > span,
+  :global(.markedContent) span {
+    font-size: calc(var(--total-scale-factor) * var(--min-font-size) * var(--font-height, 0));
+    transform: rotate(var(--rotate, 0deg)) scaleX(var(--scale-x, 1))
+      scale(calc(1 / var(--min-font-size)));
+  }
+
+  :global(.markedContent) {
+    display: contents;
+  }
+
+  ::selection {
+    background: color-mix(in srgb, AccentColor, transparent 50%);
+    color: transparent;
+  }
+}
+
+// Under the words while somebody selects, see `pdf/select.ts`.
+.floor {
+  display: none;
+
+  [data-selecting] & {
+    position: absolute;
+    inset: 0;
+    display: block;
+    user-select: none;
+  }
+}
+
+.spot {
+  @include t.focus-ring($offset: 0);
+
+  position: absolute;
+  padding: 0;
+  border: 0;
+  background: none;
+  cursor: pointer;
+}
+
+.paper {
+  inline-size: max-content;
+  min-inline-size: 100%;
+  // Nothing in it leaves its place, wherever it says it stands.
+  contain: layout paint;
+  color-scheme: only light;
+}
+
+// ---- 3D ----
+
+.solid {
+  flex: 1;
+  min-block-size: 0;
+  inline-size: 100%;
+  cursor: grab;
+  touch-action: none;
+
+  &:active {
+    cursor: grabbing;
+  }
+}
+
+// ---- Video and sound ----
+
+.video {
+  flex: 1;
+  min-block-size: 0;
+  inline-size: 100%;
+  object-fit: contain;
+}
+
+.audio {
+  margin: auto;
+  inline-size: min(100% - #{t.space(8)}, #{t.rem(480px)});
+}
+
+// ---- Documents ----
+
+.reader {
+  @include t.custom-scrollbar;
+
+  flex: 1;
+  min-block-size: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+
+.document {
+  @include t.type(read);
+
+  box-sizing: border-box;
+  max-inline-size: t.rem(800px);
+  margin-inline: auto;
+  padding: t.space(6) t.space(6) t.space(16);
+  color: t.role('fg');
+  overflow-wrap: anywhere;
+
+  @include t.respond-down(md) {
+    padding-inline: t.space(4);
+  }
+
+  > * {
+    margin-block: 0 t.space(4);
+  }
+
+  h3,
+  h4,
+  h5,
+  h6 {
+    margin-block: t.space(6) t.space(3);
+    color: t.role('fg-strong');
+    font-size: 1em;
+    font-weight: t.weight(semibold);
+    line-height: 1.3;
+
+    &:first-child {
+      margin-block-start: 0;
+    }
+  }
+
+  [data-level='1'] {
+    font-size: 1.75em;
+  }
+
+  [data-level='2'] {
+    @include t.rule;
+
+    padding-block-end: t.space(1);
+    font-size: 1.35em;
+  }
+
+  [data-level='3'] {
+    font-size: 1.12em;
+  }
+
+  ul,
+  ol {
+    padding-inline-start: t.space(6);
+  }
+
+  ul {
+    list-style-type: disc;
+  }
+
+  li > :is(ul, ol, p, div) {
+    margin-block: t.space(1);
+  }
+
+  li + li {
+    margin-block-start: t.space(1);
+  }
+
+  li::marker {
+    color: t.role('fg-muted');
+  }
+
+  [data-task] {
+    margin-inline-start: calc(-1 * #{t.space(6)});
+    list-style: none;
+
+    > input {
+      margin-inline: 0 t.space(2);
+    }
+
+    // Under the words, not under the box.
+    > :is(ul, ol) {
+      padding-inline-start: t.space(12);
+    }
+  }
+
+  a {
+    @include t.focus-ring;
+
+    color: inherit;
+    text-decoration: underline;
+    text-decoration-color: t.role('fg-muted');
+    text-underline-offset: 0.2em;
+
+    @media (hover: hover) {
+      &:hover {
+        text-decoration-color: currentcolor;
+      }
+    }
+  }
+
+  img {
+    max-inline-size: 100%;
+    block-size: auto;
+    vertical-align: middle;
+  }
+
+  blockquote {
+    padding-inline-start: t.space(4);
+    border-inline-start: t.stroke(thick) solid t.role('line');
+    color: t.role('fg-muted');
+
+    > :last-child {
+      margin-block-end: 0;
+    }
+  }
+
+  hr {
+    margin-block: t.space(6);
+    border: 0;
+    border-block-start: t.stroke(hairline) solid t.role('line');
+  }
+
+  code {
+    padding: 0.1em 0.3em;
+    border-radius: t.radius(sm);
+    background: t.role('bg-soft');
+    font-family: var(--font-mono);
+    font-size: 0.88em;
+    box-decoration-break: clone;
+  }
+}
+
+.fence {
+  position: relative;
+
+  pre {
+    @include t.type(small);
+    @include t.custom-scrollbar;
+    @include t.focus-ring($offset: 0);
+
+    margin: 0;
+    padding: t.space(3) t.space(16) t.space(3) t.space(4);
+    border-radius: t.radius(md);
+    background: t.role('bg-soft');
+    white-space: pre;
+    tab-size: 2;
+    overflow-x: auto;
+  }
+
+  code {
+    padding: 0;
+    background: none;
+    font-size: inherit;
+    overflow-wrap: normal;
+  }
+}
+
+.copy {
+  @include t.type(small);
+  @include t.focus-ring($offset: 0);
+
+  position: absolute;
+  inset-block-start: t.space(1);
+  inset-inline-end: t.space(1);
+  padding: t.space(1) t.space(2);
+  border: 0;
+  border-radius: t.radius(sm);
+  background: t.role('bg-soft');
+  color: t.role('fg-muted');
+  font-family: inherit;
+  cursor: pointer;
+
+  &:hover {
+    color: t.role('fg-strong');
+  }
+
+  @media (pointer: coarse) {
+    min-block-size: t.touch(target);
+  }
+}
+
+.wide {
+  @include t.focus-ring;
+
+  max-inline-size: 100%;
+  overflow-x: auto;
+  overflow-wrap: normal;
+
+  table {
+    border-collapse: collapse;
+  }
+
+  th,
+  td {
+    @include t.rule;
+
+    padding: t.space(2) t.space(5) t.space(2) 0;
+    text-align: start;
+    vertical-align: baseline;
+  }
+
+  th {
+    color: t.role('fg-strong');
+    font-weight: t.weight(semibold);
+  }
+
+  [data-align='end'] {
+    text-align: end;
+  }
+
+  [data-align='center'] {
+    text-align: center;
+  }
+}

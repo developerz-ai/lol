@@ -5,6 +5,14 @@ import { problemOf } from './error';
 
 const HERE = join(import.meta.dir, '..');
 
+/** The word alone, which asks nobody: these letters in this file, and no others. */
+const ONLY_THE_WORD: Readonly<Record<string, string>> = {
+  // The method pdf.js calls; what it answers is a part of the page.
+  [join('files', 'look', 'pdf', 'extras.ts')]: 'fetch({ filename }: {',
+  // The event of a service worker.
+  [join('files', 'look', 'play', 'worker.ts')]: "'fetch'",
+};
+
 describe('the one file that speaks to another origin', () => {
   test('no other file of the deck names a way out of the page, in any spelling', async () => {
     const ways = /\b(?:WebSocket|fetch|XMLHttpRequest|EventSource|sendBeacon)\b/;
@@ -13,7 +21,8 @@ describe('the one file that speaks to another origin', () => {
       if (/\.test\.ts$/.test(file) || file === join('store', 'browser.ts')) continue;
       const code = (await Bun.file(join(HERE, file)).text())
         .replaceAll(/\/\*[\s\S]*?\*\//g, '')
-        .replaceAll(/(?<!:)\/\/.*$/gm, '');
+        .replaceAll(/(?<!:)\/\/.*$/gm, '')
+        .replaceAll(ONLY_THE_WORD[file] ?? /$^/g, '');
       if (ways.test(code)) found.push(file);
     }
     expect(found).toEqual([]);

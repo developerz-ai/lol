@@ -1,8 +1,15 @@
 // The tree of the files window: what git says of it, and that it stays true while others work there.
 import { afterEach, expect, test } from '@ultimat3/testing';
-import { describeStage } from '../../../test/stage';
+import { type Driver, describeStage } from '../../../test/stage';
 
-describeStage('shells', (it) => {
+/** What this tab keeps: emptied after each test, or the window comes back as the last one left it. */
+const tab = new Map<string, string>();
+const sessionStorage = {
+  getItem: (key: string) => tab.get(key) ?? null,
+  setItem: (key: string, value: string) => void tab.set(key, value),
+};
+
+const files = (it: Driver): void => {
   /** The folders that were asked about. */
   const dirsOf = (call: 'files.list' | 'files.changed'): readonly string[] =>
     it.asked(call).map((input) => (input as { readonly dir: string }).dir);
@@ -39,6 +46,7 @@ describeStage('shells', (it) => {
   afterEach(async () => {
     it.stage().nav.close();
     await it.settle();
+    tab.clear();
   });
 
   test('from the folder of the terminal: a tree, folder by folder', async () => {
@@ -173,8 +181,8 @@ describeStage('shells', (it) => {
     await it.press('src');
     names = ['a.ts'];
     first.resolve();
-    await it.until(() => it.button('old.ts')?.hasAttribute('disabled') === true);
-    expect(reads() - before).toBe(2);
+    await it.until(() => reads() - before === 2);
+    expect(it.button('old.ts')?.hasAttribute('disabled')).toBe(true);
     // One that git forgot but that is there is no reason to read for ever.
     names = ['a.ts', 'old.ts'];
     await it.press('a.ts');
@@ -226,4 +234,6 @@ describeStage('shells', (it) => {
     const asked = dirsOf('files.changed').slice(before);
     expect(asked).toEqual([dir, `${dir}/two`, `${dir}/one`]);
   });
-});
+};
+
+describeStage('shells', files, { globals: { sessionStorage } });

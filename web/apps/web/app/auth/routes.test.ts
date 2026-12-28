@@ -10,6 +10,7 @@ import { useDatabase } from '../../test/database';
 import { cookiesOf, ORIGIN, send } from '../../test/pipeline';
 import { frontDoor } from '../pwa/front-door';
 import { appAuth } from './auth';
+import { type Captcha, hcaptcha } from './captcha';
 import { githubProvider } from './github';
 import { signInRoutes } from './routes';
 
@@ -20,9 +21,14 @@ interface GithubUser {
   readonly login: string;
 }
 
-function hub(user?: GithubUser | (() => Response), auth: typeof appAuth = appAuth) {
+function hub(
+  user?: GithubUser | (() => Response),
+  auth: typeof appAuth = appAuth,
+  captcha?: Captcha,
+) {
   const routes = signInRoutes({
     auth,
+    captcha,
     baseUrl: ORIGIN,
     secret: () => 'a-secret-for-tests-of-at-least-32-bytes',
     provider: () =>
@@ -291,4 +297,107 @@ unitTest('somebody who is in goes on to the deck, but reads a refusal first', as
   const refused = await request('/sign-in?why=cancelled', { headers });
   expect(await refused.text()).toBe('the page');
   expect(refused.headers.getSetCookie()).toEqual([]);
+});
+
+/** hCaptcha, made up: it takes a token once, and is there or not. */
+function checking(there = true): Captcha {
+  const fresh = new Set(['P1_good', 'P1_other']);
+  return hcaptcha({
+    siteKey: 'site-key',
+    secret: 'a-word-for-nobody',
+    host: 'hub.example.com',
+    async fetch(url, init) {
+      if (!there) throw new TypeError('Unable to connect');
+      if (!url.endsWith('/siteverify')) return Response.json({ pass: true });
+      const token = new URLSearchParams(String(init.body)).get('response') ?? '';
+      if (fresh.delete(token)) return Response.json({ success: true });
+      return Response.json({ success: false, 'error-codes': ['already-seen-response'] });
+    },
+  });
+}
+
+/** The page's script, with what it got from the check. */
+const post = (request: ReturnType<typeof hub>, sent: unknown): Promise<Response> =>
+  request('/auth/sso/github', {
+    method: 'POST',
+    headers: { origin: ORIGIN, 'content-type': 'application/json' },
+    body: JSON.stringify(sent),
+  });
+const toOf = async (response: Response): Promise<string> => (await response.json()).to;
+
+unitTest(
+  'with a check, a sign-in goes to GitHub with a token that passes, and all the way',
+  async () => {
+    const request = hub({ id: 140, login: 'person' }, appAuth, checking());
+    const start = await post(request, { token: 'P1_good' });
+    expect(start.status).toBe(200);
+    expect(start.headers.get('cache-control')).toContain('no-store');
+    expect(start.headers.get('location')).toBeNull();
+    const github = await request(await toOf(start));
+    // The way back is asked nothing: what it carries was sealed at the start.
+    const back = await request(at(github), { headers: { cookie: cookiesOf(start) } });
+    expect(at(back)).toBe('/deck');
+    expect(whoIn(cookiesOf(back))).toBe('gh:140');
+  },
+);
+
+unitTest(
+  'a start without a token that passes ends on the page, which says what to do',
+  async () => {
+    const request = hub({ id: 141, login: 'robot' }, appAuth, checking());
+    // The button of the home page, an old bookmark, a page without a script.
+    const link = await request('/auth/sso/github');
+    expect([link.status, at(link)]).toEqual([303, '/sign-in?why=check']);
+    expect(cookiesOf(link)).toBe('');
+    await post(request, { token: 'P1_good' });
+    for (const [sent, why] of [
+      [{}, 'check'],
+      [{ token: 'P1_good' }, 'refused'],
+      [{ token: 'made up' }, 'refused'],
+      [{ failed: true }, 'blocked'],
+    ] as const) {
+      const answer = await post(request, sent);
+      expect(await toOf(answer)).toBe(`/sign-in?why=${why}`);
+      // Nothing to come back with.
+      expect(cookiesOf(answer)).toBe('');
+    }
+  },
+);
+
+unitTest('none of these answers leads around in a circle', async () => {
+  const request = hub({ id: 142, login: 'round' }, appAuth, checking());
+  for (const why of ['check', 'refused', 'blocked']) {
+    const page = await request(`/sign-in?why=${why}`);
+    expect([page.status, await page.text()]).toEqual([200, 'the page']);
+  }
+});
+
+unitTest('hCaptcha being away stops nobody at the page, with a token or without', async () => {
+  const request = hub({ id: 143, login: 'patient' }, appAuth, checking(false));
+  for (const sent of [{ token: 'P1_good' }, { failed: true }]) {
+    expect(await toOf(await post(request, sent))).toStartWith(`${ORIGIN}${devGithubRoute.path}`);
+  }
+  // It is not asked about a link, so that one leads to the page all the same.
+  expect(at(await request('/auth/sso/github'))).toBe('/sign-in?why=check');
+});
+
+unitTest(
+  'without a check the link leads to GitHub at once, and nothing takes a token',
+  async () => {
+    const request = hub({ id: 144, login: 'own' });
+    const start = await request('/auth/sso/github');
+    expect(start.status).toBe(302);
+    expect(at(start)).toStartWith(`${ORIGIN}${devGithubRoute.path}`);
+    expect((await post(request, { token: 'P1_good' })).status).toBe(405);
+  },
+);
+
+unitTest('another site cannot begin a sign-in with a token of its own', async () => {
+  const request = hub({ id: 145, login: 'forged' }, appAuth, checking());
+  const forged = await request('/auth/sso/github', {
+    method: 'POST',
+    headers: { origin: 'https://evil.example.com', 'content-type': 'application/json' },
+    body: '{"token":"P1_good"}',
+  });
+  expect(forged.status).toBe(403);
 });

@@ -1,6 +1,6 @@
 // The files of a folder, as somebody uses them: from a terminal, to a file, and back.
 import { afterEach, expect, test } from '@ultimat3/testing';
-import { describeStage } from '../../../test/stage';
+import { type Driver, describeStage } from '../../../test/stage';
 import { draftOf, hasDrafts, keepDraft } from './drafts';
 import { readText, withEnds } from './line-ends';
 
@@ -27,7 +27,14 @@ test('a draft is of one file of one server, and gone once it is saved', () => {
   expect(hasDrafts()).toBe(false);
 });
 
-describeStage('shells', (it) => {
+/** What this tab keeps: emptied after each test, or the window comes back as the last one left it. */
+const tab = new Map<string, string>();
+const sessionStorage = {
+  getItem: (key: string) => tab.get(key) ?? null,
+  setItem: (key: string, value: string) => void tab.set(key, value),
+};
+
+const files = (it: Driver): void => {
   const text = () => it.page().find('dialog textarea');
   let kept = '';
   const serve = (): void => {
@@ -47,7 +54,7 @@ describeStage('shells', (it) => {
           ? [
               { name: '.git', kind: 'dir', size: 1 },
               { name: 'src', kind: 'dir', size: 1 },
-              { name: 'README.md', kind: 'file', size: 1 },
+              { name: 'notes.txt', kind: 'file', size: 1 },
             ]
           : [{ name: 'a.ts', kind: 'file', size: 1 }],
       more: false,
@@ -79,11 +86,12 @@ describeStage('shells', (it) => {
     await it.until(() => it.stage().deck.session('home/9') !== undefined);
     serve();
     await it.press('Files');
-    await it.until(() => it.text('dialog').includes('README.md'));
+    await it.until(() => it.text('dialog').includes('notes.txt'));
   };
   afterEach(async () => {
     it.stage().nav.close();
     await it.settle();
+    tab.clear();
   });
 
   test('what is not saved is listed from its first letter on, until it is saved', async () => {
@@ -350,21 +358,23 @@ describeStage('shells', (it) => {
       throw it.stage().refuse({ code: 'box_failed', message: 'git could not say it.' });
     });
     await it.press('Files');
-    await it.until(() => it.text('dialog').includes('README.md'));
-    expect(it.text('dialog')).toMatch(/git could not say it\..*README\.md/);
+    await it.until(() => it.text('dialog').includes('notes.txt'));
+    expect(it.text('dialog')).toMatch(/git could not say it\..*notes\.txt/);
   });
 
   test('what cannot be read says why, and one with two kinds of ends cannot be written', async () => {
     await open();
     it.stage().answer('files.read', () => {
-      throw it.stage().refuse({ code: 'not_text', message: 'This is no text file.' });
+      throw it.stage().refuse({ code: 'not_allowed', message: 'You may not read it.' });
     });
-    await it.press('README.md');
-    await it.until(() => it.text('dialog').includes('This is no text file.'));
+    await it.press('notes.txt');
+    await it.until(() => it.text('dialog').includes('You may not read it.'));
     expect(text()).toBeNull();
     it.stage().answer('files.read', () => ({ text: 'a\r\nb\n', stamp: 'x' }));
     await pick();
     await it.until(() => code() === 'a\nb\n');
     expect([it.button('Edit'), it.button('Save')]).toEqual([undefined, undefined]);
   });
-});
+};
+
+describeStage('shells', files, { globals: { sessionStorage } });

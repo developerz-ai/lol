@@ -213,6 +213,8 @@ export function Desk(props: DeskProps): JSX.Element {
         return true;
       case 'files':
         return files();
+      case 'file':
+        return files(true);
       case 'grow':
         desk.grow(shortcut.by);
         return true;
@@ -225,10 +227,10 @@ export function Desk(props: DeskProps): JSX.Element {
   });
 
   /** Of the folder the one in front is in; answers whether there is one. */
-  const files = (): boolean => {
+  const files = (find = false): boolean => {
     const session = known(desk.front() ?? 'agent');
     if (session === undefined) return false;
-    nav.open({ name: 'files', box: session.box, dir: session.dir });
+    nav.open({ name: 'files', box: session.box, of: session.id, dir: session.dir, find });
     return true;
   };
 
@@ -287,7 +289,7 @@ export function Desk(props: DeskProps): JSX.Element {
             icon={iconFolder}
             label={t('deck.files.title')}
             keys="alt+shift+f"
-            onClick={files}
+            onClick={() => files()}
           />
           <IconButton
             small

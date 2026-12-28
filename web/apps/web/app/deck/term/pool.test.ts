@@ -43,6 +43,20 @@ test('one that is put away is not drawn, stays open, and comes back once', () =>
   expect(log).not.toContain('a gone');
 });
 
+test('a program in one that nobody sees copies nothing, opens nothing and asks for no path', async () => {
+  const { pool, log, make } = stage();
+  const { terminal, owner } = make('a');
+  pool.put('r/a', terminal);
+  const before = [...log];
+  const { font, copy, visit, paths } = owner();
+  font(12);
+  copy('sha');
+  visit('https://a.example/');
+  paths.open({ path: '/w/a.ts', kind: 'file', root: '/w' }, 1);
+  expect([paths.dirs(), await paths.find(['/w'], ['a.ts'])]).toEqual([[], []]);
+  expect(log).toEqual(before);
+});
+
 test('nothing is kept of one that is over, when it is put away or later', () => {
   const { pool, log, make } = stage();
   pool.put('r/a', make('a', 'ended').terminal);

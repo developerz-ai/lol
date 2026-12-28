@@ -1,7 +1,29 @@
-# The files of a folder, for the page: list <dir>, changed <dir>, read <path> <most>, or write
-# <path> <stamp> <bytes> with the new text on stdin. Every answer begins with a line, or a NUL ends
-# each part of it. 3: not there. 4: not allowed. 6: too large. 11: it is not what was read before.
+# The files of a folder, for the page: list <dir>, changed <dir>, find <how many> <dirs> <paths>,
+# names <dir> <most> <bytes>, read <path> <most>, or write <path> <stamp> <bytes> with the new text on
+# stdin. Every answer begins with a line, or a NUL ends each part of it. 3: not there. 4: not allowed.
+# 6: too large. 11: it is not what was read before.
 stamp() { local sum; sum=$(sha256sum <"$1") && printf %s "${sum%% *}"; }
+
+# The absolute path $1 without `.`, `..` and empty parts, in `flat`: by its letters, no link in it is
+# followed. No process is started for it, nor for the next one.
+flatten() {
+  local part rest=$1/
+  flat=
+  while [[ $rest ]]; do
+    part=${rest%%/*} rest=${rest#*/}
+    case $part in '' | .) ;; ..) flat=${flat%/*} ;; *) flat+=/$part ;; esac
+  done
+  flat=${flat:-/}
+}
+
+# The repository that the folder $1 is in, in `root`; empty is `/`.
+root_of() {
+  root=$1
+  until [[ -e $root/.git ]]; do
+    [[ $root == /?* ]] || return 1
+    root=${root%/*}
+  done
+}
 
 case $1 in
   list)
@@ -20,6 +42,56 @@ case $1 in
     timeout 10 git --no-optional-locks -C "$root" status --porcelain=v1 -z -uall 2>/dev/null | head -zn 1001
     # 141: it had more to say than anybody listens to.
     case ${PIPESTATUS[0]} in 0 | 141) ;; *) echo 'git could not say what has changed there.' >&2 && exit 1 ;; esac
+    ;;
+  find)
+    # Each folder, then those above it up to its repository: an agent names files from there.
+    from=()
+    for dir in "${@:3:$2}"; do
+      from+=("$dir")
+      root_of "$dir" || continue
+      while [[ $dir != "$root" ]] && ((${#from[@]} < 40)); do dir=${dir%/*} && from+=("$dir"); done
+    done
+    for path in "${@:$2+3}"; do
+      case $path in
+        /*) dirs=('') ;;
+        \~/*) dirs=("$HOME") path=${path:2} ;;
+        *) dirs=("${from[@]}") ;;
+      esac
+      found=
+      for dir in "${dirs[@]}"; do
+        flatten "$dir/$path"
+        if [[ -f $flat ]]; then
+          found=f dir=${flat%/*}
+          root_of "$dir" || root=$dir
+        elif [[ -d $flat ]]; then
+          found=d root=$flat
+        fi
+        [[ -z $found ]] || break
+      done
+      if [[ $found ]]; then printf '%s%s\0%s\0' "$found" "$flat" "${root:-/}"; else printf '\0'; fi
+    done
+    ;;
+  names)
+    [[ -d $2 ]] || exit 3
+    cd -- "$2" 2>/dev/null && [[ -r . ]] || exit 4
+    all() {
+      # What git ignores is listed as well when that is where somebody is.
+      if [[ $(git rev-parse --is-inside-work-tree) == true ]] && ! git check-ignore -q .; then
+        # What git has, also in the repositories it has in this one; then what it would take.
+        timeout 20 git --no-optional-locks ls-files --recurse-submodules -z || (($? != 124)) || return 124
+        timeout 20 git --no-optional-locks ls-files -o --exclude-standard -z
+      else
+        timeout 10 find . -xdev -type d \( -name .git -o -name .hg -o -name .svn -o -name node_modules \
+          -o -name __pycache__ -o -name .venv -o -name .cache -o -name .npm -o -name .bun -o -name .cargo \
+          -o -name .rustup -o -name .gradle -o -name .m2 \) -prune -o -type f -printf '%P\0'
+      fi
+    }
+    # Git also has names that are gone, that lead to a folder, or that are one: another repository.
+    # shellcheck disable=SC2016 # that is for the bash it starts
+    there() { xargs -0r bash -c 'for each; do [[ ! -f $each ]] || printf "%s\0" "$each"; done' _; }
+    all 2>/dev/null | there 2>/dev/null | head -zn "$3" | head -c "$4"
+    # Time was up: there may be more, and the last one may be half a name.
+    ((PIPESTATUS[0] != 124)) || printf '\0/'
     ;;
   read)
     [[ -f $2 ]] || exit 3

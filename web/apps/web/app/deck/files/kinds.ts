@@ -8,10 +8,12 @@ import { iconContainer } from '@ultimat3/ui/icons/container';
 import { iconDatabase } from '@ultimat3/ui/icons/database';
 import { iconFile } from '@ultimat3/ui/icons/file';
 import { iconFileText } from '@ultimat3/ui/icons/file-text';
+import { iconFilm } from '@ultimat3/ui/icons/film';
 import { iconGitBranch } from '@ultimat3/ui/icons/git-branch';
 import { iconHammer } from '@ultimat3/ui/icons/hammer';
 import { iconImage } from '@ultimat3/ui/icons/image';
 import { iconLock } from '@ultimat3/ui/icons/lock';
+import { iconMusic } from '@ultimat3/ui/icons/music';
 import { iconPackage } from '@ultimat3/ui/icons/package';
 import { iconPalette } from '@ultimat3/ui/icons/palette';
 import { iconSettings2 } from '@ultimat3/ui/icons/settings-2';
@@ -109,7 +111,7 @@ const EXTENSIONS: readonly (readonly [string, Kind])[] = [
   ['scss sass less', kind(iconPalette, 'purple', 'style')],
   ['json jsonc json5 jsonl map', kind(iconBraces, 'orange', 'json')],
   ['yml yaml toml ini conf cfg properties env editorconfig npmrc service', SETTINGS],
-  ['md mdx markdown', kind(iconFileText, 'blue', 'markdown')],
+  ['md mdx markdown mdown mkd', kind(iconFileText, 'blue', 'markdown')],
   ['txt log rst adoc', WORDS],
   ['sh bash zsh fish shell console bashrc zshrc profile awk', SHELL],
   ['sql', kind(iconDatabase, 'teal', 'sql')],
@@ -125,6 +127,11 @@ const EXTENSIONS: readonly (readonly [string, Kind])[] = [
   ['xls xlsx ods', kind(iconTable2, 'green')],
   ['svg', kind(iconImage, 'purple', 'markup')],
   ['png jpg jpeg gif webp avif ico bmp', kind(iconImage, 'purple')],
+  ['pdf', kind('PDF', 'orange')],
+  ['doc docx docm dotx', kind('W', 'blue')],
+  ['glb gltf stl obj ply', kind('3D', 'teal')],
+  ['mp4 m4v webm mov ogv', kind(iconFilm, 'purple')],
+  ['mp3 wav ogg oga opus m4a aac flac', kind(iconMusic, 'purple')],
   ['zip gz tgz xz zst bz2 tar 7z rar jar', kind(iconArchive, 'orange')],
   ['pem key crt pub', kind(iconLock, 'orange')],
   ['lock', LOCKED],

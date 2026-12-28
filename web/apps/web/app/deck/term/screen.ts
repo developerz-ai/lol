@@ -2,11 +2,13 @@
 // that knows xterm's API is here; what it is attached to is `attach.ts`.
 import type { ITheme, Terminal } from '@xterm/xterm';
 import { asSeen } from '../parts/from-relay';
+import { once } from '../parts/later';
 import { type Card, lettersAhead } from './ahead';
 import type { Paper, Size } from './attach';
 import { answerTo } from './desk-keys';
 import { fontFor, pinched } from './fit';
 import { type BarKey, barKey } from './keys';
+import type { PathHost, PathLinks } from './path-links';
 import { type Cell, type Span, spanTo, wordAt } from './select';
 import { withSheets } from './sheets';
 import { CONTRAST } from './theme';
@@ -32,6 +34,7 @@ export interface ScreenHost {
   readonly copy: (text: string) => void;
   /** Whatever a program called a link: it may be no web page. */
   readonly visit: (link: string) => void;
+  readonly paths: PathHost;
   readonly later: (fn: () => void, ms: number) => () => void;
   readonly now: () => number;
   /** Calls `tick` once a frame until the returned function is called. */
@@ -67,6 +70,8 @@ export interface Screen extends Paper {
 /** Width of a letter as a share of its size, until the first one was measured. */
 const ADVANCE = 0.6;
 const SCROLLBACK = 10_000;
+/** A second press within this marks a word: until then the first one may be half of that. */
+const TWICE_MS = 250;
 
 /**
  * OSC 52, what a program on the box asks to be copied: `c;<base64>`. Asking back gets nothing.
@@ -83,11 +88,21 @@ export const copied = (data: string): string | null => {
   }
 };
 
+const loadPaths = once(() => import('./path-links'));
+
 /** Copying in a program is the answer to a key or the mouse. A box that does it by itself gets nothing. */
 const justActed = (): boolean => globalThis.navigator?.userActivation?.isActive !== false;
 
 export const openScreen = (options: ScreenOptions): Screen => {
   const { el, xterm, host, onInput, onSize, onFont } = options;
+  /** The press that is going on was on a link that somebody made or a web page. */
+  let followed = false;
+  /** Whoever marks a part of a link does not mean to go there. */
+  const follow = (link: string): void => {
+    if (terminal.getSelection() !== '') return;
+    followed = true;
+    host.visit(link);
+  };
   const terminal: Terminal = new xterm.Terminal({
     allowProposedApi: true,
     cursorBlink: false,
@@ -95,7 +110,7 @@ export const openScreen = (options: ScreenOptions): Screen => {
     fontFamily: host.font,
     fontSize: fontFor(0, ADVANCE, host.hand),
     lineHeight: 1.2,
-    linkHandler: { activate: (_event, link) => host.visit(link) },
+    linkHandler: { activate: (_event, link) => follow(link) },
     minimumContrastRatio: CONTRAST,
     scrollback: SCROLLBACK,
     theme: host.theme(),
@@ -104,7 +119,7 @@ export const openScreen = (options: ScreenOptions): Screen => {
   terminal.loadAddon(fitting);
   terminal.loadAddon(new xterm.Unicode11Addon());
   terminal.unicode.activeVersion = '11';
-  terminal.loadAddon(new xterm.WebLinksAddon((_event, link) => host.visit(link)));
+  terminal.loadAddon(new xterm.WebLinksAddon((_event, link) => follow(link)));
   withSheets(host.page, () => terminal.open(el));
   terminal.textarea?.setAttribute('autocomplete', 'off');
 
@@ -172,6 +187,53 @@ export const openScreen = (options: ScreenOptions): Screen => {
       row: within(finger.y - box.top, box.height, terminal.rows) + terminal.buffer.active.viewportY,
     };
   };
+
+  let isGone = false;
+  let paths: Promise<PathLinks | undefined> | undefined;
+  /** The paths in the text can be pressed from here on; without that script they stay text. */
+  const withPaths = (pointer: Finger): Promise<PathLinks | undefined> => {
+    paths ??= loadPaths().then(
+      ({ pathLinks }) => {
+        if (isGone) return undefined;
+        const { paths: found, later, now } = host;
+        // A finger points at nothing: under it a path is found when it is pressed.
+        const from = host.hand ? undefined : pointer;
+        return pathLinks({ terminal, drawnIn, pointer: from, host: found, later, now });
+      },
+      () => {
+        paths = undefined; // the next one asks again
+        return undefined;
+      },
+    );
+    return paths;
+  };
+  const fingerOf = ({ clientX: x, clientY: y }: MouseEvent): Finger => ({ x, y });
+  if (!host.hand) {
+    const moved = (event: MouseEvent): void => {
+      void withPaths(fingerOf(event));
+    };
+    on('mousemove', moved, { once: true });
+  }
+  let pressed: Cell | undefined;
+  /** Calls off the press that may be the first of two. */
+  let callOff = (): void => {};
+  on('mousedown', (event) => {
+    callOff();
+    followed = false;
+    pressed = cellAt(fingerOf(event));
+  });
+  // By the rule for every link here: where it is pressed it is let go, and nothing got selected.
+  on('mouseup', (event) => {
+    const cell = cellAt(fingerOf(event));
+    const isPress = event.button === 0 && cell.col === pressed?.col && cell.row === pressed.row;
+    pressed = undefined;
+    if (!isPress || followed || terminal.getSelection() !== '') return;
+    // It is for the program that has the mouse; with Shift held xterm keeps it from it as well.
+    if (terminal.modes.mouseTrackingMode !== 'none' && !event.shiftKey) return;
+    callOff = host.later(() => {
+      void withPaths(fingerOf(event)).then((links) => links?.press(cell));
+    }, TWICE_MS);
+  });
   const lineHeight = (): number => drawnIn().getBoundingClientRect().height / terminal.rows;
 
   let under: Finger = { x: 0, y: 0 };
@@ -324,6 +386,9 @@ export const openScreen = (options: ScreenOptions): Screen => {
     paste: (text) => terminal.paste(text),
     cut: () => ahead.forget(),
     dispose() {
+      isGone = true;
+      callOff();
+      void paths?.then((links) => links?.dispose());
       halt();
       ahead.forget();
       touch.cancel();

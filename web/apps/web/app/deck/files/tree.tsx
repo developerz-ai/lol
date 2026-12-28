@@ -14,8 +14,10 @@ import { useDeck } from '../store/context';
 import { problemOf } from '../store/error';
 import type { DeckId } from '../store/types';
 import { FileIcon } from './file-icon';
+import type { Goto } from './file-view';
 import styles from './files.module.scss';
 import { areOld, type Mark, type Marks, rowsOf } from './marks';
+import { lists } from './places';
 
 const NOTHING: Pick<FileList, 'entries' | 'more'> = { entries: [], more: false };
 
@@ -35,6 +37,13 @@ export interface TreeProps {
   /** The file that is shown. */
   readonly open: string | undefined;
   readonly onOpen: (path: string) => void;
+  /** The folders whose own files are shown, by path. */
+  readonly unfolded: ReadonlySet<string>;
+  readonly onFold: (path: string) => void;
+  /** Its row is brought into sight. */
+  readonly to: Pick<Goto, 'path'> | undefined;
+  /** There are more rows than a moment ago, or others. */
+  readonly onDrawn: () => void;
   /** What git says of the files and folders in it. */
   readonly marks: Marks;
   /** This folder is a repository of its own, whose changes nobody has asked for yet, maybe. */
@@ -47,9 +56,11 @@ export interface TreeProps {
 export function Tree(props: TreeProps): JSX.Element {
   const t = useT();
   const deck = useDeck();
-  const [found, setFound] = createSignal<FileList>();
+  // As it was the last time, until the server has said how it is.
+  const [found, setFound] = createSignal<FileList | undefined>(
+    untrack(() => lists.of(props.box, props.dir)),
+  );
   const [why, setWhy] = createSignal<ReturnType<typeof problemOf>>();
-  const [unfolded, setUnfolded] = createSignal<ReadonlySet<string>>(new Set());
   const level = (): number => props.level ?? 0;
   const rows = createMemo(() => {
     const list = props.isGone === true || why() !== undefined ? NOTHING : found();
@@ -59,6 +70,7 @@ export function Tree(props: TreeProps): JSX.Element {
     const { box, dir } = untrack(() => ({ box: props.box, dir: props.dir }));
     deck.call(box, 'files.list', { box, dir }).then(
       (list) => {
+        lists.keep(box, dir, list);
         setFound(list);
         setWhy(undefined);
         if (list.entries.some(({ name }) => name === '.git')) props.onRepo(dir);
@@ -84,13 +96,7 @@ export function Tree(props: TreeProps): JSX.Element {
       }
     },
   );
-  const toggle = (name: string): void => {
-    setUnfolded((was) => {
-      const next = new Set(was);
-      if (!next.delete(name)) next.add(name);
-      return next;
-    });
-  };
+  createEffect(rows, () => props.onDrawn());
   return (
     <ul class={styles.rows}>
       <Show when={why()}>
@@ -108,11 +114,21 @@ export function Tree(props: TreeProps): JSX.Element {
             untrack(() => props.dir),
             name,
           );
-          const isOpen = (): boolean => unfolded().has(name);
+          const isOpen = (): boolean => props.unfolded.has(path);
+          let button: HTMLElement | undefined;
+          createEffect(
+            () => (props.to?.path === path ? props.to : undefined),
+            (to) => {
+              if (to !== undefined) button?.scrollIntoView({ block: 'nearest' });
+            },
+          );
           const mark = (): Mark | undefined => props.marks.get(path);
           return (
             <li>
               <button
+                ref={(element) => {
+                  button = element;
+                }}
                 type="button"
                 class={styles.row}
                 style={{ '--level': `${level()}` }}
@@ -122,7 +138,7 @@ export function Tree(props: TreeProps): JSX.Element {
                 title={markWords(t, mark())}
                 aria-expanded={kind === 'dir' ? (isOpen() ? 'true' : 'false') : undefined}
                 aria-current={props.open === path ? 'true' : undefined}
-                onClick={() => (kind === 'dir' ? toggle(name) : props.onOpen(path))}
+                onClick={() => (kind === 'dir' ? props.onFold(path) : props.onOpen(path))}
               >
                 <span class={styles.fold}>
                   <Show when={kind === 'dir'}>
@@ -142,6 +158,10 @@ export function Tree(props: TreeProps): JSX.Element {
                   dir={path}
                   open={props.open}
                   onOpen={props.onOpen}
+                  unfolded={props.unfolded}
+                  onFold={props.onFold}
+                  to={props.to}
+                  onDrawn={props.onDrawn}
                   marks={props.marks}
                   onRepo={props.onRepo}
                   isGone={row().isGone}

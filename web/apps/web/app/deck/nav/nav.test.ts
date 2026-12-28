@@ -68,6 +68,35 @@ const open = (hash?: string) => {
   return { ...page, nav, seen };
 };
 
+test('what a sheet was opened for is not asked for again by a reload, and nothing is drawn anew', () => {
+  const { host, nav, seen } = open();
+  const files = { name: 'files', box: 'home/b1', of: 'home/s1', dir: '/w' } as const;
+  nav.open({ ...files, at: { path: '/w/a.ts', kind: 'file', root: '/w' } });
+  seen();
+  const shown = nav.sheet();
+  nav.settle(files);
+  seen();
+  expect(nav.sheet()).toBe(shown);
+  const again = createNav(host);
+  stops.push(() => again.stop());
+  expect(again.sheet()).toEqual(files);
+  // Closed by then: it does not come back.
+  nav.close();
+  nav.settle(files);
+  expect(seen()).toEqual(['', undefined]);
+});
+
+test('what took a while to find out takes no place from what was opened since', () => {
+  const { nav, seen } = open();
+  nav.open({ name: 'keys' });
+  // Told before anything is drawn, as while the script of that sheet is on its way.
+  nav.open({ name: 'switch' }, { late: true });
+  expect(seen()).toEqual(['', 'keys']);
+  nav.close();
+  nav.open({ name: 'switch' }, { late: true });
+  expect(seen()).toEqual(['', 'switch']);
+});
+
 describe('back', () => {
   test('of a link opened from outside is the fleet, not the page before the deck', () => {
     const { nav, seen, entries } = open('#/box/home/b1');

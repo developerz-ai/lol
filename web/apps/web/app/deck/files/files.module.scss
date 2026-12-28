@@ -16,11 +16,14 @@
   display: grid;
   grid-template-columns: minmax(t.rem(220px), 28%) minmax(0, 1fr);
 
+  position: relative;
+
   // On a phone one after the other: the list, then the file.
   @include t.respond-down(md) {
     grid-template-columns: minmax(0, 1fr);
 
-    &[data-open] > .side,
+    &[data-open]:not([data-find]) > .side,
+    &[data-open][data-find] > :not(.side),
     &:not([data-open]) > .pick {
       display: none;
     }
@@ -28,17 +31,78 @@
 }
 
 .side {
-  @include t.custom-scrollbar;
-
   min-block-size: 0;
-  padding: t.space(3);
-  overflow: auto;
+  display: flex;
+  flex-direction: column;
   border-inline-end: t.stroke(hairline) solid t.role('line');
   background: t.role('surface');
 
   @include t.respond-down(md) {
     border-inline-end: 0;
   }
+}
+
+.tree {
+  @include t.custom-scrollbar;
+
+  flex: 1;
+  min-block-size: 0;
+  padding: 0 t.space(3) t.space(3);
+  overflow: auto;
+}
+
+// One field and one list under it, over the tree and the file: `.window` is what it is placed in.
+.find {
+  --field: #{t.space(8)};
+
+  flex: none;
+  padding: t.space(3);
+
+  @media (pointer: coarse) {
+    --field: #{t.touch(target)};
+  }
+}
+
+.field {
+  @include t.machine;
+  @include t.focus-ring($offset: 0);
+
+  inline-size: 100%;
+  block-size: var(--field);
+  padding-inline: t.space(2);
+  border: t.stroke(hairline) solid t.role('line');
+  border-radius: t.radius(md);
+  background: t.role('bg');
+  color: t.role('fg-strong');
+
+  &::placeholder {
+    color: t.role('fg-muted');
+    font-family: var(--font-sans);
+    opacity: 1;
+  }
+
+  // iOS zooms the page into any field below 16 px.
+  @media (pointer: coarse) {
+    font-size: 1rem;
+  }
+}
+
+.found {
+  --above: calc(var(--field) + #{t.space(4)});
+
+  position: absolute;
+  z-index: t.z(dropdown);
+  inset-block-start: var(--above);
+  inset-inline-start: t.space(3);
+  inline-size: min(#{t.rem(640px)}, 100% - #{t.space(6)});
+  max-block-size: min(#{t.rem(420px)}, 100% - var(--above) - var(--covered, 0px) - #{t.space(2)});
+  padding: t.space(1);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  border: t.stroke(hairline) solid t.role('line');
+  border-radius: t.radius(lg);
+  background: t.role('surface-raised');
+  box-shadow: t.shadow(lg);
 }
 
 .group {
@@ -86,6 +150,8 @@
   gap: t.space(1);
   inline-size: 100%;
   min-block-size: t.rem(26px);
+  // One that is brought into sight has others around it.
+  scroll-margin-block: t.space(16);
   padding-inline: calc(#{t.space(2)} + var(--level, 0) * #{t.space(4)}) t.space(2);
   border: 0;
   border-radius: t.radius(md);
@@ -144,6 +210,51 @@
   min-inline-size: 0;
 }
 
+.hit {
+  @include t.machine;
+
+  display: flex;
+  align-items: center;
+  gap: t.space(1);
+  inline-size: 100%;
+  min-block-size: t.rem(26px);
+  padding-inline: t.space(1) t.space(2);
+  border: 0;
+  border-radius: t.radius(md);
+  background: none;
+  color: t.role('fg');
+  text-align: start;
+  cursor: pointer;
+
+  &[aria-selected='true'] {
+    background: t.role('fg', 0.08);
+    color: t.role('fg-strong');
+  }
+
+  .name {
+    flex: 0 1 auto;
+  }
+
+  @media (pointer: coarse) {
+    min-block-size: t.touch(target);
+  }
+}
+
+// What was typed, as softly as it can be seen.
+.typed {
+  border-radius: t.radius(sm);
+  background: t.role('fg', 0.1);
+  font-weight: t.weight(semibold);
+}
+
+// Its folder: what is left of the line, and never more than the name.
+.in {
+  flex: 1 1 0;
+  min-inline-size: t.space(12);
+  margin-inline-start: t.space(2);
+  color: t.role('fg-muted');
+}
+
 // The hues of files and code. No yellow: that one means "this needs you".
 .blue {
   color: t.role('chart-1');
@@ -170,11 +281,11 @@
 }
 
 // As git says it: blue is changed, green is new.
-.row[data-state='changed'] .name {
+[data-state='changed'] > .name {
   color: t.role('chart-1');
 }
 
-.row[data-state='new'] .name {
+[data-state='new'] > .name {
   color: t.role('chart-3');
 }
 
@@ -237,7 +348,6 @@
 .text,
 .code {
   @include t.custom-scrollbar;
-  @include t.focus-ring($offset: t.rem(-2px));
 
   flex: 1;
   min-block-size: 0;
@@ -263,7 +373,15 @@
 .code {
   --gutter: calc(var(--digits) * 1ch + #{t.space(5)});
 
-  padding-inline-start: 0;
+  // A line that is marked goes from side to side.
+  padding-inline: 0;
+}
+
+// A line over it, as the tab in front has one under it: the numbers of the lines would cut a ring.
+.text:focus-visible,
+.code:focus-visible {
+  outline: none;
+  box-shadow: 0 calc(-1 * #{t.stroke(thick)}) 0 t.role('focus');
 }
 
 // A file of 8,000 lines is there at once: what is out of sight is not laid out. Each part is as wide
@@ -274,6 +392,12 @@
   min-inline-size: max(100%, calc(var(--widest) * 1ch + var(--gutter) + #{t.space(8)}));
   content-visibility: auto;
   contain-intrinsic-block-size: auto calc(var(--lines) * 1.5em);
+
+  // One line of it, as wide as the text is.
+  &[data-marked] {
+    background: linear-gradient(t.role('fg', 0.09) 0 0) 0 calc(var(--at) * 1.5em) / 100% 1.5em
+      no-repeat;
+  }
 
   // The numbers are not in the text: they are not copied with it, and not read out.
   &::before {

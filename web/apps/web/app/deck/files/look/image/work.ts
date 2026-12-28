@@ -1,0 +1,195 @@
+// How much there is to draw in a drawing, counted before the browser gets it. A shape in it can be
+// drawn once more by its name, and so can those that do: a few lines are a billion shapes then. They
+// are made on the thread of the page, and nothing stops that but closing the tab.
+import { dataIn } from '../data';
+import { HIDDEN, isHidden, named, namesIn, type Paint, type Said, saidIn } from './paints';
+
+/** One is a shape drawn once, some 8 µs on a fast machine: all of it is about two seconds. */
+export const MOST_WORK = 200_000;
+/** A copy costs more than what it is of: it is made as elements of its own. */
+const COPY = 5;
+/** What is drawn aside, as large as the drawing, and then laid on it. */
+const [CLIP, MASK] = [40, 250];
+const [BLUR, EFFECT] = [200, 50];
+const HEAVY = /^fe(?:GaussianBlur|DropShadow|Morphology|Turbulence|ConvolveMatrix|.+Lighting)$/;
+/** An effect reaches a tenth beyond its shape on each side, or as far as it says; a browser cuts it. */
+const [REACH, FARTHEST] = ['120%', 40];
+/** So many letters are as much as a shape: of words, and of what else is written in an element. */
+const [WORDS, LETTERS] = [20, 300];
+const NO_WORDS = /^(?:style|script|metadata)$/;
+/** Of names that lead to names, and of drawings in drawings. */
+const [DEEPEST, MOST_INSIDE] = [200, 3];
+/** What one of these names is drawn in its place. */
+const COPIES = /^(?:use|feImage|pattern|filter)$/;
+const LEADS = /^(?:(?:xlink:)?href|src|srcset)$/;
+const DRAWING = /^\s*data:\s*image\/svg/i;
+
+interface Weight {
+  /** Elements that are drawn where they stand. */
+  readonly own: number;
+  readonly copied: number;
+  readonly more: number;
+  /** Of its lines: a mark can stand on each. */
+  readonly corners: number;
+}
+const ENDLESS: Weight = { own: 0, copied: Infinity, more: 0, corners: 0 };
+
+const sum = ({ own, copied, more }: Weight): number => own + COPY * copied + more;
+/** None of something without an end is none. */
+const times = (count: number, work: number): number => (count === 0 ? 0 : count * work);
+
+/** Read by nobody yet: reading a million elements is what takes the time. */
+const isFull = (text: string): boolean => {
+  let tags = 0;
+  for (let at = text.indexOf('<'); at >= 0; at = text.indexOf('<', at + 1)) tags += 1;
+  // Each may have an end.
+  return tags > 2 * MOST_WORK;
+};
+
+/** The drawing in an address, '' for what the browser cannot read either. */
+const insideOf = (address: string): string => {
+  try {
+    return new TextDecoder().decode(dataIn(address.split('#', 1)[0] ?? '').bytes);
+  } catch {
+    return '';
+  }
+};
+
+class Count {
+  readonly #weights = new Map<Element, Weight>();
+  readonly #effects = new Map<Element, number>();
+  readonly #drawings = new Map<string, number>();
+  readonly #page: Document;
+  readonly #said: Said;
+  /** So many drawings hold this one. */
+  readonly #inside: number;
+
+  constructor(page: Document, said: Said, inside: number) {
+    this.#page = page;
+    this.#said = said;
+    this.#inside = inside;
+  }
+
+  weigh(el: Element, deep: number): Weight {
+    const known = this.#weights.get(el);
+    if (known !== undefined) return known;
+    if (deep > DEEPEST) return ENDLESS;
+    // Until it is known: what leads back to itself has no end.
+    this.#weights.set(el, ENDLESS);
+    const parts: Weight[] = [{ own: 1, copied: 0, more: 0, corners: 0 }];
+    const extra = (more: number, corners = 0) => parts.push({ own: 0, copied: 0, more, corners });
+    const paints = [...this.#said.of(el)];
+    for (const { name, value } of el.attributes) {
+      extra(value.length / LETTERS, this.#corners(name, value));
+      if (name === 'href' || name === 'xlink:href') paints.push(['href', value]);
+      else paints.push(...this.#said.here(el, name, value));
+      if (DRAWING.test(value.replace(/[\t\n\r]/g, ''))) extra(this.#drawing(value));
+      else if (LEADS.test(name) && isHidden(value)) return ENDLESS;
+    }
+    for (const child of el.childNodes) {
+      if (child.nodeType === 1) parts.push(this.weigh(child as Element, deep + 1));
+      else extra((child.nodeValue?.length ?? 0) / (NO_WORDS.test(el.localName) ? LETTERS : WORDS));
+    }
+    for (const [name, value] of paints) {
+      if (name !== 'href' || !COPIES.test(el.localName)) continue;
+      const other = named(this.#page, value);
+      if (other === null) continue;
+      const { own, copied, more, corners } = this.weigh(other, deep + 1);
+      parts.push({ own: 0, copied: own + copied, more, corners });
+    }
+    const all = parts.reduce((one, other) => ({
+      own: one.own + other.own,
+      copied: one.copied + other.copied,
+      more: one.more + other.more,
+      corners: one.corners + other.corners,
+    }));
+    const painted = paints.reduce((work, paint) => work + this.#paint(paint, all, deep + 1), 0);
+    const weight = { ...all, more: all.more + painted };
+    this.#weights.set(el, weight);
+    return weight;
+  }
+
+  #corners(name: string, value: string): number {
+    if (name !== 'd' && name !== 'points') return 0;
+    return value.match(/\d*\.?\d+/g)?.length ?? 0;
+  }
+
+  #drawing(address: string): number {
+    const known = this.#drawings.get(address) ?? countIn(insideOf(address), this.#inside + 1);
+    this.#drawings.set(address, known);
+    return known;
+  }
+
+  /** What it takes to paint what is in `all` with it. */
+  #paint([name, value]: Paint, all: Weight, deep: number): number {
+    if (name === 'href') return 0;
+    if (name === HIDDEN[0]) return Infinity;
+    // `blur(2px)`, without a name.
+    let work = name === 'filter' ? BLUR * (value.match(/(?:blur|shadow)\(/g)?.length ?? 0) : 0;
+    for (const id of namesIn(value)) {
+      const other = named(this.#page, id);
+      if (other === null || other.localName.endsWith('Gradient')) continue;
+      if (name === 'filter') work += this.#effect(other, deep);
+      else {
+        const once = sum(this.weigh(other, deep));
+        if (name === 'clip-path') work += CLIP + once;
+        else if (name.includes('mask')) work += MASK + once;
+        // The others are handed down to everything in it.
+        else work += times(name === 'marker-mid' ? all.corners : all.own + all.copied, once);
+      }
+    }
+    return work;
+  }
+
+  #effect(filter: Element, deep: number): number {
+    const known = this.#effects.get(filter);
+    if (known !== undefined) return known;
+    let work = sum(this.weigh(filter, deep));
+    for (const step of filter.querySelectorAll('*')) {
+      const radius = Number.parseFloat(step.getAttribute('radius') ?? '') || 0;
+      work += (HEAVY.test(step.localName) ? BLUR : EFFECT) * Math.max(1, radius / 5);
+    }
+    // In shares of its shape, or in the measure of the drawing.
+    const isInAll = filter.getAttribute('filterUnits') === 'userSpaceOnUse';
+    const root = this.#page.documentElement;
+    const box =
+      root
+        .getAttribute('viewBox')
+        ?.trim()
+        .split(/[\s,]+/) ?? [];
+    const share = (side: string, says: string | undefined): number => {
+      const reach = filter.getAttribute(side) ?? REACH;
+      const size = Number.parseFloat(reach) || 0;
+      if (reach.trim().endsWith('%')) return size / 100;
+      return isInAll
+        ? size / (Number.parseFloat(says ?? root.getAttribute(side) ?? '') || 1)
+        : size;
+    };
+    const area = share('width', box[2]) * share('height', box[3]);
+    work *= Math.min(FARTHEST, Math.max(1, area / 1.44));
+    this.#effects.set(filter, work);
+    return work;
+  }
+}
+
+const countIn = (drawing: string, inside: number): number => {
+  if (drawing === '') return 0;
+  if (inside > MOST_INSIDE || isFull(drawing)) return Infinity;
+  const page = new DOMParser().parseFromString(drawing, 'image/svg+xml');
+  // `<?xml-stylesheet href="data:…"?>`
+  for (const { nodeType, nodeValue } of page.childNodes) {
+    if (nodeType === 7 && /data:|&/i.test(nodeValue ?? '')) return Infinity;
+  }
+  const all = [...page.querySelectorAll('*')];
+  const said = saidIn(page, all);
+  if (said === undefined) return Infinity;
+  const work = sum(new Count(page, said, inside).weigh(page.documentElement, 0));
+  // Each rule is held against each element, most of them only by their first letters.
+  return work + (said.rules * all.length) / 1000;
+};
+
+/** More than any number where there is no end to it, or where nobody can tell. */
+export const workIn = (drawing: string): number => {
+  const work = countIn(drawing, 0);
+  return Number.isNaN(work) ? Infinity : work;
+};

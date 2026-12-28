@@ -12,6 +12,8 @@ import type {
   Facts,
   FileEntry,
   FileList,
+  FileNames,
+  FoundPath,
   Me,
   Meter,
   Pr,
@@ -217,6 +219,10 @@ const changedFile = row<ChangedFile>(
   { path: text, name: text, state: oneOf('new', 'changed', 'gone') },
   {},
 );
+const foundPath = row<FoundPath>({ path: text, kind: oneOf('dir', 'file'), root: text }, {});
+/** One for each path that was asked for: what does not fit is no file, and keeps its place. */
+export const foundPaths = list<FoundPath | null>((value) => foundPath(value) ?? null);
+export const fileNames = row<FileNames>({ names: list(text), more: flag }, {});
 export const changedFiles = row<ChangedFiles>({ files: list(changedFile), more: flag }, {});
 
 export const todo = list(

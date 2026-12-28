@@ -39,7 +39,12 @@ export interface LinkState {
   readonly cost_usd: number | null;
   readonly cost_estimated?: true;
   /** `until` moves on while somebody types at the terminal; the event has the first value. */
-  readonly ask?: { readonly questions: readonly Question[]; readonly until: number | null };
+  readonly ask?: {
+    readonly questions: readonly Question[];
+    readonly until: number | null;
+    /** Of `lol -p`, which ends with its questions: the command that goes on with the answers. */
+    readonly continue?: string;
+  };
 }
 
 export type TodoState = 'pending' | 'in_progress' | 'done' | 'dropped';
@@ -157,7 +162,13 @@ export type LinkEvent = { readonly at: number } & (
     }
   /** What lol itself says on the screen: lines with breaks and columns, to be shown as they are. */
   | { readonly t: 'notice'; readonly text: string }
-  | { readonly t: 'ask'; readonly questions: readonly Question[]; readonly until: number | null }
+  | {
+      readonly t: 'ask';
+      readonly questions: readonly Question[];
+      readonly until: number | null;
+      /** As in `state.json`. */
+      readonly continue?: string;
+    }
   | {
       readonly t: 'answered';
       readonly answers: readonly {

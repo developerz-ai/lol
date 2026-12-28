@@ -119,13 +119,26 @@ export const shellTerminal = (sink: TermSink, env: ShellEnv): Terminal => {
   };
   const commands: Record<string, (rest: string) => string> = {
     help: () =>
-      'ls  cd <folder>  colors  git  size  flood  htop  kill  echo <text>  clear  exit <n>',
+      'ls  cd <folder>  check  colors  git  size  flood  htop  kill  echo <text>  clear  exit <n>',
     ls: () => files.join('  '),
     cd: (rest) => {
       dir = posix.resolve(dir, rest.replace(/^~/, home) || home);
       now(dir, runs);
       return '';
     },
+    /** As compilers and tests name a file: each of these opens in the page, and the last is not there. */
+    check: () =>
+      [
+        `${blue('src/refund.ts')}:5:3 - ${paint('31', 'error')} TS2532: Object is possibly undefined.`,
+        `src/receipt.tsx(7,15): ${paint('31', 'error')} TS2362: This must be a number.`,
+        '',
+        `${paint('31', '✗')} ${dim('refunds')} > a receipt says what is given back`,
+        `    at Receipt (${dir}/src/receipt.tsx:8:30)`,
+        '    at tests/refund.test.ts:1:24',
+        '    at src/invoice.ts:12:1',
+        '',
+        'What a refund is: README.md, https://shop.example/docs/refunds.md',
+      ].join('\r\n'),
     colors: palette,
     git: () => `On branch ${green('main')}\r\nnothing to commit, working tree clean`,
     size: () => size,

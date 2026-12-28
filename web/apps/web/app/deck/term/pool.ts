@@ -50,6 +50,7 @@ export const createPool = (later: (fn: () => void, ms: number) => () => void): P
         font: nothing,
         copy: nothing,
         visit: nothing,
+        paths: { dirs: () => [], find: async () => [], open: nothing },
       });
       all.set(session, { terminal, callOff: later(() => drop(session), KEPT_MS) });
       const [oldest = session] = all.keys();

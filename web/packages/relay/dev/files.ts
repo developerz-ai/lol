@@ -1,6 +1,10 @@
 // The files of a scripted server: the same small repo in every folder, kept in memory.
+import { posix } from 'node:path';
+import { MAX_FILE_BYTES } from '@web/protocol';
 import type { Files } from '../src/box/files';
 import { refuse } from '../src/problem';
+import { HOSTILE } from './samples/hostile';
+import { SAMPLES } from './samples/make';
 
 const START: Readonly<Record<string, string>> = {
   'README.md': '# shop\n\nOrders, and what becomes of them.\n',
@@ -24,43 +28,65 @@ const START: Readonly<Record<string, string>> = {
   'tests/refund.test.ts': "import { expect, test } from 'bun:test';\n",
 };
 
+const BYTES = { ...SAMPLES, ...HOSTILE };
+const NAMES = [...Object.keys(START), ...Object.keys(BYTES)];
+
+const made = new Map<string, Promise<Uint8Array<ArrayBuffer>>>();
+/** What is in one of them, text or not. */
+const bytesOf = (name: string): Promise<Uint8Array<ArrayBuffer>> | undefined => {
+  const make = BYTES[name];
+  if (make !== undefined && !made.has(name)) made.set(name, Promise.resolve(make()));
+  return made.get(name);
+};
+
 const stampOf = (text: string): string => new Bun.CryptoHasher('sha256').update(text).digest('hex');
 
 /** The repo a path is in, else the path itself. */
 const rootOf = (path: string): string => /^.*?\/workspace\/[^/]+\/[^/]+/.exec(path)?.[0] ?? path;
 
-export const scriptedFiles = (ready: () => void): Files => {
+export const scriptedFiles = (ready: () => void, home: string): Files => {
   const kept = new Map<string, string>();
   const at = (path: string): { readonly root: string; readonly name: string } => {
     ready();
     const root = rootOf(path);
     return { root, name: path === root ? '' : path.slice(root.length + 1) };
   };
-  const textOf = (path: string): string => {
+  const wholeOf = async (path: string): Promise<Uint8Array<ArrayBuffer>> => {
     const { name } = at(path);
     const text = kept.get(path) ?? START[name];
-    if (text === undefined) throw refuse('not_found', 'It is not there any more.');
-    return text;
+    const bytes = text === undefined ? await bytesOf(name) : new TextEncoder().encode(text);
+    if (bytes === undefined) throw refuse('not_found', 'It is not there any more.');
+    return bytes;
+  };
+  const textOf = async (path: string): Promise<string> => {
+    const bytes = await wholeOf(path);
+    if (bytes.length > MAX_FILE_BYTES) throw refuse('too_big', 'This is too large.');
+    if (bytes.includes(0)) throw refuse('not_text', 'This is no text.');
+    return new TextDecoder().decode(bytes);
   };
   return {
     list: async (dir) => {
       const { name } = at(dir);
       const under = name === '' ? '' : `${name}/`;
-      const names = Object.keys(START)
-        .filter((each) => each.startsWith(under))
-        .map((each) => each.slice(under.length));
+      const names = NAMES.filter((each) => each.startsWith(under)).map((each) =>
+        each.slice(under.length),
+      );
       const dirs = new Set(names.flatMap((each) => each.split('/').slice(0, -1).slice(0, 1)));
+      const sizeOf = async (each: string): Promise<number> =>
+        START[each]?.length ?? (await bytesOf(each))?.length ?? 0;
       return {
         dir,
         entries: [
           ...[...dirs].sort().map((each) => ({ name: each, kind: 'dir', size: 4096 }) as const),
-          ...names
-            .filter((each) => !each.includes('/'))
-            .sort()
-            .map(
-              (each) =>
-                ({ name: each, kind: 'file', size: START[under + each]?.length ?? 0 }) as const,
-            ),
+          ...(await Promise.all(
+            names
+              .filter((each) => !each.includes('/'))
+              .sort()
+              .map(
+                async (each) =>
+                  ({ name: each, kind: 'file', size: await sizeOf(under + each) }) as const,
+              ),
+          )),
         ],
         more: false,
       };
@@ -75,12 +101,37 @@ export const scriptedFiles = (ready: () => void): Files => {
         more: false,
       };
     },
+    find: async (dirs, paths) =>
+      paths.map((path) => {
+        const from = path.startsWith('~/') ? home : '/';
+        const tries = /^~?\//.test(path)
+          ? [posix.join(from, path.replace(/^~?\//, ''))]
+          : dirs.flatMap((dir) => [posix.join(dir, path), posix.join(rootOf(dir), path)]);
+        for (const each of tries) {
+          const { root, name } = at(each);
+          if (NAMES.includes(name)) return { path: each, kind: 'file', root };
+          const isDir = NAMES.some((file) => file.startsWith(`${name}/`));
+          if (name !== '' && isDir) return { path: each, kind: 'dir', root: each };
+        }
+        return null;
+      }),
+    names: async (dir) => {
+      const { name } = at(dir);
+      const under = name === '' ? '' : `${name}/`;
+      const names = NAMES.filter((each) => each.startsWith(under));
+      return { names: names.map((each) => each.slice(under.length)).sort(), more: false };
+    },
     read: async (path) => {
-      const text = textOf(path);
+      const text = await textOf(path);
       return { text, stamp: stampOf(text) };
     },
+    bytes: async (path, { at: from, length }) => {
+      const bytes = await wholeOf(path);
+      const part = Buffer.from(bytes.subarray(from, from + length)).toString('base64');
+      return { bytes: part, size: bytes.length, stamp: `1-${bytes.length}` };
+    },
     write: async (path, text, stamp) => {
-      if (stampOf(textOf(path)) !== stamp) {
+      if (stampOf(await textOf(path)) !== stamp) {
         throw refuse('changed', 'The file has changed on the server meanwhile.');
       }
       kept.set(path, text);

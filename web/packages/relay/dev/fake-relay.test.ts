@@ -188,6 +188,7 @@ test('terminals: a shell that answers, and the screen of a lol', async () => {
   await page.ask('term.size', { term, cols: 100, rows: 30 });
   for (const line of [
     'help',
+    'check',
     'ls',
     'colors',
     'git',
@@ -205,6 +206,7 @@ test('terminals: a shell that answers, and the screen of a lol', async () => {
   const said = page.terms.get(term) ?? '';
   expect(said).toContain('100x30');
   expect(said).toContain('nope: command not found');
+  expect(said).toContain('/src/receipt.tsx:8:30)');
   expect((await page.refused('session.open', { session })).code).toBe('invalid');
   page.type(term, 'exit\r');
   await page.until(() => page.of('term.end').length === 1);
@@ -330,7 +332,7 @@ test('files: a small repo in each folder, and a save that meets another one', as
   const dir = '/home/me/workspace/acme/api';
   const { entries } = await page.ask('files.list', { box, dir });
   expect(entries.map(({ name }) => name).join(' ')).toBe(
-    '.github bin db src tests Dockerfile README.md package.json',
+    '.github assets bin db src tests Dockerfile README.md package.json',
   );
   const { files } = await page.ask('files.changed', { box, dir: `${dir}/src` });
   const [first] = files;
@@ -342,6 +344,20 @@ test('files: a small repo in each folder, and a save that meets another one', as
   const late = { box, path, text: 'late', stamp };
   expect((await page.refused('files.write', late)).code).toBe('changed');
   expect((await page.refused('files.read', { box, path: `${dir}/none` })).code).toBe('not_found');
+  // What its `check` prints is found, from a folder of it as well, and by name.
+  const paths = ['src/refund.ts', './receipt.tsx', '~/workspace/acme/api/db', 'src/invoice.ts'];
+  expect(await page.ask('files.find', { box, dirs: [`${dir}/src`], paths })).toEqual([
+    { path: `${dir}/src/refund.ts`, kind: 'file', root: dir },
+    { path: `${dir}/src/receipt.tsx`, kind: 'file', root: dir },
+    { path: `${dir}/db`, kind: 'dir', root: `${dir}/db` },
+    null,
+  ]);
+  const png = { box, path: `${dir}/assets/hills.png`, at: 1, length: 3 };
+  expect(atob((await page.ask('files.bytes', png)).bytes)).toBe('PNG');
+  const { names, more } = await page.ask('files.names', { box, dir: `${dir}/src` });
+  expect([names.includes('refund.ts'), names.includes('README.md'), more]).toEqual([
+    ...[true, false, false],
+  ]);
 });
 
 test('a file goes up in parts', async () => {

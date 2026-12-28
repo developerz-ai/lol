@@ -6,7 +6,7 @@ import { beforeAll } from 'bun:test';
 import { join } from 'node:path';
 import { buildIslands } from '@ultimat3/cli';
 import { describeIslandState, expect, type MountedIsland } from '@ultimat3/testing';
-import type { Nav } from '../app/deck/nav/nav';
+import type { Nav, NavHost } from '../app/deck/nav/nav';
 import { linkOf, type Place } from '../app/deck/nav/place';
 import type { Stage } from '../app/deck/stage/fake-deck';
 import type { StageHook } from '../app/deck/stage.island';
@@ -16,7 +16,10 @@ type Held = Parameters<NonNullable<StageHook['lolStage']>>[0];
 type Element = NonNullable<ReturnType<MountedIsland['find']>>;
 
 export interface Driver {
-  readonly stage: () => Stage & { readonly nav: Nav };
+  readonly stage: () => Stage & {
+    readonly nav: Nav;
+    readonly history: Pick<NavHost['history'], 'state'>;
+  };
   readonly page: () => MountedIsland;
   /** What is written in the first element that fits, or on the whole page. */
   text(selector?: string): string;

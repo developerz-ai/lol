@@ -1,0 +1,87 @@
+// As much of a browser's XML as the count of a drawing asks for. It knows no entities and complains
+// of nothing: what a browser makes of a broken one is for the test in a real one.
+import { because } from '../errors';
+import { styleOf } from './css';
+
+class Node {
+  readonly childNodes: Node[] = [];
+  readonly attributes: { readonly name: string; readonly value: string }[] = [];
+  parentElement: Node | null = null;
+  constructor(
+    readonly nodeType: number,
+    readonly localName: string,
+    readonly nodeValue: string | null = null,
+  ) {}
+  getAttribute(name: string): string | null {
+    return this.attributes.find((one) => one.name === name)?.value ?? null;
+  }
+  get style() {
+    return styleOf(this.getAttribute('style') ?? '');
+  }
+  get textContent(): string {
+    return this.nodeValue ?? this.childNodes.map((child) => child.textContent).join('');
+  }
+  #all: readonly Node[] | undefined;
+  /** Every element in it, once it is read to its end. */
+  all(): readonly Node[] {
+    const found: Node[] = [];
+    const take = (node: Node): void => {
+      for (const one of node.childNodes) {
+        if (one.nodeType !== 1) continue;
+        found.push(one);
+        take(one);
+      }
+    };
+    if (this.#all === undefined) take(this);
+    this.#all ??= found;
+    return this.#all;
+  }
+  /** `*`, `rect`, `.a` and lists of them; it throws at whatever else, as at one that is wrong. */
+  querySelectorAll(selector: string): readonly Node[] {
+    const names = selector.split(',').map((name) => name.trim());
+    if (!names.every((name) => /^(?:\*|\.?[\w-]+)$/.test(name))) throw because('broken');
+    return this.all().filter((one) =>
+      names.some((name) =>
+        name.startsWith('.')
+          ? one.getAttribute('class')?.split(' ').includes(name.slice(1))
+          : name === '*' || name === one.localName,
+      ),
+    );
+  }
+  #ids: ReadonlyMap<string | null, Node> | undefined;
+  getElementById(id: string): Node | null {
+    this.#ids ??= new Map(this.all().map((one) => [one.getAttribute('id'), one]));
+    return this.#ids.get(id) ?? null;
+  }
+  get documentElement(): Node | undefined {
+    return this.childNodes.find(({ nodeType }) => nodeType === 1);
+  }
+}
+
+const TOKEN = /<\?([^?]*)\?>|<\/[^>]*>|<([\w:-]+)((?:\s+[\w:-]+="[^"]*")*)\s*(\/?)>|([^<]+)/g;
+
+export class Parser {
+  parseFromString(text: string): Node {
+    const page = new Node(9, '#document');
+    let into = page;
+    const put = (node: Node): Node => {
+      node.parentElement = into;
+      into.childNodes.push(node);
+      return node;
+    };
+    for (const [whole, order, tag, attributes = '', end, words] of text.matchAll(TOKEN)) {
+      if (order !== undefined) put(new Node(7, '', order));
+      else if (words !== undefined) put(new Node(3, '', words));
+      else if (tag === undefined) into = into.parentElement ?? page;
+      else {
+        const node = put(new Node(1, tag.replace(/^.*:/, '')));
+        for (const [, name = '', value = ''] of attributes.matchAll(/([\w:-]+)="([^"]*)"/g)) {
+          node.attributes.push({ name, value });
+        }
+        if (end === '') into = node;
+      }
+      if (whole === '') break;
+    }
+    return page;
+  }
+}

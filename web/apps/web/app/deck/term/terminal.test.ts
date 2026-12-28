@@ -1,5 +1,5 @@
 // The terminal and its tabs as a browser runs them, over xterm without a screen.
-import { expect, test } from '@ultimat3/testing';
+import { describe, expect, test } from '@ultimat3/testing';
 import { fakeXterm } from '../../../test/fake-xterm';
 import { describeStage } from '../../../test/stage';
 
@@ -235,6 +235,89 @@ describeStage(
       await it.press('Ctrl');
       terminal()?.input('e');
       expect(typed().slice(from)).toBe('\x03\x01\x04e');
+    });
+
+    describe('a path under a tap', () => {
+      const found = { path: '/w/shop/src/a.ts', kind: 'file', root: '/w/shop' } as const;
+      const session = () => it.stage().deck.session('home/1');
+      /** As much of xterm as the paths are read from: one row, a cell for each letter. */
+      const write = (words: string): void => {
+        const screen = terminal();
+        if (screen === undefined) expect.unreachable('no terminal');
+        let letter = '';
+        const cell = { getChars: () => letter, getWidth: () => 1 };
+        const getCell = (x: number) => {
+          letter = words[x] ?? '';
+          return cell;
+        };
+        const { active } = screen.buffer;
+        const { getLine } = active;
+        const row = (at: number) => ({ ...getLine(at), isWrapped: false, getCell });
+        Object.assign(active, { getNullCell: () => cell, getLine: row });
+        it.stage().answer('files.changed', () => ({ files: [], more: false }));
+        it.stage().answer('files.list', ({ dir }) => ({ dir, entries: [], more: false }));
+        it.stage().answer('files.read', () => ({ text: 'a', stamp: '1' }));
+      };
+      const tap = async (): Promise<void> => {
+        const before = it.asked('files.find').length;
+        const at = { clientX: 3, clientY: 3, button: 0 };
+        it.page().fire(PLACE, 'mousedown', at);
+        it.page().fire(PLACE, 'mouseup', at);
+        await it.until(() => it.asked('files.find').length > before);
+      };
+
+      const close = async (): Promise<void> => {
+        it.stage().nav.close();
+        await it.until(() => it.stage().nav.sheet() === undefined && !it.page().find('dialog'));
+      };
+
+      test('opens the files of its server, at its line', async () => {
+        write('src/a.ts:12: an error');
+        it.stage().answer('files.find', ({ paths }) => paths.map(() => found));
+        await tap();
+        await it.until(() => it.stage().nav.sheet() !== undefined);
+        const { box = '', dir = '' } = session() ?? {};
+        expect(it.asked('files.find')).toEqual([{ box, dirs: [dir], paths: ['src/a.ts'] }]);
+        expect(it.stage().nav.sheet()).toEqual({
+          ...{ name: 'files', box, of: 'home/1', dir, at: { ...found, line: 12 } },
+        });
+        await close();
+      });
+
+      test('that is answered late takes no place from what was opened meanwhile', async () => {
+        write('src/late.ts');
+        const { promise, resolve } = Promise.withResolvers<void>();
+        it.stage().answer('files.find', async ({ paths }) => {
+          await promise;
+          return paths.map(() => found);
+        });
+        await tap();
+        it.stage().nav.open({ name: 'keys' });
+        await it.settle();
+        resolve();
+        await it.settle();
+        await it.until(() => it.stage().nav.sheet() !== undefined);
+        expect(it.stage().nav.sheet()).toEqual({ name: 'keys' });
+        await close();
+      });
+
+      test('opens also where nobody knows the folder, when it is absolute', async () => {
+        write('/w/shop/src/a.ts');
+        it.stage().answer('files.find', ({ paths }) => paths.map(() => found));
+        const was = session();
+        if (was === undefined) expect.unreachable('no session');
+        it.stage().drop(was.id);
+        it.stage().add({ ...was, dir: '' });
+        await it.settle();
+        await tap();
+        await it.until(() => it.stage().nav.sheet() !== undefined);
+        expect(it.asked('files.find').at(-1)).toMatchObject({ dirs: [] });
+        expect(it.stage().nav.sheet()).toMatchObject({ dir: '/w/shop', at: found });
+        await close();
+        it.stage().drop(was.id);
+        it.stage().add(was);
+        await it.settle();
+      });
     });
 
     test('paste asks the browser, and says when that says no', async () => {

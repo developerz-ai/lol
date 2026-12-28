@@ -21,7 +21,9 @@ WORKDIR /app
 COPY --from=manifests /app ./
 COPY bun.lock ./
 # The relay is an image of its own: only its installer is in here.
-RUN bun install --frozen-lockfile --production --filter '!@web/relay'
+# pdf.js brings a canvas of 35 MB for Node; here it only ever runs in a browser.
+RUN bun install --frozen-lockfile --production --filter '!@web/relay' \
+ && rm -rf node_modules/.bun/@napi-rs+canvas*
 COPY . .
 
 # Every script and stylesheet the pages use, made once here and not at each start. It has to run

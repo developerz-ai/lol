@@ -1,7 +1,16 @@
 // The files of a box, for a look and a small change from the page: what a folder holds, what git
 // sees changed there, and one file of text.
-import { type ChangedFile, type ChangedFiles, type FileList, MAX_FILE_BYTES } from '@web/protocol';
+import {
+  type ChangedFile,
+  type ChangedFiles,
+  type FileList,
+  type FileNames,
+  type FoundPath,
+  MAX_FILE_BYTES,
+  MOST_NAMES,
+} from '@web/protocol';
 import { refuse } from '../problem';
+import { bytesOf, type ReadBytes } from './bytes';
 import { MAX_PATH } from './read';
 import script from './scripts/files.sh' with { type: 'text' };
 import type { Line, Ran } from './ssh/line';
@@ -11,11 +20,17 @@ const MOST = 2000;
 const MOST_CHANGED = 1000;
 /** Names of 255 bytes each, and what stands beside them. */
 const ANSWER = 1024 * 1024;
+/** All names of a folder together, where they are not too many before. */
+const NAMES = 4 * 1024 * 1024;
 
 export interface Files {
   list(dir: string): Promise<FileList>;
   changed(dir: string): Promise<ChangedFiles>;
+  find(dirs: readonly string[], paths: readonly string[]): Promise<readonly (FoundPath | null)[]>;
+  names(dir: string): Promise<FileNames>;
   read(path: string): Promise<{ readonly text: string; readonly stamp: string }>;
+  /** A part of it as it is, whatever it is. */
+  readonly bytes: ReadBytes;
   /** Refused with `changed` when the file is no more what `stamp` was given for. */
   write(
     path: string,
@@ -48,13 +63,15 @@ const failed = (ran: Ran): ReturnType<typeof refuse> => {
 const noText = (): ReturnType<typeof refuse> =>
   refuse('not_text', 'This is no text, so it cannot be shown or saved here.');
 
-/** Absolute, and nothing in it that ends an argument. */
-const checked = (path: string): string => {
-  if (!path.startsWith('/') || path.includes('\0') || path.length > MAX_PATH) {
+/** Nothing in it that ends an argument. */
+const named = (path: string): string => {
+  if (path === '' || path.includes('\0') || path.length > MAX_PATH) {
     throw refuse('invalid', 'This is no path on a server.');
   }
   return path;
 };
+/** Absolute, too. */
+const checked = (path: string): string => named(path.startsWith('/') ? path : '');
 
 const byName = new Intl.Collator('en', { numeric: true, sensitivity: 'base' });
 
@@ -80,6 +97,22 @@ const readStatus = (root: string, parts: readonly string[]): readonly ChangedFil
   return out;
 };
 
+/** For each path `<f or d><path>` and its root, or an empty part where there is none. */
+const readFound = (parts: readonly string[]): readonly (FoundPath | null)[] => {
+  const out: (FoundPath | null)[] = [];
+  for (let at = 0; at < parts.length - 1; at += 1) {
+    const found = parts[at] ?? '';
+    if (found === '') {
+      out.push(null);
+      continue;
+    }
+    at += 1;
+    const kind = found.startsWith('d') ? 'dir' : 'file';
+    out.push({ path: found.slice(1), kind, root: parts[at] ?? '/' });
+  }
+  return out;
+};
+
 export const filesOf = (line: Pick<Line, 'run'>): Files => {
   const run = async (args: readonly string[], input?: Uint8Array, max = ANSWER): Promise<Ran> => {
     const ran = await line.run(script, { args, max, ...(input === undefined ? {} : { input }) });
@@ -87,6 +120,7 @@ export const filesOf = (line: Pick<Line, 'run'>): Files => {
     return ran;
   };
   return {
+    bytes: bytesOf(line),
     async list(dir) {
       const { out } = await run(['list', checked(dir)]);
       const [at = dir, ...rest] = out.split('\0');
@@ -107,6 +141,22 @@ export const filesOf = (line: Pick<Line, 'run'>): Files => {
       const [root = '', ...parts] = (await run(['changed', checked(dir)])).out.split('\0');
       const files = root === '' ? [] : readStatus(root, parts);
       return { files: files.slice(0, MOST_CHANGED), more: parts.length > MOST_CHANGED };
+    },
+    async find(dirs, paths) {
+      const args = ['find', String(dirs.length), ...dirs.map(checked), ...paths.map(named)];
+      return paths.length === 0 ? [] : readFound((await run(args)).out.split('\0'));
+    },
+    async names(dir) {
+      const args = ['names', checked(dir), String(MOST_NAMES + 1), String(NAMES)];
+      const { out } = await run(args, undefined, NAMES + 2);
+      // The last one is empty, cut in two, or the word that time was up.
+      const parts = out.split('\0').slice(0, -1);
+      const isLate = out.endsWith('\0/');
+      if (isLate) parts.pop();
+      // A file that a merge left open is in git's list three times.
+      const names = [...new Set(parts)].filter((name) => name !== '');
+      const more = isLate || names.length > MOST_NAMES || Buffer.byteLength(out) >= NAMES;
+      return { names: names.slice(0, MOST_NAMES), more };
     },
     async read(path) {
       const { out } = await run(

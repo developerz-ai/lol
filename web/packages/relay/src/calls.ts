@@ -1,6 +1,7 @@
 // What each request does. Everything goes through the member's own hosts and rows, so an id of
 // somebody else is `not_found` before anything is touched.
 import type { Call, Input, Output } from '@web/protocol';
+import { whenRead } from './box/bytes';
 import type { KeyPair, Ssh } from './box/port';
 import type { Member } from './member';
 import type { Page } from './page';
@@ -85,7 +86,16 @@ export const calls: Handlers = {
   'box.clone': ({ member }, { box, repo }) => member.host(box).clone(repo),
   'files.list': ({ member }, { box, dir }) => member.host(box).files.list(dir),
   'files.changed': ({ member }, { box, dir }) => member.host(box).files.changed(dir),
+  'files.find': ({ member }, { box, dirs, paths }) => member.host(box).files.find(dirs, paths),
+  'files.names': ({ member, page }, { box, dir }) => {
+    const { files } = member.host(box);
+    return page.large(() => files.names(dir));
+  },
   'files.read': ({ member }, { box, path }) => member.host(box).files.read(path),
+  'files.bytes': ({ member, page }, { box, path, ...part }) => {
+    const { files } = member.host(box);
+    return page.large(() => whenRead(page, () => files.bytes(path, part)));
+  },
   'files.write': ({ member }, { box, path, text, stamp }) =>
     member.host(box).files.write(path, text, stamp),
   'box.reclaim': ({ member }, { box }) => member.host(box).reclaim(),

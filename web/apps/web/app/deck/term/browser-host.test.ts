@@ -79,7 +79,8 @@ test('what was called off does not happen', async () => {
   expect(did).toEqual(['on']);
 });
 
-const ACTS = { copy: () => undefined, visit: () => undefined };
+const paths = { dirs: () => [], find: async () => [], open: () => undefined };
+const ACTS = { copy: () => undefined, visit: () => undefined, paths };
 
 test('the terminal gets the page’s colours and font as they are at that moment', () => {
   const host = browserHost({} as HTMLElement, ACTS);
@@ -91,6 +92,13 @@ test('the terminal gets the page’s colours and font as they are at that moment
   expect(host.theme().background).toBe('rgba(1, 2, 3, 1)');
   colours['--font-mono'] = ' "JetBrains Mono" ';
   expect(browserHost({} as HTMLElement, ACTS).font).toBe('"JetBrains Mono"');
+});
+
+test('its clock goes on, also while `Date` is set by somebody', async () => {
+  const { now } = browserHost({} as HTMLElement, ACTS);
+  const before = now();
+  await Bun.sleep(5);
+  expect(now()).toBeGreaterThan(before);
 });
 
 test('light and dark are told whoever turns them, until nobody listens', () => {

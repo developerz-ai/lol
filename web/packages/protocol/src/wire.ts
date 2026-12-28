@@ -7,6 +7,9 @@ import type {
   Defaults,
   Dir,
   FileList,
+  FileNames,
+  FilePart,
+  FoundPath,
   Me,
   Problem,
   Provider,
@@ -99,10 +102,46 @@ export interface Calls {
     in: { readonly box: string; readonly dir: string };
     out: ChangedFiles;
   };
+  /**
+   * Which of these paths, as a program printed them, are there: of each the first that is, in the
+   * order they were given, else `null`. One that is not absolute (nor `~/…`) is looked for from each
+   * of `dirs`, and from every folder above it up to the root of its repository. At most
+   * `MOST_FIND_PATHS` and `MOST_FIND_DIRS`. An older relay does not know this call.
+   */
+  'files.find': {
+    in: {
+      readonly box: string;
+      readonly dirs: readonly string[];
+      readonly paths: readonly string[];
+    };
+    out: readonly (FoundPath | null)[];
+  };
+  /**
+   * Every file under a folder, for a search by name: in a repository what git has or would take,
+   * else all but what programs keep for themselves. Up to `MOST_NAMES`. An older relay does not know
+   * this call.
+   */
+  'files.names': { in: { readonly box: string; readonly dir: string }; out: FileNames };
   /** One file of text, up to `MAX_FILE_BYTES`. `stamp` stands for what was in it. */
   'files.read': {
     in: { readonly box: string; readonly path: string };
     out: { readonly text: string; readonly stamp: string };
+  };
+  /**
+   * A part of a file as it is, for what is no text: at most `MAX_PART_BYTES`, and nothing beyond
+   * `MAX_LOOK_BYTES`. A `length` of 0 tells only how large it is. With the `stamp` of the first part
+   * it is refused with `changed` once the file is another. The relay reads the parts of a page one
+   * after the other, each when the last one is through. An older relay does not know this call.
+   */
+  'files.bytes': {
+    in: {
+      readonly box: string;
+      readonly path: string;
+      readonly at: number;
+      readonly length: number;
+      readonly stamp?: string | undefined;
+    };
+    out: FilePart;
   };
   /** Refused with `changed` when it is no more what `stamp` was given for: nothing is written. */
   'files.write': {
@@ -313,6 +352,14 @@ export const UPLOAD_PART_BYTES = 1024 * 1024;
 export const MAX_UPLOAD_BYTES = 25 * 1024 * 1024;
 /** Of a file that is shown and saved here. */
 export const MAX_FILE_BYTES = 256 * 1024;
+/** Of `files.bytes`: one part, and how far into a file a page can look. */
+export const MAX_PART_BYTES = 256 * 1024;
+export const MAX_LOOK_BYTES = 4 * 1024 ** 3;
+/** Of `files.find`: what one line of a terminal has, and the folders it may mean. */
+export const MOST_FIND_PATHS = 32;
+export const MOST_FIND_DIRS = 4;
+/** Of `files.names`. */
+export const MOST_NAMES = 50_000;
 
 const TERM_HEAD = 4;
 

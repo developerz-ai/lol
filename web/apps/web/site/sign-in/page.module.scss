@@ -1,0 +1,48 @@
+@use '../../shared/tokens' as t;
+
+/// hCaptcha's box, and its narrow one, for a screen with less room than the first is wide. No query
+/// of the container: what is asked for its width holds even what is fixed to the window.
+$wide: t.rem(303px);
+$high: t.rem(78px);
+$narrow-high: t.rem(140px);
+$gutters: calc(2 * #{t.space(5)});
+
+// The button, the words while something loads, and the box, all in one place. It is as high from the
+// start as the box will be, so nothing moves when that comes.
+.check {
+  display: grid;
+  align-items: start;
+  justify-items: start;
+  inline-size: $wide;
+  max-inline-size: calc(100vw - #{$gutters});
+  min-block-size: clamp(#{$high}, calc((#{$wide} + #{$gutters} - 100vw) * 999), #{$narrow-high});
+
+  > * {
+    grid-area: 1 / 1;
+  }
+
+  &:not([data-at='rest']) > a {
+    visibility: hidden;
+  }
+
+  iframe {
+    border: 0;
+    opacity: 0;
+    // hCaptcha draws its own dark, on a page it calls light. A frame that differs in this from what
+    // is around it gets a white ground.
+    color-scheme: light;
+  }
+
+  &:is([data-at='shown'], [data-at='open']) iframe {
+    opacity: 1;
+  }
+
+  // The challenge finds its place in the window, not in the box.
+  &[data-at='open'] iframe {
+    position: fixed;
+    inset: 0;
+    z-index: t.z('dialog');
+    inline-size: 100%;
+    block-size: 100%;
+  }
+}

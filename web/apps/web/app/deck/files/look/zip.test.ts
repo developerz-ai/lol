@@ -1,0 +1,110 @@
+import { expect, test } from '@ultimat3/testing';
+import { zip as packed } from '../../../../../../packages/relay/dev/samples/make';
+import { toldIn } from './errors';
+import type { Bytes } from './source';
+import { here, openZip, unpacked, zipOf } from './zip';
+
+const bytes = (text: string): Bytes => new TextEncoder().encode(text);
+const text = (of: Uint8Array) => new TextDecoder().decode(of);
+const why = (promise: Promise<unknown>) =>
+  promise.then(
+    () => 'it worked',
+    (error: unknown) => toldIn(error).reason,
+  );
+
+test('what is in a zip is listed and unpacked, whatever stands after or before it', async () => {
+  const files = { 'a.txt': 'one'.repeat(500), 'dir/größe.txt': 'two', empty: '' };
+  for (const remark of ['', 'a remark at the end']) {
+    const all = Buffer.concat([packed(files), bytes(remark)]);
+    const { entries, more, unpack } = await openZip(here(new Uint8Array(all)));
+    expect(entries.map(({ name, size }) => [name, size])).toEqual([
+      ['a.txt', 1500],
+      ['dir/größe.txt', 3],
+      ['empty', 0],
+    ]);
+    expect(more).toBe(false);
+    const [first, second, third] = entries;
+    if (!first || !second || !third) expect.unreachable('three were packed');
+    expect(first.packed).toBeLessThan(100);
+    expect(text(await unpack(first, 1500))).toBe(files['a.txt']);
+    expect(text(await unpack(second, 100))).toBe('two');
+    expect(await unpack(third, 10)).toHaveLength(0);
+  }
+});
+
+test('one that unpacks to more than is allowed is stopped, whatever it says of itself', async () => {
+  const bomb = packed({ zeros: '\0'.repeat(3_000_000) });
+  // It says that there is one byte in it.
+  const at = bomb.length - 22 - 46 - 'zeros'.length;
+  new DataView(bomb.buffer).setUint32(at + 24, 1, true);
+  const { entries, unpack } = await openZip(here(bomb));
+  const [entry] = entries;
+  if (!entry) expect.unreachable('one was packed');
+  expect(entry.size).toBe(1);
+  expect(await why(unpack(entry, 1_000_000))).toBe('tooBig');
+  expect(await why(unpack({ ...entry, packed: 2_000_000 }, 1_000_000))).toBe('tooBig');
+  expect(await why(unpack({ ...entry, method: 99 }, 1e7))).toBe('broken');
+  expect(await why(unpacked(bytes('no gzip'), 'gzip', 10))).toBe('broken');
+});
+
+test('what is no zip, or half of one, is broken', async () => {
+  expect(await why(openZip(here(bytes('PK and nothing else'))))).toBe('broken');
+  expect(await why(openZip(here(bytes(''))))).toBe('broken');
+  expect(await why(openZip(here(packed({ a: 'b' }).slice(0, -30))))).toBe('broken');
+});
+
+test('the zip handed to a library has the same files, not packed', async () => {
+  const { entries, unpack } = await openZip(
+    here(
+      zipOf([
+        ['word/document.xml', bytes('<w/>')],
+        ['größe', bytes('')],
+      ]),
+    ),
+  );
+  expect(entries.map(({ name, method }) => [name, method])).toEqual([
+    ['word/document.xml', 0],
+    ['größe', 0],
+  ]);
+  const [entry] = entries;
+  if (!entry) expect.unreachable('two were packed');
+  expect(text(await unpack(entry, 100))).toBe('<w/>');
+});
+
+test('in a large zip the numbers that do not fit stand elsewhere', async () => {
+  // One entry of five gigabytes at the sixth one, and the list where no 32 bits reach.
+  const name = bytes('big.iso');
+  const list = new Uint8Array(46 + name.length + 28);
+  const row = new DataView(list.buffer);
+  row.setUint32(0, 0x02014b50, true);
+  row.setUint16(10, 8, true);
+  for (const field of [20, 24, 42]) row.setUint32(field, 0xffffffff, true);
+  row.setUint16(28, name.length, true);
+  row.setUint16(30, 28, true);
+  list.set(name, 46);
+  const extra = 46 + name.length;
+  row.setUint16(extra, 1, true);
+  row.setUint16(extra + 2, 24, true);
+  for (const [nth, value] of [5e9, 4.9e9, 6e9].entries()) {
+    row.setBigUint64(extra + 4 + nth * 8, BigInt(value), true);
+  }
+  const listAt = 11e9;
+  const end64 = new Uint8Array(56);
+  new DataView(end64.buffer).setBigUint64(40, BigInt(list.length), true);
+  new DataView(end64.buffer).setBigUint64(48, BigInt(listAt), true);
+  const end = new Uint8Array(20 + 22);
+  const last = new DataView(end.buffer);
+  last.setUint32(0, 0x07064b50, true);
+  last.setBigUint64(8, BigInt(listAt + list.length), true);
+  last.setUint32(20, 0x06054b50, true);
+  last.setUint32(32, 0xffffffff, true);
+  last.setUint32(36, 0xffffffff, true);
+  const known = Buffer.concat([list, end64, end]);
+  // Of the eleven gigabytes before it nothing but zeros is there.
+  const { entries } = await openZip({
+    size: async () => listAt + known.length,
+    read: async (at, length) =>
+      Uint8Array.from({ length }, (_, nth) => known[at + nth - listAt] ?? 0),
+  });
+  expect(entries).toEqual([{ name: 'big.iso', size: 5e9, packed: 4.9e9, method: 8, at: 6e9 }]);
+});

@@ -48,7 +48,9 @@ unitTest(
     const worker = await (await request('/sw.js')).text();
     expect(worker).toContain('{"p":"^/deck/?$","s":"cacheFirst","c":"precache"}');
     expect(worker).toContain('{"p":"^/$","s":"networkFirst","c":"precache"}');
-    expect(worker.length).toBe(source.length - 'network'.length + 'cache'.length);
+    // Nothing else of the framework's own is touched; what plays films stands before it.
+    expect(worker.endsWith(`\n${deckFirst(source)}`)).toBe(true);
+    expect(worker.indexOf('stopImmediatePropagation')).toBeLessThan(worker.indexOf('RULES='));
   },
 );
 

@@ -361,7 +361,7 @@ export class ScriptedBox extends ScriptedSessions implements BoxHost {
     return [...this.folders].sort((a, b) => b.usedAt - a.usedAt);
   }
 
-  readonly files = scriptedFiles(() => this.ready());
+  readonly files = scriptedFiles(() => this.ready(), HOME);
 
   async clone(repo: string): Promise<Dir> {
     this.ready();

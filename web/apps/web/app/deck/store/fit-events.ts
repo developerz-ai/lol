@@ -106,7 +106,10 @@ const EVENTS: { readonly [N in LinkEvent['t']]: Fit<EventOf<N>> } = {
   restart: row<EventOf<'restart'>>(agent, {}),
   compact: row<EventOf<'compact'>>({ ...agent, before: amount, after: amount }, {}),
   notice: row<EventOf<'notice'>>({ text }, {}),
-  ask: row<EventOf<'ask'>>({ questions: list(question), until: orNull(moment) }, {}),
+  ask: row<EventOf<'ask'>>(
+    { questions: list(question), until: orNull(moment) },
+    { continue: text },
+  ),
   answered: row<EventOf<'answered'>>(
     {
       answers: list(

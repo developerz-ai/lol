@@ -47,6 +47,20 @@ export const envSchema = {
     secret: true,
     description: 'Of the same GitHub App.',
   },
+  HCAPTCHA_SITE_KEY: {
+    type: 'string',
+    required: false,
+    role: 'web',
+    description:
+      'Of hCaptcha, with HCAPTCHA_SECRET: whoever signs in shows first that they are a person. Empty, both of them: nobody is asked.',
+  },
+  HCAPTCHA_SECRET: {
+    type: 'string',
+    required: false,
+    role: 'web',
+    secret: true,
+    description: 'Of the same hCaptcha account. One of the two without the other does not start.',
+  },
   HUB_SIGNING_KEY: {
     ...DEPLOYED,
     type: 'string',

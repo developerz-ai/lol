@@ -1,5 +1,6 @@
 // The plain HTTP side of signing in: two legs to GitHub and back, and the way out. Whatever goes
-// wrong ends on the sign-in page with a reason, never on the framework's JSON.
+// wrong ends on the sign-in page with a reason, never on the framework's JSON. The way back needs no
+// check for robots: its sealed state proves that this browser was let through at the start.
 import {
   type Auth,
   type IdentityProvider,
@@ -11,6 +12,7 @@ import {
 } from '@ultimat3/auth';
 import { isAnonymous, logger, renderThrowable } from '@ultimat3/core';
 import type { RequestContext, Route, UltimateRequest } from '@ultimat3/http';
+import type { Captcha, NoPerson } from './captcha';
 import { nobodyCookie, whoCookie } from './cookie';
 import { grantsFor, sweepSessions } from './service';
 import {
@@ -22,7 +24,7 @@ import {
   START_PATH,
 } from './settings';
 
-export type Refusal = 'cancelled' | 'again' | 'github' | 'broken';
+export type Refusal = 'cancelled' | 'again' | 'github' | 'broken' | NoPerson;
 
 const REFUSALS: Readonly<Record<string, Refusal>> = {
   X_OAUTH_DENIED: 'cancelled',
@@ -40,6 +42,14 @@ const codeOf = async (response: Response): Promise<string> => {
   return typeof code === 'string' ? code : '';
 };
 
+const refused = (
+  why: Refusal,
+  headers = new Headers({ 'cache-control': 'no-store' }),
+): Response => {
+  headers.set('location', `${SIGN_IN_PATH}?why=${why}`);
+  return new Response(null, { status: 303, headers });
+};
+
 /** Both legs carry a one-time handshake, so no cache may keep them. */
 async function toBrowser(response: Response): Promise<Response> {
   const headers = new Headers({ 'cache-control': 'no-store' });
@@ -49,9 +59,17 @@ async function toBrowser(response: Response): Promise<Response> {
     headers.set('location', location);
     return new Response(null, { status: response.status, headers });
   }
-  const why = REFUSALS[await codeOf(response)] ?? 'broken';
-  headers.set('location', `${SIGN_IN_PATH}?why=${why}`);
-  return new Response(null, { status: 303, headers });
+  return refused(REFUSALS[await codeOf(response)] ?? 'broken', headers);
+}
+
+/**
+ * The same way on for the page's script, which posted a token: a form's own redirect to GitHub is
+ * stopped by the browser (`form-action`), and a token in an address would stay in logs.
+ */
+function toScript(way: Response): Response {
+  const headers = new Headers(way.headers);
+  headers.delete('location');
+  return Response.json({ to: way.headers.get('location') }, { headers });
 }
 
 export interface SignInDeps {
@@ -60,6 +78,8 @@ export interface SignInDeps {
   readonly baseUrl: string;
   /** Seals the handshake between the two legs. */
   readonly secret: () => string | undefined;
+  /** Without it nobody is asked whether they are a person. */
+  readonly captcha?: Captcha | undefined;
 }
 
 export function signInRoutes(deps: SignInDeps): readonly Route[] {
@@ -121,15 +141,30 @@ export function signInRoutes(deps: SignInDeps): readonly Route[] {
     return new Response(null, { status: 303, headers });
   };
 
+  const start = async (request: UltimateRequest, ctx: RequestContext): Promise<Response> =>
+    await toBrowser(await legs().start.handle(request.raw, caller(ctx)));
+
   const meta = { auth: 'public', rateLimit: 'sign-in', rateLimitBucket: BUCKET } as const;
+  const { captcha } = deps;
+  const checked = (asks: Captcha): Route => ({
+    method: 'POST',
+    path: START_PATH,
+    meta: { ...meta, name: `auth.${PROVIDER}.checked` },
+    async handler(request, ctx) {
+      const why = await asks.refuses(await request.bodyRaw(), ctx.ip);
+      return toScript(why === null ? await start(request, ctx) : refused(why));
+    },
+  });
+
   return [
     {
       method: 'GET',
       path: START_PATH,
       meta: { ...meta, name: `auth.${PROVIDER}.start` },
-      handler: async (request, ctx) =>
-        await toBrowser(await legs().start.handle(request.raw, caller(ctx))),
+      // A link has no token: whoever follows one is asked on the sign-in page first.
+      handler: captcha === undefined ? start : () => refused('check'),
     },
+    ...(captcha === undefined ? [] : [checked(captcha)]),
     {
       method: 'GET',
       path: CALLBACK_PATH,

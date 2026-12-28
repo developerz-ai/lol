@@ -57,6 +57,8 @@ describe('with Alt and Shift', () => {
     expect(shortcutOf(press('D', held), true)).toEqual({ does: 'split', way: 'column' });
     expect(shortcutOf(press('ArrowUp', held), true)).toEqual({ does: 'move', to: 'up' });
     expect(shortcutOf(press('+', held), true)).toEqual({ does: 'grow', by: 1 });
+    expect(shortcutOf(press('F', held), true)).toEqual({ does: 'files' });
+    expect(shortcutOf(press('Ø', { ...held, code: 'KeyO' }), true)).toEqual({ does: 'file' });
     expect(shortcutOf(press('_', held), true)).toEqual({ does: 'grow', by: -1 });
     // A Mac types another letter then, and it goes by the place of the key.
     expect(shortcutOf(press('ˇ', { ...held, code: 'KeyT' }), true)).toEqual({ does: 'terminal' });
