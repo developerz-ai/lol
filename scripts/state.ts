@@ -77,15 +77,21 @@ export const ago = (ms: number): string => {
   return hours < 48 ? `${hours}h` : `${Math.round(hours / 24)}d`;
 };
 
-/** `runner`, at most `slots` of its commands at a time. */
-export function gated(runner: Runner, slots: number): Runner {
+/**
+ * `runner`, at most `slots` of its commands at a time. Each may take what `left` says when its turn
+ * comes: a limit from when it was asked would begin anew after the wait. With nothing left it is not
+ * started.
+ */
+export function gated(runner: Runner, slots: number, left: () => number): Runner {
   let free = slots;
   const waiting: (() => void)[] = [];
   return async (argv, options) => {
     if (free > 0) free -= 1;
     else await new Promise<void>((resolve) => waiting.push(resolve));
     try {
-      return await runner(argv, options);
+      const timeoutMs = Math.min(options?.timeoutMs ?? Number.POSITIVE_INFINITY, left());
+      if (timeoutMs <= 0) return { code: 124, stdout: '', stderr: '', timedOut: true, ms: 0 };
+      return await runner(argv, { ...options, timeoutMs });
     } finally {
       const next = waiting.shift();
       if (next === undefined) free += 1;
@@ -435,7 +441,7 @@ if (import.meta.main) {
     const root = join(import.meta.dir, '..');
     const started = performance.now();
     const left = (): number => BUDGET_MS - (performance.now() - started);
-    const runner = gated(run, CALLS);
+    const runner = gated(run, CALLS, left);
     const gh = new Gh(runner, root, left);
     return state({
       gh,

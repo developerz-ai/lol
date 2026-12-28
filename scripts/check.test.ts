@@ -6,6 +6,7 @@ import { cpSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } fro
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { type Ctx, clangNote, full, type Stage, scoped, stagesFrom, syntaxOnly } from './check';
+import { installGcc } from './gcc-syntax';
 import { DEPS_RECORD } from './lib/cmake';
 import { EXIT, type ScriptExit } from './lib/exit';
 import { fakeRunner, type Handler } from './lib/fake-runner';
@@ -194,45 +195,104 @@ describe('scoped', () => {
 });
 
 describe('--syntax', () => {
-  /** build/debug as bin/test leaves it when it was built with `cxx`. */
+  const files = ['src/a.cpp', 'src/a.hpp', 'src/new.hpp', 'a.md', 'cmake/pch.hpp'];
+  /** build/debug as bin/test leaves it when it was built with `cxx`: it knows src/a.cpp alone. */
   function built(cxx: string): string {
     const root = mkdtempSync(join(sandbox, 'syntax-'));
-    mkdirSync(join(root, 'build/debug'), { recursive: true });
+    for (const dir of ['build/debug', 'src', 'cmake'])
+      mkdirSync(join(root, dir), { recursive: true });
     writeFileSync(join(root, 'build/debug/CMakeCache.txt'), `CMAKE_CXX_COMPILER:FILEPATH=${cxx}\n`);
     writeFileSync(join(root, 'build/debug', DEPS_RECORD), 'a set\n');
-    for (const f of ['a.cpp', 'a.hpp', 'a.md']) writeFileSync(join(root, f), '');
+    for (const f of files) writeFileSync(join(root, f), '');
+    const file = join(root, 'src/a.cpp');
+    const db = [{ directory: root, file, command: `${cxx} -c ${file}` }];
+    writeFileSync(join(root, 'build/debug/compile_commands.json'), JSON.stringify(db));
     return root;
   }
   const answer: Handler = ([cxx = '', arg]) =>
     arg === '-dumpversion' ? { stdout: /-(\d+)$/.exec(cxx)?.[1] ?? '' } : {};
 
+  /** What a run on `paths` ends with, says, and has the compilers read. */
+  async function syntax(root: string, paths: readonly string[], red = false) {
+    const child: Handler = (argv, o) =>
+      red && argv[1] === 'scripts/gcc-syntax.ts' ? { code: 1 } : answer(argv, o);
+    const { c, calls } = ctx(child, {}, root);
+    const said: string[] = [];
+    const steps = new Steps({
+      script: 'bin/check',
+      root,
+      run: c.run,
+      env: c.env,
+      write: (t) => said.push(t),
+    });
+    const end = await syntaxOnly(
+      { ...c, steps },
+      paths.map((f) => join(root, f)),
+    ).catch((e: ScriptExit) => e);
+    const ran = calls.filter((a) => a[1] === 'scripts/gcc-syntax.ts');
+    return {
+      code: typeof end === 'number' ? end : end.code,
+      why: typeof end === 'number' ? '' : end.message,
+      said: said.join(''),
+      gccs: ran.map((a) => a[2]),
+      read: ran.map((a) => a.slice(4)),
+      builds: new Set(ran.map((a) => a[3])),
+    };
+  }
+
   test("the build's own GCC and the one nearest CI's read the files; nothing builds or queues", async () => {
     // CI's own is the first choice wherever it is: with it here, no other GCC of the machine counts.
     writeFileSync(join(sandbox, 'g++-14'), '#!/bin/sh\nexit 1\n', { mode: 0o755 });
-    const read = async (cxx: string): Promise<string[]> => {
+    const read = async (cxx: string): Promise<(string | undefined)[]> => {
       const root = built(cxx);
-      const { c, calls } = ctx(answer, {}, root);
-      const files = ['a.cpp', 'a.hpp', 'a.md'].map((f) => join(root, f));
-      expect(await syntaxOnly(c, files)).toBe(EXIT.scoped);
-      const ran = calls.filter((a) => !a.includes('-dumpversion'));
-      for (const a of ran)
-        expect(a.slice(3)).toEqual([join(root, 'build/debug'), 'a.cpp', 'a.hpp']);
-      return ran.map((a) => a.slice(0, 3).join(' '));
+      const r = await syntax(root, ['src/a.cpp', 'src/a.hpp', 'a.md']);
+      expect(r.code).toBe(EXIT.scoped);
+      expect(r.said).toContain('2 C++ file(s)');
+      expect(r.builds).toEqual(new Set([join(root, 'build/debug')]));
+      for (const files of r.read) expect(files).toEqual(['src/a.cpp', 'src/a.hpp']);
+      return r.gccs;
     };
-    const by = (gcc: string): string => `bun scripts/gcc-syntax.ts ${gcc}`;
-    expect(await read('/usr/bin/g++-16')).toEqual([by('/usr/bin/g++-16'), by('g++-14')]);
-    expect(await read('/usr/bin/g++-14')).toEqual([by('/usr/bin/g++-14')]);
-    expect(await read('/usr/bin/clang++-19')).toEqual([by('g++-14')]);
+    expect(await read('/usr/bin/g++-16')).toEqual(['/usr/bin/g++-16', 'g++-14']);
+    expect(await read('/usr/bin/g++-14')).toEqual(['/usr/bin/g++-14']);
+    expect(await read('/usr/bin/clang++-19')).toEqual(['g++-14']);
   });
 
-  test('refused without a build to take the flags from; no C++ file is bad usage', async () => {
-    const root = built('/usr/bin/g++-16');
-    const code = (paths: string[]) => syntaxOnly(ctx(answer, {}, root).c, paths).catch((e) => e);
-    expect(await code([join(root, 'a.md')])).toMatchObject({ code: EXIT.usage });
-    rmSync(join(root, 'build'), { recursive: true });
-    const none = (await code([join(root, 'a.cpp')])) as ScriptExit;
-    expect(none.code).toBe(EXIT.refused);
-    expect(none.message).toContain('bin/test');
+  test('a file that no flags are known for is no pass: 75 names it, and the count leaves it out', async () => {
+    const root = built('/usr/bin/g++-14');
+    const some = await syntax(root, ['src/new.hpp', 'cmake/pch.hpp']);
+    expect(some.code).toBe(EXIT.refused);
+    expect(some.why).toContain('cmake/pch.hpp');
+    expect(some.why).not.toContain('new.hpp');
+    expect(some.read).toEqual([['src/new.hpp']]); // included by nothing: read all the same
+    expect(some.said).toContain('1 C++ file(s)');
+    const none = await syntax(root, ['cmake/pch.hpp']);
+    expect({ code: none.code, gccs: none.gccs, said: none.said }).toEqual({
+      code: EXIT.refused,
+      gccs: [],
+      said: '',
+    });
+    // What a compiler refused is the news, not what was not read.
+    expect((await syntax(root, ['src/a.cpp', 'cmake/pch.hpp'], true)).code).toBe(EXIT.red);
+  });
+
+  test('refused without a build to take the flags from, or a GCC; no C++ file is bad usage', async () => {
+    const root = built('/usr/bin/clang++-19');
+    expect((await syntax(root, ['a.md'])).code).toBe(EXIT.usage);
+    const path = process.env['PATH'];
+    try {
+      process.env['PATH'] = join(root, 'src'); // no compiler of this machine
+      const bare = await syntax(root, ['src/a.cpp']);
+      expect(bare).toMatchObject({ code: EXIT.refused, gccs: [] });
+      expect(bare.why).toContain(`--syntax needs a GCC: ${installGcc()}`);
+    } finally {
+      process.env['PATH'] = path;
+    }
+    for (const gone of ['build/debug/compile_commands.json', 'build']) {
+      rmSync(join(root, gone), { recursive: true });
+      const r = await syntax(root, ['src/a.cpp']);
+      expect(r.code).toBe(EXIT.refused);
+      expect(r.why).toContain('bin/test');
+    }
   });
 });
 

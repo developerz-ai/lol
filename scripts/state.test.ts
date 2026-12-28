@@ -4,6 +4,7 @@ import { afterEach, describe, expect, test } from 'bun:test';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import type { Runner } from './lib/exec';
 import { type FakeReply, fakeRunner, line } from './lib/fake-runner';
 import { Gh, type RunRow } from './lib/gh';
 import { type Answer, ago, type Deps, flaky, gated, RedJobs, redAttempts, state } from './state';
@@ -269,15 +270,41 @@ describe('red now and then', () => {
 test('never more commands at once than given, and all of them run', async () => {
   let running = 0;
   let most = 0;
-  const run = gated(async () => {
-    running += 1;
-    most = Math.max(most, running);
-    await Bun.sleep(1);
-    running -= 1;
-    return { code: 0, stdout: '', stderr: '', timedOut: false, ms: 1 };
-  }, 3);
+  const run = gated(
+    async () => {
+      running += 1;
+      most = Math.max(most, running);
+      await Bun.sleep(1);
+      running -= 1;
+      return { code: 0, stdout: '', stderr: '', timedOut: false, ms: 1 };
+    },
+    3,
+    () => 60_000,
+  );
   expect(await Promise.all(Array.from({ length: 10 }, () => run(['x'])))).toHaveLength(10);
   expect(most).toBe(3);
+});
+
+test('a command has the time that is left when its turn comes, not when it was asked', async () => {
+  let clock = 0;
+  const given: (number | undefined)[] = [];
+  const stalled: Runner = async (_argv, o) => {
+    given.push(o?.timeoutMs);
+    clock += Math.min(400, o?.timeoutMs ?? 400);
+    return { code: 0, stdout: '', stderr: '', timedOut: false, ms: 1 };
+  };
+  const run = gated(stalled, 1, () => 1000 - clock);
+  // As Gh asks: each with all of the budget, for they are asked at once.
+  const all = await Promise.all(
+    Array.from({ length: 6 }, () => run(['gh', 'x'], { timeoutMs: 1000 })),
+  );
+  expect(given).toEqual([1000, 600, 200]);
+  expect(clock).toBe(1000);
+  expect(all.map((r) => r.timedOut)).toEqual([false, false, false, true, true, true]);
+  // A caller's shorter limit stands.
+  clock = 0;
+  await run(['gh', 'x'], { timeoutMs: 50 });
+  expect(given.at(-1)).toBe(50);
 });
 
 test('ages', () => {

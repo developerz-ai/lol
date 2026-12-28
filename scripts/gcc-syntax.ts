@@ -18,9 +18,10 @@ import { jobs } from './lib/toolchain';
 
 export const HELP = `Usage: bun scripts/gcc-syntax.ts <g++> <build dir> <file>...
 Checks each .cpp and .hpp (repo-relative) with <g++> -fsyntax-only -Werror, on the build's own flags;
-a header alone, so what it needs and does not include is missing. A new file is read on the flags of
-its neighbours; one with none in the build is named and not checked. Syntax only: a warning that needs the optimizer (maybe-uninitialized,
-null-dereference) is CI's to find, because it differs between GCC's majors.
+a header alone, so what it needs and does not include is missing. A file the build does not know (a new
+one) is read on the flags of the one nearest to it in the tree; where nothing below its top directory
+is built, it is named and not checked. Syntax only: a warning that needs the optimizer
+(maybe-uninitialized, null-dereference) is CI's to find, because it differs between GCC's majors.
 Used by bin/check <paths> and bin/check --syntax <paths>, which picks the compiler and the build dir.
 
 Env:   LOL_JOBS parallel compilers (default: the cores)
@@ -59,6 +60,10 @@ export interface SecondGcc {
   /** Said in the summary instead. */
   readonly note?: string;
 }
+
+/** The line that installs CI's. On a Mac the compiler of the build is a Clang: installCxx's. */
+export const installGcc = (platform: string = process.platform): string =>
+  platform === 'darwin' ? `brew install gcc@${CI_GCC}` : `sudo apt-get install -y g++-${CI_GCC}`;
 
 /** Which GCC reads the change a second time, beside the build's `cxx`. */
 export async function secondGcc(
@@ -112,23 +117,38 @@ export interface Unit {
   readonly entry: CompileEntry;
 }
 
-/** Of files that are compiled alike: those of one directory, and all of src/lol. */
-const family = (file: string): string => (file.startsWith('src/lol/') ? 'src/lol' : dirname(file));
-
-/** The entry of a .cpp the build does not know yet (it was made since): a neighbour's, for it. */
-function borrowed(file: string, db: ReadonlyMap<string, readonly CompileEntry[]>): CompileEntry[] {
+/**
+ * For a file the build does not know (made since, or a header nothing includes): the entry of the one
+ * nearest to it, with this file in its place. Of its own directory, else of the one with which it
+ * shares the most of its path; none when that is not even the top directory.
+ */
+function borrowed(
+  file: string,
+  db: ReadonlyMap<string, readonly CompileEntry[]>,
+): CompileEntry | undefined {
+  const dirs = dirname(file).split('/');
+  let best: { other: string; entry: CompileEntry; shared: number; depth: number } | undefined;
   for (const [other, [entry]] of db) {
-    if (entry === undefined || family(other) !== family(file) || !entry.file.endsWith(other))
-      continue;
-    const own = `${entry.file.slice(0, -other.length)}${file}`;
-    const argv = entry.arguments ?? words(entry.command ?? '');
-    const { directory } = entry;
-    return [{ directory, file: own, arguments: argv.map((a) => (a === entry.file ? own : a)) }];
+    const theirs = dirname(other).split('/');
+    const apart = dirs.findIndex((d, i) => d !== theirs[i]);
+    const [shared, depth] = [apart === -1 ? dirs.length : apart, theirs.length];
+    if (entry === undefined || shared === 0 || !entry.file.endsWith(`/${other}`)) continue;
+    const nearer =
+      best === undefined || shared > best.shared || (shared === best.shared && depth < best.depth);
+    if (nearer) best = { other, entry, shared, depth };
   }
-  return [];
+  if (best === undefined) return undefined;
+  const { other, entry } = best;
+  const own = `${entry.file.slice(0, -other.length)}${file}`;
+  const argv = entry.arguments ?? words(entry.command ?? '');
+  return {
+    directory: entry.directory,
+    file: own,
+    arguments: argv.map((a) => (a === entry.file ? own : a)),
+  };
 }
 
-/** Each file with the flags it is read with; `skipped`: the ones nothing here compiles. */
+/** Each file with the flags it is read with; `skipped`: those for which nothing built has any. */
 export function units(
   files: readonly string[],
   db: ReadonlyMap<string, readonly CompileEntry[]>,
@@ -138,8 +158,7 @@ export function units(
   const skipped: string[] = [];
   for (const file of files) {
     const compiled = file.endsWith('.cpp') ? [file] : includers([file], sources);
-    const entry =
-      compiled.flatMap((f) => db.get(f) ?? [])[0] ?? compiled.flatMap((f) => borrowed(f, db))[0];
+    const entry = compiled.flatMap((f) => db.get(f) ?? [])[0] ?? borrowed(file, db);
     if (entry === undefined) skipped.push(file);
     else found.push({ file, entry });
   }
@@ -188,7 +207,7 @@ if (import.meta.main) {
     if (db === undefined) throw refuse(`gcc-syntax: no compile_commands.json in ${build}`);
     const todo = units(files, db, await new Git(run, root).sources());
     for (const file of todo.skipped)
-      process.stdout.write(`gcc-syntax: nothing built here reads ${file}: not checked\n`);
+      process.stdout.write(`gcc-syntax: nothing built is near ${file}: not checked\n`);
     const refused = await refusals(
       run,
       root,
