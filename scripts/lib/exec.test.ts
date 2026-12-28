@@ -93,8 +93,15 @@ ctypes.CDLL(None).pthread_exit(None)`;
         const result = await run(['python3', '-c', half, file], { timeoutMs: 2000 });
         expect(result.code).toBe(124);
         const pid = readFileSync(file, 'utf8');
-        const tasks = (): number =>
-          existsSync(`/proc/${pid}/task`) ? readdirSync(`/proc/${pid}/task`).length : 0;
+        const tasks = (): number => {
+          try {
+            return readdirSync(`/proc/${pid}/task`).length;
+          } catch (error) {
+            const code = (error as NodeJS.ErrnoException).code ?? '';
+            if (['ENOENT', 'ESRCH'].includes(code)) return 0; // taken, maybe while it was read
+            throw error;
+          }
+        };
         for (let i = 0; i < 40 && tasks() > 1; i += 1) await Bun.sleep(50);
         expect(tasks()).toBeLessThan(2);
       } finally {
