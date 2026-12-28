@@ -20,12 +20,45 @@ const OTHERS = [
 ] as const;
 
 /**
+ * Where the DOCTYPE ends that begins at `from`. `undefined`: it has no end, or declares a word that
+ * stands for elements or for other such words, and then nobody can tell how deep the text is.
+ */
+const afterDoctype = (xml: string, from: number): number | undefined => {
+  let quote = '';
+  let isInside = false;
+  for (let at = from; at < xml.length; at += 1) {
+    const sign = xml[at] ?? '';
+    if (quote !== '') {
+      if (sign === quote) quote = '';
+      else if (isInside && (sign === '<' || sign === '&' || sign === '%')) return undefined;
+      continue;
+    }
+    const other = isInside ? OTHERS.find(([start]) => xml.startsWith(start, at)) : undefined;
+    if (other !== undefined && other[0] !== '<!') {
+      const last = xml.indexOf(other[1], at + other[0].length);
+      if (last < 0) return undefined;
+      at = last + other[1].length - 1;
+    } else if (sign === '"' || sign === "'") quote = sign;
+    else if (sign === '[') isInside = true;
+    else if (sign === ']') isInside = false;
+    else if (sign === '>' && !isInside) return at + 1;
+  }
+  return undefined;
+};
+
+/**
  * Whether more than `most` elements stand in each other. A browser goes up through all that are around
  * one for each that it reads: 5000 of them, and a file of two megabytes takes half a minute.
  */
 export const isDeeper = (xml: string, most: number): boolean => {
   let deep = 0;
   for (let at = xml.indexOf('<'); at >= 0; at = xml.indexOf('<', at)) {
+    if (xml.startsWith('<!DOCTYPE', at)) {
+      const after = afterDoctype(xml, at);
+      if (after === undefined) return true;
+      at = after;
+      continue;
+    }
     const other = OTHERS.find(([start]) => xml.startsWith(start, at));
     if (other !== undefined) {
       const [start, end] = other;

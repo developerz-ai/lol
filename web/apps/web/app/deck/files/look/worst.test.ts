@@ -12,6 +12,10 @@ import { isBounded } from './word/bounds';
 import { plain, plainRules } from './word/sheet';
 import { here, openZip } from './zip';
 
+/** What a browser asks for: without it the part is refused before anybody reads it. */
+const NAMES =
+  'xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing"';
+
 const LENGTHS = [16, 24, 28, 1_000, 60_000, 8 * 1024 * 1024];
 /** Of a machine that has other work as well; each takes some tenths of it. */
 const MOST_MS = 4_000;
@@ -135,13 +139,13 @@ const READERS: Readonly<Record<string, readonly [(text: string) => unknown, ...s
     ':',
   ],
   'a part of a Word file': [
-    (text) => isBounded(`<w:p><w:rFonts w:ascii="${text}"/><w:t>${text}</w:t></w:p>`, 'a'),
+    (text) => isBounded(`<w:p ${NAMES}><w:rFonts w:ascii="${text}"/><w:t>${text}</w:t></w:p>`, 'a'),
     ...['a', ' ', '='],
   ],
   'a link': [(text) => leads('/a/b.md', text), '/', '../', '#', '?', 'a', '.', '\n', ' '],
   'a heading': [slugs(), 'a', ' ', '!', '-', '\u00a0'],
   'how deep it is': [
-    (text) => isDeeper(`<a>${text}`, Infinity),
+    (text) => [isDeeper(`<a>${text}`, Infinity), isDeeper(`<!DOCTYPE a [${text}`, Infinity)],
     ...[
       '<',
       '<a ',
@@ -158,12 +162,15 @@ const READERS: Readonly<Record<string, readonly [(text: string) => unknown, ...s
     ],
   ],
   'elements in each other': [
-    (text) => isBounded(`<w:p>${nested('posOffset', text)}</w:p>`, 'a'),
+    (text) => isBounded(`<w:p ${NAMES}>${nested('posOffset', text)}</w:p>`, 'a'),
     ...['<a/>', '<wp:posOffset/>', '<w:r a="" b="" c="" d=""/>'],
   ],
   'styles in each other': [(text) => workIn(svg(nested('style', text))), '<g/>', '<style/>'],
   'attributes of an element': [
-    (text) => [isBounded(`<w:p ${numbered(text)}/>`, 'a'), workIn(svg(`<g ${numbered(text)}/>`))],
+    (text) => [
+      isBounded(`<w:p ${NAMES} ${numbered(text)}/>`, 'a'),
+      workIn(svg(`<g ${numbered(text)}/>`)),
+    ],
     'a=""',
   ],
   'the end of a zip': [

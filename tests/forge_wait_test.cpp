@@ -512,7 +512,7 @@ json::array checks_of(std::string_view row, int nth) {
 // is merged where it is first named.
 struct Phase {
     std::array<std::string_view, 3> runs;
-    std::vector<std::string> told; // "12: deploy, e2e" or "12: unread", a reminder each
+    std::vector<std::string> told; // "12: deploy, e2e" or "12: unread 13", a reminder each
     std::size_t live = 0;          // watches that go on
 };
 
@@ -564,7 +564,10 @@ struct Story : Merges {
         std::vector<std::string> out;
         for (const auto& text : h.agent.reminders->drain()) {
             if (text.contains(" could not be read ")) {
-                out.push_back(std::format("{}: unread", text.substr(text.find('#') + 1, 2)));
+                const auto commit = text.substr(text.find("--commit ") + 9, 40);
+                out.push_back(std::format("{}: unread {}",
+                                          text.substr(text.find('#') + 1, 2),
+                                          12 + (std::ranges::find(shas, commit) - shas.begin())));
                 continue;
             }
             const auto from = text.find(": ") + 2;
@@ -611,13 +614,13 @@ TEST_CASE("the watch of a merge tells each red job once, and ends when nothing m
          {{{"cd/deploy red", "cd/deploy waits"}, {"12: deploy"}, 0}}},
         {"green on one, while another cannot be read",
          {{{"cd/deploy red", "cd/deploy runs", "cd/deploy runs"}, {}, 3},
-          {{"cd/deploy red", "cd/deploy green", "unreadable"}, {"14: unread"}, 0}}},
+          {{"cd/deploy red", "cd/deploy green", "unreadable"}, {"14: unread 14"}, 0}}},
         {"green there, while its own commit cannot be read any more",
          {{{"cd/deploy red", "cd/deploy runs"}, {}, 2},
-          {{"unreadable", "cd/deploy green"}, {"12: unread"}, 0}}},
+          {{"unreadable", "cd/deploy green"}, {"12: unread 12"}, 0}}},
         {"unreadable there: nobody knows, so it is told",
          {{{"cd/deploy red", "cd/deploy runs"}, {}, 2},
-          {{"cd/deploy red", "unreadable"}, {"12: deploy", "12: unread", "13: unread"}, 0}}},
+          {{"cd/deploy red", "unreadable"}, {"12: deploy", "12: unread 13", "13: unread 13"}, 0}}},
         {"gone there: its workflow was over without it",
          {{{"cd/deploy red", "cd/build runs"}, {}, 2},
           {{"cd/deploy red", "cd/build green"}, {"12: deploy"}, 0}}},

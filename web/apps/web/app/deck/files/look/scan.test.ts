@@ -20,7 +20,21 @@ test('how deep elements stand in each other is seen before a browser reads them'
     [inside('<!--</a></a>--><b></b>'), true],
     [inside('<![CDATA[></a>]]><b></b>'), true],
     [inside('<?a ></a>?><b></b>'), true],
-    [`<!DOCTYPE a [<!ENTITY b "></a></a></a>">]>${inside('<b></b>')}`, true],
+    // A declaration has quotes of its own, and what is in them hides nothing.
+    [`<!DOCTYPE a SYSTEM "x><!--">${inside('<b></b>')}`, true],
+    [`<!DOCTYPE a [<!ATTLIST a b CDATA "x><!--">]>${inside('<b></b>')}`, true],
+    [`<!DOCTYPE a [<!-- ' ]><!-- --><?b "?>]>${inside('<b></b>')}`, true],
+    // A word that stands for elements, or for words that do, however deep it is without them.
+    ['<!DOCTYPE a [<!ENTITY b "<c><c/></c>">]><a>&b;</a>', true],
+    ['<!DOCTYPE a [<!ENTITY b "&#60;c/>">]><a>&b;</a>', true],
+    ['<!DOCTYPE a [<!ENTITY % b "x">', true],
+    // As drawing programs write it.
+    [
+      `<?xml version="1.0"?><!DOCTYPE svg PUBLIC "-//W3C//DTD SVG 1.1//EN" "http://www.w3.org/svg11.dtd" [
+        <!ENTITY ns_svg "http://www.w3.org/2000/svg"> <!-- it's <a> --> <!ELEMENT a ANY>
+      ]>${inside('')}`,
+      false,
+    ],
     // And the other way round.
     [inside('<!--<b>--><![CDATA[<b>]]><?a <b>?><b c="<b>"/>'), false],
     // Not to its end: no browser reads on from there.

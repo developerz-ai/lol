@@ -230,7 +230,8 @@ bool runs(const Check& c) {
 struct Later {
     // nullopt: nobody knows yet what it runs. Too new to have registered it all, or not read.
     std::vector<std::optional<PrFacts>> commits;
-    std::string error; // why one was not read
+    std::string error;  // why one was not read
+    std::string unread; // and which
 };
 
 asio::awaitable<Later> read_later(GhRunner& gh, const MergeWatch& watch, const Merge& merge) {
@@ -250,6 +251,7 @@ asio::awaitable<Later> read_later(GhRunner& gh, const MergeWatch& watch, const M
             commit = std::move(landed->facts);
         } else {
             out.error = std::move(landed.error());
+            out.unread = landing.sha;
         }
     }
     co_return out;
@@ -378,7 +380,7 @@ asio::awaitable<void> watch_loop(GhRunner* gh,
                         merge.base,
                         errors,
                         landed ? later.error : landed.error(),
-                        sha);
+                        landed ? later.unread : sha);
                 }
                 continue;
             }

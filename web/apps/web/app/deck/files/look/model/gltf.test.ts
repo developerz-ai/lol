@@ -82,6 +82,22 @@ test('one that names more files than a page can load is refused, and nothing of 
   expect([page.urls.size, asked]).toEqual([0, []]);
 });
 
+test('what is named again and again is one file, in place or beside it', async () => {
+  using page = aPage();
+  const { source, asked } = aSource('/m/a.gltf', { '/m/a.gltf': '{}', '/m/a.png': 'a' });
+  const images = Array.from({ length: 6000 }, (_, at) => ({
+    uri: at % 2 === 0 ? 'a.png' : 'data:image/png;base64,d29vZA==',
+  }));
+  const file = structuredClone({ images });
+  const beside = await loadBeside({ images }, source);
+  beside.into(file);
+  expect(page.urls.size).toBe(2);
+  expect(new Set(file.images.map(({ uri }) => uri))).toEqual(new Set(page.urls.keys()));
+  expect(new Set(asked.map(({ path }) => path))).toEqual(new Set(['/m/a.png']));
+  beside[Symbol.dispose]();
+  expect(page.urls.size).toBe(0);
+});
+
 test('no other address is asked for a model, whatever is in it', () => {
   const own = 'blob:https://example.com/1';
   expect([own, 'https://example.com/a.png', '/etc/passwd', 'data:,x'].map(ownOnly)).toEqual([

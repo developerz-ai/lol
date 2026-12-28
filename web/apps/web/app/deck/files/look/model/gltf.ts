@@ -64,7 +64,8 @@ export interface Beside extends Disposable {
 }
 
 export const loadBeside = async (gltf: Gltf, source: Source): Promise<Beside> => {
-  if (namedIn(gltf).filter(({ uri }) => uri !== undefined).length > MOST_FILES) {
+  // A picture that is named again is loaded once.
+  if (new Set(namedIn(gltf).flatMap(({ uri }) => uri ?? [])).size > MOST_FILES) {
     throw because('tooLong');
   }
   const made: string[] = [];
@@ -76,13 +77,16 @@ export const loadBeside = async (gltf: Gltf, source: Source): Promise<Beside> =>
   const files = new Map<string, string>();
   let left = MOST_BESIDE;
   const load = async ({ uri = '' }: Named, isNeeded: boolean): Promise<string> => {
+    const known = files.get(uri);
+    if (known !== undefined) return known;
     const type = dataType(uri);
     if (type !== undefined) {
       // Whatever else is called a picture is only bytes.
-      return urlOf(new Blob([dataIn(uri)], { type: isPictureType(type) ? type : '' }));
+      const url = urlOf(new Blob([dataIn(uri)], { type: isPictureType(type) ? type : '' }));
+      files.set(uri, url);
+      return url;
     }
-    const known = files.get(uri);
-    if (known !== undefined || !isName(uri)) return known ?? NOTHING;
+    if (!isName(uri)) return NOTHING;
     try {
       const from = source.beside(plain(uri));
       const size = await from.size();
