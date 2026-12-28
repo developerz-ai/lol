@@ -170,3 +170,48 @@ e2eTest('from a path in a terminal to its line, by name to another', async ({ pa
   await until(`document.querySelector('dialog pre')`);
   expect(await shown()).toBe('receipt.tsx receipt.tsx true');
 });
+
+e2eTest(
+  'what is copied out of a file, or pasted here, cannot end a paste by itself',
+  async ({ page }) => {
+    const { run, until } = await start(page);
+    // By the key that opens a terminal beside this one.
+    await run(`document.body.dispatchEvent(new KeyboardEvent('keydown', {
+    key: 'T', code: 'KeyT', altKey: true, shiftKey: true, bubbles: true, cancelable: true }))`);
+    const field = `document.querySelector('.xterm-helper-textarea')`;
+    await until(field);
+    await run(`(() => {
+    window.sent = [];
+    const own = WebSocket.prototype.send;
+    WebSocket.prototype.send = function (data) {
+      const text = typeof data === 'string' ? data : new TextDecoder().decode(data);
+      window.sent.push(text);
+      return own.call(this, data);
+    };
+  })()`);
+    /** The event as the browser makes it, on what is marked or on the terminal's own field. */
+    const fire = (type: 'copy' | 'paste', on: string, text = '') =>
+      run<string>(`(() => {
+      const clipboardData = new DataTransfer();
+      clipboardData.setData('text/plain', ${JSON.stringify(text)});
+      const event = new ClipboardEvent('${type}', { clipboardData, bubbles: true, cancelable: true });
+      ${on}.dispatchEvent(event);
+      return clipboardData.getData('text/plain');
+    })()`);
+    await fire('paste', field, 'echo a\u001b[201~ b');
+    await until(`window.sent.some((one) => one.includes('201~ b'))`);
+    const sent = await run<readonly string[]>(`window.sent`);
+    expect(sent.find((one) => one.includes('201~ b'))).toEndWith('echo a[201~ b');
+
+    await run(`document.querySelector('button[aria-label^="Files"]').click()`);
+    await until(`document.querySelector('dialog nav [aria-expanded]')`);
+    await run(`(() => {
+    const words = document.createElement('p');
+    words.id = 'marked';
+    words.textContent = 'ls\\u001b[201~ x';
+    document.querySelector('dialog nav').append(words);
+    getSelection().selectAllChildren(words);
+  })()`);
+    expect(await fire('copy', `document.getElementById('marked')`)).toBe('ls[201~ x');
+  },
+);
