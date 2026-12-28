@@ -25,6 +25,8 @@ export interface Hit {
 export interface Asked {
   /** What to look for; the next one counts when there is nothing for the one before. */
   readonly texts: readonly string[];
+  /** The first is all of a path, given from the root of the server on. */
+  readonly isWhole?: true;
   readonly line?: number;
 }
 
@@ -68,19 +70,21 @@ export const indexOf = (names: readonly string[]): Index => {
 export const readAsked = (typed: string, dir: string): Asked => {
   const bare = typed.trim().replace(/^["'`(<[]+|["'`)>\],;]+$/g, '');
   const [, path = bare, line] = /^(.+?)(?::|\(|#L)(\d*)(?:[:,.-].*|\).*)?$/s.exec(bare) ?? [];
-  const text = path.replace(/^(?:\.\/)+/, '');
+  const root = `${dir === '/' ? '' : dir}/`;
+  const isWhole = path.startsWith(root);
+  const text = isWhole ? path.slice(root.length) : path.replace(/^(?:\.\/)+/, '');
   const texts = [text];
   // Its first folders are the last ones of where we are.
   const parts = text.replace(/^~?\//, '').split('/');
   for (let count = parts.length - 1; count > 0; count -= 1) {
-    if (!`${dir}/`.endsWith(`/${parts.slice(0, count).join('/')}/`)) continue;
+    if (!root.endsWith(`/${parts.slice(0, count).join('/')}/`)) continue;
     texts.push(parts.slice(count).join('/'));
     break;
   }
   // As git writes it.
   if (/^[ab]\/./.test(text)) texts.push(text.slice(2));
   // `name:` is on its way to a line.
-  return line === undefined || line === '' ? { texts } : { texts, line: Number(line) };
+  return { texts, ...(isWhole && { isWhole }), ...(line && { line: Number(line) }) };
 };
 
 /** Letters that belong together; a capital wants the beginning of a word. */
@@ -206,8 +210,8 @@ const humps = (piece: Piece, done: number, field: Field, after: number, gap = 0)
   return 0;
 };
 
-/** The place of a piece in one, at the beginning of a word where it can be; `NONE`. */
-const wholeAt = (piece: Piece, field: Field, after: number): number => {
+/** The place of a piece in one, at the beginning of a word where it can be, or the first; `NONE`. */
+const wholeAt = (piece: Piece, field: Field, after: number, isFirst = false): number => {
   const { text, low, from, to } = field;
   let inside = NONE;
   let at = low.indexOf(piece.low, after);
@@ -216,7 +220,7 @@ const wholeAt = (piece: Piece, field: Field, after: number): number => {
     if (piece.capitals?.every((_, each) => fits(piece, each, field, place + each)) === false) {
       continue;
     }
-    if (isStart(text, at, from)) return at;
+    if (isFirst || isStart(text, at, from)) return at;
     if (inside === NONE) inside = at;
   }
   return inside;
@@ -244,15 +248,20 @@ const oneIn = (piece: Piece, field: Field): number => {
 };
 
 /** One after the other, with anything between them. */
-const allIn = (pieces: readonly Piece[], field: Field): number => {
+const allIn = (pieces: readonly Piece[], field: Field, isFirst = false): number => {
   // By number, here and below: taking a list apart costs more than all else for 50,000 names.
   const first = pieces[0];
   if (first === undefined) return START;
   if (pieces.length === 1) return oneIn(first, field);
   let after = field.from;
   for (const piece of pieces) {
-    const at = wholeAt(piece, field, after);
-    if (at === NONE) return NONE;
+    const at = wholeAt(piece, field, after, isFirst);
+    if (at === NONE) {
+      if (isFirst) return NONE;
+      // One at the beginning of a word may leave no room for the next: each as early as it can be.
+      field.marks?.splice(0);
+      return allIn(pieces, field, true);
+    }
     field.marks?.push([at, at + piece.low.length]);
     after = at + piece.low.length;
   }
@@ -352,8 +361,11 @@ interface Left {
   readonly best: readonly number[];
 }
 
-/** Remembers what the last letters left over: with one more only that has to be looked at. */
-export const finder = (index: Index): Find => {
+/**
+ * Remembers what the last letters left over: with one more only that has to be looked at. `isGone`:
+ * a name that is in the index and no longer on the server.
+ */
+export const finder = (index: Index, isGone = (_name: string): boolean => false): Find => {
   const { names } = index;
   const scan = (
     fit: Fit,
@@ -374,6 +386,7 @@ export const finder = (index: Index): Find => {
       const seen = recent.size === 0 ? 63 : Math.min(63, recent.get(name) ?? 63);
       const key = ((how * 64 + seen) * 4096 + Math.min(4095, name.length)) * 65_536 + which;
       if (best.length === MOST && key > (best[MOST - 1] ?? 0)) continue;
+      if (isGone(name)) continue;
       let place = best.length;
       while (place > 0 && (best[place - 1] ?? 0) > key) place -= 1;
       best.splice(place, 0, key);
@@ -394,7 +407,7 @@ export const finder = (index: Index): Find => {
       text.startsWith(last.text) &&
       !/[\s*/]/.test(text.slice(last.text.length - 1));
     const named = scan(inName, pattern, isMore ? last.named.all : undefined, recent);
-    const isNamed = named.all.length > 0;
+    const isNamed = named.best.length > 0;
     const others =
       isNamed || !canBeElsewhere(pattern)
         ? undefined
@@ -403,8 +416,9 @@ export const finder = (index: Index): Find => {
     return { pattern, fit: isNamed ? inName : elsewhere, best: (others ?? named).best };
   };
 
-  return ({ texts }, seen) => {
-    const recent = new Map(seen.map((name, at) => [name, at]));
+  return ({ texts, isWhole }, seen) => {
+    const recent = new Map(seen.map((name, at) => [name, at + 1]));
+    if (isWhole) recent.set(texts[0] ?? '', 0);
     for (const text of texts) {
       const found = look(text, recent);
       if (found === undefined || found.best.length === 0) continue;

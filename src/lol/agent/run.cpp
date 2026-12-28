@@ -442,8 +442,10 @@ constexpr std::string_view kOldProofs = "These proofs are older than the last me
 // The first merge after a proof is as a rule that of the PR it was made on, whose head held its
 // base's tip: it brings nothing the proof had not seen. So the items whose command last passed
 // before two or more of the run's merges, as one gap; none when the gate of one of these PRs passed
-// after them all. Only commands: what a page, a file or GitHub (`gh`) showed is no check that a
-// merge turns red. And only this run's: the log keeps those of the session's goals before it.
+// after them all. GitHub merges, and not this checkout: what passed after the last one counts only
+// where the same agent has pulled since. Only commands: what a page, a file or GitHub (`gh`) showed
+// is no check that a merge turns red. And only this run's: the log keeps those of the session's
+// goals before it.
 std::optional<std::string> old_proofs(const CommandLog& log, std::vector<PrEntry> prs) {
     std::erase_if(prs, [](const PrEntry& pr) { return pr.state != "merged"; });
     const auto merges_since = [&prs](std::chrono::steady_clock::time_point at) {
@@ -457,10 +459,17 @@ std::optional<std::string> old_proofs(const CommandLog& log, std::vector<PrEntry
     if (old.empty()) {
         return std::nullopt;
     }
+    std::set<std::string> pulled; // since the last merge: the agents
     for (const auto& call : log.last(CommandLog::kRecordsKept)) {
         const auto merges = merges_since(call.at);
         if (merges >= 2 || !passed(call)) {
             continue;
+        }
+        if (merges == 0 && call.command.contains("git pull")) {
+            pulled.insert(call.agent);
+        }
+        if (merges == 0 && !pulled.contains(call.agent)) {
+            continue; // one that came up to date in another way costs a round
         }
         if (merges == 0 && std::ranges::any_of(prs, [&](const PrEntry& pr) {
                 return !pr.gate_cmd.empty() && runs_whole(call.command, pr.gate_cmd);

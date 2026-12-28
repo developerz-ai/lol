@@ -43,4 +43,13 @@ test('headings have the addresses GitHub gives them, each its own', () => {
     'more-1',
     'more-2',
   ]);
+  // One that is called as the second of another is the next one, and the second keeps its address.
+  const api = slugs();
+  expect(['API', 'API', 'API-1', 'API', 'API-1'].map(api)).toEqual([
+    'api',
+    'api-1',
+    'api-1-1',
+    'api-2',
+    'api-1-2',
+  ]);
 });

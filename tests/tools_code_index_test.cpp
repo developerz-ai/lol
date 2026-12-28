@@ -395,33 +395,92 @@ TEST_CASE("grep {refs}: a use the graph names beside the proven, and files it do
     CHECK(r.contains(": py/a.py:7,8, web/page.ejs:1; grep "));
 }
 
-TEST_CASE("grep {refs}: lines ulsp counts and does not name are found in the file, or said",
+TEST_CASE("grep {refs}: lines ulsp counts and does not name stay a count, whatever else fits",
           "[tools][code_index][grep][concurrency]") {
     if (no_python()) {
         SKIP("python3 not installed");
     }
     Shop s;
-    const auto cut = [](std::string_view more) {
-        return uses(1,
-                    std::format("src/use.cpp\n  1 calls  function one (src/use.cpp:1) #aa0002  at "
-                                "lines 2, +{} more\n{}",
-                                more,
-                                kNone));
+    // Lines 3, 4 and 7 hold the name behind line 2: a Table's, a Ledger's, and one of nobody knows.
+    s.ulsp.answers({{"relations upsert",
+                     uses(1,
+                          "src/use.cpp\n  1 calls  function one (src/use.cpp:1) #aa0002  at lines "
+                          "2, +3 more\n" +
+                              std::string(kNone))}});
+    CHECK(s.grep({{"refs", "upsert"}}) ==
+          "src/use.cpp\n2:  ledger.upsert(1);\n"
+          "[more uses, not listed: 3 in function `one` (src/use.cpp:1)]\n"
+          "[not told apart: 5 more lines with `upsert` (an import, a comment, another `upsert`, a "
+          "file ulsp does not read): src/ledger.cpp:2, src/table.cpp:2, src/use.cpp:3,4,7; "
+          R"(grep {"pattern":"\\bupsert\\b"}])");
+
+    // One call under an alias is not named, and one comment holds the name.
+    (void)put(s.h.dir,
+              "src/alias.ts",
+              "import { f as g } from './f';\nexport function six() {\n"
+              "  g(1);\n  g(2);\n  g(3);\n  g(4);\n  g(5);\n  g(6);\n}\n// f is called above\n");
+    s.ulsp.answers({{"relations f",
+                     frame("ok",
+                           "2 references within 1 hop",
+                           "subject: function f (src/f.ts:1) #ff0001\n\nsrc/alias.ts\n"
+                           "  1 calls  function six (src/alias.ts:2) #ff0002  at lines 3, 4, 5, 6, "
+                           "7, +1 more\n"
+                           "  1 reads  function six (src/alias.ts:2) #ff0002\n" +
+                               std::string(kNone))}});
+    const auto r = s.grep({{"refs", "f"}});
+    CHECK(r.starts_with("src/alias.ts\n3:  g(1);\n"));
+    CHECK_FALSE(r.contains("\n10:"));
+    CHECK_FALSE(r.contains("\n2:")); // an edge without a line is no use at the function's first
+    CHECK(
+        r.contains("\n[more uses, not listed: 1 in function `six` (src/alias.ts:2), 1 in function "
+                   "`six` (src/alias.ts:2)]\n[not told apart: 2 more lines with `f` "));
+    CHECK(r.contains(": src/alias.ts:1,10; grep "));
+}
+
+TEST_CASE("grep {refs}: an answer about another symbol, or about lines that are gone, is none",
+          "[tools][code_index][grep][concurrency]") {
+    if (no_python()) {
+        SKIP("python3 not installed");
+    }
+    Shop s;
+    const auto at_line = [](int line) {
+        return std::format("src/use.cpp\n  1 calls  function one (src/use.cpp:1) #aa0002  at line "
+                           "{}\n{}",
+                           line,
+                           kNone);
     };
-    // Lines 3, 4 and 7 hold the name behind line 2.
-    s.ulsp.answers({{"relations x.upsert", cut("3")},
-                    {"relations fewer.upsert", cut("1")},
-                    {"relations more.upsert", cut("4")}});
-    const auto all = s.grep({{"refs", "x.upsert"}});
-    CHECK(all.contains("\n4:  ledger.upsert(3);\n7:"));
-    CHECK_FALSE(all.contains("not listed"));
-    // Not as many as it counts: one is another's, or a use under an alias holds no such word.
-    CHECK(s.grep({{"refs", "fewer.upsert"}})
-              .starts_with("src/use.cpp\n2:  ledger.upsert(1);\n"
-                           "[more uses, not listed: 1 in function `one` (src/use.cpp:1)]\n"
-                           "[not told apart: 5 more lines with `upsert` "));
-    CHECK(s.grep({{"refs", "more.upsert"}})
-              .contains("\n[more uses, not listed: 4 in function `one` (src/use.cpp:1)]\n"));
+    const auto of_table =
+        frame("ok",
+              "1 references within 1 hop",
+              "subject: method shop::Table::upsert (src/table.cpp:2) #bb0001\n\n" + at_line(3));
+    s.ulsp.answers({{"relations Ledger::upsert", of_table},
+                    {"relations Table.upsert", of_table},
+                    {"relations src/table.cpp:upsert", of_table},
+                    {"relations upsert", uses(1, at_line(20))}});
+    const json::object ledger{{"refs", "Ledger::upsert"}};
+    CHECK(s.grep(ledger) == s.own(ledger));
+    for (const auto* name : {"Table.upsert", "src/table.cpp:upsert"}) {
+        CHECK(
+            s.grep({{"refs", name}}).starts_with("src/use.cpp\n3:  table.upsert(2);\n[not told "));
+    }
+    // The file is shorter than the line it names.
+    CHECK(s.grep({{"refs", "upsert"}}) == s.own({{"refs", "upsert"}}));
+}
+
+TEST_CASE("grep {refs}: a file whose name starts with two dots is in the tree",
+          "[tools][code_index][grep][concurrency]") {
+    if (no_python()) {
+        SKIP("python3 not installed");
+    }
+    Shop s;
+    (void)put(s.h.dir, "..helpers.cpp", "void help(Ledger& l) { l.upsert(5); }\n");
+    s.ulsp.answers({{"relations upsert",
+                     uses(1,
+                          "..helpers.cpp\n  1 calls  function help (..helpers.cpp:1) #aa0002  at "
+                          "line 1\n" +
+                              std::string(kNone))}});
+    CHECK(s.grep({{"refs", "upsert"}})
+              .contains("..helpers.cpp\n1:void help(Ledger& l) { l.upsert(5); }\n[not told "));
 }
 
 TEST_CASE("grep {refs}: a recorded answer on its own repository, alias and top level in it",
@@ -485,6 +544,17 @@ TEST_CASE("grep {refs}: of several definitions the one used most, the others nam
           "[not told apart: 3 more lines with `upsert` (an import, a comment, another `upsert`, a "
           "file ulsp does not read): src/table.cpp:2, src/use.cpp:3,7; "
           R"(grep {"pattern":"\\bupsert\\b"}])");
+    // The symbol it chose is gone when asked for.
+    s.ulsp.answers(
+        {{"relations upsert",
+          frame("refused",
+                "\"upsert\" names 2 symbols, and this is about one: ask again with its handle",
+                "Candidates:\n"
+                "- method shop::Ledger::upsert (src/ledger.cpp:4) #aa0001, used 9 times\n"
+                "- method shop::Ledger::upsert (src/ledger.cpp:2) #aa0009, used 1 time\n")},
+         {"relations #aa0001", row(2)}});
+    CHECK(s.grep({{"refs", "upsert"}}) == s.own({{"refs", "upsert"}}));
+
     // The nearest names to one it does not know are other names.
     s.ulsp.answers(
         {{"relations Upsert",
@@ -569,6 +639,38 @@ TEST_CASE("grep {refs}: every page of an answer, or none of it",
     CHECK(s.grep({{"refs", "upsert"}}) == s.own({{"refs", "upsert"}}));
     CHECK(s.log == std::vector<std::string>{"ulsp: 1 uses in an answer that counts 2; grep's def "
                                             "and refs come from lol's own index"});
+    s.ulsp.answers({{"relations upsert", page(2, next)}});
+    CHECK(s.grep({{"refs", "upsert"}}) == s.own({{"refs", "upsert"}}));
+    REQUIRE(s.log.size() == 2);
+    CHECK(s.log.back().contains("an answer without its next page"));
+}
+
+TEST_CASE("grep {refs}: the pages of one answer are of one index",
+          "[tools][code_index][grep][concurrency]") {
+    if (no_python()) {
+        SKIP("python3 not installed");
+    }
+    Shop s;
+    // An edit above a use between two pages: the second one repeats the first one's row, and the
+    // two still are as many as it counts.
+    const auto page = [](int epoch, int line, std::string_view next) {
+        return std::format("status: ok\nsummary: 2 references within 1 hop\nindex: epoch {} · "
+                           "pending 0 files\n\n{}src/use.cpp\n  1 calls  function one "
+                           "(src/use.cpp:1) #aa0002  at line {}\n{}\n{}",
+                           epoch,
+                           kSubject,
+                           line,
+                           kNone,
+                           next);
+    };
+    const auto* const next = R"(next: relations {"handle":"upsert","cursor":"p1"})";
+    s.ulsp.answers({{"relations upsert", json::array{page(1, 2, next), page(2, 2, next)}},
+                    {"relations upsert p1", json::array{page(2, 3, ""), page(2, 4, "")}}});
+    CHECK(
+        s.grep({{"refs", "upsert"}})
+            .starts_with("src/use.cpp\n2:  ledger.upsert(1);\n4:  ledger.upsert(3);\n[not told "));
+    CHECK(std::ranges::count(s.ulsp.calls(), "settle") == 2);
+    CHECK(s.log.empty());
 }
 
 TEST_CASE("grep {def}: where ulsp says it is, without what only announces it",

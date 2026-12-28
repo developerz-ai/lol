@@ -265,10 +265,6 @@ describe("changelog", () => {
     released(all, ["v1.0.0"], (line) => said.push(line));
     expect(said).toEqual([]);
   });
-  test("the deploy's checkout has the tags", () => {
-    const { jobs } = Bun.YAML.parse(repoFile(".github/workflows/pages.yml")) as { jobs: { build: { steps: { uses?: string; with?: Record<string, unknown> }[] } } };
-    expect(jobs.build.steps.find((s) => s.uses?.startsWith("actions/checkout@"))?.with).toMatchObject({ "fetch-tags": true });
-  });
   test("a version keeps its address and its release, and the versions are listed", () => {
     const html = changelog([version("1.4.0"), version("1.3.0")]);
     expect([...html.matchAll(/<h2 id="([^"]*)"><a href="([^"]*)">([^<]*)</g)].map((m) => m.slice(1))).toEqual(["1.4.0", "1.3.0"].map((v) => [`v${v}`, `https://github.com/developerz-ai/lol/releases/tag/v${v}`, `lol ${v}`]));

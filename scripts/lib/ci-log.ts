@@ -281,16 +281,16 @@ const CTEST_RED = /^\d+ - (.+) \((?:Failed|Timeout|SEGFAULT|Subprocess aborted)\
 /** What the e2e suite's names begin with in ctest alone (CMakeLists.txt). */
 const CTEST_PREFIX = /^e2e\//;
 
-/** One test, however its name was broken into lines. */
-export const sameTest = (name: string): string => name.replace(/\s+/g, '');
+/** Catch2 breaks a long name at a space, or after one of these inside a word: `on the re-`, `send`. */
+const BROKEN_WORD = /\S[-/\\=&+*]$/;
 
 /**
  * The names of the tests that failed in one job, fed its raw lines in order: ctest's list, Bun's
  * (fail) lines, and from a Catch2 shard, which has no list, the name above each FAILED.
  */
 export class FailedTests {
-  private readonly listed = new Map<string, string>();
-  private readonly shown = new Map<string, string>();
+  private readonly listed = new Set<string>();
+  private readonly shown = new Set<string>();
   private inList = false;
   /** The Catch2 case the log is in, and which part of its block. */
   private block: { name: string; at: 'name' | 'sections' | 'body' } | undefined;
@@ -300,12 +300,12 @@ export class FailedTests {
     const text = line.trim();
     if (this.inList) {
       const red = CTEST_RED.exec(text)?.[1]?.replace(CTEST_PREFIX, '');
-      if (red !== undefined) this.listed.set(sameTest(red), red);
+      if (red !== undefined) this.listed.add(red);
       this.inList = CTEST_ENTRY.test(text);
     }
     if (text === CTEST_HEADER) this.inList = true;
     const bun = BUN_TEST.exec(line);
-    if (bun?.[1] === 'fail' && bun[2] !== undefined) this.listed.set(sameTest(bun[2]), bun[2]);
+    if (bun?.[1] === 'fail' && bun[2] !== undefined) this.listed.add(bun[2]);
     this.followBlock(line, text);
   }
 
@@ -320,16 +320,17 @@ export class FailedTests {
     if (b === undefined || b.at === 'body') {
       if (rule) this.block = { name: '', at: 'name' };
       // Not indented: bin/check's digest of the same lines is, and comes after every block.
-      else if (b !== undefined && CATCH_FAILED.test(line)) this.shown.set(sameTest(b.name), b.name);
+      else if (b !== undefined && CATCH_FAILED.test(line)) this.shown.add(b.name);
     } else if (rule) b.at = 'body';
     else if (/^ {2}\S/.test(line)) b.at = 'sections';
-    else if (b.at === 'name') b.name = `${b.name} ${text}`.trim();
+    else if (b.at === 'name')
+      b.name = `${b.name}${BROKEN_WORD.test(b.name) ? '' : ' '}${text}`.trim();
     // A rule of something else: no name is this long.
     if (this.block !== undefined && this.block.name.length > LINE_CHARS) this.block = undefined;
   }
 
   names(): string[] {
-    return [...(this.listed.size > 0 ? this.listed : this.shown).values()];
+    return [...(this.listed.size > 0 ? this.listed : this.shown)];
   }
 }
 

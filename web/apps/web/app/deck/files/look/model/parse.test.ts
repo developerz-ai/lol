@@ -1,5 +1,6 @@
 import { expect, test } from '@ultimat3/testing';
 import { obj, ply, stl } from '../../../../../../../packages/relay/dev/samples/make';
+import { stillIn } from '../still';
 import { parse, parseAside, serve } from './parse';
 
 const text = (words: string) => new TextEncoder().encode(words).buffer;
@@ -62,16 +63,16 @@ test('it is parsed in a worker, which ends with the answer, with a failure and w
   globalThis.Worker = HereWorker as never;
   try {
     const { signal } = new AbortController();
-    const shapes = await parseAside('obj', obj().buffer, signal);
+    const shapes = await parseAside('obj', obj().buffer, stillIn(signal));
     expect([shapes.length, HereWorker.ended]).toEqual([1, 1]);
-    await expect(parseAside('ply', text('nothing'), signal)).rejects.toThrow();
+    await expect(parseAside('ply', text('nothing'), stillIn(signal))).rejects.toThrow();
     expect(HereWorker.ended).toBe(2);
 
     globalThis.Worker = class extends HereWorker {
       override postMessage(): void {}
     } as never;
     const closing = new AbortController();
-    const never = parseAside('stl', text(''), closing.signal);
+    const never = parseAside('stl', text(''), stillIn(closing.signal));
     closing.abort(new RangeError('closed'));
     await expect(never).rejects.toThrow('closed');
     expect(HereWorker.ended).toBe(3);
@@ -81,7 +82,7 @@ test('it is parsed in a worker, which ends with the answer, with a failure and w
         this.onerror?.();
       }
     } as never;
-    await expect(parseAside('stl', text(''), signal)).rejects.toThrow('stl');
+    await expect(parseAside('stl', text(''), stillIn(signal))).rejects.toThrow('stl');
   } finally {
     globalThis.Worker = before;
   }

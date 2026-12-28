@@ -316,9 +316,6 @@ std::set<ReviewOf> read_words(const json::value& pr, PrFacts& f) {
         }
         const auto login = bot_login(c);
         const auto body = str_at(c, {"body"});
-        if (!login.empty() && by_reviewer(body)) {
-            f.reviewers.insert(login);
-        }
         const auto written = parse_time(str_at(c, {"updatedAt"}));
         // What a bot said about an earlier head says nothing about this one.
         const bool current = !written || !f.head_committed || *written >= *f.head_committed;
@@ -498,7 +495,7 @@ void set_refused_apart(PrFacts& f) {
             c.app == "github-actions") {
             continue;
         }
-        if (!out_of_quota(c.title, f.reviewers.contains(c.app)).empty()) {
+        if (!out_of_quota(c.title).empty()) {
             c.state = CheckState::refused;
         }
     }
@@ -934,7 +931,6 @@ std::expected<PrFacts, std::string> facts_from_json(const json::value& pr) {
     std::set<std::string> rounds;
     for (const std::string_view list : {"latestReviews", "said"}) {
         for (const auto& r : bot_reviews(pr, list)) {
-            f.reviewers.insert(r.login);
             if (no_reviews.contains({r.login, r.oid})) {
                 continue;
             }

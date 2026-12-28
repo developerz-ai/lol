@@ -52,9 +52,9 @@ struct Learned {
 inline constexpr std::size_t kLearnedBytes = 2048;
 
 // `learned` for the end of a worker's first message, or empty when there is nothing in it. Newest
-// first, a line for each entry; what does not fit is left out whole, and counted. The file is named
-// from `cwd`, the worker's, only when it lies below: a worktree has a copy of its own at the path
-// the checkout has it, as its branch began.
+// first, an item for each entry; what does not fit is left out whole, and counted. The file is
+// named from `cwd`, the worker's, only when it lies below: a worktree has a copy of its own at the
+// path the checkout has it, as its branch began.
 [[nodiscard]] std::string learned_block(const Learned& learned, const std::filesystem::path& cwd);
 
 } // namespace lol::agent

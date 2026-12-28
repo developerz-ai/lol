@@ -109,13 +109,14 @@ void run(Rig& rig, const std::vector<boost::json::object>& tasks) {
 Learned some_learned() {
     return {.from = "docs/plans/101-x/status.yml",
             .works = {"one build for all"},
-            .tried_failed = {"a retry by hand", "a lock per file:\n    it starved the writers"}};
+            .tried_failed = {"a retry by hand", "a lock per file:\nit starved the writers"}};
 }
 
 constexpr std::string_view kSome =
     "# What this run learned already (from docs/plans/101-x/status.yml)\n"
     "Tried and failed:\n"
-    "- a lock per file: it starved the writers\n"
+    "- a lock per file:\n"
+    "  it starved the writers\n"
     "- a retry by hand\n"
     "Works:\n"
     "- one build for all";
@@ -197,6 +198,13 @@ TEST_CASE("hive: who reads, plans or advises is not told what others hold for tr
     const auto first = rig.first_messages();
     REQUIRE(first.size() == 5);
     CHECK(std::ranges::none_of(first, [](const auto& text) { return text.contains(kHeading); }));
+    // A repo's own planner writes its plans, and is still one.
+    rig.roles.roles.push_back(role("plan"));
+    auto planner = worker("look");
+    planner["role"] = "plan";
+    planner["files_owned"] = boost::json::array{"docs/plans/**"};
+    run(rig, {planner});
+    CHECK(rig.first_messages().back() == "THE ROLE\n\nlook");
     CHECK(asked.load() == 0);
 
     auto porter = worker("port it");

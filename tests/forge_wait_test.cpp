@@ -118,7 +118,14 @@ using Work = lol::tools::Reminders::Work;
 constexpr std::string_view kMerge = "0123456789abcdef0123456789abcdef01234567";
 constexpr std::string_view kSecond = "fedcba9876543210fedcba9876543210fedcba98";
 
-json::object job(std::string_view name, std::string_view conclusion, int run = 77) {
+// Its workflow has its own name, unless `workflow` says another.
+json::object job(std::string_view name,
+                 std::string_view conclusion,
+                 int run = 77,
+                 std::string_view workflow = {}) {
+    if (workflow.empty()) {
+        workflow = name;
+    }
     const bool over = !conclusion.empty();
     return {{"__typename", "CheckRun"},
             {"name", name},
@@ -129,7 +136,7 @@ json::object job(std::string_view name, std::string_view conclusion, int run = 7
             {"databaseId", run * 10},
             {"checkSuite",
              {{"app", {{"slug", "github-actions"}}},
-              {"workflowRun", {{"databaseId", run}, {"workflow", {{"name", name}}}}}}},
+              {"workflowRun", {{"databaseId", run}, {"workflow", {{"name", workflow}}}}}}},
             {"steps", {{"totalCount", 3}}}};
 }
 
@@ -141,17 +148,21 @@ std::string landed(json::array checks, std::string_view tip = kMerge) {
                                       {"conclusion", c.at("conclusion")},
                                       {"workflowRun", c.at("checkSuite").at("workflowRun")}});
     }
-    return json::serialize(
-        json::object{{"data",
-                      {{"repository",
-                        {{"ref", {{"target", {{"oid", tip}}}}},
-                         {"object",
-                          {{"committedDate", "2026-12-14T10:05:00Z"},
-                           {"checkSuites", {{"nodes", std::move(suites)}}},
-                           {"statusCheckRollup",
-                            {{"contexts",
-                              {{"pageInfo", {{"hasNextPage", false}, {"endCursor", nullptr}}},
-                               {"nodes", std::move(checks)}}}}}}}}}}}});
+    // In steps: as one literal, ten levels deep, it kept clang-tidy busy for minutes.
+    json::object contexts{{"pageInfo", {{"hasNextPage", false}, {"endCursor", nullptr}}}};
+    contexts["nodes"] = std::move(checks);
+    json::object rollup;
+    rollup["contexts"] = std::move(contexts);
+    json::object commit{{"committedDate", "2026-12-14T10:05:00Z"}};
+    commit["checkSuites"] = json::object{{"nodes", std::move(suites)}};
+    commit["statusCheckRollup"] = std::move(rollup);
+    json::object repository{{"ref", {{"target", {{"oid", tip}}}}}};
+    repository["object"] = std::move(commit);
+    json::object data;
+    data["repository"] = std::move(repository);
+    json::object answer;
+    answer["data"] = std::move(data);
+    return json::serialize(answer);
 }
 
 struct Merges : WaitHarness {
@@ -162,12 +173,17 @@ struct Merges : WaitHarness {
     }
 
     // As GitHub has it now: green and open, or merged as `merge_sha`.
-    void is(int pr, std::string_view state, std::string_view merge_sha, std::string_view at) {
+    void is(int pr,
+            std::string_view state,
+            std::string_view merge_sha,
+            std::string_view at,
+            std::string_view base = "main") {
         auto v = json::parse(gh_fixture("status_green.json"));
         auto& o = v.at("data").at("repository").at("pullRequest").as_object();
         o["number"] = pr;
         o["url"] = std::format("https://github.com/acme/widget/pull/{}", pr);
         o["state"] = state;
+        o["baseRefName"] = base;
         const json::object merged{{"state", state},
                                   {"mergeCommit", {{"oid", merge_sha}}},
                                   {"mergedAt", at},
@@ -183,8 +199,11 @@ struct Merges : WaitHarness {
     }
 
     // Open and green; it becomes `merge_sha` once it is merged.
-    void ready(int pr, std::string_view merge_sha, std::string_view at = "2026-12-14T10:05:00Z") {
-        is(pr, "OPEN", merge_sha, at);
+    void ready(int pr,
+               std::string_view merge_sha,
+               std::string_view at = "2026-12-14T10:05:00Z",
+               std::string_view base = "main") {
+        is(pr, "OPEN", merge_sha, at, base);
         gh.reset({std::format("pr view {}", pr)},
                  {.exit_code = 0,
                   .out = json::serialize(json::object{{"state", "MERGED"},
@@ -383,32 +402,57 @@ TEST_CASE("the older of two merges still reports what the newer one does not run
     Merges m;
     m.looks(1min);
     m.ready(13, kSecond, "2026-12-14T10:06:00Z");
-    m.then({job("deploy", "")});
+    m.then({job("deploy", "", 77, "ci")});
     std::size_t reminders = 0;
     SECTION("its deploy: the newer one touched other paths") {
         m.then({job("docs", "SUCCESS", 79)}, kSecond, kSecond);
         reminders = 1;
     }
     SECTION("nothing: the newer one deploys as well, and that is the result that counts") {
-        m.then({job("deploy", "SUCCESS", 79)}, kSecond, kSecond);
+        m.then({job("deploy", "SUCCESS", 79, "ci")}, kSecond, kSecond);
     }
-    SECTION("nothing: the newer one's deploy still runs") {
-        m.then({job("deploy", "", 79)}, kSecond, kSecond);
-        m.then({job("deploy", "", 79)}, kSecond, kSecond);
-        m.then({job("deploy", "", 79)}, kSecond, kSecond);
-        m.then({job("deploy", "", 79)}, kSecond, kSecond);
-        m.then({job("deploy", "SUCCESS", 79)}, kSecond, kSecond);
+    SECTION("its deploy: the newer one runs another job of that workflow only") {
+        m.then({job("build", "SUCCESS", 79, "ci")}, kSecond, kSecond);
+        reminders = 1;
+    }
+    SECTION("its deploy: the newer one skipped it") {
+        m.then({job("build", "SUCCESS", 79, "ci"), job("deploy", "SKIPPED", 79, "ci")},
+               kSecond,
+               kSecond);
+        reminders = 1;
+    }
+    SECTION("nothing: the newer one's deploy still runs, or is still to come") {
+        const std::string_view running = GENERATE("deploy", "build");
+        for (int look = 0; look < 6; ++look) {
+            m.then({job(running, "", 79, "ci")}, kSecond, kSecond);
+        }
+        m.then({job("build", "SUCCESS", 79, "ci"), job("deploy", "SUCCESS", 79, "ci")},
+               kSecond,
+               kSecond);
     }
     (void)m.merge(12);
     (void)m.merge(13);
-    m.gh.reset({std::format("sha={}", kMerge)},
-               {.exit_code = 0, .out = landed({job("deploy", "FAILURE")}, kSecond), .err = {}});
+    m.gh.reset(
+        {std::format("sha={}", kMerge)},
+        {.exit_code = 0, .out = landed({job("deploy", "FAILURE", 77, "ci")}, kSecond), .err = {}});
     const auto got = m.told();
     REQUIRE(got.size() == reminders);
     if (reminders > 0) {
         CHECK(got[0].starts_with(
             "PR #12 is merged, and main is red at its merge commit 012345678: deploy."));
     }
+}
+
+TEST_CASE("one commit that two branches got is watched on both", "[tools][forge][concurrency]") {
+    Merges m;
+    m.gh.on({"compare/release..."}, {.exit_code = 0, .out = "0\n", .err = {}});
+    m.ready(13, kMerge, "2026-12-14T10:06:00Z", "release");
+    m.then({job("deploy", "")});
+    CHECK(m.merge(12).contains("runs on main now"));
+    CHECK(m.merge(13).contains("runs on release now"));
+    CHECK(m.held(Work::merged) == 2);
+    m.gh.state().stop_waits();
+    CHECK(m.told().empty());
 }
 
 TEST_CASE("three merges are watched at a time, the newest ones", "[tools][forge][concurrency]") {

@@ -1,5 +1,6 @@
 #include "lol/app/transcript.hpp"
 
+#include "lol/agent/files.hpp"
 #include "lol/app/redact.hpp"
 #include "lol/app/stored_history.hpp"
 #include "lol/provider/message.hpp"
@@ -175,33 +176,36 @@ std::string file_name(std::string_view agent) {
     return out;
 }
 
-// Takes the place of whatever is at `path`. An agent may have linked a file of the user's there,
-// and write_private goes through a link: so it writes beside, and the rename puts that in the
-// link's place.
+// Takes the place of whatever is at `path`. An agent may have linked a file of the user's there, or
+// at any name beside it: the text goes to a new file, made there and nowhere a link leads, and the
+// rename puts that in the link's place.
 std::expected<void, std::string> put(const std::filesystem::path& path, std::string_view text) {
-    auto beside = path;
-    beside += ".new";
-    if (auto written = tools::write_private(beside, text); !written) {
-        return written;
-    }
+    const auto dir = path.parent_path();
     std::error_code ec;
-    std::filesystem::rename(beside, path, ec);
+    if (!std::filesystem::is_directory(dir, ec)) { // made again, nobody would delete it
+        return std::unexpected(std::format("{} is gone", dir.string()));
+    }
+    const auto beside = agent::create_private_unique(dir, {}, ".new", text);
+    if (!beside) {
+        return std::unexpected(beside.error());
+    }
+    std::filesystem::rename(*beside, path, ec);
     if (ec) {
         std::error_code gone; // else it goes with the scratchpad
-        std::filesystem::remove(beside, gone);
+        std::filesystem::remove(*beside, gone);
         return std::unexpected(std::format("{}: {}", path.string(), ec.message()));
     }
     return {};
 }
 
-// What put() left at `path`, empty when it is gone or something else took its place: what the
-// agents do in the scratchpad is theirs.
-std::string text_at(const std::filesystem::path& path) {
-    std::error_code ec;
-    if (!std::filesystem::is_regular_file(std::filesystem::symlink_status(path, ec))) {
+// What `path` has, when it is still the file that was `written` there. Empty when it is gone or
+// another one, linked there or moved: what that says was never replaced by a summary.
+std::string text_at(const std::filesystem::path& path, const tools::FileStamp& written) {
+    const auto file = tools::MappedFile::open(path);
+    if (!file || file->stamp().dev != written.dev || file->stamp().ino != written.ino) {
         return {};
     }
-    return tools::read_file(path).value_or("");
+    return file->copy(0, file->size()).value_or("");
 }
 
 } // namespace
@@ -256,7 +260,7 @@ std::expected<std::string, std::string> Transcript::add(std::string_view agent,
                               .file = std::format("history-{}-{}.txt", ++files_, file_name(agent))};
     const auto path = scratchpad_ / mine.file;
     // A key that lol learned since is masked in what the file has, too.
-    auto before = there ? scrub_text(scrubber, text_at(path)) : std::string{};
+    auto before = there ? scrub_text(scrubber, text_at(path, mine.written)) : std::string{};
     if (const auto head = about(kAgentBytes); before.starts_with(head)) {
         before.erase(0, head.size());
     }
@@ -268,6 +272,7 @@ std::expected<std::string, std::string> Transcript::add(std::string_view agent,
     if (auto written = put(path, std::move(pages).file(kAgentBytes)); !written) {
         return std::unexpected(std::move(written.error()));
     }
+    mine.written = tools::stamp_of(path).value_or(tools::FileStamp{});
     auto named = std::format("{} in your scratchpad", mine.file);
     if (there) {
         agents_.erase(known);

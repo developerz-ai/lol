@@ -13,29 +13,26 @@ namespace lol::agent {
 
 namespace {
 
-// Each run of whitespace and control characters as one space: an entry is one line of a list.
-std::string one_line(std::string_view text) {
-    std::string out;
+// `text` as an item of a list, its lines kept (a snippet is none without them) under the dash. No
+// other control character but a tab gets through.
+std::string item(std::string_view text) {
+    std::string out = "- ";
     for (const char c : text) {
-        const auto u = static_cast<unsigned char>(c);
-        if (std::isspace(u) == 0 && std::iscntrl(u) == 0) {
-            out += c;
-        } else if (!out.empty() && out.back() != ' ') {
-            out += ' ';
+        if (c == '\n') {
+            out += "\n  ";
+        } else {
+            out += c != '\t' && std::iscntrl(static_cast<unsigned char>(c)) != 0 ? ' ' : c;
         }
     }
-    if (out.ends_with(' ')) {
-        out.pop_back();
-    }
-    return out;
+    return out + '\n';
 }
 
-// `entries` as lines, the newest first; those that say nothing are none.
+// `entries` as items, the newest first; those that say nothing are none.
 std::vector<std::string> newest_first(const std::vector<std::string>& entries) {
     std::vector<std::string> out;
     for (const auto& entry : entries | std::views::reverse) {
-        if (const auto text = one_line(entry); !text.empty()) {
-            out.push_back(std::format("- {}\n", text));
+        if (const auto text = trim_chars(entry, " \t\r\n"); !text.empty()) {
+            out.push_back(item(text));
         }
     }
     return out;

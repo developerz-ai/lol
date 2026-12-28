@@ -129,6 +129,14 @@ test('only what shows something is made, with nothing on it that loads or runs',
   expect(make({ tagName: 'img', src: 'https://example.com/who.png' }).attributes).toEqual({
     alt: 'Picture',
   });
+  // The library sets the address of a picture later: one from the file, and never a drawing.
+  const image = make({ tagName: 'img' });
+  for (const src of [null, 'https://example.com/a.png', 'data:image/svg+xml;base64,PHN2Zz4=']) {
+    image.src = src;
+    expect(image.attributes).toEqual({ alt: 'Picture' });
+  }
+  image.src = 'data:image/png;base64,AA==';
+  expect(image.attributes.src).toBe('data:image/png;base64,AA==');
   const some = make({ tagName: '#fragment', children: ['a', 'b'] });
   expect([some.textContent, css]).toEqual(['ab', []]);
 

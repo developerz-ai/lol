@@ -4,7 +4,8 @@
 [[ -f $1 ]] || exit 3
 # Opened once, so all of this is about one file, whatever takes its name meanwhile.
 { exec 3<"$1"; } 2>/dev/null || exit 4
-now() { stat -Lc '%s %i-%.9Y' /dev/fd/3; }
+# The last number is of its last change, which nobody can put back as `touch` does the one before.
+now() { stat -Lc '%s %d-%i-%.9Y-%.9Z' /dev/fd/3; }
 
 was=$(now) || exit 1
 [[ -z $4 || ${was#* } == "$4" ]] || exit 11

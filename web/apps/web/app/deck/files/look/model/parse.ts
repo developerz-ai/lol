@@ -1,6 +1,7 @@
 // STL, OBJ and PLY into lists of numbers, in a worker: a scan has millions of corners, and a terminal
 // beside it must not wait for them. The worker is this very script: it knows its own address.
 import type { BufferGeometry, Mesh, Object3D } from 'three';
+import type { Still } from '../still';
 
 export type Format = 'stl' | 'obj' | 'ply';
 
@@ -99,28 +100,27 @@ export const serve = (scope: Scope): void => {
   };
 };
 
-/** In a worker of its own, which ends with the answer or with `signal`. */
-export const parseAside = (
+/** In a worker of its own, which ends with the answer or with the window. */
+export const parseAside = async (
   format: Format,
   bytes: ArrayBuffer,
-  signal: AbortSignal,
-): Promise<readonly Shape[]> =>
-  new Promise((resolve, reject) => {
-    const worker = new Worker(import.meta.url, { type: 'module' });
-    const end = (act: () => void) => () => {
-      worker.terminate();
-      act();
-    };
-    signal.addEventListener(
-      'abort',
-      end(() => reject(signal.reason)),
-      { once: true },
+  still: Still,
+): Promise<readonly Shape[]> => {
+  const worker = new Worker(import.meta.url, { type: 'module' });
+  try {
+    return await still(
+      new Promise((resolve, reject) => {
+        const fail = (): void => reject(new RangeError(format));
+        worker.onerror = fail;
+        worker.onmessage = ({ data }: MessageEvent<Told>) =>
+          'shapes' in data ? resolve(data.shapes) : fail();
+        worker.postMessage({ format, bytes } satisfies Asked, [bytes]);
+      }),
     );
-    worker.onerror = end(() => reject(new RangeError(format)));
-    worker.onmessage = ({ data }: MessageEvent<Told>) =>
-      end(() => ('shapes' in data ? resolve(data.shapes) : reject(new RangeError(format))))();
-    worker.postMessage({ format, bytes } satisfies Asked, [bytes]);
-  });
+  } finally {
+    worker.terminate();
+  }
+};
 
 if ('WorkerGlobalScope' in globalThis && !('document' in globalThis)) {
   serve(globalThis as unknown as Scope);

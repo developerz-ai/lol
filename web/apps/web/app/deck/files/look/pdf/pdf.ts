@@ -11,6 +11,8 @@ import { PdfPage, POINT } from './page';
 import { partsOf } from './range';
 
 const MOST = 512 * 1024 * 1024;
+/** Each has a box from the start: ten thousand are there in less than a second. */
+const MOST_PAGES = 20_000;
 const PART = 128 * 1024;
 /** Drawn before it is seen, so that nobody scrolls into white. */
 const NEAR = '800px 0px';
@@ -59,11 +61,10 @@ const load = async () => {
 };
 
 const drawn = async ([stage, hooks]: Parameters<Viewer>, loads: typeof load): Promise<Shown> => {
-  const { source, signal, t } = stage;
+  const { source, signal, still, t } = stage;
   const size = await source.size();
   if (size > MOST) throw because('tooBig', { most: `${MOST / 1024 ** 2} MB` });
-  const [{ library, workerText }, head] = await Promise.all([loads(), source.head()]);
-  signal.throwIfAborted();
+  const [{ library, workerText }, head] = await still(Promise.all([loads(), source.head()]));
   const { getDocument, PDFDataRangeTransport, TextLayer, VerbosityLevel } = library;
   const { worker, stop } = startWorker(library, workerText);
   const range = partsOf(new PDFDataRangeTransport(size, head), source, (error) => {
@@ -84,12 +85,19 @@ const drawn = async ([stage, hooks]: Parameters<Viewer>, loads: typeof load): Pr
     BinaryDataFactory: Extras,
     verbosity: VerbosityLevel.ERRORS,
   });
-  signal.addEventListener('abort', stop);
-  let made: PDFDocumentProxy;
-  try {
-    made = await task.promise;
-  } catch (error) {
+  const end = (): void => {
+    void task.destroy();
+    // Not after that: a worker that is busy with a page answers late, or never.
     stop();
+  };
+  let made: PDFDocumentProxy;
+  let first: { readonly width: number; readonly height: number };
+  try {
+    made = await still(task.promise);
+    if (made.numPages > MOST_PAGES) throw because('tooLong');
+    first = (await still(made.getPage(1))).getViewport({ scale: 1 });
+  } catch (error) {
+    end();
     throw (error as Error).name === 'PasswordException' ? because('locked') : error;
   }
 
@@ -109,7 +117,6 @@ const drawn = async ([stage, hooks]: Parameters<Viewer>, loads: typeof load): Pr
           ),
       }),
   );
-  const first = (await pages[0]?.read())?.getViewport({ scale: 1 }) ?? { width: 612, height: 792 };
   for (const page of pages) page.sized(first);
   column.append(...pages.map(({ el }) => el));
   stage.el.append(scroller);
@@ -183,8 +190,7 @@ const drawn = async ([stage, hooks]: Parameters<Viewer>, loads: typeof load): Pr
       scale.stop();
       clearTimeout(later);
       for (const page of near) page.clear();
-      signal.removeEventListener('abort', stop);
-      void task.destroy().finally(stop);
+      end();
     },
   };
 };

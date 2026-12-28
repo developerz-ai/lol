@@ -131,7 +131,9 @@ export const scriptedFiles = (ready: () => void, home: string): Files => {
       return { bytes: part, size: bytes.length, stamp: `1-${bytes.length}` };
     },
     write: async (path, text, stamp) => {
-      if (stampOf(await textOf(path)) !== stamp) {
+      const was = await textOf(path);
+      // Another save may have gone through while this one read it.
+      if (stampOf(kept.get(path) ?? was) !== stamp) {
         throw refuse('changed', 'The file has changed on the server meanwhile.');
       }
       kept.set(path, text);

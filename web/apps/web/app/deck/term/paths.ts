@@ -9,7 +9,7 @@ export interface PathSpan {
   readonly end: number;
   readonly path: string;
   /** Without git's `a/` or `b/`, for when there is no such folder. */
-  readonly or?: string;
+  readonly or?: string | undefined;
   readonly line?: number;
   readonly column?: number;
 }
@@ -101,10 +101,10 @@ const spanOf = (
   end: number,
   path: string,
   { length, ...at }: ReturnType<typeof lineIn>,
-): PathSpan => {
-  const or = /^[abciow]\/(.+)$/s.exec(path)?.[1];
-  return { start, end: end + length, path, ...(or === undefined ? {} : { or }), ...at };
-};
+): PathSpan => ({ start, end: end + length, path, ...at });
+
+/** Only here git puts a letter before each path; elsewhere it is a folder. */
+const DIFF = /^[^\p{L}\p{N}+-]*(?:diff --git|---|\+\+\+|Binary files) /u;
 
 const quotedIn = (text: string): readonly PathSpan[] =>
   [...text.matchAll(QUOTED)].flatMap(({ index, 2: path = '' }) => {
@@ -144,5 +144,7 @@ export const pathsIn = (line: string): readonly PathSpan[] => {
     const start = index + (lead === 1 ? 1 : 0);
     return [spanOf(start, index + whole.length, path, at)];
   });
-  return [...quoted, ...found].toSorted((a, b) => a.start - b.start);
+  const all = [...quoted, ...found].toSorted((a, b) => a.start - b.start);
+  if (!DIFF.test(text)) return all;
+  return all.map((span) => ({ ...span, or: /^[abciow]\/(.+)$/s.exec(span.path)?.[1] }));
 };

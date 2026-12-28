@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'bun:test';
 import { ScriptExit } from './exit';
-import { fakeRunner, line, reviewLines } from './fake-runner';
+import { type FakeReply, fakeRunner, line, reviewLines } from './fake-runner';
 import { actionsJob, Gh, withRepo } from './gh';
 
 describe('Gh', () => {
@@ -278,6 +278,31 @@ describe('Gh', () => {
   });
 });
 
+describe('latestRelease', () => {
+  const asking = (reply: FakeReply) => {
+    const fake = fakeRunner(() => reply);
+    return { gh: new Gh(fake.run, '.', undefined, 'acme/app'), calls: fake.calls };
+  };
+
+  test("the repo's own that it was made for, however many came after it", async () => {
+    const last = { tagName: 'v1.0.0', publishedAt: '2026-12-01T00:00:00Z' };
+    const { gh, calls } = asking({ stdout: JSON.stringify(last) });
+    expect(await gh.latestRelease()).toEqual(last);
+    expect(line(calls[0] ?? [])).toStartWith('gh api repos/acme/app/releases/latest ');
+  });
+
+  test('none yet is an answer; a failed read is not', async () => {
+    const none = asking({
+      code: 1,
+      stdout: '{"message":"Not Found"}',
+      stderr: 'gh: Not Found (HTTP 404)',
+    });
+    expect(await none.gh.latestRelease()).toBeUndefined();
+    const down = asking({ code: 1, stderr: 'gh: Bad Gateway (HTTP 502)' });
+    await expect(down.gh.latestRelease()).rejects.toThrow('HTTP 502');
+  });
+});
+
 describe('withRepo', () => {
   test('no repo: the command as is, gh finds the repo from its cwd', () => {
     expect(withRepo(['pr', 'view', '7'], undefined)).toEqual(['pr', 'view', '7']);
@@ -298,6 +323,12 @@ describe('withRepo', () => {
       'acme/app',
     ]);
     expect(withRepo(['run', 'rerun', '9', '--failed'], 'acme/app').slice(-2)).toEqual([
+      '--repo',
+      'acme/app',
+    ]);
+    expect(withRepo(['issue', 'list'], 'acme/app')).toEqual([
+      'issue',
+      'list',
       '--repo',
       'acme/app',
     ]);

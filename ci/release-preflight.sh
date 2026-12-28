@@ -25,7 +25,11 @@ git merge-base --is-ancestor "$sha" origin/main ||
     fail "$sha is not on main: tag a commit of main"
 notes=$(sh "$(dirname "$0")/release-notes.sh" "$tag" 2>&1) || fail "$notes"
 last=$(git describe --tags --abbrev=0 --exclude '*-*' "$tag^" 2>/dev/null || true)
-breaks=$(git log -E --grep='^[a-z]+(\([^)]*\))?!: ' --grep='^BREAKING[ -]CHANGE: ' --format='%h %s' "${last:+$last..}$tag")
+# A subject with a `!`, or the footer. A body may quote such a subject: `git log --grep` reads both.
+breaks=$({
+    git log --format='%h %s' "${last:+$last..}$tag" | grep -E '^[0-9a-f]+ [a-z]+(\([^)]*\))?!: ' || true
+    git log -E --grep='^BREAKING[ -]CHANGE: ' --format='%h %s' "${last:+$last..}$tag"
+} | sort -u)
 if [ -n "$breaks" ]; then
     case $notes in
     '**Breaking:**'*) ;;

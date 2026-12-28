@@ -152,6 +152,23 @@ test('the letters that were typed are marked in the name', () => {
   ]);
 });
 
+test('a path from the root of the server is that file, also when a folder is called as this one', () => {
+  const find = finder(indexOf(['repo/src/main.ts', 'src/main.ts']));
+  // Also when the other one was seen lately.
+  const first = (typed: string) => find(readAsked(typed, '/repo'), ['repo/src/main.ts'])[0];
+  expect(first('/repo/src/main.ts:4')).toEqual({ name: 'src/main.ts', marks: [[0, 7]] });
+  expect(first('repo/src/main.ts')?.name).toBe('repo/src/main.ts');
+  expect(first('/repo/repo/src/main.ts')?.name).toBe('repo/src/main.ts');
+  expect(find(readAsked('/repo/src/mai', '/repo'), [])[0]?.name).toBe('src/main.ts');
+});
+
+test('words fit wherever they stand in their order, not only at the beginning of one', () => {
+  const find = finder(indexOf(['xfoobar-foo.ts', 'bar-foo.ts']));
+  expect(find(readAsked('foo bar', DIR), [])).toEqual([
+    ...[{ name: 'xfoobar-foo.ts', marks: [[1, 4] as const, [4, 7] as const] }],
+  ]);
+});
+
 test('a letter more only takes rows away, and what is left stands as if nothing was typed before', () => {
   const find = finder(index);
   const steps = (word: string): readonly (readonly string[])[] =>
@@ -211,7 +228,8 @@ test('fifty thousand files take a moment for each letter, whatever the names are
   const middle = times.toSorted((a, b) => a - b)[Math.floor(times.length / 2)] ?? 0;
   // Measured 3 ms on 2026-12-28; a machine that does ten things at once is slower.
   expect(middle).toBeLessThan(25);
-  const same = indexOf([`${'a-'.repeat(200)}b.ts`]);
+  // Every letter is in it, and in no order that fits.
+  const same = indexOf([`c${'a-'.repeat(200)}.ts`]);
   const start = performance.now();
   expect(finder(same)({ texts: [`${'a'.repeat(60)}c`] }, [])).toEqual([]);
   expect(performance.now() - start).toBeLessThan(50);

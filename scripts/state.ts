@@ -14,7 +14,7 @@ import {
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { onlyFlags, parseArgs } from './lib/args';
-import { Causes, FailedTests, sameTest, saysNothing } from './lib/ci-log';
+import { Causes, FailedTests, saysNothing } from './lib/ci-log';
 import { type Runner, run } from './lib/exec';
 import { EXIT, main, usage } from './lib/exit';
 import { Gh, needGh, type RunRow } from './lib/gh';
@@ -106,7 +106,7 @@ export function gated(runner: Runner, slots: number, left: () => number): Runner
  */
 export class RedJobs {
   /** Of the rules that read a log: a change to them reads the logs again. */
-  private static readonly VERSION = 1;
+  private static readonly VERSION = 2;
   private readonly kept: Readonly<Record<string, readonly RedJob[]>>;
   private readonly asked = new Map<string, Promise<readonly RedJob[]>>();
   private readonly read: Record<string, readonly RedJob[]> = {};
@@ -197,8 +197,7 @@ const onMain = (r: RunRow): boolean => r.branch === 'main' && r.event !== 'pull_
 export function flaky(reds: readonly Red[]): Flaky[] {
   const byTest = new Map<string, Red[]>();
   for (const r of reds) {
-    const key = sameTest(r.test);
-    byTest.set(key, [...(byTest.get(key) ?? []), r]);
+    byTest.set(r.test, [...(byTest.get(r.test) ?? []), r]);
   }
   return [...byTest.values()]
     .filter(
@@ -286,12 +285,17 @@ async function nightly({ gh, red, now }: Deps): Promise<string[]> {
   const runs = await gh.runRows('workflows/ci.yml/runs?event=schedule&per_page=20');
   const done = runs.filter((r) => r.status === 'completed');
   const [last] = done;
-  if (last === undefined) return ['none yet → gh workflow run ci.yml'];
+  const [newest] = runs;
+  const since: string[] = [];
+  if (newest !== undefined && newest.status !== 'completed')
+    since.push(
+      `the newest is ${newest.status.replace('_', ' ')}, for ${ago(now() - Date.parse(newest.at))} → gh run watch ${newest.id}`,
+    );
+  if (last === undefined) return since.length > 0 ? since : ['none yet → gh workflow run ci.yml'];
   const age = now() - Date.parse(last.at);
   const when = `${ago(age)} ago, at ${last.head.slice(0, 7)}`;
-  const late =
-    age > NIGHTLY_LATE_MS && runs[0] === last ? ['none since → gh workflow run ci.yml'] : [];
-  if (last.conclusion === 'success') return [`green, ${when}`, ...late];
+  if (age > NIGHTLY_LATE_MS && newest === last) since.push('none since → gh workflow run ci.yml');
+  if (last.conclusion === 'success') return [`green, ${when}`, ...since];
   const green = done.findIndex((r) => r.conclusion === 'success');
   const nights = green === -1 ? done.length : green;
   const jobs = await red
@@ -305,7 +309,7 @@ async function nightly({ gh, red, now }: Deps): Promise<string[]> {
       ),
       showRun(last, last.attempt),
     ),
-    ...late,
+    ...since,
   ];
 }
 
@@ -424,7 +428,11 @@ export async function state(deps: Deps): Promise<number> {
   });
   // In the order of PARTS, each as soon as it and those before it are known.
   for (const part of parts) deps.write(await part);
-  deps.red.save();
+  try {
+    deps.red.save();
+  } catch (error) {
+    deps.write(`cache    not kept, so the next call reads the logs again: ${firstLine(error)}\n`);
+  }
   return answered === 0 ? EXIT.red : EXIT.ok;
 }
 

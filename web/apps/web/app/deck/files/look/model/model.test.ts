@@ -1,5 +1,6 @@
 // Models over the real library, on a graphics card that draws nothing.
 import { expect, test } from '@ultimat3/testing';
+import type { Camera } from 'three';
 import {
   glb,
   gltf,
@@ -14,7 +15,12 @@ import { loadKit } from './kit';
 import { modelBy } from './model';
 import { serve } from './parse';
 
-const card = { drawn: 0, lost: 0, sizes: [] as (readonly [number, number])[] };
+const card = {
+  drawn: 0,
+  lost: 0,
+  sizes: [] as (readonly [number, number])[],
+  camera: undefined as Camera | undefined,
+};
 
 const kit = async () => ({
   ...(await loadKit()),
@@ -26,8 +32,9 @@ const kit = async () => ({
   } as never,
   rendererFor: () =>
     ({
-      render: () => {
+      render: (_: unknown, camera: Camera) => {
         card.drawn += 1;
+        card.camera = camera;
       },
       setPixelRatio: () => undefined,
       setSize: (width: number, height: number) => card.sizes.push([width, height]),
@@ -40,6 +47,10 @@ const kit = async () => ({
 
 /** Parses in this thread. */
 class HereWorker {
+  static made = 0;
+  constructor() {
+    HereWorker.made += 1;
+  }
   onmessage: ((event: { readonly data: unknown }) => void) | null = null;
   postMessage(data: never): void {
     const scope: Parameters<typeof serve>[0] = {
@@ -110,6 +121,8 @@ test('one at a time has the graphics card, and gives it back once', async () => 
   const first = await shown('/m/ring.stl');
   const second = await shown('/m/scan.ply');
   expect([card.lost, second.told.facts]).toEqual([1, '5.6K points']);
+  // The one before is told, so that its window says so and asks the card for nothing more.
+  expect(first.told.failures.map((error) => toldIn(error).reason)).toEqual(['noGraphics']);
   first.shown.dispose();
   expect(card.lost).toBe(1);
   second.canvas.clientWidth = 200;
@@ -127,6 +140,31 @@ test('one at a time has the graphics card, and gives it back once', async () => 
   expect(second.told.failures.map((error) => toldIn(error).reason)).toEqual(['noGraphics']);
   second.shown.dispose();
   expect([card.lost, now.watching()]).toEqual([2, 0]);
+});
+
+test('closed while the last of its parts comes, it starts no worker', async () => {
+  using now = page();
+  const { stage, hooks, close } = aStage('/m/ring.stl', FILES);
+  HereWorker.made = 0;
+  const closing = { ...stage, progress: (got: number, of: number) => got === of && close() };
+  const thrown = await modelBy(kit)(closing as typeof stage, hooks).catch(
+    (error: unknown) => error,
+  );
+  expect([(thrown as Error).name, HereWorker.made, now.watching()]).toEqual(['AbortError', 0, 0]);
+});
+
+test('all of it is in sight at first, also a tower', async () => {
+  using _ = page();
+  const tower = 'v 0 -9 0\nv 0 9 0\nv 0.1 9 0\nf 1 2 3\n';
+  const it = await shown('/m/tower.obj', { '/m/tower.obj': tower });
+  const { Vector3 } = await import('three');
+  const camera = card.camera ?? expect.unreachable('not drawn');
+  camera.updateMatrixWorld();
+  for (const end of [-9, 9]) {
+    const { x, y } = new Vector3(0, end, 0).project(camera);
+    expect(Math.max(Math.abs(x), Math.abs(y))).toBeLessThan(1);
+  }
+  it.shown.dispose();
 });
 
 test('files beside it come from the server, an address on the net is not asked', async () => {

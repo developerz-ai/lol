@@ -58,6 +58,19 @@ test('a file that is another one meanwhile, or shorter, is refused', async () =>
   expect(await why(cut.read(1000, 100_000))).toBe('changed');
 });
 
+test('when one part fails no other is asked for', async () => {
+  const { read, asked } = answering({ '/a.bin': LARGE });
+  const short: LookProps['read'] = async (path, part) =>
+    read(path, asked.length === 1 ? { ...part, length: part.length - 1 } : part);
+  const { signal } = new AbortController();
+  const source = new Source('/a.bin', { read: short, lane: new Lane(), signal });
+  await source.size();
+  expect(await why(source.read(0, 700_000))).toBe('changed');
+  await Bun.sleep(5);
+  // The first bytes, the short one, and the one that was on its way beside it.
+  expect(asked).toHaveLength(3);
+});
+
 test('a line that was cut is asked again, a file that is not there is not', async () => {
   const { read } = answering({ '/a': 'there' });
   const waits: number[] = [];

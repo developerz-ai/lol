@@ -762,7 +762,8 @@ struct Manager::Impl : std::enable_shared_from_this<Manager::Impl> {
         co_return out;
     }
 
-    // The server code_server() asks (caller holds mu).
+    // The server code_server() asks (caller holds mu). One that is up and says another name, or
+    // none, is not it, whatever its command.
     Server* ulsp_locked() {
         for (auto& [name, s] : servers) {
             if (s.state == State::ready && s.says == kUlsp) {
@@ -770,8 +771,8 @@ struct Manager::Impl : std::enable_shared_from_this<Manager::Impl> {
             }
         }
         for (auto& [name, s] : servers) {
-            if (s.config.skip_reason.empty() && (s.says.empty() || s.says == kUlsp) &&
-                starts_ulsp(s.config, options.ulsp)) {
+            if (s.state != State::ready && s.config.skip_reason.empty() &&
+                (s.says.empty() || s.says == kUlsp) && starts_ulsp(s.config, options.ulsp)) {
                 return &s;
             }
         }
@@ -794,18 +795,18 @@ struct Manager::Impl : std::enable_shared_from_this<Manager::Impl> {
         self->spawn(pending);
         co_await self->wait_connect(name, until);
         const std::scoped_lock lock(self->mu);
-        const auto it = self->servers.find(name);
-        if (it == self->servers.end()) {
+        // Chosen anew: the handshake may have given another name, and the config may be another.
+        const auto* s = self->stopped ? nullptr : self->ulsp_locked();
+        if (s == nullptr) {
             co_return std::nullopt;
         }
-        const auto& s = it->second;
-        if (s.state == State::connecting) {
+        if (s->state == State::connecting) {
             co_return std::unexpected(std::string("still starting"));
         }
-        if (s.state != State::ready) {
-            co_return std::unexpected(self->state_of(s));
+        if (s->state != State::ready) {
+            co_return std::unexpected(self->state_of(*s));
         }
-        co_return CodeServer{.id = s.id, .tools = s.tools};
+        co_return CodeServer{.id = s->id, .tools = s->tools};
     }
 
     static asio::awaitable<std::expected<json::value, std::string>>

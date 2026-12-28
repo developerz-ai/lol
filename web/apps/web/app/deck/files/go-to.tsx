@@ -62,16 +62,16 @@ export function GoTo(props: {
       .map(([path]) => path.slice(inFolder(props.dir, '').length));
     return [...new Set([...props.seen, ...changed])];
   });
-  const find = createMemo(() => finder(props.names.index() ?? indexOf(some())));
-  const isGone = ({ name }: Hit): boolean =>
+  const isGone = (name: string): boolean =>
     props.marks.get(inFolder(props.dir, name))?.state === 'gone';
+  const find = createMemo(() => finder(props.names.index() ?? indexOf(some()), isGone));
   const hits = createMemo((): readonly Hit[] => {
     if (!isOpen()) return [];
     if (isEmpty())
       return some()
         .slice(0, 50)
         .map((name) => ({ name, marks: [] }));
-    return find()(asked(), props.seen).filter((hit) => !isGone(hit));
+    return find()(asked(), props.seen);
   });
   const picked = (): number => Math.min(at(), hits().length - 1);
   createEffect(picked, (row) => {

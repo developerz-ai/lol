@@ -21,6 +21,7 @@ import { Lane } from './lane';
 import { lookOf } from './looks';
 import { sniff } from './sniff';
 import { Source } from './source';
+import { stillIn } from './still';
 import { styles } from './styles.gen';
 import type { Shown } from './viewer';
 import { VIEWERS } from './viewers';
@@ -41,6 +42,9 @@ const ARROWS: Readonly<Record<string, readonly [number, number]>> = {
   ArrowUp: [0, -1],
   ArrowDown: [0, 1],
 };
+
+/** What a viewer says of a file that is not of its kind; what else it says is worth reading. */
+const UNREAD: ReadonlySet<string | undefined> = new Set(['broken', 'notPlayed']);
 
 const LINE = 60;
 /** What a key does to a page that is read. */
@@ -91,16 +95,17 @@ export function Look(props: LookProps): JSX.Element {
       setState((now) => (now.is === 'loading' && !signal.aborted ? { ...now, said: true } : now));
     }, QUIET_MS);
     const source = sourceFor(signal);
+    const still = stillIn(signal);
     try {
       // The script of the viewer and the first of the file come side by side.
-      const [draw, all] = await Promise.all([VIEWERS[kind](), source.size()]);
-      signal.throwIfAborted();
+      const [draw, all] = await still(Promise.all([VIEWERS[kind](), source.size()]));
       setSize(all);
       const drawn = await draw(
         {
           el: place,
           source,
           signal,
+          still,
           t,
           percent: (share) => percent(t.locale, share * 100),
           facts: setFacts,
@@ -118,7 +123,7 @@ export function Look(props: LookProps): JSX.Element {
       // Before it is said to be damaged: it may be text that is called something else.
       const isText =
         onText !== undefined &&
-        toldIn(error).problem === undefined &&
+        UNREAD.has(toldIn(error).reason) &&
         (await source.head().then(sniff, () => undefined))?.is === 'text';
       if (signal.aborted) return;
       if (isText) onText?.();

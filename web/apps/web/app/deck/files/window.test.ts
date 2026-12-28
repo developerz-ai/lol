@@ -270,6 +270,26 @@ const windows = (it: Driver): void => {
     expect(it.text('dialog [role="listbox"]')).toBe('No file is called that');
   });
 
+  test('a file that is gone hides none that fit less well', async () => {
+    const dir = '/home/me/store';
+    await open({ dir });
+    const path = `${dir}/store.ts`;
+    it.stage().answer('files.changed', () => ({
+      files: [{ path, name: 'store.ts', state: 'gone' }],
+      more: false,
+    }));
+    it.stage().answer('files.names', () => ({
+      names: ['store.ts', 'store/index.ts'],
+      more: false,
+    }));
+    await close();
+    it.stage().nav.open({ name: 'files', box: box(), of: ID, dir });
+    await it.until(() => it.text('dialog').includes('store.ts'));
+    await look('store');
+    await it.until(() => hits().length > 0);
+    expect(hits()).toEqual(['store/index.ts']);
+  });
+
   test('the names are read when somebody looks for one: once a window, and not to look at files', async () => {
     const dir = '/home/me/fresh';
     const reads = (): number =>

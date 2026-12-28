@@ -11,17 +11,21 @@ export const createNames = (deck: Pick<Deck, 'call'>, box: DeckId, dir: Accessor
   /** Rises with each list that came. */
   const [came, setCame] = createSignal(0);
   const [whys, setWhys] = createSignal<ReadonlyMap<string, Problem>>(new Map());
-  const asked = new Set<string>();
+  /** Folders this window has asked for, and whether the answer has come. */
+  const asked = new Map<string, boolean>();
   const list = createMemo(() => {
     came();
     return nameLists.of(box, dir());
   });
   const read = (): void => {
     const from = untrack(dir);
-    if (asked.has(from)) return;
-    asked.add(from);
+    const hasCome = asked.get(from);
+    // Names of other folders may have taken the place of these.
+    if (hasCome === false || (hasCome && nameLists.of(box, from))) return;
+    asked.set(from, false);
     deck.call(box, 'files.names', { box, dir: from }).then(
       ({ names, more }) => {
+        asked.set(from, true);
         nameLists.keep(box, from, { names: names.slice(0, MOST_NAMES), more });
         setCame((count) => count + 1);
       },

@@ -181,6 +181,10 @@ Frame parse_frame(std::string_view text) {
             out.summary = *summary;
         } else if (const auto index = field("index: "); index && !out.fresh) {
             out.fresh = index->contains(" pending 0 files") && !index->contains("not reconciled");
+            constexpr std::string_view kEpoch = "epoch ";
+            if (index->starts_with(kEpoch)) {
+                out.epoch = number_at(index->substr(kEpoch.size())).value_or(0);
+            }
         } else if (auto next = field("next: ")) {
             constexpr std::string_view kCursor = R"("cursor":")";
             if (const auto at = next->find(kCursor); at != std::string_view::npos) {
@@ -304,6 +308,7 @@ constexpr std::int64_t kRowsAPage = 200;
 constexpr std::int64_t kFoundAPage = 100;
 constexpr std::size_t kMostFound = 1'000; // definitions of one name: more than anybody reads
 constexpr std::size_t kMostOverloads = 8;
+constexpr std::string_view kNoPage = "an answer without its next page";
 
 // Which of `params` the tool `name` does not take, "" when it takes them all.
 std::string lacks(const std::vector<mcp::ToolDef>& tools,
@@ -359,6 +364,13 @@ std::int64_t left_ms(Clock::time_point until) {
 // One function written with several signatures: the one who asks for its uses means them all.
 bool overloads(const ulsp::Symbol& a, const ulsp::Symbol& b) {
     return a.name == b.name && a.path == b.path;
+}
+
+// `symbol` is what was asked for, by its name or its file (`src/pick.ts:pick`), and not the nearest
+// thing to it: `BOB` for `bob`.
+bool meant(std::string_view asked, const ulsp::Symbol& symbol) {
+    return ulsp::names(asked, symbol.name) ||
+           ulsp::names(asked, std::format("{}:{}", symbol.path, ulsp::last_name(symbol.name)));
 }
 
 // Another checkout inside this one, a copy of every file: lol searches none from here.
@@ -419,8 +431,8 @@ asio::awaitable<std::optional<CodeIndex::Answer>> CodeIndex::lookup(Question que
         missed(question.repo, {.why = std::format("another version than lol knows: {}", lack)});
         co_return std::nullopt;
     }
-    const Asking to{.server = id, .repo = question.repo, .until = until};
     for (;;) {
+        Asking to{.server = id, .repo = question.repo, .until = until};
         // Its watcher hears of an edit a moment after the edit: `settle` ends once every file on
         // disk is in. A file written meanwhile, by another agent, makes the answer one to repeat.
         std::optional<Miss> miss;
@@ -446,7 +458,7 @@ asio::awaitable<std::optional<CodeIndex::Answer>> CodeIndex::lookup(Question que
     }
 }
 
-CodeIndex::Got<CodeIndex::Answer> CodeIndex::answer(const Asking& to, const Question& question) {
+CodeIndex::Got<CodeIndex::Answer> CodeIndex::answer(Asking& to, const Question& question) {
     Answer out;
     if (!question.uses) {
         auto found = co_await search(to, question.name);
@@ -466,7 +478,7 @@ CodeIndex::Got<CodeIndex::Answer> CodeIndex::answer(const Asking& to, const Ques
     co_return out;
 }
 
-CodeIndex::Got<CodeIndex::Uses> CodeIndex::all_uses(const Asking& to, const Question& question) {
+CodeIndex::Got<CodeIndex::Uses> CodeIndex::all_uses(Asking& to, const Question& question) {
     auto first = co_await relations(to, question.name, question.enough);
     if (!first) {
         co_return std::unexpected(std::move(first.error()));
@@ -479,10 +491,8 @@ CodeIndex::Got<CodeIndex::Uses> CodeIndex::all_uses(const Asking& to, const Ques
         std::ranges::move(more.hints, std::back_inserter(out.hints));
     };
     auto& namesakes = first->namesakes;
-    // For a name it does not know ulsp takes the nearest one: `BOB` for `bob`.
     const auto other = [&question](const ulsp::Symbol& symbol) {
-        return elsewhere(symbol.path) ||
-               ulsp::last_name(symbol.name) != ulsp::last_name(question.name);
+        return elsewhere(symbol.path) || !meant(question.name, symbol);
     };
     std::erase_if(namesakes, [&other](const ulsp::Namesake& n) { return other(n.symbol); });
     if (first->subject && other(*first->subject)) {
@@ -516,13 +526,16 @@ CodeIndex::Got<CodeIndex::Uses> CodeIndex::all_uses(const Asking& to, const Ques
         if (!more) {
             co_return std::unexpected(std::move(more.error()));
         }
+        if (!more->subject) {
+            co_return std::unexpected(Miss{.why = "it does not know a symbol it has just named"});
+        }
         add(*more);
     }
     co_return out;
 }
 
 CodeIndex::Got<ulsp::Relations>
-CodeIndex::relations(const Asking& to, std::string symbol, std::size_t enough) {
+CodeIndex::relations(Asking& to, std::string symbol, std::size_t enough) {
     ulsp::Relations out;
     std::string cursor;
     std::set<std::string> seen;
@@ -540,6 +553,9 @@ CodeIndex::relations(const Asking& to, std::string symbol, std::size_t enough) {
         }
         const auto frame = ulsp::parse_frame(*text);
         if (frame.status == "not_found") {
+            if (!cursor.empty()) {
+                co_return std::unexpected(Miss{.why = std::string(kNoPage)});
+            }
             co_return out;
         }
         auto page = ulsp::parse_relations(frame);
@@ -563,8 +579,7 @@ CodeIndex::relations(const Asking& to, std::string symbol, std::size_t enough) {
     co_return out;
 }
 
-CodeIndex::Got<std::vector<ulsp::Symbol>> CodeIndex::search(const Asking& to,
-                                                            const std::string& name) {
+CodeIndex::Got<std::vector<ulsp::Symbol>> CodeIndex::search(Asking& to, const std::string& name) {
     std::vector<ulsp::Symbol> out;
     std::string cursor;
     for (;;) {
@@ -577,6 +592,9 @@ CodeIndex::Got<std::vector<ulsp::Symbol>> CodeIndex::search(const Asking& to,
             co_return std::unexpected(text.error());
         }
         const auto frame = ulsp::parse_frame(*text);
+        if (frame.status == "not_found" && !cursor.empty()) {
+            co_return std::unexpected(Miss{.why = std::string(kNoPage)});
+        }
         const auto before = out.size();
         for (auto& symbol : ulsp::parse_search(frame)) {
             // A namespace is opened in every file, and a heading of a document defines nothing.
@@ -595,7 +613,7 @@ CodeIndex::Got<std::vector<ulsp::Symbol>> CodeIndex::search(const Asking& to,
     }
 }
 
-CodeIndex::Got<std::string> CodeIndex::ask(const Asking& to, std::string tool, json::object args) {
+CodeIndex::Got<std::string> CodeIndex::ask(Asking& to, std::string tool, json::object args) {
     args["projectPath"] = to.repo;
     const auto result =
         co_await servers_.call(to.server, tool, std::move(args), Tier::main, to.until);
@@ -621,6 +639,15 @@ CodeIndex::Got<std::string> CodeIndex::ask(const Asking& to, std::string tool, j
     if (!frame.fresh) {
         co_return std::unexpected(
             Miss{.why = "its index is behind the files", .kind = Miss::Kind::behind});
+    }
+    // `settle` moves the index on. A page behind an edit repeats rows and drops others, and the
+    // count of them all still fits.
+    if (tool != kSettle && to.epoch.value_or(frame.epoch) != frame.epoch) {
+        co_return std::unexpected(
+            Miss{.why = "its index changed within an answer", .kind = Miss::Kind::behind});
+    }
+    if (tool != kSettle) {
+        to.epoch = frame.epoch;
     }
     co_return text;
 }

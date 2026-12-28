@@ -381,7 +381,10 @@ TEST_CASE("transcript: a link at its name is replaced, and what it names stays a
         linked("history-1-worker.txt", hard);
         REQUIRE(k.transcript.add("worker", {user("SECOND")}, scrubber()));
         CHECK(read_file(notes) == "THE-USER'S");
-        CHECK(read_file(k.dir / "history-1-worker.txt").contains("SECOND"));
+        const auto worker = read_file(k.dir / "history-1-worker.txt");
+        CHECK(worker.contains("SECOND"));
+        // Failure first: what the hard link named was taken for the file's own older messages.
+        CHECK_FALSE(worker.contains("THE-USER'S"));
         for (const auto* name : {"history.txt", "history-1-worker.txt"}) {
             struct stat st{};
             REQUIRE(::lstat((k.dir / name).c_str(), &st) == 0);
@@ -393,8 +396,21 @@ TEST_CASE("transcript: a link at its name is replaced, and what it names stays a
     fs::remove(k.dir / "history.txt");
     fs::create_directories(k.dir / "history.txt" / "mine");
     CHECK_FALSE(k.transcript.write(k.rows(), scrubber()));
-    CHECK_FALSE(fs::exists(k.dir / "history.txt.new"));
+    CHECK_FALSE(fs::exists(k.dir / ".new-1.txt"));
     CHECK(fs::exists(k.dir / "history.txt" / "mine"));
+    fs::remove_all(k.dir / "history.txt");
+
+    // Nor is a link followed where the new text is written first. Failure first: that was always
+    // the same name, and a link there had the user's file written over.
+    for (const auto* name : {"history.txt.new", "history-1-worker.txt.new", ".new-1.txt"}) {
+        fs::create_symlink(notes, k.dir / name);
+    }
+    REQUIRE(k.transcript.write(k.rows(), scrubber()));
+    REQUIRE(k.transcript.add("worker", {user("THIRD")}, scrubber()));
+    CHECK(read_file(notes) == "THE-USER'S");
+    CHECK(k.file().contains("NEEDLE"));
+    CHECK(read_file(k.dir / "history-1-worker.txt").contains("THIRD"));
+    CHECK(fs::is_symlink(k.dir / ".new-1.txt"));
 }
 
 TEST_CASE("transcript: a key learned later is masked in what a subagent's file has already",

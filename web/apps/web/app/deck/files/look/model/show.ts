@@ -93,11 +93,14 @@ export interface ViewInput {
   readonly lost: () => void;
 }
 
-/** A page may have few of these at once, and one is enough: the last one goes when a new one comes. */
-let alive: (() => void) | undefined;
+/**
+ * A page may have few of these at once, and one is enough: the last one goes when a new one comes, and
+ * is told that the card is no longer its.
+ */
+let alive: { readonly retire: () => void } | undefined;
 
 export const viewOf = (input: ViewInput): View => {
-  alive?.();
+  alive?.retire();
   const { kit, canvas, object } = input;
   const { Box3, DirectionalLight, Group, OrbitControls, PerspectiveCamera, PMREMGenerator } = kit;
   const { RoomEnvironment, Scene, Sphere } = kit;
@@ -129,7 +132,7 @@ export const viewOf = (input: ViewInput): View => {
   const away = (): number => {
     const half = (VIEW / 2) * (Math.PI / 180);
     // The narrower side of the window counts.
-    return (0.88 * large) / Math.sin(Math.atan(Math.tan(half) * Math.min(1, camera.aspect)));
+    return large / Math.sin(Math.atan(Math.tan(half) * Math.min(1, camera.aspect)));
   };
   const draw = (): void => {
     renderer.render(scene, camera);
@@ -159,7 +162,7 @@ export const viewOf = (input: ViewInput): View => {
     isFitted = false;
   });
   const dispose = (): void => {
-    if (alive !== dispose) return;
+    if (alive !== mine) return;
     alive = undefined;
     canvas.removeEventListener('webglcontextlost', lost);
     controls.dispose();
@@ -169,7 +172,13 @@ export const viewOf = (input: ViewInput): View => {
     renderer.dispose();
     renderer.forceContextLoss();
   };
-  alive = dispose;
+  const mine = {
+    retire: () => {
+      dispose();
+      input.lost();
+    },
+  };
+  alive = mine;
   return {
     turn: (x, y) => {
       isFitted = false;

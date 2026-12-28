@@ -4,6 +4,7 @@ import { allowHost } from '@ultimat3/testing';
 import type { Snapshot } from '@web/protocol';
 import { TestPage } from '../src/testing/world';
 import { type FakeOptions, startFake } from './fake-relay';
+import { scriptedFiles } from './files';
 import { Lol } from './lol';
 import { lolTerminal, shellTerminal } from './shell';
 
@@ -358,6 +359,17 @@ test('files: a small repo in each folder, and a save that meets another one', as
   expect([names.includes('refund.ts'), names.includes('README.md'), more]).toEqual([
     ...[true, false, false],
   ]);
+});
+
+test('of two saves at the same time one is refused', async () => {
+  const files = scriptedFiles(() => {}, '/home/me');
+  const path = '/home/me/workspace/acme/api/src/change.ts';
+  const { stamp } = await files.read(path);
+  const saves = await Promise.allSettled(
+    ['one', 'two'].map((text) => files.write(path, text, stamp)),
+  );
+  expect(saves.map(({ status }) => status)).toEqual(['fulfilled', 'rejected']);
+  expect((await files.read(path)).text).toBe('one');
 });
 
 test('a file goes up in parts', async () => {

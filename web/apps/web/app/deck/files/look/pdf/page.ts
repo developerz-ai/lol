@@ -34,6 +34,8 @@ export class PdfPage {
   #page: Promise<PDFPageProxy> | undefined;
   #drawn: Drawn | undefined;
   #task: RenderTask | undefined;
+  /** The last drawing that was begun; none any more once the page is out of sight. */
+  #turn: object | undefined;
   #words: TextLayer | undefined;
   #shown = new AbortController();
 
@@ -58,7 +60,10 @@ export class PdfPage {
   async draw(zoom: number): Promise<void> {
     if (this.#drawn?.scale === zoom) return;
     this.#task?.cancel();
+    const turn = {};
+    this.#turn = turn;
     const page = await this.read();
+    if (this.#turn !== turn) return;
     const whole = page.getViewport({ scale: 1 });
     this.sized(whole);
     const sharp = Math.min(
@@ -72,7 +77,7 @@ export class PdfPage {
     const task = page.render({ canvas, viewport });
     this.#task = task;
     await task.promise;
-    if (this.#task !== task) return; // out of sight by now
+    if (this.#turn !== turn) return;
     this.#letGo();
     this.#drawn = { scale: zoom, canvas };
     this.el.prepend(canvas);
@@ -139,6 +144,7 @@ export class PdfPage {
 
   /** It is far from what is in sight. */
   clear(): void {
+    this.#turn = undefined;
     this.#task?.cancel();
     this.#task = undefined;
     this.#words?.cancel();

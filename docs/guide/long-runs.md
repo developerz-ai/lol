@@ -10,7 +10,7 @@ Start a big task with `/goal`, leave, come back in two days. The run ends when a
 | a key expired | runs the key's command again, if it has one | with a plain key: put in a new one, `lol -c` |
 | no credit left (402), and no word on when it is back | ends, with the reason | top up, `lol -c` |
 | the laptop slept | goes on when it wakes | nothing |
-| the conversation outgrows the model | [sums up the older part](#long-histories), and can still look up all of it | nothing |
+| the conversation outgrows the model | [sums up the older part](#long-histories), and can still search it | nothing |
 | a merge turns the main branch red | [hears of it and mends it](#many-pull-requests) | nothing |
 | a crash, a reboot, a kill, a closed terminal | keeps the run in its database | `lol -c`, or leave it to [a script](recipes.md#until-it-is-done). A task on [the web page](web.md) goes on by itself |
 | a question only you can answer | asks before its first change, takes its own pick after 60 s | nothing |
@@ -47,14 +47,14 @@ Nothing of a cut reply has run, because tools run only from a complete one. lol 
 A key from a command (`key = "!pass show openrouter"`) is fetched again when the provider answers 401. A new key: the run goes on. The same one, or an error: it ends with the 401.
 
 ## Long histories
-When a conversation outgrows the model's window, lol sums up the older part, as often as needed. The goal, your own lines, the done-when list, the judge's last gaps and the todo list come back word for word each time, so the run never forgets what "done" means. What a summary replaced is not lost: it is kept word for word, also after `lol -c`, and the agent can search it before it does something a second time.
+When a conversation outgrows the model's window, lol sums up the older part, as often as needed. The goal, your own lines, the done-when list, the judge's last gaps and the todo list come back word for word each time, so the run never forgets what "done" means. What a summary replaced can still be searched, also after `lol -c`, so the agent can look before it does something a second time: what was said, each call and its result, the newest 8 MiB of it. Pictures and the model's thinking are not kept.
 
 ## Many pull requests
 In a run of days, pull request 9 can break what number 1 had working. So:
 
-- **Before a merge**, lol looks for commits of that branch that are only on your machine, and pushes them first. The fix that a reviewer was promised is in what lands.
+- **Before a merge**, lol looks for commits of that branch that are only on your machine. It stops once and names them, so that the agent pushes the fix that a reviewer was promised, or leaves out on purpose what is not part of it.
 - **After it**, lol watches what the merge started on the main branch, such as a deploy. If it turns red, the agent mends it in a new pull request, or reverts, before it merges the next.
-- **At the end**, tests and other commands that proved something before the last merge are run again on the main branch. What was green on the first day is no proof on the second.
+- **At the end**, the agent is sent back once to run old proofs again on the main branch: each test or other command that has seen two or more merges since it passed, unless the project's whole gate has passed after them. The first merge after a proof is as a rule that of the work it proved.
 
 How one pull request gets merged: [Reviews and CI](reviews-and-ci.md).
 

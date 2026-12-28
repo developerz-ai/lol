@@ -39,6 +39,8 @@ test('no address is loaded for it and nothing stays in its place while it is scr
     '--a: u\\72l(https://example.com/a.png)',
     'background-image: var(--a, u\\72l(https://example.com/a.png))',
     'content: var(--a) u\\72l(https://example.com/a.png)',
+    'background-image: url("data:image/svg+xml;base64,PHN2Zz4=")',
+    '--docx-rid1: url(data:image/s\tvg+xml;base64,PHN2Zz4=)',
     'position: fixed',
     'position: sticky',
     'position: var(--a)',

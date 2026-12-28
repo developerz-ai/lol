@@ -76,6 +76,17 @@ test('no further than the repository, and outside of one in that folder alone', 
   ]);
 });
 
+test('above a link is above what it leads to, as a program finds it', async () => {
+  await using at = await start(`mkdir -p repo/.git other/sub && cd repo && ln -s ../other/sub link
+    touch a.ts ../other/a.ts ../other/b.ts b.ts`);
+  const { home } = at;
+  const paths = ['link/../a.ts', 'link/..', '../other/../repo/b.ts', 'none/../b.ts'];
+  expect((await at.files.find([`${home}/repo`], paths)).map((each) => each?.path)).toEqual([
+    ...[`${home}/other/a.ts`, `${home}/other`],
+    ...[`${home}/repo/b.ts`, `${home}/repo/b.ts`],
+  ]);
+});
+
 test('a path is a word and never a command, whatever is in it, and only files and folders count', async () => {
   await using at =
     await start(`mkdir -p x && cd x && touch -- "it's a.ts" '$(touch ran).ts' -n '*.ts' "$(printf 'a\\nb.ts')"
@@ -157,6 +168,15 @@ test('of too many the first are told, each one whole, and that there are more', 
   expect(names.every((name) => /^n\d{6}$/.test(name))).toBe(true);
 });
 
+test('a file that a merge left open counts once', async () => {
+  // Git has it three times; with all others it is one more than are told.
+  await using at = await start(`git init -q open && cd open && touch a
+    blob=$(git hash-object -w a) && printf "100644 $blob %s\ta\n" 1 2 3 | git update-index --index-info
+    seq -f 'n%06g' ${MOST_NAMES} | xargs touch`);
+  const { names, more } = await at.files.names(`${at.home}/open`);
+  expect([names.length, new Set(names).size, more]).toEqual([MOST_NAMES, MOST_NAMES, true]);
+});
+
 test('a name that was cut in two is left out', async () => {
   const says = (out: string) =>
     filesOf({ run: async () => ({ code: 0, out, err: '' }) }).names('/w');
@@ -164,7 +184,7 @@ test('a name that was cut in two is left out', async () => {
   expect(await says('')).toEqual({ names: [], more: false });
   // Time was up in the middle of the third.
   expect(await says('a\0b\0src/hal\0/')).toEqual({ names: ['a', 'b'], more: true });
-  const long = `${'x'.repeat(4000)}\0`.repeat(1100).slice(0, 4 * 1024 * 1024);
-  const { names, more } = await says(long);
-  expect([names.length, more]).toEqual([1, true]);
+  const each = `${'x'.repeat(4000)}\0`;
+  const { names, more } = await says(each.repeat(1100).slice(0, 4 * 1024 * 1024));
+  expect([names.length, new Set(names).size, more]).toEqual([1048, 1, true]);
 });

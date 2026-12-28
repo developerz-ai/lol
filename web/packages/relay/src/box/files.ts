@@ -153,8 +153,7 @@ export const filesOf = (line: Pick<Line, 'run'>): Files => {
       const parts = out.split('\0').slice(0, -1);
       const isLate = out.endsWith('\0/');
       if (isLate) parts.pop();
-      // A file that a merge left open is in git's list three times.
-      const names = [...new Set(parts)].filter((name) => name !== '');
+      const names = parts.filter((name) => name !== '');
       const more = isLate || names.length > MOST_NAMES || Buffer.byteLength(out) >= NAMES;
       return { names: names.slice(0, MOST_NAMES), more };
     },

@@ -37,6 +37,7 @@ const opened = async (page: Page, address: string) => {
     document.head.append(policy);
   })`);
   expect(await run<string>(`fetch('data:,').then(() => 'asked', () => 'refused')`)).toBe('refused');
+  await until(`window.refused.length > 0`);
   await run(`window.refused.length = 0`);
   // Whether a kind was read as text is kept in the tab, which these tests share.
   await run(`sessionStorage.removeItem('lol.files.source')`);
@@ -168,6 +169,8 @@ e2eTest('pictures, a PDF and a Word file are drawn, and none of them runs', ({ p
     const count = (what: string) => run<number>(`${paper}.querySelectorAll('${what}').length`);
     expect(await run<string>(`${paper}.textContent`)).toContain('Refunds in the first quarter');
     expect([await count('td'), await count('img')]).toEqual([12, 1]);
+    // It comes after its box, from the file itself.
+    await until(`${paper}.querySelector('img').naturalWidth === 960`);
     expect(await count('script, iframe, object, form, [href], [onclick]')).toBe(0);
     expect(await isClean()).toBe(true);
     expect(await refused()).toEqual([]);

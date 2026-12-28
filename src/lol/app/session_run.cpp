@@ -283,6 +283,42 @@ std::string pages_unseen(const std::vector<std::string>& pages) {
     return pages.empty() ? std::string{} : named("Changed, not looked at in a browser", pages);
 }
 
+// The report of a run that stopped to ask. `said`: what it reported before that.
+std::string asks_report(const std::vector<agent::Question>& asked,
+                        std::string_view how_to_answer,
+                        std::string_view said = {}) {
+    return std::format("Needs input: lol stopped to ask.\n{}{}{}{}",
+                       agent::questions_text(asked),
+                       how_to_answer,
+                       said.empty() ? "" : "\n\nReported before that:\n",
+                       said);
+}
+
+// What a run stopped to ask, from the call that ended it. Empty: its last reply holds none.
+asio::awaitable<std::vector<agent::Question>> asked_last(const provider::Messages& history) {
+    const provider::Message* last = nullptr;
+    for (const auto& message : history) {
+        last = message.role == provider::Role::assistant ? &message : last;
+    }
+    if (last == nullptr) {
+        co_return std::vector<agent::Question>{};
+    }
+    agent::Asking asking(
+        nullptr,
+        agent::AskMode::stop,
+        {},
+        [] { return false; },
+        [](std::string_view text) { return std::string{text}; }); // it is stored without keys
+    const auto tool = asking.tool();
+    const auto calls = agent::tool_calls_of(*last);
+    for (const auto* call : calls) {
+        if (call->name == tool.def.name) {
+            co_await tool.run(*call, agent::CallContext{});
+        }
+    }
+    co_return asking.pending();
+}
+
 // `record`, then `after`. A coroutine of its own: a coroutine lambda that captures may outlive what
 // it captured.
 asio::awaitable<void> then(asio::awaitable<agent::EvidenceCollector::Start> record,
@@ -650,7 +686,18 @@ Outcome Session::run_input(const std::string& line,
     const auto root = repo_root_.empty() ? cwd_ : repo_root_;
     if (auto open = unfinished(); open && adds_to_open_run(invocation)) {
         if (agent::trim_chars(line, " \t\r\n").empty()) {
-            return continue_run(); // `lol -c -p` without a word: the goal stays as it is
+            // `lol -c -p` without a word. That is no answer: a run that stopped for one asks again,
+            // and does not guess (decision 017).
+            auto asked =
+                open->asked ? block_on(asked_last(history_)) : std::vector<agent::Question>{};
+            if (!asked.empty()) {
+                auto report = asks_report(asked,
+                                          "Answer and go on: " +
+                                              cli::next_command(launch_.run, true, session_id_));
+                return Outcome{
+                    .exit = Exit::input, .report = std::move(report), .asked = std::move(asked)};
+            }
+            return continue_run(); // the goal stays as it is
         }
         const auto said = agent::attach_files(line, root);
         if (!said) { // blocked: going on by itself would leave out what the user said
@@ -1347,12 +1394,11 @@ Outcome Session::run(Work work) {
         out.asked = asking.pending();
         const auto said = std::move(out.report); // before it asked
         out.report =
-            std::format("Needs input: lol stopped to ask.\n{}{}{}",
-                        agent::questions_text(out.asked),
+            asks_report(out.asked,
                         asker_ == nullptr ? "Answer and go on: " +
                                                 cli::next_command(launch_.run, true, session_id_)
                                           : "Your next line answers them and goes on.",
-                        said.empty() ? "" : "\n\nReported before that:\n" + said);
+                        said);
     }
 
     std::string status = "done";

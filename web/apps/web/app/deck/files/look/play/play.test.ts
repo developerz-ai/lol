@@ -48,7 +48,7 @@ test('an answer is one part of the file, and nothing past its end', async () => 
 });
 
 /** The service worker with the page it belongs to, in one thread. */
-const aWorker = (start: typeof answerPlays = answerPlays) => {
+const aWorker = (start: typeof answerPlays = answerPlays, longest?: number) => {
   const page = new EventTarget();
   let hear: ((event: never) => void) | undefined;
   let isThere = true;
@@ -68,6 +68,7 @@ const aWorker = (start: typeof answerPlays = answerPlays) => {
       },
     } as never,
     PLAY,
+    longest,
   );
   /** What the worker answers, or `undefined` for what it leaves to the next listener. */
   const get = async (url: string, fields: Readonly<Record<string, unknown>> = {}) => {
@@ -129,6 +130,16 @@ test('a part that cannot be read is told to the window and to the player', async
   const { address } = feed(worker.page, source, 'audio/wav', (error) => failures.push(error));
   expect((await worker.get(HERE + address))?.status).toBe(503);
   expect(failures.map((error) => toldIn(error).problem?.code)).toEqual(['not_found']);
+});
+
+test('a window that closed meanwhile leaves no player waiting', async () => {
+  using _ = aPage({ location: { origin: HERE } });
+  const worker = aWorker(answerPlays, 5);
+  const { source } = aSource('/a.wav', { '/a.wav': wav() });
+  const { address, stop } = feed(worker.page, source, 'audio/wav', () => undefined);
+  stop();
+  const answer = await Promise.race([worker.get(HERE + address), Bun.sleep(500)]);
+  expect(answer?.status).toBe(504);
 });
 
 test('it stands in front of the worker of the framework, as text', async () => {
@@ -253,6 +264,26 @@ test('with a worker nothing is loaded before it is asked for', async () => {
   expect((await answer).status).toBe(206);
   port1.close();
   shown.dispose();
+});
+
+test('closed while it asks for the worker, it makes no player and hears nothing', async () => {
+  const worker = Object.assign(new EventTarget(), { controller: {} });
+  let heard = 0;
+  worker.addEventListener = () => {
+    heard += 1;
+  };
+  const { stage, hooks, el, close } = aStage('/a.wav', { '/a.wav': wav() });
+  using page = aPage({
+    navigator: { serviceWorker: worker },
+    HTMLVideoElement: FakeVideo,
+    fetch: async () => {
+      close();
+      return new Response(null, { status: 204 });
+    },
+  });
+  const ended = sound(stage, hooks).catch((error: Error) => error.name);
+  expect(await Promise.race([ended, Bun.sleep(500)])).toBe('AbortError');
+  expect([heard, el.children.length, page.urls.size]).toEqual([0, 0, 0]);
 });
 
 test('one the browser cannot play says so, and holds nothing', async () => {

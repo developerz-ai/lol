@@ -12,6 +12,7 @@ import { make } from '../dom';
 import { because } from '../errors';
 import { type Address, drawingAt, pictureAt } from '../image/address';
 import { MOST_WORK } from '../image/work';
+import type { Source } from '../source';
 import type { Stage, Viewer } from '../viewer';
 import { leads, slugs } from './leads';
 
@@ -20,6 +21,8 @@ type Inline = Extract<Block, { kind: 'paragraph' }>['children'][number];
 type Child = Node | string;
 
 const MOST_PICTURE = 16 * 1024 * 1024;
+/** Of all that were near: each is kept until the window is closed. */
+const MOST_PICTURES = 128 * 1024 * 1024;
 /** Asked for before it is seen. */
 const NEAR = '600px 0px';
 const COPIED_MS = 2000;
@@ -237,17 +240,23 @@ export const markdown: Viewer = async (stage) => {
   const letGo: (() => void)[] = [];
   /** For all the drawings in it: a page of heavy ones stands still as long as one that is too heavy. */
   let work = MOST_WORK;
-  const drawn = async (path: string): Promise<Address> => {
-    const address = await drawingAt(source.at(path));
+  /** The same for the bytes of all of its pictures. */
+  let room = MOST_PICTURES;
+  const drawn = async (from: Source): Promise<Address> => {
+    const address = await drawingAt(from);
     work -= address.work;
     if (work < 0) throw because('tooMuch');
     return address;
   };
   const show = async (image: HTMLImageElement, path: string): Promise<void> => {
+    const from = source.at(path);
     try {
+      const size = await from.size();
+      if (size > Math.min(MOST_PICTURE, room)) throw because('tooMuch');
+      room -= size;
       const { src, letGo: end } = await (/\.svg$/i.test(path)
-        ? drawn(path)
-        : pictureAt(source.at(path), MOST_PICTURE));
+        ? drawn(from)
+        : pictureAt(from, MOST_PICTURE));
       if (signal.aborted) return end();
       letGo.push(end);
       image.src = src;

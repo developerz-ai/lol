@@ -244,13 +244,13 @@ export function needGh(script: string, which: (name: string) => string | null = 
 
 /**
  * A gh command aimed at `repo` (owner/name) instead of the repo gh finds from its cwd: the
- * `{owner}/{repo}` of an api path filled in, `--repo` added to pr and run commands. Unchanged
+ * `{owner}/{repo}` of an api path filled in, `--repo` added to pr, run and issue commands. Unchanged
  * when repo is undefined.
  */
 export function withRepo(args: readonly string[], repo: string | undefined): string[] {
   if (repo === undefined) return [...args];
   const out = args.map((a) => a.replaceAll('{owner}/{repo}', repo));
-  return args[0] === 'pr' || args[0] === 'run' ? [...out, '--repo', repo] : out;
+  return ['pr', 'run', 'issue'].includes(args[0] ?? '') ? [...out, '--repo', repo] : out;
 }
 
 /** The run and job ids in an Actions job URL. */
@@ -760,15 +760,14 @@ export class Gh {
 
   /** The release GitHub calls the latest; undefined while there is none. */
   async latestRelease(): Promise<{ tagName: string; publishedAt: string } | undefined> {
-    const all = await this.json<{ tagName: string; publishedAt: string; isLatest: boolean }[]>([
-      'release',
-      'list',
-      '--limit',
-      '20',
-      '--json',
-      'tagName,publishedAt,isLatest',
-    ]);
-    return all.find((r) => r.isLatest);
+    const path = 'repos/{owner}/{repo}/releases/latest';
+    const jq = '{tagName: .tag_name, publishedAt: .published_at}';
+    try {
+      return await this.json(['api', path, '--jq', jq]);
+    } catch (error) {
+      if (error instanceof ScriptExit && error.message.includes('HTTP 404')) return undefined;
+      throw error;
+    }
   }
 
   async runInfo(run: string): Promise<RunInfo> {

@@ -1,9 +1,9 @@
 // bin/state on a made-up project: what each part says, what is read once, what a silence costs.
 
 import { afterEach, describe, expect, test } from 'bun:test';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import type { Runner } from './lib/exec';
 import { type FakeReply, fakeRunner, line } from './lib/fake-runner';
 import { Gh, type RunRow } from './lib/gh';
@@ -85,13 +85,8 @@ function world(w: World, file?: string) {
     }
     if (cmd.startsWith('gh pr list')) return { stdout: JSON.stringify(w.prs ?? []) };
     if (cmd.startsWith('gh issue list')) return { stdout: JSON.stringify([issue]) };
-    if (cmd.startsWith('gh release list'))
-      return {
-        stdout: JSON.stringify([
-          { tagName: 'v1.1.0-rc.1', publishedAt: hoursAgo(1), isLatest: false },
-          { tagName: 'v1.0.0', publishedAt: hoursAgo(72), isLatest: true },
-        ]),
-      };
+    if (cmd.includes('/releases/latest'))
+      return { stdout: JSON.stringify({ tagName: 'v1.0.0', publishedAt: hoursAgo(72) }) };
     if (cmd.includes('/compare/main...v1.0.0')) return { stdout: '2\n' };
     if (cmd.includes(`/compare/${sha('a')}...`)) return { stdout: '4\n' };
     if (cmd.startsWith('gh pr view 7'))
@@ -183,10 +178,45 @@ test('production behind main, a site that names no build, a nightly GitHub forgo
   expect(none.text()).toContain('nightly  none yet');
 });
 
+test('a nightly that has not ended is said, the first one too, and no other is asked for', async () => {
+  const going = row('40', {
+    event: 'schedule',
+    branch: 'main',
+    status: 'queued',
+    conclusion: '',
+    at: hoursAgo(0.05),
+  });
+  const first = world({ nightly: [going] });
+  await state(first.deps);
+  expect(first.text()).toContain('nightly  the newest is queued, for 3m → gh run watch 40\n');
+  expect(first.text()).not.toContain('gh workflow run');
+  const next = world({
+    nightly: [{ ...going, status: 'in_progress' }, nightlyRow('9', 40, 'success')],
+  });
+  await state(next.deps);
+  expect(next.text()).toContain(
+    'nightly  green, 40h ago, at bbbbbbb\n         the newest is in progress, for 3m → gh run watch 40\n',
+  );
+});
+
+test('what cannot be kept is said, and changes no verdict', async () => {
+  const w = world({
+    ci: [row('2', { conclusion: 'failure', event: 'push', branch: 'main' })],
+    logs: { '2-1': red('ui: it blinks') },
+  });
+  // A file where the directory should be: refused to root too, as a read-only disk is.
+  writeFileSync(join(dirname(dirname(w.kept)), 'state'), '');
+  expect(await state(w.deps)).toBe(0);
+  expect(w.text()).toContain('1x ui: it blinks');
+  expect(w.text()).toMatch(/^cache {4}not kept, so the next call reads the logs again: E/m);
+});
+
 test('a source that does not answer is one line, and exit 0; none at all is 1', async () => {
-  const some = world({ down: /release list|healthz/ });
+  const some = world({ down: /releases|healthz/ });
   expect(await state(some.deps)).toBe(0);
-  expect(some.text()).toMatch(/^release {2}no answer: gh release list .*error connecting/m);
+  expect(some.text()).toMatch(
+    /^release {2}no answer: gh api .*releases\/latest.*error connecting/m,
+  );
   expect(some.text()).toContain('relay    no answer: Unable to connect\n');
   expect(some.text()).toContain('main     bbbbbbb');
   const unset = world({});
@@ -245,14 +275,15 @@ describe('red now and then', () => {
     expect(names(at(row('5', { attempt: 2 }), 'then green', 1))).toEqual(['1x then green 5']);
   });
 
-  test('the most often red first, with its newest run; a name broken in a log is the same', () => {
+  test('the most often red first, with its newest run; another name is another test', () => {
     const old = row('6', { at: hoursAgo(9) });
     expect(
       names(
         at(row('5', { event: 'push', branch: 'main' }), 'once'),
         at(row('7'), 'a: twice, long'),
-        at(old, 'a: twice,  long'),
         at(old, 'a: twice, long'),
+        at(old, 'a: twice, long'),
+        at(row('8'), 'a: twice, lo ng'),
       ),
     ).toEqual(['2x a: twice, long 7', '1x once 5']);
   });

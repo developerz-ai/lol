@@ -17,7 +17,8 @@ const GLB = 0x46546c67;
 const GLB_HEAD = 20;
 /** Both would need a decoder of their own, larger than the viewer. */
 const PACKED = new Set(['KHR_draco_mesh_compression', 'KHR_texture_basisu']);
-const MOST_BESIDE = 64 * 1024 * 1024;
+/** Of all of them together. */
+const MOST_BESIDE = 256 * 1024 * 1024;
 const MOST_FILES = 200;
 /** What a picture on a model may be; whatever else is called one is only bytes. */
 const PICTURE = /^image\/(?:png|jpeg|webp|avif)$/;
@@ -53,6 +54,7 @@ export interface Beside extends Disposable {
 
 export const loadBeside = async (gltf: Gltf, source: Source): Promise<Beside> => {
   const urls = new Map<string, string>();
+  let left = MOST_BESIDE;
   const load = async (named: Named, isNeeded: boolean): Promise<void> => {
     const { uri: address = '' } = named;
     if (isData(address) && !urls.has(address)) {
@@ -63,8 +65,11 @@ export const loadBeside = async (gltf: Gltf, source: Source): Promise<Beside> =>
     const uri = nameIn(named);
     if (uri === undefined || urls.has(uri) || urls.size >= MOST_FILES) return;
     try {
-      const blob = await source.beside(plain(uri)).blob(MOST_BESIDE, '');
-      urls.set(uri, URL.createObjectURL(blob));
+      const from = source.beside(plain(uri));
+      const size = await from.size();
+      left -= size;
+      if (left < 0) throw because('tooBig', { most: `${MOST_BESIDE / 1024 ** 2} MB` });
+      urls.set(uri, URL.createObjectURL(await from.blob(MOST_BESIDE, '')));
     } catch (error) {
       const { problem } = toldIn(error);
       if (problem?.code !== 'not_found') throw error;

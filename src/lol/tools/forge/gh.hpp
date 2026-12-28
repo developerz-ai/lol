@@ -153,7 +153,7 @@ public:
         std::chrono::system_clock::time_point seen{}; // when its watch began
     };
 
-    // The watch of a merge into `base`; null when that merge has or had one. Only the newest merge
+    // The watch of a merge into `base`; null when it has or had one there. Only the newest merge
     // there has `held`, whichever is told of first (two workers): the others let go of theirs and
     // look on, as the newer commit need not start the deploy that theirs did. At most kMostWatches
     // at once: one more ends the oldest.
@@ -201,10 +201,10 @@ private:
     std::map<std::int64_t, std::string> receipts_;
     std::map<std::filesystem::path, RepoInfo> repos_; // by cwd: its remote names the repository
     std::vector<std::shared_ptr<WaitHandle>> waits_;
-    std::set<std::string> merging_;                    // PR urls
-    std::set<std::string> watched_;                    // merge commits
-    std::map<std::string, Landing> newest_;            // by base
-    std::vector<std::shared_ptr<MergeWatch>> watches_; // oldest first
+    std::set<std::string> merging_;                         // PR urls
+    std::set<std::pair<std::string, std::string>> watched_; // base, merge commit
+    std::map<std::string, Landing> newest_;                 // by base
+    std::vector<std::shared_ptr<MergeWatch>> watches_;      // oldest first
 };
 
 class GhRunner {

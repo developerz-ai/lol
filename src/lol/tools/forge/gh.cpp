@@ -185,7 +185,7 @@ ForgeState::add_watch(std::string base, Landing landing, std::shared_ptr<void> h
     std::vector<std::shared_ptr<MergeWatch>> taken_over; // they let go outside the lock
     {
         const std::scoped_lock lock(mutex_);
-        if (!watched_.insert(landing.sha).second) {
+        if (!watched_.insert({watch->base, landing.sha}).second) {
             return nullptr;
         }
         std::erase_if(watches_, [](const auto& w) { return w->done.load(); });

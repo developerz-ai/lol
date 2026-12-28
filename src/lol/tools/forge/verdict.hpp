@@ -119,8 +119,7 @@ struct PrFacts {
     std::vector<std::string> bots_here; // every bot that reviewed or commented on the PR
     std::vector<std::pair<std::string, std::string>> refusals; // bot → how it said it will not
     std::set<std::string> outside;                             // who said something outside threads
-    std::set<std::string> reviewers;     // bots that reviewed the PR, or wrote that they will not
-    std::vector<Unanswered> unanswered;  // of the whole conversation
+    std::vector<Unanswered> unanswered;                        // of the whole conversation
     std::vector<std::string> changes_by; // whose latest review requests changes
     std::vector<std::string> unapproved; // workflows that wait for a maintainer to allow them
     std::string dropped; // the merge queue's last drop, in words; empty: none, or an earlier head's

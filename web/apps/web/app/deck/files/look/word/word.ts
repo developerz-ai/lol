@@ -29,26 +29,24 @@ const drawn = async (
   [stage, hooks]: Parameters<Viewer>,
   loads: () => Promise<Pick<typeof import('docx-preview'), 'parseAsync' | 'renderDocument'>>,
 ): Promise<Shown> => {
-  const { source, signal } = stage;
+  const { source, still } = stage;
   const { called } = sniff(await source.head());
   if (called === 'Office 97–2003') throw because('oldWord');
-  const [{ parseAsync, renderDocument }, packed] = await Promise.all([
-    loads(),
-    source.whole(MOST, stage.progress),
-  ]);
+  const [{ parseAsync, renderDocument }, packed] = await still(
+    Promise.all([loads(), source.whole(MOST, stage.progress)]),
+  );
   const zip = await openZip(here(packed));
   let left = MOST_INSIDE;
   let text = MOST_TEXT;
   const files: (readonly [string, Uint8Array])[] = [];
   for (const entry of zip.entries) {
     if (entry.name.endsWith('/')) continue;
-    const bytes = await zip.unpack(entry, left);
+    const bytes = await still(zip.unpack(entry, left));
     left -= bytes.length;
     if (isXml(bytes)) text -= bytes.length;
     if (text < 0) throw because('tooLong');
     files.push([entry.name, bytes]);
   }
-  signal.throwIfAborted();
   const { h, css } = makerFor(stage.t('look.type.image'), stage.link);
   const options = {
     className: 'docx',
@@ -59,8 +57,8 @@ const drawn = async (
     useBase64URL: true,
     h: h as never,
   };
-  const nodes = await renderDocument(await parseAsync(zipOf(files), options), options);
-  signal.throwIfAborted();
+  const parsed = await still(parseAsync(zipOf(files), options));
+  const nodes = await still(renderDocument(parsed, options));
 
   const scroller = make('div', 'scroller');
   const paper = make('div', 'paper');

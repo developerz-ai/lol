@@ -6,6 +6,8 @@
 
 #include <atomic>
 #include <chrono>
+#include <cstddef>
+#include <deque>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -66,6 +68,9 @@ private:
 
     std::mutex lines_mutex_; // one line after the other, from the link's thread and tick()
     bool over_ = false;      // close() was called
+    // Behind those main has not read: taken all the same, so that an Esc after them is heard.
+    std::deque<std::string> held_;
+    std::size_t held_bytes_ = 0;
 
     std::mutex state_mutex_;
     std::string goal_;

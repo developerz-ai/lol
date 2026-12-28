@@ -15,7 +15,12 @@ interface Drawing {
 }
 
 /** pdf.js, as far as the viewer asks it. */
-const aLibrary = (pages = 9, opens: () => Promise<void> = async () => undefined) => {
+const aLibrary = (
+  pages = 9,
+  opens: () => Promise<void> = async () => undefined,
+  /** Before a page is there. */
+  reads: (page: number) => Promise<void> = async () => undefined,
+) => {
   const drawings: Drawing[] = [];
   const said = { destroyed: 0, words: 0 };
   let asks: ((begin: number, end: number) => void) | undefined;
@@ -71,7 +76,10 @@ const aLibrary = (pages = 9, opens: () => Promise<void> = async () => undefined)
       return {
         promise: opens().then(() => ({
           numPages: pages,
-          getPage: async (page: number) => pageOf(page),
+          getPage: async (page: number) => {
+            await reads(page);
+            return pageOf(page);
+          },
           getDestination: async (name: string) => (name === 'chapter' ? [{ num: 7 }] : null),
           getPageIndex: async (ref: { readonly num: number } | undefined) => {
             if (ref === undefined) throw new RangeError('no such page');
@@ -150,6 +158,26 @@ test('what is in the middle is drawn first, and what is far away gives its pictu
   ]);
 });
 
+test('one that is out of sight before it was read is not drawn', async () => {
+  using page = aPage({ Worker: FakeWorker });
+  const third = Promise.withResolvers<void>();
+  const reads = async (number: number) => (number === 3 ? third.promise : undefined);
+  const it = await shown(page, aLibrary(9, undefined, reads));
+  page.sight(it.pages.slice(2, 3), true);
+  await settle();
+  page.sight(it.pages.slice(2, 3), false);
+  third.resolve();
+  await settle();
+  expect([it.drawings.length, it.pages[2]?.children.length]).toEqual([0, 0]);
+  // It is drawn when it comes back.
+  page.sight(it.pages.slice(2, 3), true);
+  await settle();
+  it.drawings[0]?.end();
+  await settle();
+  expect(it.pages[2]?.all('canvas')).toHaveLength(1);
+  it.shown.dispose();
+});
+
 test('after a zoom it is drawn anew, sharp, with the words it has', async () => {
   using page = aPage({ Worker: FakeWorker });
   const it = await shown(page);
@@ -212,14 +240,35 @@ test('one with a password says so, and a broken one ends its worker', async () =
   const fails = async (name: string) => {
     const { stage, hooks } = aStage('/a.pdf', FILE);
     const error = Object.assign(new RangeError(name), { name });
-    const thrown = await pdfBy(aLibrary(1, () => Promise.reject(error)).load)(stage, hooks).catch(
-      (one: unknown) => one,
-    );
+    const library =
+      name === 'its first page'
+        ? aLibrary(1, undefined, () => Promise.reject(error))
+        : aLibrary(name === 'too many' ? 100_000 : 1, async () => {
+            if (name !== 'too many') throw error;
+          });
+    const thrown = await pdfBy(library.load)(stage, hooks).catch((one: unknown) => one);
+    expect(library.said.destroyed).toBe(1);
     return [toldIn(thrown).reason, FakeWorker.alive, page.urls.size];
   };
   FakeWorker.alive = 0;
   expect(await fails('PasswordException')).toEqual(['locked', 0, 0]);
   expect(await fails('InvalidPDFException')).toEqual(['broken', 0, 0]);
+  expect(await fails('its first page')).toEqual(['broken', 0, 0]);
+  // Each has a box in the window, and those alone would stop it.
+  expect(await fails('too many')).toEqual(['tooLong', 0, 0]);
+});
+
+test('closed while it opens, it ends its worker at once', async () => {
+  using page = aPage({ Worker: FakeWorker });
+  FakeWorker.alive = 0;
+  const { stage, hooks, close } = aStage('/a.pdf', FILE);
+  const never = aLibrary(1, () => new Promise(() => undefined));
+  const opening = pdfBy(never.load)(stage, hooks).catch((error: Error) => error.name);
+  await settle();
+  expect(FakeWorker.alive).toBe(1);
+  close();
+  expect(await opening).toBe('AbortError');
+  expect([FakeWorker.alive, page.urls.size]).toEqual([0, 0]);
 });
 
 test('a font or a decoder is unpacked, and what is not here is asked for nowhere', async () => {

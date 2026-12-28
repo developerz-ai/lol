@@ -10,15 +10,20 @@ export interface Data {
   readonly bytes: Bytes;
 }
 
+/** A letter for each byte, whether it is written as `%FF`, as itself or in more than one of them. */
+const unescaped = (text: string): string =>
+  text
+    .replace(/[^ -~]+/g, encodeURIComponent)
+    .replace(/%([\da-f]{2})/gi, (_, byte: string) =>
+      String.fromCharCode(Number.parseInt(byte, 16)),
+    );
+
 /** Throws at one that is broken. */
 export const dataIn = (address: string): Data => {
   const comma = address.indexOf(',');
   const [type = '', ...said] = address.slice(address.indexOf(':') + 1, comma).split(';');
-  const inside = decodeURIComponent(address.slice(comma + 1));
-  if (said.at(-1)?.trim().toLowerCase() !== 'base64') {
-    return { type: type.trim(), bytes: new TextEncoder().encode(inside) };
-  }
-  const letters = atob(inside);
+  const inside = unescaped(address.slice(comma + 1));
+  const letters = said.at(-1)?.trim().toLowerCase() === 'base64' ? atob(inside) : inside;
   const bytes = new Uint8Array(letters.length);
   for (let at = 0; at < letters.length; at += 1) bytes[at] = letters.charCodeAt(at);
   return { type: type.trim(), bytes };

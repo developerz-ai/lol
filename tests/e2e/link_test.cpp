@@ -641,6 +641,17 @@ TEST_CASE("e2e: a lol -p that has to ask is blocked, and says there how to answe
     CHECK(lol.said("done", "state") == std::vector<std::string>{"blocked"});
     CHECK(lol.kinds().back() == "bye");
 
+    // Without a word there is no answer: the same question, and no model is asked to guess.
+    const auto posts = lol.provider->posts_with("\"messages\"");
+    const auto silent = lol.run({"-p", resume});
+    INFO(show(silent));
+    CHECK(silent.exit.code == 4);
+    CHECK(silent.out.contains("1. 59 or 61?\n"));
+    CHECK(silent.err.contains("next: lol -p " + resume + " -- '<answers>'"));
+    CHECK(lol.provider->posts_with("\"messages\"") == posts);
+    CHECK(lol.state().at("state").as_string() == "blocked");
+    CHECK(lol.state().contains("ask"));
+
     const auto answered = lol.run({"-p", resume, "--", "61"});
     INFO(show(answered));
     CHECK(answered.exit.code == 0);
@@ -695,6 +706,32 @@ TEST_CASE("e2e: a lol -p that cannot start says so through the link", "[e2e]") {
     CHECK(lol.said("hello", "v").size() == 3);
     child.signal(SIGTERM);
     CHECK(code_of(child) == 1);
+}
+
+TEST_CASE("e2e: an esc behind more lines than main reads at once ends a lol -p", "[e2e]") {
+    // Failure first: lol read no further than the lines main had not read, and never saw it.
+    ScriptedModel model{kModel};
+    model.main({{Say{report("BUILT")}}});
+    std::atomic<bool> asked = false;
+    std::atomic<bool> go = false;
+    const Steered lol{[&, answer = model.responder()](const HttpRequest& request) {
+        if (request.method == "POST") { // main waits for this reply, and reads no line meanwhile
+            asked = true;
+            (void)within(60s, [&go] { return go.load(); });
+        }
+        return answer(request);
+    }};
+    auto child = lol.start({"-p", "go"});
+    REQUIRE(within(60s, [&asked] { return asked.load(); }));
+    for (int i = 0; i < 100; ++i) {
+        lol.enter(std::format("line {}", i));
+    }
+    lol.send({{"t", "esc"}});
+    CHECK(code_of(child) == 1);
+    go = true;
+    CHECK(lol.state().at("reason").as_string() == "stopped through LOL_LINK");
+    CHECK(lol.told("kept for lol -c: line 0"));
+    CHECK(lol.told("kept for lol -c: line 99"));
 }
 
 TEST_CASE("e2e: a program that floods a lol -p is held off", "[e2e]") {

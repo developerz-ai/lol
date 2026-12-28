@@ -230,9 +230,9 @@ export const openScreen = (options: ScreenOptions): Screen => {
     if (!isPress || followed || terminal.getSelection() !== '') return;
     // It is for the program that has the mouse; with Shift held xterm keeps it from it as well.
     if (terminal.modes.mouseTrackingMode !== 'none' && !event.shiftKey) return;
-    callOff = host.later(() => {
-      void withPaths(fingerOf(event)).then((links) => links?.press(cell));
-    }, TWICE_MS);
+    // Read now, opened later: until then a program may draw something else there.
+    const path = withPaths(fingerOf(event)).then((links) => links?.press(cell));
+    callOff = host.later(() => void path.then((open) => open?.()), TWICE_MS);
   });
   const lineHeight = (): number => drawnIn().getBoundingClientRect().height / terminal.rows;
 

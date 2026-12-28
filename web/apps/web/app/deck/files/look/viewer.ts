@@ -3,6 +3,7 @@
 import type { IconGlyph } from '@ultimat3/ui';
 import type { LookTranslator } from './say';
 import type { Progress, Source } from './source';
+import type { Still } from './still';
 
 export interface Stage {
   /** Empty. What is put into it is taken out by the frame. */
@@ -10,6 +11,8 @@ export interface Stage {
   readonly source: Source;
   /** It was closed while the viewer was still at work. */
   readonly signal: AbortSignal;
+  /** For whatever a viewer waits for before it begins something. */
+  readonly still: Still;
   readonly t: LookTranslator;
   /** 0.5 as `50%`. */
   readonly percent: (share: number) => string;

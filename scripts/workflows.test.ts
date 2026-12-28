@@ -781,6 +781,7 @@ esac`,
       'BREAKING CHANGE: b',
     );
     await breaking('1.8.0', '**Breaking:** `--old` is gone.', '-m', 'feat!: c');
+    await breaking('1.9.0', 'News.', '-m', 'docs: how to title', '-m', 'Such as\nfeat!: drop x\n');
     await git('tag', 'v1.2.1'); // lightweight
     await git('tag', '-a', 'v1.2', '-m', 'bad version');
     await git('checkout', '-q', '-b', 'side');
@@ -831,7 +832,12 @@ esac`,
       expect(r.stderr).toContain(`does not open with "**Breaking:** …"`);
       expect(r.stderr).toContain(subject);
     }
-    expect((await preflight('v1.8.0', '6 completed success', 'no')).code).toBe(0);
+    // Opened with it, or no break: a line of a body that looks like such a subject.
+    for (const tag of ['v1.8.0', 'v1.9.0'])
+      expect({ tag, err: (await preflight(tag, '6 completed success', 'no')).stderr }).toEqual({
+        tag,
+        err: '',
+      });
   });
 
   // Failure first: with v1.13.0-rc.1 out, v1.12.0 was published, then its `verify` updated to the rc.
@@ -989,9 +995,30 @@ esac`,
     expect(major).toContain(
       'gh release edit "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --latest',
     );
+  });
+
+  // The site shows a version once it has a tag (site/build.ts): the push that brought its file is too
+  // early, and a release made with github.token starts no workflow by itself.
+  test('release.yml rebuilds the site once the release is out, from a checkout with its tag', () => {
+    type Step = { name?: string; run?: string; uses?: string; with?: Record<string, unknown> };
+    type Jobs = { jobs: Record<string, { permissions?: Record<string, string>; steps: Step[] }> };
+    const { publish } = (Bun.YAML.parse(release) as Jobs).jobs;
+    const runs = publish?.steps.map((s) => s.run ?? '') ?? [];
+    const created = runs.findIndex((s) => s.includes('gh release create "$GITHUB_REF_NAME"'));
+    const rebuilt = runs.findIndex((s) => s.startsWith('gh workflow run pages.yml '));
+    expect(created).toBeGreaterThan(-1);
+    expect(rebuilt).toBeGreaterThan(created);
+    expect(runs[rebuilt]).toEndWith('--ref main');
+    expect(publish?.permissions).toMatchObject({ actions: 'write' }); // a dispatch needs it
     expect(step(jobBody(release, 'publish'), 'Rebuild the site (changelog)')).toContain(
       'continue-on-error: true',
     );
+
+    const pages = read('.github/workflows/pages.yml');
+    expect(pages).toMatch(/^ {2}workflow_dispatch:$/m);
+    const { build } = (Bun.YAML.parse(pages) as Jobs).jobs;
+    const checkout = build?.steps.find((s) => s.uses?.startsWith('actions/checkout@'));
+    expect(checkout?.with).toMatchObject({ 'fetch-tags': true });
   });
 
   test('release.yml: every target is built, tried by the old lol and verified', () => {

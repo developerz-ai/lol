@@ -3,6 +3,7 @@ import type { FoundPath } from '@web/protocol';
 import type { ILink, ILinkProvider, Terminal } from '@xterm/xterm';
 import { lineAt, pathLinks } from './path-links';
 import { MOST_LETTERS, pathsIn } from './paths';
+import type { Cell } from './select';
 
 const COLS = 20;
 
@@ -133,7 +134,9 @@ const setup = (
     await Bun.sleep(0);
   };
   const under = (): readonly string[] => shown.links.map(({ text }) => text);
-  return { did, drawn, terminal, links, move, rest, under, shown, providers };
+  /** Pressed, and opened as soon as that is known. */
+  const press = async (cell: Cell): Promise<void> => (await links.press(cell))?.();
+  return { did, drawn, terminal, links, press, move, rest, under, shown, providers };
 };
 
 const own = globalThis.MouseEvent;
@@ -202,7 +205,7 @@ test('a pointer that only passes asks for nothing', async () => {
 });
 
 test('a path over the end of a row is one link, from either row', async () => {
-  const { did, move, rest, under, shown, links } = setup(
+  const { did, move, rest, under, shown, press } = setup(
     ['at app/deck/files/tr', '>ee.tsx:42:7', 'x'],
     { there: ['app/deck/files/tree.tsx'] },
   );
@@ -211,7 +214,7 @@ test('a path over the end of a row is one link, from either row', async () => {
   expect(shown.links[0]?.range).toEqual({ start: { x: 4, y: 1 }, end: { x: 11, y: 2 } });
   move(1);
   expect(under()).toHaveLength(1);
-  await links.press({ col: 2, row: 1 });
+  await press({ col: 2, row: 1 });
   expect(did.opened).toEqual([['/w/app/deck/files/tree.tsx', 42]]);
 });
 
@@ -239,34 +242,34 @@ test('what was not there is asked for again soon, and what was there after a whi
 });
 
 test('a press opens it, also before anybody has pointed at it', async () => {
-  const { did, links, providers } = setup(['see a.ts:12 or b.ts'], { there: ['a.ts'], hand: true });
+  const { did, providers, press } = setup(['see a.ts:12 or b.ts'], { there: ['a.ts'], hand: true });
   expect(providers).toHaveLength(0);
-  await links.press({ col: 6, row: 0 });
+  await press({ col: 6, row: 0 });
   expect(did.opened).toEqual([['/w/a.ts', 12]]);
   // Beside it, and on one that is not there.
-  await links.press({ col: 1, row: 0 });
-  await links.press({ col: 16, row: 0 });
-  await links.press({ col: 3, row: 9 });
+  await press({ col: 1, row: 0 });
+  await press({ col: 16, row: 0 });
+  await press({ col: 3, row: 9 });
   expect(did.opened).toHaveLength(1);
   expect(did.asked).toEqual([['a.ts', 'b.ts']]);
 });
 
 test('of two presses only the last one opens, and none in a terminal that is gone', async () => {
-  const { did, links } = setup(['a.ts b.ts'], { there: ['a.ts', 'b.ts'] });
-  await Promise.all([links.press({ col: 0, row: 0 }), links.press({ col: 5, row: 0 })]);
+  const { did, links, press } = setup(['a.ts b.ts'], { there: ['a.ts', 'b.ts'] });
+  await Promise.all([press({ col: 0, row: 0 }), press({ col: 5, row: 0 })]);
   expect(did.opened).toEqual([['/w/b.ts', undefined]]);
-  const late = links.press({ col: 0, row: 0 });
+  const late = press({ col: 0, row: 0 });
   links.dispose();
   await late;
   expect(did.opened).toHaveLength(1);
 });
 
 test('a relay that does not know the question leaves text, and is not asked all the time', async () => {
-  const { did, links, move, rest, under } = setup(['a.ts', ''], {
+  const { did, move, rest, under, press } = setup(['a.ts', ''], {
     answer: () => Promise.reject(new Error('invalid')),
   });
   await rest();
-  await links.press({ col: 0, row: 0 });
+  await press({ col: 0, row: 0 });
   move(1);
   move(0);
   await rest();
@@ -307,21 +310,21 @@ test('letters that are piled up in a cell cost no time, and are no path', () => 
 
 test('a server that does not answer is asked one thing at a time, and then the latest', async () => {
   const rows = Array.from({ length: 70 }, (_, n) => `src/${n}.ts`);
-  const { did, move, rest, links } = setup(rows, { there: ['src/3.ts', 'src/9.ts'], held: true });
+  const { did, move, rest, press } = setup(rows, { there: ['src/3.ts', 'src/9.ts'], held: true });
   for (const [row] of rows.entries()) {
     move(row);
     await rest();
   }
   expect(did.asked).toEqual([['src/0.ts']]);
   // A press waits before all that is only pointed at.
-  const press = links.press({ col: 1, row: 9 });
+  const pressed = press({ col: 1, row: 9 });
   move(3);
   await rest();
   expect(did.asked).toHaveLength(1);
   await did.answers();
   expect(did.asked).toEqual([['src/0.ts'], ['src/9.ts']]);
   await did.answers();
-  await press;
+  await pressed;
   expect(did.opened).toEqual([['/w/src/9.ts', undefined]]);
   await did.answers();
   expect(did.asked.length).toBeLessThanOrEqual(3);

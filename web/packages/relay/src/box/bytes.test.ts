@@ -51,6 +51,13 @@ test('a file that became another one while it was read is refused, and nothing o
   await at.sshd.shell(`printf 'xxx yyy' >b.bin && touch -r a.bin b.bin && mv b.bin a.bin`);
   const late = at.read(`${at.home}/link`, { at: 0, length: 4, stamp: second.stamp });
   expect(await code(late)).toBe('changed');
+  // Written over in its place, as long as before, and its time put back.
+  const third = await at.read(path, { at: 0, length: 4 });
+  await at.sshd.shell(
+    `touch -r a.bin time && printf 'zzz yyy' | dd of=a.bin conv=notrunc status=none && touch -r time a.bin`,
+  );
+  const again = at.read(path, { at: 4, length: 4, stamp: third.stamp });
+  expect(await code(again)).toBe('changed');
 });
 
 test('any part of it, byte for byte, fewer at the end and none after it', async () => {

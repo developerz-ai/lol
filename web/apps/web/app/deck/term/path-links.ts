@@ -20,8 +20,11 @@ export interface PathHost {
 }
 
 export interface PathLinks {
-  /** A click or a tap on this cell. */
-  press(cell: Cell): Promise<void>;
+  /**
+   * A click or a tap on this cell: what stands there now is read and asked for at once. What it
+   * answers opens it, when there is such a file.
+   */
+  press(cell: Cell): Promise<(() => void) | undefined>;
   dispose(): void;
 }
 
@@ -248,10 +251,12 @@ export const pathLinks = (input: PathLinksInput): PathLinks => {
       const at = row * terminal.cols + col;
       const spans = placedIn(terminal, row);
       const span = spans.find(({ from, to }) => from <= at && at <= to);
-      if (span === undefined) return;
+      if (span === undefined) return undefined;
       await ask([span, ...spans], true);
       const found = foundOf(span);
-      if (found && !gone && turn === presses) host.open(found, span.line);
+      return () => {
+        if (found && !gone && turn === presses) host.open(found, span.line);
+      };
     },
     dispose: () => {
       gone = true;

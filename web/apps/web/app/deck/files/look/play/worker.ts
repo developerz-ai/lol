@@ -20,8 +20,11 @@ export interface WorkerScope {
   };
 }
 
-/** It runs as text in the worker: nothing from outside of it is there but what it is given. */
-export const answerPlays = (scope: WorkerScope, play: string): void => {
+/**
+ * It runs as text in the worker: nothing from outside of it is there but what it is given. A window
+ * that was closed answers no more; a slow line has two minutes for a part of half a megabyte.
+ */
+export const answerPlays = (scope: WorkerScope, play: string, longest = 120_000): void => {
   const gone = (status: number): Response => new Response(null, { status });
   const answer = async ({ request, clientId }: Event, id: string): Promise<Response> => {
     // Whether there is such a worker at all.
@@ -31,13 +34,19 @@ export const answerPlays = (scope: WorkerScope, play: string): void => {
     const page = await scope.clients.get(clientId);
     if (page === undefined) return gone(404);
     const { port1, port2 } = new MessageChannel();
+    let late: ReturnType<typeof setTimeout> | undefined;
     const told = new Promise<Told>((resolve) => {
       port1.onmessage = ({ data }) => resolve(data);
+      late = setTimeout(() => resolve({ status: 504, headers: {}, body: null }), longest);
     });
-    page.postMessage({ play: id, range: request.headers.get('range') }, [port2]);
-    const { status, headers, body } = await told;
-    port1.close();
-    return new Response(body, { status, headers });
+    try {
+      page.postMessage({ play: id, range: request.headers.get('range') }, [port2]);
+      const { status, headers, body } = await told;
+      return new Response(body, { status, headers });
+    } finally {
+      clearTimeout(late);
+      port1.close();
+    }
   };
   // Before the one of the framework, which would ask the server.
   scope.addEventListener('fetch', (event) => {

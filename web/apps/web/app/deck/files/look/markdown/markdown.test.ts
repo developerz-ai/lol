@@ -157,6 +157,31 @@ test('code is copied as it is written', async () => {
   expect([page.all('hr').length, page.all('del').length, page.all('br').length]).toEqual([1, 1, 1]);
 });
 
+test('of many large pictures those are shown that a browser can hold', async () => {
+  using now = pageHere();
+  const large = new Uint8Array(15 * 1024 * 1024);
+  large.set(picture().subarray(0, 100));
+  const it = await shown(
+    Array.from({ length: 12 }, (_, at) => `![${at}](p.png?${at})`).join(' ') +
+      ' ![too large](q.png)',
+    {
+      '/srv/assets/p.png': large,
+      '/srv/assets/q.png': new Uint8Array(17 * 1024 * 1024),
+    },
+  );
+  // One that is never shown takes nobody's place.
+  now.sight(it.page.all('img').slice(-1), true);
+  await Bun.sleep(5);
+  now.sight(it.page.all('img'), true);
+  for (let left = 400; left > 0 && it.page.all('img').some(({ src }) => !src); left -= 1) {
+    await Bun.sleep(5);
+  }
+  expect([it.page.all('img').length, now.urls.size]).toEqual([8, 8]);
+  expect(it.page.textContent).toContain('11');
+  it.shown.dispose();
+  expect(now.urls.size).toBe(0);
+});
+
 test('drawings that would stop the page are their words, one by one and all together', async () => {
   using now = pageHere();
   const heavy = new TextEncoder().encode(

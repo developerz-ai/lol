@@ -39,8 +39,12 @@ export const slugs = (): ((words: string) => string) => {
       .toLowerCase()
       .replace(/[^\p{L}\p{N}\p{M}\s_-]/gu, '')
       .replace(/\s/g, '-');
-    const before = used.get(slug) ?? 0;
-    used.set(slug, before + 1);
-    return before === 0 ? slug : `${slug}-${before}`;
+    let mine = slug;
+    for (let next = used.get(slug) ?? 0; used.has(mine); mine = `${slug}-${next}`) {
+      next += 1;
+      used.set(slug, next);
+    }
+    used.set(mine, 0);
+    return mine;
   };
 };

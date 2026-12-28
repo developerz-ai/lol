@@ -225,14 +225,24 @@ bool still_runs(const PrFacts& f) {
            std::ranges::contains(f.checks, CheckState::pending, &Check::state);
 }
 
+// This job, or another app's check, on a later commit; null: not there.
+const Check* same_on(const PrFacts& later, const Check& c) {
+    const auto it = std::ranges::find_if(later.checks, [&c](const Check& o) {
+        return o.app == c.app && o.workflow == c.workflow && o.name == c.name;
+    });
+    return it == later.checks.end() ? nullptr : &*it;
+}
+
 // `later` runs this as well, so its result there is the one that counts: another commit's paths
-// can start another set of workflows.
+// can start other workflows, and other jobs of the same one.
 bool runs_too(const PrFacts& later, const Check& c) {
-    if (c.workflow.empty()) { // another app's
-        return std::ranges::any_of(
-            later.checks, [&c](const Check& o) { return o.app == c.app && o.name == c.name; });
-    }
-    return std::ranges::contains(later.checks, c.workflow, &Check::workflow) ||
+    const auto* same = same_on(later, c);
+    return same != nullptr && same->state != CheckState::skipped;
+}
+
+// A job that `needs` another is no check before that one is over.
+bool may_come(const PrFacts& later, const Check& c) {
+    return !c.workflow.empty() && same_on(later, c) == nullptr &&
            std::ranges::contains(later.open_runs, c.workflow, &OpenRun::workflow);
 }
 
@@ -335,6 +345,11 @@ asio::awaitable<void> watch_loop(GhRunner* gh,
                     continue;
                 }
                 std::erase_if(red, [&](const Check& c) { return runs_too(later->facts, c); });
+                if (std::ranges::any_of(
+                        red, [&](const Check& c) { return may_come(later->facts, c); })) {
+                    looks.worked();
+                    continue;
+                }
             }
             looks.worked();
             if (!red.empty()) {

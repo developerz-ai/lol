@@ -4,6 +4,7 @@ import { translatorOf } from '../../../parts/translator';
 import type { PartOrWhy } from '../contract';
 import { Lane } from '../lane';
 import { Source } from '../source';
+import { stillIn } from '../still';
 import type { Hooks, Stage } from '../viewer';
 import { El } from './page';
 
@@ -68,6 +69,7 @@ export const aStage = (path: string, files: Readonly<Record<string, Uint8Array |
     el: el as never,
     source,
     signal: closing.signal,
+    still: stillIn(closing.signal),
     t,
     percent: (share) => `${Math.round(share * 100)}%`,
     progress: () => undefined,

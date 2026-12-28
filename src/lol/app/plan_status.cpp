@@ -29,6 +29,10 @@ std::string_view trim(std::string_view s) {
     return s.substr(b, s.find_last_not_of(" \t\r") - b + 1);
 }
 
+std::string_view trim_end(std::string_view s) {
+    return s.substr(0, s.find_last_not_of(" \t\r\n") + 1);
+}
+
 // A YAML scalar's value: a double-quoted one's escapes read (`\"`, `\\`, `\n`, `\t`), a
 // single-quoted one's `''`.
 std::string unquoted(std::string_view v) {
@@ -91,6 +95,9 @@ public:
         }
         return open_ != 0;
     }
+
+    // Has the text ended in a quote that does not close in it?
+    [[nodiscard]] bool open() const { return open_ != 0; }
 
 private:
     char open_ = 0;
@@ -690,12 +697,18 @@ bool block_form(Doc& doc, std::string_view key) {
     std::ranges::replace(flat, '\n', ' '); // a line break in a flow list is a space
     const std::string_view body = flat;
     Quotes quotes;
+    int depth = 0; // a comma in a nested map or list is a part of its item
     std::size_t from = 0;
     for (std::size_t i = 0; i <= body.size(); ++i) {
         if (i < body.size() && quotes.hold(body, i)) {
             continue;
         }
-        if (i == body.size() || body[i] == ',') {
+        const char c = i < body.size() ? body[i] : ',';
+        if (c == '[' || c == '{') {
+            ++depth;
+        } else if (c == ']' || c == '}') {
+            --depth;
+        } else if (c == ',' && depth == 0) {
             if (const auto item = trim(body.substr(from, i - from)); !item.empty()) {
                 items.push_back("  - " + yaml_quoted(unquoted(item)));
             }
@@ -748,15 +761,9 @@ void update_evidence(Doc& doc, const std::vector<std::string>& evidence) {
     lines.insert(lines.begin() + static_cast<std::ptrdiff_t>(end), added.begin(), added.end());
 }
 
-// A list entry without its YAML: the quotes with a comment behind them, or the mark of a folded or
-// literal block (`>-`, `|`). A bare one stays whole: in `PR #20 failed` the number is no comment to
-// whoever wrote it.
+// A list entry without its YAML: the quotes, with a comment behind them. A bare one stays whole: in
+// `PR #20 failed` the number is no comment to whoever wrote it.
 std::string entry_text(std::string_view raw) {
-    if (const auto mark = raw.substr(0, raw.find(' '));
-        !mark.empty() && mark.size() <= 2 && std::string_view{">|"}.contains(mark.front()) &&
-        mark.find_first_not_of(">|+-") == std::string_view::npos) {
-        raw = trim(raw.substr(mark.size()));
-    }
     std::size_t end = 0;
     Quotes quotes;
     while (end < raw.size() && quotes.hold(raw, end)) {
@@ -764,6 +771,23 @@ std::string entry_text(std::string_view raw) {
     }
     const auto behind = trim(raw.substr(std::min(end, raw.size())));
     return unquoted(end > 0 && behind.starts_with('#') ? raw.substr(0, end) : raw);
+}
+
+// `|`, `>-`, `|2-  # why`: the lines below are the entry, to the letter.
+bool block_mark(std::string_view entry) {
+    const auto mark = entry.substr(0, entry.find(' '));
+    const auto behind = trim(entry.substr(mark.size()));
+    return (mark.starts_with('|') || mark.starts_with('>')) &&
+           mark.find_first_not_of("+-123456789", 1) == std::string_view::npos &&
+           (behind.empty() || behind.starts_with('#'));
+}
+
+bool ends_in_quote(std::string_view raw) {
+    Quotes quotes;
+    for (std::size_t i = 0; i < raw.size(); ++i) {
+        (void)quotes.hold(raw, i);
+    }
+    return quotes.open();
 }
 
 // The entries of a list of words under a top-level key, as they stand in the file.
@@ -782,16 +806,34 @@ std::expected<std::vector<std::string>, std::string> entries_of(Doc& doc, std::s
         return no_list();
     }
     auto indent = std::string_view::npos; // the entries': a dash further in is a part of one
+    std::optional<std::size_t> margin;    // of the block that the last entry is; 0 before its text
+    const auto close = [&] {
+        if (!out.empty()) {
+            out.back() = margin ? std::string(trim_end(out.back())) : entry_text(out.back());
+        }
+    };
     const auto under = std::span(doc.lines()).first(at->second).subspan(at->first + 1);
     for (const std::string_view line : under) {
         const auto text = trim(line);
-        if (text.empty() || text.starts_with('#')) {
+        const auto deep = line.find_first_not_of(" \t\r"); // npos: a blank line
+        if (margin && deep > indent) {
+            if (!text.empty()) { // folded ones keep their breaks too: nothing is lost by it
+                margin = *margin == 0 ? deep : std::min(*margin, deep);
+                out.back() += trim_end(line.substr(*margin));
+            }
+            out.back() += *margin == 0 ? "" : "\n";
             continue;
         }
-        const auto deep = line.find_first_not_of(" \t");
+        if (text.empty() ||
+            (text.starts_with('#') && (out.empty() || margin || !ends_in_quote(out.back())))) {
+            continue;
+        }
         if ((text == "-" || text.starts_with("- ")) && deep <= indent) {
+            close();
             indent = deep;
-            out.emplace_back(trim(text.substr(1)));
+            const auto entry = trim(text.substr(1));
+            margin = block_mark(entry) ? std::optional<std::size_t>{0} : std::nullopt;
+            out.emplace_back(margin ? std::string_view{} : entry);
         } else if (out.empty()) {
             return no_list();
         } else { // it goes on
@@ -799,7 +841,7 @@ std::expected<std::vector<std::string>, std::string> entries_of(Doc& doc, std::s
             out.back() += text;
         }
     }
-    std::ranges::transform(out, out.begin(), entry_text);
+    close();
     return out;
 }
 

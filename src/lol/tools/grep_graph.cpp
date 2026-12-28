@@ -47,8 +47,8 @@ bool LookupScope::holds(const fs::path& abs) const {
     if (one_file_) {
         return abs == root_;
     }
-    const auto rel = abs.lexically_relative(root_).generic_string();
-    return !rel.empty() && !rel.starts_with("..") && filter_.keep(rel) &&
+    return search::within(abs, root_) &&
+           filter_.keep(abs.lexically_relative(root_).generic_string()) &&
            (scratch_.empty() || !search::within(abs, scratch_)) && !search::in_lol_state(abs);
 }
 
@@ -88,40 +88,18 @@ Words words_of(const search::GrepFindings& found, const fs::path& cwd) {
     return out;
 }
 
-// What the answer says of one file.
-struct InFile {
-    LineNumbers named;
-    std::vector<const ulsp::Row*> cut; // rows that count more lines than they name
-};
-
-// The lines the cut rows of a file count and do not name (ulsp names five of a function). They
-// stand behind the named ones and hold the name, when those do: exactly as many such lines as are
-// counted are these. Else nullopt: a line more is a comment or another symbol's, a line less a use
-// under an alias (`import { f as g }`), and nobody says which.
-std::optional<LineNumbers> unnamed_lines(const InFile& file, const LineNumbers& words) {
-    std::size_t counted = 0;
-    auto behind = std::numeric_limits<std::uint64_t>::max();
-    for (const auto* row : file.cut) {
-        if (row->lines.empty() || !std::ranges::includes(words, row->lines)) {
-            return std::nullopt;
-        }
-        counted += row->more;
-        behind = std::min(behind, row->lines.back());
-    }
-    LineNumbers out;
-    for (auto it = words.upper_bound(behind); it != words.end(); ++it) {
-        if (!file.named.contains(*it)) {
-            out.insert(*it);
-        }
-    }
-    return out.size() == counted ? std::optional(std::move(out)) : std::nullopt;
+// `src/a.cpp:3`; of a file's own top level the path says it all.
+std::string at(const ulsp::Symbol& symbol) {
+    return symbol.kind == "file" ? symbol.path : std::format("{}:{}", symbol.path, symbol.line);
 }
 
+// The lines the graph names. What it only counts stays a count: which lines those are is a guess,
+// as one of them may use an alias (`import { f as g }`) while a comment holds the name.
 struct Lines {
     std::set<Line> sure;
     std::map<Line, std::size_t> uncertain; // → how many definitions the use may mean
-    std::vector<std::string> cut;          // proven, not found: `4 in function `f` (src/a.cpp:3)`
-    std::size_t cut_uncertain = 0;
+    std::vector<std::string> unnamed;      // proven: `4 in function `f` (src/a.cpp:3)`
+    std::size_t unnamed_uncertain = 0;
 
     void add(bool certain, const Line& line, std::size_t fits) {
         if (certain) {
@@ -130,61 +108,36 @@ struct Lines {
             it->second = std::min(it->second, fits);
         }
     }
-};
 
-// `src/a.cpp:3`; of a file's own top level the path says it all.
-std::string at(const ulsp::Symbol& symbol) {
-    return symbol.kind == "file" ? symbol.path : std::format("{}:{}", symbol.path, symbol.line);
-}
+    void count(const ulsp::Row& row, std::size_t uses) {
+        if (!row.certain) {
+            unnamed_uncertain += uses;
+        } else if (row.in.kind == "file") {
+            unnamed.push_back(std::format("{} in {}", uses, row.in.path));
+        } else {
+            unnamed.push_back(
+                std::format("{} in {} `{}` ({})", uses, row.in.kind, row.in.name, at(row.in)));
+        }
+    }
+};
 
 Lines lines_of(const CodeIndex::Uses& uses,
                const Words& words,
                const fs::path& base,
                const LookupScope& scope) {
     Lines out;
-    std::map<fs::path, InFile> files;
     for (const auto& row : uses.rows) {
         const auto path = (base / row.in.path).lexically_normal();
         if (!scope.holds(path)) {
             continue;
         }
-        auto& file = files[path];
-        if (row.lines.empty()) { // an edge without a place of its own: the one it starts at
-            out.add(row.certain, {path, row.in.line}, row.fits);
-        }
         for (const auto line : row.lines) {
             out.add(row.certain, {path, line}, row.fits);
-            file.named.insert(line);
         }
-        if (row.more > 0) {
-            file.cut.push_back(&row);
-        }
-    }
-    for (const auto& [path, file] : files) {
-        if (file.cut.empty()) {
-            continue;
-        }
-        const auto here = words.find(path);
-        const auto rest = here == words.end() ? std::nullopt : unnamed_lines(file, here->second);
-        if (rest) {
-            const bool certain = std::ranges::all_of(file.cut, &ulsp::Row::certain);
-            for (const auto line : *rest) {
-                out.add(certain, {path, line}, file.cut.front()->fits);
-            }
-            continue;
-        }
-        for (const auto* row : file.cut) {
-            if (!row->certain) {
-                out.cut_uncertain += row->more;
-                continue;
-            }
-            out.cut.push_back(row->in.kind == "file"
-                                  ? std::format("{} in {}", row->more, row->in.path)
-                                  : std::format("{} in {} `{}` ({})",
-                                                row->more,
-                                                row->in.kind,
-                                                row->in.name,
-                                                at(row->in)));
+        // An edge without a line is a use somewhere in there.
+        if (const auto more = row.lines.empty() ? std::max<std::size_t>(row.more, 1) : row.more;
+            more > 0) {
+            out.count(row, more);
         }
     }
     for (const auto& place : uses.hints) {
@@ -343,37 +296,37 @@ std::optional<std::string> render_uses(const CodeIndex::Uses& uses,
                                        const fs::path& base) {
     auto words = words_of(found, q.cwd);
     const auto lines = lines_of(uses, words, base, LookupScope(q));
-    if (lines.sure.empty() && lines.uncertain.empty()) {
-        return std::nullopt;
-    }
-    std::string out = lines.sure.empty()
-                          ? std::format("no proven use of `{}` ({})", what.name, at(uses.of))
-                          : search::render_grep(search::findings_at(sites_of(lines.sure), q),
-                                                q.max,
-                                                what.more_call);
     const auto left = q.max - std::min(q.max, lines.sure.size());
     const auto room = what.max_given ? left : std::min(left, kUncertain);
     std::vector<std::pair<Line, std::size_t>> likely(lines.uncertain.begin(),
                                                      lines.uncertain.end());
     std::ranges::stable_sort(likely, {}, &std::pair<Line, std::size_t>::second);
     likely.resize(std::min(likely.size(), room));
-    if (!likely.empty()) {
-        std::set<Line> shown;
-        for (auto& [line, fits] : likely) {
-            shown.insert(std::move(line));
-        }
+    std::set<Line> shown;
+    for (auto& [line, fits] : likely) {
+        shown.insert(std::move(line));
+    }
+    auto proven = search::findings_at(sites_of(lines.sure), q);
+    auto possible = search::findings_at(sites_of(shown), q);
+    if (proven.files.empty() && possible.files.empty()) {
+        return std::nullopt; // no use, or none that is still there: a file is shorter by now
+    }
+    std::string out = proven.files.empty()
+                          ? std::format("no proven use of `{}` ({})", what.name, at(uses.of))
+                          : search::render_grep(std::move(proven), q.max, what.more_call);
+    if (!possible.files.empty()) {
         out += std::format("\n\nuncertain (the name fits, the type is not known):\n\n{}",
-                           search::render_grep(search::findings_at(sites_of(shown), q), q.max));
+                           search::render_grep(std::move(possible), q.max));
     }
     const auto note = [&out](const std::string& text) { out += std::format("\n[{}]", text); };
     const auto hidden = lines.uncertain.size() - likely.size();
-    if (hidden + lines.cut_uncertain > 0) {
+    if (hidden + lines.unnamed_uncertain > 0) {
         note(std::format("{} more uncertain uses{}",
-                         hidden + lines.cut_uncertain,
+                         hidden + lines.unnamed_uncertain,
                          hidden > 0 ? ": " + what.more_call : ""));
     }
-    if (!lines.cut.empty()) {
-        note("more uses, not listed: " + listed(lines.cut, kNamedCuts));
+    if (!lines.unnamed.empty()) {
+        note("more uses, not listed: " + listed(lines.unnamed, kNamedCuts));
     }
     if (!uses.others.empty()) {
         note(namesakes_note(what, uses));

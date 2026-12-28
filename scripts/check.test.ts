@@ -240,6 +240,18 @@ describe('--syntax', () => {
     };
   }
 
+  test('with a stage asked for or left out it is bad usage: 79 would stand for a stage nobody ran', () => {
+    for (const stage of [
+      ['--only', 'asan'],
+      ['--skip', 'web'],
+    ]) {
+      const argv = ['bun', join(repo, 'scripts/check.ts'), '--syntax', ...stage, 'src/main.cpp'];
+      const p = Bun.spawnSync(argv, { cwd: repo });
+      expect({ stage, code: p.exitCode }).toEqual({ stage, code: EXIT.usage });
+      expect(p.stderr.toString()).toContain('do not mix');
+    }
+  });
+
   test("the build's own GCC and the one nearest CI's read the files; nothing builds or queues", async () => {
     // CI's own is the first choice wherever it is: with it here, no other GCC of the machine counts.
     writeFileSync(join(sandbox, 'g++-14'), '#!/bin/sh\nexit 1\n', { mode: 0o755 });

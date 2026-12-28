@@ -3,6 +3,7 @@
 #include "lol/config/scrub.hpp"
 #include "lol/provider/messages.hpp"
 #include "lol/store/sessions.hpp"
+#include "lol/tools/fs.hpp"
 
 #include <cstddef>
 #include <expected>
@@ -53,7 +54,8 @@ private:
     struct Agent {
         std::string name;
         std::string file;
-        std::size_t messages = 0; // so many were written to it: the next one's number
+        std::size_t messages = 0;   // so many were written to it: the next one's number
+        tools::FileStamp written{}; // the file itself, as an agent may put another in its place
     };
 
     std::mutex mutex_; // one write at a time; guards what follows

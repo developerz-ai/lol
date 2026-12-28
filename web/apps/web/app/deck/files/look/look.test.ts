@@ -324,7 +324,12 @@ test(
       await at.until(() => at.texts.length > 0);
       expect([at.texts, at.it.find('[role="alert"]')]).toEqual([[path], null]);
     }
-    // One that is broken is not.
+    // One that says what it lacks is not, nor one that is broken.
+    const lacking = JSON.stringify({ asset: { version: '2.0' }, buffers: [{ uri: 'ring.bin' }] });
+    const model = await mounted('/a.glb', { files: { '/a.glb': lacking } });
+    using __ = model.it;
+    expect(model.it.text('[role="alert"]')).toContain('ring.bin');
+    expect(model.texts).toEqual([]);
     const broken = await mounted('/b.png', { files: { '/b.png': '\0\x01' } });
     using _ = broken.it;
     expect(broken.it.text('[role="alert"]')).toContain('damaged');

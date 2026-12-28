@@ -81,9 +81,15 @@ export class Source {
           const part = Math.min(lane.part, out.length - from);
           if (part <= 0) return;
           next += part;
-          const got = await lane.timed(part, () => this.#part(at + from, part, stamp));
-          if (got.bytes.length !== part) throw because('changed');
-          out.set(got.bytes, from);
+          try {
+            const got = await lane.timed(part, () => this.#part(at + from, part, stamp));
+            if (got.bytes.length !== part) throw because('changed');
+            out.set(got.bytes, from);
+          } catch (error) {
+            // Nobody waits for the rest any more.
+            next = out.length;
+            throw error;
+          }
         });
       }
     };

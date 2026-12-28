@@ -85,6 +85,17 @@ test('a terminal that is gone before its paths are loaded opens none', async () 
   expect(did.opened).toEqual([]);
 });
 
+test('what was pressed is opened, also when something else is drawn there a moment later', async () => {
+  const { el, did, terminal } = setup();
+  withText(terminal, 'src/a.ts');
+  press(el, 5);
+  await import('./path-links');
+  await Bun.sleep(0);
+  withText(terminal, 'src/b.ts');
+  await later(did);
+  expect(did.opened).toEqual([['/w/src/a.ts', undefined]]);
+});
+
 test('pressed twice it is marked to be copied, and not opened', async () => {
   const { el, did, terminal } = setup();
   withText(terminal, 'src/a.ts');

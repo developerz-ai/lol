@@ -30,15 +30,15 @@ const TYPES: Readonly<Record<string, string>> = {
 };
 
 const addressOf = async (stage: Stage, type: string): Promise<readonly [string, () => void]> => {
-  const { source, signal } = stage;
+  const { source, signal, still } = stage;
   const { serviceWorker } = navigator;
-  if (await canStream(serviceWorker)) {
+  if (await still(canStream(serviceWorker))) {
     const { address, stop } = feed(serviceWorker, source, type, (error) => {
       if (!signal.aborted) stage.fail(error);
     });
     return [address, stop];
   }
-  const url = URL.createObjectURL(await source.blob(MOST, type, stage.progress));
+  const url = URL.createObjectURL(await still(source.blob(MOST, type, stage.progress)));
   return [url, () => URL.revokeObjectURL(url)];
 };
 
@@ -63,12 +63,11 @@ const playing =
     const known = new Promise<void>((resolve, reject) => {
       player.onloadedmetadata = () => resolve();
       player.onerror = () => reject(because('notPlayed'));
-      stage.signal.addEventListener('abort', () => reject(stage.signal.reason), { once: true });
     });
     player.src = address;
     stage.el.append(player);
     try {
-      await known;
+      await stage.still(known);
     } catch (error) {
       stop();
       throw error;

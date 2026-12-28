@@ -60,6 +60,14 @@ case $1 in
       found=
       for dir in "${dirs[@]}"; do
         flatten "$dir/$path"
+        # Above a link is above what it leads to, for all who open it.
+        if [[ -e $dir/$path && ! $flat -ef $dir/$path ]]; then
+          if [[ -d $dir/$path ]]; then
+            flat=$(cd -P -- "$dir/$path" && pwd)
+          else
+            flatten "$(cd -P -- "$dir/${path%/*}" && pwd)/${path##*/}"
+          fi
+        fi
         if [[ -f $flat ]]; then
           found=f dir=${flat%/*}
           root_of "$dir" || root=$dir
@@ -89,7 +97,8 @@ case $1 in
     # Git also has names that are gone, that lead to a folder, or that are one: another repository.
     # shellcheck disable=SC2016 # that is for the bash it starts
     there() { xargs -0r bash -c 'for each; do [[ ! -f $each ]] || printf "%s\0" "$each"; done' _; }
-    all 2>/dev/null | there 2>/dev/null | head -zn "$3" | head -c "$4"
+    # One that a merge left open is there three times, one after the other.
+    all 2>/dev/null | LC_ALL=C uniq -z | there 2>/dev/null | head -zn "$3" | head -c "$4"
     # Time was up: there may be more, and the last one may be half a name.
     ((PIPESTATUS[0] != 124)) || printf '\0/'
     ;;

@@ -4,7 +4,7 @@
 import { describe, expect, test } from 'bun:test';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { CAUSE_CAP, Causes, cleanLine, FailedTests, sameTest, saysNothing } from './ci-log';
+import { CAUSE_CAP, Causes, cleanLine, FailedTests, saysNothing } from './ci-log';
 
 const fixture = (name: string): Causes => {
   const c = new Causes();
@@ -317,7 +317,33 @@ describe('the names of the failed tests', () => {
       'mcp stdio: a cancelled call sends notifications/cancelled and reports cancelled',
       'a name without a colon that is longer than the line is wide goes on in the next one',
     ]);
-    expect(sameTest('a/\n b  c')).toBe(sameTest('a/b c'));
+  });
+
+  test('two names that differ in a space alone are two tests; a name broken inside a word is whole', () => {
+    expect(
+      names([
+        'The following tests FAILED:',
+        '\t 7 - parse AB (Failed) parse',
+        '\t 8 - parse A B (Failed) parse',
+      ]),
+    ).toEqual(['parse AB', 'parse A B']);
+    expect(
+      names([
+        ...block(
+          'stream: a 400 asking for what the history needs turns its quirk on for the re-',
+          '        send',
+        ),
+        'tests/a_test.cpp:9: FAILED:',
+        ...block(
+          'a run that was cut in the middle of a step goes on with what it had done so far -',
+          'or says why',
+        ),
+        'tests/a_test.cpp:9: FAILED:',
+      ]),
+    ).toEqual([
+      'stream: a 400 asking for what the history needs turns its quirk on for the re-send',
+      'a run that was cut in the middle of a step goes on with what it had done so far - or says why',
+    ]);
   });
 
   test("Bun's, and none where a build broke", () => {

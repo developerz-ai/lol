@@ -55,7 +55,11 @@ only_here(ProcessShell& shell, std::filesystem::path cwd, std::string branch, st
                     "git rev-parse -q --verify \"$b\" >/dev/null || exit 0; "
                     "git cat-file -e \"$h^{{commit}}\" 2>/dev/null || h=; "
                     "[ -n \"$h$(git for-each-ref \"refs/remotes/*/$name\")\" ] || exit 0; "
-                    "c=$(git log --no-merges --format='%h %H %s' \"$b\" --not $h --remotes) || "
+                    "c=$(git log --no-merges --format='%h %H %s' \"$b\" --not $h --remotes && "
+                    // A merge is work where it says what neither side does: a resolved conflict.
+                    "for m in $(git rev-list --merges \"$b\" --not $h --remotes); do "
+                    "[ -z \"$(git diff-tree --cc --no-commit-id \"$m\")\" ] || "
+                    "git log -1 --format='%h %H %s' \"$m\"; done) || "
                     "exit; [ -n \"$c\" ] || exit 0; "
                     "[ -z \"$h\" ] || git cherry \"$h\" \"$b\" || exit; "
                     "printf '%s\\n' \"$c\"",

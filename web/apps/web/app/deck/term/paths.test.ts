@@ -116,7 +116,12 @@ test('what git puts before a path is told apart, as there may be such a folder',
   expect(pathsIn('--- a/src/x.ts').map(({ path, or }) => [path, or])).toEqual([
     ['a/src/x.ts', 'src/x.ts'],
   ]);
-  expect(pathsIn('app/x.ts')[0]).not.toHaveProperty('or');
+  const ors = (line: string) => pathsIn(line).map(({ or }) => or);
+  expect(ors('diff --git a/src/x.ts b/src/y.ts')).toEqual(['src/x.ts', 'src/y.ts']);
+  expect(ors('│ +++ w/src/x.ts')).toEqual(['src/x.ts']);
+  expect(ors('Binary files a/x.png and b/x.png differ')).toEqual(['x.png', 'x.png']);
+  // Elsewhere it is the folder it says.
+  expect(ors('read w/config.ts, a/b.ts:3')).toEqual([undefined, undefined]);
 });
 
 test('quotes are told apart one pair after the other', () => {

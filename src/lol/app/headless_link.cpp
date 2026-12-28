@@ -10,20 +10,21 @@
 #include "lol/ui/status.hpp"
 
 #include <cstddef>
+#include <deque>
 #include <format>
-#include <ranges>
 #include <string>
 #include <utility>
 #include <variant>
-#include <vector>
 
 namespace lol::app {
 
 namespace {
 
-// Lines that main has not read yet. While a command of an hour runs it reads none: a program that
-// writes on and on is held off by the FIFO then, and not kept in memory.
+// Lines that main has not read yet: while its provider is down for an hour it reads none. As many
+// bytes as a FIFO holds wait behind them; a program that writes on and on is held off then, and not
+// kept in memory.
 constexpr std::size_t kUnreadMax = 32;
+constexpr std::size_t kHeldMax = 64UZ * 1024;
 constexpr std::size_t kQuotedMax = 80; // of a line, where lol says what became of it
 
 } // namespace
@@ -116,16 +117,25 @@ void HeadlessLink::ended(End end, std::string_view report) {
 // --- `in` ---------------------------------------------------------------------------------------
 
 void HeadlessLink::hear_locked() {
-    while (over_ || session_.queued() < kUnreadMax) {
-        const auto input = link_.take();
+    const auto room = [this] { return session_.queued() < kUnreadMax; };
+    while (!held_.empty() && room()) {
+        enter(held_.front());
+        held_bytes_ -= held_.front().size();
+        held_.pop_front();
+    }
+    while (over_ || held_bytes_ < kHeldMax) {
+        auto input = link_.take();
         if (!input) {
             return;
         }
-        if (const auto* const line = std::get_if<Link::Line>(&*input); line != nullptr && over_) {
+        if (auto* const line = std::get_if<Link::Line>(&*input); line != nullptr && over_) {
             link_.on_notice(std::format("not kept: {}: the run is over, and lol leaves",
                                         agent::first_line(line->text, kQuotedMax)));
-        } else if (line != nullptr) {
+        } else if (line != nullptr && held_.empty() && room()) {
             enter(line->text);
+        } else if (line != nullptr) {
+            held_bytes_ += line->text.size();
+            held_.push_back(std::move(line->text));
         } else if (std::holds_alternative<Link::Answer>(*input)) {
             link_.on_notice("an answer came through LOL_LINK, and no question waits for one: "
                             "ignored (lol -p ends with exit 4 when it has to ask)");
@@ -163,34 +173,35 @@ void HeadlessLink::enter(std::string_view text) {
     if (input.text.empty()) {
         return;
     }
-    link_.say(input.text);
     const auto& root = session_.repo_root().empty() ? session_.cwd() : session_.repo_root();
     auto said = agent::attach_files(input.text, root);
     if (!said) {
         link_.on_notice("not attached: " + said.error());
     }
     session_.queue(std::move(said).value_or(input.text), input.text);
+    link_.say(input.text); // after it: who reads this knows that the run has the line
 }
 
 void HeadlessLink::close() {
-    std::vector<std::string> unread; // the newest first
+    std::deque<std::string> unread;
     {
         const std::scoped_lock lock(lines_mutex_);
         hear_locked();
         over_ = true;
-        while (auto line = session_.recall()) {
-            unread.push_back(std::move(*line));
+        unread = std::exchange(held_, {});
+        while (auto line = session_.recall()) { // the newest first
+            unread.push_front(std::move(*line));
         }
     }
     if (unread.empty()) {
         return;
     }
     std::string text = "The user typed this just before lol ended. Nothing has acted on it yet:";
-    for (const auto& line : unread | std::views::reverse) {
+    for (const auto& line : unread) {
         text += "\n\n" + line;
     }
     const bool kept = session_.add_context(std::move(text));
-    for (const auto& line : unread | std::views::reverse) {
+    for (const auto& line : unread) {
         link_.on_notice(std::format(
             "{}: {}", kept ? "kept for lol -c" : "not kept", agent::first_line(line, kQuotedMax)));
     }

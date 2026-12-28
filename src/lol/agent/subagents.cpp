@@ -1482,9 +1482,10 @@ bool Hive::first_told(const std::string& path, std::uint64_t bytes) {
 }
 
 asio::awaitable<std::string> Hive::learned_for(const Member& member) {
-    // A repo's own role with no file to write may well be a reviewer by another name.
-    const bool builds =
-        job_of(member) == "worker" && (member.role_def == nullptr || !member.files.empty());
+    // A repo's own `plan` is a planner too, though it does a worker's job for the staff; and its
+    // role with no file to write may well be a reviewer by another name.
+    const bool builds = job_of(member) == "worker" && member.role != "plan" &&
+                        (member.role_def == nullptr || !member.files.empty());
     if (!builds || !setup_.learned) {
         co_return std::string{};
     }

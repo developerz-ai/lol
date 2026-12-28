@@ -70,6 +70,7 @@ struct Frame {
     std::string status; // ok, partial, not_found, refused, error
     std::string summary;
     bool fresh = false;                 // every change on disk is in the index
+    std::uint64_t epoch = 0;            // of the index: another one after every change
     std::string next;                   // the cursor of the next page
     std::vector<std::string_view> body; // its lines, into the text it was read from
 };
@@ -167,18 +168,19 @@ private:
         std::string server;
         std::string repo;
         mcp::Clock::time_point until;
+        std::optional<std::uint64_t> epoch{}; // of the first answer: the parts of one are of one
     };
 
     template <class T>
     using Got = boost::asio::awaitable<std::expected<T, Miss>>;
 
     boost::asio::awaitable<std::optional<Answer>> lookup(Question question);
-    Got<Answer> answer(const Asking& to, const Question& question);
-    Got<Uses> all_uses(const Asking& to, const Question& question);
-    Got<ulsp::Relations> relations(const Asking& to, std::string symbol, std::size_t enough);
-    Got<std::vector<ulsp::Symbol>> search(const Asking& to, const std::string& name);
+    Got<Answer> answer(Asking& to, const Question& question);
+    Got<Uses> all_uses(Asking& to, const Question& question);
+    Got<ulsp::Relations> relations(Asking& to, std::string symbol, std::size_t enough);
+    Got<std::vector<ulsp::Symbol>> search(Asking& to, const std::string& name);
     // The text of the answer, kept by the caller while it reads the frame.
-    Got<std::string> ask(const Asking& to, std::string tool, boost::json::object args);
+    Got<std::string> ask(Asking& to, std::string tool, boost::json::object args);
 
     [[nodiscard]] bool pausing(const std::string& repo) const;
     void missed(const std::string& repo, const Miss& miss);

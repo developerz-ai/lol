@@ -540,7 +540,7 @@ next_step: "x"
                                       "one build, don't build per seat",
                                       "PR #20 first, then the rest: it is stacked",
                                       "a line that runs over two",
-                                      "folded text",
+                                      "folded\ntext",
                                       "what: a map why: as models write them"});
     CHECK(learned.lists.tried_failed == List{"make -j, by hand", "retry"});
 
@@ -558,6 +558,34 @@ next_step: "x"
             lol::app::learned_in(std::format("status: {}\nworks:\n- \"it did\"\n", over));
         CHECK(done.lists.works.empty());
     }
+}
+
+TEST_CASE("plan status: an entry of the learned lists loses none of what it says",
+          "[app][plan_status]") {
+    const auto learned = lol::app::learned_in(R"(works:
+  - |
+    #!/bin/sh
+    # one job at a time
+    for f in *; do
+      make "$f"   # slow
+
+    done
+  # a line for whoever reads the file
+  - |2-
+    "$HOME"/bin/x   # quoted
+  - "it runs on, and
+    #212 is a part of it"
+tried_failed: [{what: build, why: "two jobs, one disk"}, [a, b], plain]
+)");
+    CHECK(learned.unreadable.empty());
+    CHECK(learned.lists.works ==
+          std::vector<std::string>{"#!/bin/sh\n# one job at a time\nfor f in *; do\n"
+                                   "  make \"$f\"   # slow\n\ndone",
+                                   "\"$HOME\"/bin/x   # quoted",
+                                   "it runs on, and #212 is a part of it"});
+    CHECK(
+        learned.lists.tried_failed ==
+        std::vector<std::string>{"{what: build, why: \"two jobs, one disk\"}", "[a, b]", "plain"});
 }
 
 TEST_CASE("plan status: a list that is none says why, and leaves the other whole",

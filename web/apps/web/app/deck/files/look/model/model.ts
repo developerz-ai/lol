@@ -31,23 +31,21 @@ const gltfOf = async (kit: Kit, { source, progress }: Stage): Promise<Object3D> 
 
 /** A script of its own, as it is loaded a second time as a worker. */
 const parsed = async (kit: Kit, stage: Stage, format: Format): Promise<Object3D> => {
-  const { source, signal, progress } = stage;
-  const [{ parseAside }, bytes] = await Promise.all([
-    import('./parse'),
-    source.whole(MOST, progress),
-  ]);
-  return objectOf(kit, await parseAside(format, bytes.buffer, signal));
+  const { source, still, progress } = stage;
+  const [{ parseAside }, bytes] = await still(
+    Promise.all([import('./parse'), source.whole(MOST, progress)]),
+  );
+  return objectOf(kit, await parseAside(format, bytes.buffer, still));
 };
 
 const drawn = async (
   [stage, hooks]: Parameters<Viewer>,
   kits: () => Promise<Kit>,
 ): Promise<Shown> => {
-  const { source, signal, t } = stage;
+  const { source, still, t } = stage;
   const ending = source.name.slice(source.name.lastIndexOf('.') + 1).toLowerCase();
-  const kit = await kits();
-  const object = isParsed(ending) ? await parsed(kit, stage, ending) : await gltfOf(kit, stage);
-  signal.throwIfAborted();
+  const kit = await still(kits());
+  const object = await still(isParsed(ending) ? parsed(kit, stage, ending) : gltfOf(kit, stage));
   const canvas = make('canvas', 'solid');
   stage.el.append(canvas);
   let view: View;

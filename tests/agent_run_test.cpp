@@ -846,6 +846,14 @@ TEST_CASE("run: a proof that a later PR can have broken is asked for again, once
     SECTION("a part of the gate is not the gate") {
         steps.push_back(runs("p", "bin/check src/a.cpp"));
     }
+    SECTION("what passed on a checkout that nobody brought up to date has not seen the merges") {
+        steps.push_back(runs("g2", "bin/check"));
+        steps.push_back(runs("t2", "make test"));
+    }
+    SECTION("nor did it before the pull") {
+        steps.push_back(runs("g2", "bin/check"));
+        steps.push_back(runs("u", "git switch main && git pull"));
+    }
     const auto result = land(rig, std::move(steps), {1, 3});
     // The agent only says that it cannot (its server is gone): the second `met` ends the run.
     CHECK(result.status == RunResult::Status::met);
@@ -880,6 +888,10 @@ TEST_CASE("run: a proof that no later PR can have broken is not asked for again"
     SECTION("the gate of these PRs passed after the last merge") {
         steps.push_back(runs("g", "git pull -q && bin/check 2>&1 | tail -3"));
     }
+    SECTION("the gate passed, or its own command, after a pull in a call before it") {
+        steps.push_back(runs("u", "git switch main && git pull --ff-only"));
+        steps.push_back(GENERATE(runs("g", "bin/check"), runs("t2", "make test")));
+    }
     SECTION("no command proved it") {
         steps.front() = call("r", "read", {{"path", "README.md"}});
     }
@@ -908,7 +920,7 @@ TEST_CASE("run: a proof that no later PR can have broken is not asked for again"
 TEST_CASE("run: what failed behind a pipe makes no proof new again", "[agent][run][judge]") {
     // The line ends with the code of `tail`: how the check went stands in the bash tool's row.
     Rig rig;
-    const std::string proof = "make test 2>&1 | tail -3";
+    const std::string proof = "git pull -q && make test 2>&1 | tail -3";
     std::string again = proof;
     std::string codes = "[exit codes of the pipe: 2 0]";
     std::size_t verdicts = 2;
@@ -919,7 +931,7 @@ TEST_CASE("run: what failed behind a pipe makes no proof new again", "[agent][ru
         codes = "[exit codes: git 0 && bin/check 1 | tail 0]";
     }
     SECTION("none failed, and one had no need to run") {
-        codes = "[exit codes: make 0 | tail 0 || true -]";
+        codes = "[exit codes: git 0 && make 0 | tail 0 || true -]";
         verdicts = 1;
     }
     int ran = 0;

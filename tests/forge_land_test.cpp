@@ -298,19 +298,7 @@ void commented_by(json::value& status, std::string_view app, std::string_view bo
 
 TEST_CASE("a review app out of quota is named, and is no red CI", "[tools][forge]") {
     Land f;
-    SECTION("in words about reviews") {
-        f.now(with(app_failure("revue", "Review rate limited")));
-    }
-    SECTION("in any words, when it reviewed here before") {
-        auto status = with(app_failure("revue", "Usage limit reached"));
-        reviewed_by(status, "revue");
-        f.now(status);
-    }
-    SECTION("in any words, when it says in a comment that it cannot review") {
-        auto status = with(app_failure("revue", "Usage limit reached"));
-        commented_by(status, "revue", "I could not review this pull request: usage limit reached.");
-        f.now(status);
-    }
+    f.now(with(app_failure("revue", "Review rate limited")));
     const auto s = f.status();
     CAPTURE(s);
     CHECK(has(s, "verdict: green"));
@@ -332,6 +320,11 @@ TEST_CASE("only a review app's own quota excuses its check", "[tools][forge]") {
     SECTION("nor did one that says the same in a comment") {
         auto status = with(app_failure("circleci-checks", "Build not run: out of credits"));
         commented_by(status, "circleci-checks", "Your organization is out of credits.");
+        f.now(status);
+    }
+    SECTION("an app that reviews may build as well") {
+        auto status = with(app_failure("revue", "Build not run: out of credits"));
+        reviewed_by(status, "revue");
         f.now(status);
     }
     SECTION("a preview is no review") {
@@ -394,17 +387,7 @@ TEST_CASE("a check out of quota is no CI when it is alone", "[tools][forge]") {
 TEST_CASE("out_of_quota: a limit of the bot's own, not any refusal", "[tools][forge]") {
     CHECK(forge::out_of_quota("Review rate limited") == "review rate limited");
     CHECK(forge::out_of_quota("Bugbot stopped. Usage limit reached").empty()); // CI says it too
-    CHECK(forge::out_of_quota("Bugbot stopped. Usage limit reached", true) ==
-          "usage limit reached");
     CHECK(forge::out_of_quota("This pull request is too large to review").empty());
     CHECK(forge::out_of_quota("Review skipped").empty());
-    CHECK(forge::out_of_quota("Found 2 issues, one of them a rate limit", true).empty());
-}
-
-TEST_CASE("by_reviewer: words that only a review bot writes", "[tools][forge]") {
-    CHECK(forge::by_reviewer("Review rate limited"));
-    CHECK(forge::by_reviewer("## Code review\nNo issues found."));
-    CHECK_FALSE(forge::by_reviewer("Your organization is out of credits."));
-    CHECK_FALSE(forge::by_reviewer("Preview rate limited"));
-    CHECK_FALSE(forge::by_reviewer("Deploy preview info: https://example.com"));
+    CHECK(forge::out_of_quota("Found 2 issues, one of them a rate limit").empty());
 }

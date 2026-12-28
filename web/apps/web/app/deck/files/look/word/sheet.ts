@@ -4,8 +4,8 @@
 
 /** Elements and classes by their names, each in another one, and the sign before an item. */
 const OWN = /^(?:[\w\s.>-]|[^\0-\x7f])+(?:::?before)?$/;
-/** A picture of the file itself, for the sign of a list. */
-const IN_PLACE = /url\(\s*["']?data:[^)\\]*\)/gi;
+/** A picture of the file itself, for the sign of a list; no drawing, which could stop the page. */
+const IN_PLACE = /url\(\s*["']?data:(?!image\/svg)[^)\\\s]*\)/gi;
 const LOADS = /(?:url|src|image|image-set)\(/i;
 const STAYS: ReadonlySet<string> = new Set(['static', 'relative', 'absolute']);
 

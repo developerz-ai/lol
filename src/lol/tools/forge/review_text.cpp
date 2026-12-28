@@ -230,13 +230,13 @@ std::string refusal(std::string_view body) {
     return refusal_in(opening(body, kOpening)).sentence;
 }
 
-std::string out_of_quota(std::string_view body, bool reviewer) {
+std::string out_of_quota(std::string_view body) {
     static constexpr std::array<std::string_view, 6> kMarks{
         "rate limit", "usage limit", "review limit", "limit reached", "quota", "credits"};
     auto [phrase, sentence] = refusal_in(opening(body, kOpening));
     const bool quota = std::ranges::any_of(
         kMarks, [&sentence](auto mark) { return find_words(sentence, mark) != sentence.npos; });
-    return quota && (reviewer || phrase.contains("review")) ? std::move(sentence) : std::string();
+    return quota && phrase.contains("review") ? std::move(sentence) : std::string();
 }
 
 bool in_progress(std::string_view body) {
@@ -252,7 +252,7 @@ bool in_progress(std::string_view body) {
     return std::ranges::any_of(kMarks, [&text](auto mark) { return text.contains(mark); });
 }
 
-bool by_reviewer(std::string_view body) {
+bool speaks_of_review(std::string_view body) {
     static constexpr std::array<std::string_view, 8> kMarks{"code review",
                                                             "reviewed commit",
                                                             "last reviewed",
@@ -262,13 +262,9 @@ bool by_reviewer(std::string_view body) {
                                                             "review info",
                                                             "actionable comment"};
     const auto text = opening(body, 4000);
-    return refusal_in(opening(body, kOpening)).phrase.contains("review") ||
-           std::ranges::any_of(kMarks,
-                               [&text](auto mark) { return find_words(text, mark) != text.npos; });
-}
-
-bool speaks_of_review(std::string_view body) {
-    return !refusal(body).empty() || by_reviewer(body);
+    return !refusal(body).empty() || std::ranges::any_of(kMarks, [&text](auto mark) {
+        return find_words(text, mark) != text.npos;
+    });
 }
 
 } // namespace lol::tools::forge

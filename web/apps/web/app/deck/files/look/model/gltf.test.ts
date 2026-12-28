@@ -1,4 +1,8 @@
 import { expect, test } from '@ultimat3/testing';
+import type { LookProps } from '../contract';
+import { toldIn } from '../errors';
+import { Lane } from '../lane';
+import { Source } from '../source';
 import { aSource } from '../testing/file';
 import { aPage } from '../testing/page';
 import { loadBeside } from './gltf';
@@ -43,4 +47,26 @@ test('pictures beside it are there under their names, and one that is gone is le
   beside[Symbol.dispose]();
   expect(page.urls.size).toBe(0);
   await expect(loadBeside({ buffers: [{ uri: 'data:;base64,%' }] }, source)).rejects.toThrow();
+  expect(page.urls.size).toBe(0);
+});
+
+test('what is beside it is counted together, and nothing is loaded past the bound', async () => {
+  using page = aPage();
+  const part = 60 * 1024 * 1024;
+  const asked: string[] = [];
+  const read: LookProps['read'] = async (path, { at, length }) => {
+    asked.push(path);
+    const bytes = Buffer.alloc(Math.min(length, part - at)).toString('base64');
+    return { bytes, size: part, stamp: '1' };
+  };
+  const source = new Source('/m/a.gltf', {
+    read,
+    signal: new AbortController().signal,
+    lane: new Lane(),
+  });
+  const buffers = Array.from({ length: 20 }, (_, at) => ({ uri: `${at}.bin` }));
+  const thrown = await loadBeside({ buffers }, source).catch((error: unknown) => error);
+  expect(toldIn(thrown)).toEqual({ reason: 'tooBig', vars: { most: '256 MB' } });
+  expect(new Set(asked).size).toBe(5);
+  expect(page.urls.size).toBe(0);
 });

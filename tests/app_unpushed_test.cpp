@@ -213,6 +213,21 @@ TEST_CASE("unpushed: what a rebase on the forge or a merge of the base left here
     CHECK(repo.only_here("feat/x", head) == std::vector{later + " work"});
 }
 
+TEST_CASE("unpushed: a merge that somebody resolved by hand is work", "[app]") {
+    Repo repo;
+    repo.sh(
+        "git switch -q -c feat/x && echo ours > fee && git add fee && git commit -q -m fee && "
+        "git push -q origin feat/x && git switch -q main && echo theirs > fee && git add fee && "
+        "git commit -q -m other && git push -q origin main && git switch -q feat/x");
+    const auto head = repo.out("git rev-parse HEAD");
+    repo.sh("! git merge -q main >/dev/null 2>&1 && echo both > fee && git add fee && "
+            "git commit -q -m 'merge main'");
+    const auto merge = repo.out("git rev-parse --short HEAD") + " merge main";
+    CHECK(repo.only_here("feat/x", head) == std::vector{merge});
+    repo.sh("git push -q origin feat/x");
+    CHECK(repo.only_here("feat/x", head).empty());
+}
+
 TEST_CASE("unpushed: the user's word that nothing is to be pushed is heard", "[app]") {
     for (const std::string_view said : {"fix the fee, but don't push",
                                         "Fix it. Do NOT push!",

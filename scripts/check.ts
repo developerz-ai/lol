@@ -622,6 +622,12 @@ if (import.meta.main) {
       process.stdout.write(`${HELP}\n`);
       return EXIT.ok;
     }
+    const syntax = flagBool(args, 'syntax');
+    if (
+      (syntax || args.positional.length > 0) &&
+      (args.flags.has('only') || args.flags.has('skip'))
+    )
+      throw usage(`${SCRIPT}: ${syntax ? '--syntax' : 'paths'} and --only/--skip do not mix`);
     const root = join(import.meta.dir, '..');
     needTools(SCRIPT, ['git']);
     const seat = useSeat(SCRIPT);
@@ -632,12 +638,8 @@ if (import.meta.main) {
       git: new Git(run, root),
       env: process.env,
     };
-    if (flagBool(args, 'syntax')) return syntaxOnly(c, args.positional);
-    if (args.positional.length > 0) {
-      if (args.flags.has('only') || args.flags.has('skip'))
-        throw usage(`${SCRIPT}: paths and --only/--skip do not mix`);
-      return scoped(c, args.positional);
-    }
+    if (syntax) return syntaxOnly(c, args.positional);
+    if (args.positional.length > 0) return scoped(c, args.positional);
     const only = flagString(args, 'only');
     const stages = stagesFrom(only, flagString(args, 'skip'));
     if (only !== undefined || !stages.includes('web') || (await webChanged(c.git, c.env)))

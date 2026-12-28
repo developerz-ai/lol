@@ -949,5 +949,13 @@ TEST_CASE("mcp manager: grep's ulsp is one that says so, or one whose command ru
     const lol::test::ScopedEnv path({{"PATH", with.c_str()}});
     CHECK(id() == "line");
     CHECK(starts() == 2);
+
+    // Another program of that name on PATH says so when it is up, at the first lookup too.
+    ulsp.say({{"says", "other"}});
+    serve({ulsp.config("namesake")});
+    CHECK(id().empty());
+    CHECK(starts() == 3);
+    CHECK(id().empty());
+    CHECK(starts() == 3);
     lol::test::run(h.io, m.shutdown());
 }
