@@ -370,6 +370,8 @@ const windows = (it: Driver): void => {
     expect(await press()).toBe(true);
     expect(document.activeElement).toBe(field() as never);
     await close();
+    // The page of the terminal hears them, once it is drawn.
+    await it.until(() => it.button('Files') !== undefined);
     expect(await press()).toBe(true);
     const { dir = '' } = it.stage().deck.session(ID) ?? {};
     const sheet = it.stage().nav.sheet();

@@ -119,6 +119,39 @@ describe('the verdict for a reader', () => {
     ]);
   });
 
+  test('a failing test far above the end is shown with what bun says of it, the green ones are not', () => {
+    const output = [
+      '##[group]a.test.ts:',
+      '(pass) first [1.00ms]',
+      '10 |   expect(listed()).toBeDefined();',
+      'error: expect(received).toBeDefined()',
+      '(fail) second [97.12ms]',
+      ...Array.from({ length: 60 }, (_, at) => `(pass) ${at}`),
+      '##[endgroup]',
+      '1 tests failed:',
+      '(fail) second [97.12ms]',
+    ].join('\n');
+    const lines = verdictLines(doc(false, [step('unit', false, { output })])) ?? [];
+    expect(lines.slice(0, 5)).toEqual([
+      '--- web unit',
+      '10 |   expect(listed()).toBeDefined();',
+      'error: expect(received).toBeDefined()',
+      '(fail) second [97.12ms]',
+      '(pass) 23',
+    ]);
+    expect(lines.slice(-3)).toEqual([
+      '1 tests failed:',
+      '(fail) second [97.12ms]',
+      'web: error: red: unit',
+    ]);
+  });
+
+  test('a hundred failing tests do not fill the log: five with their message, all in the end', () => {
+    const output = Array.from({ length: 100 }, (_, at) => `error: ${at}\n(fail) ${at}`).join('\n');
+    const lines = verdictLines(doc(false, [step('unit', false, { output })])) ?? [];
+    expect(lines.filter((line) => line.startsWith('(fail) '))).toHaveLength(5 + 20);
+  });
+
   test('a refusal without a red step is red and says why', () => {
     const own = doc(false, [], { findings: [{ code: 'X_CLI_BAD_FLAG', cause: 'c', fix: 'f' }] });
     expect(verdictLines(own)).toEqual([

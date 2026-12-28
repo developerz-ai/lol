@@ -128,6 +128,7 @@ describeStage(
 
     test('the terminal picker opens from a task without starting anything', async () => {
       await it.press('New terminal on which server?');
+      await it.until(() => it.stage().nav.sheet() !== undefined);
       expect(it.stage().nav.sheet()).toEqual({ name: 'switch', pick: 'terminal' });
       expect(it.asked('session.start')).toEqual([]);
       it.stage().nav.close();
@@ -172,13 +173,16 @@ describeStage(
 
     test('each server starts a task or a terminal on itself, whatever is in view', async () => {
       await it.press('New task on box-2');
+      await it.until(() => it.stage().nav.sheet() !== undefined);
       expect(it.stage().nav.sheet()).toMatchObject({ name: 'start', box: 'home/box-2' });
       it.stage().nav.close();
       await it.settle();
       await it.press('New terminal on box-2');
       expect(it.asked('session.start')).toEqual([{ box: 'home/box-2', dir: '~', kind: 'shell' }]);
-      expect(it.stage().nav.place()).toMatchObject({ at: 'session' });
-      expect(it.stage().nav.place()).not.toMatchObject({ session: TASK });
+      await it.until(() => {
+        const place = it.stage().nav.place();
+        return place.at === 'session' && place.session !== TASK;
+      });
       // One that does not answer offers nothing that cannot work.
       expect(it.button('New terminal on box-4')).toBeUndefined();
     });

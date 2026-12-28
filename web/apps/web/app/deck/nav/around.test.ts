@@ -137,7 +137,7 @@ describeStage('keys', (it) => {
     // Over a sheet letters do nothing, the switcher still opens.
     await press('h');
     await press('k', { ctrlKey: true });
-    expect(it.stage().nav.sheet()).toEqual({ name: 'switch' });
+    await it.until(() => it.stage().nav.sheet()?.name === 'switch');
     it.stage().nav.close();
     await it.settle();
     // In a menu a letter picks a row, and before a question it is nobody's.

@@ -11,6 +11,8 @@ describeStage('shells', (it) => {
     state: 'online' | 'offline' = 'online',
     mem = 9.8,
   ): Promise<void> => {
+    // The page is a file of its own: the deck can know the terminal before its head is drawn.
+    await it.until(() => it.button('Files') !== undefined);
     const id = it.stage().deck.session('home/9')?.box ?? '';
     const vitals = it.stage().deck.vitals(id);
     if (vitals === undefined) expect.unreachable('the server has told nothing yet');
@@ -27,7 +29,6 @@ describeStage('shells', (it) => {
   };
 
   test('what is used, in percent and in bytes, and nothing of a server that is away', async () => {
-    await it.until(() => it.stage().deck.session('home/9') !== undefined);
     await use(100);
     expect(head()).toMatch(/cpu 34%.*mem 61% 9\.8GB\/16GB.*disk 50% 100GB\/200GB/);
     expect(it.button('disk 50% 100GB/200GB')).toBeUndefined();
@@ -36,7 +37,6 @@ describeStage('shells', (it) => {
   });
 
   test('the processor: short in the line, in full under the pointer, and not made up', async () => {
-    await it.until(() => it.stage().deck.session('home/9') !== undefined);
     await use(100);
     expect(head()).toContain('cpu 34% AMD EPYC · 4 cores · 8 threads · 2.8GHz');
     const titles = [...it.page().all('main header span')].map((each) => each.getAttribute('title'));
@@ -54,7 +54,6 @@ describeStage('shells', (it) => {
         .page()
         .all('main header span')
         .filter((one) => one.getAttribute('class')?.includes('bad')).length;
-    await it.until(() => it.stage().deck.session('home/9') !== undefined);
     await use(100, 'online', 13.6); // 85 %
     expect(red()).toBe(0);
     await use(100, 'online', 13.8);

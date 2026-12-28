@@ -35,7 +35,8 @@ describeStage('side-phone', (it) => {
 
   test('a row leads there, and back from there is where one was, without the sheet', async () => {
     expect(await tap('#/session/home/9')).toBe(true);
-    expect(it.stage().nav.sheet()).toBeUndefined();
+    // Once the page of the terminals is loaded.
+    await it.until(() => it.stage().nav.sheet() === undefined);
     await it.arrives({ at: 'session', session: 'home/9' });
     it.stage().nav.back();
     await it.arrives({ at: 'session', session: HERE });
@@ -44,7 +45,7 @@ describeStage('side-phone', (it) => {
 
   test('the head of a page opens it, and says how much waits elsewhere', async () => {
     const count = () => it.page().find('main header button span[title]');
-    expect(count()?.textContent.trim()).toBe('3');
+    await it.until(() => count()?.textContent.trim() === '3');
     it.stage().nav.go({ at: 'session', session: 'home/2' }, { replace: true });
     await it.settle();
     // The one in view says itself that it waits.
@@ -70,10 +71,11 @@ describeStage('side-phone', (it) => {
     it.stage().nav.open({ name: 'side' });
     await it.until(() => rows().length > 0);
     await it.press('Task, server or folder');
-    expect(it.stage().nav.sheet()).toEqual({ name: 'switch' });
+    await it.until(() => it.stage().nav.sheet()?.name === 'switch');
     it.stage().nav.open({ name: 'side' });
     await it.until(() => rows().length > 0);
     await it.press('New task on box-2');
+    await it.until(() => it.stage().nav.sheet()?.name === 'start');
     expect(it.stage().nav.sheet()).toMatchObject({ name: 'start', box: 'home/box-2' });
   });
 });
