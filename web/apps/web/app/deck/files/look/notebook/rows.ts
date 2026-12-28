@@ -33,7 +33,11 @@ const SEEN =
 /** Two words with one of these between them are two. */
 const APART = /^(?:br|hr|p|div|li|ul|ol|h\d|t[a-z]+|caption)$/;
 const PART = /^t(?:head|body|foot)$/;
-const NAME = /<(\/?)([a-z][a-z\d]*)/iy;
+const ROW = /^t[rdh]$/;
+/** Each ends the part that is open, and with it the row and the cell. */
+const NEXT = /^(?:t(?:head|body|foot)|caption|col|colgroup)$/;
+/** All of it: `<tbody-label>` is no `<tbody>`. */
+const NAME = /<(\/?)([a-z][^\t\n\f\r />]*)/iy;
 /**
  * The next attribute of a tag: its name, and its value in quotes or in none. A quote without a second
  * one goes to the end. Only these blanks part two of them: a hard one is a letter.
@@ -99,6 +103,17 @@ export const rowsIn = (html: string): Rows | undefined => {
   let field: (Omit<Field, 'text'> & { readonly parts: string[] }) | undefined;
   let fields = 0;
   let wide = 0;
+  /** Whether a cell that comes now is of the last row, or begins one. */
+  let isRow = false;
+  /** The name of the part that is open. A row without one is in a body. */
+  let open = '';
+  const begin = (): void => {
+    open ||= 'tbody';
+    rows.push([]);
+    fields += 1;
+    wide = 0;
+    isRow = true;
+  };
   /** The first row of this part of the table: its head, its body or its foot. */
   let part = 0;
   /** A cell ends with its part at the latest, as in a browser: all are one part when they are drawn. */
@@ -106,10 +121,13 @@ export const rowsIn = (html: string): Rows | undefined => {
     for (; part < rows.length; part += 1) {
       const left = rows.length - part;
       rows[part] = (rows[part] ?? []).map((one) => {
-        if (one.down === 0) fields += one.across * (left - 1);
-        return { ...one, down: Math.min(one.down || left, left) };
+        const down = Math.min(one.down || left, left);
+        fields += one.across * (down - 1);
+        return { ...one, down };
       });
     }
+    isRow = false;
+    open = '';
   };
   /** Whether the table is still one that a page can hold. */
   const close = (): boolean => {
@@ -117,7 +135,7 @@ export const rowsIn = (html: string): Rows | undefined => {
     const { parts, isHead, across, down } = field;
     rows.at(-1)?.push({ text: said(parts.join('')), isHead, across, down });
     field = undefined;
-    fields += across * (down || 1);
+    fields += across;
     wide += across;
     return fields <= MOST_FIELDS && wide <= MOST_ACROSS;
   };
@@ -148,7 +166,7 @@ export const rowsIn = (html: string): Rows | undefined => {
     // Beside a table they do something with it; in one they are a part of it.
     if (SEEN.test(name) || (isInside && name === 'button')) return undefined;
     if (!isEnd && SILENT.test(name)) {
-      const end = new RegExp(`</${name}`, 'gi');
+      const end = new RegExp(`</${name}(?=[\\t\\n\\f\\r />])`, 'gi');
       end.lastIndex = at;
       if (end.exec(html) === null) return undefined;
       at = restOf(html, end.lastIndex).end;
@@ -158,19 +176,24 @@ export const rowsIn = (html: string): Rows | undefined => {
       if (!isEnd) tables += 1;
       if (!close() || tables > 1) return undefined;
       endPart();
-    } else if (isInside && PART.test(name)) {
+    } else if (isInside && !isEnd && NEXT.test(name)) {
       if (!close()) return undefined;
       endPart();
-    } else if (isInside && (name === 'tr' || name === 'td' || name === 'th')) {
+      if (PART.test(name)) open = name;
+    } else if (isInside && !isEnd && ROW.test(name)) {
       if (!close()) return undefined;
-      if (name === 'tr' && !isEnd) {
-        rows.push([]);
-        fields += 1;
-        wide = 0;
-      } else if (!isEnd) {
-        if (rows.length === 0) rows.push([]);
+      if (name === 'tr' || !isRow) begin();
+      if (name !== 'tr') {
         field = { parts: [], isHead: name === 'th', across: rest.across, down: rest.down };
       }
+    } else if (isInside && (PART.test(name) || ROW.test(name))) {
+      // The end of what is not open ends nothing: `</td>` in a `<th>`.
+      const isOpen =
+        name === 'tr' ? isRow : PART.test(name) ? name === open : field?.isHead === (name === 'th');
+      if (!isOpen) continue;
+      if (!close()) return undefined;
+      if (name === 'tr') isRow = false;
+      else if (PART.test(name)) endPart();
     } else if (APART.test(name)) (field?.parts ?? beside).push(' ');
   }
   const words = said(beside.join(''));

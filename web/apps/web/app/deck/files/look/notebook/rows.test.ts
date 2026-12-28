@@ -115,6 +115,27 @@ test('a cell ends with its part of the table, and one over no rows is one down t
   expect(downs(long)).toBeUndefined();
 });
 
+// Compared with Chrome's own parser over 40,000 tables put together of such pieces.
+test('a row and a cell begin and end where a browser has them', () => {
+  for (const [html, rows] of [
+    // Without a row a cell begins one: in each part, and after one that has ended.
+    ['<tbody><td>a</tbody><tbody><td>b</tbody>', [['a'], ['b']]],
+    ['<tr><td>a</tr><td>b<td>c', [['a'], ['b', 'c']]],
+    ['<tr><td>a<tfoot><td>b<thead><td>c', [['a'], ['b'], ['c']]],
+    // The end of what is not open ends nothing.
+    ['<th>a</td>b</th><td>c</th>d', [['*ab', 'cd']]],
+    ['<tbody><td>a</tfoot>b</thead>c<td>d', [['abc', 'd']]],
+    ['<td>a</tbody>b<td>c', [['a'], ['c']]],
+    ['</tr></td><td>a', [['a']]],
+    // A name that only begins like one of a table's.
+    ['<td><tbody-label>North</tbody-label><tr-x>y</tr-x><td>b', [['Northy', 'b']]],
+    ['<td>a<style>x</styles>y</style >b', [['ab']]],
+    ['<td>a<caption>b</caption><td>c', [['a'], ['c']]],
+  ] as (readonly [string, string[][]])[]) {
+    expect([html, cells(`<table>${html}</table>`)]).toEqual([html, rows]);
+  }
+});
+
 test('a tag of megabytes is gone through once', () => {
   const most = 1_900_000;
   for (const part of [
@@ -203,7 +224,12 @@ test('one that is larger than a page can hold is none, also when it only says so
   expect(rowsIn(`<table>${row.repeat(1_800)}</table>`)?.rows.length).toBe(1_800);
   expect(rowsIn(`<table>${row.repeat(2_000)}</table>`)).toBeUndefined();
   expect(rowsIn(`<table>${'<tr><td>1'.repeat(10_001)}</table>`)).toBeUndefined();
-  expect(rowsIn(`<table><tr><td rowspan=30000>1</table>`)).toBeUndefined();
+  const down = '<tr><td rowspan=300>1'.repeat(200);
+  expect(rowsIn(`<table>${down}</table>`)).toBeUndefined();
+  // As large as it is, and not as it says: there is nothing below it.
+  expect(rowsIn(`<table><tr>${'<td rowspan=30000>1'.repeat(100)}</table>`)?.rows[0]).toHaveLength(
+    100,
+  );
   expect(rowsIn(`<table>${'<td>1'.repeat(200)}</table>`)?.rows[0]?.length).toBe(200);
   expect(rowsIn(`<table>${'<td>1'.repeat(201)}</table>`)).toBeUndefined();
   expect(rowsIn(`<table><td>1<td colspan=200>1</table>`)).toBeUndefined();
