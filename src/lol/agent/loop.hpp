@@ -293,6 +293,7 @@ private:
     // The history was rewritten from `before` tokens to what it has now: what was remembered of
     // where its results stand, and of which calls said nothing new, no longer holds. `summarised`:
     // a summary stands for its older messages.
+    // Called with cancellation disabled: half of it is a history that nobody knows was changed.
     boost::asio::awaitable<void> rewritten(std::int64_t before, bool summarised);
     boost::asio::awaitable<Pins> gather_pins();
     // Before each request: what changed on disk, what background work said, and the context note,

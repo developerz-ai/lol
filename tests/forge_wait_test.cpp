@@ -343,6 +343,24 @@ TEST_CASE("the watch of a merge holds no turn as a pr wait does, and no run for 
     CHECK(m.told().size() == 1);
 }
 
+TEST_CASE("the watch of a merge counts from the merge, however old its commit is",
+          "[tools][forge][concurrency]") {
+    // Failure first: a commit made more than 2 h before had a deploy that "never starts" at the
+    // first look, and the watch ended without a word.
+    Merges m;
+    m.gh.state().now = [] {
+        return lol::test::must(lol::tools::forge::parse_time("2026-12-14T13:05:00Z"));
+    };
+    auto queued = job("deploy", "");
+    queued["status"] = "QUEUED";
+    queued["startedAt"] = nullptr;
+    m.then({queued});
+    m.then({job("deploy", "FAILURE")});
+    (void)m.merge();
+    CHECK(m.told().size() == 1);
+    CHECK(m.gh.count("sha=") == 2);
+}
+
 TEST_CASE("the end of a run waits for the newest merge into a branch alone",
           "[tools][forge][concurrency]") {
     Merges m;

@@ -375,7 +375,9 @@ TEST_CASE("e2e: a hint for whoever is at the terminal stays there", "[e2e]") {
     Linked linked{model};
     auto& repl = linked.repl;
     const Gate here{repl.root(), "step"};
+    repl.world().set("LOL_LINK="); // the other one has none: a directory is for one lol
     const auto other = repl.world().start(repl.root(), {"-p", "first"}, false);
+    repl.world().set("LOL_LINK=" + linked.dir.string());
     REQUIRE(other.has_value());
     REQUIRE(within(60s, [&here] { return std::filesystem::exists(here.reached()); }));
     repl.start();
@@ -513,7 +515,10 @@ TEST_CASE("e2e: a line that comes while the judge reads is one more round of a l
     // reads `failed` there.
     CHECK(lol.said("state", "state") == std::vector<std::string>{"working", "done"});
     REQUIRE(lol.said("done", "report").size() == 1);
-    CHECK(lol.said("done", "report").front().starts_with("BOTH"));
+    // Main did not write the whole report again, so the old one stands, with what is new below it.
+    const auto told = lol.said("done", "report").front();
+    CHECK(told.starts_with("FIRST\n"));
+    CHECK(told.contains("\n\nSince then:\nBOTH\n"));
     CHECK(lol.said("done", "measured").front().contains(R"("failed":["make test (exit )"));
     CHECK(ran.out.contains(R"("failed":["make test (exit )"));
     CHECK(lol.state().at("goal").as_string() == "go");

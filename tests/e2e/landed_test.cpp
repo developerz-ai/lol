@@ -46,8 +46,12 @@ struct Landed {
     ScriptedModel model;
 };
 
-// `lol -p` merges PR #1 and reports; `landed` is what GitHub says of the merge commit then.
-Landed land(const std::vector<std::string>& landed) {
+// `lol -p` merges PR #1 and reports, while the deploy that this starts still runs; then it ends
+// with `conclusion`.
+Landed land(std::string_view conclusion) {
+    // Some looks, 30 ms apart here: the report has to come before the last one.
+    std::vector<std::string> landed(20, deploy("IN_PROGRESS", "null"));
+    landed.push_back(deploy("COMPLETED", conclusion));
     ScriptedModel model{"claude-e2e-1"};
     model.main({{Call{"t0", "pr_write", R"({"action":"merge","pr":1})"}},
                 {Say{report("LANDED")}},
@@ -74,7 +78,7 @@ constexpr std::string_view kWaits = "waiting for what PR #1 started on main";
 } // namespace
 
 TEST_CASE("e2e: a run whose merge turns main red hears of it before it ends", "[e2e]") {
-    const auto r = land({deploy("IN_PROGRESS", "null"), deploy("COMPLETED", R"("FAILURE")")});
+    const auto r = land(R"("FAILURE")");
     INFO(r.ran.out << "\n--- stderr\n" << r.ran.err << "\n--- misses\n" << r.model.misses_text());
     CHECK(r.ran.exit.code == 0);
     CHECK(r.ran.err.contains(kWaits));
@@ -85,7 +89,7 @@ TEST_CASE("e2e: a run whose merge turns main red hears of it before it ends", "[
 }
 
 TEST_CASE("e2e: a run whose merge leaves main green ends with its report", "[e2e]") {
-    const auto r = land({deploy("IN_PROGRESS", "null"), deploy("COMPLETED", R"("SUCCESS")")});
+    const auto r = land(R"("SUCCESS")");
     INFO(r.ran.out << "\n--- stderr\n" << r.ran.err << "\n--- misses\n" << r.model.misses_text());
     CHECK(r.ran.exit.code == 0);
     CHECK(r.ran.err.contains(kWaits));

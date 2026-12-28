@@ -282,6 +282,8 @@ asio::awaitable<void> watch_loop(GhRunner* gh,
                 }
                 continue;
             }
+            // A commit can be older than its merge (it sat in a queue): its checks start now.
+            landed->facts.head_seen = merge.at;
             const auto& f = landed->facts;
             if (f.checks.empty() && f.open_runs.empty()) {
                 looks.worked();

@@ -768,6 +768,9 @@ asio::awaitable<std::expected<void, Failure>> Agent::maybe_compact(Why why) {
             elide_old_tool_output(history_, 1);
         }
     }
+    // Here, before the new history stands: behind an Esc that came as the summary did, the await of
+    // rewritten() itself would throw, and nobody would hear that the history is another one.
+    co_await asio::this_coro::reset_cancellation_state(asio::disable_cancellation());
     change.keep();
     co_await rewritten(before, summarised);
     co_return std::expected<void, Failure>{};
@@ -780,8 +783,6 @@ asio::awaitable<void> Agent::rewritten(std::int64_t before, bool summarised) {
         settling_ = true;
         unsent_.clear();             // the summary's pins hold them: read, whatever an Esc does now
         spec_.instructions = rules_; // the next touch of a directory shows its rules again
-        // The summary is in the history: an Esc now must not leave the rest of this undone.
-        co_await asio::this_coro::reset_cancellation_state(asio::disable_cancellation());
         auto system = services_.system ? co_await services_.system() : std::string{};
         const bool other = !system.empty() && system != spec_.system;
         if (other) {
@@ -992,6 +993,8 @@ asio::awaitable<void> Agent::hand_over() {
         history_, shape, pins, last_exchange_tokens(history_), failover_notice(services_.observer));
     if (done) {
         density_ = density;
+        // As in maybe_compact(): the summary stands already.
+        co_await asio::this_coro::reset_cancellation_state(asio::disable_cancellation());
         co_await rewritten(before, true);
     }
     services_.hand_over->done(before, std::move(done).transform([&] { return context_tokens(); }));

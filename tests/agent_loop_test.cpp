@@ -1239,6 +1239,50 @@ TEST_CASE("loop: a summary takes the system prompt of now, and only a summary do
     CHECK(reqs[2].system == "system of now");
 }
 
+TEST_CASE("loop: an Esc that comes with a summary leaves a history that is known to be another",
+          "[agent][loop][compact]") {
+    // Failure first (walk 1113): the summary took the history's place, the Esc ended the rest, and
+    // no compaction was told: lol.db would have gone on with the messages that were gone.
+    struct WithEsc final : Model {
+        Agent* live = nullptr;
+
+        asio::awaitable<std::expected<Message, lol::provider::Error>>
+        stream(const lol::provider::Request& /*req*/, lol::provider::EventSink& /*sink*/) override {
+            live->cancel();
+            co_await asio::post(asio::use_awaitable); // the Esc is here, and the reply is whole
+            co_return say("The plan is written.");
+        }
+    } summary;
+
+    const bool handed_over = GENERATE(false, true); // else the threshold is reached
+    CAPTURE(handed_over);
+    Rig rig;
+    Compactor compactor(summary, "cheap", "SUMMARISE");
+    OneHandOver hand_over{0};
+    const bool summed_up = run_async([&](auto ex) {
+        return [](auto ex2, Rig& r, Compactor& c, WithEsc& m, OneHandOver* h)
+                   -> asio::awaitable<bool> {
+            auto services = r.services();
+            services.compactor = &c;
+            services.hand_over = h;
+            auto spec = r.spec();
+            spec.window = h == nullptr ? 40'000 : 1'000'000;
+            Agent agent(ex2, std::move(spec), services);
+            m.live = &agent;
+            Messages before;
+            before.push_back(user_message("plan it"));
+            before.push_back(say(std::string(300'000, 'x')));
+            const bool restored = agent.restore(std::move(before)).has_value();
+            CHECK(restored);
+            const auto end = co_await agent.run("go on");
+            CHECK(end.status == TurnEnd::Status::cancelled);
+            co_return all_text(agent.history()).contains("The plan is written.");
+        }(ex, rig, compactor, summary, handed_over ? &hand_over : nullptr);
+    });
+    CHECK(rig.observer.saw("compact main") == summed_up);
+    CHECK(rig.provider.requests().empty());
+}
+
 TEST_CASE("loop: an Esc while a summary asks for the system prompt leaves nothing half done",
           "[agent][loop][compact]") {
     Rig rig;
