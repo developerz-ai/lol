@@ -79,26 +79,26 @@ Each opens your browser and shows a code. Sign in, compare the code, approve. Th
 No router yet? [Set one up](https://github.com/developerz-ai/multi-ai-router#-quick-start), it is open source. More on [two routers side by side](docs/guide/providers.md#two-orgs-two-routers), and on [other providers](docs/guide/providers.md).
 
 ## Measured
-By `bench/run.sh` on the v1.13.0 release binary, on a GitHub runner, 2026-12-27 ([the run](https://github.com/developerz-ai/lol/actions/runs/52160634794), [every release](https://developerz-ai.github.io/lol/measured.html)).
+By `bench/run.sh` on the v1.14.0 release binary, on a GitHub runner, 2026-12-28 ([the run](https://github.com/developerz-ai/lol/actions/runs/52294624358), [every release](https://developerz-ai.github.io/lol/measured.html)).
 
 | | measured | budget |
 |---|---|---|
-| `lol -v`, from start to exit | 0.6 ms | 3 ms |
-| memory, waiting for you | 12.1 MiB | 25 MiB |
-| memory, six agents streaming, with the programs lol starts | 22.0 MiB | 40 MiB |
-| the one file to install | 15.9 MiB | 17 MiB |
-| first token, from a local test server | 6.0 ms | 10 ms |
+| `lol -v`, from start to exit | 0.9 ms | 3 ms |
+| memory, waiting for you | 12.4 MiB | 25 MiB |
+| memory, six agents streaming, with the programs lol starts | 17.7 MiB | 40 MiB |
+| the one file to install | 16.4 MiB | 17 MiB |
+| first token, from a local test server | 9.5 ms | 10 ms |
 
-Beside Claude Code and Codex, by [`bench/beside.py`](bench/beside.py): the middle of 10 rounds on one laptop (Ryzen 7 5700U, Linux), 2026-12-27. Each program has an empty home and gets its answers from a local test server; its first start there is left out, and Codex runs without its background server.
+Beside Claude Code and Codex, by [`bench/beside.py`](bench/beside.py): the middle of 10 rounds on one machine (EPYC 7282, 16 cores, Linux), 2026-12-28. Each program has an empty home and gets its answers from a local test server; its first start there is left out, and Codex runs without its background server.
 
-| | lol 1.13.0 | Claude Code 2.1.358 | Codex 0.180.0 |
+| | lol 1.14.0 | Claude Code 2.1.358 | Codex 0.180.0 |
 |---|---|---|---|
-| memory, waiting for you | 10.8 MiB | 145.9 MiB | 229.8 MiB |
-| memory, after one answer | 12.7 MiB | 163.9 MiB | 244.5 MiB |
-| from start to the prompt | 23 ms | 233 ms | 40 ms |
-| from start until the line you gave it is at the model | 156 ms | 375 ms | 352 ms |
-| `--version`, from start to exit | 2.1 ms | 14.8 ms | 13.1 ms |
-| the installed program | 15.9 MiB | 311.3 MiB | 302.7 MiB |
+| memory, waiting for you | 11.4 MiB | 145.1 MiB | 223.9 MiB |
+| memory, after one answer | 13.1 MiB | 163.3 MiB | 238.5 MiB |
+| from start to the prompt | 10 ms | 107 ms | 22 ms |
+| from start until the line you gave it is at the model | 138 ms | 178 ms | 188 ms |
+| `--version`, from start to exit | 1.0 ms | 7.8 ms | 6.5 ms |
+| the installed program | 16.4 MiB | 311.3 MiB | 302.7 MiB |
 
 These are the programs, not the work they do: with a real model, most of the time is the model's.
 

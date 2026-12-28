@@ -1,15 +1,15 @@
 plan: 107-v1-14-long-runs
 title: "v1.14: long runs that land right"
-status: in_progress
+status: done
 created_by: "claude (opus 5.6), coordinator"
 worked_by: "claude (opus 5.6), coordinator + 10 seats"
 owner: developerz-ai
-percent: 90
-current_focus: "PR 216 in review"
+percent: 100
+current_focus: "released as v1.14.0"
 slices:
-  - { file: overview.md, status: in_progress, percent: 90 }
+  - { file: overview.md, status: done, percent: 100 }
 prs:
-  - { id: 1, slices: [overview.md], base: main, depends_on: [], gate: "bin/check, by CI's legs", number: 216, state: in_review }
+  - { id: 1, slices: [overview.md], base: main, depends_on: [], gate: "bin/check, by CI's legs", number: 216, state: merged }
 evidence:
   - "local, 2026-12-28: all 4,709 unit, slow and end-to-end cases green on the shared debug build (at 7a1b4fb)"
   - "scripts and site: 1,085 bun tests green"

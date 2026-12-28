@@ -209,7 +209,7 @@ TEST_CASE("ui repl: the line editor leaves the locale alone", "[ui][pty]") {
                              if (std::setlocale(LC_ALL, "") == nullptr) { // not on this machine
                                  ::setenv("LC_ALL", "C.UTF-8", 1);
                              }
-                             std::setlocale(LC_ALL, "C");
+                             static_cast<void>(std::setlocale(LC_ALL, "C"));
                              test::VtSink sink{24, 60};
                              Screen screen{sink, {.size = {.rows = 24, .cols = 60}, .style = {}}};
                              EchoHandler handler{screen};
