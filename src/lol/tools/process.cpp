@@ -190,14 +190,13 @@ std::expected<Pipe, std::string> make_pipe() {
     return Pipe{.read = UniqueFd(fds[0]), .write = UniqueFd(fds[1])};
 }
 
-// A live (non-zombie) member: a zombie is dead, and in a container whose PID 1 never reaps
-// orphans it stays forever, so it must not read as a survivor. kill(0) answers for nothing left
-// at once; the scan for its members only when `scan` and something answered.
+// Whether a member still runs. kill(0) answers for nothing left at once; the scan that tells the
+// living from zombies only when `scan` and something answered.
 bool group_alive(pid_t pgid, bool scan = true) noexcept {
     if (::kill(-pgid, 0) != 0 && errno != EPERM) {
         return false;
     }
-    return !scan || !group_members(pgid).empty();
+    return !scan || os::group_runs(pgid);
 }
 
 // The kill ladders poll every kPoll / 5; a scan every kScanEvery polls is enough to tell a

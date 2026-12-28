@@ -29,6 +29,7 @@
 #include <fstream>
 #include <functional>
 #include <iterator>
+#include <limits>
 #include <map>
 #include <optional>
 #include <set>
@@ -288,6 +289,29 @@ TEST_CASE("os: processes tells who this process is, and a zombie from a live chi
     CHECK_FALSE(os::start_time(child.pid()));
 }
 
+#if defined(__linux__)
+TEST_CASE("os: a process whose first thread has ended runs as long as another does", "[os]") {
+    const Forked child([] {
+        ::setpgid(0, 0);
+        std::thread([] { ::pause(); }).detach();
+        // This thread alone, and not by pthread_exit: that unwinds, into the test's own catch.
+        ::syscall(SYS_exit, 0); // NOLINT(cppcoreguidelines-pro-type-vararg)
+    });
+    // Its state is that of its first thread: a zombie's from then on.
+    const auto first_ended = [&] {
+        std::ifstream stat(std::format("/proc/{}/stat", child.pid()));
+        const std::string line{std::istreambuf_iterator<char>(stat), {}};
+        return line.contains(") Z ");
+    };
+    for (int tries = 0; tries < 500 && !first_ended(); ++tries) {
+        std::this_thread::sleep_for(std::chrono::milliseconds{10});
+    }
+    REQUIRE(first_ended());
+    CHECK(os::start_time(child.pid()));
+    CHECK(os::group_runs(child.pid()));
+}
+#endif
+
 TEST_CASE("os: a group is who is in it, zombies too, a session who still runs in it", "[os]") {
     const Forked other([] { ::pause(); }); // in this process's group and session
     std::array<int, 2> ready{-1, -1};
@@ -327,6 +351,10 @@ TEST_CASE("os: a group is who is in it, zombies too, a session who still runs in
     REQUIRE(session.contains(member));
     CHECK(session.at(member).pgrp == member);
     CHECK_FALSE(session.at(member).zombie);
+
+    CHECK_FALSE(os::group_runs(leader.pid())); // zombies alone
+    CHECK(os::group_runs(member));
+    CHECK(os::group_runs(std::numeric_limits<pid_t>::max())); // nobody to be seen: one may
 
     CHECK(os::group_of(::getpgrp()).contains(other.pid()));
     CHECK(os::session_of(::getsid(0)).contains(other.pid()));

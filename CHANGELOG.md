@@ -2,6 +2,7 @@
 
 What each version of lol changes for you, one file per version. How to update, and what never breaks in a 1.x: [Upgrading](docs/guide/upgrading.md).
 
+- [1.15.1](docs/changelog/1.15.1.md) · 2026-12-29 · In a container, lol starts and leaves at once again.
 - [1.15.0](docs/changelog/1.15.0.md) · 2026-12-28 · On the web, tables, databases, archives, notebooks and fonts open in the files window.
 - [1.14.1](docs/changelog/1.14.1.md) · 2026-12-28 · On a Mac, lol no longer hangs at its start.
 - [1.14.0](docs/changelog/1.14.0.md) · 2026-12-28 · A long run lands right: what a merge starts is watched, old proofs are run again, and `lol -p` can be steered.

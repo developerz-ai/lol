@@ -6,6 +6,7 @@
 
 #include <sys/types.h>
 
+#include <algorithm>
 #include <chrono>
 #include <cstdint>
 #include <expected>
@@ -91,6 +92,16 @@ struct Process {
 // asked only for their number; macOS reads every process for a session.
 [[nodiscard]] std::map<pid_t, Process> group_of(pid_t pgid);
 [[nodiscard]] std::map<pid_t, Process> session_of(pid_t leader);
+
+// Whether anyone still runs in the group `pgid`, which answers kill(-pgid, 0): that alone does not
+// say, as a zombie answers too, for ever in a container whose first process waits for no orphan.
+// With nobody to be seen in it (a chroot without /proc) one may. It costs a look at every process:
+// not at each poll.
+[[nodiscard]] inline bool group_runs(pid_t pgid) {
+    const auto group = group_of(pgid);
+    return group.empty() ||
+           std::ranges::any_of(group, [](const auto& p) { return !p.second.zombie; });
+}
 
 // What a process has used so far, the children it waited for included.
 struct Usage {

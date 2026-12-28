@@ -158,6 +158,9 @@ async function* eachEntry(root: string, runner: Runner): AsyncGenerator<TreeEntr
   }
 }
 
+/** A private word in more files than that may be a login that is an ordinary word. */
+const ORDINARY = 20;
+
 async function check(root: string, runner: Runner): Promise<number> {
   const login = localLoginWords(process.env);
   const words = [...parseWords(process.env['PUBLIC_TREE_PRIVATE_WORDS']), ...login];
@@ -184,6 +187,12 @@ async function check(root: string, runner: Runner): Promise<number> {
     return EXIT.ok;
   }
   process.stderr.write(`check-public-tree: ${scanned}\n${findings.sort().join('\n')}\n`);
+  const named = findings.filter((one) => one.endsWith(`: ${RULES.word}`)).length;
+  if (login.length > 0 && named > ORDINARY) {
+    process.stderr.write(
+      `check-public-tree: a private word is in ${named} files. If that is your login, and an ordinary word: add it to GENERIC_LOGINS in scripts/lib/public-tree.ts\n`,
+    );
+  }
   // The last line says it too: behind a pipe (`| tail`) the exit code is lost, and one was pushed.
   throw red(
     `check-public-tree: RED, DO NOT PUSH: ${findings.length} finding(s), a rule per file, the value withheld`,

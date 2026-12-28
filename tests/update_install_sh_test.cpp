@@ -2,6 +2,7 @@
 #include "lol/update/pubkey.hpp"
 #include "lol/update/release.hpp"
 
+#include "support/platform.hpp"
 #include "support/update_fakes.hpp"
 #include <fcntl.h>
 #include <openssl/pem.h>
@@ -15,7 +16,6 @@
 #include <algorithm>
 #include <cerrno>
 #include <chrono>
-#include <csignal>
 #include <filesystem>
 #include <format>
 #include <fstream>
@@ -762,9 +762,7 @@ TEST_CASE("install.sh leaves nothing running", "[update][slow]") {
         asleep.push_back(pid);
     }
     REQUIRE_FALSE(asleep.empty());
-    const auto gone = [&asleep] {
-        return std::ranges::none_of(asleep, [](pid_t pid) { return ::kill(pid, 0) == 0; });
-    };
+    const auto gone = [&asleep] { return std::ranges::all_of(asleep, lol::test::ended); };
     for (int tries = 0; tries < 100 && !gone(); ++tries) {
         std::this_thread::sleep_for(std::chrono::milliseconds{20});
     }

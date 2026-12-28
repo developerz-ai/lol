@@ -12,6 +12,7 @@ import {
   readdirSync,
   readFileSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -233,6 +234,34 @@ describe('ci/llvm-apt.sh', () => {
       expect(r.stderr).toContain('nothing added');
     }
   });
+
+  test.each([true, false])(
+    'without gpg it is installed first (apt gives it: %p)',
+    async (given) => {
+      const dir = mkdtempSync(join(scratch, 'llvm-'));
+      writeFileSync(join(dir, 'os-release'), 'VERSION_CODENAME=noble\n');
+      // PATH holds what the script uses and no gpg, whatever this machine has.
+      const tools = join(dir, 'tools');
+      mkdirSync(tools);
+      for (const tool of 'bash sh awk cat chmod cp grep install mkdir mktemp rm tee'.split(' '))
+        symlinkSync(Bun.which(tool) ?? tool, join(tools, tool));
+      const gpg = join(dir, 'gpg');
+      writeFileSync(gpg, `#!/bin/sh\nprintf 'pub:::\\nfpr:::::::::${pinned}:\\n'\n`, {
+        mode: 0o755,
+      });
+      const f = fakes({
+        sudo: 'exec "$@"',
+        curl: 'for to; do :; done; echo key > "$to"',
+        'apt-get': given ? `case "$*" in *gnupg) cp '${gpg}' '${tools}' ;; esac` : 'exit 100',
+      });
+      const r = await run(['bash', script, '22'], {
+        env: { PATH: `${f.dir}:${tools}`, APT_ETC_DIR: dir, OS_RELEASE: join(dir, 'os-release') },
+      });
+      const added = existsSync(join(dir, 'sources.list.d', 'lol-llvm-22.list'));
+      expect({ code: r.code, added }).toEqual({ code: given ? 0 : 1, added: given });
+      expect(r.stderr).toContain(given ? '' : 'gpg is missing and could not be installed');
+    },
+  );
 
   test("somebody else's entry for the suite is named, not taken for checked", async () => {
     const line = `deb https://apt.llvm.org/noble/ ${suite} main\n`;

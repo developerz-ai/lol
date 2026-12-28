@@ -107,7 +107,9 @@ namespace {
 
 // Of /proc/<pid>/stat, "pid (comm) state ppid pgrp session …"; comm may contain spaces and parens.
 struct Stat {
-    char state = '?';
+    // Ended, whether or not it was waited for. The state is that of the first thread alone, which
+    // can end before the others: then it is a zombie's, and more than one thread is left.
+    bool dead = false;
     pid_t ppid = 0;
     pid_t pgrp = 0;
     pid_t session = 0;
@@ -125,7 +127,7 @@ std::optional<Stat> parse_stat(std::string_view line) {
     constexpr std::size_t kMostOfName = 15; // a kernel thread's may be longer
     Stat s;
     s.name = line.substr(open + 1, std::min(close - open - 1, kMostOfName));
-    s.state = line[close + 2];
+    const char state = line[close + 2];
     std::string_view rest = line.substr(close + 4);
     std::array<std::int64_t, 23> field{}; // numbered as proc(5) does
     for (std::size_t n = 4; n < field.size(); ++n) {
@@ -139,6 +141,7 @@ std::optional<Stat> parse_stat(std::string_view line) {
     s.ppid = static_cast<pid_t>(field[4]);
     s.pgrp = static_cast<pid_t>(field[5]);
     s.session = static_cast<pid_t>(field[6]);
+    s.dead = (state == 'Z' || state == 'X') && field[20] <= 1;
     s.ticks = static_cast<std::uint64_t>(field[14] + field[15] + field[16] + field[17]);
     s.started = static_cast<std::uint64_t>(field[22]);
     return s;
@@ -211,7 +214,7 @@ std::map<pid_t, Process> processes_if(Asked asked, Is is) {
         Process process{.ppid = s->ppid,
                         .pgrp = s->pgrp,
                         .session = s->session,
-                        .zombie = s->state == 'Z',
+                        .zombie = s->dead,
                         .started = s->started,
                         .name = std::move(s->name)};
         if (is(process)) {
@@ -261,7 +264,7 @@ std::optional<Usage> usage_of(pid_t pid, std::uint64_t started) {
 
 std::optional<std::uint64_t> start_time(pid_t pid) {
     const auto stat = stat_of(pid);
-    if (!stat || stat->state == 'Z' || stat->state == 'X') {
+    if (!stat || stat->dead) {
         return std::nullopt;
     }
     return stat->started;

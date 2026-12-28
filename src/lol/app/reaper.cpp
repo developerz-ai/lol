@@ -1,6 +1,7 @@
 #include "lol/app/reaper.hpp"
 
 #include "lol/app/log.hpp"
+#include "lol/os/process.hpp"
 #include "lol/store/process.hpp"
 #include "lol/store/procs.hpp"
 
@@ -24,20 +25,31 @@ std::vector<pid_t> end_groups(std::vector<pid_t> groups, std::chrono::millisecon
             return pgid <= 1 || ::kill(-pgid, signal) != 0;
         });
     };
-    const auto wait = [&](std::chrono::milliseconds limit) {
-        const auto deadline = std::chrono::steady_clock::now() + limit;
-        for (send(0); !groups.empty() && std::chrono::steady_clock::now() < deadline; send(0)) {
-            std::this_thread::sleep_for(std::chrono::milliseconds{20});
-        }
-    };
     send(SIGTERM);
-    wait(grace);
+    groups = running_after(std::move(groups), grace);
     send(SIGKILL);
-    wait(std::chrono::seconds{1});
-    return groups;
+    return running_after(std::move(groups), std::chrono::seconds{1});
 }
 
+constexpr auto kPoll = std::chrono::milliseconds{20};
+constexpr int kLookEvery = 5; // polls: a look at who runs costs more than a signal
+
 } // namespace
+
+std::vector<pid_t> running_after(std::vector<pid_t> groups, std::chrono::milliseconds limit) {
+    const auto deadline = std::chrono::steady_clock::now() + limit;
+    for (int polls = 0;; ++polls) {
+        const bool last = std::chrono::steady_clock::now() >= deadline;
+        const bool look = last || polls % kLookEvery == 0;
+        std::erase_if(groups, [look](pid_t pgid) {
+            return ::kill(-pgid, 0) != 0 || (look && !os::group_runs(pgid));
+        });
+        if (last || groups.empty()) {
+            return groups;
+        }
+        std::this_thread::sleep_for(kPoll);
+    }
+}
 
 std::expected<void, std::string> reap_orphans(store::Db& db, std::chrono::milliseconds grace) {
     // Without the boot, a row of an earlier one looks like this one's: its pid may be anyone's now.

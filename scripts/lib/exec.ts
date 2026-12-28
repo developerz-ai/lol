@@ -1,7 +1,7 @@
 // Child processes. Every command a script runs starts here, so streaming, logs, timeouts and
 // cancellation work the same everywhere, and tests swap the Runner for a fake.
 
-import { closeSync, mkdirSync, openSync, writeSync } from 'node:fs';
+import { closeSync, mkdirSync, openSync, readdirSync, readFileSync, writeSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { shutdown } from './exit';
 
@@ -71,14 +71,41 @@ async function pump(
   }
 }
 
-/** True while any process of the group is alive. */
+/** Whether a line of /proc/<pid>/stat is of a process of this group that still runs. */
+const runsIn = (stat: string, group: number): boolean => {
+  // The name before them stands in brackets, and can hold blanks and brackets itself.
+  const field = stat.slice(stat.lastIndexOf(')') + 2).split(' ');
+  // The state is that of the first thread, which can end before the others: so many are left.
+  const [state = '', threads] = [field[0], Number(field[17])];
+  return Number(field[2]) === group && (!['Z', 'X'].includes(state) || threads > 1);
+};
+
+/**
+ * True while any process of the group is alive. A zombie is not: in a container whose first process
+ * takes no orphans it stays for ever, and answers a signal.
+ */
 const groupAlive = (pid: number): boolean => {
   try {
     process.kill(-pid, 0);
-    return true;
   } catch {
     return false;
   }
+  let all: readonly string[];
+  try {
+    all = readdirSync('/proc').filter((name) => /^\d+$/.test(name));
+  } catch {
+    return true; // a Mac, or a chroot without it: what answers may run
+  }
+  return (
+    all.length === 0 ||
+    all.some((name) => {
+      try {
+        return runsIn(readFileSync(`/proc/${name}/stat`, 'utf8'), pid);
+      } catch {
+        return false; // it has ended since
+      }
+    })
+  );
 };
 
 export const run: Runner = async (argv, options = {}) => {

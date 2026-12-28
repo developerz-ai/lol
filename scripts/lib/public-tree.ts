@@ -102,7 +102,10 @@ export function parseWords(raw: string | undefined): string[] {
     .filter((word) => word !== '');
 }
 
-/** Accounts every machine or CI image has: never anyone's name, and CI's paths are allowed. */
+/**
+ * Accounts every machine, CI image or dev container has: never anyone's name, and CI's paths are
+ * allowed. By name and not by how often one stands in the tree: a real one in many files is a leak.
+ */
 const GENERIC_LOGINS: ReadonlySet<string> = new Set([
   'runner',
   'root',
@@ -119,6 +122,21 @@ const GENERIC_LOGINS: ReadonlySet<string> = new Set([
   'dev',
   'test',
   'vagrant',
+  'agent',
+  'bot',
+  'box',
+  'bun',
+  'codespace',
+  'coder',
+  'container',
+  'debian',
+  'docker',
+  'gitpod',
+  'guest',
+  'jenkins',
+  'nobody',
+  'vscode',
+  'worker',
 ]);
 
 /**

@@ -1,7 +1,7 @@
 import { describe, expect, test } from 'bun:test';
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { run } from './exec';
 
 describe('run', () => {
@@ -28,7 +28,8 @@ describe('run', () => {
     expect(result.code).toBe(124);
     const pid = Number(result.stdout.trim());
     expect(pid).toBeGreaterThan(0);
-    // Killed; init reaps the orphan a moment later (until then it is a zombie, still signalable).
+    // Killed. The first process takes the orphan a moment later, and in some containers never: until
+    // then it is a zombie, which is dead and still answers a signal.
     const gone = async (): Promise<boolean> => {
       for (let i = 0; i < 40; i += 1) {
         try {
@@ -36,12 +37,79 @@ describe('run', () => {
         } catch {
           return true;
         }
+        const ps = await run(['ps', '-o', 'stat=', '-p', String(pid)]);
+        if (/^\s*Z/.test(ps.stdout)) return true;
         await Bun.sleep(50);
       }
       return false;
     };
     expect(await gone()).toBe(true);
   }, 15_000); // the 5 s TERM grace, then KILL
+
+  // What a container without a first process that takes orphans is like, for all that stands under it.
+  test.if(process.platform === 'linux' && Bun.which('python3') !== null)(
+    'a dead member of the group that nobody takes is not waited for',
+    async () => {
+      const file = join(mkdtempSync(join(tmpdir(), 'lol-exec-')), 'timed.ts');
+      try {
+        writeFileSync(
+          file,
+          `import { run } from '${join(import.meta.dir, 'exec.ts')}';
+const result = await run(['sh', '-c', 'sleep 30 & sleep 30'], { timeoutMs: 100 });
+console.log(result.code, result.ms < 3000);`,
+        );
+        // It takes the orphans of all below it (PR_SET_CHILD_SUBREAPER) and never waits for one.
+        const taker = `import ctypes, subprocess, sys
+ctypes.CDLL(None).prctl(36, 1, 0, 0, 0)
+sys.exit(subprocess.call(sys.argv[1:]))`;
+        const result = await run(['python3', '-c', taker, process.execPath, file]);
+        expect([result.stdout, result.stderr]).toEqual(['124 true\n', '']);
+        expect(result.ms).toBeLessThan(4000);
+      } finally {
+        rmSync(dirname(file), { recursive: true, force: true });
+      }
+    },
+    15_000,
+  );
+
+  test.if(process.platform === 'linux' && Bun.which('python3') !== null)(
+    'a process whose first thread has ended is killed all the same',
+    async () => {
+      const dir = mkdtempSync(join(tmpdir(), 'lol-exec-'));
+      try {
+        // It ignores SIGTERM and holds no pipe; its state is a zombie's while its other thread works.
+        const half = `import ctypes, os, signal, sys, threading, time
+if os.fork(): time.sleep(30)
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+for fd in (0, 1, 2): os.close(fd)
+def work():
+    while ') Z ' not in open(f'/proc/{os.getpid()}/stat').read(): time.sleep(0.01)
+    with open(sys.argv[1] + '.new', 'w') as f: f.write(str(os.getpid()))
+    os.rename(sys.argv[1] + '.new', sys.argv[1])
+    time.sleep(60)
+threading.Thread(target=work).start()
+ctypes.CDLL(None).pthread_exit(None)`;
+        const file = join(dir, 'pid');
+        const result = await run(['python3', '-c', half, file], { timeoutMs: 2000 });
+        expect(result.code).toBe(124);
+        const pid = readFileSync(file, 'utf8');
+        const tasks = (): number => {
+          try {
+            return readdirSync(`/proc/${pid}/task`).length;
+          } catch (error) {
+            const code = (error as NodeJS.ErrnoException).code ?? '';
+            if (['ENOENT', 'ESRCH'].includes(code)) return 0; // taken, maybe while it was read
+            throw error;
+          }
+        };
+        for (let i = 0; i < 40 && tasks() > 1; i += 1) await Bun.sleep(50);
+        expect(tasks()).toBeLessThan(2);
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    },
+    15_000,
+  );
 
   test('an abort kills the command and is 130', async () => {
     const controller = new AbortController();

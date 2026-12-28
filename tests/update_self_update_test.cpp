@@ -1,6 +1,7 @@
 #include "lol/update/replace.hpp"
 #include "lol/update/self_update.hpp"
 
+#include "support/platform.hpp"
 #include "support/update_fakes.hpp"
 #include <fcntl.h>
 #include <sys/file.h>
@@ -10,7 +11,6 @@
 #include <catch2/generators/catch_generators.hpp>
 
 #include <chrono>
-#include <csignal>
 #include <cstdlib>
 #include <filesystem>
 #include <format>
@@ -456,11 +456,10 @@ TEST_CASE("update's smoke test hands the new binary no environment and ends all 
         const auto limit = std::chrono::milliseconds{hangs ? 500 : 5000};
         CHECK(smoke_test(binary, "0.2.0", limit).has_value() != hangs);
         const auto child = static_cast<pid_t>(std::stol(test::read_file(pid_file)));
-        const auto gone = [child] { return ::kill(child, 0) != 0; };
-        for (int tries = 0; tries < 250 && !gone(); ++tries) { // whoever adopts it reaps it
+        for (int tries = 0; tries < 250 && !lol::test::ended(child); ++tries) {
             std::this_thread::sleep_for(std::chrono::milliseconds{20});
         }
-        CHECK(gone());
+        CHECK(lol::test::ended(child)); // a zombie, where nobody reaps it
     }
 }
 

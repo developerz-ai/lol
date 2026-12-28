@@ -16,6 +16,14 @@ key=$etc/keyrings/lol-llvm.asc
 list=$etc/sources.list.d/lol-llvm-$major.list
 entry="deb [signed-by=$key] https://apt.llvm.org/$codename/ $suite main"
 
+# A small container has none, and without it no key can be checked.
+if ! command -v gpg >/dev/null; then
+  { sudo apt-get update && sudo apt-get install -y gnupg; } >/dev/null || {
+    echo "llvm-apt: gpg is missing and could not be installed: sudo apt-get install -y gnupg" >&2
+    exit 1
+  }
+fi
+
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 # Every primary key in a file, one fingerprint a line: a second one would be trusted too.

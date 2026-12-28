@@ -2,6 +2,7 @@
 #include "lol/tools/mcp/stdio.hpp"
 #include "lol/tools/process.hpp"
 
+#include "support/platform.hpp"
 #include "support/tools_fakes.hpp"
 #include "support/tools_mcp_fakes.hpp"
 
@@ -253,7 +254,7 @@ TEST_CASE("mcp stdio: what a server left in a process group of its own ends with
     std::ifstream(pid_file) >> helper;
     REQUIRE(helper > 0);
     run(io, s.transport->close());
-    CHECK(lol::test::run_until(io, [helper] { return ::kill(helper, 0) != 0; }, 10s));
+    CHECK(lol::test::run_until(io, [helper] { return lol::test::ended(helper); }, 10s));
 }
 
 TEST_CASE("mcp stdio: dropping the last handle of an idle server kills it",
