@@ -5,6 +5,7 @@
 #include "lol/config/host_order.hpp"
 #include "lol/provider/dialect.hpp"
 #include "lol/provider/json_util.hpp"
+#include "lol/provider/json_writer.hpp"
 #include "lol/provider/session_key.hpp"
 #include "lol/simd/utf8.hpp"
 
@@ -29,9 +30,11 @@ namespace lol::provider::detail {
 [[nodiscard]] std::unique_ptr<Decoder> make_openai_responses_decoder();
 
 // Each SSE payload is parsed into a stack arena: a typical delta never touches the heap, and
-// everything it allocated is gone when the event has been handled.
+// everything it allocated is gone when the event has been handled. So is a signature that is JSON.
 class EventJson {
 public:
+    // The buffer is not cleared: that would cost more than most payloads do to parse.
+    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-member-init)
     explicit EventJson(std::string_view data) {
         boost::system::error_code ec{};
         value_ = boost::json::parse(data, ec, &arena_);
@@ -49,9 +52,13 @@ public:
         return ok_ ? value_.if_object() : nullptr;
     }
 
+    [[nodiscard]] const boost::json::array* array() const {
+        return ok_ ? value_.if_array() : nullptr;
+    }
+
 private:
     static constexpr std::size_t kArenaBytes = 8192;
-    std::array<unsigned char, kArenaBytes> buffer_{};
+    std::array<unsigned char, kArenaBytes> buffer_;
     boost::json::monotonic_resource arena_{buffer_.data(), buffer_.size()};
     // Same resource as the parse, so assigning the parsed value moves it instead of copying.
     boost::json::value value_ = boost::json::value(boost::json::storage_ptr(&arena_));
@@ -108,8 +115,15 @@ enum class Signature : std::uint8_t { none, anthropic, details, item };
     }
 }
 
-[[nodiscard]] inline std::string data_url(const Image& image) {
-    return "data:" + image.media_type + ";base64," + image.base64;
+// `image` as a data URL, the value of `key`.
+inline json::Writer& write_image(json::Writer& out, std::string_view key, const Image& image) {
+    return out.key(key)
+        .begin_string()
+        .add("data:")
+        .add(image.media_type)
+        .add(";base64,")
+        .add(image.base64)
+        .end_string();
 }
 
 // An id for a tool call the server sent without one: unique in the process, so two such calls in
@@ -120,8 +134,9 @@ enum class Signature : std::uint8_t { none, anthropic, details, item };
 }
 
 // The args exactly as the model sent them when they never parsed; else re-serialised.
-[[nodiscard]] inline std::string args_text(const ToolCall& call) {
-    return call.raw_args.empty() ? json::serialized(call.args) : call.raw_args;
+inline json::Writer& write_arguments(json::Writer& out, const ToolCall& call) {
+    out.key("arguments");
+    return call.raw_args.empty() ? out.string_of(call.args) : out.string(call.raw_args);
 }
 
 // How long a model call waits for its first byte (contracts § 2; 16 § Sockets): a local model
@@ -149,40 +164,43 @@ inline constexpr std::chrono::milliseconds kFirstByte{std::chrono::minutes{10}};
 // written: an old model wants one per conversation, to find it again; a pays_to_cache() one finds
 // it by itself, so all agents of a session share theirs and a worker reads the prompt and the tools
 // the worker before it wrote (mark_shared). A one-shot request says that nothing is to be written.
-inline void add_cache_words(boost::json::object& body,
+inline void add_cache_words(json::Writer& body,
                             const Endpoint& endpoint,
                             const Request& request,
                             std::string_view session) {
     const auto& q = endpoint.quirks;
     if (q.cache_options && pays_to_cache(true_name(endpoint, request))) {
         if (!request.cache) {
-            body["prompt_cache_options"] = {{"mode", "explicit"}}; // and nothing is marked
+            // and nothing is marked
+            body.key("prompt_cache_options").begin_object().member("mode", "explicit").end_object();
         } else if (!session.empty()) {
-            body["prompt_cache_key"] =
-                session_group(request.session_secret, host_of(endpoint.base_url));
+            body.member("prompt_cache_key",
+                        session_group(request.session_secret, host_of(endpoint.base_url)));
         }
     } else if (q.prompt_cache_key && !session.empty()) {
-        body["prompt_cache_key"] = session;
+        body.member("prompt_cache_key", session);
     }
 }
 
-// `block`, the text that ends what agents of one role share: the prompt, with the tools before it.
-// By itself a pays_to_cache() model writes and looks only where messages end, and the first of
-// those is past each agent's own words, so every worker would write the shared part anew, for
-// twelve times the price of reading it. The mark costs nothing: a token is billed once however many
-// marks stand behind it (developers.openai.com/api/docs/guides/prompt-caching, 2026-12-25).
-inline void
-mark_shared(boost::json::object& block, const Endpoint& endpoint, const Request& request) {
-    if (request.cache && endpoint.quirks.cache_options &&
-        pays_to_cache(true_name(endpoint, request))) {
-        block["prompt_cache_breakpoint"] = {{"mode", "explicit"}};
-    }
+// Whether the text that ends what agents of one role share is marked: the prompt, with the tools
+// before it. By itself a pays_to_cache() model writes and looks only where messages end, and the
+// first of those is past each agent's own words, so every worker would write the shared part anew,
+// for twelve times the price of reading it. The mark costs nothing: a token is billed once however
+// many marks stand behind it (developers.openai.com/api/docs/guides/prompt-caching, 2026-12-25).
+[[nodiscard]] inline bool marks_shared(const Endpoint& endpoint, const Request& request) {
+    return request.cache && endpoint.quirks.cache_options &&
+           pays_to_cache(true_name(endpoint, request));
+}
+
+// That mark, in the block of the text.
+inline void mark_shared(json::Writer& block) {
+    block.key("prompt_cache_breakpoint").begin_object().member("mode", "explicit").end_object();
 }
 
 // `session`: session_of(), sent as `x-session-id` when not empty (a host that does not know the
 // header ignores it; a gateway keeps the conversation on one account by it).
 [[nodiscard]] inline net::Request json_post(std::string url,
-                                            const boost::json::value& body,
+                                            json::Writer body,
                                             std::vector<net::Header> headers,
                                             std::string_view session) {
     headers.push_back({"content-type", "application/json"});
@@ -193,25 +211,14 @@ mark_shared(boost::json::object& block, const Endpoint& endpoint, const Request&
     // replay_unanswered: a stale pooled connection that drops the call before any byte is
     // retried once on a fresh one (the server never answered; a long tool phase idles the pool).
     // valid_utf8: a byte that is no character (a Latin-1 file read, a cut line, a CLAUDE.md) would
-    // make the body invalid JSON a strict API refuses; the serializer copies such bytes as they are
+    // make the body invalid JSON a strict API refuses; the writer copies such bytes as they are
     // and everything JSON itself writes is ASCII, so the repair touches only text.
     return net::Request{.method = net::Method::post,
                         .url = std::move(url),
                         .headers = std::move(headers),
-                        .body = simd::valid_utf8(json::serialized(body)),
+                        .body = simd::valid_utf8(std::move(body).take()),
                         .first_byte_timeout = kFirstByte,
                         .replay_unanswered = true};
-}
-
-// System prompt and its volatile tail as one text, for the formats with one system slot.
-[[nodiscard]] inline std::string whole_system(const Request& request) {
-    if (request.system_tail.empty()) {
-        return request.system;
-    }
-    if (request.system.empty()) {
-        return request.system_tail;
-    }
-    return request.system + "\n\n" + request.system_tail;
 }
 
 [[nodiscard]] inline bool has_tool_history(const Request& request) {
@@ -228,34 +235,21 @@ mark_shared(boost::json::object& block, const Endpoint& endpoint, const Request&
 // OpenRouter's `provider` object, in any format: the routing passed through, and
 // require_parameters so it routes only to upstreams that honour tools and every parameter sent
 // (contracts § 2). A model asked for as `…:nitro` says its own order: no `sort` beside it.
-inline void
-add_routing(boost::json::object& body, const Endpoint& endpoint, std::string_view model) {
-    if (!endpoint.quirks.require_parameters && endpoint.openrouter_routing.empty()) {
-        return;
-    }
+// Request::deny_data_collection is for the one gateway that takes it.
+inline void add_routing(json::Writer& body, const Endpoint& endpoint, const Request& request) {
     boost::json::object routing = endpoint.openrouter_routing;
-    if (config::has_own_order(model)) {
+    if (config::has_own_order(request.model)) {
         routing.erase("sort");
     }
     if (endpoint.quirks.require_parameters) {
         routing["require_parameters"] = true;
     }
+    if (request.deny_data_collection && host_of(endpoint.base_url) == "openrouter.ai") {
+        routing["data_collection"] = "deny";
+    }
     if (!routing.empty()) {
-        body["provider"] = std::move(routing);
+        body.member("provider", routing);
     }
-}
-
-// Request::deny_data_collection, for the one gateway that takes it, in any format.
-inline void
-add_data_policy(boost::json::object& body, const Endpoint& endpoint, const Request& request) {
-    if (!request.deny_data_collection || host_of(endpoint.base_url) != "openrouter.ai") {
-        return;
-    }
-    auto& routing = body["provider"];
-    if (!routing.is_object()) {
-        routing = boost::json::object{};
-    }
-    routing.as_object()["data_collection"] = "deny";
 }
 
 // Maps the error type or code a stream reports mid-body onto the status the router decides by.

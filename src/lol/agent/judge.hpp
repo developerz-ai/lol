@@ -8,6 +8,7 @@
 #include <boost/asio/awaitable.hpp>
 #include <boost/json/value.hpp>
 
+#include <chrono>
 #include <cstdint>
 #include <deque>
 #include <expected>
@@ -88,6 +89,7 @@ struct CommandRecord {
     std::uint64_t result = 0; // hash of what came back, without how long it took: a new fact or not
     bool earlier = false;     // from before the current request
     std::uint64_t seq = 0;    // `#n` in the evidence, set by CommandLog; 0: not logged
+    std::chrono::steady_clock::time_point at{}; // when it had ended, set by CommandLog
 };
 
 // Does the tree a command ran on still stand, whoever changed it (by content)? It wins over the
@@ -327,6 +329,10 @@ public:
     // The run's own PRs: the judge asks about exactly these.
     // Without one (or while it is empty) it lists the user's newest PRs.
     void use_ledger(const PrLedger* ledger) { ledger_ = ledger; }
+
+    [[nodiscard]] std::vector<PrEntry> own_prs() const {
+        return ledger_ != nullptr ? ledger_->entries() : std::vector<PrEntry>{};
+    }
 
 private:
     // change_shown() of the files that are the run's alone; `top`: the checkout's.

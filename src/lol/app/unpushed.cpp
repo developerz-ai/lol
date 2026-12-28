@@ -1,5 +1,6 @@
 #include "lol/app/unpushed.hpp"
 
+#include "lol/agent/commands.hpp"
 #include "lol/agent/history.hpp"
 #include "lol/app/log.hpp"
 
@@ -9,6 +10,7 @@
 #include <cstddef>
 #include <format>
 #include <ranges>
+#include <set>
 #include <utility>
 #include <vector>
 
@@ -36,7 +38,50 @@ bool tracks(std::string_view refspec, std::string_view branch) {
            ref.ends_with(rest);
 }
 
+bool is_sha(std::string_view word) {
+    return !word.empty() && word.find_first_not_of("0123456789abcdef") == word.npos;
+}
+
 } // namespace
+
+boost::asio::awaitable<std::vector<std::string>>
+only_here(ProcessShell& shell, std::filesystem::path cwd, std::string branch, std::string head) {
+    std::vector<std::string> out;
+    if (!is_sha(head)) {
+        co_return out;
+    }
+    const auto r = co_await shell.run(
+        std::format("name={}; b=refs/heads/$name; h={}; "
+                    "git rev-parse -q --verify \"$b\" >/dev/null || exit 0; "
+                    "git cat-file -e \"$h^{{commit}}\" 2>/dev/null || h=; "
+                    "[ -n \"$h$(git for-each-ref \"refs/remotes/*/$name\")\" ] || exit 0; "
+                    "c=$(git log --no-merges --format='%h %H %s' \"$b\" --not $h --remotes) || "
+                    "exit; [ -n \"$c\" ] || exit 0; "
+                    "[ -z \"$h\" ] || git cherry \"$h\" \"$b\" || exit; "
+                    "printf '%s\\n' \"$c\"",
+                    agent::shell_quote(branch),
+                    head),
+        std::move(cwd));
+    if (!r || r->exit_code != 0) {
+        log::warn("commits of {} only here: git: {}", branch, r ? r->output : r.error());
+        co_return out;
+    }
+    // `- <sha>` of `git cherry`: the pull request has a copy, from a rebase on the forge. No work
+    // is lost with it.
+    std::set<std::string_view> copies;
+    for (const auto part : std::views::split(r->output, '\n')) {
+        const std::string_view row{part};
+        const auto id = row.substr(0, row.find(' '));
+        const auto rest = row.substr(std::min(row.size(), id.size() + 1));
+        const auto sha = rest.substr(0, rest.find(' '));
+        if (id == "-") {
+            copies.insert(sha);
+        } else if (is_sha(id) && is_sha(sha) && !copies.contains(sha)) { // else git's own words
+            out.push_back(std::format("{}{}", id, rest.substr(sha.size())));
+        }
+    }
+    co_return out;
+}
 
 boost::asio::awaitable<std::string>
 not_pushed(ProcessShell& shell, std::filesystem::path cwd, RunStart start) {
@@ -48,7 +93,7 @@ not_pushed(ProcessShell& shell, std::filesystem::path cwd, RunStart start) {
     }
     std::string landed;
     for (const auto& sha : start.landed) { // its branch may be gone, and with it the remote's
-        if (sha.empty() || sha.find_first_not_of("0123456789abcdef") != sha.npos) {
+        if (!is_sha(sha)) {
             co_return std::string{}; // nobody can tell which commits it had
         }
         landed += " " + sha;
@@ -87,7 +132,7 @@ not_pushed(ProcessShell& shell, std::filesystem::path cwd, RunStart start) {
             if (!places.empty() && tracks(row.substr(gap + 1), places[0])) {
                 tracked.push_back(row.substr(kBy.size(), gap - kBy.size()));
             }
-        } else if (!row.empty() && row.find_first_not_of("0123456789abcdef") == row.npos) {
+        } else if (is_sha(row)) {
             commits.push_back(row); // else a warning of git's
         }
     }

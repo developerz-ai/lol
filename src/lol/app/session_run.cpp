@@ -365,18 +365,44 @@ void Session::end_message(std::optional<CutOff> by) {
     set_message({});
 }
 
-void Session::note_sent(const agent::Agent& main, const std::string& model, std::uint64_t stable) {
+void Session::note_sent(const agent::Agent& main, const std::string& model) {
     if (!main.heard()) {
         return; // no request of its own went out: what the last run sent holds
     }
+    const auto& prompt = main.spec().system;
     const auto& tail = main.system_tail();
     const auto at = main.sent_at(); // not now: the run may have waited since
+    const std::scoped_lock lock(step_mutex_);
+    knows_.took(main_tools_.toolbox->reminders("main")->empty());
     sent_ = Sent{.model = model,
-                 .stable = stable,
+                 .stable = prompt == sent_.prompt ? sent_.stable : agent::fnv1a(prompt),
                  .tail = tail,
                  .told = tail == sent_.tail ? sent_.told : std::string{},
                  .prefix = main.prefix(),
-                 .at = at ? std::chrono::nanoseconds{at->time_since_epoch()}.count() : 0};
+                 .at = at ? std::chrono::nanoseconds{at->time_since_epoch()}.count() : 0,
+                 .prompt = prompt,
+                 .known = knows_.known};
+}
+
+void Session::mask_sent() {
+    bool any = false;
+    for (auto* text : {&sent_.prompt, &sent_.known, &sent_.tail, &sent_.told}) {
+        auto masked = scrubber_->scrub(*text);
+        any = any || masked != *text;
+        *text = std::move(masked);
+    }
+    if (!any) {
+        return;
+    }
+    sent_.model.clear(); // nothing is cached of what goes out now
+    sent_.stable = agent::fnv1a(sent_.prompt);
+    provider::Messages masked;
+    masked.reserve(history_.size());
+    for (const auto& message : history_) {
+        masked.push_back(scrub_message(message, *scrubber_));
+    }
+    history_ = std::move(masked);
+    compacted_ = true; // the next save writes the masked ones in their place
 }
 
 asio::awaitable<std::expected<void, std::string>>
@@ -446,7 +472,7 @@ std::expected<void, std::string> Session::compact_now() {
     }
     std::swap(history_, history);
     const bool rewrite = compacted_.exchange(true);
-    const auto sent = std::exchange(sent_, {}); // nothing is cached of what it is now
+    const auto sent = std::exchange(sent_, sent_.uncached());
     if (!save_history()) {
         history_ = std::move(history);
         compacted_ = rewrite;
@@ -623,6 +649,9 @@ Outcome Session::run_input(const std::string& line,
     }
     const auto root = repo_root_.empty() ? cwd_ : repo_root_;
     if (auto open = unfinished(); open && adds_to_open_run(invocation)) {
+        if (agent::trim_chars(line, " \t\r\n").empty()) {
+            return continue_run(); // `lol -c -p` without a word: the goal stays as it is
+        }
         const auto said = agent::attach_files(line, root);
         if (!said) { // blocked: going on by itself would leave out what the user said
             return Outcome{.exit = Exit::stopped, .report = said.error(), .blocked = said.error()};
@@ -819,8 +848,6 @@ Outcome Session::run(Work work) {
         [this](const std::string& line) { fanout_.on_notice(line); },
         &facts_->ledger());                // a hand-over at every merge of the run's PRs
     const agent::Agent* working = nullptr; // once there is one
-    auto system = agent::split_volatile(system_);
-    const auto stable = agent::fnv1a(system.stable);
     // The goal as it stands: what the user typed while the run worked is part of it, and an agent
     // knows only the lines of its own run.
     const auto pinned = [&goal, &working] {
@@ -893,7 +920,7 @@ Outcome Session::run(Work work) {
         [&](const provider::Messages& history) {
             mark(goal.pins().gaps);
             if (working != nullptr) {
-                note_sent(*working, model, stable);
+                note_sent(*working, model);
             }
             (void)save_messages(history, work_state()); // logged; the next one saves it too
             if (auto prs = facts_->ledger().entries(); prs != ledger_seen) {
@@ -913,19 +940,53 @@ Outcome Session::run(Work work) {
             }
         });
     // What a compaction pins of the run's progress: its plan, what changed, its PRs.
-    agent::RunProgress progress(*shell_,
-                                repo_root_.empty() ? cwd_ : repo_root_,
-                                {.plan_dir = [this] { return facts_->plan().dir; },
-                                 .start = [&work] { return work.run.start_commit; },
-                                 .ledger = &facts_->ledger()});
+    agent::RunProgress progress(
+        *shell_,
+        repo_root_.empty() ? cwd_ : repo_root_,
+        {.plan_dir =
+             [this, &work] {
+                 // The file the run wrote first may lie below the plan's
+                 // directory, and a plan it was given it never wrote.
+                 auto wrote = facts_->plan().dir;
+                 const auto dir = plan_dir_of(repo_root_, cwd_, wrote, work.run.goal);
+                 const auto& root = repo_root_.empty() ? cwd_ : repo_root_;
+                 return dir ? dir->lexically_relative(root.lexically_normal()).string()
+                            : std::move(wrote);
+             },
+         .start = [&work] { return work.run.start_commit; },
+         .ledger = &facts_->ledger()});
     agent::AgentSpec spec;
     spec.models = {model};
     spec.session = session_secret_; // the session key's secret (RT1)
-    spec.system = std::move(system.stable);
+    // The conversation is cached behind the prompt and the environment it was sent with: new ones
+    // (an edited CLAUDE.md, a resume's scratchpad, a staff change) are told at its end, and take
+    // their place at the next summary.
+    {
+        const std::scoped_lock lock(step_mutex_);
+        if (!knows_.queued.empty()) { // the last run ended first: main's next step tells it
+            sent_.known = std::exchange(knows_.queued, {});
+        }
+    }
+    mask_sent();
+    auto system = agent::split_volatile(system_);
+    const auto starts = agent::wall_clock_ns();
+    const bool warm = sent_.warm(model, starts);
+    const bool cached = warm && std::chrono::nanoseconds{starts - sent_.at} <=
+                                    agent::cache_life(history_); // mostly less than that hour
+    auto next = go_on(sent_, system.stable, warm, cached ? agent::estimate_tokens(history_) : 0);
+    {
+        const std::scoped_lock lock(step_mutex_);
+        news_ = std::move(next.news);
+        const bool told = !sent_.known.empty();
+        if (news_.empty()) {
+            knows_.known = told ? system.stable : std::string{};
+        } else { // until main's first step has told it
+            knows_.known = told ? sent_.known : sent_.prompt;
+        }
+    }
+    spec.system = next.behind && !sent_.prompt.empty() ? sent_.prompt : std::move(system.stable);
     spec.system_tail = std::move(system.tail);
-    // The conversation is cached behind the environment it was sent with: a new one (a resume's
-    // scratchpad, a staff change) is told at its end, and takes its place at the next summary.
-    if (sent_.warm(model, stable, agent::wall_clock_ns())) {
+    if (next.behind) {
         if (const auto& known = sent_.told.empty() ? sent_.tail : sent_.told;
             known != spec.system_tail) {
             if (auto news = environment_news(known, spec.system_tail); !news.empty()) {
@@ -984,7 +1045,8 @@ Outcome Session::run(Work work) {
                                     .of = launch_.run.max_cost_usd.value_or(0), .left = usd};
                             });
                         },
-                        .proven = [&proof, &work] { return proof.holds(work.run.user_work); }});
+                        .proven = [&proof, &work] { return proof.holds(work.run.user_work); },
+                        .system = [this] { return system_at_summary(); }});
     agent.on_cancel([this] { hive_->cancel_all(); });
     // For the record, when it has to come before main's first turn.
     const auto recording = asio::make_strand(io_);
@@ -1186,6 +1248,7 @@ Outcome Session::run(Work work) {
                 .evidence = evidence,
                 .commands = s.commands_,
                 .running = [&s] { return s.background_work(); },
+                .user_waits = [&s] { return s.launch_.run.headless && s.inbox_->user_waits(); },
                 .loosened = std::move(loose),
                 .hosts = std::move(named_hosts),
                 .data = std::move(changed_data),
@@ -1231,7 +1294,7 @@ Outcome Session::run(Work work) {
     }
     fanout_.finish_text("main");
     history_ = agent.history();
-    note_sent(agent, model, stable);
+    note_sent(agent, model);
     if (agent.heard()) {
         last_request_ = agent.request_shape();
     }

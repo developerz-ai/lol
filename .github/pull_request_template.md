@@ -1,7 +1,5 @@
-<!-- First time here? CONTRIBUTING.md is short. The release notes print the next section as it stands: what a user sees, one line per change.
-Delete it when nothing changes for them. -->
-## What changes for a user
-
+<!-- First time here? CONTRIBUTING.md is short. What a user of lol will see goes into docs/changelog/next.md, one line per change
+(a new next.md also needs its Unreleased line on top of CHANGELOG.md): the release notes are made from it. -->
 ## What and why
 
 ## How verified

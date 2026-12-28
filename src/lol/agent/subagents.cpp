@@ -1,13 +1,13 @@
 #include "lol/agent/subagents.hpp"
 
 #include "lol/agent/ask.hpp"
+#include "lol/agent/brief.hpp"
 #include "lol/agent/claims.hpp"
 #include "lol/agent/files.hpp"
-#include "lol/agent/glob.hpp"
 #include "lol/agent/history.hpp"
 #include "lol/agent/judge.hpp"
+#include "lol/agent/task_args.hpp"
 #include "lol/agent/tree_audit.hpp"
-#include "lol/prompt/render.hpp"
 #include "lol/store/heavy.hpp"
 #include "lol/tools/fs.hpp"
 #include "lol/tools/heavy.hpp"
@@ -104,98 +104,6 @@ public:
     }
 };
 
-boost::json::object task_schema() {
-    auto str = boost::json::object{{"type", "string"}};
-    return boost::json::object{
-        {"type", "object"},
-        {"properties",
-         boost::json::object{
-             {"id",
-              boost::json::object{{"type", "string"},
-                                  {"description", "an agent you started, or \"all\""}}},
-             {"role",
-              boost::json::object{
-                  {"type", "string"},
-                  {"description",
-                   "worker (default) | explore | review | plan | advisor (sees the brief alone) | "
-                   "a repo role"}}},
-             {"prompt",
-              boost::json::object{{"type", "string"},
-                                  {"description", "the brief; only stop goes without"}}},
-             {"why",
-              boost::json::object{{"type", "string"}, {"description", "what the answer feeds"}}},
-             {"files_owned",
-              boost::json::object{{"type", "array"},
-                                  {"items", str},
-                                  {"description", "globs only this agent may edit"}}},
-             {"model", str},
-             {"thinking",
-              boost::json::object{
-                  {"type", "string"},
-                  {"enum", boost::json::array{"off", "low", "medium", "high"}},
-                  {"description",
-                   "low: mechanical work; high: hard decisions; a cheap model one level more"}}},
-             {"topic",
-              boost::json::object{{"type", "string"},
-                                  {"description", "a read-only agent's name: explore:<topic>"}}},
-             {"worktree",
-              boost::json::object{
-                  {"type", "string"},
-                  {"description", "its own branch lol/<name>, for a second PR in flight"}}},
-             {"stop",
-              boost::json::object{{"type", "boolean"},
-                                  {"description", "with id: end it now, it keeps its context"}}},
-             {"background",
-              boost::json::object{{"type", "boolean"}, {"description", "return at once"}}},
-         }},
-        // Nothing is `required`: `stop` takes no prompt, and task() asks for one otherwise.
-    };
-}
-
-std::string arg_string(const boost::json::object& args, std::string_view key) {
-    if (const auto* v = args.if_contains(key); v != nullptr && v->is_string()) {
-        return std::string(v->get_string());
-    }
-    return {};
-}
-
-std::expected<std::vector<std::string>, std::string>
-files_owned_of(const boost::json::object& args) {
-    std::vector<std::string> out;
-    const auto* f = args.if_contains("files_owned");
-    if (f == nullptr) {
-        return out;
-    }
-    const auto is_string = [](const boost::json::value& g) { return g.is_string(); };
-    if (!f->is_array() || !std::ranges::all_of(f->get_array(), is_string)) {
-        return std::unexpected(std::string{"files_owned must be a list of globs"});
-    }
-    for (const auto& g : f->get_array()) {
-        out.emplace_back(g.get_string());
-    }
-    return out;
-}
-
-// `task {thinking}`: unset, or one of the four levels; anything else names them.
-std::expected<std::optional<provider::Reasoning>, std::string>
-thinking_of(const boost::json::object& args) {
-    const auto* v = args.if_contains("thinking");
-    if (v == nullptr) {
-        return std::nullopt;
-    }
-    using R = provider::Reasoning;
-    static constexpr std::array<std::pair<std::string_view, R>, 4> kLevels{
-        {{"off", R::off}, {"low", R::low}, {"medium", R::medium}, {"high", R::high}}};
-    if (v->is_string()) {
-        for (const auto& [name, level] : kLevels) {
-            if (v->get_string() == name) {
-                return level;
-            }
-        }
-    }
-    return std::unexpected(std::string{"thinking must be one of: off, low, medium, high"});
-}
-
 std::string join(std::span<const std::string> items, std::string_view sep) {
     std::string out;
     for (const auto& i : items) {
@@ -225,110 +133,6 @@ std::string format_duration(std::chrono::steady_clock::duration d) {
         return std::format("{}s", s);
     }
     return std::format("{}m{:02}s", s / 60, s % 60);
-}
-
-} // namespace
-
-namespace {
-
-// The skills a member is offered: main's, less lol's own workflows that spawn agents, own git or
-// talk to the user, which its prompt forbids. A repo's skill of such a name stays, and so does
-// `planx` for a planner, whose brief loads it.
-std::string member_skills(std::span<const imports::SkillDef> skills, bool plans) {
-    static constexpr std::array<std::string_view, 6> kForMain{
-        "deep-dive", "feature", "hive", "init", "planx", "status-report"};
-    const auto index = imports::render_skill_index(skills);
-    std::string out;
-    for (std::string_view rest = index; !rest.empty();) {
-        const auto line = next_piece(rest, '\n');
-        const auto name = trim_chars(line.substr(0, line.find(':')), "- ");
-        const bool of_repo = std::ranges::any_of(
-            skills, [&](const imports::SkillDef& s) { return s.name == name && !s.builtin; });
-        if (std::ranges::contains(kForMain, name) && !of_repo && !(plans && name == "planx")) {
-            continue;
-        }
-        out += line;
-        out += '\n';
-    }
-    return out;
-}
-
-// The literal directories of a glob: `src/net/**` → `src/net`.
-std::string glob_label(std::string_view glob) {
-    glob = glob.substr(0, glob.find_first_of("*?[{"));
-    while (glob.ends_with('/')) {
-        glob.remove_suffix(1);
-    }
-    return std::string(glob);
-}
-
-// What a worker holds, for its name: the first of `globs` that is there, since a guess at a
-// directory says nothing; else the first. A few looks at the disk at most.
-std::string owned_label(const fs::path& cwd, const std::vector<std::string>& globs) {
-    for (const auto& g : std::span(globs).first(std::min(globs.size(), kRosterGlobs))) {
-        std::error_code ec;
-        if (const auto dir = literal_prefix(g); !dir.empty() && fs::exists(cwd / dir, ec)) {
-            return glob_label(g);
-        }
-    }
-    return glob_label(globs.front());
-}
-
-// Those of `globs` that look in a directory that does not exist, each of their alternatives: a new
-// one, or a wrong guess. One look at the disk for each, less than claiming it takes.
-std::vector<std::string> missing_paths(const fs::path& cwd, const std::vector<std::string>& globs) {
-    const auto is_missing = [&cwd](const std::string& path) {
-        const auto dir =
-            has_wildcard(path) ? fs::path(literal_prefix(path)) : fs::path(path).parent_path();
-        std::error_code ec;
-        return !fs::exists(cwd / dir, ec) && !ec;
-    };
-    std::vector<std::string> out;
-    std::ranges::copy_if(globs, std::back_inserter(out), [&](const std::string& g) {
-        const auto alternatives = glob_alternatives(g);
-        return alternatives && std::ranges::all_of(*alternatives, is_missing);
-    });
-    return out;
-}
-
-// What a read-only agent's brief is about, for its name (`explore:auth`): the first path it
-// names, else its first word that names a thing rather than an action.
-std::string topic_of(std::string_view prompt) {
-    static constexpr auto kSkip = std::to_array<std::string_view>({
-        "the",    "and",     "for",    "from",   "with",        "into",       "where",
-        "what",   "which",   "how",    "why",    "who",         "all",        "every",
-        "any",    "each",    "this",   "that",   "these",       "those",      "find",
-        "look",   "check",   "read",   "list",   "search",      "see",        "audit",
-        "review", "explore", "map",    "trace",  "investigate", "understand", "report",
-        "tell",   "show",    "give",   "get",    "are",         "does",       "its",
-        "our",    "you",     "your",   "please", "about",       "whether",    "then",
-        "under",  "over",    "inside", "across", "code",        "repo",       "repository",
-        "file",   "files",   "out",    "whole",  "current",     "existing",   "can",
-        "should", "would",   "could",  "has",    "have",        "not",        "used",
-    });
-    auto words = prompt.substr(0, prompt.find('\n'));
-    std::string word;
-    while (!words.empty()) {
-        auto t = trim_chars(next_piece(words, ' '), "`'\"()[]{},.:;!?\t");
-        if (t.contains('/') && t.size() > 1) {
-            auto label = glob_label(t);
-            if (!label.empty()) {
-                return label.substr(0, 40);
-            }
-        }
-        std::string lower;
-        for (const char c : t) {
-            lower += static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-        }
-        const bool plain =
-            lower.size() >= 3 && std::ranges::all_of(lower, [](char c) {
-                return std::isalnum(static_cast<unsigned char>(c)) != 0 || c == '-' || c == '_';
-            });
-        if (word.empty() && plain && std::ranges::find(kSkip, lower) == kSkip.end()) {
-            word = lower.substr(0, 24);
-        }
-    }
-    return word;
 }
 
 // A name as a file name: `worker:src/net` → `worker_src_net`.
@@ -1535,25 +1339,11 @@ Hive::spawn(const boost::json::object& args) {
     env.cwd = member->cwd.string();
     env.staff = role;
     env.scratchpad = deps_.scratchpad.string();
-    auto why = arg_string(args, "why");
-    if (why.empty()) {
-        why = "not stated by the coordinator: infer it from the task, and say so in your report";
-    }
-    // Without files_owned it writes nowhere (every write is refused), but in its own worktree.
-    // What it owns, less what stays with others: the roster may only sum those paths up.
-    const auto less =
-        member->shared.empty() ? std::string{} : std::format(" (but {})", member->shared);
-    auto shown = read_only && !files.empty()
-                     ? std::format("{} only: your report file. Write your findings there; your "
-                                   "final message is a few lines that point to it",
-                                   files.front())
-                 : !files.empty()    ? join(files, ", ") + less
-                 : !worktree.empty() ? std::string("every file of your worktree")
-                                     : std::string("none: you are read-only, report what you find");
-    auto roster = deps_.ownership.roster(member->name);
-    auto where = worktree.empty()
-                     ? std::string("none")
-                     : std::format("{} (branch lol/{}), at {}", prefix, worktree, cwd.string());
+    const auto why = arg_string(args, "why");
+    const auto owned = join(files, ", ");
+    const auto roster = deps_.ownership.roster(member->name);
+    const auto where = cwd.string();
+    const auto environment_text = env.render();
     std::string instructions;
     std::string skills;
     {
@@ -1561,22 +1351,19 @@ Hive::spawn(const boost::json::object& args) {
         instructions = setup_.instructions ? setup_.instructions->render() : std::string{};
         skills = member_skills(setup_.skills, plans);
     }
-    if (instructions.empty()) {
-        instructions = "(none found)";
-    }
-    if (skills.empty()) {
-        skills = "(none)";
-    }
-    const auto environment_text = env.render();
-    std::array vars{prompt::Var{"role", member->role},
-                    prompt::Var{"why", why},
-                    prompt::Var{"files_owned", shown},
-                    prompt::Var{"roster", roster},
-                    prompt::Var{"worktree", where},
-                    prompt::Var{"environment", environment_text},
-                    prompt::Var{"project_instructions", instructions},
-                    prompt::Var{"skills_index", skills}};
-    auto rendered = prompt::render(setup_.brief_template, vars);
+    auto rendered = render_brief(setup_.brief_template,
+                                 {.role = member->role,
+                                  .why = why,
+                                  .files = owned,
+                                  .shared = member->shared,
+                                  .read_only = read_only,
+                                  .roster = roster,
+                                  .worktree = worktree,
+                                  .worktree_dir = prefix,
+                                  .cwd = where,
+                                  .environment = environment_text,
+                                  .instructions = instructions,
+                                  .skills = skills});
     if (!rendered) {
         co_return std::unexpected("subagent prompt: " + rendered.error().message);
     }
@@ -1694,6 +1481,27 @@ bool Hive::first_told(const std::string& path, std::uint64_t bytes) {
     return fresh || std::exchange(it->second, bytes) != bytes;
 }
 
+asio::awaitable<std::string> Hive::learned_for(const Member& member) {
+    // A repo's own role with no file to write may well be a reviewer by another name.
+    const bool builds =
+        job_of(member) == "worker" && (member.role_def == nullptr || !member.files.empty());
+    if (!builds || !setup_.learned) {
+        co_return std::string{};
+    }
+    try {
+        const auto learned = co_await on_blocking(deps_.blocking, setup_.learned);
+        auto block = learned_block(learned, member.cwd);
+        if (!block.empty()) {
+            block.insert(0, "\n\n");
+        }
+        co_return setup_.scrub ? setup_.scrub(block) : block;
+    } catch (const std::exception& e) { // it is a help, not the task
+        deps_.observer.on_notice(std::format(
+            "{} starts without what the run learned already: {}", member.name, e.what()));
+    }
+    co_return std::string{};
+}
+
 std::string Hive::close_mail(const Member& member) {
     deps_.post.leave(member.name);
     std::string out;
@@ -1771,6 +1579,9 @@ Hive::run_member(std::shared_ptr<Member> member, std::unique_ptr<Turn> turn, std
 
     std::optional<TurnEnd> finished;
     std::string internal_error;
+    if (member->agent->history().empty()) { // its first message; a follow-up has read it
+        brief += co_await learned_for(*member);
+    }
     member->brief = brief;
     try {
         if (!member->advises) { // it can touch nothing: no audit

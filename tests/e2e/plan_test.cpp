@@ -7,6 +7,7 @@
 #include "support/fixture_repo.hpp"
 #include "support/live_session.hpp"
 #include "support/lol.hpp"
+#include "support/long_run.hpp"
 
 #include <catch2/catch_test_macros.hpp>
 
@@ -161,6 +162,9 @@ struct Rig {
         std::ofstream(bin / "gh")
             << "#!/bin/sh\n"
                "case \"$*\" in\n"
+               "*'object(oid:'*) echo '"
+            << kNoChecks
+            << "' ;;\n" // the merge starts nothing on main
                "*graphql*) cat '" LOL_E2E_FIXTURES "/../../fixtures/gh/status_green.json' ;;\n"
                "'pr create '*) echo https://github.com/acme/widget/pull/12 ;;\n"
                "*compare/main...*) echo 0 ;;\n" // the head contains main's tip
@@ -171,6 +175,7 @@ struct Rig {
                "esac\n";
         std::filesystem::permissions(bin / "gh", std::filesystem::perms::owner_all);
         world.path_first(bin);
+        world.set("LOL_TEST_CLOCK_SPEED=2000"); // how often it looks at what a merge started
         return world;
     }
 

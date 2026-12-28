@@ -4,6 +4,7 @@
 #include <array>
 #include <cctype>
 #include <cstddef>
+#include <utility>
 
 namespace lol::tools::forge {
 
@@ -69,6 +70,37 @@ constexpr std::array<std::string_view, 32> kRefusals{"unable to review",
                                                      "usage limits for code review",
                                                      "usage limit reached",
                                                      "out of credits"};
+
+// `words` in `text`, not as the end of a longer word: a "deploy preview rate limited" is no review.
+std::size_t find_words(std::string_view text, std::string_view words) {
+    for (auto at = text.find(words); at != text.npos; at = text.find(words, at + 1)) {
+        if (at == 0 || std::isalnum(static_cast<unsigned char>(text[at - 1])) == 0) {
+            return at;
+        }
+    }
+    return text.npos;
+}
+
+struct Refusal {
+    std::string_view phrase; // of kRefusals; empty: none
+    std::string sentence;
+};
+
+// In the opening() of a text.
+Refusal refusal_in(const std::string& text) {
+    for (const auto phrase : kRefusals) {
+        const auto at = find_words(text, phrase);
+        if (at == text.npos) {
+            continue;
+        }
+        const auto from = text.rfind(". ", at);
+        const auto begin = from == text.npos ? 0 : from + 2;
+        const auto end = text.find(". ", at);
+        return {.phrase = phrase,
+                .sentence = text.substr(begin, end == text.npos ? end : end - begin)};
+    }
+    return {};
+}
 
 // The length of the code at `at`, which is a backtick: up to the next run of as many backticks, for
 // one or two of them in the same paragraph. Just the backticks when nothing closes them.
@@ -195,18 +227,16 @@ std::string visible_text(std::string_view body) {
 }
 
 std::string refusal(std::string_view body) {
-    const auto text = opening(body, kOpening);
-    for (const auto phrase : kRefusals) {
-        const auto at = text.find(phrase);
-        if (at == std::string::npos) {
-            continue;
-        }
-        const auto from = text.rfind(". ", at);
-        const auto begin = from == std::string::npos ? 0 : from + 2;
-        const auto end = text.find(". ", at);
-        return text.substr(begin, end == std::string::npos ? end : end - begin);
-    }
-    return {};
+    return refusal_in(opening(body, kOpening)).sentence;
+}
+
+std::string out_of_quota(std::string_view body, bool reviewer) {
+    static constexpr std::array<std::string_view, 6> kMarks{
+        "rate limit", "usage limit", "review limit", "limit reached", "quota", "credits"};
+    auto [phrase, sentence] = refusal_in(opening(body, kOpening));
+    const bool quota = std::ranges::any_of(
+        kMarks, [&sentence](auto mark) { return find_words(sentence, mark) != sentence.npos; });
+    return quota && (reviewer || phrase.contains("review")) ? std::move(sentence) : std::string();
 }
 
 bool in_progress(std::string_view body) {
@@ -222,8 +252,7 @@ bool in_progress(std::string_view body) {
     return std::ranges::any_of(kMarks, [&text](auto mark) { return text.contains(mark); });
 }
 
-bool speaks_of_review(std::string_view body) {
-    const auto text = opening(body, 4000);
+bool by_reviewer(std::string_view body) {
     static constexpr std::array<std::string_view, 8> kMarks{"code review",
                                                             "reviewed commit",
                                                             "last reviewed",
@@ -232,8 +261,14 @@ bool speaks_of_review(std::string_view body) {
                                                             "review completed",
                                                             "review info",
                                                             "actionable comment"};
-    return !refusal(body).empty() ||
-           std::ranges::any_of(kMarks, [&text](auto mark) { return text.contains(mark); });
+    const auto text = opening(body, 4000);
+    return refusal_in(opening(body, kOpening)).phrase.contains("review") ||
+           std::ranges::any_of(kMarks,
+                               [&text](auto mark) { return find_words(text, mark) != text.npos; });
+}
+
+bool speaks_of_review(std::string_view body) {
+    return !refusal(body).empty() || by_reviewer(body);
 }
 
 } // namespace lol::tools::forge

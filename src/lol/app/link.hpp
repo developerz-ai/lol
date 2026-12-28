@@ -13,6 +13,7 @@
 #include <deque>
 #include <expected>
 #include <filesystem>
+#include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -30,9 +31,10 @@ namespace lol::app {
 // it out of the environment, so that no program lol starts gets it: call it before any thread runs.
 [[nodiscard]] std::filesystem::path take_link_dir();
 
-// The second window on a REPL (decision 030, contracts § 14): events.jsonl and state.json tell what
-// goes on, `in` takes what somebody there enters. It outlives the sessions of the REPL and hears
-// each of them as its observer. Nothing that fails here after open() stops a run. Any thread.
+// The second window on a lol (decision 030, contracts § 14): events.jsonl and state.json tell what
+// goes on, `in` takes what somebody there enters. Its host is the REPL's desk, or HeadlessLink for
+// a `lol -p`: it says what now() is, and takes what came. The link outlives the host's sessions and
+// hears each of them as its observer. Nothing that fails here after open() stops a run. Any thread.
 class Link final : public agent::Observer {
 public:
     // How long what is told may wait. Tests set their own.
@@ -70,9 +72,9 @@ public:
     // lol leaves because its user did, or could not begin: its last word, after which nothing is
     // told.
     void bye();
-    // The user did not leave, lol was taken away and may be started again: no `bye`, and both files
-    // stay as they are, whatever the end of the session makes of its run. One of the two, before
-    // the session whose keys scrub_with() has is gone.
+    // The user did not leave, lol was taken away and may be started again: no `bye`, and state.json
+    // stays what now() said last, whatever the end of the session makes of its run. One of the two,
+    // before the session whose keys scrub_with() has is gone.
     void cut();
 
     // One line of `in`.
@@ -97,8 +99,12 @@ public:
     [[nodiscard]] std::optional<Input> take();
     [[nodiscard]] bool waiting() const;
 
-    // Readable while something waits.
+    // How a host hears that something waits. A prompt sleeps on this one: readable while it does.
     [[nodiscard]] int waiting_fd() const { return files_.waits.read.get(); }
+
+    // A host without one is called, on the link's own thread, when something came and again now and
+    // then until all of it is taken. Once on_waiting({}) is back, no call runs and none comes.
+    void on_waiting(std::function<void()> heard);
 
     // One model call's bill, from the ledger.
     void on_spent(const provider::UsageRecord& record);
@@ -156,6 +162,7 @@ private:
     void read_in();
     void take_bytes(std::string_view bytes);
     void push(Input input);
+    void tell_host();
 
     // When something has to be written next; max() when nothing has.
     [[nodiscard]] Clock::time_point due_locked() const;
@@ -199,6 +206,9 @@ private:
 
     mutable std::mutex in_mutex_; // inbox_
     std::deque<Input> inbox_;
+
+    std::mutex host_mutex_; // heard_, and held while it runs; taken before every other one here
+    std::function<void()> heard_;
     // The thread's own.
     std::string part_; // of a line whose end has not come
     bool too_long_ = false;

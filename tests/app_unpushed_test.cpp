@@ -15,6 +15,7 @@
 #include <format>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 using lol::app::says_not_to_push;
@@ -57,6 +58,17 @@ public:
         io_.restart();
         auto result = asio::co_spawn(
             io_, lol::app::not_pushed(shell_, dir_ / "me", start_), asio::use_future);
+        io_.run();
+        return result.get();
+    }
+
+    // What is only here of `branch`, whose pull request is at `head`.
+    [[nodiscard]] std::vector<std::string> only_here(std::string branch, std::string head) {
+        io_.restart();
+        auto result = asio::co_spawn(
+            io_,
+            lol::app::only_here(shell_, dir_ / "me", std::move(branch), std::move(head)),
+            asio::use_future);
         io_.run();
         return result.get();
     }
@@ -150,6 +162,55 @@ TEST_CASE("unpushed: a pull request that landed was pushed, though its branch is
     CHECK(repo.line().empty());
     const auto later = repo.commit();
     CHECK(repo.line() == std::format("Committed, not pushed: {} (feat/x, origin).", later));
+}
+
+TEST_CASE("unpushed: a commit that a pull request's branch has only here is found", "[app]") {
+    Repo repo;
+    repo.sh("git switch -q -c feat/x && echo 1 > fee && git add fee && git commit -q -m fee && "
+            "git push -q origin feat/x && git switch -q main");
+    const auto head = repo.out("git rev-parse feat/x");
+    CHECK(repo.only_here("feat/x", head).empty());
+    // A worker's, in another worktree; what it did not commit is its own business.
+    repo.sh("git worktree add -q .claude/worktrees/wt feat/x && cd .claude/worktrees/wt && echo 2 "
+            "> fee && "
+            "git commit -q -a -m 'fix the fee' && echo 3 > fee");
+    const auto fix = repo.out("git rev-parse --short feat/x") + " fix the fee";
+    CHECK(repo.only_here("feat/x", head) == std::vector{fix});
+    // The forge's own merge commit on top, which never came here.
+    const std::string update(40, 'a');
+    CHECK(repo.only_here("feat/x", update) == std::vector{fix});
+    repo.sh("git push -q origin feat/x");
+    CHECK(repo.only_here("feat/x", update).empty());
+    CHECK(repo.only_here("feat/x", repo.out("git rev-parse feat/x")).empty());
+}
+
+TEST_CASE("unpushed: a branch that git cannot tell about holds nothing back", "[app]") {
+    Repo repo;
+    CHECK(repo.only_here("feat/x", std::string(40, 'a')).empty()); // no such branch
+    CHECK(repo.only_here("$(touch ../owned)", std::string(40, 'a')).empty());
+    repo.sh("test ! -e ../owned");
+    // Never pushed under this name from here, and the pull request's head is not here either.
+    repo.sh("git switch -q -c feat/x && git commit -q --allow-empty -m work");
+    CHECK(repo.only_here("feat/x", std::string(40, 'a')).empty());
+    CHECK(repo.only_here("feat/x", "").empty());
+    CHECK(repo.only_here("feat/x", repo.out("git rev-parse main")).size() == 1);
+}
+
+TEST_CASE("unpushed: what a rebase on the forge or a merge of the base left here is no work lost",
+          "[app]") {
+    Repo repo;
+    repo.sh("git switch -q -c feat/x && echo 1 > fee && git add fee && git commit -q -m fee && "
+            "git push -q origin feat/x");
+    repo.sh("git switch -q main && echo 1 > other && git add other && git commit -q -m other && "
+            "git push -q origin main");
+    repo.sh("git switch -q --detach main && git cherry-pick feat/x >/dev/null && "
+            "git push -q -f origin HEAD:feat/x");
+    const auto head = repo.out("git rev-parse HEAD");
+    CHECK(repo.only_here("feat/x", head).empty());
+    repo.sh("git switch -q feat/x && git merge -q --no-edit main");
+    CHECK(repo.only_here("feat/x", head).empty());
+    const auto later = repo.commit();
+    CHECK(repo.only_here("feat/x", head) == std::vector{later + " work"});
 }
 
 TEST_CASE("unpushed: the user's word that nothing is to be pushed is heard", "[app]") {

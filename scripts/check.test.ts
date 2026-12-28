@@ -5,7 +5,8 @@ import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
 import { cpSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { type Ctx, clangNote, full, type Stage, scoped, stagesFrom } from './check';
+import { type Ctx, clangNote, full, type Stage, scoped, stagesFrom, syntaxOnly } from './check';
+import { DEPS_RECORD } from './lib/cmake';
 import { EXIT, type ScriptExit } from './lib/exit';
 import { fakeRunner, type Handler } from './lib/fake-runner';
 import { Git } from './lib/git';
@@ -188,6 +189,48 @@ describe('scoped', () => {
     expect(err.message).toContain('actionlint');
     expect(err.message).toEndWith(': bin/setup');
     expect(names(calls)).not.toContain('bun test');
+  });
+});
+
+describe('--syntax', () => {
+  /** build/debug as bin/test leaves it when it was built with `cxx`. */
+  function built(cxx: string): string {
+    const root = mkdtempSync(join(sandbox, 'syntax-'));
+    mkdirSync(join(root, 'build/debug'), { recursive: true });
+    writeFileSync(join(root, 'build/debug/CMakeCache.txt'), `CMAKE_CXX_COMPILER:FILEPATH=${cxx}\n`);
+    writeFileSync(join(root, 'build/debug', DEPS_RECORD), 'a set\n');
+    for (const f of ['a.cpp', 'a.hpp', 'a.md']) writeFileSync(join(root, f), '');
+    return root;
+  }
+  const answer: Handler = ([cxx = '', arg]) =>
+    arg === '-dumpversion' ? { stdout: /-(\d+)$/.exec(cxx)?.[1] ?? '' } : {};
+
+  test("the build's own GCC and the one nearest CI's read the files; nothing builds or queues", async () => {
+    writeFileSync(join(sandbox, 'g++-13'), '#!/bin/sh\nexit 1\n', { mode: 0o755 });
+    const read = async (cxx: string): Promise<string[]> => {
+      const root = built(cxx);
+      const { c, calls } = ctx(answer, {}, root);
+      const files = ['a.cpp', 'a.hpp', 'a.md'].map((f) => join(root, f));
+      expect(await syntaxOnly(c, files)).toBe(EXIT.scoped);
+      const ran = calls.filter((a) => !a.includes('-dumpversion'));
+      for (const a of ran)
+        expect(a.slice(3)).toEqual([join(root, 'build/debug'), 'a.cpp', 'a.hpp']);
+      return ran.map((a) => a.slice(0, 3).join(' '));
+    };
+    const by = (gcc: string): string => `bun scripts/gcc-syntax.ts ${gcc}`;
+    expect(await read('/usr/bin/g++-16')).toEqual([by('/usr/bin/g++-16'), by('g++-13')]);
+    expect(await read('/usr/bin/g++-14')).toEqual([by('/usr/bin/g++-14')]);
+    expect(await read('/usr/bin/clang++-19')).toEqual([by('g++-13')]);
+  });
+
+  test('refused without a build to take the flags from; no C++ file is bad usage', async () => {
+    const root = built('/usr/bin/g++-16');
+    const code = (paths: string[]) => syntaxOnly(ctx(answer, {}, root).c, paths).catch((e) => e);
+    expect(await code([join(root, 'a.md')])).toMatchObject({ code: EXIT.usage });
+    rmSync(join(root, 'build'), { recursive: true });
+    const none = (await code([join(root, 'a.cpp')])) as ScriptExit;
+    expect(none.code).toBe(EXIT.refused);
+    expect(none.message).toContain('bin/test');
   });
 });
 

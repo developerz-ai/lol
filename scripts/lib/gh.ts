@@ -138,8 +138,28 @@ export interface RunInfo {
   readonly conclusion: string;
 }
 
-const RUN_JQ =
-  '{id: (.id | tostring), workflowId: (.workflow_id | tostring), workflow: .name, path: (.path // ""), attempt: (.run_attempt // 1), status, conclusion: (.conclusion // "")} | @json';
+/** A run, with what started it and on what. */
+export interface RunRow extends RunInfo {
+  /** pull_request · push · schedule · workflow_run · … */
+  readonly event: string;
+  readonly branch: string;
+  readonly head: string;
+  /** ISO time it was created. */
+  readonly at: string;
+}
+
+const RUN_FIELDS =
+  'id: (.id | tostring), workflowId: (.workflow_id | tostring), workflow: .name, path: (.path // ""), attempt: (.run_attempt // 1), status, conclusion: (.conclusion // "")';
+const RUN_JQ = `{${RUN_FIELDS}} | @json`;
+const RUN_ROW_JQ = `{${RUN_FIELDS}, event, branch: (.head_branch // ""), head: .head_sha, at: .created_at} | @json`;
+
+export interface Commit {
+  readonly sha: string;
+  /** The first line of its message. */
+  readonly title: string;
+  /** ISO time it was committed. */
+  readonly at: string;
+}
 
 export interface JobInfo {
   readonly id: string;
@@ -259,7 +279,8 @@ export class Gh {
 
   private async exec(args: readonly string[], extra: RunOptions = {}): Promise<RunResult> {
     const ms = this.left();
-    if (ms !== undefined && ms <= 0) throw new ScriptExit(EXIT.timeout, 'bin/pr-wait: timed out');
+    if (ms !== undefined && ms <= 0)
+      throw new ScriptExit(EXIT.timeout, `gh ${args.slice(0, 2).join(' ')}: timed out`);
     const result = await this.run(['gh', ...withRepo(args, this.repo)], {
       cwd: this.cwd,
       ...extra,
@@ -704,6 +725,50 @@ export class Gh {
       if (seen === undefined || Number(r.id) > Number(seen.id)) newest.set(r.workflowId, r);
     }
     return [...newest.values()];
+  }
+
+  /** Runs, newest first: one page (at most 100) of `path` under actions/, `runs` or
+   * `workflows/<file>/runs`, with its query. */
+  async runRows(path: string): Promise<RunRow[]> {
+    const jq = `.workflow_runs[] | ${RUN_ROW_JQ}`;
+    return jsonLines<RunRow>(
+      await this.call(['api', `repos/{owner}/{repo}/actions/${path}`, '--jq', jq]),
+    );
+  }
+
+  /** The newest commit of `ref`, or the newest of it that touched `path`; undefined: none did. */
+  async lastCommit(ref: string, path?: string): Promise<Commit | undefined> {
+    const at = path === undefined ? '' : `&path=${encodeURIComponent(path)}`;
+    const [commit] = jsonLines<Commit>(
+      await this.call([
+        'api',
+        `repos/{owner}/{repo}/commits?sha=${encodeURIComponent(ref)}&per_page=1${at}`,
+        '--jq',
+        '.[] | {sha, title: (.commit.message | split("\\n")[0]), at: .commit.committer.date} | @json',
+      ]),
+    );
+    return commit;
+  }
+
+  /** What is open, newest first: `gh issue list` or `gh pr list`. */
+  async open(
+    what: 'issue' | 'pr',
+  ): Promise<{ number: number; title: string; createdAt: string }[]> {
+    const fields = 'number,title,createdAt';
+    return this.json([what, 'list', '--state', 'open', '--limit', '50', '--json', fields]);
+  }
+
+  /** The release GitHub calls the latest; undefined while there is none. */
+  async latestRelease(): Promise<{ tagName: string; publishedAt: string } | undefined> {
+    const all = await this.json<{ tagName: string; publishedAt: string; isLatest: boolean }[]>([
+      'release',
+      'list',
+      '--limit',
+      '20',
+      '--json',
+      'tagName,publishedAt,isLatest',
+    ]);
+    return all.find((r) => r.isLatest);
   }
 
   async runInfo(run: string): Promise<RunInfo> {

@@ -8,6 +8,7 @@
 #include "lol/tools/result.hpp"
 #include "lol/tools/tool.hpp"
 
+#include <boost/asio/any_io_executor.hpp>
 #include <boost/asio/awaitable.hpp>
 #include <boost/json/array.hpp>
 #include <boost/json/value.hpp>
@@ -15,10 +16,15 @@
 #include <cstdint>
 #include <expected>
 #include <filesystem>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
+
+namespace lol::tools {
+class Reminders;
+} // namespace lol::tools
 
 namespace lol::tools::forge {
 
@@ -33,6 +39,37 @@ struct Status {
 // response is an error, never a verdict.
 [[nodiscard]] boost::asio::awaitable<std::expected<Status, std::string>>
 fetch_status(GhRunner& gh, std::optional<std::int64_t> pr, const std::filesystem::path& cwd);
+
+// A merge commit as its base branch has it now.
+struct Landed {
+    PrFacts facts{}; // for decide(): its checks alone, with nothing of a PR in their way
+    std::string tip; // where the base branch is
+};
+
+// A repository by name, for calls that depend on no checkout.
+struct Repo {
+    std::string host;
+    std::string owner;
+    std::string name;
+};
+
+// One GraphQL call (more past 100 checks). A commit GitHub does not show yet is an error.
+[[nodiscard]] boost::asio::awaitable<std::expected<Landed, std::string>>
+fetch_landed(GhRunner& gh, const Repo& repo, const std::string& sha, const std::string& base);
+
+// Who looks at what a merge starts, and who hears of it.
+struct Watcher {
+    explicit Watcher(const Ctx& ctx);
+
+    GhRunner* gh;
+    boost::asio::any_io_executor executor;
+    std::shared_ptr<Reminders> main;
+};
+
+// Looks at the checks of a merge commit on its base branch from now on, in the background: red
+// wakes main once, green and none are silent. `merged` names the commit. What the result of the
+// call says about it, a line; empty when GitHub named no commit, or this one was watched already.
+[[nodiscard]] std::string watch_merge(const PrFacts& merged, const Watcher& watcher);
 
 // Every review thread of the PR: 100 per page, following cursors to the end (a repeated cursor or
 // more than 50 pages is an error, never a short list), deduped by id.

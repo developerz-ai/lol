@@ -1,8 +1,9 @@
-// LOL_LINK (contracts § 14): the second window of a REPL, which a program reads and writes while
-// somebody may sit at the terminal.
+// LOL_LINK (contracts § 14): the second window of a lol, which a program reads and writes: of a
+// REPL, where somebody may sit at the terminal, and of a `lol -p`, where nobody does.
 #include "lol/store/db.hpp"
 
 #include "../../src/lol/os/fd.hpp"
+#include "../support/platform.hpp"
 #include "support/repl.hpp"
 #include <fcntl.h>
 #include <unistd.h>
@@ -14,16 +15,22 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include <algorithm>
+#include <array>
+#include <atomic>
 #include <chrono>
 #include <csignal>
+#include <cstddef>
 #include <filesystem>
 #include <format>
 #include <fstream>
 #include <functional>
 #include <iterator>
+#include <memory>
+#include <optional>
 #include <ranges>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -40,15 +47,10 @@ std::string content(const std::filesystem::path& path) {
     return {std::istreambuf_iterator<char>{in}, {}};
 }
 
-// A REPL with a link, and who is at its other end.
-struct Linked {
+// The directory of a link, and who reads and writes there.
+struct FarEnd {
     TempDir home{"link"};
     std::filesystem::path dir = home.path() / "of" / "this";
-    Repl repl;
-
-    explicit Linked(const ScriptedModel& model) : repl(model) {
-        repl.world().set("LOL_LINK=" + dir.string());
-    }
 
     [[nodiscard]] std::vector<json::object> events() const {
         std::vector<json::object> out;
@@ -85,14 +87,29 @@ struct Linked {
         return out;
     }
 
-    void send(const json::object& line) const {
+    // False: nobody reads there, or the FIFO is full.
+    [[nodiscard]] bool sends(const json::object& line) const {
         const lol::os::Fd in{::open((dir / "in").c_str(), O_WRONLY | O_NONBLOCK | O_CLOEXEC)};
-        REQUIRE(in);
         const auto bytes = json::serialize(line) + "\n";
-        REQUIRE(::write(in.get(), bytes.data(), bytes.size()) == std::ssize(bytes));
+        return in && ::write(in.get(), bytes.data(), bytes.size()) == std::ssize(bytes);
     }
 
+    void send(const json::object& line) const { REQUIRE(sends(line)); }
+
     void enter(std::string_view text) const { send({{"t", "line"}, {"text", text}}); }
+
+    [[nodiscard]] json::object state() const {
+        return json::parse(content(dir / "state.json")).as_object();
+    }
+};
+
+// A REPL with a link.
+struct Linked : FarEnd {
+    Repl repl;
+
+    explicit Linked(const ScriptedModel& model) : repl(model) {
+        repl.world().set("LOL_LINK=" + dir.string());
+    }
 
     // The last state told.
     [[nodiscard]] bool comes_to(std::string_view state) {
@@ -106,10 +123,6 @@ struct Linked {
         return there;
     }
 
-    [[nodiscard]] json::object state() const {
-        return json::parse(content(dir / "state.json")).as_object();
-    }
-
     [[nodiscard]] bool state_says(std::string_view key, std::string_view value) {
         return repl.reads_until(60s, [&] {
             return std::filesystem::exists(dir / "state.json") &&
@@ -117,6 +130,69 @@ struct Linked {
         });
     }
 };
+
+// A `lol -p` with a link, in a fixture repo.
+struct Steered : FarEnd {
+    std::unique_ptr<FakeProvider> provider;
+    FixtureRepo repo;
+    LolWorld world;
+
+    explicit Steered(Responder responder)
+        : provider(started(std::move(responder))), repo(calc()), world(provider->base_url()) {
+        world.set("LOL_LINK=" + dir.string());
+    }
+
+    explicit Steered(const ScriptedModel& model) : Steered(model.responder()) {}
+
+    [[nodiscard]] Child start(std::vector<std::string> args) const {
+        auto child = world.start(repo.root(), std::move(args), false);
+        REQUIRE(child.has_value());
+        return std::move(*child);
+    }
+
+    [[nodiscard]] Captured run(std::vector<std::string> args) const {
+        auto ran = world.run(repo.root(), std::move(args));
+        REQUIRE(ran.has_value());
+        return std::move(*ran);
+    }
+
+    // The judge was asked, and read `text`.
+    [[nodiscard]] bool judged_with(std::string_view text) const {
+        return std::ranges::any_of(provider->requests(), [text](const HttpRequest& request) {
+            return request.body.contains(kJudge) && request.body.contains(text);
+        });
+    }
+
+    // One notice does.
+    [[nodiscard]] bool told(std::string_view text) const {
+        return std::ranges::any_of(said("notice", "text"), [text](const std::string& notice) {
+            return notice.contains(text);
+        });
+    }
+
+    static constexpr std::string_view kJudge = "You are the judge of an autonomous engineering run";
+
+private:
+    static std::unique_ptr<FakeProvider> started(Responder responder) {
+        auto provider = FakeProvider::start(std::move(responder));
+        REQUIRE(provider.has_value());
+        return std::move(*provider);
+    }
+
+    static FixtureRepo calc() {
+        auto repo = FixtureRepo::create("calc", {.with_origin = false});
+        REQUIRE(repo.has_value());
+        return std::move(*repo);
+    }
+};
+
+int code_of(Child& child) {
+    const auto exit = child.wait(60s);
+    INFO(child.out());
+    INFO(child.err());
+    REQUIRE(exit.has_value());
+    return exit.value_or(Exit{}).code; // Exit{} is -1
+}
 
 } // namespace
 
@@ -373,4 +449,308 @@ TEST_CASE("e2e: a terminal that dies under a run leaves no bye", "[e2e]") {
     REQUIRE(repl.left());
     CHECK(linked.kinds().back() != "bye");
     CHECK(linked.state().at("state").as_string() == "working");
+}
+
+// --- lol -p -------------------------------------------------------------------------------------
+
+TEST_CASE("e2e: a line through the link belongs to the goal of a lol -p", "[e2e]") {
+    ScriptedModel model{kModel};
+    const Gate gate{"", "step"};
+    model.main({{Call{"t0", "bash", gate.bash()}}, {Say{report("BUILT-BOTH")}}});
+    model.judge({ScriptedModel::met()});
+    const Steered lol{model};
+    const Gate here{lol.repo.root(), "step"};
+    auto child = lol.start({"-p", "one step"});
+    REQUIRE(within(60s, [&] { return std::filesystem::exists(here.reached()); }));
+    CHECK(lol.said("state", "state") == std::vector<std::string>{"working"});
+    REQUIRE(within(60s, [&] { return std::filesystem::exists(lol.dir / "state.json"); }));
+    CHECK(lol.state().at("goal").as_string() == "one step");
+    // The command still runs, and nobody ends it: main hears of the line at once.
+    lol.enter("ALSO-THIS");
+    CHECK(code_of(child) == 0);
+    INFO(model.misses_text());
+    CHECK(child.out().starts_with("BUILT-BOTH"));
+    CHECK(lol.provider->posts_with("ALSO-THIS") >= 2); // main, then the judge
+    CHECK(lol.judged_with("ALSO-THIS"));
+
+    const auto kinds = lol.kinds();
+    REQUIRE(kinds.size() > 7);
+    CHECK(std::vector<std::string>(kinds.begin(), kinds.begin() + 4) ==
+          std::vector<std::string>{"hello", "session", "say", "state"});
+    CHECK(std::vector<std::string>(kinds.end() - 3, kinds.end()) ==
+          std::vector<std::string>{"state", "done", "bye"});
+    CHECK(lol.said("say", "text") == std::vector<std::string>{"one step", "ALSO-THIS"});
+    CHECK(lol.said("done", "state") == std::vector<std::string>{"done"});
+    CHECK(lol.said("done", "report").front().starts_with("BUILT-BOTH"));
+    CHECK(lol.state().at("state").as_string() == "done");
+}
+
+TEST_CASE("e2e: a line that comes while the judge reads is one more round of a lol -p", "[e2e]") {
+    ScriptedModel model{kModel};
+    model.main({{Call{"t0", "bash", R"({"command":"printf 'test:\n\t@exit 1\n' > Makefile"})"}},
+                {Call{"t1", "bash", R"({"command":"make test"})"}},
+                {Say{report("FIRST")}},
+                {Say{report("BOTH")}}});
+    model.judge({ScriptedModel::met()});
+    std::atomic<const Steered*> far = nullptr; // there before lol starts
+    std::atomic<bool> sent = false;
+    const Steered lol{[&, answer = model.responder()](const HttpRequest& request) {
+        if (request.body.contains(Steered::kJudge) && !sent.exchange(true)) {
+            const auto& there = *far.load();
+            (void)there.sends({{"t", "line"}, {"text", "ONE-MORE"}});
+            (void)within(30s, [&there] { return there.said("say", "text").size() == 2; });
+        }
+        return answer(request);
+    }};
+    far = &lol;
+    const auto ran = lol.run({"-p", "--json", "go"});
+    INFO(show(ran));
+    INFO(model.misses_text());
+    CHECK(ran.exit.code == 0);
+    CHECK(model.judge_calls() == 2);
+    CHECK(lol.judged_with("ONE-MORE"));
+    // One run and one report, which has what was measured before that line, too: a guard in CI
+    // reads `failed` there.
+    CHECK(lol.said("state", "state") == std::vector<std::string>{"working", "done"});
+    REQUIRE(lol.said("done", "report").size() == 1);
+    CHECK(lol.said("done", "report").front().starts_with("BOTH"));
+    CHECK(lol.said("done", "measured").front().contains(R"("failed":["make test (exit )"));
+    CHECK(ran.out.contains(R"("failed":["make test (exit )"));
+    CHECK(lol.state().at("goal").as_string() == "go");
+}
+
+TEST_CASE("e2e: a line that no request of a lol -p took is there for lol -c", "[e2e]") {
+    ScriptedModel model{kModel};
+    model.main({{Say{report("WENT-ON")}}});
+    model.judge({ScriptedModel::met()});
+    std::atomic<bool> asked = false;
+    std::atomic<bool> go = false;
+    const Steered lol{[&, answer = model.responder()](const HttpRequest& request) {
+        if (request.method == "POST") { // main waits for this reply, and reads no line meanwhile
+            asked = true;
+            (void)within(60s, [&go] { return go.load(); });
+        }
+        return answer(request);
+    }};
+    auto child = lol.start({"-p", "go"});
+    REQUIRE(within(60s, [&asked] { return asked.load(); }));
+    lol.enter("LATER");
+    lol.send({{"t", "esc"}});
+    CHECK(code_of(child) == 1);
+    go = true;
+    CHECK(lol.told("kept for lol -c: LATER"));
+    const auto again = lol.run({"-c", "-p"});
+    INFO(show(again));
+    INFO(model.misses_text());
+    CHECK(again.exit.code == 0);
+    CHECK(lol.provider->posts_with("LATER") > 0);
+}
+
+TEST_CASE("e2e: a line that comes when a lol -p is over is not lost without a word", "[e2e]") {
+    ScriptedModel model{kModel};
+    model.main({{Say{std::string(200'000, 'x') + "\n" + report("LONG")}}});
+    model.judge({ScriptedModel::met()});
+    const Steered lol{model};
+    std::array<int, 2> pipe{-1, -1};
+    REQUIRE(::pipe(pipe.data()) == 0);
+    const ::lol::os::Fd reader{pipe[0]}; // who reads that, as `| less` does, stands still
+    const ::lol::os::Fd writer{pipe[1]}; // the child's
+    REQUIRE(::fcntl(reader.get(), F_SETFD, FD_CLOEXEC) == 0);
+    auto child = Child::spawn({.argv = {"/bin/sh",
+                                        "-c",
+                                        "exec \"$0\" -p hi </dev/null >\"$1\"",
+                                        lol_binary().string(),
+                                        std::format("/dev/fd/{}", writer.get())},
+                               .cwd = lol.repo.root(),
+                               .env = lol.world.env(),
+                               .stdin_data = {}});
+    REQUIRE(child.has_value());
+    REQUIRE(child->read_until(60s, [&reader] { return ::lol::test::full(reader.get()); }));
+    lol.enter("TOO-LATE");
+    CHECK(within(30s, [&lol] { return lol.told("not kept: TOO-LATE: "); }));
+    CHECK(lol.said("say", "text") == std::vector<std::string>{"hi"});
+    child->signal(SIGTERM); // which gives the reader up
+    CHECK(code_of(*child) == 1);
+}
+
+TEST_CASE("e2e: an esc through the link ends a lol -p, and lol -c goes on", "[e2e]") {
+    ScriptedModel model{kModel};
+    const Gate gate{"", "step"};
+    model.main({{Call{"t0", "bash", gate.bash()}}, {Say{report("WENT-ON")}}});
+    model.judge({ScriptedModel::met()});
+    const Steered lol{model};
+    const Gate here{lol.repo.root(), "step"};
+    auto child = lol.start({"-p", "one step"});
+    REQUIRE(within(60s, [&] { return std::filesystem::exists(here.reached()); }));
+    lol.send({{"t", "esc"}});
+    CHECK(code_of(child) == 1); // as a signal ends it
+    CHECK(child.out().starts_with("stopped through LOL_LINK\n"));
+    CHECK(lol.said("done", "state") == std::vector<std::string>{"stopped"});
+    CHECK(lol.kinds().back() == "bye");
+    CHECK(lol.state().at("state").as_string() == "stopped");
+    CHECK(lol.state().at("reason").as_string() == "stopped through LOL_LINK");
+    CHECK(lol.told("next: lol -p --resume=id:"));
+
+    const auto again = lol.run({"-c", "-p"});
+    INFO(show(again));
+    INFO(model.misses_text());
+    CHECK(again.exit.code == 0);
+    CHECK(lol.state().at("state").as_string() == "done");
+    CHECK(lol.state().at("goal").as_string() == "one step");
+}
+
+TEST_CASE("e2e: a lol -p that has to ask is blocked, and says there how to answer", "[e2e]") {
+    ScriptedModel model{kModel};
+    const Gate gate{"", "step"};
+    model.main({{Call{"t0", "bash", gate.bash()}},
+                {Call{"q", "ask", R"({"questions":[{"q":"59 or 61?","options":["59","61"]}]})"}},
+                {Say{report("SIXTY-ONE")}}});
+    model.judge({ScriptedModel::met()});
+    const Steered lol{model};
+    const Gate here{lol.repo.root(), "step"};
+    auto child = lol.start({"-p", "one step"});
+    REQUIRE(within(60s, [&] { return std::filesystem::exists(here.reached()); }));
+    // Nothing waits for an answer, and there is no prompt for a command.
+    lol.send({{"t", "answer"}, {"picks", json::array{0}}});
+    lol.enter("/model opus");
+    lol.enter("!ls");
+    lol.send({{"t", "quit"}});
+    REQUIRE(within(60s, [&] { return lol.told("is no `line`, `esc` or `answer`"); }));
+    CHECK(lol.told("no question waits"));
+    CHECK(lol.told("not run: /model opus: "));
+    CHECK(lol.told("not run: !ls: "));
+    CHECK(lol.said("say", "text") == std::vector<std::string>{"one step"});
+    here.open();
+    CHECK(code_of(child) == 4);
+    INFO(model.misses_text());
+    const auto state = lol.state();
+    CHECK(state.at("state").as_string() == "blocked");
+    CHECK(state.at("reason").as_string() == "1 question");
+    const auto resume =
+        std::format("--resume=id:{}", std::string_view{state.at("session").as_string()});
+    CHECK(json::serialize(state.at("ask")) ==
+          std::format(R"({{"questions":[{{"q":"59 or 61?","options":["59","61"]}}],"until":null,)"
+                      R"("continue":"lol -p {} -- '<answers>'"}})",
+                      resume));
+    CHECK(lol.said("ask", "continue").size() == 1);
+    CHECK(lol.said("done", "state") == std::vector<std::string>{"blocked"});
+    CHECK(lol.kinds().back() == "bye");
+
+    const auto answered = lol.run({"-p", resume, "--", "61"});
+    INFO(show(answered));
+    CHECK(answered.exit.code == 0);
+    CHECK(lol.state().at("state").as_string() == "done");
+    CHECK_FALSE(lol.state().contains("ask"));
+}
+
+TEST_CASE("e2e: a signal ends a lol -p in order, and its link has no bye", "[e2e]") {
+    ScriptedModel model{kModel};
+    const Gate gate{"", "step"};
+    model.main({{Call{"t0", "bash", gate.bash()}}});
+    const Steered lol{model};
+    const Gate here{lol.repo.root(), "step"};
+    auto child = lol.start({"-p", "--json", "one step"});
+    REQUIRE(within(60s, [&] { return std::filesystem::exists(here.reached()); }));
+    child.signal(SIGTERM);
+    CHECK(code_of(child) == 1);
+    CHECK(child.out().contains(R"("t":"done","exit":1)"));
+    CHECK(lol.kinds().back() == "done");
+    CHECK(lol.said("done", "state") == std::vector<std::string>{"stopped"});
+    CHECK(lol.state().at("state").as_string() == "stopped");
+    CHECK(lol.state().at("reason").as_string() == "stopped by SIGTERM");
+}
+
+TEST_CASE("e2e: a lol -p that cannot start says so through the link", "[e2e]") {
+    ScriptedModel model{kModel};
+    const Gate gate{"", "step"};
+    model.main({{Call{"t0", "bash", gate.bash()}}});
+    const Steered lol{model};
+    for (const auto& args :
+         std::vector<std::vector<std::string>>{{"-p"}, {"-p", "--resume=id:4711", "go"}}) {
+        const auto before = lol.said("bye", "at").size();
+        const auto ran = lol.run(args);
+        INFO(show(ran));
+        CHECK(ran.exit.code == 2);
+        CHECK(lol.said("bye", "at").size() == before + 1);
+        CHECK(lol.kinds().back() == "bye");
+        CHECK_FALSE(std::filesystem::exists(lol.dir / "state.json"));
+    }
+    CHECK(lol.told("the prompt is empty"));
+    CHECK(lol.told("4711"));
+
+    // One lol at a time there: the second one touches nothing.
+    const Gate here{lol.repo.root(), "step"};
+    auto child = lol.start({"-p", "one step"});
+    REQUIRE(within(60s, [&] { return std::filesystem::exists(here.reached()); }));
+    const auto second = lol.run({"-p", "--json", "me too"});
+    INFO(show(second));
+    CHECK(second.exit.code == 2);
+    CHECK(second.err.contains("another lol writes there"));
+    CHECK(second.out.starts_with(R"({"t":"done","exit":2)"));
+    CHECK(lol.said("hello", "v").size() == 3);
+    child.signal(SIGTERM);
+    CHECK(code_of(child) == 1);
+}
+
+TEST_CASE("e2e: a program that floods a lol -p is held off", "[e2e]") {
+    ScriptedModel model{kModel};
+    model.main({{Say{report("BUILT")}}});
+    std::atomic<bool> asked = false;
+    std::atomic<bool> go = false;
+    const Steered lol{[&, answer = model.responder()](const HttpRequest& request) {
+        if (request.method == "POST") { // main waits for this reply, and reads no line meanwhile
+            asked = true;
+            (void)within(60s, [&go] { return go.load(); });
+        }
+        return answer(request);
+    }};
+    auto child = lol.start({"-p", "go"});
+    REQUIRE(within(60s, [&asked] { return asked.load(); }));
+    const std::string padding(400, 'x'); // a line below any PIPE_BUF: written whole or not at all
+    std::size_t written = 0;
+    // Until it is full and stays so, for longer than lol takes to look again.
+    for (int full = 0; full < 60 && written < 5000;) {
+        if (lol.sends({{"t", "line"}, {"text", std::format("{} {}", written, padding)}})) {
+            ++written;
+            full = 0;
+        } else {
+            ++full;
+            std::this_thread::sleep_for(50ms);
+        }
+    }
+    CHECK(written > 32);
+    CHECK(written < 1000); // what lol and a pipe hold, not all that somebody may send
+    child.signal(SIGTERM);
+    CHECK(code_of(child) == 1);
+    go = true;
+}
+
+TEST_CASE("e2e: a lol -p prints the same with a link and without, and writes no file without",
+          "[e2e]") {
+    const auto printed = [](bool linked, const std::vector<std::string>& args) {
+        ScriptedModel model{kModel};
+        model.main({{Say{report("SAME")}}});
+        model.judge({ScriptedModel::met()});
+        Steered lol{model};
+        if (!linked) {
+            lol.world.set("LOL_LINK="); // the last one of a name counts, and empty is none
+        }
+        const auto ran = lol.run(args);
+        INFO(show(ran));
+        CHECK(ran.exit.code == 0);
+        CHECK(std::filesystem::exists(lol.dir) == linked);
+        std::string out;
+        for (const auto line : std::views::split(ran.out, '\n')) {
+            std::string text(line.begin(), line.end());
+            if (text.starts_with(R"({"t":"done")")) {
+                auto done = json::parse(text).as_object();
+                done.at("measured").as_object().at("elapsed_s") = 0; // the clock's, not lol's
+                text = json::serialize(done);
+            }
+            out += text + "\n";
+        }
+        return out;
+    };
+    CHECK(printed(false, {"-p", "go"}) == printed(true, {"-p", "go"}));
+    CHECK(printed(false, {"-p", "--json", "go"}) == printed(true, {"-p", "--json", "go"}));
 }

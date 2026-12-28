@@ -126,6 +126,29 @@ std::vector<std::string> tools_of(const HttpRequest& request) {
     return out;
 }
 
+// The part of its system prompt that is cached on its own: all but the environment.
+std::string cached_prompt_of(const HttpRequest& request) {
+    const auto body = boost::json::parse(request.body);
+    const auto* system = body.as_object().if_contains("system");
+    if (system == nullptr || !system->is_array() || system->as_array().empty()) {
+        return {};
+    }
+    const auto& block = system->as_array().front();
+    return std::string{block.at("text").as_string()};
+}
+
+// So much (22k tokens) that writing it to the vendor's cache once more, behind a new system prompt,
+// costs more than to be told what changed; and more than a summary keeps word for word.
+std::string long_line(std::string_view first) {
+    std::string out{first};
+    while (out.size() < 90'000) {
+        out += " some words";
+    }
+    return out;
+}
+
+constexpr std::string_view kNews = "changed since you last saw them";
+
 std::size_t count(std::string_view text, std::string_view needle) {
     std::size_t n = 0;
     for (auto at = text.find(needle); at != std::string_view::npos;
@@ -153,7 +176,7 @@ struct Rig {
 
 } // namespace
 
-TEST_CASE("hot reload: CLAUDE.md edited between runs is in the next system prompt, not before",
+TEST_CASE("hot reload: after a short conversation an edited CLAUDE.md is in the next system prompt",
           "[app][e2e]") {
     const Rig r({{report("first")}, {report("second")}, {report("third")}});
     write(r.file("CLAUDE.md"), "RULE-ONE");
@@ -169,6 +192,7 @@ TEST_CASE("hot reload: CLAUDE.md edited between runs is in the next system promp
     const auto second = main_requests(*r.provider).back();
     CHECK(system_of(second).contains("RULE-TWO, now longer"));
     CHECK_FALSE(system_of(second).contains("RULE-ONE"));
+    CHECK(count(second.body, kNews) == 0); // main was told nothing that this contradicts
 
     // Nothing changed: the same bytes, so the provider's prompt cache still holds.
     REQUIRE(session->run_line("third").exit == app::Exit::done);
@@ -202,6 +226,131 @@ TEST_CASE("hot reload: an instruction file edited during a run is one reminder, 
     const auto next = main_requests(*r.provider).back();
     CHECK(system_of(next).contains("RULE-MID-RUN"));
     CHECK(count(next.body, "changed since this run began") == 1);
+}
+
+TEST_CASE("hot reload: a long conversation keeps the prompt it is cached behind, and main is told",
+          "[app][e2e]") {
+    // Failure first: one edited line of CLAUDE.md, and the whole conversation was written to the
+    // vendor's cache anew.
+    Rig r({{report("one")},
+           {report("two")},
+           {report("three")},
+           {report("four")},
+           {report("five")},
+           {report("six")}});
+    r.model.counts_input();
+    write(r.file("CLAUDE.md"), "RULE-ONE");
+    const auto session = open_session(r.repo.root());
+    const auto say = [&](const std::string& line) {
+        REQUIRE(session->run_line(line).exit == app::Exit::done);
+        return main_requests(*r.provider).back();
+    };
+    const auto first = say(long_line("first"));
+    REQUIRE(cached_prompt_of(first).contains("RULE-ONE"));
+
+    write(r.file("CLAUDE.md"), "RULE-TWO");
+    write(r.file(".claude/skills/deploy/SKILL.md"),
+          "---\nname: deploy\ndescription: DEPLOY-DESC\n---\nrun make deploy");
+    const auto second = say("second");
+    CHECK(cached_prompt_of(second) == cached_prompt_of(first));
+    CHECK(count(second.body, kNews) == 1);
+    CHECK(count(second.body, "\\nRULE-TWO\\n</instructions>") == 1);
+    CHECK(count(second.body, "- deploy: DEPLOY-DESC") == 1);
+
+    const auto third = say("third"); // told once
+    CHECK(cached_prompt_of(third) == cached_prompt_of(first));
+    CHECK(count(third.body, kNews) == 1);
+
+    write(r.file("CLAUDE.md"), "RULE-ONE"); // taken back: the prompt is right, the news is not
+    const auto fourth = say("fourth");
+    CHECK(cached_prompt_of(fourth) == cached_prompt_of(first));
+    CHECK(count(fourth.body, kNews) == 2);
+    CHECK(fourth.body.rfind("RULE-ONE") > fourth.body.rfind("RULE-TWO"));
+
+    // A summary writes the conversation anew: behind the prompt of now, and no news is left: it
+    // keeps only what came after the long line.
+    (void)say(long_line("fifth"));
+    REQUIRE(session->compact_now().has_value());
+    const auto sixth = say("sixth");
+    CHECK(cached_prompt_of(sixth).contains("RULE-ONE"));
+    CHECK(cached_prompt_of(sixth).contains("- deploy: DEPLOY-DESC"));
+    CHECK(count(sixth.body, kNews) == 0);
+    INFO(r.model.misses_text());
+    CHECK(r.model.misses().empty());
+}
+
+TEST_CASE("hot reload: what main was told of its prompt is known to the lol that resumes",
+          "[app][e2e]") {
+    Rig r({{report("one")}, {report("two")}, {report("three")}, {report("four")}});
+    r.model.counts_input();
+    write(r.file("CLAUDE.md"), "RULE-ONE");
+    const auto say = [&](app::Session& session, const std::string& line) {
+        REQUIRE(session.run_line(line).exit == app::Exit::done);
+        return main_requests(*r.provider).back();
+    };
+    std::string prompt;
+    {
+        const auto session = open_session(r.repo.root());
+        prompt = cached_prompt_of(say(*session, long_line("first")));
+        write(r.file("CLAUDE.md"), "RULE-TWO");
+        CHECK(count(say(*session, "second").body, kNews) == 1);
+    }
+    cli::Run again;
+    again.resume = "last";
+    {
+        const auto session = open_session(r.repo.root(), nullptr, again);
+        const auto third = say(*session, "third");
+        CHECK(cached_prompt_of(third) == prompt);
+        CHECK(count(third.body, kNews) == 1); // in the conversation, not told again
+    }
+    write(r.file("CLAUDE.md"), "RULE-THREE"); // no lol is open
+    const auto session = open_session(r.repo.root(), nullptr, again);
+    const auto fourth = say(*session, "fourth");
+    CHECK(cached_prompt_of(fourth) == prompt);
+    CHECK(count(fourth.body, kNews) == 2);
+    CHECK(count(fourth.body, "\\nRULE-THREE\\n</instructions>") == 1);
+}
+
+TEST_CASE("hot reload: what main was told is known also when the conversation is stored masked",
+          "[app][e2e]") {
+    // Failure first: the prompt said THREE, the last word in the conversation was TWO.
+    const Rig r({{Call{"k", "bash", R"({"command":"echo e2e-not-a-real-key"})"}},
+                 {writes("w", "CLAUDE.md", "RULE-TWO")},
+                 {report("first")},
+                 {report("second")}});
+    write(r.file("CLAUDE.md"), "RULE-ONE");
+    {
+        const auto session = open_session(r.repo.root());
+        REQUIRE(session->run_line("first").exit == app::Exit::done);
+    }
+    write(r.file("CLAUDE.md"), "RULE-THREE");
+    cli::Run again;
+    again.resume = "last";
+    const auto session = open_session(r.repo.root(), nullptr, again);
+    REQUIRE(session->run_line("second").exit == app::Exit::done);
+    const auto next = main_requests(*r.provider).back();
+    CHECK(cached_prompt_of(next).contains("RULE-THREE"));
+    CHECK(count(next.body, kNews) == 1);
+    CHECK(count(next.body, "\\nRULE-THREE\\n</instructions>") == 2); // the prompt and the news
+}
+
+TEST_CASE("hot reload: an edit told during a run and taken back after it is told again",
+          "[app][e2e]") {
+    // Failure first: the prompt was right again, but the reminder of the last run stood after it.
+    const Rig r({{writes("w", "CLAUDE.md", "RULE-MID-RUN")},
+                 {Call{"t", "bash", R"({"command":"true"})"}},
+                 {report("first")},
+                 {report("second")}});
+    write(r.file("CLAUDE.md"), "RULE-AT-START");
+    const auto session = open_session(r.repo.root());
+    REQUIRE(session->run_line("first").exit == app::Exit::done);
+    write(r.file("CLAUDE.md"), "RULE-AT-START");
+    REQUIRE(session->run_line("second").exit == app::Exit::done);
+    const auto next = main_requests(*r.provider).back();
+    CHECK(system_of(next).contains("RULE-AT-START"));
+    CHECK(count(next.body, kNews) == 1);
+    CHECK(next.body.rfind("\\nRULE-AT-START\\n</instructions>") >
+          next.body.rfind("\\nRULE-MID-RUN\\n</instructions>"));
 }
 
 TEST_CASE("hot reload: a command file added after start runs on the next line", "[app][e2e]") {
@@ -356,7 +505,8 @@ TEST_CASE("hot reload: config.toml swaps a provider at the next run; a broken on
 TEST_CASE("hot reload: a key the config adds is masked in the system prompt from the next run",
           "[app][e2e]") {
     ScriptedModel model("claude-e2e-1");
-    model.main({{report("first")}, {report("second")}}).judge({ScriptedModel::met()});
+    model.main({{report("first")}, {report("second")}, {report("third")}})
+        .judge({ScriptedModel::met()});
     const auto a = start(model);
     const auto repo = calc();
     const LolWorld world(a->base_url());
@@ -367,7 +517,7 @@ TEST_CASE("hot reload: a key the config adds is masked in the system prompt from
     write(repo.root() / "CLAUDE.md", "deploy with KEY-LATE-0123456789");
     cli::Run run;
     run.model = "alt/claude-e2e-1";
-    const auto session = open_session(repo.root(), nullptr, std::move(run));
+    auto session = open_session(repo.root(), nullptr, std::move(run));
     REQUIRE(session->run_line("first").exit == app::Exit::done);
     CHECK(system_of(main_requests(*a).back()).contains("KEY-LATE-0123456789")); // not a key yet
 
@@ -378,6 +528,47 @@ TEST_CASE("hot reload: a key the config adds is masked in the system prompt from
     const auto sent = main_requests(*a).back();
     CHECK(sent.header("x-api-key") == "KEY-LATE-0123456789");
     CHECK_FALSE(system_of(sent).contains("KEY-LATE-0123456789"));
+
+    // Failure first: the masked prompt went by the hash of the old one, and the next resume, for
+    // which nothing had changed, sent a new environment in front of the cached conversation.
+    session.reset();
+    cli::Run again;
+    again.resume = "last";
+    session = open_session(repo.root(), nullptr, std::move(again));
+    REQUIRE(session->run_line("third").exit == app::Exit::done);
+    CHECK(system_of(main_requests(*a).back()) == system_of(sent));
+}
+
+TEST_CASE("hot reload: a key the config adds goes out no more, whatever the vendor has cached",
+          "[app][e2e]") {
+    ScriptedModel model("claude-e2e-1");
+    model.main({{report("first")}, {report("second")}, {report("third")}})
+        .judge({ScriptedModel::met()})
+        .counts_input();
+    const auto a = start(model);
+    const auto repo = calc();
+    const LolWorld world(a->base_url());
+    const SealedEnv env{world};
+    const auto config = world.home() / ".lol/config.toml";
+    write(config,
+          std::format("[alt]\nurl = \"{}\"\nkey = \"KEY-OLD-0123456789\"\n", a->base_url()));
+    write(repo.root() / "CLAUDE.md", "deploy by hand");
+    cli::Run run;
+    run.model = "alt/claude-e2e-1";
+    const auto session = open_session(repo.root(), nullptr, std::move(run));
+    REQUIRE(session->run_line(long_line("first")).exit == app::Exit::done);
+    write(repo.root() / "CLAUDE.md", "deploy with KEY-LATE-0123456789");
+    REQUIRE(session->run_line("second").exit == app::Exit::done);
+    const auto told = main_requests(*a).back();
+    REQUIRE(cached_prompt_of(told).contains("deploy by hand"));
+    REQUIRE(told.body.contains("KEY-LATE-0123456789")); // in a reminder, and not a key yet
+
+    write(config,
+          std::format("[alt]\nurl = \"{}\"\nkey = \"KEY-LATE-0123456789\"\n", a->base_url()));
+    REQUIRE(session->run_line("third").exit == app::Exit::done);
+    const auto sent = main_requests(*a).back();
+    CHECK_FALSE(sent.body.contains("KEY-LATE-0123456789"));
+    CHECK(cached_prompt_of(sent).contains("deploy with "));
 }
 
 TEST_CASE("hot reload: a key's env var the config adds is kept from a worktree's setup at once",

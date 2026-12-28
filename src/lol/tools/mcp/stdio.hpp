@@ -18,7 +18,8 @@
 
 namespace lol::tools::mcp {
 
-// PATH HOME USER LANG LC_ALL TZ TMPDIR + proxy/CA variables from `env`, then the declared env.
+// PATH HOME USER LANG LC_ALL TZ TMPDIR XDG_* + proxy/CA variables from `env`, then the declared
+// env.
 [[nodiscard]] std::vector<std::string> server_environment(const ServerConfig& c,
                                                           const EnvLookup& env);
 

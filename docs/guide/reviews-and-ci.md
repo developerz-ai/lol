@@ -7,7 +7,8 @@ lol takes its pull requests to the merge by itself. This needs a GitHub remote a
 2. Waits for CI. No model is called meanwhile.
 3. CI is red: reads the failed log, fixes the cause, pushes, waits again. A job that failed through no fault of the change (an outage, a runner that never started) is re-run once instead.
 4. Reviewers left comments, people or bots: checks each against the code, fixes it or answers why not, and resolves the thread. Comments on the pull request itself get an answer too.
-5. Merges (squash) once every check is green, every thread is resolved and GitHub allows it. With a merge queue, it hands the pull request over and follows it until it is merged or dropped.
+5. Merges (squash) once every check is green, every thread is resolved and GitHub allows it. Commits of the branch that were never pushed hold the merge back: lol pushes them first. With a merge queue, it hands the pull request over and follows it until it is merged or dropped.
+6. Watches what the merge started on the main branch, such as a deploy, and mends it in a new pull request, or reverts, if it turns red. The run waits for that up to 20 minutes.
 
 If a bot usually reviews your pull requests, lol waits for its review too, up to 15 minutes after the checks finished (30 while the bot's own check runs). If it does not come, or says it did not review (out of quota, paused, too large), lol has its own review agent read the diff, fixes what matters, merges, and says so in the report.
 

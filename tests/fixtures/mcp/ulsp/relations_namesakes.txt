@@ -1,0 +1,28 @@
+status: ok
+summary: 6 references within 1 hop (6 certain, 0 uncertain); 20+ unexplained uses of the name
+index: epoch 14 · pending 0 files
+
+subject: class TempDir (bench/harness.cpp:162) #349ec6
+
+bench/harness.cpp
+  1 references  method TempDir::make (bench/harness.cpp:164) #3d2be1  at lines 164, 174
+  1 references  method TempDir::TempDir (bench/harness.cpp:177) #6c53d7  at line 177
+  1 references  method TempDir::TempDir (bench/harness.cpp:180) #13e4dc  at line 180
+  1 references  method Sandbox::make (bench/harness.cpp:1017) #a3233d  at line 1018
+  1 references  method Sandbox::Sandbox (bench/harness.cpp:1105) #b81061  at line 1105
+  1 references  field Sandbox::dir_ (bench/harness.cpp:1107) #9d1c10  at line 1107
+
+unexplained: at least 20 uses of the name: tests/agent_ownership_test.cpp:24, tests/agent_subagents_test.cpp:1343, tests/app_plan_handover_test.cpp:305, tests/app_plan_handover_test.cpp:338, tests/app_profiles_test.cpp:28, +15 more
+
+"TempDir" names 5 symbols; this is about the only one outside tests, and not about:
+- class lol::test::TempDir (tests/support/temp_dir.hpp:16) #910af6
+- class lol::e2e::TempDir (tests/e2e/support/temp_dir.hpp:10) #cc5e62
+- class lol::agent::test::TempDir (tests/support/agent_fakes.hpp:607) #9bc404
+- type lol::app::test::TempDir (tests/support/app_fakes.hpp:34) #611a32
+
+"TempDir" also names 3 other symbols, not answered for here:
+- method TempDir::TempDir (bench/harness.cpp:177) #6c53d7
+- method TempDir::TempDir (bench/harness.cpp:180) #13e4dc
+- method TempDir::TempDir (bench/harness.cpp:197) #ace573
+
+next: impact {"handles":["#349ec6"]}

@@ -39,7 +39,17 @@ struct ServerConfig {
     // Non-empty: the server is not started; this is its `down:` reason (an unset ${VAR}).
     std::string skip_reason;
     bool local = false; // Claude Code's local scope: beats every file, as it does there
+    bool found = false; // in nobody's config: the ulsp on PATH, started by lol (Manager::start)
 };
+
+// How a server starts ulsp, the code index `grep {def}` and `grep {refs}` ask (code_index.hpp).
+enum class RunsUlsp : std::uint8_t {
+    no,
+    program, // it is the command
+    shell,   // a shell line that runs it from PATH, whatever it does where there is none
+    package, // by a package runner or another wrapper: starting it may download it
+};
+[[nodiscard]] RunsUlsp runs_ulsp(const ServerConfig& c);
 
 // `${VAR}` and `${VAR:-default}` in one forward pass (no regex: repo-authored text). An unset
 // plain ${VAR} is an error naming VAR; the default form uses the default when VAR is unset/empty.
@@ -51,6 +61,7 @@ struct ConfigFile {
     std::vector<ServerConfig> servers;
     std::vector<std::string> off;         // names switched off
     std::vector<std::string> turned_down; // names of .mcp.json servers, in Claude Code
+    bool ulsp_off = false;                // one of `off` is ulsp
 };
 
 using ConfigFiles = std::map<std::filesystem::path, ConfigFile>;
@@ -61,6 +72,7 @@ struct ParseResult {
     std::vector<std::string> notes;  // the same in another agent's file, which may hold what lol
                                      // cannot use: for the log
     ConfigFiles files{};             // load(): each file as it last was a config
+    bool ulsp_off = false;           // the user switched one off, or turned it down
 };
 
 // One file's text, in the format its path says; a malformed entry is reported, the rest kept.

@@ -19,6 +19,7 @@
 #include <array>
 #include <chrono>
 #include <cstdint>
+#include <filesystem>
 #include <format>
 #include <iterator>
 #include <optional>
@@ -234,6 +235,41 @@ TEST_CASE("scale: what a deleted session takes with it is found by an index", "[
         CHECK(index.executeStep());
     }
     CHECK(children == 5);
+}
+
+TEST_CASE("scale: a step saves its own rows, after 5,000 messages as after 5", "[store]") {
+    const TempDir dir;
+    const FakeClock clock;
+    const auto path = dir.path() / "lol.db";
+    auto db = Db::open(path).value();
+    fill(db, clock.at(), 1, 5'000, 1);
+    const auto fresh = sessions::create(db, {.cwd = "/new"}, clock.at())->id;
+    // As Session::save_messages does it: a reply, the result of its call, and the run's record.
+    const std::string content(2'700, 'x');
+    const auto step = [&](std::int64_t id, int nth) {
+        REQUIRE(db.exec("PRAGMA wal_checkpoint(TRUNCATE)"));
+        const auto rows = sqlite3_total_changes64(db.raw().getHandle());
+        {
+            auto txn = Txn::begin(db).value();
+            for (const char* role : {"assistant", "tool"}) {
+                REQUIRE(
+                    messages::append(db, id, {.role = role, .content_json = content}, clock.at()));
+            }
+            REQUIRE(
+                sessions::set_run(db, id, std::string(5'000 + static_cast<std::size_t>(nth), 'r')));
+            REQUIRE(txn.commit());
+        }
+        // The two messages, and the session's row with each and with the record.
+        CHECK(sqlite3_total_changes64(db.raw().getHandle()) - rows == 5);
+        // All it wrote is in the WAL, which was empty: pages of 4 KiB, with a header each. Nine or
+        // ten, and a few more where a full page of a table or an index was split.
+        CHECK(std::filesystem::file_size(path.string() + "-wal") / 4'096 <= 16);
+    };
+    for (int nth = 0; nth < 20; ++nth) {
+        step(fresh, nth);
+        step(1, nth);
+    }
+    CHECK(sessions::get(db, 1).value().message_count == 5'040);
 }
 
 TEST_CASE("scale: 5,000 sessions and 600,000 rows: what a turn asks stays small", "[store][slow]") {

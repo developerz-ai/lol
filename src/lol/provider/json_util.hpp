@@ -69,8 +69,8 @@ namespace lol::provider::json {
 // Numbers, and numeric strings (OpenRouter prices are strings: "0.000003").
 [[nodiscard]] std::optional<double> number_at(const boost::json::object& o, std::string_view key);
 
-// The bytes boost::json::serialize gives. That one goes byte by byte from the first escape of a
-// string to its end, so in any text of more than one line, and a request holds the whole history.
+// The bytes boost::json::serialize gives, from a Writer (json_writer.hpp): Boost goes byte by byte
+// from the first escape of a string to its end, so in any text of more than one line.
 [[nodiscard]] std::string serialized(const boost::json::object& o);
 [[nodiscard]] std::string serialized(const boost::json::value& v);
 

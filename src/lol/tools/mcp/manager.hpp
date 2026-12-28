@@ -52,6 +52,9 @@ public:
 
 struct ManagerOptions {
     std::filesystem::path cwd; // the project: where servers start, and what its configs are for
+    // The ulsp on PATH ("" = none): a server like any other when no config has one and the user
+    // switched none off. grep's def and refs dial it (code_index.hpp).
+    std::filesystem::path ulsp{};
     std::chrono::milliseconds connect_deadline{30'000}; // the whole handshake, per server
     std::chrono::milliseconds call_timeout{300'000};
     std::chrono::milliseconds list_wait{8'000};    // a list of every server waits this long for one
@@ -99,11 +102,14 @@ public:
     // "mcp server <id> is up: its tools are callable via mcp". Called off the manager's lock.
     void on_up(std::function<void(std::string reminder)> push);
 
-    // One line per server ("github: down: connect timeout"), then one per problem in lol's own
-    // config files: "config: <file>:<line>:<column>: not JSON: …".
+    // One line per server ("github: down: connect timeout"; "ulsp (found on PATH): not connected"
+    // for the one lol added), then one per problem in lol's own config files: "config:
+    // <file>:<line>:<column>: not JSON: …".
     [[nodiscard]] std::vector<std::string> status() const;
 
-    // The configured servers (id + config label), in id order. Never dials.
+    // The configured servers (id + config label), in id order. Never dials. The ulsp lol found by
+    // itself is with them, but alone it is none: the `mcp` tool, whose bytes are paid on every
+    // step, is for what the user configured.
     [[nodiscard]] std::vector<ServerRef> servers() const;
 
     struct Listed {
@@ -128,11 +134,29 @@ public:
     // One tool of server `id`, dialled first when it is not connected.
     [[nodiscard]] boost::asio::awaitable<Found> find(std::string id, std::string tool);
 
+    struct CodeServer {
+        std::string id;
+        std::vector<ToolDef> tools;
+    };
+
+    // The server that is ulsp, for grep's def and refs: one connected that says so, else the first
+    // whose command runs the ulsp of this machine, dialled when it is not connected and waited for
+    // until `until` (the dial goes on after it, and is no news to the agent). One that a package
+    // runner starts may be downloaded by that, so it counts only once the agent has connected it.
+    // nullopt: there is none, or it is switched off. The error says why it does not answer.
+    [[nodiscard]] boost::asio::awaitable<std::expected<std::optional<CodeServer>, std::string>>
+    code_server(Clock::time_point until);
+
     // tools/call on server `id` (connected first when needed). Never retried: a call that may have
     // taken effect is not repeated by lol. The raw result, or why there is none. For
     // Tier::read_only the tool must be marked read-only in the list as it is when the call is sent.
+    // Over at `until` when that is before call_timeout's end, the dial included.
     [[nodiscard]] boost::asio::awaitable<std::expected<boost::json::value, std::string>>
-    call(std::string id, std::string tool, boost::json::object args, Tier tier = Tier::main);
+    call(std::string id,
+         std::string tool,
+         boost::json::object args,
+         Tier tier = Tier::main,
+         Clock::time_point until = Clock::time_point::max());
 
     // Results kept for the session (handles r1, r2, …): keep() appends one to an unnamed file on
     // `dir`'s disk (one file for all of them, gone with the Manager) and names it. kept_size is

@@ -275,5 +275,63 @@ export class Causes {
   }
 }
 
+/** Catch2's rules around a case's name, and ctest's entry for a red one. */
+const CATCH_RULE = /^-{79}$/;
+const CTEST_RED = /^\d+ - (.+) \((?:Failed|Timeout|SEGFAULT|Subprocess aborted)\)/;
+/** What the e2e suite's names begin with in ctest alone (CMakeLists.txt). */
+const CTEST_PREFIX = /^e2e\//;
+
+/** One test, however its name was broken into lines. */
+export const sameTest = (name: string): string => name.replace(/\s+/g, '');
+
+/**
+ * The names of the tests that failed in one job, fed its raw lines in order: ctest's list, Bun's
+ * (fail) lines, and from a Catch2 shard, which has no list, the name above each FAILED.
+ */
+export class FailedTests {
+  private readonly listed = new Map<string, string>();
+  private readonly shown = new Map<string, string>();
+  private inList = false;
+  /** The Catch2 case the log is in, and which part of its block. */
+  private block: { name: string; at: 'name' | 'sections' | 'body' } | undefined;
+
+  push(raw: string): void {
+    const line = cleanLine(raw.slice(0, LINE_CHARS)).replace(CHECKOUT, '');
+    const text = line.trim();
+    if (this.inList) {
+      const red = CTEST_RED.exec(text)?.[1]?.replace(CTEST_PREFIX, '');
+      if (red !== undefined) this.listed.set(sameTest(red), red);
+      this.inList = CTEST_ENTRY.test(text);
+    }
+    if (text === CTEST_HEADER) this.inList = true;
+    const bun = BUN_TEST.exec(line);
+    if (bun?.[1] === 'fail' && bun[2] !== undefined) this.listed.set(sameTest(bun[2]), bun[2]);
+    this.followBlock(line, text);
+  }
+
+  /**
+   * A Catch2 block: a rule, the case's name, the sections it was in, a rule, then what failed. The
+   * name is broken at 80 columns, and goes on at the first one or under the word after "module: ";
+   * a section is two columns in.
+   */
+  private followBlock(line: string, text: string): void {
+    const b = this.block;
+    const rule = CATCH_RULE.test(text);
+    if (b === undefined || b.at === 'body') {
+      if (rule) this.block = { name: '', at: 'name' };
+      // Not indented: bin/check's digest of the same lines is, and comes after every block.
+      else if (b !== undefined && CATCH_FAILED.test(line)) this.shown.set(sameTest(b.name), b.name);
+    } else if (rule) b.at = 'body';
+    else if (/^ {2}\S/.test(line)) b.at = 'sections';
+    else if (b.at === 'name') b.name = `${b.name} ${text}`.trim();
+    // A rule of something else: no name is this long.
+    if (this.block !== undefined && this.block.name.length > LINE_CHARS) this.block = undefined;
+  }
+
+  names(): string[] {
+    return [...(this.listed.size > 0 ? this.listed : this.shown).values()];
+  }
+}
+
 const clip = (text: string): string =>
   text.length > WIDTH ? `${text.slice(0, WIDTH - 1)}…` : text;

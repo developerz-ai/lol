@@ -14,6 +14,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <expected>
 #include <filesystem>
@@ -45,6 +46,28 @@ struct WaitHandle {
     std::string id;
     std::atomic<bool> stop = false;
     std::atomic<bool> done = false;
+
+    // What keeps an agent waiting for this one (Reminders::expect), until let_go().
+    void hold(std::shared_ptr<void> held) {
+        const std::scoped_lock lock(mutex_);
+        held_ = std::move(held);
+    }
+
+    void let_go() {
+        std::shared_ptr<void> held; // it calls whoever waits when it goes: not under the lock
+        const std::scoped_lock lock(mutex_);
+        held.swap(held_);
+    }
+
+private:
+    std::mutex mutex_;
+    std::shared_ptr<void> held_;
+};
+
+// The looks at what one merge started on its base branch (wait.cpp).
+struct MergeWatch : WaitHandle {
+    std::string base; // the branch, with its repository
+    std::string sha;  // the merge commit
 };
 
 // What does not change while a session runs: the repository a directory's remote names, its
@@ -95,9 +118,14 @@ public:
     [[nodiscard]] std::optional<Blame> judged(std::int64_t job) const;
 
     // A PR comment shown to an agent of this session, as it read at `updated` (GitHub's
-    // updatedAt): a merge is held for it once, and once more when it was edited. True the first
-    // time.
-    bool note_told(const std::string& comment, const std::string& updated);
+    // updatedAt), or the commits of a PR's branch that are only here: a merge is held for it once,
+    // and once more when it changed. True the first time.
+    bool note_told(const std::string& what, const std::string& updated);
+
+    // The heads of a PR (by its url) whose CI failed for a reason of their own since one passed:
+    // how many, with this one.
+    std::size_t note_red(const std::string& pr_url, const std::string& sha);
+    void note_passed(const std::string& pr_url);
 
     // A PR's conversation as read last, by the PR's url (a session may see more than one
     // repository); empty before the first read.
@@ -114,8 +142,28 @@ public:
     [[nodiscard]] std::optional<RepoInfo> repo(const std::filesystem::path& cwd) const;
 
     [[nodiscard]] std::shared_ptr<WaitHandle> add_wait(std::string id);
+
+    // This session asked for the merge of that PR (by its url), a merge queue's included.
+    void note_merging(const std::string& pr_url);
+    [[nodiscard]] bool merging(const std::string& pr_url) const;
+
+    struct Landing {
+        std::string sha; // the merge commit
+        std::chrono::system_clock::time_point merged;
+        std::chrono::system_clock::time_point seen{}; // when its watch began
+    };
+
+    // The watch of a merge into `base`; null when that merge has or had one. Only the newest merge
+    // there has `held`, whichever is told of first (two workers): the others let go of theirs and
+    // look on, as the newer commit need not start the deploy that theirs did. At most kMostWatches
+    // at once: one more ends the oldest.
+    static constexpr std::ptrdiff_t kMostWatches = 3;
+    [[nodiscard]] std::shared_ptr<MergeWatch>
+    add_watch(std::string base, Landing landing, std::shared_ptr<void> held);
+    // The newest merge into the branch of `watch`, when that is a later one.
+    [[nodiscard]] std::optional<Landing> newer_than(const MergeWatch& watch) const;
     [[nodiscard]] std::size_t live_waits() const;
-    // Tells every pr wait to stop at its next wake (session end).
+    // Tells every pr wait and watch to stop at its next wake (session end).
     void stop_waits() noexcept;
 
     // Injectable for tests; defaults to the system clock and 30 s → 60 s re-checks.
@@ -124,6 +172,9 @@ public:
     };
     std::chrono::milliseconds wait_first{30'000};
     std::chrono::milliseconds wait_max{60'000};
+    // How long the end of a run waits for what its merge started. A CI that takes longer is watched
+    // on, for whoever is still there.
+    std::chrono::milliseconds merge_hold{std::chrono::minutes(20)};
     int wait_error_limit = 5; // consecutive failed re-checks before the wait wakes with the error
     // GitHub's rate limits (403/429, the secondary limit): a refused call is asked again after
     // Retry-After when gh shows one, else after rate_backoff doubling each time, plus up to a
@@ -145,10 +196,15 @@ private:
     std::map<std::int64_t, Rerun> reran_; // claimed or done: never requested a second time
     std::map<std::int64_t, Blame> judged_;
     std::set<std::pair<std::string, std::string>> told_; // comment id, its updatedAt
+    std::map<std::string, std::set<std::string>> red_;   // by PR url: heads that failed in a row
     std::map<std::string, Conversation> conversations_;
     std::map<std::int64_t, std::string> receipts_;
     std::map<std::filesystem::path, RepoInfo> repos_; // by cwd: its remote names the repository
     std::vector<std::shared_ptr<WaitHandle>> waits_;
+    std::set<std::string> merging_;                    // PR urls
+    std::set<std::string> watched_;                    // merge commits
+    std::map<std::string, Landing> newest_;            // by base
+    std::vector<std::shared_ptr<MergeWatch>> watches_; // oldest first
 };
 
 class GhRunner {

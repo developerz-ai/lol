@@ -29,10 +29,13 @@ std::string text_of(const provider::ToolCall& call) {
     return call.name + (what.empty() ? "" : " " + what);
 }
 
-// It goes on in the background: a command that has no exit code yet, a `pr` that waits.
+// It goes on in the background: a command that has no exit code yet, a `pr` that waits, what a
+// merge started on its base branch.
 bool left_running(const provider::ToolCall& call, const provider::ToolResult& result) {
-    return !result.is_error && ((call.name == "bash" && !agent::bash_exit_code(result.content)) ||
-                                (call.name == "pr" && result.content.starts_with("task ")));
+    return !result.is_error &&
+           ((call.name == "bash" && !agent::bash_exit_code(result.content)) ||
+            (call.name == "pr" && result.content.starts_with("task ")) ||
+            (call.name == "pr_write" && result.content.contains("\nlol watches what ")));
 }
 
 int merged_of(const std::vector<ui::PrState>& prs) {

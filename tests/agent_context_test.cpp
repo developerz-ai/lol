@@ -525,3 +525,221 @@ TEST_CASE("system prompt: the scratchpad and its rule are in the volatile enviro
     CHECK(split.tail.contains("`python3 /tmp/lol-1000/scratchpad/7/x.py`"));
     CHECK(split.tail.contains("deleted when lol exits"));
 }
+
+namespace {
+
+// A repo and the cached part of its system prompt, as main gets it.
+struct Project {
+    TempDir dir;
+    lol::prompt::Library library = lol::prompt::Library::builtin();
+
+    Project() { fs::create_directories(dir.path() / ".git"); }
+
+    [[nodiscard]] std::string prompt() const {
+        const auto project = ProjectContext::discover(imports::find_roots(dir.path(), {}), library);
+        return split_volatile(
+                   system_prompt(library, Environment{}, project, "tmp/lol").value_or(""))
+            .stable;
+    }
+
+    [[nodiscard]] std::string path(std::string_view rel) const {
+        return (dir.path() / rel).string();
+    }
+
+    void skill(std::string_view name, std::string_view what) const {
+        dir.write(std::format(".claude/skills/{}/SKILL.md", name),
+                  std::format("---\nname: {}\ndescription: {}\n---\nDo it.", name, what));
+    }
+};
+
+} // namespace
+
+TEST_CASE("prompt news: an instruction file that came, changed or went is told with its text",
+          "[agent][context]") {
+    const Project p;
+    const auto none = p.prompt();
+    CHECK(prompt_news(none, none).text.empty());
+
+    p.dir.write("CLAUDE.md", "RULE-ONE");
+    const auto one = p.prompt();
+    const auto came = prompt_news(none, one); // "(none found)" stood in its place
+    CHECK_FALSE(came.untold);
+    CHECK(came.text.ends_with(
+        std::format("\n{0} changed. It says now (this replaces what you have of it):\n"
+                    "<instructions path=\"{0}\">\nRULE-ONE\n</instructions>",
+                    p.path("CLAUDE.md"))));
+
+    p.dir.write("AGENTS.md", "STAYS");
+    p.dir.write("CLAUDE.md", "RULE-TWO");
+    const auto two = p.prompt();
+    const auto changed = prompt_news(one, two);
+    CHECK(changed.text.contains("\nRULE-TWO\n"));
+    CHECK(changed.text.contains("\nSTAYS\n"));
+    CHECK_FALSE(changed.text.contains("RULE-ONE"));
+
+    fs::remove(p.dir.path() / "CLAUDE.md");
+    const auto gone = prompt_news(two, p.prompt());
+    CHECK(gone.text.ends_with(
+        std::format("\n{} says nothing of its own any more: what you have of it applies only where "
+                    "another file here says it",
+                    p.path("CLAUDE.md"))));
+    CHECK_FALSE(gone.text.contains("STAYS"));
+}
+
+TEST_CASE("prompt news: a text over the budget is told by its size", "[agent][context]") {
+    const Project p;
+    p.dir.write("CLAUDE.md", "small");
+    const auto then = p.prompt();
+    p.dir.write("CLAUDE.md", std::string(imports::kInstructionBudget + 2048, 'x'));
+    const auto news = prompt_news(then, p.prompt());
+    CHECK(news.text.ends_with("CLAUDE.md changed (34 KB): read it, its rules apply now"));
+    CHECK(news.text.size() < 1024);
+}
+
+TEST_CASE("prompt news: a paragraph that another file has now is not lost", "[agent][context]") {
+    // Discovery shows a paragraph once: a copy of CLAUDE.md is no file of the prompt, yet all it
+    // says holds.
+    const Project p;
+    p.dir.write("CLAUDE.md", "SHARED");
+    p.dir.write("AGENTS.md", "OF-ITS-OWN");
+    const auto then = p.prompt();
+    p.dir.write("AGENTS.md", "SHARED");
+    const auto news = prompt_news(then, p.prompt());
+    CHECK(news.text.contains("AGENTS.md"));
+    CHECK_FALSE(news.text.contains("CLAUDE.md"));
+    // Both edited alike during a run: main was told each, the prompt has one of them.
+    auto known = then;
+    for (const auto* name : {"CLAUDE.md", "AGENTS.md"}) {
+        p.dir.write(name, "SHARED-TOO");
+        known = prompt_after(known, {.path = p.path(name), .reminder = {}, .text = "SHARED-TOO"});
+    }
+    CHECK(prompt_news(known, p.prompt()).text.empty());
+}
+
+TEST_CASE("prompt news: the same paragraphs in another order, or in another file, are news",
+          "[agent][context]") {
+    // Failure first: they were compared as a set, and what is under "Forbidden" is no detail.
+    const Project p;
+    p.dir.write("CLAUDE.md", "## Allowed\n\n- bin/ship\n\n## Forbidden\n\n- git push");
+    const auto then = p.prompt();
+    p.dir.write("CLAUDE.md", "## Allowed\n\n- git push\n\n## Forbidden\n\n- bin/ship");
+    const auto swapped = p.prompt();
+    CHECK(prompt_news(then, swapped)
+              .text.contains("\n## Allowed\n\n- git push\n\n## Forbidden\n\n- bin/ship\n"));
+
+    p.dir.write("CLAUDE.md", "## Allowed\n\n- git push");
+    p.dir.write("GEMINI.md", "## Hooks\n\n## Forbidden\n\n- bin/ship");
+    const auto moved = prompt_news(swapped, p.prompt());
+    CHECK(moved.text.contains("CLAUDE.md changed."));
+    CHECK(moved.text.contains("GEMINI.md changed."));
+}
+
+TEST_CASE("prompt news: a file that the budget moved to the list to read still applies",
+          "[agent][context]") {
+    // Failure first: the repo's CLAUDE.md grew, and main heard that the user's own rules, not one
+    // of them changed, no longer applied.
+    const Project p;
+    const TempDir home;
+    home.write(".claude/CLAUDE.md", "USER-RULE");
+    const auto prompt = [&] {
+        const auto project =
+            ProjectContext::discover(imports::find_roots(p.dir.path(), home.path()), p.library);
+        return split_volatile(
+                   system_prompt(p.library, Environment{}, project, "tmp/lol").value_or(""))
+            .stable;
+    };
+    p.dir.write("CLAUDE.md", "small");
+    const auto then = prompt();
+    REQUIRE(then.contains("USER-RULE"));
+    p.dir.write("CLAUDE.md", std::string(imports::kInstructionBudget, 'x'));
+    const auto news = prompt_news(then, prompt());
+    const auto user = (home.path() / ".claude/CLAUDE.md").string();
+    CHECK(news.text.contains(std::format("\n{} is not shown any more, see the list below", user)));
+    CHECK(news.text.contains(
+        std::format("\nNot inlined (read when relevant):\n- {}: over the 32 KB instruction budget; "
+                    "read it",
+                    user)));
+    CHECK_FALSE(news.text.contains("says nothing of its own"));
+}
+
+TEST_CASE("prompt news: of the skills and the roles, the lines that differ", "[agent][context]") {
+    const Project p;
+    p.skill("deploy", "OLD-WORDS");
+    p.skill("ship", "SHIP-WORDS");
+    const auto then = p.prompt();
+    p.skill("deploy", "NEW-WORDS");
+    fs::remove_all(p.dir.path() / ".claude/skills/ship");
+    const auto now = p.prompt();
+    const auto news = prompt_news(then, now);
+    CHECK_FALSE(news.untold);
+    CHECK(news.text.ends_with("\n# Skills\nLoad one with `skill` when its trigger matches.\n"
+                              "- deploy: NEW-WORDS\n- no longer in this list: ship"));
+
+    // The first role comes with what a role is for.
+    p.dir.write(".claude/agents/ui.md", "---\nname: ui\ndescription: Owns the panel.\n---\nDraw.");
+    const auto with_role = p.prompt();
+    const auto role = prompt_news(now, with_role);
+    CHECK_FALSE(role.untold);
+    CHECK(role.text.contains("\n# Roles\nAgents this repo or the user made"));
+    CHECK(role.text.ends_with("\n- ui: Owns the panel."));
+    CHECK_FALSE(role.text.contains("# Skills"));
+    CHECK(prompt_news(with_role, now).text.ends_with("\n# Roles\n- no longer in this list: ui"));
+}
+
+TEST_CASE("prompt news: a description of several lines is one line of the list",
+          "[agent][context]") {
+    const Project p;
+    p.skill("deploy", "|\n  first\n\n  LAST-OLD");
+    const auto then = p.prompt();
+    p.skill("deploy", "|\n  first\n\n  LAST-NEW");
+    const auto news = prompt_news(then, p.prompt());
+    CHECK(news.text.ends_with("\n- deploy: first\n\nLAST-NEW"));
+    CHECK_FALSE(news.text.contains("LAST-OLD"));
+}
+
+TEST_CASE("prompt news: a file that quotes the closing line is still one file",
+          "[agent][context]") {
+    const Project p;
+    p.dir.write("CLAUDE.md", "Write\n</instructions>\nat its end.\n\nOLD-END");
+    const auto then = p.prompt();
+    p.dir.write("CLAUDE.md", "Write\n</instructions>\nat its end.\n\nNEW-END");
+    const auto news = prompt_news(then, p.prompt());
+    CHECK_FALSE(news.untold);
+    CHECK(news.text.ends_with("at its end.\n\nNEW-END\n</instructions>"));
+}
+
+TEST_CASE("prompt news: another version's own words are not told, and that is said",
+          "[agent][context]") {
+    const Project p;
+    p.dir.write("CLAUDE.md", "RULE");
+    const auto now = p.prompt();
+    auto then = now;
+    then.insert(0, "Words of an older lol.\n");
+    CHECK(prompt_news(then, now).untold);
+    auto heading = now;
+    heading.replace(heading.find("Load one with"), 4, "Take");
+    CHECK(prompt_news(heading, now).untold);
+    CHECK(prompt_news("a prompt with no project in it", now).untold);
+}
+
+TEST_CASE("prompt news: what a reminder told is known; without its text, it is told again",
+          "[agent][context]") {
+    const Project p;
+    p.dir.write("CLAUDE.md", "RULE-ONE");
+    const auto then = p.prompt();
+    const auto file = p.path("CLAUDE.md");
+    const auto told = prompt_after(then, {.path = file, .reminder = {}, .text = "RULE-TWO"});
+    CHECK_FALSE(prompt_news(told, then).text.empty()); // taken back: main has the other text
+    p.dir.write("CLAUDE.md", "RULE-TWO");
+    CHECK(prompt_news(told, p.prompt()).text.empty());
+    CHECK(prompt_after(told, {.path = file, .reminder = {}, .text = "RULE-ONE"}) == then);
+
+    // A path below which files were edited: whatever they say now, main hears it.
+    p.dir.write(".clinerules/a.md", "RULE-A");
+    const auto with = p.prompt();
+    const auto by_dir = prompt_after(with, {.path = p.path(".clinerules"), .reminder = {}});
+    CHECK(prompt_news(by_dir, with).text.contains("\nRULE-A\n"));
+    CHECK_FALSE(prompt_news(by_dir, with).text.contains("RULE-TWO"));
+    CHECK(prompt_after("no project here", {.path = file, .reminder = {}, .text = "x"}) ==
+          "no project here");
+}

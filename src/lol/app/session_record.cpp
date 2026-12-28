@@ -10,6 +10,7 @@
 #include "lol/store/typed.hpp"
 #include "lol/store/usage.hpp"
 #include "lol/tools/todo_list.hpp"
+#include "lol/tools/workers.hpp"
 
 #include <boost/asio/post.hpp>
 #include <boost/json/parse.hpp>
@@ -20,6 +21,7 @@
 #include <chrono>
 #include <format>
 #include <iterator>
+#include <stop_token>
 #include <utility>
 
 namespace lol::app {
@@ -367,13 +369,13 @@ std::expected<void, Error> Session::open_record() {
                         back.why,
                         back.lost == 1 ? "it" : "them"));
     }
-    const bool repaired = std::ranges::any_of(*stored, &store::StoredMessage::repaired);
     if (back.changed) {
-        compacted_ = true;  // the next save writes the mended ones in their place
-    } else if (!repaired) { // else they are not what was sent
-        sent_ = std::move(work.sent);
-        saved_sent_ = sent_;
+        compacted_ = true; // the next save writes the mended ones in their place
     }
+    const bool as_sent =
+        !back.changed && std::ranges::none_of(*stored, &store::StoredMessage::repaired);
+    sent_ = as_sent ? std::move(work.sent) : work.sent.uncached();
+    saved_sent_ = sent_;
     history_ = std::move(back.messages);
     saved_messages_ = history_.size();
     if (!history_.empty()) {
@@ -392,6 +394,71 @@ std::expected<void, Error> Session::resume_model(const std::string& model) {
         main_model_ = model;
     }
     return models_->check_price(main_model_);
+}
+
+// A resumed conversation begins with a summary that names main's file by the scratchpad, and that
+// is a new one: the file is written again, from the archive. Here, not on the pool: main may look
+// for it in its first step.
+void Session::open_transcript() {
+    if (scratchpad_) {
+        transcript_.emplace(scratchpad());
+    }
+    if (history_.empty() || !provider::text_of(history_.front()).contains(Transcript::kMain)) {
+        return;
+    }
+    const auto written =
+        transcript_ ? write_transcript(false)
+                    : std::expected<void, std::string>{std::unexpect, "there is no scratchpad"};
+    if (!written) {
+        log::warn("the transcript of a resumed session: {}", written.error());
+        main_tools_.toolbox->reminders("main")->push(
+            "What your summary says of history.txt holds no more: the file could not be written "
+            "again after this resume. Read the files, git and the plan instead.");
+    }
+}
+
+std::expected<void, std::string> Session::write_transcript(bool with_current) {
+    std::vector<store::StoredMessage> rows;
+    {
+        const std::scoped_lock lock(db_mutex_);
+        if (with_current && !saved_all_) { // a full disk: some of them are nowhere but in memory
+            return std::unexpected(std::string{"the last save of the messages failed"});
+        }
+        auto archived = store::messages::archived(*db_, session_id_);
+        if (!archived) {
+            return std::unexpected(std::move(archived.error().message));
+        }
+        rows = std::move(*archived);
+        if (with_current) { // a compaction replaces them, and only the next save archives them
+            auto current = store::messages::list(*db_, session_id_);
+            if (!current) {
+                return std::unexpected(std::move(current.error().message));
+            }
+            std::ranges::move(*current, std::back_inserter(rows));
+        }
+    }
+    return transcript_->write(std::move(rows), *scrubber_);
+}
+
+asio::awaitable<std::string> Session::keep_replaced(std::string agent,
+                                                    provider::Messages replaced) {
+    if (!transcript_) {
+        co_return std::string{};
+    }
+    auto keep = [this, agent = std::move(agent), replaced = std::move(replaced)](
+                    const std::stop_token&) -> std::string {
+        // Main's from lol.db, which has a tool's output whole also where an elision has cut it out
+        // of the conversation since. "": the summary between two runs, without a request to copy.
+        auto where =
+            agent.empty() || agent == "main"
+                ? write_transcript(true).transform([] { return std::string{Transcript::kMain}; })
+                : transcript_->add(agent, replaced, *scrubber_);
+        if (!where) {
+            log::warn("what a summary of {} replaced is not kept: {}", agent, where.error());
+        }
+        return std::move(where).value_or("");
+    };
+    co_return co_await tools::offload(blocking_.get_executor(), std::move(keep));
 }
 
 store::Result<void> Session::opens_another() {
@@ -489,7 +556,7 @@ std::optional<Unfinished> Session::unfinished() const {
 // 5). Called on main's strand, which owns its todo list: the facts are taken here, the file is
 // read and written on the blocking pool. Nothing without a plan of the run's own.
 void Session::keep_plan_status() {
-    const auto dir = facts_->plan().dir;
+    auto dir = facts_->plan().dir;
     if (dir.empty()) {
         return;
     }
@@ -500,13 +567,16 @@ void Session::keep_plan_status() {
         .today = std::format(
             "{:%F}", std::chrono::floor<std::chrono::days>(std::chrono::system_clock::now()))};
     asio::post(plan_status_,
-               [path = (repo_root_.empty() ? cwd_ : repo_root_) / dir / "status.yml",
+               [repo = repo_root_,
+                cwd = cwd_,
+                dir = std::move(dir), // of the first file written: maybe one below the plan's own
                 facts = std::move(facts),
                 locks = &locks_] { // outlives the pool: the destructor joins it first
-                   std::error_code ec;
-                   if (!fs::is_regular_file(path, ec)) {
+                   const auto plan = plan_dir_of(repo, cwd, dir, {});
+                   if (!plan) {
                        return; // the plan keeps none
                    }
+                   const auto path = *plan / "status.yml";
                    if (const auto written = update_plan_status(path, facts, locks); !written) {
                        log::warn("plan status {}: {}", path.string(), written.error());
                    }
@@ -743,9 +813,11 @@ bool Session::save_messages(const provider::Messages& history,
             last_id = *ok;
         }
         if (work) {
-            work->sent = as_sent ? sent_ : Sent{};
+            work->sent = as_sent ? sent_ : sent_.uncached();
             work->sent.tail = scrubber_->scrub(work->sent.tail);
             work->sent.told = scrubber_->scrub(work->sent.told);
+            work->sent.prompt = scrubber_->scrub(work->sent.prompt);
+            work->sent.known = scrubber_->scrub(work->sent.known);
             if (auto ok = store::sessions::set_run(*db_, session_id_, to_json(*work)); !ok) {
                 return ok;
             }
@@ -758,7 +830,9 @@ bool Session::save_messages(const provider::Messages& history,
         }
         return txn->commit();
     };
-    if (auto ok = save(); !ok) {
+    const auto ok = save();
+    saved_all_ = ok.has_value();
+    if (!ok) {
         log::warn("saving messages: {}", ok.error().message);
         return false; // the next save retries from the same place
     }

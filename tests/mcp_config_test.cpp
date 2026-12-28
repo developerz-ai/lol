@@ -496,3 +496,65 @@ TEST_CASE("mcp config: a ~/.claude.json of megabytes still gives its servers; an
     REQUIRE(r.notes.size() == 1);
     CHECK(r.notes[0].ends_with(".cursor/mcp.json: too large to be an MCP config"));
 }
+
+TEST_CASE("mcp config: a server that runs ulsp is known by its command", "[tools][mcp]") {
+    const auto how = [](std::string command, std::vector<std::string> args) {
+        ServerConfig c;
+        c.command = std::move(command);
+        c.args = std::move(args);
+        return runs_ulsp(c);
+    };
+    CHECK(how("ulsp", {"serve", "--mcp"}) == RunsUlsp::program);
+    CHECK(how("/opt/bin/ulsp", {"serve", "--mcp"}) == RunsUlsp::program);
+    // The line that repositories ship: the program where there is one, else a download.
+    CHECK(how("sh",
+              {"-c",
+               "command -v ulsp >/dev/null && exec ulsp serve --mcp; exec $(command -v bunx "
+               ">/dev/null && echo bunx || echo npx -y) @developerz.ai/ulsp@latest serve --mcp"}) ==
+          RunsUlsp::shell);
+    CHECK(how("bunx", {"@developerz.ai/ulsp@latest", "serve", "--mcp"}) == RunsUlsp::package);
+    CHECK(how("sh", {"-c", "exec npx -y @developerz.ai/ulsp@latest serve --mcp"}) ==
+          RunsUlsp::package);
+    CHECK(how("nice", {"/opt/bin/ulsp", "serve", "--mcp"}) == RunsUlsp::package);
+    CHECK(how("sh", {"-c", "exec pulsp-ulsper serve"}) == RunsUlsp::no);
+    CHECK(how("npx", {"-y", "some-server", "--root", "/src/ulsp-notes"}) == RunsUlsp::no);
+    ServerConfig remote;
+    remote.kind = Kind::http;
+    remote.url = "https://ulsp.example.com/mcp";
+    CHECK(runs_ulsp(remote) == RunsUlsp::no);
+}
+
+TEST_CASE("mcp config: ulsp switched off, whatever it is called there, is said to be off",
+          "[tools][mcp]") {
+    Homes h;
+    SECTION("nowhere") {
+        h.home(".cursor/mcp.json", R"({"mcpServers": {"q": {"command": "q", "disabled": true}}})");
+        CHECK_FALSE(h.load().ulsp_off);
+        h.project(".mcp.json", R"({"mcpServers": {"graph": {"command": "ulsp"}}})");
+        const auto on = h.load();
+        CHECK_FALSE(on.ulsp_off);
+        CHECK(named(on, "graph") != nullptr);
+    }
+    SECTION("under another name") {
+        h.home(".cursor/mcp.json",
+               R"({"mcpServers": {"graph": {"command": "ulsp", "disabled": true}}})");
+        CHECK(h.load().ulsp_off);
+    }
+    SECTION("by its name alone") {
+        h.project("opencode.json", R"({"mcp": {"ulsp": {"enabled": false}}})");
+        CHECK(h.load().ulsp_off);
+    }
+    SECTION("the global one, by the project") {
+        h.project("opencode.json", R"({"mcp": {"graph": {"enabled": false}}})");
+        h.home(".config/opencode/opencode.json",
+               R"({"mcp": {"graph": {"type": "local", "command": ["ulsp", "serve", "--mcp"]}}})");
+        CHECK(h.load().ulsp_off);
+    }
+    SECTION("turned down in Claude Code") {
+        h.project(".mcp.json", R"({"mcpServers": {"graph": {"command": "ulsp"}}})");
+        h.project(".claude/settings.local.json", R"({"disabledMcpjsonServers": ["graph"]})");
+        const auto r = h.load();
+        CHECK(r.ulsp_off);
+        CHECK(named(r, "graph") == nullptr);
+    }
+}

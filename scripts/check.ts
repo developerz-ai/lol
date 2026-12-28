@@ -3,9 +3,9 @@
 
 import { existsSync } from 'node:fs';
 import { availableParallelism } from 'node:os';
-import { join, relative, resolve } from 'node:path';
-import { secondGcc } from './gcc-syntax';
-import { flagString, onlyFlags, parseArgs } from './lib/args';
+import { basename, join, relative, resolve } from 'node:path';
+import { gccMajor, secondGcc } from './gcc-syntax';
+import { flagBool, flagString, onlyFlags, parseArgs } from './lib/args';
 import {
   build,
   buildDir,
@@ -48,7 +48,15 @@ import {
   withEntryPoints,
 } from './lib/scope';
 import { shardCount, splitCtest, UNIT_BINARY } from './lib/shards';
-import { configureLine, jobs, needBun, needCxx, needTools, needVcpkg } from './lib/toolchain';
+import {
+  configureLine,
+  installCxx,
+  jobs,
+  needBun,
+  needCxx,
+  needTools,
+  needVcpkg,
+} from './lib/toolchain';
 import { isWeb } from './lib/web';
 import { needWeb, webChanged, webScoped, webStage } from './lib/web-stage';
 
@@ -67,6 +75,7 @@ export type Stage = (typeof STAGES)[number];
 
 export const HELP = `Usage: bin/check [--only <stages>] [--skip <stages>]     the full gate
        bin/check <path>...                                   the scoped fast gate
+       bin/check --syntax <path>...                          only: does GCC accept these files?
 
 The full gate's stages, in order (<stages> is a comma list):
   public-tree  bin/check-public-tree --self-test, then the scan
@@ -120,6 +129,12 @@ builds and runs every fast test (they are compiled in); a tests/e2e/*_test.cpp b
 and runs that file's cases. A path under web/: x verify's static steps over web/, then the unit
 tests the path reaches (x impact); no container, no browser. A path neither in the tree nor deleted
 in git is bad usage (64). Passing exits 79.
+
+--syntax reads the .cpp and .hpp files you name with GCC -fsyntax-only -Werror, on the flags of
+build/debug: some 5 s a file, no build, no queue and no lock, so it disturbs nobody else's. It is the
+check for an agent in a checkout where another one builds. The compilers: the one build/debug is built
+with, if that is a GCC, and the one nearest to CI's 14. What it cannot see: the linker, the tests, and
+warnings that need the optimizer. It needs one build of the debug preset before (bin/test). Passing exits 79.
 
 Output: one summary line with each step's time; on failure the error lines and the log path.
 Full logs in tmp/lol/check/last/ (one dir per run; LOL_VERBOSE=1 streams them; CI always does).
@@ -469,11 +484,17 @@ async function needPaths(c: Ctx, rel: readonly string[]): Promise<void> {
   }
 }
 
-export async function scoped(c: Ctx, paths: readonly string[]): Promise<number> {
-  using holds = new Holds({ ...c, script: SCRIPT });
+/** The paths a run was given, from the root, and the C++ files among them that are there. */
+async function named(c: Ctx, paths: readonly string[]): Promise<{ rel: string[]; cpp: string[] }> {
   const rel = paths.map((p) => relative(c.root, resolve(p)));
   await needPaths(c, rel);
   const cpp = rel.filter((p) => /\.[ch]pp$/.test(p) && existsSync(join(c.root, p)));
+  return { rel, cpp };
+}
+
+export async function scoped(c: Ctx, paths: readonly string[]): Promise<number> {
+  using holds = new Holds({ ...c, script: SCRIPT });
+  const { rel, cpp } = await named(c, paths);
   const modules = [...new Set(rel.flatMap((p) => moduleOf(p) ?? []))].sort();
   await c.steps.step('public tree', ['bin/check-public-tree'], { cwd: c.root });
   if (cpp.length > 0) await formatStep(c, cpp);
@@ -564,10 +585,35 @@ export async function scoped(c: Ctx, paths: readonly string[]): Promise<number> 
   return EXIT.scoped;
 }
 
+/** bin/check --syntax: the named files alone, by every GCC whose word counts; builds and locks nothing. */
+export async function syntaxOnly(c: Ctx, paths: readonly string[]): Promise<number> {
+  const { cpp } = await named(c, paths);
+  if (cpp.length === 0) throw usage(`${SCRIPT}: --syntax wants .cpp or .hpp files`);
+  const built = provenCxx(c.root, 'debug');
+  if (built === undefined)
+    throw refuse(
+      `${SCRIPT}: --syntax reads the flags of build/debug, and there is none: bin/test -R embed makes it`,
+    );
+  const second = await secondGcc(c.run, built);
+  if (second.note !== undefined) c.steps.note(second.note);
+  const own = (await gccMajor(c.run, built)) === undefined ? [] : [built];
+  const gccs = [...own, ...(second.cxx === undefined ? [] : [second.cxx])];
+  if (gccs.length === 0) throw refuse(`${SCRIPT}: --syntax needs a GCC: ${installCxx()}`);
+  // Not through heavy: a slot is what the build it must not wait for holds.
+  for (const gcc of gccs)
+    await c.steps.step(
+      `${basename(gcc)} syntax`,
+      ['bun', 'scripts/gcc-syntax.ts', gcc, buildDir(c.root, 'debug'), ...cpp],
+      { cwd: c.root },
+    );
+  await c.steps.summary('syntax passes', `${cpp.length} C++ file(s); no build, no tests`);
+  return EXIT.scoped;
+}
+
 if (import.meta.main) {
   await main(async () => {
-    const args = parseArgs(process.argv.slice(2));
-    onlyFlags(args, ['only', 'skip']);
+    const args = parseArgs(process.argv.slice(2), ['syntax']);
+    onlyFlags(args, ['only', 'skip', 'syntax']);
     if (args.flags.has('help')) {
       process.stdout.write(`${HELP}\n`);
       return EXIT.ok;
@@ -582,6 +628,7 @@ if (import.meta.main) {
       git: new Git(run, root),
       env: process.env,
     };
+    if (flagBool(args, 'syntax')) return syntaxOnly(c, args.positional);
     if (args.positional.length > 0) {
       if (args.flags.has('only') || args.flags.has('skip'))
         throw usage(`${SCRIPT}: paths and --only/--skip do not mix`);

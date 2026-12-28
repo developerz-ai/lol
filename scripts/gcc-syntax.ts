@@ -1,11 +1,12 @@
 // bun scripts/gcc-syntax.ts <g++> <build dir> <file>...: the changed files as another GCC reads
 // them. CI builds with GCC 14; a newer one here accepts what that one refuses (a header that used
 // to come in through another, a temporary that ends before a range-for does), and Clang has none of
-// GCC's own warnings. bin/check <paths> runs this where a second GCC is installed.
+// GCC's own warnings. bin/check <paths> runs this where a second GCC is installed, and
+// bin/check --syntax <paths> runs nothing else.
 
 import { realpathSync } from 'node:fs';
 import { availableParallelism } from 'node:os';
-import { join, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { onlyFlags, parseArgs } from './lib/args';
 import { compileEntries } from './lib/cmake';
 import { type Runner, run } from './lib/exec';
@@ -17,10 +18,10 @@ import { jobs } from './lib/toolchain';
 
 export const HELP = `Usage: bun scripts/gcc-syntax.ts <g++> <build dir> <file>...
 Checks each .cpp and .hpp (repo-relative) with <g++> -fsyntax-only -Werror, on the build's own flags;
-a header alone, so what it needs and does not include is missing. A file that nothing in the build
-reads is named and not checked. Syntax only: a warning that needs the optimizer (maybe-uninitialized,
+a header alone, so what it needs and does not include is missing. A new file is read on the flags of
+its neighbours; one with none in the build is named and not checked. Syntax only: a warning that needs the optimizer (maybe-uninitialized,
 null-dereference) is CI's to find, because it differs between GCC's majors.
-Used by bin/check <paths>.
+Used by bin/check <paths> and bin/check --syntax <paths>, which picks the compiler and the build dir.
 
 Env:   LOL_JOBS parallel compilers (default: the cores)
 
@@ -111,6 +112,22 @@ export interface Unit {
   readonly entry: CompileEntry;
 }
 
+/** Of files that are compiled alike: those of one directory, and all of src/lol. */
+const family = (file: string): string => (file.startsWith('src/lol/') ? 'src/lol' : dirname(file));
+
+/** The entry of a .cpp the build does not know yet (it was made since): a neighbour's, for it. */
+function borrowed(file: string, db: ReadonlyMap<string, readonly CompileEntry[]>): CompileEntry[] {
+  for (const [other, [entry]] of db) {
+    if (entry === undefined || family(other) !== family(file) || !entry.file.endsWith(other))
+      continue;
+    const own = `${entry.file.slice(0, -other.length)}${file}`;
+    const argv = entry.arguments ?? words(entry.command ?? '');
+    const { directory } = entry;
+    return [{ directory, file: own, arguments: argv.map((a) => (a === entry.file ? own : a)) }];
+  }
+  return [];
+}
+
 /** Each file with the flags it is read with; `skipped`: the ones nothing here compiles. */
 export function units(
   files: readonly string[],
@@ -121,7 +138,8 @@ export function units(
   const skipped: string[] = [];
   for (const file of files) {
     const compiled = file.endsWith('.cpp') ? [file] : includers([file], sources);
-    const entry = compiled.flatMap((f) => db.get(f) ?? [])[0];
+    const entry =
+      compiled.flatMap((f) => db.get(f) ?? [])[0] ?? compiled.flatMap((f) => borrowed(f, db))[0];
     if (entry === undefined) skipped.push(file);
     else found.push({ file, entry });
   }

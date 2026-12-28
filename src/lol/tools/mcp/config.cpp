@@ -7,6 +7,8 @@
 #include <boost/json/value.hpp>
 
 #include <algorithm>
+#include <array>
+#include <cctype>
 #include <cstddef>
 #include <cstdlib>
 #include <format>
@@ -185,6 +187,28 @@ std::expected<ServerConfig, std::string> parse_server(std::string_view name,
     return c;
 }
 
+// `ulsp` as a word of its own in a shell line: no part of a path, a package or a longer name.
+bool runs_from_path(std::string_view line) {
+    constexpr std::string_view kProgram = "ulsp";
+    const auto in_name = [](char c) {
+        return std::isalnum(static_cast<unsigned char>(c)) != 0 ||
+               std::string_view("_-./@").contains(c);
+    };
+    for (auto at = line.find(kProgram); at != std::string_view::npos;
+         at = line.find(kProgram, at + 1)) {
+        const auto end = at + kProgram.size();
+        if ((at == 0 || !in_name(line[at - 1])) && (end == line.size() || !in_name(line[end]))) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// What the user calls ulsp, or what is it: an entry that only switches one off has no command.
+bool is_ulsp(std::string_view name, const std::expected<ServerConfig, std::string>& server) {
+    return name == "ulsp" || (server && runs_ulsp(*server) != RunsUlsp::no);
+}
+
 // A config file is a few KB; ~/.claude.json also holds every project's history.
 constexpr std::size_t kMaxFile = 1024UZ * 1024;
 constexpr std::size_t kMaxClaudeState = 64UZ * 1024 * 1024;
@@ -234,11 +258,12 @@ std::optional<ConfigFile> read_config(std::string_view text,
             out.turned_down.push_back(std::move(entry.name));
             continue;
         }
+        auto server = parse_server(entry.name, entry.server, source, names);
         if (entry.off) {
+            out.ulsp_off = out.ulsp_off || is_ulsp(entry.name, server);
             out.off.push_back(std::move(entry.name));
             continue;
         }
-        auto server = parse_server(entry.name, entry.server, source, names);
         if (!server) {
             problems.push_back(
                 std::format("{}: server {}: {}", source.string(), entry.name, server.error()));
@@ -281,6 +306,28 @@ bool merge(ServerConfig& have, ServerConfig& later) {
 }
 
 } // namespace
+
+RunsUlsp runs_ulsp(const ServerConfig& c) {
+    if (c.kind != Kind::stdio) {
+        return RunsUlsp::no;
+    }
+    const auto program = std::filesystem::path(c.command).filename();
+    if (program == "ulsp") {
+        return RunsUlsp::program;
+    }
+    constexpr std::array<std::string_view, 5> kShells{"sh", "bash", "dash", "zsh", "env"};
+    if (std::ranges::contains(kShells, std::string_view(program.native())) &&
+        std::ranges::any_of(c.args, runs_from_path)) {
+        return RunsUlsp::shell;
+    }
+    return std::ranges::any_of(c.args,
+                               [](std::string_view arg) {
+                                   return arg.contains("developerz.ai/ulsp") ||
+                                          runs_from_path(arg) || arg.ends_with("/ulsp");
+                               })
+               ? RunsUlsp::package
+               : RunsUlsp::no;
+}
 
 ParseResult parse(std::string_view text,
                   const std::filesystem::path& source,
@@ -327,9 +374,12 @@ ParseResult load(std::span<const std::filesystem::path> files,
             content = before->second;
         }
         out.files.emplace(file, *content);
+        out.ulsp_off = out.ulsp_off || content->ulsp_off;
         for (auto& server : content->servers) {
             if (!off.contains({format, server.name})) {
                 found.push_back(std::move(server));
+            } else {
+                out.ulsp_off = out.ulsp_off || runs_ulsp(server) != RunsUlsp::no;
             }
         }
         for (auto& name : content->off) {
@@ -337,8 +387,11 @@ ParseResult load(std::span<const std::filesystem::path> files,
         }
         for (const auto& name : content->turned_down) {
             const auto theirs = [&](const ServerConfig& server) {
-                return server.name == name && server.source.filename() == ".mcp.json";
+                const bool is = server.name == name && server.source.filename() == ".mcp.json";
+                out.ulsp_off = out.ulsp_off || (is && runs_ulsp(server) != RunsUlsp::no);
+                return is;
             };
+            out.ulsp_off = out.ulsp_off || name == "ulsp";
             if (std::erase_if(found, theirs) > 0) {
                 out.notes.push_back(std::format("{}: server {}: turned down in Claude Code ({})",
                                                 (root / ".mcp.json").string(),
@@ -420,6 +473,9 @@ std::string fingerprint(const ServerConfig& c) {
         mix(acc, v);
     }
     mix(acc, c.skip_reason);
+    if (c.found) { // so that one a config names from now on is that config's
+        mix(acc, "found");
+    }
     return std::format("{:016x}", hash_bytes(acc));
 }
 

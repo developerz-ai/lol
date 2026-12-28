@@ -961,6 +961,194 @@ TEST_CASE("compaction: with no summary to be had, the pins and the newest messag
     CHECK(h.back().role != Role::assistant);
 }
 
+namespace {
+
+// What a compaction handed over to be kept, and where it was told to find it.
+struct Keeper {
+    std::string where = "history.txt in your scratchpad"; // empty: it could not be written
+    std::vector<std::string> agents{};
+    std::vector<Messages> replaced{};
+
+    [[nodiscard]] KeepReplaced hook() {
+        return [this](std::string agent, Messages messages) {
+            return keep(*this, std::move(agent), std::move(messages));
+        };
+    }
+
+    static asio::awaitable<std::string> keep(Keeper& self, std::string agent, Messages messages) {
+        self.agents.push_back(std::move(agent));
+        self.replaced.push_back(std::move(messages));
+        co_return self.where;
+    }
+};
+
+Compactor keeping(FakeProvider& model, Keeper& keeper) {
+    return {model, [] { return std::vector<std::string>{"cheap"}; }, "SUMMARISE", 0, keeper.hook()};
+}
+
+} // namespace
+
+TEST_CASE("summary: its head says where the messages it replaced can be read, or nothing",
+          "[agent][compact]") {
+    constexpr std::string_view kLine =
+        "What this summary replaced is word for word in history.txt in your scratchpad: grep it "
+        "for an error, a number or a decision before you do work again.";
+    Keeper keeper;
+    SECTION("they were kept") {
+    }
+    SECTION("a full disk costs the line, not the summary") {
+        keeper.where.clear();
+    }
+    FakeProvider model;
+    model.push(say("## Goal\nship it"));
+    auto history = rounds(12, std::string(4000, 'q'));
+    const auto whole = history;
+    REQUIRE(elide_old_tool_output(history) > 0);
+    const auto done = run_co(
+        [](FakeProvider& p, Keeper& k, Messages& h, const Messages& was)
+            -> asio::awaitable<std::expected<void, Failure>> {
+            auto compactor = keeping(p, k);
+            lol::provider::Request like;
+            like.agent = "worker:net";
+            const Pins pins{.goal = "THE-GOAL"};
+            co_return co_await compactor.summarise(h, like, pins, 1'500, {}, {}, was);
+        },
+        model,
+        keeper,
+        history,
+        whole);
+    REQUIRE(done);
+    const auto head = text_of(history.front());
+    CHECK(head.starts_with("Summary of the session so far (compacted):\n\n## Goal\nship it\n\n"));
+    CHECK(head.contains(kLine) == !keeper.where.empty());
+    CHECK(head.contains("scratchpad") == !keeper.where.empty());
+    CHECK(head.ends_with("Goal (still in force after compaction):\nTHE-GOAL\n"));
+
+    // Everything before the kept tail, and as it was before results were elided for this summary.
+    CHECK(keeper.agents == std::vector<std::string>{"worker:net"});
+    REQUIRE(keeper.replaced.size() == 1);
+    const auto& replaced = keeper.replaced.front();
+    REQUIRE((!replaced.empty() && replaced.size() < whole.size()));
+    CHECK(std::equal(replaced.begin(), replaced.end(), whole.begin()));
+    const auto& kept = whole[replaced.size()];
+    CHECK(std::ranges::contains(history, kept));
+    CHECK_FALSE(std::ranges::contains(replaced, kept));
+}
+
+TEST_CASE("summary: one that fails hands over nothing, as it replaces nothing",
+          "[agent][compact]") {
+    Keeper keeper;
+    FakeProvider model;
+    model.push(FakeProvider::Reply(std::unexpected(fake_error(429, "slow down"))));
+    auto history = rounds(12, std::string(4000, 'q'));
+    const auto done = run_co(
+        [](FakeProvider& p,
+           Keeper& k,
+           Messages& h) -> asio::awaitable<std::expected<void, Failure>> {
+            auto compactor = keeping(p, k);
+            co_return co_await compactor.summarise(h, "sys", Pins{}, 1'500);
+        },
+        model,
+        keeper,
+        history);
+    CHECK_FALSE(done);
+    CHECK(keeper.replaced.empty());
+}
+
+TEST_CASE("compaction: without a summary the earlier messages are gone only when nothing has them",
+          "[agent][compact]") {
+    Keeper keeper;
+    SECTION("they were kept") {
+    }
+    SECTION("they could not be") {
+        keeper.where.clear();
+    }
+    FakeProvider model;
+    auto history = rounds(12, std::string(4000, 'q'));
+    run_co(
+        [](FakeProvider& p, Keeper& k, Messages& h) -> asio::awaitable<void> {
+            auto compactor = keeping(p, k);
+            const Pins pins{.goal = "THE-GOAL"};
+            co_await compactor.pin_without_summary(h, "main", pins, 1'500, "it is down");
+        },
+        model,
+        keeper,
+        history);
+    const auto head = text_of(history.front());
+    INFO(head);
+    CHECK(head.starts_with("Compacted without a summary (it is down): the earlier messages are "));
+    CHECK(head.contains("are gone.") == keeper.where.empty());
+    CHECK(head.contains("are word for word in history.txt in your scratchpad: grep it") ==
+          !keeper.where.empty());
+    CHECK(head.contains("THE-GOAL"));
+    REQUIRE(keeper.replaced.size() == 1);
+    CHECK(text_of(keeper.replaced.front().front()) == "start");
+}
+
+TEST_CASE("agent: what a compaction replaces is handed over whole, with a summary or without",
+          "[agent][compact]") {
+    // Failure first: an old result was cut to its first line for the summary, and what was kept of
+    // it was that line.
+    const bool fails = GENERATE(false, true);
+    INFO("the summary fails: " << fails);
+    Keeper keeper;
+    FakeProvider model;
+    FakeProvider cheap;
+    FakeTools tools;
+    RecordingObserver obs;
+    TempDir dir;
+    tools.add(
+        "read",
+        [](const auto& c, const auto&) {
+            return ok(c, std::format("first line\nBODY {}\n{}", c.id, std::string(4'000, 'r')));
+        },
+        true);
+    for (int i = 0; i < 14; ++i) { // the oldest are past what an elision keeps
+        model.push(calls({call(std::format("r{}", i), "read", {{"path", std::to_string(i)}})}));
+    }
+    model.push(say("done"));
+    cheap.respond([fails](const auto&) {
+        return fails ? FakeProvider::Reply(std::unexpected(fake_error(503, "down")))
+                     : FakeProvider::Reply(say("the summary"));
+    });
+    Messages after;
+    run_async([&](auto ex) {
+        return [](auto ex2,
+                  FakeProvider& m,
+                  FakeProvider& c,
+                  Keeper& k,
+                  FakeTools& t,
+                  RecordingObserver& o,
+                  TempDir& d,
+                  Messages& h) -> asio::awaitable<void> {
+            auto compactor = keeping(c, k);
+            AgentSpec spec;
+            spec.models = {"main"};
+            spec.window = 14'000;
+            spec.max_tokens = 2'000;
+            Agent agent(
+                ex2,
+                spec,
+                Services{m, t, o, d.path(), d.path(), nullptr, nullptr, &compactor, nullptr});
+            (void)co_await agent.run("read them");
+            h = agent.history();
+        }(ex, model, cheap, keeper, tools, obs, dir, after);
+    });
+    REQUIRE_FALSE(keeper.replaced.empty());
+    CHECK(keeper.agents.front() == "main");
+    CHECK(text_of(after.front()).contains("history.txt in your scratchpad"));
+    std::size_t results = 0;
+    for (const auto& message : keeper.replaced.front()) {
+        for (const auto& part : message.parts) {
+            if (const auto* r = std::get_if<lol::provider::ToolResult>(&part)) {
+                ++results;
+                CHECK(r->content.contains("BODY " + r->call_id));
+            }
+        }
+    }
+    CHECK(results > 0);
+}
+
 TEST_CASE("agent: a compaction that fails never ends the run", "[agent][compact]") {
     FakeProvider model;
     FakeProvider cheap;

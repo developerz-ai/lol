@@ -2,6 +2,7 @@
 
 #include "lol/tools/fs.hpp"
 #include "lol/tools/mcp/http.hpp"
+#include "lol/tools/process.hpp"
 
 #include <fcntl.h>
 #include <unistd.h>
@@ -44,6 +45,8 @@ enum class State : std::uint8_t { idle, connecting, ready, down };
 
 constexpr std::chrono::milliseconds kRefreshGap{1000}; // list_changed: one tools/list a second
 
+constexpr std::string_view kUlsp = "ulsp"; // the program, and what it calls itself
+
 } // namespace
 
 struct Manager::Impl : std::enable_shared_from_this<Manager::Impl> {
@@ -72,7 +75,9 @@ struct Manager::Impl : std::enable_shared_from_this<Manager::Impl> {
         std::shared_ptr<asio::steady_timer> predecessor_closed;
         bool refreshing = false;
         bool refresh_pending = false;
-        int watchers = 0; // calls that will read this server's state once its dial ends
+        int watchers = 0;     // calls that will read this server's state once its dial ends
+        bool awaited = false; // the agent asked for it since the last dial ended
+        std::string says;     // the name it gave itself at the last handshake
     };
 
     // A call that reads a server's state after its dial: while one does, the server coming up is
@@ -81,6 +86,7 @@ struct Manager::Impl : std::enable_shared_from_this<Manager::Impl> {
     public:
         Watch(Impl& impl, Server& s) : impl_(&impl), name_(s.config.name), entry_(s.entry) {
             ++s.watchers;
+            s.awaited = true;
         }
 
         Watch(const Watch&) = delete;
@@ -108,7 +114,9 @@ struct Manager::Impl : std::enable_shared_from_this<Manager::Impl> {
             if (const auto it = impl_->servers.find(name_); it != impl_->servers.end() &&
                                                             it->second.entry == entry_ &&
                                                             it->second.watchers > 0) {
-                --it->second.watchers;
+                auto& s = it->second;
+                --s.watchers;
+                s.awaited = s.awaited && s.connecting; // else its state was the answer
             }
             impl_ = nullptr;
         }
@@ -306,8 +314,10 @@ struct Manager::Impl : std::enable_shared_from_this<Manager::Impl> {
             if (!self->stopped && it != self->servers.end() && it->second.gen == gen) {
                 auto& s = it->second;
                 s.connecting = false;
+                const bool awaited = std::exchange(s.awaited, false);
                 if (hs) {
                     keep = true;
+                    s.says = std::move(hs->server_name);
                     s.state = State::ready;
                     s.reason.clear();
                     s.tools = std::move(hs->tools);
@@ -318,7 +328,7 @@ struct Manager::Impl : std::enable_shared_from_this<Manager::Impl> {
                     if (self->cache != nullptr) {
                         self->cache->put(s.hash, serialize_tools(s.tools));
                     }
-                    if (s.watchers == 0 && self->on_up) {
+                    if (s.watchers == 0 && awaited && self->on_up) {
                         tell = self->on_up;
                         news = std::format("mcp server {} is up: its tools are callable via mcp",
                                            s.id);
@@ -753,12 +763,61 @@ struct Manager::Impl : std::enable_shared_from_this<Manager::Impl> {
         co_return out;
     }
 
+    // The server code_server() asks (caller holds mu). `on_path`: there is a ulsp for a shell line.
+    Server* ulsp_locked(bool on_path) {
+        for (auto& [name, s] : servers) {
+            if (s.state == State::ready && s.says == kUlsp) {
+                return &s;
+            }
+        }
+        for (auto& [name, s] : servers) {
+            const auto how = runs_ulsp(s.config);
+            if (s.config.skip_reason.empty() && (s.says.empty() || s.says == kUlsp) &&
+                (how == RunsUlsp::program || (how == RunsUlsp::shell && on_path))) {
+                return &s;
+            }
+        }
+        return nullptr;
+    }
+
+    static asio::awaitable<std::expected<std::optional<CodeServer>, std::string>>
+    do_code_server(std::shared_ptr<Impl> self, Clock::time_point until) {
+        const bool on_path = !find_program(kUlsp).empty();
+        std::string name;
+        Pending pending;
+        {
+            const std::scoped_lock lock(self->mu);
+            auto* s = self->stopped ? nullptr : self->ulsp_locked(on_path);
+            if (s == nullptr) {
+                co_return std::nullopt;
+            }
+            name = s->config.name;
+            (void)self->want_connect(*s, pending);
+        }
+        self->spawn(pending);
+        co_await self->wait_connect(name, until);
+        const std::scoped_lock lock(self->mu);
+        const auto it = self->servers.find(name);
+        if (it == self->servers.end()) {
+            co_return std::nullopt;
+        }
+        const auto& s = it->second;
+        if (s.state == State::connecting) {
+            co_return std::unexpected(std::string("still starting"));
+        }
+        if (s.state != State::ready) {
+            co_return std::unexpected(self->state_of(s));
+        }
+        co_return CodeServer{.id = s.id, .tools = s.tools};
+    }
+
     static asio::awaitable<std::expected<json::value, std::string>>
     do_call(std::shared_ptr<Impl> self,
             std::string id,
             std::string tool,
             json::object args,
-            Tier tier) {
+            Tier tier,
+            Clock::time_point until) {
         std::string name;
         std::shared_ptr<Client> client;
         // A server that died while idle is dialled again before anything is sent: nothing of this
@@ -783,7 +842,8 @@ struct Manager::Impl : std::enable_shared_from_this<Manager::Impl> {
             }
             self->spawn(pending);
             if (wait) {
-                co_await self->wait_connect(name);
+                co_await self->wait_connect(
+                    name, std::min(until, Clock::now() + self->options.connect_deadline));
             }
             const std::scoped_lock lock(self->mu);
             watch->release_locked();
@@ -810,8 +870,8 @@ struct Manager::Impl : std::enable_shared_from_this<Manager::Impl> {
             }
         }
         // Never retried: a call that may have taken effect is not repeated by lol.
-        auto r =
-            co_await client->call(tool, std::move(args), Clock::now() + self->options.call_timeout);
+        auto r = co_await client->call(
+            tool, std::move(args), std::min(until, Clock::now() + self->options.call_timeout));
         if (r) {
             co_return std::move(*r);
         }
@@ -890,6 +950,21 @@ void Manager::reconcile(std::vector<ServerConfig> servers) {
 }
 
 void Manager::start(ParseResult config) {
+    const auto is_one = [](const ServerConfig& c) {
+        return c.name == kUlsp || runs_ulsp(c) != RunsUlsp::no;
+    };
+    if (!impl_->options.ulsp.empty() && !config.ulsp_off &&
+        std::ranges::none_of(config.servers, is_one)) {
+        config.servers.push_back(ServerConfig{.name = std::string(kUlsp),
+                                              .command = impl_->options.ulsp.string(),
+                                              .args = {"serve", "--mcp"},
+                                              .env = {},
+                                              .url = {},
+                                              .headers = {},
+                                              .source = {},
+                                              .skip_reason = {},
+                                              .found = true});
+    }
     {
         const std::scoped_lock lock(impl_->mu);
         impl_->load_errors = std::move(config.errors);
@@ -918,7 +993,8 @@ bool Manager::reload_if_changed(FileWatch& watch, const EnvLookup& env) {
 std::vector<std::string> Manager::status() const {
     const std::scoped_lock lock(impl_->mu);
     std::vector<std::string> out;
-    for (const auto& [name, s] : impl_->servers) {
+    for (const auto& [config_name, s] : impl_->servers) {
+        const auto name = config_name + (s.config.found ? " (found on PATH)" : "");
         switch (s.state) {
         case State::ready:
             out.push_back(std::format("{}: {} tools", name, s.tools.size()));
@@ -958,6 +1034,10 @@ bool Manager::settled() const {
 std::vector<ServerRef> Manager::servers() const {
     const std::scoped_lock lock(impl_->mu);
     std::vector<ServerRef> out;
+    if (std::ranges::all_of(impl_->servers,
+                            [](const auto& kv) { return kv.second.config.found; })) {
+        return out;
+    }
     for (const auto& [name, s] : impl_->servers) {
         out.push_back(ServerRef{.id = s.id, .label = name});
     }
@@ -975,11 +1055,17 @@ asio::awaitable<Manager::Found> Manager::find(std::string id, std::string tool) 
         impl_->strand, Impl::do_find(impl_, std::move(id), std::move(tool)), asio::use_awaitable);
 }
 
-asio::awaitable<std::expected<json::value, std::string>>
-Manager::call(std::string id, std::string tool, json::object args, Tier tier) {
+asio::awaitable<std::expected<std::optional<Manager::CodeServer>, std::string>>
+Manager::code_server(Clock::time_point until) {
+    co_return co_await asio::co_spawn(
+        impl_->strand, Impl::do_code_server(impl_, until), asio::use_awaitable);
+}
+
+asio::awaitable<std::expected<json::value, std::string>> Manager::call(
+    std::string id, std::string tool, json::object args, Tier tier, Clock::time_point until) {
     co_return co_await asio::co_spawn(
         impl_->strand,
-        Impl::do_call(impl_, std::move(id), std::move(tool), std::move(args), tier),
+        Impl::do_call(impl_, std::move(id), std::move(tool), std::move(args), tier, until),
         asio::use_awaitable);
 }
 

@@ -1,0 +1,21 @@
+status: ok
+summary: 42 matches for "Manager"; showing 1-14
+index: epoch 14 · pending 0 files
+
+#67418c class lol::tools::mcp::Manager src/lol/tools/mcp/manager.hpp:71  class Manager
+#48ed5e class lol::tools::mcp::Manager src/lol/tools/mcp/gateway.hpp:10  class Manager
+#c8e004 method lol::tools::mcp::Manager::Manager src/lol/tools/mcp/manager.cpp:841  Manager::Manager(const asio::any_io_executor& executor, ManagerOptions options, CatalogCache* cache, web::Http* http) : impl_(std::make_shared<Impl>(executor, std::move(options), cache, http))
+#2e8346 method lol::tools::mcp::Manager::Manager src/lol/tools/mcp/manager.hpp:74  Manager(const boost::asio::any_io_executor& executor,
+#739075 method lol::tools::mcp::Manager::Manager src/lol/tools/mcp/manager.hpp:78  Manager(const Manager&) = delete;
+#a59310 method lol::tools::mcp::Manager::Manager src/lol/tools/mcp/manager.hpp:80  Manager(Manager&&) = delete;
+#e1b647 method lol::tools::mcp::Manager::~Manager src/lol/tools/mcp/manager.cpp:848  Manager::~Manager()
+#c26d54 field lol::tools::mcp::Gateway::manager src/lol/tools/mcp/gateway.cpp:183  Manager& manager;
+#ea16e4 field lol::update::package_manager_of::Prefix::manager src/lol/update/replace.cpp:146  std::string_view manager;
+#200d5f field Surface::manager tests/tools_surface_test.cpp:52  mcp::Manager manager{io.get_executor(), mcp::ManagerOptions{}, nullptr, nullptr};
+#aef16b struct lol::tools::mcp::ManagerOptions src/lol/tools/mcp/manager.hpp:53  struct ManagerOptions
+#e65299 function lol::update::package_manager_of src/lol/update/replace.cpp:143  std::optional<std::string_view> package_manager_of(const fs::path& exe)
+#470af3 function lol::update::package_manager_of src/lol/update/replace.hpp:23  package_manager_of(const std::filesystem::path& exe)
+#08a8e9 function mcp manager: handles keep results for the session tests/mcp_manager_test.cpp:219  TEST_CASE("mcp manager: handles keep results for the session", "[tools][mcp]")
+
+next: search {"query":"Manager","limit":14,"cursor":"p14"}
+next: symbol {"handle":"#67418c"}

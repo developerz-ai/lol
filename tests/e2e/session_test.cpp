@@ -410,6 +410,53 @@ TEST_CASE("session: quitting while paused is a run the next lol finds paused", "
     CHECK(here->front().status == "paused");
 }
 
+TEST_CASE("session: a resume without a word adds nothing to the goal", "[app][e2e]") {
+    // Failure first: each `lol -c -p` put an empty "The user added:" into the goal.
+    const ScriptedModel::Turn sleeps{Call{"t", "bash", R"({"command":"exec sleep 60"})"}};
+    EscOnBash esc{"main"};
+    const Rig r({sleeps, sleeps, sleeps, {report("finished")}});
+    {
+        const auto session = open_session(r.repo.root(), &esc);
+        esc.session = session.get();
+        REQUIRE(session->run_line("/goal THE-GOAL").paused);
+        esc.session = nullptr;
+    }
+    cli::Run again;
+    again.resume = "last";
+    for (const auto* line : {"", " \n"}) {
+        const auto session = open_session(r.repo.root(), &esc, again);
+        esc.session = session.get();
+        REQUIRE(session->run_line(line).paused);
+        CHECK(session->unfinished().value_or(app::Unfinished{}).goal == "THE-GOAL");
+        esc.session = nullptr;
+    }
+    CHECK(r.requests_with("The user add") == 0); // "added", nor "adds"
+    const auto session = open_session(r.repo.root(), nullptr, again);
+    CHECK(session->run_line("one word").exit == app::Exit::done);
+    CHECK(r.requests_with("The user added: one word") >= 1);
+}
+
+TEST_CASE("session: a new worker is told what the plan of the goal has learned", "[app][e2e]") {
+    constexpr std::string_view kPlan = "docs/plans/2026/12/28/101-x";
+    Rig r({{Call{"t",
+                 "task",
+                 R"({"role":"worker","files_owned":["src/**"],"prompt":"WORK-MARK","why":"x"})"}},
+           {report("finished")}});
+    r.model.agent("WORK-MARK", {{Say{"Status: done"}}});
+    std::filesystem::create_directories(r.repo.root() / kPlan);
+    std::ofstream(r.repo.root() / kPlan / "status.yml")
+        << "status: building\nworks:\n  - ONE-BUILD\ntried_failed:\n  - LOCK-PER-FILE\n";
+    const auto session = open_session(r.repo.root());
+    CHECK(session->run_line(std::format("/goal execute {}", kPlan)).exit == app::Exit::done);
+    const auto asked = r.provider->requests();
+    const auto worker = std::ranges::find_if(asked, [](const HttpRequest& q) {
+        return q.body.contains("agent on a team run by a coordinator");
+    });
+    REQUIRE(worker != asked.end());
+    CHECK(worker->body.contains("Tried and failed:\\n- LOCK-PER-FILE"));
+    CHECK(worker->body.contains("- ONE-BUILD"));
+}
+
 TEST_CASE("session: of two open in one repo, the empty one leaves the other alone", "[app][e2e]") {
     const Rig r({{report("first")}, {report("second")}});
     auto talk = open_session(r.repo.root());

@@ -1,0 +1,199 @@
+#include "lol/app/headless_link.hpp"
+
+#include "lol/agent/commands.hpp"
+#include "lol/agent/history.hpp"
+#include "lol/app/help.hpp"
+#include "lol/app/run_board.hpp"
+#include "lol/app/session.hpp"
+#include "lol/ui/repl.hpp"
+#include "lol/ui/report.hpp"
+#include "lol/ui/status.hpp"
+
+#include <cstddef>
+#include <format>
+#include <ranges>
+#include <string>
+#include <utility>
+#include <variant>
+#include <vector>
+
+namespace lol::app {
+
+namespace {
+
+// Lines that main has not read yet. While a command of an hour runs it reads none: a program that
+// writes on and on is held off by the FIFO then, and not kept in memory.
+constexpr std::size_t kUnreadMax = 32;
+constexpr std::size_t kQuotedMax = 80; // of a line, where lol says what became of it
+
+} // namespace
+
+HeadlessLink::HeadlessLink(Link& link, Session& session, RunBoard& board)
+    : link_(link), session_(session), board_(board) {
+    link_.scrub_with([&session](std::string_view text) { return session.scrubber().scrub(text); });
+}
+
+HeadlessLink::~HeadlessLink() {
+    link_.on_waiting({});
+    link_.cut();
+}
+
+void HeadlessLink::begin(const std::string& line, bool adds) {
+    const auto open = adds ? session_.unfinished() : std::nullopt;
+    {
+        const std::scoped_lock lock(state_mutex_);
+        goal_ = open ? open->goal : line;
+        started_at_ = std::chrono::system_clock::now();
+        if (open && open->started_at > 0) {
+            started_at_ = std::chrono::system_clock::time_point{
+                std::chrono::duration_cast<std::chrono::system_clock::duration>(
+                    std::chrono::nanoseconds{open->started_at})};
+        }
+        end_.reset();
+        tell_locked();
+    }
+    link_.on_waiting([this] {
+        const std::scoped_lock lock(lines_mutex_);
+        hear_locked();
+    });
+}
+
+void HeadlessLink::tick() {
+    {
+        const std::scoped_lock lock(lines_mutex_);
+        hear_locked();
+    }
+    const std::scoped_lock lock(state_mutex_);
+    tell_locked();
+}
+
+void HeadlessLink::pulse(const JsonEvents::Pulse& pulse) {
+    link_.pulse(pulse);
+}
+
+void HeadlessLink::tell_locked() {
+    const auto view = board_.view(session_.ledger().totals(), std::nullopt);
+    LinkNow now{.cwd = session_.cwd().string(),
+                .model = session_.model(),
+                .state = RunState::working,
+                .goal = goal_,
+                .started_at = started_at_,
+                .todo = board_.todo(),
+                .prs = board_.pull_requests(),
+                .numbers = status_of(view),
+                .works = !end_};
+    if (end_) {
+        now.state = end_->state;
+        now.reason = end_->reason;
+        now.ask = end_->ask;
+    } else if (!view.resumes_at.empty()) {
+        now.state = RunState::parked;
+        now.reason = "resumes " + view.resumes_at;
+    } else if (!view.waits_for.empty()) {
+        now.state = RunState::parked;
+        now.reason = "waiting for " + view.waits_for;
+    }
+    link_.now(std::move(now), view.elapsed);
+}
+
+void HeadlessLink::ended(End end, std::string_view report) {
+    link_.on_waiting({});
+    {
+        const std::scoped_lock lock(lines_mutex_);
+        hear_locked(); // what came since the link's thread last looked
+    }
+    const auto state = end.state;
+    const auto measured = board_.report({}, session_.ledger().totals());
+    {
+        const std::scoped_lock lock(state_mutex_);
+        end_ = std::move(end);
+        tell_locked(); // its last list and numbers stand before its end
+    }
+    const bool ran = measured.tokens > 0 || !measured.changed.empty();
+    link_.ended(state, report, ran ? &measured : nullptr);
+}
+
+// --- `in` ---------------------------------------------------------------------------------------
+
+void HeadlessLink::hear_locked() {
+    while (over_ || session_.queued() < kUnreadMax) {
+        const auto input = link_.take();
+        if (!input) {
+            return;
+        }
+        if (const auto* const line = std::get_if<Link::Line>(&*input); line != nullptr && over_) {
+            link_.on_notice(std::format("not kept: {}: the run is over, and lol leaves",
+                                        agent::first_line(line->text, kQuotedMax)));
+        } else if (line != nullptr) {
+            enter(line->text);
+        } else if (std::holds_alternative<Link::Answer>(*input)) {
+            link_.on_notice("an answer came through LOL_LINK, and no question waits for one: "
+                            "ignored (lol -p ends with exit 4 when it has to ask)");
+        } else if (const auto* const refused = std::get_if<Link::Refused>(&*input)) {
+            link_.on_notice("LOL_LINK: " + refused->why);
+        } else {
+            stopped_ = true;
+            session_.cancel();
+        }
+    }
+}
+
+// As the desk takes one while a run works. What needs a prompt or a screen has none here.
+void HeadlessLink::enter(std::string_view text) {
+    using K = ui::Input::Kind;
+    const auto agents = session_.agents();
+    const auto commands = command_list(session_.file_commands());
+    const auto input = ui::classify(text, agents, commands);
+    switch (input.kind) {
+    case K::command:
+    case K::shell:
+        link_.on_notice(std::format("not run: {}: lol -p has no prompt for a command; it takes "
+                                    "words, `@<agent> <words>` and an esc",
+                                    agent::first_line(text, kQuotedMax)));
+        return;
+    case K::mention:
+        link_.say(text);
+        if (const auto sent = session_.mail(input.name, input.text); !sent) {
+            link_.on_notice(sent.error());
+        }
+        return;
+    case K::prompt:
+        break;
+    }
+    if (input.text.empty()) {
+        return;
+    }
+    link_.say(input.text);
+    const auto& root = session_.repo_root().empty() ? session_.cwd() : session_.repo_root();
+    auto said = agent::attach_files(input.text, root);
+    if (!said) {
+        link_.on_notice("not attached: " + said.error());
+    }
+    session_.queue(said ? std::move(*said) : input.text, input.text);
+}
+
+void HeadlessLink::close() {
+    std::vector<std::string> unread; // the newest first
+    {
+        const std::scoped_lock lock(lines_mutex_);
+        hear_locked();
+        over_ = true;
+        while (auto line = session_.recall()) {
+            unread.push_back(std::move(*line));
+        }
+    }
+    if (unread.empty()) {
+        return;
+    }
+    std::string text = "The user typed this just before lol ended. Nothing has acted on it yet:";
+    for (const auto& line : unread | std::views::reverse) {
+        text += "\n\n" + line;
+    }
+    const bool kept = session_.add_context(std::move(text));
+    for (const auto& line : unread | std::views::reverse) {
+        link_.on_notice(std::format(
+            "{}: {}", kept ? "kept for lol -c" : "not kept", agent::first_line(line, kQuotedMax)));
+    }
+}
+
+} // namespace lol::app

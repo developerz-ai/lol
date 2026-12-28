@@ -108,6 +108,10 @@ struct Services {
     // Do the run's checks pass on the files as they are now, some of which it changed and no commit
     // holds? Asked after kQuietSteps without an edit. Unset: nobody knows, and nothing is said.
     std::function<boost::asio::awaitable<bool>()> proven{};
+    // The cached part of its system prompt from a summary on, asked at each one: the history that
+    // told the agent what changed in it since is gone then. Unset or empty: it stays as it is. No
+    // Esc reaches it, and it does not throw: what it answers is what the agent goes on behind.
+    std::function<boost::asio::awaitable<std::string>()> system{};
 };
 
 // From here (in % of the compaction threshold; of the window when off) the agent is told, once
@@ -216,6 +220,12 @@ public:
     news(Since since, std::optional<std::chrono::milliseconds> at_most = std::nullopt);
     // Is any of that still at work? After a news() that came back empty: it did not end in time.
     [[nodiscard]] bool awaits(Since since) const;
+    // The same for the end of a run, whatever its last words were: waits for what its merges
+    // started on their base branches, a deploy, as long as each may take. True: one turned red, or
+    // somebody wrote meanwhile.
+    [[nodiscard]] boost::asio::awaitable<bool> landed();
+    // Would landed() wait now?
+    [[nodiscard]] bool landing() const;
 
     // Esc: aborts the in-flight model stream and tool calls; safe from any thread.
     void cancel();
@@ -283,7 +293,7 @@ private:
     // The history was rewritten from `before` tokens to what it has now: what was remembered of
     // where its results stand, and of which calls said nothing new, no longer holds. `summarised`:
     // a summary stands for its older messages.
-    void rewritten(std::int64_t before, bool summarised);
+    boost::asio::awaitable<void> rewritten(std::int64_t before, bool summarised);
     boost::asio::awaitable<Pins> gather_pins();
     // Before each request: what changed on disk, what background work said, and the context note,
     // on the message the request ends with.
@@ -316,7 +326,7 @@ private:
     // After end_turn: the mail and reminders to go on with. Waits for them while something that
     // will report still runs (docs/idea/03 § Waiting); empty = the turn is over. A background agent
     // always holds it; a `pr` wait, which ends by itself, and a command only if asked.
-    enum class Hold : std::uint8_t { agents, what_ends, all };
+    enum class Hold : std::uint8_t { agents, merged, what_ends, all };
     boost::asio::awaitable<std::vector<std::string>> wait_for_news(
         Hold hold,
         Since since,
@@ -324,6 +334,11 @@ private:
     [[nodiscard]] std::vector<std::string> collect_news();
     boost::asio::awaitable<bool> take_news(Since since,
                                            std::chrono::steady_clock::time_point until);
+    boost::asio::awaitable<bool> take_landed();
+    // wait_for_news() behind a whole report. What has nothing to add to that is told with the next
+    // request, whichever agent makes it: it goes to `later`.
+    boost::asio::awaitable<std::vector<std::string>>
+    news_behind_report(Hold hold, std::vector<std::string>& later);
     boost::asio::awaitable<TurnEnd> run_on_strand(std::string user_text);
     // Model and tools in turn until the turn ends; what it reports on the way goes into `report`.
     boost::asio::awaitable<TurnEnd> take_turns(Report& report);

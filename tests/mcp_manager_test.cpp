@@ -866,3 +866,85 @@ TEST_CASE("mcp manager: a server that never connects is given up after 6 tries",
     CHECK(has_line(m.status(), "broken: not connected"));
     CHECK(state().find("gave up") == std::string::npos);
 }
+
+TEST_CASE("mcp manager: the ulsp on PATH is a server when no config has one, and is off with it",
+          "[tools][mcp]") {
+    lol::test::ToolHarness h;
+    auto options = fast_options();
+    options.ulsp = "/opt/bin/ulsp";
+    Manager m(h.io.get_executor(), options, nullptr, nullptr);
+    const auto shown = [&](std::vector<ServerConfig> servers, bool off = false) {
+        ParseResult config;
+        config.servers = std::move(servers);
+        config.ulsp_off = off;
+        m.start(std::move(config));
+        REQUIRE(lol::test::run_until(h.io, [&m] { return m.settled(); }));
+        return m.status();
+    };
+    ServerConfig db;
+    db.name = "db";
+    db.command = "db";
+    ServerConfig graph;
+    graph.name = "graph";
+    graph.command = "ulsp";
+
+    CHECK(shown({}) == std::vector<std::string>{"ulsp (found on PATH): not connected"});
+    // Alone it brings no `mcp` tool: that one is offered while there are servers.
+    CHECK(m.servers().empty());
+
+    CHECK(shown({db}) ==
+          std::vector<std::string>{"db: not connected", "ulsp (found on PATH): not connected"});
+    CHECK(m.servers().size() == 2);
+
+    CHECK(shown({graph}) == std::vector<std::string>{"graph: not connected"}); // the user's own
+    CHECK(m.servers().size() == 1);
+    CHECK(shown({}, true).empty()); // switched off
+}
+
+TEST_CASE("mcp manager: grep's ulsp is one that says so, or one whose command runs it",
+          "[tools][mcp][concurrency]") {
+    if (lol::test::python3().empty()) {
+        SKIP("python3 not installed");
+    }
+    lol::test::ToolHarness h;
+    const lol::test::FakeUlsp ulsp(h.pad.path());
+    Manager m(h.io.get_executor(), fast_options(), nullptr, nullptr);
+    const auto serve = [&](std::vector<ServerConfig> servers) {
+        m.reconcile(std::move(servers));
+        REQUIRE(lol::test::run_until(h.io, [&m] { return m.settled(); }));
+    };
+    const auto id = [&]() -> std::string {
+        const auto r = lol::test::run(h.io, m.code_server(Clock::now() + 10s));
+        REQUIRE(r);
+        return *r ? (*r)->id : "";
+    };
+    const auto starts = [&ulsp] { return ulsp.calls().size(); };
+
+    // Behind a name and a command that say nothing it is known once somebody has connected it.
+    auto wrapped = ulsp.config("graph");
+    wrapped.command = "/bin/sh";
+    wrapped.args = {(h.pad.path() / "ulsp").string()};
+    serve({fake_stdio("other"), wrapped});
+    CHECK(id().empty());
+    CHECK(starts() == 0); // nothing was dialled to find out
+    CHECK(listed_one(h, m, "graph").state == "ready");
+    CHECK(id() == "graph");
+    CHECK(starts() == 1);
+
+    // A shell line that runs it from PATH counts where PATH has it: else it may go and fetch one.
+    auto line = ulsp.config("line");
+    line.command = "sh";
+    line.args = {"-c", "command -v ulsp >/dev/null && exec ulsp serve --mcp; exit 1"};
+    line.env = {{"PATH", h.pad.path().string() + ":/usr/bin:/bin"}};
+    serve({line});
+    {
+        const lol::test::ScopedEnv path({{"PATH", "/nowhere"}});
+        CHECK(id().empty());
+        CHECK(starts() == 1);
+    }
+    const auto with = h.pad.path().string() + ":/usr/bin:/bin";
+    const lol::test::ScopedEnv path({{"PATH", with.c_str()}});
+    CHECK(id() == "line");
+    CHECK(starts() == 2);
+    lol::test::run(h.io, m.shutdown());
+}

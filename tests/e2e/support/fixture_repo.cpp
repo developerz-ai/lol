@@ -22,7 +22,8 @@ std::filesystem::path fixtures_dir() {
 }
 
 // The fixtures' own programs (a `gh` that is not logged in), then the developer's PATH less the
-// directories with a `heavy`: lol would queue the tests' commands in the real machine's ledger.
+// directories with a `heavy`, as lol would queue the tests' commands in the real machine's ledger,
+// or a `ulsp`, as it would index the tests' repositories in the user's cache.
 std::string hermetic_path() {
     const char* path = std::getenv("PATH"); // NOLINT(concurrency-mt-unsafe): no Session is open
     std::string out = (fixtures_dir() / "bin").string();
@@ -30,7 +31,10 @@ std::string hermetic_path() {
          std::views::split(std::string_view{path ? path : "/usr/bin:/bin"}, ':')) {
         const std::string_view dir{part};
         std::error_code ec;
-        if (!std::filesystem::exists(std::filesystem::path{dir} / "heavy", ec)) {
+        const auto has = [&](const char* program) {
+            return std::filesystem::exists(std::filesystem::path{dir} / program, ec);
+        };
+        if (!has("heavy") && !has("ulsp")) {
             out += ':';
             out += dir;
         }

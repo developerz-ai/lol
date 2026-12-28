@@ -9,6 +9,7 @@
 #include <boost/asio/any_io_executor.hpp>
 #include <boost/asio/awaitable.hpp>
 
+#include <chrono>
 #include <cstdint>
 #include <expected>
 #include <filesystem>
@@ -43,19 +44,41 @@ public:
     // it has pushed. Letting go calls the waker too, so whoever waits looks again.
     // `ends`: it ends by itself (a `pr` wait); a command may be a server.
     [[nodiscard]] static std::shared_ptr<void> expect(std::shared_ptr<Reminders> self, bool ends);
+
+    // What a merge started on its base branch: beside a turn it counts as a command does, and the
+    // end of a run waits for it, until then at most. From then on it counts as let go, and nobody
+    // is called: whoever waits looks again at that time.
+    struct Merged {
+        std::string what; // in words for the user who waits with it
+        std::chrono::steady_clock::time_point until;
+    };
+
+    [[nodiscard]] static std::shared_ptr<void> expect_merged(std::shared_ptr<Reminders> self,
+                                                             Merged merged);
     // Every expect() from now on is numbered from here.
     [[nodiscard]] std::uint64_t mark() const;
     // How many of those numbered `since` or later are still held: of what ends by itself, or all.
-    enum class Work : std::uint8_t { that_ends, any };
+    enum class Work : std::uint8_t { that_ends, merged, any };
     [[nodiscard]] std::size_t expected(std::uint64_t since, Work work) const;
+    // The newest expect_merged() of those; empty when none is held.
+    [[nodiscard]] std::optional<Merged> merged(std::uint64_t since) const;
+    // Was there one, whatever became of it?
+    [[nodiscard]] bool had_merged(std::uint64_t since) const;
 
 private:
+    struct Expected {
+        Work work = Work::any; // any: a command, which may never end
+        Merged merged{.what = {}, .until = std::chrono::steady_clock::time_point::max()};
+    };
+
+    [[nodiscard]] static std::shared_ptr<void> hold(std::shared_ptr<Reminders> self, Expected why);
     void release(std::uint64_t number);
 
     mutable std::mutex mutex_;
     std::vector<std::string> pending_;
-    std::map<std::uint64_t, bool> expected_; // number → it ends by itself
+    std::map<std::uint64_t, Expected> expected_; // by number
     std::uint64_t next_ = 0;
+    std::uint64_t merges_end_ = 0; // one past the number of the newest expect_merged()
     std::function<void()> waker_;
 };
 

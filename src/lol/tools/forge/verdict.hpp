@@ -38,7 +38,13 @@ enum class Verdict : std::uint8_t {
 
 [[nodiscard]] std::string_view to_string(Verdict v) noexcept;
 
-enum class CheckState : std::uint8_t { pending, success, failure, skipped };
+enum class CheckState : std::uint8_t {
+    pending,
+    success,
+    failure,
+    skipped,
+    refused, // failed, and says that its own quota is used up: not a word about the change
+};
 
 struct Check {
     std::string name;
@@ -62,6 +68,13 @@ struct Check {
 // earlier one: only the newest per name, workflow, event and app stays. The rollup can hold both.
 // Two jobs of one workflow run that share a name both stay: GitHub names no attempt.
 void drop_superseded(std::vector<Check>& checks);
+
+struct PrFacts;
+
+// A review app that has no quota left fails its check, and no push mends that: such a check becomes
+// `refused`. Never a job of a workflow, nor another app's (a CI service out of credits ran no
+// test).
+void set_refused_apart(PrFacts& facts);
 
 // A workflow run on the head that is not over.
 struct OpenRun {
@@ -90,10 +103,12 @@ struct PrFacts {
     std::string head_sha;
     std::string base_ref;    // the branch it merges into
     std::string head_ref;    // the branch it merges from
+    std::string merge_sha;   // the commit it became on its base, once merged
     std::string mergeable;   // MERGEABLE, CONFLICTING, UNKNOWN
     std::string merge_state; // mergeStateStatus: CLEAN, BEHIND, BLOCKED, DIRTY, DRAFT, …
     std::string review_decision;
     std::optional<TimePoint> opened;
+    std::optional<TimePoint> merged;
     std::optional<TimePoint> head_committed;
     std::optional<TimePoint>
         head_seen; // when lol first saw this head; the stall clocks run from it
@@ -104,7 +119,8 @@ struct PrFacts {
     std::vector<std::string> bots_here; // every bot that reviewed or commented on the PR
     std::vector<std::pair<std::string, std::string>> refusals; // bot → how it said it will not
     std::set<std::string> outside;                             // who said something outside threads
-    std::vector<Unanswered> unanswered;                        // of the whole conversation
+    std::set<std::string> reviewers;     // bots that reviewed the PR, or wrote that they will not
+    std::vector<Unanswered> unanswered;  // of the whole conversation
     std::vector<std::string> changes_by; // whose latest review requests changes
     std::vector<std::string> unapproved; // workflows that wait for a maintainer to allow them
     std::string dropped; // the merge queue's last drop, in words; empty: none, or an earlier head's
@@ -123,6 +139,8 @@ struct PrFacts {
     bool merge_queue = false; // the base has a merge queue: it builds on the base's tip itself
     bool queued = false;      // this PR is in it
     bool draft = false;
+    // Of an open PR: the base's tip has no check and no status, so a push there starts none.
+    bool base_unchecked = false;
     bool has_workflows = false;     // the default branch has one, or the PR adds one
     bool workflow_seen = false;     // the head has a workflow run, over or not
     bool checks_incomplete = false; // more contexts than the first page held (fetch_status pages)
@@ -151,6 +169,9 @@ inline constexpr int kLastRound = 3; // from here on only what breaks normal use
 // The pullRequest object of the status GraphQL query → facts. Missing optional branches are fine;
 // a response without a pullRequest is an error.
 [[nodiscard]] std::expected<PrFacts, std::string> facts_from_json(const boost::json::value& pr);
+
+// What a Commit of the GraphQL answer says about its checks and workflow runs, added to `facts`.
+void read_commit(const boost::json::value& commit, PrFacts& facts);
 
 // One statusCheckRollup context (a CheckRun or a StatusContext) as a Check.
 [[nodiscard]] Check check_from_json(const boost::json::value& node);

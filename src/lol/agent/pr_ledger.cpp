@@ -167,7 +167,8 @@ void PrLedger::upsert(const PrEntry& entry) {
         e.review_round = std::max(e.review_round, entry.review_round);
         union_into(e.dependents, entry.dependents);
         union_into(e.reviews, entry.reviews);
-        if (!was_merged && e.state == "merged" && on_merged_) {
+        if (!was_merged && e.state == "merged") {
+            e.merged_here = std::chrono::steady_clock::now();
             notify = on_merged_;
             merged_now = e;
         }

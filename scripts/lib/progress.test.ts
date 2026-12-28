@@ -46,15 +46,30 @@ describe('on a terminal', () => {
 });
 
 describe('without a terminal', () => {
-  test('a quick step says nothing; a slow one says once where to look', () => {
+  test('a quick step says nothing; a slow one says how far it is after 1, 2, 4 minutes', () => {
     const { progress, said, after } = step(0);
     after(59, '[8/622] a.cpp\n');
     expect(said).toEqual([]);
     after(60, '[9/622] b.cpp\n');
-    after(600, '[600/622] c.cpp\n');
+    after(119, '[100/622] c.cpp\n');
+    after(120, '[124/620] d.cpp\n');
+    after(250, '[620/620] linked\n');
+    after(470);
     progress[Symbol.dispose]();
+    const log = 'log tmp/lol/test/last/02.log\n';
     expect(said).toEqual([
-      '  debug build: still at it after 1m0s, [9/622] b.cpp · log tmp/lol/test/last/02.log\n',
+      `  debug build: still at it after 1m0s · [9/622] b.cpp · ${log}`,
+      `  debug build: still at it after 2m0s, 8m left at this rate · [124/620] d.cpp · ${log}`,
+      `  debug build: still at it after 4m10s · [620/620] linked · ${log}`,
     ]);
+  });
+
+  test("of vcpkg's lines the package it is at, not the last thing it said of it", () => {
+    const { progress, after } = step(0);
+    using _ = progress;
+    const out =
+      'Compiler found: g++\nInstalling 4/71 openssl:x64-linux@3.5.10...\n-- Extracting source\n';
+    expect(after(60, out)).toContain('1m0s · Installing 4/71 openssl:x64-linux@3.5.10... · log');
+    expect(after(120, '-- Configuring done\n')).toContain('Installing 4/71 openssl');
   });
 });

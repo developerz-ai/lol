@@ -9,7 +9,8 @@
 // while its tip is the merged head. A head the base branch has moved past is updated, not merged:
 // its checks never ran on top of the new commits. What a person of the repository wrote on the PR
 // without an answer is shown once in place of the merge: GitHub keeps no state that says it was
-// read.
+// read. So are commits of the PR's branch that were never pushed. What the merge starts on the base
+// branch is watched (wait.cpp).
 
 #include "lol/tools/builtin.hpp"
 #include "lol/tools/forge/common.hpp"
@@ -95,6 +96,7 @@ asio::awaitable<std::expected<std::string, std::string>> attempt(GhRunner& gh,
                                                                  bool admin,
                                                                  const std::filesystem::path& cwd) {
     const auto& f = look.status.facts;
+    gh.state().note_merging(f.url);
     // Never --delete-branch: gh would then also delete the local branch and switch the user's
     // checkout; the remote branch goes in a call of its own once GitHub says merged.
     std::vector<std::string> argv{"pr", "merge", std::to_string(f.number)};
@@ -131,12 +133,45 @@ std::string unread_comments(ForgeState& state, const PrFacts& f) {
     return out;
 }
 
-// The PR as GitHub has it now: state, head, merge commit, url.
+// The commits of the PR's branch that never left this repository, a line each, once for the same
+// ones: a thread was answered with "fixed", and the green head would land without the fix. Empty
+// when there are none, or git cannot say so for sure.
+asio::awaitable<std::string> only_here(ForgeState& state, const PrFacts& f, const Ctx& ctx) {
+    // A branch here may have the name of a fork's, and be another one.
+    if (!ctx.services.unpushed || f.head_ref.empty() || f.cross_repo) {
+        co_return std::string();
+    }
+    const auto commits = co_await ctx.services.unpushed(f.head_ref, f.head_sha, ctx.cwd);
+    constexpr std::size_t kShown = 5;
+    std::string shown;
+    std::string all;
+    for (std::size_t i = 0; i < commits.size(); ++i) {
+        all += "\n- " + commits[i];
+        if (i < kShown) {
+            shown = all;
+        }
+    }
+    if (commits.empty() || !state.note_told("unpushed " + f.url, all)) {
+        co_return std::string();
+    }
+    if (commits.size() > kShown) {
+        shown += std::format("\n- … and {} more", commits.size() - kShown);
+    }
+    co_return std::format(
+        "branch {} here has {} commit(s) the PR's head {} lacks:{}\nPush them, wait, merge again; "
+        "if they are not meant for this PR, merge again: this is said once",
+        f.head_ref,
+        commits.size(),
+        f.head_sha.substr(0, 9),
+        shown);
+}
+
+// The PR as GitHub has it now: state, head, merge commit and time, url.
 asio::awaitable<std::expected<json::value, std::string>>
 read_back(GhRunner& gh, std::int64_t pr, const std::filesystem::path& cwd) {
     // Named argv: GCC 14 ICEs on a braced list with temporaries inside co_await.
     std::vector<std::string> argv{
-        "pr", "view", std::to_string(pr), "--json", "state,headRefOid,mergeCommit,url"};
+        "pr", "view", std::to_string(pr), "--json", "state,headRefOid,mergeCommit,mergedAt,url"};
     co_return co_await run_json(gh, std::move(argv), cwd);
 }
 
@@ -195,12 +230,15 @@ merged_before(GhRunner& gh, std::int64_t pr, const PrFacts& f, const Ctx& ctx) {
     if (gh.state().receipt(pr)) {
         receipt = co_await refresh_receipt(gh, pr, ctx);
     }
-    co_return ok(std::format("PR #{} merged: merge sha {} (head {} before this call)\n{}{}",
+    // Asked for here, and landed since: the queue had it.
+    const auto watched = gh.state().merging(f.url) ? watch_merge(f, Watcher(ctx)) : std::string();
+    co_return ok(std::format("PR #{} merged: merge sha {} (head {} before this call)\n{}{}{}",
                              pr,
                              merge_sha.empty() ? "unknown" : merge_sha,
                              f.head_sha,
                              f.url,
-                             receipt));
+                             receipt,
+                             watched));
 }
 
 // What every attempt to merge goes through, right before it: the PR as GitHub has it now is green,
@@ -237,6 +275,10 @@ gate(GhRunner& gh, std::int64_t pr, Look& look, const std::string& refused, cons
                                    head.substr(0, 9),
                                    f.head_sha.substr(0, 9),
                                    look.text));
+    }
+    // Before the update below: a push onto a head that GitHub moved is refused.
+    if (const auto kept = co_await only_here(gh.state(), f, ctx); !kept.empty()) {
+        co_return stop("not merged: " + kept);
     }
     if (const auto unread = unread_comments(gh.state(), f); !unread.empty()) {
         co_return stop(std::format(
@@ -422,7 +464,11 @@ asio::awaitable<ToolResult> pr_merge_action(const Args& args, Ctx& ctx) {
     // Only now: an edit before the merge starts the checks again that run on an edited PR.
     const auto receipt = co_await refresh_receipt(*gh, *pr, ctx);
     const auto branch = co_await delete_head(*gh, look.status.facts, ctx.cwd);
-    co_return ok(std::format("PR #{} merged{}: merge sha {} (head {} via {}); {}\n{}{}{}",
+    auto landed = look.status.facts;
+    landed.merge_sha = merge_sha;
+    landed.merged = parse_time(str_at(*view, {"mergedAt"}));
+    const auto watched = watch_merge(landed, Watcher(ctx));
+    co_return ok(std::format("PR #{} merged{}: merge sha {} (head {} via {}); {}\n{}{}{}{}",
                              *pr,
                              waived,
                              merge_sha.empty() ? "pending" : merge_sha,
@@ -432,7 +478,8 @@ asio::awaitable<ToolResult> pr_merge_action(const Args& args, Ctx& ctx) {
                              str_at(*view, {"url"}),
                              after.empty() ? std::string()
                                            : std::format("\ngh failed after the merge: {}", after),
-                             receipt));
+                             receipt,
+                             watched));
 }
 
 } // namespace lol::tools::forge

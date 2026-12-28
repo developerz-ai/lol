@@ -4,7 +4,7 @@
 import { describe, expect, test } from 'bun:test';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { CAUSE_CAP, Causes, cleanLine, saysNothing } from './ci-log';
+import { CAUSE_CAP, Causes, cleanLine, FailedTests, sameTest, saysNothing } from './ci-log';
 
 const fixture = (name: string): Causes => {
   const c = new Causes();
@@ -255,4 +255,82 @@ test("a cause no extractor knows: the failed step's own last lines, not the runn
     known.push(l);
   expect(known.lines()[0]).toBe('src/a.cpp:1:2: error: no');
   expect(known.lines().every(saysNothing)).toBe(false);
+});
+
+describe('the names of the failed tests', () => {
+  const names = (lines: readonly string[]): string[] => {
+    const f = new FailedTests();
+    for (const l of lines) f.push(`2026-12-28T03:28:43.1Z ${l}`);
+    return f.names();
+  };
+  const rule = '-'.repeat(79);
+  const dots = '.'.repeat(79);
+  const block = (...head: string[]): string[] => [
+    rule,
+    ...head,
+    rule,
+    'tests/a_test.cpp:1',
+    dots,
+    '',
+  ];
+
+  test("ctest's list, without the e2e prefix; Catch2's own name of the same case is not a second", () => {
+    expect(
+      names([
+        ...block('e2e: a line queued at /exit'),
+        'tests/e2e/a.cpp:46: FAILED:',
+        'The following tests did not run:',
+        '\t 31 - never started (Skipped)',
+        '',
+        'The following tests FAILED:',
+        '\t4388 - e2e/e2e: a line queued at /exit (Failed) e2e',
+        '\t4389 - ui: it (hangs) (Timeout)',
+        'Errors while running CTest',
+        '\t4390 - not of the list (Failed)',
+      ]),
+    ).toEqual(['e2e: a line queued at /exit', 'ui: it (hangs)']);
+  });
+
+  test('a shard has no list: the name above each FAILED, a long one whole, sections left out', () => {
+    expect(
+      names([
+        ...block('a: green, only warns'),
+        'tests/a_test.cpp:3: warning:',
+        '',
+        ...block(
+          'mcp stdio: a cancelled call sends notifications/cancelled and reports',
+          '           cancelled',
+          '  over a pipe',
+          '    twice',
+        ),
+        'tests/a_test.cpp:9: FAILED:',
+        '  CHECK( r.is_error )',
+        '',
+        'tests/a_test.cpp:10: FAILED:',
+        ...block(
+          'a name without a colon that is longer than the line is wide goes on in the',
+          'next one',
+        ),
+        'tests/a_test.cpp:12: FAILED:',
+      ]),
+    ).toEqual([
+      'mcp stdio: a cancelled call sends notifications/cancelled and reports cancelled',
+      'a name without a colon that is longer than the line is wide goes on in the next one',
+    ]);
+    expect(sameTest('a/\n b  c')).toBe(sameTest('a/b c'));
+  });
+
+  test("Bun's, and none where a build broke", () => {
+    expect(
+      names(['(pass) one [2ms]', '(fail) web > two [1.20ms]', '(fail) web > two [2ms]']),
+    ).toEqual(['web > two']);
+    expect(names(['src/a.cpp:1:2: error: no', rule, 'a.cpp:1: FAILED:'])).toEqual([]);
+  });
+
+  test('from a recorded shard', () => {
+    const f = new FailedTests();
+    const log = join(import.meta.dir, '../fixtures/ci-failures/catch2.log');
+    for (const l of readFileSync(log, 'utf8').split('\n')) f.push(l);
+    expect(f.names()).toEqual(['a write cancelled while it waits for a path lock writes nothing']);
+  });
 });

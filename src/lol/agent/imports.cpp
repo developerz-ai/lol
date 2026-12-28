@@ -1098,13 +1098,23 @@ std::vector<tools::Watched> skill_paths(const Roots& roots) {
 
 InstructionEdits::InstructionEdits(const Roots& roots, const InstructionSet& set)
     : roots_(roots), watch_(instruction_files(roots, set)) {
+    shows(set);
+}
+
+void InstructionEdits::use(const InstructionSet& set) {
+    watch_.set(instruction_files(roots_, set));
+    shows(set);
+}
+
+void InstructionEdits::shows(const InstructionSet& set) {
+    shown_.clear();
     for (const auto& one : set.always()) {
         shown_.push_back({.path = one.path, .text = fnv1a(one.body)});
     }
 }
 
-std::vector<std::string> InstructionEdits::reminders() {
-    std::vector<std::string> out;
+std::vector<InstructionEdits::Edit> InstructionEdits::reminders() {
+    std::vector<Edit> out;
     for (const auto& path : watch_.changed()) {
         const auto shown = path.string();
         auto known = std::ranges::find(shown_, shown, &Shown::path);
@@ -1112,35 +1122,37 @@ std::vector<std::string> InstructionEdits::reminders() {
             known = shown_.insert(known, {.path = shown});
         }
         const auto had = std::exchange(known->text, 0); // set again once it is told
+        const auto tell = [&](std::string reminder) {
+            out.push_back({.path = shown, .reminder = std::move(reminder)});
+        };
         if (is_dir(path)) {
-            out.push_back(std::format(
-                "the instruction files in {} changed since this run began; read them: they apply "
-                "now (the system prompt has the old ones until the next run)",
-                shown));
+            tell(std::format("the instruction files in {} changed since this run began; read them: "
+                             "they apply now, in place of what the system prompt shows of them",
+                             shown));
             continue;
         }
         if (!is_file(path)) {
-            out.push_back(std::format(
-                "{} was removed since this run began: its rules no longer apply", shown));
+            tell(std::format("{} was removed since this run began: its rules no longer apply",
+                             shown));
             continue;
         }
         // Read as discovery read it: under the root it accepted the file under, never one its
         // path suggests (a project config's import under the repo, a home file's under home).
         const auto* entry = watch_.find(path);
         if (entry == nullptr || entry->root.empty()) {
-            out.push_back(std::format("{} changed since this run began; read it", shown));
+            tell(std::format("{} changed since this run began; read it", shown));
             continue;
         }
         auto text = load_inside(path, entry->root, kInstructionBudget);
         if (!text && text.error().too_large) {
-            out.push_back(
+            tell(
                 std::format("{} changed since this run began ({} KB): read it, its rules apply now",
                             shown,
                             size_of(path) / 1024));
             continue;
         }
         if (!text) {
-            out.push_back(std::format(
+            tell(std::format(
                 "{} changed since this run began and was not read: {}", shown, text.error().why));
             continue;
         }
@@ -1149,12 +1161,13 @@ std::vector<std::string> InstructionEdits::reminders() {
         if (known->text == had) {
             continue;
         }
-        out.push_back(std::format(
-            "{} changed since this run began. It says now (this replaces what the system prompt "
-            "shows of it, until the next run):\n<instructions path=\"{}\">\n{}\n</instructions>",
-            shown,
-            shown,
-            trim(*text)));
+        tell(std::format("{} changed since this run began. It says now (this replaces what the "
+                         "system prompt shows of it):\n<instructions path=\"{}\">\n{}\n"
+                         "</instructions>",
+                         shown,
+                         shown,
+                         trim(*text)));
+        out.back().text = std::string(trim(*text));
     }
     return out;
 }

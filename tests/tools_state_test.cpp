@@ -83,6 +83,15 @@ void set_mtime(const std::filesystem::path& p, std::int64_t seconds) {
     REQUIRE(::utimensat(AT_FDCWD, p.c_str(), times.data(), 0) == 0);
 }
 
+// Until a change beside `p` has a later ctime than `p`, which no one can set: the kernel takes it
+// from a clock that ticks every few milliseconds, so two changes in a row can share one.
+void next_tick(const lol::test::TempDir& dir, const std::filesystem::path& p) {
+    const auto was = lol::test::must(stamp_of(p)).ctime_ns;
+    do {
+        put(dir, "probe", "x");
+    } while (lol::test::must(stamp_of(dir / "probe")).ctime_ns <= was);
+}
+
 constexpr std::int64_t kLongAgo = 1'700'000'000;
 
 } // namespace
@@ -163,6 +172,7 @@ TEST_CASE("a rewrite that keeps the size and puts the mtime back still moves the
     const auto a = put(dir, "a.txt", "one\n");
     set_mtime(a, kLongAgo);
     agent.files.record(a, "one\n", FileOp::read);
+    next_tick(dir, a);
     put(dir, "a.txt", "six\n"); // same size
     set_mtime(a, kLongAgo);     // the old mtime: only ctime tells
     note_disk_changes(agent);

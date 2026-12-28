@@ -23,6 +23,7 @@ struct LinkNow {
         std::vector<JsonEvents::Question> questions;
         // The first options are taken then; unset: they wait for the user.
         std::optional<std::chrono::system_clock::time_point> until{};
+        std::string go_on{}; // the command that answers them, where lol does not stay for it (`-p`)
 
         bool operator==(const Ask&) const = default;
     };
@@ -43,7 +44,7 @@ struct LinkNow {
 };
 
 // The lines of `events.jsonl` (contracts § 14): those of `lol --json`, each with its time, and the
-// ones only a REPL has.
+// ones only a link has.
 class LinkEvents final : public JsonEvents {
 public:
     LinkEvents(Write write, Scrub scrub)
@@ -66,6 +67,10 @@ public:
                                          std::string_view session,
                                          std::chrono::system_clock::time_point changed_at,
                                          std::chrono::seconds elapsed) const;
+
+private:
+    // What the event and the file say of it alike.
+    void put(boost::json::object& to, const LinkNow::Ask& ask) const;
 };
 
 // `text`, or when it is longer than `max` bytes its start up to a whole character and how long it

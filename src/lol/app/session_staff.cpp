@@ -4,18 +4,22 @@
 #include "lol/app/within.hpp"
 #include "lol/config/env.hpp"
 #include "lol/config/env_profile.hpp"
+#include "lol/simd/utf8.hpp"
 #include "lol/store/kv.hpp"
 #include "lol/store/sessions.hpp"
 #include "lol/tools/mcp/config.hpp"
+#include "lol/tools/workers.hpp"
 #include "lol/ui/sources.hpp"
 
 #include <boost/json/serialize.hpp>
 
 #include <algorithm>
 #include <chrono>
+#include <exception>
 #include <format>
 #include <future>
 #include <iterator>
+#include <stop_token>
 #include <utility>
 
 namespace lol::app {
@@ -310,7 +314,13 @@ std::expected<Session::Helpers, Error> Session::make_helpers() {
         [this](std::string_view text) { return scrubber_->scrub(text); });
     judge->set_session(session_secret_); // its calls go out as `judge` of this session (RT1)
     auto compactor = std::make_unique<agent::Compactor>(
-        *staffed_, [this] { return staff_board_->compact_now(); }, std::move(*compact_md));
+        *staffed_,
+        [this] { return staff_board_->compact_now(); },
+        std::move(*compact_md),
+        /*input_budget=*/0,
+        [this](std::string agent, provider::Messages replaced) {
+            return keep_replaced(std::move(agent), std::move(replaced));
+        });
     return Helpers{.judge = std::move(judge), .compactor = std::move(compactor)};
 }
 
@@ -333,6 +343,32 @@ std::shared_ptr<const agent::ProjectContext> Session::project() {
 }
 
 void Session::reload_at_run_start() {
+    read_files(/*config=*/true);
+    if (tool_settings_due_ && hive_->running() == 0) {
+        apply_tool_settings();
+    }
+}
+
+boost::asio::awaitable<std::string> Session::system_at_summary() {
+    auto read = [this](const std::stop_token&) {
+        read_files(/*config=*/false);
+        auto stable = agent::split_volatile(system_).stable;
+        const std::scoped_lock lock(step_mutex_);
+        news_.clear();
+        if (!knows_.latest().empty()) {
+            knows_ = {.known = stable, .queued = {}};
+        }
+        return stable;
+    };
+    try {
+        co_return co_await tools::offload(blocking_.get_executor(), std::move(read));
+    } catch (const std::exception& e) {
+        log::warn("{}: a summary leaves the system prompt as it was", e.what());
+    }
+    co_return std::string{};
+}
+
+void Session::read_files(bool config) {
     // Stamp, then read: the instruction files are stamped before discovery may read them again,
     // so an edit during that read is a reminder at main's first step.
     {
@@ -342,15 +378,12 @@ void Session::reload_at_run_start() {
     }
     // The config first: a key it adds is masked in everything rendered from here on, the system
     // prompt and the instruction reminders too.
-    const bool new_keys = reload_config();
+    const bool new_keys = config && reload_config();
     reload_project(new_keys);
-    if (tool_settings_due_ && hive_->running() == 0) {
-        apply_tool_settings();
-    }
     const auto now = project();
     const std::scoped_lock lock(step_mutex_);
-    // What the new discovery imports, exactly: a file it adds has no baseline (reminded), one it
-    // dropped is no instruction any more (never reminded).
+    // What the new discovery imports, exactly: one it dropped is no instruction any more (never
+    // reminded).
     edits_.use(now->instructions);
 }
 
@@ -374,7 +407,7 @@ void Session::reload_project(bool new_keys) {
         log::warn("{}: the system prompt in use stays", system.error().message);
         return;
     }
-    // Only bytes that differ cost a cold prefix: a touched file that says the same costs nothing.
+    // Only bytes that differ are a change: a touched file that says the same costs nothing.
     if (*system != system_) {
         system_ = std::move(*system);
         log::info("project files changed: the system prompt is built again");
@@ -471,8 +504,19 @@ void Session::at_main_step() {
     tell_of_others();
     reload_mcp(); // contracts § 9: each turn boundary
     const auto reminders = main_tools_.toolbox->reminders("main");
-    for (const auto& text : edits_.reminders()) {
-        reminders->push(scrubber_->scrub(text));
+    knows_.took(reminders->empty());
+    if (!news_.empty()) {
+        reminders->push(std::exchange(news_, {}));
+        knows_.queued = agent::split_volatile(system_).stable;
+    }
+    for (auto& edit : edits_.reminders()) {
+        reminders->push(scrubber_->scrub(edit.reminder));
+        if (edit.text) { // as the prompt would have it
+            edit.text = scrubber_->scrub(simd::valid_utf8(std::move(*edit.text)));
+        }
+        knows_.queued = agent::prompt_after(
+            knows_.latest().empty() ? agent::split_volatile(system_).stable : knows_.latest(),
+            edit);
     }
 }
 

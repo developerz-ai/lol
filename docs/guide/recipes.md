@@ -1,6 +1,6 @@
 # Ready-made scripts
 
-Three scripts to copy: a run every night, a pull request per issue, and what it all cost. They need `jq`; the second one also needs `gh`, logged in. What `lol -p` reads, prints and returns is on [Scripts](scripts.md); on GitHub Actions one line does it: [lol in CI](ci.md).
+Four scripts to copy: a run every night, one that goes on until it is done, a pull request per issue, and what it all cost. They need `jq`; the third one also needs `gh`, logged in. What `lol -p` reads, prints and returns is on [Scripts](scripts.md); on GitHub Actions one line does it: [lol in CI](ci.md).
 
 ## What every script does
 - **`</dev/null`**: lol reads stdin to its end as part of the task. In a `while read` loop, the first lol would take the rest of the list.
@@ -44,6 +44,46 @@ Answer from the project's directory, with the command it printed; it goes on whe
 - cron does not read your shell's startup file: it needs the `PATH` above, and a key that `lol init` saved instead of one you `export`.
 - With `timeout`, a run that hits the bound exits 124. Its report is still written.
 - systemd, or a chat instead of mail: replace what stands between `then` and `fi`.
+
+## Until it is done
+lol waits out an outage or a limit [by itself](long-runs.md). This script is for what ends lol: after a `kill -9`, a crash or a reboot it goes on with the same run.
+```bash
+#!/usr/bin/env bash
+# until-done.sh <project> <name> <goal>: one run until it ends, through kills, crashes and reboots
+cd "$1" || exit
+mkdir -p ~/lol-runs
+run=~/lol-runs/$2
+[ -e "$run.over" ] && exit # it ended before this boot
+touch "$run.jsonl" "$run.starts"
+while :; do
+  if [ "$(wc -l <"$run.starts")" -ge 10 ]; then
+    echo "$2: started 10 times and not done. For 10 more: rm $run.starts"
+    exit 1
+  fi
+  date >>"$run.starts"
+  id=$(grep -m 1 '"t":"session"' "$run.jsonl" | jq -r .id)
+  if [ -n "$id" ]; then what=(--resume="id:$id"); else what=(-- "$3"); fi
+  lol -w "$2" -p --json --max-cost 20 "${what[@]}" </dev/null >>"$run.jsonl" 2>>"$run.err"
+  code=$?
+  [ "$code" -gt 128 ] || break # above 128 a signal killed it; else lol ended by itself
+  sleep 60
+done
+case $code in 0 | 1 | 3 | 4) touch "$run.over" ;; esac # not 2: a key or a model to put right
+tail -n 1 "$run.jsonl" | jq -r '.report // empty'
+[ "$code" -eq 0 ] || tail -n 1 "$run.err" # next: or fix:, the command to run now
+exit "$code"
+```
+Start it in a terminal that stays open, such as tmux, and add the same line to `crontab -e` for the next boot:
+```
+MAILTO=you@example.com
+@reboot PATH=$HOME/bin:$HOME/.local/bin:/usr/bin:/bin until-done.sh $HOME/shop discounts "add discount codes"
+```
+It prints nothing until the run is over, then the report, or lol's questions and the command that answers them. After that the line in the crontab does nothing. The next job gets another name.
+
+- **What it can spend**: `--max-cost` counts from zero at each start, so this one can spend ten times $20. Set both numbers.
+- **To stop it**, press Ctrl-C, or `kill` lol without the `-9`. To go on after that, or when it has spent its $20: `rm ~/lol-runs/discounts.over` and start it again.
+- **After a `fix:` line** (a refused key, a wrong model), do what it says and start it again.
+- **To see how far it is**, or to add to its task, put `LOL_LINK=$HOME/.lol/link/discounts` before `until-done.sh` ([Scripts](scripts.md#watch-and-steer-a-run)).
 
 ## A pull request per issue
 For a server of your own. On GitHub Actions, [the label alone starts lol](ci.md#a-label-becomes-a-pull-request).

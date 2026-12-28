@@ -36,7 +36,7 @@ Execute, no preamble. Read before speculating. Disagree when wrong. Terse. Final
 | `docs/decisions/` | one-way doors |
 | `docs/research/` | distilled prior art and stack research |
 | `docs/plans/` | `/planx` output |
-| `.claude/` | AI tooling for working on lol: `commands/` (/feature, /planx), `agents/` (one specialist per area + cpp-reviewer, memory-hunter), `skills/` (verify-change, new-module, fakes-and-fixtures, add-tool, memory-debugging, perf-budgets, evals-and-ab, release), `settings.json` (allowlist) |
+| `.claude/` | AI tooling for working on lol: `commands/` (/feature, /planx), `agents/` (one specialist per area + cpp-reviewer, memory-hunter), `skills/` (verify-change, new-module, fakes-and-fixtures, add-tool, memory-debugging, perf-budgets, evals-and-ab, release) |
 | `.dz/` | developerz.ai maintainer + reviewer config (`maintainer/reviewer.md` is the review-time distillation of this file) |
 
 ## Finding code: ulsp
@@ -46,10 +46,12 @@ Ask the `ulsp` MCP server before a grep and read loop: `explore` for where somet
 ## Commands
 ```bash
 bin/setup                                  # toolchain + bun check, vcpkg bootstrap, bun install (exit 75 + the fix line when a precondition is missing)
+bin/state                                  # where the project stands: main, nightly, PRs, issues, release, production, flaky tests
 bin/doctor [--prune]                       # after a reboot or a weird failure: toolchain, caches, stale build dirs and worktrees
 bin/dev -v                                 # builds lol alone (debug) and runs it where you are, with these args
 bin/test [--changed] [ctest args]          # inner loop: debug build (shared ccache, mold), fast tests (-LE slow|e2e|fuzz); --changed = touched modules only (a changed test file: its own cases)
 bin/check <paths>                          # scoped gate: those files + their modules' tests; exit 79 = passed, CI grades the rest
+bin/check --syntax <files>                 # a seat in a shared checkout: GCC reads those files, no build; 79 = pass
 bin/check                                  # THE gate (queues itself through heavy): public tree, format, scripts, ASan+UBSan+LSan -Werror, tidy, TSan, bench
 bin/check-public-tree [--self-test]        # no private names, secrets or third-party source in the tree (a stage of bin/check)
 bin/ci <leg>                               # one CI leg locally, exactly (bin/ci --list): same compiler, stages, tidy shard

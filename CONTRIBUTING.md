@@ -27,14 +27,14 @@ Each of these was decided once, with its reason. A new argument is welcome in an
 On Linux, with GCC 14+ or Clang 19+, CMake 3.28+, Ninja and [Bun](https://bun.sh); on a Mac with Apple silicon and macOS 15 or newer, with `brew install cmake ninja llvm@22 ccache pkgconf ripgrep` and Bun:
 ```bash
 gh repo fork developerz-ai/lol --clone && cd lol
-bin/setup              # checks the tools and says how to get what is missing
+bin/setup              # checks the tools, says how to get what is missing, fetches the linters
 bin/dev -v             # builds lol and runs it
 bin/test --changed     # the fast tests of the modules you touched
 bin/check src/lol/ui/screen.cpp tests/ui_screen_test.cpp    # the gate, for the files you changed
 ```
 The first build also compiles the dependencies, which takes a while. `bin/check <files>` ends with exit 79 when they pass: CI does the rest.
 
-It also wants clang-tidy 22, and stops with exit 75 without it (clang-format and the other linters come with `bin/setup`). If you can't install it, send the pull request: CI runs the same gate, and `bin/ci-failures <pr>` prints the cause of a red job and the command that repeats it.
+It also wants clang-tidy 22, and stops with exit 75 without it. On Ubuntu `bin/setup` installs it with `sudo` from LLVM's own apt repository; elsewhere it prints what to do. If you can't install it, send the pull request: CI runs the same gate, and `bin/ci-failures <pr>` prints the cause of a red job and the command that repeats it.
 
 Every script has `-h`. The rules for the code, the map of the repo and all the scripts are in [CLAUDE.md](CLAUDE.md), for people and agents alike.
 

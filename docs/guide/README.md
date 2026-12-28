@@ -28,10 +28,10 @@ Talk to lol as to any coding agent, or give it a goal, big or small, and walk aw
 | [Sessions](sessions.md) | go on later, or run several lols at once |
 | [All your servers, one page](web.md) | see and steer lol on every server from a browser or a phone |
 | [Scripts](scripts.md) | run lol without a terminal |
-| [Ready-made scripts](recipes.md) | copy a nightly run, a pull request per issue, a cost report |
+| [Ready-made scripts](recipes.md) | copy a nightly run, one that goes on after a reboot, a pull request per issue, a cost report |
 | [lol in CI](ci.md) | label an issue and get a pull request, or run any task on GitHub Actions |
 | [Project setup](project-setup.md) | give lol your rules, commands, skills and MCP servers |
 | [When something goes wrong](trouble.md) | fix an error, find the log, report a bug, update, remove |
-| [Upgrading](upgrading.md) | see what a new version changes |
+| [Upgrading](upgrading.md) | update lol, see what a new version changes, and know what never breaks |
 
 The output on these pages was copied from runs on a small demo project, with a script standing in for the model and for GitHub: your numbers and wording will differ. Why lol works the way it does is in the [design docs](../idea/README.md).

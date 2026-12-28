@@ -82,6 +82,26 @@ test('a header takes the flags of a source that reads it; one that nothing built
   });
 });
 
+test("a file made since the last build is read on a neighbour's flags; a canary is not", () => {
+  const sources = new Map([
+    ['src/lol/a.cpp', ''],
+    ['src/lol/net/new.hpp', ''],
+    ['src/lol/net/new.cpp', '#include "lol/net/new.hpp"\n'],
+  ]);
+  const db = new Map([['src/lol/a.cpp', [entry]]]);
+  const files = ['src/lol/net/new.cpp', 'src/lol/net/new.hpp', 'tests/canary/new.cpp'];
+  const found = units(files, db, sources);
+  expect(found.skipped).toEqual(['tests/canary/new.cpp']);
+  const [source, header] = found.units.map((u) =>
+    syntaxCommand('g++-16', 16, u.entry, u.file.endsWith('.hpp') ? '/r/h.hpp' : undefined),
+  );
+  expect(source).toContain('/r/src/lol/net/new.cpp');
+  expect(source).toContain('-I/r/src');
+  expect(source).not.toContain('/r/src/lol/a.cpp');
+  expect(header).toContain('/r/h.hpp');
+  expect(header).not.toContain('/r/src/lol/net/new.cpp');
+});
+
 // The real compiler, on what only CI once refused.
 const gcc = Bun.which('g++-13');
 describe.skipIf(gcc === null)('GCC 13 stands in for 14', () => {

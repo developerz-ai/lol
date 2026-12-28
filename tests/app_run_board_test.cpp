@@ -416,6 +416,17 @@ TEST_CASE("app board: a command in the background may be what a finished turn wa
     r.board.on_usage("worker:a", "m", {.out = 5});
     CHECK(now_of(r, 1) == "0s waiting for a command");
 
+    r.board.begin("merges", "", {});
+    r.board.on_tool("main", call_of("c2", "pr_write", R"({"action":"merge","pr":7})"));
+    r.board.on_tool_result("main",
+                           {.call_id = "c2",
+                            .content =
+                                "PR #7 merged: merge sha abc (head d1e2 via squash)\nurl\nlol "
+                                "watches what abc runs on main now: red wakes main"});
+    r.board.on_usage("main", "m", {.out = 5});
+    r.board.on_agent("worker:a", "worker", agent::AgentPhase::done, "m", {});
+    CHECK(now_of(r) == "0s waiting for a command");
+
     r.board.begin("next", "", {}); // counts only what it starts itself
     r.board.on_usage("main", "m", {.out = 5});
     r.board.on_agent("worker:a", "worker", agent::AgentPhase::done, "m", {});

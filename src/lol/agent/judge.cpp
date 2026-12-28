@@ -827,6 +827,7 @@ void CommandLog::record(CommandRecord record) {
         record.output = "[left out: a .env file may hold secrets]";
     }
     record.command = shown_call(record.tool, record.command);
+    record.at = std::chrono::steady_clock::now();
     std::scoped_lock lock(mu_);
     facts_.insert(fact);
     forge_ = forge_ || forge;
@@ -1723,7 +1724,7 @@ EvidenceCollector::collect(std::string final_text, const CommandLog& log, std::s
         }
     }
 
-    const auto prs = ledger_ != nullptr ? ledger_->entries() : std::vector<PrEntry>{};
+    const auto prs = own_prs();
     for (const auto& e : prs) {
         ev.ledger += (ev.ledger.empty() ? "" : "\n") + ledger_line(e);
     }

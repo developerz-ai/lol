@@ -10,6 +10,7 @@
 #include "lol/app/profiles.hpp"
 #include "lol/app/provider_fix.hpp"
 #include "lol/app/run.hpp"
+#include "lol/app/signals.hpp"
 #include "lol/app/within.hpp"
 #include "lol/config/env.hpp"
 #include "lol/config/env_profile.hpp"
@@ -125,9 +126,7 @@ asio::awaitable<T> until_signal(asio::awaitable<T> task) {
     auto stop = std::make_shared<asio::cancellation_signal>();
     asio::signal_set signals(here);
     for (const int sig : {SIGINT, SIGTERM, SIGHUP}) {
-        struct sigaction set{};
-        // One that lol was started to ignore (`nohup`, a script's `&`) stays ignored.
-        if (::sigaction(sig, nullptr, &set) != 0 || set.sa_handler != SIG_IGN) {
+        if (!is_ignored(sig)) {
             signals.add(sig);
         }
     }

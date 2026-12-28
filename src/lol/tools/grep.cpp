@@ -1,11 +1,13 @@
 // grep (contracts § 3): `rg --json` when rg is on PATH, else Boost.Regex over the same walk rules.
 // Both engines yield GrepFindings and share one renderer, so the model sees one format. rg's output
 // is streamed and rg is killed once it is far past max; the fallback reads its files side by side
-// and stops at max. `def` and `refs` go through the symbol index (tools/index.hpp).
+// and stops at max. `def` and `refs` go through the code graph where there is one
+// (tools/grep_graph.hpp), else through lol's own symbol index (tools/index.hpp).
 
 #include "lol/simd/simd.hpp"
 #include "lol/tools/builtin.hpp"
 #include "lol/tools/fs.hpp"
+#include "lol/tools/grep_graph.hpp"
 #include "lol/tools/index.hpp"
 #include "lol/tools/index_git.hpp"
 #include "lol/tools/near.hpp"
@@ -1294,27 +1296,31 @@ run_search(const search::GrepQuery& q, const Ctx& ctx) {
     co_return co_await by_walk(q, ctx);
 }
 
+// The repository the search root is in (a worktree worker's own checkout, not the main one);
+// nullopt outside one.
+asio::awaitable<std::expected<std::optional<std::filesystem::path>, std::string>>
+repository_of(const search::GrepQuery& q, const Ctx& ctx) {
+    std::error_code ec;
+    const bool is_dir = std::filesystem::is_directory(q.root, ec);
+    co_return co_await gitq::toplevel(is_dir ? q.root : q.root.parent_path(), ctx);
+}
+
 // The symbol index of the tree the search runs in, brought up to date: in a repo, tracked files by
 // blob id and changed or untracked ones by their bytes; outside one, every source file under the
-// search root by its bytes. The repo is the one holding the search root (a worktree worker's own
-// checkout, not the main one), and each tree has its own index and cache file. Returns the index
-// and the directory its paths are relative to.
+// search root by its bytes. Each tree has its own index and cache file. Returns the index and the
+// directory its paths are relative to.
 struct Indexed {
     std::shared_ptr<symbols::Index> index;
     std::filesystem::path base;
 };
 
-asio::awaitable<std::expected<Indexed, std::string>> symbol_index(const search::GrepQuery& q,
-                                                                  const Ctx& ctx) {
+asio::awaitable<std::expected<Indexed, std::string>> symbol_index(
+    const search::GrepQuery& q, const std::optional<std::filesystem::path>& repo, const Ctx& ctx) {
     std::error_code ec;
-    const auto dir = std::filesystem::is_directory(q.root, ec) ? q.root : q.root.parent_path();
-    auto top = co_await gitq::toplevel(dir, ctx);
-    if (!top) {
-        co_return std::unexpected(std::move(top.error()));
-    }
-    std::filesystem::path base = top->value_or(dir);
+    std::filesystem::path base =
+        repo.value_or(std::filesystem::is_directory(q.root, ec) ? q.root : q.root.parent_path());
     std::optional<gitq::RepoFiles> files;
-    if (*top) {
+    if (repo) {
         auto listed = co_await gitq::repo_files(base, ctx);
         if (!listed) {
             co_return std::unexpected(std::move(listed.error()));
@@ -1359,23 +1365,13 @@ std::vector<search::Site> definition_sites(const symbols::Index& index,
                                            const std::filesystem::path& base,
                                            const search::GrepQuery& q,
                                            std::string_view name) {
-    const search::GlobFilter filter(q.glob);
-    std::error_code ec;
-    const bool one_file = std::filesystem::is_regular_file(q.root, ec);
+    const LookupScope scope(q);
     std::vector<search::Site> sites;
     for (const auto& hit : index.find(name)) {
         auto abs = (base / hit.path).lexically_normal();
-        if (one_file) {
-            if (abs != q.root) {
-                continue;
-            }
-        } else {
-            const auto rel = abs.lexically_relative(q.root).generic_string();
-            if (rel.empty() || rel.starts_with("..") || !filter.keep(rel)) {
-                continue;
-            }
+        if (scope.holds(abs)) {
+            sites.push_back(search::Site{.path = std::move(abs), .line = hit.line});
         }
-        sites.push_back(search::Site{.path = std::move(abs), .line = hit.line});
     }
     std::ranges::sort(sites, [](const search::Site& a, const search::Site& b) {
         return std::tie(a.path, a.line) < std::tie(b.path, b.line);
@@ -1453,7 +1449,20 @@ std::string next_call(const Args& args, std::string_view key, std::size_t max) {
 
 asio::awaitable<ToolResult> symbol_lookup(
     search::GrepQuery q, const std::string& name, bool refs, const Args& args, const Ctx& ctx) {
-    auto indexed = co_await symbol_index(q, ctx);
+    const auto repo = co_await repository_of(q, ctx);
+    if (!repo) {
+        co_return fail(repo.error());
+    }
+    if (*repo) { // outside one it would index whatever lies there, a home directory too
+        const GraphLookup what{.name = name,
+                               .refs = refs,
+                               .max_given = args.contains("max"),
+                               .more_call = next_call(args, refs ? "refs" : "def", q.max)};
+        if (auto told = co_await lookup_in_graph(q, what, **repo, ctx)) {
+            co_return std::move(*told);
+        }
+    }
+    auto indexed = co_await symbol_index(q, *repo, ctx);
     if (!indexed) {
         co_return fail(indexed.error());
     }

@@ -14,6 +14,7 @@
 #include <SQLiteCpp/Database.h>
 #include <boost/json.hpp>
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 
 #include <algorithm>
 #include <cstddef>
@@ -23,6 +24,7 @@
 #include <memory>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 using namespace lol::e2e;
@@ -328,6 +330,9 @@ TEST_CASE("e2e: a compaction's summary reads the conversation from the cache", "
     // the summary paid the full price for a context that was cached a moment before.
     // Two files a turn, over the threshold before any of them is old enough to be cut out.
     constexpr int kTurns = 12;
+    // The user edits CLAUDE.md meanwhile: main is told, and the summary brings the prompt of now.
+    const bool edited = GENERATE(false, true);
+    CAPTURE(edited);
     World w;
     std::vector<ScriptedModel::Turn> turns;
     for (int i = 0; i < kTurns; ++i) {
@@ -340,7 +345,11 @@ TEST_CASE("e2e: a compaction's summary reads the conversation from the cache", "
     turns.push_back({done("read")});
     w.model.main(turns).context(100'000).counts_input();
     bool summed_up = false; // main is done then: its turns are counted by the history it has left
-    w.start([&summed_up](const Responder& answer, const HttpRequest& r) {
+    bool to_edit = edited;
+    w.start([&summed_up, &to_edit, &w](const Responder& answer, const HttpRequest& r) {
+        if (r.body.contains("\"tools\"") && std::exchange(to_edit, false)) {
+            std::ofstream(w.repo->root() / "CLAUDE.md") << "RULE-MID-RUN";
+        }
         if (summed_up && r.body.contains("\"tools\"") && !r.body.contains(kSummary)) {
             const std::vector<Block> last{done("read")};
             return HttpResponse{.status = 200,
@@ -371,6 +380,8 @@ TEST_CASE("e2e: a compaction's summary reads the conversation from the cache", "
     const auto after = std::ranges::find_if(
         std::next(summary), all.end(), [](const Asked& a) { return a.main(); });
     REQUIRE(after != all.end());
-    CHECK(after->stable == before->stable);
+    CHECK((after->stable == before->stable) != edited);
+    CHECK_FALSE(before->stable.contains("RULE-MID-RUN"));
+    CHECK(after->stable.contains("RULE-MID-RUN") == edited);
     CHECK(after->messages.size() < before->messages.size());
 }

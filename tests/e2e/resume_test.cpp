@@ -17,6 +17,8 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <filesystem>
+#include <fstream>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -198,6 +200,52 @@ TEST_CASE("e2e: lol -r on a terminal picks a session, newest first, and resumes 
     const auto exit = quit(*lol);
     REQUIRE(exit.has_value());
     CHECK(exit.value_or(Exit{}).code == 0);
+}
+
+TEST_CASE("e2e: lol -r and /resume say how far a run that stopped had got", "[e2e]") {
+    Repl repl{two_turns()};
+    two_sessions(repl.world(), repl.repo());
+    const auto plan = repl.root() / "docs/plans/2026/12/28/101-backups";
+    std::filesystem::create_directories(plan);
+    std::ofstream{plan / "status.yml"} << "status: in_progress\n";
+    {
+        auto db = lol::store::Db::open(repl.world().home() / ".lol" / "lol.db");
+        REQUIRE(db.has_value());
+        const auto older = rows(repl.world()).front();
+        REQUIRE(lol::store::sessions::set_status(*db, older, "stopped: needs input"));
+        REQUIRE(lol::store::sessions::set_run(
+            *db,
+            older,
+            R"({"run":{"goal":"OLDER-GOAL","plan":{"dir":"docs/plans/2026/12/28/101-backups"},)"
+            R"("prs":[{"number":7,"state":"merged"},{"number":8,"state":"open"}]},)"
+            R"("todo":[{"text":"a","status":"done"},{"text":"b","status":"in_progress"},)"
+            R"({"text":"c","status":"pending"},{"text":"d","status":"dropped"}]})"));
+    }
+    const auto check_rows = [&repl] {
+        REQUIRE(repl.shows(" tok · PRs 1/2 · 101-backups"));
+        const auto shown = repl.rows();
+        const auto older = shown.rfind("OLDER-GOAL say hello");
+        REQUIRE(older != std::string::npos);
+        const auto row = shown.substr(older, shown.find('\n', older) - older);
+        INFO(shown);
+        CHECK(row.contains("  stopped: needs input · 1/3 · "));
+        // The finished one says no more than that.
+        const auto newer = shown.rfind("NEWER-GOAL say hello");
+        REQUIRE(newer != std::string::npos);
+        CHECK(shown.substr(newer, shown.find('\n', newer) - newer).contains("  done · "));
+    };
+    repl.launch({"-r"}, "");
+    check_rows();
+    repl.press("\x1b");
+    CHECK(repl.left());
+
+    repl.start();
+    repl.mark();
+    repl.type("/resume");
+    check_rows();
+    repl.esc();
+    REQUIRE(repl.shows("nothing picked"));
+    REQUIRE(repl.quit());
 }
 
 TEST_CASE("e2e: what follows a /compact is there after a resume", "[e2e]") {

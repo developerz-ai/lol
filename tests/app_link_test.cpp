@@ -243,6 +243,23 @@ TEST_CASE("app link: one whose user did not leave stops where it was", "[app]") 
     CHECK(late == 0);
 }
 
+TEST_CASE("app link: a lol that is taken away leaves the last state it told", "[app]") {
+    const Rig rig; // where the second state waits an hour for its turn
+    rig.session();
+    rig.link->now(working(), 0s);
+    REQUIRE(within(10s, [&rig] { return std::filesystem::exists(rig.dir / "state.json"); }));
+    auto stopped = working();
+    stopped.state = RunState::stopped; // a SIGTERM ends a `lol -p` in order
+    stopped.reason = "stopped by SIGTERM";
+    stopped.works = false;
+    rig.link->now(stopped, 9s);
+    rig.link->ended(RunState::stopped, "so far", nullptr);
+    rig.link->cut();
+    CHECK(text_of(rig.state(), "state") == "stopped");
+    CHECK(text_of(rig.state(), "reason") == "stopped by SIGTERM");
+    CHECK(rig.kinds().back() == "done");
+}
+
 TEST_CASE("app link: its files are its user's alone, and the variable goes to nobody", "[app]") {
     const Rig rig;
     rig.session();
@@ -542,6 +559,28 @@ TEST_CASE("app link: state.json says it all at a glance", "[app]") {
     }
 }
 
+TEST_CASE("app link: a question that lol does not stay for has the command that answers it",
+          "[app]") {
+    const Rig rig;
+    rig.session();
+    auto now = working();
+    now.state = RunState::blocked;
+    now.works = false;
+    now.ask = LinkNow::Ask{.questions = {{.q = "Which?", .options = {"a", "b"}}},
+                           .until = {},
+                           .go_on = "lol -p --resume=id:83 -- '<answers>' " + std::string{kKey}};
+    rig.link->now(now, 9s);
+    const auto told = rig.last();
+    CHECK(text_of(told, "t") == "ask");
+    CHECK(told.at("until").is_null());
+    CHECK(text_of(told, "continue").starts_with("lol -p --resume=id:83 -- '<answers>'"));
+    rig.link->bye();
+    const auto state = rig.state();
+    CHECK(text_of(state.at("ask").as_object(), "continue") == text_of(told, "continue"));
+    CHECK_FALSE(content(rig.dir / "state.json").contains(kKey));
+    CHECK_FALSE(content(rig.dir / "events.jsonl").contains(kKey));
+}
+
 TEST_CASE("app link: a reader finds state.json whole at any moment", "[app][concurrency]") {
     const Rig rig{kAtOnce};
     rig.session();
@@ -659,4 +698,38 @@ TEST_CASE("app link: writers come and go, and a line may come in pieces", "[app]
     rig.writes("{\"t\":\"esc\"}\n");
     CHECK(::poll(&ready, 1, 10'000) == 1);
     CHECK(std::holds_alternative<Link::Esc>(rig.next()));
+}
+
+TEST_CASE("app link: a host without a prompt is called for what waits, until it lets go",
+          "[app][concurrency]") {
+    const Rig rig;
+    rig.session();
+    rig.writes("{\"t\":\"esc\"}\n");
+    REQUIRE(within(10s, [&rig] { return rig.link->waiting(); })); // before anybody hears
+    std::atomic<int> calls = 0;
+    std::atomic<int> taken = 0;
+    std::atomic<bool> room = false;
+    rig.link->on_waiting([&] {
+        ++calls;
+        while (room && rig.link->take()) {
+            ++taken;
+        }
+    });
+    REQUIRE(within(10s, [&] { return calls > 0; }));
+    CHECK(taken == 0);
+    CHECK(rig.link->waiting()); // it had no room, so the line stays, and the FIFO fills behind it
+    room = true;
+    rig.link->now(working(), 0s); // the thread wakes for what it has to write, and asks again
+    CHECK(within(10s, [&] { return taken == 1; }));
+    rig.writes(R"({"t":"line","text":"more"})"
+               "\n");
+    CHECK(within(10s, [&] { return taken == 2; }));
+
+    rig.link->on_waiting({});
+    const int before = calls;
+    rig.writes("{\"t\":\"esc\"}\n");
+    REQUIRE(within(10s, [&rig] { return rig.link->waiting(); }));
+    std::this_thread::sleep_for(50ms); // many times what a call takes
+    CHECK(calls == before);
+    CHECK(taken == 2);
 }

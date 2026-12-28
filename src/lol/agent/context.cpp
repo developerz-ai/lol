@@ -1,5 +1,6 @@
 #include "lol/agent/context.hpp"
 
+#include "lol/agent/files.hpp"
 #include "lol/simd/utf8.hpp"
 #include "lol/tools/process.hpp"
 
@@ -15,6 +16,7 @@
 #include <iterator>
 #include <map>
 #include <ranges>
+#include <set>
 #include <string_view>
 #include <system_error>
 #include <utility>
@@ -253,6 +255,186 @@ std::string os_name() {
                        std::string_view(u.sysname),
                        std::string_view(u.release),
                        std::string_view(u.machine));
+}
+
+// ---- the cached part of a system prompt, in pieces ----
+// prompts/system.md, system_prompt() and InstructionSet::render() write what is read here.
+
+constexpr std::string_view kProject = "\n# Project instructions\n";
+constexpr std::string_view kNoFiles = "(none found)";
+constexpr std::string_view kFile = "<instructions path=\"";
+constexpr std::string_view kFileText = "\">\n";
+constexpr std::string_view kFileEnd = "\n</instructions>\n";
+constexpr std::string_view kToRead = "Not inlined (read when relevant):";
+constexpr std::string_view kNotLoaded = "Agent files lol could not load:";
+constexpr std::string_view kSkills = "# Skills";
+constexpr std::string_view kRoles = "# Roles";
+
+struct PromptParts {
+    struct File {
+        std::string_view path;
+        std::string_view text;
+    };
+
+    // `- name: what it is` rows under a heading and what lol says of them.
+    struct List {
+        std::string_view name;
+        std::string_view heading; // from its name to the first row
+        std::vector<std::string_view> rows;
+    };
+
+    explicit PromptParts(std::string_view prompt);
+
+    std::string_view own; // up to where the project's begins; all of it: nothing of a project
+    std::vector<File> files;
+    std::string_view rest; // the lists, as they stand
+    std::vector<List> lists;
+};
+
+// Is this what stands behind a file? Its text may hold the closing line too, quoted.
+bool follows_file(std::string_view rest) {
+    const auto below = [&](std::string_view blank, std::string_view name) {
+        return rest.starts_with(blank) && rest.substr(blank.size()).starts_with(name);
+    };
+    return below("", kFile) || below("", kToRead) || below("\n", kNotLoaded) ||
+           below("\n\n", kSkills);
+}
+
+PromptParts::PromptParts(std::string_view prompt) : own(prompt) {
+    const auto at = prompt.find(kProject);
+    const auto begin = at == std::string_view::npos ? at : prompt.find('\n', at + kProject.size());
+    if (begin == std::string_view::npos) {
+        return;
+    }
+    own = prompt.substr(0, begin);
+    rest = prompt.substr(begin + 1);
+    if (rest.starts_with(kNoFiles)) {
+        rest.remove_prefix(kNoFiles.size());
+    }
+    while (rest.starts_with(kFile)) {
+        const auto text = rest.find(kFileText);
+        auto end = rest.find(kFileEnd, text);
+        while (end != std::string_view::npos && !follows_file(rest.substr(end + kFileEnd.size()))) {
+            end = rest.find(kFileEnd, end + 1);
+        }
+        if (end == std::string_view::npos) {
+            break;
+        }
+        const auto from = text + kFileText.size();
+        files.push_back({.path = rest.substr(kFile.size(), text - kFile.size()),
+                         .text = rest.substr(from, end - from)});
+        rest.remove_prefix(end + kFileEnd.size());
+    }
+    constexpr std::array kNames{kToRead, kNotLoaded, kSkills, kRoles};
+    std::size_t piece = 0; // where the heading or the row begins that a line may go on with
+    for (std::size_t from = 0; from < rest.size();) {
+        const auto end = std::min(rest.find('\n', from), rest.size());
+        const auto line = rest.substr(from, end - from);
+        if (std::ranges::contains(kNames, line)) {
+            piece = from;
+            lists.push_back({.name = line, .heading = line, .rows = {}});
+        } else if (!lists.empty() && line.starts_with("- ")) {
+            piece = from;
+            lists.back().rows.push_back(line);
+        } else if (!lists.empty() && !line.empty()) {
+            auto& list = lists.back();
+            (list.rows.empty() ? list.heading : list.rows.back()) = rest.substr(piece, end - piece);
+        }
+        from = end + 1;
+    }
+}
+
+// `- name: …` → name. The roles that did not fit are counted (`- +3 more`): no name.
+std::string_view row_name(std::string_view row) {
+    row.remove_prefix(2);
+    return row.starts_with('+') ? std::string_view{} : row.substr(0, row.find(": "));
+}
+
+using Paragraphs = std::vector<std::string_view>;
+
+// Each file's paragraphs, as discovery takes them: one that several files have stands in the first.
+// What a reminder told is the whole file, so only so can it be held against a prompt.
+std::vector<Paragraphs> as_discovered(const std::vector<PromptParts::File>& files) {
+    std::set<std::string_view> seen;
+    std::vector<Paragraphs> out;
+    for (const auto& file : files) {
+        auto& mine = out.emplace_back();
+        for (const auto part : std::views::split(file.text, std::string_view{"\n\n"})) {
+            const auto one = trim_chars(std::string_view{part}, " \t\r\n");
+            if (!one.empty() && seen.insert(one).second) {
+                mine.push_back(one);
+            }
+        }
+    }
+    return out;
+}
+
+std::string files_news(const PromptParts& then, const PromptParts& now) {
+    const auto old = as_discovered(then.files);
+    const auto fresh = as_discovered(now.files);
+    const auto of = [](const PromptParts& parts, const std::vector<Paragraphs>& texts, auto path) {
+        const auto it = std::ranges::find(parts.files, path, &PromptParts::File::path);
+        return it == parts.files.end()
+                   ? Paragraphs{}
+                   : texts.at(static_cast<std::size_t>(it - parts.files.begin()));
+    };
+    std::string out;
+    // The whole text of a file that differs, in whatever: a rule means what it stands under.
+    for (const auto& file : now.files) {
+        if (of(then, old, file.path) == of(now, fresh, file.path)) {
+            continue;
+        }
+        out += file.text.size() > imports::kInstructionBudget
+                   ? std::format("{} changed ({} KB): read it, its rules apply now\n",
+                                 file.path,
+                                 file.text.size() / 1024)
+                   : std::format("{} changed. It says now (this replaces what you have of it):\n"
+                                 "{}{}{}{}{}",
+                                 file.path,
+                                 kFile,
+                                 file.path,
+                                 kFileText,
+                                 file.text,
+                                 kFileEnd);
+    }
+    const auto listed = std::ranges::find(now.lists, kToRead, &PromptParts::List::name);
+    for (const auto& file : then.files) {
+        if (std::ranges::contains(now.files, file.path, &PromptParts::File::path) ||
+            of(then, old, file.path).empty()) {
+            continue;
+        }
+        // Its row says why: mostly that the files are too much together, and it is to be read.
+        const bool to_read =
+            listed != now.lists.end() && std::ranges::contains(listed->rows, file.path, &row_name);
+        out += to_read ? std::format("{} is not shown any more, see the list below: what you have "
+                                     "of it may be old\n",
+                                     file.path)
+                       : std::format("{} says nothing of its own any more: what you have of it "
+                                     "applies only where another file here says it\n",
+                                     file.path);
+    }
+    return out;
+}
+
+std::string list_news(const PromptParts::List& then, const PromptParts::List& now) {
+    std::string rows;
+    for (const auto row : now.rows) {
+        if (!std::ranges::contains(then.rows, row)) {
+            rows += std::format("{}\n", row);
+        }
+    }
+    std::string gone;
+    for (const auto row : then.rows) {
+        if (const auto name = row_name(row);
+            !name.empty() && !std::ranges::contains(now.rows, name, &row_name)) {
+            gone += std::format("{}{}", gone.empty() ? "" : ", ", name);
+        }
+    }
+    if (!gone.empty()) {
+        rows += std::format("- no longer in this list: {}\n", gone);
+    }
+    return rows.empty() ? rows
+                        : std::format("{}\n{}", now.rows.empty() ? then.name : now.heading, rows);
 }
 
 } // namespace
@@ -565,6 +747,58 @@ SystemPrompt split_volatile(std::string full) {
     }
     SystemPrompt out{.stable = full.substr(0, at), .tail = full.substr(at + 1)};
     return out;
+}
+
+PromptNews prompt_news(std::string_view then, std::string_view now) {
+    const PromptParts old(then);
+    const PromptParts fresh(now);
+    PromptNews out{.text = files_news(old, fresh), .untold = old.own != fresh.own};
+    const auto in = [](const PromptParts& parts, std::string_view name) {
+        const auto it = std::ranges::find(parts.lists, name, &PromptParts::List::name);
+        return it == parts.lists.end() ? PromptParts::List{.name = name, .heading = {}, .rows = {}}
+                                       : *it;
+    };
+    for (const auto name : {kToRead, kNotLoaded, kSkills, kRoles}) {
+        const auto before = in(old, name);
+        const auto after = in(fresh, name);
+        out.text += list_news(before, after);
+        out.untold = out.untold || (!before.heading.empty() && !after.heading.empty() &&
+                                    before.heading != after.heading);
+    }
+    if (!out.text.empty()) {
+        out.text.pop_back();
+        out.text =
+            "The project instructions, or the lists in your system prompt, changed since you "
+            "last saw them. What is different now:\n" +
+            out.text;
+    }
+    return out;
+}
+
+std::string prompt_after(std::string_view prompt, const imports::InstructionEdits::Edit& edit) {
+    const PromptParts parts(prompt);
+    if (parts.own.size() == prompt.size()) {
+        return std::string(prompt); // it shows nothing of a project
+    }
+    auto out = std::format("{}\n", parts.own);
+    const auto add = [&out](std::string_view path, std::string_view text) {
+        out += std::format("{}{}{}{}{}", kFile, path, kFileText, text, kFileEnd);
+    };
+    bool placed = !edit.text;
+    for (const auto& file : parts.files) {
+        if (file.path == edit.path) {
+            if (edit.text) { // in its place: of a paragraph two files have, the first shows it
+                add(edit.path, *edit.text);
+            }
+            placed = true;
+        } else if (!file.path.starts_with(edit.path + "/")) { // of a directory, all that is in it
+            add(file.path, file.text);
+        }
+    }
+    if (!placed) {
+        add(edit.path, *edit.text);
+    }
+    return out.append(parts.rest);
 }
 
 } // namespace lol::agent

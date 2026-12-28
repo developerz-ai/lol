@@ -7,9 +7,11 @@ description: "Use before every commit or PR in lol: prove the change with the re
 
 | Step | Command | Notes |
 |---|---|---|
-| setup | `bin/setup`, then `bin/doctor` | toolchain and bun check, vcpkg into `${VCPKG_ROOT:-~/.cache/lol-vcpkg}`, `bun install`, CI's linters into `~/.cache/lol-tools`. Re-run after a `vcpkg.json` or `package.json` change. `bin/doctor` after a reboot or an unexplained failure |
+| where things stand | `bin/state` | main, the nightly, PRs, issues, release, production, tests red now and then: one call, changes nothing |
+| setup | `bin/setup`, then `bin/doctor` | toolchain and bun check, vcpkg into `${VCPKG_ROOT:-~/.cache/lol-vcpkg}`, `bun install`, CI's linters into `~/.cache/lol-tools`, on Ubuntu clang-tidy 22 from LLVM's apt repository (sudo). Re-run after a `vcpkg.json` or `package.json` change. `bin/doctor` after a reboot or an unexplained failure |
 | inner loop | `bin/test --changed` or `bin/test -R <name>` | the touched modules only; a ccache shared by every worktree, mold, `TMPDIR` on tmpfs. One summary line; the logs are in `tmp/lol/test/last/` |
 | run | `bin/dev <args>` | debug build + run: `bin/dev -v`, `bin/dev -p "…"` |
+| syntax | `bin/check --syntax <files>` | GCC reads those C++ files on the debug build's flags, a new file on its neighbours': seconds a file, no build, queue or lock. For a seat in a shared checkout. 79 = pass |
 | scoped gate | `bin/check <paths>` | your files, the `.cpp` files including a header you touched, and the tests of every module those files belong to (a header in A included from B runs A's and B's); every fast test for a `prompts/` or `skills/` path; the `scripts` stage for `bin/`, `scripts/`, `ci/`, `action.yml` and `.github/` (actionlint and zizmor over the workflows); your files read by a second GCC, the one here nearest to CI's 14. A file clang-tidy found clean before, with nothing it includes changed, is not checked again: a rerun is cheap. 79 = pass |
 | gate | `bin/check` | stages (`bin/check -h`): public-tree, format, scripts, asan (ASan+UBSan+LSan `-Werror`, every test but the end-to-end ones), e2e (those, on the same build), tidy, tsan, bench. CI runs exactly this, split in legs: you rarely need it locally |
 | one CI leg | `bin/ci <leg>` | `bin/ci --list`; the leg's compiler, stages and tidy shard, read from `ci.yml`; `bin/ci lint` is the job every PR gets. A PR runs e2e under ASan with Clang only; `bin/ci gcc-14-e2e` is the nightly's GCC leg |
@@ -57,8 +59,8 @@ bin/pr-wait <pr>                          # the next verdict: the reviewer's cou
 ## Merging: `bin/pr-merge`
 Two PRs can each pass CI alone and break `main` together when they merge minutes apart: one changes a signature, the other adds a caller, and no run saw both. `bin/pr-merge <pr> [--timeout 2h]` merges only a head that contains `main`'s current tip, so the CI that passed was built on top of `main` as it is now. When `main` moved, it runs `gh pr update-branch` (a merge commit, never a force-push), waits for green again by `bin/pr-wait`'s rule, and checks again. It merges with `--match-head-commit`, so a push in between makes GitHub refuse the merge. Exit 0 merged (it prints the merge sha), 1 not green or refused, 2 timed out.
 
-## Several agents in one checkout or box
-One build for all: they read the same sources, so the second run in a build dir waits for the first (its output says for whom) and compiles only what changed since. Do not take a build dir each: every header edit is then compiled once per agent. `LOL_SEAT=<name>` builds apart in `build/<preset>@<name>`, for a run nobody should wait for (a soak, other flags). Each runs `bin/test --changed`, then `bin/check <its paths>`, never the full gate. The full `bin/check` is the whole-repo gate: CI runs it on every push; whoever owns the branch runs it locally at most once, at the end. Never use a check that diffs the working tree to decide what to run: it would grade the other agents' half-written files.
+## Several agents in one checkout
+Many writers, one builder. A seat runs `bin/check --syntax <its files>` and builds nothing; the one who spawned them builds once for all, runs `bin/test --changed`, then `bin/check <all paths>`, and hands each red line to its seat. Do not take a build dir each: every header edit is then compiled once per agent. `LOL_SEAT=<name>` builds apart in `build/<preset>@<name>`, for a run nobody should wait for (a soak, other flags). A second run in one build dir waits for the first and says for whom. Never use a check that diffs the working tree in a seat (`--changed`): it grades the others' half-written files.
 
 ## Rules
 1. Write the failing test first; a green that never went red proves nothing.

@@ -324,6 +324,13 @@ private:
     std::jthread worker_; // last: stops and joins before the rest goes
 };
 
+// What the row of `session` says in the list of `/resume` and `lol -r`. How far its work got is in
+// run_json, which another lol, older or newer, may have written: what does not parse is not said.
+// `locks`: where a lol holds the session it has open (store::SessionLock). One at work that nobody
+// holds was cut off.
+[[nodiscard]] ui::SessionSummary
+summary_of(const store::Session& session, store::TimePoint now, const std::filesystem::path& locks);
+
 // Which of `sessions` to resume, newest first, as picked in the frame rows; its index. None once
 // `leaves` says that somebody wants the thread.
 [[nodiscard]] std::expected<std::size_t, Error>

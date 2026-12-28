@@ -1,6 +1,6 @@
 # When you walk away
 
-Start a big task with `/goal`, leave, come back tomorrow. The run ends when a judge finds the task done, or with a reason you can read. In between it gets through this by itself:
+Start a big task with `/goal`, leave, come back in two days. The run ends when a judge finds the task done, or with a reason you can read. In between it gets through this by itself:
 
 | What happens | What lol does | You do |
 |---|---|---|
@@ -10,10 +10,14 @@ Start a big task with `/goal`, leave, come back tomorrow. The run ends when a ju
 | a key expired | runs the key's command again, if it has one | with a plain key: put in a new one, `lol -c` |
 | no credit left (402), and no word on when it is back | ends, with the reason | top up, `lol -c` |
 | the laptop slept | goes on when it wakes | nothing |
-| a crash, a reboot, a kill | keeps the run in its database | `lol -c` |
+| the conversation outgrows the model | [sums up the older part](#long-histories), and can still look up all of it | nothing |
+| a merge turns the main branch red | [hears of it and mends it](#many-pull-requests) | nothing |
+| a crash, a reboot, a kill, a closed terminal | keeps the run in its database | `lol -c`, or leave it to [a script](recipes.md#until-it-is-done). A task on [the web page](web.md) goes on by itself |
 | a question only you can answer | asks before its first change, takes its own pick after 60 s | nothing |
 
-`lol -c` goes on from the last finished step, with the same goal and the same list of what must be true at the end. An unfinished run is kept for 14 days ([Sessions](sessions.md)).
+`lol -c` goes on from the last finished step, with the same goal and the same list of what must be true at the end. `lol -r` lists your runs, each with how far it got. An unfinished one is kept for 14 days ([Sessions](sessions.md)).
+
+Before you leave: on a server, start lol in `tmux`, so that a lost connection does not end it. And lol spends without a limit unless you set one: `lol --max-cost 50`.
 
 ## The provider is down
 lol tries again a few times over 15 seconds. Then, on a 5xx, a 408, a 429 without a reset time or no connection, the run waits:
@@ -21,10 +25,9 @@ lol tries again a few times over 15 seconds. Then, on a 5xx, a 408, a 429 withou
 ⏸ waiting for work since 23:49 (503): goes on by itself
 ▶ work answers again
 ```
-It asks again after 15 s, 30 s, 1, 2 and 4 minutes, then every 5 minutes, and never gives up. Esc ends the wait.
+It asks again after 15 s, 30 s, 1, 2 and 4 minutes, then every 5 minutes, and never gives up. Esc ends the wait. A model with a [fallback](models-and-cost.md#a-model-that-stands-in-when-one-goes-down) switches to it instead.
 
-- **Only a provider that has worked is waited for**: one that answered in this lol; one whose model list lol knows, once another provider has answered; or that of an unfinished run you go on with, unless you pick another with `-m`. For any other, the run ends after the quick tries with the host in the error, so a typo in a URL doesn't look like an outage. A 429, or an answer that says when to come back (`retry-after`), is waited out even then: the host did answer.
-- **A model with a [fallback](models-and-cost.md#a-model-that-stands-in-when-one-goes-down)** switches to it instead of waiting.
+- **Only a provider that has worked is waited for**, so a typo in a URL doesn't look like an outage: one that answered in this lol; one whose model list lol knows, once another provider has answered; or that of an unfinished run you go on with, unless you pick another with `-m`. For any other, the run ends after the quick tries, with the host in the error. A 429, or an answer that says when to come back (`retry-after`), is waited out even then.
 - **Behind a router**, a refusal the router marks as final (every account needs a login) ends the run at once with the router's own message: no wait can cure it ([Providers](providers.md#pool-your-subscriptions-and-keys)).
 - **What waiting can't cure ends the run**: a refused key, a bad request, an unknown model, no credit. If the provider says when the credit is back, it is a usage limit (below).
 
@@ -44,11 +47,20 @@ Nothing of a cut reply has run, because tools run only from a complete one. lol 
 A key from a command (`key = "!pass show openrouter"`) is fetched again when the provider answers 401. A new key: the run goes on. The same one, or an error: it ends with the 401.
 
 ## Long histories
-When a conversation outgrows the model's window, lol sums up the older part, as often as needed. The goal, your own lines, the done-when list, the judge's last gaps and the todo list come back word for word each time, so the run never forgets what "done" means.
+When a conversation outgrows the model's window, lol sums up the older part, as often as needed. The goal, your own lines, the done-when list, the judge's last gaps and the todo list come back word for word each time, so the run never forgets what "done" means. What a summary replaced is not lost: it is kept word for word, also after `lol -c`, and the agent can search it before it does something a second time.
+
+## Many pull requests
+In a run of days, pull request 9 can break what number 1 had working. So:
+
+- **Before a merge**, lol looks for commits of that branch that are only on your machine, and pushes them first. The fix that a reviewer was promised is in what lands.
+- **After it**, lol watches what the merge started on the main branch, such as a deploy. If it turns red, the agent mends it in a new pull request, or reverts, before it merges the next.
+- **At the end**, tests and other commands that proved something before the last merge are run again on the main branch. What was green on the first day is no proof on the second.
+
+How one pull request gets merged: [Reviews and CI](reviews-and-ci.md).
 
 ## Leave it in a script
-`lol -p` waits the same way, without end once its provider has worked: wrap it in `timeout` when you need a bound. The waits are said on stderr, and as events with `--json` ([Scripts](scripts.md#json)).
+`lol -p` waits the same way, without end once its provider has worked: wrap it in `timeout` when you need a bound. The waits are said on stderr, and as events with `--json` ([Scripts](scripts.md#json)). You can [look at it and add to its task](scripts.md#watch-and-steer-a-run) while it works, and [until-done.sh](recipes.md#until-it-is-done) starts it again after a crash or a reboot.
 
 One case fools it: a provider that answers one certain request with a 5xx every time looks like one that is down, so the run waits. The line that says so names the status.
 
-How it is proven: `bin/soak` runs a run of days in minutes, through outages, cut replies, a usage limit, dozens of summaries and a `kill -9`, and checks that every step ran, that the goal survived, and that memory, open files and `lol.db` stay small. CI does it for every change to the code.
+Every change to lol is tested on a run of days squeezed into minutes: outages, cut replies, a usage limit, dozens of summaries and a `kill -9`.

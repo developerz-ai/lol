@@ -1,5 +1,6 @@
 #pragma once
 
+#include "lol/agent/brief.hpp"
 #include "lol/agent/context.hpp"
 #include "lol/agent/imports.hpp"
 #include "lol/agent/loop.hpp"
@@ -116,6 +117,9 @@ struct HiveSetup {
     // Asked at each spawn: the roles read again when their files changed, else nullopt (08 § When
     // a change takes effect). Empty = the roles the hive began with, for good.
     std::function<std::optional<imports::RoleCatalog>()> fresh_roles{};
+    // What the run learned so far, asked on HiveDeps::blocking as a new worker starts: it reads the
+    // plan's status.yml. Empty = nothing is ever told.
+    std::function<Learned()> learned{};
     // An agent at one step (a reply, a command) for this long: main hears of it, and again each
     // time that doubled, so a run never waits without end for one that hangs.
     std::chrono::milliseconds long_step{std::chrono::minutes{15}};
@@ -268,6 +272,10 @@ private:
                                                     std::string from,
                                                     std::string to,
                                                     std::string text);
+    // What goes behind the first message of `member`: for one that builds, what those before it
+    // learned; empty for a reader, who is to find out for itself (a review told what others hold
+    // for true looks past it).
+    boost::asio::awaitable<std::string> learned_for(const Member& member);
     // Refuses more mail for `member`; what it never read, as lines for its report.
     [[nodiscard]] std::string close_mail(const Member& member);
     // A member that stops, however it got there: its files are free, its mail is refused, and its

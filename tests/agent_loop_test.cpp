@@ -1201,6 +1201,80 @@ TEST_CASE("loop: a subdir's instructions come again once a compaction took them 
     CHECK(last_text(rig.provider.requests().back()).contains("Use the pool, not a new client."));
 }
 
+TEST_CASE("loop: a summary takes the system prompt of now, and only a summary does",
+          "[agent][loop][compact]") {
+    Rig rig;
+    for (const auto* text : {"one", "two", "three"}) {
+        rig.provider.push(say(text));
+    }
+    FakeProvider summary;
+    summary.push(say("It said one and two."));
+    Compactor compactor(summary, "cheap", "SUMMARISE");
+    int asked = 0;
+    run_async([&](auto ex) {
+        return [](auto ex2, Rig& r, Compactor& c, int& n) -> asio::awaitable<void> {
+            auto services = r.services();
+            services.compactor = &c;
+            services.system = [&n] {
+                return [](int& asks) -> asio::awaitable<std::string> {
+                    ++asks;
+                    co_return "system of now";
+                }(n);
+            };
+            Agent agent(ex2, r.spec(), services);
+            (void)co_await agent.run("go");
+            (void)co_await agent.run(std::string(100'000, 'x'));
+            CHECK(n == 0);
+            const auto before = agent.prefix();
+            const auto compacted = co_await agent.compact_now();
+            CHECK(compacted.has_value());
+            CHECK(agent.prefix() != before); // no thinking and no cache behind the old one holds
+            (void)co_await agent.run("on");
+        }(ex, rig, compactor, asked);
+    });
+    CHECK(asked == 1);
+    const auto reqs = rig.provider.requests();
+    REQUIRE(reqs.size() == 3);
+    CHECK(reqs[1].system == "system");
+    CHECK(reqs[2].system == "system of now");
+}
+
+TEST_CASE("loop: an Esc while a summary asks for the system prompt leaves nothing half done",
+          "[agent][loop][compact]") {
+    Rig rig;
+    FakeProvider summary;
+    summary.push(say("The plan is written."));
+    Compactor compactor(summary, "cheap", "SUMMARISE");
+    OneHandOver hand_over{0};
+    run_async([&](auto ex) {
+        return [](auto ex2, Rig& r, Compactor& c, OneHandOver& h) -> asio::awaitable<void> {
+            auto services = r.services();
+            services.compactor = &c;
+            services.hand_over = &h;
+            Agent* live = nullptr;
+            services.system = [&live] {
+                return [](Agent& a) -> asio::awaitable<std::string> {
+                    a.cancel();
+                    co_await asio::post(asio::use_awaitable); // would throw where the Esc reaches
+                    co_await asio::post(asio::use_awaitable);
+                    co_return "system of now";
+                }(*live);
+            };
+            Agent agent(ex2, r.spec(), services);
+            live = &agent;
+            Messages before; // enough of a conversation to be worth a hand-over
+            before.push_back(user_message("plan it"));
+            before.push_back(say(std::string(300'000, 'x')));
+            const bool restored = agent.restore(std::move(before)).has_value();
+            CHECK(restored);
+            const auto end = co_await agent.run("go on");
+            CHECK(end.status == TurnEnd::Status::cancelled);
+            CHECK(agent.spec().system == "system of now");
+        }(ex, rig, compactor, hand_over);
+    });
+    CHECK(rig.observer.saw("compact main")); // so the session stores the history anew
+}
+
 TEST_CASE("loop: a text reply cut at max_tokens is never a finished turn", "[agent][loop]") {
     Rig rig;
     auto cut = say("half an ans");
@@ -2516,6 +2590,70 @@ TEST_CASE("loop: what it only waited is told apart from what it worked", "[agent
         }(ex, rig, wait, clock);
     });
     CHECK(held == 20min);
+}
+
+TEST_CASE("loop: a final report waits for what a merge started, and an Esc or a line ends that",
+          "[agent][loop]") {
+    using namespace std::chrono_literals;
+    const std::string report = "Done.\nChanged: a.cpp\nVerified: make test → 0";
+    Rig rig;
+    rig.tools.news = std::make_shared<lol::tools::Reminders>();
+    const auto inbox = std::make_shared<Mailbox>();
+    std::shared_ptr<void> watch; // of the merge commit's checks, begun in the first step
+    enum class By : std::uint8_t { red, green, esc, line, time };
+    const auto by = GENERATE(By::red, By::green, By::esc, By::line, By::time);
+    CAPTURE(static_cast<int>(by));
+    bool replied = false;
+    rig.provider.respond([&](const auto& req) {
+        if (!std::exchange(replied, true)) {
+            watch = lol::tools::Reminders::expect_merged(
+                rig.tools.news,
+                {.what = "checks of main",
+                 .until = std::chrono::steady_clock::now() + (by == By::time ? 500ms : 20min)});
+        }
+        return FakeProvider::Reply(say(req.messages.size() == 1 ? report : report + "\nAgain."));
+    });
+    const auto end = run_async([&](auto ex) {
+        return [](auto ex2, Rig& r, auto in, auto& w, By how) -> asio::awaitable<TurnEnd> {
+            Agent agent(ex2, r.spec(), r.services(in));
+            asio::co_spawn(
+                ex2,
+                [](Rig& r2, Agent& a, auto in2, auto& w2, By how2) -> asio::awaitable<void> {
+                    while (r2.observer.notices.empty()) { // the user is told what it waits for
+                        co_await asio::post(asio::use_awaitable);
+                    }
+                    switch (how2) {
+                    case By::red:
+                        r2.tools.news->push("deploy failed");
+                        w2.reset();
+                        break;
+                    case By::green: // nothing to say
+                        w2.reset();
+                        break;
+                    case By::esc:
+                        a.cancel();
+                        break;
+                    case By::line:
+                        in2->post({.from = "user", .text = "one more thing"});
+                        w2.reset(); // else the next report waits for it again
+                        break;
+                    case By::time: // nobody lets go, and nobody rings
+                        break;
+                    }
+                }(r, agent, in, w, how),
+                asio::detached);
+            co_return co_await agent.run("land it");
+        }(ex, rig, inbox, watch, by);
+    });
+    const auto asked = rig.provider.requests();
+    CHECK(asked.size() == (by == By::red || by == By::line ? 2 : 1));
+    CHECK(end.status == (by == By::esc ? TurnEnd::Status::cancelled : TurnEnd::Status::end_turn));
+    if (by == By::red) {
+        CHECK(last_text(asked.back()).contains("deploy failed"));
+    }
+    CHECK(rig.observer.notices ==
+          std::vector<std::string>{std::format("waiting for checks of main, {} min at most",
+                                               by == By::time ? 1 : 20)}); // once
 }
 
 TEST_CASE("loop: a third look at the tree since their last mail waits for the agents at work",

@@ -2,7 +2,8 @@
 // generated lines (20k each in the gate, 100k in `bin/soak`: LOL_SCALE_LINES), made by a fixture
 // codemod, through at least five compactions. Each PR is opened, read back, gated, merged, and
 // proved to the judge; the proof of the first PRs must survive every compaction that follows, and
-// the judge reaches `met` on all three.
+// the judge reaches `met` on all three. A later PR can have broken what proved the first two, so
+// the gate runs once more on main before the run ends.
 #include "support/anthropic_sse.hpp"
 #include "support/fake_provider.hpp"
 #include "support/fixture_repo.hpp"
@@ -36,6 +37,7 @@ constexpr int kWindow = 24'000; // tokens: the big steps below fill it every few
 constexpr int kBigSteps = 8;    // per PR
 constexpr std::string_view kJudgeMarker = "You are the judge of an autonomous engineering run";
 constexpr std::string_view kCompactMarker = "Summarise this session so an agent";
+constexpr std::string_view kOldProofs = "These proofs are older than the last merge (#";
 
 int lines_per_pr() {
     const char* const set = std::getenv("LOL_SCALE_LINES"); // NOLINT(concurrency-mt-unsafe)
@@ -49,6 +51,7 @@ int lines_per_pr() {
 enum class Act { codemod, commit, big, create, status, gate, merge, land, report };
 
 constexpr int kStepsPerPr = kBigSteps + 8;
+constexpr int kMainGate = 2 + (kPrs * kStepsPerPr); // the last PR is reported: what lol asks for
 
 struct Step {
     int pr = 0; // 1-based
@@ -144,6 +147,8 @@ public:
         if (q.body.contains("Write a progress pulse")) {
             return sse({Say{"done PRs\nnow the next\nnext the rest\nETA ~30 min (±5)"}});
         }
+        const auto old = q.body.rfind(kOldProofs);
+        old_proofs_ = old != std::string::npos ? q.body.substr(old, 400) : old_proofs_;
         return sse(turn(last_step(q.body) + 1), q.body.size());
     }
 
@@ -154,11 +159,12 @@ public:
         // Judge requests after PR k's proof that still listed it in "Proved earlier".
         std::vector<int> kept_proofs;
         std::string last_judge;
+        std::string old_proofs; // the last turn that asked for them, from there on
     };
 
     [[nodiscard]] Seen seen() const {
         const std::scoped_lock lock(mutex_);
-        return {compactions_, judged_, met_, kept_proofs_, last_judge_};
+        return {compactions_, judged_, met_, kept_proofs_, last_judge_, old_proofs_};
     }
 
 private:
@@ -174,6 +180,9 @@ private:
                 items += std::format(R"({}"{}")", pr == 1 ? "" : ",", item(pr));
             }
             return {Call{id, "done_when", std::format(R"({{"items":[{}]}})", items)}};
+        }
+        if (step == kMainGate) {
+            return {Call{id, "bash", R"({"command":"./test.sh && echo MAIN-GATE"})"}};
         }
         const auto [pr, act] = step_of(step);
         if (pr > kPrs) {
@@ -256,6 +265,7 @@ private:
     bool met_ = false;
     std::vector<int> kept_proofs_;
     std::string last_judge_;
+    std::string old_proofs_;
 };
 
 } // namespace
@@ -307,6 +317,13 @@ TEST_CASE("e2e: a program of three big generated PRs through compactions reaches
     CHECK(std::ranges::count(seen.kept_proofs, 1) >= 1);
     CHECK(std::ranges::count(seen.kept_proofs, 2) >= 1);
     CHECK(seen.last_judge.contains("Proved earlier in this run"));
+    // The gates of PR 1 and 2 are asked for again, not PR 3's own, and the last verdict saw it.
+    const auto old = seen.old_proofs.substr(0, seen.old_proofs.find("Run them again"));
+    CHECK(old.starts_with(std::format("{}{}): ", kOldProofs, kPrs)));
+    CHECK(old.contains(item(1)));
+    CHECK(old.contains(item(2)));
+    CHECK_FALSE(old.contains(item(3)));
+    CHECK(passed_call(seen.last_judge, "MAIN-GATE") > 0);
 
     // Each PR was merged by the forge, not only landed locally.
     std::ifstream gh(gh_log);
