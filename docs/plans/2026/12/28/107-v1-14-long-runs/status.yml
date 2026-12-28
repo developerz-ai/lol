@@ -4,16 +4,18 @@ status: in_progress
 created_by: "claude (opus 5.6), coordinator"
 worked_by: "claude (opus 5.6), coordinator + 10 seats"
 owner: developerz-ai
-percent: 80
-current_focus: "PR 216 on CI; the web rows (L15, L16, L18, L19) and the review fixes of L17 come in"
+percent: 90
+current_focus: "PR 216 in review"
 slices:
-  - { file: overview.md, status: in_progress, percent: 80 }
+  - { file: overview.md, status: in_progress, percent: 90 }
 prs:
-  - { id: 1, slices: [overview.md], base: main, depends_on: [], gate: "bin/check, by CI's legs", number: 216, state: draft }
+  - { id: 1, slices: [overview.md], base: main, depends_on: [], gate: "bin/check, by CI's legs", number: 216, state: in_review }
 evidence:
   - "local, 2026-12-28: all 4,709 unit, slow and end-to-end cases green on the shared debug build (at 7a1b4fb)"
   - "scripts and site: 1,085 bun tests green"
   - "encoder: 100,000 random requests in three formats, 300,000 of 300,000 bodies the same bytes as v1.13's; 3 MB written in 3.6 to 4.9 ms (11.4 to 17.0), 17 to 31 allocations (71,664 to 96,958)"
+  - "the web gate green on the whole tree, 2026-12-28; every CI leg green on the C++ side at 2e2bece (28 checks)"
+  - "grep {refs} over 240 real names: ulsp answers 224 within its second; of what the word search finds in code none is left out without a word"
 works:
   - "bin/check --syntax for a seat: two GCCs over its files in 9 to 21 s, no build, so ten seats share one build directory"
   - "a reviewer per slice with the real program at hand: seven defects in the ulsp slice after its own tests were green, among them a false 'no uses'"
@@ -21,6 +23,8 @@ works:
 tried_failed:
   - "building while a seat edits a header: objects with two layouts of one struct, 11 crashes that were no bugs; build only when the C++ seats are quiet"
   - "one scratch directory for all seats: a seat's clean-up deleted the others' files; now each has its own and deletes only that"
-deviations: []
-next_step: "Collect seats deck, views and symbols, review the web rows, rebuild, the web gate, then PR 216 out of draft, bin/pr-wait, bin/pr-merge, the release."
+deviations:
+  - "L21 (hCaptcha) is built and off in production until lol has keys of its own: HCAPTCHA_SITE_KEY and HCAPTCHA_SECRET"
+  - "L19: tables (csv, xlsx), notebooks, HTML, archives, fonts and SQLite have no viewer yet; they can be downloaded, and what is text is shown as text"
+next_step: "Answer the review of PR 216, bin/pr-merge, then the release by .claude/skills/release."
 last_updated: 2026-12-28
