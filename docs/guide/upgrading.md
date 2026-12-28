@@ -18,6 +18,14 @@ These only break in a major version (2.0), never in a 1.x update ([decision 014]
 
 Free to change in any release: the prompts, the tools the model is given, the screen (status line, panel, messages), and which model a role picks by default. A script that wants a stable surface reads `--json` and the exit code, not the transcript.
 
+## From 1.12 to 1.13
+Your config, your sessions, your repos' `.claude/` and `lol.db` are kept, and lol 1.12 gets here by itself.
+
+- **Typing is still.** In a prompt of several rows a key draws its own row; before, every row was written again from the first one down. On the web, a letter that shows before the server has answered no longer drops a little when the real one comes.
+- **A rules file that lol does not read is named when it starts**, with the reason and what to do: a `CLAUDE.md`, a role or a skill that links out of the repo, or to a file that was moved. Before, only the model heard of it.
+- **When a provider refuses the content, that step ends there.** lol does not hand it to a model of its own choice any more; the models you named yourself in a chain are still asked ([what to do](trouble.md)).
+- **[lol on the web](web.md)** opens a file to be read, with line numbers and colours, and its tree has git's colours. The server's processor stands beside its cpu, and memory is red above 85 %.
+
 ## From 1.11 to 1.12
 Your config, your sessions, your repos' `.claude/` and `lol.db` are kept, and 1.11 can still open that `lol.db`.
 

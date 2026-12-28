@@ -106,9 +106,16 @@ const METHODS: Readonly<Record<string, (this: Element, ...given: never[]) => unk
 
 type Find = (this: Element, selector: string) => Iterable<Element>;
 
+/** `:disabled`, as a browser means it: itself, or with the whole `<fieldset>` it is in. */
+const isDisabled = (element: Element): boolean =>
+  element.hasAttribute('disabled') ||
+  [...within(element)].some(
+    (node) => node.nodeName === 'FIELDSET' && node.hasAttribute('disabled'),
+  );
+
 /**
- * The micro-DOM knows neither `a, b` nor `:not([c])`, and the kit asks with both for what can take
- * the focus.
+ * The micro-DOM knows neither `a, b` nor `:not([c])` nor `:disabled`, and the kit asks with all of
+ * them for what can take the focus.
  */
 const findMore = (find: Find): Find =>
   function* (selector) {
@@ -118,11 +125,13 @@ const findMore = (find: Find): Find =>
     }
     const found = new Set<Element>();
     for (const one of selector.split(',')) {
-      const none = [...one.matchAll(/:not\(([^)]+)\)/g)].flatMap(([, not = '']) => [
-        ...find.call(this, not),
-      ]);
+      const nots = [...one.matchAll(/:not\(([^)]+)\)/g)].map(([, not = '']) => not);
+      const none = nots
+        .filter((not) => not !== ':disabled')
+        .flatMap((not) => [...find.call(this, not)]);
+      const enabled = nots.includes(':disabled');
       for (const each of find.call(this, one.replaceAll(/:not\([^)]+\)/g, ''))) {
-        if (!none.includes(each)) found.add(each);
+        if (!none.includes(each) && !(enabled && isDisabled(each))) found.add(each);
       }
     }
     // In the order of the page, as a browser gives them.

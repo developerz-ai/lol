@@ -39,6 +39,9 @@ struct Instruction {
 struct Listed {
     std::string path;
     std::string why; // "over the 32 KB budget", "612 KB, too large to inline", a rule description
+    // What the user can do about a file that nobody reads. Empty: nothing is lost, the model reads
+    // it itself or needs not to.
+    std::string fix{};
 };
 
 // A rule that applies only to matching paths (Cursor `globs`, Copilot `applyTo`).

@@ -61,31 +61,16 @@ bool StaffedModel::over_limit(std::string_view agent) const {
 }
 
 std::string StaffedModel::acting(std::string_view ref, std::string_view agent) {
-    return acting_for(ref, agent, nullptr);
+    return acting_for(ref, agent);
 }
 
-std::string StaffedModel::acting_for(std::string_view ref,
-                                     std::string_view agent,
-                                     const provider::Messages* messages) {
+std::string StaffedModel::acting_for(std::string_view ref, std::string_view agent) {
     if (!deps_.staff.picked(ref)) {
         return std::string{ref};
     }
     const auto main = deps_.staff.running().main;
     if (deps_.staff.barred(ref)) {
         return main;
-    }
-    {
-        const std::scoped_lock lock(mutex_);
-        if (const auto it = refusals_.find(agent); it != refusals_.end()) {
-            auto& known = it->second;
-            if (messages != nullptr) {
-                const auto mains = known.by.find(main);
-                known.main_too = mains != known.by.end() && messages->holds(mains->second.newest);
-            }
-            if (known.by.contains(ref) && !known.main_too) {
-                return main;
-            }
-        }
     }
     if (!dearer(ref)) {
         return std::string{ref};
@@ -187,7 +172,7 @@ StaffedModel::stream(const provider::Request& request, provider::EventSink& sink
                            ? refusal(main, request)
                            : std::nullopt;
     auto sent = request;
-    sent.model = acting_for(request.model, request.agent, &request.messages);
+    sent.model = acting_for(request.model, request.agent);
     if (mains && (sent.model == main || refusal(request.model, request))) {
         co_return std::unexpected(*mains);
     }
@@ -195,28 +180,29 @@ StaffedModel::stream(const provider::Request& request, provider::EventSink& sink
     // A pick has main to turn to: its provider being down is no reason to wait.
     sent.wait_out_outages =
         !deps_.staff.picked(sent.model) || sent.model == deps_.staff.running().main;
+    if (const auto known = refusal(sent.model, request)) {
+        // What this model refused is still in the conversation: never send it the same thing again.
+        co_return std::unexpected(*known);
+    }
     if (is_planner(request.agent) && deps_.staff.picked(sent.model)) {
         say_who_plans(sent.model);
     }
     auto reply = co_await deps_.model.stream(sent, sink);
-    const bool declined = !reply && provider::refuses_content(reply.error());
+    if (!reply && provider::refuses_content(reply.error())) {
+        // A content refusal is the answer: no automatic switch, restatement or retry of what was
+        // declined. What it refused is remembered so it is not sent it again while it holds it.
+        (void)note_refusal(sent, reply.error());
+        if (reply.error().output_started) {
+            sink.on_restart(); // what came of that reply is void
+        }
+        co_return reply;
+    }
     const bool refused = !reply && account_refused(reply.error());
     if (!reply && deps_.staff.picked(sent.model) &&
-        (declined || refused || pick_to_blame(reply.error(), sent))) {
-        // Down for now (a 5xx, a 429, no connection), not paid for, or not willing to read this:
-        // main answers this call, the pick stays.
-        std::string goes_on; // told once main has taken it
-        if (declined) {
-            if (note_refusal(sent, reply.error())) {
-                goes_on = std::format("{}: {} goes on with {}",
-                                      provider::describe(reply.error()),
-                                      sent.agent.empty() ? sent.model : sent.agent,
-                                      deps_.staff.running().main);
-            }
-            if (reply.error().output_started) {
-                sink.on_restart(); // what came of that reply is void
-            }
-        } else if (refused) {
+        (refused || pick_to_blame(reply.error(), sent))) {
+        // Down for now (a 5xx, a 429, no connection), or its key and credit: main answers this
+        // call, the pick stays.
+        if (refused) {
             say_stands_in(sent.model, reply.error());
         } else if (!provider::is_retryable(reply.error())) {
             give_up(sent.model,
@@ -231,9 +217,6 @@ StaffedModel::stream(const provider::Request& request, provider::EventSink& sink
         sent.deny_data_collection = false; // the user's own choice
         sent.wait_out_outages = true;
         reply = co_await deps_.model.stream(sent, sink);
-        if (!goes_on.empty() && (reply || !provider::refuses_content(reply.error()))) {
-            deps_.notice(goes_on);
-        }
     }
     if (!reply && provider::refuses_content(reply.error())) {
         (void)note_refusal(sent, reply.error());

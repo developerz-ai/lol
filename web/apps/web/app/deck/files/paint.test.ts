@@ -54,7 +54,8 @@ test('no text makes a pattern start over again and again', () => {
       expect([name, piece, performance.now() - from < 1000]).toEqual([name, piece, true]);
     }
   }
-});
+  // Each of the 160 has its second. Together they take 4 to 5 s, which is the runner's own limit.
+}, 60_000);
 
 test('a file at its largest is painted before anybody notices, and in colours', async () => {
   const one = await Bun.file(`${import.meta.dir}/files-window.tsx`).text();

@@ -60,26 +60,44 @@ Next: [your first merged pull request](docs/guide/start.md), or [the whole guide
 
 The other commands are `/init`, `/resume`, `/model` and `/effort`; `/help` says what each does.
 
+## Connect your routers
+A router pools your plans and keys behind one address. One at work and one of your own? lol takes as many as you have, each under a name you pick:
+```bash
+lol connect router.work.example.com work
+lol connect router.example.com home
+```
+Each opens your browser and shows a code. Sign in, compare the code, approve. There is no key to paste: the router makes one for this machine, good for 90 days, and you can revoke it there. The link works from any device, so a server without a browser is connected the same way. The same line again gives a new key.
+
+| To | Do |
+|---|---|
+| start on one of them, in every repo | `lol use work` |
+| see which one you are on | `lol use` |
+| pick a model of any of them | `/model`, and type part of its name |
+| use one for a single run | `lol -m work.router/glm-5.4` |
+| mix them in one task | you are on `work`, the workers come from the other: `/goal build the import page, workers gpt from home` |
+
+No router yet? [Set one up](https://github.com/developerz-ai/multi-ai-router#-quick-start), it is open source. More on [two routers side by side](docs/guide/providers.md#two-orgs-two-routers), and on [other providers](docs/guide/providers.md).
+
 ## Measured
-By `bench/run.sh` on the v1.12.0 release binary, on a GitHub runner, 2026-12-26 ([the run](https://github.com/developerz-ai/lol/actions/runs/52022758098), [every release](https://developerz-ai.github.io/lol/measured.html)).
+By `bench/run.sh` on the v1.13.0 release binary, on a GitHub runner, 2026-12-27 ([the run](https://github.com/developerz-ai/lol/actions/runs/52160634794), [every release](https://developerz-ai.github.io/lol/measured.html)).
 
 | | measured | budget |
 |---|---|---|
-| `lol -v`, from start to exit | 0.8 ms | 3 ms |
+| `lol -v`, from start to exit | 0.6 ms | 3 ms |
 | memory, waiting for you | 12.1 MiB | 25 MiB |
-| memory, six agents streaming, with the programs lol starts | 24.3 MiB | 40 MiB |
+| memory, six agents streaming, with the programs lol starts | 22.0 MiB | 40 MiB |
 | the one file to install | 15.9 MiB | 17 MiB |
-| first token, from a local test server | 8.8 ms | 10 ms |
+| first token, from a local test server | 6.0 ms | 10 ms |
 
 Beside Claude Code and Codex, by [`bench/beside.py`](bench/beside.py): the middle of 10 rounds on one laptop (Ryzen 7 5700U, Linux), 2026-12-27. Each program has an empty home and gets its answers from a local test server; its first start there is left out, and Codex runs without its background server.
 
-| | lol 1.12.0 | Claude Code 2.1.358 | Codex 0.180.0 |
+| | lol 1.13.0 | Claude Code 2.1.358 | Codex 0.180.0 |
 |---|---|---|---|
-| memory, waiting for you | 11.0 MiB | 145.9 MiB | 231.5 MiB |
-| memory, after one answer | 12.6 MiB | 164.1 MiB | 245.8 MiB |
-| from start to the prompt | 12 ms | 111 ms | 21 ms |
-| from start until the line you gave it is at the model | 144 ms | 184 ms | 164 ms |
-| `--version`, from start to exit | 1.4 ms | 7.5 ms | 7.1 ms |
+| memory, waiting for you | 10.8 MiB | 145.9 MiB | 229.8 MiB |
+| memory, after one answer | 12.7 MiB | 163.9 MiB | 244.5 MiB |
+| from start to the prompt | 23 ms | 233 ms | 40 ms |
+| from start until the line you gave it is at the model | 156 ms | 375 ms | 352 ms |
+| `--version`, from start to exit | 2.1 ms | 14.8 ms | 13.1 ms |
 | the installed program | 15.9 MiB | 311.3 MiB | 302.7 MiB |
 
 These are the programs, not the work they do: with a real model, most of the time is the model's.

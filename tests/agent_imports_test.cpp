@@ -5,11 +5,15 @@
 #include "support/agent_fakes.hpp"
 
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
+#include <catch2/matchers/catch_matchers_vector.hpp>
 
 #include <algorithm>
 #include <array>
 #include <format>
+#include <span>
 #include <string>
+#include <vector>
 
 namespace {
 
@@ -678,6 +682,135 @@ TEST_CASE("imports: aider and opencode configs linked from outside are not read"
     CHECK(std::ranges::all_of(set.listed(), [](const imports::Listed& l) {
         return l.why.find("resolves outside") != std::string::npos;
     }));
+}
+
+TEST_CASE("imports: a link to nothing is named, wherever it stands", "[agent][imports]") {
+    // Failure first: it was passed over like a file nobody made, and its rules were missed by none.
+    Repo r;
+    const auto broken = [&r](std::string_view at) {
+        const auto link = r.dir.path() / at;
+        fs::create_directories(link.parent_path());
+        fs::create_symlink("moved", link);
+    };
+    r.dir.write(".aider.conf.yml", "read: [READ.md, never-made.md]\n");
+    r.dir.write("opencode.json", R"({"instructions": ["docs/one.md", "docs/many/*.md"]})");
+    std::vector<std::string> rules{"AGENTS.md",
+                                   "READ.md",
+                                   "docs/one.md",
+                                   "docs/many/two.md",
+                                   ".cursor/rules",
+                                   ".github/instructions/three.instructions.md"};
+    const std::vector<std::string> roles{".claude/agents", ".opencode/agent/web.md"};
+    const std::vector<std::string> skills{".claude/skills", ".agents/skills/deploy"};
+    std::ranges::for_each(rules, broken);
+    std::error_code there; // on a Mac: the names are one there, which is named once
+    fs::create_symlink("moved", r.dir.path() / "AGENTS.MD", there);
+    if (!there) {
+        rules.emplace_back("AGENTS.MD");
+    }
+    std::ranges::for_each(roles, broken);
+    std::ranges::for_each(skills, broken);
+
+    const auto named = [&r](std::span<const imports::Listed> files) {
+        std::vector<std::string> out;
+        for (const auto& file : files) {
+            CHECK(file.why == "links to a path that is not there; not loaded");
+            CHECK(file.fix == "correct the link");
+            out.push_back(fs::path(file.path).lexically_relative(r.dir.path()).generic_string());
+        }
+        return out;
+    };
+    using Catch::Matchers::UnorderedEquals;
+    CHECK_THAT(named(imports::InstructionSet::discover(r.roots()).listed()),
+               UnorderedEquals(rules));
+    CHECK_THAT(named(imports::discover_roles(r.roots()).problems), UnorderedEquals(roles));
+    CHECK_THAT(named(imports::discover_skills(
+                         r.roots(), lol::prompt::Library(std::span<const lol::embedded::Entry>{}))
+                         .problems),
+               UnorderedEquals(skills));
+}
+
+TEST_CASE("imports: a folder on the way that links to nothing is named, once", "[agent][imports]") {
+    Repo r;
+    r.dir.write(".aider.conf.yml", "read: style/READ.md\n");
+    r.dir.write("opencode.json",
+                R"({"instructions": ["docs/one.md", "docs/many/*.md", "guides/more/**/*.md"]})");
+    for (const auto* const folder : {".claude", ".opencode", "style", "docs", "guides"}) {
+        fs::create_symlink("moved", r.dir.path() / folder);
+    }
+    const auto named = [&r](std::span<const imports::Listed> files) {
+        std::vector<std::string> out;
+        for (const auto& file : files) {
+            CHECK(file.why == "links to a path that is not there; not loaded");
+            out.push_back(fs::path(file.path).lexically_relative(r.dir.path()).generic_string());
+        }
+        return out;
+    };
+    using Names = std::vector<std::string>;
+    CHECK(named(imports::InstructionSet::discover(r.roots()).listed()) ==
+          Names{".claude", "style", "docs", "guides"});
+    CHECK(named(imports::discover_roles(r.roots()).problems) == Names{".claude", ".opencode"});
+    CHECK(named(imports::discover_skills(
+                    r.roots(), lol::prompt::Library(std::span<const lol::embedded::Entry>{}))
+                    .problems) == Names{".claude", ".opencode"});
+}
+
+TEST_CASE("imports: the folder of an opencode pattern may be a link in the repo, not out of it",
+          "[agent][imports]") {
+    // Failure first: the walk went past a linked folder, and nobody heard of its files.
+    Repo r;
+    TempDir outside;
+    outside.write("private.md", "SECRET");
+    r.dir.write("real/tabs.md", "Use tabs.");
+    r.dir.write("opencode.json", R"({"instructions": ["docs/*.md", "out/**/*.md"]})");
+    fs::create_symlink("real", r.dir.path() / "docs");
+    fs::create_symlink(outside.path(), r.dir.path() / "out");
+    const auto set = imports::InstructionSet::discover(r.roots());
+    CHECK(sources(set, r.dir.path()) == std::vector<std::string>{"docs/tabs.md"});
+    REQUIRE(set.listed().size() == 1);
+    CHECK(set.listed()[0].path == (r.dir.path() / "out").string());
+    CHECK(set.listed()[0].why.starts_with("resolves outside "));
+}
+
+TEST_CASE("imports: a pattern that begins in a dir no walk enters finds nothing there",
+          "[agent][imports]") {
+    // Another branch's checkout has rules of its own, and what a build wrote has none.
+    Repo r;
+    r.dir.write(".claude/worktrees/other/docs/STYLE.md", "Theirs.");
+    r.dir.write("build/docs/STYLE.md", "Copied.");
+    r.dir.write("docs/STYLE.md", "Ours.");
+    fs::create_symlink(".claude/worktrees/other", r.dir.path() / "theirs");
+    const auto [pattern, found] = GENERATE(table<std::string, std::vector<std::string>>({
+        {".claude/worktrees/**/*.md", {}},
+        {".claude/worktrees/other/**/*.md", {}},
+        {"theirs/docs/*.md", {}},
+        {"build/**/*.md", {}},
+        {"docs/*.md", {"docs/STYLE.md"}},
+    }));
+    INFO(pattern);
+    r.dir.write("opencode.json", std::format(R"({{"instructions": ["{}"]}})", pattern));
+    CHECK(sources(imports::InstructionSet::discover(r.roots()), r.dir.path()) == found);
+}
+
+TEST_CASE("imports: a config in a dir no walk enters means that dir, and no other of them",
+          "[agent][imports]") {
+    Repo r;
+    r.dir.write(".claude/worktrees/other/docs/STYLE.md", "Theirs.");
+    r.dir.write("build/docs/STYLE.md", "Ours.");
+    r.dir.write("build/tmp/STYLE.md", "Scratch.");
+    fs::create_symlink(".claude/worktrees/other", r.dir.path() / "theirs");
+    fs::create_symlink("../.claude/worktrees/other/docs", r.dir.path() / "build/alias");
+    const auto [pattern, found] = GENERATE(table<std::string, std::vector<std::string>>({
+        {"alias/*.md", {}},
+        {"../theirs/docs/*.md", {}},
+        {"../.claude/worktrees/other/docs/*.md", {}},
+        {"tmp/*.md", {}},
+        {"docs/*.md", {"build/docs/STYLE.md"}},
+        {"docs/**/*.md", {"build/docs/STYLE.md"}},
+    }));
+    INFO(pattern);
+    r.dir.write("build/opencode.json", std::format(R"({{"instructions": ["{}"]}})", pattern));
+    CHECK(sources(imports::InstructionSet::discover(r.roots("build")), r.dir.path()) == found);
 }
 
 TEST_CASE("imports: a problem in lol's own MCP configs is named, another agent's is not",

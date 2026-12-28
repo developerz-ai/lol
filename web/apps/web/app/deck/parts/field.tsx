@@ -242,7 +242,13 @@ export function Switch(props: SwitchProps): JSX.Element {
         checked={props.checked}
         disabled={props.disabled}
         aria-describedby={noteOf(props, id)}
-        onChange={(event) => props.onChange(event.currentTarget.checked)}
+        onChange={(event) => {
+          const on = event.currentTarget.checked;
+          // The browser has ticked it already, and the kit writes only a `checked` that changes: a
+          // refusal changes nothing, so the tick would stay. Taken back until it is so.
+          event.currentTarget.checked = props.checked;
+          props.onChange(on);
+        }}
       />
       <Note id={id} hint={props.hint} />
     </div>
