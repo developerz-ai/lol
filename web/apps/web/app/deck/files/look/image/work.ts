@@ -2,6 +2,7 @@
 // drawn once more by its name, and so can those that do: a few lines are a billion shapes then. They
 // are made on the thread of the page, and nothing stops that but closing the tab.
 import { dataIn, dataType, isPicture } from '../data';
+import { countOf } from '../scan';
 import { HIDDEN, named, namesIn, type Paint, type Said, saidIn } from './paints';
 
 /** One is a shape drawn once, some 8 µs on a fast machine: all of it is about two seconds. */
@@ -37,13 +38,8 @@ const sum = ({ own, copied, more }: Weight): number => own + COPY * copied + mor
 /** None of something without an end is none. */
 const times = (count: number, work: number): number => (count === 0 ? 0 : count * work);
 
-/** Read by nobody yet: reading a million elements is what takes the time. */
-const isFull = (text: string): boolean => {
-  let tags = 0;
-  for (let at = text.indexOf('<'); at >= 0; at = text.indexOf('<', at + 1)) tags += 1;
-  // Each may have an end.
-  return tags > 2 * MOST_WORK;
-};
+/** An element and its end: reading a million of them is what takes the time. */
+const MOST_TAGS = 2 * MOST_WORK;
 
 /** The drawing in an address, '' for what the browser cannot read either. */
 const insideOf = (address: string): string => {
@@ -59,12 +55,24 @@ class Count {
   readonly #effects = new Map<Element, number>();
   readonly #drawings = new Map<string, number>();
   readonly #page: Document;
+  /** In its own measure, 0 where it does not say it. */
+  readonly #size: { readonly width: number; readonly height: number };
   readonly #said: Said;
   /** So many drawings hold this one. */
   readonly #inside: number;
 
   constructor(page: Document, said: Said, inside: number) {
     this.#page = page;
+    const root = page.documentElement;
+    const box =
+      root
+        .getAttribute('viewBox')
+        ?.slice(0, 200)
+        .trim()
+        .split(/[\s,]+/) ?? [];
+    const sizeOf = (side: string, said: string | undefined): number =>
+      Number.parseFloat(said ?? root.getAttribute(side) ?? '') || 0;
+    this.#size = { width: sizeOf('width', box[2]), height: sizeOf('height', box[3]) };
     this.#said = said;
     this.#inside = inside;
   }
@@ -111,7 +119,15 @@ class Count {
 
   #corners(name: string, value: string): number {
     if (name !== 'd' && name !== 'points') return 0;
-    return value.match(/\d*\.?\d+/g)?.length ?? 0;
+    // Rather more than there are: `1.5` has two.
+    let [numbers, wasDigit] = [0, false];
+    for (let at = 0; at < value.length; at += 1) {
+      const code = value.charCodeAt(at);
+      const isDigit = code >= 48 && code <= 57;
+      if (isDigit && !wasDigit) numbers += 1;
+      wasDigit = isDigit;
+    }
+    return numbers;
   }
 
   /** What an address takes that is itself a file. */
@@ -155,21 +171,13 @@ class Count {
     }
     // In shares of its shape, or in the measure of the drawing.
     const isInAll = filter.getAttribute('filterUnits') === 'userSpaceOnUse';
-    const root = this.#page.documentElement;
-    const box =
-      root
-        .getAttribute('viewBox')
-        ?.trim()
-        .split(/[\s,]+/) ?? [];
-    const share = (side: string, says: string | undefined): number => {
+    const share = (side: 'width' | 'height'): number => {
       const reach = filter.getAttribute(side) ?? REACH;
       const size = Number.parseFloat(reach) || 0;
       if (reach.trim().endsWith('%')) return size / 100;
-      return isInAll
-        ? size / (Number.parseFloat(says ?? root.getAttribute(side) ?? '') || 1)
-        : size;
+      return isInAll ? size / (this.#size[side] || 1) : size;
     };
-    const area = share('width', box[2]) * share('height', box[3]);
+    const area = share('width') * share('height');
     work *= Math.min(FARTHEST, Math.max(1, area / 1.44));
     this.#effects.set(filter, work);
     return work;
@@ -178,7 +186,7 @@ class Count {
 
 const countIn = (drawing: string, inside: number): number => {
   if (drawing === '') return 0;
-  if (inside > MOST_INSIDE || isFull(drawing)) return Infinity;
+  if (inside > MOST_INSIDE || countOf(drawing, '<', MOST_TAGS) === MOST_TAGS) return Infinity;
   const page = new DOMParser().parseFromString(drawing, 'image/svg+xml');
   // `<?xml-stylesheet href="data:…"?>`
   for (const { nodeType, nodeValue } of page.childNodes) {
@@ -189,7 +197,7 @@ const countIn = (drawing: string, inside: number): number => {
   if (said === undefined) return Infinity;
   const work = sum(new Count(page, said, inside).weigh(page.documentElement, 0));
   // Each rule is held against each element, most of them only by their first letters.
-  return work + (said.rules * all.length) / 1000;
+  return work + said.held / 1000;
 };
 
 /** More than any number where there is no end to it, or where nobody can tell. */

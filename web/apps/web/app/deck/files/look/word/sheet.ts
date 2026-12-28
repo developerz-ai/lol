@@ -4,9 +4,10 @@
 import { isPicture } from '../data';
 
 /** Elements and classes by their names, each in another one, and the sign before an item. */
-const OWN = /^(?:[\w\s.>-]|[^\0-\x7f])+(?:::?before)?$/;
-const ADDRESS = /url\(\s*["']?([^)"'\\]*)["']?\s*\)/gi;
-const LOADS = /(?:url|src|image|image-set)\(/i;
+const OWN = /^[\w\s.>\u0080-\uffff-]+(?:::?before)?$/;
+/** One after the other: words between quotes, a whole address, and what else loads something. */
+const PIECE =
+  /"[^"\\]*(?:\\[\s\S][^"\\]*)*"|'[^'\\]*(?:\\[\s\S][^'\\]*)*'|url\(\s*"([^"\\]*)"\s*\)|url\(([^)"'\\]*)\)|(?:url|src|image|image-set)\(/gi;
 const STAYS: ReadonlySet<string> = new Set(['static', 'relative', 'absolute']);
 
 const isPlain = (name: string, value: string): boolean => {
@@ -15,9 +16,13 @@ const isPlain = (name: string, value: string): boolean => {
   // Where a browser keeps a value as it was written, a letter can be written as its number.
   const isRaw = name.startsWith('--') || value.includes('var(');
   if (value.includes('\\') && (isRaw || name !== 'content')) return false;
-  // A picture of the file itself is the sign of a list; a drawing could stop the page.
-  const others = value.replace(ADDRESS, (all, address: string) => (isPicture(address) ? '' : all));
-  return !LOADS.test(others);
+  // Between its signs a remark can hide what is a quote and what is none.
+  if (isRaw && value.includes('/*')) return false;
+  for (const [piece, quoted, bare] of value.matchAll(PIECE)) {
+    // A picture of the file itself is the sign of a list; a drawing could stop the page.
+    if (!/^["']/.test(piece) && !isPicture(quoted ?? bare ?? '')) return false;
+  }
+  return true;
 };
 
 /** For a font that is not here: of its kind, and not whatever the browser has first. */

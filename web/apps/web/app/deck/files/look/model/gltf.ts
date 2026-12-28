@@ -56,7 +56,7 @@ export const loadBeside = async (gltf: Gltf, source: Source): Promise<Beside> =>
   const load = async (named: Named, isNeeded: boolean): Promise<void> => {
     const { uri: address = '' } = named;
     const type = dataType(address);
-    if (type !== undefined && !urls.has(address)) {
+    if (type !== undefined && !urls.has(address) && urls.size < MOST_FILES) {
       // Whatever else is called a picture is only bytes.
       const blob = new Blob([dataIn(address)], { type: isPicture(address) ? type : '' });
       urls.set(address, URL.createObjectURL(blob));

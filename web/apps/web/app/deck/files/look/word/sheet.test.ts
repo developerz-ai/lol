@@ -43,6 +43,9 @@ test('no address is loaded for it and nothing stays in its place while it is scr
     '--docx-rid1: url(data:image/s\tvg+xml;base64,PHN2Zz4=)',
     'background-image: url("data:image/svg\t+xml;base64,PHN2Zz4=")',
     'background-image: url("d\tata:text/html,a")',
+    // What stands between quotes is only words, and what follows them is not.
+    'content: "\\"" url(https://example.com/a.png) "x"',
+    '--a: /* " */ url(https://example.com/a.png) /* " */',
     'position: fixed',
     'position: sticky',
     'position: var(--a)',
@@ -53,6 +56,7 @@ test('no address is loaded for it and nothing stays in its place while it is scr
   const own = '--docx-rid1: url(data:image/png;base64,AA==);';
   expect(told(own)).toBe(own);
   expect(told('position: relative; color: red')).toBe('position: relative; color: red;');
+  expect(told('content: "url(" counter(a)')).toBe('content: "url(" counter(a);');
 });
 
 test('a font that is not here is another one of its kind', () => {

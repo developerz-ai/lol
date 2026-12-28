@@ -75,8 +75,11 @@ test('what would stop the page is refused: text of many megabytes, or a few line
   const { names, load } = library();
   const reason = async (files: Parameters<typeof zip>[0], loads: typeof load = load) => {
     const { stage, hooks } = aStage('/a.docx', { '/a.docx': zip(files) });
-    const thrown = await wordBy(loads)(stage, hooks).catch((error: unknown) => error);
-    return toldIn(thrown).reason;
+    const thrown = await wordBy(loads)(stage, hooks).then(
+      () => undefined,
+      (error: unknown) => error,
+    );
+    return thrown === undefined ? undefined : toldIn(thrown).reason;
   };
   // The text of a part counts, and not what the part is called.
   const text = `<w:p/>${' '.repeat(5 * 1024 * 1024)}`;
@@ -87,6 +90,19 @@ test('what would stop the page is refused: text of many megabytes, or a few line
   expect(await reason({ 'word/document.xml': odd, 'word/one.bin': odd })).toBe('tooLong');
   await reason({ 'word/document.xml': text, 'word/one.odttf': new Uint8Array(9e6) });
   expect(names).toEqual(['word/document.xml', 'word/one.odttf']);
+
+  // These the library would hold against a pattern for hours, by whatever name the part goes.
+  const long = `a${' '.repeat(300)}`;
+  for (const bad of [
+    `<w:rFonts w:ascii="${long}"/>`,
+    `<w:sz w:val="${'1'.repeat(300)}"/>`,
+    `<wp:posOffset>${'1'.repeat(300)}</wp:posOffset>`,
+    '<w:p/>'.repeat(1_000_000),
+  ]) {
+    expect(await reason({ 'word/one.png': `<w:document>${bad}</w:document>` })).toBe('tooLong');
+  }
+  const kept = `<w:docVar w:name="a" w:val="${long}"/><w:docPr descr="${long}"/><w:t>${long}</w:t>`;
+  expect(await reason({ 'word/document.xml': `<w:document>${kept}</w:document>` })).toBeUndefined();
 
   // One header on each of many pages is drawn as often.
   const header = { tagName: 'p', children: ['of'] };
@@ -148,6 +164,11 @@ test('only what shows something is made, with nothing on it that loads or runs',
   expect(image.attributes.src).toBe('data:image/png;base64,AA==');
   const some = make({ tagName: '#fragment', children: ['a', 'b'] });
   expect([some.textContent, css]).toEqual(['ab', []]);
+
+  // A style takes over all of another one, and thousands take that.
+  expect(() => make({ tagName: 'style', children: ['a'.repeat(5 * 1024 * 1024)] })).toThrow(
+    'tooLong',
+  );
 
   // A link says where it leads before anything opens.
   const link = make({ tagName: 'a', href: 'https://example.com', children: ['there'] });

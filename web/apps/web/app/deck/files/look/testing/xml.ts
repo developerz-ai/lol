@@ -1,11 +1,15 @@
-// As much of a browser's XML as the count of a drawing asks for. It knows no entities and complains
-// of nothing: what a browser makes of a broken one is for the test in a real one.
+// As much of a browser's XML as the count of a drawing and the bounds of a Word file ask for. One that
+// is no XML is refused, a bare `&` too: a test with it would prove nothing.
 import { because } from '../errors';
 import { styleOf } from './css';
 
 class Node {
   readonly childNodes: Node[] = [];
-  readonly attributes: { readonly name: string; readonly value: string }[] = [];
+  readonly attributes: {
+    readonly name: string;
+    readonly localName: string;
+    readonly value: string;
+  }[] = [];
   parentElement: Node | null = null;
   constructor(
     readonly nodeType: number,
@@ -60,6 +64,23 @@ class Node {
 
 const TOKEN = /<\?([^?]*)\?>|<\/[^>]*>|<([\w:-]+)((?:\s+[\w:-]+="[^"]*")*)\s*(\/?)>|([^<]+)/g;
 
+const SIGNS: Readonly<Record<string, string>> = {
+  amp: '&',
+  lt: '<',
+  gt: '>',
+  quot: '"',
+  apos: "'",
+};
+const plain = (text: string): string => {
+  if (!text.includes('&')) return text;
+  if (/&(?!(?:#\d+|amp|lt|gt|quot|apos);)/.test(text)) throw because('broken');
+  return text.replace(/&(#?)(\w+);/g, (_, isCode: string, name: string) =>
+    isCode === '' ? (SIGNS[name] ?? '') : String.fromCharCode(Number(name)),
+  );
+};
+/** A blank as it is written is a space there, whichever it was; one by its number stays. */
+const attributeOf = (text: string): string => plain(text.replace(/[\t\n\r]/g, ' '));
+
 export class Parser {
   parseFromString(text: string): Node {
     const page = new Node(9, '#document');
@@ -71,17 +92,22 @@ export class Parser {
     };
     for (const [whole, order, tag, attributes = '', end, words] of text.matchAll(TOKEN)) {
       if (order !== undefined) put(new Node(7, '', order));
-      else if (words !== undefined) put(new Node(3, '', words));
+      else if (words !== undefined) put(new Node(3, '', plain(words)));
       else if (tag === undefined) into = into.parentElement ?? page;
       else {
         const node = put(new Node(1, tag.replace(/^.*:/, '')));
         for (const [, name = '', value = ''] of attributes.matchAll(/([\w:-]+)="([^"]*)"/g)) {
-          node.attributes.push({ name, value });
+          node.attributes.push({
+            name,
+            localName: name.replace(/^.*:/, ''),
+            value: attributeOf(value),
+          });
         }
         if (end === '') into = node;
       }
       if (whole === '') break;
     }
+    if (into !== page) throw because('broken');
     return page;
   }
 }

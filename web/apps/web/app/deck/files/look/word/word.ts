@@ -7,6 +7,7 @@ import { scaleOf } from '../scale';
 import { sniff } from '../sniff';
 import type { Shown, Viewer } from '../viewer';
 import { here, openZip, zipOf } from '../zip';
+import { isBounded } from './bounds';
 import { css as ours } from './paper.gen';
 import { makerFor } from './safe';
 
@@ -43,8 +44,10 @@ const drawn = async (
     if (entry.name.endsWith('/')) continue;
     const bytes = await still(zip.unpack(entry, left));
     left -= bytes.length;
-    if (isXml(bytes)) text -= bytes.length;
-    if (text < 0) throw because('tooLong');
+    if (isXml(bytes)) {
+      text -= bytes.length;
+      if (text < 0 || !isBounded(new TextDecoder().decode(bytes))) throw because('tooLong');
+    }
     files.push([entry.name, bytes]);
   }
   const { h, css } = makerFor(stage.t('look.type.image'), stage.link);
@@ -55,6 +58,9 @@ const drawn = async (
     // A page of another kind in the file, which would be shown in a frame.
     renderAltChunks: false,
     useBase64URL: true,
+    // A browser reads past the first line of a file by itself; the library looks for it with a pattern
+    // that does not end where there are many.
+    trimXmlDeclaration: false,
     h: h as never,
   };
   const parsed = await still(parseAsync(zipOf(files), options));

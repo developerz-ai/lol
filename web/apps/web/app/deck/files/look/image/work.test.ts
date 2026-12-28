@@ -65,21 +65,22 @@ test('a few lines that are a billion shapes are refused, by whatever name they a
   expect(isRefused(`<image href="data:image/svg+xml,${encodeURIComponent(svg(uses))}"/>`)).toBe(
     true,
   );
-  // Spelled as a browser reads it, and one that is brought later.
+  // Spelled as a browser reads it, and one that is brought later: of several, only in `values`.
   const bomb = `<svg xmlns="http://www.w3.org/2000/svg">${uses}</svg>`;
-  for (const address of [
-    `da\tta:image/s\tvg+xml;bas\te64,${btoa(bomb)}`,
-    `data:image/svg+xml,${encodeURIComponent(bomb).replace('%3Cuse', '%3Cu\tse')}`,
-  ]) {
+  const letters = `da&#9;ta:image/s&#10;vg+xml;bas&#9;e64,${btoa(bomb)}`;
+  const signs = `data:image/svg+xml,${encodeURIComponent(bomb).replaceAll('%3Cuse', '%3Cu&#9;se')}`;
+  for (const address of [letters, signs]) {
     expect(isRefused(`<image xlink:href="${address}"/>`)).toBe(true);
-    expect(
-      isRefused(
-        `<image><set attributeName="href" values="a.png;${address.replace(';', '&')}"/></image>`,
-      ),
-    ).toBe(true);
+    const later = `<set attributeName="href" to="${address}"/>`;
+    expect(isRefused(`<image>${later}</image>`)).toBe(true);
+    expect(isRefused(`<image id="i"/>${later.replace('<set', '<set href="#i"')}`)).toBe(true);
   }
+  const several = `a.png; ${signs.replaceAll('&#9;', '')}`;
+  expect(isRefused(`<image><animate attributeName="href" values="${several}"/></image>`)).toBe(
+    true,
+  );
   expect(isRefused('<image href="data:image/png;base64,AA"/>')).toBe(false);
-  expect(isRefused('<image href="data:text/c\tss,a"/>')).toBe(true);
+  expect(isRefused('<image href="data:text/c&#9;ss,a"/>')).toBe(true);
   const line = Array.from({ length: 1000 }, (_, at) =>
     group(`c${at + 1}`, `<use href="#c${at}"/>`),
   );
@@ -120,6 +121,15 @@ test('effects, marks on each corner and what is only laid over cost what a brows
   expect(isRefused(`${mark}<g marker-end="url(#m)">${line}</g>`)).toBe(false);
   expect(isRefused(`<text>${'word '.repeat(1e6)}</text>`)).toBe(true);
   expect(isRefused(`<style>${'/* word */'.repeat(1e5)}</style>`)).toBe(false);
+  expect(isRefused(`<style>${'a{}'.repeat(60_000)}</style>`)).toBe(true);
+  // Held against all that stands beside each.
+  const many = '<rect/>'.repeat(20_000);
+  expect(isRefused(`<style>rect { fill: red; }</style>${many}`)).toBe(false);
+  expect(isRefused(`<style>rect[class~="b"] { fill: red; }</style>${many}`)).toBe(false);
+  for (const beside of ['.b ~ rect', 'rect:has(~ .b)']) {
+    expect(isRefused(`<style>${beside} { fill: red; }</style>${many}`)).toBe(true);
+    expect(isRefused(`<style>${beside} { fill: red; }</style><rect/>`)).toBe(false);
+  }
 });
 
 test('a name counts wherever it is said, and where it is hidden the drawing is refused', () => {

@@ -29,6 +29,8 @@ const NUMBERS: ReadonlySet<string> = new Set(['colSpan', 'rowSpan', 'start']);
  * kilobytes in the file, and a million of them here.
  */
 const MOST = 100_000;
+/** Of one sheet: a style can take over all of another one, and thousands can take that. */
+const MOST_CSS = 4 * 1024 * 1024;
 
 export interface Maker {
   readonly h: (asked: Asked | Node | string) => Node;
@@ -51,8 +53,11 @@ export const makerFor = (picture: string, link: (address: string) => void): Make
     if (typeof asked === 'string') return document.createTextNode(asked);
     const { ns, tagName, className, style, children } = asked;
     if (tagName === 'style') {
-      const text = children?.filter((child) => typeof child === 'string').join('') ?? '';
-      css.push(plainRules(text));
+      for (const text of children ?? []) {
+        if (typeof text !== 'string') continue;
+        if (text.length > MOST_CSS) throw because('tooLong');
+        css.push(plainRules(text));
+      }
       return document.createDocumentFragment();
     }
     if (tagName === '#comment') return document.createComment('');

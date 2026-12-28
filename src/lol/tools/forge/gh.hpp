@@ -162,8 +162,8 @@ public:
     static constexpr std::ptrdiff_t kMostWatches = 3;
     [[nodiscard]] std::shared_ptr<MergeWatch>
     add_watch(std::string base, Landing landing, std::shared_ptr<void> held);
-    // The newest merge into the branch of `watch`, when that is a later one.
-    [[nodiscard]] std::optional<Landing> newer_than(const MergeWatch& watch) const;
+    // The merges into the branch of `watch` after its own, the newest last.
+    [[nodiscard]] std::vector<Landing> newer_than(const MergeWatch& watch) const;
     [[nodiscard]] std::size_t live_waits() const;
     // Tells every pr wait and watch to stop at its next wake (session end).
     void stop_waits() noexcept;
@@ -203,10 +203,9 @@ private:
     std::map<std::int64_t, std::string> receipts_;
     std::map<std::filesystem::path, RepoInfo> repos_; // by cwd: its remote names the repository
     std::vector<std::shared_ptr<WaitHandle>> waits_;
-    std::set<std::string> merging_;                         // PR urls
-    std::set<std::pair<std::string, std::string>> watched_; // base, merge commit
-    std::map<std::string, Landing> newest_;                 // by base
-    std::vector<std::shared_ptr<MergeWatch>> watches_;      // oldest first
+    std::set<std::string> merging_;                        // PR urls
+    std::map<std::string, std::vector<Landing>> landings_; // by base: all watched, by `merged`
+    std::vector<std::shared_ptr<MergeWatch>> watches_;     // oldest first
 };
 
 class GhRunner {

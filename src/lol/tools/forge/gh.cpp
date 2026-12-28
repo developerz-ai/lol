@@ -185,13 +185,15 @@ ForgeState::add_watch(std::string base, Landing landing, std::shared_ptr<void> h
     std::vector<std::shared_ptr<MergeWatch>> taken_over; // they let go outside the lock
     {
         const std::scoped_lock lock(mutex_);
-        if (!watched_.insert({watch->base, landing.sha}).second) {
+        auto& there = landings_[watch->base];
+        if (std::ranges::contains(there, landing.sha, &Landing::sha)) {
             return nullptr;
         }
         std::erase_if(watches_, [](const auto& w) { return w->done.load(); });
-        auto& newest = newest_[watch->base];
-        if (newest.sha.empty() || landing.merged >= newest.merged) {
-            newest = std::move(landing);
+        const auto after = std::ranges::upper_bound(there, landing.merged, {}, &Landing::merged);
+        const bool newest = after == there.end();
+        there.insert(after, std::move(landing));
+        if (newest) {
             std::ranges::copy_if(watches_, std::back_inserter(taken_over), [&](const auto& w) {
                 return w->base == watch->base;
             });
@@ -211,11 +213,11 @@ ForgeState::add_watch(std::string base, Landing landing, std::shared_ptr<void> h
     return watch;
 }
 
-std::optional<ForgeState::Landing> ForgeState::newer_than(const MergeWatch& watch) const {
+std::vector<ForgeState::Landing> ForgeState::newer_than(const MergeWatch& watch) const {
     const std::scoped_lock lock(mutex_);
-    const auto it = newest_.find(watch.base);
-    return it == newest_.end() || it->second.sha == watch.sha ? std::nullopt
-                                                              : std::optional{it->second};
+    const auto& there = landings_.at(watch.base);
+    const auto own = std::ranges::find(there, watch.sha, &Landing::sha);
+    return {std::next(own), there.end()};
 }
 
 std::size_t ForgeState::live_waits() const {

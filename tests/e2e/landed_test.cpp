@@ -88,7 +88,7 @@ TEST_CASE("e2e: a run whose merge turns main red hears of it before it ends", "[
     const auto r = land(deploys(R"("FAILURE")"));
     INFO(r.ran.out << "\n--- stderr\n" << r.ran.err << "\n--- misses\n" << r.model.misses_text());
     CHECK(r.ran.exit.code == 0);
-    CHECK(r.looks == 21);
+    CHECK(r.looks == 22); // as a green one: nothing more came
     CHECK(r.asked.contains("main is red at its merge commit abc: deploy"));
     CHECK(r.model.main_served() == 3);
     CHECK(r.model.judge_calls() == 1); // nobody judged the report that came too early

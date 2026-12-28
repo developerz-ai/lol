@@ -8,15 +8,19 @@
 #include <boost/asio/awaitable.hpp>
 #include <boost/json/parse.hpp>
 #include <boost/json/serialize.hpp>
+#include <catch2/catch_message.hpp>
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>
 
+#include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstddef>
 #include <expected>
 #include <filesystem>
 #include <format>
 #include <memory>
+#include <ranges>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -223,7 +227,7 @@ struct Merges : WaitHarness {
     }
 
     // Each look comes `apart` after the one before.
-    void looks(std::chrono::minutes apart) {
+    void looks(std::chrono::seconds apart) {
         gh.state().now = [this, apart] {
             return lol::test::must(lol::tools::forge::parse_time("2026-12-14T10:05:00Z")) +
                    apart * static_cast<int>(gh.count("sha="));
@@ -266,7 +270,7 @@ TEST_CASE("a merge whose base branch turns red wakes main once, with the jobs an
         "PR #12 is merged, and main is red at its merge commit 012345678: deploy, e2e. Why: pr "
         "{action: \"logs\", run: 77}, pr {action: \"logs\", run: 78}. Mend main in a new PR"));
     CHECK(m.gh.count("run rerun") == 0); // a deploy is not started twice
-    CHECK(m.gh.count("sha=") == 3);
+    CHECK(m.gh.count("sha=") == 4);      // red ends the watch no sooner than green: at two looks
 }
 
 TEST_CASE("a merge whose base branch stays green is silent", "[tools][forge][concurrency]") {
@@ -373,7 +377,7 @@ TEST_CASE("the watch of a merge counts from the merge, however old its commit is
     m.then({job("deploy", "FAILURE")});
     (void)m.merge();
     CHECK(m.told().size() == 1);
-    CHECK(m.gh.count("sha=") == 2);
+    CHECK(m.gh.count("sha=") == 3);
 }
 
 TEST_CASE("the end of a run waits for the newest merge into a branch alone",
@@ -474,28 +478,160 @@ constexpr std::string_view kRed = "main is red at its merge commit 012345678: ";
 
 } // namespace
 
-TEST_CASE("what no newer commit runs again is told at once, the rest when its replacement ended",
+namespace {
+
+// "ci/build red, cd/deploy runs": the checks of the `nth` commit, each word before a slash the
+// workflow of the job behind it.
+json::array checks_of(std::string_view row, int nth) {
+    json::array out;
+    for (const auto part : std::views::split(row, std::string_view(", "))) {
+        const std::string_view check(part);
+        const auto slash = check.find('/');
+        const auto space = check.find(' ');
+        const auto how = check.substr(space + 1);
+        int workflow = 0;
+        for (const char c : check.substr(0, slash)) {
+            workflow = (workflow * 31) + c;
+        }
+        out.push_back(job(check.substr(slash + 1, space - slash - 1),
+                          how == "green"       ? "SUCCESS"
+                          : how == "red"       ? "FAILURE"
+                          : how == "skipped"   ? "SKIPPED"
+                          : how == "cancelled" ? "CANCELLED"
+                                               : "",
+                          (workflow * 10) + nth,
+                          workflow));
+        if (how == "waits") { // for somebody's approval
+            out.back().as_object()["status"] = "WAITING";
+        }
+    }
+    return out;
+}
+
+// What the merges of PR 12, 13 and 14 run, for long enough that every watch has seen it. A commit
+// is merged where it is first named.
+struct Phase {
+    std::array<std::string_view, 3> runs;
+    std::vector<std::string> told; // "12: deploy, e2e", a reminder each
+    std::size_t live = 0;          // watches that go on
+};
+
+struct RuleCase {
+    std::string_view name;
+    std::vector<Phase> phases;
+};
+
+struct Story : Merges {
+    std::array<std::string, 3> shas{
+        std::string(40, 'a'), std::string(40, 'b'), std::string(40, 'c')};
+    std::size_t merged = 0;
+
+    Story() {
+        looks(30s);
+        gh.state().wait_first = 1ms;
+        gh.state().wait_max = 1ms;
+    }
+
+    void enter(const Phase& phase) {
+        const auto named =
+            std::ranges::count_if(phase.runs, [](std::string_view runs) { return !runs.empty(); });
+        const auto& tip = shas.at(static_cast<std::size_t>(named) - 1);
+        for (std::size_t i = 0; i < static_cast<std::size_t>(named); ++i) {
+            gh.reset({std::format("sha={}", shas.at(i))},
+                     {.exit_code = 0,
+                      .out = landed(checks_of(phase.runs.at(i), static_cast<int>(i)), tip),
+                      .err = {}});
+        }
+        for (; merged < static_cast<std::size_t>(named); ++merged) {
+            const auto pr = 12 + static_cast<int>(merged);
+            ready(pr, shas.at(merged), std::format("2026-12-14T10:{}:00Z", pr));
+            (void)merge(pr);
+        }
+        const auto before = gh.count("sha=");
+        REQUIRE(run_until(
+            h.io, [&] { return gh.state().live_waits() == 0 || gh.count("sha=") >= before + 24; }));
+    }
+
+    // Sorted: two watches look in no order of their own.
+    std::vector<std::string> heard() {
+        std::vector<std::string> out;
+        for (const auto& text : h.agent.reminders->drain()) {
+            const auto from = text.find(": ") + 2;
+            out.push_back(std::format(
+                "{}: {}", text.substr(4, 2), text.substr(from, text.find('.', from) - from)));
+        }
+        std::ranges::sort(out);
+        return out;
+    }
+};
+
+} // namespace
+
+TEST_CASE("the watch of a merge tells each red job once, and ends when nothing more can come",
           "[tools][forge][concurrency]") {
-    TwoReds m;
-    const auto first = m.next();
-    CAPTURE(first);
-    CHECK(first.contains(std::format("{}migrate. ", kRed)));
-    CHECK(m.gh.state().live_waits() == 2); // the newer deploy still runs
-    SECTION("it never ran") {
-        m.now_is(kSecond, {job("build", "SUCCESS", 79), job("deploy", "SKIPPED", 79)});
-        const auto got = m.told();
-        REQUIRE(got.size() == 1);
-        CHECK(got[0].contains(std::format("{}deploy. ", kRed))); // and not `migrate` again
+    const std::vector<RuleCase> cases{
+        {"what was told does not end it while another job runs",
+         {{{"ci/build red, cd/deploy runs"}, {"12: build"}, 1},
+          {{"ci/build red, cd/deploy red"}, {"12: deploy"}, 0}}},
+        {"nor what still runs of the same workflow",
+         {{{"ci/build red, ci/e2e runs"}, {"12: build"}, 1},
+          {{"ci/build red, ci/e2e green"}, {}, 0}}},
+        {"a job that waits for an approval does not run",
+         {{{"ci/build red, cd/deploy waits"}, {"12: build"}, 0}}},
+        {"what no newer commit runs is told at once, the rest when it ended there: green",
+         {{{"db/migrate red, cd/deploy red", "cd/deploy runs"}, {"12: migrate"}, 2},
+          {{"db/migrate red, cd/deploy red", "cd/deploy green"}, {}, 0}}},
+        {"red there: both are red",
+         {{{"cd/deploy red", "cd/deploy runs"}, {}, 2},
+          {{"cd/deploy red", "cd/deploy red"}, {"12: deploy", "13: deploy"}, 0}}},
+        {"skipped there",
+         {{{"cd/deploy red", "ci/build green, cd/deploy runs"}, {}, 2},
+          {{"cd/deploy red", "ci/build green, cd/deploy skipped"}, {"12: deploy"}, 0}}},
+        {"cancelled there, by somebody",
+         {{{"cd/deploy red", "cd/deploy runs"}, {}, 2},
+          {{"cd/deploy red", "cd/deploy cancelled"}, {"12: deploy", "13: deploy"}, 0}}},
+        {"cancelled there by a third merge, which runs it as well",
+         {{{"cd/deploy red", "cd/deploy runs"}, {}, 2},
+          {{"cd/deploy red", "cd/deploy cancelled", "cd/deploy runs"}, {}, 2},
+          {{"cd/deploy red", "cd/deploy cancelled", "cd/deploy green"}, {}, 0}}},
+        {"cancelled there by a third merge, which does not",
+         {{{"cd/deploy red", "cd/deploy cancelled", "ci/docs green"}, {"12: deploy"}, 0}}},
+        {"gone there: its workflow was over without it",
+         {{{"cd/deploy red", "cd/build runs"}, {}, 2},
+          {{"cd/deploy red", "cd/build green"}, {"12: deploy"}, 0}}},
+        {"a third merge that does not run it says nothing of the second, which still does",
+         {{{"cd/deploy red", "cd/deploy runs"}, {}, 2},
+          {{"cd/deploy red", "cd/deploy runs", "ci/docs green"}, {}, 2},
+          {{"cd/deploy red", "cd/deploy green", "ci/docs green"}, {}, 0}}},
+        {"what fails after a newer merge is held back as well",
+         {{{"ci/build red, cd/deploy runs"}, {"12: build"}, 1},
+          {{"ci/build red, cd/deploy red", "cd/deploy runs"}, {}, 2},
+          {{"ci/build red, cd/deploy red", "cd/deploy skipped"}, {"12: deploy"}, 0}}},
+    };
+    for (const auto& c : cases) {
+        Story story;
+        for (std::size_t i = 0; i < c.phases.size(); ++i) {
+            CAPTURE(c.name, i);
+            story.enter(c.phases[i]);
+            CHECK(story.heard() == c.phases[i].told);
+            CHECK(story.gh.state().live_waits() == c.phases[i].live);
+        }
     }
-    SECTION("it is green") {
-        m.now_is(kSecond, {job("deploy", "SUCCESS", 79)});
-        CHECK(m.told().empty());
+}
+
+TEST_CASE("more red jobs than one reminder names make a second one",
+          "[tools][forge][concurrency]") {
+    Merges m;
+    json::array red;
+    for (int i = 1; i <= 9; ++i) {
+        red.push_back(job(std::format("j{}", i), "FAILURE", 70 + i));
     }
-    SECTION("the older one was run again, and is green too") {
-        m.now_is(kMerge, {job("migrate", "SUCCESS", 78, 6), job("deploy", "SUCCESS")});
-        m.now_is(kSecond, {job("deploy", "SUCCESS", 79)});
-        CHECK(m.told().empty());
-    }
+    m.then(std::move(red));
+    (void)m.merge();
+    const auto got = m.told();
+    REQUIRE(got.size() == 2);
+    CHECK(got[0].contains(": j1, j2, j3, j4, j5, j6, j7, j8. Why: "));
+    CHECK(got[1].contains(": j9. Why: pr {action: \"logs\", run: 79}. Mend main"));
 }
 
 TEST_CASE("a failure held back for a newer commit is told when the watch ends before that one",
@@ -642,7 +778,7 @@ TEST_CASE("the watch of a merge outlives the worktree that merged", "[tools][for
     REQUIRE(got.size() == 1);
     CHECK(got[0].contains("main is red at its merge commit 012345678: deploy"));
     // No directory says which repository it is, so the call does.
-    CHECK(m.gh.count("--hostname github.com -f owner=acme -f name=widget") == 2);
+    CHECK(m.gh.count("--hostname github.com -f owner=acme -f name=widget") == 3);
 }
 
 TEST_CASE("what a later push cancelled on the base branch is no red",

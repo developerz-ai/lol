@@ -893,6 +893,10 @@ TEST_CASE("run: a proof that a later PR can have broken is asked for again, once
         });
         holds(rig, "g3", "bin/check");
     }
+    SECTION("nor what passed between the two merges on a checkout without the first") {
+        steps.insert(steps.end() - 1, runs("t2", "make test")); // in a worktree of older work
+        holds(rig, "t2", "make test", false);
+    }
     SECTION("nor a worker's run of the same line for main's") {
         steps.push_back(runs("g2", "bin/check"));
         holds(rig, "g2", "bin/check");
@@ -928,6 +932,7 @@ TEST_CASE("run: a proof that no later PR can have broken is not asked for again"
     }
     SECTION("its command passed on the next PR too, whatever call the judge names") {
         steps = {runs("t", "make test"), merges(7), runs("t2", "make test"), merges(9)};
+        holds(rig, "t2", "make test");
     }
     SECTION("the gate of these PRs passed after the last merge") {
         steps.push_back(runs("g", "git pull -q && bin/check 2>&1 | tail -3"));
@@ -981,6 +986,19 @@ TEST_CASE("run: the last merge into each branch has to be in the checkout of a l
     REQUIRE(git != asked.end());
     CHECK(git->contains("'0000007'"));
     CHECK(git->contains("'0000009'"));
+}
+
+TEST_CASE("run: a check between two merges has to have seen those before it alone",
+          "[agent][run][judge]") {
+    Rig rig;
+    holds(rig, "t2", "make test");
+    (void)land(rig, {runs("t", "make test"), merges(7), runs("t2", "make test"), merges(9)});
+    const auto asked = rig.shell.commands();
+    const auto git = std::ranges::find_if(
+        asked, [](const std::string& c) { return c.starts_with("git merge-base"); });
+    REQUIRE(git != asked.end());
+    CHECK(git->contains("'0000007'"));
+    CHECK_FALSE(git->contains("'0000009'"));
 }
 
 TEST_CASE("run: what failed behind a pipe makes no proof new again", "[agent][run][judge]") {
