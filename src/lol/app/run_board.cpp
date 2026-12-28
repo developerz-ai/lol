@@ -29,13 +29,25 @@ std::string text_of(const provider::ToolCall& call) {
     return call.name + (what.empty() ? "" : " " + what);
 }
 
-// It goes on in the background: a command that has no exit code yet, a `pr` that waits, what a
-// merge started on its base branch.
+// It goes on in the background: a command that has no exit code yet, a `pr` that waits.
 bool left_running(const provider::ToolCall& call, const provider::ToolResult& result) {
-    return !result.is_error &&
-           ((call.name == "bash" && !agent::bash_exit_code(result.content)) ||
-            (call.name == "pr" && result.content.starts_with("task ")) ||
-            (call.name == "pr_write" && result.content.contains("\nlol watches what ")));
+    return !result.is_error && ((call.name == "bash" && !agent::bash_exit_code(result.content)) ||
+                                (call.name == "pr" && result.content.starts_with("task ")));
+}
+
+// The branch whose checks lol watches after this merge: `lol watches what 04af8fc runs on main now`
+// (tools/forge/wait.cpp). Empty: none.
+std::string_view watched_branch(const provider::ToolCall& call,
+                                const provider::ToolResult& result) {
+    constexpr std::string_view kRunsOn = " runs on ";
+    const std::string_view text = result.content;
+    const auto line = text.rfind("\nlol watches what ");
+    const auto on = line == text.npos ? line : text.find(kRunsOn, line);
+    if (call.name != "pr_write" || result.is_error || on == text.npos) {
+        return {};
+    }
+    const auto branch = text.substr(on + kRunsOn.size());
+    return branch.substr(0, branch.find(' '));
 }
 
 int merged_of(const std::vector<ui::PrState>& prs) {
@@ -188,12 +200,14 @@ RunBoard::Doing RunBoard::doing_locked(const Agent& agent) const {
         return {.what = agent.streaming ? "writing" : "thinking",
                 .since = agent.streaming.value_or(agent.asked)};
     }
-    // Its turn is over. An agent's then ends, unless a command of its own still runs.
+    // Its turn is over. An agent's then ends, unless something it started still runs.
     const auto since = *agent.replied;
+    auto left_or_finishing =
+        agent.left.empty()
+            ? Doing{.what = "finishing", .since = since}
+            : Doing{.what = "waiting for " + agent.left, .since = since, .waits = true};
     if (agent.row.name != kMain) {
-        return agent.left_running
-                   ? Doing{.what = "waiting for a command", .since = since, .waits = true}
-                   : Doing{.what = "finishing", .since = since};
+        return left_or_finishing;
     }
     if (run_.met) {
         return {.what = "finishing", .since = since};
@@ -212,9 +226,7 @@ RunBoard::Doing RunBoard::doing_locked(const Agent& agent) const {
                 .since = since,
                 .waits = true};
     }
-    return agent.left_running
-               ? Doing{.what = "waiting for a command", .since = since, .waits = true}
-               : Doing{.what = "finishing", .since = since};
+    return left_or_finishing;
 }
 
 std::pair<int, int> RunBoard::progress_locked() const {
@@ -658,7 +670,12 @@ void RunBoard::on_tool_result(std::string_view agent, const provider::ToolResult
     }
     const auto call = std::move(it->second.call);
     calls_.erase(it);
-    who.left_running = who.left_running || left_running(call, result);
+    if (left_running(call, result)) {
+        who.left = "a command";
+    } else if (const auto branch = watched_branch(call, result); !branch.empty()) {
+        // Red there wakes main, whoever merged.
+        agent_locked(kMain).left = std::format("{}'s checks", branch);
+    }
     run_.calls_since += agent == kMain && call.name != "todo" ? 1 : 0;
     auto line = tool_line_of(call, result);
     line.diff = diff_of(call, result);
@@ -713,7 +730,7 @@ void RunBoard::on_agent(std::string_view name,
     a.row.served_by = std::move(served.by);
     if (state == agent::AgentPhase::start) {
         asks_locked(a);
-        a.left_running = false; // it waits for no command of an earlier brief
+        a.left.clear(); // it waits for no command of an earlier brief
         a.row.state = ui::AgentState::working;
         a.row.action = "starting";
         a.row.finished_at.reset(); // back for a follow-up
@@ -796,7 +813,11 @@ void RunBoard::on_judge(const agent::Verdict& verdict) {
     main.judged = false;
     if (verdict.met || verdict.wait.value_or(false)) {
         main.replied = clock_();
-        main.left_running = !verdict.met; // the judge saw what it waits for
+        if (verdict.met) {
+            main.left.clear();
+        } else if (main.left.empty()) { // the judge saw that something still runs
+            main.left = "a command";
+        }
     } else {
         asks_locked(main); // about the gaps
     }

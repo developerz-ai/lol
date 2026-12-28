@@ -50,6 +50,10 @@ test("the demo's gh merges for real: the pull request's head is what main of the
     expect(view()).toMatchObject({ state: "MERGED", mergeCommit: { oid: main } });
     expect(sh(`git -C ${remote} rev-parse main^`).out).toBe(before);
     expect(sh(`git -C ${remote} show main:codes.txt`).out).toBe("done");
+    // Main has no checks of its own, before the merge or after it: lol looks once and is done.
+    const ask = (query: string) => JSON.parse(sh(`gh api graphql -f sha=${main} -f 'query=${query}'`).out).data.repository;
+    expect(ask("pullRequest(number: 12)").pullRequest).toMatchObject({ state: "MERGED", baseRef: { target: { statusCheckRollup: null } } });
+    expect(ask("ref(qualifiedName: $base) object(oid: $sha)")).toMatchObject({ ref: { target: { oid: main } }, object: { checkSuites: { nodes: [] }, statusCheckRollup: null } });
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

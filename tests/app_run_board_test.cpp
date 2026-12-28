@@ -416,21 +416,59 @@ TEST_CASE("app board: a command in the background may be what a finished turn wa
     r.board.on_usage("worker:a", "m", {.out = 5});
     CHECK(now_of(r, 1) == "0s waiting for a command");
 
-    r.board.begin("merges", "", {});
-    r.board.on_tool("main", call_of("c2", "pr_write", R"({"action":"merge","pr":7})"));
-    r.board.on_tool_result("main",
-                           {.call_id = "c2",
-                            .content =
-                                "PR #7 merged: merge sha abc (head d1e2 via squash)\nurl\nlol "
-                                "watches what abc runs on main now: red wakes main"});
-    r.board.on_usage("main", "m", {.out = 5});
-    r.board.on_agent("worker:a", "worker", agent::AgentPhase::done, "m", {});
-    CHECK(now_of(r) == "0s waiting for a command");
-
     r.board.begin("next", "", {}); // counts only what it starts itself
     r.board.on_usage("main", "m", {.out = 5});
     r.board.on_agent("worker:a", "worker", agent::AgentPhase::done, "m", {});
     CHECK(now_of(r) == "0s finishing");
+}
+
+TEST_CASE("app board: after a merge main waits for the checks of the branch it went into",
+          "[app]") {
+    Rig r;
+    r.board.begin("g", "", {});
+    const auto merge = [&r](std::string_view who, std::string_view base) {
+        r.board.on_tool(who, call_of("c1", "pr_write", R"({"action":"merge","pr":7})"));
+        r.board.on_tool_result(
+            who,
+            {.call_id = "c1",
+             .content = std::format("PR #7 merged: merge sha abc (head d1e2 via squash)\nurl\nlol "
+                                    "watches what abc runs on {} now: red wakes main, green says "
+                                    "nothing. Go on, and never poll it",
+                                    base)});
+    };
+    SECTION("its own merge") {
+        merge("main", "main");
+        r.board.on_usage("main", "m", {.out = 5});
+        CHECK(now_of(r) == "0s waiting for main's checks");
+        r.board.on_judging("m");
+        r.board.on_judge({.met = false, .gaps = {}, .wait = true}); // no word of what it waits for
+        CHECK(now_of(r) == "0s waiting for main's checks");
+        r.board.on_judge({.met = true, .gaps = {}});
+        CHECK(now_of(r) == "0s finishing");
+    }
+    SECTION("a worker's: its red wakes main, and the worker is done") {
+        r.board.on_agent("worker:a", "worker", agent::AgentPhase::start, "m", {});
+        merge("worker:a", "release/2.x");
+        r.board.on_usage("worker:a", "m", {.out = 5});
+        CHECK(now_of(r, 1) == "0s finishing");
+        r.board.on_agent("worker:a", "worker", agent::AgentPhase::done, "m", {});
+        r.board.on_usage("main", "m", {.out = 5});
+        CHECK(now_of(r) == "0s waiting for release/2.x's checks");
+    }
+    SECTION("a command that it starts after that is what it waits for then") {
+        merge("main", "main");
+        r.board.on_tool("main", call_of("c2", "bash", R"({"command":"make test"})"));
+        r.board.on_tool_result("main",
+                               {.call_id = "c2", .content = "task bg_1 started (pgid 7); …"});
+        r.board.on_usage("main", "m", {.out = 5});
+        CHECK(now_of(r) == "0s waiting for a command");
+    }
+    SECTION("a merge that nobody watches") {
+        r.board.on_tool("main", call_of("c1", "pr_write", R"({"action":"merge","pr":7})"));
+        r.board.on_tool_result("main", {.call_id = "c1", .content = "PR #7 queued to merge"});
+        r.board.on_usage("main", "m", {.out = 5});
+        CHECK(now_of(r) == "0s finishing");
+    }
 }
 
 TEST_CASE("app board: a PR that lol opened has its title, one it did not open has none", "[app]") {

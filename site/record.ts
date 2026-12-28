@@ -48,7 +48,7 @@ const REPORT = `The checkout takes discount codes, on main.
   Changed:   total() in checkout.py takes a code, receipt.py writes its line
   Verified:  make test → 4 tests, OK
   PRs:       #12 · discount codes · merged
-  Assumed:   a code takes a percentage off the whole order
+  Assumed:   a code lowers the whole order
   Deferred:  none
   Next:      nothing`;
 
@@ -152,7 +152,7 @@ function provider(stop: (why: string) => void) {
 }
 
 // A `gh` that knows one pull request: its one check runs for three seconds, then it is green, and a
-// merge squashes it onto main of the remote, a directory here.
+// merge squashes it onto main of the remote, a directory here. Main has no checks of its own.
 const GH = (state: string, status: string, remote: string) => `#!/bin/sh
 case "$*" in
   "auth token"*) echo gho_demo ;;
@@ -167,6 +167,9 @@ case "$*" in
     [ ! -f '${state}.merged' ] || { open=MERGED; commit="{\\"oid\\":\\"$(cat '${state}.merged')\\"}"; }
     echo "{\\"state\\":\\"$open\\",\\"headRefOid\\":\\"$(cat '${state}')\\",\\"mergeCommit\\":$commit,\\"url\\":\\"https://github.com/acme/shop/pull/12\\"}" ;;
   *compare/*) echo 0 ;;
+  *"object(oid:"*) # what the merge started on main
+    main=$(cat '${state}.merged')
+    echo "{\\"data\\":{\\"repository\\":{\\"ref\\":{\\"target\\":{\\"oid\\":\\"$main\\"}},\\"object\\":{\\"committedDate\\":\\"$(date -u +%Y-%m-%dT%H:%M:%SZ)\\",\\"checkSuites\\":{\\"nodes\\":[]},\\"statusCheckRollup\\":null}}}}" ;;
   *graphql*)
     check='"status": "COMPLETED", "conclusion": "SUCCESS"'
     [ $(( $(date +%s) - $(cat '${state}.at') )) -ge 3 ] || check='"status": "IN_PROGRESS", "conclusion": null'
@@ -201,7 +204,7 @@ export function project(dir: string): { shop: string; bin: string; remote: strin
   run(["git", "branch", "-q", "-u", "origin/main"], shop);
   const status = JSON.parse(readFileSync(join(ROOT, "tests/fixtures/gh/status_green.json"), "utf8"));
   const pr = status.data.repository.pullRequest;
-  Object.assign(pr, { url: "https://github.com/acme/shop/pull/12", state: "@STATE@", headRefOid: "@HEAD@", reviewDecision: null });
+  Object.assign(pr, { url: "https://github.com/acme/shop/pull/12", state: "@STATE@", headRefOid: "@HEAD@", reviewDecision: null, baseRef: { target: { statusCheckRollup: null } } });
   const contexts = pr.commits.nodes[0].commit.statusCheckRollup.contexts;
   contexts.nodes = contexts.nodes.filter((n: { name?: string }) => n.name === "test");
   // The fixture's dates are old: a check that has run for days would read as stalled.
@@ -244,7 +247,7 @@ async function record(lol: string, cols: number): Promise<Screen> {
       look();
     }
     tmux("send-keys", "Enter");
-    await until(/^done · /m, 60);
+    await until(/^done · /m, 120); // half a minute of it for the look at what the merge started
     await Bun.sleep(1500); // the rows of the finished run go
     look();
     // What the report says of main, asked of main.
