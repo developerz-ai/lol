@@ -274,6 +274,9 @@ void die_as_killed() {
 
 enum class Ran : std::uint8_t { stopped, to_its_end, untraceable };
 
+// From the first call to the last: a moment that one pass stepped over, the next one finds.
+constexpr int kPasses = 2;
+
 // Runs `f` in a child process that stops as it enters its `n`-th system call, so between two of
 // them whatever they are. `then(pid)` runs meanwhile, and the child goes on if it is still alive.
 #if defined(__APPLE__)
@@ -329,7 +332,6 @@ Ran stopped_at_call(int n, F&& f, Then&& then) {
     return Ran::stopped;
 }
 #else
-constexpr int kPasses = 2;
 constexpr int kStride = 1;
 constexpr int kEnds = 1;
 constexpr int kHurry = 1; // each call, however long that takes
@@ -502,7 +504,8 @@ TEST_CASE("FileBatch: killed at any system call, it is swept to all of the files
     const auto hurries = [&] {
         return told && half > 1 && std::chrono::steady_clock::now() >= in_a_minute;
     };
-    for (int n = 0, ends = 0; ends < (hurries() ? 1 : kEnds); n += hurries() ? kHurry : 1) {
+    for (int n = 0, ends = 0, past = 0; ends < (hurries() ? 1 : kEnds);
+         n += hurries() ? kHurry : 1) {
         TempDir dir;
         const TempDir scratch;
         const auto journals = FileBatch::journals(scratch.path());
@@ -523,6 +526,12 @@ TEST_CASE("FileBatch: killed at any system call, it is swept to all of the files
             SKIP("a child process cannot be traced here");
         }
         ends = ran == Ran::to_its_end ? ends + 1 : 0;
+        // The heap makes a few calls more or less each time: the one moment with a single new file
+        // can be stepped over. Then once more from the first call.
+        if (ends == kEnds && !told && ++past < kPasses) {
+            n = -1;
+            ends = 0;
+        }
         const auto is_new = [&dir](const std::string& name) {
             return slurp(dir, name).starts_with("new ");
         };
