@@ -1,10 +1,10 @@
 {
-  "machine": "Intel(R) Xeon(R) 6975P-C, 4 cores, Ubuntu 24.04.5 LTS",
-  "startup_ms": 0.566,
+  "machine": "INTEL(R) XEON(R) PLATINUM 8573C, 4 cores, Ubuntu 24.04.5 LTS",
+  "startup_ms": 0.732,
   "startup_rss_mb": 1.969,
   "binary_mb": 16.353,
-  "idle_rss_mb": 12.367,
-  "stream_rss_mb": 24.984,
-  "first_token_ms": 5.633,
-  "first_token_repo_ms": 9.554
+  "idle_rss_mb": 12.348,
+  "stream_rss_mb": 28.242,
+  "first_token_ms": 8.370,
+  "first_token_repo_ms": 14.421
 }

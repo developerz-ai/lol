@@ -290,7 +290,7 @@ export function build(out: string, versions: Version[]): string[] {
     wide: screenHtml(run.wide, "wide"),
     narrow: screenHtml(run.narrow, "narrow"),
     recorded: `lol ${esc(run.version)}, <time>${esc(run.date)}</time>`,
-    player: read("site/player.js").replace(/^\/\/.*\n/gm, "").replace(/\n\s*/g, "\n").trim(),
+    player: new Bun.Transpiler({ loader: "js", minifyWhitespace: true }).transformSync(read("site/player.js")).trim(),
     measured: latestRows(history, budgets),
     version: esc(latest.release),
     date: latest.date,
