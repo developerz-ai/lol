@@ -12,10 +12,11 @@ export const config = defineRoute({
   // Never by itself: it has no file here.
   hydrate: 'interaction',
   offline: 'network-only',
-  // measured: 3349800 B (x build --target static) — why: every viewer there is. Nobody loads all of
+  // measured: 3475763 B (x build --target static) — why: every viewer there is. Nobody loads all of
   // it: a picture is 118 kB with the frame around it, a PDF 1.9 MB, most of that pdf.js's worker, a
-  // model 0.8 MB, a Word file 0.4 MB.
-  budget: { js: '3272kb' },
+  // model 0.8 MB, a Word file 0.4 MB. Tables, notebooks, databases, archives and fonts are 126 kB
+  // together, as lol reads them itself.
+  budget: { js: '3395kb' },
   meta: ({ t }) => ({
     title: t('look.page.title'),
     description: t('look.page.description'),

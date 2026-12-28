@@ -14,10 +14,11 @@ import {
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { onlyFlags, parseArgs } from './lib/args';
+import { changedSince, type FailedIn } from './lib/changed-since';
 import { Causes, FailedTests, saysNothing } from './lib/ci-log';
 import { type Runner, run } from './lib/exec';
 import { EXIT, main, usage } from './lib/exit';
-import { Gh, needGh, type RunRow } from './lib/gh';
+import { Gh, type JobInfo, needGh, type RunRow } from './lib/gh';
 import { eachLine } from './lib/log';
 import { prStatus, type Verdict } from './lib/pr-status';
 import { printable } from './lib/terminal';
@@ -26,14 +27,17 @@ import { basePolicy, facts, requiredChecks } from './pr-wait';
 export const HELP = `Usage: bin/state
 Where the project stands, on one screen; a line that asks for work ends with the command that goes on:
   main     its last commit and what CI says of it
-  nightly  green, or the red jobs and tests of the last one, and for how many nights
+  nightly  green, or the red jobs and tests of the last one, and for how many nights; under a red
+           one, how the newest run by hand since ended that had all its jobs and its commit
   prs      each open PR with its verdict, in bin/pr-wait's words
   issues   the open ones
   release  the latest, and how many commits main has that it lacks
   web      the build https://lol.developerz.ai runs, against the last commit that changed web/
   relay    what $LOL_RELAY_HEALTH answers, the URL of a relay's /healthz; left out without it
   flaky    tests that were red on main, on two branches, or on a commit that then passed, in the
-           last 60 runs of ci
+           last 60 runs of ci. "test file changed after that run was made: <sha>" is what the local
+           clone says of main: a run tests what main was when it was made, also when it is run again.
+           That commit may have mended the test, or not; without it nothing is known
 It changes nothing and judges nothing. What does not answer within 20 s is one line that says so.
 What the logs of finished runs said is kept in tmp/lol/state/, so only the first call reads them.
 
@@ -100,28 +104,39 @@ export function gated(runner: Runner, slots: number, left: () => number): Runner
   };
 }
 
+/** By `<run>-<attempt>`. */
+interface Kept {
+  /** The red jobs, from their logs. */
+  readonly runs: Record<string, readonly RedJob[]>;
+  /** How each job that was not skipped ended, by its name. */
+  readonly ends: Record<string, Readonly<Record<string, string>>>;
+}
+
 /**
- * The red jobs of finished attempts, from their logs. A finished attempt never changes, so what was
- * read of it is kept in `file`, which holds only what the last call asked for: it cannot grow.
+ * The jobs of finished attempts, and what the logs of the red ones say. A finished attempt never
+ * changes, so what was read of it is kept in `file`, which holds only what the last call asked for:
+ * it cannot grow.
  */
 export class RedJobs {
-  /** Of the rules that read a log: a change to them reads the logs again. */
-  private static readonly VERSION = 2;
-  private readonly kept: Readonly<Record<string, readonly RedJob[]>>;
+  /** Of the rules that read a log and of the file's shape: a change to them reads the logs again. */
+  private static readonly VERSION = 4;
+  private readonly kept: Kept;
   private readonly asked = new Map<string, Promise<readonly RedJob[]>>();
-  private readonly read: Record<string, readonly RedJob[]> = {};
+  private readonly lists = new Map<string, Promise<readonly JobInfo[]>>();
+  private readonly read: Kept = { runs: {}, ends: {} };
 
   constructor(
     private readonly gh: Gh,
     private readonly file: string,
   ) {
-    let kept: { version?: number; runs?: Record<string, readonly RedJob[]> } = {};
+    let kept: Partial<Kept> & { version?: number } = {};
     try {
       if (existsSync(file)) kept = JSON.parse(readFileSync(file, 'utf8')) as typeof kept;
     } catch {
       // Not JSON: it is written anew below.
     }
-    this.kept = kept.version === RedJobs.VERSION ? (kept.runs ?? {}) : {};
+    const { runs = {}, ends = {} } = kept.version === RedJobs.VERSION ? kept : {};
+    this.kept = { runs, ends };
   }
 
   /** Rejects when GitHub does not give the jobs or a log: then nothing is kept of the attempt. */
@@ -132,17 +147,38 @@ export class RedJobs {
     return asked;
   }
 
+  /** How its jobs ended, without the skipped ones. Rejects when GitHub does not give them. */
+  async ends(id: string, attempt: number): Promise<Readonly<Record<string, string>>> {
+    const key = `${id}-${attempt}`;
+    const ends =
+      this.kept.ends[key] ??
+      Object.fromEntries(
+        (await this.list(key, id, attempt))
+          .filter((j) => j.conclusion !== 'skipped')
+          .map((j) => [j.name, j.conclusion]),
+      );
+    this.read.ends[key] = ends;
+    return ends;
+  }
+
+  /** One call for `of` and `ends`. */
+  private list(key: string, id: string, attempt: number): Promise<readonly JobInfo[]> {
+    const list = this.lists.get(key) ?? this.gh.jobsOf(id, attempt);
+    this.lists.set(key, list);
+    return list;
+  }
+
   private async fetch(key: string, id: string, attempt: number): Promise<readonly RedJob[]> {
     const jobs =
-      this.kept[key] ??
+      this.kept.runs[key] ??
       (await Promise.all(
         (
-          await this.gh.jobsOf(id, attempt)
+          await this.list(key, id, attempt)
         )
           .filter((j) => ['failure', 'timed_out'].includes(j.conclusion) && !SUMS.has(j.name))
           .map((j) => this.readLog(j.id, j.name)),
       ));
-    this.read[key] = jobs;
+    this.read.runs[key] = jobs;
     return jobs;
   }
 
@@ -169,7 +205,7 @@ export class RedJobs {
     if (this.asked.size === 0) return; // GitHub gave no list of runs: what is kept is still true.
     mkdirSync(dirname(this.file), { recursive: true });
     const part = `${this.file}.${process.pid}`;
-    writeFileSync(part, JSON.stringify({ version: RedJobs.VERSION, runs: this.read }));
+    writeFileSync(part, JSON.stringify({ version: RedJobs.VERSION, ...this.read }));
     renameSync(part, this.file);
   }
 }
@@ -249,6 +285,8 @@ export interface Deps {
   readonly red: RedJobs;
   /** The review policy on main, which says what a PR's verdict needs. */
   readonly policy: () => Promise<string | undefined>;
+  /** The commit on main that changed the test's file since, as far as the clone can tell. */
+  readonly changedSince: (failed: FailedIn) => Promise<string | undefined>;
   readonly get: (url: string) => Promise<Answer>;
   /** Our relay's /healthz: its address is not public, so it is not in this tree. */
   readonly relay?: string | undefined;
@@ -281,7 +319,40 @@ async function mainNow({ gh, now }: Deps): Promise<string[]> {
   ];
 }
 
-async function nightly({ gh, red, now }: Deps): Promise<string[]> {
+/**
+ * How the newest full run after a red nightly ended: its verdict stands until the next one, also
+ * when what it found is mended. Full is a run by hand alone: ci.yml gives it what it gives the
+ * nightly (every leg, tidy over every file, every test on macOS, the fuzz run), and a push less,
+ * under the same job names. Those names are compared all the same: a run that lacks one of the
+ * nightly's jobs, or had it cancelled, says nothing of it.
+ */
+async function sinceNightly({ gh, red, now }: Deps, last: RunRow): Promise<string[]> {
+  const byHand = await gh.runRows(
+    'workflows/ci.yml/runs?event=workflow_dispatch&branch=main&per_page=20',
+  );
+  const isVerdict = (conclusion = ''): boolean =>
+    ['success', 'failure', 'timed_out'].includes(conclusion);
+  const ended = byHand.filter((r) => r.at > last.at && isVerdict(r.conclusion));
+  for (const r of ended) {
+    const [jobs, again, lacks] = await Promise.all([
+      red.ends(last.id, last.attempt),
+      red.ends(r.id, r.attempt),
+      r.head === last.head ? 0 : gh.behindBy(last.head, r.head),
+    ]);
+    if (lacks > 0 || !Object.keys(jobs).every((j) => isVerdict(again[j]))) continue;
+    const attempt = r.attempt > 1 ? `, attempt ${r.attempt}` : '';
+    const when = `a run of all its jobs, ${ago(now() - Date.parse(r.at))} ago, at ${r.head.slice(0, 7)}${attempt}`;
+    return [
+      r.conclusion === 'success'
+        ? `passed since: ${when} → gh run view ${r.id}`
+        : `red again since: ${when} → ${showRun(r, r.attempt)}`,
+    ];
+  }
+  return [];
+}
+
+async function nightly(deps: Deps): Promise<string[]> {
+  const { gh, red, now } = deps;
   const runs = await gh.runRows('workflows/ci.yml/runs?event=schedule&per_page=20');
   const done = runs.filter((r) => r.status === 'completed');
   const [last] = done;
@@ -294,13 +365,17 @@ async function nightly({ gh, red, now }: Deps): Promise<string[]> {
   if (last === undefined) return since.length > 0 ? since : ['none yet → gh workflow run ci.yml'];
   const age = now() - Date.parse(last.at);
   const when = `${ago(age)} ago, at ${last.head.slice(0, 7)}`;
-  if (age > NIGHTLY_LATE_MS && newest === last) since.push('none since → gh workflow run ci.yml');
+  if (age > NIGHTLY_LATE_MS && newest === last)
+    since.push('no nightly since → gh workflow run ci.yml');
   if (last.conclusion === 'success') return [`green, ${when}`, ...since];
   const green = done.findIndex((r) => r.conclusion === 'success');
   const nights = green === -1 ? done.length : green;
-  const jobs = await red
-    .of(last.id, last.attempt)
-    .catch((e: unknown) => [{ name: 'jobs not known', tests: [], cause: firstLine(e) }]);
+  const [jobs, later] = await Promise.all([
+    red
+      .of(last.id, last.attempt)
+      .catch((e: unknown) => [{ name: 'jobs not known', tests: [], cause: firstLine(e) }]),
+    sinceNightly(deps, last).catch((e: unknown) => [`passed since? not known: ${firstLine(e)}`]),
+  ]);
   return [
     `${last.conclusion}${nights > 1 ? `, night ${nights} in a row` : ''}, ${when} → ${showRun(last, last.attempt)}`,
     ...capped(
@@ -309,6 +384,7 @@ async function nightly({ gh, red, now }: Deps): Promise<string[]> {
       ),
       showRun(last, last.attempt),
     ),
+    ...later,
     ...since,
   ];
 }
@@ -368,7 +444,7 @@ async function relay({ get, relay: url = '' }: Deps): Promise<string[]> {
   return [status === 200 ? said || 'ok' : `${status} ${said} → curl -i ${url}`];
 }
 
-async function flakyTests({ gh, red, now }: Deps): Promise<string[]> {
+async function flakyTests({ gh, red, now, changedSince }: Deps): Promise<string[]> {
   const runs = await gh.runRows(`workflows/ci.yml/runs?per_page=${WINDOW}`);
   const reds: Red[] = [];
   let unread = 0;
@@ -387,13 +463,22 @@ async function flakyTests({ gh, red, now }: Deps): Promise<string[]> {
   const oldest = runs.at(-1);
   const window = `${runs.length} runs of ci in ${ago(now() - Date.parse(oldest?.at ?? ''))}`;
   const found = flaky(reds);
+  const changes = await Promise.all(
+    found
+      .slice(0, SHOWN)
+      .map(({ test, run }) => changedSince({ test, commit: run.head, at: run.at })),
+  );
   return [
     ...(found.length === 0 ? [`no test in ${window}`] : [`${found.length} in ${window}`]),
     ...capped(
-      found.map((f) => {
+      found.map((f, i) => {
         const where = onMain(f.run) ? 'main' : f.run.branch;
-        const last = `${f.job}, ${where}, ${ago(now() - Date.parse(f.run.at))} ago`;
-        return `  ${f.times}x ${clip(f.test, 90)} (last: ${last}) → ${showRun(f.run, f.attempt)}`;
+        const last = `last: ${f.job}, ${where}, ${ago(now() - Date.parse(f.run.at))} ago`;
+        const changed =
+          changes[i] === undefined
+            ? ''
+            : `; test file changed after that run was made: ${changes[i]}`;
+        return `  ${f.times}x ${clip(f.test, 90)} (${last}${changed}) → ${showRun(f.run, f.attempt)}`;
       }),
       'gh run list --workflow ci.yml --status failure',
     ),
@@ -455,6 +540,7 @@ if (import.meta.main) {
       gh,
       red: new RedJobs(gh, join(root, 'tmp/lol/state/red-jobs.json')),
       policy: () => basePolicy(root, left, undefined, runner),
+      changedSince: (failed) => changedSince(runner, root, failed),
       get: async (url) => {
         const signal = AbortSignal.timeout(Math.max(1, left()));
         const r = await fetch(url, { signal });

@@ -11,6 +11,7 @@ import type { Problem } from '@web/protocol';
 import { createSignal, For, onCleanup, onSettled, Show, untrack } from 'solid-js';
 import { Button, IconButton, LinkButton } from '../../parts/button';
 import { bytes, percent } from '../../parts/format';
+import { asSeen } from '../../parts/from-relay';
 import { useT } from '../../parts/text';
 import { Trouble } from '../../parts/trouble';
 import { webPage } from '../../parts/web-page';
@@ -46,13 +47,28 @@ const ARROWS: Readonly<Record<string, readonly [number, number]>> = {
 /** What a viewer says of a file that is not of its kind; what else it says is worth reading. */
 const UNREAD: ReadonlySet<string | undefined> = new Set(['broken', 'notPlayed']);
 
+/** Their keys are their own: they move in the words, or a slider. */
+const FIELDS: ReadonlySet<string | undefined> = new Set(['input', 'textarea', 'select']);
+
 const LINE = 60;
-/** What a key does to a page that is read. */
-const scrollOf = (key: string, page: number): ScrollToOptions | undefined => {
+/** How far a key moves a page that is read. */
+const scrollOf = (key: string, page: HTMLElement): ScrollToOptions | undefined => {
   const [left, top] = ARROWS[key] ?? [];
   if (left !== undefined && top !== undefined) return { left: left * LINE, top: top * LINE };
-  const by = { PageDown: 0.9, ' ': 0.9, PageUp: -0.9, Home: -1e6, End: 1e6 }[key];
-  return by === undefined ? undefined : { top: by * page };
+  switch (key) {
+    case 'PageDown':
+    case ' ':
+      return { top: 0.9 * page.clientHeight };
+    case 'PageUp':
+      return { top: -0.9 * page.clientHeight };
+    // As far as it is, and not some number that is surely more: a browser may cut that one to 32 bits.
+    case 'Home':
+      return { top: 0 - page.scrollTop };
+    case 'End':
+      return { top: page.scrollHeight - page.scrollTop };
+    default:
+      return undefined;
+  }
 };
 
 export function Look(props: LookProps): JSX.Element {
@@ -71,6 +87,8 @@ export function Look(props: LookProps): JSX.Element {
   let root!: HTMLElement;
   let place!: HTMLElement;
   let closing = new AbortController();
+  /** In a file that has several parts: which one, when it is drawn anew. */
+  let open: string | undefined;
   const sourceFor = (signal: AbortSignal): Source =>
     new Source(path, { read, signal, lane: new Lane() });
   const shown = (): Shown | undefined => {
@@ -82,7 +100,12 @@ export function Look(props: LookProps): JSX.Element {
     untrack(shown)?.dispose();
     place.replaceChildren();
   };
+  /** What has the keys may be taken away now, and then the page behind the window would have them. */
+  const holdKeys = (): void => {
+    if (root.contains(document.activeElement)) root.focus({ preventScroll: true });
+  };
   const fail = (error: unknown): void => {
+    holdKeys();
     stop();
     setState({ is: 'failed', error });
   };
@@ -115,7 +138,14 @@ export function Look(props: LookProps): JSX.Element {
           progress: (got, of) =>
             setState((now) => (now.is === 'loading' ? { ...now, got, of } : now)),
         },
-        { changed: () => setZoomed({}) },
+        {
+          changed: () => setZoomed({}),
+          anew: (name) => {
+            open = name;
+            again();
+          },
+          open,
+        },
       );
       if (signal.aborted) drawn.dispose();
       else setState({ is: 'shown', shown: drawn });
@@ -132,6 +162,12 @@ export function Look(props: LookProps): JSX.Element {
       clearTimeout(word);
     }
   };
+  /** With a source of its own: what the last one knows is of the file as it was. */
+  const again = (): void => {
+    holdKeys();
+    stop();
+    void start();
+  };
   onSettled(() => {
     if (untrack(() => props.focus) === true) root.focus({ preventScroll: true });
     void start();
@@ -143,7 +179,8 @@ export function Look(props: LookProps): JSX.Element {
       event.ctrlKey ||
       event.metaKey ||
       event.altKey ||
-      event.target instanceof HTMLMediaElement
+      event.target instanceof HTMLMediaElement ||
+      FIELDS.has((event.target as Partial<Element> | null)?.localName)
     ) {
       return;
     }
@@ -152,7 +189,7 @@ export function Look(props: LookProps): JSX.Element {
     if (isPress && event.target !== root) return;
     const { zoom, move, scroller, press: act } = shown() ?? {};
     const arrow = ARROWS[event.key];
-    const way = scroller === undefined ? undefined : scrollOf(event.key, scroller.clientHeight);
+    const way = scroller === undefined ? undefined : scrollOf(event.key, scroller);
     if (arrow !== undefined && move !== undefined) move(...arrow);
     else if (isPress && act !== undefined) act();
     else if (zoom !== undefined && (event.key === '+' || event.key === '=')) zoom.larger();
@@ -174,7 +211,8 @@ export function Look(props: LookProps): JSX.Element {
   };
   const said = (error: unknown): Problem => {
     const { problem, reason = 'broken', vars } = toldIn(error);
-    return problem ?? { code: reason, message: t(`look.why.${reason}`, vars as never) };
+    // A name in it can come from the file.
+    return problem ?? { code: reason, message: asSeen(t(`look.why.${reason}`, vars as never)) };
   };
   const trouble = (): Problem | undefined => {
     const now = state();
@@ -184,6 +222,7 @@ export function Look(props: LookProps): JSX.Element {
     [facts(), size() === undefined ? '' : bytes(t.locale, size() ?? 0)].filter(Boolean).join(' · ');
   const download = createDownload(name, sourceFor);
   const save = (): void => {
+    holdKeys();
     setLost(undefined);
     download.start().catch((error: unknown) => setLost({ error }));
   };
@@ -261,7 +300,7 @@ export function Look(props: LookProps): JSX.Element {
               <Trouble
                 problem={problem()}
                 action={
-                  <Button small onClick={() => void start()}>
+                  <Button small onClick={again}>
                     {t('deck.retry')}
                   </Button>
                 }

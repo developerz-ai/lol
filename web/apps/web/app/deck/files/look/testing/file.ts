@@ -53,6 +53,8 @@ export interface Told {
   facts: string;
   changes: number;
   readonly links: string[];
+  /** What was open, each time it asked to be drawn anew. */
+  readonly anew: string[];
   /** Files that were gone to. */
   readonly gone: (readonly [path: string, line: number | undefined])[];
   readonly failures: unknown[];
@@ -64,7 +66,7 @@ export const aStage = (path: string, files: Readonly<Record<string, Uint8Array |
   const closing = new AbortController();
   const { source, asked } = aSource(path, files, closing.signal);
   const el = new El('div');
-  const told: Told = { facts: '', changes: 0, links: [], gone: [], failures: [] };
+  const told: Told = { facts: '', changes: 0, links: [], anew: [], gone: [], failures: [] };
   const stage: Stage = {
     el: el as never,
     source,
@@ -84,6 +86,7 @@ export const aStage = (path: string, files: Readonly<Record<string, Uint8Array |
     changed: () => {
       told.changes += 1;
     },
+    anew: (open) => void told.anew.push(open),
   };
   return { el, stage, hooks, told, asked, close: () => closing.abort() };
 };

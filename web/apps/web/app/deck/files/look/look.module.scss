@@ -86,7 +86,7 @@
   @include t.type(small);
   @include t.focus-ring;
 
-  min-inline-size: t.space(14);
+  min-inline-size: t.space(12);
   min-block-size: t.space(8);
   padding: 0;
   border: 0;
@@ -332,6 +332,7 @@
 
 .reader {
   @include t.custom-scrollbar;
+  @include t.focus-ring($offset: t.rem(-2px));
 
   flex: 1;
   min-block-size: 0;
@@ -491,6 +492,8 @@
     background: none;
     font-size: inherit;
     overflow-wrap: normal;
+    // `clone` makes a browser go through all lines of a text for each of them.
+    box-decoration-break: slice;
   }
 }
 
@@ -549,5 +552,778 @@
 
   [data-align='center'] {
     text-align: center;
+  }
+}
+
+// ---- Rows and columns ----
+
+.leaves {
+  @include t.rule;
+
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: t.space(4);
+  padding-inline: t.space(4);
+
+  > .note {
+    flex: none;
+  }
+}
+
+.tabs {
+  @include t.custom-scrollbar($track: 'bg');
+
+  flex: 0 1 auto;
+  min-inline-size: 0;
+  display: flex;
+  gap: t.space(5);
+  overflow-x: auto;
+  overscroll-behavior-x: contain;
+}
+
+.tab {
+  @include t.type(body);
+  @include t.focus-ring($offset: t.rem(-2px));
+
+  position: relative;
+  flex: none;
+  min-block-size: t.space(10);
+  padding: 0;
+  border: 0;
+  background: none;
+  color: t.role('fg-muted');
+  font-family: inherit;
+  white-space: nowrap;
+  cursor: pointer;
+
+  &::after {
+    content: '';
+    position: absolute;
+    inset-block-end: 0;
+    inset-inline: 0;
+    block-size: t.stroke(thick);
+  }
+
+  &:hover {
+    color: t.role('fg-strong');
+  }
+
+  &[aria-selected='true'] {
+    color: t.role('fg-strong');
+    font-weight: t.weight(semibold);
+
+    &::after {
+      background: t.role('fg-strong');
+    }
+  }
+
+  @media (pointer: coarse) {
+    min-block-size: t.touch(target);
+  }
+}
+
+.leaf {
+  position: relative;
+  flex: 1;
+  min-block-size: 0;
+  display: flex;
+  flex-direction: column;
+
+  // Of the table that has the keys, over its head as well. A chosen cell has a ring of its own.
+  &:has(> .grid > .table:focus-visible:not([aria-activedescendant]))::after {
+    content: '';
+    position: absolute;
+    inset: 0;
+    z-index: t.z(sticky);
+    border: t.stroke(thick) solid t.role('focus');
+    pointer-events: none;
+  }
+}
+
+.remark {
+  @include t.type(small);
+  @include t.rule;
+
+  flex: none;
+  max-block-size: t.space(16);
+  margin: 0;
+  padding: t.space(2) t.space(4);
+  overflow: auto;
+  overflow-wrap: anywhere;
+  color: t.role('fg-muted');
+
+  &:empty {
+    display: none;
+  }
+}
+
+.nothing {
+  @include t.type(small);
+
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: t.space(2) t.space(4);
+  margin: 0;
+  padding: t.space(4);
+
+  > p {
+    margin: 0;
+  }
+}
+
+.grid {
+  @include t.custom-scrollbar($track: 'bg');
+
+  flex: 1;
+  min-block-size: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+  // The rows are moved by hand when more of them are drawn.
+  overflow-anchor: none;
+}
+
+.table {
+  // How high a row is, in whole pixels: `grid/grid.ts` sets it to what the head has.
+  --tall: #{t.rem(28px)};
+
+  @include t.type(small);
+  @include t.figures;
+
+  min-inline-size: 100%;
+  table-layout: fixed;
+  border-collapse: separate;
+  border-spacing: 0;
+  user-select: none;
+
+  // Larger than what is in sight: `.leaf` has its ring.
+  &:focus-visible {
+    outline-color: transparent;
+  }
+
+  th,
+  td {
+    @include t.rule;
+
+    box-sizing: border-box;
+    block-size: var(--tall);
+    padding: 0 t.space(2);
+    overflow: hidden;
+    text-align: start;
+    text-overflow: ellipsis;
+    vertical-align: middle;
+    white-space: nowrap;
+  }
+
+  td {
+    cursor: default;
+  }
+
+  thead {
+    position: sticky;
+    inset-block-start: 0;
+    z-index: t.z(raised);
+
+    th,
+    td {
+      block-size: t.rem(28px);
+      background: t.role('bg');
+    }
+
+    th {
+      color: t.role('fg-strong');
+      font-weight: t.weight(semibold);
+    }
+
+    @media (pointer: coarse) {
+      th,
+      td {
+        block-size: t.touch(target);
+      }
+    }
+  }
+
+  // The numbers of the rows, and the corner over them.
+  th:first-child {
+    @include t.rule(inline-end);
+
+    position: sticky;
+    inset-inline-start: 0;
+    background: t.role('bg');
+    color: t.role('fg-muted');
+    font-weight: t.weight(regular);
+    text-align: end;
+  }
+
+  [data-is='number'],
+  [data-end] {
+    text-align: end;
+  }
+
+  [data-is='none'],
+  [data-is='bytes'],
+  [aria-busy] > td {
+    color: t.role('fg-muted');
+  }
+
+  [data-is='none'] {
+    font-style: italic;
+  }
+
+  [data-gap] {
+    padding: 0;
+  }
+
+  // Above and below what is drawn: as high as the script says.
+  [aria-hidden] > td {
+    block-size: auto;
+    border: 0;
+  }
+
+  [aria-selected='true'] {
+    background: t.role('bg-soft');
+    color: t.role('fg-strong');
+    outline: t.stroke(thick) solid t.role('focus');
+    outline-offset: t.rem(-2px);
+  }
+}
+
+.ruler {
+  position: absolute;
+  visibility: hidden;
+  white-space: nowrap;
+}
+
+.chosen {
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  box-sizing: border-box;
+  // Always as high, whatever is in the cell: the rows would jump with each step.
+  block-size: min(40%, #{t.rem(160px)});
+  padding: t.space(1) t.space(4) t.space(2);
+  border-block-start: t.stroke(hairline) solid t.role('line');
+}
+
+.chosenHead {
+  @include t.type(small);
+
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: t.space(1);
+}
+
+.where {
+  flex: 1;
+  min-inline-size: 0;
+  overflow: hidden;
+  color: t.role('fg-muted');
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.act {
+  @include t.type(small);
+  @include t.focus-ring($offset: 0);
+
+  min-block-size: t.space(8);
+  padding: 0 t.space(2);
+  border: 0;
+  border-radius: t.radius(sm);
+  background: none;
+  color: t.role('fg-muted');
+  font-family: inherit;
+  cursor: pointer;
+
+  &:hover {
+    background: t.role('bg-soft');
+    color: t.role('fg-strong');
+  }
+
+  @media (pointer: coarse) {
+    min-block-size: t.touch(target);
+  }
+}
+
+.chosenText {
+  @include t.type(small);
+  @include t.custom-scrollbar($track: 'bg');
+  @include t.focus-ring($offset: 0);
+
+  flex: 1;
+  min-block-size: 0;
+  margin: 0;
+  overflow: auto;
+  font-family: inherit;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+
+  &[data-is='none'],
+  &[data-is='bytes'] {
+    color: t.role('fg-muted');
+  }
+
+  &[data-is='none'] {
+    font-style: italic;
+  }
+
+  + .note:empty {
+    display: none;
+  }
+}
+
+// ---- Archives ----
+
+// As the kit draws its icons, and as large as in the tree of the files window.
+:is(.heldRow, .heldBack) svg {
+  inline-size: t.rem(15px);
+  block-size: t.rem(15px);
+  fill: none;
+  stroke: currentcolor;
+  stroke-width: 2;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+// A row is one of the files window's own tree (`files.module.scss`), with its size at the end.
+.heldRow {
+  // A link, or a device: there is nothing to press.
+  &:not(button) {
+    cursor: default;
+  }
+}
+
+.heldList {
+  padding: t.space(2) t.space(3) t.space(6);
+}
+
+.heldSize {
+  @include t.type(small);
+  @include t.figures;
+
+  flex: none;
+  color: t.role('fg-muted');
+}
+
+.heldNote {
+  @include t.type(small);
+
+  margin: 0;
+  padding: t.space(2) t.space(4);
+  color: t.role('fg-muted');
+}
+
+// In place of the list, with the way back over it.
+.heldView {
+  flex: 1;
+  min-block-size: 0;
+  display: flex;
+  flex-direction: column;
+
+  &:focus {
+    outline: none;
+  }
+
+  &:focus-visible {
+    outline: t.stroke(thick) solid t.role('focus');
+    outline-offset: t.rem(-2px);
+  }
+}
+
+.heldBar {
+  @include t.rule;
+
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: t.space(3);
+  padding: t.space(1) t.space(4) t.space(1) t.space(2);
+}
+
+.heldName {
+  @include t.machine;
+  @include t.truncate;
+
+  flex: 1;
+  min-inline-size: 0;
+  color: t.role('fg-strong');
+}
+
+.heldBack {
+  @include t.type(small);
+  @include t.focus-ring($offset: 0);
+
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: t.space(1);
+  min-block-size: t.space(8);
+  padding: 0 t.space(2);
+  border: 0;
+  border-radius: t.radius(sm);
+  background: none;
+  color: t.role('fg-muted');
+  font-family: inherit;
+  cursor: pointer;
+
+  &:hover {
+    background: t.role('bg-soft');
+    color: t.role('fg-strong');
+  }
+
+  @media (pointer: coarse) {
+    min-block-size: t.touch(target);
+  }
+}
+
+.heldText {
+  inline-size: max-content;
+  margin: 0;
+  padding: t.space(3) t.space(4);
+  font: #{t.rem(13px)} / 1.5 var(--font-mono);
+  font-variant-ligatures: none;
+  tab-size: 2;
+  white-space: pre;
+}
+
+// Neither as white nor as black as a picture may be that lets it through.
+.heldPicture {
+  display: block;
+  max-inline-size: calc(100% - #{t.space(8)});
+  block-size: auto;
+  margin: t.space(4) auto;
+  background: color-mix(in srgb, Canvas, CanvasText 47%);
+}
+
+// ---- Notebooks ----
+
+.notebook {
+  --aside: #{t.rem(56px)};
+
+  max-inline-size: calc(#{t.rem(800px)} + var(--aside));
+
+  // `clone` makes a browser go through all lines of a text for each of them.
+  pre > :only-child {
+    box-decoration-break: slice;
+  }
+
+  @include t.respond-down(md) {
+    --aside: 0rem;
+  }
+}
+
+// Words stand where the code does, and the numbers beside both.
+.written {
+  padding-inline-start: var(--aside);
+
+  > * {
+    margin-block: 0 t.space(4);
+  }
+
+  > :last-child {
+    margin-block-end: 0;
+  }
+}
+
+.ran {
+  display: grid;
+  grid-template-columns: var(--aside) minmax(0, 1fr);
+
+  @include t.respond-down(md) {
+    display: block;
+  }
+}
+
+.run {
+  @include t.type(small);
+  @include t.figures;
+
+  // On the line of the first of its code.
+  padding-block: t.space(3);
+  color: t.role('fg-muted');
+  font-family: var(--font-mono);
+
+  @include t.respond-down(md) {
+    display: block;
+    padding-block: 0 t.space(1);
+  }
+}
+
+// What a cell gave stands under its code with the same edge, and nearer to it than the next cell.
+.came {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: t.space(3);
+  padding: t.space(3) t.space(4) t.space(2);
+
+  > * {
+    margin-block: 0;
+    max-inline-size: 100%;
+  }
+
+  .written {
+    padding-inline-start: 0;
+  }
+
+  table {
+    @include t.type(small);
+  }
+
+  tr > * {
+    padding-block: t.space(1);
+  }
+
+  @include t.respond-down(md) {
+    padding-inline: 0;
+  }
+}
+
+.print {
+  @include t.type(small);
+
+  margin: 0;
+  font-family: var(--font-mono);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  tab-size: 8;
+}
+
+.unfold {
+  @include t.type(small);
+  @include t.focus-ring;
+
+  margin-block-start: t.space(2);
+  padding: t.space(1) 0;
+  border: 0;
+  background: none;
+  color: t.role('fg-muted');
+  font-family: inherit;
+  text-decoration: underline;
+  text-decoration-color: t.role('line');
+  text-underline-offset: 0.2em;
+  cursor: pointer;
+
+  &:hover {
+    color: t.role('fg-strong');
+  }
+
+  .came > & {
+    margin-block-start: calc(-1 * #{t.space(1)});
+  }
+
+  @media (pointer: coarse) {
+    min-block-size: t.touch(target);
+  }
+}
+
+// What went wrong, and what was printed beside the output, has a line at its edge.
+.aside {
+  padding-inline-start: t.space(3);
+  border-inline-start: t.stroke(thick) solid t.role('line');
+
+  &[data-is='error'] {
+    border-color: t.role('danger');
+
+    > :first-child {
+      margin-block-end: t.space(2);
+      color: t.role('danger');
+      font-weight: t.weight(semibold);
+    }
+  }
+}
+
+// A plot is on paper in the dark, too: many have no ground of their own, and black ink.
+.plot {
+  background: Canvas;
+  color-scheme: only light;
+
+  &[data-on='dark'] {
+    color-scheme: only dark;
+  }
+}
+
+// ---- Fonts ----
+
+.specimen {
+  // The family of the font, and what the sliders of a variable one say.
+  --own: sans-serif;
+  --moved: normal;
+
+  box-sizing: border-box;
+  display: flex;
+  flex-direction: column;
+  gap: t.space(5);
+  max-inline-size: t.rem(960px);
+  margin-inline: auto;
+  padding: t.space(6) t.space(6) t.space(16);
+
+  @include t.respond-down(md) {
+    padding-inline: t.space(4);
+  }
+
+  code {
+    @include t.machine;
+
+    color: t.role('fg-muted');
+  }
+}
+
+.heading {
+  margin: 0 0 t.space(2);
+  color: t.role('fg-muted');
+  font-size: 1em;
+  font-weight: t.weight(semibold);
+}
+
+// Nothing of the page's own look on it: no thicker letters, no slanted ones than those it has.
+:is(.sized, .sentence, .letters, .sign) {
+  margin: 0;
+  color: t.role('fg-strong');
+  font-family: var(--own);
+  font-style: normal;
+  font-synthesis: none;
+  font-variation-settings: var(--moved);
+  font-weight: t.weight(regular);
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+}
+
+.traits {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr);
+  gap: t.space(1) t.space(4);
+  margin: 0;
+
+  dt {
+    color: t.role('fg-muted');
+  }
+
+  dd {
+    margin: 0;
+    overflow-wrap: anywhere;
+  }
+}
+
+.axes {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, #{t.rem(240px)}), 1fr));
+  gap: t.space(3) t.space(6);
+}
+
+.axis {
+  @include t.figures;
+
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: t.space(1) t.space(3);
+}
+
+.slider {
+  @include t.focus-ring;
+
+  flex: 1 0 100%;
+  margin: 0;
+
+  @media (pointer: coarse) {
+    min-block-size: t.touch(target);
+  }
+}
+
+.typed {
+  display: flex;
+  flex-direction: column;
+  gap: t.space(1);
+}
+
+.field {
+  @include t.type(read);
+  @include t.focus-ring($offset: 0);
+
+  min-block-size: t.touch(target);
+  padding: t.space(2) t.space(3);
+  border: t.stroke(hairline) solid t.role('line');
+  border-radius: t.radius(md);
+  background: t.role('bg');
+  color: t.role('fg');
+  font-family: inherit;
+
+  &::placeholder {
+    color: t.role('fg-muted');
+    opacity: 1;
+  }
+}
+
+.sizes {
+  display: flex;
+  flex-direction: column;
+  gap: t.space(3);
+}
+
+.sized {
+  white-space: pre-wrap;
+
+  &::before {
+    @include t.type(micro);
+    @include t.figures;
+
+    content: attr(data-size) ' px';
+    display: block;
+    color: t.role('fg-muted');
+    font-family: var(--font-sans);
+    font-variation-settings: normal;
+  }
+}
+
+.sentence {
+  margin-block-end: t.space(3);
+  font-size: t.rem(24px);
+}
+
+.letters {
+  font-size: t.rem(28px);
+}
+
+.signs {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(t.rem(80px), 1fr));
+  gap: t.space(4) t.space(2);
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.glyph {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: t.space(1);
+  // One can be as wide as it likes.
+  min-inline-size: 0;
+  overflow: clip;
+}
+
+.sign {
+  font-size: t.rem(32px);
+}
+
+.more {
+  @include t.type(small);
+  @include t.focus-ring;
+
+  margin-block-start: t.space(4);
+  padding: t.space(2) t.space(3);
+  border: t.stroke(hairline) solid t.role('line');
+  border-radius: t.radius(md);
+  background: t.role('bg');
+  color: t.role('fg');
+  font-family: inherit;
+  cursor: pointer;
+
+  @media (pointer: coarse) {
+    min-block-size: t.touch(target);
   }
 }

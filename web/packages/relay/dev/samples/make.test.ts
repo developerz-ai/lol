@@ -1,4 +1,6 @@
 import { expect, test } from 'bun:test';
+import { MAX_FILE_BYTES } from '@web/protocol';
+import { HOSTILE } from './hostile';
 import { SAMPLES } from './make';
 
 const bytes = async (name: string): Promise<Uint8Array> =>
@@ -19,15 +21,29 @@ test.each([
   ['ring.glb', 'glTF'],
   ['ring.gltf', '{'],
   ['scan.ply', 'ply\n'],
+  ['orders.csv', 'order,day,city'],
+  ['budget.xlsx', 'PK\x03\x04'],
+  ['training.ipynb', '{\n "cells": ['],
+  ['app.sqlite', 'SQLite format 3\0'],
+  ['app.sqlite-wal', '\x37\x7f\x06\x83'],
+  ['release.tar.gz', '\x1f\x8b'],
+  ['plugin.zip', 'PK\x03\x04'],
+  ['brand.ttf', '\0\x01\0\0'],
 ])('%s is what its name says', async (name, begin) => {
   expect((await text(name)).trimStart().slice(0, begin.length)).toBe(begin);
 });
 
 test('each is the same every time, and small enough to be sent at once', async () => {
-  for (const name of Object.keys(SAMPLES).map((each) => each.replace('assets/', ''))) {
-    const one = await bytes(name);
+  for (const [name, make] of Object.entries({ ...SAMPLES, ...HOSTILE })) {
+    const one = await make();
     expect([name, one.length > 0 && one.length < 4 * 1024 * 1024]).toEqual([name, true]);
-    expect([name, Buffer.from(one).equals(await bytes(name))]).toEqual([name, true]);
+    expect([name, Buffer.from(one).equals(await make())]).toEqual([name, true]);
+  }
+});
+
+test('those that are text as well can be read as text: a server sends no more of one', async () => {
+  for (const name of ['guide.md', 'orders.csv', 'training.ipynb']) {
+    expect([name, (await bytes(name)).length < MAX_FILE_BYTES]).toEqual([name, true]);
   }
 });
 

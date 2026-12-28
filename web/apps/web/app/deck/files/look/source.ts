@@ -36,6 +36,7 @@ interface Head {
   readonly bytes: Bytes;
   readonly size: number;
   readonly stamp: string;
+  readonly path?: string | undefined;
 }
 
 export interface SourceInput {
@@ -59,6 +60,17 @@ export class Source {
 
   async size(): Promise<number> {
     return (await this.#first()).size;
+  }
+
+  /** Where it really is, when a link leads there: what a program keeps beside it is there too. */
+  async real(): Promise<string> {
+    return (await this.#first()).path ?? this.path;
+  }
+
+  /** Fails with `changed` when it is not the file any more whose first bytes came. */
+  async hold(): Promise<void> {
+    const { stamp } = await this.#first();
+    await this.input.lane.run(() => this.#part(0, 0, stamp));
   }
 
   /** Its first bytes, 32 KB at most. */

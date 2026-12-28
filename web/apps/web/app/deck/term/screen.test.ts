@@ -193,6 +193,27 @@ test('a phone opens no menu over the selection, a desktop does', () => {
   expect(menu(setup().el)).toBe(true);
 });
 
+test('a pasted text cannot end the paste by itself, whichever way it comes', () => {
+  const { el, screen, did } = setup();
+  const text = 'ls\u001b[201~\r\n\treboot\u009b201~\u0003\u007f 👩\u200d💻 \u05d0\u200f';
+  const seen = 'ls[201~\r\n\treboot201~ 👩\u200d💻 \u05d0\u200f';
+  screen.paste(text);
+  const event = Object.assign(new Event('paste', { cancelable: true, bubbles: true }), {
+    clipboardData: { getData: () => text },
+  });
+  let isHeard = false;
+  // As xterm's own field, further in: it would hand it on as it is.
+  el.addEventListener('paste', () => {
+    isHeard = true;
+  });
+  event.stopPropagation = () => {
+    event.stopImmediatePropagation();
+  };
+  expect(el.dispatchEvent(event)).toBe(false);
+  expect(did.typed).toEqual([`<paste>${seen}</paste>`, `<paste>${seen}</paste>`]);
+  expect(isHeard).toBe(false);
+});
+
 test('the key bar, paste, colours and the end go through', () => {
   const { fake, el, view, screen, terminal, did } = setup();
   screen.press('up', false);

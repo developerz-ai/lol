@@ -82,7 +82,10 @@ const ANSWERS: { readonly [C in Call]: Fit<Output<C>> } = {
   'files.find': foundPaths,
   'files.names': fileNames,
   'files.read': row<Output<'files.read'>>({ text, stamp: text }, {}),
-  'files.bytes': row<Output<'files.bytes'>>({ bytes: text, size: amount, stamp: text }, {}),
+  'files.bytes': row<Output<'files.bytes'>>(
+    { bytes: text, size: amount, stamp: text },
+    { path: text },
+  ),
   'files.write': row<Output<'files.write'>>({ stamp: text }, { path: text }),
   'box.reclaim': junk,
   'box.clean': row<Output<'box.clean'>>({ freed: amount }, {}),

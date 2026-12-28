@@ -116,6 +116,9 @@ export class El extends EventTarget {
     this.captured.push(id);
   }
   releasePointerCapture(): void {}
+  focus(): void {
+    Object.assign(document, { activeElement: this });
+  }
   scrollIntoView(): void {
     this.scrolledTo = true;
   }
@@ -145,6 +148,19 @@ export class El extends EventTarget {
     return !this.dispatchEvent(event);
   }
 }
+
+/** A picture has loaded a moment after it has an address. How large it is a test says in `onMade`. */
+const loading = (image: El): El => {
+  let src: unknown;
+  return Object.defineProperty(image, 'src', {
+    configurable: true,
+    get: () => src,
+    set: (address: unknown) => {
+      src = address;
+      if (address !== '') queueMicrotask(() => image.fire('load'));
+    },
+  });
+};
 
 class Observer {
   static readonly all = new Set<Observer>();
@@ -204,7 +220,7 @@ export const aPage = (more: Readonly<Record<string, unknown>> = {}): FakePage =>
     },
   };
   const make = (tag: string): El => {
-    const el = new El(tag);
+    const el = tag === 'img' ? loading(new El(tag)) : new El(tag);
     page.onMade(el);
     return el;
   };
@@ -216,6 +232,8 @@ export const aPage = (more: Readonly<Record<string, unknown>> = {}): FakePage =>
       createTextNode: (text: string) => text,
       createComment: () => '',
       body: page.body,
+      activeElement: page.body,
+      getSelection: () => null,
       adoptedStyleSheets: [],
     }),
     Node: El,

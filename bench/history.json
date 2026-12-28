@@ -232,5 +232,18 @@
       "stream_rss_mb": 17.707,
       "first_token_ms": 9.494
     }
+  },
+  {
+    "release": "v1.14.1",
+    "date": "2026-12-28",
+    "machine": "Intel(R) Xeon(R) 6975P-C, 4 cores, Ubuntu 24.04.5 LTS",
+    "source": "https://github.com/developerz-ai/lol/actions/runs/52312188703",
+    "metrics": {
+      "startup_ms": 0.566,
+      "binary_mb": 16.353,
+      "idle_rss_mb": 12.367,
+      "stream_rss_mb": 24.984,
+      "first_token_ms": 5.633
+    }
   }
 ]

@@ -112,6 +112,11 @@ test('answers and refusals', () => {
   expect(answerTo('box.dirs', [{ path: 5 }])).toEqual([]);
   expect(answerTo('box.dirs', 'none')).toBeUndefined();
   expect(answerTo('session.say', 'thanks')).toBeNull();
+  // An older relay does not say where a file is that a link leads to, and one that is odd is not heard.
+  const part = { bytes: 'aGk=', size: 2, stamp: '1' };
+  expect(answerTo('files.bytes', part)).toEqual(part);
+  expect(answerTo('files.bytes', { ...part, path: '/b' })).toEqual({ ...part, path: '/b' });
+  expect(answerTo('files.bytes', { ...part, path: 5 })).toEqual(part);
   expect(answerTo('session.open', { from: 3, todo: [{ text: 'x', state: 'done' }] })).toEqual({
     from: 3,
     todo: [{ text: 'x', state: 'done' }],

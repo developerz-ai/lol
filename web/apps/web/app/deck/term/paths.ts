@@ -2,6 +2,7 @@
 // letters are looked at here; whether there is such a file is asked of the server (`path-links.ts`).
 // What may be something else is left alone: a word that turns into a link by mistake is in the way
 // each time one points at it, and a path that was missed is where it was before.
+import { ENDINGS as LOOKS } from '../files/look/looks';
 
 export interface PathSpan {
   /** In letters of the line, `end` behind the last one; the number of the line is part of it. */
@@ -41,7 +42,7 @@ export const MOST_LETTERS = 8192;
 const words = (text: string): ReadonlySet<string> => new Set(text.split(' '));
 /** Of a file that is named without its folder. Not `map`, `key` or `env`: code is full of those. */
 const ENDINGS = words(
-  'ts mts cts tsx js mjs cjs jsx py pyi rb erb rake gemspec go rs c h cc cpp cxx hh hpp hxx ipp mm java kt kts cs csproj sln swift scala dart groovy gradle zig php lua ex exs erl hs ml nim jl vue svelte astro html htm xml css scss sass less json jsonc json5 jsonl yml yaml toml ini conf cfg properties md mdx markdown txt log rst adoc sh bash zsh fish ps1 bat awk sql db sqlite graphql gql proto tf tfvars hcl nix prisma mk cmake diff patch csv tsv svg png jpg jpeg gif webp avif ico pdf zip gz tgz tar xz zst wasm lock snap',
+  `ts mts cts tsx js mjs cjs jsx py pyi rb erb rake gemspec go rs c h cc cpp cxx hh hpp hxx ipp mm java kt kts cs csproj sln swift scala dart groovy gradle zig php lua ex exs erl hs ml nim jl vue svelte astro html htm xml css scss sass less json jsonc json5 jsonl yml yaml toml ini conf cfg properties md mdx markdown txt log rst adoc sh bash zsh fish ps1 bat awk sql graphql gql proto tf tfvars hcl nix prisma mk cmake diff patch svg pdf xz zst wasm lock snap ${LOOKS.table} ${LOOKS.notebook} ${LOOKS.database} ${LOOKS.archive} ${LOOKS.font} ${LOOKS.image}`,
 );
 /** Without an ending they count beside a line. */
 const NAMES = words(

@@ -60,6 +60,13 @@ export interface Shown {
 export interface Hooks {
   /** The zoom is another one by a wheel or by fingers. */
   changed(): void;
+  /**
+   * The file is another one since it was read, and so everything that was: it is read from its
+   * beginning and drawn anew. `open` is the name of what was open in it, for the viewer that comes.
+   */
+  anew(open: string): void;
+  /** What was open in it before that, if it is still there. */
+  readonly open?: string | undefined;
 }
 
 export type Viewer = (stage: Stage, hooks: Hooks) => Promise<Shown>;

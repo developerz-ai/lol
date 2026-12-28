@@ -3,6 +3,7 @@
 // script, a frame or a form, whatever is in it and whatever the library makes of it.
 import { isPicture } from '../data';
 import { because } from '../errors';
+import { measure } from '../image/address';
 import { plain, plainRules } from './sheet';
 
 interface Asked {
@@ -84,7 +85,13 @@ export const makerFor = (picture: string, link: (address: string) => void): Make
       // lines of one can stop the page (`image/work.ts`).
       Object.defineProperty(element, 'src', {
         set: (address: unknown) => {
-          if (isPicture(String(address))) element.setAttribute('src', String(address));
+          const src = String(address);
+          if (!isPicture(src)) return;
+          // One of too many pixels, or none at all: its word stays.
+          void measure(src).then(
+            () => element.setAttribute('src', src),
+            () => undefined,
+          );
         },
       });
     }

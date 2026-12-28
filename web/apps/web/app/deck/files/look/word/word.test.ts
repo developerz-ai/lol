@@ -235,8 +235,8 @@ test('a picture that stands on each page is unpacked once, and that of a list wr
   expect(asked).toEqual(['word/document.xml a', 'word/header1.xml a', 'word/numbering.xml b']);
 });
 
-test('only what shows something is made, with nothing on it that loads or runs', () => {
-  using _ = aPage();
+test('only what shows something is made, with nothing on it that loads or runs', async () => {
+  using page = aPage();
   const links: string[] = [];
   const { h, css } = makerFor('Picture', (address) => links.push(address));
   const make = (asked: Parameters<typeof h>[0]) => h(asked) as unknown as El;
@@ -279,10 +279,19 @@ test('only what shows something is made, with nothing on it that loads or runs',
     'data:image/png',
   ]) {
     image.src = src;
-    expect(image.attributes).toEqual({ alt: 'Picture' });
+    await Bun.sleep(1);
+    expect([src, image.attributes]).toEqual([src, { alt: 'Picture' }]);
   }
-  image.src = 'data:image/png;base64,AA==';
-  expect(image.attributes.src).toBe('data:image/png;base64,AA==');
+  // One that is measured first, and has too many pixels or not.
+  for (const [naturalWidth, src] of [
+    [16_000, undefined],
+    [8_000, 'data:image/png;base64,AA=='],
+  ] as const) {
+    page.onMade = (el) => void Object.assign(el, { naturalWidth, naturalHeight: 8_000 });
+    image.src = 'data:image/png;base64,AA==';
+    await Bun.sleep(1);
+    expect(image.attributes.src).toBe(src as string);
+  }
   const some = make({ tagName: '#fragment', children: ['a', 'b'] });
   expect([some.textContent, css]).toEqual(['ab', []]);
 

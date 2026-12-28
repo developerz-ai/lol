@@ -87,6 +87,14 @@ export const copied = (data: string): string | null => {
   }
 };
 
+/**
+ * What a program gets of a clipboard, which any page can have filled: no control signs, as other
+ * terminals do it. With an escape a text ends the paste by itself, and what stands after it runs.
+ */
+export const pasted = (text: string): string =>
+  // biome-ignore lint/suspicious/noControlCharactersInRegex: these are the ones to take out
+  text.replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/g, '');
+
 /** Copying in a program is the answer to a key or the mouse. A box that does it by itself gets nothing. */
 const justActed = (): boolean => globalThis.navigator?.userActivation?.isActive !== false;
 
@@ -168,6 +176,18 @@ export const openScreen = (options: ScreenOptions): Screen => {
     else terminal.input(answer.send);
     return false;
   });
+
+  const paste = (text: string): void => terminal.paste(pasted(text));
+  // By a key or a menu. Before xterm hears of it: that hands on whatever is in it.
+  on(
+    'paste',
+    (event) => {
+      event.preventDefault();
+      event.stopPropagation();
+      paste(event.clipboardData?.getData('text/plain') ?? '');
+    },
+    { capture: true },
+  );
 
   // Copied on select. After xterm's own `mouseup`, and in the event: a browser copies only there.
   on('mousedown', () => {
@@ -370,7 +390,7 @@ export const openScreen = (options: ScreenOptions): Screen => {
     press: (key, ctrl) =>
       terminal.input(barKey(key, ctrl, terminal.modes.applicationCursorKeysMode)),
     type: (text) => terminal.input(text),
-    paste: (text) => terminal.paste(text),
+    paste,
     cut: () => ahead.forget(),
     dispose() {
       callOff();

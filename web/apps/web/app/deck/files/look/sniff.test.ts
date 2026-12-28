@@ -24,6 +24,8 @@ test('a file is what its first bytes say', () => {
   expect(sniff(bytes('\0\0\0\x20ftypavif'))).toMatchObject({ mime: 'image/avif' });
   expect(sniff(bytes('\0\0\0\x20ftypisom'))).toMatchObject({ is: 'video', called: 'MP4' });
   expect(sniff(bytes('\x7fELF\x02\x01'))).toMatchObject({ is: 'program' });
+  expect(sniff(bytes('true\0\x0b\0\x80'))).toEqual({ is: 'font', called: 'TrueType' });
+  expect(sniff(bytes('ttcf\0\x01\0\0'))).toMatchObject({ called: 'TrueType Collection' });
 });
 
 test('what has no sign is text or data, also when it was cut in the middle of a letter', () => {
@@ -33,6 +35,7 @@ test('what has no sign is text or data, also when it was cut in the middle of a 
   expect(sniff(bytes('a\xffb'))).toEqual({ is: 'data' });
   expect(sniff(bytes('a\0b'))).toEqual({ is: 'data' });
   expect(sniff(bytes('PN'))).toEqual({ is: 'text' });
+  expect(sniff(text('true story'))).toEqual({ is: 'text' });
   expect(sniff(glb())).toEqual({ is: 'data' });
 });
 

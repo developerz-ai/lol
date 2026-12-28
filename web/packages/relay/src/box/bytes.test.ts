@@ -80,6 +80,24 @@ test('any part of it, byte for byte, fewer at the end and none after it', async 
   });
 });
 
+test('of a link it is said where the file really is, once, whatever that is called', async () => {
+  await using at = await start(`mkdir -p data app "$(printf 'od d\\n1')" && printf one >data/a.db
+    ln -s ../data/a.db app/a.db && ln -s app/a.db twice && ln -s data folder
+    printf two >"$(printf 'od d\\n1/é')" && ln -s "$(printf 'od d\\n1/é')" odd`);
+  const where = async (name: string, stamp?: string) =>
+    (await at.read(`${at.home}/${name}`, { at: 0, length: 9, ...(stamp && { stamp }) })).path;
+  const real = await at.sshd.shell('pwd -P').then((said) => said.trim());
+  expect(await where('app/a.db')).toBe(`${real}/data/a.db`);
+  expect(await where('twice')).toBe(`${real}/data/a.db`);
+  expect(await where('folder/a.db')).toBe(`${real}/data/a.db`);
+  expect(await where('odd')).toBe(`${real}/od d\n1/é`);
+  // One that is no link is where it was asked for, and nothing more is said.
+  const own = await at.read(`${real}/data/a.db`, { at: 0, length: 9 });
+  expect(own).toEqual({ bytes: btoa('one'), size: 3, stamp: own.stamp });
+  // With the later parts nobody asks for it.
+  expect(await where('app/a.db', own.stamp)).toBeUndefined();
+});
+
 test('what is not there, no file, or not allowed is said, and too much is not asked for', async () => {
   await using at = await start(
     `mkdir dir && printf secret >locked && chmod 0 locked && mkfifo pipe`,

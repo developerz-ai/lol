@@ -7,7 +7,8 @@ import { type Address, drawingAt, pictureAt } from './address';
 import { takeHands } from './hands';
 import { fitted, moved, type Place, STEP, zoomed } from './place';
 
-const MOST = 64 * 1024 * 1024;
+/** Somebody asked for this one: a photo of 200 million pixels is one, and takes most of a gigabyte. */
+const MOST = { bytes: 64 * 1024 * 1024, pixels: 256 * 1024 * 1024 };
 /** From here on a pixel is seen as a square. */
 const SQUARES = 3;
 /** Pixels an arrow key moves it. */

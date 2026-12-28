@@ -126,6 +126,44 @@ test('pictures come from beside it when they are near, and one on the net is a l
   expect([now.urls.size, now.watching()]).toEqual([0, 0]);
 });
 
+test('a picture that is small packed and large drawn is its words', async () => {
+  using now = pageHere();
+  now.onMade = (el) => void Object.assign(el, { naturalWidth: 16_000, naturalHeight: 16_000 });
+  const it = await shown('![the hills](hills.png)');
+  const images = it.page.all('img');
+  now.sight(images, true);
+  await Bun.sleep(5);
+  expect([it.page.all('img').length, images[0]?.src, now.urls.size]).toEqual([0, undefined, 0]);
+  expect(it.page.textContent).toBe('the hills');
+});
+
+test('all pictures together have no more pixels than a page can hold', async () => {
+  using now = pageHere();
+  now.onMade = (el) => void Object.assign(el, { naturalWidth: 8_192, naturalHeight: 8_192 });
+  const many = Array.from({ length: 8 }, (_, at) => `![${at}](hills.png?${at})`);
+  const it = await shown(many.join(' '));
+  now.sight(it.page.all('img'), true);
+  for (let left = 400; left > 0 && it.page.all('img').some(({ src }) => !src); left -= 1) {
+    await Bun.sleep(5);
+  }
+  expect([it.page.all('img').length, now.urls.size]).toEqual([4, 4]);
+  expect(it.page.textContent.replaceAll(' ', '')).toBe('4567');
+  it.shown.dispose();
+  expect(now.urls.size).toBe(0);
+});
+
+test('the path of a picture that is not there says nothing that is copied and not seen', async () => {
+  using now = pageHere();
+  const it = await shown('![](x%1b[201~%e2%80%ae.png) ![y%1b](gone.png)');
+  const words: unknown[] = [];
+  for (const image of it.page.all('img')) {
+    Object.assign(image, { replaceWith: (own: string) => words.push(own) });
+  }
+  now.sight(it.page.all('img'), true);
+  await Bun.sleep(5);
+  expect(words).toEqual(['/srv/assets/x[201~.png', 'y%1b']);
+});
+
 test('a picture that comes after the window was closed is let go of', async () => {
   using now = pageHere();
   const it = await shown('![b](hills.png)');

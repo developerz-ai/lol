@@ -19,6 +19,7 @@ import type { Sheet as Asked } from '../nav/place';
 import { shortcutOf } from '../nav/shortcut-of';
 import { hearKeys } from '../nav/shortcuts';
 import { IconButton } from '../parts/button';
+import { copyAsSeen } from '../parts/from-relay';
 import { PathText } from '../parts/path-text';
 import { Sheet } from '../parts/sheet';
 import { useT } from '../parts/text';
@@ -209,6 +210,9 @@ export function FilesWindow(props: {
     }
   };
   onSettled(() => ask(untrack(dir)));
+  // Of the whole page: all that is marked with Ctrl+A begins at the title, above what is drawn here.
+  onSettled(() => document.addEventListener('copy', copyAsSeen));
+  onCleanup(() => document.removeEventListener('copy', copyAsSeen));
   return (
     <Sheet
       wide

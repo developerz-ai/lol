@@ -1,5 +1,6 @@
 // The frame around the viewers, as its script is loaded and mounted by the files window: the buttons
 // in its head, the keys, a link, a download, and what it says when something is wrong.
+import { Database } from 'bun:sqlite';
 import { afterEach, beforeEach } from 'bun:test';
 import { join } from 'node:path';
 import { buildIslands } from '@ultimat3/cli';
@@ -27,9 +28,24 @@ const enrich = (more: Loose): void => {
       this.appendChild(typeof child === 'string' ? document.createTextNode(child) : child);
     }
   };
-  proto.replaceChildren = function (this: Element) {
+  proto.replaceChildren = function (this: Element, ...children: Element[]) {
     this.textContent = '';
+    this.append(...children);
   };
+  proto.after = function (this: Element, next: Element) {
+    this.parentNode?.insertBefore(next, this.nextSibling);
+  };
+  // A picture has loaded a moment after it has an address.
+  Object.defineProperty(proto, 'src', {
+    configurable: true,
+    get(this: Element) {
+      return this.getAttribute('src');
+    },
+    set(this: Element, address: string) {
+      this.setAttribute('src', address);
+      queueMicrotask(() => (this as unknown as Fake).listenerFor('load')?.(new Event('load')));
+    },
+  });
   furnish();
   (document as unknown as Loose).adoptedStyleSheets ??= [];
 };
@@ -55,6 +71,11 @@ afterEach(() => {
   urls.clear();
   downloads.length = 0;
 });
+
+class Watch {
+  observe(): void {}
+  disconnect(): void {}
+}
 
 interface Given {
   readonly read?: LookProps['read'];
@@ -95,10 +116,8 @@ const mounted = async (path: string, given: Given, isWaited = true) => {
         }
         replaceSync(): void {}
       },
-      IntersectionObserver: class {
-        observe(): void {}
-        disconnect(): void {}
-      },
+      IntersectionObserver: Watch,
+      ResizeObserver: Watch,
     },
   });
   const head = (): Fake => tools ?? expect.unreachable('no tools');
@@ -190,6 +209,13 @@ test(
     await at.until(() => zoom() === '50%');
     // A shortcut of the browser or of the deck is not for it.
     expect([at.key('+', { ctrlKey: true }), at.key('-', { altKey: true })]).toEqual([false, false]);
+    // What is typed in a field of a viewer, or moves its slider, is not for it either.
+    for (const localName of ['input', 'textarea', 'select']) {
+      expect([localName, at.key('ArrowLeft', { target: { localName } })]).toEqual([
+        localName,
+        false,
+      ]);
+    }
     expect(at.head().textContent).toContain('960 × 600');
   },
   { timeoutMs: BUILD_MS },
@@ -203,9 +229,16 @@ test(
     using _ = at.it;
     const scrolled: unknown[] = [];
     const scroller = at.it.find('p')?.parentNode?.parentNode as unknown as Loose;
-    Object.assign(scroller, { clientHeight: 100, scrollBy: (by: unknown) => scrolled.push(by) });
-    for (const name of ['ArrowDown', 'PageDown', ' ', 'Home']) expect(at.key(name)).toBe(true);
-    expect(scrolled).toEqual([{ left: 0, top: 60 }, { top: 90 }, { top: 90 }, { top: -1e8 }]);
+    Object.assign(scroller, {
+      ...{ clientHeight: 100, scrollHeight: 5000, scrollTop: 250 },
+      scrollBy: (by: unknown) => scrolled.push(by),
+    });
+    for (const name of ['ArrowDown', 'PageDown', ' ', 'PageUp', 'Home', 'End'])
+      expect(at.key(name)).toBe(true);
+    expect(scrolled).toEqual([
+      { left: 0, top: 60 },
+      ...[90, 90, -90, -250, 4750].map((top) => ({ top })),
+    ]);
     // On a button inside, the space bar presses that.
     expect(at.key(' ', { target: {} })).toBe(false);
     expect(at.it.find('[role="alert"]')).toBeNull();
@@ -237,6 +270,100 @@ test(
     at.press('Try again');
     await at.until(() => at.look().textContent.includes('Data'));
     expect(at.it.find('[role="alert"]')).toBeNull();
+  },
+  { timeoutMs: BUILD_MS },
+);
+
+test(
+  'a name out of the file that stands in what went wrong is only what is seen',
+  async () => {
+    const buffers = [{ uri: 'x%1b[201~.bin', byteLength: 4 }];
+    const model = JSON.stringify({ asset: { version: '2.0' }, buffers });
+    const at = await mounted('/a.gltf', { files: { '/a.gltf': model } });
+    using _ = at.it;
+    expect(at.it.text('[role="alert"]')).toContain('x[201~.bin, which it is made of');
+    expect(at.it.text('[role="alert"]')).not.toContain('\u001b');
+  },
+  { timeoutMs: BUILD_MS },
+);
+
+const focus = (element: Fake): void => (element as unknown as HTMLElement).focus();
+
+/** Two tables: more of it than comes with its first bytes. */
+const database = (rows: number, second: string): Uint8Array => {
+  using made = new Database(':memory:');
+  for (const [name, value] of [
+    ['one', 'x'],
+    [second, 'y'],
+  ] as const) {
+    made.run(`CREATE TABLE ${name} (${value})`);
+    made.run(
+      `WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ${rows}) INSERT INTO ${name} SELECT '${value.repeat(40)}' || i FROM n`,
+    );
+  }
+  return made.serialize();
+};
+
+test(
+  'a database that was written to meanwhile is read anew, and the same table of it is open',
+  async () => {
+    const files: Record<string, Uint8Array> = { '/a.db': database(2000, 'two') };
+    const at = await mounted('/a.db', { files });
+    using _ = at.it;
+    const open = () => at.it.find('[aria-selected="true"]')?.textContent;
+    const facts = () => at.look().getAttribute('aria-label');
+    await at.until(() => facts()?.includes('2,000 rows') === true);
+    files['/a.db'] = database(3000, 'two');
+    at.press('two');
+    await at.until(() => at.it.find('[role="alert"]') !== null);
+    expect(at.it.text('[role="alert"]')).toContain('has changed on the server');
+    // By itself nothing begins again.
+    await Bun.sleep(20);
+    expect([open(), facts()?.includes('rows')]).toEqual(['two', false]);
+    focus(at.button('Try again'));
+    at.press('Try again');
+    // The button is gone, and the keys are not the page's.
+    expect(document.activeElement).toBe(at.look() as never);
+    await at.until(() => facts()?.includes('3,000 rows') === true);
+    expect([open(), at.it.find('[role="alert"]')]).toEqual(['two', null]);
+    expect(at.it.text('td[aria-colindex="2"]')).toBe(`${'y'.repeat(40)}1`);
+    // A table that is no longer there cannot be open.
+    files['/a.db'] = database(4000, 'three');
+    at.press('one');
+    await at.until(() => at.it.find('[role="alert"]') !== null);
+    at.press('two');
+    at.press('Try again');
+    await at.until(() => facts()?.includes('4,000 rows') === true);
+    expect(open()).toBe('one');
+    // When all of it cannot be read, that is said by the frame, and the table is not forgotten.
+    files['/a.db'] = database(2000, 'three');
+    at.press('three');
+    await at.until(() => at.it.find('[role="alert"]') !== null);
+    delete files['/a.db'];
+    at.press('Try again');
+    await at.until(() => at.it.text('[role="alert"]').includes('It is not there.'));
+    files['/a.db'] = database(5000, 'three');
+    focus(at.button('Try again'));
+    at.press('Try again');
+    expect(document.activeElement).toBe(at.look() as never);
+    await at.until(() => facts()?.includes('5,000 rows') === true);
+    expect(open()).toBe('three');
+  },
+  { timeoutMs: BUILD_MS },
+);
+
+test(
+  'when what has the keys can no longer be shown, the window has them',
+  async () => {
+    const at = await mounted('/a.md', { files: { '/a.md': '```\nls\n```' } });
+    using _ = at.it;
+    const writeText = () => Promise.reject(new RangeError('not allowed'));
+    Object.defineProperty(navigator, 'clipboard', { value: { writeText }, configurable: true });
+    focus(at.button('Copy'));
+    at.press('Copy');
+    await at.until(() => at.it.find('[role="alert"]') !== null);
+    Reflect.deleteProperty(navigator, 'clipboard');
+    expect(document.activeElement).toBe(at.look() as never);
   },
   { timeoutMs: BUILD_MS },
 );
@@ -307,7 +434,9 @@ test(
     at.press('Download');
     await at.until(() => at.it.find('[role="alert"]') !== null);
     mode = 'slow';
+    focus(at.button('Try again'));
     at.press('Try again');
+    expect(document.activeElement).toBe(at.look() as never);
     await at.until(() => at.it.find('[role="alert"]') === null);
     expect(at.look().textContent).toContain('Data');
   },

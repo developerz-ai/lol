@@ -64,7 +64,17 @@ On top stands how the server does: cpu, with the processor it has, memory and di
 
 **Files**: the folder button beside the tabs, or `Alt+Shift+F`, opens the folder you are in over the page, as a tree. Colours are git's: blue is changed since the last commit, green is new, what is gone is struck through, and a folder has the colour of what is in it. Pick a file to read it, with line numbers and coloured code. **Edit** lets you change a little and save with `Ctrl+S`. If an agent has written the file meanwhile, nothing is overwritten and you are told. Esc takes you back to the terminal, and what you typed and did not save is still there when you open the file again.
 
-Pictures, PDFs, Word files, 3D models, video and sound open in the window. **Rendered | Source** switches a Markdown or SVG file. Every file can be downloaded.
+Pictures, PDFs, Word files, 3D models, video and sound open in the window, and so do:
+
+| A file | shows |
+|---|---|
+| `.csv` `.tsv` `.xlsx` | rows and columns; sheets are tabs. Press a cell to read and copy all of it |
+| `.db` `.sqlite` | the tables of a SQLite database, also the rows that stand only in its `-wal` file. When more than 16 MB were written there since SQLite last emptied it, be it one row again and again, none of it is read: the page then shows the older rows, and says so. Nothing is written |
+| `.zip` `.jar` `.whl` `.tar` `.tgz` `.gz` | the files in it; press one to look inside |
+| `.ipynb` | the notebook with its outputs. Nothing in it is run |
+| `.ttf` `.otf` `.woff` `.woff2` | the font, with a field for your own words |
+
+A very large file shows its first part and says so. **Rendered | Source** switches a file that is text as well: Markdown, SVG, CSV, a notebook. Every file can be downloaded.
 
 **Go to file**, or `Alt+Shift+O`, finds a file by part of its name; `name:42` goes to the line. The window comes back as you left it, for each terminal.
 
