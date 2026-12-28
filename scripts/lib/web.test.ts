@@ -119,6 +119,72 @@ describe('the verdict for a reader', () => {
     ]);
   });
 
+  test('a failing test far above the end is shown with what bun says of it, the green ones are not', () => {
+    const output = [
+      '##[group]a.test.ts:',
+      '(pass) first [1.00ms]',
+      '10 |   expect(listed()).toBeDefined();',
+      'error: expect(received).toBeDefined()',
+      '(fail) second [97.12ms]',
+      ...Array.from({ length: 60 }, (_, at) => `(pass) ${at}`),
+      '##[endgroup]',
+      '1 tests failed:',
+      '(fail) second [97.12ms]',
+    ].join('\n');
+    const lines = verdictLines(doc(false, [step('unit', false, { output })])) ?? [];
+    expect(lines.slice(0, 5)).toEqual([
+      '--- web unit',
+      '10 |   expect(listed()).toBeDefined();',
+      'error: expect(received).toBeDefined()',
+      '(fail) second [97.12ms]',
+      '(pass) 23',
+    ]);
+    expect(lines.slice(-3)).toEqual([
+      '1 tests failed:',
+      '(fail) second [97.12ms]',
+      'web: error: red: unit',
+    ]);
+  });
+
+  test('however long its diff is, the message of a failing test stays, and so does its end', () => {
+    const output = [
+      ...Array.from({ length: 50 }, (_, at) => `${at} | source`),
+      'TypeError: no such thing',
+      ...Array.from({ length: 300 }, (_, at) => `+ diff ${at}`),
+      '      at a.test.ts:3',
+      '(fail) long',
+      ...Array.from({ length: 60 }, (_, at) => `(pass) ${at}`),
+    ].join('\n');
+    const lines = verdictLines(doc(false, [step('unit', false, { output })])) ?? [];
+    expect(lines.slice(1, 11)).toEqual([
+      ...Array.from({ length: 8 }, (_, at) => `${at + 42} | source`),
+      'TypeError: no such thing',
+      '+ diff 0',
+    ]);
+    const end = lines.indexOf('(fail) long');
+    expect(lines.slice(end - 2, end)).toEqual(['+ diff 299', '      at a.test.ts:3']);
+    expect(end).toBeLessThan(60);
+  });
+
+  test('lines that look like a message, before it and after it, do not take the place of it', () => {
+    const filler = (what: string) => Array.from({ length: 60 }, (_, at) => `${what} ${at}`);
+    const said = ['error: retrying', 'error: expect(received).toBe(expected)', 'Error: nested'];
+    const output = [
+      ...said.flatMap((line, at) => [line, ...filler(`after ${at}:`)]),
+      '(fail) it',
+      ...filler('(pass)'),
+    ].join('\n');
+    const lines = verdictLines(doc(false, [step('unit', false, { output })])) ?? [];
+    for (const line of [...said, 'after 2: 59']) expect(lines).toContain(line);
+    for (const at of [0, 1, 2]) expect(lines).not.toContain(`after ${at}: 35`);
+  });
+
+  test('a hundred failing tests do not fill the log: five with their message, all in the end', () => {
+    const output = Array.from({ length: 100 }, (_, at) => `error: ${at}\n(fail) ${at}`).join('\n');
+    const lines = verdictLines(doc(false, [step('unit', false, { output })])) ?? [];
+    expect(lines.filter((line) => line.startsWith('(fail) '))).toHaveLength(5 + 20);
+  });
+
   test('a refusal without a red step is red and says why', () => {
     const own = doc(false, [], { findings: [{ code: 'X_CLI_BAD_FLAG', cause: 'c', fix: 'f' }] });
     expect(verdictLines(own)).toEqual([

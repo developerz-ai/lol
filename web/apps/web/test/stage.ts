@@ -1,6 +1,12 @@
 // Mounts the stage in a test and hands over what a test needs: the page, the made-up deck behind
 // it, and a hand on both. The DOM of `mountIsland` is small; what the deck uses of a browser and
 // it lacks is added here.
+//
+// Each page, sheet and dialog is a file that is loaded when it is first shown. On a slow runner that
+// is after the deck knows of it, and a change that shows one is held back until then. So `press` waits
+// for what it presses, and what a press or a key opens is waited for with `until`, never read right
+// after. To see who looks too early: `part(…)` in app/deck/app.tsx with half a second before its
+// `import()`.
 
 import { beforeAll } from 'bun:test';
 import { join } from 'node:path';
@@ -25,7 +31,7 @@ export interface Driver {
   text(selector?: string): string;
   /** The button, link or option that says this, or is labelled so. */
   button(words: string): Element | undefined;
-  /** Presses it, and waits until what it asked for is answered. */
+  /** Presses it once it is there, and waits until what it asked for is answered. */
   press(words: string): Promise<void>;
   /** Opens the menu with this name and chooses in it; its rows are there only while it is open. */
   pick(menu: string, words: string): Promise<void>;
@@ -241,9 +247,12 @@ export const describeStage = (
       await new Promise((done) => setImmediate(done));
       mounted().flush();
     };
-    const until = async (seen: () => boolean): Promise<void> => {
+    const wait = async (seen: () => boolean): Promise<void> => {
       const end = performance.now() + PATIENCE_MS;
       while (!seen() && performance.now() < end) await settle();
+    };
+    const until = async (seen: () => boolean): Promise<void> => {
+      await wait(seen);
       expect(seen()).toBe(true);
     };
     // Menus, dialogs and notices are loaded after the page. The place for notices says that they
@@ -294,6 +303,8 @@ export const describeStage = (
       await settle();
     };
     const press = async (words: string): Promise<void> => {
+      // The page is a file of its own: what the deck knows can be there before it is drawn.
+      await wait(() => button(words) !== undefined);
       const target = button(words);
       if (target === undefined) expect.unreachable(`nothing says "${words}"`);
       // A label presses what it stands for; the micro-DOM leaves that to us.

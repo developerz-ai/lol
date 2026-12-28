@@ -137,6 +137,7 @@ describeStage('keys', (it) => {
     // Over a sheet letters do nothing, the switcher still opens.
     await press('h');
     await press('k', { ctrlKey: true });
+    await it.until(() => it.stage().nav.sheet()?.name === 'switch');
     expect(it.stage().nav.sheet()).toEqual({ name: 'switch' });
     it.stage().nav.close();
     await it.settle();

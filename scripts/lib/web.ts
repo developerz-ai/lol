@@ -135,8 +135,44 @@ interface VerifyStep {
   readonly output?: string;
 }
 
-/** The last lines of a red step's own output that are shown: its log keeps them all. */
+/** The last lines of a red step's own output that are shown. */
 const OUTPUT_LINES = 40;
+/** Of one failing test: so many from each message on, the source above it, and the last ones. */
+const FROM_MESSAGE = 20;
+const SOURCE = 8;
+const LAST = 10;
+/** How bun begins the message: `error: expect(received)…`, `TypeError: …`. */
+const MESSAGE = /^(?:error|\w*Error): /;
+/** Failing tests that are shown with all that bun says of them; the rest by name, in the summary. */
+const FAILURES = 5;
+/** Ends what bun says of one test: the lines before it, up to the last such line, are that test's. */
+const RESULT = /^(?:\((?:pass|fail|skip|todo)\) |(?:::|##\[)(?:end)?group|\d+ tests? failed:)/;
+
+/**
+ * The end of what a step printed, and before it each failing test with its message: bun prints that
+ * where the test ran, hundreds of lines before the summary, and a re-run replaces the only copy.
+ */
+const shownOf = (output: string): readonly string[] => {
+  const lines = output.trimEnd().split('\n');
+  const tail = lines.length - OUTPUT_LINES;
+  const kept = new Set<number>();
+  let from = 0;
+  let failures = 0;
+  for (const [at, line] of lines.entries()) {
+    if (!RESULT.test(line)) continue;
+    if (line.startsWith('(fail) ') && at > from && failures < FAILURES) {
+      failures += 1;
+      // Each of them: what the test logs, or the text it compares, may look like a message, too.
+      const said = lines.slice(from, at).flatMap((each, i) => (MESSAGE.test(each) ? from + i : []));
+      for (const begin of [...said, at - LAST]) {
+        const end = Math.min(at, begin + FROM_MESSAGE);
+        for (let i = Math.max(from, begin - SOURCE); i <= end; i += 1) kept.add(i);
+      }
+    }
+    from = at + 1;
+  }
+  return lines.filter((_, at) => at >= tail || kept.has(at));
+};
 
 const oneLine = (text: string): string => text.replace(/\s*\n\s*/g, ' ');
 
@@ -161,8 +197,8 @@ export function verdictLines(doc: Json | undefined): string[] | undefined {
   if (doc['ok'] === true && red.length === 0) return [`web: green: ${steps.map(took).join(', ')}`];
   const out: string[] = [];
   for (const s of red) {
-    const lines = (s.output ?? '').trimEnd().split('\n');
-    if (lines.join('') !== '') out.push(`--- web ${s.name}`, ...lines.slice(-OUTPUT_LINES));
+    const output = s.output ?? '';
+    if (output.trim() !== '') out.push(`--- web ${s.name}`, ...shownOf(output));
   }
   const found = red.flatMap((s) => (s.findings ?? []).map((f) => findingLine(s.name ?? '?', f)));
   // A refusal of x itself (a bad flag, a part that is no document) carries its findings beside the steps.

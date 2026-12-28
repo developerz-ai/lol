@@ -140,4 +140,5 @@ Commands: `bun run setup`, `bun run dev`, `bun run verify`, `bunx x g <primitive
 
 Project notes for web:
 
+- Stage tests: what a press opens is loaded first, so wait with `it.until` (`apps/web/test/stage.ts` says why).
 - Production rows: `lol` through the db gateway first (read-only, audited): the `db-gateway` MCP server (set `DB_GATEWAY_URL`; SSO), or the `db_*` tools in a developerz.ai run. Name the columns: `SELECT *` is refused. Direct access, read only, while it is down.
