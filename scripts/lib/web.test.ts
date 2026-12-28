@@ -166,15 +166,17 @@ describe('the verdict for a reader', () => {
     expect(end).toBeLessThan(60);
   });
 
-  test('a line that a test logs and that looks like a message does not take the place of it', () => {
+  test('lines that look like a message, before it and after it, do not take the place of it', () => {
     const filler = (what: string) => Array.from({ length: 60 }, (_, at) => `${what} ${at}`);
-    const said = ['error: retrying', ...filler('log'), 'error: expect(received).toBe(expected)'];
-    const output = [...said, ...filler('+ diff'), '(fail) it', ...filler('(pass)')].join('\n');
+    const said = ['error: retrying', 'error: expect(received).toBe(expected)', 'Error: nested'];
+    const output = [
+      ...said.flatMap((line, at) => [line, ...filler(`after ${at}:`)]),
+      '(fail) it',
+      ...filler('(pass)'),
+    ].join('\n');
     const lines = verdictLines(doc(false, [step('unit', false, { output })])) ?? [];
-    for (const line of ['error: retrying', 'error: expect(received).toBe(expected)', '+ diff 59'])
-      expect(lines).toContain(line);
-    expect(lines).not.toContain('log 40');
-    expect(lines).not.toContain('+ diff 35');
+    for (const line of [...said, 'after 2: 59']) expect(lines).toContain(line);
+    for (const at of [0, 1, 2]) expect(lines).not.toContain(`after ${at}: 35`);
   });
 
   test('a hundred failing tests do not fill the log: five with their message, all in the end', () => {

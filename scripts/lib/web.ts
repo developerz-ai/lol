@@ -137,7 +137,7 @@ interface VerifyStep {
 
 /** The last lines of a red step's own output that are shown. */
 const OUTPUT_LINES = 40;
-/** Of one failing test: so many from a message on, the source above it, and the last ones. */
+/** Of one failing test: so many from each message on, the source above it, and the last ones. */
 const FROM_MESSAGE = 20;
 const SOURCE = 8;
 const LAST = 10;
@@ -162,10 +162,9 @@ const shownOf = (output: string): readonly string[] => {
     if (!RESULT.test(line)) continue;
     if (line.startsWith('(fail) ') && at > from && failures < FAILURES) {
       failures += 1;
-      // The first and the last: what the test logs, or the text it compares, may look like one.
+      // Each of them: what the test logs, or the text it compares, may look like a message, too.
       const said = lines.slice(from, at).flatMap((each, i) => (MESSAGE.test(each) ? from + i : []));
-      const begins = [said.at(0), said.at(-1), at - LAST].filter((each) => each !== undefined);
-      for (const begin of begins) {
+      for (const begin of [...said, at - LAST]) {
         const end = Math.min(at, begin + FROM_MESSAGE);
         for (let i = Math.max(from, begin - SOURCE); i <= end; i += 1) kept.add(i);
       }
