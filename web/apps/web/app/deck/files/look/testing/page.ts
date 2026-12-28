@@ -116,6 +116,9 @@ export class El extends EventTarget {
     this.captured.push(id);
   }
   releasePointerCapture(): void {}
+  focus(): void {
+    Object.assign(document, { activeElement: this });
+  }
   scrollIntoView(): void {
     this.scrolledTo = true;
   }
@@ -216,6 +219,8 @@ export const aPage = (more: Readonly<Record<string, unknown>> = {}): FakePage =>
       createTextNode: (text: string) => text,
       createComment: () => '',
       body: page.body,
+      activeElement: page.body,
+      getSelection: () => null,
       adoptedStyleSheets: [],
     }),
     Node: El,

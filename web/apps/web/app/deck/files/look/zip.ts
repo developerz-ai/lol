@@ -20,6 +20,8 @@ export interface Entry {
   readonly size: number;
   readonly packed: number;
   readonly method: number;
+  /** With a password, whatever it is packed with. */
+  readonly isLocked: boolean;
   /** Where its own head begins. */
   readonly at: number;
 }
@@ -28,6 +30,8 @@ export interface Zip {
   readonly entries: readonly Entry[];
   /** There are more than are read. */
   readonly more: boolean;
+  /** The list breaks off before its end: what comes after that nobody knows. */
+  readonly isCut: boolean;
   unpack(entry: Entry, most: number): Promise<Bytes>;
 }
 
@@ -39,6 +43,8 @@ const END64_PLACE = 0x07064b50;
 const END64_PLACE_LENGTH = 20;
 const ENTRY = 0x02014b50;
 const ENTRY_LENGTH = 46;
+/** After the last of them, in one that is signed. */
+const SIGNATURE = 0x05054b50;
 const HEAD_LENGTH = 30;
 /** Of the list of all entries. */
 const MOST_LIST = 16 * 1024 * 1024;
@@ -78,43 +84,90 @@ const listOf = async (source: Parts): Promise<List> => {
   throw because('broken');
 };
 
-/** Of a large one the real numbers stand in the extra fields, those that did not fit and no others. */
-const large = (extra: DataView, numbers: readonly number[]): readonly number[] => {
-  for (let at = 0; at + 4 <= extra.byteLength; at += 4 + extra.getUint16(at + 2, true)) {
-    if (extra.getUint16(at, true) !== 1) continue;
-    let next = at + 4;
-    return numbers.map((number) => {
-      if (number !== FULL32 || next + 8 > extra.byteLength) return number;
-      next += 8;
-      return Number(extra.getBigUint64(next - 8, true));
-    });
+/** What stands under this number in the extra fields of an entry. */
+const fieldIn = (extra: Bytes, id: number): Bytes | undefined => {
+  const data = view(extra);
+  for (let at = 0; at + 4 <= extra.length; at += 4 + data.getUint16(at + 2, true)) {
+    if (data.getUint16(at, true) === id) {
+      return extra.subarray(at + 4, at + 4 + data.getUint16(at + 2, true));
+    }
   }
-  return numbers;
+  return undefined;
 };
 
-const readList = (bytes: Bytes): readonly Entry[] => {
+const LARGE = 1;
+/** Of a large one the real numbers stand there, those that did not fit and no others. */
+const large = (extra: Bytes, numbers: readonly number[]): readonly number[] => {
+  const field = fieldIn(extra, LARGE);
+  if (field === undefined) return numbers;
+  const data = view(field);
+  let next = 0;
+  return numbers.map((number) => {
+    if (number !== FULL32 || next + 8 > field.length) return number;
+    next += 8;
+    return Number(data.getBigUint64(next - 8, true));
+  });
+};
+
+/** What a PC of 1981 had in place of the letters no English word has: from 128 on. */
+const CP437 =
+  'ÇüéâäàåçêëèïîìÄÅÉæÆôöòûùÿÖÜ¢£¥₧ƒáíóúñÑªº¿⌐¬½¼¡«»░▒▓│┤╡╢╖╕╣║╗╝╜╛┐' +
+  '└┴┬├─┼╞╟╚╔╩╦╠═╬╧╨╤╥╙╘╒╓╫╪┘┌█▄▌▐▀αßΓπΣσµτΦΘΩδ∞φε∩≡±≥≤⌠⌡÷≈°∙·√ⁿ²■\u00a0';
+const decoder = new TextDecoder();
+const strict = new TextDecoder('utf-8', { fatal: true });
+/** The same name in UTF-8, with the sum of the one it is of. */
+const UNICODE_NAME = 0x7075;
+const UTF8 = 1 << 11;
+
+/** Many programs write UTF-8 and do not say so. What is none is in the letters a zip began with. */
+const nameIn = (bytes: Bytes, flags: number, extra: Bytes): string => {
+  if ((flags & UTF8) !== 0) return decoder.decode(bytes);
+  const other = fieldIn(extra, UNICODE_NAME);
+  // Of another name it is where a program has changed that one, and has not known of this.
+  if (other !== undefined && other.length > 5 && other[0] === 1) {
+    if (view(other).getUint32(1, true) === sumOf(bytes)) return decoder.decode(other.subarray(5));
+  }
+  try {
+    return strict.decode(bytes);
+  } catch {
+    return Array.from(bytes, (byte) =>
+      byte < 128 ? String.fromCharCode(byte) : (CP437[byte - 128] ?? ''),
+    ).join('');
+  }
+};
+
+/** `length` is what is said of the list; of a long one fewer bytes are there. */
+const readList = (bytes: Bytes, length: number): Pick<Zip, 'entries' | 'isCut'> => {
   const data = view(bytes);
-  const decoder = new TextDecoder();
   const entries: Entry[] = [];
-  for (let at = 0; at + ENTRY_LENGTH <= bytes.length && data.getUint32(at, true) === ENTRY; ) {
-    const [name, extra, remark] = [28, 30, 32].map((field) => data.getUint16(at + field, true));
-    const nameEnd = at + ENTRY_LENGTH + (name ?? 0);
-    const next = nameEnd + (extra ?? 0) + (remark ?? 0);
-    if (next > bytes.length) break; // the list was cut here
+  let at = 0;
+  while (at + ENTRY_LENGTH <= bytes.length && data.getUint32(at, true) === ENTRY) {
+    const [name = 0, more = 0, remark = 0] = [28, 30, 32].map((field) =>
+      data.getUint16(at + field, true),
+    );
+    const nameEnd = at + ENTRY_LENGTH + name;
+    const next = nameEnd + more + remark;
+    if (next > bytes.length) break;
+    const extra = bytes.subarray(nameEnd, nameEnd + more);
+    const flags = data.getUint16(at + 8, true);
     const [size = 0, packed = 0, head = 0] = large(
-      new DataView(bytes.buffer, bytes.byteOffset + nameEnd, extra ?? 0),
+      extra,
       [24, 20, 42].map((field) => data.getUint32(at + field, true)),
     );
     entries.push({
-      name: decoder.decode(bytes.subarray(at + ENTRY_LENGTH, nameEnd)),
+      name: nameIn(bytes.subarray(at + ENTRY_LENGTH, nameEnd), flags, extra),
       size,
       packed,
       method: data.getUint16(at + 10, true),
+      isLocked: (flags & 1) !== 0,
       at: head,
     });
     at = next;
   }
-  return entries;
+  const sign = at + 4 <= bytes.length ? data.getUint32(at, true) : ENTRY;
+  // Of a long one the last that is there is a part of an entry.
+  const isWhole = at === length || sign === SIGNATURE || (length > MOST_LIST && sign === ENTRY);
+  return { entries, isCut: !isWhole };
 };
 
 /** What `packed` unpacks to; refused as soon as it is more than `most`, whatever was said of it. */
@@ -148,11 +201,12 @@ export const unpacked = async (
 
 export const openZip = async (source: Parts): Promise<Zip> => {
   const { at, length } = await listOf(source);
-  const entries = readList(await source.read(at, Math.min(length, MOST_LIST)));
+  const { entries, isCut } = readList(await source.read(at, Math.min(length, MOST_LIST)), length);
   if (length > 0 && entries.length === 0) throw because('broken');
   return {
     entries,
     more: length > MOST_LIST,
+    isCut,
     unpack: async (entry, most) => {
       const head = view(await source.read(entry.at, HEAD_LENGTH));
       const start = entry.at + HEAD_LENGTH + head.getUint16(26, true) + head.getUint16(28, true);

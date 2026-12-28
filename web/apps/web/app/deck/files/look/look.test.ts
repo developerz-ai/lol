@@ -190,6 +190,13 @@ test(
     await at.until(() => zoom() === '50%');
     // A shortcut of the browser or of the deck is not for it.
     expect([at.key('+', { ctrlKey: true }), at.key('-', { altKey: true })]).toEqual([false, false]);
+    // What is typed in a field of a viewer, or moves its slider, is not for it either.
+    for (const localName of ['input', 'textarea', 'select']) {
+      expect([localName, at.key('ArrowLeft', { target: { localName } })]).toEqual([
+        localName,
+        false,
+      ]);
+    }
     expect(at.head().textContent).toContain('960 × 600');
   },
   { timeoutMs: BUILD_MS },
@@ -205,7 +212,7 @@ test(
     const scroller = at.it.find('p')?.parentNode?.parentNode as unknown as Loose;
     Object.assign(scroller, { clientHeight: 100, scrollBy: (by: unknown) => scrolled.push(by) });
     for (const name of ['ArrowDown', 'PageDown', ' ', 'Home']) expect(at.key(name)).toBe(true);
-    expect(scrolled).toEqual([{ left: 0, top: 60 }, { top: 90 }, { top: 90 }, { top: -1e8 }]);
+    expect(scrolled).toEqual([{ left: 0, top: 60 }, { top: 90 }, { top: 90 }, { top: -1e11 }]);
     // On a button inside, the space bar presses that.
     expect(at.key(' ', { target: {} })).toBe(false);
     expect(at.it.find('[role="alert"]')).toBeNull();

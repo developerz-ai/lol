@@ -1,0 +1,157 @@
+import { expect, test } from '@ultimat3/testing';
+import { daysOf } from './date';
+import { formatOf, general, knownFormat } from './format';
+
+const shown = (pattern: string, value: number, is1904 = false): string =>
+  formatOf(pattern, is1904).show(value);
+
+/** Each pattern with numbers and what stands for them. */
+const each = (rows: readonly (readonly [string, ...(readonly [number, string])[]])[]): void => {
+  for (const [pattern, ...pairs] of rows) {
+    for (const [value, text] of pairs) {
+      expect([pattern, value, shown(pattern, value)]).toEqual([pattern, value, text]);
+    }
+  }
+};
+
+test('a pattern that is not read leaves the plain number, and one of a date a date', () => {
+  each([
+    ['[<100]0.0;0', [5, '5'], [-5, '-5']],
+    ['# ?/?', [0.5, '0.5'], [-0.5, '-0.5']],
+    ['000-00-0000', [123456789, '123456789']],
+    ['##0.0E+0', [12345, '12345']],
+    ['0.0 x', [1.25, '1.25']],
+    ['E+00', [1.25, '1.25']],
+    // Only the part that is not read.
+    ['0.0;# ?/?', [0.5, '0.5'], [-0.25, '-0.25']],
+    ['0'.repeat(300), [7, '7']],
+    ['', [7, '7']],
+    ['0.00', [1e21, '1E+21'], [-1e300, '-1E+300']],
+    ['yyyy-mm-dd b', [45296, '2024-01-05'], [45296.75, '2024-01-05 18:00:00']],
+    ['h:mm 0', [0.75, '18:00:00']],
+    ['h:mm:ss.0000', [45296.75, '2024-01-05 18:00:00']],
+    // Days that there are none of.
+    ['yyyy-mm-dd', [-1, '-1'], [2_958_466, '2958466'], [1e300, '1E+300']],
+  ]);
+});
+
+test('without a pattern a number has fifteen digits and no noise', () => {
+  const numbers = [0.1 + 0.2, 1234567.891, 1 / 3, -0, 1e21, 1.5e-7, 123456789012, 1e-300];
+  expect(numbers.map(general)).toEqual([
+    ...['0.3', '1234567.891', '0.333333333333333', '0', '1E+21', '1.5E-07', '123456789012'],
+    '1E-300',
+  ]);
+});
+
+test('amounts have their places, their thousands and the signs around them', () => {
+  each([
+    // As people round: the nearest number to 1.005 that a computer has is below it.
+    ['0.00', [1.005, '1.01'], [2.675, '2.68'], [0.285, '0.29'], [-1.5, '-1.50'], [0, '0.00']],
+    ['0', [0.5, '1'], [1.4999, '1'], [1e15, '1000000000000000']],
+    ['#,##0', [999, '999'], [1000, '1,000'], [-1234567.5, '-1,234,568']],
+    ['#,##0.00', [1234.5, '1,234.50']],
+    ['0.0#', [1, '1.0'], [1.25, '1.25'], [1.206, '1.21']],
+    ['#.##', [0.5, '.5'], [12, '12.']],
+    ['.00', [0.5, '.50']],
+    ['#,###', [0, ''], [12345, '12,345']],
+    ['00000', [1234, '01234']],
+    ['0,000.0', [7, '0,007.0']],
+    ['0%', [0.07, '7%'], [0.285, '29%'], [1.005, '101%']],
+    ['0.0 %', [-0.125, '-12.5 %']],
+    ['0.0,,"M"', [1_250_000, '1.3M']],
+    ['#,##0,', [1_234_567, '1,235']],
+    ['0.00E+00', [1234.5, '1.23E+03'], [0.00012, '1.20E-04']],
+    ['0E-0', [5e10, '5E10'], [5e-10, '5E-10']],
+    ['[$€-407] #,##0.00', [1234.5, '€ 1,234.50']],
+    ['#,##0.00 [$lei-418]', [2, '2.00 lei']],
+    ['£#,##0', [-1234, '-£1,234']],
+    ['0\\ "k\\g"', [5, '5 k\\g']],
+    ['General" km"', [1.5, '1.5 km'], [-1.5, '-1.5 km']],
+    ['"n/a"', [5, 'n/a']],
+  ]);
+});
+
+test('below zero, at zero and in text it can be another one', () => {
+  const accounts = '_(* #,##0.00_);_(* (#,##0.00);_(* "-"??_);_(@_)';
+  each([
+    ['#,##0.00;[Red]-#,##0.00', [1.5, '1.50'], [-1.5, '-1.50'], [0, '0.00']],
+    ['0;(0);"none"', [1, '1'], [-1, '(1)'], [0, 'none']],
+    [accounts, [1234.5, '1,234.50'], [-1234.5, '(1,234.50)'], [0, '-']],
+    ['0.0;@', [-1, '-1.0'], [0, '0.0']],
+    ['0;-0;;@', [0, ''], [3, '3']],
+    [';;;', [5, ''], [-5, '']],
+    ['0";"0', [5, '5']],
+    ['0";"', [5, '5;'], [-5, '-5;']],
+  ]);
+  expect(formatOf('@', false)).toMatchObject({ isText: true, isDate: false });
+  expect(formatOf('0;@', false).isText).toBe(false);
+});
+
+test('days and times', () => {
+  const at = 45296 + 37_200 / 86_400; // 2024-01-05 10:20:00
+  each([
+    ['yyyy-mm-dd', [at, '2024-01-05'], [36526, '2000-01-01']],
+    ['YYYY-MM-DD HH:MM:SS', [at, '2024-01-05 10:20:00']],
+    ['d/m/yy', [at, '5/1/24']],
+    ['dddd, mmmm dd, yyyy', [at, 'Friday, January 05, 2024']],
+    ['[$-409]ddd\\ d\\-mmm\\-yy;@', [at, 'Fri 5-Jan-24']],
+    ['mmmmm', [at, 'J']],
+    ['yyyy"年"m"月"d"日"', [at, '2024年1月5日']],
+    ['[$-411]ggge"年"m"月"', [at, '2024年1月']],
+    ['h:mm AM/PM', [at, '10:20 AM'], [0, '12:00 AM'], [0.5, '12:00 PM'], [0.75, '6:00 PM']],
+    ['h A/P', [0.75, '6 P']],
+    ['hh:mm dd/mm', [at, '10:20 05/01']],
+    ['mm:ss', [0.75 + 65 / 86_400, '01:05']],
+    ['mm:ss.0', [1.26 / 86_400, '00:01.3']],
+    ['ss.000', [1.2345 / 86_400, '01.235']],
+    // A part of a second that rounds up is the next minute, hour and day.
+    ['yyyy-mm-dd h:mm:ss', [45296.999999, '2024-01-06 0:00:00']],
+    ['[h]:mm', [1.5, '36:00'], [0.125, '3:00'], [-0.5, '-0.5']],
+    ['[mm]:ss', [1 / 24, '60:00']],
+    ['[s]', [1 / 24, '3600']],
+  ]);
+  expect(formatOf('[h]:mm', false).isDate).toBe(true);
+});
+
+test('1900 has a day that never was, and a file can count from 1904', () => {
+  each([
+    [
+      'ddd yyyy-mm-dd',
+      ...[[0, 'Sat 1900-01-00'] as const, [1, 'Sun 1900-01-01'] as const],
+      ...[[59, 'Tue 1900-02-28'] as const, [60, 'Wed 1900-02-29'] as const],
+      ...[[61, 'Thu 1900-03-01'] as const, [2_958_465, 'Fri 9999-12-31'] as const],
+    ],
+  ]);
+  expect(shown('ddd yyyy-mm-dd', 0, true)).toBe('Fri 1904-01-01');
+  expect(shown('yyyy-mm-dd h:mm', 43_834.5, true)).toBe('2024-01-05 12:00');
+  expect(shown('[h]:mm', 1, true)).toBe('24:00');
+  expect(shown('yyyy', 2_958_465, true)).toBe('2958465');
+});
+
+test('days that are written as such are the same days', () => {
+  const pattern = 'yyyy-mm-dd h:mm:ss';
+  for (const is1904 of [false, true]) {
+    const same = (iso: string) => shown(pattern, daysOf(iso, is1904) ?? -1, is1904);
+    expect(same('2024-01-05')).toBe('2024-01-05 0:00:00');
+    expect(same('2024-01-05T10:20:30.4Z')).toBe('2024-01-05 10:20:30');
+  }
+  expect(shown(pattern, daysOf('1900-02-01', false) ?? -1)).toBe('1900-02-01 0:00:00');
+  expect(daysOf('10:30', false)).toBe(0.4375);
+  for (const none of ['', 'soon', '2024-13-05', '2024-01-05 and more']) {
+    expect(daysOf(none, false)).toBeUndefined();
+  }
+});
+
+test('some are only named by a number', () => {
+  const by = (id: number, value: number) => knownFormat(id, false).show(value);
+  expect([0, 1, 2, 4, 9, 10, 11].map((id) => by(id, 1234.5))).toEqual([
+    ...['1234.5', '1235', '1234.50', '1,234.50', '123450%', '123450.00%', '1.23E+03'],
+  ]);
+  expect([14, 15, 20, 21, 22, 46].map((id) => by(id, 45296.4375))).toEqual([
+    ...['2024-01-05', '5-Jan-24', '10:30', '10:30:00', '2024-01-05 10:30', '1087114:30:00'],
+  ]);
+  expect([7, 38, 44].map((id) => by(id, -5))).toEqual(['($5.00)', '(5)', '$(5.00)']);
+  // In East Asia; and of one that nobody knows the number stands there.
+  expect([by(31, 45296), by(57, 0.5), by(27, -2)]).toEqual(['2024-01-05', '12:00:00', '-2']);
+  expect([by(163, 1.5), knownFormat(49, false).isText]).toEqual(['1.5', true]);
+});

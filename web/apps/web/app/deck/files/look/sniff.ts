@@ -53,6 +53,9 @@ const SIGNS: readonly (readonly [start: string, is: TypeName, called: string, mi
   ['SQLite format 3\0', 'database', 'SQLite'],
   ['PAR1', 'data', 'Parquet'],
   ['\0\x01\0\0', 'font', 'TrueType'],
+  // With the byte after it: a text can begin with the word.
+  ['true\0', 'font', 'TrueType'],
+  ['ttcf\0', 'font', 'TrueType Collection'],
   ['OTTO', 'font', 'OpenType'],
   ['wOFF', 'font', 'WOFF'],
   ['wOF2', 'font', 'WOFF2'],

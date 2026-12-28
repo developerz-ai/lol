@@ -41,7 +41,7 @@ export const MOST_LETTERS = 8192;
 const words = (text: string): ReadonlySet<string> => new Set(text.split(' '));
 /** Of a file that is named without its folder. Not `map`, `key` or `env`: code is full of those. */
 const ENDINGS = words(
-  'ts mts cts tsx js mjs cjs jsx py pyi rb erb rake gemspec go rs c h cc cpp cxx hh hpp hxx ipp mm java kt kts cs csproj sln swift scala dart groovy gradle zig php lua ex exs erl hs ml nim jl vue svelte astro html htm xml css scss sass less json jsonc json5 jsonl yml yaml toml ini conf cfg properties md mdx markdown txt log rst adoc sh bash zsh fish ps1 bat awk sql db sqlite graphql gql proto tf tfvars hcl nix prisma mk cmake diff patch csv tsv svg png jpg jpeg gif webp avif ico pdf zip gz tgz tar xz zst wasm lock snap',
+  'ts mts cts tsx js mjs cjs jsx py pyi rb erb rake gemspec go rs c h cc cpp cxx hh hpp hxx ipp mm java kt kts cs csproj sln swift scala dart groovy gradle zig php lua ex exs erl hs ml nim jl vue svelte astro html htm xml css scss sass less json jsonc json5 jsonl yml yaml toml ini conf cfg properties md mdx markdown txt log rst adoc sh bash zsh fish ps1 bat awk sql db sqlite graphql gql proto tf tfvars hcl nix prisma mk cmake diff patch csv tsv svg png jpg jpeg gif webp avif ico pdf zip gz tgz tar xz zst wasm lock snap ipynb xlsx xlsm db3 sqlite3 jar war whl vsix ttf otf woff woff2',
 );
 /** Without an ending they count beside a line. */
 const NAMES = words(

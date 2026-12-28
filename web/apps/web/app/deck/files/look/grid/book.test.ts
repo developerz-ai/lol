@@ -1,0 +1,341 @@
+import { expect, test } from '@ultimat3/testing';
+import { because, refused, toldIn } from '../errors';
+import { aStage } from '../testing/file';
+import { aPage, type El } from '../testing/page';
+import { type Book, drawBook, type Leaf, type Table } from './book';
+
+const tableOf = (name: string, more: Partial<Table> = {}): Table => ({
+  columns: [name],
+  size: 3,
+  more: false,
+  rows: async (from, to) =>
+    Array.from({ length: to - from }, (_, at) => [{ text: `${name} ${from + at}` }]),
+  ...more,
+});
+const leaf = (name: string, more: Partial<Table> = {}): Leaf => ({
+  name,
+  open: async () => tableOf(name, more),
+});
+
+/** One that opens when the test says so. */
+const slow = (name: string, more: Partial<Table> = {}) => {
+  const waiting: { readonly come: () => void; readonly fail: (error: unknown) => void }[] = [];
+  const open = () =>
+    new Promise<Table>((resolve, reject) =>
+      waiting.push({ come: () => resolve(tableOf(name, more)), fail: reject }),
+    );
+  return { leaf: { name, open }, waiting };
+};
+
+const drawn = async (book: Book, first?: number) => {
+  const stage = aStage('/a.db', {});
+  const shown = await drawBook(stage.stage, stage.hooks, book, first);
+  await Bun.sleep(1);
+  const { el } = stage;
+  const tabs = (): readonly El[] =>
+    el.all('button').filter(({ attributes }) => attributes.role === 'tab');
+  const said = (role: string): readonly string[] =>
+    el
+      .all('p')
+      .filter(({ attributes }) => attributes.role === role)
+      .map((one) => one.textContent);
+  return {
+    ...stage,
+    shown,
+    tabs,
+    choose: async (at: number): Promise<void> => {
+      tabs()[at]?.fire('click');
+      await Bun.sleep(1);
+    },
+    open: () =>
+      tabs()
+        .filter(({ attributes }) => attributes['aria-selected'] === 'true')
+        .map((one) => one.textContent),
+    cells: () =>
+      el
+        .all('td')
+        .map((one) => one.textContent)
+        .filter(Boolean),
+    /** What the open leaf has to say. */
+    remark: () => said('status')[0],
+    waiting: () => said('status')[1],
+    trouble: () => said('alert')[0],
+  };
+};
+
+test('of one leaf only its rows are drawn, and what is wrong with it is said by the frame', async () => {
+  using _ = aPage();
+  const it = await drawn([leaf('one')]);
+  expect([it.tabs(), it.cells(), it.told.facts]).toEqual([
+    [],
+    ['one 0', 'one 1', 'one 2'],
+    '3 rows × 1 column',
+  ]);
+  expect(it.shown.scroller).toBe(it.el.all('table')[0]?.parent as never);
+  const reasonOf = async (one: Leaf) =>
+    toldIn(await drawn([one]).catch((error: unknown) => error)).reason;
+  expect(
+    await reasonOf({
+      name: 'a',
+      open: async () => {
+        throw because('tooLong');
+      },
+    }),
+  ).toBe('tooLong');
+  expect(
+    await reasonOf(
+      leaf('a', {
+        rows: async () => {
+          throw because('locked');
+        },
+      }),
+    ),
+  ).toBe('locked');
+  // Rows that are asked for later: the frame takes all of it away.
+  const rows = async (from: number, to: number) => {
+    if (from > 0) throw because('changed');
+    return Array.from({ length: to }, () => []);
+  };
+  const late = await drawn([leaf('a', { size: 1000, rows })]);
+  expect(late.told.failures).toEqual([]);
+  const scroller = late.shown.scroller as unknown as El;
+  scroller.scrollTop = 20_000;
+  scroller.fire('scroll');
+  await Bun.sleep(1);
+  expect(late.told.failures.map((error) => toldIn(error).reason)).toEqual(['changed']);
+});
+
+test('a table that is longer than what can be asked for says so, and one with nothing in it', async () => {
+  using _ = aPage();
+  const columns = ['a', 'b'];
+  expect((await drawn([leaf('a', { size: 250_000, more: true, columns })])).told.facts).toBe(
+    'first 250,000 rows × 2 columns',
+  );
+  expect((await drawn([leaf('a', { size: 1, columns })])).told.facts).toBe('1 row × 2 columns');
+  const none = await drawn([
+    leaf('a', { size: 0, columns, rows: () => expect.unreachable('no rows') }),
+  ]);
+  expect([none.told.facts, none.cells(), none.el.all('th')]).toMatchObject([
+    '0 rows × 2 columns',
+    [],
+    { length: 3 },
+  ]);
+  none.shown.move?.(0, 1);
+  expect(none.el.all('section')).toEqual([]);
+  for (const book of [
+    [],
+    [leaf('a', { columns: [], size: 0 })],
+    [leaf('a', { columns: [], size: 0 }), leaf('b')],
+  ]) {
+    const it = await drawn(book);
+    expect([it.el.textContent, it.told.facts]).toEqual([
+      expect.stringContaining('It has nothing in it.'),
+      '',
+    ]);
+    it.shown.move?.(0, 1);
+    it.shown.dispose();
+  }
+});
+
+test('more leaves have a row of tabs, one of which is open', async () => {
+  using _ = aPage();
+  const it = await drawn([leaf('one'), leaf('two\u202e'), leaf(' ')], 1);
+  expect(it.tabs().map((one) => one.textContent)).toEqual(['one', 'two', '3']);
+  expect([it.open(), it.cells()[0], it.told.facts]).toEqual([
+    ['two'],
+    'two\u202e 0'.replace('\u202e', ''),
+    '3 rows × 1 column',
+  ]);
+  expect(it.tabs().map(({ tabIndex }) => tabIndex)).toEqual([-1, 0, -1]);
+  const [one, two] = it.tabs() as readonly [El, El];
+  const panel = it.el.all('div').find(({ attributes }) => attributes.role === 'tabpanel');
+  expect([two.attributes['aria-controls'], panel?.attributes['aria-labelledby']]).toEqual([
+    panel?.id,
+    two.id,
+  ] as never);
+  expect(two.scrolledTo).toBe(true);
+  await it.choose(0);
+  expect([it.open(), it.cells()[0], one.tabIndex, two.tabIndex]).toEqual([['one'], 'one 0', 0, -1]);
+  // One that is not there is the last one.
+  expect((await drawn([leaf('one'), leaf('two')], 7)).open()).toEqual(['two']);
+});
+
+test('the arrows walk the tabs, around both ends', async () => {
+  using _ = aPage();
+  const it = await drawn([leaf('one'), leaf('two'), leaf('three')]);
+  const press = async (key: string, more = {}): Promise<boolean> => {
+    const at = it.tabs().findIndex(({ tabIndex }) => tabIndex === 0);
+    const isTaken = it.tabs()[at]?.fire('keydown', { key, ...more }) ?? false;
+    await Bun.sleep(1);
+    return isTaken;
+  };
+  const walked: (readonly string[])[] = [];
+  for (const key of ['ArrowRight', 'End', 'ArrowRight', 'ArrowLeft', 'Home']) {
+    expect(await press(key)).toBe(true);
+    walked.push(it.open());
+    expect(document.activeElement?.textContent).toBe(it.open()[0] ?? '');
+  }
+  expect(walked.flat()).toEqual(['two', 'three', 'one', 'three', 'one']);
+  expect(it.cells()[0]).toBe('one 0');
+  // The frame would move the chosen cell as well.
+  const stops: string[] = [];
+  await press('End', { stopPropagation: () => stops.push('End') });
+  expect(stops).toEqual(['End']);
+  expect([await press('a'), await press('ArrowRight', { altKey: true })]).toEqual([false, false]);
+});
+
+test('the leaf that was chosen last is shown, whichever comes first', async () => {
+  using _ = aPage();
+  let asked = 0;
+  const rows = async () => {
+    asked += 1;
+    return [];
+  };
+  const [one, two] = [slow('one', { rows }), slow('two')];
+  const it = await drawn([one.leaf, two.leaf, leaf('three')]);
+  await it.choose(1);
+  two.waiting[0]?.come();
+  await Bun.sleep(1);
+  expect(it.cells()[0]).toBe('two 0');
+  one.waiting[0]?.come();
+  await Bun.sleep(1);
+  expect([it.open(), it.cells()[0], it.el.all('table').length]).toEqual([['two'], 'two 0', 1]);
+  // Nobody looks at it, so its rows are not read either.
+  expect(asked).toBe(0);
+  // Neither does one that fails late speak for another one.
+  await it.choose(0);
+  await it.choose(2);
+  one.waiting[1]?.fail(because('broken'));
+  await Bun.sleep(1);
+  expect([it.cells()[0], it.trouble()]).toEqual(['three 0', undefined]);
+  // Chosen again it is read again.
+  await it.choose(1);
+  expect([two.waiting.length, it.cells(), it.told.facts]).toEqual([2, [], '']);
+});
+
+test('rows that come after another leaf was chosen are not drawn', async () => {
+  using _ = aPage();
+  const come: (() => void)[] = [];
+  const rows = () => new Promise<readonly []>((resolve) => come.push(() => resolve([])));
+  const it = await drawn([leaf('one', { rows }), leaf('two')]);
+  await it.choose(1);
+  come[0]?.();
+  await Bun.sleep(1);
+  expect([it.cells()[0], it.el.all('table').length]).toEqual(['two 0', 1]);
+});
+
+test('a slow leaf says that it loads, after a while and not of another one', async () => {
+  using _ = aPage();
+  const one = slow('one');
+  const it = await drawn([one.leaf, leaf('two')]);
+  await Bun.sleep(200);
+  expect(it.waiting()).toBe('');
+  await Bun.sleep(300);
+  expect(it.waiting()).toBe('Loading');
+  one.waiting[0]?.come();
+  await Bun.sleep(1);
+  expect([it.waiting(), it.cells()[0]]).toEqual(['', 'one 0']);
+  await it.choose(0);
+  await it.choose(1);
+  await Bun.sleep(450);
+  expect(it.waiting()).toBe('');
+});
+
+test('one that cannot be read says why in its place, and the others are shown as before', async () => {
+  using _ = aPage();
+  let isMended = false;
+  const bad: Leaf = {
+    name: 'bad',
+    open: async () => {
+      if (!isMended) throw because('tooLong');
+      return tableOf('bad');
+    },
+  };
+  const gone = { code: 'gone', message: 'The server is gone.', fix: 'Start it.' };
+  const rows = async (from: number) => {
+    if (from > 0) throw refused(gone);
+    return [];
+  };
+  const odd = leaf('odd', {
+    rows: async () => {
+      throw new RangeError('odd');
+    },
+  });
+  const it = await drawn([bad, leaf('two'), leaf('late', { size: 1000, rows }), odd]);
+  expect(it.trouble()).toStartWith('There is too much in it');
+  expect([it.told.failures, it.told.facts]).toEqual([[], '']);
+  await it.choose(1);
+  expect([it.trouble(), it.cells()[0]]).toEqual([undefined, 'two 0']);
+  await it.choose(3);
+  expect(it.trouble()).toStartWith('This file cannot be read.');
+  await it.choose(2);
+  expect(it.trouble()).toBeUndefined();
+  const scroller = it.shown.scroller as unknown as El;
+  scroller.scrollTop = 20_000;
+  scroller.fire('scroll');
+  await Bun.sleep(1);
+  expect([it.trouble(), it.el.all('table'), scroller.scrollTop]).toEqual([
+    'The server is gone. Start it.',
+    [],
+    0,
+  ]);
+  // What was wrong may be over.
+  await it.choose(0);
+  isMended = true;
+  it.el.all('button').at(-1)?.fire('click');
+  await Bun.sleep(1);
+  expect([it.trouble(), it.cells()[0]]).toEqual([undefined, 'bad 0']);
+});
+
+test('what somebody must know of a leaf stands over its rows, and goes with it', async () => {
+  using _ = aPage();
+  const note = 'The newest <b>changes</b> could\u202e not be read.';
+  const it = await drawn([leaf('one', { note }), leaf('two')]);
+  const words = 'The newest <b>changes</b> could not be read.';
+  expect([it.remark(), it.el.all('b')]).toEqual([words, []]);
+  const place = it.el.all('p').find((one) => one.textContent === words);
+  expect(it.el.all('table')[0]?.attributes['aria-describedby']).toBe(place?.id as string);
+  // Over what scrolls, and not in it.
+  const [above, scroller] = place?.parent?.children ?? [];
+  expect([above, scroller]).toEqual([place, it.shown.scroller] as never);
+  await it.choose(1);
+  expect([it.remark(), it.el.all('table')[0]?.attributes['aria-describedby']]).toEqual([
+    '',
+    undefined,
+  ]);
+  await it.choose(0);
+  expect(it.remark()).toBe(words);
+});
+
+test('of thousands of leaves the first have a tab, and the row says so', async () => {
+  using _ = aPage();
+  const it = await drawn(Array.from({ length: 2_500 }, (_, at) => leaf(`t${at}`)));
+  expect(it.tabs()).toHaveLength(2_000);
+  expect(it.el.all('p')[0]?.textContent).toBe('The first 2,000 of 2,500');
+});
+
+test('a window that is closed ends all of it', async () => {
+  using page = aPage();
+  const one = slow('one');
+  const it = await drawn([one.leaf, leaf('two')]);
+  it.close();
+  it.shown.dispose();
+  one.waiting[0]?.come();
+  await Bun.sleep(450);
+  expect([it.cells(), it.waiting(), it.trouble(), it.told.failures, page.watching()]).toEqual([
+    [],
+    '',
+    undefined,
+    [],
+    0,
+  ]);
+  // While the only leaf is read.
+  const two = slow('two');
+  const stage = aStage('/a.csv', {});
+  const drawing = drawBook(stage.stage, stage.hooks, [two.leaf]).catch((error: unknown) => error);
+  stage.close();
+  expect(await drawing).toBeInstanceOf(DOMException);
+  two.waiting[0]?.come();
+  await Bun.sleep(1);
+  expect(stage.el.all('table')).toEqual([]);
+});

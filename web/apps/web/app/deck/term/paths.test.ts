@@ -68,6 +68,18 @@ test.each([
   ['⏺ Update(src/lol/app/link.cpp)', ['src/lol/app/link.cpp']],
   ['⎿ Read src/lol/app/link.cpp:40-60.', ['src/lol/app/link.cpp:40']],
   ['Look at @docs/plan.md, please', ['docs/plan.md']],
+  // what is no text
+  ['Saved report.xlsx, macro.xlsm and train.ipynb', ['report.xlsx', 'macro.xlsm', 'train.ipynb']],
+  ['Error: Unable to access jarfile app.jar', ['app.jar']],
+  [
+    'Successfully built acme-1.2.0-py3-none-any.whl shop.war tool-0.1.0.vsix',
+    ['acme-1.2.0-py3-none-any.whl', 'shop.war', 'tool-0.1.0.vsix'],
+  ],
+  ['Opened app.db3 (12 tables), app.sqlite3.', ['app.db3', 'app.sqlite3']],
+  [
+    'brand.ttf brand.otf -> brand.woff brand.woff2',
+    ['brand.ttf', 'brand.otf', 'brand.woff', 'brand.woff2'],
+  ],
   // around it
   ['│ src/a.ts │ ├── src/b.ts', ['src/a.ts', 'src/b.ts']],
   ['see `src/a.ts`, (src/b.ts) and "src/c.ts".', ['src/a.ts', 'src/b.ts', 'src/c.ts']],

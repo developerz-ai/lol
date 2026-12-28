@@ -46,12 +46,15 @@ const ARROWS: Readonly<Record<string, readonly [number, number]>> = {
 /** What a viewer says of a file that is not of its kind; what else it says is worth reading. */
 const UNREAD: ReadonlySet<string | undefined> = new Set(['broken', 'notPlayed']);
 
+/** Their keys are their own: they move in the words, or a slider. */
+const FIELDS: ReadonlySet<string | undefined> = new Set(['input', 'textarea', 'select']);
+
 const LINE = 60;
 /** What a key does to a page that is read. */
 const scrollOf = (key: string, page: number): ScrollToOptions | undefined => {
   const [left, top] = ARROWS[key] ?? [];
   if (left !== undefined && top !== undefined) return { left: left * LINE, top: top * LINE };
-  const by = { PageDown: 0.9, ' ': 0.9, PageUp: -0.9, Home: -1e6, End: 1e6 }[key];
+  const by = { PageDown: 0.9, ' ': 0.9, PageUp: -0.9, Home: -1e9, End: 1e9 }[key];
   return by === undefined ? undefined : { top: by * page };
 };
 
@@ -143,7 +146,8 @@ export function Look(props: LookProps): JSX.Element {
       event.ctrlKey ||
       event.metaKey ||
       event.altKey ||
-      event.target instanceof HTMLMediaElement
+      event.target instanceof HTMLMediaElement ||
+      FIELDS.has((event.target as Partial<Element> | null)?.localName)
     ) {
       return;
     }

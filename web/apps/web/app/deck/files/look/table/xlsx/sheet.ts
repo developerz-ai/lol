@@ -1,0 +1,280 @@
+// The cells of one sheet. ECMA-376 part 1, 18.3:
+// https://ecma-international.org/publications-and-standards/standards/ecma-376/
+import { count } from '../../../../parts/format';
+import { because } from '../../errors';
+import type { Cell, Row, Table } from '../../grid/book';
+import type { LookTranslator } from '../../say';
+import type { Still } from '../../still';
+import { daysOf } from './date';
+import { type Format, general } from './format';
+import { MOST_LOOKS, seen } from './words';
+import { readXml, type Tag } from './xml';
+
+/** As many as Excel has: further out nothing can stand. */
+const [MOST_ROWS, MOST_COLUMNS] = [1_048_576, 16_384];
+/**
+ * With something in them, 12 bytes each and the texts. A sheet of 200,000 rows with 10 cells each, 86 MB
+ * of XML, is read in some 2 seconds, and the page has its turn every 50 ms.
+ */
+export const MOST_CELLS = 3_000_000;
+/** Rows that merged areas go through, and cells in them: some tenths of a second. */
+const MOST_MERGED = 20_000_000;
+
+export interface Shared {
+  readonly texts: readonly string[];
+  readonly looks: readonly Format[];
+  readonly is1904: boolean;
+  readonly still: Still;
+  readonly t: LookTranslator;
+}
+
+interface Place {
+  readonly row: number;
+  readonly column: number;
+}
+
+/** `B7`, both counted from zero. `undefined`: no cell can stand there. */
+const placeOf = (name: string): Place | undefined => {
+  let [at, column, row] = [0, 0, 0];
+  for (; at < 3; at += 1) {
+    const letter = name.charCodeAt(at) & ~32;
+    if (!(letter >= 65 && letter <= 90)) break;
+    column = column * 26 + letter - 64;
+  }
+  for (; at < name.length; at += 1) {
+    const digit = name.charCodeAt(at) - 48;
+    row = digit >= 0 && digit <= 9 ? row * 10 + digit : Number.NaN;
+  }
+  const isThere = column >= 1 && row >= 1 && row <= MOST_ROWS;
+  return isThere ? { row: row - 1, column: column - 1 } : undefined;
+};
+
+const nameOf = (column: number): string => {
+  let name = '';
+  for (let left = column + 1; left > 0; left = Math.floor((left - 1) / 26)) {
+    name = String.fromCharCode(65 + ((left - 1) % 26)) + name;
+  }
+  return name;
+};
+
+const NOTHING: Cell = { text: '' };
+
+/** In the number of a place: after 16 bits for the look and 14 for the column, that it is a text. */
+const TEXT = 2 ** 30;
+const columnIn = (place: number): number => (place >> 16) & 0x3fff;
+
+/**
+ * All cells of a sheet in the order they are read. Lists of numbers and no objects: of millions of
+ * those a browser needs seconds just to look which are still in use.
+ */
+class Cells {
+  /** Numbers; of a text where it stands in `#words`, and below zero of one that is not there. */
+  readonly #values = new Float64Array(MOST_CELLS);
+  readonly #places = new Int32Array(MOST_CELLS);
+  readonly #words: string[] = [''];
+  #count = 0;
+  /** Of each row where its cells begin and end. */
+  readonly #from = new Uint32Array(MOST_ROWS);
+  readonly #to = new Uint32Array(MOST_ROWS);
+  /** Cells of rows that are read to their end. */
+  #kept = 0;
+  #merged = 0;
+  /** There were more of them. */
+  #more = false;
+  /** Of these it is not known where they stand, and once there is a table, what stands in them. */
+  lost = 0;
+
+  constructor(private readonly looks: readonly Format[]) {}
+
+  add(column: number, look: number, value: string | number | undefined): void {
+    if (this.#more || value === '') return;
+    if (column >= MOST_COLUMNS) {
+      this.lost += 1;
+      return;
+    }
+    if (this.#count === MOST_CELLS) {
+      // A row is there with all its cells or not at all.
+      this.#count = this.#kept;
+      this.#more = true;
+      return;
+    }
+    const isNumber = typeof value === 'number';
+    const known = this.looks[look] === undefined ? MOST_LOOKS : look;
+    this.#places[this.#count] = (isNumber ? 0 : TEXT) | (column << 16) | known;
+    if (isNumber) this.#values[this.#count] = value;
+    else this.#values[this.#count] = value === undefined ? -1 : this.#words.push(value) - 1;
+    this.#count += 1;
+  }
+
+  /** What was added since the last one is this row. */
+  end(row: number): void {
+    if (this.#count === this.#kept) return;
+    // Two rows of one number: the first one stays.
+    if (this.#to[row] === 0) {
+      this.#from[row] = this.#kept;
+      this.#to[row] = this.#count;
+      this.#kept = this.#count;
+    } else {
+      this.lost += this.#count - this.#kept;
+      this.#count = this.#kept;
+    }
+  }
+
+  /** All but the first of a merged area are covered by it. */
+  cover(first: Place, last: Place): void {
+    for (let row = first.row; row <= last.row; row += 1) {
+      const to = this.#to[row] ?? 0;
+      let at = this.#from[row] ?? 0;
+      this.#merged += 1 + to - at;
+      if (this.#merged > MOST_MERGED) throw because('tooLong');
+      for (; at < to; at += 1) {
+        const column = columnIn(this.#places[at] ?? 0);
+        const isFirst = row === first.row && column === first.column;
+        if (isFirst || column < first.column || column > last.column) continue;
+        this.#places[at] = TEXT | (column << 16);
+        this.#values[at] = 0;
+      }
+    }
+  }
+
+  /** Up to the last cell with something in it: a million rows can have a colour and nothing else. */
+  table(): Table {
+    let [size, width] = [0, 0];
+    for (let row = 0; row < MOST_ROWS; row += 1) {
+      const to = this.#to[row] ?? 0;
+      for (let at = this.#from[row] ?? 0; at < to; at += 1) {
+        const value = this.#valueAt(at);
+        if (value === '') continue;
+        if (value === undefined) this.lost += 1;
+        size = row + 1;
+        width = Math.max(width, columnIn(this.#places[at] ?? 0) + 1);
+      }
+    }
+    return {
+      columns: Array.from({ length: width }, (_, column) => nameOf(column)),
+      size,
+      more: this.#more,
+      rows: async (from, to) =>
+        Array.from({ length: Math.max(0, to - from) }, (_, nth) => this.#row(from + nth)),
+    };
+  }
+
+  #valueAt(at: number): string | number | undefined {
+    const value = this.#values[at] ?? 0;
+    return (this.#places[at] ?? 0) & TEXT ? this.#words[value] : value;
+  }
+
+  #row(row: number): Row {
+    const cells: Cell[] = [];
+    const to = this.#to[row] ?? 0;
+    for (let at = this.#from[row] ?? 0; at < to; at += 1) {
+      const value = this.#valueAt(at);
+      if (value === '') continue;
+      const place = this.#places[at] ?? 0;
+      while (cells.length < columnIn(place)) cells.push(NOTHING);
+      cells[columnIn(place)] = this.#cell(value, place & 0xffff);
+    }
+    return cells;
+  }
+
+  #cell(value: string | number | undefined, look: number): Cell {
+    if (value === undefined) return { text: '', is: 'none' };
+    if (typeof value === 'string') return { text: seen(value) };
+    const format = this.looks[look];
+    if (format?.isText) return { text: general(value) };
+    return { text: seen(format?.show(value) ?? general(value)), is: 'number' };
+  }
+}
+
+/**
+ * What stands in a cell of this type, as it is kept: how a number is shown is not known here.
+ * `undefined`: it names a text that is not in the file.
+ */
+const keptOf = (
+  type: string | undefined,
+  said: string,
+  look: number,
+  { texts, looks, is1904 }: Shared,
+): string | number | undefined => {
+  if (said === '') return '';
+  switch (type) {
+    case undefined:
+    case 'n': {
+      const number = Number(said);
+      return Number.isFinite(number) ? number : said;
+    }
+    case 's':
+      return texts[Number(said)];
+    case 'b':
+      return ['1', 'true'].includes(said) ? 'TRUE' : 'FALSE';
+    case 'd':
+      return (looks[look]?.isDate ? daysOf(said, is1904) : undefined) ?? said;
+    default:
+      return said;
+  }
+};
+
+export const readSheet = async (part: string, shared: Shared): Promise<Table> => {
+  const cells = new Cells(shared.looks);
+  let [row, column, look] = [-1, -1, 0];
+  let type: string | undefined;
+  let said = '';
+  let isAloud = false;
+  let isFormula = false;
+  let unsolved = 0;
+
+  const begins = (tag: Tag): void => {
+    switch (tag.name) {
+      case 'row':
+        // Without a number it is the next one, and so is a cell.
+        row = Number(tag.said('r') ?? row + 2) - 1;
+        column = -1;
+        break;
+      case 'c': {
+        const name = tag.said('r');
+        if (name === undefined) column += 1;
+        // One that can stand nowhere is counted beyond the last column.
+        else ({ row, column } = placeOf(name) ?? { row, column: MOST_COLUMNS });
+        look = Number(tag.said('s') ?? 0);
+        type = tag.said('t');
+        said = '';
+        isFormula = false;
+        break;
+      }
+      case 'f':
+        isFormula = true;
+        break;
+      case 'v':
+        said = tag.words();
+        break;
+      case 'rPh':
+        isAloud = true;
+        break;
+      case 't':
+        if (!isAloud) said += tag.words();
+        break;
+      case 'mergeCell': {
+        const [first, last = first] = (tag.said('ref') ?? '').split(':').map(placeOf);
+        if (first !== undefined && last !== undefined) cells.cover(first, last);
+      }
+    }
+  };
+  const ends = ({ name }: Pick<Tag, 'name'>): void => {
+    if (name === 'rPh') isAloud = false;
+    else if (name === 'row') cells.end(row);
+    else if (name === 'c') {
+      // Of one that was worked out and gave no letter it is said that it is a text.
+      if (isFormula && said === '' && type !== 'str') unsolved += 1;
+      cells.add(column, look, keptOf(type, said, look, shared));
+    }
+  };
+  const { still, t } = shared;
+  await readXml(part, still, begins, ends);
+  const table = cells.table();
+  const many = (cellsOf: number) => ({ many: count(t.locale, cellsOf) });
+  const notes = [
+    ...(cells.lost > 0 ? [t('look.grid.unread', many(cells.lost))] : []),
+    ...(unsolved > 0 ? [t('look.grid.unsolved', many(unsolved))] : []),
+  ];
+  return notes.length === 0 ? table : { ...table, note: notes.join(' ') };
+};

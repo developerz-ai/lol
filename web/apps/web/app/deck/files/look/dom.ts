@@ -11,6 +11,7 @@ export const make = <K extends keyof HTMLElementTagNameMap>(
 ): HTMLElementTagNameMap[K] => {
   const element = document.createElement(tag);
   if (className !== undefined) element.className = styles[className];
-  element.append(...children);
+  // One by one: spread, some hundred thousand are more arguments than a call can have.
+  for (const child of children) element.append(child);
   return element;
 };

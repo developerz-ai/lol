@@ -7,6 +7,10 @@ type Page = Parameters<Parameters<typeof e2eTest>[1]>[0]['page'];
 
 const LOOK = `document.querySelector('dialog section section')`;
 
+/** Whether a cell of a table says this and nothing else. */
+const cellOf = (text: string): string =>
+  `[...${LOOK}.querySelectorAll('td')].some((one) => one.textContent === ${JSON.stringify(text)})`;
+
 /** The files window with the folder of samples open, and a hand on it. */
 const opened = async (page: Page, address: string) => {
   const run = <T>(script: string) => page.evaluate(new Function(`return (${script})`) as () => T);
@@ -66,6 +70,27 @@ const opened = async (page: Page, address: string) => {
       run(
         `${LOOK}.dispatchEvent(new KeyboardEvent('keydown', { key: '${name}', bubbles: true, cancelable: true }))`,
       ),
+    /** Chooses a sheet of a workbook, or a table of a database. */
+    leaf: async (name: string): Promise<void> => {
+      const tab = `[...${LOOK}.querySelectorAll('[role="tab"]')].find((one) => one.textContent === '${name}')`;
+      await until(tab);
+      await run(`${tab}.click()`);
+      await until(`${tab}.getAttribute('aria-selected') === 'true'`);
+    },
+    /** Waits for a cell of a table that says this and nothing else. */
+    cell: (text: string) => until(cellOf(text)),
+    /** Opens the folders on the way to a file in an archive, and then the file. */
+    into: async (path: string): Promise<void> => {
+      for (const name of path.split('/')) {
+        const entry = `[...${LOOK}.querySelectorAll('button')].find((one) => one.textContent.includes(${JSON.stringify(name)}))`;
+        await until(entry);
+        await run(`${entry}.getAttribute('aria-expanded') === 'true' || ${entry}.click()`);
+      }
+    },
+    has: (words: string) => until(`${LOOK}.textContent.includes(${JSON.stringify(words)})`),
+    /** Waits for it: of a book with several leaves it is said when one of them is open. */
+    hears: (words: string) =>
+      until(`${LOOK}.getAttribute('aria-label').includes(${JSON.stringify(words)})`),
     /** What a screen reader hears of it. */
     heard: () => run<string>(`${LOOK}.getAttribute('aria-label')`),
     open: async (name: string): Promise<void> => {
@@ -249,6 +274,170 @@ e2eTest('a file that means no good stays in its place, and the page goes on', ({
     );
     await open('hills.png');
     expect(await heard()).toContain('960 × 600');
+    expect(await isClean()).toBe(true);
+    expect(await refused()).toEqual([]);
+  }),
+);
+
+e2eTest('tables: the last row, another sheet, and the rows beside a database', ({ page }) =>
+  withFiles(page, async (it) => {
+    const { run, until, press, key, open, leaf, cell, hears, isClean, refused } = it;
+    await open('orders.csv');
+    await hears('Table orders.csv, 5,000 rows × 8 columns');
+    await cell('Mug, blue');
+    expect(await run<boolean>(cellOf('6000'))).toBe(false);
+    await key('End');
+    await cell('6000');
+    // The first ones are gone from the page: only what is in sight is on it.
+    expect(await run<number>(`${LOOK}.querySelectorAll('tr').length`)).toBeLessThan(500);
+
+    await open('budget.xlsx');
+    await hears('Table budget.xlsx');
+    // Money, a share, a day, two letters of XML, and what a formula has given.
+    for (const text of ['48,000.00 €', '62.5%', '2026-03-28', 'Shop & web', '127,700.00 €']) {
+      await cell(text);
+    }
+    await leaf('Spending');
+    await cell('Boxes, no. 1');
+
+    await open('app.sqlite');
+    await hears('Database app.sqlite');
+    // These rows stand only in the file beside it.
+    await leaf('refunds');
+    await cell('Sent back a minute ago');
+    await leaf('orders');
+    await hears('20,003 rows');
+    await key('End');
+    await cell('20003');
+    // Written there as well, and never finished.
+    expect(await run<boolean>(cellOf('20004'))).toBe(false);
+
+    // Last, for this tab reads tables as text from here on.
+    await open('orders.csv');
+    await press('Source');
+    await until(
+      `document.querySelector('dialog pre')?.textContent.includes('order,day,city,item')`,
+    );
+    expect(await isClean()).toBe(true);
+    expect(await refused()).toEqual([]);
+  }),
+);
+
+e2eTest('a notebook is read with its picture, and a font is used', ({ page }) =>
+  withFiles(page, async (it) => {
+    const { run, until, press, open, cell, has, hears, isClean, refused } = it;
+    await open('training.ipynb');
+    await hears('Notebook training.ipynb');
+    await until(
+      `[...${LOOK}.querySelectorAll('li')].some((one) => one.textContent === 'who packed it')`,
+    );
+    // Code, what it printed, and an error without the signs of its colours.
+    for (const words of ['pd.read_csv("orders.csv")', 'step 2: loss 0.287', 'KeyError: 99999']) {
+      await has(words);
+    }
+    expect(await run<boolean>(`/\\[0;3[12]m/.test(${LOOK}.textContent)`)).toBe(false);
+    await cell('Leipzig');
+    await run(`${LOOK}.querySelector('img').scrollIntoView()`);
+    await until(`${LOOK}.querySelector('img')?.naturalWidth === 480`);
+    await press('Source');
+    await until(`document.querySelector('dialog pre')?.textContent.includes('"cell_type"')`);
+
+    const fonts = `[...document.fonts].map(({ family }) => family.replaceAll('"', ''))`;
+    const before = await run<readonly string[]>(fonts);
+    await open('brand.ttf');
+    await hears('Font brand.ttf');
+    const added = (await run<readonly string[]>(fonts)).filter((name) => !before.includes(name));
+    // Its letters are wider than those of any other font here: what is written in it is drawn with it.
+    const [mine = 0, other = 0] = await run<readonly number[]>(`(() => {
+      const words = [...${LOOK}.querySelectorAll('*')].find(
+        (one) =>
+          one.firstChild?.nodeType === Node.TEXT_NODE &&
+          ${JSON.stringify(added)}.includes(
+            getComputedStyle(one).fontFamily.split(',')[0].replaceAll('"', ''),
+          ),
+      );
+      const wide = (family) => {
+        Object.assign(words.style, { whiteSpace: 'nowrap', fontFamily: family });
+        const range = document.createRange();
+        range.selectNodeContents(words);
+        return range.getBoundingClientRect().width;
+      };
+      return [wide(getComputedStyle(words).fontFamily), wide('sans-serif')];
+    })()`);
+    expect(other).toBeGreaterThan(0);
+    expect(mine).toBeGreaterThan(other * 1.1);
+    // It goes with its window.
+    await open('hills.png');
+    expect(await run<readonly string[]>(fonts)).toEqual(before);
+    expect(await isClean()).toBe(true);
+    expect(await refused()).toEqual([]);
+  }),
+);
+
+e2eTest('an archive opens down to a file, and back', ({ page }) =>
+  withFiles(page, async ({ until, press, open, into, has, hears, isClean, refused }) => {
+    await open('release.tar.gz');
+    await hears('Archive release.tar.gz, 6 files');
+    await into('shop-1.4.0/docs/guide/refunds.md');
+    await has('A refund is final.');
+    await press('Back to the list');
+    // The keys are where they were.
+    await until(`document.activeElement?.textContent.includes('refunds.md')`);
+    await into('shop-1.4.0/assets/hills.png');
+    await until(`${LOOK}.querySelector('img')?.naturalWidth === 240`);
+
+    await open('plugin.zip');
+    await into('src/lib/money.js');
+    await has('toFixed(2)');
+    expect(await isClean()).toBe(true);
+    expect(await refused()).toEqual([]);
+  }),
+);
+
+e2eTest('markup in cells, outputs and names is text wherever it stands', ({ page }) =>
+  withFiles(page, async (it) => {
+    const { run, until, press, open, leaf, cell, into, has, isClean, refused } = it;
+    const SCRIPT = '<script>ran = true</script>';
+    const IMAGE = '<img src="https://example.com/who-looks.png" onerror="ran = true">';
+    /** Elements that only the file could have brought. */
+    const brought = () =>
+      run<number>(
+        `${LOOK}.querySelectorAll('script, iframe, style, object, [onclick], [onerror], img[src*="example.com"], a[href^="javascript:"]').length`,
+      );
+    await open('formulas.csv');
+    await cell(`=cmd|' /C calc'!A0`);
+    await cell(IMAGE);
+    // Without the sign that turns the reading direction: with it this is read as a picture.
+    await cell('photognp.exe');
+    expect(await brought()).toBe(0);
+
+    await open('markup.xlsx');
+    await cell(SCRIPT);
+    await leaf('Second');
+    await cell(IMAGE);
+    expect(await brought()).toBe(0);
+
+    await open('names.sqlite');
+    await cell(SCRIPT);
+    await leaf('second');
+    await cell(IMAGE);
+    expect(await brought()).toBe(0);
+
+    await open('outputs.ipynb');
+    await has('One cell in words');
+    await has(SCRIPT);
+    // A drawing is drawn, and what is in it to run does not.
+    await until(`[...${LOOK}.querySelectorAll('img')].some((one) => one.naturalWidth === 240)`);
+    expect(await brought()).toBe(0);
+
+    await open('climbs.zip');
+    await has('photognp.exe');
+    await into('__proto__/ran.txt');
+    await until(`${LOOK}.querySelector('pre')?.textContent.trim() === 'ran'`);
+    await press('Back to the list');
+    await into('orders.svg');
+    await has('top.ran = true');
+    expect(await brought()).toBe(0);
     expect(await isClean()).toBe(true);
     expect(await refused()).toEqual([]);
   }),

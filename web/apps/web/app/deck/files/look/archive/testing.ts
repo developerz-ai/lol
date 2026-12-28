@@ -1,0 +1,123 @@
+// For the tests: tars put together head by head, with every kind of entry, also those no program writes;
+// and an archive on a page that is none, as somebody sees it.
+import { expect } from '@ultimat3/testing';
+import type { Bytes } from '../source';
+import { aStage } from '../testing/file';
+import { El, type FakePage } from '../testing/page';
+import { archive } from './archive';
+
+const BLOCK = 512;
+const encoder = new TextEncoder();
+export const bytesOf = (text: string): Bytes => encoder.encode(text);
+export const joined = (...parts: readonly Uint8Array[]): Bytes =>
+  new Uint8Array(Buffer.concat(parts));
+
+export interface Packed {
+  readonly name: string;
+  readonly type?: string;
+  readonly content?: string | Uint8Array;
+  readonly to?: string;
+  /** What its head says instead of what is true. */
+  readonly size?: number | string | Uint8Array;
+  readonly prefix?: string;
+  /** `ustar` and `00` as POSIX has it; GNU has two blanks, and one from before both has nothing. */
+  readonly magic?: string;
+  /** Written over all else. */
+  readonly more?: (head: Bytes) => void;
+}
+
+/** With the sum it has to have. */
+export const headOf = (one: Packed): Bytes => {
+  const { name, type = '0', content = '', to = '', prefix = '', magic = 'ustar\x0000' } = one;
+  const size = one.size ?? Buffer.from(content as string).length;
+  const head = new Uint8Array(BLOCK);
+  const put = (at: number, value: string | Uint8Array, most: number): void =>
+    head.set(Buffer.from(value as string).subarray(0, most), at);
+  put(0, name, 100);
+  put(100, '0000644\0', 8);
+  put(124, typeof size === 'number' ? `${size.toString(8).padStart(11, '0')}\0` : size, 12);
+  put(136, '15151515151\0', 12);
+  put(148, ' '.repeat(8), 8);
+  put(156, type, 1);
+  put(157, to, 100);
+  put(257, magic, 8);
+  put(345, prefix, 155);
+  one.more?.(head);
+  const sum = head.reduce((all, byte) => all + byte, 0);
+  put(148, `${sum.toString(8).padStart(6, '0')}\0 `, 8);
+  return head;
+};
+
+/** Without the two empty blocks at its end. */
+export const entries = (files: readonly Packed[]): Bytes =>
+  joined(
+    ...files.flatMap((one) => {
+      const content = Buffer.from((one.content ?? '') as string);
+      return [headOf(one), content, new Uint8Array(-content.length & (BLOCK - 1))];
+    }),
+  );
+
+export const tarOf = (files: readonly Packed[]): Bytes =>
+  joined(entries(files), new Uint8Array(2 * BLOCK));
+
+/** `30 path=a/b.txt`: what a tar says of the file after it. */
+export const record = (key: string, value: string): string => {
+  const rest = Buffer.byteLength(` ${key}=${value}\n`);
+  let length = rest + 1;
+  while (String(length).length + rest !== length) length = String(length).length + rest;
+  return `${length} ${key}=${value}\n`;
+};
+
+/** Rows of what is in sight: folders with their sign, and everything under those that are open. */
+const rowsOf = (list: El): readonly string[] =>
+  list.children.flatMap((li) => {
+    if (!(li instanceof El)) return [];
+    const [row, inside] = li.children;
+    if (!(row instanceof El)) return [li.textContent];
+    const words = row.children.slice(-2).map((part) => (part as El).textContent);
+    const expanded = row.getAttribute('aria-expanded');
+    if (expanded === null) return [words.filter(Boolean).join(' ').trim()];
+    const isOpen = expanded === 'true';
+    const under = isOpen && inside instanceof El ? rowsOf(inside) : [];
+    return [`${isOpen ? '-' : '+'} ${words.at(-1)}`, ...under.map((each) => `  ${each}`)];
+  });
+
+export const settled = async (isDone: () => boolean): Promise<void> => {
+  for (let tried = 0; tried < 400; tried += 1) {
+    if (isDone()) return;
+    await Bun.sleep(5);
+  }
+  expect.unreachable('it did not come');
+};
+
+export const shownIn = async (name: string, file: Uint8Array | string) => {
+  const made = aStage(`/srv/${name}`, { [`/srv/${name}`]: file });
+  const { el, stage, hooks } = made;
+  const shown = await archive(stage, hooks);
+  const list = (): El => {
+    const [first] = el.all('ul');
+    return first ?? expect.unreachable('there is no list');
+  };
+  const button = (words: string): El =>
+    el.all('button').find(({ textContent }) => textContent.startsWith(words)) ??
+    el.all('button').find(({ textContent }) => textContent.includes(words)) ??
+    expect.unreachable(`no button says ${words}`);
+  /** What is looked at in place of the list. */
+  const view = (): El | undefined => el.all('section')[0];
+  const lookAt = async (words: string): Promise<El> => {
+    button(words).fire('click');
+    await settled(() => (view()?.children.length ?? 0) > 0);
+    return view() ?? expect.unreachable('it is not open');
+  };
+  const reached = (): number => made.asked.reduce((sum, { length }) => sum + length, 0);
+  return { ...made, shown, rows: () => rowsOf(list()), button, view, lookAt, reached };
+};
+
+/** A browser that can draw a picture, or cannot. */
+export const drawing = (page: FakePage, isDrawn: boolean): void => {
+  page.onMade = (el) => {
+    el.decode = async () => {
+      if (!isDrawn) throw new DOMException('no', 'EncodingError');
+    };
+  };
+};
