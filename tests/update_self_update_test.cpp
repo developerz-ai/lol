@@ -15,6 +15,7 @@
 #include <filesystem>
 #include <format>
 #include <future>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -329,24 +330,55 @@ TEST_CASE("a slow update never replaces what a quicker one installed", "[update]
     newer().publish(f.http, f.signer);
     auto options = f.options();
     const auto later = test::fake_binary("0.3.0");
+    bool in_place = false;
+    std::optional<FileId> replacement;
+    const auto record_replacement = [&] {
+        REQUIRE(test::read_file(f.exe) == later);
+        const auto id = file_at(f.exe);
+        REQUIRE(id.has_value());
+        replacement = *id;
+    };
     // While it downloads 0.2.0: somebody types `lol update`, and 0.3.0 is out by then.
     SECTION("by a rename, as lol and install.sh do it") {
         options.say = [&](std::string_view) {
             test::write_file(f.dir / "other", later, 0755);
             std::filesystem::rename(f.dir / "other", f.exe);
+            record_replacement();
         };
     }
     SECTION("into the same file") {
-        options.say = [&](std::string_view) { test::write_file(f.exe, later, 0755); };
+        in_place = true;
+        // Same inode and size, so the writes must have distinct mtimes even on a coarse clock.
+        std::filesystem::last_write_time(
+            f.exe, std::filesystem::last_write_time(f.exe) - std::chrono::hours{24});
+        options.say = [&](std::string_view) {
+            test::write_file(f.exe, later, 0755);
+            record_replacement();
+        };
     }
+    INFO((in_place ? "in-place overwrite" : "rename"));
+    const auto original = file_at(f.exe);
+    REQUIRE(original.has_value());
     const auto r = self_update(options, f.http);
+    INFO("updater returned: " << (r ? describe(*r) : r.error().message));
+    REQUIRE(replacement.has_value());
+    CAPTURE(original->device, replacement->device, original->inode, replacement->inode);
+    CAPTURE(original->size, replacement->size, original->modified_ns, replacement->modified_ns);
+    CHECK(replacement->device == original->device);
+    if (in_place) {
+        CHECK(replacement->inode == original->inode);
+        CHECK(replacement->size == original->size);
+        CHECK(replacement->modified_ns != original->modified_ns);
+    } else {
+        CHECK(replacement->inode != original->inode);
+    }
+    CHECK(test::listing(f.dir) == std::vector<std::string>{"lol"});
+    CHECK(test::read_file(f.exe) == later);
     REQUIRE_FALSE(r.has_value());
     CHECK(r.error().code == Code::overtaken);
     CHECK(r.error().message == std::format("another update of {} was quicker; this one installed "
                                            "nothing",
                                            f.exe.string()));
-    CHECK(test::read_file(f.exe) == later);
-    CHECK(test::listing(f.dir) == std::vector<std::string>{"lol"});
 }
 
 TEST_CASE("a lol that was replaced as its update began is none that the update may replace",
