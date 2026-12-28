@@ -26,5 +26,5 @@ tried_failed:
 deviations:
   - "L21 (hCaptcha) is built and off in production until lol has keys of its own: HCAPTCHA_SITE_KEY and HCAPTCHA_SECRET"
   - "L19: tables (csv, xlsx), notebooks, HTML, archives, fonts and SQLite have no viewer yet; they can be downloaded, and what is text is shown as text"
-next_step: "Answer the review of PR 216, bin/pr-merge, then the release by .claude/skills/release."
+next_step: "None in this plan. Left to the owner: hCaptcha keys of lol's own for the hub (L21). Good next rows: viewers for tables, notebooks and archives (L19), and a paid run of evals/ over v1.14."
 last_updated: 2026-12-28
