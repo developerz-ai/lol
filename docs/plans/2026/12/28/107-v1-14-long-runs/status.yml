@@ -4,15 +4,23 @@ status: in_progress
 created_by: "claude (opus 5.6), coordinator"
 worked_by: "claude (opus 5.6), coordinator + 10 seats"
 owner: developerz-ai
-percent: 5
-current_focus: "wave 1: ten seats write, the coordinator builds"
+percent: 80
+current_focus: "PR 216 on CI; the web rows (L15, L16, L18, L19) and the review fixes of L17 come in"
 slices:
-  - { file: overview.md, status: in_progress, percent: 5 }
+  - { file: overview.md, status: in_progress, percent: 80 }
 prs:
-  - { id: 1, slices: [overview.md], base: main, depends_on: [], gate: "bin/check, by CI's legs", number: null, state: planned }
-evidence: []
-works: []
-tried_failed: []
+  - { id: 1, slices: [overview.md], base: main, depends_on: [], gate: "bin/check, by CI's legs", number: 216, state: draft }
+evidence:
+  - "local, 2026-12-28: all 4,709 unit, slow and end-to-end cases green on the shared debug build (at 7a1b4fb)"
+  - "scripts and site: 1,085 bun tests green"
+  - "encoder: 100,000 random requests in three formats, 300,000 of 300,000 bodies the same bytes as v1.13's; 3 MB written in 3.6 to 4.9 ms (11.4 to 17.0), 17 to 31 allocations (71,664 to 96,958)"
+works:
+  - "bin/check --syntax for a seat: two GCCs over its files in 9 to 21 s, no build, so ten seats share one build directory"
+  - "a reviewer per slice with the real program at hand: seven defects in the ulsp slice after its own tests were green, among them a false 'no uses'"
+  - "the slow walk test: it found an Esc that left the old messages in lol.db after a summary"
+tried_failed:
+  - "building while a seat edits a header: objects with two layouts of one struct, 11 crashes that were no bugs; build only when the C++ seats are quiet"
+  - "one scratch directory for all seats: a seat's clean-up deleted the others' files; now each has its own and deletes only that"
 deviations: []
-next_step: "Collect the seats' reports, build, hand red lines back, then the draft PR."
+next_step: "Collect seats deck, views and symbols, review the web rows, rebuild, the web gate, then PR 216 out of draft, bin/pr-wait, bin/pr-merge, the release."
 last_updated: 2026-12-28
