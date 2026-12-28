@@ -1,0 +1,18 @@
+plan: 108-v1-15-viewers
+title: "v1.15: the files window shows the rest"
+status: in_progress
+created_by: "claude (opus 5.6), coordinator"
+worked_by: "claude (opus 5.6), coordinator + 9 seats"
+owner: developerz-ai
+percent: 40
+current_focus: "seats build the viewers"
+slices:
+  - { file: overview.md, status: in_progress, percent: 40 }
+prs:
+  - { id: 1, slices: [overview.md], base: main, depends_on: [], gate: "bin/check, by CI's legs", state: draft }
+evidence: []
+works: []
+tried_failed: []
+deviations: []
+next_step: "gate the seats' work together, review, one PR, release v1.15.0"
+last_updated: 2026-12-28
