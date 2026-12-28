@@ -7,6 +7,7 @@
 #include "fake_provider.hpp"
 #include "lol.hpp"
 
+#include <chrono>
 #include <cstddef>
 #include <filesystem>
 #include <span>
@@ -30,8 +31,12 @@ inline constexpr std::string_view kNoChecks =
 // tests/fixtures/gh/status_green.json with that number, the base has nothing the head lacks, and
 // every merge succeeds. Each call is appended to the returned log, one line of its arguments.
 // `landed`: what it says of a merge commit, look after look, the last one from then on; lol looks
-// 2000 times as often as in use (LOL_TEST_CLOCK_SPEED).
+// 2000 times as often as in use (LOL_TEST_CLOCK_SPEED). `slow`: how long each such look takes.
 [[nodiscard]] std::filesystem::path
-with_fake_gh(LolWorld& world, const std::vector<std::string>& landed = {std::string(kNoChecks)});
+with_fake_gh(LolWorld& world,
+             const std::vector<std::string>& landed = {std::string(kNoChecks)},
+             std::chrono::milliseconds slow = {});
+// How often lol looked at what its last merge started.
+[[nodiscard]] int looks_at_landed(const LolWorld& world);
 
 } // namespace lol::e2e

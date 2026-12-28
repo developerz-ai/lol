@@ -57,6 +57,7 @@ struct Rig {
     std::shared_ptr<Mailbox> inbox = std::make_shared<Mailbox>();
     std::function<std::chrono::steady_clock::time_point()> now{};
     std::chrono::milliseconds judge_backoff = 1ms;
+    std::chrono::milliseconds quiet_wait = AgentSpec{}.quiet_wait;
 
     explicit Rig(std::string text = "make the tests pass") : goal(std::move(text)) {
         shell.on("git diff --numstat", 0, "");
@@ -89,6 +90,7 @@ RunResult drive_rig(Rig& rig, std::string prompt) {
             AgentSpec spec;
             spec.models = {"main-model"};
             spec.waits_for_commands = false;
+            spec.quiet_wait = r.quiet_wait;
             auto services = r.services();
             services.now = r.now;
             Agent agent(ex2, spec, services);
@@ -455,10 +457,17 @@ TEST_CASE("run: a met run ends after what it merged, whatever its last words wer
     int turns = 0;
     bool merges = true;
     bool red = false;
+    auto most = 500ms;
+    std::vector<std::string> notices;
     SECTION("it turns the base red: the run's own work, and judged again") {
         red = true;
     }
-    SECTION("it says nothing for as long as a run waits") {
+    SECTION("it says nothing for as long as a run waits, and the user is told of the wait") {
+        rig.quiet_wait = 0ms;
+        notices = {"waiting for the deploy, 1 min at most"};
+    }
+    SECTION("a short wait is not worth a word, nor a verdict that something still runs") {
+        most = 50ms;
     }
     SECTION("nothing was merged: other news is the next message's") {
         merges = false;
@@ -469,7 +478,7 @@ TEST_CASE("run: a met run ends after what it merged, whatever its last words wer
         if (first && merges) {
             deploy = Reminders::expect_merged(
                 rig.tools.news,
-                {.what = "the deploy", .until = std::chrono::steady_clock::now() + 500ms});
+                {.what = "the deploy", .until = std::chrono::steady_clock::now() + most});
         }
         return FakeProvider::Reply(say(first ? "Merged #9, all done." : std::string(kReport)));
     });
@@ -490,8 +499,8 @@ TEST_CASE("run: a met run ends after what it merged, whatever its last words wer
         CHECK(rig.observer.notices.empty());
     } else if (deploy) {
         CHECK(asked.size() == 1);
-        CHECK(rig.observer.notices ==
-              std::vector<std::string>{"waiting for the deploy, 1 min at most"});
+        CHECK(rig.observer.notices == notices);
+        CHECK(rig.observer.saw("judge not_met") == !notices.empty());
     } else {
         REQUIRE(asked.size() == 2);
         CHECK(last_text(asked.back()).contains("the deploy failed"));

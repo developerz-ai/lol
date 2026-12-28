@@ -1,0 +1,17 @@
+status: ok
+summary: 0 references proven within 1 hop; 20+ unexplained uses of the name
+index: epoch 329 · pending 0 files
+
+module lol::simd, opened in 7 places:
+- src/lol/simd/kernels.cpp:19-176 #2c9f04
+- src/lol/simd/kernels.cpp:182-211 #2e3f93
+- src/lol/simd/kernels.hpp:10-23 #891ba2
+- src/lol/simd/simd.cpp:12-228 #6231bf
+- src/lol/simd/simd.hpp:15-75 #0a4e6d
+- src/lol/simd/utf8.cpp:7-95 #8fb563
+- src/lol/simd/utf8.hpp:10-29 #f23408
+
+subject: module lol::simd, opened in 7 places
+unexplained: at least 20 uses of the name: bench/kernels.cpp:58 (2 uses), bench/kernels.cpp:106, bench/kernels.cpp:112, bench/kernels.cpp:196, bench/kernels.cpp:209, +14 more
+
+next: impact {"handles":["#2c9f04"]}

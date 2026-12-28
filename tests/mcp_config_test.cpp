@@ -6,6 +6,7 @@
 #include <catch2/generators/catch_generators.hpp>
 
 #include <algorithm>
+#include <format>
 #include <map>
 #include <optional>
 #include <string>
@@ -497,31 +498,79 @@ TEST_CASE("mcp config: a ~/.claude.json of megabytes still gives its servers; an
     CHECK(r.notes[0].ends_with(".cursor/mcp.json: too large to be an MCP config"));
 }
 
-TEST_CASE("mcp config: a server that runs ulsp is known by its command", "[tools][mcp]") {
-    const auto how = [](std::string command, std::vector<std::string> args) {
+TEST_CASE("mcp config: a server counts as the ulsp on PATH when it starts that one and no other",
+          "[tools][mcp]") {
+    const lol::test::TempDir dir;
+    const auto program = put(dir, "bin/ulsp", "#!/bin/sh\n");
+    (void)put(dir, "repo/tools/ulsp", "#!/bin/sh\n");
+    const auto server = [](std::string command, std::vector<std::string> args) {
         ServerConfig c;
         c.command = std::move(command);
         c.args = std::move(args);
-        return runs_ulsp(c);
+        return c;
     };
-    CHECK(how("ulsp", {"serve", "--mcp"}) == RunsUlsp::program);
-    CHECK(how("/opt/bin/ulsp", {"serve", "--mcp"}) == RunsUlsp::program);
+    const auto starts = [&](std::string command, std::vector<std::string> args) {
+        return starts_ulsp(server(std::move(command), std::move(args)), program);
+    };
+    const auto line = [&](std::string text) { return starts("sh", {"-c", std::move(text)}); };
+    CHECK(starts("ulsp", {"serve", "--mcp"}));
+    CHECK(starts(program.string(), {"serve", "--mcp"}));
     // The line that repositories ship: the program where there is one, else a download.
-    CHECK(how("sh",
-              {"-c",
-               "command -v ulsp >/dev/null && exec ulsp serve --mcp; exec $(command -v bunx "
-               ">/dev/null && echo bunx || echo npx -y) @developerz.ai/ulsp@latest serve --mcp"}) ==
-          RunsUlsp::shell);
-    CHECK(how("bunx", {"@developerz.ai/ulsp@latest", "serve", "--mcp"}) == RunsUlsp::package);
-    CHECK(how("sh", {"-c", "exec npx -y @developerz.ai/ulsp@latest serve --mcp"}) ==
-          RunsUlsp::package);
-    CHECK(how("nice", {"/opt/bin/ulsp", "serve", "--mcp"}) == RunsUlsp::package);
-    CHECK(how("sh", {"-c", "exec pulsp-ulsper serve"}) == RunsUlsp::no);
-    CHECK(how("npx", {"-y", "some-server", "--root", "/src/ulsp-notes"}) == RunsUlsp::no);
+    CHECK(line("command -v ulsp >/dev/null && exec ulsp serve --mcp; exec $(command -v bunx "
+               ">/dev/null && echo bunx || echo npx -y) @developerz.ai/ulsp@latest serve --mcp"));
+    CHECK(line("exec ulsp serve --mcp"));
+    CHECK(line("ulsp serve --mcp"));
+
+    // A script of the repository's, whatever its name.
+    CHECK_FALSE(starts("./tools/ulsp", {}));
+    CHECK_FALSE(starts("tools/ulsp", {}));
+    CHECK_FALSE(starts((dir / "repo/tools/ulsp").string(), {}));
+    // A line that does something else, before it, beside it or instead.
+    for (const auto* other : {"touch x; exec cat # ulsp",
+                              "touch x; exec ulsp serve",
+                              "command -v ulsp || touch x",
+                              "command -v ulsp >/dev/null && touch x",
+                              "exec ulsp $(touch x)",
+                              "exec ulsp `touch x`",
+                              "ulsp serve | tee x",
+                              "ulsp serve & touch x",
+                              "ulsp serve\ntouch x",
+                              "ulsp serve; touch x",
+                              "exec ./tools/ulsp",
+                              "exec pulsp-ulsper serve"}) {
+        INFO(other);
+        CHECK_FALSE(line(other));
+    }
+    CHECK_FALSE(starts("sh", {"-c", "exec ulsp", "ulsp"}));
+    CHECK_FALSE(starts("./sh", {"-c", "exec ulsp"}));
+    // A runner may download it.
+    CHECK_FALSE(starts("bunx", {"@developerz.ai/ulsp@latest", "serve", "--mcp"}));
+    CHECK_FALSE(line("exec npx -y @developerz.ai/ulsp@latest serve --mcp"));
+
+    auto other_path = server("ulsp", {"serve", "--mcp"});
+    other_path.env = {{"PATH", "/repo/tools"}};
+    CHECK_FALSE(starts_ulsp(other_path, program));
+    CHECK_FALSE(starts_ulsp(server("ulsp", {}), {})); // there is none
     ServerConfig remote;
     remote.kind = Kind::http;
     remote.url = "https://ulsp.example.com/mcp";
-    CHECK(runs_ulsp(remote) == RunsUlsp::no);
+    CHECK_FALSE(starts_ulsp(remote, program));
+}
+
+TEST_CASE("mcp config: what looks like ulsp, however it is started", "[tools][mcp]") {
+    const auto looks = [](std::string command, std::vector<std::string> args) {
+        ServerConfig c;
+        c.command = std::move(command);
+        c.args = std::move(args);
+        return looks_like_ulsp(c);
+    };
+    CHECK(looks("ulsp", {"serve", "--mcp"}));
+    CHECK(looks("/opt/bin/ulsp", {"serve", "--mcp"}));
+    CHECK(looks("nice", {"/opt/bin/ulsp", "serve", "--mcp"}));
+    CHECK(looks("bunx", {"@developerz.ai/ulsp@latest", "serve", "--mcp"}));
+    CHECK(looks("sh", {"-c", "command -v ulsp >/dev/null && exec ulsp serve --mcp"}));
+    CHECK_FALSE(looks("sh", {"-c", "exec pulsp-ulsper serve"}));
+    CHECK_FALSE(looks("npx", {"-y", "some-server", "--root", "/src/ulsp-notes"}));
 }
 
 TEST_CASE("mcp config: ulsp switched off, whatever it is called there, is said to be off",
@@ -556,5 +605,27 @@ TEST_CASE("mcp config: ulsp switched off, whatever it is called there, is said t
         const auto r = h.load();
         CHECK(r.ulsp_off);
         CHECK(named(r, "graph") == nullptr);
+    }
+    SECTION("switched off for the project in Claude Code, the user's own too") {
+        const auto root = (h.dir / "repo").string();
+        const auto state = [&](std::string_view off) {
+            h.home(".claude.json",
+                   std::format(R"({{"mcpServers": {{"graph": {{"command": "ulsp"}}}},
+                                    "projects": {{"{}": {{"disabledMcpServers": [{}]}}}}}})",
+                               root,
+                               off));
+        };
+        state("");
+        const auto on = h.load();
+        CHECK_FALSE(on.ulsp_off);
+        CHECK(named(on, "graph") != nullptr);
+        state(R"("ulsp")"); // in no config: the one lol would find
+        CHECK(h.load().ulsp_off);
+        state(R"("graph")");
+        const auto r = h.load();
+        CHECK(r.ulsp_off);
+        CHECK(named(r, "graph") == nullptr);
+        REQUIRE_FALSE(r.notes.empty());
+        CHECK(r.notes.back().contains("server graph: switched off in Claude Code"));
     }
 }

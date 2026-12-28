@@ -19,7 +19,8 @@ namespace lol::tools::mcp {
 
 enum class Format : std::uint8_t {
     mcp_servers,  // {"mcpServers": {name: {command, args, env} | {type: "http", url, headers}}}
-    claude_state, // the same, plus {"projects": {<root>: {"mcpServers": …}}}: Claude's local scope
+    claude_state, // the same, plus {"projects": {<root>: {"mcpServers": …}}}: Claude's local scope,
+                  // with "disabledMcpServers": [name] beside it
     claude_settings, // no servers, only answers: {"disabledMcpjsonServers": [name]}
     cursor,          // the same, with comments and ${env:X}
     gemini,          // the same, with comments, httpUrl and $X
@@ -48,6 +49,9 @@ struct Entry {
     // No server: the name of one in the project's .mcp.json that the user turned down when Claude
     // Code asked.
     bool turned_down = false;
+    // No server: the name of one the user switched off for this project in Claude Code, of the
+    // project's or their own.
+    bool disabled = false;
 };
 
 // The entries of one file. The error starts with a place: `<source>:3:31: not JSON: …`.

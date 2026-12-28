@@ -17,8 +17,10 @@
 #include <expected>
 #include <filesystem>
 #include <functional>
+#include <map>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -50,7 +52,7 @@ struct Place {
     bool operator==(const Place&) const = default;
 };
 
-// The uses inside one function, class or file.
+// The uses inside one function or class, or at the top level of a file (kind `file`, no handle).
 struct Row {
     Symbol in;
     bool certain = true;
@@ -80,11 +82,12 @@ struct Relations {
     std::vector<Row> rows;
     std::vector<Namesake> namesakes;
     std::size_t more_namesakes = 0;
-    // Lines with the name that fit no definition it knows; more: the list is cut.
-    std::vector<Place> unplaced;
-    bool more_unplaced = false;
+    // Places it names beside the uses: the name with no definition that fits, an import, an export,
+    // a string. The first few of each, so never all: the caller has the word search for that.
+    std::vector<Place> hints;
 };
 
+// Empty, without an error, for a namespace: it has places and no uses.
 [[nodiscard]] std::expected<Relations, std::string> parse_relations(const Frame& frame);
 
 // The rows of a `search` answer. A name that holds spaces, a test's title, reads as its first word
@@ -104,8 +107,9 @@ struct CodeIndexOptions {
     // One lookup, the dial included. Measured on a repository of 2,700 files with the machine under
     // load: 26 of 30 names answered within it at the first question, the median in 0.13 s.
     std::chrono::milliseconds wait{1'000};
-    // After a lookup without an answer the next ones do not ask for this long, doubled up to the
-    // limit: a big repository indexed for the first time takes a minute.
+    // After a lookup that got no answer in time, or no server, the next ones about that repository
+    // do not ask for this long, doubled up to the limit: a big one indexed for the first time takes
+    // a minute. An answer that is no use costs its own question alone.
     std::chrono::milliseconds pause{2'000};
     std::chrono::milliseconds longest_pause{60'000};
     std::function<void(const std::string&)> log{}; // why there was no answer, once per reason
@@ -121,10 +125,10 @@ public:
     struct Uses {
         ulsp::Symbol of; // the definition they mean: of several, the one used most
         std::vector<ulsp::Row> rows;
-        std::vector<ulsp::Symbol> others; // the other definitions of the name
+        std::vector<ulsp::Symbol> overloads; // of it, their uses with its own
+        std::vector<ulsp::Symbol> others;    // the other definitions of the name
         std::size_t more_others = 0;
-        std::vector<ulsp::Place> unplaced;
-        bool more_unplaced = false;
+        std::vector<ulsp::Place> hints; // ulsp::Relations::hints
     };
 
     // The uses of `name` in the repository at `repo`; `enough`: proven lines after which no further
@@ -150,8 +154,13 @@ private:
     };
 
     struct Miss {
+        enum class Kind : std::uint8_t {
+            useless, // an answer lol has no use for: the next question may do better
+            behind,  // its index was: worth asking again at once
+            silent,  // no answer: too late, or no server
+        };
         std::string why;
-        bool behind = false; // its index was: worth asking again at once
+        Kind kind = Kind::useless;
     };
 
     struct Asking { // one lookup's server and deadline
@@ -171,16 +180,22 @@ private:
     // The text of the answer, kept by the caller while it reads the frame.
     Got<std::string> ask(const Asking& to, std::string tool, boost::json::object args);
 
-    [[nodiscard]] bool pausing() const;
-    void missed(std::string why);
-    void answered();
+    [[nodiscard]] bool pausing(const std::string& repo) const;
+    void missed(const std::string& repo, const Miss& miss);
+    void answered(const std::string& repo);
 
     mcp::Manager& servers_;
     CodeIndexOptions options_;
-    mutable std::mutex m_; // the rest: agents ask from strands of their own
-    int misses_ = 0;       // in a row
-    mcp::Clock::time_point resume_{};
-    std::string said_; // to the log, since the last answer
+
+    struct Pause {
+        int misses = 0; // in a row
+        mcp::Clock::time_point resume{};
+        std::string said; // to the log
+    };
+
+    mutable std::mutex m_;                // the rest: agents ask from strands of their own
+    std::map<std::string, Pause> pauses_; // by repository, since its last answer
+    std::set<std::string> said_;          // of the useless answers, to the log
 };
 
 } // namespace lol::tools

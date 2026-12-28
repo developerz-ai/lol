@@ -1,5 +1,4 @@
-// What a merge starts on its base branch: the run that merged does not end before it knows, and
-// says what it waits for.
+// What a merge starts on its base branch: the run that merged does not end before it knows.
 #include "support/fake_provider.hpp"
 #include "support/fixture_repo.hpp"
 #include "support/lol.hpp"
@@ -9,6 +8,7 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include <algorithm>
+#include <chrono>
 #include <cstddef>
 #include <format>
 #include <memory>
@@ -43,18 +43,24 @@ std::string deploy(std::string_view status, std::string_view conclusion) {
 struct Landed {
     Captured ran;
     std::string asked; // every request of the run
+    int looks = 0;     // at the merge commit, before the run ended
     ScriptedModel model;
 };
 
-// `lol -p` merges PR #1 and reports, while the deploy that this starts still runs; then it ends
-// with `conclusion`.
-Landed land(std::string_view conclusion) {
-    // Some looks, 30 ms apart here: the report has to come before the last one.
+// A deploy that ends with `conclusion` after 20 looks, 30 ms apart here: the report comes first.
+std::vector<std::string> deploys(std::string_view conclusion) {
     std::vector<std::string> landed(20, deploy("IN_PROGRESS", "null"));
     landed.push_back(deploy("COMPLETED", conclusion));
+    return landed;
+}
+
+// `lol -p` merges PR #1, which starts `landed`, and ends its turn with `said`.
+Landed land(const std::vector<std::string>& landed,
+            const std::string& said = report("LANDED"),
+            std::chrono::milliseconds slow = {}) {
     ScriptedModel model{"claude-e2e-1"};
     model.main({{Call{"t0", "pr_write", R"({"action":"merge","pr":1})"}},
-                {Say{report("LANDED")}},
+                {Say{said}},
                 {Say{report("MENDED")}}});
     model.judge({ScriptedModel::met()});
     const auto provider = FakeProvider::start(model.responder());
@@ -63,25 +69,26 @@ Landed land(std::string_view conclusion) {
     REQUIRE(repo.has_value());
     REQUIRE(repo->git({"remote", "add", "origin", "https://github.com/acme/widget.git"}));
     LolWorld world{(*provider)->base_url()};
-    (void)with_fake_gh(world, landed);
+    (void)with_fake_gh(world, landed, slow);
     auto ran = world.run(repo->root(), {"-p", "land PR 1"});
     REQUIRE(ran.has_value());
     std::string asked;
     for (const auto& request : (*provider)->requests()) {
         asked += request.body;
     }
-    return {.ran = std::move(*ran), .asked = std::move(asked), .model = std::move(model)};
+    return {.ran = std::move(*ran),
+            .asked = std::move(asked),
+            .looks = looks_at_landed(world),
+            .model = std::move(model)};
 }
-
-constexpr std::string_view kWaits = "waiting for what PR #1 started on main";
 
 } // namespace
 
 TEST_CASE("e2e: a run whose merge turns main red hears of it before it ends", "[e2e]") {
-    const auto r = land(R"("FAILURE")");
+    const auto r = land(deploys(R"("FAILURE")"));
     INFO(r.ran.out << "\n--- stderr\n" << r.ran.err << "\n--- misses\n" << r.model.misses_text());
     CHECK(r.ran.exit.code == 0);
-    CHECK(r.ran.err.contains(kWaits));
+    CHECK(r.looks == 21);
     CHECK(r.asked.contains("main is red at its merge commit abc: deploy"));
     CHECK(r.model.main_served() == 3);
     CHECK(r.model.judge_calls() == 1); // nobody judged the report that came too early
@@ -89,10 +96,27 @@ TEST_CASE("e2e: a run whose merge turns main red hears of it before it ends", "[
 }
 
 TEST_CASE("e2e: a run whose merge leaves main green ends with its report", "[e2e]") {
-    const auto r = land(R"("SUCCESS")");
+    const auto r = land(deploys(R"("SUCCESS")"));
     INFO(r.ran.out << "\n--- stderr\n" << r.ran.err << "\n--- misses\n" << r.model.misses_text());
     CHECK(r.ran.exit.code == 0);
-    CHECK(r.ran.err.contains(kWaits));
+    CHECK(r.looks == 22);              // green twice, and the run was still there
     CHECK(r.model.main_served() == 2); // no turn for it
+    CHECK(r.ran.out.contains("LANDED"));
+}
+
+TEST_CASE("e2e: a run whose merge starts nothing does not speak of a wait", "[e2e]") {
+    // Failure first: with a gh that takes its time, it announced a wait of 20 minutes.
+    std::string said = report("LANDED");
+    SECTION("after a report") {
+    }
+    SECTION("after a last word that is none") {
+        said = "LANDED, all done.";
+    }
+    const auto r = land({std::string(kNoChecks)}, said, std::chrono::milliseconds{200});
+    INFO(r.ran.out << "\n--- stderr\n" << r.ran.err << "\n--- misses\n" << r.model.misses_text());
+    CHECK(r.ran.exit.code == 0);
+    CHECK(r.looks == 2);
+    CHECK_FALSE(r.ran.err.contains("waiting for"));
+    CHECK(r.model.main_served() == 2);
     CHECK(r.ran.out.contains("LANDED"));
 }

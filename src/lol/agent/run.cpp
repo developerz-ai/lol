@@ -726,10 +726,9 @@ drive(Agent& agent, Goal& goal, std::string prompt, Judging* judging, Observer& 
                              : std::nullopt;
         if (verdict.met && !old) {
             // Before anybody hears that the run is done: what it merged may turn its base red.
-            if (agent.landing()) {
-                observer.on_judge(Verdict{.met = false, .gaps = {}, .wait = true});
-            }
-            if (co_await agent.landed()) {
+            if (co_await agent.landed([&observer] {
+                    observer.on_judge(Verdict{.met = false, .gaps = {}, .wait = true});
+                })) {
                 if (!end.stopped) {
                     report.stands();
                 }

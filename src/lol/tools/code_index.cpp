@@ -94,18 +94,35 @@ std::optional<Named> symbol_of(std::string_view line) {
                  .rest = rest.substr(end)};
 }
 
+// `file src/main.ts  at line 2`: a use at the top level of the file whose rows these are.
+std::optional<Named> file_of(std::string_view line, std::string_view file) {
+    constexpr std::string_view kFile = "file ";
+    if (file.empty() || !line.starts_with(kFile) || !line.substr(kFile.size()).starts_with(file)) {
+        return std::nullopt;
+    }
+    return Named{.symbol = {.kind = "file",
+                            .name = std::string(file),
+                            .path = std::string(file),
+                            .line = 1,
+                            .handle = {}},
+                 .rest = line.substr(kFile.size() + file.size())};
+}
+
 // `1 calls  function f (a.cpp:3) #1b79f3  at lines 4, 5, +2 more`, for an edge ulsp only guesses
-// `1 calls_candidate  … #1b79f3 (candidate 1 of 10)  at line 4`.
-std::optional<Row> row_of(std::string_view line) {
+// `1 calls_candidate  … #1b79f3 (candidate 1 of 10)  at line 4`. `(any of its 3)` is no guess: the
+// use means one of the definitions the name has, and nothing else.
+std::optional<Row> row_of(std::string_view line, std::string_view file) {
     const auto edge_and_hop = take_to(line, "  ");
-    const auto named = symbol_of(line);
+    auto named = file_of(line, file);
+    named = named ? named : symbol_of(line);
     if (!named || !number_at(edge_and_hop)) {
         return std::nullopt;
     }
     auto places = named->rest;
     const auto doubt = take_to(places, "  at line");
     Row row{.in = named->symbol,
-            .certain = !edge_and_hop.ends_with("_candidate") && !doubt.contains('('),
+            .certain = !edge_and_hop.ends_with("_candidate") &&
+                       (!doubt.contains('(') || doubt.contains("(any of its ")),
             .lines = {}};
     if (const auto of = doubt.rfind(" of "); of != std::string_view::npos) {
         row.fits = number_at(doubt.substr(of + 4)).value_or(1);
@@ -125,19 +142,19 @@ std::optional<Row> row_of(std::string_view line) {
     return row;
 }
 
-// `at least 20 uses of the name: src/a.cpp:3, src/b.cpp:4, +15 more`
-void read_unplaced(std::string_view text, Relations& out) {
-    out.more_unplaced = text.starts_with("at least");
-    const auto list = text.find("of the name: ");
-    if (list == std::string_view::npos) {
-        return; // none
-    }
-    text.remove_prefix(list + std::string_view("of the name: ").size());
+// `at least 20 uses of the name: src/a.cpp:3 (2 uses), src/b.cpp:4, +15 more; 1 import or export of
+// it: src/index.ts:1`, and a dozen like it: the places of each part, whatever it calls them.
+void read_hints(std::string_view text, Relations& out) {
     while (!text.empty()) {
-        if (auto place = place_of(take_to(text, ", "))) {
-            out.unplaced.push_back(std::move(*place));
-        } else {
-            out.more_unplaced = true;
+        auto part = take_to(text, "; ");
+        if (const auto list = part.find(": "); list != std::string_view::npos) {
+            part.remove_prefix(list + 2);
+        }
+        while (!part.empty()) {
+            auto one = take_to(part, ", ");
+            if (auto place = place_of(take_to(one, " ("))) {
+                out.hints.push_back(std::move(*place));
+            }
         }
     }
 }
@@ -179,13 +196,17 @@ Frame parse_frame(std::string_view text) {
 
 std::expected<Relations, std::string> parse_relations(const Frame& frame) {
     constexpr std::string_view kSubject = "subject: ";
-    constexpr std::string_view kUnplaced = "unexplained: ";
+    constexpr std::string_view kHints = "unexplained: ";
     constexpr std::string_view kMore = "- +";
     const auto strange = [](std::string_view line) {
         return std::unexpected(std::format("an answer lol cannot read: {}", line.substr(0, 120)));
     };
     Relations out;
+    std::string_view file; // whose rows follow
     for (const auto line : frame.body) {
+        if (line.starts_with("module ") && line.contains(", opened in ")) {
+            return Relations{};
+        }
         if (line.starts_with(kSubject)) {
             auto named = symbol_of(line.substr(kSubject.size()));
             if (!named) {
@@ -193,13 +214,13 @@ std::expected<Relations, std::string> parse_relations(const Frame& frame) {
             }
             out.subject = std::move(named->symbol);
         } else if (line.starts_with("  ")) {
-            auto row = row_of(line.substr(2));
+            auto row = row_of(line.substr(2), file);
             if (!row) {
                 return strange(line);
             }
             out.rows.push_back(std::move(*row));
-        } else if (line.starts_with(kUnplaced)) {
-            read_unplaced(line.substr(kUnplaced.size()), out);
+        } else if (line.starts_with(kHints)) {
+            read_hints(line.substr(kHints.size()), out);
         } else if (line.starts_with(kMore)) {
             out.more_namesakes = number_at(line.substr(kMore.size())).value_or(0);
         } else if (line.starts_with("- ")) {
@@ -209,6 +230,8 @@ std::expected<Relations, std::string> parse_relations(const Frame& frame) {
             }
             out.namesakes.push_back(
                 {.symbol = std::move(named->symbol), .used = used_of(named->rest)});
+        } else {
+            file = line;
         }
     }
     if (out.subject) {
@@ -333,17 +356,28 @@ std::int64_t left_ms(Clock::time_point until) {
     return std::clamp<std::int64_t>(left, 0, 8'000); // the most `settle` takes
 }
 
-std::size_t proven_lines(const std::vector<ulsp::Row>& rows) {
-    std::size_t n = 0;
-    for (const auto& row : rows) {
-        n += row.certain ? row.lines.size() + row.more : 0;
-    }
-    return n;
-}
-
 // One function written with several signatures: the one who asks for its uses means them all.
 bool overloads(const ulsp::Symbol& a, const ulsp::Symbol& b) {
     return a.name == b.name && a.path == b.path;
+}
+
+// Another checkout inside this one, a copy of every file: lol searches none from here.
+bool elsewhere(std::string_view path) {
+    return path.starts_with(".claude/worktrees/");
+}
+
+// The proven lines it names, each once: what an answer that stops at so many can show for certain.
+std::size_t proven_lines(const std::vector<ulsp::Row>& rows) {
+    std::set<std::pair<std::string_view, std::uint64_t>> lines;
+    for (const auto& row : rows) {
+        if (!row.certain || elsewhere(row.in.path)) {
+            continue;
+        }
+        for (const auto line : row.lines) {
+            lines.emplace(row.in.path, line);
+        }
+    }
+    return lines.size();
 }
 
 // `Foo::Foo` beside `Foo`: whoever asks for the class has its constructors in the answer.
@@ -368,13 +402,13 @@ CodeIndex::definitions(std::string name, std::filesystem::path repo) {
 }
 
 asio::awaitable<std::optional<CodeIndex::Answer>> CodeIndex::lookup(Question question) {
-    if (pausing()) {
+    if (pausing(question.repo)) {
         co_return std::nullopt;
     }
     const auto until = Clock::now() + options_.wait;
     const auto server = co_await servers_.code_server(until);
     if (!server) {
-        missed(server.error());
+        missed(question.repo, {.why = server.error(), .kind = Miss::Kind::silent});
         co_return std::nullopt;
     }
     if (!*server) {
@@ -382,7 +416,7 @@ asio::awaitable<std::optional<CodeIndex::Answer>> CodeIndex::lookup(Question que
     }
     const auto& [id, tools] = **server;
     if (const auto lack = too_different(tools); !lack.empty()) {
-        missed(std::format("another version than lol knows: {}", lack));
+        missed(question.repo, {.why = std::format("another version than lol knows: {}", lack)});
         co_return std::nullopt;
     }
     const Asking to{.server = id, .repo = question.repo, .until = until};
@@ -395,7 +429,7 @@ asio::awaitable<std::optional<CodeIndex::Answer>> CodeIndex::lookup(Question que
             !settled) {
             miss = settled.error();
         } else if (auto got = co_await answer(to, question); got) {
-            answered();
+            answered(question.repo);
             co_return std::move(*got);
         } else {
             miss = std::move(got.error());
@@ -404,10 +438,11 @@ asio::awaitable<std::optional<CodeIndex::Answer>> CodeIndex::lookup(Question que
         if (state.cancelled() != asio::cancellation_type::none) {
             co_return std::nullopt; // the user's stop, no fault of ulsp's
         }
-        if (!miss->behind || Clock::now() >= until) {
-            missed(std::move(miss->why));
-            co_return std::nullopt;
+        if (miss->kind == Miss::Kind::behind && Clock::now() < until) {
+            continue;
         }
+        missed(question.repo, *miss);
+        co_return std::nullopt;
     }
 }
 
@@ -438,15 +473,21 @@ CodeIndex::Got<CodeIndex::Uses> CodeIndex::all_uses(const Asking& to, const Ques
     }
     Uses out;
     const auto add = [&out](ulsp::Relations& more) {
-        std::ranges::move(more.rows, std::back_inserter(out.rows));
-        for (auto& place : more.unplaced) {
-            if (!std::ranges::contains(out.unplaced, place)) {
-                out.unplaced.push_back(std::move(place));
-            }
-        }
-        out.more_unplaced = out.more_unplaced || more.more_unplaced;
+        std::ranges::copy_if(more.rows, std::back_inserter(out.rows), [](const ulsp::Row& row) {
+            return !elsewhere(row.in.path);
+        });
+        std::ranges::move(more.hints, std::back_inserter(out.hints));
     };
     auto& namesakes = first->namesakes;
+    // For a name it does not know ulsp takes the nearest one: `BOB` for `bob`.
+    const auto other = [&question](const ulsp::Symbol& symbol) {
+        return elsewhere(symbol.path) ||
+               ulsp::last_name(symbol.name) != ulsp::last_name(question.name);
+    };
+    std::erase_if(namesakes, [&other](const ulsp::Namesake& n) { return other(n.symbol); });
+    if (first->subject && other(*first->subject)) {
+        co_return out;
+    }
     std::vector<std::string> ask_for; // handles whose uses are asked for too
     if (first->subject) {
         out.of = *first->subject;
@@ -465,6 +506,7 @@ CodeIndex::Got<CodeIndex::Uses> CodeIndex::all_uses(const Asking& to, const Ques
         }
         if (overloads(symbol, out.of) && ask_for.size() < kMostOverloads) {
             ask_for.push_back(symbol.handle);
+            out.overloads.push_back(std::move(symbol));
         } else {
             out.others.push_back(std::move(symbol));
         }
@@ -539,7 +581,7 @@ CodeIndex::Got<std::vector<ulsp::Symbol>> CodeIndex::search(const Asking& to,
         for (auto& symbol : ulsp::parse_search(frame)) {
             // A namespace is opened in every file, and a heading of a document defines nothing.
             constexpr std::array<std::string_view, 3> kNoDefinition{"module", "section", "route"};
-            if (ulsp::names(name, symbol.name) &&
+            if (ulsp::names(name, symbol.name) && !elsewhere(symbol.path) &&
                 !std::ranges::contains(kNoDefinition, std::string_view(symbol.kind))) {
                 out.push_back(std::move(symbol));
             }
@@ -558,13 +600,16 @@ CodeIndex::Got<std::string> CodeIndex::ask(const Asking& to, std::string tool, j
     const auto result =
         co_await servers_.call(to.server, tool, std::move(args), Tier::main, to.until);
     if (!result) {
-        co_return std::unexpected(Miss{.why = result.error()});
+        // mcp::describe's words for an answer that is an error; all else is none.
+        const bool said_no = result.error().starts_with("server error ");
+        co_return std::unexpected(Miss{.why = result.error(),
+                                       .kind = said_no ? Miss::Kind::useless : Miss::Kind::silent});
     }
     auto text = mcp::convert_result(*result).content;
     const auto frame = ulsp::parse_frame(text);
     if (frame.status == "partial" || text.contains("\nretry_after: ")) {
-        co_return std::unexpected(
-            Miss{.why = std::format("its index is behind: {}", frame.summary), .behind = true});
+        co_return std::unexpected(Miss{.why = std::format("its index is behind: {}", frame.summary),
+                                       .kind = Miss::Kind::behind});
     }
     constexpr std::array<std::string_view, 3> kAnswers{"ok", "not_found", "refused"};
     if (!std::ranges::contains(kAnswers, std::string_view(frame.status))) {
@@ -574,42 +619,52 @@ CodeIndex::Got<std::string> CodeIndex::ask(const Asking& to, std::string tool, j
                                     frame.summary.empty() ? text.substr(0, 120) : frame.summary)});
     }
     if (!frame.fresh) {
-        co_return std::unexpected(Miss{.why = "its index is behind the files", .behind = true});
+        co_return std::unexpected(
+            Miss{.why = "its index is behind the files", .kind = Miss::Kind::behind});
     }
     co_return text;
 }
 
-bool CodeIndex::pausing() const {
+bool CodeIndex::pausing(const std::string& repo) const {
     const auto now = options_.now();
     const std::scoped_lock lock(m_);
-    return now < resume_;
+    const auto it = pauses_.find(repo);
+    return it != pauses_.end() && now < it->second.resume;
 }
 
-void CodeIndex::missed(std::string why) {
+void CodeIndex::missed(const std::string& repo, const Miss& miss) {
     const auto now = options_.now();
     {
         const std::scoped_lock lock(m_);
-        auto pause = options_.pause;
-        for (int i = 0; i < misses_ && pause < options_.longest_pause; ++i) {
-            pause *= 2;
+        if (miss.kind == Miss::Kind::useless) {
+            if (!said_.insert(miss.why).second) {
+                return;
+            }
+        } else {
+            auto& state = pauses_[repo];
+            if (now < state.resume) {
+                return; // asked beside the one that began the pause
+            }
+            auto pause = options_.pause;
+            for (int i = 0; i < state.misses && pause < options_.longest_pause; ++i) {
+                pause *= 2;
+            }
+            ++state.misses;
+            state.resume = now + std::min(pause, options_.longest_pause);
+            if (std::exchange(state.said, miss.why) == miss.why) {
+                return;
+            }
         }
-        ++misses_;
-        resume_ = now + std::min(pause, options_.longest_pause);
-        if (why == said_) {
-            return;
-        }
-        said_ = why;
     }
     if (options_.log) {
-        options_.log(std::format("ulsp: {}; grep's def and refs come from lol's own index", why));
+        options_.log(
+            std::format("ulsp: {}; grep's def and refs come from lol's own index", miss.why));
     }
 }
 
-void CodeIndex::answered() {
+void CodeIndex::answered(const std::string& repo) {
     const std::scoped_lock lock(m_);
-    misses_ = 0;
-    resume_ = {};
-    said_.clear();
+    pauses_.erase(repo);
 }
 
 } // namespace lol::tools

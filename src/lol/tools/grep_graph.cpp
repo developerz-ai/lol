@@ -13,11 +13,11 @@
 #include <iterator>
 #include <limits>
 #include <map>
+#include <ranges>
 #include <set>
 #include <span>
 #include <stop_token>
 #include <system_error>
-#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -58,68 +58,68 @@ bool LookupScope::whole(const fs::path& base) const {
 
 namespace {
 
-constexpr std::size_t kMaxSourceBytes = 5UZ * 1024 * 1024; // as a search reads
 // Uncertain uses shown when the call names no max: of `find` or `close` there are hundreds, nearly
 // all of them another class's.
 constexpr std::size_t kUncertain = 40;
 constexpr std::size_t kNamedOthers = 6;
 constexpr std::size_t kNamedCuts = 5;
+// The places that are not told apart are named while they are few; of more the count says enough.
+constexpr std::size_t kNamedLines = 50;
+constexpr std::size_t kNamedFiles = 6;
+constexpr std::size_t kNamedInFile = 3;
 
 using Line = std::pair<fs::path, std::uint64_t>;
+using LineNumbers = std::set<std::uint64_t>;
+using Words = std::map<fs::path, LineNumbers>; // the lines that hold the name, by file
 
 bool in_word(char c) {
     const auto byte = static_cast<unsigned char>(c);
     return std::isalnum(byte) != 0 || c == '_' || byte >= 0x80U;
 }
 
-bool holds_word(std::string_view line, std::string_view word) {
-    for (auto at = line.find(word); at != std::string_view::npos; at = line.find(word, at + 1)) {
-        const auto end = at + word.size();
-        if ((at == 0 || !in_word(word.front()) || !in_word(line[at - 1])) &&
-            (end == line.size() || !in_word(word.back()) || !in_word(line[end]))) {
-            return true;
+Words words_of(const search::GrepFindings& found, const fs::path& cwd) {
+    Words out;
+    for (const auto& file : found.files) {
+        auto& lines = out[(cwd / file.path).lexically_normal()];
+        for (const auto& line : file.lines) {
+            lines.insert(line.number);
         }
     }
-    return false;
+    return out;
 }
 
 // What the answer says of one file.
 struct InFile {
-    std::set<std::uint64_t> named;
+    LineNumbers named;
     std::vector<const ulsp::Row*> cut; // rows that count more lines than they name
 };
 
-// The lines the cut rows of a file count and do not name (ulsp names five of a function). They hold
-// the name and stand behind the named ones: when no more such lines are left than are counted, they
-// are these. Else nullopt: some are another symbol's, or a comment, and nobody says which.
-std::optional<std::vector<std::uint64_t>>
-unnamed_lines(const fs::path& path, const InFile& file, std::string_view word) {
+// The lines the cut rows of a file count and do not name (ulsp names five of a function). They
+// stand behind the named ones and hold the name, when those do: exactly as many such lines as are
+// counted are these. Else nullopt: a line more is a comment or another symbol's, a line less a use
+// under an alias (`import { f as g }`), and nobody says which.
+std::optional<LineNumbers> unnamed_lines(const InFile& file, const LineNumbers& words) {
     std::size_t counted = 0;
     auto behind = std::numeric_limits<std::uint64_t>::max();
     for (const auto* row : file.cut) {
+        if (row->lines.empty() || !std::ranges::includes(words, row->lines)) {
+            return std::nullopt;
+        }
         counted += row->more;
-        behind = std::min(behind, row->lines.empty() ? row->in.line : row->lines.back());
+        behind = std::min(behind, row->lines.back());
     }
-    const auto read = read_file_upto(path, kMaxSourceBytes);
-    if (word.empty() || !read || !*read) {
-        return std::nullopt;
-    }
-    std::vector<std::uint64_t> out;
-    std::string_view text = **read;
-    for (std::uint64_t number = 1; !text.empty(); ++number) {
-        const auto line = text.substr(0, text.find('\n'));
-        text.remove_prefix(std::min(line.size() + 1, text.size()));
-        if (number > behind && !file.named.contains(number) && holds_word(line, word)) {
-            out.push_back(number);
+    LineNumbers out;
+    for (auto it = words.upper_bound(behind); it != words.end(); ++it) {
+        if (!file.named.contains(*it)) {
+            out.insert(*it);
         }
     }
-    return out.size() <= counted ? std::optional(std::move(out)) : std::nullopt;
+    return out.size() == counted ? std::optional(std::move(out)) : std::nullopt;
 }
 
 struct Lines {
     std::set<Line> sure;
     std::map<Line, std::size_t> uncertain; // → how many definitions the use may mean
-    std::size_t elsewhere = 0;             // uses outside the files asked for
     std::vector<std::string> cut;          // proven, not found: `4 in function `f` (src/a.cpp:3)`
     std::size_t cut_uncertain = 0;
 
@@ -132,13 +132,20 @@ struct Lines {
     }
 };
 
-Lines lines_of(const CodeIndex::Uses& uses, const fs::path& base, const LookupScope& scope) {
+// `src/a.cpp:3`; of a file's own top level the path says it all.
+std::string at(const ulsp::Symbol& symbol) {
+    return symbol.kind == "file" ? symbol.path : std::format("{}:{}", symbol.path, symbol.line);
+}
+
+Lines lines_of(const CodeIndex::Uses& uses,
+               const Words& words,
+               const fs::path& base,
+               const LookupScope& scope) {
     Lines out;
     std::map<fs::path, InFile> files;
     for (const auto& row : uses.rows) {
         const auto path = (base / row.in.path).lexically_normal();
         if (!scope.holds(path)) {
-            out.elsewhere += std::max(row.lines.size() + row.more, 1UZ);
             continue;
         }
         auto& file = files[path];
@@ -153,38 +160,38 @@ Lines lines_of(const CodeIndex::Uses& uses, const fs::path& base, const LookupSc
             file.cut.push_back(&row);
         }
     }
-    for (const auto& place : uses.unplaced) {
-        const auto path = (base / place.path).lexically_normal();
-        if (scope.holds(path)) {
-            files[path].named.insert(place.line);
-            if (!uses.more_unplaced) { // a whole list; a cut one is common words
-                out.add(false, {path, place.line}, std::numeric_limits<std::size_t>::max());
-            }
-        }
-    }
-    if (const auto it = files.find((base / uses.of.path).lexically_normal()); it != files.end()) {
-        it->second.named.insert(uses.of.line);
-    }
     for (const auto& [path, file] : files) {
         if (file.cut.empty()) {
             continue;
         }
-        const auto rest = unnamed_lines(path, file, ulsp::last_name(uses.of.name));
-        const bool certain = std::ranges::all_of(file.cut, &ulsp::Row::certain);
-        for (const auto line : rest.value_or(std::vector<std::uint64_t>{})) {
-            out.add(certain, {path, line}, file.cut.front()->fits);
+        const auto here = words.find(path);
+        const auto rest = here == words.end() ? std::nullopt : unnamed_lines(file, here->second);
+        if (rest) {
+            const bool certain = std::ranges::all_of(file.cut, &ulsp::Row::certain);
+            for (const auto line : *rest) {
+                out.add(certain, {path, line}, file.cut.front()->fits);
+            }
+            continue;
         }
-        for (const auto* row : rest ? std::vector<const ulsp::Row*>{} : file.cut) {
+        for (const auto* row : file.cut) {
             if (!row->certain) {
                 out.cut_uncertain += row->more;
                 continue;
             }
-            out.cut.push_back(std::format("{} in {} `{}` ({}:{})",
-                                          row->more,
-                                          row->in.kind,
-                                          row->in.name,
-                                          row->in.path,
-                                          row->in.line));
+            out.cut.push_back(row->in.kind == "file"
+                                  ? std::format("{} in {}", row->more, row->in.path)
+                                  : std::format("{} in {} `{}` ({})",
+                                                row->more,
+                                                row->in.kind,
+                                                row->in.name,
+                                                at(row->in)));
+        }
+    }
+    for (const auto& place : uses.hints) {
+        const auto path = (base / place.path).lexically_normal();
+        if (const auto it = words.find(path);
+            it != words.end() && it->second.contains(place.line)) {
+            out.add(false, {path, place.line}, std::numeric_limits<std::size_t>::max());
         }
     }
     for (const auto& line : out.sure) {
@@ -236,10 +243,6 @@ std::string listed(std::span<const std::string> parts, std::size_t most, std::si
     return more == 0 ? out : std::format("{}, +{} more", out, more);
 }
 
-std::string at(const ulsp::Symbol& symbol) {
-    return std::format("{}:{}", symbol.path, symbol.line);
-}
-
 // The other definitions of the name, each as the next call would ask for it.
 std::string namesakes_note(const GraphLookup& what, const CodeIndex::Uses& uses) {
     std::vector<ulsp::Symbol> all{uses.of};
@@ -259,22 +262,89 @@ std::string namesakes_note(const GraphLookup& what, const CodeIndex::Uses& uses)
                        listed(others, kNamedOthers, uses.more_others));
 }
 
+// Documents and data hold the word, not a use of it: named behind the rest.
+bool is_text(const fs::path& path) {
+    constexpr std::array<std::string_view, 9> kText{
+        ".md", ".mdx", ".txt", ".json", ".jsonl", ".csv", ".svg", ".lock", ".log"};
+    return std::ranges::contains(kText, std::string_view(path.extension().native()));
+}
+
+// The lines with the word that the answer does not account for, "" when there are none: an import,
+// a comment, a use of another definition, or a use the graph cannot see. Which of them, only
+// reading tells.
+std::string rest_note(Words words,
+                      bool cut,
+                      const Lines& lines,
+                      const CodeIndex::Uses& uses,
+                      const search::GrepQuery& q,
+                      const GraphLookup& what,
+                      const fs::path& base) {
+    const auto drop = [&words](const Line& line) {
+        if (const auto it = words.find(line.first); it != words.end()) {
+            it->second.erase(line.second);
+        }
+    };
+    std::ranges::for_each(lines.sure, drop);
+    std::ranges::for_each(lines.uncertain | std::views::keys, drop);
+    for (const auto& own : uses.overloads) {
+        drop({(base / own.path).lexically_normal(), own.line});
+    }
+    drop({(base / uses.of.path).lexically_normal(), uses.of.line});
+    std::erase_if(words, [](const auto& file) { return file.second.empty(); });
+    std::size_t count = 0;
+    for (const auto& [path, numbers] : words) {
+        count += numbers.size();
+    }
+    if (count == 0 && !cut) {
+        return {};
+    }
+    std::string named;
+    if (count <= kNamedLines && !cut) {
+        std::vector<std::string> places;
+        for (const bool text : {false, true}) {
+            for (const auto& [path, numbers] : words) {
+                if (is_text(path) != text) {
+                    continue;
+                }
+                std::string shown;
+                for (const auto line : numbers | std::views::take(kNamedInFile)) {
+                    shown += std::format("{}{}", shown.empty() ? "" : ",", line);
+                }
+                places.push_back(std::format("{}:{}{}",
+                                             search::quoted_name(search::display_path(path, q.cwd)),
+                                             shown,
+                                             numbers.size() > kNamedInFile ? ",…" : ""));
+            }
+        }
+        const auto files = places.size();
+        places.resize(std::min(files, kNamedFiles));
+        named = ": " + listed(places, places.size());
+        if (files > kNamedFiles) {
+            named += std::format(" and {} more files", files - kNamedFiles);
+        }
+    }
+    const auto word = ulsp::last_name(uses.of.name);
+    return std::format("not told apart: {}{} more line{} with `{}` (an import, a comment, another "
+                       "`{}`, a file ulsp does not read){}; {}",
+                       count,
+                       cut ? "+" : "",
+                       count == 1 ? "" : "s",
+                       word,
+                       word,
+                       named,
+                       what.words_call(word));
+}
+
 // nullopt: lol's own index has more to say.
 std::optional<std::string> render_uses(const CodeIndex::Uses& uses,
+                                       const search::GrepFindings& found,
                                        const search::GrepQuery& q,
                                        const GraphLookup& what,
                                        const fs::path& base) {
-    const auto lines = lines_of(uses, base, LookupScope(q));
+    auto words = words_of(found, q.cwd);
+    const auto lines = lines_of(uses, words, base, LookupScope(q));
     if (lines.sure.empty() && lines.uncertain.empty()) {
-        if (!uses.others.empty() || uses.more_unplaced) {
-            return std::nullopt;
-        }
-        return lines.elsewhere == 0
-                   ? std::format("no uses of `{}` ({})", what.name, at(uses.of))
-                   : std::format("no uses of `{}` ({}) in these files, {} outside them",
-                                 what.name,
-                                 at(uses.of),
-                                 lines.elsewhere);
+        return std::nullopt;
     }
     std::string out = lines.sure.empty()
                           ? std::format("no proven use of `{}` ({})", what.name, at(uses.of))
@@ -308,6 +378,13 @@ std::optional<std::string> render_uses(const CodeIndex::Uses& uses,
     if (!uses.others.empty()) {
         note(namesakes_note(what, uses));
     }
+    if (lines.sure.size() <= q.max) { // else it says already that it is cut
+        if (const auto rest = rest_note(std::move(words), found.more, lines, uses, q, what, base);
+            !rest.empty()) {
+            note(rest);
+        }
+        std::ranges::for_each(found.notes, note);
+    }
     return out;
 }
 
@@ -320,71 +397,75 @@ bool only_announces(std::string_view line) {
            line.contains(';') && !line.contains('{');
 }
 
-std::optional<std::string> render_definitions(const std::vector<ulsp::Symbol>& found,
-                                              const search::GrepQuery& q,
-                                              const GraphLookup& what,
-                                              const fs::path& base) {
-    const LookupScope scope(q);
-    std::set<Line> lines;
-    for (const auto& symbol : found) {
-        auto path = (base / symbol.path).lexically_normal();
-        // A title that starts with the name reads as a path that is not there.
-        if (scope.holds(path) && is_file(path)) {
-            lines.emplace(std::move(path), symbol.line);
-        }
-    }
-    auto findings = search::findings_at(sites_of(lines), q);
-    const auto defines = [](const search::HitLine& line) {
-        return line.match && !only_announces(line.text);
-    };
-    if (std::ranges::any_of(findings.files, [&](const search::FileHits& file) {
-            return std::ranges::any_of(file.lines, defines);
-        })) {
-        std::erase_if(findings.files, [&](const search::FileHits& file) {
-            return std::ranges::none_of(file.lines, defines);
-        });
-        for (auto& file : findings.files) {
-            for (auto& line : file.lines) {
-                line.match = defines(line);
-            }
-            if (!findings.context) {
-                std::erase_if(file.lines, [](const search::HitLine& line) { return !line.match; });
+// `sites` without the lines that only announce a type, unless they are all there is.
+std::vector<search::Site> without_announcements(std::vector<search::Site> sites,
+                                                const search::GrepQuery& q) {
+    search::GrepQuery alone = q;
+    alone.context = 0;
+    alone.max = 0;
+    std::set<Line> defined;
+    for (const auto& file : search::findings_at(sites, alone).files) {
+        for (const auto& line : file.lines) {
+            if (!only_announces(line.text)) {
+                defined.emplace((q.cwd / file.path).lexically_normal(), line.number);
             }
         }
     }
-    if (findings.files.empty()) {
-        return std::nullopt;
-    }
-    return search::render_grep(std::move(findings), q.max, what.more_call);
+    return defined.empty() ? std::move(sites) : sites_of(defined);
 }
 
 } // namespace
 
-asio::awaitable<std::optional<ToolResult>> lookup_in_graph(const search::GrepQuery& q,
-                                                           const GraphLookup& what,
-                                                           const fs::path& base,
-                                                           const Ctx& ctx) {
+asio::awaitable<std::optional<ToolResult>> uses_in_graph(const search::GrepQuery& q,
+                                                         const GraphLookup& what,
+                                                         const fs::path& base,
+                                                         const Ctx& ctx) {
     auto* index = ctx.services.code_index;
     // Through a symlink the search root is not below what git calls the top of the repository.
     if (index == nullptr || !search::within(q.root, base)) {
         co_return std::nullopt;
     }
-    const auto& pool = ctx.services.blocking;
-    std::optional<std::string> text;
-    if (what.refs) {
-        const auto uses =
-            co_await index->uses(what.name, base, LookupScope(q).whole(base) ? q.max : 0);
-        if (uses) {
-            const auto& known = *uses;
-            text = co_await offload(
-                pool, [&](const std::stop_token&) { return render_uses(known, q, what, base); });
-        }
-    } else if (const auto found = co_await index->definitions(what.name, base); found) {
-        const auto& known = *found;
-        text = co_await offload(
-            pool, [&](const std::stop_token&) { return render_definitions(known, q, what, base); });
+    const auto uses = co_await index->uses(what.name, base, LookupScope(q).whole(base) ? q.max : 0);
+    if (!uses || uses->rows.empty()) {
+        co_return std::nullopt;
     }
+    const auto& known = *uses;
+    const auto words = co_await what.words(ulsp::last_name(known.of.name));
+    if (!words) {
+        co_return std::nullopt; // the search of lol's own answer says why
+    }
+    const auto& found = *words;
+    auto text = co_await offload(ctx.services.blocking, [&](const std::stop_token&) {
+        return render_uses(known, found, q, what, base);
+    });
     co_return text ? std::optional(ok(std::move(*text))) : std::nullopt;
+}
+
+asio::awaitable<std::vector<search::Site>> definitions_in_graph(const search::GrepQuery& q,
+                                                                const std::string& name,
+                                                                const fs::path& base,
+                                                                const Ctx& ctx) {
+    auto* index = ctx.services.code_index;
+    if (index == nullptr || !search::within(q.root, base)) {
+        co_return std::vector<search::Site>{};
+    }
+    const auto found = co_await index->definitions(name, base);
+    if (!found) {
+        co_return std::vector<search::Site>{};
+    }
+    const auto& known = *found;
+    co_return co_await offload(ctx.services.blocking, [&](const std::stop_token&) {
+        const LookupScope scope(q);
+        std::set<Line> lines;
+        for (const auto& symbol : known) {
+            auto path = (base / symbol.path).lexically_normal();
+            // A title that starts with the name reads as a path that is not there.
+            if (scope.holds(path) && is_file(path)) {
+                lines.emplace(std::move(path), symbol.line);
+            }
+        }
+        return without_announcements(sites_of(lines), q);
+    });
 }
 
 } // namespace lol::tools

@@ -1,0 +1,18 @@
+status: ok
+summary: 3 references within 1 hop (3 certain, 0 uncertain); 3 unexplained uses of the name
+index: epoch 1 · pending 0 files
+
+subject: function makeThing (src/foo.ts:1) #929669
+
+src/alias.ts
+  1 calls  function eight (src/alias.ts:2) #cadd4c  at lines 3, 4, 5, 6, 7, +3 more
+
+src/main.ts
+  1 calls  file src/main.ts  at line 2
+
+src/use.ts
+  1 calls  function one (src/use.ts:2) #c49820  at line 3
+
+unexplained: 3 uses of the name: web/App.vue:1, web/App.vue:3, web/App.vue:4; 1 import or export of it: src/index.ts:1
+
+next: impact {"handles":["#929669"]}

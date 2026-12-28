@@ -6,6 +6,7 @@
 
 #include "lol/simd/simd.hpp"
 #include "lol/tools/builtin.hpp"
+#include "lol/tools/code_index.hpp"
 #include "lol/tools/fs.hpp"
 #include "lol/tools/grep_graph.hpp"
 #include "lol/tools/index.hpp"
@@ -1360,23 +1361,40 @@ asio::awaitable<std::expected<Indexed, std::string>> symbol_index(
     co_return Indexed{.index = std::move(index), .base = std::move(base)};
 }
 
-// Where `name` is defined, inside the search root and the glob, as absolute sites by path, line.
-std::vector<search::Site> definition_sites(const symbols::Index& index,
-                                           const std::filesystem::path& base,
-                                           const search::GrepQuery& q,
-                                           std::string_view name) {
+struct Definitions {
+    std::vector<search::Site> sites; // absolute, by path, line
+    std::size_t namesakes = 0;       // left out: of the last name, and not known to be of `name`
+};
+
+// Where `name` is defined, inside the search root and the glob. `known`: by the graph, which tells
+// `A.close` from `B.close`; this index falls back to every `close`.
+Definitions definitions_of(const symbols::Index& index,
+                           const std::filesystem::path& base,
+                           const search::GrepQuery& q,
+                           std::string_view name,
+                           std::vector<search::Site> known) {
     const LookupScope scope(q);
-    std::vector<search::Site> sites;
+    std::set<std::pair<std::filesystem::path, std::uint64_t>> have;
+    for (const auto& site : known) {
+        have.emplace(site.path, site.line);
+    }
+    const bool told = !known.empty() && ulsp::last_name(name) != name;
+    Definitions out{.sites = std::move(known)};
     for (const auto& hit : index.find(name)) {
-        auto abs = (base / hit.path).lexically_normal();
-        if (scope.holds(abs)) {
-            sites.push_back(search::Site{.path = std::move(abs), .line = hit.line});
+        search::Site site{.path = (base / hit.path).lexically_normal(), .line = hit.line};
+        if (!scope.holds(site.path) || have.contains({site.path, site.line})) {
+            continue;
+        }
+        if (told && !ulsp::names(name, hit.name)) {
+            ++out.namesakes;
+        } else {
+            out.sites.push_back(std::move(site));
         }
     }
-    std::ranges::sort(sites, [](const search::Site& a, const search::Site& b) {
+    std::ranges::sort(out.sites, [](const search::Site& a, const search::Site& b) {
         return std::tie(a.path, a.line) < std::tie(b.path, b.line);
     });
-    return sites;
+    return out;
 }
 
 // `text` as a regex that matches it as it is.
@@ -1434,6 +1452,17 @@ bool reads_like_text(std::string_view pattern) {
     });
 }
 
+// A search for `pattern` where this call looked.
+std::string pattern_call(const Args& args, std::string_view pattern) {
+    boost::json::object next{{"pattern", pattern}};
+    for (const auto* kept : {"path", "glob"}) {
+        if (args.contains(kept)) {
+            next[kept] = args.at(kept);
+        }
+    }
+    return "grep " + boost::json::serialize(next);
+}
+
 // The same call with twice the max: what a cut result tells the model to run next.
 std::string next_call(const Args& args, std::string_view key, std::size_t max) {
     boost::json::object next;
@@ -1447,19 +1476,41 @@ std::string next_call(const Args& args, std::string_view key, std::size_t max) {
     return "grep " + boost::json::serialize(next);
 }
 
+// The lines of `q`'s files that match `pattern`, as many as an answer out of the graph is held
+// against.
+asio::awaitable<std::expected<search::GrepFindings, std::string>>
+all_lines_with(search::GrepQuery q, std::string pattern, const Ctx& ctx) {
+    constexpr std::size_t kMostLines = 5'000;
+    q.pattern = std::move(pattern);
+    q.case_insensitive = false;
+    q.context = 0;
+    q.max = kMostLines;
+    co_return co_await run_search(q, ctx);
+}
+
 asio::awaitable<ToolResult> symbol_lookup(
     search::GrepQuery q, const std::string& name, bool refs, const Args& args, const Ctx& ctx) {
     const auto repo = co_await repository_of(q, ctx);
     if (!repo) {
         co_return fail(repo.error());
     }
-    if (*repo) { // outside one it would index whatever lies there, a home directory too
-        const GraphLookup what{.name = name,
-                               .refs = refs,
-                               .max_given = args.contains("max"),
-                               .more_call = next_call(args, refs ? "refs" : "def", q.max)};
-        if (auto told = co_await lookup_in_graph(q, what, **repo, ctx)) {
-            co_return std::move(*told);
+    std::vector<search::Site> known; // definitions, by the graph
+    if (*repo) {                     // outside one it would index whatever lies there: a home too
+        const std::filesystem::path& top = **repo;
+        if (refs) {
+            const GraphLookup what{
+                .name = name,
+                .max_given = args.contains("max"),
+                .more_call = next_call(args, "refs", q.max),
+                .words =
+                    [&](std::string_view w) { return all_lines_with(q, word_pattern(w), ctx); },
+                .words_call =
+                    [&](std::string_view w) { return pattern_call(args, word_pattern(w)); }};
+            if (auto told = co_await uses_in_graph(q, what, top, ctx)) {
+                co_return std::move(*told);
+            }
+        } else {
+            known = co_await definitions_in_graph(q, name, top, ctx);
         }
     }
     auto indexed = co_await symbol_index(q, *repo, ctx);
@@ -1467,7 +1518,7 @@ asio::awaitable<ToolResult> symbol_lookup(
         co_return fail(indexed.error());
     }
     const auto& [index, base] = *indexed;
-    const auto defs = definition_sites(*index, base, q, name);
+    const auto [defs, namesakes] = definitions_of(*index, base, q, name, std::move(known));
     if (!refs) {
         if (defs.empty()) {
             std::string near;
@@ -1482,6 +1533,15 @@ asio::awaitable<ToolResult> symbol_lookup(
         }
         auto found = co_await offload(
             ctx.services.blocking, [&](std::stop_token) { return search::findings_at(defs, q); });
+        if (namesakes > 0) {
+            const auto last = ulsp::last_name(name);
+            found.notes.push_back(std::format("{} more definition{} of `{}`, not known to be this "
+                                              "one: grep {{\"def\":\"{}\"}}",
+                                              namesakes,
+                                              namesakes == 1 ? "" : "s",
+                                              last,
+                                              last));
+        }
         co_return ok(search::render_grep(std::move(found), q.max, next_call(args, "def", q.max)));
     }
     // Uses: the word anywhere, less the lines that define it.

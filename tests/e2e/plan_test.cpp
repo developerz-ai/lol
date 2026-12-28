@@ -300,6 +300,7 @@ TEST_CASE("e2e: no compaction after a plan when it does not pay, is off, or no b
     CHECK(session->run_line(line).exit == app::Exit::done);
     CHECK(r.after("merge").contains("PR #12 merged"));
     CHECK(r.compactions() == 0);
+    CAPTURE(r.watch.notices);
     CHECK(r.watch.notices.empty());
     CHECK(r.after("merge").contains("PLANNING-CHATTER"));
 }

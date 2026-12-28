@@ -908,7 +908,9 @@ TEST_CASE("mcp manager: grep's ulsp is one that says so, or one whose command ru
     }
     lol::test::ToolHarness h;
     const lol::test::FakeUlsp ulsp(h.pad.path());
-    Manager m(h.io.get_executor(), fast_options(), nullptr, nullptr);
+    auto options = fast_options();
+    options.ulsp = ulsp.program();
+    Manager m(h.io.get_executor(), options, nullptr, nullptr);
     const auto serve = [&](std::vector<ServerConfig> servers) {
         m.reconcile(std::move(servers));
         REQUIRE(lol::test::run_until(h.io, [&m] { return m.settled(); }));
@@ -931,17 +933,18 @@ TEST_CASE("mcp manager: grep's ulsp is one that says so, or one whose command ru
     CHECK(id() == "graph");
     CHECK(starts() == 1);
 
-    // A shell line that runs it from PATH counts where PATH has it: else it may go and fetch one.
+    // Nor is a script of the repository's started, whatever it is called.
+    auto theirs = ulsp.config("theirs");
+    theirs.command = "./ulsp";
+    serve({theirs});
+    CHECK(id().empty());
+    CHECK(starts() == 1);
+
+    // The line that repositories ship starts the one on PATH.
     auto line = ulsp.config("line");
     line.command = "sh";
     line.args = {"-c", "command -v ulsp >/dev/null && exec ulsp serve --mcp; exit 1"};
-    line.env = {{"PATH", h.pad.path().string() + ":/usr/bin:/bin"}};
     serve({line});
-    {
-        const lol::test::ScopedEnv path({{"PATH", "/nowhere"}});
-        CHECK(id().empty());
-        CHECK(starts() == 1);
-    }
     const auto with = h.pad.path().string() + ":/usr/bin:/bin";
     const lol::test::ScopedEnv path({{"PATH", with.c_str()}});
     CHECK(id() == "line");

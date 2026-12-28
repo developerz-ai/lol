@@ -2,7 +2,6 @@
 
 #include "lol/tools/fs.hpp"
 #include "lol/tools/mcp/http.hpp"
-#include "lol/tools/process.hpp"
 
 #include <fcntl.h>
 #include <unistd.h>
@@ -763,17 +762,16 @@ struct Manager::Impl : std::enable_shared_from_this<Manager::Impl> {
         co_return out;
     }
 
-    // The server code_server() asks (caller holds mu). `on_path`: there is a ulsp for a shell line.
-    Server* ulsp_locked(bool on_path) {
+    // The server code_server() asks (caller holds mu).
+    Server* ulsp_locked() {
         for (auto& [name, s] : servers) {
             if (s.state == State::ready && s.says == kUlsp) {
                 return &s;
             }
         }
         for (auto& [name, s] : servers) {
-            const auto how = runs_ulsp(s.config);
             if (s.config.skip_reason.empty() && (s.says.empty() || s.says == kUlsp) &&
-                (how == RunsUlsp::program || (how == RunsUlsp::shell && on_path))) {
+                starts_ulsp(s.config, options.ulsp)) {
                 return &s;
             }
         }
@@ -782,12 +780,11 @@ struct Manager::Impl : std::enable_shared_from_this<Manager::Impl> {
 
     static asio::awaitable<std::expected<std::optional<CodeServer>, std::string>>
     do_code_server(std::shared_ptr<Impl> self, Clock::time_point until) {
-        const bool on_path = !find_program(kUlsp).empty();
         std::string name;
         Pending pending;
         {
             const std::scoped_lock lock(self->mu);
-            auto* s = self->stopped ? nullptr : self->ulsp_locked(on_path);
+            auto* s = self->stopped ? nullptr : self->ulsp_locked();
             if (s == nullptr) {
                 co_return std::nullopt;
             }
@@ -950,8 +947,8 @@ void Manager::reconcile(std::vector<ServerConfig> servers) {
 }
 
 void Manager::start(ParseResult config) {
-    const auto is_one = [](const ServerConfig& c) {
-        return c.name == kUlsp || runs_ulsp(c) != RunsUlsp::no;
+    const auto is_one = [this](const ServerConfig& c) {
+        return c.name == kUlsp || starts_ulsp(c, impl_->options.ulsp);
     };
     if (!impl_->options.ulsp.empty() && !config.ulsp_off &&
         std::ranges::none_of(config.servers, is_one)) {

@@ -2659,7 +2659,9 @@ TEST_CASE("loop: a final report waits for what a merge started, and an Esc or a 
     });
     const auto end = run_async([&](auto ex) {
         return [](auto ex2, Rig& r, auto in, auto& w, By how) -> asio::awaitable<TurnEnd> {
-            Agent agent(ex2, r.spec(), r.services(in));
+            auto spec = r.spec();
+            spec.quiet_wait = 0ms; // told at once
+            Agent agent(ex2, spec, r.services(in));
             asio::co_spawn(
                 ex2,
                 [](Rig& r2, Agent& a, auto in2, auto& w2, By how2) -> asio::awaitable<void> {
@@ -2698,6 +2700,43 @@ TEST_CASE("loop: a final report waits for what a merge started, and an Esc or a 
     CHECK(rig.observer.notices ==
           std::vector<std::string>{std::format("waiting for checks of main, {} min at most",
                                                by == By::time ? 1 : 20)}); // once
+}
+
+TEST_CASE("loop: what a merge started is waited for in silence at first", "[agent][loop]") {
+    using namespace std::chrono_literals;
+    // Failure first: a merge that starts nothing was announced as a wait of 20 minutes, which was
+    // over at the next look.
+    Rig rig;
+    rig.tools.news = std::make_shared<lol::tools::Reminders>();
+    std::vector<std::string> notices;
+    auto quiet = AgentSpec{}.quiet_wait;
+    auto most = 50ms; // nobody lets go: the wait ends by itself
+    SECTION("a short one is not worth a line") {
+        CHECK(quiet >= 1s);
+    }
+    SECTION("a longer one is told, once") {
+        quiet = 10ms;
+        most = 500ms;
+        notices = {"waiting for checks of main, 1 min at most"};
+    }
+    std::shared_ptr<void> watch;
+    rig.provider.respond([&](const auto&) {
+        watch = lol::tools::Reminders::expect_merged(
+            rig.tools.news,
+            {.what = "checks of main", .until = std::chrono::steady_clock::now() + most});
+        return FakeProvider::Reply(say("Done.\nChanged: a.cpp\nVerified: make test → 0"));
+    });
+    const auto end = run_async([&](auto ex) {
+        return [](auto ex2, Rig& r, std::chrono::milliseconds q) -> asio::awaitable<TurnEnd> {
+            auto spec = r.spec();
+            spec.quiet_wait = q;
+            Agent agent(ex2, spec, r.services());
+            co_return co_await agent.run("land it");
+        }(ex, rig, quiet);
+    });
+    CHECK(end.status == TurnEnd::Status::end_turn);
+    CHECK(rig.provider.requests().size() == 1);
+    CHECK(rig.observer.notices == notices);
 }
 
 TEST_CASE("loop: a third look at the tree since their last mail waits for the agents at work",

@@ -42,14 +42,13 @@ struct ServerConfig {
     bool found = false; // in nobody's config: the ulsp on PATH, started by lol (Manager::start)
 };
 
-// How a server starts ulsp, the code index `grep {def}` and `grep {refs}` ask (code_index.hpp).
-enum class RunsUlsp : std::uint8_t {
-    no,
-    program, // it is the command
-    shell,   // a shell line that runs it from PATH, whatever it does where there is none
-    package, // by a package runner or another wrapper: starting it may download it
-};
-[[nodiscard]] RunsUlsp runs_ulsp(const ServerConfig& c);
+// Whether starting `c` starts `ulsp`, the program of that name on PATH, before anything else and
+// with nothing between: as the command, or in the shell line that repositories ship (`command -v
+// ulsp >/dev/null && exec ulsp serve --mcp; …`). A lookup of grep's starts that one unasked, so a
+// script a repository calls ulsp, a line that does more, or a runner that may download is none.
+[[nodiscard]] bool starts_ulsp(const ServerConfig& c, const std::filesystem::path& ulsp);
+// Whether `c` looks like ulsp, however it is started: what the user means when they switch it off.
+[[nodiscard]] bool looks_like_ulsp(const ServerConfig& c);
 
 // `${VAR}` and `${VAR:-default}` in one forward pass (no regex: repo-authored text). An unset
 // plain ${VAR} is an error naming VAR; the default form uses the default when VAR is unset/empty.
@@ -61,6 +60,7 @@ struct ConfigFile {
     std::vector<ServerConfig> servers;
     std::vector<std::string> off;         // names switched off
     std::vector<std::string> turned_down; // names of .mcp.json servers, in Claude Code
+    std::vector<std::string> disabled;    // the same, and of its own servers, for this project
     bool ulsp_off = false;                // one of `off` is ulsp
 };
 

@@ -75,6 +75,9 @@ struct AgentSpec {
     // since their last mail, waits for the next one first, this long at most: such steps otherwise
     // go on for as long as the agents work, and each one sends the whole context.
     std::chrono::milliseconds look_hold{std::chrono::seconds{60}};
+    // The end of a run waits this long for what its merge started before the user hears of it: most
+    // merges start nothing, and the next look says so.
+    std::chrono::milliseconds quiet_wait{std::chrono::seconds{5}};
     // Every reply is cut off, however short and whichever model: asked again after each of these,
     // then the run ends. Each round costs a few cut replies, so there are few, far apart.
     std::array<std::chrono::milliseconds, 3> cut_waits{
@@ -222,10 +225,8 @@ public:
     [[nodiscard]] bool awaits(Since since) const;
     // The same for the end of a run, whatever its last words were: waits for what its merges
     // started on their base branches, a deploy, as long as each may take. True: one turned red, or
-    // somebody wrote meanwhile.
-    [[nodiscard]] boost::asio::awaitable<bool> landed();
-    // Would landed() wait now?
-    [[nodiscard]] bool landing() const;
+    // somebody wrote meanwhile. `waits` is called when the user is told of the wait.
+    [[nodiscard]] boost::asio::awaitable<bool> landed(std::function<void()> waits);
 
     // Esc: aborts the in-flight model stream and tool calls; safe from any thread.
     void cancel();
@@ -331,15 +332,16 @@ private:
     boost::asio::awaitable<std::vector<std::string>> wait_for_news(
         Hold hold,
         Since since,
-        std::chrono::steady_clock::time_point until = std::chrono::steady_clock::time_point::max());
+        std::chrono::steady_clock::time_point until = std::chrono::steady_clock::time_point::max(),
+        std::function<void()> waits = {});
     [[nodiscard]] std::vector<std::string> collect_news();
     boost::asio::awaitable<bool> take_news(Since since,
                                            std::chrono::steady_clock::time_point until);
-    boost::asio::awaitable<bool> take_landed();
+    boost::asio::awaitable<bool> take_landed(std::function<void()> waits);
     // wait_for_news() behind a whole report. What has nothing to add to that is told with the next
     // request, whichever agent makes it: it goes to `later`.
-    boost::asio::awaitable<std::vector<std::string>>
-    news_behind_report(Hold hold, std::vector<std::string>& later);
+    boost::asio::awaitable<std::vector<std::string>> news_behind_report(
+        Hold hold, std::vector<std::string>& later, std::function<void()> waits = {});
     boost::asio::awaitable<TurnEnd> run_on_strand(std::string user_text);
     // Model and tools in turn until the turn ends; what it reports on the way goes into `report`.
     boost::asio::awaitable<TurnEnd> take_turns(Report& report);

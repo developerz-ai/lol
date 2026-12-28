@@ -52,8 +52,8 @@ public:
 
 struct ManagerOptions {
     std::filesystem::path cwd; // the project: where servers start, and what its configs are for
-    // The ulsp on PATH ("" = none): a server like any other when no config has one and the user
-    // switched none off. grep's def and refs dial it (code_index.hpp).
+    // The ulsp on PATH ("" = none), which grep's def and refs dial (code_index.hpp): a server of
+    // lol's own when no config starts it and the user switched none off.
     std::filesystem::path ulsp{};
     std::chrono::milliseconds connect_deadline{30'000}; // the whole handshake, per server
     std::chrono::milliseconds call_timeout{300'000};
@@ -140,10 +140,9 @@ public:
     };
 
     // The server that is ulsp, for grep's def and refs: one connected that says so, else the first
-    // whose command runs the ulsp of this machine, dialled when it is not connected and waited for
-    // until `until` (the dial goes on after it, and is no news to the agent). One that a package
-    // runner starts may be downloaded by that, so it counts only once the agent has connected it.
-    // nullopt: there is none, or it is switched off. The error says why it does not answer.
+    // that starts ManagerOptions::ulsp and nothing else, dialled when it is not connected and
+    // waited for until `until` (the dial goes on after it, and is no news to the agent). nullopt:
+    // there is none, or it is switched off. The error says why it does not answer.
     [[nodiscard]] boost::asio::awaitable<std::expected<std::optional<CodeServer>, std::string>>
     code_server(Clock::time_point until);
 

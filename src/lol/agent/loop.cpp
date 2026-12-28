@@ -518,10 +518,14 @@ std::vector<std::string> Agent::collect_news() {
 }
 
 asio::awaitable<std::vector<std::string>>
-Agent::wait_for_news(Hold hold, Since since, std::chrono::steady_clock::time_point until) {
+Agent::wait_for_news(Hold hold,
+                     Since since,
+                     std::chrono::steady_clock::time_point until,
+                     std::function<void()> waits) {
     const auto reminders = services_.tools.reminders(spec_.name);
     const auto first = since == Since::run ? started_from_ : 0;
-    bool told = false; // the user, what the end of the run waits for
+    std::optional<std::chrono::steady_clock::time_point> tell_at; // that the run waits for a merge
+    bool told = false;
 
     for (;;) {
         const auto merged = reminders ? reminders->merged(first) : std::nullopt;
@@ -539,14 +543,25 @@ Agent::wait_for_news(Hold hold, Since since, std::chrono::steady_clock::time_poi
             std::chrono::steady_clock::now() >= until) {
             co_return news;
         }
-        if (hold == Hold::merged && merged && agents == 0 && !std::exchange(told, true)) {
-            const auto left = std::chrono::ceil<std::chrono::minutes>(
-                merged->until - std::chrono::steady_clock::now());
-            services_.observer.on_notice(
-                std::format("waiting for {}, {} min at most", merged->what, left.count()));
-        }
         // Nobody rings when the time of what a merge started is over.
-        alarm_->timer.expires_at(merged ? std::min(until, merged->until) : until);
+        auto look_at = merged ? std::min(until, merged->until) : until;
+        if (hold == Hold::merged && merged && agents == 0 && !told) {
+            const auto at = std::chrono::steady_clock::now();
+            tell_at = tell_at.value_or(at + spec_.quiet_wait);
+            if (at < *tell_at) {
+                look_at = std::min(look_at, *tell_at);
+            } else {
+                told = true;
+                services_.observer.on_notice(std::format(
+                    "waiting for {}, {} min at most",
+                    merged->what,
+                    std::chrono::ceil<std::chrono::minutes>(merged->until - at).count()));
+                if (waits) {
+                    waits();
+                }
+            }
+        }
+        alarm_->timer.expires_at(look_at);
         const auto from = now();
         (void)co_await alarm_->timer.async_wait(asio::as_tuple(asio::use_awaitable));
         if (agents == 0) { // an agent at work is the run at work
@@ -562,18 +577,14 @@ bool Agent::awaits(Since since) const {
                                              tools::Reminders::Work::any) > 0);
 }
 
-bool Agent::landing() const {
-    const auto reminders = services_.tools.reminders(spec_.name);
-    return reminders && reminders->merged(started_from_).has_value();
-}
-
-asio::awaitable<bool> Agent::landed() {
+asio::awaitable<bool> Agent::landed(std::function<void()> waits) {
     // Without a merge this is no wait: what came since the turn ended is the next turn's.
     const auto reminders = services_.tools.reminders(spec_.name);
-    if (!reminders || !reminders->had_merged(started_from_) || (reminders->empty() && !landing())) {
+    if (!reminders || !reminders->had_merged(started_from_) ||
+        (reminders->empty() && !reminders->merged(started_from_))) {
         co_return false;
     }
-    co_return co_await asio::co_spawn(strand_, take_landed(), asio::use_awaitable);
+    co_return co_await asio::co_spawn(strand_, take_landed(std::move(waits)), asio::use_awaitable);
 }
 
 asio::awaitable<std::expected<void, Failure>> Agent::compact_now() {
@@ -1524,9 +1535,9 @@ asio::awaitable<bool> Agent::take_news(Since since, std::chrono::steady_clock::t
     co_return !news.empty();
 }
 
-asio::awaitable<bool> Agent::take_landed() {
+asio::awaitable<bool> Agent::take_landed(std::function<void()> waits) {
     std::vector<std::string> later;
-    auto news = co_await news_behind_report(Hold::merged, later);
+    auto news = co_await news_behind_report(Hold::merged, later, std::move(waits));
     const bool came = !news.empty();
     std::ranges::move(news, std::back_inserter(later));
     if (!later.empty()) {
@@ -1536,9 +1547,10 @@ asio::awaitable<bool> Agent::take_landed() {
 }
 
 asio::awaitable<std::vector<std::string>>
-Agent::news_behind_report(Hold hold, std::vector<std::string>& later) {
+Agent::news_behind_report(Hold hold, std::vector<std::string>& later, std::function<void()> waits) {
     for (;;) {
-        auto news = co_await wait_for_news(hold, Since::run);
+        auto news = co_await wait_for_news(
+            hold, Since::run, std::chrono::steady_clock::time_point::max(), waits);
         if (news.empty() || !std::ranges::all_of(news, tells_of_a_stop)) {
             co_return news;
         }
