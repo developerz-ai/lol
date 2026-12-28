@@ -159,7 +159,7 @@ test(
     for (const name of ['+', '-', '0', 'ArrowDown', ' ', 'Enter', 'a'])
       expect(at.key(name)).toBe(false);
   },
-  BUILD_MS,
+  { timeoutMs: BUILD_MS },
 );
 
 /** As a browser that has read it: 960 × 600 in a window of 480 × 300. */
@@ -192,7 +192,7 @@ test(
     expect([at.key('+', { ctrlKey: true }), at.key('-', { altKey: true })]).toEqual([false, false]);
     expect(at.head().textContent).toContain('960 × 600');
   },
-  BUILD_MS,
+  { timeoutMs: BUILD_MS },
 );
 
 test(
@@ -219,7 +219,7 @@ test(
     at.press('in');
     expect(at.gone).toEqual([['/srv/b.ts', 3]]);
   },
-  BUILD_MS,
+  { timeoutMs: BUILD_MS },
 );
 
 test(
@@ -238,7 +238,7 @@ test(
     await at.until(() => at.look().textContent.includes('Data'));
     expect(at.it.find('[role="alert"]')).toBeNull();
   },
-  BUILD_MS,
+  { timeoutMs: BUILD_MS },
 );
 
 test(
@@ -249,7 +249,7 @@ test(
     using _ = old.it;
     expect(old.it.text('[role="alert"]')).toContain('too old for this');
   },
-  BUILD_MS,
+  { timeoutMs: BUILD_MS },
 );
 
 test(
@@ -275,7 +275,7 @@ test(
     await Bun.sleep(1);
     expect(asked).toHaveLength(1);
   },
-  BUILD_MS,
+  { timeoutMs: BUILD_MS },
 );
 
 test(
@@ -311,7 +311,7 @@ test(
     await at.until(() => at.it.find('[role="alert"]') === null);
     expect(at.look().textContent).toContain('Data');
   },
-  BUILD_MS,
+  { timeoutMs: BUILD_MS },
 );
 
 test(
@@ -330,7 +330,7 @@ test(
     expect(broken.it.text('[role="alert"]')).toContain('damaged');
     expect(broken.texts).toEqual([]);
   },
-  BUILD_MS,
+  { timeoutMs: BUILD_MS },
 );
 
 test(
@@ -345,5 +345,5 @@ test(
     });
     expect(it.text('p')).toBe('Here.');
   },
-  BUILD_MS,
+  { timeoutMs: BUILD_MS },
 );
