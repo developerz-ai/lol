@@ -40,6 +40,8 @@ const many = (stage: Stage, { items, end }: Extract<Held, { is: 'many' }>): Show
   let inside: { readonly reader: HTMLElement; readonly close: () => void } | undefined;
 
   const open = (item: Item, row: HTMLElement): void => {
+    // A script or a tool can press a row that nobody sees any more.
+    if (inside !== undefined) return;
     const closing = new AbortController();
     const from = list.scrollTop;
     let letGo: Seen['letGo'];

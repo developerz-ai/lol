@@ -77,6 +77,16 @@ test('a file in it stands in the place of the list, and Backspace leads back to 
   expect(view()).toBeUndefined();
 });
 
+test('a row that is pressed twice is opened once', async () => {
+  using _ = aPage();
+  const it = await shownIn('a.zip', zip({ 'a.txt': 'one', 'b.txt': 'two' }));
+  const [a, b] = [it.button('a.txt'), it.button('b.txt')];
+  await it.lookAt('a.txt');
+  a.fire('click');
+  b.fire('click');
+  expect(it.el.all('section').map(({ textContent }) => textContent)).toEqual(['one']);
+});
+
 test('a tar shows its links and devices with nothing to press', async () => {
   using _ = aPage();
   const { rows, el } = await shownIn(

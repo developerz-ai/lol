@@ -332,6 +332,7 @@
 
 .reader {
   @include t.custom-scrollbar;
+  @include t.focus-ring($offset: t.rem(-2px));
 
   flex: 1;
   min-block-size: 0;
