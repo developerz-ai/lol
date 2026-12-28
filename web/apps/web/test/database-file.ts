@@ -4,10 +4,13 @@ import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { expect } from '@ultimat3/testing';
+import type { LookProps } from '../app/deck/files/look/contract';
 import { realOf } from '../app/deck/files/look/database/cells';
 import { sqliteBook } from '../app/deck/files/look/database/sqlite';
 import { toldIn } from '../app/deck/files/look/errors';
-import type { Cell, Table } from '../app/deck/files/look/grid/book';
+import type { Book, Cell, Table } from '../app/deck/files/look/grid/book';
+import { Lane } from '../app/deck/files/look/lane';
+import { Source } from '../app/deck/files/look/source';
 import { aStage } from '../app/deck/files/look/testing/file';
 import { bytes as sizeOf } from '../app/deck/parts/format';
 import { asSeen } from '../app/deck/parts/from-relay';
@@ -46,6 +49,14 @@ export class Live implements Disposable {
     rmSync(this.#folder, { recursive: true });
   }
 }
+
+/** By what a relay answers, and not by the bytes alone. */
+export const bookBy = async (path: string, read: LookProps['read']): Promise<Book> => {
+  const { stage } = aStage(path, {});
+  const { signal } = stage;
+  const source = new Source(path, { read, signal, lane: new Lane(), wait: async () => undefined });
+  return sqliteBook({ ...stage, source });
+};
 
 export const reading = async (files: Uint8Array | Readonly<Record<string, Uint8Array>>) => {
   const { stage, asked } = aStage(FILE, files instanceof Uint8Array ? { [FILE]: files } : files);
@@ -96,11 +107,8 @@ export const bySqlite = (db: Database, table: string): readonly (readonly Cell[]
       if (type === 'real') return { is: 'number', text: realOf(Number(value)) };
       if (type === 'text') return { text: asSeen(String(value)) };
       const bytes = String(value).toLowerCase().match(/../g) ?? [];
-      const more = bytes.length > 16 ? ['…'] : [];
-      return {
-        is: 'bytes',
-        text: [`${sizeOf('en', bytes.length)}:`, ...bytes.slice(0, 16), ...more].join(' '),
-      };
+      const text = [`${sizeOf('en', bytes.length)}:`, ...bytes.slice(0, 16)].join(' ');
+      return { is: 'bytes', text, ...(bytes.length > 16 && { isCut: true }) };
     }),
   );
 };
@@ -109,14 +117,16 @@ export const bySqlite = (db: Database, table: string): readonly (readonly Cell[]
 export const isAlike = async (
   files: Parameters<typeof reading>[0],
   db: Database,
+  /** What is said over the first one. */
+  note?: string,
 ): Promise<number> => {
   const { open, names } = await reading(files);
   const theirs = "SELECT name FROM sqlite_schema WHERE type = 'table' AND rootpage > 0";
   expect(names.toSorted()).toEqual(db.query(theirs).values().map(String).toSorted());
-  for (const name of names) {
+  for (const [at, name] of names.entries()) {
     const table = await open(name);
     expect(await allOf(table)).toEqual(bySqlite(db, name) as never);
-    expect([table.more, table.note]).toEqual([false, undefined]);
+    expect([table.more, table.note]).toEqual([false, at === 0 ? note : undefined]);
   }
   return names.length;
 };

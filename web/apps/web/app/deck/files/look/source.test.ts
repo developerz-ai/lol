@@ -20,6 +20,20 @@ test('the first bytes come with the size, and are asked for once', async () => {
   expect(asked).toHaveLength(1);
 });
 
+test('behind a link it says where the file really is, and without one where it was asked for', async () => {
+  const { read, asked } = answering({ '/app/a.db': LARGE, '/b.db': 'x' });
+  const linked: LookProps['read'] = async (path, part) => {
+    const got = await read(path, part);
+    return path === '/b.db' || part.at > 0 ? got : { ...got, path: '/data/a.db' };
+  };
+  const { signal } = new AbortController();
+  const source = new Source('/app/a.db', { read: linked, lane: new Lane(), signal });
+  await source.read(50_000, 10);
+  expect([await source.real(), source.path]).toEqual(['/data/a.db', '/app/a.db']);
+  expect(asked.map(({ path }) => path)).toEqual(['/app/a.db', '/app/a.db']);
+  expect(await source.at('/b.db').real()).toBe('/b.db');
+});
+
 test('a large file comes in parts, each of the file of the first one', async () => {
   const { source, asked } = aSource('/a.bin', { '/a.bin': LARGE });
   const seen: number[] = [];

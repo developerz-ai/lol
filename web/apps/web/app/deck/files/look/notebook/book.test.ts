@@ -42,8 +42,9 @@ test('a cell of the fourth format', () => {
       { output_type: 'error', ename: 'E', evalue: 'why', traceback: ['x', 5, 'y'] },
     ],
   });
-  expect([cell.is, cell.run, cell.text]).toEqual(['code', 3, 'a = 1\na']);
-  expect(cell.outputs).toEqual([
+  // As it is written: whoever shows it cleans it, after all that is done to it.
+  expect([cell.is, cell.run, cell.text]).toEqual(['code', 3, 'a = 1\r\na\u200b']);
+  expect([...cell.outputs]).toEqual([
     { is: 'printed', isError: false, parts: ['1\n', '2\n'] },
     { is: 'printed', isError: true, parts: ['3\n'] },
     { is: 'data', data: { 'text/plain': ['4'] }, metadata: { a: 1 } },
@@ -83,16 +84,13 @@ test('the third format has its cells in worksheets, and its own words for the re
   });
   expect([language, ending, cells.length]).toEqual(['Python', 'python', 2]);
   expect(cellIn(cells[0])).toMatchObject({ is: 'markdown', text: '## One line' });
-  expect(cellIn(cells[1])).toMatchObject({
-    is: 'code',
-    text: '1 + 1',
-    run: 7,
-    outputs: [
-      { is: 'data', data: { 'text/plain': ['2'], 'image/png': 'AA' } },
-      { is: 'printed', isError: true, parts: ['oh'] },
-      { is: 'error', name: 'E', message: '', trace: '' },
-    ],
-  });
+  const code = cellIn(cells[1]);
+  expect(code).toMatchObject({ is: 'code', text: '1 + 1', run: 7 });
+  expect([...code.outputs]).toMatchObject([
+    { is: 'data', data: { 'text/plain': ['2'], 'image/png': 'AA' } },
+    { is: 'printed', isError: true, parts: ['oh'] },
+    { is: 'error', name: 'E', message: '', trace: '' },
+  ]);
   const levels = [0, -3, 9, 1e9, 'x', undefined].map(
     (level) => cellIn({ cell_type: 'heading', level, source: 'a' }).text,
   );
@@ -109,7 +107,7 @@ test('a cell in which nothing is as it should be is an empty one', () => {
     execution_count: '3',
     outputs: [null, 7, { output_type: 'stream', text: 1 }, { data: [] }],
   });
-  expect(cell).toEqual({
+  expect({ ...cell, outputs: [...cell.outputs] }).toEqual({
     is: 'code',
     text: '',
     outputs: [

@@ -126,6 +126,18 @@ test('pictures come from beside it when they are near, and one on the net is a l
   expect([now.urls.size, now.watching()]).toEqual([0, 0]);
 });
 
+test('the path of a picture that is not there says nothing that is copied and not seen', async () => {
+  using now = pageHere();
+  const it = await shown('![](x%1b[201~%e2%80%ae.png) ![y%1b](gone.png)');
+  const words: unknown[] = [];
+  for (const image of it.page.all('img')) {
+    Object.assign(image, { replaceWith: (own: string) => words.push(own) });
+  }
+  now.sight(it.page.all('img'), true);
+  await Bun.sleep(5);
+  expect(words).toEqual(['/srv/assets/x[201~.png', 'y%1b']);
+});
+
 test('a picture that comes after the window was closed is let go of', async () => {
   using now = pageHere();
   const it = await shown('![b](hills.png)');

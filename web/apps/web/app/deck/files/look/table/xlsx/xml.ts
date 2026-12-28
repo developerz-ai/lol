@@ -4,6 +4,7 @@
 // https://www.w3.org/TR/xml/
 import { because } from '../../errors';
 import type { Still } from '../../still';
+import { Turns } from './turns';
 
 const [BLANK, BANG, TWICE, ONCE, SLASH] = [32, 33, 34, 39, 47];
 const [COLON, OPEN, EQUALS, CLOSE, QUESTION] = [58, 60, 61, 62, 63];
@@ -15,8 +16,14 @@ const OTHERS = [
   ['<?', '?>'],
 ] as const;
 
-/** After so many elements, some 50 ms at most, the page gets its turn. */
-const BREATH = 100_000;
+/** No program lets a cell have more. */
+export const MOST_LETTERS = 32_767;
+/** Each letter can be written as `&#x0010ffff;`. What stands behind so many is behind the last one. */
+const MOST_WRITTEN = 12 * (MOST_LETTERS + 1);
+/** Attributes of one element, or remarks in one text: some hundred times what a program writes. */
+const MOST_ON_ONE = 10_000;
+/** After so many letters the clock is looked at: a millisecond or two. */
+const STEP = 64 * 1024;
 
 const KNOWN: Readonly<Record<string, string>> = {
   lt: '<',
@@ -61,40 +68,46 @@ class Xml {
 
   constructor(private readonly text: string) {}
 
+  /** So many letters are read. */
+  get at(): number {
+    return this.#at;
+  }
+
   /** On to where the next element begins or ends. One without an end of its own has one here. */
-  next(): 'begins' | 'ends' | 'over' {
+  next(): 'begins' | 'ends' | 'remark' | 'over' {
     if (this.#isEmpty) return this.#ends();
-    for (;;) {
-      const at = this.#nextTag();
-      if (at < 0) {
-        if (!this.#isBegun || this.#deep > 0) throw because('broken');
-        return 'over';
-      }
-      const sign = this.text.charCodeAt(at + 1);
-      if (sign === BANG || sign === QUESTION) this.#at = this.#afterOther(at);
-      else if (sign === SLASH) {
-        const end = this.#afterBlanks(this.#afterName(at + 2, true));
-        if (this.text.charCodeAt(end) !== CLOSE) throw because('broken');
-        this.#at = end + 1;
-        return this.#ends();
-      } else return this.#begins(at + 1);
+    const at = this.#nextTag();
+    if (at < 0) {
+      if (!this.#isBegun || this.#deep > 0) throw because('broken');
+      return 'over';
     }
+    const sign = this.text.charCodeAt(at + 1);
+    if (sign === BANG || sign === QUESTION) {
+      this.#at = this.#afterOther(at);
+      return 'remark';
+    }
+    if (sign !== SLASH) return this.#begins(at + 1);
+    const end = this.#afterBlanks(this.#afterName(at + 2, true));
+    if (this.text.charCodeAt(end) !== CLOSE) throw because('broken');
+    this.#at = end + 1;
+    return this.#ends();
   }
 
   /** What stands in the element that begins here, up to the next one. */
   words(): string {
     if (this.#isEmpty) return '';
     let words = '';
-    for (;;) {
+    for (let remarks = 0; remarks < MOST_ON_ONE; remarks += 1) {
       const at = this.#nextTag();
       if (at < 0) throw because('broken');
-      if (at > this.#at) words += plain(this.text.slice(this.#at, at));
+      if (at > this.#at) words += this.#plain(this.#at, at);
       this.#at = at;
       const sign = this.text.charCodeAt(at + 1);
       if (sign !== BANG && sign !== QUESTION) return words;
       this.#at = this.#afterOther(at);
       if (this.text.startsWith('<![CDATA[', at)) words += this.text.slice(at + 9, this.#at - 3);
     }
+    throw because('tooLong');
   }
 
   /** An attribute of the element that begins here. `:id` is one of another namespace, whatever that is called. */
@@ -105,9 +118,13 @@ class Xml {
       const long = to - (this.#places[nth] ?? 0);
       if (isOther ? long <= name.length : long !== name.length) continue;
       if (!this.text.startsWith(name, to - name.length)) continue;
-      return plain(this.text.slice(this.#places[nth + 2], this.#places[nth + 3]));
+      return this.#plain(this.#places[nth + 2] ?? 0, this.#places[nth + 3] ?? 0);
     }
     return undefined;
+  }
+
+  #plain(from: number, to: number): string {
+    return plain(this.text.slice(from, Math.min(to, from + MOST_WRITTEN)));
   }
 
   #ends(): 'ends' {
@@ -138,6 +155,7 @@ class Xml {
       if (mark !== TWICE && mark !== ONCE) throw because('broken');
       const last = text.indexOf(mark === TWICE ? '"' : "'", quote + 1);
       if (last < 0) throw because('broken');
+      if (this.#said === 4 * MOST_ON_ONE) throw because('tooLong');
       this.#places[this.#said] = at;
       this.#places[this.#said + 1] = end;
       this.#places[this.#said + 2] = quote + 1;
@@ -196,14 +214,15 @@ export const readXml = async (
   ends: (tag: Pick<Tag, 'name'>) => void = () => undefined,
 ): Promise<void> => {
   const xml = new Xml(part);
+  const turns = new Turns(still);
   const goOn = (): boolean => {
-    for (let left = BREATH; left > 0; left -= 1) {
+    for (const end = xml.at + STEP; xml.at < end; ) {
       const what = xml.next();
       if (what === 'over') return false;
       if (what === 'begins') begins(xml);
-      else ends(xml);
+      else if (what === 'ends') ends(xml);
     }
     return true;
   };
-  while (goOn()) await still(new Promise((go) => setTimeout(go)));
+  while (goOn()) if (turns.isDue) await turns.take();
 };

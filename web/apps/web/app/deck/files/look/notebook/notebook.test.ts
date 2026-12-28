@@ -1,67 +1,24 @@
 // A notebook as it is drawn: each kind of cell and of output, what may not run, and what is too much.
 import { expect, test } from '@ultimat3/testing';
 import { again } from '../../../../../../../packages/relay/dev/samples/hostile';
-import { drawing, picture } from '../../../../../../../packages/relay/dev/samples/make';
+import { picture } from '../../../../../../../packages/relay/dev/samples/make';
+import {
+  bookOf,
+  code,
+  drawn,
+  gave,
+  PNG,
+  pageHere,
+  printed,
+  SVG,
+  under,
+  until,
+  words,
+} from '../../../../../test/notebook-file';
 import { codeIn } from '../errors';
-import { styles } from '../styles.gen';
 import { aStage } from '../testing/file';
-import { aPage, El, type FakePage } from '../testing/page';
+import type { El } from '../testing/page';
 import { notebook } from './notebook';
-
-type Loose = Readonly<Record<string, unknown>>;
-
-const PNG = Buffer.from(picture()).toString('base64');
-const SVG = new TextDecoder().decode(drawing());
-
-const code = (source: unknown, outputs: readonly unknown[] = [], run: number | null = 1) => ({
-  cell_type: 'code',
-  execution_count: run,
-  metadata: {},
-  source,
-  outputs,
-});
-const words = (source: unknown, attachments?: Loose) => ({
-  cell_type: 'markdown',
-  metadata: {},
-  source,
-  ...(attachments === undefined ? {} : { attachments }),
-});
-const gave = (data: Loose, metadata: Loose = {}) => ({
-  output_type: 'display_data',
-  data,
-  metadata,
-});
-const printed = (text: unknown, name = 'stdout') => ({ output_type: 'stream', name, text });
-
-const PYTHON = { language_info: { name: 'python', version: '3.12.3', file_extension: '.py' } };
-const bookOf = (cells: readonly unknown[], metadata: Loose = PYTHON): string =>
-  JSON.stringify({ cells, metadata, nbformat: 4, nbformat_minor: 5 });
-
-const pageHere = (more = {}): FakePage => aPage({ HTMLElement: El, ...more });
-const drawn = async (text: string, more: Readonly<Record<string, Uint8Array>> = {}) => {
-  const at = aStage('/srv/a/b.ipynb', { ...more, '/srv/a/b.ipynb': text });
-  const shown = await notebook(at.stage, at.hooks);
-  const [scroller] = at.el.children as El[];
-  const [page] = (scroller?.children ?? []) as El[];
-  if (page === undefined) expect.unreachable('nothing was drawn');
-  const texts = (tag: string) => page.all(tag).map(({ textContent }) => textContent);
-  const inside = (name: keyof typeof styles, el: El = page): El[] =>
-    el.children.flatMap((child) =>
-      typeof child === 'string'
-        ? []
-        : [...(child.className === styles[name] ? [child] : []), ...inside(name, child)],
-    );
-  return { ...at, shown, page, texts, inside };
-};
-/** What stands under one cell that gave this. */
-const under = async (...outputs: readonly unknown[]) => {
-  const it = await drawn(bookOf([code('a', outputs)]));
-  const [came] = it.inside('came');
-  return { ...it, came: came ?? new El('div') };
-};
-const until = async (is: () => boolean): Promise<void> => {
-  for (let left = 400; left > 0 && !is(); left -= 1) await Bun.sleep(5);
-};
 
 test('what is no notebook is said to be broken, and an empty file is an empty one', async () => {
   using _ = pageHere();
@@ -281,7 +238,7 @@ test('pictures that a cell brings with it, those beside the notebook, and none o
     { '/srv/a/hills.png': picture() },
   );
   const images = it.page.all('img');
-  expect(images.map(({ alt }) => alt)).toEqual(['a', 'a', 'b', 'c', 'd', 'g']);
+  expect(images.map(({ alt }) => alt)).toEqual(['a', 'a', 'b', 'c', 'd', 'f', '', 'g', 'h']);
   now.sight(images, true);
   await until(() => it.page.all('img').length === 5 && images[4]?.src !== undefined);
   expect(it.page.all('img').map(({ src }) => String(src).slice(0, 5))).toEqual([
@@ -291,9 +248,18 @@ test('pictures that a cell brings with it, those beside the notebook, and none o
     'blob:',
     'blob:',
   ]);
-  expect(it.page.textContent).toContain('f attachment:constructor g');
+  // One that is not there is said to be none, and its address, which can be megabytes, is not shown.
+  expect(it.page.textContent).not.toContain('attachment:');
   expect(it.texts('a')).toEqual(['e']);
-  expect(it.inside('written')[1]?.textContent).toBe('h');
+  expect(it.inside('written')[1]?.all('img')).toEqual([]);
+});
+
+test('no address of a picture that is not there fills the page', async () => {
+  using now = pageHere();
+  const it = await drawn(bookOf([words(`![](attachment:${'a'.repeat(3_000_000)})`)]));
+  now.sight(it.page.all('img'), true);
+  await until(() => it.page.all('img').length === 0);
+  expect(it.page.textContent.length).toBeLessThan(300);
 });
 
 test('links in a cell go to files here or ask first, and a script is none', async () => {
@@ -429,70 +395,4 @@ test('a window that was closed meanwhile gets no pictures', async () => {
   it.shown.dispose();
   await Bun.sleep(5);
   expect(now.urls.size).toBe(0);
-});
-
-const FULL = {
-  cells: [
-    words(['# A\n', '![a](attachment:a.png) $x$ [b](c.md)'], { 'a.png': { 'image/png': PNG } }),
-    code(
-      ['a = 1\n', 'a'],
-      [
-        printed(['one\n', 'two\r']),
-        printed('three', 'stderr'),
-        gave({ 'image/png': PNG, 'text/plain': ['a'] }, { 'image/png': { width: 4, height: 4 } }),
-        gave({ 'image/svg+xml': SVG }, { needs_background: 'light' }),
-        gave({ 'text/html': ['<table>', '<td>1</table>'], 'text/plain': 'a' }),
-        gave({ 'text/markdown': '*a*' }),
-        gave({ 'application/json': { a: [1] } }),
-        gave({ 'text/latex': '$x$' }),
-        { output_type: 'error', ename: 'E', evalue: 'why', traceback: ['a', 'b'] },
-      ],
-    ),
-    { cell_type: 'heading', level: 2, source: 'a' },
-    { cell_type: 'raw', metadata: {}, source: 'a' },
-  ],
-  metadata: { ...PYTHON, kernelspec: { language: 'python', name: 'python3' } },
-  nbformat: 4,
-  nbformat_minor: 5,
-};
-const WRONG: readonly unknown[] = [
-  ...[null, true, 0, -1, 1.5, 1e300, '', 'a', '__proto__', '%', '\ud800', '\r\u001b[', '$'],
-  ...[[], {}, [[]], [null], [{}], ['a', 1], { a: 1 }, { length: 5 }, { 'image/png': {} }],
-];
-/** The same with another value at one place, for each place and each value. */
-function* spoiled(value: unknown): Generator<unknown> {
-  yield* WRONG;
-  if (typeof value !== 'object' || value === null) return;
-  for (const [name, own] of Object.entries(value)) {
-    for (const other of spoiled(own)) {
-      if (Array.isArray(value)) yield value.with(Number(name), other);
-      else yield { ...value, [name]: other };
-    }
-    // And with it missing.
-    if (Array.isArray(value)) yield value.toSpliced(Number(name), 1);
-    else yield Object.fromEntries(Object.entries(value).filter(([key]) => key !== name));
-  }
-}
-
-test('one wrong value anywhere is never more than a notebook that is not shown', async () => {
-  using now = pageHere();
-  let shown = 0;
-  let refused = 0;
-  for (const book of spoiled(FULL)) {
-    const text = JSON.stringify(book);
-    const at = aStage('/a/b.ipynb', { '/a/b.ipynb': text });
-    try {
-      const { dispose } = await notebook(at.stage, at.hooks);
-      now.sight((at.el.children[0] as El).all('img'), true);
-      shown += 1;
-      dispose();
-    } catch (error) {
-      const is = (error as { readonly code?: unknown }).code;
-      if (is !== 'X_LOL_NOT_SHOWN') expect.unreachable(`${text.slice(0, 400)}: ${error}`);
-      refused += 1;
-    }
-    expect(at.told.failures).toEqual([]);
-  }
-  // Nearly every one of them is a notebook still.
-  expect([shown > 1_000, refused < 60]).toEqual([true, true]);
 });

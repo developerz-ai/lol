@@ -20,7 +20,9 @@ test('a file that is called a database and is none says what it is', async () =>
 });
 
 test('one without a table says so', async () => {
-  expect(await shown(made('CREATE VIEW v AS SELECT 1'))).toBe('There is no table in it.');
+  expect(await shown(made('CREATE TABLE t (a)', 'DROP TABLE t'))).toBe('There is no table in it.');
+  const views = await shown(made('CREATE VIEW v AS SELECT 1'));
+  expect(views).toContain('Not shown here: 1 view.');
 });
 
 test('the rows of its first table are drawn', async () => {

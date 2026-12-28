@@ -8,6 +8,7 @@ import { aStage, t } from '../testing/file';
 import { zipOf } from '../zip';
 import { xlsxBook } from './xlsx';
 import { MOST_CELLS, readSheet } from './xlsx/sheet';
+import { type Look, readLooks } from './xlsx/words';
 
 const R = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships';
 const STRICT = 'http://purl.oclc.org/ooxml/officeDocument/relationships';
@@ -130,7 +131,7 @@ test('each kind of cell is read as it is meant', async () => {
     partsOf(`<row r="1">
       <c r="A1" t="s"><v>0</v></c><c r="B1" t="s"><v>1</v></c><c r="C1" t="s"><v>2</v></c>
       <c r="D1" t="inlineStr"><is><t>in </t><r><t>line &lt;b&gt;</t></r><rPh><t>aloud</t></rPh></is></c>
-      <c r="E1" t="str"><f>A1&amp;"x"</f><v>first_x000D_x_x005F_</v></c>
+      <c r="E1" t="str"><f>A1&amp;"x"</f><v>first_x000D_x_x005F_x0041_</v></c>
       <c r="F1" t="b"><v>1</v></c><c r="G1" t="b"><v>0</v></c>
       <c r="H1" t="e"><f>1/0</f><v>#DIV/0!</v></c>
       <c r="I1"><f>0.1+0.2</f><v>0.30000000000000004</v></c>
@@ -143,7 +144,7 @@ test('each kind of cell is read as it is meant', async () => {
   const number = (text: string) => ({ text, is: 'number' });
   expect(cells).toEqual([
     ...[{ text: 'first' }, { text: 'rich text' }, { text: '' }, { text: 'in line <b>' }],
-    ...[{ text: 'firstx_' }, { text: 'TRUE' }, { text: 'FALSE' }, { text: '#DIV/0!' }],
+    ...[{ text: 'first\nx_x0041_' }, { text: 'TRUE' }, { text: 'FALSE' }, { text: '#DIV/0!' }],
     ...[number('0.3'), number('2024-01-05'), number('1.3 kg'), { text: '42' }],
     ...[number('2024-01-05'), { text: '2024-01-05' }, { text: 'many' }],
   ] as typeof cells);
@@ -180,6 +181,70 @@ test('what of a sheet cannot be read is said, and the rest of it stays', async (
     partsOf('<row><c s="4"><v>45296</v></c><c s="65537"><v>5</v></c></row>'),
   );
   expect([await rowsOf(plain), plain.note]).toEqual([[['45296', '5']], undefined]);
+});
+
+/** The longest that the page had to wait for its turn while this was done, in milliseconds. */
+const heldBy = async (work: () => Promise<unknown>): Promise<number> => {
+  let [last, longest] = [performance.now(), 0];
+  let isOver = false;
+  const beat = (): void => {
+    longest = Math.max(longest, performance.now() - last);
+    last = performance.now();
+    if (!isOver) setTimeout(beat);
+  };
+  setTimeout(beat);
+  await work();
+  isOver = true;
+  return Math.max(longest, performance.now() - last);
+};
+/** A tenth of it is usual; a machine can have other work as well. */
+const MOST_HELD = 600;
+
+test('a long text is made ready once, however many cells have it', async () => {
+  const row = `<row>${'<c t="s"><v>0</v></c>'.repeat(200)}</row>`;
+  for (const long of ['_x0041_'.repeat(4680), 'a\u200b'.repeat(16_383)]) {
+    const texts = `<sst><si><t>${long}</t></si></sst>`;
+    const table = await open(partsOf(row.repeat(100), { 'xl/sharedStrings.xml': texts }));
+    const began = performance.now();
+    const rows = await table.rows(0, 100);
+    // For each cell anew it would be ten seconds, whoever has a turn between them.
+    expect(performance.now() - began).toBeLessThan(MOST_HELD);
+    expect(rows[99]?.[199]?.text).toMatch(/^[Aa]+$/);
+  }
+});
+
+test('a pattern is read when a cell has it, and once; many of them leave the page its turn', async () => {
+  const many = 50_000;
+  const ids = Array.from({ length: many }, (_, at) => at + 200);
+  const pattern = (id: number) => `[$-${id}]${'_a'.repeat(110)}0&quot; no. ${id}&quot;`;
+  const styles = `<a><numFmts>${ids.map((id) => `<numFmt numFmtId="${id}" formatCode="${pattern(id)}"/>`).join('')}</numFmts>
+    <cellXfs>${ids.map((id) => `<xf numFmtId="${id}"/>`).join('')}<xf numFmtId="200"/></cellXfs></a>`;
+  let looks: readonly Look[] = [];
+  const still = <T>(work: Promise<T>) => work;
+  expect(
+    await heldBy(async () => {
+      looks = await readLooks(styles, still, false);
+    }),
+  ).toBeLessThan(MOST_HELD);
+  expect(looks[0]?.()).toBe(looks[many]?.() as ReturnType<Look>);
+
+  const cells = (row: number) =>
+    Array.from({ length: 200 }, (_, at) => `<c s="${row * 200 + at}"><v>7</v></c>`).join('');
+  const rows = Array.from({ length: 100 }, (_, row) => `<row>${cells(row)}</row>`).join('');
+  const table = await readSheet(sheet(rows), { texts: [], looks, is1904: false, still, t });
+  let shown: Awaited<ReturnType<Table['rows']>> = [];
+  expect(
+    await heldBy(async () => {
+      shown = await table.rows(0, 100);
+    }),
+  ).toBeLessThan(MOST_HELD);
+  expect(shown[99]?.[199]).toEqual({ text: '7 no. 20199', is: 'number' });
+});
+
+test('a cell of nothing but blanks has no number, and one of a text its blanks', async () => {
+  const rows = `<row><c><v>1</v></c><c><v> </v></c><c t="s"><v> </v></c><c t="str"><v> </v></c>
+    <c t="str"><v>\u200b</v></c><c><v>\n5 </v></c></row>`;
+  expect(await read(rows)).toEqual([['1', '', '', ' ', '', '5']]);
 });
 
 test('formulas that nobody has worked out are said, not shown as empty cells', async () => {

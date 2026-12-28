@@ -22,6 +22,8 @@ export interface Entry {
   readonly method: number;
   /** With a password, whatever it is packed with. */
   readonly isLocked: boolean;
+  /** CRC-32 of it unpacked: what `sumOf` finds, where it is what was packed. */
+  readonly sum: number;
   /** Where its own head begins. */
   readonly at: number;
 }
@@ -32,6 +34,10 @@ export interface Zip {
   readonly more: boolean;
   /** The list breaks off before its end: what comes after that nobody knows. */
   readonly isCut: boolean;
+  /**
+   * All of it, or it is refused, also where it is not what was packed: a number in a table would be
+   * another one, and nobody would know. Word and Excel do not open such a file either.
+   */
   unpack(entry: Entry, most: number): Promise<Bytes>;
 }
 
@@ -39,6 +45,8 @@ const END = 0x06054b50;
 const END_LENGTH = 22;
 /** The remark a zip may end with. */
 const MOST_REMARK = 65_535;
+const END64 = 0x06064b50;
+const END64_LENGTH = 56;
 const END64_PLACE = 0x07064b50;
 const END64_PLACE_LENGTH = 20;
 const ENTRY = 0x02014b50;
@@ -48,7 +56,7 @@ const SIGNATURE = 0x05054b50;
 const HEAD_LENGTH = 30;
 /** Of the list of all entries. */
 const MOST_LIST = 16 * 1024 * 1024;
-const FULL32 = 0xffffffff;
+const [FULL16, FULL32] = [0xffff, 0xffffffff];
 const STORED = 0;
 const DEFLATED = 8;
 
@@ -58,7 +66,22 @@ const view = (bytes: Bytes): DataView =>
 interface List {
   readonly at: number;
   readonly length: number;
+  /** Bytes of something else in front, which its numbers do not count: a program that unpacks it. */
+  readonly before: number;
 }
+
+/** Of a large one the numbers stand in a record of their own, and where that is before the last one. */
+const listOfLarge = async (source: Parts, said: number, place: number): Promise<List> => {
+  for (const at of [said, place - END64_LENGTH]) {
+    const record = await source.read(at, END64_LENGTH);
+    const data = view(record);
+    if (record.length < END64_LENGTH || data.getUint32(0, true) !== END64) continue;
+    const before = at - said;
+    const length = Number(data.getBigUint64(40, true));
+    return { at: Number(data.getBigUint64(48, true)) + before, length, before };
+  }
+  throw because('broken');
+};
 
 const listOf = async (source: Parts): Promise<List> => {
   const size = await source.size();
@@ -66,22 +89,29 @@ const listOf = async (source: Parts): Promise<List> => {
   const from = Math.max(0, size - END64_PLACE_LENGTH - END_LENGTH - MOST_REMARK);
   const tail = await source.read(from, size - from);
   const data = view(tail);
+  // Zeros are what a tape or a disk is filled up with.
+  let last = tail.length;
+  while (last > 0 && tail[last - 1] === 0) last -= 1;
+  let moved: List | undefined;
   for (let end = tail.length - END_LENGTH; end >= 0; end -= 1) {
+    if (data.getUint32(end, true) !== END) continue;
     // Its remark ends where the file does, and its list where it begins: a remark can hold the same
     // sign, or all of another zip.
-    const remark = tail.length - end - END_LENGTH;
-    if (data.getUint32(end, true) !== END || data.getUint16(end + 20, true) !== remark) continue;
+    const after = end + END_LENGTH + data.getUint16(end + 20, true);
+    if (after > tail.length || after < last) continue;
+    // Of several files the others are not here.
+    if (![0, FULL16].includes(data.getUint16(end + 4, true))) continue;
     const [length, at] = [data.getUint32(end + 12, true), data.getUint32(end + 16, true)];
-    if (at + length === from + end) return { at, length };
+    const before = from + end - at - length;
+    if (before === 0) return { at, length, before };
     const place = end - END64_PLACE_LENGTH;
-    if (place < 0 || data.getUint32(place, true) !== END64_PLACE) continue;
-    const large = view(await source.read(Number(data.getBigUint64(place + 8, true)), 56));
-    return {
-      length: Number(large.getBigUint64(40, true)),
-      at: Number(large.getBigUint64(48, true)),
-    };
+    if (place >= 0 && data.getUint32(place, true) === END64_PLACE) {
+      return listOfLarge(source, Number(data.getBigUint64(place + 8, true)), from + place);
+    }
+    if (before > 0 && length > 0) moved ??= { at: at + before, length, before };
   }
-  throw because('broken');
+  if (moved === undefined) throw because('broken');
+  return moved;
 };
 
 /** What stands under this number in the extra fields of an entry. */
@@ -136,8 +166,8 @@ const nameIn = (bytes: Bytes, flags: number, extra: Bytes): string => {
   }
 };
 
-/** `length` is what is said of the list; of a long one fewer bytes are there. */
-const readList = (bytes: Bytes, length: number): Pick<Zip, 'entries' | 'isCut'> => {
+/** Of a long list fewer bytes are there than `length`. */
+const readList = (bytes: Bytes, { length, before }: List): Pick<Zip, 'entries' | 'isCut'> => {
   const data = view(bytes);
   const entries: Entry[] = [];
   let at = 0;
@@ -160,7 +190,8 @@ const readList = (bytes: Bytes, length: number): Pick<Zip, 'entries' | 'isCut'> 
       packed,
       method: data.getUint16(at + 10, true),
       isLocked: (flags & 1) !== 0,
-      at: head,
+      sum: data.getUint32(at + 16, true),
+      at: head + before,
     });
     at = next;
   }
@@ -175,6 +206,7 @@ export const unpacked = async (
   packed: Bytes,
   format: CompressionFormat,
   most: number,
+  onPiece?: (piece: Uint8Array) => void,
 ): Promise<Bytes> => {
   const stream = new Blob([packed]).stream().pipeThrough(new DecompressionStream(format));
   const pieces: Uint8Array[] = [];
@@ -188,6 +220,7 @@ export const unpacked = async (
       await reader.cancel();
       throw because('tooBig', { most: `${Math.round(most / 1024 ** 2)} MB` });
     }
+    onPiece?.(value);
     pieces.push(value);
   }
   const out = new Uint8Array(length);
@@ -200,8 +233,9 @@ export const unpacked = async (
 };
 
 export const openZip = async (source: Parts): Promise<Zip> => {
-  const { at, length } = await listOf(source);
-  const { entries, isCut } = readList(await source.read(at, Math.min(length, MOST_LIST)), length);
+  const list = await listOf(source);
+  const { at, length } = list;
+  const { entries, isCut } = readList(await source.read(at, Math.min(length, MOST_LIST)), list);
   if (length > 0 && entries.length === 0) throw because('broken');
   return {
     entries,
@@ -212,9 +246,16 @@ export const openZip = async (source: Parts): Promise<Zip> => {
       const start = entry.at + HEAD_LENGTH + head.getUint16(26, true) + head.getUint16(28, true);
       if (entry.packed > most) throw because('tooBig', { most: `${most / 1024 ** 2} MB` });
       const packed = await source.read(start, entry.packed);
-      if (entry.method === STORED) return packed;
-      if (entry.method !== DEFLATED) throw because('broken');
-      return unpacked(packed, 'deflate-raw', most);
+      if (entry.method !== STORED && entry.method !== DEFLATED) throw because('broken');
+      let sum = 0;
+      const add = (piece: Uint8Array): void => {
+        sum = sumOf(piece, sum);
+      };
+      const isPacked = entry.method === DEFLATED;
+      const bytes = isPacked ? await unpacked(packed, 'deflate-raw', most, add) : packed;
+      if (!isPacked) add(packed);
+      if (sum !== entry.sum) throw because('broken');
+      return bytes;
     },
   };
 };
@@ -225,9 +266,9 @@ const SUMS = Int32Array.from({ length: 256 }, (_, byte) => {
   for (let bit = 0; bit < 8; bit += 1) sum = sum & 1 ? (sum >>> 1) ^ 0xedb88320 : sum >>> 1;
   return sum;
 });
-/** CRC-32, as every zip has it of each file. */
-const sumOf = (bytes: Uint8Array): number => {
-  let sum = -1;
+/** CRC-32, as every zip has it of each file; `before` is that of what stands in front of these. */
+export const sumOf = (bytes: Uint8Array, before = 0): number => {
+  let sum = ~before;
   for (let at = 0; at < bytes.length; at += 1) {
     sum = (sum >>> 8) ^ (SUMS[(sum ^ (bytes[at] ?? 0)) & 255] ?? 0);
   }

@@ -27,13 +27,17 @@ const file = made(
 );
 
 /** The pages of a table, of one kind. */
-const pagesOf = (table: string, kind: 'internal' | 'leaf' | 'overflow'): readonly number[] => {
-  using db = Database.deserialize(file);
+const pagesIn = (db: Database, table: string, kind: string): readonly number[] => {
   const query = 'SELECT pageno FROM dbstat WHERE name = ? AND pagetype = ? ORDER BY path';
   return db
     .query(query)
     .values(table, kind)
     .map(([page]) => Number(page));
+};
+
+const pagesOf = (table: string, kind: string): readonly number[] => {
+  using db = Database.deserialize(file);
+  return pagesIn(db, table, kind);
 };
 const [root = 0, inner = 0] = pagesOf('t', 'internal');
 const leaves = pagesOf('t', 'leaf');
@@ -133,6 +137,123 @@ test('a long value that leads to itself, or ends too early, is refused', async (
     const bytes = changed((data, start) => data.setUint32(start(second), next));
     expect([next, await whyOf(bytes, 'long')]).toEqual([next, 'broken']);
   }
+});
+
+type Order = (chain: readonly number[]) => readonly number[];
+
+/** A long value whose pages stand at these places, each after the other, and no longer where they were. */
+const rechained = (bytes: Uint8Array, table: string, orderOf: Order): Uint8Array => {
+  using db = Database.deserialize(bytes);
+  const chain = pagesIn(db, table, 'overflow');
+  const order = orderOf(chain);
+  const out = new Uint8Array(bytes);
+  const data = new DataView(out.buffer);
+  for (const [at, page] of order.entries()) {
+    const from = ((chain[at] ?? 0) - 1) * SIZE;
+    out.set(bytes.subarray(from, from + SIZE), (page - 1) * SIZE);
+    data.setUint32((page - 1) * SIZE, order[at + 1] ?? 0);
+  }
+  // Only the row itself still leads to the page that was the first.
+  const [was = 0, now = 0] = [chain[0], order[0]];
+  const places = pagesIn(db, table, 'leaf')
+    .flatMap((page) => Array.from({ length: SIZE - 3 }, (_, at) => (page - 1) * SIZE + at))
+    .filter((at) => data.getUint32(at) === was);
+  expect(places.length).toBe(1);
+  data.setUint32(places[0] ?? 0, now);
+  return out;
+};
+const turned: Order = (chain) => chain.toReversed();
+
+test('a long value whose pages stand from the last to the first is read, in few requests', async () => {
+  const text = "'a' || replace(hex(zeroblob(4000)), '00', 'xyz ')";
+  const plain = made(
+    `PRAGMA page_size = ${SIZE}`,
+    `CREATE TABLE t (a, b)`,
+    `INSERT INTO t VALUES (${text}, 7)`,
+  );
+  const bytes = rechained(plain, 't', turned);
+  using db = Database.deserialize(bytes);
+  expect(db.query('SELECT length(a) AS n FROM t').get()).toEqual({ n: 16_001 });
+  const { open, asked } = await reading(bytes);
+  const table = await open('t');
+  const [before, [row]] = [asked.length, await allOf(table)];
+  expect(asked.length - before).toBeLessThan(3);
+  expect(row?.map(({ text }) => text.length)).toEqual([10_000, 1]);
+  expect(row?.[0]?.text).toEndWith('xyz xyz');
+});
+
+const remark = 'x'.repeat(200_000);
+const statement = made(`PRAGMA page_size = ${SIZE}`, `CREATE TABLE t (a /* ${remark} */, b)`);
+
+test('a long statement is read page after page, and not for each of them anew', async () => {
+  const opened = async (bytes: Uint8Array) => {
+    using db = Database.deserialize(bytes);
+    expect(db.query('SELECT length(sql) AS n FROM sqlite_schema').get()).toEqual({ n: 200_028 });
+    const { open, asked } = await reading(bytes);
+    const before = asked.length;
+    const { columns } = await open('t');
+    return { columns, requests: asked.length - before };
+  };
+  const back = await opened(rechained(statement, 'sqlite_schema', turned));
+  expect(back.columns).toEqual(['a', 'b']);
+  expect(back.requests).toBeLessThan(20);
+
+  // Of one that is longer than that nobody guesses the end, also where the beginning says enough.
+  const longer = made(`CREATE TABLE t (a ANY) /* ${remark}${remark} */ STRICT`);
+  expect((await (await reading(longer)).open('t')).columns).toEqual(['rowid']);
+});
+
+test('of a row in pieces all over the file the beginning is there, after not too many requests', async () => {
+  const text = `substr(replace(hex(zeroblob(5000)), '0', 'x'), 1, 10000)`;
+  const plain = made(
+    `PRAGMA page_size = ${SIZE}`,
+    'CREATE TABLE t (a, b, c, d, e, f)',
+    `INSERT INTO t VALUES (${text}, ${text}, ${text}, ${text}, 7, NULL)`,
+    'CREATE TABLE far (a)',
+    'INSERT INTO far VALUES (zeroblob(20000000))',
+  );
+  using db = Database.deserialize(plain);
+  const others = pagesIn(db, 'far', 'overflow');
+  // So far from each other that none comes with another one.
+  const { open, asked } = await reading(
+    rechained(plain, 't', (chain) =>
+      chain.map((_, at) => others[(at * 7919) % others.length] ?? 0),
+    ),
+  );
+  const table = await open('t');
+  const before = asked.length;
+  const [row] = await allOf(table);
+  expect(asked.length - before).toBeLessThan(45);
+  const [a, b, c, ...rest] = row ?? [];
+  expect([a?.text.length, a?.isCut, b?.text.length]).toEqual([10_000, undefined, 10_000]);
+  expect([c?.isCut, (c?.text.length ?? 0) > 0, (c?.text.length ?? 0) < 10_000]).toEqual([
+    true,
+    true,
+    true,
+  ]);
+  const far = 'Not read: too much has to be read before it';
+  expect(rest.map(({ text }) => text)).toEqual([far, far, 'NULL']);
+});
+
+test('a long statement in pieces is given up, and the rows are there', async () => {
+  const plain = made(
+    `PRAGMA page_size = ${SIZE}`,
+    `CREATE TABLE t (a /* ${remark} */, b)`,
+    "INSERT INTO t VALUES (1, 'x')",
+    'CREATE TABLE far (a)',
+    'INSERT INTO far VALUES (zeroblob(20000000))',
+  );
+  using db = Database.deserialize(plain);
+  const others = pagesIn(db, 'far', 'overflow');
+  const { open, asked } = await reading(
+    rechained(plain, 'sqlite_schema', (chain) =>
+      chain.map((_, at) => others[(at * 7919) % others.length] ?? 0),
+    ),
+  );
+  const before = asked.length;
+  const table = await open('t');
+  expect(asked.length - before).toBeLessThan(45);
+  expect([table.columns, await textsOf(table)]).toEqual([['rowid', '1', '2'], [['1', '1', 'x']]]);
 });
 
 test('a row that says it is larger than the file, or of a kind that is none, is refused', async () => {

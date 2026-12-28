@@ -6,8 +6,9 @@ import type { Cell, Row, Table } from '../../grid/book';
 import type { LookTranslator } from '../../say';
 import type { Still } from '../../still';
 import { daysOf } from './date';
-import { type Format, general } from './format';
-import { MOST_LOOKS, seen } from './words';
+import { general } from './format';
+import { Turns } from './turns';
+import { type Look, MOST_LOOKS, seen } from './words';
 import { readXml, type Tag } from './xml';
 
 /** As many as Excel has: further out nothing can stand. */
@@ -19,10 +20,13 @@ const [MOST_ROWS, MOST_COLUMNS] = [1_048_576, 16_384];
 export const MOST_CELLS = 3_000_000;
 /** Rows that merged areas go through, and cells in them: some tenths of a second. */
 const MOST_MERGED = 20_000_000;
+/** Cells that are made before the clock is looked at. A pattern of the longest takes 0.1 ms to read. */
+const AT_ONCE = 64;
 
 export interface Shared {
+  /** As they are shown. */
   readonly texts: readonly string[];
-  readonly looks: readonly Format[];
+  readonly looks: readonly Look[];
   readonly is1904: boolean;
   readonly still: Still;
   readonly t: LookTranslator;
@@ -84,7 +88,7 @@ class Cells {
   /** Of these it is not known where they stand, and once there is a table, what stands in them. */
   lost = 0;
 
-  constructor(private readonly looks: readonly Format[]) {}
+  constructor(private readonly shared: Shared) {}
 
   add(column: number, look: number, value: string | number | undefined): void {
     if (this.#more || value === '') return;
@@ -99,7 +103,7 @@ class Cells {
       return;
     }
     const isNumber = typeof value === 'number';
-    const known = this.looks[look] === undefined ? MOST_LOOKS : look;
+    const known = this.shared.looks[look] === undefined ? MOST_LOOKS : look;
     this.#places[this.#count] = (isNumber ? 0 : TEXT) | (column << 16) | known;
     if (isNumber) this.#values[this.#count] = value;
     else this.#values[this.#count] = value === undefined ? -1 : this.#words.push(value) - 1;
@@ -154,8 +158,7 @@ class Cells {
       columns: Array.from({ length: width }, (_, column) => nameOf(column)),
       size,
       more: this.#more,
-      rows: async (from, to) =>
-        Array.from({ length: Math.max(0, to - from) }, (_, nth) => this.#row(from + nth)),
+      rows: (from, to) => this.#rows(from, to),
     };
   }
 
@@ -164,23 +167,29 @@ class Cells {
     return (this.#places[at] ?? 0) & TEXT ? this.#words[value] : value;
   }
 
-  #row(row: number): Row {
-    const cells: Cell[] = [];
-    const to = this.#to[row] ?? 0;
-    for (let at = this.#from[row] ?? 0; at < to; at += 1) {
-      const value = this.#valueAt(at);
-      if (value === '') continue;
-      const place = this.#places[at] ?? 0;
-      while (cells.length < columnIn(place)) cells.push(NOTHING);
-      cells[columnIn(place)] = this.#cell(value, place & 0xffff);
+  async #rows(first: number, end: number): Promise<readonly Row[]> {
+    const turns = new Turns(this.shared.still);
+    const rows: Row[] = [];
+    for (let row = first; row < end; row += 1) {
+      const cells: Cell[] = [];
+      const to = this.#to[row] ?? 0;
+      for (let at = this.#from[row] ?? 0; at < to; at += 1) {
+        if (at % AT_ONCE === 0 && turns.isDue) await turns.take();
+        const value = this.#valueAt(at);
+        if (value === '') continue;
+        const place = this.#places[at] ?? 0;
+        while (cells.length < columnIn(place)) cells.push(NOTHING);
+        cells[columnIn(place)] = this.#cell(value, place & 0xffff);
+      }
+      rows.push(cells);
     }
-    return cells;
+    return rows;
   }
 
   #cell(value: string | number | undefined, look: number): Cell {
     if (value === undefined) return { text: '', is: 'none' };
-    if (typeof value === 'string') return { text: seen(value) };
-    const format = this.looks[look];
+    if (typeof value === 'string') return { text: value };
+    const format = this.shared.looks[look]?.();
     if (format?.isText) return { text: general(value) };
     return { text: seen(format?.show(value) ?? general(value)), is: 'number' };
   }
@@ -196,26 +205,26 @@ const keptOf = (
   look: number,
   { texts, looks, is1904 }: Shared,
 ): string | number | undefined => {
-  if (said === '') return '';
+  if (said.trim() === '') return ['str', 'inlineStr'].includes(type ?? '') ? seen(said) : '';
   switch (type) {
     case undefined:
     case 'n': {
       const number = Number(said);
-      return Number.isFinite(number) ? number : said;
+      return Number.isFinite(number) ? number : seen(said);
     }
     case 's':
       return texts[Number(said)];
     case 'b':
       return ['1', 'true'].includes(said) ? 'TRUE' : 'FALSE';
     case 'd':
-      return (looks[look]?.isDate ? daysOf(said, is1904) : undefined) ?? said;
+      return (looks[look]?.().isDate ? daysOf(said, is1904) : undefined) ?? seen(said);
     default:
-      return said;
+      return seen(said);
   }
 };
 
 export const readSheet = async (part: string, shared: Shared): Promise<Table> => {
-  const cells = new Cells(shared.looks);
+  const cells = new Cells(shared);
   let [row, column, look] = [-1, -1, 0];
   let type: string | undefined;
   let said = '';

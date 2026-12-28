@@ -15,10 +15,10 @@ import {
 } from '../../../../../test/database-file';
 import { realOf } from './cells';
 
-const isRead = async (bytes: Uint8Array): Promise<number> => {
+const isRead = async (bytes: Uint8Array, note?: string): Promise<number> => {
   using db = Database.deserialize(bytes);
   // Not without waiting: the database is closed at the end of this.
-  return await isAlike(bytes, db);
+  return await isAlike(bytes, db, note);
 };
 
 test('a file that is damaged or locked is refused, and one that only begins like SQLite', async () => {
@@ -87,7 +87,8 @@ test('every kind of value is what SQLite reads, and no digit of a large number i
   const [zeros] = await table.rows(rows.length - 1, rows.length);
   expect(zeros?.[1]).toEqual({
     is: 'bytes',
-    text: `3kB: ${Array.from({ length: 16 }, () => '00').join(' ')} …`,
+    text: `3kB: ${Array.from({ length: 16 }, () => '00').join(' ')}`,
+    isCut: true,
   });
 });
 
@@ -160,30 +161,49 @@ test('what an extension keeps for itself at the end of each page is no part of a
   }
 });
 
-test('a long text is cut and says so, and what stands far behind one is not read', async () => {
+test('of a long text only the beginning comes, and what stands far behind one does not', async () => {
   const long = (letters: number): string => `replace(hex(zeroblob(${letters / 2})), '0', 'é')`;
-  const bytes = made(
-    'CREATE TABLE t (a TEXT, b BLOB, c INTEGER, d TEXT)',
-    `INSERT INTO t VALUES (${long(4500)}, x'01', 1, 'x')`,
-    `INSERT INTO t VALUES (${long(5000)}, x'01', 2, 'x')`,
-    `INSERT INTO t VALUES ('a', zeroblob(70000), 3, 'x')`,
-    `INSERT INTO t VALUES ('a' || ${long(5000)}, NULL, 4, 'x')`,
+  const { open, asked } = await reading(
+    made(
+      'CREATE TABLE t (a TEXT, b BLOB, c INTEGER, d TEXT, e)',
+      `INSERT INTO t VALUES (${long(5000)}, x'01', 2, 'x', 7)`,
+      `INSERT INTO t VALUES (${long(5002)}, x'01', 2, 'x', 7)`,
+      `INSERT INTO t VALUES ('a' || ${long(5000)}, x'01', 2, 'x', 7)`,
+      `INSERT INTO t VALUES ('a', zeroblob(70000), 3, 'x', NULL)`,
+    ),
   );
-  const { open, asked } = await reading(bytes);
   const table = await open('t');
   const before = asked.length;
-  const [fits, cut, far, half] = await textsOf(table);
-  expect(fits).toEqual(['é'.repeat(4500), '1B: 01', '1', 'x']);
-  expect(cut).toEqual([`${'é'.repeat(4500)}… (10kB in all)`, '1B: 01', '2', 'x']);
-  const words = 'Not read: too much stands before it in its row';
-  expect(far).toEqual(['a', `68kB: ${'00 '.repeat(16)}…`, words, words]);
+  const [fits, cut, half, far] = await allOf(table);
+  expect(fits?.[0]).toEqual({ text: 'é'.repeat(5000) });
+  // Nothing but the text: it can be copied.
+  expect(cut?.[0]).toEqual({ text: 'é'.repeat(5000), isCut: true });
   // In the middle of a letter, which is left out.
-  expect(half?.[0]).toBe(`a${'é'.repeat(4499)}… (10kB in all)`);
+  expect(half?.[0]).toEqual({ text: `a${'é'.repeat(4999)}`, isCut: true });
+  expect(cut?.slice(1).map(({ text }) => text)).toEqual(['1B: 01', '2', 'x', '7']);
+  const words = 'Not read: too much has to be read before it';
+  expect(far).toEqual([
+    { text: 'a' },
+    { is: 'bytes', text: `68kB: ${'00 '.repeat(16)}`.trim(), isCut: true },
+    ...[words, words].map((text) => ({ is: 'none' as const, text })),
+    // That there is nothing stands at the beginning of the row.
+    { is: 'none', text: 'NULL' },
+  ]);
   expect(asked.length - before).toBeLessThan(3);
 });
 
+test('nothing is read of a long value for the sake of one that is nothing', async () => {
+  const { open, asked } = await reading(
+    made('CREATE TABLE t (a, b)', 'INSERT INTO t VALUES (zeroblob(60000), NULL)'),
+  );
+  const table = await open('t');
+  const before = asked.length;
+  expect((await textsOf(table))[0]?.[1]).toBe('NULL');
+  expect(asked.length).toBe(before);
+});
+
 test('columns that were added later have their default in the rows from before', async () => {
-  const types = ['', 'TEXT', 'INTEGER', 'REAL', 'NUMERIC', 'BLOB'];
+  const types = ['', 'TEXT', 'INTEGER', 'REAL', 'NUMERIC', 'BLOB', 'ANY'];
   const defaults = [
     ...['5', '-5', '+5', '5.0', '1.50', '-1.50', '.5', '5.', '1e3', '1e30', '0x1F', '1_000', '007'],
     ...["'5'", "'5.0'", "' 7 '", "'abc'", "''", "'1e3'", "'it''s'", "x'4142'", 'NULL', 'true'],
@@ -193,6 +213,12 @@ test('columns that were added later have their default in the rows from before',
       '-9223372036854775808',
       '0xFFFFFFFFFFFFFFFF',
       '12345678901234567890',
+      '-9223372036854775809',
+      "'\u00a05'",
+      "'\t5\n'",
+      "'9223372036854775807 '",
+      '0.0',
+      '1e400',
     ],
   ];
   const bytes = made(
@@ -206,6 +232,14 @@ test('columns that were added later have their default in the rows from before',
     ]),
   );
   expect(await isRead(bytes)).toBe(types.length);
+
+  // In a strict table a column of any kind has each value as it was written.
+  const strict = made(
+    'CREATE TABLE t (a ANY, b INTEGER) STRICT',
+    'INSERT INTO t VALUES (1, 1)',
+    ...defaults.map((value, own) => `ALTER TABLE t ADD COLUMN "c${own}" any DEFAULT ${value}`),
+  );
+  expect(await isRead(strict)).toBe(1);
 
   const { open } = await reading(
     made(
@@ -254,8 +288,8 @@ test('letters of two bytes, from either end', async () => {
     expect(names).toEqual(['täble 漢']);
     const table = await open('täble 漢');
     expect(table.columns).toEqual(['cölumn']);
-    const cut = `${'é'.repeat(4500)}… (16kB in all)`;
-    expect(await textsOf(table)).toEqual([['aé漢😀'], [cut]]);
+    const cut = { text: 'é'.repeat(5000), isCut: true };
+    expect(await allOf(table)).toEqual([[{ text: 'aé漢😀' }], [cut]]);
   }
 });
 
@@ -276,8 +310,13 @@ test('views and virtual tables have no rows; what an index keeps for itself come
     ...['docs_config', 'docs_data', 'docs_docsize', 'docs_idx'],
     ...['places_node', 'places_parent', 'places_rowid', 'sqlite_sequence'],
   ]);
-  expect(await isRead(bytes)).toBe(names.length);
-  expect((await reading(made('CREATE VIEW v AS SELECT 1'))).names).toEqual([]);
+  const note = (what: string): string =>
+    `Not shown here: ${what}. The file has no rows of them: only SQLite can work those out.`;
+  // Once, and not over each table.
+  expect(await isRead(bytes, note('1 view and 2 virtual tables'))).toBe(names.length);
+  const views = await reading(made('CREATE VIEW v AS SELECT 1', 'CREATE VIEW w AS SELECT 1'));
+  const table = await views.book[0]?.open();
+  expect([views.book.length, table?.size, table?.note]).toEqual([1, 0, note('2 views')]);
 });
 
 test('of a computed column it says how; a stored one is read', async () => {

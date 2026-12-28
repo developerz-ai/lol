@@ -2,7 +2,6 @@
 // text node; what would have to run to be seen, HTML and scripts, is named and not shown.
 import { parseMarkdown } from '@ultimat3/ui';
 import { decimal } from '../../../parts/format';
-import { asSeen } from '../../../parts/from-relay';
 import { dataType } from '../data';
 import { make } from '../dom';
 import { Paper } from '../markdown/paper';
@@ -10,17 +9,20 @@ import type { Wanted } from '../markdown/pictures';
 import type { Stage } from '../viewer';
 import { apart } from './apart';
 import { type Cell, cellIn, type Loose, looseIn, type Output, textIn } from './book';
+import { clean } from './clean';
 import { attachmentAt, pictureAtData, pictureIn } from './held';
 import { jsonIn } from './json';
 import { printed } from './print';
-import { type Field, type Rows, rowsIn } from './rows';
+import { type Field, hasTable, type Rows, rowsIn } from './rows';
 
 /** Letters of all that is shown at first. After them the notebook ends with a line that says so. */
 const MOST_LETTERS = 2_000_000;
 /** An element is as much as so many: a browser lays out a hundred thousand of them in two seconds. */
 const ELEMENT = 20;
-/** What is around each cell and each output. */
+/** What is around each cell and each output, whatever is in it. */
 const EACH = 10 * ELEMENT;
+/** Letters gone through to find what is shown, in tables and in what was printed: a second of them. */
+const MOST_LOOKED = 8_000_000;
 /** A cell with more than that was written by a machine: it is shown as it is, and folded. */
 const LONGEST = 60_000;
 /** Lines and letters of an output before somebody asks for the rest, and then. */
@@ -64,6 +66,7 @@ export class Sheet {
   /** Of the cell that is drawn now. */
   #attachments: Loose = {};
   #room = MOST_LETTERS;
+  #sight = MOST_LOOKED;
   #isFull = false;
 
   constructor(
@@ -80,7 +83,7 @@ export class Sheet {
   draw(cells: readonly unknown[]): readonly HTMLElement[] {
     const drawn: HTMLElement[] = [];
     for (const value of cells) {
-      if (this.#isFull) break;
+      if (!this.#fits(EACH)) break;
       const cell = cellIn(value);
       if (cell.is === 'code') drawn.push(...this.#code(cell));
       else if (cell.is === 'raw') drawn.push(...this.#raw(cell.text));
@@ -94,7 +97,7 @@ export class Sheet {
 
   /** Whether there is room for so much more. After the first for which there is none nothing is drawn. */
   #fits(letters: number): boolean {
-    this.#room -= letters + EACH;
+    this.#room -= letters;
     this.#isFull ||= this.#room < 0;
     return !this.#isFull;
   }
@@ -120,10 +123,10 @@ export class Sheet {
   }
 
   #markdown(written: string): readonly HTMLElement[] {
-    if (written.trim() === '') return [];
-    const { text, letters, back } = apart(written);
-    if (letters > LONGEST) return this.#raw(written);
-    if (!this.#fits(letters)) return [];
+    const own = apart(written, LONGEST);
+    if (own === undefined) return this.#raw(written);
+    const { text, letters, back } = own;
+    if (text.trim() === '' || !this.#fits(letters)) return [];
     const blocks = this.#paper.blocks(back(parseMarkdown(text)));
     return [this.#counted(make('div', 'written', blocks))];
   }
@@ -135,7 +138,11 @@ export class Sheet {
 
   #code({ text, run, outputs }: Cell): readonly HTMLElement[] {
     const said = this.#said(text);
-    const came = outputs.flatMap((output) => this.#output(output));
+    const came: HTMLElement[] = [];
+    for (const output of outputs) {
+      if (!this.#fits(EACH)) break;
+      came.push(...this.#output(output));
+    }
     if (said.length + came.length === 0) return [];
     const parts = came.length === 0 ? said : [...said, make('div', 'came', came)];
     const number = make('span', 'run', [`[${run ?? ' '}]`]);
@@ -143,14 +150,14 @@ export class Sheet {
   }
 
   /** The code itself. */
-  #said(text: string): readonly HTMLElement[] {
-    if (text.length > LONGEST) return this.#print(text);
+  #said(source: string): readonly HTMLElement[] {
+    if (source.length > LONGEST) return this.#print(source);
+    const text = clean(source);
     if (text.trim() === '' || !this.#fits(text.length)) return [];
     return [this.#counted(this.#paper.code(text, this.ending))];
   }
 
   #output(output: Output): readonly HTMLElement[] {
-    if (this.#isFull) return [];
     const { t } = this.stage;
     if (output.is === 'data') return this.#data(output.data, output.metadata);
     if (output.is === 'printed') {
@@ -170,6 +177,8 @@ export class Sheet {
   /** What was printed, folded where it is long. */
   #print(text: string): readonly HTMLElement[] {
     const first = printed(text, ...FOLDED);
+    this.#sight -= first.looked;
+    if (this.#sight < 0) this.#isFull = true;
     if (first.isAll && first.text.trim() === '') return [];
     if (!this.#fits(first.text.length)) return [];
     const pre = make('pre', 'print', [first.text]);
@@ -203,9 +212,9 @@ export class Sheet {
     const plain = textIn(data['text/plain']);
     const picture = this.#picture(data, metadata, plain);
     if (picture !== undefined) return picture;
-    const rows = rowsIn(textIn(data['text/html']));
+    const rows = this.#rows(textIn(data['text/html']));
     if (rows !== undefined) return this.#table(rows);
-    const markdown = asSeen(textIn(data['text/markdown']));
+    const markdown = textIn(data['text/markdown']);
     if (markdown.trim() !== '') {
       this.#attachments = {};
       return this.#markdown(markdown);
@@ -218,18 +227,24 @@ export class Sheet {
     }
     const formula = textIn(data['text/latex']);
     if (formula.trim() !== '') return this.#print(formula);
-    if (other === undefined || !this.#fits(0)) return [];
-    const kind = Object.hasOwn(KINDS, other) ? KINDS[other] : asSeen(other.slice(0, MOST_ALT));
-    return [this.#note(this.stage.t('look.notebook.notShown', { kind: kind ?? other }))];
+    if (other === undefined) return [];
+    const kind = (Object.hasOwn(KINDS, other) && KINDS[other]) || clean(other.slice(0, MOST_ALT));
+    return [this.#note(this.stage.t('look.notebook.notShown', { kind }))];
+  }
+
+  /** The table in it, when there is one and still time to look for it. */
+  #rows(html: string): Rows | undefined {
+    if (!hasTable(html) || html.length > this.#sight) return undefined;
+    this.#sight -= html.length;
+    return rowsIn(html);
   }
 
   #picture(data: Loose, metadata: Loose, plain: string): readonly HTMLElement[] | undefined {
     const { signal, t } = this.stage;
     const picture = pictureIn(data, signal);
     if (picture === undefined) return undefined;
-    if (!this.#fits(0)) return [];
     const image = make('img', 'plot');
-    image.alt = asSeen(plain.slice(0, MOST_ALT)).trim() || t('look.type.image');
+    image.alt = clean(plain.slice(0, MOST_ALT)).trim() || t('look.type.image');
     // Drawn with more dots than it is wide, for a fine screen.
     const { width } = looseIn(metadata[picture.type]);
     if (typeof width === 'number' && width >= 1) image.width = Math.min(WIDEST, Math.round(width));

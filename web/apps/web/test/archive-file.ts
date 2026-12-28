@@ -1,5 +1,6 @@
 // For the tests: tars put together head by head, with every kind of entry, also those no program writes;
-// and an archive on a page that is none, as somebody sees it.
+// a browser that unpacks as browsers do; and an archive on a page that is none, as somebody sees it.
+import { gunzipSync } from 'node:zlib';
 import { expect } from '@ultimat3/testing';
 import { archive } from '../app/deck/files/look/archive/archive';
 import type { Bytes } from '../app/deck/files/look/source';
@@ -66,6 +67,47 @@ export const record = (key: string, value: string): string => {
   let length = rest + 1;
   while (String(length).length + rest !== length) length = String(length).length + rest;
   return `${length} ${key}=${value}\n`;
+};
+
+/**
+ * Bun unpacks every member of a gzip in one go. A browser stops at the first byte behind the one it began
+ * with, and what it had unpacked of that same part is lost. This does so, for these members.
+ */
+export const asBrowser = (...members: readonly Uint8Array[]): Disposable & { began: number } => {
+  const own = globalThis.DecompressionStream;
+  const made = {
+    began: 0,
+    [Symbol.dispose]: () => {
+      globalThis.DecompressionStream = own;
+    },
+  };
+  const unpacker = () => {
+    made.began += 1;
+    /** Those that begin with what came until now. */
+    let left = members.map((each) => Buffer.from(each));
+    let fed = 0;
+    return new TransformStream<Uint8Array, Uint8Array>({
+      // What it refuses, it refuses as a browser does: the write fails, and with it the stream.
+      transform: async (chunk, into) => {
+        left = left.filter((each) => each.subarray(fed, fed + chunk.length).equals(chunk));
+        fed += chunk.length;
+        if (left.length === 0) {
+          return Promise.reject(new TypeError('Junk found after end of data.'));
+        }
+        const member = left.find(({ length }) => length === fed);
+        if (member !== undefined) into.enqueue(new Uint8Array(gunzipSync(member)));
+      },
+      flush: async () => {
+        const isWhole = left.some(({ length }) => length === fed);
+        if (!isWhole) return Promise.reject(new TypeError('Compressed input was truncated.'));
+      },
+    });
+  };
+  // What a function gives back is what `new` gives.
+  globalThis.DecompressionStream = function unpacks() {
+    return unpacker();
+  } as never;
+  return made;
 };
 
 /** Rows of what is in sight: folders with their sign, and everything under those that are open. */

@@ -2,11 +2,12 @@
 // while it is read.
 import { gzipSync } from 'node:zlib';
 import { expect, test } from '@ultimat3/testing';
-import { bytesOf } from '../../../../../test/archive-file';
+import { asBrowser, bytesOf, joined } from '../../../../../test/archive-file';
 import { because, toldIn } from '../errors';
 import type { Bytes } from '../source';
 import { here, type Parts } from '../zip';
-import { firstOf, kept, PackedTape, piecesOf, type Unpacking } from './tape';
+import { kept, PackedTape, piecesOf, type Unpacking } from './packed';
+import { firstOf } from './tape';
 
 const never = new AbortController().signal;
 const tapeOf = (packed: Uint8Array, how: Partial<Unpacking> = {}) =>
@@ -148,6 +149,73 @@ test('what came once is there for all who go through it, at the same time too', 
   for (const got of await Promise.all([through(), through(), through()])) expect(got).toEqual(all);
   expect(await through()).toEqual(all);
   expect(asked).toBe(3);
+});
+
+const members = ['one\n', lines(3000), '', 'two\n', lines(500)].map((each) => gzipSync(each));
+const inAll = `one\n${lines(3000)}two\n${lines(500)}`;
+
+test('a gzip that is several, one behind the other, is all of them', async () => {
+  using browser = asBrowser(...members);
+  const got = await firstOf(tapeOf(joined(...members)), 1e9);
+  expect([text(got.bytes) === inAll, got.end]).toEqual([true, 'all']);
+  expect(browser.began).toBe(members.length);
+  // However they lie in the pieces that come over the line.
+  for (const at of [1, 5, 9, 10, 11, 100]) {
+    const [first = new Uint8Array(0), second = new Uint8Array(0)] = members;
+    const all = joined(first, second);
+    const pieces = piecesOf(here(all), 0, first.length + at);
+    const rest = piecesOf(here(all), first.length + at, all.length);
+    const parted = (async function* () {
+      yield* pieces;
+      yield* rest;
+    })();
+    const tape = new PackedTape(parted, { format: 'gzip', most: Infinity, signal: never });
+    expect([at, (await tape.take(1e9)).length, tape.end]).toEqual([
+      at,
+      4 + lines(3000).length,
+      'all',
+    ]);
+  }
+});
+
+test('zeros behind it are no damage, and anything else is', async () => {
+  const [one = new Uint8Array(0), , none = new Uint8Array(0)] = members;
+  for (const member of [one, none]) {
+    using _ = asBrowser(member);
+    const whole = member === one ? 'one\n' : '';
+    for (const [more, end] of [
+      [new Uint8Array(1), 'all'],
+      [new Uint8Array(100_000), 'all'],
+      [bytesOf('junk'), 'cut'],
+      [joined(new Uint8Array(100_000), bytesOf('junk')), 'cut'],
+    ] as const) {
+      const got = await firstOf(tapeOf(joined(member, more)), 1e9);
+      expect([more.length, got.end]).toEqual([more.length, end]);
+      // Behind other things the last part is lost, as a browser gives nothing of it.
+      if (end === 'all') expect(text(got.bytes)).toBe(whole);
+    }
+  }
+});
+
+test('a head that stands in what is packed begins nothing', async () => {
+  // Not made smaller, so it is in there as it is: each `.gz` in a `.tar.gz` is.
+  const inner = joined(...members, new Uint8Array(20));
+  const outer = gzipSync(inner, { level: 0 });
+  const got = await firstOf(tapeOf(outer), 1e9);
+  expect([Buffer.from(got.bytes).equals(inner), got.end]).toEqual([true, 'all']);
+  // Damaged right behind that head: it is cut, and what stands in it is not shown as if it came next.
+  using browser = asBrowser(outer.subarray(0, outer.indexOf(members[1] ?? '') + 1));
+  const cut = await firstOf(tapeOf(outer), 1e9);
+  expect([cut.end, browser.began]).toEqual(['cut', 1]);
+});
+
+test('a gzip of a million parts with nothing in them has an end', async () => {
+  const none = gzipSync('');
+  using browser = asBrowser(none);
+  const many = joined(...Array.from({ length: 21_000 }, () => none));
+  const tape = tapeOf(many);
+  expect([await tape.take(1), tape.end]).toEqual([new Uint8Array(0), 'more']);
+  expect(browser.began).toBe(20_000);
 });
 
 test('a file that ends sooner than it says ends the pieces too', async () => {

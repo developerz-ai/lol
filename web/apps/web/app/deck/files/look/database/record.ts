@@ -20,7 +20,7 @@ export interface Field {
   readonly size: number;
   readonly isCut: boolean;
 }
-/** It is so far into its row that it was not read. */
+/** Too much has to be read before it, so it was not. */
 export type Far = 'far';
 
 export interface Payload {
@@ -87,21 +87,34 @@ interface Need {
   readonly length: number;
 }
 
-/** The first `length` bytes of each. Where one goes on is known page by page; mostly it is the next. */
+/** So often it is asked where they go on, each time after the last one. The kinds of a row need fewer. */
+const MOST_STEPS = 40;
+
+/**
+ * The first `length` bytes of each. Where one goes on is known page by page; mostly it is the next. Of
+ * one that lies in pieces all over the file it can be fewer.
+ */
 const filled = async (pages: Pages, needs: readonly Need[]): Promise<readonly Bytes[]> => {
   const room = pages.usable - 4;
+  const around = (from: number, many: number): readonly number[] =>
+    Array.from({ length: many }, (_, at) => from + at).filter(
+      (number) => number > 0 && number <= pages.count,
+    );
   const all = needs.map(({ payload, length }) => {
     if (length <= payload.here.length) return { out: payload.here, got: length, next: 0, length };
     const out = new Uint8Array(length);
     out.set(payload.here);
     return { out, got: payload.here.length, next: payload.next, length, seen: new Set<number>() };
   });
-  for (;;) {
+  for (let step = 0; step < MOST_STEPS; step += 1) {
     const open = all.filter(({ got, length }) => got < length);
-    if (open.length === 0) return all.map(({ out }) => out);
+    if (open.length === 0) break;
     const near = open.flatMap(({ got, length, next }) => {
-      const more = Array.from({ length: Math.ceil((length - got) / room) }, (_, at) => next + at);
-      return more.filter((number) => number === next || number <= pages.count);
+      const left = Math.ceil((length - got) / room);
+      if (step === 0) return [next, ...around(next, left)];
+      // Pages that were free before are often taken from the last one to the first.
+      const reach = Math.min(left, pages.near);
+      return [next, ...around(next - reach, 2 * reach)];
     });
     const loaded = await pages.load(near);
     for (const one of open) {
@@ -117,6 +130,7 @@ const filled = async (pages: Pages, needs: readonly Need[]): Promise<readonly By
       }
     }
   }
+  return all.map(({ out, got, length }) => (got < length ? out.subarray(0, got) : out));
 };
 
 interface Place {
@@ -155,6 +169,13 @@ const placesOf = (kinds: Bytes, whole: number): readonly Place[] => {
 const takenOf = ({ kind, size }: Place, limits: Limits): number =>
   Math.min(size, isText(kind) ? limits.text : MOST_BYTES);
 
+/** So much of its row has to be there for it. Nothing has for what stands in the kind itself. */
+const endOf = (place: Place, limits: Limits): number => {
+  const taken = takenOf(place, limits);
+  const end = place.at + taken;
+  return taken === 0 || end > limits.row ? 0 : end;
+};
+
 const integer = (bytes: Bytes): bigint => {
   if (bytes.length === 8) return new DataView(bytes.buffer, bytes.byteOffset).getBigInt64(0);
   const [first = 0, ...more] = bytes;
@@ -187,9 +208,10 @@ const kindsOf = async (
     return { payload, length };
   });
   const all = await filled(pages, needs);
-  return needs.map(({ payload, length }, at) =>
-    placesOf((all[at] ?? payload.here).subarray(0, length), payload.size),
-  );
+  return needs.map(({ payload, length }, at) => {
+    const kinds = (all[at] ?? payload.here).subarray(0, length);
+    return placesOf(kinds, payload.size);
+  });
 };
 
 /** Values of the row that has most of them. */
@@ -202,24 +224,24 @@ export const recordsOf = async (
   limits: Limits,
 ): Promise<readonly Row[]> => {
   const all = await kindsOf(pages, payloads);
-  const isNear = (place: Place): boolean => place.at + takenOf(place, limits) <= limits.row;
   const needs = payloads.map((payload, row) => ({
     payload,
-    length: (all[row] ?? []).reduce(
-      (most, place) => (isNear(place) ? Math.max(most, place.at + takenOf(place, limits)) : most),
-      0,
-    ),
+    length: Math.max(0, ...(all[row] ?? []).map((place) => endOf(place, limits))),
   }));
   const bytes = await filled(pages, needs);
   const decoder = new TextDecoder(pages.encoding);
   return payloads.map(({ key, here }, row) => {
     const own = bytes[row] ?? here;
     const fields = (all[row] ?? []).map((place): Field | Far => {
-      if (!isNear(place)) return 'far';
+      const { kind, at, size } = place;
       const taken = takenOf(place, limits);
-      const isCut = taken < place.size;
-      const part = own.subarray(place.at, place.at + taken);
-      return { value: valueIn(place.kind, part, isCut, decoder), size: place.size, isCut };
+      const there = Math.max(0, Math.min(taken, own.length - at));
+      // Of a text and of bytes a part says something.
+      const isPart = there > 0 && kind >= FIRST_FREE;
+      if (there < taken && !isPart) return 'far';
+      const isCut = there < size;
+      const part = own.subarray(at, at + there);
+      return { value: valueIn(kind, part, isCut, decoder), size, isCut };
     });
     return { key, fields };
   });

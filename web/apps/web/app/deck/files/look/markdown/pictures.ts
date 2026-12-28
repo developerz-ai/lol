@@ -1,5 +1,6 @@
 // The pictures of a document. They are asked for when they come near, and each is kept until the window
 // is closed: so all of them together have one measure, and what has no room in it is its words.
+import { asSeen } from '../../../parts/from-relay';
 import { because } from '../errors';
 import { type Address, drawingAt, pictureAt } from '../image/address';
 import { MOST_WORK } from '../image/work';
@@ -59,7 +60,8 @@ export const showNear = (
       image.src = src;
     } catch {
       // Not there, no picture, or too much of one.
-      if (!signal.aborted) image.replaceWith(words);
+      // Its path was decoded after the text it stood in was cleaned.
+      if (!signal.aborted) image.replaceWith(asSeen(words));
     }
   };
   const seen = new IntersectionObserver(

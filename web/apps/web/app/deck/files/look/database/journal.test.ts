@@ -83,6 +83,9 @@ test('it is said beside the other sentence, and of a file with no table to be se
   expect(both).toStartWith('What was written last is not shown here. It stands in app.db-wal,');
   expect(both).toEndWith(` ${NOTE}`);
   expect(
-    await noteOf({ [FILE]: made('CREATE VIEW v AS SELECT 1'), [JOURNAL]: journal }, 'app.db'),
+    await noteOf(
+      { [FILE]: made('CREATE TABLE t (a)', 'DROP TABLE t'), [JOURNAL]: journal },
+      'app.db',
+    ),
   ).toBe(NOTE);
 });

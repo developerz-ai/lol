@@ -38,6 +38,8 @@ export class Strip {
   readonly #cut = make('p', 'note');
   readonly #copy: HTMLButtonElement;
   #whole = '';
+  /** It is all that was read of the text, and not all of it. */
+  #isPart = false;
   #timer: ReturnType<typeof setTimeout> | undefined;
 
   constructor(
@@ -66,24 +68,35 @@ export class Strip {
     this.el.setAttribute('aria-label', where);
     this.#whole = wordsOf(cell, t('look.grid.none'));
     this.isWaiting = cell === undefined;
-    const length = this.#whole.length;
+    this.#isPart = cell?.isCut === true;
     this.#text.textContent = this.isWaiting
       ? t('look.loading')
       : asSeen(cut(this.#whole, MOST_READ));
     this.#text.scrollTop = 0;
     if (cell?.is === undefined) delete this.#text.dataset.is;
     else this.#text.dataset.is = cell.is;
-    this.#cut.textContent =
-      length > MOST_READ
-        ? t('look.grid.cut', {
-            shown: decimal(t.locale, MOST_READ, 0),
-            all: decimal(t.locale, length, 0),
-          })
-        : '';
-    this.#say(t('deck.copy'));
+    this.#cut.textContent = this.#missing();
+    this.#say(this.#ready());
   }
 
-  /** All of it, also what is too long to be shown. */
+  /** What is not here of the text, if anything is not. */
+  #missing(): string {
+    const { t } = this;
+    const { length } = this.#whole;
+    if (length <= MOST_READ) return this.#isPart ? t('look.grid.part') : '';
+    const many = {
+      shown: decimal(t.locale, MOST_READ, 0),
+      all: decimal(t.locale, length, 0),
+    };
+    return this.#isPart ? t('look.grid.partCut', many) : t('look.grid.cut', many);
+  }
+
+  /** What the button does. */
+  #ready(): string {
+    return this.t(this.#isPart ? 'look.grid.copyPart' : 'deck.copy');
+  }
+
+  /** All that was read of it, also what is too long to be shown. */
   async copy(): Promise<void> {
     if (this.isWaiting) return;
     const { t } = this;
@@ -99,7 +112,7 @@ export class Strip {
     // Meanwhile somebody may have gone on to another cell.
     if (whole !== this.#whole) return;
     this.#say(words);
-    this.#timer = setTimeout(() => this.#say(t('deck.copy')), SAID_MS);
+    this.#timer = setTimeout(() => this.#say(this.#ready()), SAID_MS);
   }
 
   #say(words: string): void {

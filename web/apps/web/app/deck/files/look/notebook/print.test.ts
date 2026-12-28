@@ -28,15 +28,27 @@ test('of a line that was written over what stood there last is kept', () => {
 
 test('a long one is cut after so many lines or letters, and says how many there are', () => {
   const text = 'one\ntwo\nthree\n\n';
-  expect(printed(text, 3, 100)).toEqual({ text: 'one\ntwo\nthree', isAll: true, lines: 3 });
-  expect(printed(text, 2, 100)).toEqual({ text: 'one\ntwo', isAll: false, lines: 3 });
-  expect(printed(text, 3, 13)).toEqual({ text: 'one\ntwo\nthree', isAll: true, lines: 3 });
-  expect(printed(text, 3, 12)).toEqual({ text: 'one\ntwo\nthre', isAll: false, lines: 3 });
-  expect(printed(text, 3, 8)).toEqual({ text: 'one\ntwo', isAll: false, lines: 3 });
-  expect(printed('a'.repeat(50), 3, 10)).toEqual({
+  expect(printed(text, 3, 100)).toMatchObject({ text: 'one\ntwo\nthree', isAll: true, lines: 3 });
+  expect(printed(text, 2, 100)).toMatchObject({ text: 'one\ntwo', isAll: false, lines: 3 });
+  expect(printed(text, 3, 13)).toMatchObject({ text: 'one\ntwo\nthree', isAll: true, lines: 3 });
+  expect(printed(text, 3, 12)).toMatchObject({ text: 'one\ntwo\nthre', isAll: false, lines: 3 });
+  expect(printed(text, 3, 8)).toMatchObject({ text: 'one\ntwo', isAll: false, lines: 3 });
+  expect(printed('a'.repeat(50), 3, 10)).toMatchObject({
     text: 'a'.repeat(10),
     isAll: false,
     lines: 1,
   });
-  expect(printed('', 3, 10)).toEqual({ text: '', isAll: true, lines: 1 });
+  expect(printed('', 3, 10)).toMatchObject({ text: '', isAll: true, lines: 1 });
+});
+
+test('of a line that was written over a million times only so much is looked at', () => {
+  const looked = (text: string) => printed(text, 40, 8_000);
+  // What stood last is found at once, whatever was there before.
+  expect(looked(`${'50%\r'.repeat(1_000_000)}100%`)).toMatchObject({ text: '100%', isAll: true });
+  expect(looked(`a${'\r'.repeat(5_000_000)}`)).toMatchObject({ text: 'a', isAll: true });
+  // Nothing of it can be seen: it is not gone through to its start, and not said to be all.
+  for (const unseen of ['\b\r', '\u001b[0m\r', '\u200b']) {
+    const last = looked(`a\r${unseen.repeat(1_000_000)}`);
+    expect([last.text, last.isAll, last.looked < 400_000]).toEqual(['', false, true]);
+  }
 });

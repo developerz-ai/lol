@@ -3,6 +3,7 @@
 import { expect, test } from '@ultimat3/testing';
 import { asSeen } from '../../parts/from-relay';
 import { joined, rowsIn, shownName, top } from './archive/folders';
+import { turns } from './archive/tape';
 import { recordsIn } from './archive/tar';
 import { dataIn, dataType, isAlike } from './data';
 import { createdBy, MOST_SQL } from './database/create';
@@ -198,15 +199,16 @@ const READERS: Readonly<Record<string, readonly [(text: string) => unknown, ...s
         await table?.rows(0, Math.min(table.size, 100));
       }
     },
-    ...['"', '"\n', ',"\n', ',""\n', '"" ', ' ', ' "', '\n', ',', '1', 'a@', '\u00a0'],
+    ...['"', '"\n', ',"\n', ',""\n', '"" ', ' ', ' "', '\n', ',;\n', ',', '1', 'a@', '\u00a0'],
   ],
   'the names in an archive': [
-    (text) => {
+    async (text) => {
       const named = [text, `${text}a`, `${text}b`].map((name) => ({ name, is: 'file' as const }));
       const rows = rowsIn(top(named)).map((row) => ('item' in row ? row : joined(row)));
-      return [rows.map(({ name }) => shownName(name)), recordsIn(new TextEncoder().encode(text))];
+      const records = await recordsIn(new TextEncoder().encode(text), turns());
+      return [rows.map(({ name }) => shownName(name)), records];
     },
-    ...['/', 'a/', '../', './', 'a', '1', '1a', 'é', ' ', '6 a=b\n', '9 ', '=', '\0'],
+    ...['/', 'a/', '../', './', 'a', '1', '1a', 'é', ' ', '6 a=b\n', '9 path=\n', '9 ', '=', '\0'],
   ],
   'a font': [
     async (text) => {
@@ -256,13 +258,20 @@ const READERS: Readonly<Record<string, readonly [(text: string) => unknown, ...s
   'a sheet': [
     async (text) => {
       const still = <T>(work: Promise<T>): Promise<T> => work;
-      const shared = { texts: [text], looks: [], is1904: false, still, t };
-      for (const row of [text, `<c t="s"><v>0</v></c><c t="str"><v>${text}</v></c>`]) {
-        const part = `<a><sheetData><row>${row}</row></sheetData></a>`;
+      const strings = `<sst><si><t>${text}</t></si></sst>`;
+      const texts = await readTexts(strings, still).catch(() => ['none']);
+      const shared = { texts, looks: [], is1904: false, still, t };
+      // All cells of a page can name the one long text of a file.
+      const named = `<row>${'<c t="s"><v>0</v></c>'.repeat(200)}</row>`.repeat(100);
+      for (const rows of [
+        `<row>${text}</row>`,
+        named,
+        `<row><c t="str"><v>${text}</v></c></row>`,
+      ]) {
+        const part = `<a><sheetData>${rows}</sheetData></a>`;
         const table = await readSheet(part, shared).catch(() => undefined);
         await table?.rows(0, Math.min(table.size, 100));
       }
-      await readTexts(`<sst><si><t>${text}</t></si></sst>`, still).catch(() => undefined);
       await readLooks(`<a><cellXfs>${text}</cellXfs></a>`, still, false).catch(() => undefined);
     },
     ...['<', '<c', '<c>', '<c/>', '<c><v>1</v></c>', '<c a="', '<c a="" ', '</c>', '<row/>', '<a:'],
@@ -271,6 +280,8 @@ const READERS: Readonly<Record<string, readonly [(text: string) => unknown, ...s
       '<xf/>',
       ' ',
       '1',
+      'a\u200b',
+      ' a=""',
       '</row><mergeCell ref="A1:XFD9"/><row>',
       '</row><row r="1"><c><v>1</v></c>',
     ],
@@ -304,10 +315,10 @@ const READERS: Readonly<Record<string, readonly [(text: string) => unknown, ...s
       await file.then(bookIn).catch(() => undefined);
       const outputs = [{ output_type: 'stream', text }, { data: { 'text/html': text } }];
       return [
-        cellIn({ cell_type: 'code', source: text, outputs }),
+        [...cellIn({ cell_type: 'code', source: text, outputs }).outputs],
         [40, Infinity].map((lines) => printed(text, lines, Infinity)),
         [text, `<table>${text}`, `<table><td>${text}`, `<table><td ${text}`].map(tableIn),
-        apart(text).back(text),
+        apart(text, Infinity)?.back(text),
       ];
     },
     ...['\r', '\n', ' ', 'a\r', '\b\r', '\x1b', '\x1b[', '\x1b[0m\r', '\x1b]', '\x1b]0;', '\x9b1 '],

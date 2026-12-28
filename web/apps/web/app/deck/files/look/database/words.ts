@@ -10,6 +10,12 @@ export interface Word {
   readonly to: number;
 }
 
+/** For SQLite only the 26 have two forms: `É` and `é` are two names. */
+export const upper = (text: string): string =>
+  text.replace(/[a-z]+/g, (some) => some.toUpperCase());
+export const lower = (text: string): string =>
+  text.replace(/[A-Z]+/g, (some) => some.toLowerCase());
+
 const LETTER = /[A-Za-z_\u0080-\uffff]/;
 const DIGIT = /[0-9]/;
 const IN_WORD = /[A-Za-z0-9_$\u0080-\uffff]/;

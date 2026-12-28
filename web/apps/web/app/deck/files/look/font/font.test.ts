@@ -6,37 +6,72 @@ import { toldIn } from '../errors';
 import { aStage } from '../testing/file';
 import { aPage, type El } from '../testing/page';
 import { font } from './font';
+import { BOX, fontOf } from './stand-in';
 import { aFont, cmap, fvar, map4, map12, name, woff, woff2 } from './testing/made';
 
-/** As wide as the box that stands in for a letter which is not there. */
-const BOX = 613;
+/** How wide the browser draws the box, and any letter that a font has. */
+const [BOX_WIDE, WIDE] = [613, 500];
+
+interface Face {
+  readonly family: string;
+  readonly draws: (sign: string) => boolean;
+}
 
 interface Browser extends Disposable {
   /** The fonts that are on the page. */
-  readonly fonts: Set<{ readonly family: string }>;
+  readonly fonts: Set<Face>;
 }
 
-/** `letters`: those the browser draws of the font; `refused` is a font it does not take. */
+/** `U+0-2ff, U+346-5b3`, which is all signs where nothing is said. */
+const isWithin = (range = 'U+0-10ffff') => {
+  const runs = range.split(', ').map((run) =>
+    run
+      .slice(2)
+      .split('-')
+      .map((end) => parseInt(end, 16)),
+  );
+  return (sign: string): boolean => {
+    const code = sign.codePointAt(0) ?? 0;
+    return runs.some(([first = 0, last = first]) => code >= first && code <= last);
+  };
+};
+
+/**
+ * `letters`: those the font has, of which the browser puts others together as real ones do; `refused` is
+ * a font it does not take.
+ */
 const aBrowser = ({ letters = '', refused = false } = {}): Browser => {
   const fonts: Browser['fonts'] = new Set();
-  let nth = 0;
-  class Face {
-    readonly isRefused = refused && nth++ === 0;
-    constructor(readonly family: string) {}
+  const boxes = Buffer.from(fontOf(BOX));
+  class MadeFace implements Face {
+    readonly draws: Face['draws'];
+    readonly isBox: boolean;
+    constructor(
+      readonly family: string,
+      bytes: Uint8Array,
+      { unicodeRange }: FontFaceDescriptors = {},
+    ) {
+      this.isBox = boxes.equals(bytes);
+      const isAsked = isWithin(unicodeRange);
+      this.draws = (sign) => this.isBox || (letters.includes(sign) && isAsked(sign));
+    }
     async load(): Promise<void> {
-      if (this.isRefused) throw new SyntaxError('OTS parsing error');
+      if (refused && !this.isBox) throw new SyntaxError('OTS parsing error');
     }
   }
-  const page = aPage({ FontFace: Face });
+  const page = aPage({ FontFace: MadeFace });
   Object.assign(document, { fonts });
   page.onMade = (el) => {
     if (el.tagName !== 'canvas') return;
     const pen = {
       font: '',
-      measureText: (sign: string) => ({
-        // Both fonts are asked for, and the first has some letters.
-        width: pen.font.includes(',') && letters.includes(sign) ? 500 : BOX,
-      }),
+      measureText: (sign: string) => {
+        const [first] = pen.font.replace(/^\d+px /, '').split(', ');
+        const face = [...fonts].find(({ family }) => family === first) as MadeFace | undefined;
+        if (face === undefined || face.isBox) return { width: BOX_WIDE };
+        const isDrawn = face.draws(sign) || [...sign.normalize('NFD')].every(face.draws);
+        return { width: isDrawn ? WIDE : BOX_WIDE };
+      },
     };
     el.getContext = () => pen;
   };
@@ -244,26 +279,59 @@ test('icons beside letters stand by themselves, and signs of no known system are
   expect(faces.signs()).toEqual(['😀U+1F600', '😁U+1F601']);
 });
 
-test('where its tables are not opened, its letters are told by how the browser draws them', async () => {
+/** Chrome, which opens no table of a WOFF2; `letters` are those the font has. */
+const withoutBrotli = (letters: string): Disposable => {
   const { DecompressionStream: real } = globalThis;
   globalThis.DecompressionStream = class {
     constructor() {
       throw new TypeError('no Brotli');
     }
   } as never;
-  try {
-    using _ = aBrowser({ letters: 'אבגדהוזחטיךכלםמןנסעףפץצקרשת0\ue005' });
-    const it = await shownOf(woff2(ttf()), '/a.woff2');
-    expect(it.told.facts).toBe('WOFF2');
-    expect(it.traits()).toEqual({ Scripts: 'Hebrew' });
-    expect(it.notes()).toEqual([expect.stringContaining('does not open the tables of a WOFF2')]);
-    expect(it.lines()[0]?.lang).toBe('he');
-    expect(it.texts(it.lines())[0]).toBe('דג סקרן שט בים מאוכזב ולפתע מצא חברה');
-    expect(it.parts()).toEqual(['Hebrew', 'Digits and signs', 'Icons and signs of its own']);
-    expect(it.signs()).toEqual(['\ue005U+E005']);
-  } finally {
-    globalThis.DecompressionStream = real;
-  }
+  const browser = aBrowser({ letters });
+  return {
+    [Symbol.dispose]: () => {
+      browser[Symbol.dispose]();
+      globalThis.DecompressionStream = real;
+    },
+  };
+};
+
+test('where its tables are not opened, its letters are told by how the browser draws them', async () => {
+  using _ = withoutBrotli('אבגדהוזחטיךכלםמןנסעףפץצקרשת0\ue005');
+  const it = await shownOf(woff2(ttf()), '/a.woff2');
+  expect(it.told.facts).toBe('WOFF2');
+  expect(it.traits()).toEqual({ Scripts: 'Hebrew' });
+  expect(it.notes()).toEqual([expect.stringContaining('does not open the tables of a WOFF2')]);
+  expect(it.lines()[0]?.lang).toBe('he');
+  expect(it.texts(it.lines())[0]).toBe('דג סקרן שט בים מאוכזב ולפתע מצא חברה');
+  expect(it.parts()).toEqual(['Hebrew', 'Digits and signs', 'Icons and signs of its own']);
+  expect(it.signs()).toEqual(['\ue005U+E005']);
+});
+
+test('a sign that the browser puts together of others is not one the font has', async () => {
+  // A stroke, a breve, an acute; with them a browser draws a ≠, a Й and an ó that are not there.
+  const cyrillic = 'АБВГДЕЖЗИКЛМНОПРСТУФХЦЧШЩЪЫЬЭЮЯабвгдежзиклмнопрстуфхцчшщъыьэюя';
+  using _ = withoutBrotli(`${cyrillic}=<oeé\u0338\u0306\u0301`);
+  const it = await shownOf(woff2(ttf()), '/a.woff2');
+  expect(it.traits()).toEqual({ Scripts: 'Cyrillic' });
+  const [letters, digits] = it.el.all('section').map((part) => part.textContent);
+  expect(letters).not.toMatch(/й/i);
+  expect(digits).toContain('= <');
+  expect(digits).not.toContain('≠');
+  // One that it has is there, whatever parts it could be made of. Of a mark alone nobody can tell.
+  const field = it.field();
+  field.value = '≠ó Йé e\u0301\u0302';
+  field.fire('input');
+  expect(it.status()).toBe('Not in this font: ≠ ó Й');
+});
+
+test('letters that are made of others by themselves are there: Korean ones, with their parts', async () => {
+  using _ = withoutBrotli('가나다라마바사아자차카타파하\u1100\u1102\u1161');
+  const it = await shownOf(woff2(ttf()), '/a.woff2');
+  expect(it.traits()).toEqual({ Scripts: 'Hangul' });
+  expect(it.el.all('section')[0]?.textContent).toBe(
+    'Hangul가 나 다 라 마 바 사 아 자 차 카 타 파 하',
+  );
 });
 
 test('with its tables opened a WOFF2 is as any other', async () => {

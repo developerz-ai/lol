@@ -4,7 +4,7 @@
 import { decimal } from '../../../parts/format';
 import { asSeen } from '../../../parts/from-relay';
 import { make } from '../dom';
-import { toldIn } from '../errors';
+import { codeIn, toldIn } from '../errors';
 import type { Hooks, Shown, Stage } from '../viewer';
 import { Grid, MOST_COLUMNS } from './grid';
 import { leavesOf, MOST_LEAVES } from './leaves';
@@ -16,6 +16,8 @@ export interface Cell {
   readonly text: string;
   /** Stands at the end of its column, as numbers are read; `none` is a value that is not there. */
   readonly is?: 'number' | 'none' | 'bytes';
+  /** `text` is only its beginning. */
+  readonly isCut?: boolean;
 }
 export type Row = readonly Cell[];
 
@@ -62,10 +64,10 @@ const factsOf = ({ columns, size, more }: Table, t: Stage['t']): string => {
   return more ? t('look.grid.factsCut', vars) : t('look.grid.facts', vars);
 };
 
-/** `first`: the leaf that is open at the start. */
+/** `first`: the leaf that is open at the start, unless the hooks name another one. */
 export const drawBook = async (
   stage: Stage,
-  _hooks: Hooks,
+  hooks: Hooks,
   book: Book,
   first = 0,
 ): Promise<Shown> => {
@@ -132,20 +134,38 @@ export const drawBook = async (
     return shown;
   }
 
+  /** The file is another one by now. No leaf is of that one, also where it could still be shown. */
+  let changed: { readonly error: unknown } | undefined;
+  /** What has the keys is taken away with the leaf, and then the page would have them. */
+  const holdKeys = (): void => {
+    if (panel.contains(document.activeElement)) leaves.focus();
+  };
   const choose = (at: number): void => {
     const leaf = book[at];
     if (leaf === undefined) return;
     leaves.mark(at);
+    holdKeys();
     const failed = (error: unknown): void => {
+      holdKeys();
       clear();
+      stage.facts('');
+      if (codeIn(error) === 'changed') changed = { error };
       const { problem, reason = 'broken', vars } = toldIn(error);
       const words = problem
         ? [problem.message, problem.fix].filter(Boolean).join(' ')
         : t(`look.why.${reason}`, vars as never);
       const why = make('p', undefined, [words]);
       why.setAttribute('role', 'alert');
-      scroller.append(make('div', 'nothing', [why, button(t('deck.retry'), () => choose(at))]));
+      const again = (): void => {
+        if (changed === undefined) choose(at);
+        else hooks.anew(leaf.name);
+      };
+      scroller.append(make('div', 'nothing', [why, button(t('deck.retry'), again)]));
     };
+    if (changed !== undefined) {
+      failed(changed.error);
+      return;
+    }
     const drawn = show(leaf, failed);
     const mine = turn;
     word = setTimeout(() => {
@@ -157,6 +177,8 @@ export const drawBook = async (
   };
   const leaves = leavesOf({ names: book.map(({ name }) => name), panel, id, t, choose });
   stage.el.append(leaves.el, panel);
-  choose(Math.max(0, Math.min(first, book.length - 1, MOST_LEAVES - 1)));
+  const before = book.findIndex(({ name }) => name === hooks.open);
+  const start = before < 0 ? first : before;
+  choose(Math.max(0, Math.min(start, book.length - 1, MOST_LEAVES - 1)));
   return shown;
 };

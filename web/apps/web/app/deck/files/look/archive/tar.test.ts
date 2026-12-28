@@ -14,8 +14,8 @@ import {
 } from '../../../../../test/archive-file';
 import type { Bytes } from '../source';
 import { here } from '../zip';
-import { FileTape } from './tape';
-import { type Bounds, readTar, recordsIn } from './tar';
+import { FileTape, turns } from './tape';
+import { BOUNDS, type Bounds, readTar, recordsIn } from './tar';
 
 const listed = (file: Bytes, bounds?: Bounds) =>
   readTar(new FileTape(here(file), file.length), bounds);
@@ -80,9 +80,9 @@ test('no size leads it back, or on for ever', async () => {
 
 test('a list has an end: so many files, and so many letters in all of their names', async () => {
   const files = Array.from({ length: 50 }, (_, nth) => ({ name: `file-${nth + 10}` }));
-  const few = await listed(tarOf(files), { files: 20, letters: 1e6 });
+  const few = await listed(tarOf(files), { ...BOUNDS, files: 20 });
   expect([few.entries.length, few.end]).toEqual([20, 'more']);
-  const short = await listed(tarOf(files), { files: 100, letters: 70 });
+  const short = await listed(tarOf(files), { ...BOUNDS, letters: 70 });
   expect([short.entries.length, short.end]).toEqual([10, 'more']);
 });
 
@@ -181,29 +181,145 @@ test('a name that has no room in its head is found where it stands', async () =>
 });
 
 test('what is said of a file is read as far as it makes sense', async () => {
-  const read = (text: string) => [...recordsIn(bytesOf(text))];
-  expect(read(record('path', 'größe\n= x') + record('size', '7'))).toEqual([
+  const read = async (text: string) => [...(await recordsIn(bytesOf(text), turns()))];
+  const some = record('path', 'größe\n= x') + record('comment', 'path=no') + record('size', '7');
+  expect(await read(some)).toEqual([
     ['path', 'größe\n= x'],
     ['size', '7'],
   ]);
   for (const bad of [
     '',
-    '0 a=b\n',
-    '3 a=b\n',
-    '-9 a=b\n',
-    'x a=b\n',
-    '123456789 a=b\n',
+    '0 path=b\n',
+    '3 path=b\n',
+    '-9 path=b\n',
+    'x path=b\n',
+    '123456789 path=b\n',
     '9999',
-    '99 a=b\n',
+    '99 path=b\n',
+    '10 paths=b\n',
     ' ',
   ]) {
-    expect([bad, read(bad)]).toEqual([bad, []]);
+    expect([bad, await read(bad)]).toEqual([bad, []]);
   }
-  expect(read(`${record('a', 'b')}1 c=d\n`)).toEqual([['a', 'b']]);
-  // More than a megabyte of it is not looked at, and the name in the head is taken.
-  const much = record('path', 'x'.repeat(1024 * 1024));
-  const file = tarOf([{ name: 'p', type: 'x', content: much }, { name: 'head' }, { name: 'next' }]);
-  expect(await names(file)).toEqual(['head', 'next']);
+  expect(await read(`${record('path', 'b')}1 size=1\n`)).toEqual([['path', 'b']]);
+  // Of one head there can be megabytes, so the page has its turn between them.
+  let asked = 0;
+  await recordsIn(bytesOf('6 a=b\n'.repeat(50_000)), async () => {
+    asked += 1;
+  });
+  expect(asked).toBeGreaterThan(9);
+});
+
+test('however much is said of a file, its name is the one that is said there', async () => {
+  const much = record('comment', 'c'.repeat(2 * 1024 * 1024));
+  const file = tarOf([
+    { name: 'p', type: 'x', content: much + record('path', 'the real one') },
+    { name: 'short', content: 'a' },
+    { name: 'next' },
+  ]);
+  expect(await names(file)).toEqual(['the real one', 'next']);
+  // Longer than any name in a zip can be: its beginning, as nobody reads the rest.
+  const long = { name: '././@LongLink', type: 'L', content: 'x'.repeat(3 * 1024 * 1024) };
+  const [name] = await names(tarOf([long, { name: 'short' }]));
+  expect(name).toBe('x'.repeat(65_535));
+  // It is cut where a block ends, in the middle of that; and once more where it needs no more room.
+  expect(await listed(file.subarray(0, 512 * 100))).toEqual({ entries: [], end: 'cut' });
+  const full = record('comment', 'c'.repeat(1024 - ' comment=\n'.length - 4));
+  expect(full).toHaveLength(1024);
+  const two = tarOf([{ name: 'x', type: 'x', content: full }, { name: 'a' }]);
+  expect(await listed(two.subarray(0, 1024))).toEqual({ entries: [], end: 'cut' });
+});
+
+test('what is said beside the files has an end too, all of it together', async () => {
+  const said = { name: 'x', type: 'x', content: record('comment', 'c'.repeat(1000)) };
+  const long = { name: '././@LongLink', type: 'L', content: 'n'.repeat(1000) };
+  const file = tarOf([said, { name: 'a' }, long, { name: 'b' }, said, { name: 'c' }]);
+  const read = async (most: number) => {
+    const { entries: found, end } = await listed(file, { ...BOUNDS, said: most });
+    return [found.length, end];
+  };
+  expect(await read(4000)).toEqual([3, 'all']);
+  expect(await read(2500)).toEqual([2, 'more']);
+  expect(await read(900)).toEqual([0, 'more']);
+});
+
+test('a few packed bytes that say much do not hold the page', async () => {
+  const records = '6 a=b\n'.repeat(174_000);
+  const file = tarOf([
+    ...Array.from({ length: 60 }, () => ({ name: 'x', type: 'x', content: records })),
+    { name: 'last' },
+  ]);
+  let last = performance.now();
+  let longest = 0;
+  const clock = setInterval(() => {
+    longest = Math.max(longest, performance.now() - last);
+    last = performance.now();
+  }, 5);
+  const began = performance.now();
+  const { end } = await listed(file);
+  await Bun.sleep(10);
+  clearInterval(clock);
+  expect(end).toBe('more');
+  // Ten times of what it is on a machine that has nothing else to do.
+  expect(longest).toBeLessThan(500);
+  expect(performance.now() - began).toBeLessThan(10_000);
+});
+
+test('what is as good as what POSIX says is read as `tar` reads it', async () => {
+  const x = (...said: readonly string[]): Packed => ({
+    name: 'x',
+    type: 'x',
+    content: said.join(''),
+  });
+  const long = (content: string): Packed => ({ name: '././@LongLink', type: 'L', content });
+  const last = { name: 'last', content: 'end' };
+  const seen = async (...files: readonly Packed[]) => {
+    const file = tarOf([...files, last]);
+    const { entries: found, end } = await listed(file);
+    return [end, ...found.map((one) => [one.name, one.size, one.to ?? contentIn(file, one)])];
+  };
+  // Of Solaris; and one that both have said, in either order.
+  expect(
+    await seen({ ...x(record('path', 'real')), type: 'X' }, { name: 'a', content: 'a' }),
+  ).toEqual(['all', ['real', 1, 'a'], ['last', 3, 'end']]);
+  for (const both of [
+    [x(record('path', 'of x')), long('of L')],
+    [long('of L'), x(record('path', 'of x'))],
+  ]) {
+    expect(await seen(...both, { name: 'a' })).toEqual([
+      'all',
+      ['of x', 0, ''],
+      ['last', 3, 'end'],
+    ]);
+  }
+  // A link that has the file with it.
+  const link = { name: 'l', type: '1', to: 'a', size: 0, content: 'z'.repeat(600) };
+  expect(await seen(x(record('size', '600')), link)).toEqual([
+    'all',
+    ['l', 600, 'a'],
+    ['last', 3, 'end'],
+  ]);
+  // With holes: as large as it is with them.
+  for (const key of ['GNU.sparse.realsize', 'GNU.sparse.size']) {
+    const holes = x(record('GNU.sparse.major', '1'), record(key, '5000'));
+    expect(await seen(holes, { name: 'h', content: 'x' })).toEqual([
+      'all',
+      ['h', 5000, undefined],
+      ['last', 3, 'end'],
+    ]);
+  }
+});
+
+test('its sum is right too where a program took a byte for a number with a sign', async () => {
+  const head = headOf({ name: 'über.txt' });
+  const signed = head.reduce((sum, byte, at) => {
+    if (at >= 148 && at < 156) return sum + 32;
+    return sum + (byte > 127 ? byte - 256 : byte);
+  }, 0);
+  head.set(bytesOf(`${signed.toString(8).padStart(6, '0')}\0 `), 148);
+  expect(await names(joined(head, tarOf([{ name: 'last' }])))).toEqual(['über.txt', 'last']);
+  head.set(bytesOf(`${(signed + 1).toString(8).padStart(6, '0')}\0 `), 148);
+  expect(await names(joined(head, tarOf([{ name: 'last' }])))).toEqual([]);
 });
 
 test('over the line come the heads, and not what is between them', async () => {

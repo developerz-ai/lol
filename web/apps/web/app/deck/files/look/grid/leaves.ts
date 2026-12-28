@@ -28,6 +28,8 @@ export interface Leaves {
   readonly el: HTMLElement;
   /** This one is open. */
   mark(at: number): void;
+  /** Its tab has the keys. */
+  focus(): void;
 }
 
 export const leavesOf = ({ names, panel, id, t, choose }: LeavesInput): Leaves => {
@@ -75,5 +77,6 @@ export const leavesOf = ({ names, panel, id, t, choose }: LeavesInput): Leaves =
       tabs[at]?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
       panel.setAttribute('aria-labelledby', tabs[at]?.id ?? '');
     },
+    focus: () => tabs[open]?.focus(),
   };
 };

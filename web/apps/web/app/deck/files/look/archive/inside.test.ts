@@ -15,6 +15,7 @@ import {
 import { codeIn } from '../errors';
 import { aStage } from '../testing/file';
 import { aPage } from '../testing/page';
+import { zipOf } from '../zip';
 import { archive } from './archive';
 
 test('a picture is drawn from its bytes, and let go of on the way back', async () => {
@@ -70,6 +71,37 @@ test('what cannot be shown is named, with its size', async () => {
     button('Back').fire('click');
   }
   expect(page.urls.size).toBe(0);
+});
+
+test('one that is not what was packed says so, and its text is there all the same', async () => {
+  using page = aPage();
+  drawing(page, true);
+  const file = zipOf([
+    ['a.txt', bytesOf('balance: 1000\n')],
+    ['long.txt', bytesOf('1000\n'.repeat(MAX_FILE_BYTES))],
+    ['hills.png', picture()],
+    ['none', new Uint8Array(0)],
+    ['fine.txt', bytesOf('1000')],
+  ]);
+  const list = new DataView(file.buffer).getUint32(file.length - 6, true);
+  for (let at = list, nth = 0; nth < 4; nth += 1) {
+    file[at + 16] = (file[at + 16] ?? 0) ^ 1;
+    at += 46 + (file[at + 28] ?? 0);
+  }
+  const words = 'This file is damaged: some of it is not what was packed.';
+  const { lookAt, button, told } = await shownIn('a.zip', file);
+  for (const [name, start] of [
+    ['a.txt', `${words}balance: 1000\n`],
+    // Only a part of it is there, and nobody knows of that.
+    ['long.txt', 'These are the first 256kB of it.1000\n'],
+    ['hills.png', 'hills.pngThis file cannot be read. It is damaged'],
+    ['none', 'noneThis file cannot be read. It is damaged'],
+    ['fine.txt', '1000'],
+  ] as const) {
+    expect((await lookAt(name)).textContent).toStartWith(start);
+    button('Back').fire('click');
+  }
+  expect([page.urls.size, told.failures]).toEqual([0, []]);
 });
 
 test('one with a password, or packed in another way, says so, and the list stays', async () => {

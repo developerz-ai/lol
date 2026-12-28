@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { gzipSync } from 'node:zlib';
 import { expect, test } from '@ultimat3/testing';
 import { picture, zip } from '../../../../../../../packages/relay/dev/samples/make';
-import { entries, type Packed, shownIn, tarOf } from '../../../../../test/archive-file';
+import { asBrowser, entries, type Packed, shownIn, tarOf } from '../../../../../test/archive-file';
 import { codeIn } from '../errors';
 import { aPage, type El } from '../testing/page';
 import { STEP } from './list';
@@ -183,6 +183,53 @@ test('one that is not read here is named by its first bytes, whatever it is call
   // A tar whose first name begins as a picture does.
   const { rows } = await shownIn('cars.tar', tarOf([{ name: 'BMW/3.txt', content: 'x' }]));
   expect(rows()).toEqual(['- BMW', '  3.txt 1B']);
+});
+
+test('a tar without files is empty, and zeros by another name are not', async () => {
+  using _ = aPage();
+  for (const [name, file] of [
+    ['none.tar', new Uint8Array(10_240)],
+    ['none.tgz', gzipSync(new Uint8Array(10_240))],
+    ['none.tar.gz', gzipSync(new Uint8Array(1024))],
+  ] as const) {
+    const { rows, told } = await shownIn(name, file);
+    expect([name, told.facts, ...rows()]).toEqual([
+      name,
+      '0 files, 0B unpacked',
+      'It has nothing in it.',
+    ]);
+  }
+  for (const [name, file] of [
+    ['a.zip', new Uint8Array(10_240)],
+    ['a.gz', gzipSync(new Uint8Array(10_240))],
+    ['short.tar', new Uint8Array(600)],
+  ] as const) {
+    expect([name, (await shownIn(name, file)).el.textContent.slice(0, 4)]).toEqual([name, 'Data']);
+  }
+});
+
+test('a zip that unpacks itself is opened, whatever stands before it', async () => {
+  using _ = aPage();
+  const program = Buffer.concat([Buffer.from('\x7fELF'), Buffer.alloc(100_000)]);
+  const { rows, lookAt } = await shownIn('a.zip', Buffer.concat([program, zip(FILES)]));
+  expect(rows()).toContain('README.md 7B');
+  expect((await lookAt('README.md')).textContent).toBe('# Shop\n');
+  // Without a zip at its end it is what it is.
+  expect((await shownIn('a.zip', program)).el.textContent).toStartWith('Program, ELF');
+});
+
+test('a tar in a gzip of several parts is all there', async () => {
+  const file = tarOf(
+    Array.from({ length: 40 }, (_, at) => ({ name: `${at}.txt`, content: `${at}`.repeat(400) })),
+  );
+  const parts = [0, 1, 2].map((nth) =>
+    gzipSync(file.subarray(nth * 9000, nth < 2 ? (nth + 1) * 9000 : undefined)),
+  );
+  using _ = aPage();
+  using __ = asBrowser(...parts);
+  const { rows, told, lookAt } = await shownIn('a.tar.gz', Buffer.concat(parts));
+  expect([rows().length, told.facts]).toEqual([40, '40 files, 27kB unpacked']);
+  expect((await lookAt('39.txt')).textContent).toBe('39'.repeat(400));
 });
 
 test('50,000 files: few are drawn, the next ones by a press, and only the list is read', async () => {

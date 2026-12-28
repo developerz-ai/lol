@@ -6,7 +6,8 @@ export type End = 'all' | 'more' | 'cut';
 
 export interface Part {
   readonly bytes: Bytes;
-  readonly end: End;
+  /** Or it is all there, and not what was packed. */
+  readonly end: End | 'damaged';
 }
 
 export interface Item {

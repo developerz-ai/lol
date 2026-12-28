@@ -320,7 +320,7 @@ export class Grid {
     else el.removeAttribute('aria-busy');
     for (const [index, cell] of cells.entries()) {
       const one = row?.[this.#columns[0] + index];
-      const words = brief(wordsOf(one, this.input.t('look.grid.none')));
+      const words = brief(wordsOf(one, this.input.t('look.grid.none')), one?.isCut);
       cell.textContent = row === undefined ? '…' : words;
       if (one?.is !== undefined) cell.dataset.is = one.is;
       // Where the number would be that is missing.

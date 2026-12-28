@@ -1,89 +1,10 @@
 import { expect, test } from '@ultimat3/testing';
-import { aStage } from '../testing/file';
+import { opened, TALL, tableOf } from '../testing/grid';
 import { aPage, type El } from '../testing/page';
-import { type Cell, drawBook, type Table } from './book';
+import type { Cell } from './book';
 
-/** Of a row that nothing on this page has measured. */
-const TALL = 28;
 /** The window of the tests is 400 × 300, and the head has the height of a row. */
 const VIEW = 300 - TALL;
-
-const tableOf = (size: number, more: Partial<Table> = {}): Table & { readonly asked: string[] } => {
-  const asked: string[] = [];
-  return {
-    asked,
-    columns: ['id', 'name'],
-    size,
-    more: false,
-    rows: async (from, to) => {
-      asked.push(`${from}-${to}`);
-      return Array.from({ length: to - from }, (_, at): readonly Cell[] => [
-        { text: String(from + at), is: 'number' },
-        { text: `name ${from + at}` },
-      ]);
-    },
-    ...more,
-  };
-};
-
-const opened = async (table: Table) => {
-  const stage = aStage('/a.csv', {});
-  const shown = await drawBook(stage.stage, stage.hooks, [{ name: 'a', open: async () => table }]);
-  const scroller = shown.scroller as unknown as El;
-  const [grid] = stage.el.all('table') as readonly [El];
-  const [body] = grid.all('tbody') as readonly [El];
-  const lines = (): readonly El[] =>
-    body.all('tr').filter((row) => row.attributes['aria-hidden'] !== 'true');
-  const cellsOf = (row: El): readonly El[] =>
-    row.all('td').filter((cell) => cell.dataset.gap !== 'true');
-  const cell = (row: number, column: number): El | undefined => {
-    const line = lines().find((one) => one.attributes['aria-rowindex'] === String(row + 2));
-    return (
-      line && cellsOf(line).find((one) => one.attributes['aria-colindex'] === String(column + 2))
-    );
-  };
-  const [head] = grid.all('thead') as readonly [El];
-  return {
-    ...stage,
-    shown,
-    scroller,
-    grid,
-    lines,
-    cell,
-    cellsOf,
-    heads: () => head.all('th').map((one) => one.textContent),
-    /** The empty rows above and below. */
-    gaps: () => {
-      const all = body.all('tr');
-      return [all.at(0), all.at(-1)].map((row) => Number.parseFloat(row?.style.height ?? ''));
-    },
-    numbers: () => lines().map((row) => Number(row.all('th')[0]?.textContent)),
-    scroll: async (top: number, left = scroller.scrollLeft) => {
-      scroller.scrollTop = top;
-      scroller.scrollLeft = left;
-      scroller.fire('scroll');
-      await Bun.sleep(1);
-    },
-    press: (row: number, column: number) => grid.fire('click', { target: cell(row, column) }),
-    key: (key: string, more = {}) => grid.fire('keydown', { key, code: '', ...more }),
-    chosen: () => grid.all('td').filter((one) => one.attributes['aria-selected'] === 'true'),
-    strip: () => stage.el.all('section')[0],
-    /** Of the strip under the rows. */
-    parts: (tag: string) => stage.el.all('section')[0]?.all(tag) ?? [],
-  };
-};
-
-const clipboardOf = () => {
-  const written: string[] = [];
-  const clipboard = {
-    isRefused: false,
-    writeText: async (text: string): Promise<void> => {
-      if (clipboard.isRefused) throw new RangeError('not allowed');
-      written.push(text);
-    },
-  };
-  return { clipboard, written };
-};
 
 test('of a million rows those near the view are on the page, wherever one is', async () => {
   using _ = aPage();
@@ -285,87 +206,6 @@ test('of many columns those near the view are drawn, at the width the first rows
   expect([it.grid.style.width, widths().at(2)]).toEqual([width, '73px']);
 });
 
-test('a press on a cell shows all of its text under the rows, and what is too long in part', async () => {
-  const { clipboard, written } = clipboardOf();
-  using _ = aPage({ navigator: { clipboard } });
-  const texts = ['two\nlines', 'y'.repeat(25_000), `${'z'.repeat(9_999)}😀 and more`];
-  const rows = async () =>
-    texts.map((text): readonly Cell[] => [{ text: '', is: 'none' }, { text }]);
-  const it = await opened(tableOf(3, { rows }));
-  expect(it.strip()).toBeUndefined();
-  // Between the cells there is nothing to choose.
-  it.grid.fire('click', { target: it.grid });
-  expect(it.strip()).toBeUndefined();
-
-  it.press(0, 1);
-  const text = (): string | undefined => it.parts('pre')[0]?.textContent;
-  const [copy, close] = it.parts('button') as readonly [El, El];
-  expect([it.strip()?.attributes['aria-label'], text()]).toEqual(['name, row 1', 'two\nlines']);
-  expect(it.chosen()).toEqual([it.cell(0, 1) as El]);
-  expect(it.grid.attributes['aria-activedescendant']).toBe(it.cell(0, 1)?.attributes.id as string);
-  expect(document.activeElement).toBe(it.grid as never);
-  copy.fire('click');
-  await Bun.sleep(1);
-  expect([written, copy.textContent]).toEqual([['two\nlines'], 'Copied']);
-
-  it.press(1, 1);
-  expect([text()?.length, copy.textContent]).toEqual([10_000, 'Copy']);
-  expect(it.parts('p')[0]?.textContent).toBe(
-    'The first 10,000 of 25,000 letters are shown. “Copy” takes all of them.',
-  );
-  copy.fire('click');
-  await Bun.sleep(1);
-  expect(written.at(-1)).toHaveLength(25_000);
-  // No half of a letter.
-  it.press(2, 1);
-  expect(text()).toBe('z'.repeat(9_999));
-  it.press(0, 0);
-  expect([text(), it.parts('pre')[0]?.dataset.is, it.parts('p')[0]?.textContent]).toEqual([
-    'NULL',
-    'none',
-    '',
-  ]);
-
-  close.fire('click');
-  expect([it.strip(), it.chosen(), it.grid.attributes['aria-activedescendant']]).toEqual([
-    undefined,
-    [],
-    undefined,
-  ]);
-});
-
-test('where copying is not allowed the text is marked, and the next cell is copied as before', async () => {
-  const { clipboard, written } = clipboardOf();
-  const { setTimeout: wait } = globalThis;
-  // The button says for two seconds what became of it, which are twenty milliseconds here.
-  const soon = (run: () => void, ms: number) => wait(run, ms / 100);
-  using _ = aPage({ navigator: { clipboard }, setTimeout: soon });
-  const marked: unknown[] = [];
-  const it = await opened(tableOf(3));
-  Object.assign(document, {
-    getSelection: () => ({ selectAllChildren: (el: unknown) => marked.push(el) }),
-  });
-  // Nothing is chosen yet: the key is the browser's.
-  expect(it.key('c', { ctrlKey: true })).toBe(false);
-  it.press(1, 1);
-  const [copy] = it.parts('button') as readonly [El];
-  clipboard.isRefused = true;
-  expect(it.key('c', { ctrlKey: true })).toBe(true);
-  await Bun.sleep(1);
-  expect([copy.textContent, marked]).toEqual([
-    'Not allowed: marked instead',
-    it.parts('pre') as El[],
-  ]);
-  await Bun.sleep(40);
-  expect(copy.textContent).toBe('Copy');
-  clipboard.isRefused = false;
-  it.key('c', { metaKey: true });
-  // Somebody goes on before the browser has answered: the button speaks of the other cell now.
-  it.press(2, 1);
-  await Bun.sleep(1);
-  expect([written, copy.textContent]).toEqual([['name 1'], 'Copy']);
-});
-
 test('the arrows move the chosen cell and bring it into sight', async () => {
   using _ = aPage();
   const columns = Array.from({ length: 30 }, (_, at) => `c${at}`);
@@ -409,66 +249,6 @@ test('the arrows move the chosen cell and bring it into sight', async () => {
   it.key('ArrowDown');
   await Bun.sleep(1);
   expect(at()).toBe('c0:68');
-});
-
-test('a chosen cell whose row is still on its way says so, and is filled in', async () => {
-  const { clipboard, written } = clipboardOf();
-  using _ = aPage({ navigator: { clipboard } });
-  const waiting: (() => void)[] = [];
-  const table = tableOf(5000);
-  const rows = async (from: number, to: number) => {
-    if (from > 0) await new Promise<void>((come) => waiting.push(come));
-    return table.rows(from, to);
-  };
-  const it = await opened({ ...table, rows });
-  it.press(0, 1);
-  it.key('End', { ctrlKey: true });
-  const text = (): string | undefined => it.parts('pre')[0]?.textContent;
-  expect([
-    text(),
-    it.cell(4999, 1)?.textContent,
-    it.lines().at(-1)?.attributes['aria-busy'],
-  ]).toEqual(['Loading', '…', 'true']);
-  // There is nothing to copy yet.
-  it.key('c', { ctrlKey: true });
-  // Also when somebody looks elsewhere meanwhile.
-  await it.scroll(0);
-  while (waiting.length > 0) {
-    waiting.shift()?.();
-    await Bun.sleep(1);
-  }
-  expect([text(), written]).toEqual(['name 4999', []]);
-  await it.scroll(5000 * TALL);
-  expect([it.cell(4999, 1)?.textContent, it.lines().at(-1)?.attributes['aria-busy']]).toEqual([
-    'name 4999',
-    undefined,
-  ]);
-});
-
-test('in the text of a cell the arrows scroll, and no other cell is chosen', async () => {
-  using _ = aPage();
-  const it = await opened(tableOf(3));
-  it.press(1, 1);
-  const [text] = it.parts('pre') as readonly [El];
-  const isKept = (key: string): boolean => {
-    const event = new Event('keydown', { bubbles: true });
-    let isStopped = false;
-    Object.assign(event, {
-      key,
-      stopPropagation: () => {
-        isStopped = true;
-      },
-    });
-    text.dispatchEvent(event);
-    return isStopped;
-  };
-  expect(['ArrowDown', 'Home', 'PageUp', 'Escape', 'c'].map(isKept)).toEqual([
-    true,
-    true,
-    true,
-    false,
-    false,
-  ]);
 });
 
 test('a window of another size or with larger letters has the same rows in sight', async () => {

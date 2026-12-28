@@ -3,7 +3,7 @@ import { asSeen } from '../../../../parts/from-relay';
 import { because } from '../../errors';
 import type { Still } from '../../still';
 import { type Format, formatOf, knownFormat } from './format';
-import { readXml } from './xml';
+import { MOST_LETTERS, readXml } from './xml';
 
 /**
  * Different texts of a whole file: at some 60 bytes each a hundred megabytes of memory. A sheet with a
@@ -12,10 +12,11 @@ import { readXml } from './xml';
 export const MOST_TEXTS = 2_000_000;
 /** Of a cell: some more than Excel has. */
 export const MOST_LOOKS = 65_535;
-/** No program lets a cell have more. */
-const MOST_LETTERS = 32_767;
 
-/** `_x000D_` is a sign that XML cannot say. */
+/**
+ * A text as it is shown: `_x000D_` is a sign that XML cannot say. Of a long one that takes half a
+ * millisecond, so it is done once for each when it is read, and not in each cell that names it.
+ */
 export const seen = (text: string): string => {
   const cut = text.length > MOST_LETTERS ? `${text.slice(0, MOST_LETTERS)}…` : text;
   return asSeen(
@@ -42,10 +43,21 @@ export const readTexts = async (part: string, still: Still): Promise<readonly st
       if (name === 'rPh') isAloud = false;
       if (name !== 'si') return;
       if (texts.length === MOST_TEXTS) throw because('tooLong');
-      texts.push(text);
+      texts.push(seen(text));
     },
   );
   return texts;
+};
+
+/** Its pattern is read when a cell first has it: a file can name thousands that no cell has. */
+export type Look = () => Format;
+
+const lookOf = (read: () => Format): Look => {
+  let format: Format | undefined;
+  return () => {
+    format ??= read();
+    return format;
+  };
 };
 
 /** How the numbers of a cell are shown, by the look it names. */
@@ -53,7 +65,7 @@ export const readLooks = async (
   part: string,
   still: Still,
   is1904: boolean,
-): Promise<readonly Format[]> => {
+): Promise<readonly Look[]> => {
   const own = new Map<number, string>();
   const looks: number[] = [];
   let list = '';
@@ -67,12 +79,13 @@ export const readLooks = async (
     if (looks.length === MOST_LOOKS) throw because('tooLong');
     looks.push(Number(tag.said('numFmtId') ?? 0));
   });
-  const made = new Map<number, Format>();
+  const made = new Map<number, Look>();
   return looks.map((id) => {
     const pattern = own.get(id);
-    const format =
-      made.get(id) ?? (pattern === undefined ? knownFormat(id, is1904) : formatOf(pattern, is1904));
-    made.set(id, format);
-    return format;
+    const look =
+      made.get(id) ??
+      lookOf(() => (pattern === undefined ? knownFormat(id, is1904) : formatOf(pattern, is1904)));
+    made.set(id, look);
+    return look;
   });
 };

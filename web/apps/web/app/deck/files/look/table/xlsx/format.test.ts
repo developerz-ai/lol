@@ -87,6 +87,70 @@ test('below zero, at zero and in text it can be another one', () => {
   expect(formatOf('0;@', false).isText).toBe(false);
 });
 
+/** What Excel offers for numbers, currencies and accounts, with what of `-1234.5` it shows in red. */
+const NEGATIVES: readonly (readonly [pattern: string, shown: string])[] = [
+  ['0.00', '-1234.50'],
+  ['0.00;[Red]0.00', '-1234.50'],
+  ['0.00_);(0.00)', '(1234.50)'],
+  ['0.00_);[Red](0.00)', '(1234.50)'],
+  ['0.00_ ;[Red]\\-0.00\\ ', '-1234.50'],
+  ['#,##0.00', '-1,234.50'],
+  ['#,##0.00;[Red]#,##0.00', '-1,234.50'],
+  ['#,##0.00;[Red]-#,##0.00', '-1,234.50'],
+  ['#,##0.00_);(#,##0.00)', '(1,234.50)'],
+  ['#,##0.00_);[Red](#,##0.00)', '(1,234.50)'],
+  ['#,##0;[Red]#,##0', '-1,235'],
+  ['$#,##0.00', '-$1,234.50'],
+  ['$#,##0.00;[Red]$#,##0.00', '-$1,234.50'],
+  ['$#,##0.00_);($#,##0.00)', '($1,234.50)'],
+  ['$#,##0.00_);[Red]($#,##0.00)', '($1,234.50)'],
+  ['"$"#,##0.00;[Red]"$"#,##0.00', '-$1,234.50'],
+  ['"$"#,##0.00_);[Red]\\("$"#,##0.00\\)', '($1,234.50)'],
+  ['[$$-409]#,##0.00;[Red][$$-409]#,##0.00', '-$1,234.50'],
+  ['[$£-809]#,##0.00;[Red]-[$£-809]#,##0.00', '-£1,234.50'],
+  ['#,##0.00\\ [$€-407];[Red]#,##0.00\\ [$€-407]', '-1,234.50 €'],
+  ['#,##0.00\\ "€";[Red]\\-#,##0.00\\ "€"', '-1,234.50 €'],
+  ['[$€-2]\\ #,##0.00;[Red][$€-2]\\ #,##0.00', '-€ 1,234.50'],
+  ['_($* #,##0.00_);_($* \\(#,##0.00\\);_($* "-"??_);_(@_)', '$(1,234.50)'],
+  ['_-$* #,##0.00_-;\\-$* #,##0.00_-;_-$* "-"??_-;_-@_-', '-$1,234.50'],
+  ['_-* #,##0.00\\ "€"_-;\\-* #,##0.00\\ "€"_-;_-* "-"??\\ "€"_-;_-@_-', '-1,234.50 €'],
+];
+
+test('a number below zero never looks like one above it where Excel says so by a colour', () => {
+  for (const [pattern, text] of NEGATIVES) {
+    expect([pattern, shown(pattern, -1234.5)]).toEqual([pattern, text]);
+    expect([pattern, /[-(]/.test(shown(pattern, 1234.5))]).toEqual([pattern, false]);
+  }
+  each([
+    ['0%;[Red]0%', [-0.5, '-50%'], [0.5, '50%']],
+    ['0.0E+00;[RED]0.0E+00', [-1234.5, '-1.2E+03']],
+    ['General;[Color 3]General', [-1.5, '-1.5']],
+    ['[Blue]0;[Color10]0', [-5, '-5'], [5, '5']],
+    // The first in a colour and not the second says as much.
+    ['[Blue]0;0', [-5, '-5'], [5, '5']],
+    // With a third part, and a fourth: what these are in, says nothing of the second.
+    ['0.0;[Red]0.0;"none"', [-5, '-5.0'], [0, 'none'], [5, '5.0']],
+    ['0.0;[Red]0.0;[Blue]0;@', [-5, '-5.0'], [0, '0'], [5, '5.0']],
+    ['0.0;[Red]0.0;;[Green]@', [-5, '-5.0'], [0, '']],
+    ['0;0;[Red]0;[Red]@', [-5, '5']],
+    // Signs that others write, and blanks as wide as one.
+    ['#,##0;[Red]▲#,##0', [-1234, '▲1,234']],
+    ['#,##0;[Red]"△ "#,##0', [-1234, '△ 1,234']],
+    ['0;[Red]\u22120', [-5, '\u22125']],
+    ['0;[Red]0-', [-5, '5-']],
+    ['_-* 0_-;[Red]_-* 0_-', [-5, '-5']],
+    // Whoever takes the sign away without a colour means it, and words are no amount.
+    ['0;0', [-5, '5']],
+    ['0;[Red]"loss"', [-5, 'loss']],
+    ['0;[Red]', [-5, '']],
+    // A condition beside a colour is not read: the plain number, which has its sign.
+    ['[Red][<0]0.00;0.00', [-1234.5, '-1234.5'], [1234.5, '1234.5']],
+    ['[Blue][>=100]0;[Red][<0]0;0', [-1234.5, '-1234.5'], [5, '5']],
+    ['0.00;[Red][<-100]0.00;0', [-1234.5, '-1234.5']],
+  ]);
+  for (const id of [6, 8, 38, 40]) expect(knownFormat(id, false).show(-5)).toStartWith('(');
+});
+
 test('days and times', () => {
   const at = 45296 + 37_200 / 86_400; // 2024-01-05 10:20:00
   each([

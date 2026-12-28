@@ -1,10 +1,10 @@
 // What the columns of a table are, from the statement it was made with: SQLite keeps that as it was
 // written, and nothing else. https://www.sqlite.org/lang_createtable.html
 import { MOST_COLUMNS, type Value } from './record';
-import { type Word, wordsIn } from './words';
+import { lower, upper, type Word, wordsIn } from './words';
 
-/** SQLite takes no longer one, unless it was built for it. */
-export const MOST_SQL = 1_000_000;
+/** In letters: 2000 columns with a line each. */
+export const MOST_SQL = 256 * 1024;
 
 /** A piece of SQL that only SQLite can work out. */
 export interface Sql {
@@ -35,7 +35,7 @@ type Kind = 'text' | 'bytes' | 'whole' | 'real';
 type Words = readonly Word[];
 
 const isWord = (word: Word | undefined, ...texts: readonly string[]): boolean =>
-  word?.is === 'word' && texts.includes(word.text.toUpperCase());
+  word?.is === 'word' && texts.includes(upper(word.text));
 const isSign = (word: Word | undefined, sign: string): boolean =>
   word?.is === 'sign' && word.text === sign;
 const isName = (word: Word | undefined): word is Word =>
@@ -77,7 +77,7 @@ const kindOf = (type: string): Kind => {
 const LARGEST = 2n ** 63n;
 const fits = (value: bigint): boolean => value >= -LARGEST && value < LARGEST;
 const wholeOf = (value: number): bigint | number =>
-  Number.isInteger(value) && fits(BigInt(value)) ? BigInt(value) : value;
+  Number.isInteger(value) && Math.abs(value) < Number(LARGEST) ? BigInt(value) : value;
 
 /** A number, as a column of this kind keeps it. `text` is how it was written. */
 const kept = (value: bigint | number, kind: Kind, text: string): Value => {
@@ -86,9 +86,13 @@ const kept = (value: bigint | number, kind: Kind, text: string): Value => {
   return kind === 'whole' && typeof value === 'number' ? wholeOf(value) : value;
 };
 
+/** With the blanks around it that SQLite passes over; a browser knows more of them. */
 const numberIn = (text: string): bigint | number | undefined => {
-  if (/^[+-]?\d{1,19}$/.test(text)) return fits(BigInt(text)) ? BigInt(text) : Number(text);
-  return /^[+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?$/i.test(text) ? Number(text) : undefined;
+  if (/^[\t-\r ]*[+-]?\d{1,19}[\t-\r ]*$/.test(text))
+    return fits(BigInt(text)) ? BigInt(text) : Number(text);
+  return /^[\t-\r ]*[+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?[\t-\r ]*$/i.test(text)
+    ? Number(text)
+    : undefined;
 };
 
 const literalOf = (words: Words, kind: Kind, sql: string): Value | Sql => {
@@ -115,7 +119,7 @@ const literalOf = (words: Words, kind: Kind, sql: string): Value | Sql => {
   const isAsked = isWord(word, 'CURRENT_TIME', 'CURRENT_DATE', 'CURRENT_TIMESTAMP');
   // A name is a text here, and in brackets a column.
   if (isAsked || (word.is !== 'text' && deep > 0)) return unread;
-  const value = kind === 'whole' || kind === 'real' ? numberIn(word.text.trim()) : undefined;
+  const value = kind === 'whole' || kind === 'real' ? numberIn(word.text) : undefined;
   return value === undefined ? word.text : kept(value, kind, word.text);
 };
 
@@ -133,17 +137,21 @@ const RULES = [
 const TABLE_RULES = ['CONSTRAINT', 'PRIMARY', 'UNIQUE', 'CHECK', 'FOREIGN'] as const;
 const PLAIN = 'BINARY';
 
-const columnOf = (words: Words, sql: string): Read | undefined => {
+const columnOf = (words: Words, sql: string, isStrict: boolean): Read | undefined => {
   const [name, ...rest] = words;
   if (!isName(name)) return undefined;
   const end = rest.findIndex((word) => isWord(word, ...RULES));
-  const type = (end < 0 ? rest : rest.slice(0, end)).map(({ text }) => text).join(' ');
-  const kind = kindOf(type);
+  const type = end < 0 ? rest : rest.slice(0, end);
+  const [only, more] = type;
+  const isAlone = (name: string): boolean => more === undefined && upper(only?.text ?? '') === name;
+  // SQLite looks for the letters in all of it, also in a remark between its words.
+  const said = only === undefined ? '' : sql.slice(only.from, type.at(-1)?.to);
+  const kind = isStrict && isAlone('ANY') ? 'bytes' : kindOf(said);
   let column: Read = {
     name: name.text,
     isReal: kind === 'real',
     missing: null,
-    isInteger: type.toUpperCase() === 'INTEGER',
+    isInteger: isAlone('INTEGER'),
     collation: PLAIN,
   };
   for (let at = end < 0 ? rest.length : end; at < rest.length; at += 1) {
@@ -153,7 +161,7 @@ const columnOf = (words: Words, sql: string): Read | undefined => {
       continue;
     }
     if (isWord(word, 'COLLATE')) {
-      column = { ...column, collation: (rest[at + 1]?.text ?? PLAIN).toUpperCase() };
+      column = { ...column, collation: upper(rest[at + 1]?.text ?? PLAIN) };
       continue;
     }
     // Whoever looks for its end goes on there, or brackets in brackets would take the square of them.
@@ -185,12 +193,12 @@ const keyIn = (rules: Words, columns: readonly Read[]): readonly Term[] | undefi
       isWord(word, 'PRIMARY') && isWord(rules[at + 1], 'KEY') && isSign(rules[at + 2], '('),
   );
   if (from < 0) return undefined;
-  const places = new Map(columns.map(({ name }, at) => [name.toLowerCase(), at]));
+  const places = new Map(columns.map(({ name }, at) => [lower(name), at]));
   return parted(bracketed(rules, from + 2) ?? []).map(([name, ...rest]) => {
-    const at = places.get(name?.text.toLowerCase() ?? '') ?? -1;
+    const at = places.get(lower(name?.text ?? '')) ?? -1;
     const collate = rest.findIndex((word) => isWord(word, 'COLLATE'));
     const collation = collate < 0 ? columns[at]?.collation : rest[collate + 1]?.text;
-    return { at, collation: (collation ?? PLAIN).toUpperCase() };
+    return { at, collation: upper(collation ?? PLAIN) };
   });
 };
 
@@ -205,10 +213,11 @@ export const createdBy = (sql: string): Created | undefined => {
   const rule = parts.findIndex(([first]) => isWord(first, ...TABLE_RULES));
   const own = rule < 0 ? parts : parts.slice(0, rule);
   if (own.length === 0 || own.length > MOST_COLUMNS) return undefined;
-  const columns = own.flatMap((part) => columnOf(part, sql) ?? []);
+  const after = words.slice(from + inside.length + 2);
+  const isStrict = after.some((word) => isWord(word, 'STRICT'));
+  const columns = own.flatMap((part) => columnOf(part, sql, isStrict) ?? []);
   if (columns.length < own.length) return undefined;
 
-  const after = words.slice(from + inside.length + 2);
   const isKeyed = after.some(
     (word, at) => isWord(word, 'WITHOUT') && isWord(after[at + 1], 'ROWID'),
   );

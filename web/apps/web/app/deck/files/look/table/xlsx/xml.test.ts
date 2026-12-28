@@ -59,6 +59,18 @@ test('elements come in their order, with their words and what is said of them', 
   expect(await heard('<a>1<b>2</b>3</a>')).toEqual(['<a', '1', '<b', '2', 'b>', 'a>']);
 });
 
+test('what no program writes so often on one element or in one text is not read on', async () => {
+  const many = 10_001;
+  expect(await why(`<a ${'b="" '.repeat(many)}/>`)).toBe('tooLong');
+  expect(await why(`<a>${'<!---->'.repeat(many)}</a>`)).toBe('tooLong');
+  expect(await why(`<a>${'<![CDATA[]]>'.repeat(many)}</a>`)).toBe('tooLong');
+  expect(await why(`<a>${'<b/><!---->'.repeat(many)}</a>`)).toBe('it was read');
+  // Of a text that is longer than any cell shows, as much is read as a cell can show.
+  const [, words = ''] = await heard(`<a>${'&#x0010ffff;'.repeat(100_000)}</a>`);
+  expect([words.length >= 32_768, words.length < 70_000]).toEqual([true, true]);
+  expect(words).toMatch(/^\u{10ffff}+$/u);
+});
+
 test('its letters are UTF-8, or what its first bytes say', () => {
   expect(textOf(new TextEncoder().encode('\ufeff<größe/>'))).toBe('<größe/>');
   const wide = new Uint8Array(
@@ -70,7 +82,8 @@ test('its letters are UTF-8, or what its first bytes say', () => {
 
 test('the page has its turn while a long one is read, and a closed window ends it', async () => {
   let turns = 0;
-  const part = `<a>${'<b/>'.repeat(150_000)}</a>`;
+  // Some tenths of a second: a remark, an element or a letter can each be all there is.
+  const part = `<a>${'<!---->'.repeat(1_500_000)}${'<b/>'.repeat(1_500_000)}</a>`;
   await readXml(
     part,
     (work) => {
@@ -79,7 +92,7 @@ test('the page has its turn while a long one is read, and a closed window ends i
     },
     () => undefined,
   );
-  expect(turns).toBe(3);
+  expect(turns).toBeGreaterThan(2);
   const closed = readXml(
     part,
     () => Promise.reject(new DOMException('closed', 'AbortError')),

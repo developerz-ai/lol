@@ -16,8 +16,8 @@ export interface PartOf {
 
 export type ReadBytes = (path: string, part: PartOf) => Promise<FilePart>;
 
-/** Beside the bytes: the first line of the answer. */
-const HEAD = 256;
+/** Beside the bytes: the first line of the answer, with a path of `MAX_PATH` in base64. */
+const HEAD = 8 * 1024;
 
 const failed = (code: number, err: string): ReturnType<typeof refuse> => {
   switch (code) {
@@ -47,9 +47,12 @@ export const bytesOf =
     });
     if (code !== 0) throw failed(code, err);
     const end = out.indexOf('\n');
-    const [, size = '', now = ''] = /^(\d+) (\S+)$/.exec(out.slice(0, end)) ?? [];
+    const [, size = '', now = '', real] = /^(\d+) (\S+)(?: (\S+))?$/.exec(out.slice(0, end)) ?? [];
     if (now === '') throw failed(1, '');
-    return { size: Number(size), stamp: now, bytes: out.slice(end + 1) };
+    return {
+      ...{ size: Number(size), stamp: now, bytes: out.slice(end + 1) },
+      ...(real !== undefined && { path: Buffer.from(real, 'base64').toString() }),
+    };
   };
 
 /** What may wait in the socket of a page when the next part is read for it. */

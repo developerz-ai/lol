@@ -27,9 +27,9 @@ const slow = (name: string, more: Partial<Table> = {}) => {
   return { leaf: { name, open }, waiting };
 };
 
-const drawn = async (book: Book, first?: number) => {
+const drawn = async (book: Book, first?: number, open?: string) => {
   const stage = aStage('/a.db', {});
-  const shown = await drawBook(stage.stage, stage.hooks, book, first);
+  const shown = await drawBook(stage.stage, { ...stage.hooks, open }, book, first);
   await Bun.sleep(1);
   const { el } = stage;
   const tabs = (): readonly El[] =>
@@ -285,6 +285,77 @@ test('one that cannot be read says why in its place, and the others are shown as
   it.el.all('button').at(-1)?.fire('click');
   await Bun.sleep(1);
   expect([it.trouble(), it.cells()[0]]).toEqual([undefined, 'bad 0']);
+});
+
+test('when the file has changed all of it is read anew, once somebody asks for that', async () => {
+  using _ = aPage();
+  let opened = 0;
+  const late: Leaf = {
+    name: 'late',
+    open: async () => {
+      opened += 1;
+      throw refused({ code: 'changed', message: 'It is another one.' });
+    },
+  };
+  const it = await drawn([leaf('one'), late, leaf('two')]);
+  await it.choose(1);
+  expect([it.trouble(), it.told.anew]).toEqual(['It is another one.', []]);
+  // What the others would show is of the file as it was, and so nothing is asked of them.
+  await it.choose(2);
+  expect([it.open(), it.trouble(), it.cells(), it.told.facts]).toEqual([
+    ['two'],
+    'It is another one.',
+    [],
+    '',
+  ]);
+  await it.choose(1);
+  it.el.all('button').at(-1)?.fire('click');
+  await Bun.sleep(1);
+  expect([it.told.anew, opened]).toEqual([['late'], 1]);
+
+  // So does one whose rows are of another file, and not one that is wrong in another way.
+  const rows = async (from: number) => {
+    if (from > 0) throw because('changed');
+    return [];
+  };
+  const more = await drawn([leaf('long', { size: 1000, rows }), leaf('two')]);
+  expect(more.told.facts).toBe('1,000 rows × 1 column');
+  const scroller = more.shown.scroller as unknown as El;
+  scroller.scrollTop = 20_000;
+  scroller.fire('scroll');
+  await Bun.sleep(1);
+  expect(more.told.facts).toBe('');
+  more.el.all('button').at(-1)?.fire('click');
+  expect(more.told.anew).toEqual(['long']);
+  // It is drawn anew with that leaf open, if it is still there.
+  const names = [leaf('one'), leaf('two'), leaf('three')];
+  expect((await drawn(names, 0, 'three')).open()).toEqual(['three']);
+  expect((await drawn(names, 1, 'gone')).open()).toEqual(['two']);
+});
+
+test('what is taken away with the keys on it hands them to the tab, and not to the page', async () => {
+  using _ = aPage();
+  const rows = async (from: number) => {
+    if (from > 0) throw because('broken');
+    return [];
+  };
+  const it = await drawn([leaf('one', { size: 1000, rows }), leaf('two')]);
+  const focused = (): string | undefined => document.activeElement?.textContent;
+  it.shown.move?.(0, 1);
+  expect(document.activeElement).toBe(it.el.all('table')[0] as never);
+  it.el.all('table')[0]?.fire('keydown', { key: 'End', ctrlKey: true });
+  await Bun.sleep(1);
+  expect([it.trouble()?.slice(0, 9), focused()]).toEqual(['This file', 'one']);
+  const again = it.el.all('button').at(-1);
+  again?.focus();
+  expect(focused()).toBe('Try again');
+  again?.fire('click');
+  expect(focused()).toBe('one');
+  await Bun.sleep(1);
+  // Keys that somebody has elsewhere stay there.
+  document.body.focus();
+  await it.choose(1);
+  expect(document.activeElement).toBe(document.body);
 });
 
 test('what somebody must know of a leaf stands over its rows, and goes with it', async () => {

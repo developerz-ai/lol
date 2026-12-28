@@ -80,7 +80,13 @@ const STATEMENTS = [
     'a TEXT',
     'a CLOB',
   ],
-  ...['a REAL GENERATED', 'a GENERATED REAL'],
+  ...['a REAL GENERATED', 'a GENERATED REAL', 'a DOUBLE/* int */PRECISION', 'a STRING'],
+  // Only the letters from A to Z have two forms.
+  ...['a, "É" INTEGER, "é" INTEGER, PRIMARY KEY ("É")', 'a, "é" INTEGER, "É", PRIMARY KEY ("é")'],
+  ...[
+    'a, "É" DEFAULT 1, "é" DEFAULT 2, PRIMARY KEY ("É")) WITHOUT ROWID --',
+    'a INTEGER prımary key',
+  ],
   // What else can stand there.
   ...[
     'a DEFAULT (1 + (2)), b DEFAULT CURRENT_TIMESTAMP COLLATE NOCASE',

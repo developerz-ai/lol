@@ -1,20 +1,12 @@
 // Which archive it is, by its first bytes, and what is in it. A zip has a list at its end, so a large
 // one is there at once. A tar is gone through head by head, and one in a gzip from its beginning on.
-import { because } from '../errors';
+import { because, toldIn } from '../errors';
 import { sniff } from '../sniff';
 import type { Progress, Source } from '../source';
-import { openZip, type Entry as Zipped } from '../zip';
-import { type Held, type Item, partOf } from './held';
-import {
-  FileTape,
-  firstOf,
-  kept,
-  MOST_READ,
-  MOST_UNPACKED,
-  PackedTape,
-  piecesOf,
-  type Unpacking,
-} from './tape';
+import { openZip, sumOf, type Entry as Zipped } from '../zip';
+import { type Held, type Item, type Part, partOf } from './held';
+import { kept, PackedTape, piecesOf, type Unpacking } from './packed';
+import { FileTape, firstOf, MOST_READ, MOST_UNPACKED, type Tape } from './tape';
 import { BLOCK, BOUNDS, type Entry, isHead, readTar } from './tar';
 
 export interface Opening {
@@ -46,8 +38,11 @@ const reading = async <T>(tape: PackedTape, job: (tape: PackedTape) => Promise<T
 };
 
 const zipItem = (source: Source, entry: Zipped): Item => {
-  const { name, size, packed, method, isLocked, at } = entry;
+  const { name, size, packed, method, isLocked, sum, at } = entry;
   if (name.endsWith('/')) return { name, is: 'folder' };
+  /** What is there only in part cannot be held against its sum. */
+  const summed = (part: Part): Part =>
+    part.end === 'all' && sumOf(part.bytes) !== sum ? { ...part, end: 'damaged' } : part;
   const read: Item['read'] = async (most, signal) => {
     if (isLocked) throw because('locked');
     if (method !== STORED && method !== DEFLATED) {
@@ -61,13 +56,13 @@ const zipItem = (source: Source, entry: Zipped): Item => {
     }
     const start = at + ZIP_HEAD_LENGTH + head.getUint16(26, true) + head.getUint16(28, true);
     if (method === STORED) {
-      return partOf(await source.read(start, Math.min(packed, most)), packed, most);
+      return summed(partOf(await source.read(start, Math.min(packed, most)), packed, most));
     }
     // Not by the zip's own way, which takes all of an entry or nothing: of a log of a gigabyte the
     // beginning is enough.
     const pieces = piecesOf(source, start, start + packed);
     const tape = new PackedTape(pieces, { format: 'deflate-raw', most: most + 1, signal });
-    return reading(tape, () => firstOf(tape, most));
+    return summed(await reading(tape, () => firstOf(tape, most)));
   };
   return { name, is: 'file', size, read };
 };
@@ -97,6 +92,14 @@ const inTar = async ({ source, progress }: Opening): Promise<Held> => {
   return { is: 'many', items, end };
 };
 
+/** Nothing but zeros is a tar without files; by itself it says nothing, so there the name has to. */
+const isTarBy = async (name: string, tape: Pick<Tape, 'take'>): Promise<boolean> => {
+  const start = await tape.take(2 * BLOCK);
+  if (isHead(start.subarray(0, BLOCK))) return true;
+  const isEmpty = start.length === 2 * BLOCK && start.every((byte) => byte === 0);
+  return isEmpty && /\.(?:tar|tgz|tar\.gz)$/i.test(name);
+};
+
 /** `app.log` of `app.log.gz`. */
 const unpackedName = (name: string): string =>
   name.replace(/\.tgz$/i, '.tar').replace(/\.gz$/i, '');
@@ -107,9 +110,7 @@ const inGzip = async ({ source, signal, progress }: Opening): Promise<Held> => {
   const pieces = kept(piecesOf(source, 0, size));
   const through = <T>(how: Omit<Unpacking, 'format'>, job: (tape: PackedTape) => Promise<T>) =>
     reading(new PackedTape(pieces(), { format: 'gzip', ...how }), job);
-  const isTar = await through({ most: BLOCK, signal }, async (tape) =>
-    isHead(await tape.take(BLOCK)),
-  );
+  const isTar = await through({ most: 2 * BLOCK, signal }, (tape) => isTarBy(source.name, tape));
   if (!isTar) {
     const read: Item['read'] = (most, until) =>
       through({ most: most + 1, signal: until }, (tape) => firstOf(tape, most));
@@ -135,8 +136,15 @@ export const openArchive = async (opening: Opening): Promise<Held | undefined> =
   const { source } = opening;
   const head = await source.head();
   // Before its first signs are looked at: they are those of the first name in it.
-  if (isHead(head.subarray(0, BLOCK))) return inTar(opening);
+  if (await isTarBy(source.name, { take: async (length) => head.subarray(0, length) })) {
+    return inTar(opening);
+  }
   const { called } = sniff(head);
   if (called === 'ZIP') return inZip(source);
-  return called === 'gzip' ? inGzip(opening) : undefined;
+  if (called === 'gzip') return inGzip(opening);
+  // One that unpacks itself begins with the program for that. The list is at the end all the same.
+  return inZip(source).catch((error: unknown) => {
+    if (toldIn(error).reason === 'broken') return undefined;
+    throw error;
+  });
 };

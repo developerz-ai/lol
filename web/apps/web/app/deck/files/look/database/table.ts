@@ -8,8 +8,8 @@ import type { Pages } from './pages';
 import { type Far, type Field, MOST_BYTES, type Row, recordsOf, widestOf } from './record';
 import { type Rows, rowsOf } from './tree';
 
-/** The grid shows some 10,000 letters of a text, and so also the words that it goes on. */
-const MOST_TEXT = 9_000;
+/** The grid shows as many letters of a text. */
+const MOST_TEXT = 10_000;
 /** What stands behind it in its row is not read: the way there leads through all that is before. */
 const MOST_ROW = 64 * 1024;
 /** Looked through together. */
@@ -42,10 +42,17 @@ const without = (t: LookTranslator, { made, missing }: Column): Cell => {
 const keyOf = (t: LookTranslator, { key }: Row): Cell =>
   cellOf(t, { value: key ?? null, size: 8, isCut: false });
 
+export interface TableInput {
+  readonly t: LookTranslator;
+  readonly pages: Pages;
+  /** Its first page. */
+  readonly root: number;
+  readonly note: string | undefined;
+}
+
+/** `created`: `undefined` when nobody knows what its columns are. */
 export const tableOf = async (
-  t: LookTranslator,
-  pages: Pages,
-  root: number,
+  { t, pages, root, note }: TableInput,
   created: Created | undefined,
 ): Promise<Table> => {
   const rows = await rowsOf(pages, root);
@@ -74,7 +81,7 @@ export const tableOf = async (
     columns: isKnown || rows.isKeyed ? names : ['rowid', ...names],
     size: rows.size,
     more: rows.more,
-    ...(pages.note !== undefined && { note: pages.note }),
+    ...(note !== undefined && { note }),
     rows: async (from, to) => {
       const some = await rows.read(from, Math.min(to, rows.size));
       return (await recordsOf(pages, some, { text: MOST_TEXT, row: MOST_ROW })).map(drawn);

@@ -56,6 +56,22 @@ test('ends that are left out, letters that are none of a tag, and remarks', () =
   ).toEqual([['x', 'y']]);
 });
 
+test('what is decoded is cleaned after that: nothing in a cell is copied and not seen', () => {
+  // Pasted into a terminal the first ends its paste mode, and the next row runs.
+  const signs = ['\u001b[201~', '\u202e', '\u200b', '\u0000', '\u009b'];
+  for (const sign of signs) {
+    const code = sign.charCodeAt(0);
+    const rest = sign.slice(1);
+    for (const written of [sign, `&#${code};${rest}`, `&#x${code.toString(16)};${rest}`]) {
+      const html = `<table><tr><td>pip install${written}</td></tr></table><p>a${written}</p>`;
+      const { rows, words } = rowsIn(html) ?? expect.unreachable('it is a table');
+      expect([rows[0]?.[0]?.text, words]).toEqual([`pip install${rest}`, `a${rest}`]);
+    }
+  }
+  // Half a letter in each of two cells would be one again in what is copied.
+  expect(cells('<table><td>&#xd83d;<td>&#xde00;</table>')).toEqual([['\ufffd', '\ufffd']]);
+});
+
 test('a script beside it or in it is left out, and never becomes words', () => {
   const html = `<table><tr><td>a<script>alert("</td><td>")</script></td><td onclick="run()">b</td>
     </tr></table><SCRIPT>document.write('<table>')</SCRIPT >`;
@@ -77,6 +93,10 @@ test('whatever is more than one plain table is none', () => {
     `<table><tr><td>${table}</td></tr></table>`,
     '<table><tr><td><img src="https://a.example/a.png">a</td></tr></table>',
     '<table><tr><td><input value="a">a</td></tr></table>',
+    `${table}<svg><text>The chart</text></svg>`,
+    '<table><tr><td>a<svg><rect/></svg></td></tr></table>',
+    '<table><tr><td><progress value="5" max="10"></progress></td></tr></table>',
+    `<meter value="0.6"></meter>${table}`,
     `${table}<script>`,
     `${table}<!--`,
     `${table}<p>${'a page '.repeat(40)}</p>`,
@@ -94,4 +114,8 @@ test('one that is larger than a page can hold is none, also when it only says so
   expect(rowsIn(`<table>${'<td>1'.repeat(200)}</table>`)?.rows[0]?.length).toBe(200);
   expect(rowsIn(`<table>${'<td>1'.repeat(201)}</table>`)).toBeUndefined();
   expect(rowsIn(`<table><td>1<td colspan=200>1</table>`)).toBeUndefined();
+  // By its letters: megabytes around one small table are not gone through.
+  const around = (letters: number) => `<table><td${' '.repeat(letters)}>1</table>`;
+  expect(rowsIn(around(1_900_000))?.rows.length).toBe(1);
+  expect(rowsIn(around(2_000_000))).toBeUndefined();
 });

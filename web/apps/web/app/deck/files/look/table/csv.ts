@@ -14,7 +14,7 @@ import type { Stage } from '../viewer';
 const MOST = 16 * 1024 * 1024;
 /** Read at once: after each it is said how far it is, and a closed window ends it. */
 const PIECE = 1024 * 1024;
-/** Looked through before the page has a turn: 16 MB take 70 to 100 ms in all, 250 at worst. */
+/** Looked through before the page has a turn: 16 MB take some 100 ms in all, 500 at worst. */
 const STEP = 2 * 1024 * 1024;
 /** As many as Excel has. Beyond them a scroll bar cannot tell one row from the next. */
 const MOST_ROWS = 2 ** 20;
@@ -22,18 +22,22 @@ const MOST_ROWS = 2 ** 20;
 const MOST_COLUMNS = 2 ** 14;
 /** A quote that is open for longer was none: without this, one that is never closed hides the rest. */
 const MOST_QUOTED = 1024 * 1024;
-/** What the sign between cells is judged by. */
+/** What the sign between cells is judged by: more, as long as there are fewer whole rows in it. */
 const SAMPLE = 32 * 1024;
-/** Whether the first row is a head is judged by so many rows, or fewer where they are wide. */
+const LEAST_ROWS = 5;
+/** More tell nothing new, and Chrome hands no function 300,000 numbers at once. */
+const ENOUGH_ROWS = 10_000;
+/** In that much even the longest cell in quotes has an end, or was none. */
+const MOST_SAMPLE = 2 * MOST_QUOTED;
+/** Two signs whose rows are so near to each other in being even are both as good. */
+const NEAR = 0.1;
+/** What is judged by cells is by those of so many rows, or of fewer where they are wide. */
 const JUDGED_ROWS = 100;
 const JUDGED_CELLS = 10_000;
 
 const [TAB, LF, CR, BLANK, QUOTE] = [9, 10, 13, 32, 34];
-/**
- * The first of them stand between cells more than in them. So where two come out as even, as in
- * `1,5;2,5`, it is the one that stands first here.
- */
-const SIGNS = [...'\t;|,'].map((sign) => sign.charCodeAt(0));
+/** Where nothing tells two of them apart, it is the one that stands first here. */
+const SIGNS = [...',;\t|'].map((sign) => sign.charCodeAt(0));
 const COMMA = 44;
 
 /** How the cells of a file are found. */
@@ -106,44 +110,6 @@ const afterCell = (bytes: Bytes, from: number, way: Way): number => {
 /** What Excel reads and writes above such a file, to say what stands between its cells. */
 const SAID = /^"?sep=([^\w\s"]|\t)"?(?:\r\n?|\n|$)/i;
 
-/**
- * The sign between the cells: with it the rows come out as long as each other. How often it stands
- * there says nothing, as a text has more commas in it than a row has cells.
- */
-const signOf = (bytes: Bytes, isTabs: boolean): number => {
-  const way = wayOf(SIGNS);
-  const rows: number[][] = [];
-  for (let at = 0; at < bytes.length; at += 1) {
-    const [start, counts] = [at, SIGNS.map(() => 0)];
-    for (; ; at += 1) {
-      at = afterCell(bytes, at, way);
-      const sign = SIGNS.indexOf(bytes[at] ?? 0);
-      if (sign < 0) break;
-      counts[sign] = (counts[sign] ?? 0) + 1;
-    }
-    if (at > start) rows.push(counts);
-  }
-  let [best, most] = [isTabs ? TAB : COMMA, 0];
-  for (const [sign, byte] of SIGNS.entries()) {
-    const counts = rows.map((row) => row[sign] ?? 0);
-    const alike = new Map<number, number>();
-    for (const count of counts) if (count > 0) alike.set(count, (alike.get(count) ?? 0) + 1);
-    const parted = [...alike.values()].reduce((sum, many) => sum + many, 0);
-    // Not even in most of the rows.
-    if (parted * 2 <= rows.length) continue;
-    if (isTabs && byte === TAB) return TAB;
-    const [usual, many] = [...alike].reduce(
-      (one, other) => (other[1] > one[1] ? other : one),
-      [0, 0],
-    );
-    // The first row is a head more often than not, and that has no numbers with a comma in them: it
-    // counts as much as all the others.
-    const even = many / rows.length + (counts[0] === usual ? 1 : 0);
-    if (even > most) [best, most] = [byte, even];
-  }
-  return best;
-};
-
 interface Found {
   /** Where each row begins and ends, one after the other. */
   readonly edges: Uint32Array;
@@ -157,7 +123,30 @@ interface Found {
 
 const pause = (): Promise<void> => new Promise((go) => setTimeout(go));
 
-/** Every row but the empty ones: what writes `\r\r\n` has one after each. */
+/** Its last byte. What Python writes on Windows ends each line with `\r\r\n`. */
+const endOfLine = (bytes: Bytes, at: number): number => {
+  if (bytes[at] !== CR) return at;
+  if (bytes[at + 1] === LF) return at + 1;
+  return bytes[at + 1] === CR && bytes[at + 2] === LF ? at + 2 : at;
+};
+
+/** These rows without the empty ones, in the same place; answers how many are left. */
+const withoutEmpty = (edges: Uint32Array, size: number): number => {
+  let left = 0;
+  for (let at = 0; at < size * 2; at += 2) {
+    const [start = 0, end = 0] = [edges[at], edges[at + 1]];
+    if (start === end) continue;
+    edges[left * 2] = start;
+    edges[left * 2 + 1] = end;
+    left += 1;
+  }
+  return left;
+};
+
+/**
+ * Every row. An empty line is one only where all rows have one cell, as that can be a value which is
+ * not there: without it those below would have the numbers of others. Before the first row it is none.
+ */
 const find = async (bytes: Bytes, sign: number, isCut: boolean, stage: Stage): Promise<Found> => {
   const way = wayOf([sign], isCut);
   const found = (more: boolean): Found => {
@@ -166,7 +155,7 @@ const find = async (bytes: Bytes, sign: number, isCut: boolean, stage: Stage): P
   };
   let edges = new Uint32Array(2048);
   let [size, width, turn] = [0, 0, STEP];
-  for (let at = 0; at < bytes.length; at += 1) {
+  for (let at = 0; at < bytes.length; at = endOfLine(bytes, at) + 1) {
     if (at >= turn) {
       await stage.still(pause());
       turn = at + STEP;
@@ -178,12 +167,16 @@ const find = async (bytes: Bytes, sign: number, isCut: boolean, stage: Stage): P
       if (bytes[at] !== sign) break;
       if (cells === MOST_COLUMNS) throw because('tooLong');
     }
-    if (at === start) continue;
-    // Its end was not read, or there is no place for it.
-    if ((isCut && at === bytes.length) || size === MOST_ROWS) {
+    if (at === start && size === 0) continue;
+    // Its end was not read.
+    if (isCut && at === bytes.length) {
       if (size === 0) throw because('tooLong');
       return found(true);
     }
+    if (cells > 1 && width === 1) size = withoutEmpty(edges, size);
+    if (at === start && width > 1) continue;
+    if (size === MOST_ROWS) return found(true);
+    width = Math.max(width, cells);
     if (size * 2 === edges.length) {
       const larger = new Uint32Array(edges.length * 2);
       larger.set(edges);
@@ -192,7 +185,6 @@ const find = async (bytes: Bytes, sign: number, isCut: boolean, stage: Stage): P
     edges[size * 2] = start;
     edges[size * 2 + 1] = at;
     size += 1;
-    width = Math.max(width, cells);
   }
   return found(isCut);
 };
@@ -225,16 +217,25 @@ const unquoted = (written: string): string => {
   return inside.replaceAll('""', '').includes('"') ? written : inside.replaceAll('""', '"');
 };
 
-const UTF8 = new TextDecoder('utf-8', { fatal: true });
+const STRICT = new TextDecoder('utf-8', { fatal: true });
+const UTF8 = new TextDecoder();
 const WINDOWS = new TextDecoder('windows-1252');
+
+/** Whether most of its bytes that are no ASCII make letters of UTF-8: then the others are damaged. */
+const isMostlyUtf8 = (row: Bytes): boolean => {
+  const good = UTF8.decode(row).replace(/[\0-\x7f\ufffd]+/g, '');
+  let others = 0;
+  for (const byte of row) if (byte > 0x7f) others += 1;
+  return new TextEncoder().encode(good).length * 2 >= others;
+};
 
 /** Row by row, so that one of another program in the middle of a log does not spoil the others. */
 const lettersOf = (row: Bytes): TextDecoder => {
   try {
-    UTF8.decode(row);
+    STRICT.decode(row);
     return UTF8;
   } catch {
-    return WINDOWS;
+    return isMostlyUtf8(row) ? UTF8 : WINDOWS;
   }
 };
 
@@ -250,10 +251,103 @@ const rowOf = (bytes: Bytes, way: Way): Row => {
   }
 };
 
-/** Nobody calls a column that: a number, a date, an address. */
+/** A row of the sample, and how often each sign stands in it outside of quotes. */
+interface Line {
+  readonly bytes: Bytes;
+  readonly counts: readonly number[];
+}
+
+/** By how many rows of so many cells something is judged. */
+const judgedOf = (width: number): number =>
+  Math.min(JUDGED_ROWS, Math.max(3, Math.floor(JUDGED_CELLS / width)));
+
+const linesOf = (bytes: Bytes, isCut: boolean): readonly Line[] => {
+  const way = wayOf(SIGNS, isCut);
+  const lines: Line[] = [];
+  for (let at = 0; at < bytes.length && lines.length < ENOUGH_ROWS; at += 1) {
+    if (bytes[at] === LF || bytes[at] === CR) continue;
+    const [start, counts] = [at, SIGNS.map(() => 0)];
+    for (; ; at += 1) {
+      at = afterCell(bytes, at, way);
+      const sign = SIGNS.indexOf(bytes[at] ?? 0);
+      if (sign < 0) break;
+      counts[sign] = (counts[sign] ?? 0) + 1;
+    }
+    // Half a row says something only where there is no other.
+    const isWhole = !isCut || at < bytes.length;
+    if (isWhole || lines.length === 0) {
+      lines.push({ bytes: bytes.subarray(start, at), counts });
+    }
+  }
+  return lines;
+};
+
+const sampleOf = (bytes: Bytes, isCut: boolean): readonly Line[] => {
+  for (let most = SAMPLE; ; most *= 2) {
+    const lines = linesOf(bytes.subarray(0, most), isCut || most < bytes.length);
+    if (lines.length >= LEAST_ROWS || most >= Math.min(MOST_SAMPLE, bytes.length)) return lines;
+  }
+};
+
+/**
+ * How much its cells look like cells with this sign between them. Numbers do most. What begins with a
+ * blank does not, as in `(X11; Linux)`, nor with a quote that belongs to more than this cell; and a
+ * comma that never stands but between two digits is a part of numbers.
+ */
+const clean = (lines: readonly Line[], sign: number): number => {
+  const way = wayOf([sign]);
+  const width = Math.max(...lines.map(({ counts }) => Math.max(...counts))) + 1;
+  const rows = lines.slice(0, judgedOf(width)).map(({ bytes }) => rowOf(bytes, way));
+  const isInNumbers = (row: Row): boolean =>
+    row.every(
+      ({ text }, at) => at === 0 || (/^\d/.test(text) && /\d$/.test(row[at - 1]?.text ?? '')),
+    );
+  if (sign === COMMA && rows.every(isInNumbers)) return 0;
+  const cells = rows.flat();
+  const sum = cells.reduce(
+    (all, { text, is }) => all + (is === 'number' ? 2 : /^[ "]/.test(text) ? 0 : 1),
+    0,
+  );
+  return sum / cells.length;
+};
+
+/**
+ * The sign between the cells: with it the rows come out as long as each other. How often it stands
+ * there says nothing, as a text has more commas in it than a row has cells.
+ */
+const signOf = (lines: readonly Line[], isTabs: boolean): number => {
+  const good: { readonly byte: number; readonly even: number }[] = [];
+  for (const [sign, byte] of SIGNS.entries()) {
+    const counts = lines.map((line) => line.counts[sign] ?? 0);
+    const alike = new Map<number, number>();
+    for (const count of counts) if (count > 0) alike.set(count, (alike.get(count) ?? 0) + 1);
+    const parted = [...alike.values()].reduce((sum, many) => sum + many, 0);
+    // Not even in most of the rows, or in one of them more often than a table can have it.
+    if (parted * 2 <= lines.length || Math.max(...counts) >= MOST_COLUMNS) continue;
+    if (isTabs && byte === TAB) return TAB;
+    const [usual, many] = [...alike].reduce(
+      (one, other) => (other[1] > one[1] ? other : one),
+      [0, 0],
+    );
+    // The first row is a head more often than not, and that has no numbers with a comma in them: it
+    // counts as much as all the others.
+    good.push({ byte, even: many / lines.length + (counts[0] === usual ? 1 : 0) });
+  }
+  const most = Math.max(...good.map(({ even }) => even));
+  const [first, ...others] = good.filter(({ even }) => most - even <= NEAR);
+  if (first === undefined) return isTabs ? TAB : COMMA;
+  if (others.length === 0) return first.byte;
+  // `1,5;2,5` is as even with one as with the other, but only one of them leaves numbers.
+  const [best] = [first, ...others]
+    .map((one) => ({ ...one, clean: clean(lines, one.byte) }))
+    .toSorted((one, other) => other.clean - one.clean || other.even - one.even);
+  return best?.byte ?? first.byte;
+};
+
+/** Nobody calls a column that: a number, a date, an address, a word for nothing. */
 const isValue = (text: string): boolean =>
   (/\d/.test(text) && !/\p{L}/u.test(text)) ||
-  /^\d{4}-\d\d-\d\dT|^https?:\/\/|^[^\s@]+@[^\s@]+$|^(?:true|false)$/i.test(text);
+  /^\d{4}-\d\d-\d\dT|^https?:\/\/|^[^\s@]+@[^\s@]+$|^(?:true|false|null|nan|n\/a|-)$/i.test(text);
 /** Codes, amounts with a unit, streets: so many of them, each with a digit, are no accident. */
 const MANY = 5;
 /** As a program calls its columns. */
@@ -309,11 +403,10 @@ const lineOf = (bytes: Bytes, place: number): number => {
 const tableOf = async (stage: Stage): Promise<Table> => {
   const { source } = stage;
   const all = evened(await read(stage));
+  const isCut = (await source.size()) > MOST;
   const [line, said] = SAID.exec(WINDOWS.decode(all.subarray(0, 16))) ?? [''];
   const bytes = all.subarray(line.length);
-  const sign =
-    said?.charCodeAt(0) ?? signOf(bytes.subarray(0, SAMPLE), /\.tsv$/i.test(source.name));
-  const isCut = (await source.size()) > MOST;
+  const sign = said?.charCodeAt(0) ?? signOf(sampleOf(bytes, isCut), /\.tsv$/i.test(source.name));
   const { edges, size, width, more, loose } = await find(bytes, sign, isCut, stage);
   const way = wayOf([sign]);
   const rows = (from: number, to: number): readonly Row[] =>
@@ -321,8 +414,7 @@ const tableOf = async (stage: Stage): Promise<Table> => {
       const place = (from + at) * 2;
       return rowOf(bytes.subarray(edges[place], edges[place + 1]), way);
     });
-  const judged = Math.min(size, JUDGED_ROWS, Math.max(3, Math.floor(JUDGED_CELLS / width)));
-  const first = rows(0, judged);
+  const first = rows(0, Math.min(size, judgedOf(width)));
   const head = isHead(first) ? 1 : 0;
   return {
     columns: Array.from({ length: width }, (_, at) =>

@@ -4,7 +4,7 @@ import { because } from '../errors';
 import type { Bytes } from '../source';
 import type { Stage } from '../viewer';
 import { isBegun } from './journal';
-import { MOST_WAL, type Wal, walOf } from './wal';
+import { isSame, MOST_WAL, type Wal, walOf } from './wal';
 
 /** What another request costs, as bytes that could come in that time: a gap this wide is read too. */
 const REQUEST = 64 * 1024;
@@ -51,6 +51,8 @@ export interface Pages {
   readonly encoding: Head['encoding'];
   /** For whoever reads the rows, when they are not all that was written, or more than that. */
   readonly note?: string;
+  /** So many come at once, as fast as one. */
+  readonly near: number;
   /** What it takes to load these, in bytes. */
   cost(numbers: readonly number[]): number;
   load(numbers: readonly number[]): Promise<ReadonlyMap<number, Bytes>>;
@@ -71,16 +73,14 @@ const runsOf = (numbers: Iterable<number>, gap: number): readonly Run[] => {
   return runs;
 };
 
-const isSame = (one: Bytes, other: Bytes): boolean =>
-  one.length === other.length && one.every((byte, at) => byte === other[at]);
-
 export const pagesOf = async (stage: Stage): Promise<Pages> => {
   const { source, still, t } = stage;
   const first = headOf(await still(source.read(0, HEAD)));
   const { size } = first;
+  const file = source.at(await source.real());
   const [found, isOpen] = await Promise.all([
-    first.isByWal ? walOf(stage, size) : undefined,
-    isBegun(stage),
+    first.isByWal ? walOf(stage, file.path, size) : undefined,
+    isBegun(stage, file.path),
   ]);
   const wal: Wal | undefined = found === 'tooLarge' ? undefined : found;
   if (wal !== undefined) {
@@ -109,11 +109,11 @@ export const pagesOf = async (stage: Stage): Promise<Pages> => {
 
   const most = `${MOST_WAL / 1024 ** 2} MB`;
   const notes = [
-    ...(found === 'tooLarge' ? [t('look.grid.oldWal', { name: `${source.name}-wal`, most })] : []),
-    ...(isOpen ? [t('look.grid.openJournal', { name: `${source.name}-journal` })] : []),
+    ...(found === 'tooLarge' ? [t('look.grid.oldWal', { name: `${file.name}-wal`, most })] : []),
+    ...(isOpen ? [t('look.grid.openJournal', { name: `${file.name}-journal` })] : []),
   ];
   return {
-    ...{ size, usable, count, encoding },
+    ...{ size, usable, count, encoding, near: REQUEST / size },
     ...(notes.length > 0 && { note: notes.join(' ') }),
     cost: (numbers) =>
       missing(numbers).reduce((sum, { from, to }) => sum + REQUEST + (to - from) * size, 0),

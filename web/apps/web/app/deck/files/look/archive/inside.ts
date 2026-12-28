@@ -109,20 +109,23 @@ export const lookInto = async (
   signal.throwIfAborted();
   const { bytes, end } = part;
   if (bytes.length === 0) {
+    // Nothing came, or not even nothing is right.
     if (end !== 'all') throw because('broken');
     return said(t('look.type.empty'), t('look.other.none'), 0);
   }
   const size = end === 'all' ? bytes.length : undefined;
   if (isText(bytes.subarray(0, START))) {
-    const text = asSeen(new TextDecoder().decode(bytes, { stream: end !== 'all' }));
+    const text = asSeen(new TextDecoder().decode(bytes, { stream: size === undefined }));
     const words = {
       all: undefined,
       more: t('look.archive.beginning', { size: sized(t.locale, bytes.length) }),
       cut: t('look.archive.rest'),
+      damaged: t('look.archive.damaged'),
     }[end];
     const note = words === undefined ? [] : [make('p', 'heldNote', [words])];
     return { nodes: [...note, printed(text, name)], size };
   }
+  if (end === 'damaged') throw because('broken');
   const { is, called, mime = '' } = sniff(bytes);
   if (mime.startsWith('image/')) {
     const all = end === 'more' ? await read(MOST_PICTURE, signal) : part;

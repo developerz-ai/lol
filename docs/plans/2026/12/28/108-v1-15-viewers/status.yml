@@ -1,18 +1,29 @@
 plan: 108-v1-15-viewers
 title: "v1.15: the files window shows the rest"
-status: in_progress
+status: done
 created_by: "claude (opus 5.6), coordinator"
 worked_by: "claude (opus 5.6), coordinator + 9 seats"
 owner: developerz-ai
-percent: 40
-current_focus: "seats build the viewers"
+percent: 100
+current_focus: "released as v1.15.0 once the pull request is merged"
 slices:
-  - { file: overview.md, status: in_progress, percent: 40 }
+  - { file: overview.md, status: done, percent: 100 }
 prs:
-  - { id: 1, slices: [overview.md], base: main, depends_on: [], gate: "bin/check, by CI's legs", state: draft }
-evidence: []
-works: []
-tried_failed: []
-deviations: []
-next_step: "gate the seats' work together, review, one PR, release v1.15.0"
+  - { id: 1, slices: [overview.md], base: main, depends_on: [], gate: "bin/check, by CI's legs", state: open }
+evidence:
+  - "web gate: 19 of 21 steps pass, 2 have nothing to do; 16 warnings, none of them refused"
+  - "scripts and site: 1113 tests pass"
+  - "SQLite against bun:sqlite: 2633 comparisons, 0 differ"
+  - "two reviews with hostile files: nothing in a file ran or made a request; 1 serious and 4 high findings, mended with a test each"
+  - "15 mistakes put back into the notebook reader and 8 into paste and copy: each fails a test, one of them only the test in a real Chrome"
+  - "real Chrome: every viewer in light, dark and on a phone; a paste and a copy with an escape in them"
+works:
+  - "a reader per format against its description, one grid for all rows: no new dependency"
+  - "clean last: signs nobody sees are taken out after every decoding, not before"
+tried_failed:
+  - "a text cleaned first and decoded after: an entity in a notebook's table put the escape back"
+deviations:
+  - "not in the plan: paste into a terminal and copy out of a file are cleaned as well, found by the review"
+  - "V7: v1.14.1's numbers are in; v1.15.0's follow after its release"
+next_step: "v1.15.0's numbers (bench/from-release.sh v1.15.0) into the README with the next round"
 last_updated: 2026-12-28

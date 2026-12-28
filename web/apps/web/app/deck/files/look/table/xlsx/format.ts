@@ -2,8 +2,9 @@
 // for what is above zero, one for below, one for zero and one for text. ECMA-376 part 1, 18.8.30-31.
 //
 // Left out, so that the plain number stands there: conditions (`[<100]`), fractions (`# ?/?`), words
-// between digits (`000-00-0000`), powers in steps of three (`##0.0E+0`). Left out and not missed: colours,
-// blanks that only line things up, what a pattern does to text. Months and days have their English names,
+// between digits (`000-00-0000`), powers in steps of three (`##0.0E+0`). Left out and not missed: blanks
+// that only line things up, what a pattern does to text, and colours: where nothing but a colour says
+// that a number is below zero, a minus does here. Months and days have their English names,
 // whatever language it asks for; years are never those of an emperor. A date it cannot read stays one:
 // `2024-01-05`.
 import { type DatePart, dateWith } from './date';
@@ -116,6 +117,9 @@ const powerWith = (pattern: string, power: string): Show | undefined => {
 };
 
 const CONDITION = /^[<>=]/;
+const COLOUR = /^(?:black|blue|cyan|green|magenta|red|white|yellow|color ?\d+)$/i;
+/** That a number is below zero, as banks and Japan write it as well. */
+const SIGN = /[-\u2212\u2013(▲△]/;
 
 /** `undefined`: there is something in it that is not read here. */
 const pieceOf = (found: Readonly<Record<string, string | undefined>>): Piece | undefined => {
@@ -230,6 +234,11 @@ const partOf = (pieces: readonly (Piece | undefined)[], is1904: boolean): Part =
   return { isDate, show: isDate ? dateOf(pieces, is1904) : numberOf(pieces) };
 };
 
+/** An amount without a sign of its own. */
+const isBare = (pieces: readonly (Piece | undefined)[]): boolean =>
+  pieces.some((piece) => typeof piece === 'object' && ['0', 'general'].includes(piece.sign)) &&
+  !pieces.some((piece) => typeof piece === 'string' && SIGN.test(piece));
+
 const GENERAL: Format = { isDate: false, isText: false, show: general };
 
 export const formatOf = (pattern: string, is1904: boolean): Format => {
@@ -237,11 +246,14 @@ export const formatOf = (pattern: string, is1904: boolean): Format => {
   const written: (Piece | undefined)[][] = [[]];
   let isForText = false;
   let hasCondition = false;
+  let hasColour = false;
   for (const { groups = {} } of pattern.matchAll(PIECES)) {
     if (groups.other === ';') written.push([]);
     else {
       isForText ||= groups.other === '@';
       hasCondition ||= CONDITION.test(groups.bracket ?? '');
+      // Of the first two parts: the others are for zero and for text.
+      hasColour ||= written.length < 3 && COLOUR.test(groups.bracket ?? '');
       written.at(-1)?.push(pieceOf(groups));
     }
   }
@@ -252,6 +264,7 @@ export const formatOf = (pattern: string, is1904: boolean): Format => {
     .map((pieces) => partOf(pieces, is1904));
   const [first] = parts;
   if (first === undefined) return { ...GENERAL, isText: true };
+  const needsMinus = parts.length === 1 || (hasColour && isBare(written[1] ?? []));
   return {
     isDate: first.isDate,
     isText: false,
@@ -260,7 +273,7 @@ export const formatOf = (pattern: string, is1904: boolean): Format => {
       const { isDate, show } = parts[nth] ?? first;
       const shown = isDate && value < 0 ? undefined : show?.(Math.abs(value));
       if (shown === undefined) return general(value);
-      return `${value < 0 && nth === 0 ? '-' : ''}${shown.trim()}`;
+      return `${value < 0 && needsMinus ? '-' : ''}${shown.trim()}`;
     },
   };
 };

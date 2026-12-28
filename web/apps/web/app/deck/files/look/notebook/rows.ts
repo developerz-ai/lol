@@ -1,7 +1,7 @@
 // The table in the HTML that pandas and its like give. HTML is never handed to the browser: this goes
 // over it once from its start to its end, and keeps the words of the cells. Whatever is more than one
 // plain table is none, and the text that stands beside it is shown.
-import { asSeen } from '../../../parts/from-relay';
+import { clean } from './clean';
 
 export interface Field {
   readonly text: string;
@@ -16,6 +16,8 @@ export interface Rows {
   readonly words: string;
 }
 
+/** Letters: one with a style for each of the most cells it may have. */
+const MOST_HTML = 2_000_000;
 /** Of the grid, each cell as large as it says it is: pandas cuts at 60 rows and 20 columns by itself. */
 const MOST_FIELDS = 20_000;
 /** In one row. A browser measures each column by itself, and a thousand of them take it a second. */
@@ -24,9 +26,10 @@ const MOST_ACROSS = 200;
 const MOST_WORDS = 200;
 
 /** Nobody reads what is in them. */
-const SILENT = /^(?:style|script|svg|button|noscript|template)$/;
+const SILENT = /^(?:style|script|button|noscript|template)$/;
 /** Without them the table would be a part of what it is. */
-const SEEN = /^(?:img|canvas|video|audio|iframe|object|embed|input|select|textarea|math)$/;
+const SEEN =
+  /^(?:img|image|svg|canvas|progress|meter|video|audio|iframe|object|embed|input|select|textarea|math)$/;
 /** Two words with one of these between them are two. */
 const APART = /^(?:br|hr|p|div|li|ul|ol|h\d|t[a-z]+|caption)$/;
 const NAME = /<(\/?)([a-z][a-z\d]*)/iy;
@@ -40,14 +43,18 @@ const SIGNS: Readonly<Record<string, string>> = {
   nbsp: ' ',
 };
 
-/** One it does not know stays as it is written. */
+/** Its words. A sign that is not known stays as it is written; what is decoded is cleaned after that. */
 const said = (html: string): string =>
-  asSeen(html)
-    .replace(/&(?:#(\d{1,7})|#x([\da-f]{1,6})|([a-z]{2,4}));/gi, (all, ten, sixteen, name) => {
-      if (name !== undefined) return SIGNS[name] ?? all;
-      const code = ten === undefined ? Number.parseInt(sixteen, 16) : Number(ten);
-      return code > 0x10ffff ? all : String.fromCodePoint(code);
-    })
+  clean(
+    html.replace(
+      /&(?:#(\d{1,7})|#x([\da-f]{1,6})|([a-z]{2,4}));/gi,
+      (all, ten?: string, sixteen?: string, name?: string) => {
+        if (name !== undefined) return SIGNS[name] ?? all;
+        const code = ten === undefined ? Number.parseInt(sixteen ?? '', 16) : Number(ten);
+        return code > 0x10ffff ? all : String.fromCodePoint(code);
+      },
+    ),
+  )
     .replace(/\s+/g, ' ')
     .trim();
 
@@ -66,8 +73,11 @@ const afterTag = (html: string, from: number): number => {
   return html.length;
 };
 
+/** Whether it is worth to look for one. */
+export const hasTable = (html: string): boolean => html.length <= MOST_HTML && /<table/i.test(html);
+
 export const rowsIn = (html: string): Rows | undefined => {
-  if (!/<table/i.test(html)) return undefined;
+  if (!hasTable(html)) return undefined;
   const rows: Field[][] = [];
   const beside: string[] = [];
   let tables = 0;
@@ -114,6 +124,8 @@ export const rowsIn = (html: string): Rows | undefined => {
     }
     at = afterTag(html, tag);
     const isEnd = slash === '/';
+    // Beside a table they do something with it; in one they are a part of it.
+    if (SEEN.test(name) || (isInside && name === 'button')) return undefined;
     if (!isEnd && SILENT.test(name)) {
       const end = new RegExp(`</${name}`, 'gi');
       end.lastIndex = at;
@@ -125,8 +137,7 @@ export const rowsIn = (html: string): Rows | undefined => {
       else return undefined;
       if (!isEnd) tables += 1;
       if (!close() || tables > 1) return undefined;
-    } else if (SEEN.test(name)) return undefined;
-    else if (isInside && (name === 'tr' || name === 'td' || name === 'th')) {
+    } else if (isInside && (name === 'tr' || name === 'td' || name === 'th')) {
       if (!close()) return undefined;
       if (name === 'tr' && !isEnd) {
         rows.push([]);

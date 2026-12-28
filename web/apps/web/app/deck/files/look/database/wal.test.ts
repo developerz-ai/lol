@@ -1,6 +1,7 @@
 import { expect, test } from '@ultimat3/testing';
 import {
   allOf,
+  bookBy,
   bySqlite,
   FILE,
   isAlike,
@@ -9,6 +10,8 @@ import {
   textsOf,
   whyNot,
 } from '../../../../../test/database-file';
+import type { LookProps } from '../contract';
+import { answering } from '../testing/file';
 
 const WAL = `${FILE}-wal`;
 const FRAME = 24 + 4096;
@@ -210,22 +213,110 @@ test('SQLite takes it over while it is read: the file is another one then', asyn
 test('a file beside it that may not be read is not passed over', async () => {
   using live = new Live('CREATE TABLE t (a)');
   const files = live.files();
-  const { stage } = (await import('../testing/file')).aStage(FILE, files);
-  const { sqliteBook } = await import('./sqlite');
-  const { Source } = await import('../source');
-  const { Lane } = await import('../lane');
   const why = { code: 'not_allowed', message: 'You may not.' } as const;
   for (const kept of [WAL, `${FILE}-journal`]) {
-    const source = new Source(FILE, {
-      read: async (path, part) => {
-        if (path === kept) return { why };
-        const bytes = files[path] ?? new Uint8Array();
-        const text = Buffer.from(bytes.slice(part.at, part.at + part.length)).toString('base64');
-        return { bytes: text, size: bytes.length, stamp: '1' };
-      },
-      signal: stage.signal,
-      lane: new Lane(),
-    });
-    expect([kept, await whyNot(sqliteBook({ ...stage, source }))]).toEqual([kept, 'not_allowed']);
+    const { read } = answering(files);
+    const refusing: LookProps['read'] = async (path, part) =>
+      path === kept ? { why } : read(path, part);
+    expect([kept, await whyNot(bookBy(FILE, refusing))]).toEqual([kept, 'not_allowed']);
   }
+});
+
+test('behind a link the newest rows are those beside the real file', async () => {
+  using live = new Live('CREATE TABLE t (a)', "INSERT INTO t VALUES ('old')");
+  live.run('PRAGMA wal_checkpoint(TRUNCATE)', "UPDATE t SET a = 'new'");
+  const files = live.files();
+  const link = '/srv/app/current.db';
+  const { read, asked } = answering({ ...files, [link]: files[FILE] ?? '' });
+  const saying: LookProps['read'] = async (path, part) => {
+    const got = await read(path, part);
+    return path === link && !('why' in got) ? { ...got, path: FILE } : got;
+  };
+  const texts = async (by: LookProps['read']): Promise<unknown> => {
+    const [leaf] = await bookBy(link, by);
+    return leaf && textsOf(await leaf.open());
+  };
+  expect(await texts(saying)).toEqual([['new']]);
+  const names = [...new Set(asked.map(({ path }) => path))];
+  expect(names.toSorted()).toEqual([WAL, `${FILE}-journal`, link].toSorted());
+  // An older relay does not say where it is, and nobody here can know.
+  expect(await texts(read)).toEqual([['old']]);
+});
+
+/** Other files each time that this path was asked for so often, one after the other and round again. */
+const versions = (
+  path: string,
+  all: readonly Readonly<Record<string, Uint8Array>>[],
+  every: number,
+  first = every,
+): LookProps['read'] => {
+  let asked = 0;
+  return async (name, { stamp, ...part }) => {
+    if (name === path) asked += 1;
+    const turn = asked <= first ? 0 : 1 + Math.floor((asked - first - 1) / every);
+    const files = all[turn % all.length] ?? {};
+    const got = await answering(files).read(name, part);
+    // The other files stay as they are.
+    const now = name === path ? String(turn) : 'same';
+    if ('why' in got) return got;
+    if (stamp !== undefined && stamp !== now) {
+      return { why: { code: 'changed', message: 'It is another one.' } };
+    }
+    return { ...got, stamp: now };
+  };
+};
+
+const LOG = `WITH RECURSIVE n (i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 1000)
+  INSERT INTO log SELECT replace(hex(zeroblob(600)), '0', 'x') FROM n`;
+
+test('one that is begun anew while it is read is read anew, and never half of each', async () => {
+  using live = new Live('CREATE TABLE t (a)', 'CREATE TABLE log (a)', 'INSERT INTO t VALUES (100)');
+  // What must not be lost stands after the first megabyte of it.
+  live.run(LOG, 'UPDATE t SET a = 0', LOG, 'PRAGMA wal_checkpoint(PASSIVE)');
+  const before = live.files();
+  live.run(LOG);
+  const after = live.files();
+  // SQLite had taken all of it over, so nothing but this file is another one.
+  expect(Buffer.compare(before[FILE] ?? new Uint8Array(), after[FILE] ?? new Uint8Array())).toBe(0);
+  expect(before[WAL]?.length).toBeGreaterThan(2_000_000);
+
+  const sizes = new Set<number>();
+  for (let first = 0; first < 24; first += 1) {
+    const [t, log] = await bookBy(FILE, versions(WAL, [before, after], Infinity, first));
+    const rows = t && (await textsOf(await t.open()));
+    expect([first, rows]).toEqual([first, [['0']]]);
+    sizes.add((await log?.open())?.size ?? 0);
+  }
+  expect([...sizes].toSorted()).toEqual([2000, 3000]);
+});
+
+test('one that is begun anew each time is not waited for, and one that is gone is not missed', async () => {
+  using live = new Live('CREATE TABLE t (a)', 'CREATE TABLE log (a)', LOG);
+  const turns = [live.files()];
+  for (let turn = 0; turn < 2; turn += 1) {
+    live.run('PRAGMA wal_checkpoint(RESTART)', LOG);
+    turns.push({ ...live.files(), [FILE]: turns[0]?.[FILE] ?? new Uint8Array() });
+  }
+  const restless = versions(WAL, turns, 3);
+  let asked = 0;
+  const counted: LookProps['read'] = (path, part) => {
+    asked += 1;
+    return restless(path, part);
+  };
+  expect(await whyNot(bookBy(FILE, counted))).toBe('changed');
+  expect(asked).toBeLessThan(40);
+
+  // Whoever had it open has closed it, and all of it is in the file now.
+  const [first] = turns;
+  live.run('PRAGMA wal_checkpoint(TRUNCATE)', 'PRAGMA journal_mode = DELETE');
+  const last = live.files();
+  expect(Object.keys(last)).toEqual([FILE]);
+  const closing = versions(WAL, [first ?? {}, last], Infinity, 3);
+  let isGone = false;
+  const read: LookProps['read'] = async (path, part) => {
+    const got = await closing(path, part);
+    if (path === WAL && 'why' in got) isGone = true;
+    return path === FILE && isGone ? answering(last).read(path, part) : got;
+  };
+  expect(await whyNot(bookBy(FILE, read))).toBe('changed');
 });

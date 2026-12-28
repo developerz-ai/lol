@@ -1,7 +1,12 @@
 import { expect, test } from '@ultimat3/testing';
 import { zip as packed } from '../../../../../../packages/relay/dev/samples/make';
+import { budget, docx } from '../../../../../../packages/relay/dev/samples/office';
 import { toldIn } from './errors';
 import type { Bytes } from './source';
+import { xlsxBook } from './table/xlsx';
+import { aStage } from './testing/file';
+import { aPage } from './testing/page';
+import { wordBy } from './word/word';
 import { here, openZip, unpacked, zipOf } from './zip';
 
 const bytes = (text: string): Bytes => new TextEncoder().encode(text);
@@ -201,6 +206,102 @@ test('of a list of more than 16 MB the first part is read, and that is not a dam
   expect([damaged.entries.length, damaged.more, damaged.isCut]).toEqual([5, true, true]);
 });
 
+test('a file that is not what was packed is refused, by those who read tables and pages too', async () => {
+  const files = { 'a.txt': 'balance: 1000\n'.repeat(9), 'b.txt': 'b' };
+  const whole = zipOf(Object.entries(files).map(([name, content]) => [name, bytes(content)]));
+  const one = whole.slice();
+  one[one.indexOf(49)] = 57; // 1000 is 9000
+  const { entries, unpack } = await openZip(here(one));
+  const [first, second] = entries;
+  if (!first || !second) expect.unreachable('two were packed');
+  expect(await why(unpack(first, 1e6))).toBe('broken');
+  expect(text(await unpack(second, 1e6))).toBe('b');
+  // Packed, and longer than what a browser hands out at once.
+  const long = await openZip(here(packed({ a: 'some words '.repeat(100_000) })));
+  const [entry] = long.entries;
+  if (!entry) expect.unreachable('one was packed');
+  expect(await long.unpack(entry, 1e7)).toHaveLength(1_100_000);
+  expect(await why(long.unpack({ ...entry, sum: entry.sum + 1 }, 1e7))).toBe('broken');
+
+  /** Of the file in this place of its list the sum is another one. */
+  const damaged = (file: Uint8Array, nth: number): Uint8Array => {
+    const out = file.slice();
+    const data = new DataView(out.buffer);
+    let row = data.getUint32(out.length - 6, true);
+    for (let at = 0; at < nth; at += 1) row += 46 + data.getUint16(row + 28, true);
+    out[row + 16] = (out[row + 16] ?? 0) ^ 1;
+    return out;
+  };
+  const book = (file: Uint8Array) => xlsxBook(aStage('/a.xlsx', { '/a.xlsx': file }).stage);
+  // The first one has the types of the others, and nobody reads that.
+  expect((await book(damaged(budget(), 0))).length).toBeGreaterThan(0);
+  expect(await why(book(damaged(budget(), 1)))).toBe('broken');
+  using _ = aPage();
+  /** Whether the library got it. */
+  const isRead = async (file: Uint8Array): Promise<boolean> => {
+    const { stage, hooks } = aStage('/a.docx', { '/a.docx': file });
+    let isIt = false;
+    const parseAsync = async () => {
+      isIt = true;
+    };
+    await wordBy(async () => ({ parseAsync }) as never)(stage, hooks).catch(() => undefined);
+    return isIt;
+  };
+  expect(await isRead(docx())).toBe(true);
+  expect(await isRead(damaged(docx(), 1))).toBe(false);
+});
+
+test('what stands before a zip or after it is no part of it', async () => {
+  const files = { 'a.txt': 'one', 'b/c.txt': 'two' };
+  const zip = packed(files);
+  const program = bytes(`#!/bin/sh\nunzip "$0"; exit\n${'x'.repeat(100_000)}`);
+  const put = (...parts: readonly Uint8Array[]): Bytes => new Uint8Array(Buffer.concat(parts));
+  const read = async (file: Bytes) => {
+    const { entries, isCut, unpack } = await openZip(here(file));
+    const all = await Promise.all(entries.map((entry) => unpack(entry, 100)));
+    return [isCut, ...entries.map(({ name }, at) => [name, text(all[at] ?? new Uint8Array(0))])];
+  };
+  const whole = [false, ['a.txt', 'one'], ['b/c.txt', 'two']];
+  expect(await read(put(program, zip))).toEqual(whole);
+  expect(await read(put(zip, new Uint8Array(4000)))).toEqual(whole);
+  expect(await read(put(program, zip, new Uint8Array(1)))).toEqual(whole);
+  expect(await read(put(program, remarked(zip, bytes('a remark')), new Uint8Array(9)))).toEqual(
+    whole,
+  );
+  // Of two the last one; and one in the remark of another is a remark, whatever stands before both.
+  expect(await read(put(packed({ other: 'zip' }), zip))).toEqual(whole);
+  expect(await read(remarked(zip, packed({ other: 'zip' })))).toEqual(whole);
+  for (const file of [put(zip, bytes('junk')), put(zip, new Uint8Array(9), bytes('junk'))]) {
+    expect(await why(openZip(here(file)))).toBe('broken');
+  }
+  // The last of three files: the names are here, and what they are of is not.
+  const last = zip.slice();
+  new DataView(last.buffer).setUint16(last.length - 22 + 4, 2, true);
+  expect(await why(openZip(here(last)))).toBe('broken');
+});
+
+test('a large zip with a program before it is found too', async () => {
+  const list = listOf([{ name: 'big.iso' }]);
+  const record = Buffer.alloc(56);
+  record.writeUInt32LE(0x06064b50);
+  record.writeBigUInt64LE(BigInt(list.length), 40);
+  record.writeBigUInt64LE(50n, 48);
+  const place = Buffer.alloc(20);
+  place.writeUInt32LE(0x07064b50);
+  place.writeBigUInt64LE(BigInt(50 + list.length), 8);
+  const end = Buffer.alloc(22, 0xff);
+  end.writeUInt32LE(0x06054b50);
+  end.writeUInt16LE(0, 20);
+  const parts = [Buffer.alloc(50), list, record, place, end];
+  for (const before of [0, 1000]) {
+    const file = new Uint8Array(Buffer.concat([Buffer.alloc(before, 'x'), ...parts]));
+    const { entries } = await openZip(here(file));
+    expect(entries.map(({ name, at }) => [name, at])).toEqual([['big.iso', before]]);
+  }
+  record.fill(0, 0, 4);
+  expect(await why(openZip(here(new Uint8Array(Buffer.concat(parts)))))).toBe('broken');
+});
+
 test('the zip handed to a library has the same files, not packed', async () => {
   const all = zipOf([
     ['word/document.xml', bytes('<w/>')],
@@ -237,6 +338,7 @@ for (const [listAt, remark] of [
     const row = new DataView(list.buffer);
     row.setUint32(0, 0x02014b50, true);
     row.setUint16(10, 8, true);
+    row.setUint32(16, 7, true);
     for (const field of [20, 24, 42]) row.setUint32(field, 0xffffffff, true);
     row.setUint16(28, name.length, true);
     row.setUint16(30, 28, true);
@@ -248,6 +350,7 @@ for (const [listAt, remark] of [
       row.setBigUint64(extra + 4 + nth * 8, BigInt(value), true);
     }
     const end64 = new Uint8Array(56);
+    new DataView(end64.buffer).setUint32(0, 0x06064b50, true);
     new DataView(end64.buffer).setBigUint64(40, BigInt(list.length), true);
     new DataView(end64.buffer).setBigUint64(48, BigInt(listAt), true);
     const end = new Uint8Array(20 + 22);
@@ -266,7 +369,7 @@ for (const [listAt, remark] of [
         Uint8Array.from({ length }, (_, nth) => known[at + nth - listAt] ?? 0),
     });
     expect(entries).toEqual([
-      { name: 'big.iso', size: 5e9, packed: 4.9e9, method: 8, isLocked: false, at: 6e9 },
+      { name: 'big.iso', size: 5e9, packed: 4.9e9, method: 8, isLocked: false, sum: 7, at: 6e9 },
     ]);
   });
 }

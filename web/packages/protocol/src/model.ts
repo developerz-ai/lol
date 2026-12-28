@@ -208,6 +208,11 @@ export interface FilePart {
   readonly size: number;
   /** Another one when the file is another. */
   readonly stamp: string;
+  /**
+   * Where it really is, when a link leads there: what a program keeps beside it is there too. Only
+   * with a part that was asked for without a stamp; an older relay never says it.
+   */
+  readonly path?: string;
 }
 
 export interface ChangedFiles {

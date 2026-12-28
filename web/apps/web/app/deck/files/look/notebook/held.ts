@@ -1,6 +1,7 @@
 // The pictures that a notebook holds itself: letters in its JSON, drawn as a file beside it would be,
 // with the same measures and only when one comes near.
 import { dataIn, dataType } from '../data';
+import { because } from '../errors';
 import { Lane } from '../lane';
 import type { Wanted } from '../markdown/pictures';
 import { type Bytes, Source } from '../source';
@@ -47,7 +48,10 @@ export const pictureAtData = (address: string, signal: AbortSignal): Picture => 
 /** A cell can show one a thousand times: it is looked for and decoded once. */
 const known = new WeakMap<Loose, Picture | undefined>();
 
-/** One that a cell of Markdown brings with it: `attachment:a%20plot.png`. */
+/**
+ * One that a cell of Markdown brings with it: `attachment:a%20plot.png`. One that is not there is a
+ * picture as well, which cannot be shown: its address is as long as somebody likes.
+ */
 export const attachmentAt = (
   attachments: Loose,
   address: string,
@@ -63,7 +67,10 @@ export const attachmentAt = (
   }
   const data = looseIn(attachments[name] ?? attachments[decoded]);
   if (!known.has(data)) known.set(data, pictureIn(data, signal));
-  return known.get(data);
+  const missing = (): never => {
+    throw because('missing', { name: decoded });
+  };
+  return known.get(data) ?? { from: new Held(missing, signal), isDrawing: false };
 };
 
 /** The best of those that say the same in other types; `type` is the one it was taken from. */

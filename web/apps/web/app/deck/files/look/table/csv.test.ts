@@ -109,6 +109,14 @@ test('of a long file the beginning is shown, to its last whole row, and that the
   expect([steps[0], steps.length, steps.at(-1)]).toEqual([1 / 16, 16, 1]);
 });
 
+test('the row that was cut has no part in how many columns there are', async () => {
+  const file = new Uint8Array(17 * MB).fill(44);
+  file.set(Buffer.from('1,2\n3,4\n'));
+  expect(await why(file)).toBe('tooLong');
+  file.fill(120, 20);
+  expect((await open(file)).columns).toEqual(['A', 'B']);
+});
+
 test('of one with a first row that is longer than that nothing can be shown', async () => {
   expect(await why(new Uint8Array(16 * MB + 1).fill(120))).toBe('tooLong');
 });
@@ -174,6 +182,16 @@ test('a line ends as Windows, Unix and old Macs end it, and the last one as it l
   }
 });
 
+test('in a file of one column an empty line is a value that is not there', async () => {
+  const table = await open('reading\n21\n\n23\n');
+  expect([table.columns, await cellsOf(table)]).toEqual([['reading'], [['21'], [''], ['23']]]);
+  expect(await rows('\n\n1\n\n\n2\n\n')).toEqual([['1'], [''], [''], ['2'], ['']]);
+  // As Python writes it on Windows: that is one end of a line, and not two.
+  expect(await rows('1\r\r\n2\r\r\n')).toEqual([['1'], ['2']]);
+  // Its second column comes late.
+  expect(await rows('1\n\n\n2\n\n3,4\n\n5')).toEqual([['1'], ['2'], ['3', '4'], ['5']]);
+});
+
 test('an empty line is no row, and one of empty cells is', async () => {
   expect(await rows('\n\n1,2\n\n,\n""\n')).toEqual([['1', '2'], ['', ''], ['']]);
 });
@@ -212,6 +230,76 @@ test('a row in other letters does not spoil those around it', async () => {
     ['2', 'größe'],
     ['1', 'größe'],
   ]);
+});
+
+test('one broken byte does not make another language of its row', async () => {
+  const cut = Buffer.from('1,Zürich\n2,Jürgen Groß,Kö');
+  expect(await rows(Buffer.concat([cut.subarray(0, -1), bytes('\n3,K\xf6ln\n')]))).toEqual([
+    ['1', 'Zürich'],
+    ['2', 'Jürgen Groß', 'K\ufffd'],
+    ['3', 'Köln'],
+  ]);
+});
+
+test('a cell that is still open where the sample ends has no say in the sign', async () => {
+  const code = (count: number): string =>
+    Array.from({ length: count }, (_, at) => `const v = f(${at});`).join('\n');
+  const file = (count: number): string =>
+    `id,name,code\n${[1, 2, 3].map((at) => `${at},a;b,"${code(count)}"\n`).join('')}`;
+  // The second is open at 32 KB; then the first is, and there is not one whole row beside the head.
+  for (const count of [1000, 4000, 30_000]) {
+    const table = await open(file(count));
+    expect([table.columns, table.size, table.note]).toEqual([['id', 'name', 'code'], 3, undefined]);
+    expect(await cellsOf(table, 2)).toEqual([['3', 'a;b', code(count)]]);
+  }
+});
+
+test('where a few rows fill the sample, more of the file is looked at', async () => {
+  const long = 'a, b\n'.repeat(20_000);
+  expect(await rows(`Sales\n1;"${long}"\n2;"${long}"\n`)).toEqual([
+    ['Sales'],
+    ['1', long],
+    ['2', long],
+  ]);
+  // Behind such a cell there may be very many rows.
+  expect((await open(`1;"${long.repeat(8)}"\n${';\n'.repeat(600_000)}`)).size).toBe(600_001);
+  // Of a row that is longer than all that, its beginning is.
+  const longer = 'a, b\n'.repeat(180_000);
+  expect(await rows(`1;"${longer}";"${longer}";"${longer}"`)).toEqual([
+    ['1', longer, longer, longer],
+  ]);
+});
+
+test('a sign that stands in a row more often than there are columns is in its texts', async () => {
+  const list = 'a,'.repeat(20_000);
+  expect(await rows(`x;${list}\ny;${list}\n`)).toEqual([
+    ['x', list],
+    ['y', list],
+  ]);
+});
+
+test('a quote that is never closed has no say in it either', async () => {
+  const table = await open(`x;y\n1;"a\n${'2,5;b, c, d\n'.repeat(200_000)}`);
+  expect([table.columns, table.size]).toEqual([['x', 'y'], 200_001]);
+  expect(table.note).toContain('line 2 ');
+});
+
+test('where two signs are as even, the comma stands between cells unless they tell otherwise', async () => {
+  expect(await rows('1,Mozilla (X11; Linux),200\n2,Mozilla (Windows; x64),404\n')).toEqual([
+    ['1', 'Mozilla (X11; Linux)', '200'],
+    ['2', 'Mozilla (Windows; x64)', '404'],
+  ]);
+  expect(await rows('a;b,c\nd;e,f\n')).toEqual([
+    ['a;b', 'c'],
+    ['d;e', 'f'],
+  ]);
+  // The commas are in the numbers, or in the middle of sentences.
+  for (const row of ['Mug;1,5 €', 'Miller, Ann;Bern, West', '1,5;2,5']) {
+    expect(await rows(`${row}\n${row}\n`)).toEqual([row.split(';'), row.split(';')]);
+  }
+  // One row of twenty is longer, which is no reason to part the numbers of all.
+  const lines = [...Array.from({ length: 20 }, () => 'Mug;1,5'), 'Mug;x;1,5'];
+  expect(await rows(lines.join('\n'))).toEqual(lines.map((line) => line.split(';')));
 });
 
 test('the sign between cells is the one that makes the rows even', async () => {
@@ -318,6 +406,7 @@ test('a row is no head as long as it can be one of the others', async () => {
     'Anna,Berlin\nBerta,Paris\n',
     'info,ready\nwarn,Disk full\ninfo,Too hot\n',
     'Anna,1\nBerta,2\nCarl,3\n',
+    'Anna,n/a\nBerta,2\nCarl,3\n',
     'Land,2019\nPeru,5\nKuba,6\n',
     'Sales\n1,2\n3,4\n',
     ',x\n1,y\n2,z\n',
@@ -360,4 +449,41 @@ test('what was read once is not read again', async () => {
   expect(await cellsOf(table, 49_999)).toEqual([['a', '1']]);
   expect(await leaf?.open()).toBe(table);
   expect(asked).toHaveLength(before);
+});
+
+/** Numbers that are the same each time: https://en.wikipedia.org/wiki/Linear_congruential_generator */
+const dice = (seed: number) => {
+  let now = seed;
+  const under = (most: number): number => {
+    now = (Math.imul(now, 1_664_525) + 1_013_904_223) >>> 0;
+    return Math.floor((now / 2 ** 32) * most);
+  };
+  return { under, one: <T>(of: readonly T[]): T => of[under(of.length)] as T };
+};
+const WORDS = ['alpha', 'x y', '', '0.25', '2026-01-02', 'é', 'fox; dog', 'a, b', '"so"', 'a | b'];
+const LINES = ['  const x = f(1);', '', '}', 'if (a == 3) {', '  call(a, b);', '  z["k"] = 4;'];
+
+test('what was written is read again, whatever stands in its cells', async () => {
+  for (let seed = 1; seed <= 150; seed += 1) {
+    const { under, one } = dice(seed);
+    const [sign, end] = [one([',', ',', ';', '\t', '|']), one(['\n', '\r\n'])];
+    const [width, most, isAll] = [1 + under(6), one([1, 5, 50, 1500]), under(2) === 0];
+    const cell = (at: number): string => {
+      if (at === 0) return String(under(1000));
+      if (at < width - 1) return one(WORDS);
+      return Array.from({ length: 1 + under(most) }, () => one(LINES)).join('\n');
+    };
+    const names = Array.from({ length: width }, (_, at) => (at === 0 ? 'id' : `col${at}`));
+    const written = Array.from({ length: 3 + under(20) }, () => names.map((_, at) => cell(at)));
+    const quoted = (text: string): string =>
+      isAll || /[",;|\t\n]/.test(text) ? `"${text.replaceAll('"', '""')}"` : text;
+    const hasHead = under(3) > 0;
+    const file = (hasHead ? [names, ...written] : written)
+      .map((row) => row.map(quoted).join(sign) + end)
+      .join('');
+    const table = await open(file);
+    const letters = [...'ABCDEF'].slice(0, width);
+    expect([seed, table.note, table.columns]).toEqual([seed, undefined, hasHead ? names : letters]);
+    expect([seed, await cellsOf(table)]).toEqual([seed, written]);
+  }
 });

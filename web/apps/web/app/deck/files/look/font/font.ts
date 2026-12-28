@@ -6,7 +6,7 @@ import { make } from '../dom';
 import type { Shown, Stage, Viewer } from '../viewer';
 import { type About, type Axis, aboutOf } from './about';
 import { loadFaces } from './faces';
-import { isIn, type Runs } from './letters';
+import type { Runs } from './letters';
 import { type Covered, coveredBy, DIGITS, SIGNS } from './scripts';
 import { tablesOf } from './tables';
 
@@ -195,12 +195,10 @@ export const font: Viewer = async (stage): Promise<Shown> => {
   const { source, still, t } = stage;
   const bytes = await still(source.whole(MOST, stage.progress));
   const tables = await still(tablesOf(bytes));
-  const show = await still(loadFaces(bytes));
   const about = aboutOf(tables);
   const { runs, glyphs, axes } = about;
-  const { family, measure, letGo } = show();
-  const has =
-    runs === undefined ? measure() : (sign: string) => isIn(runs, sign.codePointAt(0) ?? 0);
+  const show = await still(loadFaces(bytes, runs));
+  const { family, has, letGo } = show();
 
   const covered = coveredBy(has);
   const [first] = covered;

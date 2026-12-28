@@ -34,12 +34,11 @@ export const cellOf = (t: LookTranslator, field: Field | Far): Cell => {
   if (value === null) return NONE;
   if (typeof value === 'bigint') return { is: 'number', text: String(value) };
   if (typeof value === 'number') return { is: 'number', text: realOf(value) };
-  const size = sizeOf(t.locale, field.size);
-  if (typeof value === 'string') {
-    const text = asSeen(value);
-    return { text: isCut ? t('look.database.cut', { text, size }) : text };
-  }
-  return { is: 'bytes', text: [`${size}:`, hexOf(value), isCut ? '…' : ''].join(' ').trim() };
+  // The grid says that there is more, and what is copied has no words of ours in it.
+  const cut = isCut && { isCut };
+  if (typeof value === 'string') return { text: asSeen(value), ...cut };
+  const text = `${sizeOf(t.locale, field.size)}: ${hexOf(value)}`.trim();
+  return { is: 'bytes', text, ...cut };
 };
 
 export const isSql = (value: Value | Sql): value is Sql =>
