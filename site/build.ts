@@ -206,7 +206,7 @@ ${p.data ? `${jsonIn("application/ld+json", { "@context": "https://schema.org", 
 <main id="main">
 ${wholeCode(p.body)}
 </main>
-<footer class="foot"><p>MIT · by <a href="https://www.developerz.ai">developerz.ai</a> · <a href="${REPO}">developerz-ai/lol</a> · <a href="${up}measured.html">Measured</a> · built from <a href="${REPO}/tree/main/docs">docs</a></p></footer>
+<footer class="foot"><p>MIT · by <a href="https://www.developerz.ai">developerz.ai</a> · <a href="${REPO}">developerz-ai/lol</a> · <a href="https://sebyx07.com/projects/lol">sebyx07.com</a> · <a href="${up}measured.html">Measured</a> · built from <a href="${REPO}/tree/main/docs">docs</a></p></footer>
 </body>
 </html>
 `;
