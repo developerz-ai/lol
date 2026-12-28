@@ -12,5 +12,10 @@ export const VIEWERS: Readonly<Record<LookName | 'other', () => Promise<Viewer>>
   model: async () => (await import('./model/model')).model,
   film: async () => (await import('./play/play')).film,
   sound: async () => (await import('./play/play')).sound,
+  table: async () => (await import('./table/table')).table,
+  notebook: async () => (await import('./notebook/notebook')).notebook,
+  database: async () => (await import('./database/database')).database,
+  archive: async () => (await import('./archive/archive')).archive,
+  font: async () => (await import('./font/font')).font,
   other: async () => (await import('./other')).other,
 };

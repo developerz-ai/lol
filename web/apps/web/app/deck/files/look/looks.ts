@@ -10,6 +10,11 @@ const ENDINGS = {
   model: 'glb gltf stl obj ply',
   film: 'mp4 m4v webm mov ogv',
   sound: 'mp3 wav ogg oga opus m4a aac flac',
+  table: 'csv tsv xlsx xlsm',
+  notebook: 'ipynb',
+  database: 'db db3 sqlite sqlite3',
+  archive: 'zip jar war whl vsix tar tgz gz',
+  font: 'ttf otf woff woff2',
 } as const;
 
 export type LookName = keyof typeof ENDINGS;
@@ -21,7 +26,7 @@ export interface Look {
 }
 
 /** Of the kinds above these are text as well. What is none in the end is said by its reader. */
-const TEXT = ` ${ENDINGS.drawing} ${ENDINGS.markdown} gltf stl obj ply `;
+const TEXT = ` ${ENDINGS.drawing} ${ENDINGS.markdown} ${ENDINGS.notebook} gltf stl obj ply csv tsv `;
 
 export const lookOf = (file: string): Look | undefined => {
   const ending = file.slice(file.lastIndexOf('.') + 1).toLowerCase();

@@ -2,14 +2,19 @@
   "download": "Download",
   "facts": "{width} × {height}",
   "is": {
+    "archive": "Archive {name}",
+    "database": "Database {name}",
     "drawing": "Drawing {name}",
     "film": "Video {name}",
+    "font": "Font {name}",
     "image": "Picture {name}",
     "markdown": "Document {name}",
     "model": "3D model {name}",
+    "notebook": "Notebook {name}",
     "other": "File {name}",
     "pdf": "PDF {name}",
     "sound": "Sound {name}",
+    "table": "Table {name}",
     "word": "Word document {name}"
   },
   "link": {
