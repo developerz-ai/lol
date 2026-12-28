@@ -126,7 +126,8 @@ describe('scoped', () => {
       join(sandbox, 'build/debug/compile_commands.json'),
       JSON.stringify([{ directory: sandbox, file, command: `c++ -c ${file}` }]),
     );
-    writeFileSync(join(sandbox, 'g++-13'), '#!/bin/sh\nexit 1\n', { mode: 0o755 });
+    // CI's own is the first choice wherever it is: with it here, no other GCC of the machine counts.
+    writeFileSync(join(sandbox, 'g++-14'), '#!/bin/sh\nexit 1\n', { mode: 0o755 });
     const stepsFor = async (built: number): Promise<string[]> => {
       const answer: Handler = (argv) => {
         if (argv.includes('-dumpversion')) return { stdout: argv[0]?.split('-')[1] ?? '' };
@@ -206,7 +207,8 @@ describe('--syntax', () => {
     arg === '-dumpversion' ? { stdout: /-(\d+)$/.exec(cxx)?.[1] ?? '' } : {};
 
   test("the build's own GCC and the one nearest CI's read the files; nothing builds or queues", async () => {
-    writeFileSync(join(sandbox, 'g++-13'), '#!/bin/sh\nexit 1\n', { mode: 0o755 });
+    // CI's own is the first choice wherever it is: with it here, no other GCC of the machine counts.
+    writeFileSync(join(sandbox, 'g++-14'), '#!/bin/sh\nexit 1\n', { mode: 0o755 });
     const read = async (cxx: string): Promise<string[]> => {
       const root = built(cxx);
       const { c, calls } = ctx(answer, {}, root);
@@ -218,9 +220,9 @@ describe('--syntax', () => {
       return ran.map((a) => a.slice(0, 3).join(' '));
     };
     const by = (gcc: string): string => `bun scripts/gcc-syntax.ts ${gcc}`;
-    expect(await read('/usr/bin/g++-16')).toEqual([by('/usr/bin/g++-16'), by('g++-13')]);
+    expect(await read('/usr/bin/g++-16')).toEqual([by('/usr/bin/g++-16'), by('g++-14')]);
     expect(await read('/usr/bin/g++-14')).toEqual([by('/usr/bin/g++-14')]);
-    expect(await read('/usr/bin/clang++-19')).toEqual([by('g++-13')]);
+    expect(await read('/usr/bin/clang++-19')).toEqual([by('g++-14')]);
   });
 
   test('refused without a build to take the flags from; no C++ file is bad usage', async () => {
