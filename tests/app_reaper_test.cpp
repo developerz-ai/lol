@@ -1,13 +1,18 @@
 // What a crashed lol left running is ended at the next start: real process groups, each led by a
 // child of this test.
 #include "lol/app/reaper.hpp"
+#include "lol/os/fd.hpp"
+#include "lol/os/process.hpp"
 #include "lol/store/clock.hpp"
 #include "lol/store/db.hpp"
 #include "lol/store/process.hpp"
 #include "lol/store/procs.hpp"
 
 #include "support/store_fakes.hpp"
+#include <fcntl.h>
+#include <poll.h>
 #include <sys/types.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include <SQLiteCpp/Database.h>
@@ -17,9 +22,11 @@
 #include <chrono>
 #include <csignal>
 #include <functional>
+#include <optional>
 #include <string_view>
 #include <thread>
 #include <utility>
+#include <vector>
 
 using namespace lol;
 using namespace std::chrono_literals;
@@ -50,6 +57,17 @@ void left_by_a_dead_lol(store::Db& db, const Child& leader, std::string_view cmd
     const store::ProcessId owner_gone{.pid = 0x3ffffffe, .start = 1}; // above pid_max
     REQUIRE(
         store::procs::record(db, owner_gone, pid, child, cmd, std::chrono::system_clock::now()));
+}
+
+int until_told(const sigset_t& term) {
+    int got = 0;
+    return ::sigwait(&term, &got);
+}
+
+// It has ended, and nobody waited for it.
+void until_a_zombie(const Child& child) {
+    siginfo_t info{};
+    REQUIRE(::waitid(P_PID, static_cast<id_t>(child.pid()), &info, WEXITED | WNOWAIT) == 0);
 }
 
 } // namespace
@@ -105,5 +123,62 @@ TEST_CASE("reaper: a group that ignores SIGTERM is killed, and its row goes",
         CHECK(app::reap_orphans(db, 1ms).has_value());
     }
     CHECK(ended != 0);
+    CHECK(db.raw().execAndGet("SELECT COUNT(*) FROM procs").getInt() == 0);
+}
+
+TEST_CASE("reaper: a group of zombies alone holds up no start, and its row goes",
+          "[app][concurrency]") {
+    // Failure first: in a container whose first process waits for no orphan, every start waited the
+    // whole grace and a second more for them, and kept the row for the next.
+    const TempDir dir;
+    auto db = store::Db::open(dir.path() / "lol.db").value();
+    std::optional<Child> leader; // not waited for before the end of the test
+    auto grace = 10'000ms;
+    SECTION("dead before the start") {
+        leader.emplace(leads(until_told));
+        left_by_a_dead_lol(db, *leader, "npm run dev");
+        leader->kill(SIGTERM);
+        until_a_zombie(*leader);
+    }
+    SECTION("ended by its SIGTERM") {
+        leader.emplace(leads(until_told));
+        left_by_a_dead_lol(db, *leader, "npm run dev");
+    }
+    SECTION("ended by its SIGKILL") {
+        grace = 1ms;
+        leader.emplace(leads([](const sigset_t&) { return ::pause(); }));
+        left_by_a_dead_lol(db, *leader, "make watch");
+    }
+    const auto began = std::chrono::steady_clock::now();
+    CHECK(app::reap_orphans(db, grace).has_value());
+    CHECK(std::chrono::steady_clock::now() - began < 5s);
+    CHECK(db.raw().execAndGet("SELECT COUNT(*) FROM procs").getInt() == 0);
+}
+
+TEST_CASE("reaper: a group whose leader is a zombie is ended while a member of it runs",
+          "[app][concurrency]") {
+    const TempDir dir;
+    auto db = store::Db::open(dir.path() / "lol.db").value();
+    std::array<int, 2> ends{-1, -1};
+    REQUIRE(os::pipe2(ends.data(), O_CLOEXEC) == 0);
+    const os::Fd member_ended{ends[0]};
+    os::Fd held{ends[1]}; // by the member alone, as long as it runs
+    const Child leader(leads([](const sigset_t& term) {
+        if (::fork() == 0) {
+            ::alarm(60); // should nobody end it
+            for (;;) {
+                ::pause();
+            }
+        }
+        return until_told(term);
+    }));
+    held.reset();
+    left_by_a_dead_lol(db, leader, "npm run dev");
+    leader.kill(SIGTERM);
+    until_a_zombie(leader);
+    CHECK(app::running_after({leader.pid()}, 1ms) == std::vector{leader.pid()});
+    CHECK(app::reap_orphans(db, 1ms).has_value());
+    pollfd ended{.fd = member_ended.get(), .events = POLLIN, .revents = 0};
+    CHECK(::poll(&ended, 1, 5000) == 1);
     CHECK(db.raw().execAndGet("SELECT COUNT(*) FROM procs").getInt() == 0);
 }

@@ -277,8 +277,8 @@ TEST_CASE("e2e: Esc then /exit leaves no process, zombie or lock behind", "[e2e]
     // One deadline for both: lol exits and everything it started is gone.
     const auto deadline = std::chrono::steady_clock::now() + limit;
     REQUIRE(lol->write("/exit\r"));
-    // This test is the subreaper: orphaned grandchildren come here, and until they are reaped
-    // their zombies still count as group members, so reap while lol shuts down (as init would).
+    // This test is the subreaper: orphaned grandchildren come here, and it reaps them, as init
+    // would, for no zombie is to be left either.
     std::optional<Exit> exit;
     while (!exit && std::chrono::steady_clock::now() < deadline) {
         exit = lol->wait(100ms);

@@ -1189,14 +1189,8 @@ void Session::stop_all(std::chrono::milliseconds grace) {
         closing_ = true; // a run that is just starting sees it instead of the cancel
     }
     cancel();
-    const auto deadline = std::chrono::steady_clock::now() + grace;
-    for (const auto pgid : groups) {
-        while (::kill(-pgid, 0) == 0 && std::chrono::steady_clock::now() < deadline) {
-            std::this_thread::sleep_for(std::chrono::milliseconds{20});
-        }
-    }
-    for (const auto pgid : groups) {
-        (void)::kill(-pgid, SIGKILL); // zombies ignore it; the tools reap them
+    for (const auto pgid : running_after(groups, grace)) {
+        (void)::kill(-pgid, SIGKILL);
     }
     // The tools reap what died; once they have, the table's own (one by one) kill_all at
     // destruction has nothing left to wait for.

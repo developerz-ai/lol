@@ -3,6 +3,7 @@
 #include "lol/store/procs.hpp"
 
 #include "support/store_fakes.hpp"
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include <SQLiteCpp/Database.h>
@@ -153,6 +154,32 @@ TEST_CASE("procs: a group whose leader exited still counts while a member runs",
     REQUIRE(found.size() == 1);
     CHECK(found[0].id == id);
     CHECK(found[0].pgid == pgid);
+}
+
+TEST_CASE("procs: a group of zombies alone is settled, whoever should have waited for them",
+          "[store][concurrency]") {
+    const TempDir dir;
+    const FakeClock clock;
+    auto db = Db::open(dir.path() / "lol.db").value();
+    const Child leader([] { // waits to be killed, as the leader of its own group
+        ::setpgid(0, 0);
+        return ::pause();
+    });
+    const pid_t pgid = leader.pid();
+    while (::getpgid(pgid) != pgid) {
+        std::this_thread::yield();
+    }
+    const ProcessId child{.pid = pgid, .start = start_time(pgid).value_or(0)};
+    REQUIRE(child.start != 0);
+    const ProcessId owner_gone{.pid = 0x3ffffffe, .start = 1};
+    REQUIRE(procs::record(db, owner_gone, pgid, child, "npm run dev", clock.at()));
+    CHECK(procs::orphans(db, clock.at() - std::chrono::hours{1}).value().size() == 1);
+
+    leader.kill(SIGKILL);
+    siginfo_t info{};
+    REQUIRE(::waitid(P_PID, static_cast<id_t>(pgid), &info, WEXITED | WNOWAIT) == 0);
+    CHECK(procs::orphans(db, clock.at() - std::chrono::hours{1}).value().empty());
+    CHECK(db.raw().execAndGet("SELECT COUNT(*) FROM procs").getInt() == 0);
 }
 
 namespace {

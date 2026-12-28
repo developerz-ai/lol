@@ -1,5 +1,6 @@
 #include "lol/store/procs.hpp"
 
+#include "lol/os/process.hpp"
 #include "lol/store/sql.hpp"
 
 #include <cerrno>
@@ -34,7 +35,8 @@ Group group_of(const Proc& p, TimePoint booted) {
     if (!signalled && errno == EPERM) {
         return Group::other;
     }
-    return signalled || alive(p.child) ? Group::ours : Group::gone;
+    // What answers may be zombies alone, which nobody has to end.
+    return alive(p.child) || (signalled && os::group_runs(p.pgid)) ? Group::ours : Group::gone;
 }
 
 } // namespace

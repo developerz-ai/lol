@@ -328,6 +328,9 @@ TEST_CASE("os: a group is who is in it, zombies too, a session who still runs in
     CHECK(session.at(member).pgrp == member);
     CHECK_FALSE(session.at(member).zombie);
 
+    CHECK_FALSE(os::group_runs(leader.pid())); // zombies alone
+    CHECK(os::group_runs(member));
+
     CHECK(os::group_of(::getpgrp()).contains(other.pid()));
     CHECK(os::session_of(::getsid(0)).contains(other.pid()));
 }

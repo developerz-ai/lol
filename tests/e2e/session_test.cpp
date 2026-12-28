@@ -11,6 +11,7 @@
 #include "support/gate.hpp"
 #include "support/live_session.hpp"
 #include "support/lol.hpp"
+#include "support/procs.hpp"
 #include "support/requests.hpp"
 #include "support/scripted_model.hpp"
 #include <fcntl.h>
@@ -549,6 +550,25 @@ TEST_CASE("session: a command that ends between runs wakes main", "[app][e2e]") 
     CHECK(session->run_wake().exit == app::Exit::done);
     CHECK(r.requests_with("IT-ENDED\\n") == 1);
     CHECK_FALSE(session->unfinished().has_value());
+}
+
+TEST_CASE("session: leaving waits for no zombie that nobody reaps", "[app][e2e]") {
+    // As in a container whose first process waits for no orphan: they come here, and stay zombies
+    // until the end of the test.
+    SubreaperScope orphans;
+    const Rig r({{Call{"b",
+                       "bash", // `true` is an orphan of the server's group
+                       R"({"command":"(true &); exec sleep 60","background":true})"}},
+                 {report("started it")}});
+    {
+        const auto session = open_session(r.repo.root());
+        CHECK(session->run_line("start it").exit == app::Exit::done);
+        CHECK(session->at_work().size() == 1);
+        const auto began = std::chrono::steady_clock::now();
+        session->stop_all(20s);
+        CHECK(std::chrono::steady_clock::now() - began < 10s);
+    }
+    orphans.reap_orphans(0);
 }
 
 TEST_CASE("session: a resume brings the todo list back", "[app][e2e]") {
