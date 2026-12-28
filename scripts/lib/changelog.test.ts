@@ -17,8 +17,7 @@ const lines = read('CHANGELOG.md')
   .split('\n')
   .filter((line) => line.startsWith('- '));
 
-const isDay = (text: string) =>
-  /^\d{4}-\d\d-\d\d$/.test(text) && !Number.isNaN(Date.parse(text));
+const isDay = (text: string) => /^\d{4}-\d\d-\d\d$/.test(text) && !Number.isNaN(Date.parse(text));
 
 /** The day in a version's file, which is a title, that day and the text. */
 function dayOf(version: string): string {

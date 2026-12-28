@@ -42,7 +42,7 @@ Every script has `-h`. The rules for the code, the map of the repo and all the s
 - One purpose, finished: the code, its tests and its docs. Size doesn't matter.
 - A test in `tests/<module>_test.cpp` that was red before the change, with the failure case first. Tests use the fakes in `tests/support/`, never the network.
 - The docs it makes untrue, corrected: `docs/idea/` for the design, `docs/guide/` for what a user sees.
-- A title like `fix(ui): …` or `feat: …`, and in the body what changes for a user: the release notes print that section.
+- A title like `fix(ui): …` or `feat: …`, and what changes for a user as a line in `docs/changelog/next.md`: the release notes and the site are made from it.
 - Nothing private: no key, host, client or home directory. This repo is public.
 
 ## What happens then

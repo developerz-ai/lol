@@ -605,8 +605,13 @@ TEST_CASE("prompt news: a paragraph that another file has now is not lost", "[ag
     const auto then = p.prompt();
     p.dir.write("AGENTS.md", "SHARED");
     const auto news = prompt_news(then, p.prompt());
-    CHECK(news.text.contains("AGENTS.md"));
-    CHECK_FALSE(news.text.contains("CLAUDE.md"));
+    // The rule is there, in the file that shows it now, and CLAUDE.md is not said to have lost it.
+    CHECK(news.text.contains(
+        std::format("<instructions path=\"{}\">\nSHARED\n</instructions>", p.path("AGENTS.md"))));
+    CHECK(news.text.contains(
+        std::format("\n{} says nothing of its own any more: what you have of it applies only where "
+                    "another file here says it",
+                    p.path("CLAUDE.md"))));
     // Both edited alike during a run: main was told each, the prompt has one of them.
     auto known = then;
     for (const auto* name : {"CLAUDE.md", "AGENTS.md"}) {

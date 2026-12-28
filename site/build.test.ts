@@ -2,7 +2,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, extname, join } from "node:path";
-import { build, changelog, type Doc, GUIDE, hooksOf, IDEA, inlineLogo, inReadmeOrder, landing, layout, loadDocs, pagesOf, type Release, readStatus, releaseList, renderMd, rewriteHref, SITE, sections, tocOf, withAnchors, withoutInstall } from "./build";
+import { build, changelog, changelogPages, type Doc, GUIDE, hooksOf, IDEA, inlineLogo, inReadmeOrder, landing, layout, loadDocs, loadVersions, pagesOf, readStatus, renderMd, rewriteHref, SITE, sections, tocOf, versionList, withAnchors } from "./build";
 import { cuts, prepared, search } from "./docs.js";
 import { esc } from "./html";
 import { METRICS } from "./measured";
@@ -230,94 +230,39 @@ test("search marks the words it looked for, whatever they are", () => {
 });
 
 describe("changelog", () => {
-  const rel = (over: Partial<Release>): Release => ({
-    tag_name: "v0.1.0", name: "v0.1.0", published_at: "2027-01-02T00:00:00Z", html_url: "https://github.com/developerz-ai/lol/releases/tag/v0.1.0", body: "- first", draft: false, prerelease: false, ...over,
+  const version = (v: string, md = "News.\n") => ({ version: v, date: "2027-01-02", md });
+  const written = (files: Record<string, string>) => {
+    const d = tempDir();
+    for (const [file, text] of Object.entries(files)) writeFileSync(join(d, file), text);
+    return d;
+  };
+  test("the versions come from their files, the newest first by number, without what is not released", () => {
+    const text = (v: string) => `# ${v}\n\n2027-01-02\n\nNews of ${v}.\n`;
+    const d = written({ "1.9.0.md": text("1.9.0"), "1.10.0.md": text("1.10.0"), "1.9.1.md": text("1.9.1"), "next.md": "# Unreleased\n\n- Soon.\n" });
+    expect(loadVersions(d).map((v) => v.version)).toEqual(["1.10.0", "1.9.1", "1.9.0"]);
+    expect(loadVersions(d)[0]).toEqual({ version: "1.10.0", date: "2027-01-02", md: "News of 1.10.0.\n" });
   });
-  test("an offline build says so instead of claiming no releases", () => {
-    expect(changelog(null)).toContain("Offline build");
+  test.each([["another title", "# 1.0.1\n\n2027-01-02\n\nNews.\n"], ["no day", "# 1.0.0\n\nNews.\n"], ["no text", "# 1.0.0\n\n2027-01-02\n"]])("a file with %s is an error that names it", (_, text) => {
+    expect(() => loadVersions(written({ "1.0.0.md": text }))).toThrow(/1\.0\.0\.md: not '# 1\.0\.0', its day and what changed/);
   });
-  test("no releases and drafts only say none yet", () => {
-    expect(changelog([])).toContain("No releases yet");
-    expect(changelog([rel({ draft: true })])).toContain("No releases yet");
+  test("a version keeps its address and its release, and the versions are listed", () => {
+    const html = changelog([version("1.4.0"), version("1.3.0")]);
+    expect([...html.matchAll(/<h2 id="([^"]*)"><a href="([^"]*)">([^<]*)</g)].map((m) => m.slice(1))).toEqual(["1.4.0", "1.3.0"].map((v) => [`v${v}`, `https://github.com/developerz-ai/lol/releases/tag/v${v}`, `lol ${v}`]));
+    expect(html).toContain('<time datetime="2027-01-02">2027-01-02</time>');
+    expect(versionList([version("1.4.0")])).toBe('<li><a href="#v1.4.0">lol 1.4.0</a></li>');
   });
-  test("the headings of a release's notes sit under its own", () => {
-    const html = changelog([rel({ body: "## Fixes\n\n### Small ones" })]);
-    expect(html).toContain('<h2 id="v0.1.0">');
-    expect(html).toContain("<h3>Fixes</h3>");
+  test("the headings of a version's text sit under its own, and two versions may have the same", () => {
+    const html = changelog([version("1.4.0", "## Fixes\n\n### Small ones\n"), version("1.3.0", "## Fixes\n")]);
+    expect(html.match(/<h3>Fixes<\/h3>/g)).toHaveLength(2);
     expect(html).toContain("<h4>Small ones</h4>");
+    expect(html.match(/ id="/g)).toHaveLength(2);
   });
-  test("how to install is said once on this site, not in the notes of every release", () => {
-    expect(withoutInstall("## Fixes\n- a\n\n## Install\n```sh\n# or: lol update\n```\nSigned.\n\n### More\nx\n\n## Good to know\n- b")).toBe("## Fixes\n- a\n\n## Good to know\n- b");
-    expect(withoutInstall("## Fixes\n- Install it\n")).toBe("## Fixes\n- Install it\n");
-    // An example is no section, whatever fences it, and a shorter or other fence does not end it.
-    for (const [open, inside] of [["~~~", "```"], ["````md", "```"], ["```", "~~~"]] as const) {
-      const example = `## Fixes\n${open}\n${inside}\n## Install\n${open.replace("md", "")}\n- b\n`;
-      expect(withoutInstall(`${example}## Install\ncurl`)).toBe(example.trimEnd());
-    }
-    const html = changelog([rel({ body: "## Fixes\n\n- a\n\n## Install\n\ncurl\n\n**Full changelog**: https://a.example" })]);
-    expect(html).toContain("<li>a</li>");
-    expect(html).not.toMatch(/curl|Full changelog/);
-  });
-  test("a pre-release goes once its release is out, and the releases are listed", () => {
-    const [rc, full, next] = [rel({ tag_name: "v1.4.0-rc.1", name: "rc", prerelease: true }), rel({ tag_name: "v1.4.0", name: "lol 1.4.0" }), rel({ tag_name: "v1.5.0-rc.1", name: "next", prerelease: true })];
-    const ids = (list: Release[]) => [...changelog(list).matchAll(/<h2 id="([^"]*)"/g)].map((m) => m[1]);
-    expect(ids([next, full, rc])).toEqual(["v1.5.0-rc.1", "v1.4.0"]);
-    expect(ids([rc])).toEqual(["v1.4.0-rc.1"]);
-    expect(releaseList([full, rc])).toBe('<li><a href="#v1.4.0">lol 1.4.0</a></li>');
-  });
-  test("release notes keep their text, lists, code and links", () => {
-    const html = changelog([rel({ body: "- first `a<b>`\n- [web](https://a.example/?b=1&c=2), [http](http://a.example), [mail](mailto:me@a.example), [page](guide/start.html#x)" })]);
-    expect(html).toContain("<li>first <code>a&lt;b&gt;</code></li>");
-    expect(html).toContain("2027-01-02");
-    for (const to of ["https://a.example/?b=1&amp;c=2", "http://a.example", "mailto:me@a.example", "guide/start.html#x"]) expect(html).toContain(`<a href="${to}">`);
-  });
-  // A release's notes repeat the bodies of PRs, and this site hands out the install command.
-  const hostile = [
-    "<script>alert(1)</script>",
-    "<img src=x onerror=alert(1)>",
-    "text <ImG/sRc=x oNeRrOr=alert(1)> text",
-    "<svg onload=alert(1)>",
-    "<details open ontoggle=alert(1)>\n\n**x**\n\n</details>",
-    "- [ ] <iframe srcdoc='<script>alert(1)</script>'>",
-    "| a |\n|---|\n| <b onmouseover=alert(1)>x</b> |",
-    "<!-- --><style>*{display:none}</style>",
-    '<a href="javascript:alert(1)">x</a>',
-    "[x](javascript:alert(1))",
-    "[x](JaVaScRiPt:alert(1))",
-    "[x](java&#115;cript:alert(1))",
-    "[x](javascript&colon;alert(1))",
-    "[x](&#x6A;avascript:alert(1))",
-    "[x][r]\n\n[r]: javascript:alert(1)",
-    "[r]\n\n[r]: <javascript:alert(1)> 'title'",
-    "<javascript:alert(1)>",
-    "[x](data:text/html;base64,PHNjcmlwdD4=)",
-    "[x](vbscript:alert(1))",
-    "![x](javascript:alert(1))",
-    "![x](https://a.example/pixel.png)",
-    '[x](https://a.example "t\\" onmouseover=alert(1) y=")',
-    '[x](https://a.example/"onmouseover="alert(1))',
-    '```"><img/src=x/onerror=alert(1)>\nx\n```',
-  ];
-  test.each(hostile)("release notes can only be text: %j", (body) => {
-    const release = rel({ name: body, tag_name: body, body });
-    const page = changelog([release]) + releaseList([release]);
-    let seen = 0;
-    new HTMLRewriter()
-      .on("*", {
-        element(el) {
-          seen++;
-          expect(el.tagName).toMatch(/^(h[1-6]|a|p|article|time|ul|ol|li|pre|code|em|strong|input|table|thead|tbody|tr|th|td|br)$/);
-          for (const [name, value] of el.attributes) {
-            expect(name).toMatch(/^(href|title|class|id|datetime|type|checked|disabled)$/);
-            if (name === "href") expect(["https:", "http:", "mailto:"]).toContain(new URL(value.replace(/&#?\w+;/g, ""), SITE).protocol);
-          }
-        },
-      })
-      .transform(page);
-    expect(seen).toBeGreaterThan(4);
-  });
-  test("a release whose own link is no web address is an error", () => {
-    expect(() => changelog([rel({ html_url: "javascript:alert(1)" })])).toThrow("javascript:");
+  test("its links lead to pages of the site, and the guide's to a version", () => {
+    const all = new Map([...pages, ...changelogPages([version("1.3.0")])]);
+    const html = changelog([version("1.4.0", "[a](../guide/start.md#key) [b](1.3.0.md) [c](../decisions/001-x.md)\n")], all);
+    for (const to of ["guide/start.html#key", "changelog.html#v1.3.0", "https://github.com/developerz-ai/lol/blob/main/docs/decisions/001-x.md"]) expect(html).toContain(`href="${to}"`);
+    expect(rewriteHref("../../CHANGELOG.md", "docs/guide", "guide", all)).toBe("../changelog.html");
+    expect(rewriteHref("../changelog/1.3.0.md", "docs/guide", "guide", all)).toBe("../changelog.html#v1.3.0");
   });
 });
 
@@ -326,7 +271,7 @@ describe("build", () => {
     const out = join(tempDir(), "dist");
     mkdirSync(out);
     writeFileSync(join(out, "stale.html"), "old");
-    const written = build(out, []);
+    const written = build(out);
     expect(existsSync(join(out, "stale.html"))).toBe(false);
     for (const p of [...written, "guide/index.html", "docs/index.html", "favicon.svg", "install.sh", "docs.js", "og.png", "apple-touch-icon.png", "guide/search.json", "docs/search.json", ".nojekyll", "robots.txt", "sitemap.xml"]) expect(existsSync(join(out, p))).toBe(true);
     const indexOf = (part: string) => JSON.parse(readFileSync(join(out, part, "search.json"), "utf8")) as ReturnType<typeof sections>;
