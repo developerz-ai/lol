@@ -9,6 +9,9 @@ import { furnish } from '../../../../test/stage';
 import type { LookProps } from './contract';
 import { answering } from './testing/file';
 
+/** The first test builds the island, and on a busy machine that takes its time. */
+const BUILD_MS = 240_000;
+
 const root = join(import.meta.dir, '../../../../../..');
 const file = 'apps/web/app/deck/files/look/look.island.tsx';
 
@@ -134,177 +137,213 @@ const mounted = async (path: string, given: Given, isWaited = true) => {
   return { it, head, look, until, button, press, key, gone, texts };
 };
 
-test('a file nothing draws says what it is, how large, and is downloaded as it is', async () => {
-  const at = await mounted('/srv/a.bin', {
-    files: { '/srv/a.bin': '\0\x01\x02' },
-    elements: saving,
-  });
-  using _ = at.it;
-  expect(at.look().textContent).toContain('Data');
-  expect(at.look().getAttribute('aria-label')).toBe('File a.bin, 3B');
-  expect(at.head().textContent).toContain('3B');
-  at.press('Download');
-  await at.until(() => downloads.length === 1);
-  const [saved] = downloads;
-  const blob = urls.get(saved?.href ?? '');
-  // Opened by mistake it must not be a page of ours.
-  expect([saved?.name, blob?.type, blob?.size]).toEqual(['a.bin', 'application/octet-stream', 3]);
-  await at.until(() => at.button('Download') !== undefined);
-  // No zoom, nothing to scroll: the keys are the browser's.
-  for (const name of ['+', '-', '0', 'ArrowDown', ' ', 'Enter', 'a'])
-    expect(at.key(name)).toBe(false);
-});
+test(
+  'a file nothing draws says what it is, how large, and is downloaded as it is',
+  async () => {
+    const at = await mounted('/srv/a.bin', {
+      files: { '/srv/a.bin': '\0\x01\x02' },
+      elements: saving,
+    });
+    using _ = at.it;
+    expect(at.look().textContent).toContain('Data');
+    expect(at.look().getAttribute('aria-label')).toBe('File a.bin, 3B');
+    expect(at.head().textContent).toContain('3B');
+    at.press('Download');
+    await at.until(() => downloads.length === 1);
+    const [saved] = downloads;
+    const blob = urls.get(saved?.href ?? '');
+    // Opened by mistake it must not be a page of ours.
+    expect([saved?.name, blob?.type, blob?.size]).toEqual(['a.bin', 'application/octet-stream', 3]);
+    await at.until(() => at.button('Download') !== undefined);
+    // No zoom, nothing to scroll: the keys are the browser's.
+    for (const name of ['+', '-', '0', 'ArrowDown', ' ', 'Enter', 'a'])
+      expect(at.key(name)).toBe(false);
+  },
+  BUILD_MS,
+);
 
 /** As a browser that has read it: 960 × 600 in a window of 480 × 300. */
 const readable = {
   ...{ decode: async () => undefined, naturalWidth: 960, naturalHeight: 600 },
 };
 
-test('a picture is made larger and moved by buttons and keys', async () => {
-  const at = await mounted('/a.png', { files: { '/a.png': picture() }, elements: readable });
-  using _ = at.it;
-  const surface = at.it.find('img')?.parentNode ?? expect.unreachable('no surface');
-  Object.assign(surface, { clientWidth: 480, clientHeight: 300 });
-  expect(at.key('0')).toBe(true);
-  const zoom = () => at.it.find('button[title="Show all of it"]')?.textContent;
-  await at.until(() => zoom() === '50%');
-  at.press('Larger');
-  await at.until(() => zoom() === '75%');
-  expect(at.key('+')).toBe(true);
-  expect(at.key('-')).toBe(true);
-  at.press('Smaller');
-  await at.until(() => zoom() === '50%');
-  at.key('=');
-  expect(at.key('ArrowLeft')).toBe(true);
-  expect(at.it.find('img')?.getAttribute('style') ?? '').not.toContain('translate(0px, 0px)');
-  at.it.fire('button[title="Show all of it"]', 'click');
-  await at.until(() => zoom() === '50%');
-  // A shortcut of the browser or of the deck is not for it.
-  expect([at.key('+', { ctrlKey: true }), at.key('-', { altKey: true })]).toEqual([false, false]);
-  expect(at.head().textContent).toContain('960 × 600');
-});
-
-test('a document scrolls by the keys, and says where a link leads before it opens', async () => {
-  const files = { '/srv/a.md': '[out](https://example.com/x) [in](b.ts#L3)' };
-  const at = await mounted('/srv/a.md', { files });
-  using _ = at.it;
-  const scrolled: unknown[] = [];
-  const scroller = at.it.find('p')?.parentNode?.parentNode as unknown as Loose;
-  Object.assign(scroller, { clientHeight: 100, scrollBy: (by: unknown) => scrolled.push(by) });
-  for (const name of ['ArrowDown', 'PageDown', ' ', 'Home']) expect(at.key(name)).toBe(true);
-  expect(scrolled).toEqual([{ left: 0, top: 60 }, { top: 90 }, { top: 90 }, { top: -1e8 }]);
-  // On a button inside, the space bar presses that.
-  expect(at.key(' ', { target: {} })).toBe(false);
-  expect(at.it.find('[role="alert"]')).toBeNull();
-  at.press('out');
-  await at.until(() => at.it.text('[role="alert"]').includes('https://example.com/x'));
-  at.press('Stay here');
-  await at.until(() => at.it.find('[role="alert"]') === null);
-  at.press('out');
-  await at.until(() => at.it.find('[role="alert"]') !== null);
-  expect(at.button('Open in a new tab').getAttribute('href')).toBe('https://example.com/x');
-  at.press('in');
-  expect(at.gone).toEqual([['/srv/b.ts', 3]]);
-});
-
-test('what goes wrong is said, and tried again', async () => {
-  const { read } = answering({ '/a.bin': '\0' });
-  let isUp = false;
-  const at = await mounted('/a.bin', {
-    read: async (...given) =>
-      isUp ? read(...given) : { why: { code: 'forbidden', message: 'You may not read it.' } },
-  });
-  using _ = at.it;
-  expect(at.it.text('[role="alert"]')).toContain('You may not read it.');
-  isUp = true;
-  at.press('Try again');
-  await at.until(() => at.look().textContent.includes('Data'));
-  expect(at.it.find('[role="alert"]')).toBeNull();
-});
-
-test('a relay from before the viewers is told apart from a file that is broken', async () => {
-  const invalid = async () => ({ why: { code: 'invalid', message: 'What?' } });
-  const old = await mounted('/a.png', { read: invalid });
-  using _ = old.it;
-  expect(old.it.text('[role="alert"]')).toContain('too old for this');
-});
-
-test('one that takes long says how far it is, and closed it asks for nothing more', async () => {
-  const waits: (() => void)[] = [];
-  const { asked, read } = answering({ '/a.bin': '\0' });
-  const at = await mounted(
-    '/a.bin',
-    {
-      read: async (...given) => {
-        await new Promise<void>((go) => waits.push(go));
-        return read(...given);
-      },
-    },
-    false,
-  );
-  expect(at.it.text('p')).toBe('');
-  await Bun.sleep(420);
-  await at.until(() => at.it.text('p') === 'Loading');
-  at.it[Symbol.dispose]();
-  for (const go of waits) go();
-  await Bun.sleep(1);
-  expect(asked).toHaveLength(1);
-});
-
-test('a download can be stopped, and one that fails says why', async () => {
-  const { read } = answering({ '/a.bin': new Uint8Array(100_000) });
-  let mode: 'up' | 'slow' | 'down' = 'up';
-  const at = await mounted('/a.bin', {
-    read: async (path, part) => {
-      if (mode === 'slow' && part.at > 0) await new Promise(() => undefined);
-      if (mode === 'down') return { why: { code: 'gone', message: 'It is gone.' } };
-      return read(path, part);
-    },
-  });
-  using _ = at.it;
-  mode = 'slow';
-  at.press('Download');
-  await at.until(() => at.head().textContent.includes('0%'));
-  at.press('Stop the download');
-  await at.until(() => !at.head().textContent.includes('0%'));
-  mode = 'down';
-  at.press('Download');
-  await at.until(() => at.it.text('[role="alert"]').includes('It is gone.'));
-  expect(urls.size).toBe(0);
-  // What is looked at is still there, and the words go when they are read or tried again.
-  expect(at.look().textContent).toContain('Data');
-  at.press('Close');
-  await at.until(() => at.it.find('[role="alert"]') === null);
-  at.press('Download');
-  await at.until(() => at.it.find('[role="alert"]') !== null);
-  mode = 'slow';
-  at.press('Try again');
-  await at.until(() => at.it.find('[role="alert"]') === null);
-  expect(at.look().textContent).toContain('Data');
-});
-
-test('one that is text under the name of another kind is told to the window', async () => {
-  const files = { '/a.png': 'version https://git-lfs.github.com/spec/v1\n', '/a.doc': 'NAME\n' };
-  for (const path of ['/a.png', '/a.doc']) {
-    const at = await mounted(path, { files }, false);
+test(
+  'a picture is made larger and moved by buttons and keys',
+  async () => {
+    const at = await mounted('/a.png', { files: { '/a.png': picture() }, elements: readable });
     using _ = at.it;
-    await at.until(() => at.texts.length > 0);
-    expect([at.texts, at.it.find('[role="alert"]')]).toEqual([[path], null]);
-  }
-  // One that is broken is not.
-  const broken = await mounted('/b.png', { files: { '/b.png': '\0\x01' } });
-  using _ = broken.it;
-  expect(broken.it.text('[role="alert"]')).toContain('damaged');
-  expect(broken.texts).toEqual([]);
-});
+    const surface = at.it.find('img')?.parentNode ?? expect.unreachable('no surface');
+    Object.assign(surface, { clientWidth: 480, clientHeight: 300 });
+    expect(at.key('0')).toBe(true);
+    const zoom = () => at.it.find('button[title="Show all of it"]')?.textContent;
+    await at.until(() => zoom() === '50%');
+    at.press('Larger');
+    await at.until(() => zoom() === '75%');
+    expect(at.key('+')).toBe(true);
+    expect(at.key('-')).toBe(true);
+    at.press('Smaller');
+    await at.until(() => zoom() === '50%');
+    at.key('=');
+    expect(at.key('ArrowLeft')).toBe(true);
+    expect(at.it.find('img')?.getAttribute('style') ?? '').not.toContain('translate(0px, 0px)');
+    at.it.fire('button[title="Show all of it"]', 'click');
+    await at.until(() => zoom() === '50%');
+    // A shortcut of the browser or of the deck is not for it.
+    expect([at.key('+', { ctrlKey: true }), at.key('-', { altKey: true })]).toEqual([false, false]);
+    expect(at.head().textContent).toContain('960 × 600');
+  },
+  BUILD_MS,
+);
 
-test('on the page it belongs to it has no file, and leaves it as it is', async () => {
-  using it = await mountIsland({
-    build: buildIslands,
-    root,
-    file,
-    props: {},
-    shell: '<p>Here.</p>',
-  });
-  expect(it.text('p')).toBe('Here.');
-});
+test(
+  'a document scrolls by the keys, and says where a link leads before it opens',
+  async () => {
+    const files = { '/srv/a.md': '[out](https://example.com/x) [in](b.ts#L3)' };
+    const at = await mounted('/srv/a.md', { files });
+    using _ = at.it;
+    const scrolled: unknown[] = [];
+    const scroller = at.it.find('p')?.parentNode?.parentNode as unknown as Loose;
+    Object.assign(scroller, { clientHeight: 100, scrollBy: (by: unknown) => scrolled.push(by) });
+    for (const name of ['ArrowDown', 'PageDown', ' ', 'Home']) expect(at.key(name)).toBe(true);
+    expect(scrolled).toEqual([{ left: 0, top: 60 }, { top: 90 }, { top: 90 }, { top: -1e8 }]);
+    // On a button inside, the space bar presses that.
+    expect(at.key(' ', { target: {} })).toBe(false);
+    expect(at.it.find('[role="alert"]')).toBeNull();
+    at.press('out');
+    await at.until(() => at.it.text('[role="alert"]').includes('https://example.com/x'));
+    at.press('Stay here');
+    await at.until(() => at.it.find('[role="alert"]') === null);
+    at.press('out');
+    await at.until(() => at.it.find('[role="alert"]') !== null);
+    expect(at.button('Open in a new tab').getAttribute('href')).toBe('https://example.com/x');
+    at.press('in');
+    expect(at.gone).toEqual([['/srv/b.ts', 3]]);
+  },
+  BUILD_MS,
+);
+
+test(
+  'what goes wrong is said, and tried again',
+  async () => {
+    const { read } = answering({ '/a.bin': '\0' });
+    let isUp = false;
+    const at = await mounted('/a.bin', {
+      read: async (...given) =>
+        isUp ? read(...given) : { why: { code: 'forbidden', message: 'You may not read it.' } },
+    });
+    using _ = at.it;
+    expect(at.it.text('[role="alert"]')).toContain('You may not read it.');
+    isUp = true;
+    at.press('Try again');
+    await at.until(() => at.look().textContent.includes('Data'));
+    expect(at.it.find('[role="alert"]')).toBeNull();
+  },
+  BUILD_MS,
+);
+
+test(
+  'a relay from before the viewers is told apart from a file that is broken',
+  async () => {
+    const invalid = async () => ({ why: { code: 'invalid', message: 'What?' } });
+    const old = await mounted('/a.png', { read: invalid });
+    using _ = old.it;
+    expect(old.it.text('[role="alert"]')).toContain('too old for this');
+  },
+  BUILD_MS,
+);
+
+test(
+  'one that takes long says how far it is, and closed it asks for nothing more',
+  async () => {
+    const waits: (() => void)[] = [];
+    const { asked, read } = answering({ '/a.bin': '\0' });
+    const at = await mounted(
+      '/a.bin',
+      {
+        read: async (...given) => {
+          await new Promise<void>((go) => waits.push(go));
+          return read(...given);
+        },
+      },
+      false,
+    );
+    expect(at.it.text('p')).toBe('');
+    await Bun.sleep(420);
+    await at.until(() => at.it.text('p') === 'Loading');
+    at.it[Symbol.dispose]();
+    for (const go of waits) go();
+    await Bun.sleep(1);
+    expect(asked).toHaveLength(1);
+  },
+  BUILD_MS,
+);
+
+test(
+  'a download can be stopped, and one that fails says why',
+  async () => {
+    const { read } = answering({ '/a.bin': new Uint8Array(100_000) });
+    let mode: 'up' | 'slow' | 'down' = 'up';
+    const at = await mounted('/a.bin', {
+      read: async (path, part) => {
+        if (mode === 'slow' && part.at > 0) await new Promise(() => undefined);
+        if (mode === 'down') return { why: { code: 'gone', message: 'It is gone.' } };
+        return read(path, part);
+      },
+    });
+    using _ = at.it;
+    mode = 'slow';
+    at.press('Download');
+    await at.until(() => at.head().textContent.includes('0%'));
+    at.press('Stop the download');
+    await at.until(() => !at.head().textContent.includes('0%'));
+    mode = 'down';
+    at.press('Download');
+    await at.until(() => at.it.text('[role="alert"]').includes('It is gone.'));
+    expect(urls.size).toBe(0);
+    // What is looked at is still there, and the words go when they are read or tried again.
+    expect(at.look().textContent).toContain('Data');
+    at.press('Close');
+    await at.until(() => at.it.find('[role="alert"]') === null);
+    at.press('Download');
+    await at.until(() => at.it.find('[role="alert"]') !== null);
+    mode = 'slow';
+    at.press('Try again');
+    await at.until(() => at.it.find('[role="alert"]') === null);
+    expect(at.look().textContent).toContain('Data');
+  },
+  BUILD_MS,
+);
+
+test(
+  'one that is text under the name of another kind is told to the window',
+  async () => {
+    const files = { '/a.png': 'version https://git-lfs.github.com/spec/v1\n', '/a.doc': 'NAME\n' };
+    for (const path of ['/a.png', '/a.doc']) {
+      const at = await mounted(path, { files }, false);
+      using _ = at.it;
+      await at.until(() => at.texts.length > 0);
+      expect([at.texts, at.it.find('[role="alert"]')]).toEqual([[path], null]);
+    }
+    // One that is broken is not.
+    const broken = await mounted('/b.png', { files: { '/b.png': '\0\x01' } });
+    using _ = broken.it;
+    expect(broken.it.text('[role="alert"]')).toContain('damaged');
+    expect(broken.texts).toEqual([]);
+  },
+  BUILD_MS,
+);
+
+test(
+  'on the page it belongs to it has no file, and leaves it as it is',
+  async () => {
+    using it = await mountIsland({
+      build: buildIslands,
+      root,
+      file,
+      props: {},
+      shell: '<p>Here.</p>',
+    });
+    expect(it.text('p')).toBe('Here.');
+  },
+  BUILD_MS,
+);
