@@ -100,6 +100,7 @@ export const loadBeside = async (gltf: Gltf, source: Source): Promise<Beside> =>
       if (problem?.code !== 'not_found') throw error;
       // Without a picture it still has its form.
       if (isNeeded) throw because('missing', { name: plain(uri) });
+      files.set(uri, NOTHING);
       return NOTHING;
     }
   };

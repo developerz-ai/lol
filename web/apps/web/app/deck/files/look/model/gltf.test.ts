@@ -85,15 +85,20 @@ test('one that names more files than a page can load is refused, and nothing of 
 test('what is named again and again is one file, in place or beside it', async () => {
   using page = aPage();
   const { source, asked } = aSource('/m/a.gltf', { '/m/a.gltf': '{}', '/m/a.png': 'a' });
-  const images = Array.from({ length: 6000 }, (_, at) => ({
-    uri: at % 2 === 0 ? 'a.png' : 'data:image/png;base64,d29vZA==',
-  }));
+  const own = 'data:image/png;base64,d29vZA==';
+  const once = [{ uri: 'a.png' }, { uri: own }, { uri: 'gone.png' }];
+  (await loadBeside({ images: once }, source))[Symbol.dispose]();
+  const paths = asked.splice(0).map(({ path }) => path);
+  const images = Array.from({ length: 6000 }, (_, at) => ({ uri: once[at % 3]?.uri ?? '' }));
   const file = structuredClone({ images });
   const beside = await loadBeside({ images }, source);
   beside.into(file);
   expect(page.urls.size).toBe(2);
-  expect(new Set(file.images.map(({ uri }) => uri))).toEqual(new Set(page.urls.keys()));
-  expect(new Set(asked.map(({ path }) => path))).toEqual(new Set(['/m/a.png']));
+  expect(new Set(file.images.map(({ uri }) => uri))).toEqual(
+    new Set([...page.urls.keys(), 'blob:nothing']),
+  );
+  // As often as for one of each.
+  expect(asked.map(({ path }) => path)).toEqual(paths);
   beside[Symbol.dispose]();
   expect(page.urls.size).toBe(0);
 });

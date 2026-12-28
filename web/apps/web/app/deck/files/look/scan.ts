@@ -26,11 +26,12 @@ const OTHERS = [
 const afterDoctype = (xml: string, from: number): number | undefined => {
   let quote = '';
   let isInside = false;
+  let isWord = false;
   for (let at = from; at < xml.length; at += 1) {
     const sign = xml[at] ?? '';
     if (quote !== '') {
       if (sign === quote) quote = '';
-      else if (isInside && (sign === '<' || sign === '&' || sign === '%')) return undefined;
+      else if (isWord && (sign === '<' || sign === '&' || sign === '%')) return undefined;
       continue;
     }
     const other = isInside ? OTHERS.find(([start]) => xml.startsWith(start, at)) : undefined;
@@ -38,7 +39,8 @@ const afterDoctype = (xml: string, from: number): number | undefined => {
       const last = xml.indexOf(other[1], at + other[0].length);
       if (last < 0) return undefined;
       at = last + other[1].length - 1;
-    } else if (sign === '"' || sign === "'") quote = sign;
+    } else if (other !== undefined) isWord = xml.startsWith('<!ENTITY', at);
+    else if (sign === '"' || sign === "'") quote = sign;
     else if (sign === '[') isInside = true;
     else if (sign === ']') isInside = false;
     else if (sign === '>' && !isInside) return at + 1;

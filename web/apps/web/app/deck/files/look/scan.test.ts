@@ -23,6 +23,10 @@ test('how deep elements stand in each other is seen before a browser reads them'
     // A declaration has quotes of its own, and what is in them hides nothing.
     [`<!DOCTYPE a SYSTEM "x><!--">${inside('<b></b>')}`, true],
     [`<!DOCTYPE a [<!ATTLIST a b CDATA "x><!--">]>${inside('<b></b>')}`, true],
+    // Nor is what an attribute has by default a word that stands for anything.
+    [`<!DOCTYPE a [<!ATTLIST a b CDATA "x><!--" c CDATA "50%&amp;">]>${inside('')}`, false],
+    [`<!DOCTYPE a [<!ENTITY c "d"><!ATTLIST a b CDATA "50%">]>${inside('')}`, false],
+    [`<!DOCTYPE a [<!ATTLIST a b CDATA "50%"><!ENTITY c "&d;">]>${inside('')}`, true],
     [`<!DOCTYPE a [<!-- ' ]><!-- --><?b "?>]>${inside('<b></b>')}`, true],
     // A word that stands for elements, or for words that do, however deep it is without them.
     ['<!DOCTYPE a [<!ENTITY b "<c><c/></c>">]><a>&b;</a>', true],
