@@ -44,6 +44,14 @@ interface World {
   readonly tip?: readonly RunRow[];
   readonly nightly?: readonly RunRow[];
   readonly ci?: readonly RunRow[];
+  /** main's runs started by hand. */
+  readonly byHand?: readonly RunRow[];
+  /** `<run>-<attempt>` → its jobs, name → conclusion; without it one that failed and two more. */
+  readonly jobs?: Readonly<Record<string, Readonly<Record<string, string>>>>;
+  /** Heads of runs that lack the nightly's commit. */
+  readonly lacking?: readonly string[];
+  /** What the clone says of a test. */
+  readonly changed?: Deps['changedSince'];
   /** `<run>-<attempt>` → the log of its one red job; undefined: GitHub has it no more. */
   readonly logs?: Readonly<Record<string, string | undefined>>;
   readonly prs?: readonly { number: number; title: string; createdAt: string }[];
@@ -66,15 +74,25 @@ function world(w: World, file?: string) {
       return jsonLines([{ sha: sha('b'), title: 'fix: a thing (#9)', at: hoursAgo(5) }]);
     if (cmd.includes('/actions/runs?head_sha=')) return jsonLines(w.tip ?? [row('1')]);
     if (cmd.includes('ci.yml/runs?event=schedule')) return jsonLines(w.nightly ?? []);
+    if (cmd.includes('ci.yml/runs?event=workflow_dispatch&branch=main&'))
+      return jsonLines(w.byHand ?? []);
     if (cmd.includes('ci.yml/runs?per_page=')) return jsonLines(w.ci ?? [row('1')]);
     const jobs = /runs\/(\d+)\/attempts\/(\d+)\/jobs/.exec(cmd);
     if (jobs !== null) {
-      const job = { status: 'completed', conclusion: 'failure', steps: [] };
-      return jsonLines([
-        { ...job, id: `${jobs[1]}00${jobs[2]}`, name: 'macos' },
-        { ...job, id: '0', name: 'check' }, // the sum of the others: its log is never read
-        { ...job, id: '0', name: 'lint', conclusion: 'success' },
-      ]);
+      const all = w.jobs?.[`${jobs[1]}-${jobs[2]}`] ?? {
+        macos: 'failure',
+        check: 'failure', // the sum of the others: its log is never read
+        lint: 'success',
+      };
+      return jsonLines(
+        Object.entries(all).map(([name, conclusion]) => ({
+          id: name === 'macos' ? `${jobs[1]}00${jobs[2]}` : '0',
+          name,
+          status: 'completed',
+          conclusion,
+          steps: [],
+        })),
+      );
     }
     const log = /actions\/jobs\/(\d+)00(\d+)\/logs/.exec(cmd);
     if (log !== null) {
@@ -88,6 +106,8 @@ function world(w: World, file?: string) {
     if (cmd.includes('/releases/latest'))
       return { stdout: JSON.stringify({ tagName: 'v1.0.0', publishedAt: hoursAgo(72) }) };
     if (cmd.includes('/compare/main...v1.0.0')) return { stdout: '2\n' };
+    const since = new RegExp(`/compare/${sha('b')}\\.\\.\\.(\\w+)`).exec(cmd);
+    if (since !== null) return { stdout: w.lacking?.includes(since[1] ?? '') ? '1\n' : '0\n' };
     if (cmd.includes(`/compare/${sha('a')}...`)) return { stdout: '4\n' };
     if (cmd.startsWith('gh pr view 7'))
       return {
@@ -112,6 +132,7 @@ function world(w: World, file?: string) {
     gh,
     red: new RedJobs(gh, kept),
     policy: async () => 'pr: { required_checks: [check] }',
+    changedSince: w.changed ?? (async () => undefined),
     get: async (url) => {
       if (w.down?.test(url) === true) throw new Error('Unable to connect');
       if (url.endsWith('/healthz')) return { status: 200, build: '', text: 'ok\n' };
@@ -170,12 +191,88 @@ test('production behind main, a site that names no build, a nightly GitHub forgo
   await state(old.deps);
   expect(old.text()).toContain('web      runs ddddddd, without the last change of web/ (aaaaaaa');
   expect(old.text()).toContain(
-    'nightly  green, 40h ago, at bbbbbbb\n         none since → gh workf',
+    'nightly  green, 40h ago, at bbbbbbb\n         no nightly since → gh workf',
   );
   const none = world({ web: build('', 502) });
   await state(none.deps);
   expect(none.text()).toContain('answers 502 and names no build → curl -I https://');
   expect(none.text()).toContain('nightly  none yet');
+});
+
+describe('a red nightly, and what ran since', () => {
+  const red4 = nightlyRow('30', 9, 'failure');
+  const byHand = (id: string, h: number, over: Partial<RunRow> = {}): RunRow =>
+    row(id, {
+      event: 'workflow_dispatch',
+      branch: 'main',
+      at: hoursAgo(h),
+      head: sha('e'),
+      ...over,
+    });
+  const all = { macos: 'success', check: 'success', lint: 'success', stop: 'skipped' };
+  const nightlyOf = async (w: World, file?: string) => {
+    const it = world({ nightly: [red4], logs: { '30-1': red('ui: it blinks') }, ...w }, file);
+    await state(it.deps);
+    const part = /^nightly .*\n(?: {9}.*\n)*/m.exec(it.text())?.[0] ?? '';
+    return { ...it, lines: part.trimEnd().split('\n').slice(2) };
+  };
+
+  test('what says nothing of it: a run with fewer jobs, a skipped one, another commit, an older run', async () => {
+    const { macos: _, ...fewer } = all;
+    const none: World[] = [
+      { byHand: [byHand('41', 1)], jobs: { '41-1': fewer } },
+      { byHand: [byHand('41', 1)], jobs: { '41-1': { ...all, macos: 'skipped' } } },
+      { byHand: [byHand('41', 1)], jobs: { '41-1': all }, lacking: [sha('e')] },
+      { byHand: [byHand('41', 10)], jobs: { '41-1': all } },
+      { byHand: [byHand('41', 1, { conclusion: 'cancelled' })], jobs: { '41-1': all } },
+      { byHand: [byHand('41', 1, { status: 'in_progress', conclusion: '' })] },
+    ];
+    for (const w of none) expect((await nightlyOf(w)).lines).toEqual([]);
+  });
+
+  test('GitHub does not say what ran since: that is said, and the verdict stands', async () => {
+    const w = await nightlyOf({ down: /event=workflow_dispatch/ });
+    expect(w.text()).toContain('nightly  failure, 9h ago, at bbbbbbb → bin/ci-failures --run 30\n');
+    expect(w.lines).toHaveLength(1);
+    expect(w.lines[0]).toStartWith('         passed since? not known: gh api');
+  });
+
+  test('the newest that had all its jobs, green or red; one with fewer hides none before it', async () => {
+    const green = await nightlyOf({
+      byHand: [byHand('42', 1), byHand('41', 2, { attempt: 2 }), byHand('40', 3)],
+      jobs: { '42-1': { lint: 'success' }, '41-2': all, '40-1': all },
+    });
+    expect(green.lines).toEqual([
+      '         passed since: a run of all its jobs, 2h ago, at eeeeeee, attempt 2 → gh run view 41',
+    ]);
+    const redAgain = await nightlyOf({
+      byHand: [byHand('42', 1, { conclusion: 'failure' }), byHand('41', 2)],
+      jobs: { '41-1': all },
+    });
+    expect(redAgain.lines).toEqual([
+      '         red again since: a run of all its jobs, 60m ago, at eeeeeee → bin/ci-failures --run 42',
+    ]);
+  });
+
+  test('two calls and the jobs, which are read once; none of them after a green nightly', async () => {
+    const asks = (calls: readonly (readonly string[])[]): number =>
+      calls.filter((c) => /event=workflow_dispatch|\/compare\/b|\/jobs\?/.test(line(c))).length;
+    const w: World = { byHand: [byHand('41', 1)], jobs: { '41-1': all } };
+    const first = await nightlyOf(w);
+    const again = await nightlyOf(w, first.kept);
+    expect(again.lines).toEqual(first.lines);
+    expect([asks(first.calls), asks(again.calls)]).toEqual([4, 2]);
+    const same = await nightlyOf({ ...w, byHand: [byHand('41', 1, { head: sha('b') })] });
+    expect(asks(same.calls)).toBe(3);
+    expect(asks((await nightlyOf({ ...w, nightly: [nightlyRow('30', 9, 'success')] })).calls)).toBe(
+      0,
+    );
+  });
+
+  test('ci.yml: a run by hand takes no inputs, so it cannot be told to leave jobs out', async () => {
+    const ci = await Bun.file(join(import.meta.dir, '../.github/workflows/ci.yml')).text();
+    expect(Bun.YAML.parse(ci)).toHaveProperty('on.workflow_dispatch', null);
+  });
 });
 
 test('a nightly that has not ended is said, the first one too, and no other is asked for', async () => {
@@ -336,6 +433,25 @@ test('a command has the time that is left when its turn comes, not when it was a
   clock = 0;
   await run(['gh', 'x'], { timeoutMs: 50 });
   expect(given.at(-1)).toBe(50);
+});
+
+test('a flaky test whose file changed since says by which commit; one that is not known says nothing', async () => {
+  const failed = row('2', { conclusion: 'failure', event: 'push', branch: 'main' });
+  const asked: unknown[] = [];
+  const w = world({
+    ci: [failed],
+    logs: { '2-1': `${red('ui: it blinks')}${red('ui: it hangs')}` },
+    changed: async (f) => {
+      asked.push(f);
+      return f.test === 'ui: it blinks' ? 'abc1234' : undefined;
+    },
+  });
+  await state(w.deps);
+  expect(w.text()).toContain(
+    '1x ui: it blinks (last: macos, main, 5h ago; test file changed since: abc1234) → bin/ci',
+  );
+  expect(w.text()).toContain('1x ui: it hangs (last: macos, main, 5h ago) → bin/ci');
+  expect(asked).toContainEqual({ test: 'ui: it hangs', commit: failed.head, at: failed.at });
 });
 
 test('ages', () => {
