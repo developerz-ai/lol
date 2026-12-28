@@ -5,10 +5,10 @@ import { join } from 'node:path';
 import { gzipSync } from 'node:zlib';
 import { expect, test } from '@ultimat3/testing';
 import { picture, zip } from '../../../../../../../packages/relay/dev/samples/make';
+import { entries, type Packed, shownIn, tarOf } from '../../../../../test/archive-file';
 import { codeIn } from '../errors';
 import { aPage, type El } from '../testing/page';
 import { STEP } from './list';
-import { entries, type Packed, shownIn, tarOf } from './testing';
 
 const FILES = {
   'README.md': '# Shop\n',

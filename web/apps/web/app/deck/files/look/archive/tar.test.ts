@@ -3,11 +3,19 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { expect, test } from '@ultimat3/testing';
+import {
+  bytesOf,
+  entries,
+  headOf,
+  joined,
+  type Packed,
+  record,
+  tarOf,
+} from '../../../../../test/archive-file';
 import type { Bytes } from '../source';
 import { here } from '../zip';
 import { FileTape } from './tape';
 import { type Bounds, readTar, recordsIn } from './tar';
-import { bytesOf, entries, headOf, joined, type Packed, record, tarOf } from './testing';
 
 const listed = (file: Bytes, bounds?: Bounds) =>
   readTar(new FileTape(here(file), file.length), bounds);

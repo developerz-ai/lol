@@ -4,13 +4,13 @@ import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { expect } from '@ultimat3/testing';
-import { bytes as sizeOf } from '../../../parts/format';
-import { asSeen } from '../../../parts/from-relay';
-import { toldIn } from '../errors';
-import type { Cell, Table } from '../grid/book';
-import { aStage } from '../testing/file';
-import { realOf } from './cells';
-import { sqliteBook } from './sqlite';
+import { realOf } from '../app/deck/files/look/database/cells';
+import { sqliteBook } from '../app/deck/files/look/database/sqlite';
+import { toldIn } from '../app/deck/files/look/errors';
+import type { Cell, Table } from '../app/deck/files/look/grid/book';
+import { aStage } from '../app/deck/files/look/testing/file';
+import { bytes as sizeOf } from '../app/deck/parts/format';
+import { asSeen } from '../app/deck/parts/from-relay';
 
 export const FILE = '/data/app.db';
 

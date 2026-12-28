@@ -58,6 +58,8 @@ const many = (stage: Stage, { items, end }: Extract<Held, { is: 'many' }>): Show
     ]);
     // A press beside the text leaves the keys here.
     view.tabIndex = -1;
+    view.setAttribute('role', 'group');
+    view.setAttribute('aria-label', shownName(item.name));
     const close = (): void => {
       closing.abort();
       clearTimeout(word);

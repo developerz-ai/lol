@@ -39,7 +39,7 @@
       "revalidateTags": [],
       "surface": "app",
       "budget": {
-        "js": "3272kb"
+        "js": "3382kb"
       },
       "permissions": "public",
       "cache": "shared"

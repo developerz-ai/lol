@@ -1,7 +1,8 @@
 // Which files are looked at and not read, by their ending. This much the files window knows; what
 // draws each of them is in `viewers.ts`, and is not loaded before somebody opens such a file.
 
-const ENDINGS = {
+/** The icons (`kinds.ts`) and the links in a terminal (`term/paths.ts`) go by the same lists. */
+export const ENDINGS = {
   image: 'png jpg jpeg gif webp avif ico bmp',
   drawing: 'svg',
   markdown: 'md markdown mdown mkd',

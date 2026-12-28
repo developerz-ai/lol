@@ -2,11 +2,11 @@
 // while it is read.
 import { gzipSync } from 'node:zlib';
 import { expect, test } from '@ultimat3/testing';
+import { bytesOf } from '../../../../../test/archive-file';
 import { because, toldIn } from '../errors';
 import type { Bytes } from '../source';
 import { here, type Parts } from '../zip';
 import { firstOf, kept, PackedTape, piecesOf, type Unpacking } from './tape';
-import { bytesOf } from './testing';
 
 const never = new AbortController().signal;
 const tapeOf = (packed: Uint8Array, how: Partial<Unpacking> = {}) =>

@@ -1,8 +1,8 @@
 import { expect, test } from '@ultimat3/testing';
+import { FILE, made } from '../../../../../test/database-file';
 import { aStage } from '../testing/file';
 import { aPage } from '../testing/page';
 import { database } from './database';
-import { FILE, made } from './testing';
 
 const shown = async (bytes: Uint8Array) => {
   using _ = aPage();

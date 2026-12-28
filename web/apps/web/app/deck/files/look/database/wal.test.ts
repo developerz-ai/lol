@@ -1,5 +1,14 @@
 import { expect, test } from '@ultimat3/testing';
-import { allOf, bySqlite, FILE, isAlike, Live, reading, textsOf, whyNot } from './testing';
+import {
+  allOf,
+  bySqlite,
+  FILE,
+  isAlike,
+  Live,
+  reading,
+  textsOf,
+  whyNot,
+} from '../../../../../test/database-file';
 
 const WAL = `${FILE}-wal`;
 const FRAME = 24 + 4096;

@@ -1,5 +1,5 @@
 import { expect, test } from '@ultimat3/testing';
-import { FILE, isAlike, Live, made, reading, textsOf } from './testing';
+import { FILE, isAlike, Live, made, reading, textsOf } from '../../../../../test/database-file';
 
 const JOURNAL = `${FILE}-journal`;
 const NOTE =

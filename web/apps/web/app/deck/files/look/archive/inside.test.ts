@@ -4,11 +4,18 @@ import { gzipSync } from 'node:zlib';
 import { expect, test } from '@ultimat3/testing';
 import { MAX_FILE_BYTES } from '@web/protocol';
 import { picture, zip } from '../../../../../../../packages/relay/dev/samples/make';
+import {
+  bytesOf,
+  drawing,
+  joined,
+  settled,
+  shownIn,
+  tarOf,
+} from '../../../../../test/archive-file';
 import { codeIn } from '../errors';
 import { aStage } from '../testing/file';
 import { aPage } from '../testing/page';
 import { archive } from './archive';
-import { bytesOf, drawing, joined, settled, shownIn, tarOf } from './testing';
 
 test('a picture is drawn from its bytes, and let go of on the way back', async () => {
   using page = aPage();

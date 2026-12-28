@@ -304,6 +304,8 @@ e2eTest('tables: the last row, another sheet, and the rows beside a database', (
     await hears('Database app.sqlite');
     // These rows stand only in the file beside it.
     await leaf('refunds');
+    await hears('37 rows');
+    await key('End');
     await cell('Sent back a minute ago');
     await leaf('orders');
     await hears('20,003 rows');

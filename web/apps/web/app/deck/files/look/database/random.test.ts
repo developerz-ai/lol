@@ -1,7 +1,7 @@
 // Tables of all shapes, each written by SQLite and read twice: by it, and by the page.
 import { Database } from 'bun:sqlite';
 import { expect, test } from '@ultimat3/testing';
-import { allOf, bySqlite, made, random, reading } from './testing';
+import { allOf, bySqlite, made, random, reading } from '../../../../../test/database-file';
 
 const NAMES = [
   'a',

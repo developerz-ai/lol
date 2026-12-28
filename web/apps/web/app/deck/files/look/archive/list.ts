@@ -19,6 +19,8 @@ export const STEP = 500;
 const SVG = 'http://www.w3.org/2000/svg';
 export const drawn = (glyph: IconGlyph): Element => {
   const icon = document.createElementNS(SVG, 'svg');
+  // The words are beside it.
+  icon.setAttribute('aria-hidden', 'true');
   icon.setAttribute('viewBox', '0 0 24 24');
   icon.append(
     ...glyph.map(([tag, attributes]) => {

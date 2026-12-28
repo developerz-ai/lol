@@ -1,10 +1,10 @@
 // For the tests: tars put together head by head, with every kind of entry, also those no program writes;
 // and an archive on a page that is none, as somebody sees it.
 import { expect } from '@ultimat3/testing';
-import type { Bytes } from '../source';
-import { aStage } from '../testing/file';
-import { El, type FakePage } from '../testing/page';
-import { archive } from './archive';
+import { archive } from '../app/deck/files/look/archive/archive';
+import type { Bytes } from '../app/deck/files/look/source';
+import { aStage } from '../app/deck/files/look/testing/file';
+import { El, type FakePage } from '../app/deck/files/look/testing/page';
 
 const BLOCK = 512;
 const encoder = new TextEncoder();

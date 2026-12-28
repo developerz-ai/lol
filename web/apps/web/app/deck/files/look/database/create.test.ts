@@ -1,7 +1,7 @@
 import { Database } from 'bun:sqlite';
 import { expect, test } from '@ultimat3/testing';
+import { allOf, bySqlite, made, reading } from '../../../../../test/database-file';
 import { createdBy, MOST_SQL } from './create';
-import { allOf, bySqlite, made, reading } from './testing';
 import { wordsIn } from './words';
 
 test('what is no statement of a table, or not all of one, is not guessed at', () => {

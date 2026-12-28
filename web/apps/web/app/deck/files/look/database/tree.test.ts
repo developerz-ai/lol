@@ -1,7 +1,15 @@
 // Trees and chains of pages that a program has not written, or not to the end.
 import { Database } from 'bun:sqlite';
 import { expect, test } from '@ultimat3/testing';
-import { allOf, exchanged, made, random, reading, textsOf, whyNot } from './testing';
+import {
+  allOf,
+  exchanged,
+  made,
+  random,
+  reading,
+  textsOf,
+  whyNot,
+} from '../../../../../test/database-file';
 
 const SIZE = 512;
 

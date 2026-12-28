@@ -19,8 +19,8 @@ import { iconPalette } from '@ultimat3/ui/icons/palette';
 import { iconSettings2 } from '@ultimat3/ui/icons/settings-2';
 import { iconTable2 } from '@ultimat3/ui/icons/table-2';
 import { iconTerminal } from '@ultimat3/ui/icons/terminal';
-import { iconType } from '@ultimat3/ui/icons/type';
 import type { LanguageName } from './languages';
+import { ENDINGS } from './look/looks';
 
 export type Tint = 'blue' | 'green' | 'orange' | 'purple' | 'teal' | 'grey';
 
@@ -113,11 +113,11 @@ const EXTENSIONS: readonly (readonly [string, Kind])[] = [
   ['json jsonc json5 jsonl map', kind(iconBraces, 'orange', 'json')],
   ['yml yaml toml ini conf cfg properties env editorconfig npmrc service', SETTINGS],
   ['md mdx markdown mdown mkd', kind(iconFileText, 'blue', 'markdown')],
-  ['ipynb', kind(iconBookOpenText, 'orange', 'json')],
+  [ENDINGS.notebook, kind(iconBookOpenText, 'orange', 'json')],
   ['txt log rst adoc', WORDS],
   ['sh bash zsh fish shell console bashrc zshrc profile awk', SHELL],
   ['sql', kind(iconDatabase, 'teal', 'sql')],
-  ['db db3 sqlite sqlite3', kind(iconDatabase, 'teal')],
+  [ENDINGS.database, kind(iconDatabase, 'teal')],
   ['graphql gql proto', kind(iconBraces, 'purple', 'graph')],
   ['tf tfvars hcl nix', kind(iconSettings2, 'purple', 'graph')],
   ['prisma', kind(iconDatabase, 'purple', 'graph')],
@@ -125,17 +125,16 @@ const EXTENSIONS: readonly (readonly [string, Kind])[] = [
   ['mk makefile', BUILD],
   ['cmake', CMAKE],
   ['diff patch', kind(iconGitBranch, 'orange', 'diff')],
-  ['csv tsv', kind(iconTable2, 'green')],
-  ['xls xlsx xlsm ods', kind(iconTable2, 'green')],
+  [`${ENDINGS.table} xls ods`, kind(iconTable2, 'green')],
   ['svg', kind(iconImage, 'purple', 'markup')],
-  ['png jpg jpeg gif webp avif ico bmp', kind(iconImage, 'purple')],
+  [ENDINGS.image, kind(iconImage, 'purple')],
   ['pdf', kind('PDF', 'orange')],
-  ['doc docx docm dotx', kind('W', 'blue')],
-  ['glb gltf stl obj ply', kind('3D', 'teal')],
-  ['mp4 m4v webm mov ogv', kind(iconFilm, 'purple')],
-  ['mp3 wav ogg oga opus m4a aac flac', kind(iconMusic, 'purple')],
-  ['ttf otf woff woff2', kind(iconType, 'purple')],
-  ['zip gz tgz xz zst bz2 tar 7z rar jar war whl vsix', kind(iconArchive, 'orange')],
+  [ENDINGS.word, kind('W', 'blue')],
+  [ENDINGS.model, kind('3D', 'teal')],
+  [ENDINGS.film, kind(iconFilm, 'purple')],
+  [ENDINGS.sound, kind(iconMusic, 'purple')],
+  [ENDINGS.font, kind('Aa', 'purple')],
+  [`${ENDINGS.archive} xz zst bz2 7z rar`, kind(iconArchive, 'orange')],
   ['pem key crt pub', kind(iconLock, 'orange')],
   ['lock', LOCKED],
 ];

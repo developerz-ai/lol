@@ -3,8 +3,17 @@ import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { expect, test } from '@ultimat3/testing';
+import {
+  allOf,
+  bySqlite,
+  exchanged,
+  isAlike,
+  made,
+  reading,
+  textsOf,
+  whyNot,
+} from '../../../../../test/database-file';
 import { realOf } from './cells';
-import { allOf, bySqlite, exchanged, isAlike, made, reading, textsOf, whyNot } from './testing';
 
 const isRead = async (bytes: Uint8Array): Promise<number> => {
   using db = Database.deserialize(bytes);
