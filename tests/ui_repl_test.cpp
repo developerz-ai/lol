@@ -8,6 +8,7 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include <array>
+#include <clocale>
 #include <cstdlib>
 #include <format>
 #include <optional>
@@ -197,6 +198,31 @@ TEST_CASE("ui repl: nobody writes between the editor's last redraw and the end o
                          }};
     REQUIRE(child.ok());
     CHECK(child.wait_exit() == 0); // else the case that failed, from 1
+}
+
+// On macOS setlocale() on one thread and fork() on another, as a session forks to look at the
+// repository, can each wait for a lock the other holds: that start hangs for good.
+TEST_CASE("ui repl: the line editor leaves the locale alone", "[ui][pty]") {
+    test::PtyChild child{24, 60, [] {
+                             // NOLINTBEGIN(concurrency-mt-unsafe): the forked child has one thread
+                             ::setenv("LC_ALL", "en_US.UTF-8", 1);
+                             if (std::setlocale(LC_ALL, "") == nullptr) { // not on this machine
+                                 ::setenv("LC_ALL", "C.UTF-8", 1);
+                             }
+                             std::setlocale(LC_ALL, "C");
+                             test::VtSink sink{24, 60};
+                             Screen screen{sink, {.size = {.rows = 24, .cols = 60}, .style = {}}};
+                             EchoHandler handler{screen};
+                             Pastes pastes;
+                             if (!Repl::create(screen, handler, pastes, {.color = false})) {
+                                 return 100;
+                             }
+                             return std::string_view{std::setlocale(LC_ALL, nullptr)} == "C" ? 0
+                                                                                             : 1;
+                             // NOLINTEND(concurrency-mt-unsafe)
+                         }};
+    REQUIRE(child.ok());
+    CHECK(child.wait_exit() == 0);
 }
 
 TEST_CASE("ui repl: typing while busy queues; Esc interrupts; keys reach the app; Ctrl-C ×2 quits",
