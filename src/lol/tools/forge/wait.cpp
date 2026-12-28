@@ -221,33 +221,35 @@ std::string told_red(const Merge& m,
         m.base);
 }
 
-// A job that waits for an approval does not: nobody may be there to give it.
-bool still_runs(const PrFacts& f) {
-    return !f.open_runs.empty() || std::ranges::any_of(f.checks, [](const Check& c) {
-        return c.state == CheckState::pending && c.conclusion != "WAITING";
-    });
+// One that waits for an approval does not: nobody may be there to give it.
+bool runs(const Check& c) {
+    return c.state == CheckState::pending && c.conclusion != "WAITING";
 }
 
-// The commits merged after one, as they are now; nullopt: too new to have registered all it runs.
-using Later = std::vector<std::optional<PrFacts>>;
+// The commits merged after one, as they are now.
+struct Later {
+    // nullopt: nobody knows yet what it runs. Too new to have registered it all, or not read.
+    std::vector<std::optional<PrFacts>> commits;
+    std::string error; // why one was not read
+};
 
-asio::awaitable<std::expected<Later, std::string>>
-read_later(GhRunner& gh, const MergeWatch& watch, const Merge& merge) {
+asio::awaitable<Later> read_later(GhRunner& gh, const MergeWatch& watch, const Merge& merge) {
     // A push registers its runs within 70 s, most within 5.
     constexpr auto kRegistered = std::chrono::seconds(90);
     Later out;
     for (const auto& landing : gh.state().newer_than(watch)) {
+        auto& commit = out.commits.emplace_back();
         if (gh.state().now() - landing.seen < kRegistered) {
-            out.emplace_back();
             continue;
         }
         auto landed = co_await fetch_landed(gh, merge.repo, landing.sha, merge.base);
-        if (!landed) {
-            co_return std::unexpected(std::move(landed.error()));
-        }
-        out.emplace_back(std::move(landed->facts));
         if (watch.stop) {
             break; // the runner may be gone
+        }
+        if (landed) {
+            commit = std::move(landed->facts);
+        } else {
+            out.error = std::move(landed.error());
         }
     }
     co_return out;
@@ -258,12 +260,12 @@ read_later(GhRunner& gh, const MergeWatch& watch, const Merge& merge) {
 enum class Again : std::uint8_t {
     green,   // on one of them: nothing is left to mend
     to_come, // it runs on one, or its workflow does: a job that `needs` another registers after it
-    no,      // none ran it to a green end: red, skipped, cancelled or never there
+    no,      // none does: red, skipped, cancelled, never there, or it waits for an approval
 };
 
 Again again_on(const Later& later, const Check& c) {
     auto out = Again::no;
-    for (const auto& f : later) {
+    for (const auto& f : later.commits) {
         if (!f) {
             out = Again::to_come;
             continue;
@@ -275,7 +277,7 @@ Again again_on(const Later& later, const Check& c) {
             return Again::green;
         }
         if (same != f->checks.end()
-                ? same->state == CheckState::pending
+                ? runs(*same)
                 : c.workflow_id != 0 &&
                       std::ranges::contains(f->open_runs, c.workflow_id, &OpenRun::workflow_id)) {
             out = Again::to_come;
@@ -329,7 +331,6 @@ asio::awaitable<void> watch_loop(GhRunner* gh,
             if (watch->stop) {
                 co_return;
             }
-            std::expected<Later, std::string> later;
             if (landed) {
                 const auto d = decide(landed->facts, gh->state().now());
                 billing = d.verdict == Verdict::billing ? d.reason : "";
@@ -343,31 +344,18 @@ asio::awaitable<void> watch_loop(GhRunner* gh,
                                !settled.contains({c.name, c.job_id}) &&
                                !(passed_by && c.conclusion == "CANCELLED");
                     });
-                if (!held.empty()) {
-                    later = co_await read_later(*gh, *watch, merge);
-                    if (watch->stop) {
-                        co_return;
-                    }
+            }
+            Later later;
+            if (!held.empty()) {
+                later = co_await read_later(*gh, *watch, merge);
+                if (watch->stop) {
+                    co_return;
                 }
             }
-            if (!landed || !later) {
-                if (const auto errors = looks.failed(); errors > 0) {
-                    lost = std::format(
-                        "the checks of PR #{} on {} after its merge could not be read {} times in "
-                        "a row, and nothing watches them now; last error: {}. Look once: `gh run "
-                        "list --commit {}`",
-                        merge.pr,
-                        merge.base,
-                        errors,
-                        landed ? later.error() : landed.error(),
-                        sha);
-                }
-                continue;
-            }
-            looks.worked();
+            // What could be read counts, whatever else could not.
             std::vector<Check> red;
             for (auto& c : std::exchange(held, {})) {
-                switch (again_on(*later, c)) {
+                switch (again_on(later, c)) {
                 case Again::green:
                     settled.emplace(c.name, c.job_id);
                     break;
@@ -380,10 +368,25 @@ asio::awaitable<void> watch_loop(GhRunner* gh,
                 }
             }
             tell(red);
-            if (still_runs(landed->facts) || !held.empty()) {
+            if (!landed || !later.error.empty()) {
+                if (const auto errors = looks.failed(); errors > 0) {
+                    lost = std::format(
+                        "the checks of PR #{} on {} after its merge could not be read {} times in "
+                        "a row, and nothing watches them now; last error: {}. Look once: `gh run "
+                        "list --commit {}`",
+                        merge.pr,
+                        merge.base,
+                        errors,
+                        landed ? later.error : landed.error(),
+                        sha);
+                }
+                continue;
+            }
+            looks.worked();
+            const auto& f = landed->facts;
+            if (!held.empty() || !f.open_runs.empty() || std::ranges::any_of(f.checks, runs)) {
                 quiet.reset();
-            } else if (std::exchange(quiet, landed->facts.checks.size()) ==
-                       landed->facts.checks.size()) {
+            } else if (std::exchange(quiet, f.checks.size()) == f.checks.size()) {
                 break;
             }
         }

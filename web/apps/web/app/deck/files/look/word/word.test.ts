@@ -7,8 +7,14 @@ import { here, openZip } from '../zip';
 import { makerFor } from './safe';
 import { wordBy } from './word';
 
+/** With the names a browser asks for: without them it refuses the part before anybody counts. */
+const DOCUMENT =
+  '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing">';
+
 type Library = Awaited<ReturnType<Parameters<typeof wordBy>[0]>>;
 
+/** A file as the library has it, with nothing in it. */
+const FILE = { loadDocumentImage: async () => null };
 /** What a page of a file is asked for as, by a library that was talked into anything. */
 const PAGE = {
   tagName: 'section',
@@ -22,6 +28,7 @@ const library = () => {
     parseAsync: (async (file: Uint8Array<ArrayBuffer>) => {
       const { entries } = await openZip(here(file));
       names.push(...entries.map(({ name }) => name));
+      return { ...FILE };
     }) as unknown as Library['parseAsync'],
     renderDocument: (async (_: unknown, { h }: { readonly h: (asked: unknown) => Node }) => [
       h({
@@ -97,12 +104,21 @@ test('what would stop the page is refused: text of many megabytes, or a few line
     `<w:rFonts w:ascii="${long}"/>`,
     `<w:sz w:val="${'1'.repeat(300)}"/>`,
     `<wp:posOffset>${'1'.repeat(300)}</wp:posOffset>`,
+    // One in another would be read once more for each around it.
+    '<wp:posOffset><wp:posOffset/></wp:posOffset>',
+    `<w:r ${Array.from({ length: 9000 }, (_, at) => `a${at}=""`).join(' ')}/>`,
     '<w:p/>'.repeat(1_000_000),
+    '<w:x>'.repeat(300) + '</w:x>'.repeat(300),
   ]) {
-    expect(await reason({ 'word/one.png': `<w:document>${bad}</w:document>` })).toBe('tooLong');
+    expect(await reason({ 'word/one.png': `${DOCUMENT}${bad}</w:document>` })).toBe('tooLong');
   }
-  const kept = `<w:docVar w:name="a" w:val="${long}"/><w:docPr descr="${long}"/><w:t>${long}</w:t>`;
-  expect(await reason({ 'word/document.xml': `<w:document>${kept}</w:document>` })).toBeUndefined();
+  // What other programs keep in it, a drawing with a place for each letter, and what is only read.
+  const kept = [
+    `<w:docVar w:name="a" w:val="${long}"/><w:docPr descr="${long}"/><w:t>${long}</w:t>`,
+    `<w:sdtPr><w:tag w:val="MENDELEY_CITATION_v3_${long}"/></w:sdtPr><w:lvlText w:val="${long}"/>`,
+    `<text x="${long}"><tspan y="${long}"/></text><wp:posOffset>914400</wp:posOffset>`,
+  ].join('');
+  expect(await reason({ 'word/document.xml': `${DOCUMENT}${kept}</w:document>` })).toBeUndefined();
 
   // One header on each of many pages is drawn as often.
   const header = { tagName: 'p', children: ['of'] };
@@ -112,6 +128,111 @@ test('what would stop the page is refused: text of many megabytes, or a few line
       Array.from({ length: 1e6 }, () => h(header))) as unknown as Library['renderDocument'],
   });
   expect(await reason({ 'word/document.xml': '<w:p/>' }, many)).toBe('tooLong');
+});
+
+test('a list is looked through for each that names something in it: both together are bounded', async () => {
+  using _ = aPage();
+  const { load } = library();
+  const reason = async (name: string, inside: string) => {
+    const { stage, hooks } = aStage('/a.docx', { '/a.docx': zip({ [name]: `<a>${inside}</a>` }) });
+    const thrown = await wordBy(load)(stage, hooks).catch((error: unknown) => error);
+    return toldIn(thrown).reason;
+  };
+  const list = (id: string, levels: number) =>
+    `<w:abstractNum w:abstractNumId="${id}">${'<w:lvl/>'.repeat(levels)}</w:abstractNum>`;
+  const use = (id: string) => `<w:num><w:abstractNumId w:val="${id}"/></w:num>`;
+  const own = Array.from({ length: 2000 }, (_, at) => list(`${at}`, 9) + use(`${at}`)).join('');
+  expect(await reason('word/numbering.xml', own)).toBe('broken');
+  for (const bad of [
+    // Two of one name are both meant.
+    list('1', 500).repeat(2) + use('1').repeat(1000),
+    list('1', 9).replace(' w:abstractNumId="1"', '').repeat(200) + '<w:num/>'.repeat(1000),
+    list('1', 50_000) + use('2').repeat(5000),
+    list('1', 50_000) + '<w:numPicBullet/>'.repeat(5000),
+  ]) {
+    expect(await reason('word/numbering.xml', bad)).toBe('tooLong');
+  }
+  const links = '<Relationship Id="a"/>';
+  const rels = 'word/_rels/document.xml.rels';
+  expect(await reason(rels, links.repeat(4000))).toBe('broken');
+  for (const name of [rels, `${rels}/.`, '[Content_Types].xml']) {
+    expect(await reason(name, links.repeat(6000))).toBe('tooLong');
+  }
+  expect(await reason('word/document.xml', '<w:p/>'.repeat(6000))).toBe('broken');
+});
+
+test('the library gets the text that was looked through, and not what its own reader makes of it', async () => {
+  using _ = aPage();
+  const got: Record<string, string> = {};
+  const load = async () => ({
+    ...(await library().load()),
+    parseAsync: (async (file: Uint8Array<ArrayBuffer>) => {
+      const zipped = await openZip(here(file));
+      for (const entry of zipped.entries) {
+        got[entry.name] = Buffer.from(await zipped.unpack(entry, 1e6)).toString('latin1');
+      }
+      return { ...FILE };
+    }) as unknown as Library['parseAsync'],
+  });
+  // To that one two bytes are always one letter: `C0 BC` is a `<`, and so is `C0 3C`.
+  const [hidden, png] = ['\xc0\xbcw:p/>', '\x89PNG\xc0\xbc'];
+  const files = {
+    a: `<w:t>\xc3\xa9${hidden}</w:t>`,
+    b: hidden,
+    c: ` \xef\xbb\xbf\n${hidden}`,
+    d: '\xef;?<w:p/>',
+    e: png,
+    f: '\xef\xbb\xbf<w:t>é</w:t>',
+  };
+  const packed = zip(
+    Object.fromEntries(
+      Object.entries(files).map(([name, text]) => [name, Buffer.from(text, 'latin1')]),
+    ),
+  );
+  const { stage, hooks } = aStage('/a.docx', { '/a.docx': packed });
+  await wordBy(load)(stage, hooks);
+  const odd = '\xef\xbf\xbd';
+  expect(got).toEqual({
+    a: `<w:t>\xc3\xa9${odd}${odd}w:p/></w:t>`,
+    b: '',
+    c: '',
+    d: '',
+    e: png,
+    f: `<w:t>${odd}</w:t>`,
+  });
+});
+
+test('a picture that stands on each page is unpacked once, and that of a list written once', async () => {
+  using _ = aPage();
+  const asked: string[] = [];
+  const got: unknown[] = [];
+  const documentPart = { path: 'word/document.xml' };
+  const load = async () => ({
+    parseAsync: async () => ({
+      documentPart,
+      numberingPart: { path: 'word/numbering.xml' },
+      getPathById: (part: { readonly path: string } | undefined, id: string) =>
+        part === undefined ? null : `${part.path}/${id}`,
+      loadDocumentImage: async (id: string, part?: { readonly path: string }) => {
+        asked.push(`${part?.path} ${id}`);
+        return id;
+      },
+    }),
+    renderDocument: (async (file: Awaited<ReturnType<Library['parseAsync']>>) => {
+      const header = { path: 'word/header1.xml' };
+      for (const part of [undefined, null, documentPart, header]) {
+        got.push(await file.loadDocumentImage('a', part));
+      }
+      got.push(await file.loadNumberingImage('b'));
+      // The library goes on without it.
+      await expect(file.loadNumberingImage('b')).rejects.toThrow();
+      return [];
+    }) as unknown as Library['renderDocument'],
+  });
+  const { stage, hooks } = aStage('/a.docx', { '/a.docx': docx() });
+  await wordBy(load)(stage, hooks);
+  expect(got).toEqual(['a', 'a', 'a', 'a', 'b']);
+  expect(asked).toEqual(['word/document.xml a', 'word/header1.xml a', 'word/numbering.xml b']);
 });
 
 test('only what shows something is made, with nothing on it that loads or runs', () => {

@@ -41,6 +41,9 @@ test('no address is loaded for it and nothing stays in its place while it is scr
     'content: var(--a) u\\72l(https://example.com/a.png)',
     'background-image: url("data:image/svg+xml;base64,PHN2Zz4=")',
     '--docx-rid1: url(data:image/s\tvg+xml;base64,PHN2Zz4=)',
+    "--a: url('https://example.com/a.png')",
+    "--a: url( 'data:image/svg+xml;base64,PHN2Zz4=' )",
+    "--a: url('data:image/png,a') url(https://example.com/a.png)",
     'background-image: url("data:image/svg\t+xml;base64,PHN2Zz4=")',
     'background-image: url("d\tata:text/html,a")',
     // What stands between quotes is only words, and what follows them is not.
@@ -53,8 +56,13 @@ test('no address is loaded for it and nothing stays in its place while it is scr
     expect(told(css)).toBe('');
   }
   // A picture of the file itself, for the sign of a list.
-  const own = '--docx-rid1: url(data:image/png;base64,AA==);';
-  expect(told(own)).toBe(own);
+  for (const own of [
+    '--docx-rid1: url(data:image/png;base64,AA==);',
+    '--docx-rid1: url( "data:image/png;base64,AA==" );',
+    "--docx-rid1: url('data:image/png;base64,AA==');",
+  ]) {
+    expect(told(own)).toBe(own);
+  }
   expect(told('position: relative; color: red')).toBe('position: relative; color: red;');
   expect(told('content: "url(" counter(a)')).toBe('content: "url(" counter(a);');
 });

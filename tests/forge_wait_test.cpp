@@ -512,7 +512,7 @@ json::array checks_of(std::string_view row, int nth) {
 // is merged where it is first named.
 struct Phase {
     std::array<std::string_view, 3> runs;
-    std::vector<std::string> told; // "12: deploy, e2e", a reminder each
+    std::vector<std::string> told; // "12: deploy, e2e" or "12: unread", a reminder each
     std::size_t live = 0;          // watches that go on
 };
 
@@ -530,6 +530,7 @@ struct Story : Merges {
         looks(30s);
         gh.state().wait_first = 1ms;
         gh.state().wait_max = 1ms;
+        gh.state().wait_error_limit = 3;
     }
 
     void enter(const Phase& phase) {
@@ -537,9 +538,15 @@ struct Story : Merges {
             std::ranges::count_if(phase.runs, [](std::string_view runs) { return !runs.empty(); });
         const auto& tip = shas.at(static_cast<std::size_t>(named) - 1);
         for (std::size_t i = 0; i < static_cast<std::size_t>(named); ++i) {
-            gh.reset({std::format("sha={}", shas.at(i))},
+            const auto runs = phase.runs.at(i);
+            const std::vector<std::string> asks{std::format("sha={}", shas.at(i))};
+            if (runs == "unreadable") {
+                gh.reset(asks, {.exit_code = 1, .out = "", .err = "HTTP 502: Bad Gateway"});
+                continue;
+            }
+            gh.reset(asks,
                      {.exit_code = 0,
-                      .out = landed(checks_of(phase.runs.at(i), static_cast<int>(i)), tip),
+                      .out = landed(checks_of(runs, static_cast<int>(i)), tip),
                       .err = {}});
         }
         for (; merged < static_cast<std::size_t>(named); ++merged) {
@@ -556,6 +563,10 @@ struct Story : Merges {
     std::vector<std::string> heard() {
         std::vector<std::string> out;
         for (const auto& text : h.agent.reminders->drain()) {
+            if (text.contains(" could not be read ")) {
+                out.push_back(std::format("{}: unread", text.substr(text.find('#') + 1, 2)));
+                continue;
+            }
             const auto from = text.find(": ") + 2;
             out.push_back(std::format(
                 "{}: {}", text.substr(4, 2), text.substr(from, text.find('.', from) - from)));
@@ -596,6 +607,17 @@ TEST_CASE("the watch of a merge tells each red job once, and ends when nothing m
           {{"cd/deploy red", "cd/deploy cancelled", "cd/deploy green"}, {}, 0}}},
         {"cancelled there by a third merge, which does not",
          {{{"cd/deploy red", "cd/deploy cancelled", "ci/docs green"}, {"12: deploy"}, 0}}},
+        {"waiting there, for somebody's approval",
+         {{{"cd/deploy red", "cd/deploy waits"}, {"12: deploy"}, 0}}},
+        {"green on one, while another cannot be read",
+         {{{"cd/deploy red", "cd/deploy runs", "cd/deploy runs"}, {}, 3},
+          {{"cd/deploy red", "cd/deploy green", "unreadable"}, {"14: unread"}, 0}}},
+        {"green there, while its own commit cannot be read any more",
+         {{{"cd/deploy red", "cd/deploy runs"}, {}, 2},
+          {{"unreadable", "cd/deploy green"}, {"12: unread"}, 0}}},
+        {"unreadable there: nobody knows, so it is told",
+         {{{"cd/deploy red", "cd/deploy runs"}, {}, 2},
+          {{"cd/deploy red", "unreadable"}, {"12: deploy", "12: unread", "13: unread"}, 0}}},
         {"gone there: its workflow was over without it",
          {{{"cd/deploy red", "cd/build runs"}, {}, 2},
           {{"cd/deploy red", "cd/build green"}, {"12: deploy"}, 0}}},

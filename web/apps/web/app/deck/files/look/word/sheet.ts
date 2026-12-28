@@ -7,7 +7,7 @@ import { isPicture } from '../data';
 const OWN = /^[\w\s.>\u0080-\uffff-]+(?:::?before)?$/;
 /** One after the other: words between quotes, a whole address, and what else loads something. */
 const PIECE =
-  /"[^"\\]*(?:\\[\s\S][^"\\]*)*"|'[^'\\]*(?:\\[\s\S][^'\\]*)*'|url\(\s*"([^"\\]*)"\s*\)|url\(([^)"'\\]*)\)|(?:url|src|image|image-set)\(/gi;
+  /"[^"\\]*(?:\\[\s\S][^"\\]*)*"|'[^'\\]*(?:\\[\s\S][^'\\]*)*'|url\(\s*(?:"([^"\\]*)"|'([^'\\]*)')\s*\)|url\(([^)"'\\]*)\)|(?:url|src|image|image-set)\(/gi;
 const STAYS: ReadonlySet<string> = new Set(['static', 'relative', 'absolute']);
 
 const isPlain = (name: string, value: string): boolean => {
@@ -18,9 +18,9 @@ const isPlain = (name: string, value: string): boolean => {
   if (value.includes('\\') && (isRaw || name !== 'content')) return false;
   // Between its signs a remark can hide what is a quote and what is none.
   if (isRaw && value.includes('/*')) return false;
-  for (const [piece, quoted, bare] of value.matchAll(PIECE)) {
+  for (const [piece, twice, once, bare] of value.matchAll(PIECE)) {
     // A picture of the file itself is the sign of a list; a drawing could stop the page.
-    if (!/^["']/.test(piece) && !isPicture(quoted ?? bare ?? '')) return false;
+    if (!/^["']/.test(piece) && !isPicture(twice ?? once ?? bare ?? '')) return false;
   }
   return true;
 };

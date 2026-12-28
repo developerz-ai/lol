@@ -98,6 +98,8 @@ export const saidIn = (page: Document, all: readonly Element[]): Said | undefine
     });
   for (const el of all) {
     if (el.localName !== 'style') continue;
+    // One in another is read once more for each around it, and means nothing.
+    if (el.childElementCount > 0) return undefined;
     const css = el.textContent ?? '';
     if (countOf(css, '{', MOST_RULES) === MOST_RULES || isHidden(css)) return undefined;
     const sheet = new CSSStyleSheet();

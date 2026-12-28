@@ -25,6 +25,12 @@ class Node {
   get textContent(): string {
     return this.nodeValue ?? this.childNodes.map((child) => child.textContent).join('');
   }
+  get children(): readonly Node[] {
+    return this.childNodes.filter(({ nodeType }) => nodeType === 1);
+  }
+  get childElementCount(): number {
+    return this.children.length;
+  }
   #all: readonly Node[] | undefined;
   /** Every element in it, once it is read to its end. */
   all(): readonly Node[] {

@@ -87,6 +87,37 @@ test('a few lines that are a billion shapes are refused, by whatever name they a
   expect(isRefused(group('c0', '<rect/>') + line.join(''))).toBe(true);
 });
 
+test('a drawing in a drawing has to be the same to every browser, or nobody knows what is in it', () => {
+  using _ = aPage();
+  const one = svg('<rect/>');
+  const shown = (address: string) => workIn(svg(`<image href="${address}"/>`));
+  const latin = (text: string) => btoa(text);
+  const wide = String.fromCharCode(0xff, 0xfe) + [...one].map((sign) => `${sign}\0`).join('');
+  const said = (encoding: string) => `<?xml version="1.0" encoding="${encoding}"?>${one}`;
+  for (const address of [
+    `data:image/svg+xml;base64,${latin(one)}`,
+    `data:image/svg+xml;base64,${latin(one).replaceAll('P', 'P&#10;')}`,
+    `data:image/svg+xml;charset=utf-8,${encodeURIComponent(one)}`,
+    `data:image/svg+xml;charset=&quot;UTF-8&quot;;base64,${latin(said('utf-8'))}`,
+    `data:image/svg+xml;base64,${latin(said('UTF-8'))}`,
+  ]) {
+    expect([address, Math.round(shown(address))]).toEqual([address, 5]);
+  }
+  for (const address of [
+    // Without the tab it is an element that nobody knows, and draws nothing.
+    `data:image/svg+xml,${encodeURIComponent(one).replace('rect', 'rect&#9;')}`,
+    `data:image/svg+xml;ba&#9;se64,${encodeURIComponent(one)}`,
+    // In letters of two bytes, or in others that take two together.
+    `data:image/svg+xml;base64,${latin(wide)}`,
+    `data:image/svg+xml;base64,${latin(`${one}\0`)}`,
+    `data:image/svg+xml;charset=shift_jis;base64,${latin(one)}`,
+    `data:image/svg+xml;base64,${latin(said('shift_jis'))}`,
+    `data:image/svg+xml;base64,${latin(said('utf-8&quot; encoding=&quot;gbk').replaceAll('&quot;', '"'))}`,
+  ]) {
+    expect([address, shown(address)]).toEqual([address, Infinity]);
+  }
+});
+
 test('one that leads back to itself has no end', () => {
   using _ = aPage();
   expect(workIn(svg('<g id="a"><use href="#a"/></g>'))).toBe(Infinity);
@@ -122,6 +153,11 @@ test('effects, marks on each corner and what is only laid over cost what a brows
   expect(isRefused(`<text>${'word '.repeat(1e6)}</text>`)).toBe(true);
   expect(isRefused(`<style>${'/* word */'.repeat(1e5)}</style>`)).toBe(false);
   expect(isRefused(`<style>${'a{}'.repeat(60_000)}</style>`)).toBe(true);
+  expect(isRefused('<style><g/></style>')).toBe(true);
+  // A browser looks through all of them for each.
+  const names = (many: number) => Array.from({ length: many }, (_, at) => `a${at}=""`).join(' ');
+  expect(isRefused(`<rect ${names(100)}/>`.repeat(100))).toBe(false);
+  expect(isRefused(`<rect ${names(20_000)}/>`)).toBe(true);
   // Held against all that stands beside each.
   const many = '<rect/>'.repeat(20_000);
   expect(isRefused(`<style>rect { fill: red; }</style>${many}`)).toBe(false);
@@ -185,6 +221,7 @@ test('one that is too long to be read is not read, and a broken one is left to t
     },
   });
   expect(workIn(svg('<g/>'.repeat(500_000)))).toBe(Infinity);
+  expect(workIn(svg('<g>'.repeat(300) + '</g>'.repeat(300)))).toBe(Infinity);
   using __ = aPage();
   expect(isRefused('<image href="data:image/svg+xml;base64,%"/>')).toBe(false);
 });

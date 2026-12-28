@@ -4,7 +4,7 @@ import { count } from '../../../parts/format';
 import { make } from '../dom';
 import { because } from '../errors';
 import type { Shown, Stage, Viewer } from '../viewer';
-import { loadBeside, readGltf } from './gltf';
+import { loadBeside, ownOnly, readGltf } from './gltf';
 import { type Kit, loadKit } from './kit';
 import type { Format } from './parse';
 import { objectOf, partsIn, type View, viewOf } from './show';
@@ -22,8 +22,13 @@ const gltfOf = async (kit: Kit, { source, progress }: Stage): Promise<Object3D> 
   ]);
   using beside = await loadBeside(readGltf(bytes), source);
   const manager = new kit.LoadingManager();
-  manager.setURLModifier((uri) => beside.addressOf(uri));
+  manager.setURLModifier(ownOnly);
   const loader = new GLTFLoader(manager);
+  // Asked for what it adds when the file is read, and before anything in it is loaded.
+  loader.register(({ json }) => {
+    beside.into(json);
+    return { name: 'beside' };
+  });
   loader.setMeshoptDecoder(MeshoptDecoder);
   const { scene } = await loader.parseAsync(bytes.buffer, '');
   return scene;

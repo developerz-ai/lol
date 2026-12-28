@@ -1,11 +1,11 @@
 // What a glTF needs beside itself. Its files stand next to it on the server and come from there; an
 // address on the net is never followed, or a model could tell its maker who looks at it.
-import { dataIn, dataType, isPicture } from '../data';
+import { dataIn, dataType, isPictureType } from '../data';
 import { because, toldIn } from '../errors';
 import type { Bytes, Source } from '../source';
 
 interface Named {
-  readonly uri?: string;
+  uri?: string;
 }
 export interface Gltf {
   readonly buffers?: readonly Named[];
@@ -19,7 +19,8 @@ const GLB_HEAD = 20;
 const PACKED = new Set(['KHR_draco_mesh_compression', 'KHR_texture_basisu']);
 /** Of all of them together. */
 const MOST_BESIDE = 256 * 1024 * 1024;
-const MOST_FILES = 200;
+/** Some programs write one for each part of each shape. */
+const MOST_FILES = 2000;
 
 export const readGltf = (bytes: Bytes): Gltf => {
   const data = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
@@ -30,64 +31,91 @@ export const readGltf = (bytes: Bytes): Gltf => {
   return gltf;
 };
 
-/** A name of a file beside it, `undefined` for what is none: data in place, or an address. */
-const nameIn = ({ uri = '' }: Named): string | undefined =>
-  uri === '' || uri.startsWith('/') || /^[a-z][a-z\d+.-]*:/i.test(uri) ? undefined : uri;
+/** Of a file beside it: neither data in place nor an address. */
+const isName = (uri: string): boolean =>
+  uri !== '' && !uri.startsWith('/') && !/^[a-z][a-z\d+.-]*:/i.test(uri);
 
 const plain = (uri: string): string => {
+  // As a browser has it, and as it is written on Windows.
+  const path = uri.replaceAll('\\', '/');
   try {
-    return decodeURIComponent(uri);
+    return decodeURIComponent(path);
   } catch {
-    return uri;
+    return path;
   }
 };
 
 /** Of a blob that nobody made: it is there for no page. */
 const NOTHING = 'blob:nothing';
+/** For whatever else in the file has an address. */
+export const ownOnly = (uri: string): string => (uri.startsWith('blob:') ? uri : NOTHING);
+
+const namedIn = ({ buffers, images }: Gltf): readonly Named[] => [
+  ...(buffers ?? []),
+  ...(images ?? []),
+];
 
 export interface Beside extends Disposable {
-  /** What to load in place of an address in the file. */
-  addressOf(uri: string): string;
+  /**
+   * Puts what was loaded in place of the addresses, in the same file read once more. The library gets
+   * to see none of them: it holds each against a pattern that takes the square of its length.
+   */
+  into(gltf: Gltf): void;
 }
 
 export const loadBeside = async (gltf: Gltf, source: Source): Promise<Beside> => {
-  const urls = new Map<string, string>();
+  if (namedIn(gltf).filter(({ uri }) => uri !== undefined).length > MOST_FILES) {
+    throw because('tooLong');
+  }
+  const made: string[] = [];
+  const urlOf = (blob: Blob): string => {
+    const url = URL.createObjectURL(blob);
+    made.push(url);
+    return url;
+  };
+  const files = new Map<string, string>();
   let left = MOST_BESIDE;
-  const load = async (named: Named, isNeeded: boolean): Promise<void> => {
-    const { uri: address = '' } = named;
-    const type = dataType(address);
-    if (type !== undefined && !urls.has(address) && urls.size < MOST_FILES) {
+  const load = async ({ uri = '' }: Named, isNeeded: boolean): Promise<string> => {
+    const type = dataType(uri);
+    if (type !== undefined) {
       // Whatever else is called a picture is only bytes.
-      const blob = new Blob([dataIn(address)], { type: isPicture(address) ? type : '' });
-      urls.set(address, URL.createObjectURL(blob));
+      return urlOf(new Blob([dataIn(uri)], { type: isPictureType(type) ? type : '' }));
     }
-    const uri = nameIn(named);
-    if (uri === undefined || urls.has(uri) || urls.size >= MOST_FILES) return;
+    const known = files.get(uri);
+    if (known !== undefined || !isName(uri)) return known ?? NOTHING;
     try {
       const from = source.beside(plain(uri));
       const size = await from.size();
       left -= size;
       if (left < 0) throw because('tooBig', { most: `${MOST_BESIDE / 1024 ** 2} MB` });
-      urls.set(uri, URL.createObjectURL(await from.blob(MOST_BESIDE, '')));
+      const url = urlOf(await from.blob(MOST_BESIDE, ''));
+      files.set(uri, url);
+      return url;
     } catch (error) {
       const { problem } = toldIn(error);
       if (problem?.code !== 'not_found') throw error;
       // Without a picture it still has its form.
       if (isNeeded) throw because('missing', { name: plain(uri) });
+      return NOTHING;
     }
   };
   const end = (): void => {
-    for (const url of urls.values()) URL.revokeObjectURL(url);
+    for (const url of made) URL.revokeObjectURL(url);
   };
+  const loaded: string[] = [];
   try {
-    for (const buffer of gltf.buffers ?? []) await load(buffer, true);
-    for (const image of gltf.images ?? []) await load(image, false);
+    for (const buffer of gltf.buffers ?? []) loaded.push(await load(buffer, true));
+    for (const image of gltf.images ?? []) loaded.push(await load(image, false));
   } catch (error) {
     end();
     throw error;
   }
   return {
-    addressOf: (uri) => urls.get(uri) ?? (uri.startsWith('blob:') ? uri : NOTHING),
+    into: (again) => {
+      for (const [at, named] of namedIn(again).entries()) {
+        if (named.uri !== undefined) named.uri = loaded[at] ?? NOTHING;
+      }
+    },
     [Symbol.dispose]: end,
   };
 };

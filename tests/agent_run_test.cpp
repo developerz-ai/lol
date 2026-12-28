@@ -990,15 +990,16 @@ TEST_CASE("run: the last merge into each branch has to be in the checkout of a l
 
 TEST_CASE("run: a check between two merges has to have seen those before it alone",
           "[agent][run][judge]") {
+    // #70 is none of #7: neither its commit nor its receipt.
     Rig rig;
     holds(rig, "t2", "make test");
-    (void)land(rig, {runs("t", "make test"), merges(7), runs("t2", "make test"), merges(9)});
+    (void)land(rig, {runs("t", "make test"), merges(7), runs("t2", "make test"), merges(70)});
     const auto asked = rig.shell.commands();
     const auto git = std::ranges::find_if(
         asked, [](const std::string& c) { return c.starts_with("git merge-base"); });
     REQUIRE(git != asked.end());
     CHECK(git->contains("'0000007'"));
-    CHECK_FALSE(git->contains("'0000009'"));
+    CHECK_FALSE(git->contains("'0000046'"));
 }
 
 TEST_CASE("run: what failed behind a pipe makes no proof new again", "[agent][run][judge]") {

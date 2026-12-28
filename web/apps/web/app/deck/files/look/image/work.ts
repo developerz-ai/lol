@@ -1,8 +1,9 @@
 // How much there is to draw in a drawing, counted before the browser gets it. A shape in it can be
 // drawn once more by its name, and so can those that do: a few lines are a billion shapes then. They
 // are made on the thread of the page, and nothing stops that but closing the tab.
-import { dataIn, dataType, isPicture } from '../data';
-import { countOf } from '../scan';
+import { dataType, isPictureType } from '../data';
+import { countOf, isDeeper } from '../scan';
+import { drawingIn } from './inside';
 import { HIDDEN, named, namesIn, type Paint, type Said, saidIn } from './paints';
 
 /** One is a shape drawn once, some 8 µs on a fast machine: all of it is about two seconds. */
@@ -18,7 +19,7 @@ const [REACH, FARTHEST] = ['120%', 40];
 /** So many letters are as much as a shape: of words, and of what else is written in an element. */
 const [WORDS, LETTERS] = [20, 300];
 const NO_WORDS = /^(?:style|script|metadata)$/;
-/** Of names that lead to names, and of drawings in drawings. */
+/** Of elements in each other and names that lead to names, and of drawings in drawings. */
 const [DEEPEST, MOST_INSIDE] = [200, 3];
 /** What one of these names is drawn in its place. */
 const COPIES = /^(?:use|feImage|pattern|filter)$/;
@@ -41,14 +42,8 @@ const times = (count: number, work: number): number => (count === 0 ? 0 : count 
 /** An element and its end: reading a million of them is what takes the time. */
 const MOST_TAGS = 2 * MOST_WORK;
 
-/** The drawing in an address, '' for what the browser cannot read either. */
-const insideOf = (address: string): string => {
-  try {
-    return new TextDecoder().decode(dataIn(address));
-  } catch {
-    return '';
-  }
-};
+/** Of one element each with each: a browser looks through those before it to hand one out. */
+const MOST_NAMES = 1e8;
 
 class Count {
   readonly #weights = new Map<Element, Weight>();
@@ -133,9 +128,9 @@ class Count {
   /** What an address takes that is itself a file. */
   #inPlace(address: string): number {
     const type = dataType(address);
-    if (type === undefined || isPicture(address)) return 0;
+    if (type === undefined || isPictureType(type)) return 0;
     if (type !== 'image/svg+xml') return Infinity;
-    const known = this.#drawings.get(address) ?? countIn(insideOf(address), this.#inside + 1);
+    const known = this.#drawings.get(address) ?? countIn(drawingIn(address), this.#inside + 1);
     this.#drawings.set(address, known);
     return known;
   }
@@ -184,15 +179,18 @@ class Count {
   }
 }
 
-const countIn = (drawing: string, inside: number): number => {
+const countIn = (drawing: string | undefined, inside: number): number => {
+  if (drawing === undefined) return Infinity;
   if (drawing === '') return 0;
   if (inside > MOST_INSIDE || countOf(drawing, '<', MOST_TAGS) === MOST_TAGS) return Infinity;
+  if (isDeeper(drawing, DEEPEST)) return Infinity;
   const page = new DOMParser().parseFromString(drawing, 'image/svg+xml');
   // `<?xml-stylesheet href="data:…"?>`
   for (const { nodeType, nodeValue } of page.childNodes) {
     if (nodeType === 7 && /data:|&/i.test(nodeValue?.replace(/\s+/g, '') ?? '')) return Infinity;
   }
   const all = [...page.querySelectorAll('*')];
+  if (all.reduce((sum, el) => sum + el.attributes.length ** 2, 0) > MOST_NAMES) return Infinity;
   const said = saidIn(page, all);
   if (said === undefined) return Infinity;
   const work = sum(new Count(page, said, inside).weigh(page.documentElement, 0));

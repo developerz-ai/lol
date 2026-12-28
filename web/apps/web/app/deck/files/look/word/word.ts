@@ -19,9 +19,49 @@ const MOST_TEXT = 8 * 1024 * 1024;
 const LEAST = 0.25;
 const LARGEST = 4;
 
-/** By how it begins, and not by its name: the library reads whatever the file says is a part of it. */
-const isXml = (bytes: Uint8Array): boolean =>
-  /^\s*(?:<|$)/.test(new TextDecoder().decode(bytes.subarray(0, 4096)));
+/**
+ * By how it begins, and not by its name: the library reads whatever the file says is a part of it. Where
+ * it reads text, two or three bytes are a letter, whichever they are: `C0 BC` is a `<`. No text and no
+ * picture begins like that.
+ */
+const startOf = (bytes: Uint8Array): 'xml' | 'odd' | 'other' => {
+  const start = new TextDecoder('latin1').decode(bytes.subarray(0, 4096));
+  const [, sign] = /^(?:\s|\xef\xbb\xbf)*(<|$|[\xc0\xe0\xef\xf0])?/.exec(start) ?? [];
+  if (sign === undefined) return 'other';
+  return sign === '<' || sign === '' ? 'xml' : 'odd';
+};
+
+/** What the library is asked for by itself, beside its two functions. */
+interface WordFile {
+  readonly documentPart: unknown;
+  readonly numberingPart: unknown;
+  getPathById(part: unknown, id: string): string | null;
+  loadDocumentImage(id: string, part?: unknown): Promise<string | null>;
+  loadNumberingImage(id: string): Promise<string | null>;
+}
+/**
+ * It unpacks a picture anew for each place it stands in, and writes that of a list into its CSS for each
+ * level of each list. A sign on each page would be held a thousand times.
+ */
+const sparing = (file: WordFile): WordFile => {
+  const load = file.loadDocumentImage.bind(file);
+  const held = new Map<string | null, Promise<string | null>>();
+  const written = new Set<string>();
+  file.loadDocumentImage = async (id, part) => {
+    const from = part ?? file.documentPart;
+    const path = file.getPathById(from, id);
+    const picture = held.get(path) ?? load(id, from);
+    held.set(path, picture);
+    return picture;
+  };
+  file.loadNumberingImage = async (id) => {
+    // Where one cannot be read the library leaves it out, and the rule from before still holds.
+    if (written.has(id)) throw because('missing', { name: id });
+    written.add(id);
+    return file.loadDocumentImage(id, file.numberingPart);
+  };
+  return file;
+};
 
 /** Not imported above: the server reads every file of the app when it starts, and needs none of it. */
 const load = () => import('docx-preview');
@@ -44,11 +84,14 @@ const drawn = async (
     if (entry.name.endsWith('/')) continue;
     const bytes = await still(zip.unpack(entry, left));
     left -= bytes.length;
-    if (isXml(bytes)) {
+    const start = startOf(bytes);
+    if (start !== 'xml') files.push([entry.name, start === 'odd' ? new Uint8Array() : bytes]);
+    else {
       text -= bytes.length;
-      if (text < 0 || !isBounded(new TextDecoder().decode(bytes))) throw because('tooLong');
+      const xml = new TextDecoder().decode(bytes);
+      if (text < 0 || !isBounded(xml, entry.name)) throw because('tooLong');
+      files.push([entry.name, new TextEncoder().encode(xml)]);
     }
-    files.push([entry.name, bytes]);
   }
   const { h, css } = makerFor(stage.t('look.type.image'), stage.link);
   const options = {
@@ -64,7 +107,7 @@ const drawn = async (
     h: h as never,
   };
   const parsed = await still(parseAsync(zipOf(files), options));
-  const nodes = await still(renderDocument(parsed, options));
+  const nodes = await still(renderDocument(sparing(parsed), options));
 
   const scroller = make('div', 'scroller');
   const paper = make('div', 'paper');
