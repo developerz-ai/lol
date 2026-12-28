@@ -2,7 +2,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, extname, join } from "node:path";
-import { build, changelog, changelogPages, type Doc, GUIDE, hooksOf, IDEA, inlineLogo, inReadmeOrder, landing, layout, loadDocs, loadVersions, pagesOf, readStatus, renderMd, rewriteHref, SITE, sections, tocOf, versionList, withAnchors } from "./build";
+import { build, changelog, changelogPages, type Doc, GUIDE, hooksOf, IDEA, inlineLogo, inReadmeOrder, landing, layout, loadDocs, loadVersions, pagesOf, readStatus, released, renderMd, rewriteHref, SITE, sections, tocOf, type Version, versionList, withAnchors } from "./build";
 import { cuts, prepared, search } from "./docs.js";
 import { esc } from "./html";
 import { METRICS } from "./measured";
@@ -245,6 +245,30 @@ describe("changelog", () => {
   test.each([["another title", "# 1.0.1\n\n2027-01-02\n\nNews.\n"], ["no day", "# 1.0.0\n\nNews.\n"], ["no text", "# 1.0.0\n\n2027-01-02\n"]])("a file with %s is an error that names it", (_, text) => {
     expect(() => loadVersions(written({ "1.0.0.md": text }))).toThrow(/1\.0\.0\.md: not '# 1\.0\.0', its day and what changed/);
   });
+  test("a version whose file is merged before its tag is not announced: its release is a 404 until then", () => {
+    const [next, out, first] = ["1.14.0", "1.13.0", "1.0.0"].map((v) => version(v)) as [Version, Version, Version];
+    const shown = (tags: string[]) => released([next, out, first], tags);
+    expect(shown(["v1.0.0", "v1.13.0"])).toEqual([out, first]);
+    expect(shown(["v1.0.0", "v1.13.0", "v1.14.0-rc.1"])).toEqual([out, first]);
+    expect(shown(["v1.0.0", "v1.13.0", "v1.14.0"])).toEqual([next, out, first]);
+    // The tag of a run that failed is taken back, and its file becomes the next version's.
+    expect(released([version("1.14.1"), out, first], ["v1.0.0", "v1.13.0"])).toEqual([out, first]);
+  });
+  test("a checkout without the tags, or with a part of them, says so and shows every version", () => {
+    const all = [version("1.14.0"), version("1.0.0")];
+    for (const tags of [[], ["v1.14.0"]]) {
+      const said: string[] = [];
+      expect(released(all, tags, (line) => said.push(line))).toEqual(all);
+      expect(said).toEqual(["site: this checkout does not have all tags: the changelog shows every version, released or not"]);
+    }
+    const said: string[] = [];
+    released(all, ["v1.0.0"], (line) => said.push(line));
+    expect(said).toEqual([]);
+  });
+  test("the deploy's checkout has the tags", () => {
+    const { jobs } = Bun.YAML.parse(repoFile(".github/workflows/pages.yml")) as { jobs: { build: { steps: { uses?: string; with?: Record<string, unknown> }[] } } };
+    expect(jobs.build.steps.find((s) => s.uses?.startsWith("actions/checkout@"))?.with).toMatchObject({ "fetch-tags": true });
+  });
   test("a version keeps its address and its release, and the versions are listed", () => {
     const html = changelog([version("1.4.0"), version("1.3.0")]);
     expect([...html.matchAll(/<h2 id="([^"]*)"><a href="([^"]*)">([^<]*)</g)].map((m) => m.slice(1))).toEqual(["1.4.0", "1.3.0"].map((v) => [`v${v}`, `https://github.com/developerz-ai/lol/releases/tag/v${v}`, `lol ${v}`]));
@@ -271,7 +295,12 @@ describe("build", () => {
     const out = join(tempDir(), "dist");
     mkdirSync(out);
     writeFileSync(join(out, "stale.html"), "old");
-    const written = build(out);
+    const versions = loadVersions();
+    const [unreleased, ...others] = versions.map(({ version }) => `v${version}`);
+    const written = build(out, released(versions, others));
+    const changes = readFileSync(join(out, "changelog.html"), "utf8");
+    expect(changes).toContain(`id="${others[0]}"`);
+    expect(changes).not.toContain(`${unreleased}"`);
     expect(existsSync(join(out, "stale.html"))).toBe(false);
     for (const p of [...written, "guide/index.html", "docs/index.html", "favicon.svg", "install.sh", "docs.js", "og.png", "apple-touch-icon.png", "guide/search.json", "docs/search.json", ".nojekyll", "robots.txt", "sitemap.xml"]) expect(existsSync(join(out, p))).toBe(true);
     const indexOf = (part: string) => JSON.parse(readFileSync(join(out, part, "search.json"), "utf8")) as ReturnType<typeof sections>;

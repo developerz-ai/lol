@@ -747,6 +747,17 @@ esac`,
     return { ...r, calls: f.calls() };
   }
 
+  /** A tagged commit that breaks something, with what its version's file says of it. */
+  async function breaking(version: string, text: string, ...message: string[]): Promise<void> {
+    writeFileSync(
+      join(repo, `docs/changelog/${version}.md`),
+      `# ${version}\n\n2027-01-02\n\n${text}\n`,
+    );
+    await git('add', '.');
+    await git('commit', '-q', ...message);
+    await git('tag', '-a', `v${version}`, '-m', version);
+  }
+
   test('setup', async () => {
     mkdirSync(join(repo, 'docs/changelog'), { recursive: true });
     await git('init', '-q', '-b', 'main');
@@ -760,6 +771,16 @@ esac`,
     await git('tag', '-a', 'v1.2.0', '-m', 'v1.2.0');
     await git('tag', '-a', 'v1.5.0', '-m', 'v1.5.0'); // nobody wrote what it changes
     await git('tag', '-a', 'v1.4.0-rc.2', '-m', 'v1.4.0-rc.2');
+    await breaking('1.6.0', 'News.', '-m', 'feat(cli)!: --old is gone');
+    await breaking(
+      '1.7.0',
+      'News.\n\n**Breaking:** late.',
+      '-m',
+      'fix: a',
+      '-m',
+      'BREAKING CHANGE: b',
+    );
+    await breaking('1.8.0', '**Breaking:** `--old` is gone.', '-m', 'feat!: c');
     await git('tag', 'v1.2.1'); // lightweight
     await git('tag', '-a', 'v1.2', '-m', 'bad version');
     await git('checkout', '-q', '-b', 'side');
@@ -798,6 +819,19 @@ esac`,
       });
       expect(r.stderr).toContain(reason);
     }
+  });
+
+  test('a break since the last release has to open the notes', async () => {
+    for (const [tag, subject] of [
+      ['v1.6.0', 'feat(cli)!: --old is gone'],
+      ['v1.7.0', 'fix: a'],
+    ] as const) {
+      const r = await preflight(tag, '6 completed success', 'no');
+      expect({ tag, code: r.code }).toEqual({ tag, code: 1 });
+      expect(r.stderr).toContain(`does not open with "**Breaking:** …"`);
+      expect(r.stderr).toContain(subject);
+    }
+    expect((await preflight('v1.8.0', '6 completed success', 'no')).code).toBe(0);
   });
 
   // Failure first: with v1.13.0-rc.1 out, v1.12.0 was published, then its `verify` updated to the rc.

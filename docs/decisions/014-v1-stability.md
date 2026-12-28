@@ -14,7 +14,7 @@ Not part of the promise, and free to change in any release: the prompts and skil
 A change that must break the promise is held for the next major version; a security fix that cannot wait may break it in a minor release, with a Breaking entry first in the release notes and its reason.
 
 **Consequences.**
-- Release notes put a Breaking section first (`ci/release-notes.sh`, from `!` in a conventional commit subject), so a break is never buried.
+- What breaks opens the version's file in `docs/changelog/`, as a paragraph `**Breaking:** …` with its reason, and so the release notes made from it. `ci/release-preflight.sh` refuses a tag without it when a commit since the last release says `!` in its subject or `BREAKING CHANGE:` in its body, so a break is never buried.
 - The `lol.db` promise is a test, not a sentence: `tests/store_upgrade_test.cpp` (in every `bin/check`) opens databases written by v0.1.0 and v0.1.3 (`tests/fixtures/db/`, each built from its tag's own migrations) with the current code. The migrations run, the schema equals a fresh database's, every row is kept, `-c` finds the unfinished run, and a database from a newer lol is refused with a pointer to `lol update`. Each release that changes the schema adds its own fixture.
 - The reviewer ([.dz/maintainer/reviewer.md](../../.dz/maintainer/reviewer.md)) flags a break of this list without a major version.
 - Model-facing tools keep improving between minors; a script that wants a stable surface reads `--json` and the exit code, not the transcript.

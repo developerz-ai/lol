@@ -223,8 +223,7 @@ export function landing(template: string, status: string, values: Record<string,
   });
 }
 
-// Every released version, the newest first: a file is its title, its day and what changed. What is not
-// released yet (next.md) is not on the site.
+// Every version that has a file, the newest first: its title, its day and what changed. next.md is no version yet.
 export function loadVersions(dir = join(ROOT, "docs/changelog")): Version[] {
   const files = readdirSync(dir).filter((f) => f.endsWith(".md") && f !== "next.md");
   const versions = files.map((file) => {
@@ -234,6 +233,17 @@ export function loadVersions(dir = join(ROOT, "docs/changelog")): Version[] {
   });
   return versions.sort((a, b) => Bun.semver.order(b.version, a.version));
 }
+
+// Those that are out. A version's file is merged before its tag, and its release is a 404 until then.
+// The oldest version's tag is missing where some or all are: a shallow clone.
+export function released(versions: Version[], tags: string[], say: (line: string) => void = console.log): Version[] {
+  const tagged = versions.filter(({ version }) => tags.includes(`v${version}`));
+  if (tagged.length > 0 && tagged.at(-1) === versions.at(-1)) return tagged;
+  say("site: this checkout does not have all tags: the changelog shows every version, released or not");
+  return versions;
+}
+
+const gitTags = () => Bun.spawnSync(["git", "tag", "--list", "v*"], { cwd: ROOT }).stdout.toString().split("\n");
 
 export const versionList = (versions: Version[]) => versions.map(({ version }) => `<li><a href="#v${version}">lol ${version}</a></li>`).join("");
 
@@ -262,14 +272,13 @@ ${searchForm(root)}
 </div>
 <script type="module" src="${root}docs.js"></script>`;
 
-export function build(out: string): string[] {
+export function build(out: string, versions: Version[]): string[] {
   const read = (f: string) => readFileSync(join(ROOT, f), "utf8");
   const cssOf = ({ look }: Page) => read("site/style.css") + (look ? read(`site/${look}.css`) : "");
   const parts = [
     { section: GUIDE, docs: inReadmeOrder(loadDocs(join(ROOT, GUIDE.dir))) },
     { section: IDEA, docs: loadDocs() },
   ];
-  const versions = loadVersions();
   const links: Pages = new Map([...parts.flatMap(({ section, docs }) => pagesOf(section, docs)), ...changelogPages(versions)]);
   const readme = read("README.md");
   const run = JSON.parse(read("site/run.json")) as Recording;
@@ -336,5 +345,5 @@ ${searchForm(BASE, " data-lost")}
 
 if (import.meta.main) {
   const out = join(import.meta.dir, "dist");
-  console.log(`site: ${build(out).length} pages → ${out}`);
+  console.log(`site: ${build(out, released(loadVersions(), gitTags())).length} pages → ${out}`);
 }
