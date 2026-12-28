@@ -9,13 +9,13 @@ current_focus: "released as v1.15.0 once the pull request is merged"
 slices:
   - { file: overview.md, status: done, percent: 100 }
 prs:
-  - { id: 1, slices: [overview.md], base: main, depends_on: [], gate: "bin/check, by CI's legs", state: open }
+  - { id: 225, slices: [overview.md], base: main, depends_on: [], gate: "bin/check, by CI's legs", state: open }
 evidence:
   - "web gate: 19 of 21 steps pass, 2 have nothing to do; 16 warnings, none of them refused"
   - "scripts and site: 1113 tests pass"
   - "SQLite against bun:sqlite: 2633 comparisons, 0 differ"
-  - "two reviews with hostile files: nothing in a file ran or made a request; 1 serious and 4 high findings, mended with a test each"
-  - "15 mistakes put back into the notebook reader and 8 into paste and copy: each fails a test, one of them only the test in a real Chrome"
+  - "two reviews with hostile files: nothing in a file ran or made a request; 1 serious and 4 high findings, all mended"
+  - "14 mistakes put back into the notebook reader and 7 around paste, copy and names out of a file: each fails a test, one of them only the test in a real Chrome"
   - "real Chrome: every viewer in light, dark and on a phone; a paste and a copy with an escape in them"
 works:
   - "a reader per format against its description, one grid for all rows: no new dependency"
