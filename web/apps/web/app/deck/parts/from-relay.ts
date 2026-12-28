@@ -10,7 +10,12 @@ const UNSEEN =
   // biome-ignore lint/suspicious/noControlCharactersInRegex: these are the ones to take out
   /[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u00ad\u061c\u200b\u200e\u200f\u2028-\u202e\u2060-\u206f\ufeff\u{e0000}-\u{e007f}]/gu;
 
-export const asSeen = (text: string): string => text.replaceAll('\r\n', '\n').replace(UNSEEN, '');
+/** A lone `\r` ends a line as well, or two words would be one; the last sign of a text ends none. */
+export const asSeen = (text: string): string =>
+  text
+    .replaceAll('\r\n', '\n')
+    .replace(/\r(?!$)/g, '\n')
+    .replace(UNSEEN, '');
 
 /** The code of a sign-in on another device, to be typed there (RFC 8628). */
 export const deviceCode = (sent: unknown): string | undefined =>

@@ -13,6 +13,7 @@ test('lines, tabs and every script stay as they are', () => {
   const text = 'if x:\n\tprint("žluťoučký 日本 👩‍💻 می‌خواهم")\n';
   expect(asSeen(text)).toBe(text);
   expect(asSeen('a\r\nb')).toBe('a\nb');
+  expect(asSeen('a\rb\r\n')).toBe('a\nb\n');
 });
 
 test('a code is short letters and figures, or there is none', () => {
