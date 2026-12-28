@@ -271,6 +271,31 @@ test('what stands before a zip or after it is no part of it', async () => {
   // Of two the last one; and one in the remark of another is a remark, whatever stands before both.
   expect(await read(put(packed({ other: 'zip' }), zip))).toEqual(whole);
   expect(await read(remarked(zip, packed({ other: 'zip' })))).toEqual(whole);
+  // And so it is with what stands before both, however many are in each other.
+  const inner = remarked(packed({ inner: 'zip' }), packed({ most: 'zip' }));
+  for (const before of [bytes(''), program, packed({ other: 'zip' })]) {
+    expect(await read(put(before, remarked(zip, inner)))).toEqual(whole);
+    expect(await read(put(before, remarked(zip, put(bytes('words'), inner))))).toEqual(whole);
+    expect(await read(put(before, remarked(zip, inner), new Uint8Array(9)))).toEqual(whole);
+  }
+  // One with nothing in it, too: what stands in its remark is not in it.
+  const none = packed({});
+  for (const file of [none, remarked(none, inner)]) {
+    expect(await read(file)).toEqual([false]);
+    expect(await read(put(program, file))).toEqual([false]);
+  }
+  // A file in it, as it is, whose own last record says that its remark goes on to the end of all.
+  const other = packed({ other: 'zip' });
+  const holds = zipOf([
+    ['other.zip', other],
+    ...Object.entries(files).map(([name, content]) => [name, bytes(content)] as const),
+  ]);
+  const end = 30 + 'other.zip'.length + other.length;
+  new DataView(holds.buffer).setUint16(end - 2, holds.length - end, true);
+  for (const file of [holds, put(program, holds)]) {
+    const { entries } = await openZip(here(file));
+    expect(entries.map(({ name }) => name)).toEqual(['other.zip', ...Object.keys(files)]);
+  }
   for (const file of [put(zip, bytes('junk')), put(zip, new Uint8Array(9), bytes('junk'))]) {
     expect(await why(openZip(here(file)))).toBe('broken');
   }
@@ -295,8 +320,16 @@ test('a large zip with a program before it is found too', async () => {
   const parts = [Buffer.alloc(50), list, record, place, end];
   for (const before of [0, 1000]) {
     const file = new Uint8Array(Buffer.concat([Buffer.alloc(before, 'x'), ...parts]));
-    const { entries } = await openZip(here(file));
-    expect(entries.map(({ name, at }) => [name, at])).toEqual([['big.iso', before]]);
+    const read = async (all: Bytes) =>
+      (await openZip(here(all))).entries.map(({ name, at }) => [name, at]);
+    expect(await read(file)).toEqual([['big.iso', before]]);
+    // In the remark of another it is a remark, and so is another in its own.
+    const other = packed({ other: 'zip' });
+    const program = Buffer.alloc(before, 'x');
+    const holds = new Uint8Array(Buffer.concat([program, remarked(other, file)]));
+    expect(await read(holds)).toEqual([['other', before]]);
+    expect(await read(remarked(file, other))).toEqual([['big.iso', before]]);
+    expect(await read(remarked(file, file))).toEqual([['big.iso', before]]);
   }
   record.fill(0, 0, 4);
   expect(await why(openZip(here(new Uint8Array(Buffer.concat(parts)))))).toBe('broken');

@@ -2,6 +2,7 @@
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { gzipSync } from 'node:zlib';
 import { expect, test } from '@ultimat3/testing';
 import {
   bytesOf,
@@ -14,8 +15,9 @@ import {
 } from '../../../../../test/archive-file';
 import type { Bytes } from '../source';
 import { here } from '../zip';
-import { FileTape, turns } from './tape';
-import { BOUNDS, type Bounds, readTar, recordsIn } from './tar';
+import { PackedTape, piecesOf } from './packed';
+import { FileTape } from './tape';
+import { BOUNDS, type Bounds, readTar } from './tar';
 
 const listed = (file: Bytes, bounds?: Bounds) =>
   readTar(new FileTape(here(file), file.length), bounds);
@@ -137,6 +139,50 @@ test('what follows a head is passed over by its kind, whatever it is called', as
   ]);
 });
 
+test('a file with holes is there when all is there that says where they are', async () => {
+  const goesOn = (head: Bytes) => {
+    head[482] = 1;
+  };
+  const more = new Uint8Array(512);
+  more[504] = 1;
+  const sparse = headOf({ name: 'holes', type: 'S', size: 0, more: goesOn });
+  const start = joined(entries([{ name: 'a' }]), sparse);
+  const seen = async (packed: Bytes, isPacked: boolean) => {
+    const tape = isPacked
+      ? new PackedTape(piecesOf(here(packed), 0, packed.length), {
+          format: 'gzip',
+          most: Infinity,
+          signal: new AbortController().signal,
+        })
+      : new FileTape(here(packed), packed.length);
+    const { entries: found, end } = await readTar(tape);
+    return [found.map(({ name }) => name).join(' '), end];
+  };
+  for (const [rest, found, end] of [
+    [new Uint8Array(0), 'a', 'cut'],
+    [new Uint8Array(100), 'a', 'cut'],
+    [more, 'a', 'cut'],
+    [joined(more, new Uint8Array(511)), 'a', 'cut'],
+    [joined(more, new Uint8Array(512)), 'a holes', 'all'],
+  ] as const) {
+    const file = joined(start, rest);
+    expect([rest.length, await seen(file, false)]).toEqual([rest.length, [found, end]]);
+    const packed = new Uint8Array(gzipSync(file));
+    expect([rest.length, await seen(packed, true)]).toEqual([rest.length, [found, end]]);
+  }
+  // As far as this is read, and there would be more.
+  const far = new FileTape(here(joined(start, more, more)), 1e9);
+  far.take = async (length) => {
+    if (far.at >= start.length) {
+      far.end = 'more';
+      return new Uint8Array(0);
+    }
+    far.at += length;
+    return start.slice(far.at - length, far.at);
+  };
+  expect(await readTar(far)).toMatchObject({ entries: [{ name: 'a' }], end: 'more' });
+});
+
 test('a name that has no room in its head is found where it stands', async () => {
   const long = `${'dir/'.repeat(80)}größe.txt`;
   const pax = (...said: readonly string[]): Packed => ({
@@ -178,36 +224,6 @@ test('a name that has no room in its head is found where it stands', async () =>
     ['global', 'all'],
     ['holes', undefined],
   ]);
-});
-
-test('what is said of a file is read as far as it makes sense', async () => {
-  const read = async (text: string) => [...(await recordsIn(bytesOf(text), turns()))];
-  const some = record('path', 'größe\n= x') + record('comment', 'path=no') + record('size', '7');
-  expect(await read(some)).toEqual([
-    ['path', 'größe\n= x'],
-    ['size', '7'],
-  ]);
-  for (const bad of [
-    '',
-    '0 path=b\n',
-    '3 path=b\n',
-    '-9 path=b\n',
-    'x path=b\n',
-    '123456789 path=b\n',
-    '9999',
-    '99 path=b\n',
-    '10 paths=b\n',
-    ' ',
-  ]) {
-    expect([bad, await read(bad)]).toEqual([bad, []]);
-  }
-  expect(await read(`${record('path', 'b')}1 size=1\n`)).toEqual([['path', 'b']]);
-  // Of one head there can be megabytes, so the page has its turn between them.
-  let asked = 0;
-  await recordsIn(bytesOf('6 a=b\n'.repeat(50_000)), async () => {
-    asked += 1;
-  });
-  expect(asked).toBeGreaterThan(9);
 });
 
 test('however much is said of a file, its name is the one that is said there', async () => {

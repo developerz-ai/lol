@@ -85,6 +85,27 @@ test('a drawing that would stop the page never gets there', async () => {
   expect([toldIn(error).reason, el.children.length]).toEqual(['tooMuch', 0]);
 });
 
+test('one of more pixels than a page can hold is not drawn', async () => {
+  using page = aPage();
+  let drawn = 0;
+  const asked = async (naturalWidth: number, naturalHeight: number) => {
+    page.onMade = (el) => {
+      const decode = async () => {
+        drawn += 1;
+      };
+      Object.assign(el, { decode, naturalWidth, naturalHeight });
+    };
+    const { stage, hooks } = aStage('/a.png', { '/a.png': picture() });
+    const it = await image(stage, hooks).catch(toldIn);
+    if ('dispose' in it) it.dispose();
+    return [drawn, page.urls.size, ...('reason' in it ? [it.reason, it.vars] : [])];
+  };
+  const size = { width: '16385', height: '16384' };
+  expect(await asked(16_385, 16_384)).toEqual([0, 0, 'manyPixels', size]);
+  // The largest photo a phone takes.
+  expect(await asked(16_320, 12_240)).toEqual([1, 0]);
+});
+
 test('what only is called a picture is not handed to the browser', async () => {
   using page = aPage();
   const reason = async (file: string | Uint8Array) => {

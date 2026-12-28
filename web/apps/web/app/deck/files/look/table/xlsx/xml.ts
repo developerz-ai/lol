@@ -18,10 +18,14 @@ const OTHERS = [
 
 /** No program lets a cell have more. */
 export const MOST_LETTERS = 32_767;
-/** Each letter can be written as `&#x0010ffff;`. What stands behind so many is behind the last one. */
-const MOST_WRITTEN = 12 * (MOST_LETTERS + 1);
+/** Each can be written as `_x000D_`. What stands behind so many signs is behind the last letter. */
+export const MOST_SIGNS = 7 * (MOST_LETTERS + 1);
+/** And each of these as `&#x0010ffff;`. */
+const MOST_WRITTEN = 12 * MOST_SIGNS;
 /** Attributes of one element, or remarks in one text: some hundred times what a program writes. */
 const MOST_ON_ONE = 10_000;
+/** Elements in each other: some fifty times what a program writes. */
+const MOST_DEEP = 1000;
 /** After so many letters the clock is looked at: a millisecond or two. */
 const STEP = 64 * 1024;
 
@@ -60,6 +64,10 @@ class Xml {
   #at = 0;
   /** So many are open. */
   #deep = 0;
+  /** Of each of these its `name`, and where all of it begins and ends: to compare letters is cheap. */
+  readonly #names: string[] = [];
+  readonly #starts = new Uint32Array(MOST_DEEP);
+  readonly #stops = new Uint32Array(MOST_DEEP);
   #isEmpty = false;
   #isBegun = false;
   /** Of each attribute where its name begins and ends, and its value; those of the last element. */
@@ -87,7 +95,7 @@ class Xml {
       return 'remark';
     }
     if (sign !== SLASH) return this.#begins(at + 1);
-    const end = this.#afterBlanks(this.#afterName(at + 2, true));
+    const end = this.#afterBlanks(this.#afterSame(at + 2));
     if (this.text.charCodeAt(end) !== CLOSE) throw because('broken');
     this.#at = end + 1;
     return this.#ends();
@@ -130,13 +138,18 @@ class Xml {
   #ends(): 'ends' {
     this.#isEmpty = false;
     this.#deep -= 1;
-    if (this.#deep < 0) throw because('broken');
+    this.name = this.#names[this.#deep] ?? '';
     return 'ends';
   }
 
   #begins(from: number): 'begins' {
     const { text } = this;
+    if (this.#deep === MOST_DEEP) throw because('tooLong');
     let at = this.#afterName(from, true);
+    this.#names[this.#deep] = this.name;
+    this.#starts[this.#deep] = from;
+    this.#stops[this.#deep] = at;
+    this.#deep += 1;
     this.#said = 0;
     for (;;) {
       at = this.#afterBlanks(at);
@@ -164,7 +177,6 @@ class Xml {
       at = last + 1;
     }
     this.#at = at + 1;
-    this.#deep += 1;
     this.#isBegun = true;
     return 'begins';
   }
@@ -186,6 +198,17 @@ class Xml {
     }
     if (at === from) throw because('broken');
     if (isElement) this.name = this.text.slice(start, at);
+    return at;
+  }
+
+  /** An element ends by the name it began with, letter for letter. */
+  #afterSame(from: number): number {
+    if (this.#deep === 0) throw because('broken');
+    const stop = this.#stops[this.#deep - 1] ?? 0;
+    let at = from;
+    for (let as = this.#starts[this.#deep - 1] ?? 0; as < stop; as += 1, at += 1) {
+      if (this.text.charCodeAt(as) !== this.text.charCodeAt(at)) throw because('broken');
+    }
     return at;
   }
 

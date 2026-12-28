@@ -33,6 +33,9 @@ test('what is no whole XML is refused, and so is every DOCTYPE', async () => {
   for (const part of [
     ...['', 'no letter of it', '<a>', '<a></a></a>', '</a>', '<a', '<a b', '<a b=', '<a b="'],
     ...['<a b=c/>', '<a b/>', '<a b=\'"/>', '<a/ >', '< a/>', '<a></a', '<a></>', '<a></a b>'],
+    // Each ends by the name it began with, and with what stands before its colon.
+    ...['<a><b/></c>', '<a><b></a></b>', '<a:b></b>', '<b></a:b>', '<a:b></c:b>', '<a></A>'],
+    ...['<a></ab>', '<ab></a>', '<a><b></b></b></a>', '<a></ a>', '<a></a/>'],
     ...['<a>words', '<a><!-- </a>', '<a><![CDATA[</a>', '<?xml <a/>', '<a><!b></a>', '<'],
     ...['<!DOCTYPE a><a/>', '<!DOCTYPE a [<!ENTITY b "c">]><a>&b;</a>', '<!doctype a><a/>'],
   ]) {
@@ -65,9 +68,12 @@ test('what no program writes so often on one element or in one text is not read 
   expect(await why(`<a>${'<!---->'.repeat(many)}</a>`)).toBe('tooLong');
   expect(await why(`<a>${'<![CDATA[]]>'.repeat(many)}</a>`)).toBe('tooLong');
   expect(await why(`<a>${'<b/><!---->'.repeat(many)}</a>`)).toBe('it was read');
+  // Each name that is open is kept.
+  const nested = (deep: number) => `${'<a>'.repeat(deep)}${'</a>'.repeat(deep)}`;
+  expect([await why(nested(1000)), await why(nested(1001))]).toEqual(['it was read', 'tooLong']);
   // Of a text that is longer than any cell shows, as much is read as a cell can show.
-  const [, words = ''] = await heard(`<a>${'&#x0010ffff;'.repeat(100_000)}</a>`);
-  expect([words.length >= 32_768, words.length < 70_000]).toEqual([true, true]);
+  const [, words = ''] = await heard(`<a>${'&#x0010ffff;'.repeat(300_000)}</a>`);
+  expect([words.length >= 7 * 32_768, words.length < 500_000]).toEqual([true, true]);
   expect(words).toMatch(/^\u{10ffff}+$/u);
 });
 

@@ -155,11 +155,31 @@ export const shownIn = async (name: string, file: Uint8Array | string) => {
   return { ...made, shown, rows: () => rowsOf(list()), button, view, lookAt, reached };
 };
 
-/** A browser that can draw a picture, or cannot. */
-export const drawing = (page: FakePage, isDrawn: boolean): void => {
+/**
+ * A browser that can draw a picture, or cannot. It says how large one is when it has loaded it, before
+ * anything is drawn. Answers how many were drawn.
+ */
+export const drawing = (
+  page: FakePage,
+  isDrawn: boolean,
+  [naturalWidth, naturalHeight] = [960, 600],
+): (() => number) => {
+  let drawn = 0;
   page.onMade = (el) => {
+    let src = '';
+    Object.defineProperty(el, 'src', {
+      get: () => src,
+      set: (address: string) => {
+        src = address;
+        queueMicrotask(() => {
+          if (isDrawn) Object.assign(el, { naturalWidth, naturalHeight });
+          el.fire(isDrawn ? 'load' : 'error');
+        });
+      },
+    });
     el.decode = async () => {
-      if (!isDrawn) throw new DOMException('no', 'EncodingError');
+      drawn += 1;
     };
   };
+  return () => drawn;
 };

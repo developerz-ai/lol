@@ -4,10 +4,12 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { gzipSync } from 'node:zlib';
 import { expect, test } from '@ultimat3/testing';
+import { climbs } from '../../../../../../../packages/relay/dev/samples/hostile';
 import { picture, zip } from '../../../../../../../packages/relay/dev/samples/make';
 import { asBrowser, entries, type Packed, shownIn, tarOf } from '../../../../../test/archive-file';
 import { codeIn } from '../errors';
 import { aPage, type El } from '../testing/page';
+import { here, openZip } from '../zip';
 import { STEP } from './list';
 
 const FILES = {
@@ -99,6 +101,28 @@ test('a tar shows its links and devices with nothing to press', async () => {
   );
   expect(rows()).toEqual(['- bin', '  null', '  run 1B', '  start → ../../etc/passwd']);
   expect(el.all('button').map(({ textContent }) => textContent)).toEqual(['bin', 'run1B']);
+});
+
+test('a sign that turns the reading direction comes out of a zip and is not on the page', async () => {
+  using _ = aPage();
+  const file = climbs();
+  const { entries: found } = await openZip(here(file));
+  const name = 'photo\u202egnp.exe';
+  const turned = found.find((one) => one.name === name);
+  if (turned === undefined) expect.unreachable('it did not arrive');
+  // Every reader is told that the name is in UTF-8, by its own head and by the list.
+  const data = new DataView(file.buffer);
+  const row = Buffer.from(file).lastIndexOf(name) - 46;
+  expect([data.getUint16(turned.at + 6, true), data.getUint16(row + 8, true)]).toEqual([
+    1 << 11,
+    1 << 11,
+  ]);
+  const { el, rows, lookAt } = await shownIn('climbs.zip', file);
+  expect(rows()).toContain('photognp.exe 2B');
+  const inside = await lookAt('photognp.exe');
+  expect(inside.getAttribute('aria-label')).toBe('photognp.exe');
+  expect(el.textContent).toContain('photognp.exe');
+  expect(el.textContent).not.toContain('\u202e');
 });
 
 const RELEASE: readonly Packed[] = [

@@ -89,6 +89,21 @@ test('a text that is too long without its pictures is not taken apart', () => {
   const data = `![a](data:image/png;base64,${'A'.repeat(MOST)})`;
   expect(apart(`${'a'.repeat(MOST - 100)}${data}`, MOST)).toBeDefined();
   expect(apart('a'.repeat(MOST + 1), MOST)).toBeUndefined();
+  // To the letter, wherever the last one stands: what stands for a picture counts as well.
+  for (const text of ['ab](attachment:x)', '](attachment:x)ab', '](x](attachment:x)', '](x](y']) {
+    const long = apartOf(text).text.length;
+    expect([text, apart(text, long)?.text.length]).toEqual([text, long]);
+    expect([text, apart(text, long - 1)]).toEqual([text, undefined]);
+  }
+});
+
+test('of millions of pictures no more are put aside than there is room for', () => {
+  // As large as a file may be. Put aside one by one they take seconds and a gigabyte.
+  for (const text of ['](attachment:)'.repeat(4_000_000), '](x'.repeat(20_000_000)]) {
+    const before = performance.now();
+    expect(apart(text, MOST)).toBeUndefined();
+    expect(performance.now() - before).toBeLessThan(500);
+  }
 });
 
 test('a sign of ours in the file brings nothing back', () => {

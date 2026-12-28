@@ -2,12 +2,13 @@
 // while it is read.
 import { gzipSync } from 'node:zlib';
 import { expect, test } from '@ultimat3/testing';
-import { asBrowser, bytesOf, joined } from '../../../../../test/archive-file';
+import { asBrowser, bytesOf, entries, joined } from '../../../../../test/archive-file';
 import { because, toldIn } from '../errors';
 import type { Bytes } from '../source';
 import { here, type Parts } from '../zip';
 import { kept, PackedTape, piecesOf, type Unpacking } from './packed';
 import { firstOf } from './tape';
+import { readTar } from './tar';
 
 const never = new AbortController().signal;
 const tapeOf = (packed: Uint8Array, how: Partial<Unpacking> = {}) =>
@@ -34,6 +35,29 @@ test('it is taken and passed over, piece by piece, to its end', async () => {
   expect(await tape.take(1)).toHaveLength(0);
   await tape.skip(1);
   expect(tape.end).toBe('cut');
+  // Whoever asks once more hears the same.
+  expect(await tape.take(1)).toHaveLength(0);
+  expect(tape.end).toBe('cut');
+});
+
+test('a tar in a gzip that ends before its last file does is cut', async () => {
+  const [first, second] = [{ name: 'a' }, { name: 'b', content: 'x'.repeat(3000) }];
+  const tar = entries([first, second]);
+  const zeros = new Uint8Array(100);
+  // Its content is missing, or only a part of it is there, or nothing but what fills up its last block.
+  for (const [length, end] of [
+    [1024, 'cut'],
+    [2000, 'cut'],
+    [1024 + 3000, 'cut'],
+    [tar.length, 'all'],
+  ] as const) {
+    const packed = gzipSync(tar.subarray(0, length));
+    const { entries: found, end: seen } = await readTar(tapeOf(packed));
+    expect([length, found.map(({ name }) => name), seen]).toEqual([length, ['a', 'b'], end]);
+    // The browser fails at zeros behind it, each time it is asked.
+    using _ = asBrowser(packed);
+    expect([length, (await readTar(tapeOf(joined(packed, zeros)))).end]).toEqual([length, end]);
+  }
 });
 
 test('of one that is cut or damaged there is what came before that', async () => {
@@ -216,6 +240,24 @@ test('a gzip of a million parts with nothing in them has an end', async () => {
   const tape = tapeOf(many);
   expect([await tape.take(1), tape.end]).toEqual([new Uint8Array(0), 'more']);
   expect(browser.began).toBe(20_000);
+});
+
+test('a damaged one behind one with nothing in it is begun once, and it is cut', async () => {
+  const [log, none] = [gzipSync('a log\n'), gzipSync('')];
+  // As `bgzip` ends each of its files, two of them joined.
+  using browser = asBrowser(log, none);
+  const damaged = gzipSync('another\n');
+  damaged[10] = 0xff;
+  for (const [before, words, began] of [
+    [[log, none], 'a log\n', 3],
+    [[log, none, none], 'a log\n', 4],
+    [[none], '', 2],
+    [[log], 'a log\n', 2],
+  ] as const) {
+    browser.began = 0;
+    const got = await firstOf(tapeOf(joined(...before, damaged)), 1e6);
+    expect([text(got.bytes), got.end, browser.began]).toEqual([words, 'cut', began]);
+  }
 });
 
 test('a file that ends sooner than it says ends the pieces too', async () => {

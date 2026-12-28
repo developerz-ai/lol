@@ -32,9 +32,10 @@ const secondsOf = (value: number, places: number): number => {
   return Math.round(value * DAY_SECONDS * parts) / parts;
 };
 
-const momentOf = (value: number, places: number, is1904: boolean): Moment => {
-  const all = secondsOf(value, places);
+/** `undefined`: a day that no program shows. */
+const momentOf = (all: number, is1904: boolean): Moment | undefined => {
   const day = Math.floor(all / DAY_SECONDS) + (is1904 ? TO_1904 : 0);
+  if (day > LAST_DAY) return undefined;
   // After the day that never was they are one less.
   const date = new Date(Date.UTC(1899, 11, day < NO_DAY ? 31 : 30) + day * DAY_MS);
   const [month, inMonth] =
@@ -54,22 +55,27 @@ export interface DatePart {
   readonly many: number;
 }
 
+/** Of a second, where no time is shown: 0.9 seconds before midnight are not the next day. */
+const DAY_PLACES = 3;
+
 /**
  * The parts of a date in the order they are written, words between them as they are. `undefined`: a
- * day that no program shows.
+ * day that no program shows. A time is rounded to what is shown of a second and takes the day with it;
+ * a day alone is the one the number is on, but for what a sum of times is off by. SheetJS, which is
+ * held against Excel, and LibreOffice do so with a day alone, and the first with a time as well.
  */
 export const dateWith = (
   parts: readonly (DatePart | string)[],
   is1904: boolean,
 ): ((value: number) => string | undefined) => {
   const letters = parts.filter((part) => typeof part !== 'string');
-  const places = letters.find(({ sign }) => sign === '.')?.many ?? 0;
+  const isDay = letters.every(({ sign }) => 'ymd'.includes(sign));
+  const places = isDay ? DAY_PLACES : (letters.find(({ sign }) => sign === '.')?.many ?? 0);
   const isHalf = letters.some(({ sign }) => sign === 'a');
-  const last = is1904 ? LAST_DAY - TO_1904 : LAST_DAY;
   return (value) => {
-    if (value < 0 || value >= last + 1) return undefined;
-    const at = momentOf(value, places, is1904);
     const all = secondsOf(value, places);
+    const at = value < 0 ? undefined : momentOf(all, is1904);
+    if (at === undefined) return undefined;
     const month = MONTHS[at.month - 1] ?? '';
     const hour = Math.floor(at.seconds / 3600);
     const say = ({ sign, many }: DatePart): string => {
@@ -105,14 +111,26 @@ export const dateWith = (
   };
 };
 
-/** `2024-01-05T10:20:00`, as some files have it, in the days of the file. */
+/** Judged without its time: with it the last of February 1900 is beyond the day that never was. */
+const dayOf = (date: string, is1904: boolean): number | undefined => {
+  if (date === '1900-02-29' && !is1904) return NO_DAY;
+  const at = new Date(`${date}T00:00Z`);
+  // Some browsers take the 30th of February for a day in March.
+  if (at.getUTCDate() !== Number(date.slice(-2))) return undefined;
+  const days = (at.getTime() - Date.UTC(1899, 11, 30)) / DAY_MS;
+  const day = is1904 ? days - TO_1904 : days <= NO_DAY ? days - 1 : days;
+  return day < 0 ? undefined : day;
+};
+
+/**
+ * `2024-01-05T10:20:00`, as some files have it, in the days of the file. `undefined`: it is no day, or
+ * one before the first that the file can count.
+ */
 export const daysOf = (iso: string, is1904: boolean): number | undefined => {
   const [, date, time] =
     /^(\d{4}-\d\d-\d\d)?T?(\d\d:\d\d(?::\d\d(?:\.\d{1,9})?)?)?Z?$/.exec(iso) ?? [];
   if (date === undefined && time === undefined) return undefined;
-  const ms = Date.parse(`${date ?? '1899-12-30'}T${time ?? '00:00'}Z`);
-  if (Number.isNaN(ms)) return undefined;
-  const days = (ms - Date.UTC(1899, 11, 30)) / DAY_MS;
-  if (date === undefined) return days;
-  return is1904 ? days - TO_1904 : days <= NO_DAY ? days - 1 : days;
+  const day = date === undefined ? 0 : dayOf(date, is1904);
+  const part = Date.parse(`1970-01-01T${time ?? '00:00'}Z`) / DAY_MS;
+  return day === undefined || Number.isNaN(part) ? undefined : day + part;
 };

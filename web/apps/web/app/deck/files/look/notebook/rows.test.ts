@@ -46,6 +46,66 @@ test('a cell over several, whatever it says of its size', () => {
   ]);
 });
 
+test('a size counts as an attribute of its own, in all ways to write one, and nowhere else', () => {
+  const sizeOf = (tag: string) => {
+    const [first, second] = rowsIn(`<table><tr>${tag}a</td><td>b</table>`)?.rows[0] ?? [];
+    return [tag, first?.text, first?.across, first?.down, second?.text];
+  };
+  for (const [tag, across, down] of [
+    // In the value of another, and at the end of another name.
+    [`<td title="colspan=300">`, 1, 1],
+    [`<td title='a colspan="300" rowspan=9'>`, 1, 1],
+    [`<td title=colspan=300>`, 1, 1],
+    [`<td title="a" data-colspan="300" data-rowspan=9>`, 1, 1],
+    [`<td xcolspan=300 colspan2=300 colspan-a=300 col span=300>`, 1, 1],
+    [`<td title = "a>b" colspan=2>`, 2, 1],
+    // A blank that HTML does not know as one parts nothing.
+    [`<td title=a\u00a0colspan=300>`, 1, 1],
+    [`<td title="a"colspan="2"rowspan='3'>`, 2, 3],
+    [`<td/colspan=2/rowspan=3>`, 2, 1],
+    [`<td = colspan=2>`, 2, 1],
+    [`<TD COLSPAN\n=\t"2" RowSpan = 3 >`, 2, 3],
+    [`<td colspan=" +2 columns" rowspan='&#51;'>`, 2, 3],
+    // The first of two, also when it says nothing.
+    [`<td colspan=2 colspan=300 COLSPAN="4">`, 2, 1],
+    [`<td colspan colspan=300 rowspan= rowspan=9>`, 1, 1],
+    [`<td colspan="" rowspan="-3">`, 1, 1],
+    // What is no quote ends no tag: a browser reads all of these to their first `>`.
+    [`<td =">`, 1, 1],
+    [`<td title=a=">`, 1, 1],
+    [`<td title=="a>`, 1, 1],
+    [`<td a"="b>" colspan=2>`, 2, 1],
+  ] as const) {
+    expect(sizeOf(tag)).toEqual([tag, 'a', across, down, 'b']);
+  }
+  // Of one that says more than there can be the browser would make a page of its own.
+  expect(rowsIn(`<table><td colspan=${'9'.repeat(400)}>1</table>`)).toBeUndefined();
+});
+
+test('a tag of megabytes is gone through once', () => {
+  const most = 1_900_000;
+  for (const part of [
+    ' ',
+    '/',
+    '=',
+    '"',
+    "'",
+    ' a',
+    ' a=',
+    ' a =',
+    ` a="" `,
+    ' colspan',
+    '= "',
+    'a',
+  ]) {
+    const tag = `<td${part.repeat(Math.floor(most / part.length))}`;
+    const before = performance.now();
+    rowsIn(`<table>${tag}>1</table>`);
+    rowsIn(`<table>${tag}" ' >1</table>`);
+    expect([part, performance.now() - before < 1000]).toEqual([part, true]);
+  }
+});
+
 test('ends that are left out, letters that are none of a tag, and remarks', () => {
   expect(cells('<table><td>a<td>b<tr><td>c < d<td>e<!-- <td>f --></table>')).toEqual([
     ['a', 'b'],

@@ -158,8 +158,7 @@ export const walOf = async (
   for (let start = 0; start < STARTS; start += 1) {
     const file = new Growing(stage, `${path}-wal`);
     const size = await file.size().catch(unlessGone);
-    // Gone since it was begun to be read: SQLite has taken it over, and the database is another one.
-    if (size === undefined) return start === 0 ? undefined : NONE;
+    if (size === undefined) return undefined;
     const read = await readWal(stage, file, size, pageSize);
     if (read !== undefined) return read;
   }

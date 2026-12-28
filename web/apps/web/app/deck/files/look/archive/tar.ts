@@ -30,16 +30,8 @@ export interface Entry extends Omit<Item, 'read'> {
   readonly at?: number;
 }
 
-/** What the entries before a file say of it. */
-interface Said {
-  readonly name?: string | undefined;
-  readonly to?: string | undefined;
-  readonly size?: number | undefined;
-  /** Its holes are left out, and where they are stands in its content. */
-  readonly hasHoles?: boolean | undefined;
-  /** With its holes. */
-  readonly real?: number | undefined;
-}
+/** What the entries before a file say of it. An empty word takes back what was said before. */
+type Said = ReadonlyMap<string, string>;
 
 const decoder = new TextDecoder();
 const letters = new TextDecoder('latin1');
@@ -79,25 +71,20 @@ export const isHead = (block: Uint8Array): boolean => {
   return sum > SUM.length * 32 && (said === sum || said === sum - 256 * high);
 };
 
-const HOLES = 'GNU.sparse.';
-/** What is of interest; the last one stands for all that begin like that. */
-const KEYS = [
-  'path',
-  'linkpath',
-  'size',
-  `${HOLES}name`,
-  `${HOLES}realsize`,
-  `${HOLES}size`,
-  HOLES,
-] as const;
+/** Of a file whose holes are left out, and where they are stands here or in its content. */
+const HOLES = 'name realsize size major minor map numblocks offset numbytes'
+  .split(' ')
+  .map((key) => `GNU.sparse.${key}`);
+/** What is of interest. */
+const KEYS = ['path', 'linkpath', 'size', ...HOLES];
 /** So many are read before anybody looks at the clock. */
 const MANY = 4096;
 
+const sizeIn = (digits = ''): number | undefined =>
+  /^\d{1,15}$/.test(digits) ? Number(digits) : undefined;
+
 /** `30 path=a/b.txt` and a line end, where 30 is how long all of that is; and so on. */
-export const recordsIn = async (
-  bytes: Bytes,
-  turn: () => Promise<void>,
-): Promise<ReadonlyMap<string, string>> => {
+export const recordsIn = async (bytes: Bytes, turn: () => Promise<void>): Promise<Said> => {
   // One letter for each byte, and nothing is made of a record that nobody asks for: there can be 200,000
   // in a megabyte.
   const text = letters.decode(bytes);
@@ -112,42 +99,25 @@ export const recordsIn = async (
     const next = at + length;
     for (const key of KEYS) {
       const end = blank + 1 + key.length;
-      if (!text.startsWith(key, blank + 1) || (key !== HOLES && text[end] !== '=')) continue;
-      if (end < next) found.set(key, [end + 1, next - 1]);
+      if (!text.startsWith(key, blank + 1) || text[end] !== '=') continue;
+      if (end + 1 < next) found.set(key, [end + 1, next - 1]);
       break;
     }
     at = next;
     count += 1;
     if (count % MANY === 0) await turn();
   }
-  return new Map(
+  const said = new Map(
     [...found].map(([key, [from, to]]) => [key, decoder.decode(bytes.subarray(from, to))]),
   );
-};
-
-const sizeIn = (digits = ''): number | undefined =>
-  /^\d{1,15}$/.test(digits) ? Number(digits) : undefined;
-
-const saidIn = async (bytes: Bytes, turn: () => Promise<void>): Promise<Said> => {
-  const records = await recordsIn(bytes, turn);
-  return {
-    // One without a value takes back what was said before.
-    name: records.get('GNU.sparse.name') || records.get('path') || undefined,
-    to: records.get('linkpath') || undefined,
-    size: sizeIn(records.get('size')),
-    hasHoles: [...records.keys()].some((key) => key.startsWith(HOLES)) || undefined,
-    real: sizeIn(records.get('GNU.sparse.realsize') ?? records.get('GNU.sparse.size')),
-  };
+  // One that is no number says nothing, and takes nothing back.
+  const size = said.get('size');
+  if (size !== '' && sizeIn(size) === undefined) said.delete('size');
+  return said;
 };
 
 /** Those that are said now, over those from before. */
-const over = (before: Said, now: Said): Said => ({
-  name: now.name ?? before.name,
-  to: now.to ?? before.to,
-  size: now.size ?? before.size,
-  hasHoles: now.hasHoles ?? before.hasHoles,
-  real: now.real ?? before.real,
-});
+const over = (before: Said, now: Said): Said => new Map([...before, ...now]);
 
 /** No file, but words on the next one, or on all; `X` is Solaris's own. */
 const SAYS_MORE = /[LKxgX]/;
@@ -177,9 +147,17 @@ const nameIn = (head: Bytes): string => {
 
 const padding = (size: number): number => (BLOCK - (size % BLOCK)) % BLOCK;
 
-/** A file with holes says where they are, and goes on doing so for as many blocks as it needs. */
-const passHoles = async (tape: Tape, head: Bytes): Promise<void> => {
-  for (let goesOn = head[482] ?? 0; goesOn !== 0; ) goesOn = (await tape.take(BLOCK))[504] ?? 0;
+/**
+ * A file with holes says where they are, and goes on doing so for as many blocks as it needs. Answers
+ * whether they are there.
+ */
+const passHoles = async (tape: Tape, head: Bytes): Promise<boolean> => {
+  for (let goesOn = head[482] ?? 0; goesOn !== 0; ) {
+    const block = await tape.take(BLOCK);
+    if (block.length < BLOCK) return false;
+    goesOn = block[504] ?? 0;
+  }
+  return true;
 };
 
 export const readTar = async (
@@ -190,10 +168,12 @@ export const readTar = async (
   const turn = turns();
   let [lettersLeft, saidLeft] = [most.letters, most.said];
   /** Of all files that come. */
-  let always: Said = {};
+  let always: Said = new Map();
   /** Of the next one: in GNU's own way, and as POSIX has it, which is taken where both are there. */
-  let long: Said = {};
-  let next: Said = {};
+  let long: Said = new Map();
+  let next: Said = new Map();
+  /** In the middle of something. */
+  const broken = (): End => (tape.end === 'more' ? 'more' : 'cut');
   for (;;) {
     await turn();
     if (entries.length >= most.files || lettersLeft <= 0) return { entries, end: 'more' };
@@ -210,29 +190,37 @@ export const readTar = async (
       // Without it the next file would have another name, or another size.
       if (saidLeft < 0) return { entries, end: 'more' };
       const content = await tape.take(packed);
-      if (content.length < packed) return { entries, end: tape.end === 'more' ? 'more' : 'cut' };
+      if (content.length < packed) return { entries, end: broken() };
       await tape.skip(padding(packed));
       if (type === 'L' || type === 'K') {
         const words = textAt(content, 0, content.length);
-        if (words !== '') long = over(long, type === 'L' ? { name: words } : { to: words });
-      } else if (type === 'g') always = over(always, await saidIn(content, turn));
-      else next = over(next, await saidIn(content, turn));
+        if (words !== '') long = over(long, new Map([[type === 'L' ? 'path' : 'linkpath', words]]));
+      } else if (type === 'g') always = over(always, await recordsIn(content, turn));
+      else next = over(next, await recordsIn(content, turn));
       continue;
     }
+    if (type === 'S' && !(await passHoles(tape, block))) return { entries, end: broken() };
     const about = over(over(always, long), next);
-    [long, next] = [{}, {}];
-    if (type === 'S') await passHoles(tape, block);
-    const name = (about.name ?? nameIn(block)).slice(0, MOST_NAME);
-    const to = (about.to ?? textAt(block, 157, 100)).slice(0, MOST_NAME);
+    const longName = long.get('path') || nameIn(block);
+    const longTo = long.get('linkpath') || textAt(block, 157, 100);
+    [long, next] = [new Map(), new Map()];
+    const name = (about.get('GNU.sparse.name') || about.get('path') || longName).slice(
+      0,
+      MOST_NAME,
+    );
+    const to = (about.get('linkpath') || longTo).slice(0, MOST_NAME);
+    const saidSize = sizeIn(about.get('size'));
     const is = KINDS[type] ?? (name.endsWith('/') ? 'folder' : 'file');
     // A link has its file with it only where that is said beside it.
-    const follows = HEAD_ONLY.test(type) ? (about.size ?? 0) : (about.size ?? packed);
+    const follows = saidSize ?? (HEAD_ONLY.test(type) ? 0 : packed);
     // Of one with holes, with them.
-    const size = type === 'S' ? (numberAt(block, 483, 12) ?? 0) : (about.real ?? follows);
+    const real = sizeIn(about.get('GNU.sparse.realsize') || about.get('GNU.sparse.size'));
+    const size = type === 'S' ? (numberAt(block, 483, 12) ?? 0) : (real ?? follows);
+    const hasHoles = HOLES.some((key) => about.get(key));
     const entry: Entry = { name, is, size: is === 'folder' ? 0 : size };
     lettersLeft -= name.length + (is === 'link' ? to.length : 0);
     if (is === 'link') entries.push({ ...entry, to });
-    else if (is === 'file' && !about.hasHoles) entries.push({ ...entry, at: tape.at });
+    else if (is === 'file' && !hasHoles) entries.push({ ...entry, at: tape.at });
     else entries.push(entry);
     await tape.skip(follows + padding(follows));
   }

@@ -3,6 +3,9 @@ import { gzipSync } from 'node:zlib';
 import { type Bytes, bytesOf, joined } from './bytes';
 import { picture, png } from './pictures';
 
+/** That its name is in UTF-8: without it a reader may take it for the letters of an old PC. */
+const UTF8 = 1 << 11;
+
 /** Packed, with what a zip says of each: the reader of the page has to unpack it. */
 export const zip = (files: Readonly<Record<string, Uint8Array | string>>): Bytes => {
   const heads: Uint8Array[] = [];
@@ -15,6 +18,7 @@ export const zip = (files: Readonly<Record<string, Uint8Array | string>>): Bytes
     const head = new DataView(new ArrayBuffer(30));
     head.setUint32(0, 0x04034b50, true);
     head.setUint16(4, 20, true);
+    head.setUint16(6, UTF8, true);
     head.setUint16(8, 8, true);
     head.setUint32(14, Bun.hash.crc32(bytes), true);
     head.setUint32(18, packed.length, true);
@@ -24,6 +28,7 @@ export const zip = (files: Readonly<Record<string, Uint8Array | string>>): Bytes
     const row = new DataView(new ArrayBuffer(46));
     row.setUint32(0, 0x02014b50, true);
     row.setUint16(6, 20, true);
+    row.setUint16(8, UTF8, true);
     row.setUint16(10, 8, true);
     row.setUint32(16, head.getUint32(14, true), true);
     row.setUint32(20, packed.length, true);

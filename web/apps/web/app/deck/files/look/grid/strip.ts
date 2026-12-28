@@ -96,6 +96,12 @@ export class Strip {
     return this.t(this.#isPart ? 'look.grid.copyPart' : 'deck.copy');
   }
 
+  /** Some of its text is, and the browser copies that. */
+  get isMarked(): boolean {
+    const marked = document.getSelection();
+    return marked?.isCollapsed === false && marked.containsNode(this.#text, true);
+  }
+
   /** All that was read of it, also what is too long to be shown. */
   async copy(): Promise<void> {
     if (this.isWaiting) return;
@@ -107,7 +113,7 @@ export class Strip {
     } catch {
       // Not allowed here, or no https: it is marked, and Ctrl+C is one key away.
       if (whole === this.#whole) document.getSelection()?.selectAllChildren(this.#text);
-      words = t('look.grid.marked');
+      words = t(this.#missing() === '' ? 'look.grid.marked' : 'look.grid.markedPart');
     }
     // Meanwhile somebody may have gone on to another cell.
     if (whole !== this.#whole) return;

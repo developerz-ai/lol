@@ -210,6 +210,9 @@ export function FilesWindow(props: {
     }
   };
   onSettled(() => ask(untrack(dir)));
+  // Of the whole page: all that is marked with Ctrl+A begins at the title, above what is drawn here.
+  onSettled(() => document.addEventListener('copy', copyAsSeen));
+  onCleanup(() => document.removeEventListener('copy', copyAsSeen));
   return (
     <Sheet
       wide
@@ -222,7 +225,6 @@ export function FilesWindow(props: {
         class={styles.window}
         data-open={open() === undefined ? undefined : 'true'}
         data-find={finding() ? 'true' : undefined}
-        onCopy={copyAsSeen}
       >
         <div class={styles.side}>
           <GoTo

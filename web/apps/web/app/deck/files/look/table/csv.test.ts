@@ -323,6 +323,15 @@ test('the sign between cells is the one that makes the rows even', async () => {
   ]);
 });
 
+test('a tab between words speaks for tabs, and one at the end of a cell does not', async () => {
+  const row = ['2024-09-10', 'https://a.example/0?x=1;y=2', 'Smith, John'];
+  expect(await rows(`${row.join('\t')}\n`.repeat(20))).toEqual(Array(20).fill(row));
+  expect(await rows('A12\t,B34\t\nA13\t,B35\t\n')).toEqual([
+    ['A12\t', 'B34\t'],
+    ['A13\t', 'B35\t'],
+  ]);
+});
+
 test('a sign in quotes is not counted, and in a few rows it is a letter', async () => {
   expect(await rows('1,"a;b"\n2,"c;d"\n')).toEqual([
     ['1', 'a;b'],

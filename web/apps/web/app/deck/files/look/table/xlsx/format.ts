@@ -4,9 +4,9 @@
 // Left out, so that the plain number stands there: conditions (`[<100]`), fractions (`# ?/?`), words
 // between digits (`000-00-0000`), powers in steps of three (`##0.0E+0`). Left out and not missed: blanks
 // that only line things up, what a pattern does to text, and colours: where nothing but a colour says
-// that a number is below zero, a minus does here. Months and days have their English names,
-// whatever language it asks for; years are never those of an emperor. A date it cannot read stays one:
-// `2024-01-05`.
+// that a number is below zero, or nothing at all, a minus does here. Months and days have their English
+// names, whatever language it asks for; years are never those of an emperor. A date it cannot read stays
+// one: `2024-01-05`.
 import { type DatePart, dateWith } from './date';
 
 export interface Format {
@@ -108,18 +108,24 @@ const amountWith = (pattern: string, shift: number): Show => {
 const powerWith = (pattern: string, power: string): Show | undefined => {
   const places = /^[#0?]\.?([#0?]*)$/.exec(pattern)?.[1]?.length;
   if (places === undefined || (places > 0 && pattern[1] !== '.')) return undefined;
+  // What is behind the digits that are kept is noise, and no browser writes more than a hundred.
+  const kept = Math.min(places, DIGITS - 1);
   return (value) => {
-    const written = Number(value.toPrecision(DIGITS)).toExponential(places);
-    const [signs, by = ''] = written.split('e');
+    // By its digits, as an amount is.
+    const [digits, tens] = value.toExponential(DIGITS - 1).split('e');
+    const all = Math.round(Number(`${digits}e${kept}`));
+    const written = Number(`${all}e${Number(tens) - kept}`).toExponential(kept);
+    const [signs = '', by = ''] = written.split('e');
     const sign = by.startsWith('-') ? '-' : power[1] === '+' ? '+' : '';
-    return `${signs}E${sign}${by.slice(1).padStart(power.length - 2, '0')}`;
+    const filled = signs + '0'.repeat(places - kept);
+    return `${filled}E${sign}${by.slice(1).padStart(power.length - 2, '0')}`;
   };
 };
 
 const CONDITION = /^[<>=]/;
 const COLOUR = /^(?:black|blue|cyan|green|magenta|red|white|yellow|color ?\d+)$/i;
-/** That a number is below zero, as banks and Japan write it as well. */
-const SIGN = /[-\u2212\u2013(▲△]/;
+/** That a number is below zero, as banks and Japan write it as well, and as arrows do. */
+const SIGNS = [...'-\u2212\u2013(▲△▼▽↓'];
 
 /** `undefined`: there is something in it that is not read here. */
 const pieceOf = (found: Readonly<Record<string, string | undefined>>): Piece | undefined => {
@@ -234,10 +240,26 @@ const partOf = (pieces: readonly (Piece | undefined)[], is1904: boolean): Part =
   return { isDate, show: isDate ? dateOf(pieces, is1904) : numberOf(pieces) };
 };
 
-/** An amount without a sign of its own. */
-const isBare = (pieces: readonly (Piece | undefined)[]): boolean =>
-  pieces.some((piece) => typeof piece === 'object' && ['0', 'general'].includes(piece.sign)) &&
-  !pieces.some((piece) => typeof piece === 'string' && SIGN.test(piece));
+type Pieces = readonly (Piece | undefined)[];
+/** Without the blanks: these say nothing. */
+const wordsOf = (pieces: Pieces): string =>
+  pieces
+    .filter((piece) => typeof piece === 'string')
+    .join('')
+    .replace(/\s+/g, '');
+
+/**
+ * Whether an amount below zero has no sign that one above it has not: the hyphen of `USD-` is none.
+ * Then a colour told them apart, which is not shown here.
+ */
+const isAlike = (above: Pieces, below: Pieces): boolean => {
+  const [others, own] = [wordsOf(above), wordsOf(below)];
+  const isMore = (sign: string) => own.split(sign).length > others.split(sign).length;
+  return (
+    below.some((piece) => typeof piece === 'object' && ['0', 'general'].includes(piece.sign)) &&
+    !SIGNS.some(isMore)
+  );
+};
 
 const GENERAL: Format = { isDate: false, isText: false, show: general };
 
@@ -264,7 +286,8 @@ export const formatOf = (pattern: string, is1904: boolean): Format => {
     .map((pieces) => partOf(pieces, is1904));
   const [first] = parts;
   if (first === undefined) return { ...GENERAL, isText: true };
-  const needsMinus = parts.length === 1 || (hasColour && isBare(written[1] ?? []));
+  const [above = [], below = []] = written;
+  const needsMinus = parts.length === 1 || (hasColour && isAlike(above, below));
   return {
     isDate: first.isDate,
     isText: false,

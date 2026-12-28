@@ -5,6 +5,8 @@
 export type Runs = readonly (readonly [first: number, last: number])[];
 
 const LAST_CODE = 0x10ffff;
+/** Of those in two bytes. The one after it is none, and in some fonts it leads out of the table. */
+const LAST_LETTER = 0xfffe;
 /** The largest number of glyphs a font can say it has. */
 const MOST_GLYPHS = 0xffff;
 
@@ -33,10 +35,8 @@ const format4 = (table: DataView, glyphs: number): Runs => {
     const shift = table.getUint16(shifts + at);
     const place = table.getUint16(places + at);
     // Each code point is looked at once, whatever the runs say.
-    for (let code = Math.max(start, next); code <= end; code += 1) {
-      const where = places + at + place + 2 * (code - start);
-      // Some fonts have a last run that leads out of the table. It is of no letter.
-      const said = place === 0 ? code : where + 2 > table.byteLength ? 0 : table.getUint16(where);
+    for (let code = Math.max(start, next); code <= Math.min(end, LAST_LETTER); code += 1) {
+      const said = place === 0 ? code : table.getUint16(places + at + place + 2 * (code - start));
       const glyph = place !== 0 && said === 0 ? 0 : (said + shift) & 0xffff;
       if (glyph > 0 && glyph < glyphs) reader.add(code, code);
     }
@@ -82,7 +82,10 @@ export const runsIn = (cmap: DataView, glyphs = MOST_GLYPHS): Runs | undefined =
     if (rank > best) [best, place] = [rank, from];
   }
   if (best === 0) return undefined;
-  const table = new DataView(cmap.buffer, cmap.byteOffset + place, cmap.byteLength - place);
+  // What stands behind it is of another one: a map that needs more than it says it has is damaged.
+  const long = best > 2 ? cmap.getUint32(place + 4) : cmap.getUint16(place + 2);
+  const here = Math.min(long, cmap.byteLength - place);
+  const table = new DataView(cmap.buffer, cmap.byteOffset + place, here);
   return best > 2 ? format12(table, glyphs, best === 3) : format4(table, glyphs);
 };
 

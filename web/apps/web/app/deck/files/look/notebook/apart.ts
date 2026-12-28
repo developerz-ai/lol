@@ -26,19 +26,24 @@ export interface Apart {
 
 type Put = (each: string) => string;
 
-const withoutPictures = (text: string, put: Put): string => {
+/** `undefined` as soon as there is no room for what is left: a file can name millions of them. */
+const withoutPictures = (text: string, put: Put, most: number): string | undefined => {
   const parts: string[] = [];
+  let room = most;
   let told = 0;
   for (let at = text.indexOf(LEAD); at >= 0; at = text.indexOf(LEAD, at)) {
     at += LEAD.length;
+    if (at - told > room) return undefined;
     if (!PICTURE.test(text.slice(at, at + LEAD_MOST))) continue;
     AFTER.lastIndex = at;
     const end = AFTER.exec(text)?.index ?? text.length;
-    parts.push(text.slice(told, at), put(text.slice(at, end)));
+    const sign = put(text.slice(at, end));
+    parts.push(text.slice(told, at), sign);
+    room -= at - told + sign.length;
     told = end;
     at = end;
   }
-  return parts.join('') + text.slice(told);
+  return text.length - told > room ? undefined : parts.join('') + text.slice(told);
 };
 
 const withoutFormulas = (text: string, put: Put): string => {
@@ -70,8 +75,8 @@ const withoutFormulas = (text: string, put: Put): string => {
 export const apart = (written: string, most: number): Apart | undefined => {
   const aside: string[] = [];
   const put: Put = (each) => `${SIGN}${aside.push(each) - 1}${SIGN}`;
-  const own = withoutPictures(written.replaceAll(SIGN, ''), put);
-  if (own.length > most) return undefined;
+  const own = withoutPictures(written.replaceAll(SIGN, ''), put, most);
+  if (own === undefined) return undefined;
   const pictures = aside.length;
   const read = clean(own);
   const letters = aside.reduce((sum, { length }) => sum + Math.min(BEGINNING, length), read.length);

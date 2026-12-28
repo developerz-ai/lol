@@ -1,6 +1,6 @@
 import { Database } from 'bun:sqlite';
 import { expect, test } from '@ultimat3/testing';
-import { allOf, bySqlite, made, reading } from '../../../../../test/database-file';
+import { allOf, bySqlite, isAlike, made, reading } from '../../../../../test/database-file';
 import { createdBy, MOST_SQL } from './create';
 import { wordsIn } from './words';
 
@@ -32,6 +32,49 @@ test('what is there in place of a value that was never written', () => {
   for (const sql of ['CURRENT_TIMESTAMP', '(b)', '(1 + 2)', '0x', '0x1FFFFFFFFFFFFFFFF', '-b']) {
     expect(missing(`DEFAULT ${sql}`)).toEqual({ sql });
   }
+});
+
+test('a number in place of one is the number SQLite reads, however many digits it has', async () => {
+  const digits = [
+    ...['0', '7', '9007199254740993', '999999999999999999', '9223372036854775295'],
+    ...[
+      '9223372036854775807',
+      '9223372036854775808',
+      '9223372036854776833',
+      '18446744073709551617',
+    ],
+  ];
+  const numbers = [
+    ...digits.flatMap((some) => ['', '0', '000', '0'.repeat(25)].map((zeros) => `${zeros}${some}`)),
+    ...['0x1F', '0X0020000000000001', '0x00007FFFFFFFFFFFFFFF', '0x00000000000000000000F'],
+    ...['0xFFFFFFFFFFFFFFFF', '000_9_007_199_254_740_993', '009007199254740993.0', '0001.50'],
+    ...['9007199254740992.5', '3.14159265358979323846', '001e3', '1e-7', '1e18', '1e19', '1e999'],
+  ];
+  const said = numbers.flatMap((one) => [one, `-${one}`, `+${one}`, `(- ${one})`]);
+  const types = ['', 'INTEGER', 'TEXT', 'REAL', 'NUMERIC'];
+  const bytes = made(
+    ...types.flatMap((type, at) => [
+      `CREATE TABLE t${at} (a)`,
+      `INSERT INTO t${at} VALUES (1)`,
+      ...[...said, ...numbers.flatMap((one) => [`'${one}'`, `' -${one}\n'`])].map(
+        (one, own) => `ALTER TABLE t${at} ADD COLUMN "c${own}" ${type} DEFAULT ${one}`,
+      ),
+    ]),
+  );
+  using db = Database.deserialize(bytes);
+  expect(await isAlike(bytes, db)).toBe(types.length);
+  // There is no such whole number, and what SQLite makes of it depends on the column.
+  const none = createdBy('CREATE TABLE t (a INTEGER DEFAULT -0x08000000000000000)');
+  expect(none?.columns[0]?.missing).toEqual({ sql: '-0x08000000000000000' });
+});
+
+test('one with very many digits does not hold the page', () => {
+  const long = '0'.repeat(40_000);
+  const began = performance.now();
+  for (const value of [`'${long}x'`, `'${long}7'`, `${long}7`, `0x${long}7`]) {
+    expect(createdBy(`CREATE TABLE t (a INTEGER DEFAULT ${value})`)?.columns).toHaveLength(1);
+  }
+  expect(performance.now() - began).toBeLessThan(1000);
 });
 
 test('words, names, texts and numbers are told apart as SQLite does', () => {

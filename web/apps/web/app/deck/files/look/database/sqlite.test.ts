@@ -319,6 +319,24 @@ test('views and virtual tables have no rows; what an index keeps for itself come
   expect([views.book.length, table?.size, table?.note]).toEqual([1, 0, note('2 views')]);
 });
 
+test('a table whose name is too long to read on to its first page is no virtual one', async () => {
+  const named = (letters: number): string => `"${'n'.repeat(letters)}"`;
+  const bytes = made(
+    'CREATE TABLE t (a)',
+    `CREATE TABLE ${named(5000)} (b INTEGER PRIMARY KEY, c)`,
+    `INSERT INTO ${named(5000)} VALUES (7, 'here')`,
+    `CREATE TABLE ${named(200_000)} (a)`,
+    `CREATE VIRTUAL TABLE ${named(4200)} USING rtree (id, x0, x1)`,
+  );
+  const { book } = await reading(bytes);
+  const [t, long, longest] = book;
+  // One without rows is known by that alone, however long its name is.
+  expect((await t?.open())?.note).toStartWith('Not shown here: 1 virtual table. The file');
+  const table = (await long?.open()) ?? expect.unreachable('it is not there');
+  expect([table.columns, await textsOf(table)]).toEqual([['b', 'c'], [['7', 'here']]]);
+  expect(await whyNot(longest?.open() ?? Promise.resolve())).toBe('tooLong');
+});
+
 test('of a computed column it says how; a stored one is read', async () => {
   const { open } = await reading(
     made(

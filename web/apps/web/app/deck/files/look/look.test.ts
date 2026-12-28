@@ -35,6 +35,17 @@ const enrich = (more: Loose): void => {
   proto.after = function (this: Element, next: Element) {
     this.parentNode?.insertBefore(next, this.nextSibling);
   };
+  // A picture has loaded a moment after it has an address.
+  Object.defineProperty(proto, 'src', {
+    configurable: true,
+    get(this: Element) {
+      return this.getAttribute('src');
+    },
+    set(this: Element, address: string) {
+      this.setAttribute('src', address);
+      queueMicrotask(() => (this as unknown as Fake).listenerFor('load')?.(new Event('load')));
+    },
+  });
   furnish();
   (document as unknown as Loose).adoptedStyleSheets ??= [];
 };

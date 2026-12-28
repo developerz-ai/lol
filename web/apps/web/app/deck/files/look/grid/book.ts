@@ -87,6 +87,8 @@ export const drawBook = async (
   let grid: Grid | undefined;
   /** Of the leaf that was chosen last; whatever comes for another one is late. */
   let turn = {};
+  /** Ends with the leaf that is read now: nobody can stop it, and two at once can fill the memory. */
+  let reading: Promise<unknown> = Promise.resolve();
   let word: ReturnType<typeof setTimeout> | undefined;
   const clear = (): void => {
     turn = {};
@@ -103,7 +105,11 @@ export const drawBook = async (
     clear();
     const mine = turn;
     stage.facts('');
-    const table = await still(leaf.open());
+    await reading;
+    if (turn !== mine) return;
+    const opened = leaf.open();
+    reading = opened.catch(() => undefined);
+    const table = await still(opened);
     if (turn !== mine) return;
     const per = rowsPerPage(table.columns.length);
     const rows = table.size === 0 ? [] : await still(table.rows(0, Math.min(per, table.size)));

@@ -184,33 +184,42 @@ test('the arrows walk the tabs, around both ends', async () => {
   expect([await press('a'), await press('ArrowRight', { altKey: true })]).toEqual([false, false]);
 });
 
-test('the leaf that was chosen last is shown, whichever comes first', async () => {
+test('one leaf is read at a time, and after it only the one that was chosen last', async () => {
   using _ = aPage();
   let asked = 0;
   const rows = async () => {
     asked += 1;
     return [];
   };
-  const [one, two] = [slow('one', { rows }), slow('two')];
-  const it = await drawn([one.leaf, two.leaf, leaf('three')]);
-  await it.choose(1);
-  two.waiting[0]?.come();
-  await Bun.sleep(1);
-  expect(it.cells()[0]).toBe('two 0');
+  const [one, two, three] = [slow('one', { rows }), slow('two'), slow('three')];
+  const read = (): readonly number[] => [one, two, three].map(({ waiting }) => waiting.length);
+  const it = await drawn([one.leaf, two.leaf, three.leaf, leaf('four')]);
+  // Its tab is the open one at once, and nothing else is begun: each can take all the memory there is.
+  for (const [at, name] of [
+    [1, 'two'],
+    [2, 'three'],
+    [1, 'two'],
+    [2, 'three'],
+  ] as const) {
+    await it.choose(at);
+    expect([it.open(), read()]).toEqual([[name], [1, 0, 0]]);
+  }
   one.waiting[0]?.come();
   await Bun.sleep(1);
-  expect([it.open(), it.cells()[0], it.el.all('table').length]).toEqual([['two'], 'two 0', 1]);
   // Nobody looks at it, so its rows are not read either.
-  expect(asked).toBe(0);
-  // Neither does one that fails late speak for another one.
+  expect([read(), asked, it.cells()]).toEqual([[1, 0, 1], 0, []]);
+  three.waiting[0]?.come();
+  await Bun.sleep(1);
+  expect([it.open(), it.cells()[0], it.el.all('table').length]).toEqual([['three'], 'three 0', 1]);
+  // One that fails late does not speak for another one, nor keep it from being read.
   await it.choose(0);
-  await it.choose(2);
+  await it.choose(3);
   one.waiting[1]?.fail(because('broken'));
   await Bun.sleep(1);
-  expect([it.cells()[0], it.trouble()]).toEqual(['three 0', undefined]);
+  expect([it.cells()[0], it.trouble()]).toEqual(['four 0', undefined]);
   // Chosen again it is read again.
-  await it.choose(1);
-  expect([two.waiting.length, it.cells(), it.told.facts]).toEqual([2, [], '']);
+  await it.choose(2);
+  expect([read(), it.cells(), it.told.facts]).toEqual([[2, 0, 2], [], '']);
 });
 
 test('rows that come after another leaf was chosen are not drawn', async () => {
@@ -224,7 +233,7 @@ test('rows that come after another leaf was chosen are not drawn', async () => {
   expect([it.cells()[0], it.el.all('table').length]).toEqual(['two 0', 1]);
 });
 
-test('a slow leaf says that it loads, after a while and not of another one', async () => {
+test('a slow leaf says that it loads, after a while, and so does one that waits for it', async () => {
   using _ = aPage();
   const one = slow('one');
   const it = await drawn([one.leaf, leaf('two')]);
@@ -235,10 +244,16 @@ test('a slow leaf says that it loads, after a while and not of another one', asy
   one.waiting[0]?.come();
   await Bun.sleep(1);
   expect([it.waiting(), it.cells()[0]]).toEqual(['', 'one 0']);
-  await it.choose(0);
   await it.choose(1);
   await Bun.sleep(450);
   expect(it.waiting()).toBe('');
+  await it.choose(0);
+  await it.choose(1);
+  await Bun.sleep(450);
+  expect([it.waiting(), it.cells()]).toEqual(['Loading', []]);
+  one.waiting[1]?.come();
+  await Bun.sleep(1);
+  expect([it.waiting(), it.cells()[0]]).toEqual(['', 'two 0']);
 });
 
 test('one that cannot be read says why in its place, and the others are shown as before', async () => {

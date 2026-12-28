@@ -31,6 +31,8 @@ export interface About {
 const MOST_NAME = 512;
 /** Those made by hand have fifteen at most. */
 const MOST_AXES = 64;
+/** What is read of each, in bytes. */
+const AXIS = 20;
 /** Not to be shown to people, says the font. */
 const HIDDEN = 1;
 
@@ -87,16 +89,15 @@ const rounded = (value: number): number => Math.round(value * 1000) / 1000;
 
 const axesIn = (table: DataView, cut: () => void, nameOf: NameOf): readonly Axis[] => {
   const [first = 0, count = 0, size = 0] = [4, 8, 10].map((at) => table.getUint16(at));
-  if (count > MOST_AXES) {
+  if (count > MOST_AXES || size < AXIS) {
     cut();
     return [];
   }
   return Array.from({ length: count }, (_, nth): Axis | undefined => {
     const at = first + nth * size;
     const tag = String.fromCharCode(...[0, 1, 2, 3].map((byte) => table.getUint8(at + byte)));
-    const [least = 0, normal = 0, most = 0] = [4, 8, 12].map((part) =>
-      rounded(fixed(table, at + part)),
-    );
+    // Not rounded: a short one would have no length.
+    const [least = 0, normal = 0, most = 0] = [4, 8, 12].map((part) => fixed(table, at + part));
     const isShown = (table.getUint16(at + 16) & HIDDEN) === 0;
     // It becomes part of a style, so it is held to its shape.
     if (!isShown || !/^[A-Za-z][\w ]{3}$/.test(tag)) return undefined;

@@ -41,6 +41,32 @@ test('a run can name its glyphs one by one, and one that leads out of the table 
   ]);
 });
 
+test('a map is read within the length it says it has, and one that holds more is damaged', () => {
+  const listed = [
+    ...shorts(4, 40, 0, 4, 4, 1, 0),
+    ...shorts(0x44, 0xffff, 0, 0x41, 0xffff),
+    ...shorts(5, 1, 4, 0xffff),
+    ...shorts(1, 2, 3, 4),
+  ];
+  // Its length stands in two bytes of the older one, and in four of the others.
+  for (const [map, bytes, length] of [
+    [map12([[0x41, 0x44, 1]]), 4, 28],
+    [map12([[0x41, 0x44, 1]], 13), 4, 28],
+    [map4([0x41, 0x44, 1]), 2, 32],
+    [listed, 2, 40],
+  ] as const) {
+    // Behind it stands another one, whose bytes are none of its own.
+    const said = (long: number) => () => {
+      const saying = map.with(bytes / 2, [bytes, long]);
+      return runsIn(view(cmap([3, 1, saying], [1, 0, map4([0x61, 0x7a, 1])])));
+    };
+    expect(said(length)()).toEqual([[0x41, 0x44]]);
+    for (const less of [0, 15, length - 1]) expect(said(less)).toThrow(RangeError);
+    // One that says more is read as far as the table goes.
+    expect(said(0xffff)()).toEqual([[0x41, 0x44]]);
+  }
+});
+
 test('of several maps the one with the most letters counts', () => {
   const small = map4([0x41, 0x42, 1]);
   const all = map12([[0x1f600, 0x1f601, 1]]);

@@ -34,9 +34,7 @@ import { here, openZip } from './zip';
 const NAMES =
   'xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing"';
 
-const LENGTHS = [16, 24, 28, 1_000, 60_000, 2 * 1024 * 1024];
-/** Of a machine that has other work as well; each takes a tenth of it. */
-const MOST_MS = 2_000;
+const LENGTHS = [16, 24, 28, 1_000, 60_000];
 
 const svg = (inside: string, more = ''): string => `<svg ${more}>${inside}</svg>`;
 /** A style with this one value, as a browser hands it on. */
@@ -191,6 +189,14 @@ const READERS: Readonly<Record<string, readonly [(text: string) => unknown, ...s
     ],
     'a=""',
   ],
+  'the end of a zip': [
+    (text) =>
+      openZip(here(Uint8Array.from(text, (sign) => sign.charCodeAt(0)))).catch(() => undefined),
+    ...['PK\x05\x06', 'PK\x06\x07', 'P'],
+  ],
+};
+/** They take more letters each, so a file of them is shorter: all of it would be minutes. */
+const MORE: typeof READERS = {
   'a table as text': [
     async (text) => {
       for (const file of [text, `"${text}`, `1,"${text}\n"a`]) {
@@ -350,30 +356,31 @@ const READERS: Readonly<Record<string, readonly [(text: string) => unknown, ...s
       '](',
     ],
   ],
-  'the end of a zip': [
-    (text) =>
-      openZip(here(Uint8Array.from(text, (sign) => sign.charCodeAt(0)))).catch(() => undefined),
-    ...['PK\x05\x06', 'PK\x06\x07', 'P'],
-  ],
 };
 
-for (const [name, [read, ...letters]] of Object.entries(READERS)) {
-  test(
-    `${name} is read once, whatever it is full of`,
-    async () => {
-      using _ = aPage(name === 'a part of a Word file' ? {} : { CSSStyleSheet: OneRule });
-      OneRule.rule = {};
-      for (const letter of letters) {
-        for (const length of LENGTHS) {
-          const text = letter.repeat(Math.ceil(length / letter.length));
-          const began = performance.now();
-          await read(text);
-          const took = Math.round(performance.now() - began);
-          if (took > MOST_MS)
-            expect.unreachable(`${length} of ${JSON.stringify(letter)}: ${took} ms`);
+const MB = 1024 * 1024;
+/** The time is that of a machine that has other work as well; each takes some tenths of it. */
+for (const { readers, longest, mostMs } of [
+  { readers: READERS, longest: 8 * MB, mostMs: 4_000 },
+  { readers: MORE, longest: 2 * MB, mostMs: 2_000 },
+])
+  for (const [name, [read, ...letters]] of Object.entries(readers)) {
+    test(
+      `${name} is read once, whatever it is full of`,
+      async () => {
+        using _ = aPage(name === 'a part of a Word file' ? {} : { CSSStyleSheet: OneRule });
+        OneRule.rule = {};
+        for (const letter of letters) {
+          for (const length of [...LENGTHS, longest]) {
+            const text = letter.repeat(Math.ceil(length / letter.length));
+            const began = performance.now();
+            await read(text);
+            const took = Math.round(performance.now() - began);
+            if (took > mostMs)
+              expect.unreachable(`${length} of ${JSON.stringify(letter)}: ${took} ms`);
+          }
         }
-      }
-    },
-    { timeoutMs: 240_000 },
-  );
-}
+      },
+      { timeoutMs: 240_000 },
+    );
+  }

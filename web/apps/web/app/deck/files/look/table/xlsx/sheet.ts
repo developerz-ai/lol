@@ -18,6 +18,8 @@ const [MOST_ROWS, MOST_COLUMNS] = [1_048_576, 16_384];
  * of XML, is read in some 2 seconds, and the page has its turn every 50 ms.
  */
 export const MOST_CELLS = 3_000_000;
+/** No program has a number so large, and with fewer digits it could be more than a browser counts to. */
+const MOST_NUMBER = 1e308;
 /** Rows that merged areas go through, and cells in them: some tenths of a second. */
 const MOST_MERGED = 20_000_000;
 /** Cells that are made before the clock is looked at. A pattern of the longest takes 0.1 ms to read. */
@@ -110,8 +112,8 @@ class Cells {
     this.#count += 1;
   }
 
-  /** What was added since the last one is this row. */
-  end(row: number): void {
+  /** What was added since the last one is this row; without one nobody knows where it stands. */
+  end(row = Number.NaN): void {
     if (this.#count === this.#kept) return;
     // Two rows of one number: the first one stays.
     if (this.#to[row] === 0) {
@@ -122,6 +124,11 @@ class Cells {
       this.lost += this.#count - this.#kept;
       this.#count = this.#kept;
     }
+  }
+
+  #empty(at: number): void {
+    this.#places[at] = TEXT | (columnIn(this.#places[at] ?? 0) << 16);
+    this.#values[at] = 0;
   }
 
   /** All but the first of a merged area are covered by it. */
@@ -135,8 +142,7 @@ class Cells {
         const column = columnIn(this.#places[at] ?? 0);
         const isFirst = row === first.row && column === first.column;
         if (isFirst || column < first.column || column > last.column) continue;
-        this.#places[at] = TEXT | (column << 16);
-        this.#values[at] = 0;
+        this.#empty(at);
       }
     }
   }
@@ -144,14 +150,21 @@ class Cells {
   /** Up to the last cell with something in it: a million rows can have a colour and nothing else. */
   table(): Table {
     let [size, width] = [0, 0];
+    /** Of each column the last row that has a cell there, counted from 1. */
+    const taken = new Uint32Array(MOST_COLUMNS);
     for (let row = 0; row < MOST_ROWS; row += 1) {
       const to = this.#to[row] ?? 0;
       for (let at = this.#from[row] ?? 0; at < to; at += 1) {
         const value = this.#valueAt(at);
         if (value === '') continue;
-        if (value === undefined) this.lost += 1;
+        const column = columnIn(this.#places[at] ?? 0);
+        // Two cells of one name: the first one stays here as well.
+        const isSecond = taken[column] === row + 1;
+        if (value === undefined || isSecond) this.lost += 1;
+        if (isSecond) this.#empty(at);
+        taken[column] = row + 1;
         size = row + 1;
-        width = Math.max(width, columnIn(this.#places[at] ?? 0) + 1);
+        width = Math.max(width, column + 1);
       }
     }
     return {
@@ -210,7 +223,7 @@ const keptOf = (
     case undefined:
     case 'n': {
       const number = Number(said);
-      return Number.isFinite(number) ? number : seen(said);
+      return Math.abs(number) < MOST_NUMBER ? number : seen(said);
     }
     case 's':
       return texts[Number(said)];
@@ -226,6 +239,8 @@ const keptOf = (
 export const readSheet = async (part: string, shared: Shared): Promise<Table> => {
   const cells = new Cells(shared);
   let [row, column, look] = [-1, -1, 0];
+  /** What it says itself, or its first cell that says one: the others are held to it. */
+  let isRowSaid = false;
   let type: string | undefined;
   let said = '';
   let isAloud = false;
@@ -235,15 +250,22 @@ export const readSheet = async (part: string, shared: Shared): Promise<Table> =>
   const begins = (tag: Tag): void => {
     switch (tag.name) {
       case 'row':
+        // What stood in none is not of this one.
+        cells.end();
         // Without a number it is the next one, and so is a cell.
+        isRowSaid = tag.said('r') !== undefined;
         row = Number(tag.said('r') ?? row + 2) - 1;
         column = -1;
         break;
       case 'c': {
         const name = tag.said('r');
-        if (name === undefined) column += 1;
-        // One that can stand nowhere is counted beyond the last column.
-        else ({ row, column } = placeOf(name) ?? { row, column: MOST_COLUMNS });
+        const place = name === undefined ? { row, column: column + 1 } : placeOf(name);
+        if (name !== undefined && place !== undefined && !isRowSaid) {
+          row = place.row;
+          isRowSaid = true;
+        }
+        // One that can stand nowhere, or says another row, is counted beyond the last column.
+        column = place?.row === row ? place.column : MOST_COLUMNS;
         look = Number(tag.said('s') ?? 0);
         type = tag.said('t');
         said = '';
@@ -279,6 +301,7 @@ export const readSheet = async (part: string, shared: Shared): Promise<Table> =>
   };
   const { still, t } = shared;
   await readXml(part, still, begins, ends);
+  cells.end();
   const table = cells.table();
   const many = (cellsOf: number) => ({ many: count(t.locale, cellsOf) });
   const notes = [

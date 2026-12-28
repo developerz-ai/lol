@@ -62,6 +62,7 @@ test('amounts have their places, their thousands and the signs around them', () 
     ['#,##0,', [1_234_567, '1,235']],
     ['0.00E+00', [1234.5, '1.23E+03'], [0.00012, '1.20E-04']],
     ['0E-0', [5e10, '5E10'], [5e-10, '5E-10']],
+    ['0.00E+00', [1.005, '1.01E+00'], [9.995, '1.00E+01'], [0, '0.00E+00']],
     ['[$€-407] #,##0.00', [1234.5, '€ 1,234.50']],
     ['#,##0.00 [$lei-418]', [2, '2.00 lei']],
     ['£#,##0', [-1234, '-£1,234']],
@@ -69,6 +70,23 @@ test('amounts have their places, their thousands and the signs around them', () 
     ['General" km"', [1.5, '1.5 km'], [-1.5, '-1.5 km']],
     ['"n/a"', [5, 'n/a']],
   ]);
+});
+
+test('however many places a pattern asks for, the number is there and has no noise', () => {
+  for (const many of [15, 20, 21, 99, 100, 101, 249]) {
+    const places = '0'.repeat(many);
+    each([
+      [`0.${places}E+00`, [0.1, `1.${places}E-01`], [-1.25, `-1.25${places.slice(2)}E+00`]],
+      [`0.${'#'.repeat(many)}E+00`, [0, `0.${places}E+00`]],
+      [`0E+${places}`, [5, `5E+${places}`]],
+      [`0.${places}`, [0, `0.${places}`]],
+      [places, [7, '7'.padStart(many, '0')]],
+      [`[${'h'.repeat(many)}]:mm`, [1, `${'24'.padStart(many, '0')}:00`]],
+      [`ss.${places}`, [45296.75, '2024-01-05 18:00:00']],
+    ]);
+    // Beyond what a browser counts to: the plain number.
+    expect(Number(shown(`0.${places}`, 1.25))).toBe(1.25);
+  }
 });
 
 test('below zero, at zero and in text it can be another one', () => {
@@ -128,6 +146,14 @@ test('a number below zero never looks like one above it where Excel says so by a
     ['[Blue]0;[Color10]0', [-5, '-5'], [5, '5']],
     // The first in a colour and not the second says as much.
     ['[Blue]0;0', [-5, '-5'], [5, '5']],
+    // Words that both have are no sign, whatever stands in them; one that only the second has is.
+    ['"USD-"0;[Red]"USD-"0', [-5, '-USD-5'], [5, 'USD-5']],
+    ['"USD-"0;[Red]"USD-"-0', [-5, 'USD--5']],
+    ['"(net) "0;[Red]"(net) "0', [-5, '-(net) 5'], [5, '(net) 5']],
+    ['"(net) "0;[Red]("(net) "0)', [-5, '((net) 5)']],
+    ['0" A-B";[Red]0" C-D"', [-5, '-5 C-D']],
+    ['[Green]▲0%;[Red]▼0%', [-0.5, '▼50%'], [0.5, '▲50%']],
+    ['[Blue]+0;[Red]0', [-5, '-5'], [5, '+5']],
     // With a third part, and a fourth: what these are in, says nothing of the second.
     ['0.0;[Red]0.0;"none"', [-5, '-5.0'], [0, 'none'], [5, '5.0']],
     ['0.0;[Red]0.0;[Blue]0;@', [-5, '-5.0'], [0, '0'], [5, '5.0']],
@@ -139,8 +165,10 @@ test('a number below zero never looks like one above it where Excel says so by a
     ['0;[Red]\u22120', [-5, '\u22125']],
     ['0;[Red]0-', [-5, '5-']],
     ['_-* 0_-;[Red]_-* 0_-', [-5, '-5']],
-    // Whoever takes the sign away without a colour means it, and words are no amount.
-    ['0;0', [-5, '5']],
+    // Who takes the sign away without a colour means it, as Excel does, and words are no amount.
+    ['0;0', [-5, '5'], [5, '5']],
+    ['"USD-"0;"USD-"0.0', [-5, 'USD-5.0'], [5, 'USD-5']],
+    ['0" CR";0" DR"', [-5, '5 DR'], [5, '5 CR']],
     ['0;[Red]"loss"', [-5, 'loss']],
     ['0;[Red]', [-5, '']],
     // A condition beside a colour is not read: the plain number, which has its sign.
@@ -177,6 +205,33 @@ test('days and times', () => {
   expect(formatOf('[h]:mm', false).isDate).toBe(true);
 });
 
+test('without a time it is the day that the number is on, with one the day it is rounded to', () => {
+  const late = 45296.999999; // 2024-01-05 23:59:59.9
+  each([
+    ...['yyyy-mm-dd', 'yyyy-mm-dd;@'].map((day) => [day, [late, '2024-01-05']] as const),
+    ['dddd d mmmm', [late, 'Friday 5 January'], [45322.999999, 'Wednesday 31 January']],
+    ['mmm-yy', [45322.999999, 'Jan-24']],
+    ['yyyy', [2_958_465.999999, '9999']],
+    // What a sum of times is off by is no day.
+    ['yyyy-mm-dd', [45295.99999999999, '2024-01-05'], [45295.9999999, '2024-01-04']],
+    ['yyyy-mm-dd h:mm', [late, '2024-01-06 0:00'], [45296.99999, '2024-01-05 23:59']],
+    ['yyyy-mm-dd h AM/PM', [late, '2024-01-06 12 AM']],
+    ['d h:mm:ss.0', [late, '5 23:59:59.9'], [45296.9999999, '6 0:00:00.0']],
+    ['d ss.000', [late, '5 59.914']],
+    // There is none after the last: the plain number.
+    ['yyyy-mm-dd h:mm', [2_958_465.999999, '2958465.999999']],
+    // Seconds that round up to sixty are a minute, and sixty of these an hour.
+    ['[h]:mm', [1.999999, '48:00'], [59.7 / 86_400, '0:01'], [59.4 / 86_400, '0:00']],
+    ['[h]:mm:ss', [3599.6 / 86_400, '1:00:00'], [100_000, '2400000:00:00']],
+    ['[mm]:ss', [59.7 / 86_400, '01:00'], [3599.6 / 86_400, '60:00']],
+    ['mm:ss.0', [59.96 / 86_400, '01:00.0'], [59.94 / 86_400, '00:59.9']],
+    ['[ss].00', [59.996 / 86_400, '60.00']],
+  ]);
+  expect(knownFormat(14, false).show(late)).toBe('2024-01-05');
+  expect(shown('yyyy-mm-dd', late - 1462, true)).toBe('2024-01-05');
+  expect(shown('yyyy-mm-dd h:mm', late - 1462, true)).toBe('2024-01-06 0:00');
+});
+
 test('1900 has a day that never was, and a file can count from 1904', () => {
   each([
     [
@@ -186,7 +241,15 @@ test('1900 has a day that never was, and a file can count from 1904', () => {
       ...[[61, 'Thu 1900-03-01'] as const, [2_958_465, 'Fri 9999-12-31'] as const],
     ],
   ]);
+  each([
+    ['yyyy-mm-dd', [59.999999, '1900-02-28'], [60.5, '1900-02-29'], [60.999999, '1900-02-29']],
+    ['m/d h:mm', [0.5, '1/0 12:00'], [59.5, '2/28 12:00'], [60, '2/29 0:00'], [60.5, '2/29 12:00']],
+    ['m/d h:mm', [59.999999, '2/29 0:00'], [60.999999, '3/1 0:00'], [61, '3/1 0:00']],
+  ]);
   expect(shown('ddd yyyy-mm-dd', 0, true)).toBe('Fri 1904-01-01');
+  expect([59.5, 60.5].map((value) => shown('yyyy-mm-dd h', value, true))).toEqual([
+    ...['1904-02-29 12', '1904-03-01 12'],
+  ]);
   expect(shown('yyyy-mm-dd h:mm', 43_834.5, true)).toBe('2024-01-05 12:00');
   expect(shown('[h]:mm', 1, true)).toBe('24:00');
   expect(shown('yyyy', 2_958_465, true)).toBe('2958465');
@@ -199,10 +262,31 @@ test('days that are written as such are the same days', () => {
     expect(same('2024-01-05')).toBe('2024-01-05 0:00:00');
     expect(same('2024-01-05T10:20:30.4Z')).toBe('2024-01-05 10:20:30');
   }
-  expect(shown(pattern, daysOf('1900-02-01', false) ?? -1)).toBe('1900-02-01 0:00:00');
-  expect(daysOf('10:30', false)).toBe(0.4375);
-  for (const none of ['', 'soon', '2024-13-05', '2024-01-05 and more']) {
-    expect(daysOf(none, false)).toBeUndefined();
+  // On both sides of the day that never was, and on it: some programs write that one as well.
+  const early = {
+    '1899-12-31T06:00': 0.25,
+    '1900-01-01': 1,
+    '1900-02-28': 59,
+    '1900-02-28T12:00:00': 59.5,
+    '1900-02-29': 60,
+    '1900-02-29T12:00': 60.5,
+    '1900-03-01': 61,
+    '1900-03-01T12:00:00Z': 61.5,
+  };
+  for (const [iso, days] of Object.entries(early)) {
+    expect([iso, daysOf(iso, false), daysOf(iso, true)]).toEqual([iso, days, undefined]);
+  }
+  expect(shown(pattern, 59.5)).toBe('1900-02-28 12:00:00');
+  expect(['1904-01-01', '1904-02-29T12:00', '1904-03-01'].map((iso) => daysOf(iso, true))).toEqual([
+    ...[0, 59.5, 60],
+  ]);
+  expect([daysOf('10:30', false), daysOf('T10:30:00', true)]).toEqual([0.4375, 0.4375]);
+  for (const none of ['', 'soon', '2024-13-05', '2024-01-05 and more', '2024-01-05T25:00']) {
+    expect([none, daysOf(none, false)]).toEqual([none, undefined]);
+  }
+  // Days that there are none of, and such as no number stands for.
+  for (const none of ['2023-02-29', '2024-04-31', '1900-02-30', '1899-12-30T12:00', '0050-01-01']) {
+    expect([none, daysOf(none, false)]).toEqual([none, undefined]);
   }
 });
 

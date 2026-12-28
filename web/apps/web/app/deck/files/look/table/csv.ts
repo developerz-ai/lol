@@ -291,8 +291,9 @@ const sampleOf = (bytes: Bytes, isCut: boolean): readonly Line[] => {
 
 /**
  * How much its cells look like cells with this sign between them. Numbers do most. What begins with a
- * blank does not, as in `(X11; Linux)`, nor with a quote that belongs to more than this cell; and a
- * comma that never stands but between two digits is a part of numbers.
+ * blank does not, as in `(X11; Linux)`, nor with a quote that belongs to more than this cell, nor what
+ * has a tab between its words; one at its end is how some keep Excel from a long number. A comma that
+ * never stands but between two digits is a part of numbers.
  */
 const clean = (lines: readonly Line[], sign: number): number => {
   const way = wayOf([sign]);
@@ -304,8 +305,9 @@ const clean = (lines: readonly Line[], sign: number): number => {
     );
   if (sign === COMMA && rows.every(isInNumbers)) return 0;
   const cells = rows.flat();
+  const isPart = (text: string): boolean => /^[ "]/.test(text) || text.trim().includes('\t');
   const sum = cells.reduce(
-    (all, { text, is }) => all + (is === 'number' ? 2 : /^[ "]/.test(text) ? 0 : 1),
+    (all, { text, is }) => all + (is === 'number' ? 2 : isPart(text) ? 0 : 1),
     0,
   );
   return sum / cells.length;

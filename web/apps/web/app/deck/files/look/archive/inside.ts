@@ -8,6 +8,7 @@ import { languageIn } from '../../kinds';
 import { paint } from '../../paint';
 import { make } from '../dom';
 import { because, type Reason, toldIn } from '../errors';
+import { measure } from '../image/address';
 import type { LookTranslator } from '../say';
 import { sniff } from '../sniff';
 import { stillIn } from '../still';
@@ -71,15 +72,18 @@ const drawn = async (
 ): Promise<Seen | undefined> => {
   const src = URL.createObjectURL(new Blob([bytes], { type: mime }));
   const letGo = (): void => URL.revokeObjectURL(src);
+  const still = stillIn(signal);
   const image = make('img', 'heldPicture');
   image.alt = alt;
-  image.src = src;
   try {
-    await stillIn(signal)(image.decode());
+    await still(measure(src));
+    image.src = src;
+    await still(image.decode());
     return { nodes: [image], size: bytes.length, letGo };
-  } catch {
+  } catch (error) {
     letGo();
     signal.throwIfAborted();
+    if (toldIn(error).reason === 'manyPixels') throw error;
     return undefined;
   }
 };
@@ -89,7 +93,13 @@ const said = (kind: string, words: string, size?: number): Seen => ({
   size,
 });
 
-const ITS_OWN: ReadonlySet<Reason | undefined> = new Set(['locked', 'packing', 'broken']);
+const ITS_OWN: ReadonlySet<Reason | undefined> = new Set([
+  'locked',
+  'packing',
+  'broken',
+  'tooBig',
+  'manyPixels',
+]);
 /** What is wrong with this one file, in its place; anything else is wrong with all of it, or the line. */
 export const whyNot = (t: LookTranslator, item: Item, error: unknown): Seen => {
   const { reason, vars } = toldIn(error);
@@ -129,7 +139,10 @@ export const lookInto = async (
   const { is, called, mime = '' } = sniff(bytes);
   if (mime.startsWith('image/')) {
     const all = end === 'more' ? await read(MOST_PICTURE, signal) : part;
-    const seen = all.end === 'all' ? await drawn(all, mime, shownName(name), signal) : undefined;
+    if (all.end === 'more') throw because('tooBig', { most: `${MOST_PICTURE / 1024 ** 2} MB` });
+    // Behind what was looked at first it can be damaged too.
+    if (all.end !== 'all') throw because('broken');
+    const seen = await drawn(all, mime, shownName(name), signal);
     if (seen !== undefined) return seen;
   }
   const large = size ?? item.size;

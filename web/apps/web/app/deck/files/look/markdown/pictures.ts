@@ -54,7 +54,9 @@ export const showNear = (
         throw because('tooMuch');
       }
       room -= size;
-      const { src, letGo: end } = await (isDrawing ? drawn(from) : pictureAt(from, MOST_PICTURE));
+      const { src, letGo: end } = await (isDrawing
+        ? drawn(from)
+        : pictureAt(from, { bytes: MOST_PICTURE }));
       if (signal.aborted) return end();
       letGo.push(end);
       image.src = src;

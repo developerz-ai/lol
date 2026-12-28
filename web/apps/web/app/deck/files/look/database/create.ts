@@ -81,16 +81,17 @@ const wholeOf = (value: number): bigint | number =>
 
 /** A number, as a column of this kind keeps it. `text` is how it was written. */
 const kept = (value: bigint | number, kind: Kind, text: string): Value => {
-  if (kind === 'text') return typeof value === 'bigint' ? String(value) : text;
+  // SQLite reads its digits before the sign: those of the least one are too many for it.
+  if (kind === 'text') return typeof value === 'bigint' && value > -LARGEST ? String(value) : text;
   if (kind === 'real') return Number(value);
   return kind === 'whole' && typeof value === 'number' ? wholeOf(value) : value;
 };
 
 /** With the blanks around it that SQLite passes over; a browser knows more of them. */
 const numberIn = (text: string): bigint | number | undefined => {
-  if (/^[\t-\r ]*[+-]?\d{1,19}[\t-\r ]*$/.test(text))
+  if (/^[\t-\r ]*[+-]?0*\d{1,19}[\t-\r ]*$/.test(text))
     return fits(BigInt(text)) ? BigInt(text) : Number(text);
-  return /^[\t-\r ]*[+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?[\t-\r ]*$/i.test(text)
+  return /^[\t-\r ]*[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?[\t-\r ]*$/i.test(text)
     ? Number(text)
     : undefined;
 };
@@ -104,9 +105,10 @@ const literalOf = (words: Words, kind: Kind, sql: string): Value | Sql => {
   if (word === undefined || more !== undefined) return unread;
   if (word.is === 'number') {
     const text = `${isMinus ? '-' : ''}${word.text.replaceAll('_', '')}`;
-    if (/^-?0x[0-9a-f]{1,16}$/i.test(text)) {
-      const value = BigInt.asIntN(64, BigInt(word.text.replaceAll('_', '')));
-      return kept(isMinus ? -value : value, kind, text);
+    if (/^-?0x0*[0-9a-f]{1,16}$/i.test(text)) {
+      const said = BigInt.asIntN(64, BigInt(word.text.replaceAll('_', '')));
+      const value = isMinus ? -said : said;
+      return fits(value) ? kept(value, kind, String(value)) : unread;
     }
     const value = numberIn(text);
     return value === undefined ? unread : kept(value, kind, text);

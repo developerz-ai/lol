@@ -1,6 +1,6 @@
 // The chosen cell under the rows, as it is reached: by a press on a cell, and the keys.
 import { expect, test } from '@ultimat3/testing';
-import { clipboardOf, opened, TALL, tableOf } from '../testing/grid';
+import { clipboardOf, opened, selectionOf, TALL, tableOf } from '../testing/grid';
 import { aPage, type El } from '../testing/page';
 import type { Cell } from './book';
 
@@ -93,11 +93,8 @@ test('where copying is not allowed the text is marked, and the next cell is copi
   // The button says for two seconds what became of it, which are twenty milliseconds here.
   const soon = (run: () => void, ms: number) => wait(run, ms / 100);
   using _ = aPage({ navigator: { clipboard }, setTimeout: soon });
-  const marked: unknown[] = [];
   const it = await opened(tableOf(3));
-  Object.assign(document, {
-    getSelection: () => ({ selectAllChildren: (el: unknown) => marked.push(el) }),
-  });
+  const marked = selectionOf();
   // Nothing is chosen yet: the key is the browser's.
   expect(it.key('c', { ctrlKey: true })).toBe(false);
   it.press(1, 1);
@@ -105,18 +102,44 @@ test('where copying is not allowed the text is marked, and the next cell is copi
   clipboard.isRefused = true;
   expect(it.key('c', { ctrlKey: true })).toBe(true);
   await Bun.sleep(1);
-  expect([copy.textContent, marked]).toEqual([
-    'Not allowed: marked instead',
-    it.parts('pre') as El[],
-  ]);
+  expect([copy.textContent, marked()]).toEqual(['Not allowed: marked instead', 'name 1']);
   await Bun.sleep(40);
   expect(copy.textContent).toBe('Copy');
+  // The browser copies what is marked, but only if the key gets to it.
+  expect(it.key('c', { ctrlKey: true })).toBe(false);
+  it.press(2, 1);
+  it.press(1, 1);
   clipboard.isRefused = false;
-  it.key('c', { metaKey: true });
+  expect(it.key('c', { metaKey: true })).toBe(true);
   // Somebody goes on before the browser has answered: the button speaks of the other cell now.
   it.press(2, 1);
   await Bun.sleep(1);
   expect([written, copy.textContent]).toEqual([['name 1'], 'Copy']);
+});
+
+test('of a text that is not all there only what is there is marked, and that is said', async () => {
+  const { clipboard } = clipboardOf();
+  clipboard.isRefused = true;
+  using _ = aPage({ navigator: { clipboard } });
+  const cells: readonly Cell[] = [
+    { text: 'y'.repeat(25_000) },
+    { text: 'some', isCut: true },
+    { text: 'y'.repeat(10_000) },
+  ];
+  const it = await opened(tableOf(1, { columns: ['a', 'b', 'c'], rows: async () => [cells] }));
+  const marked = selectionOf();
+  const said: unknown[] = [];
+  for (const column of cells.keys()) {
+    it.press(0, column);
+    it.key('c', { ctrlKey: true });
+    await Bun.sleep(1);
+    said.push([it.parts('button')[0]?.textContent, marked().length]);
+  }
+  expect(said).toEqual([
+    ['Not allowed: only the part shown is marked', 10_000],
+    ['Not allowed: only the part shown is marked', 4],
+    ['Not allowed: marked instead', 10_000],
+  ]);
 });
 
 test('a chosen cell whose row is still on its way says so, and is filled in', async () => {

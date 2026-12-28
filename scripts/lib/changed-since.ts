@@ -47,7 +47,7 @@ export async function changedSince(
   const differs = await git('diff-tree', '-r', '--quiet', commit, MAIN, '--', path);
   if (differs.code !== 1) return undefined;
   // After the run was created, too: a pull request's run had what main was then, which its own head
-  // may lack.
+  // may lack. Not after it failed: a run that is made again tests the same merge.
   const newest = ['rev-list', '--max-count=1', '--abbrev-commit', `--since=${at}`];
   const changed = await git(...newest, `${commit}..${MAIN}`, '--', path);
   return changed.code === 0 ? changed.stdout.trim() || undefined : undefined;

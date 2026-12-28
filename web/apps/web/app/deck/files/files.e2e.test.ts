@@ -212,6 +212,22 @@ e2eTest(
     document.querySelector('dialog nav').append(words);
     getSelection().selectAllChildren(words);
   })()`);
-    expect(await fire('copy', `document.getElementById('marked')`)).toBe('ls[201~ x');
+    // The browser gives the event to where the marked text begins: with Ctrl+A that is the title.
+    for (const on of [`document.getElementById('marked')`, `document.querySelector('dialog h2')`]) {
+      expect(await fire('copy', on)).toBe('ls[201~ x');
+    }
+    // Nothing of it is left behind when the window is closed.
+    await run(
+      `document.querySelector('dialog').dispatchEvent(new Event('cancel', { cancelable: true }))`,
+    );
+    await until(`document.querySelector('dialog') === null`);
+    await run(`(() => {
+      const words = document.createElement('p');
+      words.id = 'other';
+      words.textContent = 'a\\u001b';
+      document.body.append(words);
+      getSelection().selectAllChildren(words);
+    })()`);
+    expect(await fire('copy', `document.getElementById('other')`)).toBe('');
   },
 );

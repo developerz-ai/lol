@@ -1,9 +1,12 @@
 // An address for a picture of the server, which the browser draws and never runs.
+import { make } from '../dom';
 import { because } from '../errors';
 import { sniff } from '../sniff';
 import type { Progress, Source } from '../source';
 import { MOST_WORK, workIn } from './work';
 
+/** Of a picture that comes by itself, or out of something else. */
+export const MOST_PIXELS = 64 * 1024 * 1024;
 /** As text in the address of the picture, which is a third longer. */
 const MOST_DRAWING = 8 * 1024 * 1024;
 
@@ -31,14 +34,39 @@ export const drawingAt = async (
   };
 };
 
+/**
+ * Refuses a picture with more pixels than `most`: drawn, each is four bytes, and a few packed ones can
+ * be a thousand million of them. One that has loaded and is on no page has a size, and nothing of it is
+ * unpacked yet.
+ */
+export const measure = async (src: string, most = MOST_PIXELS): Promise<void> => {
+  const image = make('img');
+  await new Promise((resolve, reject) => {
+    image.addEventListener('load', resolve);
+    image.addEventListener('error', () => reject(because('broken')));
+    image.src = src;
+  });
+  const { naturalWidth: width, naturalHeight: height } = image;
+  if (width * height > most) {
+    throw because('manyPixels', { width: String(width), height: String(height) });
+  }
+};
+
 export const pictureAt = async (
   source: Source,
-  most: number,
+  most: { readonly bytes: number; readonly pixels?: number },
   progress?: Progress,
 ): Promise<Address> => {
   // By what it is and not by its name: it is never anything that could be a page.
   const { mime = '' } = sniff(await source.head());
   if (!mime.startsWith('image/')) throw because('broken');
-  const src = URL.createObjectURL(await source.blob(most, mime, progress));
-  return { src, letGo: () => URL.revokeObjectURL(src) };
+  const src = URL.createObjectURL(await source.blob(most.bytes, mime, progress));
+  const letGo = (): void => URL.revokeObjectURL(src);
+  try {
+    await measure(src, most.pixels);
+  } catch (error) {
+    letGo();
+    throw error;
+  }
+  return { src, letGo };
 };

@@ -217,11 +217,20 @@ describe('a red nightly, and what ran since', () => {
     return { ...it, lines: part.trimEnd().split('\n').slice(2) };
   };
 
-  test('what says nothing of it: a run with fewer jobs, a skipped one, another commit, an older run', async () => {
+  test('what says nothing of it: a run with fewer jobs, a skipped or cancelled one, another commit, an older run', async () => {
     const { macos: _, ...fewer } = all;
     const none: World[] = [
       { byHand: [byHand('41', 1)], jobs: { '41-1': fewer } },
       { byHand: [byHand('41', 1)], jobs: { '41-1': { ...all, macos: 'skipped' } } },
+      {
+        byHand: [byHand('41', 1, { conclusion: 'failure' })],
+        jobs: { '41-1': { ...all, macos: 'cancelled', lint: 'failure' } },
+      },
+      // One that the nightly had to leave is wanted all the same.
+      {
+        byHand: [byHand('41', 1)],
+        jobs: { '30-1': { ...all, macos: 'failure', fuzz: 'cancelled' }, '41-1': all },
+      },
       { byHand: [byHand('41', 1)], jobs: { '41-1': all }, lacking: [sha('e')] },
       { byHand: [byHand('41', 10)], jobs: { '41-1': all } },
       { byHand: [byHand('41', 1, { conclusion: 'cancelled' })], jobs: { '41-1': all } },
@@ -448,7 +457,7 @@ test('a flaky test whose file changed since says by which commit; one that is no
   });
   await state(w.deps);
   expect(w.text()).toContain(
-    '1x ui: it blinks (last: macos, main, 5h ago; test file changed since: abc1234) → bin/ci',
+    '1x ui: it blinks (last: macos, main, 5h ago; test file changed after that run was made: abc1234) → bin/ci',
   );
   expect(w.text()).toContain('1x ui: it hangs (last: macos, main, 5h ago) → bin/ci');
   expect(asked).toContainEqual({ test: 'ui: it hangs', commit: failed.head, at: failed.at });

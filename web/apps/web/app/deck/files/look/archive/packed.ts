@@ -59,6 +59,8 @@ export class PackedTape implements Tape {
   #reader: ReadableStreamDefaultReader<Bytes>;
   /** What the browser has at hand: where it fails, it fails at this. */
   #given: Bytes | undefined;
+  /** What this stream was begun with: where it fails at that, nothing has ended before it. */
+  #first: Bytes | undefined;
   #held = NOTHING;
   #came = 0;
   /** Of all that came what belongs to this member of a gzip. */
@@ -118,6 +120,7 @@ export class PackedTape implements Tape {
   #begin(first?: Bytes): ReadableStreamDefaultReader<Bytes> {
     const { readable, writable } = new DecompressionStream(this.how.format);
     this.#length = 0;
+    this.#first = first;
     void this.#feed(writable.getWriter(), first);
     return readable.getReader();
   }
@@ -153,7 +156,8 @@ export class PackedTape implements Tape {
       try {
         const { done, value } = await this.#reader.read();
         if (done) {
-          this.end = this.#slices.isSpent ? 'more' : 'all';
+          // That it is cut was found by somebody who wanted more, and it stays so.
+          if (this.#slices.isSpent) this.end = 'more';
           return false;
         }
         this.#held = value;
@@ -175,7 +179,8 @@ export class PackedTape implements Tape {
    */
   async #goOn(): Promise<boolean> {
     const given = this.#given;
-    const isComplete = given !== undefined && this.#slices.isEnd(this.#length);
+    const isNext = given !== undefined && given !== this.#first;
+    const isComplete = isNext && this.#slices.isEnd(this.#length);
     if (isComplete && isMember(given, 0)) {
       this.#members += 1;
       if (this.#members <= MOST_MEMBERS) {
@@ -184,7 +189,7 @@ export class PackedTape implements Tape {
       }
       this.end = 'more';
     } else if (isComplete && (await this.#slices.areZeros(given))) {
-      this.end = this.#slices.isSpent ? 'more' : 'all';
+      if (this.#slices.isSpent) this.end = 'more';
     } else this.end = this.#slices.isSpent ? 'more' : 'cut';
     return false;
   }

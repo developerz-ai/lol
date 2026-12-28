@@ -88,3 +88,21 @@ export const clipboardOf = () => {
   };
   return { clipboard, written };
 };
+
+/** What is marked on the page, as text. As in a browser it is gone when its text is. */
+export const selectionOf = () => {
+  let marked: { readonly el: El; readonly children: El['children'] } | undefined;
+  const now = (): El | undefined =>
+    marked?.children === marked?.el.children ? marked?.el : undefined;
+  const selection = {
+    get isCollapsed(): boolean {
+      return now() === undefined;
+    },
+    containsNode: (el: El): boolean => el === now(),
+    selectAllChildren: (el: El): void => {
+      marked = { el, children: el.children };
+    },
+  };
+  Object.assign(document, { getSelection: () => selection });
+  return (): string => now()?.textContent ?? '';
+};

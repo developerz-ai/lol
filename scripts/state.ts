@@ -35,9 +35,9 @@ Where the project stands, on one screen; a line that asks for work ends with the
   web      the build https://lol.developerz.ai runs, against the last commit that changed web/
   relay    what $LOL_RELAY_HEALTH answers, the URL of a relay's /healthz; left out without it
   flaky    tests that were red on main, on two branches, or on a commit that then passed, in the
-           last 60 runs of ci. "test file changed since: <sha>" is what the local clone says of main:
-           a commit after that failure changed the test's file. It may have mended the test, or not;
-           without it nothing is known
+           last 60 runs of ci. "test file changed after that run was made: <sha>" is what the local
+           clone says of main: a run tests what main was when it was made, also when it is run again.
+           That commit may have mended the test, or not; without it nothing is known
 It changes nothing and judges nothing. What does not answer within 20 s is one line that says so.
 What the logs of finished runs said is kept in tmp/lol/state/, so only the first call reads them.
 
@@ -108,8 +108,8 @@ export function gated(runner: Runner, slots: number, left: () => number): Runner
 interface Kept {
   /** The red jobs, from their logs. */
   readonly runs: Record<string, readonly RedJob[]>;
-  /** The names of all jobs that were not skipped. */
-  readonly ran: Record<string, readonly string[]>;
+  /** How each job that was not skipped ended, by its name. */
+  readonly ends: Record<string, Readonly<Record<string, string>>>;
 }
 
 /**
@@ -119,11 +119,11 @@ interface Kept {
  */
 export class RedJobs {
   /** Of the rules that read a log and of the file's shape: a change to them reads the logs again. */
-  private static readonly VERSION = 3;
+  private static readonly VERSION = 4;
   private readonly kept: Kept;
   private readonly asked = new Map<string, Promise<readonly RedJob[]>>();
   private readonly lists = new Map<string, Promise<readonly JobInfo[]>>();
-  private readonly read: Kept = { runs: {}, ran: {} };
+  private readonly read: Kept = { runs: {}, ends: {} };
 
   constructor(
     private readonly gh: Gh,
@@ -135,8 +135,8 @@ export class RedJobs {
     } catch {
       // Not JSON: it is written anew below.
     }
-    const { runs = {}, ran = {} } = kept.version === RedJobs.VERSION ? kept : {};
-    this.kept = { runs, ran };
+    const { runs = {}, ends = {} } = kept.version === RedJobs.VERSION ? kept : {};
+    this.kept = { runs, ends };
   }
 
   /** Rejects when GitHub does not give the jobs or a log: then nothing is kept of the attempt. */
@@ -147,19 +147,21 @@ export class RedJobs {
     return asked;
   }
 
-  /** The names of its jobs, without the skipped ones. Rejects when GitHub does not give them. */
-  async ran(id: string, attempt: number): Promise<readonly string[]> {
+  /** How its jobs ended, without the skipped ones. Rejects when GitHub does not give them. */
+  async ends(id: string, attempt: number): Promise<Readonly<Record<string, string>>> {
     const key = `${id}-${attempt}`;
-    const names =
-      this.kept.ran[key] ??
-      (await this.list(key, id, attempt))
-        .filter((j) => j.conclusion !== 'skipped')
-        .map((j) => j.name);
-    this.read.ran[key] = names;
-    return names;
+    const ends =
+      this.kept.ends[key] ??
+      Object.fromEntries(
+        (await this.list(key, id, attempt))
+          .filter((j) => j.conclusion !== 'skipped')
+          .map((j) => [j.name, j.conclusion]),
+      );
+    this.read.ends[key] = ends;
+    return ends;
   }
 
-  /** One call for `of` and `ran`. */
+  /** One call for `of` and `ends`. */
   private list(key: string, id: string, attempt: number): Promise<readonly JobInfo[]> {
     const list = this.lists.get(key) ?? this.gh.jobsOf(id, attempt);
     this.lists.set(key, list);
@@ -322,24 +324,24 @@ async function mainNow({ gh, now }: Deps): Promise<string[]> {
  * when what it found is mended. Full is a run by hand alone: ci.yml gives it what it gives the
  * nightly (every leg, tidy over every file, every test on macOS, the fuzz run), and a push less,
  * under the same job names. Those names are compared all the same: a run that lacks one of the
- * nightly's jobs says nothing of it.
+ * nightly's jobs, or had it cancelled, says nothing of it.
  */
 async function sinceNightly({ gh, red, now }: Deps, last: RunRow): Promise<string[]> {
   const byHand = await gh.runRows(
     'workflows/ci.yml/runs?event=workflow_dispatch&branch=main&per_page=20',
   );
-  const ended = byHand.filter(
-    (r) => r.at > last.at && ['success', 'failure', 'timed_out'].includes(r.conclusion),
-  );
+  const isVerdict = (conclusion = ''): boolean =>
+    ['success', 'failure', 'timed_out'].includes(conclusion);
+  const ended = byHand.filter((r) => r.at > last.at && isVerdict(r.conclusion));
   for (const r of ended) {
-    const [jobs, ran, lacks] = await Promise.all([
-      red.ran(last.id, last.attempt),
-      red.ran(r.id, r.attempt),
+    const [jobs, again, lacks] = await Promise.all([
+      red.ends(last.id, last.attempt),
+      red.ends(r.id, r.attempt),
       r.head === last.head ? 0 : gh.behindBy(last.head, r.head),
     ]);
-    if (lacks > 0 || !jobs.every((j) => ran.includes(j))) continue;
-    const again = r.attempt > 1 ? `, attempt ${r.attempt}` : '';
-    const when = `a run of all its jobs, ${ago(now() - Date.parse(r.at))} ago, at ${r.head.slice(0, 7)}${again}`;
+    if (lacks > 0 || !Object.keys(jobs).every((j) => isVerdict(again[j]))) continue;
+    const attempt = r.attempt > 1 ? `, attempt ${r.attempt}` : '';
+    const when = `a run of all its jobs, ${ago(now() - Date.parse(r.at))} ago, at ${r.head.slice(0, 7)}${attempt}`;
     return [
       r.conclusion === 'success'
         ? `passed since: ${when} → gh run view ${r.id}`
@@ -472,7 +474,10 @@ async function flakyTests({ gh, red, now, changedSince }: Deps): Promise<string[
       found.map((f, i) => {
         const where = onMain(f.run) ? 'main' : f.run.branch;
         const last = `last: ${f.job}, ${where}, ${ago(now() - Date.parse(f.run.at))} ago`;
-        const changed = changes[i] === undefined ? '' : `; test file changed since: ${changes[i]}`;
+        const changed =
+          changes[i] === undefined
+            ? ''
+            : `; test file changed after that run was made: ${changes[i]}`;
         return `  ${f.times}x ${clip(f.test, 90)} (${last}${changed}) → ${showRun(f.run, f.attempt)}`;
       }),
       'gh run list --workflow ci.yml --status failure',

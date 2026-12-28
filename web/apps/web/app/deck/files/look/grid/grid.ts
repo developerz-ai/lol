@@ -353,7 +353,7 @@ export class Grid {
 
   readonly #key = (event: KeyboardEvent): void => {
     const page = Math.max(1, Math.floor(this.#view.tall / this.#tall));
-    const isCopied = this.#chosen !== undefined && isCopy(event);
+    const isCopied = this.#chosen !== undefined && isCopy(event) && !this.#strip.isMarked;
     const to = stepOf(event, this.#chosen, { corner: this.#corner(), page });
     if (isCopied) void this.#strip.copy();
     else if (to !== undefined) this.#choose(to);

@@ -25,8 +25,8 @@ const OWN = /_(?:content|data|idx|docsize|config|segments|segdir|stat|node|rowid
 
 interface Named {
   readonly name: string;
-  /** Its first page. One without is a view, or is worked out by a program. */
-  readonly root: number;
+  /** Its first page; 0 for one that a program works out. `undefined`: too much stands before it. */
+  readonly root: number | undefined;
   /** Its row in the first table. */
   readonly at: number;
 }
@@ -34,6 +34,11 @@ interface Named {
 const fieldIn = ({ fields }: Row, at: number): Field | undefined => {
   const field = fields[at];
   return field === 'far' ? undefined : field;
+};
+
+const rootIn = (row: Row): number | undefined => {
+  const field = fieldIn(row, ROOT);
+  return field && (typeof field.value === 'bigint' ? Number(field.value) : 0);
 };
 
 const tablesIn = async (pages: Pages) => {
@@ -44,19 +49,21 @@ const tablesIn = async (pages: Pages) => {
   for (let from = 0; from < schema.size; from += STEP) {
     const some = await schema.read(from, Math.min(schema.size, from + STEP));
     for (const [at, row] of (await recordsOf(pages, some, NAMES)).entries()) {
-      const [type, name, root] = [TYPE, NAME, ROOT].map((place) => fieldIn(row, place)?.value);
+      const [type, name] = [TYPE, NAME].map((place) => fieldIn(row, place)?.value);
       if (type === 'view') views += 1;
       if (type !== 'table' || typeof name !== 'string') continue;
-      tables.push({ name, root: typeof root === 'bigint' ? Number(root) : 0, at: from + at });
+      tables.push({ name, root: rootIn(row), at: from + at });
     }
   }
-  const sqlOf = async (at: number): Promise<string> => {
+  const madeBy = async (at: number): Promise<{ readonly root: number; readonly sql: string }> => {
     const [row] = await recordsOf(pages, await schema.read(at, at + 1), STATEMENT);
-    const { value, isCut } = (row && fieldIn(row, SQL)) ?? {};
+    const root = row && rootIn(row);
+    if (row === undefined || root === undefined) throw because('tooLong');
+    const { value, isCut } = fieldIn(row, SQL) ?? {};
     // A part of one could still be read, and as something else.
-    return typeof value === 'string' && isCut === false ? value : '';
+    return { root, sql: typeof value === 'string' && isCut === false ? value : '' };
   };
-  return { tables, views, sqlOf };
+  return { tables, views, madeBy };
 };
 
 /** What is in the file by its name only. */
@@ -82,15 +89,18 @@ const sorted = (tables: readonly Named[]): readonly Named[] => {
 export const sqliteBook = async (stage: Stage): Promise<Book> => {
   const { t, source } = stage;
   const pages = await pagesOf(stage);
-  const { tables, views, sqlOf } = await tablesIn(pages);
+  const { tables, views, madeBy } = await tablesIn(pages);
   const without = absent(t, views, tables.filter(({ root }) => root === 0).length);
   /** What was left out is said once: over the table that is open at the start. */
   const noteOf = (at: number): string | undefined =>
     [pages.note, at === 0 ? without : undefined].filter(Boolean).join(' ') || undefined;
   const book = sorted(tables).map(
-    ({ name, root, at }, own): Leaf => ({
+    ({ name, at }, own): Leaf => ({
       name: asSeen(name),
-      open: async () => tableOf({ t, pages, root, note: noteOf(own) }, createdBy(await sqlOf(at))),
+      open: async () => {
+        const { root, sql } = await madeBy(at);
+        return tableOf({ t, pages, root, note: noteOf(own) }, createdBy(sql));
+      },
     }),
   );
   const note = noteOf(0);

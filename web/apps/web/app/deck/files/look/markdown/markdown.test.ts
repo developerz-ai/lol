@@ -126,6 +126,17 @@ test('pictures come from beside it when they are near, and one on the net is a l
   expect([now.urls.size, now.watching()]).toEqual([0, 0]);
 });
 
+test('a picture that is small packed and large drawn is its words', async () => {
+  using now = pageHere();
+  now.onMade = (el) => void Object.assign(el, { naturalWidth: 16_000, naturalHeight: 16_000 });
+  const it = await shown('![the hills](hills.png)');
+  const images = it.page.all('img');
+  now.sight(images, true);
+  await Bun.sleep(5);
+  expect([it.page.all('img').length, images[0]?.src, now.urls.size]).toEqual([0, undefined, 0]);
+  expect(it.page.textContent).toBe('the hills');
+});
+
 test('the path of a picture that is not there says nothing that is copied and not seen', async () => {
   using now = pageHere();
   const it = await shown('![](x%1b[201~%e2%80%ae.png) ![y%1b](gone.png)');

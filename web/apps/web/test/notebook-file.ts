@@ -63,8 +63,10 @@ export const under = async (...outputs: readonly unknown[]) => {
   const [came] = it.inside('came');
   return { ...it, came: came ?? new El('div') };
 };
+/** Waits until it is so, and fails the test when it never is. */
 export const until = async (is: () => boolean): Promise<void> => {
   for (let left = 400; left > 0 && !is(); left -= 1) await Bun.sleep(5);
+  expect(is()).toBe(true);
 };
 
 export const FULL = {

@@ -62,7 +62,7 @@ test('what cannot be shown is named, with its size', async () => {
     ['odd.bin', 'Data3B. This kind of file cannot be shown here.'],
     ['old.txt', 'Data12B. This kind of file cannot be shown here.'],
     ['hills.png', /^Picture, PNG\d+kB\. This kind/],
-    ['huge.png', 'Picture, PNG17MB. This kind of file cannot be shown here.'],
+    ['huge.png', 'huge.pngThis shows files of up to 16 MB.'],
     ['empty', 'Empty fileIt has nothing in it.'],
   ] as const) {
     const { textContent } = await lookAt(name);
@@ -71,6 +71,64 @@ test('what cannot be shown is named, with its size', async () => {
     button('Back').fire('click');
   }
   expect(page.urls.size).toBe(0);
+});
+
+test('a picture that is small packed and large drawn is not drawn', async () => {
+  const file = zip({ 'hills.png': picture() });
+  for (const [size, isShown] of [
+    [[8192, 8192], true],
+    [[8193, 8192], false],
+    [[16_000, 16_000], false],
+    [[1, 67_108_865], false],
+  ] as const) {
+    using page = aPage();
+    const drawn = drawing(page, true, [...size]);
+    const { lookAt, told, shown } = await shownIn('a.zip', file);
+    const inside = await lookAt('hills.png');
+    const [width, height] = size;
+    const words = `hills.pngIt has ${width} × ${height} pixels, which is too much to draw here.`;
+    expect([size, inside.textContent, inside.all('img').length, drawn(), page.urls.size]).toEqual(
+      isShown ? [size, '', 1, 1, 1] : [size, words, 0, 0, 0],
+    );
+    shown.dispose();
+    expect([page.urls.size, told.failures]).toEqual([0, []]);
+  }
+  // Alone in a gzip there is no list to stay at.
+  using page = aPage();
+  const drawn = drawing(page, true, [16_000, 16_000]);
+  const refused = await shownIn('hills.png.gz', gzipSync(picture())).catch((thrown) => thrown);
+  expect([codeIn(refused), drawn(), page.urls.size]).toEqual(['manyPixels', 0, 0]);
+});
+
+test('a picture that is damaged or cut says so, however late in it that is', async () => {
+  using page = aPage();
+  const drawn = drawing(page, true);
+  for (const more of [1000, 2 * MAX_FILE_BYTES]) {
+    const content = joined(picture(), new Uint8Array(more).fill(7));
+    const whole = zip({ 'hills.png': content });
+    const list = new DataView(whole.buffer).getUint32(whole.length - 6, true);
+    const damaged = whole.slice();
+    damaged[list + 16] = (damaged[list + 16] ?? 0) ^ 1;
+    const short = whole.slice();
+    const packed = new DataView(short.buffer);
+    packed.setUint32(list + 20, packed.getUint32(list + 20, true) - 20, true);
+    const tar = tarOf([{ name: 'hills.png', content }]).subarray(0, 512 + content.length - 9);
+    for (const [name, file] of [
+      ['damaged.zip', damaged],
+      ['short.zip', short],
+      ['cut.tar', tar],
+      ['cut.tar.gz', gzipSync(tar)],
+    ] as const) {
+      const { lookAt } = await shownIn(name, file);
+      const { textContent } = await lookAt('hills.png');
+      expect([name, more, textContent]).toEqual([
+        name,
+        more,
+        'hills.pngThis file cannot be read. It is damaged, or this browser does not know its kind.',
+      ]);
+    }
+  }
+  expect([drawn(), page.urls.size]).toEqual([0, 0]);
 });
 
 test('one that is not what was packed says so, and its text is there all the same', async () => {
@@ -197,9 +255,11 @@ test('a picture and a program in a gzip are what they are', async () => {
 test('a look that nobody waits for any more leaves nothing behind', async () => {
   using page = aPage();
   const made: string[] = [];
+  drawing(page, true);
+  const { onMade } = page;
   page.onMade = (el) => {
     made.push(el.tagName);
-    el.decode = async () => undefined;
+    onMade?.(el);
   };
   const file = tarOf([
     { name: 'pad', content: new Uint8Array(200_000) },

@@ -30,6 +30,19 @@ const PRIVATE: Runs = [
   [0x100000, 0x10fffd],
 ];
 const ALL: Runs = [[0x21, 0x10ffff]];
+/**
+ * Where no table tells its letters these are tried, ten thousand in all, which takes a tenth of a second:
+ * Latin ones, arrows to dingbats, icons and emoji. No mark is among them, and none that a browser draws
+ * by another letter, as it does two brackets among the signs: it could not be told whether they are there.
+ */
+const TRIED: Runs = [
+  [0x21, 0x7e],
+  [0xa1, 0x17f],
+  [0x2190, 0x2328],
+  [0x232b, 0x27bf],
+  [0xe000, 0xf8ff],
+  [0x1f300, 0x1faff],
+];
 /** Nothing is seen of these. */
 const UNSEEN = /[\p{Cc}\p{Cf}\p{Cs}\p{Z}\p{Variation_Selector}]/u;
 
@@ -94,18 +107,22 @@ class Specimen {
       'div',
       'axes',
       axes.map(({ tag, name, least, normal, most }) => {
+        // Rounded so that each of a thousand places on the slider still says another number.
+        const digits = Math.max(2, Math.ceil(3 - Math.log10(most - least)));
+        const shown = (at: number): string => String(Number(at.toFixed(digits)));
         const slider = make('input', 'slider');
         slider.type = 'range';
         slider.min = String(least);
         slider.max = String(most);
         slider.step = 'any';
         slider.value = String(normal);
-        const value = make('output', undefined, [String(normal)]);
+        const value = make('output', undefined, [shown(normal)]);
         // A slider says its value by itself.
         value.setAttribute('aria-hidden', 'true');
         slider.addEventListener('input', () => {
-          now.set(tag, Math.round(Number(slider.value) * 100) / 100);
-          value.textContent = String(now.get(tag));
+          const at = Number(slider.value);
+          now.set(tag, at);
+          value.textContent = shown(at);
           move([...now].map(([axis, at]) => `"${axis}" ${at}`).join(', '));
         });
         const said = name === tag ? [tag] : [`${name} `, make('code', undefined, [tag])];
@@ -202,10 +219,10 @@ export const font: Viewer = async (stage): Promise<Shown> => {
 
   const covered = coveredBy(has);
   const [first] = covered;
-  // Without letters of a system that is known here, all of its signs are what there is to see.
-  const isOdd = first === undefined && runs !== undefined;
-  const signs = (): Generator<string> =>
-    signsIn(runs ?? PRIVATE.slice(0, 1), isOdd ? ALL : PRIVATE, has);
+  // Without letters of a system that is known here, its signs are what there is to see.
+  const isOdd = first === undefined;
+  const signs = (): Generator<string> => signsIn(runs ?? TRIED, isOdd ? ALL : PRIVATE, has);
+  const which = !isOdd ? 'own' : runs === undefined ? 'some' : 'all';
   const few = (): string => {
     const some = signs();
     return Array.from({ length: FEW }, () => some.next().value ?? '').join('');
@@ -225,7 +242,7 @@ export const font: Viewer = async (stage): Promise<Shown> => {
     ...made.sizes(words, first?.script.code),
     ...covered.map((each) => made.script(each, each === first)),
     ...made.digits(),
-    ...made.signs(t(isOdd ? 'look.font.all' : 'look.font.own'), signs()),
+    ...made.signs(t(`look.font.${which}`), signs()),
   );
   const scroller = make('div', 'reader', [page]);
   stage.el.append(scroller);

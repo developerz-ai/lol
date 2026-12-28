@@ -225,11 +225,37 @@ test('each axis of a variable font is moved by a slider with its name', async ()
   expect(moved()).toBe('');
   Object.assign(weight ?? {}, { value: '712.3456' });
   weight?.fire('input');
-  expect(moved()).toBe('"wght" 712.35, "slnt" 0');
+  expect(moved()).toBe('"wght" 712.3456, "slnt" 0');
   Object.assign(slant ?? {}, { value: '-4' });
   slant?.fire('input');
-  expect(moved()).toBe('"wght" 712.35, "slnt" -4');
+  expect(moved()).toBe('"wght" 712.3456, "slnt" -4');
   expect(it.texts(labels)).toEqual(['Weight wght712.35', 'slnt-4']);
+});
+
+test('an axis moves with each place of its slider, however short it is', async () => {
+  using _ = aBrowser();
+  // The least a font can say is a part of 65536.
+  for (const [least, most] of [
+    [0, 0.003],
+    [0, 1 / 65536],
+    [-1, 1],
+    [1000, 32000],
+  ] as const) {
+    const axes = fvar({ tag: 'wght', at: [least, least, most] });
+    const it = await shownOf(aFont(27, { cmap: cmap([3, 1, LATIN]), fvar: axes }));
+    const [slider] = it.sliders();
+    const [value] = it.el.all('output');
+    const places = Array.from({ length: 1001 }, (_, at) => {
+      const place = Number(slider?.min) + (at / 1000) * (Number(slider?.max) - Number(slider?.min));
+      Object.assign(slider ?? {}, { value: String(place) });
+      slider?.fire('input');
+      expect(it.page.style.getPropertyValue('--moved')).toBe(`"wght" ${place}`);
+      return value?.textContent ?? '';
+    });
+    expect([most, new Set(places).size]).toEqual([most, 1001]);
+    // And no more digits than that takes.
+    expect(Math.max(...places.map((said) => said.length))).toBeLessThan(11);
+  }
 });
 
 test('a font of icons is its signs with their code points, some with each press', async () => {
@@ -334,6 +360,22 @@ test('letters that are made of others by themselves are there: Korean ones, with
   );
 });
 
+test('without its tables a font of signs or of a few letters is what is found of it', async () => {
+  for (const letters of ['←', '∑⌘│✂', '09', 'BShop', 'é', '\ue001', '😀🪐']) {
+    using _ = withoutBrotli(letters);
+    const arrow = aFont(2, { cmap: cmap([3, 1, map4([0x2190, 0x2190, 1])]) });
+    const it = await shownOf(woff2(arrow), '/a.woff2');
+    // In the largest size, and with its code point.
+    expect(it.texts(it.lines())[0]).toBe(letters);
+    expect(it.parts().at(-1)).toBe('Some of its signs');
+    expect(it.signs().map((said) => said.replace(/U\+.*/, ''))).toEqual([...letters]);
+  }
+  // A 〈 for mathematics is drawn by the one of Chinese, and of a mark alone nobody can tell.
+  using _ = withoutBrotli('\u3008');
+  const it = await shownOf(woff2(ttf()), '/a.woff2');
+  expect([it.parts(), it.signs()]).toEqual([[], []]);
+});
+
 test('with its tables opened a WOFF2 is as any other', async () => {
   using _ = aBrowser();
   const it = await shownOf(woff2(ttf()), '/a.woff2');
@@ -350,7 +392,7 @@ test('damage in what it says of itself is said, and what is drawn is still its o
   const it = await shownOf(bytes);
   expect(it.notes()).toEqual([expect.stringContaining('Some of its tables are damaged')]);
   expect([it.traits().Family, it.traits().Scripts]).toEqual(['Box', undefined]);
-  expect([it.parts(), it.signs()]).toEqual([[], []]);
+  expect([it.parts(), it.signs()]).toEqual([['Some of its signs'], ['xU+0078']]);
   // A browser that gives no pen for drawing knows no letter.
   using page = aPage({
     FontFace: class {

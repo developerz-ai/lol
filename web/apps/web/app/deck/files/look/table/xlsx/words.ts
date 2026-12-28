@@ -3,7 +3,7 @@ import { asSeen } from '../../../../parts/from-relay';
 import { because } from '../../errors';
 import type { Still } from '../../still';
 import { type Format, formatOf, knownFormat } from './format';
-import { MOST_LETTERS, readXml } from './xml';
+import { MOST_LETTERS, MOST_SIGNS, readXml } from './xml';
 
 /**
  * Different texts of a whole file: at some 60 bytes each a hundred megabytes of memory. A sheet with a
@@ -14,16 +14,18 @@ export const MOST_TEXTS = 2_000_000;
 export const MOST_LOOKS = 65_535;
 
 /**
- * A text as it is shown: `_x000D_` is a sign that XML cannot say. Of a long one that takes half a
- * millisecond, so it is done once for each when it is read, and not in each cell that names it.
+ * A text as it is shown: `_x000D_` is a sign that XML cannot say. Of a long one that takes some
+ * milliseconds, so it is done once for each when it is read, and not in each cell that names it.
  */
 export const seen = (text: string): string => {
-  const cut = text.length > MOST_LETTERS ? `${text.slice(0, MOST_LETTERS)}…` : text;
-  return asSeen(
-    cut.replace(/_x([\dA-Fa-f]{4})_/g, (_, code: string) =>
+  const letters = text
+    .slice(0, MOST_SIGNS)
+    .replace(/_x([\dA-Fa-f]{4})_/g, (_, code: string) =>
       String.fromCharCode(Number.parseInt(code, 16)),
-    ),
-  );
+    );
+  if (letters.length <= MOST_LETTERS) return asSeen(letters);
+  // Not in the middle of one that takes two places.
+  return asSeen(`${letters.slice(0, MOST_LETTERS).replace(/[\ud800-\udbff]$/, '')}…`);
 };
 
 /** The texts that cells name by their number. How it is to be read aloud in Japanese is none of it. */

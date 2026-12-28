@@ -94,6 +94,15 @@ test('what can be moved: as the font calls it, without what is hidden or makes n
     { tag: 'slnt', name: 'slnt', least: -12.5, normal: 0, most: 0 },
   ]);
   expect(said.isCut).toBe(false);
+  // As it says it, or a short one would have no length.
+  const short = fvar({ tag: 'wght', at: [0, 1 / 65536, 0.003] });
+  const least = 1 / 65536;
+  expect(about({ fvar: short }).axes).toEqual([
+    { tag: 'wght', name: 'wght', least: 0, normal: least, most: 196 * least },
+  ]);
+  // Each of them has a length of its own, and one that is too short for an axis holds none.
+  const cut = [...fvar({ tag: 'wght', at: [1, 2, 3] })].with(5, [2, 16]);
+  expect(about({ fvar: cut })).toEqual({ axes: [], isCut: true });
   const many = Array.from({ length: 65 }, () => ({ tag: 'wght', at: [1, 2, 3] }) as const);
   expect(about({ fvar: fvar(...many) })).toEqual({ axes: [], isCut: true });
   expect(about({ fvar: fvar(...many.slice(1)) }).axes).toHaveLength(64);

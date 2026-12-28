@@ -92,26 +92,32 @@ const listOf = async (source: Parts): Promise<List> => {
   // Zeros are what a tape or a disk is filled up with.
   let last = tail.length;
   while (last > 0 && tail[last - 1] === 0) last -= 1;
-  let moved: List | undefined;
-  for (let end = tail.length - END_LENGTH; end >= 0; end -= 1) {
+  let found: { readonly before: number; readonly list: () => Promise<List> } | undefined;
+  for (let end = tail.length - END_LENGTH; end >= 0 && found?.before !== 0; end -= 1) {
     if (data.getUint32(end, true) !== END) continue;
-    // Its remark ends where the file does, and its list where it begins: a remark can hold the same
-    // sign, or all of another zip.
+    // Its remark ends where the file does, and its list where it begins: a remark can hold the same sign.
     const after = end + END_LENGTH + data.getUint16(end + 20, true);
     if (after > tail.length || after < last) continue;
+    // It can hold all of another zip too, which then begins behind this one. One that begins before this
+    // has it in a file of its own.
+    if (found !== undefined && found.before < from + end + END_LENGTH) continue;
     // Of several files the others are not here.
     if (![0, FULL16].includes(data.getUint16(end + 4, true))) continue;
     const [length, at] = [data.getUint32(end + 12, true), data.getUint32(end + 16, true)];
     const before = from + end - at - length;
-    if (before === 0) return { at, length, before };
     const place = end - END64_PLACE_LENGTH;
-    if (place >= 0 && data.getUint32(place, true) === END64_PLACE) {
-      return listOfLarge(source, Number(data.getBigUint64(place + 8, true)), from + place);
+    const isLarge = place >= 0 && data.getUint32(place, true) === END64_PLACE;
+    if (before === 0 || (before > 0 && !isLarge)) {
+      found = { before, list: async () => ({ at: at + before, length, before }) };
+    } else if (isLarge) {
+      const said = Number(data.getBigUint64(place + 8, true));
+      // Its record as a rule stands right before this: that is near enough, and nothing is read for it.
+      const seems = from + place - END64_LENGTH - said;
+      found = { before: seems, list: () => listOfLarge(source, said, from + place) };
     }
-    if (before > 0 && length > 0) moved ??= { at: at + before, length, before };
   }
-  if (moved === undefined) throw because('broken');
-  return moved;
+  if (found === undefined) throw because('broken');
+  return found.list();
 };
 
 /** What stands under this number in the extra fields of an entry. */

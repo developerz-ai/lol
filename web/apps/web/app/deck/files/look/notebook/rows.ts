@@ -33,7 +33,12 @@ const SEEN =
 /** Two words with one of these between them are two. */
 const APART = /^(?:br|hr|p|div|li|ul|ol|h\d|t[a-z]+|caption)$/;
 const NAME = /<(\/?)([a-z][a-z\d]*)/iy;
-const SPAN = /\b(col|row)span\s*=\s*["']?(\d{1,5})/gi;
+/**
+ * The next attribute of a tag: its name, and its value in quotes or in none. A quote without a second
+ * one goes to the end. Only these blanks part two of them: a hard one is a letter.
+ */
+const ATTRIBUTE =
+  /[\t\n\f\r /]*([^\t\n\f\r />][^\t\n\f\r />=]*)(?:[\t\n\f\r ]*=[\t\n\f\r ]*(?:"([^"]*)"?|'([^']*)'?|([^\t\n\f\r >]*)))?/y;
 const SIGNS: Readonly<Record<string, string>> = {
   amp: '&',
   lt: '<',
@@ -58,19 +63,26 @@ const said = (html: string): string =>
     .replace(/\s+/g, ' ')
     .trim();
 
-/** Behind the `>` of the tag that begins at `from`; one in a value in quotes ends nothing. */
-const afterTag = (html: string, from: number): number => {
-  let quote = '';
-  let last = '';
-  for (let at = from; at < html.length; at += 1) {
-    const sign = html[at] ?? '';
-    if (quote !== '') {
-      if (sign === quote) quote = '';
-    } else if (last === '=' && (sign === '"' || sign === "'")) quote = sign;
-    else if (sign === '>') return at + 1;
-    if (sign.trim() !== '') last = sign;
+/** Behind the tag whose attributes begin at `from`, and how large it says that its cell is. */
+const restOf = (html: string, from: number): Pick<Field, 'across' | 'down'> & { end: number } => {
+  const spans = new Map<string, number>();
+  let last = from;
+  ATTRIBUTE.lastIndex = from;
+  for (let found = ATTRIBUTE.exec(html); found !== null; found = ATTRIBUTE.exec(html)) {
+    last = ATTRIBUTE.lastIndex;
+    const [, written = '', double, single, bare = ''] = found;
+    const name = written.toLowerCase();
+    // Of two with one name the first counts.
+    if ((name !== 'colspan' && name !== 'rowspan') || spans.has(name)) continue;
+    const many = Number.parseInt(said(double ?? single ?? bare), 10);
+    spans.set(name, Math.max(1, many || 1));
   }
-  return html.length;
+  const end = html.indexOf('>', last);
+  return {
+    end: end < 0 ? html.length : end + 1,
+    across: spans.get('colspan') ?? 1,
+    down: spans.get('rowspan') ?? 1,
+  };
 };
 
 /** Whether it is worth to look for one. */
@@ -82,20 +94,14 @@ export const rowsIn = (html: string): Rows | undefined => {
   const beside: string[] = [];
   let tables = 0;
   let isInside = false;
-  let field:
-    | { readonly parts: string[]; readonly tag: string; readonly isHead: boolean }
-    | undefined;
+  let field: (Omit<Field, 'text'> & { readonly parts: string[] }) | undefined;
   let fields = 0;
   let wide = 0;
   /** Whether the table is still one that a page can hold. */
   const close = (): boolean => {
     if (field === undefined) return true;
-    const spans = { col: 1, row: 1 };
-    for (const [, side = '', many] of field.tag.matchAll(SPAN)) {
-      spans[side.toLowerCase() as 'col' | 'row'] = Math.max(1, Number(many));
-    }
-    const { col: across, row: down } = spans;
-    rows.at(-1)?.push({ text: said(field.parts.join('')), isHead: field.isHead, across, down });
+    const { parts, isHead, across, down } = field;
+    rows.at(-1)?.push({ text: said(parts.join('')), isHead, across, down });
     field = undefined;
     fields += across * down;
     wide += across;
@@ -122,16 +128,16 @@ export const rowsIn = (html: string): Rows | undefined => {
       at = tag + 1;
       continue;
     }
-    at = afterTag(html, tag);
+    const rest = restOf(html, NAME.lastIndex);
+    at = rest.end;
     const isEnd = slash === '/';
     // Beside a table they do something with it; in one they are a part of it.
     if (SEEN.test(name) || (isInside && name === 'button')) return undefined;
     if (!isEnd && SILENT.test(name)) {
       const end = new RegExp(`</${name}`, 'gi');
       end.lastIndex = at;
-      const found = end.exec(html);
-      if (found === null) return undefined;
-      at = afterTag(html, found.index);
+      if (end.exec(html) === null) return undefined;
+      at = restOf(html, end.lastIndex).end;
     } else if (name === 'table') {
       if (isEnd === isInside) isInside = !isEnd;
       else return undefined;
@@ -145,7 +151,7 @@ export const rowsIn = (html: string): Rows | undefined => {
         wide = 0;
       } else if (!isEnd) {
         if (rows.length === 0) rows.push([]);
-        field = { parts: [], tag: html.slice(tag, at), isHead: name === 'th' };
+        field = { parts: [], isHead: name === 'th', across: rest.across, down: rest.down };
       }
     } else if (APART.test(name)) (field?.parts ?? beside).push(' ');
   }

@@ -258,8 +258,9 @@ test('no address of a picture that is not there fills the page', async () => {
   using now = pageHere();
   const it = await drawn(bookOf([words(`![](attachment:${'a'.repeat(3_000_000)})`)]));
   now.sight(it.page.all('img'), true);
+  expect(it.page.all('img').length).toBe(1);
   await until(() => it.page.all('img').length === 0);
-  expect(it.page.textContent.length).toBeLessThan(300);
+  expect(it.page.textContent).toBe('A picture that cannot be shown here.');
 });
 
 test('links in a cell go to files here or ask first, and a script is none', async () => {
