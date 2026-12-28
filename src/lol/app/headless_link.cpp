@@ -169,7 +169,7 @@ void HeadlessLink::enter(std::string_view text) {
     if (!said) {
         link_.on_notice("not attached: " + said.error());
     }
-    session_.queue(said ? std::move(*said) : input.text, input.text);
+    session_.queue(std::move(said).value_or(input.text), input.text);
 }
 
 void HeadlessLink::close() {

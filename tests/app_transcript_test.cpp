@@ -311,7 +311,8 @@ TEST_CASE("transcript: past its size the oldest messages go, whole", "[app]") {
         rows.push_back(std::move(row));
     }
     Kept k;
-    REQUIRE(k.transcript.write(std::move(rows), scrubber()));
+    const auto written = k.transcript.write(std::move(rows), scrubber());
+    REQUIRE(written);
     const auto text = k.file();
     CHECK(text.size() <= Transcript::kMainBytes);
     CHECK(text.size() > Transcript::kMainBytes / 4 * 3);
@@ -340,7 +341,8 @@ TEST_CASE("transcript: a full disk or a scratchpad that is gone is an error, and
         const lol::test::ScopedSignal no_sigxfsz(SIGXFSZ, SIG_IGN);
         const lol::test::ScopedRlimit fsize(RLIMIT_FSIZE, 1'000);
         REQUIRE((no_sigxfsz.ok() && fsize.ok()));
-        CHECK_FALSE(k.transcript.write(std::move(rows), scrubber()));
+        const auto written = k.transcript.write(std::move(rows), scrubber());
+        CHECK_FALSE(written);
         CHECK_FALSE(k.transcript.add("worker", {user(std::string(4'096, 'z'))}, scrubber()));
     }
     CHECK(files() == were);

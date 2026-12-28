@@ -795,7 +795,7 @@ std::string prompt_after(std::string_view prompt, const imports::InstructionEdit
             add(file.path, file.text);
         }
     }
-    if (!placed) {
+    if (!placed && edit.text) {
         add(edit.path, *edit.text);
     }
     return out.append(parts.rest);

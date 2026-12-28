@@ -406,10 +406,7 @@ void Session::open_transcript() {
     if (history_.empty() || !provider::text_of(history_.front()).contains(Transcript::kMain)) {
         return;
     }
-    const auto written =
-        transcript_ ? write_transcript(false)
-                    : std::expected<void, std::string>{std::unexpect, "there is no scratchpad"};
-    if (!written) {
+    if (const auto written = write_transcript(false); !written) {
         log::warn("the transcript of a resumed session: {}", written.error());
         main_tools_.toolbox->reminders("main")->push(
             "What your summary says of history.txt holds no more: the file could not be written "
@@ -418,6 +415,9 @@ void Session::open_transcript() {
 }
 
 std::expected<void, std::string> Session::write_transcript(bool with_current) {
+    if (!transcript_) {
+        return std::unexpected(std::string{"there is no scratchpad"});
+    }
     std::vector<store::StoredMessage> rows;
     {
         const std::scoped_lock lock(db_mutex_);
