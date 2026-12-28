@@ -12,6 +12,7 @@ import { type Runner, run } from './lib/exec';
 import { EXIT, main, red, usage } from './lib/exit';
 import {
   localLoginWords,
+  names,
   parseWords,
   RULES,
   scanEntry,
@@ -158,9 +159,13 @@ async function* eachEntry(root: string, runner: Runner): AsyncGenerator<TreeEntr
   }
 }
 
+/** A login in more files than that is a word of this tree (`box`, `agent`) and nobody's name. */
+const MOST_NAMED = 20;
+
 async function check(root: string, runner: Runner): Promise<number> {
   const login = localLoginWords(process.env);
-  const words = [...parseWords(process.env['PUBLIC_TREE_PRIVATE_WORDS']), ...login];
+  const words = parseWords(process.env['PUBLIC_TREE_PRIVATE_WORDS']);
+  const named: string[] = [];
   let files = 0;
   let links = 0;
   let sawSelf = false;
@@ -170,15 +175,23 @@ async function check(root: string, runner: Runner): Promise<number> {
     else files += 1;
     if (entry.path === SELF && entry.isSymlink !== true) sawSelf = true;
     findings.push(...scanEntry(entry, words));
+    if (names(entry, login)) named.push(`${entry.path}: ${RULES.word}`);
   }
   if (!sawSelf) {
     throw red('check-public-tree: the scan does not see this file, so its root is wrong');
   }
+  const isName = login.length > 0 && named.length <= MOST_NAMED;
+  if (isName) findings.push(...named.filter((one) => !findings.includes(one)));
+  const many = words.length + (isName ? 1 : 0);
   const wordsNote =
-    words.length === 0
+    many === 0
       ? 'no private words (PUBLIC_TREE_PRIVATE_WORDS unset)'
-      : `${words.length} private words${login.length > 0 ? ', the local login included' : ''}`;
-  const scanned = `scanned ${files} files and ${links} symlink targets, ${wordsNote}`;
+      : `${many} private words${isName ? ', the local login included' : ''}`;
+  const loginNote =
+    login.length > 0 && !isName
+      ? `; the local login is a word in ${named.length} of them, so it is not taken for a name`
+      : '';
+  const scanned = `scanned ${files} files and ${links} symlink targets, ${wordsNote}${loginNote}`;
   if (findings.length === 0) {
     process.stderr.write(`check-public-tree: green, ${scanned}\n`);
     return EXIT.ok;

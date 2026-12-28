@@ -194,25 +194,36 @@ function textRules(text: string, words: readonly string[]): string[] {
       break;
     }
   }
-  if (words.length > 0) {
-    const lower = text.toLowerCase();
-    if (words.some((word) => lower.includes(word.toLowerCase()))) found.push(RULES.word);
-  }
+  if (hasWord(text, words)) found.push(RULES.word);
   return found;
 }
 
-/** Every finding as `path: rule`, sorted and unique. */
+const hasWord = (text: string, words: readonly string[]): boolean => {
+  if (words.length === 0) return false;
+  const lower = text.toLowerCase();
+  return words.some((word) => lower.includes(word.toLowerCase()));
+};
+
+const bytesOf = ({ content }: TreeEntry): Uint8Array =>
+  typeof content === 'string' ? new TextEncoder().encode(content) : content;
+/** grep -I: a NUL byte makes a file binary. A link target is a string, never binary. */
+const isBinary = (entry: TreeEntry, bytes: Uint8Array): boolean =>
+  entry.isSymlink !== true && bytes.includes(0);
+
+/** Whether the text of an entry holds one of these words. */
+export function names(entry: TreeEntry, words: readonly string[]): boolean {
+  const bytes = bytesOf(entry);
+  return words.length > 0 && !isBinary(entry, bytes) && hasWord(utf8.decode(bytes), words);
+}
+
 /** One entry's findings (`path: rule`). The scanner holds one file at a time, never the tree. */
 export function scanEntry(entry: TreeEntry, words: readonly string[]): string[] {
   const rules: string[] = [];
   if (vendoredPathRe.test(entry.path)) rules.push(RULES.vendored);
   if (binaryPathRe.test(entry.path)) rules.push(RULES.binary);
   if (secretFileRe.test(entry.path)) rules.push(RULES.secretFile);
-  const bytes =
-    typeof entry.content === 'string' ? new TextEncoder().encode(entry.content) : entry.content;
-  // grep -I: a NUL byte makes a file binary. A link target is a string, never binary.
-  const binary = entry.isSymlink !== true && bytes.includes(0);
-  if (!binary) rules.push(...textRules(utf8.decode(bytes), words));
+  const bytes = bytesOf(entry);
+  if (!isBinary(entry, bytes)) rules.push(...textRules(utf8.decode(bytes), words));
   // grep -a: a binary fixture can carry a credential too. latin1 keeps every byte as one char.
   const raw = latin1.decode(bytes);
   if (keyRe.test(raw)) rules.push(RULES.key);
@@ -220,6 +231,7 @@ export function scanEntry(entry: TreeEntry, words: readonly string[]): string[] 
   return [...new Set(rules)].map((rule) => `${entry.path}: ${rule}`);
 }
 
+/** Every finding as `path: rule`, sorted and unique. */
 export function scanTree(entries: readonly TreeEntry[], words: readonly string[]): string[] {
   return [...new Set(entries.flatMap((e) => scanEntry(e, words)))].sort();
 }

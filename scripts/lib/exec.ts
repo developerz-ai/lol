@@ -1,7 +1,7 @@
 // Child processes. Every command a script runs starts here, so streaming, logs, timeouts and
 // cancellation work the same everywhere, and tests swap the Runner for a fake.
 
-import { closeSync, mkdirSync, openSync, writeSync } from 'node:fs';
+import { closeSync, mkdirSync, openSync, readdirSync, readFileSync, writeSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { shutdown } from './exit';
 
@@ -71,14 +71,32 @@ async function pump(
   }
 }
 
-/** True while any process of the group is alive. */
+/** Whether a line of /proc/<pid>/stat is of a process of this group that still runs. */
+const runsIn = (stat: string, group: number): boolean => {
+  // The name before them stands in brackets, and can hold blanks and brackets itself.
+  const [state = '', , pgrp] = stat.slice(stat.lastIndexOf(')') + 2).split(' ');
+  return Number(pgrp) === group && !['Z', 'X'].includes(state);
+};
+
+/**
+ * True while any process of the group is alive. A zombie is not: in a container whose first process
+ * takes no orphans it stays for ever, and answers a signal.
+ */
 const groupAlive = (pid: number): boolean => {
   try {
     process.kill(-pid, 0);
-    return true;
   } catch {
     return false;
   }
+  if (process.platform !== 'linux') return true;
+  return readdirSync('/proc').some((name) => {
+    if (!/^\d+$/.test(name)) return false;
+    try {
+      return runsIn(readFileSync(`/proc/${name}/stat`, 'utf8'), pid);
+    } catch {
+      return false; // it has ended since
+    }
+  });
 };
 
 export const run: Runner = async (argv, options = {}) => {
