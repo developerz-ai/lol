@@ -140,4 +140,4 @@ Commands: `bun run setup`, `bun run dev`, `bun run verify`, `bunx x g <primitive
 
 Project notes for web:
 
-- Production rows: read `lol` through the db gateway first (read-only, audited). In lol, Claude Code and other MCP clients: the `db-gateway` server of the repository's `.mcp.json` (set `DB_GATEWAY_URL`; the first call opens SSO). In a developerz.ai run: the `db_*` tools (`db_list_servers` shows the gateway and server names, then `db_query`); `db-gateway` does not answer there. Name the columns: `SELECT *` is refused. Direct database access is the fallback while it is down, read only.
+- Production rows: `lol` through the db gateway first (read-only, audited): the `db-gateway` MCP server (set `DB_GATEWAY_URL`; SSO), or the `db_*` tools in a developerz.ai run. Name the columns: `SELECT *` is refused. Direct access, read only, while it is down.
