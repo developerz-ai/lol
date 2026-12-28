@@ -1,0 +1,31 @@
+isocline: the locale is not asked. Applies after typing.patch.
+
+Why: upstream calls setlocale(LC_ALL, "") for one bit, whether the terminal reads UTF-8. lol writes
+UTF-8 whatever the locale says. And on macOS that call, on one thread, and a fork() on another can
+each wait for a lock the other holds: a start of lol then hangs for good, with half a line drawn.
+
+--- a/src/tty.c
++++ b/src/tty.c
+@@ -8,7 +8,6 @@
+ #include <stdbool.h>
+ #include <stdio.h>
+ #include <stdarg.h>
+-#include <locale.h>
+ 
+ #include "tty.h"
+ 
+@@ -402,13 +401,8 @@
+ static void tty_done_raw(tty_t* tty);
+ 
+ static bool tty_init_utf8(tty_t* tty) {
+-  #ifdef _WIN32
++  // lol: UTF-8 always, and no setlocale(): on macOS it and a fork() on another thread deadlock.
+   tty->is_utf8 = true;
+-  #else
+-  const char* loc = setlocale(LC_ALL,"");
+-  tty->is_utf8 = (ic_icontains(loc,"UTF-8") || ic_icontains(loc,"utf8") || ic_stricmp(loc,"C") == 0);
+-  debug_msg("tty: utf8: %s (loc=%s)\n", tty->is_utf8 ? "true" : "false", loc);
+-  #endif
+   return true;
+ }
+ 

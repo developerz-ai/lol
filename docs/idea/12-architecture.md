@@ -14,7 +14,7 @@ C++23, one binary, low memory, fast everything. Linux x86_64/aarch64 and macOS o
 | line editing | **isocline** (vcpkg overlay port `vcpkg-ports/isocline`, MIT) | history, completion, multiline, no deps; replxx/linenoise-ng are dead |
 | formatting | `std::format` | in the standard library; a second formatter would only add size |
 | markdown | **md4c** → own ANSI renderer | streaming-friendly SAX; no full-screen TUI |
-| subprocess | own `fork`/`execve` (`tools/process.cpp`, `proc/spawn.cpp`) + `pidfd` reaping | no allocation between fork and exec, its own process group, tree kill; a library could not promise the first |
+| subprocess | own `fork`/`execve` (`tools/process.cpp`, `proc/spawn.cpp`) + `pidfd` reaping | no allocation between fork and exec, its own process group, tree kill; a library could not promise the first. Nothing in lol calls `setlocale()`: on macOS it and a `fork()` on another thread can wait for each other for good (isocline's call is patched out, `vcpkg-ports/isocline/no-locale.patch`) |
 | config | **toml++** | good errors with positions |
 | SIMD | **Google Highway** (runtime dispatch, own CPU detection) | one static musl binary runs SSE2…AVX-512 / NEON…SVE at the CPU's width; musl has no ifunc, so `target_clones` is out ([16 § SIMD](16-systems-tricks.md#simd-byte-scanning)) |
 | search | `rg --json` when on PATH, else Boost.Regex + fs walk | rg is unbeatable; Regex guards catastrophic patterns |
