@@ -135,8 +135,14 @@ interface VerifyStep {
   readonly output?: string;
 }
 
-/** The last lines of a red step's own output that are shown, and at most so many of one test. */
+/** The last lines of a red step's own output that are shown. */
 const OUTPUT_LINES = 40;
+/** Of one failing test: so many from its message on, the source above it, and the last ones. */
+const FROM_MESSAGE = 30;
+const SOURCE = 8;
+const LAST = 10;
+/** How bun begins the message: `error: expect(received)…`, `TypeError: …`. */
+const MESSAGE = /^(?:error|\w*Error): /;
 /** Failing tests that are shown with all that bun says of them; the rest by name, in the summary. */
 const FAILURES = 5;
 /** Ends what bun says of one test: the lines before it, up to the last such line, are that test's. */
@@ -156,7 +162,11 @@ const shownOf = (output: string): readonly string[] => {
     if (!RESULT.test(line)) continue;
     if (line.startsWith('(fail) ') && at > from && failures < FAILURES) {
       failures += 1;
-      for (let i = Math.max(from, at - OUTPUT_LINES + 1); i <= at; i += 1) kept.add(i);
+      const message = lines.findIndex((each, i) => i >= from && i < at && MESSAGE.test(each));
+      const begin = Math.max(from, message < 0 ? at - FROM_MESSAGE : message - SOURCE);
+      for (let i = begin; i <= at; i += 1) {
+        if (i < Math.max(begin, message) + FROM_MESSAGE || i > at - LAST) kept.add(i);
+      }
     }
     from = at + 1;
   }

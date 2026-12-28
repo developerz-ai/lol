@@ -146,6 +146,26 @@ describe('the verdict for a reader', () => {
     ]);
   });
 
+  test('however long its diff is, the message of a failing test stays, and so does its end', () => {
+    const output = [
+      ...Array.from({ length: 50 }, (_, at) => `${at} | source`),
+      'TypeError: no such thing',
+      ...Array.from({ length: 300 }, (_, at) => `+ diff ${at}`),
+      '      at a.test.ts:3',
+      '(fail) long',
+      ...Array.from({ length: 60 }, (_, at) => `(pass) ${at}`),
+    ].join('\n');
+    const lines = verdictLines(doc(false, [step('unit', false, { output })])) ?? [];
+    expect(lines.slice(1, 11)).toEqual([
+      ...Array.from({ length: 8 }, (_, at) => `${at + 42} | source`),
+      'TypeError: no such thing',
+      '+ diff 0',
+    ]);
+    const end = lines.indexOf('(fail) long');
+    expect(lines.slice(end - 2, end)).toEqual(['+ diff 299', '      at a.test.ts:3']);
+    expect(end).toBeLessThan(60);
+  });
+
   test('a hundred failing tests do not fill the log: five with their message, all in the end', () => {
     const output = Array.from({ length: 100 }, (_, at) => `error: ${at}\n(fail) ${at}`).join('\n');
     const lines = verdictLines(doc(false, [step('unit', false, { output })])) ?? [];

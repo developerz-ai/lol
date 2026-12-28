@@ -138,6 +138,7 @@ describeStage('keys', (it) => {
     await press('h');
     await press('k', { ctrlKey: true });
     await it.until(() => it.stage().nav.sheet()?.name === 'switch');
+    expect(it.stage().nav.sheet()).toEqual({ name: 'switch' });
     it.stage().nav.close();
     await it.settle();
     // In a menu a letter picks a row, and before a question it is nobody's.

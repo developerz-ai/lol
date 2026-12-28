@@ -72,6 +72,7 @@ describeStage('side-phone', (it) => {
     await it.until(() => rows().length > 0);
     await it.press('Task, server or folder');
     await it.until(() => it.stage().nav.sheet()?.name === 'switch');
+    expect(it.stage().nav.sheet()).toEqual({ name: 'switch' });
     it.stage().nav.open({ name: 'side' });
     await it.until(() => rows().length > 0);
     await it.press('New task on box-2');
