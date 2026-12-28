@@ -41,6 +41,23 @@ void Reminders::on_push(std::function<void()> waker) {
 }
 
 std::shared_ptr<void> Reminders::expect(std::shared_ptr<Reminders> self, bool ends) {
+    return hold(std::move(self), {.work = ends ? Work::that_ends : Work::any});
+}
+
+std::shared_ptr<void> Reminders::expect_merged(std::shared_ptr<Reminders> self, Merged merged) {
+    auto held = hold(self, {.work = Work::merged, .merged = std::move(merged)});
+    std::function<void()> waker;
+    {
+        const std::scoped_lock lock(self->mutex_);
+        waker = self->waker_;
+    }
+    if (waker) { // whoever waits already has to know when this one is over
+        waker();
+    }
+    return held;
+}
+
+std::shared_ptr<void> Reminders::hold(std::shared_ptr<Reminders> self, Expected why) {
     struct Held {
         std::shared_ptr<Reminders> owner;
         std::uint64_t number;
@@ -59,7 +76,10 @@ std::shared_ptr<void> Reminders::expect(std::shared_ptr<Reminders> self, bool en
     {
         const std::scoped_lock lock(self->mutex_);
         number = self->next_++;
-        self->expected_.emplace(number, ends);
+        if (why.work == Work::merged) {
+            self->merges_end_ = self->next_;
+        }
+        self->expected_.emplace(number, std::move(why));
     }
     return std::make_shared<Held>(std::move(self), number);
 }
@@ -82,11 +102,30 @@ std::uint64_t Reminders::mark() const {
 }
 
 std::size_t Reminders::expected(std::uint64_t since, Work work) const {
+    const auto now = std::chrono::steady_clock::now();
     const std::scoped_lock lock(mutex_);
     return static_cast<std::size_t>(
-        std::count_if(expected_.lower_bound(since), expected_.end(), [work](const auto& held) {
-            return work == Work::any || held.second;
+        std::count_if(expected_.lower_bound(since), expected_.end(), [work, now](const auto& held) {
+            return (work == Work::any || held.second.work == work) &&
+                   held.second.merged.until > now;
         }));
+}
+
+std::optional<Reminders::Merged> Reminders::merged(std::uint64_t since) const {
+    const auto now = std::chrono::steady_clock::now();
+    const std::scoped_lock lock(mutex_);
+    std::optional<Merged> newest;
+    for (auto it = expected_.lower_bound(since); it != expected_.end(); ++it) {
+        if (it->second.work == Work::merged && it->second.merged.until > now) {
+            newest = it->second.merged;
+        }
+    }
+    return newest;
+}
+
+bool Reminders::had_merged(std::uint64_t since) const {
+    const std::scoped_lock lock(mutex_);
+    return merges_end_ > since;
 }
 
 std::string Reminders::drain_block() {

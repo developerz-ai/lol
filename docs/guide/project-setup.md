@@ -59,6 +59,8 @@ The servers you gave Claude Code, Codex, opencode, Cursor, Gemini CLI or VS Code
 ```
 Here `tickets` comes from `.cursor/mcp.json`. `not connected` is normal: lol connects to a server when the model first needs it. A changed file takes effect at lol's next step, also in the middle of a task.
 
+With [`ulsp`](https://github.com/developerz-ai/universal-lsp) installed or in one of these files, lol finds the real callers of a function, not every line with its name. There is nothing to configure.
+
 A file that is no JSON is named when lol starts, with the place:
 ```
 /home/me/shop/.mcp.json:1:28: not JSON: syntax error

@@ -1651,12 +1651,9 @@ std::string quoted_note(std::string_view example) {
 }
 
 std::string display_path(const std::filesystem::path& abs, const std::filesystem::path& cwd) {
-    const auto rel = abs.lexically_normal().lexically_relative(cwd.lexically_normal());
-    auto s = rel.generic_string();
-    if (s.empty() || s.starts_with("..")) {
-        return abs.lexically_normal().string();
-    }
-    return s;
+    const auto path = abs.lexically_normal();
+    const auto dir = cwd.lexically_normal();
+    return within(path, dir) ? path.lexically_relative(dir).generic_string() : path.string();
 }
 
 } // namespace lol::tools::search

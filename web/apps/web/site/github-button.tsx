@@ -1,4 +1,5 @@
-// The one button before the sign-in. A plain link: signing in needs no script.
+// The one button before the sign-in. A plain link: signing in needs no script, but where hCaptcha
+// asks first. There the link of any page ends on the sign-in page, which asks (`sign-in/`).
 import { Link } from '@ultimat3/ui';
 import { useT } from '@web/i18n';
 

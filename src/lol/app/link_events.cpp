@@ -70,10 +70,6 @@ json::value or_null(const std::optional<T>& v) {
     return v ? json::value(*v) : json::value(nullptr);
 }
 
-json::value until_of(const LinkNow::Ask& ask) {
-    return or_null(ask.until.transform(unix_time<std::chrono::milliseconds>));
-}
-
 } // namespace
 
 std::string shortened(std::string_view text, std::size_t max) {
@@ -116,8 +112,18 @@ void LinkEvents::prs(const std::vector<ui::PrOutcome>& prs) {
     emit({{"t", "prs"}, {"prs", prs_of(prs)}});
 }
 
+void LinkEvents::put(json::object& to, const LinkNow::Ask& ask) const {
+    to["questions"] = questions_of(ask.questions);
+    to["until"] = or_null(ask.until.transform(unix_time<std::chrono::milliseconds>));
+    if (!ask.go_on.empty()) {
+        to["continue"] = clean(ask.go_on);
+    }
+}
+
 void LinkEvents::asks(const LinkNow::Ask& ask) {
-    emit({{"t", "ask"}, {"questions", questions_of(ask.questions)}, {"until", until_of(ask)}});
+    json::object event{{"t", "ask"}};
+    put(event, ask);
+    emit(std::move(event));
 }
 
 void LinkEvents::answered(const std::vector<agent::Decision>& decisions) {
@@ -175,8 +181,7 @@ std::string LinkEvents::state_file(const LinkNow& now,
         file["cost_estimated"] = true;
     }
     if (now.ask) {
-        file["ask"] = json::object{{"questions", questions_of(now.ask->questions)},
-                                   {"until", until_of(*now.ask)}};
+        put(file["ask"].emplace_object(), *now.ask);
     }
     return simd::valid_utf8(json::serialize(file)) + "\n";
 }

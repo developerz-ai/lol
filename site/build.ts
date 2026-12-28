@@ -1,10 +1,10 @@
 // Renders the lol site to site/dist/: landing, measurements, docs/guide/*.md, docs/idea/*.md,
-// changelog, search index, install.sh.
-// Usage: bun site/build.ts [--offline]   (--offline skips the GitHub releases fetch)
+// the changelog from docs/changelog/*.md, search index, install.sh. No network.
+// Usage: bun site/build.ts
 // Why a script and not a framework: docs/decisions/006-site-generator.md
 import { copyFileSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join, posix } from "node:path";
-import { esc, foreignMd, isSafeLink, unesc } from "./html";
+import { esc, unesc } from "./html";
 import { latestRows, measuredPage, readHistory } from "./measured";
 import { type Recording, screenHtml } from "./run";
 
@@ -18,7 +18,7 @@ export const GUIDE: Section = { dir: "docs/guide", out: "guide", label: "guide",
 export const IDEA: Section = { dir: "docs/idea", out: "docs", label: "design docs", about: "How lol works inside and why: the agent loop and its judge, providers, subagents, storage, the terminal, and the limits that are known." };
 
 export type Doc = { file: string; slug: string; title: string; md: string };
-export type Release = { tag_name: string; name: string | null; published_at: string; html_url: string; body: string | null; draft: boolean; prerelease: boolean };
+export type Version = { version: string; date: string; md: string };
 
 export function loadDocs(dir = join(ROOT, IDEA.dir)): Doc[] {
   const files = readdirSync(dir).filter((f) => f.endsWith(".md")).sort();
@@ -45,6 +45,12 @@ export function inReadmeOrder(docs: Doc[]): Doc[] {
 export type Pages = Map<string, string>;
 export const pagesOf = (section: Section, docs: Pick<Doc, "file" | "slug">[]): [string, string][] =>
   docs.map((d) => [`${section.dir}/${d.file}`, `${section.out}/${d.slug}.html`]);
+
+// The changelog is one page, so the page of a version's file is a heading of it.
+export const changelogPages = (versions: Version[]): [string, string][] => [
+  ["CHANGELOG.md", "changelog.html"],
+  ...versions.map(({ version }): [string, string] => [`docs/changelog/${version}.md`, `changelog.html#v${version}`]),
+];
 
 // A link written in the repo directory `from`, as a page in the site directory `at` needs it: to
 // the page of a rendered file, and to GitHub for anything else in the repo.
@@ -80,7 +86,7 @@ const terminal = (text: string) =>
     .replace(/^(\s*)✓/gm, '$1<span class="ok">✓</span>')
     .replace(/^(\s*)✗/gm, '$1<span class="bad">✗</span>');
 
-export const renderMd = (md: string, section = IDEA, pages: Pages = new Map()) => {
+export const renderMd = (md: string, section: { dir: string; out: string } = IDEA, pages: Pages = new Map()) => {
   const html = Bun.markdown.html(md, { autolinks: true, noHtmlBlocks: true, noHtmlSpans: true });
   const fences = html.replace(/<pre><code>([\s\S]*?)<\/code><\/pre>/g, (_, text: string) => `<pre><code>${terminal(text)}</code></pre>`);
   // A wide table or code block scrolls by itself: the keyboard must be able to reach it.
@@ -217,50 +223,38 @@ export function landing(template: string, status: string, values: Record<string,
   });
 }
 
-// The notes of a release without their section on installing, which ends each of them.
-export function withoutInstall(md: string): string {
-  let level = 0; // of the heading that is being left out, with what stands under it
-  let fence = ""; // the marks that opened the code we are in: as many of the same close it
-  const kept = md.split("\n").filter((line) => {
-    const [, marks = "", info = ""] = line.match(/^ {0,3}(`{3,}|~{3,})(.*)$/) ?? [];
-    if (fence === "") fence = marks[0] === "`" && info.includes("`") ? "" : marks;
-    else if (marks.startsWith(fence) && info.trim() === "") fence = "";
-    const heading = fence !== "" ? null : line.match(/^(#+) +(.*?)\s*$/);
-    if (heading && (level === 0 || (heading[1] as string).length <= level)) level = heading[2] === "Install" ? (heading[1] as string).length : 0;
-    return level === 0;
+// Every version that has a file, the newest first: its title, its day and what changed. next.md is no version yet.
+export function loadVersions(dir = join(ROOT, "docs/changelog")): Version[] {
+  const files = readdirSync(dir).filter((f) => f.endsWith(".md") && f !== "next.md");
+  const versions = files.map((file) => {
+    const [, version, date, md] = readFileSync(join(dir, file), "utf8").match(/^# (\d+\.\d+\.\d+)\n\n(\d{4}-\d\d-\d\d)\n\n([\s\S]+)$/) ?? [];
+    if (!version || !date || !md || file !== `${version}.md`) throw new Error(`${dir}/${file}: not '# ${file.slice(0, -3)}', its day and what changed`);
+    return { version, date, md };
   });
-  return kept.join("\n");
+  return versions.sort((a, b) => Bun.semver.order(b.version, a.version));
 }
 
-// A release's notes start at any heading level; on the page they stand under the release's h2.
-const notes = (md: string) =>
-  foreignMd(md).replace(/<(\/?)h([1-5])>/g, (_, end: string, level: string) => `<${end}h${Math.max(3, Number(level) + 1)}>`);
-
-// What the changelog shows: no draft, and no pre-release whose release is out, as that repeats its notes.
-function published(releases: Release[]): Release[] {
-  const tags = new Set(releases.filter((r) => !r.draft).map((r) => r.tag_name));
-  return releases.filter((r) => !r.draft && !(r.prerelease && tags.has(r.tag_name.replace(/-.*/, ""))));
+// Those that are out. A version's file is merged before its tag, and its release is a 404 until then.
+// The oldest version's tag is missing where some or all are: a shallow clone.
+export function released(versions: Version[], tags: string[], say: (line: string) => void = console.log): Version[] {
+  const tagged = versions.filter(({ version }) => tags.includes(`v${version}`));
+  if (tagged.length > 0 && tagged.at(-1) === versions.at(-1)) return tagged;
+  say("site: this checkout does not have all tags: the changelog shows every version, released or not");
+  return versions;
 }
 
-export const releaseList = (releases: Release[]) => published(releases).map((r) => `<li><a href="#${esc(r.tag_name)}">${esc(r.name || r.tag_name)}</a></li>`).join("");
+const gitTags = () => Bun.spawnSync(["git", "tag", "--list", "v*"], { cwd: ROOT }).stdout.toString().split("\n");
 
-export function changelog(releases: Release[] | null): string {
-  if (releases === null) return `<h1>Changelog</h1><p>Offline build: releases were not fetched. See <a href="${REPO}/releases">GitHub releases</a>.</p>`;
-  const shown = published(releases);
-  if (shown.length === 0) return `<h1>Changelog</h1><p>No releases yet.</p>`;
-  const bad = shown.find((r) => !isSafeLink(r.html_url));
-  if (bad) throw new Error(`release ${bad.tag_name}: its address is no web address: ${bad.html_url}`);
-  const items = shown.map((r) => `<article><h2 id="${esc(r.tag_name)}"><a href="${esc(r.html_url)}">${esc(r.name || r.tag_name)}</a></h2>
-<p class="muted"><time datetime="${esc(r.published_at)}">${esc(r.published_at.slice(0, 10))}</time></p>${notes(withoutInstall(r.body ?? ""))}</article>`);
+export const versionList = (versions: Version[]) => versions.map(({ version }) => `<li><a href="#v${version}">lol ${version}</a></li>`).join("");
+
+// The headings of a version's text stand under its own, and have no address: two versions can share one.
+export function changelog(versions: Version[], pages: Pages = new Map()): string {
+  const items = versions.map(({ version, date, md }) => {
+    const text = renderMd(md, { dir: "docs/changelog", out: "" }, pages).replace(/<(\/?)h([1-5])(?: id="[^"]*")?>/g, (_, end: string, level: string) => `<${end}h${Number(level) + 1}>`);
+    return `<article><h2 id="v${version}"><a href="${REPO}/releases/tag/v${version}">lol ${version}</a></h2>
+<p class="muted"><time datetime="${date}">${date}</time></p>${text}</article>`;
+  });
   return `<h1>Changelog</h1>\n${items.join("\n")}`;
-}
-
-async function fetchReleases(): Promise<Release[]> {
-  const headers: Record<string, string> = { accept: "application/vnd.github+json", "user-agent": "lol-site-build" };
-  if (process.env.GITHUB_TOKEN) headers.authorization = `Bearer ${process.env.GITHUB_TOKEN}`;
-  const res = await fetch("https://api.github.com/repos/developerz-ai/lol/releases?per_page=100", { headers, signal: AbortSignal.timeout(20_000) });
-  if (!res.ok) throw new Error(`GitHub releases: HTTP ${res.status} ${await res.text()}`);
-  return (await res.json()) as Release[];
 }
 
 // `root` is the way from the page to the root of the site.
@@ -278,14 +272,14 @@ ${searchForm(root)}
 </div>
 <script type="module" src="${root}docs.js"></script>`;
 
-export function build(out: string, releases: Release[] | null): string[] {
+export function build(out: string, versions: Version[]): string[] {
   const read = (f: string) => readFileSync(join(ROOT, f), "utf8");
   const cssOf = ({ look }: Page) => read("site/style.css") + (look ? read(`site/${look}.css`) : "");
   const parts = [
     { section: GUIDE, docs: inReadmeOrder(loadDocs(join(ROOT, GUIDE.dir))) },
     { section: IDEA, docs: loadDocs() },
   ];
-  const links: Pages = new Map(parts.flatMap(({ section, docs }) => pagesOf(section, docs)));
+  const links: Pages = new Map([...parts.flatMap(({ section, docs }) => pagesOf(section, docs)), ...changelogPages(versions)]);
   const readme = read("README.md");
   const run = JSON.parse(read("site/run.json")) as Recording;
   const logo = inlineLogo(read("docs/assets/logo-dark.svg"));
@@ -320,7 +314,7 @@ export function build(out: string, releases: Release[] | null): string[] {
   const pages: Page[] = [
     { path: "index.html", title: "lol: the coding agent CLI you don't have to watch", description: DESCRIPTION, nav: "home", look: "landing", data: app(latest.release.replace(/^v/, "")), body: home },
     { path: "measured.html", title: "Measured · lol", description: "Startup, first token, memory and size of every lol release, with the budget and the run each number is from.", nav: "", look: "measured", body: measuredPage(history, budgets) },
-    { path: "changelog.html", title: "Changelog · lol", description: "What changed for you in each release of lol, the newest first.", nav: "changelog", look: "docs", body: withList("", { name: "All releases", label: "Releases", items: releaseList(releases ?? []) }, changelog(releases)) },
+    { path: "changelog.html", title: "Changelog · lol", description: "What changed for you in each release of lol, the newest first.", nav: "changelog", look: "docs", body: withList("", { name: "All releases", label: "Releases", items: versionList(versions) }, changelog(versions, links)) },
     { path: "404.html", title: "Not found · lol", description: DESCRIPTION, nav: "", look: "docs", body: `<h1>Not found</h1>
 <p>There is no page at this address. The docs may have what you were looking for:</p>
 ${searchForm(BASE, " data-lost")}
@@ -350,7 +344,6 @@ ${searchForm(BASE, " data-lost")}
 }
 
 if (import.meta.main) {
-  const releases = process.argv.includes("--offline") ? null : await fetchReleases();
   const out = join(import.meta.dir, "dist");
-  console.log(`site: ${build(out, releases).length} pages → ${out}`);
+  console.log(`site: ${build(out, released(loadVersions(), gitTags())).length} pages → ${out}`);
 }

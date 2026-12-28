@@ -33,6 +33,7 @@
 #include "lol/app/startup.hpp"
 #include "lol/app/tool_services.hpp"
 #include "lol/app/toolbox.hpp"
+#include "lol/app/transcript.hpp"
 #include "lol/app/unfinished.hpp"
 #include "lol/app/web_http.hpp"
 #include "lol/app/worktree.hpp"
@@ -54,6 +55,7 @@
 #include "lol/store/sessions.hpp"
 #include "lol/store/typed.hpp"
 #include "lol/store/usage.hpp"
+#include "lol/tools/code_index.hpp"
 #include "lol/tools/fs.hpp"
 #include "lol/tools/mcp/config.hpp"
 #include "lol/tools/mcp/manager.hpp"
@@ -474,7 +476,10 @@ private:
     [[nodiscard]] Earlier earlier_of(const SoFar& run);
     void keep_plan_status();
     // Keeps what main's last request had before the conversation (sent_).
-    void note_sent(const agent::Agent& main, const std::string& model, std::uint64_t stable);
+    void note_sent(const agent::Agent& main, const std::string& model);
+    // A key that lol learned since main was last sent something goes out no more, whatever the
+    // vendor has cached: not in the prompt, nor in what main was told of it.
+    void mask_sent();
     // unfinished() and the todo list as lol.db keeps them, keys scrubbed.
     [[nodiscard]] WorkState work_state();
     // Stores work_state() with the session, and its status when given.
@@ -500,6 +505,14 @@ private:
     void open_scratchpad();
     // Its path; empty when there is none.
     [[nodiscard]] std::filesystem::path scratchpad() const;
+    // What this session's summaries replaced, in the scratchpad; on a resume written again there.
+    void open_transcript();
+    // Main's part of it anew, from lol.db. `with_current`: the stored messages too, which a
+    // compaction is about to replace. Any thread; it blocks on the disk.
+    [[nodiscard]] std::expected<void, std::string> write_transcript(bool with_current);
+    // agent::KeepReplaced, for every compactor.
+    [[nodiscard]] boost::asio::awaitable<std::string> keep_replaced(std::string agent,
+                                                                    provider::Messages replaced);
     // The system prompt for `project` with the environment of the one in use, keys scrubbed.
     [[nodiscard]] std::expected<std::string, Error> system_for(const agent::ProjectContext& project,
                                                                const agent::Environment& env) const;
@@ -508,9 +521,14 @@ private:
     // The project now: its commands read again when their files changed. Any thread.
     [[nodiscard]] std::shared_ptr<const agent::ProjectContext> project();
     // At a run's start: what changed on disk since the last one (instructions, skills, roles,
-    // commands; ~/.lol/config.toml) is read again, and the system prompt replaced only when its
-    // bytes differ. The run's instruction edits are watched from here.
+    // commands; ~/.lol/config.toml) is read again, and system_ replaced only when its bytes
+    // differ.
     void reload_at_run_start();
+    // The same without the config, at a summary of main's, on the pool: the cached part of the
+    // prompt that main goes on behind. Empty when that failed: it stays.
+    [[nodiscard]] boost::asio::awaitable<std::string> system_at_summary();
+    // Main's instruction edits are watched from here.
+    void read_files(bool config);
     // `new_keys`: the config brought keys, so the system prompt is rendered again to mask them.
     void reload_project(bool new_keys);
     // True when a config was read and its keys are known to the scrubber now.
@@ -518,8 +536,8 @@ private:
     // Gate commands, secret env names and search: what tools read on every call, so set only while
     // no subagent works; else at a later run start.
     void apply_tool_settings();
-    // Before each model request of main, off its strand: MCP config, and instruction files edited
-    // during the run as reminders.
+    // Before each model request of main, off its strand: MCP config, and as reminders news_ and
+    // the instruction files edited during the run.
     void at_main_step();
     // The MCP servers again when a file that names them changed. With step_mutex_ held.
     void reload_mcp();
@@ -625,8 +643,9 @@ private:
     // The session's scratchpad (07 § Where): after the lock and the guard, so it goes before
     // either; deleted in the destructor, by the guard when lol dies before that.
     std::optional<config::Scratchpad> scratchpad_;
-    std::int64_t saved_last_id_ = 0; // saved_last_'s row
-    Sent saved_sent_;                // with the stored messages; guarded by db_mutex_
+    std::optional<Transcript> transcript_; // none without a scratchpad
+    std::int64_t saved_last_id_ = 0;       // saved_last_'s row
+    Sent saved_sent_;                      // with the stored messages; guarded by db_mutex_
     // No stored message differs from the one that was sent (a masked key, a picture left out);
     // guarded by db_mutex_.
     bool saved_as_sent_ = true;
@@ -668,6 +687,7 @@ private:
     tools::PathLocks locks_;
     std::unique_ptr<tools::Services> tool_services_;
     std::unique_ptr<tools::mcp::Manager> mcp_;
+    std::unique_ptr<tools::CodeIndex> code_index_; // asks mcp_
     std::vector<std::string> warnings_;
     std::unique_ptr<tools::FileWatch> mcp_watch_; // under step_mutex_
 
@@ -754,9 +774,11 @@ private:
     std::mutex roles_mutex_;       // a spawn on any agent's strand asks
     tools::FileWatch roles_watch_; // under roles_mutex_
     std::mutex step_mutex_;
-    agent::imports::InstructionEdits edits_; // under step_mutex_
-    agent::Environment env_;                 // what system_ was rendered with
-    std::unique_ptr<SkillIndex> skills_;     // reads library_
+    agent::imports::InstructionEdits edits_; // under step_mutex_, and so are:
+    MainKnows knows_;                        // of the run at work
+    std::string news_; // what main's next step tells it of that part; a summary before it need not
+    agent::Environment env_;             // what system_ was rendered with
+    std::unique_ptr<SkillIndex> skills_; // reads library_
     Fanout fanout_;
     std::shared_ptr<RunFacts> facts_; // fanout_'s first sink; the board reads it, too
     std::unique_ptr<agent::StaffBoard> staff_board_;
@@ -812,6 +834,7 @@ private:
     std::atomic<bool> compacted_{false}; // the history shrank: saved_messages_ no longer counts it
     bool tool_settings_due_ = false;     // apply_tool_settings() still has to run
     bool end_saved_ = true;              // the last run's end is in lol.db
+    bool saved_all_ = true;        // the last save fit: lol.db has main's messages; under db_mutex_
     bool resumed_ = false;         // unfinished_ came from lol.db: its run starts with a re-check
     bool cancelled_early_ = false; // cancel() came while the next run was still being prepared
     bool closing_ = false;         // stop_all() ran: no run starts any more

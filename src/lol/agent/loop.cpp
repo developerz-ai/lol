@@ -518,24 +518,50 @@ std::vector<std::string> Agent::collect_news() {
 }
 
 asio::awaitable<std::vector<std::string>>
-Agent::wait_for_news(Hold hold, Since since, std::chrono::steady_clock::time_point until) {
+Agent::wait_for_news(Hold hold,
+                     Since since,
+                     std::chrono::steady_clock::time_point until,
+                     std::function<void()> waits) {
     const auto reminders = services_.tools.reminders(spec_.name);
+    const auto first = since == Since::run ? started_from_ : 0;
+    std::optional<std::chrono::steady_clock::time_point> tell_at; // that the run waits for a merge
+    bool told = false;
 
     for (;;) {
+        const auto merged = reminders ? reminders->merged(first) : std::nullopt;
         // Counted before the look: what ends in between has posted by then.
         const auto agents = services_.inbox ? services_.inbox->expected() : 0;
         const auto tasks =
             reminders && hold != Hold::agents
-                ? reminders->expected(since == Since::run ? started_from_ : 0,
-                                      hold == Hold::all ? tools::Reminders::Work::any
-                                                        : tools::Reminders::Work::that_ends)
+                ? reminders->expected(first,
+                                      hold == Hold::all      ? tools::Reminders::Work::any
+                                      : hold == Hold::merged ? tools::Reminders::Work::merged
+                                                             : tools::Reminders::Work::that_ends)
                 : 0;
         auto news = collect_news();
         if (!news.empty() || cancelled_ || agents + tasks == 0 ||
             std::chrono::steady_clock::now() >= until) {
             co_return news;
         }
-        alarm_->timer.expires_at(until);
+        // Nobody rings when the time of what a merge started is over.
+        auto look_at = merged ? std::min(until, merged->until) : until;
+        if (hold == Hold::merged && merged && agents == 0 && !told) {
+            const auto at = std::chrono::steady_clock::now();
+            tell_at = tell_at.value_or(at + spec_.quiet_wait);
+            if (at < *tell_at) {
+                look_at = std::min(look_at, *tell_at);
+            } else {
+                told = true;
+                services_.observer.on_notice(std::format(
+                    "waiting for {}, {} min at most",
+                    merged->what,
+                    std::chrono::ceil<std::chrono::minutes>(merged->until - at).count()));
+                if (waits) {
+                    waits();
+                }
+            }
+        }
+        alarm_->timer.expires_at(look_at);
         const auto from = now();
         (void)co_await alarm_->timer.async_wait(asio::as_tuple(asio::use_awaitable));
         if (agents == 0) { // an agent at work is the run at work
@@ -549,6 +575,16 @@ bool Agent::awaits(Since since) const {
     return (services_.inbox && services_.inbox->expected() > 0) ||
            (reminders && reminders->expected(since == Since::run ? started_from_ : 0,
                                              tools::Reminders::Work::any) > 0);
+}
+
+asio::awaitable<bool> Agent::landed(std::function<void()> waits) {
+    // Without a merge this is no wait: what came since the turn ended is the next turn's.
+    const auto reminders = services_.tools.reminders(spec_.name);
+    if (!reminders || !reminders->had_merged(started_from_) ||
+        (reminders->empty() && !reminders->merged(started_from_))) {
+        co_return false;
+    }
+    co_return co_await asio::co_spawn(strand_, take_landed(std::move(waits)), asio::use_awaitable);
 }
 
 asio::awaitable<std::expected<void, Failure>> Agent::compact_now() {
@@ -689,6 +725,7 @@ asio::awaitable<std::expected<void, Failure>> Agent::maybe_compact(Why why) {
     density_ = has_reading(history_) ? token_density(history_, prefix_tokens_) : density_;
     // The history is written anew from here on, so all that can go goes.
     PutBack change(history_);
+    const auto whole = history_; // shared, not copied: with what is elided next
     elide_stale(1);
     elide_old_tool_output(history_, elide_hard_ ? 1 : kElideAfterTurns);
     auto after = context_tokens();
@@ -718,13 +755,15 @@ asio::awaitable<std::expected<void, Failure>> Agent::maybe_compact(Why why) {
                                                                 pins,
                                                                 keep,
                                                                 failover_notice(services_.observer),
-                                                                std::move(as_sent));
+                                                                std::move(as_sent),
+                                                                whole);
             if (!done) {
                 if (why == Why::user || cancelled_) {
                     co_return std::unexpected(std::move(done.error()));
                 }
                 // Compaction never ends a run: the pins, the plan and git hold what is dropped.
-                pin_without_summary(history_, pins, keep, done.error().message);
+                co_await services_.compactor->pin_without_summary(
+                    history_, spec_.name, pins, keep, done.error().message, whole);
                 services_.observer.on_notice(
                     std::format("{}: {}; kept the pins and the newest messages",
                                 spec_.name,
@@ -740,21 +779,31 @@ asio::awaitable<std::expected<void, Failure>> Agent::maybe_compact(Why why) {
             elide_old_tool_output(history_, 1);
         }
     }
+    // Here, before the new history stands: behind an Esc that came as the summary did, the await of
+    // rewritten() itself would throw, and nobody would hear that the history is another one.
+    co_await asio::this_coro::reset_cancellation_state(asio::disable_cancellation());
     change.keep();
-    rewritten(before, summarised);
+    co_await rewritten(before, summarised);
     co_return std::expected<void, Failure>{};
 }
 
-void Agent::rewritten(std::int64_t before, bool summarised) {
+asio::awaitable<void> Agent::rewritten(std::int64_t before, bool summarised) {
     const auto after = context_tokens();
     if (summarised) {
         settled_ = after;
         settling_ = true;
         unsent_.clear();             // the summary's pins hold them: read, whatever an Esc does now
         spec_.instructions = rules_; // the next touch of a directory shows its rules again
+        auto system = services_.system ? co_await services_.system() : std::string{};
+        const bool other = !system.empty() && system != spec_.system;
+        if (other) {
+            spec_.system = std::move(system);
+        }
         if (!spec_.next_tail.empty()) {
             spec_.system_tail = std::exchange(spec_.next_tail, {});
             take_tools(); // another prefix; the summary left no thinking that was bound to the old
+        } else if (other) {
+            take_tools();
         }
     }
     repeats_.clear(); // what those calls said may be gone from the history: asking again is no loop
@@ -955,7 +1004,9 @@ asio::awaitable<void> Agent::hand_over() {
         history_, shape, pins, last_exchange_tokens(history_), failover_notice(services_.observer));
     if (done) {
         density_ = density;
-        rewritten(before, true);
+        // As in maybe_compact(): the summary stands already.
+        co_await asio::this_coro::reset_cancellation_state(asio::disable_cancellation());
+        co_await rewritten(before, true);
     }
     services_.hand_over->done(before, std::move(done).transform([&] { return context_tokens(); }));
 }
@@ -1026,7 +1077,8 @@ void Agent::record_call(const provider::ToolCall& call,
         // A command that went to the background has no exit code yet.
         .tool = bash && !code ? std::string("bash (no exit code)") : tool,
         .output = std::move(output),
-        .result = fnv1a(text.substr(timed))});
+        .result = fnv1a(text.substr(timed)),
+        .id = call.id});
 }
 
 asio::awaitable<CallOutcome> Agent::run_one(const provider::ToolCall& call, std::size_t same_tool) {
@@ -1484,6 +1536,30 @@ asio::awaitable<bool> Agent::take_news(Since since, std::chrono::steady_clock::t
     co_return !news.empty();
 }
 
+asio::awaitable<bool> Agent::take_landed(std::function<void()> waits) {
+    std::vector<std::string> later;
+    auto news = co_await news_behind_report(Hold::merged, later, std::move(waits));
+    const bool came = !news.empty();
+    std::ranges::move(news, std::back_inserter(later));
+    if (!later.empty()) {
+        tell(history_, in_one(later));
+    }
+    co_return came;
+}
+
+asio::awaitable<std::vector<std::string>>
+Agent::news_behind_report(Hold hold, std::vector<std::string>& later, std::function<void()> waits) {
+    for (;;) {
+        auto news = co_await wait_for_news(
+            hold, Since::run, std::chrono::steady_clock::time_point::max(), waits);
+        if (news.empty() || !std::ranges::all_of(news, tells_of_a_stop)) {
+            co_return news;
+        }
+        // Nothing to add to the report, and the whole context to send for it: it can wait.
+        std::ranges::move(news, std::back_inserter(later));
+    }
+}
+
 asio::awaitable<std::optional<TurnEnd>> Agent::end_turn(std::string said, Report& report) {
     if (const auto rest = after_written_call(said, tools_); rest) {
         const bool reports = is_final_report(*rest);
@@ -1501,21 +1577,16 @@ asio::awaitable<std::optional<TurnEnd>> Agent::end_turn(std::string said, Report
             co_return std::nullopt;
         }
     }
-    const auto hold = spec_.reported(said)       ? Hold::agents
+    // The final report of a run waits for what its merges started: red there is the run's own work.
+    // Here already, and not only in drive(): the judge then reads the last report, not the one that
+    // came too early.
+    const auto done = spec_.reported == &is_final_report ? Hold::merged : Hold::agents;
+    const auto hold = spec_.reported(said)       ? done
                       : spec_.waits_for_commands ? Hold::all
                                                  : Hold::what_ends;
-    std::vector<std::string> mail;
     std::vector<std::string> later; // goes with the next request, whichever agent makes it
-    for (bool again = true; again;) {
-        mail = co_await wait_for_news(hold, Since::run);
-        again = false;
-        if (is_final_report(said) && std::ranges::all_of(mail, tells_of_a_stop)) {
-            // Nothing to add to the report, and the whole context to send for it: it can wait.
-            again = !mail.empty();
-            std::ranges::move(mail, std::back_inserter(later));
-            mail.clear();
-        }
-    }
+    auto mail = is_final_report(said) ? co_await news_behind_report(hold, later)
+                                      : co_await wait_for_news(hold, Since::run);
     if (mail.empty() && !cancelled_ && said.empty()) {
         // Nothing said is no report: once more, then the provider is to blame.
         if (!std::exchange(asked_empty_, true)) {

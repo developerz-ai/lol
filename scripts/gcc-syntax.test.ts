@@ -2,7 +2,15 @@ import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { CI_GCC, GNU_WARNINGS, refusals, secondGcc, syntaxCommand, units } from './gcc-syntax';
+import {
+  CI_GCC,
+  GNU_WARNINGS,
+  installGcc,
+  refusals,
+  secondGcc,
+  syntaxCommand,
+  units,
+} from './gcc-syntax';
 import { run } from './lib/exec';
 import { fakeRunner } from './lib/fake-runner';
 
@@ -66,20 +74,57 @@ test("the GNU-only warnings are CMake's, for a build with Clang", () => {
   expect(gnu?.split(' ')).toEqual(GNU_WARNINGS);
 });
 
-test('a header takes the flags of a source that reads it; one that nothing built reads is said', () => {
+test('a header takes the flags of a source that reads it; one that nothing reads those of a neighbour', () => {
   const sources = new Map([
     ['src/lol/a.hpp', ''],
     ['src/lol/a.cpp', '#include "lol/a.hpp"\n'],
     ['src/lol/lone.hpp', ''],
   ]);
   const db = new Map([['src/lol/a.cpp', [entry]]]);
-  expect(units(['src/lol/a.hpp', 'src/lol/a.cpp', 'src/lol/lone.hpp'], db, sources)).toEqual({
-    units: [
-      { file: 'src/lol/a.hpp', entry },
-      { file: 'src/lol/a.cpp', entry },
-    ],
-    skipped: ['src/lol/lone.hpp'],
+  const found = units(['src/lol/a.hpp', 'src/lol/a.cpp', 'src/lol/lone.hpp'], db, sources);
+  expect(found.skipped).toEqual([]);
+  expect(found.units.slice(0, 2)).toEqual([
+    { file: 'src/lol/a.hpp', entry },
+    { file: 'src/lol/a.cpp', entry },
+  ]);
+  const lone = found.units[2];
+  expect(lone?.file).toBe('src/lol/lone.hpp');
+  const argv = lone === undefined ? [] : syntaxCommand('g++-16', 16, lone.entry, '/r/h.hpp');
+  expect(argv).toContain('-I/r/src');
+  expect(argv.filter((a) => a.startsWith('/r/'))).toEqual(['/r/h.hpp']); // no source beside it
+});
+
+test("a file made since the last build is read on the nearest neighbour's flags", () => {
+  const of = (file: string, flag: string): [string, (typeof entry)[]] => [
+    file,
+    [{ ...entry, file: `/r/${file}`, command: `g++ ${flag} -c /r/${file}` }],
+  ];
+  const db = new Map([
+    of('src/lol/agent/run.cpp', '-Dagent'),
+    of('src/lol/net/sse.cpp', '-Dnet'),
+    of('src/main.cpp', '-Dtop'),
+    of('tests/e2e/run_test.cpp', '-De2e'),
+    of('tests/net_test.cpp', '-Dtests'),
+  ]);
+  const read = (file: string): string[] =>
+    units([file], db, new Map()).units.flatMap((u) =>
+      syntaxCommand('g++-16', 16, u.entry).slice(6, 8),
+    );
+  expect(read('src/lol/net/new.cpp')).toEqual(['-Dnet', '/r/src/lol/net/new.cpp']);
+  expect(read('src/new.cpp')).toEqual(['-Dtop', '/r/src/new.cpp']);
+  // A directory that has none in the build yet: the one that shares the most of its path.
+  expect(read('src/lol/fresh/new.cpp')).toEqual(['-Dagent', '/r/src/lol/fresh/new.cpp']);
+  expect(read('tests/newdir/new_test.cpp')).toEqual(['-Dtests', '/r/tests/newdir/new_test.cpp']);
+  // Nothing below cmake/ is built, so nobody knows how it would be.
+  expect(units(['cmake/pch.hpp', 'x.cpp'], db, new Map())).toEqual({
+    units: [],
+    skipped: ['cmake/pch.hpp', 'x.cpp'],
   });
+});
+
+test('the line that installs a GCC: not the Clang a Mac builds with', () => {
+  expect(installGcc('darwin')).toBe('brew install gcc@14');
+  expect(installGcc('linux')).toBe('sudo apt-get install -y g++-14');
 });
 
 // The real compiler, on what only CI once refused.

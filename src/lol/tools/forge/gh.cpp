@@ -14,6 +14,7 @@
 #include <cctype>
 #include <charconv>
 #include <format>
+#include <iterator>
 #include <system_error>
 #include <utility>
 
@@ -106,9 +107,21 @@ std::optional<Blame> ForgeState::judged(std::int64_t job) const {
     return it == judged_.end() ? std::nullopt : std::optional{it->second};
 }
 
-bool ForgeState::note_told(const std::string& comment, const std::string& updated) {
+bool ForgeState::note_told(const std::string& what, const std::string& updated) {
     const std::scoped_lock lock(mutex_);
-    return told_.emplace(comment, updated).second;
+    return told_.emplace(what, updated).second;
+}
+
+std::size_t ForgeState::note_red(const std::string& pr_url, const std::string& sha) {
+    const std::scoped_lock lock(mutex_);
+    auto& heads = red_[pr_url];
+    heads.insert(sha);
+    return heads.size();
+}
+
+void ForgeState::note_passed(const std::string& pr_url) {
+    const std::scoped_lock lock(mutex_);
+    red_.erase(pr_url);
 }
 
 void ForgeState::note_conversation(const std::string& pr_url, Conversation comments) {
@@ -153,15 +166,73 @@ std::shared_ptr<WaitHandle> ForgeState::add_wait(std::string id) {
     return h;
 }
 
-std::size_t ForgeState::live_waits() const {
+void ForgeState::note_merging(const std::string& pr_url) {
     const std::scoped_lock lock(mutex_);
-    return static_cast<std::size_t>(
-        std::ranges::count_if(waits_, [](const auto& w) { return !w->done.load(); }));
+    merging_.insert(pr_url);
+}
+
+bool ForgeState::merging(const std::string& pr_url) const {
+    const std::scoped_lock lock(mutex_);
+    return merging_.contains(pr_url);
+}
+
+std::shared_ptr<MergeWatch>
+ForgeState::add_watch(std::string base, Landing landing, std::shared_ptr<void> held) {
+    landing.seen = now();
+    auto watch = std::make_shared<MergeWatch>();
+    watch->base = std::move(base);
+    watch->sha = landing.sha;
+    std::vector<std::shared_ptr<MergeWatch>> taken_over; // they let go outside the lock
+    {
+        const std::scoped_lock lock(mutex_);
+        auto& there = landings_[watch->base];
+        if (std::ranges::contains(there, landing.sha, &Landing::sha)) {
+            return nullptr;
+        }
+        std::erase_if(watches_, [](const auto& w) { return w->done.load(); });
+        const auto after = std::ranges::upper_bound(there, landing.merged, {}, &Landing::merged);
+        const bool newest = after == there.end();
+        there.insert(after, std::move(landing));
+        if (newest) {
+            std::ranges::copy_if(watches_, std::back_inserter(taken_over), [&](const auto& w) {
+                return w->base == watch->base;
+            });
+            watch->hold(std::move(held));
+        }
+        const auto live = [](const auto& w) { return !w->stop && !w->outdone; };
+        if (std::ranges::count_if(watches_, live) >= kMostWatches) {
+            const auto oldest = *std::ranges::find_if(watches_, live);
+            oldest->outdone = true;
+            taken_over.push_back(oldest);
+        }
+        watches_.push_back(watch);
+    }
+    for (const auto& w : taken_over) {
+        w->let_go();
+    }
+    return watch;
+}
+
+std::vector<ForgeState::Landing> ForgeState::newer_than(const MergeWatch& watch) const {
+    const std::scoped_lock lock(mutex_);
+    const auto& there = landings_.at(watch.base);
+    const auto own = std::ranges::find(there, watch.sha, &Landing::sha);
+    return {std::next(own), there.end()};
+}
+
+std::size_t ForgeState::live_waits() const {
+    const auto live = [](const auto& w) { return !w->done.load(); };
+    const std::scoped_lock lock(mutex_);
+    return static_cast<std::size_t>(std::ranges::count_if(waits_, live) +
+                                    std::ranges::count_if(watches_, live));
 }
 
 void ForgeState::stop_waits() noexcept {
     const std::scoped_lock lock(mutex_);
     for (const auto& w : waits_) {
+        w->stop = true;
+    }
+    for (const auto& w : watches_) {
         w->stop = true;
     }
 }

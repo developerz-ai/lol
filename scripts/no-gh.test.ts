@@ -19,6 +19,7 @@ const cases: Record<string, string[]> = {
   'pr-threads': ['1'],
   integrate: ['1'],
   'ci-failures': ['1'],
+  state: [],
 };
 
 test.each(Object.entries(cases))('%s without gh: 75 and the install line', (script, args) => {

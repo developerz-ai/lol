@@ -215,6 +215,23 @@ TEST_CASE("run_rules: goal.md without its request, the same each time", "[agent]
     CHECK(real == run_rules(lol::prompt::Library::builtin()));
 }
 
+TEST_CASE("run_rules: what a /feature run was told of its plan and its diff outlives a summary",
+          "[agent][commands]") {
+    // A summary replaces /feature's prompt and pins these rules, beside a plan that "is right"
+    // where the two disagree: one nobody kept true then beats what the summary knows. Until then
+    // the run has only its own prompt, so both files say it.
+    const auto library = lol::prompt::Library::builtin();
+    const auto pinned = run_rules(library);
+    const auto feature = std::string(library.get("prompts/commands/feature.md").value_or(""));
+    for (const auto& text : {pinned, feature}) {
+        CHECK(text.contains("`works`, `tried_failed`"));
+        CHECK(text.contains("`next_step`"));
+        CHECK(text.contains("read its diff as a stranger"));
+        CHECK_FALSE(text.contains("Gate again")); // the full gate runs once; a cut gets its check
+        CHECK(text.contains("a last pass misses most")); // the pass is each slice's
+    }
+}
+
 TEST_CASE("prepare: a repo feature.md is /lfeature, gets the footer, and /feature stays lol's",
           "[agent][commands]") {
     imports::CommandCatalog cat;

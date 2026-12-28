@@ -1,0 +1,67 @@
+{
+  "download": "Download",
+  "facts": "{width} × {height}",
+  "is": {
+    "drawing": "Drawing {name}",
+    "film": "Video {name}",
+    "image": "Picture {name}",
+    "markdown": "Document {name}",
+    "model": "3D model {name}",
+    "other": "File {name}",
+    "pdf": "PDF {name}",
+    "sound": "Sound {name}",
+    "word": "Word document {name}"
+  },
+  "link": {
+    "close": "Stay here",
+    "open": "Open in a new tab"
+  },
+  "loading": "Loading",
+  "other": {
+    "none": "It has nothing in it.",
+    "words": "This kind of file cannot be shown here."
+  },
+  "page": {
+    "description": "What draws the pictures, documents and models of your servers.",
+    "title": "Viewers",
+    "words": "Pictures, documents, 3D models and videos open in the files window of a terminal. This page only holds what draws them."
+  },
+  "pages": "Page {page} of {of}",
+  "points": "{many} points",
+  "remotePicture": "Picture on the net: {name}",
+  "stop": "Stop the download",
+  "triangles": "{many} triangles",
+  "type": {
+    "archive": "Archive",
+    "code": "Compiled code",
+    "data": "Data",
+    "database": "Database",
+    "document": "Document",
+    "empty": "Empty file",
+    "font": "Font",
+    "image": "Picture",
+    "program": "Program",
+    "sound": "Sound",
+    "text": "Text",
+    "video": "Video"
+  },
+  "why": {
+    "broken": "This file cannot be read. It is damaged, or this browser does not know its kind.",
+    "changed": "The file has changed on the server while it was read.",
+    "locked": "It is locked with a password, so it cannot be shown here.",
+    "missing": "{name}, which it is made of, is not beside it.",
+    "noGraphics": "This browser gives no 3D graphics now. Close other pages that use them, and try again.",
+    "notPlayed": "This browser cannot play it: it does not know how the file is encoded. You can download it.",
+    "oldRelay": "The relay is too old for this: run its install line again, it updates in place. Text works as before.",
+    "oldWord": "Word files from before 2007 (.doc) cannot be shown here. Saved as .docx they can.",
+    "packedModel": "Its shapes are compressed (Draco or KTX2), which cannot be shown here.",
+    "tooBig": "This shows files of up to {most}.",
+    "tooLong": "There is too much in it to show it here: the page would stand still. You can download it.",
+    "tooMuch": "It repeats its shapes so often that the page would stand still. Its text is under “Source”."
+  },
+  "zoom": {
+    "fit": "Show all of it",
+    "larger": "Larger",
+    "smaller": "Smaller"
+  }
+}

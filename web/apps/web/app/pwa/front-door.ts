@@ -8,6 +8,7 @@ import { asset } from '@ultimat3/render';
 import { appAuth } from '../auth/auth';
 import { nobodyCookie } from '../auth/cookie';
 import { DECK_PATH, SIGN_IN_PATH } from '../auth/settings';
+import { withPlays } from '../deck/files/look/play/worker';
 import { WorkerRuleError } from './errors';
 
 const DECK_RULE = '{"p":"^/deck/?$","s":"networkFirst","c":"precache"}';
@@ -47,7 +48,8 @@ export const asInstalled = (manifest: string): string =>
   JSON.stringify({ ...JSON.parse(manifest), start_url: DECK_PATH, icons: appIcons() });
 
 const EDITS: Readonly<Record<string, (text: string) => string>> = {
-  '/sw.js': deckFirst,
+  // And what a film on a server is played through.
+  '/sw.js': (worker) => withPlays(deckFirst(worker)),
   '/manifest.webmanifest': asInstalled,
 };
 

@@ -24,8 +24,17 @@ export interface Nav {
    * is the page that moves on, and a sheet over it stays.
    */
   go(place: Place, how?: { readonly replace?: boolean }): void;
-  /** Opens a sheet over the place, or puts this one where another is. */
-  open(sheet: Sheet): void;
+  /**
+   * Opens a sheet over the place, or puts this one where another is. `late`: it took a while to find
+   * out, and what was opened since stays; also one whose script is on its way, which `sheet` does
+   * not tell yet.
+   */
+  open(sheet: Sheet, how?: { readonly late?: boolean }): void;
+  /**
+   * The sheet that is open has done what it was opened for: loaded again it is to be this one.
+   * What is on the page stays as it is.
+   */
+  settle(sheet: Sheet): void;
   /**
    * `stay`: it was answered, and what comes of it takes its step in the history. It is gone when
    * this returns; a step back comes later, and might take along where one is by then.
@@ -131,10 +140,17 @@ export const createNav = (host: NavHost): Nav & { stop(): void } => {
       const replace = takes(entry) || url === host.location.hash;
       write({ depth: replace ? entry.depth : entry.depth + 1 }, replace, url);
     },
-    open: (next) => {
+    open: (next, how) => {
       const entry = entryOf(host.history.state);
+      if (how?.late === true && entry.sheet !== undefined) return;
       const over = takes(entry);
       write({ depth: over ? entry.depth : entry.depth + 1, sheet: next }, over);
+    },
+    settle: (next) => {
+      const entry = entryOf(host.history.state);
+      if (entry.sheet?.name !== next.name) return;
+      host.history.replaceState({ deck: { ...entry, sheet: next } }, '');
+      at = here();
     },
     close: (how) => {
       const entry = entryOf(host.history.state);

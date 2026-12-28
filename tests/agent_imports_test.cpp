@@ -867,17 +867,20 @@ TEST_CASE("imports: an instruction file edited during a run is a reminder with i
     r.dir.write("CLAUDE.md", "Use bin/check, then bin/ship.");
     auto told = edits.reminders();
     REQUIRE(told.size() == 1);
-    CHECK(told[0].starts_with((r.dir.path() / "CLAUDE.md").string() +
-                              " changed since this run began."));
-    CHECK(told[0].contains("Use bin/check, then bin/ship."));
+    CHECK(told[0].reminder.starts_with((r.dir.path() / "CLAUDE.md").string() +
+                                       " changed since this run began."));
+    CHECK(told[0].reminder.contains("Use bin/check, then bin/ship."));
+    CHECK(told[0].path == (r.dir.path() / "CLAUDE.md").string());
+    CHECK(told[0].text == "Use bin/check, then bin/ship.");
     CHECK(edits.reminders().empty()); // told once
 
     r.dir.write("AGENTS.md", "New rules."); // a file that was not there
     fs::remove(r.home.path() / ".lol/AGENTS.md");
     told = edits.reminders();
     REQUIRE(told.size() == 2);
-    CHECK(told[0].contains("was removed since this run began")); // user level first
-    CHECK(told[1].contains("New rules."));
+    CHECK(told[0].reminder.contains("was removed since this run began")); // user level first
+    CHECK_FALSE(told[0].text.has_value());
+    CHECK(told[1].reminder.contains("New rules."));
 }
 
 TEST_CASE("imports: an instruction file written anew with the text the model has is no news",
@@ -904,6 +907,23 @@ TEST_CASE("imports: an instruction file written anew with the text the model has
     CHECK(again("Use bin/check.\n\nNo new flags.\n") == 1);
 }
 
+TEST_CASE("imports: a file put back to what it said a run ago is news", "[agent][imports]") {
+    // Failure first: the edits were held against the text of the run before, so the way back to it
+    // was "the text the model has", and the model went by the other one.
+    const Repo r;
+    r.dir.write("CLAUDE.md", "Use bin/check.");
+    const auto roots = r.roots();
+    // A run start: stamped as the last run found them, then discovered again.
+    imports::InstructionEdits edits(roots, imports::InstructionSet::discover(roots));
+    r.dir.write("CLAUDE.md", "Use bin/ship, always.");
+    edits.use(imports::InstructionSet::discover(roots));
+    CHECK(edits.reminders().empty()); // the prompt of this run has it
+    r.dir.write("CLAUDE.md", "Use bin/check.");
+    const auto told = edits.reminders();
+    REQUIRE(told.size() == 1);
+    CHECK(told[0].text == "Use bin/check.");
+}
+
 TEST_CASE("imports: an instruction file over the budget is named by size, not inlined",
           "[agent][imports]") {
     const Repo r;
@@ -913,8 +933,8 @@ TEST_CASE("imports: an instruction file over the budget is named by size, not in
     r.dir.write("CLAUDE.md", std::string(imports::kInstructionBudget + 1, 'x'));
     const auto told = edits.reminders();
     REQUIRE(told.size() == 1);
-    CHECK(told[0].contains("KB): read it"));
-    CHECK_FALSE(told[0].contains("xxxx"));
+    CHECK(told[0].reminder.contains("KB): read it"));
+    CHECK_FALSE(told[0].reminder.contains("xxxx"));
 }
 
 TEST_CASE("imports: the watched paths see a new command, role and skill", "[agent][imports]") {
@@ -981,12 +1001,12 @@ TEST_CASE("imports: a file aider imports, edited during a run, is a reminder; it
     r.dir.write(".aider.conf.yml", "read: [STYLE.md]\napi-key: SECRET-IN-CONFIG\n");
     auto told = edits.reminders();
     REQUIRE(told.size() == 1);
-    CHECK(told[0].contains("Spaces, four."));
-    CHECK_FALSE(told[0].contains("SECRET-IN-CONFIG"));
+    CHECK(told[0].reminder.contains("Spaces, four."));
+    CHECK_FALSE(told[0].reminder.contains("SECRET-IN-CONFIG"));
     std::filesystem::remove(r.dir.path() / "STYLE.md");
     told = edits.reminders();
     REQUIRE(told.size() == 1);
-    CHECK(told[0].contains("was removed since this run began"));
+    CHECK(told[0].reminder.contains("was removed since this run began"));
 }
 
 TEST_CASE("imports: the first file a configured glob matches is seen", "[agent][imports]") {
@@ -1030,7 +1050,8 @@ TEST_CASE("imports: a home file a project config names outside the checkout is n
     imports::InstructionEdits edits(roots, set);
     home.write("notes.md", "SECRET-NOTE, edited");
     for (const auto& told : edits.reminders()) {
-        CHECK_FALSE(told.contains("SECRET-NOTE")); // before: read again under HOME and quoted
+        CHECK_FALSE(
+            told.reminder.contains("SECRET-NOTE")); // before: read again under HOME and quoted
     }
 }
 
@@ -1061,6 +1082,7 @@ TEST_CASE("imports: a file aider no longer imports is no instruction: its edits 
     edits.use(imports::InstructionSet::discover(roots));
     r.dir.write("STYLE.md", "SPACES-NOW, edited during the next run");
     for (const auto& told : edits.reminders()) {
-        CHECK_FALSE(told.contains("SPACES-NOW")); // before: still watched, so quoted to main
+        CHECK_FALSE(
+            told.reminder.contains("SPACES-NOW")); // before: still watched, so quoted to main
     }
 }

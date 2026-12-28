@@ -9,8 +9,11 @@ import {
   devGithubFetch,
   devGithubRoute,
 } from '../../dev/github';
+import { captchaKeys, missingCaptchaKey } from '../../shared/captcha';
 import { hubOrigin, isDevelopment } from '../origin';
 import { appAuth } from './auth';
+import { hcaptcha } from './captcha';
+import { HubNotReadyError } from './errors';
 import { type GithubOptions, githubProvider } from './github';
 import { signInRoutes } from './routes';
 import { PROVIDER } from './settings';
@@ -27,12 +30,21 @@ export const githubOptions = (made: boolean): GithubOptions =>
       }
     : { credentials: () => oauthCredentials(PROVIDER, process.env), fetch };
 
+/** `undefined`: nobody is asked. Half a setting is refused here too: a laptop has no boot guard. */
+export function captchaOf(processEnv: Readonly<Record<string, string | undefined>>) {
+  const half = missingCaptchaKey(processEnv);
+  if (half !== undefined) throw new HubNotReadyError({ problems: [half] });
+  const keys = captchaKeys(processEnv);
+  return keys && hcaptcha({ ...keys, host: new URL(hubOrigin).hostname, fetch });
+}
+
 export const authRoutes: readonly Route[] = [
   ...signInRoutes({
     auth: appAuth,
     provider: () => githubProvider(githubOptions(standIn)),
     baseUrl: hubOrigin,
     secret: () => env.SESSION_SECRET,
+    captcha: captchaOf(process.env),
   }),
   ...(standIn ? [devGithubRoute] : []),
 ];

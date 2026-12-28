@@ -107,23 +107,30 @@ lol -p --json "…" </dev/null | jq -e 'select(.t=="done") | .measured | (.verif
 ```
 For the total cost, take `measured.cost_usd` of `done`, which counts a run from before a resume too, or add up the `usage` lines: there is one per model call, with who it was for (an agent, `judge`, `pulse` for progress notes, `lol` for summaries and replies that were cut off). After a `restart`, drop the agent's text since its previous `usage`: that reply was cut off and is asked for again. All event types: [contracts § 6](../idea/15-contracts.md#6---json-events-one-json-object-per-line-stdout).
 
-## Beside a terminal
-`lol -p` takes one task. To watch and steer a lol that runs in a terminal, in tmux on a server say, start it with `LOL_LINK` and a directory:
+## Watch and steer a run
+Start lol with `LOL_LINK` and a directory, and you, or a program, can see from anywhere on that machine where it is, and add to its task:
 ```bash
-tmux new-session -d -s shop 'LOL_LINK=$HOME/.lol/link/shop lol'
+LOL_LINK=~/.lol/link/shop lol -p --max-cost 20 "add discount codes" </dev/null >report.md
 ```
-The terminal works as ever. In the directory are:
+In the directory are:
 
 - `state.json`: where it is now, one small file: `jq -r '.state, .goal, .eta_s' ~/.lol/link/shop/state.json`
 - `events.jsonl`: everything it does, one JSON object per line: `tail -f` it, over ssh too
 - `in`: what you write there is entered, as if typed:
 ```bash
 cd ~/.lol/link/shop
-jq -nc --arg text '/goal average of an empty list crashes' '{t:"line",$text}' > in
-echo '{"t":"answer","picks":[0]}' > in    # when state is "asking": the first option of the one question
-echo '{"t":"esc"}' > in                   # stops the run; the next line goes on with it
+jq -nc --arg text 'no PR, just commit' '{t:"line",$text}' > in   # part of the task from its next step on
+echo '{"t":"esc"}' > in                   # stops the run: lol -p ends with exit 1, and lol -c goes on
 ```
-Any line works: a message, `/clear`, `!git status`, `/exit`. What somebody has begun to type at the terminal stays there. Once lol has left, nobody reads `in`, and a write to it waits: look at the last line of `events.jsonl` first, or use `timeout`. One lol per directory at a time. All fields: [contracts § 14](../idea/15-contracts.md#14-the-link-lol_linkdir).
+`lol -p` takes words and `@<agent> <words>`, no commands. When it has to ask, it still stops with [exit 4](#when-it-needs-you).
+
+A lol in a terminal has the same link: `tmux new-session -d -s shop 'LOL_LINK=$HOME/.lol/link/shop lol'`. There any line works, also `/goal …`, `/clear`, `!git status` or `/exit`, and an answer to its questions:
+```bash
+echo '{"t":"answer","picks":[0]}' > in    # when state is "asking": the first option of the one question
+```
+What somebody has begun to type at the terminal stays there.
+
+Once lol has left, nobody reads `in`, and a write to it waits: look at the last line of `events.jsonl` first, or use `timeout`. One lol per directory at a time. All fields: [contracts § 14](../idea/15-contracts.md#14-the-link-lol_linkdir).
 
 ## Whole scripts
-[Ready-made scripts](recipes.md): a run every night, a pull request per issue, a cost report. On GitHub Actions, one step: [lol in CI](ci.md).
+[Ready-made scripts](recipes.md): a run every night, one that goes on until it is done, a pull request per issue, a cost report. On GitHub Actions, one step: [lol in CI](ci.md).

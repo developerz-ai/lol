@@ -39,8 +39,19 @@ export function Code(props: {
   /** What a screen reader calls it. */
   readonly label: string;
   readonly ref: (element: HTMLElement) => void;
+  /** Marked; past the end of the text it is the last one. */
+  readonly line?: number | undefined;
+  readonly onScroll?: ((event: { readonly currentTarget: HTMLElement }) => void) | undefined;
 }): JSX.Element {
   const lines = createMemo(() => paint(props.text, props.language));
+  const marked = createMemo(() =>
+    props.line === undefined ? undefined : Math.min(props.line, lines().length) - 1,
+  );
+  /** Of its own lines the one that is marked. */
+  const markIn = ({ from, lines: own }: Part): number | undefined => {
+    const at = (marked() ?? -1) - from;
+    return at >= 0 && at < own.length ? at : undefined;
+  };
   /** Without an observer everything is in sight. */
   const isBlind = typeof IntersectionObserver !== 'function';
   /** What a part does when it is about to be seen. */
@@ -71,8 +82,9 @@ export function Code(props: {
     return (
       <span
         class={styles.part}
-        style={{ '--lines': `${part.lines.length}` }}
+        style={{ '--lines': `${part.lines.length}`, '--at': `${markIn(part) ?? 0}` }}
         data-n={numbers}
+        data-marked={markIn(part) === undefined ? undefined : 'true'}
         ref={(element) => {
           if (isBlind) return;
           waiting.set(element, () => setIsSeen(true));
@@ -107,6 +119,7 @@ export function Code(props: {
       }}
       tabindex="0"
       aria-label={props.label}
+      onScroll={(event) => props.onScroll?.(event)}
     >
       <pre class={styles.all}>
         <For each={partsOf(lines())}>{show}</For>

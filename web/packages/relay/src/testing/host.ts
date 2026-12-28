@@ -1,5 +1,5 @@
 // A `BoxHost` that notes what it is asked and says what a test makes it say.
-import type { Box, LinkEvent, Session, SessionState, Vitals } from '@web/protocol';
+import type { Box, FilePart, LinkEvent, Session, SessionState, Vitals } from '@web/protocol';
 import type { Files } from '../box/files';
 import type {
   BoxEnv,
@@ -152,6 +152,12 @@ export class FakeHost implements BoxHost {
     this.note('dirs');
     return [];
   }
+  /** What `files.bytes` answers; a test puts its own here. */
+  part = (_at: number, _length: number): FilePart | Promise<FilePart> => ({
+    bytes: '',
+    size: 0,
+    stamp: '1-0',
+  });
   readonly files: Files = {
     list: async (dir) => {
       this.note('files.list', dir);
@@ -161,9 +167,21 @@ export class FakeHost implements BoxHost {
       this.note('files.changed', dir);
       return { files: [], more: false };
     },
+    find: async (dirs, paths) => {
+      this.note('files.find', dirs, paths);
+      return paths.map(() => null);
+    },
+    names: async (dir) => {
+      this.note('files.names', dir);
+      return { names: [], more: false };
+    },
     read: async (path) => {
       this.note('files.read', path);
       return { text: '', stamp: '0'.repeat(64) };
+    },
+    bytes: async (path, { at, length }) => {
+      this.note('files.bytes', path, at, length);
+      return this.part(at, length);
     },
     write: async (path) => {
       this.note('files.write', path);

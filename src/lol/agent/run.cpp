@@ -15,8 +15,11 @@
 #include <algorithm>
 #include <array>
 #include <charconv>
+#include <filesystem>
 #include <format>
 #include <functional>
+#include <map>
+#include <ranges>
 #include <set>
 
 namespace lol::agent {
@@ -149,6 +152,10 @@ constexpr std::string_view kReportKept =
     "with "
     "the whole report again, as things stand now, from the first change to the last: it takes the "
     "old one's place. If not, end with what is new alone, in a line or two.";
+constexpr std::string_view kWordsCame =
+    "The user typed that while your report was read, and it belongs to the goal. Do it, then end "
+    "with the whole report again, as things stand now, from the first change to the last: it takes "
+    "the old one's place.";
 constexpr std::string_view kAnswerKept = "Your answer is kept: add only what was missing.";
 
 // A question is sent back this often: another look rarely makes a good answer better, and the
@@ -391,6 +398,175 @@ std::size_t keep_proofs(CommandLog& log, const Pins& pins, const Verdict& verdic
     return fresh;
 }
 
+// Does `line` run the whole of `gate`, and not a part of it (`bin/check src/a.cpp`)? One it does
+// not know (`timeout 9m bin/check`) costs a round; one wrongly taken for it would hide old proofs.
+bool runs_whole(std::string_view line, std::string_view gate) {
+    for (auto at = line.find(gate); at != line.npos; at = line.find(gate, at + 1)) {
+        const auto head = line.substr(0, at);
+        const auto before = head.substr(0, head.find_last_not_of(' ') + 1);
+        const auto after = line.substr(at + gate.size());
+        const auto next = after.substr(std::min(after.find_first_not_of(' '), after.size()));
+        const bool starts = before.empty() || before.ends_with("&&") || before.ends_with(';') ||
+                            before.ends_with('(') || before == "heavy" ||
+                            before.ends_with(" heavy");
+        const bool ends = next.empty() || (next != after && next.starts_with("2>")) ||
+                          std::string_view("|&;>)").contains(next.front());
+        if (starts && ends) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Did the command pass, and all that its exit code hides? `bin/check | tail` ends with 0 however
+// the gate went; the bash tool then says how each part ended (15 § 3), as `[exit codes of the pipe:
+// 2 0]` or `[exit codes: npm 1 | tail 0; git -]`. Which part is the check is app's to read; here
+// any that is red will do, as one too many (a `grep` without a match) costs a round at most.
+bool passed(const CommandRecord& call) {
+    if (call.tool != "bash" || call.exit_code != 0) {
+        return false;
+    }
+    const std::string_view output = call.output;
+    const auto row = output.substr(std::min(output.rfind("[exit codes"), output.size()));
+    return std::ranges::none_of(
+        row.substr(0, row.find(']')) | std::views::split(' '), [](auto part) {
+            const std::string_view word(part);
+            int code = 0;
+            const auto [end, ec] = std::from_chars(word.data(), word.data() + word.size(), code);
+            const auto behind = word.substr(static_cast<std::size_t>(end - word.data()));
+            return ec == std::errc{} && code != 0 && (behind.empty() || behind == ";");
+        });
+}
+
+constexpr std::string_view kOldProofs = "These proofs are older than the last merge (#";
+
+// Beside a `met`: a PR can break what one before it proved, and a proof counts for the whole run.
+// The first merge after a proof is as a rule that of the PR it was made on, whose head held its
+// base's tip: it brings nothing the proof had not seen. So the items whose command last passed
+// before two or more of the run's merges, as one gap; none when the gate of one of these PRs passed
+// after them all. A later pass counts when it is one of `saw` (saw_merges()). Only commands: what a
+// page, a file or GitHub (`gh`) showed is no check that a merge turns red. And only this run's: the
+// log keeps those of the session's goals before it.
+std::optional<std::string>
+old_proofs(const CommandLog& log, std::vector<PrEntry> prs, const std::set<std::uint64_t>& saw) {
+    std::erase_if(prs, [](const PrEntry& pr) { return pr.state != "merged"; });
+    const auto merges_since = [&prs](std::chrono::steady_clock::time_point at) {
+        return std::ranges::count_if(prs, [at](const PrEntry& pr) { return pr.merged_here >= at; });
+    };
+    auto old = log.proofs();
+    std::erase_if(old, [&](const ProofRecord& p) {
+        return p.call.seq <= log.earlier() || p.call.tool != "bash" ||
+               p.call.command.starts_with("gh ") || merges_since(p.call.at) < 2;
+    });
+    if (old.empty()) {
+        return std::nullopt;
+    }
+    for (const auto& call : log.last(CommandLog::kRecordsKept)) {
+        const auto merges = merges_since(call.at);
+        if (merges >= 2 || !passed(call) || !saw.contains(call.seq)) {
+            continue;
+        }
+        if (merges == 0 && std::ranges::any_of(prs, [&](const PrEntry& pr) {
+                return !pr.gate_cmd.empty() && runs_whole(call.command, pr.gate_cmd);
+            })) {
+            return std::nullopt;
+        }
+        std::erase_if(old, [&](const ProofRecord& p) { return p.call.command == call.command; });
+    }
+    if (old.empty()) {
+        return std::nullopt;
+    }
+    const auto& last = *std::ranges::max_element(prs, {}, &PrEntry::merged_here);
+    std::string items;
+    for (const auto& p : old) {
+        items += std::format("{}{}: `{}`",
+                             items.empty() ? "" : "; ",
+                             opening(p.item, 120),
+                             opening(p.call.command, 200));
+    }
+    // The first one's base: a stacked PR names the branch below it, which is gone by now.
+    const auto& base = prs.front().base;
+    return std::format("{}{}): {}. Run them again on {}, up to date, and report; one that cannot "
+                       "run any more you name in the report.",
+                       kOldProofs,
+                       last.number,
+                       items,
+                       base.empty() ? "the default branch" : base);
+}
+
+// The commit that merging `pr` made, as the call that merged it was told; empty: not known.
+std::string merge_commit(const std::vector<CommandRecord>& calls, int pr) {
+    const auto merged = std::format("PR #{} merged", pr);
+    constexpr std::string_view kSha = ": merge sha ";
+    std::string sha;
+    for (const auto& call : calls) {
+        const auto at = call.output.find(kSha);
+        if (call.tool == "pr_write" && call.output.starts_with(merged) && at != call.output.npos) {
+            const auto from = at + kSha.size();
+            sha = call.output.substr(from, call.output.find(' ', from) - from);
+        }
+    }
+    return sha.find_first_not_of("0123456789abcdef") == sha.npos ? sha : std::string();
+}
+
+// The commits a checkout has to have for what ran in it at `at` to have seen the merges before
+// that: the last one into each branch, which holds those before it there. One of them empty: not
+// known.
+std::vector<std::string> merged_before(std::chrono::steady_clock::time_point at,
+                                       const std::vector<PrEntry>& prs,
+                                       const std::vector<CommandRecord>& calls) {
+    std::map<std::string, PrEntry> last; // by branch
+    for (const auto& pr : prs) {
+        // One from before this lol began came before all it ran.
+        if (pr.state == "merged" && pr.merged_here < at &&
+            pr.merged_here > last[pr.base].merged_here) {
+            last[pr.base] = pr;
+        }
+    }
+    std::vector<std::string> out;
+    for (const auto& [base, pr] : last) {
+        if (pr.number != 0) {
+            out.push_back(merge_commit(calls, pr.number)); // empty: merged elsewhere, or not said
+        }
+    }
+    return out;
+}
+
+// GitHub merges, and not this checkout, so a check that ran later need not have seen it. These
+// calls (CommandRecord::seq) did: the files each ran on are what its checkout holds now, and that
+// has what was merged before it. One of which that is not known costs a round, and never hides an
+// old proof.
+boost::asio::awaitable<std::set<std::uint64_t>> saw_merges(EvidenceCollector& git,
+                                                           const CommandLog& log,
+                                                           const std::vector<PrEntry>& prs,
+                                                           const std::vector<CheckFact>& checks) {
+    const auto calls = log.last(CommandLog::kRecordsKept);
+    std::set<std::uint64_t> out;
+    std::map<std::pair<std::filesystem::path, std::vector<std::string>>, bool> has;
+    for (const auto& check : checks) {
+        const auto call =
+            std::ranges::find_if(calls.rbegin(), calls.rend(), [&check](const CommandRecord& c) {
+                return CallRef{.agent = c.agent, .id = c.id} == check.call;
+            });
+        if (check.tree != CheckFact::Tree::same || check.top.empty() || call == calls.rend() ||
+            call->command != check.command) {
+            continue;
+        }
+        auto commits = merged_before(call->at, prs, calls);
+        if (commits.empty() || std::ranges::contains(commits, std::string())) {
+            continue;
+        }
+        const auto [it, first] = has.try_emplace({check.top, std::move(commits)}, false);
+        if (first) {
+            it->second = co_await git.has_commits(check.top, it->first.second);
+        }
+        if (it->second) {
+            out.insert(call->seq);
+        }
+    }
+    co_return out;
+}
+
 } // namespace
 
 void Watchdog::close(Sample now, std::size_t items) {
@@ -452,6 +628,10 @@ drive(Agent& agent, Goal& goal, std::string prompt, Judging* judging, Observer& 
     std::vector<std::string> sent_back;
     std::vector<LeftOpen> open;          // what without_wishes() took out, over all rounds
     std::set<std::uint64_t> asked_about; // change_key() of each test the run bent
+    // Once a run, whatever comes of it. After a resume the gaps it goes on from say so, unless
+    // another round came between.
+    bool old_proofs_asked = std::ranges::any_of(
+        goal.pins().gaps, [](const std::string& gap) { return gap.starts_with(kOldProofs); });
     int still = 0; // rounds in a row in which nothing landed: no change, proof, PR or plan step
     std::optional<std::uint64_t> last_landed;
     const auto sample = [judging, &agent] {
@@ -608,8 +788,64 @@ drive(Agent& agent, Goal& goal, std::string prompt, Judging* judging, Observer& 
         if (const auto fresh = keep_proofs(judging->commands, pins, verdict); fresh > 0) {
             watchdog->close(sample(), fresh);
         }
+        if (verdict.met && judging->user_waits && judging->user_waits()) {
+            // This verdict is not of what they typed: main does that first, and is judged anew.
+            if (co_await agent.news(Agent::Since::session, std::chrono::milliseconds{0})) {
+                if (!end.stopped) {
+                    report.stands();
+                }
+                prompt = kWordsCame;
+                continue;
+            }
+        }
+        std::optional<std::string> old;
+        if (verdict.met && !old_proofs_asked) {
+            const auto prs = judging->evidence.own_prs();
+            old = old_proofs(judging->commands, prs, {});
+            if (old) { // git is asked only then
+                const auto saw = co_await on_behalf(
+                    agent, saw_merges(judging->evidence, judging->commands, prs, evidence.checks));
+                if (agent.cancelled()) {
+                    co_return cancelled();
+                }
+                old = old_proofs(judging->commands, prs, saw.value_or(std::set<std::uint64_t>{}));
+            }
+        }
+        if (verdict.met && !old) {
+            // Before anybody hears that the run is done: what it merged may turn its base red.
+            if (co_await agent.landed([&observer] {
+                    observer.on_judge(Verdict{.met = false, .gaps = {}, .wait = true});
+                })) {
+                if (!end.stopped) {
+                    report.stands();
+                }
+                prompt.clear();
+                continue;
+            }
+            if (agent.cancelled()) {
+                co_return cancelled();
+            }
+        }
+        if (old) {
+            verdict = Verdict{.met = false,
+                              .gaps = {*old},
+                              .progress = true,
+                              .progress_said = true,
+                              .wait = false};
+        }
         observer.on_judge(verdict);
         result.verdicts.push_back(verdict);
+        if (old) {
+            // The judge was content: this round is none of the ladder's, and the judge is not told
+            // of it as a gap of its own, or it would hold the run to a command that is gone.
+            old_proofs_asked = true;
+            goal.set_gaps(verdict.gaps);
+            if (!end.stopped) {
+                report.stands();
+            }
+            prompt = std::format("{}{}{}", gaps_turn(verdict.gaps), kUserWins, kReportKept);
+            continue;
+        }
         if (verdict.met) {
             result.report = with_all_sections(report.said()) + report.owed() + left_open(open);
             result.status = RunResult::Status::met;

@@ -39,6 +39,18 @@ unitTest('the development key signs nothing in a deployment, in neither place', 
   );
 });
 
+unitTest(
+  'one of hCaptcha’s keys without the other does not start, and says which is missing',
+  async () => {
+    const [site, secret] = [{ HCAPTCHA_SITE_KEY: 'site' }, { HCAPTCHA_SECRET: 'a word' }];
+    expect(await problemsOf({ ...GOOD, ...site })).toContain('HCAPTCHA_SECRET is missing');
+    const problems = await problemsOf({ ...GOOD, ...secret });
+    expect(problems).toContain('HCAPTCHA_SITE_KEY is missing');
+    expect(problems).not.toContain('a word');
+    expect(await problemsOf({ ...GOOD, ...site, ...secret })).toBe('starts');
+  },
+);
+
 unitTest('an environment nobody named is a deployed one', async () => {
   const { ULTIMATE_ENV: _, ...unnamed } = GOOD;
   expect(await problemsOf({ ...unnamed, SESSION_SECRET: '' })).toContain('SESSION_SECRET');

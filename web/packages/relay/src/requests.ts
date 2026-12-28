@@ -1,6 +1,14 @@
 // What a page may send, checked before anything looks at it. Unknown keys are dropped.
 import { t } from '@ultimat3/schema';
-import { type Call, type Input, MAX_FILE_BYTES } from '@web/protocol';
+import {
+  type Call,
+  type Input,
+  MAX_FILE_BYTES,
+  MAX_LOOK_BYTES,
+  MAX_PART_BYTES,
+  MOST_FIND_DIRS,
+  MOST_FIND_PATHS,
+} from '@web/protocol';
 import { refuse } from './problem';
 
 const id = t.string.min(1).max(200);
@@ -66,7 +74,23 @@ const SHAPES: { readonly [C in Call]: unknown } = {
   }),
   'files.list': t.object({ box: id, dir: path }),
   'files.changed': t.object({ box: id, dir: path }),
+  'files.find': t.object({
+    box: id,
+    dirs: t.array(path, { max: MOST_FIND_DIRS }),
+    paths: t.array(path, { max: MOST_FIND_PATHS }),
+  }),
+  'files.names': t.object({ box: id, dir: path }),
   'files.read': t.object({ box: id, path }),
+  'files.bytes': t.object({
+    box: id,
+    path,
+    at: t.number.int().min(0).max(MAX_LOOK_BYTES),
+    length: t.number.int().min(0).max(MAX_PART_BYTES),
+    stamp: t.string
+      .max(100)
+      .pattern(/^[\d.-]+$/)
+      .optional(),
+  }),
   'files.write': t.object({
     box: id,
     path,

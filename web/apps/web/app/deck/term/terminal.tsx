@@ -165,6 +165,25 @@ export function Terminal(props: TerminalProps): JSX.Element {
     },
     copy,
     visit: (link) => void askLink(nav, link),
+    paths: {
+      // Where the shell is by now, and where the task works that it stands beside.
+      dirs: () => {
+        const here = deck.session(session);
+        const task = here?.beside ? deck.session(here.beside) : undefined;
+        return [...new Set([here?.dir, task?.dir].filter((dir): dir is string => Boolean(dir)))];
+      },
+      find: async (dirs, paths) => {
+        const box = deck.session(session)?.box;
+        return box === undefined ? [] : deck.call(box, 'files.find', { box, dirs, paths });
+      },
+      open: (found, line) => {
+        const here = deck.session(session);
+        if (here === undefined || !props.shown) return;
+        const { box, dir } = here;
+        const at = { ...found, line };
+        nav.open({ name: 'files', box, of: session, dir: dir || found.root, at }, { late: true });
+      },
+    },
   };
   // From here on it is ours, also what happens before it is seen.
   live?.give(owner);

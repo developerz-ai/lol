@@ -17,6 +17,7 @@ import {
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { run } from './lib/exec';
+import { TIDY_MAJOR } from './lib/llvm';
 import { jobBody, jobIds, parseLegs } from './lib/workflow';
 
 const root = join(import.meta.dir, '..');
@@ -178,7 +179,12 @@ describe('ci/llvm-apt.sh', () => {
   const suite = 'llvm-toolchain-noble-22';
 
   /** `keys`: the primary keys in what apt.llvm.org sends; `sources`: files there before. */
-  async function add(keys: readonly string[], sources: Record<string, string> = {}, etc = '') {
+  async function add(
+    keys: readonly string[],
+    sources: Record<string, string> = {},
+    etc = '',
+    curl = '',
+  ) {
     const dir = etc || mkdtempSync(join(scratch, 'llvm-'));
     mkdirSync(join(dir, 'sources.list.d'), { recursive: true });
     for (const [name, text] of Object.entries(sources))
@@ -186,7 +192,7 @@ describe('ci/llvm-apt.sh', () => {
     writeFileSync(join(dir, 'os-release'), 'VERSION_CODENAME=noble\n');
     const f = fakes({
       sudo: 'exec "$@"',
-      curl: `for to; do :; done; printf '%s\\n' ${keys.join(' ')} > "$to"`,
+      curl: `${curl}\nfor to; do :; done; printf '%s\\n' ${keys.join(' ')} > "$to"`,
       // The colon records of each key: a primary one and its subkey.
       gpg: `for file; do :; done; while read -r k; do printf 'pub:::\\nfpr:::::::::%s:\\nsub:::\\nfpr:::::::::SUB:\\n' "$k"; done < "$file"`,
     });
@@ -212,6 +218,12 @@ describe('ci/llvm-apt.sh', () => {
     // Not when somebody put a second key beside it since.
     writeFileSync(join(first.dir, 'keyrings/lol-llvm.asc'), `${pinned}\nOTHER\n`);
     expect((await add([pinned], {}, first.dir)).fetched).toBe(true);
+  });
+
+  test('a suite that is not there adds nothing: apt would fail on it from then on', async () => {
+    const r = await add([pinned], {}, '', 'case "$*" in */Release*) exit 22 ;; esac');
+    expect({ code: r.code, list: r.list }).toEqual({ code: 1, list: undefined });
+    expect(r.stderr).toContain(`no ${suite}: nothing added`);
   });
 
   test('another key, or a second one beside the pinned, adds nothing', async () => {
@@ -241,6 +253,73 @@ describe('ci/llvm-apt.sh', () => {
         code: 0,
       });
   });
+});
+
+describe("bin/setup installs CI's clang-tidy on Ubuntu (#208)", () => {
+  const update = 'apt-get update';
+  const install = `apt-get install -y clang-tidy-${TIDY_MAJOR}`;
+
+  /** A box without it; `fail` breaks the command that begins so. */
+  function box({ id = 'ubuntu', password = false, fail = '' } = {}) {
+    const dir = mkdtempSync(join(scratch, 'tidy-'));
+    writeFileSync(join(dir, 'os-release'), `ID=${id}\nVERSION_CODENAME=noble\n`);
+    const tidy = `[ -f '${dir}/installed' ] && echo 'LLVM version ${TIDY_MAJOR}.1.0' || echo 'LLVM version 19.1.1'`;
+    const f = fakes({
+      sudo: `[ "$1" = -n ] && exit ${password ? 1 : 0}\nexec "$@"`,
+      curl: `for to; do :; done; echo key > "$to"`,
+      gpg: `printf 'pub:::\\nfpr:::::::::%s:\\n' ${fail === 'ci/llvm-apt.sh' ? 'OTHER' : '6084F3CF814B57C1CF12EFD515CF4D18AF4F7421'}`,
+      'apt-get': `case "apt-get $*" in
+  '${fail}') exit 100 ;;
+  '${install}') ${fail === 'tidy_ok' ? ':' : `: > '${dir}/installed'`} ;;
+esac`,
+      [`clang-tidy-${TIDY_MAJOR}`]: `[ -f '${dir}/installed' ] || exit 127\n${tidy}`,
+      'clang-tidy': tidy,
+    });
+    const env = {
+      PATH: `${f.dir}:${process.env['PATH']}`,
+      APT_ETC_DIR: dir,
+      OS_RELEASE: join(dir, 'os-release'),
+    };
+    const setup = 'set -euo pipefail; source bin/lib.sh; need_tidy; echo ready';
+    return {
+      setup: () => run(['bash', '-c', setup, 'bin/setup'], { cwd: root, env }),
+      asked: () => f.calls().filter((c) => /^(apt-get|curl|sudo) /.test(c)),
+    };
+  }
+
+  test('once: with it there, neither apt nor sudo is called', async () => {
+    const b = box();
+    expect(await b.setup()).toMatchObject({ code: 0, stdout: 'ready\n' });
+    const asked = b.asked();
+    expect(asked.filter((c) => c.startsWith('apt-get'))).toEqual([update, install]);
+    expect(await b.setup()).toMatchObject({ code: 0, stdout: 'ready\n', stderr: '' });
+    expect(b.asked()).toEqual(asked);
+  });
+
+  test.each(['ci/llvm-apt.sh', update, install, 'tidy_ok'])(
+    '%s fails: named, 75, and nothing after it',
+    async (fail) => {
+      const b = box({ fail });
+      const r = await b.setup();
+      expect(r).toMatchObject({ code: 75, stdout: '' });
+      expect(r.stderr).toMatch(new RegExp(`^bin/setup: no clang-tidy .*${fail}.* failed`, 'm'));
+      const steps = ['ci/llvm-apt.sh', update, install, 'tidy_ok'].indexOf(fail);
+      expect(b.asked().filter((c) => c.startsWith('apt-get'))).toHaveLength(Math.min(steps, 2));
+    },
+  );
+
+  test.each([{ id: 'debian' }, { password: true }])(
+    'a note with the commands, and nothing touched, for %j',
+    async (on) => {
+      const b = box(on);
+      const r = await b.setup();
+      expect(r).toMatchObject({ code: 0, stdout: 'ready\n' });
+      expect(r.stderr).toContain(
+        `ci/llvm-apt.sh ${TIDY_MAJOR} && sudo ${update} && sudo ${install}`,
+      );
+      expect(b.asked().filter((c) => c !== 'sudo -n true')).toEqual([]);
+    },
+  );
 });
 
 describe('the nightly reaches someone (CI7)', () => {
@@ -668,12 +747,41 @@ esac`,
     return { ...r, calls: f.calls() };
   }
 
+  /** A tagged commit that breaks something, with what its version's file says of it. */
+  async function breaking(version: string, text: string, ...message: string[]): Promise<void> {
+    writeFileSync(
+      join(repo, `docs/changelog/${version}.md`),
+      `# ${version}\n\n2027-01-02\n\n${text}\n`,
+    );
+    await git('add', '.');
+    await git('commit', '-q', ...message);
+    await git('tag', '-a', `v${version}`, '-m', version);
+  }
+
   test('setup', async () => {
-    mkdirSync(repo);
+    mkdirSync(join(repo, 'docs/changelog'), { recursive: true });
     await git('init', '-q', '-b', 'main');
-    await git('commit', '-q', '--allow-empty', '-m', 'one');
+    for (const version of ['1.2.0', '1.4.0'])
+      writeFileSync(
+        join(repo, `docs/changelog/${version}.md`),
+        `# ${version}\n\n2027-01-02\n\nNews.\n`,
+      );
+    await git('add', '.');
+    await git('commit', '-q', '-m', 'one');
     await git('tag', '-a', 'v1.2.0', '-m', 'v1.2.0');
+    await git('tag', '-a', 'v1.5.0', '-m', 'v1.5.0'); // nobody wrote what it changes
     await git('tag', '-a', 'v1.4.0-rc.2', '-m', 'v1.4.0-rc.2');
+    await breaking('1.6.0', 'News.', '-m', 'feat(cli)!: --old is gone');
+    await breaking(
+      '1.7.0',
+      'News.\n\n**Breaking:** late.',
+      '-m',
+      'fix: a',
+      '-m',
+      'BREAKING CHANGE: b',
+    );
+    await breaking('1.8.0', '**Breaking:** `--old` is gone.', '-m', 'feat!: c');
+    await breaking('1.9.0', 'News.', '-m', 'docs: how to title', '-m', 'Such as\nfeat!: drop x\n');
     await git('tag', 'v1.2.1'); // lightweight
     await git('tag', '-a', 'v1.2', '-m', 'bad version');
     await git('checkout', '-q', '-b', 'side');
@@ -695,6 +803,7 @@ esac`,
       ['v1.2', '6 completed success', 'no', 'not a version'],
       ['v1.2.1', '6 completed success', 'no', 'not an annotated tag'],
       ['v1.3.0', '6 completed success', 'no', 'is not on main'],
+      ['v1.5.0', '6 completed success', 'no', 'has no docs/changelog/1.5.0.md: write what'],
       ['v1.2.0', '6 completed failure', 'no', "is 'failure'"],
       ['v1.2.0', '6 in_progress ', 'no', "is 'in_progress'"],
       ['v1.2.0', '', 'no', "is 'not run'"],
@@ -711,6 +820,24 @@ esac`,
       });
       expect(r.stderr).toContain(reason);
     }
+  });
+
+  test('a break since the last release has to open the notes', async () => {
+    for (const [tag, subject] of [
+      ['v1.6.0', 'feat(cli)!: --old is gone'],
+      ['v1.7.0', 'fix: a'],
+    ] as const) {
+      const r = await preflight(tag, '6 completed success', 'no');
+      expect({ tag, code: r.code }).toEqual({ tag, code: 1 });
+      expect(r.stderr).toContain(`does not open with "**Breaking:** …"`);
+      expect(r.stderr).toContain(subject);
+    }
+    // Opened with it, or no break: a line of a body that looks like such a subject.
+    for (const tag of ['v1.8.0', 'v1.9.0'])
+      expect({ tag, err: (await preflight(tag, '6 completed success', 'no')).stderr }).toEqual({
+        tag,
+        err: '',
+      });
   });
 
   // Failure first: with v1.13.0-rc.1 out, v1.12.0 was published, then its `verify` updated to the rc.
@@ -868,9 +995,30 @@ esac`,
     expect(major).toContain(
       'gh release edit "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --latest',
     );
+  });
+
+  // The site shows a version once it has a tag (site/build.ts): the push that brought its file is too
+  // early, and a release made with github.token starts no workflow by itself.
+  test('release.yml rebuilds the site once the release is out, from a checkout with its tag', () => {
+    type Step = { name?: string; run?: string; uses?: string; with?: Record<string, unknown> };
+    type Jobs = { jobs: Record<string, { permissions?: Record<string, string>; steps: Step[] }> };
+    const { publish } = (Bun.YAML.parse(release) as Jobs).jobs;
+    const runs = publish?.steps.map((s) => s.run ?? '') ?? [];
+    const created = runs.findIndex((s) => s.includes('gh release create "$GITHUB_REF_NAME"'));
+    const rebuilt = runs.findIndex((s) => s.startsWith('gh workflow run pages.yml '));
+    expect(created).toBeGreaterThan(-1);
+    expect(rebuilt).toBeGreaterThan(created);
+    expect(runs[rebuilt]).toEndWith('--ref main');
+    expect(publish?.permissions).toMatchObject({ actions: 'write' }); // a dispatch needs it
     expect(step(jobBody(release, 'publish'), 'Rebuild the site (changelog)')).toContain(
       'continue-on-error: true',
     );
+
+    const pages = read('.github/workflows/pages.yml');
+    expect(pages).toMatch(/^ {2}workflow_dispatch:$/m);
+    const { build } = (Bun.YAML.parse(pages) as Jobs).jobs;
+    const checkout = build?.steps.find((s) => s.uses?.startsWith('actions/checkout@'));
+    expect(checkout?.with).toMatchObject({ 'fetch-tags': true });
   });
 
   test('release.yml: every target is built, tried by the old lol and verified', () => {

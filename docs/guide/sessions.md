@@ -12,9 +12,11 @@ lol --resume=id:83   # exactly session 83, as a stopped run prints it
 ```
  /resume  ❯
  ▸ 1  just now      /goal average of an empty lis…  done · 58.3k tok
-   2  2 min ago     /goal add discount codes and…   paused · 84.4k tok
+   2  2 min ago     /goal add discount codes and…   paused · 7/12 · 1.2M tok · PRs 2/3 · 101-discount-codes
    3  5 min ago     deploy the docs site            stopped: needs input · 7.1k tok
 ```
+Behind the state: how far its todo list got, its tokens and, for an unfinished run, its pull requests (merged / all) and its plan.
+
 `/resume` does the same inside lol, without the session you are in. A number after `-r` is always a session from that list, never the start of a task.
 
 - A goal that was cut off goes on by itself, from the last finished step. It first checks what has changed in the project since. After a plain line, lol waits for your next one.

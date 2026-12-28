@@ -118,8 +118,10 @@ test(
     expect(first.some((code) => code.includes(notices))).toBe(false);
     expect([...later].some((url) => codeAt(url).includes(notices))).toBe(true);
     const bytes = first.reduce((sum, code) => sum + Bun.gzipSync(code).length, 0);
-    // Up to 100 kB, because the kit is the owner's wish and has its price. Measured: 87 kB on
-    // 2026-12-25, with its menus, dialogs, notices and fields after the page (`parts/later.ts`).
+    // Up to 100 kB, because the kit is the owner's wish and has its price. Measured: 95 kB on
+    // 2026-12-28, with its menus, dialogs, notices and fields after the page (`parts/later.ts`).
+    // Props spread onto an element cost 2 kB here, also in a script that is loaded later, and props
+    // spread onto a component beside others 2 kB more: Solid's own code for both is in this part.
     expect(bytes).toBeLessThan(100_000);
     expect(bytes).toBeGreaterThan(40_000);
   },

@@ -1,0 +1,40 @@
+status: ok
+summary: 17 references within 1 hop (8 certain, 9 uncertain); 1 unexplained use of the name
+index: epoch 14 · pending 0 files
+
+subject: method lol::agent::PrLedger::upsert (src/lol/agent/pr_ledger.hpp:67) #818469
+
+src/lol/app/run_facts.cpp
+  1 calls  method lol::app::RunFacts::prs_answered (src/lol/app/run_facts.cpp:422) #1b79f3  at line 434
+  1 calls  method lol::app::RunFacts::on_tool_result (src/lol/app/run_facts.cpp:514) #dcc5e2  at line 534
+  1 calls  method lol::app::RunFacts::task_ended (src/lol/app/run_facts.cpp:657) #c6c0f0  at line 688
+  1 calls  method lol::app::RunFacts::on_mail (src/lol/app/run_facts.cpp:1009) #d2bab9  at line 1028
+
+tests/agent_pr_ledger_test.cpp
+  1 calls  function ledger: upsert merges what each tool saw, and a merge is announced once (tests/agent_pr_ledger_test.cpp:16) #07ed5d  at lines 21, 23, 24, 25, 26, +4 more
+  1 calls  function ledger: agents on several threads write and read it at once (tests/agent_pr_ledger_test.cpp:191) #deb271  at lines 207, 210, 213
+  1 calls  function ledger: a CI verdict is of the head it was read on; a new head has none yet (tests/agent_pr_ledger_test.cpp:235) #983a66  at lines 238, 239, 241, 242, 245
+
+tests/app_run_facts_test.cpp
+  1 calls  function run facts: a review is of the head it started on, not of a later push (tests/app_run_facts_test.cpp:333) #630d56  at line 342
+
+tests/agent_compact_test.cpp
+  1 calls_candidate  function pins: the plan, what is done and the PRs, read again at every compaction (tests/agent_compact_test.cpp:900) #2f6353 (candidate 1 of 1)  at line 910
+
+tests/agent_hive_test.cpp
+  1 calls_candidate  function hive: a worker has no part in what a namesake landed before it (tests/agent_hive_test.cpp:2344) #ae623b (candidate 1 of 1)  at line 2349
+
+tests/agent_run_test.cpp
+  1 calls_candidate  function run: stopped by hand, it leaves the last whole report and not the older ones (tests/agent_run_test.cpp:256) #96f95c (candidate 1 of 1)  at line 275
+  1 calls_candidate  function run: a big change is shown by its size and the run's PRs, and needs no review (tests/agent_run_test.cpp:620) #e0bb89 (candidate 1 of 1)  at line 624
+  1 calls_candidate  function land (tests/agent_run_test.cpp:701) #8ac281 (candidate 1 of 1)  at line 709
+  1 calls_candidate  function run: asking for old proofs again is no step of the ladder (tests/agent_run_test.cpp:795) #1050e4 (candidate 1 of 1)  at lines 804, 805
+
+tests/app_plan_handover_test.cpp
+  1 calls_candidate  function hand-over: at every merge of the run's PRs, each shrunk to its ledger line (tests/app_plan_handover_test.cpp:217) #a62441 (candidate 1 of 1)  at lines 229, 230, 233, 238, 249, +1 more
+  1 calls_candidate  function hand-over: merges hand over without a plan too, and not without a ledger (tests/app_plan_handover_test.cpp:254) #f7aa43 (candidate 1 of 1)  at line 261
+  1 calls_candidate  function hand-over: a resumed run does not hand over again for PRs merged before it (tests/app_plan_handover_test.cpp:268) #640117 (candidate 1 of 1)  at lines 272, 273, 278
+
+unexplained: 1 use of the name: tests/agent_hive_test.cpp:214
+
+next: impact {"handles":["#818469"]}

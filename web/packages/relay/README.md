@@ -101,6 +101,7 @@ What one can take from the others is bounded:
 | a member | 2 MB sent at once from all pages, then 256 KB a second; over that the page that sent it is closed |
 | a member | 4 files on their way, in parts of 1 MB, 8 parts read at a time |
 | a member | 20 followed sessions, 6 reads on their servers at a time, 16 MB of what sessions say about themselves (`src/box/bounds.ts`) |
+| a page | one large read of a server at a time: a part of a file, or the names under a folder, 50,000 of them or 4 MB |
 | a member | 100 servers, 50 providers, 2 model lists read at once (4 MB each), 10,000 models, 20 push messages on their way |
 
 Measured in the image at 512 MB (2026-12-25), each with one member who means harm and 20 pages or 32 terminals of a server that does: 365 MB at most, and `/healthz` answers in 4 ms, at worst in 0.8 s. Idle it takes 10 MB.

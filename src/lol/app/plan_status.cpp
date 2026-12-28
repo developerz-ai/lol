@@ -1,5 +1,6 @@
 #include "lol/app/plan_status.hpp"
 
+#include "lol/app/log.hpp"
 #include "lol/tools/fs.hpp"
 
 #include <algorithm>
@@ -7,6 +8,8 @@
 #include <charconv>
 #include <format>
 #include <optional>
+#include <span>
+#include <system_error>
 #include <unordered_map>
 #include <utility>
 
@@ -24,6 +27,10 @@ std::string_view trim(std::string_view s) {
         return {};
     }
     return s.substr(b, s.find_last_not_of(" \t\r") - b + 1);
+}
+
+std::string_view trim_end(std::string_view s) {
+    return s.substr(0, s.find_last_not_of(" \t\r\n") + 1);
 }
 
 // A YAML scalar's value: a double-quoted one's escapes read (`\"`, `\\`, `\n`, `\t`), a
@@ -88,6 +95,9 @@ public:
         }
         return open_ != 0;
     }
+
+    // Has the text ended in a quote that does not close in it?
+    [[nodiscard]] bool open() const { return open_ != 0; }
 
 private:
     char open_ = 0;
@@ -687,12 +697,18 @@ bool block_form(Doc& doc, std::string_view key) {
     std::ranges::replace(flat, '\n', ' '); // a line break in a flow list is a space
     const std::string_view body = flat;
     Quotes quotes;
+    int depth = 0; // a comma in a nested map or list is a part of its item
     std::size_t from = 0;
     for (std::size_t i = 0; i <= body.size(); ++i) {
         if (i < body.size() && quotes.hold(body, i)) {
             continue;
         }
-        if (i == body.size() || body[i] == ',') {
+        const char c = i < body.size() ? body[i] : ',';
+        if (c == '[' || c == '{') {
+            ++depth;
+        } else if (c == ']' || c == '}') {
+            --depth;
+        } else if (c == ',' && depth == 0) {
             if (const auto item = trim(body.substr(from, i - from)); !item.empty()) {
                 items.push_back("  - " + yaml_quoted(unquoted(item)));
             }
@@ -743,6 +759,109 @@ void update_evidence(Doc& doc, const std::vector<std::string>& evidence) {
         }
     }
     lines.insert(lines.begin() + static_cast<std::ptrdiff_t>(end), added.begin(), added.end());
+}
+
+// A list entry without its YAML: the quotes, with a comment behind them. A bare one stays whole: in
+// `PR #20 failed` the number is no comment to whoever wrote it.
+std::string entry_text(std::string_view raw) {
+    std::size_t end = 0;
+    Quotes quotes;
+    while (end < raw.size() && quotes.hold(raw, end)) {
+        ++end;
+    }
+    const auto behind = trim(raw.substr(std::min(end, raw.size())));
+    return unquoted(end > 0 && behind.starts_with('#') ? raw.substr(0, end) : raw);
+}
+
+// `|`, `>-`, `|2-  # why`: the lines below are the entry, to the letter.
+bool block_mark(std::string_view entry) {
+    const auto mark = entry.substr(0, entry.find(' '));
+    const auto behind = trim(entry.substr(mark.size()));
+    return (mark.starts_with('|') || mark.starts_with('>')) &&
+           mark.find_first_not_of("+-123456789", 1) == std::string_view::npos &&
+           (behind.empty() || behind.starts_with('#'));
+}
+
+// How deep the text of a block stands in an entry at `indent`: as its mark says (`|2`), else as
+// deep as its line that is the least so: npos, until those are read.
+std::size_t block_margin(std::string_view mark, std::size_t indent) {
+    const auto digit = mark.substr(0, mark.find(' ')).find_first_of("123456789");
+    return digit == std::string_view::npos ? digit
+                                           : indent + static_cast<std::size_t>(mark[digit] - '0');
+}
+
+// The lines of a block, each without the first `margin` characters.
+std::string outdented(std::string_view block, std::size_t margin) {
+    block = trim_end(block);
+    std::string out;
+    while (!block.empty()) {
+        const auto line = block.substr(0, block.find('\n'));
+        block.remove_prefix(std::min(block.size(), line.size() + 1));
+        out += line.substr(std::min(margin, line.size()));
+        out += block.empty() ? "" : "\n";
+    }
+    return out;
+}
+
+bool ends_in_quote(std::string_view raw) {
+    Quotes quotes;
+    for (std::size_t i = 0; i < raw.size(); ++i) {
+        (void)quotes.hold(raw, i);
+    }
+    return quotes.open();
+}
+
+// The entries of a list of words under a top-level key, as they stand in the file.
+std::expected<std::vector<std::string>, std::string> entries_of(Doc& doc, std::string_view key) {
+    if (!block_form(doc, key)) {
+        return std::unexpected(std::format("`{}` never closes, or has a comment in it", key));
+    }
+    std::vector<std::string> out;
+    const auto at = doc.section(key);
+    if (!at) {
+        return out;
+    }
+    const auto no_list = [key] { return std::unexpected(std::format("`{}` is no list", key)); };
+    if (const auto value = doc.scalar(key).value_or("");
+        !value.empty() && value != "null" && value != "~") {
+        return no_list();
+    }
+    auto indent = std::string_view::npos; // the entries': a dash further in is a part of one
+    std::optional<std::size_t> margin;    // of the block that the last entry is
+    const auto close = [&] {
+        if (!out.empty()) {
+            out.back() = margin ? outdented(out.back(), *margin) : entry_text(out.back());
+        }
+    };
+    const auto under = std::span(doc.lines()).first(at->second).subspan(at->first + 1);
+    for (const std::string_view line : under) {
+        const auto text = trim(line);
+        const auto deep = line.find_first_not_of(" \t\r"); // npos: a blank line
+        if (margin && deep > indent) {
+            margin = std::min(*margin, deep);
+            out.back() += trim_end(line); // folded ones keep their breaks too: nothing is lost
+            out.back() += '\n';
+            continue;
+        }
+        if (text.empty() ||
+            (text.starts_with('#') && (out.empty() || margin || !ends_in_quote(out.back())))) {
+            continue;
+        }
+        if ((text == "-" || text.starts_with("- ")) && deep <= indent) {
+            close();
+            indent = deep;
+            const auto entry = trim(text.substr(1));
+            margin = block_mark(entry) ? std::optional{block_margin(entry, indent)} : std::nullopt;
+            out.emplace_back(margin ? std::string_view{} : entry);
+        } else if (out.empty()) {
+            return no_list();
+        } else { // it goes on
+            out.back() += ' ';
+            out.back() += text;
+        }
+    }
+    close();
+    return out;
 }
 
 } // namespace
@@ -847,6 +966,70 @@ update_plan_status(const fs::path& path, const PlanStatusFacts& facts, tools::Pa
         return true;
     }
     return std::unexpected(std::string("it kept changing while lol updated it; left as it is"));
+}
+
+std::optional<fs::path> plan_dir_of(const fs::path& repo,
+                                    const fs::path& cwd,
+                                    std::string_view dir,
+                                    std::string_view goal) {
+    const auto& root = repo.empty() ? cwd : repo;
+    for (const auto& [words, from] :
+         {std::pair{dir, &root}, std::pair{goal, &cwd}, std::pair{goal, &root}}) {
+        const auto status = agent::plan_status_in(words, *from);
+        if (!status) {
+            continue;
+        }
+        auto found = status->parent_path().lexically_normal();
+        // A goal may name the plan of another checkout: that one is not this run's.
+        const auto inside = found.lexically_relative(root.lexically_normal());
+        if (!inside.empty() && *inside.begin() != "..") {
+            return found;
+        }
+    }
+    return std::nullopt;
+}
+
+LearnedLists learned_in(std::string_view yml) {
+    Doc doc(yml);
+    LearnedLists out;
+    if (const auto status = doc.scalar("status").value_or("");
+        finished(status) || status == "superseded") {
+        return out;
+    }
+    const auto read = [&](std::string_view key, std::vector<std::string>& into) {
+        if (auto entries = entries_of(doc, key)) {
+            into = std::move(*entries);
+        } else {
+            out.unreadable.push_back(std::move(entries.error()));
+        }
+    };
+    read("works", out.lists.works);
+    read("tried_failed", out.lists.tried_failed);
+    return out;
+}
+
+agent::Learned learned_so_far(const fs::path& repo,
+                              const fs::path& cwd,
+                              std::string_view dir,
+                              std::string_view goal) {
+    const auto plan = plan_dir_of(repo, cwd, dir, goal);
+    if (!plan) {
+        return {};
+    }
+    const auto path = *plan / "status.yml";
+    const auto left_out = [&path](std::string_view why) {
+        log::warn(
+            "plan status {}: new workers are not told all it learned: {}", path.string(), why);
+    };
+    const auto text = tools::read_file(path, kStatusMax);
+    if (!text) {
+        left_out(text.error());
+        return {};
+    }
+    auto learned = learned_in(*text);
+    std::ranges::for_each(learned.unreadable, left_out);
+    learned.lists.from = path;
+    return std::move(learned.lists);
 }
 
 } // namespace lol::app

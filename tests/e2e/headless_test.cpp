@@ -1178,6 +1178,37 @@ TEST_CASE("e2e: SIGTERM mid-tool ends lol -p --json with `done`, and lol -c goes
     CHECK(again->exit.code == 0);
 }
 
+TEST_CASE("e2e: a lol -p that was started to ignore SIGHUP goes on when it comes", "[e2e]") {
+    // Failure first: `nohup lol -p …` stopped with the terminal it was to outlive.
+    ScriptedModel model{kModel};
+    const Gate gate{"", "step"};
+    model.main({{Call{"t0", "bash", gate.bash()}},
+                {Say{"LIVED-ON\nChanged: nothing.\nVerified: nothing to run.\nDeferred: nothing.\n"
+                     "Next: nothing."}}});
+    model.judge({ScriptedModel::met()});
+    auto r = rig(std::move(model));
+    const Gate here{r.repo.root(), "step"};
+    // What nohup does, whose output would go to a file.
+    auto child = Child::spawn({.argv = {"/bin/sh",
+                                        "-c",
+                                        "trap '' HUP; exec \"$0\" -p 'one step' </dev/null",
+                                        lol_binary().string()},
+                               .cwd = r.repo.root(),
+                               .env = r.world.env(),
+                               .stdin_data = {}});
+    REQUIRE(child.has_value());
+    REQUIRE(within(std::chrono::seconds{60},
+                   [&here] { return std::filesystem::exists(here.reached()); }));
+    child->signal(SIGHUP);
+    here.open();
+    const auto exit = child->wait(std::chrono::seconds{60});
+    INFO(child->out());
+    INFO(child->err());
+    INFO(r.model.misses_text());
+    CHECK(exit.value_or(Exit{}).code == 0); // Exit{} is -1: fails when missing
+    CHECK(child->out().starts_with("LIVED-ON"));
+}
+
 TEST_CASE("e2e: SIGTERM while lol looks where the work is, after the run was done, is no exit 0",
           "[e2e]") {
     const auto json = GENERATE(false, true);
@@ -1208,6 +1239,47 @@ TEST_CASE("e2e: SIGTERM while lol looks where the work is, after the run was don
     CHECK(child->err().contains("stopped by SIGTERM, after the run was done"));
     CHECK(child->out().contains("Changed: nothing.")); // the report still goes out
     CHECK(child->out().contains(R"("t":"done","exit":1)") == json);
+}
+
+TEST_CASE("e2e: a lol -p whose last event nobody got is not done for its link either", "[e2e]") {
+    // Failure first: state.json said `done`, and lol exited with something else.
+    ScriptedModel model{kModel};
+    model.main(
+        {{Call{"t1", "bash", R"({"command":"git worktree add -q .claude/worktrees/x -b feat/x"})"}},
+         {Say{"ok\nChanged: nothing.\nVerified: nothing to run.\nDeferred: nothing.\n"
+              "Next: nothing."}}});
+    model.judge({ScriptedModel::met()});
+    auto r = rig(std::move(model));
+    maintained_today(r.world);
+    const HeldGit git{r.world, "worktree list"}; // after every event but `done`
+    const auto link = r.world.home() / "link";
+    r.world.set("LOL_LINK=" + link.string());
+    std::array<int, 2> pipe{-1, -1};
+    REQUIRE(::pipe(pipe.data()) == 0);
+    lol::os::Fd reader{pipe[0]};
+    lol::os::Fd writer{pipe[1]};
+    REQUIRE(::fcntl(reader.get(), F_SETFD, FD_CLOEXEC) == 0);
+    auto child = Child::spawn({.argv = {"/bin/sh",
+                                        "-c",
+                                        "exec \"$0\" -p --json go </dev/null >\"$1\"",
+                                        lol_binary().string(),
+                                        std::format("/dev/fd/{}", writer.get())},
+                               .cwd = r.repo.root(),
+                               .env = r.world.env(),
+                               .stdin_data = {}});
+    REQUIRE(child.has_value());
+    REQUIRE(child->read_until(std::chrono::seconds{60}, [&] { return git.held(); }));
+    writer.reset();
+    reader.reset(); // it leaves now
+    git.release();
+    const auto exit = child->wait(std::chrono::seconds{30});
+    INFO(child->err());
+    CHECK(exit.value_or(Exit{}).code == 141);
+    std::ifstream file(link / "state.json");
+    const auto state =
+        boost::json::parse(std::string{std::istreambuf_iterator<char>{file}, {}}).as_object();
+    CHECK(state.at("state").as_string() == "stopped");
+    CHECK(state.at("reason").as_string() == "done, but its report or its end could not be written");
 }
 
 TEST_CASE("e2e: one SIGTERM ends lol when nobody reads what it prints", "[e2e]") {

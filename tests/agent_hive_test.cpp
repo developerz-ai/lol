@@ -169,6 +169,7 @@ struct Rig {
     std::string id;
     std::vector<imports::SkillDef> skills;
     std::function<std::string(std::string_view)> scrub;
+    std::function<Learned()> learned;
     std::chrono::milliseconds long_step{std::chrono::minutes{15}};
     asio::any_io_executor blocking{}; // none: spills and reloads run inline
     Shell* git = nullptr;             // the members' shell; null = shell
@@ -223,6 +224,7 @@ struct Rig {
         setup.id = id;
         setup.skills = skills;
         setup.scrub = scrub;
+        setup.learned = learned;
         setup.long_step = long_step;
         setup.brief_template = std::string(kSystem);
         setup.plan_brief = "PLAN WELL";
@@ -487,6 +489,24 @@ TEST_CASE("hive: only main spawns; a worktree is for a worker, capped, and said 
     CHECK_FALSE(out.alone.result.is_error);
     CHECK(out.alone.result.content.contains("no other branch was in flight while worker:solo ran, "
                                             "so its worktree was not needed"));
+}
+
+TEST_CASE("hive: a worktree worker is shown the checkout's status.yml, not its branch's copy",
+          "[agent][hive]") {
+    Rig rig;
+    const auto status = rig.dir.path() / "docs/plans/101-x/status.yml";
+    rig.learned = [status] { return Learned{.from = status, .works = {"one build for all"}}; };
+    rig.provider.respond([](const auto&) { return FakeProvider::Reply(say("Status: done")); });
+    (void)with_hive(rig, [](std::shared_ptr<Hive> hive) -> asio::awaitable<int> {
+        (void)co_await task(hive, {{"prompt", "here"}, {"files_owned", {"a/**"}}});
+        (void)co_await task(hive, {{"prompt", "there"}, {"worktree", "top"}});
+        co_return 0;
+    });
+    const auto requests = rig.provider.requests();
+    REQUIRE(requests.size() == 2);
+    CHECK(text_of(requests[0].messages.front()).contains("(from docs/plans/101-x/status.yml)"));
+    CHECK(text_of(requests[1].messages.front())
+              .contains(std::format("(from {})", status.generic_string())));
 }
 
 TEST_CASE("hive: a merged PR merges its base into the worktrees built on it and tells them",

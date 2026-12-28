@@ -1,14 +1,17 @@
 #include "lol/agent/ask.hpp"
 #include "lol/agent/commands.hpp"
 #include "lol/agent/history.hpp"
+#include "lol/app/headless_link.hpp"
 #include "lol/app/input.hpp"
 #include "lol/app/json_events.hpp"
+#include "lol/app/link.hpp"
 #include "lol/app/log.hpp"
 #include "lol/app/observers.hpp"
 #include "lol/app/pulser.hpp"
 #include "lol/app/run.hpp"
 #include "lol/app/run_board.hpp"
 #include "lol/app/session.hpp"
+#include "lol/app/signals.hpp"
 #include "lol/app/title.hpp"
 #include "lol/app/work_elsewhere.hpp"
 #include "lol/os/process.hpp"
@@ -94,14 +97,15 @@ int finish(Exit exit, bool delivered, std::string_view what) {
 }
 
 // What a run without a terminal UI still tells: the status every 30 s and the 10-minute pulse, as
-// --json events or on stderr (the status only when someone watches it there). From its
-// construction to its end, on a thread of its own.
+// --json events or on stderr (the status only when someone watches it there), and to `link` when
+// there is one. From its construction to its end, on a thread of its own.
 class Beacon {
 public:
-    Beacon(Session& session, RunBoard& board, JsonObserver* json)
+    Beacon(Session& session, RunBoard& board, JsonObserver* json, HeadlessLink* link)
         : session_(session)
         , board_(board)
         , json_(json)
+        , link_(link)
         , watched_(::isatty(STDERR_FILENO) != 0)
         , pulser_(session.io().get_executor(),
                   session.model_calls(),
@@ -133,6 +137,9 @@ private:
             if (tick % status_every == 0) {
                 status();
             }
+            if (link_ != nullptr) {
+                link_->tick();
+            }
             const auto state = board_.pulse_state();
             if (schedule.due(state.elapsed, ui::fingerprint(state)) && !session_.over_budget() &&
                 !pulser_.hopeless()) {
@@ -157,6 +164,9 @@ private:
         }
         if (const auto& eta = written->pulse.eta) {
             board_.set_eta(*eta, written->pulse.range);
+        }
+        if (link_ != nullptr) {
+            link_->pulse(pulse_of(written->pulse, written->state));
         }
         if (json_ != nullptr) {
             json_->pulse(pulse_of(written->pulse, written->state));
@@ -196,6 +206,7 @@ private:
     Session& session_;
     RunBoard& board_;
     JsonObserver* json_;
+    HeadlessLink* link_;
     bool watched_;
     Pulser pulser_;
     std::jthread ticker_; // last: stops before the rest goes
@@ -215,7 +226,8 @@ static_assert(std::atomic<std::int64_t>::is_always_lock_free &&
 // paused for `lol -c`, exit 1. The first one is written to a pipe, which is all a handler can do;
 // its byte stays there, so whoever waits for room on stdout or stderr wakes too (write_all).
 // A later one ends lol at once, unless it comes within a second: `timeout` sends its signal twice,
-// to lol and to its process group. The handlers it replaced come back when it goes.
+// to lol and to its process group. One that is ignored stays so: `nohup lol -p` outlives its
+// terminal. The handlers it replaced come back when it goes.
 class StopSignals {
 public:
     StopSignals() {
@@ -236,7 +248,7 @@ public:
         on_signal.sa_handler = note;
         sigemptyset(&on_signal.sa_mask);
         for (auto& [sig, before] : before_) {
-            ::sigaction(sig, &on_signal, &before);
+            ::sigaction(sig, is_ignored(sig) ? nullptr : &on_signal, &before);
         }
         installed_ = true;
     }
@@ -368,8 +380,8 @@ private:
 };
 
 // `stopped by SIGTERM`: what a stopped run says instead of the report it had no time for.
-std::string stopped_by(std::optional<int> sig) {
-    return !sig              ? "stopped"
+std::string stopped_by(std::optional<int> sig, bool through_link = false) {
+    return !sig              ? through_link ? "stopped through LOL_LINK" : "stopped"
            : *sig == SIGINT  ? "stopped by SIGINT"
            : *sig == SIGTERM ? "stopped by SIGTERM"
                              : "stopped by SIGHUP";
@@ -453,6 +465,27 @@ void annotate_job(const Session& session, const Outcome& outcome) {
         "::error title=lol {}::{}\n", asks ? "stopped to ask" : "needs a person", message));
 }
 
+// How a run that ended with `outcome` stands, at a glance.
+TitleState state_of(const Session& session, const Outcome& outcome) {
+    TitleState out{.repo = session.cwd().filename().string()};
+    if (!outcome.asked.empty()) {
+        out.state = RunState::asking;
+        out.reason = std::format(
+            "{} question{}", outcome.asked.size(), outcome.asked.size() == 1 ? "" : "s");
+    } else if (!outcome.blocked.empty()) {
+        out.state = RunState::blocked;
+        out.reason = session.scrubber().scrub(outcome.blocked);
+    } else if (outcome.exit == Exit::done) {
+        out.state = RunState::done;
+    } else {
+        out.state = RunState::stopped;
+        out.reason = session.unfinished()
+                         ? session.scrubber().scrub(agent::first_line(outcome.report, 60))
+                         : "not proven";
+    }
+    return out;
+}
+
 // Whoever started it may be at another window by now: the terminal's title says how it ended, and
 // a run that waits for a person rings.
 void signal_end(const cli::Run& run, const Session& session, const Outcome& outcome) {
@@ -463,32 +496,50 @@ void signal_end(const cli::Run& run, const Session& session, const Outcome& outc
     if (terminal < 0 || !ui::can_edit(std::getenv("TERM"))) {
         return;
     }
-    TitleState title{.repo = session.cwd().filename().string()};
-    if (!outcome.asked.empty()) {
-        title.state = RunState::asking;
-        title.reason = std::format(
-            "{} question{}", outcome.asked.size(), outcome.asked.size() == 1 ? "" : "s");
-    } else if (!outcome.blocked.empty()) {
-        title.state = RunState::blocked;
-        title.reason = session.scrubber().scrub(outcome.blocked);
-    } else if (outcome.exit == Exit::done) {
-        title.state = RunState::done;
-    } else {
-        title.state = RunState::stopped;
-        title.reason = session.unfinished()
-                           ? session.scrubber().scrub(agent::first_line(outcome.report, 60))
-                           : "not proven";
-    }
-    const auto signal = end_signal(title);
+    const auto signal = end_signal(state_of(session, outcome));
     if (::write(terminal, signal.data(), signal.size()) < 0) {
         log::warn("the terminal's title: {}", std::generic_category().message(errno));
     }
 }
 
+std::vector<JsonEvents::Question> questions_of(const Outcome& outcome) {
+    std::vector<JsonEvents::Question> out;
+    for (const auto& q : outcome.asked) {
+        out.push_back({.q = q.text, .options = q.options, .why = q.why});
+    }
+    return out;
+}
+
+// The same for the link of a lol that leaves now with `exit`: a question waits for nobody here, so
+// it is what the run is blocked on, with the command that answers it.
+HeadlessLink::End link_end(const Session& session,
+                           const Outcome& outcome,
+                           Exit exit,
+                           const std::string& next,
+                           bool by_link) {
+    auto now = state_of(session, outcome);
+    HeadlessLink::End end{.state = now.state, .reason = std::move(now.reason)};
+    if (end.state == RunState::asking) {
+        end.state = RunState::blocked;
+        end.ask = LinkNow::Ask{.questions = questions_of(outcome), .go_on = next};
+    } else if (outcome.paused) {
+        end.reason = stopped_by(StopSignals::heard(), by_link);
+    } else if (end.state == RunState::done && exit != Exit::done) {
+        end.state = RunState::stopped;
+        const auto sig = StopSignals::heard();
+        end.reason = sig ? stopped_by(sig) + ", after the run was done"
+                         : "done, but its report or its end could not be written";
+    }
+    return end;
+}
+
 } // namespace
 
-int run_headless(const cli::Run& run, const std::filesystem::path& cwd) {
-    StopSignals signals; // to the end: `timeout` can signal while the report goes out
+int run_headless(const cli::Run& run,
+                 const std::filesystem::path& cwd,
+                 const std::filesystem::path& link_dir) {
+    StopSignals signals;        // to the end: `timeout` can signal while the report goes out
+    std::unique_ptr<Link> link; // outlives the session, whose agents tell it things to the end
     // The scrubber exists only once the session has resolved the keys; until then nothing
     // secret can reach an event. Asked each time: a key renewed mid-run replaces it.
     Session* session_ptr = nullptr;
@@ -510,6 +561,14 @@ int run_headless(const cli::Run& run, const std::filesystem::path& cwd) {
         if (run.json) {
             events.done(code(e.exit), e.message);
         }
+        if (link) { // whoever waits there sees no stderr
+            link->on_notice(e.message + (e.fix.empty() ? "" : "\nfix: " + e.fix));
+            if (StopSignals::heard()) {
+                link->cut();
+            } else {
+                link->bye();
+            }
+        }
         print_error(e);
         return finish(e.exit, !events.failed(), "--json: an event");
     };
@@ -520,6 +579,13 @@ int run_headless(const cli::Run& run, const std::filesystem::path& cwd) {
              .message = std::format("stopped by signal {} before the run began", sig),
              .fix = {}});
     };
+    if (!link_dir.empty()) {
+        auto opened = Link::open(link_dir, cwd);
+        if (!opened) {
+            return setup_failed(opened.error());
+        }
+        link = std::move(*opened);
+    }
     std::string prompt = run.prompt; // UTF-8 already: cli::parse made it so, and said it
     if (::isatty(STDIN_FILENO) == 0) {
         auto piped = read_piped_stdin(
@@ -549,8 +615,9 @@ int run_headless(const cli::Run& run, const std::filesystem::path& cwd) {
     }
     JsonObserver json(events);
     std::optional<RunBoard> opened_board; // outlives the session, whose agents report to the end
-    auto session = Session::open(Launch{.run = run, .cwd = cwd, .pick = {}, .resume_id = {}},
-                                 run.json ? &json : nullptr);
+    auto session = Session::open(
+        Launch{.run = run, .cwd = cwd, .pick = {}, .resume_id = {}, .link = link.get()},
+        run.json ? &json : nullptr);
     if (!session) {
         return setup_failed(session.error());
     }
@@ -565,19 +632,31 @@ int run_headless(const cli::Run& run, const std::filesystem::path& cwd) {
     }
     StderrObserver standstill; // a parked run looks hung otherwise
     (*session)->observers().add(standstill);
-    if (run.json) {
-        (*session)->ledger().tell([&json](const auto& record) { json.on_spent(record); });
+    if (run.json || link) {
+        (*session)->ledger().tell([json = run.json ? &json : nullptr, &link](const auto& record) {
+            if (json != nullptr) {
+                json->on_spent(record);
+            }
+            if (link) {
+                link->on_spent(record);
+            }
+        });
         // Picked now, so that the event names it.
         if (auto ok = (*session)->adopt_staff(); !ok) {
             log::warn("staff: {}", ok.error().message); // run_line() tries again and reports it
         }
-        const auto staff = (*session)->staff();
-        events.session(std::to_string((*session)->id()),
-                       JsonEvents::Staff{.main = staff.main,
-                                         .worker = staff.worker.all(),
-                                         .explore = staff.explore.first(),
-                                         .judge = staff.judge.first(),
-                                         .plan = staff.plan.first()});
+        const auto picked = (*session)->staff();
+        const JsonEvents::Staff staff{.main = picked.main,
+                                      .worker = picked.worker.all(),
+                                      .explore = picked.explore.first(),
+                                      .judge = picked.judge.first(),
+                                      .plan = picked.plan.first()};
+        if (run.json) {
+            events.session(std::to_string((*session)->id()), staff);
+        }
+        if (link) {
+            link->session((*session)->id(), staff);
+        }
     }
 
     auto& board = opened_board.emplace(
@@ -592,9 +671,21 @@ int run_headless(const cli::Run& run, const std::filesystem::path& cwd) {
                 invocation.name,
                 (*session)->ledger().totals(),
                 (*session)->earlier(prompt));
+    std::optional<HeadlessLink> window; // gone before the session, whose keys the link leaves out
+    if (link) {
+        window.emplace(*link, **session, board);
+        for (const auto& warning : (*session)->warnings()) {
+            link->on_notice(warning);
+        }
+        if (!is_blank(prompt)) {
+            link->say(prompt);
+        }
+        window->begin(prompt, adds_to_open_run(invocation));
+    }
     Outcome outcome;
     {
-        Beacon beacon(**session, board, run.json ? &json : nullptr); // gone before the session
+        // Gone before the session.
+        Beacon beacon(**session, board, run.json ? &json : nullptr, window ? &*window : nullptr);
         outcome = (*session)->run_line(prompt);
         for (int again = 1;
              again <= kSelfResumes &&
@@ -602,23 +693,31 @@ int run_headless(const cli::Run& run, const std::filesystem::path& cwd) {
              ++again) {
             const auto why = (*session)->scrubber().scrub(agent::first_line(outcome.report, 120));
             log::warn("run failed ({}); resuming it, {} of {}", why, again, kSelfResumes);
-            tell_stderr(std::format("lol: the run stopped ({}); resuming it ({} of {})\n",
-                                    ui::text::sanitize(why),
-                                    again,
-                                    kSelfResumes));
+            const auto said = std::format("the run stopped ({}); resuming it ({} of {})",
+                                          ui::text::sanitize(why),
+                                          again,
+                                          kSelfResumes);
+            tell_stderr(std::format("lol: {}\n", said));
+            if (link) {
+                link->on_notice(said);
+            }
             outcome = (*session)->continue_run();
         }
         (*session)->stop_agents(); // nothing speaks after the report or the `done` event
         beacon.end();
     }
     stopper.reset();
+    if (window) {
+        window->close();
+    }
     if ((*session)->over_budget() && outcome.exit == Exit::done) {
         outcome.exit = Exit::budget; // a background agent spent past the cap meanwhile
     }
+    const bool stopped_by_link = window && window->stopped();
     // A run that was cut short may have made no report: what lol measured stands in for it.
     const bool cut_short = outcome.paused || outcome.exit == Exit::budget;
     if (cut_short) {
-        const auto why = outcome.paused              ? stopped_by(StopSignals::heard())
+        const auto why = outcome.paused ? stopped_by(StopSignals::heard(), stopped_by_link)
                          : (*session)->over_budget() ? std::string{"stopped: --max-cost reached"}
                                                      : std::string{};
         const bool told = !outcome.report.empty();
@@ -652,12 +751,8 @@ int run_headless(const cli::Run& run, const std::filesystem::path& cwd) {
     };
     auto exit = outcome.exit;
     if (run.json) {
-        if (!outcome.asked.empty()) {
-            std::vector<JsonEvents::Question> questions;
-            for (const auto& q : outcome.asked) {
-                questions.push_back({.q = q.text, .options = q.options, .why = q.why});
-            }
-            events.ask(questions, next);
+        if (asks) {
+            events.ask(questions_of(outcome), next);
         }
         delivered = !events.failed();
         exit = settled();
@@ -701,6 +796,18 @@ int run_headless(const cli::Run& run, const std::filesystem::path& cwd) {
     say_next(next, asks);
     signal_end(run, **session, outcome);
     annotate_job(**session, outcome);
+    if (window) {
+        if (!next.empty() && !asks) {
+            link->on_notice("next: " + next);
+        }
+        const auto left =
+            delivered || exit != Exit::done ? exit : Exit::stopped; // as finish() does
+        window->ended(link_end(**session, outcome, left, next, stopped_by_link), outcome.report);
+        if (!StopSignals::heard()) { // else lol was taken away: whoever reads there may start it
+            link->bye();
+        }
+        window.reset();
+    }
     session_ptr = nullptr; // what speaks after this neither prices nor holds a key
     session->reset();
     log::close();

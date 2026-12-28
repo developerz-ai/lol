@@ -116,6 +116,16 @@ title_row(std::string_view title, std::string_view query, std::size_t width, con
            text::truncate(text::sanitize(query), room - text::width(name));
 }
 
+// What stands before a row that is picked by its number, and the columns the row itself has beside
+// that and the mark.
+std::string number_of(std::size_t row) {
+    return std::format("{}  ", row);
+}
+
+std::size_t room_beside(std::string_view number, std::size_t width) noexcept {
+    return width > 4 + number.size() ? width - 4 - number.size() : 1;
+}
+
 std::optional<std::size_t> digit(const Key& key) noexcept {
     if (key.kind == KeyKind::text && key.ch >= U'1' && key.ch <= U'9') {
         return static_cast<std::size_t>(key.ch - U'1');
@@ -241,9 +251,8 @@ Picker::render(std::size_t width, std::size_t max_rows, const Style& style) cons
     const auto last = std::min(found_.rows.size(), first + rows);
     for (auto i = first; i < last; ++i) {
         const auto idx = found_.rows[i];
-        const auto num = numbered_ ? std::format("{}  ", idx + 1) : std::string{};
-        const auto room = width > 4 + num.size() ? width - 4 - num.size() : 1;
-        const auto body = text::truncate(text::sanitize(items_[idx]), room);
+        const auto num = numbered_ ? number_of(idx + 1) : std::string{};
+        const auto body = text::truncate(text::sanitize(items_[idx]), room_beside(num, width));
         if (i == found_.marked) {
             std::string line = " " + style.paint(Tone::cyan, "▸");
             line += " " + num;
@@ -258,16 +267,62 @@ Picker::render(std::size_t width, std::size_t max_rows, const Style& style) cons
     return out;
 }
 
+namespace {
+
+// How a session stands, in at most `cols` columns: `stopped · 7/12`. The start of the state and the
+// progress are what somebody looks for, so a long reason gives way to the number.
+std::string standing(const SessionSummary& s, std::size_t cols) {
+    constexpr std::size_t kState = 8; // `stopped…`
+    const auto progress = s.total > 0 ? std::format(" · {}/{}", s.done, s.total) : std::string{};
+    const auto taken = text::width(progress);
+    const auto state = cols >= kState + taken ? cols - taken : cols;
+    return text::truncate(show::one_line(s.status), state) + progress;
+}
+
+// What else it did, the first to give way last.
+std::string spent(const SessionSummary& s) {
+    std::string out;
+    if (s.tokens > 0) {
+        out += " · " + show::tokens(s.tokens) + " tok";
+    }
+    if (s.prs_opened > 0) {
+        out += std::format(" · PRs {}/{}", s.prs_merged, s.prs_opened);
+    }
+    return out;
+}
+
+} // namespace
+
 std::vector<std::string> resume_rows(std::span<const SessionSummary> sessions, std::size_t width) {
+    constexpr std::size_t kAge = 12;
+    constexpr std::size_t kGap = 2;
+    constexpr std::size_t kTitle = 30;
+    constexpr std::size_t kTitleStart = 20;
+    // `stopped: needs input · 7/12`: a longer reason takes no title its end.
+    constexpr std::size_t kStanding = 27;
+    const auto less = [](std::size_t from, std::size_t by) { return from > by ? from - by : 0; };
+
+    std::size_t widest = 0;
+    for (const auto& s : sessions) {
+        widest = std::max(widest, text::width(standing(s, kStanding) + spent(s)));
+    }
+    // One width for the titles of all rows, or nothing stands under anything.
+    const auto row = room_beside(number_of(sessions.size()), width);
+    const auto room = less(row, kAge + kGap);
+    const auto title =
+        std::clamp(less(room, widest + kGap), std::min(kTitleStart, room / 2), kTitle);
+    const auto facts = less(room, title + kGap);
+
     std::vector<std::string> out;
     for (const auto& s : sessions) {
-        std::string status = text::sanitize(s.status);
-        if (s.tokens > 0) {
-            status += " · " + show::tokens(s.tokens) + " tok";
+        auto told = standing(s, facts) + spent(s);
+        if (!s.plan.empty()) {
+            told += " · " + show::one_line(s.plan);
         }
-        auto row = text::fit(show::ago(s.age), 12) + "  " + text::fit(text::sanitize(s.title), 30) +
-                   "  " + status;
-        out.push_back(text::truncate(row, width > 6 ? width - 6 : width));
+        const auto whole = text::fit(show::ago(s.age), kAge) + "  " +
+                           text::fit(show::one_line(s.title), title) + "  " +
+                           show::whole_facts(told, facts);
+        out.push_back(text::truncate(whole, row)); // no room even for the time
     }
     return out;
 }

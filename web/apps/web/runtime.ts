@@ -5,14 +5,19 @@
 import type { RuntimeOverrides } from '@ultimat3/cli/serve';
 import { postgresDisk } from './app/assets/disk';
 import { appAuth } from './app/auth/auth';
+import { signInPolicy } from './app/auth/sign-in-policy';
 import { authRoutes } from './app/auth/wiring';
 import { jwksRoute } from './app/keys/routes';
 import { notifyRoute } from './app/push/notify';
 import { frontDoor } from './app/pwa/front-door';
 import { joinRoute, relayScriptRoute } from './app/relays/routes';
+import { captchaKeys } from './shared/captcha';
 
 export const runtime = {
   storage: postgresDisk(),
-  middleware: [frontDoor(() => appAuth().sessions.policy.cookieName)],
+  middleware: [
+    ...(captchaKeys() === undefined ? [] : [signInPolicy]),
+    frontDoor(() => appAuth().sessions.policy.cookieName),
+  ],
   routes: [...authRoutes, jwksRoute, notifyRoute, relayScriptRoute, joinRoute],
 } satisfies RuntimeOverrides;

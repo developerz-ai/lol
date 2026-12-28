@@ -1,11 +1,12 @@
 #!/bin/sh
 # The release skill's preconditions, graded before anything is built: release.yml's first job.
 #   sh ci/release-preflight.sh vX.Y.Z      (in a full clone, origin/main fetched; GITHUB_REPOSITORY, GH_TOKEN)
-# The tag is a version lol releases, annotated, on main, its commit green in ci.yml there, its
-# release build on main not red and not still running (the tag's build takes that one's objects:
-# 2 minutes, not 8), not published yet (a published version is never tagged again), and above every
-# published one: `lol update --pre` takes the highest there is, in the `verify` job as at home, so a
-# lower one would be out before `verify` turned red.
+# The tag is a version lol releases, annotated, on main, with what it changes for a user in
+# docs/changelog/ (the release notes; a break opens them), its commit green in ci.yml there, its release build on main
+# not red and not still running (the tag's build takes that one's objects: 2 minutes, not 8), not
+# published yet (a published version is never tagged again), and above every published one:
+# `lol update --pre` takes the highest there is, in the `verify` job as at home, so a lower one
+# would be out before `verify` turned red.
 # Exit codes: 0 the tag may be released · 1 it may not (the reason is printed) · 64 usage
 set -eu
 tag=${1:?usage: release-preflight.sh <tag>}
@@ -22,6 +23,19 @@ sh "$(dirname "$0")/check-version.sh" "${tag#v}" 2>/dev/null ||
 sha=$(git rev-parse "refs/tags/$tag^{commit}")
 git merge-base --is-ancestor "$sha" origin/main ||
     fail "$sha is not on main: tag a commit of main"
+notes=$(sh "$(dirname "$0")/release-notes.sh" "$tag" 2>&1) || fail "$notes"
+last=$(git describe --tags --abbrev=0 --exclude '*-*' "$tag^" 2>/dev/null || true)
+# A subject with a `!`, or the footer. A body may quote such a subject: `git log --grep` reads both.
+breaks=$({
+    git log --format='%h %s' "${last:+$last..}$tag" | grep -E '^[0-9a-f]+ [a-z]+(\([^)]*\))?!: ' || true
+    git log -E --grep='^BREAKING[ -]CHANGE: ' --format='%h %s' "${last:+$last..}$tag"
+} | sort -u)
+if [ -n "$breaks" ]; then
+    case $notes in
+    '**Breaking:**'*) ;;
+    *) fail "its file in docs/changelog/ does not open with \"**Breaking:** …\", and these commits break something: $breaks" ;;
+    esac
+fi
 # The newest ci.yml run of that commit on main (a push, the nightly or one by hand).
 ci=$(gh run list -R "$repo" --workflow ci.yml --branch main --commit "$sha" --limit 1 \
     --json status,conclusion --jq '.[0] // empty | if .status == "completed" then .conclusion else .status end')

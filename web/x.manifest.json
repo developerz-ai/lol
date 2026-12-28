@@ -26,7 +26,20 @@
       "revalidateTags": [],
       "surface": "app",
       "budget": {
-        "js": "1006kb"
+        "js": "1034kb"
+      },
+      "permissions": "public",
+      "cache": "shared"
+    },
+    {
+      "url": "/deck/files/look",
+      "render": "ssr",
+      "offline": "network-only",
+      "hydrate": "interaction",
+      "revalidateTags": [],
+      "surface": "app",
+      "budget": {
+        "js": "3272kb"
       },
       "permissions": "public",
       "cache": "shared"
@@ -48,11 +61,11 @@
       "url": "/sign-in",
       "render": "ssr",
       "offline": "network-only",
-      "hydrate": "never",
+      "hydrate": "visible",
       "revalidateTags": [],
       "surface": "site",
       "budget": {
-        "js": "0kb"
+        "js": "17kb"
       },
       "permissions": "public",
       "cache": "shared"
@@ -1154,6 +1167,10 @@
     },
     {
       "code": "X_LOL_HUB_RELAY_UNKNOWN",
+      "package": "apps/web"
+    },
+    {
+      "code": "X_LOL_NOT_SHOWN",
       "package": "apps/web"
     },
     {

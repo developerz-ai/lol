@@ -7,7 +7,11 @@
 #include "lol/app/log.hpp"
 #include "lol/app/model_choices.hpp"
 #include "lol/app/new_release.hpp"
+#include "lol/app/plan_status.hpp"
+#include "lol/app/unfinished.hpp"
 #include "lol/app/work_elsewhere.hpp"
+#include "lol/store/paths.hpp"
+#include "lol/store/session_lock.hpp"
 #include "lol/tools/state.hpp"
 #include "lol/ui/checklist.hpp"
 #include "lol/ui/format.hpp"
@@ -1715,21 +1719,57 @@ void ReplDesk::say_checklist_news() {
     }
 }
 
+ui::SessionSummary summary_of(const store::Session& session,
+                              store::TimePoint now,
+                              const std::filesystem::path& locks) {
+    const auto tokens =
+        session.tokens.in + session.tokens.out + session.tokens.cached + session.tokens_subs;
+    ui::SessionSummary out{
+        .age = std::chrono::duration_cast<std::chrono::seconds>(now - session.updated_at),
+        .title = session.title.empty() ? session.model : session.title,
+        .status = session.status,
+        .tokens = static_cast<std::uint64_t>(std::max<std::int64_t>(tokens, 0))};
+    // No lol wrote its end: a kill, a power cut, a disk that was full.
+    if (session.status == "active" && !store::SessionLock::held(locks, session.id)) {
+        out.status = "stopped: cut off";
+    }
+    const auto work = work_state_from(session.run_json);
+    // Counted as the status line does: what was dropped is no part of the work, and a PR that was
+    // only reviewed has no state and is not the run's.
+    for (const auto& item : work.todo) {
+        out.done += item.status == tools::TodoStatus::done ? 1 : 0;
+        out.total += item.status == tools::TodoStatus::dropped ? 0 : 1;
+    }
+    if (session.status == "done" && out.done == out.total) {
+        out.total = 0; // `done` says it
+    }
+    if (work.run) {
+        for (const auto& pr : work.run->prs) {
+            out.prs_merged += pr.state == "merged" ? 1 : 0;
+            out.prs_opened += pr.state.empty() ? 0 : 1;
+        }
+        if (const auto plan =
+                plan_dir_of(session.repo_root, session.cwd, work.run->plan.dir, work.run->goal)) {
+            out.plan = plan->filename().string();
+        }
+    }
+    return out;
+}
+
 std::expected<std::size_t, Error> pick_session(ui::Screen& screen,
                                                const ui::Style& style,
                                                std::span<const store::Session> sessions,
                                                std::string typed,
                                                std::function<bool()> leaves) {
+    const auto paths = store::Paths::from_env();
+    if (!paths) {
+        return std::unexpected(setup_error(paths.error().message, paths.error().fix));
+    }
     const auto now = std::chrono::system_clock::now();
     std::vector<ui::SessionSummary> summaries;
     summaries.reserve(sessions.size());
     for (const auto& s : sessions) {
-        const auto spent = s.tokens.in + s.tokens.out + s.tokens.cached + s.tokens_subs;
-        summaries.push_back(
-            {.age = std::chrono::duration_cast<std::chrono::seconds>(now - s.updated_at),
-             .title = s.title.empty() ? s.model : s.title,
-             .status = s.status,
-             .tokens = static_cast<std::uint64_t>(std::max<std::int64_t>(spent, 0))});
+        summaries.push_back(summary_of(s, now, paths->locks()));
     }
     auto keys = ui::TtyKeys::open(STDIN_FILENO, std::move(typed));
     if (!keys) {

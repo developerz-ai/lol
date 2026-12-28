@@ -7,36 +7,18 @@
 
 #include "lol/provider/dialect.hpp"
 #include "lol/provider/dialect_util.hpp"
+#include "lol/provider/estimate.hpp"
 #include "lol/provider/json_util.hpp"
 
 #include <algorithm>
+#include <cstddef>
 #include <optional>
-#include <ranges>
 #include <utility>
 #include <vector>
 
 namespace lol::provider {
 
 namespace {
-
-const boost::json::object& ephemeral(bool hour) {
-    static const boost::json::object kEphemeral{{"type", "ephemeral"}};
-    static const boost::json::object kHour{{"type", "ephemeral"}, {"ttl", "1h"}};
-    return hour ? kHour : kEphemeral;
-}
-
-boost::json::object image_block(const Image& image) {
-    return {
-        {"type", "image"},
-        {"source", {{"type", "base64"}, {"media_type", image.media_type}, {"data", image.base64}}}};
-}
-
-// One wire turn: consecutive internal messages that map to the same wire role are merged, so
-// tool results and the next user text share one "user" turn.
-struct WireTurn {
-    std::string_view role{};
-    boost::json::array content{};
-};
 
 // Whether this wire can take the thinking back. What another format's model behind the same
 // provider signed is no Anthropic signature, and Claude signs all of its own: a refused block
@@ -54,65 +36,143 @@ bool goes_back(const Thinking& thinking, std::string_view model) {
     return false;
 }
 
-void append_message(std::vector<WireTurn>& turns,
-                    const Message& m,
-                    const Endpoint& endpoint,
-                    std::string_view model) {
-    const std::string_view role = m.role == Role::assistant ? "assistant" : "user";
-    if (turns.empty() || turns.back().role != role) {
-        turns.push_back({role, {}});
-    }
-    auto& content = turns.back().content;
-    const bool keep_thinking = replays_thinking(m, endpoint);
+// The conversation as this wire's turns: consecutive messages of one wire role are merged, so tool
+// results and the next user text share one "user" turn. A turn opens with its first block: a
+// message without one (an assistant's that held only another provider's thinking) leaves nothing.
+class Turns {
+public:
+    Turns(json::Writer& out, const Endpoint& endpoint, std::string_view model)
+        : out_(out), endpoint_(endpoint), model_(model) {}
 
-    for (const auto& part : m.parts) {
-        if (const auto* t = std::get_if<Text>(&part)) {
-            if (!t->text.empty()) { // the API rejects empty text blocks
-                content.push_back({{"type", "text"}, {"text", t->text}});
-            }
-        } else if (const auto* th = std::get_if<Thinking>(&part)) {
-            if (!keep_thinking || !goes_back(*th, model)) {
-                continue;
-            }
-            if (th->redacted) {
-                content.push_back({{"type", "redacted_thinking"}, {"data", th->signature}});
-            } else {
-                content.push_back(
-                    {{"type", "thinking"}, {"thinking", th->text}, {"signature", th->signature}});
-            }
-        } else if (const auto* img = std::get_if<Image>(&part)) {
-            // An image returned by a tool (read on a .png) belongs inside that tool_result.
-            if (m.role == Role::tool && !content.empty() &&
-                json::string_at(content.back().as_object(), "type") == "tool_result") {
-                auto& result = content.back().as_object();
-                auto& inner = result["content"];
-                if (inner.is_string()) {
-                    boost::json::array blocks;
-                    if (!inner.as_string().empty()) {
-                        blocks.push_back({{"type", "text"}, {"text", inner.as_string()}});
-                    }
-                    inner = std::move(blocks);
+    void add(const Message& m) {
+        const std::string_view role = m.role == Role::assistant ? "assistant" : "user";
+        const bool keep_thinking = replays_thinking(m, endpoint_);
+        for (const auto& part : m.parts) {
+            if (const auto* t = std::get_if<Text>(&part)) {
+                if (!t->text.empty()) { // the API rejects empty text blocks
+                    begin_block(role);
+                    out_.member("type", "text").member("text", t->text).end_object();
                 }
-                inner.as_array().push_back(image_block(*img));
-            } else {
-                content.push_back(image_block(*img));
+            } else if (const auto* th = std::get_if<Thinking>(&part)) {
+                if (keep_thinking && goes_back(*th, model_)) {
+                    begin_block(role);
+                    thinking(*th);
+                }
+            } else if (const auto* img = std::get_if<Image>(&part)) {
+                // An image returned by a tool (read on a .png) belongs inside that tool_result.
+                if (m.role == Role::tool && result_ != nullptr && role_ == role) {
+                    images_.push_back(img);
+                } else {
+                    begin_block(role);
+                    image(*img);
+                }
+            } else if (const auto* call = std::get_if<ToolCall>(&part)) {
+                begin_block(role);
+                out_.member("type", "tool_use")
+                    .member("id", call->id)
+                    .member("name", call->name)
+                    .member("input", call->args)
+                    .end_object();
+            } else if (const auto* result = std::get_if<ToolResult>(&part)) {
+                begin_block(role);
+                result_ = result;
             }
-        } else if (const auto* call = std::get_if<ToolCall>(&part)) {
-            content.push_back({{"type", "tool_use"},
-                               {"id", call->id},
-                               {"name", call->name},
-                               {"input", call->args}});
-        } else if (const auto* result = std::get_if<ToolResult>(&part)) {
-            content.push_back({{"type", "tool_result"},
-                               {"tool_use_id", result->call_id},
-                               {"content", result->content},
-                               {"is_error", result->is_error}});
         }
     }
-    if (content.empty()) { // e.g. an assistant turn that held only another provider's thinking
-        turns.pop_back();
+
+    // After the last message. `mark`: what goes into the last block of the newest user turn, and
+    // of the one the request before this one ended with: its entry is found there even when this
+    // step added more than the 20 blocks looked back from a mark (only Anthropic's own API counts
+    // a run of tool calls or results as one).
+    void finish(std::string_view mark) {
+        end_turn();
+        for (const auto end : {newest_, before_}) { // the later one first: the other stays put
+            if (end != 0 && !mark.empty()) {
+                out_.insert(end, mark);
+            }
+        }
     }
-}
+
+private:
+    void begin_block(std::string_view role) {
+        if (role_ != role) {
+            end_turn();
+            role_ = role;
+            out_.begin_object().member("role", role).key("content").begin_array();
+        }
+        end_result();
+        out_.begin_object();
+    }
+
+    void end_turn() {
+        if (role_.empty()) {
+            return;
+        }
+        end_result();
+        if (role_ == "user") {
+            before_ = std::exchange(newest_, out_.size() - 1); // where its last block ends
+        }
+        out_.end_array().end_object();
+    }
+
+    // A result is written when what follows it is known: the images it came with are inside it.
+    void end_result() {
+        const auto* result = std::exchange(result_, nullptr);
+        if (result == nullptr) {
+            return;
+        }
+        out_.member("type", "tool_result").member("tool_use_id", result->call_id).key("content");
+        if (images_.empty()) {
+            out_.string(result->content);
+        } else {
+            out_.begin_array();
+            if (!result->content.empty()) {
+                out_.begin_object()
+                    .member("type", "text")
+                    .member("text", result->content)
+                    .end_object();
+            }
+            for (const auto* img : images_) {
+                out_.begin_object();
+                image(*img);
+            }
+            out_.end_array();
+            images_.clear();
+        }
+        out_.member("is_error", result->is_error).end_object();
+    }
+
+    void thinking(const Thinking& thinking) {
+        if (thinking.redacted) {
+            out_.member("type", "redacted_thinking").member("data", thinking.signature);
+        } else {
+            out_.member("type", "thinking")
+                .member("thinking", thinking.text)
+                .member("signature", thinking.signature);
+        }
+        out_.end_object();
+    }
+
+    void image(const Image& image) {
+        out_.member("type", "image")
+            .key("source")
+            .begin_object()
+            .member("type", "base64")
+            .member("media_type", image.media_type)
+            .member("data", image.base64)
+            .end_object()
+            .end_object();
+    }
+
+    json::Writer& out_;
+    const Endpoint& endpoint_;
+    std::string_view model_;
+    std::string_view role_{};            // of the turn that is open
+    const ToolResult* result_ = nullptr; // its last block, begun
+    std::vector<const Image*> images_{}; // of that result
+    std::size_t newest_ = 0;             // of the user turns, where the last block ends
+    std::size_t before_ = 0;             // the same of the one before
+};
 
 std::int64_t thinking_budget(Reasoning reasoning, std::int64_t max_tokens) {
     constexpr std::int64_t kMinBudget = 1024;
@@ -157,54 +217,50 @@ net::Request encode_anthropic(const Endpoint& endpoint, const Request& request) 
     // hour, unless the host refused the ttl.
     const auto model = detail::true_name(endpoint, request);
     const bool hour = request.cache_hour && endpoint.quirks.cache_ttl && detail::is_claude(model);
-    boost::json::object body{
-        {"model", request.model}, {"max_tokens", request.max_tokens}, {"stream", true}};
-    boost::json::array system{};
-    if (!request.system.empty()) {
-        boost::json::object stable{{"type", "text"}, {"text", request.system}};
-        if (request.cache) {
-            stable["cache_control"] = ephemeral(hour);
+    // A mark is the last member of a block, never its first: hence the comma.
+    const std::string_view mark = !request.cache ? ""
+                                  : hour ? R"(,"cache_control":{"type":"ephemeral","ttl":"1h"})"
+                                         : R"(,"cache_control":{"type":"ephemeral"})";
+    json::Writer body{body_bytes(request)};
+    body.begin_object()
+        .member("model", request.model)
+        .member("max_tokens", request.max_tokens)
+        .member("stream", true);
+    if (!request.system.empty() || !request.system_tail.empty()) {
+        body.key("system").begin_array();
+        if (!request.system.empty()) {
+            body.begin_object().member("type", "text").member("text", request.system);
+            body.insert(body.size(), mark);
+            body.end_object();
         }
-        system.push_back(std::move(stable));
-    }
-    if (!request.system_tail.empty()) {
-        system.push_back({{"type", "text"}, {"text", request.system_tail}});
-    }
-    if (!system.empty()) {
-        body["system"] = std::move(system);
+        if (!request.system_tail.empty()) {
+            body.begin_object()
+                .member("type", "text")
+                .member("text", request.system_tail)
+                .end_object();
+        }
+        body.end_array();
     }
 
-    std::vector<WireTurn> turns{};
+    body.key("messages").begin_array();
+    Turns turns{body, endpoint, model};
     for (const auto& m : request.messages) {
-        append_message(turns, m, endpoint, model);
+        turns.add(m);
     }
-    if (request.cache) {
-        // The newest user turn, and the one the request before this one ended with: its entry is
-        // found there even when this step added more than the 20 blocks looked back from a mark
-        // (only Anthropic's own API counts a run of tool calls or results as one).
-        for (auto& turn : turns | std::views::reverse | std::views::filter([](const WireTurn& t) {
-                              return t.role == "user" && !t.content.empty();
-                          }) | std::views::take(2)) {
-            turn.content.back().as_object()["cache_control"] = ephemeral(hour);
-        }
-    }
-    boost::json::array messages{};
-    messages.reserve(turns.size());
-    for (auto& turn : turns) {
-        messages.push_back({{"role", turn.role}, {"content", std::move(turn.content)}});
-    }
-    body["messages"] = std::move(messages);
+    turns.finish(mark);
+    body.end_array();
 
     if (!request.tools.empty()) {
-        boost::json::array tools{};
+        body.key("tools").begin_array();
         for (const auto& t : request.tools) {
-            tools.push_back(
-                {{"name", t.name}, {"description", t.description}, {"input_schema", t.schema}});
+            body.begin_object()
+                .member("name", t.name)
+                .member("description", t.description)
+                .member("input_schema", t.schema)
+                .end_object();
         }
-        if (request.cache) {
-            tools.back().as_object()["cache_control"] = ephemeral(hour);
-        }
-        body["tools"] = std::move(tools);
+        body.insert(body.size() - 1, mark); // in the last one
+        body.end_array();
     }
     // Off is no `thinking` for Claude: "disabled" is refused by its models that always think. Any
     // other model thinks at its own level unless told one, so it is told the least.
@@ -214,20 +270,24 @@ net::Request encode_anthropic(const Endpoint& endpoint, const Request& request) 
     const auto reasoning = least ? Reasoning::low : std::min(request.reasoning, most);
     if (thinking_form(endpoint, request) == ThinkingForm::adaptive) {
         if (const auto level = detail::effort(reasoning); !level.empty()) {
-            body["thinking"] = {{"type", "adaptive"}};
-            body["output_config"] = {{"effort", level}};
+            body.key("thinking").begin_object().member("type", "adaptive").end_object();
+            body.key("output_config").begin_object().member("effort", level).end_object();
         } else if (request.reasons) {
             // Claude 5 and later think when nothing is said, at their medium or high.
-            body["output_config"] = {{"effort", "low"}};
+            body.key("output_config").begin_object().member("effort", "low").end_object();
         }
     } else if (const auto budget = thinking_budget(reasoning, request.max_tokens); budget > 0) {
-        body["thinking"] = {{"type", "enabled"}, {"budget_tokens", budget}};
+        body.key("thinking")
+            .begin_object()
+            .member("type", "enabled")
+            .member("budget_tokens", budget)
+            .end_object();
     }
 
-    detail::add_routing(body, endpoint, request.model);
-    detail::add_data_policy(body, endpoint, request);
+    detail::add_routing(body, endpoint, request);
+    body.end_object();
     return detail::json_post(api_url(endpoint.base_url, "/messages"),
-                             body,
+                             std::move(body),
                              auth_headers(Dialect::anthropic, endpoint.key, endpoint.bearer),
                              detail::session_of(endpoint, request));
 }

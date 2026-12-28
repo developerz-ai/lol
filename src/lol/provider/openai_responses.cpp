@@ -10,6 +10,7 @@
 
 #include "lol/provider/dialect.hpp"
 #include "lol/provider/dialect_util.hpp"
+#include "lol/provider/estimate.hpp"
 #include "lol/provider/json_util.hpp"
 
 #include <algorithm>
@@ -23,140 +24,154 @@ namespace lol::provider {
 
 namespace {
 
-boost::json::array input_content(const Message& m) {
-    boost::json::array content{};
-    for (const auto& part : m.parts) {
-        if (const auto* t = std::get_if<Text>(&part); t != nullptr && !t->text.empty()) {
-            content.push_back({{"type", "input_text"}, {"text", t->text}});
-        } else if (const auto* img = std::get_if<Image>(&part)) {
-            content.push_back({{"type", "input_image"}, {"image_url", detail::data_url(*img)}});
-        }
-    }
-    return content;
-}
-
 std::string_view system_role(const Endpoint& endpoint) {
     return endpoint.quirks.developer_role ? "developer" : "system";
 }
 
-void append_system(boost::json::array& input, std::string_view role, std::string_view text) {
-    if (!text.empty()) {
-        input.push_back(
-            {{"role", role},
-             {"content", boost::json::array{{{"type", "input_text"}, {"text", text}}}}});
+// `mark`: this text ends what agents of one role share (detail::marks_shared).
+void append_system(json::Writer& input, std::string_view role, std::string_view text, bool mark) {
+    if (text.empty()) {
+        return;
     }
+    input.begin_object().member("role", role).key("content").begin_array();
+    input.begin_object().member("type", "input_text").member("text", text);
+    if (mark) {
+        detail::mark_shared(input);
+    }
+    input.end_object().end_array().end_object();
 }
 
 // The turn's output items in the order they came: reasoning belongs before what it led to.
-void append_assistant(boost::json::array& input, const Message& m, const Endpoint& endpoint) {
+void append_assistant(json::Writer& input, const Message& m, const Endpoint& endpoint) {
     const bool replays = replays_thinking(m, endpoint);
-    boost::json::array reasoning{}; // held until the item it led to: alone it is a 400
-    const auto led_to = [&](boost::json::object item) {
-        input.insert(input.end(), reasoning.begin(), reasoning.end());
-        reasoning.clear();
-        input.push_back(std::move(item));
+    auto held = m.parts.begin(); // reasoning from here on waits for its item: alone it is a 400
+    const auto led_to = [&](std::vector<Part>::const_iterator item) {
+        for (; held != item; ++held) {
+            const auto* thinking = std::get_if<Thinking>(&*held);
+            if (thinking != nullptr && replays &&
+                detail::signature_of(*thinking) == detail::Signature::item) {
+                const detail::EventJson kept(thinking->signature);
+                if (const auto* reasoning = kept.object()) {
+                    input.value(*reasoning);
+                }
+            }
+        }
     };
-    for (const auto& part : m.parts) {
-        if (const auto* thinking = std::get_if<Thinking>(&part)) {
-            if (replays && detail::signature_of(*thinking) == detail::Signature::item) {
-                boost::system::error_code ec{};
-                if (auto item = boost::json::parse(thinking->signature, ec); !ec) {
-                    reasoning.push_back(std::move(item));
-                }
+    for (auto part = m.parts.begin(); part != m.parts.end(); ++part) {
+        if (const auto* text = std::get_if<Text>(&*part); text != nullptr && !text->text.empty()) {
+            led_to(part);
+            // Plain string content: an output_text item would also need its annotations.
+            input.begin_object().member("role", "assistant").member("content", text->text);
+            if (replays && !text->phase.empty()) {
+                input.member("phase", text->phase);
             }
-        } else if (const auto* text = std::get_if<Text>(&part)) {
-            if (!text->text.empty()) {
-                // Plain string content: an output_text item would also need its annotations.
-                boost::json::object said{{"role", "assistant"}, {"content", text->text}};
-                if (replays && !text->phase.empty()) {
-                    said["phase"] = text->phase;
-                }
-                led_to(std::move(said));
-            }
-        } else if (const auto* call = std::get_if<ToolCall>(&part)) {
-            led_to({{"type", "function_call"},
-                    {"call_id", call->id},
-                    {"name", call->name},
-                    {"arguments", detail::args_text(*call)}});
+            input.end_object();
+        } else if (const auto* call = std::get_if<ToolCall>(&*part)) {
+            led_to(part);
+            input.begin_object()
+                .member("type", "function_call")
+                .member("call_id", call->id)
+                .member("name", call->name);
+            detail::write_arguments(input, *call).end_object();
         }
     }
 }
 
-void append_input(boost::json::array& input, const Message& m, const Endpoint& endpoint) {
-    switch (m.role) {
-    case Role::system:
-    case Role::user: {
-        auto content = input_content(m);
-        if (!content.empty()) {
-            input.push_back(
-                {{"role",
-                  m.role == Role::system ? system_role(endpoint) : std::string_view{"user"}},
-                 {"content", std::move(content)}});
-        }
+// The texts (when `texts`) and images of `m` as one turn; without any there is no turn.
+void append_turn(json::Writer& input, std::string_view role, const Message& m, bool texts) {
+    const auto text_in = [texts](const Part& part) {
+        const auto* t = std::get_if<Text>(&part);
+        return texts && t != nullptr && !t->text.empty() ? t : nullptr;
+    };
+    if (std::ranges::none_of(m.parts, [&](const Part& part) {
+            return text_in(part) != nullptr || std::holds_alternative<Image>(part);
+        })) {
         return;
     }
+    input.begin_object().member("role", role).key("content").begin_array();
+    for (const auto& part : m.parts) {
+        if (const auto* t = text_in(part)) {
+            input.begin_object().member("type", "input_text").member("text", t->text).end_object();
+        } else if (const auto* img = std::get_if<Image>(&part)) {
+            input.begin_object().member("type", "input_image");
+            detail::write_image(input, "image_url", *img).end_object();
+        }
+    }
+    input.end_array().end_object();
+}
+
+void append_input(json::Writer& input, const Message& m, const Endpoint& endpoint) {
+    switch (m.role) {
+    case Role::system:
+        append_turn(input, system_role(endpoint), m, true);
+        return;
+    case Role::user:
+        append_turn(input, "user", m, true);
+        return;
     case Role::assistant:
         append_assistant(input, m, endpoint);
         return;
-    case Role::tool: {
-        boost::json::array images{};
+    case Role::tool:
         for (const auto& part : m.parts) {
             if (const auto* r = std::get_if<ToolResult>(&part)) {
-                input.push_back({{"type", "function_call_output"},
-                                 {"call_id", r->call_id},
-                                 {"output", r->content}});
-            } else if (const auto* img = std::get_if<Image>(&part)) {
-                images.push_back({{"type", "input_image"}, {"image_url", detail::data_url(*img)}});
+                input.begin_object()
+                    .member("type", "function_call_output")
+                    .member("call_id", r->call_id)
+                    .member("output", r->content)
+                    .end_object();
             }
         }
-        if (!images.empty()) { // function_call_output carries text only
-            input.push_back({{"role", "user"}, {"content", std::move(images)}});
-        }
+        append_turn(input, "user", m, false); // function_call_output carries text only
         return;
-    }
     }
 }
 
 } // namespace
 
 net::Request encode_openai_responses(const Endpoint& endpoint, const Request& request) {
-    boost::json::object body{{"model", request.model},
-                             {"stream", true},
-                             {"store", false},
-                             {"max_output_tokens", request.max_tokens}};
-    boost::json::array input{};
-    append_system(input, system_role(endpoint), request.system);
-    if (!input.empty()) {
-        detail::mark_shared(input[0].at("content").at(0).as_object(), endpoint, request);
-    }
-    append_system(input, system_role(endpoint), request.system_tail);
+    json::Writer body{body_bytes(request)};
+    body.begin_object()
+        .member("model", request.model)
+        .member("stream", true)
+        .member("store", false)
+        .member("max_output_tokens", request.max_tokens);
+    body.key("input").begin_array();
+    append_system(
+        body, system_role(endpoint), request.system, detail::marks_shared(endpoint, request));
+    append_system(body, system_role(endpoint), request.system_tail, false);
     for (const auto& m : request.messages) {
-        append_input(input, m, endpoint);
+        append_input(body, m, endpoint);
     }
-    body["input"] = std::move(input);
+    body.end_array();
     if (!request.tools.empty()) {
-        boost::json::array tools{};
+        body.key("tools").begin_array();
         for (const auto& t : request.tools) {
             // strict: false keeps the caller's schema as written; strict mode would make every
             // optional property required.
-            tools.push_back({{"type", "function"},
-                             {"name", t.name},
-                             {"description", t.description},
-                             {"parameters", t.schema},
-                             {"strict", false}});
+            body.begin_object()
+                .member("type", "function")
+                .member("name", t.name)
+                .member("description", t.description)
+                .member("parameters", t.schema)
+                .member("strict", false)
+                .end_object();
         }
-        body["tools"] = std::move(tools);
+        body.end_array();
     }
     if (const auto level = detail::effort(request, endpoint.quirks);
         !level.empty() && endpoint.quirks.thinking != ThinkingFormat::none) {
-        body["reasoning"] = {{"effort", level}, {"summary", "auto"}};
+        body.key("reasoning")
+            .begin_object()
+            .member("effort", level)
+            .member("summary", "auto")
+            .end_object();
     }
     const auto session = detail::session_of(endpoint, request);
     detail::add_cache_words(body, endpoint, request, session);
-    detail::add_routing(body, endpoint, request.model);
-    detail::add_data_policy(body, endpoint, request);
+    detail::add_routing(body, endpoint, request);
+    body.end_object();
     return detail::json_post(api_url(endpoint.base_url, "/responses"),
-                             body,
+                             std::move(body),
                              auth_headers(Dialect::openai_responses, endpoint.key),
                              session);
 }

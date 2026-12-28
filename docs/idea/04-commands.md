@@ -56,7 +56,7 @@ A `/goal` that starts at the build: no sizing, no plan of its own.
 5. **Slice** into path-disjoint sets; it fits one context → main does it; else a hive ([05](05-subagents.md)).
 6. **Build primitive-first**, failing test first.
 7. **Gate**: the repo's own check (`bin/check`, `make check`, `bun run verify`, `cargo test`…, discovered from CLAUDE.md/README/CI config), wrapped in the heavy queue ([06](06-worktrees-and-queues.md)). Red → fix the cause; never loosen a lint rule, skip a test, or narrow the gate.
-8. **Clean-up pass** on the diff with a fresh context: debug prints, dead code, tests of the framework, stray files.
+8. **Clean-up pass** after each slice, by main, reading its diff as a stranger: debug prints, dead code, tests of the framework, stray files. A `review` agent only for a risky change.
 9. **Ship**: branch, commit, push, one PR (big PRs fine; one area per PR), watch CI, fix red, merge on green when the repo allows it. No git remote/PR flow → stop at a commit.
 10. **Re-check** the original symptom after merge; leave docs and status.yml true.
 11. **Next slice** until every done-when item is met, then **report**: changed · verified (commands run) · PR/merge · assumed · deferred + why (never omitted).
@@ -93,11 +93,12 @@ Existing `.claude/` content is kept; lol merges, and reports what it added or ch
 ## `/resume [1-4]` — back to where it was
 Sessions are kept per repo, latest 4 ([07](07-storage.md)). `/resume` (or `lol -r`) shows them, newest first; `/resume` leaves out the one you are in:
 ```
-1  12 min ago    /feature backups to 3 clouds    stopped · 1.2M tok
+1  12 min ago    /feature backups to 3 clouds    stopped · 7/12 · 1.2M tok · PRs 2/3 · 101-backups
 2  3 h ago       /planx pricing page             done · 310k tok
 3  yesterday     fix flaky auth test             done · 95k tok
 ```
-Planned: progress, PRs and the plan's name per row.
+Behind how it ended: the todo list (`7/12`, without dropped items; nothing when all of a `done` one is), the tokens and, while a run is unfinished, its PRs (merged / all) and its plan's directory. What lol cannot read is left out. A narrow window drops the plan first, then the titles' ends, the PRs, the tokens, under about 50 columns the progress.
+
 Pick by number (`/resume 1`, `lol -r 1`), arrows + Enter, or `lol -c` for the newest. `lol --resume=id:83` takes exactly that session, which a script or a printed command needs: the other two mean another one as soon as something else runs here.
 - Restores the full history (compacted as stored, pictures left out), the model and the todo list (every item's status, PR, reason and needs). An open PR is re-read with `pr {}`; background commands ended with the lol that ran them.
 - **An unfinished `/feature` or `/goal` continues by itself**: goal, done-when list and the judge's last gaps are re-injected; the run re-checks the workspace (`git status`, `pr {}`, `status.yml`) before acting, since the world may have moved (distrust the paperwork); then the loop runs until done. No "continue" needed. A plain line that was cut off is not taken up: the conversation is there, and lol waits for you. Two cases wait for a line instead: a run you paused with Esc, and one that a cap (`--max-cost`, `--max-turns`) stopped. A plain line then goes on with the same goal, and is added to it (the judge reads the goal, not the conversation); `/goal`, another command or a skill replaces it.
@@ -106,7 +107,7 @@ Pick by number (`/resume 1`, `lol -r 1`), arrows + Enter, or `lol -c` for the ne
   - *Tokens and cost* are the sum of the session's `usage` rows since the run began, so a `kill -9` loses no reply that was billed. *Files* and *checks* are what the agents' calls reported, kept with the run ([07](07-storage.md)), and not what git sees changed since its start: in a dirty tree, or after a pull, that would name the work of others. A check from before a stop shows as `not known whether it still holds`, until it is run again.
   - *What nobody knows is said, never shown as zero*: a row `unknown` for what an older lol did without keeping it, and for what was changed and checked in the last moments before a `kill -9` or a power cut (its cost then reads `~$1.23`: a reply in flight was never billed to lol).
   - *`--max-cost` counts from the start of each lol*: it is the cap of the command you type, and a `next:` line that repeats it would else stop at once. So that it is never passed unseen, a run taken up under it says what it cost before (stderr, and a `notice` event in `--json`).
-- The picker shows how a session ended: `done`, `paused`, or `stopped: <why>`.
+- The picker shows how a session ended: `done`, `paused`, `stopped: <why>`, `stopped: cut off` when no lol wrote its end (a kill, a power cut), or `active` while another lol works in it.
 - A finished session resumes as a plain conversation with all its context.
 
 ## `/effort [auto | off | low | medium | high | xhigh | max]` — how much it thinks

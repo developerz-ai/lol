@@ -6,7 +6,8 @@
   "description": "Flat catalogs with loud misses",
   "exports": {
     ".": "./src/index.ts",
-    "./deck": "./src/deck.ts"
+    "./deck": "./src/deck.ts",
+    "./look": "./src/look.ts"
   },
   "scripts": {
     "typecheck": "tsc --noEmit -p ../../tsconfig.json"

@@ -32,14 +32,23 @@
     "title": "{title}"
   },
   "signIn": {
+    "check": {
+      "needsScript": "Signing in needs JavaScript here: a short check keeps robots out.",
+      "passed": "Checked. On to GitHub…",
+      "title": "Check that you are a person",
+      "waits": "One moment, a short check is loading."
+    },
     "description": "Sign in with GitHub to see your servers.",
     "lede": "GitHub tells this site who you are: your id, name and picture. Nothing else is asked for.",
     "title": "Sign in",
     "why": {
       "again": "That sign-in took too long, or was opened twice. Start it again.",
+      "blocked": "The check did not work in this browser. If you block content, allow hcaptcha.com on this page, then press the button again.",
       "broken": "The sign-in failed here, not at GitHub. Try again; if it stays so, tell us on GitHub.",
       "cancelled": "GitHub says the sign-in was cancelled. Nothing was changed.",
-      "github": "GitHub did not answer as it should. Try again in a minute."
+      "check": "There is a short check before GitHub. Press the button to start it.",
+      "github": "GitHub did not answer as it should. Try again in a minute.",
+      "refused": "hCaptcha did not accept the check. It counts once, and for two minutes. Press the button and do it again."
     }
   }
 }

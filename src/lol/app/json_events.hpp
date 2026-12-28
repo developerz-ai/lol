@@ -29,7 +29,7 @@ namespace lol::app {
 
 // The `lol -p --json` stream (contracts § 6): one JSON object per line on stdout, flushed per
 // line so a script sees each event as it happens. Every string passes through `scrub` (the
-// key scrubber) before it is written, object keys included. LinkEvents adds what only a REPL has.
+// key scrubber) before it is written, object keys included. LinkEvents adds what only a link has.
 class JsonEvents {
 public:
     using Scrub = app::Scrub;

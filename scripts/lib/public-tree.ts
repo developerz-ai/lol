@@ -45,6 +45,7 @@ export const PUBLIC_REPOS: ReadonlySet<string> = new Set([
   `${org}/claude-task-master`,
   `${org}/ai-task-master`,
   `${org}/ultimate`,
+  `${org}/universal-lsp`,
   `${owner}/codegraph`,
 ]);
 

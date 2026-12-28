@@ -337,6 +337,9 @@ TEST_CASE("a slow update never replaces what a quicker one installed", "[update]
         };
     }
     SECTION("into the same file") {
+        // The size is the same, so only the mtime tells: the old one is of an earlier clock tick.
+        std::filesystem::last_write_time(
+            f.exe, std::filesystem::file_time_type::clock::now() - std::chrono::hours{24});
         options.say = [&](std::string_view) { test::write_file(f.exe, later, 0755); };
     }
     const auto r = self_update(options, f.http);

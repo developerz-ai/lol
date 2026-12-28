@@ -288,6 +288,9 @@ TEST_CASE("walk stops when the callback says so", "[tools][walk]") {
 TEST_CASE("display_path is cwd-relative inside the cwd, absolute outside", "[tools][walk]") {
     CHECK(display_path("/r/src/a.cpp", "/r") == "src/a.cpp");
     CHECK(display_path("/other/a.cpp", "/r") == "/other/a.cpp");
+    CHECK(display_path("/a.cpp", "/r") == "/a.cpp");
+    CHECK(display_path("/r/..a.cpp", "/r") == "..a.cpp"); // a name, not the parent
+    CHECK(display_path("/r", "/r") == ".");
 }
 
 TEST_CASE("wildmatch: POSIX named classes inside a bracket expression", "[tools][walk]") {

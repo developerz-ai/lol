@@ -5,9 +5,11 @@
 
 #include "lol/provider/dialect.hpp"
 #include "lol/provider/dialect_util.hpp"
+#include "lol/provider/estimate.hpp"
 #include "lol/provider/json_util.hpp"
 
 #include <algorithm>
+#include <cstddef>
 #include <format>
 #include <iterator>
 #include <ranges>
@@ -19,203 +21,238 @@ namespace lol::provider {
 
 namespace {
 
-// Content of a user-side turn: a plain string when it is only text, else typed parts.
-boost::json::value user_content(const Message& m) {
-    const bool has_image = std::ranges::any_of(
-        m.parts, [](const Part& p) { return std::holds_alternative<Image>(p); });
-    if (!has_image) {
-        return boost::json::string{text_of(m)};
-    }
-    boost::json::array parts{};
-    for (const auto& part : m.parts) {
-        if (const auto* t = std::get_if<Text>(&part); t != nullptr && !t->text.empty()) {
-            parts.push_back({{"type", "text"}, {"text", t->text}});
-        } else if (const auto* img = std::get_if<Image>(&part)) {
-            parts.push_back(
-                {{"type", "image_url"}, {"image_url", {{"url", detail::data_url(*img)}}}});
-        }
-    }
-    return parts;
+bool has_text(const Message& m) {
+    return std::ranges::any_of(m.parts, [](const Part& p) {
+        const auto* t = std::get_if<Text>(&p);
+        return t != nullptr && !t->text.empty();
+    });
 }
 
-// A user or tool message with something to mark.
-bool takes_mark(const boost::json::value& v) {
-    const auto& m = v.as_object();
-    const auto role = json::string_at(m, "role");
-    const auto* content = m.if_contains("content");
-    return (role == "user" || role == "tool") && content != nullptr &&
-           ((content->is_string() && !content->as_string().empty()) ||
-            (content->is_array() && !content->as_array().empty()));
-}
-
-// Turns `content` into typed parts with cache_control on the last one.
-void mark_cached(boost::json::object& message) {
-    auto& content = message["content"];
-    if (content.is_string()) {
-        content = boost::json::array{{{"type", "text"}, {"text", content.as_string()}}};
-    }
-    if (auto* parts = content.if_array(); parts != nullptr && !parts->empty()) {
-        parts->back().as_object()["cache_control"] = {{"type", "ephemeral"}};
-    }
+template <typename T>
+bool has_part(const Message& m) {
+    return std::ranges::any_of(m.parts, [](const Part& p) { return std::holds_alternative<T>(p); });
 }
 
 class ChatEncoder {
 public:
     ChatEncoder(const Endpoint& endpoint, const Request& request)
-        : endpoint_(endpoint), request_(request), q_(endpoint.quirks) {}
+        : endpoint_(endpoint), request_(request), q_(endpoint.quirks), out_(body_bytes(request)) {}
 
     net::Request encode() {
-        boost::json::object body{{"model", request_.model}, {"stream", true}};
-        body[q_.max_tokens_field == MaxTokensField::max_tokens ? "max_tokens"
-                                                               : "max_completion_tokens"] =
-            request_.max_tokens;
+        out_.begin_object()
+            .member("model", request_.model)
+            .member("stream", true)
+            .member(q_.max_tokens_field == MaxTokensField::max_tokens ? "max_tokens"
+                                                                      : "max_completion_tokens",
+                    request_.max_tokens);
         if (q_.usage_in_streaming) {
-            body["stream_options"] = {{"include_usage", true}};
+            out_.key("stream_options").begin_object().member("include_usage", true).end_object();
         }
-        body["messages"] = messages();
-        add_tools(body);
-        add_reasoning(body);
+        out_.key("messages").begin_array();
+        messages();
+        out_.end_array();
+        add_tools();
+        add_reasoning();
         const auto session = detail::session_of(endpoint_, request_);
-        detail::add_cache_words(body, endpoint_, request_, session);
-        detail::add_routing(body, endpoint_, request_.model);
-        detail::add_data_policy(body, endpoint_, request_);
+        detail::add_cache_words(out_, endpoint_, request_, session);
+        detail::add_routing(out_, endpoint_, request_);
+        out_.end_object();
         return detail::json_post(api_url(endpoint_.base_url, "/chat/completions"),
-                                 body,
+                                 std::move(out_),
                                  auth_headers(Dialect::openai_chat, endpoint_.key),
                                  session);
     }
 
 private:
-    boost::json::array messages() {
+    // The content of a user or tool message with something to mark: where it stands in the body.
+    struct Content {
+        std::size_t begin = 0;
+        std::size_t end = 0; // 0: there is none
+        bool parts = false;  // typed ones; else a string
+    };
+
+    void messages() {
         const bool cache = request_.cache && q_.cache_marks &&
                            cached_by_mark(detail::true_name(endpoint_, request_));
-        boost::json::array out{};
-        if (!request_.system.empty() || !request_.system_tail.empty()) {
-            const auto role = q_.developer_role ? "developer" : "system";
-            boost::json::object sys{{"role", role}, {"content", detail::whole_system(request_)}};
-            boost::json::object stable{{"type", "text"}, {"text", request_.system}};
-            const auto unmarked = stable.size();
-            if (cache) {
-                stable["cache_control"] = {{"type", "ephemeral"}};
-            }
-            detail::mark_shared(stable, endpoint_, request_);
-            if (stable.size() > unmarked && !request_.system.empty()) {
-                // The mark ends the stable part; the volatile tail follows it unmarked.
-                boost::json::array content{std::move(stable)};
-                if (!request_.system_tail.empty()) {
-                    content.push_back({{"type", "text"}, {"text", request_.system_tail}});
-                }
-                sys["content"] = std::move(content);
-            }
-            out.push_back(std::move(sys));
-        }
+        system(cache);
         std::string_view previous{};
         for (const auto& m : request_.messages) {
-            if (m.role != Role::tool && flush_images(out)) {
+            if (m.role != Role::tool && flush_images()) {
                 previous = "user";
             }
             if (m.role == Role::user && previous == "tool" && q_.assistant_after_tool_result) {
-                out.push_back({{"role", "assistant"}, {"content", "Tool results received."}});
+                out_.begin_object()
+                    .member("role", "assistant")
+                    .member("content", "Tool results received.")
+                    .end_object();
+                answered_ = true;
             }
-            previous = append(out, m);
+            previous = append(m);
         }
-        flush_images(out);
+        flush_images();
         if (cache) {
             // The newest turn that carries content: in a tool loop that is a tool result, so the
             // mark moves with every step instead of staying on the first user message. And where
             // the request before this one had it: a step of many calls would push that entry out
             // of the 20 blocks a vendor looks back from a mark.
-            const auto newest = std::ranges::find_if(out | std::views::reverse, takes_mark);
-            const auto answer =
-                std::ranges::find(newest, out.rend(), "assistant", [](const boost::json::value& v) {
-                    return json::string_at(v.as_object(), "role");
-                });
-            const auto before = std::ranges::find_if(answer, out.rend(), takes_mark);
-            for (const auto& at : {newest, before}) {
-                if (at != out.rend()) {
-                    mark_cached(at->as_object());
-                }
-            }
+            mark(newest_); // the later one first: the other stays put
+            mark(before_);
         }
-        return out;
+    }
+
+    // System prompt and its volatile tail as one text: this format has one slot for them.
+    void system(bool cache) {
+        const auto& stable = request_.system;
+        const auto& tail = request_.system_tail;
+        if (stable.empty() && tail.empty()) {
+            return;
+        }
+        out_.begin_object()
+            .member("role", q_.developer_role ? "developer" : "system")
+            .key("content");
+        const bool shared = detail::marks_shared(endpoint_, request_);
+        if ((cache || shared) && !stable.empty()) {
+            // The mark ends the stable part; the volatile tail follows it unmarked.
+            out_.begin_array().begin_object().member("type", "text").member("text", stable);
+            if (cache) {
+                out_.key("cache_control").begin_object().member("type", "ephemeral").end_object();
+            }
+            if (shared) {
+                detail::mark_shared(out_);
+            }
+            out_.end_object();
+            if (!tail.empty()) {
+                text_part(tail);
+            }
+            out_.end_array();
+        } else {
+            out_.begin_string().add(stable);
+            out_.add(stable.empty() || tail.empty() ? "" : "\n\n").add(tail).end_string();
+        }
+        out_.end_object();
     }
 
     // Returns the wire role of the last message appended.
-    std::string_view append(boost::json::array& out, const Message& m) {
+    std::string_view append(const Message& m) {
         switch (m.role) {
-        case Role::system:
-            out.push_back(
-                {{"role", q_.mid_convo_system ? "system" : "user"}, {"content", text_of(m)}});
-            return q_.mid_convo_system ? "system" : "user";
+        case Role::system: {
+            const std::string_view role = q_.mid_convo_system ? "system" : "user";
+            out_.begin_object().member("role", role).key("content");
+            const auto begin = out_.size();
+            all_text(m);
+            if (!q_.mid_convo_system) {
+                note_content(begin);
+            }
+            out_.end_object();
+            return role;
+        }
         case Role::user:
-            out.push_back({{"role", "user"}, {"content", user_content(m)}});
+            append_user(m);
             return "user";
         case Role::assistant:
-            append_assistant(out, m);
+            append_assistant(m);
             return "assistant";
         case Role::tool:
-            return append_tool_results(out, m);
+            append_tool_results(m);
+            return "tool";
         }
         return "";
     }
 
-    void append_assistant(boost::json::array& out, const Message& m) {
-        boost::json::object msg{{"role", "assistant"}};
-        boost::json::array calls{};
-        const bool replays = q_.replay_reasoning && replays_thinking(m, endpoint_);
-        std::string reasoning{};
-        boost::json::array details{};
-        for (const auto& part : m.parts) {
-            if (const auto* call = std::get_if<ToolCall>(&part)) {
-                calls.push_back(
-                    {{"id", call->id},
-                     {"type", "function"},
-                     {"function",
-                      {{"name", call->name}, {"arguments", detail::args_text(*call)}}}});
-                names_.push_back({call->id, call->name});
-            } else if (const auto* th = std::get_if<Thinking>(&part); th != nullptr && replays) {
-                if (!th->redacted) {
-                    reasoning += th->text;
-                }
-                if (q_.reasoning_details) {
-                    append_details(details, *th);
+    // A plain string when it is only text, else typed parts.
+    void append_user(const Message& m) {
+        out_.begin_object().member("role", "user").key("content");
+        const auto begin = out_.size();
+        if (has_part<Image>(m)) {
+            out_.begin_array();
+            for (const auto& part : m.parts) {
+                if (const auto* t = std::get_if<Text>(&part); t != nullptr && !t->text.empty()) {
+                    text_part(t->text);
+                } else if (const auto* img = std::get_if<Image>(&part)) {
+                    image_part(*img);
                 }
             }
-        }
-        const auto text = text_of(m);
-        if (!text.empty()) {
-            msg["content"] = text;
-        } else if (q_.non_null_assistant_content || calls.empty()) {
-            msg["content"] = "";
+            out_.end_array();
         } else {
-            msg["content"] = nullptr;
+            all_text(m);
         }
-        if (!calls.empty()) {
-            msg["tool_calls"] = std::move(calls);
+        note_content(begin);
+        out_.end_object();
+    }
+
+    void append_assistant(const Message& m) {
+        const bool calls = has_part<ToolCall>(m);
+        out_.begin_object().member("role", "assistant").key("content");
+        if (calls && !q_.non_null_assistant_content && !has_text(m)) {
+            out_.null();
+        } else {
+            all_text(m);
         }
-        if (!details.empty()) {
-            msg["reasoning_details"] = std::move(details); // the text is in it
-        } else if (!reasoning.empty() &&
-                   !detail::is_claude(detail::true_name(endpoint_, request_))) {
-            // Claude reads none of its own thinking without the signature, which is in details.
-            msg["reasoning_content"] = reasoning;
+        if (calls) {
+            out_.key("tool_calls").begin_array();
+            for (const auto& part : m.parts) {
+                if (const auto* call = std::get_if<ToolCall>(&part)) {
+                    out_.begin_object().member("id", call->id).member("type", "function");
+                    out_.key("function").begin_object().member("name", call->name);
+                    detail::write_arguments(out_, *call).end_object().end_object();
+                    names_.emplace_back(call->id, call->name);
+                }
+            }
+            out_.end_array();
+        }
+        append_reasoning(m);
+        out_.end_object();
+        answered_ = true;
+    }
+
+    void append_reasoning(const Message& m) {
+        const bool replays = q_.replay_reasoning && replays_thinking(m, endpoint_);
+        if (replays && q_.reasoning_details && append_details(m)) {
+            return; // the text is in it
+        }
+        const auto plain = [](const Part& p) {
+            const auto* th = std::get_if<Thinking>(&p);
+            return th != nullptr && !th->redacted && !th->text.empty() ? th : nullptr;
+        };
+        // Claude reads none of its own thinking without the signature, which is in details.
+        if (replays && std::ranges::any_of(m.parts, plain) &&
+            !detail::is_claude(detail::true_name(endpoint_, request_))) {
+            out_.key("reasoning_content").begin_string();
+            for (const auto& part : m.parts) {
+                if (const auto* th = plain(part)) {
+                    out_.add(th->text);
+                }
+            }
+            out_.end_string();
         } else if (q_.reasoning_on_every_turn && !thinking_off()) {
             // Another model's turn, or one without any: the vendor refuses a history where the
             // field is missing or empty, and a space is the least it takes.
-            msg["reasoning_content"] = " ";
+            out_.member("reasoning_content", " ");
         }
-        out.push_back(std::move(msg));
     }
 
-    static void append_details(boost::json::array& details, const Thinking& thinking) {
-        if (detail::signature_of(thinking) != detail::Signature::details) {
-            return;
+    // OpenRouter's signed reasoning, as it came; false when there is none.
+    bool append_details(const Message& m) {
+        bool any = false;
+        for (const auto& part : m.parts) {
+            const auto* th = std::get_if<Thinking>(&part);
+            if (th == nullptr || detail::signature_of(*th) != detail::Signature::details) {
+                continue;
+            }
+            const detail::EventJson kept(th->signature);
+            if (const auto* items = kept.array()) {
+                for (const auto& item : *items) {
+                    if (!std::exchange(any, true)) {
+                        out_.key("reasoning_details").begin_array();
+                    }
+                    out_.value(item);
+                }
+            }
         }
-        boost::system::error_code ec{};
-        const auto kept = boost::json::parse(thinking.signature, ec);
-        if (const auto* items = ec ? nullptr : kept.if_array()) {
-            details.insert(details.end(), items->begin(), items->end());
+        if (any) {
+            out_.end_array();
         }
+        return any;
     }
 
     // Only the thinking object says "off" (add_reasoning); elsewhere the model may think.
@@ -227,87 +264,148 @@ private:
     // Chat has no image in a tool message: images tools returned follow as one user turn, after
     // the whole run of tool replies (a user turn between two replies breaks the call/reply
     // pairing).
-    std::string_view append_tool_results(boost::json::array& out, const Message& m) {
+    void append_tool_results(const Message& m) {
         for (const auto& part : m.parts) {
             if (const auto* r = std::get_if<ToolResult>(&part)) {
-                boost::json::object msg{
-                    {"role", "tool"}, {"tool_call_id", r->call_id}, {"content", r->content}};
+                out_.begin_object().member("role", "tool").member("tool_call_id", r->call_id);
+                out_.key("content");
+                const auto begin = out_.size();
+                out_.string(r->content);
+                note_content(begin);
                 if (q_.tool_result_name) {
-                    msg["name"] = name_of(r->call_id);
+                    out_.member("name", name_of(r->call_id));
                 }
-                out.push_back(std::move(msg));
+                out_.end_object();
             } else if (const auto* img = std::get_if<Image>(&part)) {
-                pending_images_.push_back(
-                    {{"type", "image_url"}, {"image_url", {{"url", detail::data_url(*img)}}}});
+                pending_images_.push_back(img);
             }
         }
-        return "tool";
     }
 
-    // Emits the buffered tool images as one user turn; true when there were any.
-    bool flush_images(boost::json::array& out) {
+    // Writes the tools' images as one user turn; true when there were any.
+    bool flush_images() {
         if (pending_images_.empty()) {
             return false;
         }
-        out.push_back({{"role", "user"}, {"content", std::exchange(pending_images_, {})}});
+        out_.begin_object().member("role", "user").key("content");
+        const auto begin = out_.size();
+        out_.begin_array();
+        for (const auto* img : pending_images_) {
+            image_part(*img);
+        }
+        out_.end_array();
+        note_content(begin);
+        out_.end_object();
+        pending_images_.clear();
         return true;
+    }
+
+    void text_part(std::string_view text) {
+        out_.begin_object().member("type", "text").member("text", text).end_object();
+    }
+
+    void image_part(const Image& image) {
+        out_.begin_object().member("type", "image_url").key("image_url").begin_object();
+        detail::write_image(out_, "url", image).end_object().end_object();
+    }
+
+    // Its text parts as one string.
+    void all_text(const Message& m) {
+        out_.begin_string();
+        for (const auto& part : m.parts) {
+            if (const auto* t = std::get_if<Text>(&part)) {
+                out_.add(t->text);
+            }
+        }
+        out_.end_string();
+    }
+
+    // The content that was just written, of a user-side message, from `begin` on.
+    void note_content(std::size_t begin) {
+        const auto end = out_.size();
+        if (end - begin == 2) { // "": nothing to mark
+            return;
+        }
+        if (std::exchange(answered_, false)) {
+            before_ = newest_;
+        }
+        newest_ = {.begin = begin, .end = end, .parts = out_.at(begin) == '['};
+    }
+
+    // cache_control stands in a typed part, the last one: a string becomes one.
+    void mark(const Content& content) {
+        constexpr std::string_view kEnd = R"(,"cache_control":{"type":"ephemeral"}}])";
+        if (content.end == 0) {
+            return;
+        }
+        if (content.parts) {
+            const auto open = kEnd.substr(0, kEnd.size() - 2); // its `}]` is there
+            out_.insert(content.end - 2, open);
+        } else {
+            out_.insert(content.end, kEnd);
+            out_.insert(content.begin, R"([{"type":"text","text":)");
+        }
     }
 
     // The newest call of that id: a result follows its call closely, and some servers number the
     // calls of each reply from 0.
     std::string_view name_of(std::string_view call_id) const {
         const auto newest = names_ | std::views::reverse;
-        const auto it =
-            std::ranges::find(newest, call_id, &std::pair<std::string, std::string>::first);
-        return it != newest.end() ? std::string_view{it->second} : std::string_view{};
+        const auto it = std::ranges::find(newest, call_id, &Call::first);
+        return it != newest.end() ? it->second : std::string_view{};
     }
 
-    void add_tools(boost::json::object& body) const {
+    void add_tools() {
         if (request_.tools.empty()) {
             if (q_.tools_with_tool_history && detail::has_tool_history(request_)) {
-                body["tools"] = boost::json::array{};
+                out_.key("tools").begin_array().end_array();
             }
             return;
         }
-        boost::json::array tools{};
+        out_.key("tools").begin_array();
         for (const auto& t : request_.tools) {
-            tools.push_back(
-                {{"type", "function"},
-                 {"function",
-                  {{"name", t.name}, {"description", t.description}, {"parameters", t.schema}}}});
+            out_.begin_object()
+                .member("type", "function")
+                .key("function")
+                .begin_object()
+                .member("name", t.name)
+                .member("description", t.description)
+                .member("parameters", t.schema)
+                .end_object()
+                .end_object();
         }
-        body["tools"] = std::move(tools);
+        out_.end_array();
     }
 
-    void add_reasoning(boost::json::object& body) const {
+    void add_reasoning() {
         const auto level = detail::effort(request_, q_);
         switch (q_.thinking) {
         case ThinkingFormat::openai:
             if (!level.empty()) {
-                body["reasoning_effort"] = level;
+                out_.member("reasoning_effort", level);
             }
             break;
         case ThinkingFormat::openrouter:
             if (!level.empty()) {
-                body["reasoning"] = {{"effort", level}};
+                out_.key("reasoning").begin_object().member("effort", level).end_object();
             }
             break;
-        case ThinkingFormat::thinking_object: {
+        case ThinkingFormat::thinking_object:
             // These models think by default: say so either way, so "off" really saves tokens.
-            boost::json::object thinking{{"type", thinking_off() ? "disabled" : "enabled"}};
+            out_.key("thinking").begin_object();
+            out_.member("type", thinking_off() ? "disabled" : "enabled");
             if (q_.keep_thinking && !thinking_off()) {
                 // Else GLM before 5.4 drops the reasoning of past turns, and with it the cache.
-                thinking["clear_thinking"] = false;
+                out_.member("clear_thinking", false);
             }
-            body["thinking"] = std::move(thinking);
+            out_.end_object();
             if (!level.empty() && !thinking_off()) {
-                body["reasoning_effort"] = level; // unsaid, it is the dearest
+                out_.member("reasoning_effort", level); // unsaid, it is the dearest
             }
             break;
-        }
         case ThinkingFormat::qwen:
             if (request_.reasoning != Reasoning::off || request_.reasons) {
-                body["enable_thinking"] = request_.reasoning != Reasoning::off;
+                out_.member("enable_thinking", request_.reasoning != Reasoning::off);
             }
             break;
         case ThinkingFormat::none:
@@ -315,11 +413,17 @@ private:
         }
     }
 
+    using Call = std::pair<std::string_view, std::string_view>; // its id, its tool's name
+
     const Endpoint& endpoint_;
     const Request& request_;
     const Quirks& q_;
-    std::vector<std::pair<std::string, std::string>> names_{}; // tool-call id → tool name
-    boost::json::array pending_images_{};
+    json::Writer out_;
+    std::vector<Call> names_{};
+    std::vector<const Image*> pending_images_{};
+    Content newest_{};
+    Content before_{};      // the newest before the last answer that stands before newest_
+    bool answered_ = false; // an assistant message was written since newest_
 };
 
 StopReason map_finish(std::string_view reason) {

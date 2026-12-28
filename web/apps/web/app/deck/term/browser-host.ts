@@ -14,7 +14,7 @@ export const later = (fn: () => void, ms: number): (() => void) => {
 export const browserHost = (
   el: HTMLElement,
   /** Of whoever shows it. */
-  acts: Pick<ScreenHost, 'copy' | 'visit'>,
+  acts: Pick<ScreenHost, 'copy' | 'visit' | 'paths'>,
 ): ScreenHost => {
   const style = getComputedStyle(el);
   return {

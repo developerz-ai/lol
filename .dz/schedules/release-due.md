@@ -9,7 +9,7 @@ Every Thursday. Decide whether main deserves a release, and if so cut it. `relea
 
 ## Decide
 1. `git fetch origin --tags`; the last release is the newest tag without a `-` (`git describe --tags --abbrev=0 --exclude '*-*' origin/main`).
-2. List what changed since: `sh ci/release-notes.sh` on a local tag (never pushed) shows it grouped by type.
+2. List what changed since: `git log <last tag>..origin/main`, and what users are told of it, `docs/changelog/next.md`. A release needs that file as `docs/changelog/<version>.md` with its line in `CHANGELOG.md`, on main: without them it is `release-blocked`, and a pull request that renames it is what is asked for.
 3. Release only when there is a user-visible change: a `feat` or `fix` in `src/`, `prompts/` or `skills/`. CI, docs and tooling alone are not a release.
 4. The version: a patch for fixes only; a minor when there is a `feat`; a major never from this brief (a breaking change to what decision 014 promises needs a human).
 5. Main's head must be green on `ci.yml`, and `docs/idea/00-thesis.md` § Limits, README and `docs/guide/` true for what ships. Otherwise: no release, and say why.

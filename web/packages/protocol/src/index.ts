@@ -23,6 +23,9 @@ export type {
   Facts,
   FileEntry,
   FileList,
+  FileNames,
+  FilePart,
+  FoundPath,
   Me,
   Meter,
   Millis,
@@ -58,7 +61,12 @@ export type {
 } from './wire';
 export {
   MAX_FILE_BYTES,
+  MAX_LOOK_BYTES,
+  MAX_PART_BYTES,
   MAX_UPLOAD_BYTES,
+  MOST_FIND_DIRS,
+  MOST_FIND_PATHS,
+  MOST_NAMES,
   PROTOCOL,
   readTermFrame,
   termFrame,

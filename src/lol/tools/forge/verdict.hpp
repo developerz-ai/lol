@@ -38,7 +38,13 @@ enum class Verdict : std::uint8_t {
 
 [[nodiscard]] std::string_view to_string(Verdict v) noexcept;
 
-enum class CheckState : std::uint8_t { pending, success, failure, skipped };
+enum class CheckState : std::uint8_t {
+    pending,
+    success,
+    failure,
+    skipped,
+    refused, // failed, and says that its own quota is used up: not a word about the change
+};
 
 struct Check {
     std::string name;
@@ -63,10 +69,18 @@ struct Check {
 // Two jobs of one workflow run that share a name both stay: GitHub names no attempt.
 void drop_superseded(std::vector<Check>& checks);
 
+struct PrFacts;
+
+// A review app that has no quota left fails its check, and no push mends that: such a check becomes
+// `refused`. Never a job of a workflow, nor another app's (a CI service out of credits ran no
+// test).
+void set_refused_apart(PrFacts& facts);
+
 // A workflow run on the head that is not over.
 struct OpenRun {
     std::int64_t id = 0;
     std::string workflow;
+    std::int64_t workflow_id = 0;   // Check::workflow_id
     std::optional<TimePoint> since; // when GitHub last updated it
 };
 
@@ -90,10 +104,12 @@ struct PrFacts {
     std::string head_sha;
     std::string base_ref;    // the branch it merges into
     std::string head_ref;    // the branch it merges from
+    std::string merge_sha;   // the commit it became on its base, once merged
     std::string mergeable;   // MERGEABLE, CONFLICTING, UNKNOWN
     std::string merge_state; // mergeStateStatus: CLEAN, BEHIND, BLOCKED, DIRTY, DRAFT, …
     std::string review_decision;
     std::optional<TimePoint> opened;
+    std::optional<TimePoint> merged;
     std::optional<TimePoint> head_committed;
     std::optional<TimePoint>
         head_seen; // when lol first saw this head; the stall clocks run from it
@@ -123,6 +139,8 @@ struct PrFacts {
     bool merge_queue = false; // the base has a merge queue: it builds on the base's tip itself
     bool queued = false;      // this PR is in it
     bool draft = false;
+    // Of an open PR: the base's tip has no check and no status, so a push there starts none.
+    bool base_unchecked = false;
     bool has_workflows = false;     // the default branch has one, or the PR adds one
     bool workflow_seen = false;     // the head has a workflow run, over or not
     bool checks_incomplete = false; // more contexts than the first page held (fetch_status pages)
@@ -151,6 +169,9 @@ inline constexpr int kLastRound = 3; // from here on only what breaks normal use
 // The pullRequest object of the status GraphQL query → facts. Missing optional branches are fine;
 // a response without a pullRequest is an error.
 [[nodiscard]] std::expected<PrFacts, std::string> facts_from_json(const boost::json::value& pr);
+
+// What a Commit of the GraphQL answer says about its checks and workflow runs, added to `facts`.
+void read_commit(const boost::json::value& commit, PrFacts& facts);
 
 // One statusCheckRollup context (a CheckRun or a StatusContext) as a Check.
 [[nodiscard]] Check check_from_json(const boost::json::value& node);

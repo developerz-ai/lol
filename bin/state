@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+# Where the project stands, in one call: main, the nightly, PRs, issues, release, production, flaky tests.
+# The logic is scripts/state.ts; `bin/state -h` prints its usage and exit codes. A missing bun
+# exits 75 (refused: a precondition is missing).
+set -euo pipefail
+if ! command -v bun > /dev/null; then
+    echo 'bin/state: bun not found: curl -fsSL https://bun.sh/install | bash (or run bin/setup)' >&2
+    exit 75
+fi
+exec bun "$(dirname "$0")/../scripts/state.ts" "$@"

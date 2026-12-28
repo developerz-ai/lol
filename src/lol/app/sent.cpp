@@ -1,11 +1,15 @@
 #include "lol/app/sent.hpp"
 
+#include "lol/agent/context.hpp"
+#include "lol/agent/files.hpp"
+
 #include <algorithm>
 #include <charconv>
 #include <chrono>
 #include <optional>
 #include <ranges>
 #include <system_error>
+#include <utility>
 #include <vector>
 
 namespace lol::app {
@@ -49,20 +53,37 @@ std::string_view tree_of(std::string_view environment) {
 
 } // namespace
 
-bool Sent::warm(std::string_view for_model, std::uint64_t stable_now, std::int64_t now) const {
+bool Sent::warm(std::string_view for_model, std::int64_t now) const {
     constexpr std::int64_t kLongest = std::chrono::nanoseconds{std::chrono::hours{1}}.count();
-    return !model.empty() && model == for_model && stable == stable_now && at <= now &&
-           now - at < kLongest;
+    return !model.empty() && model == for_model && at <= now && now - at < kLongest;
+}
+
+Sent Sent::uncached() const {
+    Sent out;
+    out.model = model;
+    out.known = known;
+    return out;
+}
+
+void MainKnows::took(bool drained) {
+    if (drained && !queued.empty()) {
+        known = std::exchange(queued, {});
+    }
 }
 
 json::object to_json(const Sent& sent) {
     // The hashes as text: a JSON number holds 53 bits for sure.
-    return {{"model", sent.model},
-            {"stable", std::to_string(sent.stable)},
-            {"tail", sent.tail},
-            {"told", sent.told},
-            {"prefix", std::to_string(sent.prefix)},
-            {"at", sent.at}};
+    json::object out{{"model", sent.model},
+                     {"stable", std::to_string(sent.stable)},
+                     {"tail", sent.tail},
+                     {"told", sent.told},
+                     {"prefix", std::to_string(sent.prefix)},
+                     {"at", sent.at}};
+    if (!sent.known.empty()) {
+        out["prompt"] = sent.prompt;
+        out["known"] = sent.known;
+    }
+    return out;
 }
 
 Sent sent_from(const json::value& value) {
@@ -81,7 +102,9 @@ Sent sent_from(const json::value& value) {
                 .tail = text_of(*o, "tail"),
                 .told = text_of(*o, "told"),
                 .prefix = *prefix,
-                .at = at->get_int64()};
+                .at = at->get_int64(),
+                .prompt = text_of(*o, "prompt"),
+                .known = text_of(*o, "known")};
 }
 
 std::string environment_news(std::string_view then, std::string_view now) {
@@ -104,6 +127,29 @@ std::string environment_news(std::string_view then, std::string_view now) {
     }
     out.pop_back();
     return "The environment in your system prompt is from before. What is different now:\n" + out;
+}
+
+GoOn go_on(const Sent& sent, std::string_view now, bool warm, std::int64_t cached) {
+    const bool same = sent.stable == agent::fnv1a(now);
+    const bool told = !sent.known.empty();
+    if (!told && (same || sent.prompt.empty())) {
+        return {.behind = same && warm, .news = {}};
+    }
+    auto changes = agent::prompt_news(told ? sent.known : sent.prompt, now);
+    // In tokens of input: a new prompt has what is cached behind the old one written (1.25) where
+    // it would be read (0.1), so it costs 1.15 times that. The news is written once and read by
+    // each request until the next summary: 11.25 times its length in a hundred of them. So it is
+    // the better buy up to a tenth of what is cached; where a write is dearer (Claude's marks for
+    // an hour, 2.0) even further. Of a request, 20k may be tools (before the prompt: cached either
+    // way) and the prompt: below that there is no conversation worth a prompt that is out of date.
+    constexpr std::int64_t kNoConversation = 20'000;
+    constexpr std::int64_t kTimesNews = 10;
+    const auto news = static_cast<std::int64_t>(changes.text.size() / 4);
+    const bool worth = cached >= kNoConversation + kTimesNews * news;
+    const bool behind = same ? warm : warm && worth && !changes.untold && !sent.prompt.empty();
+    // A new prompt says it all, but what main was told before stands in the conversation behind
+    // it, and would win.
+    return {.behind = behind, .news = behind || told ? std::move(changes.text) : std::string{}};
 }
 
 } // namespace lol::app

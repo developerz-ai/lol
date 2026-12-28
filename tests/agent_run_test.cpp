@@ -15,6 +15,7 @@
 #include <ranges>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -47,14 +48,17 @@ struct Rig {
     Goal goal;
     std::function<std::string()> strongest{};
     std::function<std::vector<std::string>()> running{};
+    std::function<bool()> user_waits{};
     std::function<asio::awaitable<std::string>()> loosened{};
     std::function<asio::awaitable<std::string>()> hosts{};
     std::function<asio::awaitable<std::string>()> data{};
+    std::vector<CheckFact> checks{};
     std::vector<std::string> models_after{};
     Messages history_after{};
     std::shared_ptr<Mailbox> inbox = std::make_shared<Mailbox>();
     std::function<std::chrono::steady_clock::time_point()> now{};
     std::chrono::milliseconds judge_backoff = 1ms;
+    std::chrono::milliseconds quiet_wait = AgentSpec{}.quiet_wait;
 
     explicit Rig(std::string text = "make the tests pass") : goal(std::move(text)) {
         shell.on("git diff --numstat", 0, "");
@@ -81,12 +85,17 @@ struct Rig {
     }
 };
 
+asio::awaitable<std::vector<CheckFact>> known(std::vector<CheckFact> checks) {
+    co_return checks;
+}
+
 RunResult drive_rig(Rig& rig, std::string prompt) {
     return run_async([&](auto ex) {
         return [](auto ex2, Rig& r, std::string p) -> asio::awaitable<RunResult> {
             AgentSpec spec;
             spec.models = {"main-model"};
             spec.waits_for_commands = false;
+            spec.quiet_wait = r.quiet_wait;
             auto services = r.services();
             services.now = r.now;
             Agent agent(ex2, spec, services);
@@ -101,9 +110,11 @@ RunResult drive_rig(Rig& rig, std::string prompt) {
             }
             judging.strongest = r.strongest;
             judging.running = r.running;
+            judging.user_waits = r.user_waits;
             judging.loosened = r.loosened;
             judging.hosts = r.hosts;
             judging.data = r.data;
+            judging.checks = [&r] { return known(r.checks); };
             auto result = co_await drive(agent, r.goal, std::move(p), &judging, r.observer);
             r.models_after = agent.spec().models;
             r.history_after = agent.history();
@@ -402,6 +413,107 @@ TEST_CASE("run: who is asked and when the judge has the work is told as it happe
                        "ask", "judging", "judge not_met", "ask", "judging", "judge met"});
 }
 
+TEST_CASE("run: a line typed while the judge reads makes one more round, and is judged",
+          "[agent][run][judge]") {
+    // Failure first: the run ended with that verdict, and nobody had read the line.
+    Rig rig;
+    bool types = true;
+    std::size_t rounds = 1;
+    SECTION("the run is all there is (lol -p)") {
+        rig.user_waits = [&rig] { return rig.inbox->user_waits(); };
+        rounds = 2;
+    }
+    SECTION("at the prompt it is the next message") {
+    }
+    SECTION("nobody typed") {
+        rig.user_waits = [&rig] { return rig.inbox->user_waits(); };
+        types = false;
+    }
+    rig.model.push(say(std::string(kReport)));
+    rig.model.push(say("The docs, too.\n" + std::string(kReport)));
+    rig.judge_model.respond([&rig, typed = !types](const auto&) mutable {
+        if (!std::exchange(typed, true)) {
+            rig.inbox->post({.from = "user", .text = "and write the docs"});
+        }
+        return FakeProvider::Reply(say(verdict(true)));
+    });
+    const auto result = drive_rig(rig, "go");
+    CHECK(result.status == RunResult::Status::met);
+    REQUIRE(rig.model.requests().size() == rounds);
+    const auto judged = rig.judge_model.requests();
+    REQUIRE(judged.size() == rounds);
+    CHECK_FALSE(last_text(judged.front()).contains("and write the docs"));
+    CHECK(result.verdicts.size() == 1); // the first one is of a goal that has grown since
+    CHECK(rig.inbox->user_waits() == (types && rounds == 1));
+    if (rounds == 2) {
+        CHECK(last_text(rig.model.requests().back()).contains("and write the docs"));
+        CHECK(last_text(rig.model.requests().back()).contains("it belongs to the goal"));
+        CHECK(last_text(judged.back()).contains("and write the docs"));
+        CHECK(result.report.starts_with("The docs, too."));
+    }
+}
+
+TEST_CASE("run: a met run ends after what it merged, whatever its last words were",
+          "[agent][run][judge]") {
+    // Failure first: "all done" is no report with sections, and `lol -p` ended amid the deploy.
+    using lol::tools::Reminders;
+    Rig rig;
+    rig.tools.news = std::make_shared<Reminders>();
+    std::shared_ptr<void> deploy;
+    int turns = 0;
+    bool merges = true;
+    bool red = false;
+    auto most = 500ms;
+    std::vector<std::string> notices;
+    SECTION("it turns the base red: the run's own work, and judged again") {
+        red = true;
+    }
+    SECTION("it says nothing for as long as a run waits, and the user is told of the wait") {
+        rig.quiet_wait = 0ms;
+        notices = {"waiting for the deploy, 1 min at most"};
+    }
+    SECTION("a short wait is not worth a word, nor a verdict that something still runs") {
+        most = 50ms;
+    }
+    SECTION("nothing was merged: other news is the next message's") {
+        merges = false;
+        red = true;
+    }
+    rig.model.respond([&](const auto&) {
+        const bool first = ++turns == 1;
+        if (first && merges) {
+            deploy = Reminders::expect_merged(
+                rig.tools.news,
+                {.what = "the deploy", .until = std::chrono::steady_clock::now() + most});
+        }
+        return FakeProvider::Reply(say(first ? "Merged #9, all done." : std::string(kReport)));
+    });
+    rig.judge_model.respond([&](const auto&) {
+        if (std::exchange(red, false)) {
+            rig.tools.news->push("the deploy failed");
+            deploy.reset();
+        }
+        return FakeProvider::Reply(say(verdict(true)));
+    });
+    const auto result = drive_rig(rig, "land it");
+    CHECK(result.status == RunResult::Status::met);
+    CHECK(result.verdicts.size() == 1);
+    const auto asked = rig.model.requests();
+    if (!merges) {
+        CHECK(asked.size() == 1);
+        CHECK(rig.tools.news->drain() == std::vector<std::string>{"the deploy failed"});
+        CHECK(rig.observer.notices.empty());
+    } else if (deploy) {
+        CHECK(asked.size() == 1);
+        CHECK(rig.observer.notices == notices);
+        CHECK(rig.observer.saw("judge not_met") == !notices.empty());
+    } else {
+        REQUIRE(asked.size() == 2);
+        CHECK(last_text(asked.back()).contains("the deploy failed"));
+        CHECK(rig.judge_model.requests().size() == 2);
+    }
+}
+
 TEST_CASE("run: the judge is told what it sent back before", "[agent][run][judge]") {
     Rig rig;
     rig.model.respond([](const auto&) { return FakeProvider::Reply(say(std::string(kReport))); });
@@ -684,6 +796,269 @@ TEST_CASE("run: a proof outlives the evidence window and the log's ring", "[agen
     CHECK(second.contains("- item \"tests pass\": #2 [main] make test → exit 0\n"));
     CHECK_FALSE(second.contains("- #2 [main]")); // no longer in the list itself
     CHECK(rig.commands.size() == 452);
+}
+
+namespace {
+
+lol::provider::ToolCall runs(std::string id, std::string command) {
+    return call(std::move(id), "bash", {{"command", std::move(command)}});
+}
+
+lol::provider::ToolCall merges(int pr) {
+    return call(std::format("m{}", pr), "pr_write", {{"action", "merge"}, {"pr", pr}});
+}
+
+// The files that main's call `id`, the newest of `command`, ran on are as they were, in a checkout
+// that has the merges, or not.
+void holds(Rig& rig, std::string id, std::string command, bool has_merges = true) {
+    rig.checks.push_back({.command = std::move(command),
+                          .tree = CheckFact::Tree::same,
+                          .top = "/shop",
+                          .call = {.agent = "main", .id = std::move(id)}});
+    rig.shell.on("git merge-base --is-ancestor", has_merges ? 0 : 1, "");
+}
+
+// A run that takes `steps`, one call each, and reports, before a judge that is always content:
+// call `proofs[i]` (from 1) proves item i.
+RunResult
+land(Rig& rig, std::vector<lol::provider::ToolCall> steps, std::vector<int> proofs = {1}) {
+    std::vector<std::string> items{"a killed import resumes", "the page says so"};
+    items.resize(proofs.size());
+    rig.goal.set_done_when(items);
+    rig.tools.add("read", [](const auto& c, const auto&) { return ok(c, "it resumes"); });
+    rig.tools.add("pr_write", [&rig](const auto& c, const auto&) {
+        const auto pr = static_cast<int>(c.args.at("pr").as_int64());
+        rig.ledger.upsert({.number = pr,
+                           .base = rig.ledger.find(pr).value_or(PrEntry{.base = "main"}).base,
+                           .state = "merged",
+                           .gate_cmd = "bin/check"});
+        return ok(c,
+                  std::format("PR #{0} merged: merge sha {0:07x} (head 1a2b3c4 via squash)", pr));
+    });
+    for (auto& step : steps) {
+        rig.model.push(calls({std::move(step)}));
+    }
+    rig.model.respond([](const auto&) { return FakeProvider::Reply(say(std::string(kReport))); });
+    std::string proved;
+    for (std::size_t i = 0; i < proofs.size(); ++i) {
+        proved +=
+            std::format(R"({}{{"item": {}, "call": {}}})", i == 0 ? "" : ", ", i + 1, proofs[i]);
+    }
+    rig.judge_model.respond([proved](const auto&) {
+        return FakeProvider::Reply(say(std::format(
+            R"({{"verdict": "met", "gaps": [], "progress": true, "proved": [{}]}})", proved)));
+    });
+    return drive_rig(rig, "imports resume");
+}
+
+} // namespace
+
+TEST_CASE("run: a proof that a later PR can have broken is asked for again, once",
+          "[agent][run][judge]") {
+    // PR 9's own proof, its gate, is not old: its merge brought nothing that it had not seen. Nor
+    // does that gate stand for what proved PR 7: it did not run on what was merged last.
+    Rig rig;
+    std::vector<lol::provider::ToolCall> steps{
+        runs("t", "make test"), merges(7), runs("g", "bin/check"), merges(9)};
+    SECTION("nothing ran since") {
+    }
+    SECTION("a part of the gate is not the gate") {
+        steps.push_back(runs("p", "bin/check src/a.cpp"));
+        holds(rig, "p", "bin/check src/a.cpp");
+    }
+    SECTION("what passed on a checkout without the last merge has not seen it, pulled or not") {
+        steps.push_back(runs("u", "git pull --ff-only")); // of a feature branch
+        steps.push_back(runs("g2", "bin/check"));
+        steps.push_back(runs("t2", "make test"));
+        holds(rig, "g2", "bin/check", false);
+        holds(rig, "t2", "make test", false);
+    }
+    SECTION("nor has what passed on other files, though the checkout has the merge by now") {
+        steps.push_back(runs("g2", "bin/check"));
+        steps.push_back(runs("u", "git switch main && git pull"));
+        holds(rig, "g2", "bin/check");
+        rig.checks.back().tree = CheckFact::Tree::changed;
+    }
+    SECTION("nor is it known of a check that ran nobody knows where") {
+        steps.push_back(runs("g2", "bin/check"));
+        holds(rig, "g2", "bin/check");
+        rig.checks.back().top.clear();
+    }
+    SECTION("nor does a red run on the merged files stand for the pass before it on old ones") {
+        steps.push_back(runs("g2", "bin/check"));
+        steps.push_back(runs("u", "git switch main && git pull"));
+        steps.push_back(runs("g3", "bin/check"));
+        rig.tools.add("bash", [](const auto& c, const auto&) {
+            return ok(c, std::format("exit={} (1 ms)\n", c.id == "g3" ? 2 : 0));
+        });
+        holds(rig, "g3", "bin/check");
+    }
+    SECTION("nor what passed between the two merges on a checkout without the first") {
+        steps.insert(steps.end() - 1, runs("t2", "make test")); // in a worktree of older work
+        holds(rig, "t2", "make test", false);
+    }
+    SECTION("nor a worker's run of the same line for main's") {
+        steps.push_back(runs("g2", "bin/check"));
+        holds(rig, "g2", "bin/check");
+        rig.checks.back().call.agent = "worker:a";
+    }
+    const auto result = land(rig, std::move(steps), {1, 3});
+    // The agent only says that it cannot (its server is gone): the second `met` ends the run.
+    CHECK(result.status == RunResult::Status::met);
+    REQUIRE(result.verdicts.size() == 2);
+    CHECK_FALSE(result.verdicts[0].met);
+    CHECK(result.verdicts[0].gaps ==
+          std::vector<std::string>{
+              "These proofs are older than the last merge (#9): a killed import resumes: `make "
+              "test`. Run them again on main, up to date, and report; one that cannot run any more "
+              "you name in the report."});
+    CHECK(result.verdicts[1].met);
+    CHECK(last_text(rig.model.requests().back()).contains("- These proofs are older than"));
+    // It is lol's gap: a judge that took it for its own would hold the run to it.
+    CHECK_FALSE(last_text(rig.judge_model.requests()[1]).contains("Gaps you sent back before"));
+}
+
+TEST_CASE("run: a proof that no later PR can have broken is not asked for again",
+          "[agent][run][judge]") {
+    Rig rig;
+    std::vector<lol::provider::ToolCall> steps{runs("t", "make test"), merges(7), merges(9)};
+    std::vector<int> proofs{1};
+    SECTION("a single PR") {
+        steps = {runs("t", "make test"), merges(9)};
+    }
+    SECTION("a plan's PR, then the one that builds it") {
+        steps = {merges(7), runs("t", "make test"), merges(9)};
+        proofs = {2};
+    }
+    SECTION("its command passed on the next PR too, whatever call the judge names") {
+        steps = {runs("t", "make test"), merges(7), runs("t2", "make test"), merges(9)};
+        holds(rig, "t2", "make test");
+    }
+    SECTION("the gate of these PRs passed after the last merge") {
+        steps.push_back(runs("g", "git pull -q && bin/check 2>&1 | tail -3"));
+        holds(rig, "g", "git pull -q && bin/check 2>&1 | tail -3");
+    }
+    SECTION("its own command did, whatever brought the merge here") {
+        steps.push_back(runs("u", "git fetch -q && git reset -q --hard origin/main"));
+        steps.push_back(runs("t2", "make test"));
+        holds(rig, "t2", "make test");
+    }
+    SECTION("the two went into two branches, and it ran on both") {
+        rig.ledger.upsert({.number = 7, .base = "release"});
+        steps.push_back(runs("g", "bin/check"));
+        holds(rig, "g", "bin/check");
+    }
+    SECTION("no command proved it") {
+        steps.front() = call("r", "read", {{"path", "README.md"}});
+    }
+    SECTION("GitHub's own state") {
+        steps.front() = runs("g", "gh pr view 7");
+    }
+    SECTION("both merged before this lol began, so all it ran is newer") {
+        steps = {runs("t", "make test")};
+        rig.ledger.reset({{.number = 7, .state = "merged"}, {.number = 9, .state = "merged"}});
+    }
+    SECTION("it proved an earlier goal of the session, and this one has no list") {
+        rig.commands.record({.agent = "main", .command = "make old"});
+        REQUIRE(rig.commands.prove("the old goal's item", 1) == CommandLog::Proved::first);
+        rig.commands.begin_request();
+        steps = {merges(7), merges(9)};
+        proofs = {};
+    }
+    SECTION("it was asked before the run was resumed") {
+        rig.goal.set_gaps({"These proofs are older than the last merge (#8): …"});
+    }
+    const auto result = land(rig, std::move(steps), proofs);
+    CHECK(result.status == RunResult::Status::met);
+    CHECK(result.verdicts.size() == 1);
+}
+
+TEST_CASE("run: the last merge into each branch has to be in the checkout of a later check",
+          "[agent][run][judge]") {
+    // The newest merge of all does not hold what went into another branch.
+    Rig rig;
+    rig.ledger.upsert({.number = 7, .base = "release"});
+    holds(rig, "g", "bin/check");
+    (void)land(rig, {runs("t", "make test"), merges(7), merges(9), runs("g", "bin/check")});
+    const auto asked = rig.shell.commands();
+    const auto git = std::ranges::find_if(
+        asked, [](const std::string& c) { return c.starts_with("git merge-base"); });
+    REQUIRE(git != asked.end());
+    CHECK(git->contains("'0000007'"));
+    CHECK(git->contains("'0000009'"));
+}
+
+TEST_CASE("run: a check between two merges has to have seen those before it alone",
+          "[agent][run][judge]") {
+    // #70 is none of #7: neither its commit nor its receipt.
+    Rig rig;
+    holds(rig, "t2", "make test");
+    (void)land(rig, {runs("t", "make test"), merges(7), runs("t2", "make test"), merges(70)});
+    const auto asked = rig.shell.commands();
+    const auto git = std::ranges::find_if(
+        asked, [](const std::string& c) { return c.starts_with("git merge-base"); });
+    REQUIRE(git != asked.end());
+    CHECK(git->contains("'0000007'"));
+    CHECK_FALSE(git->contains("'0000046'"));
+}
+
+TEST_CASE("run: what failed behind a pipe makes no proof new again", "[agent][run][judge]") {
+    // The line ends with the code of `tail`: how the check went stands in the bash tool's row.
+    Rig rig;
+    const std::string proof = "make test 2>&1 | tail -3";
+    std::string again = proof;
+    std::string codes = "[exit codes of the pipe: 2 0]";
+    std::size_t verdicts = 2;
+    SECTION("the proof's own command") {
+    }
+    SECTION("the gate") {
+        again = "git pull -q && bin/check 2>&1 | tail -3";
+        codes = "[exit codes: git 0 && bin/check 1 | tail 0]";
+    }
+    SECTION("none failed, and one had no need to run") {
+        codes = "[exit codes: make 0 | tail 0 || true -]";
+        verdicts = 1;
+    }
+    holds(rig, "a", again);
+    int ran = 0;
+    rig.tools.add("bash", [&](const auto& c, const auto&) {
+        return ok(c,
+                  std::format("exit=0 (1 ms)\n10 cases\n{}",
+                              ++ran == 1 ? "[exit codes of the pipe: 0 0]" : codes));
+    });
+    const auto result =
+        land(rig, {runs("t", proof), merges(7), merges(9), runs("a", std::move(again))});
+    CHECK(result.status == RunResult::Status::met);
+    CHECK(result.verdicts.size() == verdicts);
+}
+
+TEST_CASE("run: asking for old proofs again is no step of the ladder", "[agent][run][ladder]") {
+    // The judge is content after four rounds without progress: at the last rung, one more round on
+    // the ladder would defer a run that is done.
+    Rig rig;
+    rig.goal.set_done_when({"a killed import resumes"});
+    rig.model.push(calls({runs("t", "make test")}));
+    int turn = 0;
+    rig.model.respond([&](const auto&) {
+        if (++turn == 1) {
+            rig.ledger.upsert({.number = 7, .state = "merged"});
+            rig.ledger.upsert({.number = 9, .state = "merged"});
+        }
+        return FakeProvider::Reply(
+            turn % 2 == 1 ? calls({runs(std::format("b{}", turn), std::format("ls {}", turn))})
+                          : say(std::format("I looked at {}.", turn)));
+    });
+    int asked = 0;
+    rig.judge_model.respond([&asked](const auto&) {
+        return FakeProvider::Reply(
+            say(++asked <= 4 ? verdict(false, {"the bug"}, false)
+                             : std::string(R"({"verdict": "met", "gaps": [], "progress": true,
+                                               "proved": [{"item": 1, "call": 1}]})")));
+    });
+    const auto result = drive_rig(rig, "imports resume");
+    CHECK(result.status == RunResult::Status::met);
+    REQUIRE(result.verdicts.size() == 6);
+    CHECK(result.verdicts[4].gaps.at(0).contains("Run them again on the default branch"));
 }
 
 TEST_CASE("run: a piece out of rungs runs once on the strongest model before it is deferred",

@@ -26,8 +26,15 @@ function split(rows: string[], ask: string): { said: string[]; live: string[] } 
   return { said: from < 0 ? [] : rows.slice(from, top), live };
 }
 
-// A row without what moves by itself: the numbers (a clock, tokens) and lol's spinner.
-const still = (row: string) => bare(row).replace(/[\d.]+/g, "0").replace(/[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]/gu, "⠋");
+// A row without what moves by itself: the numbers (tokens), lol's spinner, and its clocks, one that
+// comes or goes from seconds to minutes too, with the room it takes.
+const still = (row: string) =>
+  bare(row)
+    .replace(/[\d.]+/g, "0")
+    .replace(/[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]/gu, "⠋")
+    .replace(/\b0(?:h0m|m0s|[hm])(?=\s|$)/g, "0s")
+    .replace(/ · 0s(?=\s|$)/g, "")
+    .replace(/ {2,}/g, " ");
 const TICK = 3000; // ms: where only that moved it is a frame this often, or most of the page is clocks
 
 // ms: at work one frame at most this often where only the live rows changed. A busy machine is seen

@@ -4,6 +4,7 @@
 
 import nsDeck from './deck.json';
 import nsHub from './hub.json';
+import nsLook from './look.json';
 import nsSession from './session.json';
 import nsSetup from './setup.json';
 import nsShell from './shell.json';
@@ -13,6 +14,7 @@ import nsTerm from './term.json';
 export const catalog = {
   deck: nsDeck,
   hub: nsHub,
+  look: nsLook,
   session: nsSession,
   setup: nsSetup,
   shell: nsShell,

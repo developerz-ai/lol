@@ -22,6 +22,16 @@ using namespace lol::agent::test;
 
 constexpr int kPrs = 12;
 
+// The last PR's gate ran on what the checkout still holds, with the merges before it.
+asio::awaitable<std::vector<CheckFact>> last_gate() {
+    std::vector<CheckFact> out;
+    out.push_back({.command = "bin/check",
+                   .tree = CheckFact::Tree::same,
+                   .top = "/shop",
+                   .call = {.agent = "main", .id = "g12"}});
+    co_return out;
+}
+
 std::string sha_of(int pr) {
     return std::format("{:08x}{:032x}", 0xabcdef00U + static_cast<unsigned>(pr), pr);
 }
@@ -64,7 +74,7 @@ TEST_CASE("run: twelve merged PRs reach met", "[agent][run][e2e]") {
         }
         const int pr = pr_arg(c);
         return ok(c,
-                  std::format("PR #{} merged: merge sha m{} (head {} via squash); branch "
+                  std::format("PR #{} merged: merge sha {:07x} (head {} via squash); branch "
                               "deleted\nhttps://github.com/o/r/pull/{}",
                               pr,
                               pr,
@@ -157,6 +167,8 @@ TEST_CASE("run: twelve merged PRs reach met", "[agent][run][e2e]") {
             ev.use_ledger(&f.ledger());
             Judging judging{judge, ev, log};
             judging.judge_backoff = std::chrono::milliseconds{1};
+            sh.on("git merge-base --is-ancestor", 0, "");
+            judging.checks = [] { return last_gate(); };
             co_return co_await drive(agent, g, "ship it", &judging, f);
         }(ex, model, judge_model, tools, shell, dir, commands, goal, facts);
     });

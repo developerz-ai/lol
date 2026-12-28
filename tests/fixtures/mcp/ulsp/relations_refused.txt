@@ -1,0 +1,22 @@
+status: refused
+summary: "render" names 20 symbols, and this is about one: ask again with its handle
+index: epoch 14 · pending 0 files
+
+Candidates:
+- method lol::tools::OutputCapture::render (src/lol/tools/output.cpp:613) #61b4b7, used 23 times (+55 uncertain)
+- method lol::agent::Environment::render (src/lol/agent/context.cpp:445) #893e393, used 4 times (+54 uncertain)
+- method lol::ui::CommandList::render (src/lol/ui/suggest.hpp:73) #4534ba, used 5 times (+55 uncertain)
+- method lol::ui::MarkdownStream::render (src/lol/ui/markdown.cpp:1269) #ec5d8a, used 2 times (+55 uncertain)
+- method lol::agent::imports::InstructionSet::render (src/lol/agent/imports.cpp:764) #e3830b, used 4 times (+54 uncertain)
+- method lol::ui::PicksForm::render (src/lol/ui/picks.hpp:59) #c6828c, used 5 times (+55 uncertain)
+- method lol::agent::Pins::render (src/lol/agent/compact.cpp:695) #26351a, used 2 times (+55 uncertain)
+- method lol::agent::Evidence::render (src/lol/agent/judge.cpp:1006) #6c19c7, used 1 time (+55 uncertain)
+- function lol::prompt::render (src/lol/prompt/render.hpp:21) #0be9ed, used 8 times
+- method lol::tools::web::Browser::render (src/lol/tools/web/look.cpp:786) #e9b1e0, used 0 times (+55 uncertain)
+- function render (evals/tasks/29-sales-dashboard/gold/dashboard.py:74) #08c5b4, used 1 time
+- method lol::ui::Picker::render (src/lol/ui/picker.hpp:59) #ba8465, used 4 times (+55 uncertain)
+- +8 more: name its class or its file too, `A.b` or `path:A.b`
+
+next: relations {"direction":"references","allow_heuristic":true,"handle":"#61b4b7","limit":200}
+next: relations {"direction":"references","allow_heuristic":true,"handle":"#893e393","limit":200}
+next: relations {"direction":"references","allow_heuristic":true,"handle":"#4534ba","limit":200}

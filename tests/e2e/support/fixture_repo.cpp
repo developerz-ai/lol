@@ -1,5 +1,7 @@
 #include "fixture_repo.hpp"
 
+#include <algorithm>
+#include <array>
 #include <cstdlib>
 #include <format>
 #include <fstream>
@@ -21,21 +23,49 @@ std::filesystem::path fixtures_dir() {
     return LOL_E2E_FIXTURES;
 }
 
-// The fixtures' own programs (a `gh` that is not logged in), then the developer's PATH less the
-// directories with a `heavy`: lol would queue the tests' commands in the real machine's ledger.
-std::string hermetic_path() {
-    const char* path = std::getenv("PATH"); // NOLINT(concurrency-mt-unsafe): no Session is open
-    std::string out = (fixtures_dir() / "bin").string();
-    for (const auto part :
-         std::views::split(std::string_view{path ? path : "/usr/bin:/bin"}, ':')) {
-        const std::string_view dir{part};
+namespace {
+
+// `heavy`: lol would queue the tests' commands in the real machine's ledger. `ulsp`: it would index
+// the tests' repositories in the user's cache.
+constexpr std::array<std::string_view, 2> kHidden{"heavy", "ulsp"};
+
+bool has_hidden(const std::filesystem::path& dir) {
+    return std::ranges::any_of(kHidden, [&dir](std::string_view program) {
         std::error_code ec;
-        if (!std::filesystem::exists(std::filesystem::path{dir} / "heavy", ec)) {
-            out += ':';
-            out += dir;
+        return std::filesystem::exists(dir / program, ec);
+    });
+}
+
+} // namespace
+
+std::string without_hidden(std::string_view path, const std::filesystem::path& links) {
+    std::string out;
+    for (const auto part : std::views::split(path, ':')) {
+        std::filesystem::path dir{std::string_view{part}};
+        if (has_hidden(dir)) {
+            const auto rest = links / std::to_string(out.size());
+            std::filesystem::create_directory(rest);
+            for (const auto& entry : std::filesystem::directory_iterator{absolute(dir)}) {
+                const auto name = entry.path().filename();
+                if (!std::ranges::contains(kHidden, name.string())) {
+                    std::filesystem::create_symlink(entry.path(), rest / name);
+                }
+            }
+            dir = rest;
         }
+        out += std::format("{}{}", out.empty() ? "" : ":", dir.string());
     }
     return out;
+}
+
+// The fixtures' own programs (a `gh` that is not logged in), then the developer's PATH.
+std::string hermetic_path() {
+    static const TempDir links{"path"};
+    static const std::string path = [] {
+        const char* set = std::getenv("PATH"); // NOLINT(concurrency-mt-unsafe): no Session is open
+        return without_hidden(set != nullptr ? set : "/usr/bin:/bin", links.path());
+    }();
+    return std::format("{}:{}", (fixtures_dir() / "bin").string(), path);
 }
 
 std::vector<std::string> git_env(const std::filesystem::path& home) {

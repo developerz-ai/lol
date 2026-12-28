@@ -200,6 +200,12 @@ inline constexpr std::size_t kDiffstatMaxDirs = 25;
     return window > 0 ? std::min(kKeepVerbatimTokens, window / 4) : kKeepVerbatimTokens;
 }
 
+// Keeps `replaced`, the messages that a compaction takes out of `agent`'s history, where the agent
+// can read them word for word. Returns how it finds them ("history.txt in your scratchpad"), empty
+// when they are nowhere: that costs the summary its line about them, never the compaction.
+using KeepReplaced = std::function<boost::asio::awaitable<std::string>(
+    std::string agent, provider::Messages replaced)>;
+
 class Compactor {
 public:
     // `prompt` = prompts/compact.md; `model` = the compact role's model; `input_budget` = the
@@ -212,15 +218,18 @@ public:
               input_budget) {}
 
     // `model` is asked before each summary: the first writes it, the rest stand in, in order,
-    // when it fails (stream_through).
+    // when it fails (stream_through). `keep_replaced` is called once a compaction is sure of what
+    // it replaces; empty: the messages are gone.
     Compactor(Model& provider,
               std::function<std::vector<std::string>()> model,
               std::string prompt,
-              std::int64_t input_budget = 0)
+              std::int64_t input_budget = 0,
+              KeepReplaced keep_replaced = {})
         : provider_(provider)
         , model_(std::move(model))
         , prompt_(std::move(prompt))
-        , input_budget_(input_budget) {}
+        , input_budget_(input_budget)
+        , keep_replaced_(std::move(keep_replaced)) {}
 
     // Step 2: the summary call, sent as the last message of the full history (a cache hit) or,
     // past the compact model's input budget, one call per part that fits and then one that merges
@@ -233,13 +242,16 @@ public:
     // `as_sent`: the history before results were elided for this compaction, while the vendor has
     // it cached: the same model reads it for the summary, ten times cheaper than the rewritten one,
     // less the last exchange (no request has sent that) when `keep` holds it; empty: `history`.
+    // `whole`: the history before results were elided for this compaction, cached or not: what
+    // KeepReplaced gets of it. Empty: `history`.
     [[nodiscard]] boost::asio::awaitable<std::expected<void, Failure>>
     summarise(provider::Messages& history,
               const provider::Request& like,
               const Pins& pins,
               std::int64_t keep = kKeepVerbatimTokens,
               OnSwitch on_switch = {},
-              provider::Messages as_sent = {});
+              provider::Messages as_sent = {},
+              provider::Messages whole = {});
 
     // Between runs, with no agent: only the system prompt is known.
     [[nodiscard]] boost::asio::awaitable<std::expected<void, Failure>>
@@ -247,6 +259,15 @@ public:
               std::string_view system,
               const Pins& pins,
               std::int64_t keep = kKeepVerbatimTokens);
+
+    // When no summary could be written: the function of that name below, on a history whose
+    // messages are kept first. `whole` as for summarise().
+    [[nodiscard]] boost::asio::awaitable<void> pin_without_summary(provider::Messages& history,
+                                                                   std::string agent,
+                                                                   const Pins& pins,
+                                                                   std::int64_t keep,
+                                                                   std::string why,
+                                                                   provider::Messages whole = {});
 
 private:
     // One summary request; asked again once, concise, when the reply was cut at its limit.
@@ -257,14 +278,17 @@ private:
     std::function<std::vector<std::string>()> model_;
     std::string prompt_;
     std::int64_t input_budget_;
+    KeepReplaced keep_replaced_;
 };
 
 // When no summary could be written: history = a note saying why + pins + the last `keep` tokens
-// verbatim. Compaction never ends a run; the plan, status.yml and git log hold what is dropped.
+// verbatim. Compaction never ends a run; the plan, status.yml and git log hold what is dropped, and
+// the messages themselves stand in `kept_in` (KeepReplaced's answer; empty: they are gone).
 void pin_without_summary(provider::Messages& history,
                          const Pins& pins,
                          std::int64_t keep,
-                         std::string_view why);
+                         std::string_view why,
+                         std::string_view kept_in = {});
 
 // The tokens from the last reply on: what it asked for, the results and the mail with them. No
 // request has carried those to the model yet, so as a `keep` this loses nothing unread.

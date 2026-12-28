@@ -1,6 +1,7 @@
 import { expect, unitTest } from '@ultimat3/testing';
 import { devGithubFetch } from '../../dev/github';
-import { githubOptions } from './wiring';
+import { HubNotReadyError } from './errors';
+import { captchaOf, githubOptions } from './wiring';
 
 unitTest('the real GitHub is asked with the app’s own credentials, or not at all', () => {
   const { credentials, fetch: send, authorizeUrl } = githubOptions(false);
@@ -26,4 +27,11 @@ unitTest('the made-up one never leaves this machine', async () => {
   expect(credentials()).toEqual({ clientId: 'dev', clientSecret: 'dev' });
   expect(send).toBe(devGithubFetch);
   expect((await send('https://api.github.com/user/emails', {})).status).toBe(404);
+});
+
+unitTest('there is a check with both keys, none without, and no start with one', () => {
+  expect(captchaOf({})).toBeUndefined();
+  expect(captchaOf({ HCAPTCHA_SITE_KEY: 'site', HCAPTCHA_SECRET: 'word' })).toBeDefined();
+  expect(() => captchaOf({ HCAPTCHA_SITE_KEY: 'site' })).toThrow(HubNotReadyError);
+  expect(() => captchaOf({ HCAPTCHA_SECRET: 'word' })).toThrow(HubNotReadyError);
 });

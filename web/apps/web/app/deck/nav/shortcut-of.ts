@@ -13,6 +13,8 @@ export type PaneShortcut =
   | { readonly does: 'move'; readonly to: Side }
   | { readonly does: 'grow'; readonly by: 1 | -1 }
   | { readonly does: 'files' }
+  /** One of them by its name. */
+  | { readonly does: 'file' }
   | { readonly does: 'close' };
 
 export interface KeyPress {
@@ -31,6 +33,7 @@ const HELD: Readonly<Record<string, Shortcut>> = {
   r: { does: 'split', way: 'row' },
   d: { does: 'split', way: 'column' },
   f: { does: 'files' },
+  o: { does: 'file' },
   x: { does: 'close' },
   arrowleft: { does: 'move', to: 'left' },
   arrowright: { does: 'move', to: 'right' },

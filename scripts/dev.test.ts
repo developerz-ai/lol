@@ -119,8 +119,12 @@ describe('bin/mem', () => {
   test('anything else is bad usage; a missing tool refuses before the build', async () => {
     expect((await at.run('mem', ['massif'])).code).toBe(64);
     expect((await at.run('mem', [])).code).toBe(64);
+    // Bun by its own path: the one on PATH may be a version manager's shim, which needs more.
     for (const tool of ['bash', 'dirname', 'bun'])
-      symlinkSync(Bun.which(tool) ?? tool, join(at.tools, tool));
+      symlinkSync(
+        tool === 'bun' ? process.execPath : (Bun.which(tool) ?? tool),
+        join(at.tools, tool),
+      );
     const bare = await at.run('mem', ['valgrind'], { PATH: at.tools });
     expect(bare.err).toContain('missing valgrind');
     expect(bare.code).toBe(75);

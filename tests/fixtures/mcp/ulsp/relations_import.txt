@@ -1,0 +1,12 @@
+status: ok
+summary: 1 references within 1 hop (1 certain, 0 uncertain)
+index: epoch 1 · pending 0 files
+
+subject: function viaAlso (ts/foo.ts:1) #31a27c
+
+ts/use.ts
+  1 calls  function z (ts/use.ts:2) #8b164b  at line 2
+
+unexplained: none, but 1 import or export of it: ts/index.ts:1; 1 string spells the name: ts/dyn.ts:1
+
+next: impact {"handles":["#31a27c"]}

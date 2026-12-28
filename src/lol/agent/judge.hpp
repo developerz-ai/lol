@@ -8,6 +8,7 @@
 #include <boost/asio/awaitable.hpp>
 #include <boost/json/value.hpp>
 
+#include <chrono>
 #include <cstdint>
 #include <deque>
 #include <expected>
@@ -76,6 +77,14 @@ struct Verdict {
 // its own; what is nested in one is no value of its own.
 [[nodiscard]] std::vector<boost::json::value> json_in(std::string_view text);
 
+// One call of one agent: another agent's may have the same id.
+struct CallRef {
+    std::string agent{};
+    std::string id{};
+
+    bool operator==(const CallRef&) const = default;
+};
+
 // One tool call of the run and what came back: a fact the judge can hold a claim against.
 struct CommandRecord {
     std::string agent;
@@ -88,6 +97,8 @@ struct CommandRecord {
     std::uint64_t result = 0; // hash of what came back, without how long it took: a new fact or not
     bool earlier = false;     // from before the current request
     std::uint64_t seq = 0;    // `#n` in the evidence, set by CommandLog; 0: not logged
+    std::chrono::steady_clock::time_point at{}; // when it had ended, set by CommandLog
+    std::string id{};                           // CallRef::id
 };
 
 // Does the tree a command ran on still stand, whoever changed it (by content)? It wins over the
@@ -102,6 +113,8 @@ struct CheckFact {
     // not run. Each as its own command, `make test` of `make test | tail`. Without those of which
     // that is not known.
     std::vector<std::string> broken{};
+    std::filesystem::path top{}; // the checkout it ran in; empty: not known, or more than one
+    CallRef call{};              // that newest run
 };
 
 inline constexpr std::size_t kExcerptMax = 1200;
@@ -321,12 +334,20 @@ public:
     [[nodiscard]] boost::asio::awaitable<std::vector<std::string>>
     there_before(std::vector<std::string> files);
 
+    // Has `checkout` all these commits in its history now? False too when git cannot say.
+    [[nodiscard]] boost::asio::awaitable<bool> has_commits(std::filesystem::path checkout,
+                                                           const std::vector<std::string>& commits);
+
     // What the run changed in these files (from the checkout's top), a few KB of it at most.
     [[nodiscard]] boost::asio::awaitable<std::string> diff_of(std::vector<std::string> files);
 
     // The run's own PRs: the judge asks about exactly these.
     // Without one (or while it is empty) it lists the user's newest PRs.
     void use_ledger(const PrLedger* ledger) { ledger_ = ledger; }
+
+    [[nodiscard]] std::vector<PrEntry> own_prs() const {
+        return ledger_ != nullptr ? ledger_->entries() : std::vector<PrEntry>{};
+    }
 
 private:
     // change_shown() of the files that are the run's alone; `top`: the checkout's.

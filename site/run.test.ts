@@ -43,6 +43,20 @@ test("a clock that ticks flies by, a pause is cut short, a change is shown", () 
   expect(pace(s, 260, 30)).toEqual([30, 260, 260, 260]);
 });
 
+test("half a minute of waiting is a second of the film: a still picture is no demo", () => {
+  // The terminal is looked at every 60 ms; the run's clock and that of main's row go on, as lol
+  // writes them: `59s`, then `1m`, and what a row does has its time from 10 s on.
+  const clock = (s: number) => (s < 60 ? `${s}s` : `${Math.floor(s / 60)}m`);
+  const waits = Array.from({ length: 500 }, (_, i) => {
+    const s = Math.floor((i * 60) / 1000);
+    return screen(i * 60, ["❯ fix"], ` ◐ main   ${(s < 10 ? "waiting for main's checks" : `waiting for main's checks · ${s}s`).padEnd(36)} ${clock(40 + s).padStart(4)}`);
+  });
+  const s = cut([...waits, screen(30_000, ["❯ fix", "done"], " 1m10s")], "fix", 10);
+  const film = pace(s, 260, 30, 450);
+  expect(film.slice(0, -1).reduce((a, b) => a + b, 0)).toBeLessThan(1100);
+  expect(s.frames.length).toBeLessThan(20); // nor does the page grow with it
+});
+
 test("a line that has just come stays long enough to be read", () => {
   const s = cut([screen(0, ["❯ fix"], "a"), screen(300, ["❯ fix", "one"], "b"), screen(600, ["❯ fix", "one"], "c"), screen(900, ["❯ fix", "one", "two"], "d")], "fix", 10);
   expect(pace(s, 260, 30, 450)).toEqual([450, 450, 260, 450]);

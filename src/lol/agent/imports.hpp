@@ -122,10 +122,16 @@ private:
 [[nodiscard]] std::vector<tools::Watched> skill_paths(const Roots& roots);
 
 // The instruction files as a run found them, and their edits while it runs: each edit reaches the
-// model as a reminder, while the system prompt keeps the text the run began with (the cached
-// prefix) until the next run.
+// model as a reminder, while the system prompt keeps the text it was sent with (the cached prefix).
 class InstructionEdits {
 public:
+    struct Edit {
+        std::string path;
+        std::string reminder;
+        // The file's text now, when the reminder has it: not of one that is gone, or left to read.
+        std::optional<std::string> text{};
+    };
+
     InstructionEdits() = default;
 
     InstructionEdits(const Roots& roots, const InstructionSet& set);
@@ -133,14 +139,16 @@ public:
     // One reminder per path that changed since the last call: a file's new text (over the 32 KB
     // budget: its size, to read), or that it is gone. None for a file written anew with the text
     // the model has: a branch left and come back to, a formatter.
-    [[nodiscard]] std::vector<std::string> reminders();
+    [[nodiscard]] std::vector<Edit> reminders();
 
-    // Stamp, then read: the files of a discovery after the stamps, exactly. One it kept keeps its
-    // stamp; one it added has no baseline, so it is reminded at the next look; one it dropped (a
-    // file a config no longer imports) is never reminded.
-    void use(const InstructionSet& set) { watch_.set(instruction_files(roots_, set)); }
+    // Stamp, then read: the files of a discovery after the stamps, exactly, and what they say. One
+    // it kept keeps its stamp; one it added has no baseline, so it is reminded at the next look;
+    // one it dropped (a file a config no longer imports) is never reminded.
+    void use(const InstructionSet& set);
 
 private:
+    void shows(const InstructionSet& set);
+
     Roots roots_;
     tools::FileWatch watch_;
 

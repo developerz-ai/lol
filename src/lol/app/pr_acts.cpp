@@ -279,8 +279,9 @@ std::vector<PrAct> pr_acts(const provider::ToolCall& call, const provider::ToolR
         act.base = arg("base");
         return {std::move(act)};
     }
-    // "queued to merge" and an unread state are not merges yet.
-    if (line.starts_with("PR #") && line.contains(" merged: ")) {
+    // "queued to merge" and an unread state are not merges yet; one past a rule is, and says which
+    // before the colon: "merged (admin: …): merge sha".
+    if (line.starts_with("PR #") && line.contains(": merge sha ")) {
         act.did = Did::merged;
         act.head_sha = word_of(after(line, "(head "));
         return {std::move(act)};

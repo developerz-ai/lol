@@ -24,7 +24,8 @@ struct Standing {
     Files files{};     // changed since the check; when unknown: while it ran
     Files committed{}; // those of them HEAD has: the names of others are nobody else's to read
     std::string why{}; // unknown, and not for the files
-    bool broken_here = false; // when red: agent::CheckFact::broken
+    bool broken_here = false;    // when red: agent::CheckFact::broken
+    std::filesystem::path top{}; // agent::CheckFact::top
 };
 
 // `src/a.cpp, src/b.cpp and 3 more`
@@ -46,6 +47,7 @@ public:
         std::chrono::milliseconds took{};
         Standing standing{};
         std::uint64_t as_of = 0; // Ran::as_of, or that of a later look
+        agent::CallRef call{};
     };
 
     // The files of one checkout the check ran in, as it began and when it had ended.
@@ -69,6 +71,7 @@ public:
         std::vector<Look> looks{};
         bool beside = false;     // somebody else was at work in a checkout of it
         std::uint64_t as_of = 0; // how many calls that may write had begun when it ended
+        agent::CallRef call{};
     };
 
     struct Entry {

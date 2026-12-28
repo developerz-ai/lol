@@ -5,6 +5,7 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include <atomic>
+#include <chrono>
 #include <format>
 #include <string>
 #include <thread>
@@ -36,6 +37,8 @@ TEST_CASE("ledger: upsert merges what each tool saw, and a merge is announced on
     CHECK(e.head_sha == "fff9999aaa");
     CHECK(e.gate_cmd == "bin/check");
     CHECK(e.by == "worker:a"); // who opened it, whoever merges it
+    const auto merged_here = e.merged_here;
+    CHECK((merged_here != std::chrono::steady_clock::time_point{}));
     CHECK(e.review_round == 1);
     CHECK(e.gate_sha == "abc1234def"); // the head it was opened with
     // Pushed since without a new gate: the old pass proves the old head only.
@@ -49,6 +52,10 @@ TEST_CASE("ledger: upsert merges what each tool saw, and a merge is announced on
           "#7 merged base=main head=fff9999aaa gate=\"bin/check\"→0 ci=green round=1 "
           "merged=2026-12-18T10:00:00Z");
     CHECK(ledger.lines().size() == 2);
+    CHECK((ledger.entries()[1].merged_here == merged_here)); // of the merge, not of the last look
+    // What a later lol reads back is older than all it will run.
+    CHECK((pr_entries_from(to_json(ledger.entries()))[1].merged_here ==
+           std::chrono::steady_clock::time_point{}));
 }
 
 TEST_CASE("ledger: it survives run_json, and what does not parse is left out", "[agent][ledger]") {

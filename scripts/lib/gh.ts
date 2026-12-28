@@ -138,8 +138,28 @@ export interface RunInfo {
   readonly conclusion: string;
 }
 
-const RUN_JQ =
-  '{id: (.id | tostring), workflowId: (.workflow_id | tostring), workflow: .name, path: (.path // ""), attempt: (.run_attempt // 1), status, conclusion: (.conclusion // "")} | @json';
+/** A run, with what started it and on what. */
+export interface RunRow extends RunInfo {
+  /** pull_request · push · schedule · workflow_run · … */
+  readonly event: string;
+  readonly branch: string;
+  readonly head: string;
+  /** ISO time it was created. */
+  readonly at: string;
+}
+
+const RUN_FIELDS =
+  'id: (.id | tostring), workflowId: (.workflow_id | tostring), workflow: .name, path: (.path // ""), attempt: (.run_attempt // 1), status, conclusion: (.conclusion // "")';
+const RUN_JQ = `{${RUN_FIELDS}} | @json`;
+const RUN_ROW_JQ = `{${RUN_FIELDS}, event, branch: (.head_branch // ""), head: .head_sha, at: .created_at} | @json`;
+
+export interface Commit {
+  readonly sha: string;
+  /** The first line of its message. */
+  readonly title: string;
+  /** ISO time it was committed. */
+  readonly at: string;
+}
 
 export interface JobInfo {
   readonly id: string;
@@ -224,13 +244,13 @@ export function needGh(script: string, which: (name: string) => string | null = 
 
 /**
  * A gh command aimed at `repo` (owner/name) instead of the repo gh finds from its cwd: the
- * `{owner}/{repo}` of an api path filled in, `--repo` added to pr and run commands. Unchanged
+ * `{owner}/{repo}` of an api path filled in, `--repo` added to pr, run and issue commands. Unchanged
  * when repo is undefined.
  */
 export function withRepo(args: readonly string[], repo: string | undefined): string[] {
   if (repo === undefined) return [...args];
   const out = args.map((a) => a.replaceAll('{owner}/{repo}', repo));
-  return args[0] === 'pr' || args[0] === 'run' ? [...out, '--repo', repo] : out;
+  return ['pr', 'run', 'issue'].includes(args[0] ?? '') ? [...out, '--repo', repo] : out;
 }
 
 /** The run and job ids in an Actions job URL. */
@@ -259,7 +279,8 @@ export class Gh {
 
   private async exec(args: readonly string[], extra: RunOptions = {}): Promise<RunResult> {
     const ms = this.left();
-    if (ms !== undefined && ms <= 0) throw new ScriptExit(EXIT.timeout, 'bin/pr-wait: timed out');
+    if (ms !== undefined && ms <= 0)
+      throw new ScriptExit(EXIT.timeout, `gh ${args.slice(0, 2).join(' ')}: timed out`);
     const result = await this.run(['gh', ...withRepo(args, this.repo)], {
       cwd: this.cwd,
       ...extra,
@@ -704,6 +725,49 @@ export class Gh {
       if (seen === undefined || Number(r.id) > Number(seen.id)) newest.set(r.workflowId, r);
     }
     return [...newest.values()];
+  }
+
+  /** Runs, newest first: one page (at most 100) of `path` under actions/, `runs` or
+   * `workflows/<file>/runs`, with its query. */
+  async runRows(path: string): Promise<RunRow[]> {
+    const jq = `.workflow_runs[] | ${RUN_ROW_JQ}`;
+    return jsonLines<RunRow>(
+      await this.call(['api', `repos/{owner}/{repo}/actions/${path}`, '--jq', jq]),
+    );
+  }
+
+  /** The newest commit of `ref`, or the newest of it that touched `path`; undefined: none did. */
+  async lastCommit(ref: string, path?: string): Promise<Commit | undefined> {
+    const at = path === undefined ? '' : `&path=${encodeURIComponent(path)}`;
+    const [commit] = jsonLines<Commit>(
+      await this.call([
+        'api',
+        `repos/{owner}/{repo}/commits?sha=${encodeURIComponent(ref)}&per_page=1${at}`,
+        '--jq',
+        '.[] | {sha, title: (.commit.message | split("\\n")[0]), at: .commit.committer.date} | @json',
+      ]),
+    );
+    return commit;
+  }
+
+  /** What is open, newest first: `gh issue list` or `gh pr list`. */
+  async open(
+    what: 'issue' | 'pr',
+  ): Promise<{ number: number; title: string; createdAt: string }[]> {
+    const fields = 'number,title,createdAt';
+    return this.json([what, 'list', '--state', 'open', '--limit', '50', '--json', fields]);
+  }
+
+  /** The release GitHub calls the latest; undefined while there is none. */
+  async latestRelease(): Promise<{ tagName: string; publishedAt: string } | undefined> {
+    const path = 'repos/{owner}/{repo}/releases/latest';
+    const jq = '{tagName: .tag_name, publishedAt: .published_at}';
+    try {
+      return await this.json(['api', path, '--jq', jq]);
+    } catch (error) {
+      if (error instanceof ScriptExit && error.message.includes('HTTP 404')) return undefined;
+      throw error;
+    }
   }
 
   async runInfo(run: string): Promise<RunInfo> {

@@ -132,15 +132,23 @@ json::value translated(json::value server, Format format) {
     return server;
 }
 
-// The servers of the project's .mcp.json the user said no to when Claude Code asked about them.
-void add_turned_down(const json::object& from, std::vector<Entry>& out) {
-    const auto* names = from.if_contains("disabledMcpjsonServers");
+std::vector<std::string> names_in(const json::object& from, std::string_view key) {
+    std::vector<std::string> out;
+    const auto* names = from.if_contains(key);
     if (const auto* list = names != nullptr ? names->if_array() : nullptr) {
         for (const auto& name : *list) {
             if (const auto* text = name.if_string()) {
-                out.push_back(Entry{.name = std::string(*text), .server = {}, .turned_down = true});
+                out.emplace_back(*text);
             }
         }
+    }
+    return out;
+}
+
+// The servers of the project's .mcp.json the user said no to when Claude Code asked about them.
+void add_turned_down(const json::object& from, std::vector<Entry>& out) {
+    for (auto& name : names_in(from, "disabledMcpjsonServers")) {
+        out.push_back(Entry{.name = std::move(name), .server = {}, .turned_down = true});
     }
 }
 
@@ -355,6 +363,9 @@ std::expected<std::vector<Entry>, std::string> entries_of(std::string_view text,
                     return std::unexpected(std::move(ok.error()));
                 }
                 add_turned_down(here->get_object(), out);
+                for (auto& name : names_in(here->get_object(), "disabledMcpServers")) {
+                    out.push_back(Entry{.name = std::move(name), .server = {}, .disabled = true});
+                }
             }
         }
         if (auto ok = take(*doc, false); !ok) {

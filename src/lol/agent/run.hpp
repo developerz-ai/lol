@@ -91,6 +91,9 @@ struct Judging {
     CommandLog& commands;
     // What works or has ended in the background when the agent reports; the judge is told.
     std::function<std::vector<std::string>()> running{};
+    // Did the user type something that no round has read yet? Asked at a `met`, where the run would
+    // end without it; unset: a line that late is the next message (the REPL).
+    std::function<bool()> user_waits{};
     // What the run did so far to the checks that grade it, a row each (Evidence::loosened). Asked
     // before each verdict of a run that changed something.
     std::function<boost::asio::awaitable<std::string>()> loosened{};

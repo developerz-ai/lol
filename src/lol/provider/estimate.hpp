@@ -29,4 +29,8 @@ estimate_usage(const Request& request, std::size_t received, const Usage& report
 // The bytes a message's text, thinking, calls and results come to, pictures left out.
 [[nodiscard]] std::size_t text_bytes(const Message& message);
 
+// About how long the body of `request` is, in any format, and rather more than less: a body that
+// outgrows it is copied while it is written.
+[[nodiscard]] std::size_t body_bytes(const Request& request);
+
 } // namespace lol::provider

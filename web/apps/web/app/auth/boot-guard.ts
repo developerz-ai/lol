@@ -1,5 +1,6 @@
 // Settings that are there but no good. A missing one is refused before this, by `envSchema`
 // (`requiredIn`), which names every key at once. Run by the container's entry, for the web role.
+import { missingCaptchaKey } from '../../shared/captcha';
 import { DEV_SIGNING_KEY, readKeys } from '../keys/signing';
 import { isLocal } from '../origin';
 import { HubNotReadyError } from './errors';
@@ -24,6 +25,8 @@ async function problemsOf(env: ProcessEnv): Promise<readonly string[]> {
   if ([env.HUB_SIGNING_KEY, env.HUB_SIGNING_KEY_OTHER].includes(DEV_SIGNING_KEY)) {
     problems.push('HUB_SIGNING_KEY is the development key, which anybody can make');
   }
+  const captcha = missingCaptchaKey(env);
+  if (captcha !== undefined) problems.push(captcha);
   await readKeys(env, false).catch((error: unknown) => problems.push(messageOf(error)));
   return problems;
 }

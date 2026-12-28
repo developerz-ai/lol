@@ -3,6 +3,7 @@
 import type { TermHandle, TermSink } from '../store/types';
 import { type Attached, type AttachState, attach, type Size } from './attach';
 import { browserHost, later } from './browser-host';
+import type { PathHost } from './path-links';
 import { openScreen, type Screen, type Xterm } from './screen';
 
 /** Who shows it now, or keeps it while nobody does. */
@@ -14,6 +15,7 @@ export interface Owner {
   readonly font: (size: number) => void;
   readonly copy: (text: string) => void;
   readonly visit: (link: string) => void;
+  readonly paths: PathHost;
 }
 
 export interface LiveTerminal {
@@ -51,6 +53,11 @@ export const openLive = ({ el, xterm, open, owner: first }: LiveInput): LiveTerm
     host: browserHost(el, {
       copy: (text) => owner.copy(text),
       visit: (link) => owner.visit(link),
+      paths: {
+        dirs: () => owner.paths.dirs(),
+        find: (dirs, paths) => owner.paths.find(dirs, paths),
+        open: (found, line) => owner.paths.open(found, line),
+      },
     }),
     onInput: (text) => owner.typed(text),
     onSize: (size) => attached.size(size),

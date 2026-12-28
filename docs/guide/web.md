@@ -22,7 +22,7 @@ It installs Docker if there is none, starts the relay, gets a certificate, and p
 curl -fsSL https://lol.developerz.ai/relay.sh | RELAY_HOST=relay.example.com sh
 ```
 
-**2. Open the link, sign in with GitHub, and press Join.** GitHub passes on your id, login, name and picture, no mail address and no repository. You stay signed in for 90 days after your last visit.
+**2. Open the link, sign in with GitHub, and press Join.** GitHub passes on your id, login, name and picture, no mail address and no repository. You stay signed in for 90 days after your last visit. A short hCaptcha check may come first. If it does not work, allow hcaptcha.com and press again.
 
 The link holds the relay's password. Who has the link can join, so give it to your team and to nobody else. You need it once; from then on your sign-in is enough. Each member sees only the servers they added themselves, and not the others' keys. **Whoever runs the relay could read them**, encrypted or not: join only one whose owner you trust.
 
@@ -64,6 +64,10 @@ On top stands how the server does: cpu, with the processor it has, memory and di
 
 **Files**: the folder button beside the tabs, or `Alt+Shift+F`, opens the folder you are in over the page, as a tree. Colours are git's: blue is changed since the last commit, green is new, what is gone is struck through, and a folder has the colour of what is in it. Pick a file to read it, with line numbers and coloured code. **Edit** lets you change a little and save with `Ctrl+S`. If an agent has written the file meanwhile, nothing is overwritten and you are told. Esc takes you back to the terminal, and what you typed and did not save is still there when you open the file again.
 
+Pictures, PDFs, Word files, 3D models, video and sound open in the window. **Rendered | Source** switches a Markdown or SVG file. Every file can be downloaded.
+
+**Go to file**, or `Alt+Shift+O`, finds a file by part of its name; `name:42` goes to the line. The window comes back as you left it, for each terminal.
+
 The keyboard button beside the tabs shows shortcuts. Every terminal has a cross, on its tab and on its row in the sidebar; the middle mouse button on a tab does the same. The one in the task header closes the whole task. A tmux session that was not started from here, by VS Code for one, can be closed too: that always asks, as somebody may still use it.
 
 On a slow line, a plane for one, the letters you type show at once and the server catches up. What a program asks for without showing it, a password for one, is not drawn.
@@ -71,6 +75,8 @@ On a slow line, a plane for one, the letters you type show at once and the serve
 Going to a terminal on another server and back is at once: the last six you left stay open for a quarter of an hour.
 
 **A link** in a terminal or in what lol wrote shows its whole address first: open it in a new tab, or copy it. With Ctrl or Cmd held, a link in lol's text opens at once.
+
+**A path** a program prints is a link when the file is there: click or tap it to open it at its line. In a program that uses the mouse, hold Shift.
 
 `exit` or Ctrl-D closes a terminal at once, and the one beside it gets the room. One that ended with an error stays, says why, and Enter starts a new one in the same folder. Closing one by hand asks while a program runs in it, or may have just started.
 
@@ -83,6 +89,7 @@ Going to a terminal on another server and back is at once: the last six you left
 | X | close |
 | B | fold the sidebar |
 | F | the files of this folder |
+| O | go to a file by its name |
 
 These work inside a terminal too, where every other key is the shell's. Outside of one, `?` shows all keys. The layout is there again after a reload, in the same browser only.
 

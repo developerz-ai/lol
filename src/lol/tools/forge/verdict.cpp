@@ -489,6 +489,22 @@ void drop_superseded(std::vector<Check>& checks) {
     checks.resize(out);
 }
 
+void set_refused_apart(PrFacts& f) {
+    // The whole title, as a review bot writes it: a build that failed for want of quota has the
+    // same words in it, and then no test ran.
+    static constexpr std::array<std::string_view, 3> kNoQuota{
+        "review rate limited", "review limit reached", "review limit exceeded"};
+    for (auto& c : f.checks) {
+        if (c.state != CheckState::failure || c.run_id != 0 || c.app.empty() ||
+            c.app == "github-actions") {
+            continue;
+        }
+        if (std::ranges::contains(kNoQuota, lower(c.title))) {
+            c.state = CheckState::refused;
+        }
+    }
+}
+
 std::optional<TimePoint> parse_time(std::string_view iso) {
     // YYYY-MM-DDTHH:MM:SS[.fff](Z|+00:00)
     if (iso.size() < 19 || iso[4] != '-' || iso[7] != '-' || (iso[10] != 'T' && iso[10] != ' ') ||
@@ -659,8 +675,9 @@ Decision decide(const PrFacts& f, TimePoint now) {
     const bool settled = (head_since && now - *head_since > kNoChecksStall) || long_there(f, now);
     const bool any_passed = std::ranges::any_of(
         f.checks, [](const Check& c) { return c.state == CheckState::success; });
-    const bool only_bots =
-        std::ranges::all_of(f.checks, [&f](const Check& c) { return is_reviewers_own(f, c); });
+    const bool only_bots = std::ranges::all_of(f.checks, [&f](const Check& c) {
+        return c.state == CheckState::refused || is_reviewers_own(f, c);
+    });
     const bool too_early = f.has_workflows && !f.workflow_seen && !settled &&
                            !(head_since && now - *head_since > kWorkflowsDue);
     if (too_early || (only_bots && !(settled && any_passed))) {
@@ -740,7 +757,28 @@ Decision decide(const PrFacts& f, TimePoint now) {
                               "the report",
                               join_names(waiting));
     }
+    for (const auto& c : f.checks) {
+        if (c.state == CheckState::refused) {
+            reason += std::format(". Not counted: {}, which did not look at the change (\"{}\")",
+                                  c.name,
+                                  first_words(c.title));
+        }
+    }
     if (!rule.empty() && f.required_checks) {
+        const auto refused = std::ranges::find_if(f.checks, [&f](const Check& c) {
+            return c.state == CheckState::refused &&
+                   std::ranges::contains(*f.required_checks, c.name);
+        });
+        if (refused != f.checks.end()) {
+            return {.verdict = Verdict::stalled,
+                    .reason = std::format(
+                        "{} is a required check of {}, and it did not look at the change: \"{}\". "
+                        "GitHub refuses the merge until it passes, and no push helps: ask it again "
+                        "when its limit is over, or report the PR as open for this",
+                        refused->name,
+                        f.base_ref,
+                        first_words(refused->title))};
+        }
         std::vector<std::string_view> missing;
         for (const auto& name : *f.required_checks) {
             const bool passed = std::ranges::any_of(f.checks, [&](const Check& c) {
@@ -786,6 +824,36 @@ Decision decide(const PrFacts& f, TimePoint now) {
     return {.verdict = Verdict::green, .reason = std::move(reason), .rule = std::move(rule)};
 }
 
+void read_commit(const json::value& commit, PrFacts& f) {
+    f.head_committed = parse_time(str_at(commit, {"committedDate"}));
+    const auto& rollup = at_or_null(commit, "statusCheckRollup");
+    f.checks_incomplete = cut_short(at_or_null(rollup, "contexts"));
+    f.checks_cursor = str_at(rollup, {"contexts", "pageInfo", "endCursor"});
+    for (const auto& node : nodes_of(rollup, "contexts")) {
+        f.checks.push_back(check_from_json(node));
+    }
+    for (const auto& suite : nodes_of(commit, "checkSuites")) {
+        const auto name = str_at(suite, {"workflowRun", "workflow", "name"});
+        // Every app gets a suite with every push, and most stay QUEUED for ever: only a workflow's
+        // says that something is to come.
+        if (const auto id = int_at(suite, {"workflowRun", "databaseId"}); id != 0) {
+            f.workflow_seen = true;
+            const auto status = str_at(suite, {"status"});
+            if (!status.empty() && status != "COMPLETED" && status != "WAITING") {
+                f.open_runs.push_back(
+                    {.id = id,
+                     .workflow = name,
+                     .workflow_id = int_at(suite, {"workflowRun", "workflow", "databaseId"}),
+                     .since = parse_time(str_at(suite, {"updatedAt"}))});
+            }
+        }
+        if (str_at(suite, {"conclusion"}) == "ACTION_REQUIRED" && !name.empty() &&
+            !std::ranges::contains(f.unapproved, name)) {
+            f.unapproved.push_back(name);
+        }
+    }
+}
+
 std::expected<PrFacts, std::string> facts_from_json(const json::value& pr) {
     if (!pr.is_object()) {
         return std::unexpected(std::string("no pull request in the response"));
@@ -812,6 +880,12 @@ std::expected<PrFacts, std::string> facts_from_json(const json::value& pr) {
                                     int_at(pr, {"mergeQueueEntry", "position"}),
                                     lower(str_at(pr, {"mergeQueueEntry", "state"})));
     }
+    if (const auto* rollup = at(pr, {"baseRef", "target", "statusCheckRollup"});
+        rollup != nullptr) { // null: neither a check nor a status
+        f.base_unchecked = f.state == "OPEN" && rollup->is_null();
+    }
+    f.merge_sha = str_at(pr, {"mergeCommit", "oid"});
+    f.merged = parse_time(str_at(pr, {"mergedAt"}));
     f.mergeable = str_at(pr, {"mergeable"});
     f.merge_state = str_at(pr, {"mergeStateStatus"});
     f.review_decision = str_at(pr, {"reviewDecision"});
@@ -828,44 +902,8 @@ std::expected<PrFacts, std::string> facts_from_json(const json::value& pr) {
         }
     }
     f.opened = parse_time(str_at(pr, {"createdAt"}));
-    const auto* commits = at(pr, {"commits", "nodes"});
-    if (commits != nullptr && commits->is_array() && !commits->as_array().empty()) {
-        const auto& commit = commits->as_array().back();
-        f.head_committed = parse_time(str_at(commit, {"commit", "committedDate"}));
-        if (const auto* more =
-                at(commit, {"commit", "statusCheckRollup", "contexts", "pageInfo", "hasNextPage"});
-            more != nullptr && more->is_bool()) {
-            f.checks_incomplete = more->as_bool();
-        }
-        f.checks_cursor =
-            str_at(commit, {"commit", "statusCheckRollup", "contexts", "pageInfo", "endCursor"});
-        const auto* contexts = at(commit, {"commit", "statusCheckRollup", "contexts", "nodes"});
-        if (contexts != nullptr && contexts->is_array()) {
-            for (const auto& node : contexts->as_array()) {
-                f.checks.push_back(check_from_json(node));
-            }
-        }
-    }
-    if (commits != nullptr && commits->is_array() && !commits->as_array().empty()) {
-        for (const auto& suite :
-             nodes_of(at_or_null(commits->as_array().back(), "commit"), "checkSuites")) {
-            const auto name = str_at(suite, {"workflowRun", "workflow", "name"});
-            // Every app gets a suite with every push, and most stay QUEUED for ever: only a
-            // workflow's says that something is to come.
-            if (const auto id = int_at(suite, {"workflowRun", "databaseId"}); id != 0) {
-                f.workflow_seen = true;
-                const auto status = str_at(suite, {"status"});
-                if (!status.empty() && status != "COMPLETED" && status != "WAITING") {
-                    f.open_runs.push_back({.id = id,
-                                           .workflow = name,
-                                           .since = parse_time(str_at(suite, {"updatedAt"}))});
-                }
-            }
-            if (str_at(suite, {"conclusion"}) == "ACTION_REQUIRED" && !name.empty() &&
-                !std::ranges::contains(f.unapproved, name)) {
-                f.unapproved.push_back(name);
-            }
-        }
+    if (const auto& commits = nodes_of(pr, "commits"); !commits.empty()) {
+        read_commit(at_or_null(commits.back(), "commit"), f);
     }
     if (const auto& drops = nodes_of(pr, "queueDrops"); !f.queued && !drops.empty()) {
         f.dropped = dropped_for(drops.front(), f);
@@ -932,16 +970,19 @@ std::string render_status(const PrFacts& f, const Decision& d) {
                 mark = "✗";
                 break;
             case CheckState::skipped:
+            case CheckState::refused:
                 mark = "-";
                 break;
             case CheckState::pending:
                 break;
             }
             out += std::format("  {} {} · {}", mark, c.name, lower(c.conclusion));
-            if (c.state == CheckState::failure &&
-                c.run_id == 0) { // no log on GitHub: its own words
+            const bool refused = c.state == CheckState::refused;
+            if (refused || (c.state == CheckState::failure &&
+                            c.run_id == 0)) { // no log on GitHub: its own words
                 out += (c.title.empty() ? "" : " · " + c.title) +
-                       (c.link.empty() ? "" : " · " + c.link);
+                       (c.link.empty() ? "" : " · " + c.link) +
+                       (refused ? " · not counted: its own quota is used up" : "");
             }
             if (c.started && c.completed) {
                 out += " · " + human(duration_cast<seconds>(*c.completed - *c.started));

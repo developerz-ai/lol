@@ -49,6 +49,10 @@ private:
 // The PATH in git_env().
 [[nodiscard]] std::string hermetic_path();
 
+// `path` without the `heavy` and the `ulsp` of this machine: a directory that holds one is replaced
+// by one in `links`, which lives as long as the path is used, with a link to everything else in it.
+[[nodiscard]] std::string without_hidden(std::string_view path, const std::filesystem::path& links);
+
 // tests/e2e/fixtures, from the LOL_E2E_FIXTURES compile definition.
 [[nodiscard]] std::filesystem::path fixtures_dir();
 

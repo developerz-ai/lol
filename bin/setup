@@ -4,9 +4,11 @@
 # packages (its app and database are made by `cd web && bun run setup`).
 # vcpkg lives in ${VCPKG_ROOT:-$HOME/.cache/lol-vcpkg}, where the bin/ scripts look; to run cmake by hand, export it.
 #
-# Exit codes: 0 ready (a missing clang-tidy of CI's major, or a linter that could not be fetched, is
-#             a note: bin/check refuses without it) · 75 a tool is missing or too old (the message
-#             says which and how to fix it) · other: vcpkg could not be cloned or bootstrapped
+# On Ubuntu it installs clang-tidy of CI's major from LLVM's apt repository, with sudo, if there is none.
+#
+# Exit codes: 0 ready (a linter that is missing still is a note: bin/check refuses without it) ·
+#             75 a tool is missing, too old or could not be installed (the message says which and
+#             how to fix it) · other: vcpkg could not be cloned or bootstrapped
 set -euo pipefail
 case ${1:-} in -h | --help) sed -n '2,/^set -euo/p' "$0" | sed '$d; s/^# \{0,1\}//'; exit 0 ;; esac
 cd "$(dirname "$0")/.."
@@ -103,9 +105,7 @@ done
 if [[ -z ${GITHUB_ACTIONS:-} ]]; then
   (cd web && bun install --frozen-lockfile) >&2
   bun scripts/pinned-tools.ts >&2 || echo "bin/setup: note: bin/check refuses until bin/setup has fetched them" >&2
-  if ! command -v clang-tidy-22 >/dev/null && ! clang-tidy --version 2>/dev/null | grep -q "version 22\."; then
-    echo "bin/setup: note: no clang-tidy 22: bin/test works; bin/check refuses until: ci/llvm-apt.sh 22 && sudo apt-get update && sudo apt-get install -y clang-tidy-22" >&2
-  fi
+  need_tidy
 fi
 if [[ $shell_vcpkg_root != "$vcpkg_root" ]]; then
   echo "bin/setup: note: the bin/ scripts find vcpkg by themselves; to run cmake by hand: export VCPKG_ROOT=$vcpkg_root" >&2

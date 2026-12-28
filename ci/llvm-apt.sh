@@ -43,7 +43,13 @@ for file in "$etc/sources.list" "$etc/sources.list.d"/*.{list,sources}; do
   fi
 done
 
-curl -fsSL --retry 5 --retry-all-errors --max-time 60 https://apt.llvm.org/llvm-snapshot.gpg.key -o "$tmp/key.asc"
+# An entry for a suite that is not there makes every later `apt-get update` of this machine fail.
+get() { curl -fsSL --retry 5 --retry-all-errors --max-time 60 "https://apt.llvm.org/$1" -o "$2"; }
+if ! get "$codename/dists/$suite/Release" "$tmp/release"; then
+  echo "llvm-apt: apt.llvm.org gives no $suite: nothing added" >&2
+  exit 1
+fi
+get llvm-snapshot.gpg.key "$tmp/key.asc"
 found=$(primaries "$tmp/key.asc")
 if [[ $found != "$fingerprint" ]]; then
   echo "llvm-apt: apt.llvm.org's key is ${found:-unreadable}, not $fingerprint alone: nothing added" >&2

@@ -103,7 +103,8 @@ private:
     std::optional<std::size_t> picked_;
 };
 
-// A `/resume` row: `1  12 min ago  /feature backups   stopped · 1.2M tok`.
+// A `/resume` row: `1  12 min ago  /feature backups   stopped · 7/12 · 1.2M tok · PRs 2/3 ·
+// 101-backups`. What is 0 or empty is not said.
 // `{}` keeps GCC's -Wmissing-field-initializers quiet for designated initializers that
 // leave fields out; clang-tidy calls it redundant.
 // NOLINTBEGIN(readability-redundant-member-init)
@@ -112,10 +113,19 @@ struct SessionSummary {
     std::string title{};
     std::string status{}; // done · stopped: Esc · failed
     std::uint64_t tokens = 0;
+    int done = 0; // of its todo list; what was dropped is no part of `total`
+    int total = 0;
+    int prs_merged = 0;
+    int prs_opened = 0;
+    std::string plan{}; // the name of its plan's directory
 };
 
 // NOLINTEND(readability-redundant-member-init)
 
+// The rows for a Picker of that many columns, each whole in it. In a narrow one the plan's name
+// goes first, then the end of the titles, down to 20 columns, then row by row the PRs, the tokens
+// and, in one of about 50 columns, the progress; the end of a long reason goes before that. The
+// start of the state and of the title stay.
 [[nodiscard]] std::vector<std::string> resume_rows(std::span<const SessionSummary> sessions,
                                                    std::size_t width);
 

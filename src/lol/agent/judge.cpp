@@ -827,6 +827,7 @@ void CommandLog::record(CommandRecord record) {
         record.output = "[left out: a .env file may hold secrets]";
     }
     record.command = shown_call(record.tool, record.command);
+    record.at = std::chrono::steady_clock::now();
     std::scoped_lock lock(mu_);
     facts_.insert(fact);
     forge_ = forge_ || forge;
@@ -1723,7 +1724,7 @@ EvidenceCollector::collect(std::string final_text, const CommandLog& log, std::s
         }
     }
 
-    const auto prs = ledger_ != nullptr ? ledger_->entries() : std::vector<PrEntry>{};
+    const auto prs = own_prs();
     for (const auto& e : prs) {
         ev.ledger += (ev.ledger.empty() ? "" : "\n") + ledger_line(e);
     }
@@ -1853,6 +1854,19 @@ boost::asio::awaitable<std::string> EvidenceCollector::change_of(const std::vect
     }
     const auto rest = lines_of(left_out, kLeftOutNamed);
     co_return change_shown(fresh) + rest + (rest.empty() ? "" : "\n");
+}
+
+boost::asio::awaitable<bool>
+EvidenceCollector::has_commits(std::filesystem::path checkout,
+                               const std::vector<std::string>& commits) {
+    std::string command;
+    for (const auto& commit : commits) {
+        command += std::format("{}git merge-base --is-ancestor {} HEAD",
+                               command.empty() ? "" : " && ",
+                               shell_quote(commit));
+    }
+    const auto asked = co_await shell_.run(std::move(command), std::move(checkout));
+    co_return asked && asked->exit_code == 0;
 }
 
 boost::asio::awaitable<std::string> EvidenceCollector::diff_of(std::vector<std::string> files) {

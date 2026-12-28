@@ -3,6 +3,7 @@
 #include <boost/json/array.hpp>
 #include <boost/json/value.hpp>
 
+#include <chrono>
 #include <cstddef>
 #include <functional>
 #include <mutex>
@@ -45,6 +46,9 @@ struct PrEntry {
     std::vector<PrReview> reviews{};
     std::string url{}; // as gh or GitHub said it
     std::string by{};  // the agent that opened it; empty: nobody of this run, or not known
+    // When upsert() saw it turn `merged`, to hold against CommandRecord::at. Not stored: whatever a
+    // later lol runs comes after it anyway.
+    std::chrono::steady_clock::time_point merged_here{};
 
     bool operator==(const PrEntry&) const = default;
 };

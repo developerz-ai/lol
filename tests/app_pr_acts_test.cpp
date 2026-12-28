@@ -1,8 +1,10 @@
 #include "lol/app/pr_acts.hpp"
 
 #include <boost/json/parse.hpp>
+#include <catch2/catch_message.hpp>
 #include <catch2/catch_test_macros.hpp>
 
+#include <format>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -96,10 +98,17 @@ TEST_CASE("app prs: pr_write says what it did", "[app]") {
                            .repo = "o/r",
                            .url = "https://github.com/o/r/pull/12",
                            .base = "dev"});
-    const auto merged =
-        forge(R"({"action":"merge"})", "PR #12 merged: merge sha abc (head d1e2 via squash)\nurl");
-    REQUIRE(merged.size() == 1);
-    CHECK(merged[0] == PrAct{.did = Did::merged, .number = 12, .head_sha = "d1e2"});
+    for (const std::string_view how : {"", " (admin: a required review (REVIEW_REQUIRED))"}) {
+        CAPTURE(how);
+        const auto merged =
+            forge(R"({"action":"merge"})",
+                  std::format("PR #12 merged{}: merge sha abc (head d1e2 via squash)\nurl", how));
+        REQUIRE(merged.size() == 1);
+        CHECK(merged[0] == PrAct{.did = Did::merged, .number = 12, .head_sha = "d1e2"});
+    }
+    CHECK(forge(R"({"action":"merge"})",
+                "PR #12 queued to merge (state OPEN) at head d1e2 via squash; not merged yet")
+              .empty());
 }
 
 TEST_CASE("app prs: a PR is opened by the URL that gh prints for it", "[app]") {

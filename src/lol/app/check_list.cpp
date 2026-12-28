@@ -89,6 +89,8 @@ Standing standing_of(const CheckFact& check,
     Files meanwhile;
     for (std::size_t i = 0; i < ran.looks.size(); ++i) {
         const auto& look = ran.looks[i];
+        const auto top = look.after ? look.after->top : std::filesystem::path{};
+        out.top = i == 0 || out.top == top ? top : std::filesystem::path{};
         const auto& told = since[i];
         if (!look.why.empty() || !told) {
             out.why = look.why.empty() ? told.error() : look.why;
@@ -203,7 +205,8 @@ std::vector<CheckList::Check> CheckList::checks() const {
                            .suite = e.check.suite,
                            .took = e.ran.took,
                            .standing = e.standing,
-                           .as_of = e.ran.as_of});
+                           .as_of = e.ran.as_of,
+                           .call = e.ran.call});
         }
     }
     return out;
@@ -450,7 +453,11 @@ std::vector<agent::CheckFact> for_judge(std::span<const CheckList::Check> checks
         const auto& standing = check.standing;
         auto fact = std::ranges::find(out, line, &agent::CheckFact::command);
         if (fact == out.end()) {
-            fact = out.insert(fact, {.command = line, .tree = Tree::same});
+            fact = out.insert(
+                fact,
+                {.command = line, .tree = Tree::same, .top = standing.top, .call = check.call});
+        } else if (fact->top != standing.top || fact->call != check.call) {
+            fact->top.clear();
         }
         if (standing.still == Still::changed) {
             fact->tree = Tree::changed;

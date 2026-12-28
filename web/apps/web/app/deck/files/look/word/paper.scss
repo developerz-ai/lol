@@ -1,0 +1,27 @@
+@use '../../../../../shared/tokens' as t;
+
+// Around the pages of a Word file, inside their own place: after what docx-preview says, and over it.
+// Written into `paper.gen.ts` by `../styles.build.ts`.
+
+.docx-wrapper {
+  padding: t.space(3) 0;
+  gap: t.space(3);
+  background: none;
+
+  > section.docx {
+    margin: 0;
+    background: Canvas;
+    color: CanvasText;
+    box-shadow: none;
+  }
+}
+
+[role='link'] {
+  color: LinkText;
+  text-decoration: underline;
+  cursor: pointer;
+}
+
+img {
+  max-inline-size: 100%;
+}

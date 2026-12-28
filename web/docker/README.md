@@ -23,7 +23,8 @@ It runs as user 1000 with a read-only root. `/tmp` and `/app/.x` are writable mo
 them has to survive. `/healthz` says that it is alive, `/readyz` that it may have traffic; the second
 says 503 from SIGTERM on. Metrics are on `METRICS_PORT`, for inside the cluster only.
 
-It calls `github.com`, `api.github.com` and the push services of the browsers.
+It calls `github.com`, `api.github.com` and the push services of the browsers; with hCaptcha's keys
+`api.hcaptcha.com` as well, and `js.hcaptcha.com` when a browser says that it could not load that.
 
 | Key | Secret | Value |
 |---|---|---|
@@ -33,6 +34,8 @@ It calls `github.com`, `api.github.com` and the push services of the browsers.
 | `GITHUB_CLIENT_SECRET` | yes | of the GitHub App |
 | `SESSION_SECRET` | yes | `openssl rand -hex 32` |
 | `ULTIMATE_CURSOR_SECRET` | yes | `openssl rand -hex 32` |
+| `HCAPTCHA_SITE_KEY` | | of hCaptcha: whoever signs in shows first that they are a person. Not set, like the next: nobody is asked |
+| `HCAPTCHA_SECRET` | yes | of the same hCaptcha account |
 | `HUB_SIGNING_KEY` | yes | `openssl genpkey -algorithm ed25519 -outform DER \| base64 -w0` |
 | `HUB_SIGNING_KEY_OTHER` | yes | only while the key is changed, see below |
 | `ULTIMATE_VAPID_PUBLIC_KEY` | | `bunx x vapid create` prints both |
@@ -41,8 +44,15 @@ It calls `github.com`, `api.github.com` and the push services of the browsers.
 | `ROLE`, `PORT`, `METRICS_PORT` | | `web`, `3000`, `9090` |
 | `TRUSTED_PROXY_HOPS` | | how many proxies stand in front: rate limits count by address |
 
-A web role that lacks one of them does not start, and names all that are missing. One that cannot be
-right (a secret that is too short, an address without https, the key of `x dev`) is refused as well.
+A web role that lacks one of them does not start, and names all that are missing; `HUB_SIGNING_KEY_OTHER`
+may lack, and hCaptcha's two together. One that cannot be right (a secret that is too short, an
+address without https, the key of `x dev`, one of hCaptcha's two) is refused as well.
+
+**hCaptcha** keeps robots off the sign-in and nobody else. At hCaptcha the site key needs the host of
+`APP_URL`. When it cannot be reached, or does not take the keys, people sign in without it and the log
+says so once a minute: `hub.captcha.away` as a warning, `hub.captcha.keys_refused` as an error, which
+is for whoever set the keys. To try it under `x dev`, put hCaptcha's published test pair into
+`.env.development.local`.
 
 **The GitHub App** has the callback `<APP_URL>/auth/sso/github/callback`, no permission and no webhook.
 People are known by GitHub's number for them, so nobody's mail address is asked for.

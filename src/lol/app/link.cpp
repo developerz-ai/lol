@@ -344,7 +344,12 @@ void Link::bye() {
 }
 
 void Link::cut() {
-    after_all([this] { closed_ = true; });
+    after_all([this] {
+        if (told_ && dirty_) {
+            write_state_locked();
+        }
+        closed_ = true;
+    });
 }
 
 void Link::on_spent(const provider::UsageRecord& record) {
@@ -548,7 +553,7 @@ void Link::work(const std::stop_token& stop) {
             left = std::max(std::chrono::ceil<std::chrono::microseconds>(due - Clock::now()),
                             std::chrono::microseconds{0});
         }
-        // What the prompt has not taken is not added to: the FIFO fills, and its writer waits.
+        // What the host has not taken is not added to: the FIFO fills, and its writer waits.
         // take() ends the sleep.
         const auto ready =
             wait_for(waiting() ? -1 : files_.in.get(), files_.nudge.read.get(), left);
@@ -558,6 +563,7 @@ void Link::work(const std::stop_token& stop) {
         if (ready.in) {
             read_in();
         }
+        tell_host();
     }
 }
 
@@ -614,6 +620,21 @@ std::optional<Link::Input> Link::take() {
         mark(files_.nudge.write.get()); // the thread may read on
     }
     return input;
+}
+
+void Link::on_waiting(std::function<void()> heard) {
+    {
+        const std::scoped_lock lock(host_mutex_);
+        heard_ = std::move(heard);
+    }
+    mark(files_.nudge.write.get()); // what came before is heard, too
+}
+
+void Link::tell_host() {
+    const std::scoped_lock lock(host_mutex_);
+    if (heard_ && waiting()) {
+        heard_();
+    }
 }
 
 bool Link::waiting() const {

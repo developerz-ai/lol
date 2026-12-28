@@ -1,8 +1,7 @@
 #include "lol/provider/estimate.hpp"
 
+#include "lol/provider/json_writer.hpp"
 #include "lol/provider/quirks.hpp"
-
-#include <boost/json/serialize.hpp>
 
 #include <algorithm>
 #include <cstdint>
@@ -27,8 +26,7 @@ struct Size {
 Size size_of(const Request& request) {
     Size size{.bytes = request.system.size() + request.system_tail.size()};
     for (const auto& tool : request.tools) {
-        size.bytes +=
-            tool.name.size() + tool.description.size() + boost::json::serialize(tool.schema).size();
+        size.bytes += tool.name.size() + tool.description.size() + json::size_of(tool.schema);
     }
     for (const auto& message : request.messages) {
         size.bytes += text_bytes(message);
@@ -52,13 +50,28 @@ std::size_t text_bytes(const Message& message) {
         } else if (const auto* thinking = std::get_if<Thinking>(&part)) {
             bytes += thinking->text.size();
         } else if (const auto* call = std::get_if<ToolCall>(&part)) {
-            bytes += call->name.size() + call->raw_args.size() +
-                     boost::json::serialize(call->args).size();
+            bytes += call->name.size() + call->raw_args.size() + json::size_of(call->args);
         } else if (const auto* result = std::get_if<ToolResult>(&part)) {
             bytes += result->content.size();
         }
     }
     return bytes;
+}
+
+std::size_t body_bytes(const Request& request) {
+    constexpr std::size_t kAround = 128; // a part's keys, quotes and ids; the request's own fields
+    std::size_t bytes = (kAround * 4) + size_of(request).bytes;
+    for (const auto& message : request.messages) {
+        for (const auto& part : message.parts) {
+            bytes += kAround;
+            if (const auto* thinking = std::get_if<Thinking>(&part)) {
+                bytes += thinking->signature.size();
+            } else if (const auto* image = std::get_if<Image>(&part)) {
+                bytes += image->base64.size();
+            }
+        }
+    }
+    return bytes + (bytes / 8); // what is escaped: line ends, quotes
 }
 
 Estimate estimate_usage(const Request& request, std::size_t received, const Usage& reported) {

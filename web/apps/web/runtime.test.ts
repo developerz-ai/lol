@@ -17,6 +17,13 @@ unitTest('every address other programs rely on is mounted, once', () => {
   }
 });
 
+unitTest('without hCaptcha’s keys nothing stands before the sign-in and its page', () => {
+  expect(runtime.middleware).toHaveLength(1);
+  expect(runtime.routes.map(({ method, path }) => `${method} ${path}`)).not.toContain(
+    'POST /auth/sso/github',
+  );
+});
+
 unitTest('the made-up GitHub is there in development only', () => {
   expect(runtime.routes.map(({ path }) => path).filter((path) => path.startsWith('/_dev'))).toEqual(
     [],

@@ -43,7 +43,8 @@ onLinux('bin/tidy refuses another major, and runs the pinned one it finds', asyn
       'rm',
       'tail',
     ]) {
-      const path = Bun.which(tool);
+      // The Bun that runs this: the one on PATH may be a version manager's shim, which needs more.
+      const path = tool === 'bun' ? process.execPath : Bun.which(tool);
       if (path !== null) symlinkSync(path, join(bin, tool));
     }
     const fake = (name: string, major: number): void =>

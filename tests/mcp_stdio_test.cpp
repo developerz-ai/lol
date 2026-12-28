@@ -199,7 +199,7 @@ TEST_CASE("mcp stdio: the env is a closed floor plus the declared env", "[tools]
     ServerConfig c;
     c.env = {{"TOKEN", "abc"}, {"PATH", "/declared"}};
     const auto env = server_environment(c, [](std::string_view n) -> std::optional<std::string> {
-        if (n == "PATH" || n == "HOME" || n == "OPENAI_API_KEY") {
+        if (n == "PATH" || n == "HOME" || n == "XDG_RUNTIME_DIR" || n == "OPENAI_API_KEY") {
             return std::string("v");
         }
         return std::nullopt;
@@ -207,6 +207,8 @@ TEST_CASE("mcp stdio: the env is a closed floor plus the declared env", "[tools]
     CHECK(std::ranges::find(env, "TOKEN=abc") != env.end());
     CHECK(std::ranges::find(env, "PATH=/declared") != env.end());
     CHECK(std::ranges::find(env, "HOME=v") != env.end());
+    // Where the sockets are: without it ulsp starts a daemon beside the one the user has.
+    CHECK(std::ranges::find(env, "XDG_RUNTIME_DIR=v") != env.end());
     CHECK(std::ranges::none_of(
         env, [](const std::string& kv) { return kv.starts_with("OPENAI_API_KEY"); }));
 }

@@ -4,5 +4,13 @@
     "legacy-jsx-attribute": "error",
     "raw-motion-script": "error",
     "unawaited-enqueue": "error"
+  },
+  "allow": {
+    "motion-adapter": [
+      {
+        "glob": "apps/web/app/deck/files/look/model/**",
+        "why": "three.js: it shows somebody's 3D file, turned by hand and still otherwise: no motion of the page. @ultimat3/effects has shaders and 2D drawing, no meshes, no camera and no reader for glTF, STL, OBJ or PLY"
+      }
+    ]
   }
 }

@@ -38,6 +38,11 @@ constexpr std::string_view kContextFields = R"(
       }
       ... on StatusContext { context state createdAt description targetUrl creator { __typename login } })";
 
+// The workflow runs of a commit, as read_commit() reads them.
+constexpr std::string_view kSuiteFields =
+    "checkSuites(first: 100) { nodes { status conclusion updatedAt workflowRun { databaseId "
+    "workflow { name databaseId } } } }";
+
 // The latest review of each reviewer: which bots took part, and how many heads they reviewed.
 constexpr std::string_view kReviewsFragment = R"(
 fragment reviews on PullRequest {
@@ -52,7 +57,7 @@ constexpr int kBranchCandidates = 5; // PRs of one branch name: ours, and forks'
 std::string status_fragment() {
     return std::format(R"(
 fragment pr on PullRequest {{
-  number url state createdAt headRefOid headRefName baseRefName isCrossRepository headRepositoryOwner {{ login }} isMergeQueueEnabled
+  number url state createdAt mergedAt mergeCommit {{ oid }} headRefOid headRefName baseRefName isCrossRepository headRepositoryOwner {{ login }} isMergeQueueEnabled
   isInMergeQueue mergeQueueEntry {{ position state enqueuedAt }} author {{ login }}
   queueDrops: timelineItems(last: 1, itemTypes: [REMOVED_FROM_MERGE_QUEUE_EVENT]) {{ nodes {{
     ... on RemovedFromMergeQueueEvent {{ reason createdAt beforeCommit {{
@@ -63,6 +68,7 @@ fragment pr on PullRequest {{
     }} }}
   }} }}
   mergeable mergeStateStatus reviewDecision isDraft ...reviews
+  baseRef {{ target {{ ... on Commit {{ statusCheckRollup {{ state }} }} }} }}
   repository {{ workflows: object(expression: "HEAD:.github/workflows") {{ __typename }} }}
   files(first: 100) {{ pageInfo {{ hasNextPage endCursor }} nodes {{ path }} }}
   said: reviews(last: 100) {{ pageInfo {{ hasPreviousPage startCursor }} nodes {{ {} }} }}
@@ -72,14 +78,25 @@ fragment pr on PullRequest {{
   reviewThreads(first: 100) {{ pageInfo {{ hasNextPage }} nodes {{ isResolved }} }}
   commits(last: 1) {{ nodes {{ commit {{
     committedDate
-    checkSuites(first: 100) {{ nodes {{ status conclusion updatedAt
-      workflowRun {{ databaseId workflow {{ name }} }} }} }}
+    {}
     statusCheckRollup {{ contexts(first: 100) {{ pageInfo {{ hasNextPage endCursor }} nodes {{{}
     }} }} }}
   }} }} }}
 }})",
                        kReviewFields,
+                       kSuiteFields,
                        kContextFields);
+}
+
+std::string landed_query() {
+    return std::format(
+        "query($owner: String!, $name: String!, $sha: GitObjectID!, $base: String!, $cursor: "
+        "String) {{ repository(owner: $owner, name: $name) {{ ref(qualifiedName: $base) {{ target "
+        "{{ oid }} }} object(oid: $sha) {{ ... on Commit {{ committedDate {} statusCheckRollup {{ "
+        "contexts(first: 100, after: $cursor) {{ pageInfo {{ hasNextPage endCursor }} nodes {{{} "
+        "}} }} }} }} }} }} }}",
+        kSuiteFields,
+        kContextFields);
 }
 
 std::string contexts_query() {
@@ -377,6 +394,7 @@ fetch_status(GhRunner& gh, std::optional<std::int64_t> pr, const std::filesystem
         co_return std::unexpected(paged.error());
     }
     drop_superseded(facts->checks);
+    set_refused_apart(*facts);
     if (!facts->files_cursor.empty()) {
         co_await page_files(gh, *facts, cwd);
     }
@@ -439,6 +457,61 @@ fetch_status(GhRunner& gh, std::optional<std::int64_t> pr, const std::filesystem
     co_return s;
 }
 
+asio::awaitable<std::expected<Landed, std::string>>
+fetch_landed(GhRunner& gh, const Repo& repo, const std::string& sha, const std::string& base) {
+    Landed out;
+    auto& f = out.facts;
+    f.state = "OPEN";
+    f.mergeable = "MERGEABLE";
+    f.head_sha = sha;
+    std::set<std::string> cursors;
+    for (;;) {
+        std::vector<std::string> argv{"api",
+                                      "graphql",
+                                      "--hostname",
+                                      repo.host,
+                                      "-f",
+                                      "owner=" + repo.owner,
+                                      "-f",
+                                      "name=" + repo.name,
+                                      "-f",
+                                      "sha=" + sha,
+                                      "-f",
+                                      "base=refs/heads/" + base,
+                                      "-f",
+                                      "query=" + landed_query()};
+        if (!f.checks_cursor.empty()) {
+            argv.insert(argv.end(), {"-f", "cursor=" + f.checks_cursor});
+        }
+        // Nothing here needs a checkout, and the one that merged may be a worktree that is gone.
+        const auto v = co_await run_json(gh, std::move(argv), "/");
+        if (!v) {
+            co_return std::unexpected(v.error());
+        }
+        if (auto whole = refuse_partial(*v); !whole) {
+            co_return std::unexpected(whole.error());
+        }
+        const auto* commit = at(*v, {"data", "repository", "object"});
+        if (commit == nullptr || !commit->is_object()) {
+            co_return std::unexpected(std::format("GitHub shows no commit {}", sha));
+        }
+        f.open_runs.clear(); // every page has them all
+        read_commit(*commit, f);
+        out.tip = str_at(*v, {"data", "repository", "ref", "target", "oid"});
+        if (!f.checks_incomplete) {
+            break;
+        }
+        if (f.checks_cursor.empty() || !cursors.insert(f.checks_cursor).second ||
+            cursors.size() == kMaxContextPages) {
+            co_return std::unexpected(
+                std::format("the check list of {} did not page to its end", sha));
+        }
+    }
+    drop_superseded(f.checks);
+    set_refused_apart(f);
+    co_return out;
+}
+
 namespace {
 
 constexpr std::size_t kMaxJudged = 5; // more red jobs than this are the change's fault
@@ -480,6 +553,34 @@ asio::awaitable<std::string> excuse(GhRunner& gh,
                        "When your change can be the cause all the same, fix it now";
 }
 
+// CI is over and passed on this head, whatever else is in the way of a merge. A workflow's own
+// word: what other apps post is there before any workflow is.
+bool ci_passed(const Status& s) {
+    const auto any = [&s](CheckState state) {
+        return std::ranges::contains(s.facts.checks, state, &Check::state);
+    };
+    return s.decision.verdict == Verdict::green ||
+           (!any(CheckState::failure) && !any(CheckState::pending) && s.facts.open_runs.empty() &&
+            std::ranges::any_of(s.facts.checks, [](const Check& c) {
+                return c.run_id != 0 && c.state == CheckState::success;
+            }));
+}
+
+// Red, fix, red: each push is a wait of its own, and nothing else in a run counts them.
+std::string guesses(GhRunner& gh, const Status& s) {
+    constexpr std::size_t kInARow = 3;
+    if (s.decision.verdict != Verdict::failing) {
+        return {};
+    }
+    const auto red = gh.state().note_red(s.facts.url, s.facts.head_sha);
+    return red < kInARow
+               ? std::string()
+               : std::format("\n{} heads of this PR failed in a row: stop pushing guesses. "
+                             "Reproduce the failure here first and see it pass here; if you have, "
+                             "give it to the strongest model: task {{model: \"strong\"}}",
+                             red);
+}
+
 } // namespace
 
 asio::awaitable<Settled>
@@ -510,6 +611,9 @@ settle_status(GhRunner& gh, const Status& s, const std::filesystem::path& cwd) {
             flaky.insert(rerun->jobs);
         }
     }
+    if (ci_passed(s)) {
+        gh.state().note_passed(s.facts.url);
+    }
     const auto verdict = s.decision.verdict;
     if (verdict == Verdict::green) {
         for (const auto& jobs : flaky) {
@@ -533,10 +637,14 @@ settle_status(GhRunner& gh, const Status& s, const std::filesystem::path& cwd) {
                 "\nthe failed jobs were already re-run once and are red again: real, or the "
                 "outage lasts. pr {action: \"logs\"}";
         }
+        if (again || external) {
+            out.text += guesses(gh, s);
+        }
         co_return out;
     }
     const auto why = co_await excuse(gh, s, fresh, cwd);
     if (why.empty()) {
+        out.text += guesses(gh, s);
         co_return out;
     }
     // GitHub refuses to re-run jobs of a workflow run that is not over, and one that waits for an

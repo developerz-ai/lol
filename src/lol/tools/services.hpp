@@ -13,6 +13,7 @@
 
 #include <chrono>
 #include <cstdint>
+#include <filesystem>
 #include <functional>
 #include <memory>
 #include <string>
@@ -25,8 +26,10 @@ class Scrubber;
 
 namespace lol::tools {
 
+class CodeIndex;
 class TaskTable;
 class PathLocks;
+class Reminders;
 class HeavyGate;
 class SkillSource;
 class Summarizer;
@@ -88,6 +91,7 @@ struct Services {
     web::Http* http = nullptr;
     web::SearchBackend* search = nullptr;
     forge::GhRunner* gh = nullptr;
+    CodeIndex* code_index = nullptr; // ulsp's graph behind grep's def and refs; null: lol's own
     // Every process group a tool starts, reported so a restart after lol was SIGKILLed can kill
     // what it left: on_spawn before the program runs (returns a token), on_exit with that token
     // once the group is gone. Null: nothing is reported. Neither may throw.
@@ -101,6 +105,14 @@ struct Services {
     // The run's checks, the newest of each command, the full gate first, held against the files as
     // they are now. Empty = nobody records them, and a PR says nothing about checks.
     std::function<boost::asio::awaitable<std::vector<CheckRecord>>()> checks{};
+    // The commits of `branch` that are in this repository alone, on no remote and not in `head`
+    // (its PR's), newest first, `04af8fc its subject` each. Empty when there are none or git cannot
+    // tell for sure; the function too: nobody asks git.
+    std::function<boost::asio::awaitable<std::vector<std::string>>(
+        std::string branch, std::string head, std::filesystem::path cwd)>
+        unpushed{};
+    // Where the news goes that is main's, whichever agent's call brought it. Empty: the caller's.
+    std::function<std::shared_ptr<Reminders>()> main_news{};
     boost::asio::any_io_executor blocking{}; // the blocking pool (12-architecture): walks, index
                                              // builds, scans; empty = run inline on the caller
 };

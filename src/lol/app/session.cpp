@@ -4,8 +4,10 @@
 #include "lol/app/check_list.hpp"
 #include "lol/app/log.hpp"
 #include "lol/app/new_release.hpp"
+#include "lol/app/plan_status.hpp"
 #include "lol/app/reaper.hpp"
 #include "lol/app/stored_history.hpp"
+#include "lol/app/unpushed.hpp"
 #include "lol/app/worktree.hpp"
 #include "lol/config/env.hpp"
 #include "lol/config/env_profile.hpp"
@@ -646,6 +648,8 @@ std::expected<void, Error> Session::open_tools() {
     search_ = std::move(*backend);
     gh_ = std::make_unique<tools::forge::ProcessGhRunner>(scratch_dir_,
                                                           [this] { return secret_env_.names(); });
+    gh_->state().wait_first /= test_clock_speed();
+    gh_->state().wait_max /= test_clock_speed();
 
     heavy_ = std::make_unique<HeavyQueue>(paths_.db(),
                                           (repo_root_.empty() ? cwd_ : repo_root_).string(),
@@ -676,6 +680,11 @@ std::expected<void, Error> Session::open_tools() {
                                     home,
                                     [this](std::string_view s) { return scrubber_->scrub(s); });
             },
+        .unpushed =
+            [this](std::string branch, std::string head, fs::path cwd) {
+                return only_here(*probe_shell_, std::move(cwd), std::move(branch), std::move(head));
+            },
+        .main_news = [this] { return main_tools_.toolbox->reminders("main"); },
         .blocking = blocking_.get_executor()});
 
     // Servers start in the project, wherever in it lol did.
@@ -698,6 +707,7 @@ std::expected<void, Error> Session::open_tools() {
     }
     tools::mcp::ManagerOptions mcp_options;
     mcp_options.cwd = mcp_root;
+    mcp_options.ulsp = tools::find_program("ulsp");
     mcp_options.stdio.hooks = {
         .on_spawn = [this](pid_t pgid, std::string_view cmd) { return on_spawn(pgid, cmd); },
         .on_exit = [this](std::uint64_t token) { on_exit(token); }};
@@ -705,6 +715,11 @@ std::expected<void, Error> Session::open_tools() {
         io_.get_executor(), std::move(mcp_options), nullptr, web_http_.get());
     // Dials nothing: the first mcp call does.
     mcp_->start(std::move(mcp_config));
+    code_index_ = std::make_unique<tools::CodeIndex>(
+        *mcp_, tools::CodeIndexOptions{.log = [](const std::string& why) {
+            log::info("code graph: {}", why);
+        }});
+    tool_services_->code_index = code_index_.get();
 
     // Main and workers get every tool; explore and review agents the reading ones only.
     for (const auto tier : {tools::Tier::main, tools::Tier::read_only}) {
@@ -832,6 +847,7 @@ std::expected<void, Error> Session::open_agent(agent::Observer* ui) {
         main_tools_.toolbox->reminders("main")->push(scrubber_->scrub(cwd_moved_));
     }
     open_scratchpad();
+    open_transcript();
     facts_->read_with(std::make_unique<GitTrees>(
         (scratchpad_ ? scratchpad() : scratch_dir_) / ".trees", harness_owner()));
     for (auto* tier : {&main_tools_, &read_only_tools_}) {
@@ -936,6 +952,13 @@ std::expected<void, Error> Session::open_agent(agent::Observer* ui) {
                 }
                 return agent::imports::discover_roles(roots_);
             },
+            // On the blocking pool: the goal and the plan's place are copies, each under its lock.
+            .learned =
+                [this] {
+                    const auto run = unfinished();
+                    return learned_so_far(
+                        repo_root_, cwd_, facts_->plan().dir, run ? run->goal : std::string{});
+                },
             .scrub = [this](std::string_view text) { return scrubber_->scrub(text); }});
     // A merge of the run's PRs: the worktrees stacked on it move onto its base. The hand-over and
     // status.yml read the ledger on main's strand.

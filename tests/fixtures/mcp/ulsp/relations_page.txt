@@ -1,0 +1,28 @@
+status: ok
+summary: 40 references within 1 hop (3 certain, 37 uncertain); 20+ unexplained uses of the name
+index: epoch 14 · pending 0 files
+
+subject: method lol::tools::mcp::Transport::close (src/lol/tools/mcp/transport.hpp:43) #eee792
+
+src/lol/tools/mcp/manager.cpp
+  1 calls  method lol::tools::mcp::Manager::Impl::close_client (src/lol/tools/mcp/manager.cpp:460) #8ebd30  at line 462
+
+src/lol/tools/mcp/transport.hpp
+  1 calls  method lol::tools::mcp::Transport::close (src/lol/tools/mcp/transport.hpp:46) #e06625  at line 46
+
+tests/mcp_http_test.cpp
+  1 calls  function mcp http: closing waits for no server past its deadline (tests/mcp_http_test.cpp:104) #85f39a  at lines 116, 120, 124
+
+src/lol/app/guard.cpp
+  1 calls_candidate  function lol::app::close_from (src/lol/app/guard.cpp:43) #ed0740 (candidate 1 of 10)  at line 48
+  1 calls_candidate  function lol::app::guard_main (src/lol/app/guard.cpp:69) #7e65e6 (candidate 1 of 10)  at lines 110, 148, 173
+
+src/lol/app/model_hub.cpp
+  1 calls_candidate  method lol::app::ModelHub::read_account (src/lol/app/model_hub.cpp:567) #e27e05 (candidate 1 of 10)  at line 615
+
+unexplained: at least 20 uses of the name: src/lol/app/headless.cpp:329, src/lol/app/headless.cpp:745, src/lol/app/headless.cpp:845, src/lol/tools/git_stop.cpp:375, src/lol/tools/web/look.cpp:272, +15 more
+"Transport.close" also names 1 other symbol, not answered for here:
+- method lol::tools::mcp::Transport::close (src/lol/tools/mcp/transport.hpp:46) #e06625
+
+next: relations {"direction":"references","allow_heuristic":true,"handle":"Transport.close","limit":6,"cursor":"p6"}
+next: impact {"handles":["#eee792"]}

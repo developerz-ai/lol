@@ -610,13 +610,17 @@ std::int64_t elide_superseded_reads(provider::Messages& history,
 void pin_without_summary(provider::Messages& history,
                          const Pins& pins,
                          std::int64_t keep,
-                         std::string_view why) {
+                         std::string_view why,
+                         std::string_view kept_in) {
     const auto tail = verbatim_tail_start(history, keep);
     std::string head = std::format(
-        "Compacted without a summary ({}): the earlier messages are gone. What is pinned below, "
+        "Compacted without a summary ({}): the earlier messages are {}. What is pinned below, "
         "the plan's status.yml and `git log` say where the work stands: read them before the next "
         "step.",
-        why);
+        why,
+        kept_in.empty()
+            ? "gone"
+            : std::format("word for word in {}: grep it before you do work again", kept_in));
     if (!pins.empty()) {
         head += "\n\n" + pins.render();
     }
@@ -624,6 +628,16 @@ void pin_without_summary(provider::Messages& history,
 }
 
 namespace {
+
+// The first `count` messages of `whole`, or of `history` without one: an elision changes messages,
+// never their number. Shared, not copied.
+provider::Messages
+first_of(const provider::Messages& history, const provider::Messages& whole, std::size_t count) {
+    const auto& from = whole.size() == history.size() ? whole : history;
+    provider::Messages out;
+    out.append(from.begin(), from.begin() + static_cast<std::ptrdiff_t>(count));
+    return out;
+}
 
 constexpr std::string_view kUserLinesHead =
     "The user added while it ran (the newest last; these win over the goal where they differ):\n";
@@ -812,7 +826,8 @@ Compactor::summarise(provider::Messages& history,
                      const Pins& pins,
                      std::int64_t keep,
                      OnSwitch on_switch,
-                     provider::Messages as_sent) {
+                     provider::Messages as_sent,
+                     provider::Messages whole) {
     const auto tail = verbatim_tail_start(history, keep);
     // The summary request: the history (the cached prefix), then the compact prompt last. Past the
     // compact model's input, one request per part that fits, then one that merges their summaries.
@@ -927,11 +942,36 @@ Compactor::summarise(provider::Messages& history,
         co_return std::unexpected(std::move(summary.error()));
     }
     std::string head = "Summary of the session so far (compacted):\n\n" + *summary;
+    if (keep_replaced_) {
+        // Now, and not beside the summary's request: one that fails or an Esc replaces nothing.
+        auto replaced = first_of(history, whole, tail);
+        const auto kept_in = co_await keep_replaced_(like.agent, std::move(replaced));
+        if (!kept_in.empty()) {
+            head +=
+                std::format("\n\nWhat this summary replaced is word for word in {}: grep it for "
+                            "an error, a number or a decision before you do work again.",
+                            kept_in);
+        }
+    }
     if (!pins.empty()) {
         head += "\n\n" + pins.render();
     }
     rebuild(history, std::move(head), tail, keep);
     co_return std::expected<void, Failure>{};
+}
+
+boost::asio::awaitable<void> Compactor::pin_without_summary(provider::Messages& history,
+                                                            std::string agent,
+                                                            const Pins& pins,
+                                                            std::int64_t keep,
+                                                            std::string why,
+                                                            provider::Messages whole) {
+    std::string kept_in;
+    if (keep_replaced_) {
+        auto replaced = first_of(history, whole, verbatim_tail_start(history, keep));
+        kept_in = co_await keep_replaced_(std::move(agent), std::move(replaced));
+    }
+    lol::agent::pin_without_summary(history, pins, keep, why, kept_in);
 }
 
 std::string diffstat_by_dir(std::string_view numstat) {

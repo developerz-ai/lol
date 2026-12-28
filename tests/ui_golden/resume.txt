@@ -1,6 +1,25 @@
-12 min ago    /feature backups to 3 clouds    stopped · 1.2M tok
+160 columns
+12 min ago    /feature backups to 3 clouds    stopped · 7/12 · 1.2M tok · PRs 2/3 · 101-backups
 3 h ago       /planx pricing page             done
 yesterday     fix flaky auth test             done · 900 tok
-12 min ago    /feature backups to 3 clouds    stopped…
-3 h ago       /planx pricing page             done
-yesterday     fix flaky auth test             done ·…
+2 days ago    /goal move the shop to the ne…  stopped: no answer from the provider · 3/9 · 310k tok · PRs 0/1 · 102-payments
+100 columns
+12 min ago    /feature backups to 3 clouds   stopped · 7/12 · 1.2M tok · PRs 2/3
+3 h ago       /planx pricing page            done
+yesterday     fix flaky auth test            done · 900 tok
+2 days ago    /goal move the shop to the n…  stopped: no answer from the provider · 3/9
+80 columns
+12 min ago    /feature backups to…  stopped · 7/12 · 1.2M tok · PRs 2/3
+3 h ago       /planx pricing page   done
+yesterday     fix flaky auth test   done · 900 tok
+2 days ago    /goal move the shop…  stopped: no answer from the pr… · 3/9
+60 columns
+12 min ago    /feature backups t…  stopped · 7/12
+3 h ago       /planx pricing page  done
+yesterday     fix flaky auth test  done · 900 tok
+2 days ago    /goal move the sho…  stopped: no… · 3/9
+40 columns
+12 min ago    /feature…  stopped
+3 h ago       /planx p…  done
+yesterday     fix flak…  done
+2 days ago    /goal mo…  stopped…

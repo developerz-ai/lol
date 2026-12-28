@@ -136,8 +136,9 @@ private:
         std::optional<TimePoint> streaming;
         // When its last reply was whole. Its calls follow at once; without any, its turn is over.
         std::optional<TimePoint> replied;
-        // A command or a `pr` wait of its own went to the background. No event says when it ends.
-        bool left_running = false;
+        // What it left running last, for its row: `a command`, `main's checks`; empty: nothing. No
+        // event says when that ends.
+        std::string left{};
         bool judged = false; // main's: the judge has its work now
         std::string judge{}; // and that is its model
         std::string asks;    // the model it asks first; its row's is the one that answered last
@@ -153,7 +154,7 @@ private:
         std::string what;
         TimePoint since;
         bool calls = false; // a tool of its own runs: that needs no provider
-        bool waits = false; // for its agents or a command
+        bool waits = false; // for its agents, a command or a merge's checks
     };
 
     // All of one run; begin() starts over with a fresh one.

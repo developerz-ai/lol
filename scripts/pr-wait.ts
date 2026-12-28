@@ -153,7 +153,16 @@ export interface Deps {
 /** How long this wait has watched the given head: a push starts the count again. */
 type Watched = (head: string) => number;
 
-async function facts(deps: Deps, pr: number, watched: Watched, tries = 3): Promise<PrFacts> {
+/** What a verdict is read with. */
+export type Reads = Pick<Deps, 'gh' | 'required' | 'requireDz'>;
+
+/** All that prStatus decides a PR's verdict from, read now. */
+export async function facts(
+  deps: Reads,
+  pr: number,
+  watched: Watched,
+  tries = 3,
+): Promise<PrFacts> {
   const view = await deps.gh.prView(pr);
   watched(view.head);
   const checks = await deps.gh.checks(pr);
@@ -198,7 +207,7 @@ async function facts(deps: Deps, pr: number, watched: Watched, tries = 3): Promi
 
 /** The review's own verdict, or that of the earlier one it says still stands: GitHub's state too. */
 async function dzVerdict(
-  deps: Deps,
+  deps: Reads,
   pr: number,
   review: { body: string; state: string },
   hops = 5, // main came in that often with nothing else pushed; more is nobody's branch

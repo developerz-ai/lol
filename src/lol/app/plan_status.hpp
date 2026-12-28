@@ -1,5 +1,6 @@
 #pragma once
 
+#include "lol/agent/brief.hpp"
 #include "lol/agent/judge.hpp"
 #include "lol/agent/pr_ledger.hpp"
 #include "lol/config/scrub.hpp"
@@ -8,6 +9,7 @@
 
 #include <expected>
 #include <filesystem>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -53,5 +55,32 @@ struct PlanStatusFacts {
 update_plan_status(const std::filesystem::path& path,
                    const PlanStatusFacts& facts,
                    tools::PathLocks* locks = nullptr);
+
+// The directory of a run's plan, the one that holds its status.yml: of the plan the run wrote
+// (`dir`, from the repo root; it may lie below the plan's own, `101-x/findings`), else of the one
+// its goal names, from where lol was started, as the judge reads it, or from the root. `repo`
+// empty: no repo, `cwd` stands for it. nullopt without one, or when it lies outside. Looks at the
+// disk.
+[[nodiscard]] std::optional<std::filesystem::path> plan_dir_of(const std::filesystem::path& repo,
+                                                               const std::filesystem::path& cwd,
+                                                               std::string_view dir,
+                                                               std::string_view goal);
+
+// `works` and `tried_failed` of a status.yml, oldest first; empty for a plan that is over
+// (`complete`, `superseded`). Models write these lists: an entry may be quoted or bare, run over
+// several lines, or be a small map, and is taken as it reads.
+struct LearnedLists {
+    agent::Learned lists{};
+    std::vector<std::string> unreadable{}; // of a list left out, why: "`works` is no list"
+};
+
+[[nodiscard]] LearnedLists learned_in(std::string_view yml);
+
+// The same of the plan at work (plan_dir_of), empty without one. What cannot be read is logged and
+// left out, and never costs the worker it is for. Reads the disk: for the blocking pool.
+[[nodiscard]] agent::Learned learned_so_far(const std::filesystem::path& repo,
+                                            const std::filesystem::path& cwd,
+                                            std::string_view dir,
+                                            std::string_view goal);
 
 } // namespace lol::app

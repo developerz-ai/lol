@@ -7,6 +7,8 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <csignal>
+#include <cstddef>
 #include <filesystem>
 #include <format>
 #include <fstream>
@@ -73,9 +75,9 @@ struct Desk {
     }
 };
 
-Desk desk() {
+Desk desk(std::vector<ScriptedModel::Turn> turns = {{Say{report("BUILT")}}}) {
     ScriptedModel works{kModel};
-    works.main({{Say{report("BUILT")}}});
+    works.main(std::move(turns));
     works.judge({ScriptedModel::met()}).priced(10);
     ScriptedModel asks{kModel};
     asks.main(
@@ -93,7 +95,7 @@ Desk desk() {
     const auto bin = d.world.home() / "bin";
     fs::create_directories(bin);
     fs::create_symlink(lol_binary(), bin / "lol");
-    for (const auto* name : {"nightly.sh", "issues.sh", "cost.py"}) {
+    for (const auto* name : {"nightly.sh", "until-done.sh", "issues.sh", "cost.py"}) {
         program(bin / name, script(name));
     }
     program(bin / "gh", R"(#!/bin/sh
@@ -104,8 +106,29 @@ case "$*" in
 *) exit 4 ;;
 esac
 )");
+    program(bin / "sleep", "#!/bin/sh\n"); // until-done.sh waits a minute before it starts again
     d.world.path_first(bin);
     return d;
+}
+
+std::size_t times(std::string_view text, std::string_view what) {
+    std::size_t n = 0;
+    for (auto at = text.find(what); at != text.npos; at = text.find(what, at + what.size())) {
+        ++n;
+    }
+    return n;
+}
+
+// until-done.sh on the run "job", started once more after its end, as each boot does.
+void check_stays_over(const Desk& d, const std::vector<std::string>& argv) {
+    const auto asked = d.provider->requests().size();
+    const auto starts = d.home("lol-runs/job.starts");
+    const auto again = d.run(argv);
+    INFO(show(again));
+    CHECK(again.exit.code == 0);
+    CHECK(again.out + again.err == "");
+    CHECK(d.provider->requests().size() == asked);
+    CHECK(d.home("lol-runs/job.starts") == starts);
 }
 
 } // namespace
@@ -154,4 +177,70 @@ TEST_CASE("e2e: the guide's nightly script is silent when the run is done, and s
     INFO(show(broken));
     CHECK(broken.exit.code == 2);
     CHECK(broken.out.contains("no provider configured\nfix: "));
+}
+
+TEST_CASE("e2e: the guide's until-done.sh goes on after a kill -9 and a reboot, until it is done",
+          "[e2e]") {
+    // A command that ends whoever `kills` names, the first time it runs.
+    const auto step = [](int n, std::string_view kills) {
+        return ScriptedModel::Turn{
+            Call{std::format("step-{}", n),
+                 "bash",
+                 std::format(R"({{"command":"mkdir killed-{0} 2>/dev/null && {{ kill -9 {1}; )"
+                             R"(/bin/sleep 30; }}; echo step-{0} >> steps.log"}})",
+                             n,
+                             kills)}};
+    };
+    const auto d = desk({step(1, "$PPID"),
+                         step(2, "$(ps -o ppid= -p $PPID) $PPID"), // the script too: a reboot
+                         {Say{report("BUILT")}}});
+    const std::vector<std::string> argv{
+        "until-done.sh", d.repo.root().string(), "job", "run the two steps"};
+    const auto cut = d.run(argv);
+    INFO(show(cut));
+    CHECK(cut.exit.signal == SIGKILL);
+    CHECK(times(d.home("lol-runs/job.starts"), "\n") == 2); // it had started lol again by itself
+
+    const auto done = d.run(argv);
+    INFO(show(done) << d.home("lol-runs/job.err"));
+    CHECK(done.exit.code == 0);
+    CHECK(done.out.starts_with("BUILT\n"));
+    const auto events = d.home("lol-runs/job.jsonl");
+    CHECK(times(events, R"({"t":"session",)") == 3);
+    CHECK(times(events, R"({"t":"session","id":"1",)") == 3); // one run, not three
+    CHECK(d.repo.read(".claude/worktrees/job/steps.log").value_or("") == "step-1\nstep-2\n");
+    check_stays_over(d, argv);
+}
+
+TEST_CASE("e2e: the guide's until-done.sh stops at a question, and at what a person must put right",
+          "[e2e]") {
+    auto d = desk();
+    const std::vector<std::string> argv{
+        "until-done.sh", d.repo.root().string(), "job", "fix issue #9"};
+    d.world.set("ANTHROPIC_API_KEY=");
+    const auto broken = d.run(argv);
+    INFO(show(broken));
+    CHECK(broken.exit.code == 2);
+    CHECK(broken.out.contains("no provider configured\nfix: "));
+
+    d.world.set("ANTHROPIC_API_KEY=e2e-not-a-real-key"); // put right, the same line goes on
+    const auto asks = d.run(argv);
+    INFO(show(asks));
+    CHECK(asks.exit.code == 4);
+    CHECK(asks.out.contains("1. Which host?"));
+    CHECK(asks.out.contains("\nnext: lol -p --resume=id:"));
+    CHECK(times(d.home("lol-runs/job.starts"), "\n") == 2);
+    check_stays_over(d, argv);
+}
+
+TEST_CASE("e2e: the guide's until-done.sh starts lol ten times and no more", "[e2e]") {
+    const auto d = desk();
+    const auto lol = d.world.home() / "bin/lol";
+    fs::remove(lol); // the link: what is written there would go into the lol under test
+    program(lol, "#!/bin/sh\nkill -9 $$\n");
+    const auto ran = d.run({"until-done.sh", d.repo.root().string(), "job", "fix a flaky test"});
+    INFO(show(ran));
+    CHECK(ran.exit.code == 1);
+    CHECK(ran.out.starts_with("job: started 10 times and not done."));
+    CHECK(times(d.home("lol-runs/job.starts"), "\n") == 10);
 }

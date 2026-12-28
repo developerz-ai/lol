@@ -37,11 +37,11 @@ The script checks the release's signature, then helps you pick a model. You need
 > [!WARNING]
 > **It has your rights.** It runs commands, pushes and merges as you: no permission prompts, no sandbox, no undo. Commit your own work first, and read [what that means](SECURITY.md#what-lol-is-and-what-it-is-not).
 
-Next: [your first merged pull request](docs/guide/start.md), or [the whole guide](docs/guide/README.md).
+Next: [your first merged pull request](docs/guide/start.md), or [the whole guide](docs/guide/README.md). What each version changes: [changelog](CHANGELOG.md).
 
 ## What is different
 - **Done is checked, not claimed.** A judge, apart from the agent that did the work, holds the result against your goal and wants proof for every item: a command that ran, and how it ended. If something is missing, the run goes on.
-- **It doesn't need you there.** It asks before its first change or not at all. Through an outage, a usage limit or a cut-off reply it waits and goes on; after a crash or a reboot, [`lol -c` does](docs/guide/long-runs.md).
+- **It doesn't need you there.** It asks before its first change or not at all. Through an outage, a usage limit or a cut-off reply it waits and goes on; after a crash or a reboot, [`lol -c` does](docs/guide/long-runs.md), or [a script](docs/guide/recipes.md#until-it-is-done) without you.
 - **It goes to the merge.** It waits for CI, fixes what is red, answers every review comment, and [merges only on green with no thread open](docs/guide/reviews-and-ci.md). With no remote it stops at a commit.
 - **A big ask gets a plan and a team.** The plan is a file in your repo. Then [workers build side by side](docs/guide/big-tasks.md), 4 at a time by default, each on its own files.
 - **It mixes your models.** A strong one plans, a cheaper one writes, one of another family judges, [when your providers have them](docs/guide/models-and-cost.md#who-runs-on-what). Tokens and cost are always on screen.

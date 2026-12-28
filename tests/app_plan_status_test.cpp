@@ -9,9 +9,11 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <filesystem>
 #include <format>
 #include <fstream>
 #include <latch>
+#include <optional>
 #include <random>
 #include <ranges>
 #include <span>
@@ -19,6 +21,7 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <utility>
 #include <vector>
 
 using lol::app::PlanStatusFacts;
@@ -512,6 +515,170 @@ private:
 };
 
 } // namespace
+
+TEST_CASE("plan status: what the run learned is read however its lists are written",
+          "[app][plan_status]") {
+    using List = std::vector<std::string>;
+    const auto learned = lol::app::learned_in(R"(status: in_progress
+works:     # what held
+  - "a \"draft\" PR as compile farm"   # CI
+  - 'one build, don''t build per seat'
+  # a line for whoever reads the file
+  - PR #20 first, then the rest: it is stacked
+  - a line that runs
+    over two
+  - >-
+    folded
+    text
+  - what: a map
+    why: as models write them
+tried_failed: ["make -j, by hand", retry]
+next_step: "x"
+)");
+    CHECK(learned.unreadable.empty());
+    CHECK(learned.lists.works == List{"a \"draft\" PR as compile farm",
+                                      "one build, don't build per seat",
+                                      "PR #20 first, then the rest: it is stacked",
+                                      "a line that runs over two",
+                                      "folded\ntext",
+                                      "what: a map why: as models write them"});
+    CHECK(learned.lists.tried_failed == List{"make -j, by hand", "retry"});
+
+    for (const std::string_view none :
+         {"", "works: []\ntried_failed: null\n", "works:\ntried_failed: ~   # none yet\n"}) {
+        CAPTURE(none);
+        const auto empty = lol::app::learned_in(none);
+        CHECK(empty.unreadable.empty());
+        CHECK(empty.lists.works.empty());
+        CHECK(empty.lists.tried_failed.empty());
+    }
+    for (const std::string_view over : {"complete", "superseded  # by 108"}) {
+        CAPTURE(over);
+        const auto done =
+            lol::app::learned_in(std::format("status: {}\nworks:\n- \"it did\"\n", over));
+        CHECK(done.lists.works.empty());
+    }
+}
+
+TEST_CASE("plan status: an entry of the learned lists loses none of what it says",
+          "[app][plan_status]") {
+    const auto learned = lol::app::learned_in(R"(works:
+  - |
+    #!/bin/sh
+    # one job at a time
+    for f in *; do
+      make "$f"   # slow
+
+    done
+  # a line for whoever reads the file
+  - |2-
+    "$HOME"/bin/x   # quoted
+  - |2-
+      deeper than what follows
+    make
+  - |2-
+      deeper, all of it
+  - |
+      no indicator, no YAML
+    make
+  - "it runs on, and
+    #212 is a part of it"
+tried_failed: [{what: build, why: "two jobs, one disk"}, [a, b], plain]
+)");
+    CHECK(learned.unreadable.empty());
+    constexpr std::string_view kSnippet = R"(#!/bin/sh
+# one job at a time
+for f in *; do
+  make "$f"   # slow
+
+done)";
+    CHECK(learned.lists.works == std::vector<std::string>{std::string{kSnippet},
+                                                          "\"$HOME\"/bin/x   # quoted",
+                                                          "  deeper than what follows\nmake",
+                                                          "  deeper, all of it",
+                                                          "  no indicator, no YAML\nmake",
+                                                          "it runs on, and #212 is a part of it"});
+    CHECK(
+        learned.lists.tried_failed ==
+        std::vector<std::string>{"{what: build, why: \"two jobs, one disk\"}", "[a, b]", "plain"});
+}
+
+TEST_CASE("plan status: a list that is none says why, and leaves the other whole",
+          "[app][plan_status]") {
+    for (const auto& [yml, why] :
+         {std::pair{"works: [\"a\", \"b\ntried_failed: [kept]\n",
+                    "`works` never closes, or has a comment in it"},
+          std::pair{"works: it all works\ntried_failed: [kept]\n", "`works` is no list"}}) {
+        CAPTURE(yml);
+        const auto learned = lol::app::learned_in(yml);
+        CHECK(learned.unreadable == std::vector<std::string>{why});
+        CHECK(learned.lists.works.empty());
+        CHECK(learned.lists.tried_failed == std::vector<std::string>{"kept"});
+    }
+    const auto other = lol::app::learned_in("works: [kept]\ntried_failed:\n  first: this\n");
+    CHECK(other.unreadable == std::vector<std::string>{"`tried_failed` is no list"});
+    CHECK(other.lists.works == std::vector<std::string>{"kept"});
+}
+
+TEST_CASE("plan status: a run's plan is the one it wrote, else the one its goal names",
+          "[app][plan_status]") {
+    const lol::test::TempDir dir;
+    const auto plan = [&dir](std::string_view at) {
+        std::filesystem::create_directories(dir / at);
+        std::ofstream(dir / at / "status.yml") << "works:\n  - " << at << "\n";
+        return dir / at;
+    };
+    const auto own = plan("docs/plans/101-own");
+    const auto named = plan("docs/plans/102-named");
+    const auto api = plan("packages/api/docs/plans/103-api");
+    std::filesystem::create_directories(own / "findings");
+    std::filesystem::create_directories(dir / "docs/plans/104-bare");
+    const auto& root = dir.path();
+    const auto of = [&root](std::string_view wrote, std::string_view goal) {
+        return lol::app::plan_dir_of(root, root, wrote, goal);
+    };
+    using Dir = std::optional<std::filesystem::path>;
+
+    CHECK(of("docs/plans/101-own", "/feature docs/plans/102-named/") == Dir{own});
+    // The facts have the directory of the first file written, which may lie below the plan's.
+    CHECK(of("docs/plans/101-own/findings", "/feature docs/plans/102-named/") == Dir{own});
+    CHECK(of("docs/plans/101-own/slices", "") == Dir{own}); // not there in this checkout
+    // One that keeps no status.yml does not hide the goal's.
+    CHECK(of("docs/plans/104-bare", "/feature docs/plans/102-named/") == Dir{named});
+    CHECK(of("", "/feature docs/plans/102-named/slices/01.md") == Dir{named});
+    CHECK_FALSE(of("", "fix the lexer"));
+    CHECK_FALSE(of("docs/plans/105-gone", ""));
+
+    // lol started below the root: a goal is meant from there, as the judge reads it, else from the
+    // root; what the run wrote is always from the root.
+    const auto below = dir / "packages/api";
+    CHECK(lol::app::plan_dir_of(root, below, "", "do docs/plans/103-api") == Dir{api});
+    CHECK(lol::app::plan_dir_of(root, below, "", "do docs/plans/102-named") == Dir{named});
+    CHECK(lol::app::plan_dir_of(root, below, "docs/plans/101-own", "") == Dir{own});
+    CHECK(lol::app::plan_dir_of({}, below, "", "do docs/plans/103-api") == Dir{api}); // no repo
+
+    // Another checkout's plan is not this run's.
+    const auto there = std::format("port {}", named.string());
+    CHECK_FALSE(lol::app::plan_dir_of(below, below, "", there));
+}
+
+TEST_CASE("plan status: what the run learned comes with the file it stands in",
+          "[app][plan_status]") {
+    const lol::test::TempDir dir;
+    const auto plan = dir / "docs/plans/101-x";
+    std::filesystem::create_directories(plan / "findings");
+    std::ofstream(plan / "status.yml") << "works: words\ntried_failed:\n  - a retry\n";
+    const auto learned = [&dir](std::string_view wrote, std::string_view goal) {
+        return lol::app::learned_so_far(dir.path(), dir.path(), wrote, goal);
+    };
+    for (const auto& found :
+         {learned("docs/plans/101-x/findings", ""), learned("", "/feature docs/plans/101-x")}) {
+        CHECK(found.from == plan / "status.yml");
+        CHECK(found.works.empty()); // no list: the log says so
+        CHECK(found.tried_failed == std::vector<std::string>{"a retry"});
+    }
+    CHECK(learned("", "fix the lexer").tried_failed.empty());
+}
 
 TEST_CASE("plan status: whatever order things happen in, the file says what is and stays YAML",
           "[app][plan_status]") {

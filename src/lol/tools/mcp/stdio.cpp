@@ -29,7 +29,7 @@ namespace json = boost::json;
 
 namespace {
 
-constexpr std::array<std::string_view, 17> kEnvFloor{
+constexpr std::array<std::string_view, 22> kEnvFloor{
     "PATH",
     "HOME",
     "USER",
@@ -39,6 +39,13 @@ constexpr std::array<std::string_view, 17> kEnvFloor{
     "LC_CTYPE",
     "TZ",
     "TMPDIR",
+    // Where a program keeps its files. Without the runtime dir ulsp misses the daemon the user's
+    // editor shares, and starts a second one with an index of its own.
+    "XDG_RUNTIME_DIR",
+    "XDG_CACHE_HOME",
+    "XDG_CONFIG_HOME",
+    "XDG_DATA_HOME",
+    "XDG_STATE_HOME",
     "HTTP_PROXY",
     "HTTPS_PROXY",
     "NO_PROXY",

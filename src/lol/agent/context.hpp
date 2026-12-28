@@ -108,7 +108,7 @@ public:
     // The project now: its commands read again when their files changed. Any thread.
     [[nodiscard]] std::shared_ptr<const ProjectContext> now();
     // Discovered again when what it read changed since the last look; null = nothing did. One
-    // caller at a time (a run's start).
+    // caller at a time (a run's start, a summary during it).
     [[nodiscard]] std::shared_ptr<const ProjectContext> reload();
 
 private:
@@ -140,5 +140,21 @@ struct SystemPrompt {
 // Splits a rendered system prompt at its last `# Environment` heading (prompts/system.md ends
 // with that section).
 [[nodiscard]] SystemPrompt split_volatile(std::string full);
+
+// What the cached part `now` says otherwise than `then`, for an agent that goes on behind `then`:
+// the instruction files with their new text, and of the lists (files to read, skills, roles) the
+// lines that came, changed or went.
+struct PromptNews {
+    std::string text; // empty: nothing to tell
+    // lol's own words differ too, as another version's do: that is not told, only sent.
+    bool untold = false;
+};
+
+[[nodiscard]] PromptNews prompt_news(std::string_view then, std::string_view now);
+
+// The cached part as an agent knows it once it was reminded of an edit. A file whose text the
+// reminder did not have is taken out, so prompt_news() tells of it whatever it says then.
+[[nodiscard]] std::string prompt_after(std::string_view prompt,
+                                       const imports::InstructionEdits::Edit& edit);
 
 } // namespace lol::agent

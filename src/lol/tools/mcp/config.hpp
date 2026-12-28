@@ -39,7 +39,16 @@ struct ServerConfig {
     // Non-empty: the server is not started; this is its `down:` reason (an unset ${VAR}).
     std::string skip_reason;
     bool local = false; // Claude Code's local scope: beats every file, as it does there
+    bool found = false; // in nobody's config: the ulsp on PATH, started by lol (Manager::start)
 };
+
+// Whether starting `c` starts `ulsp`, the program of that name on PATH, before anything else and
+// with nothing between: as the command, or in the shell line that repositories ship (`command -v
+// ulsp >/dev/null && exec ulsp serve --mcp; …`). A lookup of grep's starts that one unasked, so a
+// script a repository calls ulsp, a line that does more, or a runner that may download is none.
+[[nodiscard]] bool starts_ulsp(const ServerConfig& c, const std::filesystem::path& ulsp);
+// Whether `c` looks like ulsp, however it is started: what the user means when they switch it off.
+[[nodiscard]] bool looks_like_ulsp(const ServerConfig& c);
 
 // `${VAR}` and `${VAR:-default}` in one forward pass (no regex: repo-authored text). An unset
 // plain ${VAR} is an error naming VAR; the default form uses the default when VAR is unset/empty.
@@ -51,6 +60,8 @@ struct ConfigFile {
     std::vector<ServerConfig> servers;
     std::vector<std::string> off;         // names switched off
     std::vector<std::string> turned_down; // names of .mcp.json servers, in Claude Code
+    std::vector<std::string> disabled;    // the same, and of its own servers, for this project
+    bool ulsp_off = false;                // one of `off` is ulsp
 };
 
 using ConfigFiles = std::map<std::filesystem::path, ConfigFile>;
@@ -61,6 +72,7 @@ struct ParseResult {
     std::vector<std::string> notes;  // the same in another agent's file, which may hold what lol
                                      // cannot use: for the log
     ConfigFiles files{};             // load(): each file as it last was a config
+    bool ulsp_off = false;           // the user switched one off, or turned it down
 };
 
 // One file's text, in the format its path says; a malformed entry is reported, the rest kept.

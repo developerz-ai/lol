@@ -9,6 +9,7 @@ on:
       - 'site/**'
       - 'docs/guide/**'
       - 'docs/idea/**'
+      - 'docs/changelog/**'
       - 'docs/assets/**'
       - 'install.sh'
       - 'README.md'
@@ -20,14 +21,13 @@ on:
       - 'site/**'
       - 'docs/guide/**'
       - 'docs/idea/**'
+      - 'docs/changelog/**'
       - 'docs/assets/**'
       - 'install.sh'
       - 'README.md'
       - 'bench/history.json'
       - 'bench/budgets.json'
       - '.github/workflows/pages.yml'
-  release:
-    types: [published]
   workflow_dispatch:
 
 # One deploy at a time and never cancelled halfway; a PR's newer push cancels its older build.
@@ -44,15 +44,13 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with: { persist-credentials: false }
+        with: { fetch-tags: true, persist-credentials: false } # the changelog shows the versions that have one
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
           bun-version: 1.5.0
           no-cache: true # what builds the site comes from no cache another run could have written
-      - run: bun test site scripts/lib/guide.test.ts
+      - run: bun test site scripts/lib/guide.test.ts scripts/lib/changelog.test.ts
       - run: bun site/build.ts
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
       - uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
         if: github.event_name != 'pull_request'
         with:

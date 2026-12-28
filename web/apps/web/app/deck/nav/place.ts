@@ -1,5 +1,6 @@
 // Where one is in the deck, and its link. Places live in the URL's fragment: no server ever sees
 // which box or session somebody looks at, and one cached document serves them all.
+import type { FoundPath } from '@web/protocol';
 import type { DeckId } from '../store/types';
 
 /** `agent` or a terminal's session: the tab that is open on a session's page. */
@@ -17,6 +18,11 @@ export type Place =
   /** A join link was opened. */
   | { readonly at: 'join'; readonly address: string; readonly password?: string };
 
+/** A file or a folder that a path in a terminal leads to. */
+export interface FilesAt extends FoundPath {
+  readonly line?: number | undefined;
+}
+
 /** What lies over a place; back closes it. */
 export type Sheet =
   | {
@@ -33,8 +39,18 @@ export type Sheet =
   /** The sidebar, where there is no room for it beside the page. */
   | { readonly name: 'side' }
   | { readonly name: 'keys' }
-  /** What is in the folder of a terminal; `dir` is absolute. */
-  | { readonly name: 'files'; readonly box: DeckId; readonly dir: string }
+  /** What is in the folder of a terminal, as it was left there. */
+  | {
+      readonly name: 'files';
+      readonly box: DeckId;
+      /** The terminal, or the task. */
+      readonly of: DeckId;
+      /** Where that is now; absolute. */
+      readonly dir: string;
+      readonly at?: FilesAt | undefined;
+      /** To find a file by its name: that field has the focus. */
+      readonly find?: boolean | undefined;
+    }
   /** A link to another site was pressed. `href`: of a web page. */
   | { readonly name: 'link'; readonly href: string };
 

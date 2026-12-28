@@ -33,6 +33,6 @@ One record per one-way door: what was decided, why, and what follows. A new argu
 | [027](027-plain-line-is-a-message.md) | A plain line at the prompt is a message, done and answered without a judge; `/goal` and `/feature` run until the judge confirms, and so does `lol -p` |
 | [028](028-connect-and-mix.md) | `lol connect <url> [profile]` signs in to a router and asks nothing; several routers mix by words, and lol by itself never leaves the profile in use |
 | [029](029-web-and-relay.md) | lol on the web: `lol.developerz.ai` signs in and lists, a relay the user runs reaches the servers over SSH; the hub holds no key |
-| [030](030-link.md) | `LOL_LINK=<dir>`: events, state and an input FIFO beside an interactive lol, for a program that shows it elsewhere |
+| [030](030-link.md) | `LOL_LINK=<dir>`: events, state and an input FIFO beside a lol, for a program that shows it elsewhere |
 | [031](031-openrouter-sort.md) | OpenRouter: `sort = "price"` by default, `throughput`, `latency` or `balanced` in `config.toml`, `cheapest` and `fastest` in words |
 | [032](032-updates-itself.md) | lol updates itself: the REPL's daily check installs the new release through `lol update`, within the major version; the next start has it |

@@ -183,6 +183,33 @@ export interface FileList {
   readonly more: boolean;
 }
 
+/** A path that a program printed, as it is on the server. */
+export interface FoundPath {
+  /** Absolute, without `.` and `..`. */
+  readonly path: string;
+  /** Of a link: what it leads to. */
+  readonly kind: 'dir' | 'file';
+  /** Where to look at it from: of a file the repository it is in, else its folder; a folder itself. */
+  readonly root: string;
+}
+
+export interface FileNames {
+  /** From the folder that was asked for: `src/a.ts`. */
+  readonly names: readonly string[];
+  /** There are more than are told. */
+  readonly more: boolean;
+}
+
+/** A part of a file as it is. */
+export interface FilePart {
+  /** In base64; fewer than were asked for at the end of the file. */
+  readonly bytes: string;
+  /** Of the whole file. */
+  readonly size: number;
+  /** Another one when the file is another. */
+  readonly stamp: string;
+}
+
 export interface ChangedFiles {
   readonly files: readonly ChangedFile[];
   /** There are more than this shows. */

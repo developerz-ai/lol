@@ -41,7 +41,7 @@ int run(const lol::cli::Command& command,
                           [](const lol::cli::Use& u) { return lol::app::run_use(u); },
                           [&cwd](const lol::cli::Bug& b) { return lol::app::run_bug(b, cwd); },
                           [&cwd, &link](const lol::cli::Run& run) {
-                              return run.headless ? lol::app::run_headless(run, cwd)
+                              return run.headless ? lol::app::run_headless(run, cwd, link)
                                                   : lol::app::run_repl(run, cwd, link);
                           },
                       },

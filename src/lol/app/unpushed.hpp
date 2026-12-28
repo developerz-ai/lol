@@ -8,6 +8,7 @@
 #include <filesystem>
 #include <string>
 #include <string_view>
+#include <vector>
 
 // What a run committed and kept to itself: "nothing to push" in a report is easily said.
 namespace lol::app {
@@ -18,6 +19,13 @@ namespace lol::app {
 // alone), or the head of such a PR is not here.
 [[nodiscard]] boost::asio::awaitable<std::string>
 not_pushed(ProcessShell& shell, std::filesystem::path cwd, RunStart start);
+
+// The commits of `branch`, checked out here or in any worktree, that are only in this repository:
+// on no remote and not in `head`, the head of its pull request; newest first, `04af8fc its subject`
+// each. Merges are left out: what they bring is in the base. Empty: none, no such branch, or git
+// cannot tell: `head` is not here (the forge made it) and no push of the branch left a trace.
+[[nodiscard]] boost::asio::awaitable<std::vector<std::string>>
+only_here(ProcessShell& shell, std::filesystem::path cwd, std::string branch, std::string head);
 
 // `don't push`, `no push`, `without pushing`, at the end of what is said or before `to`, `the`,
 // `anything`, `it`, `yet`: the user wants the commits to stay here.

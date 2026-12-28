@@ -124,18 +124,124 @@ TEST_CASE("ui picker: run on a screen with scripted keys", "[ui]") {
     CHECK(e.error().code == Code::io);
 }
 
-TEST_CASE("ui picker: /resume rows", "[ui]") {
-    const std::vector<SessionSummary> sessions{
+namespace {
+
+// Four sessions somebody comes back to: two runs that stopped, two that say no more than before.
+std::vector<SessionSummary> four_sessions() {
+    return {
         {.age = 12min,
          .title = "/feature backups to 3 clouds",
          .status = "stopped",
-         .tokens = 1'200'000},
+         .tokens = 1'200'000,
+         .done = 7,
+         .total = 12,
+         .prs_merged = 2,
+         .prs_opened = 3,
+         .plan = "101-backups"},
         {.age = 3h, .title = "/planx pricing page", .status = "done"},
         {.age = 30h, .title = "fix flaky auth test", .status = "done", .tokens = 900},
+        {.age = 50h,
+         .title = "/goal move the shop to the new payment API",
+         .status = "stopped: no answer from the provider",
+         .tokens = 310'000,
+         .done = 3,
+         .total = 9,
+         .prs_opened = 1,
+         .plan = "102-payments"},
     };
-    test::check_golden("resume",
-                       test::joined(resume_rows(sessions, 120)) +
-                           test::joined(resume_rows(sessions, 60)));
+}
+
+} // namespace
+
+TEST_CASE("ui picker: /resume rows", "[ui]") {
+    const auto sessions = four_sessions();
+    std::string shown;
+    for (const std::size_t width : {160UZ, 100UZ, 80UZ, 60UZ, 40UZ}) {
+        shown += std::format("{} columns\n", width) + test::joined(resume_rows(sessions, width));
+    }
+    test::check_golden("resume", shown);
+}
+
+TEST_CASE("ui picker: a /resume row gives up the plan first, then the PRs, never its state",
+          "[ui]") {
+    const std::vector one{four_sessions().front()};
+    bool plan = true;
+    bool prs = true;
+    bool tokens = true;
+    std::size_t title = 30;
+    for (std::size_t width = 160; width >= 60; --width) {
+        const auto row = resume_rows(one, width).at(0);
+        INFO(width << ": " << row);
+        // What went stays away, and nothing goes before its turn.
+        const auto goes = [&row](bool& there, std::string_view what) {
+            CHECK((there || !row.contains(what)));
+            there = row.contains(what);
+        };
+        goes(plan, "101-backups");
+        goes(prs, "PRs 2/3");
+        goes(tokens, "1.2M tok");
+        CHECK((prs || !plan));
+        CHECK((tokens || !prs));
+        // All of a fact or nothing of it: `PRs 2/` would be a wrong number.
+        CHECK(row.contains("PRs") == prs);
+        CHECK(row.contains("101") == plan);
+        const auto state = row.find("  stopped · 7/12");
+        REQUIRE(state != std::string::npos);
+        CHECK(row.contains("  /feature backups"));
+        CHECK(text::width(row.substr(0, state)) - 14 <= title);
+        title = text::width(row.substr(0, state)) - 14;
+    }
+    CHECK_FALSE(plan);
+    CHECK_FALSE(prs);
+    CHECK_FALSE(tokens);
+    bool progress = true;
+    for (std::size_t width = 59; width >= 40; --width) {
+        const auto row = resume_rows(one, width).at(0);
+        INFO(width << ": " << row);
+        CHECK((progress || !row.contains("7/12")));
+        progress = row.contains("7/12");
+        CHECK(row.contains("/12") == progress);
+        CHECK(row.contains("  /feature"));
+        CHECK(row.contains("  stopped"));
+        CHECK_FALSE(row.contains("tok"));
+    }
+    CHECK_FALSE(progress);
+    // The usual terminal has the PRs.
+    CHECK(resume_rows(one, 80).at(0).contains("stopped · 7/12 · 1.2M tok · PRs 2/3"));
+}
+
+TEST_CASE("ui picker: a /resume row fits its window, whatever is in it", "[ui]") {
+    auto sessions = four_sessions();
+    sessions.push_back({.age = 40h,
+                        .title = "支払いを新しいAPIへ移す 支払いを新しいAPIへ移す",
+                        .status = "stopped: line one\nline two\x1b[2J",
+                        .tokens = 999'000'000,
+                        .done = 118,
+                        .total = 240,
+                        .prs_merged = 17,
+                        .prs_opened = 23,
+                        .plan = "移行\n計画"});
+    while (sessions.size() < 12) { // a number of two digits takes a column more
+        sessions.push_back(sessions[sessions.size() - 5]);
+    }
+    for (std::size_t width = 10; width <= 200; ++width) {
+        INFO(width);
+        const auto rows = resume_rows(sessions, width);
+        REQUIRE(rows.size() == sessions.size());
+        const Picker picker{"/resume", rows, true};
+        const auto shown = picker.render(width, rows.size(), Style{});
+        REQUIRE(shown.size() == rows.size() + 1);
+        for (std::size_t i = 0; i < rows.size(); ++i) {
+            CHECK(text::width(shown[i + 1]) <= width);
+            CHECK(shown[i + 1].ends_with(rows[i])); // the picker had nothing to cut
+            CHECK(rows[i].find_first_of("\n\x1b") == std::string::npos);
+        }
+    }
+    // A long reason leaves room for how far it got.
+    for (const auto& row : resume_rows(sessions, 60)) {
+        CHECK((row.contains("done") || row.contains("stopped")));
+    }
+    CHECK(resume_rows(sessions, 60).at(3).contains(" · 3/9"));
 }
 
 TEST_CASE("ui picker: the selected row stays on a short screen", "[ui]") {

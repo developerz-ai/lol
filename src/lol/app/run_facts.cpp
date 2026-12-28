@@ -814,7 +814,8 @@ void RunFacts::note_checks_locked(const Pending& pending, const provider::ToolRe
                            .started = pending.started,
                            .took = took,
                            .beside = pending.beside,
-                           .as_of = pending.as_of};
+                           .as_of = pending.as_of,
+                           .call = {.agent = pending.agent, .id = pending.call.id}};
         for (const auto& dir : check.dirs) {
             if (const auto look = pending.looks.find(dir); look != pending.looks.end()) {
                 ran.looks.push_back(look->second);
