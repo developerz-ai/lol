@@ -755,7 +755,8 @@
     text-align: end;
   }
 
-  [data-is='number'] {
+  [data-is='number'],
+  [data-end] {
     text-align: end;
   }
 
@@ -874,10 +875,10 @@
 
 // ---- Archives ----
 
-// As the kit draws its icons.
+// As the kit draws its icons, and as large as in the tree of the files window.
 :is(.heldRow, .heldBack) svg {
-  inline-size: 1em;
-  block-size: 1em;
+  inline-size: t.rem(15px);
+  block-size: t.rem(15px);
   fill: none;
   stroke: currentcolor;
   stroke-width: 2;

@@ -233,6 +233,18 @@ test('a cell is one line of text and says what kind it is; a value that is not t
   ).toEqual(['number', undefined]);
 });
 
+test('a value that is missing stands at the end of a column of numbers, else at the start', async () => {
+  using _ = aPage();
+  const none: Cell = { text: 'NULL', is: 'none' };
+  const rows: readonly (readonly Cell[])[] = [
+    [{ text: '1', is: 'number' }, { text: 'a' }],
+    [none, none],
+  ];
+  const it = await opened(tableOf(2, { columns: ['n', 'word'], rows: async () => rows }));
+  const second = it.lines()[1] as El;
+  expect(it.cellsOf(second).map((one) => one.dataset.end)).toEqual(['', undefined]);
+});
+
 test('of many columns those near the view are drawn, at the width the first rows gave them', async () => {
   using _ = aPage();
   const columns = Array.from({ length: 20_000 }, (_, at) => `c${String(at).padStart(5, '0')}`);

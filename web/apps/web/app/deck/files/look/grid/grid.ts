@@ -272,8 +272,7 @@ export class Grid {
         const head = make('th', undefined, [brief(name)]);
         head.title = asSeen(cut(name, MOST_TITLE));
         say(head, { scope: 'col', 'aria-colindex': String(from + at + 2) });
-        const isNumber = this.input.first.some((row) => row[from + at]?.is === 'number');
-        if (isNumber) head.dataset.is = 'number';
+        if (this.#isOfNumbers(from + at)) head.dataset.is = 'number';
         return head;
       }),
       gap(),
@@ -324,7 +323,14 @@ export class Grid {
       const words = brief(wordsOf(one, this.input.t('look.grid.none')));
       cell.textContent = row === undefined ? '…' : words;
       if (one?.is !== undefined) cell.dataset.is = one.is;
+      // Where the number would be that is missing.
+      if (one?.is === 'none' && this.#isOfNumbers(this.#columns[0] + index)) cell.dataset.end = '';
     }
+  }
+
+  /** As far as the first rows tell. */
+  #isOfNumbers(column: number): boolean {
+    return this.input.first.some((row) => row[column]?.is === 'number');
   }
 
   #came(from: number, to: number): void {
