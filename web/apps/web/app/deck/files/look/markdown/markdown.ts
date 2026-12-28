@@ -12,6 +12,7 @@ import { make } from '../dom';
 import { because } from '../errors';
 import { type Address, drawingAt, pictureAt } from '../image/address';
 import { MOST_WORK } from '../image/work';
+import { Lane } from '../lane';
 import type { Source } from '../source';
 import type { Stage, Viewer } from '../viewer';
 import { leads, slugs } from './leads';
@@ -242,7 +243,10 @@ export const markdown: Viewer = async (stage) => {
   let work = MOST_WORK;
   /** The same for the bytes of all of its pictures. */
   let room = MOST_PICTURES;
+  /** Two at a time, so that the others are not asked for when these leave no room. */
+  const turns = new Lane();
   const drawn = async (from: Source): Promise<Address> => {
+    if (work < 0) throw because('tooMuch');
     const address = await drawingAt(from);
     work -= address.work;
     if (work < 0) throw because('tooMuch');
@@ -251,8 +255,10 @@ export const markdown: Viewer = async (stage) => {
   const show = async (image: HTMLImageElement, path: string): Promise<void> => {
     const from = source.at(path);
     try {
-      const size = await from.size();
-      if (size > Math.min(MOST_PICTURE, room)) throw because('tooMuch');
+      const size = room === 0 ? 0 : await from.size();
+      const isLarge = size > MOST_PICTURE;
+      if (!isLarge && size > room) room = 0;
+      if (isLarge || room === 0) throw because('tooMuch');
       room -= size;
       const { src, letGo: end } = await (/\.svg$/i.test(path)
         ? drawn(from)
@@ -270,7 +276,8 @@ export const markdown: Viewer = async (stage) => {
       for (const { target, isIntersecting } of entries) {
         if (!isIntersecting) continue;
         seen.unobserve(target);
-        void show(target as HTMLImageElement, made.pictures.get(target) ?? '');
+        const path = made.pictures.get(target) ?? '';
+        void turns.run(() => show(target as HTMLImageElement, path));
       }
     },
     { root: scroller, rootMargin: NEAR },

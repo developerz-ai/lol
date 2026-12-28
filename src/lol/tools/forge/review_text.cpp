@@ -81,27 +81,6 @@ std::size_t find_words(std::string_view text, std::string_view words) {
     return text.npos;
 }
 
-struct Refusal {
-    std::string_view phrase; // of kRefusals; empty: none
-    std::string sentence;
-};
-
-// In the opening() of a text.
-Refusal refusal_in(const std::string& text) {
-    for (const auto phrase : kRefusals) {
-        const auto at = find_words(text, phrase);
-        if (at == text.npos) {
-            continue;
-        }
-        const auto from = text.rfind(". ", at);
-        const auto begin = from == text.npos ? 0 : from + 2;
-        const auto end = text.find(". ", at);
-        return {.phrase = phrase,
-                .sentence = text.substr(begin, end == text.npos ? end : end - begin)};
-    }
-    return {};
-}
-
 // The length of the code at `at`, which is a backtick: up to the next run of as many backticks, for
 // one or two of them in the same paragraph. Just the backticks when nothing closes them.
 std::size_t code_length(std::string_view body, std::size_t at) {
@@ -227,16 +206,18 @@ std::string visible_text(std::string_view body) {
 }
 
 std::string refusal(std::string_view body) {
-    return refusal_in(opening(body, kOpening)).sentence;
-}
-
-std::string out_of_quota(std::string_view body) {
-    static constexpr std::array<std::string_view, 6> kMarks{
-        "rate limit", "usage limit", "review limit", "limit reached", "quota", "credits"};
-    auto [phrase, sentence] = refusal_in(opening(body, kOpening));
-    const bool quota = std::ranges::any_of(
-        kMarks, [&sentence](auto mark) { return find_words(sentence, mark) != sentence.npos; });
-    return quota && phrase.contains("review") ? std::move(sentence) : std::string();
+    const auto text = opening(body, kOpening);
+    for (const auto phrase : kRefusals) {
+        const auto at = find_words(text, phrase);
+        if (at == text.npos) {
+            continue;
+        }
+        const auto from = text.rfind(". ", at);
+        const auto begin = from == text.npos ? 0 : from + 2;
+        const auto end = text.find(". ", at);
+        return text.substr(begin, end == text.npos ? end : end - begin);
+    }
+    return {};
 }
 
 bool in_progress(std::string_view body) {

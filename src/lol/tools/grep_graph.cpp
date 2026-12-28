@@ -308,12 +308,23 @@ std::optional<std::string> render_uses(const CodeIndex::Uses& uses,
     }
     auto proven = search::findings_at(sites_of(lines.sure), q);
     auto possible = search::findings_at(sites_of(shown), q);
-    if (proven.files.empty() && possible.files.empty()) {
-        return std::nullopt; // no use, or none that is still there: a file is shorter by now
+    const bool lines_shown = !proven.files.empty();
+    if (!lines_shown && !lines.sure.empty()) {
+        return std::nullopt; // none of them is there any more: the files changed since
     }
-    std::string out = proven.files.empty()
-                          ? std::format("no proven use of `{}` ({})", what.name, at(uses.of))
-                          : search::render_grep(std::move(proven), q.max, what.more_call);
+    if (!lines_shown && possible.files.empty() && lines.unnamed.empty()) {
+        return std::nullopt;
+    }
+    const auto unnamed = listed(lines.unnamed, kNamedCuts);
+    std::string out;
+    if (lines_shown) {
+        out = search::render_grep(std::move(proven), q.max, what.more_call);
+    } else if (unnamed.empty()) {
+        out = std::format("no proven use of `{}` ({})", what.name, at(uses.of));
+    } else {
+        out =
+            std::format("uses of `{}` ({}), lines not known: {}", what.name, at(uses.of), unnamed);
+    }
     if (!possible.files.empty()) {
         out += std::format("\n\nuncertain (the name fits, the type is not known):\n\n{}",
                            search::render_grep(std::move(possible), q.max));
@@ -325,8 +336,8 @@ std::optional<std::string> render_uses(const CodeIndex::Uses& uses,
                          hidden + lines.unnamed_uncertain,
                          hidden > 0 ? ": " + what.more_call : ""));
     }
-    if (!lines.unnamed.empty()) {
-        note("more uses, not listed: " + listed(lines.unnamed, kNamedCuts));
+    if (lines_shown && !unnamed.empty()) {
+        note("more uses, not listed: " + unnamed);
     }
     if (!uses.others.empty()) {
         note(namesakes_note(what, uses));

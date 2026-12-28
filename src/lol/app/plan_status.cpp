@@ -782,6 +782,27 @@ bool block_mark(std::string_view entry) {
            (behind.empty() || behind.starts_with('#'));
 }
 
+// How deep the text of a block stands in an entry at `indent`: as its mark says (`|2`), else as
+// deep as its line that is the least so: npos, until those are read.
+std::size_t block_margin(std::string_view mark, std::size_t indent) {
+    const auto digit = mark.substr(0, mark.find(' ')).find_first_of("123456789");
+    return digit == std::string_view::npos ? digit
+                                           : indent + static_cast<std::size_t>(mark[digit] - '0');
+}
+
+// The lines of a block, each without the first `margin` characters.
+std::string outdented(std::string_view block, std::size_t margin) {
+    block = trim_end(block);
+    std::string out;
+    while (!block.empty()) {
+        const auto line = block.substr(0, block.find('\n'));
+        block.remove_prefix(std::min(block.size(), line.size() + 1));
+        out += line.substr(std::min(margin, line.size()));
+        out += block.empty() ? "" : "\n";
+    }
+    return out;
+}
+
 bool ends_in_quote(std::string_view raw) {
     Quotes quotes;
     for (std::size_t i = 0; i < raw.size(); ++i) {
@@ -806,10 +827,10 @@ std::expected<std::vector<std::string>, std::string> entries_of(Doc& doc, std::s
         return no_list();
     }
     auto indent = std::string_view::npos; // the entries': a dash further in is a part of one
-    std::optional<std::size_t> margin;    // of the block that the last entry is; 0 before its text
+    std::optional<std::size_t> margin;    // of the block that the last entry is
     const auto close = [&] {
         if (!out.empty()) {
-            out.back() = margin ? std::string(trim_end(out.back())) : entry_text(out.back());
+            out.back() = margin ? outdented(out.back(), *margin) : entry_text(out.back());
         }
     };
     const auto under = std::span(doc.lines()).first(at->second).subspan(at->first + 1);
@@ -817,11 +838,9 @@ std::expected<std::vector<std::string>, std::string> entries_of(Doc& doc, std::s
         const auto text = trim(line);
         const auto deep = line.find_first_not_of(" \t\r"); // npos: a blank line
         if (margin && deep > indent) {
-            if (!text.empty()) { // folded ones keep their breaks too: nothing is lost by it
-                margin = *margin == 0 ? deep : std::min(*margin, deep);
-                out.back() += trim_end(line.substr(*margin));
-            }
-            out.back() += *margin == 0 ? "" : "\n";
+            margin = std::min(*margin, deep);
+            out.back() += trim_end(line); // folded ones keep their breaks too: nothing is lost
+            out.back() += '\n';
             continue;
         }
         if (text.empty() ||
@@ -832,7 +851,7 @@ std::expected<std::vector<std::string>, std::string> entries_of(Doc& doc, std::s
             close();
             indent = deep;
             const auto entry = trim(text.substr(1));
-            margin = block_mark(entry) ? std::optional<std::size_t>{0} : std::nullopt;
+            margin = block_mark(entry) ? std::optional{block_margin(entry, indent)} : std::nullopt;
             out.emplace_back(margin ? std::string_view{} : entry);
         } else if (out.empty()) {
             return no_list();

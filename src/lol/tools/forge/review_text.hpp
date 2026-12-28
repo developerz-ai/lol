@@ -15,11 +15,6 @@ namespace lol::tools::forge {
 // counts: a real review also names files it did not look at, further down.
 [[nodiscard]] std::string refusal(std::string_view body);
 
-// The same sentence, when it says that a review did not come about for want of quota: a rate or
-// usage limit, credits. Empty else: "out of credits" is what a CI service says too, whose tests
-// then never ran, and an app that reviews may build as well.
-[[nodiscard]] std::string out_of_quota(std::string_view body);
-
 // A bot's placeholder: its review is on the way ("Looking for bugs? Check back in a few minutes").
 [[nodiscard]] bool in_progress(std::string_view body);
 

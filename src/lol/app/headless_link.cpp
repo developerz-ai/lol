@@ -1,6 +1,7 @@
 #include "lol/app/headless_link.hpp"
 
 #include "lol/agent/commands.hpp"
+#include "lol/agent/files.hpp"
 #include "lol/agent/history.hpp"
 #include "lol/app/help.hpp"
 #include "lol/app/run_board.hpp"
@@ -26,6 +27,11 @@ namespace {
 constexpr std::size_t kUnreadMax = 32;
 constexpr std::size_t kHeldMax = 64UZ * 1024;
 constexpr std::size_t kQuotedMax = 80; // of a line, where lol says what became of it
+
+// What a held line takes. Its entry too: a line of one byte is mostly that.
+std::size_t size_of(const std::string& line) {
+    return sizeof(std::string) + line.size();
+}
 
 } // namespace
 
@@ -120,7 +126,7 @@ void HeadlessLink::hear_locked() {
     const auto room = [this] { return session_.queued() < kUnreadMax; };
     while (!held_.empty() && room()) {
         enter(held_.front());
-        held_bytes_ -= held_.front().size();
+        held_bytes_ -= size_of(held_.front());
         held_.pop_front();
     }
     while (over_ || held_bytes_ < kHeldMax) {
@@ -128,13 +134,17 @@ void HeadlessLink::hear_locked() {
         if (!input) {
             return;
         }
-        if (auto* const line = std::get_if<Link::Line>(&*input); line != nullptr && over_) {
+        auto* const line = std::get_if<Link::Line>(&*input);
+        if (line != nullptr && agent::trim_chars(line->text, " \t\r\n").empty()) {
+            continue; // nothing was entered, as at the prompt
+        }
+        if (line != nullptr && over_) {
             link_.on_notice(std::format("not kept: {}: the run is over, and lol leaves",
                                         agent::first_line(line->text, kQuotedMax)));
         } else if (line != nullptr && held_.empty() && room()) {
             enter(line->text);
         } else if (line != nullptr) {
-            held_bytes_ += line->text.size();
+            held_bytes_ += size_of(line->text);
             held_.push_back(std::move(line->text));
         } else if (std::holds_alternative<Link::Answer>(*input)) {
             link_.on_notice("an answer came through LOL_LINK, and no question waits for one: "
@@ -169,9 +179,6 @@ void HeadlessLink::enter(std::string_view text) {
         return;
     case K::prompt:
         break;
-    }
-    if (input.text.empty()) {
-        return;
     }
     const auto& root = session_.repo_root().empty() ? session_.cwd() : session_.repo_root();
     auto said = agent::attach_files(input.text, root);

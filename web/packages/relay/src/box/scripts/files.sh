@@ -59,15 +59,16 @@ case $1 in
       esac
       found=
       for dir in "${dirs[@]}"; do
-        flatten "$dir/$path"
-        # Above a link is above what it leads to, for all who open it.
-        if [[ -e $dir/$path && ! $flat -ef $dir/$path ]]; then
-          if [[ -d $dir/$path ]]; then
-            flat=$(cd -P -- "$dir/$path" && pwd)
-          else
-            flatten "$(cd -P -- "$dir/${path%/*}" && pwd)/${path##*/}"
-          fi
+        at=$dir/$path
+        [[ $at != */.. ]] || at+=/
+        above=${at%/*}/
+        flatten "$above"
+        # Above a link is above what it leads to, for all who open it. By its letters goes only what
+        # leads through a folder that is not there.
+        if [[ -d $above && ! $flat -ef $above ]]; then
+          flat=$(cd -P -- "$above" 2>/dev/null && pwd) || continue
         fi
+        flatten "$flat/${at##*/}"
         if [[ -f $flat ]]; then
           found=f dir=${flat%/*}
           root_of "$dir" || root=$dir

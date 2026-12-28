@@ -104,6 +104,7 @@ struct CheckFact {
     // not run. Each as its own command, `make test` of `make test | tail`. Without those of which
     // that is not known.
     std::vector<std::string> broken{};
+    std::filesystem::path top{}; // the checkout it ran in; empty: not known, or more than one
 };
 
 inline constexpr std::size_t kExcerptMax = 1200;
@@ -322,6 +323,10 @@ public:
     // start commit or uncommitted. All of them when git does not say.
     [[nodiscard]] boost::asio::awaitable<std::vector<std::string>>
     there_before(std::vector<std::string> files);
+
+    // Has `checkout` that commit in its history now? False too when git cannot say.
+    [[nodiscard]] boost::asio::awaitable<bool> has_commit(std::filesystem::path checkout,
+                                                          std::string_view commit);
 
     // What the run changed in these files (from the checkout's top), a few KB of it at most.
     [[nodiscard]] boost::asio::awaitable<std::string> diff_of(std::vector<std::string> files);

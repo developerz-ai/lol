@@ -31,8 +31,10 @@ std::string item(std::string_view text) {
 std::vector<std::string> newest_first(const std::vector<std::string>& entries) {
     std::vector<std::string> out;
     for (const auto& entry : entries | std::views::reverse) {
-        if (const auto text = trim_chars(entry, " \t\r\n"); !text.empty()) {
-            out.push_back(item(text));
+        constexpr std::string_view kBlank = " \t\r\n";
+        const auto text = std::string_view{entry}.substr(0, entry.find_last_not_of(kBlank) + 1);
+        if (!text.empty()) { // from its first line on, as deep as that stands
+            out.push_back(item(text.substr(text.rfind('\n', text.find_first_not_of(kBlank)) + 1)));
         }
     }
     return out;

@@ -1,19 +1,25 @@
 #include "lol/app/transcript.hpp"
 
-#include "lol/agent/files.hpp"
 #include "lol/app/redact.hpp"
 #include "lol/app/stored_history.hpp"
+#include "lol/os/fd.hpp"
 #include "lol/provider/message.hpp"
 #include "lol/simd/utf8.hpp"
 #include "lol/tools/fs.hpp"
+
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 #include <boost/json/serialize.hpp>
 #include <boost/json/value.hpp>
 
 #include <algorithm>
 #include <cctype>
+#include <cerrno>
 #include <chrono>
 #include <cstdint>
+#include <cstdio>
 #include <format>
 #include <functional>
 #include <optional>
@@ -178,24 +184,46 @@ std::string file_name(std::string_view agent) {
 
 // Takes the place of whatever is at `path`. An agent may have linked a file of the user's there, or
 // at any name beside it: the text goes to a new file, made there and nowhere a link leads, and the
-// rename puts that in the link's place.
-std::expected<void, std::string> put(const std::filesystem::path& path, std::string_view text) {
-    const auto dir = path.parent_path();
-    std::error_code ec;
-    if (!std::filesystem::is_directory(dir, ec)) { // made again, nobody would delete it
-        return std::unexpected(std::format("{} is gone", dir.string()));
+// rename puts that in the link's place. Returns which file it is, by its descriptor: whatever an
+// agent puts at `path` from then on is another one.
+std::expected<tools::FileStamp, std::string> put(const std::filesystem::path& path,
+                                                 std::string_view text) {
+    const auto failed = [&path](int error) {
+        return std::unexpected(
+            std::format("{}: {}", path.string(), std::generic_category().message(error)));
+    };
+    std::filesystem::path beside;
+    os::Fd fd;
+    for (int n = 1; !fd && n < 100; ++n) {
+        beside = path.parent_path() / std::format(".new-{}.txt", n);
+        fd = os::Fd{
+            ::open(beside.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600)};
+        if (!fd && errno != EEXIST) {
+            break;
+        }
     }
-    const auto beside = agent::create_private_unique(dir, {}, ".new", text);
-    if (!beside) {
-        return std::unexpected(beside.error());
+    if (!fd) {
+        return failed(errno);
     }
-    std::filesystem::rename(*beside, path, ec);
-    if (ec) {
+    struct stat made{};
+    int error = ::fstat(fd.get(), &made) == 0 ? 0 : errno;
+    while (error == 0 && !text.empty()) {
+        const auto n = ::write(fd.get(), text.data(), text.size());
+        if (n >= 0) {
+            text.remove_prefix(static_cast<std::size_t>(n));
+        } else if (errno != EINTR) {
+            error = errno;
+        }
+    }
+    if (error == 0 && ::rename(beside.c_str(), path.c_str()) != 0) {
+        error = errno;
+    }
+    if (error != 0) {
         std::error_code gone; // else it goes with the scratchpad
-        std::filesystem::remove(*beside, gone);
-        return std::unexpected(std::format("{}: {}", path.string(), ec.message()));
+        std::filesystem::remove(beside, gone);
+        return failed(error);
     }
-    return {};
+    return tools::FileStamp{.dev = static_cast<std::uint64_t>(made.st_dev), .ino = made.st_ino};
 }
 
 // What `path` has, when it is still the file that was `written` there. Empty when it is gone or
@@ -243,7 +271,7 @@ std::expected<void, std::string> Transcript::write(std::vector<store::StoredMess
     }
     const auto file = std::move(pages).file(kMainBytes);
     const std::scoped_lock lock(mutex_);
-    return put(scratchpad_ / "history.txt", file);
+    return put(scratchpad_ / "history.txt", file).transform([](const tools::FileStamp&) {});
 }
 
 std::expected<std::string, std::string> Transcript::add(std::string_view agent,
@@ -269,10 +297,11 @@ std::expected<std::string, std::string> Transcript::add(std::string_view agent,
         pages.add(stored_form(message, scrubber));
     }
     mine.messages = pages.messages();
-    if (auto written = put(path, std::move(pages).file(kAgentBytes)); !written) {
+    auto written = put(path, std::move(pages).file(kAgentBytes));
+    if (!written) {
         return std::unexpected(std::move(written.error()));
     }
-    mine.written = tools::stamp_of(path).value_or(tools::FileStamp{});
+    mine.written = *written;
     auto named = std::format("{} in your scratchpad", mine.file);
     if (there) {
         agents_.erase(known);

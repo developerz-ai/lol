@@ -589,6 +589,33 @@ TEST_CASE("app checks: the judge gets each call by its whole line, with the wors
     CHECK(for_judge(neither).at(0).broken.empty());
 }
 
+TEST_CASE("app checks: the judge learns in which checkout a call ran, when it was one", "[app]") {
+    const auto in = [](std::string top) {
+        CheckList::Look look;
+        look.after = TreePrint{.top = std::move(top), .tree = "t"};
+        return look;
+    };
+    const auto top = [](std::vector<CheckList::Look> looks) {
+        CheckList::Ran ran;
+        ran.looks = std::move(looks);
+        const std::vector<Told<CheckList::Since>> since(ran.looks.size(), CheckList::Since{});
+        return standing_of({}, ran, since).top;
+    };
+    CHECK(top({in("/shop"), in("/shop")}) == "/shop");
+    CHECK(top({in("/shop"), in("/other")}).empty());
+    CHECK(top({}).empty());
+    const auto line = [](std::string first, std::string second) {
+        const std::vector<CheckList::Check> checks{
+            {.command = "make a", .line = "make a; make b", .standing = {.top = std::move(first)}},
+            {.command = "make b",
+             .line = "make a; make b",
+             .standing = {.top = std::move(second)}}};
+        return for_judge(checks).at(0).top;
+    };
+    CHECK(line("/shop", "/shop") == "/shop");
+    CHECK(line("/shop", "/other").empty());
+}
+
 namespace {
 
 // The row of a check whose line hid its end.

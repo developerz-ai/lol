@@ -463,8 +463,50 @@ TEST_CASE("grep {refs}: an answer about another symbol, or about lines that are 
         CHECK(
             s.grep({{"refs", name}}).starts_with("src/use.cpp\n3:  table.upsert(2);\n[not told "));
     }
-    // The file is shorter than the line it names.
+    // The file is shorter than the line it names: what else it says is as old.
     CHECK(s.grep({{"refs", "upsert"}}) == s.own({{"refs", "upsert"}}));
+    s.ulsp.answers({{"relations upsert",
+                     uses(2,
+                          "src/use.cpp\n"
+                          "  1 calls  function one (src/use.cpp:1) #aa0002  at lines 20, +3 more\n"
+                          "  1 calls_candidate  function two (src/use.cpp:6) #aa0003 "
+                          "(candidate 1 of 2)  at line 7\n" +
+                              std::string(kNone))}});
+    CHECK(s.grep({{"refs", "upsert"}}) == s.own({{"refs", "upsert"}}));
+}
+
+TEST_CASE("grep {refs}: a use without a line is told by the function it is in",
+          "[tools][code_index][grep][concurrency]") {
+    if (no_python()) {
+        SKIP("python3 not installed");
+    }
+    Shop s;
+    (void)put(s.h.dir,
+              "src/alias.ts",
+              "import { f as g } from './f';\nexport function six() {\n  g(1);\n}\n");
+    const auto answer = [](int rows, std::string_view more) {
+        return frame("ok",
+                     std::format("{} references within 1 hop", rows),
+                     std::format("subject: function f (src/f.ts:1) #ff0001\n\nsrc/alias.ts\n"
+                                 "  1 calls  function six (src/alias.ts:2) #ff0002\n{}{}",
+                                 more,
+                                 kNone));
+    };
+    const std::string told =
+        "uses of `f` (src/f.ts:1), lines not known: 1 in function `six` (src/alias.ts:2)\n";
+    s.ulsp.answers({{"relations f", answer(1, "")}});
+    CHECK(s.grep({{"refs", "f"}}) ==
+          told + "[not told apart: 1 more line with `f` (an import, a comment, another `f`, a file "
+                 "ulsp does not read): src/alias.ts:1; "
+                 R"(grep {"pattern":"\\bf\\b"}])");
+    // Beside an uncertain one too: it is proven, so nothing says that no use is.
+    s.ulsp.answers({{"relations f",
+                     answer(2,
+                            "  1 calls_candidate  function six (src/alias.ts:2) #ff0002 "
+                            "(candidate 1 of 2)  at line 3\n")}});
+    CHECK(s.grep({{"refs", "f"}})
+              .starts_with(told + "\nuncertain (the name fits, the type is not known):\n\n"
+                                  "src/alias.ts\n3:  g(1);\n"));
 }
 
 TEST_CASE("grep {refs}: a file whose name starts with two dots is in the tree",
@@ -480,7 +522,7 @@ TEST_CASE("grep {refs}: a file whose name starts with two dots is in the tree",
                           "line 1\n" +
                               std::string(kNone))}});
     CHECK(s.grep({{"refs", "upsert"}})
-              .contains("..helpers.cpp\n1:void help(Ledger& l) { l.upsert(5); }\n[not told "));
+              .starts_with("..helpers.cpp\n1:void help(Ledger& l) { l.upsert(5); }\n[not told "));
 }
 
 TEST_CASE("grep {refs}: a recorded answer on its own repository, alias and top level in it",

@@ -78,9 +78,13 @@ test('no further than the repository, and outside of one in that folder alone', 
 
 test('above a link is above what it leads to, as a program finds it', async () => {
   await using at = await start(`mkdir -p repo/.git other/sub && cd repo && ln -s ../other/sub link
-    touch a.ts ../other/a.ts ../other/b.ts b.ts`);
+    touch a.ts ../other/a.ts ../other/b.ts b.ts c.ts
+    mkdir -m 600 ../other/shut`);
   const { home } = at;
   const paths = ['link/../a.ts', 'link/..', '../other/../repo/b.ts', 'none/../b.ts'];
+  // Not there, whatever is called so beside the link; and nobody can say what is in a shut one.
+  const none = ['link/../c.ts', 'link/../shut/etc'];
+  expect(await at.files.find([`${home}/repo`], none)).toEqual([null, null]);
   expect((await at.files.find([`${home}/repo`], paths)).map((each) => each?.path)).toEqual([
     ...[`${home}/other/a.ts`, `${home}/other`],
     ...[`${home}/repo/b.ts`, `${home}/repo/b.ts`],

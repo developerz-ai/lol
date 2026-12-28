@@ -2,13 +2,12 @@
 // that knows xterm's API is here; what it is attached to is `attach.ts`.
 import type { ITheme, Terminal } from '@xterm/xterm';
 import { asSeen } from '../parts/from-relay';
-import { once } from '../parts/later';
 import { type Card, lettersAhead } from './ahead';
 import type { Paper, Size } from './attach';
 import { answerTo } from './desk-keys';
 import { fontFor, pinched } from './fit';
 import { type BarKey, barKey } from './keys';
-import type { PathHost, PathLinks } from './path-links';
+import { type PathHost, type PathLinks, pathLinks } from './path-links';
 import { type Cell, type Span, spanTo, wordAt } from './select';
 import { withSheets } from './sheets';
 import { CONTRAST } from './theme';
@@ -87,8 +86,6 @@ export const copied = (data: string): string | null => {
     return null;
   }
 };
-
-const loadPaths = once(() => import('./path-links'));
 
 /** Copying in a program is the answer to a key or the mouse. A box that does it by itself gets nothing. */
 const justActed = (): boolean => globalThis.navigator?.userActivation?.isActive !== false;
@@ -188,29 +185,19 @@ export const openScreen = (options: ScreenOptions): Screen => {
     };
   };
 
-  let isGone = false;
-  let paths: Promise<PathLinks | undefined> | undefined;
-  /** The paths in the text can be pressed from here on; without that script they stay text. */
-  const withPaths = (pointer: Finger): Promise<PathLinks | undefined> => {
-    paths ??= loadPaths().then(
-      ({ pathLinks }) => {
-        if (isGone) return undefined;
-        const { paths: found, later, now } = host;
-        // A finger points at nothing: under it a path is found when it is pressed.
-        const from = host.hand ? undefined : pointer;
-        return pathLinks({ terminal, drawnIn, pointer: from, host: found, later, now });
-      },
-      () => {
-        paths = undefined; // the next one asks again
-        return undefined;
-      },
-    );
-    return paths;
+  let links: PathLinks | undefined;
+  /** The paths in the text can be pressed from here on. */
+  const withPaths = (at: Finger): PathLinks => {
+    const { paths, later, now } = host;
+    // A finger points at nothing: under it a path is found when it is pressed.
+    const pointer = host.hand ? undefined : at;
+    links ??= pathLinks({ terminal, drawnIn, pointer, host: paths, later, now });
+    return links;
   };
   const fingerOf = ({ clientX: x, clientY: y }: MouseEvent): Finger => ({ x, y });
   if (!host.hand) {
     const moved = (event: MouseEvent): void => {
-      void withPaths(fingerOf(event));
+      withPaths(fingerOf(event));
     };
     on('mousemove', moved, { once: true });
   }
@@ -231,7 +218,7 @@ export const openScreen = (options: ScreenOptions): Screen => {
     // It is for the program that has the mouse; with Shift held xterm keeps it from it as well.
     if (terminal.modes.mouseTrackingMode !== 'none' && !event.shiftKey) return;
     // Read now, opened later: until then a program may draw something else there.
-    const path = withPaths(fingerOf(event)).then((links) => links?.press(cell));
+    const path = withPaths(fingerOf(event)).press(cell);
     callOff = host.later(() => void path.then((open) => open?.()), TWICE_MS);
   });
   const lineHeight = (): number => drawnIn().getBoundingClientRect().height / terminal.rows;
@@ -386,9 +373,8 @@ export const openScreen = (options: ScreenOptions): Screen => {
     paste: (text) => terminal.paste(text),
     cut: () => ahead.forget(),
     dispose() {
-      isGone = true;
       callOff();
-      void paths?.then((links) => links?.dispose());
+      links?.dispose();
       halt();
       ahead.forget();
       touch.cancel();

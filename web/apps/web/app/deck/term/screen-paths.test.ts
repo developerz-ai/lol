@@ -29,10 +29,9 @@ const mouse = (el: EventTarget, type: string, col: number, more: object = {}): v
   const at = { clientX: col * 6 + 3, clientY: 4, button: 0, shiftKey: false };
   el.dispatchEvent(Object.assign(new Event(type), { ...at, ...more }));
 };
-/** A moment later, with the script of the paths, which is loaded with the first press. */
+/** A moment later, with the answer of the server. */
 const later = async (did: { readonly held: (() => void)[] }): Promise<void> => {
   for (const run of did.held.splice(0)) run();
-  await import('./path-links');
   await Bun.sleep(0);
 };
 const press = (el: EventTarget, col: number): void => {
@@ -75,7 +74,7 @@ test('marking text, another button and a web link open no path', async () => {
   expect([did.visits, did.opened]).toEqual([['https://a.example/src/a.ts'], []]);
 });
 
-test('a terminal that is gone before its paths are loaded opens none', async () => {
+test('a terminal that is gone meanwhile opens none', async () => {
   const { el, did, screen, terminal } = setup();
   withText(terminal, 'src/a.ts');
   press(el, 5);
@@ -88,9 +87,8 @@ test('a terminal that is gone before its paths are loaded opens none', async () 
 test('what was pressed is opened, also when something else is drawn there a moment later', async () => {
   const { el, did, terminal } = setup();
   withText(terminal, 'src/a.ts');
+  // Also by the very first press, and at once.
   press(el, 5);
-  await import('./path-links');
-  await Bun.sleep(0);
   withText(terminal, 'src/b.ts');
   await later(did);
   expect(did.opened).toEqual([['/w/src/a.ts', undefined]]);

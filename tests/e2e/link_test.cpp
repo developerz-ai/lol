@@ -13,6 +13,7 @@
 #include <boost/json/parse.hpp>
 #include <boost/json/serialize.hpp>
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 
 #include <algorithm>
 #include <array>
@@ -725,6 +726,7 @@ TEST_CASE("e2e: an esc behind more lines than main reads at once ends a lol -p",
     REQUIRE(within(60s, [&asked] { return asked.load(); }));
     for (int i = 0; i < 100; ++i) {
         lol.enter(std::format("line {}", i));
+        lol.enter(" \n"); // is none, as at the prompt
     }
     lol.send({{"t", "esc"}});
     CHECK(code_of(child) == 1);
@@ -732,9 +734,21 @@ TEST_CASE("e2e: an esc behind more lines than main reads at once ends a lol -p",
     CHECK(lol.state().at("reason").as_string() == "stopped through LOL_LINK");
     CHECK(lol.told("kept for lol -c: line 0"));
     CHECK(lol.told("kept for lol -c: line 99"));
+    CHECK(std::ranges::count_if(lol.said("notice", "text"), [](const std::string& notice) {
+              return notice.starts_with("kept for lol -c: ");
+          }) == 100);
 }
 
 TEST_CASE("e2e: a program that floods a lol -p is held off", "[e2e]") {
+    struct Flood {
+        std::size_t padding; // of a line below any PIPE_BUF: it is written whole or not at all
+        std::size_t most;    // what lol and a pipe hold, not all that somebody may send
+    };
+
+    // Short ones too: each is an entry in lol's memory, however few bytes it has.
+    const auto flood =
+        GENERATE(Flood{.padding = 400, .most = 1000}, Flood{.padding = 0, .most = 20'000});
+    INFO(flood.padding);
     ScriptedModel model{kModel};
     model.main({{Say{report("BUILT")}}});
     std::atomic<bool> asked = false;
@@ -748,11 +762,11 @@ TEST_CASE("e2e: a program that floods a lol -p is held off", "[e2e]") {
     }};
     auto child = lol.start({"-p", "go"});
     REQUIRE(within(60s, [&asked] { return asked.load(); }));
-    const std::string padding(400, 'x'); // a line below any PIPE_BUF: written whole or not at all
+    const std::string padding(flood.padding, 'x');
     std::size_t written = 0;
     // Until it is full and stays so, for longer than lol takes to look again.
-    for (int full = 0; full < 60 && written < 5000;) {
-        if (lol.sends({{"t", "line"}, {"text", std::format("{} {}", written, padding)}})) {
+    for (int full = 0; full < 60 && written < flood.most;) {
+        if (lol.sends({{"t", "line"}, {"text", "x" + padding}})) {
             ++written;
             full = 0;
         } else {
@@ -761,7 +775,7 @@ TEST_CASE("e2e: a program that floods a lol -p is held off", "[e2e]") {
         }
     }
     CHECK(written > 32);
-    CHECK(written < 1000); // what lol and a pipe hold, not all that somebody may send
+    CHECK(written < flood.most);
     child.signal(SIGTERM);
     CHECK(code_of(child) == 1);
     go = true;

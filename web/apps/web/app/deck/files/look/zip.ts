@@ -59,22 +59,22 @@ const listOf = async (source: Parts): Promise<List> => {
   const from = Math.max(0, size - END_LENGTH - MOST_REMARK);
   const tail = await source.read(from, size - from);
   const data = view(tail);
-  let end = tail.length - END_LENGTH;
-  // Its remark ends where the file does: a remark can hold the same sign.
-  const isEnd = (at: number): boolean =>
-    data.getUint32(at, true) === END &&
-    data.getUint16(at + 20, true) === tail.length - at - END_LENGTH;
-  while (end >= 0 && !isEnd(end)) end -= 1;
-  if (end < 0) throw because('broken');
-  const [length, at] = [data.getUint32(end + 12, true), data.getUint32(end + 16, true)];
-  const place = end - END64_PLACE_LENGTH;
-  const isLarge = at === FULL32 || length === FULL32;
-  if (!isLarge || place < 0 || data.getUint32(place, true) !== END64_PLACE) return { at, length };
-  const large = view(await source.read(Number(data.getBigUint64(place + 8, true)), 56));
-  return {
-    length: Number(large.getBigUint64(40, true)),
-    at: Number(large.getBigUint64(48, true)),
-  };
+  for (let end = tail.length - END_LENGTH; end >= 0; end -= 1) {
+    // Its remark ends where the file does, and its list where it begins: a remark can hold the same
+    // sign, or all of another zip.
+    const remark = tail.length - end - END_LENGTH;
+    if (data.getUint32(end, true) !== END || data.getUint16(end + 20, true) !== remark) continue;
+    const [length, at] = [data.getUint32(end + 12, true), data.getUint32(end + 16, true)];
+    if (at + length === from + end) return { at, length };
+    const place = end - END64_PLACE_LENGTH;
+    if (place < 0 || data.getUint32(place, true) !== END64_PLACE) continue;
+    const large = view(await source.read(Number(data.getBigUint64(place + 8, true)), 56));
+    return {
+      length: Number(large.getBigUint64(40, true)),
+      at: Number(large.getBigUint64(48, true)),
+    };
+  }
+  throw because('broken');
 };
 
 /** Of a large one the real numbers stand in the extra fields, those that did not fit and no others. */
@@ -164,10 +164,22 @@ export const openZip = async (source: Parts): Promise<Zip> => {
   };
 };
 
-/**
- * A zip of these, packed by nothing: for a library that wants one, with everything counted. Without
- * checksums, which that library does not look at: it never leaves the page.
- */
+// With their sign, and by the index below: that is seven times as fast, and runs on the page's thread.
+const SUMS = Int32Array.from({ length: 256 }, (_, byte) => {
+  let sum = byte;
+  for (let bit = 0; bit < 8; bit += 1) sum = sum & 1 ? (sum >>> 1) ^ 0xedb88320 : sum >>> 1;
+  return sum;
+});
+/** CRC-32, as every zip has it of each file. */
+const sumOf = (bytes: Uint8Array): number => {
+  let sum = -1;
+  for (let at = 0; at < bytes.length; at += 1) {
+    sum = (sum >>> 8) ^ (SUMS[(sum ^ (bytes[at] ?? 0)) & 255] ?? 0);
+  }
+  return ~sum >>> 0;
+};
+
+/** A zip of these, packed by nothing: for a library that wants one, with everything counted. */
 export const zipOf = (files: readonly (readonly [name: string, bytes: Uint8Array])[]): Bytes => {
   const encoder = new TextEncoder();
   const named = files.map(([name, bytes]) => ({ name: encoder.encode(name), bytes }));
@@ -180,13 +192,16 @@ export const zipOf = (files: readonly (readonly [name: string, bytes: Uint8Array
   const data = view(out);
   let [at, row] = [0, heads];
   for (const { name, bytes } of named) {
+    const sum = sumOf(bytes);
     data.setUint32(at, 0x04034b50, true);
+    data.setUint32(at + 14, sum, true);
     data.setUint32(at + 18, bytes.length, true);
     data.setUint32(at + 22, bytes.length, true);
     data.setUint16(at + 26, name.length, true);
     out.set(name, at + HEAD_LENGTH);
     out.set(bytes, at + HEAD_LENGTH + name.length);
     data.setUint32(row, ENTRY, true);
+    data.setUint32(row + 16, sum, true);
     data.setUint32(row + 20, bytes.length, true);
     data.setUint32(row + 24, bytes.length, true);
     data.setUint16(row + 28, name.length, true);

@@ -118,26 +118,22 @@ using Work = lol::tools::Reminders::Work;
 constexpr std::string_view kMerge = "0123456789abcdef0123456789abcdef01234567";
 constexpr std::string_view kSecond = "fedcba9876543210fedcba9876543210fedcba98";
 
-// Its workflow has its own name, unless `workflow` says another.
-json::object job(std::string_view name,
-                 std::string_view conclusion,
-                 int run = 77,
-                 std::string_view workflow = {}) {
-    if (workflow.empty()) {
-        workflow = name;
-    }
+// Every workflow is called `ci`: only its id tells it from another.
+json::object
+job(std::string_view name, std::string_view conclusion, int run = 77, int workflow = 5) {
     const bool over = !conclusion.empty();
-    return {{"__typename", "CheckRun"},
-            {"name", name},
-            {"status", over ? "COMPLETED" : "IN_PROGRESS"},
-            {"conclusion", over ? json::value(conclusion) : json::value()},
-            {"startedAt", "2026-12-14T10:05:00Z"},
-            {"completedAt", over ? json::value("2026-12-14T10:06:00Z") : json::value()},
-            {"databaseId", run * 10},
-            {"checkSuite",
-             {{"app", {{"slug", "github-actions"}}},
-              {"workflowRun", {{"databaseId", run}, {"workflow", {{"name", workflow}}}}}}},
-            {"steps", {{"totalCount", 3}}}};
+    json::object of_run{{"databaseId", run}};
+    of_run["workflow"] = json::object{{"name", "ci"}, {"databaseId", workflow}};
+    return {
+        {"__typename", "CheckRun"},
+        {"name", name},
+        {"status", over ? "COMPLETED" : "IN_PROGRESS"},
+        {"conclusion", over ? json::value(conclusion) : json::value()},
+        {"startedAt", "2026-12-14T10:05:00Z"},
+        {"completedAt", over ? json::value("2026-12-14T10:06:00Z") : json::value()},
+        {"databaseId", run * 10},
+        {"checkSuite", {{"app", {{"slug", "github-actions"}}}, {"workflowRun", std::move(of_run)}}},
+        {"steps", {{"totalCount", 3}}}};
 }
 
 // A merge commit on main with these checks, main being at `tip`.
@@ -402,39 +398,41 @@ TEST_CASE("the older of two merges still reports what the newer one does not run
     Merges m;
     m.looks(1min);
     m.ready(13, kSecond, "2026-12-14T10:06:00Z");
-    m.then({job("deploy", "", 77, "ci")});
+    m.then({job("deploy", "")});
     std::size_t reminders = 0;
     SECTION("its deploy: the newer one touched other paths") {
-        m.then({job("docs", "SUCCESS", 79)}, kSecond, kSecond);
+        m.then({job("docs", "SUCCESS", 79, 6)}, kSecond, kSecond);
         reminders = 1;
     }
     SECTION("nothing: the newer one deploys as well, and that is the result that counts") {
-        m.then({job("deploy", "SUCCESS", 79, "ci")}, kSecond, kSecond);
+        m.then({job("deploy", "SUCCESS", 79)}, kSecond, kSecond);
+    }
+    SECTION("its deploy: the newer one runs that of another workflow of the same name") {
+        m.then({job("deploy", "SUCCESS", 79, 6)}, kSecond, kSecond);
+        reminders = 1;
     }
     SECTION("its deploy: the newer one runs another job of that workflow only") {
-        m.then({job("build", "SUCCESS", 79, "ci")}, kSecond, kSecond);
+        m.then({job("build", "SUCCESS", 79)}, kSecond, kSecond);
         reminders = 1;
     }
     SECTION("its deploy: the newer one skipped it") {
-        m.then({job("build", "SUCCESS", 79, "ci"), job("deploy", "SKIPPED", 79, "ci")},
-               kSecond,
-               kSecond);
+        m.then({job("build", "SUCCESS", 79), job("deploy", "SKIPPED", 79)}, kSecond, kSecond);
         reminders = 1;
     }
-    SECTION("nothing: the newer one's deploy still runs, or is still to come") {
+    SECTION("the newer one's deploy still runs, or is still to come: as it ends") {
         const std::string_view running = GENERATE("deploy", "build");
+        const std::string_view ends = GENERATE("SUCCESS", "SKIPPED");
+        CAPTURE(running, ends);
         for (int look = 0; look < 6; ++look) {
-            m.then({job(running, "", 79, "ci")}, kSecond, kSecond);
+            m.then({job(running, "", 79)}, kSecond, kSecond);
         }
-        m.then({job("build", "SUCCESS", 79, "ci"), job("deploy", "SUCCESS", 79, "ci")},
-               kSecond,
-               kSecond);
+        m.then({job("build", "SUCCESS", 79), job("deploy", ends, 79)}, kSecond, kSecond);
+        reminders = ends == "SKIPPED" ? 1 : 0;
     }
     (void)m.merge(12);
     (void)m.merge(13);
-    m.gh.reset(
-        {std::format("sha={}", kMerge)},
-        {.exit_code = 0, .out = landed({job("deploy", "FAILURE", 77, "ci")}, kSecond), .err = {}});
+    m.gh.reset({std::format("sha={}", kMerge)},
+               {.exit_code = 0, .out = landed({job("deploy", "FAILURE")}, kSecond), .err = {}});
     const auto got = m.told();
     REQUIRE(got.size() == reminders);
     if (reminders > 0) {

@@ -52,6 +52,7 @@ struct Rig {
     std::function<asio::awaitable<std::string>()> loosened{};
     std::function<asio::awaitable<std::string>()> hosts{};
     std::function<asio::awaitable<std::string>()> data{};
+    std::vector<CheckFact> checks{};
     std::vector<std::string> models_after{};
     Messages history_after{};
     std::shared_ptr<Mailbox> inbox = std::make_shared<Mailbox>();
@@ -84,6 +85,10 @@ struct Rig {
     }
 };
 
+asio::awaitable<std::vector<CheckFact>> known(std::vector<CheckFact> checks) {
+    co_return checks;
+}
+
 RunResult drive_rig(Rig& rig, std::string prompt) {
     return run_async([&](auto ex) {
         return [](auto ex2, Rig& r, std::string p) -> asio::awaitable<RunResult> {
@@ -109,6 +114,7 @@ RunResult drive_rig(Rig& rig, std::string prompt) {
             judging.loosened = r.loosened;
             judging.hosts = r.hosts;
             judging.data = r.data;
+            judging.checks = [&r] { return known(r.checks); };
             auto result = co_await drive(agent, r.goal, std::move(p), &judging, r.observer);
             r.models_after = agent.spec().models;
             r.history_after = agent.history();
@@ -802,6 +808,13 @@ lol::provider::ToolCall merges(int pr) {
     return call(std::format("m{}", pr), "pr_write", {{"action", "merge"}, {"pr", pr}});
 }
 
+// The files `command` last ran on are as they were, in a checkout that has the last merge, or not.
+void holds(Rig& rig, std::string command, bool has_merge = true) {
+    rig.checks.push_back(
+        {.command = std::move(command), .tree = CheckFact::Tree::same, .top = "/shop"});
+    rig.shell.on("git merge-base --is-ancestor", has_merge ? 0 : 1, "");
+}
+
 // A run that takes `steps`, one call each, and reports, before a judge that is always content:
 // call `proofs[i]` (from 1) proves item i.
 RunResult
@@ -814,7 +827,8 @@ land(Rig& rig, std::vector<lol::provider::ToolCall> steps, std::vector<int> proo
         const auto pr = static_cast<int>(c.args.at("pr").as_int64());
         rig.ledger.upsert(
             {.number = pr, .base = "main", .state = "merged", .gate_cmd = "bin/check"});
-        return ok(c, std::format("PR #{} merged", pr));
+        return ok(c,
+                  std::format("PR #{0} merged: merge sha {0:07x} (head 1a2b3c4 via squash)", pr));
     });
     for (auto& step : steps) {
         rig.model.push(calls({std::move(step)}));
@@ -845,14 +859,25 @@ TEST_CASE("run: a proof that a later PR can have broken is asked for again, once
     }
     SECTION("a part of the gate is not the gate") {
         steps.push_back(runs("p", "bin/check src/a.cpp"));
+        holds(rig, "bin/check src/a.cpp");
     }
-    SECTION("what passed on a checkout that nobody brought up to date has not seen the merges") {
+    SECTION("what passed on a checkout without the last merge has not seen it, pulled or not") {
+        steps.push_back(runs("u", "git pull --ff-only")); // of a feature branch
         steps.push_back(runs("g2", "bin/check"));
         steps.push_back(runs("t2", "make test"));
+        holds(rig, "bin/check", false);
+        holds(rig, "make test", false);
     }
-    SECTION("nor did it before the pull") {
+    SECTION("nor has what passed on other files, though the checkout has the merge by now") {
         steps.push_back(runs("g2", "bin/check"));
         steps.push_back(runs("u", "git switch main && git pull"));
+        holds(rig, "bin/check");
+        rig.checks.back().tree = CheckFact::Tree::changed;
+    }
+    SECTION("nor is it known of a check that ran nobody knows where") {
+        steps.push_back(runs("g2", "bin/check"));
+        holds(rig, "bin/check");
+        rig.checks.back().top.clear();
     }
     const auto result = land(rig, std::move(steps), {1, 3});
     // The agent only says that it cannot (its server is gone): the second `met` ends the run.
@@ -887,10 +912,12 @@ TEST_CASE("run: a proof that no later PR can have broken is not asked for again"
     }
     SECTION("the gate of these PRs passed after the last merge") {
         steps.push_back(runs("g", "git pull -q && bin/check 2>&1 | tail -3"));
+        holds(rig, "git pull -q && bin/check 2>&1 | tail -3");
     }
-    SECTION("the gate passed, or its own command, after a pull in a call before it") {
-        steps.push_back(runs("u", "git switch main && git pull --ff-only"));
-        steps.push_back(GENERATE(runs("g", "bin/check"), runs("t2", "make test")));
+    SECTION("its own command did, whatever brought the merge here") {
+        steps.push_back(runs("u", "git fetch -q && git reset -q --hard origin/main"));
+        steps.push_back(runs("t2", "make test"));
+        holds(rig, "make test");
     }
     SECTION("no command proved it") {
         steps.front() = call("r", "read", {{"path", "README.md"}});
@@ -920,7 +947,7 @@ TEST_CASE("run: a proof that no later PR can have broken is not asked for again"
 TEST_CASE("run: what failed behind a pipe makes no proof new again", "[agent][run][judge]") {
     // The line ends with the code of `tail`: how the check went stands in the bash tool's row.
     Rig rig;
-    const std::string proof = "git pull -q && make test 2>&1 | tail -3";
+    const std::string proof = "make test 2>&1 | tail -3";
     std::string again = proof;
     std::string codes = "[exit codes of the pipe: 2 0]";
     std::size_t verdicts = 2;
@@ -931,9 +958,10 @@ TEST_CASE("run: what failed behind a pipe makes no proof new again", "[agent][ru
         codes = "[exit codes: git 0 && bin/check 1 | tail 0]";
     }
     SECTION("none failed, and one had no need to run") {
-        codes = "[exit codes: git 0 && make 0 | tail 0 || true -]";
+        codes = "[exit codes: make 0 | tail 0 || true -]";
         verdicts = 1;
     }
+    holds(rig, again);
     int ran = 0;
     rig.tools.add("bash", [&](const auto& c, const auto&) {
         return ok(c,

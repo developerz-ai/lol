@@ -22,8 +22,10 @@
 #include <format>
 #include <iterator>
 #include <optional>
+#include <stop_token>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -411,6 +413,33 @@ TEST_CASE("transcript: a link at its name is replaced, and what it names stays a
     CHECK(k.file().contains("NEEDLE"));
     CHECK(read_file(k.dir / "history-1-worker.txt").contains("THIRD"));
     CHECK(fs::is_symlink(k.dir / ".new-1.txt"));
+}
+
+TEST_CASE("transcript: a file put in its place while it is written is never taken for it",
+          "[app][concurrency]") {
+    // Failure first: which file it is was read from its name after the rename, so a link that came
+    // in between was the subagent's own file from then on, and the next record began with its text.
+    Kept k;
+    const lol::test::TempDir users;
+    const auto notes = users / "notes.txt";
+    store::test::write_file(notes, "THE-USER'S");
+    const auto file = k.dir / "history-1-worker.txt";
+    const std::jthread linker([&](const std::stop_token& over) {
+        const auto link = users / "link";
+        while (!over.stop_requested()) {
+            std::error_code ec; // the next round tries again
+            fs::create_symlink(notes, link, ec);
+            fs::rename(link, file, ec);
+        }
+    });
+    int mixed = 0;
+    for (int i = 0; i < 1'000; ++i) {
+        REQUIRE(k.transcript.add("worker", {user("x")}, scrubber()));
+        const auto text = read_file(file); // the record, or what the link leads to
+        mixed += text.starts_with("What summaries") && text.contains("THE-USER'S") ? 1 : 0;
+    }
+    CHECK(mixed == 0);
+    CHECK(read_file(notes) == "THE-USER'S");
 }
 
 TEST_CASE("transcript: a key learned later is masked in what a subagent's file has already",

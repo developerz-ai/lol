@@ -41,7 +41,7 @@ constexpr std::string_view kContextFields = R"(
 // The workflow runs of a commit, as read_commit() reads them.
 constexpr std::string_view kSuiteFields =
     "checkSuites(first: 100) { nodes { status conclusion updatedAt workflowRun { databaseId "
-    "workflow { name } } } }";
+    "workflow { name databaseId } } } }";
 
 // The latest review of each reviewer: which bots took part, and how many heads they reviewed.
 constexpr std::string_view kReviewsFragment = R"(

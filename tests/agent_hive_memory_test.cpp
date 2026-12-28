@@ -315,6 +315,15 @@ TEST_CASE("learned block: an entry that does not fit ends its list, and no older
                                         "(2 more in that file)");
 }
 
+TEST_CASE("learned block: a snippet keeps its lines and how deep each stands", "[agent]") {
+    const Learned learned{.from = "x", .works = {"\n  deeper\nmake\n\tall\n"}};
+    CHECK(learned_block(learned, {}) == "# What this run learned already (from x)\n"
+                                        "Works:\n"
+                                        "-   deeper\n"
+                                        "  make\n"
+                                        "  \tall");
+}
+
 TEST_CASE("learned block: the file is named so that this agent opens the one it came from",
           "[agent]") {
     const Learned learned{.from = "/repo/docs/plans/101-x/status.yml", .works = {"it"}};

@@ -225,25 +225,27 @@ bool still_runs(const PrFacts& f) {
            std::ranges::contains(f.checks, CheckState::pending, &Check::state);
 }
 
-// This job, or another app's check, on a later commit; null: not there.
-const Check* same_on(const PrFacts& later, const Check& c) {
-    const auto it = std::ranges::find_if(later.checks, [&c](const Check& o) {
-        return o.app == c.app && o.workflow == c.workflow && o.name == c.name;
+// How a check of one commit stands on a later one. Another commit's paths can start other
+// workflows, and other jobs of the same one.
+enum class Again : std::uint8_t {
+    no,      // not there, or skipped: what it said of the first commit stands
+    to_come, // it runs, or its workflow does: a job that `needs` another is no check before that
+    ended,   // its result there is the one that counts
+};
+
+Again again_on(const PrFacts& later, const Check& c) {
+    const auto same = std::ranges::find_if(later.checks, [&c](const Check& o) {
+        return o.app == c.app && o.workflow_id == c.workflow_id && o.name == c.name;
     });
-    return it == later.checks.end() ? nullptr : &*it;
-}
-
-// `later` runs this as well, so its result there is the one that counts: another commit's paths
-// can start other workflows, and other jobs of the same one.
-bool runs_too(const PrFacts& later, const Check& c) {
-    const auto* same = same_on(later, c);
-    return same != nullptr && same->state != CheckState::skipped;
-}
-
-// A job that `needs` another is no check before that one is over.
-bool may_come(const PrFacts& later, const Check& c) {
-    return !c.workflow.empty() && same_on(later, c) == nullptr &&
-           std::ranges::contains(later.open_runs, c.workflow, &OpenRun::workflow);
+    if (same != later.checks.end()) {
+        return same->state == CheckState::pending   ? Again::to_come
+               : same->state == CheckState::skipped ? Again::no
+                                                    : Again::ended;
+    }
+    return c.workflow_id != 0 &&
+                   std::ranges::contains(later.open_runs, c.workflow_id, &OpenRun::workflow_id)
+               ? Again::to_come
+               : Again::no;
 }
 
 // The deploy, or the job that runs on the base branch alone: nobody asked for its result, so only
@@ -344,9 +346,9 @@ asio::awaitable<void> watch_loop(GhRunner* gh,
                     }
                     continue;
                 }
-                std::erase_if(red, [&](const Check& c) { return runs_too(later->facts, c); });
-                if (std::ranges::any_of(
-                        red, [&](const Check& c) { return may_come(later->facts, c); })) {
+                const auto again = [&](const Check& c) { return again_on(later->facts, c); };
+                std::erase_if(red, [&](const Check& c) { return again(c) == Again::ended; });
+                if (std::ranges::contains(red, Again::to_come, again)) {
                     looks.worked();
                     continue;
                 }

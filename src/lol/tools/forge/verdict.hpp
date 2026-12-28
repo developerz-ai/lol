@@ -80,6 +80,7 @@ void set_refused_apart(PrFacts& facts);
 struct OpenRun {
     std::int64_t id = 0;
     std::string workflow;
+    std::int64_t workflow_id = 0;   // Check::workflow_id
     std::optional<TimePoint> since; // when GitHub last updated it
 };
 

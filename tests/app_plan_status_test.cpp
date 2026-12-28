@@ -573,16 +573,31 @@ TEST_CASE("plan status: an entry of the learned lists loses none of what it says
   # a line for whoever reads the file
   - |2-
     "$HOME"/bin/x   # quoted
+  - |2-
+      deeper than what follows
+    make
+  - |2-
+      deeper, all of it
+  - |
+      no indicator, no YAML
+    make
   - "it runs on, and
     #212 is a part of it"
 tried_failed: [{what: build, why: "two jobs, one disk"}, [a, b], plain]
 )");
     CHECK(learned.unreadable.empty());
-    CHECK(learned.lists.works ==
-          std::vector<std::string>{"#!/bin/sh\n# one job at a time\nfor f in *; do\n"
-                                   "  make \"$f\"   # slow\n\ndone",
-                                   "\"$HOME\"/bin/x   # quoted",
-                                   "it runs on, and #212 is a part of it"});
+    constexpr std::string_view kSnippet = R"(#!/bin/sh
+# one job at a time
+for f in *; do
+  make "$f"   # slow
+
+done)";
+    CHECK(learned.lists.works == std::vector<std::string>{std::string{kSnippet},
+                                                          "\"$HOME\"/bin/x   # quoted",
+                                                          "  deeper than what follows\nmake",
+                                                          "  deeper, all of it",
+                                                          "  no indicator, no YAML\nmake",
+                                                          "it runs on, and #212 is a part of it"});
     CHECK(
         learned.lists.tried_failed ==
         std::vector<std::string>{"{what: build, why: \"two jobs, one disk\"}", "[a, b]", "plain"});

@@ -4,7 +4,6 @@
 
 #include "lol/tools/builtin.hpp"
 #include "lol/tools/forge/common.hpp"
-#include "lol/tools/forge/review_text.hpp"
 
 #include "support/tools_fakes.hpp"
 #include "support/tools_forge_fakes.hpp"
@@ -13,6 +12,7 @@
 #include <boost/json/parse.hpp>
 #include <boost/json/serialize.hpp>
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 
 #include <cstdint>
 #include <filesystem>
@@ -298,7 +298,9 @@ void commented_by(json::value& status, std::string_view app, std::string_view bo
 
 TEST_CASE("a review app out of quota is named, and is no red CI", "[tools][forge]") {
     Land f;
-    f.now(with(app_failure("revue", "Review rate limited")));
+    f.now(with(app_failure(
+        "revue",
+        GENERATE("Review rate limited", "Review limit reached", "Review limit exceeded"))));
     const auto s = f.status();
     CAPTURE(s);
     CHECK(has(s, "verdict: green"));
@@ -326,6 +328,12 @@ TEST_CASE("only a review app's own quota excuses its check", "[tools][forge]") {
         auto status = with(app_failure("revue", "Build not run: out of credits"));
         reviewed_by(status, "revue");
         f.now(status);
+    }
+    SECTION("a build that names a review's limit is a build") {
+        f.now(with(app_failure("ci", "Build failed: dependency review rate limited")));
+    }
+    SECTION("nor do more words than those of a refusal excuse it") {
+        f.now(with(app_failure("revue", "Review rate limited, 2 critical issues so far")));
     }
     SECTION("a preview is no review") {
         f.now(with(app_failure("hoster", "Deploy Preview: build quota exceeded")));
@@ -382,12 +390,4 @@ TEST_CASE("a check out of quota is no CI when it is alone", "[tools][forge]") {
     CHECK(has(f.status(), "verdict: pending"));
     f.gh.state().now = [] { return lol::test::must(forge::parse_time("2026-12-14T10:25:00Z")); };
     CHECK(has(f.status(), "verdict: stalled"));
-}
-
-TEST_CASE("out_of_quota: a limit of the bot's own, not any refusal", "[tools][forge]") {
-    CHECK(forge::out_of_quota("Review rate limited") == "review rate limited");
-    CHECK(forge::out_of_quota("Bugbot stopped. Usage limit reached").empty()); // CI says it too
-    CHECK(forge::out_of_quota("This pull request is too large to review").empty());
-    CHECK(forge::out_of_quota("Review skipped").empty());
-    CHECK(forge::out_of_quota("Found 2 issues, one of them a rate limit").empty());
 }

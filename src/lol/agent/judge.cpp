@@ -1856,6 +1856,14 @@ boost::asio::awaitable<std::string> EvidenceCollector::change_of(const std::vect
     co_return change_shown(fresh) + rest + (rest.empty() ? "" : "\n");
 }
 
+boost::asio::awaitable<bool> EvidenceCollector::has_commit(std::filesystem::path checkout,
+                                                           std::string_view commit) {
+    const auto asked = co_await shell_.run(
+        std::format("git merge-base --is-ancestor {} HEAD", shell_quote(commit)),
+        std::move(checkout));
+    co_return asked && asked->exit_code == 0;
+}
+
 boost::asio::awaitable<std::string> EvidenceCollector::diff_of(std::vector<std::string> files) {
     // Each file has its own share: one cut away would read as one that git does not have.
     const auto share = std::clamp(

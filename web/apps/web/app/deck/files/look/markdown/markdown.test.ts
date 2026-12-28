@@ -162,7 +162,7 @@ test('of many large pictures those are shown that a browser can hold', async () 
   const large = new Uint8Array(15 * 1024 * 1024);
   large.set(picture().subarray(0, 100));
   const it = await shown(
-    Array.from({ length: 12 }, (_, at) => `![${at}](p.png?${at})`).join(' ') +
+    Array.from({ length: 40 }, (_, at) => `![${at}](p.png?${at})`).join(' ') +
       ' ![too large](q.png)',
     {
       '/srv/assets/p.png': large,
@@ -180,6 +180,9 @@ test('of many large pictures those are shown that a browser can hold', async () 
   expect(it.page.textContent).toContain('11');
   it.shown.dispose();
   expect(now.urls.size).toBe(0);
+  // Once one of them had no room the others are not even asked for, but for the one beside it.
+  const first = it.asked.filter(({ path, length }) => path.endsWith('p.png') && length === 32_768);
+  expect(first.length).toBeLessThan(11);
 });
 
 test('drawings that would stop the page are their words, one by one and all together', async () => {

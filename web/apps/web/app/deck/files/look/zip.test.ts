@@ -21,9 +21,11 @@ const remarked = (zip: Uint8Array, remark: Uint8Array): Bytes => {
 
 test('what is in a zip is listed and unpacked, whatever its remark says', async () => {
   const files = { 'a.txt': 'one'.repeat(500), 'dir/größe.txt': 'two', empty: '' };
-  // The last one reads as the end of a zip with nothing in it, and more.
-  for (const remark of ['', 'a remark at the end', `PK\x05\x06${'\0'.repeat(40)}`]) {
-    const all = remarked(packed(files), bytes(remark));
+  // These read as the end of a zip with nothing in it, and as a zip.
+  const empty = `PK\x05\x06${'\0'.repeat(18)}`;
+  const remarks = ['', 'a remark at the end', `${empty} and more`, `at last ${empty}`].map(bytes);
+  for (const remark of [...remarks, packed({ other: 'zip' })]) {
+    const all = remarked(packed(files), remark);
     const { entries, more, unpack } = await openZip(here(all));
     expect(entries.map(({ name, size }) => [name, size])).toEqual([
       ['a.txt', 1500],
@@ -59,20 +61,18 @@ test('what is no zip, or half of one, is broken', async () => {
   expect(await why(openZip(here(bytes('PK and nothing else'))))).toBe('broken');
   expect(await why(openZip(here(bytes(''))))).toBe('broken');
   expect(await why(openZip(here(packed({ a: 'b' }).slice(0, -30))))).toBe('broken');
-  // A zip as the remark of a zip: its list is somewhere else, and none is not what is in there.
-  const inner = remarked(packed({ a: 'b'.repeat(99) }), packed({ c: 'd' }));
-  expect(await why(openZip(here(inner)))).toBe('broken');
+  // Its list is there, and nothing in it is an entry: that is no empty zip.
+  const lost = packed({ a: 'b' });
+  lost.fill(0, lost.length - 22 - 46 - 1, lost.length - 22);
+  expect(await why(openZip(here(lost)))).toBe('broken');
 });
 
 test('the zip handed to a library has the same files, not packed', async () => {
-  const { entries, unpack } = await openZip(
-    here(
-      zipOf([
-        ['word/document.xml', bytes('<w/>')],
-        ['größe', bytes('')],
-      ]),
-    ),
-  );
+  const all = zipOf([
+    ['word/document.xml', bytes('<w/>')],
+    ['größe', bytes('')],
+  ]);
+  const { entries, unpack } = await openZip(here(all));
   expect(entries.map(({ name, method }) => [name, method])).toEqual([
     ['word/document.xml', 0],
     ['größe', 0],
@@ -80,6 +80,13 @@ test('the zip handed to a library has the same files, not packed', async () => {
   const [entry] = entries;
   if (!entry) expect.unreachable('two were packed');
   expect(text(await unpack(entry, 100))).toBe('<w/>');
+  // Another reader looks at the sum of each, in its head and in the list: 0x197ac316 for that text.
+  const data = new DataView(all.buffer);
+  const list = data.getUint32(all.length - 22 + 16, true);
+  expect([data.getUint32(14, true), data.getUint32(list + 16, true)]).toEqual([
+    Bun.hash.crc32('<w/>'),
+    Bun.hash.crc32('<w/>'),
+  ]);
 });
 
 // Where the list begins fits into 32 bits or not; how long it is does not.

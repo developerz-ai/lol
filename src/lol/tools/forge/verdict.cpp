@@ -490,12 +490,16 @@ void drop_superseded(std::vector<Check>& checks) {
 }
 
 void set_refused_apart(PrFacts& f) {
+    // The whole title, as a review bot writes it: a build that failed for want of quota has the
+    // same words in it, and then no test ran.
+    static constexpr std::array<std::string_view, 3> kNoQuota{
+        "review rate limited", "review limit reached", "review limit exceeded"};
     for (auto& c : f.checks) {
         if (c.state != CheckState::failure || c.run_id != 0 || c.app.empty() ||
             c.app == "github-actions") {
             continue;
         }
-        if (!out_of_quota(c.title).empty()) {
+        if (std::ranges::contains(kNoQuota, lower(c.title))) {
             c.state = CheckState::refused;
         }
     }
@@ -836,9 +840,11 @@ void read_commit(const json::value& commit, PrFacts& f) {
             f.workflow_seen = true;
             const auto status = str_at(suite, {"status"});
             if (!status.empty() && status != "COMPLETED" && status != "WAITING") {
-                f.open_runs.push_back({.id = id,
-                                       .workflow = name,
-                                       .since = parse_time(str_at(suite, {"updatedAt"}))});
+                f.open_runs.push_back(
+                    {.id = id,
+                     .workflow = name,
+                     .workflow_id = int_at(suite, {"workflowRun", "workflow", "databaseId"}),
+                     .since = parse_time(str_at(suite, {"updatedAt"}))});
             }
         }
         if (str_at(suite, {"conclusion"}) == "ACTION_REQUIRED" && !name.empty() &&

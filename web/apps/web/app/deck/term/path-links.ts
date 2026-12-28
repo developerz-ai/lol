@@ -1,6 +1,6 @@
 // The paths in a terminal as links: under the pointer one is underlined when there is such a file or
 // folder, and pressed it opens. The server is asked when somebody points at a line or presses, once
-// for all that is in the line, and never for what is only printed. Loaded with the first of either.
+// for all that is in the line, and never for what is only printed.
 import { type FoundPath, MOST_FIND_PATHS } from '@web/protocol';
 import type { ILink, Terminal } from '@xterm/xterm';
 import { MOST_LETTERS, type PathSpan, pathsIn } from './paths';

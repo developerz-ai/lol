@@ -24,7 +24,8 @@ struct Standing {
     Files files{};     // changed since the check; when unknown: while it ran
     Files committed{}; // those of them HEAD has: the names of others are nobody else's to read
     std::string why{}; // unknown, and not for the files
-    bool broken_here = false; // when red: agent::CheckFact::broken
+    bool broken_here = false;    // when red: agent::CheckFact::broken
+    std::filesystem::path top{}; // agent::CheckFact::top
 };
 
 // `src/a.cpp, src/b.cpp and 3 more`
