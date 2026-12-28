@@ -604,16 +604,41 @@ TEST_CASE("app checks: the judge learns in which checkout a call ran, when it wa
     CHECK(top({in("/shop"), in("/shop")}) == "/shop");
     CHECK(top({in("/shop"), in("/other")}).empty());
     CHECK(top({}).empty());
-    const auto line = [](std::string first, std::string second) {
+    const auto line = [](std::string first, std::string second, std::string second_call = "c1") {
         const std::vector<CheckList::Check> checks{
-            {.command = "make a", .line = "make a; make b", .standing = {.top = std::move(first)}},
+            {.command = "make a",
+             .line = "make a; make b",
+             .standing = {.top = std::move(first)},
+             .call = {.agent = "main", .id = "c1"}},
             {.command = "make b",
              .line = "make a; make b",
-             .standing = {.top = std::move(second)}}};
+             .standing = {.top = std::move(second)},
+             .call = {.agent = "main", .id = std::move(second_call)}}};
         return for_judge(checks).at(0).top;
     };
     CHECK(line("/shop", "/shop") == "/shop");
     CHECK(line("/shop", "/other").empty());
+    CHECK(line("/shop", "/shop", "c2").empty()); // of two runs, each with its own files
+}
+
+TEST_CASE("app checks: the judge learns which call a check is of, and that is the newest",
+          "[app]") {
+    Rig r;
+    const auto check = [&r](std::string_view result) {
+        const auto call = r.start("bash", {{"command", "make test"}});
+        r.end(call, std::string(result));
+        return call.id;
+    };
+    const auto of = [&r] {
+        r.facts->look({});
+        return for_judge(r.facts->checks()).at(0);
+    };
+    const auto first = check("exit=0 (3 ms)");
+    CHECK(of().call == agent::CallRef{.agent = "main", .id = first});
+    CHECK(of().top == "/repo");
+    const auto second = check("exit=2 (3 ms)");
+    REQUIRE(first != second);
+    CHECK(of().call == agent::CallRef{.agent = "main", .id = second});
 }
 
 namespace {

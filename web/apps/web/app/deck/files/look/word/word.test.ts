@@ -131,7 +131,16 @@ test('only what shows something is made, with nothing on it that loads or runs',
   });
   // The library sets the address of a picture later: one from the file, and never a drawing.
   const image = make({ tagName: 'img' });
-  for (const src of [null, 'https://example.com/a.png', 'data:image/svg+xml;base64,PHN2Zz4=']) {
+  for (const src of [
+    null,
+    'https://example.com/a.png',
+    'data:image/svg+xml;base64,PHN2Zz4=',
+    // A browser drops these before it reads the rest.
+    ' data:image/svg\t+xml;base64,PHN2Zz4=',
+    'da\nta:IMAGE/s\r\nvg+xml;base64,PHN2Zz4=',
+    'data:text/html,a',
+    'data:image/png',
+  ]) {
     image.src = src;
     expect(image.attributes).toEqual({ alt: 'Picture' });
   }

@@ -1856,11 +1856,16 @@ boost::asio::awaitable<std::string> EvidenceCollector::change_of(const std::vect
     co_return change_shown(fresh) + rest + (rest.empty() ? "" : "\n");
 }
 
-boost::asio::awaitable<bool> EvidenceCollector::has_commit(std::filesystem::path checkout,
-                                                           std::string_view commit) {
-    const auto asked = co_await shell_.run(
-        std::format("git merge-base --is-ancestor {} HEAD", shell_quote(commit)),
-        std::move(checkout));
+boost::asio::awaitable<bool>
+EvidenceCollector::has_commits(std::filesystem::path checkout,
+                               const std::vector<std::string>& commits) {
+    std::string command;
+    for (const auto& commit : commits) {
+        command += std::format("{}git merge-base --is-ancestor {} HEAD",
+                               command.empty() ? "" : " && ",
+                               shell_quote(commit));
+    }
+    const auto asked = co_await shell_.run(std::move(command), std::move(checkout));
     co_return asked && asked->exit_code == 0;
 }
 

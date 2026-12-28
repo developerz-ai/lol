@@ -441,6 +441,88 @@ TEST_CASE("the older of two merges still reports what the newer one does not run
     }
 }
 
+namespace {
+
+// PR 12's merge fails `migrate` and `deploy`, each a workflow of its own (a job of one that still
+// runs can still come); PR 13's, the newer one, runs `deploy` again.
+struct TwoReds : Merges {
+    TwoReds() {
+        looks(1min);
+        ready(13, kSecond, "2026-12-14T10:06:00Z");
+        then({job("deploy", "")});
+        then({job("deploy", "", 79)}, kSecond, kSecond);
+        (void)merge(12);
+        (void)merge(13);
+        now_is(kMerge, {job("migrate", "FAILURE", 78, 6), job("deploy", "FAILURE")});
+    }
+
+    void now_is(std::string_view sha, json::array checks) {
+        gh.reset({std::format("sha={}", sha)},
+                 {.exit_code = 0, .out = landed(std::move(checks), kSecond), .err = {}});
+    }
+
+    // The reminder that comes next.
+    std::string next() {
+        REQUIRE(run_until(h.io, [&] { return !h.agent.reminders->empty(); }));
+        const auto got = h.agent.reminders->drain();
+        REQUIRE(got.size() == 1);
+        return got[0];
+    }
+};
+
+constexpr std::string_view kRed = "main is red at its merge commit 012345678: ";
+
+} // namespace
+
+TEST_CASE("what no newer commit runs again is told at once, the rest when its replacement ended",
+          "[tools][forge][concurrency]") {
+    TwoReds m;
+    const auto first = m.next();
+    CAPTURE(first);
+    CHECK(first.contains(std::format("{}migrate. ", kRed)));
+    CHECK(m.gh.state().live_waits() == 2); // the newer deploy still runs
+    SECTION("it never ran") {
+        m.now_is(kSecond, {job("build", "SUCCESS", 79), job("deploy", "SKIPPED", 79)});
+        const auto got = m.told();
+        REQUIRE(got.size() == 1);
+        CHECK(got[0].contains(std::format("{}deploy. ", kRed))); // and not `migrate` again
+    }
+    SECTION("it is green") {
+        m.now_is(kSecond, {job("deploy", "SUCCESS", 79)});
+        CHECK(m.told().empty());
+    }
+    SECTION("the older one was run again, and is green too") {
+        m.now_is(kMerge, {job("migrate", "SUCCESS", 78, 6), job("deploy", "SUCCESS")});
+        m.now_is(kSecond, {job("deploy", "SUCCESS", 79)});
+        CHECK(m.told().empty());
+    }
+}
+
+TEST_CASE("a failure held back for a newer commit is told when the watch ends before that one",
+          "[tools][forge][concurrency]") {
+    TwoReds m;
+    (void)m.next();
+    SECTION("after two hours") {
+        m.looks(10min);
+    }
+    SECTION("because GitHub cannot be read any more") {
+        m.gh.reset({std::format("sha={}", kMerge)},
+                   {.exit_code = 1, .out = "", .err = "HTTP 502: Bad Gateway"});
+    }
+    SECTION("because newer merges take its place") {
+        for (int pr = 14; pr < 16; ++pr) {
+            const std::string sha(40, static_cast<char>('a' + pr - 14));
+            m.ready(pr, sha, std::format("2026-12-14T10:{}:00Z", pr));
+            m.then({job("deploy", "")}, sha, sha);
+            (void)m.merge(pr);
+        }
+    }
+    REQUIRE(run_until(m.h.io, [&] { return !m.h.agent.reminders->empty(); }));
+    CHECK(m.h.agent.reminders->drain().front().contains(std::format("{}deploy. ", kRed)));
+    m.gh.state().stop_waits();
+    (void)m.told();
+}
+
 TEST_CASE("one commit that two branches got is watched on both", "[tools][forge][concurrency]") {
     Merges m;
     m.gh.on({"compare/release..."}, {.exit_code = 0, .out = "0\n", .err = {}});

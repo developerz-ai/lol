@@ -68,6 +68,8 @@ private:
 struct MergeWatch : WaitHandle {
     std::string base; // the branch, with its repository
     std::string sha;  // the merge commit
+    // Newer merges have its place: it still tells what it holds back, and ends.
+    std::atomic<bool> outdone = false;
 };
 
 // What does not change while a session runs: the repository a directory's remote names, its

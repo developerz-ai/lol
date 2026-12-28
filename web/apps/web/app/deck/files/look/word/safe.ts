@@ -1,6 +1,7 @@
 // The elements of a Word file as docx-preview asks for them, made one by one: only tags that show
 // something, and no property but those a table or a link needs. So nothing in a file can become a
 // script, a frame or a form, whatever is in it and whatever the library makes of it.
+import { isPicture } from '../data';
 import { because } from '../errors';
 import { plain, plainRules } from './sheet';
 
@@ -21,8 +22,6 @@ const HTML = new Set(
 const OTHER = /^http:\/\/www\.w3\.org\/(?:2000\/svg|1998\/Math\/MathML)$/;
 /** Of drawings and formulas: shapes and signs, nothing that loads or runs. */
 const SIGNS = /^(?:svg|g|rect|line|ellipse|circle|path|polyline|polygon|text|tspan|m[a-z]+|math)$/;
-/** From the file itself, and no drawing: a few lines of one can stop the page (`image/work.ts`). */
-const PICTURE = /^data:(?!image\/svg)/i;
 const NUMBERS: ReadonlySet<string> = new Set(['colSpan', 'rowSpan', 'start']);
 
 /**
@@ -76,10 +75,11 @@ export const makerFor = (picture: string, link: (address: string) => void): Make
     }
     if (tagName === 'img') {
       element.setAttribute('alt', picture);
-      // The library sets it once it has unpacked it.
+      // The library sets it once it has unpacked it. From the file itself, and no drawing: a few
+      // lines of one can stop the page (`image/work.ts`).
       Object.defineProperty(element, 'src', {
         set: (address: unknown) => {
-          if (PICTURE.test(String(address))) element.setAttribute('src', String(address));
+          if (isPicture(String(address))) element.setAttribute('src', String(address));
         },
       });
     }

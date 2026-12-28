@@ -1,11 +1,11 @@
 // What a Word file says of how it looks, as plain rules for its own pages. The library writes names of
 // fonts and styles into its CSS as the file has them, and a name can close the rule it stands in and
 // go on with others: for the place the pages stand in, or for an address that hears who reads.
+import { isPicture } from '../data';
 
 /** Elements and classes by their names, each in another one, and the sign before an item. */
 const OWN = /^(?:[\w\s.>-]|[^\0-\x7f])+(?:::?before)?$/;
-/** A picture of the file itself, for the sign of a list; no drawing, which could stop the page. */
-const IN_PLACE = /url\(\s*["']?data:(?!image\/svg)[^)\\\s]*\)/gi;
+const ADDRESS = /url\(\s*["']?([^)"'\\]*)["']?\s*\)/gi;
 const LOADS = /(?:url|src|image|image-set)\(/i;
 const STAYS: ReadonlySet<string> = new Set(['static', 'relative', 'absolute']);
 
@@ -15,7 +15,9 @@ const isPlain = (name: string, value: string): boolean => {
   // Where a browser keeps a value as it was written, a letter can be written as its number.
   const isRaw = name.startsWith('--') || value.includes('var(');
   if (value.includes('\\') && (isRaw || name !== 'content')) return false;
-  return !LOADS.test(value.replace(IN_PLACE, ''));
+  // A picture of the file itself is the sign of a list; a drawing could stop the page.
+  const others = value.replace(ADDRESS, (all, address: string) => (isPicture(address) ? '' : all));
+  return !LOADS.test(others);
 };
 
 /** For a font that is not here: of its kind, and not whatever the browser has first. */

@@ -188,8 +188,10 @@ std::optional<Repo> repo_of(std::string_view pr_url) {
 }
 
 // For the reminder: what failed, and where to read why.
-std::string
-told_red(const Merge& m, const std::string& sha, const std::vector<Check>& red, const Decision& d) {
+std::string told_red(const Merge& m,
+                     const std::string& sha,
+                     const std::vector<Check>& red,
+                     const std::string& billing) {
     constexpr std::size_t kNamed = 8;
     std::string names;
     std::string logs;
@@ -214,7 +216,7 @@ told_red(const Merge& m, const std::string& sha, const std::vector<Check>& red, 
         m.base,
         sha.substr(0, 9),
         names,
-        d.verdict == Verdict::billing ? std::format(" {}.", d.reason) : "",
+        billing.empty() ? "" : std::format(" {}.", billing),
         logs.empty() ? "" : logs + ".",
         m.base,
         m.base);
@@ -265,8 +267,20 @@ asio::awaitable<void> watch_loop(GhRunner* gh,
         Looks looks(co_await asio::this_coro::executor, watch, timing, timing.first);
         bool passed = false; // at the look before
         bool empty = merge.base_unchecked;
+        std::vector<Check> held; // red at the last look, and a newer commit may run it again
+        std::string billing;     // why, when that is it
+        std::set<std::pair<std::string, std::int64_t>> told;
+        const auto tell = [&](const std::vector<Check>& red) {
+            if (!red.empty()) {
+                notify->push(told_red(merge, sha, red, billing));
+            }
+            for (const auto& c : red) {
+                told.emplace(c.name, c.job_id);
+            }
+        };
         while (co_await looks.next()) {
-            if (gh->state().now() - merge.at > kPendingStall) {
+            if (watch->outdone || gh->state().now() - merge.at > kPendingStall) {
+                tell(held);
                 co_return;
             }
             auto landed = co_await fetch_landed(*gh, merge.repo, sha, merge.base);
@@ -276,6 +290,7 @@ asio::awaitable<void> watch_loop(GhRunner* gh,
             const auto unread = [&](const std::string& why) {
                 const auto errors = looks.failed();
                 if (errors > 0) {
+                    tell(held);
                     notify->push(std::format(
                         "the checks of PR #{} on {} after its merge could not be read {} times in "
                         "a row, and nothing watches them now; last error: {}. Look once: `gh run "
@@ -296,6 +311,7 @@ asio::awaitable<void> watch_loop(GhRunner* gh,
             }
             // A commit can be older than its merge (it sat in a queue): its checks start now.
             landed->facts.head_seen = merge.at;
+            held.clear();
             const auto& f = landed->facts;
             if (f.checks.empty() && f.open_runs.empty()) {
                 looks.worked();
@@ -322,20 +338,21 @@ asio::awaitable<void> watch_loop(GhRunner* gh,
             if (d.verdict == Verdict::stalled) {
                 co_return;
             }
-            std::vector<Check> red;
-            std::ranges::copy_if(f.checks, std::back_inserter(red), [](const Check& c) {
-                return c.state == CheckState::failure;
-            });
+            billing = d.verdict == Verdict::billing ? d.reason : "";
             const auto newer = gh->state().newer_than(*watch);
-            if (newer && gh->state().now() - newer->seen < kRegistered) {
-                looks.worked();
-                continue; // what the newer one runs too counts there, and it may still register
-            }
-            if (newer || (!landed->tip.empty() && landed->tip != sha)) {
-                // A later push cancels what still ran for this commit, and has its own checks.
-                std::erase_if(red, [](const Check& c) { return c.conclusion == "CANCELLED"; });
-            }
+            // A later push cancels what still ran for this commit, and has its own checks.
+            const bool passed_by = newer || (!landed->tip.empty() && landed->tip != sha);
+            std::vector<Check> red;
+            std::ranges::copy_if(f.checks, std::back_inserter(red), [&](const Check& c) {
+                return c.state == CheckState::failure && !told.contains({c.name, c.job_id}) &&
+                       !(passed_by && c.conclusion == "CANCELLED");
+            });
             if (newer && !red.empty()) {
+                held = red; // until the newer one is known to run it, or not
+                if (gh->state().now() - newer->seen < kRegistered) {
+                    looks.worked();
+                    continue;
+                }
                 const auto later = co_await fetch_landed(*gh, merge.repo, newer->sha, merge.base);
                 if (watch->stop) {
                     co_return;
@@ -346,19 +363,15 @@ asio::awaitable<void> watch_loop(GhRunner* gh,
                     }
                     continue;
                 }
-                const auto again = [&](const Check& c) { return again_on(later->facts, c); };
-                std::erase_if(red, [&](const Check& c) { return again(c) == Again::ended; });
-                if (std::ranges::contains(red, Again::to_come, again)) {
-                    looks.worked();
-                    continue;
-                }
+                const auto stands = [&](Again how) {
+                    return [&, how](const Check& c) { return again_on(later->facts, c) != how; };
+                };
+                std::erase_if(held, stands(Again::to_come));
+                std::erase_if(red, stands(Again::no));
             }
             looks.worked();
-            if (!red.empty()) {
-                notify->push(told_red(merge, sha, red, d));
-                co_return;
-            }
-            if (!still_runs(f)) {
+            tell(red);
+            if (held.empty() && (!told.empty() || !still_runs(f))) {
                 co_return;
             }
         }

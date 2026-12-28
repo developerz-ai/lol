@@ -447,8 +447,9 @@ constexpr std::string_view kOldProofs = "These proofs are older than the last me
 // after them all, as long as it is one of `saw_last` (saw_last_merge()). Only commands: what a
 // page, a file or GitHub (`gh`) showed is no check that a merge turns red. And only this run's: the
 // log keeps those of the session's goals before it.
-std::optional<std::string>
-old_proofs(const CommandLog& log, std::vector<PrEntry> prs, const std::set<std::string>& saw_last) {
+std::optional<std::string> old_proofs(const CommandLog& log,
+                                      std::vector<PrEntry> prs,
+                                      const std::set<std::uint64_t>& saw_last) {
     std::erase_if(prs, [](const PrEntry& pr) { return pr.state != "merged"; });
     const auto merges_since = [&prs](std::chrono::steady_clock::time_point at) {
         return std::ranges::count_if(prs, [at](const PrEntry& pr) { return pr.merged_here >= at; });
@@ -463,7 +464,7 @@ old_proofs(const CommandLog& log, std::vector<PrEntry> prs, const std::set<std::
     }
     for (const auto& call : log.last(CommandLog::kRecordsKept)) {
         const auto merges = merges_since(call.at);
-        if (merges >= 2 || !passed(call) || (merges == 0 && !saw_last.contains(call.command))) {
+        if (merges >= 2 || !passed(call) || (merges == 0 && !saw_last.contains(call.seq))) {
             continue;
         }
         if (merges == 0 && std::ranges::any_of(prs, [&](const PrEntry& pr) {
@@ -494,42 +495,65 @@ old_proofs(const CommandLog& log, std::vector<PrEntry> prs, const std::set<std::
                        base.empty() ? "the default branch" : base);
 }
 
-// GitHub merges, and not this checkout, so a check that ran later need not have seen it. These
-// commands did: what they last ran on is what their checkout holds now, and that has the commit of
-// the last merge. One of which that is not known costs a round, and never hides an old proof.
-boost::asio::awaitable<std::set<std::string>> saw_last_merge(EvidenceCollector& git,
-                                                             const CommandLog& log,
-                                                             const std::vector<PrEntry>& prs,
-                                                             const std::vector<CheckFact>& checks) {
-    std::set<std::string> out;
-    const auto last = std::ranges::max_element(prs, {}, &PrEntry::merged_here);
-    if (last == prs.end()) {
-        co_return out;
-    }
-    const auto merged = std::format("PR #{} merged", last->number);
+// The commit that merging `pr` made, as the call that merged it was told; empty: not known.
+std::string merge_commit(const std::vector<CommandRecord>& calls, int pr) {
+    const auto merged = std::format("PR #{} merged", pr);
     constexpr std::string_view kSha = ": merge sha ";
     std::string sha;
-    for (const auto& call : log.last(CommandLog::kRecordsKept)) {
+    for (const auto& call : calls) {
         const auto at = call.output.find(kSha);
         if (call.tool == "pr_write" && call.output.starts_with(merged) && at != call.output.npos) {
             const auto from = at + kSha.size();
             sha = call.output.substr(from, call.output.find(' ', from) - from);
         }
     }
-    if (sha.empty() || sha.find_first_not_of("0123456789abcdef") != sha.npos) {
-        co_return out; // merged elsewhere, or GitHub did not say
+    return sha.find_first_not_of("0123456789abcdef") == sha.npos ? sha : std::string();
+}
+
+// GitHub merges, and not this checkout, so a check that ran later need not have seen it. These
+// calls (CommandRecord::seq) did: the files each ran on are what its checkout holds now, and that
+// has the last merge into each branch. One of which that is not known costs a round, and never
+// hides an old proof.
+boost::asio::awaitable<std::set<std::uint64_t>>
+saw_last_merge(EvidenceCollector& git,
+               const CommandLog& log,
+               const std::vector<PrEntry>& prs,
+               const std::vector<CheckFact>& checks) {
+    std::map<std::string, PrEntry> last; // by branch: it holds the ones before it there
+    for (const auto& pr : prs) {
+        // One from before this lol began came before all it ran.
+        if (pr.state == "merged" && pr.merged_here > last[pr.base].merged_here) {
+            last[pr.base] = pr;
+        }
+    }
+    const auto calls = log.last(CommandLog::kRecordsKept);
+    std::set<std::uint64_t> out;
+    std::vector<std::string> commits;
+    for (const auto& [base, pr] : last) {
+        if (pr.number == 0) {
+            continue;
+        }
+        commits.push_back(merge_commit(calls, pr.number));
+        if (commits.back().empty()) {
+            co_return out; // merged elsewhere, or GitHub did not say
+        }
     }
     std::map<std::filesystem::path, bool> has;
     for (const auto& check : checks) {
-        if (check.tree != CheckFact::Tree::same || check.top.empty()) {
+        const auto call =
+            std::ranges::find_if(calls.rbegin(), calls.rend(), [&check](const CommandRecord& c) {
+                return CallRef{.agent = c.agent, .id = c.id} == check.call;
+            });
+        if (check.tree != CheckFact::Tree::same || check.top.empty() || commits.empty() ||
+            call == calls.rend() || call->command != check.command) {
             continue;
         }
         const auto [it, first] = has.try_emplace(check.top, false);
         if (first) {
-            it->second = co_await git.has_commit(check.top, sha);
+            it->second = co_await git.has_commits(check.top, commits);
         }
         if (it->second) {
-            out.insert(check.command);
+            out.insert(call->seq);
         }
     }
     co_return out;
@@ -777,7 +801,7 @@ drive(Agent& agent, Goal& goal, std::string prompt, Judging* judging, Observer& 
                 if (agent.cancelled()) {
                     co_return cancelled();
                 }
-                old = old_proofs(judging->commands, prs, saw.value_or(std::set<std::string>{}));
+                old = old_proofs(judging->commands, prs, saw.value_or(std::set<std::uint64_t>{}));
             }
         }
         if (verdict.met && !old) {

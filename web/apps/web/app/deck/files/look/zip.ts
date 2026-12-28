@@ -56,7 +56,8 @@ interface List {
 
 const listOf = async (source: Parts): Promise<List> => {
   const size = await source.size();
-  const from = Math.max(0, size - END_LENGTH - MOST_REMARK);
+  // Before the last record of a large one stands where its numbers are.
+  const from = Math.max(0, size - END64_PLACE_LENGTH - END_LENGTH - MOST_REMARK);
   const tail = await source.read(from, size - from);
   const data = view(tail);
   for (let end = tail.length - END_LENGTH; end >= 0; end -= 1) {

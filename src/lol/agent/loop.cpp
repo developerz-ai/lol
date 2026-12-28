@@ -1077,7 +1077,8 @@ void Agent::record_call(const provider::ToolCall& call,
         // A command that went to the background has no exit code yet.
         .tool = bash && !code ? std::string("bash (no exit code)") : tool,
         .output = std::move(output),
-        .result = fnv1a(text.substr(timed))});
+        .result = fnv1a(text.substr(timed)),
+        .id = call.id});
 }
 
 asio::awaitable<CallOutcome> Agent::run_one(const provider::ToolCall& call, std::size_t same_tool) {

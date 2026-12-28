@@ -1,8 +1,8 @@
 // How much there is to draw in a drawing, counted before the browser gets it. A shape in it can be
 // drawn once more by its name, and so can those that do: a few lines are a billion shapes then. They
 // are made on the thread of the page, and nothing stops that but closing the tab.
-import { dataIn } from '../data';
-import { HIDDEN, isHidden, named, namesIn, type Paint, type Said, saidIn } from './paints';
+import { dataIn, dataType, isPicture } from '../data';
+import { HIDDEN, named, namesIn, type Paint, type Said, saidIn } from './paints';
 
 /** One is a shape drawn once, some 8 µs on a fast machine: all of it is about two seconds. */
 export const MOST_WORK = 200_000;
@@ -21,8 +21,7 @@ const NO_WORDS = /^(?:style|script|metadata)$/;
 const [DEEPEST, MOST_INSIDE] = [200, 3];
 /** What one of these names is drawn in its place. */
 const COPIES = /^(?:use|feImage|pattern|filter)$/;
-const LEADS = /^(?:(?:xlink:)?href|src|srcset)$/;
-const DRAWING = /^\s*data:\s*image\/svg/i;
+const LEADS = /^(?:(?:xlink:)?href|src|poster|data)$/;
 
 interface Weight {
   /** Elements that are drawn where they stand. */
@@ -49,7 +48,7 @@ const isFull = (text: string): boolean => {
 /** The drawing in an address, '' for what the browser cannot read either. */
 const insideOf = (address: string): string => {
   try {
-    return new TextDecoder().decode(dataIn(address.split('#', 1)[0] ?? '').bytes);
+    return new TextDecoder().decode(dataIn(address));
   } catch {
     return '';
   }
@@ -81,18 +80,19 @@ class Count {
     const paints = [...this.#said.of(el)];
     for (const { name, value } of el.attributes) {
       extra(value.length / LETTERS, this.#corners(name, value));
-      if (name === 'href' || name === 'xlink:href') paints.push(['href', value]);
+      if (LEADS.test(name)) paints.push(['href', value]);
       else paints.push(...this.#said.here(el, name, value));
-      if (DRAWING.test(value.replace(/[\t\n\r]/g, ''))) extra(this.#drawing(value));
-      else if (LEADS.test(name) && isHidden(value)) return ENDLESS;
+      // Several, and one of them is taken.
+      if (name === 'srcset' && /data:/i.test(value.replace(/\s+/g, ''))) return ENDLESS;
     }
     for (const child of el.childNodes) {
       if (child.nodeType === 1) parts.push(this.weigh(child as Element, deep + 1));
       else extra((child.nodeValue?.length ?? 0) / (NO_WORDS.test(el.localName) ? LETTERS : WORDS));
     }
     for (const [name, value] of paints) {
-      if (name !== 'href' || !COPIES.test(el.localName)) continue;
-      const other = named(this.#page, value);
+      if (name !== 'href') continue;
+      extra(this.#inPlace(value));
+      const other = COPIES.test(el.localName) ? named(this.#page, value) : null;
       if (other === null) continue;
       const { own, copied, more, corners } = this.weigh(other, deep + 1);
       parts.push({ own: 0, copied: own + copied, more, corners });
@@ -114,7 +114,11 @@ class Count {
     return value.match(/\d*\.?\d+/g)?.length ?? 0;
   }
 
-  #drawing(address: string): number {
+  /** What an address takes that is itself a file. */
+  #inPlace(address: string): number {
+    const type = dataType(address);
+    if (type === undefined || isPicture(address)) return 0;
+    if (type !== 'image/svg+xml') return Infinity;
     const known = this.#drawings.get(address) ?? countIn(insideOf(address), this.#inside + 1);
     this.#drawings.set(address, known);
     return known;
@@ -178,7 +182,7 @@ const countIn = (drawing: string, inside: number): number => {
   const page = new DOMParser().parseFromString(drawing, 'image/svg+xml');
   // `<?xml-stylesheet href="data:…"?>`
   for (const { nodeType, nodeValue } of page.childNodes) {
-    if (nodeType === 7 && /data:|&/i.test(nodeValue ?? '')) return Infinity;
+    if (nodeType === 7 && /data:|&/i.test(nodeValue?.replace(/\s+/g, '') ?? '')) return Infinity;
   }
   const all = [...page.querySelectorAll('*')];
   const said = saidIn(page, all);

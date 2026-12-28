@@ -1,5 +1,6 @@
 // What an element of a drawing is painted with by name, wherever that is said: in the element, in a
 // style sheet of the drawing, or in what changes the element while somebody looks at it.
+import { dataType, isPicture } from '../data';
 
 /** `['fill', 'url("#hills")']` */
 export type Paint = readonly [property: string, value: string];
@@ -24,17 +25,23 @@ const PAINTS: ReadonlySet<string> = new Set([
 const MOST_PAIRS = 2e7;
 const MOST_FOUND = 200_000;
 /** A sheet on the net is not loaded for a picture; one that is written into its address is. */
-const IMPORT = /@(?:\\|import(?!\s*(?:url\(\s*)?["']?https?:))|data:\s*text\/css/i;
-const NAMES = /url\(|\\/i;
+const IMPORT = /@import(?!\s*(?:url\(\s*)?["']?https?:)/i;
+/** Signs that no key has, in what is only words. */
+const WORDS = /^\s*(?:content|font-family)\s*:[^(]*$/i;
+const FONT = /^(?:font\/|application\/(?:x-)?font|application\/octet-stream$)/;
 
-/** Whether some CSS leads to a name that cannot be seen in it: handed on, or spelled by numbers. */
+/**
+ * Whether some CSS leads to something that cannot be seen in it: to a name that is handed on or
+ * spelled by numbers, or to a file in an address that is neither a picture nor a font.
+ */
 export const isHidden = (css: string): boolean =>
   IMPORT.test(css) ||
-  /data:\s*image\/svg/i.test(css) ||
+  [...css.replace(/\s+/g, '').matchAll(/data:[^,;]*/gi)].some(
+    ([head]) => !isPicture(`${head},`) && !FONT.test(dataType(`${head},`) ?? ''),
+  ) ||
   css.split(/[;{}]/).some((part) => {
-    if (!NAMES.test(part)) return false;
-    const property = part.slice(0, part.indexOf(':') + 1);
-    return property.includes('\\') || /(?:^|[\s/])--|var\(/i.test(part);
+    if (part.includes('\\')) return !WORDS.test(part);
+    return /url\(/i.test(part) && /(?:^|[\s/])--|var\(/i.test(part);
   });
 
 const paintsIn = (style: CSSStyleDeclaration | undefined): readonly Paint[] =>

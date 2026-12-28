@@ -41,6 +41,8 @@ test('no address is loaded for it and nothing stays in its place while it is scr
     'content: var(--a) u\\72l(https://example.com/a.png)',
     'background-image: url("data:image/svg+xml;base64,PHN2Zz4=")',
     '--docx-rid1: url(data:image/s\tvg+xml;base64,PHN2Zz4=)',
+    'background-image: url("data:image/svg\t+xml;base64,PHN2Zz4=")',
+    'background-image: url("d\tata:text/html,a")',
     'position: fixed',
     'position: sticky',
     'position: var(--a)',
@@ -48,7 +50,7 @@ test('no address is loaded for it and nothing stays in its place while it is scr
     expect(told(css)).toBe('');
   }
   // A picture of the file itself, for the sign of a list.
-  const own = '--docx-rid1: url(data:application/octet-stream;base64,AA==);';
+  const own = '--docx-rid1: url(data:image/png;base64,AA==);';
   expect(told(own)).toBe(own);
   expect(told('position: relative; color: red')).toBe('position: relative; color: red;');
 });

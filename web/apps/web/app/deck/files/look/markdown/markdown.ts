@@ -24,6 +24,8 @@ type Child = Node | string;
 const MOST_PICTURE = 16 * 1024 * 1024;
 /** Of all that were near: each is kept until the window is closed. */
 const MOST_PICTURES = 128 * 1024 * 1024;
+/** So many may be too large for what is left of that; after them no other is asked for. */
+const MOST_MISSES = 10;
 /** Asked for before it is seen. */
 const NEAR = '600px 0px';
 const COPIED_MS = 2000;
@@ -243,7 +245,8 @@ export const markdown: Viewer = async (stage) => {
   let work = MOST_WORK;
   /** The same for the bytes of all of its pictures. */
   let room = MOST_PICTURES;
-  /** Two at a time, so that the others are not asked for when these leave no room. */
+  let misses = MOST_MISSES;
+  /** Two at a time, so that the others are not asked for after so many misses. */
   const turns = new Lane();
   const drawn = async (from: Source): Promise<Address> => {
     if (work < 0) throw because('tooMuch');
@@ -255,10 +258,12 @@ export const markdown: Viewer = async (stage) => {
   const show = async (image: HTMLImageElement, path: string): Promise<void> => {
     const from = source.at(path);
     try {
-      const size = room === 0 ? 0 : await from.size();
-      const isLarge = size > MOST_PICTURE;
-      if (!isLarge && size > room) room = 0;
-      if (isLarge || room === 0) throw because('tooMuch');
+      if (misses === 0) throw because('tooMuch');
+      const size = await from.size();
+      if (size > Math.min(MOST_PICTURE, room)) {
+        misses = Math.max(0, misses - 1);
+        throw because('tooMuch');
+      }
       room -= size;
       const { src, letGo: end } = await (/\.svg$/i.test(path)
         ? drawn(from)

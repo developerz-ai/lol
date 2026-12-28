@@ -1,6 +1,6 @@
 // What a glTF needs beside itself. Its files stand next to it on the server and come from there; an
 // address on the net is never followed, or a model could tell its maker who looks at it.
-import { dataIn, isData } from '../data';
+import { dataIn, dataType, isPicture } from '../data';
 import { because, toldIn } from '../errors';
 import type { Bytes, Source } from '../source';
 
@@ -20,8 +20,6 @@ const PACKED = new Set(['KHR_draco_mesh_compression', 'KHR_texture_basisu']);
 /** Of all of them together. */
 const MOST_BESIDE = 256 * 1024 * 1024;
 const MOST_FILES = 200;
-/** What a picture on a model may be; whatever else is called one is only bytes. */
-const PICTURE = /^image\/(?:png|jpeg|webp|avif)$/;
 
 export const readGltf = (bytes: Bytes): Gltf => {
   const data = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
@@ -57,9 +55,10 @@ export const loadBeside = async (gltf: Gltf, source: Source): Promise<Beside> =>
   let left = MOST_BESIDE;
   const load = async (named: Named, isNeeded: boolean): Promise<void> => {
     const { uri: address = '' } = named;
-    if (isData(address) && !urls.has(address)) {
-      const { type, bytes } = dataIn(address);
-      const blob = new Blob([bytes], { type: PICTURE.test(type) ? type : '' });
+    const type = dataType(address);
+    if (type !== undefined && !urls.has(address)) {
+      // Whatever else is called a picture is only bytes.
+      const blob = new Blob([dataIn(address)], { type: isPicture(address) ? type : '' });
       urls.set(address, URL.createObjectURL(blob));
     }
     const uri = nameIn(named);

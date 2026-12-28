@@ -65,6 +65,21 @@ test('a few lines that are a billion shapes are refused, by whatever name they a
   expect(isRefused(`<image href="data:image/svg+xml,${encodeURIComponent(svg(uses))}"/>`)).toBe(
     true,
   );
+  // Spelled as a browser reads it, and one that is brought later.
+  const bomb = `<svg xmlns="http://www.w3.org/2000/svg">${uses}</svg>`;
+  for (const address of [
+    `da\tta:image/s\tvg+xml;bas\te64,${btoa(bomb)}`,
+    `data:image/svg+xml,${encodeURIComponent(bomb).replace('%3Cuse', '%3Cu\tse')}`,
+  ]) {
+    expect(isRefused(`<image xlink:href="${address}"/>`)).toBe(true);
+    expect(
+      isRefused(
+        `<image><set attributeName="href" values="a.png;${address.replace(';', '&')}"/></image>`,
+      ),
+    ).toBe(true);
+  }
+  expect(isRefused('<image href="data:image/png;base64,AA"/>')).toBe(false);
+  expect(isRefused('<image href="data:text/c\tss,a"/>')).toBe(true);
   const line = Array.from({ length: 1000 }, (_, at) =>
     group(`c${at + 1}`, `<use href="#c${at}"/>`),
   );
@@ -123,6 +138,9 @@ test('a name counts wherever it is said, and where it is hidden the drawing is r
     'g:is(g) { mask: url(#m); }',
     '@import "data:text/css,x";',
     'g { mask: url(data:image/svg+xml,x); }',
+    'g { mask: url("d\tata:image/s\tvg+xml,x"); }',
+    'g { mask: url(d\\61ta:image/svg+xml,x); }',
+    '@import url("data:text/c\tss,x");',
   ]) {
     expect([css, isBad(css)]).toEqual([css, true]);
   }
@@ -142,7 +160,10 @@ test('a name counts wherever it is said, and where it is hidden the drawing is r
   expect(isRefused(`<use id="u"/><animate href="#u" attributeName="class" to="b"/>`)).toBe(true);
   expect(isRefused(`<image srcset="a.png, data:image/svg+xml,x"/>`)).toBe(true);
   expect(workIn(`<?xml-stylesheet href="data:text/css,x"?>${svg('')}`)).toBe(Infinity);
+  expect(workIn(`<?xml-stylesheet href="da\tta:text/css,x"?>${svg('')}`)).toBe(Infinity);
   expect(workIn(`<?xml-stylesheet href="style.css"?>${svg('')}`)).toBeLessThan(10);
+  const font = '@font-face { font-family: "\\5FAE"; src: url(data:font/woff2;base64,AA); }';
+  expect(isBad(`${font} .b::before { content: "\\201C"; }`)).toBe(false);
 });
 
 test('one that is too long to be read is not read, and a broken one is left to the browser', () => {

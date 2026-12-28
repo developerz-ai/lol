@@ -89,9 +89,14 @@ test('the zip handed to a library has the same files, not packed', async () => {
   ]);
 });
 
-// Where the list begins fits into 32 bits or not; how long it is does not.
-for (const listAt of [11e9, 3e9])
-  test(`in a large zip what does not fit stands elsewhere: ${listAt}`, async () => {
+// Where the list begins fits into 32 bits or not; how long it is does not. The last one has the longest
+// remark there can be, and says before it where its numbers are.
+for (const [listAt, remark] of [
+  [11e9, 0],
+  [3e9, 0],
+  [11e9, 65_535],
+] as const) {
+  test(`in a large zip what does not fit stands elsewhere: ${listAt}, ${remark}`, async () => {
     // One entry of five gigabytes at the sixth one, and the list where no 32 bits reach.
     const name = bytes('big.iso');
     const list = new Uint8Array(46 + name.length + 28);
@@ -118,7 +123,8 @@ for (const listAt of [11e9, 3e9])
     last.setUint32(20, 0x06054b50, true);
     last.setUint32(32, 0xffffffff, true);
     last.setUint32(36, Math.min(listAt, 0xffffffff), true);
-    const known = Buffer.concat([list, end64, end]);
+    last.setUint16(40, remark, true);
+    const known = Buffer.concat([list, end64, end, new Uint8Array(remark)]);
     // Of the eleven gigabytes before it nothing but zeros is there.
     const { entries } = await openZip({
       size: async () => listAt + known.length,
@@ -127,3 +133,4 @@ for (const listAt of [11e9, 3e9])
     });
     expect(entries).toEqual([{ name: 'big.iso', size: 5e9, packed: 4.9e9, method: 8, at: 6e9 }]);
   });
+}

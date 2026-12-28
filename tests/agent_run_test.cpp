@@ -808,11 +808,14 @@ lol::provider::ToolCall merges(int pr) {
     return call(std::format("m{}", pr), "pr_write", {{"action", "merge"}, {"pr", pr}});
 }
 
-// The files `command` last ran on are as they were, in a checkout that has the last merge, or not.
-void holds(Rig& rig, std::string command, bool has_merge = true) {
-    rig.checks.push_back(
-        {.command = std::move(command), .tree = CheckFact::Tree::same, .top = "/shop"});
-    rig.shell.on("git merge-base --is-ancestor", has_merge ? 0 : 1, "");
+// The files that main's call `id`, the newest of `command`, ran on are as they were, in a checkout
+// that has the merges, or not.
+void holds(Rig& rig, std::string id, std::string command, bool has_merges = true) {
+    rig.checks.push_back({.command = std::move(command),
+                          .tree = CheckFact::Tree::same,
+                          .top = "/shop",
+                          .call = {.agent = "main", .id = std::move(id)}});
+    rig.shell.on("git merge-base --is-ancestor", has_merges ? 0 : 1, "");
 }
 
 // A run that takes `steps`, one call each, and reports, before a judge that is always content:
@@ -825,8 +828,10 @@ land(Rig& rig, std::vector<lol::provider::ToolCall> steps, std::vector<int> proo
     rig.tools.add("read", [](const auto& c, const auto&) { return ok(c, "it resumes"); });
     rig.tools.add("pr_write", [&rig](const auto& c, const auto&) {
         const auto pr = static_cast<int>(c.args.at("pr").as_int64());
-        rig.ledger.upsert(
-            {.number = pr, .base = "main", .state = "merged", .gate_cmd = "bin/check"});
+        rig.ledger.upsert({.number = pr,
+                           .base = rig.ledger.find(pr).value_or(PrEntry{.base = "main"}).base,
+                           .state = "merged",
+                           .gate_cmd = "bin/check"});
         return ok(c,
                   std::format("PR #{0} merged: merge sha {0:07x} (head 1a2b3c4 via squash)", pr));
     });
@@ -859,25 +864,39 @@ TEST_CASE("run: a proof that a later PR can have broken is asked for again, once
     }
     SECTION("a part of the gate is not the gate") {
         steps.push_back(runs("p", "bin/check src/a.cpp"));
-        holds(rig, "bin/check src/a.cpp");
+        holds(rig, "p", "bin/check src/a.cpp");
     }
     SECTION("what passed on a checkout without the last merge has not seen it, pulled or not") {
         steps.push_back(runs("u", "git pull --ff-only")); // of a feature branch
         steps.push_back(runs("g2", "bin/check"));
         steps.push_back(runs("t2", "make test"));
-        holds(rig, "bin/check", false);
-        holds(rig, "make test", false);
+        holds(rig, "g2", "bin/check", false);
+        holds(rig, "t2", "make test", false);
     }
     SECTION("nor has what passed on other files, though the checkout has the merge by now") {
         steps.push_back(runs("g2", "bin/check"));
         steps.push_back(runs("u", "git switch main && git pull"));
-        holds(rig, "bin/check");
+        holds(rig, "g2", "bin/check");
         rig.checks.back().tree = CheckFact::Tree::changed;
     }
     SECTION("nor is it known of a check that ran nobody knows where") {
         steps.push_back(runs("g2", "bin/check"));
-        holds(rig, "bin/check");
+        holds(rig, "g2", "bin/check");
         rig.checks.back().top.clear();
+    }
+    SECTION("nor does a red run on the merged files stand for the pass before it on old ones") {
+        steps.push_back(runs("g2", "bin/check"));
+        steps.push_back(runs("u", "git switch main && git pull"));
+        steps.push_back(runs("g3", "bin/check"));
+        rig.tools.add("bash", [](const auto& c, const auto&) {
+            return ok(c, std::format("exit={} (1 ms)\n", c.id == "g3" ? 2 : 0));
+        });
+        holds(rig, "g3", "bin/check");
+    }
+    SECTION("nor a worker's run of the same line for main's") {
+        steps.push_back(runs("g2", "bin/check"));
+        holds(rig, "g2", "bin/check");
+        rig.checks.back().call.agent = "worker:a";
     }
     const auto result = land(rig, std::move(steps), {1, 3});
     // The agent only says that it cannot (its server is gone): the second `met` ends the run.
@@ -912,12 +931,17 @@ TEST_CASE("run: a proof that no later PR can have broken is not asked for again"
     }
     SECTION("the gate of these PRs passed after the last merge") {
         steps.push_back(runs("g", "git pull -q && bin/check 2>&1 | tail -3"));
-        holds(rig, "git pull -q && bin/check 2>&1 | tail -3");
+        holds(rig, "g", "git pull -q && bin/check 2>&1 | tail -3");
     }
     SECTION("its own command did, whatever brought the merge here") {
         steps.push_back(runs("u", "git fetch -q && git reset -q --hard origin/main"));
         steps.push_back(runs("t2", "make test"));
-        holds(rig, "make test");
+        holds(rig, "t2", "make test");
+    }
+    SECTION("the two went into two branches, and it ran on both") {
+        rig.ledger.upsert({.number = 7, .base = "release"});
+        steps.push_back(runs("g", "bin/check"));
+        holds(rig, "g", "bin/check");
     }
     SECTION("no command proved it") {
         steps.front() = call("r", "read", {{"path", "README.md"}});
@@ -944,6 +968,21 @@ TEST_CASE("run: a proof that no later PR can have broken is not asked for again"
     CHECK(result.verdicts.size() == 1);
 }
 
+TEST_CASE("run: the last merge into each branch has to be in the checkout of a later check",
+          "[agent][run][judge]") {
+    // The newest merge of all does not hold what went into another branch.
+    Rig rig;
+    rig.ledger.upsert({.number = 7, .base = "release"});
+    holds(rig, "g", "bin/check");
+    (void)land(rig, {runs("t", "make test"), merges(7), merges(9), runs("g", "bin/check")});
+    const auto asked = rig.shell.commands();
+    const auto git = std::ranges::find_if(
+        asked, [](const std::string& c) { return c.starts_with("git merge-base"); });
+    REQUIRE(git != asked.end());
+    CHECK(git->contains("'0000007'"));
+    CHECK(git->contains("'0000009'"));
+}
+
 TEST_CASE("run: what failed behind a pipe makes no proof new again", "[agent][run][judge]") {
     // The line ends with the code of `tail`: how the check went stands in the bash tool's row.
     Rig rig;
@@ -961,7 +1000,7 @@ TEST_CASE("run: what failed behind a pipe makes no proof new again", "[agent][ru
         codes = "[exit codes: make 0 | tail 0 || true -]";
         verdicts = 1;
     }
-    holds(rig, again);
+    holds(rig, "a", again);
     int ran = 0;
     rig.tools.add("bash", [&](const auto& c, const auto&) {
         return ok(c,

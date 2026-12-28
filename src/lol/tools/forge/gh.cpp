@@ -197,10 +197,10 @@ ForgeState::add_watch(std::string base, Landing landing, std::shared_ptr<void> h
             });
             watch->hold(std::move(held));
         }
-        const auto live = [](const auto& w) { return !w->stop; };
+        const auto live = [](const auto& w) { return !w->stop && !w->outdone; };
         if (std::ranges::count_if(watches_, live) >= kMostWatches) {
             const auto oldest = *std::ranges::find_if(watches_, live);
-            oldest->stop = true;
+            oldest->outdone = true;
             taken_over.push_back(oldest);
         }
         watches_.push_back(watch);
