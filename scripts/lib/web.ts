@@ -137,8 +137,8 @@ interface VerifyStep {
 
 /** The last lines of a red step's own output that are shown. */
 const OUTPUT_LINES = 40;
-/** Of one failing test: so many from its message on, the source above it, and the last ones. */
-const FROM_MESSAGE = 30;
+/** Of one failing test: so many from a message on, the source above it, and the last ones. */
+const FROM_MESSAGE = 20;
 const SOURCE = 8;
 const LAST = 10;
 /** How bun begins the message: `error: expect(received)…`, `TypeError: …`. */
@@ -162,10 +162,12 @@ const shownOf = (output: string): readonly string[] => {
     if (!RESULT.test(line)) continue;
     if (line.startsWith('(fail) ') && at > from && failures < FAILURES) {
       failures += 1;
-      const message = lines.findIndex((each, i) => i >= from && i < at && MESSAGE.test(each));
-      const begin = Math.max(from, message < 0 ? at - FROM_MESSAGE : message - SOURCE);
-      for (let i = begin; i <= at; i += 1) {
-        if (i < Math.max(begin, message) + FROM_MESSAGE || i > at - LAST) kept.add(i);
+      // The first and the last: what the test logs, or the text it compares, may look like one.
+      const said = lines.slice(from, at).flatMap((each, i) => (MESSAGE.test(each) ? from + i : []));
+      const begins = [said.at(0), said.at(-1), at - LAST].filter((each) => each !== undefined);
+      for (const begin of begins) {
+        const end = Math.min(at, begin + FROM_MESSAGE);
+        for (let i = Math.max(from, begin - SOURCE); i <= end; i += 1) kept.add(i);
       }
     }
     from = at + 1;
