@@ -27,6 +27,7 @@
 | L18 | deck | the files window forgets the open file when it is closed (owner, 2026-12-28) | it comes back as it was left: file, line, folders, for each terminal |
 | L19 | views | the files window shows text and nothing else (owner, 2026-12-28) | images, PDF, Word, 3D, video and sound, each viewer loaded when such a file is opened |
 | L20 | proof | what changed in a version is told three times: the upgrade page, the release notes, the site (owner, 2026-12-28: "CHANGELOG.md becomes the index for docs/changelog/*.md") | one file per version in `docs/changelog/`, `CHANGELOG.md` is the index, release notes and site are made from them |
+| L21 | captcha | robots can start a sign-in at the hub (owner, 2026-12-28: "add captcha to login with gh", hCaptcha) | with its two keys set, a sign-in starts after hCaptcha, loaded on the press and allowed on the sign-in page alone; without them nothing changes; an outage of hCaptcha locks nobody out |
 
 ## Seats
 A seat's files are its lock. `docs/idea/` is the coordinator's: a seat hands over the text and where it goes.

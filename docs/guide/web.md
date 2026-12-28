@@ -64,6 +64,8 @@ On top stands how the server does: cpu, with the processor it has, memory and di
 
 **Files**: the folder button beside the tabs, or `Alt+Shift+F`, opens the folder you are in over the page, as a tree. Colours are git's: blue is changed since the last commit, green is new, what is gone is struck through, and a folder has the colour of what is in it. Pick a file to read it, with line numbers and coloured code. **Edit** lets you change a little and save with `Ctrl+S`. If an agent has written the file meanwhile, nothing is overwritten and you are told. Esc takes you back to the terminal, and what you typed and did not save is still there when you open the file again.
 
+Pictures, PDFs, Word files, 3D models, video and sound open in the window. **Rendered | Source** switches a Markdown or SVG file. Every file can be downloaded.
+
 The keyboard button beside the tabs shows shortcuts. Every terminal has a cross, on its tab and on its row in the sidebar; the middle mouse button on a tab does the same. The one in the task header closes the whole task. A tmux session that was not started from here, by VS Code for one, can be closed too: that always asks, as somebody may still use it.
 
 On a slow line, a plane for one, the letters you type show at once and the server catches up. What a program asks for without showing it, a password for one, is not drawn.
