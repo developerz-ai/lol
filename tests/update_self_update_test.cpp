@@ -361,16 +361,20 @@ TEST_CASE("a slow update never replaces what a quicker one installed", "[update]
     REQUIRE(original.has_value());
     const auto r = self_update(options, f.http);
     INFO("updater returned: " << (r ? describe(*r) : r.error().message));
-    REQUIRE(replacement.has_value());
-    CAPTURE(original->device, replacement->device, original->inode, replacement->inode);
-    CAPTURE(original->size, replacement->size, original->modified_ns, replacement->modified_ns);
-    CHECK(replacement->device == original->device);
+    if (!replacement.has_value()) {
+        FAIL("replacement identity was not recorded");
+        return;
+    }
+    const auto installed = replacement.value();
+    CAPTURE(original->device, installed.device, original->inode, installed.inode);
+    CAPTURE(original->size, installed.size, original->modified_ns, installed.modified_ns);
+    CHECK(installed.device == original->device);
     if (in_place) {
-        CHECK(replacement->inode == original->inode);
-        CHECK(replacement->size == original->size);
-        CHECK(replacement->modified_ns != original->modified_ns);
+        CHECK(installed.inode == original->inode);
+        CHECK(installed.size == original->size);
+        CHECK(installed.modified_ns != original->modified_ns);
     } else {
-        CHECK(replacement->inode != original->inode);
+        CHECK(installed.inode != original->inode);
     }
     CHECK(test::listing(f.dir) == std::vector<std::string>{"lol"});
     CHECK(test::read_file(f.exe) == later);
