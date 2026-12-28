@@ -211,6 +211,7 @@ test('whatever is more than one plain table is none', () => {
     '<table><tr><td>a<svg><rect/></svg></td></tr></table>',
     '<table><tr><td><progress value="5" max="10"></progress></td></tr></table>',
     `<meter value="0.6"></meter>${table}`,
+    '<table><tr><td><template><template></template>hidden</template>a</td></tr></table>',
     `${table}<script>`,
     `${table}<!--`,
     `${table}<p>${'a page '.repeat(40)}</p>`,

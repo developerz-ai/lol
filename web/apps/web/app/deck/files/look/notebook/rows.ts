@@ -26,10 +26,10 @@ const MOST_ACROSS = 200;
 const MOST_WORDS = 200;
 
 /** Nobody reads what is in them. */
-const SILENT = /^(?:style|script|button|noscript|template)$/;
-/** Without them the table would be a part of what it is. */
+const SILENT = /^(?:style|script|button|noscript)$/;
+/** Without them the table would be a part of what it is. A template is not seen, and can hold others. */
 const SEEN =
-  /^(?:img|image|svg|canvas|progress|meter|video|audio|iframe|object|embed|input|select|textarea|math)$/;
+  /^(?:img|image|svg|canvas|progress|meter|video|audio|iframe|object|embed|input|select|textarea|math|template)$/;
 /** Two words with one of these between them are two. */
 const APART = /^(?:br|hr|p|div|li|ul|ol|h\d|t[a-z]+|caption)$/;
 const PART = /^t(?:head|body|foot)$/;
