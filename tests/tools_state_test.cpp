@@ -17,6 +17,7 @@
 #include <format>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <utility>
 
@@ -160,13 +161,67 @@ TEST_CASE("a rewrite that keeps the size and puts the mtime back still moves the
           "[tools][state]") {
     lol::test::TempDir dir;
     AgentState agent;
+    CAPTURE(dir.path());
     const auto a = put(dir, "a.txt", "one\n");
     set_mtime(a, kLongAgo);
-    agent.files.record(a, "one\n", FileOp::read);
-    put(dir, "a.txt", "six\n"); // same size
-    set_mtime(a, kLongAgo);     // the old mtime: only ctime tells
+    REQUIRE(slurp(dir, "a.txt") == "one\n");
+    const auto before = lol::test::must(stamp_of(a));
+    CAPTURE(before.dev, before.ino, before.size, before.mtime_ns, before.ctime_ns);
+    REQUIRE_FALSE(racy(before, now_ns()));
+    agent.files.record(a, hash_bytes("one\n"), before, FileOp::read);
     note_disk_changes(agent);
-    CHECK(agent.reminders->drain().size() == 1);
+    REQUIRE(agent.reminders->empty());
+
+    const auto rewrite = [](const std::filesystem::path& path, std::string_view bytes) {
+        CAPTURE(path);
+        const int flags = O_WRONLY | O_CLOEXEC;
+        UniqueFd fd(::open(path.c_str(), flags));
+        REQUIRE(static_cast<bool>(fd));
+        const auto written = ::pwrite(fd.get(), bytes.data(), bytes.size(), 0);
+        REQUIRE(written == static_cast<ssize_t>(bytes.size()));
+        const auto closed = ::close(fd.release());
+        REQUIRE(closed == 0);
+        set_mtime(path, kLongAgo);
+    };
+
+    // Creation can give a file a newer ctime by itself. Wait for an in-place rewrite and
+    // mtime restore on an existing sibling to show a new tick before touching the target.
+    const auto probe = put(dir, "probe.txt", "tock\n");
+    REQUIRE(slurp(dir, "probe.txt") == "tock\n");
+    set_mtime(probe, kLongAgo);
+    const auto probe_before = lol::test::must(stamp_of(probe));
+    REQUIRE(probe_before.dev == before.dev);
+    auto probe_after = probe_before;
+    bool write_tick = true;
+    const bool ticked = lol::test::poll_until(
+        [&] {
+            rewrite(probe, write_tick ? "tick\n" : "tock\n");
+            write_tick = !write_tick;
+            probe_after = lol::test::must(stamp_of(probe));
+            return probe_after.ctime_ns > std::max(before.ctime_ns, probe_before.ctime_ns);
+        },
+        std::chrono::seconds(3));
+    CAPTURE(probe_before.ctime_ns, probe_after.ctime_ns, probe_after.mtime_ns);
+    REQUIRE(ticked);
+    REQUIRE(probe_after.mtime_ns == probe_before.mtime_ns);
+
+    rewrite(a, "six\n"); // same size and restored mtime: only ctime tells
+    const auto after = lol::test::must(stamp_of(a));
+    CAPTURE(after.dev, after.ino, after.size, after.mtime_ns, after.ctime_ns);
+    REQUIRE(after.dev == before.dev);
+    REQUIRE(after.ino == before.ino);
+    REQUIRE(after.size == before.size);
+    REQUIRE(after.mtime_ns == before.mtime_ns);
+    REQUIRE(after.ctime_ns > before.ctime_ns);
+    REQUIRE(slurp(dir, "a.txt") == "six\n");
+
+    note_disk_changes(agent);
+    const auto said = agent.reminders->drain();
+    REQUIRE(said.size() == 1);
+    CHECK(said[0].find(a.string() + " changed on disk since you read it") != std::string::npos);
+
+    note_disk_changes(agent);
+    CHECK(agent.reminders->empty());
 }
 
 TEST_CASE("note_disk_changes: a stamp taken within the clock tick of its mtime is hashed anyway",
