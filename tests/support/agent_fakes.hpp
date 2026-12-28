@@ -391,7 +391,8 @@ public:
         if (it->second.delay.count() > 0) {
             asio::steady_timer timer(co_await asio::this_coro::executor);
             timer.expires_after(it->second.delay);
-            auto [ec] = co_await timer.async_wait(asio::as_tuple(asio::use_awaitable));
+            auto awaited = co_await timer.async_wait(asio::as_tuple(asio::use_awaitable));
+            auto& [ec] = awaited;
             if (ec) {
                 --in_flight_;
                 co_return CallOutcome{provider::ToolResult{c.id, "cancelled", true}};

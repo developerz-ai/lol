@@ -80,7 +80,9 @@ constexpr std::string_view kBase = "https://openrouter.ai/api/v1";
 // that with a value, kCancelled, and throws nothing.
 boost::asio::awaitable<bool> cancelled_in(std::chrono::milliseconds silence) {
     boost::asio::steady_timer timer(co_await boost::asio::this_coro::executor, silence);
-    const auto [ec] = co_await timer.async_wait(boost::asio::as_tuple(boost::asio::use_awaitable));
+    const auto awaited =
+        co_await timer.async_wait(boost::asio::as_tuple(boost::asio::use_awaitable));
+    const auto& [ec] = awaited;
     co_return static_cast<bool>(ec);
 }
 

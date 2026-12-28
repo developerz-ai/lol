@@ -560,9 +560,10 @@ struct Manager::Impl : std::enable_shared_from_this<Manager::Impl> {
                     ops.push_back(asio::co_spawn(
                         self->strand, close_old(self, std::move(c)), asio::deferred));
                 }
-                auto [order, errors] =
+                auto awaited =
                     co_await asio::experimental::make_parallel_group(std::move(ops))
                         .async_wait(asio::experimental::wait_for_all(), asio::use_awaitable);
+                auto& [order, errors] = awaited;
                 for (const auto& e : errors) {
                     if (e) {
                         std::rethrow_exception(e); // a close never throws; a bug surfaces

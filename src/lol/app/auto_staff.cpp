@@ -127,9 +127,9 @@ asio::awaitable<agent::StaffPicks> AutoStaff::pick(std::string main_ref) {
                 ops.push_back(asio::co_spawn(here, listed(p.name), asio::deferred));
             }
         }
-        auto [order, errors, lists] =
-            co_await asio::experimental::make_parallel_group(std::move(ops))
-                .async_wait(asio::experimental::wait_for_all(), asio::use_awaitable);
+        auto awaited = co_await asio::experimental::make_parallel_group(std::move(ops))
+                           .async_wait(asio::experimental::wait_for_all(), asio::use_awaitable);
+        auto& [order, errors, lists] = awaited;
         for (const auto& e : errors) {
             if (e) {
                 std::rethrow_exception(e);

@@ -152,8 +152,9 @@ private:
         auto text = boost::json::serialize(msg);
         text.push_back('\0');
         const auto permit = co_await writing_.take();
-        auto [ec, n] =
+        auto awaited =
             co_await boost::asio::async_write(answers_, boost::asio::buffer(text), kTuple);
+        auto& [ec, n] = awaited;
         co_return !ec;
     }
 
@@ -247,8 +248,9 @@ private:
     boost::asio::awaitable<void> session() {
         std::string buf;
         for (;;) {
-            auto [ec, n] = co_await boost::asio::async_read_until(
+            auto awaited = co_await boost::asio::async_read_until(
                 calls_in_, boost::asio::dynamic_buffer(buf), '\0', kTuple);
+            auto& [ec, n] = awaited;
             if (ec) {
                 co_return; // the server is going away
             }

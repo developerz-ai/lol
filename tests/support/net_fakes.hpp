@@ -355,8 +355,8 @@ public:
 private:
     asio::awaitable<void> accept_loop() {
         for (;;) {
-            auto [ec, socket] =
-                co_await acceptor_.async_accept(asio::as_tuple(asio::use_awaitable));
+            auto awaited = co_await acceptor_.async_accept(asio::as_tuple(asio::use_awaitable));
+            auto& [ec, socket] = awaited;
             if (ec) {
                 co_return;
             }
@@ -371,8 +371,9 @@ private:
             co_return;
         }
         ssl::stream<tcp::socket> stream(std::move(socket), *tls_);
-        auto [ec] = co_await stream.async_handshake(ssl::stream_base::server,
-                                                    asio::as_tuple(asio::use_awaitable));
+        auto awaited = co_await stream.async_handshake(ssl::stream_base::server,
+                                                       asio::as_tuple(asio::use_awaitable));
+        auto& [ec] = awaited;
         if (!ec) {
             co_await serve(stream);
         }
@@ -384,7 +385,8 @@ private:
         beast::flat_buffer buffer;
         for (;;) {
             http::request<http::string_body> req;
-            auto [ec, n] = co_await http::async_read(stream, buffer, req, kTuple);
+            auto awaited = co_await http::async_read(stream, buffer, req, kTuple);
+            auto& [ec, n] = awaited;
             if (ec) {
                 co_return;
             }
@@ -402,8 +404,9 @@ private:
             }
             for (auto& action : handler_(got)) {
                 if (auto* send = std::get_if<Send>(&action)) {
-                    auto [wec, wn] =
+                    auto wrote =
                         co_await asio::async_write(stream, asio::buffer(send->bytes), kTuple);
+                    auto& [wec, wn] = wrote;
                     if (wec) {
                         co_return;
                     }
@@ -417,8 +420,8 @@ private:
                 } else {
                     std::array<char, 256> sink{};
                     for (;;) {
-                        auto [rec, rn] =
-                            co_await stream.async_read_some(asio::buffer(sink), kTuple);
+                        auto rest = co_await stream.async_read_some(asio::buffer(sink), kTuple);
+                        auto& [rec, rn] = rest;
                         if (rec) {
                             break;
                         }
@@ -562,8 +565,8 @@ public:
 private:
     asio::awaitable<void> accept_loop() {
         for (;;) {
-            auto [ec, socket] =
-                co_await acceptor_.async_accept(asio::as_tuple(asio::use_awaitable));
+            auto awaited = co_await acceptor_.async_accept(asio::as_tuple(asio::use_awaitable));
+            auto& [ec, socket] = awaited;
             if (ec) {
                 co_return;
             }
@@ -577,11 +580,13 @@ private:
         constexpr auto kTuple = asio::as_tuple(asio::use_awaitable);
         std::array<char, 16384> buf{};
         for (;;) {
-            auto [ec, n] = co_await from->async_read_some(asio::buffer(buf), kTuple);
+            auto awaited = co_await from->async_read_some(asio::buffer(buf), kTuple);
+            auto& [ec, n] = awaited;
             if (ec) {
                 break;
             }
-            auto [wec, wn] = co_await asio::async_write(*to, asio::buffer(buf.data(), n), kTuple);
+            auto wrote = co_await asio::async_write(*to, asio::buffer(buf.data(), n), kTuple);
+            auto& [wec, wn] = wrote;
             if (wec) {
                 break;
             }
@@ -594,7 +599,7 @@ private:
         constexpr auto kTuple = asio::as_tuple(asio::use_awaitable);
         beast::flat_buffer buffer;
         http::request<http::string_body> req;
-        if (auto [ec, n] = co_await http::async_read(*client, buffer, req, kTuple); ec) {
+        if (auto got = co_await http::async_read(*client, buffer, req, kTuple); std::get<0>(got)) {
             co_return;
         }
         Seen seen{.method = std::string(req.method_string()),
@@ -622,7 +627,7 @@ private:
         auto upstream = std::make_shared<tcp::socket>(ioc_);
         const tcp::endpoint ep(asio::ip::make_address(target.substr(0, colon)),
                                static_cast<std::uint16_t>(std::stoi(target.substr(colon + 1))));
-        if (auto [ec] = co_await upstream->async_connect(ep, kTuple); ec) {
+        if (auto got = co_await upstream->async_connect(ep, kTuple); std::get<0>(got)) {
             const auto reply = http_response(502);
             (void)co_await asio::async_write(*client, asio::buffer(reply), kTuple);
             co_return;

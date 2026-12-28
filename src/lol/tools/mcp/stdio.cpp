@@ -351,8 +351,9 @@ private:
             // Owned here until the write completes: the outbox may change under it meanwhile.
             const auto& line = self->in_flight_.emplace(std::move(self->outbox_.front()));
             self->outbox_.pop_front();
-            auto [ec, n] = co_await asio::async_write(
+            auto awaited = co_await asio::async_write(
                 *in, asio::buffer(line.text), asio::as_tuple(asio::use_awaitable));
+            auto& [ec, n] = awaited;
             self->in_flight_.reset();
             if (ec) {
                 self->outbox_.clear();
@@ -367,8 +368,9 @@ private:
     static asio::awaitable<void> read_loop(std::shared_ptr<StdioTransport> self) {
         std::array<char, kReadChunk> buf{};
         for (;;) {
-            auto [ec, n] = co_await self->child_->out().async_read_some(
+            auto awaited = co_await self->child_->out().async_read_some(
                 asio::buffer(buf), asio::as_tuple(asio::use_awaitable));
+            auto& [ec, n] = awaited;
             if (n > 0) {
                 auto framed =
                     self->framer_.feed(std::string_view(buf.data(), n),
@@ -395,8 +397,9 @@ private:
             co_return;
         }
         for (;;) {
-            auto [ec, n] = co_await err->async_read_some(asio::buffer(buf),
+            auto awaited = co_await err->async_read_some(asio::buffer(buf),
                                                          asio::as_tuple(asio::use_awaitable));
+            auto& [ec, n] = awaited;
             self->stderr_tail_.append(buf.data(), n);
             if (self->stderr_tail_.size() > 2 * kStderrTail) {
                 self->stderr_tail_.erase(0, self->stderr_tail_.size() - kStderrTail);
