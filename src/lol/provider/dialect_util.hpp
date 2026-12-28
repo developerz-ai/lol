@@ -314,24 +314,26 @@ inline void add_routing(json::Writer& body, const Endpoint& endpoint, const Requ
 
 // What the server says it charged for the call, in USD: OpenRouter's `usage.cost`, the same field
 // in every format (openrouter.ai/docs, Usage Accounting; a credit is a dollar). With the user's own
-// upstream key it is OpenRouter's fee alone, and what the upstream took stands beside it. nullopt
-// when a part is not said; a 0 is said, and is the cost.
+// upstream key it is OpenRouter's fee alone, and what the upstream took stands beside it. A zero
+// total is valid, but a separate upstream charge must be finite and positive.
 [[nodiscard]] inline std::optional<double> billed_usd(const boost::json::object& usage) {
     const auto cost = json::number_at(usage, "cost");
     if (!cost || !std::isfinite(*cost) || *cost < 0) {
         return std::nullopt;
     }
     const auto* details = json::object_at(usage, "cost_details");
-    const auto upstream =
-        details != nullptr ? json::number_at(*details, "upstream_inference_cost") : std::nullopt;
+    // Missing and zero upstream charges both leave a BYOK total unknown. Keep this local a
+    // scalar to avoid GCC 14's maybe-uninitialized warning in optimized TSan builds.
+    const double upstream = details != nullptr
+                                ? json::number_at(*details, "upstream_inference_cost").value_or(0.0)
+                                : 0.0;
     const auto* flag = usage.if_contains("is_byok");
     // Without the flag an upstream part above the whole can only stand beside it.
-    const bool own_key =
-        flag != nullptr && flag->is_bool() ? flag->get_bool() : upstream.value_or(0) > *cost;
-    if (own_key && (!upstream || !std::isfinite(*upstream) || *upstream <= 0)) {
+    const bool own_key = flag != nullptr && flag->is_bool() ? flag->get_bool() : upstream > *cost;
+    if (own_key && (!std::isfinite(upstream) || upstream <= 0)) {
         return std::nullopt;
     }
-    return own_key ? *cost + *upstream : *cost;
+    return own_key ? *cost + upstream : *cost;
 }
 
 // MiniMax says what went wrong beside the reply, with HTTP 200: `base_resp: {status_code}`, 0 when

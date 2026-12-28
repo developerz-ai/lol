@@ -197,26 +197,32 @@ TEST_CASE("cost: what OpenRouter charged is the cost, in every format", "[provid
 
 TEST_CASE("cost: with the user's own upstream key, OpenRouter's fee is not the whole of it",
           "[provider][cost]") {
-    const auto cost = [](std::string_view more) {
+    const auto check_cost = [](std::string_view more, double expected) {
+        CAPTURE(more);
         const auto record = record_of(kOpenRouter, Dialect::openai_chat, chat_reply(more));
-        return must(record.cost_usd);
+        CHECK_THAT(must(record.cost_usd), usd(expected));
+        CHECK_THAT(must(record.ceiling_usd), usd(expected));
     };
-    CHECK_THAT(
-        cost(R"(,"cost":0.05,"is_byok":true,"cost_details":{"upstream_inference_cost":1.0})"),
-        usd(1.05));
+    check_cost(R"(,"cost":0.05,"is_byok":true,"cost_details":{"upstream_inference_cost":1.0})",
+               1.05);
     // No fee inside the free allowance: the upstream still charges.
-    CHECK_THAT(cost(R"(,"cost":0,"is_byok":true,"cost_details":{"upstream_inference_cost":1.0})"),
-               usd(1.0));
-    // The upstream's part not said: the fee alone is a twentieth of the cost, the list is it all.
-    CHECK_THAT(
-        cost(R"(,"cost":0.00006,"is_byok":true,"cost_details":{"upstream_inference_cost":null})"),
-        usd(kList));
+    check_cost(R"(,"cost":0,"is_byok":true,"cost_details":{"upstream_inference_cost":1.0})", 1.0);
+    // An absent or unusable upstream charge leaves only the fee, so use the list price.
+    check_cost(R"(,"cost":0.00006,"is_byok":true)", kList);
+    check_cost(R"(,"cost":0.00006,"is_byok":true,"cost_details":{})", kList);
+    for (const auto* upstream : {"null", "0", "-1", R"("unknown")", R"("inf")"}) {
+        const auto more = std::format(R"(,"cost":0.00006,"is_byok":true,)"
+                                      R"("cost_details":{{"upstream_inference_cost":{}}})",
+                                      upstream);
+        check_cost(more, kList);
+    }
     // The flag left out, as in the docs' Chat example: an upstream part above the cost says it.
-    CHECK_THAT(cost(R"(,"cost":0.05,"cost_details":{"upstream_inference_cost":1.0})"), usd(1.05));
+    check_cost(R"(,"cost":0.05,"cost_details":{"upstream_inference_cost":1.0})", 1.05);
     // OpenRouter's own key: the upstream's price is inside the cost, not beside it.
-    CHECK_THAT(
-        cost(R"(,"cost":1.0,"is_byok":false,"cost_details":{"upstream_inference_cost":1.0})"),
-        usd(1.0));
+    check_cost(R"(,"cost":1.0,"is_byok":false,"cost_details":{"upstream_inference_cost":1.0})",
+               1.0);
+    check_cost(R"(,"cost":0.05,"is_byok":false,"cost_details":{"upstream_inference_cost":1.0})",
+               0.05);
 }
 
 TEST_CASE("cost: a sum of calls has a billed cost only when each of them had one",

@@ -41,9 +41,24 @@ Repl::Repl(Responder responder)
     , world_(provider_->base_url()) {
 }
 
-void Repl::start(std::vector<std::string> args, std::string_view typed_ahead) {
+void Repl::start(std::vector<std::string> args,
+                 std::string_view typed_ahead,
+                 const std::function<void(bool)>& on_terminal_check) {
     launch(std::move(args), typed_ahead);
-    REQUIRE(child_->wait_for_output("❯", 60s, 2)); // the editor's own prompt: it owns the tty now
+    // The screen can draw the prompt before the editor takes the tty. Redraw counts are not
+    // readiness: wait for both the prompt and the editor's mode within one deadline.
+    const bool ready = reads_until(60s, [&] {
+        if (!child().out().contains("❯")) {
+            return false;
+        }
+        const bool raw = child().raw_terminal();
+        if (on_terminal_check) {
+            on_terminal_check(raw);
+        }
+        return raw;
+    });
+    INFO("REPL startup output:\n" << child().out());
+    REQUIRE(ready);
 }
 
 void Repl::launch(std::vector<std::string> args, std::string_view typed_ahead) {
