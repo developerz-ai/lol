@@ -102,7 +102,10 @@ export function parseWords(raw: string | undefined): string[] {
     .filter((word) => word !== '');
 }
 
-/** Accounts every machine or CI image has: never anyone's name, and CI's paths are allowed. */
+/**
+ * Accounts every machine, CI image or dev container has: never anyone's name, and CI's paths are
+ * allowed. By name and not by how often one stands in the tree: a real one in many files is a leak.
+ */
 const GENERIC_LOGINS: ReadonlySet<string> = new Set([
   'runner',
   'root',
@@ -119,6 +122,21 @@ const GENERIC_LOGINS: ReadonlySet<string> = new Set([
   'dev',
   'test',
   'vagrant',
+  'agent',
+  'bot',
+  'box',
+  'bun',
+  'codespace',
+  'coder',
+  'container',
+  'debian',
+  'docker',
+  'gitpod',
+  'guest',
+  'jenkins',
+  'nobody',
+  'vscode',
+  'worker',
 ]);
 
 /**
@@ -194,36 +212,25 @@ function textRules(text: string, words: readonly string[]): string[] {
       break;
     }
   }
-  if (hasWord(text, words)) found.push(RULES.word);
+  if (words.length > 0) {
+    const lower = text.toLowerCase();
+    if (words.some((word) => lower.includes(word.toLowerCase()))) found.push(RULES.word);
+  }
   return found;
 }
 
-const hasWord = (text: string, words: readonly string[]): boolean => {
-  if (words.length === 0) return false;
-  const lower = text.toLowerCase();
-  return words.some((word) => lower.includes(word.toLowerCase()));
-};
-
-const bytesOf = ({ content }: TreeEntry): Uint8Array =>
-  typeof content === 'string' ? new TextEncoder().encode(content) : content;
-/** grep -I: a NUL byte makes a file binary. A link target is a string, never binary. */
-const isBinary = (entry: TreeEntry, bytes: Uint8Array): boolean =>
-  entry.isSymlink !== true && bytes.includes(0);
-
-/** Whether the text of an entry holds one of these words. */
-export function names(entry: TreeEntry, words: readonly string[]): boolean {
-  const bytes = bytesOf(entry);
-  return words.length > 0 && !isBinary(entry, bytes) && hasWord(utf8.decode(bytes), words);
-}
-
+/** Every finding as `path: rule`, sorted and unique. */
 /** One entry's findings (`path: rule`). The scanner holds one file at a time, never the tree. */
 export function scanEntry(entry: TreeEntry, words: readonly string[]): string[] {
   const rules: string[] = [];
   if (vendoredPathRe.test(entry.path)) rules.push(RULES.vendored);
   if (binaryPathRe.test(entry.path)) rules.push(RULES.binary);
   if (secretFileRe.test(entry.path)) rules.push(RULES.secretFile);
-  const bytes = bytesOf(entry);
-  if (!isBinary(entry, bytes)) rules.push(...textRules(utf8.decode(bytes), words));
+  const bytes =
+    typeof entry.content === 'string' ? new TextEncoder().encode(entry.content) : entry.content;
+  // grep -I: a NUL byte makes a file binary. A link target is a string, never binary.
+  const binary = entry.isSymlink !== true && bytes.includes(0);
+  if (!binary) rules.push(...textRules(utf8.decode(bytes), words));
   // grep -a: a binary fixture can carry a credential too. latin1 keeps every byte as one char.
   const raw = latin1.decode(bytes);
   if (keyRe.test(raw)) rules.push(RULES.key);
@@ -231,7 +238,6 @@ export function scanEntry(entry: TreeEntry, words: readonly string[]): string[] 
   return [...new Set(rules)].map((rule) => `${entry.path}: ${rule}`);
 }
 
-/** Every finding as `path: rule`, sorted and unique. */
 export function scanTree(entries: readonly TreeEntry[], words: readonly string[]): string[] {
   return [...new Set(entries.flatMap((e) => scanEntry(e, words)))].sort();
 }

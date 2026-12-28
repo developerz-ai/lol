@@ -209,7 +209,7 @@ describe('localLoginWords', () => {
 
   test("CI and generic accounts add nothing: CI's runner home stays allowed", () => {
     expect(localLoginWords({ CI: 'true', USER: login }, () => login)).toEqual([]);
-    for (const generic of ['runner', 'root', 'user', 'me', ''])
+    for (const generic of ['runner', 'root', 'user', 'me', 'box', 'vscode', ''])
       expect(localLoginWords({ USER: generic }, () => generic)).toEqual([]);
   });
 });

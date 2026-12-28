@@ -73,18 +73,18 @@ describe('check-public-tree', () => {
       });
       expect(again.stderr).toContain('new.md: email address\n');
       expect(again.stderr).not.toContain('ignored.md');
+      expect(again.stderr).not.toContain('GENERIC_LOGINS');
 
-      // A login that stands in many files is a word of the tree; what else is wrong in them stays so.
-      for (let at = 0; at < 20; at += 1) writeFileSync(join(dir, `a${at}.md`), `the ${login}es\n`);
+      // In many files it is red all the same: a batch of transcripts is how a real name gets out. What
+      // to do when it is an ordinary word is said.
+      for (let at = 0; at < 20; at += 1) writeFileSync(join(dir, `a${at}.md`), `as ${login}\n`);
       const many = await run(['bun', join(dir, 'scripts', 'check-public-tree.ts')], {
         cwd: dir,
         env,
       });
-      expect(many.stderr).toContain(
-        '; the local login is a word in 21 of them, so it is not taken',
-      );
-      expect(many.stderr).not.toContain('private word\n');
-      expect(many.stderr).toContain('new.md: email address\n');
+      expect(many.code).toBe(1);
+      expect(many.stderr).toContain('a19.md: private word\n');
+      expect(many.stderr).toContain('a private word is in 21 files. If that is your login');
       expect(many.stderr).not.toContain(login);
     } finally {
       rmSync(dir, { recursive: true, force: true });

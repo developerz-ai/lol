@@ -93,11 +93,14 @@ struct Process {
 [[nodiscard]] std::map<pid_t, Process> group_of(pid_t pgid);
 [[nodiscard]] std::map<pid_t, Process> session_of(pid_t leader);
 
-// Whether anyone in the group `pgid` still runs. kill(-pgid, 0) does not say: a zombie answers it,
-// and does so for ever in a container whose first process waits for no orphan. It costs a look at
-// every process: ask kill first, and not at each poll.
+// Whether anyone still runs in the group `pgid`, which answers kill(-pgid, 0): that alone does not
+// say, as a zombie answers too, for ever in a container whose first process waits for no orphan.
+// With nobody to be seen in it (a chroot without /proc) one may. It costs a look at every process:
+// not at each poll.
 [[nodiscard]] inline bool group_runs(pid_t pgid) {
-    return std::ranges::any_of(group_of(pgid), [](const auto& p) { return !p.second.zombie; });
+    const auto group = group_of(pgid);
+    return group.empty() ||
+           std::ranges::any_of(group, [](const auto& p) { return !p.second.zombie; });
 }
 
 // What a process has used so far, the children it waited for included.

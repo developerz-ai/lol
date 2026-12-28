@@ -74,8 +74,10 @@ async function pump(
 /** Whether a line of /proc/<pid>/stat is of a process of this group that still runs. */
 const runsIn = (stat: string, group: number): boolean => {
   // The name before them stands in brackets, and can hold blanks and brackets itself.
-  const [state = '', , pgrp] = stat.slice(stat.lastIndexOf(')') + 2).split(' ');
-  return Number(pgrp) === group && !['Z', 'X'].includes(state);
+  const field = stat.slice(stat.lastIndexOf(')') + 2).split(' ');
+  // The state is that of the first thread, which can end before the others: so many are left.
+  const [state = '', threads] = [field[0], Number(field[17])];
+  return Number(field[2]) === group && (!['Z', 'X'].includes(state) || threads > 1);
 };
 
 /**
@@ -88,15 +90,22 @@ const groupAlive = (pid: number): boolean => {
   } catch {
     return false;
   }
-  if (process.platform !== 'linux') return true;
-  return readdirSync('/proc').some((name) => {
-    if (!/^\d+$/.test(name)) return false;
-    try {
-      return runsIn(readFileSync(`/proc/${name}/stat`, 'utf8'), pid);
-    } catch {
-      return false; // it has ended since
-    }
-  });
+  let all: readonly string[];
+  try {
+    all = readdirSync('/proc').filter((name) => /^\d+$/.test(name));
+  } catch {
+    return true; // a Mac, or a chroot without it: what answers may run
+  }
+  return (
+    all.length === 0 ||
+    all.some((name) => {
+      try {
+        return runsIn(readFileSync(`/proc/${name}/stat`, 'utf8'), pid);
+      } catch {
+        return false; // it has ended since
+      }
+    })
+  );
 };
 
 export const run: Runner = async (argv, options = {}) => {

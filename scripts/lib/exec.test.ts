@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test';
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { run } from './exec';
@@ -67,6 +67,38 @@ sys.exit(subprocess.call(sys.argv[1:]))`;
         expect(result.ms).toBeLessThan(4000);
       } finally {
         rmSync(dirname(file), { recursive: true, force: true });
+      }
+    },
+    15_000,
+  );
+
+  test.if(process.platform === 'linux' && Bun.which('python3') !== null)(
+    'a process whose first thread has ended is killed all the same',
+    async () => {
+      const dir = mkdtempSync(join(tmpdir(), 'lol-exec-'));
+      try {
+        // It ignores SIGTERM and holds no pipe; its state is a zombie's while its other thread works.
+        const half = `import ctypes, os, signal, sys, threading, time
+if os.fork(): time.sleep(30)
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+for fd in (0, 1, 2): os.close(fd)
+def work():
+    while ') Z ' not in open(f'/proc/{os.getpid()}/stat').read(): time.sleep(0.01)
+    with open(sys.argv[1] + '.new', 'w') as f: f.write(str(os.getpid()))
+    os.rename(sys.argv[1] + '.new', sys.argv[1])
+    time.sleep(60)
+threading.Thread(target=work).start()
+ctypes.CDLL(None).pthread_exit(None)`;
+        const file = join(dir, 'pid');
+        const result = await run(['python3', '-c', half, file], { timeoutMs: 2000 });
+        expect(result.code).toBe(124);
+        const pid = readFileSync(file, 'utf8');
+        const tasks = (): number =>
+          existsSync(`/proc/${pid}/task`) ? readdirSync(`/proc/${pid}/task`).length : 0;
+        for (let i = 0; i < 40 && tasks() > 1; i += 1) await Bun.sleep(50);
+        expect(tasks()).toBeLessThan(2);
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
       }
     },
     15_000,
