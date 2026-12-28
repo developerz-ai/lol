@@ -7,6 +7,10 @@
         "-c",
         "command -v ulsp >/dev/null && exec ulsp serve --mcp; exec $(command -v bunx >/dev/null && echo bunx || echo npx -y) @developerz.ai/ulsp@latest serve --mcp"
       ]
+    },
+    "db-gateway": {
+      "type": "http",
+      "url": "${DB_GATEWAY_URL:-https://db.invalid}"
     }
   }
 }

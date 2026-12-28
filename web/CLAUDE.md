@@ -138,4 +138,6 @@ Commands: `bun run setup`, `bun run dev`, `bun run verify`, `bunx x g <primitive
 | `POST /mcp` | this app's own tools — every action declaring `mcp: { expose: true }` — for a remote agent | `apps/web/mcp.ts`; under `bun run dev`, `Authorization: Bearer dev-agent.admin`, else an API key |
 | `.claude/skills/` | `feature` (hive, one PR, done when merged), `planx`, `verify`, `upgrade`, `design-research` | plain markdown any agent can follow; `bunx x kit` keeps them current |
 
-Project notes for web: replace this line with the conventions a newcomer could not guess.
+Project notes for web:
+
+- Production rows: `lol` through the db gateway first (read-only, audited): the `db-gateway` MCP server (set `DB_GATEWAY_URL`; SSO), or the `db_*` tools in a developerz.ai run. Name the columns: `SELECT *` is refused. Direct access, read only, while it is down.
