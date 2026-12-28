@@ -137,6 +137,21 @@ test('a picture that is small packed and large drawn is its words', async () => 
   expect(it.page.textContent).toBe('the hills');
 });
 
+test('all pictures together have no more pixels than a page can hold', async () => {
+  using now = pageHere();
+  now.onMade = (el) => void Object.assign(el, { naturalWidth: 8_192, naturalHeight: 8_192 });
+  const many = Array.from({ length: 8 }, (_, at) => `![${at}](hills.png?${at})`);
+  const it = await shown(many.join(' '));
+  now.sight(it.page.all('img'), true);
+  for (let left = 400; left > 0 && it.page.all('img').some(({ src }) => !src); left -= 1) {
+    await Bun.sleep(5);
+  }
+  expect([it.page.all('img').length, now.urls.size]).toEqual([4, 4]);
+  expect(it.page.textContent.replaceAll(' ', '')).toBe('4567');
+  it.shown.dispose();
+  expect(now.urls.size).toBe(0);
+});
+
 test('the path of a picture that is not there says nothing that is copied and not seen', async () => {
   using now = pageHere();
   const it = await shown('![](x%1b[201~%e2%80%ae.png) ![y%1b](gone.png)');

@@ -72,6 +72,16 @@ test('a file that is another one meanwhile, or shorter, is refused', async () =>
   expect(await why(cut.read(1000, 100_000))).toBe('changed');
 });
 
+test('whether it is still the same file is asked without a byte of it', async () => {
+  const files: Record<string, string> = { '/a': 'one' };
+  const { source, asked } = aSource('/a', files);
+  await source.hold();
+  expect(asked.at(-1)).toEqual({ path: '/a', at: 0, length: 0, stamp: '3' });
+  files['/a'] = 'another';
+  expect(await source.hold().then(() => undefined, codeIn)).toBe('changed');
+  expect(asked).toHaveLength(3);
+});
+
 test('when one part fails no other is asked for', async () => {
   const { read, asked } = answering({ '/a.bin': LARGE });
   const short: LookProps['read'] = async (path, part) =>

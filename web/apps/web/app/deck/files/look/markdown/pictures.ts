@@ -19,6 +19,8 @@ export interface Wanted {
 const MOST_PICTURE = 16 * 1024 * 1024;
 /** Of all that were near: each is kept until the window is closed. */
 const MOST_PICTURES = 128 * 1024 * 1024;
+/** Of all of them together, each four bytes once it is drawn. */
+const MOST_DRAWN = 256 * 1024 * 1024;
 /** So many may be too large for what is left of that; after them no other is asked for. */
 const MOST_MISSES = 10;
 /** Asked for before it is seen. */
@@ -35,6 +37,7 @@ export const showNear = (
   let work = MOST_WORK;
   /** The same for the bytes of all of its pictures. */
   let room = MOST_PICTURES;
+  let pixels = MOST_DRAWN;
   let misses = MOST_MISSES;
   /** Two at a time, so that the others are not asked for after so many misses. */
   const turns = new Lane();
@@ -43,6 +46,16 @@ export const showNear = (
     const address = await drawingAt(from);
     work -= address.work;
     if (work < 0) throw because('tooMuch');
+    return address;
+  };
+  const loaded = async (from: Source): Promise<Address> => {
+    const address = await pictureAt(from, { bytes: MOST_PICTURE });
+    if (address.pixels > pixels) {
+      address.letGo();
+      misses = Math.max(0, misses - 1);
+      throw because('tooMuch');
+    }
+    pixels -= address.pixels;
     return address;
   };
   const show = async (image: HTMLImageElement, { from, isDrawing, words }: Wanted) => {
@@ -54,9 +67,7 @@ export const showNear = (
         throw because('tooMuch');
       }
       room -= size;
-      const { src, letGo: end } = await (isDrawing
-        ? drawn(from)
-        : pictureAt(from, { bytes: MOST_PICTURE }));
+      const { src, letGo: end } = await (isDrawing ? drawn(from) : loaded(from));
       if (signal.aborted) return end();
       letGo.push(end);
       image.src = src;

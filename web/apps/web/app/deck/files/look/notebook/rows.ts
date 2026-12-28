@@ -32,6 +32,7 @@ const SEEN =
   /^(?:img|image|svg|canvas|progress|meter|video|audio|iframe|object|embed|input|select|textarea|math)$/;
 /** Two words with one of these between them are two. */
 const APART = /^(?:br|hr|p|div|li|ul|ol|h\d|t[a-z]+|caption)$/;
+const PART = /^t(?:head|body|foot)$/;
 const NAME = /<(\/?)([a-z][a-z\d]*)/iy;
 /**
  * The next attribute of a tag: its name, and its value in quotes or in none. A quote without a second
@@ -75,7 +76,8 @@ const restOf = (html: string, from: number): Pick<Field, 'across' | 'down'> & { 
     // Of two with one name the first counts.
     if ((name !== 'colspan' && name !== 'rowspan') || spans.has(name)) continue;
     const many = Number.parseInt(said(double ?? single ?? bare), 10);
-    spans.set(name, Math.max(1, many || 1));
+    // A cell over no rows is one down to the end of its part of the table.
+    spans.set(name, name === 'rowspan' && many === 0 ? 0 : Math.max(1, many || 1));
   }
   const end = html.indexOf('>', last);
   return {
@@ -97,13 +99,25 @@ export const rowsIn = (html: string): Rows | undefined => {
   let field: (Omit<Field, 'text'> & { readonly parts: string[] }) | undefined;
   let fields = 0;
   let wide = 0;
+  /** The first row of this part of the table: its head, its body or its foot. */
+  let part = 0;
+  /** A cell ends with its part at the latest, as in a browser: all are one part when they are drawn. */
+  const endPart = (): void => {
+    for (; part < rows.length; part += 1) {
+      const left = rows.length - part;
+      rows[part] = (rows[part] ?? []).map((one) => {
+        if (one.down === 0) fields += one.across * (left - 1);
+        return { ...one, down: Math.min(one.down || left, left) };
+      });
+    }
+  };
   /** Whether the table is still one that a page can hold. */
   const close = (): boolean => {
     if (field === undefined) return true;
     const { parts, isHead, across, down } = field;
     rows.at(-1)?.push({ text: said(parts.join('')), isHead, across, down });
     field = undefined;
-    fields += across * down;
+    fields += across * (down || 1);
     wide += across;
     return fields <= MOST_FIELDS && wide <= MOST_ACROSS;
   };
@@ -143,6 +157,10 @@ export const rowsIn = (html: string): Rows | undefined => {
       else return undefined;
       if (!isEnd) tables += 1;
       if (!close() || tables > 1) return undefined;
+      endPart();
+    } else if (isInside && PART.test(name)) {
+      if (!close()) return undefined;
+      endPart();
     } else if (isInside && (name === 'tr' || name === 'td' || name === 'th')) {
       if (!close()) return undefined;
       if (name === 'tr' && !isEnd) {
@@ -156,7 +174,15 @@ export const rowsIn = (html: string): Rows | undefined => {
     } else if (APART.test(name)) (field?.parts ?? beside).push(' ');
   }
   const words = said(beside.join(''));
-  const filled = rows.filter((row) => row.length > 0);
-  if (isInside || filled.length === 0 || words.length > MOST_WORDS) return undefined;
+  /** So many rows from here on have a cell from above in them: one of these is there also when empty. */
+  let covered = 0;
+  const filled = rows.filter((row) => {
+    const isThere = row.length > 0 || covered > 0;
+    covered = Math.max(0, covered - 1, ...row.map(({ down }) => down - 1));
+    return isThere;
+  });
+  if (isInside || filled.length === 0 || fields > MOST_FIELDS || words.length > MOST_WORDS) {
+    return undefined;
+  }
   return { rows: filled, words };
 };

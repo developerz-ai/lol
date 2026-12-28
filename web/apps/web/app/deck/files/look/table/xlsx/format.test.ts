@@ -268,6 +268,10 @@ test('days that are written as such are the same days', () => {
     '1900-01-01': 1,
     '1900-02-28': 59,
     '1900-02-28T12:00:00': 59.5,
+    // The end of a day is the next one, and that is not the day that never was.
+    '1900-02-28T24:00:00': 61,
+    '1900-02-27T24:00': 59,
+    '1900-02-29T24:00': 61,
     '1900-02-29': 60,
     '1900-02-29T12:00': 60.5,
     '1900-03-01': 61,

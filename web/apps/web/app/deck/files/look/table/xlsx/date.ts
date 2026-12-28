@@ -132,5 +132,8 @@ export const daysOf = (iso: string, is1904: boolean): number | undefined => {
   if (date === undefined && time === undefined) return undefined;
   const day = date === undefined ? 0 : dayOf(date, is1904);
   const part = Date.parse(`1970-01-01T${time ?? '00:00'}Z`) / DAY_MS;
-  return day === undefined || Number.isNaN(part) ? undefined : day + part;
+  if (day === undefined || Number.isNaN(part)) return undefined;
+  // `24:00` is the next day, and behind the 28th of February 1900 that is the 1st of March.
+  const isPast = part === 1 && day === NO_DAY - 1 && !is1904;
+  return day + part + (isPast ? 1 : 0);
 };

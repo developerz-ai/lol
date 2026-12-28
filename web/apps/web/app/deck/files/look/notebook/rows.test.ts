@@ -37,7 +37,7 @@ test('the table of pandas, with what stands under it', () => {
 
 test('a cell over several, whatever it says of its size', () => {
   const html = `<table><tr><th colspan="2" rowspan=3 halign="left">a</th>
-    <th COLSPAN='0'>b</th><th colspan="x">c</th></tr></table>`;
+    <th COLSPAN='0'>b</th><th colspan="x">c</th></tr><tr><td>1</td><td>2<tr><td>3</table>`;
   const [row] = rowsIn(html)?.rows ?? [];
   expect(row?.map(({ text, across, down }) => [text, across, down])).toEqual([
     ['a', 2, 3],
@@ -48,7 +48,8 @@ test('a cell over several, whatever it says of its size', () => {
 
 test('a size counts as an attribute of its own, in all ways to write one, and nowhere else', () => {
   const sizeOf = (tag: string) => {
-    const [first, second] = rowsIn(`<table><tr>${tag}a</td><td>b</table>`)?.rows[0] ?? [];
+    const [first, second] =
+      rowsIn(`<table><tr>${tag}a</td><td>b<tr><td>c<tr><td>d</table>`)?.rows[0] ?? [];
     return [tag, first?.text, first?.across, first?.down, second?.text];
   };
   for (const [tag, across, down] of [
@@ -80,6 +81,38 @@ test('a size counts as an attribute of its own, in all ways to write one, and no
   }
   // Of one that says more than there can be the browser would make a page of its own.
   expect(rowsIn(`<table><td colspan=${'9'.repeat(400)}>1</table>`)).toBeUndefined();
+});
+
+test('a cell ends with its part of the table, and one over no rows is one down to there', () => {
+  const downs = (html: string) =>
+    rowsIn(`<table>${html}</table>`)?.rows.map((row) => row.map(({ text, down }) => text + down));
+  const rest = '<tr><td>b<tr><td>c';
+  // All parts are one when they are drawn: further down it would move the cells of the next one.
+  for (const [many, down] of [
+    ['0', 3],
+    ['-0', 3],
+    ['2', 2],
+    ['9', 3],
+    ['', 1],
+  ] as const) {
+    const cell = `<td rowspan="${many}">a`;
+    for (const end of ['</tbody><tr><td>d', '<tbody><tr><td>d', '<tfoot><tr><td>d']) {
+      expect([many, downs(`<tbody><tr>${cell}${rest}${end}`)]).toEqual([
+        many,
+        [[`a${down}`], ['b1'], ['c1'], ['d1']],
+      ]);
+    }
+    expect(downs(`<tr>${cell}${rest}`)?.[0]).toEqual([`a${down}`]);
+  }
+  expect(downs('<thead><tr><th rowspan=2>a</thead><tr><td>1<td>2')).toEqual([['a1'], ['11', '21']]);
+  // A row in which there is only one from above counts, one with nothing at all does not.
+  expect(downs('<tr></tr><tr><td rowspan=2>a<td>b<tr></tr><tr></tr><tr><td>c')).toEqual([
+    ['a2', 'b1'],
+    [],
+    ['c1'],
+  ]);
+  const long = `<tr>${'<td rowspan=0>1'.repeat(100)}${'<tr><td>1'.repeat(300)}`;
+  expect(downs(long)).toBeUndefined();
 });
 
 test('a tag of megabytes is gone through once', () => {

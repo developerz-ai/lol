@@ -239,6 +239,13 @@ test('a row stands where it says, and a cell that says another one is not read',
     [[], [], ['1', '2', '', '4'], ['6']],
     unread(2),
   ]);
+  // No row is where a cell says that can stand nowhere: behind the last column, or below the last row.
+  for (const nowhere of ['XFE2', 'ZZZ2', 'A1048577']) {
+    expect(await both(`<row>${cell(nowhere, 1)}${cell('A1', 2)}</row>`)).toEqual([
+      [['2']],
+      unread(1),
+    ]);
+  }
   // One that stands in no row is not a cell of the next one, nor of the last.
   const loose = `${cell('A5', 1)}<row r="1">${cell('A1', 2)}</row>${cell('B1', 3)}`;
   expect(await both(loose)).toEqual([[['2']], unread(2)]);

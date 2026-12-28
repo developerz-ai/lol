@@ -4,7 +4,7 @@ import { because } from '../errors';
 import type { Bytes } from '../source';
 import type { Stage } from '../viewer';
 import { isBegun } from './journal';
-import { isSame, MOST_WAL, type Wal, walOf } from './wal';
+import { MOST_WAL, type Wal, walOf } from './wal';
 
 /** What another request costs, as bytes that could come in that time: a gap this wide is read too. */
 const REQUEST = 64 * 1024;
@@ -84,8 +84,7 @@ export const pagesOf = async (stage: Stage): Promise<Pages> => {
   ]);
   // What stood beside it may have been taken over since its first part came, or the change in it ended,
   // and nothing is there any more. Its later parts are refused then; the first one is here already.
-  const now = source.at(source.path);
-  if (!isSame(await still(now.head()), await source.head())) throw because('changed');
+  await still(source.hold());
   const wal: Wal | undefined = found === 'tooLarge' ? undefined : found;
   const written = wal?.pages.get(1);
   const { usable, encoding } = written === undefined ? first : headOf(written);

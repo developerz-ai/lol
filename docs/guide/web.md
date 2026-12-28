@@ -69,7 +69,7 @@ Pictures, PDFs, Word files, 3D models, video and sound open in the window, and s
 | A file | shows |
 |---|---|
 | `.csv` `.tsv` `.xlsx` | rows and columns; sheets are tabs. Press a cell to read and copy all of it |
-| `.db` `.sqlite` | the tables of a SQLite database, also the rows that stand only in its `-wal` file, up to 16 MB of it; past that the page says that the newest are missing. Nothing is written |
+| `.db` `.sqlite` | the tables of a SQLite database, also the rows that stand only in its `-wal` file. When more than 16 MB of new rows wait there, none of them is read, and the page says so. Nothing is written |
 | `.zip` `.jar` `.whl` `.tar` `.tgz` `.gz` | the files in it; press one to look inside |
 | `.ipynb` | the notebook with its outputs. Nothing in it is run |
 | `.ttf` `.otf` `.woff` `.woff2` | the font, with a field for your own words |

@@ -51,7 +51,7 @@ const placeOf = (name: string): Place | undefined => {
     const digit = name.charCodeAt(at) - 48;
     row = digit >= 0 && digit <= 9 ? row * 10 + digit : Number.NaN;
   }
-  const isThere = column >= 1 && row >= 1 && row <= MOST_ROWS;
+  const isThere = column >= 1 && column <= MOST_COLUMNS && row >= 1 && row <= MOST_ROWS;
   return isThere ? { row: row - 1, column: column - 1 } : undefined;
 };
 

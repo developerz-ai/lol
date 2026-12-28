@@ -37,9 +37,9 @@ export const drawingAt = async (
 /**
  * Refuses a picture with more pixels than `most`: drawn, each is four bytes, and a few packed ones can
  * be a thousand million of them. One that has loaded and is on no page has a size, and nothing of it is
- * unpacked yet.
+ * unpacked yet. Answers how many it has.
  */
-export const measure = async (src: string, most = MOST_PIXELS): Promise<void> => {
+export const measure = async (src: string, most = MOST_PIXELS): Promise<number> => {
   const image = make('img');
   await new Promise((resolve, reject) => {
     image.addEventListener('load', resolve);
@@ -47,26 +47,27 @@ export const measure = async (src: string, most = MOST_PIXELS): Promise<void> =>
     image.src = src;
   });
   const { naturalWidth: width, naturalHeight: height } = image;
-  if (width * height > most) {
+  const pixels = width * height;
+  if (pixels > most) {
     throw because('manyPixels', { width: String(width), height: String(height) });
   }
+  return pixels;
 };
 
 export const pictureAt = async (
   source: Source,
   most: { readonly bytes: number; readonly pixels?: number },
   progress?: Progress,
-): Promise<Address> => {
+): Promise<Address & { readonly pixels: number }> => {
   // By what it is and not by its name: it is never anything that could be a page.
   const { mime = '' } = sniff(await source.head());
   if (!mime.startsWith('image/')) throw because('broken');
   const src = URL.createObjectURL(await source.blob(most.bytes, mime, progress));
   const letGo = (): void => URL.revokeObjectURL(src);
   try {
-    await measure(src, most.pixels);
+    return { src, letGo, pixels: await measure(src, most.pixels) };
   } catch (error) {
     letGo();
     throw error;
   }
-  return { src, letGo };
 };
