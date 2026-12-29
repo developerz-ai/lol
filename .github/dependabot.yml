@@ -1,6 +1,7 @@
 # Dependency updates: the workflows' actions, the Bun packages of scripts/ (bun.lock), and web/'s
-# packages and base images, each as one pull request a month. The cooldown: a release is taken once it is 14 days old, so one that was
-# hijacked or is broken is found by others first; a security update does not wait.
+# packages and base images, each as one pull request a month. The cooldown: a release is taken once
+# it is 7 days old, so one that was hijacked or is broken is found by others first; a security
+# update does not wait.
 # The C++ libraries move by hand (vcpkg.json's builtin-baseline: one move, one PR, bin/check and the
 # size budget green): one step there changes and rebuilds all of them. So do the linters by checksum
 # (scripts/lib/pinned-tools.ts).
@@ -11,7 +12,7 @@ updates:
     schedule:
       interval: monthly
     cooldown:
-      default-days: 14
+      default-days: 7
     groups:
       github-actions:
         patterns: ["*"]
@@ -22,7 +23,7 @@ updates:
     schedule:
       interval: monthly
     cooldown:
-      default-days: 14
+      default-days: 7
     groups:
       bun:
         patterns: ["*"]
@@ -35,7 +36,7 @@ updates:
     schedule:
       interval: monthly
     cooldown:
-      default-days: 14
+      default-days: 7
     groups:
       ultimate:
         patterns: ["@ultimat3/*"]
@@ -51,7 +52,7 @@ updates:
     schedule:
       interval: monthly
     cooldown:
-      default-days: 14
+      default-days: 7
     ignore:
       - dependency-name: oven/bun
     commit-message:
@@ -61,7 +62,7 @@ updates:
     schedule:
       interval: monthly
     cooldown:
-      default-days: 14
+      default-days: 7
     ignore:
       - dependency-name: postgres
         update-types: ["version-update:semver-major"]
