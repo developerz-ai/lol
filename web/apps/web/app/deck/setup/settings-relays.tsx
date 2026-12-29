@@ -130,6 +130,7 @@ function Rename(props: { readonly relay: RelayLink; readonly onClose: () => void
   const [name, setName] = createSignal(() => props.relay.name);
   const [busy, setBusy] = createSignal(false);
   const save = async (): Promise<void> => {
+    if (busy()) return; // Enter is not locked as the button is
     setBusy(true);
     try {
       await deck.rename(props.relay.id, name().trim() || hostOf(props.relay.address));

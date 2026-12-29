@@ -136,6 +136,7 @@ function Bring(props: { readonly relay: RelayLink; readonly onClose: () => void 
   const [problem, setProblem] = createSignal<Problem | undefined>();
   const [busy, setBusy] = createSignal(false);
   const use = async (): Promise<void> => {
+    if (busy()) return; // Enter is not locked as the button is
     setProblem(undefined);
     if (!own.check()) return;
     setBusy(true);

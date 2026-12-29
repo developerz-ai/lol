@@ -75,6 +75,7 @@ export function ServerForm(props: {
       : undefined;
 
   const add = async (): Promise<void> => {
+    if (busy()) return; // Enter is not locked as the button is
     setChecked(true);
     setProblems([]);
     const lacksKey = how() === 'own' && !own.check();
