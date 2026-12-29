@@ -271,5 +271,18 @@
       "stream_rss_mb": 23.738,
       "first_token_ms": 7.042
     }
+  },
+  {
+    "release": "v1.15.2",
+    "date": "2026-12-29",
+    "machine": "INTEL(R) XEON(R) PLATINUM 8573C, 4 cores, Ubuntu 24.04.5 LTS",
+    "source": "https://github.com/developerz-ai/lol/actions/runs/52461030759",
+    "metrics": {
+      "startup_ms": 0.726,
+      "binary_mb": 16.357,
+      "idle_rss_mb": 12.438,
+      "stream_rss_mb": 27.500,
+      "first_token_ms": 8.080
+    }
   }
 ]
