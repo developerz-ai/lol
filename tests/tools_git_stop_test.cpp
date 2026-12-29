@@ -348,8 +348,10 @@ TEST_CASE("a branch that a push leaves out hides none of the commits another one
 
 TEST_CASE("what another remote has is new to the one a push goes to", "[tools][git_stop]") {
     Feature c;
-    c.must("git init -q --bare -b main ../p.git; git remote add work ../p.git; git remote add "
-           "origin/mine ../p.git");
+    // By `git config`: a newer `git remote add` takes no name below another remote's.
+    c.must("git init -q --bare -b main ../p.git; git remote add work ../p.git; git config "
+           "remote.origin/mine.url ../p.git; git config remote.origin/mine.fetch "
+           "'+refs/heads/*:refs/remotes/origin/mine/*'");
     c.by_script("echo 'K=" + kKey +
                 "' >> a.txt; git commit -qam keyed; git push -q work feat; git "
                 "push -q origin/mine feat\n");
