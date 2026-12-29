@@ -98,6 +98,13 @@ if(LOL_SANITIZE)
     # is still in it, and every allocation for a call that is not allowed there.
     target_compile_options(lol_options INTERFACE -U_FORTIFY_SOURCE)
   endif()
+  # ASan's and UBSan's tables of every global and check are full of pointers. In a program that loads
+  # anywhere each is written at every start (276 MB of lol_tests), and every fork copies the page
+  # tables of what was written: at a fixed address the tests take 191 s instead of 272.
+  if(LOL_SANITIZE MATCHES "address" AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    target_link_options(lol_options INTERFACE
+      $<$<STREQUAL:$<TARGET_PROPERTY:TYPE>,EXECUTABLE>:-no-pie>)
+  endif()
   if(LOL_SANITIZE MATCHES "thread")
     # Once per executable: in an object library too, its symbol would be there twice.
     target_sources(lol_options INTERFACE
