@@ -2,6 +2,7 @@
 
 #include "lol/net/error.hpp"
 #include "lol/net/proxy.hpp"
+#include "lol/os/trust.hpp"
 
 #include <boost/asio/awaitable.hpp>
 
@@ -91,6 +92,10 @@ struct ClientOptions {
     // neither vouches for it. Empty = probe (find_ca_dir), unless ca_file or the
     // environment names what to trust.
     std::string ca_dir{};
+    // What this machine's user and administrator said about trust: asked once, after a server was
+    // refused, and never when ca_file or the environment names what to trust. Empty = the system's
+    // (os::trust_records); tests pass a fake.
+    std::function<std::expected<std::vector<os::TrustRecord>, std::string>()> trust_records{};
     std::string user_agent{}; // empty = "lol/<version>"
     HostResolver resolver{};  // empty = the system's getaddrinfo; tests pass a fake
     // The time since boot, sleep included: idle connections and looked-up addresses age by it.

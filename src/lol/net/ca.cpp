@@ -33,6 +33,61 @@ bool is_hash_name(std::string_view name) {
                                [](unsigned char c) { return std::isxdigit(c) != 0; });
 }
 
+// Apple's object identifier of the policy for TLS, and the name that tells its server's side.
+constexpr std::string_view kTlsPolicy = "1.2.840.113635.100.1.3";
+constexpr std::string_view kTlsServer = "sslServer";
+
+std::string_view
+value_of(const os::TrustSetting& setting, const char* name, std::string_view otherwise) {
+    const auto it = setting.find(name);
+    return it == setting.end() ? otherwise : std::string_view(it->second);
+}
+
+TlsTrust result_of(const os::TrustSetting& setting) {
+    const auto result = value_of(setting, "kSecTrustSettingsResult", "1");
+    return result == "1"   ? TlsTrust::root
+           : result == "2" ? TlsTrust::as_root
+           : result == "3" ? TlsTrust::denied
+                           : TlsTrust::none;
+}
+
+// What the settings of one certificate by one person come to. The keys and their meaning:
+// Security/SecTrustSettings.h.
+TlsTrust tls_trust_of(const std::vector<os::TrustSetting>& settings) {
+    if (settings.empty()) {
+        return TlsTrust::root; // trusted for every use
+    }
+    std::optional<TlsTrust> first;
+    bool doubt = false;
+    for (const auto& setting : settings) {
+        const auto policy = value_of(setting, "kSecTrustSettingsPolicy", kTlsPolicy);
+        const auto side = value_of(setting, "kSecTrustSettingsPolicyName", kTlsServer);
+        if ((policy != kTlsPolicy && policy != os::kUnreadable) ||
+            (side != kTlsServer && side != os::kUnreadable)) {
+            continue; // about another use
+        }
+        const auto result = result_of(setting);
+        if (result == TlsTrust::denied) {
+            return result;
+        }
+        // An error that the setting lets pass (an old date, another name) lol never lets pass: that
+        // key takes nothing from the trust. Any other is a condition: one host, one program.
+        const bool everywhere = policy == kTlsPolicy && side == kTlsServer &&
+                                std::ranges::all_of(setting, [](const auto& entry) {
+                                    return entry.first == "kSecTrustSettingsPolicy" ||
+                                           entry.first == "kSecTrustSettingsPolicyName" ||
+                                           entry.first == "kSecTrustSettingsAllowedError" ||
+                                           entry.first == "kSecTrustSettingsResult";
+                                });
+        if (!everywhere) {
+            doubt = doubt || result == TlsTrust::none;
+        } else if (!first) {
+            first = result;
+        }
+    }
+    return doubt ? TlsTrust::none : first.value_or(TlsTrust::none);
+}
+
 } // namespace
 
 std::optional<CaSource>
@@ -92,6 +147,30 @@ bool holds_hashed_certificates(const std::string& dir) {
         }
     }
     return false; // unreadable, or none in it: the bundle answers
+}
+
+std::map<std::string, TlsTrust> tls_trust(std::span<const os::TrustRecord> records) {
+    struct Said {
+        std::optional<TlsTrust> user;
+        std::optional<TlsTrust> admin;
+    };
+
+    std::map<std::string, Said> said;
+    for (const auto& record : records) {
+        auto& by = said[record.certificate];
+        (record.admin ? by.admin : by.user) =
+            record.settings ? tls_trust_of(*record.settings) : TlsTrust::none;
+    }
+    // The administrator's first: what macOS does (trustd's SecCertificateSource.c), and not what
+    // its header SecTrustSettings.h says.
+    std::map<std::string, TlsTrust> out;
+    for (const auto& [certificate, by] : said) {
+        const bool denied = by.user == TlsTrust::denied || by.admin == TlsTrust::denied;
+        out.emplace(certificate,
+                    denied ? TlsTrust::denied
+                           : by.admin.value_or(by.user.value_or(TlsTrust::none)));
+    }
+    return out;
 }
 
 bool path_exists(const std::string& path, bool dir) {

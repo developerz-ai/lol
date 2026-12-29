@@ -5,6 +5,7 @@
 #include "lol/net/dial.hpp"
 #include "lol/net/url.hpp"
 #include "lol/os/process.hpp"
+#include "lol/os/trust.hpp"
 #include "lol/version.hpp"
 
 #include <netinet/in.h>
@@ -524,6 +525,17 @@ private:
     }
 };
 
+// The sets of certificates that a server's is held against, in the order they are asked.
+enum class Roots : std::uint8_t {
+    directory, // the distro's, by subject hash: read one at a time, as servers ask for them
+    bundle,    // one file, parsed whole: over 10 ms
+    keychain,  // the bundle, and what the user and the administrator of a Mac trust
+};
+constexpr std::array kRoots{Roots::directory, Roots::bundle, Roots::keychain};
+
+// What checks a server against one of them; nullopt: there is no such set here.
+using Context = std::expected<std::optional<ssl::context>, Error>;
+
 // Shared by the client and every open Stream (which returns its connection here).
 struct ClientCore : std::enable_shared_from_this<ClientCore> {
     explicit ClientCore(ClientOptions opts) : options(std::move(opts)) {
@@ -532,6 +544,9 @@ struct ClientCore : std::enable_shared_from_this<ClientCore> {
         }
         if (!options.since_boot) {
             options.since_boot = os::since_boot;
+        }
+        if (!options.trust_records) {
+            options.trust_records = os::trust_records;
         }
     }
 
@@ -561,24 +576,17 @@ struct ClientCore : std::enable_shared_from_this<ClientCore> {
     std::unordered_map<std::string, std::deque<std::unique_ptr<Connection>>> pool;
 
     std::map<std::string, SessionPtr, std::less<>> sessions;
-    // Built when first asked. The certificate directory is, before the bundle: reading the bundle
-    // parses every certificate in it, over 10 ms.
-    std::optional<std::optional<ssl::context>> directory_context;
-    std::optional<std::expected<ssl::context, Error>> bundle_context;
-    // Which of the two to ask first: the one that vouched last for a server the other refused.
-    // Never a verdict: a server is refused when both refuse it, so one bad site costs no other
-    // anything.
-    bool bundle_first = false;
+    // Each built when first asked.
+    std::array<std::optional<Context>, kRoots.size()> contexts;
+    // The set that vouched last, asked first. Never a verdict: a server is refused when every set
+    // refuses it, so one bad site costs no other anything.
+    Roots vouched = Roots::directory;
     std::unordered_set<const asio::execution_context*> watched; // contexts with a PoolService
     std::unordered_set<std::string> endless; // pool keys whose bodies did not end (end_wait)
     std::shared_ptr<DnsState> dns = std::make_shared<DnsState>();
 
-    struct Trust {
-        ssl::context* context = nullptr;
-        bool other = false; // the other set of certificates may vouch for what this one refuses
-    };
-
-    std::expected<Trust, Error> trust(bool bundle);
+    // nullptr: there is no such set here.
+    std::expected<ssl::context*, Error> trust(Roots roots);
     // `again`: the request may be sent a second time (ClientOptions::pool_idle_most).
     std::unique_ptr<Connection> take_idle(const std::string& key, bool again);
     void release(std::unique_ptr<Connection> conn); // used: idle from now on
@@ -612,12 +620,12 @@ struct ClientCore : std::enable_shared_from_this<ClientCore> {
                  const std::optional<Url>& proxy,
                  std::string key,
                  asio::execution_context* owner,
-                 bool bundle,
-                 bool& ask_other);
+                 ssl::context* trusted,
+                 bool& refused);
     asio::awaitable<std::expected<void, Error>>
     tunnel(Connection& conn, const Url& url, const Url& proxy) const;
     asio::awaitable<std::expected<void, Error>>
-    handshake(Connection& conn, const Url& url, bool bundle, bool& ask_other);
+    handshake(Connection& conn, const Url& url, ssl::context& trusted, bool& refused);
     asio::awaitable<std::expected<Stream, Error>>
     open_once(std::shared_ptr<ClientCore> self, const Url& url, const Request& request);
 };
@@ -625,6 +633,8 @@ struct ClientCore : std::enable_shared_from_this<ClientCore> {
 } // namespace detail
 
 using detail::ClientCore;
+using detail::Context;
+using detail::Roots;
 
 namespace {
 
@@ -641,13 +651,16 @@ ssl::context client_context() {
     return ctx;
 }
 
-// Trusts what the certificate directory holds, read one certificate at a time as servers ask for
-// it. None when there is no such directory, or when the user named the certificates to trust.
+// Whether the user named the certificates to trust: then it is those and no others.
+bool named(const ClientOptions& options) {
+    return !options.ca_file.empty() || names_ca(std::getenv);
+}
+
 std::optional<ssl::context> make_directory_context(const ClientOptions& options) {
     std::optional<std::string> dir;
     if (!options.ca_dir.empty()) {
         dir = options.ca_dir;
-    } else if (options.ca_file.empty() && !names_ca(std::getenv)) {
+    } else if (!named(options)) {
         dir = find_ca_dir(holds_hashed_certificates);
     }
     if (!dir) {
@@ -684,6 +697,73 @@ std::expected<ssl::context, Error> make_bundle_context(const std::string& ca_fil
     return ctx;
 }
 
+// With the bundle: of what goes through a company's proxy, some passes it untouched.
+Context make_keychain_context(const ClientOptions& options) {
+    if (named(options)) {
+        return std::nullopt;
+    }
+    const auto records = options.trust_records();
+    if (!records) {
+        return std::unexpected(
+            make_error(Code::tls,
+                       std::format("what the keychain trusts cannot be read: {}", records.error()),
+                       "set SSL_CERT_FILE to the CA that signed it"));
+    }
+    std::vector<std::shared_ptr<X509>> trusted;
+    std::vector<std::shared_ptr<X509>> denied;
+    for (const auto& [der, word] : tls_trust(*records)) {
+        const auto* at = reinterpret_cast<const unsigned char*>(der.data());
+        const std::shared_ptr<X509> cert(d2i_X509(nullptr, &at, static_cast<long>(der.size())),
+                                         X509_free);
+        if (!cert) {
+            continue; // OpenSSL cannot read it, so no chain it checks holds it
+        }
+        const bool root = X509_self_signed(cert.get(), 0) == 1;
+        if (word == TlsTrust::denied) {
+            denied.push_back(cert);
+        } else if (word == (root ? TlsTrust::root : TlsTrust::as_root)) {
+            trusted.push_back(cert);
+        }
+    }
+    if (trusted.empty()) {
+        return std::nullopt;
+    }
+    auto ctx = make_bundle_context(options.ca_file);
+    if (!ctx) {
+        return std::unexpected(std::move(ctx.error()));
+    }
+    X509_STORE* store = SSL_CTX_get_cert_store(ctx->native_handle());
+    for (const auto& cert : trusted) {
+        X509_STORE_add_cert(store, cert.get()); // failed: it is not trusted
+    }
+    X509_STORE_set_flags(store, X509_V_FLAG_PARTIAL_CHAIN); // a chain may end below a root
+    if (!denied.empty()) {
+        ctx->set_verify_callback([denied](bool good, ssl::verify_context& chain) {
+            const X509* cert = X509_STORE_CTX_get_current_cert(chain.native_handle());
+            if (good && cert != nullptr && std::ranges::any_of(denied, [&](const auto& no) {
+                    return X509_cmp(no.get(), cert) == 0;
+                })) {
+                X509_STORE_CTX_set_error(chain.native_handle(), X509_V_ERR_CERT_REJECTED);
+                return false;
+            }
+            return good;
+        });
+    }
+    return std::move(*ctx);
+}
+
+Context make_context(Roots roots, const ClientOptions& options) {
+    switch (roots) {
+    case Roots::directory:
+        return make_directory_context(options);
+    case Roots::bundle:
+        return make_bundle_context(options.ca_file);
+    case Roots::keychain:
+        break;
+    }
+    return make_keychain_context(options);
+}
+
 std::string
 pool_key(const Url& url, const std::optional<Url>& proxy, const asio::execution_context* owner) {
     return std::format(
@@ -692,24 +772,17 @@ pool_key(const Url& url, const std::optional<Url>& proxy, const asio::execution_
 
 } // namespace
 
-// The bundle when `bundle` asks for it or there is no certificate directory, else the directory.
-std::expected<ClientCore::Trust, Error> ClientCore::trust(bool bundle) {
+std::expected<ssl::context*, Error> ClientCore::trust(Roots roots) {
     const std::scoped_lock lock(mutex);
-    if (!directory_context) {
-        directory_context.emplace(make_directory_context(options));
+    auto& made = contexts[std::to_underlying(roots)];
+    if (!made) {
+        made.emplace(make_context(roots, options));
     }
-    auto& directory = *directory_context;
-    if (directory && !bundle) {
-        return Trust{.context = &*directory, .other = true};
+    if (!*made) {
+        return std::unexpected(made->error());
     }
-    if (!bundle_context) {
-        bundle_context.emplace(make_bundle_context(options.ca_file));
-    }
-    auto& ctx = *bundle_context;
-    if (!ctx) {
-        return std::unexpected(ctx.error());
-    }
-    return Trust{.context = &*ctx, .other = directory.has_value()};
+    auto& context = **made;
+    return context ? &*context : nullptr;
 }
 
 namespace {
@@ -1133,15 +1206,11 @@ ClientCore::tunnel(Connection& conn, const Url& url, const Url& proxy) const {
     co_return std::expected<void, Error>{};
 }
 
-// `ask_other` is set when the certificates asked do not vouch for this server and the other set
-// still may: that takes a new connection.
+// `refused` is set when `trusted` does not vouch for this server. Another set may: that takes a new
+// connection.
 asio::awaitable<std::expected<void, Error>>
-ClientCore::handshake(Connection& conn, const Url& url, bool bundle, bool& ask_other) {
-    const auto trusted = trust(bundle);
-    if (!trusted) {
-        co_return std::unexpected(trusted.error());
-    }
-    conn.start_tls(*trusted->context);
+ClientCore::handshake(Connection& conn, const Url& url, ssl::context& trusted, bool& refused) {
+    conn.start_tls(trusted);
     TlsStream& tls = *conn.tls();
     SSL* native = tls.native_handle();
     if (is_ip_literal(url.host)) {
@@ -1171,12 +1240,14 @@ ClientCore::handshake(Connection& conn, const Url& url, bool bundle, bool& ask_o
             co_return std::unexpected(make_error(Code::cancelled, "TLS handshake cancelled"));
         }
         if (const long verify = SSL_get_verify_result(native); verify != X509_V_OK) {
-            ask_other = trusted->other;
-            co_return std::unexpected(make_error(Code::tls,
-                                                 std::format("TLS certificate of {} rejected: {}",
-                                                             url.host,
-                                                             X509_verify_cert_error_string(verify)),
-                                                 "set SSL_CERT_FILE to the CA that signed it"));
+            refused = true;
+            const std::string_view or_else = named(options) ? "" : os::kOrTrustTheCa;
+            co_return std::unexpected(
+                make_error(Code::tls,
+                           std::format("TLS certificate of {} rejected: {}",
+                                       url.host,
+                                       X509_verify_cert_error_string(verify)),
+                           std::format("set SSL_CERT_FILE to the CA that signed it{}", or_else)));
         }
         co_return std::unexpected(
             to_error(ec, std::format("TLS handshake with {}", url.host), Code::tls));
@@ -1193,17 +1264,37 @@ ClientCore::connect(const Url& url,
                     const std::optional<Url>& proxy,
                     std::string key,
                     asio::execution_context* owner) {
-    const auto first = [this] {
+    std::expected<std::unique_ptr<Connection>, Error> conn;
+    bool refused = false;
+    if (!url.tls) {
+        conn = co_await connect_once(url, proxy, std::move(key), owner, nullptr, refused);
+        co_return conn;
+    }
+    auto order = kRoots;
+    {
         const std::scoped_lock lock(mutex);
-        return bundle_first;
-    }();
-    bool ask_other = false;
-    auto conn = co_await connect_once(url, proxy, key, owner, first, ask_other);
-    if (ask_other) {
-        conn = co_await connect_once(url, proxy, std::move(key), owner, !first, ask_other);
+        std::ranges::stable_partition(order, [&](Roots roots) { return roots == vouched; });
+    }
+    for (const Roots roots : order) {
+        const auto context = trust(roots);
+        if (!context) {
+            Error why = context.error();
+            if (refused) {
+                why.message = std::format("{}; {}", conn.error().message, why.message);
+            }
+            co_return std::unexpected(std::move(why));
+        }
+        if (*context == nullptr) {
+            continue;
+        }
+        refused = false;
+        conn = co_await connect_once(url, proxy, key, owner, *context, refused);
         if (conn) {
             const std::scoped_lock lock(mutex);
-            bundle_first = !first;
+            vouched = roots;
+        }
+        if (!refused) {
+            break;
         }
     }
     co_return conn;
@@ -1214,8 +1305,8 @@ ClientCore::connect_once(const Url& url,
                          const std::optional<Url>& proxy,
                          std::string key,
                          asio::execution_context* owner,
-                         bool bundle,
-                         bool& ask_other) {
+                         ssl::context* trusted,
+                         bool& refused) {
     const Url& hop = proxy ? *proxy : url;
     auto endpoints = co_await resolve(hop.host, hop.port);
     if (!endpoints) {
@@ -1244,7 +1335,7 @@ ClientCore::connect_once(const Url& url,
                 co_return std::unexpected(std::move(ok.error()));
             }
         }
-        if (auto ok = co_await handshake(*conn, url, bundle, ask_other); !ok) {
+        if (auto ok = co_await handshake(*conn, url, *trusted, refused); !ok) {
             co_return std::unexpected(std::move(ok.error()));
         }
     }

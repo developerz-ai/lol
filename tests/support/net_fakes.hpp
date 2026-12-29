@@ -139,6 +139,7 @@ inline void add_ext(X509* cert, X509* issuer, int nid, const char* value) {
     X509_EXTENSION_free(ext);
 }
 
+// Without `san` a CA's; without `issuer` one that signs itself.
 inline Cert make_cert(EVP_PKEY* key,
                       const char* cn,
                       X509* issuer,
@@ -157,7 +158,7 @@ inline Cert make_cert(EVP_PKEY* key,
         name, "CN", MBSTRING_ASC, reinterpret_cast<const unsigned char*>(cn), -1, -1, 0);
     X509* signer = issuer != nullptr ? issuer : cert.get();
     X509_set_issuer_name(cert.get(), X509_get_subject_name(signer));
-    if (issuer == nullptr) {
+    if (san == nullptr) {
         add_ext(cert.get(), signer, NID_basic_constraints, "critical,CA:TRUE");
         add_ext(cert.get(), signer, NID_key_usage, "critical,keyCertSign,cRLSign");
     } else {
@@ -193,6 +194,7 @@ struct TestCa {
     std::string ca_pem;
     std::string leaf_pem;
     std::string leaf_key_pem;
+    std::string middle_pem{}; // generate_with_middle
 
     static TestCa generate(const char* san = "DNS:localhost,IP:127.0.0.1") {
         auto ca_key = detail::make_key();
@@ -202,6 +204,37 @@ struct TestCa {
         return {.ca_pem = detail::to_pem(ca.get()),
                 .leaf_pem = detail::to_pem(leaf.get()),
                 .leaf_key_pem = detail::to_pem(leaf_key.get())};
+    }
+
+    // With a second CA between the first and the server's certificate; the server sends it.
+    static TestCa generate_with_middle() {
+        auto ca_key = detail::make_key();
+        auto ca = detail::make_cert(ca_key.get(), "lol test CA", nullptr, ca_key.get(), 1, nullptr);
+        auto middle_key = detail::make_key();
+        auto middle = detail::make_cert(
+            middle_key.get(), "lol test middle CA", ca.get(), ca_key.get(), 2, nullptr);
+        auto leaf_key = detail::make_key();
+        auto leaf = detail::make_cert(leaf_key.get(),
+                                      "localhost",
+                                      middle.get(),
+                                      middle_key.get(),
+                                      3,
+                                      "DNS:localhost,IP:127.0.0.1");
+        return {.ca_pem = detail::to_pem(ca.get()),
+                .leaf_pem = detail::to_pem(leaf.get()) + detail::to_pem(middle.get()),
+                .leaf_key_pem = detail::to_pem(leaf_key.get()),
+                .middle_pem = detail::to_pem(middle.get())};
+    }
+
+    // The first certificate in `pem` as DER.
+    static std::string der(const std::string& pem) {
+        const detail::Bio bio(BIO_new_mem_buf(pem.data(), static_cast<int>(pem.size())));
+        const detail::Cert cert(PEM_read_bio_X509(bio.get(), nullptr, nullptr, nullptr));
+        detail::check(cert != nullptr, "PEM_read_bio_X509");
+        std::string out(static_cast<std::size_t>(i2d_X509(cert.get(), nullptr)), '\0');
+        auto* at = reinterpret_cast<unsigned char*>(out.data());
+        detail::check(i2d_X509(cert.get(), &at) > 0, "i2d_X509");
+        return out;
     }
 
     // Writes the CA into `dir` under its subject hash, as a distro's certificate directory has it,

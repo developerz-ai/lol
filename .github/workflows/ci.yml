@@ -581,6 +581,8 @@ jobs:
       matrix: { part: [1, 2] }
     env:
       LOL_TEST_PART: ${{ matrix.part }}/${{ strategy.job-total }}
+      # tests/net_ca_test.cpp may trust and deny a CA of its own in this machine's System keychain.
+      LOL_TEST_KEYCHAIN: 1
       HOMEBREW_NO_AUTO_UPDATE: 1
       HOMEBREW_NO_INSTALL_CLEANUP: 1
       CCACHE_MAXSIZE: 800M
