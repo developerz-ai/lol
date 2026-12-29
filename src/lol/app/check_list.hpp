@@ -130,7 +130,8 @@ struct CheckRows {
                                 std::span<const PastCheck> hidden,
                                 std::span<const PastCheck> earlier);
 
-// For the judge: each call with a check, by its whole line; of several checks the worst.
+// For the judge: each call with a check, by its whole line; of several checks in it the worst. The
+// same line of two calls is two: each ran on its own files, maybe in another worktree.
 [[nodiscard]] std::vector<agent::CheckFact> for_judge(std::span<const CheckList::Check> checks);
 
 // `checks` as a public page may show them (contracts § 3b, the receipt): the repo's gate first,

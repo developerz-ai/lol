@@ -451,12 +451,14 @@ std::vector<agent::CheckFact> for_judge(std::span<const CheckList::Check> checks
     for (const auto& check : checks) {
         const auto& line = check.line;
         const auto& standing = check.standing;
-        auto fact = std::ranges::find(out, line, &agent::CheckFact::command);
+        auto fact = std::ranges::find_if(out, [&](const agent::CheckFact& f) {
+            return f.command == line && f.call == check.call;
+        });
         if (fact == out.end()) {
             fact = out.insert(
                 fact,
                 {.command = line, .tree = Tree::same, .top = standing.top, .call = check.call});
-        } else if (fact->top != standing.top || fact->call != check.call) {
+        } else if (fact->top != standing.top) {
             fact->top.clear();
         }
         if (standing.still == Still::changed) {

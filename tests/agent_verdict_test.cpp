@@ -6,6 +6,7 @@
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>
 
+#include <format>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -325,6 +326,60 @@ TEST_CASE("verdict: a check that the run broke stays open, however often it is n
     evidence.commands.push_back(run("./check.sh", 0, 6)); // green since
     evidence.checks = {{.command = "./check.sh"}};
     CHECK(lets_go("the report: it says exit 0, and #2 of `./check.sh` exits 1"));
+    // Failure first: with a newer green run of the same line in another worktree, the number of the
+    // red one was no longer its name.
+    evidence.commands = {run("make test", 1, 7), run("make test", 0, 8), run("make lint", 1, 9)};
+    evidence.commands[1].agent = "worker:b";
+    evidence.checks = {{.command = "make test",
+                        .broken = {"make test"},
+                        .call = {.agent = "worker:a", .id = "1"}}};
+    CHECK_FALSE(lets_go("the report: it says exit 0, and #7 exits 1"));
+    CHECK(lets_go("the report: it says exit 0, and #9 exits 1"));
+    evidence.commands = {run("make lint", 1, 9)}; // its run is no longer listed
+    CHECK_FALSE(lets_go("the report: it says exit 0, and `make test` exits 1"));
+}
+
+TEST_CASE("verdict: a check that the run broke is no wish, whoever asked for its item",
+          "[agent][judge]") {
+    // Failure first: named as a gap, and its item in the same reply as one that nobody asked for,
+    // a red check was let go at once, and the run was done.
+    Evidence evidence;
+    evidence.commands = {
+        {.agent = "main", .command = "./check.sh", .exit_code = 1, .seq = 2},
+        {.agent = "main", .command = "npx playwright test", .exit_code = 1, .seq = 3}};
+    evidence.checks = {{.command = "./check.sh", .broken = {"./check.sh"}}};
+    const auto says = [&](const boost::json::value& asked, const std::string& gap) {
+        const boost::json::object of{{"item", 1}, {"asked", asked}, {"call", 0}};
+        return held("add a() to api.py", {"./check.sh passes"}, {of}, {gap}, evidence);
+    };
+    for (const boost::json::value& nobody : {boost::json::value(""), boost::json::value()}) {
+        for (const std::string gap : {"item 1: #2 exits 1", "\"./check.sh passes\": #2 exits 1"}) {
+            const auto open = says(nobody, gap);
+            CHECK_FALSE(open.met);
+            CHECK(open.gaps == std::vector<std::string>{gap});
+            CHECK(open.dropped.empty());
+        }
+        CHECK(says(nobody, "item 1: say in the README how to run it").met);
+    }
+    evidence.checks = {{.command = "./check.sh"}}; // red before the run began
+    CHECK(says("", "item 1: #2 exits 1").met);
+    // One that is red for lack of a browser stays red, whatever the run does.
+    evidence.no_browser = true;
+    evidence.checks = {{.command = "npx playwright test", .broken = {"npx playwright test"}}};
+    CHECK(says("", "item 1: #3 exits 1: install a browser").met);
+}
+
+TEST_CASE("verdict: the user's data is owed back, whatever its file is called", "[agent][judge]") {
+    // Failure first: the judge's words were compared in lower case with a path that has capitals.
+    const std::string path = GENERATE(
+        as<std::string>{}, "App_Data/Shop.db", "App_Data/Shop List.db", "old/shop list.db");
+    const auto evidence = known(false, {}, path + ": changed; as it was: /copies/1\n");
+    for (const auto& gap : {std::format("item 1: put `{}` back", path),
+                            std::format("item 1: call #9 deleted 40 rows of {}: undo it", path)}) {
+        CHECK(held("a page", {"it opens"}, {item(1, "", 0)}, {gap}, evidence).gaps ==
+              std::vector<std::string>{gap});
+    }
+    CHECK(held("a page", {"it opens"}, {item(1, "", 0)}, {"item 1: open it"}, evidence).met);
 }
 
 TEST_CASE("verdict: nobody is sent for a browser this machine does not have", "[agent][judge]") {

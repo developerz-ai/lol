@@ -209,18 +209,32 @@ bool test_path(std::string_view path) {
 
 namespace {
 
-// Per call the fact about it, if any: a fact is about the newest run of its command.
+// Per call the fact about it, if any. A fact is about its own run alone: another of the same line
+// may be of another worktree. What it says is not shown as current beside a newer run of the line
+// of which nothing is known, as of one that went to the background.
 std::vector<const CheckFact*> trees_of(const std::vector<CommandRecord>& calls,
                                        const std::vector<CheckFact>& checks) {
     std::vector<const CheckFact*> out(calls.size(), nullptr);
     for (const auto& check : checks) {
-        const auto command = shown_call("bash", check.command);
+        const auto line = shown_call("bash", check.command);
         for (std::size_t i = calls.size(); i-- > 0;) {
-            // Also one that went to the background: what an older one said is not current then.
-            if (calls[i].tool.starts_with("bash") && calls[i].command == command) {
+            const auto& call = calls[i];
+            if (call.tool == "bash" && call.command == line &&
+                CallRef{.agent = call.agent, .id = call.id} == check.call) {
                 out[i] = &check;
                 break;
             }
+        }
+    }
+    std::set<std::string_view> unknown; // the lines of such newer runs
+    for (std::size_t i = calls.size(); i-- > 0;) {
+        if (!calls[i].tool.starts_with("bash")) {
+            continue;
+        }
+        if (out[i] == nullptr) {
+            unknown.insert(calls[i].command);
+        } else if (out[i]->tree == CheckFact::Tree::same && unknown.contains(calls[i].command)) {
+            out[i] = nullptr;
         }
     }
     return out;
@@ -517,7 +531,9 @@ std::vector<HashBatch> hash_object_batches(std::span<const std::string_view> pat
     };
     for (std::size_t i = 0; i < paths.size(); ++i) {
         const auto path = paths[i];
-        if (path.contains('\n')) { // --stdin-paths reads lines: this one goes alone
+        // --stdin-paths reads lines, drops a carriage return at the end of one, and takes a quote
+        // in front for git's own quoting: such a path goes alone.
+        if (path.contains('\n') || path.ends_with('\r') || path.starts_with('"')) {
             close(i);
             out.push_back({"git hash-object -- " + shell_quote(path), paths.subspan(i, 1)});
             continue;
@@ -753,7 +769,17 @@ boost::asio::awaitable<std::string> EvidenceCollector::pr_states(const std::vect
     }
     std::string out;
     std::size_t shown = 0;
-    for (std::size_t from = 0; from < numbers.size(); from += kPrsPerQuery) {
+    bool cut = false;
+    const auto add = [&out, &cut](std::string_view row) {
+        constexpr std::size_t kNotice = 64; // the room of the line that says what was left out
+        cut = cut || out.size() + row.size() + 1 + kNotice > kPrStatesMax;
+        if (!cut) {
+            out += row;
+            out += '\n';
+        }
+        return !cut;
+    };
+    for (std::size_t from = 0; from < numbers.size() && !cut; from += kPrsPerQuery) {
         const auto batch = std::span(numbers).subspan(from);
         auto answer = co_await shell_.run(pr_query(batch), cwd_);
         if (answer && answer->exit_code == 127) {
@@ -768,19 +794,15 @@ boost::asio::awaitable<std::string> EvidenceCollector::pr_states(const std::vect
                 : pr_state_lines(answer->output);
         if (!lines) {
             const auto asked = batch.first(std::min(batch.size(), kPrsPerQuery));
-            out += std::format(
-                "PRs #{} to #{}: unavailable: {}\n", asked.front(), asked.back(), lines.error());
+            add(std::format(
+                "PRs #{} to #{}: unavailable: {}", asked.front(), asked.back(), lines.error()));
             continue;
         }
         for (const auto& line : *lines) {
-            if (out.size() + line.size() + 1 > kPrStatesMax) {
-                break;
-            }
-            out += line + "\n";
-            ++shown;
+            shown += add(line) ? 1U : 0U;
         }
     }
-    if (shown < numbers.size() && out.size() + 64 > kPrStatesMax) {
+    if (cut) {
         out += std::format("[cut: {} of {} PRs shown]\n", shown, numbers.size());
     }
     if (out.ends_with('\n')) {

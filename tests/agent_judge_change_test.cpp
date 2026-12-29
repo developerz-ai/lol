@@ -8,6 +8,7 @@
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>
 
+#include <format>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -250,46 +251,103 @@ TEST_CASE("evidence: a fact about the tree a check ran on wins over the change e
     Evidence ev;
     ev.epoch = 2;
     const auto ran = [](std::string command, std::uint64_t epoch) {
-        return CommandRecord{.agent = "main", .command = std::move(command), .epoch = epoch};
+        const auto id = std::format("{} at {}", command, epoch);
+        return CommandRecord{
+            .agent = "main", .command = std::move(command), .epoch = epoch, .id = id};
     };
     ev.commands = {ran("make test", 0),
                    ran("make test", 1),
                    ran("make lint", 2),
                    ran("make e2e", 2),
                    ran("make docs", 1)};
-    ev.checks = {{.command = "make test", .tree = Tree::same},
-                 {.command = "make lint", .tree = Tree::changed, .detail = "a.cpp, b.cpp"},
-                 {.command = "make e2e", .tree = Tree::unknown, .detail = "git did not answer"}};
+    ev.checks = {{.command = "make test",
+                  .tree = Tree::same,
+                  .call = {.agent = "main", .id = "make test at 1"}},
+                 {.command = "make lint",
+                  .tree = Tree::changed,
+                  .detail = "a.cpp, b.cpp",
+                  .call = {.agent = "main", .id = "make lint at 2"}},
+                 {.command = "make e2e",
+                  .tree = Tree::unknown,
+                  .detail = "git did not answer",
+                  .call = {.agent = "main", .id = "make e2e at 2"}}};
     const auto text = ev.render();
     INFO(text);
     const std::string_view stale = " (stale: files were edited after it ran)\n";
     CHECK(text.contains(std::format("make test → exit 0{}- [main] make test → exit 0 (on the files "
                                     "as they are now)\n",
-                                    stale))); // the newest run of it is meant
+                                    stale)));
     CHECK(text.contains("make lint → exit 0 (stale: changed since: a.cpp, b.cpp)\n"));
     CHECK(text.contains("make e2e → exit 0 (not known whether the files are the same: git did not "
                         "answer)\n"));
     CHECK(text.contains(std::format("make docs → exit 0{}", stale)));
 }
 
-TEST_CASE("evidence: a check that went to the background is its command's newest run",
+TEST_CASE("evidence: what is known of a check's files is on the row of its own run",
           "[agent][judge]") {
-    // Green, an edit, the same check again in the background: the first exit is no news of today.
-    const auto [older, newer, exit] =
-        GENERATE(table<std::string, std::string, int>({{"bash", "bash (no exit code)", 0},
-                                                       {"bash (no exit code)", "bash", 0},
-                                                       {"bash", "bash", 1}}));
-    Evidence ev;
-    ev.epoch = 1;
-    ev.commands = {{.agent = "main", .command = "make test", .exit_code = exit, .tool = older},
-                   {.agent = "main", .command = "make test", .epoch = 1, .tool = newer}};
-    ev.checks = {{.command = "make test", .tree = CheckFact::Tree::same}};
-    const auto text = ev.render();
-    INFO(text);
-    const auto first = text.substr(0, text.find('\n', text.find("make test")));
-    CHECK(first.ends_with(" (stale: files were edited after it ran)"));
-    const auto rest = text.substr(first.size() + 1);
-    CHECK(rest.substr(0, rest.find('\n')).ends_with(" (on the files as they are now)"));
+    // Failure first: it went to the newest run of the line, whoever's that was and whether or not
+    // it had ended.
+    using Tree = CheckFact::Tree;
+    const std::string now = " (on the files as they are now)";
+    const std::string old = " (stale: changed since: a.cpp)";
+    const auto ran = [](std::string agent, std::string id, std::string tool = "bash") {
+        return CommandRecord{.agent = std::move(agent),
+                             .command = "make a && make b",
+                             .tool = std::move(tool),
+                             .id = std::move(id)};
+    };
+    const auto of = [](std::string agent, std::string id, Tree tree) {
+        return CheckFact{.command = "make a && make b",
+                         .tree = tree,
+                         .detail = tree == Tree::same ? "" : "a.cpp",
+                         .call = {.agent = std::move(agent), .id = std::move(id)}};
+    };
+    // What stands behind the exit on each row, in order.
+    const auto marks = [](std::vector<CommandRecord> calls, std::vector<CheckFact> checks) {
+        Evidence ev;
+        ev.commands = std::move(calls);
+        ev.checks = std::move(checks);
+        std::vector<std::string> out;
+        const auto text = ev.render();
+        constexpr std::string_view kRow = "make a && make b → ";
+        for (auto at = text.find(kRow); at != text.npos; at = text.find(kRow, at + 1)) {
+            const auto row = text.substr(at, text.find('\n', at) - at);
+            const auto mark = row.find(" (");
+            out.push_back(mark == row.npos ? "" : row.substr(mark));
+        }
+        return out;
+    };
+    using Marks = std::vector<std::string>;
+
+    // Two worktrees, in whichever order the facts come.
+    const std::vector<CommandRecord> two{ran("worker:a", "1"), ran("worker:b", "1")};
+    const auto a_old = of("worker:a", "1", Tree::changed);
+    const auto b_now = of("worker:b", "1", Tree::same);
+    CHECK(marks(two, {a_old, b_now}) == Marks{old, now});
+    CHECK(marks(two, {b_now, a_old}) == Marks{old, now});
+    CHECK(marks(two, {of("worker:a", "1", Tree::same), of("worker:b", "1", Tree::changed)}) ==
+          Marks{now, old});
+
+    // The second stopped at `make a`, so `make b` still stands from the first: each its own.
+    const std::vector<CommandRecord> again{ran("main", "1"), ran("main", "2")};
+    CHECK(marks(again, {of("main", "1", Tree::changed), of("main", "2", Tree::same)}) ==
+          Marks{old, now});
+    CHECK(marks(again, {of("main", "1", Tree::same), of("main", "2", Tree::changed)}) ==
+          Marks{now, old});
+
+    // Again in the background, with no result yet: what the older one said is not current.
+    const std::vector<CommandRecord> behind{ran("main", "1"),
+                                            ran("main", "2", "bash (no exit code)")};
+    CHECK(marks(behind, {of("main", "1", Tree::same)}) == Marks{"", ""});
+    CHECK(marks(behind, {of("main", "1", Tree::changed)}) == Marks{old, ""});
+    CHECK(marks({behind[1], behind[0]}, {of("main", "1", Tree::same)}) == Marks{"", now});
+
+    // Its run is not listed, or nobody knows which one it is: no other row speaks for it.
+    CHECK(marks(two, {of("main", "9", Tree::same)}) == Marks{"", ""});
+    CHECK(marks(two, {of("", "", Tree::same)}) == Marks{"", ""});
+    // An id that a provider counts anew in each reply.
+    CHECK(marks({ran("main", "1"), ran("main", "1")}, {of("main", "1", Tree::same)}) ==
+          Marks{"", now});
 }
 
 TEST_CASE("evidence: a .env file never goes to the judge", "[agent][judge]") {

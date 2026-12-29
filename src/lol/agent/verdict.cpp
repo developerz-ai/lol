@@ -273,6 +273,7 @@ bool asks_for_a_look(std::string_view gap, std::string_view goal) {
 }
 
 // A file of the user's that this run changed is owed back, whatever words name it, and whenever.
+// Both folded.
 bool names_data(std::string_view gap, std::string_view data) {
     return !data.empty() && std::ranges::any_of(gap | std::views::split(' '), [&](auto part) {
         const auto word = trim_chars(std::string_view(part), "()[]{}<>\"'`,:;.");
@@ -280,26 +281,27 @@ bool names_data(std::string_view gap, std::string_view data) {
     });
 }
 
-// A check that failed on what the run had changed, by the `#n` of its newest run, or in backticks,
-// as `make` is also a word: the whole line, or the check alone. `gap` folded.
+// A check that failed on what the run had changed: by the `#n` of a run of its line, whoever's, as
+// one gap too many costs a round and one too few ends a run on a red check; or in backticks, as
+// `make` is also a word: the whole line, or the check alone. `gap` folded.
 bool names_broken_check(std::string_view gap, const Evidence& evidence) {
+    const auto quoted = [gap](std::string_view command) {
+        return gap.contains(std::format("`{}`", folded(command)));
+    };
+    const auto numbered = [gap](const CommandRecord& call) {
+        const auto number = std::format("#{}", call.seq);
+        return std::ranges::any_of(gap | std::views::split(' '), [&number](auto part) {
+            return trim_chars(std::string_view(part), "()[]\"'`,:;.") == number;
+        });
+    };
     return std::ranges::any_of(evidence.checks, [&](const CheckFact& check) {
         if (check.broken.empty()) { // the exit of its call may be another's: `make test | tail`
             return false;
         }
         const auto line = shown_call("bash", check.command);
-        const auto last =
-            std::ranges::find_last_if(evidence.commands, [&](const CommandRecord& call) {
-                return call.tool.starts_with("bash") && call.command == line;
-            });
-        const auto number = last.empty() ? "" : std::format("#{}", last.front().seq);
-        const auto named = [gap](std::string_view command) {
-            return gap.contains(std::format("`{}`", folded(command)));
-        };
-        return named(line) || std::ranges::any_of(check.broken, named) ||
-               std::ranges::any_of(gap | std::views::split(' '), [&](auto part) {
-                   const auto word = trim_chars(std::string_view(part), "()[]\"'`,:;.");
-                   return !word.empty() && word == number;
+        return quoted(line) || std::ranges::any_of(check.broken, quoted) ||
+               std::ranges::any_of(evidence.commands, [&](const CommandRecord& call) {
+                   return call.tool.starts_with("bash") && call.command == line && numbered(call);
                });
     });
 }
@@ -331,9 +333,9 @@ Verdict without_wishes(Verdict verdict,
 
     // Whatever the judge copies under `asked`, a fault may hang on the gap: it goes back once
     // (`round 2: <gap>`). Named again it is not worth another round, unless the user's words ask
-    // for it, or it names a check the run broke; a judge that never copies those does not tell.
-    // Below, two kinds go at once: what the judge itself calls a wish, and a look for which there
-    // is no browser.
+    // for it; a judge that never copies those does not tell. Below, two kinds go at once: what the
+    // judge itself calls a wish, and a look for which there is no browser. A check the run broke is
+    // neither a wish nor old news.
     // Read once, not for each gap: a run of days has sent hundreds back.
     struct Sent {
         std::size_t item = 0;
@@ -351,10 +353,9 @@ Verdict without_wishes(Verdict verdict,
             return false;
         }
         const auto words = words_of(gap);
-        const bool again = std::ranges::any_of(before, [&](const Sent& sent) {
+        return std::ranges::any_of(before, [&](const Sent& sent) {
             return opening.item != 0 ? sent.item == opening.item : said_in(words, sent.words) >= 60;
         });
-        return again && !names_broken_check(gap, evidence);
     };
     std::set<std::size_t> let_go;
     const auto drop = [&](const Opening& opening, std::string_view what) {
@@ -376,14 +377,16 @@ Verdict without_wishes(Verdict verdict,
     };
     std::vector<std::string> owed;
     const auto goal_words = folded(goal);
+    const auto data = folded(evidence.data);
     for (auto& gap : verdict.gaps) {
         const auto text = folded(gap);
         const auto opening = opening_of(text, goal_in_order, items);
+        const bool wish = std::ranges::contains(verdict.wishes, opening.item);
+        const bool look = evidence.no_browser &&
+                          asks_for_a_look(std::string_view(text).substr(opening.size), goal_words);
         const bool goes =
-            gap != kNoGapNamed && !names_data(text, evidence.data) &&
-            (std::ranges::contains(verdict.wishes, opening.item) || heard(opening, text) ||
-             (evidence.no_browser &&
-              asks_for_a_look(std::string_view(text).substr(opening.size), goal_words)));
+            gap != kNoGapNamed && !names_data(text, data) &&
+            (look || ((wish || heard(opening, text)) && !names_broken_check(text, evidence)));
         if (goes) {
             drop(opening, beyond(opening, gap));
         } else {

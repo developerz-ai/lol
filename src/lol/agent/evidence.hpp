@@ -27,7 +27,7 @@ namespace lol::agent {
 struct CheckFact {
     enum class Tree : std::uint8_t { same, changed, unknown };
 
-    std::string command{}; // as the agent sent it, whole; its newest run is meant
+    std::string command{}; // the line as the agent sent it, whole
     Tree tree = Tree::unknown;
     std::string detail{}; // the files that changed, or why it is not known
     // Its checks that are red, and first so on files this run had changed: green before that, or
@@ -35,7 +35,7 @@ struct CheckFact {
     // that is not known.
     std::vector<std::string> broken{};
     std::filesystem::path top{}; // the checkout it ran in; empty: not known, or more than one
-    CallRef call{};              // that newest run
+    CallRef call{};              // the run it is about: the same line may have run elsewhere too
 };
 
 inline constexpr std::size_t kEvidenceCommands = 80;
@@ -105,8 +105,9 @@ RawDiff read_raw_diff(std::string&& raw) = delete;
 
 // Shell commands that print the blob id of each path, in order, run from the checkout's top:
 // `printf '%s\n' … | git hash-object --stdin-paths`, each at most kHashBatch bytes long; a path
-// with a line break in it gets a `git hash-object -- '<path>'` of its own. Run on the shell's
-// blocking pool, never the agent's strand.
+// that git would not read there as it is written (a line break in it, a `"` in front) gets a
+// `git hash-object -- '<path>'` of its own. Run on the shell's blocking pool, never the agent's
+// strand.
 inline constexpr std::size_t kHashBatch = std::size_t{128} * 1024;
 
 struct HashBatch {

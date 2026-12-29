@@ -6,10 +6,14 @@
 
 #include "support/agent_fakes.hpp"
 
+#include <boost/json.hpp>
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 
 #include <algorithm>
 #include <array>
+#include <format>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -65,6 +69,55 @@ TEST_CASE("evidence: a run that never went to the forge asks it nothing", "[agen
         }
     }
     CHECK(states().contains("#3 OPEN feat/x"));
+}
+
+TEST_CASE("evidence: a PR with no room for its row is said, within the limit", "[agent][judge]") {
+    // Failure first: with room for a notice, but not for the next row, the rest went unsaid.
+    const auto row = GENERATE(std::size_t{1000}, std::size_t{1023}, std::size_t{1024});
+    const auto count = GENERATE(3, 20);
+    PrLedger ledger;
+    boost::json::object repo;
+    for (int n = 101; n <= 100 + count; ++n) {
+        ledger.upsert({.number = n, .state = "open"});
+        const auto head = std::format("#{} OPEN head= checks: 0 passed, 0 skipped, 0 pending, ", n);
+        const std::string name(row - head.size() - std::string_view("1 failing ()\n").size(), 'x');
+        repo[std::format("p{}", n)] = boost::json::parse(std::format(
+            R"({{"number": {}, "state": "OPEN", "commits": {{"nodes": [{{"commit":
+                {{"statusCheckRollup": {{"contexts": {{"nodes":
+                    [{{"name": "{}", "conclusion": "FAILURE"}}]}}}}}}}}]}}}})",
+            n,
+            name));
+    }
+    FakeShell shell;
+    shell.on("git diff", 0, "");
+    shell.on("git status", 0, "");
+    shell.on("command -v gh",
+             0,
+             boost::json::serialize(
+                 boost::json::object{{"data", boost::json::object{{"repository", repo}}}}));
+    const TempDir dir;
+    CommandLog log;
+    const auto states = run_co(
+                            [](FakeShell& sh, const TempDir& d, CommandLog& l, PrLedger& prs)
+                                -> asio::awaitable<Evidence> {
+                                EvidenceCollector c(sh, d.path(), "abc");
+                                c.use_ledger(&prs);
+                                co_return co_await c.collect("done", l, "goal");
+                            },
+                            shell,
+                            dir,
+                            log,
+                            ledger)
+                            .pr_states;
+    CHECK(states.size() <= kPrStatesMax);
+    const auto rows = std::ranges::count(states, '#');
+    if (count == 3) {
+        CHECK(rows == 3);
+        CHECK_FALSE(states.contains("[cut: "));
+    } else {
+        CHECK(states.ends_with(std::format("\n[cut: {} of 20 PRs shown]", rows)));
+        CHECK(rows >= 15);
+    }
 }
 
 TEST_CASE("evidence: probes that fail are reported, not dropped", "[agent][judge]") {
@@ -594,6 +647,8 @@ TEST_CASE("fingerprint: hash-object commands are bounded, and a path is one word
     }
     names.emplace_back("it's here");
     names.emplace_back("two\nlines");
+    names.emplace_back("\"quoted");
+    names.emplace_back("carriage\r");
     std::vector<std::string_view> paths(names.begin(), names.end());
     std::vector<std::string> commands;
     for (auto& batch : hash_object_batches(paths)) {
@@ -605,10 +660,49 @@ TEST_CASE("fingerprint: hash-object commands are bounded, and a path is one word
         CHECK(c.size() <= kHashBatch);
         words += static_cast<std::size_t>(std::ranges::count(c, '\'')) / 2;
     }
-    CHECK(
-        commands[commands.size() - 2].ends_with("'it'\\''s here' | git hash-object --stdin-paths"));
-    CHECK(commands.back() == "git hash-object -- 'two\nlines'");
-    CHECK(words >= 5002);
+    const auto last = std::span(commands).last(4);
+    CHECK(last[0].ends_with("'it'\\''s here' | git hash-object --stdin-paths"));
+    CHECK(last[1] == "git hash-object -- 'two\nlines'");
+    CHECK(last[2] == "git hash-object -- '\"quoted'");
+    CHECK(last[3] == "git hash-object -- 'carriage\r'");
+    CHECK(words >= 5004);
+}
+
+TEST_CASE("fingerprint: an edit counts, whatever git would read in the file's name",
+          "[agent][judge]") {
+    // Failure first: `--stdin-paths` takes a quote in front for git's own quoting and drops a
+    // carriage return at the end, so each edit hashed the same error.
+    const std::string name = GENERATE(as<std::string>{}, "\"a.txt", "a.txt\r", "a\nb.txt");
+    const bool tracked = GENERATE(true, false);
+    RealShell shell;
+    TempDir dir;
+    dir.write("base.txt", "base\n");
+    if (tracked) {
+        dir.write(name, "zero\n");
+    }
+    REQUIRE(run_sh(dir.path(),
+                   "git init -q && git config user.email t@t && git config user.name t && "
+                   "git add -A && git commit -qm base")
+                .exit_code == 0);
+    const auto start = run_sh(dir.path(), "git rev-parse HEAD").output.substr(0, 40);
+    const auto hash = [&](std::string_view text) {
+        dir.write(name, text);
+        CommandLog log;
+        return run_co(
+                   [](RealShell& sh, TempDir& d, CommandLog& l, std::string s)
+                       -> asio::awaitable<Evidence> {
+                       EvidenceCollector ev(sh, d.path(), std::move(s));
+                       co_return co_await ev.collect("done", l, "goal");
+                   },
+                   shell,
+                   dir,
+                   log,
+                   start)
+            .diff_hash;
+    };
+    const auto one = hash("one\n");
+    CHECK(hash("two\n") != one);
+    CHECK(hash("one\n") == one);
 }
 
 namespace {
