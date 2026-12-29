@@ -225,6 +225,10 @@ export interface Flaky extends Red {
   readonly times: number;
 }
 
+/** When that attempt began; of one between the first and the newest, which the list of runs does not
+ * date, the time of the newest: rather a test too many than one that is hidden. */
+const redAt = ({ run, attempt }: Red): string => (attempt === 1 ? run.at : run.startedAt);
+
 /** What is main's: its pushes and nightlies. */
 const onMain = (r: RunRow): boolean => r.branch === 'main' && r.event !== 'pull_request';
 
@@ -246,21 +250,21 @@ export function flaky(reds: readonly Red[]): Flaky[] {
         new Set(all.map((r) => r.run.branch)).size > 1,
     )
     .map((all) => ({
-      ...all.reduce((a, b) => (b.run.at > a.run.at ? b : a)),
+      ...all.reduce((a, b) => (redAt(b) > redAt(a) ? b : a)),
       times: new Set(all.map((r) => `${r.run.id}-${r.attempt}`)).size,
     }))
-    .sort((a, b) => b.times - a.times || b.run.at.localeCompare(a.run.at));
+    .sort((a, b) => b.times - a.times || redAt(b).localeCompare(redAt(a)));
 }
 
 /** Has it passed so often since? A push to main takes its pull request's verdict: it ran no test. */
-export const passedSince = ({ run }: Flaky, runs: readonly RunRow[]): boolean =>
+export const passedSince = (red: Flaky, runs: readonly RunRow[]): boolean =>
   runs.filter(
     (r) =>
       onMain(r) &&
       r.event !== 'push' &&
       r.conclusion === 'success' &&
-      r.at > run.at &&
-      r.head !== run.head,
+      r.at > redAt(red) &&
+      r.head !== red.run.head,
   ).length >= PASSES;
 
 /** The attempts of a run that ended red: the last one by its conclusion, and each one before it,
@@ -346,7 +350,7 @@ async function sinceNightly({ gh, red, now }: Deps, last: RunRow): Promise<strin
   );
   const isVerdict = (conclusion = ''): boolean =>
     ['success', 'failure', 'timed_out'].includes(conclusion);
-  const ended = byHand.filter((r) => r.at > last.at && isVerdict(r.conclusion));
+  const ended = byHand.filter((r) => r.at > last.startedAt && isVerdict(r.conclusion));
   for (const r of ended) {
     const [jobs, again, lacks] = await Promise.all([
       red.ends(last.id, last.attempt),
@@ -490,7 +494,7 @@ async function flakyTests({ gh, red, now, changedSince }: Deps): Promise<string[
     ...capped(
       found.map((f, i) => {
         const where = onMain(f.run) ? 'main' : f.run.branch;
-        const last = `last: ${f.job}, ${where}, ${ago(now() - Date.parse(f.run.at))} ago`;
+        const last = `last: ${f.job}, ${where}, ${ago(now() - Date.parse(redAt(f)))} ago`;
         const changed =
           changes[i] === undefined
             ? ''

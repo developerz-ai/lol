@@ -17,6 +17,7 @@ import {
 import { type Runner, run } from './lib/exec';
 import { EXIT, main } from './lib/exit';
 import { Git } from './lib/git';
+import { isNightly } from './lib/scope';
 import { type Leg, parseLegs, parseWebLegs, type WebLeg } from './lib/workflow';
 
 export const HELP = `Usage: bun scripts/ci-scope.ts
@@ -233,7 +234,7 @@ export async function scopeHere(
     return graded === undefined ? scope : { ...scope, why: `${scope.why}; since ${graded.url}` };
   } catch (error) {
     const text = error instanceof Error ? error.message : String(error);
-    return everyLeg(legs, `scope failed (${text.split('\n')[0]})`);
+    return everyLeg(legs, `scope failed (${text.split('\n')[0]})`, isNightly(env));
   }
 }
 

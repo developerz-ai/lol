@@ -35,6 +35,7 @@ const row = (id: string, over: Partial<RunRow> = {}): RunRow => ({
   branch: `feat/${id}`,
   head: sha('b'),
   at: hoursAgo(5),
+  startedAt: over.at ?? hoursAgo(5),
   ...over,
 });
 
@@ -243,6 +244,13 @@ describe('a red nightly, and what ran since', () => {
       },
       { byHand: [byHand('41', 1)], jobs: { '41-1': all }, lacking: [sha('e')] },
       { byHand: [byHand('41', 10)], jobs: { '41-1': all } },
+      // Of before the nightly was run again, and red again.
+      {
+        nightly: [{ ...red4, attempt: 2, startedAt: hoursAgo(1) }],
+        byHand: [byHand('41', 2)],
+        logs: { '30-2': red('ui: it blinks') },
+        jobs: { '30-2': { ...all, macos: 'failure' }, '41-1': all },
+      },
       { byHand: [byHand('41', 1, { conclusion: 'cancelled' })], jobs: { '41-1': all } },
       { byHand: [byHand('41', 1, { status: 'in_progress', conclusion: '' })] },
     ];
@@ -425,6 +433,24 @@ describe('red now and then', () => {
       { event: 'pull_request' },
     ])
       expect({ none, passed: passed(none) }).toEqual({ none, passed: false });
+  });
+
+  test('an old run that is run again and fails: three passes from before that do not count', () => {
+    const again = row('5', { attempt: 2, conclusion: 'failure', at: hoursAgo(30) });
+    const old = { ...again, event: 'push', branch: 'main', startedAt: hoursAgo(1) };
+    const passes = (h: number) =>
+      ['6', '7', '8'].map((id) =>
+        row(id, { event: 'schedule', branch: 'main', head: sha('c'), at: hoursAgo(h) }),
+      );
+    const since = (h: number, ...reds: Parameters<typeof flaky>[0]) =>
+      flaky(reds).map((f) => `${f.run.id}-${f.attempt} ${passedSince(f, passes(h))}`);
+    expect(since(4, at(old, 'x', 1), at(old, 'x', 2))).toEqual(['5-2 false']);
+    expect(since(0.5, at(old, 'x', 1), at(old, 'x', 2))).toEqual(['5-2 true']);
+    // It passed when it was run again: red 30 hours ago, no later.
+    expect(since(4, at({ ...old, conclusion: 'success' }, 'x', 1))).toEqual(['5-1 true']);
+    // The newest failure is the old run's, not that of the run that was made after it.
+    const between = row('9', { event: 'push', branch: 'main', at: hoursAgo(20) });
+    expect(since(4, at(between, 'x'), at(old, 'x', 2))).toEqual(['5-2 false']);
   });
 
   test('the attempts to read: a red end, and each one that was run again', () => {

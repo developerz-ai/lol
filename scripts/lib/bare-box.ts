@@ -2,10 +2,12 @@
 // waits for the dead it is given, and what an account makes is its own alone (umask 077). Each of the
 // two made the gate red on somebody's machine while CI was green (#227).
 
-/** Takes the orphans of all below it (PR_SET_CHILD_SUBREAPER) and never waits for one. */
+/** Takes the orphans of all below it (PR_SET_CHILD_SUBREAPER) and never waits for one. Python gives a
+ * command that signal 15 ended as -15, a shell as 143. */
 const KEEPS_THE_DEAD = `import ctypes, subprocess, sys
 if ctypes.CDLL(None).prctl(36, 1, 0, 0, 0) != 0: sys.exit('bare-box: no PR_SET_CHILD_SUBREAPER')
-sys.exit(subprocess.call(sys.argv[1:], close_fds=False))`;
+code = subprocess.call(sys.argv[1:], close_fds=False)
+sys.exit(code if code >= 0 else 128 - code)`;
 
 const python = (): boolean => Bun.which('python3', { PATH: process.env['PATH'] ?? '' }) !== null;
 

@@ -5,7 +5,9 @@
 import { afterAll, describe, expect, test } from 'bun:test';
 import { generateKeyPairSync } from 'node:crypto';
 import {
+  appendFileSync,
   chmodSync,
+  copyFileSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -186,6 +188,21 @@ esac`,
     expect(await key('1', 'mold')).toBe(mold);
     expect(await key('2', 'mold')).not.toBe(mold);
     expect(await key('1', 'mold', 'ccache')).not.toBe(mold);
+  });
+
+  // A key that nothing reads until the next cold run is a key that nothing proved.
+  test('--key is another one after a change to a file the install reads', async () => {
+    const files = ['apt-tools.sh', 'llvm-apt.sh', 'ubuntu-toolchain-r.asc'];
+    const dir = mkdtempSync(join(scratch, 'apt-key-'));
+    for (const file of files) copyFileSync(join(root, 'ci', file), join(dir, file));
+    const key = async () =>
+      (await run(['bash', join(dir, 'apt-tools.sh'), '--key', 'g++-16'])).stdout.trim();
+    const keys = [await key()];
+    for (const file of files) {
+      appendFileSync(join(dir, file), '\n# changed\n');
+      keys.push(await key());
+    }
+    expect(new Set(keys).size).toBe(files.length + 1);
   });
 
   test('the build legs install through it', () => {

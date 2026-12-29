@@ -12,7 +12,7 @@ import { DEPS_RECORD } from './lib/cmake';
 import { EXIT, type ScriptExit } from './lib/exit';
 import { fakeRunner, type Handler } from './lib/fake-runner';
 import { Git } from './lib/git';
-import { Steps } from './lib/log';
+import { Steps, timeLimited } from './lib/log';
 import { PINNED_TOOLS, storedPath, type ToolName } from './lib/pinned-tools';
 
 const repo = join(import.meta.dir, '..');
@@ -58,7 +58,8 @@ function ctx(handler: Handler, env: Record<string, string> = {}, root = repo) {
 const everyStep: Handler = (argv) => (argv[0] === 'git' ? { stdout: 'bin/check\n' } : {});
 /** A step's command without the limit and the conditions it runs in, and whether those are a bare box's. */
 function unwrap(argv: readonly string[]): { argv: readonly string[]; boxed: boolean } {
-  const inner = argv[0] === 'timeout' ? argv.slice(4) : argv;
+  const limit = timeLimited([], 0);
+  const inner = argv[0] === limit[0] ? argv.slice(limit.length) : argv;
   const box = bareBox([]);
   const boxed = box.every((word, i) => inner[i] === word);
   return { argv: boxed ? inner.slice(box.length) : inner, boxed };

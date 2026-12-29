@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Installs Ubuntu packages on a CI runner: ci/apt-tools.sh <package>...
 # With --key first it installs nothing and prints the key GitHub's cache holds those packages under:
-# what is asked for, how (this script), and the runner image they go into.
+# what is asked for, how (this script and the files it reads), and the runner image they go into.
 # With LOL_APT_DEBS=<dir>, a directory GitHub's cache holds between runs: the packages in it go in
 # without a mirror; an empty one is filled. Why: the mirrors take 10 s on most days, and once took
 # 14 minutes of a leg whose tests need 5.
@@ -13,7 +13,8 @@ set -euo pipefail
 (($#)) || { echo "usage: ci/apt-tools.sh [--key] <package>..." >&2; exit 64; }
 here=$(dirname "$0")
 if [[ $1 == --key ]]; then
-  how=$(echo "$* ${ImageOS:-} ${ImageVersion:-}" | cat - "$here/apt-tools.sh" "$here/llvm-apt.sh" | sha256sum)
+  how=$(echo "$* ${ImageOS:-} ${ImageVersion:-}" |
+    cat - "$here/apt-tools.sh" "$here/llvm-apt.sh" "$here/ubuntu-toolchain-r.asc" | sha256sum)
   echo "apt-${how%% *}"
   exit 0
 fi
