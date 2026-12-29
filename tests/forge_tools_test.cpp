@@ -2404,7 +2404,9 @@ TEST_CASE("from the third round on only what breaks normal use is fixed", "[tool
     CHECK_FALSE(has(threads({bot_review("one"), bot_review("one")}), "breaks normal use"));
     const auto third = threads({bot_review("one"), bot_review("two")});
     CHECK(has(third, "verdict: threads"));
-    CHECK(has(third, "3 heads were reviewed already: fix only what breaks normal use"));
+    CHECK(has(third,
+              "3 heads were reviewed already: fix only what breaks normal use (correctness, "
+              "security, data loss)"));
 }
 
 TEST_CASE("pr threads also shows what was said outside threads", "[tools][forge]") {

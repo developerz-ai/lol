@@ -6,7 +6,7 @@ description: Leave a repo clean. Use for "clean up", "git status shows changes",
 2. `git status --ignored`: your real work → committed into a PR when it is to ship, else reported; scratch, probes, debug logs and build output this run made, ignored ones too → deleted. Anything this run didn't make is the user's and stays as it is; when they ask in their own words for it to go, it goes.
 3. Worktrees: `git worktree list`; remove your merged ones under `.claude/worktrees/` (push any unpushed commit first; uncommitted changes in one you didn't make keep it); never leave copies beside the repo.
 4. Branches: delete the merged ones you made; `git fetch --prune`.
-5. Ignore rules: lol's own state (`tmp/lol/`, `.claude/worktrees/`) goes in the exclude file (`git rev-parse --git-path info/exclude`; `.git` is a file inside a linked worktree); new build output the change created gets its `.gitignore` line in its PR.
+5. New build output the change created gets its `.gitignore` line in its PR; lol hides its own state (`tmp/lol/`, `.claude/worktrees/`) itself.
 6. Root clutter from the run → deleted or moved under `tmp/lol/`. Tool caches under `tmp/`, not root dotdirs.
 7. Processes: kill dev servers, watchers, containers you started.
 8. Red default branch or a flaky test you saw → in a run, fix it in its own PR (or Next if out of scope); else tell the user.
