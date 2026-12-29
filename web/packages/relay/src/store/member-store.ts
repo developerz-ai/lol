@@ -20,7 +20,7 @@ interface ProviderRow {
 
 const BOX = 'id, name, host, port, user, place AS "order", most AS "limit"';
 const MINE = 'box IN (SELECT id FROM boxes WHERE member = ?)';
-/** Old keys known of one box. A server that is away has the first; more come of new keys made since. */
+/** Old keys noted of one box, besides those that went there. */
 const MOST_OLD_KEYS = 5;
 
 export class MemberStore {
@@ -160,19 +160,26 @@ export class MemberStore {
   /**
    * Another key from now on. The one it replaces is kept for each box: whole until `until`, to sign
    * in there once more, else only as a line to take off. Not whole where an older one is, which is
-   * the one that server has, and not for `strangers`, who let nobody in with it.
+   * the one that server has, and not for `strangers`, who let nobody in with it. It never went to
+   * those in `without`: a few such lines are enough.
    */
-  replaceKey(key: KeyPair, until: Millis, strangers: ReadonlySet<string>): void {
-    this.db.transaction(() => {
+  replaceKey(
+    key: KeyPair,
+    until: Millis,
+    strangers: ReadonlySet<string>,
+    without: ReadonlySet<string> = new Set(),
+  ): void {
+    const replace = this.db.transaction(() => {
       const old = this.key();
       this.setKey(key);
       if (old.publicKey === key.publicKey) return;
       for (const { id } of this.boxes()) {
-        this.takenOff(id, key.publicKey); // it was the member's once before
-        const known = this.oldKeys(id);
+        // Before the next line: when it is this very key that comes back, the server has that one.
         const whole = !strangers.has(id) && this.oldKey(id) === null;
+        this.takenOff(id, key.publicKey);
         // One the member brought is taken off nowhere.
-        if (!whole && (old.source === 'brought' || known.length >= MOST_OLD_KEYS)) continue;
+        if (!whole && old.source === 'brought') continue;
+        if (!whole && without.has(id) && this.oldKeys(id).length >= MOST_OLD_KEYS) continue;
         this.run(
           'INSERT INTO old_keys (box, public, source, private, until) VALUES (?, ?, ?, ?, ?)',
           id,
@@ -182,7 +189,15 @@ export class MemberStore {
           until,
         );
       }
-    })();
+    });
+    // On the disk before any server hears of it: after a power cut the relay would else be back at a
+    // key that none of them takes any more.
+    this.db.run('PRAGMA synchronous = FULL');
+    try {
+      replace();
+    } finally {
+      this.db.run('PRAGMA synchronous = NORMAL');
+    }
   }
 
   private oldKeyPlace(box: string): string {
@@ -210,22 +225,47 @@ export class MemberStore {
       .map((row) => row.public);
   }
 
-  /** The key of now signs in at this box: the others are only lines to take off there. */
-  keyWorks(box: string): void {
-    this.dropPrivate('box = ?', box);
+  /** Of those the ones that the relay made: the others are taken off nowhere. */
+  madeBefore(box: string): readonly string[] {
+    return this.db
+      .query<{ public: string }, [string, string]>(
+        `SELECT public FROM old_keys WHERE box = ? AND source = 'made' AND ${MINE}`,
+      )
+      .all(box, this.uid)
+      .map((row) => row.public);
   }
 
-  /** Those kept until `now` or less, on every box; whether there were any. */
-  dropOldKeys(now: Millis): boolean {
-    return this.dropPrivate('until <= ?', now);
+  /** The boxes with old keys, and until when one of them is kept whole there. */
+  waiting(): readonly { readonly box: string; readonly until: Millis | null }[] {
+    return this.db
+      .query<{ box: string; until: Millis | null }, [string]>(
+        `SELECT box, max(CASE WHEN private IS NOT NULL THEN until END) AS until
+         FROM old_keys WHERE ${MINE} GROUP BY box`,
+      )
+      .all(this.uid);
   }
 
-  private dropPrivate(which: 'box = ?' | 'until <= ?', value: string | number): boolean {
-    const those = `private IS NOT NULL AND ${which} AND ${MINE}`;
+  /** The one that signs in there stays until then. */
+  keepOldKey(box: string, until: Millis): void {
+    this.run(
+      `UPDATE old_keys SET until = ? WHERE box = ? AND private IS NOT NULL AND ${MINE}`,
+      until,
+      box,
+      this.uid,
+    );
+  }
+
+  /**
+   * Nothing but the key of now signs in at this box, `null` for all: the others are only lines to
+   * take off there. Whether one was kept.
+   */
+  dropOldKeys(box: string | null): boolean {
+    const those = `private IS NOT NULL AND (? IS NULL OR box = ?) AND ${MINE}`;
+    const which = [box, box, this.uid] as const;
     return this.db.transaction(
       () =>
-        this.run(`DELETE FROM old_keys WHERE source = 'brought' AND ${those}`, value, this.uid) +
-          this.run(`UPDATE old_keys SET private = NULL WHERE ${those}`, value, this.uid) >
+        this.run(`DELETE FROM old_keys WHERE source = 'brought' AND ${those}`, ...which) +
+          this.run(`UPDATE old_keys SET private = NULL WHERE ${those}`, ...which) >
         0,
     )();
   }

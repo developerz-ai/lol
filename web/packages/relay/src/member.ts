@@ -1,5 +1,5 @@
 // One member while the relay runs: a host per box, the pages connected, and what flows between.
-import type { Box, Me, Push, Sample, Session, Snapshot, SshKey } from '@web/protocol';
+import type { Box, Me, Millis, Push, Sample, Session, Snapshot, SshKey } from '@web/protocol';
 import type { BoxEnv, BoxHost, BoxSpec, KeyPair, Ssh } from './box/port';
 import { Budget } from './budget';
 import { History } from './history';
@@ -34,7 +34,12 @@ const LEFT: ReadonlySet<number> = new Set([1000, 1001, 1005]);
 const KEYS_WITHIN = 5_000;
 /** For a server that is away: longer than a holiday, and not for good. */
 const OLD_KEY_DAYS = 30;
-const DAY = 24 * 60 * 60_000;
+const HOUR = 60 * 60_000;
+const DAY = 24 * HOUR;
+/** Of a server that is there and did not take the new key. Each time can be a failed sign-in there. */
+const ASKED_EVERY = HOUR;
+/** Keys one server has got and not let go of. */
+const MOST_OLD_THERE = 50;
 
 /** Until all of it is done, or for so long. */
 const inTime = async (all: readonly Promise<unknown>[]): Promise<void> => {
@@ -57,6 +62,10 @@ export class Member {
   private readonly pasts = new Map<string, History>();
   /** Without its private half; still known when an operator deleted the rows. */
   private key: SshKey;
+  /** By box, what the relay made before that and the server may have still: known as long. */
+  private readonly before = new Map<string, Set<string>>();
+  /** When a box with old keys was asked last to take the key of now. Not in here: it never was. */
+  private readonly asked = new Map<string, Millis>();
 
   get shownKey(): SshKey {
     return this.key;
@@ -81,6 +90,8 @@ export class Member {
       changed: () => this.each((host) => host.syncProviders()),
     });
     this.key = shownKey(store.key());
+    // Whether it got the key of now the relay before this one knew: it may have.
+    for (const { box } of store.waiting()) this.asked.set(box, 0);
     for (const spec of store.boxes()) this.makeHost(spec).open();
   }
 
@@ -141,6 +152,7 @@ export class Member {
       },
     });
     this.hosts.set(id, host);
+    this.before.set(id, new Set(this.store.madeBefore(id)));
     host.expect(this.pages.any);
     this.pasts.set(id, new History());
     return host;
@@ -293,6 +305,7 @@ export class Member {
   async removeBox(id: string): Promise<void> {
     const host = this.host(id);
     this.hosts.delete(id);
+    this.before.delete(id);
     this.pasts.delete(id);
     this.watched.delete(id);
     for (const { id: session } of host.sessions()) this.gone(id, session);
@@ -323,13 +336,24 @@ export class Member {
    */
   async changeKey(key: KeyPair): Promise<void> {
     const strangers = new Set<string>();
+    const without = new Set<string>();
     for (const [id, host] of this.hosts) {
-      const { state, why } = host.box();
+      const { state, why, name } = host.box();
       // One that is not who it was did not get as far as the key.
       if (state === 'refused' && why?.code !== 'host_key_changed') strangers.add(id);
+      if (!this.asked.has(id)) without.add(id);
+      else if ((this.before.get(id)?.size ?? 0) >= MOST_OLD_THERE) {
+        throw refuse(
+          'too_many',
+          `${name} has not taken your last ${MOST_OLD_THERE} keys.`,
+          'Look for PubkeyAuthentication and AuthorizedKeysFile in its sshd settings, or take it off your list.',
+        );
+      }
     }
-    this.store.replaceKey(key, this.parts.providers.now() + OLD_KEY_DAYS * DAY, strangers);
+    this.store.replaceKey(key, this.keptUntil(), strangers, without);
     this.key = shownKey(key);
+    this.asked.clear();
+    for (const id of this.hosts.keys()) this.before.set(id, new Set(this.store.madeBefore(id)));
     await inTime([...this.hosts].map(([id, host]) => this.handOver(id, host)));
     this.tellBoxes();
     // One that did not take the old key may take this one; by itself it does not ask again.
@@ -338,14 +362,22 @@ export class Member {
     });
   }
 
+  private keptUntil(): Millis {
+    return this.parts.providers.now() + OLD_KEY_DAYS * DAY;
+  }
+
   /**
    * The key of now goes to a box that may not have it, and those before it leave: one of them may
-   * have been replaced because somebody else has it. Cut off anywhere, the next connection does it.
+   * have been replaced because somebody else has it. Cut off anywhere, the next connection does it,
+   * and `sweep` while this one lasts: that is `again`.
    */
-  private async handOver(id: string, host: BoxHost): Promise<void> {
+  private async handOver(id: string, host: BoxHost, again = false): Promise<void> {
     const { state } = host.box();
     if (state === 'offline' || state === 'refused') return;
     if (this.store.oldKeys(id).length === 0) return;
+    this.asked.set(id, this.parts.providers.now());
+    // It is there, and until this is done the old key may be the only one it takes.
+    this.store.keepOldKey(id, this.keptUntil());
     const key = this.store.key();
     /** Not when the box was removed meanwhile, or yet another key came. */
     const holds = () => this.hosts.get(id) === host && this.key.publicKey === key.publicKey;
@@ -353,15 +385,19 @@ export class Member {
       await host.trust(key);
       await host.prove();
       if (!holds()) return;
-      this.store.keyWorks(id);
+      this.store.dropOldKeys(id);
       this.tellBox(host.box());
       for (const publicKey of this.store.oldKeys(id)) {
         await host.distrust(publicKey, { leaving: false });
         if (!holds()) return;
         this.store.takenOff(id, publicKey);
+        this.before.get(id)?.delete(publicKey);
       }
     } catch (thrown) {
-      if (problemIn(thrown)?.code === 'offline') return; // that is in the log already
+      if (this.hosts.get(id) === host) this.tellBox(host.box());
+      const why = problemIn(thrown);
+      // That is in the log already.
+      if (why?.code === 'offline' || (again && why !== null)) return;
       this.parts.log('a box did not take a key', thrown);
     }
   }
@@ -372,29 +408,44 @@ export class Member {
 
   /** The old key goes now, whoever still waits for it: its member says so. */
   forgetOldKeys(): void {
-    if (this.store.dropOldKeys(Number.MAX_SAFE_INTEGER)) this.tellBoxes();
+    if (this.store.dropOldKeys(null)) this.tellBoxes();
   }
 
-  /** What was kept long enough goes. */
+  /**
+   * What was kept long enough for a server that is away goes. One that is there is asked again to
+   * take the key of now: while it does not, the one before is its only way in, and stays.
+   */
   sweep(): void {
-    if (this.store.dropOldKeys(this.parts.providers.now())) this.tellBoxes();
+    const now = this.parts.providers.now();
+    for (const { box, until } of this.store.waiting()) {
+      const host = this.hosts.get(box);
+      const state = host?.box().state;
+      if (host === undefined || state === 'connecting') continue;
+      if (state === 'online' || state === 'setup') {
+        if (now - (this.asked.get(box) ?? 0) >= ASKED_EVERY) void this.handOver(box, host, true);
+      } else if (until !== null && until <= now) {
+        this.store.dropOldKeys(box);
+        this.tellBox(host.box());
+      }
+    }
   }
 
-  /** For good: the key that is deleted here is taken off the boxes that can be reached. */
+  /** For good: the keys that are deleted here are taken off the boxes that can be reached. */
   async leave(code: number, why: string): Promise<void> {
     this.pages.close(code, why);
     const { publicKey, source } = this.key;
-    // Only a key the relay made: the member's own may have been there before, as their only way in.
-    if (source === 'made') {
-      const online = [...this.hosts.values()].filter((host) => host.box().state === 'online');
-      await inTime(
-        online.map((host) =>
-          host.distrust(publicKey, { leaving: true }).catch((thrown) => {
+    const online = [...this.hosts].filter(([, host]) => host.box().state === 'online');
+    await inTime(
+      online.map(async ([id, host]) => {
+        // Only keys the relay made: the member's own may have been there before, as their only way in.
+        const made = [...(this.before.get(id) ?? []), ...(source === 'made' ? [publicKey] : [])];
+        for (const each of made) {
+          await host.distrust(each, { leaving: true }).catch((thrown) => {
             this.parts.log('a box kept an old key', thrown);
-          }),
-        ),
-      );
-    }
+          });
+        }
+      }),
+    );
     await this.close(code, why);
   }
 

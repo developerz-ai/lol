@@ -60,7 +60,7 @@
     "sourceMade": "The relay made this key for you. The private half never leaves it.",
     "use": "Use this key",
     "used": "The relay uses your key now.",
-    "waits": "The new key is not on {names} yet, so the relay keeps the old one until it is, for {days} at most."
+    "waits": "The new key does not sign in on {names} yet, so the relay keeps the old one until it does. A server that is away has {days} left for that."
   },
   "look": {
     "notify": "Tell this device when a task needs you",

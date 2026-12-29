@@ -117,6 +117,26 @@ test('no key and no token stands readable in the file', () => {
   }
 });
 
+test('a new key is on the disk before a server is told to forget the one before it', () => {
+  const path = join(home, 'power.db');
+  const store = Store.open(path, SECRET);
+  store.join(me, key, 1);
+  // How much of a commit has to survive a power cut (1 NORMAL, 2 FULL), as each key is written.
+  const spy = new Database(path, { strict: true });
+  spy.run('CREATE TABLE seen (level INTEGER)');
+  spy.run(
+    `CREATE TRIGGER spy AFTER UPDATE ON keys
+     BEGIN INSERT INTO seen SELECT synchronous FROM pragma_synchronous; END`,
+  );
+  const mine = store.of(me.uid);
+  mine.setKey(key);
+  mine.replaceKey({ ...key, publicKey: 'new' }, 9, new Set());
+  mine.setKey(key); // and what comes after it costs no more than before
+  expect(spy.query('SELECT level FROM seen').values()).toEqual([[1], [2], [1]]);
+  spy.close();
+  store.close();
+});
+
 test('the rows of a member are reached only as that member', () => {
   const store = Store.open(':memory:', SECRET);
   store.join(me, key, 1);
@@ -134,10 +154,12 @@ test('the rows of a member are reached only as that member', () => {
   theirs.setState('b1', 'b1.1', 'done');
   theirs.setState('b1', 'b1.1', null);
   mine.replaceKey({ ...key, publicKey: 'new' }, 9, new Set());
-  theirs.dropOldKeys(9);
-  theirs.keyWorks('b1');
+  theirs.dropOldKeys(null);
+  theirs.dropOldKeys('b1');
+  theirs.keepOldKey('b1', 99);
   theirs.takenOff('b1', key.publicKey);
   expect([theirs.oldKey('b1'), theirs.oldKeys('b1')]).toEqual([null, []]);
+  expect([theirs.madeBefore('b1'), theirs.waiting()]).toEqual([[], []]);
   expect(theirs.removeProvider('p')).toBe(false);
   expect(theirs.boxes()).toEqual([]);
   expect(theirs.providers()).toEqual([]);

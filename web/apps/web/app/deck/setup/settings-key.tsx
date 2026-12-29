@@ -101,8 +101,9 @@ function OldKey(props: { readonly relay: RelayLink }): JSX.Element {
   );
   const names = (): string =>
     new Intl.ListFormat(t.locale).format(waiting().map(({ name }) => name));
+  /** One that is there has all of them, at each try: the first to run out is one that is away. */
   const left = (): string => {
-    const until = Math.max(...waiting().map((box) => box.until));
+    const until = Math.min(...waiting().map((box) => box.until));
     return days(t.locale, Math.max(1, Math.ceil((until - deck.now()) / DAY)));
   };
   return (

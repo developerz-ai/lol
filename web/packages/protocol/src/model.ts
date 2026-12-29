@@ -163,7 +163,7 @@ export interface Box {
   readonly care: Care;
   /**
    * The member's new SSH key has not signed in here yet, and the relay keeps the one before it for
-   * this server, until then at most.
+   * this server: until then, and while it is connected for as long as that takes.
    */
   readonly oldKeyUntil?: Millis;
 }

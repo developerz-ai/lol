@@ -224,10 +224,10 @@ describeStage(
 
       const until = it.stage().deck.now() + 11.5 * 24 * 60 * 60_000;
       it.stage().setBox('home/box-4', { oldKeyUntil: until });
-      it.stage().setBox('home/box-1', { oldKeyUntil: until - 1 });
+      it.stage().setBox('home/box-1', { oldKeyUntil: until + 9 * 24 * 60 * 60_000 });
       await it.settle();
       expect(main()).toContain(
-        'The new key is not on box-1 and box-4 yet, so the relay keeps the old one until it is, for 12 days at most.',
+        'The new key does not sign in on box-1 and box-4 yet, so the relay keeps the old one until it does. A server that is away has 12 days left for that.',
       );
       it.stage().setBox('home/box-1', { oldKeyUntil: undefined });
       await it.settle();
@@ -236,7 +236,7 @@ describeStage(
       expect(it.asked('key.forget')).toEqual([]);
       await it.press('Delete the old key now');
       expect(it.asked('key.forget')).toEqual([{}]);
-      expect(main()).not.toContain('The new key is not on');
+      expect(main()).not.toContain('The new key does not sign in');
     });
 
     test('two relays: providers and keys are of the one that is picked', async () => {

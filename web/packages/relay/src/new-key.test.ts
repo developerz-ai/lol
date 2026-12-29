@@ -201,6 +201,74 @@ test('while the new key does not sign in the old one stays, there and here', asy
   expect(await sshd.read(FILE)).toBe(`# mine\n${key.publicKey}\n`);
 });
 
+test('a server that is there and could not take the new key is not locked out after thirty days', async () => {
+  await using it = await start();
+  const { id, sshd } = await it.server();
+  await online(it, id);
+  // The file is locked by somebody, so nothing is written there.
+  await sshd.write('bin/flock', '#!/bin/sh\nexit 1\n', 0o755);
+  const key = await ssh.makeKey();
+  await it.member().changeKey(key);
+  expect(await sshd.read(FILE)).toBe(`# mine\n${it.key.publicKey}\n`);
+  it.clock.now += 30 * DAY;
+  it.member().sweep();
+  await Bun.sleep(300);
+  sshd.cut();
+  await it.until(() => it.box(id).state !== 'online');
+  await it.until(() => ['online', 'refused'].includes(it.box(id).state));
+  expect(it.box(id).state).toBe('online');
+  await sshd.write('bin/flock', '#!/bin/sh\nexit 0\n', 0o755);
+  // By itself, on the connection it has.
+  it.clock.now += DAY;
+  it.member().sweep();
+  await settled(it, id);
+  expect(await sshd.read(FILE)).toBe(`# mine\n${key.publicKey}\n`);
+});
+
+test('back to one’s own key and on to another while a server is away: it still lets the relay in', async () => {
+  const own = { ...(await ssh.makeKey()), source: 'brought' as const };
+  await using it = await start(own);
+  const { id, sshd } = await it.server();
+  await online(it, id);
+  await away(it, id, sshd);
+  await it.member().changeKey(await ssh.makeKey());
+  await it.member().changeKey(own);
+  // What it has is the key of now, so none is kept to sign in with.
+  expect(it.store.oldKey(id)).toBeNull();
+  const key = await ssh.makeKey();
+  await it.member().changeKey(key);
+  await sshd.listen(true);
+  await it.until(() => ['online', 'refused'].includes(it.box(id).state));
+  expect(it.box(id).state).toBe('online');
+  await settled(it, id);
+  expect(await sshd.read(FILE)).toBe(`# mine\n${own.publicKey}\n${key.publicKey}\n`);
+});
+
+test('a relay that starts again knows each key that went to a server, and who leaves takes all along', async () => {
+  await using it = await start();
+  // It goes by another file than the one the keys are put in, so none of them ever works.
+  const { id, sshd } = await it.server({ readsKeys: false });
+  sshd.accept.add(it.key.publicKey);
+  await online(it, id);
+  const keys: KeyPair[] = [];
+  const next = async (): Promise<void> => {
+    keys.push(await ssh.makeKey());
+    await it.member().changeKey(keys.at(-1) as KeyPair);
+  };
+  for (let made = 0; made < 6; made += 1) await next();
+  const lines = () => keys.map(({ publicKey }) => `${publicKey}\n`).join('');
+  expect(await sshd.read(FILE)).toBe(`# mine\n${it.key.publicKey}\n${lines()}`);
+  await away(it, id, sshd);
+  await it.restart();
+  await next();
+  await it.restart();
+  await sshd.listen(true);
+  await online(it, id);
+  while (!(await sshd.read(FILE))?.endsWith(lines())) await Bun.sleep(5);
+  await it.member().leave(4403, 'left');
+  expect(await sshd.read(FILE)).toBe('# mine\n');
+});
+
 test('one machine under two names: what the first visit did is no trouble for the second', async () => {
   await using it = await start();
   const one = await it.server();

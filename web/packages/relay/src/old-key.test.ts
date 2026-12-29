@@ -1,9 +1,15 @@
 // What a page is told of the key before the member's own of now, and how long the relay has it.
 import { expect, test } from 'bun:test';
+import { rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import type { Snapshot } from '@web/protocol';
+import { Store } from './store/store';
+import type { FakeHost } from './testing/host';
 import { makeWorld, type TestPage, type World } from './testing/world';
 
-const DAY = 24 * 60 * 60_000;
+const HOUR = 60 * 60_000;
+const DAY = 24 * HOUR;
 const add = (page: TestPage, port: number, name = `box-${port}`) =>
   page.ask('box.add', { host: '203.0.113.7', port, user: 'root', name });
 /** What a page that is opened now is told. */
@@ -100,6 +106,162 @@ test('a new key that does not sign in leaves the old one where it is, and says n
   expect(await waiting(world)).toEqual(['box-1']);
   expect(world.logs.join()).toContain('a box did not take a key');
   expect(world.logs.join()).not.toMatch(/ssh-ed25519|private|SHA256/);
+});
+
+test('a server that is there is asked every hour, and keeps the old key until it takes the new one', async () => {
+  await using world = await makeWorld();
+  const page = await world.page();
+  const { id } = await add(page, 1);
+  const server = world.ssh.at(id);
+  server.knowsKey = false;
+  await page.ask('key.make', {});
+  const asked = () => server.calls.filter((call) => call.startsWith('trust')).length;
+  const sweep = async (millis: number): Promise<void> => {
+    world.clock.now += millis;
+    world.relay.sweep();
+    await Bun.sleep(5);
+  };
+  expect(asked()).toBe(1);
+  await sweep(HOUR - 1);
+  expect(asked()).toBe(1);
+  await sweep(1);
+  expect(asked()).toBe(2);
+  await page.until(() => page.of('box').at(-1)?.box.oldKeyUntil === world.clock.now + 30 * DAY);
+  // Its days count from when the relay was in there last, and the log says one thing once.
+  await sweep(40 * DAY);
+  expect(server.env.oldKey()).toBe('private 1');
+  expect(world.logs.filter((line) => line.includes('did not take a key'))).toHaveLength(1);
+
+  server.state = 'offline';
+  await sweep(30 * DAY - 1);
+  expect(server.env.oldKey()).toBe('private 1');
+  await sweep(1);
+  expect(server.env.oldKey()).toBeNull();
+  expect(asked()).toBe(3);
+
+  server.knowsKey = true;
+  server.state = 'online';
+  await sweep(0);
+  expect(server.calls.at(-1)).toBe('distrust "ssh-ed25519 key1" false');
+});
+
+test('one that comes at the end of its thirty days has them anew, one that is asked for has not', async () => {
+  await using world = await makeWorld();
+  const page = await world.page();
+  const { id } = await add(page, 1);
+  const server = world.ssh.at(id);
+  server.state = 'offline';
+  await page.ask('key.make', {});
+  server.knowsKey = false;
+  world.clock.now += 31 * DAY;
+  // Nobody knows yet whether it is there.
+  server.state = 'connecting';
+  world.relay.sweep();
+  expect(server.env.oldKey()).toBe('private 1');
+  expect((await boxes(world))[0]?.oldKeyUntil).toBe(world.clock.now - DAY);
+  server.events.signedIn();
+  await Bun.sleep(5);
+  server.state = 'offline';
+  world.relay.sweep();
+  expect((await boxes(world))[0]?.oldKeyUntil).toBe(world.clock.now + 30 * DAY);
+});
+
+test('every key that went to a server is known until it is off there, however many', async () => {
+  await using world = await makeWorld();
+  const page = await world.page();
+  const { id } = await add(page, 1);
+  const server = world.ssh.at(id);
+  server.knowsKey = false;
+  for (let made = 0; made < 8; made += 1) await page.ask('key.make', {});
+  // The ninth is there as well. Those after it never go there: a few of them are enough.
+  server.state = 'offline';
+  for (let made = 0; made < 8; made += 1) await page.ask('key.make', {});
+  const there = server.calls
+    .filter((call) => call.startsWith('trust'))
+    .map((call) => call.slice(6));
+  expect(there).toHaveLength(8);
+  expect(world.store.of('gh:1').oldKeys(id)).toHaveLength(9);
+
+  server.knowsKey = true;
+  server.state = 'online';
+  server.events.signedIn();
+  while (world.store.of('gh:1').oldKeys(id).length > 0) await Bun.sleep(1);
+  for (const key of ['"ssh-ed25519 key1"', ...there]) {
+    expect(server.calls).toContain(`distrust ${key} false`);
+  }
+  // Who leaves then has one key there.
+  await page.ask('leave', {});
+  await page.until(() => page.closed !== null);
+  expect(server.calls.filter((call) => /^distrust .* true$/.test(call))).toHaveLength(1);
+});
+
+test('a server that takes the new key at once is not named as one that waits', async () => {
+  await using world = await makeWorld();
+  const page = await world.page();
+  const { id } = await add(page, 1);
+  const { prove } = world.ssh.at(id);
+  world.ssh.at(id).prove = async () => {
+    world.clock.now += 1;
+    await prove.call(world.ssh.at(id));
+  };
+  page.pushes.length = 0;
+  await page.ask('key.make', {});
+  expect(page.of('box').length).toBeGreaterThan(0);
+  expect(page.of('box').filter(({ box }) => box.oldKeyUntil !== undefined)).toEqual([]);
+});
+
+test('new keys without end for a server that takes none are refused, with its name', async () => {
+  await using world = await makeWorld();
+  const page = await world.page();
+  const { id } = await add(page, 1);
+  const server = world.ssh.at(id);
+  server.knowsKey = false;
+  for (let made = 0; made < 50; made += 1) await page.ask('key.make', {});
+  const { code, message } = await page.refused('key.make', {});
+  expect([code, message]).toEqual(['too_many', 'box-1 has not taken your last 50 keys.']);
+  expect(world.store.of('gh:1').oldKeys(id)).toHaveLength(50);
+  await page.ask('box.remove', { box: id });
+  await page.ask('key.make', {});
+});
+
+test('who leaves takes the keys before theirs along as well, also when an operator took them out', async () => {
+  const path = join(tmpdir(), `lol-old-key-${crypto.randomUUID()}.db`);
+  const secret = 'a secret that is long enough for this';
+  await using world = await makeWorld({ store: Store.open(path, secret) });
+  using files = new DisposableStack();
+  files.defer(() => {
+    for (const end of ['', '-wal', '-shm']) rmSync(`${path}${end}`, { force: true });
+  });
+  const pages = [await world.page(1), await world.page(2)];
+  const servers: FakeHost[] = [];
+  for (const page of pages) {
+    const server = world.ssh.at((await add(page, 1)).id);
+    server.knowsKey = false;
+    await page.ask('key.make', {});
+    // Their own key stays: it may be their only way in.
+    await page.ask('key.set', { privateKey: 'mine' });
+    servers.push(server);
+  }
+  const off = (at: number) =>
+    servers[at]?.calls.filter((call) => /^(?:distrust|close)/.test(call)).sort();
+  await pages[0]?.ask('leave', {});
+  await pages[0]?.until(() => pages[0]?.closed !== null);
+  expect(off(0)).toEqual([
+    'close',
+    'distrust "ssh-ed25519 key1" true',
+    'distrust "ssh-ed25519 key3" true',
+  ]);
+  const operator = Store.open(path, secret);
+  operator.leave('gh:2');
+  operator.close();
+  world.relay.look();
+  await pages[1]?.until(() => pages[1]?.closed !== null);
+  await Bun.sleep(5);
+  expect(off(1)).toEqual([
+    'close',
+    'distrust "ssh-ed25519 key2" true',
+    'distrust "ssh-ed25519 key5" true',
+  ]);
 });
 
 test('a key that is replaced while a server takes it does not count as taken', async () => {
