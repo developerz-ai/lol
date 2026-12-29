@@ -519,44 +519,62 @@ TEST_CASE("client: the administrator of a Mac decides which CA counts",
         SKIP("it changes the System keychain: LOL_TEST_KEYCHAIN=1 on a machine to throw away");
     }
     const ScopedEnv env = nothing_named();
-    const auto [how, trusted] = GENERATE(table<std::string, bool>({
-        {"-r trustRoot", true},
-        {"-r trustRoot -p ssl", true},
-        {"-r trustRoot -p ssl -e certExpired", true},
-        {"-r trustRoot -p smime", false},
-        {"-r trustRoot -p ssl -s other.example", false},
-        {"-r deny", false},
-        {"-r deny -p ssl", false},
-    }));
-    INFO(how);
-    const TempDir dir;
-    const auto company = TestCa::generate();
-    const std::string pem = company.write_ca(dir.path());
+
+    struct Case {
+        std::string how;
+        bool trusted;
+        std::string name{}; // a keychain takes no two of one name
+        TestCa company{};
+    };
+
+    std::vector<Case> cases{
+        {.how = "-r trustRoot", .trusted = true},
+        {.how = "-r trustRoot -p ssl", .trusted = true},
+        {.how = "-r trustRoot -p ssl -e certExpired", .trusted = true},
+        {.how = "-r trustRoot -p smime", .trusted = false},
+        {.how = "-r trustRoot -p ssl -s other.example", .trusted = false},
+        {.how = "-r deny", .trusted = false},
+        {.how = "-r deny -p ssl", .trusted = false},
+    };
+    static constexpr std::string_view kKeychain = "/Library/Keychains/System.keychain";
+    // For what macOS wants an administrator at the screen it waits for one: hence the alarm.
     const auto security = [](const std::string& arguments) {
-        return std::system(("sudo -n security " + arguments).c_str()) == 0;
+        const auto line = "sudo -n perl -e 'alarm 20; exec @ARGV' security " + arguments;
+        return std::system(line.c_str()) == 0;
     };
 
     struct Restore {
         const decltype(security)& run;
-        const std::string& pem;
+        const std::vector<Case>& cases;
 
         ~Restore() {
-            run(std::format("remove-trusted-cert -d '{}'", pem));
-            run("delete-certificate -c 'lol test CA' /Library/Keychains/System.keychain");
+            for (const auto& c : cases) {
+                run(std::format("delete-certificate -c '{}' {}", c.name, kKeychain));
+            }
         }
     };
 
-    // Without it macOS asks an administrator at the screen.
-    REQUIRE(security("authorizationdb write com.apple.trust-settings.admin allow"));
-    const Restore restore{security, pem};
-    REQUIRE(security(std::format(
-        "add-trusted-cert -d {} -k /Library/Keychains/System.keychain '{}'", how, pem)));
-    const FakeServer server([](const Received&) { return ok(); }, &company);
-    asio::io_context ioc;
-    HttpsClient client;
-    const auto res = run(ioc, client.request({.url = server.url()}));
-    INFO((res ? "" : res.error().message));
-    CHECK(res.has_value() == trusted);
+    const TempDir dir;
+    const Restore restore{security, cases};
+    // All of them before anything else: to add one more, macOS 15 asks nobody, but to take one's
+    // trust away it does. With the certificate deleted, its trust is gone unasked.
+    for (std::size_t i = 0; i < cases.size(); ++i) {
+        auto& c = cases[i];
+        INFO(c.how);
+        c.name = std::format("lol test CA {}", i + 1);
+        c.company = TestCa::generate("DNS:localhost,IP:127.0.0.1", c.name.c_str());
+        const auto pem = c.company.write_ca(dir.path(), std::format("{}.pem", i + 1));
+        REQUIRE(security(std::format("add-trusted-cert -d {} -k {} '{}'", c.how, kKeychain, pem)));
+    }
+    for (const auto& c : cases) {
+        INFO(c.how);
+        const FakeServer server([](const Received&) { return ok(); }, &c.company);
+        asio::io_context ioc;
+        HttpsClient client;
+        const auto res = run(ioc, client.request({.url = server.url()}));
+        INFO((res ? "" : res.error().message));
+        CHECK(res.has_value() == c.trusted);
+    }
 #else
     SKIP("only macOS has a keychain");
 #endif

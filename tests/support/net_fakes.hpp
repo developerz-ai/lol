@@ -196,9 +196,10 @@ struct TestCa {
     std::string leaf_key_pem;
     std::string middle_pem{}; // generate_with_middle
 
-    static TestCa generate(const char* san = "DNS:localhost,IP:127.0.0.1") {
+    static TestCa generate(const char* san = "DNS:localhost,IP:127.0.0.1",
+                           const char* name = "lol test CA") {
         auto ca_key = detail::make_key();
-        auto ca = detail::make_cert(ca_key.get(), "lol test CA", nullptr, ca_key.get(), 1, nullptr);
+        auto ca = detail::make_cert(ca_key.get(), name, nullptr, ca_key.get(), 1, nullptr);
         auto leaf_key = detail::make_key();
         auto leaf = detail::make_cert(leaf_key.get(), "localhost", ca.get(), ca_key.get(), 2, san);
         return {.ca_pem = detail::to_pem(ca.get()),
