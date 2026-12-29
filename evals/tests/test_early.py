@@ -146,7 +146,8 @@ class TestSealed(unittest.TestCase):
     def test_a_mirror_is_unreadable_during_the_try_and_restored_after(self):
         with tempfile.TemporaryDirectory() as d:
             mirror = Path(d) / "m"
-            mirror.mkdir(mode=0o750)
+            mirror.mkdir()
+            mirror.chmod(0o750)  # mkdir's mode is cut by the umask: 0700 under 077
             with early.sealed(mirror):
                 self.assertEqual(mirror.stat().st_mode & 0o7777, 0)
             self.assertEqual(mirror.stat().st_mode & 0o7777, 0o750)
