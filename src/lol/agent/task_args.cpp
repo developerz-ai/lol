@@ -67,13 +67,6 @@ boost::json::object task_schema() {
     };
 }
 
-std::string arg_string(const boost::json::object& args, std::string_view key) {
-    if (const auto* v = args.if_contains(key); v != nullptr && v->is_string()) {
-        return std::string(v->get_string());
-    }
-    return {};
-}
-
 std::expected<std::vector<std::string>, std::string>
 files_owned_of(const boost::json::object& args) {
     std::vector<std::string> out;

@@ -1573,9 +1573,7 @@ asio::awaitable<void> fill_the_line(std::shared_ptr<Hive> hive, Rig& rig) {
     co_await order(hive, {{"prompt", "third"}, {"files_owned", {"d/**"}}});
     (void)co_await task(hive, {{"id", "worker:c"}, {"stop", true}});
     rig.release = true;
-    for (int reports = 0; reports < 7; ++reports) {
-        (void)co_await next_mail(box);
-    }
+    (void)co_await wait_until([&box] { return box->expected() == 0; });
 }
 
 } // namespace
@@ -2641,8 +2639,12 @@ TEST_CASE("hive: a fault while an agent's work is looked over is its error, not 
             const auto box = r.post.join("main");
             const auto out = co_await task(
                 hv, {{"prompt", "x"}, {"files_owned", {"a/**"}}, {"background", beside}});
-            co_return std::pair{beside ? co_await next_mail(box) : out.result.content,
-                                hv->running()};
+            // Not `beside ? co_await …` in the pair: GCC waits for the mail in both cases.
+            auto said = out.result.content;
+            if (beside) {
+                said = co_await next_mail(box);
+            }
+            co_return std::pair{std::move(said), hv->running()};
         }(std::move(hive), rig, background);
     });
     CHECK(text.ends_with("agent worker:a failed inside lol: git vanished"));

@@ -2,9 +2,11 @@
 
 #include "lol/provider/message.hpp"
 #include "lol/provider/messages.hpp"
+#include "lol/tools/result.hpp"
 
 #include <cstddef>
 #include <set>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -19,8 +21,11 @@ void add_user_text(provider::Messages& history, std::string text);
 [[nodiscard]] std::vector<const provider::ToolCall*>
 tool_calls_of(const provider::Message& message);
 
-// A call's string argument; empty when it is missing or not a string.
+// The string at `key`; empty when it is missing or not a string.
+[[nodiscard]] std::string string_arg(const boost::json::object& args, std::string_view key);
 [[nodiscard]] std::string string_arg(const provider::ToolCall& call, std::string_view key);
+
+[[nodiscard]] std::string join(std::span<const std::string> items, std::string_view sep);
 
 // True when every part is a ToolResult (the user turn that answers a tool step).
 [[nodiscard]] bool is_tool_result_turn(const provider::Message& message);
@@ -33,8 +38,7 @@ inline constexpr std::size_t kImageTokens = 4784;
 // worth its tokens.
 [[nodiscard]] std::size_t wire_bytes(const provider::Message& message);
 
-// The longest prefix of `text` of at most `max` bytes that does not end inside a UTF-8 character.
-[[nodiscard]] std::string_view utf8_prefix(std::string_view text, std::size_t max);
+using tools::utf8_prefix;
 
 // Images become a line that says so: for a model that cannot see them, and for lol.db. False: the
 // message (or no message) had any, and nothing changed.

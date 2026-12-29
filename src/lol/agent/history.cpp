@@ -1,5 +1,7 @@
 #include "lol/agent/history.hpp"
 
+#include "lol/provider/json_util.hpp"
+
 #include <boost/json/serialize.hpp>
 
 #include <algorithm>
@@ -32,11 +34,23 @@ std::vector<const provider::ToolCall*> tool_calls_of(const provider::Message& me
     return out;
 }
 
+std::string string_arg(const boost::json::object& args, std::string_view key) {
+    return std::string(provider::json::string_at(args, key));
+}
+
 std::string string_arg(const provider::ToolCall& call, std::string_view key) {
-    if (const auto* v = call.args.if_contains(key); v != nullptr && v->is_string()) {
-        return std::string(v->get_string());
+    return string_arg(call.args, key);
+}
+
+std::string join(std::span<const std::string> items, std::string_view sep) {
+    std::string out;
+    for (const auto& i : items) {
+        if (!out.empty()) {
+            out += sep;
+        }
+        out += i;
     }
-    return {};
+    return out;
 }
 
 bool is_tool_result_turn(const provider::Message& message) {
@@ -63,18 +77,6 @@ std::size_t wire_bytes(const provider::Message& message) {
         }
     }
     return n;
-}
-
-std::string_view utf8_prefix(std::string_view text, std::size_t max) {
-    if (text.size() <= max) {
-        return text;
-    }
-    auto end = max;
-    // Back off continuation bytes (10xxxxxx): the cut lands before the character they belong to.
-    while (end > 0 && (static_cast<unsigned char>(text[end]) & 0xC0U) == 0x80U) {
-        --end;
-    }
-    return text.substr(0, end);
 }
 
 bool drop_images(provider::Message& message, std::string_view note) {

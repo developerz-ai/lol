@@ -2,7 +2,6 @@
 // a failing test → edit → the test passes → the judge says met → the report has every section.
 #include "lol/agent/commands.hpp"
 #include "lol/agent/context.hpp"
-#include "lol/agent/history.hpp"
 #include "lol/agent/judge.hpp"
 #include "lol/agent/run.hpp"
 

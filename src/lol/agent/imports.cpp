@@ -452,14 +452,6 @@ std::string normalise_ws(std::string_view text) {
     return out;
 }
 
-std::string_view trim(std::string_view s) {
-    auto b = s.find_first_not_of(" \t\r\n");
-    if (b == std::string_view::npos) {
-        return {};
-    }
-    return s.substr(b, s.find_last_not_of(" \t\r\n") - b + 1);
-}
-
 // Paths in YAML `read:` (scalar or list); frontmatter's flat-YAML parser reads the file when
 // it is wrapped in fences. An optional `---` document marker on the first line is dropped first,
 // so it is not taken for the closing fence.

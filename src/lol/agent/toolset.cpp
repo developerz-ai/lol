@@ -1,5 +1,6 @@
 #include "lol/agent/toolset.hpp"
 
+#include "lol/agent/history.hpp"
 #include "lol/tools/tool.hpp"
 
 #include <algorithm>
@@ -103,12 +104,9 @@ CallOutcome ToolSet::refusal(const provider::ToolCall& call,
                              std::span<const std::string> callable) const {
     auto why = base_.why_not(call.name);
     if (why.empty()) {
-        std::string names;
-        for (const auto& name : callable) {
-            names += names.empty() ? name : ", " + name;
-        }
-        why =
-            std::format("tool {} is not available to this agent; available: {}", call.name, names);
+        why = std::format("tool {} is not available to this agent; available: {}",
+                          call.name,
+                          join(callable, ", "));
     }
     return CallOutcome{provider::ToolResult{call.id, std::move(why), true}, true};
 }

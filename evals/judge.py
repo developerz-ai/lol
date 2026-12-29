@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """The judge suite: does lol's judge accept a right answer and reject a false claim?
 
-Run it on every change to the judge (src/lol/agent/judge.*, verdict parsing, evidence) and to
+Run it on every change to the judge (src/lol/agent/{judge,evidence,verdict}.*) and to
 the prompts it reads (prompts/judge.md, prompts/system.md): a judge that turns away right
 answers sends runs round in circles, and one that believes a claim nothing proves ends them
 with work undone.
@@ -1677,7 +1677,7 @@ def no_json(word: str) -> None:
 
 def verdict_in(reply: bytes) -> dict | None:
     """The verdict lol acts on in a streamed judge reply, or None, read as parse_verdict in
-    src/lol/agent/judge.cpp does: the last top-level object whose `verdict` is a string that says
+    src/lol/agent/verdict.cpp does: the last top-level object whose `verdict` is a string that says
     met or not, but a `not_met` stands beside any `met`. A bracket that opens no whole value is
     passed over, and what follows it is read."""
     text = ""

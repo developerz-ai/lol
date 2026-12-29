@@ -10,7 +10,6 @@
 #include <format>
 #include <optional>
 #include <set>
-#include <system_error>
 #include <vector>
 
 namespace lol::agent {
@@ -29,14 +28,6 @@ constexpr std::string_view kFooter =
 constexpr std::string_view kJudgedFooter =
     "\n\nRecord the done-when list with `done_when` once you have looked at the repo, before the "
     "first change: the judge holds you to it after every turn.";
-
-std::string_view trim(std::string_view s) {
-    auto b = s.find_first_not_of(" \t\r\n");
-    if (b == std::string_view::npos) {
-        return {};
-    }
-    return s.substr(b, s.find_last_not_of(" \t\r\n") - b + 1);
-}
 
 // `text` from its heading `## <title>` up to the next one; empty without it.
 std::string_view section(std::string_view text, std::string_view title) {

@@ -1,6 +1,7 @@
 #include "lol/agent/files.hpp"
 
 #include "lol/os/file.hpp"
+#include "lol/tools/fs.hpp"
 
 #include <fcntl.h>
 #include <sys/stat.h>
@@ -11,65 +12,12 @@
 #include <cerrno>
 #include <cstdint>
 #include <format>
-#include <fstream>
-#include <memory>
-#include <random>
-#include <sstream>
 #include <system_error>
 #include <utility>
 
 namespace lol::agent {
 
 namespace {
-
-// An open descriptor, closed on scope exit unless `close()` already reported the result.
-class Fd {
-public:
-    explicit Fd(int fd) noexcept : fd_(fd) {}
-
-    Fd(const Fd&) = delete;
-    Fd& operator=(const Fd&) = delete;
-    Fd(Fd&&) = delete;
-    Fd& operator=(Fd&&) = delete;
-
-    ~Fd() {
-        if (fd_ >= 0) {
-            static_cast<void>(::close(fd_)); // error path only: the caller already failed
-        }
-    }
-
-    [[nodiscard]] int get() const noexcept { return fd_; }
-
-    [[nodiscard]] bool close() noexcept { return ::close(std::exchange(fd_, -1)) == 0; }
-
-private:
-    int fd_;
-};
-
-// The temp file of one write: removed on scope exit unless the rename consumed it.
-class TempPath {
-public:
-    explicit TempPath(std::filesystem::path path) : path_(std::move(path)) {}
-
-    TempPath(const TempPath&) = delete;
-    TempPath& operator=(const TempPath&) = delete;
-    TempPath(TempPath&&) = delete;
-    TempPath& operator=(TempPath&&) = delete;
-
-    ~TempPath() {
-        if (!path_.empty()) {
-            std::error_code ignored; // best effort: the write already reported its own error
-            std::filesystem::remove(path_, ignored);
-        }
-    }
-
-    [[nodiscard]] const std::filesystem::path& path() const noexcept { return path_; }
-
-    void release() noexcept { path_.clear(); }
-
-private:
-    std::filesystem::path path_;
-};
 
 bool write_all(int fd, std::string_view data) {
     while (!data.empty()) {
@@ -92,44 +40,6 @@ std::string os_error(std::string_view what, const std::filesystem::path& path) {
                        std::error_code(errno, std::generic_category()).message());
 }
 
-} // namespace
-
-std::expected<std::string, std::string> read_text(const std::filesystem::path& path) {
-    std::ifstream in(path, std::ios::binary);
-    if (!in) {
-        return std::unexpected(os_error("cannot open", path));
-    }
-    std::ostringstream out;
-    out << in.rdbuf(); // an empty file sets failbit on `out` only; `in` stays good
-    if (in.bad()) {
-        return std::unexpected(os_error("cannot read", path));
-    }
-    return std::move(out).str();
-}
-
-std::expected<FileHead, std::string> read_head(const std::filesystem::path& path,
-                                               std::size_t limit) {
-    std::ifstream in(path, std::ios::binary);
-    if (!in) {
-        return std::unexpected(os_error("cannot open", path));
-    }
-    std::error_code ec;
-    FileHead head;
-    head.size = std::filesystem::file_size(path, ec);
-    if (ec) {
-        return std::unexpected(std::format("cannot stat {}: {}", path.string(), ec.message()));
-    }
-    head.text.resize(static_cast<std::size_t>(std::min<std::uintmax_t>(head.size, limit)));
-    in.read(head.text.data(), static_cast<std::streamsize>(head.text.size()));
-    if (in.bad()) {
-        return std::unexpected(os_error("cannot read", path));
-    }
-    head.text.resize(static_cast<std::size_t>(in.gcount()));
-    return head;
-}
-
-namespace {
-
 // The real path of an open descriptor.
 std::expected<std::filesystem::path, std::string> path_of(int fd) {
     std::error_code ec;
@@ -147,8 +57,8 @@ std::expected<FileHead, ContainedError> read_head_inside(const std::filesystem::
                                                          std::size_t limit) {
     using K = ContainedError::Kind;
     const auto path = root / rel;
-    Fd fd{::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOCTTY | O_NONBLOCK)};
-    if (fd.get() < 0) {
+    tools::UniqueFd fd{::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOCTTY | O_NONBLOCK)};
+    if (!fd) {
         const auto kind = errno == ENOENT || errno == ENOTDIR ? K::missing : K::io;
         return std::unexpected(ContainedError{kind, os_error("cannot open", path)});
     }
@@ -206,8 +116,8 @@ create_private_unique(const std::filesystem::path& root,
     if (ec) {
         return std::unexpected(std::format("cannot create {}: {}", root.string(), ec.message()));
     }
-    auto dir = std::make_unique<Fd>(::open(root.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC));
-    if (dir->get() < 0) {
+    tools::UniqueFd dir{::open(root.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC)};
+    if (!dir) {
         return std::unexpected(os_error("cannot open", root));
     }
     auto at = root;
@@ -220,12 +130,12 @@ create_private_unique(const std::filesystem::path& root,
         if (name == "..") {
             return std::unexpected(std::format("{}: `..` is not allowed", at.string()));
         }
-        if (::mkdirat(dir->get(), name.c_str(), 0700) != 0 && errno != EEXIST) {
+        if (::mkdirat(dir.get(), name.c_str(), 0700) != 0 && errno != EEXIST) {
             return std::unexpected(os_error("cannot create", at));
         }
-        auto next = std::make_unique<Fd>(
-            ::openat(dir->get(), name.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
-        if (next->get() < 0) {
+        tools::UniqueFd next{
+            ::openat(dir.get(), name.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)};
+        if (!next) {
             if (errno == ELOOP || errno == ENOTDIR) {
                 return std::unexpected(
                     std::format("{} is a symlink or not a directory; refusing to write through it",
@@ -237,74 +147,24 @@ create_private_unique(const std::filesystem::path& root,
     }
     for (unsigned n = 1; n < 100000; ++n) {
         const auto name = std::format("{}-{}.txt", stem, n);
-        Fd fd{::openat(
-            dir->get(), name.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600)};
-        if (fd.get() < 0) {
+        tools::UniqueFd fd{::openat(
+            dir.get(), name.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600)};
+        if (!fd) {
             if (errno == EEXIST) {
                 continue;
             }
             return std::unexpected(os_error("cannot create", at / name));
         }
         // 0600 whatever the umask: a spill can hold output read from a private file.
-        if (::fchmod(fd.get(), 0600) != 0 || !write_all(fd.get(), text) || !fd.close()) {
+        if (::fchmod(fd.get(), 0600) != 0 || !write_all(fd.get(), text) ||
+            ::close(fd.release()) != 0) {
             const auto err = os_error("cannot write", at / name);
-            static_cast<void>(::unlinkat(dir->get(), name.c_str(), 0)); // already failing
+            static_cast<void>(::unlinkat(dir.get(), name.c_str(), 0)); // already failing
             return std::unexpected(err);
         }
         return at / name;
     }
     return std::unexpected(std::format("no free name for {} in {}", stem, at.string()));
-}
-
-std::expected<void, std::string> write_text(const std::filesystem::path& path,
-                                            std::string_view content) {
-    std::error_code ec;
-    std::filesystem::create_directories(path.parent_path(), ec);
-    if (ec) {
-        return std::unexpected(
-            std::format("cannot create {}: {}", path.parent_path().string(), ec.message()));
-    }
-    // A replaced file keeps its mode, applied only after the write: until then the temp file is
-    // 0600, so the new content is never readable more widely than the file it replaces. A new
-    // file is created 0666 minus the umask, which is already its final mode.
-    struct stat old{};
-    const bool replacing = ::stat(path.c_str(), &old) == 0;
-    const ::mode_t create_mode = replacing ? 0600 : 0666;
-    // A random sibling name created with O_CREAT|O_EXCL|O_NOFOLLOW: nothing planted at it is
-    // reused or followed.
-    std::string name;
-    int raw = -1;
-    std::random_device rng;
-    for (int attempt = 0; attempt < 16 && raw < 0; ++attempt) {
-        const auto tag = (std::uint64_t{rng()} << 32U) | std::uint64_t{rng()};
-        name = std::format("{}.tmp.{:016x}", path.string(), tag);
-        raw =
-            ::open(name.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, create_mode);
-        if (raw < 0 && errno != EEXIST) {
-            break;
-        }
-    }
-    Fd fd{raw};
-    if (fd.get() < 0) {
-        return std::unexpected(os_error("cannot create a temp file for", path));
-    }
-    TempPath tmp{name};
-    if (!write_all(fd.get(), content)) {
-        return std::unexpected(os_error("cannot write", tmp.path()));
-    }
-    if (replacing && ::fchmod(fd.get(), old.st_mode & 07777) != 0) {
-        return std::unexpected(os_error("cannot set the mode of", tmp.path()));
-    }
-    if (!fd.close()) {
-        return std::unexpected(os_error("cannot write", tmp.path()));
-    }
-    std::filesystem::rename(tmp.path(), path, ec);
-    if (ec) {
-        return std::unexpected(
-            std::format("cannot rename onto {}: {}", path.string(), ec.message()));
-    }
-    tmp.release();
-    return {};
 }
 
 std::uint64_t fnv1a(std::string_view data, std::uint64_t seed) {
@@ -317,8 +177,9 @@ std::uint64_t fnv1a(std::string_view data, std::uint64_t seed) {
 }
 
 std::uint64_t entry_fingerprint(const std::filesystem::path& path) {
-    Fd fd{::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOCTTY | O_NONBLOCK | O_NOFOLLOW)};
-    if (fd.get() < 0) {
+    tools::UniqueFd fd{
+        ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOCTTY | O_NONBLOCK | O_NOFOLLOW)};
+    if (!fd) {
         const int err = errno;
         if (err == ENOENT) {
             return 0;
@@ -362,6 +223,10 @@ std::string_view trim_chars(std::string_view s, std::string_view chars) {
         s.remove_suffix(1);
     }
     return s;
+}
+
+std::string_view trim(std::string_view s) {
+    return trim_chars(s, " \t\r\n");
 }
 
 std::string_view next_piece(std::string_view& rest, char sep) {

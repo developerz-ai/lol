@@ -1,6 +1,6 @@
 #pragma once
 
-#include "lol/agent/judge.hpp"
+#include "lol/agent/command_log.hpp"
 
 #include <optional>
 #include <span>

@@ -1,6 +1,6 @@
 #pragma once
 
-#include "lol/agent/judge.hpp"
+#include "lol/agent/evidence.hpp"
 
 #include <string>
 #include <string_view>

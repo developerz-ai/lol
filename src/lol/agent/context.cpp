@@ -360,7 +360,7 @@ std::vector<Paragraphs> as_discovered(const std::vector<PromptParts::File>& file
     for (const auto& file : files) {
         auto& mine = out.emplace_back();
         for (const auto part : std::views::split(file.text, std::string_view{"\n\n"})) {
-            const auto one = trim_chars(std::string_view{part}, " \t\r\n");
+            const auto one = trim(std::string_view{part});
             if (!one.empty() && seen.insert(one).second) {
                 mine.push_back(one);
             }

@@ -1,5 +1,6 @@
 #include "lol/agent/report.hpp"
 
+#include "lol/agent/files.hpp"
 #include "lol/agent/history.hpp"
 #include "lol/agent/judge.hpp"
 
@@ -135,10 +136,6 @@ std::string in_sentences(std::string_view text) {
     }
     end();
     return out;
-}
-
-bool blank(std::string_view text) {
-    return text.find_first_not_of(" \t\r\n") == text.npos;
 }
 
 // `Changed: nothing this round`, `Changed: none since the last report`: it is about that round.
@@ -509,7 +506,7 @@ std::vector<std::string_view> missing_report_sections(std::string_view report) {
 }
 
 std::string with_all_sections(std::string report) {
-    if (blank(report)) {
+    if (trim(report).empty()) {
         return "Done; the model wrote no report.";
     }
     if (!is_final_report(report)) {
@@ -533,7 +530,7 @@ void Report::add(std::string said) {
         owed_.clear();
     }
     take_owed(said);
-    if (blank(said) || (kept() && in_sentences(last_).contains(in_sentences(said)))) {
+    if (trim(said).empty() || (kept() && in_sentences(last_).contains(in_sentences(said)))) {
         return; // what was said before the last word may be what this takes back: that is news
     }
     const bool report = is_final_report(said);

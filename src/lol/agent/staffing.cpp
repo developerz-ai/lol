@@ -7,9 +7,7 @@
 #include <array>
 #include <cmath>
 #include <format>
-#include <functional>
 #include <iterator>
-#include <ranges>
 #include <tuple>
 
 namespace lol::agent {
