@@ -27,6 +27,7 @@ import type { ScriptExit } from './exit';
 import { fakeRunner, line } from './fake-runner';
 import { tryLock } from './lock';
 import { Steps } from './log';
+import { vcpkgRoot } from './toolchain';
 
 describe('configure', () => {
   let root: string;
@@ -60,7 +61,7 @@ describe('configure', () => {
     ].join('\n');
 
   test('a toolchain file from a deleted temp HOME forces a fresh configure', async () => {
-    // The fleet's failure: build/ persists, each run's vcpkg root (and so this path) is new.
+    // A fleet build can outlive a toolchain installed in its old run HOME.
     const stale = join(root, 'deleted-home', 'vcpkg.cmake');
     writeFileSync(join(build, 'CMakeCache.txt'), cache(stale));
     const fake = fakeRunner(() => ({}));
@@ -69,6 +70,30 @@ describe('configure', () => {
     expect(line(fake.calls[0] ?? [])).toBe(
       'timeout -k 30s 2700s cmake --preset asan --log-level=WARNING --fresh',
     );
+  });
+
+  test('a persistent cache lets ASan configure normally after HOME rollover', async () => {
+    const firstHome = join(root, 'first-home');
+    const nextHome = join(root, 'next-home');
+    const xdg = join(root, 'persistent-cache');
+    const toolchain = (HOME: string) =>
+      join(vcpkgRoot({ HOME, XDG_CACHE_HOME: xdg }), 'scripts/buildsystems/vcpkg.cmake');
+    const cached = toolchain(firstHome);
+    mkdirSync(firstHome);
+    mkdirSync(nextHome);
+    mkdirSync(dirname(cached), { recursive: true });
+    writeFileSync(cached, '');
+    writeFileSync(join(build, 'CMakeCache.txt'), cache(cached));
+    writeFileSync(join(build, 'build.ninja'), '');
+    writeFileSync(join(build, DEPS_RECORD), `${dependencySet(root)}\n`);
+
+    rmSync(firstHome, { recursive: true });
+    const fake = fakeRunner(() => ({}));
+    await configure(harness(fake), root, 'asan', compiler, true);
+    expect(line(fake.calls[0] ?? [])).toBe(
+      'timeout -k 30s 2700s cmake --preset asan --log-level=WARNING',
+    );
+    expect(toolchain(nextHome)).toBe(cached);
   });
 
   test('a stale toolchain also refreshes an incremental configure with build.ninja', async () => {

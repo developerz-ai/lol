@@ -8,7 +8,7 @@ description: "Use before every commit or PR in lol: prove the change with the re
 | Step | Command | Notes |
 |---|---|---|
 | where things stand | `bin/state` | main, the nightly, PRs, issues, release, production, tests red now and then: one call, changes nothing |
-| setup | `bin/setup`, then `bin/doctor` | toolchain and bun check, vcpkg into `${VCPKG_ROOT:-~/.cache/lol-vcpkg}`, `bun install`, CI's linters into `~/.cache/lol-tools`, on Ubuntu clang-tidy 22 from LLVM's apt repository (sudo). Re-run after a `vcpkg.json` or `package.json` change. `bin/doctor` after a reboot or an unexplained failure |
+| setup | `bin/setup`, then `bin/doctor` | toolchain and bun check; vcpkg uses nonempty `VCPKG_ROOT`, else `XDG_CACHE_HOME/lol-vcpkg` if `XDG_CACHE_HOME` is absolute, else `~/.cache/lol-vcpkg`; `bun install`, CI's linters into `~/.cache/lol-tools`, on Ubuntu clang-tidy 22 from LLVM's apt repository (sudo). Re-run after a `vcpkg.json` or `package.json` change. `bin/doctor` after a reboot or an unexplained failure |
 | inner loop | `bin/test --changed` or `bin/test -R <name>` | the touched modules only; a ccache shared by every worktree, mold, `TMPDIR` on tmpfs. One summary line; the logs are in `tmp/lol/test/last/` |
 | run | `bin/dev <args>` | debug build + run: `bin/dev -v`, `bin/dev -p "…"` |
 | syntax | `bin/check --syntax <files>` | GCC reads those C++ files on the debug build's flags, a new file on its neighbours': seconds a file, no build, queue or lock. For a seat in a shared checkout. 79 = pass |
@@ -20,6 +20,10 @@ description: "Use before every commit or PR in lol: prove the change with the re
 | after the push | `bin/pr-wait <pr>`, then what its verdict prints (`bin/ci-failures`, `bin/pr-threads`) | waits on GitHub events, not a poll; see below |
 
 On a shared box each run takes one `heavy` slot by itself and keeps it to its end; the summary's "queued Ns" is that wait, not the change's cost (`heavy bin/check` is fine too: a nested call does not queue twice).
+
+Outside GitHub Actions, Ubuntu setup installs missing ccache and mold with noninteractive sudo. If sudo is unavailable, follow setup's manual guidance before timing the gate.
+
+To validate the fleet gate itself, run unmodified `bin/check` on a dedicated fleet-equivalent Linux box with CI's TSan-compatible layout (`vm.mmap_rnd_bits=28`) or a verified compatible runtime. Record the revision, compiler, parallelism, starting cache state, ASan build elapsed time and ASan test result separately. Check reuse across a `HOME` rollover separately from the cold build. Do not count a resumed timed-out build as a cold pass or ASan alone as a full pass.
 
 **The linters are CI's versions** (clang-tidy 22; clang-format, actionlint and zizmor by checksum, `scripts/lib/pinned-tools.ts`): `bin/check` refuses (75, with the line that installs them) rather than grade with another one. clang-tidy also reports Clang's own warnings as errors, so what only Clang refuses is red before the push. **For the compiler, a local pass is evidence for this machine's toolchain only.** The scripts pick the newest capable compiler on PATH (GCC 16 or Clang 22 here); CI builds with GCC 14 and Clang 19. The scoped gate's second GCC finds most of what 14 refuses and 16 accepts, by syntax alone; warnings that need the optimizer (`maybe-uninitialized`) are CI's. `bin/ci <leg>` runs a leg with its own compiler when it is installed, and says so when it is not.
 

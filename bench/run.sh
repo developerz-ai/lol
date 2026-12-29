@@ -41,7 +41,6 @@ while (($#)); do
 done
 # Building lol needs vcpkg; a --lol binary does not.
 if [[ -z $lol ]]; then
-  source bin/lib.sh
   lol_script=bench/run.sh
   need_vcpkg
 fi

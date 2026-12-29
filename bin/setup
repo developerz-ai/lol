@@ -2,9 +2,11 @@
 # One-time setup: check the toolchain, bootstrap vcpkg at the baseline vcpkg.json pins, and install
 # the bin/ scripts' pinned dev tools (bun install) and linters (scripts/pinned-tools.ts), and web/'s
 # packages (its app and database are made by `cd web && bun run setup`).
-# vcpkg lives in ${VCPKG_ROOT:-$HOME/.cache/lol-vcpkg}, where the bin/ scripts look; to run cmake by hand, export it.
+# vcpkg lives in VCPKG_ROOT if set and nonempty, else XDG_CACHE_HOME/lol-vcpkg when that cache is
+# absolute, else $HOME/.cache/lol-vcpkg. To run cmake by hand, export VCPKG_ROOT.
 #
-# On Ubuntu it installs clang-tidy of CI's major from LLVM's apt repository, with sudo, if there is none.
+# On Ubuntu outside GitHub Actions it installs missing ccache and mold with noninteractive sudo,
+# and clang-tidy of CI's major from LLVM's apt repository with sudo, if there is none.
 #
 # Exit codes: 0 ready (a linter that is missing still is a note: bin/check refuses without it) ·
 #             75 a tool is missing, too old or could not be installed (the message says which and
@@ -13,8 +15,9 @@ set -euo pipefail
 case ${1:-} in -h | --help) sed -n '2,/^set -euo/p' "$0" | sed '$d; s/^# \{0,1\}//'; exit 0 ;; esac
 cd "$(dirname "$0")/.."
 
-vcpkg_root=${VCPKG_ROOT:-$HOME/.cache/lol-vcpkg}
 shell_vcpkg_root=${VCPKG_ROOT:-}
+source bin/lib.sh
+vcpkg_root=$VCPKG_ROOT
 baseline=$(sed -n 's/.*"builtin-baseline": *"\([0-9a-f]*\)".*/\1/p' vcpkg.json)
 [[ -n $baseline ]] || { echo "bin/setup: vcpkg.json has no builtin-baseline" >&2; exit 75; }
 
@@ -35,7 +38,6 @@ if command -v bun >/dev/null; then
   version_ge "$(bun --version)" "$want" || missing+=("bun >= $want (have $(bun --version): bun upgrade)")
 fi
 
-source bin/lib.sh
 pick_cxx || missing+=("g++ 14+ or clang++ 19+${CXX:+ (CXX=$CXX is too old)}")
 if [[ ${#missing[@]} -gt 0 ]]; then
   echo "bin/setup: missing: ${missing[*]}" >&2
@@ -97,17 +99,15 @@ fi
 mkdir -p tmp/lol
 # The bin/ scripts' dev tools (TypeScript, Biome), pinned by bun.lock; nothing is vendored.
 bun install --frozen-lockfile >&2
-for tool in ccache mold; do
-  command -v "$tool" >/dev/null || echo "bin/setup: optional $tool not found: builds work, slower" >&2
-done
 # The gate lints with CI's versions, never another one. Without them everything else still builds and
 # tests; bin/check refuses (75) until they are there. CI's legs take only what they use.
 if [[ -z ${GITHUB_ACTIONS:-} ]]; then
+  need_build_tools
   (cd web && bun install --frozen-lockfile) >&2
   bun scripts/pinned-tools.ts >&2 || echo "bin/setup: note: bin/check refuses until bin/setup has fetched them" >&2
   need_tidy
 fi
 if [[ $shell_vcpkg_root != "$vcpkg_root" ]]; then
-  echo "bin/setup: note: the bin/ scripts find vcpkg by themselves; to run cmake by hand: export VCPKG_ROOT=$vcpkg_root" >&2
+  printf 'bin/setup: note: the bin/ scripts find vcpkg by themselves; to run cmake by hand: export VCPKG_ROOT=%q\n' "$vcpkg_root" >&2
 fi
 echo "bin/setup: ok (compiler $CXX), next: bin/dev -v (builds lol and runs it), then bin/test --changed as you work"

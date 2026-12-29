@@ -87,6 +87,55 @@ test('needVcpkg refuses a missing vcpkg with 75, and exports VCPKG_ROOT when pre
   }
 });
 
+test('Bash and Bun find the same vcpkg across disposable homes', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'lol cache-'));
+  const cwd = join(import.meta.dir, '../..');
+  const code = `import { configureLine, needVcpkg } from './scripts/lib/toolchain';
+console.log(needVcpkg('x')); console.log(configureLine('debug'));`;
+  const cache = join(dir, 'cache');
+  const persistent = join(cache, 'lol-vcpkg');
+  const override = join(dir, 'custom vcpkg');
+  try {
+    for (const home of [join(dir, 'home-a'), join(dir, 'home-b')]) {
+      const fallback = join(home, '.cache', 'lol-vcpkg');
+      for (const root of [fallback, persistent, override]) {
+        mkdirSync(root, { recursive: true });
+        writeFileSync(join(root, 'vcpkg'), '', { mode: 0o700 });
+      }
+      for (const [vars, root, hint] of [
+        [{ XDG_CACHE_HOME: `${cache}/` }, persistent, `VCPKG_ROOT="${persistent}" `],
+        [{ XDG_CACHE_HOME: cache, VCPKG_ROOT: '' }, persistent, `VCPKG_ROOT="${persistent}" `],
+        [{ XDG_CACHE_HOME: cache, VCPKG_ROOT: override }, override, ''],
+        [{ XDG_CACHE_HOME: 'relative' }, fallback, `VCPKG_ROOT="${fallback}" `],
+        [{ XDG_CACHE_HOME: '' }, fallback, `VCPKG_ROOT="${fallback}" `],
+        [{}, fallback, `VCPKG_ROOT="${fallback}" `],
+      ] as const) {
+        const env = { PATH: process.env['PATH'] ?? '', HOME: home, ...vars };
+        for (const lib of ['bin/lib.sh', 'bench/lib.sh']) {
+          const shell = Bun.spawnSync(
+            ['bash', '-ec', 'source "$1"; need_vcpkg; printf "%s\\n" "$VCPKG_ROOT"', 'x', lib],
+            { cwd, env },
+          );
+          expect(shell.stderr.toString()).toBe('');
+          expect(shell.exitCode).toBe(0);
+          expect(shell.stdout.toString()).toBe(`${root}\n`);
+        }
+        // Empty or relative XDG values are inputs to lol, not cache locations for the test runner.
+        const bun = Bun.spawnSync([process.execPath, '-e', code], {
+          cwd,
+          env: { ...env, BUN_RUNTIME_TRANSPILER_CACHE_PATH: '0' },
+        });
+        expect(bun.stderr.toString()).toBe('');
+        expect(bun.exitCode).toBe(0);
+        expect(bun.stdout.toString()).toBe(`${root}\n${hint}cmake --preset debug\n`);
+      }
+      rmSync(home, { recursive: true });
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 describe('jobs', () => {
   test('a bad LOL_JOBS never means zero jobs or more than the cores', () => {
     expect(jobs({ LOL_JOBS: '0' }, 8)).toBe(8);

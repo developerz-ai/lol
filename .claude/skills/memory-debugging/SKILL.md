@@ -14,7 +14,9 @@ description: "Use for a leak, crash, segfault, data race, UB, sanitizer report, 
 | growth over a long run | soak | `bin/soak --steps 3000`: RSS, fds and lol.db must stop growing |
 | RSS budget | bench | `heavy bench/run.sh` (budgets: `bench/budgets.json`, the `perf-budgets` skill) |
 
-The `cmake` and `ctest` lines above need `export VCPKG_ROOT=${VCPKG_ROOT:-$HOME/.cache/lol-vcpkg}` once in the shell; the `bin/` scripts find it themselves.
+Before running the direct CMake recipes above, run `source bin/lib.sh` once from the repo root in Bash to export the same `VCPKG_ROOT` that `bin/setup` uses. The `bin/` scripts resolve it themselves.
+
+On Linux, `FATAL: ThreadSanitizer: unexpected memory mapping` during discovery means the runtime could not initialize. Use a dedicated runner with CI's `vm.mmap_rnd_bits=28` setting or a verified compatible runtime. Do not change a shared host or suppress the failure.
 
 ## Rules
 1. Reproduce with a test first; it must fail under the sanitizer before the fix.

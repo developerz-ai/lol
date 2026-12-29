@@ -1,8 +1,15 @@
 # shellcheck shell=bash
-# For what runs before Bun is known to be there (bin/setup) and bench/run.sh: source it, never run
+# For what runs before Bun is known to be there (bin/setup) and the bench scripts: source it, never run
 # it. The other scripts have the same in scripts/lib/toolchain.ts.
 
-export VCPKG_ROOT=${VCPKG_ROOT:-$HOME/.cache/lol-vcpkg}
+if [[ -z ${VCPKG_ROOT:-} ]]; then
+    if [[ ${XDG_CACHE_HOME:-} == /* ]]; then
+        VCPKG_ROOT="${XDG_CACHE_HOME%/}/lol-vcpkg"
+    else
+        VCPKG_ROOT="$HOME/.cache/lol-vcpkg"
+    fi
+fi
+export VCPKG_ROOT
 lol_script=bin/${0##*/}
 
 need_vcpkg() {
@@ -46,6 +53,41 @@ pick_cxx() {
         fi
     done
     return 1
+}
+
+# need_build_tools: called only by setup. CI provisions these before running setup.
+need_build_tools() {
+    local tool how
+    local missing=() tools=(ccache mold)
+    if [[ $OSTYPE == darwin* ]]; then tools=(ccache); fi
+    for tool in "${tools[@]}"; do
+        if ! command -v "$tool" >/dev/null; then missing+=("$tool"); fi
+    done
+    if [[ ${#missing[@]} -eq 0 ]]; then return 0; fi
+
+    if ! grep -qs '^ID=ubuntu$' "${OS_RELEASE:-/etc/os-release}" || ! sudo -n true 2>/dev/null; then
+        how="install ${missing[*]} with your package manager"
+        if [[ $OSTYPE == darwin* ]]; then how="brew install ${missing[*]}"; fi
+        echo "$lol_script: note: optional build tools missing: $how" >&2
+        return 0
+    fi
+
+    local install=(apt-get install -y --no-install-recommends "${missing[@]}")
+    echo "$lol_script: installing missing build tools: ${missing[*]}" >&2
+    if ! sudo -n timeout -k 10s 300s apt-get update >&2; then
+        echo "$lol_script: apt-get update failed; fix apt or install ${missing[*]} manually, then rerun bin/setup" >&2
+        return 75
+    fi
+    if ! sudo -n timeout -k 10s 300s env DEBIAN_FRONTEND=noninteractive "${install[@]}" >&2; then
+        echo "$lol_script: ${install[*]} failed; fix apt or install ${missing[*]} manually, then rerun bin/setup" >&2
+        return 75
+    fi
+    for tool in "${missing[@]}"; do
+        if ! command -v "$tool" >/dev/null; then
+            echo "$lol_script: $tool still not on PATH after apt install; fix PATH, then rerun bin/setup" >&2
+            return 75
+        fi
+    done
 }
 
 # tidy_ok: true when a clang-tidy of the major CI grades with runs here (TIDY_MAJOR in

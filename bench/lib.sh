@@ -1,6 +1,6 @@
 # Sourced by the bench scripts. Builds the standalone harness into build/bench/ when its source
 # is newer than the binary. CXX picks the compiler (CI sets g++-14 / clang++-19).
-export VCPKG_ROOT=${VCPKG_ROOT:-$HOME/.cache/lol-vcpkg} # where bin/setup puts it
+source bin/lib.sh # use the same vcpkg root as bin/setup
 bench_out=build/bench
 bench_harness="$bench_out/lol-bench"
 

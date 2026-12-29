@@ -109,9 +109,14 @@ export function needBun(script: string, version = Bun.version): void {
     );
 }
 
-export const vcpkgRoot = (
-  env: Readonly<Record<string, string | undefined>> = process.env,
-): string => env['VCPKG_ROOT'] ?? join(env['HOME'] ?? '', '.cache', 'lol-vcpkg');
+/** Same precedence as bin/lib.sh: explicit override, absolute cache, then the home default. */
+export function vcpkgRoot(env: Readonly<Record<string, string | undefined>> = process.env): string {
+  const root = env['VCPKG_ROOT'];
+  if (root) return root;
+  const cache = env['XDG_CACHE_HOME'];
+  if (cache?.startsWith('/')) return `${cache.replace(/\/$/, '')}/lol-vcpkg`;
+  return join(env['HOME'] ?? '', '.cache', 'lol-vcpkg');
+}
 
 /** The environment this was started with, before needVcpkg() adds to it for the children. */
 const SHELL_ENV: Readonly<Record<string, string | undefined>> = { ...process.env };
@@ -126,7 +131,7 @@ export function configureLine(
 ): string {
   const [preset, seat] = name.split('@');
   return [
-    ...(env['VCPKG_ROOT'] === undefined ? [`VCPKG_ROOT=${Bun.$.escape(vcpkgRoot(env))}`] : []),
+    ...(!env['VCPKG_ROOT'] ? [`VCPKG_ROOT=${Bun.$.escape(vcpkgRoot(env))}`] : []),
     ...(seat === undefined ? [] : [`LOL_BUILD_SUFFIX=@${seat}`]),
     `cmake --preset ${preset}`,
   ].join(' ');

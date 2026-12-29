@@ -14,7 +14,14 @@ fail() {
 }
 llvm=/opt/homebrew/opt/llvm@22
 [ -x "$llvm/bin/clang++" ] || fail "no $llvm: brew install llvm@22"
-export VCPKG_ROOT="${VCPKG_ROOT:-$HOME/.cache/lol-vcpkg}"
+# Match bin/lib.sh's setup path without sourcing Bash code from sh.
+if [ -z "${VCPKG_ROOT:-}" ]; then
+    case ${XDG_CACHE_HOME:-} in
+        /*) VCPKG_ROOT="${XDG_CACHE_HOME%/}/lol-vcpkg" ;;
+        *) VCPKG_ROOT="$HOME/.cache/lol-vcpkg" ;;
+    esac
+fi
+export VCPKG_ROOT
 [ -x "$VCPKG_ROOT/vcpkg" ] || fail "no vcpkg at $VCPKG_ROOT: run bin/setup"
 
 CC=$llvm/bin/clang CXX=$llvm/bin/clang++ cmake --preset dist-macos -DLOL_VERSION_STRING="$LOL_VERSION"

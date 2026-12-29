@@ -351,6 +351,83 @@ esac`,
   );
 });
 
+describe('bin/setup provisions Ubuntu build accelerators', () => {
+  const update = 'apt-get update';
+  const install = 'apt-get install -y --no-install-recommends ccache mold';
+
+  function box({ id = 'ubuntu', password = false, fail = '', existing = [] as string[] } = {}) {
+    const dir = mkdtempSync(join(scratch, 'build-tools-'));
+    const osRelease = join(dir, 'os-release');
+    writeFileSync(osRelease, `ID=${id}\n`);
+    const f = fakes({
+      sudo: `[ "$1 $2" = '-n true' ] && exit ${password ? 1 : 0}\nshift\nexec "$@"`,
+      timeout: 'shift 3\nexec "$@"',
+      'apt-get': `
+[ "apt-get $*" != '${fail}' ] || exit 100
+for pkg; do
+  case "$pkg" in ccache|mold) printf '#!/bin/sh\\n' > "\${0%/*}/$pkg"; /bin/chmod +x "\${0%/*}/$pkg" ;; esac
+done`,
+    });
+    for (const command of ['env', 'grep']) {
+      const target = Bun.which(command);
+      if (target === null) throw new Error(`test needs ${command}`);
+      symlinkSync(target, join(f.dir, command));
+    }
+    for (const pkg of existing) writeFileSync(join(f.dir, pkg), '#!/bin/sh\n', { mode: 0o700 });
+    return {
+      setup: () => {
+        const setup = 'set -euo pipefail; OSTYPE=linux-gnu; source bin/lib.sh; need_build_tools';
+        return run(['/bin/bash', '-c', setup, 'bin/setup'], {
+          cwd: root,
+          env: { PATH: f.dir, OS_RELEASE: osRelease },
+        });
+      },
+      calls: f.calls,
+    };
+  }
+
+  test('installs both missing tools with bounded apt calls and does nothing on a repeat', async () => {
+    const b = box();
+    expect(await b.setup()).toMatchObject({ code: 0 });
+    const calls = b.calls();
+    expect(calls.filter((c) => c.startsWith('apt-get '))).toEqual([update, install]);
+    expect(calls.filter((c) => c.startsWith('timeout '))).toEqual([
+      `timeout -k 10s 300s ${update}`,
+      `timeout -k 10s 300s env DEBIAN_FRONTEND=noninteractive ${install}`,
+    ]);
+    expect(await b.setup()).toMatchObject({ code: 0, stderr: '' });
+    expect(b.calls()).toEqual(calls);
+  });
+
+  test('installs only the missing tool', async () => {
+    const b = box({ existing: ['ccache'] });
+    expect(await b.setup()).toMatchObject({ code: 0 });
+    expect(b.calls().filter((c) => c.startsWith('apt-get '))).toEqual([
+      update,
+      'apt-get install -y --no-install-recommends mold',
+    ]);
+  });
+
+  test.each([{ id: 'debian' }, { password: true }])('gives manual guidance for %j', async (opts) => {
+    const b = box(opts);
+    const r = await b.setup();
+    expect(r.code).toBe(0);
+    expect(r.stderr).toContain('ccache mold');
+    expect(b.calls().filter((c) => c !== 'sudo -n true')).toEqual([]);
+  });
+
+  test.each([update, install])('%s failure is named and refuses setup', async (fail) => {
+    const b = box({ fail });
+    const r = await b.setup();
+    expect(r.code).toBe(75);
+    expect(r.stderr).toContain(`${fail} failed`);
+    expect(r.stderr).toContain('rerun bin/setup');
+    expect(b.calls().filter((c) => c.startsWith('apt-get '))).toEqual(
+      fail === update ? [update] : [update, install],
+    );
+  });
+});
+
 describe('the nightly reaches someone (CI7)', () => {
   const script = join(root, 'ci', 'nightly-watch.sh');
   const TITLE = 'CI: the nightly full gate is red or missing';
@@ -1218,13 +1295,17 @@ describe('ci/fuzz.sh: the nightly fuzzes every target (QA9)', () => {
     const tree = mkdtempSync(join(scratch, 'fuzz-tree-'));
     mkdirSync(join(tree, 'ci'));
     writeFileSync(join(tree, 'ci', 'fuzz.sh'), readFileSync(script));
+    mkdirSync(join(tree, 'bin'));
+    writeFileSync(join(tree, 'bin', 'lib.sh'), read('bin/lib.sh'));
     mkdirSync(join(tree, 'tests', 'fuzz', 'corpus'), { recursive: true });
     writeFileSync(join(tree, 'tests', 'fuzz', 'replay_main.cpp'), '');
     for (const n of names) {
       writeFileSync(join(tree, 'tests', 'fuzz', `${n}.cpp`), '');
       mkdirSync(join(tree, 'tests', 'fuzz', 'corpus', n));
     }
-    const vcpkg = mkdtempSync(join(scratch, 'vcpkg-'));
+    const cache = join(tree, 'shared cache');
+    const vcpkg = join(cache, 'lol-vcpkg');
+    mkdirSync(vcpkg, { recursive: true });
     writeFileSync(join(vcpkg, 'vcpkg'), '');
     chmodSync(join(vcpkg, 'vcpkg'), 0o755);
     // The fake libFuzzer binary: logs its argv, and for a crashing target writes the input where
@@ -1254,7 +1335,12 @@ while [ $# -gt 0 ]; do [ "$1" = --target ] && { shift; for t in "$@"; do cp '${t
     writeFileSync(calls, '');
     const r = await run(['bash', join(tree, 'ci', 'fuzz.sh'), '--seconds', '7', ...more], {
       cwd: tree,
-      env: { PATH: `${f.dir}:${process.env['PATH']}`, VCPKG_ROOT: vcpkg, CALLS: calls },
+      env: {
+        PATH: `${f.dir}:${process.env['PATH']}`,
+        XDG_CACHE_HOME: cache,
+        VCPKG_ROOT: undefined,
+        CALLS: calls,
+      },
     });
     const ran = readFileSync(calls, 'utf8').trim().split('\n').filter(Boolean).sort();
     return { ...r, ran, tree, cmake: f.calls() };
@@ -1300,6 +1386,7 @@ while [ $# -gt 0 ]; do [ "$1" = --target ] && { shift; for t in "$@"; do cp '${t
       });
     const none = await fuzz(['a'], [], ['--shard', '1/2']);
     expect({ code: none.code, ran: none.ran }).toEqual({ code: 1, ran: [] });
+    expect(none.stderr).toBe('fuzz: 1 target(s) in tests/fuzz/ for 2 part(s)\n');
   });
 
   test('ci.yml: on the nightly only, its crashes kept, and its verdict reaches the watch', () => {

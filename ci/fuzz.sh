@@ -25,7 +25,7 @@ done
 part=${BASH_REMATCH[1]} parts=${BASH_REMATCH[2]}
 ((part <= parts)) || usage
 
-export VCPKG_ROOT=${VCPKG_ROOT:-$HOME/.cache/lol-vcpkg}
+source bin/lib.sh
 [[ -x $VCPKG_ROOT/vcpkg ]] || bin/setup
 
 names=()
