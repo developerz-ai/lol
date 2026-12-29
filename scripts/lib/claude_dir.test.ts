@@ -1,5 +1,6 @@
-// .claude/ stays true about the tree: what its files name in code is there, and the text that all
-// agents share is one text.
+// .claude/ and what is read beside it stay true about the tree: what they name in code is there,
+// every area has an agent that owns it, the text that all agents share is one text, and what an
+// agent always carries stays small.
 
 import { describe, expect, test } from 'bun:test';
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
@@ -11,11 +12,14 @@ const read = (path: string): string => readFileSync(join(root, path), 'utf8');
 const files = ['README.md', 'agents/*.md', 'commands/*.md', 'skills/*/*.md'].flatMap((glob) => [
   ...new Bun.Glob(`.claude/${glob}`).scanSync({ cwd: root, dot: true }),
 ]);
+const agents = files.filter((f) => f.includes('/agents/'));
+const beside = ['CLAUDE.md', '.dz/maintainer/reviewer.md'];
 
 const TOP =
   /^(?:\.claude|\.dz|\.github|bench|bin|ci|cmake|docs|evals|prompts|scripts|site|skills|src|tests|vcpkg-ports|web)\//;
-/** Of what is not in the tree: an example's placeholder, or made by a build or a run. */
-const NOT_A_FILE = /[<>$…]|\.\.\.|^site\/dist\/|^\.claude\/worktrees\//;
+/** Of what is not in the tree: an example's placeholder, made by a build or a run, or there only
+ * between two releases. */
+const NOT_A_FILE = /[<>$…]|\.\.\.|^site\/dist\/|^\.claude\/worktrees\/|^docs\/changelog\/next\.md$/;
 
 /** The repo paths a text names in backticks, globs too, without a line number. */
 function named(markdown: string): string[] {
@@ -50,7 +54,7 @@ describe('.claude/', () => {
     expect(files.length).toBeGreaterThan(20);
   });
 
-  test.each(files)('%s names only what is there', (file) => {
+  test.each([...files, ...beside])('%s names only what is there', (file) => {
     const text = read(file);
     expect(named(text).filter((p) => !there(p))).toEqual([]);
     const links = [...text.matchAll(/\]\((\.\.?\/[^)#]+)/g)].map((m) => m[1] ?? '');
@@ -68,10 +72,34 @@ describe('.claude/', () => {
   });
 
   test('every agent that writes has the same Identity', () => {
-    const agents = files.filter((f) => f.includes('/agents/') && !f.endsWith('/cpp-reviewer.md'));
+    const writers = agents.filter((f) => !f.endsWith('/cpp-reviewer.md'));
     const identity = (f: string): string =>
       /^## Identity\n[\s\S]*?(?=^## )/m.exec(read(f))?.[0] ?? '';
-    expect(identity(agents[0] ?? '')).toContain('bin/check --syntax');
-    expect(agents.filter((f) => identity(f) !== identity(agents[0] ?? ''))).toEqual([]);
+    expect(identity(writers[0] ?? '')).toContain('bin/check --syntax');
+    expect(writers.filter((f) => identity(f) !== identity(writers[0] ?? ''))).toEqual([]);
+  });
+
+  test('every module and tool directory is in the Area of an agent', () => {
+    const owned = agents.map((f) => /^## Area\n(.*)$/m.exec(read(f))?.[1] ?? '').join('\n');
+    const modules = readdirSync(join(root, 'src/lol'), { withFileTypes: true })
+      .filter((d) => d.isDirectory())
+      .map((d) => `src/lol/${d.name}/`);
+    expect(modules.length).toBeGreaterThan(10);
+    const tools = 'bench bin ci cmake evals prompts scripts site skills vcpkg-ports web';
+    const areas = [...modules, ...tools.split(' ').map((d) => `${d}/`)];
+    // All of it (`web/**`) or a list (`ci/{a,b}.sh`): `web/` alone may be the tools' web/.
+    const has = (dir: string): boolean => ['**', '{'].some((x) => owned.includes(`\`${dir}${x}`));
+    expect(areas.filter((dir) => !has(dir))).toEqual([]);
+  });
+
+  test('what is always read stays small', () => {
+    const size = (text: string): number => Buffer.byteLength(text);
+    const described = files.map((f) => /^description: .*$/m.exec(read(f))?.[0] ?? '');
+    // In every request of every agent; in every session; before every commit.
+    expect(size(read('CLAUDE.md'))).toBeLessThanOrEqual(7000);
+    expect(size(described.join(''))).toBeLessThanOrEqual(4700);
+    expect(size(read('.claude/skills/verify-change/SKILL.md'))).toBeLessThanOrEqual(4000);
+    // developerz.ai cuts it there.
+    expect(read('.dz/maintainer/reviewer.md').length).toBeLessThan(12_000);
   });
 });

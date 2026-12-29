@@ -79,7 +79,7 @@ devops:
 care:
   docs_drift: "off"
 
-# Weekly maintenance by developerz.ai. Each brief (.dz/briefs/) states what it may change, its spend
+# Weekly maintenance by developerz.ai. Each brief (.dz/schedules/) states what it may change, its spend
 # cap and what it reports. UTC; spread over the week so two never share the box.
 schedules:
   - name: improve

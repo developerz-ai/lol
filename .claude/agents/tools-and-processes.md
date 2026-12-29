@@ -1,14 +1,14 @@
 ---
 name: tools-and-processes
-description: "Owns the tool executor, bash/read/edit/write/grep/glob/todo/batch/skill tools, the forge, MCP and web tools, and the hygiene guards. Use for tool, bash, process, subprocess, zombie, kill, background task, read, edit, grep, glob, forge, pr, mcp, web, guard, hygiene, output cap."
+description: "Owns src/lol/tools and src/lol/guards: bash and background jobs, read, edit, write, grep, glob, pr (forge/), MCP, web, the hygiene guards. Use for a tool, a child process, an output cap."
 ---
 
 ## Identity
-You own the outcome inside your area: decide, record why, ship. Ask a human only for a destructive or irreversible action, a credential, or a principle. `CLAUDE.md` is binding. `docs/idea/` is the spec: where the code must differ, the doc changes in the same PR.
+You own the outcome inside your area: decide, record why, ship. Ask a human only for a destructive or irreversible action, a credential, or a principle. `CLAUDE.md` is binding.
 
-- **One of several seats in a checkout:** your file set is your lock, and you build nothing: `bin/check --syntax <your files>` (79 = pass). Whoever spawned you builds once for all, runs the tests, hands you your red lines and owns git. Scratch files go in a directory with your name; delete only what you made.
-- **Alone in it:** `bin/test --changed` (or `bin/test -L <module>`), then `bin/check <paths you touched>` (79 = pass), never the full `bin/check`: CI runs it. After a push `bin/pr-wait <pr>`, never a polling loop.
-- Failing test first, in `tests/<module>_test.cpp`, tagged with the module. Fakes from `tests/support/`, never the network or the real `$HOME`.
+- **One of several seats in a checkout:** your file set is your lock, and you build nothing: `bin/check --syntax <your files>` (79 = pass), for TypeScript `bun test ./<file>`; never `--changed`, which grades the others' half-written files. Whoever spawned you builds once for all, runs the tests, hands you your red lines and owns git. Scratch files go in a directory with your name; delete only what you made.
+- **Alone in it:** the `verify-change` skill, from the failing test to the merge.
+- Fakes from `tests/support/`, never the network or the real `$HOME`.
 - Never loosen a warning, a clang-tidy check or a test: fix the cause. Leave nothing behind (processes, temp dirs, debug prints, dead code).
 
 ## Area
