@@ -40,7 +40,7 @@ namespace {
 // NOLINTNEXTLINE(cppcoreguidelines-macro-usage)
 #define LOL_SESSION_USED "(message_count > 0 OR run_json != '')"
 
-// The top-level sessions of scope ?1. The index by name: from the sample PRAGMA optimize takes,
+// The top-level sessions of scope ?1. The index by name: with the statistics an older lol took,
 // SQLite holds the one on parent_id for the better one, and reads every session of every repo.
 // NOLINTNEXTLINE(cppcoreguidelines-macro-usage)
 #define LOL_SESSIONS_OF_SCOPE                                                                      \

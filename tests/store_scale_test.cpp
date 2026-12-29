@@ -1,8 +1,10 @@
-// lol.db after a year: no statement the store runs reads a whole table to find a session's rows,
-// with the statistics SQLite gathers and without them.
+// lol.db after a year: no statement the store runs reads a whole table to find a session's rows.
 #include "lol/store/db.hpp"
+#include "lol/store/heavy.hpp"
 #include "lol/store/kv.hpp"
 #include "lol/store/maintenance.hpp"
+#include "lol/store/process.hpp"
+#include "lol/store/procs.hpp"
 #include "lol/store/session_lock.hpp"
 #include "lol/store/sessions.hpp"
 #include "lol/store/typed.hpp"
@@ -31,10 +33,13 @@
 using namespace lol::store;
 using lol::store::test::FakeClock;
 using lol::store::test::paths_of;
+using lol::store::test::read_file;
 using lol::store::test::TempDir;
 using namespace std::chrono_literals;
 
 namespace {
+
+constexpr std::array<std::string_view, 5> kVerbs{"SELECT", "INSERT", "UPDATE", "DELETE", "WITH"};
 
 // Every statement a connection runs while this lives, as it was written.
 class Statements {
@@ -64,9 +69,7 @@ public:
     [[nodiscard]] std::vector<std::string> work() const {
         std::vector<std::string> out;
         std::ranges::copy_if(seen_, std::back_inserter(out), [](std::string_view sql) {
-            return std::ranges::any_of(
-                std::array<std::string_view, 5>{"SELECT", "INSERT", "UPDATE", "DELETE", "WITH"},
-                [&](std::string_view verb) { return sql.starts_with(verb); });
+            return std::ranges::any_of(kVerbs, [&](auto verb) { return sql.starts_with(verb); });
         });
         return out;
     }
@@ -76,26 +79,57 @@ private:
     std::set<std::string> seen_;
 };
 
-// The steps of a statement's plan that read a table that grows from end to end, or every session
-// there is to find those of one repo. An index that holds all that is asked for is no such read.
+// The first literal of each statement that src/lol/store has: one that starts with a verb and goes
+// on from no other literal.
+std::vector<std::string> written() {
+    std::vector<std::string> out;
+    for (const auto& file : std::filesystem::directory_iterator(
+             std::filesystem::path{LOL_SOURCE_DIR} / "src" / "lol" / "store")) {
+        const auto text = read_file(file.path());
+        for (const auto verb : kVerbs) {
+            const auto start = std::format("\"{} ", verb);
+            for (auto at = text.find(start); at != std::string::npos;
+                 at = text.find(start, at + 1)) {
+                if (text[text.find_last_not_of(" \\\n", at - 1)] != '"') {
+                    out.push_back(text.substr(at + 1, text.find('"', at + 1) - at - 1));
+                }
+            }
+        }
+    }
+    return out;
+}
+
+// May a plan read this from end to end?
+bool stays_small(std::string_view what) {
+    constexpr std::array<std::string_view, 7> kSmall{
+        // What the statement itself found before: the sessions above or below one.
+        "CONSTANT",
+        "up",
+        "down",
+        "tree",
+        // A row for each program that runs now.
+        "procs",
+        "heavy_slots",
+        "heavy_queue",
+    };
+    return what.starts_with("(subquery-") || std::ranges::contains(kSmall, what);
+}
+
+// The steps of a statement's plan that read all of a table or an index that grows, or every session
+// there is to find those of one repo.
 std::vector<std::string> whole_reads(Db& db, const std::string& sql) {
+    // Every repo a session was started in: the daily maintenance alone asks (0.8 ms with 2,000).
+    if (sql.starts_with("SELECT DISTINCT repo_root")) {
+        return {};
+    }
     std::vector<std::string> out;
     SQLite::Statement plan(db.raw(), "EXPLAIN QUERY PLAN " + sql);
     while (plan.executeStep()) {
         const auto step = plan.getColumn(3).getString();
-        if (sql.contains("scope = ") && step.contains("INDEX sessions_by_parent")) {
+        const bool scan = step.starts_with("SCAN ") &&
+                          !stays_small(std::string_view{step}.substr(5, step.find(' ', 5) - 5));
+        if (scan || (sql.contains("scope = ") && step.contains("INDEX sessions_by_parent"))) {
             out.push_back(step);
-        }
-        if (!step.starts_with("SCAN ") || step.contains("COVERING INDEX")) {
-            continue;
-        }
-        const auto name = step.substr(5, step.find(' ', 5) - 5);
-        // The tables, and the names the statements give them.
-        for (const std::string_view grows :
-             {"sessions", "messages", "messages_archive", "usage", "typed", "s", "o", "a"}) {
-            if (name == grows) {
-                out.push_back(step);
-            }
         }
     }
     return out;
@@ -143,21 +177,28 @@ void a_day(Db& db, const FakeClock& clock, const Paths& paths, std::int64_t old)
     REQUIRE(usage::totals(db, clock.at() - 24h));
     REQUIRE(sessions::prune(db, "/r2", clock.at()));
     REQUIRE(sessions::remove(db, old));
-    REQUIRE(Maintenance(db, paths, clock.now()).heavy());
-}
-
-// The one statement that may: every repo a session was started in, once a day.
-bool may_read_all(std::string_view sql) {
-    return sql.starts_with("SELECT DISTINCT repo_root");
-}
-
-void check_plans(Db& db, const std::vector<std::string>& statements) {
-    REQUIRE(statements.size() > 30);
-    for (const auto& sql : statements) {
-        INFO(sql);
-        if (!may_read_all(sql)) {
-            CHECK(whole_reads(db, sql) == std::vector<std::string>{});
-        }
+    {
+        // A window whose session was deleted under it still holds the next id.
+        const auto window = SessionLock::acquire(paths.locks(), sub + 1).value();
+        auto unused = sessions::create(db, {.cwd = "/r1"}, clock.at(), paths.locks()).value();
+        CHECK(unused.id == sub + 2);
+        CHECK(sessions::remove_if_unused(db, unused.id, unused.lock).value());
+    }
+    REQUIRE(kv::set(db, "k", "v"));
+    REQUIRE(kv::get(db, "k"));
+    REQUIRE(kv::erase(db, "k"));
+    REQUIRE(procs::record(db, self(), 1, {}, "bash", clock.at()));
+    REQUIRE(procs::orphans(db, clock.at() + 1h)); // recorded before this boot: forgotten
+    {
+        auto ticket =
+            heavy::Ticket::enqueue(db, {.repo = "/r1", .cmd = "make"}, 1, clock.at()).value();
+        REQUIRE(ticket.ahead());
+        const auto slot = ticket.try_take(clock.at()).value();
+        REQUIRE(heavy::holders(db));
+    }
+    for (const auto& job : Maintenance(db, paths, clock.now()).run({})) {
+        INFO(job.job);
+        CHECK_FALSE(job.error);
     }
 }
 
@@ -195,26 +236,42 @@ void fill(Db& db, TimePoint now, int sessions, int messages, int usage) {
 
 } // namespace
 
-TEST_CASE("scale: no statement of a day with lol reads a whole table", "[store]") {
+TEST_CASE("scale: no statement of the store reads a whole table", "[store]") {
     const TempDir dir;
     const auto paths = paths_of(dir);
     const FakeClock clock;
     auto db = Db::open(paths.db()).value();
-    fill(db, clock.at(), 5'000, 2, 2);
+    fill(db, clock.at(), 12, 2, 2);
+    REQUIRE(messages::clear(db, 3));
+    // An older lol took statistics of this young lol.db, and another window goes by them.
+    REQUIRE(db.exec("PRAGMA optimize = 0x10002"));
+    auto window = Db::open(paths.db()).value();
+    REQUIRE(typed::lines(window, "/r1"));
     std::vector<std::string> statements;
     {
         const Statements seen(db);
         a_day(db, clock, paths, 7);
         statements = seen.work();
     }
-    check_plans(db, statements);
-    // SQLite picks otherwise once it knows the tables (PRAGMA optimize, in the daily maintenance).
-    REQUIRE(db.exec("ANALYZE"));
-    check_plans(db, statements);
+    REQUIRE(typed::lines(window, "/r1")); // the day's maintenance dropped them: it sees that here
+    for (const auto& sql : statements) {
+        INFO(sql);
+        CHECK(whole_reads(window, sql) == std::vector<std::string>{});
+    }
+    // And those are all there are. A new one: have a_day() run it.
+    for (const auto& sql : written()) {
+        INFO(sql);
+        CHECK(
+            (std::ranges::any_of(statements, [&](const auto& ran) { return ran.contains(sql); }) ||
+             sql == "SELECT count(*) FROM sqlite_master" || // Db::open_to_read, no table of ours
+             // Only for a damaged lol.db (tests/store_property_test.cpp); by the same index as
+             // the messages themselves.
+             sql == "SELECT id, seq FROM messages WHERE session_id = ? ORDER BY seq"));
+    }
 }
 
 TEST_CASE("scale: what a deleted session takes with it is found by an index", "[store]") {
-    // ON DELETE CASCADE looks for the children of every session deleted; no plan shows it.
+    // ON DELETE CASCADE looks for the children of every session deleted.
     const TempDir dir;
     auto db = Db::open(dir.path() / "lol.db").value();
     int children = 0;
@@ -277,7 +334,6 @@ TEST_CASE("scale: 5,000 sessions and 600,000 rows: what a turn asks stays small"
     const FakeClock clock;
     auto db = Db::open(dir.path() / "lol.db").value();
     fill(db, clock.at(), 5'000, 100, 20);
-    REQUIRE(db.exec("PRAGMA optimize = 0x10002")); // as store/maintenance.cpp does
 
     // In steps of SQLite's machine: the same on any computer, however busy. A thousand of them
     // are about 0.1 ms.

@@ -115,10 +115,7 @@ constexpr std::string_view kPragmas = "PRAGMA journal_mode = WAL;"
                                       // big write (a VACUUM) never leaves a database-sized one.
                                       "PRAGMA journal_size_limit = 67108864;"
                                       "PRAGMA mmap_size = 67108864;"
-                                      "PRAGMA cache_size = -8000;"
-                                      // PRAGMA optimize (the daily maintenance) samples 400
-                                      // rows a table instead of reading all.
-                                      "PRAGMA analysis_limit = 400;";
+                                      "PRAGMA cache_size = -8000;";
 
 std::unexpected<Error> newer_schema(const fs::path& path, int version) {
     return fail(Code::newer_schema,

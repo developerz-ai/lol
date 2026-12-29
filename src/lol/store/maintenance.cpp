@@ -535,17 +535,19 @@ Result<std::string> Maintenance::database() {
         if (stop_.stop_requested()) {
             return stopped();
         }
-        db.exec("PRAGMA optimize = 0x10002"); // every table, not only those this connection read
+        // The statistics an older lol took. No plan is better with them, and those of a young
+        // lol.db, where one session has most rows, make SQLite read whole tables.
+        db.exec("DROP TABLE IF EXISTS sqlite_stat1");
         const auto free_pages = db.execAndGet("PRAGMA freelist_count").getInt64();
         const auto pages = db.execAndGet("PRAGMA page_count").getInt64();
         const auto page_size = db.execAndGet("PRAGMA page_size").getInt64();
         if (pages == 0 || free_pages * 4 <= pages || pages * page_size < vacuum_from_) {
-            return std::string{"checkpointed, optimized"};
+            return std::string{"checkpointed"};
         }
         // A VACUUM holds the write lock for as long as it rewrites (seconds at 1 GB): another lol
         // would wait on every save. Tomorrow's run tries again.
         if (another_lol_live()) {
-            return std::string{"checkpointed, optimized (no VACUUM: another lol is live)"};
+            return std::string{"checkpointed (no VACUUM: another lol is live)"};
         }
         if (stop_.stop_requested()) {
             return stopped();
@@ -557,7 +559,7 @@ Result<std::string> Maintenance::database() {
             db.exec("VACUUM");
         }
         db.exec("PRAGMA wal_checkpoint(TRUNCATE)");
-        return std::string{"checkpointed, optimized, vacuumed"};
+        return std::string{"checkpointed, vacuumed"};
     });
     return stats;
 }
