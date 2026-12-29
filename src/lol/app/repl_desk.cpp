@@ -1299,8 +1299,12 @@ void ReplDesk::usage() {
     if (lines.size() == 1) {
         lines.clear(); // the header alone: nothing ran yet
     }
-    lines.push_back(" session  " + spent_text(session_.ledger().totals()) +
-                    "  (judge, compaction and pulses included)");
+    const auto spent = session_.ledger().session();
+    lines.push_back(" session  " + spent_text(spent) + "  (judge, compaction and pulses included)");
+    if (const auto here = session_.ledger().totals(); here.tokens != spent.tokens) {
+        // Taken up again: the rows of the agents above are of this part.
+        lines.push_back(" of that  " + spent_text(here) + "  since it was opened here");
+    }
     const auto today = std::chrono::floor<std::chrono::days>(std::chrono::system_clock::now());
     const auto totals = session_.usage_since(today);
     if (!totals) {
@@ -1407,7 +1411,7 @@ void ReplDesk::status() {
     say(std::format(" {} · {} · session {}",
                     paused ? "paused" : "idle",
                     session_.model(),
-                    spent_text(session_.ledger().totals())));
+                    spent_text(session_.ledger().session())));
 }
 
 bool ReplDesk::start_pulse_locked() {
@@ -1427,8 +1431,7 @@ void ReplDesk::pulse_written(std::expected<Pulser::Written, std::string> written
     if (link_ != nullptr) {
         link_->pulse(pulse_of(pulse, state));
     }
-    const auto spent = session_.ledger().totals();
-    const auto view = board_.view(spent, std::nullopt);
+    const auto view = board_.whole_view(session_.ledger(), std::nullopt);
     auto lines = ui::render_pulse(pulse,
                                   state,
                                   {.tokens = view.tokens,
@@ -1649,7 +1652,7 @@ void ReplDesk::tick() {
         const std::scoped_lock lock(mutex_);
         begun = on_board_;
     }
-    auto view = board_.view(session_.ledger().totals(), session_.compact_at());
+    auto view = board_.whole_view(session_.ledger(), session_.compact_at());
     view.fuel = session_.fuel();
     const auto main = split_ref(session_.model());
     if (const auto set = session_.hub().effort();
@@ -1688,7 +1691,7 @@ void ReplDesk::tick() {
         show_title_locked(title_locked(view));
         tell_link_locked();
         if (running_ && !compacting_ && !pulser_.hopeless() &&
-            schedule_.due(view.elapsed, ui::fingerprint(board_.pulse_state()))) {
+            schedule_.due(board_.elapsed(), ui::fingerprint(board_.pulse_state()))) {
             (void)start_pulse_locked(); // one being written already is as good
         }
         if (woken_) {

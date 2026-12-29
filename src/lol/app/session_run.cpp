@@ -822,11 +822,12 @@ Outcome Session::run(Work work) {
     if (resumed_ && launch_.run.max_cost_usd && (earlier.tokens > 0 || before_now.older)) {
         const bool known = earlier.cost_usd && !before_now.older;
         fanout_.on_notice(
-            std::format("{} before now; --max-cost counts only what this lol spends",
+            std::format("{} before now; --max-cost counts only what this lol spends: up to {} more",
                         known ? std::format("This run cost {}{}",
                                             earlier.estimated ? "~" : "",
                                             ui::show::money(earlier.cost_usd.value_or(0)))
-                              : "Nobody knows what this run cost"));
+                              : "Nobody knows what this run cost",
+                        ui::show::money(ledger_->left_usd().value_or(0))));
     }
     if (!before_now.usage_after) {
         begin_bill(before_now);

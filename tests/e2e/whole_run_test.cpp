@@ -153,13 +153,78 @@ TEST_CASE("e2e: a run taken up under --max-cost says what it cost before", "[e2e
 
     const auto second = ran(repl, {"-p", "-c", "--max-turns", "1", "--max-cost", "3", "go on"});
     INFO(show(second));
-    CHECK(second.err.contains("cost $1.62 before"));
+    CHECK(second.err.contains("cost $1.62 before now; --max-cost counts only what this lol "
+                              "spends: up to $3.00 more"));
     CHECK(second.out.contains(" · $3.24")); // over 3 in all, and not over this lol's
 
     const auto json =
         ran(repl, {"-p", "-c", "--json", "--max-turns", "1", "--max-cost", "3", "go on"});
     INFO(show(json));
     CHECK(json.out.contains(R"({"t":"notice","text":"This run cost $3.24 before)"));
+}
+
+TEST_CASE("e2e: the prompt of a run taken up again shows what all of it cost", "[e2e]") {
+    const Gate gate{"", "step"};
+    const auto model = priced_model({{writes("w1", "one.txt")},
+                                     {Call{"b1", "bash", gate.bash()}},
+                                     {Say{report("BUILT")}},
+                                     {Say{report("ANOTHER")}}});
+    Repl repl{model};
+    REQUIRE(ran(repl, {"-p", "--max-turns", "1", "make two files"}).exit.code == 3);
+
+    const Gate here{repl.root(), "step"};
+    repl.start({"-c"}); // a cap stopped it: it waits for a line
+    INFO(repl.out());
+    repl.type("/status");
+    CHECK(repl.shows("session 162 tok · $1.62"));
+    repl.type("/usage");
+    CHECK(repl.shows(" session  162 tok · $1.62"));
+    CHECK(repl.shows(" of that  0 tok  since it was opened here"));
+    repl.mark();
+    repl.type("go on");
+    REQUIRE(repl.reaches(here));
+    // One reply before the stop, one after it. It wrote a file, so the flight map has the numbers.
+    CHECK(repl.shows(" · 324 tok · ~$3.24"));
+    repl.type("/usage");
+    CHECK(repl.shows(" session  324 tok · $3.24"));
+    CHECK(repl.shows(" of that  162 tok · $1.62"));
+    here.open();
+    REQUIRE(repl.done());
+    CHECK(repl.shows(" · $6.48 · 648 tok")); // the report's row, with the last reply and the judge
+    CHECK(repl.shows(" · 648 tok · $6.48")); // and the prompt's under it
+    repl.mark();
+    repl.type("say hello"); // a run of its own, which adds to what the session cost
+    REQUIRE(repl.shows("ANOTHER"));
+    REQUIRE(repl.done());
+    CHECK(repl.shows(" · 810 tok · $8.10"));
+    CHECK(repl.quit());
+}
+
+TEST_CASE("e2e: a session taken up through /resume shows its cost, and /clear starts at zero",
+          "[e2e]") {
+    const auto model = priced_model({{Say{"FIRST"}}});
+    Repl repl{model};
+    REQUIRE(ran(repl, {"-p", "say something"}).exit.code == 0);
+    repl.start();
+    INFO(repl.out());
+    REQUIRE(repl.shows("0 tok"));
+    repl.mark();
+    repl.type("/resume 1");
+    CHECK(repl.shows(" · 324 tok · $3.24")); // one reply and the judge
+    repl.mark();
+    repl.type("/clear");
+    CHECK(repl.shows(" · 0 tok"));
+    CHECK(repl.quit());
+}
+
+TEST_CASE("e2e: --json counts one lol's own work, and done.measured the whole run", "[e2e]") {
+    const auto model = priced_model({{writes("w1", "one.txt")}, {writes("w2", "two.txt")}});
+    Repl repl{model};
+    REQUIRE(ran(repl, {"-p", "--max-turns", "1", "make files"}).exit.code == 3);
+    const auto json = ran(repl, {"-p", "-c", "--json", "--max-turns", "1", "go on"});
+    INFO(show(json));
+    CHECK(json.out.contains(R"({"t":"status","tokens":162,"tokens_subs":0,"cost_usd":1.62)"));
+    CHECK(json.out.contains(R"("tokens":324,"tokens_subs":0,"cost_usd":3.24)"));
 }
 
 TEST_CASE("e2e: news between two halves of a run costs its report neither of them", "[e2e]") {

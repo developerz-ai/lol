@@ -141,7 +141,7 @@ private:
                 link_->tick();
             }
             const auto state = board_.pulse_state();
-            if (schedule.due(state.elapsed, ui::fingerprint(state)) && !session_.over_budget() &&
+            if (schedule.due(board_.elapsed(), ui::fingerprint(state)) && !session_.over_budget() &&
                 !pulser_.hopeless()) {
                 (void)pulser_.start(session_.compact_model(), state, board_.pace());
             }
@@ -149,11 +149,10 @@ private:
     }
 
     void status() {
-        const auto v = view();
-        if (json_ != nullptr) {
-            json_->status(status_of(v));
+        if (json_ != nullptr) { // of this lol alone (15-contracts § 6)
+            json_->status(status_of(board_.view(session_.ledger().totals(), std::nullopt)));
         } else if (watched_) {
-            say({ui::status_line(v, width(), ui::Style{})});
+            say({ui::status_line(view(), width(), ui::Style{})});
         }
     }
 
@@ -185,7 +184,7 @@ private:
     }
 
     [[nodiscard]] ui::RunView view() {
-        auto v = board_.view(session_.ledger().totals(), session_.compact_at());
+        auto v = board_.whole_view(session_.ledger(), session_.compact_at());
         v.fuel = session_.fuel();
         return v;
     }

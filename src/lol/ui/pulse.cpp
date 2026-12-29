@@ -244,7 +244,11 @@ std::vector<std::string> render_pulse(const Pulse& pulse,
                                       std::size_t width,
                                       const Style& style) {
     std::vector<std::string> out;
-    const auto head = std::format("── {} · {} in ", clock_hm, minutes_text(snapshot.elapsed));
+    const auto head = std::format("── {} · {} in ",
+                                  clock_hm,
+                                  snapshot.elapsed < std::chrono::hours{1}
+                                      ? minutes_text(snapshot.elapsed)
+                                      : show::duration(snapshot.elapsed)); // as the status line
     const auto head_w = text::width(head);
     const auto rule = std::min<std::size_t>(width, 70);
     out.push_back(style.paint(Tone::dim,
