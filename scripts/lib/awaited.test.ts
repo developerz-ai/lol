@@ -75,6 +75,8 @@ describe('a co_await behind a condition', () => {
     'out = (c ? co_await s() : v) + "y";',
     'while (c && co_await b()) {',
     'while (c && !co_await b()) {',
+    'while (c and not co_await b()) {', // the same operators, spelled as words
+    'out = c or co_await b();',
     'for (; c && co_await b();) {',
     '} while (c && co_await b());',
     'while (!(c || co_await b())) {',

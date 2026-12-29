@@ -350,7 +350,9 @@ async function sinceNightly({ gh, red, now }: Deps, last: RunRow): Promise<strin
   );
   const isVerdict = (conclusion = ''): boolean =>
     ['success', 'failure', 'timed_out'].includes(conclusion);
-  const ended = byHand.filter((r) => r.at > last.startedAt && isVerdict(r.conclusion));
+  const ended = byHand
+    .filter((r) => r.startedAt > last.startedAt && isVerdict(r.conclusion))
+    .sort((a, b) => b.startedAt.localeCompare(a.startedAt));
   for (const r of ended) {
     const [jobs, again, lacks] = await Promise.all([
       red.ends(last.id, last.attempt),
@@ -359,7 +361,7 @@ async function sinceNightly({ gh, red, now }: Deps, last: RunRow): Promise<strin
     ]);
     if (lacks > 0 || !Object.keys(jobs).every((j) => isVerdict(again[j]))) continue;
     const attempt = r.attempt > 1 ? `, attempt ${r.attempt}` : '';
-    const when = `a run of all its jobs, ${ago(now() - Date.parse(r.at))} ago, at ${r.head.slice(0, 7)}${attempt}`;
+    const when = `a run of all its jobs, ${ago(now() - Date.parse(r.startedAt))} ago, at ${r.head.slice(0, 7)}${attempt}`;
     return [
       r.conclusion === 'success'
         ? `passed since: ${when} → gh run view ${r.id}`

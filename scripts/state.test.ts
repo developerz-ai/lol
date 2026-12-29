@@ -257,6 +257,20 @@ describe('a red nightly, and what ran since', () => {
     for (const w of none) expect((await nightlyOf(w)).lines).toEqual([]);
   });
 
+  test('an older run by hand that was run again since counts by its newest attempt', async () => {
+    const again = byHand('41', 12, { attempt: 2, startedAt: hoursAgo(2) });
+    const between = byHand('42', 5, { conclusion: 'failure' });
+    const w = await nightlyOf({
+      byHand: [between, again],
+      jobs: { '41-2': all, '42-1': { ...all, lint: 'failure' } },
+    });
+    expect(w.lines).toEqual([
+      expect.stringMatching(
+        /passed since: a run of all its jobs, 2h ago, at eeeeeee, attempt 2 → /,
+      ),
+    ]);
+  });
+
   test('GitHub does not say what ran since: that is said, and the verdict stands', async () => {
     const w = await nightlyOf({ down: /event=workflow_dispatch/ });
     expect(w.text()).toContain('nightly  failure, 9h ago, at bbbbbbb → bin/ci-failures --run 30\n');

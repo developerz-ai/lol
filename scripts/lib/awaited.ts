@@ -18,6 +18,10 @@ const SPLICE = /\\[^\S\n]*\n/g;
 const NOT_CODE =
   /^[^\S\n]*#(?![^\S\n]*define\b)[^\n]*|\/\/[^\n]*|\/\*[\s\S]*?\*\/|(?<!\w)(?:u8|[uUL])?R"([^()\\\s]{0,16})\([\s\S]*?\)\1"|"(?:\\.|[^"\\\n])*"|(?<![\da-fA-F])'(?:\\.|[^'\\\n])*'/gm;
 
+/** An operator spelled as a word, as the sign it is, as long as the word was. */
+const signs = (code: string): string =>
+  code.replace(/\b(?:and|or|not)\b/g, (word) => ({ and: '&& ', or: '||' })[word] ?? '!  ');
+
 /** As long as it was, with its line ends: what follows keeps its place and its line. */
 const blank = (found: string): string => found.replace(/[^\n]/g, ' ');
 
@@ -213,7 +217,7 @@ export function wrongAwaits(sources: ReadonlyMap<string, string>): string[] {
   for (const [file, text] of [...sources].sort(([a], [b]) => (a < b ? -1 : 1))) {
     if (!text.includes('co_')) continue;
     const pieces = text.split(SPLICE);
-    const code = pieces.join('').replace(NOT_CODE, blank);
+    const code = signs(pieces.join('').replace(NOT_CODE, blank));
     const found = expressions(code)
       .flatMap(wrongIn)
       .sort((a, b) => a.index - b.index);
