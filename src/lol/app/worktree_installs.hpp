@@ -15,13 +15,13 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
-#include <unordered_set>
 #include <utility>
 #include <vector>
 
-// Two of Evidence's rules (worktree_evidence.hpp), the ones that look a file's bytes up: what Bun
-// installed, by the copy in Bun's cache, and what is in a Python environment, by the hashes its
-// packages came with. docs/idea/06-worktrees-and-queues.md § What can be made again. Theirs alone.
+// Two of Evidence's rules (worktree_evidence.hpp), the ones that know what would be written there
+// again, byte for byte: Bun by its lockfile and its cache, a Python environment by the versions in
+// the commit and the hashes its packages came with. What they cannot show stays.
+// docs/idea/06-worktrees-and-queues.md § What can be made again. Theirs alone.
 namespace lol::app::worktrees {
 
 // `p` itself, not what a link points to.
@@ -55,16 +55,14 @@ compiled_from(const std::filesystem::path& compiled);
 // Bun's global cache, as Bun itself looks for it, but for a bunfig.toml.
 [[nodiscard]] std::optional<std::filesystem::path> bun_cache(const config::EnvLookup& env);
 
-// What Bun installed by one bun.lock.
+// What Bun puts where for one bun.lock, in its hoisted layout: the lock's own keys say it.
 class BunInstall {
 public:
     // `top`: the directory the lock is in. `lock`: its text, as committed.
     BunInstall(std::filesystem::path top, std::string_view lock, std::filesystem::path cache);
 
-    // Did Bun put the file or link `in` into the node_modules at `modules` (relative to `top`), and
-    // has nobody written to it since?
-    [[nodiscard]] bool
-    made(const std::filesystem::path& modules, const std::filesystem::path& in, Bytes& bytes);
+    // Would Bun write the file or link `rel` (relative to `top`) again just as it is?
+    [[nodiscard]] bool made(const std::filesystem::path& rel, Bytes& bytes);
 
 private:
     // One version of a package in the cache. Bun unpacks into a new directory, moves that to its
@@ -74,27 +72,41 @@ private:
         std::filesystem::path dir;
         timespec began;
         timespec ended;
+
+        // Its file `inside`, as it was unpacked; nullopt = there is none, or somebody wrote to it.
+        [[nodiscard]] std::optional<struct stat> file(const std::filesystem::path& inside) const;
     };
 
-    [[nodiscard]] std::vector<Unpacked>& unpacked(const std::string& package);
-    [[nodiscard]] bool made_link(const std::filesystem::path& rel,
-                                 const std::string& package,
-                                 const std::filesystem::path& inside) const;
+    struct Package {
+        std::string name; // in the registry
+        std::string version;
+        std::optional<std::optional<Unpacked>> from{}; // asked of the cache once
+    };
+
+    [[nodiscard]] const std::optional<Unpacked>& unpacked(Package& package) const;
 
     std::filesystem::path top_;
     std::filesystem::path cache_;
-    // The name in node_modules, and the packages the lock installs there (`lp`: `left-pad`).
-    std::map<std::string, std::set<std::string>, std::less<>> packages_;
-    // The name in `.bin/`, and the files in their packages the lock has for it.
-    std::map<std::string, std::set<std::string>, std::less<>> commands_;
-    std::map<std::string, std::string, std::less<>> workspaces_; // by directory: its name
-    std::map<std::string, std::vector<Unpacked>> unpacked_;      // asked of the cache once
+    std::map<std::string, Package, std::less<>> packages_;  // by the directory each is put into
+    std::map<std::string, std::string, std::less<>> links_; // to what; "" = the lock leaves it open
 };
 
 // ---- Python ------------------------------------------------------------------------------------
 
-// The names in a lockfile or a list of requirements, each as pip compares them.
-void add_package_names(std::string_view text, std::unordered_set<std::string>& names);
+// The version of each package an install brings, by its name as pip compares them; "" = the file
+// has several. Of a list of requirements only the lines that are a name, `==` and a version.
+using Pins = std::map<std::string, std::string, std::less<>>;
+[[nodiscard]] Pins pins_of_uv_lock(std::string_view text);
+[[nodiscard]] Pins pins_of_requirements(std::string_view text);
+
+// Does the file at `p` start as Python starts what it compiles? The time it was last written and
+// the size of its source, as it says there; nullopt = no.
+struct CompiledFrom {
+    std::uint32_t written = 0;
+    std::uint32_t size = 0;
+};
+
+[[nodiscard]] std::optional<CompiledFrom> compiled_header(const std::filesystem::path& p);
 
 // One virtual environment.
 class Venv {
@@ -106,26 +118,24 @@ public:
         std::filesystem::path rel;  // the environment, in each of them
     };
 
-    // `committed`: is this file in the commit? `named`: the packages the commit names.
-    Venv(Place at,
-         const std::function<bool(const std::filesystem::path&)>& committed,
-         const std::unordered_set<std::string>& named);
+    Venv(Place at, const Pins& pins);
 
-    // Did the environment's tools make `inside`, and has nobody written to it since?
+    // Would an install write `inside` again just as it is?
     [[nodiscard]] bool made(const std::filesystem::path& inside, Bytes& bytes) const;
 
 private:
     // What a package's RECORD says of one of its files.
     struct Recorded {
-        std::string sha256; // "" = of a package the next install may not bring
+        std::string sha256; // "" = of a package no install is known to bring
         std::uintmax_t size = 0;
     };
 
     void add(const std::filesystem::path& info, bool again);
-    [[nodiscard]] bool config_made() const;
+    // Has the main checkout's environment the same, but for the path of either and for versions?
     [[nodiscard]] bool as_in_main(const std::filesystem::path& inside) const;
-    // `text`, or a line of it, as it would be in the main checkout's environment.
-    [[nodiscard]] std::vector<std::string> in_main(std::string text) const;
+
+    // What went first is gone in the trash, and was looked at before the move.
+    [[nodiscard]] bool in_trash() const { return at_.was != at_.tree; }
 
     Place at_;
     std::unordered_map<std::string, Recorded> recorded_;

@@ -19,7 +19,6 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
-#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -145,8 +144,6 @@ private:
 
     // The text of a file as the commit has it; nullopt = it has none, or git cannot say.
     [[nodiscard]] std::optional<std::string> committed_text(const std::string& rel) const;
-    // The packages that the lockfiles and the requirements in the commit name.
-    [[nodiscard]] const std::unordered_set<std::string>& named_packages();
     [[nodiscard]] bool is_ninja_tree(const std::filesystem::path& dir);
     [[nodiscard]] const NinjaLog& ninja_log(const std::filesystem::path& dir);
     // Does `dir` hold the cache tag this tool writes? "" = one that names no tool.
@@ -174,7 +171,6 @@ private:
     std::map<std::filesystem::path, CargoProfile> cargo_;
     std::map<std::filesystem::path, std::optional<BunInstall>> bun_;
     std::map<std::filesystem::path, std::optional<Venv>> venvs_;
-    std::optional<std::unordered_set<std::string>> named_{};
 };
 
 } // namespace lol::app::worktrees

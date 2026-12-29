@@ -271,12 +271,7 @@ int Evidence::proves(const fs::path& rel) {
         return 2;
     }
     const auto dir = rel.parent_path();
-    return one_of(name,
-                  ".ninja_log",
-                  "build.ninja",
-                  "invoked.timestamp",
-                  "REQUESTED",
-                  "direct_url.json") ||
+    return one_of(name, ".ninja_log", "build.ninja", "invoked.timestamp") ||
                    dir.filename() == "fingerprint" || dir.parent_path().filename() == ".fingerprint"
                ? 1
                : 0;
@@ -480,9 +475,8 @@ bool Evidence::by_bun(const Place& at) {
             it->second.emplace(tree_ / top, *lock, *cache);
         }
     }
-    return it->second && it->second->made(top.empty() ? at.dir : at.dir.lexically_relative(top),
-                                          at.inside(),
-                                          bytes_);
+    const auto rel = at.dir / at.inside();
+    return it->second && it->second->made(top.empty() ? rel : rel.lexically_relative(top), bytes_);
 }
 
 bool Evidence::by_vitest(const Place& at) {
@@ -767,35 +761,17 @@ std::optional<std::string> Evidence::committed_text(const std::string& rel) cons
     return text ? std::optional{std::move(*text)} : std::nullopt;
 }
 
-const std::unordered_set<std::string>& Evidence::named_packages() {
-    if (named_) {
-        return *named_;
-    }
-    named_.emplace();
-    for (const auto& [rel, oid] : committed_) {
-        const auto name = fs::path{rel}.filename().string();
-        if (one_of(name,
-                   "pyproject.toml",
-                   "uv.lock",
-                   "poetry.lock",
-                   "pdm.lock",
-                   "pylock.toml",
-                   "Pipfile",
-                   "Pipfile.lock",
-                   "setup.py",
-                   "setup.cfg") ||
-            (rel.contains("requirements") && (name.ends_with(".txt") || name.ends_with(".in")))) {
-            add_package_names(committed_text(rel).value_or(""), *named_);
-        }
-    }
-    return *named_;
-}
-
 // In a virtual environment, whatever it is called: the nearest directory with a pyvenv.cfg.
 bool Evidence::by_venv(const fs::path& rel) {
     for (auto dir = rel.parent_path(); !dir.empty(); dir = dir.parent_path()) {
         auto [it, fresh] = venvs_.try_emplace(dir);
         if (fresh && written(tree_ / dir / "pyvenv.cfg")) {
+            // The versions come from beside it: what other projects of the repo pin says nothing.
+            const auto beside = dir.parent_path();
+            const auto lock = committed_text((beside / "uv.lock").generic_string());
+            const auto listed =
+                lock ? std::nullopt
+                     : committed_text((beside / "requirements.txt").generic_string());
             // The trash gave the worktree another name; what is in it still has the old one.
             const auto name = tree_.filename().string();
             const auto home = tree_.parent_path();
@@ -806,8 +782,9 @@ bool Evidence::by_venv(const fs::path& rel) {
                                        : tree_,
                             .main = repo_root_,
                             .rel = dir},
-                [this](const fs::path& p) { return committed_.contains(p.generic_string()); },
-                named_packages());
+                lock     ? pins_of_uv_lock(*lock)
+                : listed ? pins_of_requirements(*listed)
+                         : Pins{});
         }
         if (it->second) {
             return it->second->made(rel.lexically_relative(dir), bytes_);

@@ -540,35 +540,47 @@ TEST_CASE("app: the lock of a git killed as it wrote a submodule's config goes, 
     CHECK(fs::exists(lock) != why.empty());
     if (why.empty()) {
         p.check_whole();
+        CHECK(slurp(p.git_dir / "lol-set-aside/config.lock.1") == "[core]\n"); // not deleted
     } else {
         CHECK(next.error().message.contains(
             std::format("lol leaves {} as it is: {}", lock.string(), why)));
     }
 }
 
-TEST_CASE("app: a submodule whose git dir was never finished is made anew", "[app][worktree]") {
-    // As a git leaves it that was killed at the first lines of the config: no object can be there.
+TEST_CASE("app: a hook of somebody's in the git dir of an unfinished submodule is never deleted",
+          "[app][worktree]") {
+    // Failure first: it went with the git dir, which was looked at by the names on its top only.
     WithSubmodules p;
-    p.none_yet();
-    const auto modules = p.git_dir / "modules/sub";
-    write_file(p.tree / "sub/.git", "gitdir: ../../../../.git/worktrees/x/modules/sub\n");
-    write_file(modules / "HEAD", "ref: refs/heads/main\n");
-    write_file(modules / "config", "[core]\n");
-    write_file(modules / "config.lock", "");
-    for (const auto* name : {"HEAD", "config.lock"}) {
-        write_time(modules / name, std::chrono::system_clock::now() - std::chrono::hours{1});
-    }
-    SECTION("nothing of it is anybody's") {
+    const auto its = p.git_dir / "modules/sub";
+    SECTION("killed as it was cloned: made anew beside it") {
+        p.config(p.killed_cloning());
+        CHECK_FALSE(p.open().has_value());
+        p.config({});
+        write_file(its / "hooks/post-checkout", "mine\n");
         const auto next = p.open();
         INFO((next ? std::string{} : next.error().message));
         REQUIRE(next.has_value());
         p.check_whole();
+        CHECK(slurp(p.git_dir / "lol-set-aside/sub.1/hooks/post-checkout") == "mine\n");
     }
-    SECTION("but a file beside it is") {
-        write_file(p.tree / "sub/notes.txt", "mine\n");
+    SECTION("killed before it had its objects: refused") {
+        p.none_yet();
+        write_file(p.tree / "sub/.git", "gitdir: ../../../../.git/worktrees/x/modules/sub\n");
+        write_file(its / "HEAD", "ref: refs/heads/main\n");
+        write_file(its / "config", "[core]\n");
+        write_file(its / "hooks/post-checkout", "mine\n");
+        write_time(its / "HEAD", std::chrono::system_clock::now() - std::chrono::hours{1});
+        const auto next = p.open();
+        REQUIRE_FALSE(next.has_value());
+        CHECK(next.error().message.contains("git cannot read the submodule"));
+        CHECK(slurp(its / "hooks/post-checkout") == "mine\n");
+    }
+    SECTION("somebody's own `git init` there: refused") {
+        p.none_yet();
+        p.git.git(p.tree / "sub", {"init", "-q"});
+        write_file(p.tree / "sub/.git/hooks/post-checkout", "mine\n");
         CHECK_FALSE(p.open().has_value());
-        CHECK(slurp(p.tree / "sub/notes.txt") == "mine\n");
-        CHECK(fs::exists(modules / "HEAD"));
+        CHECK(slurp(p.tree / "sub/.git/hooks/post-checkout") == "mine\n");
     }
 }
 

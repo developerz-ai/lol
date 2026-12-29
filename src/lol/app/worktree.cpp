@@ -643,6 +643,41 @@ std::string update_submodules(const fs::path& tree) {
     return std::format("git -C {} submodule update --init --recursive", shell_word(tree.string()));
 }
 
+// A worktree, and where git keeps the git dirs of its submodules.
+struct Checkout {
+    fs::path tree;
+    fs::path modules;
+};
+
+// Moves what a killed git left out of the way of the next one, into the worktree's own git dir;
+// what is not there needs none of it. It is not deleted: a hook or a setting of somebody's in it
+// looks like what git wrote.
+std::error_code set_aside(const fs::path& what, const Checkout& in) {
+    std::error_code ec;
+    if (!fs::exists(fs::symlink_status(what, ec))) {
+        return ec == std::errc::no_such_file_or_directory ? std::error_code{} : ec;
+    }
+    const auto dir = in.modules.parent_path() / "lol-set-aside";
+    fs::create_directories(dir, ec);
+    if (ec) {
+        return ec;
+    }
+    int n = 1;
+    const auto to = [&] { return dir / std::format("{}.{}", what.filename().string(), n); };
+    while (fs::symlink_status(to(), ec).type() != fs::file_type::not_found) {
+        if (ec) {
+            return ec;
+        }
+        ++n;
+    }
+    fs::rename(what, to(), ec);
+    if (!ec) {
+        log::info(
+            "worktrees: {} was left by a git that is gone: now {}", what.string(), to().string());
+    }
+    return ec;
+}
+
 // Is there a repository in the git dir `git_dir`, or may there be? Git keeps the git dir of a
 // submodule called `lib/foo` in the one of `lib` when that is no repository yet: commits that are
 // nowhere else. `lib/refs/x` is as good a name, so it is looked for everywhere in there.
@@ -659,12 +694,13 @@ bool repository_below(const fs::path& git_dir) {
 
 // Takes a submodule away that git was killed in, as drop_half_made() does a worktree: `git
 // submodule update` would pass over it, every file of its commit staged as deleted. Its git dir
-// goes only when it was still being cloned and has no object yet: a commit that is nowhere else may
-// be in any other, on a ref, in a reflog or on neither, and git checks the submodule out from it
-// again.
+// is set aside, and only when it was still being cloned and has no object yet: a commit that is
+// nowhere else may be in any other, on a ref, in a reflog or on neither, and git checks the
+// submodule out from it again.
 std::expected<void, Error> drop_half_made_submodule(const fs::path& at,
                                                     const fs::path& git_dir,
                                                     const std::string& commit,
+                                                    const Checkout& in,
                                                     const RunCommand& run) {
     const auto objects = git_ok(run, at, {"count-objects", "-v"});
     // What HEAD alone has: checked out anew, nothing would show it any more.
@@ -704,8 +740,7 @@ std::expected<void, Error> drop_half_made_submodule(const fs::path& at,
     }
     std::error_code ec;
     const auto from = fs::relative(git_dir, at, ec);
-    if (!empty &&
-        (from.empty() || *from.begin() != "..")) { // `git clone X at`, not git's own doing
+    if (from.empty() || *from.begin() != "..") { // `git clone X at`, not git's own doing
         return std::unexpected(index_lost(at, "its git directory is in it"));
     }
     const auto known = git(run, at, {"cat-file", "-e", commit + "^{commit}"});
@@ -743,26 +778,21 @@ std::expected<void, Error> drop_half_made_submodule(const fs::path& at,
                                shell_word(at.string()),
                                shell_word(rest.string()))});
     }
-    for (const auto& gone : {at, rest}) {
-        fs::remove_all(gone, ec);
-        if (ec) {
-            return std::unexpected(
-                Error{.exit = Exit::stopped,
-                      .message = std::format("cannot remove {}, a submodule git never finished: {}",
-                                             gone.string(),
-                                             ec.message()),
-                      .fix = {}});
-        }
+    fs::remove_all(at, ec);
+    if (!ec) {
+        ec = set_aside(rest, in);
+    }
+    if (ec) {
+        return std::unexpected(
+            Error{.exit = Exit::stopped,
+                  .message = std::format("cannot take away {}, a submodule git never finished: {}",
+                                         at.string(),
+                                         ec.message()),
+                  .fix = {}});
     }
     log::info("worktrees: the submodule {} was never finished: made anew", at.string());
     return {};
 }
-
-// A worktree, and where git keeps the git dirs of its submodules.
-struct Checkout {
-    fs::path tree;
-    fs::path modules;
-};
 
 // Why a git may still be at work on `file`, in the modules of `in`; "" = none can. Git writes such
 // a file, a few lines, in one go: so none is when this user's git wrote it a while ago and nobody
@@ -803,51 +833,14 @@ std::string drop_stale_locks(const Checkout& in) {
     for (const auto& lock : locks) {
         auto why = in_work(lock, in);
         if (why.empty()) {
-            fs::remove(lock, ec);
+            ec = set_aside(lock, in);
             why = ec ? ec.message() : "";
         }
         if (!why.empty()) {
             return std::format("lol leaves {} as it is: {}", lock.string(), why);
         }
-        log::info("worktrees: {} was left by a git that is gone: removed", lock.string());
     }
     return {};
-}
-
-// Takes the git dir of the submodule at `at` away, and `at`, when git was killed before there was
-// anything in either: without `objects` it can hold no commit, and git calls it no repository.
-// Only one where git keeps those of `in`, with nothing in it but the first that git writes there,
-// and only when no git is at work on it.
-bool drop_never_begun(const fs::path& at, const Checkout& in) {
-    constexpr std::string_view kLink = "gitdir: ";
-    constexpr std::array<std::string_view, 7> kFirst{
-        "HEAD", "branches", "config", "description", "hooks", "info", "refs"};
-    const auto link = read_file(at / ".git");
-    if (!link || !link->starts_with(kLink)) {
-        return false;
-    }
-    std::error_code ec;
-    const auto git_dir = fs::weakly_canonical(at / fs::path{trim(link->substr(kLink.size()))}, ec);
-    const auto rel = git_dir.lexically_relative(fs::weakly_canonical(in.modules, ec));
-    if (ec || rel.empty() || rel == "." || *rel.begin() == ".." || !fs::exists(git_dir / "HEAD")) {
-        return false;
-    }
-    for (fs::directory_iterator it(git_dir, ec), end; !ec && it != end; it.increment(ec)) {
-        if (!std::ranges::contains(kFirst, it->path().filename().native())) {
-            return false; // `objects`, a lock, another submodule's git dir
-        }
-    }
-    const auto files =
-        ec ? 0 : std::distance(fs::directory_iterator(at, ec), fs::directory_iterator{});
-    if (ec || files != 1 || repository_below(git_dir) || !in_work(git_dir / "HEAD", in).empty()) {
-        return false; // somebody's file is beside its `.git`, or its git is not done
-    }
-    fs::remove_all(git_dir, ec);
-    if (ec || !fs::remove(at / ".git", ec)) {
-        return false;
-    }
-    log::info("worktrees: the submodule {} was never finished: made anew", at.string());
-    return true;
 }
 
 // Adds to `line` the shell commands that get the submodules missing in `tree` and below, each run
@@ -874,10 +867,6 @@ std::expected<void, Error> missing_submodules(const fs::path& tree,
             return std::unexpected(found.error());
         }
         const std::optional<fs::path>& git_dir = *found;
-        if (!git_dir && drop_never_begun(at, in)) {
-            missing += ' ' + shell_word(sub.path);
-            continue;
-        }
         if (!git_dir) {
             return std::unexpected(
                 Error{.exit = Exit::config,
@@ -885,7 +874,7 @@ std::expected<void, Error> missing_submodules(const fs::path& tree,
                       .fix = std::format("git -C {} status says why", shell_word(at.string()))});
         }
         if (!fs::exists(*git_dir / "index")) { // git writes it last
-            if (auto ok = drop_half_made_submodule(at, *git_dir, sub.commit, run); !ok) {
+            if (auto ok = drop_half_made_submodule(at, *git_dir, sub.commit, in, run); !ok) {
                 return ok;
             }
             missing += ' ' + shell_word(sub.path);
