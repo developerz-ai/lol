@@ -3,9 +3,9 @@
 #include "lol/agent/ask.hpp"
 #include "lol/agent/brief.hpp"
 #include "lol/agent/claims.hpp"
+#include "lol/agent/command_log.hpp"
 #include "lol/agent/files.hpp"
 #include "lol/agent/history.hpp"
-#include "lol/agent/judge.hpp"
 #include "lol/agent/task_args.hpp"
 #include "lol/agent/tree_audit.hpp"
 #include "lol/store/heavy.hpp"
@@ -103,17 +103,6 @@ public:
             call.id, "an advisor has no tools: answer from the brief alone", true}};
     }
 };
-
-std::string join(std::span<const std::string> items, std::string_view sep) {
-    std::string out;
-    for (const auto& i : items) {
-        if (!out.empty()) {
-            out += sep;
-        }
-        out += i;
-    }
-    return out;
-}
 
 // The first kAuditPaths of `items`, then how many more.
 std::string some_of(const std::vector<std::string>& items) {
@@ -493,8 +482,8 @@ LocalTool Hive::send_tool(std::string sender) {
         if (!self) {
             return ready(error(call, "send: the session's agents have shut down"));
         }
-        auto to = arg_string(call.args, "to");
-        auto text = arg_string(call.args, "text");
+        auto to = string_arg(call.args, "to");
+        auto text = string_arg(call.args, "text");
         if (to.empty()) {
             return ready(error(
                 call, "send needs {\"to\": \"main\" | \"<agent>\" | \"all\", \"text\": \"…\"}"));
@@ -1150,7 +1139,7 @@ asio::awaitable<void> Hive::use_role_model(const imports::RoleDef& role,
 
 asio::awaitable<std::expected<Hive::Unstarted, std::string>>
 Hive::spawn(const boost::json::object& args) {
-    auto role = arg_string(args, "role");
+    auto role = string_arg(args, "role");
     if (role.empty()) {
         role = "worker";
     }
@@ -1204,7 +1193,7 @@ Hive::spawn(const boost::json::object& args) {
     }
 
     // Where it runs: a worktree of its own (its PR's branch), or the checkout.
-    auto worktree = arg_string(args, "worktree");
+    auto worktree = string_arg(args, "worktree");
     fs::path cwd = deps_.cwd;
     std::shared_ptr<void> hold;          // tells pruning a live agent works in the worktree
     std::optional<Reservation> reserved; // the worktree's place under the cap, until spawned
@@ -1280,8 +1269,8 @@ Hive::spawn(const boost::json::object& args) {
     } else if (!files.empty() && !read_only) {
         label = owned_label(cwd, files);
     } else if (read_only || role_def != nullptr) {
-        label = arg_string(args, "topic");
-        label = label.empty() ? topic_of(arg_string(args, "prompt")) : glob_label(label);
+        label = string_arg(args, "topic");
+        label = label.empty() ? topic_of(string_arg(args, "prompt")) : glob_label(label);
     }
 
     // Name and entry in one step, so two concurrent spawns never pick the same name; busy until
@@ -1301,7 +1290,7 @@ Hive::spawn(const boost::json::object& args) {
 
     // Models: an explicit `model`, then the role file's, then the staff's list for the role.
     const auto kind = job_of(*member);
-    const auto pick = arg_string(args, "model");
+    const auto pick = string_arg(args, "model");
     member->content_failover =
         pick == kStrong ? deps_.staff.strong_user_chain() : deps_.staff.user_chain_length(kind);
     member->models = pick == kStrong ? deps_.staff.strong() : deps_.staff.models_for(kind);
@@ -1339,7 +1328,7 @@ Hive::spawn(const boost::json::object& args) {
     env.cwd = member->cwd.string();
     env.staff = role;
     env.scratchpad = deps_.scratchpad.string();
-    const auto why = arg_string(args, "why");
+    const auto why = string_arg(args, "why");
     const auto owned = join(files, ", ");
     const auto roster = deps_.ownership.roster(member->name);
     const auto where = cwd.string();
@@ -1530,7 +1519,8 @@ Hive::run_member(std::shared_ptr<Member> member, std::unique_ptr<Turn> turn, std
     }
     // A stop ends its wait; one just as its turn came counts too: its files may be another's by
     // now.
-    if (!co_await turn->comes(member->leave_line.slot()) || dropped()) {
+    const bool came = co_await turn->comes(member->leave_line.slot());
+    if (!came || dropped()) {
         co_return not_started(kDropped);
     }
 
@@ -1593,16 +1583,11 @@ Hive::run_member(std::shared_ptr<Member> member, std::unique_ptr<Turn> turn, std
     } catch (const std::exception& e) {
         internal_error = e.what();
     }
-    // An Esc reached this coroutine too: every await below would throw, and the member would keep
-    // its files and its place on the roster. It has stopped; what is left is its cleanup.
-    const bool cancelled =
-        (co_await asio::this_coro::cancellation_state).cancelled() != asio::cancellation_type::none;
-    co_await asio::this_coro::reset_cancellation_state(asio::disable_cancellation());
     // It reads no more mail: a `send` from here on is refused, not "delivered" into a box nobody
     // reads, and what came after its last tool call goes into its report.
     const auto unread = close_mail(*member);
     std::string body;
-    const bool stopped = finished ? finished->status == TurnEnd::Status::cancelled : cancelled;
+    const bool stopped = finished && finished->status == TurnEnd::Status::cancelled;
     if (stopped) {
         body = "cancelled before it finished";
     } else if (!finished) {
@@ -2010,10 +1995,10 @@ asio::awaitable<void> Hive::restack_each(const PrEntry& entry, const Worktrees::
 }
 
 asio::awaitable<CallOutcome> Hive::task(const provider::ToolCall& call, const CallContext& ctx) {
-    auto prompt = arg_string(call.args, "prompt");
+    auto prompt = string_arg(call.args, "prompt");
     if (const auto* s = call.args.if_contains("stop");
         s != nullptr && s->is_bool() && s->get_bool()) {
-        const auto id = arg_string(call.args, "id");
+        const auto id = string_arg(call.args, "id");
         if (id.empty()) {
             co_return error(call, "task {stop: true} needs the id of the agent to end, or \"all\"");
         }
@@ -2044,7 +2029,7 @@ asio::awaitable<CallOutcome> Hive::task(const provider::ToolCall& call, const Ca
     std::optional<Unstarted> taken; // until run_member has it
     bool spawned = false;           // not a follow-up
     std::string brief;
-    if (auto id = arg_string(call.args, "id"); !id.empty()) {
+    if (auto id = string_arg(call.args, "id"); !id.empty()) {
         bool running = id == "all";
         if (!running) {
             std::scoped_lock lock(mu_);
@@ -2137,7 +2122,7 @@ asio::awaitable<CallOutcome> Hive::task(const provider::ToolCall& call, const Ca
         member->thinking = *thinking;
         member->agent->use_thinking(*thinking); // between its runs: it is not busy
         const std::string ran_on{member->agent->model()};
-        if (auto ok = co_await restaff(member, arg_string(call.args, "model")); !ok) {
+        if (auto ok = co_await restaff(member, string_arg(call.args, "model")); !ok) {
             co_return error(call, ok.error());
         }
         // Another model than before is main's own answer to a failure: that one starts anew.

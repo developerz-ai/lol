@@ -730,8 +730,13 @@ TEST_CASE("oracle: the walk hides what git ignores, and nothing else", "[tools][
     seeds(1, 60, ignores_as_git);
 }
 
+// Two halves: as one it took a Mac up to 99 s of the 120 a test has, and once all of them.
 TEST_CASE("oracle: the same over many trees", "[tools][walk][slow][nightly]") {
-    seeds(10'000, 3'000, ignores_as_git);
+    seeds(10'000, 1'500, ignores_as_git);
+}
+
+TEST_CASE("oracle: the same over many more trees", "[tools][walk][slow][nightly]") {
+    seeds(11'500, 1'500, ignores_as_git);
 }
 
 TEST_CASE("oracle: grep says the same with rg and without", "[tools][grep]") {

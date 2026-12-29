@@ -111,7 +111,7 @@ describe('the legs', () => {
     // On each, the legs that share it have every part of the tests' files once.
     const asan = legs.filter((l) => runs(l.args).includes('asan'));
     const compilers = [...new Set(asan.map((l) => l.cxx))].sort();
-    expect(compilers).toEqual(['clang++-19', 'g++-14']);
+    expect(compilers).toEqual(['clang++-19', 'g++-14', 'g++-16']);
     for (const cxx of compilers) {
       const parts = asan.filter((l) => l.cxx === cxx).map((l) => l.part);
       expect(parts.sort()).toEqual(parts.map((_, i) => `${i + 1}/${parts.length}`));
@@ -125,13 +125,16 @@ describe('the legs', () => {
         stage,
         legs: 1,
       });
-    // The nightly adds one thing: the end-to-end suite on the release compiler.
+    // The nightly adds the end-to-end suite on the release compiler, and a newer GCC than CI's.
     const e2e = legs.filter((l) => runs(l.args).includes('e2e'));
     expect(e2e.map((l) => `${l.cxx} ${l.nightly ? 'nightly' : 'PR'}`).sort()).toEqual([
       'clang++-19 PR',
       'g++-14 nightly',
     ]);
-    expect(legs.filter((l) => l.nightly).map((l) => l.args.join(' '))).toEqual(['--only e2e']);
+    expect(legs.filter((l) => l.nightly).map((l) => `${l.cxx} ${l.args.join(' ')}`)).toEqual([
+      'g++-14 --only e2e',
+      'g++-16 --only asan',
+    ]);
     // k/n on every tidy leg, n = the number of tidy legs, each k once: no TU is left unlinted.
     const tidy = legs.filter((l) => l.args.join(' ') === '--only tidy');
     expect(tidy.length).toBeGreaterThan(0);
@@ -180,6 +183,13 @@ message(STATUS "e2e \${LOL_TEST_PART_E2E}")
     const setup = 'process_setup_test.cpp';
     const cases = parts.flatMap((p) => p?.files.filter((f) => f !== setup) ?? []);
     expect(cases.sort()).toEqual(files.filter((f) => f !== setup));
+    // macOS's two machines take the same halves.
+    expect(jobBody(workflow, 'macos')).toContain(
+      `matrix: { part: [${parts.map((_, i) => i + 1).join(', ')}] }`,
+    );
+    expect(jobBody(workflow, 'macos')).toContain(
+      ['LOL_TEST_PART: ${{ ', 'matrix.part }}/${{ ', 'strategy.job-total }}'].join(''),
+    );
     for (const p of parts) expect(p?.files).toContain(setup);
     expect(parts.map((p) => p?.e2e)).toEqual(parts.map((_, i) => i === parts.length - 1));
   });
@@ -238,7 +248,7 @@ describe('release.yml jobs bin/ci reproduces', () => {
 
 describe('tool versions', () => {
   test('the GCC the scoped gate looks for a stand-in for is the one CI builds with', () => {
-    const gcc = legs.filter((l) => l.cxx.startsWith('g++')).map((l) => l.cxx);
+    const gcc = legs.filter((l) => l.cxx.startsWith('g++') && !l.nightly).map((l) => l.cxx);
     expect(new Set(gcc)).toEqual(new Set([`g++-${CI_GCC}`]));
   });
 

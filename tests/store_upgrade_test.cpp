@@ -63,7 +63,7 @@ int count(Db& db, std::string_view table) {
 }
 
 // Every table's and index's SQL: a DB migrated up to HEAD must look like a fresh one. Without
-// SQLite's own, which come with the first PRAGMA optimize.
+// SQLite's own: the statistics an older lol took.
 std::vector<std::string> schema_of(Db& db) {
     std::vector<std::string> out;
     SQLite::Statement q(db.raw(),

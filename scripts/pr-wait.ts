@@ -1,6 +1,6 @@
 // bin/pr-wait <pr> [--timeout 30m]: wait for a PR's verdict without polling, then print one
-// summary. A small bootstrap helper for the agents building lol: once v0.1.0 ships, lol's own
-// pr_status / pr_wait tools (docs/idea/15-contracts.md § 3b) replace it, verdicts included.
+// summary. Its verdicts are the words of lol's own `pr` tool, actions status and wait
+// (docs/idea/15-contracts.md § 3b).
 //
 // It sleeps on GitHub's event stream (`gh event listen`: check suites, reviews, pushes, state)
 // and reads the PR once per event, so many waiting agents cost nothing between events.
@@ -18,7 +18,7 @@ export const HELP = `Usage: bin/pr-wait <pr> [--timeout <dur>] [--repo <owner/na
   dur: 90s, 30m, 1h or seconds (default 30m) · --repo: the PR's repo (default: lol's own; the
   bin/ wrapper runs from lol's root)
 
-Waits for the PR's verdict, in the vocabulary of lol's pr_status tool:
+Waits for the PR's verdict, in the words of lol's pr tool (action status):
   green        every check passed (the required ones registered on this head), developerz.ai
                reviewed this head with no critical or major finding, no unresolved thread
   pending      still running (exit 2 at the timeout: call it again)

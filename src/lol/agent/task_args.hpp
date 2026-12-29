@@ -17,9 +17,6 @@ namespace lol::agent {
 
 [[nodiscard]] boost::json::object task_schema();
 
-// A string argument; empty when it is missing or no string.
-[[nodiscard]] std::string arg_string(const boost::json::object& args, std::string_view key);
-
 [[nodiscard]] std::expected<std::vector<std::string>, std::string>
 files_owned_of(const boost::json::object& args);
 

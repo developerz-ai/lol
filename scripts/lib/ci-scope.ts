@@ -150,10 +150,18 @@ export const tidyLegs = (files: number, max: number): number =>
 export const isWarmed = (leg: Leg): boolean =>
   leg.name !== BENCH_LEG && !leg.nightly && !leg.name.endsWith('-e2e');
 
-/** Every leg, tidy in all its shards. */
-export function everyLeg(legs: readonly Leg[], why: string): CiScope {
+const nightlyOnly = (leg: Leg): LegChoice => ({
+  leg,
+  runs: false,
+  why: 'the nightly and a run by hand only',
+});
+
+/** Every leg, tidy in all its shards; the nightly ones `atNight` alone. */
+export function everyLeg(legs: readonly Leg[], why: string, atNight = false): CiScope {
   return {
-    legs: legs.map((leg) => ({ leg, runs: true, why })),
+    legs: legs.map((leg) =>
+      leg.nightly && !atNight ? nightlyOnly(leg) : { leg, runs: true, why },
+    ),
     web: { runs: true, why },
     why: `${why}: every leg`,
   };
@@ -161,7 +169,7 @@ export function everyLeg(legs: readonly Leg[], why: string): CiScope {
 
 export function ciScope(legs: readonly Leg[], i: ScopeInputs): CiScope {
   if (i.event === 'schedule' || i.event === 'workflow_dispatch')
-    return everyLeg(legs, `a ${i.event} run`);
+    return everyLeg(legs, `a ${i.event} run`, true);
   if (i.changed === undefined) return everyLeg(legs, 'no base to diff against');
   const touched = [...i.changed, ...i.deleted];
   const maxTidy = legs.filter((l) => tidyLeg(l) !== undefined).length;
@@ -197,7 +205,7 @@ export function ciScope(legs: readonly Leg[], i: ScopeInputs): CiScope {
   const choices = legs.map((leg): LegChoice => {
     const tidy = tidyChoice(leg, tidyFiles, shards);
     if (tidy !== undefined) return tidy;
-    if (leg.nightly) return { leg, runs: false, why: 'the nightly and a run by hand only' };
+    if (leg.nightly) return nightlyOnly(leg);
     if (leg.name === BENCH_LEG && bench !== undefined)
       return { leg, runs: true, why: `${bench} can break it` };
     if (build === undefined)

@@ -590,10 +590,9 @@ Session::record_start(Unfinished& run,
     // What it committed before it stopped is its work, too. Commits since then are not, and a
     // rebase may have dropped the old start: then it counts from here. A run that was closed or
     // killed could not say where it stopped: its start holds while HEAD still builds on it.
-    const bool still_there =
-        run.stop_commit.empty()
-            ? !run.start_commit.empty() && co_await builds_on(git, cwd_, run.start_commit)
-            : run.stop_commit == commit;
+    const auto still_there = run.stop_commit.empty()
+                                 ? goes_on && co_await builds_on(git, cwd_, run.start_commit)
+                                 : run.stop_commit == commit;
 
     // The last wait, before anything is noted in `run`: an Esc while lol copies leaves it as it
     // was. A run that goes on keeps what stood there before its first change.

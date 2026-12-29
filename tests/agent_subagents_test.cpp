@@ -1,7 +1,6 @@
 #include "lol/agent/claims.hpp"
 #include "lol/agent/compact.hpp"
 #include "lol/agent/files.hpp"
-#include "lol/agent/history.hpp"
 #include "lol/agent/subagents.hpp"
 #include "lol/agent/tree_audit.hpp"
 #include "lol/tools/workers.hpp"

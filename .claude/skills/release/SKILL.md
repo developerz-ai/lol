@@ -1,11 +1,11 @@
 ---
 name: release
-description: "Use when cutting a lol release or release candidate: tag from green main, watch release.yml, verify assets, signature, install.sh and the update from the previous release."
+description: "Use when cutting a lol release or candidate, or when release.yml is red: the changelog, the tag from green main, the watch, the checks, the numbers after it."
 ---
 
 # Cut a release
 
-1. **In the last PR** (a commit after it is a new SHA to grade): README, `docs/guide/` and `docs/idea/13-roadmap.md` are true for what ships; the landing's run is recorded again (`bun site/record.ts --lol <binary>`, look at the page, commit `site/run.json` and the pictures it wrote); `docs/changelog/<version>.md` says what changes for a user of the last release: `git mv` `next.md` to it where there is one, then the title, the day of the release and the text: a break first, as `**Breaking:** …` with its reason ([decision 014](../../../docs/decisions/014-v1-stability.md); the preflight refuses a tag that buries one), then what matters most (`git log --oneline <last tag>..` shows what is missing), and its line on top of `CHANGELOG.md`. That file becomes the release notes and the site's changelog (`scripts/lib/changelog.test.ts` holds file and line together).
+1. **In the last PR** (a commit after it is a new SHA to grade): README, the status line of `CLAUDE.md`, `docs/guide/` and `docs/idea/13-roadmap.md` are true for what ships; the landing's run is recorded again (`bun site/record.ts --lol <binary>`, look at the page, commit `site/run.json` and the pictures it wrote); `docs/changelog/<version>.md` says what changes for a user of the last release: `git mv` `next.md` to it where there is one, then the title, the day of the release and the text: a break first, as `**Breaking:** …` with its reason ([decision 014](../../../docs/decisions/014-v1-stability.md); the preflight refuses a tag that buries one), then what matters most (`git log --oneline <last tag>..` shows what is missing), and its line on top of `CHANGELOG.md`. That file becomes the release notes and the site's changelog (`scripts/lib/changelog.test.ts` holds file and line together).
 2. **Version.** SemVer: `vX.Y.Z`, or `vX.Y.Z-rc.N` for a candidate (a pre-release; `lol update --pre` takes it). Breaking anything [decision 014](../../../docs/decisions/014-v1-stability.md) promises needs a major version. Never tag a published version again: the next patch.
 3. **Tag the SHA, not a moving ref, and grade it before the push:**
    ```bash

@@ -325,7 +325,7 @@ asio::awaitable<void> watch_loop(GhRunner* gh,
             quiet = 0;
         }
         std::string lost; // why nobody looks any more
-        while (lost.empty() && co_await looks.next()) {
+        while (co_await looks.next()) {
             if (watch->outdone || gh->state().now() - merge.at > kPendingStall) {
                 break;
             }
@@ -381,6 +381,7 @@ asio::awaitable<void> watch_loop(GhRunner* gh,
                         errors,
                         landed ? later.error : landed.error(),
                         landed ? later.unread : sha);
+                    break;
                 }
                 continue;
             }

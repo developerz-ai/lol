@@ -7,6 +7,7 @@ import { expect, test } from '@ultimat3/testing';
 import { climbs } from '../../../../../../../packages/relay/dev/samples/hostile';
 import { picture, zip } from '../../../../../../../packages/relay/dev/samples/make';
 import { asBrowser, entries, type Packed, shownIn, tarOf } from '../../../../../test/archive-file';
+import { stopwatch } from '../../../../../test/stopwatch';
 import { codeIn } from '../errors';
 import { aPage, type El } from '../testing/page';
 import { here, openZip } from '../zip';
@@ -267,7 +268,7 @@ test('50,000 files: few are drawn, the next ones by a press, and only the list i
     'large.iso': Uint8Array.from({ length: 8_000_000 }, () => Math.random() * 256),
     ...Object.fromEntries(names.map((name) => [name, ''])),
   });
-  const began = performance.now();
+  const spent = stopwatch();
   const { rows, button, told, reached } = await shownIn('a.zip', file);
   expect(told.facts).toBe('50,001 files, 8MB unpacked');
   expect(nodes).toBeLessThan(50);
@@ -285,7 +286,7 @@ test('50,000 files: few are drawn, the next ones by a press, and only the list i
   expect(rows().slice(-3)[0]).toBe('  file-999.txt 0B');
   expect((document.activeElement as unknown as El).textContent).toContain('file-500.txt');
   expect(nodes).toBeLessThan(25 * STEP);
-  expect(performance.now() - began).toBeLessThan(4000);
+  expect(spent()).toBeLessThan(4000);
 });
 
 test('the last step of a large folder has what is left of it, and no other', async () => {

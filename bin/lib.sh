@@ -22,14 +22,15 @@ cxx_ok() {
 }
 
 # pick_cxx: keep a capable $CXX, else export the first capable compiler on PATH as CXX (and its
-# C twin as CC). A distro default `c++` is often GCC 13, which lacks <print>. Returns 1 if none.
+# C twin as CC), CI's GCC before a newer one. A distro default `c++` is often GCC 13, which lacks
+# <print>. Returns 1 if none.
 pick_cxx() {
     local cxx cc
     if [[ -n ${CXX:-} ]]; then
         cxx_ok "$CXX"
         return
     fi
-    local candidates="g++-16 g++-15 g++-14 clang++-22 clang++-21 clang++-20 clang++-19 g++ clang++"
+    local candidates="g++-14 g++-15 g++-16 clang++-22 clang++-21 clang++-20 clang++-19 g++ clang++"
     # macOS: Homebrew's LLVM and no other (cmake/macos.cmake). It is not on PATH.
     if [[ $OSTYPE == darwin* ]]; then
         candidates="/opt/homebrew/opt/llvm@22/bin/clang++ /opt/homebrew/opt/llvm/bin/clang++"

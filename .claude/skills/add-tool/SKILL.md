@@ -1,6 +1,6 @@
 ---
 name: add-tool
-description: "Use when adding or changing a tool the model can call (bash, read, edit, grep, task, pr_*, mcp, web, …): schema, executor, prompt row, budget, guide and tests in one PR."
+description: "Use when adding or changing a tool the model can call, or its schema, result or error text: spec row, code, prompt, budget, guide and tests in one PR."
 ---
 
 # Add or change a model-facing tool
@@ -10,7 +10,7 @@ Few tools, params over verbs, split by effect ([decision 009](../../../docs/deci
 | Where | What |
 |---|---|
 | `docs/idea/15-contracts.md` § 3 | the spec row: args JSON schema and result format. `tests/tools_registry_test.cpp` compares it with the code |
-| `src/lol/tools/<tool>.cpp` | local tools behind the `Executor` seam; `tools/forge/` the `pr_*` and `ci_logs` tools, `tools/mcp/` the MCP client and its one-tool gateway, `tools/web/` fetch and search. Tools the agent itself runs (`task`, `send`, `done_when`, `set_models`, `ask`) live in `src/lol/agent/`; `batch` is defined in `tools/batch.cpp` and run by `agent/batch` |
+| `src/lol/tools/<tool>.cpp` | local tools behind the `Executor` seam; `tools/forge/` `pr` and `pr_write`, `tools/mcp/` the MCP client and its one-tool gateway, `tools/web/` fetch and search. Tools the agent itself runs (`task`, `send`, `done_when`, `set_models`, `ask`) live in `src/lol/agent/`; `batch` is defined in `tools/batch.cpp` and run by `agent/batch` |
 | `prompts/system.md` | the usage rule, with its why |
 | `tests/tools_surface_test.cpp` | the token budget of the whole tool block: a schema that grows says so here |
 | `docs/guide/` | the page a user reads when the change is visible to them |

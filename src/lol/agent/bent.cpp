@@ -1,6 +1,7 @@
 #include "lol/agent/bent.hpp"
 
 #include "lol/agent/history.hpp"
+#include "lol/agent/verdict.hpp"
 #include "lol/guards/guards.hpp"
 
 #include <boost/json.hpp>
@@ -9,7 +10,6 @@
 #include <array>
 #include <cctype>
 #include <cstddef>
-#include <cstdint>
 #include <format>
 #include <functional>
 #include <ranges>

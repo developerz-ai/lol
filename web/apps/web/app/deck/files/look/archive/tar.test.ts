@@ -13,6 +13,7 @@ import {
   record,
   tarOf,
 } from '../../../../../test/archive-file';
+import { stopwatch } from '../../../../../test/stopwatch';
 import type { Bytes } from '../source';
 import { here } from '../zip';
 import { PackedTape, piecesOf } from './packed';
@@ -265,20 +266,20 @@ test('a few packed bytes that say much do not hold the page', async () => {
     ...Array.from({ length: 60 }, () => ({ name: 'x', type: 'x', content: records })),
     { name: 'last' },
   ]);
-  let last = performance.now();
+  let since = stopwatch();
   let longest = 0;
   const clock = setInterval(() => {
-    longest = Math.max(longest, performance.now() - last);
-    last = performance.now();
+    longest = Math.max(longest, since());
+    since = stopwatch();
   }, 5);
-  const began = performance.now();
+  const spent = stopwatch();
   const { end } = await listed(file);
   await Bun.sleep(10);
   clearInterval(clock);
   expect(end).toBe('more');
-  // Ten times of what it is on a machine that has nothing else to do.
+  // Ten times of what it is.
   expect(longest).toBeLessThan(500);
-  expect(performance.now() - began).toBeLessThan(10_000);
+  expect(spent()).toBeLessThan(10_000);
 });
 
 test('what is as good as what POSIX says is read as `tar` reads it', async () => {

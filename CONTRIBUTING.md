@@ -36,13 +36,13 @@ The first build also compiles the dependencies, which takes a while. `bin/check 
 
 It also wants clang-tidy 22, and stops with exit 75 without it. On Ubuntu `bin/setup` installs it with `sudo` from LLVM's own apt repository; elsewhere it prints what to do. If you can't install it, send the pull request: CI runs the same gate, and `bin/ci-failures <pr>` prints the cause of a red job and the command that repeats it.
 
-Every script has `-h`. The rules for the code, the map of the repo and all the scripts are in [CLAUDE.md](CLAUDE.md), for people and agents alike.
+`web/`, lol on the web, is a stack of its own and starts with Bun alone: see its [README](web/README.md). Every script has `-h`. The rules for the code, the map of the repo and all the scripts are in [CLAUDE.md](CLAUDE.md), for people and agents alike.
 
 ## What a good pull request has
 - One purpose, finished: the code, its tests and its docs. Size doesn't matter.
 - A test in `tests/<module>_test.cpp` that was red before the change, with the failure case first. Tests use the fakes in `tests/support/`, never the network.
 - The docs it makes untrue, corrected: `docs/idea/` for the design, `docs/guide/` for what a user sees.
-- A title like `fix(ui): …` or `feat: …`, and what changes for a user as a line in `docs/changelog/next.md`: the release notes and the site are made from it.
+- A title like `fix(ui): …` or `feat: …`, and what changes for a user as a line in `docs/changelog/next.md` (a new one also needs its `Unreleased` line on top of [CHANGELOG.md](CHANGELOG.md)): the release notes and the site are made from it.
 - Nothing private: no key, host, client or home directory. This repo is public.
 
 ## What happens then

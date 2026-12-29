@@ -15,9 +15,9 @@
 // The time a session is used at, `now` a parameter (ms): the clock's, but never before another
 // session of its scope. Once a clock went back (two systems that read it differently, a VM that
 // slept) the one used last would else stand behind those used in a time that has not come yet, and
-// `lol -c`, the list and retention go by that order. The index by name: from the sample PRAGMA
-// optimize takes, SQLite would read every session at each message saved. A macro, so the SQL stays
-// a literal.
+// `lol -c`, the list and retention go by that order. The index by name: with the statistics an
+// older lol took (store/maintenance.cpp drops them), SQLite would read every session at each
+// message saved. A macro, so the SQL stays a literal.
 // NOLINTNEXTLINE(cppcoreguidelines-macro-usage)
 #define LOL_USED_AT(now)                                                                           \
     "COALESCE((SELECT MAX(o.updated_at) + 1 FROM sessions o INDEXED BY sessions_by_scope"          \

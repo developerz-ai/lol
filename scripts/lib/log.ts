@@ -16,6 +16,7 @@ import {
 } from 'node:fs';
 import { cpus } from 'node:os';
 import { join, relative } from 'node:path';
+import { bareBox, bareBoxLacks } from './bare-box';
 import type { Runner, RunOptions, RunResult } from './exec';
 import { EXIT, ScriptExit, shutdown } from './exit';
 import { heavyWrap } from './heavy';
@@ -204,6 +205,8 @@ export interface StepOptions extends Pick<RunOptions, 'cwd' | 'env' | 'timeoutMs
    * must not hold a slot for ever.
    */
   readonly limitMs?: number;
+  /** Run it as in a small container (bare-box.ts); what of that cannot be made here is noted. */
+  readonly bareBox?: boolean;
 }
 
 /** The processor time of the whole machine so far, all of it and what was not idle. */
@@ -313,7 +316,10 @@ export class Steps {
     this.logPaths.set(name, log);
     if (this.ci) this.write(`::group::${this.options.script}: ${name}\n`);
     const limit = options.limitMs;
-    const bounded = limit === undefined ? argv : timeLimited(argv, limit);
+    const boxed = options.bareBox === true ? bareBox(argv) : argv;
+    const lacks = options.bareBox === true ? bareBoxLacks() : undefined;
+    if (lacks !== undefined && !this.times.includes(lacks)) this.note(lacks);
+    const bounded = limit === undefined ? boxed : timeLimited(boxed, limit);
     const command = options.heavy === true ? heavyWrap(bounded, this.env) : bounded;
     const before = machineCpu();
     const result = await this.watched(name, log, command, {

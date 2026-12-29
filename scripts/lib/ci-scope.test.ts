@@ -37,7 +37,7 @@ const running = (changed: readonly string[] | undefined, event?: string): string
 
 /** What a code change runs; the nightly adds the legs marked so in ci.yml. */
 const every = ['gcc-14-1', 'gcc-14-2', 'clang-19', 'clang-19-e2e', 'bench', 'tsan'];
-const nightly = [...every.slice(0, 2), 'gcc-14-e2e', ...every.slice(2)];
+const nightly = [...every.slice(0, 2), 'gcc-14-e2e', 'gcc-16', ...every.slice(2)];
 const withoutBench = every.filter((name) => name !== 'bench');
 const everyTidy = Array.from({ length: 8 }, (_, k) => `tidy-${k + 1}@${k + 1}/8`);
 
@@ -47,7 +47,7 @@ describe('path → legs', () => {
       ...nightly,
       ...everyTidy.map((l) => l.replace(/@.*/, '')),
     ]);
-    expect(legs.filter((l) => l.nightly).map((l) => l.name)).toEqual(['gcc-14-e2e']);
+    expect(legs.filter((l) => l.nightly).map((l) => l.name)).toEqual(['gcc-14-e2e', 'gcc-16']);
   });
 
   test('a Markdown-only change runs no leg: the lint job grades it', () => {
@@ -148,7 +148,7 @@ describe('path → legs', () => {
       'bin/tidy',
       'scripts/ci-scope.ts',
     ])
-      expect({ f, legs: running([f]) }).toEqual({ f, legs: [...nightly, 'tidy-1@1/1'] });
+      expect({ f, legs: running([f]) }).toEqual({ f, legs: [...every, 'tidy-1@1/1'] });
   });
 
   // Failure first: eight machines were set up for 5 s of "no C++ in scope" each (run 51817731419).
@@ -175,7 +175,7 @@ describe('path → legs', () => {
   });
 
   test('ci.yml defines every leg, so it runs every leg; other workflows, the action, ci/, site/ none', () => {
-    expect(running(['.github/workflows/ci.yml'])).toEqual([...nightly, 'tidy-1@1/1']);
+    expect(running(['.github/workflows/ci.yml'])).toEqual([...every, 'tidy-1@1/1']);
     for (const f of [
       '.github/workflows/release.yml',
       '.github/dependabot.yml',
@@ -188,7 +188,7 @@ describe('path → legs', () => {
   });
 
   test('ci/apt-tools.sh installs every leg its tools: it runs every leg', () => {
-    expect(running(['ci/apt-tools.sh'])).toEqual([...nightly, 'tidy-1@1/1']);
+    expect(running(['ci/apt-tools.sh'])).toEqual([...every, 'tidy-1@1/1']);
   });
 
   test('C++ tests only: no bench; their files are linted', () => {
@@ -293,15 +293,21 @@ describe('path → legs', () => {
   });
 
   test('no base, the nightly, a run by hand: every leg, tidy in eight', () => {
-    expect(running(undefined)).toEqual([...nightly, ...everyTidy]);
+    expect(running(undefined)).toEqual([...every, ...everyTidy]);
     expect(running(['README.md'], 'schedule')).toEqual([...nightly, ...everyTidy]);
     expect(running(['README.md'], 'workflow_dispatch')).toEqual([...nightly, ...everyTidy]);
   });
 
-  test('a code change leaves the nightly leg out, and --list says why', () => {
-    const leg = scope(['src/lol/net/a.cpp']).legs.find((c) => c.leg.name === 'gcc-14-e2e');
-    expect(leg?.runs).toBe(false);
-    expect(leg?.why).toBe('the nightly and a run by hand only');
+  // Failure first: a change to the gate waited for gcc-14-e2e, the longest leg of four runs in five.
+  test('a pull request leaves the nightly legs out, one of the gate too, and --list says why', () => {
+    for (const change of ['src/lol/net/a.cpp', 'scripts/check.ts'])
+      for (const { leg, runs, why } of scope([change]).legs.filter((c) => c.leg.nightly))
+        expect({ change, name: leg.name, runs, why }).toEqual({
+          change,
+          name: leg.name,
+          runs: false,
+          why: 'the nightly and a run by hand only',
+        });
   });
 
   test('a skipped leg says why', () => {

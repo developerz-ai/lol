@@ -47,6 +47,8 @@ export interface WarmPlan {
 /** What decides the packages vcpkg builds. */
 const PACKAGES = /^(vcpkg(-configuration)?\.json$|vcpkg-ports\/|ci\/triplets\/)/;
 const TIDY = /^tidy-\d+$/;
+/** ci.yml's macos job, which is no leg: a machine for each half of its tests. */
+const MACOS = ['macos-1', 'macos-2'];
 /** How many of the PR's runs are asked about, the newest first: its last ones may have had no leg. */
 const RUNS = 20;
 
@@ -119,7 +121,7 @@ function carried(name: string, run: number, env: Env): Carry {
     artifact: `objects-${name}`,
     key: `ccache-${name}-${env['DEPS'] ?? ''}-main-${sha}`,
   };
-  return name === 'macos'
+  return MACOS.includes(name)
     ? { ...linux, ...objects, os: 'macos-15', path: '~/Library/Caches/ccache' }
     : { ...linux, ...objects, path: '~/.cache/ccache' };
 }
@@ -141,7 +143,7 @@ export async function warmPlan(
     if (pr.from !== repo)
       return { carry: [], build: true, why: `${pr.url} is a fork's: main takes no object of it` };
     const ccaches = legs.filter((l) => isWarmed(l) && !TIDY.test(l.name));
-    const wanted = [...ccaches.map((l) => l.name), 'macos', 'tidy'];
+    const wanted = [...ccaches.map((l) => l.name), ...MACOS, 'tidy'];
     const found = await kept(runner, root, repo, pr, new Set(wanted));
     const carry = wanted.flatMap((name) => {
       const id = found.get(name);

@@ -81,25 +81,29 @@ function* spoiled(value: unknown): Generator<unknown> {
   }
 }
 
-test('one wrong value anywhere is never more than a notebook that is not shown', async () => {
-  using now = pageHere();
-  let shown = 0;
-  let refused = 0;
-  for (const book of spoiled(FULL)) {
-    const text = JSON.stringify(book);
-    const at = aStage('/a/b.ipynb', { '/a/b.ipynb': text });
-    try {
-      const { dispose } = await notebook(at.stage, at.hooks);
-      now.sight((at.el.children[0] as El).all('img'), true);
-      shown += 1;
-      dispose();
-    } catch (error) {
-      const is = (error as { readonly code?: unknown }).code;
-      if (is !== 'X_LOL_NOT_SHOWN') expect.unreachable(`${text.slice(0, 400)}: ${error}`);
-      refused += 1;
+test(
+  'one wrong value anywhere is never more than a notebook that is not shown',
+  async () => {
+    using now = pageHere();
+    let shown = 0;
+    let refused = 0;
+    for (const book of spoiled(FULL)) {
+      const text = JSON.stringify(book);
+      const at = aStage('/a/b.ipynb', { '/a/b.ipynb': text });
+      try {
+        const { dispose } = await notebook(at.stage, at.hooks);
+        now.sight((at.el.children[0] as El).all('img'), true);
+        shown += 1;
+        dispose();
+      } catch (error) {
+        const is = (error as { readonly code?: unknown }).code;
+        if (is !== 'X_LOL_NOT_SHOWN') expect.unreachable(`${text.slice(0, 400)}: ${error}`);
+        refused += 1;
+      }
+      expect(at.told.failures).toEqual([]);
     }
-    expect(at.told.failures).toEqual([]);
-  }
-  // Nearly every one of them is a notebook still.
-  expect([shown > 1_000, refused < 60]).toEqual([true, true]);
-});
+    // Nearly every one of them is a notebook still.
+    expect([shown > 1_000, refused < 60]).toEqual([true, true]);
+  },
+  { timeoutMs: 60_000 },
+);

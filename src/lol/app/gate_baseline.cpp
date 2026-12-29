@@ -378,7 +378,11 @@ private:
                     continue;
                 }
                 const auto clean = co_await without_run(own);
-                out = clean ? co_await merged(own, *out, *clean) : clean;
+                if (clean) {
+                    out = co_await merged(own, *out, *clean);
+                } else {
+                    out = clean;
+                }
             }
         }
         co_return out;

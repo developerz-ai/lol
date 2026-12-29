@@ -220,15 +220,24 @@ const legs: Leg[] = [
   },
 ];
 
-test('an error of its own runs every leg (fails closed), and says so', async () => {
+test('an error of its own runs every leg the event has (fails closed), and says so', async () => {
   const { run } = fakeRunner(() => {
     throw new Error('git exploded');
   });
-  const scope = await scopeHere(run, join(import.meta.dir, '..'), legs, {
-    GITHUB_EVENT_NAME: 'pull_request',
-  });
-  expect(scope.legs.every((c) => c.runs)).toBe(true);
-  expect(scope.why).toContain('scope failed (git exploded)');
+  const all = [...legs, { ...legs[1], name: 'gcc-16', nightly: true } as Leg];
+  for (const [event, last] of [
+    ['pull_request', []],
+    ['push', []],
+    ['schedule', ['gcc-16']],
+    ['workflow_dispatch', ['gcc-16']],
+  ] as const) {
+    const scope = await scopeHere(run, join(import.meta.dir, '..'), all, {
+      GITHUB_EVENT_NAME: event,
+    });
+    const running = scope.legs.filter((c) => c.runs).map((c) => c.leg.name);
+    expect({ event, running }).toEqual({ event, running: ['clang-19', 'gcc-14', ...last] });
+    expect(scope.why).toContain('scope failed (git exploded)');
+  }
 });
 
 const webLegs: WebLeg[] = [{ name: 'web-unit', part: 'unit,job' }];

@@ -1,4 +1,5 @@
-// The installer of a relay, and the short form of a join link.
+// The installer of a relay, and the short form of a join link. The same for everybody, so requests
+// are counted in this process: a row in Postgres for each would cost more than the answer.
 import { join } from 'node:path';
 import { type Route, redirect } from '@ultimat3/http';
 import { DECK_PATH } from '../auth/settings';
@@ -10,7 +11,7 @@ export const RELAY_SCRIPT = join(import.meta.dir, '../../../../packages/relay/re
 export const relayScriptRoute: Route = {
   method: 'GET',
   path: '/relay.sh',
-  meta: { name: 'relay.script', auth: 'public' },
+  meta: { name: 'relay.script', auth: 'public', rateLimitScope: 'process' },
   handler: async () =>
     new Response(await Bun.file(RELAY_SCRIPT).text(), {
       headers: {
@@ -24,6 +25,6 @@ export const relayScriptRoute: Route = {
 export const joinRoute: Route = {
   method: 'GET',
   path: '/join',
-  meta: { name: 'relay.join', auth: 'public' },
+  meta: { name: 'relay.join', auth: 'public', rateLimitScope: 'process' },
   handler: () => redirect(DECK_PATH),
 };

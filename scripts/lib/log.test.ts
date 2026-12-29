@@ -208,10 +208,26 @@ describe('Steps', () => {
     const error = (await s
       .step('debug build', ['cmake', '--build'], { heavy: true, limitMs: 60 * 60_000 })
       .catch((e: unknown) => e)) as ScriptExit;
-    expect(line(fake.calls[0] ?? [])).toBe('timeout -k 30s 3600s cmake --build');
+    expect(fake.calls[0]).toEqual(timeLimited(['cmake', '--build'], 60 * 60_000));
     expect(error.code).toBe(1);
     expect(error.message).toContain('debug build timed out after');
     expect(error.message).toContain('(limit 60 min)');
+  });
+
+  test('a step as in a small container: inside its limit, and what cannot be made here is said once', async () => {
+    const { steps: s, fake } = steps(() => ({}));
+    const path = process.env['PATH'];
+    try {
+      process.env['PATH'] = '/nonexistent'; // no python3
+      for (const name of ['one', 'two'])
+        await s.step(name, ['ctest'], { bareBox: true, limitMs: 60_000 });
+    } finally {
+      process.env['PATH'] = path;
+    }
+    const box = timeLimited(['sh', '-c', 'umask 077; exec "$@"', 'sh', 'ctest'], 60_000);
+    expect(fake.calls).toEqual([box, box]);
+    await s.summary('green');
+    expect(out.join('').split('no parent that leaves the dead lying')).toHaveLength(2);
   });
 
   test("macOS has no timeout(1): the tests' own stands in", async () => {

@@ -1,5 +1,7 @@
 #include "lol/agent/pr_ledger.hpp"
 
+#include "lol/agent/history.hpp"
+
 #include <boost/json.hpp>
 
 #include <algorithm>
@@ -32,11 +34,6 @@ void union_into(std::vector<T>& into, const std::vector<T>& from) {
             into.push_back(item);
         }
     }
-}
-
-std::string text_at(const json::object& o, std::string_view key) {
-    const auto* v = o.if_contains(key);
-    return v != nullptr && v->is_string() ? std::string(v->get_string()) : std::string{};
 }
 
 int int_at(const json::object& o, std::string_view key, int none) {
@@ -254,17 +251,17 @@ std::vector<PrEntry> pr_entries_from(const json::value& value) {
             continue;
         }
         PrEntry e{.number = int_at(*o, "number", 0),
-                  .base = text_at(*o, "base"),
-                  .head_sha = text_at(*o, "head_sha"),
-                  .state = text_at(*o, "state"),
-                  .gate_cmd = text_at(*o, "gate_cmd"),
+                  .base = string_arg(*o, "base"),
+                  .head_sha = string_arg(*o, "head_sha"),
+                  .state = string_arg(*o, "state"),
+                  .gate_cmd = string_arg(*o, "gate_cmd"),
                   .gate_exit = int_at(*o, "gate_exit", -1),
-                  .gate_sha = text_at(*o, "gate_sha"),
-                  .ci = text_at(*o, "ci"),
+                  .gate_sha = string_arg(*o, "gate_sha"),
+                  .ci = string_arg(*o, "ci"),
                   .review_round = int_at(*o, "review_round", 0),
-                  .merged_at = text_at(*o, "merged_at"),
-                  .url = text_at(*o, "url"),
-                  .by = text_at(*o, "by")};
+                  .merged_at = string_arg(*o, "merged_at"),
+                  .url = string_arg(*o, "url"),
+                  .by = string_arg(*o, "by")};
         if (const auto* deps = o->if_contains("dependents"); deps != nullptr && deps->is_array()) {
             for (const auto& d : deps->get_array()) {
                 if (const auto n = d.try_to_number<int>(); n) {
@@ -275,8 +272,8 @@ std::vector<PrEntry> pr_entries_from(const json::value& value) {
         if (const auto* rs = o->if_contains("reviews"); rs != nullptr && rs->is_array()) {
             for (const auto& r : rs->get_array()) {
                 if (const auto* ro = r.if_object()) {
-                    e.reviews.push_back({.head_sha = text_at(*ro, "head_sha"),
-                                         .reviewer_model = text_at(*ro, "reviewer_model"),
+                    e.reviews.push_back({.head_sha = string_arg(*ro, "head_sha"),
+                                         .reviewer_model = string_arg(*ro, "reviewer_model"),
                                          .findings = int_at(*ro, "findings", 0),
                                          .open = int_at(*ro, "open", 0)});
                 }

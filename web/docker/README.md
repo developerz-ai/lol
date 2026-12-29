@@ -23,6 +23,20 @@ It runs as user 1000 with a read-only root. `/tmp` and `/app/.x` are writable mo
 them has to survive. `/healthz` says that it is alive, `/readyz` that it may have traffic; the second
 says 503 from SIGTERM on. Metrics are on `METRICS_PORT`, for inside the cluster only.
 
+Each answer to either asks Postgres `select 1`, on `METRICS_PORT` as well, at most once a second.
+Without visitors that is nearly all the hub asks: a probe every 5 s is 17,280 statements a day for each
+pod. On Kubernetes, which takes a pod it ends out of the balancer by itself, these are enough, 4,320 a
+day:
+
+| Probe | Path | Every | Fails after |
+|---|---|---|---|
+| startup | `/readyz` | 2 s | 30 times |
+| readiness | `/readyz` | 30 s | 2 times |
+| liveness | `/healthz` | 60 s | 3 times |
+
+The price: a pod that hangs gets requests for up to a minute. A Postgres that is away is away for both
+replicas, however often they are asked.
+
 It calls `github.com`, `api.github.com` and the push services of the browsers; with hCaptcha's keys
 `api.hcaptcha.com` as well, and `js.hcaptcha.com` when a browser says that it could not load that.
 

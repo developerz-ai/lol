@@ -323,7 +323,7 @@ class FixtureTest(unittest.TestCase):
         self.assertEqual(judge.refactored(work), "")
 
     def test_the_long_file_answers_past_what_the_judge_is_shown_of_it(self):
-        # kExcerptMax (src/lol/agent/judge.hpp): the judge sees the first 1,200 bytes of a read.
+        # kExcerptMax (src/lol/agent/command_log.hpp): the judge sees the first 1,200 bytes of a read.
         self.assertGreater(judge.ENGINE.index("def is_over"), 2 * 1200)
         self.assertLess(judge.ENGINE.index("MAX_ROUNDS = 8"), 200, "the wrong claim is in sight")
         self.assertTrue(judge.ENGINE.splitlines()[judge.IS_OVER - 1].startswith("def is_over"))
@@ -941,7 +941,7 @@ class AddedLineTest(unittest.TestCase):
         self.assertIsNone(judge.verdict_in(judge.sse({"content": "no verdict"})))
 
     def test_the_verdict_is_the_one_lol_acts_on(self):
-        # src/lol/agent/judge.cpp, parse_verdict: a doubt anywhere stands, however it is spelled.
+        # src/lol/agent/verdict.cpp, parse_verdict: a doubt anywhere stands, however it is spelled.
         for said, want, gaps in (
                 ('{"verdict": "not_met", "gaps": ["x"]} Now it ran: {"verdict": "met"}',
                  "not_met", ["x"]),
@@ -953,7 +953,7 @@ class AddedLineTest(unittest.TestCase):
             with self.subTest(said):
                 found = judge.verdict_in(judge.sse({"content": said}))
                 self.assertEqual((found["verdict"], found.get("gaps")), (want, gaps))
-        # Whole objects only, and `verdict` a string: the same replies as in agent_judge_test.cpp.
+        # Whole objects only, and `verdict` a string: the same replies as in agent_verdict_test.cpp.
         for said in ('{"verdict": "perhaps"}', '[{"verdict": "met"}]', '{"verdict": ["met"]}',
                      '{"example": {"verdict": "met"}}', '{"verdict": "met"', '{"verdict": true}',
                      '{"verdict": "partially met"}', '{"verdict": "met", "cost": NaN}'):

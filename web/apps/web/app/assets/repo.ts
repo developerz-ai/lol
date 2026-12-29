@@ -29,9 +29,12 @@ export const factsAt = (key: string): Promise<FileFacts | null> =>
     sql`select key, facts, stored_at as "storedAt" from kept_files where key = ${key}`,
   );
 
-/** Two replicas that start at once write the same file: the later one wins. */
+/**
+ * Two replicas that start at once write the same file: the later one wins. `returning: false`, or
+ * Postgres sends every file straight back.
+ */
 export async function keepFile(file: Omit<KeptFile, 'id'>): Promise<void> {
-  await db.keptFiles.upsertAll([file], { onConflict: ['key'] });
+  await db.keptFiles.upsertAll([file], { onConflict: ['key'], returning: false });
 }
 
 export const dropFile = (key: string): Promise<number> => db.keptFiles.where({ key }).deleteAll();

@@ -298,27 +298,37 @@ std::chrono::microseconds moment_after(int n) {
     return std::chrono::microseconds{std::llround(even * std::pow(1.01, std::max(n - kEven, 0)))};
 }
 
-template <class F, class Then>
-Ran stopped_at_call(int n, F&& f, Then&& then) {
+// Runs `f` in a child process and returns at its `n`-th moment. The child waits for the parent's
+// word: one that ran ahead was over before a busy machine let the parent look.
+template <class F>
+pid_t child_at(int n, F&& f) {
     std::array<int, 2> ready{-1, -1};
-    REQUIRE(::pipe(ready.data()) == 0);
+    std::array<int, 2> go{-1, -1};
+    REQUIRE((::pipe(ready.data()) == 0 && ::pipe(go.data()) == 0));
     const auto pid = ::fork();
     REQUIRE(pid >= 0);
+    char byte = 0;
     if (pid == 0) {
-        if (::write(ready[1], "r", 1) != 1) {
+        if (::write(ready[1], "r", 1) != 1 || ::read(go[0], &byte, 1) != 1) {
             ::_exit(1);
         }
         f();
         ::_exit(0);
     }
-    char byte = 0;
-    REQUIRE(::read(ready[0], &byte, 1) == 1);
+    REQUIRE((::read(ready[0], &byte, 1) == 1 && ::write(go[1], "g", 1) == 1));
     const auto moment = std::chrono::steady_clock::now() + moment_after(n);
     while (std::chrono::steady_clock::now() < moment) {
     }
+    for (const int fd : {ready[0], ready[1], go[0], go[1]}) {
+        ::close(fd);
+    }
+    return pid;
+}
+
+template <class F, class Then>
+Ran stopped_at_call(int n, F&& f, Then&& then) {
+    const auto pid = child_at(n, std::forward<F>(f));
     (void)::kill(pid, SIGSTOP);
-    ::close(ready[0]);
-    ::close(ready[1]);
     int status = 0;
     REQUIRE(::waitpid(pid, &status, WUNTRACED) == pid);
     if (WIFEXITED(status)) {
@@ -326,10 +336,21 @@ Ran stopped_at_call(int n, F&& f, Then&& then) {
     }
     REQUIRE(WIFSTOPPED(status));
     then(pid);
-    (void)::kill(pid, SIGCONT); // a killed one is gone already
+    (void)::kill(pid, SIGCONT);
     REQUIRE(::waitpid(pid, &status, 0) == pid);
-    REQUIRE((WIFSIGNALED(status) || WEXITSTATUS(status) == 0));
+    REQUIRE((WIFEXITED(status) && WEXITSTATUS(status) == 0));
     return Ran::stopped;
+}
+
+// Not stopped first: macOS 15 loses a kill that comes right after the stop, once in 4,200 times (45
+// of 191,077), and the child is frozen for good. A stop that goes on lost none in 181,351.
+template <class F>
+Ran killed_at_call(int n, F&& f) {
+    const auto pid = child_at(n, std::forward<F>(f));
+    (void)::kill(pid, SIGKILL);
+    int status = 0;
+    REQUIRE(::waitpid(pid, &status, 0) == pid);
+    return WIFEXITED(status) ? Ran::to_its_end : Ran::stopped;
 }
 #else
 constexpr int kStride = 1;
@@ -368,16 +389,13 @@ Ran stopped_at_call(int n, F&& f, Then&& then) {
     REQUIRE((WIFSIGNALED(status) || WEXITSTATUS(status) == 0));
     return Ran::stopped;
 }
-#endif
-
-void kill_it(pid_t pid) {
-    REQUIRE(::kill(pid, SIGKILL) == 0);
-}
 
 template <class F>
 Ran killed_at_call(int n, F&& f) {
-    return stopped_at_call(n, std::forward<F>(f), kill_it);
+    return stopped_at_call(
+        n, std::forward<F>(f), [](pid_t pid) { REQUIRE(::kill(pid, SIGKILL) == 0); });
 }
+#endif
 
 // a.txt and b.txt, and the journal of a batch that a kill stopped when it had replaced only a.txt.
 struct HalfDone {

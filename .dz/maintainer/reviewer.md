@@ -71,9 +71,9 @@ The gate is `bin/check`; CI runs exactly it, on GCC 14 and Clang 19. A change th
 
 ## Gates that matter
 
-- `check` — the aggregate job in `.github/workflows/ci.yml` and the one entry in `pr.required_checks`. It is red when any `bin/check (<leg>)` job, `web-verdict` or `revert-guard` is red. A docs-only change skips the build legs and `check` passes; a change under `web/` alone runs the `web-*` legs and no C++ leg, a C++ change no `web-*` leg.
+- `check` — the aggregate job in `.github/workflows/ci.yml` and the one entry in `pr.required_checks`. It is red when a job it needs is: `lint`, a `bin/check (<leg>)`, `macos`, `web-verdict`, `action`, `revert-guard`. A docs-only change skips the build legs; `lint` runs the docs' tests, and a red one is a red `check`; a change under `web/` alone runs the `web-*` legs and no C++ leg, a C++ change no `web-*` leg.
 - A fake green is a finding: a skipped or loosened gate, a disabled test, a budget raised to pass.
-- `bin/check` locally, exit 0. Its header lists the steps. Exit 75 means a precondition was missing (the environment, not the change); 79 is a scoped run (`bin/check <paths>`) that passed and leaves the rest to CI; any other non-zero is red.
+- `bin/check` locally, exit 0; `bin/check -h` lists the stages. Exit 75 means a precondition was missing (the environment, not the change); 79 is a scoped run (`bin/check <paths>`) that passed and leaves the rest to CI; any other non-zero is red.
 - `bin/check-public-tree`: a finding names the file and rule only; fix the file, never widen the allowlist to pass.
 - Sanitizer and `-Werror` builds are the proof for memory and UB claims; a PR that says "leak-free" without them is not proven.
 

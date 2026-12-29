@@ -3,8 +3,6 @@
 #include "lol/agent/files.hpp"
 #include "lol/agent/user_work.hpp"
 
-#include <boost/asio/use_awaitable.hpp>
-
 #include <algorithm>
 #include <format>
 #include <set>

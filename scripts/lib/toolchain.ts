@@ -22,11 +22,15 @@ export const BREW_LLVM = ['/opt/homebrew/opt/llvm@22/bin', '/opt/homebrew/opt/ll
 
 const BREW = BREW_LLVM.map((bin) => `${bin}/clang++`);
 
-/** In order of preference; a distro's plain c++ is often GCC 13, so it comes last. */
+/**
+ * In order of preference: CI's GCC, then the nearest to it, as the gate's verdict is to be CI's (a
+ * newer one is asked every night, ci.yml's gcc-16). A distro's plain c++ is often GCC 13, so it
+ * comes last. bin/lib.sh has the same list.
+ */
 const DISTRO = [
-  'g++-16',
-  'g++-15',
   'g++-14',
+  'g++-15',
+  'g++-16',
   'clang++-22',
   'clang++-21',
   'clang++-20',

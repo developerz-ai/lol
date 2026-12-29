@@ -280,8 +280,6 @@ public:
     // Its reasoning from the next request on (a follow-up's `thinking`). Between runs only.
     void use_thinking(std::optional<provider::Reasoning> thinking) { spec_.thinking = thinking; }
 
-    void set_compact_policy(CompactPolicy policy) { spec_.compact = policy; }
-
 private:
     // Wakes wait_for_news(): something was posted, or Esc.
     struct Alarm;
@@ -352,6 +350,10 @@ private:
     // would do, one step a call: ask for shorter replies, take the next model, come back later.
     // False: all of it was tried.
     boost::asio::awaitable<bool> go_on_after_cut(const provider::Error& error);
+    // The provider answered with `error`. Unset: what it did not take was mended (each way once),
+    // or the next model or another try may do, so the request is made again. Else how the turn
+    // ends.
+    boost::asio::awaitable<std::optional<TurnEnd>> after_error(const provider::Error& error);
     // What the user read of a reply that an Esc or a signal stopped, for the line that goes on from
     // it: its text alone, marked as cut.
     void keep_stopped_reply(Asked& asked);

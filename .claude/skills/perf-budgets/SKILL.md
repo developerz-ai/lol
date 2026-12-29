@@ -1,6 +1,6 @@
 ---
 name: perf-budgets
-description: "Use when a change may move startup, binary size, RSS, first-token time or a SIMD kernel, or when bench or the soak is red: measure with bench/run.sh, bin/soak and bin/mem, before and after."
+description: "Use when a change may move startup, first token, binary size, RSS or a SIMD kernel, or when bench or the soak is red: what to measure with, before and after."
 ---
 
 # Performance budgets

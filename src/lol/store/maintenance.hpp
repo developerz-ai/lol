@@ -77,8 +77,8 @@ public:
     [[nodiscard]] Result<std::string> scratchpads();
     // Deletes heavy_slots/heavy_queue rows whose pid is dead.
     [[nodiscard]] Result<std::string> heavy();
-    // wal_checkpoint(TRUNCATE), optimize; VACUUM when over 25 % free pages in a file of at least
-    // `vacuum_from` bytes, and no other lol holds a session open.
+    // wal_checkpoint(TRUNCATE), no statistics; VACUUM when over 25 % free pages in a file of at
+    // least `vacuum_from` bytes, and no other lol holds a session open.
     [[nodiscard]] Result<std::string> database();
 
 private:

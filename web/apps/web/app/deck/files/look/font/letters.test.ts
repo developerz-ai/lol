@@ -1,5 +1,6 @@
 // Which letters a font has, by tables that are written here field by field.
 import { expect, test } from '@ultimat3/testing';
+import { stopwatch } from '../../../../../test/stopwatch';
 import { isIn, runsIn } from './letters';
 import { longs, shorts } from './stand-in';
 import { cmap, map4, map12, type Placed, view } from './testing/made';
@@ -115,9 +116,9 @@ test('runs that go back over others say each letter once', () => {
   }
   // Each of these says all letters there are.
   const all = Array.from({ length: 8000 }, () => [0, 0xffff, 1] as const);
-  const before = performance.now();
+  const spent = stopwatch();
   expect(runsIn(view(cmap([3, 1, map4(...all)])))).toEqual([[0, 0xfffd]]);
-  expect(performance.now() - before).toBeLessThan(1000);
+  expect(spent()).toBeLessThan(1000);
 });
 
 test('a letter is found in its run, and none between two', () => {

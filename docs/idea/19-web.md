@@ -11,6 +11,8 @@
 
 The browser talks to the relay directly, so terminals and agent text never pass the hub. Nothing but lol and tmux is installed on a box: the relay runs its scripts over SSH and leaves no daemon.
 
+The hub runs as two pods that share one Postgres and nothing else. A session, a relay on a list and a limit are read there at each request, so what one pod is told the other knows; there is no bus between them, so nothing in the hub may need word from the other pod (a channel, a live query, a cached one). What is served from memory (built files, the public keys, the relay's installer) is counted in memory too. Without visitors the hub asks Postgres nothing by itself but a sweep an hour; the health probes do, so they are rare ([docker/README.md](../../web/docker/README.md)).
+
 ## Signing in and trust
 - GitHub, no organisations, no roles. A session lasts 90 days from its last use. The numeric GitHub id is the only identity: no mail address is asked for or stored, and the GitHub App has no permission.
 - With hCaptcha's keys, a sign-in starts with a check that somebody is a person. Its script runs in a frame without an origin, only after the press, and its hosts stand in the policy of the sign-in page alone. When hCaptcha is away or refuses our keys, sign-in goes on and the log says so: GitHub is what lets a person in. Without the keys nobody is asked.

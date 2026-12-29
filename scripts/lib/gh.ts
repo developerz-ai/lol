@@ -146,12 +146,14 @@ export interface RunRow extends RunInfo {
   readonly head: string;
   /** ISO time it was created. */
   readonly at: string;
+  /** ISO time its newest attempt began: `at`, or when somebody ran it again. */
+  readonly startedAt: string;
 }
 
 const RUN_FIELDS =
   'id: (.id | tostring), workflowId: (.workflow_id | tostring), workflow: .name, path: (.path // ""), attempt: (.run_attempt // 1), status, conclusion: (.conclusion // "")';
 const RUN_JQ = `{${RUN_FIELDS}} | @json`;
-const RUN_ROW_JQ = `{${RUN_FIELDS}, event, branch: (.head_branch // ""), head: .head_sha, at: .created_at} | @json`;
+const RUN_ROW_JQ = `{${RUN_FIELDS}, event, branch: (.head_branch // ""), head: .head_sha, at: .created_at, startedAt: (.run_started_at // .created_at)} | @json`;
 
 export interface Commit {
   readonly sha: string;

@@ -167,6 +167,8 @@ test('the local repro of a job: its bin/ci leg, or none', () => {
   expect(reproFor('bin/check (msvc)', legs, 7)).toBe('');
   expect(reproFor('revert-guard', legs, 7)).toBe('bin/ci revert-guard 7');
   expect(reproFor('lint', ['gcc-14'], 7)).toBe('bin/ci lint');
+  expect(reproFor('macos (2)', legs, 7)).toBe('bin/ci macos');
+  expect(reproFor('fuzz (1)', legs, 7)).toBe('bin/ci fuzz');
   expect(reproFor('check', legs, 7)).toBe('');
 });
 

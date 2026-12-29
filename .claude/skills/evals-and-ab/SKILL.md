@@ -1,6 +1,6 @@
 ---
 name: evals-and-ab
-description: "Use when a change to prompts/, skills/, the judge, the tool surface or the model defaults needs proof that lol got better, not worse: dry runs are free, paid runs are capped, results go under evals/results/."
+description: "Use when a change to prompts/, skills/, the judge, the tool surface or the model defaults needs proof that lol got better, not worse: free dry runs, capped paid ones."
 ---
 
 # Evals and A/B runs

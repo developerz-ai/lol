@@ -236,8 +236,9 @@ bool long_there(const PrFacts& f, TimePoint now) {
 std::string round_note(const PrFacts& f) {
     return f.review_rounds < kLastRound
                ? std::string()
-               : std::format(". {} heads were reviewed already: fix only what breaks normal use, "
-                             "answer and resolve the rest, and list it in the report",
+               : std::format(". {} heads were reviewed already: fix only what breaks normal use "
+                             "(correctness, security, data loss), answer and resolve the rest, and "
+                             "list it in the report",
                              f.review_rounds);
 }
 

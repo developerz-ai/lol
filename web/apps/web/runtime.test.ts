@@ -1,3 +1,4 @@
+import { join } from 'node:path';
 import { expect, unitTest } from '@ultimat3/testing';
 import { runtime } from './runtime';
 
@@ -15,6 +16,16 @@ unitTest('every address other programs rely on is mounted, once', () => {
   ]) {
     expect(mounted).toContain(route);
   }
+});
+
+// Each pod hears only itself: nothing carries an event or an invalidation to the other one. What
+// needs that carrier first needs NATS_URL (docs/idea/19-web.md).
+unitTest('nothing here waits for word from the other pod', async () => {
+  const manifest = await Bun.file(join(import.meta.dir, '../../x.manifest.json')).json();
+  expect(manifest.channels).toEqual([]);
+  expect(manifest.queries).toEqual([]);
+  const renders = manifest.routes.map(({ render }: { render: string }) => render);
+  expect(new Set(renders)).toEqual(new Set(['static', 'ssr']));
 });
 
 unitTest('without hCaptcha’s keys nothing stands before the sign-in and its page', () => {

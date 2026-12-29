@@ -17,6 +17,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <format>
 #include <functional>
 #include <future>
 #include <span>
@@ -253,7 +254,8 @@ TEST_CASE(
         "task bg_1 started (pgid 7); a reminder arrives when it exits\nlog",
         "still running after 600 s; moved to the background as bg_1 (pgid 7), not killed.");
     Rig r;
-    r.end(r.start("bash", {{"command", "make test"}}), said);
+    const auto began = r.start("bash", {{"command", "make test"}});
+    r.end(began, said);
     CHECK(r.checks().empty()); // nobody knows its end yet
     r.now += 90s;
     SECTION("alone") {
@@ -262,6 +264,7 @@ TEST_CASE(
         CHECK(r.checks() == Names{"make test"});
         CHECK(r.facts->checks().front().exit == 2);
         CHECK(r.facts->checks().front().took == 90s);
+        CHECK(r.facts->checks().front().call == agent::CallRef{.agent = "main", .id = began.id});
         r.write("src/a.cpp");
         CHECK(r.checks() == Names{"make test, before the last change: src/a.cpp"});
     }
@@ -614,11 +617,70 @@ TEST_CASE("app checks: the judge learns in which checkout a call ran, when it wa
              .line = "make a; make b",
              .standing = {.top = std::move(second)},
              .call = {.agent = "main", .id = std::move(second_call)}}};
-        return for_judge(checks).at(0).top;
+        Names tops;
+        for (const auto& fact : for_judge(checks)) {
+            tops.push_back(fact.top.string());
+        }
+        return tops;
     };
-    CHECK(line("/shop", "/shop") == "/shop");
-    CHECK(line("/shop", "/other").empty());
-    CHECK(line("/shop", "/shop", "c2").empty()); // of two runs, each with its own files
+    CHECK(line("/shop", "/shop") == Names{"/shop"}); // two checks of one call
+    CHECK(line("/shop", "/other") == Names{""});
+    CHECK(line("/shop", "/other", "c2") == Names{"/shop", "/other"}); // two runs
+}
+
+TEST_CASE("app checks: the judge gets a run of a line for each worktree it ran in", "[app]") {
+    // Failure first: one fact for both, the files of the one and the call of the other.
+    using Tree = agent::CheckFact::Tree;
+    Rig r;
+    std::vector<agent::CallRef> calls;
+    for (const std::string name : {"a", "b"}) {
+        const auto home = "/repo/.claude/worktrees/" + name;
+        r.trees->disk[home];
+        r.facts->on_agent("worker:" + name,
+                          "worker",
+                          agent::AgentPhase::start,
+                          "m",
+                          {".claude/worktrees/" + name});
+        const auto call =
+            r.FactsRig::start("worker:" + name, "bash", {{"command", "make test"}}, home);
+        r.FactsRig::end("worker:" + name, call, name == "a" ? "exit=2 (3 ms)" : "exit=0 (3 ms)");
+        calls.push_back({.agent = "worker:" + name, .id = call.id});
+    }
+    r.trees->put("/repo/.claude/worktrees/a/src/a.cpp", "other");
+    r.facts->look({});
+    const auto facts = for_judge(r.facts->checks());
+    REQUIRE(facts.size() == 2);
+    CHECK(facts[0].call == calls[0]);
+    CHECK(facts[0].tree == Tree::changed);
+    CHECK(facts[0].detail == "src/a.cpp");
+    CHECK(facts[0].top == "/repo/.claude/worktrees/a");
+    CHECK(facts[1].call == calls[1]);
+    CHECK(facts[1].tree == Tree::same);
+    CHECK(facts[1].top == "/repo/.claude/worktrees/b");
+}
+
+TEST_CASE("app checks: a line that stopped early the second time is two runs for the judge",
+          "[app]") {
+    // Its `make b` still stands from the first call, on the files of that one.
+    using Tree = agent::CheckFact::Tree;
+    Rig r;
+    const auto run = [&r](std::string_view codes) {
+        const auto call = r.start("bash", {{"command", "make a && make b"}});
+        r.end(call, std::format("exit=2 (3 ms)\n[exit codes: {}]", codes));
+        return agent::CallRef{.agent = "main", .id = call.id};
+    };
+    const auto first = run("make 0 && make 2");
+    r.write("src/a.cpp");
+    const auto second = run("make 2 && make -");
+    r.facts->look({});
+    const auto facts = for_judge(r.facts->checks());
+    REQUIRE(facts.size() == 2);
+    CHECK(facts[0].call == first);
+    CHECK(facts[0].tree == Tree::changed);
+    CHECK(facts[1].call == second);
+    CHECK(facts[1].tree == Tree::same);
+    CHECK(std::ranges::all_of(facts,
+                              [](const auto& fact) { return fact.command == "make a && make b"; }));
 }
 
 TEST_CASE("app checks: the judge learns which call a check is of, and that is the newest",

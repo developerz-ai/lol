@@ -1,5 +1,7 @@
 #include "lol/agent/ask.hpp"
 
+#include "lol/agent/files.hpp"
+
 #include <boost/json.hpp>
 
 #include <algorithm>
@@ -16,10 +18,6 @@ namespace {
 constexpr std::size_t kMaxQuestions = 4;
 constexpr std::size_t kMinOptions = 2;
 constexpr std::size_t kMaxOptions = 4;
-
-bool blank(std::string_view text) {
-    return text.find_first_not_of(" \t\r\n") == std::string_view::npos;
-}
 
 json::object ask_schema() {
     return json::object{
@@ -53,13 +51,13 @@ std::expected<Question, std::string> question_of(const json::value& v) {
     const auto* o = v.if_object();
     const auto* q = o == nullptr ? nullptr : o->if_contains("q");
     const auto* options = o == nullptr ? nullptr : o->if_contains("options");
-    if (q == nullptr || !q->is_string() || blank(q->get_string()) || options == nullptr ||
+    if (q == nullptr || !q->is_string() || trim(q->get_string()).empty() || options == nullptr ||
         !options->is_array()) {
         return std::unexpected(std::string{"each question needs \"q\" and \"options\""});
     }
     Question out{.text = std::string{q->get_string()}, .options = {}, .why = {}};
     for (const auto& option : options->get_array()) {
-        if (!option.is_string() || blank(option.get_string()) ||
+        if (!option.is_string() || trim(option.get_string()).empty() ||
             std::ranges::contains(out.options, std::string_view{option.get_string()})) {
             return std::unexpected(std::string{"options are different, non-empty strings"});
         }

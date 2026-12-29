@@ -6,7 +6,6 @@
 #include <algorithm>
 #include <charconv>
 #include <format>
-#include <ranges>
 
 namespace lol::agent {
 

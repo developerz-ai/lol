@@ -7,7 +7,17 @@ import { dirname, join } from 'node:path';
 import type { Runner } from './lib/exec';
 import { type FakeReply, fakeRunner, line } from './lib/fake-runner';
 import { Gh, type RunRow } from './lib/gh';
-import { type Answer, ago, type Deps, flaky, gated, RedJobs, redAttempts, state } from './state';
+import {
+  type Answer,
+  ago,
+  type Deps,
+  flaky,
+  gated,
+  passedSince,
+  RedJobs,
+  redAttempts,
+  state,
+} from './state';
 
 const NOW = Date.parse('2026-12-28T04:00:00Z');
 const hoursAgo = (h: number): string => new Date(NOW - h * 3_600_000).toISOString();
@@ -25,6 +35,7 @@ const row = (id: string, over: Partial<RunRow> = {}): RunRow => ({
   branch: `feat/${id}`,
   head: sha('b'),
   at: hoursAgo(5),
+  startedAt: over.at ?? hoursAgo(5),
   ...over,
 });
 
@@ -233,10 +244,31 @@ describe('a red nightly, and what ran since', () => {
       },
       { byHand: [byHand('41', 1)], jobs: { '41-1': all }, lacking: [sha('e')] },
       { byHand: [byHand('41', 10)], jobs: { '41-1': all } },
+      // Of before the nightly was run again, and red again.
+      {
+        nightly: [{ ...red4, attempt: 2, startedAt: hoursAgo(1) }],
+        byHand: [byHand('41', 2)],
+        logs: { '30-2': red('ui: it blinks') },
+        jobs: { '30-2': { ...all, macos: 'failure' }, '41-1': all },
+      },
       { byHand: [byHand('41', 1, { conclusion: 'cancelled' })], jobs: { '41-1': all } },
       { byHand: [byHand('41', 1, { status: 'in_progress', conclusion: '' })] },
     ];
     for (const w of none) expect((await nightlyOf(w)).lines).toEqual([]);
+  });
+
+  test('an older run by hand that was run again since counts by its newest attempt', async () => {
+    const again = byHand('41', 12, { attempt: 2, startedAt: hoursAgo(2) });
+    const between = byHand('42', 5, { conclusion: 'failure' });
+    const w = await nightlyOf({
+      byHand: [between, again],
+      jobs: { '41-2': all, '42-1': { ...all, lint: 'failure' } },
+    });
+    expect(w.lines).toEqual([
+      expect.stringMatching(
+        /passed since: a run of all its jobs, 2h ago, at eeeeeee, attempt 2 → /,
+      ),
+    ]);
   });
 
   test('GitHub does not say what ran since: that is said, and the verdict stands', async () => {
@@ -392,6 +424,47 @@ describe('red now and then', () => {
         at(row('8'), 'a: twice, lo ng'),
       ),
     ).toEqual(['2x a: twice, long 7', '1x once 5']);
+  });
+
+  // Failure first: six tests of macOS, all red in runs before the commit that mended them, stood there
+  // for a day of green nights.
+  test('not one that passed three full runs of other commits since', () => {
+    const [last] = flaky([at(row('5', { event: 'push', branch: 'main', at: hoursAgo(9) }), 'x')]);
+    const full = { event: 'workflow_dispatch', branch: 'main', head: sha('c'), at: hoursAgo(4) };
+    const passed = (...third: Partial<RunRow>[]): boolean =>
+      last !== undefined &&
+      passedSince(last, [
+        row('6', { ...full, event: 'schedule' }),
+        row('7', full),
+        ...third.map((over) => row('8', { ...full, ...over })),
+      ]);
+    expect([passed(), passed({})]).toEqual([false, true]);
+    for (const none of [
+      { head: sha('b') }, // the commit it was red on
+      { at: hoursAgo(10) },
+      { conclusion: 'failure' },
+      { event: 'push' }, // took a verdict
+      { event: 'pull_request' },
+    ])
+      expect({ none, passed: passed(none) }).toEqual({ none, passed: false });
+  });
+
+  test('an old run that is run again and fails: three passes from before that do not count', () => {
+    const again = row('5', { attempt: 2, conclusion: 'failure', at: hoursAgo(30) });
+    const old = { ...again, event: 'push', branch: 'main', startedAt: hoursAgo(1) };
+    const passes = (h: number) =>
+      ['6', '7', '8'].map((id) =>
+        row(id, { event: 'schedule', branch: 'main', head: sha('c'), at: hoursAgo(h) }),
+      );
+    const since = (h: number, ...reds: Parameters<typeof flaky>[0]) =>
+      flaky(reds).map((f) => `${f.run.id}-${f.attempt} ${passedSince(f, passes(h))}`);
+    expect(since(4, at(old, 'x', 1), at(old, 'x', 2))).toEqual(['5-2 false']);
+    expect(since(0.5, at(old, 'x', 1), at(old, 'x', 2))).toEqual(['5-2 true']);
+    // It passed when it was run again: red 30 hours ago, no later.
+    expect(since(4, at({ ...old, conclusion: 'success' }, 'x', 1))).toEqual(['5-1 true']);
+    // The newest failure is the old run's, not that of the run that was made after it.
+    const between = row('9', { event: 'push', branch: 'main', at: hoursAgo(20) });
+    expect(since(4, at(between, 'x'), at(old, 'x', 2))).toEqual(['5-2 false']);
   });
 
   test('the attempts to read: a red end, and each one that was run again', () => {

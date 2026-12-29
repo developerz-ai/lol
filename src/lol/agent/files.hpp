@@ -9,19 +9,12 @@
 
 namespace lol::agent {
 
-// Whole-file read for the small text files the agent layer loads (instructions, commands,
-// skills, status.yml). Errors carry the path and the OS reason.
-[[nodiscard]] std::expected<std::string, std::string> read_text(const std::filesystem::path& path);
-
 // At most `limit` bytes from the start of a file, and the file's full size: a bounded read for
 // content that goes into a prompt.
 struct FileHead {
     std::string text;
     std::uintmax_t size = 0;
 };
-
-[[nodiscard]] std::expected<FileHead, std::string> read_head(const std::filesystem::path& path,
-                                                             std::size_t limit);
 
 // Why a contained read did not happen: no such regular file, it resolves outside the root, or
 // the OS failed. `message` names the path and the reason.
@@ -31,7 +24,7 @@ struct ContainedError {
     std::string message;
 };
 
-// read_head for a file that must live under `root`: opened once (following symlinks), its real
+// The head of a file that must live under `root`: opened once (following symlinks), its real
 // path checked from the open descriptor, and read from that same descriptor, so a path swapped
 // after the check cannot leak anything from outside `root`.
 [[nodiscard]] std::expected<FileHead, ContainedError> read_head_inside(
@@ -48,15 +41,10 @@ create_private_unique(const std::filesystem::path& root,
                       std::string_view stem,
                       std::string_view text);
 
-// Creates parent dirs, writes to a fresh temp file beside `path` (created exclusively, so a
-// planted name or symlink is never followed), renames over it. A replaced file keeps its mode,
-// set only after the write (the temp file is 0600 until then); a new one gets 0666 minus the
-// umask.
-[[nodiscard]] std::expected<void, std::string> write_text(const std::filesystem::path& path,
-                                                          std::string_view content);
-
 // `s` without the leading and trailing characters that are in `chars`.
 [[nodiscard]] std::string_view trim_chars(std::string_view s, std::string_view chars);
+// The same without the blanks and the line ends around it.
+[[nodiscard]] std::string_view trim(std::string_view s);
 // The next `sep`-separated piece of `rest`, which moves past it; views into the caller's text.
 [[nodiscard]] std::string_view next_piece(std::string_view& rest, char sep);
 

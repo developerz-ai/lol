@@ -3,13 +3,11 @@
 #include "lol/agent/history.hpp"
 
 #include <boost/json/parse.hpp>
-#include <boost/json/serialize.hpp>
 
 #include <algorithm>
 #include <cctype>
 #include <format>
 #include <optional>
-#include <ranges>
 #include <system_error>
 #include <utility>
 

@@ -444,8 +444,8 @@ TEST_CASE("maintenance: database checkpoints and vacuums a mostly empty file", "
         f.db.exec("WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 500)"
                   " INSERT INTO junk SELECT randomblob(4096) FROM n"));
     REQUIRE(f.db.exec("DROP TABLE junk"));
-    CHECK(small.database().value() == "checkpointed, optimized, vacuumed");
-    CHECK(small.database().value() == "checkpointed, optimized");
+    CHECK(small.database().value() == "checkpointed, vacuumed");
+    CHECK(small.database().value() == "checkpointed");
 }
 
 TEST_CASE("maintenance: an unreadable repo is not a deleted one", "[store]") {
@@ -677,7 +677,7 @@ TEST_CASE("maintenance: VACUUM waits for a lol.db over 64 MiB and no other live 
         f.db.exec("WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 500)"
                   " INSERT INTO junk SELECT randomblob(4096) FROM n"));
     REQUIRE(f.db.exec("DROP TABLE junk"));
-    CHECK(f.maintenance.database().value() == "checkpointed, optimized");
+    CHECK(f.maintenance.database().value() == "checkpointed");
 
     // Any size, but a session is live in another lol: its saves would wait out the VACUUM.
     const auto id = f.session_in(f.dir.path());
@@ -698,8 +698,7 @@ TEST_CASE("maintenance: VACUUM waits for a lol.db over 64 MiB and no other live 
     ::close(ready[1]);
     REQUIRE(byte == 'y');
     Maintenance any_size{f.db, f.paths, f.clock.now(), 0};
-    CHECK(any_size.database().value() ==
-          "checkpointed, optimized (no VACUUM: another lol is live)");
+    CHECK(any_size.database().value() == "checkpointed (no VACUUM: another lol is live)");
     // This lol's own session does not count.
     const auto mine = SessionLock::acquire(f.paths.locks(), f.session_in(f.dir.path() / "x"));
     REQUIRE(mine);
@@ -714,7 +713,7 @@ TEST_CASE("maintenance: the WAL is capped, VACUUM's temp goes to a file", "[stor
         f.db.exec("WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 500)"
                   " INSERT INTO junk SELECT randomblob(4096) FROM n"));
     REQUIRE(f.db.exec("DROP TABLE junk"));
-    CHECK(any_size.database().value() == "checkpointed, optimized, vacuumed");
+    CHECK(any_size.database().value() == "checkpointed, vacuumed");
     // Checkpointed after the VACUUM: the WAL it wrote is gone, and temp_store is back to RAM.
     std::error_code ec;
     CHECK(fs::file_size(fs::path(f.paths.db().string() + "-wal"), ec) == 0);

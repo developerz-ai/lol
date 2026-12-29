@@ -1,9 +1,9 @@
 #include "lol/agent/loop.hpp"
 
+#include "lol/agent/command_log.hpp"
 #include "lol/agent/failover.hpp"
 #include "lol/agent/files.hpp"
 #include "lol/agent/history.hpp"
-#include "lol/agent/judge.hpp"
 #include "lol/agent/repeat.hpp"
 #include "lol/agent/toolset.hpp"
 #include "lol/guards/guards.hpp"
@@ -169,11 +169,6 @@ std::size_t line_count(std::string_view text) {
     return static_cast<std::size_t>(std::ranges::count(text, '\n')) + (text.empty() ? 0 : 1);
 }
 
-// The request did not fit the model's window, whether or not the provider said how big it is.
-bool overflowed(const provider::Error& error) {
-    return provider::is_context_overflow(error);
-}
-
 // How providers answer a picture sent to a model that takes none. A 404 is also a model that is
 // gone or away for a moment, so that one has to name pictures.
 bool may_refuse_images(const provider::Error& error) {
@@ -277,14 +272,6 @@ std::string_view ran_as(const provider::ToolCall& call, const CallOutcome& outco
     return outcome.tool.empty() ? std::string_view(call.name) : std::string_view(outcome.tool);
 }
 
-std::string in_one(const std::vector<std::string>& lines) {
-    std::string text;
-    for (const auto& line : lines) {
-        text += text.empty() ? line : "\n" + line;
-    }
-    return text;
-}
-
 // Text on the message a request ends with: the next tool result, or the user turn.
 void tell(provider::Messages& history, const std::string& text) {
     if (history.empty() || history.back().role == provider::Role::assistant) {
@@ -305,6 +292,8 @@ std::uint64_t call_fingerprint(const provider::ToolCall& call, std::pmr::memory_
     text += call.raw_args; // unparsed arguments: two different broken calls are two calls
     return fnv1a(text);
 }
+
+namespace {
 
 // What follows a call of one of `defs` that `text` starts with as mere text, seen from models that
 // call tools well otherwise: its arguments (`{"command": …}` and then the report), or the whole of
@@ -387,6 +376,8 @@ bool only_looks(const provider::ToolCall& call) {
     }
     return looks;
 }
+
+} // namespace
 
 std::int64_t reply_room(const ModelLimits& limits, std::int64_t wanted) {
     if (limits.max_output > 0) {
@@ -854,7 +845,7 @@ asio::awaitable<void> Agent::begin_step() {
         notes.push_back(std::move(*note));
     }
     if (!notes.empty()) {
-        tell(history_, in_one(notes));
+        tell(history_, join(notes, "\n"));
     }
 }
 
@@ -1531,7 +1522,7 @@ asio::awaitable<bool> Agent::news(Since since, std::optional<std::chrono::millis
 asio::awaitable<bool> Agent::take_news(Since since, std::chrono::steady_clock::time_point until) {
     const auto news = co_await wait_for_news(Hold::all, since, until);
     if (!news.empty()) {
-        add_user_text(history_, in_one(news));
+        add_user_text(history_, join(news, "\n"));
     }
     co_return !news.empty();
 }
@@ -1542,7 +1533,7 @@ asio::awaitable<bool> Agent::take_landed(std::function<void()> waits) {
     const bool came = !news.empty();
     std::ranges::move(news, std::back_inserter(later));
     if (!later.empty()) {
-        tell(history_, in_one(later));
+        tell(history_, join(later, "\n"));
     }
     co_return came;
 }
@@ -1605,7 +1596,7 @@ asio::awaitable<std::optional<TurnEnd>> Agent::end_turn(std::string said, Report
     const bool over = mail.empty();
     std::ranges::move(mail, std::back_inserter(later));
     if (!later.empty()) {
-        tell(history_, in_one(later));
+        tell(history_, join(later, "\n"));
     }
     if (over) {
         co_return TurnEnd{cancelled_ ? TurnEnd::Status::cancelled : TurnEnd::Status::end_turn,
@@ -1645,17 +1636,19 @@ asio::awaitable<Agent::Asked> Agent::ask_model(provider::Request& req) {
             ++model_index_;
         }
     };
+    const std::size_t content_failover =
+        spec_.content_failover > offset ? spec_.content_failover - offset : 0;
     try {
-        out.reply = co_await asio::co_spawn(
-            strand_,
-            stream_through(services_.model,
-                           req,
-                           sink,
-                           std::move(models),
-                           &out.model,
-                           switched,
-                           spec_.content_failover > offset ? spec_.content_failover - offset : 0),
-            asio::bind_cancellation_slot(sig->slot(), asio::use_awaitable));
+        out.reply =
+            co_await asio::co_spawn(strand_,
+                                    stream_through(services_.model,
+                                                   req,
+                                                   sink,
+                                                   std::move(models),
+                                                   &out.model,
+                                                   switched,
+                                                   content_failover),
+                                    asio::bind_cancellation_slot(sig->slot(), asio::use_awaitable));
     } catch (const std::exception& e) {
         out.threw = e.what(); // Esc aborts the stream by throwing operation_aborted
     }
@@ -1715,9 +1708,71 @@ asio::awaitable<bool> Agent::go_on_after_cut(const provider::Error& error) {
         (void)co_await alarm_->timer.async_wait(asio::as_tuple(asio::use_awaitable));
     }
     if (const auto mail = collect_mail(); !mail.empty()) {
-        tell(history_, in_one(mail));
+        tell(history_, join(mail, "\n"));
     }
     co_return true;
+}
+
+asio::awaitable<std::optional<TurnEnd>> Agent::after_error(const provider::Error& error) {
+    const bool overflow = provider::is_context_overflow(error); // the pictures are not to blame
+    const bool refused = provider::refuses_content(error);
+    if (refused && !std::exchange(content_left_out_, true) &&
+        leave_out_last_output(history_, provider::describe(error))) {
+        if (error.output_started) {
+            services_.observer.on_restart(spec_.name);
+        }
+        services_.observer.on_notice(std::format("{}: {}; going on without the last tool output",
+                                                 spec_.name,
+                                                 provider::describe(error)));
+        co_return std::nullopt;
+    }
+    // A picture the provider named is the one at fault: only its message's go. A refusal
+    // that names none, from a model not known to see, is pictures as such.
+    const bool again =
+        !overflow && !refused &&
+        ((names_an_image(error) && drop_refused_images(history_, error)) ||
+         (may_refuse_images(error) && limits_.images != true && drop_images(history_, kNoImages)));
+    if (overflow && spec_.compact.mode == CompactPolicy::Mode::off) {
+        // The user turned compaction off: say what to do, not what the provider said.
+        co_return TurnEnd{TurnEnd::Status::failed, std::string(kContextFull)};
+    }
+    if (overflow && ++overflows_ <= kOverflowTries && services_.compactor != nullptr) {
+        co_return co_await compact_for_request(Why::overflow);
+    }
+    // Signed thinking replayed behind bytes lol rewrote: without it the request is
+    // whole, once. Nothing left to strip means the refusal was about something else.
+    if (provider::refuses_thinking(error) && !std::exchange(thinking_retried_, true) &&
+        strip_all_thinking(history_) > 0) {
+        co_return std::nullopt;
+    }
+    if (again) {
+        co_return std::nullopt;
+    }
+    const bool cut = provider::is_cut_off(error);
+    if (cut && co_await go_on_after_cut(error)) {
+        co_return std::nullopt;
+    }
+    auto why = failure_of(error, "provider error: ");
+    if (cut) {
+        why.message += std::format(
+            ". lol asked again{} for {}. What was done stands",
+            reply_limit_ > 0 ? ", also for shorter replies," : "",
+            std::chrono::ceil<std::chrono::minutes>(std::accumulate(
+                spec_.cut_waits.begin(), spec_.cut_waits.end(), std::chrono::milliseconds{})));
+        if (spec_.role == "main") {
+            why.message += std::format(": {}, after `/model` with another model", spec_.go_on);
+        }
+    }
+    if (error.back_at && spec_.role != "main") {
+        why.message += ". Give its work to another model: `task {model}`, or `set_models` "
+                       "for all that come";
+    }
+    if (refused && spec_.role == "main") {
+        why.message += std::format(
+            ". It is not your key or your credit: {}, after `/model` with another model",
+            spec_.go_on);
+    }
+    co_return TurnEnd{TurnEnd::Status::failed, std::move(why.message), why.cause};
 }
 
 void Agent::keep_stopped_reply(Asked& asked) {
@@ -1808,78 +1863,11 @@ asio::awaitable<TurnEnd> Agent::take_turns(Report& report) {
         }
         auto& reply = *asked.reply;
         if (!reply) {
-            // Neither is the end of the run the first time; asking again is not another turn.
-            const bool overflow = overflowed(reply.error()); // the pictures are not to blame
-            const bool refused = provider::refuses_content(reply.error());
-            if (refused && !std::exchange(content_left_out_, true) &&
-                leave_out_last_output(history_, provider::describe(reply.error()))) {
-                if (reply.error().output_started) {
-                    services_.observer.on_restart(spec_.name);
-                }
-                services_.observer.on_notice(
-                    std::format("{}: {}; going on without the last tool output",
-                                spec_.name,
-                                provider::describe(reply.error())));
-                --turns_;
-                continue;
+            if (auto end = co_await after_error(reply.error())) {
+                co_return std::move(*end);
             }
-            // A picture the provider named is the one at fault: only its message's go. A refusal
-            // that names none, from a model not known to see, is pictures as such.
-            const bool again =
-                !overflow && !refused &&
-                ((names_an_image(reply.error()) && drop_refused_images(history_, reply.error())) ||
-                 (may_refuse_images(reply.error()) && limits_.images != true &&
-                  drop_images(history_, kNoImages)));
-            if (overflow && spec_.compact.mode == CompactPolicy::Mode::off) {
-                // The user turned compaction off: say what to do, not what the provider said.
-                co_return TurnEnd{TurnEnd::Status::failed, std::string(kContextFull)};
-            }
-            if (overflow && ++overflows_ <= kOverflowTries && services_.compactor != nullptr) {
-                if (auto end = co_await compact_for_request(Why::overflow)) {
-                    co_return cancelled_ ? esc() : std::move(*end);
-                }
-                --turns_;
-                continue;
-            }
-            // Signed thinking replayed behind bytes lol rewrote: without it the request is
-            // whole, once. Nothing left to strip means the refusal was about something else.
-            if (provider::refuses_thinking(reply.error()) &&
-                !std::exchange(thinking_retried_, true) && strip_all_thinking(history_) > 0) {
-                --turns_;
-                continue;
-            }
-            if (again) {
-                --turns_;
-                continue;
-            }
-            const bool cut = provider::is_cut_off(reply.error());
-            if (cut && co_await go_on_after_cut(reply.error())) {
-                --turns_;
-                continue;
-            }
-            auto why = failure_of(reply.error(), "provider error: ");
-            if (cut) {
-                why.message += std::format(". lol asked again{} for {}. What was done stands",
-                                           reply_limit_ > 0 ? ", also for shorter replies," : "",
-                                           std::chrono::ceil<std::chrono::minutes>(
-                                               std::accumulate(spec_.cut_waits.begin(),
-                                                               spec_.cut_waits.end(),
-                                                               std::chrono::milliseconds{})));
-                if (spec_.role == "main") {
-                    why.message +=
-                        std::format(": {}, after `/model` with another model", spec_.go_on);
-                }
-            }
-            if (reply.error().back_at && spec_.role != "main") {
-                why.message += ". Give its work to another model: `task {model}`, or `set_models` "
-                               "for all that come";
-            }
-            if (refused && spec_.role == "main") {
-                why.message += std::format(
-                    ". It is not your key or your credit: {}, after `/model` with another model",
-                    spec_.go_on);
-            }
-            co_return TurnEnd{TurnEnd::Status::failed, std::move(why.message), why.cause};
+            --turns_; // asking again is not another turn
+            continue;
         }
         overflows_ = 0;
         cut_waits_ = 0;
@@ -2018,7 +2006,7 @@ asio::awaitable<TurnEnd> Agent::take_turns(Report& report) {
         if (!mail.empty() || !typed.empty()) {
             looks_ = 0; // a look at what the news says is work
         }
-        auto joined = in_one(reminders);
+        auto joined = join(reminders, "\n");
         if (joined.size() > kReminderReserve) {
             // Mail is never dropped: past its share of the step it is saved and pointed at.
             auto saved = spill(std::format("{}-reminders", safe_name(spec_.name)), joined);
@@ -2073,7 +2061,7 @@ asio::awaitable<TurnEnd> Agent::take_turns(Report& report) {
             append_to_last_result(results, joined);
         }
         if (!typed.empty()) {
-            append_to_last_result(results, in_one(typed));
+            append_to_last_result(results, join(typed, "\n"));
         }
         history_.push_back(std::move(results));
         services_.observer.on_exchange(spec_.name, history_);

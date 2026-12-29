@@ -427,7 +427,6 @@ TEST_CASE("agent: compacts before the request that would not fit, and /compact n
             REQUIRE(compacted);
             CHECK(c.requests().size() == first_pass + 1);
             CHECK(text_of(agent.history().front()).find("gap A") != std::string::npos);
-            agent.set_compact_policy(*CompactPolicy::parse("off"));
             co_await agent.run("again");
             CHECK(c.requests().size() == first_pass + 1);
         }(ex, model, cheap, tools, obs, dir, pins);

@@ -1304,7 +1304,8 @@ asio::awaitable<std::expected<std::optional<std::filesystem::path>, std::string>
 repository_of(const search::GrepQuery& q, const Ctx& ctx) {
     std::error_code ec;
     const bool is_dir = std::filesystem::is_directory(q.root, ec);
-    co_return co_await gitq::toplevel(is_dir ? q.root : q.root.parent_path(), ctx);
+    auto dir = is_dir ? q.root : q.root.parent_path();
+    co_return co_await gitq::toplevel(std::move(dir), ctx);
 }
 
 // The symbol index of the tree the search runs in, brought up to date: in a repo, tracked files by

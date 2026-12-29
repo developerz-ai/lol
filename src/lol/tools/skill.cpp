@@ -100,8 +100,8 @@ Tool skill_tool() {
     return Tool{
         .name = "skill",
         .description =
-            "Load a skill's full instructions by name (the skills index in the system prompt lists "
-            "name + one line each). Load it when its trigger matches the task, then follow it.",
+            "Load a skill's full instructions by name. Load it when its trigger matches the task, "
+            "then follow it.",
         .schema = schema(R"({
             "type": "object",
             "properties": {

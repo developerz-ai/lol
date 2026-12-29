@@ -1,3 +1,4 @@
+#include "lol/agent/brief.hpp"
 #include "lol/agent/report.hpp"
 #include "lol/embedded.hpp"
 
@@ -97,7 +98,6 @@ TEST_CASE("embed: the prompts carry the big-vague-ask and ignore-hygiene rules",
     contains("skills/hygiene/SKILL.md", "Anything this run didn't make is the user's");
     contains("prompts/compact.md", "## Slices");
     contains("prompts/subagent.md", "Status:     done | partial | blocked");
-    contains("skills/hygiene/SKILL.md", "`git rev-parse --git-path info/exclude`");
     contains("prompts/compact.md", "`<redacted>`");
     // The owner's own words.
     contains("prompts/system.md",
@@ -179,11 +179,9 @@ TEST_CASE("embed: the prompts carry the PR-program rules", "[embed]") {
     contains("skills/pr-land/SKILL.md", "50 at most, the rest in a second call");
     contains("skills/pr-land/SKILL.md", "shows it once and then goes through");
     contains("skills/pr-land/SKILL.md", "a busy one is told to do it itself");
-    contains("skills/hive/SKILL.md", "a busy one is told to do it itself");
     contains("skills/hive/SKILL.md", "Two to four can be live at once");
     contains("prompts/plan.md", "you can write only under `docs/plans/`");
     contains("prompts/system.md", "answer every review comment in a line or two and resolve it");
-    contains("skills/hive/SKILL.md", "sequential ones stay in this checkout");
 }
 
 // Signal, not noise (thesis Principle 2): the dev reads for two seconds and tokens cost dollars, so
@@ -286,7 +284,7 @@ TEST_CASE("embed: the prompts carry the boss-and-workers hive rules", "[embed]")
     // workflow named in words is loaded with `skill` (it falls back to prompts/commands/).
     contains("prompts/system.md", "The user's words choose the way, wherever they stand");
     contains("prompts/system.md", "→ `skill <name>` loads that workflow");
-    contains("prompts/system.md", "\"with 4 agents\" → that hive width");
+    contains("prompts/system.md", "else the width the user (\"with 4 agents\")");
     contains("prompts/commands/goal.md", "\"fully\" → all of it, merged, no short path");
     contains("prompts/commands/feature.md", "at the hive's default width (§ Subagents");
     contains("prompts/commands/planx.md", "Finders at the hive's default width (§ Subagents");
@@ -309,7 +307,6 @@ TEST_CASE("embed: the prompts carry the boss-and-workers hive rules", "[embed]")
     contains("prompts/system.md", "**Dispatch** every ready slice in one response");
     contains("prompts/system.md", "lol queues what the machine cannot run yet");
     contains("prompts/system.md", "No named slice is left undispatched at the end");
-    contains("skills/hive/SKILL.md", "**Dispatch** every ready slice in one response");
     for (const auto* file : {"prompts/system.md", "skills/hive/SKILL.md"}) {
         lacks(file, "free slots");
         lacks(file, "reserve");
@@ -319,14 +316,57 @@ TEST_CASE("embed: the prompts carry the boss-and-workers hive rules", "[embed]")
     contains("prompts/judge.md", "what owes it");
     contains("prompts/system.md", "**Check** each report against its done-when");
     contains("prompts/subagent.md", "You are a worker: the brief is the intent");
-    contains("prompts/subagent.md", "Only main spawns agents");
     // One home per rule: /feature points at the hive section and skill instead of repeating it.
     contains("prompts/commands/feature.md", "its seat tables are the briefs");
     contains("skills/hive/SKILL.md", "Every seat runs `background: true`");
-    contains("skills/hive/SKILL.md", "never a second worker on its files");
     contains("skills/hive/SKILL.md", "the user gets one line back saying which");
-    contains("skills/hive/SKILL.md", "objective, why, done-when, file set");
     contains("prompts/commands/planx.md", "Mark the critical path");
+}
+
+// A skill is read by whoever loads it, and a member has prompts/subagent.md, not main's prompt: a
+// skill in a member's index that points there sends it to a rule it cannot see (`root-cause` did).
+TEST_CASE("embed: a skill that a member may load points at no prompt of main's", "[embed]") {
+    std::size_t for_members = 0;
+    for (const auto& entry : lol::embedded::all()) {
+        if (!entry.path.starts_with("skills/")) {
+            continue;
+        }
+        const auto dir = entry.path.substr(std::string_view{"skills/"}.size());
+        const std::array skill{
+            lol::agent::imports::SkillDef{.name = std::string{dir.substr(0, dir.find('/'))},
+                                          .description = {},
+                                          .path = {},
+                                          .builtin = true}};
+        if (lol::agent::member_skills(skill, false).empty()) {
+            continue;
+        }
+        ++for_members;
+        INFO(entry.path);
+        CHECK_FALSE(entry.content.contains("system prompt"));
+        CHECK_FALSE(entry.content.contains("§"));
+    }
+    CHECK(for_members > 0);
+}
+
+// Where a skill said other than the system prompt, a tool or lol itself, the model had to choose.
+TEST_CASE("embed: no skill says other than the rest of what the model reads", "[embed]") {
+    const auto skill = [](std::string_view name) {
+        return lol::embedded::get(std::format("skills/{}/SKILL.md", name)).value_or("");
+    };
+    // The suite or job is looped, never the one suspect (system.md § Root cause).
+    CHECK(skill("root-cause").contains("loop what goes red, the whole suite or job"));
+    // lol hides its own state from git (app/worktree.cpp); no agent edits the exclude file for it.
+    CHECK_FALSE(skill("hygiene").contains("info/exclude"));
+    CHECK(skill("hygiene").contains("lol hides its own state"));
+    // bash keeps the whole output and shows its error lines. Sent to a file they are gone, and
+    // `Ran: bin/check` of a worker is not accepted: a redirected line backs no claim.
+    CHECK_FALSE(skill("verify").contains(".log"));
+    // The status itself says what to do beside a re-run: wait, or fix what the change can have
+    // caused (tools/forge/status.cpp). `failing` alone does not send anyone to fix.
+    CHECK_FALSE(skill("pr-land").contains("before you change anything"));
+    CHECK(skill("pr-land").contains("`failing` → wait if the status says so"));
+    // Reviewers are staffed by lol, of another family than the author (agent/staff.cpp).
+    CHECK_FALSE(skill("review").contains("different model"));
 }
 
 // Strong models aimed at products people use (plan 2026/12/20/101, 04): the opening keeps the

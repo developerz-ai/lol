@@ -1,7 +1,9 @@
 #include "lol/agent/staff.hpp"
 
 #include "lol/agent/context.hpp"
+#include "lol/agent/history.hpp"
 #include "lol/config/host_order.hpp"
+#include "lol/provider/json_util.hpp"
 
 #include <boost/json.hpp>
 
@@ -41,11 +43,6 @@ boost::json::object set_models_schema() {
     };
 }
 
-std::string_view text_at(const boost::json::object& args, std::string_view key) {
-    const auto* v = args.if_contains(key);
-    return v != nullptr && v->is_string() ? std::string_view(v->get_string()) : std::string_view{};
-}
-
 std::string short_name(std::string_view id) {
     auto slash = id.rfind('/');
     return std::string(slash == std::string_view::npos ? id : id.substr(slash + 1));
@@ -60,10 +57,7 @@ std::string shown(const Lineup& lineup) {
 
 // `a, b then c`: the lineup as the user would say it.
 std::string listed(const Lineup& lineup) {
-    std::string out;
-    for (const auto& m : lineup.mix) {
-        out += out.empty() ? m : ", " + m;
-    }
+    auto out = join(lineup.mix, ", ");
     for (const auto& m : lineup.fallbacks) {
         out += " then " + m;
     }
@@ -683,19 +677,19 @@ void StaffBoard::put(Words& words, std::string_view role, const Lineup& lineup) 
 }
 
 std::expected<std::string, std::string> StaffBoard::apply(const boost::json::object& args) {
-    const auto role = text_at(args, "role");
+    const auto role = provider::json::string_at(args, "role");
     if (role != "all" && role != "main" && !std::ranges::contains(kRoles, role)) {
         return std::unexpected(std::format(
             "unknown role \"{}\"; roles: all, main, plan, worker, explore, judge, compact", role));
     }
-    auto until = text_at(args, "until");
+    auto until = provider::json::string_at(args, "until");
     if (until.empty()) {
         until = role == "main" ? "exit" : "command"; // main cannot change within a command
     }
     if (until != "command" && until != "exit" && until != "always") {
         return std::unexpected("until must be command, exit or always");
     }
-    const auto names = lineup_words(text_at(args, "model"));
+    const auto names = lineup_words(provider::json::string_at(args, "model"));
     if (names.empty()) {
         return std::unexpected("model must name a model");
     }
@@ -835,7 +829,7 @@ LocalTool StaffBoard::tool() {
 }
 
 boost::asio::awaitable<CallOutcome> StaffBoard::answer(provider::ToolCall call) {
-    co_await read_lists_for(std::string{text_at(call.args, "model")});
+    co_await read_lists_for(std::string{provider::json::string_at(call.args, "model")});
     auto r = apply(call.args);
     co_return r ? CallOutcome{provider::ToolResult{call.id, *r}}
                 : CallOutcome{provider::ToolResult{call.id, r.error(), true}};
