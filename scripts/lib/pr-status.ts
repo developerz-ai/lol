@@ -7,13 +7,7 @@ import type { DzReview } from './dz';
 import type { Check, FailedJob, PrView } from './gh';
 
 export type Verdict =
-  | 'green'
-  | 'pending'
-  | 'failing'
-  | 'infra'
-  | 'threads'
-  | 'unmergeable'
-  | 'stalled';
+  'green' | 'pending' | 'failing' | 'infra' | 'threads' | 'unmergeable' | 'stalled';
 
 export interface PrFacts {
   readonly pr: PrView;
