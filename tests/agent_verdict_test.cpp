@@ -344,9 +344,7 @@ TEST_CASE("verdict: a check that the run broke is no wish, whoever asked for its
     // Failure first: named as a gap, and its item in the same reply as one that nobody asked for,
     // a red check was let go at once, and the run was done.
     Evidence evidence;
-    evidence.commands = {
-        {.agent = "main", .command = "./check.sh", .exit_code = 1, .seq = 2},
-        {.agent = "main", .command = "npx playwright test", .exit_code = 1, .seq = 3}};
+    evidence.commands = {{.agent = "main", .command = "./check.sh", .exit_code = 1, .seq = 2}};
     evidence.checks = {{.command = "./check.sh", .broken = {"./check.sh"}}};
     const auto says = [&](const boost::json::value& asked, const std::string& gap) {
         const boost::json::object of{{"item", 1}, {"asked", asked}, {"call", 0}};
@@ -363,10 +361,62 @@ TEST_CASE("verdict: a check that the run broke is no wish, whoever asked for its
     }
     evidence.checks = {{.command = "./check.sh"}}; // red before the run began
     CHECK(says("", "item 1: #2 exits 1").met);
-    // One that is red for lack of a browser stays red, whatever the run does.
-    evidence.no_browser = true;
-    evidence.checks = {{.command = "npx playwright test", .broken = {"npx playwright test"}}};
-    CHECK(says("", "item 1: #3 exits 1: install a browser").met);
+}
+
+TEST_CASE("verdict: a red check is let go with a look only when a browser is what it lacks",
+          "[agent][judge]") {
+    // Failure first: a gap that also asked for a screenshot took the red check beside it along.
+    const auto lets_go = [](std::string command,
+                            std::vector<std::string> broken,
+                            std::string_view printed,
+                            const std::string& gap) {
+        auto evidence = known(true);
+        evidence.commands = {{.agent = "main",
+                              .command = command,
+                              .exit_code = 1,
+                              .output = std::string(printed),
+                              .seq = 2,
+                              .id = "c"}};
+        evidence.checks = {{.command = std::move(command),
+                            .broken = std::move(broken),
+                            .call = {.agent = "main", .id = "c"}}};
+        return held("a page with the totals", {"it works"}, {item(1, "", 0)}, {gap}, evidence).met;
+    };
+    const std::string both = "item 1: #2 exits 1 and take a screenshot";
+    CHECK_FALSE(lets_go("./check.sh", {"./check.sh"}, "2 failed: test_total", both));
+    CHECK_FALSE(lets_go("npm test", {"npm test"}, "browserslist: caniuse-lite is old", both));
+    CHECK(lets_go("./check.sh", {}, "2 failed: test_total", both)); // red before the run
+
+    // As Playwright and Puppeteer say it, also where the gap asks for no look: no round makes it
+    // green. Of many tests only the list of those that failed is left of the output.
+    const std::string_view playwright = "║ Please run the following command to download new "
+                                        "browsers: ║\n║     npx playwright install";
+    const std::string_view puppeteer =
+        "Error: Could not find Chrome (ver. 131.0.6778.204). This can occur if either\n 1. you did "
+        "not perform an installation before running the script (e.g. `npx puppeteer browsers "
+        "install chrome`) or";
+    const std::string_view many = "    tests/a7.spec.js:2:1 › page 7 shows the totals ───\n"
+                                  "    tests/a8.spec.js:2:1 › page 8 shows the totals ───\n";
+    const std::string plain = "item 1: #2 exits 1";
+    for (const auto& gap : {both, plain}) {
+        CHECK(lets_go("npm run e2e", {"npm run e2e"}, playwright, gap));
+        CHECK(lets_go("npm run e2e", {"npm run e2e"}, puppeteer, gap));
+        CHECK(lets_go("npx playwright test", {"npx playwright test"}, many, gap));
+        // It has a browser of its own: one test passed. Or it never came to a test.
+        CHECK_FALSE(lets_go("npx playwright test",
+                            {"npx playwright test"},
+                            std::string(many) + "  1 passed (2.1s)",
+                            gap));
+        CHECK_FALSE(lets_go("npx playwright test",
+                            {"npx playwright test"},
+                            "Error: Timed out waiting 60000ms from config.webServer.",
+                            gap));
+        // Another check of the line is red as well.
+        CHECK_FALSE(lets_go("npx playwright test; make lint",
+                            {"npx playwright test", "make lint"},
+                            playwright,
+                            gap));
+    }
 }
 
 TEST_CASE("verdict: the user's data is owed back, whatever its file is called", "[agent][judge]") {

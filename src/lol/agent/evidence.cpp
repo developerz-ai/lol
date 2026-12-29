@@ -211,19 +211,25 @@ namespace {
 
 // Per call the fact about it, if any. A fact is about its own run alone: another of the same line
 // may be of another worktree. What it says is not shown as current beside a newer run of the line
-// of which nothing is known, as of one that went to the background.
+// of which nothing is known, as of one that is at work in the background: it has none before it
+// ends.
 std::vector<const CheckFact*> trees_of(const std::vector<CommandRecord>& calls,
                                        const std::vector<CheckFact>& checks) {
     std::vector<const CheckFact*> out(calls.size(), nullptr);
     for (const auto& check : checks) {
         const auto line = shown_call("bash", check.command);
-        for (std::size_t i = calls.size(); i-- > 0;) {
+        std::vector<std::size_t> own;
+        for (std::size_t i = 0; i < calls.size(); ++i) {
             const auto& call = calls[i];
-            if (call.tool == "bash" && call.command == line &&
+            if (call.tool.starts_with("bash") && call.command == line &&
                 CallRef{.agent = call.agent, .id = call.id} == check.call) {
-                out[i] = &check;
-                break;
+                own.push_back(i);
             }
+        }
+        // Several, where a provider counts its ids anew in each reply: the newest that ended is
+        // meant, and of one in the background that is not known.
+        if (own.size() == 1 || (!own.empty() && calls[own.back()].tool == "bash")) {
+            out[own.back()] = &check;
         }
     }
     std::set<std::string_view> unknown; // the lines of such newer runs

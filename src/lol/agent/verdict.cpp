@@ -281,9 +281,20 @@ bool names_data(std::string_view gap, std::string_view data) {
     });
 }
 
+// Did this run fail for want of a browser? Playwright and Puppeteer say so. Of a Playwright run
+// with many tests only the end is kept, the list of those that failed: with none that passed it
+// counts.
+bool lacks_browser(const CommandRecord& run) {
+    const auto text = folded(run.output);
+    return text.contains("playwright install") || text.contains("puppeteer browsers install") ||
+           (folded(run.command).contains("playwright test") && text.contains(" › ") &&
+            !text.contains(" passed"));
+}
+
 // A check that failed on what the run had changed: by the `#n` of a run of its line, whoever's, as
 // one gap too many costs a round and one too few ends a run on a red check; or in backticks, as
-// `make` is also a word: the whole line, or the check alone. `gap` folded.
+// `make` is also a word: the whole line, or the check alone. Not one that is red for want of a
+// browser where there is none: no round makes it green. `gap` folded.
 bool names_broken_check(std::string_view gap, const Evidence& evidence) {
     const auto quoted = [gap](std::string_view command) {
         return gap.contains(std::format("`{}`", folded(command)));
@@ -299,10 +310,19 @@ bool names_broken_check(std::string_view gap, const Evidence& evidence) {
             return false;
         }
         const auto line = shown_call("bash", check.command);
-        return quoted(line) || std::ranges::any_of(check.broken, quoted) ||
-               std::ranges::any_of(evidence.commands, [&](const CommandRecord& call) {
-                   return call.tool.starts_with("bash") && call.command == line && numbered(call);
-               });
+        const auto any_run = [&](const auto& is) {
+            return std::ranges::any_of(evidence.commands, [&](const CommandRecord& call) {
+                return call.tool.starts_with("bash") && call.command == line && is(call);
+            });
+        };
+        const auto own_lacks_browser = [&check](const CommandRecord& call) {
+            return CallRef{.agent = call.agent, .id = call.id} == check.call && lacks_browser(call);
+        };
+        // Of two checks on the line the output does not say which one lacks it.
+        if (evidence.no_browser && check.broken.size() == 1 && any_run(own_lacks_browser)) {
+            return false;
+        }
+        return quoted(line) || std::ranges::any_of(check.broken, quoted) || any_run(numbered);
     });
 }
 
@@ -335,7 +355,7 @@ Verdict without_wishes(Verdict verdict,
     // (`round 2: <gap>`). Named again it is not worth another round, unless the user's words ask
     // for it; a judge that never copies those does not tell. Below, two kinds go at once: what the
     // judge itself calls a wish, and a look for which there is no browser. A check the run broke is
-    // neither a wish nor old news.
+    // none of these, also where a gap asks for a look beside it.
     // Read once, not for each gap: a run of days has sent hundreds back.
     struct Sent {
         std::size_t item = 0;
@@ -384,9 +404,8 @@ Verdict without_wishes(Verdict verdict,
         const bool wish = std::ranges::contains(verdict.wishes, opening.item);
         const bool look = evidence.no_browser &&
                           asks_for_a_look(std::string_view(text).substr(opening.size), goal_words);
-        const bool goes =
-            gap != kNoGapNamed && !names_data(text, data) &&
-            (look || ((wish || heard(opening, text)) && !names_broken_check(text, evidence)));
+        const bool goes = gap != kNoGapNamed && (look || wish || heard(opening, text)) &&
+                          !names_data(text, data) && !names_broken_check(text, evidence);
         if (goes) {
             drop(opening, beyond(opening, gap));
         } else {

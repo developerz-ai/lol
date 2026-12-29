@@ -70,7 +70,7 @@ struct Verdict {
 // not have; and what was sent back once and no words of the user ask for. With no gap left the goal
 // is met, unless there is something to wait for, or an item the user asked for has no proof: then
 // that is the gap. A data file of the user's that changed is always one, and so is a check that the
-// run broke, but for a look with that browser.
+// run broke, unless that browser is all it lacks.
 [[nodiscard]] Verdict without_wishes(Verdict verdict,
                                      std::string_view goal,
                                      const std::vector<std::string>& done_when,

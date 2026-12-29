@@ -341,6 +341,12 @@ TEST_CASE("evidence: what is known of a check's files is on the row of its own r
     CHECK(marks(behind, {of("main", "1", Tree::same)}) == Marks{"", ""});
     CHECK(marks(behind, {of("main", "1", Tree::changed)}) == Marks{old, ""});
     CHECK(marks({behind[1], behind[0]}, {of("main", "1", Tree::same)}) == Marks{"", now});
+    // Once that one has ended there is a fact of it, by the call that began it. Failure first: it
+    // was on no row, and the run counted as one of which nothing is known.
+    CHECK(marks(behind, {of("main", "2", Tree::same)}) == Marks{"", now});
+    CHECK(marks(behind, {of("main", "2", Tree::changed)}) == Marks{"", old});
+    CHECK(marks(behind, {of("main", "1", Tree::same), of("main", "2", Tree::same)}) ==
+          Marks{now, now});
 
     // Its run is not listed, or nobody knows which one it is: no other row speaks for it.
     CHECK(marks(two, {of("main", "9", Tree::same)}) == Marks{"", ""});
@@ -348,6 +354,10 @@ TEST_CASE("evidence: what is known of a check's files is on the row of its own r
     // An id that a provider counts anew in each reply.
     CHECK(marks({ran("main", "1"), ran("main", "1")}, {of("main", "1", Tree::same)}) ==
           Marks{"", now});
+    // Then the fact may be of the older one, with the newer still at work in the background.
+    const auto alike = ran("main", "1", "bash (no exit code)");
+    CHECK(marks({ran("main", "1"), alike}, {of("main", "1", Tree::same)}) == Marks{"", ""});
+    CHECK(marks({alike, alike}, {of("main", "1", Tree::same)}) == Marks{"", ""});
 }
 
 TEST_CASE("evidence: a .env file never goes to the judge", "[agent][judge]") {

@@ -254,7 +254,8 @@ TEST_CASE(
         "task bg_1 started (pgid 7); a reminder arrives when it exits\nlog",
         "still running after 600 s; moved to the background as bg_1 (pgid 7), not killed.");
     Rig r;
-    r.end(r.start("bash", {{"command", "make test"}}), said);
+    const auto began = r.start("bash", {{"command", "make test"}});
+    r.end(began, said);
     CHECK(r.checks().empty()); // nobody knows its end yet
     r.now += 90s;
     SECTION("alone") {
@@ -263,6 +264,7 @@ TEST_CASE(
         CHECK(r.checks() == Names{"make test"});
         CHECK(r.facts->checks().front().exit == 2);
         CHECK(r.facts->checks().front().took == 90s);
+        CHECK(r.facts->checks().front().call == agent::CallRef{.agent = "main", .id = began.id});
         r.write("src/a.cpp");
         CHECK(r.checks() == Names{"make test, before the last change: src/a.cpp"});
     }
