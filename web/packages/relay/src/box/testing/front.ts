@@ -11,8 +11,11 @@ export interface TestFront<T> extends AsyncDisposable {
   stand(): void;
   /** From now on it hangs up on whoever speaks, as a server does that is starting up. */
   cut(): void;
+  /** Hangs up on everybody, and on whoever comes, until it is told otherwise. */
+  shut(on: boolean): void;
 }
 
+/** The port is read with each connection: what stands behind it can be another one by then. */
 export const frontOf = async <T extends { readonly port: number }>(
   sshd: T,
 ): Promise<TestFront<T>> => {
@@ -20,7 +23,12 @@ export const frontOf = async <T extends { readonly port: number }>(
   const others = new Set<Socket>();
   let stands = false;
   let cuts = false;
+  let isShut = false;
   const server = createServer({ allowHalfOpen: true }, (socket) => {
+    if (isShut) {
+      socket.destroy();
+      return;
+    }
     const other = connect(sshd.port, '127.0.0.1');
     others.add(other);
     open.add(socket);
@@ -51,6 +59,10 @@ export const frontOf = async <T extends { readonly port: number }>(
     },
     cut: () => {
       cuts = true;
+    },
+    shut: (on) => {
+      isShut = on;
+      if (on) for (const socket of open) socket.destroy();
     },
     [Symbol.asyncDispose]: async () => {
       for (const socket of [...open, ...others]) socket.destroy();
