@@ -13,7 +13,7 @@ import type { DeckId, RelayLink } from '../store/types';
 import styles from './form.module.scss';
 import { keyCommand } from './key-command';
 import { KeyLine } from './key-line';
-import { looksPrivate } from './private-key';
+import { createOwnKey, OwnKey } from './own-key';
 import { addressOf, readServers, type Server, unknownOf } from './servers';
 
 type How = 'password' | 'key' | 'own';
@@ -31,8 +31,7 @@ export function ServerForm(props: {
     props.relay.key()?.source === 'brought' ? 'key' : 'password',
   );
   const [password, setPassword] = createSignal('');
-  const [privateKey, setPrivateKey] = createSignal('');
-  const [passphrase, setPassphrase] = createSignal('');
+  const own = createOwnKey();
   /** Shown once somebody pressed the button: nobody is told off while typing. */
   const [checked, setChecked] = createSignal(false);
   const [problems, setProblems] = createSignal<readonly Problem[]>([]);
@@ -74,17 +73,14 @@ export function ServerForm(props: {
     checked() && how() === 'password' && password() === ''
       ? t('setup.server.passwordMissing')
       : undefined;
-  const keyError = (): string | undefined =>
-    checked() && how() === 'own' && !looksPrivate(privateKey())
-      ? t('setup.key.notPrivate')
-      : undefined;
 
   const add = async (): Promise<void> => {
     setChecked(true);
     setProblems([]);
+    const lacksKey = how() === 'own' && !own.check();
     if (read().wrong.length > 0 || fresh().length === 0) return;
     if (how() === 'password' && password() === '') return;
-    if (how() === 'own' && !looksPrivate(privateKey())) return;
+    if (lacksKey) return;
     setBusy(true);
     const servers = fresh();
     const secret = how() === 'password' ? password() : undefined;
@@ -92,10 +88,7 @@ export function ServerForm(props: {
     const failed: Problem[] = [];
     try {
       if (how() === 'own') {
-        await deck.call(props.relay.id, 'key.set', {
-          privateKey: privateKey(),
-          ...(passphrase() === '' ? {} : { passphrase: passphrase() }),
-        });
+        await deck.call(props.relay.id, 'key.set', own.input());
       }
       for (const server of servers) {
         try {
@@ -117,8 +110,7 @@ export function ServerForm(props: {
     if (added.length === 0) return;
     setChecked(false);
     setPassword('');
-    setPrivateKey('');
-    setPassphrase('');
+    own.clear();
     if (failed.length === 0) setText('');
     props.onAdded(added);
   };
@@ -164,23 +156,7 @@ export function ServerForm(props: {
         )}
       </Show>
       <Show when={how() === 'own'}>
-        <p class={styles.words}>{t('setup.key.bringWords')}</p>
-        <TextField
-          label={t('setup.key.private')}
-          machine
-          rows={4}
-          value={privateKey()}
-          placeholder={t('setup.key.privateExample')}
-          error={keyError()}
-          onInput={setPrivateKey}
-        />
-        <TextField
-          label={t('setup.key.passphrase')}
-          hint={t('setup.key.passphraseHint')}
-          type="secret"
-          value={passphrase()}
-          onInput={setPassphrase}
-        />
+        <OwnKey of={own} rows={4} />
       </Show>
       <For each={problems()}>{(problem) => <Trouble problem={problem} />}</For>
       <div class={styles.actions}>

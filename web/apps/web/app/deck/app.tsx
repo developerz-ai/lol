@@ -51,10 +51,11 @@ import { DesksContext, hearsOfDesks } from './term/splits';
 const SessionPage = part(() => import('./session/session-page'), 'SessionPage');
 const ShellsPage = part(() => import('./term/shells-page'), 'ShellsPage');
 const StartSheet = part(() => import('./start/start-sheet'), 'StartSheet');
-const Settings = part(() => import('./setup/settings'), 'Settings');
-const FirstSteps = part(() => import('./setup/first-steps'), 'FirstSteps');
-const Join = part(() => import('./setup/join'), 'Join');
-const AddBox = part(() => import('./setup/add-box'), 'AddBox');
+const loadSetup = () => import('./setup/setup');
+const Settings = part(loadSetup, 'Settings');
+const FirstSteps = part(loadSetup, 'FirstSteps');
+const Join = part(loadSetup, 'Join');
+const AddBox = part(loadSetup, 'AddBox');
 const Switcher = part(() => import('./nav/switcher'), 'Switcher');
 const FilesWindow = part(() => import('./files/files-window'), 'FilesWindow');
 const KeySheet = part(() => import('./nav/key-sheet'), 'KeySheet');
@@ -154,7 +155,7 @@ function Frame(): JSX.Element {
 }
 
 function Ahead(): null {
-  ahead(Switcher, StartSheet, SessionPage, ShellsPage);
+  ahead(Switcher, StartSheet, SessionPage, ShellsPage, AddBox);
   return null;
 }
 

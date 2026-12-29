@@ -4,7 +4,7 @@ import type { JSX } from '@solidjs/web';
 import type { Problem } from '@web/protocol';
 import { createMemo, createSignal, Show } from 'solid-js';
 import { Button } from '../parts/button';
-import { TextField } from '../parts/field';
+import { days } from '../parts/format';
 import { Confirm } from '../parts/sheet';
 import { useT } from '../parts/text';
 import { useToast } from '../parts/toast';
@@ -15,7 +15,7 @@ import type { RelayLink } from '../store/types';
 import form from './form.module.scss';
 import { keyCommand, publicKeyLine } from './key-command';
 import { KeyLine } from './key-line';
-import { looksPrivate } from './private-key';
+import { createOwnKey, OwnKey } from './own-key';
 import styles from './settings.module.scss';
 
 const DAY = 24 * 60 * 60_000;
@@ -31,10 +31,12 @@ export function KeySettings(props: { readonly relay: RelayLink }): JSX.Element {
   };
   /** An older relay does it only where it is connected. */
   const makeWords = (): string => {
-    const days = props.relay.info()?.oldKeyDays;
-    return days === undefined
-      ? t('setup.key.makeWords')
-      : t('setup.key.makeWordsKept', { count: days });
+    const kept = props.relay.info()?.oldKeyDays;
+    const offline =
+      kept === undefined
+        ? t('setup.key.makeWordsHand')
+        : t('setup.key.makeWordsKept', { days: days(t.locale, kept) });
+    return `${t('setup.key.makeWords')} ${offline}`;
   };
   return (
     <>
@@ -99,12 +101,14 @@ function OldKey(props: { readonly relay: RelayLink }): JSX.Element {
   );
   const names = (): string =>
     new Intl.ListFormat(t.locale).format(waiting().map(({ name }) => name));
-  const days = (): number =>
-    Math.max(1, Math.ceil((Math.max(...waiting().map(({ until }) => until)) - deck.now()) / DAY));
+  const left = (): string => {
+    const until = Math.max(...waiting().map((box) => box.until));
+    return days(t.locale, Math.max(1, Math.ceil((until - deck.now()) / DAY)));
+  };
   return (
     <Show when={waiting().length > 0}>
       <section class={styles.group}>
-        <p class={form.words}>{t('setup.key.waits', { names: names(), count: days() })}</p>
+        <p class={form.words}>{t('setup.key.waits', { names: names(), days: left() })}</p>
         <div class={form.actions}>
           <Button onClick={() => setAsking(true)}>{t('setup.key.forget')}</Button>
         </div>
@@ -127,21 +131,15 @@ function Bring(props: { readonly relay: RelayLink; readonly onClose: () => void 
   const t = useT();
   const deck = useDeck();
   const toast = useToast();
-  const [text, setText] = createSignal('');
-  const [passphrase, setPassphrase] = createSignal('');
-  const [wrong, setWrong] = createSignal(false);
+  const own = createOwnKey();
   const [problem, setProblem] = createSignal<Problem | undefined>();
   const [busy, setBusy] = createSignal(false);
   const use = async (): Promise<void> => {
     setProblem(undefined);
-    setWrong(!looksPrivate(text()));
-    if (!looksPrivate(text())) return;
+    if (!own.check()) return;
     setBusy(true);
     try {
-      await deck.call(props.relay.id, 'key.set', {
-        privateKey: text(),
-        ...(passphrase() === '' ? {} : { passphrase: passphrase() }),
-      });
+      await deck.call(props.relay.id, 'key.set', own.input());
       toast.say(t('setup.key.used'));
       props.onClose();
     } catch (error) {
@@ -151,28 +149,7 @@ function Bring(props: { readonly relay: RelayLink; readonly onClose: () => void 
   };
   return (
     <div class={form.form}>
-      <p class={form.words}>{t('setup.key.bringWords')}</p>
-      <TextField
-        autofocus
-        label={t('setup.key.private')}
-        machine
-        rows={6}
-        value={text()}
-        placeholder={t('setup.key.privateExample')}
-        error={wrong() ? t('setup.key.notPrivate') : undefined}
-        onInput={(value) => {
-          setText(value);
-          setWrong(false);
-        }}
-      />
-      <TextField
-        label={t('setup.key.passphrase')}
-        hint={t('setup.key.passphraseHint')}
-        type="secret"
-        value={passphrase()}
-        onInput={setPassphrase}
-        onEnter={() => void use()}
-      />
+      <OwnKey autofocus of={own} rows={6} onEnter={() => void use()} />
       <Show when={problem()}>{(what) => <Trouble problem={what()} />}</Show>
       <div class={form.actions}>
         <Button kind="primary" busy={busy()} onClick={() => void use()}>

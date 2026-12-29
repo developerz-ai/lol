@@ -227,7 +227,7 @@ describeStage(
       it.stage().setBox('home/box-1', { oldKeyUntil: until - 1 });
       await it.settle();
       expect(main()).toContain(
-        'The new key is not on box-1 and box-4 yet, so the relay keeps the old one until it is, for 12 more days at most.',
+        'The new key is not on box-1 and box-4 yet, so the relay keeps the old one until it is, for 12 days at most.',
       );
       it.stage().setBox('home/box-1', { oldKeyUntil: undefined });
       await it.settle();
