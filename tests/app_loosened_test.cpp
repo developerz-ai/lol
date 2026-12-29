@@ -15,6 +15,8 @@
 #include <cstddef>
 #include <filesystem>
 #include <format>
+#include <fstream>
+#include <iterator>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -587,6 +589,29 @@ TEST_CASE("loosened: what git did not record is not told as anybody's", "[app][s
     const auto told = team.rows();
     CHECK(told.starts_with("Cannot tell what this run changed in the tests since "));
     CHECK(told.ends_with(": " + why));
+}
+
+TEST_CASE("loosened: why it cannot be told goes into no command", "[app][slow]") {
+    Team team;
+    team.starts();
+    team.mate(expects('a', 3, 21));
+    team.run(expects('a', 3, 5) +
+             "; git fetch -q; git cherry-pick origin/main; git checkout -q --ours tests/a.py; echo "
+             "more >> greet.py; git commit -qam picked; git push -q -f origin main");
+    team.mate("echo hello > hello.py && git add . && git commit -qm hello");
+    team.run("git pull -q"); // the tip is a teammate's, on top of what is not clear
+    const lol::test::TempDir dir;
+    const auto calls = dir.path() / "calls";
+    std::string told;
+    {
+        const lol::test::ScopedEnv trace{{"GIT_TRACE", calls.c_str()}};
+        told = team.rows();
+    }
+    CHECK(told.ends_with(": a conflict in a cherry-pick was settled by hand"));
+    std::ifstream in(calls);
+    const std::string traced{std::istreambuf_iterator<char>(in), {}};
+    CHECK(traced.contains("git log")); // it is what git was called with
+    CHECK_FALSE(traced.contains("settled"));
 }
 
 TEST_CASE("loosened: of two checks a commit took out, the one the tree has back", "[app][slow]") {
