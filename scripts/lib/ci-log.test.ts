@@ -88,6 +88,21 @@ describe('extractors', () => {
     expect(c.stage).toContain('bin/check: web gate is red after 94s');
   });
 
+  // Failure first: of #243's red browser test it showed one word, "Switch", the first of the page.
+  test('a Bun test that threw: the error by its name, not what the annotation begins with', () => {
+    const c = new Causes();
+    c.push('UnreachableError: never: in the terminal: there 42');
+    c.push('the page:');
+    c.push('Switch');
+    c.push('##[error]Switch');
+    c.push('New task');
+    c.push('(fail) e2e · one visit [50898.53ms]');
+    expect(c.lines()).toEqual([
+      '(fail) e2e · one visit',
+      '  UnreachableError: never: in the terminal: there 42',
+    ]);
+  });
+
   test('two Bun tests with the same error are two causes; an error outside a test stays one', () => {
     const c = new Causes();
     for (const name of ['one', 'two']) {
