@@ -19,6 +19,7 @@ Most errors come with a `fix:` line. Try that first. For the rest, find what lol
 | `no provider answered: … 401 the key was refused` | the key is wrong, expired or revoked. Run the `lol connect <url>` of the `fix:` line: it signs you in again, or asks for a new key. If the key came from a variable, the line names it |
 | `key $WORK_KEY is not set` | export the variable in the shell that starts lol, or let lol keep a key of its own: `lol connect <url> <profile>`, as the `fix:` line has it |
 | `no provider answered: … Connection refused` | nothing answers at that URL. The `fix:` line names what lol tried: the proxy in `HTTPS_PROXY`, a local server that is not running, or a `curl` line that shows more |
+| `TLS certificate of … rejected: …`, and then that the issuer is unknown or the certificate signed itself | mostly a company's proxy that opens the traffic and signs it with a root of its own, which lol does not know. On a Mac lol takes the roots that you or your administrator trust in the keychain: in Keychain Access open the company's root, under *Trust* set it to *Always Trust*, and start lol again. Trust for one host only does not count. Elsewhere, or if you would rather name it: `export SSL_CERT_FILE=…` with the root in a PEM file. lol then trusts what is in that file and nothing else, so for servers the proxy leaves alone put the system's certificates in it too |
 | `… model list is not JSON`, `404 model list` | the URL is a web page, not an API: it often ends in `/v1` or `/api/v1` ([recipes](providers.md)) |
 | `provider error: … 402 …`, `… credit balance is too low` | add credit, or go on with another model: the `fix:` line has the command, and the run is kept |
 | `the code expired before anybody signed in`, `the sign-in was denied at …` | nothing was saved. Run `lol connect <url>` again and approve within the time it says; the code on the page must be the one in your terminal |
@@ -41,13 +42,15 @@ Most errors come with a `fix:` line. Try that first. For the rest, find what lol
 | `lol.db is damaged` | run the `fix:` line it prints: it moves `lol.db` with its `-wal` and `-shm` into a new `~/.lol/broken-lol.db.*` directory, and lol starts a fresh one. You lose your sessions and the usage history, not your code |
 
 ## During a run
-**It waits.** `⏸ waiting for work since 14:05` means the provider is down: lol asks again every few minutes and goes on by itself, also overnight. Esc ends the wait. When a run waits and when it ends instead: [When you walk away](long-runs.md#the-provider-is-down).
+**It waits.** `⏸ waiting for work since 14:05` means the provider is down: lol asks again every few minutes and goes on by itself, also overnight. Esc ends the wait. `⏸ work answers other requests, but not this one (500)` is another matter: lol asks for half an hour, then the run ends. When a run waits and when it ends instead: [When you walk away](long-runs.md#the-provider-is-down).
 
 **It goes in the wrong direction.** Press Esc and write what is wrong. The run goes on from there.
 
 **It seems stuck.** Look at the agent rows: they say what each agent does and since when, `bash make test · 3m`. A command that prints nothing for 2 minutes and does no work either is stopped; one that works without a word gets 30. `/status` prints where the run is.
 
 **The provider refused the content.** `mar/claude-opus-5-5: refused the content — …` is no matter of your key or your credit: a filter of the provider, or the model itself, declined something in the conversation, mostly a page or a file lol had read. Anthropic's and OpenAI's filters for security work are two examples; lol treats every provider's the same. By then lol has tried the models you named in a chain and once without that text. A content refusal ends that step: lol does not restate what was declined, and does not pick another model or follow an automatic role-list fallback for it (an outage or a refused key still fails over as usual). The models you named yourself are still asked in order. Another model mostly takes it: `/model <name>`, then "go on"; in a script `lol -c -m <model>`. With [one that stands in](models-and-cost.md#a-model-that-stands-in-when-one-goes-down), `/model opus, then glm 5.4`, the run goes on by itself as long as one of them takes it; it ends when all refuse and the try without that text fails too.
+
+**`it answers other requests, so this one alone fails`.** The provider works, but gives a 5xx to this one request each time: something in the conversation, or its length, breaks it there. By then any fallback of yours has failed too, and lol has asked without the newest tool output, with the conversation summed up, and then again and again for half an hour. Go on with another model: `/model <name>`, then "go on"; in a script `lol -c -m <model>`.
 
 **It stopped and said why.** Fix what it names, then type "go on", or `lol -c` if you have left. Nothing that was finished is lost.
 
@@ -63,7 +66,6 @@ So commit before you start, or let lol work somewhere else with `lol -w <name>`.
 - **Your provider sees what lol sees.** If a command prints a password or a file contains one, it is sent to the model. lol only keeps your provider keys out of its own logs, database and screen.
 - **The report can miss a check** that runs inside a script. One whose result the shell line hides (in a loop, behind an `if`) it names, but cannot say how it ended.
 - **Linux and macOS on Apple silicon only**, and pull requests only on GitHub.
-- **On macOS, a company's own root certificate** that is only in the keychain is not seen: export it to a PEM file and set `SSL_CERT_FILE`.
 
 The full list: [known limits](../idea/00-thesis.md#limits).
 

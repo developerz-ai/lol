@@ -46,6 +46,18 @@ constexpr std::array<std::chrono::milliseconds, 5> kCutGaps{std::chrono::seconds
 // Of an outage, whatever `retry-after` a page put up in a hurry says: asking costs nothing.
 constexpr std::chrono::milliseconds kLongestGap{std::chrono::hours{1}};
 
+// The rounds of quick tries before a 5xx may be the request's own fault: a short outage is over by
+// then, and a provider that fails now and then has let one of fifteen tries through.
+constexpr std::size_t kRoundsOfDoubt = 3;
+
+// How long a request that its provider breaks on is asked on for (Request::ask_on), from its first
+// failure: one that is ill for a while refuses the long requests first.
+constexpr std::chrono::minutes kBrokenFor{30};
+
+// The longest reply that is asked for, whatever a model's list says: as much as Claude and GPT
+// give. Lists name up to nine tenths of a window of a million, half an hour's writing at the least.
+constexpr std::int64_t kLongestReply = 128'000;
+
 // Before a key command that had no new key is run again for a call that a fallback can answer.
 constexpr std::chrono::minutes kKeyAgain{1};
 
@@ -893,12 +905,23 @@ ModelHub::stream(const provider::Request& request, provider::EventSink& sink) {
     std::size_t tries = 0;
     std::size_t cuts = 0; // since the last complete reply: an outage between two does not reset it
     std::optional<Outages::Wait> waiting;
+    Waits waits;
+    auto round = deps_.clock.now();
+    const bool patient = request.ask_on && request.wait_out_outages;
+    auto broken_since = request.broken_since;
+    if (patient && broken_since) {
+        waits.until = *broken_since + kBrokenFor;
+    }
+    std::optional<provider::SystemTime> shown; // Waits::until, as the user was told it
     for (;;) {
-        auto reply = co_await ask(*ref, request, sink);
+        waits.since = std::exchange(round, deps_.clock.now());
+        waits.rounds = tries;
+        waits.broke = false;
+        auto reply = co_await ask(*ref, request, sink, waits);
         if (reply) {
             // A fallback may have answered: the first ref's provider is not known to work then.
             const auto& answered = reply->provider.empty() ? ref->provider : reply->provider;
-            outages_.answered(answered);
+            note_answer(answered);
             if (deps_.on_stale && account_due(answered)) {
                 deps_.on_stale(answered); // in the background: what is left changes as it is spent
             }
@@ -914,9 +937,43 @@ ModelHub::stream(const provider::Request& request, provider::EventSink& sink) {
             log::warn("not waiting for it: {}", provider::describe(error));
             co_return reply;
         }
+        if (waits.broke && (error.only_this || provider::may_be_the_request(error))) {
+            broken_since = broken_since.value_or(round);
+        } else { // an outage, or half a reply: what breaks after it does so anew
+            broken_since.reset();
+            waits.until.reset();
+        }
+        if (error.only_this) {
+            const auto until = broken_since.value_or(round) + kBrokenFor;
+            if (!patient || deps_.clock.now() >= until) {
+                error.broken_since = broken_since;
+                co_return reply;
+            }
+            waits.until = until;
+        }
         std::chrono::milliseconds gap{0};
-        if (provider::is_cut_off(error)) {
-            outages_.answered(ref->provider);
+        if (waits.until) {
+            const auto until = *waits.until;
+            waiting.reset(); // it is not down
+            if (shown != until) {
+                shown = until;
+                log::warn("asking on: {}", provider::describe(error));
+                if (deps_.observer != nullptr) {
+                    deps_.observer->on_notice(std::format(
+                        "⏸ {} answers other requests, but not this one ({}): lol asks again until "
+                        "{}, then the run ends",
+                        ref->provider,
+                        provider::in_brief(error),
+                        until_text(until, deps_.clock.now())));
+                }
+            }
+            const auto left =
+                std::chrono::ceil<std::chrono::milliseconds>(until - deps_.clock.now());
+            gap = std::clamp(left,
+                             std::chrono::milliseconds{0},
+                             outage_gap(tries++, deps_.roll ? deps_.roll() : roll()));
+        } else if (provider::is_cut_off(error)) {
+            note_answer(ref->provider);
             waiting.reset();
             tries = 0;
             if (cuts == kCutGaps.size()) {
@@ -953,6 +1010,7 @@ ModelHub::stream(const provider::Request& request, provider::EventSink& sink) {
                 }
                 waiting.emplace(
                     outages_, ref->provider, deps_.clock.now(), provider::in_brief(error));
+                (void)question(ref->provider, waits); // one for all who wait by now
             }
             gap = outage_gap(tries++, deps_.roll ? deps_.roll() : roll());
             if (told) { // by a server, or a gateway in its body (the router puts it in a header)
@@ -1118,6 +1176,24 @@ void ModelHub::run_key_command(const config::Provider& entry,
     run.over.close();
 }
 
+std::int64_t ModelHub::longest_reply(const ModelRef& ref, const provider::Request& request) const {
+    if (!request.long_reply || request.reasoning <= provider::Reasoning::high ||
+        deps_.priced_only) { // one reply can pass the cap by all it costs
+        return 0;
+    }
+    const auto limits = known_limits(ref.str());
+    if (limits.window <= 0 || !limits.reasons.value_or(false)) {
+        return 0;
+    }
+    const auto prompt = provider::estimate_usage(request, 0).most;
+    const auto room = limits.window - limits.window / 20 - prompt.in - prompt.cache_write;
+    auto longest = std::min(limits.max_output, kLongestReply);
+    while (longest > room && longest > request.max_tokens) {
+        longest /= 2;
+    }
+    return longest > request.max_tokens ? longest : 0;
+}
+
 bool ModelHub::current(const Route& route) const {
     const std::scoped_lock lock(mutex_);
     return route.generation == config_->generation;
@@ -1134,8 +1210,72 @@ bool ModelHub::known_to_work(const ModelRef& ref) const {
            (outages_.any_answered() && deps_.catalog.find(ref.provider, ref.model));
 }
 
+std::shared_ptr<ModelHub::Question> ModelHub::question(const std::string& provider_name,
+                                                       Waits& waits) {
+    const std::scoped_lock lock(mutex_);
+    auto& open = questions_[provider_name];
+    auto held = open.lock();
+    if (!held) {
+        held = std::make_shared<Question>();
+        open = held;
+    }
+    waits.questions.insert_or_assign(provider_name, held);
+    return held;
+}
+
+void ModelHub::note_answer(std::string_view provider_name) {
+    outages_.answered(provider_name);
+    const std::scoped_lock lock(mutex_);
+    if (const auto it = questions_.find(provider_name); it != questions_.end()) {
+        questions_.erase(it);
+    }
+}
+
+boost::asio::awaitable<bool> ModelHub::answers(const provider::Target& target,
+                                               const provider::Request& request,
+                                               const provider::Router& router,
+                                               provider::NewKey new_key,
+                                               Waits& waits) {
+    waits.broke = true;
+    if (waits.until) {
+        co_return deps_.clock.now() >= *waits.until; // then the next round is the last
+    }
+    if (waits.rounds + 1 < kRoundsOfDoubt) {
+        co_return false;
+    }
+    const auto& name = target.provider->name();
+    const auto open = question(name, waits);
+    {
+        const std::scoped_lock lock(mutex_);
+        // Of another call, for the same model, while this one's request failed.
+        if (open->answered && open->model == target.model && open->asked >= waits.since) {
+            co_return true;
+        }
+        if (open->asked && !open->answered) {
+            co_return false; // what comes of it is there in the next round
+        }
+        *open = {.model = target.model, .asked = deps_.clock.now()};
+    }
+    const bool answered = co_await router.answers_at_all(target, request, std::move(new_key));
+    log::warn("{} {}",
+              name,
+              answered ? "answers a tiny request: this one may be what it breaks on"
+                       : "answers no tiny request either: it is down");
+    if (answered) {
+        {
+            const std::scoped_lock lock(mutex_);
+            open->answered = true;
+        }
+        outages_.answered(name);
+    }
+    co_return answered;
+}
+
 boost::asio::awaitable<std::expected<provider::Message, provider::Error>>
-ModelHub::ask(const ModelRef& ref, const provider::Request& request, provider::EventSink& sink) {
+ModelHub::ask(const ModelRef& ref,
+              const provider::Request& request,
+              provider::EventSink& sink,
+              Waits& waits) {
     // The reply's cost comes from the list; without it, the cost stays blank. One that cannot be
     // read is no reason to stop here: the chain may hold a model that answers.
     const auto usable = co_await look_up(ref, chain(ref.str()).size() == 1);
@@ -1146,14 +1286,15 @@ ModelHub::ask(const ModelRef& ref, const provider::Request& request, provider::E
     // its agent was given one. The router passes it on
     // only to a target that reasons (Target::reasons). Built for each send, so the router's
     // by-value copy is the only one.
+    std::optional<provider::Error> missed;
     const auto sent = [&] {
         provider::Request out = request;
         if (!out.reasoning_chosen && out.reasoning == provider::Reasoning::off) {
             out.reasoning = effort_of(request.agent, ref);
         }
+        out.longest_reply = missed ? 0 : longest_reply(ref, out);
         return out;
     };
-    std::optional<provider::Error> missed;
     if (!usable) {
         missed = error_of(ref, usable.error());
     }
@@ -1167,15 +1308,19 @@ ModelHub::ask(const ModelRef& ref, const provider::Request& request, provider::E
         relay_.on_failover(*missed, route->router->targets().front());
     }
     std::vector<config::Provider> renewed;
-    const auto new_key = [&](const provider::Target& target, const std::string& refused) {
+    const provider::NewKey new_key = [&](const provider::Target& target,
+                                         const std::string& refused) {
         return renew_key(ref, target, refused, *route, renewed);
+    };
+    const provider::Answers answer = [&](const provider::Target& target) {
+        return answers(target, request, *route->router, new_key, waits);
     };
     // Who answered last: the first ref, or the fallback the router turned to.
     const auto failed = [&](const provider::Error& error) {
         return error.provider.empty() ? ref
                                       : ModelRef{.provider = error.provider, .model = error.model};
     };
-    auto reply = co_await route->router->stream(sent(), sink, new_key);
+    auto reply = co_await route->router->stream(sent(), sink, new_key, answer);
     if (!reply && !reply.error().output_started &&
         (reply.error().status == 401 || provider::can_fail_over(reply.error())) &&
         !current(*route)) {
@@ -1187,7 +1332,7 @@ ModelHub::ask(const ModelRef& ref, const provider::Request& request, provider::E
             co_return std::unexpected(std::move(again.error()));
         }
         route = std::move(*again);
-        reply = co_await route->router->stream(sent(), sink, new_key);
+        reply = co_await route->router->stream(sent(), sink, new_key, answer);
     }
     if (!reply) {
         // Esc ends a turn by an exception; as a provider's error it would be told, or tried again.

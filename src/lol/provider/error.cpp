@@ -375,7 +375,14 @@ bool over_rate_size(const Error& error) {
 }
 
 bool is_retryable(const Error& error) {
-    return !error.output_started && passes_by_itself(error);
+    return !error.output_started && !error.only_this && passes_by_itself(error);
+}
+
+bool may_be_the_request(const Error& error) {
+    return is_retryable(error) && error.status >= 500 && error.status != 503 &&
+           error.status != 529 && !gateway_verdict(error) &&
+           !net::find_header(error.headers, "retry-after") &&
+           !net::find_header(error.headers, "retry-after-ms");
 }
 
 bool is_cut_off(const Error& error) {
@@ -389,7 +396,7 @@ bool can_fail_over(const Error& error) {
     if (error.output_started) {
         return false;
     }
-    if (is_retryable(error)) {
+    if (is_retryable(error) || error.only_this) {
         return true;
     }
     if ((error.kind != ErrorKind::http && error.kind != ErrorKind::stream) ||
@@ -609,8 +616,11 @@ std::string describe(const Error& error) {
     if (!error.body.empty()) {
         out += std::format(" — {}", body_line(error));
     }
-    if (refused && out.ends_with('.')) { // what to do is said behind it
+    if ((refused || error.only_this) && out.ends_with('.')) { // more is said behind it
         out.pop_back();
+    }
+    if (error.only_this) {
+        out += "; it answers other requests, so this one alone fails";
     }
     return out;
 }

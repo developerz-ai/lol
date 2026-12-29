@@ -48,7 +48,7 @@ lol picks that by model and role. For a hard bug you can ask for more, for routi
    auto    off    low    medium    high    xhigh    max
    the default: low on gpt-6.2-sol, more for judges
 ```
-`/effort high` does the same in one line. It holds until you leave lol; `auto` leaves it to lol again. More thinking costs more tokens and time. The slider shows the levels your model has: Claude and GPT go up to `max`, others stop earlier. `xhigh` and `max` are slow and expensive, so lol never picks them itself.
+`/effort high` does the same in one line. It holds until you leave lol; `auto` leaves it to lol again. More thinking costs more tokens and time. The slider shows the levels your model has: Claude and GPT go up to `max`, others stop earlier. `xhigh` and `max` are slow and expensive, so lol never picks them itself. A reply at these two may be up to 128k tokens long, four times the usual, unless you set `--max-cost`.
 
 ## What a task costs
 What your provider charges for the tokens. Five small tasks on real Python projects, one run each, all on GLM 5.1 (2026-12-16, an early lol):

@@ -55,7 +55,7 @@ Judge::judge(std::string_view goal,
     if (!text) {
         co_return std::unexpected(Failure{.message = "judge prompt: " + text.error().message});
     }
-    auto reply = co_await answer(std::move(*text), std::move(on_switch));
+    auto reply = co_await answer(std::move(*text), std::move(on_switch), true);
     if (!reply) {
         co_return std::unexpected(std::move(reply.error()));
     }
@@ -71,11 +71,11 @@ boost::asio::awaitable<std::expected<std::string, Failure>> Judge::ask(std::stri
     if (redact_) {
         question = redact_(question);
     }
-    co_return co_await answer(std::move(question), std::move(on_switch));
+    co_return co_await answer(std::move(question), std::move(on_switch), false);
 }
 
-boost::asio::awaitable<std::expected<std::string, Failure>> Judge::answer(std::string text,
-                                                                          OnSwitch on_switch) {
+boost::asio::awaitable<std::expected<std::string, Failure>>
+Judge::answer(std::string text, OnSwitch on_switch, bool ask_on) {
     provider::Request req;
     auto models = model_();
     req.model = models.empty() ? std::string{} : models.front();
@@ -91,8 +91,15 @@ boost::asio::awaitable<std::expected<std::string, Failure>> Judge::answer(std::s
         req.reasoning_chosen = true;
     }
     provider::NullSink sink;
-    auto reply = co_await stream_through(
-        provider_, req, sink, std::move(models), nullptr, std::move(on_switch));
+    auto reply = co_await stream_through(provider_, req, sink, models, nullptr, on_switch);
+    if (ask_on && !reply && reply.error().only_this) {
+        // The run ends without a verdict, over what may be a provider that is ill for a while.
+        req.ask_on = true;
+        req.broken_since = reply.error().broken_since;
+        models.resize(std::min(models.size(), std::size_t{1}));
+        reply =
+            co_await stream_through(provider_, req, sink, std::move(models), nullptr, on_switch);
+    }
     if (!reply) {
         cuts_ = 0; // an outage: that one waits before it asks again
         co_return std::unexpected(failure_of(reply.error(), "judge call failed: "));

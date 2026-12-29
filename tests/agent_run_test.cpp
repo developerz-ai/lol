@@ -568,6 +568,35 @@ TEST_CASE("run: a judge is waited for when its provider is down, not when it tal
     CHECK(std::chrono::steady_clock::now() - start >= 30ms);
 }
 
+TEST_CASE("run: a judge whose provider breaks on what it is shown is asked on, once",
+          "[agent][run]") {
+    // Seen: five rounds of tries for the same request. The run ends without a verdict, so the
+    // judge's request is asked on as main's last one is: once, for as long as the hub takes.
+    Rig rig;
+    rig.judge_backoff = 1h;
+    rig.model.push(say(std::string(kReport)));
+    std::vector<bool> asked_on;
+    const bool gets_well = GENERATE(true, false);
+    rig.judge_model.respond([&](const auto& req) -> FakeProvider::Reply {
+        asked_on.push_back(req.ask_on);
+        if (gets_well && req.ask_on) {
+            return say(verdict(true));
+        }
+        auto error = fake_error(500, "Internal error");
+        error.only_this = true;
+        return std::unexpected(std::move(error));
+    });
+    const auto result = drive_rig(rig, "go");
+    CHECK(asked_on == std::vector<bool>{false, true});
+    if (gets_well) {
+        CHECK(result.status == RunResult::Status::met);
+        return;
+    }
+    CHECK(result.status == RunResult::Status::deferred);
+    CHECK(result.report.starts_with(kReport));
+    CHECK(result.report.contains("it answers other requests"));
+}
+
 TEST_CASE("run: a judge that never answers defers the run, its work kept", "[agent][run]") {
     Rig rig;
     rig.model.push(say(std::string(kReport)));

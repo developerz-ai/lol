@@ -74,8 +74,10 @@ public:
     void set_session(std::string secret) { session_ = std::move(secret); }
 
 private:
-    boost::asio::awaitable<std::expected<std::string, Failure>> answer(std::string text,
-                                                                       OnSwitch on_switch);
+    // `ask_on`: the run ends without this answer, so a request its provider breaks on is asked on
+    // (Request::ask_on).
+    boost::asio::awaitable<std::expected<std::string, Failure>>
+    answer(std::string text, OnSwitch on_switch, bool ask_on);
 
     Model& provider_;
     std::function<std::vector<std::string>()> model_;

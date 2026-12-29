@@ -453,6 +453,8 @@ private:
     std::chrono::steady_clock::duration held_{};
     double density_ = 1; // token_density() before the last compaction
     std::vector<std::function<void()>> cancel_listeners_;
+    // The provider has broken on the request under way, and on what it was before, since then.
+    std::optional<std::chrono::system_clock::time_point> broken_since_;
     // Long-lived per-agent pool; each model turn bump-allocates from a monotonic arena over it.
     std::pmr::unsynchronized_pool_resource pool_;
     // The ints and bools last, together: spread among the members above, they padded the class.
@@ -461,7 +463,7 @@ private:
     int turns_ = 0;            // model requests over the agent's life: --max-turns spans a drive
     int truncated_streak_ = 0; // text replies cut at max_tokens in a row
     int dead_steps_ = 0;       // steps in a row in which no call ran
-    int overflows_ = 0;        // requests in a row that the window refused
+    int overflows_ = 0;        // compactions in a row for a request that was refused as it was
     int looks_ = 0;            // steps that only asked git how the tree stands, since any news
     bool started_ = false;     // run() was called: restore() is refused from here on
     bool heard_ = false;
@@ -481,7 +483,8 @@ private:
     // red check left standing, git would be asked at every step.
     bool proof_moved_ = true;
     bool pictures_ = false;         // history_ may hold some
-    bool content_left_out_ = false; // the last output was refused, and it was asked without it
+    bool content_left_out_ = false; // the last output was to blame, and it was asked without it
+    bool asks_on_ = false; // nothing else is left to change about a request its provider breaks on
     std::size_t open_items_ =
         0;                     // of the last todo list it sent after an edit; older ones are plans
     bool asked_empty_ = false; // an empty final reply was asked again once

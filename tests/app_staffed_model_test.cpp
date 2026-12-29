@@ -262,6 +262,32 @@ TEST_CASE("staffed model: the planner stops at its limit, and main goes on", "[a
     CHECK(rig.denied == std::vector<bool>{true, true, false, true, true}); // main is the user's
 }
 
+TEST_CASE("staffed model: a pick dearer than main writes no longer reply than at other levels",
+          "[app][staff]") {
+    // Its limit is looked at between replies: one of 128k tokens could be more than all of it.
+    Rig rig;
+    std::vector<std::string> longer;
+    rig.hub.respond([&](const auto& r) -> FakeProvider::Reply {
+        if (r.long_reply) {
+            longer.push_back(r.model);
+        }
+        if (r.model == "r/smart") {
+            return std::unexpected(fake_error(503, "down")); // main stands in, and is main
+        }
+        return say("ok");
+    });
+    for (const auto* ref : {"r/main", "r/cheap", "r/smart"}) {
+        provider::Request request;
+        request.messages = {
+            provider::Message{.role = provider::Role::user, .parts = {provider::Text{"hi"}}}};
+        request.agent = "worker:a";
+        request.long_reply = true;
+        CHECK(rig.ask(std::move(request), {ref}).has_value());
+    }
+    CHECK(rig.asked() == Refs{"r/main", "r/cheap", "r/smart", "r/main"});
+    CHECK(longer == Refs{"r/main", "r/cheap", "r/main"});
+}
+
 TEST_CASE("staffed model: --max-cost lowers the limits, and an unknown price counts as dear",
           "[app][staff]") {
     const auto limits = app::StaffLimits::under(0.40);

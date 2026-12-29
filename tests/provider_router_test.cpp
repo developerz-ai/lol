@@ -1275,3 +1275,105 @@ TEST_CASE("router: a usage record names the agent that asked", "[provider][route
     REQUIRE(w.listener.usage.size() == 1);
     CHECK(w.listener.usage[0].agent == "worker:src/net");
 }
+
+TEST_CASE("router: one tiny request says whether a target answers at all", "[provider][router]") {
+    World w;
+    auto router = w.router({{&w.first, "glm"}});
+    Request like = hello();
+    like.system = "the agent's own words";
+    like.tools.push_back(ToolDef{.name = "read"});
+    like.agent = "worker:1";
+    like.max_tokens = 32000;
+    w.transport.push_fixture("openrouter/text.sse");
+    CHECK(run(router.answers_at_all(router.targets().front(), like, {})));
+    REQUIRE(w.transport.requests.size() == 1);
+    const auto& body = w.transport.requests[0].body;
+    CHECK(body.contains("\"max_tokens\":16"));
+    CHECK_FALSE(body.contains("the agent's own words"));
+    CHECK_FALSE(body.contains("read"));
+    REQUIRE(w.listener.usage.size() == 1); // counted like any other
+    CHECK(w.listener.usage[0].agent == "worker:1");
+
+    // Asked once, whatever comes: no ladder, and only a reply is an answer.
+    for (const unsigned code : {500U, 503U, 400U, 401U}) {
+        CAPTURE(code);
+        w.transport.requests.clear();
+        w.transport.push(status(code));
+        CHECK_FALSE(run(router.answers_at_all(router.targets().front(), like, {})));
+        CHECK(w.transport.requests.size() == 1);
+    }
+    CHECK(w.clock.sleeps.empty());
+
+    // A key that ran out is renewed for it as for any other.
+    w.transport.push(status(401));
+    w.transport.push_fixture("openrouter/text.sse");
+    CHECK(run(router.answers_at_all(router.targets().front(),
+                                    like,
+                                    [](const Target&, const std::string&)
+                                        -> boost::asio::awaitable<bool> { co_return true; })));
+}
+
+TEST_CASE("router: a 5xx is this request's fault once every target broke on it and answers others",
+          "[provider][router]") {
+    World w;
+    auto router = w.router({{&w.first, "a"}, {&w.second, "b"}});
+    std::vector<std::string> asked;
+    const std::string down = GENERATE("", "a", "b"); // who does not answer
+    CAPTURE(down);
+    const Answers answers = [&](const Target& target) -> boost::asio::awaitable<bool> {
+        asked.push_back(target.model);
+        co_return target.model != down;
+    };
+    for (int i = 0; i < 20; ++i) {
+        w.transport.push(status(500));
+    }
+    RecordingSink sink;
+    const auto r = run(router.stream(hello(), sink, {}, answers));
+    REQUIRE_FALSE(r.has_value());
+    CHECK(r.error().only_this == down.empty());
+    CHECK(is_retryable(r.error()) == !down.empty()); // one that is down may be back
+    CHECK(can_fail_over(r.error()));
+    CHECK(asked ==
+          (down == "a" ? std::vector<std::string>{"a"} : std::vector<std::string>{"a", "b"}));
+    CHECK(w.transport.requests.size() == (down.empty() ? 20U : 10U)); // once more, with its tries
+}
+
+TEST_CASE("router: a request that goes through after all is no fault", "[provider][router]") {
+    World w;
+    auto router = w.router({{&w.first, "glm"}});
+    for (int i = 0; i < 7; ++i) {
+        w.transport.push(status(502));
+    }
+    w.transport.push_fixture("openrouter/text.sse");
+    int asked = 0;
+    RecordingSink sink;
+    const auto r = run(
+        router.stream(hello(), sink, {}, [&asked](const Target&) -> boost::asio::awaitable<bool> {
+            ++asked;
+            co_return true;
+        }));
+    REQUIRE(r.has_value());
+    CHECK(asked == 1);
+}
+
+TEST_CASE("router: nobody is asked whether it answers while waiting can bring one back",
+          "[provider][router]") {
+    World w;
+    auto router = w.router({{&w.first, "a"}, {&w.second, "b"}});
+    for (int i = 0; i < 5; ++i) {
+        w.transport.push(status(500));
+    }
+    for (int i = 0; i < 5; ++i) {
+        w.transport.push(status(503));
+    }
+    int asked = 0;
+    RecordingSink sink;
+    const auto r = run(
+        router.stream(hello(), sink, {}, [&asked](const Target&) -> boost::asio::awaitable<bool> {
+            ++asked;
+            co_return true;
+        }));
+    REQUIRE_FALSE(r.has_value());
+    CHECK(is_retryable(r.error()));
+    CHECK(asked == 0);
+}

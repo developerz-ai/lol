@@ -34,6 +34,15 @@ void keep_first(std::optional<Refill>& first, const Target& target, SystemTime a
     }
 }
 
+// What a longer reply may be refused for: the model gives less than its list says, the balance or
+// the key's tokens a minute do not cover it, or nobody behind a gateway serves it.
+bool may_be_the_length(const Error& error) {
+    constexpr std::array kStatuses{400, 402, 404, 413, 422};
+    return !error.output_started && !refuses_content(error) &&
+           (std::ranges::contains(kStatuses, error.status) || out_of_credit(error) ||
+            over_rate_size(error));
+}
+
 // The names in a gateway's refusal, for a line on the screen.
 std::string names(const Error& error) {
     constexpr std::size_t kShown = 3;
@@ -238,6 +247,30 @@ void Router::report_estimate(const Target& target,
     deps_.listener->on_usage(record);
 }
 
+void Router::report(const Target& target,
+                    const Request& request,
+                    std::expected<Message, Error>& result) const {
+    if (!result) {
+        const auto& error = result.error();
+        if (error.at_most != Usage{}) { // cut off or stopped: billed all the same
+            report_estimate(target, request, {.likely = error.likely, .most = error.at_most});
+        }
+        return;
+    }
+    auto& usage = result->usage;
+    const auto bytes = text_bytes(*result);
+    if (usage == Usage{} || (usage.out == 0 && bytes > 0 && !usage.cost_usd)) {
+        // The server never says, or lol stopped reading before it did.
+        const auto counted = estimate_usage(request, bytes, usage);
+        if (usage != Usage{}) {
+            usage.out = counted.likely.out;
+        }
+        report_estimate(target, request, counted);
+    } else {
+        report_usage(target, request, usage);
+    }
+}
+
 std::int64_t Router::likely_cached(const Target& target, const Request& request) const {
     const std::scoped_lock lock(gaps_->mutex);
     const auto it = gaps_->by_agent.find(agent_key(request));
@@ -312,13 +345,67 @@ void Router::call_ended(std::string_view agent, SystemTime started, const Messag
     }
 }
 
+boost::asio::awaitable<std::expected<Message, Error>> Router::try_once(const Target& target,
+                                                                       const Request& request,
+                                                                       EventSink& sink,
+                                                                       const NewKey& new_key) {
+    const auto key = target.provider->endpoint().key;
+    auto result = co_await target.provider->stream(request, sink);
+    if (!result && result.error().status == 401 && !result.error().output_started && new_key) {
+        const bool another = co_await new_key(target, key);
+        if (another) {
+            result = co_await target.provider->stream(request, sink);
+        }
+    }
+    co_return result;
+}
+
 boost::asio::awaitable<std::expected<Message, Error>>
-Router::stream(Request request, EventSink& sink, NewKey new_key) {
+Router::try_long(const Target& target,
+                 Request& request,
+                 std::int64_t usual,
+                 EventSink& sink,
+                 const NewKey& new_key) const {
+    auto result = co_await try_once(target, request, sink, new_key);
+    if (result || request.max_tokens <= usual || !may_be_the_length(result.error())) {
+        co_return result;
+    }
+    request.max_tokens = usual;
+    result = co_await try_once(target, request, sink, new_key);
+    if (result) {
+        const std::scoped_lock lock(gaps_->mutex);
+        gaps_->short_only = true;
+    }
+    co_return result;
+}
+
+boost::asio::awaitable<bool>
+Router::answers_at_all(const Target& target, const Request& like, NewKey new_key) const {
+    constexpr std::int64_t kFewestTokens = 16; // the least that OpenAI takes
+    // Nothing of the conversation, and no thinking: who breaks on that is asked without it.
+    Request tiny{.model = target.model, .max_tokens = kFewestTokens};
+    tiny.messages.push_back(Message{.parts = {Text{"hi"}}});
+    tiny.reasons = target.reasons;
+    tiny.thinking_form = target.thinking_form;
+    tiny.stands_for = target.stands_for;
+    tiny.deny_data_collection = like.deny_data_collection;
+    tiny.agent = like.agent;
+    tiny.session_secret = like.session_secret;
+    tiny.cache = false;
+    NullSink sink;
+    auto result = co_await try_once(target, tiny, sink, new_key);
+    report(target, tiny, result);
+    co_return result.has_value();
+}
+
+boost::asio::awaitable<std::expected<Message, Error>>
+Router::stream(Request request, EventSink& sink, NewKey new_key, Answers answers) {
     // One-shot requests (cache off) have no next call to keep a cache for.
     const auto agent = request.cache ? agent_key(request) : std::string{};
     const auto started = deps_.clock.now();
     request.cache_hour = request.cache_hour || (!agent.empty() && waits_long(agent));
-    auto result = co_await stream_targets(std::move(request), sink, std::move(new_key));
+    auto result =
+        co_await stream_targets(std::move(request), sink, std::move(new_key), std::move(answers));
     if (!agent.empty()) {
         call_ended(agent, started, result ? &*result : nullptr);
     }
@@ -326,16 +413,20 @@ Router::stream(Request request, EventSink& sink, NewKey new_key) {
 }
 
 boost::asio::awaitable<std::expected<Message, Error>>
-Router::stream_targets(Request request, EventSink& sink, NewKey new_key) {
+Router::stream_targets(Request request, EventSink& sink, NewKey new_key, Answers answers) {
     const auto wanted = request.reasoning;
+    const auto usual = request.max_tokens;
     std::vector<Target> stand_ins{};    // RouterDeps::fallback, as far as this call needed them
     stand_ins.reserve(deps_.fallbacks); // `pass` and `skipped` point into it
     std::size_t looked_up = 0;
+    bool all_answer = false; // others than this request: they were asked, and it is their last try
     while (true) {
         std::optional<Error> last{};
         std::optional<Error> failed{}; // the last target that failed for a reason other than fuel
         Soonest soonest{};
         std::optional<Refill> refill{};
+        std::vector<const Target*> unsure{}; // may_be_the_request()
+        bool may_be_back = false;            // one that failed in another way a wait cures
         std::vector<const Target*> pass{};
         const auto add = [&pass](const std::vector<Target>& targets) {
             for (const auto& target : targets) {
@@ -381,38 +472,21 @@ Router::stream_targets(Request request, EventSink& sink, NewKey new_key) {
                 request.reasons = target->reasons;
                 request.thinking_form = target->thinking_form;
                 request.stands_for = target->stands_for;
+                request.max_tokens = usual;
+                if (target == &targets_.front()) {
+                    const std::scoped_lock lock(gaps_->mutex);
+                    request.max_tokens =
+                        gaps_->short_only ? usual : std::max(usual, request.longest_reply);
+                }
 
                 bool out_of_fuel = false;
                 for (std::size_t attempt = 0;; ++attempt) {
-                    const auto key = target->provider->endpoint().key;
-                    auto result = co_await target->provider->stream(request, sink);
-                    if (!result && result.error().status == 401 && !result.error().output_started &&
-                        new_key) {
-                        const bool another = co_await new_key(*target, key);
-                        if (another) { // the same try
-                            result = co_await target->provider->stream(request, sink);
-                        }
-                    }
+                    auto result = co_await try_long(*target, request, usual, sink, new_key);
+                    report(*target, request, result);
                     if (result) {
-                        auto& usage = result->usage;
-                        const auto bytes = text_bytes(*result);
-                        if (usage == Usage{} || (usage.out == 0 && bytes > 0 && !usage.cost_usd)) {
-                            // The server never says, or lol stopped reading before it did.
-                            const auto counted = estimate_usage(request, bytes, usage);
-                            if (usage != Usage{}) {
-                                usage.out = counted.likely.out;
-                            }
-                            report_estimate(*target, request, counted);
-                        } else {
-                            report_usage(*target, request, usage);
-                        }
                         co_return std::move(*result);
                     }
                     Error error = std::move(result.error());
-                    if (error.at_most != Usage{}) { // cut off or stopped: billed all the same
-                        report_estimate(
-                            *target, request, {.likely = error.likely, .most = error.at_most});
-                    }
                     const auto now = deps_.clock.now();
                     const auto reset = error.kind == ErrorKind::cancelled
                                            ? std::nullopt
@@ -452,6 +526,11 @@ Router::stream_targets(Request request, EventSink& sink, NewKey new_key) {
                     }
                     if (is_retryable(*last)) {
                         soonest.add(*last, deps_.clock.now());
+                        if (may_be_the_request(*last)) {
+                            unsure.push_back(target);
+                        } else {
+                            may_be_back = true;
+                        }
                     }
                     failed = last;
                 }
@@ -487,11 +566,26 @@ Router::stream_targets(Request request, EventSink& sink, NewKey new_key) {
         // Park only when every target is out of fuel: a target that failed otherwise has had
         // its retries, and waiting for another's quota would retry it forever.
         if (failed) {
-            co_return std::unexpected(
-                is_retryable(*failed)
-                    ? std::move(soonest).take(refill ? std::optional{refill->at} : std::nullopt,
-                                              deps_.clock.now())
-                    : std::move(*failed));
+            if (!is_retryable(*failed)) {
+                co_return std::unexpected(std::move(*failed));
+            }
+            auto error = std::move(soonest).take(refill ? std::optional{refill->at} : std::nullopt,
+                                                 deps_.clock.now());
+            if (!answers || may_be_back || refill) {
+                co_return std::unexpected(std::move(error));
+            }
+            if (all_answer) {
+                error.only_this = true;
+                co_return std::unexpected(std::move(error));
+            }
+            all_answer = true;
+            for (std::size_t i = 0; all_answer && i < unsure.size(); ++i) {
+                all_answer = co_await answers(*unsure[i]);
+            }
+            if (!all_answer) {
+                co_return std::unexpected(std::move(error));
+            }
+            continue;
         }
         if (!refill) {
             co_return std::unexpected(

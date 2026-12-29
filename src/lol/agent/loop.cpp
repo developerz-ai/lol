@@ -388,10 +388,11 @@ std::int64_t reply_room(const ModelLimits& limits, std::int64_t wanted) {
 
 Failure failure_of(const provider::Error& error, std::string_view what) {
     const bool human = error.status == 401 || error.status == 403 || provider::out_of_credit(error);
+    const bool same_again = error.only_this || provider::refuses_content(error);
     return Failure{.message = std::string(what) + provider::describe(error),
-                   .cause = provider::refuses_content(error) ? Failure::Cause::content
-                            : human                          ? Failure::Cause::human
-                                                             : Failure::Cause::provider};
+                   .cause = same_again ? Failure::Cause::content
+                            : human    ? Failure::Cause::human
+                                       : Failure::Cause::provider};
 }
 
 struct Agent::Alarm {
@@ -1623,8 +1624,9 @@ asio::awaitable<Agent::Asked> Agent::ask_model(provider::Request& req) {
     std::size_t offset = 0;
     if (!spec_.models.empty()) {
         offset = std::min(model_index_, spec_.models.size() - 1);
-        models.assign(spec_.models.begin() + static_cast<std::ptrdiff_t>(offset),
-                      spec_.models.end());
+        // Asked on, it is the agent's own model that is waited for: the others had their turn.
+        const auto first = spec_.models.begin() + static_cast<std::ptrdiff_t>(offset);
+        models.assign(first, asks_on_ ? first + 1 : spec_.models.end());
     }
     services_.observer.on_ask(spec_.name, models.empty() ? req.model : models.front());
     const auto switched = [this, tell = failover_notice(services_.observer)](
@@ -1716,7 +1718,8 @@ asio::awaitable<bool> Agent::go_on_after_cut(const provider::Error& error) {
 asio::awaitable<std::optional<TurnEnd>> Agent::after_error(const provider::Error& error) {
     const bool overflow = provider::is_context_overflow(error); // the pictures are not to blame
     const bool refused = provider::refuses_content(error);
-    if (refused && !std::exchange(content_left_out_, true) &&
+    broken_since_ = error.broken_since;
+    if ((refused || error.only_this) && !std::exchange(content_left_out_, true) &&
         leave_out_last_output(history_, provider::describe(error))) {
         if (error.output_started) {
             services_.observer.on_restart(spec_.name);
@@ -1739,6 +1742,15 @@ asio::awaitable<std::optional<TurnEnd>> Agent::after_error(const provider::Error
     if (overflow && ++overflows_ <= kOverflowTries && services_.compactor != nullptr) {
         co_return co_await compact_for_request(Why::overflow);
     }
+    // It was not the newest output: something older, or how long it all is. A compaction changes
+    // both, once; with one message there is nothing to change.
+    if (error.only_this && overflows_ == 0 && history_.size() > 1 &&
+        spec_.compact.mode != CompactPolicy::Mode::off && services_.compactor != nullptr) {
+        ++overflows_;
+        services_.observer.on_notice(std::format(
+            "{}: {}; going on with a compacted history", spec_.name, provider::describe(error)));
+        co_return co_await compact_for_request(Why::overflow);
+    }
     // Signed thinking replayed behind bytes lol rewrote: without it the request is
     // whole, once. Nothing left to strip means the refusal was about something else.
     if (provider::refuses_thinking(error) && !std::exchange(thinking_retried_, true) &&
@@ -1752,6 +1764,11 @@ asio::awaitable<std::optional<TurnEnd>> Agent::after_error(const provider::Error
     if (cut && co_await go_on_after_cut(error)) {
         co_return std::nullopt;
     }
+    // The run would end here, over what may be a provider that is ill for a while: main asks on.
+    // Not a subagent: that would hold main up, which can give the work to another model.
+    if (error.only_this && spec_.role == "main" && !std::exchange(asks_on_, true)) {
+        co_return std::nullopt;
+    }
     auto why = failure_of(error, "provider error: ");
     if (cut) {
         why.message += std::format(
@@ -1763,9 +1780,13 @@ asio::awaitable<std::optional<TurnEnd>> Agent::after_error(const provider::Error
             why.message += std::format(": {}, after `/model` with another model", spec_.go_on);
         }
     }
-    if (error.back_at && spec_.role != "main") {
+    if ((error.back_at || error.only_this) && spec_.role != "main") {
         why.message += ". Give its work to another model: `task {model}`, or `set_models` "
                        "for all that come";
+    }
+    if (error.only_this && spec_.role == "main") {
+        why.message += std::format(". What was done stands: {}, after `/model` with another model",
+                                   spec_.go_on);
     }
     if (refused && spec_.role == "main") {
         why.message += std::format(
@@ -1798,6 +1819,8 @@ asio::awaitable<TurnEnd> Agent::run_on_strand(std::string user_text) {
     overflows_ = 0;
     reply_limit_ = 0;
     cut_waits_ = 0;
+    asks_on_ = false;
+    broken_since_.reset();
     cut_text_.clear(); // and a report of its own
     asked_written_ = false;
     heard_ = true;
@@ -1845,6 +1868,9 @@ asio::awaitable<TurnEnd> Agent::take_turns(Report& report) {
 
         auto req = request_shape();
         req.messages = history_;
+        req.long_reply = reply_limit_ == 0;
+        req.broken_since = broken_since_;
+        req.ask_on = asks_on_;
         auto asked = co_await ask_model(req);
         if (cancelled_) {
             if (asked.reply && *asked.reply &&
@@ -1873,6 +1899,8 @@ asio::awaitable<TurnEnd> Agent::take_turns(Report& report) {
         cut_waits_ = 0;
         thinking_retried_ = false;
         content_left_out_ = false;
+        asks_on_ = false;
+        broken_since_.reset();
         if (reply->stop == provider::StopReason::error) {
             // A failed reply is neither history nor work: its calls are never dispatched.
             auto said = provider::text_of(*reply);
@@ -1892,7 +1920,9 @@ asio::awaitable<TurnEnd> Agent::take_turns(Report& report) {
             settling_ = false;
         }
 
-        cut_at_ = history_.back().stop == provider::StopReason::max_tokens ? req.max_tokens : 0;
+        // What was asked for, or more where the model could write a longer reply.
+        const auto written = std::max(req.max_tokens, history_.back().usage.out);
+        cut_at_ = history_.back().stop == provider::StopReason::max_tokens ? written : 0;
         std::vector<provider::ToolCall> calls;
         for (const auto* c : tool_calls_of(history_.back())) {
             calls.push_back(*c);
@@ -1904,7 +1934,7 @@ asio::awaitable<TurnEnd> Agent::take_turns(Report& report) {
                                   .text =
                                       std::format("the model's reply was cut at max_tokens ({}) "
                                                   "{} times in a row",
-                                                  req.max_tokens,
+                                                  cut_at_,
                                                   kTruncatedRetries + 1),
                                   .stopped = true};
             }

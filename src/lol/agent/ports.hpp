@@ -44,7 +44,7 @@ struct Failure {
     enum class Cause : std::uint8_t {
         other,
         provider, // the provider refused or never answered
-        content,  // its filter refused what was sent: the same request gets the same answer
+        content,  // what was sent: its filter refused it, or it breaks on it, the same each time
         human     // and only a person can change that: payment, a refused key
     };
 

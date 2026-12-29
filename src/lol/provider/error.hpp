@@ -46,6 +46,11 @@ struct Error {
     // The picture a refusal names by its place in the request: its ordinal among the request's
     // pictures, in order (named_image).
     std::optional<std::size_t> image{};
+    // Its provider answers other requests: it breaks on this one, and no wait cures that. What
+    // may_be_the_request() turned out to be (Router::stream).
+    bool only_this = false;
+    // Of such a one: since when it has, without another kind of failure in between.
+    std::optional<std::chrono::system_clock::time_point> broken_since{};
 };
 
 [[nodiscard]] std::string_view to_string(ErrorKind kind);
@@ -80,8 +85,13 @@ struct Error {
 // Waiting can cure it: 408, 429, every 5xx but 501 and 505, a plan's window that is used up,
 // connect-level failures and a stream cut before any output. Not out_of_credit() or
 // over_rate_size(). Not what a gateway says no wait cures (GatewayVerdict::retryable false: an
-// account needs a login).
+// account needs a login), nor what fails at this one request (Error::only_this).
 [[nodiscard]] bool is_retryable(const Error& error);
+
+// A 5xx that leaves open whether the provider is down or breaks on this one request. Not a 503 or
+// 529: by its own word it has no room now, and a tiny request may get through where a long one does
+// not. Nor what says that asking later helps: a gateway's verdict, a `retry-after`.
+[[nodiscard]] bool may_be_the_request(const Error& error);
 
 // The same, after output had started: the reply is lost, and asking again can bring it whole.
 [[nodiscard]] bool is_cut_off(const Error& error);

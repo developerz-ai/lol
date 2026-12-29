@@ -3197,6 +3197,152 @@ TEST_CASE("loop: output that a content filter refuses is left out, and the run g
     }
 }
 
+namespace {
+
+// A request the provider breaks on each time, while it answers others (provider::Error::only_this).
+lol::provider::Error breaks_on_it() {
+    auto error = fake_error(500, R"({"error":{"message":"Internal error."}})");
+    error.provider = "work";
+    error.model = "glm";
+    error.only_this = true;
+    return error;
+}
+
+// The first answer, then `failures` requests the provider breaks on, then an answer again.
+TurnEnd run_with(Rig& rig, FakeProvider& summary, int failures) {
+    rig.tools.add(
+        "read", [](const auto& c, const auto&) { return ok(c, "the page it breaks on"); }, true);
+    rig.provider.push(calls({call("r1", "read", {{"path", "a"}})}));
+    for (int i = 0; i < failures; ++i) {
+        rig.provider.push(FakeProvider::Reply(std::unexpected(breaks_on_it())));
+    }
+    rig.provider.push(say("done"));
+    Compactor compactor(summary, "cheap", "SUMMARISE");
+    return run_async([&](auto ex) {
+        return [](auto ex2, Rig& r, Compactor& c) -> asio::awaitable<TurnEnd> {
+            auto spec = r.spec();
+            spec.models = {"model-a"};
+            auto services = r.services();
+            services.compactor = &c;
+            Agent agent(ex2, std::move(spec), services);
+            co_return co_await agent.run("read it");
+        }(ex, rig, compactor);
+    });
+}
+
+} // namespace
+
+TEST_CASE("loop: a request its provider breaks on is changed until it goes through",
+          "[agent][loop]") {
+    // Without its newest output first, then with a compacted history: each once, and no more.
+    const int failures = GENERATE(1, 2, 3, 4);
+    CAPTURE(failures);
+    Rig rig;
+    FakeProvider summary;
+    summary.push(say("It read a page."));
+    const auto end = run_with(rig, summary, failures);
+    const auto reqs = rig.provider.requests();
+    REQUIRE(reqs.size() == static_cast<std::size_t>(failures == 4 ? 5 : failures + 2));
+    const auto second = all_text(reqs[2].messages);
+    CHECK_FALSE(second.contains("the page it breaks on"));
+    CHECK(second.contains("[output left out: work/glm: 500"));
+    CHECK(second.contains("it answers other requests"));
+    CHECK(summary.requests().size() == (failures > 1 ? 1U : 0U));
+    if (failures < 4) { // the fourth is asked on: it is the hub that takes its time over it
+        CHECK(end.text == "done");
+        return;
+    }
+    CHECK(end.status == TurnEnd::Status::failed);
+    CHECK(end.cause == Failure::Cause::content); // `lol -p` ends with 2, and resumes nothing
+    CHECK(end.text.contains("work/glm: 500 — Internal error; it answers other requests"));
+    CHECK(end.text.contains("What was done stands"));
+    CHECK(end.text.contains("/model"));
+}
+
+TEST_CASE("loop: a request with nothing left to change is main's to ask on for, and nobody else's",
+          "[agent][loop]") {
+    // What a subagent waits for holds main up, which can give the work to another model.
+    const std::string role = GENERATE("main", "worker");
+    CAPTURE(role);
+    const auto first = std::chrono::system_clock::time_point{std::chrono::hours{1}};
+    Rig rig;
+    std::vector<bool> asked_on;
+    rig.provider.respond([&](const auto& req) -> FakeProvider::Reply {
+        CHECK(req.broken_since.has_value() == !asked_on.empty());
+        CHECK(req.broken_since.value_or(first) == first);
+        asked_on.push_back(req.ask_on);
+        auto error = breaks_on_it();
+        error.broken_since = first;
+        return std::unexpected(std::move(error));
+    });
+    FakeProvider summary;
+    Compactor compactor(summary, "cheap", "SUMMARISE");
+    const auto end = run_async([&](auto ex) {
+        return [](auto ex2, Rig& r, Compactor& c, std::string as) -> asio::awaitable<TurnEnd> {
+            auto spec = r.spec();
+            spec.models = {"model-a"};
+            spec.role = as;
+            auto services = r.services();
+            services.compactor = &c;
+            Agent agent(ex2, std::move(spec), services);
+            co_return co_await agent.run("go");
+        }(ex, rig, compactor, role);
+    });
+    CHECK(asked_on == (role == "main" ? std::vector<bool>{false, true} : std::vector<bool>{false}));
+    CHECK(summary.requests().empty()); // one message: a summary would change nothing
+    CHECK(end.status == TurnEnd::Status::failed);
+    CHECK(end.text.contains("it answers other requests"));
+    CHECK(end.text.contains("another model"));
+}
+
+TEST_CASE("loop: only an agent's own steps may take a longer reply, and a cut there says how long",
+          "[agent][loop]") {
+    Rig rig;
+    rig.tools.add("read", [](const auto& c, const auto&) { return ok(c, "text"); }, true);
+    std::vector<bool> longer;
+    rig.provider.respond([&](const auto& req) -> FakeProvider::Reply {
+        longer.push_back(req.long_reply);
+        if (longer.size() > 1) {
+            return say("done");
+        }
+        auto cut = calls({call("r1", "read", {{"path", "a"}})});
+        std::get<lol::provider::ToolCall>(cut.parts.back()).raw_args = R"({"path)";
+        cut.stop = lol::provider::StopReason::max_tokens;
+        return cut;
+    });
+    run_async([&](auto ex) {
+        return [](auto ex2, Rig& r) -> asio::awaitable<void> {
+            auto spec = r.spec();
+            spec.max_tokens = 5; // the fake writes 10, as a model that was allowed more would
+            Agent agent(ex2, std::move(spec), r.services());
+            (void)co_await agent.run("go");
+            CHECK_FALSE(agent.request_shape().long_reply); // what a summary is made of
+        }(ex, rig);
+    });
+    CHECK(longer == std::vector<bool>{true, true});
+    const auto told = all_text(rig.provider.requests().back().messages);
+    CAPTURE(told);
+    CHECK(told.contains("(10 tokens)"));
+}
+
+TEST_CASE("loop: a request that breaks one model goes to the next of the list", "[agent][loop]") {
+    Rig rig;
+    rig.provider.respond([](const auto& req) -> FakeProvider::Reply {
+        if (req.model == "model-a") {
+            return std::unexpected(breaks_on_it());
+        }
+        return say("done");
+    });
+    const auto end = run_async([&](auto ex) {
+        return [](auto ex2, Rig& r) -> asio::awaitable<TurnEnd> {
+            Agent agent(ex2, r.spec(), r.services());
+            co_return co_await agent.run("go");
+        }(ex, rig);
+    });
+    CHECK(end.text == "done");
+    CHECK(rig.provider.requests().size() == 2);
+}
+
 TEST_CASE("loop: the user's own words refused by a content filter end the turn, said as such",
           "[agent][loop]") {
     Rig rig;
