@@ -250,10 +250,13 @@ if(LOL_BUILD_TESTS)
   target_link_libraries(lol_tests PRIVATE lol_core Catch2::Catch2WithMain)
   target_compile_definitions(lol_tests PRIVATE LOL_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
   if(LOL_SANITIZE)
-    # Clang compiles a test file 2.5 times as fast at -O0 (guards_test.cpp: 21 s instead of 54), and
-    # the tests run no slower. Not GCC: at -O0 they ran 258 s instead of 182, at -O1 it takes
-    # Boost's use_future for uninitialized. lol's own code keeps -O2 with both.
+    # Keep cold test compilation cheap without changing sanitizer flags.
+    # GCC at -O1 warns in Boost's use_future; the partitioned CI builds keep -O2.
     set(LOL_TEST_OPTIMIZE $<$<CXX_COMPILER_ID:Clang>:-O0>)
+    if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND LOL_SANITIZE MATCHES "(^|,)address(,|$)"
+        AND lol_part_n EQUAL 1)
+      set(LOL_TEST_OPTIMIZE -O0)
+    endif()
     target_compile_options(lol_tests PRIVATE ${LOL_TEST_OPTIMIZE})
   endif()
   lol_discover_tests(lol_tests TIMEOUT 120)
