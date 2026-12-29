@@ -9,6 +9,7 @@ describe('boundAwaits', () => {
     const one = '\nauto [ec, n] = co_await read(c);\n';
     expect(found(one)).toEqual(['src/a.cpp:2']);
     expect(found(`/* a\nb */${one}ok();${one}`)).toEqual(['src/a.cpp:3', 'src/a.cpp:5']);
+    expect(found(`// a \\\nb${one}`)).toEqual(['src/a.cpp:3']);
   });
 
   test.each([
@@ -46,6 +47,9 @@ describe('boundAwaits', () => {
     '// kept on: \\\r\nauto [a, b] = co_await read();',
     '// kept on: \\ \t\nauto [a, b] = co_await read();',
     'say("kept on \\ \nauto [a, b] = co_await read();");',
+    'say("two \\\\ \nn auto [a, b] = co_await read();");',
+    'say("two \\\\\nn auto [a, b] = co_await read();");',
+    "at('\\\\\nn', a); // auto [a, b] = co_await read();",
     'autos[a] = co_await f();',
   ])('what is right is left alone: %s', (text) => {
     expect(found(text)).toEqual([]);

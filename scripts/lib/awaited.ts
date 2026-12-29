@@ -5,12 +5,14 @@
 // was never made. Without optimization that crashes. First the value, then its names, is right with
 // every compiler. Their -Wmaybe-uninitialized sees only some of the places.
 
-/**
- * Comments, then raw strings, strings and characters; 1'000 is a number. A backslash joins the next
- * line to its own, also with blanks after it (C++23).
- */
+/** What joins a line to the next, before anything else is read: C++23 lets blanks follow it. */
+const SPLICE = /\\[^\S\n]*\n/g;
+
+/** Comments, then raw strings, strings and characters; 1'000 is a number. */
 const NOT_CODE =
-  /\/\/(?:\\[^\S\n]*\n|[^\n])*|\/\*[\s\S]*?\*\/|(?<!\w)(?:u8|[uUL])?R"([^()\\\s]{0,16})\([\s\S]*?\)\1"|"(?:\\(?:[^\S\n]*\n|[\s\S])|[^"\\\n])*"|(?<![\da-fA-F])'(?:\\[\s\S]|[^'\\\n])*'/g;
+  /\/\/[^\n]*|\/\*[\s\S]*?\*\/|(?<!\w)(?:u8|[uUL])?R"([^()\\\s]{0,16})\([\s\S]*?\)\1"|"(?:\\.|[^"\\\n])*"|(?<![\da-fA-F])'(?:\\.|[^'\\\n])*'/g;
+
+const blank = (found: string): string => ' '.repeat(found.length);
 
 /** Up to where the value of a structured binding begins: `auto const& [a, b] =`, `{` or `(`. */
 const BINDING =
@@ -48,12 +50,13 @@ export function boundAwaits(sources: ReadonlyMap<string, string>): string[] {
   const out: string[] = [];
   for (const [file, text] of [...sources].sort(([a], [b]) => (a < b ? -1 : 1))) {
     if (!text.includes('co_await')) continue;
-    const code = text.replace(NOT_CODE, (found) => found.replace(/[^\n]/g, ' '));
+    // As long as the text, so that a place in one is the same place in the other.
+    const code = text.replace(SPLICE, blank).replace(NOT_CODE, blank);
     let line = 1;
     let counted = 0;
     for (const { 0: head, index } of code.matchAll(BINDING)) {
       if (!awaits(code, index + head.length)) continue;
-      for (; counted < index; counted++) if (code.charCodeAt(counted) === 10) line++;
+      for (; counted < index; counted++) if (text.charCodeAt(counted) === 10) line++;
       out.push(
         `${file}:${line}: GCC 15 miscompiles \`auto [a, b] = co_await …\`: write \`auto awaited = co_await …; auto& [a, b] = awaited;\` (scripts/lib/awaited.ts)`,
       );
