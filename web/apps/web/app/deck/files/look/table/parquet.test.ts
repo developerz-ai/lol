@@ -131,6 +131,40 @@ test('each kind of value is shown as it is meant', async () => {
   );
 });
 
+test('a number of two bytes is one, with as few digits as tell it from the others', async () => {
+  const kind = { type: FIXED, as: { 2: whole(2), ...meant(15) } };
+  for (const [bits, shown] of [
+    ...[[0x4248, '3.14'] as const, [0xc248, '-3.14'] as const, [0x3c00, '1.0'] as const],
+    ...[[0x2e66, '0.1'] as const, [0x7bff, '65500.0'] as const, [0x0001, '6.0e-08'] as const],
+    ...[[0x0400, '6.104e-05'] as const, [0x0000, '0.0'] as const, [0x7c00, 'Inf'] as const],
+    ...[[0x2000, '0.007813'] as const, [0xfc00, '-Inf'] as const, [0x7e00, 'NaN'] as const],
+  ]) {
+    const values = [Uint8Array.of(bits & 255, bits >> 8)];
+    expect([bits, await column({ ...kind, values })]).toEqual([bits, [number(shown)]]);
+  }
+  const columns = await leafOf(parquetOf([{ name: 'a', ...kind, values: [] }]), 'Columns');
+  expect((await rowsOf(columns))[0]?.[1]).toBe('float16');
+});
+
+test('what this reader does not know is shown as its bytes, and not as what these look like', async () => {
+  const values = [text('HB')];
+  const bytes = { text: '2B: 48 42', is: 'bytes' as const };
+  // BSON by its new and by its old number, a stretch of time, and one that there is none of yet.
+  for (const as of [meant(13), { 6: whole(20) }, { 6: whole(21) }, meant(99)]) {
+    expect([as, await column({ type: BINARY, as, values })]).toEqual([as, [bytes]]);
+  }
+  expect(await column({ type: FIXED, as: { 2: whole(2), ...meant(99) }, values })).toEqual([bytes]);
+  // A time in parts of a second that nobody has heard of is the plain number, and says no more.
+  const strange = meant(8, { 1: flag(true), 2: struct({ 9: struct({}) }) });
+  const file = parquetOf([{ name: 'a', type: INT64, as: strange, values: [int64(5n)] }]);
+  expect(await rowsOf(await leafOf(file, 'Rows'))).toEqual([['5']]);
+  expect((await rowsOf(await leafOf(file, 'Columns')))[0]?.[1]).toBe('int64');
+  // Nor are the parts of something that is not known known by themselves.
+  const schema = [branch('v', 1, meant(16)), leaf({ name: 'value', type: BINARY })];
+  const parts = parquetOf([{ name: 'value', type: BINARY, values, depth: 2 }], { schema, top: 1 });
+  expect(await (await leafOf(parts, 'Rows')).rows(0, 1)).toEqual([[bytes]]);
+});
+
 test('a text is one also where nobody says so, and what is none is shown as bytes', async () => {
   const said = await column({
     type: BINARY,

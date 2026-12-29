@@ -16,6 +16,7 @@ export interface Meaning {
     | 'bytes'
     | 'date'
     | 'decimal'
+    | 'half'
     | 'list'
     | 'map'
     | 'text'
@@ -68,6 +69,9 @@ export interface Footer {
   readonly groups: readonly Group[];
 }
 
+/** What this reader has not heard of: its bytes are shown, and not what they look like. */
+const UNKNOWN: Meaning = { is: 'bytes' };
+
 /** What a file from before 2018 says in place of its meaning, by its number. */
 const OLD: Readonly<Record<number, Meaning>> = {
   0: { is: 'text' },
@@ -102,7 +106,8 @@ const timeOf =
   (read: Thrift): Meaning => {
     const unit = (from: Thrift) => from.struct({ 1: nothing, 2: nothing, 3: nothing });
     const { 1: isUtc = false, 2: said = {} } = read.struct({ 1: flag, 2: unit });
-    return { is, isUtc, places: PLACES[Number(Object.keys(said)[0])] ?? 0 };
+    const places = PLACES[Number(Object.keys(said)[0])];
+    return places === undefined ? UNKNOWN : { is, isUtc, places };
   };
 
 const meaningOf =
@@ -120,7 +125,7 @@ const wholeIn = (read: Thrift): Meaning => {
 };
 
 /** One of these is there, and what it says of itself in it. */
-const meaningIn = (read: Thrift): Meaning | undefined =>
+const meaningIn = (read: Thrift): Meaning =>
   Object.values(
     read.struct({
       1: meaningOf('text'),
@@ -134,8 +139,9 @@ const meaningIn = (read: Thrift): Meaning | undefined =>
       10: wholeIn,
       12: meaningOf('text'),
       14: meaningOf('uuid'),
+      15: meaningOf('half'),
     }),
-  )[0];
+  )[0] ?? UNKNOWN;
 
 const elementIn = (read: Thrift): Element => {
   const found = read.struct({
@@ -143,7 +149,8 @@ const elementIn = (read: Thrift): Element => {
     10: meaningIn,
   });
   const { 1: physical, 2: length = 0, 3: repetition = 0, 4: name = '', 5: children = 0 } = found;
-  const { 6: number = -1, 7: places = 0, 8: digits = 0, 10: meaning = OLD[number] } = found;
+  const { 6: number, 7: places = 0, 8: digits = 0 } = found;
+  const { 10: meaning = number === undefined ? undefined : (OLD[number] ?? UNKNOWN) } = found;
   return {
     ...{ name, length, repetition, children },
     physical: children > 0 ? undefined : physical,

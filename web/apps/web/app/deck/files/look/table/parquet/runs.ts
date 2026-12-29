@@ -9,7 +9,7 @@ const MOST_BITS = 32;
 export const numbersIn = (bytes: Bytes, bits: number, count: number): Uint32Array => {
   if (bits > MOST_BITS) throw because('broken');
   const out = new Uint32Array(count);
-  let [at, done] = [0, 0];
+  let [at, done, empty] = [0, 0, 0];
   /** From this bit on, the lowest first. */
   const numberAt = (from: number): number => {
     let value = 0;
@@ -34,7 +34,8 @@ export const numbersIn = (bytes: Bytes, bits: number, count: number): Uint32Arra
     const many = isRun ? head / 2 : ((head - 1) / 2) * 8;
     const end = Math.min(count, done + many);
     const long = Math.ceil(((isRun ? 1 : end - done) * bits) / 8);
-    if (at + long > bytes.length) throw because('broken');
+    if (many === 0) empty += 1;
+    if (at + long > bytes.length || empty > count) throw because('broken');
     if (isRun) out.fill(numberAt(at * 8), done, end);
     else
       for (let nth = done; nth < end; nth += 1) out[nth] = numberAt(at * 8 + (nth - done) * bits);

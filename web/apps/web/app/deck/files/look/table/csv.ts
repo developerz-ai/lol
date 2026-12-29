@@ -1,11 +1,24 @@
 // A CSV or TSV file as a table: RFC 4180 (https://www.rfc-editor.org/rfc/rfc4180) as the world writes
-// it. Such a file does not say how it is written, so its letters, the sign between its cells,
-// how a quote in one is escaped and whether it has a head are judged here. Where its rows begin is found in its bytes, once; the cells
-// of a row are made when somebody looks at it.
+// it. Such a file does not say how it is written, so its letters, the sign between its cells, how a
+// quote in one is escaped and whether it has a head are judged here. Where its rows begin is found in
+// its bytes, once; the cells of a row are made when somebody looks at it.
 import { because } from '../errors';
 import type { Book, Cell, Row, Table } from '../grid/book';
 import type { Bytes } from '../source';
 import type { Stage } from '../viewer';
+import {
+  afterCell,
+  CR,
+  isByBackslash,
+  LF,
+  MOST_QUOTED,
+  SIGNS,
+  TAB,
+  unquoted,
+  type Way,
+  type Writing,
+  wayOf,
+} from './csv/quotes';
 
 /**
  * Of a longer file its beginning is shown. On a line of 20 Mbit/s, which the terminals use as well,
@@ -20,8 +33,6 @@ const STEP = 2 * 1024 * 1024;
 const MOST_ROWS = 2 ** 20;
 /** As many as Excel has: a line with more is no row of a table. */
 const MOST_COLUMNS = 2 ** 14;
-/** A quote that is open for longer was none: without this, one that is never closed hides the rest. */
-const MOST_QUOTED = 1024 * 1024;
 /** What the sign between cells is judged by: more, as long as there are fewer whole rows in it. */
 const SAMPLE = 32 * 1024;
 const LEAST_ROWS = 5;
@@ -35,33 +46,7 @@ const NEAR = 0.1;
 const JUDGED_ROWS = 100;
 const JUDGED_CELLS = 10_000;
 
-const [TAB, LF, CR, BLANK, QUOTE, BACKSLASH] = [9, 10, 13, 32, 34, 92];
-/** Where nothing tells two of them apart, it is the one that stands first here. */
-const SIGNS = [...',;\t|'].map((sign) => sign.charCodeAt(0));
 const COMMA = 44;
-
-interface Writing {
-  /** A quote in a cell has a backslash before it, `\"`, and is not written twice. */
-  readonly isEscaped: boolean;
-  /** The file goes on behind the last byte. */
-  readonly isCut?: boolean;
-}
-
-/** How the cells of a file are found. */
-interface Way extends Writing {
-  /** For each byte whether a cell ends before it. */
-  readonly ends: Uint8Array;
-  /** Where the first quote stands that was read as none. */
-  loose: number;
-  /** A quote stands where nobody writes one who writes in this way. */
-  isOdd: boolean;
-}
-
-const wayOf = (signs: readonly number[], writing: Writing): Way => {
-  const ends = new Uint8Array(256);
-  for (const byte of [LF, CR, ...signs]) ends[byte] = 1;
-  return { ...writing, ends, loose: Infinity, isOdd: false };
-};
 
 /** In UTF-8, or in letters of one byte: both have the signs that count here at the same numbers. */
 const evened = (bytes: Bytes): Bytes => {
@@ -71,53 +56,6 @@ const evened = (bytes: Bytes): Bytes => {
   if (!isLittle && !(first === 0xfe && second === 0xff)) return bytes;
   const text = new TextDecoder(isLittle ? 'utf-16le' : 'utf-16be').decode(bytes);
   return new TextEncoder().encode(text);
-};
-
-const asWords = (open: number, way: Way): number => {
-  way.isOdd = true;
-  way.loose = Math.min(way.loose, open);
-  return open + 1;
-};
-
-/**
- * Where the quotes end that open at `open`. When they are none it is the place after the first: that
- * is a sign of the cell like any other then. They are none when nothing closes them, and when they
- * go over the end of a line and close in the middle of words: there the next cell opens its own.
- */
-const afterQuotes = (bytes: Bytes, open: number, way: Way): number => {
-  const end = Math.min(bytes.length, open + MOST_QUOTED);
-  let isOver = false;
-  for (let at = open + 1; at < end; at += 1) {
-    const byte = bytes[at];
-    if (byte === LF || byte === CR) isOver = true;
-    if (byte === BACKSLASH && way.isEscaped) at += 1;
-    if (byte !== QUOTE) continue;
-    if (bytes[at + 1] === QUOTE) {
-      way.isOdd ||= way.isEscaped;
-      at += 1;
-      continue;
-    }
-    let next = at + 1;
-    while (bytes[next] === BLANK) next += 1;
-    if (next >= bytes.length || way.ends[bytes[next] ?? 0] === 1) return next;
-    way.isOdd = true;
-    return isOver ? asWords(open, way) : next;
-  }
-  // It may close behind the cut: then this row is not whole, and is left out.
-  return way.isCut && end === bytes.length ? end : asWords(open, way);
-};
-
-/** Where the cell ends that begins at `from`: at a sign between cells, the end of a line or of all. */
-const afterCell = (bytes: Bytes, from: number, way: Way): number => {
-  const { ends } = way;
-  let at = from;
-  // Some write a blank after each comma: the quotes behind it are quotes all the same.
-  while (bytes[at] === BLANK) at += 1;
-  if (bytes[at] === QUOTE) at = afterQuotes(bytes, at, way);
-  for (; at < bytes.length && ends[bytes[at] ?? 0] === 0; at += 1) {
-    if (bytes[at] === QUOTE) way.isOdd = true;
-  }
-  return at;
 };
 
 /** What Excel reads and writes above such a file, to say what stands between its cells. */
@@ -158,10 +96,16 @@ const withoutEmpty = (edges: Uint32Array, size: number): number => {
  * Every row. An empty line is one only where all rows have one cell, as that can be a value which is
  * not there: without it those below would have the numbers of others. Before the first row it is none.
  * With backslashes it ends where these do not explain a quote, or where a row is not as long as the
- * others, for the programs that write them write a table: then the file is not written in that way.
+ * others, for the programs that write them write a table: then the file is not written in that way, nor
+ * where it would be too much, as the other way has read it.
  */
 const find = async (bytes: Bytes, sign: number, way: Way, stage: Stage): Promise<Found> => {
   const found = (more: boolean): Found => ({ edges, size, width, more });
+  const tooLong = (): Found => {
+    if (!way.isEscaped) throw because('tooLong');
+    way.isOdd = true;
+    return found(true);
+  };
   let edges = new Uint32Array(2048);
   let [size, width, turn] = [0, 0, STEP];
   for (let at = 0; at < bytes.length; at = endOfLine(bytes, at) + 1) {
@@ -174,13 +118,12 @@ const find = async (bytes: Bytes, sign: number, way: Way, stage: Stage): Promise
     for (; ; at += 1, cells += 1) {
       at = afterCell(bytes, at, way);
       if (bytes[at] !== sign) break;
-      if (cells === MOST_COLUMNS) throw because('tooLong');
+      if (cells === MOST_COLUMNS) return tooLong();
     }
     if (at === start && size === 0) continue;
     // Its end was not read.
     if (way.isCut && at === bytes.length) {
-      if (size === 0) throw because('tooLong');
-      return found(true);
+      return size === 0 ? tooLong() : found(true);
     }
     if (cells > 1 && width === 1) size = withoutEmpty(edges, size);
     if (at === start && width > 1) continue;
@@ -219,29 +162,6 @@ const isNumber = (text: string): boolean => {
   return NUMBER.test(bare) && !NO_NUMBER.test(bare);
 };
 
-/**
- * MySQL has a backslash before each one, before a quote and before the end of a line. Spark has it only
- * before a quote and at the end of a cell: one that stands before anything else shows that it is Spark.
- */
-const unescaped = (inside: string): string => {
-  if (!inside.replace(/\\[\\"\n0]/g, '').includes('\\')) {
-    return inside.replace(/\\([\\"\n])/g, '$1');
-  }
-  return inside.replace(/(\\+)("?)/g, (all, run: string, quote: string, at: number) => {
-    const isDoubled = quote !== '' || at + all.length === inside.length;
-    return isDoubled ? run.slice(0, run.length / 2) + quote : all;
-  });
-};
-
-/** What is written in a cell. With a single quote among its quotes these belong to its words. */
-const unquoted = (written: string, isEscaped: boolean): string => {
-  const text = written.trim();
-  if (text.length < 2 || !text.startsWith('"') || !text.endsWith('"')) return written;
-  const inside = text.slice(1, -1);
-  if (isEscaped) return unescaped(inside);
-  return inside.replaceAll('""', '').includes('"') ? written : inside.replaceAll('""', '"');
-};
-
 const STRICT = new TextDecoder('utf-8', { fatal: true });
 const UTF8 = new TextDecoder();
 const WINDOWS = new TextDecoder('windows-1252');
@@ -270,7 +190,7 @@ const rowOf = (bytes: Bytes, way: Way): Row => {
   for (let at = 0; ; at += 1) {
     const start = at;
     at = afterCell(bytes, at, way);
-    const text = unquoted(letters.decode(bytes.subarray(start, at)), way.isEscaped);
+    const text = unquoted(letters.decode(bytes.subarray(start, at)), way);
     cells.push(isNumber(text) ? { text, is: 'number' } : { text });
     if (at >= bytes.length) return cells;
   }
@@ -445,9 +365,9 @@ const tableOf = async (stage: Stage): Promise<Table> => {
   };
   const standard = await readBy(false);
   const other = standard.way.isOdd ? await readBy(true) : standard;
-  const { edges, size, width, more, sign, way } = other.way.isOdd ? standard : other;
-  const { loose, isEscaped } = way;
-  const inRow = wayOf([sign], { isEscaped });
+  const { edges, size, width, more, sign, way } = isByBackslash(standard, other) ? other : standard;
+  const { loose, isEscaped, isSpark } = way;
+  const inRow = { ...wayOf([sign], { isEscaped }), isSpark };
   const rows = (from: number, to: number): readonly Row[] =>
     Array.from({ length: to - from }, (_, at) => {
       const place = (from + at) * 2;

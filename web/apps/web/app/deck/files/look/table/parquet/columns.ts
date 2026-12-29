@@ -72,6 +72,8 @@ const plainType = ({ physical = 0, length, meaning }: Element): string => {
       return `${is}(${SECONDS[places] ?? '?'}${isUtc === true ? ', UTC' : ''})`;
     case 'whole':
       return `${isSigned === true ? '' : 'u'}int${bits}`;
+    case 'half':
+      return 'float16';
     case 'date':
     case 'uuid':
       return is;
@@ -106,16 +108,18 @@ const typeOf = ({ element, children }: Node, isOne = false): string => {
 
 export const columnsOf = (elements: readonly Element[]): readonly Column[] => {
   const columns: Column[] = [];
-  const add = (node: Node, before: string, above: number): void => {
+  /** `within`: what is meant by the one it stands in, where that is not known. */
+  const add = (node: Node, before: string, above: number, within?: Meaning): void => {
     const { element, children, at } = node;
-    const { physical, length, meaning, repetition } = element;
+    const { physical, length, meaning = within, repetition } = element;
     const name = short(before + named(element.name));
     const levels = above + (repetition === OPTIONAL ? 1 : 0);
     const isMany = repetition === REPEATED || meaning?.is === 'list' || meaning?.is === 'map';
     if (isMany || (physical === undefined && children.length === 0)) {
       columns.push({ name, at, type: typeOf(node) });
     } else if (physical === undefined) {
-      for (const child of children) add(child, `${name}.`, levels);
+      const unknown = meaning?.is === 'bytes' ? meaning : undefined;
+      for (const child of children) add(child, `${name}.`, levels, unknown);
     } else {
       const flat = { at, physical, length, meaning, levels };
       columns.push({ name, at, type: typeOf(node), flat });

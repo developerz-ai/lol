@@ -106,6 +106,23 @@ const wholeOf = (value: bigint, meaning: Meaning | undefined): Cell => {
   }
 };
 
+const realOf = (t: LookTranslator, value: number): Cell =>
+  Number.isNaN(value) ? number('NaN') : cellOf(t, { value, size: 8, isCut: false });
+
+/** https://en.wikipedia.org/wiki/Half-precision_floating-point_format */
+const halfOf = (bits: number): number => {
+  const [power, rest] = [(bits >> 10) & 31, bits & 1023];
+  const sign = bits >> 15 ? -1 : 1;
+  if (power === 31) return rest === 0 ? sign * Infinity : Number.NaN;
+  // Between it and the next one.
+  const step = 2 ** (Math.max(power, 1) - 25);
+  const value = (power === 0 ? rest : rest + 1024) * step;
+  const short = [1, 2, 3, 4, 5].map((digits) => Number(value.toPrecision(digits)));
+  // Below a power of two the next one is nearer.
+  const near = rest === 0 ? step / 4 : step / 2;
+  return sign * (short.find((one) => Math.abs(one - value) < near) ?? value);
+};
+
 const uuidOf = (bytes: Bytes): string =>
   Array.from(bytes, (byte) => byte.toString(16).padStart(2, '0'))
     .join('')
@@ -136,11 +153,11 @@ const bytesOf = (t: LookTranslator, bytes: Bytes, meaning: Meaning | undefined):
     return number(decimalOf(bigOf(bytes), meaning));
   }
   if (meaning?.is === 'uuid' && size === 16) return { text: uuidOf(bytes) };
+  if (meaning?.is === 'half' && size === 2) {
+    return realOf(t, halfOf((bytes[0] ?? 0) + (bytes[1] ?? 0) * 256));
+  }
   return cellOf(t, { value: bytes.subarray(0, MOST_BYTES), size, isCut: size > MOST_BYTES });
 };
-
-const realOf = (t: LookTranslator, value: number): Cell =>
-  Number.isNaN(value) ? number('NaN') : cellOf(t, { value, size: 8, isCut: false });
 
 /** One after the other with nothing between them, and before each of no fixed length how long it is. */
 export const plainOf = (t: LookTranslator, bytes: Bytes, count: number, column: Flat): Values => {

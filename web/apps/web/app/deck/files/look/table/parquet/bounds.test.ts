@@ -1,4 +1,5 @@
 // What is not read of a Parquet file, and what of a large or a broken one is.
+import { gzipSync } from 'node:zlib';
 import { expect, test } from '@ultimat3/testing';
 import {
   BINARY,
@@ -7,13 +8,20 @@ import {
   double,
   INT32,
   int32,
+  large,
   leaf,
+  list,
   parquetOf,
   struct,
+  whole,
 } from '../../../../../../../../packages/relay/dev/samples/parquet';
+import { asBrowser } from '../../../../../../test/archive-file';
 import {
+  atOnePlace,
   bookOf,
   column,
+  footed,
+  headOf,
   leafOf,
   number,
   one,
@@ -21,6 +29,7 @@ import {
   stageOf,
   why,
 } from '../../../../../../test/parquet-file';
+import { stopwatch } from '../../../../../../test/stopwatch';
 import { because, toldIn } from '../../errors';
 import type { Table } from '../../grid/book';
 import { parquetBook } from '../parquet';
@@ -70,6 +79,11 @@ test('a column that is not read is named with its reason, and the others stay', 
       'The file has 1 row. Not shown here: no. 0, no. 1, no. 2, no. 3, no. 4, no. 5, no. 6, no. 7, no. 8, no. 9, and 15 more (packed with zstd, which this browser cannot unpack).',
     );
   });
+  // With a reason of its own for each of a hundred thousand, these would be megabytes too.
+  const own = Array.from({ length: 12 }, (_, at) => one(`no. ${at}`, { codec: 100 + at }));
+  expect((await leafOf(parquetOf([one('a'), ...own]), 'Rows')).note).toEndWith(
+    '; no. 9 (packed with #109, which this browser cannot unpack); 2 more.',
+  );
   // Where the browser has it, it is read.
   const read = await leafOf(parquetOf([one('z', { codec: 6 })]), 'Rows');
   expect([await rowsOf(read), read.note]).toEqual([[['1']], undefined]);
@@ -233,6 +247,91 @@ test(
       note: 'Not shown here: c4 (too large).',
     });
     expect(asked.reduce((sum, { length }) => sum + length, 0)).toBeLessThan(49 * MB);
+  },
+  { timeoutMs: 60_000 },
+);
+
+test('what is small twice can be much once: columns in groups of rows', async () => {
+  const named = (many: number) =>
+    Array.from({ length: many }, () => leaf({ name: 'a', type: INT32 }));
+  const nothing = struct({ 1: list([]), 3: large(1) });
+  const fileOf = (columns: number, groups: number) =>
+    footed(
+      new Uint8Array(),
+      struct({
+        2: list([branch('all', columns), ...named(columns)]),
+        4: list(Array(groups).fill(nothing)),
+      })[1],
+    );
+  expect(await why(bookOf(fileOf(1000, 500)))).toBe('it was read');
+  expect(await why(bookOf(fileOf(1001, 500)))).toBe('tooLong');
+});
+
+test(
+  'nor does it help that many columns lie at one place, or that a page has nothing in it',
+  async () => {
+    const last = Buffer.concat([headOf(1), int32(7)]);
+    // Numbers that a page is said to have, as nobody asks for: they are gone over all the same.
+    const long = headOf(1, { 9: list(Array(500_000).fill(struct({}))) });
+    for (const pages of [
+      Buffer.concat([...Array(4000).fill(headOf(0)), last]),
+      Buffer.concat([long, int32(7)]),
+    ]) {
+      const spent = stopwatch();
+      const table = await leafOf(atOnePlace(pages, 1500), 'Rows');
+      expect(spent()).toBeLessThan(10_000);
+      expect((await rowsOf(table))[0]?.slice(0, 5)).toEqual(Array(5).fill('7'));
+      expect(table.note).toEndWith('more (too large).');
+    }
+  },
+  { timeoutMs: 120_000 },
+);
+
+test('a page is as long as it is, and not as it says', async () => {
+  // Words with no letters: a list of where each of them ends for every column, and a page that names one.
+  const [size, body] = [100_000, new Uint8Array(100_000)];
+  const said = struct({ 1: whole(size / 4), 2: whole(0) });
+  const known = struct({ 1: whole(2), 2: whole(0), 3: whole(size), 7: said })[1];
+  const three = whole(3);
+  const page = struct({ 1: whole(0), 2: three, 3: three, 5: struct({ 1: whole(1), 2: whole(8) }) });
+  const pages = Buffer.concat([known, body, page[1], Uint8Array.of(1, 2, 0)]);
+  const table = await leafOf(atOnePlace(pages, 1000, { type: BINARY }), 'Rows');
+  expect((await rowsOf(table))[0]?.[0]).toBe('');
+  expect(table.columns.length).toBeLessThan(600);
+  expect(table.note).toEndWith('more (too large).');
+});
+
+test(
+  'a gzip can be many, and each of them takes its time',
+  async () => {
+    const [empty, last] = [gzipSync(new Uint8Array()), gzipSync(int32(7))];
+    using browser = asBrowser(empty, last);
+    const members = Buffer.concat([...Array(1000).fill(empty), last]);
+    const [size, packed] = [whole(4), whole(members.length)];
+    const head = struct({
+      1: whole(0),
+      2: size,
+      3: packed,
+      5: struct({ 1: whole(1), 2: whole(0) }),
+    });
+    const pages = Buffer.concat([head[1], members]);
+    const table = await leafOf(atOnePlace(pages, 200, { codec: 2 }), 'Rows');
+    expect((await rowsOf(table))[0]?.[0]).toBe('7');
+    expect(table.note).toEndWith('more (too large).');
+    expect(browser.began).toBeLessThan(60_000);
+  },
+  { timeoutMs: 60_000 },
+);
+
+test(
+  'of too many small groups the first ones are shown, and no column is lost for that',
+  async () => {
+    const pages = Buffer.concat([headOf(1), int32(7)]);
+    const table = await leafOf(atOnePlace(pages, 300, { groups: 1600 }), 'Rows');
+    expect([table.columns.length, table.more]).toEqual([300, true]);
+    expect(table.note).toBe(`The file has 1,600 rows. These are the first ${table.size} of them.`);
+    expect(table.size).toBeGreaterThan(400);
+    expect((await rowsOf(table, table.size - 1))[0]).toEqual(Array(300).fill('7'));
   },
   { timeoutMs: 60_000 },
 );

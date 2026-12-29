@@ -45,6 +45,22 @@ test('a backslash that is written twice is one, unless only quotes have one befo
   ]);
 });
 
+test('which program wrote it is asked of the whole file and not of each cell', async () => {
+  // The last row shows that it was Spark: then the backslashes of the first are two as well.
+  const others = '3,x\n'.repeat(500);
+  const spark = await read(`1,"\\\\srv \\"x\\""\n${others}2,"a\\b"\n`);
+  expect([spark[0], spark.at(-1)]).toEqual([
+    ['1', '\\\\srv "x"'],
+    ['2', 'a\\b'],
+  ]);
+  // A zero is what MySQL writes for a sign that no text has.
+  expect(await read('1,"\\0\\\\srv \\"x\\""\n')).toEqual([['1', '\\0\\srv "x"']]);
+  expect(await read('1,"\\\\srv \\"x\\""\n2,"a\\\\b"\n')).toEqual([
+    ['1', '\\srv "x"'],
+    ['2', 'a\\b'],
+  ]);
+});
+
 test('the sign between the cells is found in it too', async () => {
   const row = String.raw`"\"a, b\"; c, d, e";"1,5";x`;
   expect(await read(`${row}\n${row}\n`)).toEqual(Array(2).fill(['"a, b"; c, d, e', '1,5', 'x']));
@@ -87,6 +103,76 @@ test('nor is one with a quote that neither way explains', async () => {
   expect(await cellsOf(await open('a,b\n1,"x \\"y\n2,z\n'))).toEqual([
     ['1', '"x \\"y'],
     ['2', 'z'],
+  ]);
+});
+
+test('a backslash that only ends a cell is none before its quote, however well it would fit', async () => {
+  // With backslashes each of these has no quote left over, and rows that are as long as each other.
+  const inches =
+    'id,spec,price,stock\n1,"Adapter, model A\\",9,1\n2,cable,4,7\n3,monitor 27",199,3\n';
+  expect(await read(`${inches}4,mouse,8,2\n`)).toEqual([
+    ['id', 'spec', 'price', 'stock'],
+    ['1', 'Adapter, model A\\', '9', '1'],
+    ['2', 'cable', '4', '7'],
+    ['3', 'monitor 27"', '199', '3'],
+    ['4', 'mouse', '8', '2'],
+  ]);
+  expect(await read('path;size\n"C:\\a\\";5"\n"D:\\b\\";7"\n')).toEqual([
+    ['path', 'size'],
+    ['C:\\a\\', '5"'],
+    ['D:\\b\\', '7"'],
+  ]);
+  // A blank before the sign, another sign than the one of the file, and the end of the line.
+  expect(await read('1,"C:\\" ,x\n2,cable,y\n3,27",z\n')).toEqual([
+    ['1', 'C:\\', 'x'],
+    ['2', 'cable', 'y'],
+    ['3', '27"', 'z'],
+  ]);
+  expect(await read('1,"C:\\"\n2,27"\n')).toEqual([
+    ['1', 'C:\\'],
+    ['2', '27"'],
+  ]);
+  // Also where the two ways would not have the same sign between the cells.
+  expect(await read('path;size, in\n"C:\\a\\";5", old\n"D:\\b\\";7", new\n')).toEqual([
+    ['path', 'size, in'],
+    ['C:\\a\\', '5", old'],
+    ['D:\\b\\', '7", new'],
+  ]);
+  // Nor is one that is written twice, for that is how the standard has it too.
+  expect(await read('1,"\\"",",27"\n')).toEqual([['1', '\\",', '27"']]);
+  // Nor does one count that stands in a row below: it is in a cell of its own there.
+  expect(await read('id,path,x\n1,"C:\\",a\n2,say \\"hi\\" 27",b\n')).toEqual([
+    ['id', 'path', 'x'],
+    ['1', 'C:\\', 'a'],
+    ['2', 'say \\"hi\\" 27"', 'b'],
+  ]);
+  // Nor one that stands in the row itself, where its cell would go on into the next.
+  expect(await read('id,path,x,y\n1,"C:\\",say \\"hi\\",4\n2,3,27",b\n')).toEqual([
+    ['id', 'path', 'x', 'y'],
+    ['1', 'C:\\', 'say \\"hi\\"', '4'],
+    ['2', '3', '27"', 'b'],
+  ]);
+  // Here the standard finds quotes that nothing closes, and none with a backslash on their line.
+  expect(await cellsOf(await open('1,2,",\\\n3,x y,say \\"hi\\",4\n5,6,",9\n'))).toEqual([
+    ['1', '2', '"', '\\'],
+    ['3', 'x y', 'say \\"hi\\"', '4'],
+    ['5', '6', '"', '9'],
+  ]);
+});
+
+test('that all rows have one cell is no sign of a table where the standard finds more', async () => {
+  const file = 'path;size\n"C:\\a\\";5"\n"D:\\b\\";7"\n"E:\\c \\"d\\" \\";9"\n';
+  expect((await cellsOf(await open(file))).map((row) => row.length)).toEqual([2, 2, 2]);
+  expect(await read('"say \\"hi\\" there"\n"a \\"b\\" c"\n')).toEqual([
+    ['say "hi" there'],
+    ['a "b" c'],
+  ]);
+});
+
+test('where only the way with backslashes finds too much in a row, the standard has read it', async () => {
+  const commas = ','.repeat(20_000);
+  expect(await cellsOf(await open(`1,"x\\"y,"${commas}",z\n`))).toEqual([
+    ['1', '"x\\"y', commas, 'z'],
   ]);
 });
 

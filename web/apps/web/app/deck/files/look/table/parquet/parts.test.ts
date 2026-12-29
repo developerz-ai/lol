@@ -176,6 +176,10 @@ test('small numbers: fewer than were said are refused, and none is made up', () 
   ] as const) {
     expect(() => numbersIn(bad as Bytes, bits as number, count as number)).toThrow();
   }
+  // Runs of nothing, and more of them than there could be of others.
+  const nothing = (many: number) => numbersIn(bytes(...Array(2 * many).fill(0), 6, 1), 1, 3);
+  expect([...nothing(3)]).toEqual([1, 1, 1]);
+  expect(() => nothing(4)).toThrow();
   // What the last eight are filled up with may be missing, as long as nobody asks for it.
   expect([...numbersIn(bytes(3, 0b11), 2, 1)]).toEqual([3]);
 });

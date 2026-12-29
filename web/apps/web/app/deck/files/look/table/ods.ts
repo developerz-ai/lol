@@ -17,6 +17,8 @@ import { type End, MOST_LETTERS, readXml, type Tag } from './xlsx/xml';
 /** Of all sheets, unpacked. They stay in memory as long as the file is open. */
 const MOST_CONTENT = 160 * 1024 * 1024;
 const MOST_MANIFEST = 16 * 1024 * 1024;
+/** Letters that a sheet has beyond those that are written there: of blanks only the number is. */
+const MOST_BLANKS = 32 * 1024 * 1024;
 
 const CONTENT = 'content.xml';
 const MANIFEST = 'META-INF/manifest.xml';
@@ -116,11 +118,16 @@ const readSheet = async (part: string, { still, t }: Stage): Promise<Table> => {
   let aside = 0;
   let paragraphs = 0;
   let words = '';
+  /** Of all cells. */
+  let letters = 0;
   let value: Value | undefined;
   let isFormula = false;
   /** What is behind the last letter that is shown is not kept. */
   const add = (more: string): void => {
-    if (words.length <= MOST_LETTERS) words += more;
+    if (words.length > MOST_LETTERS) return;
+    words += more;
+    letters += more.length;
+    if (letters > part.length + MOST_BLANKS) throw because('tooLong');
   };
   const addWords = (tag: Tag | End): void => add(tag.words().replace(/[ \t\r\n]+/g, ' '));
 

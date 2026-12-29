@@ -10,7 +10,6 @@ import { type Column, columnsOf } from './parquet/columns';
 import { type Footer, footerOf } from './parquet/footer';
 import { Strip } from './parquet/pages';
 import { codecOf, isUnpacked, Reach } from './parquet/reach';
-import { Turns } from './xlsx/turns';
 
 /** How long the foot is, and the sign of such a file; of one with a password it is another sign. */
 const TAIL = 8;
@@ -20,11 +19,13 @@ const FIRST = 64 * 1024;
 const MOST_FOOT = 16 * 1024 * 1024;
 /** Groups of rows that are not larger than this together are shown whole. */
 const MOST_WHOLE = 16 * 1024 * 1024;
-/** So many rows are there in any case. */
+/** So many rows are there of larger ones, as far as there is room for them. */
 const LEAST_ROWS = 10_000;
 /** Read at once: where all of a group is shown its parts lie side by side, else they are far apart. */
 const [WHOLE_STEP, STEP] = [1024 * 1024, 128 * 1024];
-/** Of the columns that are not shown so many are named. */
+/** Columns times groups of rows, whatever the foot says is there of them: each of these is looked at. */
+const MOST_PARTS = 500_000;
+/** Of the columns that are not shown so many are named, and so many reasons. */
 const MOST_NAMED = 10;
 
 const footIn = async ({ source, still }: Stage): Promise<Footer> => {
@@ -63,16 +64,15 @@ class Absent {
   said(t: Stage['t']): string | undefined {
     if (this.#names.size === 0) return undefined;
     const list = new Intl.ListFormat(t.locale);
-    const all = [...this.#names.values()].map(({ why, name, names }) => {
-      const some = names.slice(0, MOST_NAMED);
-      const more = names.length - some.length;
-      const others =
-        more > 0
-          ? [t('look.parquet.others', { count: more, many: decimal(t.locale, more, 0) })]
-          : [];
-      return t(`look.parquet.why.${why}`, { name, names: list.format([...some, ...others]) });
+    const others = (more: number): readonly string[] =>
+      more > 0 ? [t('look.parquet.others', { count: more, many: decimal(t.locale, more, 0) })] : [];
+    const all = [...this.#names.values()];
+    const told = all.slice(0, MOST_NAMED).map(({ why, name, names }) => {
+      const some = [...names.slice(0, MOST_NAMED), ...others(names.length - MOST_NAMED)];
+      return t(`look.parquet.why.${why}`, { name, names: list.format(some) });
     });
-    return t('look.parquet.absent', { what: all.join('; ') });
+    const rest = all.slice(MOST_NAMED).reduce((sum, { names }) => sum + names.length, 0);
+    return t('look.parquet.absent', { what: [...told, ...others(rest)].join('; ') });
   }
 }
 
@@ -93,7 +93,7 @@ const readableIn = ({ groups }: Footer, columns: readonly Column[]) => {
   return { absent, readable };
 };
 
-/** As many of the first groups as are small together, and in any case some rows. */
+/** As many of the first groups as are small together, and some rows of larger ones. */
 const planFor = ({ rows, groups }: Footer, columns: readonly Column[]) => {
   let [bytes, whole] = [0, 0];
   for (const group of groups) {
@@ -111,19 +111,19 @@ const readRows = async (
   footer: Footer,
   columns: readonly Column[],
 ): Promise<Table> => {
-  const { source, still, t } = stage;
+  const { source, t } = stage;
   const { absent, readable } = readableIn(footer, columns);
   const read = readable.slice(0, MOST_COLUMNS);
-  const { size, step } = planFor(footer, read);
+  const { size: planned, step } = planFor(footer, read);
   const reach = new Reach(source, stage, step);
   const strips = new Map(
     read.flatMap((column) => (column.flat ? [[column, new Strip(t, column.flat)] as const] : [])),
   );
-  const turns = new Turns(still);
-  let left = size;
+  let left = planned;
   let failure: unknown;
   for (const { rows, chunks } of footer.groups) {
     const some = Math.min(rows, left);
+    if (!reach.hasRoom()) break;
     for (const [column, strip] of some > 0 ? strips : []) {
       const chunk = chunks[column.at];
       try {
@@ -136,11 +136,11 @@ const readRows = async (
         strips.delete(column);
         failure = error;
       }
-      if (turns.isDue) await turns.take();
     }
     left -= some;
   }
   if (strips.size === 0) throw failure;
+  const size = planned - left;
   const isCut = size < footer.rows;
   const many = (count: number): string => decimal(t.locale, count, 0);
   const first = isCut && t('look.parquet.first', { all: many(footer.rows), shown: many(size) });
@@ -192,6 +192,7 @@ export const parquetBook = async (stage: Stage): Promise<Book> => {
   const { t } = stage;
   const footer = await footIn(stage);
   const columns = columnsOf(footer.elements);
+  if (columns.length * footer.groups.length > MOST_PARTS) throw because('tooLong');
   const { absent, readable } = readableIn(footer, columns);
   const list = { name: t('look.parquet.columns'), open: async () => listOf(t, footer, columns) };
   if (readable.length === 0) {

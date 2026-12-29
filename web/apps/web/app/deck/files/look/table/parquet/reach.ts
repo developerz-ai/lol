@@ -3,6 +3,7 @@ import { PackedTape } from '../../archive/packed';
 import { because } from '../../errors';
 import type { Bytes, Source } from '../../source';
 import type { Stage } from '../../viewer';
+import { Turns } from '../xlsx/turns';
 import { unsnapped } from './snappy';
 
 /** Over the line, for the rows of one file. */
@@ -10,6 +11,8 @@ const MOST_READ = 48 * 1024 * 1024;
 /** Unpacked: of all that is kept to be shown, and of one page. */
 const MOST_KEPT = 256 * 1024 * 1024;
 const MOST_PAGE = 64 * 1024 * 1024;
+/** What a page takes with nothing in it, and a stream: some 10 and 140 µs, as so many bytes do. */
+const [LEAST_PAGE, LEAST_STREAM] = [256, 1024];
 
 const NAMES = ['', 'Snappy', 'gzip', 'LZO', 'Brotli', 'LZ4', 'zstd', 'LZ4'];
 export const PLAIN = 0;
@@ -34,14 +37,39 @@ export class Reach {
   #from = 0;
   #held: Bytes = new Uint8Array(0);
   #read = 0;
+  #gone = 0;
+  /** That was when the last group of rows began. */
+  #before = 0;
   #kept = 0;
+  readonly #turns: Turns;
 
   /** `ahead`: so much is read at once, for what is asked for next as a rule stands right behind. */
   constructor(
     private readonly source: Source,
     private readonly stage: Pick<Stage, 'signal' | 'still'>,
     private readonly ahead: number,
-  ) {}
+  ) {
+    this.#turns = new Turns(stage.still);
+  }
+
+  /** Before each page. */
+  async turn(): Promise<void> {
+    if (this.#gone > MOST_READ) throw because('tooBig', { most: '48 MB' });
+    this.#gone += LEAST_PAGE;
+    if (this.#turns.isDue) await this.#turns.take();
+  }
+
+  /** Whether there is room for another group of rows like the last one. */
+  hasRoom(): boolean {
+    const last = this.#gone - this.#before;
+    this.#before = this.#gone;
+    return this.#gone + last <= MOST_READ;
+  }
+
+  /** So much was gone through: many columns can say that they lie at one place, which is read once. */
+  went(bytes: number): void {
+    this.#gone += bytes;
+  }
 
   async take(at: number, length: number): Promise<Bytes> {
     if (at < this.#from || at + length > this.#from + this.#held.length) {
@@ -73,6 +101,7 @@ export class Reach {
       if (bytes.length < size) throw because('broken');
       return bytes;
     } finally {
+      this.went(tape.members * LEAST_STREAM);
       tape.close();
     }
   }

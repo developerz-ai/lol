@@ -69,6 +69,8 @@ const headAt = async (reach: Reach, at: number, left: number) => {
     } catch (error) {
       // It may go on behind what is there.
       if (most >= left || most >= MOST_HEAD) throw error;
+    } finally {
+      reach.went(read.at);
     }
   }
 };
@@ -126,9 +128,11 @@ export class Strip {
     const [end, until] = [from + size, this.#rows + rows];
     let known: Dictionary | undefined;
     for (let at = from; this.#rows < until; ) {
+      await reach.turn();
       const { page, length } = await headAt(reach, at, end - at);
       at += length;
       const packed = await reach.take(at, page.packed);
+      reach.went(packed.length);
       at += page.packed;
       const { kind, levels } = page;
       if (kind !== DATA && kind !== DATA_2 && kind !== DICTIONARY) continue;

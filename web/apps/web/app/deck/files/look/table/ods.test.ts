@@ -172,6 +172,17 @@ test('a number of times that nobody means takes neither the page nor its memory'
   expect(blank.length).toBeLessThan(33_000);
 });
 
+test('blanks that are only counted in the file do not fill the memory, cell after cell', async () => {
+  const padded = words('x<text:s text:c="32000"/>');
+  const some = await open(row(padded.repeat(100)).repeat(5));
+  expect([some.size, (await some.rows(4, 5))[0]?.[99]?.text.length]).toEqual([5, 32_001]);
+  // A megabyte of these would be some gigabytes of text.
+  expect(await why(open(row(padded.repeat(100)).repeat(120)))).toBe('tooLong');
+  // What stands there itself may be as long as the file is.
+  const written = words('x'.repeat(30_000));
+  expect((await open(row(written.repeat(100)).repeat(15))).size).toBe(15);
+});
+
 test('formulas that nobody has worked out are said', async () => {
   const table = await open(
     row(
