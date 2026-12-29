@@ -26,6 +26,7 @@ The scripts queue themselves through `heavy` ("queued Ns" in the summary is that
 
 ## Red here and green in CI, or the other way round
 - **The compiler.** The scripts take CI's GCC 14 where it is installed, else the nearest; CI builds with GCC 14 and Clang 19, at night with GCC 16 too. `bin/check <paths>` has the GCC nearest to 14 read your files too, by syntax alone: a warning that needs the optimizer (`maybe-uninitialized`) shows in a real build, `bin/ci gcc-14`.
+- **A machine without a cache.** The whole gate compiles everything twice there, for half an hour and more each time, with GCC longer than with Clang. Before the push `bin/check <paths>` is enough: CI grades the rest, unit tests with both compilers, end-to-end with Clang (GCC's at night). For the whole stage in bounded time: `CXX=clang++-19 bin/check --only asan`.
 - **The machine.** `bin/check` has to pass on a bare box as well: no first process that collects the dead, `umask 077`, a login that is an ordinary word (`bin/check-public-tree` takes yours for a private name). The gate runs the scripts', the evals' and GCC's tests under the first two (`bareBox` in `scripts/lib/bare-box.ts`).
 
 ## Rules

@@ -118,7 +118,8 @@ only what changed since. LOL_SEAT=<name> builds apart, in build/<preset>@<name>,
 tmp/lol/check@<name>/: for a run that nobody should wait for (a soak, other flags).
 
 The scoped gate, for the files you touched: the public-tree scan, clang-format on those files, the
-scripts stage when bin/, scripts/, ci/ or a workflow changed, and for C++: the debug build; the touched files read
+scripts stage when bin/, scripts/, ci/ or a workflow changed (for a document, .claude/ or .dz/ its
+tests alone, which hold what those say), and for C++: the debug build; the touched files read
 by a second GCC, the one here nearest to CI's 14 (syntax and its warnings, seconds; the summary says
 so when there is none: scripts/gcc-syntax.ts); the tests of every module those files, and those
 including a touched header, belong to (ctest label <module> = the Catch2 tag; a module with no tagged
@@ -231,24 +232,39 @@ async function workflowSteps(c: Ctx, actionlint: string, zizmor: string): Promis
   );
 }
 
-async function scriptsStage(c: Ctx): Promise<void> {
-  needBun(SCRIPT);
-  // Refused before the tests run, not after.
-  const actionlint = await pinnedTool(c.run, SCRIPT, 'actionlint', { env: c.env });
-  const zizmor = await pinnedTool(c.run, SCRIPT, 'zizmor', { env: c.env });
+async function installStep(c: Ctx): Promise<void> {
   await c.steps.step('bun install', ['bun', 'install', '--frozen-lockfile'], { cwd: c.root });
-  await c.steps.step('typecheck', ['bun', 'x', 'tsc', '--noEmit', '-p', 'tsconfig.json'], {
-    cwd: c.root,
-  });
-  await c.steps.step('lint', ['bun', 'x', 'biome', 'ci', '--error-on-warnings', 'scripts'], {
-    cwd: c.root,
-  });
+}
+
+async function scriptsTests(c: Ctx): Promise<void> {
   // The tests make build dirs of their own: this run's seat is not theirs.
   const env = { LOL_BUILD_SUFFIX: undefined };
   // Bun's own limit of 5 s a test is for a quiet machine: beside a build, one that starts a few
   // programs takes longer and is not red for it. One that hangs still ends.
   const tests = ['bun', 'test', '--parallel', '--timeout', '30000', 'scripts'];
   await c.steps.step('scripts tests', tests, { cwd: c.root, env, bareBox: true });
+}
+
+/** Documents, .claude/ and .dz/: the scripts' tests hold their sizes, links and facts. */
+async function proseStage(c: Ctx): Promise<void> {
+  needBun(SCRIPT);
+  await installStep(c);
+  await scriptsTests(c);
+}
+
+async function scriptsStage(c: Ctx): Promise<void> {
+  needBun(SCRIPT);
+  // Refused before the tests run, not after.
+  const actionlint = await pinnedTool(c.run, SCRIPT, 'actionlint', { env: c.env });
+  const zizmor = await pinnedTool(c.run, SCRIPT, 'zizmor', { env: c.env });
+  await installStep(c);
+  await c.steps.step('typecheck', ['bun', 'x', 'tsc', '--noEmit', '-p', 'tsconfig.json'], {
+    cwd: c.root,
+  });
+  await c.steps.step('lint', ['bun', 'x', 'biome', 'ci', '--error-on-warnings', 'scripts'], {
+    cwd: c.root,
+  });
+  await scriptsTests(c);
   await depsStep(c);
   await workflowSteps(c, actionlint, zizmor);
   if (Bun.which('shellcheck') === null) {
@@ -498,6 +514,8 @@ async function named(c: Ctx, paths: readonly string[]): Promise<{ rel: string[];
   return { rel, cpp };
 }
 
+const isProse = (path: string): boolean => /^(\.claude|\.dz|docs)\/|^[^/]*\.md$/.test(path);
+
 export async function scoped(c: Ctx, paths: readonly string[]): Promise<number> {
   using holds = new Holds({ ...c, script: SCRIPT });
   const { rel, cpp } = await named(c, paths);
@@ -505,7 +523,8 @@ export async function scoped(c: Ctx, paths: readonly string[]): Promise<number> 
   await c.steps.step('public tree', ['bin/check-public-tree'], { cwd: c.root });
   if (cpp.length > 0) await formatStep(c, cpp);
   if (rel.some(isTooling)) await scriptsStage(c);
-  else if (rel.some((p) => p.startsWith('src/lol/'))) await depsStep(c);
+  else if (rel.some(isProse)) await proseStage(c);
+  if (!rel.some(isTooling) && rel.some((p) => p.startsWith('src/lol/'))) await depsStep(c);
   let linted = 0;
   // Prompts and skills are compiled in (generated/lol/embedded.hpp): any test may read them.
   const embedded = rel.some((p) => /^(prompts|skills)\//.test(p));

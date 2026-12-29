@@ -88,10 +88,12 @@ describe('scoped', () => {
     expect(err.code).toBe(EXIT.red);
   });
 
-  test('prose builds nothing: the public tree, then 79', async () => {
-    const { c, calls } = ctx(everyStep);
-    expect(await scoped(c, ['docs/idea/README.md', 'README.md'])).toBe(EXIT.scoped);
-    expect(names(calls)).toEqual(['bin/check-public-tree']);
+  test('prose builds nothing: the public tree and the tests that hold what it says, then 79', async () => {
+    for (const path of ['.claude/README.md', '.dz/README.md', 'docs/idea/README.md', 'CLAUDE.md']) {
+      const { c, calls } = ctx(everyStep);
+      expect({ path, code: await scoped(c, [path]) }).toEqual({ path, code: EXIT.scoped });
+      expect(names(calls)).toEqual(['bin/check-public-tree', 'bun install', 'bun test']);
+    }
   });
 
   test('a path that is neither in the tree nor deleted in git is bad usage, not a pass', async () => {
