@@ -933,6 +933,13 @@ ModelHub::stream(const provider::Request& request, provider::EventSink& sink) {
     if (patient && broken_since) {
         waits.until = *broken_since + kBrokenFor;
     }
+    // Who is waited for: the model asked for, or who may be back in its place.
+    const auto awaited = [&ref](const provider::Error& error) {
+        const bool gone = std::ranges::any_of(error.no_help, [&ref](const auto& other) {
+            return other.provider == ref->provider && other.model == ref->model;
+        });
+        return gone ? ModelRef{.provider = error.provider, .model = error.model} : *ref;
+    };
     std::optional<provider::SystemTime> shown; // Waits::until, as the user was told it
     std::set<std::string> named;               // no_help(), told in this call
     for (;;) {
@@ -985,7 +992,7 @@ ModelHub::stream(const provider::Request& request, provider::EventSink& sink) {
                     deps_.observer->on_notice(std::format(
                         "⏸ {} answers other requests, but not this one ({}): lol asks again until "
                         "{}, then the run ends",
-                        ref->provider,
+                        awaited(error).provider,
                         provider::in_brief(error),
                         until_text(until, deps_.clock.now())));
                 }
@@ -1013,23 +1020,24 @@ ModelHub::stream(const provider::Request& request, provider::EventSink& sink) {
             // which is_retryable() takes only for a plan's window that is used up and for money
             // other requests still hold. So is the outage of a fallback that has carried the run
             // since its first ref was found dead.
+            const auto who = awaited(error);
             const auto told = provider::retry_after(error.headers, deps_.clock.now());
-            if (!told && !known_to_work(*ref) &&
+            if (!told && !known_to_work(who) &&
                 !known_to_work({.provider = error.provider, .model = error.model}) &&
                 error.status != 429 && error.status != 403 && error.status != 402) {
-                const auto configured = find(ref->provider);
+                const auto configured = find(who.provider);
                 error.message = std::format(
                     "no reply yet from {}, so lol does not wait for it (check the URL and the "
                     "network): {}",
-                    configured ? provider::host_of(configured->url) : ref->provider,
+                    configured ? provider::host_of(configured->url) : who.provider,
                     error.message.empty() ? provider::to_string(error.kind) : error.message);
                 co_return reply;
             }
             if (!waiting || waiting->over()) {
                 waiting.reset();
-                log::warn("waiting for {}: {}", ref->provider, provider::describe(error));
+                log::warn("waiting for {}: {}", who.provider, provider::describe(error));
                 if (provider::gateway_verdict(error)) {
-                    co_await read_account(ref->provider); // the screen says how the pool stands
+                    co_await read_account(who.provider); // the screen says how the pool stands
                 }
                 auto why = provider::in_brief(error);
                 for (const auto& other : error.no_help) {
@@ -1040,8 +1048,8 @@ ModelHub::stream(const provider::Request& request, provider::EventSink& sink) {
                     why += line;
                     named.insert(line.substr(2));
                 }
-                waiting.emplace(outages_, ref->provider, deps_.clock.now(), why);
-                (void)question(ref->provider, waits); // one for all who wait by now
+                waiting.emplace(outages_, who.provider, deps_.clock.now(), why);
+                (void)question(who.provider, waits); // one for all who wait by now
             }
             gap = outage_gap(tries++, deps_.roll ? deps_.roll() : roll());
             if (told) { // by a server, or a gateway in its body (the router puts it in a header)

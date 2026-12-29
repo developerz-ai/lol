@@ -93,10 +93,12 @@ Judge::answer(std::string text, OnSwitch on_switch, bool ask_on) {
     provider::NullSink sink;
     auto reply = co_await stream_through(provider_, req, sink, models, nullptr, on_switch);
     if (ask_on && !reply && reply.error().only_this) {
-        // The run ends without a verdict, over what may be a provider that is ill for a while.
+        // The run ends without a verdict, over what may be a provider that is ill for a while. The
+        // one that broke on it is asked, which need not be the first of the list.
         req.ask_on = true;
         req.broken_since = reply.error().broken_since;
-        models.resize(std::min(models.size(), std::size_t{1}));
+        req.max_tokens = reply_room(co_await provider_.limits(req.model), room_);
+        models = {req.model};
         reply =
             co_await stream_through(provider_, req, sink, std::move(models), nullptr, on_switch);
     }

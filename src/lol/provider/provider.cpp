@@ -372,6 +372,14 @@ Quirks Provider::quirks_for(std::string_view model, std::string_view stands_for)
     return endpoint_for(model, stands_for).quirks;
 }
 
+bool Provider::says_over_high(std::string_view model, std::string_view stands_for) {
+    const auto quirks = quirks_for(model, stands_for);
+    return quirks.over_high &&
+           (dialect_ == Dialect::anthropic ||
+            (quirks.efforts != Efforts::none && quirks.thinking != ThinkingFormat::none &&
+             quirks.thinking != ThinkingFormat::qwen));
+}
+
 void Provider::note_served(const Request& request, std::span<const net::Header> headers) {
     const auto served = net::find_header(headers, "x-router-served-model");
     if (!served || !request.stands_for.empty() || says_vendor(request.model)) {
@@ -571,7 +579,9 @@ boost::asio::awaitable<std::expected<Message, Error>> Provider::stream(const Req
                 // that names a picture's place names it in what was sent.
                 const auto sent = encode(endpoint, request).body;
                 if (base.status == 400 && attempt < attempts &&
-                    learn(response->body, sent, endpoint, request)) {
+                    learn(response->body, sent, endpoint, request) &&
+                    (request.max_tokens != request.longest_reply ||
+                     says_over_high(request.model, request.stands_for))) {
                     continue;
                 }
                 base.image = named_image(response->body, sent);

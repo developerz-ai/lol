@@ -107,6 +107,7 @@ class OpenRouter final : public provider::Transport {
 public:
     std::vector<net::Request> requests;
     bool lists = true;
+    std::string levels;        // GLM's, over `low`, as the list says them: `"high","max"`
     std::string expired;       // a key: all but model calls get a 401 with it (those: `script`)
     bool hangs = false;        // the list never comes
     std::string hangs_at;      // the same for one of several
@@ -168,6 +169,11 @@ public:
             const std::string_view id = R"("id":"z-ai/glm-5.3",)";
             if (const auto at = list.find(id); gateway && at != std::string::npos) {
                 list.insert(at + id.size(), R"("billing_class":"subscription",)");
+            }
+            if (const auto at = list.find(id); !levels.empty() && at != std::string::npos) {
+                list.insert(
+                    at + id.size(),
+                    std::format(R"("reasoning":{{"supported_efforts":["low",{}]}},)", levels));
             }
             co_return lists ? response(200, std::move(list)) : response(503, "busy");
         }
@@ -1637,6 +1643,14 @@ std::vector<std::int64_t> asked_for(OpenRouter& net) {
 
 using Limits = std::vector<std::int64_t>;
 
+constexpr const char* kAllLevels = R"("medium","high","xhigh","max")";
+
+// How much the last model call asked for thinking.
+std::string last_effort(const OpenRouter& net) {
+    return std::string{
+        boost::json::parse(net.requests.back().body).at("reasoning").at("effort").as_string()};
+}
+
 // A step of an agent's own work, as its loop sends it.
 provider::Request step(std::string_view text = "go on") {
     auto request = holding(text);
@@ -1652,6 +1666,7 @@ TEST_CASE("hub: a level above `high` may take a longer reply, as long as it fits
     // Failure first: `max` thought in the same 32k as any other level, and was cut off.
     using provider::Reasoning;
     Rig r;
+    r.net.levels = kAllLevels;
     auto hub = r.hub(false);
     REQUIRE(ask(hub, kGlm).has_value()); // its list is read
     r.net.requests.clear();
@@ -1682,9 +1697,60 @@ TEST_CASE("hub: a level above `high` may take a longer reply, as long as it fits
     CHECK(asked_for(r.net) == Limits{32'000});
 }
 
+TEST_CASE("hub: a longer reply goes by the level that is sent, not by the one the user chose",
+          "[app][provider][reasoning]") {
+    // Failure first: a model that was asked for `high` might write 128k, as `max` was chosen.
+    using provider::Reasoning;
+
+    struct Case {
+        const char* levels; // of its list
+        Reasoning chosen;
+        const char* sent;
+        std::int64_t limit;
+    };
+
+    const auto c = GENERATE(values<Case>({
+        {"", Reasoning::max, "high", 32'000}, // it says that it thinks, and not how much
+        {R"("high")", Reasoning::max, "high", 32'000},
+        {R"("high","max")", Reasoning::xhigh, "high", 32'000},
+        {R"("high","xhigh")", Reasoning::max, "xhigh", 128'000},
+        {R"("high","max")", Reasoning::max, "max", 128'000},
+    }));
+    CAPTURE(c.levels, c.sent);
+    Rig r;
+    r.net.levels = c.levels;
+    auto hub = r.hub(false);
+    REQUIRE(ask(hub, kGlm).has_value());
+    r.net.requests.clear();
+    hub.set_effort(c.chosen);
+    REQUIRE(send(hub, step()).has_value());
+    CHECK(last_effort(r.net) == c.sent);
+    CHECK(asked_for(r.net) == Limits{c.limit});
+}
+
+TEST_CASE("hub: a level that its provider refuses takes the longer reply with it",
+          "[app][provider][reasoning]") {
+    Rig r;
+    r.net.levels = kAllLevels; // more than who answers takes
+    auto hub = r.hub(false);
+    REQUIRE(ask(hub, kGlm).has_value());
+    r.net.requests.clear();
+    hub.set_effort(provider::Reasoning::max);
+    r.net.script.emplace_back(response(
+        400,
+        R"({"error":{"message":"Unsupported value: 'max' is not supported with this model."}})"));
+    REQUIRE(send(hub, step()).has_value());
+    CHECK(last_effort(r.net) == "high");
+    CHECK(asked_for(r.net) == Limits{128'000, 32'000});
+    REQUIRE(send(hub, step()).has_value());
+    CHECK(last_effort(r.net) == "high");
+    CHECK(asked_for(r.net) == Limits{32'000});
+}
+
 TEST_CASE("hub: under --max-cost a reply is no longer than at any other level",
           "[app][provider][reasoning]") {
     Rig r;
+    r.net.levels = kAllLevels;
     auto hub = r.hub(true);
     hub.set_effort(provider::Reasoning::max);
     REQUIRE(send(hub, step()).has_value());
@@ -1694,6 +1760,7 @@ TEST_CASE("hub: under --max-cost a reply is no longer than at any other level",
 TEST_CASE("hub: a provider that refuses a longer reply is asked for the usual one, from then on",
           "[app][provider][reasoning]") {
     Rig r;
+    r.net.levels = kAllLevels;
     auto hub = r.hub(false);
     REQUIRE(ask(hub, kGlm).has_value());
     r.net.requests.clear();
@@ -1711,6 +1778,7 @@ TEST_CASE("hub: a provider that refuses a longer reply is asked for the usual on
 TEST_CASE("hub: a request refused for more than its length fails as it did",
           "[app][provider][reasoning]") {
     Rig r;
+    r.net.levels = kAllLevels;
     auto hub = r.hub(false);
     REQUIRE(ask(hub, kGlm).has_value());
     r.net.requests.clear();
@@ -1728,6 +1796,7 @@ TEST_CASE("hub: a request refused for more than its length fails as it did",
 TEST_CASE("hub: who stands in for a model is not asked for that model's longest reply",
           "[app][provider][failover][reasoning]") {
     Rig r;
+    r.net.levels = kAllLevels;
     auto hub = r.hub(false);
     REQUIRE(hub.set_fallbacks(kGlm, {"openrouter/anthropic/claude-test"}).has_value());
     REQUIRE(ask(hub, kGlm).has_value());
@@ -3447,6 +3516,51 @@ TEST_CASE("failover: a run waits for its model while the fallback's key is refus
         CHECK(r.seen.events() == std::vector<std::string>{"wait main 503", "over main 1"});
         CHECK(told == 1);
     }
+}
+
+TEST_CASE("failover: a run that only its fallback can carry waits for that one, and says so",
+          "[app][provider][failover]") {
+    // Failure first: it said that it waits for the model whose key is refused.
+    using std::chrono::minutes;
+    KeyRig r;
+    r.clock.cancel_from = 300;
+    auto hub = r.hub();
+    REQUIRE(ask(hub, kKeyed).has_value());
+    REQUIRE(ask(hub, "spare/z-ai/glm-5.3").has_value());
+    const auto start = r.clock.now();
+    r.net.by_request = [&](const net::Request& request) -> std::optional<net::Response> {
+        if (request.url.contains("main.example")) {
+            return response(401, "revoked");
+        }
+        return r.clock.now() - start < minutes{10} ? std::optional{response(503, "busy")}
+                                                   : std::nullopt;
+    };
+    const auto reply = ask(hub, kKeyed);
+    REQUIRE(reply.has_value());
+    CHECK(reply->provider == "spare");
+    const auto events = r.seen.events();
+    REQUIRE(events.size() == 2);
+    CHECK(events[0].starts_with("wait spare 503; main/z-ai/glm-5.3: key refused (401), fix: "));
+    CHECK(events[1] == "over spare 1");
+}
+
+TEST_CASE("failover: a fallback that never answered is not waited for because the first model did",
+          "[app][provider][failover]") {
+    // Failure first: a refused key and a wrong URL made a run that waited for ever.
+    FailoverRig r;
+    r.clock.cancel_from = 40;
+    r.kv.put(provider::probe_cache_key("dead", kDead), // probed on an earlier day
+             R"({"anthropic":false,"openai_chat":true,"openai_responses":false})");
+    auto hub = r.hub({{.ref = "openrouter/z-ai/glm-5.3", .then = {"dead/z-ai/glm-5.3"}}});
+    REQUIRE(ask(hub, "openrouter/z-ai/glm-5.3").has_value());
+    r.router.by_request = [](const auto&) { return std::optional{response(401, "revoked")}; };
+    const auto reply = ask(hub, "openrouter/z-ai/glm-5.3");
+    REQUIRE_FALSE(reply.has_value());
+    CHECK(reply.error().provider == "dead");
+    CHECK(reply.error().message.starts_with("no reply yet from "));
+    REQUIRE(reply.error().no_help.size() == 1);
+    CHECK(reply.error().no_help[0].status == 401);
+    CHECK(r.seen.events().empty());
 }
 
 TEST_CASE("failover: when neither can come back, the run ends at once with the first one's error",

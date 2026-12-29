@@ -493,7 +493,8 @@ Router::stream_targets(Request request, EventSink& sink, NewKey new_key, Answers
                 request.thinking_form = target->thinking_form;
                 request.stands_for = target->stands_for;
                 request.max_tokens = usual;
-                if (target == &targets_.front()) {
+                if (target == &targets_.front() && request.reasoning > Reasoning::high &&
+                    target->provider->says_over_high(target->model, target->stands_for)) {
                     const std::scoped_lock lock(gaps_->mutex);
                     request.max_tokens =
                         gaps_->short_only ? usual : std::max(usual, request.longest_reply);

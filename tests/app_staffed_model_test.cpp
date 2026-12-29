@@ -593,6 +593,63 @@ TEST_CASE("failover: what a request breaks on is not hidden by why the next mode
     }
 }
 
+TEST_CASE("failover: a list that nobody answers ends as a chain does, and names whose error it is",
+          "[app][staff]") {
+    // Failure first: it was the last one's error, so a refused key hid that the first may be back.
+    const auto of = [](provider::Error error, const char* model) {
+        error.provider = "r";
+        error.model = model;
+        return error;
+    };
+    auto broken = fake_error(500, "oops");
+    broken.only_this = true;
+    const auto refusal = fake_error(403, R"({"error":{"code":"content_filter","message":"no"}})");
+
+    struct Case {
+        provider::Error a;
+        provider::Error b;
+        std::string whose;
+        std::size_t behind; // Error::no_help
+    };
+
+    const std::vector<Case> cases{
+        {fake_error(503, "down"), fake_error(401, "key"), "r/a", 1},
+        {fake_error(401, "key"), fake_error(503, "down"), "r/b", 1},
+        {fake_error(503, "down"), fake_error(429, "limit"), "r/b", 0},
+        {fake_error(401, "key"), fake_error(404, "no such model"), "r/a", 1},
+        {fake_error(401, "key"), broken, "r/b", 1},
+        {broken, fake_error(402, "pay"), "r/a", 1},
+        {broken, fake_error(400, "bad"), "r/a", 0},
+        {refusal, fake_error(401, "key"), "r/a", 0}, // it is not the key
+        {fake_error(503, "down"), fake_error(400, "bad"), "r/b", 0},
+    };
+    for (const auto& c : cases) {
+        CAPTURE(c.a.status, c.b.status, c.whose);
+        FakeProvider hub;
+        hub.push(FakeProvider::Reply(std::unexpected(of(c.a, "a"))));
+        hub.push(FakeProvider::Reply(std::unexpected(of(c.b, "b"))));
+        provider::Request request;
+        request.messages = {provider::Message{.parts = {provider::Text{"go"}}}};
+        provider::NullSink sink;
+        std::string answered;
+        const auto reply = run_co(
+            [](FakeProvider& m, provider::Request& req, provider::EventSink& out, std::string& who)
+                -> asio::awaitable<std::expected<provider::Message, provider::Error>> {
+                co_return co_await stream_through(m, req, out, {"r/a", "r/b"}, &who, {}, 2);
+            },
+            hub,
+            request,
+            sink,
+            answered);
+        REQUIRE_FALSE(reply.has_value());
+        CHECK(std::format("{}/{}", reply.error().provider, reply.error().model) == c.whose);
+        CHECK(reply.error().no_help.size() == c.behind);
+        CHECK(request.model == c.whose);
+        CHECK(answered == c.whose);
+        CHECK(hub.requests().size() == 2);
+    }
+}
+
 TEST_CASE("failover: a remembered refusal stops before the automatic tail after an outage",
           "[app][staff]") {
     FakeProvider hub;

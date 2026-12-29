@@ -52,11 +52,17 @@ public:
     // with what 400s taught for it.
     [[nodiscard]] Quirks quirks_for(std::string_view model, std::string_view stands_for = {});
 
+    // Whether `model` is told a level above `high`: a 400 may have taught that it takes none, and
+    // some are only told to think.
+    [[nodiscard]] bool says_over_high(std::string_view model, std::string_view stands_for);
+
     // From the next request on.
     void set_key(std::string key);
 
     // Streams one turn. Events reach `sink` as they arrive; the result is the whole assistant
-    // Message (model and provider filled in), or why there is none.
+    // Message (model and provider filled in), or why there is none. What a 400 teaches is sent
+    // again at once, but for a level above `high` with the reply of its length
+    // (Request::longest_reply): that 400 is the error, and the caller asks for the usual one.
     [[nodiscard]] boost::asio::awaitable<std::expected<Message, Error>>
     stream(const Request& request, EventSink& sink);
 

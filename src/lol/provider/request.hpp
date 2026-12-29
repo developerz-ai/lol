@@ -38,7 +38,8 @@ struct Request {
     // more than max_tokens (docs/idea/15 § 11).
     bool long_reply = false;
     // How much more, for the model asked for: the hub says it, 0 = no more. Whoever stands in for
-    // that model gets max_tokens, and so does it once its provider refused the longer reply.
+    // that model gets max_tokens, and so does it when it is sent a lower level than the user chose,
+    // or once its provider refused the longer reply.
     std::int64_t longest_reply = 0;
     Reasoning reasoning = Reasoning::off;
     // The model list says this model can think: then `off` has to be said (left out, most think at
