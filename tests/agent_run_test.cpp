@@ -968,7 +968,7 @@ TEST_CASE("run: a proof that no later PR can have broken is not asked for again"
     SECTION("it was asked before the run was resumed") {
         rig.goal.set_gaps({"These proofs are older than the last merge (#8): …"});
     }
-    const auto result = land(rig, std::move(steps), proofs);
+    const auto result = land(rig, std::move(steps), std::move(proofs));
     CHECK(result.status == RunResult::Status::met);
     CHECK(result.verdicts.size() == 1);
 }

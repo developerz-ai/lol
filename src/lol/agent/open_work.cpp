@@ -16,14 +16,21 @@ namespace fs = std::filesystem;
 
 namespace {
 
-// `hash` with the blob id of each path (root-relative, under `top`), by `git hash-object` through
+// Into `out` the blob id of each path (root-relative, under `top`), by `git hash-object` through
 // the shell: the content is read on its pool, never on the agent's strand.
-boost::asio::awaitable<std::uint64_t>
-blob_hash(Shell& shell, std::span<const std::string_view> paths, fs::path top, std::uint64_t hash) {
+boost::asio::awaitable<void> add_blobs(Shell& shell,
+                                       std::span<const std::string_view> paths,
+                                       fs::path top,
+                                       const LookBudget& budget,
+                                       OpenWork& out) {
     for (const auto& batch : hash_object_batches(paths)) {
+        if (budget.late()) {
+            out.whole = false;
+            co_return;
+        }
         auto blobs = co_await shell.run(batch.command, top);
         if (blobs && blobs->exit_code == 0 && !blobs->truncated) {
-            hash = fnv1a(blobs->output, hash);
+            out.hash = fnv1a(blobs->output, out.hash);
             continue;
         }
         // One path git cannot hash (it went, or is no file) stops its batch: only that batch's
@@ -32,12 +39,15 @@ blob_hash(Shell& shell, std::span<const std::string_view> paths, fs::path top, s
         for (const auto path : batch.paths) {
             const std::array one{path};
             for (const auto& single : hash_object_batches(one)) {
+                if (budget.late()) {
+                    out.whole = false;
+                    co_return;
+                }
                 auto blob = co_await shell.run(single.command, top);
-                hash = fnv1a(blob ? blob->output : blob.error(), fnv1a(path, hash));
+                out.hash = fnv1a(blob ? blob->output : blob.error(), fnv1a(path, out.hash));
             }
         }
     }
-    co_return hash;
 }
 
 // SubmoduleWork::open.
@@ -80,10 +90,9 @@ std::vector<Uncommitted> uncommitted_in(std::string_view status) {
 }
 
 boost::asio::awaitable<OpenWork>
-open_work(Shell& shell, std::vector<Uncommitted> open, fs::path top, std::uintmax_t most) {
+open_work(Shell& shell, std::vector<Uncommitted> open, fs::path top, LookBudget& budget) {
     OpenWork out{.hash = fnv1a("open")};
     std::vector<std::string_view> files;
-    std::uintmax_t bytes = 0;
     for (const auto& file : open) {
         out.hash = fnv1a(file.path, out.hash);
         const auto path = top / file.path;
@@ -96,27 +105,31 @@ open_work(Shell& shell, std::vector<Uncommitted> open, fs::path top, std::uintma
             const auto runs = status.permissions() & fs::perms::owner_exec;
             out.hash = mix(static_cast<std::uint64_t>(runs), out.hash);
             const auto size = fs::file_size(path, ec);
-            bytes += ec ? 0 : size;
+            if (!ec && size > budget.bytes) {
+                out.whole = false;
+                co_return out;
+            }
+            budget.bytes -= ec ? 0 : size;
             files.push_back(file.path);
         } else if (fs::is_directory(status) && file.open != '?') {
-            auto below = co_await submodule_work(shell, path, most);
+            auto below = co_await submodule_work(shell, path, budget);
             below.path = file.path;
             out.hash = mix(below.hash, out.hash);
             out.whole = out.whole && below.whole;
             out.submodules.push_back(std::move(below));
         }
     }
-    if (bytes > most) {
-        out.whole = false;
-        co_return out;
-    }
-    out.hash = co_await blob_hash(shell, files, std::move(top), out.hash);
+    co_await add_blobs(shell, files, std::move(top), budget, out);
     co_return out;
 }
 
 boost::asio::awaitable<SubmoduleWork>
-submodule_work(Shell& shell, fs::path top, std::uintmax_t most) {
+submodule_work(Shell& shell, fs::path top, LookBudget& budget) {
     SubmoduleWork out;
+    if (budget.late()) {
+        out.whole = false;
+        co_return out;
+    }
     // A prefix: no checkout begins here, and git answers for the one around it.
     const auto staged =
         co_await shell.run("test -z \"$(git rev-parse --show-prefix)\" && git rev-parse HEAD && "
@@ -124,6 +137,10 @@ submodule_work(Shell& shell, fs::path top, std::uintmax_t most) {
                            top);
     out.hash = fnv1a(staged ? staged->output : staged.error());
     if (!staged || staged->exit_code != 0) {
+        co_return out;
+    }
+    if (budget.late()) {
+        out.whole = false;
         co_return out;
     }
     const auto status = co_await shell.run(std::string(kGitStatus), top);
@@ -135,7 +152,7 @@ submodule_work(Shell& shell, fs::path top, std::uintmax_t most) {
     auto open = uncommitted_in(status->output);
     out.open = named(open);
     std::erase_if(open, [](const Uncommitted& file) { return file.open == ' '; });
-    const auto work = co_await open_work(shell, std::move(open), std::move(top), most);
+    const auto work = co_await open_work(shell, std::move(open), std::move(top), budget);
     out.hash = mix(work.hash, out.hash);
     out.whole = work.whole && !staged->truncated && !status->truncated;
     co_return out;

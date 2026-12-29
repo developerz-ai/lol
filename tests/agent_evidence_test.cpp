@@ -15,6 +15,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <filesystem>
 #include <format>
 #include <initializer_list>
@@ -22,6 +23,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -800,9 +802,13 @@ struct Nested {
     // git as lol's shell starts it, and like it no more of an output than its cap.
     struct GitShell final : Shell {
         std::size_t cap = std::string::npos;
+        std::chrono::milliseconds delay{0}; // of each command
+        std::vector<fs::path> asked{};      // where each command ran
 
         asio::awaitable<std::expected<ShellResult, std::string>> run(std::string command,
                                                                      fs::path cwd) override {
+            asked.push_back(cwd);
+            std::this_thread::sleep_for(delay);
             auto ran = run_sh(cwd, "export GIT_OPTIONAL_LOCKS=0; " + command);
             ran.truncated = ran.output.size() > cap;
             ran.output.resize(std::min(ran.output.size(), cap));
@@ -843,6 +849,16 @@ struct Nested {
     }
 
     std::uint64_t work() { return look().work(); }
+
+    // What is the user's now. The default deadline is none that a busy machine meets.
+    lol::guards::UserWork record(UserWorkLimits limits = {.time = std::chrono::minutes{5}}) {
+        return run_co(
+            [](Nested& r, UserWorkLimits l) -> asio::awaitable<lol::guards::UserWork> {
+                co_return co_await record_user_work(r.shell, r.dir.path(), l);
+            },
+            *this,
+            limits);
+    }
 
     // Each step is work never seen before, and a second look at the same is none.
     void each_counts(std::initializer_list<std::string_view> steps) {
@@ -932,11 +948,7 @@ TEST_CASE("evidence: what was open in a submodule before the run is the user's, 
     // one that was open already was shown to nobody.
     Nested repo;
     repo.sh("echo mine > sub/a.txt && echo mine > sub/mine.txt");
-    const auto mine = run_co(
-        [](Nested& r) -> asio::awaitable<lol::guards::UserWork> {
-            co_return co_await record_user_work(r.shell, r.dir.path());
-        },
-        repo);
+    const auto mine = repo.record();
     const auto before = repo.look(mine);
     INFO(before.render());
     CHECK_FALSE(before.changed());
@@ -951,6 +963,56 @@ TEST_CASE("evidence: what was open in a submodule before the run is the user's, 
           "sub | submodule, not committed in it: a.txt, new file mine.txt (the user's uncommitted "
           "work was in it before the request; changed further since)");
     CHECK(after.user_work == "- sub (changed further since)");
+}
+
+TEST_CASE("evidence: a submodule's commit that the user had staged is not the run's work",
+          "[agent][judge]") {
+    // Failure first: with nothing open in it the look passed it by, and what stood in the record
+    // was compared with a plain directory: changed, so by the run.
+    const auto [step, row] = GENERATE(table<std::string, std::string>({
+        {"true", "- sub (unchanged since)"},
+        {"git commit -qm up", "- sub (committed since)"},
+    }));
+    CAPTURE(step);
+    Nested repo;
+    repo.sh("git -C sub commit -q --allow-empty -m two && git add sub");
+    const auto mine = repo.record();
+    repo.sh(step);
+    const auto left = repo.look(mine);
+    CHECK(left.diff_stat.empty());
+    CHECK_FALSE(left.changed());
+    CHECK(left.user_work == row);
+
+    repo.sh("git -C sub commit -q --allow-empty -m three && git add sub");
+    const auto moved = repo.look(mine);
+    CHECK(moved.changed());
+    CHECK(moved.user_work == "- sub (changed further since)");
+}
+
+TEST_CASE("user work: a tree of submodules has one budget of bytes and one deadline",
+          "[agent][judge]") {
+    // Failure first: each level had all of both for itself, and the run's first write waits for
+    // the record.
+    Nested repo;
+    const auto hashed = [&repo](std::string_view path, UserWorkLimits limits) {
+        const auto mine = repo.record(limits);
+        const auto* file = mine.find(path);
+        REQUIRE(file != nullptr);
+        return file->hash.has_value();
+    };
+    repo.sh("for d in sub sub/deep; do head -c 600 /dev/zero > $d/new.bin; done");
+    constexpr std::chrono::minutes kAmple{5};
+    CHECK(hashed("sub", {.hashed = 1200, .time = kAmple}));
+    CHECK_FALSE(hashed("sub", {.hashed = 1000, .time = kAmple})); // either alone would fit
+    repo.sh("head -c 600 /dev/zero > new.bin");
+    CHECK(hashed("new.bin", {.hashed = 1200, .time = kAmple}));
+    CHECK_FALSE(hashed("sub", {.hashed = 1200, .time = kAmple}));
+
+    // Its two questions to `sub` take longer than there is: `sub/deep` is not asked.
+    repo.shell.delay = std::chrono::milliseconds{40};
+    repo.shell.asked.clear();
+    CHECK_FALSE(hashed("sub", {.time = std::chrono::milliseconds{60}}));
+    CHECK_FALSE(std::ranges::contains(repo.shell.asked, repo.dir.path() / "sub/deep"));
 }
 
 TEST_CASE("evidence: a look into a submodule that is cut short is said", "[agent][judge]") {

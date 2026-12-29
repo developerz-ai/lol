@@ -102,14 +102,17 @@ private:
 };
 
 // The revisions that `remote` has, as far as the clone knows. None for a URL or a path: git keeps
-// no branches of those. A name with a `*` would name other remotes, too.
+// no branches of those. Nor where a push goes elsewhere than a fetch, which is to the first `url`:
+// the branches are of what was fetched. A name with a `*` would name other remotes, too.
 Words known_there(const Rows& config, std::string_view remote) {
-    const auto remotes = config.remotes();
-    if (!remotes.contains(remote) || remote.find_first_of("*?[\\") != std::string_view::npos) {
+    const auto urls = config.all(std::format("remote.{}.url", remote));
+    const auto pushed = config.all(std::format("remote.{}.pushurl", remote));
+    if (urls.empty() || (pushed.empty() ? urls : pushed) != Words{urls.front()} ||
+        remote.find_first_of("*?[\\") != std::string_view::npos) {
         return {};
     }
     Words out;
-    for (const auto& other : remotes) { // `team/private` is another remote than `team`
+    for (const auto& other : config.remotes()) { // `team/private` is another remote than `team`
         if (other.size() > remote.size() && other.starts_with(remote) &&
             other[remote.size()] == '/') {
             out.push_back(std::format("--exclude={}/*", other));

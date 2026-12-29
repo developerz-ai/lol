@@ -466,13 +466,27 @@ std::optional<config::Provider> ModelHub::find(std::string_view name) const {
 }
 
 boost::asio::awaitable<std::expected<provider::Endpoint, provider::Error>>
-ModelHub::endpoint(std::string_view provider_name, std::string_view model, bool alone) {
+ModelHub::endpoint(std::string_view provider_name, std::string_view model) {
     const auto snap = snapshot();
     const auto it = std::ranges::find(snap->providers, provider_name, &config::Provider::name);
     if (it == snap->providers.end()) {
         co_return std::unexpected(unknown_provider(provider_name));
     }
-    co_return co_await connect(*snap, *it, model, alone);
+    co_return co_await connect(*snap, *it, model, true);
+}
+
+template <class Send>
+std::invoke_result_t<Send&, const provider::Endpoint&>
+ModelHub::renewing(const config::Provider& entry, provider::Endpoint& ep, bool alone, Send send) {
+    auto reply = co_await send(ep);
+    if (!reply && reply.error().status == 401 && entry.key.starts_with('!')) {
+        auto key = co_await fetch_key(entry, ep.key, alone);
+        if (key) {
+            ep.key = std::move(*key);
+            reply = co_await send(ep);
+        }
+    }
+    co_return reply;
 }
 
 boost::asio::awaitable<std::expected<provider::Endpoint, provider::Error>> ModelHub::connect(
@@ -519,7 +533,9 @@ boost::asio::awaitable<std::expected<provider::Endpoint, provider::Error>> Model
     if (const auto sort = config::sort_at(entry.url, entry.sort); !sort.empty()) {
         ep.openrouter_routing["sort"] = sort;
     }
-    auto caps = co_await provider::probe(deps_.transport, deps_.cache, ep);
+    auto caps = co_await renewing(entry, ep, alone, [&](const provider::Endpoint& at) {
+        return provider::probe(deps_.transport, deps_.cache, at);
+    });
     if (!caps) {
         co_return std::unexpected(std::move(caps.error()));
     }
@@ -533,11 +549,17 @@ boost::asio::awaitable<std::expected<provider::Endpoint, provider::Error>> Model
 
 boost::asio::awaitable<std::expected<provider::CatalogResult, provider::Error>>
 ModelHub::listing(std::string_view provider_name, bool alone) {
-    auto ep = co_await endpoint(provider_name, "", alone);
+    const auto snap = snapshot();
+    const auto entry = std::ranges::find(snap->providers, provider_name, &config::Provider::name);
+    if (entry == snap->providers.end()) {
+        co_return std::unexpected(unknown_provider(provider_name));
+    }
+    auto ep = co_await connect(*snap, *entry, "", alone);
     if (!ep) {
         co_return std::unexpected(std::move(ep.error()));
     }
-    auto listed = co_await deps_.catalog.models(*ep);
+    auto listed = co_await renewing(
+        *entry, *ep, alone, [&](const provider::Endpoint& at) { return deps_.catalog.models(at); });
     if (!listed) {
         co_return listed;
     }
@@ -959,11 +981,11 @@ asio::awaitable<bool> ModelHub::renew_key(const ModelRef& asked,
                                           const provider::Target& target,
                                           const std::string& refused,
                                           const Route& route,
-                                          std::vector<std::string>& renewed) {
+                                          std::vector<config::Provider>& renewed) {
     const auto& name = target.provider->name();
     const auto now = chain(asked.str());
     const auto here = std::ranges::find(now, name + "/" + target.model);
-    if (std::ranges::contains(renewed, name) || here == now.end()) {
+    if (here == now.end()) {
         co_return false;
     }
     std::optional<config::Provider> entry;
@@ -975,16 +997,16 @@ asio::awaitable<bool> ModelHub::renew_key(const ModelRef& asked,
             entry = *at;
         }
     }
-    if (!entry || !entry->key.starts_with('!')) {
+    if (!entry || !entry->key.starts_with('!') || std::ranges::contains(renewed, *entry)) {
         co_return false; // lol cannot get another one
     }
     // Those before it did not answer. One after it that is out of quota will not either.
     const bool alone = all_spent({here + 1, now.end()});
-    const auto fetched = co_await fetch_key(std::move(*entry), refused, alone);
+    const auto fetched = co_await fetch_key(*entry, refused, alone);
     if (!fetched || !current(route)) { // reconfigured meanwhile: the new entry has its own key
         co_return false;
     }
-    renewed.push_back(name);
+    renewed.push_back(std::move(*entry));
     co_return true;
 }
 
@@ -1144,7 +1166,7 @@ ModelHub::ask(const ModelRef& ref, const provider::Request& request, provider::E
         // The first ref could not even be reached: that is a switch the user should see too.
         relay_.on_failover(*missed, route->router->targets().front());
     }
-    std::vector<std::string> renewed; // providers
+    std::vector<config::Provider> renewed;
     const auto new_key = [&](const provider::Target& target, const std::string& refused) {
         return renew_key(ref, target, refused, *route, renewed);
     };

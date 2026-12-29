@@ -440,6 +440,7 @@ GitAsk read_git(std::span<const std::string> words,
     out.git.assign(stop.begin(), stop.end() - static_cast<std::ptrdiff_t>(g->args.size()) - 1);
     // These add words, or fill in theirs, that nobody sees here: paths, or what is pushed.
     const auto before = words.first(words.size() - stop.size());
+    std::ranges::copy_if(before, std::back_inserter(out.env), is_assignment);
     const auto filler = std::ranges::find_if(before, [](const std::string& word) {
         const auto name = basename(word);
         return name == "xargs" || name == "find" || name == "parallel";

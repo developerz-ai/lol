@@ -103,6 +103,7 @@ class OpenRouter final : public provider::Transport {
 public:
     std::vector<net::Request> requests;
     bool lists = true;
+    std::string expired;       // a key: all but model calls get a 401 with it (those: `script`)
     bool hangs = false;        // the list never comes
     std::string hangs_at;      // the same for one of several
     bool gateway = false;      // its models have a billing class: it has a pool status too
@@ -122,7 +123,14 @@ public:
     request(net::Request request) override {
         const bool anthropic = has(request, "anthropic-version");
         const std::string url = request.url;
+        const bool refused =
+            !expired.empty() && std::ranges::any_of(request.headers, [&](const auto& h) {
+                return h.value.contains(expired);
+            });
         requests.push_back(std::move(request));
+        if (refused) {
+            co_return response(401, "expired");
+        }
         if (url.contains("models.dev")) {
             co_return response(503, "down"); // every price below is the router's own
         }
@@ -2218,6 +2226,59 @@ TEST_CASE("hub: each of a chain may have a new key in one call", "[app][provider
     CHECK(calls[1] == "main Bearer token-2");
     CHECK(calls[6] == "spare Bearer token-3");
     CHECK(calls[7] == "spare Bearer token-4");
+}
+
+TEST_CASE("hub: a command key that ran out before its provider was first asked is fetched again",
+          "[app][provider][failover]") {
+    // Failure first: the 401 to the probe, or to the model list, ended it, and the next one sent
+    // the same key again.
+    KeyRig r;
+    r.net.expired = "token-1";
+
+    SECTION("the probe") {
+        r.chain.clear();
+        auto hub = r.hub();
+        REQUIRE(ask(hub, kKeyed).has_value());
+        CHECK(r.calls() == Calls{"main Bearer token-2"});
+    }
+
+    SECTION("the list, when the probe's answer is known") {
+        r.kv.put(provider::probe_cache_key("main", r.both[0].url), R"({"openai_chat":true})");
+        auto hub = r.hub();
+        CHECK(run(hub.models("main")).has_value());
+    }
+
+    SECTION("the command has no other: the fallback answers") {
+        r.command = [](std::string_view) { return "token-1"; };
+        auto hub = r.hub();
+        const auto reply = ask(hub, kKeyed);
+        REQUIRE(reply.has_value());
+        CHECK(reply->provider == "spare");
+    }
+
+    CHECK(r.runs == 2);
+}
+
+TEST_CASE("hub: a reload that gives another key command allows it a new key in the same call",
+          "[app][provider][failover]") {
+    // Failure first: the provider had its new key for this call, from the command it had before.
+    KeyRig r;
+    r.chain.clear();
+    auto hub = r.hub();
+    REQUIRE(ask(hub, kKeyed).has_value());
+    auto other = r.both;
+    other[0].key = "!another";
+    r.net.on_stream = [&] { // refused, and again with the new key, while the config is read again
+        r.net.on_stream = [&] { hub.reconfigure(other, {}); };
+    };
+    r.refuse(1);
+    for (int i = 0; i < 5; ++i) {
+        r.net.script.emplace_back(response(503, "busy"));
+    }
+    r.refuse(1);
+    REQUIRE(ask(hub, kKeyed).has_value());
+    CHECK(r.runs == 4); // each command a first key and a new one
+    CHECK(r.calls().back() == "main Bearer token-4");
 }
 
 TEST_CASE("hub: a 401 that no new key cures goes to the fallback at once",

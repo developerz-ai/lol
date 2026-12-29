@@ -129,8 +129,8 @@ std::string lines_of(const std::vector<std::string>& lines, std::size_t limit) {
 
 // The run's changes and the user's uncommitted work, told apart (contracts § 4). Nothing is said
 // about who changed a file when that is not known.
-// `dirty`: what git says is uncommitted now, `submodules` those among it. What lol itself prints
-// into (`own`) is in `changes` no more; the user's list says what it is.
+// `dirty`: what git says is uncommitted now, `submodules` those among it and all of the user's.
+// What lol itself prints into (`own`) is in `changes` no more; the user's list says what it is.
 void set_apart(Evidence& ev,
                const std::vector<Change>& changes,
                const std::set<std::string>& dirty,
@@ -829,6 +829,7 @@ EvidenceCollector::collect(std::string final_text, const CommandLog& log, std::s
     }
     auto uncommitted = co_await shell_.run(std::string(kGitStatus), cwd_);
     OpenWork work;
+    LookBudget unlimited;
     std::vector<Change> changes;
     std::set<std::string> dirty;
     const OwnOutput own;
@@ -869,9 +870,20 @@ EvidenceCollector::collect(std::string final_text, const CommandLog& log, std::s
             });
             // Their content is hashed by git on the shell's pool, never read here: a 2 GB file
             // costs the agent's strand nothing.
-            work = co_await open_work(shell_, std::move(open), *top);
+            work = co_await open_work(shell_, std::move(open), *top, unlimited);
             ev.diff_hash = mix(work.hash, ev.diff_hash);
             show_submodules(changes, work.submodules);
+        }
+    }
+    // One of the user's with nothing open in it, only staged or committed by now, is compared too.
+    for (const auto& file : user_work_.files) {
+        const auto path = user_work_.root / file.path;
+        std::error_code ec;
+        if (file.hash && fs::is_directory(fs::symlink_status(path, ec)) &&
+            !std::ranges::contains(work.submodules, file.path, &SubmoduleWork::path)) {
+            auto still = co_await submodule_work(shell_, path, unlimited);
+            still.path = file.path;
+            work.submodules.push_back(std::move(still));
         }
     }
 

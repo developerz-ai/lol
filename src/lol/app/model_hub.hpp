@@ -26,6 +26,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -117,11 +118,11 @@ public:
                      std::vector<config::Fallback> fallbacks);
 
     // The endpoint of a configured provider, connected (key + dialect for `model`).
-    // `alone`: as for fetch_key(), here and below.
     [[nodiscard]] boost::asio::awaitable<std::expected<provider::Endpoint, provider::Error>>
-    endpoint(std::string_view provider_name, std::string_view model, bool alone = true);
+    endpoint(std::string_view provider_name, std::string_view model);
 
-    // The provider's models, from the catalog's cache after the first time.
+    // The provider's models, from the catalog's cache after the first time. `alone`: as for
+    // fetch_key(), here and below.
     [[nodiscard]] boost::asio::awaitable<
         std::expected<std::vector<provider::ModelInfo>, provider::Error>>
     models(std::string_view provider_name, bool alone = true);
@@ -272,13 +273,13 @@ private:
     // Each is out of quota, so nobody of them can answer now. True of none.
     [[nodiscard]] bool all_spent(std::span<const std::string> refs) const;
     // provider::NewKey for a try of `asked`: whether the provider of `target` has another key than
-    // `refused` now. One new key a provider and try (`renewed`), and only while `route` is current
-    // and the target still in the chain.
+    // `refused` now. One new key a try for each entry (`renewed`), and only while `route` is
+    // current and the target still in the chain.
     boost::asio::awaitable<bool> renew_key(const ModelRef& asked,
                                            const provider::Target& target,
                                            const std::string& refused,
                                            const Route& route,
-                                           std::vector<std::string>& renewed);
+                                           std::vector<config::Provider>& renewed);
 
     // A key command under way, for all who wait for it.
     struct KeyRun {
@@ -296,6 +297,11 @@ private:
     // (`alone`) it runs again, and is waited for until it ends.
     boost::asio::awaitable<std::expected<std::string, config::Error>>
     fetch_key(config::Provider entry, std::string refused, bool alone);
+    // What `send` gives over `ep`, a connection of `entry`: refused with a 401, it is sent once
+    // more with the key fetch_key() has then.
+    template <class Send>
+    std::invoke_result_t<Send&, const provider::Endpoint&>
+    renewing(const config::Provider& entry, provider::Endpoint& ep, bool alone, Send send);
     // Runs it, then closes KeyRun::over.
     void run_key_command(const config::Provider& entry, const std::string& refused, KeyRun& run);
     // A context-overflow error states the real window: remembered for the model, unless a reload

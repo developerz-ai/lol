@@ -4,6 +4,7 @@
 
 #include <boost/asio/awaitable.hpp>
 
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -31,6 +32,14 @@ struct Uncommitted {
 // Without the last record when the output was cut inside it.
 [[nodiscard]] std::vector<Uncommitted> uncommitted_in(std::string_view status);
 
+// What one look may take, all the submodules in it together.
+struct LookBudget {
+    std::uintmax_t bytes = std::numeric_limits<std::uintmax_t>::max(); // of files, to read
+    std::chrono::steady_clock::time_point until = std::chrono::steady_clock::time_point::max();
+
+    [[nodiscard]] bool late() const { return std::chrono::steady_clock::now() > until; }
+};
+
 struct SubmoduleWork {
     std::string path{};     // from the top of the checkout it is in
     std::uint64_t hash = 0; // of its commit and of all that is not committed in it
@@ -42,12 +51,10 @@ struct SubmoduleWork {
 struct OpenWork {
     std::uint64_t hash = 0;
     std::vector<SubmoduleWork> submodules{};
-    // false: some of it is in no hash, since git printed more than lol reads, or the files of one
-    // checkout hold more than `most` bytes.
+    // false: some of it is in no hash, since git printed more than lol reads, or the budget was
+    // spent.
     bool whole = true;
 };
-
-inline constexpr auto kNoLimit = std::numeric_limits<std::uintmax_t>::max();
 
 // These files as they are now, by name and content. A link is its target's name, never followed; a
 // submodule its commit and what is open in it, its own submodules too; anything else (a socket, a
@@ -55,11 +62,11 @@ inline constexpr auto kNoLimit = std::numeric_limits<std::uintmax_t>::max();
 [[nodiscard]] boost::asio::awaitable<OpenWork> open_work(Shell& shell,
                                                          std::vector<Uncommitted> open,
                                                          std::filesystem::path top,
-                                                         std::uintmax_t most = kNoLimit);
+                                                         LookBudget& budget);
 
 // The same of all that is not committed in the submodule at `top`.
 [[nodiscard]] boost::asio::awaitable<SubmoduleWork>
-submodule_work(Shell& shell, std::filesystem::path top, std::uintmax_t most = kNoLimit);
+submodule_work(Shell& shell, std::filesystem::path top, LookBudget& budget);
 
 // Shell commands that print the blob id of each path, in order, run from the checkout's top:
 // `printf '%s\n' … | git hash-object --stdin-paths`, each at most kHashBatch bytes long; a path

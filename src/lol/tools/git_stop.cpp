@@ -35,6 +35,7 @@
 #include <iterator>
 #include <memory>
 #include <mutex>
+#include <ranges>
 #include <span>
 #include <string>
 #include <string_view>
@@ -78,6 +79,17 @@ std::vector<std::string> split(std::string_view text, char end) {
         text.remove_prefix(std::min(part.size() + 1, text.size()));
     }
     return parts;
+}
+
+// Does this `NAME=value` say which repository and which configuration git takes?
+bool git_goes_by(std::string_view row) {
+    static constexpr std::array<std::string_view, 6> kNames{"GIT_CONFIG_",
+                                                            "GIT_DIR=",
+                                                            "GIT_WORK_TREE=",
+                                                            "GIT_INDEX_FILE=",
+                                                            "HOME=",
+                                                            "XDG_CONFIG_HOME="};
+    return std::ranges::any_of(kNames, [row](auto name) { return row.starts_with(name); });
 }
 
 // `git -C sub` with more words behind it.
@@ -279,6 +291,8 @@ std::string GitStop::prelude(const guards::GitStops& stops) const {
     // `__lol_run` asks. FIFOs are opened to read and write, so that no open waits for the other
     // side; a lol that is gone took the directory along, or the wait ends by itself. USR1 ends the
     // line's own shell also from a pipe, a subshell or `bash -c`; its EXIT trap still runs.
+    // Its first words are the directory and what git goes by of the shell's exported variables; in
+    // a subshell without a trace, which would print them, and with the IFS that splits their names.
     // Its own names all start with `__lol_`: a `local` hides the user's exported variable of that
     // name from the program that runs below it, and fails on a readonly one.
     constexpr std::string_view kFunctions =
@@ -291,8 +305,11 @@ std::string GitStop::prelude(const guards::GitStops& stops) const {
         R"(for __lol_a; do case $__lol_a in commit|push) break;; esac; __lol_a=; done; )"
         R"(if [ -n "$__lol_a" ]; then __lol_a=; )"
         R"(if __lol_d=$(mktemp -d {0}/XXXXXX) && mkfifo "$__lol_d/go" && )"
-        R"(printf '%s\0' "$PWD" "${{GIT_DIR-}}" )"
-        R"("${{GIT_WORK_TREE-}}" "${{GIT_INDEX_FILE-}}" "$@" >"$__lol_d/ask"; then )"
+        R"((unset IFS; __lol_e=("$PWD"); for __lol_a in ${{!GIT_CONFIG_@}} )"
+        R"(GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE HOME XDG_CONFIG_HOME; do )"
+        R"(case $(declare -p $__lol_a) in declare\ -*x*\ $__lol_a=*) )"
+        R"(__lol_e+=("$__lol_a=${{!__lol_a}}");; esac; done; )"
+        R"(printf '%s\0' "${{__lol_e[@]}}" '' "$@" >"$__lol_d/ask") 2>/dev/null; then )"
         R"({{ echo "${{__lol_d##*/}}" >&8 && IFS= read -r -t {1} __lol_a <&9 || __lol_a=; )"
         R"(if [ "$__lol_a" = input ]; then cat >"$__lol_d/in" && echo "${{__lol_d##*/}}" >&8 && )"
         R"(IFS= read -r -t {1} __lol_a <&9 || __lol_a=; fi; }} 8<>{0}/ask 9<>"$__lol_d/go"; fi; )"
@@ -428,26 +445,27 @@ asio::awaitable<GitStop::Answer> GitStop::answer(std::filesystem::path at) {
     std::ifstream file(at / kAskFile, std::ios::binary);
     const std::string text(std::istreambuf_iterator<char>(file), {});
     auto words = split(text, '\0');
-    constexpr std::array<std::string_view, 3> kNames{"GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"};
-    if (words.size() <= kNames.size() + 1) {
+    // The directory, what git goes by of the shell's, an empty one, and what it runs.
+    const auto end = std::ranges::find(words, "");
+    if (end == words.begin() || std::distance(end, words.end()) < 2) {
         co_return stop("stopped before git ran: lol could not read what the shell asked.");
     }
     const std::filesystem::path cwd(words.front());
     auto env = spec_.env;
-    for (std::size_t k = 0; k < kNames.size(); ++k) {
-        std::erase_if(env, [&](const std::string& e) {
-            return e.starts_with(kNames.at(k)) && e.substr(kNames.at(k).size()).starts_with('=');
-        });
-        if (!words[k + 1].empty()) {
-            env.push_back(std::format("{}={}", kNames.at(k), words[k + 1]));
-        }
-    }
-    // Another file for `git config` alone: a push goes by the real one.
-    std::erase_if(env, [](const std::string& e) { return e.starts_with("GIT_CONFIG="); });
+    // `GIT_CONFIG` is another file for `git config` alone: a push goes by the real one.
+    std::erase_if(env, [](const std::string& row) {
+        return git_goes_by(row) || row.starts_with("GIT_CONFIG=");
+    });
+    env.insert(env.end(), words.begin() + 1, end);
     env.emplace_back("LC_ALL=C");
     env.emplace_back("GIT_OPTIONAL_LOCKS=0");
-    words.erase(words.begin(), words.begin() + kNames.size() + 1);
+    words.erase(words.begin(), end + 1);
     auto ask = guards::read_git(words, cwd);
+    for (const auto& row : ask.env | std::views::filter(git_goes_by)) {
+        const auto name = row.substr(0, row.find('=') + 1);
+        std::erase_if(env, [&name](const std::string& e) { return e.starts_with(name); });
+        env.push_back(row);
+    }
     if (ask.git.empty()) {
         co_return go; // `git log commit`
     }

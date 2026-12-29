@@ -367,6 +367,53 @@ TEST_CASE("what another remote has is new to the one a push goes to", "[tools][g
     CHECK_FALSE(c.run("git push -q work feat:z").is_error); // it has the commit already
 }
 
+TEST_CASE("what a remote is fetched from says nothing of another place it is pushed to",
+          "[tools][git_stop]") {
+    Feature c;
+    c.must("git init -q --bare -b main ../p.git");
+    c.by_script("echo 'K=" + kKey + "' >> a.txt; git commit -qam keyed; git push -q origin feat\n");
+    c.must("git config remote.origin.pushurl \"$(git config remote.origin.url)\"");
+    CHECK_FALSE(c.run("git push -q origin feat:z").is_error); // it has the commit already
+    c.must("git config remote.origin.pushurl ../p.git");
+    CHECK(c.run("git push -q origin feat").content.contains("- a.txt:2: "));
+    c.must("git config --unset remote.origin.pushurl; git remote set-url --add origin ../p.git");
+    CHECK(c.run("git push -q origin feat").content.contains("- a.txt:2: "));
+}
+
+TEST_CASE("a push is judged by the configuration that its own shell has", "[tools][git_stop]") {
+    Feature c;
+    const std::string push = " git push -q -f origin feat";
+    const std::string row = "refs/heads/feat:refs/heads/main";
+    const auto count =
+        "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=remote.origin.push GIT_CONFIG_VALUE_0=" + row;
+    for (const auto* home : {"home", "xdg/git"}) {
+        c.must(std::format("mkdir -p ../{0}; git config -f ../{0}/{1} remote.origin.push {2}",
+                           home,
+                           home == std::string_view("home") ? ".gitconfig" : "config",
+                           row));
+    }
+    for (const auto& line :
+         {"export " + count + ";" + push,
+          count + push,
+          "env " + count + push,
+          "GIT_CONFIG_PARAMETERS=\"'remote.origin.push=" + row + "'\"" + push,
+          "GIT_CONFIG_GLOBAL=../home/.gitconfig" + push,
+          "GIT_CONFIG_NOSYSTEM=0 GIT_CONFIG_SYSTEM=../home/.gitconfig" + push,
+          "unset GIT_CONFIG_GLOBAL; HOME=$PWD/../home" + push,
+          "unset GIT_CONFIG_GLOBAL; HOME=/nonexistent XDG_CONFIG_HOME=$PWD/../xdg" + push}) {
+        CAPTURE(line);
+        CHECK(c.run(line).content.contains("the shared default branch"));
+        CHECK(c.main_is_there());
+    }
+    // Git has no variable that is not exported, and `set -x` does not print what the others hold.
+    const auto r = c.run("GIT_DIR=/nonexistent; export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=a.b "
+                         "GIT_CONFIG_VALUE_0=private; set -x;" +
+                         push);
+    CHECK_FALSE(r.is_error);
+    CHECK(r.content.contains("git push"));
+    CHECK_FALSE(r.content.contains("private"));
+}
+
 TEST_CASE("a push whose configuration cannot be read stops", "[tools][git_stop]") {
     const lol::test::TempDir bin;
     lol::test::put(bin,

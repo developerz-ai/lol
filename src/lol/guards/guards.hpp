@@ -102,6 +102,7 @@ enum class CommitScope : std::uint8_t {
 // One such command as it is about to run, by its words, which the shell has expanded.
 struct GitAsk {
     std::vector<std::string> git{}; // `git` and its own options: `git -C sub`; empty: neither
+    std::vector<std::string> env{}; // set for it alone: `env GIT_DIR=x git push`
     CommitScope scope = CommitScope::none;
     std::string message{};                      // of a commit: its -m texts
     std::vector<std::filesystem::path> files{}; // and what -F names
