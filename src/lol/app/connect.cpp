@@ -283,10 +283,8 @@ find_sign_in(provider::Transport& transport,
         co_return std::nullopt; // it answered: whether it is a provider, its key will tell
     }
     if (!response) {
-        co_return std::unexpected(no_list(
-            provider,
-            {.kind = provider::kind_of(response.error().code), .message = response.error().message},
-            proxy));
+        co_return std::unexpected(
+            no_list(provider, provider::from_net(response.error(), provider.name), proxy));
     }
     // A router whose proxy answers for it while it restarts: asking for a key would send the user
     // for one he does not need.

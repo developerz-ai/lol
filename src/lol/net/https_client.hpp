@@ -92,11 +92,18 @@ struct ClientOptions {
     // neither vouches for it. Empty = probe (find_ca_dir), unless ca_file or the
     // environment names what to trust.
     std::string ca_dir{};
-    // What this machine's user and administrator said about trust: asked once, after a server was
-    // refused, and never when ca_file or the environment names what to trust. Like the resolver it
-    // runs on a thread of its own, which the client never waits for. Empty = the system's
-    // (os::trust_records); tests pass a fake.
+    // What this machine's user and administrator said about trust: asked once, beside the first TLS
+    // connection, and never when ca_file or the environment names what to trust. What they trust is
+    // added after a server was refused; a chain with a certificate they deny is refused whoever
+    // vouches for it. Like the resolver it runs on a thread of its own, which the client never
+    // waits for. Empty = the system's (os::kTrustReader), where it has any; tests pass a fake.
     std::function<std::expected<std::vector<os::TrustRecord>, std::string>()> trust_records{};
+    // How long after that question a request to a server that is vouched for waits for the answer:
+    // only with it does lol know what is denied. Apple's own call takes the service for hung after
+    // 5 s. Without an answer the request goes out, and the connection is looked at once it comes.
+    std::chrono::milliseconds trust_wait{std::chrono::seconds{5}};
+    // Told once, for the log, why what the keychain denies goes unseen. On the thread of a request.
+    std::function<void(const std::string& why)> denials_unseen{};
     std::string user_agent{}; // empty = "lol/<version>"
     HostResolver resolver{};  // empty = the system's getaddrinfo; tests pass a fake
     // The time since boot, sleep included: idle connections and looked-up addresses age by it.

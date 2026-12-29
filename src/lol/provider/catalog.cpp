@@ -409,10 +409,6 @@ std::string context_key(const Endpoint& endpoint) {
     return std::format("context:v2:{}:{}", endpoint.name, endpoint_identity(endpoint.base_url));
 }
 
-Error fetch_error(const net::Error& e, std::string_view provider) {
-    return Error{.kind = kind_of(e.code), .message = e.message, .provider = std::string{provider}};
-}
-
 } // namespace
 
 Pricing Pricing::at(std::int64_t prompt) const {
@@ -1156,7 +1152,7 @@ Catalog::fetch_pages(const Endpoint& endpoint) {
             http_get(api_url(endpoint.base_url, path),
                      auth_headers(endpoint.dialect, endpoint.key, endpoint.bearer)));
         if (!r) {
-            co_return std::unexpected(fetch_error(r.error(), endpoint.name));
+            co_return std::unexpected(from_net(r.error(), endpoint.name));
         }
         if (r->status != 200) {
             co_return std::unexpected(

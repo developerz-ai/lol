@@ -13,6 +13,7 @@ using lol::app::no_list;
 using lol::config::Provider;
 using lol::provider::Error;
 using lol::provider::ErrorKind;
+using lol::provider::from_net;
 
 namespace {
 
@@ -125,6 +126,17 @@ TEST_CASE("app: no answer sends the user to the network, the proxy or the local 
         .name = "ollama", .profile = {}, .url = "http://localhost:11434/v1", .key = {}};
     CHECK(fix(local, lost()) == "start the server at http://localhost:11434 (ollama: ollama "
                                 "serve), or: lol init, then: r ollama");
+}
+
+TEST_CASE("app: a certificate that is refused is not blamed on the network or the proxy", "[app]") {
+    const lol::net::Error missing{.code = lol::net::Code::tls,
+                                  .message = "cannot load CA certificates from '/no/ca.pem'",
+                                  .fix = "correct SSL_CERT_FILE, or unset it"};
+    const auto error = from_net(missing, "work");
+    CHECK(fix(kWork, error, {.https = "http://proxy.example:3128"}) == missing.fix);
+    // Of anything else net's fix stays where it is: what helps depends on the provider.
+    CHECK(from_net({.code = lol::net::Code::connect, .message = "x", .fix = "y"}, "work")
+              .fix.empty());
 }
 
 TEST_CASE("app: a provider that is down or wants money is not a setup to change", "[app]") {

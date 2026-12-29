@@ -195,6 +195,13 @@ ErrorKind kind_of(net::Code code) {
     return ErrorKind::broken;
 }
 
+Error from_net(const net::Error& error, std::string_view provider) {
+    return Error{.kind = kind_of(error.code),
+                 .message = error.message,
+                 .provider = std::string{provider},
+                 .fix = error.code == net::Code::tls ? error.fix : std::string{}};
+}
+
 namespace {
 
 constexpr std::string_view kEnforcedCap = "enforced_spend_limit_reached";

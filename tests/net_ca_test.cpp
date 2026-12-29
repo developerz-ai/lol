@@ -136,18 +136,41 @@ private:
     std::shared_ptr<State> state_ = std::make_shared<State>();
 };
 
-asio::awaitable<void> until(std::function<bool()> done) {
+// Whether the client asks the keychain in time. If not, the case fails with words, and its caller
+// gives up: without an end it would wait for ever.
+asio::awaitable<bool> is_asked(const HeldKeychain* keychain) {
+    constexpr auto kLong = 20s;
+    const auto deadline = std::chrono::steady_clock::now() + kLong;
     asio::steady_timer tick(co_await asio::this_coro::executor);
-    while (!done()) {
+    while (keychain->asked() == 0) {
+        if (std::chrono::steady_clock::now() >= deadline) {
+            FAIL_CHECK("in " << kLong.count() << " s the client did not ask the keychain");
+            co_return false;
+        }
         tick.expires_after(1ms);
         co_await tick.async_wait(asio::use_awaitable);
     }
+    co_return true;
 }
 
 asio::awaitable<void> get(HttpsClient* client, std::string url, std::optional<bool>* served) {
     const auto res = co_await client->request({.url = std::move(url)});
     *served = res.has_value();
 }
+
+// A keychain that answers at once.
+std::function<std::expected<Records, std::string>()> keychain_of(Records records) {
+    return [records = std::move(records)] { return std::expected<Records, std::string>(records); };
+}
+
+// "Never Trust", as Keychain Access writes it for every use.
+TrustRecord denial_of(const std::string& pem) {
+    return {
+        .certificate = TestCa::der(pem), .admin = false, .settings = Settings{{{kResult, "3"}}}};
+}
+
+constexpr std::string_view kDenied = "TLS certificate of 127.0.0.1 rejected: a certificate in its "
+                                     "chain is set to Never Trust in the keychain";
 
 // The shell of who runs the tests may name certificates of its own.
 ScopedEnv nothing_named() {
@@ -302,7 +325,7 @@ TEST_CASE("client: what the keychain does not trust for TLS is refused", "[net][
     };
 
     const std::string unknown = "unable to get local issuer certificate";
-    const std::string no = "certificate rejected";
+    const std::string no = "a certificate in its chain is set to Never Trust in the keychain";
     const std::vector<Case> cases{
         // What the others are held against: with this they would all be served.
         {"the root is trusted", {{.certificate = root, .admin = true, .settings = all}}, ""},
@@ -393,7 +416,8 @@ TEST_CASE("client: a keychain that hangs holds up no other connection, and is as
         {{.certificate = TestCa::der(company.ca_pem), .admin = true, .settings = Settings{}}});
     asio::io_context ioc; // one thread runs it: what blocks that one blocks them all
     HttpsClient client(ClientOptions{.ca_dir = listed.write_hashed(dir.path()),
-                                     .trust_records = keychain.reader()});
+                                     .trust_records = keychain.reader(),
+                                     .trust_wait = 10ms});
     std::optional<bool> first;
     std::optional<bool> second;
     std::optional<bool> meanwhile;
@@ -401,9 +425,12 @@ TEST_CASE("client: a keychain that hangs holds up no other connection, and is as
     asio::co_spawn(ioc, get(&client, behind_too.url(), &second), asio::detached);
     asio::co_spawn(
         ioc,
-        [](auto* c, auto* held, std::string url, auto* served) -> asio::awaitable<void> {
-            co_await until([&] { return held->asked() > 0; });
-            co_await get(c, std::move(url), served);
+        [](HttpsClient* c, HeldKeychain* held, std::string url, std::optional<bool>* served)
+            -> asio::awaitable<void> {
+            const bool asked = co_await is_asked(held);
+            if (asked) {
+                co_await get(c, std::move(url), served);
+            }
             held->release();
         }(&client, &keychain, known.url(), &meanwhile),
         asio::detached);
@@ -418,11 +445,17 @@ TEST_CASE("client: a keychain that hangs holds up no other connection, and is as
 TEST_CASE("client: a cancelled request does not wait for a keychain that hangs",
           "[net][client][tls][ca][concurrency]") {
     const ScopedEnv env = nothing_named();
+    const TempDir dir;
+    // It waits for what is trusted; or, the server being known, for what is denied.
+    const bool known = GENERATE(false, true);
+    INFO("the server is known: " << known);
     const auto company = TestCa::generate();
+    const auto other = TestCa::generate();
     const FakeServer server([](const Received&) { return ok(); }, &company);
     const HeldKeychain keychain({});
     asio::io_context ioc;
-    HttpsClient client(ClientOptions{.trust_records = keychain.reader()});
+    HttpsClient client(ClientOptions{.ca_dir = (known ? company : other).write_hashed(dir.path()),
+                                     .trust_records = keychain.reader()});
     asio::cancellation_signal cancel;
     std::optional<Code> ended;
     asio::co_spawn(
@@ -435,14 +468,187 @@ TEST_CASE("client: a cancelled request does not wait for a keychain that hangs",
         }));
     asio::co_spawn(
         ioc,
-        [](auto* held, auto* signal) -> asio::awaitable<void> {
-            co_await until([&] { return held->asked() > 0; });
-            signal->emit(asio::cancellation_type::terminal);
+        [](const HeldKeychain* held, asio::cancellation_signal* signal) -> asio::awaitable<void> {
+            const bool asked = co_await is_asked(held);
+            if (asked) {
+                signal->emit(asio::cancellation_type::terminal);
+            }
         }(&keychain, &cancel),
         asio::detached);
     ioc.run();
     CHECK(ended == Code::cancelled);
     CHECK_FALSE(keychain.gave_up());
+    CHECK(server.requests().empty());
+}
+
+TEST_CASE("client: a CA that is named and is not there is an error that says so",
+          "[net][client][tls][ca]") {
+    const TempDir dir;
+    const auto ca = TestCa::generate();
+    const std::string good = ca.write_hashed(dir.path());
+    const std::string gone = (dir.path() / "gone").string();
+    const std::string empty = (dir.path() / "empty.pem").string();
+    std::ofstream(empty) << "no certificate\n";
+
+    struct Case {
+        std::string file;
+        std::string dirs;
+        std::string unread;
+        std::string variable;
+    };
+
+    const auto c = GENERATE_COPY(Case{gone, "", gone, "SSL_CERT_FILE"},
+                                 Case{gone, good, gone, "SSL_CERT_FILE"},
+                                 Case{empty, "", empty, "SSL_CERT_FILE"},
+                                 Case{"", gone, gone, "SSL_CERT_DIR"});
+    INFO("SSL_CERT_FILE=" << c.file << " SSL_CERT_DIR=" << c.dirs);
+    const ScopedEnv env{{"SSL_CERT_FILE", c.file.c_str()}, {"SSL_CERT_DIR", c.dirs.c_str()}};
+    const FakeServer server([](const Received&) { return ok(); }, &ca);
+    asio::io_context ioc;
+    HttpsClient client;
+    const auto res = run(ioc, client.request({.url = server.url()}));
+    REQUIRE_FALSE(res.has_value());
+    CHECK(res.error().code == Code::tls);
+    INFO(res.error().message);
+    CHECK(res.error().message.starts_with(
+        std::format("cannot load CA certificates from '{}': ", c.unread)));
+    CHECK(res.error().fix ==
+          std::format("correct {}, or unset it for the system's certificates", c.variable));
+    CHECK(client.stats().connects == 0);
+}
+
+TEST_CASE("client: what the keychain denies is refused, also when the bundle vouches for it",
+          "[net][client][tls][ca]") {
+    const ScopedEnv env = nothing_named();
+    const TempDir dir;
+    const auto ca = TestCa::generate_with_middle();
+    const auto stranger = TestCa::generate();
+    const std::string hashed = ca.write_hashed(dir.path());
+    TestCa with_more = ca; // the server sends one more, which no path to the root needs
+    with_more.leaf_pem += stranger.ca_pem;
+    TrustRecord for_mail = denial_of(ca.ca_pem);
+    for_mail.settings = Settings{{{kPolicy, kSmime}, {kResult, "3"}}};
+
+    struct Case {
+        std::string what;
+        TrustRecord record;
+        bool served;
+        const TestCa* shown;
+    };
+
+    const std::vector<Case> cases{
+        {"another CA", denial_of(stranger.ca_pem), true, &ca},
+        {"another CA, which the server sends", denial_of(stranger.ca_pem), false, &with_more},
+        {"the root, for mail", for_mail, true, &with_more},
+        {"the root", denial_of(ca.ca_pem), false, &ca},
+        {"the CA between", denial_of(ca.middle_pem), false, &ca},
+        {"the server's own", denial_of(ca.leaf_pem), false, &ca},
+    };
+    for (const auto& c : cases) {
+        INFO("denied: " << c.what);
+        const FakeServer server([](const Received&) { return ok(); }, c.shown);
+        asio::io_context ioc;
+        HttpsClient client(
+            ClientOptions{.ca_dir = hashed, .trust_records = keychain_of({c.record})});
+        for (unsigned n = 1; n <= 2; ++n) {
+            const auto res = run(ioc, client.request({.url = server.url()}));
+            CHECK(res.has_value() == c.served);
+            if (!res) {
+                CHECK(res.error().code == Code::tls);
+                CHECK(res.error().message == kDenied);
+                CHECK_FALSE(res.error().sent);
+            }
+            CHECK(client.stats().connects == n); // no other set is asked
+        }
+        CHECK(server.requests().size() == (c.served ? 2 : 0));
+        CHECK(client.stats().tls_resumed == (c.served ? 1 : 0));
+    }
+}
+
+TEST_CASE("client: a connection opened ahead waits for no keychain, and is looked at before use",
+          "[net][client][tls][ca][concurrency]") {
+    const ScopedEnv env = nothing_named();
+    const TempDir dir;
+    const auto ca = TestCa::generate();
+    const FakeServer server([](const Received&) { return ok(); }, &ca);
+    HeldKeychain keychain({denial_of(ca.leaf_pem)});
+    asio::io_context ioc;
+    HttpsClient client(
+        ClientOptions{.ca_dir = ca.write_hashed(dir.path()), .trust_records = keychain.reader()});
+    const auto warmed = run(ioc, client.warm(server.url()));
+    REQUIRE(warmed.has_value());
+    CHECK_FALSE(keychain.gave_up());
+    keychain.release();
+    const auto res = run(ioc, client.request({.url = server.url()}));
+    REQUIRE_FALSE(res.has_value());
+    CHECK(res.error().message == kDenied);
+    CHECK(client.stats().connects == 1);
+    CHECK(server.requests().empty());
+}
+
+TEST_CASE("client: a denial that comes late holds for the pool and for new connections",
+          "[net][client][tls][ca][concurrency]") {
+    const ScopedEnv env = nothing_named();
+    const TempDir dir;
+    const auto ca = TestCa::generate();
+    const FakeServer server([](const Received&) { return Script{Send{http_response(200, "ok")}}; },
+                            &ca);
+    HeldKeychain keychain({denial_of(ca.leaf_pem)});
+    std::vector<std::string> warned;
+    asio::io_context ioc;
+    HttpsClient client(
+        ClientOptions{.ca_dir = ca.write_hashed(dir.path()),
+                      .trust_records = keychain.reader(),
+                      .trust_wait = 10ms,
+                      .denials_unseen = [&](const std::string& why) { warned.push_back(why); }});
+    // The keychain hangs: that is no reason not to connect. It is said, and once.
+    for (int i = 0; i < 2; ++i) {
+        REQUIRE(run(ioc, client.request({.url = server.url()})).has_value());
+    }
+    CHECK_FALSE(keychain.gave_up());
+    CHECK(client.stats().reused == 1);
+    REQUIRE(warned.size() == 1);
+    CHECK(warned.front() == "no answer in 10ms");
+
+    keychain.release();
+    std::string refusal;
+    const auto deadline = std::chrono::steady_clock::now() + 20s;
+    while (refusal.empty() && std::chrono::steady_clock::now() < deadline) { // it is on its way
+        const auto res = run(ioc, client.request({.url = server.url()}));
+        if (!res) {
+            refusal = res.error().message;
+        }
+    }
+    CHECK(refusal == kDenied);
+    CHECK(client.stats().connects == 1); // it was the connection of the pool that was refused
+    const auto fresh = run(ioc, client.request({.url = server.url()}));
+    REQUIRE_FALSE(fresh.has_value());
+    CHECK(fresh.error().message == kDenied);
+    CHECK(client.stats().connects == 2);
+    CHECK(client.stats().tls_resumed == 0); // a resumed session shows no chain to look at
+    CHECK(warned.size() == 1);
+}
+
+TEST_CASE("client: a keychain that cannot be read keeps lol from no server the bundle knows",
+          "[net][client][tls][ca]") {
+    const ScopedEnv env = nothing_named();
+    const TempDir dir;
+    const auto ca = TestCa::generate();
+    const FakeServer server([](const Received&) { return ok(); }, &ca);
+    std::vector<std::string> warned;
+    asio::io_context ioc;
+    HttpsClient client(
+        ClientOptions{.ca_dir = ca.write_hashed(dir.path()),
+                      .trust_records = []() -> std::expected<Records, std::string> {
+                          return std::unexpected("trustd says no");
+                      },
+                      .denials_unseen = [&](const std::string& why) { warned.push_back(why); }});
+    for (int i = 0; i < 2; ++i) {
+        CHECK(run(ioc, client.request({.url = server.url()})).has_value());
+    }
+    CHECK(client.stats().tls_resumed == 1); // there will be no answer to wait for
+    REQUIRE(warned.size() == 1);
+    CHECK(warned.front() == "trustd says no");
 }
 
 TEST_CASE("client: a CA the keychain trusts for TLS is trusted, and asked for once",
@@ -574,6 +780,12 @@ TEST_CASE("client: the administrator of a Mac decides which CA counts",
         const auto res = run(ioc, client.request({.url = server.url()}));
         INFO((res ? "" : res.error().message));
         CHECK(res.has_value() == c.trusted);
+        // And where the certificate directory vouches: only a denial counts against that.
+        HttpsClient vouched(ClientOptions{.ca_dir = c.company.write_hashed(dir.path())});
+        const auto known = run(ioc, vouched.request({.url = server.url()}));
+        INFO((known ? "" : known.error().message));
+        CHECK(known.has_value() == !c.how.contains("deny"));
+        CHECK((known || known.error().message == kDenied));
     }
 #else
     SKIP("only macOS has a keychain");

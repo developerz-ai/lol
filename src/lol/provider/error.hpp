@@ -54,6 +54,8 @@ struct Error {
     // What stands in for that model and fails_for_good(): in the way of nothing, but the user has
     // to know.
     std::vector<Error> no_help{};
+    // What net says to do about it, when it is about certificates: no provider is to blame for one.
+    std::string fix{};
 };
 
 [[nodiscard]] std::string_view to_string(ErrorKind kind);
@@ -67,6 +69,8 @@ struct Error {
 // The kind of a call that got no response: transport when the network may come back (DNS,
 // connect, TLS, timeout, a closed connection, the proxy), broken when asking again gets the same.
 [[nodiscard]] ErrorKind kind_of(net::Code code);
+// `provider` could not be asked at all.
+[[nodiscard]] Error from_net(const net::Error& error, std::string_view provider);
 
 // Only the user can put it right: the balance is empty, the plan has expired or does not cover the
 // model. A 402, or a vendor's own words for it: few send a 402, and a 429 read as a rate limit

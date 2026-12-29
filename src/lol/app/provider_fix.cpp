@@ -108,6 +108,8 @@ no_list(const config::Provider& provider, provider::Error error, const net::Prox
         out.change = change_key(provider);
     } else if (error.status == 408 || error.status == 429 || error.status >= 500) {
         out.look = "the provider is busy or down, not your setup: try again in a few minutes";
+    } else if (!error.fix.empty()) { // its certificate, not the network
+        out.look = error.fix;
     } else if (error.kind == provider::ErrorKind::transport) {
         see_to_network(out, provider, proxy);
     } else if (error.kind == provider::ErrorKind::config && may_be_asked(provider)) {
