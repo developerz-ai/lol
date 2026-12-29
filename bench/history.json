@@ -258,5 +258,18 @@
       "stream_rss_mb": 28.242,
       "first_token_ms": 8.370
     }
+  },
+  {
+    "release": "v1.15.1",
+    "date": "2026-12-28",
+    "machine": "AMD EPYC 9V45 96-Core Processor, 4 cores, Ubuntu 24.04.5 LTS",
+    "source": "https://github.com/developerz-ai/lol/actions/runs/52410021077",
+    "metrics": {
+      "startup_ms": 0.682,
+      "binary_mb": 16.353,
+      "idle_rss_mb": 12.352,
+      "stream_rss_mb": 23.738,
+      "first_token_ms": 7.042
+    }
   }
 ]

@@ -1256,8 +1256,9 @@ grep_rg(const search::GrepQuery& q, const std::filesystem::path& rg, const Ctx& 
         return left_out_by_rg(q, pool, cut.get_token());
     });
     using namespace asio::experimental::awaitable_operators;
-    auto [findings, left] =
+    auto awaited =
         co_await (rg_findings(argv, q, q.max + kSpare, keep, ctx, cut) && std::move(walk));
+    auto& [findings, left] = awaited;
     if (left.rg_differs) {
         co_return co_await by_walk(q, ctx); // git's way
     }

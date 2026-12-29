@@ -456,8 +456,9 @@ asio::awaitable<int> Child::wait() {
     const int ended = os::exit_fd(pid_);
     if (ended >= 0) {
         asio::posix::stream_descriptor d(executor_, ended);
-        auto [ec] = co_await d.async_wait(asio::posix::stream_descriptor::wait_read,
-                                          asio::as_tuple(asio::use_awaitable));
+        auto awaited = co_await d.async_wait(asio::posix::stream_descriptor::wait_read,
+                                             asio::as_tuple(asio::use_awaitable));
+        auto& [ec] = awaited;
         if (ec) {
             throw boost::system::system_error(ec); // cancelled: the owner's destructor kills
         }
@@ -644,8 +645,9 @@ asio::awaitable<void> drain_tail(std::shared_ptr<Child> child,
                                  std::chrono::milliseconds limit) {
     std::array<char, 4096> buf{};
     for (;;) {
-        auto [ec, n] = co_await child->err()->async_read_some(asio::buffer(buf),
+        auto awaited = co_await child->err()->async_read_some(asio::buffer(buf),
                                                               asio::as_tuple(asio::use_awaitable));
+        auto& [ec, n] = awaited;
         if (n > 0 && silence) {
             silence->expires_after(limit);
         }
@@ -756,8 +758,9 @@ asio::awaitable<std::expected<Ran, std::string>> run_on_strand(
     Ran ran;
     std::array<char, 16UZ * 1024> buf{};
     for (;;) {
-        auto [ec, n] = co_await guard.child->out().async_read_some(
+        auto awaited = co_await guard.child->out().async_read_some(
             asio::buffer(buf), asio::as_tuple(asio::use_awaitable));
+        auto& [ec, n] = awaited;
         if (n > 0 && idle) {
             guard.deadline->expires_after(limit);
         }

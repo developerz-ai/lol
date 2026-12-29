@@ -136,8 +136,9 @@ public:
         replies.pop_front();
         if (const auto wait = std::exchange(delay, {}); wait.count() > 0) {
             boost::asio::steady_timer t(co_await boost::asio::this_coro::executor, wait);
-            const auto [ec] =
+            const auto awaited =
                 co_await t.async_wait(boost::asio::as_tuple(boost::asio::use_awaitable));
+            const auto& [ec] = awaited;
             if (ec) {
                 co_return std::unexpected("request cancelled"); // as net's client: no throw
             }

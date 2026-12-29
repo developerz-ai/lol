@@ -464,8 +464,8 @@ asio::awaitable<void> Hive::shutdown() {
         return background_ > 0;
     };
     while (pending()) {
-        if (auto [cancelled] = co_await done_.async_receive(asio::as_tuple(asio::use_awaitable));
-            cancelled) {
+        if (auto got = co_await done_.async_receive(asio::as_tuple(asio::use_awaitable));
+            std::get<0>(got)) {
             co_return;
         }
     }

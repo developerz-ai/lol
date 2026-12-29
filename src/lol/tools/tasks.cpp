@@ -150,8 +150,9 @@ asio::awaitable<void> Job::read_loop() {
     auto self = shared_from_this();
     std::array<char, kReadChunk> buf{};
     for (;;) {
-        auto [ec, n] = co_await child_->out().async_read_some(asio::buffer(buf),
+        auto awaited = co_await child_->out().async_read_some(asio::buffer(buf),
                                                               asio::as_tuple(asio::use_awaitable));
+        auto& [ec, n] = awaited;
         if (n > 0 && output_.feed(std::string_view(buf.data(), n))) {
             last_output_ = spec_.clock();
         }

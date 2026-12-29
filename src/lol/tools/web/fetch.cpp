@@ -709,9 +709,9 @@ run_fetch(std::shared_ptr<FetchState> state, const Args& args, Ctx& ctx) {
         ops.push_back(asio::co_spawn(
             ex, fetch_one(req, std::string(u.as_string()), ops.size()), asio::deferred));
     }
-    auto [order, errors, items] =
-        co_await asio::experimental::make_parallel_group(std::move(ops))
-            .async_wait(asio::experimental::wait_for_all(), asio::use_awaitable);
+    auto awaited = co_await asio::experimental::make_parallel_group(std::move(ops))
+                       .async_wait(asio::experimental::wait_for_all(), asio::use_awaitable);
+    auto& [order, errors, items] = awaited;
     co_await chrome->close(); // on an exception instead, its destructor kills the tree
     for (const auto& e : errors) {
         if (e) {

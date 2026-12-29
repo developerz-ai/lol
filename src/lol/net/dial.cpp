@@ -43,7 +43,8 @@ struct Race {
 };
 
 asio::awaitable<void> attempt(std::shared_ptr<Race> race, std::size_t index, tcp::endpoint ep) {
-    auto [ec] = co_await race->sockets[index]->async_connect(ep, kTuple);
+    auto awaited = co_await race->sockets[index]->async_connect(ep, kTuple);
+    auto& [ec] = awaited;
     if (ec) {
         ++race->failed;
         race->last_error = ec;

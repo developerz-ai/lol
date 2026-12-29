@@ -379,8 +379,9 @@ void GitStop::close() {
 asio::awaitable<void> GitStop::listen() {
     std::string asked;
     for (;;) {
-        const auto [ec, n] = co_await asio::async_read_until(
+        const auto awaited = co_await asio::async_read_until(
             asked_, asio::dynamic_buffer(asked, 4096), '\n', asio::as_tuple(asio::use_awaitable));
+        const auto& [ec, n] = awaited;
         if (ec) {
             co_return;
         }
@@ -388,10 +389,11 @@ asio::awaitable<void> GitStop::listen() {
         asked.erase(0, n);
         asking(true);
         // One that takes too long is answered with a stop.
-        auto [failed, said] = co_await asio::co_spawn(
+        auto answered = co_await asio::co_spawn(
             strand_,
             answer(at),
             asio::cancel_after(spec_.longest, asio::as_tuple(asio::use_awaitable)));
+        auto& [failed, said] = answered;
         const auto state = co_await asio::this_coro::cancellation_state;
         if (state.cancelled() != asio::cancellation_type::none) {
             co_return; // nobody waits for it any more

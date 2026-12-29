@@ -56,9 +56,9 @@ read_all(LocalExecutor* exec,
     for (int i = 0; i < 6; ++i) {
         ops.push_back(asio::co_spawn(strand, read_one(exec, h, first + i), asio::deferred));
     }
-    auto [order, errors, results] =
-        co_await asio::experimental::make_parallel_group(std::move(ops))
-            .async_wait(asio::experimental::wait_for_all(), asio::use_awaitable);
+    auto awaited = co_await asio::experimental::make_parallel_group(std::move(ops))
+                       .async_wait(asio::experimental::wait_for_all(), asio::use_awaitable);
+    auto& [order, errors, results] = awaited;
     (void)order;
     for (std::size_t i = 0; i < results.size(); ++i) {
         out.push_back(errors[i] ? std::string("threw") : std::move(results[i]));

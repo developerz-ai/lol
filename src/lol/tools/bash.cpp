@@ -632,11 +632,11 @@ asio::awaitable<std::optional<Leased>> slot_or_line(asio::awaitable<Leased> pend
     }
     const auto ex = co_await asio::this_coro::executor;
     // Whichever ends first, also by a failure: `||` would go on waiting for the line then.
-    auto [order, no_slot, got, no_line] =
-        co_await asio::experimental::make_parallel_group(
-            asio::co_spawn(ex, std::move(pending), asio::deferred),
-            asio::co_spawn(ex, line_of(user), asio::deferred))
-            .async_wait(asio::experimental::wait_for_one(), asio::use_awaitable);
+    auto awaited = co_await asio::experimental::make_parallel_group(
+                       asio::co_spawn(ex, std::move(pending), asio::deferred),
+                       asio::co_spawn(ex, line_of(user), asio::deferred))
+                       .async_wait(asio::experimental::wait_for_one(), asio::use_awaitable);
+    auto& [order, no_slot, got, no_line] = awaited;
     if (!no_slot) {
         co_return std::move(got); // a slot that came with the line is not given back
     }

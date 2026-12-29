@@ -50,8 +50,9 @@ asio::awaitable<std::string> read_all(asio::readable_pipe& p) {
     std::string out;
     std::array<char, 4096> buf{};
     for (;;) {
-        auto [ec, n] =
+        auto awaited =
             co_await p.async_read_some(asio::buffer(buf), asio::as_tuple(asio::use_awaitable));
+        auto& [ec, n] = awaited;
         out.append(buf.data(), n);
         if (ec) {
             co_return out;

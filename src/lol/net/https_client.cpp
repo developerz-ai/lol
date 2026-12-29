@@ -359,8 +359,9 @@ asio::awaitable<boost::system::error_code> write_all(Connection& c,
             }
             const asio::const_buffer piece(left.data(), std::min(left.size(), kMaxWrite));
             c.expires_after(timeout);
-            auto [ec, n] = co_await c.with_stream(
+            auto awaited = co_await c.with_stream(
                 [&](auto& stream) { return stream.async_write_some(piece, kTuple); });
+            auto& [ec, n] = awaited;
             c.finished();
             left.remove_prefix(n);
             if (ec) {
@@ -374,8 +375,9 @@ asio::awaitable<boost::system::error_code> write_all(Connection& c,
 // One read of at most `max` bytes into the connection's buffer; how many came.
 asio::awaitable<std::pair<boost::system::error_code, std::size_t>> read_raw(Connection& c,
                                                                             std::size_t max) {
-    auto [ec, n] = co_await c.with_stream(
+    auto awaited = co_await c.with_stream(
         [&](auto& stream) { return stream.async_read_some(c.buffer.prepare(max), kTuple); });
+    auto& [ec, n] = awaited;
     c.finished();
     c.buffer.commit(n);
     co_return std::pair{ec, n};
@@ -1105,7 +1107,8 @@ ClientCore::tunnel(Connection& conn, const Url& url, const Url& proxy) const {
         if (is_cancelled(co_await asio::this_coro::cancellation_state)) {
             co_return std::unexpected(make_error(Code::cancelled, "proxy CONNECT: cancelled"));
         }
-        auto [ec, n] = co_await read_raw(conn, kHeadRead);
+        auto awaited = co_await read_raw(conn, kHeadRead);
+        auto& [ec, n] = awaited;
         if (!ec) {
             conn.buffer.consume(parser.put(conn.buffer.data(), ec));
             if (ec == http::error::need_more) {
@@ -1160,7 +1163,8 @@ ClientCore::handshake(Connection& conn, const Url& url, bool bundle, bool& ask_o
         }
     }
     conn.expires_after(options.connect_timeout);
-    auto [ec] = co_await tls.async_handshake(ssl::stream_base::client, kTuple);
+    auto awaited = co_await tls.async_handshake(ssl::stream_base::client, kTuple);
+    auto& [ec] = awaited;
     conn.finished();
     if (ec) {
         if (is_cancelled(co_await asio::this_coro::cancellation_state)) {
@@ -1416,7 +1420,8 @@ asio::awaitable<std::expected<std::span<const char>, Error>> Stream::read() {
             }
         }
         s.conn->expires_after(wait);
-        auto [ec, n] = co_await read_raw(*s.conn, kReadBuffer);
+        auto awaited = co_await read_raw(*s.conn, kReadBuffer);
+        auto& [ec, n] = awaited;
         if (is_cancelled(co_await asio::this_coro::cancellation_state)) {
             co_return std::unexpected(
                 s.fail(make_error(Code::cancelled, "response read cancelled")));
@@ -1529,7 +1534,8 @@ ClientCore::open_once(std::shared_ptr<ClientCore> self, const Url& url, const Re
                 break;
             }
             c.expires_after(answered ? request.idle_timeout : impl->first_byte_timeout);
-            const auto [rec, rn] = co_await read_raw(c, kHeadRead);
+            const auto awaited = co_await read_raw(c, kHeadRead);
+            const auto& [rec, rn] = awaited;
             answered = answered || rn > 0;
             ec = rec;
         }

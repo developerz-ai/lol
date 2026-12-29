@@ -138,8 +138,9 @@ offload(const boost::asio::any_io_executor& pool, Fn fn) {
             receive_cancel.emit(type);
         });
     }
-    auto [ec] = co_await shared->done.async_receive(
+    auto awaited = co_await shared->done.async_receive(
         asio::bind_cancellation_slot(receive_cancel.slot(), asio::as_tuple(asio::use_awaitable)));
+    auto& [ec] = awaited;
     if (slot.is_connected()) {
         slot.clear();
     }

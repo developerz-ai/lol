@@ -322,8 +322,9 @@ std::string deliver(Wire& w, std::string_view text) {
 asio::awaitable<void> listen(asio::readable_pipe pipe, std::shared_ptr<Wire> w) {
     std::array<char, 4096> chunk{};
     for (;;) {
-        auto [ec, n] =
+        auto awaited =
             co_await pipe.async_read_some(asio::buffer(chunk), asio::as_tuple(asio::use_awaitable));
+        auto& [ec, n] = awaited;
         const std::scoped_lock lock(w->mutex);
         w->said.append(chunk.data(), n);
         if (w->said.size() > 2 * kMaxSaid) {
@@ -349,8 +350,9 @@ asio::awaitable<void> read_loop(std::shared_ptr<Wire> w) {
     std::vector<char> chunk(64UZ * 1024);
     bool spoke = false;
     for (;;) {
-        auto [ec, n] = co_await w->from.async_read_some(asio::buffer(chunk),
+        auto awaited = co_await w->from.async_read_some(asio::buffer(chunk),
                                                         asio::as_tuple(asio::use_awaitable));
+        auto& [ec, n] = awaited;
         const std::string_view fresh(chunk.data(), n);
         std::size_t at = 0;
         for (auto end = fresh.find('\0'); end != std::string_view::npos;
@@ -437,9 +439,10 @@ call(Wire& w, std::string_view method, json::object params, std::string_view ses
     {
         const auto permit = co_await w.writing.take();
         for (std::size_t at = 0; at < text.size();) {
-            auto [ec, n] =
+            auto awaited =
                 co_await w.to.async_write_some(asio::buffer(text.data() + at, text.size() - at),
                                                asio::as_tuple(asio::use_awaitable));
+            auto& [ec, n] = awaited;
             if (ec) {
                 break; // it has gone: the reader knows why, and wakes this call
             }
@@ -577,7 +580,8 @@ load(Wire& w, Opened& o, const std::string& url, Viewport viewport, bool for_tex
                 co_return std::unexpected(*w.dead);
             }
         }
-        auto [ec] = co_await o.tab->wake.async_receive(asio::as_tuple(asio::use_awaitable));
+        auto awaited = co_await o.tab->wake.async_receive(asio::as_tuple(asio::use_awaitable));
+        auto& [ec] = awaited;
         if (ec) {
             co_return std::unexpected(std::string("chrome: cancelled"));
         }
@@ -1064,9 +1068,9 @@ asio::awaitable<ToolResult> run_look(std::vector<LookAt> pages, Ctx& ctx) {
             (*browser)->look(page.url, page.viewport, began + turn * Browser::kPageLimit),
             asio::deferred));
     }
-    auto [order, errors, got] =
-        co_await asio::experimental::make_parallel_group(std::move(looks))
-            .async_wait(asio::experimental::wait_for_all(), asio::use_awaitable);
+    auto awaited = co_await asio::experimental::make_parallel_group(std::move(looks))
+                       .async_wait(asio::experimental::wait_for_all(), asio::use_awaitable);
+    auto& [order, errors, got] = awaited;
     for (const auto& e : errors) {
         if (e) {
             std::rethrow_exception(e); // cancelled: the Browser goes with this frame

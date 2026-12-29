@@ -457,9 +457,9 @@ asio::awaitable<ToolResult> run_search(const Args& args, Ctx& ctx) {
         ops.push_back(asio::co_spawn(
             ex, one_query(*backend, slots, std::string(q.as_string()), max), asio::deferred));
     }
-    auto [order, errors, sections] =
-        co_await asio::experimental::make_parallel_group(std::move(ops))
-            .async_wait(asio::experimental::wait_for_all(), asio::use_awaitable);
+    auto awaited = co_await asio::experimental::make_parallel_group(std::move(ops))
+                       .async_wait(asio::experimental::wait_for_all(), asio::use_awaitable);
+    auto& [order, errors, sections] = awaited;
     for (const auto& e : errors) {
         if (e) {
             std::rethrow_exception(e);
