@@ -8,7 +8,13 @@ const KEEP_S = 300;
 export const jwksRoute: Route = {
   method: 'GET',
   path: '/.well-known/jwks.json',
-  meta: { name: 'keys.jwks', auth: 'public', cache: { mode: 'public', maxAgeSeconds: KEEP_S } },
+  meta: {
+    name: 'keys.jwks',
+    auth: 'public',
+    cache: { mode: 'public', maxAgeSeconds: KEEP_S },
+    // Answered from memory, so counted there: a row in Postgres would cost more than the answer.
+    rateLimitScope: 'process',
+  },
   async handler() {
     const { all } = await hubKeys();
     return Response.json(

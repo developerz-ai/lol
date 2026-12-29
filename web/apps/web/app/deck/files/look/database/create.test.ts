@@ -1,6 +1,7 @@
 import { Database } from 'bun:sqlite';
 import { expect, test } from '@ultimat3/testing';
 import { allOf, bySqlite, isAlike, made, reading } from '../../../../../test/database-file';
+import { stopwatch } from '../../../../../test/stopwatch';
 import { createdBy, MOST_SQL } from './create';
 import { wordsIn } from './words';
 
@@ -70,11 +71,11 @@ test('a number in place of one is the number SQLite reads, however many digits i
 
 test('one with very many digits does not hold the page', () => {
   const long = '0'.repeat(40_000);
-  const began = performance.now();
+  const spent = stopwatch();
   for (const value of [`'${long}x'`, `'${long}7'`, `${long}7`, `0x${long}7`]) {
     expect(createdBy(`CREATE TABLE t (a INTEGER DEFAULT ${value})`)?.columns).toHaveLength(1);
   }
-  expect(performance.now() - began).toBeLessThan(1000);
+  expect(spent()).toBeLessThan(1000);
 });
 
 test('words, names, texts and numbers are told apart as SQLite does', () => {

@@ -1,5 +1,6 @@
 // The cells of a table from its HTML, as words; and what is no plain table.
 import { expect, test } from '@ultimat3/testing';
+import { stopwatch } from '../../../../../test/stopwatch';
 import { rowsIn } from './rows';
 
 /** `*` stands before what is over a column or beside a row. */
@@ -153,10 +154,10 @@ test('a tag of megabytes is gone through once', () => {
     'a',
   ]) {
     const tag = `<td${part.repeat(Math.floor(most / part.length))}`;
-    const before = performance.now();
+    const spent = stopwatch();
     rowsIn(`<table>${tag}>1</table>`);
     rowsIn(`<table>${tag}" ' >1</table>`);
-    expect([part, performance.now() - before < 1000]).toEqual([part, true]);
+    expect([part, spent() < 1000]).toEqual([part, true]);
   }
 });
 

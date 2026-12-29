@@ -2,6 +2,7 @@
 
 import { expect, test } from '@ultimat3/testing';
 import { parseMarkdown } from '@ultimat3/ui';
+import { stopwatch } from '../../../../../test/stopwatch';
 import { apart } from './apart';
 
 const MOST = 60_000;
@@ -100,9 +101,9 @@ test('a text that is too long without its pictures is not taken apart', () => {
 test('of millions of pictures no more are put aside than there is room for', () => {
   // As large as a file may be. Put aside one by one they take seconds and a gigabyte.
   for (const text of ['](attachment:)'.repeat(4_000_000), '](x'.repeat(20_000_000)]) {
-    const before = performance.now();
+    const spent = stopwatch();
     expect(apart(text, MOST)).toBeUndefined();
-    expect(performance.now() - before).toBeLessThan(500);
+    expect(spent()).toBeLessThan(500);
   }
 });
 

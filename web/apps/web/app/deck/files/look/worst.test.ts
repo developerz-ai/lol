@@ -1,6 +1,7 @@
 // Each reader of a file with megabytes of the letters that are worst for it. A pattern that takes the
 // square of their number, or doubles with each, would not come back: so it is few of them at first.
 import { expect, test } from '@ultimat3/testing';
+import { stopwatch } from '../../../../test/stopwatch';
 import { asSeen } from '../../parts/from-relay';
 import { joined, rowsIn, shownName, top } from './archive/folders';
 import { turns } from './archive/tape';
@@ -183,10 +184,10 @@ const READERS: Readonly<Record<string, readonly [(text: string) => unknown, ...s
   ],
   'styles in each other': [(text) => workIn(svg(nested('style', text))), '<g/>', '<style/>'],
   'attributes of an element': [
-    (text) => [
-      isBounded(`<w:p ${NAMES} ${numbered(text)}/>`, 'a'),
-      workIn(svg(`<g ${numbered(text)}/>`)),
-    ],
+    (text) => {
+      const all = numbered(text);
+      return [isBounded(`<w:p ${NAMES} ${all}/>`, 'a'), workIn(svg(`<g ${all}/>`))];
+    },
     'a=""',
   ],
   'the end of a zip': [
@@ -359,10 +360,10 @@ const MORE: typeof READERS = {
 };
 
 const MB = 1024 * 1024;
-/** The time is that of a machine that has other work as well; each takes some tenths of it. */
+/** Each takes some tenths of its time, the stand-in for the page's parser most of it. */
 for (const { readers, longest, mostMs } of [
-  { readers: READERS, longest: 8 * MB, mostMs: 4_000 },
-  { readers: MORE, longest: 2 * MB, mostMs: 2_000 },
+  { readers: READERS, longest: 8 * MB, mostMs: 10_000 },
+  { readers: MORE, longest: 2 * MB, mostMs: 5_000 },
 ])
   for (const [name, [read, ...letters]] of Object.entries(readers)) {
     test(
@@ -373,9 +374,9 @@ for (const { readers, longest, mostMs } of [
         for (const letter of letters) {
           for (const length of [...LENGTHS, longest]) {
             const text = letter.repeat(Math.ceil(length / letter.length));
-            const began = performance.now();
+            const spent = stopwatch();
             await read(text);
-            const took = Math.round(performance.now() - began);
+            const took = Math.round(spent());
             if (took > mostMs)
               expect.unreachable(`${length} of ${JSON.stringify(letter)}: ${took} ms`);
           }

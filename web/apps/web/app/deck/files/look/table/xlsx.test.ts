@@ -2,6 +2,7 @@ import { expect, test } from '@ultimat3/testing';
 import { markup } from '../../../../../../../packages/relay/dev/samples/hostile';
 import { budget } from '../../../../../../../packages/relay/dev/samples/office';
 import { zip } from '../../../../../../../packages/relay/dev/samples/packed';
+import { stopwatch } from '../../../../../test/stopwatch';
 import { toldIn } from '../errors';
 import type { Table } from '../grid/book';
 import { aStage, t } from '../testing/file';
@@ -267,19 +268,19 @@ test('a number that no program has is shown as it is written', async () => {
 
 /** The longest that the page had to wait for its turn while this was done, in milliseconds. */
 const heldBy = async (work: () => Promise<unknown>): Promise<number> => {
-  let [last, longest] = [performance.now(), 0];
+  let [since, longest] = [stopwatch(), 0];
   let isOver = false;
   const beat = (): void => {
-    longest = Math.max(longest, performance.now() - last);
-    last = performance.now();
+    longest = Math.max(longest, since());
+    since = stopwatch();
     if (!isOver) setTimeout(beat);
   };
   setTimeout(beat);
   await work();
   isOver = true;
-  return Math.max(longest, performance.now() - last);
+  return Math.max(longest, since());
 };
-/** A tenth of it is usual; a machine can have other work as well. */
+/** A tenth of it is usual. */
 const MOST_HELD = 600;
 
 test('a long text is made ready once, however many cells have it', async () => {
@@ -287,10 +288,10 @@ test('a long text is made ready once, however many cells have it', async () => {
   for (const long of ['_x0041_'.repeat(4680), 'a\u200b'.repeat(16_383)]) {
     const texts = `<sst><si><t>${long}</t></si></sst>`;
     const table = await open(partsOf(row.repeat(100), { 'xl/sharedStrings.xml': texts }));
-    const began = performance.now();
+    const spent = stopwatch();
     const rows = await table.rows(0, 100);
     // For each cell anew it would be ten seconds, whoever has a turn between them.
-    expect(performance.now() - began).toBeLessThan(MOST_HELD);
+    expect(spent()).toBeLessThan(MOST_HELD);
     expect(rows[99]?.[199]?.text).toMatch(/^[Aa]+$/);
   }
 });
