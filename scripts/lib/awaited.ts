@@ -5,9 +5,12 @@
 // was never made. Without optimization that crashes. First the value, then its names, is right with
 // every compiler. Their -Wmaybe-uninitialized sees only some of the places.
 
-/** Comments, then raw strings, strings and characters; 1'000 is a number. */
+/**
+ * Comments, then raw strings, strings and characters; 1'000 is a number. A backslash joins the next
+ * line to its own, also with blanks after it (C++23).
+ */
 const NOT_CODE =
-  /\/\/(?:\\\r?\n|[^\n])*|\/\*[\s\S]*?\*\/|(?<!\w)(?:u8|[uUL])?R"([^()\\\s]{0,16})\([\s\S]*?\)\1"|"(?:\\(?:\r\n|[\s\S])|[^"\\\n])*"|(?<![\da-fA-F])'(?:\\[\s\S]|[^'\\\n])*'/g;
+  /\/\/(?:\\[^\S\n]*\n|[^\n])*|\/\*[\s\S]*?\*\/|(?<!\w)(?:u8|[uUL])?R"([^()\\\s]{0,16})\([\s\S]*?\)\1"|"(?:\\(?:[^\S\n]*\n|[\s\S])|[^"\\\n])*"|(?<![\da-fA-F])'(?:\\[\s\S]|[^'\\\n])*'/g;
 
 /** Up to where the value of a structured binding begins: `auto const& [a, b] =`, `{` or `(`. */
 const BINDING =

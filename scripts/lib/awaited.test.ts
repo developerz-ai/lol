@@ -44,6 +44,8 @@ describe('boundAwaits', () => {
     '/* auto [a, b] =\n co_await read(); */',
     '// kept on: \\\nauto [a, b] = co_await read();',
     '// kept on: \\\r\nauto [a, b] = co_await read();',
+    '// kept on: \\ \t\nauto [a, b] = co_await read();',
+    'say("kept on \\ \nauto [a, b] = co_await read();");',
     'autos[a] = co_await f();',
   ])('what is right is left alone: %s', (text) => {
     expect(found(text)).toEqual([]);
