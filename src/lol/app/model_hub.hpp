@@ -216,6 +216,9 @@ private:
                                          const provider::Router& router,
                                          provider::NewKey new_key,
                                          Waits& waits);
+    // A model that fails_for_good(), and what to do about it: `spare/glm-5.4: key refused (401),
+    // fix: lol connect https://spare.example/v1`.
+    [[nodiscard]] std::string no_help(const provider::Error& error) const;
     // `provider_name` has answered a call: whoever still waits for it does so anew.
     void note_answer(std::string_view provider_name);
     // One try, with the router's quick retries.
@@ -353,8 +356,9 @@ private:
     // Between the routers and HubDeps::listener: every switch is also told on the screen.
     class Relay final : public provider::RouterListener {
     public:
-        explicit Relay(const HubDeps& deps)
-            : next_(deps.listener)
+        Relay(const HubDeps& deps, const ModelHub& hub)
+            : hub_(hub)
+            , next_(deps.listener)
             , observer_(deps.observer)
             , clock_(deps.clock)
             , gauge_(deps.gauge) {}
@@ -375,6 +379,7 @@ private:
         knows(const std::string& spent, const provider::Target& next, provider::SystemTime until);
         void tell(const provider::Error& error, const provider::Target& next);
 
+        const ModelHub& hub_;
         provider::RouterListener* next_;
         agent::Observer* observer_;
         const provider::Clock& clock_;

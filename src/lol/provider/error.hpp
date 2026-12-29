@@ -51,6 +51,9 @@ struct Error {
     bool only_this = false;
     // Of such a one: since when it has, without another kind of failure in between.
     std::optional<std::chrono::system_clock::time_point> broken_since{};
+    // What stands in for that model and fails_for_good(): in the way of nothing, but the user has
+    // to know.
+    std::vector<Error> no_help{};
 };
 
 [[nodiscard]] std::string_view to_string(ErrorKind kind);
@@ -102,6 +105,10 @@ struct Error {
 // next model says so (EventSink::on_restart).
 [[nodiscard]] bool can_fail_over(const Error& error);
 
+// The fault of that model's own account or name (401, 402, 403, 404), not of the request, and no
+// wait cures it. Of one that stands in, it is no reason to give up on who may be back.
+[[nodiscard]] bool fails_for_good(const Error& error);
+
 // What a gateway that serves many accounts (multi-ai-router) says of its own refusal, in the
 // body's `error.router`: whether the same request can succeed later, and when to ask.
 struct GatewayVerdict {
@@ -120,6 +127,7 @@ struct Park {
     std::string model{};
     std::string stand_in{};
     std::string accounts{};
+    std::vector<Error> no_help{}; // Error::no_help
 };
 
 // The verdict of an http or stream error whose body carries `error.router`; nullopt otherwise.

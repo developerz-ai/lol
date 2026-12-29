@@ -407,6 +407,11 @@ bool can_fail_over(const Error& error) {
            out_of_credit(error);
 }
 
+bool fails_for_good(const Error& error) {
+    return can_fail_over(error) && !error.only_this && !is_retryable(error) &&
+           !refuses_content(error);
+}
+
 std::optional<GatewayVerdict> gateway_verdict(const Error& error) {
     if ((error.kind != ErrorKind::http && error.kind != ErrorKind::stream) ||
         !error.body.contains("\"router\"")) {
@@ -621,6 +626,9 @@ std::string describe(const Error& error) {
     }
     if (error.only_this) {
         out += "; it answers other requests, so this one alone fails";
+    }
+    for (const auto& other : error.no_help) {
+        out += "; " + describe(other);
     }
     return out;
 }

@@ -6,8 +6,8 @@
 // first byte of output; a gateway's own refusal (`error.router`) is tried once, as each try walks
 // all its accounts, and the outage wait takes it from there, as it does a retry-after of a minute
 // or more; then the next model in the list (also after 401, 403, 404 and 402, and after refused
-// content, in mid-reply too); then the error. Never across profiles: a work key never spends a
-// personal account.
+// content, in mid-reply too); then the error. One that fails_for_good() ends nothing while another
+// may be back. Never across profiles: a work key never spends a personal account.
 // Out of fuel everywhere → park until the earliest reset, then start over (docs/idea/02 § Fuel).
 // Every target broke on the request with a 5xx, and each answers another one → the request's fault
 // (Error::only_this), for a caller that asks (Answers).
@@ -32,6 +32,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -154,6 +155,10 @@ public:
     // How many agents' call gaps the router keeps: those that called within kForgetAfter.
     [[nodiscard]] std::size_t remembered_agents() const;
 
+    // It failed for good (fails_for_good) when it was asked last. A switch to such a stand-in is
+    // told once it answers, not at every round of a wait.
+    [[nodiscard]] bool is_no_help(const Target& target) const;
+
 private:
     Router(std::vector<Target> targets, RouterDeps deps)
         : targets_(std::move(targets)), deps_(std::move(deps)) {}
@@ -221,6 +226,7 @@ private:
 
         std::mutex mutex;
         std::map<std::string, Agent, std::less<>> by_agent; // per session and agent (agent_key)
+        std::set<std::string, std::less<>> no_help; // who fails_for_good(), by provider/model
         bool short_only = false; // the first target refused Request::longest_reply, not max_tokens
     };
 

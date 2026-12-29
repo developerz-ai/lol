@@ -830,14 +830,17 @@ TEST_CASE("router: the next fallback is looked up only when the one before it is
     CHECK(r->model == "glm-c"); // never the other profile's
     CHECK(known.asked == std::vector<std::size_t>{0, 1, 2});
 
-    // All of them, in order, and the last error when none answers.
+    // All of them, in order, and the first error when none answers, the others behind it.
     known.asked.clear();
     for (int i = 0; i < 3; ++i) {
         w.transport.push(status(403));
     }
     const auto none = run(router.stream(hello(), sink));
     REQUIRE_FALSE(none.has_value());
-    CHECK(none.error().model == "glm-d");
+    CHECK(none.error().model == "glm");
+    REQUIRE(none.error().no_help.size() == 2);
+    CHECK(none.error().no_help[0].model == "glm-c");
+    CHECK(none.error().no_help[1].model == "glm-d");
     CHECK(known.asked == std::vector<std::size_t>{0, 1, 2, 3});
 }
 
@@ -1143,7 +1146,7 @@ TEST_CASE("router: of targets that are all down, the one that is back first says
         {{{429, "120"}, {503, "3600"}}, "openrouter", seconds{120}}, // a quota that is back sooner
         {{{503, ""}, {503, ""}}, "openrouter", std::nullopt},
         {{{401, ""}, {503, "600"}}, "openrouter", seconds{600}}, // no wait cures the first
-        {{{503, "600"}, {401, ""}}, "openrouter", std::nullopt}, // the last ends the call
+        {{{503, "600"}, {401, ""}}, "zai", seconds{600}},        // nor is the last a reason to end
         {{{503, ""}, {401, ""}, {503, "3600"}}, "zai", seconds{0}},
     }));
     World w;
@@ -1376,4 +1379,172 @@ TEST_CASE("router: nobody is asked whether it answers while waiting can bring on
     REQUIRE_FALSE(r.has_value());
     CHECK(is_retryable(r.error()));
     CHECK(asked == 0);
+}
+
+TEST_CASE("router: a fallback that fails for good is no reason to give up on who may be back",
+          "[provider][router]") {
+    // Failure first: with the first model down, the second one's refused key ended the call.
+    const unsigned code = GENERATE(401U, 402U, 403U, 404U);
+    CAPTURE(code);
+    World w;
+    for (int i = 0; i < 5; ++i) {
+        w.transport.push(status(503));
+    }
+    w.transport.push(status(code));
+    auto router = w.router({{&w.first, "a"}, {&w.second, "b"}});
+    RecordingSink sink;
+    const auto r = run(router.stream(hello(), sink));
+    REQUIRE_FALSE(r.has_value());
+    CHECK(is_retryable(r.error()));
+    CHECK(r.error().status == 503);
+    CHECK(r.error().provider == "zai");
+    REQUIRE(r.error().no_help.size() == 1);
+    CHECK(r.error().no_help[0].status == static_cast<int>(code));
+    CHECK(r.error().no_help[0].model == "b");
+}
+
+TEST_CASE("router: when none can come back, the first one's error comes first",
+          "[provider][router]") {
+    World w;
+    w.transport.push(response(401, R"({"error":{"message":"key revoked"}})"));
+    w.transport.push(response(404, R"({"error":{"message":"no such model"}})"));
+    auto router = w.router({{&w.first, "a"}, {&w.second, "b"}});
+    RecordingSink sink;
+    const auto r = run(router.stream(hello(), sink));
+    REQUIRE_FALSE(r.has_value());
+    CHECK(r.error().status == 401);
+    CHECK(describe(r.error()) == "zai/a: 401 — key revoked; openrouter/b: 404 — no such model");
+    CHECK(w.transport.requests.size() == 2);
+    CHECK(w.clock.sleeps.empty());
+}
+
+TEST_CASE("router: what every model refuses as it is ends the call, whoever is down",
+          "[provider][router]") {
+    const auto said =
+        GENERATE(response(400, "bad"), response(403, R"({"error":{"code":"content_filter"}})"));
+    World w;
+    for (int i = 0; i < 5; ++i) {
+        w.transport.push(status(503));
+    }
+    w.transport.push(said);
+    auto router = w.router({{&w.first, "a"}, {&w.second, "b"}});
+    RecordingSink sink;
+    const auto r = run(router.stream(hello(), sink));
+    REQUIRE_FALSE(r.has_value());
+    CHECK(r.error().status == static_cast<int>(said.status));
+    CHECK_FALSE(is_retryable(r.error()));
+}
+
+TEST_CASE("router: a model out of quota is parked for when its fallback fails for good",
+          "[provider][router]") {
+    World w;
+    const auto back = w.clock.now() + std::chrono::hours{1};
+    w.gauge.mark_exhausted("zai", "a", back);
+    w.transport.push(status(401));
+    w.transport.push_fixture("zai/text.sse");
+    auto router = w.router({{&w.first, "a"}, {&w.second, "b"}});
+    RecordingSink sink;
+    const auto r = run(router.stream(hello(), sink));
+    REQUIRE(r.has_value());
+    CHECK(r->provider == "zai");
+    CHECK(w.listener.parks == std::vector<SystemTime>{back});
+    CHECK(w.listener.parked.model == "zai/a");
+    REQUIRE(w.listener.parked.no_help.size() == 1);
+    CHECK(w.listener.parked.no_help[0].status == 401);
+}
+
+TEST_CASE("router: a switch to one that is of no use is told once, and again when it is",
+          "[provider][router]") {
+    World w;
+    auto router = w.router({{&w.first, "a"}, {&w.second, "b"}});
+    RecordingSink sink;
+    for (int round = 0; round < 4; ++round) {
+        for (int i = 0; i < 5; ++i) {
+            w.transport.push(status(503));
+        }
+        if (round < 3) {
+            w.transport.push(status(402));
+        } else {
+            w.transport.push_fixture("openrouter/text.sse"); // topped up
+        }
+        CHECK(run(router.stream(hello(), sink)).has_value() == (round == 3));
+        CHECK(w.listener.failovers.size() == (round < 3 ? 1U : 2U));
+    }
+}
+
+TEST_CASE("router: a switch is told from who is waited for, past a stand-in known to be of no use",
+          "[provider][router]") {
+    World w;
+    Provider third{endpoint("third"), {.transport = w.transport}};
+    auto router = w.router({{&w.first, "a"}, {&w.second, "b"}, {&third, "c"}});
+    RecordingSink sink;
+    const auto call = [&](bool first_is_out) {
+        w.listener.failovers.clear();
+        for (int i = 0; i < (first_is_out ? 0 : 5); ++i) {
+            w.transport.push(status(503));
+        }
+        w.transport.push(status(402));
+        w.transport.push_fixture("openrouter/text.sse");
+        const auto r = run(router.stream(hello(), sink));
+        REQUIRE(r.has_value());
+        CHECK(r->provider == "third");
+        return w.listener.failovers;
+    };
+    CHECK(call(false) == std::vector<std::string>{"503 → openrouter", "402 → third"});
+    CHECK(call(false) == std::vector<std::string>{"503 → third"});
+    w.gauge.mark_exhausted("zai", "a", w.clock.now() + std::chrono::hours{1});
+    w.listener.skips.clear();
+    CHECK(call(true).empty());
+    CHECK(w.listener.skips == std::vector<std::string>{"a → c"});
+}
+
+TEST_CASE("router: the first one's own refusal is told at each switch", "[provider][router]") {
+    World w;
+    auto router = w.router({{&w.first, "a"}, {&w.second, "b"}});
+    RecordingSink sink;
+    for (int i = 0; i < 2; ++i) {
+        w.transport.push(status(401));
+        w.transport.push_fixture("openrouter/text.sse");
+        REQUIRE(run(router.stream(hello(), sink)).has_value());
+    }
+    CHECK(w.listener.failovers == std::vector<std::string>{"401 → openrouter", "401 → openrouter"});
+}
+
+TEST_CASE("router: a call that does not park says why nobody stands in", "[provider][router]") {
+    World w;
+    w.gauge.mark_exhausted("zai", "a", w.clock.now() + std::chrono::hours{1});
+    w.transport.push(status(401));
+    auto router = w.router({{&w.first, "a"}, {&w.second, "b"}});
+    auto request = hello();
+    request.wait_out_outages = false;
+    RecordingSink sink;
+    const auto r = run(router.stream(request, sink));
+    REQUIRE_FALSE(r.has_value());
+    CHECK(r.error().back_at);
+    REQUIRE(r.error().no_help.size() == 1);
+    CHECK(r.error().no_help[0].model == "b");
+}
+
+TEST_CASE("router: a request that breaks the first one is told from an outage past a refused key",
+          "[provider][router]") {
+    World w;
+    auto router = w.router({{&w.first, "a"}, {&w.second, "b"}});
+    for (int round = 0; round < 2; ++round) {
+        for (int i = 0; i < 5; ++i) {
+            w.transport.push(status(500));
+        }
+        w.transport.push(status(401));
+    }
+    std::vector<std::string> asked;
+    RecordingSink sink;
+    const auto r = run(router.stream(
+        hello(), sink, {}, [&asked](const Target& target) -> boost::asio::awaitable<bool> {
+            asked.push_back(target.model);
+            co_return true;
+        }));
+    REQUIRE_FALSE(r.has_value());
+    CHECK(r.error().only_this);
+    CHECK(r.error().status == 500);
+    CHECK(asked == std::vector<std::string>{"a"});
+    CHECK(r.error().no_help.size() == 1);
 }

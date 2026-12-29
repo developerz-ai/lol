@@ -52,6 +52,9 @@ stream_through(Model& model,
             broken = why;
         }
         failed.push_back(std::format("{}/{}", why.provider, why.model));
+        for (const auto& other : why.no_help) {
+            failed.push_back(std::format("{}/{}", other.provider, other.model));
+        }
         const auto last = std::exchange(i, i + 1);
         while (i < models.size() && std::ranges::contains(failed, models[i])) {
             ++i;

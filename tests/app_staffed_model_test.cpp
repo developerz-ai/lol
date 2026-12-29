@@ -522,6 +522,33 @@ TEST_CASE("failover: a refusal from a stand-in does not reach the automatic tail
     CHECK(hub.requests().size() == 1);
 }
 
+TEST_CASE("failover: who was of no use as a stand-in is not asked again as the next of the list",
+          "[app][staff]") {
+    FakeProvider hub;
+    auto first = fake_error(401, "revoked");
+    first.provider = "r";
+    first.model = "a";
+    first.no_help.push_back(fake_error(402, "pay"));
+    first.no_help[0].provider = "r";
+    first.no_help[0].model = "b";
+    hub.push(FakeProvider::Reply(std::unexpected(first)));
+    hub.push(say("ok"));
+    provider::Request request;
+    request.messages = {provider::Message{.parts = {provider::Text{"go"}}}};
+    provider::NullSink sink;
+    const auto reply = run_co(
+        [](FakeProvider& m, provider::Request& req, provider::EventSink& out)
+            -> asio::awaitable<std::expected<provider::Message, provider::Error>> {
+            co_return co_await stream_through(m, req, out, {"r/a", "r/b", "r/c"}, nullptr, {}, 3);
+        },
+        hub,
+        request,
+        sink);
+    REQUIRE(reply.has_value());
+    REQUIRE(hub.requests().size() == 2);
+    CHECK(hub.requests()[1].model == "r/c");
+}
+
 TEST_CASE("failover: what a request breaks on is not hidden by why the next model failed",
           "[app][staff]") {
     auto broken = fake_error(500, "oops");

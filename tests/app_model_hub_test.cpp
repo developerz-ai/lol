@@ -1,6 +1,7 @@
 // ModelHub against a router that speaks both formats (OpenRouter): which dialect each model gets,
 // where prices come from, and that --max-cost still refuses what has none.
 
+#include "lol/agent/history.hpp"
 #include "lol/agent/loop.hpp"
 #include "lol/app/list_refresher.hpp"
 #include "lol/app/log.hpp"
@@ -3270,12 +3271,14 @@ TEST_CASE("failover: a fallback is asked nothing before a call needs it",
     CHECK(r.net.dead_calls == 0);
     CHECK(r.failovers().size() == 1);
 
-    // Needed at last, it does not answer: the call ends with the last answer there was.
+    // Needed at last, it does not answer: the call ends with the answers there were, in order.
     r.router.script.emplace_back(response(403, "no"));
     r.router.script.emplace_back(response(403, "nor here"));
     const auto spent = ask(hub, "openrouter/z-ai/glm-5.3");
     REQUIRE_FALSE(spent.has_value());
-    CHECK(spent.error().body == "nor here");
+    CHECK(spent.error().body == "no");
+    REQUIRE(spent.error().no_help.size() == 1);
+    CHECK(spent.error().no_help[0].body == "nor here");
     CHECK(r.net.dead_calls > 0);
 }
 
@@ -3406,6 +3409,152 @@ TEST_CASE("failover: a run its fallback has carried waits out an outage of that 
     const auto reply = ask(hub, "dead/z-ai/glm-5.3");
     REQUIRE(reply.has_value());
     CHECK(reply->provider == "openrouter");
+}
+
+TEST_CASE("failover: a run waits for its model while the fallback's key is refused",
+          "[app][provider][failover]") {
+    // Failure first: a night's outage ended on the second model's expired key.
+    using std::chrono::minutes;
+    const bool at_once = GENERATE(true, false); // or the network was gone first, for both
+    CAPTURE(at_once);
+    KeyRig r;
+    r.clock.cancel_from = 300;
+    auto hub = r.hub();
+    REQUIRE(ask(hub, kKeyed).has_value());
+    (void)r.calls();
+    const auto start = r.clock.now();
+    r.net.by_request = [&](const net::Request& request) -> std::optional<net::Response> {
+        const auto past = r.clock.now() - start;
+        if (request.url.contains("main.example")) {
+            return past < minutes{60} ? std::optional{response(503, "busy")} : std::nullopt;
+        }
+        return at_once || past > minutes{5} ? response(401, "expired") : response(503, "no way");
+    };
+    const auto reply = ask(hub, kKeyed);
+    REQUIRE(reply.has_value());
+    CHECK(reply->provider == "main");
+    CHECK(slept(r) >= minutes{60});
+    CHECK(slept(r) <= minutes{66});
+    const std::string both =
+        "spare/z-ai/glm-5.3: key refused (401), fix: lol connect https://openrouter.ai/api/v1";
+    const auto told = std::ranges::count_if(r.seen.notices,
+                                            [&](const auto& line) { return line.contains(both); });
+    if (at_once) {
+        CHECK(r.seen.events() == std::vector<std::string>{"wait main 503; " + both, "over main 1"});
+        CHECK(told == 0);
+        CHECK(r.seen.notices.size() == 1); // ▶ failover, the first time
+    } else {
+        CHECK(r.seen.events() == std::vector<std::string>{"wait main 503", "over main 1"});
+        CHECK(told == 1);
+    }
+}
+
+TEST_CASE("failover: when neither can come back, the run ends at once with the first one's error",
+          "[app][provider][failover]") {
+    KeyRig r;
+    auto hub = r.hub();
+    REQUIRE(ask(hub, kKeyed).has_value());
+    r.net.by_request = [](const net::Request& request) {
+        return std::optional{
+            response(401, request.url.contains("main.example") ? "revoked" : "expired")};
+    };
+    const auto reply = ask(hub, kKeyed);
+    REQUIRE_FALSE(reply.has_value());
+    CHECK(provider::describe(reply.error()) ==
+          "main/z-ai/glm-5.3: 401 — revoked; spare/z-ai/glm-5.3: 401 — expired");
+    CHECK(r.clock.sleeps.empty());
+    CHECK(r.seen.events().empty());
+}
+
+TEST_CASE("failover: a model that cannot even be connected is waited for, past a useless fallback",
+          "[app][provider][failover]") {
+    FailoverRig r;
+    r.clock.cancel_from = 40; // it stays away
+    auto hub = r.hub(kChain);
+    hub.wait_from_start("dead"); // the resumed run had it
+    r.router.by_request = [](const auto&) { return std::optional{response(401, "expired")}; };
+    const auto reply = ask(hub, "dead/z-ai/glm-5.3");
+    REQUIRE_FALSE(reply.has_value());
+    CHECK(reply.error().kind == provider::ErrorKind::cancelled);
+    REQUIRE_FALSE(r.seen.events().empty());
+    CHECK(r.seen.events().front().starts_with("wait dead "));
+    CHECK(r.seen.events().front().contains("openrouter/z-ai/glm-5.3: key refused (401)"));
+    CHECK(r.failovers().size() == 1); // not at each round
+
+    r.router.by_request = {}; // it has a new key
+    r.clock.cancel_from = 1000;
+    REQUIRE(ask(hub, "dead/z-ai/glm-5.3").has_value());
+    CHECK(r.failovers().size() == 2);
+}
+
+TEST_CASE("failover: a request that its model breaks on is asked on, and the useless fallback told",
+          "[app][provider][failover]") {
+    KeyRig r;
+    r.clock.cancel_from = 300;
+    auto hub = r.hub();
+    REQUIRE(ask(hub, kKeyed).has_value());
+    r.net.by_request = [](const net::Request& request) -> std::optional<net::Response> {
+        if (!request.url.contains("main.example")) {
+            return response(402, "pay");
+        }
+        return is_tiny(request) ? std::nullopt : std::optional{response(500, "oops")};
+    };
+    auto request = last_try(r.clock);
+    request.model = kKeyed;
+    const auto reply = send(hub, request);
+    REQUIRE_FALSE(reply.has_value());
+    CHECK(reply.error().only_this);
+    CHECK(reply.error().provider == "main");
+    CHECK(std::ranges::count_if(r.seen.notices, [](const auto& line) {
+              return line.contains("spare/z-ai/glm-5.3: no credit (402), fix: ");
+          }) == 1);
+}
+
+TEST_CASE("failover: no line about a useless fallback is longer than what the screen shows",
+          "[app][provider][failover]") {
+    KeyRig r;
+    r.clock.cancel_from = 40;
+    r.chain[0].then = {"spare/z-ai/glm-5.3", "spare/z-ai/glm-5.1", "spare/anthropic/claude-test"};
+    auto hub = r.hub();
+    REQUIRE(ask(hub, kKeyed).has_value());
+    r.net.by_request = [](const net::Request& request) {
+        return std::optional{request.url.contains("main.example") ? response(503, "busy")
+                                                                  : response(401, "expired")};
+    };
+    REQUIRE_FALSE(ask(hub, kKeyed).has_value());
+    auto lines = r.seen.events();
+    std::ranges::copy(r.seen.notices, std::back_inserter(lines));
+    for (const auto& model : r.chain[0].then) {
+        CAPTURE(model);
+        CHECK(std::ranges::count_if(lines, [&](const auto& line) {
+                  return line.contains(model + ": key refused (401), fix: lol connect ");
+              }) == 1);
+    }
+    for (const auto& line : lines) {
+        CAPTURE(line);
+        CHECK(agent::opening(line.starts_with("wait main ") ? line.substr(10) : line)
+                  .ends_with(line.substr(line.size() - 5)));
+    }
+}
+
+TEST_CASE("failover: a park names a fallback that is of no use, once",
+          "[app][provider][failover]") {
+    KeyRig r;
+    auto hub = r.hub();
+    REQUIRE(ask(hub, kKeyed).has_value());
+    r.net.by_request = [](const net::Request& request) {
+        return request.url.contains("main.example") ? std::nullopt
+                                                    : std::optional{response(404, "unknown")};
+    };
+    for (int i = 0; i < 2; ++i) {
+        r.gauge.mark_exhausted("main", "z-ai/glm-5.3", r.clock.now() + std::chrono::hours{2});
+        const auto reply = ask(hub, kKeyed);
+        REQUIRE(reply.has_value());
+        CHECK(reply->provider == "main");
+    }
+    CHECK(std::ranges::count_if(r.seen.notices, [](const auto& line) {
+              return line.contains("spare/z-ai/glm-5.3: no such model (404), fix: ");
+          }) == 2); // two parks, one after the other
 }
 
 TEST_CASE("failover: a gateway that cools down does not hold up a model that is back sooner",

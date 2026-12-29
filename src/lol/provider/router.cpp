@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <format>
+#include <iterator>
 #include <string>
 #include <utility>
 #include <vector>
@@ -21,6 +22,10 @@ constexpr std::chrono::minutes kQuickWait{1};
 constexpr double kPerMillion = 1'000'000.0;
 constexpr double kCacheWriteMarkup = 1.25;
 constexpr double kHourWriteMarkup = 2.0;
+
+std::string ref_of(const Target& target) {
+    return std::format("{}/{}", target.provider->name(), target.model);
+}
 
 // The target out of fuel that is back first.
 struct Refill {
@@ -308,6 +313,11 @@ void Router::note_refusal(const Target& target, const Request& request) {
                         .newest = request.messages.watch(request.messages.size() - 1)});
 }
 
+bool Router::is_no_help(const Target& target) const {
+    const std::scoped_lock lock(gaps_->mutex);
+    return gaps_->no_help.contains(ref_of(target));
+}
+
 bool Router::waits_long(std::string_view agent) {
     const std::scoped_lock lock(gaps_->mutex);
     const auto it = gaps_->by_agent.find(agent);
@@ -422,7 +432,10 @@ Router::stream_targets(Request request, EventSink& sink, NewKey new_key, Answers
     bool all_answer = false; // others than this request: they were asked, and it is their last try
     while (true) {
         std::optional<Error> last{};
-        std::optional<Error> failed{}; // the last target that failed for a reason other than fuel
+        std::optional<Error> why{}; // the last of those worth a switch: who is of no use is not
+        // The last target that failed for a reason other than fuel, and not for good.
+        std::optional<Error> failed{};
+        std::vector<Error> no_help{}; // those that did
         Soonest soonest{};
         std::optional<Refill> refill{};
         std::vector<const Target*> unsure{}; // may_be_the_request()
@@ -440,6 +453,16 @@ Router::stream_targets(Request request, EventSink& sink, NewKey new_key, Answers
         std::vector<const Target*> refusers{}; // of this conversation: asked if nobody else can be
         bool nobody_else = false;
         std::optional<std::pair<const Target*, SystemTime>> passed_over{}; // the first not asked
+        const auto tell_switch = [&](const Target& next) {
+            if (deps_.listener == nullptr) {
+                return;
+            }
+            if (why) {
+                deps_.listener->on_failover(*why, next);
+            } else if (passed_over) {
+                deps_.listener->on_skip(*passed_over->first, passed_over->second, next);
+            }
+        };
         while (!pass.empty()) {
             for (const auto* target : pass) {
                 const auto& name = target->provider->name();
@@ -459,12 +482,9 @@ Router::stream_targets(Request request, EventSink& sink, NewKey new_key, Answers
                 if (last && last->output_started) {
                     sink.on_restart(); // refused in mid-reply: the next one starts anew
                 }
-                if (deps_.listener != nullptr) {
-                    if (last) {
-                        deps_.listener->on_failover(*last, *target);
-                    } else if (passed_over) {
-                        deps_.listener->on_skip(*passed_over->first, passed_over->second, *target);
-                    }
+                const bool of_no_use = target != &targets_.front() && is_no_help(*target);
+                if (!of_no_use) {
+                    tell_switch(*target);
                 }
                 request.model = target->model;
                 request.reasoning =
@@ -484,6 +504,13 @@ Router::stream_targets(Request request, EventSink& sink, NewKey new_key, Answers
                     auto result = co_await try_long(*target, request, usual, sink, new_key);
                     report(*target, request, result);
                     if (result) {
+                        if (of_no_use) {
+                            tell_switch(*target);
+                        }
+                        {
+                            const std::scoped_lock lock(gaps_->mutex);
+                            gaps_->no_help.erase(ref_of(*target));
+                        }
                         co_return std::move(*result);
                     }
                     Error error = std::move(result.error());
@@ -518,6 +545,9 @@ Router::stream_targets(Request request, EventSink& sink, NewKey new_key, Answers
                         co_return std::unexpected(cancelled());
                     }
                 }
+                if (!of_no_use) {
+                    why = last;
+                }
                 if (out_of_fuel) {
                     skipped.push_back(target); // its quota may be back after the others' backoffs
                 } else {
@@ -532,7 +562,13 @@ Router::stream_targets(Request request, EventSink& sink, NewKey new_key, Answers
                             may_be_back = true;
                         }
                     }
-                    failed = last;
+                    if (fails_for_good(*last)) {
+                        no_help.push_back(*last);
+                        const std::scoped_lock lock(gaps_->mutex);
+                        gaps_->no_help.insert(ref_of(*target));
+                    } else {
+                        failed = last;
+                    }
                 }
             }
             pass.clear();
@@ -546,7 +582,7 @@ Router::stream_targets(Request request, EventSink& sink, NewKey new_key, Answers
             if (!pass.empty()) {
                 continue;
             }
-            if (!failed && !refill && !refusers.empty()) {
+            if (!failed && !refill && no_help.empty() && !refusers.empty()) {
                 nobody_else = true;
                 pass = std::exchange(refusers, {});
                 continue;
@@ -571,6 +607,7 @@ Router::stream_targets(Request request, EventSink& sink, NewKey new_key, Answers
             }
             auto error = std::move(soonest).take(refill ? std::optional{refill->at} : std::nullopt,
                                                  deps_.clock.now());
+            error.no_help = std::move(no_help);
             if (!answers || may_be_back || refill) {
                 co_return std::unexpected(std::move(error));
             }
@@ -587,6 +624,11 @@ Router::stream_targets(Request request, EventSink& sink, NewKey new_key, Answers
             }
             continue;
         }
+        if (!refill && !no_help.empty()) {
+            auto first = std::move(no_help.front());
+            first.no_help.assign(std::next(no_help.begin()), no_help.end());
+            co_return std::unexpected(std::move(first));
+        }
         if (!refill) {
             co_return std::unexpected(
                 last ? std::move(*last)
@@ -600,18 +642,17 @@ Router::stream_targets(Request request, EventSink& sink, NewKey new_key, Answers
                                             .message = "out of quota",
                                             .provider = spent->provider->name(),
                                             .model = spent->model,
-                                            .back_at = back});
+                                            .back_at = back,
+                                            .no_help = std::move(no_help)});
         }
         if (deps_.listener != nullptr) {
-            const auto ref = [](const Target& target) {
-                return std::format("{}/{}", target.provider->name(), target.model);
-            };
             const auto& asked = targets_.front();
             deps_.listener->on_park(
                 {.until = back,
-                 .model = ref(asked),
-                 .stand_in = spent == &asked ? std::string{} : ref(*spent),
-                 .accounts = deps_.gauge.accounts_of(spent->provider->name(), spent->model)});
+                 .model = ref_of(asked),
+                 .stand_in = spent == &asked ? std::string{} : ref_of(*spent),
+                 .accounts = deps_.gauge.accounts_of(spent->provider->name(), spent->model),
+                 .no_help = std::move(no_help)});
         }
         if (!co_await sleep_until(deps_.clock, back)) {
             co_return std::unexpected(cancelled());
