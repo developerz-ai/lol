@@ -1257,11 +1257,10 @@ boost::asio::awaitable<bool> ModelHub::answers(const provider::Target& target,
         *open = {.model = target.model, .asked = deps_.clock.now()};
     }
     const bool answered = co_await router.answers_at_all(target, request, std::move(new_key));
-    log::warn("{} {}",
-              name,
-              answered ? "answers a tiny request: this one may be what it breaks on"
-                       : "answers no tiny request either: it is down");
-    if (answered) {
+    if (!answered) {
+        log::warn("{} answers no tiny request either: it is down", name);
+    } else {
+        log::warn("{} answers a tiny request: this one may be what it breaks on", name);
         {
             const std::scoped_lock lock(mutex_);
             open->answered = true;

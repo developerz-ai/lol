@@ -222,11 +222,12 @@ struct Python : Kinds {
 
     // The project itself, as `uv sync` puts it there.
     static Files project(const fs::path& from, std::string_view how) {
-        return {{"my_proj.pth", from.string() + "/src\n"},
-                {"../../../bin/myproj", "#!" + from.string() + "/.venv/bin/python\n"},
-                {"my_proj-0.1.0.dist-info/REQUESTED", ""},
-                {"my_proj-0.1.0.dist-info/direct_url.json",
-                 std::format(R"({{"url":"file://{}","dir_info":{}}})", from.string(), how)}};
+        return {
+            {"my_proj.pth", from.string() + "/src\n"},
+            {std::string("../../../bin") + "/myproj", "#!" + from.string() + "/.venv/bin/python\n"},
+            {"my_proj-0.1.0.dist-info/REQUESTED", ""},
+            {"my_proj-0.1.0.dist-info/direct_url.json",
+             std::format(R"({{"url":"file://{}","dir_info":{}}})", from.string(), how)}};
     }
 };
 
