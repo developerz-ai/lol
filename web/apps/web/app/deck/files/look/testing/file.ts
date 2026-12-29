@@ -44,7 +44,13 @@ export const aSource = (
   const { asked, read } = answering(files);
   return {
     asked,
-    source: new Source(path, { read, signal, lane: new Lane(), wait: async () => undefined }),
+    // A clock that stands: how large a part is does not hang on how busy the machine is.
+    source: new Source(path, {
+      read,
+      signal,
+      lane: new Lane(() => 0),
+      wait: async () => undefined,
+    }),
   };
 };
 

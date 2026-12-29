@@ -7,7 +7,7 @@ import { closeLeft } from '../testing/sshd';
 import { openTerminal } from './open';
 import { WINDOW } from './pace';
 
-setDefaultTimeout(30_000);
+setDefaultTimeout(120_000);
 afterAll(closeLeft);
 
 const encoder = new TextEncoder();

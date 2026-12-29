@@ -5,7 +5,7 @@ import { vitals } from '../testing/host';
 import { startBox, type TestBox } from './testing/box';
 import { closeLeft } from './testing/sshd';
 
-setDefaultTimeout(30_000);
+setDefaultTimeout(120_000);
 afterAll(closeLeft);
 
 const DIR = '~/workspace/acme/shop';

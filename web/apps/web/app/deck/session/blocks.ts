@@ -83,13 +83,7 @@ export type EndBlock = Placed & {
 };
 
 export type Block =
-  | SayBlock
-  | TextBlock
-  | ToolsBlock
-  | AgentsBlock
-  | MarkBlock
-  | AnswersBlock
-  | EndBlock;
+  SayBlock | TextBlock | ToolsBlock | AgentsBlock | MarkBlock | AnswersBlock | EndBlock;
 
 /** One subagent: its own words and calls, apart from main's. */
 export interface Lane {

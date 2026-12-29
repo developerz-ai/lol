@@ -5,12 +5,7 @@ import { relayError } from './error';
 import type { Hub } from './hub';
 
 export type HubCode =
-  | 'no_network'
-  | 'no_hub'
-  | 'signed_out'
-  | 'bad_address'
-  | 'relays_full'
-  | 'relay_unknown';
+  'no_network' | 'no_hub' | 'signed_out' | 'bad_address' | 'relays_full' | 'relay_unknown';
 
 const SIGNED_OUT: HubCode = 'signed_out';
 

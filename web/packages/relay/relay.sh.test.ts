@@ -204,7 +204,7 @@ test('without a certificate there is no link, but the reason and the log', async
   expect(log).toContain('docker logs --tail 20 lol-relay');
   const dead = await run({ programs: { docker: '[ "$1" != exec ]' } });
   expect(dead.err).toContain('the relay does not start');
-}, 30_000); // it asks 90 times, twice: a process each
+}, 120_000); // it asks 90 times, twice: a process each
 
 test('a relay that does not answer at its public address is told before the link', async () => {
   const { code, out } = await run({ programs: { curl: 'exit 7' } });

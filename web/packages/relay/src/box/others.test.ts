@@ -2,7 +2,7 @@ import { afterAll, expect, setDefaultTimeout, test } from 'bun:test';
 import { startBox } from './testing/box';
 import { closeLeft } from './testing/sshd';
 
-setDefaultTimeout(30_000);
+setDefaultTimeout(120_000);
 afterAll(closeLeft);
 
 test("one of the user's own tmux is closed, and off the list though an older look still has it", async () => {

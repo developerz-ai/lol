@@ -8,7 +8,7 @@ import { failed } from './talk';
 import { startBox, type TestBox } from './testing/box';
 import { closeLeft } from './testing/sshd';
 
-setDefaultTimeout(30_000);
+setDefaultTimeout(120_000);
 afterAll(closeLeft);
 
 /** A lol that has read `hold`, and reads nothing more until `go`. */

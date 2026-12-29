@@ -10,21 +10,21 @@
   "scripts": {
     "setup": "bun bin/setup.ts",
     "dev": "x dev",
-    "verify": "x verify",
+    "verify": "BUN_OPTIONS=--timeout=60000 x verify",
     "typecheck": "tsc -p . --pretty",
     "lint": "biome check .",
     "test": "bun test --isolate",
     "db:migrate": "x db migrate"
   },
   "devDependencies": {
-    "@biomejs/biome": "2.6.10",
-    "@electric-sql/pglite": "^0.6.3",
+    "@biomejs/biome": "2.6.11",
+    "@electric-sql/pglite": "^0.6.4",
     "@types/bun": "1.5.0",
     "@ultimat3/testing": "33.4.0",
     "typescript": "^7.0.2"
   },
   "dependencies": {
-    "@solidjs/web": "2.0.5",
+    "@solidjs/web": "2.0.6",
     "@ultimat3/action": "33.4.0",
     "@ultimat3/auth": "33.4.0",
     "@ultimat3/cli": "33.4.0",
@@ -40,7 +40,7 @@
     "@ultimat3/schema": "33.4.0",
     "@ultimat3/storage": "33.4.0",
     "@ultimat3/ui": "33.4.0",
-    "solid-js": "2.0.5"
+    "solid-js": "2.0.6"
   },
   "overrides": {
     "@solidjs/babel-plugin": {

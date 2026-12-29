@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, expect, test } from 'bun:test';
 import type { FoundPath } from '@web/protocol';
 import type { ILink, ILinkProvider, Terminal } from '@xterm/xterm';
+import { stopwatch } from '../../../test/stopwatch';
 import { lineAt, pathLinks } from './path-links';
 import { MOST_LETTERS, pathsIn } from './paths';
 import type { Cell } from './select';
@@ -298,14 +299,14 @@ test('gone with its terminal', async () => {
 test('letters that are piled up in a cell cost no time, and are no path', () => {
   const pile = `a${'\u0301'.repeat(60_000)}`;
   const { terminal } = terminalOf([[pile, ' ', ...'src/a.ts']]);
-  const before = performance.now();
+  const took = stopwatch();
   expect(pathsIn(lineAt(terminal, 0).text).map(({ path }) => path)).toEqual(['src/a.ts']);
   // Two marks on a letter are how some write.
   const some = terminalOf([[...'src/', 'e\u0301\u0323', ...'.ts']]);
   expect(pathsIn(lineAt(some.terminal, 0).text)[0]?.path).toBe('src/e\u0301\u0323.ts');
   const many = Array.from({ length: 100 }, () => `>${`e${'\u0301'.repeat(8)}`.repeat(COLS)}`);
   expect(lineAt(terminalOf(many).terminal, 50).text.length).toBeLessThanOrEqual(MOST_LETTERS);
-  expect(performance.now() - before).toBeLessThan(250);
+  expect(took()).toBeLessThan(250);
 });
 
 test('a server that does not answer is asked one thing at a time, and then the latest', async () => {

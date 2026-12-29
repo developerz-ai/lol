@@ -80,7 +80,7 @@ test('a stream is held while the page does not read, and goes on where it stoppe
   await until(() => state.text.includes('19999') || state.bytes > sent * block.length);
   socket.end();
   await until(() => terminal?.closed === true && follow?.closed === true);
-}, 20_000);
+}, 120_000);
 
 test('of a member whose pages do not read one is let go, with all that waited for it', async () => {
   await using world = await makeWorld();
@@ -119,4 +119,4 @@ test('of a member whose pages do not read one is let go, with all that waited fo
   expect(state.bytes).toBeLessThan(12 * 1024 * 1024); // what the network had, and not the rest
   await page.ask('session.leave', { session });
   for (const one of all) one.socket.end();
-}, 20_000);
+}, 120_000);

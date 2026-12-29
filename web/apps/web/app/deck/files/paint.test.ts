@@ -2,6 +2,7 @@
 import { expect, test } from 'bun:test';
 import { MAX_FILE_BYTES } from '@web/protocol';
 import { Glob } from 'bun';
+import { stopwatch } from '../../../test/stopwatch';
 import { kindOf, languageIn } from './kinds';
 import { marksOf, rowsOf } from './marks';
 import { paint } from './paint';
@@ -49,9 +50,9 @@ test('no text makes a pattern start over again and again', () => {
     const long = piece.repeat(Math.ceil(MAX_FILE_BYTES / 4 / piece.length));
     const lines = (long.match(/[\s\S]{1,1900}/g) ?? []).join('\n');
     for (const name of names) {
-      const from = performance.now();
+      const took = stopwatch();
       for (const text of [long, lines]) paint(text, kindOf(name).language);
-      expect([name, piece, performance.now() - from < 1000]).toEqual([name, piece, true]);
+      expect([name, piece, took() < 1000]).toEqual([name, piece, true]);
     }
   }
   // Each of the 160 has its second. Together they take 4 to 5 s, which is the runner's own limit.
@@ -60,9 +61,9 @@ test('no text makes a pattern start over again and again', () => {
 test('a file at its largest is painted before anybody notices, and in colours', async () => {
   const one = await Bun.file(`${import.meta.dir}/files-window.tsx`).text();
   const text = one.repeat(Math.ceil(MAX_FILE_BYTES / one.length)).slice(0, MAX_FILE_BYTES);
-  const from = performance.now();
+  const took = stopwatch();
   const lines = paint(text, 'script');
-  expect(performance.now() - from).toBeLessThan(1000);
+  expect(took()).toBeLessThan(1000);
   const coloured = lines.filter((line) => line.some(([colour]) => colour !== undefined));
   expect(coloured.length).toBeGreaterThan(lines.length / 2);
   expect(textOf(lines)).toBe(text);

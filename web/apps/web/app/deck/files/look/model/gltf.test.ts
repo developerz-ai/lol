@@ -123,7 +123,7 @@ test('what is beside it is counted together, and nothing is loaded past the boun
   const source = new Source('/m/a.gltf', {
     read,
     signal: new AbortController().signal,
-    lane: new Lane(),
+    lane: new Lane(() => 0),
   });
   const buffers = Array.from({ length: 20 }, (_, at) => ({ uri: `${at}.bin` }));
   const thrown = await loadBeside({ buffers }, source).catch((error: unknown) => error);

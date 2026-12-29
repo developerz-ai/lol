@@ -54,7 +54,9 @@ export class Live implements Disposable {
 export const bookBy = async (path: string, read: LookProps['read']): Promise<Book> => {
   const { stage } = aStage(path, {});
   const { signal } = stage;
-  const source = new Source(path, { read, signal, lane: new Lane(), wait: async () => undefined });
+  // A clock that stands: how many parts are asked for does not hang on how busy the machine is.
+  const lane = new Lane(() => 0);
+  const source = new Source(path, { read, signal, lane, wait: async () => undefined });
   return sqliteBook({ ...stage, source });
 };
 

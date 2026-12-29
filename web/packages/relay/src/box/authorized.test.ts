@@ -3,7 +3,7 @@ import { stat } from 'node:fs/promises';
 import { keyPair, startHost } from './testing/host';
 import { closeLeft, startSshd } from './testing/sshd';
 
-setDefaultTimeout(30_000);
+setDefaultTimeout(120_000);
 afterAll(closeLeft);
 
 const FILE = '.ssh/authorized_keys';

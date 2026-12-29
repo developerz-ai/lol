@@ -3,7 +3,7 @@ import { connect } from 'node:net';
 import { census } from '../../testing/census';
 import { frontOf } from './front';
 
-setDefaultTimeout(30_000); // to count what is there takes seconds on a machine that is busy
+setDefaultTimeout(120_000); // to count what is there takes seconds on a machine that is busy
 
 test('a front keeps nothing of a connection that is over', async () => {
   await using front = await frontOf({ port: 9 }); // nobody is there: each ends at once

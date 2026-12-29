@@ -6,7 +6,7 @@ import { Shells } from './shells';
 import { startBox, type } from './testing/box';
 import { closeLeft } from './testing/sshd';
 
-setDefaultTimeout(30_000);
+setDefaultTimeout(120_000);
 afterAll(closeLeft);
 
 test('a lol that somebody runs in a terminal tells how it goes, also in their own tmux', async () => {

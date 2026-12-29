@@ -1,4 +1,5 @@
 import { expect, test } from 'bun:test';
+import { stopwatch } from '../../../test/stopwatch';
 import { type PathSpan, pathsIn } from './paths';
 
 /** `path`, `path:line` or `path:line:column`. */
@@ -162,9 +163,9 @@ test('a line that somebody made to be slow costs no time either', () => {
   for (const piece of lines) {
     for (const lead of ['', '"', 'a/']) {
       const line = lead + piece.repeat(most / piece.length);
-      const before = performance.now();
+      const took = stopwatch();
       pathsIn(line);
-      expect([piece, performance.now() - before < 250]).toEqual([piece, true]);
+      expect([piece, took() < 250]).toEqual([piece, true]);
     }
   }
 });
@@ -177,7 +178,7 @@ test('a long line costs no time', () => {
     '(a)/'.repeat(500),
     '" '.repeat(1000),
   ];
-  const before = performance.now();
+  const took = stopwatch();
   for (const line of lines) pathsIn(line);
-  expect(performance.now() - before).toBeLessThan(250);
+  expect(took()).toBeLessThan(250);
 });

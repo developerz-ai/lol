@@ -1,4 +1,5 @@
 import { expect, test } from 'bun:test';
+import { stopwatch } from '../../../test/stopwatch';
 import { finder, type Hit, indexOf, readAsked } from './match';
 
 const DIR = '/home/me/workspace/acme/lol';
@@ -220,9 +221,9 @@ test('fifty thousand files take a moment for each letter, whatever the names are
     'store/lin',
   ]) {
     for (let end = 1; end <= word.length; end += 1) {
-      const before = performance.now();
+      const took = stopwatch();
       find(readAsked(word.slice(0, end), DIR), []);
-      times.push(performance.now() - before);
+      times.push(took());
     }
   }
   const middle = times.toSorted((a, b) => a - b)[Math.floor(times.length / 2)] ?? 0;
@@ -230,7 +231,7 @@ test('fifty thousand files take a moment for each letter, whatever the names are
   expect(middle).toBeLessThan(25);
   // Every letter is in it, and in no order that fits.
   const same = indexOf([`c${'a-'.repeat(200)}.ts`]);
-  const start = performance.now();
+  const took = stopwatch();
   expect(finder(same)({ texts: [`${'a'.repeat(60)}c`] }, [])).toEqual([]);
-  expect(performance.now() - start).toBeLessThan(50);
+  expect(took()).toBeLessThan(50);
 });
