@@ -22,7 +22,7 @@ import { ssh } from '../../../../packages/relay/src/box';
 import { Host } from '../../../../packages/relay/src/box/host';
 import { frontOf } from '../../../../packages/relay/src/box/testing/front';
 import { furnish } from '../../../../packages/relay/src/box/testing/host';
-import { closeLeft, startSshd } from '../../../../packages/relay/src/box/testing/sshd';
+import { startSshd } from '../../../../packages/relay/src/box/testing/sshd';
 import { hubNotifier } from '../../../../packages/relay/src/notify';
 import { type Relay, startRelay } from '../../../../packages/relay/src/server';
 import { Store } from '../../../../packages/relay/src/store/store';
@@ -32,10 +32,22 @@ const HERE = '127.0.0.1';
 const BOX = 'box-1.example.com';
 const RELAY_PASSWORD = 'open sesame';
 const BOX_PASSWORD = 'used only once';
+/** The runner's: a test it ends says nothing of what it waited for. */
+const LIMIT_MS = 300_000;
+/** For all there is to wait for. The rest is for the last look at the page, and to clean up. */
+const WHOLE_MS = 200_000;
 /** For one thing to happen, however busy the machine is; then the test is red, and says for what. */
 const PATIENCE_MS = 45_000;
 
-afterAll(closeLeft);
+/** Closed here once more, the last one first: a test that ran out of time does not come to it. */
+const left: AsyncDisposable[] = [];
+afterAll(async () => {
+  for (const one of left.splice(0).reverse()) await one[Symbol.asyncDispose]();
+});
+const held = <T extends AsyncDisposable>(one: T): T => {
+  left.push(one);
+  return one;
+};
 
 const folder = async () => {
   const path = await mkdtemp(join(tmpdir(), 'lol-relay-'));
@@ -83,12 +95,13 @@ const relayIn = (data: string, hub: string, installer: string, logs: string[]) =
 const handOn = (page: PageLike, logs: readonly string[]) => {
   /** What a test knows is in the script: the page takes a function as it is written. */
   const run = <T>(script: string) => page.evaluate(new Function(`return (${script})`) as () => T);
+  const over = performance.now() + WHOLE_MS;
   const wait = async (what: string, seen: () => Promise<boolean>): Promise<void> => {
-    const end = performance.now() + PATIENCE_MS;
+    const end = Math.min(performance.now() + PATIENCE_MS, over);
     // A page that is being loaded has nothing to ask.
     while (!(await seen().catch(() => false))) {
       if (performance.now() > end) {
-        const shown = await run<string>('document.body.innerText');
+        const shown = await run<string>('document.body.innerText').catch(String);
         expect.unreachable(`never: ${what}\nthe page:\n${shown}\nthe relay:\n${logs.join('\n')}`);
       }
       await Bun.sleep(50);
@@ -137,13 +150,11 @@ const handOn = (page: PageLike, logs: readonly string[]) => {
       ),
     /** Types into the field with this name. */
     fill: async (name: string, text: string): Promise<void> => {
-      await use(
-        'focus',
-        name,
-        `[...document.querySelectorAll('input, textarea')]
-          .find((one) => (one.ariaLabel ?? one.labels[0]?.textContent.trim()) === '${name}')`,
-      );
+      const field = `[...document.querySelectorAll('input, textarea')]
+        .find((one) => (one.ariaLabel ?? one.labels[0]?.textContent.trim()) === '${name}')`;
+      await use('focus', name, field);
       await type(text);
+      await until(`${field}?.value === ${JSON.stringify(text)}`);
     },
     /** A line for the shell, once there is one that hears. */
     enter: async (line: string): Promise<void> => {
@@ -191,17 +202,19 @@ e2eTest(
     await it.until(`location.pathname === '/deck'`);
     const hub = new URL(page.url()).origin;
 
-    await using data = await folder();
-    await using box = await startSshd({
-      methods: ['publickey', 'password'],
-      password: BOX_PASSWORD,
-      readsKeys: true,
-    });
+    await using data = held(await folder());
+    await using box = held(
+      await startSshd({
+        methods: ['publickey', 'password'],
+        password: BOX_PASSWORD,
+        readsKeys: true,
+      }),
+    );
     await furnish(box);
     await box.write('workspace/shop/src/cart.ts', 'const a = 1;\n\nexport const total = 3;\n');
     await box.write('workspace/shop/src/receipt.ts', 'export const receipt = 4;\n');
-    await using relay = relayIn(data.path, hub, `file://${box.home}/install.sh`, logs);
-    await using way = await frontOf(relay);
+    await using relay = held(relayIn(data.path, hub, `file://${box.home}/install.sh`, logs));
+    await using way = held(await frontOf(relay));
     const at = `${HERE}:${way.sshd.port}`;
     // The relay asks the hub for its keys.
     allowHost(new URL(hub).host);
@@ -284,5 +297,5 @@ e2eTest(
     await it.enter('echo there $((6 * 7))');
     await it.prints('cart.ts:3:export', 'back 42', 'there 42');
   },
-  { timeoutMs: 300_000 },
+  { timeoutMs: LIMIT_MS },
 );
