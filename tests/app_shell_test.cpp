@@ -218,7 +218,7 @@ TEST_CASE("diff scan: the user's index is not written", "[app]") {
         "sh",
         "-c",
         "git init -q && git config user.email t@t && git config user.name t && echo a > a.js && "
-        "git add -A && git commit -qm base && touch -d '2001-01-01' a.js"};
+        "git add -A && git commit -qm base && touch -t 200101010000 a.js"};
     const auto made = lol::app::run_command(argv, dir.path());
     REQUIRE(made);
     REQUIRE(made->exit == 0);

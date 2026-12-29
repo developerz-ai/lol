@@ -908,9 +908,10 @@ TEST_CASE("evidence: a look never takes the user's index, and a file only touche
     const auto edited = repo.work();
     repo.sh("touch -t 200102030405 .git/index sub/.git/index sub/deep/.git/index "
             "a.txt sub/a.txt sub/deep/a.txt");
-    const auto before = times();
+    // Its answer alone: Catch2 cannot print a file's time on macOS.
+    const auto untouched = [&times, before = times()] { return times() == before; };
     CHECK(repo.work() == edited);
-    CHECK(times() == before);
+    CHECK(untouched());
 
     const auto shown = run_co(
         [](Nested& r) -> asio::awaitable<std::string> {
@@ -919,7 +920,7 @@ TEST_CASE("evidence: a look never takes the user's index, and a file only touche
         },
         repo);
     CHECK(shown.starts_with("diff --git a/b.txt b/b.txt\n")); // the touched file has no part in it
-    CHECK(times() == before);
+    CHECK(untouched());
 
     Pins pins;
     run_co(
@@ -931,7 +932,7 @@ TEST_CASE("evidence: a look never takes the user's index, and a file only touche
         repo,
         pins);
     CHECK(pins.done == "- ./: 2 files, +1 -1\n"); // b.txt and sub
-    CHECK(times() == before);
+    CHECK(untouched());
 
     // Committed in the run and then touched: git's record of it has no id for the content again.
     repo.sh("git commit -qam mine");
