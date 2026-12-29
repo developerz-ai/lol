@@ -374,6 +374,10 @@ TEST_CASE("what a remote is fetched from says nothing of another place it is pus
     c.by_script("echo 'K=" + kKey + "' >> a.txt; git commit -qam keyed; git push -q origin feat\n");
     c.must("git config remote.origin.pushurl \"$(git config remote.origin.url)\"");
     CHECK_FALSE(c.run("git push -q origin feat:z").is_error); // it has the commit already
+    // Git asks no pushInsteadOf where there is a pushurl.
+    c.must("git config url.../p.git.pushInsteadOf \"$(git config remote.origin.url)\"");
+    CHECK_FALSE(c.run("git push -q origin feat:y").is_error);
+    c.must("git config --unset url.../p.git.pushInsteadOf");
     for (const auto* elsewhere :
          {"git config remote.origin.pushurl ../p.git",
           "git config --unset remote.origin.pushurl; git remote set-url --add origin ../p.git",
@@ -410,23 +414,26 @@ TEST_CASE("a push is judged by the branches of the repository it is of", "[tools
 TEST_CASE("where another program takes git is no place that lol reads", "[tools][git_stop]") {
     Feature c;
     c.must("git clone -q ../r.git ../o; echo 'K=" + kKey + "' >> ../o/a.txt");
+    // Repositories by the very names that `find` and `xargs` put another one in for.
+    c.must("git init -q '{}'; git init -q %");
     for (const auto* line : {"env -C ../o git commit -qam moved",
                              "cd ..; env --chdir=o timeout 9 git commit -qam moved",
                              "find ../o -name .git -execdir git commit -qam moved ';'",
                              "env -u GIT_CONFIG_GLOBAL git push -q -f origin feat",
-                             "env -i PATH=\"$PATH\" git push -q -f origin feat"}) {
+                             "env -i PATH=\"$PATH\" git push -q -f origin feat",
+                             "find ../o -maxdepth 0 -exec git -C {} commit -qam moved ';'",
+                             "find ../o -name .git -exec git --git-dir={} commit -qam moved ';'",
+                             "echo ../o | xargs -I% git -C % commit -qam moved"}) {
         CAPTURE(line);
         const auto r = c.run(line);
         CHECK(r.is_error);
         CHECK(r.content.contains("before a plain `git"));
     }
-    for (const auto* line : {"find ../o -maxdepth 0 -exec git -C {} commit -qam moved ';'",
-                             "echo ../o | xargs -I% git -C % commit -qam moved"}) {
-        CAPTURE(line);
-        CHECK(c.run(line).content.contains("not committed: lol could not check it"));
-    }
     CHECK_FALSE(c.run("git -C ../o log -1 --format=%s").content.contains("moved"));
     CHECK_FALSE(c.run("(unset GIT_CONFIG_GLOBAL; git push -q -f origin feat)").is_error);
+    CHECK_FALSE(c.run("env -- git commit -q --allow-empty -m docs").is_error);
+    CHECK_FALSE(c.run("echo feat | xargs git -C . push -q origin").is_error);
+    CHECK_FALSE(c.run("find . -iname a.txt -exec git -C . push -q origin ';'").is_error);
 }
 
 TEST_CASE("a push is judged by the configuration that its own shell has", "[tools][git_stop]") {

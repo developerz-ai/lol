@@ -121,7 +121,8 @@ Words known_there(const Rows& config, std::string_view remote) {
     const auto urls = config.all(std::format("remote.{}.url", remote));
     const auto pushed = config.all(std::format("remote.{}.pushurl", remote));
     if (urls.empty() || (pushed.empty() ? urls : pushed) != Words{urls.front()} ||
-        config.moves(urls.front()) || remote.find_first_of("*?[\\") != std::string_view::npos) {
+        (pushed.empty() && config.moves(urls.front())) ||
+        remote.find_first_of("*?[\\") != std::string_view::npos) {
         return {};
     }
     Words out;

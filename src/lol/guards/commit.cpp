@@ -449,15 +449,25 @@ GitAsk read_git(std::span<const std::string> words,
     // Only these know where git runs then, and with which variables.
     const auto taken =
         std::ranges::adjacent_find(before, [](const auto& program, const auto& word) {
-            return word == "-execdir" || (basename(program) == "env" && word.starts_with('-'));
+            return word == "-execdir" ||
+                   (basename(program) == "env" && word.starts_with('-') && word != "--");
         });
-    if (taken != before.end()) {
+    // `find … -exec git -C {}`, `xargs -I% git -C %`: another word stands there when git runs.
+    const bool filled =
+        added && (std::ranges::any_of(out.git | std::views::drop(1),
+                                      [](const auto& word) { return word.contains('{'); }) ||
+                  (out.git.size() > 1 && basename(*filler) != "find" &&
+                   std::ranges::any_of(before, [](const auto& word) {
+                       return word.starts_with("-I") || word.starts_with("-i") ||
+                              word.starts_with("-J") || word.starts_with("--replace");
+                   })));
+    if (filled || taken != before.end()) {
         out.unseen = std::format(
             "stopped before git ran: lol cannot follow it through `{} {}`. Put `cd`, `export` or "
             "`unset` before a plain `git …` instead, in `( … )` to keep them to it, or in a loop "
             "for more than one place.",
-            basename(taken[0]),
-            taken[1]);
+            basename(filled ? *filler : taken[0]),
+            filled ? out.git.at(1) : taken[1]);
         return out;
     }
     if (g->sub == "push") {
