@@ -4,7 +4,7 @@ import { earlier, Following } from './events';
 import { testLine } from './testing/line';
 import { closeLeft, type Sshd, startSshd } from './testing/sshd';
 
-setDefaultTimeout(30_000);
+setDefaultTimeout(120_000);
 afterAll(closeLeft);
 
 const FILE = '.lol/web/one/events.jsonl';

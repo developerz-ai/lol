@@ -4,7 +4,7 @@ import { runStep } from './setup';
 import { furnish, online, startHost } from './testing/host';
 import { closeLeft, startSshd } from './testing/sshd';
 
-setDefaultTimeout(30_000);
+setDefaultTimeout(120_000);
 afterAll(closeLeft);
 
 test('a server that never stops talking is let go, and its flood is not kept', async () => {

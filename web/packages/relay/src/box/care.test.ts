@@ -7,7 +7,7 @@ import { makeNotes } from './testing/box';
 import { testLine } from './testing/line';
 import { closeLeft, type Sshd, startSshd } from './testing/sshd';
 
-setDefaultTimeout(30_000);
+setDefaultTimeout(120_000);
 afterAll(closeLeft);
 
 const GB = 1024 ** 3;

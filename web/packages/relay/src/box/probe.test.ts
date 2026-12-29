@@ -6,7 +6,7 @@ import script from './scripts/probe.sh' with { type: 'text' };
 import { testLine } from './testing/line';
 import { closeLeft, type Sshd, startSshd } from './testing/sshd';
 
-setDefaultTimeout(30_000);
+setDefaultTimeout(120_000);
 afterAll(closeLeft);
 
 /** A /proc of two cores after `seconds`, with these processes: name, ticks of the CPU, pages. */

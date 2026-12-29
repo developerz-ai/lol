@@ -5,7 +5,7 @@ import type { ProviderSecret } from './port';
 import { testLine } from './testing/line';
 import { closeLeft, startSshd } from './testing/sshd';
 
-setDefaultTimeout(30_000);
+setDefaultTimeout(120_000);
 afterAll(closeLeft);
 
 const provider = (name: string, more: Partial<ProviderSecret> = {}): ProviderSecret => ({

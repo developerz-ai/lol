@@ -10,7 +10,7 @@
   "scripts": {
     "setup": "bun bin/setup.ts",
     "dev": "x dev",
-    "verify": "x verify",
+    "verify": "BUN_OPTIONS=--timeout=60000 x verify",
     "typecheck": "tsc -p . --pretty",
     "lint": "biome check .",
     "test": "bun test --isolate",

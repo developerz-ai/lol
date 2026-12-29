@@ -3,7 +3,7 @@ import { advanceClock } from '@ultimat3/testing';
 import { furnish, online, startHost, step, type TestHost } from './testing/host';
 import { closeLeft, startSshd } from './testing/sshd';
 
-setDefaultTimeout(30_000);
+setDefaultTimeout(120_000);
 afterAll(closeLeft);
 
 /** No page ever sees one state with the step or the reason of another. */

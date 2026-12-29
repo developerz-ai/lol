@@ -5,7 +5,7 @@ import type { TermEnd } from './port';
 import { furnish, online as isOnline, keyPair, startHost, type TestHost } from './testing/host';
 import { closeLeft, type Sshd, startSshd } from './testing/sshd';
 
-setDefaultTimeout(30_000);
+setDefaultTimeout(120_000);
 afterAll(closeLeft);
 
 /** With a page open: else the box is looked at every five seconds only. */

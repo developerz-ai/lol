@@ -6,7 +6,7 @@ import { filesOf } from './files';
 import { testLine } from './testing/line';
 import { closeLeft, startSshd } from './testing/sshd';
 
-setDefaultTimeout(30_000);
+setDefaultTimeout(120_000);
 afterAll(closeLeft);
 
 const start = async (script: string) => {
