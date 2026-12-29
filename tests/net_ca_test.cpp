@@ -8,13 +8,25 @@
 #include "support/process_state.hpp"
 #include "support/temp_dir.hpp"
 
+#include <boost/asio/bind_cancellation_slot.hpp>
+#include <boost/asio/cancellation_signal.hpp>
+#include <boost/asio/detached.hpp>
+#include <boost/asio/steady_timer.hpp>
+#include <boost/asio/this_coro.hpp>
+#include <boost/asio/use_awaitable.hpp>
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>
 
+#include <chrono>
+#include <condition_variable>
 #include <cstdlib>
+#include <exception>
 #include <expected>
 #include <format>
 #include <fstream>
+#include <functional>
+#include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <utility>
@@ -23,6 +35,7 @@
 namespace {
 
 namespace asio = boost::asio;
+using namespace std::chrono_literals;
 using lol::net::ClientOptions;
 using lol::net::Code;
 using lol::net::HttpsClient;
@@ -67,6 +80,73 @@ TlsTrust word(std::optional<Settings> settings) {
 
 Script ok() {
     return {Send{http_response(200, "ok", "Connection: close\r\n")}};
+}
+
+// A keychain whose service hangs until the test lets it answer. By itself it gives up after 5 s: a
+// client that waits for it on its own I/O thread then fails the case, and does not hang it.
+class HeldKeychain {
+public:
+    explicit HeldKeychain(Records records) { state_->records = std::move(records); }
+
+    HeldKeychain(const HeldKeychain&) = delete;
+    HeldKeychain& operator=(const HeldKeychain&) = delete;
+    HeldKeychain(HeldKeychain&&) = delete;
+    HeldKeychain& operator=(HeldKeychain&&) = delete;
+
+    ~HeldKeychain() { release(); }
+
+    // It owns what it touches: its thread may outlive the client and the test.
+    [[nodiscard]] std::function<std::expected<Records, std::string>()> reader() const {
+        return [state = state_]() -> std::expected<Records, std::string> {
+            std::unique_lock lock(state->mutex);
+            ++state->asked;
+            state->gave_up = !state->changed.wait_for(lock, 5s, [&] { return state->released; });
+            return state->records;
+        };
+    }
+
+    void release() {
+        {
+            const std::scoped_lock lock(state_->mutex);
+            state_->released = true;
+        }
+        state_->changed.notify_all();
+    }
+
+    [[nodiscard]] int asked() const {
+        const std::scoped_lock lock(state_->mutex);
+        return state_->asked;
+    }
+
+    [[nodiscard]] bool gave_up() const {
+        const std::scoped_lock lock(state_->mutex);
+        return state_->gave_up;
+    }
+
+private:
+    struct State {
+        std::mutex mutex;
+        std::condition_variable changed;
+        Records records;
+        int asked = 0;
+        bool released = false;
+        bool gave_up = false;
+    };
+
+    std::shared_ptr<State> state_ = std::make_shared<State>();
+};
+
+asio::awaitable<void> until(std::function<bool()> done) {
+    asio::steady_timer tick(co_await asio::this_coro::executor);
+    while (!done()) {
+        tick.expires_after(1ms);
+        co_await tick.async_wait(asio::use_awaitable);
+    }
+}
+
+asio::awaitable<void> get(HttpsClient* client, std::string url, std::optional<bool>* served) {
+    const auto res = co_await client->request({.url = std::move(url)});
+    *served = res.has_value();
 }
 
 // The shell of who runs the tests may name certificates of its own.
@@ -298,6 +378,71 @@ TEST_CASE("client: a keychain that cannot be read is said, with what to do",
     CHECK(res.error().message.contains("rejected: ")); // why the server was refused comes first
     CHECK(res.error().message.contains("trustd says no"));
     CHECK(res.error().fix.contains("SSL_CERT_FILE"));
+}
+
+TEST_CASE("client: a keychain that hangs holds up no other connection, and is asked once",
+          "[net][client][tls][ca][concurrency]") {
+    const ScopedEnv env = nothing_named();
+    const TempDir dir;
+    const auto listed = TestCa::generate();
+    const auto company = TestCa::generate();
+    const FakeServer known([](const Received&) { return ok(); }, &listed);
+    const FakeServer behind([](const Received&) { return ok(); }, &company);
+    const FakeServer behind_too([](const Received&) { return ok(); }, &company);
+    HeldKeychain keychain(
+        {{.certificate = TestCa::der(company.ca_pem), .admin = true, .settings = Settings{}}});
+    asio::io_context ioc; // one thread runs it: what blocks that one blocks them all
+    HttpsClient client(ClientOptions{.ca_dir = listed.write_hashed(dir.path()),
+                                     .trust_records = keychain.reader()});
+    std::optional<bool> first;
+    std::optional<bool> second;
+    std::optional<bool> meanwhile;
+    asio::co_spawn(ioc, get(&client, behind.url(), &first), asio::detached);
+    asio::co_spawn(ioc, get(&client, behind_too.url(), &second), asio::detached);
+    asio::co_spawn(
+        ioc,
+        [](auto* c, auto* held, std::string url, auto* served) -> asio::awaitable<void> {
+            co_await until([&] { return held->asked() > 0; });
+            co_await get(c, std::move(url), served);
+            held->release();
+        }(&client, &keychain, known.url(), &meanwhile),
+        asio::detached);
+    ioc.run();
+    CHECK(meanwhile == true);
+    CHECK_FALSE(keychain.gave_up()); // the other was served while the keychain still hung
+    CHECK(first == true);
+    CHECK(second == true);
+    CHECK(keychain.asked() == 1);
+}
+
+TEST_CASE("client: a cancelled request does not wait for a keychain that hangs",
+          "[net][client][tls][ca][concurrency]") {
+    const ScopedEnv env = nothing_named();
+    const auto company = TestCa::generate();
+    const FakeServer server([](const Received&) { return ok(); }, &company);
+    const HeldKeychain keychain({});
+    asio::io_context ioc;
+    HttpsClient client(ClientOptions{.trust_records = keychain.reader()});
+    asio::cancellation_signal cancel;
+    std::optional<Code> ended;
+    asio::co_spawn(
+        ioc,
+        client.request({.url = server.url()}),
+        asio::bind_cancellation_slot(cancel.slot(), [&](const std::exception_ptr& e, auto res) {
+            if (!e && !res) {
+                ended = res.error().code;
+            }
+        }));
+    asio::co_spawn(
+        ioc,
+        [](auto* held, auto* signal) -> asio::awaitable<void> {
+            co_await until([&] { return held->asked() > 0; });
+            signal->emit(asio::cancellation_type::terminal);
+        }(&keychain, &cancel),
+        asio::detached);
+    ioc.run();
+    CHECK(ended == Code::cancelled);
+    CHECK_FALSE(keychain.gave_up());
 }
 
 TEST_CASE("client: a CA the keychain trusts for TLS is trusted, and asked for once",

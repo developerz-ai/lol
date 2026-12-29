@@ -93,7 +93,8 @@ struct ClientOptions {
     // environment names what to trust.
     std::string ca_dir{};
     // What this machine's user and administrator said about trust: asked once, after a server was
-    // refused, and never when ca_file or the environment names what to trust. Empty = the system's
+    // refused, and never when ca_file or the environment names what to trust. Like the resolver it
+    // runs on a thread of its own, which the client never waits for. Empty = the system's
     // (os::trust_records); tests pass a fake.
     std::function<std::expected<std::vector<os::TrustRecord>, std::string>()> trust_records{};
     std::string user_agent{}; // empty = "lol/<version>"

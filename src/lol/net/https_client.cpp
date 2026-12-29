@@ -462,13 +462,17 @@ namespace detail {
 
 using Endpoints = std::vector<tcp::endpoint>;
 
-// One name lookup per host:port at a time: callers arriving while it runs wait for its answer
-// instead of starting another, so a stalled DNS server never piles up resolver work. Callers
-// poll for the answer: the lookup's thread never touches a caller's io_context.
-struct Lookup {
+// What a call that cannot be interrupted will say, made on a thread of its own that may outlive the
+// client. Callers arriving while it runs wait for it instead of starting another, so a service that
+// stalls never piles up work. They poll: the thread never touches a caller's io_context.
+template <typename T>
+struct Answer {
     std::mutex mutex;
-    std::optional<std::expected<Endpoints, std::string>> result;
+    std::optional<std::expected<T, std::string>> result;
 };
+
+using Lookup = Answer<Endpoints>; // one per host:port at a time
+using TrustRecords = std::vector<os::TrustRecord>;
 
 // The DNS cache and the running lookups. Shared with the lookup threads, which outlive the
 // client when getaddrinfo stalls: nothing here refers back to the client.
@@ -576,8 +580,9 @@ struct ClientCore : std::enable_shared_from_this<ClientCore> {
     std::unordered_map<std::string, std::deque<std::unique_ptr<Connection>>> pool;
 
     std::map<std::string, SessionPtr, std::less<>> sessions;
-    // Each built when first asked.
+    // Each built when first asked, and never replaced: connections hold on to them.
     std::array<std::optional<Context>, kRoots.size()> contexts;
+    std::shared_ptr<Answer<TrustRecords>> keychain; // asked once: null until then
     // The set that vouched last, asked first. Never a verdict: a server is refused when every set
     // refuses it, so one bad site costs no other anything.
     Roots vouched = Roots::directory;
@@ -586,7 +591,8 @@ struct ClientCore : std::enable_shared_from_this<ClientCore> {
     std::shared_ptr<DnsState> dns = std::make_shared<DnsState>();
 
     // nullptr: there is no such set here.
-    std::expected<ssl::context*, Error> trust(Roots roots);
+    asio::awaitable<std::expected<ssl::context*, Error>> trust(Roots roots);
+    asio::awaitable<std::expected<TrustRecords, Error>> read_keychain();
     // `again`: the request may be sent a second time (ClientOptions::pool_idle_most).
     std::unique_ptr<Connection> take_idle(const std::string& key, bool again);
     void release(std::unique_ptr<Connection> conn); // used: idle from now on
@@ -632,9 +638,11 @@ struct ClientCore : std::enable_shared_from_this<ClientCore> {
 
 } // namespace detail
 
+using detail::Answer;
 using detail::ClientCore;
 using detail::Context;
 using detail::Roots;
+using detail::TrustRecords;
 
 namespace {
 
@@ -698,20 +706,10 @@ std::expected<ssl::context, Error> make_bundle_context(const std::string& ca_fil
 }
 
 // With the bundle: of what goes through a company's proxy, some passes it untouched.
-Context make_keychain_context(const ClientOptions& options) {
-    if (named(options)) {
-        return std::nullopt;
-    }
-    const auto records = options.trust_records();
-    if (!records) {
-        return std::unexpected(
-            make_error(Code::tls,
-                       std::format("what the keychain trusts cannot be read: {}", records.error()),
-                       "set SSL_CERT_FILE to the CA that signed it"));
-    }
+Context make_keychain_context(const ClientOptions& options, const TrustRecords& records) {
     std::vector<std::shared_ptr<X509>> trusted;
     std::vector<std::shared_ptr<X509>> denied;
-    for (const auto& [der, word] : tls_trust(*records)) {
+    for (const auto& [der, word] : tls_trust(records)) {
         const auto* at = reinterpret_cast<const unsigned char*>(der.data());
         const std::shared_ptr<X509> cert(d2i_X509(nullptr, &at, static_cast<long>(der.size())),
                                          X509_free);
@@ -752,7 +750,7 @@ Context make_keychain_context(const ClientOptions& options) {
     return std::move(*ctx);
 }
 
-Context make_context(Roots roots, const ClientOptions& options) {
+Context make_context(Roots roots, const ClientOptions& options, const TrustRecords& records) {
     switch (roots) {
     case Roots::directory:
         return make_directory_context(options);
@@ -761,7 +759,7 @@ Context make_context(Roots roots, const ClientOptions& options) {
     case Roots::keychain:
         break;
     }
-    return make_keychain_context(options);
+    return make_keychain_context(options, records);
 }
 
 std::string
@@ -771,19 +769,6 @@ pool_key(const Url& url, const std::optional<Url>& proxy, const asio::execution_
 }
 
 } // namespace
-
-std::expected<ssl::context*, Error> ClientCore::trust(Roots roots) {
-    const std::scoped_lock lock(mutex);
-    auto& made = contexts[std::to_underlying(roots)];
-    if (!made) {
-        made.emplace(make_context(roots, options));
-    }
-    if (!*made) {
-        return std::unexpected(made->error());
-    }
-    auto& context = **made;
-    return context ? &*context : nullptr;
-}
 
 namespace {
 
@@ -1037,33 +1022,41 @@ lookup_blocking(const HostResolver& resolver, const std::string& host, std::uint
     return endpoints;
 }
 
-// Waits for `lookup` to answer, at most `timeout`, asking again after lookup_pause().
-// A lookup can't be interrupted, so on a deadline or a cancellation it is left to finish on
-// its own thread.
-asio::awaitable<std::expected<Endpoints, Error>>
-await_lookup(std::shared_ptr<Lookup> lookup, std::string host, std::chrono::milliseconds timeout) {
+// Waits for `call`, at most `timeout`, asking again after lookup_pause(). nullopt: it has not
+// answered in that time, or the caller was cancelled; it is left to finish on its own thread.
+template <typename T>
+asio::awaitable<std::optional<std::expected<T, std::string>>>
+await_answer(std::shared_ptr<Answer<T>> call, std::chrono::milliseconds timeout) {
     using std::chrono::milliseconds;
     const auto started = Clock::now();
     const auto deadline = started + timeout;
     asio::steady_timer tick(co_await asio::this_coro::executor);
-    std::optional<std::expected<Endpoints, std::string>> result;
     for (;;) {
+        std::optional<std::expected<T, std::string>> result;
         {
-            const std::scoped_lock lock(lookup->mutex);
-            result = lookup->result;
+            const std::scoped_lock lock(call->mutex);
+            result = call->result;
         }
         const auto now = Clock::now();
         if (result || now >= deadline) {
-            break;
+            co_return result;
         }
         const auto waited = std::chrono::duration_cast<milliseconds>(now - started);
         tick.expires_at(std::min(now + detail::lookup_pause(waited), deadline));
         (void)co_await tick.async_wait(kTuple);
         if (is_cancelled(co_await asio::this_coro::cancellation_state)) {
-            co_return std::unexpected(make_error(Code::cancelled, "DNS lookup cancelled"));
+            co_return std::nullopt;
         }
     }
+}
+
+asio::awaitable<std::expected<Endpoints, Error>>
+await_lookup(std::shared_ptr<Lookup> lookup, std::string host, std::chrono::milliseconds timeout) {
+    auto result = co_await await_answer(std::move(lookup), timeout);
     if (!result) {
+        if (is_cancelled(co_await asio::this_coro::cancellation_state)) {
+            co_return std::unexpected(make_error(Code::cancelled, "DNS lookup cancelled"));
+        }
         co_return std::unexpected(
             make_error(Code::timeout,
                        std::format("cannot resolve '{}': no answer in {}", host, timeout),
@@ -1206,6 +1199,85 @@ ClientCore::tunnel(Connection& conn, const Url& url, const Url& proxy) const {
     co_return std::expected<void, Error>{};
 }
 
+// On a thread of its own: it asks a service of the system, which may hang, and neither this thread
+// nor the client's end waits for that.
+asio::awaitable<std::expected<TrustRecords, Error>> ClientCore::read_keychain() {
+    std::shared_ptr<Answer<TrustRecords>> answer;
+    bool start = false;
+    {
+        const std::scoped_lock lock(mutex);
+        if (!keychain) {
+            keychain = std::make_shared<Answer<TrustRecords>>();
+            start = true;
+        }
+        answer = keychain;
+    }
+    if (start) {
+        try {
+            std::thread([answer, read = options.trust_records] {
+                std::expected<TrustRecords, std::string> records;
+                try {
+                    records = read();
+                } catch (const std::exception& e) { // it must not end the process
+                    records = std::unexpected(std::string(e.what()));
+                }
+                const std::scoped_lock lock(answer->mutex);
+                answer->result = std::move(records);
+            }).detach();
+        } catch (const std::exception& e) { // no thread to be had
+            const std::scoped_lock lock(answer->mutex);
+            answer->result = std::unexpected(std::string(e.what()));
+        }
+    }
+    auto records = co_await await_answer(std::move(answer), options.connect_timeout);
+    if (!records) {
+        if (is_cancelled(co_await asio::this_coro::cancellation_state)) {
+            co_return std::unexpected(make_error(Code::cancelled, "TLS handshake cancelled"));
+        }
+        records = std::unexpected(std::format("no answer in {}", options.connect_timeout));
+    }
+    if (!*records) {
+        co_return std::unexpected(
+            make_error(Code::tls,
+                       std::format("what the keychain trusts cannot be read: {}", records->error()),
+                       "set SSL_CERT_FILE to the CA that signed it"));
+    }
+    co_return std::move(**records);
+}
+
+asio::awaitable<std::expected<ssl::context*, Error>> ClientCore::trust(Roots roots) {
+    const auto stored = [](std::optional<Context>& made) -> std::expected<ssl::context*, Error> {
+        if (!*made) {
+            return std::unexpected(made->error());
+        }
+        auto& context = **made;
+        return context ? &*context : nullptr;
+    };
+    auto& made = contexts[std::to_underlying(roots)];
+    {
+        const std::scoped_lock lock(mutex);
+        if (made) {
+            co_return stored(made);
+        }
+    }
+    TrustRecords records;
+    if (roots == Roots::keychain && !named(options)) {
+        auto read = co_await read_keychain();
+        if (!read) {
+            co_return std::unexpected(std::move(read.error()));
+        }
+        records = std::move(*read);
+    }
+    // Reading files and parsing them holds up nobody else either. Two that ask at once may both
+    // build it: the first one stored stays.
+    auto context = make_context(roots, options, records);
+    const std::scoped_lock lock(mutex);
+    if (!made) {
+        made.emplace(std::move(context));
+    }
+    co_return stored(made);
+}
+
 // `refused` is set when `trusted` does not vouch for this server. Another set may: that takes a new
 // connection.
 asio::awaitable<std::expected<void, Error>>
@@ -1276,10 +1348,10 @@ ClientCore::connect(const Url& url,
         std::ranges::stable_partition(order, [&](Roots roots) { return roots == vouched; });
     }
     for (const Roots roots : order) {
-        const auto context = trust(roots);
+        const auto context = co_await trust(roots);
         if (!context) {
             Error why = context.error();
-            if (refused) {
+            if (refused && why.code != Code::cancelled) {
                 why.message = std::format("{}; {}", conn.error().message, why.message);
             }
             co_return std::unexpected(std::move(why));
