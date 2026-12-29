@@ -75,6 +75,7 @@ test.each([
 
 test('and as a word of a comment, of a text or of a name it is none', () => {
   expect(found('co_await b("this and that"); // or not\nauto band = or_else(is_not);')).toEqual([]);
+  expect(found('co_await b();\nreturn c and d;')).toEqual([]); // beside no co_await it is right
 });
 
 // Built and run at -O0 and -O2: the forms up to `co_return c && co_await b()` with GCC 13.3, 14.4,

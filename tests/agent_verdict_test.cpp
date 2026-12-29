@@ -406,6 +406,10 @@ TEST_CASE("verdict: a red check is let go with a look only when a browser is wha
         CHECK_FALSE(lets_go("npx playwright test", {"npx playwright test"}, many, gap));
         CHECK_FALSE(lets_go("npx playwright test",
                             {"npx playwright test"},
+                            "    tests/a.spec.js:2:1 › help explains npx playwright install ───",
+                            gap));
+        CHECK_FALSE(lets_go("npx playwright test",
+                            {"npx playwright test"},
                             "Error: Timed out waiting 60000ms from config.webServer.",
                             gap));
         // Another check of the line is red as well.

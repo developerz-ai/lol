@@ -281,11 +281,26 @@ bool names_data(std::string_view gap, std::string_view data) {
     });
 }
 
-// Did this run fail for want of a browser? Playwright and Puppeteer say so; a list of failed tests
-// alone says nothing of the reason.
+// Did this run fail for want of a browser? Playwright then prints the command that gets one on a
+// line of its own, in a box, and Puppeteer behind what it could not find. In the name of a test, as
+// a list of failed ones has it, the command says nothing of the reason.
 bool lacks_browser(const CommandRecord& run) {
+    constexpr std::array<std::string_view, 9> kRunners{
+        "npx", "bunx", "yarn", "pnpm", "exec", "dlx", "sudo", "python", "-m"};
+    const auto is_command = [&](auto part) {
+        const auto line = folded(std::string_view(part));
+        const auto at = line.find("playwright install");
+        return at != line.npos &&
+               std::ranges::all_of(std::string_view(line).substr(0, at) | std::views::split(' '),
+                                   [&](auto word) {
+                                       const auto before = std::string_view(word);
+                                       return before.empty() || before == "║" ||
+                                              std::ranges::contains(kRunners, before);
+                                   });
+    };
     const auto text = folded(run.output);
-    return text.contains("playwright install") || text.contains("puppeteer browsers install");
+    return std::ranges::any_of(run.output | std::views::split('\n'), is_command) ||
+           (text.contains("could not find ") && text.contains("puppeteer browsers install"));
 }
 
 // A check that failed on what the run had changed: by the `#n` of a run of its line, whoever's, as

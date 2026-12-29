@@ -185,6 +185,8 @@ function wrongIn(whole: readonly Level[]): Finding[] {
     const binding = BINDING.exec(text);
     if (binding !== null && AWAITS.test(text.slice(binding.index)))
       out.push({ index: at + binding.index, why: BOUND });
+    for (const { index } of text.matchAll(/\b(?:and|or|not)\b/g))
+      out.push({ index: at + index, why: SPELLED });
   }
   for (const { at, bracket, text } of whole) {
     const assigns = text.match(ASSIGNS)?.length ?? 0;
@@ -215,10 +217,8 @@ export function wrongAwaits(sources: ReadonlyMap<string, string>): string[] {
     if (!text.includes('co_')) continue;
     const pieces = text.split(SPLICE);
     const code = pieces.join('').replace(NOT_CODE, blank);
-    const spelled = [...code.matchAll(/\b(?:and|or|not)\b/g)];
     const found = expressions(code)
       .flatMap(wrongIn)
-      .concat(spelled.map(({ index }) => ({ index, why: SPELLED })))
       .sort((a, b) => a.index - b.index);
     // The line of a place: the line ends before it, those of joined lines too.
     let line = 1;
