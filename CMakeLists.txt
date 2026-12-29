@@ -251,9 +251,9 @@ if(LOL_BUILD_TESTS)
   target_compile_definitions(lol_tests PRIVATE LOL_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
   if(LOL_SANITIZE)
     # Clang compiles a test file 2.5 times as fast at -O0 (guards_test.cpp: 21 s instead of 54), and
-    # the tests run no slower. Not GCC: at -O0 they ran 258 s instead of 182, at -O1 it takes
-    # Boost's use_future for uninitialized. lol's own code keeps -O2 with both.
-    set(LOL_TEST_OPTIMIZE $<$<CXX_COMPILER_ID:Clang>:-O0>)
+    # the tests run no slower. GCC twice as fast at -Og (43 s to 22): at -O0 it compiles no faster
+    # than that and the tests ran 258 s instead of 182. lol's own code keeps -O2 with both.
+    set(LOL_TEST_OPTIMIZE $<$<CXX_COMPILER_ID:Clang>:-O0>$<$<CXX_COMPILER_ID:GNU>:-Og>)
     target_compile_options(lol_tests PRIVATE ${LOL_TEST_OPTIMIZE})
   endif()
   lol_discover_tests(lol_tests TIMEOUT 120)
