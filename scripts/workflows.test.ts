@@ -737,10 +737,11 @@ describe('whose caches a run restores', () => {
 
 test('an e2e leg reads the ccache of the leg that builds as much, and never saves a part of it as the whole', () => {
   const build = jobBody(ci, 'build');
-  // The last part of GCC's tests is the one with the end-to-end suite (cmake/test_part.cmake).
-  expect(parseLegs(ci).find((l) => l.name === 'gcc-14-2')?.part).toBe('2/2');
+  // The last part of a compiler's tests is the one with the end-to-end suite (cmake/test_part.cmake).
+  for (const last of ['gcc-14-2', 'clang-19-2'])
+    expect(parseLegs(ci).find((l) => l.name === last)?.part).toBe('2/2');
   expect(build).toContain(
-    `CCACHE_LEG: ${expr("matrix.name == 'gcc-14-e2e' && 'gcc-14-2' || matrix.name == 'clang-19-e2e' && 'clang-19' || matrix.name")}`,
+    `CCACHE_LEG: ${expr("matrix.name == 'gcc-14-e2e' && 'gcc-14-2' || matrix.name == 'clang-19-e2e' && 'clang-19-2' || matrix.name")}`,
   );
   expect(step(build, 'Restore ccache')).toContain(`ccache-${expr('env.CCACHE_LEG')}-`);
   expect(step(build, 'Save ccache')).toContain('env.CCACHE_LEG == matrix.name');

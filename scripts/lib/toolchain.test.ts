@@ -14,6 +14,7 @@ import {
   needCxx,
   needVcpkg,
   pickCxx,
+  waitingJobs,
 } from './toolchain';
 
 test('a $CXX that cannot build the probe is refused with 75, not replaced', async () => {
@@ -106,6 +107,13 @@ describe('jobs', () => {
   test('the cores, capped by LOL_JOBS', () => {
     expect(jobs({}, 8)).toBe(8);
     expect(jobs({ LOL_JOBS: '3' }, 8)).toBe(3);
+  });
+  // Failure first: with one end-to-end case a core, CI's four cores had nothing to do for a third of
+  // the time under ASan and a quarter under TSan.
+  test('cases that wait: a quarter more than the cores, and never more than LOL_JOBS', () => {
+    expect([1, 3, 4, 8].map((cores) => waitingJobs({}, cores))).toEqual([1, 3, 5, 10]);
+    expect(waitingJobs({ LOL_JOBS: '4' }, 8)).toBe(4);
+    expect(waitingJobs({ LOL_JOBS: '0' }, 4)).toBe(5);
   });
 });
 
