@@ -7,10 +7,11 @@
 
 /** Comments, then raw strings, strings and characters; 1'000 is a number. */
 const NOT_CODE =
-  /\/\/(?:\\\n|[^\n])*|\/\*[\s\S]*?\*\/|(?<!\w)(?:u8|[uUL])?R"([^()\\\s]{0,16})\([\s\S]*?\)\1"|"(?:\\[\s\S]|[^"\\\n])*"|(?<![\da-fA-F])'(?:\\[\s\S]|[^'\\\n])*'/g;
+  /\/\/(?:\\\r?\n|[^\n])*|\/\*[\s\S]*?\*\/|(?<!\w)(?:u8|[uUL])?R"([^()\\\s]{0,16})\([\s\S]*?\)\1"|"(?:\\(?:\r\n|[\s\S])|[^"\\\n])*"|(?<![\da-fA-F])'(?:\\[\s\S]|[^'\\\n])*'/g;
 
-/** Up to where the value of a structured binding begins: `auto [a, b] =`, `{` or `(`. */
-const BINDING = /\bauto\s*&{0,2}\s*\[[^\]]*\]\s*(?=[={(])/g;
+/** Up to where the value of a structured binding begins: `auto const& [a, b] =`, `{` or `(`. */
+const BINDING =
+  /\bauto(?:\s+(?:const|volatile))*\s*&{0,2}\s*\[(?:\[\[[^\]]*\]\]|[^\]])*\]\s*(?=[={(])/g;
 
 const TOKEN = /[;{}]|\bco_await\b/g;
 

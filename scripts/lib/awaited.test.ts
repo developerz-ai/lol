@@ -18,6 +18,12 @@ describe('boundAwaits', () => {
     'auto [a, b] = split(co_await line());',
     'auto [a, b] = Pair{co_await one(), 2};',
     'auto [a, b]{co_await f()};',
+    'auto const [a, b] = co_await f();',
+    'auto const volatile& [a, b] = co_await f();',
+    'static auto\n[a, b] = co_await f();',
+    'auto [a [[maybe_unused]], b] = co_await f();',
+    '// C:\\dir\nauto [a, b] = co_await f();',
+    'auto [a, b] = f("\\\r\n", co_await g());',
     'auto [a, b](co_await f());',
     'auto [a, b] /* result */ = co_await f();',
     "auto [a, b] = at(1'000, co_await f());",
@@ -36,6 +42,9 @@ describe('boundAwaits', () => {
     "auto [a, b] = split('\"', co_awaited, '\"');",
     '// Avoid auto [a, b] = co_await read();',
     '/* auto [a, b] =\n co_await read(); */',
+    '// kept on: \\\nauto [a, b] = co_await read();',
+    '// kept on: \\\r\nauto [a, b] = co_await read();',
+    'autos[a] = co_await f();',
   ])('what is right is left alone: %s', (text) => {
     expect(found(text)).toEqual([]);
   });
