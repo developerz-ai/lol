@@ -407,11 +407,11 @@ TEST_CASE("a push is judged by the configuration that its own shell has", "[tool
     }
     // Git has no variable that is not exported, and `set -x` does not print what the others hold.
     const auto r = c.run("GIT_DIR=/nonexistent; export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=a.b "
-                         "GIT_CONFIG_VALUE_0=private; set -x;" +
+                         "GIT_CONFIG_VALUE_0=kept-to-itself; set -x;" +
                          push);
     CHECK_FALSE(r.is_error);
     CHECK(r.content.contains("git push"));
-    CHECK_FALSE(r.content.contains("private"));
+    CHECK_FALSE(r.content.contains("kept-to-itself"));
 }
 
 TEST_CASE("a push whose configuration cannot be read stops", "[tools][git_stop]") {
