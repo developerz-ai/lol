@@ -103,6 +103,7 @@ enum class CommitScope : std::uint8_t {
 struct GitAsk {
     std::vector<std::string> git{}; // `git` and its own options: `git -C sub`; empty: neither
     std::vector<std::string> env{}; // set for it alone: `env GIT_DIR=x git push`
+    std::string unseen{};           // why lol cannot tell where it runs: `env -C x git commit`
     CommitScope scope = CommitScope::none;
     std::string message{};                      // of a commit: its -m texts
     std::vector<std::filesystem::path> files{}; // and what -F names
@@ -114,9 +115,14 @@ struct GitAsk {
 
 // What `git config -z --get-regexp` is asked for a push: what it sends, and where, stands there.
 inline constexpr std::string_view kPushConfig =
-    R"(^(push\.default|remote\..*|branch\..*\.(merge|remote|pushremote))$)";
+    R"(^(push\.default|remote\..*|branch\..*\.(merge|remote|pushremote)|url\..*\.pushinsteadof)$)";
 
-// `push_config`: what it answered. A push is judged with it, not before.
+// And `git for-each-ref`, of the branches and of each remote's HEAD, for rows of the same kind: the
+// branch it runs on, as `HEAD`, and what those stand for.
+inline constexpr std::string_view kPushRefs =
+    "--format=%00%(if)%(HEAD)%(then)HEAD%0a%(refname)%(else)%(refname)%0a%(symref)%(end)%00";
+
+// `push_config`: what they answered. A push is judged with it, not before.
 [[nodiscard]] GitAsk read_git(std::span<const std::string> words,
                               const std::filesystem::path& cwd,
                               std::string_view push_config = {});

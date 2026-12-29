@@ -374,10 +374,59 @@ TEST_CASE("what a remote is fetched from says nothing of another place it is pus
     c.by_script("echo 'K=" + kKey + "' >> a.txt; git commit -qam keyed; git push -q origin feat\n");
     c.must("git config remote.origin.pushurl \"$(git config remote.origin.url)\"");
     CHECK_FALSE(c.run("git push -q origin feat:z").is_error); // it has the commit already
-    c.must("git config remote.origin.pushurl ../p.git");
-    CHECK(c.run("git push -q origin feat").content.contains("- a.txt:2: "));
-    c.must("git config --unset remote.origin.pushurl; git remote set-url --add origin ../p.git");
-    CHECK(c.run("git push -q origin feat").content.contains("- a.txt:2: "));
+    for (const auto* elsewhere :
+         {"git config remote.origin.pushurl ../p.git",
+          "git config --unset remote.origin.pushurl; git remote set-url --add origin ../p.git",
+          "git remote set-url --delete origin 'p[.]git$'; "
+          "git config url.../p.git.pushInsteadOf \"$(git config remote.origin.url)\""}) {
+        CAPTURE(elsewhere);
+        c.must(elsewhere);
+        CHECK(c.run("git push -q origin feat").content.contains("- a.txt:2: "));
+    }
+}
+
+TEST_CASE("a push is judged by the branches of the repository it is of", "[tools][git_stop]") {
+    Feature c; // on `feat`, and of its default branch it knows nothing
+    c.must("git push -q origin feat:trunk; git clone -q ../r.git ../o; cd ../o; git config "
+           "push.default current; git symbolic-ref refs/remotes/origin/HEAD "
+           "refs/remotes/origin/trunk; git init -q --bare ../p.git; git remote add work ../p.git; "
+           "git push -q work main:dev; git symbolic-ref refs/remotes/work/HEAD "
+           "refs/remotes/work/dev");
+    for (const auto& [line, branch] : std::vector<std::pair<std::string, std::string>>{
+             {"GIT_DIR=../o/.git git push -q -f", "main"},
+             {"export GIT_DIR=$PWD/../o/.git; git push -q -f origin HEAD", "main"},
+             {"git --git-dir ../o/.git push -q -f origin", "main"},
+             {"git --git-dir=../o/.git push -q -f origin main:trunk", "trunk"},
+             {"GIT_DIR=../o/.git git push -q work :dev", "dev"}}) {
+        CAPTURE(line);
+        const auto r = c.run(line);
+        CHECK(r.is_error);
+        CHECK(r.content.contains(branch));
+        CHECK(r.content.contains("the shared default branch"));
+    }
+    CHECK_FALSE(c.run("git push -q -f origin HEAD").is_error);
+}
+
+TEST_CASE("where another program takes git is no place that lol reads", "[tools][git_stop]") {
+    Feature c;
+    c.must("git clone -q ../r.git ../o; echo 'K=" + kKey + "' >> ../o/a.txt");
+    for (const auto* line : {"env -C ../o git commit -qam moved",
+                             "cd ..; env --chdir=o timeout 9 git commit -qam moved",
+                             "find ../o -name .git -execdir git commit -qam moved ';'",
+                             "env -u GIT_CONFIG_GLOBAL git push -q -f origin feat",
+                             "env -i PATH=\"$PATH\" git push -q -f origin feat"}) {
+        CAPTURE(line);
+        const auto r = c.run(line);
+        CHECK(r.is_error);
+        CHECK(r.content.contains("before a plain `git"));
+    }
+    for (const auto* line : {"find ../o -maxdepth 0 -exec git -C {} commit -qam moved ';'",
+                             "echo ../o | xargs -I% git -C % commit -qam moved"}) {
+        CAPTURE(line);
+        CHECK(c.run(line).content.contains("not committed: lol could not check it"));
+    }
+    CHECK_FALSE(c.run("git -C ../o log -1 --format=%s").content.contains("moved"));
+    CHECK_FALSE(c.run("(unset GIT_CONFIG_GLOBAL; git push -q -f origin feat)").is_error);
 }
 
 TEST_CASE("a push is judged by the configuration that its own shell has", "[tools][git_stop]") {
@@ -521,15 +570,15 @@ TEST_CASE("a commit or a push costs as few git processes as it needs", "[tools][
     c.must("echo c >> a.txt; git commit -qam c");
     CHECK(c.gits == 2); // and the working tree's; before, 3
     c.must("git push -q");
-    CHECK(c.gits == 3); // where it goes, which commits, and what is in them; before, 4
+    CHECK(c.gits == 4); // where it goes, the branches, which commits, and what is in them
     c.must("git push -q");
-    CHECK(c.gits == 2); // none
+    CHECK(c.gits == 3); // none
     // One that is refused is not read again, a git for each commit, to find which it was.
     c.by_script("for n in 1 2 3; do git commit -q --allow-empty -m $n; done\necho 'K=" + kKey +
                 "' >> a.txt; git commit -qam keyed\n");
     CHECK(c.push().contains("- a.txt:4: "));
-    CHECK(c.gits == 3);
-    // Outside a repository git itself says what is wrong.
+    CHECK(c.gits == 4);
+    // Outside a repository there is nothing to read, and it says why.
     const auto none = c.run("cd .. && git commit -qm x");
     CHECK(none.is_error);
     CHECK(none.content.contains("not a git repository"));

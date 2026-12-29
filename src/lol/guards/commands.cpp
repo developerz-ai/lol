@@ -526,8 +526,8 @@ Verdict inspect_one(const Parsed& parsed, const Where& start, Line& whole, int d
             }
             // By its words, so that nothing before it runs for nothing. Where it goes by the
             // configuration, the stop asks git (tools/git_stop.hpp).
-            const auto push = read_push(g->args);
-            if (auto why = push_refusal(push, g->dir, where.repo_root); !why.empty()) {
+            const auto push = as_checked_out(read_push(g->args), g->dir, where.repo_root);
+            if (auto why = push_refusal(push); !why.empty()) {
                 why += push.by_name()
                            ? " If the configuration sends it to another branch, name that "
                              "one: `git push -f origin main:<branch>`."

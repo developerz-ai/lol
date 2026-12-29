@@ -803,12 +803,15 @@ struct Nested {
     struct GitShell final : Shell {
         std::size_t cap = std::string::npos;
         std::chrono::milliseconds delay{0}; // of each command
+        fs::path slow{};                    // of those here alone, when it is set
         std::vector<fs::path> asked{};      // where each command ran
 
         asio::awaitable<std::expected<ShellResult, std::string>> run(std::string command,
                                                                      fs::path cwd) override {
             asked.push_back(cwd);
-            std::this_thread::sleep_for(delay);
+            if (slow.empty() || cwd == slow) {
+                std::this_thread::sleep_for(delay);
+            }
             auto ran = run_sh(cwd, "export GIT_OPTIONAL_LOCKS=0; " + command);
             ran.truncated = ran.output.size() > cap;
             ran.output.resize(std::min(ran.output.size(), cap));
@@ -987,6 +990,41 @@ TEST_CASE("evidence: a submodule's commit that the user had staged is not the ru
     const auto moved = repo.look(mine);
     CHECK(moved.changed());
     CHECK(moved.user_work == "- sub (changed further since)");
+}
+
+TEST_CASE("evidence: a submodule of the user's that is not compared whole is not the run's work",
+          "[agent][judge]") {
+    // Failure first: what git had printed up to lol's cap was compared with all of it.
+    Nested repo;
+    repo.sh("git config -f .gitmodules submodule.sub.path sub && "
+            "git config submodule.sub.ignore dirty && "
+            "git -C sub commit -q --allow-empty -m two && git add sub && "
+            "i=0; while [ $i -lt 600 ]; do echo n > sub/n$i.txt; i=$((i+1)); done");
+    REQUIRE(run_sh(repo.dir.path(), "git status --porcelain").output == "M  sub\n?? .gitmodules\n");
+    const auto mine = repo.record();
+    CHECK(repo.look(mine).user_work == "- .gitmodules (unchanged since)\n- sub (unchanged since)");
+    repo.shell.cap = 4096;
+    const auto cut = repo.look(mine);
+    CHECK(cut.diff_stat.empty());
+    CHECK(cut.user_work == "- .gitmodules (unchanged since)\n- sub (too big to compare)");
+}
+
+TEST_CASE("evidence: the user's submodules are compared within a deadline",
+          "[agent][judge][slow]") {
+    // Failure first: a hundred that were only staged cost two hundred commands at every look.
+    Nested repo;
+    repo.sh("git -C sub commit -q --allow-empty -m two && git add sub && "
+            "git clone -q sub sub2 && git -c advice.addEmbeddedRepo=false add sub2");
+    const auto mine = repo.record();
+    CHECK(repo.look(mine).user_work == "- sub (unchanged since)\n- sub2 (unchanged since)");
+    // The first takes all the time there is.
+    repo.shell.slow = repo.dir.path() / "sub";
+    repo.shell.delay = std::chrono::milliseconds{1100};
+    repo.shell.asked.clear();
+    const auto late = repo.look(mine);
+    CHECK_FALSE(std::ranges::contains(repo.shell.asked, repo.dir.path() / "sub2"));
+    CHECK(late.user_work.ends_with("\n- sub2 (too big to compare)"));
+    CHECK(late.diff_stat.empty());
 }
 
 TEST_CASE("user work: a tree of submodules has one budget of bytes and one deadline",

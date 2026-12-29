@@ -446,12 +446,26 @@ GitAsk read_git(std::span<const std::string> words,
         return name == "xargs" || name == "find" || name == "parallel";
     });
     const bool added = filler != before.end();
+    // Only these know where git runs then, and with which variables.
+    const auto taken =
+        std::ranges::adjacent_find(before, [](const auto& program, const auto& word) {
+            return word == "-execdir" || (basename(program) == "env" && word.starts_with('-'));
+        });
+    if (taken != before.end()) {
+        out.unseen = std::format(
+            "stopped before git ran: lol cannot follow it through `{} {}`. Put `cd`, `export` or "
+            "`unset` before a plain `git …` instead, in `( … )` to keep them to it, or in a loop "
+            "for more than one place.",
+            basename(taken[0]),
+            taken[1]);
+        return out;
+    }
     if (g->sub == "push") {
-        auto push = as_configured(read_push(g->args), push_config, g->dir);
+        auto push = as_configured(read_push(g->args), push_config);
         out.revs = added ? Words{"--branches", "--tags"} : pushed_revs(push);
         out.refusal = added ? unseen_refusal(push, basename(*filler)) : std::string();
         if (out.refusal.empty()) {
-            out.refusal = push_refusal(push, g->dir);
+            out.refusal = push_refusal(push);
         }
         out.has = std::move(push.has);
         return out;

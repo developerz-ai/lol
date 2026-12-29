@@ -15,8 +15,10 @@
 #include <algorithm>
 #include <array>
 #include <charconv>
+#include <chrono>
 #include <format>
 #include <map>
+#include <optional>
 #include <ranges>
 #include <set>
 #include <span>
@@ -147,9 +149,14 @@ void set_apart(Evidence& ev,
                                    mine.incomplete);
         return;
     }
-    std::map<std::string_view, bool> compared; // each file is read once
-    const auto unchanged = [&mine, &submodules](const guards::UserFile& file) {
+    // Is a file as it was? nullopt: not known, as the record or this look did not read all of it.
+    std::map<std::string_view, std::optional<bool>> compared; // each file is read once
+    const auto unchanged = [&mine,
+                            &submodules](const guards::UserFile& file) -> std::optional<bool> {
         const auto below = std::ranges::find(submodules, file.path, &SubmoduleWork::path);
+        if (!file.hash || (below != submodules.end() && !below->whole)) {
+            return std::nullopt;
+        }
         if (below != submodules.end()) {
             return file.hash == below->hash;
         }
@@ -171,7 +178,7 @@ void set_apart(Evidence& ev,
         const auto* file = mine.find(c.path);
         if (file == nullptr) {
             run.push_back(c.line);
-        } else if (file->hash && !same(*file)) {
+        } else if (const auto kept = same(*file); kept && !*kept) {
             run.push_back(c.line + " (the user's uncommitted work was in it before the request; "
                                    "changed further since)");
         }
@@ -184,9 +191,9 @@ void set_apart(Evidence& ev,
         std::string line = "- " + one_line(file.path);
         if (own.holds(mine.root / file.path)) {
             line += " (lol's own output)";
-        } else if (!file.hash) {
+        } else if (const auto kept = same(file); !kept) {
             line += " (too big to compare)";
-        } else if (!same(file)) {
+        } else if (!*kept) {
             line += changed.contains(file.path) ? " (changed further since)"
                                                 : " (no longer there as it was)";
         } else if (!dirty.contains(file.path)) {
@@ -875,13 +882,17 @@ EvidenceCollector::collect(std::string final_text, const CommandLog& log, std::s
             show_submodules(changes, work.submodules);
         }
     }
-    // One of the user's with nothing open in it, only staged or committed by now, is compared too.
+    // One of the user's with nothing open in it, only staged or committed by now, is compared too,
+    // within what the record of them may take.
+    const UserWorkLimits limits;
+    LookBudget budget{.bytes = limits.hashed,
+                      .until = std::chrono::steady_clock::now() + limits.time};
     for (const auto& file : user_work_.files) {
         const auto path = user_work_.root / file.path;
         std::error_code ec;
         if (file.hash && fs::is_directory(fs::symlink_status(path, ec)) &&
             !std::ranges::contains(work.submodules, file.path, &SubmoduleWork::path)) {
-            auto still = co_await submodule_work(shell_, path, unlimited);
+            auto still = co_await submodule_work(shell_, path, budget);
             still.path = file.path;
             work.submodules.push_back(std::move(still));
         }

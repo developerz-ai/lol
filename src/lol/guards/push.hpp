@@ -19,6 +19,8 @@ struct Push {
     std::string remote{}; // as the line names it
     Words specs{};        // `x`, `HEAD:x`, `refs/heads/*` for --all; none: the current branch
     Words has{}; // what is there already, as revisions: the branches the clone knows of that remote
+    std::string current{}; // the branch it runs on; empty: none, or unknown
+    std::string shared{};  // the remote's default branch, as far as the clone knows
 
     // May the configuration send it elsewhere? It names nothing, or something without a `:`.
     [[nodiscard]] bool by_name() const;
@@ -27,18 +29,19 @@ struct Push {
 // `git push <args>`.
 [[nodiscard]] Push read_push(const Words& args);
 
-// `push`, run in `dir`, as the rows of kPushConfig have it.
+// `push` with the branches of the checkout that `dir` is in, or of `otherwise` where that is none,
+// by their files: before the line runs, git is not asked.
 [[nodiscard]] Push
-as_configured(Push push, std::string_view rows, const std::filesystem::path& dir);
+as_checked_out(Push push, const std::filesystem::path& dir, const std::filesystem::path& otherwise);
+
+// `push` as the rows of kPushConfig and kPushRefs have it.
+[[nodiscard]] Push as_configured(Push push, std::string_view rows);
 
 // The commits it sends, as revisions; none for one that sends no commit.
 [[nodiscard]] Words pushed_revs(const Push& push);
 
-// Why a push in `dir` must not run: it rewrites or deletes the default branch, by the branch of the
-// checkout there, or of `otherwise` where that is none. Empty: it may.
-[[nodiscard]] std::string push_refusal(const Push& push,
-                                       const std::filesystem::path& dir,
-                                       const std::filesystem::path& otherwise = {});
+// Why it must not run: it rewrites or deletes the default branch. Empty: it may.
+[[nodiscard]] std::string push_refusal(const Push& push);
 
 // Why it must not force or delete what `filler`, an `xargs`, adds to its words, or puts into them.
 // Empty: it does neither.

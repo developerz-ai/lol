@@ -45,6 +45,11 @@ bool is_name(std::string_view spec) {
            spec != "tag";
 }
 
+// The name of `ref` below `at`; empty: it is not there.
+std::string below(std::string_view at, std::string_view ref) {
+    return std::string(ref.starts_with(at) ? ref.substr(at.size()) : std::string_view());
+}
+
 // The rows of `git config -z`: `key\nvalue`, or a key alone, which is on.
 class Rows {
 public:
@@ -84,6 +89,14 @@ public:
         return out;
     }
 
+    // Does a push to `url` go elsewhere, by a `url.<base>.pushInsteadOf`?
+    [[nodiscard]] bool moves(std::string_view url) const {
+        return std::ranges::any_of(all_, [url](const auto& row) {
+            return row.first.starts_with("url.") && row.first.ends_with(".pushinsteadof") &&
+                   url.starts_with(row.second);
+        });
+    }
+
     // Where a push of `branch` goes that names no remote.
     [[nodiscard]] std::string remote_of(std::string_view branch) const {
         for (const auto& key : {std::format("branch.{}.pushremote", branch),
@@ -108,7 +121,7 @@ Words known_there(const Rows& config, std::string_view remote) {
     const auto urls = config.all(std::format("remote.{}.url", remote));
     const auto pushed = config.all(std::format("remote.{}.pushurl", remote));
     if (urls.empty() || (pushed.empty() ? urls : pushed) != Words{urls.front()} ||
-        remote.find_first_of("*?[\\") != std::string_view::npos) {
+        config.moves(urls.front()) || remote.find_first_of("*?[\\") != std::string_view::npos) {
         return {};
     }
     Words out;
@@ -218,10 +231,27 @@ Push read_push(const Words& args) {
     return out;
 }
 
-Push as_configured(Push push, std::string_view rows, const std::filesystem::path& dir) {
+Push as_checked_out(Push push,
+                    const std::filesystem::path& dir,
+                    const std::filesystem::path& otherwise) {
+    // HEAD of the checkout the command runs in: a worktree's branch is not the main checkout's.
+    const auto here = checkout_of(dir);
+    const auto& root = here.empty() ? otherwise : here;
+    push.current = read_head_branch(root);
+    push.shared = origin_default_branch(root);
+    return push;
+}
+
+Push as_configured(Push push, std::string_view rows) {
     const Rows config(rows);
-    const auto current = read_head_branch(checkout_of(dir));
-    const auto remote = push.remote.empty() ? config.remote_of(current) : push.remote;
+    push.current = below(kHeads, config.last("HEAD"));
+    const auto remote = push.remote.empty() ? config.remote_of(push.current) : push.remote;
+    for (const std::string_view name : {std::string_view("origin"), std::string_view(remote)}) {
+        const auto of = std::format("refs/remotes/{}/", name);
+        if (auto branch = below(of, config.last(of + "HEAD")); !branch.empty()) {
+            push.shared = std::move(branch);
+        }
+    }
     push.has = known_there(config, remote);
     if (push.deletes) {
         return push; // by the names on the line alone
@@ -245,7 +275,7 @@ Push as_configured(Push push, std::string_view rows, const std::filesystem::path
             push.specs = sends;
         } else if (how == "matching") {
             push.specs = {":"};
-        } else if (const auto to = upstream(current); !to.empty()) {
+        } else if (const auto to = upstream(push.current); !to.empty()) {
             push.specs = {"HEAD:" + to};
         }
         return push;
@@ -297,22 +327,16 @@ Words pushed_revs(const Push& push) {
     return revs;
 }
 
-std::string push_refusal(const Push& push,
-                         const std::filesystem::path& dir,
-                         const std::filesystem::path& otherwise) {
-    // HEAD of the checkout the command runs in: a worktree's branch is not the main checkout's.
-    const auto here = checkout_of(dir);
-    const auto& root = here.empty() ? otherwise : here;
-    const auto current = read_head_branch(root);
-    const auto known = origin_default_branch(root);
+std::string push_refusal(const Push& push) {
     // The shared branch that a refspec leads to; empty: none.
     const auto shared = [&](std::string_view spec) -> std::string_view {
         auto to = spec == ":" ? std::string_view("refs/heads/*") : spec.substr(spec.find(':') + 1);
         if (to == "HEAD" || to == "@") {
-            to = current;
+            to = push.current;
         }
-        for (const std::string_view branch :
-             {std::string_view(known), std::string_view("main"), std::string_view("master")}) {
+        for (const std::string_view branch : {std::string_view(push.shared),
+                                              std::string_view("main"),
+                                              std::string_view("master")}) {
             if (!branch.empty() && leads_to(to, branch)) {
                 return branch;
             }

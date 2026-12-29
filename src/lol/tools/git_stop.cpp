@@ -469,18 +469,25 @@ asio::awaitable<GitStop::Answer> GitStop::answer(std::filesystem::path at) {
     if (ask.git.empty()) {
         co_return go; // `git log commit`
     }
+    if (!ask.unseen.empty()) {
+        co_return stop(std::move(ask.unseen));
+    }
     if (ask.scope == guards::CommitScope::none) {
-        auto argv =
-            git_with(ask, {"config", "-z", "--get-regexp", std::string(guards::kPushConfig)});
         std::string rows;
-        const auto read =
-            co_await run_git(std::move(argv), cwd, env, [&rows](std::string_view chunk) {
-                rows += chunk;
-                return true;
-            });
-        if (!read || (read->exit_code != 0 && read->exit_code != 1)) { // 1: there is no such row
-            co_return stop(
-                std::format("not pushed: lol could not read where it goes ({}).", failed(read)));
+        const std::vector<std::vector<std::string>> asks{
+            {"config", "-z", "--get-regexp", std::string(guards::kPushConfig)},
+            {"for-each-ref", std::string(guards::kPushRefs), "refs/heads", "refs/remotes/**/HEAD"}};
+        for (const auto& args : asks) {
+            const auto read =
+                co_await run_git(git_with(ask, args), cwd, env, [&rows](std::string_view chunk) {
+                    rows += chunk;
+                    return true;
+                });
+            // 1: there is no such row
+            if (!read || (read->exit_code != 0 && read->exit_code != 1)) {
+                co_return stop(std::format("not pushed: lol could not read where it goes ({}).",
+                                           failed(read)));
+            }
         }
         ask = guards::read_git(words, cwd, rows);
         if (!ask.refusal.empty()) {
@@ -550,13 +557,13 @@ asio::awaitable<std::string> GitStop::read_commit(const guards::GitAsk& ask,
         };
         const auto diff = co_await run_git(git_with(ask, std::move(args)), cwd, env, scan);
         if (const auto why = failed(diff); !why.empty()) {
-            // Outside a repository git says so itself, and does nothing.
+            // Where there is no repository, `git diff` says only which options it has there.
             auto where = git_with(ask, {"rev-parse", "--git-dir"});
             const auto repo =
                 co_await run_git(std::move(where), cwd, env, [](std::string_view) { return true; });
-            co_return repo && repo->exit_code != 0
-                ? std::string()
-                : std::format("not committed: lol could not check it for secrets first ({}).", why);
+            const auto none = failed(repo);
+            co_return std::format("not committed: lol could not check it for secrets first ({}).",
+                                  none.empty() ? why : none);
         }
         const auto verdict = guards::secrets_verdict(std::move(scanner).finish());
         if (const auto* const refused = std::get_if<guards::Redirect>(&verdict)) {
