@@ -12,7 +12,8 @@ const SPLICE = /\\[^\S\n]*\n/g;
 const NOT_CODE =
   /\/\/[^\n]*|\/\*[\s\S]*?\*\/|(?<!\w)(?:u8|[uUL])?R"([^()\\\s]{0,16})\([\s\S]*?\)\1"|"(?:\\.|[^"\\\n])*"|(?<![\da-fA-F])'(?:\\.|[^'\\\n])*'/g;
 
-const blank = (found: string): string => ' '.repeat(found.length);
+/** As long as it was, with its line ends: what follows keeps its place and its line. */
+const blank = (found: string): string => found.replace(/[^\n]/g, ' ');
 
 /** Up to where the value of a structured binding begins: `auto const& [a, b] =`, `{` or `(`. */
 const BINDING =
@@ -49,16 +50,22 @@ function awaits(code: string, from: number): boolean {
 export function boundAwaits(sources: ReadonlyMap<string, string>): string[] {
   const out: string[] = [];
   for (const [file, text] of [...sources].sort(([a], [b]) => (a < b ? -1 : 1))) {
-    if (!text.includes('co_await')) continue;
-    // As long as the text, so that a place in one is the same place in the other.
-    const code = text.replace(SPLICE, blank).replace(NOT_CODE, blank);
+    if (!text.includes('co_')) continue;
+    const pieces = text.split(SPLICE);
+    const code = pieces.join('').replace(NOT_CODE, blank);
+    // The line of a place: the line ends before it, those of joined lines too.
     let line = 1;
     let counted = 0;
+    let joined = 0;
+    let end = pieces[0]?.length ?? 0; // of the pieces up to `joined`, in `code`
     for (const { 0: head, index } of code.matchAll(BINDING)) {
       if (!awaits(code, index + head.length)) continue;
-      for (; counted < index; counted++) if (text.charCodeAt(counted) === 10) line++;
+      for (; counted < index; counted++) if (code.charCodeAt(counted) === 10) line++;
+      for (; joined + 1 < pieces.length && end <= index; end += pieces[joined]?.length ?? 0) {
+        joined++;
+      }
       out.push(
-        `${file}:${line}: GCC 15 miscompiles \`auto [a, b] = co_await …\`: write \`auto awaited = co_await …; auto& [a, b] = awaited;\` (scripts/lib/awaited.ts)`,
+        `${file}:${line + joined}: GCC 15 miscompiles \`auto [a, b] = co_await …\`: write \`auto awaited = co_await …; auto& [a, b] = awaited;\` (scripts/lib/awaited.ts)`,
       );
     }
   }

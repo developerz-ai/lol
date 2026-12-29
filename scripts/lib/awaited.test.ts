@@ -10,6 +10,9 @@ describe('boundAwaits', () => {
     expect(found(one)).toEqual(['src/a.cpp:2']);
     expect(found(`/* a\nb */${one}ok();${one}`)).toEqual(['src/a.cpp:3', 'src/a.cpp:5']);
     expect(found(`// a \\\nb${one}`)).toEqual(['src/a.cpp:3']);
+    // Lines joined before it, within it and after it.
+    expect(found(`a \\\nb \\ \n${one}c \\\nd${one}`)).toEqual(['src/a.cpp:4', 'src/a.cpp:7']);
+    expect(found('ok();\nauto [a, \\\n b] = co_await f();\n')).toEqual(['src/a.cpp:2']);
   });
 
   test.each([
@@ -25,6 +28,7 @@ describe('boundAwaits', () => {
     'auto [a [[maybe_unused]], b] = co_await f();',
     '// C:\\dir\nauto [a, b] = co_await f();',
     'auto [a, b] = f("\\\r\n", co_await g());',
+    'auto [a, b] = co_\\\nawait f();',
     'auto [a, b](co_await f());',
     'auto [a, b] /* result */ = co_await f();',
     "auto [a, b] = at(1'000, co_await f());",
@@ -50,6 +54,8 @@ describe('boundAwaits', () => {
     'say("two \\\\ \nn auto [a, b] = co_await read();");',
     'say("two \\\\\nn auto [a, b] = co_await read();");',
     "at('\\\\\nn', a); // auto [a, b] = co_await read();",
+    'say("two \\\\ \n" auto [a, b] = co_await read();");',
+    '/\\\n/ auto [a, b] = co_await read();',
     'autos[a] = co_await f();',
   ])('what is right is left alone: %s', (text) => {
     expect(found(text)).toEqual([]);
