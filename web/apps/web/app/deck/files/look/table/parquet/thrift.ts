@@ -6,6 +6,12 @@ import type { Bytes } from '../../source';
 
 const [YES, NO, BYTE, WHOLE_16, WHOLE_32, WHOLE_64, REAL] = [1, 2, 3, 4, 5, 6, 7];
 const [WORDS, LIST, SET, MAP, STRUCT, UUID] = [8, 9, 10, 11, 12, 13];
+/** Of each kind the largest there is, with its sign in the last bit. */
+const MOST: Readonly<Record<number, number>> = {
+  [WHOLE_16]: 2 ** 16 - 1,
+  [WHOLE_32]: 2 ** 32 - 1,
+  [WHOLE_64]: Number.MAX_SAFE_INTEGER,
+};
 /** Structs and lists in each other: some ten times what a foot has. */
 const MOST_DEEP = 64;
 /** Kept of all lists: five thousand columns in a hundred groups of rows. One with nothing in it is a byte. */
@@ -40,7 +46,7 @@ export class Thrift {
     for (;;) {
       const head = this.#byte();
       if (head === 0) break;
-      field = head >> 4 === 0 ? this.#signed() : field + (head >> 4);
+      field = head >> 4 === 0 ? this.#signed(2 ** 16 - 1) : field + (head >> 4);
       this.#kind = head & 15;
       const read = Object.hasOwn(fields, field) ? fields[field] : undefined;
       if (read === undefined) this.#skip();
@@ -70,11 +76,12 @@ export class Thrift {
     }
   }
 
-  /** Beyond 2^53 it is only near to the number that stands there. */
+  /** One that is larger than its kind, or than a number is exact, is none. */
   whole(): number {
     if (this.#kind === BYTE) return (this.#byte() << 24) >> 24;
-    if (this.#kind !== WHOLE_16 && this.#kind !== WHOLE_64) this.#hold(WHOLE_32);
-    return this.#signed();
+    const most = MOST[this.#kind];
+    if (most === undefined) throw because('broken');
+    return this.#signed(most);
   }
 
   words(): string {
@@ -105,20 +112,22 @@ export class Thrift {
     return byte;
   }
 
-  /** Seven bits in each byte, the last ones first. */
-  #varint(): number {
+  /** Seven bits in each byte, the last ones first. Of one that is gone over nobody asks how large it is. */
+  #varint(most = Number.MAX_SAFE_INTEGER): number {
     let value = 0;
     for (let place = 1; place < 2 ** 70; place *= 128) {
       const byte = this.#byte();
       value += (byte & 127) * place;
-      if (byte < 128) return value;
+      if (byte > 127) continue;
+      if (value > most) break;
+      return value;
     }
     throw because('broken');
   }
 
   /** One below zero is written as an odd one. */
-  #signed(): number {
-    const value = this.#varint();
+  #signed(most: number): number {
+    const value = this.#varint(most);
     return value % 2 === 0 ? value / 2 : -(value + 1) / 2;
   }
 
@@ -133,7 +142,7 @@ export class Thrift {
       case WHOLE_16:
       case WHOLE_32:
       case WHOLE_64:
-        this.#varint();
+        this.#varint(Infinity);
         return;
       case REAL:
         this.#take(8);

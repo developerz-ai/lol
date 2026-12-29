@@ -20,6 +20,7 @@ const ENCODINGS = [
   ...['DELTA_LENGTH_BYTE_ARRAY', 'DELTA_BYTE_ARRAY', 'RLE_DICTIONARY', 'BYTE_STREAM_SPLIT'],
 ];
 const [PLAIN, OLD_DICTIONARY, RLE, BY_DICTIONARY] = [0, 2, 3, 8];
+const NO_LEVELS = [0, 0] as const;
 const notRead = (encoding: number) =>
   because('encoded', { name: ENCODINGS[encoding] ?? `#${encoding}` });
 
@@ -39,26 +40,34 @@ interface Page {
 
 /** Of each kind of page the fields that count. */
 const dataIn = (from: Thrift) => from.struct({ 1: whole, 2: whole, 3: whole });
-const dictionaryIn = (from: Thrift) => from.struct({ 1: whole });
+const dictionaryIn = (from: Thrift) => from.struct({ 1: whole, 2: whole });
 const secondIn = (from: Thrift) => from.struct({ 1: whole, 4: whole, 5: whole, 6: whole, 7: flag });
+/** What is not said is no zero: nobody knows then what is in the page. */
+const said = (value = -1): number => {
+  if (value < 0) throw because('broken');
+  return value;
+};
 
 const pageIn = (read: Thrift): Page => {
   const found = read.struct({
     ...{ 1: whole, 2: whole, 3: whole },
     ...{ 5: dataIn, 7: dictionaryIn, 8: secondIn },
   });
-  const { 1: kind = -1, 2: size = -1, 3: packed = -1, 5: data = {}, 7: words, 8: other } = found;
-  const { 1: count = words?.[1] ?? 0, 2: encoding = 0, 3: levelsBy = RLE } = data;
-  if (other === undefined) {
-    if (size < 0 || packed < 0 || count < 0) throw because('broken');
-    return { kind, packed, size, count, encoding, levelsBy, levels: [0, 0], isPacked: true };
+  const { 1: kind, 5: data, 7: words, 8: second } = found;
+  const [size, packed] = [said(found[2]), said(found[3])];
+  const page = { kind: said(kind), size, packed, levelsBy: RLE, levels: NO_LEVELS, isPacked: true };
+  if (kind === DATA) {
+    const [count, encoding] = [said(data?.[1]), said(data?.[2])];
+    return { ...page, count, encoding, levelsBy: said(data?.[3]) };
   }
-  const { 1: many = 0, 4: by = 0, 5: own = 0, 6: others = 0, 7: isPacked = true } = other;
+  if (kind === DICTIONARY) return { ...page, count: said(words?.[1]), encoding: said(words?.[2]) };
+  if (kind !== DATA_2) return { ...page, count: 0, encoding: PLAIN };
   // Some write also for a column of one value a row how often it is there: that stands before.
-  const levels = [others, others + own] as const;
-  const isRight = own >= 0 && others >= 0 && levels[1] <= Math.min(size, packed) && many >= 0;
-  if (!isRight) throw because('broken');
-  return { kind, packed, size, count: many, encoding: by, levelsBy: RLE, levels, isPacked };
+  const others = said(second?.[6]);
+  const levels = [others, others + said(second?.[5])] as const;
+  if (levels[1] > Math.min(size, packed)) throw because('broken');
+  const { 7: isPacked = true } = second ?? {};
+  return { ...page, count: said(second?.[1]), encoding: said(second?.[4]), levels, isPacked };
 };
 
 const headAt = async (reach: Reach, at: number, left: number) => {
@@ -89,6 +98,7 @@ const placesIn = (written: Bytes, levels: number, count: number) => {
   let there = 0;
   // Less than all of them: something that it stands in is missing already.
   for (const [row, level] of numbersIn(written, 32 - Math.clz32(levels), count).entries()) {
+    if (level > levels) throw because('broken');
     if (level !== levels) continue;
     places[row] = there;
     there += 1;
@@ -122,15 +132,17 @@ export class Strip {
     private readonly column: Flat,
   ) {}
 
-  /** The first `rows` of the next group. */
-  async add(reach: Reach, { from, size, codec }: Chunk, rows: number): Promise<void> {
+  /** The first `rows` of the next group, which has `all`. */
+  async add(reach: Reach, { from, size, codec }: Chunk, rows: number, all: number): Promise<void> {
     const { t, column } = this;
-    const [end, until] = [from + size, this.#rows + rows];
+    const [end, until, last] = [from + size, this.#rows + rows, this.#rows + all];
     let known: Dictionary | undefined;
     for (let at = from; this.#rows < until; ) {
       await reach.turn();
       const { page, length } = await headAt(reach, at, end - at);
       at += length;
+      // What is behind its end belongs to another one.
+      if (page.packed > end - at) throw because('broken');
       const packed = await reach.take(at, page.packed);
       reach.went(packed.length);
       at += page.packed;
@@ -142,9 +154,13 @@ export class Strip {
         page.size - levels[1],
       );
       if (kind === DICTIONARY) {
+        if (page.encoding !== PLAIN && page.encoding !== OLD_DICTIONARY) {
+          throw notRead(page.encoding);
+        }
         known = { values: plainOf(t, bytes, page.count, column), count: page.count };
         continue;
       }
+      if (page.count > last - this.#rows) throw because('broken');
       const count = Math.min(page.count, until - this.#rows);
       const part = { from: this.#rows, count };
       this.#rows += count;

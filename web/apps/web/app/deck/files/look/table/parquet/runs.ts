@@ -10,13 +10,13 @@ export const numbersIn = (bytes: Bytes, bits: number, count: number): Uint32Arra
   if (bits > MOST_BITS) throw because('broken');
   const out = new Uint32Array(count);
   let [at, done, empty] = [0, 0, 0];
-  /** From this bit on, the lowest first. */
-  const numberAt = (from: number): number => {
+  /** From this bit on so many, the lowest first. */
+  const numberAt = (from: number, long: number): number => {
     let value = 0;
-    for (let got = 0; got < bits; ) {
+    for (let got = 0; got < long; ) {
       const within = (from + got) & 7;
       const byte = (bytes[(from + got) >>> 3] ?? 0) >> within;
-      const take = Math.min(8 - within, bits - got);
+      const take = Math.min(8 - within, long - got);
       value += (byte & ((1 << take) - 1)) * 2 ** got;
       got += take;
     }
@@ -36,9 +36,16 @@ export const numbersIn = (bytes: Bytes, bits: number, count: number): Uint32Arra
     const long = Math.ceil(((isRun ? 1 : end - done) * bits) / 8);
     if (many === 0) empty += 1;
     if (at + long > bytes.length || empty > count) throw because('broken');
-    if (isRun) out.fill(numberAt(at * 8), done, end);
-    else
-      for (let nth = done; nth < end; nth += 1) out[nth] = numberAt(at * 8 + (nth - done) * bits);
+    if (isRun) {
+      // It is there in whole bytes, and so it can be more than any of the others.
+      const value = numberAt(at * 8, long * 8);
+      if (value >= 2 ** bits) throw because('broken');
+      out.fill(value, done, end);
+    } else {
+      for (let nth = done; nth < end; nth += 1) {
+        out[nth] = numberAt(at * 8 + (nth - done) * bits, bits);
+      }
+    }
     at += isRun ? long : (many / 8) * bits;
     done = end;
   }

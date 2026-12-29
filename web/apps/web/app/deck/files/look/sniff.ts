@@ -11,6 +11,9 @@ export interface Sniffed {
   readonly mime?: string;
 }
 
+/** The one whose sign is letters and nothing else. No text has a zero in it, and such a file has soon. */
+const PARQUET = 'Parquet';
+
 /** `?` stands for any byte. */
 const SIGNS: readonly (readonly [start: string, is: TypeName, called: string, mime?: string])[] = [
   ['\x89PNG\r\n\x1a\n', 'image', 'PNG', 'image/png'],
@@ -51,9 +54,9 @@ const SIGNS: readonly (readonly [start: string, is: TypeName, called: string, mi
   ['\0asm', 'code', 'WebAssembly'],
   ['\xca\xfe\xba\xbe', 'code', 'Java'],
   ['SQLite format 3\0', 'database', 'SQLite'],
-  ['PAR1', 'data', 'Parquet'],
+  ['PAR1', 'data', PARQUET],
   // One with a password.
-  ['PARE', 'data', 'Parquet'],
+  ['PARE', 'data', PARQUET],
   ['\0\x01\0\0', 'font', 'TrueType'],
   // With the byte after it: a text can begin with the word.
   ['true\0', 'font', 'TrueType'],
@@ -80,7 +83,9 @@ const isText = (bytes: Uint8Array): boolean => {
 
 export const sniff = (head: Uint8Array): Sniffed => {
   if (head.length === 0) return { is: 'empty' };
-  const sign = SIGNS.find(([start]) => fits(head, start));
+  const sign = SIGNS.find(
+    ([start, , called]) => fits(head, start) && (called !== PARQUET || head.includes(0)),
+  );
   if (sign !== undefined) {
     const [, is, called, mime] = sign;
     return mime === undefined ? { is, called } : { is, called, mime };

@@ -3,7 +3,16 @@
 import { asSeen } from '../../../../parts/from-relay';
 import { because } from '../../errors';
 import { cut } from '../../grid/text';
-import { type Element, FIXED, INT96, type Meaning, OPTIONAL, PHYSICAL, REPEATED } from './footer';
+import {
+  type Element,
+  FIXED,
+  INT96,
+  type Meaning,
+  OPTIONAL,
+  PHYSICAL,
+  REPEATED,
+  REQUIRED,
+} from './footer';
 
 /** Of a column whose values can be shown. */
 export interface Flat {
@@ -42,15 +51,18 @@ const treeOf = (elements: readonly Element[]): Node => {
   const read = (deep: number): Node => {
     const element = elements[next];
     if (element === undefined || deep > MOST_DEEP) throw because('broken');
+    const { repetition = -1, physical, length, children: many } = element;
+    const isSaid = deep === 0 || [REQUIRED, OPTIONAL, REPEATED].includes(repetition);
+    if (!isSaid || many < 0 || (physical === FIXED && length <= 0)) throw because('broken');
     next += 1;
     const at = leaves;
-    if (element.physical !== undefined) {
-      if (PHYSICAL[element.physical] === undefined) throw because('broken');
+    if (physical !== undefined) {
+      if (PHYSICAL[physical] === undefined) throw because('broken');
       leaves += 1;
       return { element, at, children: [] };
     }
     const children: Node[] = [];
-    for (let nth = 0; nth < element.children; nth += 1) children.push(read(deep + 1));
+    for (let nth = 0; nth < many; nth += 1) children.push(read(deep + 1));
     return { element, at, children };
   };
   const root = read(0);
@@ -97,8 +109,12 @@ const typeOf = ({ element, children }: Node, isOne = false): string => {
     // What is repeated has the values in it, or is one itself, as it was before there was a rule.
     const { children: values } = inside;
     if (meaning.is === 'map') return short(`map<${values.map((one) => typeOf(one)).join(', ')}>`);
-    const value = values.length === 1 && values[0] ? values[0] : inside;
-    return short(`list<${typeOf(value, true)}>`);
+    // By its name all of it can be the value, and also when there can be many of the one part it has.
+    const { name } = inside.element;
+    const isOwn = name === 'array' || name === `${element.name}_tuple`;
+    const [value = inside] = values.length === 1 && !isOwn ? values : [];
+    const isMany = value !== inside && value.element.repetition === REPEATED;
+    return short(`list<${typeOf(isMany ? inside : value, true)}>`);
   }
   const parts = children
     .slice(0, MOST_PARTS)

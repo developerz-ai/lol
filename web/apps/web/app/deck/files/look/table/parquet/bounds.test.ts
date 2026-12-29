@@ -227,14 +227,16 @@ test(
     const five = Array.from({ length: 5 }, (_, at) =>
       one(`large ${at}`, { codec: 2, said: { size: 60 * MB } }),
     );
+    // Levels longer than their page: what is left would be less than nothing, and make room for others.
+    const odd = one('odd', { codec: 1, isSecond: true, said: { levels: 2 ** 30 } });
     const file = parquetOf([
-      ...[one('a'), one('huge', { codec: 1, said: { size: 65 * MB } }), ...five],
+      ...[odd, one('a'), one('huge', { codec: 1, said: { size: 65 * MB } }), ...five],
       one('b', { foot: { 8: struct({ 1: struct({}) }) } }),
     ]);
     const table = await leafOf(file, 'Rows');
     expect([table.columns, table.note]).toEqual([
       ['a'],
-      'Not shown here: b (encrypted); huge and large 4 (too large); large 0, large 1, large 2, and large 3 (damaged).',
+      'Not shown here: b (encrypted); odd, large 0, large 1, large 2, and large 3 (damaged); huge and large 4 (too large).',
     ]);
     // Over the line there is not more of it either.
     const long = Array.from({ length: 5 }, (_, at) =>
@@ -287,13 +289,18 @@ test(
   { timeoutMs: 120_000 },
 );
 
-test('a page is as long as it is, and not as it says', async () => {
+test('a list of words that many columns name is not gone over for each of them', async () => {
   // Words with no letters: a list of where each of them ends for every column, and a page that names one.
   const [size, body] = [100_000, new Uint8Array(100_000)];
   const said = struct({ 1: whole(size / 4), 2: whole(0) });
-  const known = struct({ 1: whole(2), 2: whole(0), 3: whole(size), 7: said })[1];
+  const known = struct({ 1: whole(2), 2: whole(size), 3: whole(size), 7: said })[1];
   const three = whole(3);
-  const page = struct({ 1: whole(0), 2: three, 3: three, 5: struct({ 1: whole(1), 2: whole(8) }) });
+  const page = struct({
+    1: whole(0),
+    2: three,
+    3: three,
+    5: struct({ 1: whole(1), 2: whole(8), 3: three }),
+  });
   const pages = Buffer.concat([known, body, page[1], Uint8Array.of(1, 2, 0)]);
   const table = await leafOf(atOnePlace(pages, 1000, { type: BINARY }), 'Rows');
   expect((await rowsOf(table))[0]?.[0]).toBe('');
@@ -312,7 +319,7 @@ test(
       1: whole(0),
       2: size,
       3: packed,
-      5: struct({ 1: whole(1), 2: whole(0) }),
+      5: struct({ 1: whole(1), 2: whole(0), 3: whole(3) }),
     });
     const pages = Buffer.concat([head[1], members]);
     const table = await leafOf(atOnePlace(pages, 200, { codec: 2 }), 'Rows');

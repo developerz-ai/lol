@@ -69,6 +69,10 @@ test('a table as text is one under any name, also when it begins like a picture'
     const words = await drawn(name, 'BMI;age\n21,5;33\n24,5;44\n');
     for (const word of ['BMI', 'age', '21,5', '44']) expect(words).toContain(word);
   }
+  for (const word of ['PARENT', 'PARENT\xc9', 'PAR1']) {
+    const file = Uint8Array.from(`${word},quantity\nBolt,3\n`, (sign) => sign.charCodeAt(0));
+    expect(await drawn('/a.csv', file)).toContain('Bolt');
+  }
   const utf16 = Buffer.from('\ufeffwho\tsize\nAnna\t33\nBerta\t44\n', 'utf16le');
   expect(await drawn('/a.csv', utf16)).toContain('Berta');
   expect(await drawn('/a.csv', Uint8Array.from([0x47, 0x72, 0xf6, 0xdf, 0x65]))).toContain('Größe');
@@ -81,6 +85,21 @@ test('and so is one of LibreOffice, also when it is locked and none of its sheet
     'encrypted-package': 'x',
   };
   expect(await why(zip(locked))).toBe('locked');
+});
+
+test('a workbook is one of Excel by what stands in every one, whatever its parts are called', async () => {
+  const kinds = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships';
+  const to = (kind: string, target: string) =>
+    `<Relationships><Relationship Id="a" Type="${kinds}/${kind}" Target="${target}"/></Relationships>`;
+  const parts = {
+    'xl/workbook.xml': '<workbook><sheets><sheet name="Wares" r:id="a"/></sheets></workbook>',
+    'xl/_rels/workbook.xml.rels': to('worksheet', '/content.xml'),
+    'content.xml': '<worksheet><sheetData><row><c><v>42</v></c></row></sheetData></worksheet>',
+  };
+  for (const name of ['_rels/.rels', '_rels\\.rels']) {
+    const file = zip({ [name]: to('officeDocument', 'xl/workbook.xml'), ...parts });
+    expect([name, (await drawn('/a.xlsx', file)).includes('42')]).toEqual([name, true]);
+  }
 });
 
 test('a Parquet file is one under any name, and one with a password is said to be one', async () => {

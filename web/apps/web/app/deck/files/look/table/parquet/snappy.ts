@@ -8,13 +8,15 @@ export const unsnapped = (packed: Bytes, size: number): Bytes => {
   const out = new Uint8Array(size);
   let [at, to] = [0, 0];
   const number = (bytes: number): number => {
+    if (at + bytes > packed.length) throw because('broken');
     let value = 0;
     for (let nth = 0; nth < bytes; nth += 1) value += (packed[at + nth] ?? 0) * 256 ** nth;
     at += bytes;
     return value;
   };
   let said = 0;
-  for (let place = 1, byte = 128; byte > 127 && place < 2 ** 35; place *= 128) {
+  for (let place = 1, byte = 128; byte > 127; place *= 128) {
+    if (place >= 2 ** 35) throw because('broken');
     byte = number(1);
     said += (byte & 127) * place;
   }

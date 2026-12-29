@@ -68,6 +68,8 @@ interface Found {
   /** The cells of the longest. */
   readonly width: number;
   readonly more: boolean;
+  /** Not to be shown: a row has more cells than a table can have, or no end. */
+  readonly isTooLong?: boolean;
 }
 
 const pause = (): Promise<void> => new Promise((go) => setTimeout(go));
@@ -96,16 +98,11 @@ const withoutEmpty = (edges: Uint32Array, size: number): number => {
  * Every row. An empty line is one only where all rows have one cell, as that can be a value which is
  * not there: without it those below would have the numbers of others. Before the first row it is none.
  * With backslashes it ends where these do not explain a quote, or where a row is not as long as the
- * others, for the programs that write them write a table: then the file is not written in that way, nor
- * where it would be too much, as the other way has read it.
+ * others, for the programs that write them write a table: then the file is not written in that way.
  */
 const find = async (bytes: Bytes, sign: number, way: Way, stage: Stage): Promise<Found> => {
   const found = (more: boolean): Found => ({ edges, size, width, more });
-  const tooLong = (): Found => {
-    if (!way.isEscaped) throw because('tooLong');
-    way.isOdd = true;
-    return found(true);
-  };
+  const tooLong = (): Found => ({ ...found(true), isTooLong: true });
   let edges = new Uint32Array(2048);
   let [size, width, turn] = [0, 0, STEP];
   for (let at = 0; at < bytes.length; at = endOfLine(bytes, at) + 1) {
@@ -365,7 +362,9 @@ const tableOf = async (stage: Stage): Promise<Table> => {
   };
   const standard = await readBy(false);
   const other = standard.way.isOdd ? await readBy(true) : standard;
-  const { edges, size, width, more, sign, way } = isByBackslash(standard, other) ? other : standard;
+  const found = !other.isTooLong && isByBackslash(standard, other) ? other : standard;
+  if (found.isTooLong) throw because('tooLong');
+  const { edges, size, width, more, sign, way } = found;
   const { loose, isEscaped, isSpark } = way;
   const inRow = { ...wayOf([sign], { isEscaped }), isSpark };
   const rows = (from: number, to: number): readonly Row[] =>

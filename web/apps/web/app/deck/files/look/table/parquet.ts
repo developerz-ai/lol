@@ -37,9 +37,10 @@ const footIn = async ({ source, still }: Stage): Promise<Footer> => {
   if (end < 0 || sign !== SIGN) throw because('broken');
   const length = new DataView(tail.buffer, tail.byteOffset).getUint32(end, true);
   if (length > MOST_FOOT) throw because('tooLong');
-  if (length + TAIL > size) throw because('broken');
-  if (length <= end) return footerOf(tail.subarray(end - length, end));
-  return footerOf(await still(source.read(size - TAIL - length, length)));
+  const from = size - TAIL - length;
+  if (from < 0) throw because('broken');
+  if (length <= end) return footerOf(tail.subarray(end - length, end), from);
+  return footerOf(await still(source.read(from, length)), from);
 };
 
 const NOTHING: Cell = { text: '' };
@@ -76,16 +77,22 @@ class Absent {
   }
 }
 
+const NOWHERE = { why: 'broken', type: undefined, codec: -1 } as const;
+
 const readableIn = ({ groups }: Footer, columns: readonly Column[]) => {
   const absent = new Absent();
   const codecs = new Set(groups.flatMap(({ chunks }) => chunks.map(({ codec }) => codec)));
   const unread = new Set([...codecs].filter((codec) => !isUnpacked(codec)));
   const readable = columns.filter(({ name, at, flat }) => {
-    const chunks = groups.map((group) => group.chunks[at]);
-    const other = chunks.find((chunk) => chunk !== undefined && unread.has(chunk.codec));
-    if (flat === undefined) absent.add(name, 'nested');
-    else if (chunks.includes(undefined)) absent.add(name, 'broken');
-    else if (chunks.some((chunk) => chunk?.isLocked)) absent.add(name, 'locked');
+    if (flat === undefined) {
+      absent.add(name, 'nested');
+      return false;
+    }
+    const chunks = groups.map((group) => group.chunks[at] ?? NOWHERE);
+    // What is there has to be of the kind that its column is.
+    const wrong = chunks.find(({ why, type }) => why !== undefined || type !== flat.physical);
+    const other = chunks.find(({ codec }) => unread.has(codec));
+    if (wrong !== undefined) absent.add(name, wrong.why ?? 'broken');
     else if (other !== undefined) absent.add(name, 'packing', codecOf(other.codec));
     else return true;
     return false;
@@ -127,7 +134,7 @@ const readRows = async (
     for (const [column, strip] of some > 0 ? strips : []) {
       const chunk = chunks[column.at];
       try {
-        if (chunk !== undefined) await strip.add(reach, chunk, some);
+        if (chunk !== undefined) await strip.add(reach, chunk, some, rows);
       } catch (error) {
         const { reason, vars } = toldIn(error);
         // The line is gone, or the file is another one: then there is nothing of any column.
@@ -141,12 +148,17 @@ const readRows = async (
   }
   if (strips.size === 0) throw failure;
   const size = planned - left;
+  // Those behind the last one that is shown are only counted, by their names, as with other tables. When
+  // it is not the last one there they would be taken for some that are shown.
+  const isFull = strips.size === MOST_COLUMNS;
+  const beyond = readable.slice(MOST_COLUMNS).map(({ name }) => name);
+  if (!isFull) for (const name of beyond) absent.add(name, 'tooMany');
   const isCut = size < footer.rows;
   const many = (count: number): string => decimal(t.locale, count, 0);
   const first = isCut && t('look.parquet.first', { all: many(footer.rows), shown: many(size) });
   const note = [first, absent.said(t)].filter(Boolean).join(' ');
   return {
-    columns: [...strips.keys(), ...readable.slice(MOST_COLUMNS)].map(({ name }) => name),
+    columns: [...[...strips.keys()].map(({ name }) => name), ...(isFull ? beyond : [])],
     size,
     more: isCut,
     ...(note !== '' && { note }),
@@ -167,11 +179,12 @@ const listOf = (
   const cells = columns.map(({ name, type, at }, nth): readonly Cell[] => {
     // What stands in a list or a map has parts of its own.
     const parts = groups.flatMap(({ chunks }) => chunks.slice(at, columns[nth + 1]?.at));
+    const isKnown = parts.every(({ why }) => why !== 'broken');
     const size = parts.reduce((sum, part) => sum + part.size, 0);
     const codecs = new Set(parts.map(({ codec }) => codecOf(codec)));
     return [
       ...[{ text: name }, { text: type }, { text: [...codecs].filter(Boolean).join(', ') }],
-      { text: sizeOf(t.locale, size), is: 'number' },
+      { text: isKnown ? sizeOf(t.locale, size) : '', is: 'number' },
     ];
   });
   const holds = t('look.parquet.holds', {

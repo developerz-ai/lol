@@ -10,6 +10,9 @@ export const [BOOLEAN, INT32, INT64, INT96, FLOAT, DOUBLE, BINARY, FIXED] = [
   0, 1, 2, 3, 4, 5, 6, 7,
 ];
 
+/** So long is the sign that the file begins with. */
+const SIGN = 4;
+
 /** What the numbers or the bytes of a column stand for. */
 export interface Meaning {
   readonly is:
@@ -41,20 +44,24 @@ export interface Element {
   readonly physical: number | undefined;
   /** In bytes, of a fixed one. */
   readonly length: number;
-  readonly repetition: number;
+  /** Nothing is said of the one that all stand in. */
+  readonly repetition: number | undefined;
   /** So many of those that follow stand in it. */
   readonly children: number;
   readonly meaning: Meaning | undefined;
 }
-/** Of `repetition`: it may be missing; it is there any number of times. */
-export const [OPTIONAL, REPEATED] = [1, 2];
+/** Of `repetition`: it is there; it may be missing; it is there any number of times. */
+export const [REQUIRED, OPTIONAL, REPEATED] = [0, 1, 2];
 
 /** The values of one column in one group of rows. */
 export interface Chunk {
+  /** One of `PHYSICAL`. */
+  readonly type: number | undefined;
   readonly codec: number;
   readonly from: number;
   readonly size: number;
-  readonly isLocked: boolean;
+  /** Why nobody can read it, whatever it is packed with. */
+  readonly why: 'broken' | 'elsewhere' | 'locked' | undefined;
 }
 
 export interface Group {
@@ -115,13 +122,50 @@ const meaningOf =
   (read: Thrift): Meaning => ({ ...nothing(read), is });
 
 const decimalIn = (read: Thrift): Meaning => {
-  const { 1: places = 0, 2: digits = 0 } = read.struct({ 1: whole, 2: whole });
+  const { 1: places, 2: digits } = read.struct({ 1: whole, 2: whole });
+  if (places === undefined || digits === undefined) return UNKNOWN;
   return { is: 'decimal', places, digits };
 };
 
 const wholeIn = (read: Thrift): Meaning => {
-  const { 1: bits = 0, 2: isSigned = true } = read.struct({ 1: whole, 2: flag });
+  const { 1: bits, 2: isSigned } = read.struct({ 1: whole, 2: flag });
+  if (bits === undefined || isSigned === undefined) return UNKNOWN;
   return { is: 'whole', bits, isSigned };
+};
+
+/** More digits behind the point than any program has, and the page would need its time for them. */
+const MOST_PLACES = 100;
+
+/** Whether values of a kind can be meant so. Where they cannot, nobody knows what the file says. */
+const canBe = (
+  { is, places = 0, digits = 0, bits = 0 }: Meaning,
+  physical: number | undefined,
+  length: number,
+): boolean => {
+  switch (is) {
+    case 'date':
+      return physical === INT32;
+    case 'time':
+      return physical === (places === 3 ? INT32 : INT64);
+    case 'timestamp':
+      return physical === INT64;
+    case 'whole':
+      return bits === 64 ? physical === INT64 : physical === INT32 && [8, 16, 32].includes(bits);
+    case 'decimal':
+      return (
+        places >= 0 &&
+        places <= Math.min(digits, MOST_PLACES) &&
+        [INT32, INT64, BINARY, FIXED].includes(physical ?? -1)
+      );
+    case 'half':
+      return physical === FIXED && length === 2;
+    case 'uuid':
+      return physical === FIXED && length === 16;
+    case 'text':
+      return physical === BINARY || physical === FIXED;
+    default:
+      return true;
+  }
 };
 
 /** One of these is there, and what it says of itself in it. */
@@ -148,40 +192,54 @@ const elementIn = (read: Thrift): Element => {
     ...{ 1: whole, 2: whole, 3: whole, 4: words, 5: whole, 6: whole, 7: whole, 8: whole },
     10: meaningIn,
   });
-  const { 1: physical, 2: length = 0, 3: repetition = 0, 4: name = '', 5: children = 0 } = found;
-  const { 6: number, 7: places = 0, 8: digits = 0 } = found;
-  const { 10: meaning = number === undefined ? undefined : (OLD[number] ?? UNKNOWN) } = found;
+  const { 2: length = 0, 3: repetition, 4: name = '', 5: children = 0 } = found;
+  const { 6: number, 7: places = 0, 8: digits = places } = found;
+  const { 10: meant = number === undefined ? undefined : (OLD[number] ?? UNKNOWN) } = found;
+  const physical = children > 0 ? undefined : found[1];
+  // An old one has its digits beside it.
+  const meaning = meant?.is === 'decimal' ? { places, digits, ...meant } : meant;
   return {
-    ...{ name, length, repetition, children },
-    physical: children > 0 ? undefined : physical,
-    // An old one has its digits beside it.
-    meaning: meaning?.is === 'decimal' ? { places, digits, ...meaning } : meaning,
+    ...{ name, length, repetition, children, physical },
+    meaning: meaning === undefined || canBe(meaning, physical, length) ? meaning : UNKNOWN,
   };
 };
 
-const chunkIn = (read: Thrift): Chunk => {
-  const values = (from: Thrift) => from.struct({ 4: whole, 7: whole, 9: whole, 11: whole });
-  const { 3: found = {}, 8: lock } = read.struct({ 3: values, 8: nothing });
-  const { 4: codec = 0, 7: size = 0, 9: data = 0, 11: dictionary = 0 } = found;
-  // Some have written a 0 where there is none.
-  const from = dictionary > 0 ? Math.min(dictionary, data) : data;
-  return { codec, size, from, isLocked: lock !== undefined };
-};
+/** `end`: behind the last value there can be in this file. */
+const chunkIn =
+  (end: number) =>
+  (read: Thrift): Chunk => {
+    const values = (from: Thrift) =>
+      from.struct({ 1: whole, 4: whole, 7: whole, 9: whole, 11: whole });
+    const {
+      1: path = '',
+      3: found = {},
+      8: lock,
+    } = read.struct({ 1: words, 3: values, 8: nothing });
+    const { 1: type, 4: codec = -1, 7: size = 0, 9: data = 0, 11: dictionary = 0 } = found;
+    // Some have written a 0 where there is none.
+    const from = dictionary > 0 ? Math.min(dictionary, data) : data;
+    const isThere = codec >= 0 && from >= SIGN && size > 0 && from + size <= end;
+    const wrong = isThere ? undefined : ('broken' as const);
+    // Where another file is meant these are places in that one.
+    const why = lock !== undefined ? 'locked' : path !== '' ? 'elsewhere' : wrong;
+    return { type, codec, size, from, why };
+  };
 
-const groupIn = (read: Thrift): Group => {
-  const { 1: chunks = [], 3: rows = 0 } = read.struct({
-    1: (from: Thrift) => from.list(chunkIn),
-    3: whole,
-  });
-  return { rows, chunks };
-};
-
-export const footerOf = (bytes: Bytes): Footer => {
-  const { 2: elements = [], 4: groups = [] } = new Thrift(bytes).struct({
+export const footerOf = (bytes: Bytes, end: number): Footer => {
+  const groupIn = (read: Thrift): Group => {
+    const { 1: chunks = [], 3: rows = -1 } = read.struct({
+      1: (from: Thrift) => from.list(chunkIn(end)),
+      3: whole,
+    });
+    return { rows, chunks };
+  };
+  const { 2: elements = [], 4: all = [] } = new Thrift(bytes).struct({
     2: (from: Thrift) => from.list(elementIn),
     4: (from: Thrift) => from.list(groupIn),
   });
-  if (groups.some(({ rows }) => rows < 0)) throw because('broken');
   // Only what stands in a group can be read, whatever is said of all of them together.
-  return { rows: groups.reduce((sum, { rows }) => sum + rows, 0), elements, groups };
+  const rows = all.reduce((sum, group) => sum + group.rows, 0);
+  if (!Number.isSafeInteger(rows) || all.some((group) => group.rows < 0)) throw because('broken');
+  // Of one without rows some write nothing else either.
+  return { rows, elements, groups: all.filter((group) => group.rows > 0) };
 };

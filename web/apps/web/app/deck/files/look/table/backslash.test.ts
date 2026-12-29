@@ -171,9 +171,31 @@ test('that all rows have one cell is no sign of a table where the standard finds
 
 test('where only the way with backslashes finds too much in a row, the standard has read it', async () => {
   const commas = ','.repeat(20_000);
-  expect(await cellsOf(await open(`1,"x\\"y,"${commas}",z\n`))).toEqual([
-    ['1', '"x\\"y', commas, 'z'],
-  ]);
+  const row = `1,"x\\"y,"${commas}",z\n`;
+  const cells = ['1', '"x\\"y', commas, 'z'];
+  expect(await cellsOf(await open(row))).toEqual([cells]);
+  expect(await cellsOf(await open(`0,a,b,c\n${row}`))).toEqual([['0', 'a', 'b', 'c'], cells]);
+});
+
+test('a row that is too long by the standard alone is read with its backslashes', async () => {
+  const commas = ','.repeat(20_000);
+  for (const said of ['', 'sep=,\n']) {
+    const file = `${said}1,"x \\"y\\"${commas}",z\n`;
+    expect(await cellsOf(await open(file))).toEqual([['1', `x "y"${commas}`, 'z']]);
+  }
+  // Without a sign that the backslash is there for the quote it stays too long.
+  const file = `1,"C:\\",27",${commas}\n`;
+  await expect(open(file)).rejects.toThrow('tooLong');
+});
+
+test('a folder beside inches and a text with a quote in it are the same signs: the standard has it', async () => {
+  // `x",y` or a folder and 27 inches: nothing in the file says which, so it is what it always was.
+  for (const [file, cells] of [
+    ['1,"x\\",y",2', ['1', 'x\\', 'y"', '2']],
+    ['1,"C:\\",27",2', ['1', 'C:\\', '27"', '2']],
+  ] as const) {
+    expect(await read(`sep=,\n${file}\n`)).toEqual([[...cells]]);
+  }
 });
 
 test('of a long one the row that was cut has no part in it', async () => {

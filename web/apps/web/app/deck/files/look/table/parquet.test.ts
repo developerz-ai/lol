@@ -47,6 +47,22 @@ test('the rows of the sample, and beside them its columns', async () => {
       ...[number('0.125'), { text: 'false' }],
     ],
   ]);
+  // The first of them by hand, and of all of them the days, the cities and what is new by their number.
+  const [, , ...next] = await rowsOf(rows, 0, 5);
+  expect(next).toEqual([
+    ['3', '2026-03-01 02:00:00Z', 'Oslo', '20.73', '0.25', 'false'],
+    ['4', '2026-03-01 03:00:00Z', 'New York', '21.10', '0.375', 'true'],
+    ['5', '2026-03-01 04:00:00Z', 'Köln', '21.47', '0.5', 'false'],
+  ]);
+  const cities = ['Köln', 'Paris', 'Oslo', 'New York'];
+  expect(
+    (await rowsOf(rows)).map(([id, , city, , share, isNew]) => [id, city, share, isNew]),
+  ).toEqual(
+    Array.from({ length: 1200 }, (_, at) => [
+      ...[String(at + 1), at % 7 === 0 ? 'NULL' : (cities[at % 4] ?? '')],
+      ...[at % 8 === 0 ? '0.0' : String((at % 8) / 8), String(at % 3 === 0)],
+    ]),
+  );
   // In the second group of rows, and over the end of the first.
   expect((await rowsOf(rows, 998, 1003)).map(([id]) => id)).toEqual([
     '999',
@@ -294,6 +310,16 @@ test('the type of a column says all that is in it, as far as it is short', async
     ['list<int32>', [group(1, { 6: whole(3) }), leaf({ name: 'array', type: INT32 }, 2)]],
     ['list<struct<key: string, count: int32>>', [group(1, meant(3)), group(2, many), word, count]],
     ['list<int32>', [leaf({ name: 'count', type: INT32 }, 2)]],
+    // One part in what is repeated is the value, unless its name says that all of it is one, or there can
+    // be many of it: https://github.com/apache/parquet-format/blob/master/LogicalTypes.md#backward-compatibility-rules
+    ['list<int32>', [group(1, meant(3)), branch('bag', 1, many), count]],
+    ['list<struct<count: int32>>', [group(1, meant(3)), branch('array', 1, many), count]],
+    ['list<struct<count: int32>>', [group(1, meant(3)), branch('g_tuple', 1, many), count]],
+    ['list<int32>', [group(1, meant(3)), branch('h_tuple', 1, many), count]],
+    [
+      'list<struct<count: list<int32>>>',
+      [group(1, meant(3)), branch('bag', 1, many), leaf({ name: 'count', type: INT32 }, 2)],
+    ],
     ['map<string, int32>', [group(1, meant(2)), group(2, many), word, count]],
     [
       'map<string, list<int32>>',

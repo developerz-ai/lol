@@ -65,17 +65,23 @@ const pack = (bytes: Bytes, codec: number): Bytes => {
   return codec === GZIP ? new Uint8Array(gzipSync(bytes)) : bytes;
 };
 
-/** In as many bits as each says, all in eights. */
-export const inBits = (values: readonly number[], bits: number): Bytes => {
-  const groups = Math.ceil(values.length / 8);
-  const out = new Uint8Array(groups * bits);
+/** One behind the other with nothing before them, each in so many bits, the lowest first. */
+const bare = (values: readonly number[], bits: number): Bytes => {
+  const out = new Uint8Array(Math.ceil((values.length * bits) / 8));
   for (const [nth, value] of values.entries()) {
     for (let bit = 0; bit < bits; bit += 1) {
       const at = nth * bits + bit;
       if ((value >> bit) & 1) out[at >> 3] = (out[at >> 3] ?? 0) | (1 << (at & 7));
     }
   }
-  return joined(varint(groups * 2 + 1), out);
+  return out;
+};
+
+/** The same in eights, and before them how many eights that is. */
+export const inBits = (values: readonly number[], bits: number): Bytes => {
+  const groups = Math.ceil(values.length / 8);
+  const all = Array.from({ length: groups * 8 }, (_, at) => values[at] ?? 0);
+  return joined(varint(groups * 2 + 1), bare(all, bits));
 };
 
 export interface Written {
@@ -104,6 +110,8 @@ export interface Written {
     readonly packed?: number;
     /** How it is written which values are missing. */
     readonly levelsBy?: number;
+    /** Of the second kind: how long that is. */
+    readonly levels?: number;
     /** Of the second kind: that its values are not packed, whatever the column says. */
     readonly isLoose?: boolean;
     /** Of the second kind: what stands before the levels, of how often each value is there. */
@@ -114,11 +122,12 @@ export interface Written {
 }
 
 const plain = (type: number, values: readonly Uint8Array[]): Bytes => {
-  if (type === BOOLEAN)
-    return inBits(
+  if (type === BOOLEAN) {
+    return bare(
       values.map(([is = 0]) => is),
       1,
-    ).subarray(1);
+    );
+  }
   if (type !== BINARY) return joined(...values);
   return joined(...values.flatMap((value) => [number32(value.length, true), value]));
 };
@@ -150,7 +159,12 @@ const pageOf = (column: Written, some: Written['values'], known: readonly string
     ? {
         8: struct({
           ...{ 1: count, 2: whole(some.length - there.length), 3: count, 4: whole(encoding) },
-          ...{ 5: whole(levels.length), 6: whole(others.length), 7: flag(!isLoose), 8: statistics },
+          ...{
+            5: whole(said.levels ?? levels.length),
+            6: whole(others.length),
+            7: flag(!isLoose),
+            8: statistics,
+          },
         }),
       }
     : {
@@ -220,7 +234,11 @@ export const parquetOf = (columns: readonly Written[], how: How = {}): Bytes => 
         3: struct({
           ...{ 1: whole(column.type), 2: list([whole(PLAIN), whole(RLE)], 5) },
           ...{ 3: list([words(column.name)], 8), 4: whole(column.codec ?? 0) },
-          ...{ 5: large(rows), 6: large(bytes.length), 7: large(bytes.length) },
+          ...{
+            5: large(Math.min(per, rows - from)),
+            6: large(bytes.length),
+            7: large(bytes.length),
+          },
           9: large(start + dictionary.length),
           11: dictionary.length > 0 ? large(start) : undefined,
         }),

@@ -123,11 +123,13 @@
     "type": "Type",
     "why": {
       "broken": "{names} (damaged)",
+      "elsewhere": "{names} (in another file)",
       "encoded": "{names} (written as {name}, which is not read here)",
       "locked": "{names} (encrypted)",
       "nested": "{names} (many values in one row)",
       "packing": "{names} (packed with {name}, which this browser cannot unpack)",
-      "tooBig": "{names} (too large)"
+      "tooBig": "{names} (too large)",
+      "tooMany": "{names} (there are more columns than this can show)"
     }
   },
   "points": "{many} points",

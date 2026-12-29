@@ -67,6 +67,26 @@ test('Thrift: what breaks off, is of another kind or goes on for ever is refused
   ]) {
     expect(() => new Thrift(written).struct(fields)).toThrow();
   }
+  // Not one that would be rounded, nor one that is too large for its kind; gone over it does no harm.
+  const most = 2 ** 52 - 1;
+  for (const value of [most, -most - 1]) {
+    expect(new Thrift(struct({ 1: large(value) })[1]).struct({ 1: whole })).toEqual({ 1: value });
+  }
+  // 2^53 + 1, seven bits in each byte: one below -(2^52).
+  const long = bytes(0x16, 0x81, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x10, 0);
+  expect(new Thrift(long).struct({})).toEqual({});
+  expect(() => new Thrift(long).struct({ 1: whole })).toThrow();
+  for (const [kind, good] of [
+    [5, bytes(0xff, 0xff, 0xff, 0xff, 0x0f)],
+    [4, bytes(0xff, 0xff, 3)],
+  ] as const) {
+    const next = kind === 5 ? bytes(0x80, 0x80, 0x80, 0x80, 0x10) : bytes(0x80, 0x80, 4);
+    const field = (value: Bytes) => bytes(16 + kind, ...value, 0);
+    expect(new Thrift(field(good)).struct({ 1: whole })).toEqual({
+      1: kind === 5 ? -(2 ** 31) : -32_768,
+    });
+    expect(() => new Thrift(field(next)).struct({ 1: whole })).toThrow();
+  }
   // Kinds that there are none of, a number that has no end, a list of more than there is.
   for (const bad of [
     ...[bytes(0x1e, 0), bytes(0x10, 0), bytes(0x15, ...Array(20).fill(0xff))],
@@ -121,6 +141,15 @@ test('Snappy: what stands again is taken from before, also from what it adds its
 });
 
 test('Snappy: nothing is taken from before the beginning, and nothing written behind the end', () => {
+  // One letter, and four of it from one back, in two bytes of which the second is missing.
+  expect(text(unsnapped(bytes(5, 0, 'a', 2 | (3 << 2), 1, 0), 5))).toBe('aaaaa');
+  expect(() => unsnapped(bytes(5, 0, 'a', 2 | (3 << 2), 1), 5)).toThrow();
+  // The same of a copy from far, of one from near, of a long one, and of how long all of it is.
+  expect(() => unsnapped(bytes(5, 0, 'a', 3 | (3 << 2), 1, 0, 0), 5)).toThrow();
+  expect(() => unsnapped(bytes(5, 0, 'a', 1), 5)).toThrow();
+  expect(() => unsnapped(bytes(1, 61 << 2, 0), 1)).toThrow();
+  expect(() => unsnapped(bytes(0x80), 0)).toThrow();
+  expect(() => unsnapped(bytes(0x80, 0x80, 0x80, 0x80, 0x80), 0)).toThrow();
   const good = snappy(utf8('some words'));
   for (let end = 0; end < good.length; end += 1)
     expect(() => unsnapped(good.subarray(0, end), 10)).toThrow();
@@ -180,6 +209,10 @@ test('small numbers: fewer than were said are refused, and none is made up', () 
   const nothing = (many: number) => numbersIn(bytes(...Array(2 * many).fill(0), 6, 1), 1, 3);
   expect([...nothing(3)]).toEqual([1, 1, 1]);
   expect(() => nothing(4)).toThrow();
+  // One that stands often is written in whole bytes: there it can be more than its bits can say.
+  expect([...numbersIn(bytes(4, 1), 1, 2)]).toEqual([1, 1]);
+  expect(() => numbersIn(bytes(4, 2), 1, 2)).toThrow();
+  expect(() => numbersIn(bytes(4, 0xff, 4), 10, 2)).toThrow();
   // What the last eight are filled up with may be missing, as long as nobody asks for it.
   expect([...numbersIn(bytes(3, 0b11), 2, 1)]).toEqual([3]);
 });

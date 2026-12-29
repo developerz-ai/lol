@@ -18,7 +18,7 @@ const MOST_TEXT = 10_000;
 /** Of a value of bytes. */
 const MOST_BYTES = 16;
 /** A decimal of more is none of any program, and takes the page its time. */
-const [MOST_DECIMAL, MOST_PLACES] = [64, 100];
+const MOST_DECIMAL = 64;
 const DAY_SECONDS = 86_400;
 const DAY_MICROS = 86_400_000_000n;
 /** What a browser can say the day of: https://tc39.es/ecma262/#sec-time-values-and-time-range */
@@ -58,7 +58,7 @@ const momentOf = (value: bigint, { places = 0, isUtc = false }: Meaning): string
 
 const timeOf = (value: bigint, { places = 0 }: Meaning): string => {
   const [seconds, parts] = parted(value, places);
-  if (seconds < 0 || seconds > DAY_SECONDS) return String(value);
+  if (value < 0n || value > BigInt(DAY_SECONDS) * 10n ** BigInt(places)) return String(value);
   const two = (part: number): string => String(Math.floor(part)).padStart(2, '0');
   return `${two(seconds / 3600)}:${two((seconds / 60) % 60)}:${two(seconds % 60)}${parts}`;
 };
@@ -69,7 +69,7 @@ const dayOf = (days: number): string =>
     : isoOf(days * DAY_SECONDS).slice(0, -9);
 
 const decimalOf = (value: bigint, { places = 0 }: Meaning): string => {
-  if (!(places > 0 && places <= MOST_PLACES)) return String(value);
+  if (places === 0) return String(value);
   const digits = String(value < 0n ? -value : value).padStart(places + 1, '0');
   return `${value < 0n ? '-' : ''}${digits.slice(0, -places)}.${digits.slice(-places)}`;
 };
@@ -149,7 +149,7 @@ const bytesOf = (t: LookTranslator, bytes: Bytes, meaning: Meaning | undefined):
     const value = cut(letters, MOST_TEXT);
     return cellOf(t, { value, size, isCut: size > 4 * MOST_TEXT || value !== letters });
   }
-  if (meaning?.is === 'decimal' && size <= MOST_DECIMAL) {
+  if (meaning?.is === 'decimal' && size > 0 && size <= MOST_DECIMAL) {
     return number(decimalOf(bigOf(bytes), meaning));
   }
   if (meaning?.is === 'uuid' && size === 16) return { text: uuidOf(bytes) };

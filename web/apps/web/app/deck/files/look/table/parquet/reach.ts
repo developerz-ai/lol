@@ -86,8 +86,12 @@ export class Reach {
     const kept = this.#kept + size;
     if (size > MOST_PAGE || kept > MOST_KEPT) throw because('tooBig', { most: '64 MB' });
     this.#kept = kept;
+    if (codec === PLAIN) {
+      if (packed.length !== size) throw because('broken');
+      return packed;
+    }
     // Of nothing at all some write nothing, which is no way to pack it.
-    if (codec === PLAIN || size === 0) return packed;
+    if (size === 0) return new Uint8Array(0);
     const format = FORMATS[codec];
     if (format === undefined) return unsnapped(packed, size);
     // Of a gzip there can be several, one behind the other.
@@ -95,10 +99,12 @@ export class Reach {
     const once = (async function* () {
       yield packed;
     })();
-    const tape = new PackedTape(once, { format: format as CompressionFormat, most: size, signal });
+    // One more than there should be, to see that there is none.
+    const most = size + 1;
+    const tape = new PackedTape(once, { format: format as CompressionFormat, most, signal });
     try {
-      const bytes = await still(tape.take(size));
-      if (bytes.length < size) throw because('broken');
+      const bytes = await still(tape.take(most));
+      if (bytes.length !== size) throw because('broken');
       return bytes;
     } finally {
       this.went(tape.members * LEAST_STREAM);

@@ -28,10 +28,13 @@ const isLocked = async (source: Source): Promise<boolean> => {
 
 /** What all sheets of an OpenDocument file stand in, or all of one that is locked. */
 const OPEN: readonly string[] = ['content.xml', 'encrypted-package'];
+/** Where each file of Excel begins, whatever its other parts are called: ECMA-376 part 2, 6.5. */
+const PACKAGE = /^[\\/]?_rels[\\/]\.rels$/;
 
 const zippedBook = async (stage: Stage): Promise<Book> => {
   const zip = await stage.still(openZip(stage.source));
-  return zip.entries.some(({ name }) => OPEN.includes(name))
+  const names = zip.entries.map(({ name }) => name);
+  return names.some((name) => OPEN.includes(name)) && !names.some((name) => PACKAGE.test(name))
     ? (await import('./ods')).odsBook(stage, zip)
     : (await import('./xlsx')).xlsxBook(stage, zip);
 };
