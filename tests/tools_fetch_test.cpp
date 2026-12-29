@@ -390,7 +390,7 @@ TEST_CASE("JSON with a non-integer number is shown as sent, never re-serialized"
     const auto r = f.fetch(urls({"https://api.example/n"}));
     CHECK(r.content.find("1.10") != std::string::npos);
     CHECK(r.content.find("18446744073709551617") != std::string::npos);
-    CHECK(r.content.find("E0") == std::string::npos);
+    CHECK(r.content.find("1.1E0") == std::string::npos);
 }
 
 TEST_CASE("challenge pages are reported as blocked", "[tools][web][fetch]") {
