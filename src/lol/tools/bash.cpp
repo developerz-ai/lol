@@ -580,8 +580,8 @@ asio::awaitable<Front> wait_in_front(std::shared_ptr<Job> job, const Ctx& ctx, b
     std::uint64_t before = 0;
     for (;;) {
         const auto left = std::chrono::ceil<milliseconds>(until - std::chrono::steady_clock::now());
-        auto waited = co_await job->wait_for(watch ? std::min(left, svc.bash.server_check) : left,
-                                             user.waiting);
+        const auto limit = watch ? std::min(left, svc.bash.server_check) : left;
+        auto waited = co_await job->wait_for(limit, user.waiting);
         if (waited.called_off) {
             waited = co_await job->wait_for(svc.bash.line_grace);
             if (!waited.settled && !waited.matched && !user.waiting()) {

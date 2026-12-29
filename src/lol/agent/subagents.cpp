@@ -1519,7 +1519,8 @@ Hive::run_member(std::shared_ptr<Member> member, std::unique_ptr<Turn> turn, std
     }
     // A stop ends its wait; one just as its turn came counts too: its files may be another's by
     // now.
-    if (!co_await turn->comes(member->leave_line.slot()) || dropped()) {
+    const bool came = co_await turn->comes(member->leave_line.slot());
+    if (!came || dropped()) {
         co_return not_started(kDropped);
     }
 

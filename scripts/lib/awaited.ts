@@ -3,110 +3,209 @@
 // 1. No structured binding is made of a co_await in one statement. GCC 15 and the first 16 (Alpine's
 //    GCC 15 builds the release) destroy a value that was never made when the awaited work throws, or
 //    the coroutine is destroyed while it waits. First the value, then its names, is right everywhere.
-// 2. No co_await stands behind a `?`, `&&` or `||` but in the condition of an `if` or as the first
-//    value of a variable. Elsewhere (an assignment, an argument, a loop's condition, a co_return)
-//    every GCC up to 16.2 runs it first and asks the condition then, at every -O.
+// 2. In a full expression with a co_await, what a `?`, `&&` or `||` guards is a name, a member or a
+//    literal. GCC 13 to 16 make any other value of the expression first, a co_await's like that of
+//    `p->name() + "x"`, and ask the condition then, at every -O. What is guarded may hold a co_await,
+//    and make values, only where GCC turns the condition into statements: in `if (a && co_await b())`,
+//    `const bool x = a && co_await b();` and `const auto x = a ? co_await b() : c;`, for the
+//    variable's own type may need one more value (`const std::optional<T> x = a ? co_await b() : c;`).
 
 /** What joins a line to the next, before anything else is read: C++23 lets blanks follow it. */
 const SPLICE = /\\[^\S\n]*\n/g;
 
-/** Comments, then raw strings, strings and characters; 1'000 is a number. */
+/** Directives but for a macro's text; comments, then raw strings, strings and characters; 1'000 is a
+ * number. */
 const NOT_CODE =
-  /\/\/[^\n]*|\/\*[\s\S]*?\*\/|(?<!\w)(?:u8|[uUL])?R"([^()\\\s]{0,16})\([\s\S]*?\)\1"|"(?:\\.|[^"\\\n])*"|(?<![\da-fA-F])'(?:\\.|[^'\\\n])*'/g;
+  /^[^\S\n]*#(?![^\S\n]*define\b)[^\n]*|\/\/[^\n]*|\/\*[\s\S]*?\*\/|(?<!\w)(?:u8|[uUL])?R"([^()\\\s]{0,16})\([\s\S]*?\)\1"|"(?:\\.|[^"\\\n])*"|(?<![\da-fA-F])'(?:\\.|[^'\\\n])*'/gm;
 
 /** As long as it was, with its line ends: what follows keeps its place and its line. */
 const blank = (found: string): string => found.replace(/[^\n]/g, ' ');
 
-/** Up to where the value of a structured binding begins: `auto const& [a, b] =`, `{` or `(`. */
-const BINDING =
-  /\bauto(?:\s+(?:const|volatile))*\s*&{0,2}\s*\[(?:\[\[[^\]]*\]\]|[^\]])*\]\s*(?=[={(])/g;
+/** A full expression, or what stands in one bracket of it. */
+interface Level {
+  /** The bracket, with the word before it: `if(`, `take(`, `[`; `{` for a block's statement. */
+  readonly bracket: string;
+  /** Where its text begins in the code. */
+  readonly at: number;
+  /** As in the code, but the brackets in it hold nothing, save the word co_await where one stands
+   * in them. */
+  text: string;
+  /** Whether a co_await stands in it. */
+  waits: boolean;
+  /** All levels of the full expression, the outermost first. */
+  readonly whole: Level[];
+}
 
-const TOKEN = /[;{}]|\bco_await\b/g;
+const MARK = /[;()[\]{}]|\bco_await\b/g;
+/** The brackets that hold full expressions of their own, as a block does. */
+const CONTROL = /^(?:if|constexpr|while|for|switch)\($/;
+/** The formatter sets a blank before a block's brace, and before a value's only after these. */
+const VALUE = /(?:[=,]|\b(?:co_)?return)$/;
+/** After a block's brace; after a lambda's the line goes on, or an operator. */
+const NEXT_STATEMENT = /[^\S\n]*\n\s*[\w*(~]/y;
 
-/** Whether the value that begins at `from` waits, itself and not in the body of a lambda. */
-function awaits(code: string, from: number): boolean {
-  let block = { awaits: false, statements: false };
-  const outer: (typeof block)[] = [];
-  TOKEN.lastIndex = from;
-  for (let token = TOKEN.exec(code); token !== null; token = TOKEN.exec(code)) {
-    if (token[0] === 'co_await') block.awaits = true;
-    else if (token[0] === '{') {
-      outer.push(block);
-      block = { awaits: false, statements: false };
+/** Each full expression that waits; a lambda's statements apart from the one it stands in. */
+function expressions(code: string): Level[][] {
+  const out: Level[][] = [];
+  const start = (bracket: string, at: number, whole: Level[] = []): Level => {
+    const level = { bracket, at, text: '', waits: false, whole };
+    if (whole.push(level) === 1) out.push(whole);
+    return level;
+  };
+  let level = start('{', 0);
+  const outer: Level[] = [];
+  for (const { 0: mark, index } of code.matchAll(MARK)) {
+    level.text += code.slice(level.at + level.text.length, index);
+    if (mark === 'co_await') {
+      level.waits = true;
+    } else if (mark === ';') {
+      level = start(level.bracket, index + 1);
+    } else if ('([{'.includes(mark)) {
+      const { at, whole, bracket } = level;
+      const ahead = code.slice(Math.max(at, index - 80), index);
+      const before = ahead.trimEnd();
+      const word = /\w*$/.exec(before)?.[0] ?? '';
+      const named = `${word === '' && bracket === 'co_await(' ? 'co_await' : word}${mark}`;
+      const isBlock =
+        mark === '{' && (before === '' ? bracket === '{' : before !== ahead && !VALUE.test(before));
+      outer.push(level);
+      level = isBlock
+        ? start('{', index + 1)
+        : start(named, index + 1, CONTROL.test(named) ? undefined : whole);
     } else {
-      const around = token[0] === '}' ? outer.pop() : undefined;
-      if (around === undefined) {
-        if (outer.length === 0) return block.awaits; // the end of the statement
-        block.statements = true;
-      } else {
-        // Braces with a statement in them are a lambda's body; without one, a value's.
-        if (block.awaits && !block.statements) around.awaits = true;
-        block = around;
-      }
-    }
-  }
-  return block.awaits;
-}
-
-interface Place {
-  /** `if`, `while`, a function's name …: the word before the bracket it stands in; '' for none. */
-  readonly head: string;
-  /** What stands before it on this level, from the bracket or the statement's begin. */
-  readonly before: string;
-}
-
-/** The brackets around the place `at`, from the inside out, to the begin of its statement. */
-function around(code: string, at: number): Place[] {
-  const out: Place[] = [];
-  let level = ''; // read backwards
-  let isPast = false; // of a `;`: another statement, or an earlier part of an `if (…; …)`
-  let depth = 0;
-  for (let i = at - 1; i >= 0; i--) {
-    const c = code[i] ?? '';
-    if (')]}'.includes(c)) {
-      // A block's end is a statement's begin; a value's braces go on in the line, or with an operator.
-      if (c === '}' && depth === 0 && /^\s*\n\s*[\w*(~]/.test(code.slice(i + 1, i + 200))) break;
-      depth++;
-    } else if ('([{'.includes(c)) {
-      if (depth > 0) {
-        depth--;
-      } else {
-        const ahead = code.slice(Math.max(0, i - 80), i);
-        // The formatter sets a blank before a block's brace, and before a value's only after these.
-        if (c === '{' && /\s$/.test(ahead) && !/(?:[=,(]|\breturn)\s+$/.test(ahead)) break;
-        out.push({ head: /\w*(?=\s*$)/.exec(ahead)?.[0] ?? '', before: level });
-        level = '';
-        isPast = false;
+      const inner = level;
+      level = outer.pop() ?? start('{', index + 1);
+      NEXT_STATEMENT.lastIndex = index + 1;
+      if (mark === '}' && level.bracket === '{' && NEXT_STATEMENT.test(code)) {
+        level = start('{', index + 1);
         continue;
       }
+      const waits = inner.waits && inner.whole === level.whole;
+      level.waits ||= waits;
+      level.text += `${code[level.at + level.text.length] ?? ''}${waits ? 'co_await' : ''}`;
+      level.text = `${level.text.padEnd(index - level.at)}${mark}`;
     }
-    if (c === ';' && depth === 0) isPast = true;
-    else if (depth === 0 && !isPast) level = c + level;
   }
-  out.push({ head: '', before: level });
-  return out;
+  level.text += code.slice(level.at + level.text.length);
+  return out.filter(([outermost]) => outermost?.waits);
 }
 
-/** `?`, `&&` or `||` between two values: the formatter sets no blank before the `&&` of a type. */
-const CONDITION = /\?|\s(?:&&|\|\|)(?=\s)/;
-/** `const auto x = `, `S x = `: a type, a name. */
-const FIRST_VALUE =
-  /^\s*(?!(?:else|return|co_return|co_yield|case|throw)\b)(?:[\w:]+(?:<[^;]*>)?[\s&*]+)+\w+\s*=[^=]/;
+const AWAITS = /\bco_await\b/;
+/** `auto const& [a, b] =`, `{` or `(`, its names blank. */
+const BINDING = /\bauto(?:\s+(?:const|volatile))*\s*&{0,2}\s*\[\s*\]\s*[={(]/;
+/** `const auto x =`, `bool x =`: a new variable, its type in group 1. */
+const NEW_VALUE = /^\s*(?:const\s+)?(auto|bool)\s+(?:const\s+)?\w+\s*=(?!=)/;
+const ASSIGNS = /[^=!<>]=(?!=)/g;
+/** `x`, `!a.b`, `&x->y`, `'c'`, `"text"`: nothing is made for it. */
+const PLAIN = /^\s*[!*&~-]*(?:[\w.:']|->)*\s*$/;
+/** `?`, its `:`, `&&` and `||`: the formatter sets no blank before the `&&` of a type. */
+const CONDITION = /\?|(?<!:):(?!:)|(?<=\s)(?:&&|\|\|)(?=\s)/g;
 
-function isEager(code: string, at: number): boolean {
-  return around(code, at).some(
-    ({ head, before }) =>
-      CONDITION.test(before) &&
-      head !== 'if' &&
-      head !== 'constexpr' &&
-      !(head === '' && FIRST_VALUE.test(before)),
+interface Condition {
+  readonly mark: '?' | '&&' | '||';
+  /** What is asked, and what that guards: one part, or the two of a `?`. */
+  readonly asked: string;
+  readonly guarded: readonly string[];
+}
+
+/** The outermost condition in `text`. */
+function outermost(text: string): Condition | undefined {
+  const marks = [...text.matchAll(CONDITION)].map(({ 0: mark, index }) => ({ mark, index }));
+  type Mark = (typeof marks)[number] | undefined;
+  const between = (after: Mark, until?: Mark): string =>
+    text.slice(after === undefined ? 0 : after.index + after.mark.length, until?.index);
+  const first = marks.findIndex(({ mark }) => mark === '?');
+  if (first >= 0) {
+    let open = 0;
+    const colon = marks.find(({ mark }, i) => {
+      if (i >= first && mark === '?') open++;
+      return i > first && mark === ':' && --open === 0;
+    });
+    const question = marks[first];
+    // Without its `:` a comma has cut it, a template's: then it is not plain.
+    const guarded =
+      colon === undefined ? [`${between(question)}()`] : [between(question, colon), between(colon)];
+    return { mark: '?', asked: between(undefined, question), guarded };
+  }
+  for (const mark of ['||', '&&'] as const) {
+    const last = marks.findLast((one) => one.mark === mark);
+    if (last !== undefined)
+      return { mark, asked: between(undefined, last), guarded: [between(last)] };
+  }
+  return undefined;
+}
+
+/**
+ * Whether GCC asks each condition in `text` before it makes what that guards. `becomes`: what the
+ * whole of it is turned into statements for, a new `auto` or a truth value; undefined when it is not.
+ */
+function isAsked(text: string, becomes?: 'auto' | 'bool'): boolean {
+  const condition = outermost(text);
+  if (condition === undefined) return true;
+  const { mark, asked, guarded } = condition;
+  const waiting = guarded.filter((part) => AWAITS.test(part));
+  if (waiting.length === 0)
+    return (
+      isAsked(asked) &&
+      guarded.every((part) => part.split(CONDITION).every((one) => PLAIN.test(one)))
+    );
+  // `a && b && c` is asked link by link, `a || b || c` is not.
+  if (mark !== '?')
+    return (
+      becomes !== undefined &&
+      isAsked(asked, mark === '&&' ? becomes : undefined) &&
+      isAsked(guarded[0] ?? '', 'bool')
+    );
+  // The part that waits is a value: a name's, as `*co_await b()`, is copied, and that is too late.
+  return (
+    becomes === 'auto' &&
+    !AWAITS.test(asked) &&
+    [asked, ...guarded].every((part) => waiting.includes(part) || isAsked(part)) &&
+    waiting.every(
+      (part) => isAsked(part, 'bool') && /(?:^\s*co_await\b|\s(?:&&|\|\|)\s)[^?]*$/.test(part),
+    )
   );
 }
 
 const BOUND =
   'GCC 15 miscompiles `auto [a, b] = co_await …`: write `auto awaited = co_await …; auto& [a, b] = awaited;`';
 const EAGER =
-  'GCC runs this co_await whatever its condition says: write an `if`, or make it the first value of a variable';
+  'GCC may ask this condition too late, beside a co_await: take it into a variable before the statement';
+
+interface Finding {
+  readonly index: number;
+  readonly why: string;
+}
+
+/** What is wrong in a full expression that holds a co_await: at most one finding of each rule. */
+function wrongIn(whole: readonly Level[]): Finding[] {
+  const out: Finding[] = [];
+  for (const { at, text } of whole) {
+    const binding = BINDING.exec(text);
+    if (binding !== null && AWAITS.test(text.slice(binding.index)))
+      out.push({ index: at + binding.index, why: BOUND });
+  }
+  for (const { at, bracket, text } of whole) {
+    const assigns = text.match(ASSIGNS)?.length ?? 0;
+    const becomes =
+      assigns === 1 && ['{', 'if('].includes(bracket)
+        ? (NEW_VALUE.exec(text)?.[1] as 'auto' | 'bool' | undefined)
+        : assigns === 0 && bracket === 'if('
+          ? 'bool'
+          : undefined;
+    // Asio's `co_await (a() || b())` is a call of its operators, and guards nothing.
+    const values = bracket === 'co_await(' ? text.replace(/&&|\|\|/g, ',,') : text;
+    let from = 0;
+    for (const value of values.split(',')) {
+      if (!isAsked(value, becomes)) {
+        out.push({ index: at + from + value.search(/\?|\s&&\s|\s\|\|\s/), why: EAGER });
+        return out;
+      }
+      from += value.length + 1;
+    }
+  }
+  return out;
+}
 
 /** One `file:line: what to write` per co_await that GCC compiles wrong, sorted by file. */
 export function wrongAwaits(sources: ReadonlyMap<string, string>): string[] {
@@ -115,14 +214,9 @@ export function wrongAwaits(sources: ReadonlyMap<string, string>): string[] {
     if (!text.includes('co_')) continue;
     const pieces = text.split(SPLICE);
     const code = pieces.join('').replace(NOT_CODE, blank);
-    const found = [
-      ...[...code.matchAll(BINDING)]
-        .filter(({ 0: head, index }) => awaits(code, index + head.length))
-        .map(({ index }) => ({ index, why: BOUND })),
-      ...[...code.matchAll(/\bco_await\b/g)]
-        .filter(({ index }) => isEager(code, index))
-        .map(({ index }) => ({ index, why: EAGER })),
-    ].sort((a, b) => a.index - b.index);
+    const found = expressions(code)
+      .flatMap(wrongIn)
+      .sort((a, b) => a.index - b.index);
     // The line of a place: the line ends before it, those of joined lines too.
     let line = 1;
     let counted = 0;

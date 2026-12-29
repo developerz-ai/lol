@@ -1636,17 +1636,19 @@ asio::awaitable<Agent::Asked> Agent::ask_model(provider::Request& req) {
             ++model_index_;
         }
     };
+    const std::size_t content_failover =
+        spec_.content_failover > offset ? spec_.content_failover - offset : 0;
     try {
-        out.reply = co_await asio::co_spawn(
-            strand_,
-            stream_through(services_.model,
-                           req,
-                           sink,
-                           std::move(models),
-                           &out.model,
-                           switched,
-                           spec_.content_failover > offset ? spec_.content_failover - offset : 0),
-            asio::bind_cancellation_slot(sig->slot(), asio::use_awaitable));
+        out.reply =
+            co_await asio::co_spawn(strand_,
+                                    stream_through(services_.model,
+                                                   req,
+                                                   sink,
+                                                   std::move(models),
+                                                   &out.model,
+                                                   switched,
+                                                   content_failover),
+                                    asio::bind_cancellation_slot(sig->slot(), asio::use_awaitable));
     } catch (const std::exception& e) {
         out.threw = e.what(); // Esc aborts the stream by throwing operation_aborted
     }
