@@ -34,11 +34,11 @@ plain() { local type blob; read -r type blob _ <<<"$1"; echo "$type $blob"; }
 
 # One at a time: a machine that is on the list under two names gets a new key from both at once. The
 # setup brings flock where it is missing; until then a key may stand there twice.
-alone() { exec 9<~/.ssh && { ! command -v flock >/dev/null || flock -w 10 9; }; }
+alone() { exec 9<"${f%/*}" && { ! command -v flock >/dev/null || flock -w 10 9; }; }
 
 case $1 in
 trust)
-  mkdir -p ~/.ssh && alone || exit 1
+  mkdir -p "${f%/*}" && alone || exit 1
   [[ -e $f ]] || : >"$f" || exit 1
   [[ -z $(lines_of "$(plain "$2")" <"$f") ]] || exit 0
   # The last line may have no end, and two keys in one line are none.
