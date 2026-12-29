@@ -23,7 +23,9 @@
 #include <cstdint>
 #include <filesystem>
 #include <format>
+#include <functional>
 #include <iterator>
+#include <map>
 #include <optional>
 #include <set>
 #include <string>
@@ -79,19 +81,79 @@ private:
     std::set<std::string> seen_;
 };
 
-// The first literal of each statement that src/lol/store has: one that starts with a verb and goes
-// on from no other literal.
-std::vector<std::string> written() {
-    std::vector<std::string> out;
+using Macros = std::map<std::string, std::string, std::less<>>;
+
+// A statement as the source has it.
+struct Written {
+    std::vector<std::string> pieces{""}; // a macro that takes arguments stands between two
+    bool whole = false;                  // the last piece is the statement's end
+
+    [[nodiscard]] bool ran_as(std::string_view sql) const {
+        for (const auto& piece : pieces) {
+            const auto at = sql.find(piece);
+            if (at == std::string_view::npos) {
+                return false;
+            }
+            sql.remove_prefix(at + piece.size());
+        }
+        return !whole || sql.empty();
+    }
+};
+
+// The literals from `at` on, joined, with what the macros between them stand for.
+Written read_sql(std::string_view text, std::size_t at, const Macros& macros) {
+    Written out;
+    while ((at = text.find_first_not_of(" \\\n", at)) != std::string_view::npos) {
+        if (text[at] == '"') {
+            const auto close = text.find('"', at + 1);
+            out.pieces.back() += text.substr(at + 1, close - at - 1);
+            at = close + 1;
+            continue;
+        }
+        const auto end = text.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZ_", at);
+        const auto name = text.substr(at, end - at);
+        if (!name.starts_with("LOL_")) {
+            out.whole = !out.pieces.back().empty() && std::string_view{");,:"}.contains(text[at]);
+            break;
+        }
+        if (const auto macro = macros.find(name); macro != macros.end()) {
+            out.pieces.back() += macro->second;
+        } else {
+            out.pieces.emplace_back();
+        }
+        at = end;
+    }
+    return out;
+}
+
+// Each statement that src/lol/store has: it starts with a verb and goes on from no other literal.
+std::vector<Written> written() {
+    std::vector<std::string> sources;
     for (const auto& file : std::filesystem::directory_iterator(
              std::filesystem::path{LOL_SOURCE_DIR} / "src" / "lol" / "store")) {
-        const auto text = read_file(file.path());
+        sources.push_back(read_file(file.path()));
+    }
+    Macros macros;
+    constexpr std::string_view kDefine = "#define ";
+    for (int pass = 0; pass < 2; ++pass) { // one may be made of others
+        for (const std::string_view text : sources) {
+            for (auto at = text.find(kDefine); at != text.npos; at = text.find(kDefine, at + 1)) {
+                const auto from = at + kDefine.size();
+                const auto end = text.find_first_of(" (\n", from);
+                if (const auto body = read_sql(text, end, macros);
+                    body.pieces.size() == 1 && !body.pieces[0].empty()) {
+                    macros[std::string{text.substr(from, end - from)}] = body.pieces[0];
+                }
+            }
+        }
+    }
+    std::vector<Written> out;
+    for (const std::string_view text : sources) {
         for (const auto verb : kVerbs) {
             const auto start = std::format("\"{} ", verb);
-            for (auto at = text.find(start); at != std::string::npos;
-                 at = text.find(start, at + 1)) {
+            for (auto at = text.find(start); at != text.npos; at = text.find(start, at + 1)) {
                 if (text[text.find_last_not_of(" \\\n", at - 1)] != '"') {
-                    out.push_back(text.substr(at + 1, text.find('"', at + 1) - at - 1));
+                    out.push_back(read_sql(text, at, macros));
                 }
             }
         }
@@ -163,6 +225,7 @@ void a_day(Db& db, const FakeClock& clock, const Paths& paths, std::int64_t old)
     REQUIRE(sessions::set_title(db, id, "t"));
     REQUIRE(sessions::set_model(db, id, "m", "[]"));
     REQUIRE(sessions::set_place(db, id, "/r1", "main"));
+    REQUIRE(sessions::get(db, id));
     REQUIRE(sessions::secret(db, id));
     REQUIRE(sessions::latest(db, "/r1", 1));
     REQUIRE(sessions::latest(db, "/r1"));
@@ -259,14 +322,15 @@ TEST_CASE("scale: no statement of the store reads a whole table", "[store]") {
         CHECK(whole_reads(window, sql) == std::vector<std::string>{});
     }
     // And those are all there are. A new one: have a_day() run it.
-    for (const auto& sql : written()) {
-        INFO(sql);
-        CHECK(
-            (std::ranges::any_of(statements, [&](const auto& ran) { return ran.contains(sql); }) ||
-             sql == "SELECT count(*) FROM sqlite_master" || // Db::open_to_read, no table of ours
-             // Only for a damaged lol.db (tests/store_property_test.cpp); by the same index as
-             // the messages themselves.
-             sql == "SELECT id, seq FROM messages WHERE session_id = ? ORDER BY seq"));
+    for (const auto& statement : written()) {
+        CAPTURE(statement.pieces, statement.whole);
+        const auto& sql = statement.pieces[0];
+        CHECK((std::ranges::any_of(statements,
+                                   [&](const auto& ran) { return statement.ran_as(ran); }) ||
+               sql == "SELECT count(*) FROM sqlite_master" || // Db::open_to_read, no table of ours
+               // Only for a damaged lol.db (tests/store_property_test.cpp); by the same index as
+               // the messages themselves.
+               sql == "SELECT id, seq FROM messages WHERE session_id = ? ORDER BY seq"));
     }
 }
 

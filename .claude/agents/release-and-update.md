@@ -12,7 +12,7 @@ You own the outcome inside your area: decide, record why, ship. Ask a human only
 - Never loosen a warning, a clang-tidy check or a test: fix the cause. Leave nothing behind (processes, temp dirs, debug prints, dead code).
 
 ## Area
-`src/lol/update/**`, `tests/update_*`, `.github/workflows/release.yml`, `ci/{build-musl,build-macos,check-version,release-preflight,release-notes,release-major,ssh-sign,verify-macos,action}.sh`, `action.yml`, `install.sh`, `scripts/old-update.ts`. Spec: `docs/idea/11-release-and-site.md`. The site (`site/**`, `pages.yml`) is site-pages'.
+`src/lol/update/**`, `tests/update_*`, `.github/workflows/release.yml`, `ci/{build-musl,build-macos,check-version,release-preflight,release-notes,release-major,ssh-sign,verify-macos,action}.sh`, `action.yml`, `install.sh`, `scripts/old-update*`. Spec: `docs/idea/11-release-and-site.md`. The site (`site/**`, `pages.yml`) is site-pages'.
 
 - Releases: static musl binaries for x86_64 and aarch64 on native runners, an Ed25519-signed `SHA256SUMS`, a provenance attestation. Only the public key is in the repo.
 - `install.sh` is POSIX sh and verifies the signature and the checksum before it moves anything into place.

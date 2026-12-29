@@ -31,7 +31,7 @@ docs/plans/<YYYY>/<MM>/<DD>/<1NN>-<slug>/
 5. Preflight + decisions: check and fix what the work needs (toolchain, vcpkg deps, `gh auth status`, green `main`); decide every open question with a one-line why. Both go in `overview.md`.
 6. **Write the strategy.** As few, big PRs as the work allows (each costs a full CI run and a review round): cut only where one side ships without the other. One `<NN>-<name>.md` per PR: aim · strategy (how to go about it, in what order, what to be careful of; not the solution, which belongs to the seat that reads the code) · waves · **seat table** (seat | owns: an exclusive file set | findings file | strategy in a line | model: `cheap` for most seats, `strong` for a hard one, or one the user named) · gate · done when.
 7. Write `status.yml`: `plan, title, status, created_by, worked_by, owner, percent, current_focus, slices, prs, evidence, works, tried_failed, deviations, next_step, last_updated`.
-8. Add a line to `docs/README.md` § Plans. Land the plan as its own docs-only PR.
+8. Land the plan as its own docs-only PR. No index lists it: `status.yml` says how far it is.
 
 ## Rules
 

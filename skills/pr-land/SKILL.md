@@ -5,7 +5,7 @@ description: Take a PR, or a stack of them, from open to merged. Use for "merge 
 The loop: wait for CI → fix → reply short and resolve → wait again → merge → update the PRs stacked on it. Merge only when CI is green, every thread is answered and resolved, and what a person wrote outside threads has its answer. An open thread blocks the merge; for such a comment it only shows it once and then goes through, so that check is yours.
 
 1. `pr {}` → the verdict on the current branch's PR. Another PR → pass its `pr` here and in every call below, the merge included, or you wait on one PR and merge another. Pending → `pr {action:"wait"}`.
-2. `failing` → `pr {action:"logs"}`, fix the cause on the branch, push, wait again. lol has already re-run by itself what never ran, hit an outage, or failed without naming a file of yours; what is red after that is real.
+2. `failing` → wait if the status says so (jobs run again), else `pr {action:"logs"}`, fix the cause on the branch, push, wait again. lol has already re-run by itself what never ran, hit an outage, or failed without naming a file of yours; what is red after that is real.
    `stalled` → a check never started or never ends: find out why (`gh run view`), fix it if it is the repo's workflow, else report the PR as open with the name of the check. Never cancel a run that waits for an approval: it may be the owner's deployment.
 3. Behind base: merge the base branch in. Never force-push or rebase a shared branch: it rewrites commits others hold.
 4. `threads` → `pr {action:"threads"}`.

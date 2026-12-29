@@ -362,8 +362,9 @@ TEST_CASE("embed: no skill says other than the rest of what the model reads", "[
     // `Ran: bin/check` of a worker is not accepted: a redirected line backs no claim.
     CHECK_FALSE(skill("verify").contains(".log"));
     // The status itself says what to do beside a re-run: wait, or fix what the change can have
-    // caused (tools/forge/status.cpp).
+    // caused (tools/forge/status.cpp). `failing` alone does not send anyone to fix.
     CHECK_FALSE(skill("pr-land").contains("before you change anything"));
+    CHECK(skill("pr-land").contains("`failing` → wait if the status says so"));
     // Reviewers are staffed by lol, of another family than the author (agent/staff.cpp).
     CHECK_FALSE(skill("review").contains("different model"));
 }
