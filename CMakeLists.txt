@@ -86,10 +86,13 @@ if(LOL_SANITIZE)
   # (canary_assertions_fail proves it).
   target_compile_definitions(lol_options INTERFACE _GLIBCXX_ASSERTIONS)
   # GCC + TSan only: -Wnull-dereference fires in shared_ptr::get inlined from
-  # asio::operator==(strand, strand) (a pointer Asio has checked). The GCC ASan build compiles the
-  # same sources at the same -O2 with the warning as an error, so lol's own code stays covered.
+  # asio::operator==(strand, strand) (a pointer Asio has checked). GCC 16 adds two: -Warray-bounds
+  # takes resize(min(size, 3)) for one that grows, and a shared_ptr's object for another type's;
+  # -Wdangling-pointer a temporary of a `?:` for one used after its line. The GCC ASan build compiles
+  # the same sources at the same -O2 with all three as errors, so lol's own code stays covered.
   if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND LOL_SANITIZE MATCHES "thread")
-    target_compile_options(lol_options INTERFACE -Wno-null-dereference)
+    target_compile_options(lol_options INTERFACE
+      -Wno-null-dereference -Wno-array-bounds -Wno-dangling-pointer)
   endif()
   if(LOL_SANITIZE MATCHES "thread")
     # Once per executable: in an object library too, its symbol would be there twice.
