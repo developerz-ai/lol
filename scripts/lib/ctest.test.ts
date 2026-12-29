@@ -2,6 +2,7 @@ import { describe, expect, test } from 'bun:test';
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { bareBox } from './bare-box';
 import {
   caseNames,
   casesIn,
@@ -245,12 +246,14 @@ test('a red case is rerun alone: "passes alone: flaky" or "fails alone too", and
       env: { LOL_LOGS: logs },
       write: (t) => out.push(t),
     });
-    const got = await ctestStep(steps, run, logs, 'asan', 'asan tests', [
-      'ctest',
-      '--preset',
-      'asan',
-    ]).catch((e: unknown) => e);
+    const argv = ['ctest', '--preset', 'asan'];
+    const got = await ctestStep(steps, run, logs, 'asan', 'asan tests', argv, {
+      bareBox: true,
+    }).catch((e: unknown) => e);
     expect((got as ScriptExit).code).toBe(1);
+    // In the step's conditions too: else what fails for them alone would be called flaky.
+    const box = bareBox([]);
+    expect(calls.map((c) => c.slice(c.indexOf('sh'), c.indexOf('ctest')))).toEqual([box, box, box]);
     const reruns = calls.filter((c) => c.includes('-R')).map((c) => c.at(-1));
     expect(reruns).toEqual(['^tools: bash \\[prints\\] its pid$', '^net: a timeout$']);
     const text = out.join('');

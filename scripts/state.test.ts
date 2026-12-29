@@ -7,7 +7,17 @@ import { dirname, join } from 'node:path';
 import type { Runner } from './lib/exec';
 import { type FakeReply, fakeRunner, line } from './lib/fake-runner';
 import { Gh, type RunRow } from './lib/gh';
-import { type Answer, ago, type Deps, flaky, gated, RedJobs, redAttempts, state } from './state';
+import {
+  type Answer,
+  ago,
+  type Deps,
+  flaky,
+  gated,
+  passedSince,
+  RedJobs,
+  redAttempts,
+  state,
+} from './state';
 
 const NOW = Date.parse('2026-12-28T04:00:00Z');
 const hoursAgo = (h: number): string => new Date(NOW - h * 3_600_000).toISOString();
@@ -392,6 +402,29 @@ describe('red now and then', () => {
         at(row('8'), 'a: twice, lo ng'),
       ),
     ).toEqual(['2x a: twice, long 7', '1x once 5']);
+  });
+
+  // Failure first: six tests of macOS, all red in runs before the commit that mended them, stood there
+  // for a day of green nights.
+  test('not one that passed three full runs of other commits since', () => {
+    const [last] = flaky([at(row('5', { event: 'push', branch: 'main', at: hoursAgo(9) }), 'x')]);
+    const full = { event: 'workflow_dispatch', branch: 'main', head: sha('c'), at: hoursAgo(4) };
+    const passed = (...third: Partial<RunRow>[]): boolean =>
+      last !== undefined &&
+      passedSince(last, [
+        row('6', { ...full, event: 'schedule' }),
+        row('7', full),
+        ...third.map((over) => row('8', { ...full, ...over })),
+      ]);
+    expect([passed(), passed({})]).toEqual([false, true]);
+    for (const none of [
+      { head: sha('b') }, // the commit it was red on
+      { at: hoursAgo(10) },
+      { conclusion: 'failure' },
+      { event: 'push' }, // took a verdict
+      { event: 'pull_request' },
+    ])
+      expect({ none, passed: passed(none) }).toEqual({ none, passed: false });
   });
 
   test('the attempts to read: a red end, and each one that was run again', () => {

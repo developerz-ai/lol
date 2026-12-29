@@ -35,9 +35,10 @@ Where the project stands, on one screen; a line that asks for work ends with the
   web      the build https://lol.developerz.ai runs, against the last commit that changed web/
   relay    what $LOL_RELAY_HEALTH answers, the URL of a relay's /healthz; left out without it
   flaky    tests that were red on main, on two branches, or on a commit that then passed, in the
-           last 60 runs of ci. "test file changed after that run was made: <sha>" is what the local
-           clone says of main: a run tests what main was when it was made, also when it is run again.
-           That commit may have mended the test, or not; without it nothing is known
+           last 60 runs of ci, but for those that passed 3 full runs since (the nightly, main's by
+           hand) on other commits. "test file changed after that run was made: <sha>" is what the
+           local clone says of main: a run tests what main was when it was made, also when it is run
+           again. That commit may have mended the test, or not; without it nothing is known
 It changes nothing and judges nothing. What does not answer within 20 s is one line that says so.
 What the logs of finished runs said is kept in tmp/lol/state/, so only the first call reads them.
 
@@ -51,6 +52,8 @@ const BUDGET_MS = 20_000;
 const CALLS = 10;
 /** Runs of ci that are searched for tests red now and then. */
 const WINDOW = 60;
+/** Green runs of every job since a test was last red, on other commits, that end its flakiness. */
+const PASSES = 3;
 /** Lines a part shows at most; the rest is a number. */
 const SHOWN = 10;
 const HOUR = 3_600_000;
@@ -248,6 +251,17 @@ export function flaky(reds: readonly Red[]): Flaky[] {
     }))
     .sort((a, b) => b.times - a.times || b.run.at.localeCompare(a.run.at));
 }
+
+/** Has it passed so often since? A push to main takes its pull request's verdict: it ran no test. */
+export const passedSince = ({ run }: Flaky, runs: readonly RunRow[]): boolean =>
+  runs.filter(
+    (r) =>
+      onMain(r) &&
+      r.event !== 'push' &&
+      r.conclusion === 'success' &&
+      r.at > run.at &&
+      r.head !== run.head,
+  ).length >= PASSES;
 
 /** The attempts of a run that ended red: the last one by its conclusion, and each one before it,
  * which someone ran again. */
@@ -462,14 +476,17 @@ async function flakyTests({ gh, red, now, changedSince }: Deps): Promise<string[
   );
   const oldest = runs.at(-1);
   const window = `${runs.length} runs of ci in ${ago(now() - Date.parse(oldest?.at ?? ''))}`;
-  const found = flaky(reds);
+  const all = flaky(reds);
+  const found = all.filter((f) => !passedSince(f, runs));
+  const over = all.length - found.length;
+  const passed = over === 0 ? '' : `; ${over} more passed ${PASSES} full runs since`;
   const changes = await Promise.all(
     found
       .slice(0, SHOWN)
       .map(({ test, run }) => changedSince({ test, commit: run.head, at: run.at })),
   );
   return [
-    ...(found.length === 0 ? [`no test in ${window}`] : [`${found.length} in ${window}`]),
+    `${found.length === 0 ? 'no test' : found.length} in ${window}${passed}`,
     ...capped(
       found.map((f, i) => {
         const where = onMain(f.run) ? 'main' : f.run.branch;

@@ -108,6 +108,11 @@ The tests' TMPDIR is a directory of this run's own, on /dev/shm when it is writa
 and has 2 GiB free, else in the system temp dir; the summary line says which. It is removed when
 the run ends, red or green.
 
+The scripts' tests, the evals' and those of what GCC built (asan, e2e) run as in a small container:
+umask 077, and a parent that never waits for the dead it is given. The tests of what Clang built run
+as on any machine. What of it cannot be made here (python3 is missing, or this is a Mac) the summary
+says.
+
 Several agents in one checkout share the build dir: a second run waits for the first, then compiles
 only what changed since. LOL_SEAT=<name> builds apart, in build/<preset>@<name>, and logs under
 tmp/lol/check@<name>/: for a run that nobody should wait for (a soak, other flags).
@@ -243,10 +248,7 @@ async function scriptsStage(c: Ctx): Promise<void> {
   // Bun's own limit of 5 s a test is for a quiet machine: beside a build, one that starts a few
   // programs takes longer and is not red for it. One that hangs still ends.
   const tests = ['bun', 'test', '--parallel', '--timeout', '30000', 'scripts'];
-  await c.steps.step('scripts tests', tests, {
-    cwd: c.root,
-    env,
-  });
+  await c.steps.step('scripts tests', tests, { cwd: c.root, env, bareBox: true });
   await depsStep(c);
   await workflowSteps(c, actionlint, zizmor);
   if (Bun.which('shellcheck') === null) {
@@ -279,7 +281,11 @@ const ctestJobs = (c: Ctx): string[] => ['-j', String(jobs(c.env, availableParal
 /** The asan stage's tests, all but the end-to-end suite: one ctest entry per case, or with
  * LOL_TEST_SHARDS=<n> the unit cases as Catch2 shards and the rest through ctest
  * (scripts/lib/shards.ts). */
-async function asanTests(c: Ctx, env: Readonly<Record<string, string>>): Promise<void> {
+async function asanTests(
+  c: Ctx,
+  env: Readonly<Record<string, string>>,
+  bareBox: boolean,
+): Promise<void> {
   const n = shardCount(c.env['LOL_TEST_SHARDS']);
   const nightly = isNightly(c.env);
   const which = nightly ? [] : NOT_NIGHTLY;
@@ -291,7 +297,7 @@ async function asanTests(c: Ctx, env: Readonly<Record<string, string>>): Promise
       'asan',
       'asan tests',
       ['ctest', '--preset', 'asan', ...ctestJobs(c), '-E', E2E_CASES, ...which, '--no-tests=error'],
-      { cwd: c.root, env, heavy: true },
+      { cwd: c.root, env, heavy: true, bareBox },
     );
     return;
   }
@@ -318,6 +324,7 @@ async function asanTests(c: Ctx, env: Readonly<Record<string, string>>): Promise
       env: { ...testPresetEnv(c.root, 'asan'), ...env },
       heavy: true,
       timeoutMs: 30 * 60_000,
+      bareBox,
     },
   );
   if (split.others.length > 0)
@@ -328,7 +335,7 @@ async function asanTests(c: Ctx, env: Readonly<Record<string, string>>): Promise
       'asan',
       'asan other tests',
       ['ctest', '--preset', 'asan', ...ctestJobs(c), '-I', `0,0,0,${split.others.join(',')}`],
-      { cwd: c.root, env, heavy: true },
+      { cwd: c.root, env, heavy: true, bareBox },
     );
 }
 
@@ -398,9 +405,12 @@ export async function full(c: Ctx, stages: readonly Stage[]): Promise<number> {
   if (cxxStages || has('bench') || has('web'))
     await holds.build(...(asanBuild ? ['asan'] : []), ...(has('tsan') ? ['tsan'] : []));
   if (asanBuild) await configure(c.steps, c.root, 'asan', cxx, true);
+  // What GCC built is tested as in a small container, what Clang built as on any machine: CI runs
+  // both on every change, so each condition is seen once and none costs a run of its own.
+  const bareBox = !/clang/.test(cxx.cxx);
   if (has('asan')) {
     await build(c.steps, c.root, 'asan');
-    await asanTests(c, await holds.testEnv());
+    await asanTests(c, await holds.testEnv(), bareBox);
   }
   if (has('e2e')) {
     if (!has('asan')) await build(c.steps, c.root, 'asan', E2E_TARGETS);
@@ -412,7 +422,7 @@ export async function full(c: Ctx, stages: readonly Stage[]): Promise<number> {
       'asan',
       'e2e tests',
       ['ctest', '--preset', 'asan', ...ctestJobs(c), ...select],
-      { cwd: c.root, env: await holds.testEnv(), heavy: true },
+      { cwd: c.root, env: await holds.testEnv(), heavy: true, bareBox },
     );
   }
   if (has('tidy')) {
@@ -452,6 +462,7 @@ export async function full(c: Ctx, stages: readonly Stage[]): Promise<number> {
     await c.steps.step('eval harness', ['bun', 'scripts/eval-tests.ts'], {
       cwd: c.root,
       env: await holds.testEnv(),
+      bareBox: true,
     });
   }
   if (has('web')) await webStage(c);

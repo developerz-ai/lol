@@ -64,8 +64,9 @@ export interface Failure {
 export function reproFor(job: string, legs: readonly string[], pr: number | undefined): string {
   const leg = /^bin\/check \((.+)\)$/.exec(job)?.[1];
   if (leg !== undefined && legs.includes(leg)) return `bin/ci ${leg}`;
-  if (CI_SCRIPT_JOBS[job] === undefined) return '';
-  return job === 'revert-guard' && pr !== undefined ? `bin/ci ${job} ${pr}` : `bin/ci ${job}`;
+  const whole = job.replace(/ \(\d+\)$/, ''); // one of several machines, of fuzz and macos
+  if (CI_SCRIPT_JOBS[whole] === undefined) return '';
+  return job === 'revert-guard' && pr !== undefined ? `bin/ci ${job} ${pr}` : `bin/ci ${whole}`;
 }
 
 export interface Deps {

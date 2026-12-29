@@ -3,6 +3,7 @@
 
 import { appendFileSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { bareBox } from './bare-box';
 import type { Runner } from './exec';
 import { EXIT, red, ScriptExit } from './exit';
 import { moduleOf } from './includes';
@@ -249,18 +250,17 @@ export async function ctestStep(
       // "<n> - <name> (<how>)", then the case's labels when ctest is newer than 3.28.
       const m = /^\d+ - (.*) \([^)]*\)[^)]*$/.exec(entry);
       if (m === null) continue;
-      const again = await run(
-        // By name: the number ctest prints is of a list without what the step's -E left out.
-        [
-          ...['ctest', '--preset', preset, '--output-on-failure', '--no-tests=error'],
-          ...['-R', `^${literal(m[1] ?? '')}$`],
-        ],
-        {
-          cwd: root,
-          fds: steps.locks.map((l) => l.fd),
-          ...(options.env === undefined ? {} : { env: options.env }),
-        },
-      );
+      // By name: the number ctest prints is of a list without what the step's -E left out.
+      const alone = [
+        ...['ctest', '--preset', preset, '--output-on-failure', '--no-tests=error'],
+        ...['-R', `^${literal(m[1] ?? '')}$`],
+      ];
+      // In the same conditions: a case that fails for them is not flaky.
+      const again = await run(options.bareBox === true ? bareBox(alone) : alone, {
+        cwd: root,
+        fds: steps.locks.map((l) => l.fd),
+        ...(options.env === undefined ? {} : { env: options.env }),
+      });
       const verdict = `${m[1]}: ${again.code === 0 ? 'passes alone: flaky' : 'fails alone too'}`;
       steps.say(verdict);
       // The run's log dir (tmp/lol/check/last/): CI's job summary lists the file.

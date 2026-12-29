@@ -2,6 +2,7 @@ import { describe, expect, test } from 'bun:test';
 import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
+import { bareBox, bareBoxLacks } from './bare-box';
 import { run } from './exec';
 
 describe('run', () => {
@@ -47,7 +48,7 @@ describe('run', () => {
   }, 15_000); // the 5 s TERM grace, then KILL
 
   // What a container without a first process that takes orphans is like, for all that stands under it.
-  test.if(process.platform === 'linux' && Bun.which('python3') !== null)(
+  test.if(bareBoxLacks() === undefined)(
     'a dead member of the group that nobody takes is not waited for',
     async () => {
       const file = join(mkdtempSync(join(tmpdir(), 'lol-exec-')), 'timed.ts');
@@ -58,11 +59,7 @@ describe('run', () => {
 const result = await run(['sh', '-c', 'sleep 30 & sleep 30'], { timeoutMs: 100 });
 console.log(result.code, result.ms < 3000);`,
         );
-        // It takes the orphans of all below it (PR_SET_CHILD_SUBREAPER) and never waits for one.
-        const taker = `import ctypes, subprocess, sys
-ctypes.CDLL(None).prctl(36, 1, 0, 0, 0)
-sys.exit(subprocess.call(sys.argv[1:]))`;
-        const result = await run(['python3', '-c', taker, process.execPath, file]);
+        const result = await run(bareBox([process.execPath, file]));
         expect([result.stdout, result.stderr]).toEqual(['124 true\n', '']);
         expect(result.ms).toBeLessThan(4000);
       } finally {

@@ -1,7 +1,8 @@
 import { describe, expect, test } from 'bun:test';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { CI_GCC } from '../gcc-syntax';
 import type { ScriptExit } from './exit';
 import { fakeRunner } from './fake-runner';
 import {
@@ -51,6 +52,15 @@ test('on macOS only Homebrew LLVM is looked for, and named when it is missing', 
   expect(installCxx('darwin')).toBe('brew install llvm@22');
   expect(candidates('linux')).toContain('g++-14');
   expect(installCxx('linux')).toContain('apt-get');
+});
+
+// Failure first: with GCC 14 and 16 on one machine the gate asked 16, and was red where CI was green.
+test("CI's GCC comes before a newer one, in the shell's list too", () => {
+  const gccs = candidates('linux').filter((cxx) => /^g\+\+-/.test(cxx));
+  expect(gccs).toEqual([`g++-${CI_GCC}`, 'g++-15', 'g++-16']);
+  const lib = readFileSync(join(import.meta.dir, '../../bin/lib.sh'), 'utf8');
+  expect(lib).toContain(`candidates="${candidates('linux').join(' ')}"`);
+  expect(lib).toContain(`candidates="${candidates('darwin').join(' ')}"`);
 });
 
 test('C twins', () => {

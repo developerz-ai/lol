@@ -1,6 +1,5 @@
 // bin/pr-resolve <pr> [--list]: resolve every unresolved review thread whose newest comment is
-// your reply (one GraphQL resolveReviewThread each); --list only shows the unresolved ones. A small bootstrap
-// helper: once v0.1.0 ships, lol's pr_threads / pr_reply tools replace it.
+// your reply (one GraphQL resolveReviewThread each); --list only shows the unresolved ones.
 
 import { join } from 'node:path';
 import { flagBool, flagRepo, onlyFlags, parseArgs } from './lib/args';

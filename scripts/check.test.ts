@@ -7,6 +7,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { type Ctx, clangNote, full, type Stage, scoped, stagesFrom, syntaxOnly } from './check';
 import { installGcc } from './gcc-syntax';
+import { bareBox } from './lib/bare-box';
 import { DEPS_RECORD } from './lib/cmake';
 import { EXIT, type ScriptExit } from './lib/exit';
 import { fakeRunner, type Handler } from './lib/fake-runner';
@@ -55,7 +56,15 @@ function ctx(handler: Handler, env: Record<string, string> = {}, root = repo) {
 }
 
 const everyStep: Handler = (argv) => (argv[0] === 'git' ? { stdout: 'bin/check\n' } : {});
-const names = (calls: (readonly string[])[]): string[] => calls.map((a) => a.slice(0, 2).join(' '));
+/** A step's command without the limit and the conditions it runs in, and whether those are a bare box's. */
+function unwrap(argv: readonly string[]): { argv: readonly string[]; boxed: boolean } {
+  const inner = argv[0] === 'timeout' ? argv.slice(4) : argv;
+  const box = bareBox([]);
+  const boxed = box.every((word, i) => inner[i] === word);
+  return { argv: boxed ? inner.slice(box.length) : inner, boxed };
+}
+const names = (calls: (readonly string[])[]): string[] =>
+  calls.map((a) => unwrap(a).argv.slice(0, 2).join(' '));
 
 describe('stagesFrom', () => {
   test('an unknown stage is a usage error, not skipped', () => {
@@ -140,9 +149,7 @@ describe('scoped', () => {
       const { c, calls } = ctx(answer, { CXX: `g++-${built}` }, sandbox);
       expect(await scoped(c, [file])).toBe(EXIT.scoped);
       const ran = calls.filter((a) => !a.includes('--show-only=json-v1'));
-      return names(ran.map((a) => (a[0] === 'timeout' ? a.slice(4) : a))).filter((n) =>
-        /^(cmake --build|bun|ctest|bin\/tidy)/.test(n),
-      );
+      return names(ran).filter((n) => /^(cmake --build|bun|ctest|bin\/tidy)/.test(n));
     };
     const before = ['bun scripts/deps.ts', 'cmake --build'];
     const after = ['ctest --preset', 'bin/tidy --preset'];
@@ -329,13 +336,14 @@ describe('full', () => {
 
   /** The steps the stages run after the toolchain probe, each as one line, with its TMPDIR. */
   async function stepsOf(stages: Stage[], env: Record<string, string> = {}, red = '') {
-    const ran: { line: string; tmp: string | undefined; tmpThere: boolean }[] = [];
+    const ran: { line: string; boxed: boolean; tmp: string | undefined; tmpThere: boolean }[] = [];
     const answer: Handler = (argv, o) => {
-      const line = argv.join(' ').replace(/^timeout -k 30s \d+s /, '');
+      const { argv: words, boxed } = unwrap(argv);
+      const line = words.join(' ');
       if (line.includes('--show-only')) return { stdout: listing };
       if (!/^(cmake|ctest|bun|bench|bin)\b/.test(line)) return {};
       const tmp = o.env?.['TMPDIR'];
-      ran.push({ line, tmp, tmpThere: tmp !== undefined && existsSync(tmp) });
+      ran.push({ line, boxed, tmp, tmpThere: tmp !== undefined && existsSync(tmp) });
       return red !== '' && line.includes(red) ? { code: 1 } : {};
     };
     const held = { CXX: 'g++-14', LOL_JOBS: '1' };
@@ -352,6 +360,26 @@ describe('full', () => {
       'cmake --build --preset asan -- -k 0',
       'ctest --preset asan -j 1 -E ^e2e/ -LE ^nightly$ --no-tests=error',
       'ctest --preset asan -j 1 -R ^e2e/ -E _NOT_BUILT$ --no-tests=error',
+    ]);
+  });
+
+  // Failure first (#227): red on machines whose first process waits for no orphan, or whose umask is
+  // 077, and green in CI, which had neither.
+  test("GCC's tests, the scripts' and the evals' run as in a small container, Clang's and TSan's do not", async () => {
+    const boxed = async (stages: Stage[], env: Record<string, string> = {}): Promise<string[]> =>
+      (await stepsOf(stages, env)).ran.filter((r) => r.boxed).map((r) => r.line);
+    const all: Stage[] = ['scripts', 'asan', 'e2e', 'tsan', 'bench'];
+    const always = [
+      expect.stringMatching(/^bun test .* scripts$/),
+      expect.stringMatching(/^bun scripts\/eval-tests.ts$/),
+    ];
+    const cases = expect.stringMatching(/^ctest --preset asan /);
+    expect(await boxed(all)).toEqual([always[0], cases, cases, always[1]]);
+    expect(await boxed(all, { CXX: 'clang++-19', CC: 'clang-19' })).toEqual(always);
+    // CI's way to run them, with the rest that goes through ctest.
+    expect(await boxed(['asan'], { LOL_TEST_SHARDS: '12' })).toEqual([
+      expect.stringContaining('scripts/shard-run.ts 12 '),
+      cases,
     ]);
   });
 

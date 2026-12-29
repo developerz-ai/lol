@@ -62,6 +62,7 @@ describe('ci/apt-tools.sh (CI11)', () => {
    * also fails, as apt's does, when a package asked for by name is not among them. */
   async function apt(
     o: { updateFailures?: number; cached?: readonly string[]; broken?: boolean } = {},
+    packages = ['ninja-build', 'clang-19'],
   ) {
     const dir = mkdtempSync(join(scratch, 'apt-'));
     const [sources, archives, debs] = ['sources', 'archives', 'debs'].map((d) => join(dir, d));
@@ -87,10 +88,11 @@ describe('ci/apt-tools.sh (CI11)', () => {
 esac`,
       sleep: '',
     });
-    const r = await run(['bash', script, 'ninja-build', 'clang-19'], {
+    const r = await run(['bash', script, ...packages], {
       env: {
         PATH: `${f.dir}:${process.env['PATH']}`,
         APT_SOURCES_DIR: sources,
+        APT_KEYRINGS_DIR: join(dir, 'keyrings'),
         APT_ARCHIVES: archives,
         APT_MIRRORS: join(dir, 'mirrors'),
         MAN_DB_TRIGGER: join(dir, 'man-db'),
@@ -100,6 +102,7 @@ esac`,
     });
     return {
       ...r,
+      dir,
       calls: f.calls().filter((c) => !c.startsWith('sudo ')),
       sources: readdirSync(sources as string).sort(),
       debs: existsSync(debs as string) ? readdirSync(debs as string).sort() : [],
@@ -151,6 +154,23 @@ esac`,
     expect(never.calls.filter((c) => c.endsWith(' update'))).toHaveLength(3);
     expect(never.calls.some((c) => c.includes(' install '))).toBe(false);
     expect(never.stderr).toContain('apt-tools: apt-get update failed 3 times');
+  });
+
+  test('a GCC that Ubuntu 24.04 lacks comes from its toolchain archive, bound to the key in this tree', async () => {
+    const there = await apt({}, ['g++-14']);
+    expect(there.sources).toEqual(['ubuntu.sources']);
+    const r = await apt({}, ['g++-16']);
+    expect({ code: r.code, sources: r.sources }).toEqual({
+      code: 0,
+      sources: ['lol-toolchain.list', 'ubuntu.sources'],
+    });
+    const key = join(r.dir, 'keyrings/lol-toolchain.asc');
+    expect(readFileSync(join(r.dir, 'sources/lol-toolchain.list'), 'utf8')).toStartWith(
+      `deb [signed-by=${key}] https://ppa.launchpadcontent.net/ubuntu-toolchain-r/`,
+    );
+    expect(readFileSync(key, 'utf8')).toBe(
+      readFileSync(join(root, 'ci/ubuntu-toolchain-r.asc'), 'utf8'),
+    );
   });
 
   test('--key names what is asked for, how, and for which image; it installs nothing', async () => {

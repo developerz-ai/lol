@@ -1,5 +1,5 @@
-// A PR's verdict, in the vocabulary of lol's own pr_status tool (docs/idea/15-contracts.md § 3b),
-// so this bootstrap helper and the product agree until the product replaces it:
+// A PR's verdict, in the words of lol's own `pr` tool, action status (docs/idea/15-contracts.md
+// § 3b), so the scripts and the product agree:
 //   green · pending · failing · infra · threads · unmergeable · stalled
 // Pure: the caller reads GitHub, this decides.
 

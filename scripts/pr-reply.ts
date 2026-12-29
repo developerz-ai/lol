@@ -1,7 +1,6 @@
 // bin/pr-reply <pr> --file <replies.json|dir> ...: answer review threads in batches (one GraphQL
-// mutation per 10 replies, then one to resolve them), the way lol's forge pr_reply tool does, only when
+// mutation per 10 replies, then one to resolve them), the way reply of lol's pr_write tool does, only when
 // the replies cover exactly the expected threads. Bodies come from JSON files, never a shell string.
-// A bootstrap helper until lol v0.1.0's forge tools replace it.
 
 import { readdirSync, readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';

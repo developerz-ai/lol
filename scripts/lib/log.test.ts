@@ -214,6 +214,22 @@ describe('Steps', () => {
     expect(error.message).toContain('(limit 60 min)');
   });
 
+  test('a step as in a small container: inside its limit, and what cannot be made here is said once', async () => {
+    const { steps: s, fake } = steps(() => ({}));
+    const path = process.env['PATH'];
+    try {
+      process.env['PATH'] = '/nonexistent'; // no python3
+      for (const name of ['one', 'two'])
+        await s.step(name, ['ctest'], { bareBox: true, limitMs: 60_000 });
+    } finally {
+      process.env['PATH'] = path;
+    }
+    const box = 'timeout -k 30s 60s sh -c umask 077; exec "$@" sh ctest';
+    expect(fake.calls.map(line)).toEqual([box, box]);
+    await s.summary('green');
+    expect(out.join('').split('no parent that leaves the dead lying')).toHaveLength(2);
+  });
+
   test("macOS has no timeout(1): the tests' own stands in", async () => {
     expect(timeLimited(['ninja'], 90_500, 'linux')).toEqual([
       'timeout',

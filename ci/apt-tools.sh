@@ -18,6 +18,7 @@ if [[ $1 == --key ]]; then
   exit 0
 fi
 sources=${APT_SOURCES_DIR:-/etc/apt/sources.list.d}
+keyrings=${APT_KEYRINGS_DIR:-/etc/apt/keyrings}
 mirrors=${APT_MIRRORS:-/etc/apt/apt-mirrors.txt} # GitHub's image: Azure's first, then Ubuntu's
 archives=${APT_ARCHIVES:-/var/cache/apt/archives}
 debs=${LOL_APT_DEBS:-}
@@ -41,9 +42,17 @@ fi
 for file in "$sources"/*; do
   [[ ${file##*/} == ubuntu.sources ]] || sudo rm -f "$file"
 done
-for package in "$@"; do # an LLVM that Ubuntu 24.04 does not have
-  [[ $package =~ ^clang-tidy-([0-9]+)$ ]] && ((BASH_REMATCH[1] > 20)) &&
+for package in "$@"; do # what Ubuntu 24.04 does not have
+  if [[ $package =~ ^clang-tidy-([0-9]+)$ ]] && ((BASH_REMATCH[1] > 20)); then
     "$here/llvm-apt.sh" "${BASH_REMATCH[1]}"
+  elif [[ $package =~ ^g\+\+-([0-9]+)$ ]] && ((BASH_REMATCH[1] > 14)); then
+    # Ubuntu's own archive of newer compilers, bound to its key in this tree
+    # (C8EC952E2A0E1FBDC5090F6A2C277A0A352154E5, which signs nothing else here).
+    key=$keyrings/lol-toolchain.asc
+    sudo install -D -m 644 "$here/ubuntu-toolchain-r.asc" "$key"
+    echo "deb [signed-by=$key] https://ppa.launchpadcontent.net/ubuntu-toolchain-r/test/ubuntu noble main" |
+      sudo tee "$sources/lol-toolchain.list" >/dev/null
+  fi
 done
 
 # try <seconds> <what> <command...>: 3 tries, then fail with what failed.

@@ -1,6 +1,5 @@
 // bin/pr-threads <pr>: what a review round has to answer, one line each, or as JSON, or split by
-// owner into one file per agent. The read side of the round bin/pr-reply posts. A bootstrap helper
-// until lol's own forge tools (pr_threads, pr_reply) replace it.
+// owner into one file per agent. The read side of the round bin/pr-reply posts.
 
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';

@@ -24,7 +24,7 @@ const commits = 'repos/o/r/pulls/7/commits?per_page=100';
 const artifacts = (...names: string[]) => ({
   artifacts: names.map((name) => ({ name, expired: false })),
 });
-const ccaches = ['gcc-14-1', 'gcc-14-2', 'clang-19', 'tsan', 'macos'];
+const ccaches = ['gcc-14-1', 'gcc-14-2', 'clang-19', 'tsan', 'macos-1', 'macos-2'];
 
 interface World {
   readonly changed?: readonly string[];
@@ -130,7 +130,8 @@ describe("main's caches after a merge", () => {
       'gcc-14-2@11',
       'clang-19@11',
       'tsan@12',
-      'macos@11',
+      'macos-1@11',
+      'macos-2@11',
       'tidy@12',
     ]);
   });
@@ -191,7 +192,7 @@ describe("main's caches after a merge", () => {
       expect({ f, build: p.build, carried: p.carry.length }).toEqual({
         f,
         build: true,
-        carried: 6,
+        carried: 7,
       });
     }
   });
@@ -243,9 +244,16 @@ describe('warm.yml and ci.yml agree', () => {
     );
     expect(build).toContain(`{ path: ${of('tidy')?.path}, key: tidy-1-main-newest`);
     const macos = jobBody(ci, 'macos');
-    expect(macos).toContain(`path: ${of('macos')?.path}\n          key:`);
-    expect(macos).toContain(`ccache-macos-${expr('steps.keys.outputs.deps')}-main-`);
-    expect(macos).toContain(`runs-on: ${of('macos')?.os}`);
+    expect(macos).toContain('matrix: { part: [1, 2] }');
+    for (const part of ['1', '2']) {
+      const mine = of(`macos-${part}`);
+      expect(macos).toContain(`path: ${mine?.path}\n          key:`);
+      expect(macos).toContain(`runs-on: ${mine?.os}`);
+      expect(mine?.key).toBe(`ccache-macos-${part}-dd-main-${sha('a')}`);
+    }
+    expect(macos).toContain(
+      `ccache-macos-${expr('matrix.part')}-${expr('steps.keys.outputs.deps')}-main-`,
+    );
     // hashFiles, in all of them, over the same file.
     for (const text of [build, macos, warm])
       expect(text).toContain(expr("hashFiles('vcpkg.json')"));
@@ -263,7 +271,7 @@ describe('warm.yml and ci.yml agree', () => {
       /KEEPS: .*github\.event_name == 'pull_request' && github\.event\.pull_request\.head\.repo\.full_name == github\.repository/,
     );
     expect(jobBody(ci, 'build')).toContain(`name: objects-${expr('matrix.name')}`);
-    expect(jobBody(ci, 'macos')).toContain('name: objects-macos');
+    expect(jobBody(ci, 'macos')).toContain(`name: objects-macos-${expr('matrix.part')}`);
   });
 
   test('the legs run on main only when the plan says so, after what was carried', () => {
