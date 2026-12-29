@@ -1,5 +1,8 @@
 import { expect, test } from '@ultimat3/testing';
 import { budget } from '../../../../../../../packages/relay/dev/samples/office';
+import { stock } from '../../../../../../../packages/relay/dev/samples/open';
+import { zip } from '../../../../../../../packages/relay/dev/samples/packed';
+import { sales } from '../../../../../../../packages/relay/dev/samples/parquet';
 import { toldIn } from '../errors';
 import { aStage } from '../testing/file';
 import { aPage } from '../testing/page';
@@ -69,6 +72,23 @@ test('a table as text is one under any name, also when it begins like a picture'
   const utf16 = Buffer.from('\ufeffwho\tsize\nAnna\t33\nBerta\t44\n', 'utf16le');
   expect(await drawn('/a.csv', utf16)).toContain('Berta');
   expect(await drawn('/a.csv', Uint8Array.from([0x47, 0x72, 0xf6, 0xdf, 0x65]))).toContain('Größe');
+});
+
+test('and so is one of LibreOffice, also when it is locked and none of its sheets has a name', async () => {
+  for (const name of ['/a.ods', '/a.xlsx']) expect(await drawn(name, stock())).toContain('Shelves');
+  const locked = {
+    'META-INF/manifest.xml': '<manifest><file-entry><encryption-data/></file-entry></manifest>',
+    'encrypted-package': 'x',
+  };
+  expect(await why(zip(locked))).toBe('locked');
+});
+
+test('a Parquet file is one under any name, and one with a password is said to be one', async () => {
+  for (const name of ['/a.parquet', '/a.csv'])
+    expect(await drawn(name, sales())).toContain('Columns');
+  const locked = sales();
+  for (const at of [0, locked.length - 4]) locked.set(new TextEncoder().encode('PARE'), at);
+  expect(await why(locked)).toBe('locked');
 });
 
 test('an Excel file is one under any name, and shows the names of its sheets', async () => {

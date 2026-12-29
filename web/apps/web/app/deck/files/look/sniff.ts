@@ -52,6 +52,8 @@ const SIGNS: readonly (readonly [start: string, is: TypeName, called: string, mi
   ['\xca\xfe\xba\xbe', 'code', 'Java'],
   ['SQLite format 3\0', 'database', 'SQLite'],
   ['PAR1', 'data', 'Parquet'],
+  // One with a password.
+  ['PARE', 'data', 'Parquet'],
   ['\0\x01\0\0', 'font', 'TrueType'],
   // With the byte after it: a text can begin with the word.
   ['true\0', 'font', 'TrueType'],

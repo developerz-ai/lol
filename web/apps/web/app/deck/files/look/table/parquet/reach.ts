@@ -1,0 +1,79 @@
+// The bytes of a Parquet file as its reader asks for them, and what they unpack to, within bounds.
+import { PackedTape } from '../../archive/packed';
+import { because } from '../../errors';
+import type { Bytes, Source } from '../../source';
+import type { Stage } from '../../viewer';
+import { unsnapped } from './snappy';
+
+/** Over the line, for the rows of one file. */
+const MOST_READ = 48 * 1024 * 1024;
+/** Unpacked: of all that is kept to be shown, and of one page. */
+const MOST_KEPT = 256 * 1024 * 1024;
+const MOST_PAGE = 64 * 1024 * 1024;
+
+const NAMES = ['', 'Snappy', 'gzip', 'LZO', 'Brotli', 'LZ4', 'zstd', 'LZ4'];
+export const PLAIN = 0;
+const SNAPPY = 1;
+/** What the browser is asked for; few have more than the first. */
+const FORMATS: Readonly<Record<number, string>> = { 2: 'gzip', 4: 'brotli', 6: 'zstd' };
+
+export const codecOf = (codec: number): string => NAMES[codec] ?? `#${codec}`;
+
+export const isUnpacked = (codec: number): boolean => {
+  const format = FORMATS[codec];
+  if (format === undefined) return codec === PLAIN || codec === SNAPPY;
+  try {
+    return Boolean(new DecompressionStream(format as CompressionFormat));
+  } catch {
+    // This browser does not have it.
+    return false;
+  }
+};
+
+export class Reach {
+  #from = 0;
+  #held: Bytes = new Uint8Array(0);
+  #read = 0;
+  #kept = 0;
+
+  /** `ahead`: so much is read at once, for what is asked for next as a rule stands right behind. */
+  constructor(
+    private readonly source: Source,
+    private readonly stage: Pick<Stage, 'signal' | 'still'>,
+    private readonly ahead: number,
+  ) {}
+
+  async take(at: number, length: number): Promise<Bytes> {
+    if (at < this.#from || at + length > this.#from + this.#held.length) {
+      if (this.#read + length > MOST_READ) throw because('tooBig', { most: '48 MB' });
+      this.#held = await this.stage.still(this.source.read(at, Math.max(length, this.ahead)));
+      this.#from = at;
+      this.#read += this.#held.length;
+    }
+    return this.#held.subarray(at - this.#from, at - this.#from + length);
+  }
+
+  /** `size`: how long it is then. */
+  async unpack(packed: Bytes, codec: number, size: number): Promise<Bytes> {
+    const kept = this.#kept + size;
+    if (size > MOST_PAGE || kept > MOST_KEPT) throw because('tooBig', { most: '64 MB' });
+    this.#kept = kept;
+    // Of nothing at all some write nothing, which is no way to pack it.
+    if (codec === PLAIN || size === 0) return packed;
+    const format = FORMATS[codec];
+    if (format === undefined) return unsnapped(packed, size);
+    // Of a gzip there can be several, one behind the other.
+    const { signal, still } = this.stage;
+    const once = (async function* () {
+      yield packed;
+    })();
+    const tape = new PackedTape(once, { format: format as CompressionFormat, most: size, signal });
+    try {
+      const bytes = await still(tape.take(size));
+      if (bytes.length < size) throw because('broken');
+      return bytes;
+    } finally {
+      tape.close();
+    }
+  }
+}

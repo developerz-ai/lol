@@ -39,7 +39,7 @@ test('a file that is looked at has a sign in the tree that tells what it is', ()
   const plain = kindOf('unknown');
   // One of each kind a viewer draws, and those that are its like.
   const like = [
-    'a.csv a.tsv a.xlsx a.xlsm',
+    'a.csv a.tsv a.xlsx a.xlsm a.ods a.parquet',
     'a.db a.db3 a.sqlite a.sqlite3',
     'a.zip a.jar a.war a.whl a.vsix a.tar a.tgz a.gz',
     'a.ttf a.otf a.woff a.woff2',

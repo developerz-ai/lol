@@ -1,0 +1,212 @@
+// The first rows of a Parquet file, and its columns: https://parquet.apache.org/docs/file-format/
+// Its end says where everything is, so what is not shown is not read.
+import type { AppCatalog } from '@web/i18n';
+import { decimal, bytes as sizeOf } from '../../../parts/format';
+import { because, toldIn } from '../errors';
+import type { Book, Cell, Table } from '../grid/book';
+import type { Stage } from '../viewer';
+import { MOST_CELLS, MOST_COLUMNS, MOST_ROWS } from './cells';
+import { type Column, columnsOf } from './parquet/columns';
+import { type Footer, footerOf } from './parquet/footer';
+import { Strip } from './parquet/pages';
+import { codecOf, isUnpacked, Reach } from './parquet/reach';
+import { Turns } from './xlsx/turns';
+
+/** How long the foot is, and the sign of such a file; of one with a password it is another sign. */
+const TAIL = 8;
+const [SIGN, LOCKED] = ['PAR1', 'PARE'];
+/** What comes with that at first: as a rule all of the foot. */
+const FIRST = 64 * 1024;
+const MOST_FOOT = 16 * 1024 * 1024;
+/** Groups of rows that are not larger than this together are shown whole. */
+const MOST_WHOLE = 16 * 1024 * 1024;
+/** So many rows are there in any case. */
+const LEAST_ROWS = 10_000;
+/** Read at once: where all of a group is shown its parts lie side by side, else they are far apart. */
+const [WHOLE_STEP, STEP] = [1024 * 1024, 128 * 1024];
+/** Of the columns that are not shown so many are named. */
+const MOST_NAMED = 10;
+
+const footIn = async ({ source, still }: Stage): Promise<Footer> => {
+  const size = await source.size();
+  const tail = await still(source.read(Math.max(0, size - FIRST), FIRST));
+  const end = tail.length - TAIL;
+  const sign = new TextDecoder().decode(tail.subarray(-4));
+  if (sign === LOCKED) throw because('locked');
+  if (end < 0 || sign !== SIGN) throw because('broken');
+  const length = new DataView(tail.buffer, tail.byteOffset).getUint32(end, true);
+  if (length > MOST_FOOT) throw because('tooLong');
+  if (length + TAIL > size) throw because('broken');
+  if (length <= end) return footerOf(tail.subarray(end - length, end));
+  return footerOf(await still(source.read(size - TAIL - length, length)));
+};
+
+const NOTHING: Cell = { text: '' };
+
+/** Why a column is not among the rows. */
+type Why = keyof AppCatalog['look']['parquet']['why'];
+const WHYS: ReadonlySet<string | undefined> = new Set<Why>([
+  ...(['nested', 'packing', 'encoded', 'locked', 'broken', 'tooBig'] as const),
+]);
+
+/** The columns that are not among the rows, under the reason that they have in common. */
+class Absent {
+  readonly #names = new Map<string, { why: Why; name: string; names: string[] }>();
+
+  add(column: string, why: Why, name = ''): void {
+    const key = `${why} ${name}`;
+    const known = this.#names.get(key) ?? { why, name, names: [] };
+    known.names.push(column);
+    this.#names.set(key, known);
+  }
+
+  said(t: Stage['t']): string | undefined {
+    if (this.#names.size === 0) return undefined;
+    const list = new Intl.ListFormat(t.locale);
+    const all = [...this.#names.values()].map(({ why, name, names }) => {
+      const some = names.slice(0, MOST_NAMED);
+      const more = names.length - some.length;
+      const others =
+        more > 0
+          ? [t('look.parquet.others', { count: more, many: decimal(t.locale, more, 0) })]
+          : [];
+      return t(`look.parquet.why.${why}`, { name, names: list.format([...some, ...others]) });
+    });
+    return t('look.parquet.absent', { what: all.join('; ') });
+  }
+}
+
+const readableIn = ({ groups }: Footer, columns: readonly Column[]) => {
+  const absent = new Absent();
+  const codecs = new Set(groups.flatMap(({ chunks }) => chunks.map(({ codec }) => codec)));
+  const unread = new Set([...codecs].filter((codec) => !isUnpacked(codec)));
+  const readable = columns.filter(({ name, at, flat }) => {
+    const chunks = groups.map((group) => group.chunks[at]);
+    const other = chunks.find((chunk) => chunk !== undefined && unread.has(chunk.codec));
+    if (flat === undefined) absent.add(name, 'nested');
+    else if (chunks.includes(undefined)) absent.add(name, 'broken');
+    else if (chunks.some((chunk) => chunk?.isLocked)) absent.add(name, 'locked');
+    else if (other !== undefined) absent.add(name, 'packing', codecOf(other.codec));
+    else return true;
+    return false;
+  });
+  return { absent, readable };
+};
+
+/** As many of the first groups as are small together, and in any case some rows. */
+const planFor = ({ rows, groups }: Footer, columns: readonly Column[]) => {
+  let [bytes, whole] = [0, 0];
+  for (const group of groups) {
+    bytes += columns.reduce((sum, { at }) => sum + (group.chunks[at]?.size ?? 0), 0);
+    if (bytes > MOST_WHOLE) break;
+    whole += group.rows;
+  }
+  const most = Math.min(MOST_ROWS, Math.floor(MOST_CELLS / Math.max(1, columns.length)));
+  const size = Math.min(rows, most, Math.max(whole, LEAST_ROWS));
+  return { size, step: size <= whole ? WHOLE_STEP : STEP };
+};
+
+const readRows = async (
+  stage: Stage,
+  footer: Footer,
+  columns: readonly Column[],
+): Promise<Table> => {
+  const { source, still, t } = stage;
+  const { absent, readable } = readableIn(footer, columns);
+  const read = readable.slice(0, MOST_COLUMNS);
+  const { size, step } = planFor(footer, read);
+  const reach = new Reach(source, stage, step);
+  const strips = new Map(
+    read.flatMap((column) => (column.flat ? [[column, new Strip(t, column.flat)] as const] : [])),
+  );
+  const turns = new Turns(still);
+  let left = size;
+  let failure: unknown;
+  for (const { rows, chunks } of footer.groups) {
+    const some = Math.min(rows, left);
+    for (const [column, strip] of some > 0 ? strips : []) {
+      const chunk = chunks[column.at];
+      try {
+        if (chunk !== undefined) await strip.add(reach, chunk, some);
+      } catch (error) {
+        const { reason, vars } = toldIn(error);
+        // The line is gone, or the file is another one: then there is nothing of any column.
+        if (!WHYS.has(reason)) throw error;
+        absent.add(column.name, reason as Why, reason === 'encoded' ? vars?.name : '');
+        strips.delete(column);
+        failure = error;
+      }
+      if (turns.isDue) await turns.take();
+    }
+    left -= some;
+  }
+  if (strips.size === 0) throw failure;
+  const isCut = size < footer.rows;
+  const many = (count: number): string => decimal(t.locale, count, 0);
+  const first = isCut && t('look.parquet.first', { all: many(footer.rows), shown: many(size) });
+  const note = [first, absent.said(t)].filter(Boolean).join(' ');
+  return {
+    columns: [...strips.keys(), ...readable.slice(MOST_COLUMNS)].map(({ name }) => name),
+    size,
+    more: isCut,
+    ...(note !== '' && { note }),
+    rows: async (from, to) => {
+      const cells = [...strips.values()].map((strip) => strip.cells(from, to));
+      return Array.from({ length: to - from }, (_, row) => cells.map((one) => one[row] ?? NOTHING));
+    },
+  };
+};
+
+/** Each with its type, and how it lies in the file. */
+const listOf = (
+  t: Stage['t'],
+  { rows, groups }: Footer,
+  columns: readonly Column[],
+  note?: string,
+): Table => {
+  const cells = columns.map(({ name, type, at }, nth): readonly Cell[] => {
+    // What stands in a list or a map has parts of its own.
+    const parts = groups.flatMap(({ chunks }) => chunks.slice(at, columns[nth + 1]?.at));
+    const size = parts.reduce((sum, part) => sum + part.size, 0);
+    const codecs = new Set(parts.map(({ codec }) => codecOf(codec)));
+    return [
+      ...[{ text: name }, { text: type }, { text: [...codecs].filter(Boolean).join(', ') }],
+      { text: sizeOf(t.locale, size), is: 'number' },
+    ];
+  });
+  const holds = t('look.parquet.holds', {
+    rows: t('look.grid.rows', { count: rows, many: decimal(t.locale, rows, 0) }),
+  });
+  return {
+    columns: (['column', 'type', 'packed', 'size'] as const).map((name) =>
+      t(`look.parquet.${name}`),
+    ),
+    size: cells.length,
+    more: false,
+    note: [holds, note].filter(Boolean).join(' '),
+    rows: async (from, to) => cells.slice(from, to),
+  };
+};
+
+export const parquetBook = async (stage: Stage): Promise<Book> => {
+  const { t } = stage;
+  const footer = await footIn(stage);
+  const columns = columnsOf(footer.elements);
+  const { absent, readable } = readableIn(footer, columns);
+  const list = { name: t('look.parquet.columns'), open: async () => listOf(t, footer, columns) };
+  if (readable.length === 0) {
+    return [{ ...list, open: async () => listOf(t, footer, columns, absent.said(t)) }];
+  }
+  let rows: Promise<Table> | undefined;
+  const open = async (): Promise<Table> => {
+    rows ??= readRows(stage, footer, columns);
+    try {
+      return await rows;
+    } catch (error) {
+      // Somebody can ask for it again.
+      rows = undefined;
+      throw error;
+    }
+  };
+  return [{ name: t('look.parquet.rows'), open }, list];
+};

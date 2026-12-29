@@ -6,9 +6,10 @@ import { stopwatch } from '../../../../../test/stopwatch';
 import { toldIn } from '../errors';
 import type { Table } from '../grid/book';
 import { aStage, t } from '../testing/file';
-import { zipOf } from '../zip';
+import { openZip, zipOf } from '../zip';
+import { MOST_CELLS } from './cells';
 import { xlsxBook } from './xlsx';
-import { MOST_CELLS, readSheet } from './xlsx/sheet';
+import { readSheet } from './xlsx/sheet';
 import { type Look, readLooks } from './xlsx/words';
 
 const R = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships';
@@ -42,7 +43,10 @@ const partsOf = (rows: string, more: Parts = {}, after = ''): Parts => ({
   'xl/worksheets/sheet1.xml': sheet(rows, after),
   ...more,
 });
-const bookOf = (file: Uint8Array) => xlsxBook(aStage('/a.xlsx', { '/a.xlsx': file }).stage);
+const bookOf = async (file: Uint8Array) => {
+  const { stage } = aStage('/a.xlsx', { '/a.xlsx': file });
+  return xlsxBook(stage, await openZip(stage.source));
+};
 const open = async (parts: Parts): Promise<Table> => {
   const [leaf] = await bookOf(zip(parts));
   if (leaf === undefined) return expect.unreachable('it has a sheet');
@@ -424,7 +428,7 @@ test('a sheet comes over the line when it is opened, and not before', async () =
     'xl/media/image1.png': noise,
   });
   const { stage, asked, close } = aStage('/a.xlsx', { '/a.xlsx': file });
-  const [leaf] = await xlsxBook(stage);
+  const [leaf] = await xlsxBook(stage, await openZip(stage.source));
   const bytes = () => asked.reduce((sum, { length }) => sum + length, 0);
   const before = bytes();
   expect(before).toBeLessThan(file.length / 2);

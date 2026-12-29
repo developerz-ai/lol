@@ -17,7 +17,11 @@ const opened = async (page: Page, address: string) => {
   const until = async (what: string): Promise<void> => {
     const end = performance.now() + 8_000;
     while (!(await run<boolean>(`Boolean(${what})`).catch(() => false))) {
-      if (performance.now() > end) expect.unreachable(`never: ${what}`);
+      if (performance.now() > end) {
+        // A viewer that gave up says why, and that is what somebody has to know who reads this.
+        const seen = `[${LOOK}?.getAttribute('aria-label'), ${LOOK}?.textContent.slice(0, 300)]`;
+        expect.unreachable(`never: ${what}; there is: ${await run<string>(`${seen}.join(': ')`)}`);
+      }
       await Bun.sleep(50);
     }
   };
@@ -88,11 +92,9 @@ const opened = async (page: Page, address: string) => {
       }
     },
     has: (words: string) => until(`${LOOK}.textContent.includes(${JSON.stringify(words)})`),
-    /** Waits for it: of a book with several leaves it is said when one of them is open. */
+    /** Waits for it to be among what a screen reader hears: a viewer can say it after it has drawn. */
     hears: (words: string) =>
       until(`${LOOK}.getAttribute('aria-label').includes(${JSON.stringify(words)})`),
-    /** What a screen reader hears of it. */
-    heard: () => run<string>(`${LOOK}.getAttribute('aria-label')`),
     open: async (name: string): Promise<void> => {
       await press(name);
       await until(
@@ -126,7 +128,7 @@ const withFiles = async (
 
 e2eTest('pictures, a PDF and a Word file are drawn, and none of them runs', ({ page }) =>
   withFiles(page, async (it) => {
-    const { run, until, press, named, key, heard, open, isClean, refused } = it;
+    const { run, until, press, named, key, has, hears, open, isClean, refused } = it;
     // Nothing of the viewers is on the page before somebody opens such a file.
     expect(
       await run<boolean>(
@@ -134,7 +136,7 @@ e2eTest('pictures, a PDF and a Word file are drawn, and none of them runs', ({ p
       ),
     ).toBe(false);
     await open('hills.png');
-    expect(await heard()).toBe('Picture hills.png, 960 × 600 · 33kB');
+    await hears('Picture hills.png, 960 × 600 · 33kB');
     const size = `Math.round(${LOOK}.querySelector('img').getBoundingClientRect().width)`;
     const fitted = await run<number>(size);
     const share = `${LOOK}.querySelector('button[title="Show all of it"]').textContent`;
@@ -146,13 +148,13 @@ e2eTest('pictures, a PDF and a Word file are drawn, and none of them runs', ({ p
     expect(await run<number>(size)).toBe(fitted);
 
     await open('orders.svg');
-    expect(await heard()).toContain('240 × 160');
+    await hears('240 × 160');
     await press('Source');
     await until(`document.querySelector('dialog pre')?.textContent.includes('<svg')`);
 
     await open('guide.md');
     await until(`${LOOK}.querySelector('img')?.naturalWidth === 240`);
-    expect(await run<string>(`${LOOK}.textContent`)).toContain('<script>ran = true</script>');
+    await has('<script>ran = true</script>');
     // What is saved in its source is what is rendered then.
     await press('Source');
     await until(`document.querySelector('dialog pre')?.textContent.includes('# Refunds')`);
@@ -175,7 +177,7 @@ e2eTest('pictures, a PDF and a Word file are drawn, and none of them runs', ({ p
     await until(`${LOOK}.querySelector('canvas')`);
     await until(`${LOOK}.textContent.includes('1. Orders that were sent back')`);
     expect(await run<number>(`${LOOK}.querySelectorAll('canvas').length`)).toBeLessThan(5);
-    expect(await heard()).toContain('Page 1 of 5');
+    await hears('Page 1 of 5');
     // The one to the net and the one to a page; one that runs a script is none.
     expect(await run<number>(`${LOOK}.querySelectorAll('canvas ~ button').length`)).toBe(2);
     await named('https://example.com/orders');
@@ -203,37 +205,38 @@ e2eTest('pictures, a PDF and a Word file are drawn, and none of them runs', ({ p
 );
 
 e2eTest('a model turns, a film goes to its end, and what is left is said', ({ page }) =>
-  withFiles(page, async ({ run, until, heard, open, isClean, refused }) => {
+  withFiles(page, async ({ run, until, has, hears, open, isClean, refused }) => {
     // A machine without a graphics card says so; whoever has one sees how much there is.
     const hasGraphics = await run<boolean>(
       `document.createElement('canvas').getContext('webgl2') !== null`,
     );
     for (const model of ['ring.gltf', 'ring in one.gltf', 'ring.stl', 'scan.ply']) {
       await open(model);
-      if (hasGraphics) expect(await heard()).toMatch(/triangles|points/);
-      else expect(await run<string>(`${LOOK}.textContent`)).toContain('no 3D graphics');
+      await (hasGraphics
+        ? hears(model === 'scan.ply' ? 'points' : 'triangles')
+        : has('no 3D graphics'));
     }
     expect(await run<number>(`document.querySelectorAll('dialog canvas').length`)).toBeLessThan(2);
 
     await open('clip.mp4');
-    expect(await heard()).toContain('480 × 270 · 8s');
+    await hears('480 × 270 · 8s');
     const film = `${LOOK}.querySelector('video')`;
     // Through the service worker: no file is loaded as a whole.
     expect(await run<string>(`${film}.currentSrc`)).toContain('/deck/files/look/play/');
     await run(`${film}.currentTime = 6`);
     await until(`${film}.readyState >= 2 && !${film}.seeking && ${film}.currentTime === 6`);
     await open('notes.wav');
-    expect(await heard()).toContain('3s');
+    await hears('3s');
 
     await open('ring parts.bin');
-    expect(await run<string>(`${LOOK}.textContent`)).toContain('cannot be shown');
+    await has('cannot be shown');
     expect(await isClean()).toBe(true);
     expect(await refused()).toEqual([]);
   }),
 );
 
 e2eTest('a file that means no good stays in its place, and the page goes on', ({ page }) =>
-  withFiles(page, async ({ run, until, heard, open, isClean, refused }) => {
+  withFiles(page, async ({ run, until, has, hears, open, isClean, refused }) => {
     // The font of this one is called as a rule that lays its page over the whole window.
     await open('over all.docx');
     const paper = `[...${LOOK}.querySelectorAll('div')].find((one) => one.shadowRoot)`;
@@ -256,7 +259,7 @@ e2eTest('a file that means no good stays in its place, and the page goes on', ({
     // A square drawn a billion times.
     const began = performance.now();
     await open('again.svg');
-    expect(await run<string>(`${LOOK}.textContent`)).toContain('would stand still');
+    await has('would stand still');
     expect(performance.now() - began).toBeLessThan(5_000);
     await run(`(() => {
       const source = [...document.querySelectorAll('dialog button')].find((one) => one.textContent === 'Source');
@@ -273,7 +276,7 @@ e2eTest('a file that means no good stays in its place, and the page goes on', ({
       `document.querySelector('dialog section[aria-label$="/pointer.png"] pre')?.textContent.includes('git-lfs')`,
     );
     await open('hills.png');
-    expect(await heard()).toContain('960 × 600');
+    await hears('960 × 600');
     expect(await isClean()).toBe(true);
     expect(await refused()).toEqual([]);
   }),
@@ -281,7 +284,7 @@ e2eTest('a file that means no good stays in its place, and the page goes on', ({
 
 e2eTest('tables: the last row, another sheet, and the rows beside a database', ({ page }) =>
   withFiles(page, async (it) => {
-    const { run, until, press, key, open, leaf, cell, hears, isClean, refused } = it;
+    const { run, until, press, key, open, leaf, cell, has, hears, isClean, refused } = it;
     await open('orders.csv');
     await hears('Table orders.csv, 5,000 rows × 8 columns');
     await cell('Mug, blue');
@@ -299,6 +302,19 @@ e2eTest('tables: the last row, another sheet, and the rows beside a database', (
     }
     await leaf('Spending');
     await cell('Boxes, no. 1');
+
+    await open('stock.ods');
+    await hears('5 rows × 5 columns');
+    for (const text of ['0,45 €', '18,75 %', '04.03.2026', 'Boxes, large']) await cell(text);
+    await leaf('Shelves');
+    await hears('24 rows');
+
+    await open('sales.parquet');
+    await hears('1,200 rows × 6 columns');
+    for (const text of ['2026-03-01 01:00:00Z', 'Paris', '19.99']) await cell(text);
+    await has('Not shown here: tags');
+    await leaf('Columns');
+    for (const text of ['decimal(9, 2)', 'list<string>', 'gzip']) await cell(text);
 
     await open('app.sqlite');
     await hears('Database app.sqlite');

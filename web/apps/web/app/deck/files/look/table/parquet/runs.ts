@@ -1,0 +1,45 @@
+// Small numbers as a Parquet file writes many of them: one that stands often once, with how often, and
+// others in as few bits as they need. https://parquet.apache.org/docs/file-format/data-pages/encodings/#RLE
+import { because } from '../../errors';
+import type { Bytes } from '../../source';
+
+const MOST_BITS = 32;
+
+/** The first `count` of them, each written in `bits`. */
+export const numbersIn = (bytes: Bytes, bits: number, count: number): Uint32Array => {
+  if (bits > MOST_BITS) throw because('broken');
+  const out = new Uint32Array(count);
+  let [at, done] = [0, 0];
+  /** From this bit on, the lowest first. */
+  const numberAt = (from: number): number => {
+    let value = 0;
+    for (let got = 0; got < bits; ) {
+      const within = (from + got) & 7;
+      const byte = (bytes[(from + got) >>> 3] ?? 0) >> within;
+      const take = Math.min(8 - within, bits - got);
+      value += (byte & ((1 << take) - 1)) * 2 ** got;
+      got += take;
+    }
+    return value;
+  };
+  while (done < count) {
+    let head = 0;
+    for (let place = 1, byte = 128; byte > 127; place *= 128) {
+      if (at >= bytes.length || place >= 2 ** 35) throw because('broken');
+      byte = bytes[at] ?? 0;
+      head += (byte & 127) * place;
+      at += 1;
+    }
+    const isRun = head % 2 === 0;
+    const many = isRun ? head / 2 : ((head - 1) / 2) * 8;
+    const end = Math.min(count, done + many);
+    const long = Math.ceil(((isRun ? 1 : end - done) * bits) / 8);
+    if (at + long > bytes.length) throw because('broken');
+    if (isRun) out.fill(numberAt(at * 8), done, end);
+    else
+      for (let nth = done; nth < end; nth += 1) out[nth] = numberAt(at * 8 + (nth - done) * bits);
+    at += isRun ? long : (many / 8) * bits;
+    done = end;
+  }
+  return out;
+};

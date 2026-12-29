@@ -68,7 +68,8 @@ Pictures, PDFs, Word files, 3D models, video and sound open in the window, and s
 
 | A file | shows |
 |---|---|
-| `.csv` `.tsv` `.xlsx` | rows and columns; sheets are tabs. Press a cell to read and copy all of it |
+| `.csv` `.tsv` `.xlsx` `.ods` | rows and columns; sheets are tabs. Press a cell to read and copy all of it |
+| `.parquet` | the first rows, and under **Columns** each column with its type, how it is packed and how many rows the file has. A column of lists or maps, or one packed in a way the browser does not know, zstd for example, is named instead of shown |
 | `.db` `.sqlite` | the tables of a SQLite database, also the rows that stand only in its `-wal` file. When more than 16 MB were written there since SQLite last emptied it, be it one row again and again, none of it is read: the page then shows the older rows, and says so. Nothing is written |
 | `.zip` `.jar` `.whl` `.tar` `.tgz` `.gz` | the files in it; press one to look inside |
 | `.ipynb` | the notebook with its outputs. Nothing in it is run |
@@ -133,6 +134,7 @@ Your ingress must pass WebSockets on. Every setting, and what a Kubernetes deplo
 - **See the link again**: `docker exec lol-relay relay join`. Who is in: `docker exec lol-relay relay members`.
 - **A connection is bad**: `docker logs lol-relay` has a line each time a server is lost, with the reason and how long it had been there, when it is back, and when a page lost its connection.
 - **Take somebody out**: `docker exec lol-relay relay remove <github login>`, or the `gh:…` that `relay members` shows when two have the same login. Their keys and servers go from the relay at once. Change the password too, or the old link lets them back in: `curl -fsSL https://lol.developerz.ai/relay.sh | RELAY_PASSWORD=<new> sh`.
+- **Replace your SSH key**: Settings, **SSH key**, then **Make a new key** or one of your own. A connected server takes it at once and loses the old one. One that is switched off gets it when it is back: the relay keeps the old key for that, for 30 days at most, and the page names the servers that still wait. **Delete the old key now** ends that; such a server then wants its password once, or the new key by hand. A key you brought yourself is taken off no server.
 - **Remove a server**: its menu, **Remove server**. The relay forgets it. Nothing is stopped or deleted there: tasks go on, and `tmux -L lol ls` shows them.
 - **Leave a relay**: Settings, **Leave relay**. It deletes your servers, providers and key there.
 - **Delete your account**: Settings, **Delete account**. The site forgets you. Your relay and your servers stay as they are.

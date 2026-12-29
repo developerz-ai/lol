@@ -18,6 +18,8 @@ test('a file is looked at by its ending, in any case, and one without an ending 
     'rows.TSV': 'table',
     'report.xlsx': 'table',
     'report.xlsm': 'table',
+    'report.ods': 'table',
+    'events.parquet': 'table',
     'model.ipynb': 'notebook',
     'app.db': 'database',
     'app.db3': 'database',
@@ -47,7 +49,7 @@ test('a file is looked at by its ending, in any case, and one without an ending 
 
 test('what is text as well can be read as text', () => {
   const all =
-    'svg gltf obj csv tsv ipynb md png pdf glb xlsx xlsm db sqlite3 zip gz whl ttf woff2'.split(
+    'svg gltf obj csv tsv ipynb md png pdf glb xlsx xlsm ods parquet db sqlite3 zip gz whl ttf woff2'.split(
       ' ',
     );
   expect(all.filter((ending) => lookOf(`a.${ending}`)?.isText)).toEqual(

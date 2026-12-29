@@ -7,7 +7,9 @@ import { ttf } from './font';
 import { glb, gltf, gltfInOne, obj, ply, stl } from './models';
 import { training } from './notebook';
 import { budget, docx } from './office';
+import { stock } from './open';
 import { plugin, release } from './packed';
+import { sales } from './parquet';
 import { drawing, mark, picture } from './pictures';
 import { database, orders } from './rows';
 
@@ -163,6 +165,8 @@ export const SAMPLES: Readonly<Record<string, () => Bytes | Promise<Bytes>>> = {
   'assets/scan.ply': ply,
   'assets/orders.csv': orders,
   'assets/budget.xlsx': budget,
+  'assets/stock.ods': stock,
+  'assets/sales.parquet': sales,
   'assets/training.ipynb': training,
   'assets/app.sqlite': () => database()['app.sqlite'],
   'assets/app.sqlite-wal': () => database()['app.sqlite-wal'],

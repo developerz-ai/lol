@@ -1,0 +1,126 @@
+// The columns of a Parquet file by its schema, which is a tree: what stands in something else that is
+// there once is a column as well, `address.city`; what stands in a list or a map is none.
+import { asSeen } from '../../../../parts/from-relay';
+import { because } from '../../errors';
+import { cut } from '../../grid/text';
+import { type Element, FIXED, INT96, type Meaning, OPTIONAL, PHYSICAL, REPEATED } from './footer';
+
+/** Of a column whose values can be shown. */
+export interface Flat {
+  /** Its place among the parts of a group of rows. */
+  readonly at: number;
+  readonly physical: number;
+  readonly length: number;
+  readonly meaning: Meaning | undefined;
+  /** How many of those it stands in, and it itself, may be missing. */
+  readonly levels: number;
+}
+
+export interface Column {
+  readonly name: string;
+  readonly type: string;
+  /** Where in each group of rows its values are, or the first ones of a list. */
+  readonly at: number;
+  /** `undefined`: one of many values a row. */
+  readonly flat?: Flat;
+}
+
+interface Node {
+  readonly element: Element;
+  readonly children: readonly Node[];
+  /** So many columns without others stand before it. */
+  readonly at: number;
+}
+
+const MOST_DEEP = 64;
+const MOST_NAME = 200;
+/** Of a type: a list of things that have a hundred parts each is told by the first ones. */
+const MOST_PARTS = 20;
+
+const treeOf = (elements: readonly Element[]): Node => {
+  let [next, leaves] = [0, 0];
+  const read = (deep: number): Node => {
+    const element = elements[next];
+    if (element === undefined || deep > MOST_DEEP) throw because('broken');
+    next += 1;
+    const at = leaves;
+    if (element.physical !== undefined) {
+      if (PHYSICAL[element.physical] === undefined) throw because('broken');
+      leaves += 1;
+      return { element, at, children: [] };
+    }
+    const children: Node[] = [];
+    for (let nth = 0; nth < element.children; nth += 1) children.push(read(deep + 1));
+    return { element, at, children };
+  };
+  const root = read(0);
+  if (root.element.physical !== undefined || next !== elements.length) throw because('broken');
+  return root;
+};
+
+const SECONDS: Readonly<Record<number, string>> = { 3: 'ms', 6: 'µs', 9: 'ns' };
+
+const plainType = ({ physical = 0, length, meaning }: Element): string => {
+  const { is, places = 0, digits = 0, bits = 0, isSigned, isUtc } = meaning ?? {};
+  switch (is) {
+    case 'text':
+      return 'string';
+    case 'decimal':
+      return `decimal(${digits}, ${places})`;
+    case 'time':
+    case 'timestamp':
+      return `${is}(${SECONDS[places] ?? '?'}${isUtc === true ? ', UTC' : ''})`;
+    case 'whole':
+      return `${isSigned === true ? '' : 'u'}int${bits}`;
+    case 'date':
+    case 'uuid':
+      return is;
+    default:
+      if (physical === INT96) return 'timestamp(ns)';
+      return physical === FIXED ? `fixed(${length})` : (PHYSICAL[physical] ?? '');
+  }
+};
+
+const named = (text: string): string => asSeen(cut(text, MOST_NAME));
+const short = (text: string): string => (text.length > MOST_NAME ? `${named(text)}…` : text);
+
+/** As the programs that work with such files write it: `list<struct<name: string, count: int32>>`. */
+const typeOf = ({ element, children }: Node, isOne = false): string => {
+  const { meaning, physical, repetition } = element;
+  if (repetition === REPEATED && !isOne)
+    return short(`list<${typeOf({ element, children, at: 0 }, true)}>`);
+  if (physical !== undefined) return plainType(element);
+  const [inside] = children;
+  if ((meaning?.is === 'list' || meaning?.is === 'map') && children.length === 1 && inside) {
+    // What is repeated has the values in it, or is one itself, as it was before there was a rule.
+    const { children: values } = inside;
+    if (meaning.is === 'map') return short(`map<${values.map((one) => typeOf(one)).join(', ')}>`);
+    const value = values.length === 1 && values[0] ? values[0] : inside;
+    return short(`list<${typeOf(value, true)}>`);
+  }
+  const parts = children
+    .slice(0, MOST_PARTS)
+    .map((child) => `${named(child.element.name)}: ${typeOf(child)}`);
+  return short(`struct<${parts.join(', ')}${children.length > MOST_PARTS ? ', …' : ''}>`);
+};
+
+export const columnsOf = (elements: readonly Element[]): readonly Column[] => {
+  const columns: Column[] = [];
+  const add = (node: Node, before: string, above: number): void => {
+    const { element, children, at } = node;
+    const { physical, length, meaning, repetition } = element;
+    const name = short(before + named(element.name));
+    const levels = above + (repetition === OPTIONAL ? 1 : 0);
+    const isMany = repetition === REPEATED || meaning?.is === 'list' || meaning?.is === 'map';
+    if (isMany || (physical === undefined && children.length === 0)) {
+      columns.push({ name, at, type: typeOf(node) });
+    } else if (physical === undefined) {
+      for (const child of children) add(child, `${name}.`, levels);
+    } else {
+      const flat = { at, physical, length, meaning, levels };
+      columns.push({ name, at, type: typeOf(node), flat });
+    }
+  };
+  for (const child of treeOf(elements).children) add(child, '', 0);
+  return columns;
+};

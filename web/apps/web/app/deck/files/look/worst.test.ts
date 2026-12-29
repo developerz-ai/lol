@@ -1,6 +1,13 @@
 // Each reader of a file with megabytes of the letters that are worst for it. A pattern that takes the
 // square of their number, or doubles with each, would not come back: so it is few of them at first.
 import { expect, test } from '@ultimat3/testing';
+import {
+  BINARY,
+  BOOLEAN,
+  INT32,
+  int32,
+  parquetOf,
+} from '../../../../../../packages/relay/dev/samples/parquet';
 import { stopwatch } from '../../../../test/stopwatch';
 import { asSeen } from '../../parts/from-relay';
 import { joined, rowsIn, shownName, top } from './archive/folders';
@@ -21,6 +28,8 @@ import { printed } from './notebook/print';
 import { rowsIn as tableIn } from './notebook/rows';
 import { isDeeper } from './scan';
 import { csvBook } from './table/csv';
+import { odsBook } from './table/ods';
+import { parquetBook } from './table/parquet';
 import { formatOf } from './table/xlsx/format';
 import { readSheet } from './table/xlsx/sheet';
 import { readLooks, readTexts } from './table/xlsx/words';
@@ -200,13 +209,14 @@ const READERS: Readonly<Record<string, readonly [(text: string) => unknown, ...s
 const MORE: typeof READERS = {
   'a table as text': [
     async (text) => {
-      for (const file of [text, `"${text}`, `1,"${text}\n"a`]) {
+      for (const file of [text, `"${text}`, `1,"${text}\n"a`, `1,"\\"${text}a"`]) {
         const book = csvBook(aStage('/a.csv', { '/a.csv': file }).stage).catch(() => []);
         const table = await (await book)[0]?.open();
         await table?.rows(0, Math.min(table.size, 100));
       }
     },
     ...['"', '"\n', ',"\n', ',""\n', '"" ', ' ', ' "', '\n', ',;\n', ',', '1', 'a@', '\u00a0'],
+    ...['\\', '\\\\', '\\"', '\\a', '\\\n'],
   ],
   'the names in an archive': [
     async (text) => {
@@ -292,6 +302,66 @@ const MORE: typeof READERS = {
       '</row><mergeCell ref="A1:XFD9"/><row>',
       '</row><row r="1"><c><v>1</v></c>',
     ],
+  ],
+  'an OpenDocument sheet': [
+    async (text) => {
+      const [row, cell] = ['<table:table-row>', '<table:table-cell office:value-type="float"'];
+      for (const inside of [
+        text,
+        `${row}${text}`,
+        `${row}${cell} office:value="${text}"/></table:table-row>`,
+        `${row}${cell}><text:p>${text}`,
+        `${row}${cell}><text:p>${text}</text:p></table:table-cell></table:table-row>`,
+      ]) {
+        const sheet = `<table:table table:name="a">${inside}</table:table>`;
+        const bytes = new TextEncoder().encode(`<office:spreadsheet>${sheet}</office:spreadsheet>`);
+        const { length: size } = bytes;
+        const entry = { name: 'content.xml', size, packed: 0, method: 0, isLocked: false };
+        const { stage } = aStage('/a.ods', {});
+        const zip = { entries: [{ ...entry, sum: 0, at: 0 }], more: false, isCut: false };
+        const book = await odsBook(stage, { ...zip, unpack: async () => bytes }).catch(() => []);
+        const table = await book[0]?.open().catch(() => undefined);
+        await table?.rows(0, Math.min(table.size, 100));
+      }
+    },
+    ...['<', '<a', '<a>', '<a/>', ' ', 'a', '&', '&amp;', '<!-- -->', '<table:table>', '<text:p/>'],
+    ...[
+      '<table:table-row table:number-rows-repeated="1048576"/>',
+      '<table:table-row table:number-rows-repeated="1048576"><table:table-cell table:number-columns-repeated="16384"><text:p>a</text:p></table:table-cell></table:table-row>',
+      '<table:table-cell table:number-columns-repeated="16384"><text:p>a</text:p></table:table-cell>',
+      '<text:s text:c="999999999"/>',
+      '<text:span/> ',
+      '</table:table><table:table>',
+      '<office:annotation/>',
+    ],
+  ],
+  'a Parquet file': [
+    async (text) => {
+      const some = Uint8Array.from(text, (sign) => sign.charCodeAt(0));
+      const tail = Uint8Array.of(...int32(some.length), ...new TextEncoder().encode('PAR1'));
+      const column = { name: 'a', values: Array.from({ length: 8 }, () => int32(1)) };
+      const foot = new Uint8Array(await new Blob([some, tail]).arrayBuffer());
+      const files = [foot];
+      for (const [type, encoding] of [
+        [INT32, 0],
+        [BINARY, 0],
+        [BOOLEAN, 3],
+        [INT32, 8],
+      ] as const) {
+        for (const codec of [0, 1, 2]) {
+          files.push(parquetOf([{ ...column, type, codec, other: [encoding, some] }]));
+        }
+      }
+      for (const file of files) {
+        const { stage } = aStage('/a.parquet', { '/a.parquet': file });
+        const book = await parquetBook(stage).catch(() => []);
+        const table = await book[0]?.open().catch(() => undefined);
+        await table?.rows(0, Math.min(table.size, 100));
+      }
+    },
+    ...['\0', '\x01', '\x03', '\x15', '\x19', '\x1b', '\x1c', '\xff', '\xfe\xff\xff\xff\x07'],
+    // Lists of structs, and structs with a list of these in them, each with nothing in it.
+    ...['\x19\xfc\xff\xff\xff\x07', '\x29\xfc\xff\xff\xff\x07\0', '\x4c\x18\x01a\0', 'a'],
   ],
   'how a number is shown': [
     // Longer ones are not read.
