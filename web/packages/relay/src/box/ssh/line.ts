@@ -33,6 +33,8 @@ export interface LineTarget {
   readonly port: number;
   readonly user: string;
   readonly key: () => { readonly privateKey: string; readonly publicKey: string };
+  /** The private key before it, while the server may not have the new one yet. */
+  readonly before: () => string | null;
   readonly pinned: () => string | null;
   readonly pin: (hostKey: string) => void;
 }
@@ -172,10 +174,15 @@ export class Line {
     for (const trunk of [...trunks, ...this.#alone]) trunk.hangUp();
   }
 
-  async #dial(given: OpenWith = {}): Promise<{ opened: Opened } | { failure: Failure }> {
+  /** `alone`: with the key there is now and no other. */
+  async #dial(
+    given: OpenWith = {},
+    alone = false,
+  ): Promise<{ opened: Opened } | { failure: Failure }> {
     let failure: Failure | undefined;
     try {
       const address = await this.#target.address();
+      const before = alone ? null : this.#target.before();
       const opened = await this.#gate.pass(`${address} ${this.#target.port}`, (failed) =>
         connect(
           {
@@ -183,6 +190,7 @@ export class Line {
             port: this.#target.port,
             user: this.#target.user,
             ...this.#target.key(),
+            ...(before === null ? {} : { before }),
             pinned: this.#target.pinned(),
             ...given,
             ...(this.#timeoutMs === undefined ? {} : { timeoutMs: this.#timeoutMs }),
@@ -290,9 +298,9 @@ export class Line {
     return this.#spare;
   }
 
-  async #another(): Promise<Opened> {
+  async #another(alone = false): Promise<Opened> {
     const turn = this.#turn;
-    const dialed = await this.#dial();
+    const dialed = await this.#dial({}, alone);
     if ('failure' in dialed) {
       const { code, message, fix } = dialed.failure.why;
       throw refuse(code, message, fix);
@@ -305,7 +313,7 @@ export class Line {
   /** Runs a script on a connection made for it alone, so signed in with the key there is now. */
   async runAnew(script: string, options: RunOptions = {}): Promise<Ran> {
     if (!this.up) throw OFFLINE();
-    const trunk = new Trunk(await this.#another(), false);
+    const trunk = new Trunk(await this.#another(true), false);
     this.#alone.add(trunk);
     try {
       const open = async (how: ChannelOptions) =>

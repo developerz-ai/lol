@@ -62,6 +62,7 @@ const TABLE: { readonly [C in Exclude<Call, 'hello'>]: Attack } = {
   'defaults.set': { own: { model: 'router/other' } },
   'key.set': { own: { privateKey: 'mallory' } },
   'key.make': { own: {} },
+  'key.forget': { own: {} },
 };
 
 const calls = Object.entries(TABLE) as [keyof typeof TABLE, Attack][];
@@ -78,10 +79,16 @@ test.each(calls)('%s reaches nothing of another member', async (call, attack) =>
   await ann.ask('provider.set', set);
   await ann.ask('defaults.set', { model: 'router/m1' });
   const theirs = world.store.of('gh:1');
+  theirs.replaceKey(
+    { ...theirs.key(), publicKey: 'the next one' },
+    Number.MAX_SAFE_INTEGER,
+    new Set(),
+  );
   const rows = () =>
     JSON.stringify([
       theirs.boxes(),
       theirs.key(),
+      theirs.oldKey(added.id),
       theirs.providers(),
       theirs.model(),
       theirs.notifyToken(),

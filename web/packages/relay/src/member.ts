@@ -6,7 +6,7 @@ import { History } from './history';
 import { type Notifier, needsYou, noticeOf } from './notify';
 import type { Page } from './page';
 import { Pages } from './pages';
-import { refuse } from './problem';
+import { problemIn, refuse } from './problem';
 import { ProviderDesk, type ProviderDeskParts } from './providers/desk';
 import type { Dial } from './reach';
 import type { MemberStore } from './store/member-store';
@@ -31,7 +31,15 @@ const SENT_A_SECOND = 256 * 1024;
 /** Closed, reloaded, or gone elsewhere: what a browser says of a page that nobody lost. */
 const LEFT: ReadonlySet<number> = new Set([1000, 1001, 1005]);
 /** A box that hangs does not hold up a new key, or a goodbye. */
-const DISTRUST_WITHIN = 5_000;
+const KEYS_WITHIN = 5_000;
+/** For a server that is away: longer than a holiday, and not for good. */
+const OLD_KEY_DAYS = 30;
+const DAY = 24 * 60 * 60_000;
+
+/** Until all of it is done, or for so long. */
+const inTime = async (all: readonly Promise<unknown>[]): Promise<void> => {
+  await Promise.race([Promise.all(all), Bun.sleep(KEYS_WITHIN)]);
+};
 
 const shownKey = ({ publicKey, fingerprint, source }: SshKey): SshKey => ({
   publicKey,
@@ -84,11 +92,22 @@ export class Member {
     for (const page of this.pages) page.push(key, push);
   }
 
+  /** With what only the store knows of it. */
+  private shown(box: Box): Box {
+    const old = this.store.oldKey(box.id);
+    return old === null ? box : { ...box, oldKeyUntil: old.until };
+  }
+
+  private tellBox(box: Box): void {
+    this.push(`box:${box.id}`, { t: 'box', box: this.shown(box) });
+  }
+
   private makeHost(spec: BoxSpec): BoxHost {
     const { id } = spec;
     const env: BoxEnv = {
       spec,
       key: () => this.store.key(),
+      oldKey: () => this.store.oldKey(id)?.privateKey ?? null,
       providers: () => this.store.providers(),
       defaults: () => ({ model: this.store.model() }),
       notes: this.store.notes(id),
@@ -100,11 +119,14 @@ export class Member {
     const { log, providers } = this.parts;
     const way = wayOf(() => this.me.login, log, providers.now);
     const host: BoxHost = this.parts.ssh.host(env, {
+      signedIn: () => {
+        if (isMine()) void this.handOver(id, host);
+      },
       box: (box) => {
         if (!isMine()) return; // a last word of one that was removed
         way(box);
         for (const page of this.pages) page.drop(`vitals:${id}`);
-        this.push(`box:${id}`, { t: 'box', box });
+        this.tellBox(box);
       },
       vitals: (vitals) => {
         if (!isMine()) return;
@@ -185,8 +207,8 @@ export class Member {
     const hosts = [...this.hosts.values()];
     return {
       me: this.me,
-      relay,
-      boxes: hosts.map((host) => host.box()).sort((a, b) => a.order - b.order),
+      relay: { ...relay, oldKeyDays: OLD_KEY_DAYS },
+      boxes: hosts.map((host) => this.shown(host.box())).sort((a, b) => a.order - b.order),
       sessions: hosts.flatMap((host) => host.sessions()),
       providers: this.providers.list(),
       key: this.key,
@@ -263,9 +285,9 @@ export class Member {
     for (const spec of moved) {
       const its = this.host(spec.id);
       its.edit(spec);
-      this.push(`box:${spec.id}`, { t: 'box', box: its.box() });
+      this.tellBox(its.box());
     }
-    return host.box();
+    return this.shown(host.box());
   }
 
   async removeBox(id: string): Promise<void> {
@@ -296,54 +318,83 @@ export class Member {
   }
 
   /**
-   * The new key goes to every box that answers before it takes the old one's place, and the old one
-   * leaves those that took it: it may be replaced because somebody else has it.
+   * Another key from now on. A box that answers takes it at once, any other when it is back: until
+   * then the store keeps the old one for it.
    */
   async changeKey(key: KeyPair): Promise<void> {
-    const old = this.key;
-    const took: BoxHost[] = [];
-    await Promise.all(
-      this.online().map(async (host) => {
-        try {
-          await host.trust(key);
-          took.push(host);
-        } catch (thrown) {
-          this.parts.log('a box did not take a key', thrown);
-        }
-      }),
-    );
-    this.store.setKey(key);
+    const strangers = new Set<string>();
+    for (const [id, host] of this.hosts) {
+      const { state, why } = host.box();
+      // One that is not who it was did not get as far as the key.
+      if (state === 'refused' && why?.code !== 'host_key_changed') strangers.add(id);
+    }
+    this.store.replaceKey(key, this.parts.providers.now() + OLD_KEY_DAYS * DAY, strangers);
     this.key = shownKey(key);
-    if (old.publicKey !== key.publicKey) await this.distrust(took, old, { leaving: false });
+    await inTime([...this.hosts].map(([id, host]) => this.handOver(id, host)));
+    this.tellBoxes();
     // One that did not take the old key may take this one; by itself it does not ask again.
     this.each((host) => {
       if (host.box().state === 'refused') host.open();
     });
   }
 
-  private online(): readonly BoxHost[] {
-    return [...this.hosts.values()].filter((host) => host.box().state === 'online');
+  /**
+   * The key of now goes to a box that may not have it, and those before it leave: one of them may
+   * have been replaced because somebody else has it. Cut off anywhere, the next connection does it.
+   */
+  private async handOver(id: string, host: BoxHost): Promise<void> {
+    const { state } = host.box();
+    if (state === 'offline' || state === 'refused') return;
+    if (this.store.oldKeys(id).length === 0) return;
+    const key = this.store.key();
+    /** Not when the box was removed meanwhile, or yet another key came. */
+    const holds = () => this.hosts.get(id) === host && this.key.publicKey === key.publicKey;
+    try {
+      await host.trust(key);
+      await host.prove();
+      if (!holds()) return;
+      this.store.keyWorks(id);
+      this.tellBox(host.box());
+      for (const publicKey of this.store.oldKeys(id)) {
+        await host.distrust(publicKey, { leaving: false });
+        if (!holds()) return;
+        this.store.takenOff(id, publicKey);
+      }
+    } catch (thrown) {
+      if (problemIn(thrown)?.code === 'offline') return; // that is in the log already
+      this.parts.log('a box did not take a key', thrown);
+    }
   }
 
-  /** Only a key the relay made: the member's own may have been there before, as their only way in. */
-  private async distrust(
-    hosts: readonly BoxHost[],
-    key: SshKey,
-    how: { readonly leaving: boolean },
-  ): Promise<void> {
-    if (key.source !== 'made') return;
-    const done = hosts.map((host) =>
-      host.distrust(key.publicKey, how).catch((thrown) => {
-        this.parts.log('a box kept an old key', thrown);
-      }),
-    );
-    await Promise.race([Promise.all(done), Bun.sleep(DISTRUST_WITHIN)]);
+  private tellBoxes(): void {
+    this.each((host) => this.tellBox(host.box()));
+  }
+
+  /** The old key goes now, whoever still waits for it: its member says so. */
+  forgetOldKeys(): void {
+    if (this.store.dropOldKeys(Number.MAX_SAFE_INTEGER)) this.tellBoxes();
+  }
+
+  /** What was kept long enough goes. */
+  sweep(): void {
+    if (this.store.dropOldKeys(this.parts.providers.now())) this.tellBoxes();
   }
 
   /** For good: the key that is deleted here is taken off the boxes that can be reached. */
   async leave(code: number, why: string): Promise<void> {
     this.pages.close(code, why);
-    await this.distrust(this.online(), this.key, { leaving: true });
+    const { publicKey, source } = this.key;
+    // Only a key the relay made: the member's own may have been there before, as their only way in.
+    if (source === 'made') {
+      const online = [...this.hosts.values()].filter((host) => host.box().state === 'online');
+      await inTime(
+        online.map((host) =>
+          host.distrust(publicKey, { leaving: true }).catch((thrown) => {
+            this.parts.log('a box kept an old key', thrown);
+          }),
+        ),
+      );
+    }
     await this.close(code, why);
   }
 

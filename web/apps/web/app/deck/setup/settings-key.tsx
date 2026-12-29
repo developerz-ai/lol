@@ -2,7 +2,7 @@
 
 import type { JSX } from '@solidjs/web';
 import type { Problem } from '@web/protocol';
-import { createSignal, Show } from 'solid-js';
+import { createMemo, createSignal, Show } from 'solid-js';
 import { Button } from '../parts/button';
 import { TextField } from '../parts/field';
 import { Confirm } from '../parts/sheet';
@@ -18,6 +18,8 @@ import { KeyLine } from './key-line';
 import { looksPrivate } from './private-key';
 import styles from './settings.module.scss';
 
+const DAY = 24 * 60 * 60_000;
+
 export function KeySettings(props: { readonly relay: RelayLink }): JSX.Element {
   const t = useT();
   const deck = useDeck();
@@ -26,6 +28,13 @@ export function KeySettings(props: { readonly relay: RelayLink }): JSX.Element {
   const make = async (): Promise<void> => {
     await deck.call(props.relay.id, 'key.make', {});
     toast.say(t('setup.key.made'));
+  };
+  /** An older relay does it only where it is connected. */
+  const makeWords = (): string => {
+    const days = props.relay.info()?.oldKeyDays;
+    return days === undefined
+      ? t('setup.key.makeWords')
+      : t('setup.key.makeWordsKept', { count: days });
   };
   return (
     <>
@@ -49,6 +58,7 @@ export function KeySettings(props: { readonly relay: RelayLink }): JSX.Element {
           </section>
         )}
       </Show>
+      <OldKey relay={props.relay} />
       <section class={styles.group}>
         <Show
           when={over() === 'bring'}
@@ -69,10 +79,47 @@ export function KeySettings(props: { readonly relay: RelayLink }): JSX.Element {
           onConfirm={make}
           onClose={() => setOver(undefined)}
         >
-          {t('setup.key.makeWords')}
+          {makeWords()}
         </Confirm>
       </Show>
     </>
+  );
+}
+
+/** The servers that have yet to take the new key, while the relay keeps the old one for them. */
+function OldKey(props: { readonly relay: RelayLink }): JSX.Element {
+  const t = useT();
+  const deck = useDeck();
+  const [asking, setAsking] = createSignal(false);
+  const waiting = createMemo(() =>
+    deck.boxIds().flatMap((id) => {
+      const box = deck.relayOf(id)?.id === props.relay.id ? deck.box(id) : undefined;
+      return box?.oldKeyUntil === undefined ? [] : [{ name: box.name, until: box.oldKeyUntil }];
+    }),
+  );
+  const names = (): string =>
+    new Intl.ListFormat(t.locale).format(waiting().map(({ name }) => name));
+  const days = (): number =>
+    Math.max(1, Math.ceil((Math.max(...waiting().map(({ until }) => until)) - deck.now()) / DAY));
+  return (
+    <Show when={waiting().length > 0}>
+      <section class={styles.group}>
+        <p class={form.words}>{t('setup.key.waits', { names: names(), count: days() })}</p>
+        <div class={form.actions}>
+          <Button onClick={() => setAsking(true)}>{t('setup.key.forget')}</Button>
+        </div>
+      </section>
+      <Show when={asking()}>
+        <Confirm
+          title={t('setup.key.forgetTitle')}
+          action={t('setup.key.forget')}
+          onConfirm={() => deck.call(props.relay.id, 'key.forget', {})}
+          onClose={() => setAsking(false)}
+        >
+          {t('setup.key.forgetWords', { names: names() })}
+        </Confirm>
+      </Show>
+    </Show>
   );
 }
 

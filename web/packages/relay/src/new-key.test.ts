@@ -1,0 +1,236 @@
+// A member's key is replaced: what becomes of each server, on real ones, over a restart too.
+import { afterAll, expect, setDefaultTimeout, test } from 'bun:test';
+import type { Box } from '@web/protocol';
+import { ssh } from './box';
+import { Host } from './box/host';
+import type { BoxHost, KeyPair } from './box/port';
+import { makeGate } from './box/ssh/gate';
+import { furnish } from './box/testing/host';
+import { closeLeft, type Sshd, type SshdOptions, startSshd } from './box/testing/sshd';
+import { Member } from './member';
+import { Store } from './store/store';
+import { Uploads } from './uploads';
+
+setDefaultTimeout(120_000);
+afterAll(closeLeft);
+
+const FILE = '.ssh/authorized_keys';
+const DAY = 24 * 60 * 60_000;
+const me = { uid: 'gh:1', login: 'ann', name: 'Ann', avatar: null };
+
+/** A member of a relay with real connections, and servers that know the key they came with. */
+const start = async (first?: KeyPair) => {
+  await using made = new AsyncDisposableStack();
+  const store = Store.open(':memory:', 'a secret that is long enough for this');
+  const key = first ?? (await ssh.makeKey());
+  const clock = { now: 1_800_000_000_000 };
+  store.join(me, key, 1);
+  const logs: string[] = [];
+  const hosts = new Map<string, BoxHost>();
+  const waiting = new Set<() => void>();
+  const look = (): void => {
+    for (const each of waiting) each();
+  };
+  const run = (): Member =>
+    new Member(me, store.of(me.uid), {
+      ssh: {
+        ...ssh,
+        host: (env, events) => {
+          const host = new Host(
+            env,
+            {
+              ...events,
+              box: (box) => {
+                events.box(box);
+                look();
+              },
+            },
+            { gate: makeGate(), pauses: [0], installer: 'file:///none' },
+          );
+          hosts.set(env.spec.id, host);
+          return host;
+        },
+      },
+      dial: async () => '127.0.0.1',
+      notifier: { send: async () => 'sent' },
+      uploads: new Uploads(() => clock.now),
+      log: (line, thrown) => logs.push(`${line} ${thrown ?? ''}`),
+      providers: {
+        fetch: async () => new Response(null, { status: 404 }),
+        dial: async () => '127.0.0.1',
+        now: () => clock.now,
+        sleep: async () => {},
+        version: 'test',
+        device: 'test',
+        log: () => {},
+      },
+    });
+  let member = run();
+  made.defer(() => member.close(1001, 'over'));
+  const servers = made.use(new AsyncDisposableStack());
+  const all = made.move();
+  return {
+    store: store.of(me.uid),
+    key,
+    clock,
+    logs,
+    member: () => member,
+    /** A server with the member's key in its file, on the list and connected. */
+    async server(options: SshdOptions = {}, host = 'one.example.com', at?: Sshd) {
+      const sshd = at ?? servers.use(await startSshd({ readsKeys: true, ...options }));
+      if (at === undefined) {
+        await furnish(sshd);
+        await sshd.write(FILE, `# mine\n${key.publicKey}\n`);
+      }
+      const { id } = member.addBox({ host, port: sshd.port, user: 'dev' });
+      return { id, sshd };
+    },
+    box: (id: string): Box => member.host(id).box(),
+    until: (done: () => boolean): Promise<void> =>
+      new Promise((resolve) => {
+        const check = (): void => {
+          if (!done()) return;
+          waiting.delete(check);
+          resolve();
+        };
+        waiting.add(check);
+        check();
+      }),
+    async restart() {
+      await member.close(1001, 'restart');
+      member = run();
+    },
+    [Symbol.asyncDispose]: () => all.disposeAsync(),
+  };
+};
+type World = Awaited<ReturnType<typeof start>>;
+
+const online = (it: World, id: string) => it.until(() => it.box(id).state === 'online');
+const away = async (it: World, id: string, sshd: Sshd) => {
+  await sshd.listen(false);
+  await it.until(() => it.box(id).state === 'offline');
+};
+/** It has the key of now, and the relay keeps no other for it. */
+const settled = async (it: World, id: string): Promise<void> => {
+  while (it.store.oldKeys(id).length > 0) await Bun.sleep(5);
+  await online(it, id);
+};
+
+test('a server that was away lets its member in when it is back, and has the new key alone', async () => {
+  await using it = await start();
+  const { id, sshd } = await it.server();
+  await online(it, id);
+  await away(it, id, sshd);
+  const key = await ssh.makeKey();
+  await it.member().changeKey(key);
+  expect(it.store.oldKey(id)?.until).toBe(it.clock.now + 30 * DAY);
+  sshd.logins.length = 0;
+  await sshd.listen(true);
+  await settled(it, id);
+  expect(await sshd.read(FILE)).toBe(`# mine\n${key.publicKey}\n`);
+  expect(it.store.oldKey(id)).toBeNull();
+  expect(sshd.logins).not.toContain('publickey no');
+  expect(it.logs.join()).not.toMatch(/ssh-ed25519|PRIVATE|SHA256/);
+  // From here on the new one alone.
+  sshd.logins.length = 0;
+  await it.restart();
+  await online(it, id);
+  expect(sshd.logins).toEqual(['publickey ok']);
+});
+
+test('one that is there takes the new key at once, and nothing of the old one is kept', async () => {
+  await using it = await start();
+  const { id, sshd } = await it.server();
+  await online(it, id);
+  const key = await ssh.makeKey();
+  await it.member().changeKey(key);
+  expect(await sshd.read(FILE)).toBe(`# mine\n${key.publicKey}\n`);
+  expect(it.store.oldKeys(id)).toEqual([]);
+});
+
+test('two new keys and a restart of the relay while it is away: the key it has is the one that counts', async () => {
+  await using it = await start();
+  const { id, sshd } = await it.server();
+  await online(it, id);
+  await away(it, id, sshd);
+  await it.member().changeKey(await ssh.makeKey());
+  it.clock.now += DAY;
+  const last = await ssh.makeKey();
+  await it.member().changeKey(last);
+  // The time counts from the key it has, not from the last change.
+  expect(it.store.oldKey(id)?.until).toBe(it.clock.now + 29 * DAY);
+  await it.restart();
+  await sshd.listen(true);
+  await settled(it, id);
+  expect(await sshd.read(FILE)).toBe(`# mine\n${last.publicKey}\n`);
+});
+
+test('a key the member brought stays on the server, and its private half goes from the relay', async () => {
+  const own = { ...(await ssh.makeKey()), source: 'brought' as const };
+  await using it = await start(own);
+  const { id, sshd } = await it.server();
+  await online(it, id);
+  await away(it, id, sshd);
+  const key = await ssh.makeKey();
+  await it.member().changeKey(key);
+  await sshd.listen(true);
+  await settled(it, id);
+  expect(await sshd.read(FILE)).toBe(`# mine\n${own.publicKey}\n${key.publicKey}\n`);
+  expect(it.store.oldKey(id)).toBeNull();
+});
+
+test('while the new key does not sign in the old one stays, there and here', async () => {
+  await using it = await start();
+  // It goes by another file than the one the key is put in.
+  const { id, sshd } = await it.server({ readsKeys: false });
+  sshd.accept.add(it.key.publicKey);
+  await online(it, id);
+  await away(it, id, sshd);
+  const key = await ssh.makeKey();
+  await it.member().changeKey(key);
+  await sshd.listen(true);
+  while (!it.logs.some((line) => line.includes('did not take'))) await Bun.sleep(5);
+  await online(it, id);
+  expect(await sshd.read(FILE)).toBe(`# mine\n${it.key.publicKey}\n${key.publicKey}\n`);
+  expect(it.store.oldKey(id)?.privateKey).toBe(it.key.privateKey);
+  expect(it.logs.join()).not.toMatch(/ssh-ed25519|PRIVATE|SHA256/);
+  // Somebody puts that right there.
+  sshd.accept.add(key.publicKey);
+  sshd.cut();
+  await settled(it, id);
+  expect(await sshd.read(FILE)).toBe(`# mine\n${key.publicKey}\n`);
+});
+
+test('one machine under two names: what the first visit did is no trouble for the second', async () => {
+  await using it = await start();
+  const one = await it.server();
+  const two = await it.server({}, 'two.example.com', one.sshd);
+  await online(it, one.id);
+  await online(it, two.id);
+  await one.sshd.listen(false);
+  await it.until(() => [one, two].every(({ id }) => it.box(id).state === 'offline'));
+  const key = await ssh.makeKey();
+  await it.member().changeKey(key);
+  await one.sshd.listen(true);
+  await settled(it, one.id);
+  await settled(it, two.id);
+  expect(await one.sshd.read(FILE)).toBe(`# mine\n${key.publicKey}\n`);
+});
+
+test('the old key dropped by its member lets nobody in, and still leaves the server later', async () => {
+  await using it = await start();
+  const { id, sshd } = await it.server({ methods: ['publickey', 'password'], password: 'right' });
+  await online(it, id);
+  await away(it, id, sshd);
+  const key = await ssh.makeKey();
+  await it.member().changeKey(key);
+  it.member().forgetOldKeys();
+  expect(it.store.oldKey(id)).toBeNull();
+  sshd.logins.length = 0;
+  await sshd.listen(true);
+  await it.until(() => it.box(id).state === 'refused');
+  expect(sshd.logins).toEqual(['publickey no']);
+  it.member().host(id).open({ password: 'right' });
+  await settled(it, id);
+  expect(await sshd.read(FILE)).toBe(`# mine\n${key.publicKey}\n`);
+});

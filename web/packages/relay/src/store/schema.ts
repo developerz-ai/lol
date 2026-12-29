@@ -62,6 +62,18 @@ export const STEPS: readonly string[] = [
     state TEXT NOT NULL
   ) STRICT, WITHOUT ROWID;
   `,
+  // The keys before the member's own of now, for a server that may still have them in its file:
+  // `private` while the new one has not signed in there, until `until` at most.
+  `
+  CREATE TABLE old_keys (
+    box TEXT NOT NULL REFERENCES boxes ON DELETE CASCADE,
+    public TEXT NOT NULL,
+    source TEXT NOT NULL,
+    private BLOB,
+    until INTEGER NOT NULL,
+    PRIMARY KEY (box, public)
+  ) STRICT, WITHOUT ROWID;
+  `,
 ];
 
 export const migrate = (db: Database, steps: readonly string[] = STEPS): void => {

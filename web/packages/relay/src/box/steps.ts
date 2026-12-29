@@ -24,14 +24,17 @@ const LOL_EACH_MS = 24 * 60 * 60_000;
 const LOL_AGAIN_MS = 30 * 60_000;
 const STATES: ReadonlySet<string> = new Set<StepState>(['done', 'skipped', 'failed']);
 
+export interface StepsOptions {
+  /** The address of lol's installer. */
+  readonly installer?: string;
+  readonly lolAgainMs?: number;
+  readonly lolEachMs?: number;
+}
+
 export interface StepsEnv {
   readonly line: Line;
   readonly notes: Notes;
-  readonly options: {
-    readonly installer?: string;
-    readonly lolAgainMs?: number;
-    readonly lolEachMs?: number;
-  };
+  readonly options: StepsOptions;
   providers(): readonly ProviderSecret[];
   githubToken(): Promise<string | null>;
   changed(): void;

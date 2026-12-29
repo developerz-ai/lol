@@ -61,7 +61,10 @@ export const fakeRelays = (parts: {
         const seen = read().seenAt;
         return seen === undefined ? parts.now() : seen;
       },
-      info: () => ({ id, name: read().name, version: '0.1.0' }),
+      info: () => {
+        const { name, oldKeyDays } = read();
+        return { id, name, version: '0.1.0', ...(oldKeyDays === undefined ? {} : { oldKeyDays }) };
+      },
       key: () => read().key,
       providers: () => read().providers,
       defaults: () => read().defaults,
@@ -181,6 +184,14 @@ export const fakeRelays = (parts: {
         const key = { ...parts.model.key, publicKey: 'ssh-ed25519 AAAAnew lol-relay' };
         set(idOf(at), { key });
         return key;
+      },
+      'key.forget': (_, at) => {
+        parts.setBoxes((all) =>
+          all.map(({ oldKeyUntil, ...box }) =>
+            oldKeyUntil === undefined || idOf(box.id) === idOf(at) ? box : { ...box, oldKeyUntil },
+          ),
+        );
+        return null;
       },
     },
   };

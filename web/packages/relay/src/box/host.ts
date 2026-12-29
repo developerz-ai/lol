@@ -11,7 +11,7 @@ import type {
   Vitals,
 } from '@web/protocol';
 import { problemIn, refuse } from '../problem';
-import { distrust, STILL_REFUSED, trust } from './authorized';
+import { distrust, letIn, prove, STILL_REFUSED, trust } from './authorized';
 import { once, type Share, shareOf } from './bounds';
 import { Keeper } from './care';
 import { earlier } from './events';
@@ -39,7 +39,7 @@ import { Recent } from './recent';
 import { Sessions } from './sessions';
 import { Line, type LineOptions } from './ssh/line';
 import { OFFLINE } from './ssh/trunk';
-import { Steps } from './steps';
+import { Steps, type StepsOptions } from './steps';
 import { openTerminal } from './terminal/open';
 
 /** Before a script that stays is started again on a connection that is still there. */
@@ -51,13 +51,9 @@ const SILENT_MS = 90_000;
 const HOST_KEY = 'hostkey';
 const FACTS = 'facts';
 
-export interface HostOptions extends LineOptions {
-  /** The address of lol's installer. */
-  readonly installer?: string;
+export interface HostOptions extends LineOptions, StepsOptions {
   readonly againMs?: number;
   readonly silentMs?: number;
-  readonly lolAgainMs?: number;
-  readonly lolEachMs?: number;
 }
 
 export class Host implements BoxHost {
@@ -112,6 +108,7 @@ export class Host implements BoxHost {
         port: env.spec.port,
         user: env.spec.user,
         key: () => env.key(),
+        before: () => env.oldKey(),
         pinned: () => notes.get(HOST_KEY),
         pin: (hostKey) => this.#pin(hostKey),
       },
@@ -232,22 +229,20 @@ export class Host implements BoxHost {
   async #arrive(by: 'key' | 'password'): Promise<void> {
     const turn = this.#turn;
     if (by === 'password') {
-      try {
-        await this.trust(this.#env.key());
-      } catch (error) {
-        if (turn !== this.#turn) return;
-        const why = problemIn(error) ?? { code: 'box_failed', message: 'Your key was not added.' };
+      const why = await letIn(this.#line, this.#env.key());
+      if (turn !== this.#turn) return;
+      if (why !== null) {
         this.#line.close();
         this.#leave(why, true);
         return;
       }
-      if (turn !== this.#turn) return;
       // From here on the key alone, and at once, so that it is known to work.
       this.#trusted = true;
       this.#line.open();
       return;
     }
     this.#become(this.#steps.fresh() ? 'setup' : 'connecting', 'done');
+    this.#events.signedIn();
     // First of all, also before a setup: from here on a session can start, and waits for this.
     this.syncProviders();
     this.#listen();
@@ -384,6 +379,10 @@ export class Host implements BoxHost {
 
   trust(key: KeyPair): Promise<void> {
     return trust(this.#line, key);
+  }
+
+  prove(): Promise<void> {
+    return prove(this.#line);
   }
 
   distrust(publicKey: string, { leaving }: { readonly leaving: boolean }): Promise<void> {

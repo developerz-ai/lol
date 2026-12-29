@@ -23,6 +23,8 @@ export interface SceneRelay extends HubRelay {
   readonly defaults: Defaults;
   readonly why?: Problem;
   readonly providerFailed?: { readonly url: string; readonly why: Problem };
+  /** Unset: a relay from before it kept an old key. */
+  readonly oldKeyDays?: number;
 }
 
 /** What a test changes; `undefined` takes away what may be missing. */

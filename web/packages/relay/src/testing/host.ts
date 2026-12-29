@@ -52,6 +52,9 @@ export class FakeHost implements BoxHost {
     readonly typed: string[];
   })[] = [];
   state: Box['state'] = 'online';
+  why: Box['why'];
+  /** Whether the member's key of now signs in there. */
+  knowsKey = true;
   token: string | null = null;
   /** Said by a terminal and a follow before the host's own answer is out. */
   early = '';
@@ -72,7 +75,13 @@ export class FakeHost implements BoxHost {
   }
 
   box(): Box {
-    return { ...this.spec, state: this.state, setup: [], care: { alerts: [] } };
+    return {
+      ...this.spec,
+      state: this.state,
+      ...(this.why === undefined ? {} : { why: this.why }),
+      setup: [],
+      care: { alerts: [] },
+    };
   }
 
   sessions(): readonly Session[] {
@@ -139,6 +148,9 @@ export class FakeHost implements BoxHost {
   async trust(key: KeyPair): Promise<void> {
     this.note('trust', key.publicKey);
     if (this.state !== 'online') throw refuse('offline', 'not connected');
+  }
+  async prove(): Promise<void> {
+    if (!this.knowsKey) throw refuse('refused_key', 'The server does not accept your key.');
   }
   async distrust(publicKey: string, how: { readonly leaving: boolean }): Promise<void> {
     this.note('distrust', publicKey, how.leaving);

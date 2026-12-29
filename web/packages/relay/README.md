@@ -14,7 +14,7 @@ It looks whether the ports are free, puts Docker there when there is none, start
 
 | To | Do |
 |---|---|
-| update | run the same line again. Data, password and settings stay, the old image goes |
+| update | run the same line again. Data, password and settings stay, the old image goes. To be able to go back to it, back up first |
 | set something | put it before `sh`: `curl … \| RELAY_HOST=relay.example.com sh`. It is kept for the next time; an empty value (`RELAY_NAME= sh`) clears it |
 | see the join link again | `docker exec lol-relay relay join` |
 | set somebody up from the console | `docker exec -i lol-relay relay setup <github login> < me.json`: see below |
@@ -108,7 +108,9 @@ Measured in the image at 512 MB (2026-12-25), each with one member who means har
 
 ## What it stores
 
-`/data/relay.db` (SQLite, WAL): members, their servers (host key, facts, the folders used last), providers, SSH key, a state per session, the first line of each task that waits. Private keys, provider keys and notify tokens are sealed with AES-256-GCM under `RELAY_SECRET`. A password for a server is used once and never stored.
+`/data/relay.db` (SQLite, WAL): members, their servers (host key, facts, the folders used last), providers, SSH key, a state per session, the first line of each task that waits. When a member's key is replaced, the one before it stays for each server that has not taken the new one, for 30 days at most, or until the member deletes it in Settings; of a key the relay made its public half stays until the line is off that server. Private keys, provider keys and notify tokens are sealed with AES-256-GCM under `RELAY_SECRET`. A password for a server is used once and never stored.
+
+A newer relay brings the file up to date when it starts. An older image does not start on it after that (`X_LOL_STORE_TOO_NEW`): to go back, take the copy you made before.
 
 ## Work on it
 

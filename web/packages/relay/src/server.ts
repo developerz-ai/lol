@@ -40,7 +40,7 @@ export interface RelayOptions {
 
 export interface Relay {
   readonly port: number;
-  /** What is over goes: late sockets, idle uploads. */
+  /** What is over goes: late sockets, idle uploads, old keys. */
   sweep(): void;
   /** Looks whether an operator took a member out, with a command beside this process. */
   look(): void;
@@ -309,6 +309,7 @@ export const startRelay = (options: RelayOptions): Relay => {
 
   const sweep = (): void => {
     for (const connection of connections) connection.sweep();
+    for (const member of members.values()) member.sweep();
     uploads.sweep();
     brake.sweep();
     noise.sweep();

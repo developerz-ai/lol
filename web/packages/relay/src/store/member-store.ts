@@ -20,6 +20,8 @@ interface ProviderRow {
 
 const BOX = 'id, name, host, port, user, place AS "order", most AS "limit"';
 const MINE = 'box IN (SELECT id FROM boxes WHERE member = ?)';
+/** Old keys known of one box. A server that is away has the first; more come of new keys made since. */
+const MOST_OLD_KEYS = 5;
 
 export class MemberStore {
   constructor(
@@ -152,6 +154,89 @@ export class MemberStore {
       key.fingerprint,
       key.source,
       this.seal.seal(`key:${this.uid}`, key.privateKey),
+    );
+  }
+
+  /**
+   * Another key from now on. The one it replaces is kept for each box: whole until `until`, to sign
+   * in there once more, else only as a line to take off. Not whole where an older one is, which is
+   * the one that server has, and not for `strangers`, who let nobody in with it.
+   */
+  replaceKey(key: KeyPair, until: Millis, strangers: ReadonlySet<string>): void {
+    this.db.transaction(() => {
+      const old = this.key();
+      this.setKey(key);
+      if (old.publicKey === key.publicKey) return;
+      for (const { id } of this.boxes()) {
+        this.takenOff(id, key.publicKey); // it was the member's once before
+        const known = this.oldKeys(id);
+        const whole = !strangers.has(id) && this.oldKey(id) === null;
+        // One the member brought is taken off nowhere.
+        if (!whole && (old.source === 'brought' || known.length >= MOST_OLD_KEYS)) continue;
+        this.run(
+          'INSERT INTO old_keys (box, public, source, private, until) VALUES (?, ?, ?, ?, ?)',
+          id,
+          old.publicKey,
+          old.source,
+          whole ? this.seal.seal(this.oldKeyPlace(id), old.privateKey) : null,
+          until,
+        );
+      }
+    })();
+  }
+
+  private oldKeyPlace(box: string): string {
+    return `old-key:${this.uid}:${box}`;
+  }
+
+  /** What signs in at this box while it may not have the key of now, and until when it is kept. */
+  oldKey(box: string): { readonly privateKey: string; readonly until: Millis } | null {
+    const row = this.db
+      .query<{ private: Uint8Array; until: Millis }, [string, string]>(
+        `SELECT private, until FROM old_keys WHERE box = ? AND private IS NOT NULL AND ${MINE}`,
+      )
+      .get(box, this.uid);
+    if (row === null) return null;
+    return { privateKey: this.seal.open(this.oldKeyPlace(box), row.private), until: row.until };
+  }
+
+  /** The public halves of all that may still be in this box's file. */
+  oldKeys(box: string): readonly string[] {
+    return this.db
+      .query<{ public: string }, [string, string]>(
+        `SELECT public FROM old_keys WHERE box = ? AND ${MINE} ORDER BY until, public`,
+      )
+      .all(box, this.uid)
+      .map((row) => row.public);
+  }
+
+  /** The key of now signs in at this box: the others are only lines to take off there. */
+  keyWorks(box: string): void {
+    this.dropPrivate('box = ?', box);
+  }
+
+  /** Those kept until `now` or less, on every box; whether there were any. */
+  dropOldKeys(now: Millis): boolean {
+    return this.dropPrivate('until <= ?', now);
+  }
+
+  private dropPrivate(which: 'box = ?' | 'until <= ?', value: string | number): boolean {
+    const those = `private IS NOT NULL AND ${which} AND ${MINE}`;
+    return this.db.transaction(
+      () =>
+        this.run(`DELETE FROM old_keys WHERE source = 'brought' AND ${those}`, value, this.uid) +
+          this.run(`UPDATE old_keys SET private = NULL WHERE ${those}`, value, this.uid) >
+        0,
+    )();
+  }
+
+  /** This key is not in the box's file any more, or is the member's own again. */
+  takenOff(box: string, publicKey: string): void {
+    this.run(
+      `DELETE FROM old_keys WHERE box = ? AND public = ? AND ${MINE}`,
+      box,
+      publicKey,
+      this.uid,
     );
   }
 

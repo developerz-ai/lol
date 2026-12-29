@@ -148,6 +148,7 @@ const SHAPES: { readonly [C in Call]: unknown } = {
     passphrase: t.string.max(1024).optional(),
   }),
   'key.make': none,
+  'key.forget': none,
 };
 
 /** For what a person types; anything else is a fault of the page, and the schema's words do. */

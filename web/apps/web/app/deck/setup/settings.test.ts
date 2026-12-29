@@ -208,6 +208,37 @@ describeStage(
       expect(main()).toContain('ssh-ed25519 AAAAnew lol-relay');
     });
 
+    test('a server that is away while the key is replaced is named, until the old key goes', async () => {
+      const words = async (): Promise<string> => {
+        await it.press('Make a new key');
+        const said = it.text('dialog');
+        await it.press('Keep');
+        return said;
+      };
+      // An older relay leaves such a server to its member, and says nothing of it.
+      expect(await words()).toContain('One that is offline has to get it by hand.');
+      it.stage().setRelay('home', { oldKeyDays: 30 });
+      await it.settle();
+      expect(await words()).toContain('for 30 days at most');
+      expect(it.button('Delete the old key now')).toBeUndefined();
+
+      const until = it.stage().deck.now() + 11.5 * 24 * 60 * 60_000;
+      it.stage().setBox('home/box-4', { oldKeyUntil: until });
+      it.stage().setBox('home/box-1', { oldKeyUntil: until - 1 });
+      await it.settle();
+      expect(main()).toContain(
+        'The new key is not on box-1 and box-4 yet, so the relay keeps the old one until it is, for 12 more days at most.',
+      );
+      it.stage().setBox('home/box-1', { oldKeyUntil: undefined });
+      await it.settle();
+      await it.press('Delete the old key now');
+      expect(it.text('dialog')).toContain('The relay then gets into box-4 only with the password');
+      expect(it.asked('key.forget')).toEqual([]);
+      await it.press('Delete the old key now');
+      expect(it.asked('key.forget')).toEqual([{}]);
+      expect(main()).not.toContain('The new key is not on');
+    });
+
     test('two relays: providers and keys are of the one that is picked', async () => {
       await it.stage().deck.join({ address: 'relay-2.example.com' });
       await go('providers');

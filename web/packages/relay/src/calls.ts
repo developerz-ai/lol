@@ -214,4 +214,8 @@ export const calls: Handlers = {
   'key.set': async ({ member, ssh }, { privateKey, passphrase }) =>
     useKey(member, await ssh.readKey(privateKey, passphrase)),
   'key.make': async ({ member, ssh }) => useKey(member, await ssh.makeKey()),
+  'key.forget': ({ member }) => {
+    member.forgetOldKeys();
+    return null;
+  },
 };

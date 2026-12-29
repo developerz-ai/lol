@@ -40,10 +40,15 @@
     "bringWords": "Paste a private key that your servers know already. The relay signs in with it and keeps it encrypted.",
     "command": "To let the relay in on a server by hand, run this there:",
     "fingerprint": "Fingerprint",
+    "forget": "Delete the old key now",
+    "forgetTitle": "Delete the old key?",
+    "forgetWords": "The relay then gets into {names} only with the password, or once you have added the new key there by hand. Until it is in again, the old key still works there for whoever has it.",
     "made": "The relay has a new key.",
     "make": "Make a new key",
     "makeTitle": "Make a new key?",
     "makeWords": "The relay puts the new key on every server it is connected to now. One that is offline has to get it by hand.",
+    "makeWordsKept_one": "The relay puts the new key on every server it is connected to now. One that is offline gets it when it is back: the relay keeps the old key for that, for a day at most.",
+    "makeWordsKept_other": "The relay puts the new key on every server it is connected to now. One that is offline gets it when it is back: the relay keeps the old key for that, for {count} days at most.",
     "notAKey": "This relay sent something that is no SSH key, or no address. There is nothing to copy. Ask whoever runs it, and do not run a command it gives you.",
     "notPrivate": "This is no private key. One begins with -----BEGIN and is copied whole, to its last line.",
     "passphrase": "Passphrase, if it has one",
@@ -54,7 +59,9 @@
     "sourceBrought": "This is your own key.",
     "sourceMade": "The relay made this key for you. The private half never leaves it.",
     "use": "Use this key",
-    "used": "The relay uses your key now."
+    "used": "The relay uses your key now.",
+    "waits_one": "The new key is not on {names} yet, so the relay keeps the old one until it is, for one more day at most.",
+    "waits_other": "The new key is not on {names} yet, so the relay keeps the old one until it is, for {count} more days at most."
   },
   "look": {
     "notify": "Tell this device when a task needs you",

@@ -1,6 +1,6 @@
 // Who may sign in at a box: the member's key goes into its authorized_keys, and an old one out.
 import type { Problem } from '@web/protocol';
-import { refuse } from '../problem';
+import { problemIn, refuse } from '../problem';
 import { sameKey } from './keys';
 import type { KeyPair } from './port';
 import keysScript from './scripts/keys.sh' with { type: 'text' };
@@ -13,6 +13,22 @@ export const trust = async (line: Line, key: KeyPair): Promise<void> => {
     'box_failed',
     `Your key could not be added there: ${ran.err || 'authorized_keys cannot be written'}`,
   );
+};
+
+/** The same for whoever came with a password: what went wrong, if anything did. */
+export const letIn = async (line: Line, key: KeyPair): Promise<Problem | null> => {
+  try {
+    await trust(line, key);
+    return null;
+  } catch (error) {
+    return problemIn(error) ?? { code: 'box_failed', message: 'Your key was not added.' };
+  }
+};
+
+/** Signs in anew with the member's key of now, and no other. */
+export const prove = async (line: Line): Promise<void> => {
+  const { code, err } = await line.runAnew('exit 0');
+  if (code !== 0) throw refuse('box_failed', `Nothing runs there with your key: ${err || code}`);
 };
 
 /** Over a connection which the key that took its place has signed in, so it is known to work. */

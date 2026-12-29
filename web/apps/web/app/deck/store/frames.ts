@@ -116,6 +116,7 @@ const ANSWERS: { readonly [C in Call]: Fit<Output<C>> } = {
   'defaults.set': defaults,
   'key.set': key,
   'key.make': key,
+  'key.forget': heard,
 };
 
 /** The answer to a call, `undefined` when it is none. */

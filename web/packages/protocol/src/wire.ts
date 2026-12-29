@@ -277,6 +277,11 @@ export interface Calls {
   /** The member's own private key, in place of the relay's. */
   'key.set': { in: { readonly privateKey: string; readonly passphrase?: string }; out: SshKey };
   'key.make': { in: Record<never, never>; out: SshKey };
+  /**
+   * Drops the key before it, which is kept for each box with an `oldKeyUntil`: `box` pushes say that
+   * none has it any more. An older relay does not know this call, and keeps none.
+   */
+  'key.forget': { in: Record<never, never>; out: null };
 }
 
 export type Call = keyof Calls;

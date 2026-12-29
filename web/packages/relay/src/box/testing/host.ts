@@ -65,6 +65,7 @@ export const startHost = (
       spec,
       member: 'ann',
       key: () => test.key,
+      oldKey: () => null,
       providers: () => test.providers,
       defaults: () => ({ model: null }),
       notes: makeNotes(kept),
@@ -72,6 +73,7 @@ export const startHost = (
       githubToken: () => Promise.resolve(test.token),
     },
     {
+      signedIn: () => undefined,
       box: (box) => {
         test.boxes.push(box);
         look();
