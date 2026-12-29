@@ -2,7 +2,7 @@
 
 The coding agent CLI built for elite devs, with full access: it gets things done, good value per dollar, fast, good to build with. Unattended from one ask to merged PRs, be it a 100-line fix or a program of many large PRs. One C++23 binary, any OpenAI/Anthropic-compatible provider, seven commands (`/goal`, `/planx`, `/feature`, `/init`, `/resume`, `/model`, `/effort`; a line without one is a message, answered without a judge). It asks only before main's first change; headless, it stops there with exit 4 instead of guessing.
 
-**Status `As of 2026-12-29`:** v1.16; `bin/state` says which release is out and how main, CI and production stand. Every module is wired in `src/lol/app/`, lol on the web is in `web/`. What is not built or not met is in `docs/idea/00-thesis.md` § Limits, the one list: read it, and never describe unbuilt behaviour as existing.
+**Status `As of 2026-12-30`:** v1.16; `bin/state` says which release is out and how main, CI and production stand. Every module is wired in `src/lol/app/`, lol on the web is in `web/`. What is not built or not met is in `docs/idea/00-thesis.md` § Limits, the one list: read it, and never describe unbuilt behaviour as existing.
 
 ## Response rules
 Execute, no preamble. Read before speculating. Disagree when wrong. Terse. Final report: changed · verified · PRs · deferred · next.
