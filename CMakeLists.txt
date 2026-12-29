@@ -93,6 +93,10 @@ if(LOL_SANITIZE)
   if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND LOL_SANITIZE MATCHES "thread")
     target_compile_options(lol_options INTERFACE
       -Wno-null-dereference -Wno-array-bounds -Wno-dangling-pointer)
+    # Ubuntu's GCC fortifies by default, and siglongjmp is then __longjmp_chk, which TSan does not
+    # know: after the jump out of the SIGBUS handler (tools/fs.cpp) it takes the thread for one that
+    # is still in it, and every allocation for a call that is not allowed there.
+    target_compile_options(lol_options INTERFACE -U_FORTIFY_SOURCE)
   endif()
   if(LOL_SANITIZE MATCHES "thread")
     # Once per executable: in an object library too, its symbol would be there twice.
