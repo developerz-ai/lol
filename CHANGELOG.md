@@ -2,6 +2,7 @@
 
 What each version of lol changes for you, one file per version. How to update, and what never breaks in a 1.x: [Upgrading](docs/guide/upgrading.md).
 
+- [1.15.2](docs/changelog/1.15.2.md) · 2026-12-29 · lol.db stays quick, and an error text no longer ends up in a git command.
 - [1.15.1](docs/changelog/1.15.1.md) · 2026-12-29 · In a container, lol starts and leaves at once again.
 - [1.15.0](docs/changelog/1.15.0.md) · 2026-12-28 · On the web, tables, databases, archives, notebooks and fonts open in the files window.
 - [1.14.1](docs/changelog/1.14.1.md) · 2026-12-28 · On a Mac, lol no longer hangs at its start.
