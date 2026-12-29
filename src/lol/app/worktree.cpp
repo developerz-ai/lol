@@ -643,6 +643,20 @@ std::string update_submodules(const fs::path& tree) {
     return std::format("git -C {} submodule update --init --recursive", shell_word(tree.string()));
 }
 
+// Is there a repository in the git dir `git_dir`, or may there be? Git keeps the git dir of a
+// submodule called `lib/foo` in the one of `lib` when that is no repository yet: commits that are
+// nowhere else. `lib/refs/x` is as good a name, so it is looked for everywhere in there.
+bool repository_below(const fs::path& git_dir) {
+    std::error_code ec;
+    for (fs::recursive_directory_iterator it(git_dir, ec), end; !ec && it != end;
+         it.increment(ec)) {
+        if (it.depth() > 0 && it->path().filename() == "objects") {
+            return true;
+        }
+    }
+    return static_cast<bool>(ec);
+}
+
 // Takes a submodule away that git was killed in, as drop_half_made() does a worktree: `git
 // submodule update` would pass over it, every file of its commit staged as deleted. Its git dir
 // goes only when it was still being cloned and has no object yet: a commit that is nowhere else may
@@ -676,6 +690,17 @@ std::expected<void, Error> drop_half_made_submodule(const fs::path& at,
     const auto rest = empty ? git_dir : git_dir / "index.lock"; // the killed git's own
     if (auto ok = refuse_with_repositories(at, rest); !ok) {
         return ok;
+    }
+    if (empty && repository_below(git_dir)) {
+        return std::unexpected(Error{
+            .exit = Exit::config,
+            .message = std::format("the submodule {} was never finished, and the git directory of "
+                                   "another one is in its own, {}: lol takes neither away",
+                                   at.string(),
+                                   git_dir.string()),
+            .fix = std::format("keep what you need of it, give it another name in .gitmodules, "
+                               "then: rm -rf {}",
+                               shell_word(at.string()))});
     }
     std::error_code ec;
     const auto from = fs::relative(git_dir, at, ec);
@@ -791,9 +816,12 @@ std::string drop_stale_locks(const Checkout& in) {
 
 // Takes the git dir of the submodule at `at` away, and `at`, when git was killed before there was
 // anything in either: without `objects` it can hold no commit, and git calls it no repository.
-// Only one where git keeps those of `in`, and only when no git is at work on it.
+// Only one where git keeps those of `in`, with nothing in it but the first that git writes there,
+// and only when no git is at work on it.
 bool drop_never_begun(const fs::path& at, const Checkout& in) {
     constexpr std::string_view kLink = "gitdir: ";
+    constexpr std::array<std::string_view, 7> kFirst{
+        "HEAD", "branches", "config", "description", "hooks", "info", "refs"};
     const auto link = read_file(at / ".git");
     if (!link || !link->starts_with(kLink)) {
         return false;
@@ -801,13 +829,17 @@ bool drop_never_begun(const fs::path& at, const Checkout& in) {
     std::error_code ec;
     const auto git_dir = fs::weakly_canonical(at / fs::path{trim(link->substr(kLink.size()))}, ec);
     const auto rel = git_dir.lexically_relative(fs::weakly_canonical(in.modules, ec));
-    if (ec || rel.empty() || rel == "." || *rel.begin() == ".." || !fs::exists(git_dir / "HEAD") ||
-        fs::exists(fs::symlink_status(git_dir / "objects")) || fs::exists(git_dir / "commondir")) {
+    if (ec || rel.empty() || rel == "." || *rel.begin() == ".." || !fs::exists(git_dir / "HEAD")) {
         return false;
     }
-    const auto files = std::distance(fs::directory_iterator(at, ec), fs::directory_iterator{});
-    if (ec || files != 1 || fs::exists(git_dir / "config.lock") ||
-        !in_work(git_dir / "HEAD", in).empty()) {
+    for (fs::directory_iterator it(git_dir, ec), end; !ec && it != end; it.increment(ec)) {
+        if (!std::ranges::contains(kFirst, it->path().filename().native())) {
+            return false; // `objects`, a lock, another submodule's git dir
+        }
+    }
+    const auto files =
+        ec ? 0 : std::distance(fs::directory_iterator(at, ec), fs::directory_iterator{});
+    if (ec || files != 1 || repository_below(git_dir) || !in_work(git_dir / "HEAD", in).empty()) {
         return false; // somebody's file is beside its `.git`, or its git is not done
     }
     fs::remove_all(git_dir, ec);

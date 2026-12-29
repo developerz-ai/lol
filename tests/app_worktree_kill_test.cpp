@@ -572,6 +572,68 @@ TEST_CASE("app: a submodule whose git dir was never finished is made anew", "[ap
     }
 }
 
+TEST_CASE("app: a submodule whose name is inside a half made one's keeps its commits",
+          "[app][worktree]") {
+    // Git keeps the git dir of `lib/foo` in the one of `lib`, as long as that is none yet: there
+    // was no other copy of what is committed in it. Failure first: it went with the rest of `lib`.
+    WithSubmodules p;
+    const std::string name = GENERATE("lib/foo", "lib/refs/x"); // beside what git writes, and in it
+    const bool objects = GENERATE(false, true); // `lib` was killed before it had any, or after
+    INFO(name << (objects ? ", with objects" : ""));
+    const auto url = (p.dir.path() / "deep").string();
+    const auto pinned = p.head(url);
+    write_file(p.root / ".gitmodules",
+               slurp(p.root / ".gitmodules") +
+                   std::format("[submodule \"lib\"]\n\tpath = a\n\turl = {0}\n"
+                               "[submodule \"{1}\"]\n\tpath = b\n\turl = {0}\n",
+                               url,
+                               name));
+    p.git.git(p.root, {"add", ".gitmodules"});
+    for (const std::string path : {"a", "b"}) { // `git submodule add` refuses such names
+        p.git.git(p.root,
+                  {"update-index", "--add", "--cacheinfo", "160000," + pinned + "," + path});
+    }
+    p.git.git(p.root, {"commit", "-q", "-m", "names"});
+    p.none_yet();
+
+    const auto lib = p.git_dir / "modules/lib";
+    p.git.git(p.tree, {"init", "-q", "--bare", lib.string()});
+    fs::remove_all(lib / "objects");
+    write_file(p.tree / "a/.git", "gitdir: ../../../../.git/worktrees/x/modules/lib\n");
+    write_time(lib / "HEAD", std::chrono::system_clock::now() - std::chrono::hours{1});
+    p.git.git(p.tree, {"submodule", "--quiet", "update", "--init", "b"});
+    REQUIRE(fs::exists(p.git_dir / "modules" / name / "objects"));
+    write_file(p.tree / "b/1.txt", "mine\n");
+    p.git.git(p.tree / "b", {"commit", "-q", "-am", "mine"});
+    const auto mine = p.head(p.tree / "b");
+    if (objects) {
+        fs::create_directories(lib / "objects");
+        write_file(p.tree / "a/notes.txt", "mine\n");
+    }
+    const auto all_there = [&] {
+        REQUIRE(fs::exists(p.git_dir / "modules" / name / "HEAD"));
+        CHECK(p.head(p.tree / "b") == mine);
+        CHECK(p.git.git(p.tree / "b", {"show", "HEAD:1.txt"}) == "mine\n");
+    };
+
+    const auto next = p.open();
+    REQUIRE_FALSE(next.has_value());
+    CHECK(fs::exists(lib / "HEAD")); // refused before anything went
+    all_there();
+    if (objects) { // nor does the fix take it: it named the whole git dir when a file was beside it
+        CHECK(next.error().fix.ends_with("then: rm -rf " + (p.tree / "a").string()));
+    }
+
+    p.git.git(p.tree,
+              {"config", "-f", ".gitmodules", "--rename-section", "submodule.lib", "submodule.a"});
+    fs::remove_all(p.tree / "a");
+    const auto fixed = p.open();
+    INFO((fixed ? std::string{} : fixed.error().message));
+    REQUIRE(fixed.has_value());
+    CHECK(slurp(p.tree / "a/1.txt") == "one of three\n");
+    all_there();
+}
+
 TEST_CASE("app: a half made submodule with something of somebody's in it is refused, and stays",
           "[app][worktree]") {
     WithSubmodules p;
