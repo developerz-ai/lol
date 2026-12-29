@@ -423,7 +423,10 @@ TEST_CASE("where another program takes git is no place that lol reads", "[tools]
                              "env -i PATH=\"$PATH\" git push -q -f origin feat",
                              "find ../o -maxdepth 0 -exec git -C {} commit -qam moved ';'",
                              "find ../o -name .git -exec git --git-dir={} commit -qam moved ';'",
-                             "echo ../o | xargs -I% git -C % commit -qam moved"}) {
+                             "echo ../o | xargs -I% git -C % commit -qam moved",
+                             "echo ../o | xargs -rI% git -C % commit -qam moved",
+                             "echo ../o | xargs -n 1 -I % git -C % commit -qam moved",
+                             "echo ../o | xargs --replace=% git -C % commit -qam moved"}) {
         CAPTURE(line);
         const auto r = c.run(line);
         CHECK(r.is_error);
@@ -433,6 +436,7 @@ TEST_CASE("where another program takes git is no place that lol reads", "[tools]
     CHECK_FALSE(c.run("(unset GIT_CONFIG_GLOBAL; git push -q -f origin feat)").is_error);
     CHECK_FALSE(c.run("env -- git commit -q --allow-empty -m docs").is_error);
     CHECK_FALSE(c.run("echo feat | xargs git -C . push -q origin").is_error);
+    CHECK_FALSE(c.run("echo feat | xargs -I% git -C . push -q origin %").is_error);
     CHECK_FALSE(c.run("find . -iname a.txt -exec git -C . push -q origin ';'").is_error);
 }
 

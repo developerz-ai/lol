@@ -403,6 +403,31 @@ void find_stops(std::string_view command,
     }
 }
 
+// What `find`, `xargs` or `parallel`, with these words before git's, puts others in for: `{}` and
+// its like, and what stands behind the I of `-I%`, `-rI %` or `--replace=%` (-J on macOS).
+Words placeholders(std::span<const std::string> words) {
+    Words out{"{"};
+    const bool options = basename(words.front()) != "find"; // it has `-iname`
+    for (std::size_t k = 1; options && k < words.size(); ++k) {
+        const std::string_view word = words[k];
+        const bool spelled = word.starts_with("--r");
+        const auto at = spelled ? word.find('=')
+                        : word.starts_with('-') && !word.starts_with("--")
+                            ? word.find_first_of("IiJ")
+                            : word.npos;
+        if (at == word.npos) {
+            continue;
+        }
+        const auto next =
+            !spelled && k + 1 < words.size() ? std::string_view(words[k + 1]) : std::string_view();
+        const auto mark = at + 1 < word.size() ? word.substr(at + 1) : next;
+        if (!mark.empty()) {
+            out.emplace_back(mark);
+        }
+    }
+    return out;
+}
+
 } // namespace
 
 GitStops git_stops(std::string_view command, const config::Scrubber* known) {
@@ -453,14 +478,12 @@ GitAsk read_git(std::span<const std::string> words,
                    (basename(program) == "env" && word.starts_with('-') && word != "--");
         });
     // `find … -exec git -C {}`, `xargs -I% git -C %`: another word stands there when git runs.
+    const auto marks = added ? placeholders(std::span(filler, before.end())) : Words();
     const bool filled =
-        added && (std::ranges::any_of(out.git | std::views::drop(1),
-                                      [](const auto& word) { return word.contains('{'); }) ||
-                  (out.git.size() > 1 && basename(*filler) != "find" &&
-                   std::ranges::any_of(before, [](const auto& word) {
-                       return word.starts_with("-I") || word.starts_with("-i") ||
-                              word.starts_with("-J") || word.starts_with("--replace");
-                   })));
+        std::ranges::any_of(out.git | std::views::drop(1), [&marks](const auto& word) {
+            return std::ranges::any_of(marks,
+                                       [&word](const auto& mark) { return word.contains(mark); });
+        });
     if (filled || taken != before.end()) {
         out.unseen = std::format(
             "stopped before git ran: lol cannot follow it through `{} {}`. Put `cd`, `export` or "
