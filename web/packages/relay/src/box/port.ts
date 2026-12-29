@@ -176,6 +176,8 @@ export interface BoxHost {
    * `leaving: true`: the member goes, and so does the key, also when it is the only one.
    */
   distrust(publicKey: string, how: { readonly leaving: boolean }): Promise<void>;
+  /** `BoxEnv.oldKey` is deleted: a sign-in with it that is under way ends. */
+  forgetOldKey(): void;
   githubToken(): Promise<string | null>;
 
   dirs(): Promise<readonly Dir[]>;

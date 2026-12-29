@@ -227,12 +227,14 @@ describeStage(
       it.stage().setBox('home/box-1', { oldKeyUntil: until + 9 * 24 * 60 * 60_000 });
       await it.settle();
       expect(main()).toContain(
-        'The new key does not sign in on box-1 and box-4 yet, so the relay keeps the old one until it does. A server that is away has 12 days left for that.',
+        'The new key does not sign in on box-1 and box-4 yet, so the relay keeps the old one until it does. A server that is away has 12 days left for that. Then it wants its password once.',
       );
       it.stage().setBox('home/box-1', { oldKeyUntil: undefined });
       await it.settle();
       await it.press('Delete the old key now');
       expect(it.text('dialog')).toContain('The relay then gets into box-4 only with the password');
+      // It goes from the relay, and from no server.
+      expect(it.text('dialog')).toContain('take it out of authorized_keys there');
       expect(it.asked('key.forget')).toEqual([]);
       await it.press('Delete the old key now');
       expect(it.asked('key.forget')).toEqual([{}]);

@@ -42,7 +42,7 @@
     "fingerprint": "Fingerprint",
     "forget": "Delete the old key now",
     "forgetTitle": "Delete the old key?",
-    "forgetWords": "The relay then gets into {names} only with the password, or once you have added the new key there by hand. Until it is in again, the old key still works there for whoever has it.",
+    "forgetWords": "The relay then gets into {names} only with the password, or once you have added the new key there by hand. Until it is in again, the old key still works there for whoever has it: if it may be stolen, take it out of authorized_keys there.",
     "made": "The relay has a new key.",
     "make": "Make a new key",
     "makeTitle": "Make a new key?",
@@ -60,7 +60,7 @@
     "sourceMade": "The relay made this key for you. The private half never leaves it.",
     "use": "Use this key",
     "used": "The relay uses your key now.",
-    "waits": "The new key does not sign in on {names} yet, so the relay keeps the old one until it does. A server that is away has {days} left for that."
+    "waits": "The new key does not sign in on {names} yet, so the relay keeps the old one until it does. A server that is away has {days} left for that. Then it wants its password once."
   },
   "look": {
     "notify": "Tell this device when a task needs you",

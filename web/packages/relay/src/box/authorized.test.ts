@@ -1,5 +1,6 @@
 import { afterAll, expect, setDefaultTimeout, test } from 'bun:test';
 import { stat } from 'node:fs/promises';
+import type { Gate } from './ssh/gate';
 import { keyPair, startHost } from './testing/host';
 import { closeLeft, startSshd } from './testing/sshd';
 
@@ -9,9 +10,9 @@ afterAll(closeLeft);
 const FILE = '.ssh/authorized_keys';
 
 /** A connected host whose member changes from `old` to `key` when told to. */
-const start = async () => {
+const start = async (options: { readonly gate?: Gate } = {}) => {
   const sshd = await startSshd();
-  const it = startHost(sshd, { againMs: 60_000 });
+  const it = startHost(sshd, { againMs: 60_000, ...options });
   const old = keyPair();
   it.key = old;
   sshd.accept.add(old.publicKey);
@@ -109,6 +110,32 @@ test('a member who sets the key they already have keeps it on the server', async
   at.it.key = { ...at.it.key, publicKey: '' };
   await expect(at.host.distrust(at.old, { leaving: false })).rejects.toThrow('it stays there');
   expect(await at.sshd.read(FILE)).toBe(`${at.old}\n`);
+});
+
+test('a member who is back at a key while it is taken off keeps it: asked as the command is sent', async () => {
+  let wait: Promise<void> = Promise.resolve();
+  let waits = 0;
+  const gate: Gate = {
+    size: 0,
+    pass: async (_address, attempt) => {
+      waits += 1;
+      await wait;
+      return attempt(() => undefined);
+    },
+  };
+  await using at = await start({ gate });
+  const { key } = at.it;
+  const now = at.change();
+  await at.sshd.write(FILE, `${at.old}\n${now}\n`);
+  const { promise, resolve: go } = Promise.withResolvers<void>();
+  wait = promise;
+  waits = 0;
+  const removed = at.host.distrust(at.old, { leaving: false });
+  while (waits === 0) await Bun.sleep(1);
+  at.it.key = key;
+  go();
+  await expect(removed).rejects.toThrow('it stays there');
+  expect(await at.sshd.read(FILE)).toBe(`${at.old}\n${now}\n`);
 });
 
 test('who leaves takes the key along, and nothing else', async () => {

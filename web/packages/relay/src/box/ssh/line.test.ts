@@ -2,6 +2,7 @@ import { afterAll, expect, spyOn, test } from 'bun:test';
 import { frontOf } from '../testing/front';
 import { testLine } from '../testing/line';
 import { closeLeft, makeTestKey, startSshd } from '../testing/sshd';
+import { makeGate } from './gate';
 
 afterAll(closeLeft);
 
@@ -42,6 +43,58 @@ test('the key before it signs in first, and the new one where that is gone', asy
   box.line.open({ password: 'wrong' });
   expect(await box.next()).toBe('down bad_box_password refused');
   expect(sshd.logins).toEqual(['password no']);
+});
+
+test('a sign-in that waits its turn does not use a key that is deleted meanwhile', async () => {
+  await using sshd = await startSshd();
+  const [before, key] = [makeTestKey(), makeTestKey()];
+  sshd.accept.add(before.publicKey);
+  const gate = makeGate();
+  const { promise: held, resolve: go } = Promise.withResolvers<void>();
+  const first = gate.pass(`127.0.0.1 ${sshd.port}`, () => held);
+  const options: { before?: string } = { before: before.privateKey };
+  const both = Object.assign(options, { key, gate });
+  using box = testLine(sshd, both);
+  using closed = testLine(sshd, both);
+  box.line.open();
+  closed.line.open();
+  await Bun.sleep(5);
+  delete options.before;
+  closed.line.close();
+  go();
+  await first;
+  expect(await box.next()).toBe('down refused_key refused');
+  await Bun.sleep(50);
+  // One of them asked, with the key that is left: whoever was let go of signs in nowhere.
+  expect(sshd.logins).toEqual(['publickey no']);
+});
+
+test('a sign-in under way ends when its key is deleted, and one with a password goes on', async () => {
+  await using sshd = await startSshd({ methods: ['publickey', 'password'], password: 'right' });
+  await using front = await frontOf(sshd);
+  const [before, key] = [makeTestKey(), makeTestKey()];
+  sshd.accept.add(before.publicKey);
+  const options: { before?: string } = { before: before.privateKey };
+  using box = testLine(front.sshd, Object.assign(options, { key }));
+  const begin = async (given?: { readonly password: string }): Promise<void> => {
+    front.hold(true);
+    box.line.open(given);
+    while (sshd.connections() === 0) await Bun.sleep(1);
+  };
+  await begin();
+  delete options.before;
+  box.line.forgetBefore();
+  front.hold(false);
+  expect(await box.next()).toBe('down offline');
+  expect(await box.next()).toBe('down refused_key refused');
+  expect(sshd.logins.splice(0)).toEqual(['publickey no']);
+
+  await front.released();
+  options.before = before.privateKey;
+  await begin({ password: 'right' });
+  box.line.forgetBefore();
+  front.hold(false);
+  expect(await box.next()).toBe('up password');
 });
 
 test('a wrong password costs one failure, not one per method', async () => {

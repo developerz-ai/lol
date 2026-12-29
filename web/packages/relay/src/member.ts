@@ -10,6 +10,7 @@ import { problemIn, refuse } from './problem';
 import { ProviderDesk, type ProviderDeskParts } from './providers/desk';
 import type { Dial } from './reach';
 import type { MemberStore } from './store/member-store';
+import { type Turns, turns } from './turns';
 import type { Uploads } from './uploads';
 import { span, wayOf } from './ways';
 
@@ -46,6 +47,9 @@ const inTime = async (all: readonly Promise<unknown>[]): Promise<void> => {
   await Promise.race([Promise.all(all), Bun.sleep(KEYS_WITHIN)]);
 };
 
+/** Whether it may be asked to do something: one that is away does it when it is back. */
+const isThere = (host: BoxHost): boolean => !['offline', 'refused'].includes(host.box().state);
+
 const shownKey = ({ publicKey, fingerprint, source }: SshKey): SshKey => ({
   publicKey,
   fingerprint,
@@ -66,6 +70,10 @@ export class Member {
   private readonly before = new Map<string, Set<string>>();
   /** When a box with old keys was asked last to take the key of now. Not in here: it never was. */
   private readonly asked = new Map<string, Millis>();
+  /** By box, what writes into its file of keys: one at a time, and the one that waits to hand over. */
+  private readonly keys = new Map<string, { readonly turn: Turns; next: Promise<void> | null }>();
+  /** How often the key was changed: the same one again is another change. */
+  private changes = 0;
 
   get shownKey(): SshKey {
     return this.key;
@@ -153,6 +161,7 @@ export class Member {
     });
     this.hosts.set(id, host);
     this.before.set(id, new Set(this.store.madeBefore(id)));
+    this.keys.set(id, { turn: turns(1), next: null });
     host.expect(this.pages.any);
     this.pasts.set(id, new History());
     return host;
@@ -306,6 +315,7 @@ export class Member {
     const host = this.host(id);
     this.hosts.delete(id);
     this.before.delete(id);
+    this.keys.delete(id);
     this.pasts.delete(id);
     this.watched.delete(id);
     for (const { id: session } of host.sessions()) this.gone(id, session);
@@ -352,6 +362,7 @@ export class Member {
     }
     this.store.replaceKey(key, this.keptUntil(), strangers, without);
     this.key = shownKey(key);
+    this.changes += 1;
     this.asked.clear();
     for (const id of this.hosts.keys()) this.before.set(id, new Set(this.store.madeBefore(id)));
     await inTime([...this.hosts].map(([id, host]) => this.handOver(id, host)));
@@ -372,17 +383,32 @@ export class Member {
    * and `sweep` while this one lasts: that is `again`.
    */
   private async handOver(id: string, host: BoxHost, again = false): Promise<void> {
-    const { state } = host.box();
-    if (state === 'offline' || state === 'refused') return;
-    if (this.store.oldKeys(id).length === 0) return;
-    this.asked.set(id, this.parts.providers.now());
-    // It is there, and until this is done the old key may be the only one it takes.
-    this.store.keepOldKey(id, this.keptUntil());
-    const key = this.store.key();
-    /** Not when the box was removed meanwhile, or yet another key came. */
-    const holds = () => this.hosts.get(id) === host && this.key.publicKey === key.publicKey;
+    const keys = this.keys.get(id);
+    // One that waits already has yet to begin, so it does for all: no row grows behind a box that hangs.
+    if (keys === undefined || !isThere(host)) return;
+    if (keys.next !== null) return keys.next;
+    let waits = true;
+    const turn = keys.turn(() => {
+      waits = false;
+      keys.next = null;
+      return this.give(id, host, again);
+    });
+    if (waits) keys.next = turn;
+    return turn;
+  }
+
+  private async give(id: string, host: BoxHost, again: boolean): Promise<void> {
+    const { changes } = this;
+    /** Not when the box was removed meanwhile, or yet another key came: that has the next turn. */
+    const holds = () => this.hosts.get(id) === host && this.changes === changes;
+    if (!holds() || !isThere(host)) return;
     try {
-      await host.trust(key);
+      if (this.store.oldKeys(id).length === 0) return;
+      this.asked.set(id, this.parts.providers.now());
+      // It is there, and until this is done the old key may be the only one it takes.
+      this.store.keepOldKey(id, this.keptUntil());
+      await host.trust(this.store.key());
+      if (!holds()) return;
       await host.prove();
       if (!holds()) return;
       this.store.dropOldKeys(id);
@@ -394,7 +420,8 @@ export class Member {
         this.before.get(id)?.delete(publicKey);
       }
     } catch (thrown) {
-      if (this.hosts.get(id) === host) this.tellBox(host.box());
+      if (!holds()) return;
+      this.tellBox(host.box());
       const why = problemIn(thrown);
       // That is in the log already.
       if (why?.code === 'offline' || (again && why !== null)) return;
@@ -408,7 +435,9 @@ export class Member {
 
   /** The old key goes now, whoever still waits for it: its member says so. */
   forgetOldKeys(): void {
-    if (this.store.dropOldKeys(null)) this.tellBoxes();
+    if (!this.store.dropOldKeys(null)) return;
+    this.each((host) => host.forgetOldKey());
+    this.tellBoxes();
   }
 
   /**
@@ -425,27 +454,36 @@ export class Member {
         if (now - (this.asked.get(box) ?? 0) >= ASKED_EVERY) void this.handOver(box, host, true);
       } else if (until !== null && until <= now) {
         this.store.dropOldKeys(box);
+        host.forgetOldKey();
         this.tellBox(host.box());
       }
     }
   }
 
-  /** For good: the keys that are deleted here are taken off the boxes that can be reached. */
+  /** For good: the keys that are deleted here are taken off each box that is signed in. */
   async leave(code: number, why: string): Promise<void> {
     this.pages.close(code, why);
     const { publicKey, source } = this.key;
-    const online = [...this.hosts].filter(([, host]) => host.box().state === 'online');
+    const hosts = [...this.hosts];
+    this.hosts.clear(); // nothing is handed over from here on
+    // After what is under way there: that may bring a key.
+    const inTurn = async (id: string, act: () => Promise<void>) => this.keys.get(id)?.turn(act);
     await inTime(
-      online.map(async ([id, host]) => {
-        // Only keys the relay made: the member's own may have been there before, as their only way in.
-        const made = [...(this.before.get(id) ?? []), ...(source === 'made' ? [publicKey] : [])];
-        for (const each of made) {
-          await host.distrust(each, { leaving: true }).catch((thrown) => {
-            this.parts.log('a box kept an old key', thrown);
-          });
-        }
-      }),
+      hosts.map(([id, host]) =>
+        inTurn(id, async () => {
+          // Only keys the relay made: the member's own may have been there before, as their only way in.
+          const made = [...(this.before.get(id) ?? []), ...(source === 'made' ? [publicKey] : [])];
+          for (const each of made) {
+            await host.distrust(each, { leaving: true }).catch((thrown) => {
+              // One that is away keeps it: nobody can help that.
+              if (problemIn(thrown)?.code === 'offline') return;
+              this.parts.log('a box kept an old key', thrown);
+            });
+          }
+        }),
+      ),
     );
+    await Promise.allSettled(hosts.map(([, host]) => host.close()));
     await this.close(code, why);
   }
 

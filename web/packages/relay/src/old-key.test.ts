@@ -59,6 +59,7 @@ test('the old key goes when its member says so, and by itself after thirty days'
   page.pushes.length = 0;
   expect(await page.ask('key.forget', {})).toBeNull();
   expect(server.env.oldKey()).toBeNull();
+  expect(server.calls.at(-1)).toBe('forgetOldKey');
   await page.until(() => page.of('box').length > 0);
   expect(page.of('box')[0]?.box.oldKeyUntil).toBeUndefined();
 
@@ -66,9 +67,11 @@ test('the old key goes when its member says so, and by itself after thirty days'
   world.clock.now += 30 * DAY - 1;
   world.relay.sweep();
   expect(server.env.oldKey()).toBe('private 2');
+  server.calls.length = 0;
   world.clock.now += 1;
   world.relay.sweep();
   expect(server.env.oldKey()).toBeNull();
+  expect(server.calls).toEqual(['forgetOldKey']);
   // Whichever way the relay gets in again, it takes both off there.
   server.state = 'online';
   server.events.signedIn();
@@ -208,6 +211,83 @@ test('a server that takes the new key at once is not named as one that waits', a
   await page.ask('key.make', {});
   expect(page.of('box').length).toBeGreaterThan(0);
   expect(page.of('box').filter(({ box }) => box.oldKeyUntil !== undefined)).toEqual([]);
+});
+
+test('back and forth while a server takes a key: what it proved then says nothing of now', async () => {
+  await using world = await makeWorld();
+  const page = await world.page();
+  const { id } = await add(page, 1);
+  const server = world.ssh.at(id);
+  const proven = Promise.withResolvers<void>();
+  const asked = Promise.withResolvers<void>();
+  const { prove } = server;
+  server.prove = () => {
+    server.prove = prove;
+    server.knowsKey = false;
+    asked.resolve();
+    return proven.promise;
+  };
+  const mine = page.ask('key.set', { privateKey: 'mine' });
+  await asked.promise;
+  const other = page.ask('key.set', { privateKey: 'my other one' });
+  while (server.env.key().privateKey !== 'my other one') await Bun.sleep(1);
+  const again = page.ask('key.set', { privateKey: 'mine' });
+  while (server.env.key().privateKey !== 'mine') await Bun.sleep(1);
+  proven.resolve();
+  await Promise.all([mine, other, again]);
+  expect(server.env.oldKey()).toBe('private 1');
+  expect(server.calls.join()).not.toContain('distrust');
+});
+
+test('a server that hangs has one more key to wait for, however many are made meanwhile', async () => {
+  await using world = await makeWorld();
+  const page = await world.page();
+  const { id } = await add(page, 1);
+  const server = world.ssh.at(id);
+  const trusted = Promise.withResolvers<void>();
+  const { trust } = server;
+  server.knowsKey = false;
+  server.trust = async (key) => {
+    await trust.call(server, key);
+    await trusted.promise;
+  };
+  const made = Array.from({ length: 10 }, () => page.ask('key.make', {}));
+  while (server.env.key().publicKey !== 'ssh-ed25519 key11') await Bun.sleep(1);
+  trusted.resolve();
+  await Promise.all(made);
+  expect(server.calls.filter((call) => call.startsWith('trust'))).toEqual([
+    'trust "ssh-ed25519 key2"',
+    'trust "ssh-ed25519 key11"',
+  ]);
+});
+
+test('who leaves while a server takes a key: it goes from there once it has come', async () => {
+  await using world = await makeWorld();
+  const page = await world.page();
+  const { id } = await add(page, 1);
+  const server = world.ssh.at(id);
+  server.state = 'setup';
+  const trusted = Promise.withResolvers<void>();
+  const asked = Promise.withResolvers<void>();
+  server.trust = async () => {
+    asked.resolve();
+    await trusted.promise;
+    server.calls.push('trusted');
+  };
+  void page.ask('key.make', {}).catch(() => undefined);
+  await asked.promise;
+  const member = await world.page();
+  void member.ask('leave', {});
+  await member.until(() => member.closed !== null);
+  await Bun.sleep(5);
+  trusted.resolve();
+  while (server.calls.at(-1) !== 'close') await Bun.sleep(1);
+  expect(server.calls.slice(-4)).toEqual([
+    'trusted',
+    'distrust "ssh-ed25519 key1" true',
+    'distrust "ssh-ed25519 key2" true',
+    'close',
+  ]);
 });
 
 test('new keys without end for a server that takes none are refused, with its name', async () => {

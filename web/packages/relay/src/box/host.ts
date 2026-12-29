@@ -14,7 +14,6 @@ import { problemIn, refuse } from '../problem';
 import { distrust, letIn, prove, STILL_REFUSED, trust } from './authorized';
 import { once, type Share, shareOf } from './bounds';
 import { Keeper } from './care';
-import { earlier } from './events';
 import { readFacts } from './facts';
 import { type Files, filesOf } from './files';
 import { cloneRepo, listDirs, putFile } from './folders';
@@ -386,7 +385,11 @@ export class Host implements BoxHost {
   }
 
   distrust(publicKey: string, { leaving }: { readonly leaving: boolean }): Promise<void> {
-    return distrust(this.#line, publicKey, leaving ? null : this.#env.key().publicKey);
+    return distrust(this.#line, publicKey, leaving ? null : () => this.#env.key().publicKey);
+  }
+
+  forgetOldKey(): void {
+    this.#line.forgetBefore();
   }
 
   async githubToken(): Promise<string | null> {
@@ -472,8 +475,7 @@ export class Host implements BoxHost {
   }
 
   earlier(session: string, before: number): ReturnType<BoxHost['earlier']> {
-    const { id } = this.#sessions.place(session);
-    return this.#share.use(() => earlier(this.#line, id, before, this.#share.events));
+    return this.#follows.earlier(this.#sessions.place(session).id, before);
   }
 
   terminal(session: string, cols: number, rows: number, sink: TermSink): Promise<Terminal> {

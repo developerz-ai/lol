@@ -118,6 +118,8 @@ export class Line {
   #trunks: Trunk[] = [];
   /** Each for one script alone. */
   readonly #alone = new Set<Trunk>();
+  /** Attempts under way that have the key before it. */
+  readonly #withBefore = new Set<AbortController>();
   #spare: Promise<void> | null = null;
   #retry: ReturnType<typeof setTimeout> | undefined;
   #still: ReturnType<typeof setInterval> | undefined;
@@ -153,6 +155,11 @@ export class Line {
     this.#drop();
   }
 
+  /** The key before it is deleted: nobody goes on to sign in with it. */
+  forgetBefore(): void {
+    for (const attempt of this.#withBefore) attempt.abort();
+  }
+
   /** Hangs up on a box that takes too much, and tries it again later, each time after a longer pause. */
   letGo(why: Problem): void {
     if (!this.up) return;
@@ -176,21 +183,26 @@ export class Line {
 
   /** `alone`: with the key there is now and no other. */
   async #dial(
+    turn: number,
     given: OpenWith = {},
     alone = false,
   ): Promise<{ opened: Opened } | { failure: Failure }> {
     let failure: Failure | undefined;
+    const ends = new AbortController();
     try {
       const address = await this.#target.address();
-      const before = alone ? null : this.#target.before();
-      const opened = await this.#gate.pass(`${address} ${this.#target.port}`, (failed) =>
-        connect(
+      const opened = await this.#gate.pass(`${address} ${this.#target.port}`, async (failed) => {
+        // It may have waited for minutes: only now is it seen who still wants it, and with what.
+        if (turn !== this.#turn) throw OFFLINE();
+        const before = alone || given.password !== undefined ? null : this.#target.before();
+        if (before !== null) this.#withBefore.add(ends);
+        return connect(
           {
             address,
             port: this.#target.port,
             user: this.#target.user,
             ...this.#target.key(),
-            ...(before === null ? {} : { before }),
+            ...(before === null ? {} : { before, ends: ends.signal }),
             pinned: this.#target.pinned(),
             ...given,
             ...(this.#timeoutMs === undefined ? {} : { timeoutMs: this.#timeoutMs }),
@@ -199,8 +211,8 @@ export class Line {
             failure = why;
             failed(why.failures);
           },
-        ),
-      );
+        );
+      });
       return { opened };
     } catch (thrown) {
       if (failure !== undefined) return { failure };
@@ -213,11 +225,13 @@ export class Line {
       // The gate or the relay's own rules: no connection was made, so asking again harms nobody.
       if (why.code === 'too_many_tries') this.#tries = this.#pauses.length;
       return { failure: { why, refused: false, failures: 0 } };
+    } finally {
+      this.#withBefore.delete(ends);
     }
   }
 
   async #connect(turn: number, given: OpenWith = {}): Promise<void> {
-    const dialed = await this.#dial(given);
+    const dialed = await this.#dial(turn, given);
     if (turn !== this.#turn) {
       if ('opened' in dialed) dialed.opened.hangUp();
       return;
@@ -300,7 +314,7 @@ export class Line {
 
   async #another(alone = false): Promise<Opened> {
     const turn = this.#turn;
-    const dialed = await this.#dial({}, alone);
+    const dialed = await this.#dial(turn, {}, alone);
     if ('failure' in dialed) {
       const { code, message, fix } = dialed.failure.why;
       throw refuse(code, message, fix);
@@ -310,15 +324,18 @@ export class Line {
     throw OFFLINE();
   }
 
-  /** Runs a script on a connection made for it alone, so signed in with the key there is now. */
-  async runAnew(script: string, options: RunOptions = {}): Promise<Ran> {
+  /**
+   * Runs a script on a connection made for it alone, so signed in with the key there is now. `args`
+   * is asked as the script is sent, and may throw: then nothing is.
+   */
+  async runAnew(script: string, args?: () => readonly string[]): Promise<Ran> {
     if (!this.up) throw OFFLINE();
     const trunk = new Trunk(await this.#another(true), false);
     this.#alone.add(trunk);
     try {
       const open = async (how: ChannelOptions) =>
         (await trunk.channel(BOOT, how)) ?? Promise.reject(OFFLINE());
-      return await this.#run(script, options, open);
+      return await this.#run(script, {}, open, args);
     } finally {
       this.#alone.delete(trunk);
       trunk.hangUp();
@@ -352,9 +369,17 @@ export class Line {
     script: string,
     options: RunOptions,
     open: (how: ChannelOptions) => Promise<ClientChannel>,
+    args = () => options.args,
   ): Promise<Ran> {
     const timeoutMs = options.timeoutMs ?? RUN_TIMEOUT_MS;
     const channel = await open({ timeoutMs: Math.min(timeoutMs, OPEN_WITHIN_MS) });
+    let bytes: ReturnType<typeof scriptBytes>;
+    try {
+      bytes = scriptBytes(script, args());
+    } catch (thrown) {
+      channel.close();
+      throw thrown;
+    }
     return new Promise((resolve, reject) => {
       const out: Buffer[] = [];
       const err: Buffer[] = [];
@@ -388,7 +413,7 @@ export class Line {
           err: Buffer.concat(err).toString('utf8').trim().slice(-MAX_WORDS),
         });
       });
-      channel.write(scriptBytes(script, options.args));
+      channel.write(bytes);
       void feed(channel, options.input).catch((error: unknown) =>
         stop(error instanceof Error ? error : OFFLINE()),
       );

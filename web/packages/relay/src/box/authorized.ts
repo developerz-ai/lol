@@ -32,18 +32,21 @@ export const prove = async (line: Line): Promise<void> => {
 };
 
 /** Over a connection which the key that took its place has signed in, so it is known to work. */
-const replaced = async (line: Line, publicKey: string, now: string): Promise<Ran> => {
-  if (now === '' || sameKey(now, publicKey)) {
+const replaced = async (line: Line, publicKey: string, now: () => string): Promise<Ran> => {
+  const args = (): readonly string[] => {
+    const other = now();
+    if (other !== '' && !sameKey(other, publicKey)) return ['distrust', publicKey, other];
     throw refuse('no_new_key', 'No other key has taken the place of this one, so it stays there.');
-  }
-  return line.runAnew(keysScript, { args: ['distrust', publicKey, now] });
+  };
+  args(); // before a connection is made for it, and once more as it is sent: they may be back at it
+  return line.runAnew(keysScript, args);
 };
 
 /** `now`: the member's key that has taken the place of this one, `null` when they leave. */
 export const distrust = async (
   line: Line,
   publicKey: string,
-  now: string | null,
+  now: (() => string) | null,
 ): Promise<void> => {
   const ran =
     now === null

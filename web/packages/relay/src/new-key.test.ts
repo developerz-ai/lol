@@ -4,7 +4,7 @@ import type { Box } from '@web/protocol';
 import { ssh } from './box';
 import { Host } from './box/host';
 import type { BoxHost, KeyPair } from './box/port';
-import { makeGate } from './box/ssh/gate';
+import { type Gate, makeGate } from './box/ssh/gate';
 import { furnish } from './box/testing/host';
 import { closeLeft, type Sshd, type SshdOptions, startSshd } from './box/testing/sshd';
 import { Member } from './member';
@@ -19,7 +19,7 @@ const DAY = 24 * 60 * 60_000;
 const me = { uid: 'gh:1', login: 'ann', name: 'Ann', avatar: null };
 
 /** A member of a relay with real connections, and servers that know the key they came with. */
-const start = async (first?: KeyPair) => {
+const start = async (first?: KeyPair, gate: () => Gate = makeGate) => {
   await using made = new AsyncDisposableStack();
   const store = Store.open(':memory:', 'a secret that is long enough for this');
   const key = first ?? (await ssh.makeKey());
@@ -45,7 +45,7 @@ const start = async (first?: KeyPair) => {
                 look();
               },
             },
-            { gate: makeGate(), pauses: [0], installer: 'file:///none' },
+            { gate: gate(), pauses: [0], installer: 'file:///none' },
           );
           hosts.set(env.spec.id, host);
           return host;
@@ -267,6 +267,81 @@ test('a relay that starts again knows each key that went to a server, and who le
   while (!(await sshd.read(FILE))?.endsWith(lines())) await Bun.sleep(5);
   await it.member().leave(4403, 'left');
   expect(await sshd.read(FILE)).toBe('# mine\n');
+});
+
+test('back to the key before while a server is taking it off: it has that one alone in the end', async () => {
+  await using it = await start();
+  const { id, sshd } = await it.server();
+  await online(it, id);
+  // Each command waits for the file. Of these the second, which takes the old key off, stands there
+  // until it is let go, and the fourth as well.
+  await sshd.write(
+    'bin/flock',
+    `#!/bin/sh
+echo >>~/locks
+n=$(wc -l <~/locks)
+case $n in 2 | 4) echo >~/held$n; until [ -e ~/go$n ]; do sleep 0.01; done ;; esac
+exec /usr/bin/flock "$@"
+`,
+    0o755,
+  );
+  const there = async (path: string): Promise<void> => {
+    while ((await sshd.read(path)) === null) await Bun.sleep(5);
+  };
+  const away = it.member().changeKey(await ssh.makeKey());
+  await there('held2');
+  const back = it.member().changeKey(it.key);
+  await Bun.sleep(500);
+  await sshd.write('go2', '');
+  await there('held4');
+  await Bun.sleep(200);
+  await sshd.write('go4', '');
+  await Promise.all([away, back]);
+  sshd.cut();
+  await it.until(() => it.box(id).state !== 'online');
+  await it.until(() => ['online', 'refused'].includes(it.box(id).state));
+  expect(it.box(id).state).toBe('online');
+  await settled(it, id);
+  expect(await sshd.read(FILE)).toBe(`# mine\n${it.key.publicKey}\n`);
+});
+
+test('who leaves while a server is still being set up leaves no key there', async () => {
+  await using it = await start();
+  await using sshd = await startSshd({ readsKeys: true });
+  await furnish(sshd);
+  await sshd.write(FILE, `# mine\n${it.key.publicKey}\n`);
+  // The first look at the machine stands at its disk, so it does not come to be online.
+  await sshd.write('bin/timeout', '#!/bin/sh\nsleep 60\n', 0o755);
+  const { id } = await it.server({}, 'one.example.com', sshd);
+  await it.until(() => it.box(id).state === 'setup');
+  await it.member().leave(4403, 'left');
+  expect(await sshd.read(FILE)).toBe('# mine\n');
+});
+
+test('the old key deleted while the sign-in with it waits its turn lets nobody in', async () => {
+  let wait: Promise<void> = Promise.resolve();
+  let waits = 0;
+  const pass: Gate['pass'] = async (_address, attempt) => {
+    waits += 1;
+    await wait;
+    return attempt(() => undefined);
+  };
+  await using it = await start(undefined, () => ({ size: 0, pass }));
+  const { id, sshd } = await it.server();
+  await online(it, id);
+  await away(it, id, sshd);
+  await it.member().changeKey(await ssh.makeKey());
+  const { promise, resolve: go } = Promise.withResolvers<void>();
+  wait = promise;
+  waits = 0;
+  while (waits === 0) await Bun.sleep(1);
+  sshd.logins.length = 0;
+  await sshd.listen(true);
+  it.member().forgetOldKeys();
+  go();
+  await it.until(() => ['online', 'refused'].includes(it.box(id).state));
+  expect(it.box(id).state).toBe('refused');
+  expect(sshd.logins).toEqual(['publickey no']);
 });
 
 test('one machine under two names: what the first visit did is no trouble for the second', async () => {

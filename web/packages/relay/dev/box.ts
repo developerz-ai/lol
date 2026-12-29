@@ -345,6 +345,7 @@ export class ScriptedBox extends ScriptedSessions implements BoxHost {
   async prove(): Promise<void> {}
 
   async distrust(): Promise<void> {}
+  forgetOldKey(): void {}
 
   async githubToken(): Promise<string | null> {
     return this.state === 'online' && this.gh !== null ? 'gho_scripted' : null;
