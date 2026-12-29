@@ -96,25 +96,29 @@ const handOn = (page: PageLike, logs: readonly string[]) => {
   /** What a test knows is in the script: the page takes a function as it is written. */
   const run = <T>(script: string) => page.evaluate(new Function(`return (${script})`) as () => T);
   const over = performance.now() + WHOLE_MS;
+  /** What stood in the terminal when one looked last. */
+  let printed = '';
   const wait = async (what: string, seen: () => Promise<boolean>): Promise<void> => {
     const end = Math.min(performance.now() + PATIENCE_MS, over);
     // A page that is being loaded has nothing to ask.
     while (!(await seen().catch(() => false))) {
       if (performance.now() > end) {
         const shown = await run<string>('document.body.innerText').catch(String);
-        expect.unreachable(`never: ${what}\nthe page:\n${shown}\nthe relay:\n${logs.join('\n')}`);
+        expect.unreachable(
+          `never: ${what}\nthe page:\n${shown}\nthe terminal, as last read:\n${printed}\nthe relay:\n${logs.join('\n')}`,
+        );
       }
       await Bun.sleep(50);
     }
   };
   const until = (what: string) => wait(what, () => run<boolean>(`Boolean(${what})`));
-  /** Does something with an element as soon as it is there and can be used. */
+  /** Does something with an element as soon as it is there and can be used: nothing under a dialog has the focus. */
   const use = (does: 'click' | 'focus', name: string, found: string) =>
     wait(`${does} "${name}"`, () =>
       run<boolean>(`((one) => {
         if (!one?.checkVisibility() || one.disabled) return false;
         one.${does}();
-        return true;
+        return '${does}' === 'click' || document.activeElement === one;
       })(${found})`),
     );
   const type = async (text: string): Promise<void> => {
@@ -166,14 +170,14 @@ const handOn = (page: PageLike, logs: readonly string[]) => {
     /** What one gets who marks the terminal and copies: a graphics card draws it, there is no text. */
     prints: (...words: readonly string[]) =>
       wait(`in the terminal: ${words.join(', ')}`, async () => {
-        const text = await onScreen<string>(`
+        printed = await onScreen<string>(`
           mouse('mousedown', 1, 1);
           mouse('mousemove', width - 1, height - 1);
           mouse('mouseup', width - 1, height - 1);
           const clipboardData = new DataTransfer();
           screen.dispatchEvent(new ClipboardEvent('copy', { clipboardData, bubbles: true }));
           return clipboardData.getData('text/plain');`);
-        return words.every((each) => text.includes(each));
+        return words.every((each) => printed.includes(each));
       }),
     /** Presses what the first line of the terminal begins with. */
     pressFirst: () => onScreen(`mouse('mousedown', 20, 6); mouse('mouseup', 20, 6);`),
@@ -293,6 +297,7 @@ e2eTest(
     await it.run('Object.assign(window, { isOld: true }) && location.reload()');
     await it.until('window.isOld === undefined');
     await it.reads('echo installed');
+    // On at once, as somebody who types: the first letter is the shell's too.
     await pressKey(page, 'Escape');
     await it.enter('echo there $((6 * 7))');
     await it.prints('cart.ts:3:export', 'back 42', 'there 42');

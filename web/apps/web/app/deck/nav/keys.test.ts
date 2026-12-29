@@ -110,6 +110,27 @@ describeStage(
       expect(desk.fake.terminals.at(-1)?.focused).toBe(focused + 5);
     });
 
+    test('a sheet has the letters until it is shut, not until the page hears that it is', async () => {
+      it.stage().nav.open({ name: 'keys' });
+      await it.until(() => it.page().find('dialog') !== null);
+      const dialog = it.page().find('dialog') as unknown as HTMLDialogElement;
+      const { focused = 0 } = desk.fake.terminals.at(-1) ?? {};
+      const usual = document.querySelector;
+      document.querySelector = (selector: string) =>
+        (dialog.parentNode as Element).querySelectorAll(selector)[0] ?? null;
+      try {
+        expect(desk.press('l')).toBe(true);
+        // As Escape does. Its `close` is told a turn later.
+        dialog.close();
+        expect(desk.press('l')).toBe(false);
+      } finally {
+        document.querySelector = usual;
+      }
+      expect(sheet()).toBe('keys');
+      expect(desk.fake.terminals.at(-1)?.focused).toBe(focused + 1);
+      await it.until(() => sheet() === undefined);
+    });
+
     test('in the middle of a line the rest is its too, but not of a line meant for a sheet', async () => {
       const paper = desk.fake.terminals.at(-1);
       const at = performance.now() + 1000;

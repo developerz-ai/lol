@@ -160,8 +160,11 @@ export const createNav = (host: NavHost): Nav & { stop(): void } => {
         return;
       }
       // Reloaded with a sheet open there may be nothing of ours before it.
-      if (entry.depth > 0) host.history.back();
-      else write({ depth: 0 }, true);
+      if (entry.depth > 0) {
+        // Gone now: the browser takes the step only later, and what is typed until then is the page's.
+        setSheet(undefined);
+        host.history.back();
+      } else write({ depth: 0 }, true);
     },
     back: (over) => {
       passes = over;

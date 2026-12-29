@@ -169,6 +169,25 @@ describe('sheets', () => {
     expect(seen()).toEqual(['', undefined]);
   });
 
+  test('one that is closed has no more keys: a browser takes the step back only later', () => {
+    const { nav, seen, host } = open('#/box/home/b1');
+    let arrive = (): void => {};
+    const { history } = host;
+    const { back } = history;
+    Object.assign(history, {
+      back: () => {
+        arrive = back;
+      },
+    });
+    nav.open({ name: 'keys' });
+    expect(seen()).toEqual(['#/box/home/b1', 'keys']);
+    nav.close();
+    expect(seen()).toEqual(['#/box/home/b1', undefined]);
+    arrive();
+    expect(seen()).toEqual(['#/box/home/b1', undefined]);
+    expect(history.state).toEqual({ deck: { depth: 0 } });
+  });
+
   test('one that was open at a reload still closes', () => {
     const { nav, host, seen } = open('#/');
     host.history.replaceState({ deck: { depth: 0, sheet: { name: 'keys' } } }, '');
