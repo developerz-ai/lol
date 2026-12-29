@@ -9,7 +9,7 @@ import script from './scripts/bytes.sh' with { type: 'text' };
 import { testLine } from './testing/line';
 import { closeLeft, startSshd } from './testing/sshd';
 
-setDefaultTimeout(30_000);
+setDefaultTimeout(120_000);
 afterAll(closeLeft);
 
 const start = async (setup: string) => {

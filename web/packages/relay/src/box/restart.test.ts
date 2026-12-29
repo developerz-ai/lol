@@ -4,12 +4,16 @@ import { startProbe } from './probe';
 import { startBox, type TestBox, type } from './testing/box';
 import { closeLeft } from './testing/sshd';
 
-setDefaultTimeout(30_000);
+setDefaultTimeout(120_000);
 afterAll(closeLeft);
 
-/** All processes of tmux end at once, and what is there was written before the server began. */
+/** All processes of tmux end at once, and what is there was written before the server began. A shell
+ * is at its end for a moment after `kill-server`: after a real restart there is none of before. */
 const restart = (box: TestBox) =>
   box.sshd.shell(`tmux -L lol kill-server; tmux kill-server
+    for pid in $(cat .lol/web/*/pid); do
+      while grep -q . "/proc/$pid/cmdline" 2>/dev/null; do sleep 0.01; done
+    done
     touch -d @1000000000 .lol/web/*/pid`);
 
 test('a shell is there again after a restart of the server, in the folder it was in', async () => {

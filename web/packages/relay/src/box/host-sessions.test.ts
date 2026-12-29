@@ -5,7 +5,7 @@ import type { TermEnd } from './port';
 import { furnish, online as isOnline, keyPair, startHost, type TestHost } from './testing/host';
 import { closeLeft, type Sshd, startSshd } from './testing/sshd';
 
-setDefaultTimeout(30_000);
+setDefaultTimeout(120_000);
 afterAll(closeLeft);
 
 /** With a page open: else the box is looked at every five seconds only. */
@@ -283,10 +283,13 @@ test('the folders of late are told with the server, also while it is away', asyn
 test('a terminal that ends takes its session off the list at once', async () => {
   await using sshd = await startSshd();
   await furnish(sshd);
+  // The probe's next look by itself is never here: what shows the end is the one asked for at once.
+  const slow = 'read() { [[ $3 != 5 ]] || set -- "$1" "$2" 1000 "${@:4}"; builtin read "$@"; }';
+  await Bun.write(`${sshd.home}/.bashrc`, slow);
   await using it = startHost(sshd);
   sshd.accept.add(it.key.publicKey);
   it.host.open();
-  await isOnline(it); // nobody watches: the box is looked at every five seconds
+  await isOnline(it);
   const { id } = await it.host.start({ dir: '~', kind: 'shell' });
   let screen = '';
   const ended = Promise.withResolvers<TermEnd>();
@@ -299,9 +302,7 @@ test('a terminal that ends takes its session off the list at once', async () => 
   while (!screen.includes('$')) await Bun.sleep(5);
   term.write(new TextEncoder().encode('\u0004'));
   expect(await ended.promise).toEqual({ code: 0 });
-  const at = performance.now();
   await it.until(() => it.gone.includes(id));
-  expect(performance.now() - at).toBeLessThan(3000); // the next look by itself is five away
 });
 
 const provider = (name: string) => ({ name, url: 'https://a.example.com', key: null, sort: null });

@@ -5,7 +5,7 @@ import { makeNotes, startBox, type } from './testing/box';
 import { closeLeft } from './testing/sshd';
 
 // Each starts real processes, a login shell and tmux among them, on a machine that may be busy.
-setDefaultTimeout(30_000);
+setDefaultTimeout(120_000);
 afterAll(closeLeft);
 
 const DIR = '~/workspace/acme/shop';

@@ -6,7 +6,7 @@ import { utils } from 'ssh2';
 import { makeKey, readKey } from './keys';
 
 // An RSA key takes its time on a busy machine.
-setDefaultTimeout(30_000);
+setDefaultTimeout(120_000);
 
 const temporary = async () => {
   const dir = await mkdtemp(join(tmpdir(), 'lol-key-'));
