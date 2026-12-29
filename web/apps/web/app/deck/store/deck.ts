@@ -146,9 +146,12 @@ export const createDeck = (input: DeckInput): Deck & { stop(): void } =>
     const begin = async (): Promise<void> => {
       hubLater?.();
       hubLater = undefined;
+      const asked = all;
       try {
         const start = await hub.start();
         if (stopped) return;
+        // Somebody joined or left a relay meanwhile: this answer is from before that.
+        if (all !== asked) return await begin();
         const mine = kept?.me.uid === start.me.uid ? kept : undefined;
         const owner = who ?? kept?.me;
         if (owner !== undefined && owner.uid !== start.me.uid) {

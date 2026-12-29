@@ -1,7 +1,9 @@
 import { afterEach, describe, expect, mock, test } from 'bun:test';
 import type { LinkEvent } from '@web/protocol';
-import { aHub, deckOver, HOME, signedOut, why } from '../../../test/deck';
+import { ADA, aHub, deckOver, HOME, signedOut, why } from '../../../test/deck';
 import { aBox, aSession, settle } from '../../../test/relay';
+import type { Hub } from './hub';
+import type { Deck, HubRelay } from './types';
 
 // The browser's Solid: under `bun test` its name answers the server's, where nothing reacts.
 mock.module('solid-js', () => require('../../../../../node_modules/solid-js/dist/solid.js'));
@@ -208,6 +210,85 @@ describe('relays come and go', () => {
     expect(deck.relays()).toEqual([]);
     expect(deck.boxIds()).toEqual([]);
     expect(world.removed).toEqual(['new']);
+  });
+
+  describe('while the hub has yet to say which there are', () => {
+    /** It answers when it is told to, with what it had when it was asked. */
+    const slowly = (relays: readonly HubRelay[]) => {
+      const world = aHub();
+      const listed = [...relays];
+      const answers: (() => void)[] = [];
+      const hub: Hub = {
+        ...world.hub,
+        start: () => {
+          const { promise, resolve } = Promise.withResolvers<Awaited<ReturnType<Hub['start']>>>();
+          const start = { me: ADA, relays: [...listed] };
+          answers.push(() => resolve(start));
+          return promise;
+        },
+        add: async (input) => {
+          const given = await world.hub.add(input);
+          listed.push(given.relay);
+          return given;
+        },
+        remove: async (id) => {
+          listed.splice(0, listed.length, ...listed.filter((relay) => relay.id !== id));
+        },
+      };
+      const answer = async (): Promise<void> => {
+        for (const each of answers.splice(0)) each();
+        await settle();
+        flush();
+      };
+      return { world: { ...world, hub }, answer };
+    };
+    const joinIn = (deck: Deck) => {
+      const seen = { joined: false };
+      void deck.join({ address: 'https://new.example.com', password: 'yes' }).then(() => {
+        seen.joined = true;
+      });
+      return seen;
+    };
+    const names = (deck: Deck) => deck.relays().map((relay) => relay.id);
+
+    test('one is joined, and an answer from before that does not end it', async () => {
+      const { world, answer } = slowly([]);
+      const { deck, host, welcome } = open(world);
+      const seen = joinIn(deck);
+      await settle();
+      await answer();
+      expect(names(deck)).toEqual(['new']);
+      await welcome();
+      expect(seen.joined).toBe(true);
+      await answer();
+      expect([names(deck), deck.ready()]).toEqual([['new'], true]);
+      expect(host.sockets).toHaveLength(1);
+    });
+
+    test('nor does it take away one that is in already', async () => {
+      const { world, answer } = slowly([]);
+      const { deck, welcome } = open(world);
+      const seen = joinIn(deck);
+      await settle();
+      await welcome({ boxes: [aBox('b1')] });
+      expect(seen.joined).toBe(true);
+      await answer();
+      await answer();
+      expect([names(deck), deck.boxIds()]).toEqual([['new'], ['new/b1']]);
+    });
+
+    test('one that was left does not come back', async () => {
+      const before = open();
+      await settle();
+      before.deck.stop();
+      const { world, answer } = slowly([HOME]);
+      const { deck } = open(world, before.host);
+      expect(names(deck)).toEqual(['home']);
+      await deck.leave('home');
+      await answer();
+      await answer();
+      expect([names(deck), deck.ready()]).toEqual([[], true]);
+    });
   });
 
   test('joining one that is there keeps it, whatever comes of it; one that is gone can be left', async () => {

@@ -116,7 +116,7 @@ const handOn = (page: PageLike, logs: readonly string[]) => {
   const use = (does: 'click' | 'focus', name: string, found: string) =>
     wait(`${does} "${name}"`, () =>
       run<boolean>(`((one) => {
-        if (!one?.checkVisibility() || one.disabled) return false;
+        if (!one?.checkVisibility() || one.disabled || one.ariaDisabled === 'true') return false;
         one.${does}();
         return '${does}' === 'click' || document.activeElement === one;
       })(${found})`),
@@ -227,6 +227,8 @@ e2eTest(
     // The link the relay prints, then a server it does not know yet.
     const link = `${encodeURIComponent(`http://${at}`)}~${encodeURIComponent(RELAY_PASSWORD)}`;
     await it.run(`location.hash = '#/join/${link}'`);
+    // The page before it has a "Join" as well, for a moment longer.
+    await it.says(at);
     await it.press('Join');
     await it.fill('Servers', `dev@${BOX}:${box.port}`);
     await it.fill('Password of the server', BOX_PASSWORD);
