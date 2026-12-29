@@ -911,8 +911,8 @@ Compactor::summarise(provider::Messages& history,
                      : std::vector<provider::Messages>{};
     std::expected<std::string, Failure> summary;
     if (parts.size() <= 1) {
-        auto whole = request(cached ? std::move(as_sent) : history, prompt_);
-        summary = co_await ask(std::move(whole), models, on_switch);
+        auto all_at_once = request(cached ? std::move(as_sent) : history, prompt_);
+        summary = co_await ask(std::move(all_at_once), models, on_switch);
     } else {
         std::string merged;
         for (std::size_t i = 0; i < parts.size(); ++i) {
