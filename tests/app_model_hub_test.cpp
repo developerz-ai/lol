@@ -122,6 +122,7 @@ public:
     std::string before_error; // what arrives before an error of the script
     // Before the script: what a request gets for what it holds; nullopt = as any other.
     std::function<std::optional<net::Response>(const net::Request&)> by_request;
+    std::function<bool(const net::Request&)> hangs_on; // it never comes, until an Esc
     std::function<void()> on_stream; // runs once, while the next reply is under way
 
     boost::asio::awaitable<std::expected<net::Response, net::Error>>
@@ -176,9 +177,14 @@ public:
     stream(net::Request request, net::OnChunk on_chunk) override {
         const bool anthropic = has(request, "anthropic-version");
         auto said = by_request ? by_request(request) : std::nullopt;
+        const bool stuck = hangs_on && hangs_on(request);
         requests.push_back(std::move(request));
         if (auto hook = std::exchange(on_stream, nullptr)) {
             hook();
+        }
+        if (stuck) {
+            (void)co_await cancelled_in(std::chrono::minutes{1});
+            co_return std::unexpected(cancelled_call());
         }
         if (said) {
             co_return std::move(*said);
@@ -1236,6 +1242,37 @@ private:
 
 } // namespace
 
+namespace {
+
+// A provider that is ill from now on: it refuses the long requests, which hold kPoison, for
+// `long_`, and answers any other. In between, `down` for `outage`, it answers nobody.
+auto ill_for(const FakeClock& clock,
+             std::chrono::minutes long_,
+             std::chrono::minutes down = std::chrono::hours{100},
+             std::chrono::minutes outage = {}) {
+    return [&clock, start = clock.now(), long_, down, outage](
+               const net::Request& request) -> std::optional<net::Response> {
+        const auto past = clock.now() - start;
+        if (past >= down && past < down + outage) {
+            return response(503, "maintenance");
+        }
+        return past < long_ && request.body.contains(kPoison) ? std::optional{response(500, "oops")}
+                                                              : std::nullopt;
+    };
+}
+
+// The last thing its agent can do for it.
+provider::Request last_try(const FakeClock& clock) {
+    auto request = holding(kPoison);
+    request.ask_on = true;
+    request.broken_since = clock.now();
+    return request;
+}
+
+constexpr std::chrono::minutes kForEver = std::chrono::hours{1000};
+
+} // namespace
+
 TEST_CASE("hub: a request that the provider breaks on each time is not waited for without end",
           "[app][provider]") {
     // Failure first: a provider that worked for every other request was waited for, for ever.
@@ -1272,19 +1309,113 @@ TEST_CASE("hub: a request that the provider breaks on each time is not waited fo
     CHECK_FALSE(tiny->body.contains("tools"));
 }
 
-TEST_CASE("hub: a provider that is down is asked once whether it is, and waited for",
+TEST_CASE("hub: a provider that is down is asked every half hour whether it is, and waited for",
           "[app][provider]") {
+    using std::chrono::hours;
     Rig r;
     auto hub = r.hub(false);
     REQUIRE(ask(hub, kGlm).has_value());
-    for (int i = 0; i < 201; ++i) { // forty rounds, and the question
-        r.net.script.emplace_back(response(500, "oops"));
-    }
     r.net.requests.clear();
+    r.net.by_request = [&r, start = r.clock.now()](const auto&) {
+        return r.clock.now() - start < hours{3} ? std::optional{response(500, "oops")}
+                                                : std::nullopt;
+    };
     REQUIRE(send(hub, holding("hello")).has_value());
-    CHECK(slept(r) > std::chrono::hours{2});
-    CHECK(tiny_ones(r.net.requests) == 1);
+    CHECK(slept(r) >= hours{3});
+    CHECK(slept(r) < hours{3} + std::chrono::minutes{6});
+    CHECK(tiny_ones(r.net.requests) >= 5);
+    CHECK(tiny_ones(r.net.requests) <= 6);
     CHECK(r.seen.events() == std::vector<std::string>{"wait openrouter 500", "over openrouter 1"});
+}
+
+TEST_CASE("hub: a question that got no answer is asked again, and the request is found out",
+          "[app][provider]") {
+    // Failure first: the tiny request met a limit, or the end of an outage, and the wait for a
+    // request that the provider breaks on was without an end again.
+    using std::chrono::minutes;
+    const auto status = GENERATE(429U, 500U, 401U);
+    CAPTURE(status);
+    Rig r;
+    r.clock.cancel_from = 300;
+    auto hub = r.hub(false);
+    REQUIRE(ask(hub, kGlm).has_value());
+    r.net.requests.clear();
+    r.net.by_request = [&, asked = 0](const net::Request& request) mutable {
+        if (is_tiny(request) && ++asked == 1) {
+            return std::optional{response(status, "not now")};
+        }
+        return breaks_on_poison(500)(request);
+    };
+    const auto reply = send(hub, holding(kPoison));
+    REQUIRE_FALSE(reply.has_value());
+    CHECK(reply.error().only_this);
+    CHECK(tiny_ones(r.net.requests) == 2);
+    CHECK(slept(r) >= minutes{30});
+    CHECK(slept(r) <= minutes{38});
+}
+
+TEST_CASE("hub: a question whose agent is stopped is the next one's to ask", "[app][provider]") {
+    Rig r;
+    SharedClock clock;
+    app::ModelHub hub{
+        {config::Provider{.name = "openrouter", .profile = "", .url = r.base, .key = r.key}},
+        r.keys,
+        app::HubDeps{.transport = r.net,
+                     .cache = r.kv,
+                     .clock = clock,
+                     .gauge = r.gauge,
+                     .catalog = r.catalog,
+                     .listener = &r.usage,
+                     .observer = &r.seen,
+                     .roll = [] { return 0.5; }}};
+    REQUIRE(ask(hub, kGlm).has_value());
+    r.net.requests.clear();
+    r.net.by_request = breaks_on_poison(500);
+    boost::asio::io_context io;
+    boost::asio::cancellation_signal stop;
+    r.net.hangs_on = [&, first = true](const net::Request& request) mutable {
+        if (!is_tiny(request) || !std::exchange(first, false)) {
+            return false;
+        }
+        boost::asio::post(io, [&stop] { stop.emit(boost::asio::cancellation_type::terminal); });
+        return true;
+    };
+    const auto call = [](app::ModelHub& h,
+                         std::optional<Reply>& out) -> boost::asio::awaitable<void> {
+        const auto request = holding(kPoison);
+        RecordingSink sink;
+        out = co_await h.stream(request, sink);
+    };
+    std::optional<Reply> stopped;
+    std::optional<Reply> goes_on;
+    boost::asio::co_spawn(io,
+                          call(hub, stopped),
+                          boost::asio::bind_cancellation_slot(stop.slot(), boost::asio::detached));
+    boost::asio::co_spawn(io, call(hub, goes_on), boost::asio::detached);
+    const auto start = clock.now();
+    io.run();
+    REQUIRE(goes_on.has_value());
+    REQUIRE_FALSE(must(goes_on).has_value());
+    CHECK(must(goes_on).error().only_this);
+    CHECK(clock.now() - start < std::chrono::minutes{10}); // not half an hour later
+    CHECK(tiny_ones(r.net.requests) == 2);
+}
+
+TEST_CASE("hub: a provider that is coming back is not asked about the request it stumbles on",
+          "[app][provider]") {
+    // Failure first: after ten minutes of outage the first 500 passed for the third round of them,
+    // and main left out its newest tool output over a provider that was starting up.
+    using std::chrono::minutes;
+    Rig r;
+    r.clock.cancel_from = 300;
+    auto hub = r.hub(false);
+    REQUIRE(ask(hub, kGlm).has_value());
+    r.net.requests.clear();
+    r.net.by_request = ill_for(r.clock, minutes{20 + 8}, minutes{0}, minutes{20});
+    REQUIRE(send(hub, holding(kPoison)).has_value());
+    CHECK(slept(r) >= minutes{28});
+    CHECK(tiny_ones(r.net.requests) == 0);
+    CHECK(r.seen.events() == std::vector<std::string>{"wait openrouter 503", "over openrouter 1"});
 }
 
 TEST_CASE("hub: a short outage costs no question", "[app][provider]") {
@@ -1320,37 +1451,6 @@ TEST_CASE("hub: what is no riddle is waited for without a question", "[app][prov
         CHECK(tiny_ones(r.net.requests) == 0);
     }
 }
-
-namespace {
-
-// A provider that is ill from now on: it refuses the long requests, which hold kPoison, for
-// `long_`, and answers any other. In between, `down` for `outage`, it answers nobody.
-auto ill_for(const FakeClock& clock,
-             std::chrono::minutes long_,
-             std::chrono::minutes down = std::chrono::hours{100},
-             std::chrono::minutes outage = {}) {
-    return [&clock, start = clock.now(), long_, down, outage](
-               const net::Request& request) -> std::optional<net::Response> {
-        const auto past = clock.now() - start;
-        if (past >= down && past < down + outage) {
-            return response(503, "maintenance");
-        }
-        return past < long_ && request.body.contains(kPoison) ? std::optional{response(500, "oops")}
-                                                              : std::nullopt;
-    };
-}
-
-// The last thing its agent can do for it.
-provider::Request last_try(const FakeClock& clock) {
-    auto request = holding(kPoison);
-    request.ask_on = true;
-    request.broken_since = clock.now();
-    return request;
-}
-
-constexpr std::chrono::minutes kForEver = std::chrono::hours{1000};
-
-} // namespace
 
 TEST_CASE("hub: a request with nothing left to change is asked on for half an hour",
           "[app][provider]") {
@@ -1492,7 +1592,7 @@ TEST_CASE("hub: agents that wait for the same provider ask it one question betwe
             CHECK(provider::describe(must(reply).error()).contains("it answers other requests"));
         }
     }
-    CHECK(tiny_ones(r.net.requests) == 1);
+    CHECK(tiny_ones(r.net.requests) == (down ? 2 : 1)); // in that hour, one each half of it
 }
 
 TEST_CASE("hub: a request that breaks one of a chain goes on to what stands in, unasked",

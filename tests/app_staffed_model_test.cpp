@@ -522,6 +522,49 @@ TEST_CASE("failover: a refusal from a stand-in does not reach the automatic tail
     CHECK(hub.requests().size() == 1);
 }
 
+TEST_CASE("failover: what a request breaks on is not hidden by why the next model failed",
+          "[app][staff]") {
+    auto broken = fake_error(500, "oops");
+    broken.provider = "r";
+    broken.model = "a";
+    broken.only_this = true;
+    auto refusal = fake_error(403, R"({"error":{"code":"content_filter","message":"no"}})");
+    auto esc = fake_error(0, "");
+    esc.kind = provider::ErrorKind::cancelled;
+    auto cut = fake_error(0, "cut");
+    cut.output_started = true;
+    const std::vector<std::pair<provider::Error, bool>> nexts{
+        {fake_error(401, "key"), true},
+        {fake_error(402, "pay"), true},
+        {fake_error(404, "no such model"), true},
+        {fake_error(400, "bad"), true},
+        {fake_error(429, "limit"), true},
+        {refusal, false}, // decided before: it goes no further, and is said as what it is
+        {esc, false},
+        {cut, false}, // it took the request: a way on of its own
+    };
+    for (const auto& [next, hidden] : nexts) {
+        CAPTURE(next.status, next.body);
+        FakeProvider hub;
+        hub.push(FakeProvider::Reply(std::unexpected(broken)));
+        hub.push(FakeProvider::Reply(std::unexpected(next)));
+        provider::Request request;
+        request.messages = {provider::Message{.parts = {provider::Text{"go"}}}};
+        provider::NullSink sink;
+        const auto reply = run_co(
+            [](FakeProvider& m, provider::Request& req, provider::EventSink& out)
+                -> asio::awaitable<std::expected<provider::Message, provider::Error>> {
+                co_return co_await stream_through(m, req, out, {"r/a", "r/b"}, nullptr, {}, 2);
+            },
+            hub,
+            request,
+            sink);
+        REQUIRE_FALSE(reply.has_value());
+        CHECK(reply.error().only_this == hidden);
+        CHECK(hub.requests().size() == 2);
+    }
+}
+
 TEST_CASE("failover: a remembered refusal stops before the automatic tail after an outage",
           "[app][staff]") {
     FakeProvider hub;

@@ -194,12 +194,13 @@ private:
         std::string model{};
         std::optional<provider::SystemTime> asked{};
         bool answered = false; // else it is under way, or came to nothing: the provider is down
+                               // as far as anyone knows, for kQuestionHolds
     };
 
     // What a call that waits holds from try to try.
     struct Waits {
         provider::SystemTime since{}; // the round before this one began
-        std::size_t rounds = 0;       // before this one, that failed
+        std::size_t broken = 0; // the rounds in a row before this one that all broke on the request
         // The provider answers others: the request is asked on till then, without a question.
         std::optional<provider::SystemTime> until{};
         bool broke = false; // this round ended as Answers says: all broke on the request
@@ -209,7 +210,7 @@ private:
     // The question that is open for `provider_name`, or a new one; `waits` holds it from now on.
     std::shared_ptr<Question> question(const std::string& provider_name, Waits& waits);
     // provider::Answers for a round of a call that `waits`: no in the first ones, then asks through
-    // `router`, unless another call did.
+    // `router`, unless another call has lately. Stopped meanwhile, it has not asked.
     boost::asio::awaitable<bool> answers(const provider::Target& target,
                                          const provider::Request& request,
                                          const provider::Router& router,

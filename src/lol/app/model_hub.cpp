@@ -50,6 +50,10 @@ constexpr std::chrono::milliseconds kLongestGap{std::chrono::hours{1}};
 // then, and a provider that fails now and then has let one of fifteen tries through.
 constexpr std::size_t kRoundsOfDoubt = 3;
 
+// How long a tiny request that got no answer stands for all who wait: it may have met a limit or
+// the end of an outage. In an outage of a day that makes 48 of them.
+constexpr std::chrono::minutes kQuestionHolds{30};
+
 // How long a request that its provider breaks on is asked on for (Request::ask_on), from its first
 // failure: one that is ill for a while refuses the long requests first.
 constexpr std::chrono::minutes kBrokenFor{30};
@@ -915,7 +919,6 @@ ModelHub::stream(const provider::Request& request, provider::EventSink& sink) {
     std::optional<provider::SystemTime> shown; // Waits::until, as the user was told it
     for (;;) {
         waits.since = std::exchange(round, deps_.clock.now());
-        waits.rounds = tries;
         waits.broke = false;
         auto reply = co_await ask(*ref, request, sink, waits);
         if (reply) {
@@ -939,8 +942,10 @@ ModelHub::stream(const provider::Request& request, provider::EventSink& sink) {
         }
         if (waits.broke && (error.only_this || provider::may_be_the_request(error))) {
             broken_since = broken_since.value_or(round);
+            ++waits.broken;
         } else { // an outage, or half a reply: what breaks after it does so anew
             broken_since.reset();
+            waits.broken = 0;
             waits.until.reset();
         }
         if (error.only_this) {
@@ -1240,7 +1245,7 @@ boost::asio::awaitable<bool> ModelHub::answers(const provider::Target& target,
     if (waits.until) {
         co_return deps_.clock.now() >= *waits.until; // then the next round is the last
     }
-    if (waits.rounds + 1 < kRoundsOfDoubt) {
+    if (waits.broken + 1 < kRoundsOfDoubt) {
         co_return false;
     }
     const auto& name = target.provider->name();
@@ -1251,20 +1256,33 @@ boost::asio::awaitable<bool> ModelHub::answers(const provider::Target& target,
         if (open->answered && open->model == target.model && open->asked >= waits.since) {
             co_return true;
         }
-        if (open->asked && !open->answered) {
+        if (open->asked && !open->answered && deps_.clock.now() - *open->asked < kQuestionHolds) {
             co_return false; // what comes of it is there in the next round
         }
         *open = {.model = target.model, .asked = deps_.clock.now()};
     }
-    const bool answered = co_await router.answers_at_all(target, request, std::move(new_key));
+    bool answered = false;
+    std::exception_ptr esc; // which may also be told by a value
+    try {
+        answered = co_await router.answers_at_all(target, request, std::move(new_key));
+    } catch (const std::exception&) {
+        esc = std::current_exception();
+    }
+    const auto stopped = (co_await asio::this_coro::cancellation_state).cancelled();
+    {
+        const std::scoped_lock lock(mutex_);
+        open->answered = answered;
+        if (!answered && (esc || stopped != asio::cancellation_type::none)) {
+            open->asked.reset(); // the next one who waits asks
+        }
+    }
+    if (esc) {
+        std::rethrow_exception(esc);
+    }
     if (!answered) {
         log::warn("{} answers no tiny request either: it is down", name);
     } else {
         log::warn("{} answers a tiny request: this one may be what it breaks on", name);
-        {
-            const std::scoped_lock lock(mutex_);
-            open->answered = true;
-        }
         outages_.answered(name);
     }
     co_return answered;

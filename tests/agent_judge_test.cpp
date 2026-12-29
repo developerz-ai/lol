@@ -696,6 +696,36 @@ TEST_CASE("judge: a judge list stands in, in order, when the first fails before 
     CHECK(reqs[1].model == "judge-b");
 }
 
+TEST_CASE("judge: a request the first model breaks on is asked on, whatever the next one lacks",
+          "[agent][judge]") {
+    // Failure first: the second model's refused key was the answer, and the run ended unproven.
+    const int status = GENERATE(400, 401, 402, 404);
+    CAPTURE(status);
+    FakeProvider model;
+    std::vector<std::string> asked;
+    model.respond([&](const auto& req) -> FakeProvider::Reply {
+        asked.push_back(req.model + (req.ask_on ? " on" : ""));
+        if (req.ask_on) {
+            return say(verdict_json(true));
+        }
+        auto error = fake_error(req.model == "judge-a" ? 500 : status, "no");
+        error.only_this = req.model == "judge-a";
+        return std::unexpected(std::move(error));
+    });
+    const auto verdict = run_co(
+        [](FakeProvider& m) -> asio::awaitable<std::expected<Verdict, Failure>> {
+            Judge judge(
+                m,
+                [] { return std::vector<std::string>{"judge-a", "judge-b"}; },
+                std::string(kJudgePrompt));
+            co_return co_await judge.judge("goal", {"tests pass"}, Evidence{});
+        },
+        model);
+    REQUIRE(verdict);
+    CHECK(verdict->met);
+    CHECK(asked == std::vector<std::string>{"judge-a", "judge-b", "judge-a on"});
+}
+
 TEST_CASE("run: a line the user typed mid-run reaches the judge, below the goal it wins over",
           "[agent][judge]") {
     Rig rig;

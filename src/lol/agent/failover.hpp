@@ -23,9 +23,12 @@ using OnSwitch =
 // on for: before any output a 429, 5xx, no connection, 401/403/404 or no credit
 // (provider::can_fail_over). Refused content stops an automatic list: only the `user_chain` leading
 // entries of `models` (a chain the user named) go on to their next model for that. Else, or after
-// the last, its error. Never one that has just failed at it, standing in for the model before it.
-// The same request goes to each, never copied: only its `model` changes, left on the one that
-// answered, as is `answered`, when given. The caller keeps `request` alive until this is done.
+// the last, its error; but when a model broke on this very request (provider::Error::only_this) and
+// the ones after it failed before any output for reasons of their own (a key, no credit), the error
+// is that model's: the caller can change the request, or ask on. Never one that has just failed at
+// it, standing in for the model before it. The same request goes to each, never copied: only its
+// `model` changes, left on the one that answered, as is `answered`, when given. The caller keeps
+// `request` alive until this is done.
 [[nodiscard]] boost::asio::awaitable<std::expected<provider::Message, provider::Error>>
 stream_through(Model& model,
                provider::Request& request,

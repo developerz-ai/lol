@@ -3325,6 +3325,33 @@ TEST_CASE("loop: only an agent's own steps may take a longer reply, and a cut th
     CHECK(told.contains("(10 tokens)"));
 }
 
+TEST_CASE("loop: an agent whose next model has no key still changes what its own breaks on",
+          "[agent][loop]") {
+    Rig rig;
+    rig.tools.add("read", [](const auto& c, const auto&) { return ok(c, "the page"); }, true);
+    rig.provider.respond([](const auto& req) -> FakeProvider::Reply {
+        if (req.model != "model-a") {
+            return std::unexpected(fake_error(401, "no key"));
+        }
+        if (req.messages.size() == 1) {
+            return calls({call("r1", "read", {{"path", "a"}})});
+        }
+        if (all_text(req.messages).contains("the page")) {
+            return std::unexpected(breaks_on_it());
+        }
+        return say("done without it");
+    });
+    const auto end = run_async([&](auto ex) {
+        return [](auto ex2, Rig& r) -> asio::awaitable<TurnEnd> {
+            auto spec = r.spec("worker:1");
+            spec.role = "worker";
+            Agent agent(ex2, std::move(spec), r.services());
+            co_return co_await agent.run("read it");
+        }(ex, rig);
+    });
+    CHECK(end.text == "done without it");
+}
+
 TEST_CASE("loop: a request that breaks one model goes to the next of the list", "[agent][loop]") {
     Rig rig;
     rig.provider.respond([](const auto& req) -> FakeProvider::Reply {

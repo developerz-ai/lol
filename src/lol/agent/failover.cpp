@@ -28,19 +28,28 @@ stream_through(Model& model,
     user_chain = std::min(user_chain, models.size());
     std::vector<std::string> failed; // who answered so, maybe in another's place: not asked again
     std::optional<provider::Error>
-        content_refusal; // remembered so an outage cannot cross the chain
+        content_refusal;                   // remembered so an outage cannot cross the chain
+    std::optional<provider::Error> broken; // the first that breaks on this request alone
     for (std::size_t i = 0;;) {
         request.model = models[i];
         if (answered != nullptr) {
             *answered = request.model;
         }
         auto reply = co_await model.stream(request, sink);
-        if (reply || !provider::can_fail_over(reply.error())) {
+        if (reply) {
             co_return reply;
         }
         const auto& why = reply.error();
+        if (!provider::can_fail_over(why)) {
+            const bool stands =
+                !broken || why.output_started || why.kind == provider::ErrorKind::cancelled;
+            co_return stands ? reply : std::unexpected(std::move(*broken));
+        }
         if (provider::refuses_content(why)) {
             content_refusal = why;
+        }
+        if (why.only_this && !broken) {
+            broken = why;
         }
         failed.push_back(std::format("{}/{}", why.provider, why.model));
         const auto last = std::exchange(i, i + 1);
@@ -50,7 +59,10 @@ stream_through(Model& model,
         // Check the destination after skipping who stood in: an automatic tail is never sent what
         // was refused, even when the refusal came from a stand-in or an outage followed it.
         if (i == models.size() || (content_refusal && i >= user_chain)) {
-            co_return content_refusal ? std::unexpected(std::move(*content_refusal)) : reply;
+            if (content_refusal) {
+                co_return std::unexpected(std::move(*content_refusal));
+            }
+            co_return broken ? std::unexpected(std::move(*broken)) : reply;
         }
         if (why.output_started) {
             sink.on_restart(); // what came of that reply is void
