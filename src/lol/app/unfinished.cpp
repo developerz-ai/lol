@@ -356,6 +356,9 @@ std::string to_json(const WorkState& state) {
     if (!state.sent.model.empty()) {
         o["sent"] = to_json(state.sent);
     }
+    if (state.estimated) {
+        o["estimated"] = true;
+    }
     // One bad byte (a pasted line, a file's name) and nothing of it would be read back.
     return simd::valid_utf8(json::serialize(o));
 }
@@ -405,6 +408,7 @@ WorkState work_state_from(std::string_view text) {
     }
     state.message = text_at(*o, "message");
     state.user_work = user_work_at(*o);
+    state.estimated = flag_at(*o, "estimated");
     if (const auto* v = o->if_contains("todo"); v != nullptr && v->is_array()) {
         for (const auto& entry : v->get_array()) {
             if (const auto* item = entry.if_object()) {

@@ -217,6 +217,23 @@ TEST_CASE("e2e: a session taken up through /resume shows its cost, and /clear st
     CHECK(repl.quit());
 }
 
+TEST_CASE("e2e: a cost that was lol's estimate once is still one when the session is opened again",
+          "[e2e]") {
+    const auto model = priced_model({{Say{"FIRST"}}, {Say{"SECOND"}}});
+    Repl repl{model};
+    REQUIRE(ran(repl, {"-p", "say something"}).exit.code == 0);
+    {
+        // Killed: a reply that was under way then was billed, and nobody told lol how much.
+        auto db = open_db(repl);
+        REQUIRE(db.raw().exec("UPDATE sessions SET status = 'active'") == 1);
+    }
+    REQUIRE(ran(repl, {"-p", "-c", "say more"}).exit.code == 0); // and this one ends as it should
+    repl.start({"-c"});
+    INFO(repl.out());
+    CHECK(repl.shows(" · ~$6.48"));
+    CHECK(repl.quit());
+}
+
 TEST_CASE("e2e: --json counts one lol's own work, and done.measured the whole run", "[e2e]") {
     const auto model = priced_model({{writes("w1", "one.txt")}, {writes("w2", "two.txt")}});
     Repl repl{model};

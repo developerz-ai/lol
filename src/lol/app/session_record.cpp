@@ -348,7 +348,7 @@ std::expected<void, Error> Session::open_record() {
     if (const auto used = store::usage::since(*db_, session_id_, 0)) {
         auto before = sum_of(*used);
         // A lol that was killed may have had a reply in flight, which was never billed to it.
-        before.estimated = before.tokens > 0 && (still->status == "active" ||
+        before.estimated = before.tokens > 0 && (still->status == "active" || work.estimated ||
                                                  (unfinished_ && unfinished_->so_far.estimated));
         ledger_->resume(before);
     } else {
@@ -647,6 +647,7 @@ WorkState Session::work_state() {
 
 void Session::save_work(std::string_view status) {
     auto work = work_state();
+    work.estimated = ledger_->session().estimated;
     const std::scoped_lock lock(db_mutex_);
     work.sent = saved_sent_; // the stored messages' own, whatever was sent since
     const auto save = [&]() -> store::Result<void> {

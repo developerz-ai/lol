@@ -63,7 +63,8 @@ struct WorkState {
     // What was the user's at the last line, for the next one (agent::carried); a run has its own.
     std::optional<guards::UserWork> user_work{};
     std::vector<tools::TodoItem> todo{};
-    Sent sent{}; // what the stored messages were last sent behind
+    Sent sent{};            // what the stored messages were last sent behind
+    bool estimated = false; // part of what the session used is lol's own count
 };
 
 [[nodiscard]] std::string to_json(const WorkState& state);

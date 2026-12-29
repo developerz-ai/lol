@@ -37,6 +37,13 @@ TEST_CASE("unfinished: what was the user's at the last line is kept for the next
     CHECK(back.run.value_or(Unfinished{}).as_message);
 }
 
+TEST_CASE("unfinished: that a part of the cost was lol's own estimate is kept", "[app]") {
+    CHECK(work_state_from(to_json(WorkState{.run = std::nullopt, .estimated = true})).estimated);
+    const auto exact = to_json(WorkState{});
+    CHECK_FALSE(exact.contains("estimated")); // reads as it always did
+    CHECK_FALSE(work_state_from(exact).estimated);
+}
+
 TEST_CASE("unfinished: a plain goal of v1.7 is still a run that goes on", "[app]") {
     const auto back = work_state_from(
         R"({"run":{"goal":"add auth","done_when":[],"gaps":[],"model":"","judged":true,)"
