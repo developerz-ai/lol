@@ -57,6 +57,11 @@ int merged_of(const std::vector<ui::PrState>& prs) {
 
 } // namespace
 
+int open_prs(const std::vector<ui::PrState>& prs) {
+    return static_cast<int>(std::ranges::count_if(
+        prs, [](const auto& pr) { return pr.state != "merged" && pr.state != "closed"; }));
+}
+
 RunBoard::RunBoard(std::shared_ptr<const RunFacts> facts, Price price, About about, Clock clock)
     : facts_(std::move(facts))
     , price_(std::move(price))
@@ -422,6 +427,10 @@ std::optional<std::chrono::system_clock::time_point> RunBoard::resumes_locked() 
         }
     }
     return first;
+}
+
+int RunBoard::prs_open() const {
+    return open_prs(prs());
 }
 
 ui::PulseSnapshot RunBoard::pulse_state() const {

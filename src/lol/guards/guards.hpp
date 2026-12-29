@@ -107,9 +107,18 @@ struct GitAsk {
     std::vector<std::filesystem::path> files{}; // and what -F names
     bool reads_input = false;                   // -F -
     std::vector<std::string> revs{};            // what a push sends; empty: no commit
+    std::string refusal{};                      // of a push: it rewrites the default branch
+    bool asks_config = false; // of a push: kPushConfig's rows say what it sends, or where
 };
 
-[[nodiscard]] GitAsk read_git(std::span<const std::string> words, const std::filesystem::path& cwd);
+// What `git config -z --get-regexp` is asked for such a push.
+inline constexpr std::string_view kPushConfig =
+    R"(^(push\.default|remote\..*|branch\..*\.(merge|remote|pushremote))$)";
+
+// `push_config`: what it answered, once it was asked.
+[[nodiscard]] GitAsk read_git(std::span<const std::string> words,
+                              const std::filesystem::path& cwd,
+                              std::optional<std::string_view> push_config = std::nullopt);
 
 struct SecretHit {
     std::string file{};
@@ -171,10 +180,6 @@ private:
 // value). Public repos keep what they get forever.
 [[nodiscard]] std::optional<std::string> scan_public_text(std::string_view text,
                                                           const config::Scrubber* known = nullptr);
-
-// The same for keys alone, not for local paths.
-[[nodiscard]] std::optional<std::string> scan_secrets(std::string_view text,
-                                                      const config::Scrubber* known = nullptr);
 
 // write: a scratch-looking file at the repo root goes to tmp/lol/ instead.
 struct WriteRedirect {

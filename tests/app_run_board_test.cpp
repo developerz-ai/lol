@@ -181,6 +181,18 @@ TEST_CASE("app board: a PR that GitHub merges later is merged once a look says s
     CHECK(prs[0].state == "merged");
 }
 
+TEST_CASE("app board: a PR closed without a merge is not open", "[app]") {
+    Rig r;
+    r.facts->begin({},
+                   {{.number = 4, .state = "open"},
+                    {.number = 5, .state = "merged"},
+                    {.number = 6, .state = "closed"},
+                    {.number = 7, .state = "asked to merge"}});
+    r.board.begin("g", "feature", {});
+    CHECK(r.board.prs_open() == 2);
+    CHECK(r.board.view({}, std::nullopt).prs_opened == 4); // `PRs 1/4`: all of the run's
+}
+
 TEST_CASE("app board: a merge that a line hides is listed, never missed", "[app]") {
     using Rows = std::vector<std::string>;
     Rig r;

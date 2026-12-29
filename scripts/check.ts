@@ -89,7 +89,7 @@ The full gate's stages, in order (<stages> is a comma list):
   web          web/'s own gate, x verify (web/CLAUDE.md), on its packages, a Postgres in a
                container (docker, or TEST_DATABASE_URL) and a Chrome, each refused when missing.
                Not asked for by name, it runs on main and when web/ differs from the base
-  LOL_WEB_PART="<step>[,<step>...][ k/n]"   only these steps of it (CI runs four parts)
+  LOL_WEB_PART="<step>[,<step>...][ k/n]"   only these steps of it (CI runs three parts)
 
 Tidy scope: on a branch (and a PR) the .cpp files changed against the base plus every .cpp
 including a changed header, directly or through another header of ours; the same for a push to

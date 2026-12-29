@@ -12,7 +12,7 @@
 namespace lol::guards {
 
 // Refused when `command` would lose the user's work and their words do not ask for it; else what
-// must be copied first (Allow::keep).
+// must be copied first (Allow::keep). `parsed`: of places_named(command, false).
 [[nodiscard]] Verdict keeps_user_work(std::string_view command,
                                       const Parsed& parsed,
                                       const Where& where,

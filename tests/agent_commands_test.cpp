@@ -1,11 +1,15 @@
 #include "lol/agent/commands.hpp"
+#include "lol/app/help.hpp"
 
 #include "support/agent_fakes.hpp"
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <algorithm>
 #include <array>
 #include <format>
+#include <string>
+#include <vector>
 
 namespace {
 
@@ -94,6 +98,31 @@ TEST_CASE("prepare: an empty goal or line and non-prompts are errors", "[agent][
     CHECK_FALSE(prep(parse_input("  ", cat), cat, sh, d.path()));
     CHECK_FALSE(prep(parse_input("/compact", cat), cat, sh, d.path()));
     CHECK_FALSE(prep(parse_input("/model x", cat), cat, sh, d.path()));
+}
+
+TEST_CASE("prepare: what the REPL alone answers is told so, each command that /help lists",
+          "[agent][commands]") {
+    // Failure first: `lol -p "/help"` was told that there is no such command.
+    imports::CommandCatalog cat;
+    FakeShell sh;
+    const TempDir d;
+    std::vector<std::string> names{"new", "reset"};
+    for (const auto& command : lol::app::command_list({})) {
+        if (!std::ranges::contains(kRunCommands, command.name)) {
+            names.push_back(command.name);
+        }
+    }
+    CHECK(std::ranges::contains(names, "help"));
+    for (const auto& name : names) {
+        CAPTURE(name);
+        const auto told = prep(parse_input("/" + name, cat), cat, sh, d.path());
+        REQUIRE_FALSE(told);
+        CHECK(told.error() ==
+              std::format("/{} is answered by the REPL: start lol without -p", name));
+    }
+    CHECK(parse_input("/new dashboard", cat).kind == K::unknown); // as in the REPL
+    cat.commands.push_back(md("help", "help me"));
+    CHECK(parse_input("/help", cat).kind == K::repo); // the repo's own wins there, too
 }
 
 TEST_CASE("attach_files: only a file inside the root is attached", "[agent][commands]") {

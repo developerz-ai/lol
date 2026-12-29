@@ -27,6 +27,8 @@ namespace {
 
 constexpr std::size_t kMaxOutput = std::size_t{64} * 1024;
 
+constexpr int kStopPoll = 50; // ms: how soon a command that runs is ended by a stop
+
 constexpr std::string_view kCommandVar = "LOL_KEY_COMMAND";
 
 // Owns a spawned child and its process group: on scope exit the group is killed and the child
@@ -104,7 +106,8 @@ int millis_left(std::chrono::steady_clock::time_point deadline) {
 
 std::expected<std::string, Error> run_shell(std::string_view command,
                                             std::chrono::milliseconds timeout,
-                                            const proc::GroupWatch& watch) {
+                                            const proc::GroupWatch& watch,
+                                            const std::stop_token& stop) {
     const auto deadline = std::chrono::steady_clock::now() + timeout;
     std::array<int, 2> pipe_fds{-1, -1};
     if (os::pipe2(pipe_fds.data(), O_CLOEXEC) != 0) {
@@ -147,20 +150,23 @@ std::expected<std::string, Error> run_shell(std::string_view command,
             command_error(std::format("could not be watched: {}", errno_text(errno))));
     }
 
-    const auto timed_out = [&] {
-        return std::unexpected(
-            command_error(std::format("did not finish within {} ms", timeout.count())));
-    };
     std::string output;
     std::array<char, 4096> buffer{};
     std::optional<int> status;
     while (!status) {
+        if (stop.stop_requested()) {
+            return std::unexpected(Error{.code = Code::command_failed,
+                                         .message = "a `!command` key was stopped, as lol ends",
+                                         .fix = {}});
+        }
         if (std::chrono::steady_clock::now() >= deadline) {
-            return timed_out();
+            return std::unexpected(
+                command_error(std::format("did not finish within {} ms", timeout.count())));
         }
         std::array<pollfd, 2> fds{pollfd{.fd = read_end.get(), .events = POLLIN, .revents = 0},
                                   pollfd{.fd = exited.get(), .events = POLLIN, .revents = 0}};
-        const int ready = ::poll(fds.data(), fds.size(), millis_left(deadline));
+        const int ready =
+            ::poll(fds.data(), fds.size(), std::min(millis_left(deadline), kStopPoll));
         if (ready < 0) {
             if (errno == EINTR) {
                 continue;
@@ -169,7 +175,7 @@ std::expected<std::string, Error> run_shell(std::string_view command,
                 command_error(std::format("could not be watched: {}", errno_text(errno))));
         }
         if (ready == 0) {
-            return timed_out();
+            continue;
         }
         if (read_end && fds.at(0).revents != 0) {
             const auto n = ::read(read_end.get(), buffer.data(), buffer.size());
@@ -232,9 +238,10 @@ std::string trim(std::string_view text) {
 
 } // namespace
 
-CommandRunner shell_runner(proc::GroupWatch watch, std::chrono::milliseconds timeout) {
-    return [timeout, watch = std::move(watch)](std::string_view command) {
-        return run_shell(command, timeout, watch);
+CommandRunner
+shell_runner(proc::GroupWatch watch, std::chrono::milliseconds timeout, std::stop_token stop) {
+    return [timeout, watch = std::move(watch), stop = std::move(stop)](std::string_view command) {
+        return run_shell(command, timeout, watch, stop);
     };
 }
 
@@ -269,9 +276,19 @@ std::expected<std::string, Error> KeyResolver::resolve(std::string_view spec) {
     return value;
 }
 
+bool KeyResolver::runs_command(std::string_view spec) const {
+    if (!spec.starts_with('!')) {
+        return false;
+    }
+    const std::scoped_lock lock{mutex_};
+    const auto it = commands_.find(trim(spec.substr(1)));
+    return it == commands_.end() || !it->second->value;
+}
+
 std::expected<std::string, Error> KeyResolver::run_once(const std::string& command,
                                                         std::string_view refused) {
     std::shared_ptr<Command> entry;
+    int runs = 0;
     {
         const std::scoped_lock lock{mutex_};
         auto& slot = commands_[command];
@@ -279,13 +296,22 @@ std::expected<std::string, Error> KeyResolver::run_once(const std::string& comma
             slot = std::make_shared<Command>();
         }
         entry = slot;
+        if (entry->value && *entry->value != refused) {
+            return *entry->value;
+        }
+        runs = entry->runs;
     }
-    const std::scoped_lock lock{entry->mutex};
-    auto& cached = entry->value;
-    if (cached.has_value() && (refused.empty() || *cached != refused)) {
-        return *cached;
+    const std::scoped_lock one{entry->running};
+    {
+        const std::scoped_lock lock{mutex_};
+        // `refused` itself, when somebody ran it for the same reason while this one waited.
+        if (entry->value && (*entry->value != refused || entry->runs != runs)) {
+            return *entry->value;
+        }
     }
     auto output = run_(command);
+    const std::scoped_lock lock{mutex_};
+    ++entry->runs; // now, not before: who came while it ran takes this answer
     if (!output) {
         return std::unexpected(std::move(output.error()));
     }
@@ -293,7 +319,7 @@ std::expected<std::string, Error> KeyResolver::run_once(const std::string& comma
     if (value.empty()) {
         return std::unexpected(command_error("printed nothing"));
     }
-    cached = value;
+    entry->value = value;
     return value;
 }
 

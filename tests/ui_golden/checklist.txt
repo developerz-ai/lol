@@ -1,5 +1,5 @@
 plan · 3 PRs · 2 of 6 done, 2 dropped
-✓ orders API · 2/2 · #12 merged
+✓ orders API · 2/2
 ▸ chart page · 0/2
   ▸ revenue per month
   ○ filter by region
@@ -10,7 +10,7 @@ plan · 3 PRs · 2 of 6 done, 2 dropped
   ○ as PDF
 --- whole, in colour
 \e[1mplan · 3 PRs · 2 of 6 done, 2 dropped\e[22m
-\e[32m✓\e[39m orders API · 2/2 · #12 merged
+\e[32m✓\e[39m orders API · 2/2
   \e[32m✓\e[39m list orders with paging
   \e[32m✓\e[39m sort by date
 \e[36m▸\e[39m chart page · 0/2
@@ -23,7 +23,7 @@ plan · 3 PRs · 2 of 6 done, 2 dropped
   ○ as PDF
 --- long
 plan · 3 PRs · 2 of 12 done, 2 dropped
-✓ orders API · 2/2 · #12 merged
+✓ orders API · 2/2
 ▸ chart page · 0/2
   ▸ revenue per month
   ○ filter by region
@@ -36,7 +36,7 @@ plan · 1 of 2 done
 ○ fix the cause · needs ab, c
 --- narrow
 plan · 3 PRs · 2 of 6 d…
-✓ orders API · 2/2 · #1…
+✓ orders API · 2/2
 ▸ chart page · 0/2
   ▸ revenue per month
   ○ filter by region

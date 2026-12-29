@@ -1,6 +1,6 @@
 # Idea — the design of lol
 
-Read in order the first time; each file stands alone after that. `As of 2026-12-25`: built as on main (v1.10), except what a file marks as planned; what is open is in [00-thesis.md § Limits](00-thesis.md#limits). How to use lol is in [the guide](../guide/README.md).
+Read in order the first time; each file stands alone after that. `As of 2026-12-29`: built as on main (v1.15), except what a file marks as planned; what is open is in [00-thesis.md § Limits](00-thesis.md#limits). How to use lol is in [the guide](../guide/README.md).
 
 | File | Hook |
 |---|---|

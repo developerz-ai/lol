@@ -17,6 +17,8 @@
 #include <filesystem>
 #include <format>
 #include <fstream>
+#include <semaphore>
+#include <stop_token>
 #include <thread>
 #include <vector>
 
@@ -69,10 +71,14 @@ TEST_CASE("keys: literal, env and command keys resolve; commands run once", "[co
     runner.on("pass show mar", "secret-from-pass\n");
     KeyResolver keys{env.lookup(), runner.runner()};
 
+    CHECK(keys.runs_command("! pass show mar "));
+    CHECK_FALSE(keys.runs_command("literal-key"));
+    CHECK_FALSE(keys.runs_command("$MAR_KEY"));
     CHECK(keys.resolve("literal-key").value() == "literal-key");
     CHECK(keys.resolve("$MAR_KEY").value() == "mar_live_from_env");
     CHECK(keys.resolve("!pass show mar").value() == "secret-from-pass");
     CHECK(keys.resolve("! pass show mar ").value() == "secret-from-pass");
+    CHECK_FALSE(keys.runs_command("!pass show mar"));
     CHECK(runner.runs() == 1);
     CHECK(keys.resolved_values() ==
           std::vector<std::string>{"literal-key", "mar_live_from_env", "secret-from-pass"});
@@ -91,6 +97,77 @@ TEST_CASE("keys: concurrent resolves run a command once", "[config][keys][concur
     threads.clear();
     CHECK(right == 8);
     CHECK(runner.runs() == 1);
+}
+
+TEST_CASE("keys: a command without another key runs once for all who wait for it",
+          "[config][keys][concurrency]") {
+    // Failure first: each caller ran it anew, one after the other, and one that hangs held the last
+    // of them for as many timeouts.
+    std::atomic<int> runs = 0;
+    KeyResolver keys{FakeEnv{}.lookup(), [&](std::string_view) {
+                         ++runs;
+                         std::this_thread::sleep_for(std::chrono::milliseconds{20});
+                         return "the-same-key";
+                     }};
+    REQUIRE(keys.resolve("!token").value() == "the-same-key");
+    // Who comes after the run asks anew, as it should, so on a busy machine a round may show
+    // nothing: one that does is enough.
+    bool shared = false;
+    std::atomic<int> right = 0;
+    int asked = 0;
+    for (int round = 0; round < 50 && !shared; ++round) {
+        asked += 4;
+        const int before = runs;
+        std::vector<std::jthread> threads;
+        for (int i = 0; i < 4; ++i) {
+            threads.emplace_back(
+                [&] { right += keys.renew("!token", "the-same-key") == "the-same-key" ? 1 : 0; });
+        }
+        threads.clear();
+        shared = runs - before == 1;
+    }
+    CHECK(shared);
+    CHECK(right == asked);
+}
+
+TEST_CASE("keys: a key that is known is given while its command runs again",
+          "[config][keys][concurrency]") {
+    // Failure first: a config read again waited for a command that hangs.
+    std::atomic<int> runs = 0;
+    std::binary_semaphore hangs{0};
+    std::binary_semaphore let_go{0};
+    std::atomic<bool> let = false;
+    std::atomic<bool> renewed = false;
+    KeyResolver keys{FakeEnv{}.lookup(), [&](std::string_view) {
+                         if (++runs > 1) {
+                             hangs.release();
+                             let = let_go.try_acquire_for(std::chrono::seconds{10});
+                         }
+                         return std::format("key-number-{}", runs.load());
+                     }};
+    REQUIRE(keys.resolve("!token").value() == "key-number-1");
+    {
+        const std::jthread renews(
+            [&] { renewed = keys.renew("!token", "key-number-1") == "key-number-2"; });
+        hangs.acquire();
+        CHECK(keys.resolve("!token").value() == "key-number-1");
+        let_go.release();
+    }
+    CHECK(let);
+    CHECK(renewed);
+    CHECK(keys.resolve("!token").value() == "key-number-2");
+    CHECK(runs == 2);
+}
+
+TEST_CASE("keys: a command still running is ended when lol stops", "[config][keys]") {
+    std::stop_source stop;
+    const auto run =
+        lol::config::shell_runner({.started = [&](pid_t) { stop.request_stop(); }, .ended = {}},
+                                  std::chrono::seconds{30},
+                                  stop.get_token());
+    const auto ended = run("sleep 8; echo late"); // succeeds when nothing ends it
+    REQUIRE_FALSE(ended.has_value());
+    CHECK_THAT(ended.error().message, ContainsSubstring("stopped"));
 }
 
 TEST_CASE("keys: the real shell runner reports exit codes and captures stdout", "[config][keys]") {

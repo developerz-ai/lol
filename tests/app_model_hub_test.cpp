@@ -7,6 +7,7 @@
 #include "lol/app/models.hpp"
 #include "lol/app/observers.hpp"
 #include "lol/app/within.hpp"
+#include "lol/config/keys.hpp"
 #include "lol/config/refs.hpp"
 #include "lol/config/scrub.hpp"
 #include "lol/provider/probe.hpp"
@@ -17,9 +18,13 @@
 #include "support/temp_dir.hpp"
 
 #include <boost/asio/as_tuple.hpp>
+#include <boost/asio/bind_cancellation_slot.hpp>
+#include <boost/asio/cancellation_signal.hpp>
+#include <boost/asio/co_spawn.hpp>
 #include <boost/asio/executor_work_guard.hpp>
 #include <boost/asio/experimental/awaitable_operators.hpp>
 #include <boost/asio/io_context.hpp>
+#include <boost/asio/post.hpp>
 #include <boost/asio/steady_timer.hpp>
 #include <boost/asio/this_coro.hpp>
 #include <boost/asio/thread_pool.hpp>
@@ -33,10 +38,13 @@
 #include <atomic>
 #include <chrono>
 #include <deque>
+#include <exception>
 #include <format>
+#include <fstream>
 #include <functional>
 #include <iterator>
 #include <optional>
+#include <semaphore>
 #include <span>
 #include <string>
 #include <string_view>
@@ -104,6 +112,7 @@ public:
     unsigned pool_status = 200;
     std::string credit = R"({"data":{"limit":50,"limit_remaining":41.7}})";
     std::function<void()> on_account; // runs once, while what an account says is under way
+    std::function<void()> on_list;    // the same for a list of models
     std::chrono::milliseconds slow{0};
     std::deque<std::variant<net::Response, net::Error>> script; // replies before the good one
     std::string before_error;        // what arrives before an error of the script
@@ -129,6 +138,9 @@ public:
             co_return said_now(pool_status, pool);
         }
         if (url.contains("/models")) {
+            if (auto hook = std::exchange(on_list, nullptr)) {
+                hook();
+            }
             if (hangs || (!hangs_at.empty() && url.starts_with(hangs_at))) {
                 if (co_await cancelled_in(std::chrono::minutes{1})) {
                     co_return std::unexpected(cancelled_call());
@@ -1460,6 +1472,7 @@ TEST_CASE("hub: a command key that ran out is fetched again and the call goes on
     r.key = "!token";
     auto hub = r.hub(false);
     REQUIRE(ask(hub, "openrouter/z-ai/glm-5.3").has_value());
+    CHECK(std::exchange(r.renewed, 0) == 1); // a first key is told too: the scrubber learns it
     r.printed = "token-2";
     r.net.script.emplace_back(response(401, "expired"));
     REQUIRE(ask(hub, "openrouter/z-ai/glm-5.3").has_value());
@@ -1947,19 +1960,19 @@ TEST_CASE("hub: a retry after a key renewal takes the chain the config has now",
                                    .catalog = catalog,
                                    .fallbacks = {{.ref = "alt/z-ai/glm-5.3",
                                                   .then = {"openrouter/z-ai/glm-5.3"}}}}};
-    // alt refuses; while it does, a reload drops the fallback (both entries stay). The fallback,
-    // already asked, refuses too; its key is renewed.
+    // alt refuses; while it does, a reload drops the fallback (both entries stay). alt's key is
+    // renewed, and refused again. The fallback, which the call began with, refuses too.
     net.on_alt = [&] { hub.reconfigure(both, {}); };
     const auto reply = ask(hub, "alt/z-ai/glm-5.3");
     CHECK_FALSE(reply.has_value()); // alt alone, as the config says now
-    // The fallback's 401 renewed its key (two keys read at start, the third is the renewal)...
+    // Two keys of alt, the second its renewal, and one of the fallback...
     CHECK(keys_given == 3);
-    // ...and the retry went to alt, the chain the config has now, not to the dropped fallback
-    // a second time. Before: alt, openrouter, openrouter (and the fallback answered).
+    // ...so the retry went to alt, which the config still names, and the dropped fallback is not
+    // asked a second time. Once it was: alt, openrouter, openrouter (and the fallback answered).
     REQUIRE(net.streamed.size() == 3);
     CHECK(net.streamed[0].starts_with(kAlt));
-    CHECK(net.streamed[1].starts_with(kBase));
-    CHECK(net.streamed[2].starts_with(kAlt));
+    CHECK(net.streamed[1].starts_with(kAlt));
+    CHECK(net.streamed[2].starts_with(kBase));
 }
 
 TEST_CASE("hub: a renewed key reaches every dialect of the provider", "[app][provider]") {
@@ -1968,6 +1981,7 @@ TEST_CASE("hub: a renewed key reaches every dialect of the provider", "[app][pro
     auto hub = r.hub(false);
     REQUIRE(ask(hub, "openrouter/z-ai/glm-5.3").has_value());          // its Chat connection
     REQUIRE(ask(hub, "openrouter/anthropic/claude-test").has_value()); // its Anthropic one
+    CHECK(std::exchange(r.renewed, 0) == 1);                           // one key for both
     r.printed = "token-2";
     r.net.script.emplace_back(response(401, "expired"));
     REQUIRE(ask(hub, "openrouter/z-ai/glm-5.3").has_value()); // renewed on Chat
@@ -1978,6 +1992,542 @@ TEST_CASE("hub: a renewed key reaches every dialect of the provider", "[app][pro
     CHECK(std::ranges::any_of(r.net.requests.back().headers,
                               [](const auto& h) { return h.value.contains("token-2"); }));
     CHECK(r.renewed == 1); // before: Anthropic still sent token-1
+}
+
+namespace {
+
+// `main` has a `!command` for a key, and `spare` stands in for it.
+struct KeyRig {
+    OpenRouter net;
+    MemoryKv kv;
+    FakeClock clock;
+    provider::FuelGauge gauge;
+    provider::Catalog catalog{net, kv, clock};
+    Usage usage;
+    agent::test::RecordingObserver seen;
+    std::atomic<int> runs = 0; // of the command, this one included
+    config::CommandRunner command = [this](std::string_view) {
+        return std::format("token-{}", runs.load());
+    };
+    config::KeyResolver keys{
+        [](std::string_view) -> std::optional<std::string> { return "from-the-environment"; },
+        [this](std::string_view line) {
+            ++runs;
+            return command(line);
+        }};
+    std::vector<config::Provider> both{
+        config::Provider{
+            .name = "main", .profile = "", .url = "https://main.example/v1", .key = "!token"},
+        config::Provider{
+            .name = "spare", .profile = "", .url = std::string{kBase}, .key = "a-literal"}};
+    std::vector<config::Fallback> chain{
+        {.ref = "main/z-ai/glm-5.3", .then = {"spare/z-ai/glm-5.3"}}};
+
+    app::ModelHub hub(boost::asio::any_io_executor blocking = {},
+                      std::chrono::milliseconds key_wait = std::chrono::seconds{5}) {
+        return app::ModelHub{both,
+                             keys,
+                             app::HubDeps{.transport = net,
+                                          .cache = kv,
+                                          .clock = clock,
+                                          .gauge = gauge,
+                                          .catalog = catalog,
+                                          .blocking = std::move(blocking),
+                                          .listener = &usage,
+                                          .observer = &seen,
+                                          .fallbacks = chain,
+                                          .roll = [] { return 0.0; },
+                                          .list_wait = std::min<std::chrono::milliseconds>(
+                                              key_wait, std::chrono::seconds{5}),
+                                          .key_wait = key_wait}};
+    }
+
+    void refuse(int calls) {
+        for (int i = 0; i < calls; ++i) {
+            net.script.emplace_back(response(401, "expired"));
+        }
+    }
+
+    // Who the model calls went to, with which key; and forgets them.
+    std::vector<std::string> calls() {
+        std::vector<std::string> out;
+        for (const auto& request : std::exchange(net.requests, {})) {
+            if (request.url.ends_with("/chat/completions")) {
+                out.push_back(std::format(
+                    "{} {}",
+                    request.url.contains("main.example") ? "main" : "spare",
+                    net::find_header(request.headers, "authorization").value_or("no key")));
+            }
+        }
+        return out;
+    }
+};
+
+constexpr const char* kKeyed = "main/z-ai/glm-5.3";
+
+using Calls = std::vector<std::string>;
+using Reply = std::expected<provider::Message, provider::Error>;
+
+// All streams on one thread, and key commands on the pool, which hang until they are let go once
+// `stuck` is set: from the start, or once the first key of `main` is in use (`first_key`).
+struct HungKeyRig : KeyRig {
+    std::atomic<bool> stuck = false;
+    std::atomic<bool> hangs = false; // one does
+    std::function<void()> on_hang;   // on its thread
+    std::counting_semaphore<> let_go{0};
+    boost::asio::io_context io;
+    boost::asio::thread_pool pool;
+    app::ModelHub hub;
+
+    explicit HungKeyRig(bool fallback,
+                        std::chrono::milliseconds key_wait = std::chrono::hours{1},
+                        std::size_t threads = 1,
+                        bool first_key = true)
+        : pool(threads), hub(KeyRig::hub(pool.get_executor(), key_wait)) {
+        if (!fallback) {
+            hub.reconfigure(both, {});
+        }
+        command = [this](std::string_view) {
+            const auto key = std::format("token-{}", runs.load());
+            if (stuck) {
+                hangs = true;
+                if (on_hang) {
+                    on_hang();
+                }
+                (void)let_go.try_acquire_for(std::chrono::seconds{10}); // for a loaded machine
+                hangs = false;
+            }
+            return key;
+        };
+        if (first_key) {
+            REQUIRE(ask(kKeyed).has_value());
+            CHECK(calls() == Calls{"main Bearer token-1"});
+        }
+        stuck = true;
+    }
+
+    HungKeyRig(const HungKeyRig&) = delete;
+    HungKeyRig& operator=(const HungKeyRig&) = delete;
+    HungKeyRig(HungKeyRig&&) = delete;
+    HungKeyRig& operator=(HungKeyRig&&) = delete;
+
+    ~HungKeyRig() { finish(); }
+
+    void finish() {
+        let_go.release(8);
+        pool.join();
+    }
+
+    boost::asio::awaitable<Reply> call(std::string model) {
+        provider::Request request;
+        request.model = std::move(model);
+        request.max_tokens = 10;
+        RecordingSink sink;
+        co_return co_await hub.stream(request, sink);
+    }
+
+    Reply ask(std::string model) { return lol::test::net::run(io, call(std::move(model))); }
+};
+
+} // namespace
+
+TEST_CASE("hub: a command key that ran out is fetched again before anybody stands in",
+          "[app][provider][failover]") {
+    // Failure first: the fallback answered, so the key was never fetched again and every later call
+    // was refused and handed over too.
+    KeyRig r;
+    auto hub = r.hub();
+    REQUIRE(ask(hub, kKeyed).has_value());
+    CHECK(r.calls() == Calls{"main Bearer token-1"});
+    r.refuse(1);
+    for (int i = 0; i < 4; ++i) {
+        r.net.script.emplace_back(response(503, "busy"));
+    }
+    const auto reply = ask(hub, kKeyed);
+    REQUIRE(reply.has_value());
+    CHECK(reply->provider == "main");
+    CHECK(r.runs == 2);
+    // The 401 cost none of the quick tries: all four waits are still there.
+    using std::chrono::seconds;
+    CHECK(r.clock.sleeps ==
+          std::vector<std::chrono::milliseconds>{seconds{1}, seconds{2}, seconds{4}, seconds{8}});
+    CHECK(r.calls() == Calls{"main Bearer token-1",
+                             "main Bearer token-2",
+                             "main Bearer token-2",
+                             "main Bearer token-2",
+                             "main Bearer token-2",
+                             "main Bearer token-2"});
+    CHECK(r.seen.notices.empty()); // no switch
+    REQUIRE(r.usage.records.size() == 2);
+    CHECK(r.usage.records.back().provider == "main");
+
+    REQUIRE(ask(hub, kKeyed).has_value());
+    CHECK(r.calls() == Calls{"main Bearer token-2"});
+}
+
+TEST_CASE("hub: a fallback's own key is fetched again too", "[app][provider][failover]") {
+    KeyRig r;
+    std::swap(r.both[0].key, r.both[1].key);
+    auto hub = r.hub();
+    r.refuse(2);
+    const auto reply = ask(hub, kKeyed);
+    REQUIRE(reply.has_value());
+    CHECK(reply->provider == "spare");
+    CHECK(r.runs == 2);
+    CHECK(r.calls() ==
+          Calls{"main Bearer a-literal", "spare Bearer token-1", "spare Bearer token-2"});
+    CHECK(r.seen.notices.size() == 1);
+}
+
+TEST_CASE("hub: no key is fetched for a fallback that a reload dropped",
+          "[app][provider][failover]") {
+    KeyRig r;
+    std::swap(r.both[0].key, r.both[1].key);
+    auto hub = r.hub();
+    r.refuse(2);
+    r.net.on_stream = [&] { hub.reconfigure(r.both, {}); };
+    CHECK_FALSE(ask(hub, kKeyed).has_value());
+    CHECK(r.runs == 1); // the key the call began with
+    CHECK(r.calls() == Calls{"main Bearer a-literal", "spare Bearer token-1"});
+}
+
+TEST_CASE("hub: a 401 that no new key cures goes to the fallback at once",
+          "[app][provider][failover]") {
+    KeyRig r;
+
+    SECTION("a key that is no command") {
+        r.both[0].key = GENERATE("a-key", "$MAIN_KEY");
+        auto hub = r.hub();
+        r.refuse(1);
+        const auto reply = ask(hub, kKeyed);
+        REQUIRE(reply.has_value());
+        CHECK(reply->provider == "spare");
+        CHECK(r.runs == 0);
+        CHECK(r.calls().size() == 2);
+    }
+
+    SECTION("the new key is refused as well: one a call") {
+        auto hub = r.hub();
+        r.refuse(2);
+        const auto reply = ask(hub, kKeyed);
+        REQUIRE(reply.has_value());
+        CHECK(reply->provider == "spare");
+        CHECK(r.runs == 2);
+        CHECK(r.calls() ==
+              Calls{"main Bearer token-1", "main Bearer token-2", "spare Bearer a-literal"});
+    }
+
+    SECTION("the command has no other key, and is left alone for a minute") {
+        r.command = [](std::string_view) { return "token-1"; };
+        auto hub = r.hub();
+        for (int call = 0; call < 3; ++call) {
+            r.refuse(1);
+            const auto reply = ask(hub, kKeyed);
+            REQUIRE(reply.has_value());
+            CHECK(reply->provider == "spare");
+            CHECK(r.runs == 2); // read at the start, and asked again once
+            CHECK(r.calls() == Calls{"main Bearer token-1", "spare Bearer a-literal"});
+        }
+        r.command = [](std::string_view) { return "token-9"; };
+        r.clock.advance(std::chrono::minutes{1});
+        r.refuse(1);
+        const auto reply = ask(hub, kKeyed);
+        REQUIRE(reply.has_value());
+        CHECK(reply->provider == "main");
+        CHECK(r.runs == 3);
+    }
+
+    CHECK(r.clock.sleeps.empty());
+}
+
+TEST_CASE("hub: a key command that hangs or fails is given up once, and nobody hears its output",
+          "[app][provider][failover]") {
+    const lol::test::TempDir dir;
+    REQUIRE(app::log::open(dir.path(), config::Scrubber{std::vector<std::string>{}}));
+    KeyRig r;
+    auto hub = r.hub();
+    REQUIRE(ask(hub, kKeyed).has_value());
+    const std::string end = GENERATE("sleep 60", "exit 3");
+    r.command = [run = config::shell_runner({}, std::chrono::milliseconds{200}),
+                 end](std::string_view) {
+        return run("echo its-output; echo its-output >&2; " + end);
+    };
+    for (int call = 0; call < 2; ++call) {
+        r.refuse(1);
+        const auto reply = ask(hub, kKeyed);
+        REQUIRE(reply.has_value());
+        CHECK(reply->provider == "spare");
+        CHECK(r.runs == 2); // not once more for the second call
+    }
+    app::log::close();
+    std::ifstream file{dir / "lol.log"};
+    const std::string logged{std::istreambuf_iterator<char>{file}, {}};
+    CHECK(logged.contains("main refused its key"));
+    CHECK_FALSE(logged.contains("its-output"));
+    CHECK(std::ranges::none_of(r.seen.notices,
+                               [](const auto& n) { return n.contains("its-output"); }));
+}
+
+TEST_CASE("hub: a key command that hangs holds no other call up",
+          "[app][provider][failover][concurrency]") {
+    // Failure first: it ran on the thread of the streams, so none of them moved until it ended.
+    HungKeyRig r{false};
+    std::optional<Reply> other;
+    bool hung = false;
+    r.on_hang = [&] {
+        boost::asio::co_spawn(
+            r.io, r.call("spare/z-ai/glm-5.3"), [&](const std::exception_ptr&, Reply reply) {
+                other = std::move(reply);
+                hung = r.hangs;
+                r.let_go.release();
+            });
+    };
+    r.refuse(1);
+    const auto reply = r.ask(kKeyed);
+    CHECK(hung);
+    CHECK((other && other->has_value()));
+    REQUIRE(reply.has_value()); // nobody stands in, so it waited for the key
+    CHECK(reply->provider == "main");
+    CHECK(r.calls() ==
+          Calls{"main Bearer token-1", "spare Bearer a-literal", "main Bearer token-2"});
+}
+
+TEST_CASE("hub: an Esc while a key command hangs ends the call",
+          "[app][provider][failover][concurrency]") {
+    HungKeyRig r{GENERATE(true, false)};
+    boost::asio::cancellation_signal esc;
+    r.on_hang = [&] {
+        boost::asio::post(r.io, [&] { esc.emit(boost::asio::cancellation_type::terminal); });
+    };
+    r.refuse(1);
+    std::exception_ptr ended;
+    bool hung = false;
+    boost::asio::co_spawn(
+        r.io,
+        r.call(kKeyed),
+        boost::asio::bind_cancellation_slot(esc.slot(), [&](std::exception_ptr e, const Reply&) {
+            ended = std::move(e);
+            hung = r.hangs;
+        }));
+    r.io.restart();
+    r.io.run();
+    CHECK(ended);
+    CHECK(hung);
+    CHECK(r.calls() == Calls{"main Bearer token-1"}); // nobody else is asked
+    CHECK(r.seen.notices.empty());
+}
+
+TEST_CASE("hub: a fallback answers while the key command hangs, and its key is used once it comes",
+          "[app][provider][failover][concurrency]") {
+    HungKeyRig r{true, std::chrono::milliseconds{20}};
+    for (int call = 0; call < 2; ++call) {
+        r.refuse(1);
+        const auto reply = r.ask(kKeyed);
+        CHECK(r.hangs);
+        REQUIRE(reply.has_value());
+        CHECK(reply->provider == "spare");
+        CHECK(r.calls() == Calls{"main Bearer token-1", "spare Bearer a-literal"});
+    }
+    CHECK(r.runs == 2);
+    r.finish();
+    const auto reply = r.ask(kKeyed);
+    REQUIRE(reply.has_value());
+    CHECK(r.calls() == Calls{"main Bearer token-2"});
+    CHECK(r.runs == 2);
+}
+
+TEST_CASE("hub: key commands that hang hold one thread of the pool, however many",
+          "[app][provider][failover][concurrency]") {
+    HungKeyRig r{false, std::chrono::hours{1}, 2};
+    r.stuck = false;
+    r.both[1].key = "!another";
+    r.hub.reconfigure(r.both, {});
+    REQUIRE(r.ask("spare/z-ai/glm-5.3").has_value());
+    r.stuck = true;
+    bool room = false;
+    std::optional<Reply> other;
+    boost::asio::steady_timer due(r.io);
+    r.on_hang = [&, first = true]() mutable {
+        if (!std::exchange(first, false)) {
+            return;
+        }
+        boost::asio::co_spawn(
+            r.io, r.call("spare/z-ai/glm-5.3"), [&](const std::exception_ptr&, Reply reply) {
+                other = std::move(reply);
+            });
+        // Once its key is refused as well, and its command is due.
+        due.expires_after(std::chrono::milliseconds{50});
+        due.async_wait([&](const boost::system::error_code&) {
+            boost::asio::post(r.pool, [&] { // any other work of lol
+                room = r.hangs;
+                r.let_go.release(2);
+            });
+        });
+    };
+    r.refuse(2);
+    CHECK(r.ask(kKeyed).has_value());
+    CHECK((other && other->has_value()));
+    CHECK(room);
+    CHECK(r.runs == 4);
+}
+
+TEST_CASE("hub: a reload does not wait for a key command that hangs",
+          "[app][provider][failover][concurrency]") {
+    HungKeyRig r{false};
+    auto moved = r.both;
+    moved[0].url = "https://main.example/v2";
+    r.on_hang = [&] { r.hub.reconfigure(moved, {}); };
+    bool hung = false;
+    r.net.on_stream = [&] { r.net.on_stream = [&] { hung = r.hangs; }; };
+    r.refuse(1);
+    const auto reply = r.ask(kKeyed);
+    REQUIRE(reply.has_value());
+    CHECK(hung); // the call went on at the new URL, with the key that is known
+    CHECK(r.net.requests.back().url.starts_with(moved[0].url));
+    CHECK(r.calls() == Calls{"main Bearer token-1", "main Bearer token-1"});
+}
+
+TEST_CASE("hub: a first key whose command hangs holds no other call up",
+          "[app][provider][failover][concurrency]") {
+    // Failure first: it was fetched on the thread of the streams, at each connect.
+    HungKeyRig r{false, std::chrono::hours{1}, 1, false};
+    std::optional<Reply> other;
+    bool hung = false;
+    r.on_hang = [&] {
+        boost::asio::co_spawn(
+            r.io, r.call("spare/z-ai/glm-5.3"), [&](const std::exception_ptr&, Reply reply) {
+                other = std::move(reply);
+                hung = r.hangs;
+                r.let_go.release();
+            });
+    };
+    const auto reply = r.ask(kKeyed);
+    CHECK(hung);
+    CHECK((other && other->has_value()));
+    REQUIRE(reply.has_value()); // nobody stands in, so it waited for the key
+    CHECK(r.calls() == Calls{"spare Bearer a-literal", "main Bearer token-1"});
+    CHECK(r.runs == 1);
+}
+
+TEST_CASE("hub: an Esc while a first key's command hangs ends the call",
+          "[app][provider][failover][concurrency]") {
+    HungKeyRig r{GENERATE(true, false), std::chrono::hours{1}, 1, false};
+    boost::asio::cancellation_signal esc;
+    r.on_hang = [&] {
+        boost::asio::post(r.io, [&] { esc.emit(boost::asio::cancellation_type::terminal); });
+    };
+    std::exception_ptr ended;
+    bool hung = false;
+    boost::asio::co_spawn(
+        r.io,
+        r.call(kKeyed),
+        boost::asio::bind_cancellation_slot(esc.slot(), [&](std::exception_ptr e, const Reply&) {
+            ended = std::move(e);
+            hung = r.hangs;
+        }));
+    r.io.restart();
+    r.io.run();
+    CHECK(ended);
+    CHECK(hung);
+    CHECK(r.calls().empty()); // nobody else is asked
+    CHECK(r.seen.notices.empty());
+}
+
+TEST_CASE("hub: a fallback answers while a first key's command hangs",
+          "[app][provider][failover][concurrency]") {
+    HungKeyRig r{true, std::chrono::milliseconds{20}, 1, false};
+    for (int call = 0; call < 2; ++call) {
+        const auto reply = r.ask(kKeyed);
+        CHECK(r.hangs);
+        REQUIRE(reply.has_value());
+        CHECK(reply->provider == "spare");
+        CHECK(r.calls() == Calls{"spare Bearer a-literal"});
+    }
+    r.finish();
+    REQUIRE(r.ask(kKeyed).has_value());
+    CHECK(r.calls() == Calls{"main Bearer token-1"});
+    CHECK(r.runs == 1);
+}
+
+TEST_CASE("hub: why a first key did not come is told", "[app][provider][failover]") {
+    KeyRig r;
+    r.chain.clear();
+    r.command = [](std::string_view) {
+        return std::unexpected(config::Error{.code = config::Code::command_failed,
+                                             .message = "a `!command` key exited 3",
+                                             .fix = "run it in a shell"});
+    };
+    auto hub = r.hub();
+    const auto reply = ask(hub, kKeyed);
+    REQUIRE_FALSE(reply.has_value());
+    CHECK(reply.error().message.contains("a `!command` key exited 3 (run it in a shell)"));
+    CHECK(r.calls().empty());
+}
+
+TEST_CASE("hub: a connection made while the key is renewed has the new one",
+          "[app][provider][failover]") {
+    // Failure first: it was made with the key read before its probe, and kept that until lol ended:
+    // the key in use was another one already, so nobody gave it a new one.
+    KeyRig r;
+    r.chain.clear();
+    auto hub = r.hub();
+    REQUIRE(ask(hub, kKeyed).has_value()); // the Chat connection
+    r.kv.values.clear();                   // so that the next one is probed for again
+    r.net.on_list = [&] {
+        r.refuse(1);
+        REQUIRE(ask(hub, kKeyed).has_value()); // token-1 ran out
+    };
+    REQUIRE(ask(hub, "main/anthropic/claude-test").has_value()); // the Anthropic one
+    CHECK(r.runs == 2);
+    CHECK(std::ranges::any_of(r.net.requests.back().headers,
+                              [](const auto& h) { return h.value.contains("token-2"); }));
+}
+
+TEST_CASE("hub: a key command is run again at once when all that stand in are out of quota",
+          "[app][provider][failover]") {
+    // Failure first: signed in again within the minute, and the call still ended with the 401.
+    KeyRig r;
+    r.command = [](std::string_view) { return "token-1"; };
+    auto hub = r.hub();
+    r.refuse(1);
+    REQUIRE(ask(hub, kKeyed).has_value());
+    CHECK(r.runs == 2);
+    r.gauge.mark_exhausted("spare", "z-ai/glm-5.3", r.clock.now() + std::chrono::hours{1});
+    r.clock.advance(std::chrono::seconds{20});
+    r.command = [](std::string_view) { return "token-9"; };
+    r.refuse(1);
+    const auto reply = ask(hub, kKeyed);
+    REQUIRE(reply.has_value());
+    CHECK(reply->provider == "main");
+    CHECK(r.runs == 3);
+}
+
+TEST_CASE("hub: calls whose key is refused together run its command once",
+          "[app][provider][failover]") {
+    KeyRig r;
+    if (GENERATE(true, false)) {
+        r.chain.clear();
+    }
+    auto hub = r.hub();
+    REQUIRE(ask(hub, kKeyed).has_value());
+    CHECK(r.calls().size() == 1);
+    // The second call goes out while the first one is under way. It is refused and renews the key;
+    // then comes the 401 to the first, which went out with the old one.
+    r.refuse(1);
+    r.net.script.emplace_back(fixture("openrouter/text.sse"));
+    r.refuse(1);
+    std::optional<std::expected<provider::Message, provider::Error>> second;
+    r.net.on_stream = [&] { second = ask(hub, kKeyed); };
+    const auto first = ask(hub, kKeyed);
+    REQUIRE(first.has_value());
+    CHECK(first->provider == "main");
+    REQUIRE(second.has_value());
+    CHECK((second.has_value() && second->has_value()));
+    CHECK(r.runs == 2);
+    CHECK(r.calls() == Calls{"main Bearer token-1",
+                             "main Bearer token-1",
+                             "main Bearer token-2",
+                             "main Bearer token-2"});
 }
 
 TEST_CASE("failover: a fallback is asked nothing before a call needs it",

@@ -1046,18 +1046,19 @@ TEST_CASE("e2e: a finished run is not done again when lol dies in its last git c
     const auto bin = r.world.home() / "bin";
     std::filesystem::create_directories(bin);
     const auto asked = bin / "asked"; // the gate scan's `git diff -U0`: the baseline, then the last
-    std::ofstream(bin / "git") << std::format("#!/bin/sh\n"
-                                              "if [ \"$1 $2\" = 'diff -U0' ] && "
-                                              "[ ! -e '{0}.off' ]; then\n"
-                                              // Renamed into place: whoever sees the file can
-                                              // read the whole pid, which the sleep keeps.
-                                              "  [ -e '{0}' ] && echo $$ > '{0}.pid' && "
-                                              "mv '{0}.pid' '{0}.again' && exec sleep 600\n"
-                                              "  touch '{0}'\n"
-                                              "fi\n"
-                                              "PATH='{1}' exec git \"$@\"\n",
-                                              asked.string(),
-                                              hermetic_path());
+    std::ofstream(bin / "git") << std::format(
+        "#!/bin/sh\n"
+        "scan=; case \" $* \" in *' diff -U0 '*) scan=1 ;; esac\n"
+        "if [ \"$scan\" ] && [ ! -e '{0}.off' ]; then\n"
+        // Renamed into place: whoever sees the file can
+        // read the whole pid, which the sleep keeps.
+        "  [ -e '{0}' ] && echo $$ > '{0}.pid' && "
+        "mv '{0}.pid' '{0}.again' && exec sleep 600\n"
+        "  touch '{0}'\n"
+        "fi\n"
+        "PATH='{1}' exec git \"$@\"\n",
+        asked.string(),
+        hermetic_path());
     std::filesystem::permissions(bin / "git", std::filesystem::perms::owner_all);
     r.world.path_first(bin);
     auto lol = r.world.start(r.repo.root(), {"-p", "THE-GOAL"}, /*pty=*/false);

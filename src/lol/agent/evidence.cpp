@@ -189,8 +189,105 @@ std::uint64_t mix(std::uint64_t value, std::uint64_t hash) {
                  hash);
 }
 
-bool null_oid(std::string_view oid) {
-    return !oid.empty() && oid.find_first_not_of('0') == std::string_view::npos;
+// `git status`, lockless as lol's shell starts git. It names no file that was only touched.
+constexpr std::string_view kStatus = "git status --porcelain -z --untracked-files=all";
+
+// One file of it, `XY path\0`: how it is staged, how it differs from that, and the raw path from
+// the checkout's top. ' ' = not at all, '?' = untracked.
+struct Uncommitted {
+    char staged = ' ';
+    char open = ' ';
+    std::string_view path{};
+};
+
+std::vector<Uncommitted> uncommitted_in(std::string_view status) {
+    std::vector<Uncommitted> out;
+    while (!status.empty()) {
+        const auto record = status.substr(0, status.find('\0'));
+        status.remove_prefix(std::min(status.size(), record.size() + 1));
+        if (record.size() < 4) {
+            continue;
+        }
+        out.push_back({.staged = record[0], .open = record[1], .path = record.substr(3)});
+        const auto moved = [](char c) { return c == 'R' || c == 'C'; };
+        if (moved(record[0]) || moved(record[1])) { // `XY to\0from\0`
+            status.remove_prefix(std::min(status.size(), status.find('\0') + 1));
+        }
+    }
+    return out;
+}
+
+// `hash` with the blob id of each path (root-relative, under `top`), by `git hash-object` through
+// the shell: the content is read on its pool, never on the agent's strand.
+boost::asio::awaitable<std::uint64_t>
+blob_hash(Shell& shell, std::span<const std::string_view> paths, fs::path top, std::uint64_t hash) {
+    for (const auto& batch : hash_object_batches(paths)) {
+        auto blobs = co_await shell.run(batch.command, top);
+        if (blobs && blobs->exit_code == 0 && !blobs->truncated) {
+            hash = fnv1a(blobs->output, hash);
+            continue;
+        }
+        // One path git cannot hash (it went, or is no file) stops its batch: only that batch's
+        // paths go one by one, so an edit to the others still counts. What git says about a
+        // failure is hashed too.
+        for (const auto path : batch.paths) {
+            const std::array one{path};
+            for (const auto& single : hash_object_batches(one)) {
+                auto blob = co_await shell.run(single.command, top);
+                hash = fnv1a(blob ? blob->output : blob.error(), fnv1a(path, hash));
+            }
+        }
+    }
+    co_return hash;
+}
+
+boost::asio::awaitable<std::uint64_t>
+submodule_hash(Shell& shell, fs::path top, std::uint64_t hash);
+
+// `hash` with these files as they are now: name and content. A link is its target's name, never
+// followed; a submodule its commit and what is open in it; anything else (a socket, a file that
+// is gone) its name alone.
+boost::asio::awaitable<std::uint64_t>
+open_hash(Shell& shell, std::vector<Uncommitted> open, fs::path top, std::uint64_t hash) {
+    std::vector<std::string_view> files;
+    for (const auto& file : open) {
+        hash = fnv1a(file.path, hash);
+        const auto path = top / file.path;
+        std::error_code ec;
+        const auto status = fs::symlink_status(path, ec);
+        if (fs::is_symlink(status)) {
+            const auto target = fs::read_symlink(path, ec);
+            hash = fnv1a(ec ? ec.message() : target.native(), hash);
+        } else if (fs::is_regular_file(status)) {
+            const auto runs = status.permissions() & fs::perms::owner_exec;
+            hash = mix(static_cast<std::uint64_t>(runs), hash);
+            files.push_back(file.path);
+        } else if (fs::is_directory(status) && file.open != '?') {
+            hash = co_await submodule_hash(shell, path, hash);
+        }
+    }
+    co_return co_await blob_hash(shell, files, std::move(top), hash);
+}
+
+// The commit a submodule is on, what is staged there and what is not. Its own submodules count too.
+boost::asio::awaitable<std::uint64_t>
+submodule_hash(Shell& shell, fs::path top, std::uint64_t hash) {
+    // A prefix: no checkout begins here, and git answers for the one around it.
+    const auto staged =
+        co_await shell.run("test -z \"$(git rev-parse --show-prefix)\" && git rev-parse HEAD && "
+                           "git diff --cached --raw -z --no-renames --no-abbrev HEAD",
+                           top);
+    hash = fnv1a(staged ? staged->output : staged.error(), hash);
+    if (!staged || staged->exit_code != 0) {
+        co_return hash;
+    }
+    const auto status = co_await shell.run(std::string(kStatus), top);
+    if (!status || status->exit_code != 0) {
+        co_return fnv1a(status ? status->output : status.error(), hash);
+    }
+    auto open = uncommitted_in(status->output);
+    std::erase_if(open, [](const Uncommitted& file) { return file.open == ' '; });
+    co_return co_await open_hash(shell, std::move(open), std::move(top), hash);
 }
 
 // A test file by its name or a directory it is in.
@@ -498,30 +595,6 @@ boost::asio::awaitable<std::string> EvidenceCollector::start_commit(Shell& shell
     co_return empty && empty->exit_code == 0 ? std::string(trim(empty->output)) : std::string{};
 }
 
-RawDiff read_raw_diff(std::string_view raw) {
-    RawDiff out{.hash = fnv1a("raw"), .unhashed = {}, .links = {}};
-    // `:<mode> <mode> <src> <dst> <status>\0<path>\0`
-    while (!raw.empty()) {
-        const auto meta = raw.substr(0, raw.find('\0'));
-        raw.remove_prefix(std::min(raw.size(), meta.size() + 1));
-        const auto path = raw.substr(0, raw.find('\0'));
-        raw.remove_prefix(std::min(raw.size(), path.size() + 1));
-        out.hash = fnv1a(path, fnv1a(meta, out.hash));
-        std::array<std::string_view, 5> fields{};
-        std::size_t n = 0;
-        for (auto rest = meta; n < fields.size() && !rest.empty();) {
-            const auto word = rest.substr(0, rest.find(' '));
-            fields[n++] = word;
-            rest.remove_prefix(std::min(rest.size(), word.size() + 1));
-        }
-        // Not in the index yet: the work tree has the content. A deletion has none.
-        if (n == fields.size() && null_oid(fields[3]) && !fields[4].starts_with('D')) {
-            (fields[1] == "120000" ? out.links : out.unhashed).push_back(path);
-        }
-    }
-    return out;
-}
-
 std::vector<HashBatch> hash_object_batches(std::span<const std::string_view> paths) {
     constexpr std::string_view kHead = "printf '%s\\n'";
     constexpr std::string_view kTail = " | git hash-object --stdin-paths";
@@ -817,29 +890,6 @@ boost::asio::awaitable<std::string> EvidenceCollector::pr_states(const std::vect
     co_return out;
 }
 
-boost::asio::awaitable<std::uint64_t> EvidenceCollector::blob_hash(
-    std::span<const std::string_view> paths, fs::path top, std::uint64_t hash) {
-    auto h = hash;
-    for (const auto& batch : hash_object_batches(paths)) {
-        auto blobs = co_await shell_.run(batch.command, top);
-        if (blobs && blobs->exit_code == 0 && !blobs->truncated) {
-            h = fnv1a(blobs->output, h);
-            continue;
-        }
-        // One path git cannot hash (it went, or is no file) stops its batch: only that batch's
-        // paths go one by one, so an edit to the others still counts. What git says about a
-        // failure is hashed too.
-        for (const auto path : batch.paths) {
-            const std::array one{path};
-            for (const auto& single : hash_object_batches(one)) {
-                auto blob = co_await shell_.run(single.command, top);
-                h = fnv1a(blob ? blob->output : blob.error(), fnv1a(path, h));
-            }
-        }
-    }
-    co_return h;
-}
-
 boost::asio::awaitable<Evidence>
 EvidenceCollector::collect(std::string final_text, const CommandLog& log, std::string_view goal) {
     if (start_) {
@@ -871,11 +921,15 @@ EvidenceCollector::collect(std::string final_text, const CommandLog& log, std::s
     };
     // Root-relative paths, whole (a `--stat` shortens them): they are looked up in the record.
     auto diff = co_await shell_.run(
-        std::format("git diff --numstat -z --no-renames --no-relative {}", start_commit_), cwd_);
+        std::format(
+            "{} diff --numstat -z --no-renames --no-relative {}", kLocklessGit, start_commit_),
+        cwd_);
     // Blob ids, not the diff: a different fix of the same line is a new attempt even when its stat
-    // reads the same, and a 10 MB diff is a few bytes per file here (09 § 2).
+    // reads the same, and a 10 MB diff is a few bytes per file here (09 § 2). What is committed or
+    // staged has its id in the index; git's status below names the rest.
     auto raw = co_await shell_.run(
-        std::format("git diff --raw -z --no-renames --no-abbrev --no-relative {}", start_commit_),
+        std::format("git diff --cached --raw -z --no-renames --no-abbrev --no-relative {}",
+                    start_commit_),
         cwd_);
     ev.epoch = log.epoch();
     ev.began = log.began();
@@ -886,22 +940,9 @@ EvidenceCollector::collect(std::string final_text, const CommandLog& log, std::s
         ev.diff_hash = fnv1a(diff->output, ev.diff_hash);
     }
     if (raw && raw->exit_code == 0) {
-        const auto read = read_raw_diff(raw->output);
-        ev.diff_hash = mix(read.hash, ev.diff_hash);
-        if (!read.unhashed.empty() || !read.links.empty()) {
-            top = co_await top_of(shell_, cwd_);
-        }
-        if (!read.unhashed.empty()) { // an edit that keeps the line count is progress too
-            ev.diff_hash = co_await blob_hash(read.unhashed, top.value_or(cwd_), ev.diff_hash);
-        }
-        for (const auto link : read.links) { // a retargeted link is progress, never followed
-            std::error_code ec;
-            const auto target = fs::read_symlink(top.value_or(cwd_) / link, ec);
-            ev.diff_hash = fnv1a(ec ? ec.message() : target.native(), fnv1a(link, ev.diff_hash));
-        }
+        ev.diff_hash = fnv1a(raw->output, ev.diff_hash);
     }
-    // -z: raw root-relative paths (no quoting of non-ASCII); a rename or copy is `XY to\0from\0`.
-    auto untracked = co_await shell_.run("git status --porcelain -z --untracked-files=all", cwd_);
+    auto uncommitted = co_await shell_.run(std::string(kStatus), cwd_);
     std::vector<Change> changes;
     std::set<std::string> dirty;
     const OwnOutput own;
@@ -914,57 +955,35 @@ EvidenceCollector::collect(std::string final_text, const CommandLog& log, std::s
                 changes, std::greater{}, [](const Change& c) { return c.added + c.removed; });
         }
     }
-    if (untracked && untracked->exit_code == 0) {
-        std::vector<std::string> fresh; // untracked paths, relative to the checkout's root
-        std::string_view rest = untracked->output;
-        while (!rest.empty()) {
-            const auto record = rest.substr(0, rest.find('\0'));
-            rest.remove_prefix(std::min(rest.size(), record.size() + 1));
-            if (record.size() < 4) {
-                continue;
-            }
-            if (record[0] == 'R' || record[0] == 'C' || record[1] == 'R' || record[1] == 'C') {
-                rest.remove_prefix(std::min(rest.size(), rest.find('\0') + 1)); // the source
-            }
-            dirty.emplace(record.substr(3));
+    if (uncommitted && uncommitted->exit_code == 0) {
+        std::vector<Uncommitted> open;
+        for (const auto& file : uncommitted_in(uncommitted->output)) {
+            dirty.emplace(file.path);
+            const bool untracked = file.open == '?';
             // Untracked, or staged as added: a repo with no commit yet has no diff to show them.
-            if (record.starts_with("?? ") || (start_commit_.empty() && record.starts_with("A"))) {
-                changes.push_back({.path = std::string(record.substr(3)),
-                                   .line = "new file " + one_line(record.substr(3)),
-                                   .untracked = record.starts_with("??")});
+            if (untracked || (start_commit_.empty() && file.staged == 'A')) {
+                changes.push_back({.path = std::string(file.path),
+                                   .line = "new file " + one_line(file.path),
+                                   .untracked = untracked});
             }
-            if (record.starts_with("?? ")) {
-                fresh.emplace_back(record.substr(3));
+            if (file.open != ' ') {
+                open.push_back(file);
             }
         }
-        if (!fresh.empty()) {
-            // `git diff` leaves untracked files out: their contents join the hash, so editing a
-            // new file is progress too.
-            if (!top) {
-                top = co_await top_of(shell_, cwd_);
-            }
+        if (!open.empty()) {
+            top = co_await top_of(shell_, cwd_);
+            std::erase_if(open, [&](const Uncommitted& file) {
+                // It grows with every line lol prints: hashed, no round would ever bring
+                // "no new fact", and a run that is stuck would go on.
+                const bool mine = own.holds(*top / file.path);
+                if (mine) {
+                    std::erase_if(changes, [&](const Change& c) { return c.path == file.path; });
+                }
+                return mine;
+            });
             // Their content is hashed by git on the shell's pool, never read here: a 2 GB file
-            // costs the agent's strand nothing. A link is its target's name; a link is never
-            // followed, and anything else (a socket) is its name alone.
-            std::vector<std::string_view> files;
-            for (const auto& f : fresh) {
-                std::error_code ec;
-                const auto path = top.value_or(cwd_) / f;
-                if (own.holds(path)) {
-                    // It grows with every line lol prints: hashed, no round would ever bring
-                    // "no new fact", and a run that is stuck would go on.
-                    std::erase_if(changes, [&f](const Change& c) { return c.path == f; });
-                    continue;
-                }
-                ev.diff_hash = fnv1a(f, ev.diff_hash);
-                const auto status = fs::symlink_status(path, ec);
-                if (fs::is_symlink(status)) {
-                    ev.diff_hash = fnv1a(fs::read_symlink(path, ec).native(), ev.diff_hash);
-                } else if (fs::is_regular_file(status)) {
-                    files.emplace_back(f);
-                }
-            }
-            ev.diff_hash = co_await blob_hash(files, top.value_or(cwd_), ev.diff_hash);
+            // costs the agent's strand nothing.
+            ev.diff_hash = co_await open_hash(shell_, std::move(open), *top, ev.diff_hash);
         }
     }
 
@@ -979,7 +998,7 @@ EvidenceCollector::collect(std::string final_text, const CommandLog& log, std::s
         ev.user_work = lines_of(theirs, kUserWorkShown);
     }
     ev.change = co_await change_of(changes, top.value_or(cwd_));
-    for (const auto* probe : {&diff, &raw, &untracked}) {
+    for (const auto* probe : {&diff, &raw, &uncommitted}) {
         if (cut(*probe)) {
             // Said, never silent: a change past the cap is neither listed nor hashed.
             ev.diff_stat += "\n[cut: git printed more than lol reads; changes past that point are "
@@ -1069,9 +1088,10 @@ boost::asio::awaitable<std::string> EvidenceCollector::change_of(const std::vect
     }
     std::ranges::stable_sort(
         mine, {}, [](const Mine& m) { return std::pair(m.change->untracked, m.bytes); });
-    std::string command = "git -c core.quotePath=false diff --no-color --no-ext-diff --no-renames "
-                          "--no-relative -D -U2 " +
-                          start_commit_ + " --";
+    auto command = std::format("{} -c core.quotePath=false diff --no-color --no-ext-diff "
+                               "--no-renames --no-relative -D -U2 {} --",
+                               kLocklessGit,
+                               start_commit_);
     std::string fresh;
     bool ask = false;
     std::uintmax_t taken = 0;
@@ -1135,7 +1155,8 @@ boost::asio::awaitable<std::string> EvidenceCollector::diff_of(std::vector<std::
     // Each file has its own share: one cut away would read as one that git does not have.
     const auto share = std::clamp(
         24'000 / std::max<std::size_t>(files.size(), 1), std::size_t{1000}, std::size_t{6000});
-    std::string command = "git diff --no-color --no-ext-diff -U1 " + start_commit_ + " --";
+    auto command =
+        std::format("{} diff --no-color --no-ext-diff -U1 {} --", kLocklessGit, start_commit_);
     for (const auto& file : files) {
         command += " " + shell_quote(":(top,literal)" + file);
     }

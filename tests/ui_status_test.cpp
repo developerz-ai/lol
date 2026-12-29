@@ -149,6 +149,19 @@ TEST_CASE("ui status: fuel, parking and compaction", "[ui]") {
     CHECK(status_line(run, 200, Style{}).ends_with("ctx ↻"));
 }
 
+TEST_CASE("ui status: what waits is bold on every row that says it", "[ui]") {
+    // Failure first: only the idle line had it so; a run's rows said it as they say what is left.
+    constexpr std::string_view kWaits = "\x1b[1m⏸ waiting for openrouter since 14:05\x1b[22m";
+    const Style style{.color = true};
+    auto run = sample_run();
+    run.fuel = "82% left";
+    CHECK_FALSE(flight_map(run, 200, style).contains("\x1b[1m"));
+    run.waits_for = "openrouter since 14:05";
+    CHECK(flight_map(run, 200, style).ends_with(kWaits));
+    CHECK(status_line(run, 200, style).ends_with(kWaits));
+    CHECK(idle_line(run, 200, style).ends_with(kWaits));
+}
+
 TEST_CASE("ui status: under the flight map the status line repeats nothing", "[ui]") {
     using V = std::vector<std::string>;
     auto run = sample_run();

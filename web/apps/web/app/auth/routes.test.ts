@@ -55,11 +55,11 @@ function hub(
 const at = (response: Response): string => response.headers.get('location') ?? '';
 
 /** To GitHub and back, as a browser goes: the last answer, and the cookies it leaves. */
-async function signIn(request: ReturnType<typeof hub>, held = '') {
+async function signIn(request: ReturnType<typeof hub>, held = '', browser = {}) {
   const start = await request('/auth/sso/github', { headers: { cookie: held } });
   const cookie = [cookiesOf(start), held].filter((each) => each !== '').join('; ');
   const github = await request(at(start));
-  const back = await request(at(github), { headers: { cookie } });
+  const back = await request(at(github), { headers: { ...browser, cookie } });
   return { back, callback: at(github), cookie, session: cookiesOf(back) };
 }
 
@@ -139,6 +139,15 @@ unitTest('no mail address reaches the database', async () => {
   expect(rows).toEqual([]);
 });
 
+unitTest('nor does the address or the browser somebody signs in from', async () => {
+  const headers = { 'user-agent': 'a browser that says who it is' };
+  await signIn(hub({ id: 56, login: 'unmarked' }), '', headers);
+  const rows = await db().query(sql`
+    select s.ip, s.user_agent from x_sessions s join x_users u on u.id = s.user_id
+    where u.external_id = 'gh:56'`);
+  expect(rows).toEqual([{ ip: null, user_agent: null }]);
+});
+
 unitTest('signing out ends the session, empties the device and may be done twice', async () => {
   const request = hub({ id: 77, login: 'leaver' });
   const { session } = await signIn(request);
@@ -185,6 +194,24 @@ const call = (request: ReturnType<typeof hub>, action: { path: string }, session
     headers: { cookie: session, origin: ORIGIN, 'content-type': 'application/json' },
     body: '{}',
   });
+
+unitTest('a session from before loses its address and browser at the next request', async () => {
+  const request = hub({ id: 57, login: 'before' });
+  const { session } = await signIn(request);
+  // Two days on, so that this request also writes when the session was last used.
+  await db().execute(sql`
+    update x_sessions set ip = '203.0.113.7', user_agent = 'an old browser',
+      last_seen_at = last_seen_at - interval '2 days'
+    where user_id = (select id from x_users where external_id = 'gh:57')`);
+  for (const _ of ['clears it', 'is still in']) {
+    const answer = await call(request, api.actions.deckStart.describe(), session);
+    expect(answer.status).toBe(200);
+    const rows = await db().query(sql`
+      select s.ip, s.user_agent, s.last_seen_at > now() - interval '1 day' as used
+      from x_sessions s join x_users u on u.id = s.user_id where u.external_id = 'gh:57'`);
+    expect(rows).toEqual([{ ip: null, user_agent: null, used: true }]);
+  }
+});
 
 unitTest('opening the deck hands the cookie back with its time full again', async () => {
   const request = hub({ id: 120, login: 'daily' });

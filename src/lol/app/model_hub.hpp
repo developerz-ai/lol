@@ -11,6 +11,7 @@
 #include "lol/provider/router.hpp"
 #include "lol/provider/seams.hpp"
 
+#include <boost/asio/any_io_executor.hpp>
 #include <boost/asio/awaitable.hpp>
 #include <boost/asio/experimental/concurrent_channel.hpp>
 
@@ -57,6 +58,9 @@ struct HubDeps {
     provider::Clock& clock;
     provider::FuelGauge& gauge;
     provider::Catalog& catalog;
+    // Where key commands run, one at a time: one that hangs holds no stream up
+    // there, and all that hang one thread. Joined before the hub goes. Empty: on the call's thread.
+    boost::asio::any_io_executor blocking{};
     provider::RouterListener* listener = nullptr;
     // --max-cost: a request to a model without a known price is refused before it is sent,
     // whoever picked the model (a command, /model, set_models), since the cap could not count it.
@@ -74,6 +78,8 @@ struct HubDeps {
     // How long a call waits for a list it has no price from yet. Tests of what comes after pass
     // less.
     std::chrono::milliseconds list_wait{std::chrono::seconds{5}};
+    // How long it waits for a key command, from its start, while a fallback can answer.
+    std::chrono::milliseconds key_wait{std::chrono::seconds{5}};
 };
 
 // Every configured provider, connected on first use: key resolved, dialect probed (cached in
@@ -111,13 +117,14 @@ public:
                      std::vector<config::Fallback> fallbacks);
 
     // The endpoint of a configured provider, connected (key + dialect for `model`).
+    // `alone`: as for fetch_key(), here and below.
     [[nodiscard]] boost::asio::awaitable<std::expected<provider::Endpoint, provider::Error>>
-    endpoint(std::string_view provider_name, std::string_view model);
+    endpoint(std::string_view provider_name, std::string_view model, bool alone = true);
 
     // The provider's models, from the catalog's cache after the first time.
     [[nodiscard]] boost::asio::awaitable<
         std::expected<std::vector<provider::ModelInfo>, provider::Error>>
-    models(std::string_view provider_name);
+    models(std::string_view provider_name, bool alone = true);
     // The same, for a caller that goes on without after HubDeps::list_wait: a list that is late
     // comes in the background (on_stale), and answers the next one who asks.
     [[nodiscard]] boost::asio::awaitable<
@@ -126,7 +133,7 @@ public:
 
     // As provider::Catalog::models, with how old the list is.
     [[nodiscard]] boost::asio::awaitable<std::expected<provider::CatalogResult, provider::Error>>
-    listing(std::string_view provider_name);
+    listing(std::string_view provider_name, bool alone = true);
     // Asks the provider again when its list is too old, and what is left on its account when that
     // was read minutes ago.
     [[nodiscard]] boost::asio::awaitable<std::expected<void, provider::Error>>
@@ -176,11 +183,10 @@ private:
     using Done = boost::asio::experimental::concurrent_channel<void(boost::system::error_code)>;
 
     boost::asio::awaitable<std::expected<std::vector<provider::ModelInfo>, provider::Error>>
-    models_within(std::chrono::milliseconds limit, std::string provider_name);
+    models_within(std::chrono::milliseconds limit, std::string provider_name, bool alone);
     // One try, with the router's quick retries.
     boost::asio::awaitable<std::expected<provider::Message, provider::Error>>
     ask(const ModelRef& ref, const provider::Request& request, provider::EventSink& sink);
-    // True when the provider has another key now than `refused`, and a request may try again.
     // Is an error of it an outage? A provider nothing is known of may as well be a wrong URL.
     [[nodiscard]] bool known_to_work(const ModelRef& ref) const;
     // Loads the list that has the model's price and limits. Once per provider, whatever the answer;
@@ -222,7 +228,10 @@ private:
     // As endpoint(), for the entry of one snapshot: a key resolved for it is kept only while that
     // snapshot is the one in use.
     [[nodiscard]] boost::asio::awaitable<std::expected<provider::Endpoint, provider::Error>>
-    connect(const HubConfig& snap, const config::Provider& entry, std::string_view model);
+    connect(const HubConfig& snap,
+            const config::Provider& entry,
+            std::string_view model,
+            bool alone);
 
     // A router and the providers its targets point at, kept alive by whoever streams through it:
     // one reconfigure() dropped goes with its last stream.
@@ -244,13 +253,13 @@ private:
 
     // `ref` looked up, then connected as `snap` has it; the error names it.
     boost::asio::awaitable<std::expected<Member, provider::Error>>
-    member(std::shared_ptr<const HubConfig> snap, ModelRef ref);
+    member(std::shared_ptr<const HubConfig> snap, ModelRef ref, bool alone);
     // As a target of `route`, which keeps its provider alive; under mutex_.
     provider::Target target_locked(Route& route, Member member);
     // The fallback `name` of `route`, looked up when a call needs it (provider::RouterDeps); none
     // when it cannot be used now, or a reload retired the route: ask() then takes the new chain.
-    boost::asio::awaitable<std::optional<provider::Target>> stand_in(Route& route,
-                                                                     std::string name);
+    boost::asio::awaitable<std::optional<provider::Target>>
+    stand_in(Route& route, std::string name, bool alone);
 
     // A request's snapshot, taken once: `ref`'s chain as of one config generation, and the route
     // over it, from the first member that can be connected on. `missed` gets why `ref` itself
@@ -260,14 +269,40 @@ private:
     router(const ModelRef& ref, std::optional<provider::Error>& missed);
     // Still of the config in use: never retired by reconfigure().
     [[nodiscard]] bool current(const Route& route) const;
-    // Only while `route`, the one that got the 401, is current; then every live connection of
-    // the provider (each dialect) goes on with the new key.
-    [[nodiscard]] bool
-    renew_key(const std::string& provider_name, const std::string& refused, const Route& route);
+    // Each is out of quota, so nobody of them can answer now. True of none.
+    [[nodiscard]] bool all_spent(std::span<const std::string> refs) const;
+    // provider::NewKey for a try of `asked`: whether the provider of `target` has another key than
+    // `refused` now. One new key a try (`renewed`), and only while `route` is current and the
+    // target still in the chain.
+    boost::asio::awaitable<bool> renew_key(const ModelRef& asked,
+                                           const provider::Target& target,
+                                           const std::string& refused,
+                                           const Route& route,
+                                           bool& renewed);
+
+    // A key command under way, for all who wait for it.
+    struct KeyRun {
+        explicit KeyRun(const boost::asio::any_io_executor& executor) : over(executor) {}
+
+        Done over; // closed when it is
+        std::chrono::steady_clock::time_point since = std::chrono::steady_clock::now();
+        std::optional<config::Error> error{}; // why no key came; under mutex_
+    };
+
+    // Until the command of `entry` has given another key than `refused` (empty: a first one), which
+    // is then in resolved_keys_ and every connection. It runs once for all who ask. One that gives
+    // none, or takes longer than HubDeps::key_wait, is left alone for a minute, and what it prints
+    // late is used from then on; for a call with nobody else to ask (`alone`) it runs again, and is
+    // waited for until it ends.
+    boost::asio::awaitable<std::expected<void, config::Error>>
+    fetch_key(config::Provider entry, std::string refused, bool alone);
+    // Runs it, then closes KeyRun::over.
+    void run_key_command(const config::Provider& entry, const std::string& refused, KeyRun& run);
     // A context-overflow error states the real window: remembered for the model, unless a reload
     // retired `route` meanwhile: then the answer was to the old key or URL.
     void learn(const ModelRef& ref, const provider::Error& error, const Route& route);
-    // One provider::Provider per (provider, dialect), under mutex_.
+    // One provider::Provider per (provider, dialect), under mutex_, each with the key of
+    // resolved_keys_.
     std::shared_ptr<provider::Provider> live(provider::Endpoint endpoint);
 
     // Between the routers and HubDeps::listener: every switch is also told on the screen.
@@ -307,8 +342,11 @@ private:
     config::KeyResolver& keys_;
     HubDeps deps_;
     mutable std::mutex mutex_;
-    std::optional<provider::Reasoning> effort_;                                    // under mutex_
-    std::map<std::string, std::string, std::less<>> resolved_keys_;                // provider →
+    std::optional<provider::Reasoning> effort_;                            // under mutex_
+    std::map<std::string, std::string, std::less<>> resolved_keys_;        // provider →
+    std::map<std::string, std::shared_ptr<KeyRun>, std::less<>> key_runs_; // provider →
+    // Providers whose key command gave none in time, and when that was.
+    std::map<std::string, provider::SystemTime, std::less<>> no_new_key_;
     std::map<std::string, std::shared_ptr<provider::Provider>, std::less<>> live_; // name|dialect
     // "a/x|b/y" (a chain, from its first live member on) →
     std::map<std::string, std::shared_ptr<Route>, std::less<>> routers_;

@@ -30,11 +30,10 @@ namespace json = boost::json;
 
 namespace {
 
-// The whole block the main agent of a REPL run sends: the registry with forge on, the MCP gateway,
-// task, send, done_when, set_models and ask. Measured 2026-12-18: 11,257 bytes (~2,815 tokens)
-// over 18 tools, the registry's 7,948 of them. v1.1: +250 for bash until, web look; the agent
-// layer must trim its growth back (re-sent every step, so each byte is paid per request). Raise
-// these only in a reviewed diff that says what the bytes buy.
+// The whole block the main agent of a REPL run sends, on every step: the registry with forge on
+// (kToolBlockBudgetBytes and kToolCountBudget, tools/builtin.hpp, hold that part), the MCP
+// gateway, task, send, done_when, set_models and ask. Raise these only in a reviewed diff that
+// says what the bytes buy.
 constexpr std::size_t kWholeBlockBudgetBytes = 12'000;
 constexpr std::size_t kWholeBlockCountBudget = 18;
 

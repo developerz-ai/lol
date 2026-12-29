@@ -449,6 +449,7 @@ inline provider::ToolResult ok(const provider::ToolCall& c, std::string text) {
 // ---- scripted shell --------------------------------------------------------------------------
 
 // Answers by longest matching command prefix; records every command. Unscripted → exit 127.
+// `git diff …` stands for the same with the option that keeps it off the user's index, too.
 class FakeShell final : public Shell {
 public:
     void on(std::string prefix, int exit_code, std::string output) {
@@ -470,6 +471,10 @@ public:
                                                                  fs::path /*cwd*/) override {
         std::scoped_lock lock(mu_);
         commands_.push_back(command);
+        constexpr std::string_view kNoRefresh = "git -c diff.autoRefreshIndex=false ";
+        if (command.starts_with(kNoRefresh)) {
+            command.replace(0, kNoRefresh.size(), "git ");
+        }
         for (const auto& [prefix, err] : errors_) {
             if (command.starts_with(prefix)) {
                 co_return std::unexpected(err);

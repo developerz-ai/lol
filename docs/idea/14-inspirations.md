@@ -17,10 +17,10 @@ Full distillation with file paths and quoted prompts: [../research/coding-agents
 | Per-endpoint OpenAI-compat quirks (`max_completion_tokens`, developer role, reasoning field) | pi | [02](02-providers-and-profiles.md) wire layer |
 | `key = "!command"` (key from a shell command) | pi | [02](02-providers-and-profiles.md) |
 | Big tool output: keep head+tail, full output to a file, return the path | pi, qwen | [03](03-agent-loop.md) |
-| Small model for titles, summaries, judge, explore | crush | [02](02-providers-and-profiles.md) roles |
+| A cheaper model for summaries and exploring | crush | [04](04-commands.md) § Auto staff |
 | "Your final message is the entire deliverable" for subagents | crush | [`prompts/subagent.md`](../../prompts/subagent.md) |
 | Compaction sent as the last message of the full history (prompt cache hit); keep recent turns verbatim | opencode | [03](03-agent-loop.md) |
-| Identical tool call 5× → break the loop; 3 failed fixes → restate assumptions, change approach | gemini-cli | [03](03-agent-loop.md) |
+| Identical tool call again and again → break the loop (3rd and 8th, below); 3 failed fixes → restate assumptions, change approach | gemini-cli | [03](03-agent-loop.md) |
 | `-p`, JSON event stream, stdin as input | codex, pi | [01](01-cli.md) |
 | `/init`: "would an agent miss this without help?", prefer executable truth over prose | opencode | [`prompts/commands/init.md`](../../prompts/commands/init.md) |
 | File-state contract: refuse write over an unread file, refuse edit on content changed since read | ai-task-master (`packages/ai-claude-compat/src/file-state.ts`) | [15 § 3](15-contracts.md) |
@@ -29,12 +29,12 @@ Full distillation with file paths and quoted prompts: [../research/coding-agents
 | Stable per-role system prefix; all per-run variability in the first user message | ai-task-master (`docs/prompt-design.md` § 3) | [03](03-agent-loop.md) context assembly |
 | "Never claim done without a tool result" kept in the always-on block, because weak routed models need it most | ai-task-master (`docs/prompt-design.md` § 5) | [`prompts/system.md`](../../prompts/system.md) |
 | OpenRouter `require_parameters: true` so tool calls never land on an endpoint that drops them | ai-task-master (`docs/providers.md`) | [15 § 2](15-contracts.md) |
-| Log line anatomy `[model agent step time]` | ai-task-master (README § console stream) | [10](10-ui.md) |
-| Profiles switched like a version manager (`profile use`) | ai-task-master | [02](02-providers-and-profiles.md) `/model` |
+| Log line anatomy `[model agent step time]`: planned, not built | ai-task-master (README § console stream) | [10](10-ui.md) |
+| Profiles switched like a version manager (`profile use`) | ai-task-master | [02](02-providers-and-profiles.md) `lol use` |
 | One PR verdict (green/pending/failing/threads/unmergeable/stalled), failed-job logs to files, batch reply+resolve, merge only the verified head | developerz.ai `scripts/pr-watch.ts` | [15 § 3b](15-contracts.md) forge tools |
 | CI infra failures (zero-step jobs) re-run, not "fixed"; billing-lock annotation = stop with the reason | claude-task-master `github/ci_infra.py`, `ci_rerun.py` | [15 § 3b](15-contracts.md) |
 | Usage-limit notices are an account condition: park until reset, never burn retries or mark tasks done | claude-task-master `core/usage_limit.py` | [02](02-providers-and-profiles.md) § Fuel |
-| Session lock: `O_CREAT|O_EXCL` lock file with pid + start time (no check-then-write race, no PID-reuse ghost) | claude-task-master `core/session_lock.py` | [07](07-storage.md) |
+| Session lock that names its holder by pid + start time; lol holds it with `flock`, not `O_EXCL`, so a `kill -9` leaves no stale one | claude-task-master `core/session_lock.py` | [07](07-storage.md) |
 | Hide tool state via `.git/info/exclude`, not a committed `.gitignore` change | claude-task-master `core/git_exclude.py` | [09](09-hygiene.md) |
 | Graded doom-loop guard: reminder from the 3rd identical call, refusal at the 8th | ai-task-master `tool-guards.ts` | [03](03-agent-loop.md) |
 | GraphQL review-thread pagination with cursor and dedup guards; JSON parse errors that name the `gh` command | ai-task-master `src/github/review-threads.ts` | [15 § 3b](15-contracts.md) |
@@ -49,10 +49,10 @@ Full distillation with file paths and quoted prompts: [../research/coding-agents
 | Full-screen TUI | opencode, crush | scrollback and copy-paste matter more ([10](10-ui.md)) |
 | JS sandbox batching tool calls | opencode | heavy for v1 |
 | Hooks, plugins, settings UIs | Claude Code et al. | not building ([00](00-thesis.md)) |
-| A bundled headless browser | various | heavy; a browser MCP (Playwright, browser-use) is one `/mcp add` away when a site needs JS |
+| A bundled headless browser | various | heavy; a browser MCP (Playwright, browser-use) is one entry in `.mcp.json` away when a site needs JS |
 | A separate orchestrator with Planner → Worker → Reviewer roles and per-PR branches it resets between groups | ai-task-master | lol is one agent that hives on demand; `/planx` + `/feature` cover the split |
 | Bash deny-rules (no `git push --force`, no `gh pr merge` for models) | ai-task-master | yolo; only the hygiene guards ([09](09-hygiene.md)) |
-| Hard caps (`--max-prs`, `--max-sessions`, fix-attempt cap) | ai-task-master | no caps; being stuck climbs the escalation ladder ([03](03-agent-loop.md)) instead of hitting a cap |
+| Hard caps (`--max-prs`, `--max-sessions`, fix-attempt cap) | ai-task-master | no cap unless you pass one; being stuck climbs the escalation ladder ([03](03-agent-loop.md)) instead of hitting a cap |
 
 ## Limits
 Read from source at one point in time; these projects move weekly. Re-distill before a major lol version.

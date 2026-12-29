@@ -842,8 +842,9 @@ void Hive::build(const std::shared_ptr<Member>& member) {
         member->tools = std::make_unique<ToolSet>(none, std::vector<LocalTool>{});
     }
     std::vector<LocalTool> local{send_tool(member->name)};
-    // A read-only agent that owns a report file writes that one file: the edit tier, bounded by
-    // its claim.
+    // A read-only agent that owns a report file writes that one file: main's `edit` and `write`,
+    // bounded by its claim. It reads with main's tools too, as a write goes by what was read; the
+    // rest it has as every read-only agent does: no shell, and of `mcp` what only reads.
     const bool reports = member->read_only && !member->files.empty();
     auto& base = member->read_only && !reports && deps_.read_only_tools != nullptr
                      ? *deps_.read_only_tools
@@ -861,7 +862,10 @@ void Hive::build(const std::shared_ptr<Member>& member) {
         member->tools->deny({"edit", "write", "pr_write"});
     }
     if (reports) {
-        member->tools->deny({"pr_write"});
+        member->tools->deny({"bash", "pr_write", "todo"});
+        if (deps_.read_only_tools != nullptr) {
+            member->tools->route("mcp", *deps_.read_only_tools);
+        }
     }
     // A worker with no files and no worktree can write nowhere: what it cannot use is not offered.
     if (!member->read_only && !member->plans && member->files.empty()) {

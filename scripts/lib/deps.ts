@@ -22,7 +22,7 @@ export const RULE: Readonly<Record<string, readonly string[]>> = {
   guards: ['tools', ...STORAGE],
   provider: STORAGE,
   prompt: STORAGE,
-  update: STORAGE,
+  update: ['net', ...LEAVES],
   net: LEAVES,
   store: ['config', ...LEAVES],
   config: LEAVES,

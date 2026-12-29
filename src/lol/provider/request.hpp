@@ -65,9 +65,8 @@ struct Request {
     // False for a one-shot request (judge, pulse): nothing will read a cache written for it, so no
     // cache mark is sent.
     bool cache = true;
-    // The agent waits long between calls (it has waited past 4 minutes once, or it is main with
-    // subagents): cache marks last an hour (2x a write, against rewriting all after each gap).
-    // The provider also sets it for an agent it saw wait that long.
+    // The agent waited past 5 minutes between two calls once: cache marks last an hour (2x a write,
+    // against rewriting all after each gap). The router sets it.
     bool cache_hour = false;
 };
 

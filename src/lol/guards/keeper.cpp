@@ -1518,10 +1518,8 @@ Verdict keeps_user_work(std::string_view command,
                         const Where& where,
                         const UserWork& work,
                         std::size_t* looks) {
-    const auto line = places_named(command, false);
     Keeper keeper(where, work);
-    const auto refused =
-        keeper.check(line == command ? parsed : parse_commands(line), where.cwd, 0);
+    const auto refused = keeper.check(parsed, where.cwd, 0);
     if (looks != nullptr) {
         *looks = keeper.looks();
     }

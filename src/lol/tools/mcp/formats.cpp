@@ -1,5 +1,7 @@
 #include "lol/tools/mcp/formats.hpp"
 
+#include "lol/os/places.hpp"
+
 #include <boost/json/array.hpp>
 #include <boost/json/error.hpp>
 #include <boost/json/parse_options.hpp>
@@ -40,7 +42,7 @@ constexpr std::array kHome{
     Place{".config/opencode/opencode.jsonc", Format::opencode},
     Place{".cursor/mcp.json", Format::cursor},
     Place{".gemini/settings.json", Format::gemini},
-    Place{".config/Code/User/mcp.json", Format::vscode},
+    Place{os::kVsCodeMcp, Format::vscode},
 };
 
 // Every string below `v` through `f`.

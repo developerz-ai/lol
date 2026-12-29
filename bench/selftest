@@ -161,6 +161,11 @@ for bad in nan inf; do
 done
 refused run --lol /bin/true --slow 1e20
 
+# A --lol that is no program is bad usage, as bench/run.sh -h says, and not a missed budget.
+code=0
+bench/run.sh --lol "$tmp/none" >"$tmp/refused.log" 2>&1 || code=$?
+[[ $code == 64 ]] || { cat "$tmp/refused.log" >&2; fail "bench/run.sh with no program ended with $code, not 64"; }
+
 # A binary that fails `-v` must fail the run, not produce a number.
 if "$bench_harness" run --lol /bin/false --only startup_ms --runs 1 --out "$tmp/false.json" 2>/dev/null; then
   fail "a failing lol -v was measured as a success"

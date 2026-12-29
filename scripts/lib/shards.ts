@@ -1,5 +1,5 @@
 // The gate's unit tests as Catch2 shards: a few processes of lol_tests, each running a slice of
-// its test cases, instead of one ctest process per TEST_CASE (2,400 of them, each paying the
+// its test cases, instead of one ctest process per TEST_CASE (thousands of them, each paying the
 // sanitizer runtime's start). Opt in with LOL_TEST_SHARDS=<n>; ctest keeps one entry per test
 // case, so `ctest -R <name>` selects exactly as before. The [slow] cases are sliced apart and start
 // first: a long case that starts last ends the step alone. Everything that is not a lol_tests case

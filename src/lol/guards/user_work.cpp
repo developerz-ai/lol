@@ -113,10 +113,17 @@ fs::path bare(const UserFile& file) {
     return path;
 }
 
+// Also `Ä` to `Þ`, but for the `×` among them: German writes its nouns with a capital.
 std::string lower(std::string_view text) {
-    std::string out(text);
-    std::ranges::transform(
-        out, out.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    std::string out;
+    out.reserve(text.size());
+    unsigned char before = 0;
+    for (const char at : text) {
+        const auto c = static_cast<unsigned char>(at);
+        const bool latin = before == 0xC3 && c >= 0x80 && c <= 0x9E && c != 0x97;
+        out += static_cast<char>(latin ? c + 0x20 : std::tolower(c));
+        before = c;
+    }
     return out;
 }
 

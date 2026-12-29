@@ -33,8 +33,8 @@ ULTIMATE_STATE_DIR=$PWD/.x/two PORT=4310 METRICS_PORT=4319 bunx x dev --port 431
 
 | Path | Holds |
 |---|---|
-| `apps/web/site` | pages without a sign-in, no script; and `deck`, the one page after it |
-| `apps/web/app/deck` | the deck: what runs in the browser |
+| `apps/web/site` | pages without a sign-in; script only for the button that copies and hCaptcha's check |
+| `apps/web/app/deck` | the deck, the one page after the sign-in: what runs in the browser |
 | `apps/web/app/{auth,keys,relays,push}` | accounts, the signing keys, the list of relays and their tokens, messages |
 | `apps/web/app/pwa`, `app/assets` | what makes the deck open at once, also offline and in the middle of a release |
 | `apps/web/test` | what several tests share |

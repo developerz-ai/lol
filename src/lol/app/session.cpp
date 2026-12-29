@@ -346,7 +346,10 @@ std::expected<void, Error> Session::open_config() {
     }
     secret_env_.add(secret_env_names(providers_, config_.search));
     keys_ = std::make_unique<config::KeyResolver>(
-        env, config::shell_runner(guard_watch(guard_ ? &*guard_ : nullptr)));
+        env,
+        config::shell_runner(guard_watch(guard_ ? &*guard_ : nullptr),
+                             config::kKeyCommandTimeout,
+                             stop_commands_.get_token()));
     // Every key up front, so the scrubber knows them all before a byte reaches a log. Side by side
     // on the pool: three `!command` keys of a second each cost a second, not three.
     std::vector<std::future<std::expected<std::string, config::Error>>> resolving;
@@ -595,6 +598,7 @@ std::expected<void, Error> Session::open_net() {
                 .clock = clock_,
                 .gauge = gauge_,
                 .catalog = *catalog_,
+                .blocking = blocking_.get_executor(),
                 .listener = ledger_.get(),
                 .priced_only = launch_.run.max_cost_usd.has_value(),
                 .observer = &fanout_,

@@ -102,6 +102,11 @@ struct RouterDeps {
     std::function<boost::asio::awaitable<std::optional<Target>>(std::size_t nth)> fallback{};
 };
 
+// A 401 to `refused`, which was sent `key`: whether its provider has another one now, so that the
+// same try goes out again with that.
+using NewKey =
+    std::function<boost::asio::awaitable<bool>(const Target& refused, const std::string& key)>;
+
 // Cost of one call: what the server says it charged (Usage::cost_usd), else from per-million
 // prices; nullopt when the call used a token class (cache read or write) whose price is unknown.
 // Never of several calls summed: the size of the one prompt decides whether the list's long-prompt
@@ -128,9 +133,10 @@ public:
 
     // `request.model` is replaced by each target's model in turn, and its reasoning is sent only
     // to a target that reasons. An agent that once waited past kLongGap between calls gets hour
-    // long cache marks from then on (Request::cache_hour).
-    [[nodiscard]] boost::asio::awaitable<std::expected<Message, Error>> stream(Request request,
-                                                                               EventSink& sink);
+    // long cache marks from then on (Request::cache_hour). `new_key` (empty: never) is asked before
+    // a refused key counts as a failure.
+    [[nodiscard]] boost::asio::awaitable<std::expected<Message, Error>>
+    stream(Request request, EventSink& sink, NewKey new_key = {});
 
     // How many agents' call gaps the router keeps: those that called within kForgetAfter.
     [[nodiscard]] std::size_t remembered_agents() const;
@@ -148,7 +154,7 @@ private:
 
     // The calls of one turn, without the gap bookkeeping.
     [[nodiscard]] boost::asio::awaitable<std::expected<Message, Error>>
-    stream_targets(Request request, EventSink& sink);
+    stream_targets(Request request, EventSink& sink, NewKey new_key);
     // Whether this agent (session secret + name) ever waited past kLongGap between two calls.
     [[nodiscard]] bool waits_long(std::string_view agent);
     // `reply`: what came of the call made at `started`, nullptr for an error.

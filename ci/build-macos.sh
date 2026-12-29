@@ -2,7 +2,7 @@
 # Builds the release binary for macOS on Apple silicon, used by .github/workflows/release.yml.
 #   bin/setup && LOL_VERSION=0.1.0 sh ci/build-macos.sh
 # Output: build/dist-macos/lol, stripped and signed ad hoc, `lol --version` checked, and the binary
-# with its symbols in lol.debug. Needs Homebrew's llvm@22 (cmake/macos.cmake says why) and Xcode's
+# with its symbols in lol.debug. Needs Homebrew's llvm@22 (CMakeLists.txt says why) and Xcode's
 # command line tools. VCPKG_ROOT is bin/setup's clone unless it is set.
 set -eu
 : "${LOL_VERSION:?set LOL_VERSION to the release version, e.g. 0.1.0}"

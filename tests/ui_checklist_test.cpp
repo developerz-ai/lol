@@ -15,7 +15,6 @@ namespace {
 
 std::vector<CheckGroup> plan() {
     return {{.title = "orders API",
-             .landed = "#12 merged",
              .items = {{.text = "list orders with paging", .state = done},
                        {.text = "sort by date", .state = done}}},
             {.title = "chart page",

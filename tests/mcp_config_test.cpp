@@ -1,3 +1,4 @@
+#include "lol/os/places.hpp"
 #include "lol/tools/mcp/config.hpp"
 
 #include "support/tools_fakes.hpp"
@@ -348,7 +349,7 @@ TEST_CASE("mcp config: Cursor, Gemini and VS Code servers, each with its own var
     h.project(".gemini/settings.json",
               R"({"$schema": "x", "mcpServers": {"g": {"httpUrl": "https://g/mcp",
                   "headers": {"A": "Bearer $TOK", "B": "${TOK}"}}}})");
-    h.home(".config/Code/User/mcp.json",
+    h.home(lol::os::kVsCodeMcp,
            R"({"inputs": [{"id": "key"}], "servers": {
                  "v": {"type": "http", "url": "https://v/mcp", "headers": {"K": "${input:key}"}},
                  "w": {"type": "stdio", "command": "w"}}})");

@@ -167,7 +167,6 @@ struct CommandDef {
     std::string description;
     std::string argument_hint;
     std::string model;
-    std::string agent;
     std::string body;
     std::string path;
     Syntax syntax = Syntax::markdown;
@@ -175,8 +174,7 @@ struct CommandDef {
 };
 
 struct CommandCatalog {
-    std::vector<CommandDef> commands;
-    std::vector<CommandDef> shadowed; // lost a name clash; `/commands` lists them
+    std::vector<CommandDef> commands; // of two files with one name the first found
     std::vector<Listed> problems;     // unparseable files, with the reason
 
     [[nodiscard]] const CommandDef* find(std::string_view name) const;

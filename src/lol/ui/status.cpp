@@ -101,12 +101,14 @@ bool stands_still(const RunView& run) {
     return !run.resumes_at.empty() || !run.waits_for.empty();
 }
 
-// Why nothing runs beats what is left.
-std::string fuel_text(const RunView& run) {
-    if (!run.waits_for.empty()) {
-        return "⏸ waiting for " + run.waits_for;
+// Why nothing runs, in bold, beats what is left.
+std::string fuel_text(const RunView& run, const Style& style) {
+    if (!stands_still(run)) {
+        return run.fuel;
     }
-    return run.resumes_at.empty() ? run.fuel : "⏸ resumes " + run.resumes_at;
+    return style.paint(Tone::bold,
+                       run.waits_for.empty() ? "⏸ resumes " + run.resumes_at
+                                             : "⏸ waiting for " + run.waits_for);
 }
 
 void add(std::vector<Field>& fields, std::string text, int priority, Fact fact = Fact::own) {
@@ -174,7 +176,7 @@ std::string status_row(const RunView& run,
     }
     add(fields, cost_text(run.cost, false), 5, Fact::cost);
     if (stands_still(run)) {
-        add(fields, fuel_text(run), 0, Fact::fuel);
+        add(fields, fuel_text(run, style), 0, Fact::fuel);
     }
     std::erase_if(fields, [&](const Field& f) { return f.fact != Fact::own && is_told(f.fact); });
     if (run.compacting) {
@@ -206,7 +208,7 @@ MapRow map_row(const RunView& run, std::size_t width, const Style& style) {
     add(right, prs_text(run), 1, Fact::prs);
     add(right, show::tokens(run.tokens) + " tok", 0, Fact::tokens);
     add(right, cost_text(run.cost, true), 3, Fact::cost);
-    add(right, fuel_text(run), 2, Fact::fuel);
+    add(right, fuel_text(run, style), 2, Fact::fuel);
 
     for (const auto& [link, cells] : {std::pair{std::string_view{" ── "}, kBuildCells},
                                       std::pair{std::string_view{" ─ "}, kNarrowCells}}) {
@@ -274,7 +276,7 @@ std::string idle_line(const RunView& run, std::size_t width, const Style& style)
     add(fields, dim(tokens_text(run)), 0);
     add(fields, dim(cost_text(run.cost, false)), 2);
     if (stands_still(run)) {
-        add(fields, style.paint(Tone::bold, fuel_text(run)), 0);
+        add(fields, fuel_text(run, style), 0);
     }
     drop_to_fit(fields, width > 1 ? width - 1 : 0);
     auto line = " " + join(fields, style);

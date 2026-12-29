@@ -4,6 +4,7 @@
 #include "lol/guards/by_name.hpp"
 #include "lol/guards/git.hpp"
 #include "lol/guards/guards.hpp"
+#include "lol/guards/push.hpp"
 #include "lol/guards/shell.hpp"
 
 #include <algorithm>
@@ -101,43 +102,6 @@ CommitArgs commit_args(std::span<const std::string> args) {
         }
     }
     return out;
-}
-
-// What `git push` sends, as revisions; none for one that sends no commit.
-std::vector<std::string> pushed_revs(std::span<const std::string> args) {
-    static constexpr std::array<std::string_view, 5> kWithValue{
-        "-o", "--push-option", "--repo", "--receive-pack", "--exec"};
-    const std::vector<std::string> everything{"--branches", "--tags"};
-    std::vector<std::string> revs;
-    Words named; // the remote, then what to push
-    for (std::size_t k = 0; k < args.size(); ++k) {
-        const std::string_view a = args[k];
-        if (std::ranges::contains(kWithValue, a)) {
-            ++k;
-        } else if (a == "-d" || a == "--delete" || a == "-n" || a == "--dry-run") {
-            return {};
-        } else if (a == "--all" || a == "--branches" || a == "--mirror") {
-            return everything;
-        } else if (a == "--tags") {
-            revs.emplace_back(a);
-        } else if (!a.starts_with('-')) {
-            named.emplace_back(a);
-        }
-    }
-    if (named.size() < 2) {
-        revs.emplace_back("HEAD");
-    }
-    for (const std::string_view spec : named | std::views::drop(1)) {
-        const auto from = spec.substr(spec.starts_with('+') ? 1 : 0);
-        const auto rev = from.substr(0, from.find(':'));
-        if (rev.contains('*')) {
-            return everything;
-        }
-        if (!rev.empty() && rev != "tag") { // `:gone` deletes; `tag v1` is a word for refs/tags/
-            revs.emplace_back(rev);
-        }
-    }
-    return revs;
 }
 
 // `$G`, `"$@"`, `"$(which git)"`: what it names, only the shell knows.
@@ -464,7 +428,9 @@ GitStops git_stops(std::string_view command, const config::Scrubber* known) {
     return out;
 }
 
-GitAsk read_git(std::span<const std::string> words, const std::filesystem::path& cwd) {
+GitAsk read_git(std::span<const std::string> words,
+                const std::filesystem::path& cwd,
+                std::optional<std::string_view> push_config) {
     GitAsk out;
     const auto stop = stop_in(words, 0);
     const auto g = git_call(Words(stop.begin(), stop.end()), cwd);
@@ -473,13 +439,23 @@ GitAsk read_git(std::span<const std::string> words, const std::filesystem::path&
     }
     out.git.assign(stop.begin(), stop.end() - static_cast<std::ptrdiff_t>(g->args.size()) - 1);
     // These add words, or fill in theirs, that nobody sees here: paths, or what is pushed.
-    const bool added =
-        std::ranges::any_of(words.first(words.size() - stop.size()), [](const std::string& word) {
-            const auto name = basename(word);
-            return name == "xargs" || name == "find" || name == "parallel";
-        });
+    const auto before = words.first(words.size() - stop.size());
+    const auto filler = std::ranges::find_if(before, [](const std::string& word) {
+        const auto name = basename(word);
+        return name == "xargs" || name == "find" || name == "parallel";
+    });
+    const bool added = filler != before.end();
     if (g->sub == "push") {
-        out.revs = added ? Words{"--branches", "--tags"} : pushed_revs(g->args);
+        auto push = read_push(g->args);
+        out.asks_config = !push_config && push.asks_config();
+        if (push_config) {
+            push = as_configured(std::move(push), *push_config, g->dir);
+        }
+        out.revs = added ? Words{"--branches", "--tags"} : pushed_revs(push);
+        out.refusal = added ? unseen_refusal(push, basename(*filler)) : std::string();
+        if (out.refusal.empty()) {
+            out.refusal = push_refusal(push, g->dir);
+        }
         return out;
     }
     auto args = commit_args(g->args);

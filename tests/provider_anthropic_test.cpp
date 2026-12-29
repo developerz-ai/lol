@@ -211,8 +211,11 @@ TEST_CASE("a model lol picked goes only to hosts that keep nothing, where the ga
         request.deny_data_collection = true;
         endpoint.base_url = "https://llm.example.test"; // it may refuse a field it does not know
         CHECK(policy(dialect).empty());
-        endpoint.base_url = "https://openrouter.ai/api/v1";
-        CHECK(policy(dialect) == R"({"data_collection":"deny"})");
+        for (const auto* base :
+             {"https://openrouter.ai/api/v1", "https://eu.openrouter.ai/api/v1"}) {
+            endpoint.base_url = base;
+            CHECK(policy(dialect) == R"({"data_collection":"deny"})");
+        }
         request.deny_data_collection = false; // a model the user named: their terms, their choice
         CHECK(policy(dialect).empty());
     }

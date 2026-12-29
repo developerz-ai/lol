@@ -16,7 +16,7 @@ const PROBE = [
   '',
 ].join('\n');
 
-/** Where Homebrew puts LLVM, the only compiler lol is built with on macOS (cmake/macos.cmake): not
+/** Where Homebrew puts LLVM, the only compiler lol is built with on macOS (CMakeLists.txt): not
  * on PATH. */
 export const BREW_LLVM = ['/opt/homebrew/opt/llvm@22/bin', '/opt/homebrew/opt/llvm/bin'] as const;
 

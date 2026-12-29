@@ -419,10 +419,7 @@ bool names_agent_scratch(std::string_view line) {
 
 } // namespace
 
-namespace {
-
-std::optional<std::string>
-scan_text(std::string_view text, const config::Scrubber* known, bool paths_too) {
+std::optional<std::string> scan_public_text(std::string_view text, const config::Scrubber* known) {
     // A home dir with a real user name. The accounts of CI, cloud and container images (a
     // Dockerfile's WORKDIR under /home) are nobody's, and docs have their placeholders.
     static constexpr std::array<std::string_view, 20> kPlaceholder{
@@ -456,9 +453,6 @@ scan_text(std::string_view text, const config::Scrubber* known, bool paths_too) 
             }
             pem = PemHeader{.line = n};
         }
-        if (!paths_too) {
-            continue;
-        }
         std::size_t at = 0;
         for (auto name = next_home(l, at); !name.empty(); name = next_home(l, at)) {
             const bool deeper = at + 1 < l.size() && l[at] == '/' &&
@@ -477,16 +471,6 @@ scan_text(std::string_view text, const config::Scrubber* known, bool paths_too) 
         }
     }
     return std::nullopt;
-}
-
-} // namespace
-
-std::optional<std::string> scan_public_text(std::string_view text, const config::Scrubber* known) {
-    return scan_text(text, known, true);
-}
-
-std::optional<std::string> scan_secrets(std::string_view text, const config::Scrubber* known) {
-    return scan_text(text, known, false);
 }
 
 } // namespace lol::guards

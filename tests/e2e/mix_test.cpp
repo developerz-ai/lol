@@ -170,6 +170,25 @@ TEST_CASE("e2e: planning with my claude, work with the other router's openrouter
     CHECK(repl.quit());
 }
 
+TEST_CASE("e2e: /model names the planner when only that role runs elsewhere", "[e2e]") {
+    ScriptedModel model{"claude-e2e-one"};
+    model.also_lists("claude-e2e-two");
+    model.main({{Call{"p0", "set_models", R"({"role":"plan","model":"e2e two","until":"exit"})"}},
+                {Say{"PLANNER-MOVED"}}});
+    Repl repl{model};
+    repl.start();
+    repl.type("e2e two plans until I leave");
+    REQUIRE(repl.shows("PLANNER-MOVED"));
+    REQUIRE(repl.shows("\x1b]2;✓ lol"));
+    repl.mark();
+    repl.type("/model");
+    REQUIRE(repl.shows("claude-e2e-two"));
+    repl.esc();
+    // Failure first: it said that every role runs on claude-e2e-one.
+    CHECK(repl.shows("staff: main claude-e2e-one · plan claude-e2e-two"));
+    CHECK(repl.quit());
+}
+
 TEST_CASE("e2e: -m <name> and a file's model: stay in the profile in use", "[e2e]") {
     // Failure first: with `lol use work`, `lol -m <a name both have>` ran on the first router of
     // the config; and a role file that says `model: sonnet` sent its work to the other's Claude.

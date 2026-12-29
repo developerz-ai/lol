@@ -35,8 +35,8 @@ A piece of your ssh config works too. The relay signs in with an SSH key it made
 
 | Step | Does |
 |---|---|
-| Tools | installs what is missing of tmux, git, curl, ripgrep and gh |
-| Memory | a swap file of 2 to 8 GB where there is no swap, and earlyoom, which ends the program that eats the memory before the server hangs |
+| Tools | installs what is missing of tmux, git, curl, ripgrep, gh and what they need |
+| Memory | a swap file of 1 to 8 GB where there is no swap, and earlyoom, which ends the program that eats the memory before the server hangs |
 | lol | installs it, and keeps it up to date: it looks once a day |
 | Providers | writes your providers into `~/.lol/config.toml`, between two marks. What you wrote there yourself stays, and wins over an entry of the same name from here |
 | GitHub | signs `gh` in: as on another server of yours, or with a code you type at GitHub |
@@ -74,7 +74,7 @@ Pictures, PDFs, Word files, 3D models, video and sound open in the window, and s
 | `.ipynb` | the notebook with its outputs. Nothing in it is run |
 | `.ttf` `.otf` `.woff` `.woff2` | the font, with a field for your own words |
 
-A very large file shows its first part and says so. **Rendered | Source** switches a file that is text as well: Markdown, SVG, CSV, a notebook. Every file can be downloaded.
+A very large file shows its first part and says so. **Rendered | Source** switches a file that is text as well: Markdown, SVG, CSV, a notebook. A file that is not shown as plain text can be downloaded, up to 512 MB.
 
 **Go to file**, or `Alt+Shift+O`, finds a file by part of its name; `name:42` goes to the line. The window comes back as you left it, for each terminal.
 
@@ -101,7 +101,7 @@ Going to a terminal on another server and back is at once: the last six you left
 | F | the files of this folder |
 | O | go to a file by its name |
 
-These work inside a terminal too, where every other key is the shell's. Outside of one, `?` shows all keys. The layout is there again after a reload, in the same browser only.
+These work inside a terminal too, as do `Ctrl+K` (`Cmd+K` on a Mac) to find a task or a server and `Alt+1` to `Alt+9` for the first nine; nearly every other key is the shell's. Outside of one, `?` shows all keys. The layout is there again after a reload, in the same browser only.
 
 ## On the phone
 **Switch** at the bottom opens the same list as the sidebar, with the one you are looking at marked: tap a row to go there. On the page of a task or a terminal, tap its name at the top. A yellow number beside the name says how many others wait for you. The field on top of the list searches tasks, servers and folders. Terminals that stand side by side are tabs.
@@ -112,7 +112,7 @@ Open the page and add it to the home screen. Where you start a task, or in Setti
 | When | It |
 |---|---|
 | a disk is over 80 % full | tells you, and shows what can go and how much that is |
-| a disk is over 90 % full | says so on top. The button frees the caches of apt, npm, Bun, pnpm, pip, uv, cargo, Go and ccache, Docker's build cache unused for a week and images without a name, older test browsers, old system logs and crash dumps. Nothing goes before you press it, and never a file of a repository, a volume or an image with a name |
+| a disk is over 90 % full | says so on top. The button frees the caches of apt, npm, Yarn, Bun, pnpm, pip, uv, cargo, Go and ccache, Docker's build cache unused for a week and images without a name, older test browsers, old system logs and crash dumps. Nothing goes before you press it, and never a file of a repository, a volume or an image with a name |
 | memory or load stays high | tells you |
 | memory runs out | ends the task that took it, not the server, and says which program that was and when. One that reached a limit of its own is told as that: the server is not full then |
 | the server restarts | starts unfinished tasks again, at most three times a day each, and opens your terminals again in the folders they were in. The programs that ran in them are not started again |
@@ -143,7 +143,7 @@ The relay leaves no program of its own running there. To take everything away, c
 
 | Delete | It is |
 |---|---|
-| `~/.lol/web` | a folder for each task, deleted by itself a week after you close the task |
+| `~/.lol/web` | a folder for each task. Those closed for a week go when you close the next one |
 | the lines between `# >>> lol on the web >>>` and `# <<< lol on the web <<<` in `~/.lol/config.toml` | your providers. The file as it was before is `~/.lol/config.toml.before-web` |
 | the line that ends in ` lol` in `~/.ssh/authorized_keys` | the relay's key, when you added the server with a password |
 | the swap file, `sudo swapoff -a` first, with its line in `/etc/fstab` that names it, and `/etc/default/earlyoom` | from the Memory step |

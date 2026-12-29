@@ -445,9 +445,27 @@ asio::awaitable<GitStop::Answer> GitStop::answer(std::filesystem::path at) {
     env.emplace_back("LC_ALL=C");
     env.emplace_back("GIT_OPTIONAL_LOCKS=0");
     words.erase(words.begin(), words.begin() + kNames.size() + 1);
-    const auto ask = guards::read_git(words, cwd);
+    auto ask = guards::read_git(words, cwd);
     if (ask.git.empty()) {
         co_return go; // `git log commit`
+    }
+    if (ask.asks_config) {
+        auto argv =
+            git_with(ask, {"config", "-z", "--get-regexp", std::string(guards::kPushConfig)});
+        std::string rows; // none of them, and git exits with 1
+        const auto read =
+            co_await run_git(std::move(argv), cwd, env, [&rows](std::string_view chunk) {
+                rows += chunk;
+                return true;
+            });
+        if (!read) {
+            co_return stop(std::format(
+                "not pushed: lol could not read which branches it sends ({}).", read.error()));
+        }
+        ask = guards::read_git(words, cwd, rows);
+    }
+    if (!ask.refusal.empty()) {
+        co_return stop(ask.refusal);
     }
     if (ask.scope == guards::CommitScope::none) {
         auto why = co_await read_push(ask, cwd, env);
@@ -502,7 +520,8 @@ asio::awaitable<std::string> GitStop::read_commit(const guards::GitAsk& ask,
     // HEAD in either, a superset of what is committed.
     std::vector<std::vector<std::string>> diffs{{"diff", "--cached"}};
     if (ask.scope == guards::CommitScope::all) {
-        diffs.push_back({"diff"});
+        // Not to lock the index, which `git diff` does whatever GIT_OPTIONAL_LOCKS says.
+        diffs.push_back({"-c", "diff.autoRefreshIndex=false", "diff"});
     }
     for (auto& args : diffs) {
         std::ranges::copy(kPlainDiff, std::back_inserter(args));

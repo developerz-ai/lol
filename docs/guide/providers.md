@@ -45,7 +45,7 @@ How much of a plan's window is used, and what your key used today, comes from a 
 | What happened | What lol does |
 |---|---|
 | one account reached its limit | nothing: the router takes another one |
-| every account that serves the model reached its limit | the run waits and goes on by itself, and says for what: `⏸ work.router/glm-5.4 is out of fuel until 13:18: team plan`. Only a worker had it: after an hour the work goes to another model |
+| every account that serves the model reached its limit | the run waits and goes on by itself, and says for what: `⏸ work.router/glm-5.4 is out of fuel until 13:18: team plan`. A worker waits only for a limit that ends within the hour; else its work goes to another model at once |
 | one account needs a login | `/usage` says so, the others go on |
 | no account is left without a login | the run ends with the router's message, which says where to log in. `lol -c` goes on after that |
 
@@ -62,7 +62,7 @@ How much of a plan's window is used, and what your key used today, comes from a 
 ```bash
 export OPENROUTER_API_KEY=…
 ```
-That is all: it becomes the provider `env.openrouter`, and `openrouter/<id>` names its models in `/model` and `-m`. Or `lol init`, preset 1. lol asks OpenRouter to route only to hosts that accept tools and every parameter sent, and marks Claude models for caching. Free models work too; when their daily limit is reached, the run waits for the next day. `/usage` shows what is left of the key's credit limit, if you gave it one: ` account  openrouter · $41.70 of $50 left`.
+That is all: it becomes the provider `env.openrouter`, and `openrouter/<id>` names its models in `/model` and `-m`. Or `lol init`, preset 1. lol asks OpenRouter to route only to hosts that accept tools and every parameter sent, and marks Claude and Qwen models for caching. Free models work too; when their daily limit is reached, the run waits for the next day. `/usage` shows what is left of the key's credit limit, if you gave it one: ` account  openrouter · $41.70 of $50 left`.
 
 An open model has many hosts at OpenRouter, some ten times as expensive as others. lol asks for the cheapest. For another choice, say so in `~/.lol/config.toml`:
 ```toml

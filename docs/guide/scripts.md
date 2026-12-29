@@ -14,7 +14,7 @@ What you pipe in becomes part of the task:
 ```bash
 git diff | lol -p "review this, change nothing"
 ```
-Text that is not UTF-8 (a Latin-1 file, an old terminal) is made so, each bad byte replaced by `�`, and stderr says so. If nothing is piped in, add `</dev/null`. lol reads stdin to its end: in a `while read` loop it would take the rest of the list into its task, and some CI systems never close it. After 3 seconds it tells you what it is waiting for:
+Text that is not UTF-8 (a Latin-1 file, an old terminal) is made so, each bad byte replaced by `�`, and stderr says so. More than 8 MB is refused: save it to a file and name that in the task. If nothing is piped in, add `</dev/null`. lol reads stdin to its end: in a `while read` loop it would take the rest of the list into its task, and some CI systems never close it. After 3 seconds it tells you what it is waiting for:
 ```
 lol: waiting for stdin to close (its text is part of the prompt); if nothing is piped in, start lol with </dev/null
 ```
@@ -39,7 +39,7 @@ lol: done · 26s · $0.12 · 104k tok
 |---|---|
 | 0 | done: the judge accepted the report. The task is finished or the question answered, or the report says why nothing had to change |
 | 1 | stopped, the report says why |
-| 2 | setup or provider problem: no key, a refused key, wrong model name, a provider that never answered; or a wrong argument, with the usage line |
+| 2 | setup or provider problem: no key, a refused key, wrong model name, a provider that never answered; or a wrong argument |
 | 3 | `--max-cost` or `--max-turns` reached |
 | 4 | needs input: it stopped to ask, the questions are on stdout |
 | 141 | whoever read stdout went away (`lol -p … \| head -1`): the run ends quietly |
@@ -74,13 +74,11 @@ Needs input: lol stopped to ask.
    why: the deploy job differs
 Answer and go on: lol -p --resume=id:13 -- '<answers>'
 lol: stopped · 4s · $0.04 · 8.3k tok
-lol: stopped to ask: the questions are on stdout
-next: lol -p --resume=id:13 -- '<answers>'
 $ echo $?
 4
 $ lol -p --resume=id:13 -- 'GitHub Pages' </dev/null
 ```
-The last command goes on with the same run, your answers in its context. Take the one lol printed: `lol -c` goes on with the newest session, which can be another one by then. Keep the answers in single quotes: inside double quotes your shell would run a `$(…)` or a backtick in them. With `--json` the questions come as an `ask` event before `done`.
+The last command goes on with the same run, your answers in its context. When stdout is a file or a pipe, stderr ends with that command too, as `next:`. Take the one lol printed: `lol -c` goes on with the newest session, which can be another one by then. Keep the answers in single quotes: inside double quotes your shell would run a `$(…)` or a backtick in them. With `--json` the questions come as an `ask` event before `done`.
 
 What the run had already done stands under the questions, in the report of the `done` event too: its commits, and the files it changed without committing them. Files that only you changed are not named.
 ```

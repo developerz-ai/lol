@@ -76,6 +76,22 @@ TEST_CASE("e2e: a git that hangs holds the first request, not the prompt", "[e2e
     CHECK(repl.quit());
 }
 
+TEST_CASE("e2e: a lol that leaves while git holds the index leaves no lock", "[e2e]") {
+    // A lock as git's own: gone when it is asked to end, there for good after a KILL. Then the
+    // user's next commit fails: "Another git process seems to be running".
+    Repl repl{answers(1)};
+    const auto lock = repl.root() / ".git" / "index.lock";
+    const HeldGit git{repl.world(),
+                      kStatus,
+                      "trap 'rm -f .git/index.lock; exit 143' TERM; touch .git/index.lock; "
+                      "sleep 60 & wait; :"};
+    git.release();
+    repl.start();
+    REQUIRE(within(60s, [&] { return std::filesystem::exists(lock); }));
+    CHECK(repl.quit());
+    CHECK_FALSE(std::filesystem::exists(lock));
+}
+
 TEST_CASE("e2e: Esc while the first request waits for git pauses at once and keeps the goal",
           "[e2e]") {
     Repl repl{answers(2)};

@@ -6,8 +6,8 @@ Small on purpose. If it needs a manual, it's wrong.
 ```
 lol                         REPL in this dir (resumes nothing; new session)
 lol "why is it slow?"       REPL, first line sent: a message, or a command (`"/goal …"`)
-lol -p "…"                  headless: a goal, run to done (as /goal), print the final report, exit 0/1
-lol -c                      continue the last session in this dir
+lol -p "…"                  headless: a goal, run to done (as /goal), print the final report (§ Exit codes)
+lol -c                      continue the last session of this repo (outside one: of this dir) that no other lol has open
 lol -r [n]                   resume a session kept here (the week's, then the latest 4; a number after -r is always an index); no number: the only one opens directly, several open the picker (with -p, several exit 2 and list them); same as /resume
 lol --resume=id:<n>          resume exactly session <n>, whatever ran since: how a stopped run names itself
 lol -m <ref>                model for this run: alias | profile/provider/model  (see 02)
@@ -43,7 +43,7 @@ A line without a command is a message: lol answers it, or does what it says, and
 | `/init [idea]` | set up a repo for agents: new or existing ([04](04-commands.md)) |
 | `/resume [n]` | back into a session kept here (the week's, then the latest 4); an unfinished `/goal` or `/feature` goes on by itself ([04](04-commands.md)) |
 | `/model [ref]` | pick whose accounts (of every profile), then the model; typing searches every model (or name one: `/model opus`); becomes the persistent default for main; the other roles are staffed around it unless `LOL_AUTO_STAFF=0` ([04](04-commands.md)) |
-| `/effort [level]` | how much main and the workers think, also in the run in flight: `off`, `low`, `medium`, `high`, or `auto` for lol's own pick; alone a slider; until lol exits ([04](04-commands.md)) |
+| `/effort [level]` | how much main and the workers think, also in the run in flight: `off`, a level the model has (`low` to `max`), or `auto` for lol's own pick; alone a slider; until lol exits ([04](04-commands.md)) |
 | `/<name>` | any command found in the repo's `.claude/commands`, `.opencode/command`, skills |
 
 Housekeeping, not features: `/exit` (also as the first prompt: `lol "/exit"` quits as the line editor does), `/clear` (also `/reset` and `/new`, as other CLIs call it, unless the repo has a command of that name), `/compact` (now; refused once `--max-cost` is spent), `/autocompact [N% | auto | off]` (sets the threshold, persisted; `auto` = the default rule in [03](03-agent-loop.md): 70 % of a window over 500k tokens, else when full; alone a slider that says for each step at how many tokens that is), `/usage`, `/status` (progress pulse now; with no run working, what lol knows, without a model call), `/mcp` (list servers + state), `/bug [what went wrong]` (§ Bug reports). Tab completes all of them, and the words `/effort` and `/autocompact` take; `/help`, or `/` alone, lists every command with what it does: lol's own by what they are for (work, model, session), then the project's commands and the skills with the first sentence of their description, then the keys. lol answers these itself, also while a run works: none is ever sent to a model. `/clear`, `/resume`, `/compact`, `/autocompact` and `/model` need the session to themselves, so during a run they say so and change nothing. `/clear` starts a new session; the old one stays in `/resume`. Leaving a session (`/clear`, `/resume`, `/exit`) ends its background commands and subagents. What you type while lol starts is its first input: a line you ended with Enter is sent, the rest waits on the prompt. A line still queued at `/exit` is stored with the session, and the model reads it when `lol -c` goes on; a queued command is named and dropped. `--max-cost` covers the whole lol, across both.
@@ -56,9 +56,10 @@ Housekeeping, not features: `/exit` (also as the first prompt: `lol "/exit"` qui
 | Enter while the agent runs | **queues** the message; delivered at the next tool boundary ([06](06-worktrees-and-queues.md)) |
 | ↑ / ↓ | on an empty prompt ↑ takes back a message that still waits; else ↑ in the first row walks to the older lines you entered, those of earlier sessions in this repository too, ↓ in the last one back to your draft, and Esc goes there at once. Inside a text of several rows they move the cursor ([10](10-ui.md) § Implementation) |
 | Ctrl-R | search the lines you entered |
-| Esc | stop the current step. A plain line ends there, and your next one is the next message. A run (`/goal`, `/feature`, …) is **paused**: goal, done-when list and the judge's gaps stay. Nothing goes to a model until you type. The next plain line continues the run: the agent sees "interrupted by user" and your line, and replans. A line already queued is taken at once. A command that starts a run (`/goal`, `/feature`, `/planx`, `/init`, `/<name>`) replaces the paused one. With no run working, Esc stops the subagents a failed one left behind and pauses that run, and it ends a `/compact` |
+| Esc | with text typed: clears it. Else stops the current step. A plain line ends there, and your next one is the next message. A run (`/goal`, `/feature`, …) is **paused**: goal, done-when list and the judge's gaps stay. Nothing goes to a model until you type. The next plain line continues the run: the agent is told that you interrupted it, and your line. A line already queued is taken at once. A command that starts a run (`/goal`, `/feature`, `/planx`, `/init`, `/<name>`) replaces the paused one. With no run working, Esc stops the subagents a failed one left behind and pauses that run, and it ends a `/compact` |
 | Ctrl-C | with text typed: clears it. On an empty prompt: interrupts a working run like Esc, and a second press within 2 s quits (the session is saved continuously) |
 | Ctrl-D | on an empty prompt: quit |
+| Ctrl-O, Ctrl-T, Ctrl-S | the last tool calls, all agents, a progress pulse ([10](10-ui.md)) |
 | `@path` | attach a file (relative to the repo root); the path ends at a space, and Tab offers no name with one; anything that is no file there stays a plain word |
 | `@<agent> text` | message one running subagent directly (e.g. `@worker:src/net use the pool`) |
 | `!cmd` | run a shell command and show its output; the model sees it (up to 16 KiB) with whatever it reads next. No model call by itself. One at a time; Esc stops it (TERM, then KILL after 2 s), and a forgotten one ends after 24 h. It is over when the command is: what it left in the background (`server &`) ends with it. It has no terminal: one that asks for a password (`sudo`) fails at once |
@@ -92,7 +93,7 @@ lol init
   add another provider? [y/N] > y
   …
   default model [claude-opus-5-5] >
-  ✓ saved ~/.lol/config.toml (0600) — run `lol` in any repo
+  ✓ saved /home/me/.lol/config.toml (0600) — run `lol` in any repo
 ```
 - Presets fill the URL and the name, and say where a key is made: the first thing typed after the pick is the key, never a name that a pasted key would become. A name is asked first only where the preset's is taken (a second account), with a free one as the default, and for a URL of one's own, after the URL. `other` takes any OpenAI- or Anthropic-compatible URL, and a router there signs you in as below. A provider is picked by its number or its name. Each key is checked live before saving, by `/v1/models`, and at OpenRouter, which lists its models to anybody, by its account; a bad one says why and asks again. When the URL or the network is what failed, init says so and asks for the URL again, not for one key after the other; Enter keeps what was typed, the key only for the same server.
 - Re-run `lol init` any time to add, replace or remove providers (it shows what exists first).
@@ -109,12 +110,12 @@ lol connect router.example.com work
   the page shows the code WDJB-MJHT · valid for 10 min · waiting…
   signed in · the key works until 25 Mar 2027
   ✓ work.router: 214 models (claude-opus-5-5, glm-5.4, kimi-k3, …)
-  ✓ saved ~/.lol/config.toml (0600) — run `lol` in any repo
+  ✓ saved /home/me/.lol/config.toml (0600) — run `lol` in any repo
   start on it: lol use work · or mix it in: "workers gpt from work"
 ```
 - The provider is `<profile>.router` (`work.router`), or that of a preset at its address (`work.zai`); a dotted profile is the full name; without one the host names it, as in `lol init <url>`. In that profile the same address gets the new key in place of the old one. Its name at another address → exit 2 before any sign-in, and the way out: another profile.
 - The default model stays. Where there is none, or its provider is gone, it becomes the strongest coding model of the new list, and lol says which.
-- The browser is opened where there may be one: stdin is a terminal, no `SSH_CONNECTION`, on Linux a `DISPLAY` or `WAYLAND_DISPLAY`, and `xdg-open` (macOS: `open`). Else the first line says `sign in to let lol in, in any browser:`.
+- The browser is opened where there may be one: stdin is a terminal, no `SSH_CONNECTION` or `SSH_TTY`, on Linux a `DISPLAY` or `WAYLAND_DISPLAY`, and `xdg-open` (macOS: `open`). Else the first line says `sign in to let lol in, in any browser:`.
 - It asks only what it cannot know: the key where there is no sign-in, and which provider when several are at that address and no profile is given.
 
 **`lol init <url>`** does the same and asks more ([decision 026](../decisions/026-init-url.md)): the name of a new provider and the default model. For both:
@@ -125,10 +126,11 @@ lol connect router.example.com work
 - Without a terminal it takes what Enter would take, so signing in needs none. If a key has to be typed, or a provider picked, it says so and exits 1. `nohup` works: a signal lol was started to ignore stays ignored.
 - What another lol saved while this one asked or waited is kept, by the menu too: only what this run added, replaced or deleted is changed. A new provider whose name was taken meanwhile gets a number, and init says so.
 
-No provider at all → `lol` in a terminal, with no `config.toml` yet, runs `lol init` and goes on into the REPL; called off, it exits as `lol init` does. `lol -p`, `lol models` and a `config.toml` without a provider print `no provider configured` and the fix, `export OPENROUTER_API_KEY=… (or ANTHROPIC_API_KEY, OPENAI_API_KEY, ZAI_API_KEY), or run: lol init`, and exit 2. With one: straight into the REPL.
+No provider at all → `lol` in a terminal, with no `config.toml` yet, runs `lol init` and goes on into the REPL; called off, it exits as `lol init` does. `lol -p`, `lol models`, `lol use` and a `config.toml` without a provider print `no provider configured` and the fix, `export OPENROUTER_API_KEY=… (or ANTHROPIC_API_KEY, OPENAI_API_KEY, ZAI_API_KEY), or run: lol init`, and exit 2. With one: straight into the REPL.
 
 **A provider that does not answer** ends the start with exit 2, why, and one `fix:` line for the cause (`app/provider_fix.cpp`): a missing or refused key gets `lol connect <its url> <its profile>`, beside the `export` where it is a variable, a URL that is no API says what the URL must be, no connection names the proxy lol went through, the local server to start or a `curl` that shows more, and a provider that is down is not blamed on the setup. In the middle of a run, a refusal (no credit, an unknown model) is followed by the command that goes on with the same run on another model. A mistyped model name gets the listed one it is nearest to. Without `git` lol works and says once what it cannot do.
- A repo with no instruction files works as-is; the banner suggests `/init` once.
+
+A repo with no instruction files works as-is; the banner suggests `/init` once.
 
 ## Bug reports
 `/bug [what went wrong]` in the REPL; `lol bug [text]` when lol crashed or does not start. Both write one Markdown file, `~/.lol/reports/bug-<time>.md` (0600), and print its path and a link to the bug issue form with the title, your text and the version (lol, arch, distro) filled in. The REPL shows the form's plain link, which fits one row; the file starts with the filled one. You look through the file, attach it and submit: **issues are public, and lol sends nothing itself** ([decision 011](../decisions/011-bug-report.md)).
@@ -137,9 +139,9 @@ No provider at all → `lol` in a terminal, with no `config.toml` yet, runs `lol
 |---|---|
 | your text | as you wrote it, without keys, and `~` for your home directory |
 | lol, system | version, distro, kernel version, arch, libc; terminal type and size; git and gh versions |
-| setup | whether `config.toml` and `lol.db` can be read, and how many providers there are |
+| setup | whether `config.toml` and `lol.db` can be read, how many providers there are, and how many keys cannot be read |
 | models | per role: the model id and the API format. Never the provider's name, URL or host; a part of an id that is no known model word is `…` |
-| the last session here, and one whose run was cut off | how its last run ended, exit code where the ending tells it; across the session: turns, tokens, the last 50 tool calls: name, ok or error, for `bash` the exit code and duration |
+| the last session here, and one whose run was cut off | how its last run ended, exit code where the ending tells it, and when it was last active; across the session: turns, tokens, the last 50 tool calls: name, ok or error, for `bash` the exit code and duration |
 | the last error, the last 200 log lines | lines lol is known to write; what was filled in only when it is a number or a known error text, else `…` |
 
 Never: prompts, model text, file contents, command lines or their output, names of repos, branches or people, paths, environment values. There is no option that adds the conversation. Your text is the one free part: a key in it is taken out when lol can read that key now (a `!command` key gets 3 s).

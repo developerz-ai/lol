@@ -31,7 +31,7 @@ pick_cxx() {
         return
     fi
     local candidates="g++-14 g++-15 g++-16 clang++-22 clang++-21 clang++-20 clang++-19 g++ clang++"
-    # macOS: Homebrew's LLVM and no other (cmake/macos.cmake). It is not on PATH.
+    # macOS: Homebrew's LLVM and no other (CMakeLists.txt). It is not on PATH.
     if [[ $OSTYPE == darwin* ]]; then
         candidates="/opt/homebrew/opt/llvm@22/bin/clang++ /opt/homebrew/opt/llvm/bin/clang++"
     fi

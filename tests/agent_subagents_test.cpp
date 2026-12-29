@@ -3,9 +3,15 @@
 #include "lol/agent/files.hpp"
 #include "lol/agent/subagents.hpp"
 #include "lol/agent/tree_audit.hpp"
+#include "lol/app/toolbox.hpp"
+#include "lol/tools/builtin.hpp"
+#include "lol/tools/mcp/gateway.hpp"
+#include "lol/tools/mcp/manager.hpp"
 #include "lol/tools/workers.hpp"
 
 #include "support/agent_fakes.hpp"
+#include "support/tools_fakes.hpp"
+#include "support/tools_mcp_fakes.hpp"
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -96,8 +102,9 @@ struct Hive_ {
                      resolver,
                      [](const Staff&, bool) { return std::expected<void, std::string>{}; }};
     std::size_t width = kDefaultWidth;
-    Model* model = nullptr; // the members' model; null = provider
-    Shell* git = nullptr;   // the members' shell; null = shell
+    Model* model = nullptr;        // the members' model; null = provider
+    Shell* git = nullptr;          // the members' shell; null = shell
+    Toolbox* main_tools = nullptr; // null = tools
     Toolbox* read_only_tools = nullptr;
     std::function<std::optional<imports::RoleCatalog>()> fresh_roles;
 
@@ -117,7 +124,7 @@ struct Hive_ {
         setup.fresh_roles = fresh_roles;
         return Hive::create(ex,
                             HiveDeps{model != nullptr ? *model : provider,
-                                     tools,
+                                     main_tools != nullptr ? *main_tools : tools,
                                      observer,
                                      git != nullptr ? *git : shell,
                                      post,
@@ -871,8 +878,106 @@ TEST_CASE("task: a worker with no files is offered no edits; an explorer may own
     // The explorer writes its findings to its one file, and its name is its topic.
     CHECK(std::ranges::find(reqs[1].tools, "write") != reqs[1].tools.end());
     CHECK(std::ranges::find(reqs[1].tools, "pr_write") == reqs[1].tools.end());
+    // Failure first: the file brought it a shell, which can write anywhere.
+    CHECK(std::ranges::find(reqs[1].tools, "bash") == reqs[1].tools.end());
     CHECK(reqs[1].system.contains("FILES=docs/plans/x/04-auth.md only: your report file"));
     CHECK(names.contains("|agent explore:auth"));
+}
+
+namespace {
+
+// One tier of lol's own tools and the user's MCP servers, as a session builds it.
+struct TierBox {
+    lol::tools::Registry registry;
+    lol::tools::LocalExecutor executor{registry};
+    lol::app::RegistryToolbox box;
+
+    TierBox(lol::test::ToolHarness& harness,
+            lol::tools::mcp::Manager& servers,
+            Hive_& h,
+            lol::tools::Tier tier)
+        : box(registry,
+              executor,
+              harness.services,
+              {.repo_root = h.dir.path(),
+               .scratch_dir = h.dir.path() / "tmp/lol",
+               .session_id = "s"}) {
+        REQUIRE(lol::tools::register_builtins(registry, {.forge = true, .tier = tier}));
+        REQUIRE(registry.add(lol::tools::mcp::gateway_tool(servers, tier)));
+        box.set_ownership(h.ownership);
+    }
+};
+
+lol::provider::ToolCall mcp_call(std::string id, std::string_view tool) {
+    return call(
+        std::move(id),
+        "mcp",
+        {{"action", "call"}, {"server", "fake"}, {"tool", tool}, {"args", {{"text", "a word"}}}});
+}
+
+} // namespace
+
+TEST_CASE("task: a report file brings a read-only agent `edit` and `write` for it, nothing else",
+          "[agent][subagents][concurrency]") {
+    if (lol::test::python3().empty()) {
+        SKIP("python3 not installed");
+    }
+    lol::test::ToolHarness harness;
+    lol::tools::mcp::Manager servers{harness.io.get_executor(),
+                                     {.cwd = std::filesystem::current_path(), .stdio = {}},
+                                     nullptr,
+                                     nullptr};
+    servers.reconcile({lol::test::fake_stdio("fake")});
+    Hive_ h;
+    TierBox all(harness, servers, h, lol::tools::Tier::main);
+    TierBox reading(harness, servers, h, lol::tools::Tier::read_only);
+    h.main_tools = &all.box;
+    h.read_only_tools = &reading.box;
+    h.dir.write("docs/plans/x/04-auth.md", "# Auth\nfindings: none yet\n");
+
+    h.provider.push(say("Status: done")); // the one without a file
+    h.provider.push(calls({mcp_call("1", "fail")}));
+    h.provider.push(calls({mcp_call("2", "echo")}));
+    boost::json::array inside;
+    inside.push_back(boost::json::object{{"tool", "mcp"}, {"args", mcp_call("3", "fail").args}});
+    h.provider.push(calls({call("3", "batch", {{"calls", std::move(inside)}})}));
+    h.provider.push(calls({call("4", "read", {{"path", "docs/plans/x/04-auth.md"}})}));
+    h.provider.push(calls(
+        {call("5",
+              "write",
+              {{"path", "docs/plans/x/04-auth.md"}, {"content", "# Auth\nfindings: one\n"}})}));
+    h.provider.push(calls({call("6", "write", {{"path", "src/a.cpp"}, {"content", "int a;\n"}})}));
+    h.provider.push(say("Status: done"));
+    lol::test::run(harness.io, [](std::shared_ptr<Hive> hive) -> asio::awaitable<void> {
+        co_await task(hive, {{"role", "explore"}, {"prompt", "map the auth flow"}});
+        co_await task(hive,
+                      {{"role", "explore"},
+                       {"prompt", "map the auth flow"},
+                       {"files_owned", boost::json::array{"docs/plans/x/04-auth.md"}}});
+        co_await hive->shutdown();
+    }(h.make(harness.io.get_executor())));
+    lol::test::run(harness.io, servers.shutdown());
+
+    const auto reqs = h.provider.requests();
+    REQUIRE(reqs.size() == 8);
+    auto expected = reqs[0].tools;
+    expected.insert(expected.end(), {"edit", "write"});
+    std::ranges::sort(expected);
+    auto offered = reqs[1].tools;
+    std::ranges::sort(offered);
+    CHECK(offered == expected);
+
+    // Failure first: with the file, a tool that may act ran on the user's server.
+    const std::string_view refused = "is not marked read-only (readOnlyHint), and this agent may "
+                                     "only read: report it to the main agent to run";
+    CHECK(last_text(reqs[2]).contains(refused));
+    CHECK(last_text(reqs[3]).contains("a word"));
+    CHECK(last_text(reqs[4]).contains(refused)); // nor inside a batch
+    // What it read counts for what it writes: both go by one record.
+    INFO(last_text(reqs[6]));
+    CHECK(h.dir.read("docs/plans/x/04-auth.md") == "# Auth\nfindings: one\n");
+    CHECK(last_text(reqs[7]).contains("src/a.cpp is owned by main"));
+    CHECK_FALSE(std::filesystem::exists(h.dir.path() / "src/a.cpp"));
 }
 
 TEST_CASE("task: a follow-up keeps the agent's context; an unknown one is named",

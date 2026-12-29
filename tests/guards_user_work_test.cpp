@@ -931,6 +931,15 @@ TEST_CASE("user work: a removal asked for in passing waives no bulk loss", "[gua
     }
 }
 
+TEST_CASE("user work: the changes as a whole are named in German as it is written", "[guards]") {
+    for (const auto* goal :
+         {"Verwirf meine Änderungen", "verwirf alle Änderungen", "LÖSCHE ALLES"}) {
+        CAPTURE(goal);
+        CHECK(asks_to_remove_all(goal));
+    }
+    CHECK_FALSE(asks_to_remove_all("Erkläre die Änderungen"));
+}
+
 TEST_CASE("user work: what the words name goes, a copy kept first", "[guards]") {
     for (const auto* all : {"discard my changes",
                             "throw away all uncommitted changes",

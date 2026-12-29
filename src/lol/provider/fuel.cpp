@@ -1,5 +1,6 @@
 #include "lol/provider/fuel.hpp"
 
+#include "lol/config/host_order.hpp"
 #include "lol/provider/json_util.hpp"
 #include "lol/simd/utf8.hpp"
 
@@ -416,7 +417,7 @@ std::optional<FuelReading> reading_from_rate_limit_headers(std::span<const net::
 }
 
 bool sells_credit(std::string_view base_url) {
-    return host_of(base_url) == "openrouter.ai";
+    return config::at_openrouter(base_url);
 }
 
 std::optional<FuelReading> reading_from_openrouter_key(std::string_view body) {

@@ -44,6 +44,17 @@ describe('violations', () => {
     expect(got[0]).toContain('may include only src/lol/tools/near.hpp');
   });
 
+  test('update reaches net and the leaves, not the store or the config', () => {
+    const tree = new Map([
+      ['src/lol/net/url.hpp', '#pragma once\n'],
+      ['src/lol/store/kv.hpp', '#pragma once\n'],
+      ['src/lol/update/a.cpp', '#include "lol/net/url.hpp"\n#include "lol/store/kv.hpp"\n'],
+    ]);
+    const got = violations(tree);
+    expect(got).toHaveLength(1);
+    expect(got[0]).toContain('a.cpp:2: update → store');
+  });
+
   test('a module the rule does not name is refused, not waved through', () => {
     const tree = new Map([['src/lol/newmod/x.cpp', '#include "lol/net/http.hpp"\n']]);
     expect(violations(tree)[0]).toContain('module newmod is not in the dependency rule');

@@ -35,12 +35,20 @@ public:
     void deny(std::set<std::string, std::less<>> names);
     // Hidden like a denied one; a call still made gets `why`, the next step, as its error.
     void refuse(std::string name, std::string why);
+    // Calls of this tool of the base run in `other`, which has one of the same name: one tool of
+    // another tier (`mcp`, whose `call` a read-only agent may not use for all it could do).
+    void route(std::string name, Toolbox& other);
 
     [[nodiscard]] std::vector<provider::ToolDef> defs() const override;
     [[nodiscard]] bool parallel_safe(const provider::ToolCall& call) const override;
     [[nodiscard]] bool own_bound(const provider::ToolCall& call) const override;
 
-    void begin_turn(std::string_view agent) override { base_.begin_turn(agent); }
+    void begin_turn(std::string_view agent) override {
+        base_.begin_turn(agent);
+        for (const auto& [name, other] : routed_) {
+            other->begin_turn(agent);
+        }
+    }
 
     boost::asio::awaitable<void> begin_step(std::string_view agent) override {
         co_await base_.begin_step(agent);
@@ -80,6 +88,7 @@ private:
     std::set<std::string, std::less<>> allow_;
     std::set<std::string, std::less<>> deny_;
     std::map<std::string, std::string, std::less<>> refused_; // name → why
+    std::map<std::string, Toolbox*, std::less<>> routed_;     // by the name in defs()
 };
 
 // Tool names that change files; read-only roles never see them.

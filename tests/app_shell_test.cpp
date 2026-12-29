@@ -210,6 +210,34 @@ TEST_CASE("diff scan: the whole diff of a real checkout, streamed", "[app]") {
     CHECK(found->rows.front().line == 2);
 }
 
+TEST_CASE("diff scan: the user's index is not written", "[app]") {
+    // Failure first: a file that was only touched had `git diff` write the index, whatever
+    // GIT_OPTIONAL_LOCKS says, and a session that ended then left its index.lock behind.
+    const lol::test::TempDir dir;
+    const std::vector<std::string> argv{
+        "sh",
+        "-c",
+        "git init -q && git config user.email t@t && git config user.name t && echo a > a.js && "
+        "git add -A && git commit -qm base && touch -d '2001-01-01' a.js"};
+    const auto made = lol::app::run_command(argv, dir.path());
+    REQUIRE(made);
+    REQUIRE(made->exit == 0);
+    const auto index = [&dir] {
+        std::ifstream file(dir / ".git/index", std::ios::binary);
+        return std::string(std::istreambuf_iterator<char>(file), {});
+    };
+    const auto before = index();
+    asio::io_context io;
+    asio::thread_pool blocking{1};
+    lol::app::ProcessShell shell{blocking.get_executor()};
+    auto scan = asio::co_spawn(io, shell.loosened("HEAD", dir.path()), asio::use_future);
+    io.run();
+    const auto found = scan.get();
+    REQUIRE(found);
+    CHECK(found->rows.empty());
+    CHECK(index() == before);
+}
+
 TEST_CASE("diff scan: a program the repository has git run sees no provider key", "[app]") {
     const lol::test::TempDir dir;
     const std::string key = "SPY_PROVIDER_KEY";

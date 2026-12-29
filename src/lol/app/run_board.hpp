@@ -29,6 +29,9 @@
 
 namespace lol::app {
 
+// Those neither merged nor closed.
+[[nodiscard]] int open_prs(const std::vector<ui::PrState>& prs);
+
 // What is known about the run in flight, gathered from the agents' events: the one source of the
 // status line, the flight map, the agent rows, the pulse's state, the title and the done report.
 // It holds facts only (what a tool, a provider or the judge said); what it does not know stays
@@ -95,6 +98,7 @@ public:
     [[nodiscard]] ui::Report report(std::string outcome, const Ledger::Totals& spent) const;
     // Its pull requests, those in other repos too, as its report has them.
     [[nodiscard]] std::vector<ui::PrOutcome> pull_requests() const;
+    [[nodiscard]] int prs_open() const;
     // The checklist as main last sent it.
     [[nodiscard]] std::vector<tools::TodoItem> todo() const;
     // The last tool calls, newest last (Ctrl-O).

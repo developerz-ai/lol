@@ -429,7 +429,7 @@ TEST_CASE("imports: commands from every ecosystem, project beats user, .claude f
     CHECK(ship->project);
     REQUIRE(cat.find("git:sync") != nullptr);
     REQUIRE(cat.find("lint") != nullptr);
-    CHECK(cat.find("lint")->agent == "build");
+    CHECK(cat.find("lint")->body == "Lint."); // its `agent:` is ignored
     const auto* commit = cat.find("git:commit");
     REQUIRE(commit != nullptr);
     CHECK(commit->syntax == imports::CommandDef::Syntax::gemini_toml);
@@ -445,7 +445,8 @@ TEST_CASE("imports: commands from every ecosystem, project beats user, .claude f
     REQUIRE(cat.find("explain-code") != nullptr); // Copilot's `.prompt.md` suffix is not the name
     CHECK(cat.find("explain-code")->body == "Explain ${input:file}.");
     CHECK(cat.find("explain") != nullptr);
-    CHECK(cat.shadowed.size() == 2); // opencode ship, user ship
+    // Three files are named ship; the one above is the only `/ship`, whoever lists the commands.
+    CHECK(std::ranges::count(cat.commands, "ship", &imports::CommandDef::name) == 1);
     REQUIRE(cat.problems.size() == 1);
     CHECK(cat.problems[0].path.ends_with("bad.toml"));
 }
@@ -464,7 +465,7 @@ TEST_CASE("imports: only Copilot's dirs drop `.prompt` and `.agent` from a name"
     CHECK(roles.find("scribe") != nullptr);
 }
 
-TEST_CASE("imports: a real lfeature.md keeps /lfeature; feature.md is then shadowed",
+TEST_CASE("imports: a real lfeature.md keeps /lfeature; feature.md is then left out",
           "[agent][imports]") {
     Repo r;
     r.dir.write(".claude/commands/feature.md", "Repo feature.");
@@ -476,8 +477,7 @@ TEST_CASE("imports: a real lfeature.md keeps /lfeature; feature.md is then shado
     CHECK(cat.find("feature") == nullptr);
     REQUIRE(cat.find("lplanx") != nullptr);
     CHECK(cat.find("lplanx")->body == "Repo planx.");
-    REQUIRE(cat.shadowed.size() == 1);
-    CHECK(cat.shadowed[0].body == "Repo feature.");
+    CHECK(cat.commands.size() == 2);
 }
 
 TEST_CASE("imports: subagent roles with model and tools", "[agent][imports]") {

@@ -17,7 +17,7 @@ enum class RunState {
     paused,  // Esc: the next line continues the run
     parked,  // out of fuel, or the provider is down: goes on by itself
     done,    // finished; the report is out
-    blocked, // the only human stop: something that spends money
+    blocked, // only a person can go on: no credit, a refused key, a file lol cannot read
     stopped, // stopped with a reason (Esc, ladder exhausted, error)
 };
 
@@ -30,12 +30,12 @@ struct TitleState {
     std::optional<std::chrono::seconds> eta_range{}; // ±
     int prs_open = 0;
     std::optional<double> cost_usd{}; // unset when the price is unknown
-    std::string
-        reason{}; // blocked / stopped: "needs payment"; parked: "resumes 14:05"; asking: "2 picks"
+    // blocked / stopped: why, as the report says it; parked: "resumes 14:05"; asking: "2 picks"
+    std::string reason{};
 };
 
 // `lol · treasury · build 60% · ~25m · 2 PRs · ~$3` / `✓ lol · treasury · done` /
-// `⏸ lol · site · needs payment`.
+// `⏸ lol · site · resumes 14:05`.
 [[nodiscard]] std::string title_text(const TitleState& state);
 
 // What `lol -p` writes to a terminal when its run is over, which has no screen of its own: the

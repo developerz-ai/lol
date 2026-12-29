@@ -5,13 +5,13 @@
 #include "lol/guards/git.hpp"
 #include "lol/guards/guards.hpp"
 #include "lol/guards/keeper.hpp"
+#include "lol/guards/push.hpp"
 #include "lol/guards/shell.hpp"
 #include "lol/guards/variables.hpp"
 #include "lol/tools/fs.hpp"
 
 #include <algorithm>
 #include <array>
-#include <cctype>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -36,17 +36,29 @@ only_text(const Variables& known, std::string_view word, const std::filesystem::
                                                     : std::nullopt;
 }
 
-std::optional<Redirect>
-check_worktree(const GitCall& g, const Where& where, const Variables& known) {
-    if (g.sub != "worktree" || g.args.empty() || g.args.front() != "add" ||
+// `w`, a `git worktree add`; `expands`: which of its words the shell fills in (Parsed::expands).
+std::optional<Redirect> check_worktree(Words w,
+                                       const std::vector<bool>& expands,
+                                       const Where& where,
+                                       const Variables& known) {
+    bool sure = true; // the words are what git gets
+    for (std::size_t k = 0; k < w.size(); ++k) {
+        if (expands[k]) {
+            auto text = only_text(known, w[k], where.cwd);
+            sure = sure && text;
+            w[k] = std::move(text).value_or(w[k]);
+        }
+    }
+    const auto g = git_call(w, where.cwd);
+    if (!g || g->sub != "worktree" || g->args.empty() || g->args.front() != "add" ||
         where.repo_root.empty()) {
         return std::nullopt;
     }
     static constexpr std::array<std::string_view, 3> kWithValue{"-b", "-B", "--reason"};
     std::optional<std::size_t> path_at;
-    for (std::size_t i = 1; i < g.args.size(); ++i) {
-        const auto& a = g.args[i];
-        if (std::ranges::find(kWithValue, a) != kWithValue.end() && i + 1 < g.args.size()) {
+    for (std::size_t i = 1; i < g->args.size(); ++i) {
+        const auto& a = g->args[i];
+        if (std::ranges::find(kWithValue, a) != kWithValue.end() && i + 1 < g->args.size()) {
             ++i;
         } else if (!a.starts_with("-") && !path_at) {
             path_at = i;
@@ -55,41 +67,48 @@ check_worktree(const GitCall& g, const Where& where, const Variables& known) {
     if (!path_at) {
         return std::nullopt; // git itself reports the missing path
     }
-    const auto& path = g.args[*path_at];
-    std::filesystem::path p(only_text(known, path, g.dir).value_or(path));
-    p = (p.is_absolute() ? p : g.dir / p).lexically_normal();
+    std::filesystem::path p(g->args[*path_at]);
+    p = (p.is_absolute() ? p : g->dir / p).lexically_normal();
     // The repository this runs in (after -C). Another repository's own layout is its business:
     // lol only knows where this one keeps its worktrees.
-    if (!under(g.dir, where.repo_root)) {
+    if (!under(g->dir, where.repo_root)) {
         return std::nullopt;
     }
     const auto home = (where.repo_root / ".claude" / "worktrees").lexically_normal();
     if (under(p, home) && p != home) {
         return std::nullopt;
     }
-    const auto name = p.filename().empty() ? std::string("work") : p.filename().string();
+    // Its name, as far as it is known: of `../x-$(date +%s)` the `x`, of `$(mktemp -d)` none.
+    auto name = p.filename().string();
+    name.resize(std::min(name.find_first_of("$`*?["), name.size()));
+    name.resize(name.find_last_not_of("-_.") + 1);
+    if (name.empty() || ("/" + name).starts_with(kNewPlace)) {
+        name = "work";
+    }
+    const auto place = shell_word((home / name).string());
     // The same call with only the destination moved: the repository (-C), start point, -b/-B and
     // flags are kept, every word re-quoted, the destination absolute.
     std::string suggestion = "git";
-    auto append = [&suggestion](std::string_view w) { suggestion += " " + shell_word(w); };
-    if (g.dir != where.cwd.lexically_normal()) {
+    auto append = [&suggestion](std::string_view word) { suggestion += " " + shell_word(word); };
+    if (g->dir != where.cwd.lexically_normal()) {
         append("-C");
-        append(g.dir.string());
+        append(g->dir.string());
     }
     append("worktree");
     append("add");
     // The destination first (git takes options after it), then every other word in order.
-    append((home / name).string());
-    for (std::size_t i = 1; i < g.args.size(); ++i) {
+    suggestion += " " + place;
+    for (std::size_t i = 1; i < g->args.size(); ++i) {
         if (i != *path_at) {
-            append(g.args[i]);
+            append(g->args[i]);
         }
     }
     return Redirect{std::format(
         "refused: worktrees live under {}/ (sibling or elsewhere checkouts are never cleaned up). "
-        "Run instead: {}",
+        "{}",
         home.string(),
-        suggestion)};
+        sure ? "Run instead: " + suggestion
+             : std::format("Run the same command with {} as the destination.", place))};
 }
 
 std::optional<Redirect> check_stash(const GitCall& g, const Where& where) {
@@ -106,98 +125,6 @@ std::optional<Redirect> check_stash(const GitCall& g, const Where& where) {
         "commit them on a branch (or use a worktree under .claude/worktrees/ for a second "
         "branch).",
         shell_word((where.scratch / "base").string()))};
-}
-
-std::optional<Redirect> check_push(const GitCall& g, const Where& where) {
-    if (g.sub != "push") {
-        return std::nullopt;
-    }
-    bool deleting = false; // -d, --delete: every ref named goes
-    bool force_flag = false;
-    bool every_branch = false; // --all, --branches, --mirror: local main is pushed too
-    bool mirror = false;
-    Words positional;
-    for (std::size_t i = 0; i < g.args.size(); ++i) {
-        const auto& a = g.args[i];
-        if (a == "--force" || a.starts_with("--force-with-lease") || a == "--force-if-includes") {
-            force_flag = force_flag || a != "--force-if-includes";
-        } else if ((a == "-o" || a == "--push-option" || a == "--repo" || a == "--receive-pack" ||
-                    a == "--exec") &&
-                   i + 1 < g.args.size()) {
-            ++i;
-        } else if (a == "--delete") {
-            deleting = true;
-        } else if (a == "--all" || a == "--branches" || a == "--mirror") {
-            every_branch = true;
-            mirror = mirror || a == "--mirror";
-        } else if (a.starts_with("--")) {
-            continue;
-        } else if (a.starts_with("-") && a.size() > 1) {
-            const auto letters = std::string_view(a).substr(1);
-            if (std::ranges::all_of(letters, [](char c) {
-                    return std::isalpha(static_cast<unsigned char>(c)) != 0;
-                })) {
-                force_flag = force_flag || letters.contains('f');
-                deleting = deleting || letters.contains('d');
-            }
-        } else {
-            positional.push_back(a);
-        }
-    }
-    // HEAD of the checkout the command runs in: a worktree's branch is not the main checkout's.
-    const auto here = checkout_of(g.dir);
-    const auto& root = here.empty() ? where.repo_root : here;
-    const auto current = read_head_branch(root);
-    const auto shared = [known = origin_default_branch(root)](std::string_view branch) {
-        return branch == "main" || branch == "master" || (!known.empty() && branch == known);
-    };
-    auto target_of = [&current](std::string_view spec) {
-        const auto colon = spec.find(':');
-        std::string_view t = colon == std::string_view::npos ? spec : spec.substr(colon + 1);
-        if (t.starts_with("refs/heads/")) {
-            t.remove_prefix(11);
-        }
-        return t == "HEAD" ? current : std::string(t);
-    };
-    for (std::size_t i = 1; i < positional.size(); ++i) {
-        const std::string_view spec = positional[i];
-        if ((deleting || spec.starts_with(':')) && shared(target_of(spec))) {
-            return Redirect{std::format(
-                "refused: this push deletes {} on the remote, the shared default branch. Delete "
-                "a feature branch by name; the default branch stays.",
-                target_of(spec))};
-        }
-    }
-    std::vector<std::string> forced_targets;
-    if (mirror || (force_flag && every_branch)) {
-        // --mirror force-updates and deletes remote refs by design, -f or not; --all/--branches
-        // with -f push every local branch, the default included
-        forced_targets.emplace_back("main");
-    } else if (positional.size() <= 1) {
-        if (force_flag) {
-            forced_targets.push_back(current);
-        }
-    } else {
-        for (std::size_t i = 1; i < positional.size(); ++i) {
-            std::string_view spec = positional[i];
-            const bool plus = spec.starts_with('+');
-            if (plus) {
-                spec.remove_prefix(1);
-            }
-            if (force_flag || plus) {
-                forced_targets.push_back(target_of(spec));
-            }
-        }
-    }
-    for (const auto& t : forced_targets) {
-        if (shared(t)) {
-            return Redirect{std::format(
-                "refused: force-push to {} rewrites the shared default branch. Push your work to a "
-                "feature branch and open a PR; if history must change, revert with a new commit.",
-                t)};
-        }
-    }
-    return std::nullopt;
 }
 
 // A poll loop in the foreground: `while …; do sleep N; done`, `watch`. In the background it waits
@@ -374,7 +301,7 @@ private:
             for (const auto& place : places_) {
                 const auto name =
                     file.contains('$') ? only_text(known_, file, place.cwd) : std::nullopt;
-                if (!name) {
+                if (!name || name->starts_with(kNewPlace)) {
                     out_.unread = std::format("the shell expands {}", file);
                     return true;
                 }
@@ -472,18 +399,19 @@ std::optional<Redirect> check_gh(const Parsed& parsed,
                                     tool)};
     }
     const auto* const known = places.front().known;
-    auto bad = scan_public_text(creates_pr ? said.text + said.filed : said.text, known);
-    if (!bad && !creates_pr) {
-        bad = scan_secrets(said.filed, known);
-    }
-    if (bad) {
+    if (const auto bad = scan_public_text(said.text + said.filed, known)) {
         return Redirect{std::format("not run: the text of `{}` is public; {}", command, *bad)};
     }
     return std::nullopt;
 }
 
+// Which rules a walk over a line is for. Text that gets published is read as it was written; where
+// a worktree goes, with what stands for `$(mktemp -d)` (places_named).
+enum class Rules : std::uint8_t { all, as_written, places };
+
 // What is known of the line as a whole, and what reading it took so far.
 struct Line {
+    Rules rules = Rules::all;
     Variables known{};
     Runners runners{};
     Looks looks{};
@@ -551,8 +479,10 @@ Verdict inspect_one(const Parsed& parsed, const Where& start, Line& whole, int d
             wheres = std::move(next);
             continue;
         }
-        if (auto r = check_gh(parsed, at, wheres, known)) {
-            return *r;
+        if (whole.rules != Rules::places) {
+            if (auto r = check_gh(parsed, at, wheres, known)) {
+                return *r;
+            }
         }
         const auto inner = parse_commands(depth < kDeepest ? line : std::string());
         const auto called_by_name = depth < kDeepest ? whole.runners.called(called) : Words{};
@@ -580,17 +510,28 @@ Verdict inspect_one(const Parsed& parsed, const Where& start, Line& whole, int d
             if (!g) {
                 continue;
             }
-            for (auto r : {check_worktree(*g, where, known),
-                           check_stash(*g, where),
-                           check_push(*g, where)}) {
-                if (r) {
+            if (g->sub == "worktree" && whole.rules != Rules::as_written) {
+                if (auto r = check_worktree(w, parsed.expands[at], where, known)) {
                     return *r;
                 }
             }
+            if (whole.rules == Rules::places) {
+                continue;
+            }
+            if (auto r = check_stash(*g, where)) {
+                return *r;
+            }
+            auto why = g->sub == "push" ? push_refusal(read_push(g->args), g->dir, where.repo_root)
+                                        : std::string();
+            if (!why.empty()) {
+                return Redirect{std::move(why)};
+            }
         }
     }
-    if (auto r = check_poll(parsed, start.background)) {
-        return *r;
+    if (whole.rules != Rules::places) {
+        if (auto r = check_poll(parsed, start.background)) {
+            return *r;
+        }
     }
     return Allow{};
 }
@@ -598,15 +539,21 @@ Verdict inspect_one(const Parsed& parsed, const Where& start, Line& whole, int d
 } // namespace
 
 Verdict inspect_command(std::string_view command, const Where& where) {
-    const auto parsed = parse_commands(command);
-    Line whole;
-    if (command.contains('$')) {
-        whole.known.learn(parse_commands(places_named(command, false)), where.cwd);
+    const auto named = places_named(command, false);
+    const auto parsed = parse_commands(named);
+    const bool as_is = named == command;
+    Line whole{.rules = as_is ? Rules::all : Rules::as_written};
+    if (command.find_first_of("$`") != std::string_view::npos) {
+        whole.known.learn(parsed, where.cwd);
     }
-    if (auto v = inspect_one(parsed, where, whole, 0); !allowed(v) || where.user_work == nullptr) {
-        return v;
+    Line places{.rules = Rules::places, .known = whole.known};
+    auto verdict = inspect_one(as_is ? parsed : parse_commands(command), where, whole, 0);
+    if (allowed(verdict) && !as_is) {
+        verdict = inspect_one(parsed, where, places, 0);
     }
-    return keeps_user_work(command, parsed, where, *where.user_work);
+    return !allowed(verdict) || where.user_work == nullptr
+               ? verdict
+               : keeps_user_work(command, parsed, where, *where.user_work);
 }
 
 } // namespace lol::guards

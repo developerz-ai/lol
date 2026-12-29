@@ -7,7 +7,7 @@
 
 ## Stack
 
-lol is a coding agent CLI: one static C++23 binary, Linux and macOS arm64 (`docs/decisions/022-macos-arm64.md`). GCC 14+ / Clang 19+ with libstdc++, CMake 3.28+ presets, Ninja, deps only from the vcpkg manifest (`vcpkg.json`, pinned baseline): Boost.Asio/Beast/JSON/URL/Process, OpenSSL, SQLiteCpp, toml++, md4c, Highway, Catch2 v3 (argv parsing is hand-written in `src/lol/cli.cpp`); isocline as a vcpkg overlay port (`vcpkg-ports/isocline`). Module layout and the dependency rule: `docs/idea/12-architecture.md`. Exact types and signatures: `docs/idea/15-contracts.md`.
+lol is a coding agent CLI: one static C++23 binary, Linux and macOS arm64 (`docs/decisions/022-macos-arm64.md`). GCC 14+ / Clang 19+ with libstdc++, CMake 3.28+ presets, Ninja, deps only from the vcpkg manifest (`vcpkg.json`, pinned baseline): Boost.Asio/Beast/JSON/URL/Regex, OpenSSL, SQLiteCpp, toml++, md4c, Highway, Catch2 v3 (argv parsing is hand-written in `src/lol/cli.cpp`); isocline as a vcpkg overlay port (`vcpkg-ports/isocline`). Module layout and the dependency rule: `docs/idea/12-architecture.md`. Exact types and signatures: `docs/idea/15-contracts.md`.
 
 The gate is `bin/check`; CI runs exactly it, on GCC 14 and Clang 19. A change that does not pass it is not proven, whatever its description says.
 

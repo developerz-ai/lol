@@ -79,10 +79,10 @@ Steps of 4 px (`t.space(1…16)`). Inside a group 4 to 8, between groups 16 to 2
 |---|---|
 | 0 | one column, header with the way back, bar with Servers, Switch, Terminal, New task at the bottom; a task's page has its composer there instead, and its head opens the list. The sidebar is a sheet from the bottom, opened by Switch or a head. A server folds here as in the sidebar; every terminal is a tab |
 | `md` 768 | sidebar with every server, its tasks and terminals, or folded to a rail of icons; terminals side by side; dialogs instead of sheets |
-| `lg` 1024 | a server's block has two columns: its meters, its tasks; a task is one line instead of two |
+| `lg` 1024 | a server's block has two columns: its meters, its tasks |
 | `xl` 1280 | a server's page gets two columns |
 
-A task's rail goes by the room of its own pane, 976 px, and not by the window: a terminal may stand beside it.
+By their own room and not by the window: a task's rail, from a pane of 976 px on, as a terminal may stand beside it, and a task's row, one line instead of two from a list of 736 px on.
 
 The same places at every width. Heights in `dvh`; everything at an edge adds `t.safe-area-inset`. A page scrolls in `main`, never sideways; a long name is cut with its whole text in `title`.
 
@@ -90,7 +90,7 @@ The same places at every width. Heights in `dvh`; everything at an edge adds `t.
 
 ## States
 
-Everything has them: hover (only `hover: hover`), pressed (1 px down), focus-visible, disabled (45 %), busy (a ring over the faded words, keeps place and focus), empty (which nothing it is, and the next step), refused (`<Trouble>`: the relay's words and its fix).
+Everything has them: hover (only `hover: hover`), pressed (1 px down), focus-visible, disabled (55 %), busy (a ring over the faded words, keeps place and focus), empty (which nothing it is, and the next step), refused (`<Trouble>`: the relay's words and its fix).
 
 - **Old data is shown, not hidden**: after a reload or offline the last known state is on screen at once, its age in words, its figures grey. No spinner over a page that knows something, no skeleton. A page that wakes with its laptop connects at once and says nothing of it unless that fails.
 - **A problem stands where the thing is**: an offline server in its block, a lost relay as one line on top. A toast only for what has no place, three at a time, the rest in line.

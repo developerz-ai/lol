@@ -48,9 +48,11 @@ public:
         REQUIRE(::mkfifo((dir_ / "go").c_str(), 0600) == 0);
         std::ofstream(dir_ / "git")
             << std::format("#!/bin/sh\n"
-                           "if [ \"$1\" = diff ] && rm '{0}/hold' 2>/dev/null; then\n"
-                           "  touch '{0}/held'; read -r go < '{0}/go'\n"
-                           "fi\n"
+                           "case \" $* \" in *' diff '*)\n" // `git -c … diff` too
+                           "  if rm '{0}/hold' 2>/dev/null; then\n"
+                           "    touch '{0}/held'; read -r go < '{0}/go'\n"
+                           "  fi ;;\n"
+                           "esac\n"
                            "exec /usr/bin/git \"$@\"\n",
                            dir_.string());
         std::filesystem::permissions(dir_ / "git", std::filesystem::perms::owner_all);

@@ -110,9 +110,6 @@ std::vector<std::string> checklist(const std::vector<CheckGroup>& groups,
         const bool finished = c.finished();
         if (!g.title.empty()) {
             auto title = std::format("{} · {}/{}", one_line(g.title), c.done, c.of);
-            if (!g.landed.empty()) {
-                title += " · " + one_line(g.landed);
-            }
             if (!finished) {
                 title += needs(g.waits);
             }

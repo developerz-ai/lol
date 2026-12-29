@@ -34,9 +34,10 @@ gh label create lol --description "lol opens a pull request for it"
 ```
 and in Settings → Actions → General, tick **Allow GitHub Actions to create and approve pull requests**.
 
-Now read an issue and give it the label `lol`. You get one of two things:
+Now read an issue and give it the label `lol`. You get one of these:
 - **A pull request that closes it.** lol leaves it open: you review it, start its checks with **Approve workflows to run**, and merge.
 - **A comment that says what lol needs**, and the label is gone. Answer in a comment and put the label back: lol starts again, with your answer. The same happens when it stops for another reason, such as the cost limit.
+- **A comment that says it is done**, when nothing had to change.
 
 What lol gets is the issue as it was at the moment you labelled it, and the comments of people with write access. What anybody else wrote under it is left out ([Who can start it](#who-can-start-it)).
 

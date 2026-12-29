@@ -18,7 +18,7 @@ namespace lol::ui {
 // NOLINTBEGIN(readability-redundant-member-init)
 struct PrOutcome {
     int number = 0;
-    std::string state{}; // merged · open · closed
+    std::string state{}; // open · asked to merge · merged · closed
     std::string repo{};  // `owner/name` when it is not this one
     std::string url{};   // where it is, when known
     std::string title{}; // when lol opened it
@@ -36,7 +36,7 @@ struct Report {
     std::uint64_t tokens_subs = 0;
     Cost cost{};
     std::vector<std::string> decided{};  // what the user was asked at the start, and the answer
-    std::vector<std::string> changed{};  // `src/x.cpp, src/y.cpp (+312 −40, 9 files)`
+    std::vector<std::string> changed{};  // `src/x.cpp, src/y.cpp (+312 −40, 2 files)`
     std::vector<std::string> verified{}; // the checks that are green on the files as they are now
     std::vector<std::string> failed{};   // and the red ones: `make lint (exit 2)`
     std::vector<std::string> timings{};  // what got clearly faster or slower: `x.py 34 s → 0.2 s`
@@ -54,10 +54,10 @@ struct Report {
 // ```
 // unknown   what it changed in the last moments before lol was killed
 // deferred  Windows console colors: no Windows CI runner yet
-// plan      4 of 6 done · ✗ export as CSV: the API has it · ○ as PDF
+// plan      4 of 6 done, 1 dropped · ✗ export as CSV: the API has it · ○ as PDF
 // verified  cmake --build build && ctest
 // measured  python3 report.py 34 s → 0.2 s
-// changed   src/tui/status.cpp, src/core/usage.cpp (+312 −40, 9 files)
+// changed   src/tui/status.cpp, src/core/usage.cpp (+312 −40, 2 files)
 // PRs       #12 merged · #13 open https://github.com/acme/shop/pull/13
 // failed    make lint (exit 2)
 // running   npm run dev (ends when you close lol)

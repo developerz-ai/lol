@@ -7,8 +7,7 @@
 #include <string>
 #include <string_view>
 
-// Small persistent settings: default_model, last_session:<repo>, update_check_at,
-// maintenance_at, autocompact, cached MCP tools/list keyed by config hash.
+// Small persistent settings, stamps and cached lists (docs/idea/07-storage.md § lol.db schema).
 namespace lol::store::kv {
 
 [[nodiscard]] Result<std::optional<std::string>> get(Db& db, std::string_view key);

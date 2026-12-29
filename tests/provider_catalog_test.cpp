@@ -1039,6 +1039,7 @@ TEST_CASE("enrich prices only from the serving seller's own entry", "[provider][
     CHECK(direct[0].pricing == Pricing{.in = 1.25, .out = 10, .cache_read = 0.125});
 
     CHECK(models_dev_seller(ep("zai", "https://api.z.ai/api/coding/paas/v4")) == "zai-coding-plan");
+    CHECK(models_dev_seller(ep("or", "https://eu.openrouter.ai/api/v1")) == "openrouter");
     CHECK(models_dev_seller(ep("x", "https://llm.example.com/v1")).empty());
 }
 

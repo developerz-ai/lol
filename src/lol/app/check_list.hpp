@@ -28,7 +28,7 @@ struct Standing {
     std::filesystem::path top{}; // agent::CheckFact::top
 };
 
-// `src/a.cpp, src/b.cpp and 3 more`
+// `src/a.cpp, src/b.cpp, src/c.cpp and 2 more`
 [[nodiscard]] std::string named(const Files& files);
 // `, before the last change: src/a.cpp`, `, not known whether it still holds: …`; empty: it holds.
 [[nodiscard]] std::string standing_text(const Standing& standing);

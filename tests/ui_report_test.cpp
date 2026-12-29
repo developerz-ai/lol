@@ -88,6 +88,11 @@ TEST_CASE("ui report: a PR that waits for a person says where it is", "[ui]") {
     r.prs.resize(1); // the only one says so too
     CHECK(render_report(r, 100, Style{}).front() ==
           "PRs       #12 merged https://github.com/acme/shop/pull/12");
+    // `gh pr merge` proves no merge: the row says what is known, and where to look.
+    r.prs = {
+        {.number = 14, .state = "asked to merge", .url = "https://github.com/acme/shop/pull/14"}};
+    CHECK(render_report(r, 100, Style{}).front() ==
+          "PRs       #14 asked to merge https://github.com/acme/shop/pull/14");
 }
 
 TEST_CASE("ui report: items that do not fit one row have one each", "[ui]") {

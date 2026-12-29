@@ -62,7 +62,7 @@ struct Rig {
 
     explicit Rig(std::string text = "make the tests pass") : goal(std::move(text)) {
         shell.on("git diff --numstat", 0, "");
-        shell.on("git diff --raw", 0, "");
+        shell.on("git diff --cached --raw", 0, "");
         shell.on("git status --porcelain", 0, "");
         shell.on("command -v gh", 127, "");
         tools.add("bash", [](const auto& c, const auto&) {

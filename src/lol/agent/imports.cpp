@@ -857,7 +857,6 @@ std::expected<CommandDef, std::string> load_command(const fs::path& base,
         def.description = fm.get("description").value_or("");
         def.argument_hint = fm.get("argument-hint").value_or("");
         def.model = fm.get("model").value_or("");
-        def.agent = fm.get("agent").value_or("");
         def.body = std::string(fm.body);
         return def;
     }
@@ -901,9 +900,7 @@ void collect_commands(const fs::path& root,
                 cat.problems.push_back(Listed{f.string(), def.error()});
                 continue;
             }
-            if (cat.find(def->name) != nullptr) {
-                cat.shadowed.push_back(std::move(*def));
-            } else {
+            if (cat.find(def->name) == nullptr) {
                 cat.commands.push_back(std::move(*def));
             }
         }
@@ -928,7 +925,7 @@ CommandCatalog discover_commands(const Roots& roots) {
         collect_commands(roots.home, roots.home, kUserCommands, false, cat);
     }
     // lol's own commands are never overridden: the repo's `feature.md` is `/lfeature`, unless a
-    // file of that name is there: a real name beats a renamed one, which is then shadowed.
+    // file of that name is there: a real name beats a renamed one, which is then left out.
     std::vector<std::string> real;
     for (const auto& c : cat.commands) {
         real.push_back(c.name);
@@ -938,7 +935,6 @@ CommandCatalog discover_commands(const Roots& roots) {
         if (std::ranges::contains(kRunCommands, c.name) ||
             std::ranges::contains(kHousekeeping, c.name)) {
             if (std::ranges::contains(real, "l" + c.name)) {
-                cat.shadowed.push_back(std::move(c));
                 continue;
             }
             c.name.insert(0, "l");

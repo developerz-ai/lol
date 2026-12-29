@@ -1,14 +1,15 @@
 #!/usr/bin/env bash
 # Measures lol against the budgets in docs/idea/12-architecture.md and compares the results with
-# bench/baseline.json. Fails on a missed budget, a missing baseline, or a regression > 20 %; the
-# regression check runs for a metric over its budget too. A metric over budget that
-# docs/idea/00-thesis.md § Limits names (`metric` and a number on one line) is a known limit.
+# bench/baseline.json. Fails on a missed budget, a missing baseline, or a regression > 20 % (a timing
+# only against a baseline of the same machine); that check runs for a metric over its budget too. A
+# metric over budget that docs/idea/00-thesis.md § Limits names (`metric` and a number on one line)
+# is a known limit.
 # It grades what ships: the static musl binary of ci/build-musl.sh (build/dist-linux/lol) when
 # there is one, else the release preset's glibc build, whose size is reported, not graded.
 # Timings are only meaningful on a quiet box: wrap in heavy (heavy bench/run.sh).
 #
 #   bench/run.sh [--fast] [--record] [--budgets-only] [--memory] [--lol <path>]
-#     --fast    fewer samples (bin/check)
+#     --fast    fewer samples
 #     --record  write the results to bench/baseline.json instead of comparing; commit it in a PR
 #               that explains the delta
 #     --budgets-only  grade the budgets, not the change against the baseline: a release runner is
@@ -59,7 +60,7 @@ if [[ -z $lol ]]; then
     lol=$(build_release_lol)
   fi
 fi
-[[ -x $lol ]] || { echo "bench: $lol is not an executable" >&2; exit 2; }
+[[ -x $lol ]] || { echo "bench: $lol is not an executable" >&2; exit 64; }
 compare_args=(--limits docs/idea/00-thesis.md)
 ungraded=()
 ((memory)) && ungraded+=("$(memory_ungraded bench/budgets.json)")

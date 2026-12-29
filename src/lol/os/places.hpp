@@ -31,6 +31,9 @@ inline constexpr bool kBrowserNeedsRoot = false; // `playwright install` finds a
 inline constexpr std::string_view kOpener = "open";
 inline constexpr std::array<const char*, 0> kScreens{}; // a Mac has one
 
+// Below $HOME, the user-level MCP servers of VS Code.
+inline constexpr std::string_view kVsCodeMcp = "Library/Application Support/Code/User/mcp.json";
+
 #else
 
 inline constexpr const char* kTmp = "/tmp";
@@ -46,6 +49,8 @@ inline constexpr bool kBrowserNeedsRoot = true; // the system libraries it links
 
 inline constexpr std::string_view kOpener = "xdg-open";
 inline constexpr std::array<const char*, 2> kScreens{"WAYLAND_DISPLAY", "DISPLAY"};
+
+inline constexpr std::string_view kVsCodeMcp = ".config/Code/User/mcp.json";
 
 #endif
 

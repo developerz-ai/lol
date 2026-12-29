@@ -96,7 +96,7 @@ inline constexpr std::string_view kGapsHead = "Not done yet. Gaps:\n";
 [[nodiscard]] std::string not_proven(const std::vector<std::string>& gaps);
 
 // The escalation ladder: each judge round without progress climbs one rung; progress resets
-// it; no progress after rung 4 stops the thread with what was tried.
+// it; no progress after rung 4 ends the run with what was tried.
 class Ladder {
 public:
     static constexpr int kRungs = 4;
