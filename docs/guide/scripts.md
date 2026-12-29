@@ -24,7 +24,7 @@ On a terminal, `lol -p` prints the status line on stderr every 30 seconds, and a
 ```
  average of an empty list crashes · claude-opus-5-5 · 30s · ETA ? · 42.1k tok · $0.07
 ```
-Into a pipe or a file, stderr gets only the pulses. `--json` sends both as `status` and `pulse` events.
+When stderr goes to a pipe or a file, periodic status lines stop, but pulses and diagnostics still go there. `--json` sends progress as `status` and `pulse` events on stdout, with a final `status` even for a short run.
 
 When the run is over, stderr says what lol itself saw of it. The report on stdout is the agent's own word:
 ```
@@ -47,6 +47,8 @@ lol: done · 26s · $0.12 · 104k tok
 An empty task without `-c` or `-r` is exit 2. SIGTERM, SIGINT or SIGHUP stops a run like Esc: the report (or the `done` event) is still written, the exit is 1, and `lol -c` goes on with it; a second signal ends lol at once. If nobody reads what lol prints, it gives up on that two seconds after the signal.
 
 A provider that goes down after it has answered makes `lol -p` wait until it is back ([why](long-runs.md#the-provider-is-down)). It says so on stderr, and with `--json` in `wait`, `wait_over` and `restart` events. Wrap lol in `timeout` when a script needs a bound: the exit code is then `timeout`'s 124, and the report is still written.
+
+If a run fails with work left and can continue, lol resumes it up to three times before giving up. Each attempt prints a `resuming it` notice on stderr, also with `--json`. Pauses, caps, questions and provider refusals that need your help are not retried this way.
 
 A script that runs unattended should also set a limit on what it spends:
 ```
