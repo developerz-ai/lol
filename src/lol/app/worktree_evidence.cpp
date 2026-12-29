@@ -47,19 +47,9 @@ bool same_bytes_in_files(const fs::path& a, const fs::path& b) {
     return x && y && *x == *y;
 }
 
-// `p` itself, not what a link points to.
-std::optional<struct stat> look(const fs::path& p) {
-    struct stat st{};
-    return ::lstat(p.c_str(), &st) == 0 ? std::optional{st} : std::nullopt;
-}
-
 std::optional<timespec> written(const fs::path& p) {
     const auto st = look(p);
     return st && S_ISREG(st->st_mode) ? std::optional{st->st_mtim} : std::nullopt;
-}
-
-bool no_newer(const timespec& a, const timespec& b) {
-    return std::pair{a.tv_sec, a.tv_nsec} <= std::pair{b.tv_sec, b.tv_nsec};
 }
 
 std::int64_t nanoseconds(const timespec& t) {
@@ -219,8 +209,9 @@ std::string Evidence::Place::inside() const {
     return joined(in);
 }
 
-const std::array<Evidence::Rule, 8> Evidence::kRules{{
+const std::array<Evidence::Rule, 9> Evidence::kRules{{
     {.dir = "node_modules", .made = &Evidence::by_installer},
+    {.dir = "node_modules", .made = &Evidence::by_bun},
     {.dir = "node_modules", .made = &Evidence::by_vitest},
     {.dir = ".yarn", .made = &Evidence::by_yarn},
     {.dir = "target", .made = &Evidence::by_cargo},
@@ -262,12 +253,12 @@ bool Evidence::again(const fs::path& rel) {
             }
         }
     }
-    return false;
+    return by_venv(rel);
 }
 
 int Evidence::proves(const fs::path& rel) {
     const auto name = rel.filename().string();
-    if (is_install_record(name) || one_of(name, "CMakeCache.txt", "CACHEDIR.TAG")) {
+    if (is_install_record(name) || one_of(name, "CMakeCache.txt", "CACHEDIR.TAG", "pyvenv.cfg")) {
         return 4;
     }
     if (name == ".gitignore") { // ruff's: its tag names no tool
@@ -276,11 +267,16 @@ int Evidence::proves(const fs::path& rel) {
     if (name == ".rustc_info.json") {
         return 3;
     }
-    if (name == ".cargo-lock") {
+    if (name == ".cargo-lock" || name == "RECORD") {
         return 2;
     }
     const auto dir = rel.parent_path();
-    return one_of(name, ".ninja_log", "build.ninja", "invoked.timestamp") ||
+    return one_of(name,
+                  ".ninja_log",
+                  "build.ninja",
+                  "invoked.timestamp",
+                  "REQUESTED",
+                  "direct_url.json") ||
                    dir.filename() == "fingerprint" || dir.parent_path().filename() == ".fingerprint"
                ? 1
                : 0;
@@ -289,10 +285,14 @@ int Evidence::proves(const fs::path& rel) {
 // ---- Ninja, and CMake with it ------------------------------------------------------------------
 // The .ninja_log lists what it built. The nearest build tree above a file answers for it.
 
-bool Evidence::is_ninja_tree(const fs::path& dir) const {
-    const auto at = tree_ / dir;
-    return written(at / "CMakeCache.txt") ||
-           (written(at / "build.ninja") && written(at / ".ninja_log"));
+bool Evidence::is_ninja_tree(const fs::path& dir) {
+    auto [it, fresh] = ninja_trees_.try_emplace(dir);
+    if (fresh) {
+        const auto at = tree_ / dir;
+        it->second = written(at / "CMakeCache.txt") ||
+                     (written(at / "build.ninja") && written(at / ".ninja_log"));
+    }
+    return it->second;
 }
 
 bool Evidence::by_ninja(const fs::path& rel) {
@@ -359,8 +359,8 @@ const Evidence::NinjaLog& Evidence::ninja_log(const fs::path& dir) {
 // each time after. So the record was made when the first install ended, and a package nobody has
 // touched since is as it was unpacked. Later installs do not count: a file patched between two of
 // them is older than the second's record. That was tried with npm 7 to 11, yarn 3 and 4, and pnpm
-// 10, whose last record is its workspace state. yarn 1 and other pnpm make theirs anew each time,
-// and Bun keeps none: what they installed stays.
+// 10, whose last record is its workspace state. yarn 1 and other pnpm make theirs anew each time:
+// what they installed stays. Bun keeps none, but the files themselves, in its cache.
 
 namespace {
 
@@ -461,6 +461,28 @@ bool Evidence::by_installer(const Place& at) {
     }
     const auto st = look(tree_ / package);
     return st && !S_ISREG(st->st_mode) && untouched(package, *by); // a file is no package
+}
+
+// The nearest bun.lock tells, for a workspace's own node_modules the one above it.
+bool Evidence::by_bun(const Place& at) {
+    auto top = at.dir.parent_path();
+    while (!committed_.contains((top / "bun.lock").generic_string())) {
+        if (top.empty()) {
+            return false;
+        }
+        top = top.parent_path();
+    }
+    auto [it, fresh] = bun_.try_emplace(top);
+    if (fresh) {
+        const auto cache = bun_cache(env_);
+        const auto lock = committed_text((top / "bun.lock").generic_string());
+        if (cache && lock) {
+            it->second.emplace(tree_ / top, *lock, *cache);
+        }
+    }
+    return it->second && it->second->made(top.empty() ? at.dir : at.dir.lexically_relative(top),
+                                          at.inside(),
+                                          bytes_);
 }
 
 bool Evidence::by_vitest(const Place& at) {
@@ -716,27 +738,82 @@ bool Evidence::by_cargo(const Place& at) {
 
 // `__pycache__/<module>.cpython-<version>[…].pyc`: compiled from the source beside the directory.
 bool Evidence::by_python(const Place& at) {
-    const auto& name = at.in.front();
-    const auto dot = name.find('.');
-    if (at.in.size() != 1 || !name.ends_with(".pyc") ||
-        !name.substr(dot).starts_with(".cpython-")) {
+    const auto source = compiled_from(at.dir / at.inside());
+    if (!source) {
         return false;
     }
-    const auto source = at.dir.parent_path() / (name.substr(0, dot) + ".py");
-    const auto git_has = committed_.find(source.generic_string());
+    const auto git_has = committed_.find(source->generic_string());
     if (git_has == committed_.end()) {
         return false;
     }
-    if (!look(tree_ / source)) {
+    if (!look(tree_ / *source)) {
         return true; // gone before it: git has it
     }
-    const auto text = read_file(tree_ / source);
+    const auto text = read_file(tree_ / *source);
     if (!text) {
         return false;
     }
     BlobHash hash(git_has->second.size(), text->size());
     hash.feed(*text);
     return hash.hex() == git_has->second;
+}
+
+std::optional<std::string> Evidence::committed_text(const std::string& rel) const {
+    const auto file = committed_.find(rel);
+    if (file == committed_.end()) {
+        return std::nullopt;
+    }
+    auto text = git_ok(run_, tree_, {"cat-file", "blob", file->second});
+    return text ? std::optional{std::move(*text)} : std::nullopt;
+}
+
+const std::unordered_set<std::string>& Evidence::named_packages() {
+    if (named_) {
+        return *named_;
+    }
+    named_.emplace();
+    for (const auto& [rel, oid] : committed_) {
+        const auto name = fs::path{rel}.filename().string();
+        if (one_of(name,
+                   "pyproject.toml",
+                   "uv.lock",
+                   "poetry.lock",
+                   "pdm.lock",
+                   "pylock.toml",
+                   "Pipfile",
+                   "Pipfile.lock",
+                   "setup.py",
+                   "setup.cfg") ||
+            (rel.contains("requirements") && (name.ends_with(".txt") || name.ends_with(".in")))) {
+            add_package_names(committed_text(rel).value_or(""), *named_);
+        }
+    }
+    return *named_;
+}
+
+// In a virtual environment, whatever it is called: the nearest directory with a pyvenv.cfg.
+bool Evidence::by_venv(const fs::path& rel) {
+    for (auto dir = rel.parent_path(); !dir.empty(); dir = dir.parent_path()) {
+        auto [it, fresh] = venvs_.try_emplace(dir);
+        if (fresh && written(tree_ / dir / "pyvenv.cfg")) {
+            // The trash gave the worktree another name; what is in it still has the old one.
+            const auto name = tree_.filename().string();
+            const auto home = tree_.parent_path();
+            it->second.emplace(
+                Venv::Place{.tree = tree_,
+                            .was = home.filename() == kTrash
+                                       ? home.parent_path() / name.substr(name.find('-') + 1)
+                                       : tree_,
+                            .main = repo_root_,
+                            .rel = dir},
+                [this](const fs::path& p) { return committed_.contains(p.generic_string()); },
+                named_packages());
+        }
+        if (it->second) {
+            return it->second->made(rel.lexically_relative(dir), bytes_);
+        }
+    }
+    return false;
 }
 
 // Caches that carry the tool's own tag: only the names it gives its files.

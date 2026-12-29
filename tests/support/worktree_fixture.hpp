@@ -3,6 +3,7 @@
 #pragma once
 
 #include "lol/app/worktree.hpp"
+#include "lol/os/file.hpp"
 
 #include "support/app_fakes.hpp"
 #include <fcntl.h>
@@ -18,9 +19,14 @@
 #include <filesystem>
 #include <format>
 #include <fstream>
+#include <functional>
 #include <iterator>
+#include <map>
+#include <optional>
 #include <set>
 #include <string>
+#include <string_view>
+#include <utility>
 #include <vector>
 
 namespace lol::app::test {
@@ -56,6 +62,29 @@ inline bool same(const std::filesystem::path& a, const std::filesystem::path& b)
     return std::filesystem::weakly_canonical(a) == std::filesystem::weakly_canonical(b);
 }
 
+// Does the filesystem under `dir` say when a file was made? Without it no install is proven.
+inline bool tells_births(const std::filesystem::path& dir) {
+    return os::born(dir).has_value();
+}
+
+// Until what is written next to `p` is younger than `p`: a file's time is a clock tick.
+inline void next_tick(const std::filesystem::path& p) {
+    struct stat was{};
+    struct stat now{};
+    REQUIRE(::lstat(p.c_str(), &was) == 0);
+    const auto probe = p.parent_path() / "probe";
+    do {
+        write_file(probe, "x");
+        REQUIRE(::lstat(probe.c_str(), &now) == 0);
+        std::filesystem::remove(probe);
+    } while (std::pair{now.st_ctim.tv_sec, now.st_ctim.tv_nsec} <=
+             std::pair{was.st_ctim.tv_sec, was.st_ctim.tv_nsec});
+}
+
+inline void patch(const std::filesystem::path& file) {
+    std::ofstream(file, std::ios::app) << "// patched by hand\n";
+}
+
 // Puts this process back in the directory it is in now, however the test ends.
 struct Back {
     std::filesystem::path was = std::filesystem::current_path();
@@ -75,6 +104,7 @@ struct Pruning {
     TempDir dir;
     GitRunner git{dir.path()};
     std::filesystem::path root = make_repo(git, dir.path(), true);
+    std::map<std::string, std::string, std::less<>> env{}; // of the lol that prunes, all of it
 
     Pruning() {
         write_file(root / ".gitignore", "/build/\n/out/\n/tmp/\n/node_modules/\n.env\n");
@@ -142,6 +172,10 @@ struct Pruning {
 
     PruneReport prune(PruneOptions options = {}) {
         options.base = "origin/main";
+        options.env = [this](std::string_view name) {
+            const auto it = env.find(name);
+            return it != env.end() ? std::optional{it->second} : std::nullopt;
+        };
         auto r = prune_worktrees(root, options, git.runner());
         INFO((r ? std::string{} : r.error().message));
         REQUIRE(r.has_value());
@@ -218,6 +252,37 @@ struct Trash : Pruning {
         return std::ranges::contains(r.emptied, at) &&
                !std::filesystem::exists(std::filesystem::symlink_status(at)) &&
                !git.git(root, {"worktree", "list"}).contains(at.filename().string());
+    }
+};
+
+// What a tool leaves in a worktree: `make` fills one with it.
+struct Kinds : Trash {
+    using Make = std::function<void(const std::filesystem::path&)>;
+
+    // What `make` left there goes, all of it.
+    void goes(const Make& make) {
+        const auto wt = worktree("goes");
+        make(wt);
+        const auto at = trash(wt);
+        const auto r = prune({.now = next_day});
+        INFO(kept_why(r, at));
+        CHECK(gone(r, at));
+    }
+
+    // With `change` made to it the worktree is not even moved: the file `why` (or one in there)
+    // keeps it.
+    void
+    stays(const std::string& name, const Make& make, const Make& change, const std::string& why) {
+        INFO(name);
+        const auto wt = worktree(name);
+        make(wt);
+        change(wt);
+        land(wt);
+        const auto before = files(wt);
+        const auto r = prune({.now = moved});
+        INFO(kept_why(r, wt));
+        CHECK(kept_why(r, wt).starts_with("ignored " + why));
+        CHECK(files(wt) == before);
     }
 };
 

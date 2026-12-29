@@ -1,10 +1,7 @@
 // What a build, an install or a test run leaves in a worktree, kind by kind: it goes, and a note or
 // a patched file in the middle of it stays. Each kind is laid out as the tool itself does it (tried
 // with npm 11, pnpm 10, yarn 4, Cargo 1.85 and 1.100, pytest 9, mypy 1 and ruff 0.17).
-#include "lol/os/file.hpp"
-
 #include "support/worktree_fixture.hpp"
-#include <sys/stat.h>
 #include <unistd.h>
 
 #include <catch2/catch_test_macros.hpp>
@@ -14,7 +11,6 @@
 #include <cstring>
 #include <filesystem>
 #include <format>
-#include <functional>
 #include <set>
 #include <string>
 #include <utility>
@@ -31,27 +27,8 @@ using std::chrono::system_clock;
 constexpr std::string_view kTag = "Signature: 8a477f597d28d172789f06886806bc55\n"
                                   "# This file is a cache directory tag created by ";
 
-// Does the filesystem under `dir` say when a file was made? Without it no install is proven.
-bool tells_births(const fs::path& dir) {
-    return lol::os::born(dir).has_value();
-}
-
-// Until what is written next to `p` is younger than `p`: a file's time is a clock tick.
-void next_tick(const fs::path& p) {
-    struct stat was{};
-    struct stat now{};
-    REQUIRE(::lstat(p.c_str(), &was) == 0);
-    const auto probe = p.parent_path() / "probe";
-    do {
-        write_file(probe, "x");
-        REQUIRE(::lstat(probe.c_str(), &now) == 0);
-        fs::remove(probe);
-    } while (std::pair{now.st_ctim.tv_sec, now.st_ctim.tv_nsec} <=
-             std::pair{was.st_ctim.tv_sec, was.st_ctim.tv_nsec});
-}
-
 // A repo of many languages; `make` fills a worktree with what a tool leaves there.
-struct Tools : Trash {
+struct Tools : Kinds {
     Tools() {
         write_file(
             root / ".gitignore",
@@ -66,39 +43,7 @@ struct Tools : Trash {
         git.git(root, {"commit", "-q", "-m", "tools"});
         git.git(root, {"push", "-q", "origin", "main"});
     }
-
-    using Make = std::function<void(const fs::path&)>;
-
-    // What `make` left there goes, all of it.
-    void goes(const Make& make) {
-        const auto wt = worktree("goes");
-        make(wt);
-        const auto at = trash(wt);
-        const auto r = prune({.now = next_day});
-        INFO(kept_why(r, at));
-        CHECK(gone(r, at));
-    }
-
-    // With `change` made to it the worktree is not even moved: the file `why` (or one in there)
-    // keeps it.
-    void
-    stays(const std::string& name, const Make& make, const Make& change, const std::string& why) {
-        INFO(name);
-        const auto wt = worktree(name);
-        make(wt);
-        change(wt);
-        land(wt);
-        const auto before = files(wt);
-        const auto r = prune({.now = moved});
-        INFO(kept_why(r, wt));
-        CHECK(kept_why(r, wt).starts_with("ignored " + why));
-        CHECK(files(wt) == before);
-    }
 };
-
-void patch(const fs::path& file) {
-    std::ofstream(file, std::ios::app) << "// patched by hand\n";
-}
 
 // ---- node_modules: files, then the installer's record
 // --------------------------------------------
@@ -351,7 +296,7 @@ TEST_CASE("app: an installed node_modules goes, a patched package or a note in i
         [](const fs::path& wt) { write_file(wt / "node_modules/.cache/x/y.json", "{}"); },
         "node_modules/.cache/x/y.json");
     t.stays(
-        "norecord", // Bun, and yarn 1, whose record tells of the last install only
+        "norecord", // yarn 1, whose record tells of the last install only
         install,
         [](const fs::path& wt) {
             fs::rename(wt / "node_modules/.package-lock.json", wt / "node_modules/.yarn-integrity");

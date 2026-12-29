@@ -1,6 +1,8 @@
 #pragma once
 
 #include "lol/app/command.hpp"
+#include "lol/app/worktree.hpp"
+#include "lol/app/worktree_installs.hpp"
 #include "lol/tools/fs.hpp"
 
 #include <sys/stat.h>
@@ -17,6 +19,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -50,17 +53,35 @@ files_of(const std::filesystem::path& tree, const std::string& commit, const Run
 // (`Testing/notes.txt` may be someone's), and it answers for one file, not for a directory.
 class Evidence {
 public:
-    // `committed`: the files of the commit the worktree's branch holds.
-    Evidence(std::filesystem::path tree, std::filesystem::path repo_root, Committed committed)
+    // `committed`: the files of the commit the worktree's branch holds. `options` has the
+    // environment Bun's cache is found by, and the stop that ends a read.
+    Evidence(std::filesystem::path tree,
+             std::filesystem::path repo_root,
+             Committed committed,
+             const PruneOptions& options,
+             RunCommand run)
         : tree_(std::move(tree))
         , repo_root_(std::move(repo_root))
-        , committed_(std::move(committed)) {}
+        , committed_(std::move(committed))
+        , env_(options.env)
+        , run_(std::move(run))
+        , bytes_{.stop = options.stop} {}
 
     // Is there evidence that a build, an install or a run makes the file `rel` again and that
     // nobody wrote to it since? Or that the main checkout has it too: the top-level `.env*` lol -w
     // copied in, the same bytes in a regular file. Any other `.env*`, and what the guards kept in
     // `tmp/lol/kept/`, never.
     [[nodiscard]] bool again(const std::filesystem::path& rel);
+
+    // Asks first for all that reads no file whole: until read_owed(), one that has the size it
+    // should have is taken to have the bytes, too.
+    void read_later() { bytes_.later = true; }
+
+    // From here on bytes are read. False: none were owed, every answer so far stands.
+    [[nodiscard]] bool read_owed() {
+        bytes_.later = false;
+        return std::exchange(bytes_.owed, false);
+    }
 
     // How late `rel` goes, one the rules know: 0 = in its turn, else after all the files that a
     // rule reads it to answer for, in this order.
@@ -83,7 +104,7 @@ private:
         bool (Evidence::*made)(const Place&);
     };
 
-    static const std::array<Rule, 8> kRules;
+    static const std::array<Rule, 9> kRules;
 
     // Each output, relative to the build tree, and when at the latest its own command wrote it, in
     // nanoseconds since the epoch.
@@ -112,6 +133,8 @@ private:
 
     [[nodiscard]] bool by_ninja(const std::filesystem::path& rel);
     [[nodiscard]] bool by_installer(const Place& at);
+    [[nodiscard]] bool by_bun(const Place& at);
+    [[nodiscard]] bool by_venv(const std::filesystem::path& rel);
     [[nodiscard]] bool by_cargo(const Place& at);
     [[nodiscard]] bool by_yarn(const Place& at);
     [[nodiscard]] bool by_vitest(const Place& at);
@@ -120,7 +143,11 @@ private:
     [[nodiscard]] bool by_mypy(const Place& at);
     [[nodiscard]] bool by_ruff(const Place& at);
 
-    [[nodiscard]] bool is_ninja_tree(const std::filesystem::path& dir) const;
+    // The text of a file as the commit has it; nullopt = it has none, or git cannot say.
+    [[nodiscard]] std::optional<std::string> committed_text(const std::string& rel) const;
+    // The packages that the lockfiles and the requirements in the commit name.
+    [[nodiscard]] const std::unordered_set<std::string>& named_packages();
+    [[nodiscard]] bool is_ninja_tree(const std::filesystem::path& dir);
     [[nodiscard]] const NinjaLog& ninja_log(const std::filesystem::path& dir);
     // Does `dir` hold the cache tag this tool writes? "" = one that names no tool.
     [[nodiscard]] bool tagged(const std::filesystem::path& dir, std::string_view tool);
@@ -135,12 +162,19 @@ private:
     std::filesystem::path tree_;
     std::filesystem::path repo_root_;
     Committed committed_;
+    config::EnvLookup env_;
+    RunCommand run_;
+    Bytes bytes_;
     // Each asked of the disk once, before the first file that needs it goes.
+    std::map<std::filesystem::path, bool> ninja_trees_;
     std::map<std::filesystem::path, NinjaLog> ninja_logs_;
     std::map<std::filesystem::path, std::optional<Install>> installs_;
     std::map<std::filesystem::path, bool> packages_;
     std::map<std::filesystem::path, std::string> tags_;
     std::map<std::filesystem::path, CargoProfile> cargo_;
+    std::map<std::filesystem::path, std::optional<BunInstall>> bun_;
+    std::map<std::filesystem::path, std::optional<Venv>> venvs_;
+    std::optional<std::unordered_set<std::string>> named_{};
 };
 
 } // namespace lol::app::worktrees

@@ -116,6 +116,9 @@ void free_name(const std::filesystem::path& root,
 // counts as free: the other checks still apply.
 [[nodiscard]] std::optional<tools::UniqueFd> lock_unless_live(tools::UniqueFd dir);
 
+// Has a process its working directory in `dir`, or its program? As far as this user may see.
+[[nodiscard]] bool process_inside(const std::filesystem::path& dir);
+
 // What began in `tree`, or shows in no status of it: asked right before it is moved or emptied.
 // `head` = its commit as it was looked at. nullopt = nothing.
 [[nodiscard]] std::optional<std::string>

@@ -22,19 +22,6 @@ namespace lol::app::worktrees {
 
 namespace fs = std::filesystem;
 
-namespace {
-
-bool any_inside(const std::vector<fs::path>& places, const fs::path& dir) {
-    std::error_code ec;
-    const auto real = fs::weakly_canonical(dir, ec);
-    return !ec && std::ranges::any_of(places, [&](const fs::path& place) {
-        const auto rel = place.lexically_relative(real);
-        return !rel.empty() && *rel.begin() != ".."; // `..cache` is a name inside it
-    });
-}
-
-} // namespace
-
 std::string_view trim(std::string_view s) {
     while (!s.empty() && std::isspace(static_cast<unsigned char>(s.front())) != 0) {
         s.remove_prefix(1);
@@ -427,6 +414,15 @@ std::optional<tools::UniqueFd> lock_unless_live(tools::UniqueFd dir) {
     return dir;
 }
 
+bool process_inside(const fs::path& dir) {
+    std::error_code ec;
+    const auto real = fs::weakly_canonical(dir, ec);
+    return !ec && std::ranges::any_of(os::process_places(), [&](const fs::path& place) {
+        const auto rel = place.lexically_relative(real);
+        return !rel.empty() && *rel.begin() != ".."; // `..cache` is a name inside it
+    });
+}
+
 std::optional<std::string>
 in_use_now(const fs::path& tree, const std::string& head, const RunCommand& run) {
     if (merge_head(tree, run)) {
@@ -435,7 +431,7 @@ in_use_now(const fs::path& tree, const std::string& head, const RunCommand& run)
     if (const auto now = git_ok(run, tree, {"rev-parse", "HEAD"}); !now || trim(*now) != head) {
         return "a commit was made in it just now";
     }
-    if (any_inside(os::process_places(), tree)) {
+    if (process_inside(tree)) {
         return "a process is running inside it";
     }
     return std::nullopt;

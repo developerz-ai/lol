@@ -504,6 +504,74 @@ TEST_CASE("app: what git cannot say of the submodules is never taken for none", 
     p.check_whole();
 }
 
+TEST_CASE("app: the lock of a git killed as it wrote a submodule's config goes, a live one's stays",
+          "[app][worktree]") {
+    // Failure first: each open ended with git's `could not lock config file`, until somebody
+    // deleted it.
+    WithSubmodules p;
+    p.config(WithSubmodules::killed_in("outer"));
+    CHECK_FALSE(p.open().has_value());
+    p.config({});
+    const auto lock = p.git_dir / "modules/sub/config.lock";
+    write_file(lock, "[core]\n");
+    const auto long_ago = std::chrono::system_clock::now() - std::chrono::hours{1};
+
+    std::string why;
+    SECTION("long ago") {
+        write_time(lock, long_ago);
+    }
+    SECTION("just now") {
+        why = "it was written just now";
+    }
+    SECTION("long ago, with somebody at work there") {
+        write_time(lock, long_ago);
+        why = "a process is running in the worktree";
+    }
+    std::expected<Worktree, Error> next;
+    {
+        const Back back;
+        if (why.starts_with("a process")) {
+            fs::current_path(p.tree);
+        }
+        next = p.open();
+    }
+    INFO((next ? std::string{} : next.error().message));
+    CHECK(next.has_value() == why.empty());
+    CHECK(fs::exists(lock) != why.empty());
+    if (why.empty()) {
+        p.check_whole();
+    } else {
+        CHECK(next.error().message.contains(
+            std::format("lol leaves {} as it is: {}", lock.string(), why)));
+    }
+}
+
+TEST_CASE("app: a submodule whose git dir was never finished is made anew", "[app][worktree]") {
+    // As a git leaves it that was killed at the first lines of the config: no object can be there.
+    WithSubmodules p;
+    p.none_yet();
+    const auto modules = p.git_dir / "modules/sub";
+    write_file(p.tree / "sub/.git", "gitdir: ../../../../.git/worktrees/x/modules/sub\n");
+    write_file(modules / "HEAD", "ref: refs/heads/main\n");
+    write_file(modules / "config", "[core]\n");
+    write_file(modules / "config.lock", "");
+    for (const auto* name : {"HEAD", "config.lock"}) {
+        write_time(modules / name, std::chrono::system_clock::now() - std::chrono::hours{1});
+    }
+    SECTION("nothing of it is anybody's") {
+        const auto next = p.open();
+        INFO((next ? std::string{} : next.error().message));
+        REQUIRE(next.has_value());
+        p.check_whole();
+    }
+    SECTION("but a file beside it is") {
+        write_file(p.tree / "sub/notes.txt", "mine\n");
+        CHECK_FALSE(p.open().has_value());
+        CHECK(slurp(p.tree / "sub/notes.txt") == "mine\n");
+        CHECK(fs::exists(modules / "HEAD"));
+    }
+}
+
 TEST_CASE("app: a half made submodule with something of somebody's in it is refused, and stays",
           "[app][worktree]") {
     WithSubmodules p;

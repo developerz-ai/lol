@@ -4,6 +4,7 @@
 #include "lol/app/command.hpp"
 #include "lol/app/error.hpp"
 #include "lol/app/secret_env.hpp"
+#include "lol/config/env.hpp"
 #include "lol/tools/fs.hpp"
 #include "lol/tools/heavy.hpp"
 #include "lol/tools/process.hpp"
@@ -97,10 +98,10 @@ struct SetupCommand {
 
 // What a merged worktree may hold, ignored, and still go to the trash: only what a build or a run
 // makes again, on evidence (an output its build tree's .ninja_log lists and that is no newer than
-// it, one of CMake's or Ninja's own files at that tree's root, lol's scratch `tmp/lol/` outside
-// `tmp/lol/kept/`), and the top-level `.env*` lol -w copied in, same bytes as the main checkout's.
-// With anything else in it, the worktree stays where it is: the report names the file. Nothing is
-// copied anywhere.
+// it, one of CMake's or Ninja's own files at that tree's root, a file an installer put there, lol's
+// scratch `tmp/lol/` outside `tmp/lol/kept/`), and the top-level `.env*` lol -w copied in, same
+// bytes as the main checkout's. With anything else in it, the worktree stays where it is: the
+// report names the file. Nothing is copied anywhere.
 
 struct PruneOptions {
     // What "merged" is checked against: `origin/main`. Empty: the remote's HEAD (`origin/HEAD`),
@@ -112,6 +113,8 @@ struct PruneOptions {
     std::stop_token stop{};
     // A worktree is emptied once it has been in the trash for a day.
     std::chrono::system_clock::time_point now = std::chrono::system_clock::now();
+    // Where Bun keeps its cache.
+    config::EnvLookup env = config::process_env();
 };
 
 struct PruneReport {
