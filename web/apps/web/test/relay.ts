@@ -101,9 +101,8 @@ export class FakeHost implements Host {
   now(): number {
     return this.time;
   }
-  online(): boolean {
-    return this.network;
-  }
+  /** Handed on by itself, as the browser's may be. */
+  online = (): boolean => this.network;
   later(run: () => void, ms: number): () => void {
     const timer = { at: this.time + ms, run };
     this.#timers.add(timer);

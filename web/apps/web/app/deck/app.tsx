@@ -313,11 +313,14 @@ function Unopened(props: { readonly error: unknown; readonly again: () => void }
 
 function Sheets(): JSX.Element {
   const nav = useNav();
-  const close = (): void => nav.close();
   return (
     <Loading>
       <Show when={nav.sheet()} keyed>
         {(sheet) => {
+          // A dialog says that it was shut a turn later: another one may be open by then.
+          const close = (): void => {
+            if (nav.sheet() === sheet) nav.close();
+          };
           switch (sheet.name) {
             case 'start':
               return (

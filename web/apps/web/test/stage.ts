@@ -103,8 +103,8 @@ const METHODS: Readonly<Record<string, (this: Element, ...given: never[]) => unk
   },
   close() {
     this.removeAttribute('open');
-    // Told afterwards, as in a browser: whoever closes it is done by then.
-    queueMicrotask(() => this.listenerFor('close')?.({ target: this }));
+    // Told in a turn of its own, as in a browser: what was done meanwhile is drawn by then.
+    setTimeout(() => this.listenerFor('close')?.({ target: this }));
   },
   append(child: never) {
     this.appendChild(child);

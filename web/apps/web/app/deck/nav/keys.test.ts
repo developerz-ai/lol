@@ -1,9 +1,10 @@
 // Whose the letters are. Between two places that take text there is no moment in which they belong
 // to nobody, or a word that was meant for a task would run in a shell, or open sheets.
-import { expect, test } from '@ultimat3/testing';
+import { describe, expect, test } from '@ultimat3/testing';
 import { browser } from '../../../test/browser';
 import { describeStage } from '../../../test/stage';
 import { ROOMY } from '../parts/media';
+import type { Sheet } from './place';
 
 const HTOP = 'home/9';
 
@@ -110,25 +111,45 @@ describeStage(
       expect(desk.fake.terminals.at(-1)?.focused).toBe(focused + 5);
     });
 
-    test('a sheet has the letters until it is shut, not until the page hears that it is', async () => {
-      it.stage().nav.open({ name: 'keys' });
-      await it.until(() => it.page().find('dialog') !== null);
-      const dialog = it.page().find('dialog') as unknown as HTMLDialogElement;
-      const { focused = 0 } = desk.fake.terminals.at(-1) ?? {};
-      const usual = document.querySelector;
-      document.querySelector = (selector: string) =>
-        (dialog.parentNode as Element).querySelectorAll(selector)[0] ?? null;
-      try {
-        expect(desk.press('l')).toBe(true);
-        // As Escape does. Its `close` is told a turn later.
-        dialog.close();
-        expect(desk.press('l')).toBe(false);
-      } finally {
-        document.querySelector = usual;
+    describe('shut by Escape, a sheet is told of it only a turn later', () => {
+      /** Does something in between. */
+      const onceShut = async (of: Sheet, run: () => void) => {
+        it.stage().nav.open(of);
+        await it.until(() => it.page().find('dialog') !== null);
+        const dialog = it.page().find('dialog') as unknown as HTMLDialogElement;
+        const usual = document.querySelector;
+        document.querySelector = (selector: string) =>
+          (dialog.parentNode as Element).querySelectorAll(selector)[0] ?? null;
+        try {
+          expect(desk.press('l')).toBe(true);
+          dialog.close();
+          run();
+        } finally {
+          document.querySelector = usual;
+        }
+      };
+
+      test('a letter is the terminal’s by then', async () => {
+        const { focused = 0 } = desk.fake.terminals.at(-1) ?? {};
+        await onceShut({ name: 'keys' }, () => {
+          expect(desk.press('l')).toBe(false);
+          expect(sheet()).toBe('keys');
+        });
+        expect(desk.fake.terminals.at(-1)?.focused).toBe(focused + 1);
+        await it.until(() => sheet() === undefined);
+      });
+
+      for (const of of [{ name: 'start', text: 'the old one' }, { name: 'switch' }] as const) {
+        test(`a shortcut opens the next one, and that stays: after "${of.name}"`, async () => {
+          await onceShut(of, () => expect(desk.hold('N').defaultPrevented).toBe(true));
+          await it.settle();
+          await it.until(() => it.page().find('dialog textarea') !== null);
+          expect([sheet(), words() === 'the old one']).toEqual(['start', false]);
+          it.stage().nav.close();
+          await it.settle();
+          expect(sheet()).toBeUndefined();
+        });
       }
-      expect(sheet()).toBe('keys');
-      expect(desk.fake.terminals.at(-1)?.focused).toBe(focused + 1);
-      await it.until(() => sheet() === undefined);
     });
 
     test('in the middle of a line the rest is its too, but not of a line meant for a sheet', async () => {

@@ -27,6 +27,7 @@ import { hubNotifier } from '../../../../packages/relay/src/notify';
 import { type Relay, startRelay } from '../../../../packages/relay/src/server';
 import { Store } from '../../../../packages/relay/src/store/store';
 import { hubVerifier } from '../../../../packages/relay/src/token';
+import { shaking } from '../../test/shake';
 
 const HERE = '127.0.0.1';
 const BOX = 'box-1.example.com';
@@ -38,6 +39,8 @@ const LIMIT_MS = 300_000;
 const WHOLE_MS = 200_000;
 /** For one thing to happen, however busy the machine is; then the test is red, and says for what. */
 const PATIENCE_MS = 45_000;
+/** To look for races: see there. */
+const shake = shaking(Number(Bun.env.SHAKE ?? 0));
 
 /** Closed here once more, the last one first: a test that ran out of time does not come to it. */
 const left: AsyncDisposable[] = [];
@@ -99,6 +102,7 @@ const handOn = (page: PageLike, logs: readonly string[]) => {
   /** What stood in the terminal when one looked last. */
   let printed = '';
   const wait = async (what: string, seen: () => Promise<boolean>): Promise<void> => {
+    await shake.step();
     const end = Math.min(performance.now() + PATIENCE_MS, over);
     // A page that is being loaded has nothing to ask.
     while (!(await seen().catch(() => false))) {
@@ -137,7 +141,10 @@ const handOn = (page: PageLike, logs: readonly string[]) => {
       ${does}
     })()`);
   return {
-    run,
+    run: async <T>(script: string): Promise<T> => {
+      await shake.step();
+      return await run<T>(script);
+    },
     wait,
     until,
     type,
@@ -160,10 +167,10 @@ const handOn = (page: PageLike, logs: readonly string[]) => {
       await type(text);
       await until(`${field}?.value === ${JSON.stringify(text)}`);
     },
-    /** A line for the shell, once there is one that hears. */
+    /** A line for the shell, once the page has given the terminal the keys: a person does nothing for it. */
     enter: async (line: string): Promise<void> => {
-      const keys = '[data-state="live"] .xterm-helper-textarea';
-      await use('focus', 'the terminal', `document.querySelector('${keys}')`);
+      const keys = `document.querySelector('[data-state="live"] .xterm-helper-textarea')`;
+      await until(`${keys} !== null && document.activeElement === ${keys}`);
       await type(line);
       await pressKey(page, 'Enter');
     },
@@ -202,6 +209,7 @@ e2eTest(
     using _ = realClock();
     const logs: string[] = [];
     const it = handOn(page, logs);
+    await shake.pages();
     await page.goto('/auth/sso/github');
     await it.until(`location.pathname === '/deck'`);
     const hub = new URL(page.url()).origin;
@@ -299,9 +307,10 @@ e2eTest(
     await it.run('Object.assign(window, { isOld: true }) && location.reload()');
     await it.until('window.isOld === undefined');
     await it.reads('echo installed');
-    // On at once, as somebody who types: the first letter is the shell's too.
+    // On at once, with the keys alone: the first letter is the shell's too.
     await pressKey(page, 'Escape');
-    await it.enter('echo there $((6 * 7))');
+    await it.type('echo there $((6 * 7))');
+    await pressKey(page, 'Enter');
     await it.prints('cart.ts:3:export', 'back 42', 'there 42');
   },
   { timeoutMs: LIMIT_MS },

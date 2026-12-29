@@ -88,9 +88,9 @@ export function Shortcuts(): null {
     const isLetter =
       !(event.altKey || event.ctrlKey || event.metaKey) &&
       (event.key.length === 1 || event.key === 'Enter');
-    const sheet = nav.sheet()?.name;
+    const sheet = isShut() ? undefined : nav.sheet()?.name;
     // A sheet asked for and not drawn yet: until it is, a letter would go into what lies under it.
-    if (isLetter && sheet !== undefined && !isOver(event.target) && !isShut()) return true;
+    if (isLetter && sheet !== undefined && !isOver(event.target)) return true;
     const shortcut = shortcutOf(event, isLetter && isTaken(event));
     if (shortcut === undefined) return false;
     // Somebody writes in it. Nor may the browser have the key: its Ctrl+K leads away as well.

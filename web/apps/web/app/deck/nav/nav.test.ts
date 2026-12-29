@@ -169,23 +169,94 @@ describe('sheets', () => {
     expect(seen()).toEqual(['', undefined]);
   });
 
-  test('one that is closed has no more keys: a browser takes the step back only later', () => {
-    const { nav, seen, host } = open('#/box/home/b1');
-    let arrive = (): void => {};
-    const { history } = host;
-    const { back } = history;
-    Object.assign(history, {
-      back: () => {
-        arrive = back;
-      },
+  describe('a browser takes the step back of one that is closed only later', () => {
+    /** With a sheet that was just closed. `land` is the browser, taking the steps it was asked for. */
+    const closing = () => {
+      const world = open('#/box/home/b1');
+      const { history } = world.host;
+      const { back } = history;
+      const asked: (() => void)[] = [];
+      Object.assign(history, { back: () => void asked.push(back) });
+      /** Answers how many. */
+      const land = (): number => {
+        const steps = asked.splice(0);
+        for (const step of steps) step();
+        return steps.length;
+      };
+      world.nav.open({ name: 'keys' });
+      world.nav.close();
+      return { ...world, land };
+    };
+    const HERE = '#/box/home/b1';
+
+    test('until then it has no more keys', () => {
+      const { seen, land, host } = closing();
+      expect(seen()).toEqual([HERE, undefined]);
+      land();
+      expect(seen()).toEqual([HERE, undefined]);
+      expect(host.history.state).toEqual({ deck: { depth: 0 } });
     });
-    nav.open({ name: 'keys' });
-    expect(seen()).toEqual(['#/box/home/b1', 'keys']);
-    nav.close();
-    expect(seen()).toEqual(['#/box/home/b1', undefined]);
-    arrive();
-    expect(seen()).toEqual(['#/box/home/b1', undefined]);
-    expect(history.state).toEqual({ deck: { depth: 0 } });
+
+    test('the next one stays, as it is, and closing it is one step', () => {
+      const { nav, seen, land, entries } = closing();
+      nav.open({ name: 'start', text: 'typed' });
+      expect(seen()).toEqual([HERE, 'start']);
+      const drawn = nav.sheet();
+      land();
+      seen();
+      expect(nav.sheet()).toBe(drawn);
+      expect(entries()).toBe(2);
+      nav.close();
+      land();
+      expect(seen()).toEqual([HERE, undefined]);
+      nav.back();
+      expect(seen()).toEqual(['#/', undefined]);
+    });
+
+    test('one that is closed as well by then takes no second step', () => {
+      const { nav, seen, land, host } = closing();
+      nav.close();
+      nav.open({ name: 'switch' });
+      nav.close();
+      nav.close();
+      expect(land()).toBe(1);
+      expect(seen()).toEqual([HERE, undefined]);
+      expect(host.history.state).toEqual({ deck: { depth: 0 } });
+    });
+
+    test('"Back" by then is a step of its own, and does not lead out of the deck', () => {
+      const { nav, seen, land } = closing();
+      nav.back();
+      expect(land()).toBe(1);
+      expect(seen()).toEqual(['#/', undefined]);
+    });
+
+    test('the page under it may move on', () => {
+      const { nav, seen, land, entries } = closing();
+      nav.go({ at: 'box', box: 'home/b2' }, { replace: true });
+      land();
+      expect(seen()).toEqual(['#/box/home/b2', undefined]);
+      nav.go({ at: 'settings' });
+      expect(entries()).toBe(2);
+    });
+
+    test('somewhere else one stays, and comes back from', () => {
+      const { nav, seen, land, entries } = closing();
+      nav.go({ at: 'settings' });
+      land();
+      expect(seen()).toEqual(['#/settings', undefined]);
+      expect(entries()).toBe(2);
+      nav.back();
+      land();
+      expect(seen()).toEqual([HERE, undefined]);
+    });
+
+    test('also where a link leads', () => {
+      const { seen, land, click } = closing();
+      click('#/settings');
+      land();
+      expect(seen()).toEqual(['#/settings', undefined]);
+    });
   });
 
   test('one that was open at a reload still closes', () => {
