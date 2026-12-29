@@ -5,18 +5,55 @@
 // was never made. Without optimization that crashes. First the value, then its names, is right with
 // every compiler. Their -Wmaybe-uninitialized sees only some of the places.
 
-const BINDING = /\bauto\s*&{0,2}\s*\[[^\]]*\]\s*=[^;{}]*?\bco_await\b/g;
+/** Comments, then raw strings, strings and characters; 1'000 is a number. */
+const NOT_CODE =
+  /\/\/(?:\\\n|[^\n])*|\/\*[\s\S]*?\*\/|(?<!\w)(?:u8|[uUL])?R"([^()\\\s]{0,16})\([\s\S]*?\)\1"|"(?:\\[\s\S]|[^"\\\n])*"|(?<![\da-fA-F])'(?:\\[\s\S]|[^'\\\n])*'/g;
 
-/** One `file:line: what to write` per structured binding of a co_await, sorted. */
+/** Up to where the value of a structured binding begins: `auto [a, b] =`, `{` or `(`. */
+const BINDING = /\bauto\s*&{0,2}\s*\[[^\]]*\]\s*(?=[={(])/g;
+
+const TOKEN = /[;{}]|\bco_await\b/g;
+
+/** Whether the value that begins at `from` waits, itself and not in the body of a lambda. */
+function awaits(code: string, from: number): boolean {
+  let block = { awaits: false, statements: false };
+  const outer: (typeof block)[] = [];
+  TOKEN.lastIndex = from;
+  for (let token = TOKEN.exec(code); token !== null; token = TOKEN.exec(code)) {
+    if (token[0] === 'co_await') block.awaits = true;
+    else if (token[0] === '{') {
+      outer.push(block);
+      block = { awaits: false, statements: false };
+    } else {
+      const around = token[0] === '}' ? outer.pop() : undefined;
+      if (around === undefined) {
+        if (outer.length === 0) return block.awaits; // the end of the statement
+        block.statements = true;
+      } else {
+        // Braces with a statement in them are a lambda's body; without one, a value's.
+        if (block.awaits && !block.statements) around.awaits = true;
+        block = around;
+      }
+    }
+  }
+  return block.awaits;
+}
+
+/** One `file:line: what to write` per structured binding of a co_await, sorted by file. */
 export function boundAwaits(sources: ReadonlyMap<string, string>): string[] {
   const out: string[] = [];
-  for (const [file, text] of sources) {
-    for (const { index } of text.matchAll(BINDING)) {
-      const line = text.slice(0, index).split('\n').length;
+  for (const [file, text] of [...sources].sort(([a], [b]) => (a < b ? -1 : 1))) {
+    if (!text.includes('co_await')) continue;
+    const code = text.replace(NOT_CODE, (found) => found.replace(/[^\n]/g, ' '));
+    let line = 1;
+    let counted = 0;
+    for (const { 0: head, index } of code.matchAll(BINDING)) {
+      if (!awaits(code, index + head.length)) continue;
+      for (; counted < index; counted++) if (code.charCodeAt(counted) === 10) line++;
       out.push(
         `${file}:${line}: GCC 15 miscompiles \`auto [a, b] = co_await …\`: write \`auto awaited = co_await …; auto& [a, b] = awaited;\` (scripts/lib/awaited.ts)`,
       );
     }
   }
-  return out.sort();
+  return out;
 }

@@ -5,19 +5,38 @@ const found = (text: string): string[] =>
   boundAwaits(new Map([['src/a.cpp', text]])).map((one) => one.split(': ')[0] ?? '');
 
 describe('boundAwaits', () => {
-  test('a structured binding of a co_await is named with its line, however it is written', () => {
-    expect(found('\nauto [ec, n] = co_await read(c);\n')).toEqual(['src/a.cpp:2']);
-    expect(found('const auto [ec] =\n    co_await timer.async_wait(kTuple);')).toHaveLength(1);
-    expect(found('auto&& [a, b] = co_await (one() && two());')).toHaveLength(1);
-    expect(found('if (auto [ec] = co_await dial(); ec) {')).toHaveLength(1);
-    expect(found('auto [a, b] = split(co_await line());')).toHaveLength(1);
+  test('each structured binding of a co_await is named with its line', () => {
+    const one = '\nauto [ec, n] = co_await read(c);\n';
+    expect(found(one)).toEqual(['src/a.cpp:2']);
+    expect(found(`/* a\nb */${one}ok();${one}`)).toEqual(['src/a.cpp:3', 'src/a.cpp:5']);
   });
 
-  test('the value first is right, and so is a co_await that is not of the binding', () => {
-    expect(found('auto awaited = co_await read(c);\nauto& [ec, n] = awaited;')).toEqual([]);
-    expect(found('auto [a, b] = pair();\nco_await done();')).toEqual([]);
-    expect(
-      found('const auto [a, b] = with([](H& h) -> awaitable<R> { co_return co_await h.run(); });'),
-    ).toEqual([]);
+  test.each([
+    'const auto [ec] =\n    co_await timer.async_wait(kTuple);',
+    'auto&& [a, b] = co_await (one() && two());',
+    'if (auto [ec] = co_await dial(); ec) {',
+    'auto [a, b] = split(co_await line());',
+    'auto [a, b] = Pair{co_await one(), 2};',
+    'auto [a, b]{co_await f()};',
+    'auto [a, b](co_await f());',
+    'auto [a, b] /* result */ = co_await f();',
+    "auto [a, b] = at(1'000, co_await f());",
+    'auto [a, b] = co_await run([] { stop(); });',
+  ])('it is found however it is written: %s', (text) => {
+    expect(found(text)).toHaveLength(1);
+  });
+
+  test.each([
+    'auto awaited = co_await read(c);\nauto& [ec, n] = awaited;',
+    'auto [a, b] = pair();\nco_await done();',
+    'const auto [a, b] = with([](H& h) -> awaitable<R> { co_return co_await h.run(); });',
+    'auto [a, b] = with([] { if (x) { co_await y(); } });',
+    'auto [a, b] = split("co_await");',
+    'auto [a, b] = split(R"x(" co_await )x");',
+    "auto [a, b] = split('\"', co_awaited, '\"');",
+    '// Avoid auto [a, b] = co_await read();',
+    '/* auto [a, b] =\n co_await read(); */',
+  ])('what is right is left alone: %s', (text) => {
+    expect(found(text)).toEqual([]);
   });
 });
