@@ -108,6 +108,14 @@ std::expected<std::string, Error> run_shell(std::string_view command,
                                             std::chrono::milliseconds timeout,
                                             const proc::GroupWatch& watch,
                                             const std::stop_token& stop) {
+    const auto stopped = [] {
+        return std::unexpected(Error{.code = Code::command_failed,
+                                     .message = "a `!command` key was stopped, as lol ends",
+                                     .fix = {}});
+    };
+    if (stop.stop_requested()) {
+        return stopped(); // it waited for its turn meanwhile
+    }
     const auto deadline = std::chrono::steady_clock::now() + timeout;
     std::array<int, 2> pipe_fds{-1, -1};
     if (os::pipe2(pipe_fds.data(), O_CLOEXEC) != 0) {
@@ -155,9 +163,7 @@ std::expected<std::string, Error> run_shell(std::string_view command,
     std::optional<int> status;
     while (!status) {
         if (stop.stop_requested()) {
-            return std::unexpected(Error{.code = Code::command_failed,
-                                         .message = "a `!command` key was stopped, as lol ends",
-                                         .fix = {}});
+            return stopped();
         }
         if (std::chrono::steady_clock::now() >= deadline) {
             return std::unexpected(
@@ -276,13 +282,13 @@ std::expected<std::string, Error> KeyResolver::resolve(std::string_view spec) {
     return value;
 }
 
-bool KeyResolver::runs_command(std::string_view spec) const {
+bool KeyResolver::runs_command(std::string_view spec, std::string_view refused) const {
     if (!spec.starts_with('!')) {
         return false;
     }
     const std::scoped_lock lock{mutex_};
     const auto it = commands_.find(trim(spec.substr(1)));
-    return it == commands_.end() || !it->second->value;
+    return it == commands_.end() || !it->second->value || *it->second->value == refused;
 }
 
 std::expected<std::string, Error> KeyResolver::run_once(const std::string& command,

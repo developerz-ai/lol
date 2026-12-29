@@ -442,6 +442,8 @@ asio::awaitable<GitStop::Answer> GitStop::answer(std::filesystem::path at) {
             env.push_back(std::format("{}={}", kNames.at(k), words[k + 1]));
         }
     }
+    // Another file for `git config` alone: a push goes by the real one.
+    std::erase_if(env, [](const std::string& e) { return e.starts_with("GIT_CONFIG="); });
     env.emplace_back("LC_ALL=C");
     env.emplace_back("GIT_OPTIONAL_LOCKS=0");
     words.erase(words.begin(), words.begin() + kNames.size() + 1);
@@ -449,25 +451,23 @@ asio::awaitable<GitStop::Answer> GitStop::answer(std::filesystem::path at) {
     if (ask.git.empty()) {
         co_return go; // `git log commit`
     }
-    if (ask.asks_config) {
+    if (ask.scope == guards::CommitScope::none) {
         auto argv =
             git_with(ask, {"config", "-z", "--get-regexp", std::string(guards::kPushConfig)});
-        std::string rows; // none of them, and git exits with 1
+        std::string rows;
         const auto read =
             co_await run_git(std::move(argv), cwd, env, [&rows](std::string_view chunk) {
                 rows += chunk;
                 return true;
             });
-        if (!read) {
-            co_return stop(std::format(
-                "not pushed: lol could not read which branches it sends ({}).", read.error()));
+        if (!read || (read->exit_code != 0 && read->exit_code != 1)) { // 1: there is no such row
+            co_return stop(
+                std::format("not pushed: lol could not read where it goes ({}).", failed(read)));
         }
         ask = guards::read_git(words, cwd, rows);
-    }
-    if (!ask.refusal.empty()) {
-        co_return stop(ask.refusal);
-    }
-    if (ask.scope == guards::CommitScope::none) {
+        if (!ask.refusal.empty()) {
+            co_return stop(ask.refusal);
+        }
         auto why = co_await read_push(ask, cwd, env);
         co_return why.empty() ? go : stop(std::move(why));
     }
@@ -548,8 +548,9 @@ asio::awaitable<std::string> GitStop::read_commit(const guards::GitAsk& ask,
     co_return std::string();
 }
 
-// The commits a push sends that no remote-tracking branch has and that were made since `since`, the
-// oldest first. None for a name git does not know: the push says so itself.
+// The commits a push sends that its remote has not, as far as the clone knows, and that were made
+// since `since`, the oldest first. What another remote has is new to this one. None for a name git
+// does not know: the push says so itself.
 asio::awaitable<std::expected<std::vector<std::string>, std::string>>
 GitStop::unsent(const guards::GitAsk& ask,
                 const std::filesystem::path& cwd,
@@ -560,7 +561,9 @@ GitStop::unsent(const guards::GitAsk& ask,
     const auto list = [&] {
         auto argv = git_with(ask, {"rev-list", "--reverse", "--timestamp"});
         std::ranges::copy(ask.revs, std::back_inserter(argv));
-        std::ranges::copy(std::array{"--not", "--remotes", "--"}, std::back_inserter(argv));
+        argv.emplace_back("--not");
+        std::ranges::copy(ask.has, std::back_inserter(argv));
+        argv.emplace_back("--");
         return run_git(std::move(argv), cwd, env, Lines([&](std::string_view line) {
                            std::int64_t at = 0;
                            (void)std::from_chars(line.data(), line.data() + line.size(), at);
@@ -605,9 +608,9 @@ GitStop::unsent(const guards::GitAsk& ask,
     co_return out;
 }
 
-// Why a push must not go: a commit no remote has yet holds a secret, however it was made (a script,
-// a rebase, a hook that added a file). Empty: it may. Of a merge its message is read and what
-// settling its conflicts added (`--remerge-diff`): what it brings has commits of its own.
+// Why a push must not go: a commit that is new to its remote holds a secret, however it was made (a
+// script, a rebase, a hook that added a file). Empty: it may. Of a merge its message is read and
+// what settling its conflicts added (`--remerge-diff`): what it brings has commits of its own.
 asio::awaitable<std::string> GitStop::read_push(const guards::GitAsk& ask,
                                                 const std::filesystem::path& cwd,
                                                 const std::vector<std::string>& env) {

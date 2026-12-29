@@ -521,9 +521,17 @@ Verdict inspect_one(const Parsed& parsed, const Where& start, Line& whole, int d
             if (auto r = check_stash(*g, where)) {
                 return *r;
             }
-            auto why = g->sub == "push" ? push_refusal(read_push(g->args), g->dir, where.repo_root)
-                                        : std::string();
-            if (!why.empty()) {
+            if (g->sub != "push") {
+                continue;
+            }
+            // By its words, so that nothing before it runs for nothing. Where it goes by the
+            // configuration, the stop asks git (tools/git_stop.hpp).
+            const auto push = read_push(g->args);
+            if (auto why = push_refusal(push, g->dir, where.repo_root); !why.empty()) {
+                why += push.by_name()
+                           ? " If the configuration sends it to another branch, name that "
+                             "one: `git push -f origin main:<branch>`."
+                           : "";
                 return Redirect{std::move(why)};
             }
         }

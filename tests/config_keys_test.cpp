@@ -79,6 +79,8 @@ TEST_CASE("keys: literal, env and command keys resolve; commands run once", "[co
     CHECK(keys.resolve("!pass show mar").value() == "secret-from-pass");
     CHECK(keys.resolve("! pass show mar ").value() == "secret-from-pass");
     CHECK_FALSE(keys.runs_command("!pass show mar"));
+    CHECK_FALSE(keys.runs_command("!pass show mar", "an-older-one"));
+    CHECK(keys.runs_command("!pass show mar", "secret-from-pass"));
     CHECK(runner.runs() == 1);
     CHECK(keys.resolved_values() ==
           std::vector<std::string>{"literal-key", "mar_live_from_env", "secret-from-pass"});
@@ -157,6 +159,19 @@ TEST_CASE("keys: a key that is known is given while its command runs again",
     CHECK(renewed);
     CHECK(keys.resolve("!token").value() == "key-number-2");
     CHECK(runs == 2);
+}
+
+TEST_CASE("keys: no command is started once lol stops", "[config][keys]") {
+    std::stop_source stop;
+    stop.request_stop();
+    int started = 0;
+    const auto run = lol::config::shell_runner({.started = [&](pid_t) { ++started; }, .ended = {}},
+                                               std::chrono::seconds{30},
+                                               stop.get_token());
+    const auto queued = run("echo a-key");
+    REQUIRE_FALSE(queued.has_value());
+    CHECK_THAT(queued.error().message, ContainsSubstring("stopped"));
+    CHECK(started == 0);
 }
 
 TEST_CASE("keys: a command still running is ended when lol stops", "[config][keys]") {

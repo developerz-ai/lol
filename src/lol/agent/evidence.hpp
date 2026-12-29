@@ -87,20 +87,6 @@ struct Evidence {
 // hold in this request too, and not the prompt they came in.
 [[nodiscard]] std::string said_before(const provider::Messages& history);
 
-// Shell commands that print the blob id of each path, in order, run from the checkout's top:
-// `printf '%s\n' … | git hash-object --stdin-paths`, each at most kHashBatch bytes long; a path
-// that git would not read there as it is written (a line break in it, a `"` in front) gets a
-// `git hash-object -- '<path>'` of its own. Run on the shell's blocking pool, never the agent's
-// strand.
-inline constexpr std::size_t kHashBatch = std::size_t{128} * 1024;
-
-struct HashBatch {
-    std::string command;
-    std::span<const std::string_view> paths; // what it hashes, in order: views into the caller's
-};
-
-[[nodiscard]] std::vector<HashBatch> hash_object_batches(std::span<const std::string_view> paths);
-
 // The size of a change from `git diff --numstat -z` (09 § 6): files, lines, the share of test
 // files, the top `top` files by churn and the rest rolled up per directory. Empty for no change.
 struct ChangeSize {

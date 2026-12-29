@@ -272,13 +272,13 @@ private:
     // Each is out of quota, so nobody of them can answer now. True of none.
     [[nodiscard]] bool all_spent(std::span<const std::string> refs) const;
     // provider::NewKey for a try of `asked`: whether the provider of `target` has another key than
-    // `refused` now. One new key a try (`renewed`), and only while `route` is current and the
-    // target still in the chain.
+    // `refused` now. One new key a provider and try (`renewed`), and only while `route` is current
+    // and the target still in the chain.
     boost::asio::awaitable<bool> renew_key(const ModelRef& asked,
                                            const provider::Target& target,
                                            const std::string& refused,
                                            const Route& route,
-                                           bool& renewed);
+                                           std::vector<std::string>& renewed);
 
     // A key command under way, for all who wait for it.
     struct KeyRun {
@@ -289,12 +289,12 @@ private:
         std::optional<config::Error> error{}; // why no key came; under mutex_
     };
 
-    // Until the command of `entry` has given another key than `refused` (empty: a first one), which
-    // is then in resolved_keys_ and every connection. It runs once for all who ask. One that gives
-    // none, or takes longer than HubDeps::key_wait, is left alone for a minute, and what it prints
-    // late is used from then on; for a call with nobody else to ask (`alone`) it runs again, and is
-    // waited for until it ends.
-    boost::asio::awaitable<std::expected<void, config::Error>>
+    // The key the command of `entry` has given, another than `refused` (empty: a first one), once
+    // on_new_key has told of it and it is in resolved_keys_ and every connection. It runs once for
+    // all who ask. One that gives none, or takes longer than HubDeps::key_wait, is left alone for a
+    // minute, and what it prints late is used from then on; for a call with nobody else to ask
+    // (`alone`) it runs again, and is waited for until it ends.
+    boost::asio::awaitable<std::expected<std::string, config::Error>>
     fetch_key(config::Provider entry, std::string refused, bool alone);
     // Runs it, then closes KeyRun::over.
     void run_key_command(const config::Provider& entry, const std::string& refused, KeyRun& run);

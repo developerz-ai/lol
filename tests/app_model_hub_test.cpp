@@ -2005,7 +2005,8 @@ struct KeyRig {
     provider::Catalog catalog{net, kv, clock};
     Usage usage;
     agent::test::RecordingObserver seen;
-    std::atomic<int> runs = 0; // of the command, this one included
+    std::atomic<int> runs = 0;        // of the command, this one included
+    std::function<void()> on_new_key; // where lol's scrubber learns it
     config::CommandRunner command = [this](std::string_view) {
         return std::format("token-{}", runs.load());
     };
@@ -2035,6 +2036,12 @@ struct KeyRig {
                                           .blocking = std::move(blocking),
                                           .listener = &usage,
                                           .observer = &seen,
+                                          .on_new_key =
+                                              [this] {
+                                                  if (on_new_key) {
+                                                      on_new_key();
+                                                  }
+                                              },
                                           .fallbacks = chain,
                                           .roll = [] { return 0.0; },
                                           .list_wait = std::min<std::chrono::milliseconds>(
@@ -2189,6 +2196,28 @@ TEST_CASE("hub: no key is fetched for a fallback that a reload dropped",
     CHECK_FALSE(ask(hub, kKeyed).has_value());
     CHECK(r.runs == 1); // the key the call began with
     CHECK(r.calls() == Calls{"main Bearer a-literal", "spare Bearer token-1"});
+}
+
+TEST_CASE("hub: each of a chain may have a new key in one call", "[app][provider][failover]") {
+    // Failure first: the first model had one and was down all the same, so the 401 of the fallback
+    // ended the call.
+    KeyRig r;
+    r.both[1].key = "!another";
+    auto hub = r.hub();
+    r.refuse(1);
+    for (int i = 0; i < 5; ++i) {
+        r.net.script.emplace_back(response(503, "busy"));
+    }
+    r.refuse(1);
+    const auto reply = ask(hub, kKeyed);
+    REQUIRE(reply.has_value());
+    CHECK(reply->provider == "spare");
+    CHECK(r.runs == 4); // each a first one and a new one
+    const auto calls = r.calls();
+    REQUIRE(calls.size() == 8);
+    CHECK(calls[1] == "main Bearer token-2");
+    CHECK(calls[6] == "spare Bearer token-3");
+    CHECK(calls[7] == "spare Bearer token-4");
 }
 
 TEST_CASE("hub: a 401 that no new key cures goes to the fallback at once",
@@ -2406,6 +2435,30 @@ TEST_CASE("hub: a first key whose command hangs holds no other call up",
     CHECK((other && other->has_value()));
     REQUIRE(reply.has_value()); // nobody stands in, so it waited for the key
     CHECK(r.calls() == Calls{"spare Bearer a-literal", "main Bearer token-1"});
+    CHECK(r.runs == 1);
+}
+
+TEST_CASE("hub: a first key is used by nobody before the scrubber has it",
+          "[app][provider][failover][concurrency]") {
+    // Failure first: a list asked for meanwhile, as `/model` does, took it from the resolver, which
+    // has it a moment earlier, and sent it out while what comes back could not be masked yet.
+    HungKeyRig r{false, std::chrono::hours{1}, 1, false};
+    r.stuck = false;
+    std::atomic<bool> told = false;
+    std::optional<bool> early;
+    bool listed = false;
+    r.net.on_list = [&] { early = !told; }; // the first request that is sent with it
+    r.on_new_key = [&] {
+        boost::asio::co_spawn(
+            r.io, r.hub.models("main"), [&](const std::exception_ptr&, const auto& models) {
+                listed = models.has_value();
+            });
+        std::this_thread::sleep_for(std::chrono::milliseconds{50}); // room for it to be early
+        told = true;
+    };
+    CHECK(r.ask(kKeyed).has_value());
+    CHECK(listed);
+    CHECK(early == false);
     CHECK(r.runs == 1);
 }
 

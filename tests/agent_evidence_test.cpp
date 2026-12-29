@@ -2,6 +2,8 @@
 #include "lol/agent/compact.hpp"
 #include "lol/agent/evidence.hpp"
 #include "lol/agent/history.hpp"
+#include "lol/agent/open_work.hpp"
+#include "lol/agent/user_work.hpp"
 #include "lol/prompt/library.hpp"
 #include "lol/prompt/render.hpp"
 
@@ -795,11 +797,16 @@ namespace {
 
 // A checkout with a submodule, `sub`, that has one of its own, `sub/deep`: a commit in each.
 struct Nested {
-    // git as lol's shell starts it.
+    // git as lol's shell starts it, and like it no more of an output than its cap.
     struct GitShell final : Shell {
+        std::size_t cap = std::string::npos;
+
         asio::awaitable<std::expected<ShellResult, std::string>> run(std::string command,
                                                                      fs::path cwd) override {
-            co_return run_sh(cwd, "export GIT_OPTIONAL_LOCKS=0; " + command);
+            auto ran = run_sh(cwd, "export GIT_OPTIONAL_LOCKS=0; " + command);
+            ran.truncated = ran.output.size() > cap;
+            ran.output.resize(std::min(ran.output.size(), cap));
+            co_return ran;
         }
     };
 
@@ -824,19 +831,18 @@ struct Nested {
         REQUIRE(ran.exit_code == 0);
     }
 
-    std::uint64_t work() {
+    // `mine`: what was uncommitted before the run.
+    Evidence look(const lol::guards::UserWork& mine = {}) {
         return run_co(
-                   [](Shell& s, TempDir& d, CommandLog& l, std::string from)
-                       -> asio::awaitable<Evidence> {
-                       EvidenceCollector ev(s, d.path(), std::move(from));
-                       co_return co_await ev.collect("done", l, "goal");
-                   },
-                   shell,
-                   dir,
-                   log,
-                   start)
-            .work();
+            [](Nested& r, const lol::guards::UserWork& before) -> asio::awaitable<Evidence> {
+                EvidenceCollector ev(r.shell, r.dir.path(), r.start, before);
+                co_return co_await ev.collect("done", r.log, "goal");
+            },
+            *this,
+            mine);
     }
+
+    std::uint64_t work() { return look().work(); }
 
     // Each step is work never seen before, and a second look at the same is none.
     void each_counts(std::initializer_list<std::string_view> steps) {
@@ -887,6 +893,80 @@ TEST_CASE("evidence: a new file in a submodule counts alone, by its name and its
                       "echo r > 'sub/\"q.txt'",
                       "echo n > sub/deep/n.txt",
                       "echo m > sub/deep/n.txt"});
+}
+
+TEST_CASE("evidence: the judge reads what is open in a submodule, each kind of work alone",
+          "[agent][judge]") {
+    // Failure first: git's numstat has no row for a new file and `+0 -0` for an edit, so a run
+    // whose work had landed there was judged on "(no changes)".
+    const auto [step, words] = GENERATE(table<std::string, std::string>({
+        {"echo n > sub/new.txt", "sub | submodule, not committed in it: new file new.txt\n"},
+        {"echo c > sub/a.txt", "sub | submodule, not committed in it: a.txt\n"},
+        {"rm sub/b.txt", "sub | submodule, not committed in it: deleted b.txt\n"},
+        {"git -C sub commit -q --allow-empty -m two", "sub | submodule, now at commit HEAD\n"},
+        {"git -C sub commit -q --allow-empty -m two && for i in 0 1 2 3 4 5 6 7 8 9; do "
+         "echo n > sub/n$i.txt; done",
+         "sub | submodule, now at commit HEAD; not committed in it: new file n0.txt, new file "
+         "n1.txt, new file n2.txt, new file n3.txt, new file n4.txt, new file n5.txt, new file "
+         "n6.txt, new file n7.txt and 2 more\n"},
+    }));
+    CAPTURE(step);
+    Nested repo;
+    CHECK_FALSE(repo.look().changed());
+    repo.sh(step);
+    auto row = words;
+    if (const auto at = row.find("HEAD"); at != std::string::npos) {
+        row.replace(
+            at, 4, run_sh(repo.dir.path(), "git -C sub rev-parse HEAD").output.substr(0, 12));
+    }
+    const auto seen = repo.look();
+    const auto text = seen.render();
+    INFO(text);
+    CHECK(seen.changed());
+    CHECK(text.contains("Diff vs the run's start commit:\n" + row));
+}
+
+TEST_CASE("evidence: what was open in a submodule before the run is the user's, what is new not",
+          "[agent][judge]") {
+    // Failure first: a submodule had no hash in the user's record, so that the run's own work in
+    // one that was open already was shown to nobody.
+    Nested repo;
+    repo.sh("echo mine > sub/a.txt && echo mine > sub/mine.txt");
+    const auto mine = run_co(
+        [](Nested& r) -> asio::awaitable<lol::guards::UserWork> {
+            co_return co_await record_user_work(r.shell, r.dir.path());
+        },
+        repo);
+    const auto before = repo.look(mine);
+    INFO(before.render());
+    CHECK_FALSE(before.changed());
+    CHECK(before.user_work == "- sub (unchanged since)");
+
+    // The names alone would not tell: the run wrote into the user's file.
+    repo.sh("echo more >> sub/mine.txt");
+    const auto after = repo.look(mine);
+    INFO(after.render());
+    CHECK(after.changed());
+    CHECK(after.diff_stat ==
+          "sub | submodule, not committed in it: a.txt, new file mine.txt (the user's uncommitted "
+          "work was in it before the request; changed further since)");
+    CHECK(after.user_work == "- sub (changed further since)");
+}
+
+TEST_CASE("evidence: a look into a submodule that is cut short is said", "[agent][judge]") {
+    // Failure first: only what git printed of the checkout around it was asked for its end.
+    const auto [files, then] = GENERATE(table<int, std::string>({
+        {600, "true"},             // more than lol reads of its status
+        {60, "git -C sub add -A"}, // and of what is staged there, whose records are longer
+    }));
+    CAPTURE(files);
+    Nested repo;
+    repo.shell.cap = 4096;
+    repo.sh("echo n > sub/new.txt");
+    CHECK_FALSE(repo.look().diff_stat.contains("[cut: "));
+    repo.sh(std::format(
+        "i=0; while [ $i -lt {} ]; do echo n > sub/n$i.txt; i=$((i+1)); done; {}", files, then));
+    CHECK(repo.look().diff_stat.contains("[cut: git printed more than lol reads; "));
 }
 
 TEST_CASE("evidence: a look never takes the user's index, and a file only touched is no work",

@@ -72,6 +72,18 @@ public:
         return values.empty() ? std::string() : std::move(values.back());
     }
 
+    [[nodiscard]] std::set<std::string_view> remotes() const {
+        constexpr std::string_view kRemote = "remote.";
+        std::set<std::string_view> out;
+        for (const auto& [name, value] : all_) {
+            if (const auto end = name.rfind('.');
+                name.starts_with(kRemote) && end >= kRemote.size()) {
+                out.insert(name.substr(kRemote.size(), end - kRemote.size()));
+            }
+        }
+        return out;
+    }
+
     // Where a push of `branch` goes that names no remote.
     [[nodiscard]] std::string remote_of(std::string_view branch) const {
         for (const auto& key : {std::format("branch.{}.pushremote", branch),
@@ -81,20 +93,31 @@ public:
                 return name;
             }
         }
-        constexpr std::string_view kRemote = "remote.";
-        std::set<std::string_view> remotes;
-        for (const auto& [name, value] : all_) {
-            if (const auto end = name.rfind('.');
-                name.starts_with(kRemote) && end >= kRemote.size()) {
-                remotes.insert(name.substr(kRemote.size(), end - kRemote.size()));
-            }
-        }
-        return remotes.size() == 1 ? std::string(*remotes.begin()) : "origin";
+        const auto any = remotes();
+        return any.size() == 1 ? std::string(*any.begin()) : "origin";
     }
 
 private:
     std::vector<std::pair<std::string_view, std::string_view>> all_;
 };
+
+// The revisions that `remote` has, as far as the clone knows. None for a URL or a path: git keeps
+// no branches of those. A name with a `*` would name other remotes, too.
+Words known_there(const Rows& config, std::string_view remote) {
+    const auto remotes = config.remotes();
+    if (!remotes.contains(remote) || remote.find_first_of("*?[\\") != std::string_view::npos) {
+        return {};
+    }
+    Words out;
+    for (const auto& other : remotes) { // `team/private` is another remote than `team`
+        if (other.size() > remote.size() && other.starts_with(remote) &&
+            other[remote.size()] == '/') {
+            out.push_back(std::format("--exclude={}/*", other));
+        }
+    }
+    out.push_back(std::format("--remotes={}", remote));
+    return out;
+}
 
 // What `row`, a `remote.<name>.push`, makes of `spec`, whose whole name is `full`. Empty: it is not
 // about it.
@@ -115,7 +138,7 @@ std::string sent_as(std::string_view row, std::string_view spec, std::string_vie
 
 } // namespace
 
-bool Push::asks_config() const {
+bool Push::by_name() const {
     return !deletes && (specs.empty() || std::ranges::any_of(specs, is_name));
 }
 
@@ -196,6 +219,10 @@ Push as_configured(Push push, std::string_view rows, const std::filesystem::path
     const Rows config(rows);
     const auto current = read_head_branch(checkout_of(dir));
     const auto remote = push.remote.empty() ? config.remote_of(current) : push.remote;
+    push.has = known_there(config, remote);
+    if (push.deletes) {
+        return push; // by the names on the line alone
+    }
     const auto sends = config.all(std::format("remote.{}.push", remote));
     const auto how = config.last("push.default");
     // Where `branch` goes by the branch it was made from; empty: by its own name.
@@ -248,12 +275,15 @@ Words pushed_revs(const Push& push) {
     }
     Words revs;
     for (std::string_view spec : push.specs) {
+        if (spec.starts_with('^')) {
+            continue; // leaves out that ref: its commits may go with another one
+        }
         spec.remove_prefix(spec.starts_with('+') ? 1 : 0);
         const auto rev = spec.substr(0, spec.find(':'));
-        if (rev == "refs/tags/*") {
-            revs.emplace_back("--tags");
-        } else if (spec == ":" || rev.contains('*')) {
-            return {"--branches", "--tags"};
+        if (spec == ":") {
+            revs.emplace_back("--branches");
+        } else if (rev.contains('*')) {
+            revs.push_back(std::format("--glob={}", rev));
         } else if (!rev.empty() && rev != "tag") { // `:gone` deletes; `tag v1` is one ref
             revs.emplace_back(rev);
         }

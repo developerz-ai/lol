@@ -107,18 +107,18 @@ struct GitAsk {
     std::vector<std::filesystem::path> files{}; // and what -F names
     bool reads_input = false;                   // -F -
     std::vector<std::string> revs{};            // what a push sends; empty: no commit
+    std::vector<std::string> has{};             // and the revisions that are there already
     std::string refusal{};                      // of a push: it rewrites the default branch
-    bool asks_config = false; // of a push: kPushConfig's rows say what it sends, or where
 };
 
-// What `git config -z --get-regexp` is asked for such a push.
+// What `git config -z --get-regexp` is asked for a push: what it sends, and where, stands there.
 inline constexpr std::string_view kPushConfig =
     R"(^(push\.default|remote\..*|branch\..*\.(merge|remote|pushremote))$)";
 
-// `push_config`: what it answered, once it was asked.
+// `push_config`: what it answered. A push is judged with it, not before.
 [[nodiscard]] GitAsk read_git(std::span<const std::string> words,
                               const std::filesystem::path& cwd,
-                              std::optional<std::string_view> push_config = std::nullopt);
+                              std::string_view push_config = {});
 
 struct SecretHit {
     std::string file{};

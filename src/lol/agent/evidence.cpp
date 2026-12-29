@@ -5,6 +5,7 @@
 #include "lol/agent/context.hpp"
 #include "lol/agent/files.hpp"
 #include "lol/agent/history.hpp"
+#include "lol/agent/open_work.hpp"
 #include "lol/agent/user_work.hpp"
 #include "lol/guards/guards.hpp"
 #include "lol/prompt/library.hpp"
@@ -92,6 +93,29 @@ std::vector<Change> changes_in(std::string_view numstat) {
     return out;
 }
 
+// Each submodule that is not as the commit has it gets a row, before all others, since it has no
+// churn to be ranked by. git's numstat has none for new files and `+0 -0` for an edit.
+void show_submodules(std::vector<Change>& changes, std::span<const SubmoduleWork> submodules) {
+    for (const auto& work : submodules) {
+        const auto counted = std::ranges::find(changes, work.path, &Change::path);
+        const bool moved = counted != changes.end() && counted->added > 0;
+        if (counted != changes.end()) {
+            changes.erase(counted);
+        }
+        auto line = one_line(work.path) + " | submodule";
+        if (work.commit.empty()) {
+            line += ", git does not say what is in it";
+        }
+        if (moved && !work.commit.empty()) {
+            line += ", now at commit " + work.commit;
+        }
+        if (!work.open.empty()) {
+            line += std::format("{} not committed in it: {}", moved ? ';' : ',', work.open);
+        }
+        changes.insert(changes.begin(), {.path = work.path, .line = std::move(line)});
+    }
+}
+
 std::string lines_of(const std::vector<std::string>& lines, std::size_t limit) {
     std::string out;
     for (std::size_t i = 0; i < std::min(lines.size(), limit); ++i) {
@@ -105,11 +129,12 @@ std::string lines_of(const std::vector<std::string>& lines, std::size_t limit) {
 
 // The run's changes and the user's uncommitted work, told apart (contracts § 4). Nothing is said
 // about who changed a file when that is not known.
-// `dirty`: what git says is uncommitted now. What lol itself prints into (`own`) is in `changes`
-// no more; the user's list says what it is.
+// `dirty`: what git says is uncommitted now, `submodules` those among it. What lol itself prints
+// into (`own`) is in `changes` no more; the user's list says what it is.
 void set_apart(Evidence& ev,
                const std::vector<Change>& changes,
                const std::set<std::string>& dirty,
+               const std::vector<SubmoduleWork>& submodules,
                const guards::UserWork& mine,
                const OwnOutput& own) {
     std::vector<std::string> run;
@@ -123,7 +148,11 @@ void set_apart(Evidence& ev,
         return;
     }
     std::map<std::string_view, bool> compared; // each file is read once
-    const auto unchanged = [&mine](const guards::UserFile& file) {
+    const auto unchanged = [&mine, &submodules](const guards::UserFile& file) {
+        const auto below = std::ranges::find(submodules, file.path, &SubmoduleWork::path);
+        if (below != submodules.end()) {
+            return file.hash == below->hash;
+        }
         std::error_code ec;
         const auto path = mine.root / file.path;
         // A file that grew past what is ever hashed has changed: never read whole for that.
@@ -179,115 +208,6 @@ boost::asio::awaitable<fs::path> top_of(Shell& shell, const fs::path& cwd) {
         path.remove_suffix(1);
     }
     co_return path.empty() ? cwd : fs::path(std::string(path));
-}
-
-// A number into a running hash, without a string on the heap.
-std::uint64_t mix(std::uint64_t value, std::uint64_t hash) {
-    std::array<char, 20> digits{};
-    const auto end = std::to_chars(digits.begin(), digits.end(), value).ptr;
-    return fnv1a(std::string_view(digits.data(), static_cast<std::size_t>(end - digits.data())),
-                 hash);
-}
-
-// `git status`, lockless as lol's shell starts git. It names no file that was only touched.
-constexpr std::string_view kStatus = "git status --porcelain -z --untracked-files=all";
-
-// One file of it, `XY path\0`: how it is staged, how it differs from that, and the raw path from
-// the checkout's top. ' ' = not at all, '?' = untracked.
-struct Uncommitted {
-    char staged = ' ';
-    char open = ' ';
-    std::string_view path{};
-};
-
-std::vector<Uncommitted> uncommitted_in(std::string_view status) {
-    std::vector<Uncommitted> out;
-    while (!status.empty()) {
-        const auto record = status.substr(0, status.find('\0'));
-        status.remove_prefix(std::min(status.size(), record.size() + 1));
-        if (record.size() < 4) {
-            continue;
-        }
-        out.push_back({.staged = record[0], .open = record[1], .path = record.substr(3)});
-        const auto moved = [](char c) { return c == 'R' || c == 'C'; };
-        if (moved(record[0]) || moved(record[1])) { // `XY to\0from\0`
-            status.remove_prefix(std::min(status.size(), status.find('\0') + 1));
-        }
-    }
-    return out;
-}
-
-// `hash` with the blob id of each path (root-relative, under `top`), by `git hash-object` through
-// the shell: the content is read on its pool, never on the agent's strand.
-boost::asio::awaitable<std::uint64_t>
-blob_hash(Shell& shell, std::span<const std::string_view> paths, fs::path top, std::uint64_t hash) {
-    for (const auto& batch : hash_object_batches(paths)) {
-        auto blobs = co_await shell.run(batch.command, top);
-        if (blobs && blobs->exit_code == 0 && !blobs->truncated) {
-            hash = fnv1a(blobs->output, hash);
-            continue;
-        }
-        // One path git cannot hash (it went, or is no file) stops its batch: only that batch's
-        // paths go one by one, so an edit to the others still counts. What git says about a
-        // failure is hashed too.
-        for (const auto path : batch.paths) {
-            const std::array one{path};
-            for (const auto& single : hash_object_batches(one)) {
-                auto blob = co_await shell.run(single.command, top);
-                hash = fnv1a(blob ? blob->output : blob.error(), fnv1a(path, hash));
-            }
-        }
-    }
-    co_return hash;
-}
-
-boost::asio::awaitable<std::uint64_t>
-submodule_hash(Shell& shell, fs::path top, std::uint64_t hash);
-
-// `hash` with these files as they are now: name and content. A link is its target's name, never
-// followed; a submodule its commit and what is open in it; anything else (a socket, a file that
-// is gone) its name alone.
-boost::asio::awaitable<std::uint64_t>
-open_hash(Shell& shell, std::vector<Uncommitted> open, fs::path top, std::uint64_t hash) {
-    std::vector<std::string_view> files;
-    for (const auto& file : open) {
-        hash = fnv1a(file.path, hash);
-        const auto path = top / file.path;
-        std::error_code ec;
-        const auto status = fs::symlink_status(path, ec);
-        if (fs::is_symlink(status)) {
-            const auto target = fs::read_symlink(path, ec);
-            hash = fnv1a(ec ? ec.message() : target.native(), hash);
-        } else if (fs::is_regular_file(status)) {
-            const auto runs = status.permissions() & fs::perms::owner_exec;
-            hash = mix(static_cast<std::uint64_t>(runs), hash);
-            files.push_back(file.path);
-        } else if (fs::is_directory(status) && file.open != '?') {
-            hash = co_await submodule_hash(shell, path, hash);
-        }
-    }
-    co_return co_await blob_hash(shell, files, std::move(top), hash);
-}
-
-// The commit a submodule is on, what is staged there and what is not. Its own submodules count too.
-boost::asio::awaitable<std::uint64_t>
-submodule_hash(Shell& shell, fs::path top, std::uint64_t hash) {
-    // A prefix: no checkout begins here, and git answers for the one around it.
-    const auto staged =
-        co_await shell.run("test -z \"$(git rev-parse --show-prefix)\" && git rev-parse HEAD && "
-                           "git diff --cached --raw -z --no-renames --no-abbrev HEAD",
-                           top);
-    hash = fnv1a(staged ? staged->output : staged.error(), hash);
-    if (!staged || staged->exit_code != 0) {
-        co_return hash;
-    }
-    const auto status = co_await shell.run(std::string(kStatus), top);
-    if (!status || status->exit_code != 0) {
-        co_return fnv1a(status ? status->output : status.error(), hash);
-    }
-    auto open = uncommitted_in(status->output);
-    std::erase_if(open, [](const Uncommitted& file) { return file.open == ' '; });
-    co_return co_await open_hash(shell, std::move(open), std::move(top), hash);
 }
 
 // A test file by its name or a directory it is in.
@@ -593,41 +513,6 @@ boost::asio::awaitable<std::string> EvidenceCollector::start_commit(Shell& shell
     // The empty tree's id depends on the repo's object format (SHA-1 or SHA-256): ask git.
     auto empty = co_await shell.run("git hash-object -t tree /dev/null", std::move(cwd));
     co_return empty && empty->exit_code == 0 ? std::string(trim(empty->output)) : std::string{};
-}
-
-std::vector<HashBatch> hash_object_batches(std::span<const std::string_view> paths) {
-    constexpr std::string_view kHead = "printf '%s\\n'";
-    constexpr std::string_view kTail = " | git hash-object --stdin-paths";
-    std::vector<HashBatch> out;
-    std::string batch;
-    std::size_t first = 0; // of the open batch
-    const auto close = [&](std::size_t end) {
-        if (!batch.empty()) {
-            out.push_back(
-                {std::move(batch) + std::string(kTail), paths.subspan(first, end - first)});
-            batch.clear();
-        }
-    };
-    for (std::size_t i = 0; i < paths.size(); ++i) {
-        const auto path = paths[i];
-        // --stdin-paths reads lines, drops a carriage return at the end of one, and takes a quote
-        // in front for git's own quoting: such a path goes alone.
-        if (path.contains('\n') || path.ends_with('\r') || path.starts_with('"')) {
-            close(i);
-            out.push_back({"git hash-object -- " + shell_quote(path), paths.subspan(i, 1)});
-            continue;
-        }
-        if (!batch.empty() && batch.size() + path.size() + 4 + kTail.size() > kHashBatch) {
-            close(i);
-        }
-        if (batch.empty()) {
-            batch = kHead;
-            first = i;
-        }
-        batch += ' ' + shell_quote(path);
-    }
-    close(paths.size());
-    return out;
 }
 
 ChangeSize change_size(std::string_view numstat, std::size_t top) {
@@ -942,7 +827,8 @@ EvidenceCollector::collect(std::string final_text, const CommandLog& log, std::s
     if (raw && raw->exit_code == 0) {
         ev.diff_hash = fnv1a(raw->output, ev.diff_hash);
     }
-    auto uncommitted = co_await shell_.run(std::string(kStatus), cwd_);
+    auto uncommitted = co_await shell_.run(std::string(kGitStatus), cwd_);
+    OpenWork work;
     std::vector<Change> changes;
     std::set<std::string> dirty;
     const OwnOutput own;
@@ -983,12 +869,14 @@ EvidenceCollector::collect(std::string final_text, const CommandLog& log, std::s
             });
             // Their content is hashed by git on the shell's pool, never read here: a 2 GB file
             // costs the agent's strand nothing.
-            ev.diff_hash = co_await open_hash(shell_, std::move(open), *top, ev.diff_hash);
+            work = co_await open_work(shell_, std::move(open), *top);
+            ev.diff_hash = mix(work.hash, ev.diff_hash);
+            show_submodules(changes, work.submodules);
         }
     }
 
     if (diff && diff->exit_code == 0) {
-        set_apart(ev, changes, dirty, user_work_, own);
+        set_apart(ev, changes, dirty, work.submodules, user_work_, own);
     } else {
         ev.diff_stat = describe(diff);
         std::vector<std::string> theirs;
@@ -998,13 +886,10 @@ EvidenceCollector::collect(std::string final_text, const CommandLog& log, std::s
         ev.user_work = lines_of(theirs, kUserWorkShown);
     }
     ev.change = co_await change_of(changes, top.value_or(cwd_));
-    for (const auto* probe : {&diff, &raw, &uncommitted}) {
-        if (cut(*probe)) {
-            // Said, never silent: a change past the cap is neither listed nor hashed.
-            ev.diff_stat += "\n[cut: git printed more than lol reads; changes past that point are "
-                            "not shown and do not count as progress]";
-            break;
-        }
+    if (cut(diff) || cut(raw) || cut(uncommitted) || !work.whole) {
+        // Said, never silent: a change past the cap is neither listed nor hashed.
+        ev.diff_stat += "\n[cut: git printed more than lol reads; changes past that point are "
+                        "not shown and do not count as progress]";
     }
 
     const auto prs = own_prs();

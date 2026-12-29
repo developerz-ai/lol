@@ -519,12 +519,12 @@ TEST_CASE("guards: what a push sends, by its words", "[guards]") {
     CHECK(revs({"--force-with-lease", "origin", "HEAD:x", "+a:b", "c"}) == Words{"HEAD", "a", "c"});
     CHECK(revs({"-o", "ci.skip", "origin", "x"}) == Words{"x"});
     CHECK(revs({"origin", "tag", "v1"}) == Words{"v1"});
-    CHECK(revs({"--tags"}) == Words{"--tags", "HEAD"});
-    const Words everything{"--branches", "--tags"};
-    CHECK(revs({"--all"}) == everything);
-    CHECK(revs({"--mirror", "origin"}) == everything);
-    CHECK(revs({"origin", "refs/heads/*:refs/heads/*"}) == everything);
+    CHECK(revs({"--tags"}) == Words{"--glob=refs/tags/*", "HEAD"});
+    CHECK(revs({"--all"}) == Words{"--glob=refs/heads/*"});
+    CHECK(revs({"--mirror", "origin"}) == Words{"--glob=refs/*"});
+    CHECK(revs({"origin", "refs/heads/*:refs/heads/*"}) == Words{"--glob=refs/heads/*"});
     // The names come from another command.
+    const Words everything{"--branches", "--tags"};
     CHECK(read_git(Words{"xargs", "-n1", "git", "push", "origin"}, "/r").revs == everything);
     CHECK(read_git(Words{"timeout", "9", "xargs", "-I{}", "git", "push", "origin", "{}"}, "/r")
               .revs == everything);

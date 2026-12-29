@@ -11,6 +11,8 @@ import { appAuth } from '../app/auth/auth';
 import { sessionAuthenticator } from '../app/auth/authenticator';
 
 export const ORIGIN = 'http://localhost:4300';
+/** Where every request here comes from. */
+export const CLIENT_IP = '203.0.113.7';
 
 export function send(
   routes: readonly Route[],
@@ -25,7 +27,7 @@ export function send(
   return (path: string, init: RequestInit = {}): Promise<Response> =>
     pipeline.handle(new Request(new URL(path, ORIGIN), { redirect: 'manual', ...init }), {
       role: 'web',
-      ip: '203.0.113.7',
+      ip: CLIENT_IP,
     });
 }
 

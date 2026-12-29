@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <array>
 #include <cerrno>
+#include <charconv>
 #include <cstdint>
 #include <format>
 #include <system_error>
@@ -174,6 +175,13 @@ std::uint64_t fnv1a(std::string_view data, std::uint64_t seed) {
         h *= 1099511628211ULL;
     }
     return h;
+}
+
+std::uint64_t mix(std::uint64_t value, std::uint64_t hash) {
+    std::array<char, 20> digits{};
+    const auto end = std::to_chars(digits.begin(), digits.end(), value).ptr;
+    return fnv1a(std::string_view(digits.data(), static_cast<std::size_t>(end - digits.data())),
+                 hash);
 }
 
 std::uint64_t entry_fingerprint(const std::filesystem::path& path) {

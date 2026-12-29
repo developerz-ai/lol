@@ -51,6 +51,8 @@ create_private_unique(const std::filesystem::path& root,
 // FNV-1a 64: stable across runs and platforms, for dedup and progress fingerprints.
 [[nodiscard]] std::uint64_t fnv1a(std::string_view data,
                                   std::uint64_t seed = 14695981039346656037ULL);
+// A number into a running hash of it.
+[[nodiscard]] std::uint64_t mix(std::uint64_t value, std::uint64_t hash);
 
 // What a path holds, for change detection: a regular file's content, a symlink's target text
 // (never followed), another kind by its type; 0 = gone. The file is opened without following a

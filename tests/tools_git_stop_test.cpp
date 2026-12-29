@@ -5,6 +5,7 @@
 #include "lol/guards/guards.hpp"
 #include "lol/tools/builtin.hpp"
 
+#include "support/process_state.hpp"
 #include "support/tools_fakes.hpp"
 
 #include <catch2/catch_test_macros.hpp>
@@ -314,6 +315,91 @@ TEST_CASE("of every branch that the configuration sends, what is new is read",
         CHECK(r.content.contains("- a.txt:2: "));
     }
     CHECK(c.push().empty()); // of feat alone
+}
+
+TEST_CASE("what a pattern sends besides branches and tags is read", "[tools][git_stop]") {
+    Feature c;
+    c.by_script("git notes add -m 'K=" + kKey + "'\n");
+    for (const auto* push : {"git push -q origin 'refs/notes/*:refs/notes/*'",
+                             "git -c remote.origin.push='refs/notes/*:refs/notes/*' push -q",
+                             "git push -q origin 'refs/n*:refs/n*'"}) {
+        CAPTURE(push);
+        const auto r = c.run(push);
+        CHECK(r.is_error);
+        CHECK(r.content.contains(":1: OpenAI-style API key"));
+    }
+    CHECK(c.push().empty()); // of feat alone
+}
+
+TEST_CASE("a branch that a push leaves out hides none of the commits another one brings",
+          "[tools][git_stop]") {
+    Feature c;
+    c.by_script("echo 'K=" + kKey +
+                "' >> a.txt; git commit -qam keyed; git branch wip; git commit "
+                "-q --allow-empty -m top\n");
+    for (const auto* push : {"git push -q origin 'refs/heads/f*:refs/heads/f*' '^refs/heads/wip'",
+                             "git push -q origin feat '^refs/heads/wip'"}) {
+        CAPTURE(push);
+        const auto r = c.run(push);
+        CHECK(r.is_error);
+        CHECK(r.content.contains("- a.txt:2: "));
+    }
+}
+
+TEST_CASE("what another remote has is new to the one a push goes to", "[tools][git_stop]") {
+    Feature c;
+    c.must("git init -q --bare -b main ../p.git; git remote add work ../p.git; git remote add "
+           "origin/mine ../p.git");
+    c.by_script("echo 'K=" + kKey +
+                "' >> a.txt; git commit -qam keyed; git push -q work feat; git "
+                "push -q origin/mine feat\n");
+    for (const auto* push : {"git push -q origin feat",
+                             "git push -q",
+                             "git push -q ../r.git feat",
+                             "git push -q \"$(git remote get-url origin)\" HEAD:y"}) {
+        CAPTURE(push);
+        const auto r = c.run(push);
+        CHECK(r.is_error);
+        CHECK(r.content.contains("- a.txt:2: "));
+    }
+    CHECK_FALSE(c.run("git push -q work feat:z").is_error); // it has the commit already
+}
+
+TEST_CASE("a push whose configuration cannot be read stops", "[tools][git_stop]") {
+    const lol::test::TempDir bin;
+    lol::test::put(bin,
+                   "git",
+                   "#!/bin/sh\nfor a; do\n  [ \"$a\" = --get-regexp ] && { echo 'fatal: out of "
+                   "memory' >&2; exit 128; }\ndone\nPATH=${PATH#*:} exec git \"$@\"\n");
+    std::filesystem::permissions(bin / "git", std::filesystem::perms::owner_all);
+    const char* const had = std::getenv("PATH"); // NOLINT(concurrency-mt-unsafe): one thread
+    const auto dirs = std::format("{}:{}", bin.path().string(), had == nullptr ? "/usr/bin" : had);
+    Feature c;
+    const lol::test::ScopedEnv path{{"PATH", dirs.c_str()}};
+    const auto r = c.run("git -c remote.origin.push=refs/heads/feat:main push -q -f origin feat");
+    CHECK(r.is_error);
+    CHECK(r.content.contains("not pushed: lol could not read where it goes"));
+    CHECK(r.content.contains("out of memory"));
+    CHECK(c.main_is_there());
+}
+
+TEST_CASE("GIT_CONFIG, which a push does not go by, hides no configuration", "[tools][git_stop]") {
+    Feature c;
+    const lol::test::ScopedEnv other{{"GIT_CONFIG", "/nonexistent/config"}};
+    CHECK(c.run("git -c remote.origin.push=refs/heads/feat:main push -q -f origin feat")
+              .content.contains("the shared default branch"));
+    CHECK(c.main_is_there());
+}
+
+TEST_CASE("a push is judged by where the configuration sends it", "[tools][git_stop]") {
+    Feature c;
+    c.must("git checkout -q main; git config remote.origin.push refs/heads/main:refs/heads/mine");
+    c.must("B=main; git push -q -f origin \"$B\"");
+    c.must("F=-f; git push -q $F");
+    // Before the line runs there are only its words. The answer says what to write.
+    CHECK(c.run("git push -q -f").content.contains("`git push -f origin main:<branch>`"));
+    c.must("git push -q -f origin main:mine");
+    CHECK(c.main_is_there());
 }
 
 TEST_CASE("the rows of another remote say nothing of a push", "[tools][git_stop]") {

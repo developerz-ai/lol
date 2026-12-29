@@ -18,15 +18,16 @@ struct Push {
     bool dry = false;     // -n, --dry-run
     std::string remote{}; // as the line names it
     Words specs{};        // `x`, `HEAD:x`, `refs/heads/*` for --all; none: the current branch
+    Words has{}; // what is there already, as revisions: the branches the clone knows of that remote
 
-    // Has the configuration a say in where it goes? It names nothing, or something without a `:`.
-    [[nodiscard]] bool asks_config() const;
+    // May the configuration send it elsewhere? It names nothing, or something without a `:`.
+    [[nodiscard]] bool by_name() const;
 };
 
 // `git push <args>`.
 [[nodiscard]] Push read_push(const Words& args);
 
-// `push`, run in `dir`, with the refspecs that the rows of kPushConfig give it.
+// `push`, run in `dir`, as the rows of kPushConfig have it.
 [[nodiscard]] Push
 as_configured(Push push, std::string_view rows, const std::filesystem::path& dir);
 

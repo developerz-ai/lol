@@ -430,7 +430,7 @@ GitStops git_stops(std::string_view command, const config::Scrubber* known) {
 
 GitAsk read_git(std::span<const std::string> words,
                 const std::filesystem::path& cwd,
-                std::optional<std::string_view> push_config) {
+                std::string_view push_config) {
     GitAsk out;
     const auto stop = stop_in(words, 0);
     const auto g = git_call(Words(stop.begin(), stop.end()), cwd);
@@ -446,16 +446,13 @@ GitAsk read_git(std::span<const std::string> words,
     });
     const bool added = filler != before.end();
     if (g->sub == "push") {
-        auto push = read_push(g->args);
-        out.asks_config = !push_config && push.asks_config();
-        if (push_config) {
-            push = as_configured(std::move(push), *push_config, g->dir);
-        }
+        auto push = as_configured(read_push(g->args), push_config, g->dir);
         out.revs = added ? Words{"--branches", "--tags"} : pushed_revs(push);
         out.refusal = added ? unseen_refusal(push, basename(*filler)) : std::string();
         if (out.refusal.empty()) {
             out.refusal = push_refusal(push, g->dir);
         }
+        out.has = std::move(push.has);
         return out;
     }
     auto args = commit_args(g->args);

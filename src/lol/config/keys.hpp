@@ -43,8 +43,9 @@ public:
 
     [[nodiscard]] std::expected<std::string, Error> resolve(std::string_view spec);
 
-    // Whether resolve(spec) would run a command now, which may take its whole time.
-    [[nodiscard]] bool runs_command(std::string_view spec) const;
+    // Whether renew(spec, refused), or resolve(spec), would run a command now, which may take its
+    // whole time.
+    [[nodiscard]] bool runs_command(std::string_view spec, std::string_view refused = {}) const;
 
     // The provider refused `refused`, a value resolve(spec) gave: what a `!command` printed may
     // have run out, so it runs once more. Of several that ask, one runs it and all get what it
