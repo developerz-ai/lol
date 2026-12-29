@@ -3,14 +3,7 @@
 import type { Pr, Question } from './model';
 
 export type RunState =
-  | 'idle'
-  | 'working'
-  | 'asking'
-  | 'paused'
-  | 'parked'
-  | 'done'
-  | 'blocked'
-  | 'stopped';
+  'idle' | 'working' | 'asking' | 'paused' | 'parked' | 'done' | 'blocked' | 'stopped';
 
 /** `state.json`: written anew and renamed, whenever something in it changed. */
 export interface LinkState {

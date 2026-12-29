@@ -26,12 +26,7 @@ export interface Access {
 
 /** The connection's own refusals; `words` turns them into sentences. */
 export type OwnCode =
-  | 'unreachable'
-  | 'no_network'
-  | 'interrupted'
-  | 'offline'
-  | 'bad_answer'
-  | 'relay_changed';
+  'unreachable' | 'no_network' | 'interrupted' | 'offline' | 'bad_answer' | 'relay_changed';
 
 export interface ConnectionEvents {
   state(state: RelayState, why?: Problem): void;
