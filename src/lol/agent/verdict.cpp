@@ -281,14 +281,11 @@ bool names_data(std::string_view gap, std::string_view data) {
     });
 }
 
-// Did this run fail for want of a browser? Playwright and Puppeteer say so. Of a Playwright run
-// with many tests only the end is kept, the list of those that failed: with none that passed it
-// counts.
+// Did this run fail for want of a browser? Playwright and Puppeteer say so; a list of failed tests
+// alone says nothing of the reason.
 bool lacks_browser(const CommandRecord& run) {
     const auto text = folded(run.output);
-    return text.contains("playwright install") || text.contains("puppeteer browsers install") ||
-           (folded(run.command).contains("playwright test") && text.contains(" › ") &&
-            !text.contains(" passed"));
+    return text.contains("playwright install") || text.contains("puppeteer browsers install");
 }
 
 // A check that failed on what the run had changed: by the `#n` of a run of its line, whoever's, as

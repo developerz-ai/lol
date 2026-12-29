@@ -388,7 +388,7 @@ TEST_CASE("verdict: a red check is let go with a look only when a browser is wha
     CHECK(lets_go("./check.sh", {}, "2 failed: test_total", both)); // red before the run
 
     // As Playwright and Puppeteer say it, also where the gap asks for no look: no round makes it
-    // green. Of many tests only the list of those that failed is left of the output.
+    // green.
     const std::string_view playwright = "║ Please run the following command to download new "
                                         "browsers: ║\n║     npx playwright install";
     const std::string_view puppeteer =
@@ -401,12 +401,9 @@ TEST_CASE("verdict: a red check is let go with a look only when a browser is wha
     for (const auto& gap : {both, plain}) {
         CHECK(lets_go("npm run e2e", {"npm run e2e"}, playwright, gap));
         CHECK(lets_go("npm run e2e", {"npm run e2e"}, puppeteer, gap));
-        CHECK(lets_go("npx playwright test", {"npx playwright test"}, many, gap));
-        // It has a browser of its own: one test passed. Or it never came to a test.
-        CHECK_FALSE(lets_go("npx playwright test",
-                            {"npx playwright test"},
-                            std::string(many) + "  1 passed (2.1s)",
-                            gap));
+        // Of many tests only the list of those that failed is kept: they may have failed for any
+        // reason. Or it never came to a test.
+        CHECK_FALSE(lets_go("npx playwright test", {"npx playwright test"}, many, gap));
         CHECK_FALSE(lets_go("npx playwright test",
                             {"npx playwright test"},
                             "Error: Timed out waiting 60000ms from config.webServer.",

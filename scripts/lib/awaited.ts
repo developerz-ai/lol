@@ -18,10 +18,6 @@ const SPLICE = /\\[^\S\n]*\n/g;
 const NOT_CODE =
   /^[^\S\n]*#(?![^\S\n]*define\b)[^\n]*|\/\/[^\n]*|\/\*[\s\S]*?\*\/|(?<!\w)(?:u8|[uUL])?R"([^()\\\s]{0,16})\([\s\S]*?\)\1"|"(?:\\.|[^"\\\n])*"|(?<![\da-fA-F])'(?:\\.|[^'\\\n])*'/gm;
 
-/** An operator spelled as a word, as the sign it is, as long as the word was. */
-const signs = (code: string): string =>
-  code.replace(/\b(?:and|or|not)\b/g, (word) => ({ and: '&& ', or: '||' })[word] ?? '!  ');
-
 /** As long as it was, with its line ends: what follows keeps its place and its line. */
 const blank = (found: string): string => found.replace(/[^\n]/g, ' ');
 
@@ -173,6 +169,7 @@ function isAsked(text: string, becomes?: 'auto' | 'bool'): boolean {
 
 const BOUND =
   'GCC 15 miscompiles `auto [a, b] = co_await …`: write `auto awaited = co_await …; auto& [a, b] = awaited;`';
+const SPELLED = 'write `&&`, `||` and `!`: a condition beside a co_await is looked for by its sign';
 const EAGER =
   'GCC may ask this condition too late, beside a co_await: take it into a variable before the statement';
 
@@ -217,9 +214,11 @@ export function wrongAwaits(sources: ReadonlyMap<string, string>): string[] {
   for (const [file, text] of [...sources].sort(([a], [b]) => (a < b ? -1 : 1))) {
     if (!text.includes('co_')) continue;
     const pieces = text.split(SPLICE);
-    const code = signs(pieces.join('').replace(NOT_CODE, blank));
+    const code = pieces.join('').replace(NOT_CODE, blank);
+    const spelled = [...code.matchAll(/\b(?:and|or|not)\b/g)];
     const found = expressions(code)
       .flatMap(wrongIn)
+      .concat(spelled.map(({ index }) => ({ index, why: SPELLED })))
       .sort((a, b) => a.index - b.index);
     // The line of a place: the line ends before it, those of joined lines too.
     let line = 1;

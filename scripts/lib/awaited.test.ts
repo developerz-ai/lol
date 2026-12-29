@@ -62,6 +62,21 @@ describe('a structured binding of a co_await', () => {
   });
 });
 
+test.each([
+  'while (c and co_await b()) {',
+  'while ((c)and co_await b()) {',
+  'out = c or(co_await b());',
+  'const bool x = not co_await b();',
+])('an operator spelled as a word is asked for as a sign, which the rule reads: %s', (text) => {
+  expect(wrongAwaits(new Map([['src/a.cpp', text]]))).toEqual([
+    expect.stringContaining('src/a.cpp:1: write `&&`, `||` and `!`'),
+  ]);
+});
+
+test('and as a word of a comment, of a text or of a name it is none', () => {
+  expect(found('co_await b("this and that"); // or not\nauto band = or_else(is_not);')).toEqual([]);
+});
+
 // Built and run at -O0 and -O2: the forms up to `co_return c && co_await b()` with GCC 13.3, 14.4,
 // 15.2, 16.0.1 and 16.2, those after it with 13.3 and 14.4 (15 and 16 end with an internal error on
 // them). GCC runs the await of each although `c` rules it out; Clang 19 and 22 of none.
@@ -75,8 +90,6 @@ describe('a co_await behind a condition', () => {
     'out = (c ? co_await s() : v) + "y";',
     'while (c && co_await b()) {',
     'while (c && !co_await b()) {',
-    'while (c and not co_await b()) {', // the same operators, spelled as words
-    'out = c or co_await b();',
     'for (; c && co_await b();) {',
     '} while (c && co_await b());',
     'while (!(c || co_await b())) {',
