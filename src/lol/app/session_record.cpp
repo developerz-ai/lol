@@ -616,6 +616,7 @@ void Session::set_message(std::string line) {
 
 WorkState Session::work_state() {
     WorkState state{.run = unfinished(), .todo = main_tools_.toolbox->state("main").todo};
+    state.estimated = ledger_->session().estimated;
     {
         const std::scoped_lock lock(agent_mutex_);
         state.message = message_;
@@ -647,7 +648,6 @@ WorkState Session::work_state() {
 
 void Session::save_work(std::string_view status) {
     auto work = work_state();
-    work.estimated = ledger_->session().estimated;
     const std::scoped_lock lock(db_mutex_);
     work.sent = saved_sent_; // the stored messages' own, whatever was sent since
     const auto save = [&]() -> store::Result<void> {
