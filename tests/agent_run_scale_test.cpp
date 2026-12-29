@@ -58,7 +58,7 @@ TEST_CASE("run: twelve merged PRs reach met", "[agent][run][e2e]") {
         numstat += std::format("300\t0\tsrc/m{}.cpp", i) + std::string(1, '\0');
     }
     shell.on("git diff --numstat", 0, numstat);
-    shell.on("git diff --raw", 0, "");
+    shell.on("git diff --cached --raw", 0, "");
     shell.on("git status --porcelain", 0, "");
     shell.on("command -v gh", 127, "");
 

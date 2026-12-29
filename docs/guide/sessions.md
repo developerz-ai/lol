@@ -20,7 +20,7 @@ Behind the state: how far its todo list got, its tokens and, for an unfinished r
 `/resume` does the same inside lol, without the session you are in. A number after `-r` is always a session from that list, never the start of a task.
 
 - A goal that was cut off goes on by itself, from the last finished step. It first checks what has changed in the project since. After a plain line, lol waits for your next one.
-- A run that you paused with Esc, or that reached a limit you set, waits for your next line.
+- A run that you paused with Esc, that reached a limit you set or that stopped to ask you something waits for your next line.
 - A finished one is a conversation you can go on with.
 - The report at the end covers the whole run, however often it stopped: files, tokens, cost, checks and the time lol worked, without the hours in between. What nobody could keep stands under `unknown`, such as the last moments before a power cut.
 

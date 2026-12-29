@@ -15,7 +15,7 @@
 //   with --floor X   only a case under X fails (dispatch lost or a kernel gone scalar); a case
 //                    between X and its budget is a warning (CI on shared runners).
 // --summary appends the verdicts as a Markdown table (CI passes $GITHUB_STEP_SUMMARY).
-// A ratio, not an absolute number: it holds on any CPU. Built by CMake from lol_core (release
+// A ratio, not an absolute number: it holds on any CPU. Built by CMake from lol_kernels (release
 // preset); bench/run.sh and CI run it.
 
 #include "lol/config/scrub.hpp"

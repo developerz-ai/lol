@@ -10,8 +10,8 @@
 namespace lol::app {
 
 // `lol -p` (and `--json`): one judged run, the report on stdout (or the contracts § 6 events),
-// the exit code of contracts § 13: 0 done, 1 stopped, 2 setup, 3 budget. `link`: where its second
-// window is (LOL_LINK, app/link.hpp); empty without one.
+// the exit code of contracts § 13: 0 done, 1 stopped, 2 setup, 3 budget, 4 needs input. `link`:
+// where its second window is (LOL_LINK, app/link.hpp); empty without one.
 [[nodiscard]] int run_headless(const cli::Run& run,
                                const std::filesystem::path& cwd,
                                const std::filesystem::path& link);

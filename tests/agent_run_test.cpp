@@ -62,7 +62,7 @@ struct Rig {
 
     explicit Rig(std::string text = "make the tests pass") : goal(std::move(text)) {
         shell.on("git diff --numstat", 0, "");
-        shell.on("git diff --raw", 0, "");
+        shell.on("git diff --cached --raw", 0, "");
         shell.on("git status --porcelain", 0, "");
         shell.on("command -v gh", 127, "");
         tools.add("bash", [](const auto& c, const auto&) {
@@ -968,7 +968,7 @@ TEST_CASE("run: a proof that no later PR can have broken is not asked for again"
     SECTION("it was asked before the run was resumed") {
         rig.goal.set_gaps({"These proofs are older than the last merge (#8): …"});
     }
-    const auto result = land(rig, std::move(steps), proofs);
+    const auto result = land(rig, std::move(steps), std::move(proofs));
     CHECK(result.status == RunResult::Status::met);
     CHECK(result.verdicts.size() == 1);
 }

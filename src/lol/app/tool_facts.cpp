@@ -375,7 +375,7 @@ std::vector<std::string> dirs_checked_in(const provider::ToolCall& call, const S
 }
 
 bool changes_something(const provider::ToolCall& call) {
-    if (edits(call) || call.name == "undo" || call.name == "pr_write") {
+    if (edits(call) || call.name == "pr_write") {
         return true;
     }
     if (call.name == "task") {

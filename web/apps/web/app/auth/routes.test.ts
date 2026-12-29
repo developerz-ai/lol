@@ -1,18 +1,19 @@
 // Signing in and out through the real pipeline and a real database, against the GitHub of `x dev`.
 import { apiRoutes } from '@ultimat3/cli';
 import { db, sql } from '@ultimat3/db';
-import type { Route } from '@ultimat3/http';
+import type { Middleware, Route } from '@ultimat3/http';
 import { expect, unitTest } from '@ultimat3/testing';
 import { api } from '../../api';
 import { devGithubFetch, devGithubRoute } from '../../dev/github';
 import { whoIn } from '../../shared/who-is-here';
 import { useDatabase } from '../../test/database';
-import { cookiesOf, ORIGIN, send } from '../../test/pipeline';
+import { CLIENT_IP, cookiesOf, ORIGIN, send } from '../../test/pipeline';
 import { frontDoor } from '../pwa/front-door';
 import { appAuth } from './auth';
 import { type Captcha, hcaptcha } from './captcha';
 import { githubProvider } from './github';
 import { signInRoutes } from './routes';
+import { CALLBACK_PATH } from './settings';
 
 useDatabase();
 
@@ -25,6 +26,7 @@ function hub(
   user?: GithubUser | (() => Response),
   auth: typeof appAuth = appAuth,
   captcha?: Captcha,
+  inFront: readonly Middleware[] = [],
 ) {
   const routes = signInRoutes({
     auth,
@@ -48,18 +50,18 @@ function hub(
     handler: () => new Response('the page'),
   };
   return send([...routes, ...apiRoutes(), devGithubRoute, page], {
-    middleware: [frontDoor(() => appAuth().sessions.policy.cookieName)],
+    middleware: [...inFront, frontDoor(() => appAuth().sessions.policy.cookieName)],
   });
 }
 
 const at = (response: Response): string => response.headers.get('location') ?? '';
 
 /** To GitHub and back, as a browser goes: the last answer, and the cookies it leaves. */
-async function signIn(request: ReturnType<typeof hub>, held = '') {
+async function signIn(request: ReturnType<typeof hub>, held = '', browser = {}) {
   const start = await request('/auth/sso/github', { headers: { cookie: held } });
   const cookie = [cookiesOf(start), held].filter((each) => each !== '').join('; ');
   const github = await request(at(start));
-  const back = await request(at(github), { headers: { cookie } });
+  const back = await request(at(github), { headers: { ...browser, cookie } });
   return { back, callback: at(github), cookie, session: cookiesOf(back) };
 }
 
@@ -139,6 +141,23 @@ unitTest('no mail address reaches the database', async () => {
   expect(rows).toEqual([]);
 });
 
+unitTest('nor does the address or the browser somebody signs in from', async () => {
+  const known: unknown[] = [];
+  const look: Middleware = (request, ctx, next) => {
+    if (request.pathname === CALLBACK_PATH) known.push([ctx.ip, request.header('user-agent')]);
+    return next(request, ctx);
+  };
+  const browser = 'a browser that says who it is';
+  const request = hub({ id: 56, login: 'unmarked' }, appAuth, undefined, [look]);
+  await signIn(request, '', { 'user-agent': browser });
+  // The hub knew both: else the empty row would prove nothing.
+  expect(known).toEqual([[CLIENT_IP, browser]]);
+  const rows = await db().query(sql`
+    select s.ip, s.user_agent from x_sessions s join x_users u on u.id = s.user_id
+    where u.external_id = 'gh:56'`);
+  expect(rows).toEqual([{ ip: null, user_agent: null }]);
+});
+
 unitTest('signing out ends the session, empties the device and may be done twice', async () => {
   const request = hub({ id: 77, login: 'leaver' });
   const { session } = await signIn(request);
@@ -185,6 +204,24 @@ const call = (request: ReturnType<typeof hub>, action: { path: string }, session
     headers: { cookie: session, origin: ORIGIN, 'content-type': 'application/json' },
     body: '{}',
   });
+
+unitTest('a session from before loses its address and browser at the next request', async () => {
+  const request = hub({ id: 57, login: 'before' });
+  const { session } = await signIn(request);
+  // Two days on, so that this request also writes when the session was last used.
+  await db().execute(sql`
+    update x_sessions set ip = '203.0.113.7', user_agent = 'an old browser',
+      last_seen_at = last_seen_at - interval '2 days'
+    where user_id = (select id from x_users where external_id = 'gh:57')`);
+  for (const _ of ['clears it', 'is still in']) {
+    const answer = await call(request, api.actions.deckStart.describe(), session);
+    expect(answer.status).toBe(200);
+    const rows = await db().query(sql`
+      select s.ip, s.user_agent, s.last_seen_at > now() - interval '1 day' as used
+      from x_sessions s join x_users u on u.id = s.user_id where u.external_id = 'gh:57'`);
+    expect(rows).toEqual([{ ip: null, user_agent: null, used: true }]);
+  }
+});
 
 unitTest('opening the deck hands the cookie back with its time full again', async () => {
   const request = hub({ id: 120, login: 'daily' });

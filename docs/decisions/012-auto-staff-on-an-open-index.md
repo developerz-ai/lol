@@ -27,4 +27,6 @@ What was checked on 2026-12-16:
 - Two rules are assumptions, not measurements: that a judge of another family sees more, and that a stuck thread does better with one.
 - One more host is contacted, by users who turn auto staff on. Off, no score is fetched and saved picks are not taken up.
 
-2026-12-16; off by default since 2026-12-17
+**Amended 2026-12-20: on by default** (the owner: "main = boss, plan = smart guys, feature = workers"), since v1.1; `LOL_AUTO_STAFF=0` keeps every role on main. The condition above, measured runs that show it better than main alone, is not met: that comparison is owed ([thesis § Limits](../idea/00-thesis.md)). Without the index prices stand for strength, instead of every role going back to main ([04](../idea/04-commands.md) § Auto staff).
+
+2026-12-16; off by default 2026-12-17 to 2026-12-20

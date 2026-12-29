@@ -11,7 +11,7 @@ Agent loop (models, UI, judge) on the laptop; tools (fs, bash, grep, git) on a r
 - What a split would add (the session living on the laptop) isn't a pain anyone has reported.
 
 ## The seam we keep (free)
-Every tool call goes through `Executor` (`src/lol/tools/executor.hpp`): `co_await exec.call(tool, args, ctx) -> ToolResult`. v1 ships only `LocalExecutor`. If remote is ever needed, the cheapest version is **ssh-only**: `lol -H <host>` runs `ssh <host> lol serve --stdio` and speaks JSON-RPC over the channel; ssh does auth. No TCP server, no passwords.
+Every call of a tool that works on the box, MCP servers' included, goes through `Executor` (`src/lol/tools/executor.hpp`): `co_await exec.call(tool, args, ctx) -> ToolResult`. v1 ships only `LocalExecutor`. If remote is ever needed, the cheapest version is **ssh-only**: `lol -H <host>` runs `ssh <host> lol serve --stdio` and speaks JSON-RPC over the channel; ssh does auth. No TCP server, no passwords.
 
 ## Revisit when
 Someone needs one agent session to drive several boxes at once, or a team wants to share one box's tools without giving out ssh access.

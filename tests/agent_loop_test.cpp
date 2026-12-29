@@ -1443,6 +1443,38 @@ TEST_CASE("toolset: denied tools are hidden and refused, local tools win", "[age
     CHECK(out[1].result.content == "sent");
 }
 
+TEST_CASE("toolset: a routed tool runs in the other toolbox, by any spelling; the rest stay",
+          "[agent][loop]") {
+    FakeTools base;
+    FakeTools other;
+    for (auto* box : {&base, &other}) {
+        for (const auto* name : {"mcp", "read"}) {
+            box->add(name, [box, &base](const auto& c, const auto&) {
+                return ok(c, box == &base ? "base" : "other");
+            });
+        }
+    }
+    ToolSet set(base, {});
+    set.route("mcp", other);
+    CHECK(set.defs().size() == 2);
+    const auto said = [&set](const std::string& name) {
+        const auto out = run_co(
+            [](ToolSet& s, const std::string& n) -> asio::awaitable<CallOutcome> {
+                co_return co_await s.call(call("1", n, {}), CallContext{"explore", {}});
+            },
+            set,
+            name);
+        return out.result.content;
+    };
+    CHECK(said("mcp") == "other");
+    CHECK(said("MCP") == "other");
+    CHECK(said("read") == "base");
+    // The guards that count a tool's calls per turn are the other's, so its turns begin as well.
+    set.begin_turn("explore");
+    CHECK(base.turns("explore") == 1);
+    CHECK(other.turns("explore") == 1);
+}
+
 TEST_CASE("mailbox: unknown recipients, all, @routing", "[agent][mailbox]") {
     RecordingObserver obs;
     PostOffice post(obs);

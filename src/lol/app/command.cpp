@@ -32,6 +32,10 @@ namespace {
 // What a command wrote just before it exited, through a filter it did not wait for.
 constexpr std::chrono::milliseconds kLastOutput{200};
 
+// What a command that has to end gets to put away what it holds. Git takes its .lock files along
+// when it is asked; killed, it leaves them, and the user's next commit fails on one.
+constexpr std::chrono::milliseconds kPutAway{500};
+
 // When a run has to be over: at its timeout, or once a stop request and the owner's grace passed.
 class Deadline {
 public:
@@ -94,10 +98,11 @@ std::string errno_text(std::string_view what, int err) {
 }
 
 // The child's environment: ours, plus the non-interactive settings (16 § Processes) so git
-// never prompts for credentials or opens a pager, and minus the provider keys.
+// never prompts for credentials, opens a pager or locks the index just to look, and minus the
+// provider keys.
 std::vector<std::string> child_env(const SecretEnv* secrets) {
-    constexpr std::array<std::string_view, 3> forced{
-        "GIT_TERMINAL_PROMPT=0", "GIT_PAGER=cat", "PAGER=cat"};
+    constexpr std::array<std::string_view, 4> forced{
+        "GIT_TERMINAL_PROMPT=0", "GIT_PAGER=cat", "PAGER=cat", "GIT_OPTIONAL_LOCKS=0"};
     const auto kept = secrets != nullptr ? secrets->names() : std::vector<std::string>{};
     std::vector<std::string> env;
     for (char** e = environ; *e != nullptr; ++e) {
@@ -217,6 +222,16 @@ std::expected<bool, std::string> exits_by(pid_t pid, Deadline& deadline) {
     }
 }
 
+// Asks all of `group` to end, and waits a moment for it: its leader may be a shell, gone before the
+// git it started.
+void ask_to_end(pid_t group) {
+    (void)::kill(-group, SIGTERM); // ESRCH: it just ended, which is the goal
+    const auto until = std::chrono::steady_clock::now() + kPutAway;
+    while (os::group_runs(group) && std::chrono::steady_clock::now() < until) {
+        std::this_thread::sleep_for(kStopPoll);
+    }
+}
+
 } // namespace
 
 std::expected<CommandResult, std::string> run_command(std::span<const std::string> argv,
@@ -272,6 +287,10 @@ std::expected<CommandResult, std::string> run_command(std::span<const std::strin
     }
     // The child is its own group leader and not reaped yet, so the group is still ours: what it
     // left running in the background ends with it, on success too.
+    const bool asked = deadline.stopped() && owner.grace.count() > 0;
+    if (!asked && !exited.value_or(false)) {
+        ask_to_end(pid);
+    }
     ::kill(-pid, SIGKILL);
     watch.ended(pid);
     int raw = 0;
@@ -280,7 +299,7 @@ std::expected<CommandResult, std::string> run_command(std::span<const std::strin
             return std::unexpected(errno_text("waitpid", errno));
         }
     }
-    if (deadline.stopped() && owner.grace.count() > 0) {
+    if (asked) {
         result.stopped = true;
         return result;
     }

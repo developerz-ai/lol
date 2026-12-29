@@ -204,6 +204,9 @@ Invocation parse_input(std::string_view line,
     if (skills != nullptr && std::ranges::contains(skills->names(), name)) {
         return Invocation{K::skill, name, args};
     }
+    if (name == "help" || (args.empty() && std::ranges::contains(kClearToo, name))) {
+        return Invocation{K::housekeeping, name, args};
+    }
     if (name.find_first_of("/.") != std::string::npos) {
         // `/src/main.cpp crashes`: a path. Known names come first: a repo's `release.v2.md`
         // is the command `/release.v2`.

@@ -176,6 +176,10 @@ struct ShellResult {
     bool truncated = false; // a stream went past its cap: what was hashed or scanned is not all
 };
 
+// How a `git diff` of the work tree begins: it would lock the user's index to note which files were
+// only touched, whatever GIT_OPTIONAL_LOCKS says, and a commit of theirs at that moment would fail.
+inline constexpr std::string_view kLocklessGit = "git -c diff.autoRefreshIndex=false";
+
 // Short, non-interactive commands the harness runs itself (git status, diff stat, gh pr list,
 // a command file's `!cmd`). An error is "could not run", a non-zero exit is still a result.
 class Shell {

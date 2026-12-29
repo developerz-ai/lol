@@ -85,7 +85,7 @@ struct PulseTotals {
 // done    net client + SSE parser merged (#12)
 // now     provider: openai-chat tool-call assembly
 // next    agent loop, then UI
-// ETA     ~45 min (±15) · PRs 1 merged / 3 opened · 214k tok (subs 52k) · $0.84
+// ETA     ~45 min (±15) · PRs 1 merged / 2 opened · 1 open · 214k tok (subs 52k) · $0.84
 // ```
 // PR counts come from the snapshot (the truth), not from the model's line. No `done` text: no row.
 [[nodiscard]] std::vector<std::string> render_pulse(const Pulse& pulse,

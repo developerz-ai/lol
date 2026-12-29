@@ -23,11 +23,11 @@ class SecretEnv;
 
 // Who a command belongs to. `guard`, when there is one, kills its process group should lol die
 // before it: the program starts only once the guard knows that group. A stop request ends it. With
-// a `grace` the stop asks the group to end first (TERM), and what it printed until then is the
-// result; without one it is killed at once. `secrets`: the env vars the command does not get, as of
-// its start: a project's setup script, a git hook or a command file's `!cmd` is not lol's code.
-// `out_cap`: how much of its stdout is kept, for a caller that needs all of a long list. `env`: its
-// whole environment (KEY=VALUE), in place of lol's less `secrets`.
+// a `grace` that is how long the group has to end by itself, and what it printed until then is the
+// result; without one the run is an error, as past its timeout. `secrets`: the env vars the command
+// does not get, as of its start: a project's setup script, a git hook or a command file's `!cmd` is
+// not lol's code. `out_cap`: how much of its stdout is kept, for a caller that needs all of a long
+// list. `env`: its whole environment (KEY=VALUE), in place of lol's less `secrets`.
 struct CommandOwner {
     std::stop_token stop{};
     ProcessGuard* guard = nullptr;
@@ -50,8 +50,8 @@ struct CommandResult {
 // outlives the call, nor delays it by holding the output open); stdout and stderr are captured
 // within kOutputCap / kErrorTail. Errors are spawn failures and timeouts only: a non-zero exit is a
 // result, for the caller to judge. `timeout` bounds the whole run, output and exit: past it the
-// group is killed (SIGKILL) and reaped, and the run is an error. A stop request ends it the same
-// way, within kStopPoll, when the owner gives no grace.
+// group is asked to end (TERM), killed half a second later and reaped, and the run is an error. A
+// stop request ends it the same way, within kStopPoll, when the owner gives no grace.
 using RunCommand = std::function<std::expected<CommandResult, std::string>(
     std::span<const std::string> argv, const std::filesystem::path& cwd)>;
 

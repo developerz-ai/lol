@@ -25,8 +25,8 @@ struct JobResult {
 // The daily jobs of docs/idea/07-storage.md § Auto maintenance. The app runs them in the
 // background, whenever kv.maintenance_at is over 24 h old: at start and every
 // 24 h while lol lives. Every job is idempotent, safe on an empty DB, and deletes only inside
-// ~/.lol, <repo>/tmp/lol/, the lol cache dir and $TMPDIR/lol-<uid>/scratchpad/. Merged worktrees
-// are the app's to prune (app::prune_merged_worktrees, after these jobs): the store knows no git.
+// ~/.lol, <repo>/tmp/lol/, the lol cache dir and /tmp/lol-<uid>/scratchpad/. Merged worktrees and
+// the copies of databases are the app's to prune, after these jobs (app::maintenance_task).
 class Maintenance {
 public:
     static constexpr std::chrono::hours kEvery{24};

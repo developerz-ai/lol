@@ -312,21 +312,21 @@ void Router::call_ended(std::string_view agent, SystemTime started, const Messag
     }
 }
 
-boost::asio::awaitable<std::expected<Message, Error>> Router::stream(Request request,
-                                                                     EventSink& sink) {
+boost::asio::awaitable<std::expected<Message, Error>>
+Router::stream(Request request, EventSink& sink, NewKey new_key) {
     // One-shot requests (cache off) have no next call to keep a cache for.
     const auto agent = request.cache ? agent_key(request) : std::string{};
     const auto started = deps_.clock.now();
     request.cache_hour = request.cache_hour || (!agent.empty() && waits_long(agent));
-    auto result = co_await stream_targets(std::move(request), sink);
+    auto result = co_await stream_targets(std::move(request), sink, std::move(new_key));
     if (!agent.empty()) {
         call_ended(agent, started, result ? &*result : nullptr);
     }
     co_return result;
 }
 
-boost::asio::awaitable<std::expected<Message, Error>> Router::stream_targets(Request request,
-                                                                             EventSink& sink) {
+boost::asio::awaitable<std::expected<Message, Error>>
+Router::stream_targets(Request request, EventSink& sink, NewKey new_key) {
     const auto wanted = request.reasoning;
     std::vector<Target> stand_ins{};    // RouterDeps::fallback, as far as this call needed them
     stand_ins.reserve(deps_.fallbacks); // `pass` and `skipped` point into it
@@ -384,7 +384,15 @@ boost::asio::awaitable<std::expected<Message, Error>> Router::stream_targets(Req
 
                 bool out_of_fuel = false;
                 for (std::size_t attempt = 0;; ++attempt) {
+                    const auto key = target->provider->endpoint().key;
                     auto result = co_await target->provider->stream(request, sink);
+                    if (!result && result.error().status == 401 && !result.error().output_started &&
+                        new_key) {
+                        const bool another = co_await new_key(*target, key);
+                        if (another) { // the same try
+                            result = co_await target->provider->stream(request, sink);
+                        }
+                    }
                     if (result) {
                         auto& usage = result->usage;
                         const auto bytes = text_bytes(*result);

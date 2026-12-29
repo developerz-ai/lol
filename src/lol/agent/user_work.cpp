@@ -1,6 +1,7 @@
 #include "lol/agent/user_work.hpp"
 
 #include "lol/agent/files.hpp"
+#include "lol/agent/open_work.hpp"
 
 #include <sys/stat.h>
 #include <unistd.h>
@@ -79,11 +80,9 @@ void every_file(guards::UserWork& work, std::size_t limit) {
     }
 }
 
-void hash_files(guards::UserWork& work, const UserWorkLimits& limits) {
-    const auto until = std::chrono::steady_clock::now() + limits.time;
-    std::uint64_t left = limits.hashed;
+void hash_files(guards::UserWork& work, LookBudget& budget) {
     for (auto& file : work.files) {
-        if (std::chrono::steady_clock::now() > until) {
+        if (budget.late()) {
             return;
         }
         const auto path = work.root / file.path;
@@ -94,12 +93,28 @@ void hash_files(guards::UserWork& work, const UserWorkLimits& limits) {
         }
         if (type == fs::file_type::regular) {
             const auto size = fs::file_size(path, ec);
-            if (ec || size > left) {
+            if (ec || size > budget.bytes) {
                 continue;
             }
-            left -= size;
+            budget.bytes -= size;
         }
         file.hash = entry_fingerprint(path);
+    }
+}
+
+// A submodule by its commit and what is open in it: what the run adds there is not the user's.
+boost::asio::awaitable<void>
+hash_submodules(Shell& shell, guards::UserWork& work, LookBudget& budget) {
+    for (auto& file : work.files) {
+        std::error_code ec;
+        if (file.hash || file.untracked ||
+            !fs::is_directory(fs::symlink_status(work.root / file.path, ec))) {
+            continue;
+        }
+        const auto below = co_await submodule_work(shell, work.root / file.path, budget);
+        if (below.whole && !below.commit.empty()) {
+            file.hash = below.hash;
+        }
     }
 }
 
@@ -216,7 +231,10 @@ record_user_work(Shell& shell, fs::path cwd, UserWorkLimits limits) {
         work.files = listed(status->output);
         if (work.files.size() <= limits.files) {
             std::ranges::sort(work.files, {}, &guards::UserFile::path);
-            hash_files(work, limits);
+            LookBudget budget{.bytes = limits.hashed,
+                              .until = std::chrono::steady_clock::now() + limits.time};
+            hash_files(work, budget);
+            co_await hash_submodules(shell, work, budget);
             co_return work;
         }
     }

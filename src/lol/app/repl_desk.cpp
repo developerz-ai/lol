@@ -1136,7 +1136,8 @@ std::string ReplDesk::staff_text() const {
         const auto first = std::string{ui::show::model(lineup.first())};
         return more > 1 ? std::format("{} +{}", first, more - 1) : first;
     };
-    const std::array<std::pair<std::string_view, std::string>, 4> roles{{
+    const std::array<std::pair<std::string_view, std::string>, 5> roles{{
+        {"plan", shown(staff.plan)},
         {"worker", shown(staff.worker)},
         {"explore", shown(staff.explore)},
         {"judge", shown(staff.judge)},
@@ -1603,7 +1604,7 @@ TitleState ReplDesk::title_locked(const ui::RunView& view) const {
     }
     t.eta = view.eta;
     t.eta_range = view.eta_range;
-    t.prs_open = view.prs_opened - view.prs_merged;
+    t.prs_open = board_.prs_open();
     t.cost_usd = view.cost.usd;
     return t;
 }

@@ -20,7 +20,7 @@ The `cmake` and `ctest` lines above need `export VCPKG_ROOT=${VCPKG_ROOT:-$HOME/
 1. Reproduce with a test first; it must fail under the sanitizer before the fix.
 2. The fix is ownership (RAII, an arena, `unique_ptr` with a deleter), never a manual free in business code.
 3. A `string_view` or `span` must not outlive its turn's arena: look there first for a heap-use-after-free in the agent or the provider.
-4. Reports go to `tmp/lol/`, never into the tree. Suppressions only for third-party false positives, with the upstream issue named.
+4. Reports go to `tmp/lol/`, never into the tree. Suppressions only for third-party false positives, with the upstream issue named, or why there is none.
 5. Fix the class, not the instance: after the bug, check the code around it against the memory discipline in the `perf-budgets` skill (stack first, no heap per item on a hot path, flat layouts, big data never whole in the heap, one owner, no view outliving its owner).
 6. An RSS or allocation regression is proved fixed by a number: `bin/mem heaptrack` allocation counts, or the bench metric (`idle_rss_mb`, `stream_rss_mb`, `startup_rss_mb`) before and after, in the PR.
 

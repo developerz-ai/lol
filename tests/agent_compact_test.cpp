@@ -922,7 +922,8 @@ TEST_CASE("pins: the plan, what is done and the PRs, read again at every compact
     CHECK(pins.done == "- src/lol/agent/: 2 files, +15 -2\n- ./: 2 files, +1 -1\n");
     REQUIRE(pins.ledger.size() == 1);
     CHECK(pins.ledger[0] == ledger_line(ledger.find(12).value_or(PrEntry{})));
-    CHECK(git.commands().at(1) == "git diff --numstat --no-renames 'abc123' --");
+    CHECK(git.commands().at(1) ==
+          "git -c diff.autoRefreshIndex=false diff --numstat --no-renames 'abc123' --");
     const auto text = pins.render();
     CHECK(text.contains("Plan: docs/plans/x/ is the memory of this run"));
     CHECK(text.contains("Its status.yml now:\nprogress: 40\n"));

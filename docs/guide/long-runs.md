@@ -44,7 +44,7 @@ An agent that works for the main one waits an hour at most. Is its model back la
 Nothing of a cut reply has run, because tools run only from a complete one. lol asks again after 2 s, 10 s, 30 s, 1 and 2 minutes; after the sixth cut in a row it asks for shorter replies (when they were long ones), then the next model of the agent's list, and then again after 10, 30 and 90 minutes. A line you type ends such a wait. Only then does the run end, saying what it tried, and `lol -c` goes on. What a cut reply cost, no provider says: lol estimates it from the bytes, so the cost reads `~$1.23` from then on, and `--max-cost` counts it on the high side.
 
 ## A key that expired
-A key from a command (`key = "!pass show openrouter"`) is fetched again when the provider answers 401. A new key: the run goes on. The same one, or an error: it ends with the 401.
+A key from a command (`key = "!pass show openrouter"`) is fetched again when the provider answers 401. With a new key lol asks once more. When there is none, or the provider refuses that one too, a fallback takes over, and without one the run ends with the 401.
 
 ## Long histories
 When a conversation outgrows the model's window, lol sums up the older part, as often as needed. The goal, your own lines, the done-when list, the judge's last gaps and the todo list come back word for word each time, so the run never forgets what "done" means. What a summary replaced can still be searched, also after `lol -c`, so the agent can look before it does something a second time: what was said, each call and its result, the newest 8 MiB of it. Pictures and the model's thinking are not kept.

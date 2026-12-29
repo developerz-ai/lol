@@ -292,6 +292,54 @@ TEST_CASE("run_command: a provider key's env var stays out, also one added later
     CHECK(both->out == "none none\n");
 }
 
+TEST_CASE("run_command: git takes no lock it can do without", "[app]") {
+    const ScopedEnv env{{"GIT_OPTIONAL_LOCKS", "1"}};
+    const auto ran =
+        run_command(std::vector<std::string>{"sh", "-c", "echo \"$GIT_OPTIONAL_LOCKS\""}, {});
+    REQUIRE(ran.has_value());
+    CHECK(ran->out == "0\n");
+}
+
+TEST_CASE("run_command: a git that is ended leaves no lock in the repository", "[app]") {
+    // Failure first: it was killed at once, .git/index.lock stayed, and the user's next commit
+    // failed with "Another git process seems to be running".
+    const lol::app::test::TempDir dir;
+    lol::app::test::GitRunner git{dir.path()};
+    const auto repo = lol::app::test::make_repo(git, dir / "calc", false);
+    const auto lock = repo / ".git" / "index.lock";
+    const auto held = repo / ".git" / "held";
+    const auto hook = repo / ".git" / "hooks" / "pre-commit";
+    // `commit -a` holds the index until its hooks have run.
+    lol::app::test::write_file(
+        hook, "#!/bin/sh\n[ -e .git/index.lock ] && touch .git/held\nexec sleep 60\n");
+    std::filesystem::permissions(hook, std::filesystem::perms::owner_all);
+    lol::app::test::write_file(repo / "README.md", "# changed\n");
+    const std::vector<std::string> argv{
+        "git", "-c", "user.name=t", "-c", "user.email=t@localhost", "commit", "-aqm", "x"};
+    SECTION("by a stop") {
+        std::stop_source source;
+        const std::jthread stopper([&](const std::stop_token& over) {
+            while (!std::filesystem::exists(held) && !over.stop_requested()) {
+                std::this_thread::sleep_for(5ms);
+            }
+            source.request_stop();
+        });
+        const auto ran = run_command(argv, repo, 60s, {.stop = source.get_token()});
+        REQUIRE_FALSE(ran.has_value());
+        CHECK(ran.error() == "git stopped");
+    }
+    SECTION("by its timeout") {
+        // As long as this machine takes to get there.
+        for (auto limit = 500ms; !std::filesystem::exists(held) && limit < 60s; limit *= 2) {
+            const auto ran = run_command(argv, repo, limit);
+            REQUIRE_FALSE(ran.has_value());
+            CHECK(ran.error().contains("git timed out after"));
+        }
+    }
+    REQUIRE(std::filesystem::exists(held));
+    CHECK_FALSE(std::filesystem::exists(lock));
+}
+
 TEST_CASE("run_command: a missing program or directory is a spawn error", "[app]") {
     const lol::app::test::TempDir dir;
     const auto missing = run_command(std::vector<std::string>{"no-such-program-xyz"}, {});

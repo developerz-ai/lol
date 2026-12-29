@@ -51,6 +51,10 @@ void ToolSet::refuse(std::string name, std::string why) {
     refused_.insert_or_assign(fold(name), std::move(why));
 }
 
+void ToolSet::route(std::string name, Toolbox& other) {
+    routed_.insert_or_assign(std::move(name), &other);
+}
+
 bool ToolSet::visible(std::string_view name) const {
     const auto key = fold(name);
     if (deny_.contains(key) || refused_.contains(key)) {
@@ -158,6 +162,9 @@ boost::asio::awaitable<CallOutcome> ToolSet::call(const provider::ToolCall& aske
             outcome.result.content += "\n" + repaired->note;
         }
         co_return outcome;
+    }
+    if (const auto other = routed_.find(call.name); other != routed_.end()) {
+        co_return co_await other->second->call(call, ctx);
     }
     co_return co_await base_.call(call, ctx);
 }

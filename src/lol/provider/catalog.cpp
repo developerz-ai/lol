@@ -556,6 +556,9 @@ std::string models_dev_seller(const Endpoint& endpoint) {
         return endpoint.base_url.find("/coding/") != std::string::npos ? std::string{kZaiPlan}
                                                                        : std::string{kZai};
     }
+    if (config::at_openrouter(endpoint.base_url)) { // or a region of it
+        return std::string{kOpenRouter};
+    }
     const auto* it = std::ranges::find(kSellers, host, &Seller::host);
     return it != kSellers.end() ? std::string{it->id} : std::string{};
 }

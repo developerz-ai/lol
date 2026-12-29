@@ -72,6 +72,16 @@ function toScript(way: Response): Response {
   return Response.json({ to: way.headers.get('location') }, { headers });
 }
 
+/**
+ * The framework writes into a session which address and browser it began with. Nothing here reads
+ * them, so the hub keeps neither beside a person: the framework is told neither.
+ */
+const unmarked = (request: Request): Request => {
+  const headers = new Headers(request.headers);
+  headers.delete('user-agent');
+  return new Request(request, { headers });
+};
+
 export interface SignInDeps {
   readonly auth: () => Auth;
   readonly provider: () => IdentityProvider;
@@ -92,7 +102,6 @@ export function signInRoutes(deps: SignInDeps): readonly Route[] {
       successPath: DECK_PATH,
       resolveGrants: grants,
     });
-  const caller = (ctx: RequestContext) => ({ ip: ctx.ip });
 
   const callback = async (request: UltimateRequest, ctx: RequestContext): Promise<Response> => {
     let person: OAuthGrants | undefined;
@@ -100,7 +109,7 @@ export function signInRoutes(deps: SignInDeps): readonly Route[] {
       person = await grantsFor(identity);
       return person;
     });
-    const response = await signIn.callback.handle(request.raw, caller(ctx));
+    const response = await signIn.callback.handle(unmarked(request.raw));
     if (response.status < 400) {
       if (person?.externalId != null) {
         response.headers.append('set-cookie', whoCookie(person.externalId));
@@ -141,8 +150,8 @@ export function signInRoutes(deps: SignInDeps): readonly Route[] {
     return new Response(null, { status: 303, headers });
   };
 
-  const start = async (request: UltimateRequest, ctx: RequestContext): Promise<Response> =>
-    await toBrowser(await legs().start.handle(request.raw, caller(ctx)));
+  const start = async (request: UltimateRequest): Promise<Response> =>
+    await toBrowser(await legs().start.handle(request.raw));
 
   const meta = { auth: 'public', rateLimit: 'sign-in', rateLimitBucket: BUCKET } as const;
   const { captcha } = deps;
@@ -152,7 +161,7 @@ export function signInRoutes(deps: SignInDeps): readonly Route[] {
     meta: { ...meta, name: `auth.${PROVIDER}.checked` },
     async handler(request, ctx) {
       const why = await asks.refuses(await request.bodyRaw(), ctx.ip);
-      return toScript(why === null ? await start(request, ctx) : refused(why));
+      return toScript(why === null ? await start(request) : refused(why));
     },
   });
 

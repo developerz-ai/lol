@@ -96,6 +96,11 @@ ProcessShell::stream(std::vector<std::string> argv,
     // Asynchronous on the caller's executor: no pool thread is held while git writes, and the
     // caller's cancellation kills it.
     const auto what = argv.at(0) + " " + argv.at(1);
+    if (argv.front() == "git") {
+        // `git diff` would lock the user's index to note which files are unchanged, whatever
+        // GIT_OPTIONAL_LOCKS says, and leave the lock when the session ends and kills it.
+        argv.insert(argv.begin() + 1, {"-c", "diff.autoRefreshIndex=false"});
+    }
     // Without the provider keys: a repository can have git run a program (textconv, a filter).
     tools::ChildEnv env;
     if (owner_.secrets != nullptr) {

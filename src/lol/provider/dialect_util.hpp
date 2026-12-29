@@ -244,7 +244,7 @@ inline void add_routing(json::Writer& body, const Endpoint& endpoint, const Requ
     if (endpoint.quirks.require_parameters) {
         routing["require_parameters"] = true;
     }
-    if (request.deny_data_collection && host_of(endpoint.base_url) == "openrouter.ai") {
+    if (request.deny_data_collection && config::at_openrouter(endpoint.base_url)) {
         routing["data_collection"] = "deny";
     }
     if (!routing.empty()) {

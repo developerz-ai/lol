@@ -614,6 +614,8 @@ TEST_CASE("fuel fetches", "[provider][fuel]") {
     REQUIRE(key.has_value());
     CHECK(must(*key).label == "$5.00 of $10 left");
     CHECK(t.requests.back().url == "https://openrouter.ai/api/v1/key");
+    CHECK(sells_credit("https://eu.openrouter.ai/api/v1")); // a region of it
+    CHECK_FALSE(sells_credit("https://notopenrouter.ai/api/v1"));
 
     t.push(response(200, R"({"data":[{"id":"claude","accounts":1,"available":1}]})"));
     const auto pool = run(read_account(t, router));

@@ -58,8 +58,8 @@ It calls `github.com`, `api.github.com` and the push services of the browsers; w
 | `ROLE`, `PORT`, `METRICS_PORT` | | `web`, `3000`, `9090` |
 | `TRUSTED_PROXY_HOPS` | | how many proxies stand in front: rate limits count by address |
 
-A web role that lacks one of them does not start, and names all that are missing; `HUB_SIGNING_KEY_OTHER`
-may lack, and hCaptcha's two together. One that cannot be right (a secret that is too short, an
+A web role that lacks one of them does not start and names what is missing; `HUB_SIGNING_KEY_OTHER`, the
+last three rows and hCaptcha's two together may lack. One that cannot be right (a secret that is too short, an
 address without https, the key of `x dev`, one of hCaptcha's two) is refused as well.
 
 **hCaptcha** keeps robots off the sign-in and nobody else. At hCaptcha the site key needs the host of

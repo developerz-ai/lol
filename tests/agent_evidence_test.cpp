@@ -1,6 +1,9 @@
 #include "lol/agent/commands.hpp"
+#include "lol/agent/compact.hpp"
 #include "lol/agent/evidence.hpp"
 #include "lol/agent/history.hpp"
+#include "lol/agent/open_work.hpp"
+#include "lol/agent/user_work.hpp"
 #include "lol/prompt/library.hpp"
 #include "lol/prompt/render.hpp"
 
@@ -12,10 +15,15 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
+#include <filesystem>
 #include <format>
+#include <initializer_list>
+#include <iterator>
 #include <span>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -585,40 +593,17 @@ TEST_CASE("evidence: a pass recorded before a later edit is marked stale; a new 
 
 TEST_CASE("fingerprint: a deleted tracked file changes it, and no missing path is hashed",
           "[agent][judge]") {
-    const std::string zero(40, '0');
-    const auto rec = [&](std::string_view dst, char status, std::string_view path) {
-        return std::format(":100644 {} {} {} {}",
-                           dst == zero ? "100644" : "000000",
-                           std::string(40, 'a'),
-                           dst,
-                           status) +
-               std::string(1, '\0') + std::string(path) + std::string(1, '\0');
-    };
-    const auto none = read_raw_diff(std::string_view{});
-    const auto gone = rec(zero, 'D', "gone.txt");
-    const auto deleted = read_raw_diff(gone);
-    CHECK(deleted.hash != none.hash);
-    CHECK(deleted.unhashed.empty());
-    // Changed in the work tree: no blob id yet, so its content is to be hashed; a staged one has
-    // its id.
-    // The records outlive the result: its paths are views into them.
-    const auto records = rec(zero, 'M', "src/a.cpp") + rec(zero, 'D', "gone.txt");
-    const auto edited = read_raw_diff(records);
-    REQUIRE(edited.unhashed == std::vector<std::string_view>{"src/a.cpp"});
-    const auto staged = rec(std::string(40, 'b'), 'M', "src/a.cpp");
-    CHECK(read_raw_diff(staged).unhashed.empty());
-
-    // Through the collector: the deletion is news, and no hash-object names the missing path.
+    // The deletion is news, and no hash-object names the missing path.
     FakeShell shell;
     TempDir dir;
     CommandLog log;
-    shell.on("git diff --numstat", 0, "");
-    shell.on("git status --porcelain", 0, "");
+    dir.write("src/a.cpp", "int a;\n");
+    shell.on("git diff", 0, "");
     shell.on("command -v gh", 127, "");
     shell.on("git rev-parse --show-toplevel", 0, dir.path().string() + "\n");
     shell.on("printf", 0, "0123\n");
-    const auto fingerprint = [&](std::string raw) {
-        shell.on("git diff --raw", 0, std::move(raw));
+    const auto fingerprint = [&](std::initializer_list<std::string_view> status) {
+        shell.on("git status --porcelain", 0, porcelain_z(status));
         return run_co(
             [](FakeShell& sh, TempDir& d, CommandLog& l) -> asio::awaitable<std::uint64_t> {
                 EvidenceCollector ev(sh, d.path(), "abc123");
@@ -628,9 +613,13 @@ TEST_CASE("fingerprint: a deleted tracked file changes it, and no missing path i
             dir,
             log);
     };
-    const auto clean = fingerprint("");
-    CHECK(fingerprint(rec(zero, 'D', "gone.txt")) != clean);
-    CHECK(fingerprint(rec(zero, 'M', "src/a.cpp") + rec(zero, 'D', "gone.txt")) != clean);
+    const auto clean = fingerprint({});
+    CHECK(fingerprint({" D gone.txt"}) != clean);
+    CHECK(fingerprint({" D gone.txt", " M src/a.cpp"}) != clean);
+    // What is staged has its id in the index: its content is not read again.
+    CHECK(fingerprint({"M  src/a.cpp"}) == clean);
+    shell.on("git diff --cached --raw", 0, ":100644 100644 aaaa bbbb M");
+    CHECK(fingerprint({"M  src/a.cpp"}) != clean);
     std::size_t hashes = 0;
     for (const auto& c : shell.commands()) {
         CHECK_FALSE((c.contains("hash-object") && c.contains("gone.txt")));
@@ -806,6 +795,333 @@ TEST_CASE("evidence: a deleted tracked file in a real checkout changes the finge
     CHECK(after.diff_stat.contains("b.txt | +0 -1"));
 }
 
+namespace {
+
+// A checkout with a submodule, `sub`, that has one of its own, `sub/deep`: a commit in each.
+struct Nested {
+    // git as lol's shell starts it, and like it no more of an output than its cap.
+    struct GitShell final : Shell {
+        std::size_t cap = std::string::npos;
+        std::chrono::milliseconds delay{0}; // of each command
+        fs::path slow{};                    // of those here alone, when it is set
+        std::vector<fs::path> asked{};      // where each command ran
+
+        asio::awaitable<std::expected<ShellResult, std::string>> run(std::string command,
+                                                                     fs::path cwd) override {
+            asked.push_back(cwd);
+            if (slow.empty() || cwd == slow) {
+                std::this_thread::sleep_for(delay);
+            }
+            auto ran = run_sh(cwd, "export GIT_OPTIONAL_LOCKS=0; " + command);
+            ran.truncated = ran.output.size() > cap;
+            ran.output.resize(std::min(ran.output.size(), cap));
+            co_return ran;
+        }
+    };
+
+    GitShell shell;
+    TempDir dir;
+    CommandLog log;
+    std::string start;
+
+    Nested() {
+        sh("export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=advice.addEmbeddedRepo "
+           "GIT_CONFIG_VALUE_0=false; for r in sub/deep sub .; do git init -q $r && "
+           "git -C $r config user.email t@t && git -C $r config user.name t && "
+           "echo a > $r/a.txt && echo b > $r/b.txt && git -C $r add -A && "
+           "git -C $r commit -qm base || exit 1; done");
+        start = run_sh(dir.path(), "git rev-parse HEAD").output.substr(0, 40);
+        REQUIRE(run_sh(dir.path(), "git ls-files -s sub").output.starts_with("160000 "));
+    }
+
+    void sh(std::string_view command) const {
+        const auto ran = run_sh(dir.path(), std::string(command));
+        CAPTURE(command, ran.output);
+        REQUIRE(ran.exit_code == 0);
+    }
+
+    // `mine`: what was uncommitted before the run.
+    Evidence look(const lol::guards::UserWork& mine = {}) {
+        return run_co(
+            [](Nested& r, const lol::guards::UserWork& before) -> asio::awaitable<Evidence> {
+                EvidenceCollector ev(r.shell, r.dir.path(), r.start, before);
+                co_return co_await ev.collect("done", r.log, "goal");
+            },
+            *this,
+            mine);
+    }
+
+    std::uint64_t work() { return look().work(); }
+
+    // What is the user's now. The default deadline is none that a busy machine meets.
+    lol::guards::UserWork record(UserWorkLimits limits = {.time = std::chrono::minutes{5}}) {
+        return run_co(
+            [](Nested& r, UserWorkLimits l) -> asio::awaitable<lol::guards::UserWork> {
+                co_return co_await record_user_work(r.shell, r.dir.path(), l);
+            },
+            *this,
+            limits);
+    }
+
+    // Each step is work never seen before, and a second look at the same is none.
+    void each_counts(std::initializer_list<std::string_view> steps) {
+        std::vector<std::uint64_t> seen{work()};
+        CHECK(work() == seen.front());
+        for (const auto step : steps) {
+            CAPTURE(step);
+            sh(step);
+            const auto now = work();
+            CHECK_FALSE(std::ranges::contains(seen, now));
+            CHECK(work() == now);
+            seen.push_back(now);
+        }
+    }
+};
+
+} // namespace
+
+TEST_CASE("evidence: work inside a submodule counts, committed there or not", "[agent][judge]") {
+    // Failure first: git names no commit for a submodule that moved, so from its second new commit
+    // on, and for each edit in it, the record stayed the same: "nothing landed".
+    Nested repo;
+    repo.each_counts({"echo b > sub/a.txt",
+                      "echo c > sub/a.txt",
+                      "git -C sub commit -qam one",
+                      "git -C sub commit -q --allow-empty -m two",
+                      "git add sub && echo d > sub/a.txt",
+                      "echo e > sub/a.txt",
+                      "git -C sub add a.txt",
+                      "echo new > sub/new.txt",
+                      "echo newer > sub/new.txt",
+                      "rm sub/b.txt"});
+}
+
+TEST_CASE("evidence: a new file in a submodule counts alone, by its name and its content",
+          "[agent][judge]") {
+    // Failure first: `git diff` does not name a submodule in which files are only added, a rename
+    // left the contents as they were, and the first dangling link ended the look at the rest.
+    Nested repo;
+    repo.sh("echo mine > sub/mine.txt"); // there before the run: no work of it
+    repo.each_counts({"echo new > sub/new.txt",
+                      "echo newer > sub/new.txt",
+                      "mv sub/new.txt sub/other.txt",
+                      "ln -s nowhere sub/a-link",
+                      "echo x > sub/other.txt",
+                      "ln -sfn elsewhere sub/a-link",
+                      "echo q > 'sub/\"q.txt'",
+                      "echo r > 'sub/\"q.txt'",
+                      "echo n > sub/deep/n.txt",
+                      "echo m > sub/deep/n.txt"});
+}
+
+TEST_CASE("evidence: the judge reads what is open in a submodule, each kind of work alone",
+          "[agent][judge]") {
+    // Failure first: git's numstat has no row for a new file and `+0 -0` for an edit, so a run
+    // whose work had landed there was judged on "(no changes)".
+    const auto [step, words] = GENERATE(table<std::string, std::string>({
+        {"echo n > sub/new.txt", "sub | submodule, not committed in it: new file new.txt\n"},
+        {"echo c > sub/a.txt", "sub | submodule, not committed in it: a.txt\n"},
+        {"rm sub/b.txt", "sub | submodule, not committed in it: deleted b.txt\n"},
+        {"git -C sub commit -q --allow-empty -m two", "sub | submodule, now at commit HEAD\n"},
+        {"git -C sub commit -q --allow-empty -m two && for i in 0 1 2 3 4 5 6 7 8 9; do "
+         "echo n > sub/n$i.txt; done",
+         "sub | submodule, now at commit HEAD; not committed in it: new file n0.txt, new file "
+         "n1.txt, new file n2.txt, new file n3.txt, new file n4.txt, new file n5.txt, new file "
+         "n6.txt, new file n7.txt and 2 more\n"},
+    }));
+    CAPTURE(step);
+    Nested repo;
+    CHECK_FALSE(repo.look().changed());
+    repo.sh(step);
+    auto row = words;
+    if (const auto at = row.find("HEAD"); at != std::string::npos) {
+        row.replace(
+            at, 4, run_sh(repo.dir.path(), "git -C sub rev-parse HEAD").output.substr(0, 12));
+    }
+    const auto seen = repo.look();
+    const auto text = seen.render();
+    INFO(text);
+    CHECK(seen.changed());
+    CHECK(text.contains("Diff vs the run's start commit:\n" + row));
+}
+
+TEST_CASE("evidence: what was open in a submodule before the run is the user's, what is new not",
+          "[agent][judge]") {
+    // Failure first: a submodule had no hash in the user's record, so that the run's own work in
+    // one that was open already was shown to nobody.
+    Nested repo;
+    repo.sh("echo mine > sub/a.txt && echo mine > sub/mine.txt");
+    const auto mine = repo.record();
+    const auto before = repo.look(mine);
+    INFO(before.render());
+    CHECK_FALSE(before.changed());
+    CHECK(before.user_work == "- sub (unchanged since)");
+
+    // The names alone would not tell: the run wrote into the user's file.
+    repo.sh("echo more >> sub/mine.txt");
+    const auto after = repo.look(mine);
+    INFO(after.render());
+    CHECK(after.changed());
+    CHECK(after.diff_stat ==
+          "sub | submodule, not committed in it: a.txt, new file mine.txt (the user's uncommitted "
+          "work was in it before the request; changed further since)");
+    CHECK(after.user_work == "- sub (changed further since)");
+}
+
+TEST_CASE("evidence: a submodule's commit that the user had staged is not the run's work",
+          "[agent][judge]") {
+    // Failure first: with nothing open in it the look passed it by, and what stood in the record
+    // was compared with a plain directory: changed, so by the run.
+    const auto [step, row] = GENERATE(table<std::string, std::string>({
+        {"true", "- sub (unchanged since)"},
+        {"git commit -qm up", "- sub (committed since)"},
+    }));
+    CAPTURE(step);
+    Nested repo;
+    repo.sh("git -C sub commit -q --allow-empty -m two && git add sub");
+    const auto mine = repo.record();
+    repo.sh(step);
+    const auto left = repo.look(mine);
+    CHECK(left.diff_stat.empty());
+    CHECK_FALSE(left.changed());
+    CHECK(left.user_work == row);
+
+    repo.sh("git -C sub commit -q --allow-empty -m three && git add sub");
+    const auto moved = repo.look(mine);
+    CHECK(moved.changed());
+    CHECK(moved.user_work == "- sub (changed further since)");
+}
+
+TEST_CASE("evidence: a submodule of the user's that is not compared whole is not the run's work",
+          "[agent][judge]") {
+    // Failure first: what git had printed up to lol's cap was compared with all of it.
+    Nested repo;
+    repo.sh("git config -f .gitmodules submodule.sub.path sub && "
+            "git config submodule.sub.ignore dirty && "
+            "git -C sub commit -q --allow-empty -m two && git add sub && "
+            "i=0; while [ $i -lt 600 ]; do echo n > sub/n$i.txt; i=$((i+1)); done");
+    REQUIRE(run_sh(repo.dir.path(), "git status --porcelain").output == "M  sub\n?? .gitmodules\n");
+    const auto mine = repo.record();
+    CHECK(repo.look(mine).user_work == "- .gitmodules (unchanged since)\n- sub (unchanged since)");
+    repo.shell.cap = 4096;
+    const auto cut = repo.look(mine);
+    CHECK(cut.diff_stat.empty());
+    CHECK(cut.user_work == "- .gitmodules (unchanged since)\n- sub (too big to compare)");
+}
+
+TEST_CASE("evidence: the user's submodules are compared within a deadline",
+          "[agent][judge][slow]") {
+    // Failure first: a hundred that were only staged cost two hundred commands at every look.
+    Nested repo;
+    repo.sh("git -C sub commit -q --allow-empty -m two && git add sub && "
+            "git clone -q sub sub2 && git -c advice.addEmbeddedRepo=false add sub2");
+    const auto mine = repo.record();
+    CHECK(repo.look(mine).user_work == "- sub (unchanged since)\n- sub2 (unchanged since)");
+    // The first takes all the time there is.
+    repo.shell.slow = repo.dir.path() / "sub";
+    repo.shell.delay = std::chrono::milliseconds{1100};
+    repo.shell.asked.clear();
+    const auto late = repo.look(mine);
+    CHECK_FALSE(std::ranges::contains(repo.shell.asked, repo.dir.path() / "sub2"));
+    CHECK(late.user_work.ends_with("\n- sub2 (too big to compare)"));
+    CHECK(late.diff_stat.empty());
+}
+
+TEST_CASE("user work: a tree of submodules has one budget of bytes and one deadline",
+          "[agent][judge]") {
+    // Failure first: each level had all of both for itself, and the run's first write waits for
+    // the record.
+    Nested repo;
+    const auto hashed = [&repo](std::string_view path, UserWorkLimits limits) {
+        const auto mine = repo.record(limits);
+        const auto* file = mine.find(path);
+        REQUIRE(file != nullptr);
+        return file->hash.has_value();
+    };
+    repo.sh("for d in sub sub/deep; do head -c 600 /dev/zero > $d/new.bin; done");
+    constexpr std::chrono::minutes kAmple{5};
+    CHECK(hashed("sub", {.hashed = 1200, .time = kAmple}));
+    CHECK_FALSE(hashed("sub", {.hashed = 1000, .time = kAmple})); // either alone would fit
+    repo.sh("head -c 600 /dev/zero > new.bin");
+    CHECK(hashed("new.bin", {.hashed = 1200, .time = kAmple}));
+    CHECK_FALSE(hashed("sub", {.hashed = 1200, .time = kAmple}));
+
+    // Its two questions to `sub` take longer than there is: `sub/deep` is not asked.
+    repo.shell.delay = std::chrono::milliseconds{40};
+    repo.shell.asked.clear();
+    CHECK_FALSE(hashed("sub", {.time = std::chrono::milliseconds{60}}));
+    CHECK_FALSE(std::ranges::contains(repo.shell.asked, repo.dir.path() / "sub/deep"));
+}
+
+TEST_CASE("evidence: a look into a submodule that is cut short is said", "[agent][judge]") {
+    // Failure first: only what git printed of the checkout around it was asked for its end.
+    const auto [files, then] = GENERATE(table<int, std::string>({
+        {600, "true"},             // more than lol reads of its status
+        {60, "git -C sub add -A"}, // and of what is staged there, whose records are longer
+    }));
+    CAPTURE(files);
+    Nested repo;
+    repo.shell.cap = 4096;
+    repo.sh("echo n > sub/new.txt");
+    CHECK_FALSE(repo.look().diff_stat.contains("[cut: "));
+    repo.sh(std::format(
+        "i=0; while [ $i -lt {} ]; do echo n > sub/n$i.txt; i=$((i+1)); done; {}", files, then));
+    CHECK(repo.look().diff_stat.contains("[cut: git printed more than lol reads; "));
+}
+
+TEST_CASE("evidence: a look never takes the user's index, and a file only touched is no work",
+          "[agent][judge]") {
+    // Failure first: `git diff` rewrites the index to note which files are only touched, under a
+    // lock that a commit of the user's at that moment fails on.
+    Nested repo;
+    const std::array<fs::path, 3> indexes{repo.dir.path() / ".git/index",
+                                          repo.dir.path() / "sub/.git/index",
+                                          repo.dir.path() / "sub/deep/.git/index"};
+    const auto times = [&indexes] {
+        std::vector<fs::file_time_type> out;
+        std::ranges::transform(indexes, std::back_inserter(out), [](const fs::path& index) {
+            return fs::last_write_time(index);
+        });
+        return out;
+    };
+    repo.sh("echo c > b.txt && echo c > sub/b.txt && echo c > sub/deep/b.txt");
+    const auto edited = repo.work();
+    repo.sh("touch -t 200102030405 .git/index sub/.git/index sub/deep/.git/index "
+            "a.txt sub/a.txt sub/deep/a.txt");
+    // Its answer alone: Catch2 cannot print a file's time on macOS.
+    const auto untouched = [&times, before = times()] { return times() == before; };
+    CHECK(repo.work() == edited);
+    CHECK(untouched());
+
+    const auto shown = run_co(
+        [](Nested& r) -> asio::awaitable<std::string> {
+            EvidenceCollector ev(r.shell, r.dir.path(), r.start);
+            co_return co_await ev.diff_of({"a.txt", "b.txt"});
+        },
+        repo);
+    CHECK(shown.starts_with("diff --git a/b.txt b/b.txt\n")); // the touched file has no part in it
+    CHECK(untouched());
+
+    Pins pins;
+    run_co(
+        [](Nested& r, Pins& p) -> asio::awaitable<void> {
+            RunProgress progress(
+                r.shell, r.dir.path(), {.plan_dir = {}, .start = [&r] { return r.start; }});
+            co_await progress.fill(p);
+        },
+        repo,
+        pins);
+    CHECK(pins.done == "- ./: 2 files, +1 -1\n"); // b.txt and sub
+    CHECK(untouched());
+
+    // Committed in the run and then touched: git's record of it has no id for the content again.
+    repo.sh("git commit -qam mine");
+    const auto committed = repo.work();
+    CHECK(committed != edited);
+    repo.sh("touch -t 200102030405 b.txt");
+    CHECK(repo.work() == committed);
+}
+
 TEST_CASE("evidence: a big change shows its size, the top files and the rest by directory",
           "[agent][judge]") {
     std::string numstat;
@@ -832,8 +1148,7 @@ TEST_CASE("evidence: an untracked file's content is hashed by git, never read on
     CommandLog log;
     dir.write("data/big.bin", "pretend this is 2 GB");
     fs::create_symlink("data/big.bin", dir.path() / "link");
-    shell.on("git diff --numstat", 0, "");
-    shell.on("git diff --raw", 0, "");
+    shell.on("git diff", 0, "");
     shell.on("command -v gh", 127, "");
     shell.on("git rev-parse --show-toplevel", 0, dir.path().string() + "\n");
     shell.on("git status --porcelain", 0, porcelain_z({"?? data/big.bin", "?? link"}));
@@ -862,28 +1177,16 @@ TEST_CASE("evidence: an untracked file's content is hashed by git, never read on
 
 TEST_CASE("fingerprint: a tracked symlink counts by its target, a bad path spoils no batch",
           "[agent][judge]") {
-    const std::string zero(40, '0');
-    const auto rec = [&](std::string_view mode, std::string_view path) {
-        return std::format(":{0} {0} {1} {2} M", mode, std::string(40, 'a'), zero) +
-               std::string(1, '\0') + std::string(path) + std::string(1, '\0');
-    };
-    // The records outlive the result: its paths are views into them.
-    const auto records = rec("120000", "a-link") + rec("100644", "b.cpp");
-    const auto read = read_raw_diff(records);
-    CHECK(read.links == std::vector<std::string_view>{"a-link"});
-    CHECK(read.unhashed == std::vector<std::string_view>{"b.cpp"});
-
     FakeShell shell;
     TempDir dir;
     CommandLog log;
-    shell.on("git diff --numstat", 0, "");
-    shell.on("git status --porcelain", 0, "");
+    dir.write("gone.cpp", "");
+    dir.write("b.cpp", "");
+    shell.on("git diff", 0, "");
+    shell.on("git status --porcelain", 0, porcelain_z({" M a-link", " M gone.cpp", " M b.cpp"}));
     shell.on("command -v gh", 127, "");
     shell.on("git rev-parse --show-toplevel", 0, dir.path().string() + "\n");
-    shell.on("git diff --raw",
-             0,
-             rec("120000", "a-link") + rec("100644", "gone.cpp") + rec("100644", "b.cpp"));
-    // gone.cpp vanished: the batch fails; each path alone then.
+    // gone.cpp vanishes before git reads it: the batch fails; each path alone then.
     shell.on("printf '%s\\n' 'gone.cpp' 'b.cpp'", 128, "fatal: could not open 'gone.cpp'");
     shell.on("printf '%s\\n' 'gone.cpp' |", 128, "fatal: could not open 'gone.cpp'");
     fs::create_symlink("one", dir.path() / "a-link");
@@ -902,7 +1205,7 @@ TEST_CASE("fingerprint: a tracked symlink counts by its target, a bad path spoil
     CHECK(fingerprint("2222\n") != first); // b.cpp's edit counts despite gone.cpp
     const auto before = fingerprint("2222\n");
     fs::remove(dir.path() / "a-link");
-    fs::create_symlink("two", dir.path() / "a-link"); // retargeted, same diff record
+    fs::create_symlink("two", dir.path() / "a-link"); // retargeted, same record
     CHECK(fingerprint("2222\n") != before);
     for (const auto& c : shell.commands()) {
         CHECK_FALSE(c.contains("'a-link'")); // never followed by hash-object
@@ -923,25 +1226,23 @@ TEST_CASE("evidence: a kept proof shows what came back, not only its exit", "[ag
 
 TEST_CASE("fingerprint: a failed hash-object batch is split alone, the others are kept",
           "[agent][judge]") {
-    const std::string zero(40, '0');
-    std::string raw;
+    TempDir dir;
+    std::string status;
     std::vector<std::string> names;
     for (int i = 0; i < 3000; ++i) {
         names.push_back(std::format("dir/{:0100}.txt", i));
-        raw += std::format(":100644 100644 {} {} M", std::string(40, 'a'), zero) +
-               std::string(1, '\0') + names.back() + std::string(1, '\0');
+        dir.write(names.back(), "");
+        status += " M " + names.back() + '\0';
     }
     const std::vector<std::string_view> paths(names.begin(), names.end());
     const auto batches = hash_object_batches(paths);
     REQUIRE(batches.size() >= 2);
     FakeShell shell;
-    TempDir dir;
     CommandLog log;
-    shell.on("git diff --numstat", 0, "");
-    shell.on("git status --porcelain", 0, "");
+    shell.on("git diff", 0, "");
+    shell.on("git status --porcelain", 0, status);
     shell.on("command -v gh", 127, "");
     shell.on("git rev-parse --show-toplevel", 0, dir.path().string() + "\n");
-    shell.on("git diff --raw", 0, raw);
     shell.on("printf", 0, "blob\n");
     shell.on(batches[0].command, 128, "fatal: could not open one of them");
     (void)run_co(

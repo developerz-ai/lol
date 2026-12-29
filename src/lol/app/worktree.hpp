@@ -103,8 +103,8 @@ struct SetupCommand {
 // copied anywhere.
 
 struct PruneOptions {
-    // What "merged" is checked against: `origin/main`. Empty: the remote's HEAD (`origin/HEAD`);
-    // without one nothing counts as merged, and nothing is pruned.
+    // What "merged" is checked against: `origin/main`. Empty: the remote's HEAD (`origin/HEAD`),
+    // else its main or master; without any nothing counts as merged, and nothing is pruned.
     std::string base{};
     // A live session lock holds this worktree (a `lol -w` window): it is kept.
     std::function<bool(const std::filesystem::path&)> in_use{};
@@ -142,8 +142,8 @@ using MergedPr = agent::Worktrees::MergedPr;
 // base (the remote's `origin/<base>` after a fetch, else the local branch) is merged into it, so
 // its PR shows only its own change; on an earlier head, what the PR got since is merged first. A
 // merge, never a rebase: the branch is pushed, and a rewrite would need a force-push. A merge
-// that conflicts is aborted, one already made stays, and the error names the files. A tree with
-// uncommitted changes, or a merge of its own open, is left alone.
+// that would conflict is not begun, one already made stays, and the error names the files. A tree
+// with uncommitted changes, or a merge of its own open, is left alone.
 [[nodiscard]] std::expected<Restacked, Error> restack_worktree(const std::filesystem::path& tree,
                                                                std::string_view base,
                                                                const MergedPr& merged,

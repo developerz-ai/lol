@@ -102,14 +102,30 @@ enum class CommitScope : std::uint8_t {
 // One such command as it is about to run, by its words, which the shell has expanded.
 struct GitAsk {
     std::vector<std::string> git{}; // `git` and its own options: `git -C sub`; empty: neither
+    std::vector<std::string> env{}; // set for it alone: `env GIT_DIR=x git push`
+    std::string unseen{};           // why lol cannot tell where it runs: `env -C x git commit`
     CommitScope scope = CommitScope::none;
     std::string message{};                      // of a commit: its -m texts
     std::vector<std::filesystem::path> files{}; // and what -F names
     bool reads_input = false;                   // -F -
     std::vector<std::string> revs{};            // what a push sends; empty: no commit
+    std::vector<std::string> has{};             // and the revisions that are there already
+    std::string refusal{};                      // of a push: it rewrites the default branch
 };
 
-[[nodiscard]] GitAsk read_git(std::span<const std::string> words, const std::filesystem::path& cwd);
+// What `git config -z --get-regexp` is asked for a push: what it sends, and where, stands there.
+inline constexpr std::string_view kPushConfig =
+    R"(^(push\.default|remote\..*|branch\..*\.(merge|remote|pushremote)|url\..*\.pushinsteadof)$)";
+
+// And `git for-each-ref`, of the branches and of each remote's HEAD, for rows of the same kind: the
+// branch it runs on, as `HEAD`, and what those stand for.
+inline constexpr std::string_view kPushRefs =
+    "--format=%00%(if)%(HEAD)%(then)HEAD%0a%(refname)%(else)%(refname)%0a%(symref)%(end)%00";
+
+// `push_config`: what they answered. A push is judged with it, not before.
+[[nodiscard]] GitAsk read_git(std::span<const std::string> words,
+                              const std::filesystem::path& cwd,
+                              std::string_view push_config = {});
 
 struct SecretHit {
     std::string file{};
@@ -171,10 +187,6 @@ private:
 // value). Public repos keep what they get forever.
 [[nodiscard]] std::optional<std::string> scan_public_text(std::string_view text,
                                                           const config::Scrubber* known = nullptr);
-
-// The same for keys alone, not for local paths.
-[[nodiscard]] std::optional<std::string> scan_secrets(std::string_view text,
-                                                      const config::Scrubber* known = nullptr);
 
 // write: a scratch-looking file at the repo root goes to tmp/lol/ instead.
 struct WriteRedirect {

@@ -12,7 +12,7 @@ class Scrubber;
 
 // lol's own log: ~/.lol/logs/lol.log, rotated 5 × 5 MB, every line scrubbed of keys and written
 // at once, so a killed lol keeps its log. Never stdout or stderr: in the REPL that would corrupt
-// the status line (CLAUDE.md § Preventive rules). Lines before open() (the reaper's, a key's
+// the status line (CLAUDE.md § Rules). Lines before open() (the reaper's, a key's
 // warning: the scrubber needs the keys first) are held, the last 64, and written first by the
 // open() that follows, scrubbed with its scrubber; close() drops what is held.
 namespace lol::app::log {

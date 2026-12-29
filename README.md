@@ -66,7 +66,7 @@ A router pools your plans and keys behind one address. One at work and one of yo
 lol connect router.work.example.com work
 lol connect router.example.com home
 ```
-Each opens your browser and shows a code. Sign in, compare the code, approve. There is no key to paste: the router makes one for this machine, good for 90 days, and you can revoke it there. The link works from any device, so a server without a browser is connected the same way. The same line again gives a new key.
+Each opens your browser and shows a code. Sign in, compare the code, approve. There is no key to paste: the router makes one for this machine, good for 90 days unless you choose another time, and you can revoke it there. The link works from any device, so a server without a browser is connected the same way. The same line again gives a new key.
 
 | To | Do |
 |---|---|

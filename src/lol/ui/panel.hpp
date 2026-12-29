@@ -16,9 +16,9 @@ namespace lol::ui {
 
 enum class AgentState : std::uint8_t {
     working, // ●
-    waiting, // ◐ on another agent or a build
+    waiting, // ◐ on fuel, a provider, an agent, a command or a merge's checks
     done,    // ✓ stays 30 s, then folds into the status line's token total
-    failed,  // ✗ stays until the run ends: a failure is worth seeing
+    failed,  // ✗ stays until the next run: a failure is worth seeing
 };
 
 // `{}` keeps GCC's -Wmissing-field-initializers quiet for designated initializers that

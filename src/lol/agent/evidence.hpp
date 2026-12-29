@@ -87,36 +87,6 @@ struct Evidence {
 // hold in this request too, and not the prompt they came in.
 [[nodiscard]] std::string said_before(const provider::Messages& history);
 
-// `git diff --raw -z --no-abbrev` vs the start commit (09 § 2): blob ids stand for the content, so
-// a 10 MB diff costs a few bytes per file. `hash` covers every record; `unhashed` lists the paths
-// with no blob id yet (changed in the work tree, not staged), whose content must be hashed too. A
-// deletion (`D`) is not among them: its record says it all, and a missing path is never hashed.
-struct RawDiff {
-    std::uint64_t hash = 0;
-    std::vector<std::string_view> unhashed{}; // root-relative, views into the raw text
-    // Symlinks (mode 120000) with no blob id yet: their content is the target's name, read with
-    // readlink; git hash-object would follow them, or fail on a dangling one.
-    std::vector<std::string_view> links{};
-};
-
-[[nodiscard]] RawDiff read_raw_diff(std::string_view raw);
-// The result views into raw: a temporary string would dangle, so it does not compile.
-RawDiff read_raw_diff(std::string&& raw) = delete;
-
-// Shell commands that print the blob id of each path, in order, run from the checkout's top:
-// `printf '%s\n' … | git hash-object --stdin-paths`, each at most kHashBatch bytes long; a path
-// that git would not read there as it is written (a line break in it, a `"` in front) gets a
-// `git hash-object -- '<path>'` of its own. Run on the shell's blocking pool, never the agent's
-// strand.
-inline constexpr std::size_t kHashBatch = std::size_t{128} * 1024;
-
-struct HashBatch {
-    std::string command;
-    std::span<const std::string_view> paths; // what it hashes, in order: views into the caller's
-};
-
-[[nodiscard]] std::vector<HashBatch> hash_object_batches(std::span<const std::string_view> paths);
-
 // The size of a change from `git diff --numstat -z` (09 § 6): files, lines, the share of test
 // files, the top `top` files by churn and the rest rolled up per directory. Empty for no change.
 struct ChangeSize {
@@ -197,10 +167,6 @@ private:
                                                                 std::filesystem::path top);
     [[nodiscard]] boost::asio::awaitable<std::string> pr_states(const std::vector<PrEntry>& prs,
                                                                 const CommandLog& log);
-    // `hash` with the blob id of each path (root-relative, under `top`), by `git hash-object`
-    // through the shell: the content is read on its pool, never on the agent's strand.
-    [[nodiscard]] boost::asio::awaitable<std::uint64_t> blob_hash(
-        std::span<const std::string_view> paths, std::filesystem::path top, std::uint64_t hash);
 
     Shell& shell_;
     std::filesystem::path cwd_;

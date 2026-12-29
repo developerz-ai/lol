@@ -11,6 +11,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <stop_token>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -26,23 +27,30 @@ inline constexpr std::chrono::milliseconds kKeyCommandTimeout{30'000};
 // corrupt the REPL), stdout is captured (capped at 64 KiB). One deadline covers reading and exit;
 // on any failure the whole group is killed, so no helper outlives it. An error names neither the
 // command (it may carry a credential) nor its output.
-// `watch` is told of its group, so that a command still waiting for input ends with lol.
+// `watch` is told of its group, so that a command still waiting for input ends with lol; `stop`
+// ends it at once.
 [[nodiscard]] CommandRunner shell_runner(proc::GroupWatch watch = {},
-                                         std::chrono::milliseconds timeout = kKeyCommandTimeout);
+                                         std::chrono::milliseconds timeout = kKeyCommandTimeout,
+                                         std::stop_token stop = {});
 
 // Turns key specs into key values: a literal as is, `$VAR` from the environment, `!command` by
 // running it once (the app holds one resolver per process). A successful command output is cached
 // in memory, never written anywhere; a failed one is not cached, so the next resolve retries it.
-// Thread-safe: a slow command blocks only resolves of that same command.
+// Thread-safe: a slow command blocks only who has no value of that same command yet.
 class KeyResolver {
 public:
     KeyResolver(EnvLookup env, CommandRunner run);
 
     [[nodiscard]] std::expected<std::string, Error> resolve(std::string_view spec);
 
+    // Whether renew(spec, refused), or resolve(spec), would run a command now, which may take its
+    // whole time.
+    [[nodiscard]] bool runs_command(std::string_view spec, std::string_view refused = {}) const;
+
     // The provider refused `refused`, a value resolve(spec) gave: what a `!command` printed may
     // have run out, so it runs once more. Of several that ask, one runs it and all get what it
-    // printed. An error for a literal or a `$VAR`: lol cannot get another one.
+    // printed, which is `refused` when it has no other. An error for a literal or a `$VAR`: lol
+    // cannot get another one.
     [[nodiscard]] std::expected<std::string, Error> renew(std::string_view spec,
                                                           std::string_view refused);
 
@@ -51,8 +59,9 @@ public:
 
 private:
     struct Command {
-        std::mutex mutex;
+        std::mutex running; // held for a run; mutex_ guards the rest
         std::optional<std::string> value;
+        int runs = 0; // that ended
     };
 
     [[nodiscard]] std::expected<std::string, Error> run_once(const std::string& command,

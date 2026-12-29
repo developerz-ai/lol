@@ -1,6 +1,7 @@
 #include "lol/app/json_events.hpp"
 #include "lol/app/observers.hpp"
 #include "lol/config/scrub.hpp"
+#include "lol/ui/pulse.hpp"
 #include "lol/ui/report.hpp"
 
 #include <boost/json/parse.hpp>
@@ -178,6 +179,17 @@ TEST_CASE("app: --json events have the contract shapes", "[app]") {
     s.events.done(1, "stopped by SIGTERM", "lol -p --resume=id:8 --json");
     CHECK(s.last().at("continue").as_string() == "lol -p --resume=id:8 --json");
     CHECK_FALSE(s.last().contains("measured")); // it never began
+}
+
+TEST_CASE("app: a PR closed without a merge is not open in the pulse event", "[app]") {
+    lol::ui::PulseSnapshot state;
+    state.prs = {{.number = 4, .state = "open"},
+                 {.number = 5, .state = "merged"},
+                 {.number = 6, .state = "closed"},
+                 {.number = 7, .state = "asked to merge"}};
+    const auto pulse = lol::app::pulse_of({}, state);
+    CHECK(pulse.prs_merged == 1);
+    CHECK(pulse.prs_open == 2);
 }
 
 TEST_CASE("app: the done event has what lol measured of the run, and what nobody knows", "[app]") {

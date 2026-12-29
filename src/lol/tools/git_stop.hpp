@@ -4,8 +4,9 @@
 // was scanned). The prelude makes a shell function of each word that runs `git commit` or `git
 // push` on the line (guards::git_stops). The function tells lol where it stands and the words as
 // the shell expanded them, through files and FIFOs in a directory of its own, and waits. lol reads
-// what is staged, the message, or what the push would send, and answers: go, or stop, which ends
-// the whole call there. No answer is a stop, too, within a bound. Bash 3.2 (macOS) will do.
+// what is staged, the message, or what the push would send and to which branch, and answers: go, or
+// stop, which ends the whole call there. No answer is a stop, too, within a bound. Bash 3.2 (macOS)
+// will do.
 
 #include "lol/guards/guards.hpp"
 #include "lol/tools/fs.hpp"

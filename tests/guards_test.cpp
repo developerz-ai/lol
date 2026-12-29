@@ -113,6 +113,44 @@ TEST_CASE("guards: a worktree by a variable that the line sets counts as where i
         CAPTURE(refused);
         CHECK(message(inspect_command(refused, where)).contains("/.claude/worktrees/x"));
     }
+    // Unquoted, what stands behind the `$(…)` is a word like in quotes.
+    for (const auto* refused : {"git worktree add $(mktemp -d) main",
+                                "git worktree add -b x $(mktemp -d)/x",
+                                "git worktree add $(git rev-parse --show-toplevel)/../x"}) {
+        CAPTURE(refused);
+        CHECK(message(inspect_command(refused, where)).contains("worktrees live under"));
+    }
+    CHECK(allowed(inspect_command(
+        "git worktree add $(git rev-parse --show-toplevel)/.claude/worktrees/x", where)));
+    CHECK(allowed(inspect_command(
+        "git -C \"$(git rev-parse --show-toplevel)\" worktree add .claude/worktrees/x", where)));
+}
+
+TEST_CASE("guards: the command a worktree is sent to runs as it is written there", "[guards]") {
+    const lol::test::TempDir dir;
+    put(dir, ".git/HEAD", "ref: refs/heads/main\n");
+    put(dir, "sub/a", "");
+    const auto root = std::filesystem::canonical(dir.path());
+    const Where where{.repo_root = root, .cwd = root / "sub"};
+    const auto there = (root / ".claude/worktrees").string();
+    using Pair = std::pair<std::string_view, std::string>;
+    for (const auto& [line, says] :
+         {Pair{"git -C $(git rev-parse --show-toplevel) worktree add $(mktemp -d) main",
+               std::format("git -C {} worktree add {}/work main", root.string(), there)},
+          Pair{"git worktree add \"$(mktemp -d)/fix\" -b fix",
+               std::format("git worktree add {}/fix -b fix", there)},
+          Pair{"git worktree add ../../$(basename $PWD)-x main",
+               std::format("Run the same command with {}/work as the destination.", there)},
+          Pair{"git worktree add ../../x-$(date +%s) main",
+               std::format("Run the same command with {}/x as the destination.", there)},
+          Pair{"B=topic; git worktree add -b \"$B\" \"../../$B\" main",
+               std::format("git worktree add {}/topic -b topic main", there)},
+          Pair{"git worktree add -b \"$(whoami)-x\" ../../x",
+               std::format("Run the same command with {}/x as the destination.", there)}}) {
+        CAPTURE(line);
+        CHECK(message(inspect_command(line, where)).ends_with(says));
+        CHECK_FALSE(message(inspect_command(line, where)).contains("LOL_"));
+    }
 }
 
 TEST_CASE("guards: worktrees under .claude/worktrees are allowed", "[guards]") {
@@ -481,12 +519,12 @@ TEST_CASE("guards: what a push sends, by its words", "[guards]") {
     CHECK(revs({"--force-with-lease", "origin", "HEAD:x", "+a:b", "c"}) == Words{"HEAD", "a", "c"});
     CHECK(revs({"-o", "ci.skip", "origin", "x"}) == Words{"x"});
     CHECK(revs({"origin", "tag", "v1"}) == Words{"v1"});
-    CHECK(revs({"--tags"}) == Words{"--tags", "HEAD"});
-    const Words everything{"--branches", "--tags"};
-    CHECK(revs({"--all"}) == everything);
-    CHECK(revs({"--mirror", "origin"}) == everything);
-    CHECK(revs({"origin", "refs/heads/*:refs/heads/*"}) == everything);
+    CHECK(revs({"--tags"}) == Words{"--glob=refs/tags/*", "HEAD"});
+    CHECK(revs({"--all"}) == Words{"--glob=refs/heads/*"});
+    CHECK(revs({"--mirror", "origin"}) == Words{"--glob=refs/*"});
+    CHECK(revs({"origin", "refs/heads/*:refs/heads/*"}) == Words{"--glob=refs/heads/*"});
     // The names come from another command.
+    const Words everything{"--branches", "--tags"};
     CHECK(read_git(Words{"xargs", "-n1", "git", "push", "origin"}, "/r").revs == everything);
     CHECK(read_git(Words{"timeout", "9", "xargs", "-I{}", "git", "push", "origin", "{}"}, "/r")
               .revs == everything);
@@ -1572,8 +1610,35 @@ TEST_CASE("guards: literal GitHub text is read before it is published", "[guards
         CHECK(said.contains("is public; refused: line"));
         CHECK_FALSE(said.contains(key));
     }
+    // As it is written, whatever lol knows of a `$(…)` in it: in single quotes it is text.
+    for (const auto& body : {"`basename " + home_path() + "`",
+                             "$(basename " + home_path() + ")",
+                             "`pwd` in " + home_path()}) {
+        CAPTURE(body);
+        CHECK(message(inspect_command("gh pr create --title x --body 'Run " + body + " first'",
+                                      {.repo_root = "/r", .cwd = "/r"}))
+                  .contains("names a local home directory"));
+    }
+    for (const auto* unknown : {"gh pr create --title x --body-file \"$(mktemp -d)/b.md\"",
+                                "gh pr create --title x --body-file $(mktemp -d)/b.md",
+                                "D=$(mktemp -d); gh pr create --title x --body-file $D/b.md",
+                                "gh pr comment 3 --body \"on $(hostname) in $(pwd)\""}) {
+        CAPTURE(unknown);
+        const auto said = message(inspect_command(unknown, {.repo_root = "/r", .cwd = "/r"}));
+        CHECK(said.contains("not run: "));
+        CHECK_FALSE(said.contains("LOL_"));
+    }
     // A key in the file a comment is made of; a file lol cannot read is gh's to tell.
     const lol::test::TempDir dir;
+    put(dir, "home.md", "ok\nsee " + home_path() + "\n");
+    for (const auto* from_file : {"gh pr comment 3 --body-file home.md",
+                                  "gh pr edit 3 -F home.md",
+                                  "gh issue create --title x --body-file home.md",
+                                  "gh api repos/o/r/issues/3/comments -F body=@home.md"}) {
+        CAPTURE(from_file);
+        CHECK(message(inspect_command(from_file, {.repo_root = dir.path(), .cwd = dir.path()}))
+                  .contains("names a local home directory"));
+    }
     put(dir, "c.md", "token " + key + "\n");
     const Where where{.repo_root = dir.path(), .cwd = dir.path()};
     CHECK(message(inspect_command("gh pr comment 3 --body-file c.md", where)).contains("a secret"));

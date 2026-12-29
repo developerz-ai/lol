@@ -24,7 +24,6 @@ struct Check {
 
 struct CheckGroup {
     std::string title{};              // the PR's; empty: items of no PR
-    std::string landed{};             // `#12 merged`, when lol saw it
     std::vector<std::string> waits{}; // the PRs or items it needs that are still open
     std::vector<Check> items{};
 };

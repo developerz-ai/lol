@@ -1051,7 +1051,8 @@ boost::asio::awaitable<void> RunProgress::fill(Pins& pins) {
     const auto start = sources_.start ? sources_.start() : std::string{};
     if (!start.empty()) {
         const auto diff = co_await shell_.run(
-            std::format("git diff --numstat --no-renames {} --", shell_quote(start)), root_);
+            std::format("{} diff --numstat --no-renames {} --", kLocklessGit, shell_quote(start)),
+            root_);
         if (diff && diff->exit_code == 0) {
             pins.done = diffstat_by_dir(diff->output);
         }

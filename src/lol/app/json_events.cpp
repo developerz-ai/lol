@@ -1,5 +1,6 @@
 #include "lol/app/json_events.hpp"
 
+#include "lol/app/run_board.hpp"
 #include "lol/simd/utf8.hpp"
 #include "lol/ui/pulse.hpp"
 #include "lol/ui/report.hpp"
@@ -67,9 +68,8 @@ JsonEvents::Pulse pulse_of(const ui::Pulse& pulse, const ui::PulseSnapshot& stat
     e.next = fragments(pulse.next);
     e.eta_s = pulse.eta.transform(seconds_of);
     e.eta_range_s = pulse.range.transform(seconds_of);
-    for (const auto& pr : state.prs) {
-        ++(pr.state == "merged" ? e.prs_merged : e.prs_open);
-    }
+    e.prs_merged = static_cast<int>(std::ranges::count(state.prs, "merged", &ui::PrState::state));
+    e.prs_open = open_prs(state.prs);
     return e;
 }
 

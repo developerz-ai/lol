@@ -1,13 +1,15 @@
 # Tag vX.Y.Z (or vX.Y.Z-rc.N, published as a pre-release) on main → static musl binaries for
-# linux x86_64 + aarch64, an Ed25519-signed SHA256SUMS, build provenance, a GitHub Release, then
-# install.sh + `lol update` checked against the published release on four distros per arch. Only
-# then is it the latest one, which install.sh and `lol update` give to people, and the branch v1,
-# which is the GitHub Action (major). Before publishing, the shipped x86_64 binary meets the bench
-# budgets (bench), and the previous release's own `lol update` takes the new files (old-update).
+# linux x86_64 + aarch64 and one for macOS on Apple silicon, an Ed25519-signed SHA256SUMS, build
+# provenance, a GitHub Release, then install.sh + `lol update` checked against the published release
+# on four distros per arch and on two Macs. Only then is a full release the latest one, which
+# install.sh and `lol update` give to people, and the branch v1, which is the GitHub Action (major).
+# Before publishing, the shipped x86_64 binary meets the bench budgets (bench), and the previous
+# release's own `lol update` takes the new files (old-update).
 # A job that failed can be run again (gh run rerun --failed): what is done already is left as it is.
 # Pull requests and pushes to main that touch what goes into the binary, or its size budget, run
-# the `build` job alone: a broken or oversized release build shows before a tag, and main's run
-# warms the vcpkg cache a tag restores. Only a tag signs and publishes; no other run reaches the key or a write token.
+# the builds alone (macOS not on a pull request): a broken or oversized release build shows before a
+# tag, and main's run warms the vcpkg cache a tag restores. Only a tag signs and publishes; no other
+# run reaches the key or a write token.
 # A tag restores compiled objects, vcpkg's clone and its packages from main's cache, from entries that
 # this workflow's own runs on main save: accepted, for a build of minutes. No other workflow saves under
 # one of their names (scripts/workflows.test.ts): not ci.yml, whose jobs on main run what a merged pull

@@ -108,7 +108,7 @@ Measured in the image at 512 MB (2026-12-25), each with one member who means har
 
 ## What it stores
 
-`/data/relay.db` (SQLite, WAL): members, their servers, providers, SSH key, a state per session. Private keys, provider keys and notify tokens are sealed with AES-256-GCM under `RELAY_SECRET`. A password for a server is used once and never stored.
+`/data/relay.db` (SQLite, WAL): members, their servers (host key, facts, the folders used last), providers, SSH key, a state per session, the first line of each task that waits. Private keys, provider keys and notify tokens are sealed with AES-256-GCM under `RELAY_SECRET`. A password for a server is used once and never stored.
 
 ## Work on it
 

@@ -83,7 +83,13 @@ const publicSsh = (rest: string): boolean => /^authorized_keys[;,.:]?$/.test(res
 const privatePathRe =
   /(?:^|[^A-Za-z0-9_.~-])(?:~|(?:\\?")?\$(?:HOME|\{HOME\})(?:\\?")?)\/\.(ssh|aws|gnupg|config)\b(?:\/((?:[^\s/\\'"`)]|\\[^"])*))?/gm;
 /** Config dirs of public tools the docs name (~/.config/<dir>), and <placeholders>. */
-const PUBLIC_CONFIG_DIRS: ReadonlySet<string> = new Set(['opencode', 'lol', 'fish', 'agents']);
+const PUBLIC_CONFIG_DIRS: ReadonlySet<string> = new Set([
+  'opencode',
+  'lol',
+  'fish',
+  'agents',
+  'Code',
+]);
 const publicConfig = (dir: string): boolean =>
   dir === '' || dir.startsWith('<') || PUBLIC_CONFIG_DIRS.has(dir);
 // A secret store by name (secret or secrets, dot env, json, yaml or toml), as text or as a
