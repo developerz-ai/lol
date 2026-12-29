@@ -777,6 +777,12 @@ struct Lookups {
     }
 };
 
+// What a target says to the tiny request. Not a coroutine of the lambda that is asked: that one's
+// captures would have to outlive it.
+boost::asio::awaitable<bool> says(bool answers) {
+    co_return answers;
+}
+
 } // namespace
 
 TEST_CASE("router: a fallback is looked up by the first call that needs it, not before",
@@ -1323,9 +1329,9 @@ TEST_CASE("router: a 5xx is this request's fault once every target broke on it a
     std::vector<std::string> asked;
     const std::string down = GENERATE("", "a", "b"); // who does not answer
     CAPTURE(down);
-    const Answers answers = [&](const Target& target) -> boost::asio::awaitable<bool> {
+    const Answers answers = [&](const Target& target) {
         asked.push_back(target.model);
-        co_return target.model != down;
+        return says(target.model != down);
     };
     for (int i = 0; i < 20; ++i) {
         w.transport.push(status(500));
@@ -1350,11 +1356,10 @@ TEST_CASE("router: a request that goes through after all is no fault", "[provide
     w.transport.push_fixture("openrouter/text.sse");
     int asked = 0;
     RecordingSink sink;
-    const auto r = run(
-        router.stream(hello(), sink, {}, [&asked](const Target&) -> boost::asio::awaitable<bool> {
-            ++asked;
-            co_return true;
-        }));
+    const auto r = run(router.stream(hello(), sink, {}, [&asked](const Target&) {
+        ++asked;
+        return says(true);
+    }));
     REQUIRE(r.has_value());
     CHECK(asked == 1);
 }
@@ -1371,11 +1376,10 @@ TEST_CASE("router: nobody is asked whether it answers while waiting can bring on
     }
     int asked = 0;
     RecordingSink sink;
-    const auto r = run(
-        router.stream(hello(), sink, {}, [&asked](const Target&) -> boost::asio::awaitable<bool> {
-            ++asked;
-            co_return true;
-        }));
+    const auto r = run(router.stream(hello(), sink, {}, [&asked](const Target&) {
+        ++asked;
+        return says(true);
+    }));
     REQUIRE_FALSE(r.has_value());
     CHECK(is_retryable(r.error()));
     CHECK(asked == 0);
@@ -1537,11 +1541,10 @@ TEST_CASE("router: a request that breaks the first one is told from an outage pa
     }
     std::vector<std::string> asked;
     RecordingSink sink;
-    const auto r = run(router.stream(
-        hello(), sink, {}, [&asked](const Target& target) -> boost::asio::awaitable<bool> {
-            asked.push_back(target.model);
-            co_return true;
-        }));
+    const auto r = run(router.stream(hello(), sink, {}, [&asked](const Target& target) {
+        asked.push_back(target.model);
+        return says(true);
+    }));
     REQUIRE_FALSE(r.has_value());
     CHECK(r.error().only_this);
     CHECK(r.error().status == 500);

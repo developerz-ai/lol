@@ -282,7 +282,8 @@ TEST_CASE("staffed model: a pick dearer than main writes no longer reply than at
             provider::Message{.role = provider::Role::user, .parts = {provider::Text{"hi"}}}};
         request.agent = "worker:a";
         request.long_reply = true;
-        CHECK(rig.ask(std::move(request), {ref}).has_value());
+        const auto reply = rig.ask(std::move(request), {ref});
+        CHECK(reply.has_value());
     }
     CHECK(rig.asked() == Refs{"r/main", "r/cheap", "r/smart", "r/main"});
     CHECK(longer == Refs{"r/main", "r/cheap", "r/main"});
