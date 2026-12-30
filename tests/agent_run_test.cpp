@@ -595,21 +595,30 @@ TEST_CASE("run: a judge whose provider breaks on what it is shown is asked on, o
     CHECK(result.status == RunResult::Status::deferred);
     CHECK(result.report.starts_with(kReport));
     CHECK(result.report.contains("it answers other requests"));
+    CHECK(result.cause == Failure::Cause::other); // no person can change that
 }
 
-TEST_CASE("run: a judge whose certificate is ruled out is asked once", "[agent][run]") {
-    // Failure first: five tries with a pause before each, over what only the user can change.
+TEST_CASE("run: a judge that only a person can bring back is asked once, and the run says so",
+          "[agent][run]") {
+    // Failure first: five tries over a certificate, then a deferred run that did not say that a
+    // person has to act, for this and for a refused key: it was over, and nothing went on with it.
+    const auto [why, cause] = GENERATE(table<lol::provider::Error, Failure::Cause>(
+        {{{.kind = lol::provider::ErrorKind::trust, .message = "denied", .fix = "allow it"},
+          Failure::Cause::machine},
+         {fake_error(401, "key revoked"), Failure::Cause::human}}));
+    CAPTURE(lol::provider::describe(why));
     Rig rig;
     rig.model.push(say(std::string(kReport)));
-    rig.judge_model.respond([](const auto&) -> FakeProvider::Reply {
-        return std::unexpected(
-            lol::provider::Error{.kind = lol::provider::ErrorKind::trust, .message = "denied"});
-    });
+    rig.judge_model.respond(
+        [&why](const auto&) -> FakeProvider::Reply { return std::unexpected(why); });
     const auto result = drive_rig(rig, "go");
     CHECK(result.status == RunResult::Status::deferred);
     CHECK(rig.judge_model.requests().size() == 1);
+    CHECK(result.cause == cause);
+    CHECK(result.why == "judge call failed: " + lol::provider::describe(why));
     CHECK(result.report.starts_with(kReport));
-    CHECK(result.report.contains("denied"));
+    CHECK(result.report.contains(result.why));
+    CHECK(result.report.contains("put right"));
 }
 
 TEST_CASE("run: a judge that never answers defers the run, its work kept", "[agent][run]") {
@@ -621,6 +630,7 @@ TEST_CASE("run: a judge that never answers defers the run, its work kept", "[age
     CHECK(rig.judge_model.requests().size() == kJudgeTries);
     CHECK(result.report.starts_with(kReport));
     CHECK(result.report.contains("Deferred: the judge gave no verdict (no JSON object"));
+    CHECK(result.cause == Failure::Cause::other);  // it is over: exit 1, and nothing goes on
     CHECK_FALSE(result.report.contains("lol -c")); // that may go on with another run
 }
 
@@ -1149,6 +1159,8 @@ TEST_CASE("run: a strongest model that cannot be reached leaves what the run did
     INFO(result.report);
     CHECK(result.report.contains("Deferred: no progress after all 4 escalation rungs."));
     CHECK(result.report.contains("- once more on strong-model: provider error: 402"));
+    CHECK(result.cause == Failure::Cause::human); // paid for, the run goes on to that try
+    CHECK(result.why.starts_with("provider error: 402"));
     CHECK(rig.models_after == std::vector<std::string>{"main-model"});
 }
 
@@ -1162,7 +1174,9 @@ TEST_CASE("run: with no stronger model the ladder defers as before", "[agent][ru
             {call(std::format("b{}", i), "bash", {{"command", std::format("echo idea {}", i)}})}));
         rig.model.push(say(std::format("Tried {}.", i)));
     }
-    CHECK(drive_rig(rig, "fix the bug").status == RunResult::Status::deferred);
+    const auto result = drive_rig(rig, "fix the bug");
+    CHECK(result.status == RunResult::Status::deferred);
+    CHECK(result.cause == Failure::Cause::other); // exit 1, and it is over
     CHECK(rig.model.requests().size() == 10);
 }
 

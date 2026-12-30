@@ -127,7 +127,8 @@ struct Outcome {
     bool paused = false; // Esc stopped a run: the next plain line goes on with it
     // Esc stopped a plain line: that is over, and the next one is the next message (decision 027).
     bool interrupted = false;
-    bool not_proven = false; // over for good, and the judge never called it met
+    // The report stands, and the judge never called it met. Over for good, unless `blocked`.
+    bool not_proven = false;
     // Only a person can fix it (payment, a refused key, a file it cannot read), and what it is.
     std::string blocked{};
     bool restart = false; // it is this machine's certificates: the report says how, then lol anew

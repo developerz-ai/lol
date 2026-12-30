@@ -38,6 +38,11 @@ private:
 // cached prefix, and the whole conversation new at each `/goal` typed in one.
 [[nodiscard]] LocalTool done_when_tool(Goal& goal, bool judged = true);
 
+// No try, no model and no wait gets past it.
+[[nodiscard]] constexpr bool needs_person(Failure::Cause cause) {
+    return cause == Failure::Cause::human || cause == Failure::Cause::machine;
+}
+
 struct RunResult {
     enum class Status {
         done,      // unjudged run ended its turn
@@ -49,7 +54,10 @@ struct RunResult {
     };
 
     Status status = Status::done;
-    Failure::Cause cause = Failure::Cause::other; // of a failed run
+    // Of a failed run, and of a deferred one that only a person can bring any further: that is why
+    // it has no proof, and `report` still says what was done.
+    Failure::Cause cause = Failure::Cause::other;
+    std::string why; // with a cause: the words for it, which `report` holds somewhere, too
     std::string report;
     std::vector<Verdict> verdicts;
 };

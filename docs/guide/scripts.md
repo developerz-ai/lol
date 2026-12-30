@@ -39,7 +39,7 @@ lol: done · 26s · $0.12 · 104k tok
 |---|---|
 | 0 | done: the judge accepted the report. The task is finished or the question answered, or the report says why nothing had to change |
 | 1 | stopped, the report says why |
-| 2 | setup or provider problem: no key, a refused key, wrong model name, a provider that never answered; or a wrong argument |
+| 2 | setup or provider problem: no key, a refused key, wrong model name, a provider that never answered; or a wrong argument. When only the judge has the problem, the report of the work is on stdout all the same; put it right, and the command under `next:` goes on |
 | 3 | `--max-cost` or `--max-turns` reached |
 | 4 | needs input: it stopped to ask, the questions are on stdout |
 | 141 | whoever read stdout went away (`lol -p … \| head -1`): the run ends quietly |

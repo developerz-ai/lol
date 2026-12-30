@@ -11,6 +11,7 @@
 #include <catch2/generators/catch_generators.hpp>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <csignal>
 #include <filesystem>
@@ -161,6 +162,106 @@ TEST_CASE("e2e: a run the judge gave no verdict on says how to have it proven", 
     model.main({{Say{report("BUILT")}}, {Say{report("PROVEN")}}});
     model.judge({ScriptedModel::met()});
     CHECK(as_printed(r, line_after(ran->err, "next: "), "").exit.code == 0);
+}
+
+TEST_CASE(
+    "e2e: a run whose judge has no key keeps its report, and the same command goes on with it",
+    "[e2e]") {
+    // Failure first: exit 1 as for work that is not convincing, not a word of the key but in the
+    // report, and the run was over: `next:` began another one, 'prove it'.
+    ScriptedModel model{kModel};
+    model.main({{Say{report("BUILT")}}, {Say{report("PROVEN")}}});
+    model.judge({ScriptedModel::met()});
+    const auto refused = std::make_shared<std::atomic<bool>>(true);
+    auto r = rig(model, [refused, answer = model.responder()](const HttpRequest& q) {
+        return *refused && q.body.contains("You are the judge of an autonomous engineering run")
+                   ? HttpResponse{.status = 401,
+                                  .body = R"({"type":"error","error":{"message":"KEY-IS-OFF"}})"}
+                   : answer(q);
+    });
+    r.world.set("GITHUB_ACTIONS=true");
+    const bool json = GENERATE(false, true);
+    CAPTURE(json);
+    const auto ran = r.world.run(r.repo.root(),
+                                 json ? std::vector<std::string>{"-p", "--json", "THE-GOAL"}
+                                      : std::vector<std::string>{"-p", "THE-GOAL"});
+    REQUIRE(ran.has_value());
+    INFO(show(*ran));
+    CHECK(ran->exit.code == 2);
+    CHECK(ran->out.contains("BUILT"));
+    CHECK(ran->out.contains("the judge gave no verdict (judge call failed: "));
+    const std::string next = json ? "lol -p --resume=id:1 --json" : "lol -p --resume=id:1";
+    CHECK(ran->err.contains(std::format("next: {}\n", next)));
+    CHECK(line_after(ran->err, "::error title=lol needs a person::").contains("KEY-IS-OFF"));
+    CHECK_FALSE(ran->err.contains("resuming it"));
+    if (json) {
+        CHECK(last(ran->out, "done").at("continue").as_string() == next);
+    } else {
+        CHECK(line_after(ran->err, "lol: judge call failed: ").contains("KEY-IS-OFF"));
+        CHECK(ran->err.contains(std::format("fix: add credit or a working key, then: {}\n", next)));
+    }
+
+    *refused = false;
+    const auto again = as_printed(r, line_after(ran->err, "next: "), "");
+    INFO(show(again));
+    CHECK(again.exit.code == 0);
+    CHECK(again.out.contains("PROVEN"));
+    CHECK(r.provider->requests().back().body.contains("THE-GOAL")); // the judge, of that goal
+}
+
+TEST_CASE("e2e: at the prompt a run whose judge is out of reach waits for the user, and goes on",
+          "[e2e]") {
+    // Failure first: `stopped: not proven`, no word of what to do, and no run to go on with.
+    const bool certificate = GENERATE(false, true); // else a refused key
+    CAPTURE(certificate);
+    ScriptedModel model{kModel};
+    model.main(
+        {{Call{"j0", "set_models", R"({"role":"judge","model":"spare.x/judge-1","until":"exit"})"}},
+         {Say{"JUDGE-MOVED"}},
+         {Say{report("BUILT")}},
+         {Say{report("PROVEN")}}});
+    model.judge({ScriptedModel::met()});
+    const auto refused = std::make_shared<std::atomic<bool>>(true);
+    const auto spare = FakeProvider::start([refused,
+                                            answer = model.responder()](const HttpRequest& q) {
+        return *refused && q.method == "POST"
+                   ? HttpResponse{.status = 401,
+                                  .body = R"({"type":"error","error":{"message":"KEY-IS-OFF"}})"}
+                   : answer(q);
+    });
+    REQUIRE(spare.has_value());
+    Repl repl{model};
+    std::filesystem::create_directories(repl.world().home() / ".lol");
+    std::ofstream(repl.world().home() / ".lol" / "config.toml")
+        << std::format("[spare.x]\nurl = \"{}\"\nkey = \"KEY-SPARE-0123456789\"\n",
+                       certificate ? std::string{"https://127.0.0.1:9"} : (*spare)->base_url());
+    if (certificate) {
+        repl.world().set("SSL_CERT_FILE=/no/ca.pem");
+    }
+    repl.start({"-m", "env.anthropic/claude-e2e-1"});
+    repl.type("spare's judge-1 judges until I leave");
+    REQUIRE(repl.shows("JUDGE-MOVED"));
+    REQUIRE(repl.done());
+    repl.mark();
+    repl.type("/goal THE-GOAL");
+    CHECK(repl.shows("BUILT"));
+    CHECK(repl.shows(certificate ? "cannot load CA certificates from" : "KEY-IS-OFF"));
+    CHECK(repl.shows("stopped: not proven"));
+    CHECK(repl.shows(certificate ? "fix: put that right and start lol again: lol -c goes on"
+                                 : "fix: add credit or a working key; then: go on"));
+    CHECK(repl.shows("\x1b]2;⏸ lol")); // blocked, not stopped
+    repl.mark();
+    if (certificate) {
+        CHECK(repl.quit());
+        repl.world().set("SSL_CERT_FILE=");
+        repl.start({"-c"}); // the judge until exit is main's model again
+    } else {
+        *refused = false;
+        repl.type("go on");
+    }
+    CHECK(repl.shows("PROVEN"));
+    CHECK(repl.done());
+    CHECK(repl.quit());
 }
 
 TEST_CASE("e2e: a session's number resumes nothing in another project, nor one that is gone",

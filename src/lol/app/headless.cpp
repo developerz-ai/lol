@@ -429,6 +429,20 @@ std::string next_step(const cli::Run& run, Session& session, const Outcome& outc
     return {};
 }
 
+// What to do about a provider's error. The run is kept, so `again`, the same command, goes on with
+// it once that is put right.
+std::string fix_of(const Outcome& outcome, std::string_view again) {
+    if (outcome.restart) {
+        return std::format("put that right, then: {}", again);
+    }
+    if (outcome.not_proven) { // main worked, so its model is not the one to change
+        return std::format("add credit or a working key, then: {}", again);
+    }
+    return std::format("{}try another model: {} -m <model> (lol models)",
+                       outcome.blocked.empty() ? "" : "add credit or a working key, or ",
+                       again);
+}
+
 // What to run next, on stderr for a script and for who reads its log. The questions on stdout end
 // with it, so a terminal that shows both does not get it twice.
 void say_next(std::string_view next, bool asks) {
@@ -473,7 +487,7 @@ TitleState state_of(const Session& session, const Outcome& outcome) {
             "{} question{}", outcome.asked.size(), outcome.asked.size() == 1 ? "" : "s");
     } else if (!outcome.blocked.empty()) {
         out.state = RunState::blocked;
-        out.reason = session.scrubber().scrub(outcome.blocked);
+        out.reason = session.scrubber().scrub(agent::first_line(outcome.blocked));
     } else if (outcome.exit == Exit::done) {
         out.state = RunState::done;
     } else {
@@ -761,17 +775,12 @@ int run_headless(const cli::Run& run,
     } else {
         if (outcome.exit == Exit::config) {
             // The provider's error, not a report: stdout stays for what the run delivers.
-            tell_stderr(std::format(
-                "lol: {}\n", for_fd(STDERR_FILENO, (*session)->scrubber().scrub(outcome.report))));
-            // The run is kept, so the same command goes on with it once this is put right.
-            const auto again = next.empty() ? std::string{"lol -p"} : next;
-            tell_stderr(
-                outcome.restart
-                    ? std::format("fix: put that right, then: {}\n", again)
-                    : std::format("fix: {}try another model: {} -m <model> (lol models)\n",
-                                  outcome.blocked.empty() ? "" : "add credit or a working key, or ",
-                                  again));
-        } else {
+            const auto& why = outcome.not_proven ? outcome.blocked : outcome.report;
+            tell_stderr(std::format("lol: {}\nfix: {}\n",
+                                    for_fd(STDERR_FILENO, (*session)->scrubber().scrub(why)),
+                                    fix_of(outcome, next.empty() ? "lol -p" : next)));
+        }
+        if (outcome.exit != Exit::config || outcome.not_proven) {
             const auto report =
                 for_fd(STDOUT_FILENO, (*session)->scrubber().scrub(outcome.report)) + "\n";
             delivered = write_all(STDOUT_FILENO, report); // a full disk shows only here

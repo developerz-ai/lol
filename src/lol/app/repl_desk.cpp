@@ -629,7 +629,7 @@ void ReplDesk::run(const Job& job) {
     state_reason_.clear();
     state_ = state_after(outcome);
     if (state_ == RunState::blocked) {
-        state_reason_ = outcome.blocked;
+        state_reason_ = agent::first_line(outcome.blocked);
     } else if (state_ == RunState::stopped) {
         state_reason_ = outcome.not_proven ? kNotProven : agent::first_line(outcome.report, 60);
     }
@@ -713,15 +713,18 @@ void ReplDesk::say_end(const Job& job, const Outcome& outcome) {
     const bool refused = !outcome.blocked.empty() && outcome.exit == Exit::config;
     // What net said of a certificate holds until lol starts again.
     const std::string refused_fix =
-        outcome.restart
-            ? "fix: put that right and start lol again: lol -c goes on"
+        outcome.restart ? "fix: put that right and start lol again: lol -c goes on"
+        : outcome.not_proven // main worked, so its model is not the one to change
+            ? "fix: add credit or a working key; then: go on"
             : "fix: add credit or a working key, or /model for another one; then: go on";
     if (outcome.exit != Exit::done && report.tokens == 0 && report.changed.empty()) {
         // Nothing ran, so there is nothing to report but why. A run that is over has said it.
         if (why.empty()) {
             out_.show_all({outcome.interrupted ? "stopped" : "stopped before it started"});
-        } else if (!outcome.not_proven) {
-            out_.show_all(ui::text::wrap_line(why, width(), 2));
+        } else {
+            if (!outcome.not_proven) {
+                out_.show_all(ui::text::wrap_line(why, width(), 2));
+            }
             if (refused) {
                 say(refused_fix);
             }

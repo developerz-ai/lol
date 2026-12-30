@@ -1378,8 +1378,10 @@ Outcome Session::run(Work work) {
     } else if (result.cause != Cause::other) {
         out.exit = Exit::config; // the provider's doing (01 § Exit codes)
     }
-    if (result.cause == Cause::human || result.cause == Cause::machine) {
-        out.blocked = agent::first_line(out.report);
+    const bool blocked = agent::needs_person(result.cause);
+    if (blocked) {
+        constexpr std::size_t kWhyMax = 1000; // a provider says at the end what to do about it
+        out.blocked = agent::first_line(result.why, kWhyMax);
         out.restart = result.cause == Cause::machine;
     }
     const bool by_esc = result.status == S::cancelled && !closing && !over_budget_;
@@ -1388,7 +1390,7 @@ Outcome Session::run(Work work) {
     if (out.interrupted) {
         out.report.clear(); // the screen has what main said, and nothing of it is a report
     }
-    out.not_proven = result.status == S::deferred && out.exit == Exit::stopped;
+    out.not_proven = result.status == S::deferred && out.exit != Exit::budget;
     const bool needs_input = result.status == S::asked && !over_budget_;
     if (needs_input) {
         out.exit = Exit::input;
@@ -1403,14 +1405,14 @@ Outcome Session::run(Work work) {
     }
 
     std::string status = "done";
-    if (finished || result.status == S::deferred) {
+    if (finished || (result.status == S::deferred && !blocked)) {
         if (!work.wake) {
             set_unfinished(std::nullopt);
         }
     } else {
         // A report that already says why it stopped (`stopped: --max-turns 4 reached`) is not
         // prefixed again.
-        const auto why = agent::first_line(out.report, 80);
+        const auto why = agent::first_line(blocked ? out.blocked : out.report, 80);
         status = out.paused                     ? "paused"
                  : out.interrupted              ? "stopped: Esc"
                  : needs_input                  ? "stopped: needs input"

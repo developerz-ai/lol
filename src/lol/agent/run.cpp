@@ -289,8 +289,8 @@ verdict_of(Agent& agent,
             judged ? judged->error()
                    : Failure{.message = judged.error(), .cause = Failure::Cause::provider});
         const auto cause = verdict.error().cause;
-        if (cause == Failure::Cause::human || cause == Failure::Cause::machine ||
-            cause == Failure::Cause::content || judging.judge.cuts() >= kJudgeCuts) {
+        if (needs_person(cause) || cause == Failure::Cause::content ||
+            judging.judge.cuts() >= kJudgeCuts) {
             // A key, a payment, a certificate, a filter, or no room: asking again changes nothing.
             break;
         }
@@ -658,6 +658,16 @@ drive(Agent& agent, Goal& goal, std::string prompt, Judging* judging, Observer& 
     const auto reported = [&report](std::string_view why) {
         return std::format("{}\n\n{}", report.text(), why);
     };
+    // The work stands. Whether the run is over, or a person has to bring back who would prove it.
+    const auto deferred = [&](std::string_view why, Failure::Cause cause, std::string failure) {
+        result.status = RunResult::Status::deferred;
+        result.report = reported(why);
+        if (needs_person(cause)) {
+            result.cause = cause;
+            result.why = std::move(failure);
+        }
+        return std::move(result);
+    };
     for (;;) {
         auto end = co_await agent.run(std::move(prompt));
         if (end.status == TurnEnd::Status::cancelled) {
@@ -675,12 +685,12 @@ drive(Agent& agent, Goal& goal, std::string prompt, Judging* judging, Observer& 
         if (end.stopped ? judging == nullptr : end.status == TurnEnd::Status::failed) {
             if (!strong_try.empty() && end.cause != Failure::Cause::other) {
                 // The one more try did not come about: what was done and tried before it stands.
-                result.status = RunResult::Status::deferred;
-                result.report = reported(
-                    std::format("{}\n- once more on {}: {}", strong_try, agent.model(), end.text));
-                co_return result;
+                const auto why =
+                    std::format("{}\n- once more on {}: {}", strong_try, agent.model(), end.text);
+                co_return deferred(why, end.cause, std::move(end.text));
             }
             result.status = RunResult::Status::failed;
+            result.why = end.text;
             result.report = std::move(end.text);
             if (report.kept()) {
                 result.report += "\n\nReported before that:\n" + report.text();
@@ -759,12 +769,15 @@ drive(Agent& agent, Goal& goal, std::string prompt, Judging* judging, Observer& 
         }
         if (!*judged) {
             // The work stands; only its proof is missing. A failed run would throw it away.
-            result.status = RunResult::Status::deferred;
-            result.report = reported(std::format(
+            auto& failure = judged->error();
+            const auto why = std::format(
                 "Deferred: the judge gave no verdict ({}); the work above stands, but is not "
-                "proven. Ask for the proof in this session, and nothing is done again.",
-                judged->error().message));
-            co_return result;
+                "proven. {}",
+                failure.message,
+                needs_person(failure.cause)
+                    ? "Once that is put right, the run goes on from here, for its proof."
+                    : "Ask for the proof in this session, and nothing is done again.");
+            co_return deferred(why, failure.cause, std::move(failure.message));
         }
         auto verdict = std::move(**judged);
         keep_open(open, verdict, pins.done_when);
@@ -992,13 +1005,12 @@ drive(Agent& agent, Goal& goal, std::string prompt, Judging* judging, Observer& 
             // try: the same model on the same history would only cost the same once more.
             result.status = RunResult::Status::failed;
             result.cause = Failure::Cause::provider;
+            result.why = end.text;
             result.report =
                 end.text + "\nIt was asked again and got no further; another model may.";
             co_return result;
         }
-        result.status = RunResult::Status::deferred;
-        result.report = reported(why);
-        co_return result;
+        co_return deferred(why, Failure::Cause::other, {});
     }
 }
 
