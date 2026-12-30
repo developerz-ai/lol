@@ -594,8 +594,8 @@ void Link::take_bytes(std::string_view bytes) {
         } else if (line.find_first_not_of(" \t\r") != std::string::npos) {
             auto input = input_of(line);
             push(input ? std::move(*input)
-                       : Refused{std::format("a line of `in` is no `line`, `esc` or `answer`: {}",
-                                             shortened(line, kQuotedMax))});
+                       : Refused{.why = "a line of `in` is no `line`, `esc` or `answer`: ",
+                                 .line = line});
         }
     }
 }
@@ -609,7 +609,7 @@ void Link::push(Input input) {
 }
 
 std::optional<Link::Input> Link::take() {
-    const std::scoped_lock lock(in_mutex_);
+    std::unique_lock in(in_mutex_);
     if (inbox_.empty()) {
         return std::nullopt;
     }
@@ -618,6 +618,14 @@ std::optional<Link::Input> Link::take() {
     if (inbox_.empty()) {
         unmark(files_.waits.read.get());
         mark(files_.nudge.write.get()); // the thread may read on
+    }
+    in.unlock();
+    // Only now: a line can come before the session whose keys scrub_with() has.
+    if (auto* const refused = std::get_if<Refused>(&input);
+        refused != nullptr && !refused->line.empty()) {
+        const std::scoped_lock lock(mutex_);
+        const auto line = std::exchange(refused->line, {});
+        refused->why += shortened(scrub_ ? scrub_(line) : line, kQuotedMax);
     }
     return input;
 }

@@ -1074,6 +1074,7 @@ Outcome Session::run(Work work) {
     // cli parses --max-turns as an int, so the narrowing below never changes the value.
     spec.max_turns = launch_.run.max_turns ? static_cast<int>(*launch_.run.max_turns) : 0;
     UncommittedProof proof(facts_, run_shell(), blocking_.get_executor(), repo_root_);
+    const auto scrub = [this](std::string_view text) { return scrub_text(*scrubber_, text); };
     agent::Agent agent(
         io_.get_executor(),
         std::move(spec),
@@ -1109,7 +1110,8 @@ Outcome Session::run(Work work) {
                             });
                         },
                         .proven = [&proof, &work] { return proof.holds(work.run.user_work); },
-                        .system = [this] { return system_at_summary(); }});
+                        .system = [this] { return system_at_summary(); },
+                        .scrub = scrub});
     agent.on_cancel([this] { hive_->cancel_all(); });
     // For the record, when it has to come before main's first turn.
     const auto recording = asio::make_strand(io_);

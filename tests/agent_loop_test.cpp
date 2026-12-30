@@ -67,7 +67,8 @@ std::vector<const lol::provider::ToolResult*> results_of(const Message& m) {
     return out;
 }
 
-// Refuses a call without a `path` as the executor refuses one that misses a required argument.
+// Refuses a call without a `path` as the executor refuses one that misses a required argument, with
+// its `content`, if it has one, quoted.
 class MalformedWithoutPath final : public Toolbox {
 public:
     explicit MalformedWithoutPath(FakeTools& tools) : tools_(tools) {}
@@ -83,7 +84,13 @@ public:
     asio::awaitable<CallOutcome> call(const lol::provider::ToolCall& c,
                                       const CallContext& ctx) override {
         if (!c.args.contains("path")) {
-            co_return CallOutcome{lol::provider::ToolResult{c.id, "write needs path", true}, true};
+            const auto* const sent = c.args.if_contains("content");
+            co_return CallOutcome{
+                lol::provider::ToolResult{
+                    c.id,
+                    "write needs path" + (sent == nullptr ? "" : std::string(sent->as_string())),
+                    true},
+                true};
         }
         co_return co_await tools_.call(c, ctx);
     }
@@ -1819,6 +1826,68 @@ TEST_CASE("loop: a spill preview never ends inside a UTF-8 character", "[agent][
     const auto& shown = results[0]->content;
     CHECK(shown.find("[… output saved: ") != std::string::npos);
     CHECK(shown.substr(0, kSpillPreview) == std::string(kSpillPreview - 1, 'a') + "\n");
+}
+
+TEST_CASE("loop: a spill preview holds no part of a key", "[agent][loop]") {
+    // Failure first: the message was cut, and only then stored without the keys it still held.
+    const std::string tool = GENERATE("read", "bash"); // its head; its head and its tail
+    for (std::size_t at = 0; at <= kFakeKey.size(); at += 3) {
+        CAPTURE(tool, at);
+        Rig rig;
+        std::string big = "exit=0 (1 ms)\n";
+        while (big.size() < 2 * lol::tools::kStepCapBytes) {
+            big += keys_from(at, 1500) + "\n";
+        }
+        rig.tools.add(tool, [&](const auto& c, const auto&) { return ok(c, big); }, true);
+        rig.provider.push(calls({call("r", tool, {{"path", "a"}, {"command", "x"}})}));
+        rig.provider.push(say("ok"));
+        Messages history;
+        run_async([&](auto ex) {
+            return [](auto ex2, Rig& r, Messages& h) -> asio::awaitable<TurnEnd> {
+                auto services = r.services();
+                services.scrub = without_fake_key;
+                Agent agent(ex2, r.spec(), std::move(services));
+                auto e = co_await agent.run("look");
+                h = agent.history();
+                co_return e;
+            }(ex, rig, history);
+        });
+        const auto results = results_of(history[2]);
+        REQUIRE(results.size() == 1);
+        CHECK(results[0]->content.contains("[… output saved: "));
+        CHECK(results[0]->content.contains(std::format(", {} bytes)", big.size())));
+        CHECK_FALSE(holds_part_of_key(results[0]->content));
+        CHECK(rig.dir.read("tmp/lol/out/main-r-1.txt") == big); // the agent's own file: as it was
+    }
+}
+
+TEST_CASE("loop: why a turn of steps that ran nothing ends holds no part of a key",
+          "[agent][loop]") {
+    // Failure first: what the last call was told was cut at 160 bytes, for the report.
+    for (std::size_t at = 0; at <= kFakeKey.size(); at += 3) {
+        CAPTURE(at);
+        Rig rig;
+        rig.tools.add("write", [](const auto& c, const auto&) { return ok(c, "wrote"); });
+        MalformedWithoutPath tools{rig.tools};
+        rig.provider.respond([at, n = 0](const auto&) mutable { // the same call is told of itself
+            const auto sent = std::format("{}{}", ++n % 10, keys_from(at, 400));
+            return FakeProvider::Reply(
+                calls({call(std::format("w{}", n), "write", {{"content", sent}})}));
+        });
+        const auto end = run_async([&](auto ex) {
+            return [](auto ex2, Rig& r, Toolbox& t) -> asio::awaitable<TurnEnd> {
+                const auto s = r.services();
+                Services with{s.model, t, s.observer, s.cwd, s.scratch_dir, nullptr, s.commands};
+                with.scrub = without_fake_key;
+                Agent agent(ex2, r.spec(), std::move(with));
+                co_return co_await agent.run("write it");
+            }(ex, rig, tools);
+        });
+        INFO(end.text);
+        CHECK(end.stopped);
+        CHECK(end.text.contains("was told: write needs path"));
+        CHECK_FALSE(holds_part_of_key(end.text));
+    }
 }
 
 TEST_CASE("loop: a failed spill's notice counts against the step cap", "[agent][loop]") {

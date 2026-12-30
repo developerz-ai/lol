@@ -1,6 +1,7 @@
 #include "lol/agent/brief.hpp"
 #include "lol/agent/subagents.hpp"
 #include "lol/app/plan_status.hpp"
+#include "lol/tools/executor.hpp"
 
 #include "support/agent_fakes.hpp"
 #include "support/agent_surface.hpp"
@@ -234,6 +235,24 @@ TEST_CASE("hive: a key in what the run learned is masked", "[agent][hive]") {
     };
     run(rig, {worker("fix the lexer")});
     CHECK(rig.first_messages().at(0).ends_with("Works:\n- curl with <redacted>"));
+}
+
+TEST_CASE("hive: a worker cuts no key in two, either", "[agent][hive]") {
+    // Failure first: main's agent alone had what takes keys out.
+    Rig rig;
+    rig.scrub = without_fake_key;
+    rig.tools.add("read", [](const auto& c, const auto&) {
+        return ok(c, keys_from(3, 2 * lol::tools::kStepCapBytes));
+    });
+    rig.provider.push(calls({call("r", "read", {{"path", "a"}})}));
+    run(rig, {worker("fix the lexer")});
+    const auto requests = rig.provider.requests();
+    REQUIRE(requests.size() == 2);
+    const auto& last = requests[1].messages.back();
+    const auto* const result = std::get_if<lol::provider::ToolResult>(&last.parts.front());
+    REQUIRE(result != nullptr);
+    CHECK(result->content.contains("[… output saved: "));
+    CHECK_FALSE(holds_part_of_key(result->content));
 }
 
 TEST_CASE("hive: what the run learned is read as the worker starts, off its thread",

@@ -87,12 +87,17 @@ inline constexpr std::int64_t kEarlyElidePercent = 50;
 // tokens than bytes / 4. Between 1 and 3; 1 without a reading.
 [[nodiscard]] double token_density(const provider::Messages& history, std::int64_t prefix);
 
+// A text without the keys lol knows.
+using Scrub = std::function<std::string(std::string_view)>;
+
 // Step 1, no model call: tool results older than the last `keep_turns` assistant turns become
 // `[elided: <tool> <first line>]`. Returns how many were elided. When any were, the last usage
 // reading is kept less the bytes taken out (the provider's count stays the base: call arguments
-// and text are in it, not in the bytes), and every older one is dropped.
+// and text are in it, not in the bytes), and every older one is dropped. That line is cut, so
+// `scrub` comes first (Services::scrub).
 std::size_t elide_old_tool_output(provider::Messages& history,
-                                  std::size_t keep_turns = kElideAfterTurns);
+                                  std::size_t keep_turns = kElideAfterTurns,
+                                  const Scrub& scrub = {});
 
 // Early, cache-friendly elision (from kEarlyElidePercent of the threshold): a `read` result that a
 // later read of the same path and range supersedes becomes a stub, and one an edit or write of

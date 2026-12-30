@@ -373,7 +373,8 @@ std::string stub_for(std::string stub, std::string_view was) {
 
 } // namespace
 
-std::size_t elide_old_tool_output(provider::Messages& history, std::size_t keep_turns) {
+std::size_t
+elide_old_tool_output(provider::Messages& history, std::size_t keep_turns, const Scrub& scrub) {
     // Find the index where the last `keep_turns` assistant turns begin.
     std::size_t turns = 0;
     std::size_t cutoff = 0;
@@ -417,9 +418,10 @@ std::size_t elide_old_tool_output(provider::Messages& history, std::size_t keep_
                 auto* r = std::get_if<provider::ToolResult>(&part);
                 auto it = names.find(r->call_id);
                 auto tool = it == names.end() ? std::string("tool") : it->second;
+                const auto clean = scrub ? scrub(r->content) : r->content;
                 // A line that says "still there" goes no later than what it points at.
                 const auto was = is_repeat_line(r->content) ? std::string_view("the same as before")
-                                                            : first_line(r->content);
+                                                            : first_line(clean);
                 auto stub = stub_for(std::format("{}{} {}]", kElidedHead, tool, was), r->content);
                 if (i < reading && stub.size() < r->content.size()) {
                     saved += r->content.size() - stub.size();

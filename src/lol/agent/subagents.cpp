@@ -909,6 +909,7 @@ void Hive::build(const std::shared_ptr<Member>& member) {
                       deps_.commands,
                       deps_.compactor,
                       [m = member.get()] { return Pins{.goal = m->brief}; }};
+    services.scrub = setup_.scrub;
     member->agent = std::make_unique<Agent>(executor_, std::move(spec), std::move(services));
 }
 

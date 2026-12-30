@@ -113,7 +113,8 @@ public:
         std::string deferred; // set when exhausted: `Deferred: …`
     };
 
-    // `progress` = the judge said so and the evidence fingerprint changed.
+    // `progress` = the judge said so and the evidence fingerprint changed. `last_text`, the agent's
+    // reply, without keys (Agent::scrubbed): the report has the start of it.
     [[nodiscard]] Climb next(const Verdict& verdict, bool progress, std::string_view last_text);
 
     [[nodiscard]] int rung() const { return rung_; }

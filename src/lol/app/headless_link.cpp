@@ -140,7 +140,7 @@ void HeadlessLink::hear_locked() {
         }
         if (line != nullptr && over_) {
             link_.on_notice(std::format("not kept: {}: the run is over, and lol leaves",
-                                        agent::first_line(line->text, kQuotedMax)));
+                                        session_.scrubbed_line(line->text, kQuotedMax)));
         } else if (line != nullptr && held_.empty() && room()) {
             enter(line->text);
         } else if (line != nullptr) {
@@ -169,7 +169,7 @@ void HeadlessLink::enter(std::string_view text) {
     case K::shell:
         link_.on_notice(std::format("not run: {}: lol -p has no prompt for a command; it takes "
                                     "words, `@<agent> <words>` and an esc",
-                                    agent::first_line(text, kQuotedMax)));
+                                    session_.scrubbed_line(text, kQuotedMax)));
         return;
     case K::mention:
         link_.say(text);
@@ -209,8 +209,9 @@ void HeadlessLink::close() {
     }
     const bool kept = session_.add_context(std::move(text));
     for (const auto& line : unread) {
-        link_.on_notice(std::format(
-            "{}: {}", kept ? "kept for lol -c" : "not kept", agent::first_line(line, kQuotedMax)));
+        link_.on_notice(std::format("{}: {}",
+                                    kept ? "kept for lol -c" : "not kept",
+                                    session_.scrubbed_line(line, kQuotedMax)));
     }
 }
 

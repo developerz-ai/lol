@@ -448,8 +448,10 @@ constexpr std::string_view kOldProofs = "These proofs are older than the last me
 // after them all. A later pass counts when it is one of `saw` (saw_merges()). Only commands: what a
 // page, a file or GitHub (`gh`) showed is no check that a merge turns red. And only this run's: the
 // log keeps those of the session's goals before it.
-std::optional<std::string>
-old_proofs(const CommandLog& log, std::vector<PrEntry> prs, const std::set<std::uint64_t>& saw) {
+std::optional<std::string> old_proofs(const Agent& agent,
+                                      const CommandLog& log,
+                                      std::vector<PrEntry> prs,
+                                      const std::set<std::uint64_t>& saw) {
     std::erase_if(prs, [](const PrEntry& pr) { return pr.state != "merged"; });
     const auto merges_since = [&prs](std::chrono::steady_clock::time_point at) {
         return std::ranges::count_if(prs, [at](const PrEntry& pr) { return pr.merged_here >= at; });
@@ -482,8 +484,8 @@ old_proofs(const CommandLog& log, std::vector<PrEntry> prs, const std::set<std::
     for (const auto& p : old) {
         items += std::format("{}{}: `{}`",
                              items.empty() ? "" : "; ",
-                             opening(p.item, 120),
-                             opening(p.call.command, 200));
+                             opening(agent.scrubbed(p.item), 120),
+                             opening(agent.scrubbed(p.call.command), 200));
     }
     // The first one's base: a stacked PR names the branch below it, which is gone by now.
     const auto& base = prs.front().base;
@@ -833,14 +835,15 @@ drive(Agent& agent, Goal& goal, std::string prompt, Judging* judging, Observer& 
         std::optional<std::string> old;
         if (verdict.met && !old_proofs_asked) {
             const auto prs = judging->evidence.own_prs();
-            old = old_proofs(judging->commands, prs, {});
+            old = old_proofs(agent, judging->commands, prs, {});
             if (old) { // git is asked only then
                 const auto saw = co_await on_behalf(
                     agent, saw_merges(judging->evidence, judging->commands, prs, evidence.checks));
                 if (agent.cancelled()) {
                     co_return cancelled();
                 }
-                old = old_proofs(judging->commands, prs, saw.value_or(std::set<std::uint64_t>{}));
+                old = old_proofs(
+                    agent, judging->commands, prs, saw.value_or(std::set<std::uint64_t>{}));
             }
         }
         if (verdict.met && !old) {
@@ -988,7 +991,7 @@ drive(Agent& agent, Goal& goal, std::string prompt, Judging* judging, Observer& 
                                                    : verdict.gaps.front());
         } else {
             strong_try.clear(); // it got somewhere: the ladder goes on as usual
-            auto climb = ladder.next(verdict, moved, end.text);
+            auto climb = ladder.next(verdict, moved, agent.scrubbed(end.text));
             if (overdue && !climb.turn.empty()) { // slow is not stuck: the ladder says that alone
                 climb.turn += "\n\n" + *overdue;
             }

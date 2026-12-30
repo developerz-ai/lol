@@ -747,7 +747,7 @@ asio::awaitable<std::expected<void, Failure>> Agent::maybe_compact(Why why) {
     PutBack change(history_);
     const auto whole = history_; // shared, not copied: with what is elided next
     elide_stale(1);
-    elide_old_tool_output(history_, elide_hard_ ? 1 : kElideAfterTurns);
+    elide_old_tool_output(history_, elide_hard_ ? 1 : kElideAfterTurns, services_.scrub);
     auto after = context_tokens();
     bool summarised = false;
     if (why != Why::due || (threshold && after * 100 >= *threshold * kElisionEnoughPercent)) {
@@ -796,7 +796,7 @@ asio::awaitable<std::expected<void, Failure>> Agent::maybe_compact(Why why) {
         // now and at the next threshold, so that elision alone may do then.
         elide_hard_ = threshold && after * 100 > *threshold * kAfterCompactPercent;
         if (elide_hard_) {
-            elide_old_tool_output(history_, 1);
+            elide_old_tool_output(history_, 1, services_.scrub);
         }
     }
     // Here, before the new history stands: behind an Esc that came as the summary did, the await of
@@ -1323,7 +1323,7 @@ bool Agent::into_scratch(const provider::ToolCall& call) {
 
 void Agent::dead_call(std::string_view told) {
     ++dead_in_step_;
-    dead_why_ = first_line(told);
+    dead_why_ = first_line(scrubbed(told));
 }
 
 Body Agent::point_back(const provider::ToolCall& call,
@@ -1486,8 +1486,9 @@ std::vector<bool> Agent::apply_output_budget(std::span<const provider::ToolCall>
             // A command's verdict is in its last lines: it keeps head and tail. A read keeps its
             // head, and the next page goes on from there.
             const bool bash = ran_as(calls[i], outcomes[i]) == "bash";
-            const auto head = utf8_prefix(r.content, bash ? head_len / 2 : head_len);
-            const auto tail = bash ? line_tail(std::string_view(r.content).substr(head.size()),
+            const auto clean = scrubbed(r.content);
+            const auto head = utf8_prefix(clean, bash ? head_len / 2 : head_len);
+            const auto tail = bash ? line_tail(std::string_view(clean).substr(head.size()),
                                                head_len - head.size())
                                    : std::string_view{};
             // The next page starts at the line the head breaks off in: nothing is skipped.

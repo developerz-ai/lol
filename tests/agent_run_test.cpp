@@ -47,6 +47,8 @@ struct Rig {
     PrLedger ledger;
     Goal goal;
     Report report{};
+    Scrub scrub{};
+    std::string item = "a killed import resumes"; // of land()
     std::function<std::string()> strongest{};
     std::function<std::vector<std::string>()> running{};
     std::function<bool()> user_waits{};
@@ -74,15 +76,17 @@ struct Rig {
     }
 
     Services services() {
-        return Services{model,
-                        tools,
-                        observer,
-                        dir.path(),
-                        dir.path() / "tmp/lol",
-                        inbox,
-                        &commands,
-                        nullptr,
-                        [this] { return goal.pins(); }};
+        Services all{model,
+                     tools,
+                     observer,
+                     dir.path(),
+                     dir.path() / "tmp/lol",
+                     inbox,
+                     &commands,
+                     nullptr,
+                     [this] { return goal.pins(); }};
+        all.scrub = scrub;
+        return all;
     }
 };
 
@@ -877,7 +881,7 @@ void holds(Rig& rig, std::string id, std::string command, bool has_merges = true
 // call `proofs[i]` (from 1) proves item i.
 RunResult
 land(Rig& rig, std::vector<lol::provider::ToolCall> steps, std::vector<int> proofs = {1}) {
-    std::vector<std::string> items{"a killed import resumes", "the page says so"};
+    std::vector<std::string> items{rig.item, "the page says so"};
     items.resize(proofs.size());
     rig.goal.set_done_when(items);
     rig.tools.add("read", [](const auto& c, const auto&) { return ok(c, "it resumes"); });
@@ -907,6 +911,24 @@ land(Rig& rig, std::vector<lol::provider::ToolCall> steps, std::vector<int> proo
 }
 
 } // namespace
+
+TEST_CASE("run: a proof that is asked for again names no part of a key", "[agent][run][judge]") {
+    // Failure first: the item was cut at 120 bytes, its command at 200.
+    for (std::size_t at = 0; at <= kFakeKey.size(); at += 3) {
+        CAPTURE(at);
+        Rig rig;
+        rig.scrub = without_fake_key;
+        rig.item = keys_from(at, 300);
+        const auto result =
+            land(rig, {runs("t", "curl " + keys_from(at, 300)), merges(7), merges(9)});
+        REQUIRE(result.verdicts.size() == 2);
+        REQUIRE(result.verdicts[0].gaps.size() == 1);
+        const auto& gap = result.verdicts[0].gaps[0];
+        CHECK(gap.starts_with("These proofs are older than the last merge (#9): "));
+        CHECK(gap.contains(": `curl "));
+        CHECK_FALSE(holds_part_of_key(gap));
+    }
+}
 
 TEST_CASE("run: a proof that a later PR can have broken is asked for again, once",
           "[agent][run][judge]") {
@@ -1178,6 +1200,28 @@ TEST_CASE("run: with no stronger model the ladder defers as before", "[agent][ru
     CHECK(result.status == RunResult::Status::deferred);
     CHECK(result.cause == Failure::Cause::other); // exit 1, and it is over
     CHECK(rig.model.requests().size() == 10);
+}
+
+TEST_CASE("run: what the ladder tells of a reply holds no part of a key", "[agent][run][ladder]") {
+    // Failure first: the reply was cut at 400 bytes, and the key at the edge was none any more.
+    for (std::size_t at = 0; at <= kFakeKey.size(); at += 3) {
+        CAPTURE(at);
+        Rig rig;
+        rig.scrub = without_fake_key;
+        rig.judge_model.respond(
+            [](const auto&) { return FakeProvider::Reply(say(verdict(false, {"bug"}, false))); });
+        for (int i = 0; i < 5; ++i) {
+            rig.model.push(calls(
+                {call(std::format("b{}", i), "bash", {{"command", std::format("echo {}", i)}})}));
+            rig.model.push(say(std::format("{}{}", i, keys_from(at, 600))));
+        }
+        const auto result = drive_rig(rig, "fix the bug");
+        CHECK(result.status == RunResult::Status::deferred);
+        const auto tried = result.report.find("What was tried and what each proved:");
+        REQUIRE(tried != std::string::npos);
+        CHECK(result.report.contains("Agent reported: 4"));
+        CHECK_FALSE(holds_part_of_key(std::string_view{result.report}.substr(tried)));
+    }
 }
 
 TEST_CASE("run: a judge that words one gap anew each round keeps no run going for ever",

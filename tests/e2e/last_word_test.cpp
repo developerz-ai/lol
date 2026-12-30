@@ -228,16 +228,24 @@ TEST_CASE(
 
 TEST_CASE("e2e: a cut in what is kept or told leaves no part of a key", "[e2e]") {
     // Failure first: the report was cut to 32 KiB, and then a key was looked for. The one at the
-    // edge had no end any more, and what was left of it went into lol.db.
+    // edge had no end any more, and what was left of it went into lol.db. So did the start of an
+    // output that was too long for its step.
     ScriptedModel model{kModel};
     const std::string key = "e2e-not-a-real-key"; // LolWorld's
     // In a text without a blank, as a URL is: else the cut goes back to where a word begins. A key
     // and its `/` are 19 letters, so at one of these the edge falls into the middle of it.
-    std::string built = "BUILT" + std::string(GENERATE(0U, 5U, 10U, 15U), '.');
+    const std::string start(GENERATE(0U, 5U, 10U, 15U), '.');
+    std::string built = "BUILT" + start;
     while (built.size() < 48UZ * 1024) {
         built += "/" + key;
     }
-    model.main({{Say{report(built)}}});
+    const auto prints = std::format(
+        R"({{"command":"l=$(printf %0100d 0 | sed 's|0|/{}|g'); for i in $(seq 60); do echo LINE{}$l; done"}})",
+        key,
+        start);
+    model.main(
+        {{Call{"p1", "bash", prints}, Call{"p2", "bash", prints}, Call{"p3", "bash", prints}},
+         {Say{report(built)}}});
     auto r = rig(model, [answer = model.responder()](const HttpRequest& q) {
         return q.body.contains("You are the judge of an autonomous engineering run")
                    ? HttpResponse{.status = 401, .body = "{}"}
@@ -249,6 +257,7 @@ TEST_CASE("e2e: a cut in what is kept or told leaves no part of a key", "[e2e]")
     std::ifstream in(r.world.home() / ".lol" / "lol.db", std::ios::binary);
     const std::string stored{std::istreambuf_iterator<char>(in), {}};
     CHECK(stored.contains(R"("report":"BUILT)"));
+    CHECK(stored.contains("[… output saved: "));
     CHECK_FALSE(stored.contains("e2e-not"));
     CHECK_FALSE(stored.contains("real-key"));
 }

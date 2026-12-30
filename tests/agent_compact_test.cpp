@@ -112,6 +112,19 @@ TEST_CASE("elision: only tool output older than the last 10 turns, once", "[agen
     CHECK(elide_old_tool_output(short_h) == 0);
 }
 
+TEST_CASE("elision: the line that stays of an output holds no part of a key", "[agent][compact]") {
+    // Failure first: it was cut at 160 bytes, and only then stored without the keys it still held.
+    for (std::size_t at = 0; at <= kFakeKey.size(); at += 3) {
+        CAPTURE(at);
+        auto h = rounds(12, "x");
+        std::get<lol::provider::ToolResult>(h.edit(2).parts[0]).content = keys_from(at, 400);
+        REQUIRE(elide_old_tool_output(h, kElideAfterTurns, without_fake_key) == 2);
+        const auto& stub = std::get<lol::provider::ToolResult>(h[2].parts[0]).content;
+        CHECK(stub.starts_with("[elided: bash "));
+        CHECK_FALSE(holds_part_of_key(stub));
+    }
+}
+
 TEST_CASE("tail: starts at a boundary (never a bare tool result) and fits the budget",
           "[agent][compact]") {
     Messages h{user_message(std::string(400, 'o')), say("a"), user_message("recent"), say("b")};
