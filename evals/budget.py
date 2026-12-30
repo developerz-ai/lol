@@ -41,6 +41,7 @@ import dataclasses
 import datetime as dt
 import errno
 import fcntl
+import http.client
 import json
 import math
 import os
@@ -60,6 +61,7 @@ KINDS = ("allocate", "spend")
 MODELS = "https://openrouter.ai/api/v1/models"
 MONTH = "month"  # the allocation every month's pool draws on
 A_MONTH = re.compile(r"\d{4}-\d{2}")
+KEY = "OPENROUTER_API_KEY"
 ONE_ROW = threading.Lock()  # a run's threads append one at a time; other runs are kept out by `_alone`
 
 
@@ -150,11 +152,10 @@ def read(path: Path | None = None) -> list[dict]:
     return rows
 
 
-def status(pool: str, path: Path | None = None) -> tuple[float, float, list[dict], float | None]:
+def status(pool: str) -> tuple[float, float, list[dict], float | None]:
     """(allocated, the measured spends' sum, the rows nobody measured, the most one run may take) of
     one pool; the last is None when the pool names no such limit."""
-    path = path or LEDGER
-    rows = read(path)
+    rows = read()
     source = MONTH if A_MONTH.fullmatch(pool) else pool
     allocations = [r for r in rows if r["t"] == "allocate" and r["pool"] == source]
     if not allocations:
@@ -167,12 +168,11 @@ def status(pool: str, path: Path | None = None) -> tuple[float, float, list[dict
 
 
 @contextlib.contextmanager
-def hold(path: Path | None = None) -> Iterator[None]:
+def hold() -> Iterator[None]:
     """The ledger for one paid run, from check to record: released when the block exits, by the
     kernel if the process dies. Another run holding it is refused, never waited for."""
-    path = path or LEDGER
     try:
-        lock = path.open()
+        lock = LEDGER.open()
     except FileNotFoundError:
         yield  # no ledger, no pool: check refuses the run
         return
@@ -189,26 +189,26 @@ def _alone(file: IO, why: str) -> None:
         raise BudgetError(f"another paid run holds {Path(file.name).name}: {why}") from None
 
 
-def check(pool: str, asked: float | None, path: Path | None = None) -> float:
+def check(pool: str, asked: float | None) -> float:
     """Before a paid run: the cap it may use, never more than the pool has left or gives one run."""
-    path = path or LEDGER
     asked = _usd(asked, "--max-cost", allow_none=True)
-    allocated, spent, unmeasured, per_run = status(pool, path)
+    allocated, spent, unmeasured, per_run = status(pool)
     left = math.floor((allocated - spent) * 10_000 + 1e-9) / 10_000  # as Spend offers it
     if left <= 0:
         raise BudgetError(f"pool {pool!r} is spent: ${spent:.4f} of ${allocated:.2f}")
     if unmeasured:
         raise BudgetError(f"pool {pool!r} has a spend that was never measured. Add its row again at the "
-                          f"end of {path.name}, with its cost for the null and the same id (without "
+                          f"end of {LEDGER.name}, with its cost for the null and the same id (without "
                           "that it is one spend more):\n" + "\n".join(map(json.dumps, unmeasured)))
     return min(cap for cap in (left, per_run, asked) if cap is not None)
 
 
 @contextlib.contextmanager
 def _ended_as_by_ctrl_c() -> Iterator[None]:
-    """SIGTERM and SIGHUP raise in the block, as Ctrl-C does: the run ends its children and records
-    its spend, then exits with 128 + the signal. Only the first one raises: `timeout` and a terminal
-    that closes send two, and the second would cut the record short."""
+    """SIGTERM and SIGHUP raise in the block, as Ctrl-C does: a task run ends its agent, the judge and
+    early wait for the cases and tries that are on, and the spend is recorded; then it exits with 128 +
+    the signal. Only the first one raises: `timeout` and a terminal that closes send two, and the
+    second would cut the record short."""
     if threading.current_thread() is not threading.main_thread():
         yield  # only the main thread may set a handler
         return
@@ -289,6 +289,17 @@ class Prices:
         return {"prompt": prompt * 1e6, "completion": completion * 1e6, "request": request}
 
 
+def key() -> str:
+    """The key of a paid run, or no run. One that no request can carry (the line end of a file from
+    Windows) fails in each call before it connects, and each would count as one of unknown cost."""
+    value = os.environ.get(KEY, "")
+    if not value:
+        raise BudgetError(f"{KEY} is not set")
+    if not re.fullmatch(r"[!-~]+", value):
+        raise BudgetError(f"{KEY} holds a blank, a line end or another character that no key has")
+    return value
+
+
 def _priced(p: dict) -> Prices:
     """One `pricing` of the list; raises when a price is missing or is none."""
     got = [float(v) for v in (p["prompt"], p["completion"], p.get("internal_reasoning") or 0,
@@ -319,7 +330,7 @@ def fetch_prices(model: str) -> Prices:
     try:
         with urllib.request.urlopen(MODELS, timeout=30) as r:  # sends no key
             return prices(model, json.load(r))
-    except (OSError, ValueError) as e:
+    except (OSError, ValueError, http.client.HTTPException) as e:
         raise BudgetError(f"OpenRouter's model list: {type(e).__name__}") from None
 
 
@@ -340,11 +351,12 @@ def billed(usage: dict) -> float | None:
 
 
 def cost_nothing(error: Exception) -> bool:
-    """A failed request that cost nothing for certain: turned away for its key, its credit or its
-    model (401, 402, 404), or never sent whole (urllib's URLError; what is lost after that is raised
-    as it is). Any other may be billed: a reply that was refused, cut off, or lost on the way."""
+    """A failed request that cost nothing for certain: turned away for its key, its credit, a budget, a
+    guardrail, its model or a rate limit, which OpenRouter does not charge for, or never sent whole
+    (urllib's URLError; what is lost after that is raised as it is). Any other may be billed: a 408 or
+    a 5xx can come from a host in between, and a reply can be cut off or lost on the way."""
     if isinstance(error, urllib.error.HTTPError):
-        return error.code in (401, 402, 404)
+        return error.code in (401, 402, 403, 404, 429)
     return isinstance(error, urllib.error.URLError)
 
 
@@ -362,17 +374,19 @@ def _open(path: Path, how: str) -> IO:
 
 
 @contextlib.contextmanager
-def result(path: Path, new: bool) -> Iterator[None]:
+def result(path: Path, new: bool) -> Iterator[IO]:
     """The file a paid run's rows go to, opened before anything is paid for and held until the block
     exits: a second run onto it is refused, or both pay for one result. `new`: no row may be there, as
     the rows do not say which run they are of. Else they go behind those of earlier runs."""
+    if path.exists() and not path.is_file():  # asked first: to open a pipe is to wait for its reader
+        raise BudgetError(f"{path} is no regular file: what is paid for would not be kept")
     with _open(path, "a") as file:
         _alone(file, "one run at a time writes a result, name another --out")
         # Behind the lock, or another run ends in between. An empty one is of a run that was refused; it
         # is never deleted: a run that has it open would write into a file that has no name any more.
         if new and os.fstat(file.fileno()).st_size:
             raise taken(path)
-        yield
+        yield file
 
 
 def write_report(path: Path, text: str) -> None:
@@ -404,29 +418,28 @@ def append(path: Path, row: dict) -> None:
         raise BudgetError(f"{path.name}: a row could not be written: {e}") from e
 
 
-def _new_id(path: Path) -> str:
+def _new_id() -> str:
     """One that no row of the ledger has: two runs with one id would count as one."""
-    taken = {row.get("id") for row in read(path)}
-    while (run_id := uuid.uuid4().hex) in taken:
+    known = {row.get("id") for row in read()}
+    while (run_id := uuid.uuid4().hex) in known:
         pass
     return run_id
 
 
-def record(pool: str, usd: float | None, run: str, path: Path | None = None, run_id: str = "",
-           note: str = "") -> dict:
+def record(pool: str, usd: float | None, run: str, run_id: str = "", note: str = "") -> dict:
     """Appends a spend (None: not measured); with the id of an earlier one, what counts for it now."""
-    path = path or LEDGER
     row = {"t": "spend", "pool": pool, "usd": None if usd is None else round(usd, 6), "run": run,
-           "id": run_id or _new_id(path),
+           "id": run_id or _new_id(),
            "at": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")}
     if note:
         row["note"] = note
-    append(path, row)
+    append(LEDGER, row)
     return row
 
 
 @contextlib.contextmanager
-def spending(pool: str | None, out: Path, cost: Callable[[], tuple[float | None, str]]) -> Iterator[None]:
+def spending(pool: str | None, out: Path | None,
+             cost: Callable[[], tuple[float | None, str]]) -> Iterator[None]:
     """The part of a paid run that calls a model: its null stands in the ledger before the block, and
     after it comes what `cost` says, (USD or None when nobody knows, a note). Without a pool: nothing."""
     if pool is None:
@@ -446,18 +459,17 @@ def spending(pool: str | None, out: Path, cost: Callable[[], tuple[float | None,
                 "runs until it is written in"), flush=True)
 
 
-def summary(path: Path | None = None) -> str:
+def summary() -> str:
     """One line per pool: allocated, spent, left. This month's is the first."""
-    path = path or LEDGER
     now = month()
-    pools = {now if r["pool"] == MONTH else r["pool"] for r in read(path)}
+    pools = {now if r["pool"] == MONTH else r["pool"] for r in read()}
     if not pools:
-        return f"{path.name}: no pools"
+        return f"{LEDGER.name}: no pools"
     lines = []
     for pool in sorted(pools, key=lambda p: (p != now, p)):
         name = f"{pool}, this month" if pool == now else pool
         try:
-            allocated, spent, unmeasured, per_run = status(pool, path)
+            allocated, spent, unmeasured, per_run = status(pool)
         except BudgetError as e:
             lines.append(f"{name}: {e}")
             continue

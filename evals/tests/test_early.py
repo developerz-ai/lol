@@ -276,6 +276,13 @@ time.sleep(60)
     def test_a_call_without_a_cost_makes_the_trys_unknown(self):
         self.assertIsNone(self.tried("used(None)\n" + self.LISTS)["cost_usd"])
 
+    def test_a_try_whose_ledger_is_gone_has_an_unknown_cost(self):
+        # It had a reply, so it cost something: not the $0 of a lol that never began.
+        gone = "os.remove(home + '/.lol/lol.db')\nsay(t='usage', agent='main')\n" + self.LISTS
+        with contextlib.redirect_stderr(io.StringIO()):
+            row = self.tried("signal.signal(signal.SIGTERM, lambda *_: sys.exit(1))\n" + gone)
+        self.assertEqual((row["requests"], row["cost_usd"]), (1, None))
+
     def test_a_try_stopped_at_its_timeout_is_no_sample_though_lol_says_done(self):
         row = self.tried("", timeout=1)
         self.assertEqual((row["stopped"], row["void"]), ("timeout", True))
@@ -333,6 +340,8 @@ class TestBudget(unittest.TestCase):
         patch.start()
         self.addCleanup(patch.stop)
 
+    key = "k"
+
     def main(self, one_try, *extra):
         caps = []
 
@@ -343,7 +352,7 @@ class TestBudget(unittest.TestCase):
         argv = ["early", "--lol", "/b/lol", "--image", "i", "--task", "31-shop-orders-nightly",
                 "--stop", "list", "--model", "m", "--tries", "2", "--jobs", "1",
                 "--out", str(self.dir / "tries.jsonl"), *extra]
-        with unittest.mock.patch.dict(early.os.environ, {"OPENROUTER_API_KEY": "k"}), \
+        with unittest.mock.patch.dict(early.os.environ, {"OPENROUTER_API_KEY": self.key}), \
                 unittest.mock.patch.object(early, "preflight", lambda *a: ""), \
                 unittest.mock.patch.object(early, "identity", lambda e: []), \
                 unittest.mock.patch.object(early, "one_try", fake_try), \
@@ -403,6 +412,12 @@ class TestBudget(unittest.TestCase):
         with (early.harness.budget.result(out, new=False),
               self.assertRaisesRegex(SystemExit, "another paid run holds tries.jsonl")):
             self.main(lambda n: self.fail("a try was paid for"), "--max-cost", "1")
+
+    def test_a_key_no_request_can_carry_is_refused_before_any_try(self):
+        self.key = "sk-x\r"
+        with self.assertRaisesRegex(SystemExit, "early: OPENROUTER_API_KEY holds"):
+            self.main(lambda n: self.fail("a try began"), "--budget", "12-ab")
+        self.assertEqual(self.spends(), [])
 
     def test_the_ledger_is_no_result_file(self):
         kept = self.ledger.read_bytes()

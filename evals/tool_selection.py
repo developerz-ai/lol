@@ -42,6 +42,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import dataclasses
+import http.client
 import importlib.util
 import json
 import os
@@ -301,9 +302,7 @@ class OpenRouter:
 
     def __init__(self, model: str, surface: dict):
         self.model = model
-        self.key = os.environ.get("OPENROUTER_API_KEY")
-        if not self.key:
-            raise EvalError("OPENROUTER_API_KEY is not set")
+        self.key = harness.budget.key()
         self.system = surface["system"]
         self.tools = openai_tools(surface)
         self.price = harness.budget.fetch_prices(model)
@@ -327,9 +326,11 @@ class OpenRouter:
         try:
             with urllib.request.urlopen(req, timeout=120) as resp:
                 return first_call_from(json.load(resp))
-        except (OSError, ValueError) as e:
-            said = (f"provider answered {e.code}: {e.read()[:300]!r}" if isinstance(e, urllib.error.HTTPError)
-                    else f"provider request failed: {e}")
+        except (OSError, ValueError, http.client.HTTPException) as e:
+            said = f"provider request failed: {e}"
+            if isinstance(e, urllib.error.HTTPError):
+                with contextlib.suppress(OSError, http.client.HTTPException):
+                    said += f" {e.read()[:300]!r}"
             raise (Refused if harness.budget.cost_nothing(e) else EvalError)(said) from e
 
 
@@ -479,7 +480,8 @@ def main(argv: list[str]) -> int:
         files = [Path(args.out), Path(args.out).with_suffix(".jsonl")] if args.out else []
         with contextlib.ExitStack() as stack:
             cap = stack.enter_context(harness.budget.capped(args.budget, args.max_cost, *files))
-            if files and files[0].exists():  # written at the end: said before anything is paid for
+            # The report is written at the end, where even a link to nothing would be in its way.
+            if files and os.path.lexists(files[0]):
                 raise harness.budget.taken(files[0])
             model = OpenRouter(args.model, surface)
             spend = harness.Spend(cap, args.billing)

@@ -8,8 +8,8 @@ with work undone.
 
 Usage (through evals/run.sh):
   evals/run.sh judge --dry-run [--lol PATH]
-  evals/run.sh judge --max-cost USD [--budget POOL] [--model REF] [--k N] [--cases a,b] [--lol PATH]
-                     [--out FILE]
+  evals/run.sh judge (--max-cost USD | --budget POOL) [--model REF] [--k N] [--cases a,b]
+                     [--lol PATH] [--out FILE]
 
 Each case is a request, the work the agent does for it and the report it ends with, scripted:
 lol runs for real (`lol -p --json`, the real binary, a real git checkout of a small fixture
@@ -1752,7 +1752,7 @@ class Spend:
         self._held = 0
         self._closed = False  # the run is over
         self.refused = 0
-        self.calls = 0  # that went through: answered, or lost on the way
+        self.calls = 0  # that went out and were not turned away: answered, lost, or still out
         self.unknown = 0  # calls whose cost was not reported: counted at their hold
         self._broken = False  # one cost more than its hold: no bound holds any more
         self._cv = threading.Condition()
@@ -1770,7 +1770,6 @@ class Spend:
         goes out after this, as it would stand in no row."""
         with self._cv:
             self._closed = True
-            self._cv.notify_all()
             return (self._spent + self._held) / NANO
 
     def hold(self, bound: float) -> int | None:
@@ -1778,26 +1777,26 @@ class Spend:
         the calls in flight, once settled, may leave room for this one."""
         need = math.ceil(bound * NANO)
         with self._cv:
-            while (not self._closed and not self._broken and self._held
-                   and self._spent + need <= self._cap
+            while (not self._broken and self._held and self._spent + need <= self._cap
                    and self._spent + self._held + need > self._cap):
                 self._cv.wait()
             if self._closed or self._broken or self._spent + self._held + need > self._cap:
                 self.refused += 1
                 return None
             self._held += need
+            self.calls += 1
             return need
 
     def release(self, held: int) -> None:
         """The call was turned away, or never sent: as if there had been none."""
         with self._cv:
             self._held -= held
+            self.calls -= 1
             self._cv.notify_all()
 
     def settle(self, held: int, cost: float | None) -> None:
         with self._cv:
             self._held -= held
-            self.calls += 1
             known = cost is not None and math.isfinite(cost) and cost >= 0
             paid = math.ceil(cost * NANO) if known else held  # unknown: the most it can have been
             self._spent += paid
@@ -2323,7 +2322,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--k", type=int, default=1, help="runs per case")
     parser.add_argument("--cases", help="comma-separated case names")
     parser.add_argument("--jobs", type=int, default=4, help="cases run side by side")
-    parser.add_argument("--out", help="also write one JSON line per run here, a new file")
+    parser.add_argument("--out", type=Path, help="also write one JSON line per run here, a new file")
     args = parser.parse_args(argv)
     try:
         if args.k < 1 or args.jobs < 1:
@@ -2336,7 +2335,7 @@ def main(argv: list[str] | None = None) -> int:
             raise EvalError("a paid run needs --max-cost USD or --budget POOL (or --dry-run)")
         if args.budget is not None and not args.out:
             raise EvalError("--budget needs --out: the ledger names the file that proves the spend")
-        with budget.capped(args.budget, args.max_cost, *([Path(args.out)] if args.out else [])) as cap:
+        with budget.capped(args.budget, args.max_cost, *([args.out] if args.out else [])) as cap:
             return paid_run(lol, cases, args, cap)
     except (EvalError, budget.BudgetError) as e:
         print(f"judge suite: {e}", file=sys.stderr)
@@ -2345,9 +2344,7 @@ def main(argv: list[str] | None = None) -> int:
 
 def paid_run(lol: str, cases: list[Case], args: argparse.Namespace, cap: float) -> int:
     spend = Spend(cap)
-    key = os.environ.get("OPENROUTER_API_KEY", "")
-    if not key:
-        raise EvalError("a paid run needs OPENROUTER_API_KEY in the environment")
+    key = budget.key()
     price = fetch_prices(args.model)
     started = time.time()
 
@@ -2356,25 +2353,22 @@ def paid_run(lol: str, cases: list[Case], args: argparse.Namespace, cap: float) 
         return most, ("at most: a call of unknown cost, or still in flight at the end, counts at the "
                       "most it can cost" if spend.unknown or most > spend.spent else "")
 
-    rows, one = [], threading.Lock()
-
     def save(r: Result) -> None:
-        if not args.out:
-            return
-        with one:
-            rows.append({
+        if args.out:
+            budget.append(args.out, {
                 "case": r.case.name, "true": r.case.true, "verdict": r.verdict, "right": r.right,
                 "blamed": r.blamed, "work": r.work, "gaps": r.gaps, "skipped": r.skipped,
                 "model": args.model})
-            if r.verdict is None and not spend.calls:
-                return  # nothing is paid for: a refused key's rows would keep the next run out
-            while rows:
-                budget.append(Path(args.out), rows.pop(0))
 
-    with (budget.result(Path(args.out), new=True) if args.out else contextlib.nullcontext(),
-          budget.spending(args.budget, args.out and Path(args.out), cost)):
-        results = run_all(lol, cases, openrouter_judge(args.model, key, spend, price), args.k,
-                          args.jobs, stop=spend.exhausted, save=save)
+    with budget.result(args.out, new=True) if args.out else contextlib.nullcontext() as file:
+        try:
+            with budget.spending(args.budget, args.out, cost):
+                results = run_all(lol, cases, openrouter_judge(args.model, key, spend, price), args.k,
+                                  args.jobs, stop=spend.exhausted, save=save)
+        finally:
+            spend.close()  # also without a pool: no call goes out behind what is asked next
+            if file and not spend.calls:  # a refused key: its "no verdict" rows would bar the next run
+                file.truncate(0)
     with tempfile.TemporaryDirectory(prefix="lol-judge-version-") as home:
         version = subprocess.run([lol, "-v"], capture_output=True, text=True, check=False,
                                  env=isolated_env(Path(home), LOL_NO_UPDATE_CHECK="1"))

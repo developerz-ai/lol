@@ -7,6 +7,7 @@ Run: python3 -m unittest discover -s evals/tests
 
 import argparse
 import contextlib
+import http.client
 import io
 import json
 import os
@@ -22,6 +23,7 @@ import textwrap
 import threading
 import time
 import unittest
+import urllib.error
 import uuid
 from pathlib import Path
 from unittest import mock
@@ -205,14 +207,15 @@ class TestBudget(Base):
 
     def test_a_second_paid_run_refuses_while_one_holds_the_ledger(self):
         self.allocate(usd=5.0)
-        with budget.hold():
-            self.assertEqual(budget.check("m7", None), 5.0)
-            with self.assertRaisesRegex(budget.BudgetError, "another paid run holds"):
-                with budget.hold():
-                    pass
-            budget.record("m7", 4.0, "first")
-        with budget.hold():  # released: the next run sees what the first left
-            self.assertEqual(budget.check("m7", None), 1.0)
+        with contextlib.redirect_stdout(io.StringIO()):
+            with budget.capped("m7", None) as cap:
+                self.assertEqual(cap, 5.0)
+                with (self.assertRaisesRegex(budget.BudgetError, "another paid run holds"),
+                      budget.capped("m7", None)):
+                    self.fail("two at once")
+                budget.record("m7", 4.0, "first")
+            with budget.capped("m7", None) as cap:  # released: the next run sees what the first left
+                self.assertEqual(cap, 1.0)
 
     def test_a_spent_pool_or_an_unknown_one_refuses(self):
         self.allocate(usd=1.0)
@@ -243,6 +246,36 @@ class TestBudget(Base):
             with budget.LEDGER.open("a") as f:
                 f.write(row.replace("null", cost) + "\n")
         self.assertAlmostEqual(budget.check("m7", None), 2.0 - 0.75)
+
+    def test_what_was_turned_away_cost_nothing_and_no_other_failure_is_known_to(self):
+        # OpenRouter takes nothing for a reply that ends in an error, and blocks before a provider sees
+        # the request. A 408 or a 5xx can be of a host in between, which lost a reply that was made.
+        for error, free in (
+                *((code, True) for code in (401, 402, 403, 404, 429)),
+                *((code, False) for code in (400, 408, 500, 502, 503, 504)),
+                (urllib.error.URLError(ConnectionRefusedError()), True),
+                (http.client.RemoteDisconnected("after it was sent"), False),
+                (http.client.IncompleteRead(b"{"), False), (TimeoutError(), False), (ValueError(), False)):
+            if isinstance(error, int):
+                error = urllib.error.HTTPError("u", error, "", None, None)
+                self.addCleanup(error.close)
+            with self.subTest(repr(error)):
+                self.assertEqual(budget.cost_nothing(error), free)
+
+    def test_a_key_is_printable_and_has_no_blank_or_it_is_refused_unsaid(self):
+        for key in ("", "sk-x\r", "sk-x\n", " sk-x", "sk x", "sk-\u00e9", "sk-\x1bx"):
+            with (self.subTest(repr(key)), mock.patch.dict(os.environ, {"OPENROUTER_API_KEY": key}),
+                  self.assertRaisesRegex(budget.BudgetError, "OPENROUTER_API_KEY") as e):
+                budget.key()
+            self.assertNotIn("sk", str(e.exception))
+        with mock.patch.dict(os.environ, {"OPENROUTER_API_KEY": "sk-or-v1_x.Y~9"}):
+            self.assertEqual(budget.key(), "sk-or-v1_x.Y~9")
+
+    def test_a_row_names_its_result_by_the_path_in_the_repo_and_no_other_path(self):
+        results = harness.ROOT / "evals/results"
+        self.assertEqual(budget.proof(results / "x.jsonl"), "evals/results/x.jsonl")
+        self.assertEqual(budget.proof(Path(os.path.relpath(results / "x.jsonl"))), "evals/results/x.jsonl")
+        self.assertEqual(budget.proof(self.fx.tmp / "x.jsonl"), "x.jsonl")
 
     def test_what_a_reply_cost_is_read_as_lol_reads_it(self):
         # The cases of tests/provider_cost_test.cpp; where lol takes the list price, nobody knows here.
@@ -389,23 +422,18 @@ class TestBudget(Base):
         self.assertEqual(self.ledger.read_bytes(), kept)
         self.assertFalse((self.fx.tmp / "there/new/budget.jsonl").exists())
 
-    def test_the_task_suite_and_its_report_refuse_the_ledger_as_their_output(self):
+    def test_the_task_suite_refuses_the_ledger_as_its_output(self):
         self.allocate()
         kept = self.ledger.read_bytes()
         os.environ[KEY_VAR] = KEY
         binary, caps = self.fake_lol_with_ledger(0.3)
         os.environ["LOL_BIN"] = binary
-        rows = self.fx.tmp / "rows.jsonl"
-        rows.write_text(json.dumps({"task": "t", "kind": "bugfix", "agent": "lol", "run": 1, "pass": True,
-                                    "human_messages": 0, "tokens_in": 1, "tokens_out": 1,
-                                    "cache_read": 0, "cost_usd": 0.1, "wall_s": 1.0}) + "\n")
-        for argv in (["run", "lol", "--budget", "m7", "--billing", "ledger",
-                      "--tasks-dir", str(self.fx.tasks), "--workdir", str(self.fx.tmp / "w"),
-                      "--cache", str(self.fx.work / "shared")], ["report", str(rows)]):
-            with (self.subTest(argv[0]), contextlib.redirect_stderr(io.StringIO()) as err,
-                  contextlib.redirect_stdout(io.StringIO())):
-                self.assertEqual(harness.main([*argv, "--out", str(self.ledger)]), 1)
-                self.assertIn("is an eval budget ledger", err.getvalue())
+        with contextlib.redirect_stderr(io.StringIO()) as err, contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(harness.main([
+                "run", "lol", "--budget", "m7", "--billing", "ledger", "--tasks-dir", str(self.fx.tasks),
+                "--workdir", str(self.fx.tmp / "w"), "--cache", str(self.fx.work / "shared"),
+                "--out", str(self.ledger)]), 1)
+        self.assertIn("is an eval budget ledger", err.getvalue())
         self.assertEqual(self.ledger.read_bytes(), kept)
         self.assertFalse(caps.exists())
 
@@ -547,6 +575,15 @@ class TestBudget(Base):
               budget.result(rows, new=True)):
             self.fail("over what is there")
 
+    def test_a_result_is_a_file_that_keeps_its_rows(self):
+        pipe = self.fx.tmp / "pipe"
+        os.mkfifo(pipe)
+        for path in (Path(os.devnull), pipe, self.fx.tmp):
+            for new in (True, False):
+                with (self.subTest((path, new)), self.assertRaisesRegex(budget.BudgetError, "no regular file"),
+                      budget.result(path, new=new)):
+                    self.fail("what is paid for would be gone")
+
     def test_a_result_is_new_while_no_row_is_in_it(self):
         # Made before the first call: a run that was refused then left it empty, and the next one on it
         # was told that a result is there.
@@ -584,19 +621,20 @@ class TestBudget(Base):
         self.assertEqual((out.read_text(), self.spends()), ("", []))
 
     def test_a_report_is_never_written_over(self):
-        # Its verdict is written by hand, and a slip can name the paid rows themselves.
+        # Its verdict is written by hand, and a slip can name the paid rows themselves, or the ledger.
+        self.allocate()
         rows = self.fx.tmp / "rows.jsonl"
         rows.write_text(json.dumps({"task": "t", "kind": "bugfix", "agent": "lol", "model": "m", "run": 1,
                                     "pass": True, "score": 1.0, "human_messages": 0, "tokens_in": 1,
                                     "tokens_out": 1, "cache_read": 0, "cost_usd": 0.1, "wall_s": 1.0}) + "\n")
-        kept, report = rows.read_bytes(), self.fx.tmp / "r.md"
-        for out, code in ((report, 0), (report, 1), (rows, 1)):
+        kept, report = (rows.read_bytes(), self.ledger.read_bytes()), self.fx.tmp / "r.md"
+        for out, code in ((report, 0), (report, 1), (rows, 1), (self.ledger, 1)):
             with (self.subTest((out.name, code)), contextlib.redirect_stderr(io.StringIO()) as err,
                   contextlib.redirect_stdout(io.StringIO()) as said):
                 self.assertEqual(harness.main(["report", str(rows), "--out", str(out)]), code)
                 self.assertIn("| lol (m) | 1/1 |", said.getvalue())
                 self.assertEqual("never written over" in err.getvalue(), code == 1)
-        self.assertEqual(rows.read_bytes(), kept)
+        self.assertEqual((rows.read_bytes(), self.ledger.read_bytes()), kept)
 
     def fake_lol_with_ledger(self, cost: float):
         """A lol that writes its calls into the ledger of the HOME it was given."""
@@ -633,6 +671,54 @@ class TestBudget(Base):
         self.assertEqual([r["usd"] for r in spends], [0.5, 0.3])
         self.assertEqual(spends[-1]["run"], out.name)  # outside the repo: no machine path
         self.assertEqual(budget.check("m7", None), 1.2)
+
+    def test_the_task_that_reaches_the_cap_has_a_row_and_ends_the_run(self):
+        # It was paid for and stood in the ledger alone: a start with the tasks that have no row
+        # left it out of the comparison.
+        self.fx.add_task("02-next")
+        out = self.fx.tmp / "rows.jsonl"
+        wrong = "open('calc.py', 'w').write('def add(a, b): return 0\\n')\n"
+        for pool, cost, nudges, solves, tries, why in (
+                (0.25, 0.3, "0", True, 1, "exceeded"),  # past the cap, and nothing to do for it
+                (0.6, 0.3, "3", False, 2, "reached"),  # nobody can send the second nudge
+                (0.5, 0.3, "3", False, 2, "exceeded")):
+            with self.subTest(pool=pool, cost=cost):
+                out.unlink(missing_ok=True)
+                self.ledger.unlink(missing_ok=True)
+                self.allocate(usd=pool)
+                lol, caps = self.fake_lol_with_ledger(cost)
+                caps.unlink(missing_ok=True)
+                if not solves:
+                    with open(lol, "a") as f:
+                        f.write(wrong)
+                with contextlib.redirect_stderr(io.StringIO()) as err:
+                    self.assertEqual(self.run_on_m7(lol, "--nudges", nudges), 1)
+                self.assertIn(why, err.getvalue())
+                self.assertEqual(len(caps.read_text().split()), tries, "the next task did not begin")
+                rows = [json.loads(row) for row in out.read_text().splitlines()]
+                self.assertEqual([(r["task"], r["pass"], r["human_messages"]) for r in rows],
+                                 [(self.task.id, False, tries - 1)])
+                self.assertIn(why, rows[0]["error"])
+                self.assertAlmostEqual(rows[0]["cost_usd"], cost * tries)
+                self.assertAlmostEqual(self.spends()[0], cost * tries)
+
+    def test_a_row_says_both_that_the_agent_failed_and_that_the_cap_was_passed(self):
+        self.allocate(usd=0.25)
+        lol, _ = self.fake_lol_with_ledger(0.3)
+        with open(lol, "a") as f:
+            f.write("import time\nsys.stdout.flush()\ntime.sleep(60)\n")
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(self.run_on_m7(lol, "--timeout", "0.02"), 1)
+        error = json.loads((self.fx.tmp / "rows.jsonl").read_text())["error"]
+        self.assertRegex(error, r"^spend cap .* exceeded .*\nlol timed out")
+
+    def test_a_task_run_with_a_key_no_request_can_carry_never_begins(self):
+        self.allocate()
+        lol, caps = self.fake_lol_with_ledger(0.3)
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            self.assertEqual(self.run_on_m7(lol, key="sk-x\r"), 1)
+        self.assertIn("OPENROUTER_API_KEY holds", err.getvalue())
+        self.assertEqual((caps.exists(), self.spends()), (False, []))
 
     def test_a_run_on_the_month_is_capped_per_run_and_recorded_under_the_month(self):
         self.allocate_months()
@@ -806,8 +892,8 @@ class TestBudget(Base):
                 pass
         self.assertEqual(self.spends(), [None, None])
 
-    def run_on_m7(self, binary: str, *argv, agent: str = "lol") -> int:
-        os.environ.update({KEY_VAR: KEY, f"{agent.upper()}_BIN": binary})
+    def run_on_m7(self, binary: str, *argv, agent: str = "lol", key: str = KEY) -> int:
+        os.environ.update({KEY_VAR: key, f"{agent.upper()}_BIN": binary})
         with contextlib.redirect_stdout(io.StringIO()):
             return harness.main(["run", agent, "--budget", "m7", "--billing", "ledger", "--nudges", "0",
                                  "--tasks-dir", str(self.fx.tasks), "--workdir", str(self.fx.tmp / "w"),

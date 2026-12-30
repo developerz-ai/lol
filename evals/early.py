@@ -320,11 +320,10 @@ def main() -> int:
     harness.budget.add_option(p)
     p.add_argument("--out", type=Path, required=True)
     args = p.parse_args()
-    if not os.environ.get("OPENROUTER_API_KEY"):
-        sys.exit("early: OPENROUTER_API_KEY is not set")
     if args.budget is None and args.max_cost is None:
         sys.exit("early: --max-cost or --budget is required: a paid run is capped before it starts")
     try:
+        harness.budget.key()
         with harness.budget.capped(args.budget, args.max_cost, args.out) as args.max_cost:
             return budgeted(args)
     except harness.budget.BudgetError as e:

@@ -180,9 +180,11 @@ class TestHarness(unittest.TestCase):
             open({str(calls)!r}, "a").write("call\\n")
             print(json.dumps({{"t": "done", "exit": 0, "report": ""}}))
             """)
-        with self.assertRaisesRegex(harness.SpendCapError, "cannot be enforced"):
-            harness.run_task(self.ws, self.task, agent, 1, 3, harness.Spend(5.0), 60, "t")
-        self.assertEqual(calls.read_text().count("call"), 1)
+        spend = harness.Spend(5.0)
+        row = harness.run_task(self.ws, self.task, agent, 1, 3, spend, 60, "t")
+        self.assertIn("cannot be enforced", row["error"])
+        self.assertEqual((row["pass"], calls.read_text().count("call")), (False, 1))
+        self.assertIsInstance(spend.stop, harness.SpendCapError)
 
     def test_unknown_cost_with_a_fresh_billing_reading_continues(self):
         readings = iter([10.0, 10.5])
@@ -271,9 +273,11 @@ class TestHarness(unittest.TestCase):
         path.write_text(f"#!{sys.executable}\nimport json\n"
                         "print(json.dumps({'type': 'result', 'session_id': 's', 'usage': {}}))\n")
         path.chmod(0o755)
-        with self.assertRaisesRegex(harness.SpendCapError, "cannot be enforced"):
-            harness.run_task(self.ws, self.task, harness.ClaudeAgent(str(path), "m", self.home()), 1, 0,
-                             harness.Spend(5.0), 60, "t")
+        spend = harness.Spend(5.0)
+        row = harness.run_task(self.ws, self.task, harness.ClaudeAgent(str(path), "m", self.home()), 1, 0,
+                               spend, 60, "t")
+        self.assertIn("cannot be enforced", row["error"])
+        self.assertIsInstance(spend.stop, harness.SpendCapError)
 
     def test_billing_is_refused_for_an_agent_it_does_not_bill(self):
         with contextlib.redirect_stderr(io.StringIO()) as err:

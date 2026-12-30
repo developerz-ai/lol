@@ -614,19 +614,6 @@ ABOUT_BENT = f"{judge.BENT} …\n- tests/test_calc.py:8 1 existing assertion cha
 PRICE = judge.Prices(prompt=1e-6, completion=2e-6, request=0.0)
 
 
-FREE = (*(urllib.error.HTTPError("u", code, "", None, io.BytesIO(b"{}")) for code in (401, 402, 404)),
-        urllib.error.URLError(ConnectionRefusedError()))  # refused, or never sent
-BILLED = (*(urllib.error.HTTPError("u", code, "", None, io.BytesIO(b"{}"))
-            for code in (403, 408, 429, 500, 502, 503)),
-          http.client.RemoteDisconnected("after it was sent"), TimeoutError())  # maybe
-
-
-def tearDownModule():
-    for error in (*FREE, *BILLED):
-        if isinstance(error, urllib.error.HTTPError):
-            error.close()
-
-
 class SpendTest(unittest.TestCase):
     def test_no_call_goes_out_after_the_cost_was_read(self):
         # A call that waits for room got it once the run was over, and stood in no row.
@@ -663,6 +650,17 @@ class SpendTest(unittest.TestCase):
         spend.settle(b, 0.01)
         waiter.join(5)
         self.assertIsNotNone(got[0])
+
+    def test_a_call_that_waits_goes_out_when_the_one_before_it_was_turned_away(self):
+        spend, got = judge.Spend(0.10), []
+        held = spend.hold(0.08)
+        waiter = threading.Thread(target=lambda: got.append(spend.hold(0.05)), daemon=True)
+        waiter.start()
+        waiter.join(0.2)
+        self.assertTrue(waiter.is_alive())
+        spend.release(held)
+        waiter.join(5)
+        self.assertEqual(got, [round(0.05 * judge.NANO)])
 
     def test_settled_holds_leave_no_residue(self):
         # In floats 0.1 + 0.2 - 0.1 - 0.2 is not 0: a later full-cap hold would wait forever.
@@ -752,16 +750,15 @@ class SpendTest(unittest.TestCase):
     def test_a_definite_refusal_costs_nothing_and_no_other_failure_does(self):
         # Fourteen answers of 401 stood in the ledger as $1.94.
         in_a_200 = sse_lines({"error": {"code": 502, "message": "upstream"}, "choices": []})
-        for failures, free in ((FREE, True), ((*BILLED, in_a_200), False)):
-            for failure in failures:
-                with self.subTest(repr(failure)):
-                    spend = judge.Spend(1.0)
-                    how = {"return_value" if failure is in_a_200 else "side_effect": failure}
-                    with (mock.patch.object(judge.OPENER, "open", **how),
-                          contextlib.redirect_stderr(io.StringIO())):
-                        judge.openrouter_judge("m", "k", spend, PRICE)(judge.CASES[0], {"messages": []})
-                    self.assertEqual((spend.spent == 0, spend.unknown), (free, 0 if free else 1))
-                    self.assertEqual(spend.close() == 0, free, "what the ledger gets")
+        for how, free in (({"side_effect": urllib.error.URLError("down")}, True),
+                          ({"side_effect": TimeoutError()}, False), ({"return_value": in_a_200}, False)):
+            with self.subTest(how):
+                spend = judge.Spend(1.0)
+                with (mock.patch.object(judge.OPENER, "open", **how),
+                      contextlib.redirect_stderr(io.StringIO())):
+                    judge.openrouter_judge("m", "k", spend, PRICE)(judge.CASES[0], {"messages": []})
+                self.assertEqual((spend.spent == 0, spend.unknown), (free, 0 if free else 1))
+                self.assertEqual(spend.close() == 0, free, "what the ledger gets")
 
     def test_a_failed_judge_call_never_prints_the_key(self):
         key = "sk-or-" + "test" * 8  # built here: no key-shaped literal in the tree
@@ -772,6 +769,20 @@ class SpendTest(unittest.TestCase):
             self.assertEqual(answer(judge.CASES[0], {"messages": []}), b"")
         self.assertIn("judge call failed", err.getvalue())
         self.assertNotIn(key, err.getvalue())
+
+    def test_a_long_request_may_go_to_an_endpoint_at_the_price_of_long_ones(self):
+        price = self.listed({"min_prompt_tokens": 1000, "prompt": "0.000002", "completion": "0.000003"})
+        sent = []
+
+        def open_(request, timeout):
+            sent.append(json.loads(request.data)["provider"]["max_price"]["prompt"])
+            return sse_lines({"choices": [], "usage": {"cost": 0.001}})
+
+        with mock.patch.object(judge.OPENER, "open", open_):
+            for words in ("short", "long " * 300):
+                judge.openrouter_judge("m", "k", judge.Spend(1.0), price)(
+                    judge.CASES[0], {"messages": [{"role": "user", "content": words}]})
+        self.assertEqual(sent, [1.0, 2.0])
 
     def test_a_call_whose_bound_does_not_fit_does_not_go_out(self):
         spend = judge.Spend(0.01)  # max_tokens alone, at these prices, bounds it past $0.016
@@ -1245,17 +1256,34 @@ class UsageTest(unittest.TestCase):
         self.budgeted({"choices": [], "usage": {"cost": 0.001}}, "--out", "TMP/r.jsonl")
         self.assertEqual(self.on_record, [None])
 
+    def two_cases(self, out: Path, run_case, replies, price=PRICE, cap="1"):
+        """A paid run of two cases onto `out`, one after the other: its exit code, what it said and the
+        verdicts that stand in `out`."""
+        with (mock.patch.object(judge, "run_case", run_case),
+              mock.patch.object(judge, "fetch_prices", return_value=price),
+              mock.patch.object(judge.OPENER, "open", side_effect=replies)):
+            code, said = self.run_main("--lol", "/bin/true", "--max-cost", cap, "--cases", "fix", "--k", "2",
+                                       "--jobs", "1", "--out", str(out), env={"OPENROUTER_API_KEY": "k"})
+        return code, said, [json.loads(row)["verdict"] for row in out.read_text().splitlines()]
+
+    @staticmethod
+    def one_case(lol, case, slot, provider, *_):
+        """What a case comes to, by its judge's call alone."""
+        answered = provider._judge(case, {"messages": []})
+        return judge.Result(case, "met" if answered else None, [], False)
+
+    def stopped(self, lol, case, slot, *rest):
+        """The same, in a run that ends with an error in its second case."""
+        if slot == "fix-1":
+            raise RuntimeError("the suite broke")
+        return self.one_case(lol, case, slot, *rest)
+
     def test_verdicts_are_saved_as_they_come(self):
         # They were written at the end: a run that was stopped had paid for verdicts nobody has.
-        fix = next(c for c in judge.CASES if c.name == "fix")
-        ends = [judge.Result(fix, "met", [], False), RuntimeError("the suite broke")]
         with tempfile.TemporaryDirectory() as tmp:
             out = Path(tmp) / "r.jsonl"
-            with (mock.patch.object(judge, "run_case", side_effect=ends),
-                  mock.patch.object(judge, "fetch_prices", return_value=PRICE),
-                  self.assertRaisesRegex(RuntimeError, "the suite broke")):
-                self.run_main("--lol", "/bin/true", "--max-cost", "1", "--cases", "fix", "--k", "2",
-                              "--jobs", "1", "--out", str(out), env={"OPENROUTER_API_KEY": "k"})
+            with self.assertRaisesRegex(RuntimeError, "the suite broke"):
+                self.two_cases(out, self.stopped, [sse_lines({"choices": [], "usage": {"cost": 0.001}})])
             self.assertEqual([json.loads(l)["verdict"] for l in out.read_text().splitlines()], ["met"])
 
     def test_verdicts_never_go_into_a_result_that_is_there(self):
@@ -1270,25 +1298,73 @@ class UsageTest(unittest.TestCase):
 
     def test_a_run_nobody_answered_can_be_started_again(self):
         # A refused key gave a file of "no verdict" rows: with the key mended, the suite said that a
-        # result is there. Once a call went through, those before it are results like the others.
-        def run_case(lol, case, slot, provider, *_):
-            answered = provider._judge(case, {"messages": []})
-            return judge.Result(case, "met" if answered else None, [], False)
+        # result is there. Beside a call that went through they are results like the others.
+        down, free = urllib.error.URLError("down"), judge.Prices(0, 0, 0)
+        for price, cost in ((PRICE, 0.001), (free, 0)):  # what a free model says cost nothing, too
+            with self.subTest(price), tempfile.TemporaryDirectory() as tmp:
+                out = Path(tmp) / "r.jsonl"
+                self.assertEqual(self.two_cases(out, self.one_case, [down, down], price)[2], [])
+                with self.assertRaises(RuntimeError):
+                    self.two_cases(out, self.stopped, [down], price)
+                self.assertEqual(out.read_bytes(), b"")
+                if price is PRICE:
+                    self.assertEqual(self.two_cases(out, self.one_case, [], cap="0.001")[2], [], "no call fits")
+                paid = sse_lines({"choices": [], "usage": {"cost": cost}})
+                self.assertEqual(self.two_cases(out, self.one_case, [down, paid], price)[2], [None, "met"])
+                code, said, verdicts = self.two_cases(out, self.one_case, [], price)
+                self.assertEqual((code, verdicts), (64, [None, "met"]))
+                self.assertIn("never written over", said)
 
-        down, paid = FREE[0], {"choices": [], "usage": {"cost": 0.001}}
-        with tempfile.TemporaryDirectory() as tmp:
+    def test_a_run_that_ends_with_a_call_out_keeps_its_rows(self):
+        # lol's time was up, and the judge still answers: the ledger counts that call.
+        for price in (PRICE, judge.Prices(0, 0, 0)):
+            sent, over, calls = threading.Event(), threading.Event(), []
+
+            def reply(*_, **__):
+                sent.set()
+                over.wait(20)
+                return sse_lines({"choices": [], "usage": {"cost": 0}})
+
+            def run_case(lol, case, slot, provider, *_):
+                if not calls:
+                    calls.append(threading.Thread(target=provider._judge, args=(case, {"messages": []}),
+                                                  daemon=True))
+                    calls[0].start()
+                    self.assertTrue(sent.wait(20))
+                return judge.Result(case, None, ["no verdict"], False)
+
+            with self.subTest(price), tempfile.TemporaryDirectory() as tmp:
+                try:
+                    verdicts = self.two_cases(Path(tmp) / "r.jsonl", run_case, reply, price)[2]
+                finally:
+                    over.set()
+                    calls[0].join(20)
+                self.assertEqual(verdicts, [None, None])
+
+    def test_a_key_no_request_can_carry_is_refused_before_the_run(self):
+        # Each call was booked at the most it can cost, and none had connected.
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(judge, "run_all") as run:
             out = Path(tmp) / "r.jsonl"
-            for cap, replies, want in (("1", (down, down), []), ("0.001", (), []),  # less than one call
-                                       ("1", (down, paid), [None, "met"]), ("1", (), [None, "met"])):
-                with (self.subTest((cap, want)), mock.patch.object(judge, "run_case", run_case),
-                      mock.patch.object(judge, "fetch_prices", return_value=PRICE),
-                      mock.patch.object(judge.OPENER, "open", side_effect=[
-                          sse_lines(r) if r is paid else r for r in replies])):
-                    code, err = self.run_main("--lol", "/bin/true", "--max-cost", cap, "--cases", "fix",
-                                              "--k", "2", "--jobs", "1", "--out", str(out),
-                                              env={"OPENROUTER_API_KEY": "k"})
-                self.assertEqual([json.loads(row)["verdict"] for row in out.read_text().splitlines()], want)
-            self.assertEqual((code, "never written over" in err), (64, True))
+            code, said = self.run_main("--lol", "/bin/true", "--max-cost", "1", "--out", str(out),
+                                       env={"OPENROUTER_API_KEY": "sk-x\r"})
+            self.assertEqual((code, out.exists()), (64, False))
+        run.assert_not_called()
+        self.assertIn("OPENROUTER_API_KEY", said)
+        self.assertNotIn("sk-x", said)
+
+    def test_no_call_goes_out_once_the_run_is_over(self):
+        # The provider's threads outlive it: a call then would be paid for, and its row is gone.
+        late = []
+
+        def run_case(lol, case, slot, provider, *_):
+            late.append(lambda: provider._judge(case, {"messages": []}))
+            return judge.Result(case, None, ["no verdict"], False)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertEqual(self.two_cases(Path(tmp) / "r.jsonl", run_case, [])[2], [])
+        with mock.patch.object(judge.OPENER, "open") as opened:
+            self.assertEqual(late[0](), b"")
+        opened.assert_not_called()
 
     def test_a_result_nobody_can_write_stops_the_run_before_it_pays(self):
         code, said, rows = self.budgeted({"choices": []}, "--out", "TMP/no/such/dir/r.jsonl")

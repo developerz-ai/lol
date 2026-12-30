@@ -285,24 +285,14 @@ class Scripted:
         return ts.Call(None, {}), 0.01, 1, 1
 
 
-FREE = (*(urllib.error.HTTPError("u", code, "", None, io.BytesIO(b"{}")) for code in (401, 402, 404)),
-        urllib.error.URLError(ConnectionRefusedError()))  # refused, or never sent
-BILLED = (*(urllib.error.HTTPError("u", code, "", None, io.BytesIO(b"{}"))
-            for code in (403, 408, 429, 500, 502, 503)),
-          http.client.RemoteDisconnected("after it was sent"), TimeoutError())  # maybe
-
-
-def tearDownModule():
-    for error in (*FREE, *BILLED):
-        if isinstance(error, urllib.error.HTTPError):
-            error.close()
+PRICE = ts.harness.budget.Prices(prompt=1e-6, completion=2e-6, request=0.001)
 
 
 class TestBudget(unittest.TestCase):
     """--budget: the cap comes from the pool, and what the run spent goes back into it."""
 
     def main(self, *argv, spent=0.0, cost: float | None = 0.01, second: BaseException | None = None,
-             files: dict[str, str] | None = None):
+             files: dict[str, str] | None = None, model=None):
         """A paid run of the real cases on the month's pool: its exit code, its calls, what it
         said and the ledger's rows of the run. Its second call raises `second`; `files` are there
         before it, and must be as they were after it."""
@@ -331,7 +321,7 @@ class TestBudget(unittest.TestCase):
             said = io.StringIO()
             with (mock.patch.object(ts.harness.budget, "LEDGER", ledger),
                   mock.patch.object(ts.harness.budget, "month", lambda: "2027-01"),
-                  mock.patch.object(ts, "OpenRouter", Model),
+                  mock.patch.object(ts, "OpenRouter", model or Model),
                   contextlib.redirect_stdout(said), contextlib.redirect_stderr(said)):
                 try:
                     code = ts.main(["--model", "m", "--k", "1", "--budget", "month",
@@ -366,15 +356,38 @@ class TestBudget(unittest.TestCase):
     def test_a_definite_refusal_costs_nothing_and_no_other_failure_does(self):
         code, calls, said, rows = self.main("--out", "TMP/r.md", second=ts.Refused("provider answered 401"))
         self.assertEqual((code, len(calls), [r["usd"] for r in rows]), (1, 2, [0.01]), said)
-        model = self.real_model()
-        for failures, kind in ((FREE, ts.Refused), (BILLED, ts.EvalError)):
-            for failure in failures:
-                with (self.subTest(repr(failure)), self.assertRaises(ts.EvalError) as e,
-                      mock.patch.object(ts.urllib.request, "urlopen", side_effect=failure)):
-                    model.first_call("p")
-                self.assertIs(type(e.exception), kind)
+        for code, kind in ((403, ts.Refused), (500, ts.EvalError)):
+            failure = urllib.error.HTTPError("u", code, "", None, io.BytesIO(b"why"))
+            with (failure, self.subTest(code), self.assertRaisesRegex(ts.EvalError, f"{code}.*why") as e,
+                  mock.patch.object(ts.urllib.request, "urlopen", side_effect=failure)):
+                self.real_model().first_call("p")
+            self.assertIs(type(e.exception), kind)
 
-    def real_model(self, price=ts.harness.budget.Prices(prompt=1e-6, completion=2e-6, request=0.001)):
+    def test_a_reply_that_breaks_off_is_a_call_of_unknown_cost(self):
+        # A traceback, and of an error's own page too.
+        broken = mock.MagicMock()
+        broken.__enter__.return_value.read.side_effect = http.client.IncompleteRead(b"{")
+        page = urllib.error.HTTPError("u", 500, "", None, None)
+        self.addCleanup(page.close)
+        for how in ({"return_value": broken}, {"side_effect": page}):
+            with (self.subTest(how), self.assertRaisesRegex(ts.EvalError, "request failed") as e,
+                  mock.patch.object(page, "read", side_effect=http.client.IncompleteRead(b"{")),
+                  mock.patch.object(ts.urllib.request, "urlopen", **how)):
+                self.real_model().first_call("p")
+            self.assertIs(type(e.exception), ts.EvalError)
+
+    def test_a_key_no_request_can_carry_is_refused_before_the_run_is_on_record(self):
+        # The end of a line of a file from Windows: the null stood in the ledger for a call that never
+        # connected.
+        with (mock.patch.dict(ts.os.environ, {"OPENROUTER_API_KEY": "sk-x\r"}),
+              mock.patch.object(ts.harness.budget, "fetch_prices", return_value=PRICE),
+              mock.patch.object(ts.urllib.request, "urlopen", side_effect=ValueError("Invalid header"))):
+            code, _, said, rows = self.main("--out", "TMP/r.md", model=ts.OpenRouter)
+        self.assertEqual((code, rows), (1, []), said)
+        self.assertIn("OPENROUTER_API_KEY", said)
+        self.assertNotIn("sk-x", said)
+
+    def real_model(self, price=PRICE):
         with (mock.patch.dict(ts.os.environ, {"OPENROUTER_API_KEY": "k"}),
               mock.patch.object(ts.harness.budget, "fetch_prices", return_value=price)):
             return ts.OpenRouter("m", SURFACE)
@@ -479,6 +492,19 @@ class TestBudget(unittest.TestCase):
                                           "--out", str(out)]), 1)
             self.assertEqual(out.read_text(), "of another run")
             self.assertIn("# Tool selection: m", said.getvalue(), "it was paid for")
+
+    def test_a_report_that_could_not_be_written_stops_the_run_before_it_pays(self):
+        # A link to nothing: "not there" for one who asks for the file, and in the way of a new one.
+        with tempfile.TemporaryDirectory() as tmp:
+            out, calls = Path(tmp) / "r.md", []
+            out.symlink_to(Path(tmp) / "nothing")
+            with (mock.patch.object(ts, "OpenRouter", lambda *_: Scripted(calls)),
+                  contextlib.redirect_stdout(io.StringIO()),
+                  contextlib.redirect_stderr(io.StringIO()) as err):
+                self.assertEqual(ts.main(["--model", "m", "--k", "1", "--max-cost", "1",
+                                          "--out", str(out)]), 1)
+            self.assertEqual(calls, [])
+            self.assertIn("never written over", err.getvalue())
 
     def test_a_cost_nobody_reported_is_recorded_as_unknown(self):
         with mock.patch.object(ts.harness.Spend, "_key_usage", staticmethod(lambda: 1.0)):
