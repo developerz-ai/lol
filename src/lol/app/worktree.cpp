@@ -10,6 +10,7 @@
 #include <fcntl.h>
 #include <sys/file.h>
 #include <sys/stat.h>
+#include <unistd.h>
 
 #include <boost/asio/co_spawn.hpp>
 #include <boost/asio/steady_timer.hpp>
@@ -642,14 +643,64 @@ std::string update_submodules(const fs::path& tree) {
     return std::format("git -C {} submodule update --init --recursive", shell_word(tree.string()));
 }
 
+// A worktree, and where git keeps the git dirs of its submodules.
+struct Checkout {
+    fs::path tree;
+    fs::path modules;
+};
+
+// Moves what a killed git left out of the way of the next one, into the worktree's own git dir;
+// what is not there needs none of it. It is not deleted: a hook or a setting of somebody's in it
+// looks like what git wrote.
+std::error_code set_aside(const fs::path& what, const Checkout& in) {
+    std::error_code ec;
+    if (!fs::exists(fs::symlink_status(what, ec))) {
+        return ec == std::errc::no_such_file_or_directory ? std::error_code{} : ec;
+    }
+    const auto dir = in.modules.parent_path() / "lol-set-aside";
+    fs::create_directories(dir, ec);
+    if (ec) {
+        return ec;
+    }
+    int n = 1;
+    const auto to = [&] { return dir / std::format("{}.{}", what.filename().string(), n); };
+    while (fs::symlink_status(to(), ec).type() != fs::file_type::not_found) {
+        if (ec) {
+            return ec;
+        }
+        ++n;
+    }
+    fs::rename(what, to(), ec);
+    if (!ec) {
+        log::info(
+            "worktrees: {} was left by a git that is gone: now {}", what.string(), to().string());
+    }
+    return ec;
+}
+
+// Is there a repository in the git dir `git_dir`, or may there be? Git keeps the git dir of a
+// submodule called `lib/foo` in the one of `lib` when that is no repository yet: commits that are
+// nowhere else. `lib/refs/x` is as good a name, so it is looked for everywhere in there.
+bool repository_below(const fs::path& git_dir) {
+    std::error_code ec;
+    for (fs::recursive_directory_iterator it(git_dir, ec), end; !ec && it != end;
+         it.increment(ec)) {
+        if (it.depth() > 0 && it->path().filename() == "objects") {
+            return true;
+        }
+    }
+    return static_cast<bool>(ec);
+}
+
 // Takes a submodule away that git was killed in, as drop_half_made() does a worktree: `git
 // submodule update` would pass over it, every file of its commit staged as deleted. Its git dir
-// goes only when it was still being cloned and has no object yet: a commit that is nowhere else may
-// be in any other, on a ref, in a reflog or on neither, and git checks the submodule out from it
-// again.
+// is set aside, and only when it was still being cloned and has no object yet: a commit that is
+// nowhere else may be in any other, on a ref, in a reflog or on neither, and git checks the
+// submodule out from it again.
 std::expected<void, Error> drop_half_made_submodule(const fs::path& at,
                                                     const fs::path& git_dir,
                                                     const std::string& commit,
+                                                    const Checkout& in,
                                                     const RunCommand& run) {
     const auto objects = git_ok(run, at, {"count-objects", "-v"});
     // What HEAD alone has: checked out anew, nothing would show it any more.
@@ -676,10 +727,20 @@ std::expected<void, Error> drop_half_made_submodule(const fs::path& at,
     if (auto ok = refuse_with_repositories(at, rest); !ok) {
         return ok;
     }
+    if (empty && repository_below(git_dir)) {
+        return std::unexpected(Error{
+            .exit = Exit::config,
+            .message = std::format("the submodule {} was never finished, and the git directory of "
+                                   "another one is in its own, {}: lol takes neither away",
+                                   at.string(),
+                                   git_dir.string()),
+            .fix = std::format("keep what you need of it, give it another name in .gitmodules, "
+                               "then: rm -rf {}",
+                               shell_word(at.string()))});
+    }
     std::error_code ec;
     const auto from = fs::relative(git_dir, at, ec);
-    if (!empty &&
-        (from.empty() || *from.begin() != "..")) { // `git clone X at`, not git's own doing
+    if (from.empty() || *from.begin() != "..") { // `git clone X at`, not git's own doing
         return std::unexpected(index_lost(at, "its git directory is in it"));
     }
     const auto known = git(run, at, {"cat-file", "-e", commit + "^{commit}"});
@@ -717,27 +778,79 @@ std::expected<void, Error> drop_half_made_submodule(const fs::path& at,
                                shell_word(at.string()),
                                shell_word(rest.string()))});
     }
-    for (const auto& gone : {at, rest}) {
-        fs::remove_all(gone, ec);
-        if (ec) {
-            return std::unexpected(
-                Error{.exit = Exit::stopped,
-                      .message = std::format("cannot remove {}, a submodule git never finished: {}",
-                                             gone.string(),
-                                             ec.message()),
-                      .fix = {}});
-        }
+    fs::remove_all(at, ec);
+    if (!ec) {
+        ec = set_aside(rest, in);
+    }
+    if (ec) {
+        return std::unexpected(
+            Error{.exit = Exit::stopped,
+                  .message = std::format("cannot take away {}, a submodule git never finished: {}",
+                                         at.string(),
+                                         ec.message()),
+                  .fix = {}});
     }
     log::info("worktrees: the submodule {} was never finished: made anew", at.string());
     return {};
 }
 
+// Why a git may still be at work on `file`, in the modules of `in`; "" = none can. Git writes such
+// a file, a few lines, in one go: so none is when this user's git wrote it a while ago and nobody
+// is in the worktree. Another lol is not, either: the caller has the worktree's lock.
+std::string in_work(const fs::path& file, const Checkout& in) {
+    constexpr std::chrono::seconds kLongest{10};
+    struct stat st{};
+    if (::lstat(file.c_str(), &st) != 0) {
+        return errno == ENOENT ? "" : std::generic_category().message(errno); // done with it
+    }
+    if (!S_ISREG(st.st_mode) || st.st_uid != ::geteuid()) {
+        return "it is not a file of yours";
+    }
+    if (std::chrono::system_clock::from_time_t(st.st_mtim.tv_sec) + kLongest >
+        std::chrono::system_clock::now()) {
+        return "it was written just now";
+    }
+    return worktrees::process_inside(in.tree) || worktrees::process_inside(in.modules)
+               ? "a process is running in the worktree"
+               : "";
+}
+
+// A git that was killed as it wrote the config of a submodule left its lock on it, and every git
+// after it stops there. Takes such locks away when no git is at work on them; else says why the
+// first one stays, "" = none does.
+std::string drop_stale_locks(const Checkout& in) {
+    std::error_code ec;
+    std::vector<fs::path> locks;
+    for (fs::recursive_directory_iterator it(in.modules, ec), end; !ec && it != end;
+         it.increment(ec)) {
+        const auto name = it->path().filename();
+        if (name == "objects") {
+            it.disable_recursion_pending();
+        } else if (name == "config.lock") {
+            locks.push_back(it->path());
+        }
+    }
+    for (const auto& lock : locks) {
+        auto why = in_work(lock, in);
+        if (why.empty()) {
+            ec = set_aside(lock, in);
+            why = ec ? ec.message() : "";
+        }
+        if (!why.empty()) {
+            return std::format("lol leaves {} as it is: {}", lock.string(), why);
+        }
+    }
+    return {};
+}
+
 // Adds to `line` the shell commands that get the submodules missing in `tree` and below, each run
-// in the checkout it is missing from. One that is there is never named, whatever it lacks: an
-// update would take the commit away that somebody has checked out in it. One that git was killed in
-// is taken away on the way.
-std::expected<void, Error>
-missing_submodules(const fs::path& tree, const RunCommand& run, std::string& line) {
+// in the checkout it is missing from, `in` itself or one in it. One that is there is never named,
+// whatever it lacks: an update would take the commit away that somebody has checked out in it. One
+// that git was killed in is taken away on the way.
+std::expected<void, Error> missing_submodules(const fs::path& tree,
+                                              const Checkout& in,
+                                              const RunCommand& run,
+                                              std::string& line) {
     const auto submodules = submodules_of(tree, run);
     if (!submodules) {
         return std::unexpected(submodules.error());
@@ -761,13 +874,13 @@ missing_submodules(const fs::path& tree, const RunCommand& run, std::string& lin
                       .fix = std::format("git -C {} status says why", shell_word(at.string()))});
         }
         if (!fs::exists(*git_dir / "index")) { // git writes it last
-            if (auto ok = drop_half_made_submodule(at, *git_dir, sub.commit, run); !ok) {
+            if (auto ok = drop_half_made_submodule(at, *git_dir, sub.commit, in, run); !ok) {
                 return ok;
             }
             missing += ' ' + shell_word(sub.path);
             continue;
         }
-        if (auto ok = missing_submodules(at, run, line); !ok) {
+        if (auto ok = missing_submodules(at, in, run, line); !ok) {
             return ok;
         }
     }
@@ -784,12 +897,13 @@ missing_submodules(const fs::path& tree, const RunCommand& run, std::string& lin
 // came (lol was killed at it, the network was down, an older lol made it) those it lacks. Once they
 // were all there (kSubmodulesDone) lol never touches them again: what a revision the user switched
 // to needs is theirs.
-std::expected<std::string, Error> submodules_due(const Worktree& wt, const RunCommand& run) {
+std::expected<std::string, Error>
+submodules_due(const Worktree& wt, const Checkout& in, const RunCommand& run) {
     if (wt.created) {
         return update_submodules(wt.path);
     }
     std::string line;
-    if (auto ok = missing_submodules(wt.path, run, line); !ok) {
+    if (auto ok = missing_submodules(wt.path, in, run, line); !ok) {
         return std::unexpected(ok.error());
     }
     return line;
@@ -963,16 +1077,25 @@ struct Step {
     std::string line{};              // and what stands in it
     bool heavy = false;              // the project's setup, an install or a build
     std::string fix{};               // the submodules' own command, for the user when it fails
+    std::string left{};              // a lock in its way, and why it is still there
 };
 
 // What is still to be done, maybe by whoever this start waited for; without a mark = nothing.
 std::expected<Step, Error> next_step(const Prepared& p, const RunCommand& run) {
     if (p.submodules && !fs::exists(p.git_dir / kSubmodulesDone)) {
-        auto due = submodules_due(p.wt, run);
+        const Checkout in{.tree = p.wt.path, .modules = p.git_dir / "modules"};
+        auto left = drop_stale_locks(in);
+        auto due = submodules_due(p.wt, in, run);
+        if (!due && !left.empty()) {
+            due.error().message += "; " + left;
+        }
         if (!due) {
             return std::unexpected(due.error());
         }
-        Step step{.mark = kSubmodulesDone, .line = "done", .fix = std::move(*due)};
+        Step step{.mark = kSubmodulesDone,
+                  .line = "done",
+                  .fix = std::move(*due),
+                  .left = std::move(left)};
         if (p.wt.created) {
             step.argv = {
                 "git", "-C", p.wt.path.string(), "submodule", "update", "--init", "--recursive"};
@@ -995,9 +1118,11 @@ std::expected<void, Error> end_step(const Prepared& p, const Step& step, std::st
     if (failed.empty()) {
         return append_lines(p.git_dir / step.mark, {}, {step.line});
     }
-    return std::unexpected(step.heavy && p.setup
-                               ? setup_failed(p.wt.path, *p.setup, failed)
-                               : submodules_failed(p.wt.path, step.fix, tail(failed, 300)));
+    if (step.heavy && p.setup) {
+        return std::unexpected(setup_failed(p.wt.path, *p.setup, failed));
+    }
+    return std::unexpected(submodules_failed(
+        p.wt.path, step.fix, tail(failed, 300) + (step.left.empty() ? "" : "; " + step.left)));
 }
 
 } // namespace

@@ -187,6 +187,7 @@ export class ScriptedBox extends ScriptedSessions implements BoxHost {
         this.why = plot.why;
       }
       this.tell();
+      if (this.state === 'online') this.events.signedIn();
     });
   }
 
@@ -247,6 +248,7 @@ export class ScriptedBox extends ScriptedSessions implements BoxHost {
       this.learn();
       this.beat(false);
       this.tell();
+      this.events.signedIn();
       return;
     }
     this.mark({ id: step, state: 'doing' });
@@ -340,7 +342,10 @@ export class ScriptedBox extends ScriptedSessions implements BoxHost {
     await this.takes(300);
   }
 
+  async prove(): Promise<void> {}
+
   async distrust(): Promise<void> {}
+  forgetOldKey(): void {}
 
   async githubToken(): Promise<string | null> {
     return this.state === 'online' && this.gh !== null ? 'gho_scripted' : null;

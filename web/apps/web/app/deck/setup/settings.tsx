@@ -3,7 +3,6 @@
 
 import type { JSX } from '@solidjs/web';
 import { createSignal, For, Match, Show, Switch } from 'solid-js';
-import { useNav } from '../nav/nav';
 import { linkOf, type SettingsSection } from '../nav/place';
 import { SelectField } from '../parts/field';
 import { PageHeader } from '../parts/header';
@@ -22,7 +21,6 @@ const SECTIONS: readonly SettingsSection[] = ['relays', 'providers', 'key', 'loo
 
 export function Settings(props: { readonly section?: SettingsSection | undefined }): JSX.Element {
   const t = useT();
-  const nav = useNav();
   const section = (): SettingsSection => props.section ?? 'relays';
   const name = (each: SettingsSection): string => t(`setup.settings.${each}`);
   return (
@@ -38,15 +36,6 @@ export function Settings(props: { readonly section?: SettingsSection | undefined
                 class={styles.link}
                 href={linkOf({ at: 'settings', section: each })}
                 aria-current={section() === each ? 'page' : undefined}
-                onClick={(event) => {
-                  if (event.metaKey || event.ctrlKey || event.shiftKey) return;
-                  event.preventDefault();
-                  // Beside each other the sections are one page: back leaves the settings.
-                  nav.go(
-                    { at: 'settings', section: each },
-                    { replace: props.section !== undefined },
-                  );
-                }}
               >
                 {name(each)}
               </a>

@@ -39,6 +39,7 @@ export function RelayForm(props: {
     (read() !== null && read()?.password === undefined) || wantsPassword(problem());
 
   const join = async (): Promise<void> => {
+    if (busy()) return; // Enter is not locked as the button is
     const input = read();
     // Only what is seen counts: an older try must not win over the link pasted now.
     const typed = asksPassword() ? password().trim() : '';

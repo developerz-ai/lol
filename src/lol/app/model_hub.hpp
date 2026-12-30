@@ -147,7 +147,8 @@ public:
     [[nodiscard]] bool account_due(std::string_view provider_name) const;
 
     // A provider that is down, or cuts a reply off, does not end the call: it waits and asks again
-    // (docs/idea/15-contracts.md § 2). Only what waiting can't cure comes back as an error.
+    // (docs/idea/15-contracts.md § 2). Only what waiting can't cure comes back as an error, a
+    // request that its provider breaks on each time among it (Error::only_this).
     boost::asio::awaitable<std::expected<provider::Message, provider::Error>>
     stream(const provider::Request& request, provider::EventSink& sink) override;
 
@@ -185,9 +186,50 @@ private:
 
     boost::asio::awaitable<std::expected<std::vector<provider::ModelInfo>, provider::Error>>
     models_within(std::chrono::milliseconds limit, std::string provider_name, bool alone);
+
+    // The one question whether a provider that is waited for answers at all (docs/idea/15 § 2). All
+    // calls that wait for it share it, under mutex_: gone with the last of them, or once the
+    // provider has answered one.
+    struct Question {
+        std::string model{};
+        std::optional<provider::SystemTime> asked{};
+        bool answered = false; // else it is under way, or came to nothing: the provider is down
+                               // as far as anyone knows, for kQuestionHolds
+    };
+
+    // What a call that waits holds from try to try.
+    struct Waits {
+        provider::SystemTime since{}; // the round before this one began
+        std::size_t broken = 0; // the rounds in a row before this one that all broke on the request
+        // The provider answers others: the request is asked on till then, without a question.
+        std::optional<provider::SystemTime> until{};
+        bool broke = false; // this round ended as Answers says: all broke on the request
+        std::map<std::string, std::shared_ptr<Question>, std::less<>> questions{}; // provider →
+    };
+
+    // The question that is open for `provider_name`, or a new one; `waits` holds it from now on.
+    std::shared_ptr<Question> question(const std::string& provider_name, Waits& waits);
+    // provider::Answers for a round of a call that `waits`: no in the first ones, then asks through
+    // `router`, unless another call has lately. Stopped meanwhile, it has not asked.
+    boost::asio::awaitable<bool> answers(const provider::Target& target,
+                                         const provider::Request& request,
+                                         const provider::Router& router,
+                                         provider::NewKey new_key,
+                                         Waits& waits);
+    // A model that fails_for_good(), and what to do about it: `spare/glm-5.4: key refused (401),
+    // fix: lol connect https://spare.example/v1`.
+    [[nodiscard]] std::string no_help(const provider::Error& error) const;
+    // `provider_name` has answered a call: whoever still waits for it does so anew.
+    void note_answer(std::string_view provider_name);
     // One try, with the router's quick retries.
     boost::asio::awaitable<std::expected<provider::Message, provider::Error>>
-    ask(const ModelRef& ref, const provider::Request& request, provider::EventSink& sink);
+    ask(const ModelRef& ref,
+        const provider::Request& request,
+        provider::EventSink& sink,
+        Waits& waits);
+    // Request::longest_reply for a request to `ref` that is ready but for that.
+    [[nodiscard]] std::int64_t longest_reply(const ModelRef& ref,
+                                             const provider::Request& request) const;
     // Is an error of it an outage? A provider nothing is known of may as well be a wrong URL.
     [[nodiscard]] bool known_to_work(const ModelRef& ref) const;
     // Loads the list that has the model's price and limits. Once per provider, whatever the answer;
@@ -250,6 +292,7 @@ private:
         std::optional<provider::ThinkingForm> thinking_form{};
         std::string stands_for{};
         std::vector<provider::Reasoning> efforts{};
+        std::int64_t max_output = 0;
     };
 
     // `ref` looked up, then connected as `snap` has it; the error names it.
@@ -314,8 +357,9 @@ private:
     // Between the routers and HubDeps::listener: every switch is also told on the screen.
     class Relay final : public provider::RouterListener {
     public:
-        explicit Relay(const HubDeps& deps)
-            : next_(deps.listener)
+        Relay(const HubDeps& deps, const ModelHub& hub)
+            : hub_(hub)
+            , next_(deps.listener)
             , observer_(deps.observer)
             , clock_(deps.clock)
             , gauge_(deps.gauge) {}
@@ -336,6 +380,7 @@ private:
         knows(const std::string& spent, const provider::Target& next, provider::SystemTime until);
         void tell(const provider::Error& error, const provider::Target& next);
 
+        const ModelHub& hub_;
         provider::RouterListener* next_;
         agent::Observer* observer_;
         const provider::Clock& clock_;
@@ -372,6 +417,7 @@ private:
     std::map<std::string, Account, std::less<>> accounts_;     // providers that say what is left
     std::map<std::string, std::int64_t, std::less<>> learned_; // ref → window, listed or not
     Outages outages_;
+    std::map<std::string, std::weak_ptr<Question>, std::less<>> questions_; // provider →
     Relay relay_;
     std::set<std::string, std::less<>> resumed_providers_; // under mutex_
 };

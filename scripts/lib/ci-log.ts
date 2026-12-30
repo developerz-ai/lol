@@ -30,7 +30,7 @@ const FRAME = /^#\d+ /;
 const CTEST_HEADER = 'The following tests FAILED:';
 const CTEST_ENTRY = /^\d+ - .+/;
 /** Bun's test runner: the error first, and the test it belongs to only after it. */
-const BUN_ERROR = /^error: /;
+const BUN_ERROR = /^(?:error|[A-Z]\w*Error): /;
 const BUN_DETAIL = /^(?:Expected|Received|[-+] )/;
 const BUN_FRAME = /^at .*:\d+:\d+\)?$/;
 const BUN_TEST = /^\((pass|fail|skip|todo)\) (.+?)(?: \[[\d.]+m?s\])?$/;

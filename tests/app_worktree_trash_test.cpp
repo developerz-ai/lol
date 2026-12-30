@@ -361,7 +361,7 @@ TEST_CASE("app: what is mounted into a worktree is not looked into, and nothing 
             found.insert(file.generic_string());
             return true;
         });
-        worktrees::Evidence evidence{tree, dir.path(), {}};
+        worktrees::Evidence evidence{tree, dir.path(), {}, {}, lol::app::RunCommand{}};
         if (found != std::set<std::string>{"tmp/lol/data/", "tmp/lol/x.log"} ||
             evidence.again("tmp/lol/data/")) {
             return 1;

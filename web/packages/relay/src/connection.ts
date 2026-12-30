@@ -2,6 +2,7 @@
 import {
   type Call,
   type Input,
+  type KeptKeys,
   type Millis,
   PROTOCOL,
   type Problem,
@@ -28,7 +29,8 @@ export interface ConnectionParts {
   member(uid: string): Member | undefined;
   join(identity: Identity): Promise<Member>;
   rename(member: Member, identity: Identity): void;
-  leave(member: Member): Promise<void>;
+  /** All their pages but the one that asks are closed at once. */
+  leave(member: Member, page: Page): Promise<readonly KeptKeys[]>;
   /** Somebody at this address sends what no page does. */
   noise(address: string): void;
 }
@@ -174,7 +176,11 @@ export class Connection {
       ssh: this.parts.ssh,
       after,
       renew: (token: string) => this.renew(token),
-      leave: () => this.parts.leave(member),
+      leave: async () => {
+        const kept = await this.parts.leave(member, page);
+        after(() => page.close(CLOSE_LEFT, 'left'));
+        return kept;
+      },
     };
     return calls[call](place, readInput(call, frame));
   }

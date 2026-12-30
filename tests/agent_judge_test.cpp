@@ -696,6 +696,160 @@ TEST_CASE("judge: a judge list stands in, in order, when the first fails before 
     CHECK(reqs[1].model == "judge-b");
 }
 
+TEST_CASE("judge: a request the first model breaks on is asked on, whatever the next one lacks",
+          "[agent][judge]") {
+    // Failure first: the second model's refused key was the answer, and the run ended unproven.
+    const int status = GENERATE(400, 401, 402, 404);
+    CAPTURE(status);
+    FakeProvider model;
+    std::vector<std::string> asked;
+    model.respond([&](const auto& req) -> FakeProvider::Reply {
+        asked.push_back(req.model + (req.ask_on ? " on" : ""));
+        if (req.ask_on) {
+            return say(verdict_json(true));
+        }
+        auto error = fake_error(req.model == "judge-a" ? 500 : status, "no");
+        error.only_this = req.model == "judge-a";
+        return std::unexpected(std::move(error));
+    });
+    const auto verdict = run_co(
+        [](FakeProvider& m) -> asio::awaitable<std::expected<Verdict, Failure>> {
+            Judge judge(
+                m,
+                [] { return std::vector<std::string>{"judge-a", "judge-b"}; },
+                std::string(kJudgePrompt));
+            co_return co_await judge.judge("goal", {"tests pass"}, Evidence{});
+        },
+        model);
+    REQUIRE(verdict);
+    CHECK(verdict->met);
+    CHECK(asked == std::vector<std::string>{"judge-a", "judge-b", "judge-a on"});
+}
+
+namespace {
+
+std::expected<Verdict, Failure> judged_by_two(Model& model) {
+    return run_co(
+        [](Model& m) -> asio::awaitable<std::expected<Verdict, Failure>> {
+            Judge judge(
+                m,
+                [] { return std::vector<std::string>{"judge-a", "judge-b"}; },
+                std::string(kJudgePrompt));
+            co_return co_await judge.judge("goal", {"tests pass"}, Evidence{});
+        },
+        model);
+}
+
+} // namespace
+
+TEST_CASE("judge: the judge that broke on the request is the one asked on, with its own limit",
+          "[agent][judge]") {
+    // Failure first: the first of the list was, and its refused key left the run unproven.
+    const int status = GENERATE(401, 402, 404, 503);
+    const auto [of_a, of_b] =
+        GENERATE(table<std::int64_t, std::int64_t>({{12'000, 8'000}, {4'000, 12'000}}));
+    CAPTURE(status, of_a, of_b);
+    FakeProvider model;
+    model.known_of["judge-a"].max_output = of_a;
+    model.known_of["judge-b"].max_output = of_b;
+    model.respond([&](const auto& req) -> FakeProvider::Reply {
+        if (req.ask_on && req.model == "judge-b") {
+            return say(verdict_json(true));
+        }
+        auto error = fake_error(req.model == "judge-a" ? status : 500, "no");
+        error.only_this = req.model == "judge-b";
+        return std::unexpected(std::move(error));
+    });
+    const auto verdict = judged_by_two(model);
+    const auto asked = model.requests();
+    REQUIRE(asked.size() == 3);
+    CHECK(asked[0].model == "judge-a");
+    CHECK(asked[0].max_tokens == of_a);
+    CHECK(asked[1].model == "judge-b");
+    CHECK(asked[1].max_tokens == of_b); // the first request to it too
+    CHECK(asked[2].model == "judge-b");
+    CHECK(asked[2].max_tokens == of_b);
+    REQUIRE(verdict);
+    CHECK(verdict->met);
+}
+
+TEST_CASE("judge: one that is down may be back, whatever the next one's key is", "[agent][judge]") {
+    // Failure first: a refused key ends the asking, and it was not that judge's key.
+    FakeProvider model;
+    model.respond([](const auto& req) -> FakeProvider::Reply {
+        return std::unexpected(fake_error(req.model == "judge-a" ? 503 : 401, "no"));
+    });
+    const auto verdict = judged_by_two(model);
+    REQUIRE_FALSE(verdict);
+    CHECK(verdict.error().cause == Failure::Cause::provider);
+    CHECK(verdict.error().message.contains("503"));
+    CHECK(verdict.error().message.contains("401"));
+}
+
+TEST_CASE("judge: in a list, what a person can put right counts wherever it stands",
+          "[agent][judge]") {
+    // Failure first: 401 then 404 kept the run, 404 then 401 ended it.
+    const auto [first, second] = GENERATE(
+        table<int, int>({{401, 404}, {404, 401}, {404, 402}, {500, 401}})); // 500: this one alone
+    CAPTURE(first, second);
+    FakeProvider model;
+    model.respond([&](const auto& req) -> FakeProvider::Reply {
+        auto error = fake_error(req.model == "judge-a" ? first : second, "no");
+        error.only_this = error.status == 500;
+        return std::unexpected(std::move(error));
+    });
+    const auto verdict = judged_by_two(model);
+    REQUIRE_FALSE(verdict);
+    CHECK(verdict.error().cause == Failure::Cause::human);
+    CHECK(verdict.error().message.contains(std::to_string(first)));
+    CHECK(verdict.error().message.contains(std::to_string(second)));
+}
+
+TEST_CASE("judge: a key that can be put right in this lol counts before what takes a new one",
+          "[agent][judge]") {
+    // Failure first: with the variable of the first not set, the refused key of the second was not
+    // looked at, and the user was sent to start lol again.
+    const std::string refused = GENERATE("judge-a", "judge-b");
+    CAPTURE(refused);
+    FakeProvider model;
+    model.respond([&](const auto& req) -> FakeProvider::Reply {
+        if (req.model == refused) {
+            return std::unexpected(fake_error(401, "no"));
+        }
+        return std::unexpected(lol::provider::Error{.kind = lol::provider::ErrorKind::unset,
+                                                    .message = "$KEY is not set"});
+    });
+    const auto verdict = judged_by_two(model);
+    REQUIRE_FALSE(verdict);
+    CHECK(verdict.error().cause == Failure::Cause::human);
+    CHECK(verdict.error().message.contains("$KEY is not set"));
+}
+
+TEST_CASE("judge: a key that cannot be read is a person's to put right, and the next one is asked",
+          "[agent][judge]") {
+    // Failure first: five tries for a variable that is not set, then the run was over; and the
+    // second of the list, whose key works, was never asked.
+    using lol::provider::ErrorKind;
+    const bool next_works = GENERATE(false, true);
+    // An export after its start never reaches a lol: it has to start again.
+    const auto [kind, cause] = GENERATE(table<ErrorKind, Failure::Cause>(
+        {{ErrorKind::unset, Failure::Cause::machine}, {ErrorKind::key, Failure::Cause::human}}));
+    CAPTURE(next_works, cause);
+    FakeProvider model;
+    model.respond([&](const auto& req) -> FakeProvider::Reply {
+        if (next_works && req.model == "judge-b") {
+            return say(verdict_json(true));
+        }
+        return std::unexpected(lol::provider::Error{.kind = kind, .message = "no key"});
+    });
+    const auto verdict = judged_by_two(model);
+    CHECK(verdict.has_value() == next_works);
+    if (!verdict) {
+        CHECK(verdict.error().cause == cause);
+        CHECK(verdict.error().message.contains("no key"));
+    }
+}
+
 TEST_CASE("run: a line the user typed mid-run reaches the judge, below the goal it wins over",
           "[agent][judge]") {
     Rig rig;

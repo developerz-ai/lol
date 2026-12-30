@@ -35,6 +35,12 @@ export interface Snapshot {
   readonly defaults: Defaults;
 }
 
+/** A server that could not be told that its member has left the relay, and how one signs in there. */
+export interface KeptKeys extends Pick<Box, 'name' | 'host' | 'port' | 'user'> {
+  /** Lines of its `authorized_keys`: whoever may sign in there takes them out. */
+  readonly keys: readonly string[];
+}
+
 /** Each request: what the page sends, and what the relay answers. */
 export interface Calls {
   /** The first frame of every connection. `password` joins; `notify` lets the relay send pushes. */
@@ -49,8 +55,11 @@ export interface Calls {
   };
   /** A fresh hub token before the old one runs out. */
   renew: { in: { readonly token: string }; out: null };
-  /** Leaves the relay: its boxes, keys and providers here are deleted. */
-  leave: { in: Record<never, never>; out: null };
+  /**
+   * Leaves the relay: its boxes, keys and providers here are deleted, and its keys taken off the
+   * boxes. The answer has those that may let one of them in still; an older relay says `null`.
+   */
+  leave: { in: Record<never, never>; out: readonly KeptKeys[] | null };
 
   'box.add': {
     in: {
@@ -277,6 +286,11 @@ export interface Calls {
   /** The member's own private key, in place of the relay's. */
   'key.set': { in: { readonly privateKey: string; readonly passphrase?: string }; out: SshKey };
   'key.make': { in: Record<never, never>; out: SshKey };
+  /**
+   * Drops the key before it, which is kept for each box with an `oldKeyUntil`: `box` pushes say that
+   * none has it any more. An older relay does not know this call, and keeps none.
+   */
+  'key.forget': { in: Record<never, never>; out: null };
 }
 
 export type Call = keyof Calls;

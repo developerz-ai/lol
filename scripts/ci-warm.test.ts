@@ -24,7 +24,7 @@ const commits = 'repos/o/r/pulls/7/commits?per_page=100';
 const artifacts = (...names: string[]) => ({
   artifacts: names.map((name) => ({ name, expired: false })),
 });
-const ccaches = ['gcc-14-1', 'gcc-14-2', 'clang-19', 'tsan', 'macos-1', 'macos-2'];
+const ccaches = ['gcc-14-1', 'gcc-14-2', 'clang-19-1', 'clang-19-2', 'tsan', 'macos-1', 'macos-2'];
 
 interface World {
   readonly changed?: readonly string[];
@@ -128,7 +128,8 @@ describe("main's caches after a merge", () => {
     expect(names(p.carry)).toEqual([
       'gcc-14-1@11',
       'gcc-14-2@11',
-      'clang-19@11',
+      'clang-19-1@11',
+      'clang-19-2@11',
       'tsan@12',
       'macos-1@11',
       'macos-2@11',
@@ -192,7 +193,7 @@ describe("main's caches after a merge", () => {
       expect({ f, build: p.build, carried: p.carry.length }).toEqual({
         f,
         build: true,
-        carried: 7,
+        carried: ccaches.length + 1,
       });
     }
   });

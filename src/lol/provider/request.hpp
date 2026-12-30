@@ -34,6 +34,13 @@ struct Request {
     Messages messages{}; // shared with the history they come from, never copied
     std::vector<ToolDef> tools{};
     std::int64_t max_tokens = 16384;
+    // A step of an agent's own work: where the user chose a level above `high`, its reply may take
+    // more than max_tokens (docs/idea/15 § 11).
+    bool long_reply = false;
+    // How much more, for the model asked for: the hub says it, 0 = no more. Whoever stands in for
+    // that model gets max_tokens, and so does it when it is sent a lower level than the user chose,
+    // or once its provider refused the longer reply.
+    std::int64_t longest_reply = 0;
     Reasoning reasoning = Reasoning::off;
     // The model list says this model can think: then `off` has to be said (left out, most think at
     // their dearest level). False: unknown or it cannot, and no reasoning parameter is sent for
@@ -48,6 +55,13 @@ struct Request {
     // False: a provider that is down ends the call after the quick tries, for a caller that has
     // another model to turn to (an automatic pick, which main replaces; docs/idea/15 § 2).
     bool wait_out_outages = true;
+    // The provider has broken on this request, or on what it was changed from, since then
+    // (Error::broken_since).
+    std::optional<std::chrono::system_clock::time_point> broken_since{};
+    // Nothing is left to change about it, and the run ends with it. A provider that is ill may
+    // refuse the long requests alone for a while: it is asked on, half an hour from the first
+    // failure.
+    bool ask_on = false;
     // How long it waits for a quota that is used up; unset: until it is back. A subagent's: main
     // sits and waits for it, and can give its work to another model.
     std::optional<std::chrono::minutes> longest_park{};

@@ -140,6 +140,9 @@ TEST_CASE("ui pulse: rendered block", "[ui]") {
 
     PulseSnapshot none; // no PR opened: no count of them
     CHECK_FALSE(test::joined(render_pulse(p, none, totals, "21:40", 100, Style{})).contains("PR"));
+    auto days = sample();
+    days.elapsed = std::chrono::minutes{148};
+    CHECK(test::joined(render_pulse(p, days, totals, "21:40", 100, Style{})).contains("2h28m in"));
 }
 
 TEST_CASE("ui pulse: ETA numbers of any length, never an overflow", "[ui]") {

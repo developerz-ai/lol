@@ -1,6 +1,6 @@
 // The deck's one store: all relays behind one interface (`types.ts`).
 
-import type { Box, Me, Problem, Sample, Session, Vitals } from '@web/protocol';
+import type { Box, KeptKeys, Me, Problem, Sample, Session, Vitals } from '@web/protocol';
 import { createMemo, createRoot } from 'solid-js';
 import { needsYou } from '../parts/state';
 import type { Host } from './browser';
@@ -51,6 +51,7 @@ export const createDeck = (input: DeckInput): Deck & { stop(): void } =>
     const me = createCell<Me | undefined>(undefined);
     const ready = createCell(false);
     const relays = createCell<readonly Relay[]>([]);
+    const keysLeft = createCell<readonly KeptKeys[]>([]);
     const now = createCell(host.now());
     let all: readonly Relay[] = [];
     let who: Me | undefined;
@@ -141,14 +142,20 @@ export const createDeck = (input: DeckInput): Deck & { stop(): void } =>
       me.write(kept.me);
       setAll(kept.relays.map((relay) => make(relay, kept)));
     }
+    /** Left here. The hub names them until it has heard of it. */
+    const left = new Set<string>();
     /** Calls off the next try of a hub that did not answer; `undefined` while none waits. */
     let hubLater: (() => void) | undefined;
     const begin = async (): Promise<void> => {
       hubLater?.();
       hubLater = undefined;
+      const asked = all;
       try {
         const start = await hub.start();
         if (stopped) return;
+        // Somebody joined, renamed or left a relay meanwhile: this answer is from before that.
+        if (all !== asked) return await begin();
+        const listed = start.relays.filter(({ id }) => !left.has(id));
         const mine = kept?.me.uid === start.me.uid ? kept : undefined;
         const owner = who ?? kept?.me;
         if (owner !== undefined && owner.uid !== start.me.uid) {
@@ -159,10 +166,10 @@ export const createDeck = (input: DeckInput): Deck & { stop(): void } =>
         who = start.me;
         me.write(start.me);
         for (const relay of all) {
-          if (!start.relays.some((each) => each.id === relay.id)) relay.stop();
+          if (!listed.some((each) => each.id === relay.id)) relay.stop();
         }
         setAll(
-          start.relays.map((each) => {
+          listed.map((each) => {
             const known = all.find(
               (relay) => relay.id === each.id && relay.address === each.address,
             );
@@ -299,9 +306,15 @@ export const createDeck = (input: DeckInput): Deck & { stop(): void } =>
 
     const drop = async (id: string): Promise<void> => {
       linkOf(id)?.stop();
+      left.add(id);
       setAll(all.filter((relay) => relay.id !== id));
       keepNow();
-      await hub.remove(id);
+      try {
+        await hub.remove(id);
+      } catch (error) {
+        left.delete(id);
+        throw error;
+      }
     };
 
     /**
@@ -359,14 +372,20 @@ export const createDeck = (input: DeckInput): Deck & { stop(): void } =>
       rename: async (id, name) => {
         await hub.rename(id, name);
         linkOf(id)?.rename(name);
+        // A list, though nothing on it moved: `begin` sees that its answer may have the old name.
+        setAll([...all]);
         keep();
       },
       leave: async (id) => {
-        const relay = sure(id);
+        const { connection } = sure(id);
         // One that is gone for good can still be taken off the list.
-        if (relay.connection.online) await relay.connection.call('leave', {});
+        const servers = connection.online ? await connection.call('leave', {}) : null;
+        // Before the hub is asked, which may take its time or fail.
+        if (servers?.length) keysLeft.write([...keysLeft.read(), ...servers]);
         await drop(id);
       },
+      keysLeft: keysLeft.read,
+      keysSeen: () => keysLeft.write([]),
       boxIds,
       box: (id) => tables.boxes.get(id),
       vitals: (id) => tables.vitals.get(id),

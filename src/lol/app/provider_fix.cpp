@@ -1,7 +1,6 @@
 #include "lol/app/provider_fix.hpp"
 
 #include "lol/config/env_profile.hpp"
-#include "lol/provider/endpoint.hpp"
 
 #include <format>
 #include <utility>
@@ -32,11 +31,6 @@ std::string change_url(const config::Provider& p) {
     }
     return std::format("export {}=…, or unset it",
                        anthropic ? "ANTHROPIC_BASE_URL" : "OPENAI_BASE_URL");
-}
-
-// A local server may have no key and plain http; anything else must be https.
-bool may_be_asked(const config::Provider& p) {
-    return provider::check_endpoint({.base_url = p.url}).has_value();
 }
 
 // No answer at all: the way there, before the url itself.
@@ -94,6 +88,7 @@ NoList
 no_list(const config::Provider& provider, provider::Error error, const net::ProxyConfig& proxy) {
     error.provider.clear(); // the caller names it
     error.model.clear();
+    const auto fix = std::exchange(error.fix, {}); // it goes behind the reason, not into it
     NoList out{.why = provider::describe(error), .look = {}, .change = {}, .key = false};
     if (provider::out_of_credit(error)) {
         out.key = true;
@@ -108,12 +103,14 @@ no_list(const config::Provider& provider, provider::Error error, const net::Prox
         out.change = change_key(provider);
     } else if (error.status == 408 || error.status == 429 || error.status >= 500) {
         out.look = "the provider is busy or down, not your setup: try again in a few minutes";
-    } else if (error.kind == provider::ErrorKind::transport) {
-        see_to_network(out, provider, proxy);
-    } else if (error.kind == provider::ErrorKind::config && may_be_asked(provider)) {
-        out.key = true; // it could not be read: a variable that is not set, a command that failed
+    } else if (error.kind == provider::ErrorKind::key || error.kind == provider::ErrorKind::unset) {
+        out.key = true;
         out.look = provider.key.starts_with('!') ? "run its key command in a shell to see why" : "";
         out.change = change_key(provider);
+    } else if (!fix.empty()) { // its certificate, not the network
+        out.look = fix;
+    } else if (error.kind == provider::ErrorKind::transport) {
+        see_to_network(out, provider, proxy);
     } else {
         out.change = change_url(provider);
         out.look = out.change.empty()

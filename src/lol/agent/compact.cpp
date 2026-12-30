@@ -3,6 +3,7 @@
 #include "lol/agent/commands.hpp"
 #include "lol/agent/failover.hpp"
 #include "lol/agent/history.hpp"
+#include "lol/agent/loop.hpp"
 #include "lol/agent/repeat.hpp"
 #include "lol/provider/quirks.hpp"
 #include "lol/tools/todo_list.hpp"
@@ -775,7 +776,9 @@ std::size_t verbatim_tail_start(const provider::Messages& history, std::int64_t 
 
 boost::asio::awaitable<std::expected<std::string, Failure>> Compactor::ask(
     provider::Request req, const std::vector<std::string>& models, const OnSwitch& on_switch) {
+    const auto wanted = req.max_tokens;
     for (int attempt = 0;; ++attempt) {
+        req.max_tokens = wanted;
         provider::NullSink sink; // the summary goes into the history: nobody watches it type
         auto reply = co_await stream_through(provider_, req, sink, models, nullptr, on_switch);
         if (!reply) {
@@ -854,13 +857,10 @@ Compactor::summarise(provider::Messages& history,
     if (budget == 0) {
         const auto limits = co_await provider_.limits(req.model);
         sees = limits.images == true;
-        if (limits.max_output > 0) {
-            req.max_tokens = std::min(req.max_tokens, limits.max_output);
-        }
         if (limits.window > 0) {
-            req.max_tokens = std::min(req.max_tokens, limits.window / 4);
             // A tenth spare: sizes are estimated from bytes, and this request must not overflow.
-            budget = std::max<std::int64_t>(limits.window * 9 / 10 - req.max_tokens, reserved + 1);
+            budget = std::max<std::int64_t>(
+                limits.window * 9 / 10 - reply_room(limits, req.max_tokens), reserved + 1);
         }
     }
     // As the last request sent it, which fit: neither cut nor split, or none of it is read from the

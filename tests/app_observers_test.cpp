@@ -121,6 +121,31 @@ TEST_CASE("app ledger: a run that goes on has its models from before, the cap ha
     CHECK(ledger.run_estimated());
 }
 
+TEST_CASE("app ledger: a session taken up again has its cost from before, the cap has not",
+          "[app]") {
+    Ledger ledger(10.0, {}, {});
+    ledger.resume({.tokens = 500, .cost_usd = 14.0, .estimated = true});
+    CHECK(ledger.session().tokens == 500);
+    CHECK(ledger.session().cost_usd == 14.0);
+    CHECK(ledger.session().estimated);
+    auto reply = spent("p/a", 1.0, false);
+    ledger.on_usage(reply);
+    CHECK(ledger.session().tokens == 1500);
+    CHECK(ledger.session().cost_usd == 15.0);
+    CHECK(ledger.totals().cost_usd == 1.0);
+    CHECK_FALSE(ledger.totals().estimated);
+    CHECK(ledger.left_usd() == 9.0);
+
+    // One without a price, before the stop or after it: the known part would pass for the whole.
+    ledger.resume({.tokens = 500, .cost_usd = {}});
+    CHECK_FALSE(ledger.session().cost_usd);
+    CHECK(ledger.totals().cost_usd == 1.0);
+    ledger.resume({.tokens = 500, .cost_usd = 14.0});
+    reply.cost_usd.reset();
+    ledger.on_usage(reply);
+    CHECK_FALSE(ledger.session().cost_usd);
+}
+
 namespace {
 
 struct Pipe {

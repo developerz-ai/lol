@@ -232,7 +232,10 @@ test('a file that is not what was packed is refused, by those who read tables an
     out[row + 16] = (out[row + 16] ?? 0) ^ 1;
     return out;
   };
-  const book = (file: Uint8Array) => xlsxBook(aStage('/a.xlsx', { '/a.xlsx': file }).stage);
+  const book = async (file: Uint8Array) => {
+    const { stage } = aStage('/a.xlsx', { '/a.xlsx': file });
+    return xlsxBook(stage, await openZip(stage.source));
+  };
   // The first one has the types of the others, and nobody reads that.
   expect((await book(damaged(budget(), 0))).length).toBeGreaterThan(0);
   expect(await why(book(damaged(budget(), 1)))).toBe('broken');

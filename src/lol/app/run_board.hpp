@@ -59,9 +59,9 @@ public:
         });
 
     // A new run: the last one's facts go. `command` is `goal`, `feature`, … or empty when the user
-    // typed none. `spent` is the session's total before it. One that goes on after a stop used
-    // `earlier`: its report counts that in, while view() and rows() are of what this lol sees of
-    // it. `plain`: no run but a plain line, which has no end that an ETA or a map could show.
+    // typed none. `spent` is this lol's total before it. One that goes on after a stop used
+    // `earlier`, which its report and its time count in; an agent's row has only the tokens it used
+    // since. `plain`: no run but a plain line, which has no end that an ETA or a map could show.
     void begin(std::string goal,
                std::string_view command,
                const Ledger::Totals& spent,
@@ -81,10 +81,16 @@ public:
     // The run stopped or paused: its clock stops.
     void stop();
 
-    // The running totals are the session's; everything else is this run's.
+    // For people: the tokens and cost are the session's, the time and all else the run's, in every
+    // lol that worked on them.
     // `compact_at`: the context size main compacts at, for the `ctx ↻` mark just before it.
+    [[nodiscard]] ui::RunView whole_view(const Ledger& ledger,
+                                         std::optional<std::int64_t> compact_at);
+    // For programs (`status` in --json, the link): `spent` and the time are this lol's alone.
     [[nodiscard]] ui::RunView view(const Ledger::Totals& spent,
                                    std::optional<std::int64_t> compact_at);
+    // How long this lol has worked on the run: what a pulse is due by.
+    [[nodiscard]] std::chrono::seconds elapsed() const;
     // Subagents in the order they started; with `main`, the main agent first. The action of one at
     // work is what it does now and `step` for how long: its longest call in flight, else
     // `thinking` until a reply's first word, `writing` until its last, and then what it waits for.
@@ -185,7 +191,14 @@ private:
         std::int64_t main_context = 0; // tokens main's last request carried
     };
 
-    [[nodiscard]] std::chrono::seconds elapsed_locked() const;
+    // `spent` is this lol's, `shown` what the view says was spent.
+    [[nodiscard]] ui::RunView view_locked(const Ledger::Totals& spent,
+                                          const Ledger::Totals& shown,
+                                          std::optional<std::int64_t> compact_at);
+    // What the run used, and how long it worked, in every lol. `spent` is this lol's.
+    [[nodiscard]] Ledger::Totals used_locked(const Ledger::Totals& spent) const;
+    [[nodiscard]] std::chrono::seconds worked_locked() const;
+    [[nodiscard]] std::chrono::seconds elapsed_locked() const; // in this lol
     // Until when this model is out of fuel; unset once the time has passed.
     [[nodiscard]] std::optional<std::chrono::system_clock::time_point>
     parked_locked(std::string_view model) const;

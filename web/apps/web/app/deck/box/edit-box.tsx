@@ -27,6 +27,7 @@ export function EditBox(props: { readonly box: Box; readonly onClose: () => void
   const [error, setError] = createSignal<string | undefined>(undefined);
   const [busy, setBusy] = createSignal(false);
   const save = async (): Promise<void> => {
+    if (busy()) return; // Enter is not locked as the button is
     const most = limitOf(limit());
     if (most === undefined) {
       setError(t('deck.edit.limitWrong', { most: MOST_AT_ONCE }));

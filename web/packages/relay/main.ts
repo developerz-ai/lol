@@ -15,7 +15,8 @@ import { hubVerifier } from './src/token';
 const JOIN = join(tmpdir(), 'lol-relay-join');
 const WHY = join(tmpdir(), 'lol-relay-why');
 const CONSOLE = join(tmpdir(), 'lol-relay-console', 'socket');
-const STOP_WITHIN = 5_000;
+/** Longer than the five seconds a goodbye may take, and less than the ten that Docker gives. */
+const STOP_WITHIN = 8_000;
 
 /** A fault's own words only: what was asked may hold a key. */
 const log = (line: string, thrown?: unknown): void => {

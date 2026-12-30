@@ -15,7 +15,10 @@ export interface TestLine extends Disposable {
 
 export const testLine = (
   sshd: Sshd,
-  options: LineOptions & { readonly key?: { privateKey: string; publicKey: string } } = {},
+  options: LineOptions & {
+    readonly key?: { privateKey: string; publicKey: string };
+    readonly before?: string;
+  } = {},
 ): TestLine => {
   const key = options.key ?? makeTestKey();
   if (options.key === undefined) sshd.accept.add(key.publicKey);
@@ -31,6 +34,7 @@ export const testLine = (
       port: sshd.port,
       user: 'dev',
       key: () => key,
+      before: () => options.before ?? null,
       pinned: () => test.pinned,
       pin: (hostKey) => {
         test.pinned = hostKey;

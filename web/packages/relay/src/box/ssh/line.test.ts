@@ -19,6 +19,31 @@ test('a refused key is tried once and not again', async () => {
   await expect(box.line.run('true')).rejects.toThrow('not connected');
 });
 
+test('the key before it signs in first, and the new one where that is gone', async () => {
+  await using sshd = await startSshd({ methods: ['publickey', 'password'], password: 'right' });
+  const [before, key] = [makeTestKey(), makeTestKey()];
+  using box = testLine(sshd, { before: before.privateKey, key });
+  sshd.accept.add(before.publicKey);
+  box.line.open();
+  expect(await box.next()).toBe('up key');
+  expect(sshd.logins).toEqual(['publickey ok']);
+  // For one script, to see whether the new one works, there is no other.
+  await expect(box.line.runAnew('true')).rejects.toThrow('does not accept your key');
+  expect(sshd.logins.splice(0)).toEqual(['publickey ok', 'publickey no']);
+
+  sshd.accept.clear();
+  sshd.accept.add(key.publicKey);
+  box.line.open();
+  expect(await box.next()).toBe('up key');
+  expect(sshd.logins.splice(0)).toEqual(['publickey no', 'publickey ok']);
+
+  // Nobody tries it beside a password: each one that is refused counts there.
+  sshd.accept.clear();
+  box.line.open({ password: 'wrong' });
+  expect(await box.next()).toBe('down bad_box_password refused');
+  expect(sshd.logins).toEqual(['password no']);
+});
+
 test('a wrong password costs one failure, not one per method', async () => {
   await using sshd = await startSshd({ methods: ['publickey', 'password'], password: 'right' });
   using box = testLine(sshd, { key: makeTestKey() });

@@ -5,16 +5,27 @@
 // - What a test says of speed it measures with `stopwatch()`, never with the clock alone.
 // - What asks for the parts of a file gets `new Lane(() => 0)`: how many it asks for goes by the clock.
 
+/** In milliseconds, from any beginning. */
+interface Clocks {
+  readonly wall: () => number;
+  /** What this process has worked, all its threads together. */
+  readonly own: () => number;
+}
+
+const REAL: Clocks = {
+  wall: () => performance.now(),
+  own: () => {
+    const { user, system } = process.cpuUsage();
+    return (user + system) / 1000;
+  },
+};
+
 /**
  * How long something took from here on, in milliseconds, without what other programs took of the
  * machine meanwhile: a limit on the clock alone is red when compilers run beside the test.
  * The clock or this process's own time, whichever is less: the second one counts all its threads.
  */
-export function stopwatch(): () => number {
-  const began = performance.now();
-  const used = process.cpuUsage();
-  return () => {
-    const { user, system } = process.cpuUsage(used);
-    return Math.min(performance.now() - began, (user + system) / 1000);
-  };
+export function stopwatch(clocks: Clocks = REAL): () => number {
+  const [wall, own] = [clocks.wall(), clocks.own()];
+  return () => Math.min(clocks.wall() - wall, clocks.own() - own);
 }

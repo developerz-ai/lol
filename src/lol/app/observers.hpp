@@ -74,7 +74,7 @@ private:
     std::map<std::string, Held, std::less<>> held_;
 };
 
-// Tokens and money of the session. Fed by the router (cost, known only there) and checked
+// Tokens and money of a session in this lol. Fed by the router (cost, known only there) and checked
 // against --max-cost: crossing it calls `over_budget` once (the app cancels the run, exit 3).
 class Ledger final : public provider::RouterListener {
 public:
@@ -84,6 +84,9 @@ public:
         // leaves one out would pass for the whole.
         std::optional<double> cost_usd;
         bool estimated = false; // part of it is lol's own count: a reply cut off or stopped
+
+        // Without a cost when either has tokens of an unknown price.
+        friend Totals operator+(const Totals& a, const Totals& b);
     };
 
     using OverBudget = std::function<void(double spent)>;
@@ -103,7 +106,13 @@ public:
     // `heard` gets every record from now on, with what one call cost, besides `record`.
     void tell(Record heard);
 
+    // The session is taken up again: what it used in the lols before this one.
+    void resume(Totals before);
+
+    // Of this lol alone: what --max-cost goes by, and what programs read (15-contracts § 6).
     [[nodiscard]] Totals totals() const;
+    // Of the session, in every lol that worked on it: what people are shown.
+    [[nodiscard]] Totals session() const;
 
     // A run starts: by_model() counts from here, and from what a run that goes on used `earlier`,
     // `estimated` when part of that is lol's own count (nobody knows of which model).
@@ -138,6 +147,7 @@ private:
         bool unpriced = false;
     };
 
+    Totals before_; // the session's, in earlier lols
     Totals totals_;
     std::map<std::string, PerModel> run_; // by model id
     std::size_t failovers_ = 0;           // in this run

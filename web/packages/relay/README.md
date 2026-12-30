@@ -14,13 +14,13 @@ It looks whether the ports are free, puts Docker there when there is none, start
 
 | To | Do |
 |---|---|
-| update | run the same line again. Data, password and settings stay, the old image goes |
+| update | run the same line again. Data, password and settings stay, the old image goes. To be able to go back to it, back up first |
 | set something | put it before `sh`: `curl … \| RELAY_HOST=relay.example.com sh`. It is kept for the next time; an empty value (`RELAY_NAME= sh`) clears it |
 | see the join link again | `docker exec lol-relay relay join` |
 | set somebody up from the console | `docker exec -i lol-relay relay setup <github login> < me.json`: see below |
 | change the password | `curl … \| RELAY_PASSWORD=<new> sh`. Members who are in stay in |
 | see who is in | `docker exec lol-relay relay members` |
-| take somebody out | `docker exec lol-relay relay remove <github login>`, or the `gh:…` that `relay members` shows, when two have the same login. Their keys and servers go from the relay, their page and connections close within a second, and the key the relay made for them goes from the servers it can reach. Change the password too |
+| take somebody out | `docker exec lol-relay relay remove <github login>`, or the `gh:…` that `relay members` shows, when two have the same login. Their keys and servers go from the relay, their page and connections close within a second, and the keys the relay made for them go from the servers it is connected to; its log names those that may still have one. Change the password too |
 | see why a connection is bad | `docker logs lol-relay`: a line when a server is lost, with the reason and how long it had been there, and when it is back; one when a page's connection breaks (a page that is closed is no news) |
 | back up | `docker exec lol-relay relay backup /data/copy.db`, then copy that file and `/data/secret` |
 | remove it | `curl … \| sh -s -- --uninstall`. It also closes the ports it opened in ufw; a rule that was there before stays. The data stays in the volume: `docker volume rm lol-relay` deletes it |
@@ -83,7 +83,7 @@ When a certificate is refused, `relay join` says why instead of printing a link,
 | Volume | `/data`. The relay does not chown: `fsGroup: 10001` |
 | Security | uid and gid 10001, read-only root, all capabilities dropped, no privilege escalation, as `relay.sh` starts it too. It writes `/data` and `/tmp` (an `emptyDir`) |
 | Probes | live `/healthz`, ready `/readyz` (503 from `SIGTERM` on). Neither waits for the hub |
-| Stop | at most 5 s; a grace period of 15 s is plenty. What runs on the servers goes on |
+| Stop | at most 8 s, most of it only while somebody is leaving; a grace period of 15 s is plenty. What runs on the servers goes on |
 | Secrets | `RELAY_PASSWORD` and `RELAY_SECRET` from a secret, as value or `_FILE` |
 | Proxy | WebSockets on `/ws`, no response buffering. Uploads are requests of 1 MB each. `X-Forwarded-For` set by the proxy, with the client's own address (in Kubernetes: `externalTrafficPolicy: Local`, or the PROXY protocol) |
 | Goes out to | SSH on any port, https to the hub and to the providers members name, DNS |
@@ -102,13 +102,15 @@ What one can take from the others is bounded:
 | a member | 4 files on their way, in parts of 1 MB, 8 parts read at a time |
 | a member | 20 followed sessions, 6 reads on their servers at a time, 16 MB of what sessions say about themselves (`src/box/bounds.ts`) |
 | a page | one large read of a server at a time: a part of a file, or the names under a folder, 50,000 of them or 4 MB |
-| a member | 100 servers, 50 providers, 2 model lists read at once (4 MB each), 10,000 models, 20 push messages on their way |
+| a member | 100 servers, 50 old keys that one of them has not let go of, 50 providers, 2 model lists read at once (4 MB each), 10,000 models, 20 push messages on their way |
 
 Measured in the image at 512 MB (2026-12-25), each with one member who means harm and 20 pages or 32 terminals of a server that does: 365 MB at most, and `/healthz` answers in 4 ms, at worst in 0.8 s. Idle it takes 10 MB.
 
 ## What it stores
 
-`/data/relay.db` (SQLite, WAL): members, their servers (host key, facts, the folders used last), providers, SSH key, a state per session, the first line of each task that waits. Private keys, provider keys and notify tokens are sealed with AES-256-GCM under `RELAY_SECRET`. A password for a server is used once and never stored.
+`/data/relay.db` (SQLite, WAL): members, their servers (host key, facts, the folders used last), providers, SSH key, a state per session, the first line of each task that waits. When a member's key is replaced, the one before it stays for each server that has not taken the new one, for 30 days at most while that server is away, or until the member deletes it in Settings; of a key the relay made its public half stays until the line is off that server. Private keys, provider keys and notify tokens are sealed with AES-256-GCM under `RELAY_SECRET`. A password for a server is used once and never stored.
+
+A newer relay brings the file up to date when it starts. An older image does not start on it after that (`X_LOL_STORE_TOO_NEW`): to go back, take the copy you made before.
 
 ## Work on it
 
@@ -118,10 +120,10 @@ Measured in the image at 512 MB (2026-12-25), each with one member who means har
 | `src/commands.ts`, `src/console.ts` | `relay join`, `members`, …; `relay setup`, on both ends of its socket file |
 | `src/run.ts`, `src/front/` | start order; Caddy, names and certificates |
 | `src/server.ts`, `src/connection.ts`, `src/calls.ts` | the port, one socket, what each request does |
-| `src/member.ts`, `src/pages.ts`, `src/page.ts` | what is live for a member; the bound over all their pages; what goes to one page, and what waits while it is slow |
+| `src/member.ts`, `src/keyring.ts`, `src/pages.ts`, `src/page.ts` | what is live for a member; their SSH key on the way to and off their servers; the bound over all their pages; what goes to one page, and what waits while it is slow |
 | `src/store/`, `src/secret.ts` | the tables, the seal |
 | `src/providers/`, `src/notify.ts`, `src/uploads.ts` | providers and the router sign-in, push messages, files in parts |
-| `src/box/` | everything that touches SSH; `port.ts` is the line between. `ssh/line.ts` keeps the connection, `ssh/trunk.ts` the channels on it |
+| `src/box/` | everything that touches SSH; `port.ts` is the line between. `ssh/line.ts` keeps the connection, `ssh/trunk.ts` the channels on it, `ssh/run.ts` is one script |
 | `dev/` | the same server with scripted servers behind it; the soak |
 
 ```sh

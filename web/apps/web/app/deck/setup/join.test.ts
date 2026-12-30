@@ -78,6 +78,25 @@ describeStage(
       expect(it.stage().nav.sheet()).toBeUndefined();
     });
 
+    test('Enter pressed again while it works adds nothing twice, as with the button', async () => {
+      const before = it.asked('box.add').length;
+      const usual = it.stage().usual('box.add');
+      const { promise, resolve } = Promise.withResolvers<void>();
+      it.stage().answer('box.add', async (input, relay) => {
+        await promise;
+        return usual(input, relay);
+      });
+      it.stage().nav.open({ name: 'add-box' });
+      await it.until(() => it.text('dialog').includes('Add a server'));
+      await it.fill('Servers', 'root@203.0.113.78');
+      await it.fill('Password of the server', 'once');
+      for (const _ of [1, 2]) await it.key('dialog input[type="password"]', 'Enter');
+      expect(it.asked('box.add')).toHaveLength(before + 1);
+      resolve();
+      await it.until(() => it.stage().nav.sheet() === undefined);
+      it.stage().answer('box.add', usual);
+    });
+
     test('without a relay that answers it leads to the first steps', async () => {
       for (const { id } of it.stage().deck.relays()) it.stage().setRelay(id, { state: 'lost' });
       it.stage().nav.open({ name: 'add-box' });

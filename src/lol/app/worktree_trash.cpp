@@ -346,7 +346,7 @@ std::expected<std::string, std::string> empty_trashed(const fs::path& root,
         return stays(committed.error());
     }
 
-    Evidence evidence{path, root, std::move(*committed)};
+    Evidence evidence{path, root, std::move(*committed), options, run};
     Unlinker unlinker{top->get()};
     // Every rule is asked before the first file goes: a file with two names in here (esbuild's
     // binary, in two packages) looks changed once one of them is gone.

@@ -263,8 +263,12 @@ async function record(lol: string, cols: number): Promise<Screen> {
 }
 
 if (import.meta.main) {
-  const at = process.argv.indexOf("--lol");
-  const given = at < 0 ? Bun.which("lol") : process.argv[at + 1];
+  const [flag, path] = process.argv.slice(2);
+  if (flag !== undefined && (flag !== "--lol" || !path)) {
+    console.log("bun site/record.ts [--lol <path>]   records the landing page's run (2 min): site/run.json and its pictures");
+    process.exit(flag === "-h" || flag === "--help" ? 0 : 2);
+  }
+  const given = path ?? Bun.which("lol");
   if (!given) throw new Error("no lol on PATH: pass --lol <path>");
   const lol = resolve(given); // tmux starts it in the demo's directory
   const version = run([lol, "-v"], ROOT).trim().replace(/^lol /, "");

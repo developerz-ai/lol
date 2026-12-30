@@ -103,8 +103,8 @@ const METHODS: Readonly<Record<string, (this: Element, ...given: never[]) => unk
   },
   close() {
     this.removeAttribute('open');
-    // Told afterwards, as in a browser: whoever closes it is done by then.
-    queueMicrotask(() => this.listenerFor('close')?.({ target: this }));
+    // Told in a turn of its own, as in a browser: what was done meanwhile is drawn by then.
+    setTimeout(() => this.listenerFor('close')?.({ target: this }));
   },
   append(child: never) {
     this.appendChild(child);
@@ -296,6 +296,8 @@ export const describeStage = (
       });
     };
     const type = async (selector: string, text: string): Promise<void> => {
+      // What was pressed before may load the form it is in.
+      await wait(() => mounted().find(selector) !== null);
       const field = mounted().find(selector);
       if (field === null) expect.unreachable(`no ${selector}`);
       (field as { value: string }).value = text;
@@ -310,7 +312,12 @@ export const describeStage = (
       // A label presses what it stands for; the micro-DOM leaves that to us.
       const input = target.nodeName === 'LABEL' ? target.querySelector('input') : null;
       if (input === null) {
-        mounted().fire(target, 'click', { preventDefault: () => undefined });
+        const event = { target, preventDefault: () => undefined };
+        // A click on a link rises to the frame, which follows it; the micro-DOM leaves that to us.
+        // What a component listens for comes after it: Solid hears that at the document.
+        const frame = mounted().find('main')?.parentNode;
+        if (target.nodeName === 'A' && frame) mounted().fire(frame as Element, 'click', event);
+        mounted().fire(target, 'click', event);
         submit(target);
       } else {
         input.checked = true;
@@ -318,10 +325,14 @@ export const describeStage = (
       }
       await settle();
     };
+    const idOf = (label: string): string | null | undefined =>
+      mounted()
+        .all('label[for]')
+        .findLast((each) => each.textContent.trim() === label)
+        ?.getAttribute('for');
     /** The field that is called so, the last one where several are. */
     const called = (label: string): Element => {
-      const named = mounted().all('label[for]');
-      const id = named.findLast((each) => each.textContent.trim() === label)?.getAttribute('for');
+      const id = idOf(label);
       const field = id ? mounted().find(`input[id="${id}"], textarea[id="${id}"]`) : null;
       if (field === null) expect.unreachable(`no field is called "${label}"`);
       return field;
@@ -347,12 +358,13 @@ export const describeStage = (
       },
       type,
       fill: async (label, text) => {
-        const named = mounted().all('label[for]');
-        const id = named.findLast((each) => each.textContent.trim() === label)?.getAttribute('for');
+        await wait(() => Boolean(idOf(label)));
+        const id = idOf(label);
         if (!id) expect.unreachable(`no field is called "${label}"`);
         await type(`[id="${id}"]`, text);
       },
       choose: async (label, words, typed) => {
+        await wait(() => Boolean(idOf(label)));
         const field = called(label);
         mounted().fire(field, 'click');
         if (typed !== undefined) {

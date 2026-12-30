@@ -15,7 +15,7 @@ Start a big task with `/goal`, leave, come back in two days. The run ends when a
 | a crash, a reboot, a kill, a closed terminal | keeps the run in its database | `lol -c`, or leave it to [a script](recipes.md#until-it-is-done). A task on [the web page](web.md) goes on by itself |
 | a question only you can answer | asks before its first change, takes its own pick after 60 s | nothing |
 
-`lol -c` goes on from the last finished step, with the same goal and the same list of what must be true at the end. `lol -r` lists your runs, each with how far it got. An unfinished one is kept for 14 days ([Sessions](sessions.md)).
+`lol -c` goes on from the last finished step, with the same goal and the same list of what must be true at the end. The line under the prompt goes on where it was, too: how long the run has worked and what the session has cost so far, not just since you came back. `lol -r` lists your runs, each with how far it got. An unfinished one is kept for 14 days ([Sessions](sessions.md)).
 
 Before you leave: on a server, start lol in `tmux`, so that a lost connection does not end it. And lol spends without a limit unless you set one: `lol --max-cost 50`.
 
@@ -29,6 +29,8 @@ It asks again after 15 s, 30 s, 1, 2 and 4 minutes, then every 5 minutes, and ne
 
 - **Only a provider that has worked is waited for**, so a typo in a URL doesn't look like an outage: one that answered in this lol; one whose model list lol knows, once another provider has answered; or that of an unfinished run you go on with, unless you pick another with `-m`. For any other, the run ends after the quick tries, with the host in the error. A 429, or an answer that says when to come back (`retry-after`), is waited out even then.
 - **Behind a router**, a refusal the router marks as final (every account needs a login) ends the run at once with the router's own message: no wait can cure it ([Providers](providers.md#pool-your-subscriptions-and-keys)).
+- **A provider that breaks on one request** looks the same at first, a 500 or 502 each time, but no wait helps. After about a minute and a half lol sends the same model one word. If that is answered and your request fails once more, lol asks without the newest tool output, then with the conversation summed up. If neither helps, the provider may only be ill for a while, so lol keeps asking until half an hour after the first failure, and says so: `⏸ work answers other requests, but not this one (500): lol asks again until 14:35, then the run ends`. The end reads `work/glm-5.4: 500 — …; it answers other requests, so this one alone fails`, and `lol -c -m <model>` goes on with another model.
+- **A fallback with a problem of its own** (a refused key, no credit, an unknown model) does not end the run: lol waits for your first model, and the line names both, with what to do about the second: `⏸ waiting for work since 23:49 (503; spare/glm-5.4: key refused (401), fix: lol connect https://spare.example/v1): goes on by itself`. Once the fallback works, it takes over.
 - **What waiting can't cure ends the run**: a refused key, a bad request, an unknown model, no credit. If the provider says when the credit is back, it is a usage limit (below).
 
 ## A usage limit
@@ -61,6 +63,6 @@ How one pull request gets merged: [Reviews and CI](reviews-and-ci.md).
 ## Leave it in a script
 `lol -p` waits the same way, without end once its provider has worked: wrap it in `timeout` when you need a bound. The waits are said on stderr, and as events with `--json` ([Scripts](scripts.md#json)). You can [look at it and add to its task](scripts.md#watch-and-steer-a-run) while it works, and [until-done.sh](recipes.md#until-it-is-done) starts it again after a crash or a reboot.
 
-One case fools it: a provider that answers one certain request with a 5xx every time looks like one that is down, so the run waits. The line that says so names the status.
+A 503 or a 529 to one certain request every time still looks like an outage, as the provider says itself that it has no room: the run waits, and the line that says so names the status.
 
 Every change to lol is tested on a run of days squeezed into minutes: outages, cut replies, a usage limit, dozens of summaries and a `kill -9`.

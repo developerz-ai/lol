@@ -60,8 +60,17 @@ test.each([
     for (const other of killed === null ? ['sudo', 'journalctl'] : []) {
       await sshd.write(`bin/${other}`, '#!/bin/sh\nexit 1\n', 0o755);
     }
-    // The disk is the last thing of a look at the machine, and the first look comes after `ready`.
-    await sshd.write('bin/stat', '#!/bin/sh\necho >>~/looked\nexec /usr/bin/stat "$@"\n', 0o755);
+    // The disk is the last thing of a look at the machine, asked with a `timeout`. The first look
+    // stands there until all of the next numbers are written: the second one comes by itself.
+    await sshd.write(
+      'bin/timeout',
+      `#!/bin/sh
+echo >>~/looked
+until [ -e ~/written ]; do sleep 0.01; done
+exec /usr/bin/timeout "$@"
+`,
+      0o755,
+    );
     await machine(sshd, 100, 100, 3, [
       ['idle one', 10, 2],
       ['kthread', 0, 0],
@@ -95,6 +104,7 @@ test.each([
       ['kthread', 0, 0],
       ['we"ird) (x', 160, 1],
     ]);
+    await sshd.write('written', '');
     pipe.send('all');
     const vitals = await got('vitals');
     expect(vitals).toMatchObject({

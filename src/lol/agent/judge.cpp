@@ -5,9 +5,12 @@
 #include "lol/agent/loop.hpp"
 #include "lol/prompt/render.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <format>
+#include <iterator>
+#include <utility>
 
 namespace lol::agent {
 
@@ -55,7 +58,7 @@ Judge::judge(std::string_view goal,
     if (!text) {
         co_return std::unexpected(Failure{.message = "judge prompt: " + text.error().message});
     }
-    auto reply = co_await answer(std::move(*text), std::move(on_switch));
+    auto reply = co_await answer(std::move(*text), std::move(on_switch), true);
     if (!reply) {
         co_return std::unexpected(std::move(reply.error()));
     }
@@ -71,11 +74,11 @@ boost::asio::awaitable<std::expected<std::string, Failure>> Judge::ask(std::stri
     if (redact_) {
         question = redact_(question);
     }
-    co_return co_await answer(std::move(question), std::move(on_switch));
+    co_return co_await answer(std::move(question), std::move(on_switch), false);
 }
 
-boost::asio::awaitable<std::expected<std::string, Failure>> Judge::answer(std::string text,
-                                                                          OnSwitch on_switch) {
+boost::asio::awaitable<std::expected<std::string, Failure>>
+Judge::answer(std::string text, OnSwitch on_switch, bool ask_on) {
     provider::Request req;
     auto models = model_();
     req.model = models.empty() ? std::string{} : models.front();
@@ -83,16 +86,33 @@ boost::asio::awaitable<std::expected<std::string, Failure>> Judge::answer(std::s
     req.session_secret = session_;
     req.cache = false; // one message, asked once: a cache written for it is never read
     req.messages.push_back(user_message(std::move(text)));
-    // A reasoning model thinks in them first; never more than the model gives or its window
-    // leaves, as for the compactor.
-    req.max_tokens = reply_room(co_await provider_.limits(req.model), room_);
+    req.max_tokens = room_; // a reasoning model thinks in them first
     if (plain_) {
         req.reasoning = provider::Reasoning::off;
         req.reasoning_chosen = true;
     }
     provider::NullSink sink;
-    auto reply = co_await stream_through(
-        provider_, req, sink, std::move(models), nullptr, std::move(on_switch));
+    auto reply = co_await stream_through(provider_, req, sink, models, nullptr, on_switch);
+    if (ask_on && !reply && reply.error().only_this) {
+        // The run ends without a verdict, over what may be a provider that is ill for a while. The
+        // one that broke on it is asked, which need not be the first of the list.
+        req.ask_on = true;
+        req.broken_since = reply.error().broken_since;
+        req.max_tokens = room_;
+        models = {req.model};
+        auto others = std::move(reply.error().no_help);
+        reply =
+            co_await stream_through(provider_, req, sink, std::move(models), nullptr, on_switch);
+        if (!reply) { // who failed for good still did: a person may cure that (failure_of)
+            auto& told = reply.error().no_help;
+            std::erase_if(others, [&told](const provider::Error& other) {
+                return std::ranges::any_of(told, [&other](const provider::Error& it) {
+                    return it.provider == other.provider && it.model == other.model;
+                });
+            });
+            std::ranges::move(others, std::back_inserter(told));
+        }
+    }
     if (!reply) {
         cuts_ = 0; // an outage: that one waits before it asks again
         co_return std::unexpected(failure_of(reply.error(), "judge call failed: "));

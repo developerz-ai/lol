@@ -140,5 +140,5 @@ Commands: `bun run setup`, `bun run dev`, `bun run verify`, `bunx x g <primitive
 
 Notes for web:
 
-- Stage tests: what a press opens loads first: wait with `it.until` (`apps/web/test/stage.ts`; time: `stopwatch.ts`).
-- Production rows: `lol` through the db gateway first (read-only, audited): the `db-gateway` MCP server (set `DB_GATEWAY_URL`; SSO), or the `db_*` tools in a developerz.ai run. Name the columns: `SELECT *` is refused. Direct access, read only, while it is down.
+- Stage tests: what a press opens loads first: wait with `it.until` (`apps/web/test/stage.ts`; time: `stopwatch.ts`). Races: `SHAKE=7`, `shake.ts`.
+- Production rows: `lol` through the db gateway first (read-only, audited): the `db-gateway` MCP server (`DB_GATEWAY_URL`; SSO), or `db_*` in a developerz.ai run. Name the columns: no `SELECT *`. Directly, read only, while it is down.

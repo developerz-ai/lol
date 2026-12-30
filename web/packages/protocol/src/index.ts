@@ -52,6 +52,7 @@ export type {
   Call,
   Calls,
   Input,
+  KeptKeys,
   KnownCode,
   Output,
   Push,

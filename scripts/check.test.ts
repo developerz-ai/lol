@@ -3,7 +3,7 @@
 
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
 import { cpSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { availableParallelism, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { type Ctx, clangNote, full, type Stage, scoped, stagesFrom, syntaxOnly } from './check';
 import { installGcc } from './gcc-syntax';
@@ -14,6 +14,7 @@ import { fakeRunner, type Handler } from './lib/fake-runner';
 import { Git } from './lib/git';
 import { Steps, timeLimited } from './lib/log';
 import { PINNED_TOOLS, storedPath, type ToolName } from './lib/pinned-tools';
+import { waitingJobs } from './lib/toolchain';
 
 const repo = join(import.meta.dir, '..');
 const logs = mkdtempSync(join(tmpdir(), 'lol-check-test-'));
@@ -363,6 +364,17 @@ describe('full', () => {
       'cmake --build --preset asan -- -k 0',
       'ctest --preset asan -j 1 -E ^e2e/ -LE ^nightly$ --no-tests=error',
       'ctest --preset asan -j 1 -R ^e2e/ -E _NOT_BUILT$ --no-tests=error',
+    ]);
+  });
+
+  test('the end-to-end suite and TSan run more cases at once than cores, the unit tests do not', async () => {
+    const { lines } = await stepsOf(['asan', 'e2e', 'tsan'], { LOL_JOBS: '' });
+    const cores = availableParallelism();
+    const waiting = waitingJobs({}, cores);
+    expect(lines.filter((l) => l.startsWith('ctest')).map((l) => /-j \d+/.exec(l)?.[0])).toEqual([
+      `-j ${cores}`,
+      `-j ${waiting}`,
+      `-j ${waiting}`,
     ]);
   });
 

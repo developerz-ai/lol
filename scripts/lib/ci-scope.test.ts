@@ -36,7 +36,7 @@ const running = (changed: readonly string[] | undefined, event?: string): string
     .map((c) => (c.leg.name.startsWith('tidy') ? `${c.leg.name}@${c.leg.shard}` : c.leg.name));
 
 /** What a code change runs; the nightly adds the legs marked so in ci.yml. */
-const every = ['gcc-14-1', 'gcc-14-2', 'clang-19', 'clang-19-e2e', 'bench', 'tsan'];
+const every = ['gcc-14-1', 'gcc-14-2', 'clang-19-1', 'clang-19-2', 'clang-19-e2e', 'bench', 'tsan'];
 const nightly = [...every.slice(0, 2), 'gcc-14-e2e', 'gcc-16', ...every.slice(2)];
 const withoutBench = every.filter((name) => name !== 'bench');
 const everyTidy = Array.from({ length: 8 }, (_, k) => `tidy-${k + 1}@${k + 1}/8`);
@@ -109,7 +109,7 @@ describe('path → legs', () => {
       expect({ f, legs: running([f, 'README.md']) }).toEqual({ f, legs: ['bench'] });
     expect(running(['bench/history.json', 'tests/net_test.cpp'])).toEqual([...every, 'tidy-1@1/1']);
     for (const f of ['bench/kernels.json', 'bench/kernels_selftest', 'bench/harness.cpp'])
-      expect({ f, legs: running([f]).slice(0, 6) }).toEqual({ f, legs: every });
+      expect({ f, legs: running([f]).slice(0, every.length) }).toEqual({ f, legs: every });
   });
 
   test('every script a build leg starts is part of the gate', () => {

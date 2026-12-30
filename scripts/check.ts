@@ -49,7 +49,15 @@ import {
   withEntryPoints,
 } from './lib/scope';
 import { shardCount, splitCtest, UNIT_BINARY } from './lib/shards';
-import { configureLine, jobs, needBun, needCxx, needTools, needVcpkg } from './lib/toolchain';
+import {
+  configureLine,
+  jobs,
+  needBun,
+  needCxx,
+  needTools,
+  needVcpkg,
+  waitingJobs,
+} from './lib/toolchain';
 import { isWeb } from './lib/web';
 import { needWeb, webChanged, webScoped, webStage } from './lib/web-stage';
 
@@ -292,7 +300,10 @@ export function clangNote(c: Ctx, cxx: string): void {
     );
 }
 
-const ctestJobs = (c: Ctx): string[] => ['-j', String(jobs(c.env, availableParallelism()))];
+const ctestJobs = (c: Ctx, count = jobs): string[] => [
+  '-j',
+  String(count(c.env, availableParallelism())),
+];
 
 /** The asan stage's tests, all but the end-to-end suite: one ctest entry per case, or with
  * LOL_TEST_SHARDS=<n> the unit cases as Catch2 shards and the rest through ctest
@@ -437,7 +448,7 @@ export async function full(c: Ctx, stages: readonly Stage[]): Promise<number> {
       c.root,
       'asan',
       'e2e tests',
-      ['ctest', '--preset', 'asan', ...ctestJobs(c), ...select],
+      ['ctest', '--preset', 'asan', ...ctestJobs(c, waitingJobs), ...select],
       { cwd: c.root, env: await holds.testEnv(), heavy: true, bareBox },
     );
   }
@@ -465,7 +476,7 @@ export async function full(c: Ctx, stages: readonly Stage[]): Promise<number> {
         'ctest',
         '--preset',
         'tsan',
-        ...ctestJobs(c),
+        ...ctestJobs(c, waitingJobs),
         ...tsanLabels(isNightly(c.env)),
         '--no-tests=error',
       ],

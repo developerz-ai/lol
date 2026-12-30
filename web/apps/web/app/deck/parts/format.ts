@@ -49,6 +49,10 @@ export const count = (locale: string, value: number): string =>
 export const decimal = (locale: string, value: number, digits = 1): string =>
   number(locale, { minimumFractionDigits: digits, maximumFractionDigits: digits }).format(value);
 
+/** `1 day`, `30 days`: for a sentence. */
+export const days = (locale: string, value: number): string =>
+  number(locale, { style: 'unit', unit: 'day', unitDisplay: 'long' }).format(value);
+
 const MINUTE = 60;
 const HOUR = 60 * MINUTE;
 const DAY = 24 * HOUR;

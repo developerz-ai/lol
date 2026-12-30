@@ -3,6 +3,7 @@ import type {
   Box,
   Defaults,
   Dir,
+  KeptKeys,
   LinkEvent,
   Me,
   Problem,
@@ -23,6 +24,10 @@ export interface SceneRelay extends HubRelay {
   readonly defaults: Defaults;
   readonly why?: Problem;
   readonly providerFailed?: { readonly url: string; readonly why: Problem };
+  /** Unset: a relay from before it kept an old key. */
+  readonly oldKeyDays?: number;
+  /** What it cannot clean up when one leaves it. */
+  readonly keeps?: readonly KeptKeys[];
 }
 
 /** What a test changes; `undefined` takes away what may be missing. */

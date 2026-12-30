@@ -40,10 +40,13 @@ export class Pages implements Iterable<Page> {
     this.open.delete(page);
   }
 
-  /** `why` is told to every page. */
-  close(code: number, why: string): void {
-    for (const page of [...this.open]) page.close(code, why);
-    this.open.clear();
+  /** `why` is told to every page but this one. */
+  close(code: number, why: string, but?: Page): void {
+    for (const page of [...this.open]) {
+      if (page === but) continue;
+      page.close(code, why);
+      this.open.delete(page);
+    }
   }
 
   /** The one that lags most of those a caller can use, if one does. */

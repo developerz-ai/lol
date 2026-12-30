@@ -549,6 +549,9 @@ bool Session::settle_probes() {
 std::expected<void, Error> Session::open_net() {
     net::ClientOptions options{};
     options.proxy = net::ProxyConfig::from_env(std::getenv); // NOLINT(concurrency-mt-unsafe)
+    options.denials_unseen = [](const std::string& why) {
+        log::warn("what is set to Never Trust in the keychain is not seen: {}", why);
+    };
     http_client_ = std::make_unique<net::HttpsClient>(std::move(options));
     transport_ = std::make_unique<provider::NetTransport>(*http_client_);
     auto cache_db = store::Db::open(paths_.db());

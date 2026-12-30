@@ -68,7 +68,8 @@ Pictures, PDFs, Word files, 3D models, video and sound open in the window, and s
 
 | A file | shows |
 |---|---|
-| `.csv` `.tsv` `.xlsx` | rows and columns; sheets are tabs. Press a cell to read and copy all of it |
+| `.csv` `.tsv` `.xlsx` `.ods` | rows and columns; sheets are tabs. Press a cell to read and copy all of it |
+| `.parquet` | the first rows, and under **Columns** each column with its type, how it is packed and how many rows the file has. A column of lists or maps, or one packed in a way the browser does not know, zstd for example, is named instead of shown |
 | `.db` `.sqlite` | the tables of a SQLite database, also the rows that stand only in its `-wal` file. When more than 16 MB were written there since SQLite last emptied it, be it one row again and again, none of it is read: the page then shows the older rows, and says so. Nothing is written |
 | `.zip` `.jar` `.whl` `.tar` `.tgz` `.gz` | the files in it; press one to look inside |
 | `.ipynb` | the notebook with its outputs. Nothing in it is run |
@@ -133,8 +134,9 @@ Your ingress must pass WebSockets on. Every setting, and what a Kubernetes deplo
 - **See the link again**: `docker exec lol-relay relay join`. Who is in: `docker exec lol-relay relay members`.
 - **A connection is bad**: `docker logs lol-relay` has a line each time a server is lost, with the reason and how long it had been there, when it is back, and when a page lost its connection.
 - **Take somebody out**: `docker exec lol-relay relay remove <github login>`, or the `gh:…` that `relay members` shows when two have the same login. Their keys and servers go from the relay at once. Change the password too, or the old link lets them back in: `curl -fsSL https://lol.developerz.ai/relay.sh | RELAY_PASSWORD=<new> sh`.
-- **Remove a server**: its menu, **Remove server**. The relay forgets it. Nothing is stopped or deleted there: tasks go on, and `tmux -L lol ls` shows them.
-- **Leave a relay**: Settings, **Leave relay**. It deletes your servers, providers and key there.
+- **Replace your SSH key**: Settings, **SSH key**, then **Make a new key** or one of your own. A connected server takes it at once and loses the old one. Where that fails (a full disk, an sshd that reads another file) the old key goes on working and the relay tries again every hour. A server that is switched off gets the new key when it is back: the relay keeps the old one for that, for 30 days at most. The page names the servers that still wait. After those days, or once you press **Delete the old key now**, such a server wants its password once, or the new key by hand. Both delete the old key on the relay, not on a server that is away: if somebody else may have it, take it out of `~/.ssh/authorized_keys` there. A key you brought yourself is taken off no server.
+- **Remove a server**: its menu, **Remove server**. The relay forgets it. Nothing is stopped or deleted there: tasks go on, and `tmux -L lol ls` shows them. The relay's key stays in `~/.ssh/authorized_keys`, in the line that ends in ` lol`, or in ` lol-relay` if you added it by hand; or it is your own key, if you brought one. Take it out there if nothing else needs it.
+- **Leave a relay**: Settings, **Leave relay**. It deletes your servers, providers and key there, and takes the key off your servers. One that is away or does not answer may keep it: the page names it with its address, and shows the key whose line to take out of `~/.ssh/authorized_keys` there. It also names one the relay never got into, as you may have put the key there yourself. If the connection is lost while you leave, the relay may show as *refused* afterwards: then all of yours is deleted there. **Leave relay** once more takes it off the list, and you look on your servers yourself for a line that ends in ` lol-relay` or ` lol`.
 - **Delete your account**: Settings, **Delete account**. The site forgets you. Your relay and your servers stay as they are.
 - **Remove the relay**: `curl -fsSL https://lol.developerz.ai/relay.sh | sh -s -- --uninstall`, and `docker volume rm lol-relay` for its data, your keys with it. What runs on your servers goes on.
 
@@ -145,7 +147,7 @@ The relay leaves no program of its own running there. To take everything away, c
 |---|---|
 | `~/.lol/web` | a folder for each task. Those closed for a week go when you close the next one |
 | the lines between `# >>> lol on the web >>>` and `# <<< lol on the web <<<` in `~/.lol/config.toml` | your providers. The file as it was before is `~/.lol/config.toml.before-web` |
-| the line that ends in ` lol` in `~/.ssh/authorized_keys` | the relay's key, when you added the server with a password |
+| the line that ends in ` lol` in `~/.ssh/authorized_keys`, or in ` lol-relay` | the relay's key: added with the server's password, or by you with the page's command |
 | the swap file, `sudo swapoff -a` first, with its line in `/etc/fstab` that names it, and `/etc/default/earlyoom` | from the Memory step |
 
 The tools, `gh`'s sign-in, `~/workspace` and lol itself stay. [Remove lol](trouble.md#remove).

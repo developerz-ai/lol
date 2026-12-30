@@ -59,6 +59,8 @@ export interface BoxEnv {
   readonly member: string;
   /** Read at each use: the member may change them. */
   key(): KeyPair;
+  /** The private key before it: tried first, `null` once the key of now has signed in there. */
+  oldKey(): string | null;
   providers(): readonly ProviderSecret[];
   defaults(): Defaults;
   /** The pinned host key, the queue, what was seen, resumes, the last clean-up: the host's own. */
@@ -74,6 +76,8 @@ export interface BoxEnv {
 
 /** What a host tells. The relay sends it to the member's pages, the latest one when they are slow. */
 export interface BoxEvents {
+  /** Connected, with a key: from here on `trust`, `prove` and `distrust` can be asked. */
+  signedIn(): void;
   /** Anything of `BoxHost.box()` but vitals alone. */
   box(box: Box): void;
   vitals(vitals: Vitals): void;
@@ -161,15 +165,22 @@ export interface BoxHost {
   setup(): void;
   /** The providers changed: write them there, now or when it is back. */
   syncProviders(): void;
-  /** Puts a new public key there with the connection it has, before the member's key changes. */
+  /** Puts a public key there with the connection it has. */
   trust(key: KeyPair): Promise<void>;
+  /** Signs in once more, with the member's key of now and no other. Throws when that does not work. */
+  prove(): Promise<void>;
   /**
    * Takes this key (the text of `SshKey.publicKey`) out of `authorized_keys` there.
    * `leaving: false`: another key of the member has taken its place. That one signs in for it and
    * has to be in the file. Else, and when it is the very same key, it refuses and nothing is removed.
-   * `leaving: true`: the member goes, and so does the key, also when it is the only one.
+   * `leaving: true`: the member goes, and so does the key, also when it is the only one. Whatever
+   * else was asked of the server is cut off for that: only `close` comes after it.
+   * One that is not connected refuses it, also when the relay was never in: its member may have
+   * put the key there by hand.
    */
   distrust(publicKey: string, how: { readonly leaving: boolean }): Promise<void>;
+  /** `BoxEnv.oldKey` is deleted: a sign-in with it that is under way ends. */
+  forgetOldKey(): void;
   githubToken(): Promise<string | null>;
 
   dirs(): Promise<readonly Dir[]>;

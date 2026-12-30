@@ -123,6 +123,7 @@ function KeyForm(props: ProviderFormProps & { readonly kind: Kind }): JSX.Elemen
   };
 
   const save = async (): Promise<void> => {
+    if (busy()) return; // Enter is not locked as the button is
     const typed = cleanKey(key());
     const at = url();
     const noKey = typed === '' && !byHand();

@@ -54,6 +54,7 @@ export function Join(props: Given): JSX.Element {
   const on = (): void =>
     nav.go(deck.boxIds().length === 0 ? { at: 'setup' } : { at: 'fleet' }, { replace: true });
   const join = async (): Promise<void> => {
+    if (busy()) return; // Enter is not locked as the button is
     setProblem(undefined);
     setBusy(true);
     try {

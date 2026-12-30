@@ -39,7 +39,7 @@ lol: done · 26s · $0.12 · 104k tok
 |---|---|
 | 0 | done: the judge accepted the report. The task is finished or the question answered, or the report says why nothing had to change |
 | 1 | stopped, the report says why |
-| 2 | setup or provider problem: no key, a refused key, wrong model name, a provider that never answered; or a wrong argument |
+| 2 | setup or provider problem: no key, a refused key, wrong model name, a provider that never answered; or a wrong argument. When it is only the judge's key, credit or certificate, the report of the work is on stdout all the same; put it right, and the command under `next:` goes on. A judge with a wrong model name, or one that never answers, ends the run with 1 |
 | 3 | `--max-cost` or `--max-turns` reached |
 | 4 | needs input: it stopped to ask, the questions are on stdout |
 | 141 | whoever read stdout went away (`lol -p … \| head -1`): the run ends quietly |
@@ -64,7 +64,7 @@ next: lol -p --resume=id:12 --max-turns 2
 $ echo $?
 3
 ```
-The `next:` line, on stderr, is the command that goes on with this run, with the same caps, also when other runs have finished in the project since. With `--json` it is `continue` in the `done` event.
+The `next:` line, on stderr, is the command that goes on with this run, with the same caps, also when other runs have finished in the project since. With `--json` it is `continue` in the `done` event, too. After exit 2 the lines before it say what is wrong (`lol: …`) and what to do (`fix: …`), with `--json` as without.
 
 ## When it needs you
 When the task needs something only you have (a key, a service, a decision the repo cannot settle), `lol -p` does not guess. It stops with exit 4 and prints what it needs:

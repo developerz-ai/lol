@@ -629,7 +629,7 @@ void ReplDesk::run(const Job& job) {
     state_reason_.clear();
     state_ = state_after(outcome);
     if (state_ == RunState::blocked) {
-        state_reason_ = outcome.blocked;
+        state_reason_ = agent::first_line(outcome.blocked);
     } else if (state_ == RunState::stopped) {
         state_reason_ = outcome.not_proven ? kNotProven : agent::first_line(outcome.report, 60);
     }
@@ -711,17 +711,28 @@ void ReplDesk::say_end(const Job& job, const Outcome& outcome) {
     }
     // The provider refused, and only a person can change that.
     const bool refused = !outcome.blocked.empty() && outcome.exit == Exit::config;
-    constexpr std::string_view kRefusedFix =
-        "fix: add credit or a working key, or /model for another one; then: go on";
+    // What net said of a certificate holds until lol starts again.
+    std::vector<std::string> cure;
+    if (refused) {
+        cure.emplace_back(
+            outcome.restart ? "fix: put that right and start lol again: lol -c goes on"
+            : outcome.not_proven // main worked, so its model is not the one to change
+                ? "fix: add credit or a working key; then: go on"
+                : "fix: add credit or a working key, or /model for another one; then: go on");
+        if (outcome.not_proven && !outcome.restart) { // the next line may look like a new request
+            cure.emplace_back(
+                "Any line you type goes on with this run; /goal <what> starts another");
+        }
+    }
     if (outcome.exit != Exit::done && report.tokens == 0 && report.changed.empty()) {
         // Nothing ran, so there is nothing to report but why. A run that is over has said it.
         if (why.empty()) {
             out_.show_all({outcome.interrupted ? "stopped" : "stopped before it started"});
-        } else if (!outcome.not_proven) {
-            out_.show_all(ui::text::wrap_line(why, width(), 2));
-            if (refused) {
-                say(std::string{kRefusedFix});
+        } else {
+            if (!outcome.not_proven) {
+                out_.show_all(ui::text::wrap_line(why, width(), 2));
             }
+            out_.show_all(cure);
         }
         return;
     }
@@ -756,7 +767,7 @@ void ReplDesk::say_end(const Job& job, const Outcome& outcome) {
         lines.push_back(clean(where));
     }
     if (refused) {
-        lines.emplace_back(kRefusedFix);
+        std::ranges::move(cure, std::back_inserter(lines));
     } else if (outcome.exit != Exit::done && !session_.over_budget() && session_.unfinished()) {
         lines.emplace_back("your next line continues it");
     }
@@ -1299,8 +1310,12 @@ void ReplDesk::usage() {
     if (lines.size() == 1) {
         lines.clear(); // the header alone: nothing ran yet
     }
-    lines.push_back(" session  " + spent_text(session_.ledger().totals()) +
-                    "  (judge, compaction and pulses included)");
+    const auto spent = session_.ledger().session();
+    lines.push_back(" session  " + spent_text(spent) + "  (judge, compaction and pulses included)");
+    if (const auto here = session_.ledger().totals(); here.tokens != spent.tokens) {
+        // Taken up again: the rows of the agents above are of this part.
+        lines.push_back(" of that  " + spent_text(here) + "  since it was opened here");
+    }
     const auto today = std::chrono::floor<std::chrono::days>(std::chrono::system_clock::now());
     const auto totals = session_.usage_since(today);
     if (!totals) {
@@ -1407,7 +1422,7 @@ void ReplDesk::status() {
     say(std::format(" {} · {} · session {}",
                     paused ? "paused" : "idle",
                     session_.model(),
-                    spent_text(session_.ledger().totals())));
+                    spent_text(session_.ledger().session())));
 }
 
 bool ReplDesk::start_pulse_locked() {
@@ -1427,8 +1442,7 @@ void ReplDesk::pulse_written(std::expected<Pulser::Written, std::string> written
     if (link_ != nullptr) {
         link_->pulse(pulse_of(pulse, state));
     }
-    const auto spent = session_.ledger().totals();
-    const auto view = board_.view(spent, std::nullopt);
+    const auto view = board_.whole_view(session_.ledger(), std::nullopt);
     auto lines = ui::render_pulse(pulse,
                                   state,
                                   {.tokens = view.tokens,
@@ -1649,7 +1663,7 @@ void ReplDesk::tick() {
         const std::scoped_lock lock(mutex_);
         begun = on_board_;
     }
-    auto view = board_.view(session_.ledger().totals(), session_.compact_at());
+    auto view = board_.whole_view(session_.ledger(), session_.compact_at());
     view.fuel = session_.fuel();
     const auto main = split_ref(session_.model());
     if (const auto set = session_.hub().effort();
@@ -1688,7 +1702,7 @@ void ReplDesk::tick() {
         show_title_locked(title_locked(view));
         tell_link_locked();
         if (running_ && !compacting_ && !pulser_.hopeless() &&
-            schedule_.due(view.elapsed, ui::fingerprint(board_.pulse_state()))) {
+            schedule_.due(board_.elapsed(), ui::fingerprint(board_.pulse_state()))) {
             (void)start_pulse_locked(); // one being written already is as good
         }
         if (woken_) {

@@ -44,6 +44,10 @@
       {
         "glob": "apps/web/dev/letters-in-place.ts",
         "why": "it measures a real xterm on a graphics card in Chrome, which no unit test has: run by hand after each new xterm; ahead.test.ts holds the numbers it found"
+      },
+      {
+        "glob": "apps/web/test/shake.ts",
+        "why": "it slows down a real page from the inside, for a browser test that is run by hand with SHAKE=<seed>; a unit test has no such page"
       }
     ]
   },

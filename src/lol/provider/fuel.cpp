@@ -184,10 +184,6 @@ std::string percent_label(double fraction) {
     return std::format("{}% left", static_cast<int>(std::lround(fraction * 100)));
 }
 
-Error fetch_error(const net::Error& e, const Endpoint& endpoint) {
-    return Error{.kind = kind_of(e.code), .message = e.message, .provider = endpoint.name};
-}
-
 Error http_error(net::Response& r, const Endpoint& endpoint) {
     return Error{.kind = ErrorKind::http,
                  .status = static_cast<int>(r.status),
@@ -711,7 +707,7 @@ read_account(Transport& transport, const Endpoint& endpoint) {
         http_get(api_url(endpoint.base_url, credit ? "/key" : "/providers"),
                  auth_headers(endpoint.dialect, endpoint.key, endpoint.bearer)));
     if (!r) {
-        co_return std::unexpected(fetch_error(r.error(), endpoint));
+        co_return std::unexpected(from_net(r.error(), endpoint.name));
     }
     if (r->status != 200) {
         co_return std::unexpected(http_error(*r, endpoint));

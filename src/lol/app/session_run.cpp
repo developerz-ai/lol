@@ -811,6 +811,10 @@ std::string Session::command_model(const std::string& named) {
     return chain->front();
 }
 
+std::string Session::scrubbed_line(std::string_view text, std::size_t max) const {
+    return std::string{agent::first_line(scrubber_->scrub(text), max)};
+}
+
 Outcome Session::run(Work work) {
     const auto began = std::chrono::system_clock::now();
     const auto at_work_since = std::chrono::steady_clock::now();
@@ -822,11 +826,12 @@ Outcome Session::run(Work work) {
     if (resumed_ && launch_.run.max_cost_usd && (earlier.tokens > 0 || before_now.older)) {
         const bool known = earlier.cost_usd && !before_now.older;
         fanout_.on_notice(
-            std::format("{} before now; --max-cost counts only what this lol spends",
+            std::format("{} before now; --max-cost counts only what this lol spends: up to {} more",
                         known ? std::format("This run cost {}{}",
                                             earlier.estimated ? "~" : "",
                                             ui::show::money(earlier.cost_usd.value_or(0)))
-                              : "Nobody knows what this run cost"));
+                              : "Nobody knows what this run cost",
+                        ui::show::money(ledger_->left_usd().value_or(0))));
     }
     if (!before_now.usage_after) {
         begin_bill(before_now);
@@ -904,6 +909,17 @@ Outcome Session::run(Work work) {
         }
         return pins;
     };
+    // Stored with the run, as main may say no more than "see above" when it goes on.
+    agent::Report reported;
+    if (!work.run.report.empty()) {
+        reported.add(work.run.report);
+        reported.stands();
+    }
+    const auto to_store = [&reported, this] {
+        constexpr std::size_t kMost = 32UZ * 1024; // as of a line of the user's (user_words.cpp)
+        return reported.kept() ? agent::middle_cut(scrubber_->scrub(reported.text()), kMost)
+                               : std::string{};
+    };
     const auto mark = [&](const std::vector<std::string>& gaps) {
         if (at_work) {
             work.run.user_work->as_of = agent::wall_clock_ns();
@@ -918,6 +934,7 @@ Outcome Session::run(Work work) {
         set_unfinished(Unfinished{.goal = std::move(pins.goal),
                                   .done_when = std::move(pins.done_when),
                                   .gaps = gaps,
+                                  .report = to_store(),
                                   .model = own_model,
                                   .plan = facts_->plan(),
                                   .judged = judged,
@@ -1273,6 +1290,7 @@ Outcome Session::run(Work work) {
            agent::Goal& g,
            agent::Observer& o,
            std::string prompt,
+           agent::Report& told,
            bool with_judge,
            RecordGate& record,
            const agent::EvidenceCollector::Start& from,
@@ -1293,6 +1311,7 @@ Outcome Session::run(Work work) {
                 .judge = *s.judge_,
                 .evidence = evidence,
                 .commands = s.commands_,
+                .report = &told,
                 .running = [&s] { return s.background_work(); },
                 .user_waits = [&s] { return s.launch_.run.headless && s.inbox_->user_waits(); },
                 .loosened = std::move(loose),
@@ -1317,6 +1336,7 @@ Outcome Session::run(Work work) {
                                                           goal,
                                                           observer,
                                                           std::move(work.prompt),
+                                                          reported,
                                                           judged,
                                                           tools,
                                                           started,
@@ -1377,8 +1397,14 @@ Outcome Session::run(Work work) {
     } else if (result.cause != Cause::other) {
         out.exit = Exit::config; // the provider's doing (01 § Exit codes)
     }
-    if (result.cause == Cause::human) {
-        out.blocked = agent::first_line(out.report);
+    const bool blocked = agent::needs_person(result.cause);
+    if (blocked) {
+        constexpr std::size_t kWhyMax = 1000; // a provider says at the end what to do about it
+        out.blocked = scrubbed_line(result.why, kWhyMax);
+        out.restart = result.cause == Cause::machine;
+    }
+    if (out.exit == Exit::config) {
+        out.why = std::move(result.why);
     }
     const bool by_esc = result.status == S::cancelled && !closing && !over_budget_;
     out.paused = by_esc && !work.plain;
@@ -1386,7 +1412,7 @@ Outcome Session::run(Work work) {
     if (out.interrupted) {
         out.report.clear(); // the screen has what main said, and nothing of it is a report
     }
-    out.not_proven = result.status == S::deferred && out.exit == Exit::stopped;
+    out.not_proven = result.status == S::deferred && out.exit != Exit::budget;
     const bool needs_input = result.status == S::asked && !over_budget_;
     if (needs_input) {
         out.exit = Exit::input;
@@ -1401,25 +1427,26 @@ Outcome Session::run(Work work) {
     }
 
     std::string status = "done";
-    if (finished || result.status == S::deferred) {
+    if (finished || (result.status == S::deferred && !blocked)) {
         if (!work.wake) {
             set_unfinished(std::nullopt);
         }
     } else {
         // A report that already says why it stopped (`stopped: --max-turns 4 reached`) is not
         // prefixed again.
-        const auto why = agent::first_line(out.report, 80);
+        const auto why = scrubbed_line(blocked ? out.blocked : out.report, 80);
         status = out.paused                     ? "paused"
                  : out.interrupted              ? "stopped: Esc"
                  : needs_input                  ? "stopped: needs input"
                  : closing                      ? "stopped: lol was closed"
                  : over_budget_                 ? "stopped: --max-cost"
-                 : why.starts_with("stopped: ") ? std::string{why}
+                 : why.starts_with("stopped: ") ? why
                                                 : std::format("stopped: {}", why);
         auto pins = pinned();
         Unfinished left{.goal = std::move(pins.goal),
                         .done_when = std::move(pins.done_when),
                         .gaps = std::move(pins.gaps),
+                        .report = to_store(),
                         .model = own_model,
                         .plan = facts_->plan(),
                         .judged = judged,
@@ -1446,6 +1473,7 @@ Outcome Session::run(Work work) {
                 left.done_when.insert(
                     left.done_when.end(), older->done_when.begin(), older->done_when.end());
                 left.gaps.insert(left.gaps.end(), older->gaps.begin(), older->gaps.end());
+                left.report = older->report;
                 left.model = left.model.empty() ? older->model : left.model;
                 left.plan = older->plan;
                 left.judged = left.judged || older->judged;

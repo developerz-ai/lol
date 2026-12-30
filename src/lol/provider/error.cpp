@@ -169,8 +169,17 @@ std::optional<std::size_t> named_image(std::string_view error_body, std::string_
 }
 
 std::string_view to_string(ErrorKind kind) {
-    static constexpr std::array<std::string_view, 8> kNames{
-        "transport", "cancelled", "http", "stream", "truncated", "config", "store", "broken"};
+    static constexpr std::array<std::string_view, 11> kNames{"transport",
+                                                             "cancelled",
+                                                             "http",
+                                                             "stream",
+                                                             "truncated",
+                                                             "config",
+                                                             "store",
+                                                             "broken",
+                                                             "certificate",
+                                                             "key",
+                                                             "unset"};
     return kNames.at(std::to_underlying(kind));
 }
 
@@ -185,6 +194,8 @@ ErrorKind kind_of(net::Code code) {
     case net::Code::closed:
     case net::Code::proxy:
         return ErrorKind::transport;
+    case net::Code::trust:
+        return ErrorKind::trust;
     case net::Code::bad_url:
     case net::Code::protocol:
     case net::Code::too_many_redirects:
@@ -193,6 +204,14 @@ ErrorKind kind_of(net::Code code) {
         return ErrorKind::broken;
     }
     return ErrorKind::broken;
+}
+
+Error from_net(const net::Error& error, std::string_view provider) {
+    const bool certificate = error.code == net::Code::tls || error.code == net::Code::trust;
+    return Error{.kind = kind_of(error.code),
+                 .message = error.message,
+                 .provider = std::string{provider},
+                 .fix = certificate ? error.fix : std::string{}};
 }
 
 namespace {
@@ -341,6 +360,9 @@ bool passes_by_itself(const Error& error) {
     case ErrorKind::config:
     case ErrorKind::store:
     case ErrorKind::broken:
+    case ErrorKind::trust:
+    case ErrorKind::key:
+    case ErrorKind::unset:
         return false;
     }
     return false;
@@ -375,7 +397,14 @@ bool over_rate_size(const Error& error) {
 }
 
 bool is_retryable(const Error& error) {
-    return !error.output_started && passes_by_itself(error);
+    return !error.output_started && !error.only_this && passes_by_itself(error);
+}
+
+bool may_be_the_request(const Error& error) {
+    return is_retryable(error) && error.status >= 500 && error.status != 503 &&
+           error.status != 529 && !gateway_verdict(error) &&
+           !net::find_header(error.headers, "retry-after") &&
+           !net::find_header(error.headers, "retry-after-ms");
 }
 
 bool is_cut_off(const Error& error) {
@@ -389,7 +418,8 @@ bool can_fail_over(const Error& error) {
     if (error.output_started) {
         return false;
     }
-    if (is_retryable(error)) {
+    if (is_retryable(error) || error.only_this || error.kind == ErrorKind::trust ||
+        error.kind == ErrorKind::key || error.kind == ErrorKind::unset) {
         return true;
     }
     if ((error.kind != ErrorKind::http && error.kind != ErrorKind::stream) ||
@@ -398,6 +428,11 @@ bool can_fail_over(const Error& error) {
     }
     return error.status == 401 || error.status == 403 || error.status == 404 ||
            out_of_credit(error);
+}
+
+bool fails_for_good(const Error& error) {
+    return can_fail_over(error) && !error.only_this && !is_retryable(error) &&
+           !refuses_content(error);
 }
 
 std::optional<GatewayVerdict> gateway_verdict(const Error& error) {
@@ -609,8 +644,20 @@ std::string describe(const Error& error) {
     if (!error.body.empty()) {
         out += std::format(" — {}", body_line(error));
     }
-    if (refused && out.ends_with('.')) { // what to do is said behind it
+    if ((refused || error.only_this) && out.ends_with('.')) { // more is said behind it
         out.pop_back();
+    }
+    if (error.only_this) {
+        out += "; it answers other requests, so this one alone fails";
+    }
+    if (!error.fix.empty()) {
+        out += std::format(" (fix: {})", error.fix);
+    }
+    for (auto other : error.no_help) {
+        if (other.fix == error.fix) {
+            other.fix.clear(); // said once
+        }
+        out += "; " + describe(other);
     }
     return out;
 }

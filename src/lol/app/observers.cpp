@@ -346,9 +346,28 @@ std::size_t Ledger::failovers() const {
     return failovers_;
 }
 
+Ledger::Totals operator+(const Ledger::Totals& a, const Ledger::Totals& b) {
+    const bool priced = (a.tokens == 0 || a.cost_usd) && (b.tokens == 0 || b.cost_usd);
+    return {.tokens = a.tokens + b.tokens,
+            .cost_usd = priced && (a.cost_usd || b.cost_usd)
+                            ? std::optional{a.cost_usd.value_or(0) + b.cost_usd.value_or(0)}
+                            : std::nullopt,
+            .estimated = a.estimated || b.estimated};
+}
+
+void Ledger::resume(Totals before) {
+    const std::scoped_lock lock(mutex_);
+    before_ = before;
+}
+
 Ledger::Totals Ledger::totals() const {
     const std::scoped_lock lock(mutex_);
     return totals_;
+}
+
+Ledger::Totals Ledger::session() const {
+    const std::scoped_lock lock(mutex_);
+    return before_ + totals_;
 }
 
 std::optional<double> Ledger::left_usd() const {

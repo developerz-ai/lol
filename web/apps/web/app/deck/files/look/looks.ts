@@ -11,7 +11,7 @@ export const ENDINGS = {
   model: 'glb gltf stl obj ply',
   film: 'mp4 m4v webm mov ogv',
   sound: 'mp3 wav ogg oga opus m4a aac flac',
-  table: 'csv tsv xlsx xlsm',
+  table: 'csv tsv xlsx xlsm ods parquet',
   notebook: 'ipynb',
   database: 'db db3 sqlite sqlite3',
   archive: 'zip jar war whl vsix tar tgz gz',

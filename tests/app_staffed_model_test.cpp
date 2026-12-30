@@ -172,6 +172,19 @@ TEST_CASE("staffed model: a pick that is gone hands over to main for the session
     CHECK(rig.model.acting("r/cheap", "worker:c") == "r/main");
 }
 
+TEST_CASE("staffed model: a pick whose certificate is ruled out goes, and it is said what to do",
+          "[app][staff]") {
+    Rig rig; // Failure first: "does not work here (certificate)", and the cure nowhere, not in the
+             // log
+    rig.hub.push(FakeProvider::Reply(
+        std::unexpected(lol::provider::Error{.kind = lol::provider::ErrorKind::trust,
+                                             .message = "set to Never Trust",
+                                             .fix = "change that in Keychain Access"})));
+    CHECK(rig.ask("r/cheap", "worker:a").has_value());
+    CHECK(rig.notices == Refs{"r/cheap does not work here (set to Never Trust, fix: change that in "
+                              "Keychain Access): r/main takes over"});
+}
+
 TEST_CASE("staffed model: a pick's provider that is down is not waited for, main's is",
           "[app][staff]") {
     Rig rig;
@@ -260,6 +273,33 @@ TEST_CASE("staffed model: the planner stops at its limit, and main goes on", "[a
     rig.model.begin_run();
     CHECK(rig.model.acting("r/smart", "plan") == "r/smart");
     CHECK(rig.denied == std::vector<bool>{true, true, false, true, true}); // main is the user's
+}
+
+TEST_CASE("staffed model: a pick dearer than main writes no longer reply than at other levels",
+          "[app][staff]") {
+    // Its limit is looked at between replies: one of 128k tokens could be more than all of it.
+    Rig rig;
+    std::vector<std::string> longer;
+    rig.hub.respond([&](const auto& r) -> FakeProvider::Reply {
+        if (r.long_reply) {
+            longer.push_back(r.model);
+        }
+        if (r.model == "r/smart") {
+            return std::unexpected(fake_error(503, "down")); // main stands in, and is main
+        }
+        return say("ok");
+    });
+    for (const auto* ref : {"r/main", "r/cheap", "r/smart"}) {
+        provider::Request request;
+        request.messages = {
+            provider::Message{.role = provider::Role::user, .parts = {provider::Text{"hi"}}}};
+        request.agent = "worker:a";
+        request.long_reply = true;
+        const auto reply = rig.ask(std::move(request), {ref});
+        CHECK(reply.has_value());
+    }
+    CHECK(rig.asked() == Refs{"r/main", "r/cheap", "r/smart", "r/main"});
+    CHECK(longer == Refs{"r/main", "r/cheap", "r/main"});
 }
 
 TEST_CASE("staffed model: --max-cost lowers the limits, and an unknown price counts as dear",
@@ -494,6 +534,133 @@ TEST_CASE("failover: a refusal from a stand-in does not reach the automatic tail
     REQUIRE_FALSE(reply.has_value());
     CHECK(provider::refuses_content(reply.error()));
     CHECK(hub.requests().size() == 1);
+}
+
+TEST_CASE("failover: who was of no use as a stand-in is not asked again as the next of the list",
+          "[app][staff]") {
+    FakeProvider hub;
+    auto first = fake_error(401, "revoked");
+    first.provider = "r";
+    first.model = "a";
+    first.no_help.push_back(fake_error(402, "pay"));
+    first.no_help[0].provider = "r";
+    first.no_help[0].model = "b";
+    hub.push(FakeProvider::Reply(std::unexpected(first)));
+    hub.push(say("ok"));
+    provider::Request request;
+    request.messages = {provider::Message{.parts = {provider::Text{"go"}}}};
+    provider::NullSink sink;
+    const auto reply = run_co(
+        [](FakeProvider& m, provider::Request& req, provider::EventSink& out)
+            -> asio::awaitable<std::expected<provider::Message, provider::Error>> {
+            co_return co_await stream_through(m, req, out, {"r/a", "r/b", "r/c"}, nullptr, {}, 3);
+        },
+        hub,
+        request,
+        sink);
+    REQUIRE(reply.has_value());
+    REQUIRE(hub.requests().size() == 2);
+    CHECK(hub.requests()[1].model == "r/c");
+}
+
+TEST_CASE("failover: what a request breaks on is not hidden by why the next model failed",
+          "[app][staff]") {
+    auto broken = fake_error(500, "oops");
+    broken.provider = "r";
+    broken.model = "a";
+    broken.only_this = true;
+    auto refusal = fake_error(403, R"({"error":{"code":"content_filter","message":"no"}})");
+    auto esc = fake_error(0, "");
+    esc.kind = provider::ErrorKind::cancelled;
+    auto cut = fake_error(0, "cut");
+    cut.output_started = true;
+    const std::vector<std::pair<provider::Error, bool>> nexts{
+        {fake_error(401, "key"), true},
+        {fake_error(402, "pay"), true},
+        {fake_error(404, "no such model"), true},
+        {fake_error(400, "bad"), true},
+        {fake_error(429, "limit"), true},
+        {refusal, false}, // decided before: it goes no further, and is said as what it is
+        {esc, false},
+        {cut, false}, // it took the request: a way on of its own
+    };
+    for (const auto& [next, hidden] : nexts) {
+        CAPTURE(next.status, next.body);
+        FakeProvider hub;
+        hub.push(FakeProvider::Reply(std::unexpected(broken)));
+        hub.push(FakeProvider::Reply(std::unexpected(next)));
+        provider::Request request;
+        request.messages = {provider::Message{.parts = {provider::Text{"go"}}}};
+        provider::NullSink sink;
+        const auto reply = run_co(
+            [](FakeProvider& m, provider::Request& req, provider::EventSink& out)
+                -> asio::awaitable<std::expected<provider::Message, provider::Error>> {
+                co_return co_await stream_through(m, req, out, {"r/a", "r/b"}, nullptr, {}, 2);
+            },
+            hub,
+            request,
+            sink);
+        REQUIRE_FALSE(reply.has_value());
+        CHECK(reply.error().only_this == hidden);
+        CHECK(hub.requests().size() == 2);
+    }
+}
+
+TEST_CASE("failover: a list that nobody answers ends as a chain does, and names whose error it is",
+          "[app][staff]") {
+    // Failure first: it was the last one's error, so a refused key hid that the first may be back.
+    const auto of = [](provider::Error error, const char* model) {
+        error.provider = "r";
+        error.model = model;
+        return error;
+    };
+    auto broken = fake_error(500, "oops");
+    broken.only_this = true;
+    const auto refusal = fake_error(403, R"({"error":{"code":"content_filter","message":"no"}})");
+
+    struct Case {
+        provider::Error a;
+        provider::Error b;
+        std::string whose;
+        std::size_t behind; // Error::no_help
+    };
+
+    const std::vector<Case> cases{
+        {fake_error(503, "down"), fake_error(401, "key"), "r/a", 1},
+        {fake_error(401, "key"), fake_error(503, "down"), "r/b", 1},
+        {fake_error(503, "down"), fake_error(429, "limit"), "r/b", 0},
+        {fake_error(401, "key"), fake_error(404, "no such model"), "r/a", 1},
+        {fake_error(401, "key"), broken, "r/b", 1},
+        {broken, fake_error(402, "pay"), "r/a", 1},
+        {broken, fake_error(400, "bad"), "r/a", 0},
+        {refusal, fake_error(401, "key"), "r/a", 0}, // it is not the key
+        {fake_error(503, "down"), fake_error(400, "bad"), "r/b", 0},
+    };
+    for (const auto& c : cases) {
+        CAPTURE(c.a.status, c.b.status, c.whose);
+        FakeProvider hub;
+        hub.push(FakeProvider::Reply(std::unexpected(of(c.a, "a"))));
+        hub.push(FakeProvider::Reply(std::unexpected(of(c.b, "b"))));
+        provider::Request request;
+        request.messages = {provider::Message{.parts = {provider::Text{"go"}}}};
+        provider::NullSink sink;
+        std::string answered;
+        const auto reply = run_co(
+            [](FakeProvider& m, provider::Request& req, provider::EventSink& out, std::string& who)
+                -> asio::awaitable<std::expected<provider::Message, provider::Error>> {
+                co_return co_await stream_through(m, req, out, {"r/a", "r/b"}, &who, {}, 2);
+            },
+            hub,
+            request,
+            sink,
+            answered);
+        REQUIRE_FALSE(reply.has_value());
+        CHECK(std::format("{}/{}", reply.error().provider, reply.error().model) == c.whose);
+        CHECK(reply.error().no_help.size() == c.behind);
+        CHECK(request.model == c.whose);
+        CHECK(answered == c.whose);
+        CHECK(hub.requests().size() == 2);
+    }
 }
 
 TEST_CASE("failover: a remembered refusal stops before the automatic tail after an outage",

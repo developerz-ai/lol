@@ -43,6 +43,9 @@ describeStage(
       await it.arrives({ at: 'settings', section: 'account' });
       await it.press('Relays and servers');
       await it.arrives({ at: 'settings', section: 'relays' });
+      // Beside each other they are one page: one step back leaves them all.
+      it.stage().nav.back();
+      await it.arrives({ at: 'settings' });
     });
 
     test('a relay gets another name; one without a name is called by its address', async () => {
@@ -208,6 +211,39 @@ describeStage(
       expect(main()).toContain('ssh-ed25519 AAAAnew lol-relay');
     });
 
+    test('a server that is away while the key is replaced is named, until the old key goes', async () => {
+      const words = async (): Promise<string> => {
+        await it.press('Make a new key');
+        const said = it.text('dialog');
+        await it.press('Keep');
+        return said;
+      };
+      // An older relay leaves such a server to its member, and says nothing of it.
+      expect(await words()).toContain('One that is offline has to get it by hand.');
+      it.stage().setRelay('home', { oldKeyDays: 30 });
+      await it.settle();
+      expect(await words()).toContain('for 30 days at most');
+      expect(it.button('Delete the old key now')).toBeUndefined();
+
+      const until = it.stage().deck.now() + 11.5 * 24 * 60 * 60_000;
+      it.stage().setBox('home/box-4', { oldKeyUntil: until });
+      it.stage().setBox('home/box-1', { oldKeyUntil: until + 9 * 24 * 60 * 60_000 });
+      await it.settle();
+      expect(main()).toContain(
+        'The new key does not sign in on box-1 and box-4 yet, so the relay keeps the old one until it does. A server that is away has 12 days left for that. Then it wants its password once.',
+      );
+      it.stage().setBox('home/box-1', { oldKeyUntil: undefined });
+      await it.settle();
+      await it.press('Delete the old key now');
+      expect(it.text('dialog')).toContain('The relay then gets into box-4 only with the password');
+      // It goes from the relay, and from no server.
+      expect(it.text('dialog')).toContain('take it out of authorized_keys there');
+      expect(it.asked('key.forget')).toEqual([]);
+      await it.press('Delete the old key now');
+      expect(it.asked('key.forget')).toEqual([{}]);
+      expect(main()).not.toContain('The new key does not sign in');
+    });
+
     test('two relays: providers and keys are of the one that is picked', async () => {
       await it.stage().deck.join({ address: 'relay-2.example.com' });
       await go('providers');
@@ -247,6 +283,14 @@ describeStage(
       await it.settle();
       await it.pick(`More for ${home()?.name}`, 'Leave relay');
       expect(it.text('dialog')).toContain('It does not answer now');
+      // Its answer to a goodbye was lost: that is done all the same, and nothing waits there.
+      const why = { code: 'not_member', message: 'Enter its password.' } as const;
+      it.stage().setRelay('home', { state: 'refused', why });
+      await it.settle();
+      expect(it.text('dialog')).toContain('does not know you');
+      expect(it.text('dialog')).not.toContain('stay stored');
+      expect(it.text('dialog')).toContain('ends in lol-relay or lol');
+      it.stage().setRelay('home', { state: 'lost', why: undefined });
       await it.press('Keep');
       it.stage().setRelay('home', { state: 'online' });
       const { refuse, refuseTo } = it.stage();
@@ -265,6 +309,49 @@ describeStage(
           .map(({ id }) => id),
       ).toEqual(['new']);
       expect(it.stage().deck.boxIds()).toEqual([]);
+      expect(it.text('dialog')).toBe('');
+    });
+
+    test('a relay that could not take its key off some servers: which, and the lines to take out of each', async () => {
+      await go('relays');
+      const line = (body: string) => `ssh-ed25519 ${body} lol`;
+      const [relay] = it.stage().deck.relays();
+      const at = (host: string, name = host, port = 22) => ({ name, host, port, user: 'dev' });
+      it.stage().setRelay(relay?.id ?? '', {
+        keeps: [
+          { ...at('203.0.113.1', 'box'), keys: [line('AAAAone')] },
+          {
+            ...at('203.0.113.2', 'box', 2222),
+            keys: [line('AAAAtwo'), line('AAAAone'), 'x; rm ~'],
+          },
+          { ...at('203.0.113.3'), keys: [line('AAAAone')] },
+          { ...at('203.0.113.4', 'zoo'), keys: ['x; rm ~', line('AAAAone'), line('AAAAtwo')] },
+        ],
+      });
+      await it.settle();
+      await it.pick(`More for ${relay?.name}`, 'Leave relay');
+      expect(it.text('dialog')).toContain('takes its key off your servers');
+      await it.press('Leave relay');
+      await it.until(() => it.text('dialog').includes('A key may be left'));
+      // Another page does not take it away; without a relay that is the one with the first steps.
+      it.stage().nav.go({ at: 'fleet' });
+      await it.arrives({ at: 'setup' });
+      const said = it.text('dialog');
+      // Each with its own keys, and those with the same ones together.
+      const [, first = '', second = ''] = said.split(/(?=box \()/);
+      expect(first).toStartWith('box (dev@203.0.113.1) and dev@203.0.113.3');
+      expect(first).toContain('ssh-ed25519 AAAAone');
+      expect(first).not.toContain('AAAAtwo');
+      expect(second).toStartWith('box (dev@203.0.113.2:2222) and zoo (dev@203.0.113.4)');
+      expect(second).toContain('ssh-ed25519 AAAAone');
+      expect(second).toContain('ssh-ed25519 AAAAtwo');
+      expect(said.split('ssh-ed25519')).toHaveLength(4);
+      // What stands behind it in the file is `lol`, or `lol-relay` when somebody added it by hand.
+      expect(said).not.toContain('lol-relay');
+      // What is no key is not handed on to be pasted anywhere.
+      expect(said).not.toContain('rm ~');
+      await it.press('Close');
+      expect(it.text('dialog')).toBe('');
     });
   },
   { globals },

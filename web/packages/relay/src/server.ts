@@ -1,5 +1,5 @@
 // The relay's one port: the WebSocket, uploads, health, and a page that says what this is.
-import type { Millis, RelayInfo } from '@web/protocol';
+import type { KeptKeys, Millis, RelayInfo } from '@web/protocol';
 import { UPLOAD_PART_BYTES } from '@web/protocol';
 import type { Ssh } from './box/port';
 import { Brake } from './brake';
@@ -7,7 +7,7 @@ import { CLOSE_LEFT, Connection, type ConnectionParts } from './connection';
 import { openConsole } from './console';
 import { Member, type MemberParts } from './member';
 import type { Notifier } from './notify';
-import { FULL } from './page';
+import { FULL, type Page } from './page';
 import { problemIn, refuse } from './problem';
 import type { Fetch } from './providers/models';
 import { type Dial, networkOf } from './reach';
@@ -40,7 +40,7 @@ export interface RelayOptions {
 
 export interface Relay {
   readonly port: number;
-  /** What is over goes: late sockets, idle uploads. */
+  /** What is over goes: late sockets, idle uploads, old keys. */
   sweep(): void;
   /** Looks whether an operator took a member out, with a command beside this process. */
   look(): void;
@@ -109,11 +109,23 @@ export const startRelay = (options: RelayOptions): Relay => {
   const invited = new Set(store.invited());
   const memberOf = (uid: string) => (invited.has(uid) ? undefined : members.get(uid));
 
+  /** Whose keys are still being taken off their servers. */
+  const goodbyes = new Set<Promise<unknown>>();
+  /** Not one who has left: who joined again since then is another one, in the same rows. */
+  const isHere = (member: Member): boolean => members.get(member.me.uid) === member;
   /** For good: the rows are deleted already. */
-  const end = async (member: Member, reason: string): Promise<void> => {
-    members.delete(member.me.uid);
-    invited.delete(member.me.uid);
-    await member.leave(CLOSE_LEFT, reason);
+  const end = async (member: Member, reason: string, asks?: Page): Promise<readonly KeptKeys[]> => {
+    if (isHere(member)) {
+      members.delete(member.me.uid);
+      invited.delete(member.me.uid);
+    }
+    const goodbye = member.leave(CLOSE_LEFT, reason, asks);
+    goodbyes.add(goodbye);
+    try {
+      return await goodbye;
+    } finally {
+      goodbyes.delete(goodbye);
+    }
   };
 
   const parts: ConnectionParts = {
@@ -146,10 +158,13 @@ export const startRelay = (options: RelayOptions): Relay => {
       store.rename(me);
       member.me = me;
     },
-    async leave(member) {
-      store.leave(member.me.uid);
-      log(`${member.me.login} left`);
-      await end(member, 'left');
+    async leave(member, page) {
+      if (isHere(member)) {
+        if (stopping) throw refuse('offline', 'The relay is restarting.');
+        store.leave(member.me.uid);
+        log(`${member.me.login} left`);
+      }
+      return end(member, 'left', page);
     },
     noise(address) {
       noise.wrong([address]);
@@ -309,6 +324,7 @@ export const startRelay = (options: RelayOptions): Relay => {
 
   const sweep = (): void => {
     for (const connection of connections) connection.sweep();
+    for (const member of members.values()) member.sweep();
     uploads.sweep();
     brake.sweep();
     noise.sweep();
@@ -333,6 +349,9 @@ export const startRelay = (options: RelayOptions): Relay => {
       ended.abort();
       setups?.stop();
       for (const timer of timers) clearInterval(timer);
+      await Promise.allSettled(goodbyes);
+      // why: a turn for the answer: whoever left hears where a key stays before their page closes.
+      await Bun.sleep(0);
       for (const connection of [...connections]) connection.close(1001, 'the relay restarts');
       await Promise.all([...members.values()].map((member) => member.close(1001, 'restart')));
       members.clear();

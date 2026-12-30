@@ -45,6 +45,9 @@ rev_parse_path(const RunCommand& run, const std::filesystem::path& dir, std::str
                                                      std::string_view a,
                                                      std::string_view b);
 
+// `path` to read from, when it is a file or leads to one: a pipe that somebody left there would be
+// waited for until another program writes into it. None: there is none, or it cannot be read.
+[[nodiscard]] tools::UniqueFd open_file(const std::filesystem::path& path);
 [[nodiscard]] std::expected<std::string, Error> read_file(const std::filesystem::path& path);
 [[nodiscard]] std::expected<std::string, Error> read_if_exists(const std::filesystem::path& path);
 // Appends `lines` to a file whose current text is `existing`, keeping what is there.
@@ -115,6 +118,9 @@ void free_name(const std::filesystem::path& root,
 // lol does the same. nullopt = somebody holds it. One that cannot be locked (NFS), or opened,
 // counts as free: the other checks still apply.
 [[nodiscard]] std::optional<tools::UniqueFd> lock_unless_live(tools::UniqueFd dir);
+
+// Has a process its working directory in `dir`, or its program? As far as this user may see.
+[[nodiscard]] bool process_inside(const std::filesystem::path& dir);
 
 // What began in `tree`, or shows in no status of it: asked right before it is moved or emptied.
 // `head` = its commit as it was looked at. nullopt = nothing.

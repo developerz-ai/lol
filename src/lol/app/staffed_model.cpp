@@ -180,6 +180,9 @@ StaffedModel::stream(const provider::Request& request, provider::EventSink& sink
     // A pick has main to turn to: its provider being down is no reason to wait.
     sent.wait_out_outages =
         !deps_.staff.picked(sent.model) || sent.model == deps_.staff.running().main;
+    // Its spending limit is looked at between replies: one that is four times as long could be more
+    // than all of it.
+    sent.long_reply = request.long_reply && !(deps_.staff.picked(sent.model) && dearer(sent.model));
     if (const auto known = refusal(sent.model, request)) {
         // What this model refused is still in the conversation: never send it the same thing again.
         co_return std::unexpected(*known);
@@ -204,11 +207,11 @@ StaffedModel::stream(const provider::Request& request, provider::EventSink& sink
         // call, the pick stays.
         if (refused) {
             say_stands_in(sent.model, reply.error());
-        } else if (!provider::is_retryable(reply.error())) {
+        } else if (const auto& why = reply.error(); !provider::is_retryable(why)) {
             give_up(sent.model,
-                    reply.error().status != 0
-                        ? std::format("HTTP {}", reply.error().status)
-                        : std::string{provider::to_string(reply.error().kind)});
+                    !why.fix.empty()  ? std::format("{}, fix: {}", why.message, why.fix)
+                    : why.status != 0 ? std::format("HTTP {}", why.status)
+                                      : std::string{provider::to_string(why.kind)});
         }
         if (mains) {
             co_return std::unexpected(*mains);
@@ -216,6 +219,7 @@ StaffedModel::stream(const provider::Request& request, provider::EventSink& sink
         sent.model = main;
         sent.deny_data_collection = false; // the user's own choice
         sent.wait_out_outages = true;
+        sent.long_reply = request.long_reply;
         reply = co_await deps_.model.stream(sent, sink);
     }
     if (!reply && provider::refuses_content(reply.error())) {

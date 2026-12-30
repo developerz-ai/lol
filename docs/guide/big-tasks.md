@@ -67,7 +67,7 @@ You can leave it alone. If you don't want to:
 | `↑` and `↓` | get back what you typed before, also in earlier sessions of this project, to edit and send again. In a text of several lines they move the cursor first; `↓` past the newest, or Esc, is your draft again |
 | Ctrl-R | search what you typed before: type a part of it, Enter takes it |
 | Esc | pause. Nothing goes to a model until your next line, which goes on with the same task: "return None instead of 0". After a plain line, Esc just stops it |
-| Ctrl-C twice, or `/exit` | leave. `lol -c` goes on later |
+| Ctrl-C twice, or `/exit` | leave. `lol -c` goes on later, and so do the clock and the cost |
 | `/goal <new task>` | drop a paused task and start another |
 | `/effort high` | have it think more from here on, or less: [how much it thinks](models-and-cost.md#how-much-it-thinks) |
 | `/status` | see how far it is. Every 10 minutes lol prints that by itself |

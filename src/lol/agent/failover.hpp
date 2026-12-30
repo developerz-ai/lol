@@ -20,12 +20,19 @@ using OnSwitch =
 
 // Sends `request` to each of `models` in turn (none: to request.model alone) and returns the first
 // answer. The next model is asked only when the last failed the way a ref's fallback chain moves
-// on for: before any output a 429, 5xx, no connection, 401/403/404 or no credit
-// (provider::can_fail_over). Refused content stops an automatic list: only the `user_chain` leading
-// entries of `models` (a chain the user named) go on to their next model for that. Else, or after
-// the last, its error. Never one that has just failed at it, standing in for the model before it.
-// The same request goes to each, never copied: only its `model` changes, left on the one that
-// answered, as is `answered`, when given. The caller keeps `request` alive until this is done.
+// on for: before any output a 429, 5xx, no connection, 401/403/404, a key that cannot be read or no
+// credit (provider::can_fail_over). Refused content stops an automatic list: only the `user_chain`
+// leading entries of `models` (a chain the user named) go on to their next model for that. Any
+// other error ends the call. Never one that has just failed at it, standing in for the model before
+// it. When nobody answers, the error is that of who may still, as in a ref's own chain
+// (docs/idea/15 § 2): the first that broke on this very request (provider::Error::only_this: the
+// caller can change it, or ask on), else the last that may be back. Those that fail for good
+// (provider::fails_for_good: a key, no credit) are behind it, in Error::no_help; when all do, the
+// first one's error comes first. The same request goes to each, never copied: only its `model` and
+// `max_tokens` change. The model is left on the one that answered or whose error it is, as is
+// `answered`, when given. `max_tokens` is what the caller wants of a reply: each model is asked for
+// as much of it as it can give (reply_room), which is left there; to call again, set it again. The
+// caller keeps `request` alive until this is done.
 [[nodiscard]] boost::asio::awaitable<std::expected<provider::Message, provider::Error>>
 stream_through(Model& model,
                provider::Request& request,

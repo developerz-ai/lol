@@ -28,10 +28,10 @@ import { SetupSteps } from './setup-steps';
 import { isUnfinished } from './steps';
 import { Vitals } from './vitals';
 
+const loadSetup = () => import('../setup/setup');
 /** Rare: the way in for a server that takes neither key nor password. */
-const LetIn = part(() => import('../setup/let-in'), 'LetIn');
-
-const EditBox = part(() => import('./edit-box'), 'EditBox');
+const LetIn = part(loadSetup, 'LetIn');
+const EditBox = part(loadSetup, 'EditBox');
 
 export function BoxPage(props: { readonly id: DeckId }): JSX.Element {
   const t = useT();
