@@ -154,6 +154,10 @@ any other: red`;
 
 const SCRIPT = 'bin/check';
 
+/** The tags of the cases the tsan stage runs; its build takes the files that hold one
+ * (cmake/test_part.cmake). */
+export const TSAN_LABELS = 'concurrency|e2e';
+
 /**
  * What the tsan stage runs, one ctest process per case (never sharded): every test tagged
  * [concurrency] and the end-to-end suite, but the [soak] case: one long run of steps the suite's
@@ -161,7 +165,7 @@ const SCRIPT = 'bin/check';
  */
 const tsanLabels = (nightly: boolean): string[] => [
   '-L',
-  'concurrency|e2e',
+  TSAN_LABELS,
   '-LE',
   nightly ? '^soak$' : '^(soak|nightly)$',
 ];

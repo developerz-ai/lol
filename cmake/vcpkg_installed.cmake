@@ -21,7 +21,11 @@ set(VCPKG_OVERLAY_TRIPLETS ${CMAKE_CURRENT_LIST_DIR}/../ci/triplets CACHE STRING
 # clang-tidy's cache go by a header's path, so one patch to one port (#171, isocline) moved every
 # header and every leg compiled all of lol anew. Under the build dir the path stays, and only what
 # includes a header that changed is compiled.
-if(DEFINED ENV{GITHUB_ACTIONS})
+#
+# Nor does a build with a toolchain file that is not vcpkg's own share one: that file may set any
+# triplet, and only inside project().
+if(DEFINED ENV{GITHUB_ACTIONS}
+   OR (CMAKE_TOOLCHAIN_FILE AND NOT CMAKE_TOOLCHAIN_FILE MATCHES "/scripts/buildsystems/vcpkg\\.cmake$"))
   set(lol_share_vcpkg OFF)
 else()
   set(lol_share_vcpkg ON)
@@ -48,10 +52,23 @@ endif()
 if(lol_cxx)
   file(REAL_PATH ${lol_cxx} lol_cxx)
 endif()
-# The triplets decide what lands in the tree; unset, vcpkg picks them from the host.
+# The triplets decide what lands in the tree; unset, vcpkg picks them from the host. It does so inside
+# project(), and caches the target's: the first configure works out the same one here, as every later
+# one finds it in the cache and would name another tree.
 cmake_host_system_information(RESULT lol_host_arch QUERY OS_PLATFORM)
+set(lol_triplet "${VCPKG_TARGET_TRIPLET}")
+if(NOT lol_triplet)
+  cmake_host_system_information(RESULT lol_triplet_os QUERY OS_NAME)
+  string(REGEX REPLACE "^(x86_64|amd64)$" "x64" lol_triplet "${lol_host_arch}")
+  string(REGEX REPLACE "^aarch64$" "arm64" lol_triplet "${lol_triplet}")
+  if(lol_triplet_os STREQUAL "macOS")
+    string(APPEND lol_triplet "-osx")
+  else()
+    string(APPEND lol_triplet "-linux")
+  endif()
+endif()
 set(lol_vcpkg_key_inputs
-  "${VCPKG_MANIFEST_FEATURES}|${lol_cxx}|${VCPKG_TARGET_TRIPLET}|${VCPKG_HOST_TRIPLET}|$ENV{VCPKG_DEFAULT_TRIPLET}|$ENV{VCPKG_DEFAULT_HOST_TRIPLET}|${lol_host_arch}|")
+  "${VCPKG_MANIFEST_FEATURES}|${lol_cxx}|${lol_triplet}|${VCPKG_HOST_TRIPLET}|$ENV{VCPKG_DEFAULT_TRIPLET}|$ENV{VCPKG_DEFAULT_HOST_TRIPLET}|${lol_host_arch}|")
 file(READ ${CMAKE_CURRENT_LIST_DIR}/../vcpkg.json lol_manifest)
 string(APPEND lol_vcpkg_key_inputs "${lol_manifest}")
 # Registries and their baselines, when the repo has a vcpkg-configuration.json.

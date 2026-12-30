@@ -168,7 +168,7 @@ The net under the key: CI's nightly, and a run by hand, restore no stored result
 | `gcc-14-1`, `gcc-14-2` | `asan` with `LOL_TEST_PART=k/2`: half of the unit tests' files each | a change that can break it |
 | `clang-19-1`, `clang-19-2` | the same with Clang | the same |
 | `clang-19-e2e` | `e2e` (the ASan build of `lol`, `lol_e2e_tests` and the fake MCP server); it reads the ccache of `clang-19-2`, which builds these too, and saves none | the same |
-| `tsan` (Clang) | `tsan`: the `[concurrency]` unit tests and the end-to-end suite | the same |
+| `tsan` (Clang) | `tsan`: the `[concurrency]` unit tests and the end-to-end suite; of `tests/*_test.cpp` it compiles only the files that hold such a case (`cmake/test_part.cmake`) | the same |
 | `tidy-1` … `tidy-8` | `tidy` with `LOL_TIDY_SHARD=k/8` (fewer for a small change) | the same; for a change to the gate one leg at least, to prove that it still lints |
 | `bench` | `bench`, then the kernel bench | the same |
 | `macos` (1, 2) | not a leg but a job: `bin/test`, the debug build and the fast tests on macOS 15, half of the files on each of two machines | whenever `gcc-14-1` runs; every other test in the nightly and a run by hand |
@@ -217,4 +217,4 @@ The net under the key: CI's nightly, and a run by hand, restore no stored result
 - No git hooks: the gate is `bin/check`, run by the agent and by CI.
 
 ## Limits
-No unity builds (anonymous-namespace helpers collide across test files, and a batch recompiles on any edit in it). include-what-you-use is not run (not packaged here; `misc-include-cleaner` is off). TSan runs only tests labelled `concurrency` or `e2e`, in CI with Clang alone, and vcpkg deps are not sanitizer-instrumented. One false alarm that follows from that, inside OpenSSL's name table, is suppressed by the names of its two functions (`tests/canary/tsan_suppressions.cpp`): a real race in those two is not reported either. An OpenSSL built with TSan would need neither, at the price of a second build of it, in CI and on every machine that runs the TSan stage.
+No unity builds (anonymous-namespace helpers collide across test files, and a batch recompiles on any edit in it). include-what-you-use is not run (not packaged here; `misc-include-cleaner` is off). TSan runs only tests labelled `concurrency` or `e2e`, in CI with Clang alone, and vcpkg deps are not sanitizer-instrumented. Two false alarms that follow from that are suppressed by the names of their functions (`tests/canary/tsan_suppressions.cpp`), one inside OpenSSL's name table and one where libstdc++ frees an exception that two threads held: a real race in those is not reported either. An OpenSSL built with TSan would need no line, at the price of a second build of it, in CI and on every machine that runs the TSan stage.

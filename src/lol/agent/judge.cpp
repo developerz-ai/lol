@@ -1,5 +1,6 @@
 #include "lol/agent/judge.hpp"
 
+#include "lol/agent/failover.hpp"
 #include "lol/agent/files.hpp"
 #include "lol/agent/history.hpp"
 #include "lol/agent/loop.hpp"

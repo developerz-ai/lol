@@ -1,7 +1,7 @@
 // `lol -w <name>` end to end: creates the worktree, runs there, reuses it; a later start moves a
 // merged, clean one to the trash and never deletes one (fixture with a bare remote). A worker's
 // setup ends with lol, however lol ends.
-#include "../support/platform.hpp" // shared with the unit tests
+#include "../support/children.hpp" // shared with the unit tests
 #include "support/fake_provider.hpp"
 #include "support/fixture_repo.hpp"
 #include "support/live_session.hpp"

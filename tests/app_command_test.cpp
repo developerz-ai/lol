@@ -2,8 +2,10 @@
 #include "lol/app/guard.hpp"
 #include "lol/app/secret_env.hpp"
 #include "lol/config/keys.hpp"
+#include "lol/os/process.hpp"
 
 #include "support/app_fakes.hpp"
+#include "support/children.hpp"
 #include "support/process_state.hpp"
 #include <sys/wait.h>
 #include <unistd.h>

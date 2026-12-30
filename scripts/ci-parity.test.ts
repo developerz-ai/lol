@@ -2,10 +2,10 @@
 // named job that grades nothing; each leg runs bin/check and nothing else builds; together the
 // legs run every bin/check stage once per compiler and every tidy shard once.
 import { describe, expect, test } from 'bun:test';
-import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { STAGES } from './check';
+import { STAGES, TSAN_LABELS } from './check';
 import { CI_SCRIPT_JOBS, planFor, RELEASE_JOBS, WORKFLOW, webPlanFor } from './ci';
 import { CI_GCC } from './gcc-syntax';
 import { LLVM_MAJOR, TIDY_MAJOR } from './lib/llvm';
@@ -149,20 +149,26 @@ describe('cmake/test_part.cmake: the tests a leg builds (LOL_TEST_PART)', () => 
   const files = readdirSync(join(root, 'tests')).filter((f) => f.endsWith('_test.cpp'));
   const script = `
 file(GLOB LOL_TEST_SOURCES "\${ROOT}/tests/*_test.cpp")
-include("\${ROOT}/cmake/test_part.cmake")
+include("${root}/cmake/test_part.cmake")
 foreach(file IN LISTS LOL_TEST_SOURCES)
   get_filename_component(name \${file} NAME)
   message(STATUS \${name})
 endforeach()
 message(STATUS "e2e \${LOL_TEST_PART_E2E}")
 `;
-  /** The files of a part, and whether the end-to-end suite is built with it; undefined: refused. */
-  function part(text: string | undefined): { files: string[]; e2e: boolean } | undefined {
+  /** The files of a part, and whether the end-to-end suite is built with it; undefined: refused.
+   * `sanitize` as the preset has it, `tree` with the tests/ it is asked about. */
+  function part(
+    text: string | undefined,
+    sanitize = '',
+    tree = root,
+  ): { files: string[]; e2e: boolean } | undefined {
     const dir = mkdtempSync(join(tmpdir(), 'lol-test-part-'));
     try {
       writeFileSync(join(dir, 'part.cmake'), script);
       const env = { ...process.env, LOL_TEST_PART: text };
-      const r = Bun.spawnSync(['cmake', `-DROOT=${root}`, '-P', join(dir, 'part.cmake')], { env });
+      const given = [`-DROOT=${tree}`, `-DLOL_SANITIZE=${sanitize}`];
+      const r = Bun.spawnSync(['cmake', ...given, '-P', join(dir, 'part.cmake')], { env });
       if (r.exitCode !== 0) return undefined;
       const lines = [...r.stdout.toString().matchAll(/^-- (.*)$/gm)].map((m) => m[1] ?? '');
       return { files: lines.slice(0, -1), e2e: lines.at(-1) === 'e2e ON' };
@@ -196,6 +202,35 @@ message(STATUS "e2e \${LOL_TEST_PART_E2E}")
     );
     for (const p of parts) expect(p?.files).toContain(setup);
     expect(parts.map((p) => p?.e2e)).toEqual(parts.map((_, i) => i === parts.length - 1));
+  });
+
+  // Failure first: TSan's leg compiled all 251 files and ran cases of 61.
+  test("TSan's build: each file with a case its stage runs, and no tag where nobody looks", () => {
+    const tag = new RegExp(`\\[(${TSAN_LABELS})\\]`);
+    const inTests = [...new Bun.Glob('**/*.{cpp,hpp}').scanSync(join(root, 'tests'))]
+      .filter((f) => !f.startsWith('e2e/')) // a program of its own, built whole
+      .filter((f) => tag.test(readFileSync(join(root, 'tests', f), 'utf8')));
+    // A tag in a header (support/x.hpp) would be in this list and in no build.
+    expect(part('1/1', 'thread')?.files).toEqual([...inTests, 'process_setup_test.cpp'].sort());
+    expect(part('1/1', 'address,undefined')?.files).toEqual(files.sort());
+  });
+
+  test("a file that gains the tag is in TSan's build, and nobody edits a list", () => {
+    const tree = mkdtempSync(join(tmpdir(), 'lol-tsan-tests-'));
+    try {
+      mkdirSync(join(tree, 'tests'));
+      const write = (name: string, tags: string): void =>
+        writeFileSync(join(tree, 'tests', name), `TEST_CASE("é; a", "${tags}") {}\n`);
+      write('process_setup_test.cpp', '');
+      write('a_test.cpp', '[net]');
+      write('b_test.cpp', '[agent][e2e]');
+      const setup = 'process_setup_test.cpp';
+      expect(part('1/1', 'thread', tree)?.files).toEqual(['b_test.cpp', setup]);
+      write('a_test.cpp', '[net][concurrency]');
+      expect(part('1/1', 'thread', tree)?.files).toEqual(['a_test.cpp', 'b_test.cpp', setup]);
+    } finally {
+      rmSync(tree, { recursive: true, force: true });
+    }
   });
 });
 

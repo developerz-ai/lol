@@ -1,7 +1,6 @@
 #pragma once
 
 #include "lol/agent/evidence.hpp"
-#include "lol/agent/failover.hpp"
 #include "lol/agent/ports.hpp"
 #include "lol/agent/verdict.hpp"
 

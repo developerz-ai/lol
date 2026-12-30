@@ -1,6 +1,5 @@
 #pragma once
 
-#include "lol/agent/failover.hpp"
 #include "lol/agent/ports.hpp"
 #include "lol/agent/pr_ledger.hpp"
 #include "lol/provider/messages.hpp"

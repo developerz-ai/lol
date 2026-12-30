@@ -2,7 +2,7 @@
 #include "lol/tools/mcp/stdio.hpp"
 #include "lol/tools/process.hpp"
 
-#include "support/platform.hpp"
+#include "support/children.hpp"
 #include "support/tools_fakes.hpp"
 #include "support/tools_mcp_fakes.hpp"
 

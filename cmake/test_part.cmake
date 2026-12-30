@@ -33,3 +33,18 @@ set(LOL_TEST_PART_E2E OFF)
 if(lol_part_k EQUAL lol_part_n)
   set(LOL_TEST_PART_E2E ON)
 endif()
+
+# TSan runs the cases tagged [concurrency] or [e2e] alone (TSAN_LABELS in scripts/check.ts), so its
+# build takes only the files that hold one, a quarter of them: the others took up to 276 s of its CI
+# leg, and not one of their cases ran. The tag in the file decides, not a list, and a file that was
+# edited is read again before the next build. scripts/ci-parity.test.ts holds that the tags are the
+# stage's and that none is in a header, where nobody would look for it here.
+if(LOL_SANITIZE MATCHES "thread")
+  set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${LOL_TEST_SOURCES})
+  foreach(file IN LISTS LOL_TEST_SOURCES)
+    file(READ ${file} text)
+    if(NOT text MATCHES "\\[(concurrency|e2e)\\]" AND NOT file MATCHES "/process_setup_test\\.cpp$")
+      list(REMOVE_ITEM LOL_TEST_SOURCES ${file})
+    endif()
+  endforeach()
+endif()

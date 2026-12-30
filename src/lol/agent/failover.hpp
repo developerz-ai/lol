@@ -3,17 +3,11 @@
 #include "lol/agent/ports.hpp"
 
 #include <cstddef>
-#include <functional>
 #include <string>
-#include <string_view>
 #include <vector>
 
 // A role's list, one call at a time (docs/idea/04 § Dynamic, decision 016).
 namespace lol::agent {
-
-// Who stood in: the model that failed, the one asked next, and why.
-using OnSwitch =
-    std::function<void(std::string_view from, std::string_view to, const provider::Error& why)>;
 
 // The notice every role's failover shows on `observer`: `▶ failover: a → b (429)`.
 [[nodiscard]] OnSwitch failover_notice(Observer& observer);

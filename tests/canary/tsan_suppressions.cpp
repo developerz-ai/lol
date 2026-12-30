@@ -18,6 +18,16 @@ extern "C" const char* __tsan_default_suppressions() { // NOLINT(bugprone-reserv
     // join every thread that hashes or uses TLS before that.
     // match_key is its memcmp, static in that file: a function of its own at the triplets' -Os
     // (ci/triplets).
+    //
+    // libstdc++, libsupc++/eh_ptr.cc: threads that hold the same exception count their references
+    // to it with atomics, and _M_release of the last one frees it. No libstdc++ we link is built
+    // with TSan, so TSan sees one thread read what it caught (system_error::code(),
+    // tools/executor.cpp) and another free it, but not the count that orders the two. Correct code
+    // of 20 lines gives the same report: two threads, an exception_ptr each, one rethrows and
+    // reads, one lets go. It also hides an exception read by who holds no reference to it, while
+    // its last holder lets go, and a race inside an exception's own destructor. ASan sees the first
+    // when it happens.
     return "race:^ossl_ht_get$\n"
-           "race:^match_key$\n";
+           "race:^match_key$\n"
+           "race:^std::__exception_ptr::exception_ptr::_M_release()$\n";
 }

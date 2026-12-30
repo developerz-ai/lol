@@ -11,10 +11,8 @@
 #include <fcntl.h>
 #include <sys/ioctl.h>
 #include <sys/types.h>
-#include <sys/wait.h>
 #include <unistd.h>
 
-#include <cerrno>
 #include <csignal>
 #include <cstddef>
 #include <filesystem>
@@ -41,8 +39,6 @@
 #include <sys/syscall.h>
 #include <utmp.h>
 #endif
-
-#include "lol/os/process.hpp"
 
 namespace lol::test {
 
@@ -254,22 +250,5 @@ inline void clear_environment() {
     ::clearenv(); // NOLINT(concurrency-mt-unsafe): the caller runs no thread
 }
 #endif
-
-// The children of `pid`, dead ones not yet reaped included.
-inline std::vector<pid_t> children_of(pid_t pid) {
-    std::vector<pid_t> out;
-    for (const auto& [child, process] : os::processes()) {
-        if (process.ppid == pid) {
-            out.push_back(child);
-        }
-    }
-    return out;
-}
-
-// Whether `pid` has ended: reaped here when it is this process's child, else gone or a zombie.
-inline bool ended(pid_t pid) {
-    const pid_t reaped = ::waitpid(pid, nullptr, WNOHANG);
-    return reaped == pid || (reaped < 0 && errno == ECHILD && !os::start_time(pid));
-}
 
 } // namespace lol::test
