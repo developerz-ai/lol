@@ -313,7 +313,8 @@ Pieces without_sign(Pieces pieces) {
 // however its lines were cut: the name of OpenSSH's format, or a DER SEQUENCE that is as long as
 // they are and has a number (PKCS#8, PKCS#1, SEC1) or a SEQUENCE (an encrypted PKCS#8) first.
 bool is_whole_key(const Pieces& pieces) {
-    constexpr std::string_view kOpenssh = "b3BlbnNzaC1rZXktdjEA"; // `openssh-key-v1` and a zero
+    // `openssh-key-v1`, a zero, and the first three bytes of how long the cipher's name is.
+    constexpr std::string_view kOpenssh = "b3BlbnNzaC1rZXktdjEAAAAA";
     constexpr std::string_view kLetters =
         "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     std::string start;
@@ -342,8 +343,9 @@ bool is_whole_key(const Pieces& pieces) {
         length = byte(2) << 8U | byte(3);
         at = 4;
     }
-    return start == kOpenssh || (byte(0) == 0x30 && (byte(at) == 0x02 || byte(at) == 0x30) &&
-                                 at + length == size * 3 / 4);
+    return (start == kOpenssh && size > start.size()) ||
+           (byte(0) == 0x30 && (byte(at) == 0x02 || byte(at) == 0x30) &&
+            at + length == size * 3 / 4);
 }
 
 // Whether letters that stand in lines one below the other are those of a key: random ones, in one
@@ -435,8 +437,9 @@ std::string unescaped(std::string_view text) {
 // What starts a comment in the languages that look the same here. One that `/*` starts ends at a
 // `*/`, any other with its line.
 using Comments = std::array<std::string_view, 3>;
-constexpr std::array<Comments, 5> kComments{{
-    {}, // also where all of the source is one
+constexpr std::array<Comments, 6> kComments{{
+    {},           // also where all of the source is one
+    {"//", "/*"}, // in Rust and Swift a `#` belongs to a string: r#"…"#
     {"//", "/*", "#"},
     {"--"},
     {";"},
@@ -459,16 +462,22 @@ std::size_t comment_end(std::string_view text, std::size_t at, const Comments& c
 constexpr std::string_view kQuotes = "\"'`"; // each opens a string and closes that one
 
 // The letters of a key that stand in the strings of a source. What joins those is outside of them:
-// a `+`, a comma, a call, blanks, a comment. `open`: the quote of the string that the text starts
-// in, 0: it starts in none. Empty: the strings have no key.
+// a `+`, a comma, a call, blanks, a comment. `open`: what ends the string that the text starts in,
+// a quote or the `)` of a raw one of C++, R"pem(…)pem"; 0: it starts in none. Empty: they have no
+// key.
 std::string in_strings(std::string_view text, char open, const Comments& comments) {
     std::string out;
     for (std::size_t i = 0; i < text.size();) {
-        if (open == '\0') {
+        if (open == '\0' && text.substr(i).starts_with("R\"")) {
+            const auto name_end = std::min(text.find_first_of("(\"", i + 2), text.size() - 1);
+            open = text[name_end] == '(' ? ')' : '"'; // or a raw one of Python
+            i = open == ')' ? name_end + 1 : i + 2;
+        } else if (open == '\0') {
             const auto next = comment_end(text, i, comments);
             open = next == i && kQuotes.contains(text[i]) ? text[i] : '\0';
             i = std::max(next, i + 1);
         } else if (text[i] == open) {
+            i = open == ')' ? std::min(text.find('"', i), text.size() - 1) : i;
             open = '\0';
             ++i;
         } else {
@@ -490,8 +499,11 @@ std::string in_strings(std::string_view text, char open, const Comments& comment
 // has is not known, nor whether the header stands in a string, too, so each way is tried: no other
 // than the right one gives a key.
 bool holds_key_in_strings(std::string_view text) {
+    if (text.find_first_of(kQuotes) == std::string_view::npos) {
+        return false; // most texts, at a tenth of the time
+    }
     return std::ranges::any_of(kComments, [text](const Comments& comments) {
-        return std::ranges::any_of(std::string_view("\"'`\0", 4), [&](char open) {
+        return std::ranges::any_of(std::string_view("\"'`)\0", 5), [&](char open) {
             return is_whole_key({in_strings(text, open, comments)});
         });
     });

@@ -984,24 +984,33 @@ TEST_CASE("scrub: a private key in the strings of a source is known, however the
         std::string joiner;
         std::string comment;
         std::string after = {}; // the comment
+        std::string end = {};   // of a string, where that is not the quote again
     };
 
     const auto language = GENERATE(values<Language>({
-        {"\"", "+", "//"},        // Java, JavaScript, C#, Go
-        {"'", "+", "#"},          // Python
-        {"`", "+", "/*", " */"},  // JavaScript
-        {"'", ".", "#"},          // PHP, Perl
-        {"\"", "..", "--"},       // Lua
-        {"\"", "<<", "//"},       // C++
-        {"'", "||", "--"},        // SQL
-        {"\"", "&", "'"},         // Visual Basic
-        {"\"", "", "//"},         // C
-        {"'", "", "#"},           // Python
-        {"\"", ",", "//"},        // an array
-        {"\"", ",", ";"},         // an assembler
-        {"'", ").append(", "//"}, // a call for each
-        {"\"", "\\", ""},         // a shell
+        {"\"", "+", "//"},                   // Java, JavaScript, C#, Go
+        {"'", "+", "#"},                     // Python
+        {"`", "+", "/*", " */"},             // JavaScript
+        {"'", ".", "#"},                     // PHP, Perl
+        {"\"", "..", "--"},                  // Lua
+        {"\"", "<<", "//"},                  // C++
+        {"'", "||", "--"},                   // SQL
+        {"\"", "&", "'"},                    // Visual Basic
+        {"\"", "", "//"},                    // C
+        {"'", "", "#"},                      // Python
+        {"\"", ",", "//"},                   // an array
+        {"\"", ",", ";"},                    // an assembler
+        {"'", ").append(", "//"},            // a call for each
+        {"\"", "\\", ""},                    // a shell
+        {"R\"pem(", "", "//", "", ")pem\""}, // the raw strings of C++, whose end has a name
+        {"u8R\"(", "", "/*", " */", ")\""},
+        {"r#\"", ",", "//", "", "\"#"}, // of Rust
+        {"#\"", "+", "//", "", "\"#"},  // of Swift
+        {"R\"", "", "#", "", "\""},     // of Python, and its long ones
+        {"rb\"\"\"", "+", "#", "", "\"\"\""},
+        {"@\"", "+", "//", "", "\""}, // of C#
     }));
+    const auto end = language.end.empty() ? language.quote : language.end;
     std::vector<lol::test::DerKey> keys;
     for (const auto& seed : lol::test::der_seeds()) {
         for (auto& key : lol::test::der_keys(seed)) {
@@ -1021,7 +1030,7 @@ TEST_CASE("scrub: a private key in the strings of a source is known, however the
                             continue;
                         }
                         const auto between =
-                            language.quote + blank + language.joiner + blank +
+                            end + blank + language.joiner + blank +
                             (commented ? " " + language.comment + " the \"web\" key, it's" +
                                              language.after
                                        : "") +
@@ -1030,10 +1039,10 @@ TEST_CASE("scrub: a private key in the strings of a source is known, however the
                         for (std::size_t at = 0; at < key.letters.size(); at += width) {
                             text += between + key.letters.substr(at, width);
                         }
-                        text += between + key.end() + language.quote;
+                        text += between + key.end() + end;
                         CAPTURE(key.kind, width, text);
                         CHECK(lol::config::scrubbed(text, nullptr) ==
-                              "k = " + language.quote + r() + language.quote);
+                              "k = " + language.quote + r() + end);
                     }
                 }
             }
@@ -1100,6 +1109,25 @@ TEST_CASE("scrub: the strings of a source that has a private key may stand in ot
         CHECK(lol::config::scrubbed("{\"k\":\"" + key.begin() + "\\n" + body + key.end() + "\"}",
                                     nullptr) == "{\"k\":\"" + r() + "\"}");
     }
+}
+
+TEST_CASE("scrub: the name of OpenSSH's format alone is no key", "[config][scrub]") {
+    // Failure first: whoever looks for one has that name between the two lines, in pieces or not.
+    const auto text = [](std::string_view letters) {
+        std::string out = "-----BEGIN OPENSSH PRIVATE"
+                          " KEY-----\n";
+        for (std::size_t at = 0; at < letters.size(); at += 8) {
+            out += std::string(letters.substr(at, 8)) + "\n";
+        }
+        return out + "-----END OPENSSH PRIVATE KEY-----";
+    };
+    const std::string name = "b3BlbnNzaC1rZXktdjEA";
+    for (const auto& letters : {name, name + "AAAA", name + "BBBBBB"}) {
+        CAPTURE(letters);
+        CHECK(lol::config::scrubbed(text(letters), nullptr)
+                  .starts_with("«the header of a private key»\nb3BlbnNz\n"));
+    }
+    CHECK(lol::config::scrubbed(text(name + "AAAABG5v"), nullptr) == r());
 }
 
 TEST_CASE("scrub: a private key that is not whole is known by its letters", "[config][scrub]") {
