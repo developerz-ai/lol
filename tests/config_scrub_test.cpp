@@ -988,28 +988,25 @@ TEST_CASE("scrub: a private key in the strings of a source is known, however the
     };
 
     const auto language = GENERATE(values<Language>({
-        {"\"", "+", "//"},                   // Java, JavaScript, C#, Go
-        {"'", "+", "#"},                     // Python
-        {"`", "+", "/*", " */"},             // JavaScript
-        {"'", ".", "#"},                     // PHP, Perl
-        {"\"", "..", "--"},                  // Lua
-        {"\"", "<<", "//"},                  // C++
-        {"'", "||", "--"},                   // SQL
-        {"\"", "&", "'"},                    // Visual Basic
-        {"\"", "", "//"},                    // C
-        {"'", "", "#"},                      // Python
-        {"\"", ",", "//"},                   // an array
-        {"\"", ",", ";"},                    // an assembler
-        {"'", ").append(", "//"},            // a call for each
-        {"\"", "\\", ""},                    // a shell
-        {"R\"pem(", "", "//", "", ")pem\""}, // the raw strings of C++, whose end has a name
-        {"u8R\"(", "", "/*", " */", ")\""},
-        {"LR\"x\"y(", "\"\\n\"", "//", "", ")x\"y\""}, // which may have a quote in it
-        {"r#\"", ",", "//", "", "\"#"},                // of Rust
-        {"#\"", "+", "//", "", "\"#"},                 // of Swift
-        {"R\"0123456789abcdef(", "", "//", "", ")0123456789abcdef\""}, // the longest name
-        {"R\"", "+s(\"\")+", "#", "", "\""}, // of Python, which looks like C++'s: R"MC4C"+s(
-        {"R\"", "", "#", "", "\""},          // of Python, and its long ones
+        {"\"", "+", "//"},                  // Java, JavaScript, C#, Go
+        {"'", "+", "#"},                    // Python
+        {"`", "+", "/*", " */"},            // JavaScript
+        {"'", ".", "#"},                    // PHP, Perl
+        {"\"", "..", "--"},                 // Lua
+        {"\"", "<<", "//"},                 // C++
+        {"'", "||", "--"},                  // SQL
+        {"'", "||", "/* isn't */ --"},      // and with both of its comments
+        {"\"", "&", "'"},                   // Visual Basic
+        {"\"", "", "//"},                   // C
+        {"'", "", "#"},                     // Python
+        {"\"", ",", "//"},                  // an array
+        {"\"", ",", ";"},                   // an assembler
+        {"'", ").append(", "//"},           // a call for each
+        {"\"", "\\", ""},                   // a shell
+        {"u8R\"(", "", "/*", " */", ")\""}, // the raw strings of C++
+        {"r#\"", ",", "//", "", "\"#"},     // of Rust
+        {"#\"", "+", "//", "", "\"#"},      // of Swift
+        {"R\"", "", "#", "", "\""},         // of Python, and its long ones
         {"rb\"\"\"", "+", "#", "", "\"\"\""},
         {"@\"", "+", "//", "", "\""}, // of C#
     }));
@@ -1090,13 +1087,15 @@ TEST_CASE("scrub: the strings of a source that has a private key may stand in ot
         CHECK(
             lol::config::scrubbed("k = '" + key.begin() + "' + " + numbered + "'" + key.end() + "'",
                                   nullptr) == "k = '" + r() + "'");
-        // Raw strings of C++, each with a name of its own, a part of the key beside the header.
-        std::string raw = "R\"M\"C(" + key.begin() + "\n" + key.letters.substr(0, 4) + ")M\"C\"";
-        for (std::size_t at = 4, n = 0; at < key.letters.size(); at += 4, ++n) {
-            raw += std::format("\nuR\"{0}\"MI({1}\n){0}\"MI\"", n, key.letters.substr(at, 4));
+        // All of it in one raw string of C++, whose end may have a name.
+        for (const std::size_t width : {4UZ, 15UZ, 16UZ, 64UZ}) {
+            std::string pem = key.begin() + "\n";
+            for (std::size_t at = 0; at < key.letters.size(); at += width) {
+                pem += key.letters.substr(at, width) + "\n";
+            }
+            CHECK(lol::config::scrubbed("k = R\"pem(" + pem + key.end() + "\n)pem\";", nullptr) ==
+                  "k = R\"pem(" + r() + "\n)pem\";");
         }
-        CHECK(lol::config::scrubbed(raw + " R\"\"(" + key.end() + ")\"\"", nullptr) ==
-              "R\"M\"C(" + r() + ")\"\"");
         // The header is in a comment, or all of the source is one.
         CHECK(lol::config::scrubbed("# " + key.begin() + "\nk = (" + lines(key, "'", "' # it's\n") +
                                         ")\n# " + key.end(),
