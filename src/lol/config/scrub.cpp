@@ -110,16 +110,27 @@ bool is_upper(char c) {
 
 // The lines of a key's body are no shorter than this, but for the last one.
 constexpr std::size_t kShortestLine = 16;
-constexpr std::size_t kLongPiece = 48;
 
 // Whether letters and digits in a row are a piece of a key, at whatever width its lines were
-// wrapped: far more of them than a word has, or as mixed as random ones are. `+` and `/` end a
-// piece, as a path would be one otherwise.
+// wrapped: as mixed as random ones are. A long name is not (48 random letters without a digit are
+// one in 5,000). `+` and `/` end a piece, as a path would be one otherwise.
 bool of_key(std::string_view piece) {
-    return piece.size() >= kLongPiece ||
-           (piece.size() >= kShortestLine && std::ranges::any_of(piece, is_digit) &&
-            std::ranges::any_of(piece, is_upper) &&
-            std::ranges::any_of(piece, [](char c) { return is_letter(c) && !is_upper(c); }));
+    return piece.size() >= kShortestLine && std::ranges::any_of(piece, is_digit) &&
+           std::ranges::any_of(piece, is_upper) &&
+           std::ranges::any_of(piece, [](char c) { return is_letter(c) && !is_upper(c); });
+}
+
+// Whether a piece with a `_` beside it is one all the same, as where the line breaks of a key were
+// lost in a name. A name may be as mixed, but hardly one of this length has numbers in two places.
+bool of_key_in_name(std::string_view piece) {
+    constexpr std::size_t kLong = 48;
+    std::size_t numbers = 0;
+    for (std::size_t i = 0; i < piece.size(); ++i) {
+        if (is_digit(piece[i]) && (i == 0 || !is_digit(piece[i - 1]))) {
+            ++numbers;
+        }
+    }
+    return piece.size() >= kLong && numbers >= 2;
 }
 
 // Whether what stands alone on a line behind a piece of a key can be more of it: a word (`PASS`) is
@@ -152,11 +163,12 @@ std::size_t body_end(std::string_view text, std::size_t at, std::size_t& plain) 
         while (i < text.size() && (is_digit(text[i]) || is_letter(text[i]))) {
             ++i;
         }
-        // The name of a function may be as mixed, but PEM has neither of these beside its letters.
-        // No name is as long as a line of a key.
-        const bool name = (from > at && text[from - 1] == '_') ||
-                          (i < text.size() && (text[i] == '_' || text[i] == '('));
-        if ((!name || i - from >= kLongPiece) && of_key(text.substr(from, i - from))) {
+        const auto piece = text.substr(from, i - from);
+        // What is called is a name, however long and mixed it is.
+        const bool called = i < text.size() && text[i] == '(';
+        const bool in_name =
+            (from > at && text[from - 1] == '_') || (i < text.size() && text[i] == '_');
+        if (!called && of_key(piece) && (!in_name || of_key_in_name(piece))) {
             end = i;
         }
         i += i == from ? 1 : 0;
@@ -457,14 +469,21 @@ Scrubber::Scrubber(std::span<const std::string> secrets) {
     std::vector<std::string> texts; // for the start prefilter
     nodes_.emplace_back();
     for (const auto& configured : secrets) {
+        // Without the returns at its end: where a text or a chunk ends behind one, nothing tells
+        // whether it is a line end's, and what stands before them is all there is to hide.
+        const auto value =
+            std::string_view(configured).substr(0, configured.find_last_not_of('\r') + 1);
         std::string secret;
-        for (std::size_t i = 0; i < configured.size(); ++i) {
-            if (!is_return(configured, i)) {
-                secret += configured[i];
+        for (std::size_t i = 0; i < value.size(); ++i) {
+            if (!is_return(value, i)) {
+                secret += value[i];
             }
         }
-        if (secret.size() >= kMinSecretLength) {
+        // They count as one letter of it. Those of line ends count nothing: four blank lines would
+        // be a key, and any others a mark.
+        if (secret.size() + (value.size() < configured.size() ? 1 : 0) >= kMinSecretLength) {
             add(secret, Pattern{.length = secret.size(), .kind = Kind::literal});
+            // As a text may have it: with a return in front of each `\n`.
             longest_ = std::max(longest_,
                                 secret.size() +
                                     static_cast<std::size_t>(std::ranges::count(secret, '\n')));

@@ -82,10 +82,10 @@ inline constexpr std::array kSignedParams{
 };
 
 // Replaces secrets with «redacted»: every configured key value of kMinSecretLength or more
-// (exact, anywhere), the key shapes of kKeyShapes, the signatures of kSignedParams and PEM private
-// key blocks. One Aho–Corasick pass over the text for all of them: O(text) whatever the number of
-// keys (16 § Key scrubber). Logs, lol.db writes, display and `--json` all pass through it.
-// Immutable after construction, so one instance is shared by threads.
+// (exact but for the `\r` of a line end, anywhere), the key shapes of kKeyShapes, the signatures of
+// kSignedParams and PEM private key blocks. One Aho–Corasick pass over the text for all of them:
+// O(text) whatever the number of keys (16 § Key scrubber). Logs, lol.db writes, display and
+// `--json` all pass through it. Immutable after construction, so one instance is shared by threads.
 class Scrubber {
 public:
     explicit Scrubber(std::span<const std::string> secrets);

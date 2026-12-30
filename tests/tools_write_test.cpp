@@ -119,6 +119,7 @@ TEST_CASE("write: a mark of the scrubber is never written over a key", "[tools][
             CHECK(r.is_error);
             CHECK(has(r.content, mark));
             CHECK(has(r.content, "change the other lines with edit"));
+            CHECK(has(r.content, "if the key is to go, delete the file first"));
             CHECK(slurp(h.dir, name) == theirs);
         }
     }
@@ -148,7 +149,12 @@ TEST_CASE("write: a mark of the scrubber is never written over a key", "[tools][
     CHECK(more.is_error);
     CHECK(has(more.content, "change the other lines with edit"));
     CHECK(slurp(h.dir, "both.env") == both);
-    CHECK_FALSE(write(h, "both.env", "PORT=1\n" + both).is_error); // no more of them than it had
+    // Failure first: the file's own mark was counted for the one that stood in the key's place.
+    CHECK(write(h, "both.env", std::format("B={}\n", mark)).is_error);
+    CHECK(slurp(h.dir, "both.env") == both);
+    // One more of them is no loss while the key is there.
+    CHECK_FALSE(write(h, "both.env", std::format("C={}\n{}", mark, both)).is_error);
+    CHECK_FALSE(write(h, "both.env", "PORT=1\n").is_error); // without one, what goes is meant to
 
     // And a new file, an empty one, and one that has them already.
     CHECK_FALSE(write(h, "new.md", text).is_error);
@@ -181,6 +187,33 @@ TEST_CASE("write: a mark goes over no key, whatever line ends it or the file has
         CHECK(has(r.content, "in your text stands for a key"));
         CHECK(slurp(h.dir, "a.env") == theirs);
     }
+}
+
+TEST_CASE("write: a key that the file has twice is not lost at one place", "[tools][write]") {
+    // Failure first: the one that the text kept was taken for both.
+    const std::string one = "alpha-1111\nbravo-2222";
+    const std::string longer = one + "\ncharlie-3333"; // the other one is a part of it
+    const lol::config::Scrubber known{std::vector{one, longer}};
+    ToolHarness h;
+    h.services.scrubber = [&known] { return &known; };
+    const auto attempt = [&](const std::string& theirs, const std::string& settings) {
+        const auto ours = settings + std::string(200, '#') + "\n"; // room for all of them
+        put(h.dir, "a.env", theirs);
+        read_it(h, "a.env");
+        const auto r = write(h, "a.env", ours);
+        CAPTURE(theirs, ours, r.content);
+        CHECK(slurp(h.dir, "a.env") == (r.is_error ? theirs : ours));
+        CHECK(has(r.content, "change the other lines with edit") == r.is_error);
+        return !r.is_error;
+    };
+    const auto twice = std::format("A=\"{0}\"\nB=\"{0}\"\n", one);
+    CHECK_FALSE(attempt(twice, std::format("A=\"{}\"\n", one)));
+    CHECK_FALSE(attempt(twice, std::format("A=\"{}\"\nB=\"\"\n", one)));
+    CHECK(attempt(twice, "PORT=1\n" + twice));
+    const auto both = std::format("A=\"{}\"\nB=\"{}\"\n", one, longer);
+    CHECK_FALSE(attempt(both, std::format("B=\"{}\"\n", longer)));
+    CHECK_FALSE(attempt(both, twice));
+    CHECK(attempt(both, std::format("B=\"{}\"\nA=\"{}\"\n", longer, one))); // in any order
 }
 
 TEST_CASE("write: looking for a key stops at the first one", "[tools][write]") {

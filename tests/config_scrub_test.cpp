@@ -8,6 +8,7 @@
 #include <catch2/generators/catch_generators.hpp>
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <format>
 #include <numeric>
@@ -495,6 +496,35 @@ TEST_CASE("scrub: a header and an END line without a key between them hide nothi
           std::format("{}\n{}\n{}\nb", mark, kEnd, r()));
 }
 
+TEST_CASE("scrub: a name of any length behind a header is no key", "[config][scrub]") {
+    // Failure first: 48 letters in a row were taken for a line of a key, so `read` hid the source
+    // between a header and the next test with a long name.
+    const auto clean = [](std::string_view text) { return lol::config::scrubbed(text, nullptr); };
+    const std::string mark = "«the header of a private key»";
+    for (const std::string_view source :
+         {"func TestParsePrivateKeyReturnsAnErrorWhenTheHeaderIsTruncated(t *testing.T) {",
+          "func TestEd25519PrivateKeyIsRejectedWhenTheHeaderIsMissing1(t *testing.T) {",
+          "void Sha256WithRsa2048AndAes128CbcAndPbkdf2With4096RoundsIsRead() {",
+          "def test_ThatParsingAPrivateKeyFailsWhenItsHeaderIsNotClosed_rsa():",
+          "def test_ThatParsingAnEd25519KeyFailsWhenItsHeaderIsNotClosedAtAll_():",
+          "class PrivateKeyWithoutAnEndLineIsNotAcceptedByTheReaderException {",
+          "--- FAIL: TestParsePrivateKeyReturnsAnErrorWhenTheHeaderIsTruncated"}) {
+        const auto text =
+            std::format("if (s.contains(\"{}\")) {{\n    parse(s);\n}}\n{}\nend\n", kBegin, source);
+        CAPTURE(source);
+        CHECK(clean(text) == std::format("if (s.contains(\"{}\")) {{\n    parse(s);\n}}\n{}\nend\n",
+                                         mark,
+                                         source));
+        cut_everywhere(text, text.size(), text.size(), nullptr); // no cut moves for it
+    }
+    // A line of a key beside a `_` has numbers all over.
+    const auto line = lol::test::pem_letters(64);
+    CHECK(clean(std::format("{}_{}_x",
+                            kBegin,
+                            "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQDf")) == r() + "_x");
+    CHECK_FALSE(clean(std::format("{}\n{}", kBegin, line)).contains(line.substr(0, 12)));
+}
+
 TEST_CASE("scrub: a private key between its header and its END line is one at any width",
           "[config][scrub]") {
     // Failure first: a piece of 16 letters was asked for, so one that was wrapped at fewer was
@@ -595,6 +625,131 @@ TEST_CASE("scrub: a line that is none of a private key's, between its lines, hid
                 }
                 CHECK(clean(std::format("a\n{}\n{}{}\nb\n", kBegin, body, kEnd)) ==
                       std::format("a\n{}\nb\n", r()));
+            }
+        }
+    }
+}
+
+TEST_CASE("scrub: a configured key that ends in a return is known by what stands before it",
+          "[config][scrub]") {
+    // Failure first: a value of eight bytes was seven without the return, so it was no key at all.
+    const Scrubber known{std::vector<std::string>{"hunter2\r"}};
+    for (const std::string_view behind :
+         {"\rand more", "\r\nb", "\nb", "\r", "", " b", "\r\r\nb"}) {
+        const auto text = std::format("key=hunter2{}", behind);
+        const auto want = std::format("key={}{}", r(), behind);
+        CAPTURE(text);
+        CHECK(known.scrub(text) == want);
+        CHECK(known.holds_literal(text));
+        for (std::size_t size = 1; size < text.size(); ++size) {
+            ScrubStream stream{known};
+            std::string out;
+            for (std::size_t from = 0; from < text.size(); from += size) {
+                out += stream.push(std::string_view(text).substr(from, size));
+            }
+            CHECK(out + stream.finish() == want);
+        }
+    }
+    // Any number of them, and one that ends no line is a letter of the key.
+    CHECK(Scrubber{std::vector<std::string>{"hunter2\r\r"}}.scrub("a hunter2\r\rb") ==
+          "a " + r() + "\r\rb");
+    for (const std::string key : {"hun\rter2", "\rhunter2", "hunter\r\r2"}) {
+        CAPTURE(key);
+        const Scrubber one{std::vector{key}};
+        CHECK(one.scrub("a " + key + "b") == "a " + r() + "b");
+        CHECK(one.scrub("a hunter2 b") == "a hunter2 b");
+    }
+    // One of seven is none, with the line end that a file gave it or without. Nor is one that has
+    // eight bytes only by its line ends: any blank lines were a key.
+    const Scrubber none{std::vector<std::string>{
+        "hunter2", "short\r", "\r\n\r\n\r\n\r\n", "a\r\nb\r\nc\r\n", "\r\r\n\r\n\r\n\r"}};
+    for (const std::string_view text :
+         {"hunter2 short\r\n", "x\n\n\n\n\n\ny\n", "a\nb\nc\n", "\r\r\r\n"}) {
+        CHECK(none.scrub(text) == text);
+    }
+}
+
+TEST_CASE("scrub: a stream finds a configured key with returns anywhere, cut at any place",
+          "[config][scrub]") {
+    // Failure first: a return at the end of a chunk may be that of a line end, so it was passed
+    // over. Where it was the last letter of a long key, all of the key went out.
+    const auto one_mark = [](std::string text) { // for keys side by side, as scrub() has it
+        for (auto at = text.find(r() + r()); at != std::string::npos; at = text.find(r() + r())) {
+            text.erase(at, r().size());
+        }
+        return text;
+    };
+    const auto same = [&one_mark](const std::string& key, const std::string& text) {
+        const Scrubber known{std::vector{key}};
+        const auto want = known.scrub(text);
+        for (std::size_t cut = 0; cut <= text.size(); ++cut) {
+            ScrubStream stream{known};
+            auto out = stream.push(std::string_view(text).substr(0, cut));
+            out += stream.push(std::string_view(text).substr(cut));
+            out = one_mark(out + stream.finish());
+            if (out != want) {
+                CAPTURE(key, text, cut);
+                CHECK(out == want);
+                return;
+            }
+        }
+        for (std::size_t size = 1; size < 6; ++size) {
+            ScrubStream stream{known};
+            std::string out;
+            for (std::size_t from = 0; from < text.size(); from += size) {
+                out += stream.push(std::string_view(text).substr(from, size));
+            }
+            CAPTURE(key, text, size);
+            CHECK(one_mark(out + stream.finish()) == want);
+        }
+    };
+    const std::string key = "correct-horse-battery-staple-0123456789-abcdef";
+    CHECK(Scrubber{std::vector{key + "\r\r"}}.scrub("log: " + key + "\r\rand more") ==
+          "log: " + r() + "\r\rand more");
+    same(key + "\r\r", "log: " + key + "\r\rand more");
+    // A text that was cut behind it, as a page or an excerpt is.
+    CHECK(Scrubber{std::vector{key + "\r\r"}}.scrub("log: " + key + "\r") == "log: " + r() + "\r");
+    std::minstd_rand next(11); // NOLINT(bugprone-random-generator-seed): the same ones each time
+    const auto random = [&next](std::size_t n) { return (next() >> 8U) % n; };
+    const auto letters = [&random](std::size_t size) {
+        std::string out;
+        while (out.size() < size) {
+            out += std::string_view("abcdef\r\r\n").at(random(9));
+        }
+        return out;
+    };
+    for (int i = 0; i < 100; ++i) {
+        const auto one = letters(8 + random(60));
+        std::string text = letters(random(20));
+        for (int part = 0; part < 4; ++part) {
+            const auto cut = random(one.size());
+            std::string dos; // it with the line ends of another system
+            for (const char c : one) {
+                dos += c == '\n' ? "\r\n" : std::string(1, c);
+            }
+            text += std::array{one, one.substr(0, cut), one.substr(cut), dos}.at(random(4));
+            text += letters(random(8));
+        }
+        same(one, text);
+        // Nor does a page or an excerpt end inside one, whatever is scrubbed later.
+        const Scrubber known{std::vector{one}};
+        const auto rest = [&known](std::string_view part) { // what is no key
+            auto out = known.scrub(part);
+            for (auto at = out.find(r()); at != std::string::npos; at = out.find(r())) {
+                out.erase(at, r().size());
+            }
+            return out;
+        };
+        for (std::size_t max = 0; max <= text.size(); ++max) {
+            const bool first =
+                rest(text).starts_with(rest(lol::config::first_bytes(text, max, &known)));
+            const bool last =
+                rest(text).ends_with(rest(lol::config::last_bytes(text, max, &known)));
+            if (!first || !last) {
+                CAPTURE(one, text, max);
+                CHECK(first);
+                CHECK(last);
+                break;
             }
         }
     }

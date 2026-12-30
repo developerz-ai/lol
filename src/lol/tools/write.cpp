@@ -24,6 +24,7 @@
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <utility>
 #include <vector>
 
 namespace lol::tools {
@@ -115,46 +116,59 @@ unread(std::string why, const std::filesystem::path& path, Ctx& ctx) {
     co_return page;
 }
 
-// The mark of the scrubber that `content` has more of than the file it replaces; empty: none.
-std::expected<std::string_view, std::string> added_mark(std::string_view content,
-                                                        const MappedFile& file) {
-    const auto marks = config::marks_in(content);
-    for (const auto& [mark, count] : {std::pair(config::kRedacted, marks.redacted),
-                                      std::pair(config::kHeaderNamed, marks.named)}) {
-        std::uint64_t from = 0;
-        for (std::size_t n = 0; n < count; ++n) {
-            const auto at = file.find(mark, from);
-            if (!at) {
-                return std::unexpected(at.error());
-            }
-            if (*at == MappedFile::npos) {
-                return mark;
-            }
-            from = *at + mark.size();
+// Whether a text has all of these keys, each at a place of its own: one that stands in the file
+// twice is lost when the text has it once.
+bool has_each(std::string text, std::vector<std::string> keys) {
+    // The longest first, as one may be a part of another, and the same ones one behind the other.
+    std::ranges::sort(keys, [](const std::string& a, const std::string& b) {
+        return std::pair(b.size(), std::string_view(b)) < std::pair(a.size(), std::string_view(a));
+    });
+    const std::string* before = nullptr;
+    std::size_t from = 0;
+    for (const auto& key : keys) {
+        const auto at = text.find(key, before != nullptr && *before == key ? from : 0);
+        if (at == std::string::npos) {
+            return false;
         }
+        from = at + key.size();
+        text.replace(at, key.size(), key.size(), '\0');
+        before = &key;
     }
-    return std::string_view();
+    return true;
 }
 
-// An error where `content` would lose a key of the file it replaces. The model does not know all of
-// them: a mark of the scrubber stands for one in a history restored from lol.db, and `read` shows
-// none that goes over a line break. So the file is asked, and no note of what was read: that is
-// gone with a page that was spilled. `kept`: git has the file as it is, so nothing is lost but to a
-// mark.
+// An error where `content` would lose a key of the file it replaces that the model does not know:
+// `read` shows none that goes over a line break, and in a history restored from lol.db a mark of
+// the scrubber stands for each, so with a mark in the text all of them have to be in it. The file
+// is asked, and no note of what was read: that is gone with a page that was spilled. `kept`: git
+// has the file as it is, so nothing is lost but to a mark.
 std::expected<void, std::string> keeps_keys(const MappedFile& file,
                                             std::string_view content,
                                             const config::Scrubber* known,
                                             bool kept) {
     constexpr std::size_t kAhead = 4UZ * 1024 * 1024;
-    const auto mark = added_mark(content, file);
-    if (!mark) {
-        return std::unexpected(mark.error());
-    }
-    if (mark->empty() && kept) {
+    const auto mark = config::marks_in(content).more_than({});
+    if (mark.empty() && kept) {
         return {};
     }
+    const auto lost = [&file, mark] {
+        return std::unexpected(
+            mark.empty()
+                ? std::format("{}: it has a key over several lines, which read does not show and "
+                              "your text does not have, or not as often; nothing was written: "
+                              "change the other lines with edit (if the key is to go, delete the "
+                              "file first)",
+                              file.path().string())
+                : std::format("{}: {} in your text stands for a key, and this write would put it "
+                              "in the key's place; nothing was written: change the other lines "
+                              "with edit (if the key is to go, delete the file first)",
+                              file.path().string(),
+                              mark));
+    };
     Keys keys(file, known, kAhead);
-    std::optional<std::string> text; // of `content`, whatever its line ends are
+    std::string text;                // `content` with `\n` for each line end, as the keys below
+    std::vector<std::string> needed; // the keys it must have
+    std::size_t bytes = 0;           // in them
     for (std::uint64_t from = 0;;) {
         const auto found = keys.next(from, Keys::kEnd);
         if (!found) {
@@ -162,33 +176,31 @@ std::expected<void, std::string> keeps_keys(const MappedFile& file,
         }
         const auto& key = *found;
         if (!key) {
-            return {};
-        }
-        if (!mark->empty()) {
-            return std::unexpected(std::format("{}: {} in your text stands for a key, and this "
-                                               "write would put it in the key's place; nothing was "
-                                               "written: change the other lines with edit",
-                                               file.path().string(),
-                                               *mark));
-        }
-        if (key->broken) {
-            const auto bytes = file.copy(key->begin, key->end - key->begin);
-            if (!bytes) {
-                return std::unexpected(bytes.error());
-            }
-            if (!text) {
-                text = edit::with_endings(content, false);
-            }
-            if (!text->contains(edit::with_endings(*bytes, false))) {
-                return std::unexpected(std::format(
-                    "{}: it has a key over several lines, which read does not show and your text "
-                    "does not have; nothing was written: change the other lines with edit (if the "
-                    "key is to go, delete the file first)",
-                    file.path().string()));
-            }
+            break;
         }
         from = key->end;
+        if (mark.empty() && !key->broken) {
+            continue;
+        }
+        const auto as_it_is = file.copy(key->begin, key->end - key->begin);
+        if (!as_it_is) {
+            return std::unexpected(as_it_is.error());
+        }
+        if (needed.empty()) {
+            text = edit::with_endings(content, false);
+        }
+        const auto& last = needed.emplace_back(edit::with_endings(*as_it_is, false));
+        bytes += last.size();
+        // No more of them are held than the text can have, and none is looked for behind one that
+        // is missing.
+        if (bytes > text.size() || !text.contains(last)) {
+            return lost();
+        }
     }
+    if (!has_each(std::move(text), std::move(needed))) {
+        return lost();
+    }
+    return {};
 }
 
 // The write under the path's lock, judged on `seen` (the strand's snapshot): for the blocking
