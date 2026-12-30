@@ -541,21 +541,37 @@ class TestBudget(Base):
 
     def test_a_row_cut_short_is_taken_back_before_another_thread_writes(self):
         # The other one's row stood behind the half one, so that could not go any more.
-        rows = self.fx.tmp / "rows.jsonl"
-        other = threading.Thread(target=lambda: budget.append(rows, {"n": 2}), daemon=True)
+        test, rows = self, self.fx.tmp / "rows.jsonl"
+        lock, went = threading.Lock(), threading.Event()
+
+        class SaysWhoWaits:
+            def __enter__(self):
+                if not lock.acquire(blocking=False):
+                    went.set()  # as far as it gets
+                    lock.acquire()
+
+            def __exit__(self, *_):
+                lock.release()
+
+        def append():
+            budget.append(rows, {"n": 2})
+            went.set()  # nothing held it back
+
+        other = threading.Thread(target=append, daemon=True)
 
         class HalfOfIt(io.FileIO):
             def write(self, line):
                 written = super().write(line[:len(line) // 2])
                 other.start()
-                other.join(0.5)  # time enough, if nothing holds it back
+                test.assertTrue(went.wait(20))
                 return written
 
         path = mock.Mock(open=lambda *_, **__: HalfOfIt(rows, "a+"))
         path.name = rows.name
-        with self.assertRaisesRegex(budget.BudgetError, "could not be written"):
-            budget.append(path, {"n": 1, "said": "a long one"})
-        other.join(10)
+        with mock.patch.object(budget, "ONE_ROW", SaysWhoWaits()):
+            with self.assertRaisesRegex(budget.BudgetError, "could not be written"):
+                budget.append(path, {"n": 1, "said": "a long one"})
+            other.join(20)
         self.assertEqual([json.loads(row) for row in rows.read_text().splitlines()], [{"n": 2}])
 
     def test_two_runs_never_share_an_id(self):

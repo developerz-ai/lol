@@ -381,17 +381,23 @@ class TestBudget(unittest.TestCase):
 
     def test_a_try_that_ends_after_the_run_was_stopped_is_kept(self):
         # A run that is stopped waits for its running tries, and pays for them.
-        started = early.threading.Event()
+        started, stopped = early.threading.Event(), early.threading.Event()
+
+        class Pool(early.concurrent.futures.ThreadPoolExecutor):
+            def shutdown(self, *args, **kwargs):  # the run has left its loop
+                stopped.set()
+                super().shutdown(*args, **kwargs)
 
         def one_try(n):
             if n == 1:
-                started.wait(10)
+                started.wait(20)
                 raise RuntimeError("the run is stopped")
             started.set()
-            early.time.sleep(0.3)
+            stopped.wait(20)
             return {"try": n, "cost_usd": 0.1, "void": False}
 
-        with self.assertRaises(RuntimeError):
+        with (unittest.mock.patch.object(early.concurrent.futures, "ThreadPoolExecutor", Pool),
+              self.assertRaisesRegex(RuntimeError, "the run is stopped")):
             self.main(one_try, "--budget", "12-ab", "--jobs", "2")
         self.assertEqual([json.loads(l)["try"] for l in (self.dir / "tries.jsonl").read_text().splitlines()], [2])
         self.assertEqual(self.spends(), [None])

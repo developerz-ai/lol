@@ -615,18 +615,35 @@ PRICE = judge.Prices(prompt=1e-6, completion=2e-6, request=0.0)
 
 
 class SpendTest(unittest.TestCase):
+    def waiting(self, spend: judge.Spend, bound: float) -> tuple[threading.Thread, list]:
+        """A call that waits for room: its thread, and the list its hold comes to. The thread says so
+        with the condition's lock in its hand, so what is done to `spend` next finds it waiting."""
+        there, got, wait = threading.Event(), [], spend._cv.wait
+
+        def waits():
+            there.set()
+            return wait()
+
+        def call():
+            got.append(spend.hold(bound))
+            there.set()
+
+        spend._cv.wait = waits
+        thread = threading.Thread(target=call, daemon=True)
+        thread.start()
+        self.assertTrue(there.wait(20))
+        self.assertEqual(got, [], "it waits: it is not refused, nor does it go out")
+        return thread, got
+
     def test_no_call_goes_out_after_the_cost_was_read(self):
         # A call that waits for room got it once the run was over, and stood in no row. It is refused as
         # the run ends: the call it waits for can take two minutes more.
         spend = judge.Spend(0.10)
-        held, late = spend.hold(0.08), []
-        waits = threading.Thread(target=lambda: late.append(spend.hold(0.05)), daemon=True)
-        waits.start()
-        waits.join(0.2)
-        self.assertTrue(waits.is_alive(), "it waits")
+        held = spend.hold(0.08)
+        waiter, got = self.waiting(spend, 0.05)
         self.assertEqual(spend.close(), 0.08)
-        waits.join(5)
-        self.assertEqual(late, [None])
+        waiter.join(5)
+        self.assertEqual(got, [None])
         spend.settle(held, 0.01)
         self.assertIsNone(spend.hold(0.05), "room for it now, and no run")
 
@@ -644,24 +661,17 @@ class SpendTest(unittest.TestCase):
     def test_a_call_that_does_not_fit_waits_for_the_calls_in_flight(self):
         spend = judge.Spend(0.10)
         a, b = spend.hold(0.05), spend.hold(0.05)
-        got = []
-        waiter = threading.Thread(target=lambda: got.append(spend.hold(0.05)), daemon=True)
-        waiter.start()
-        waiter.join(0.2)
-        self.assertTrue(waiter.is_alive(), "it waits, it is not refused")
+        waiter, got = self.waiting(spend, 0.05)
         self.assertFalse(spend.exhausted(), "contention is not an empty budget")
         spend.settle(a, 0.01)
         spend.settle(b, 0.01)
         waiter.join(5)
-        self.assertIsNotNone(got[0])
+        self.assertEqual(got, [round(0.05 * judge.NANO)])
 
     def test_a_call_that_waits_goes_out_when_the_one_before_it_was_turned_away(self):
-        spend, got = judge.Spend(0.10), []
+        spend = judge.Spend(0.10)
         held = spend.hold(0.08)
-        waiter = threading.Thread(target=lambda: got.append(spend.hold(0.05)), daemon=True)
-        waiter.start()
-        waiter.join(0.2)
-        self.assertTrue(waiter.is_alive())
+        waiter, got = self.waiting(spend, 0.05)
         spend.release(held)
         waiter.join(5)
         self.assertEqual(got, [round(0.05 * judge.NANO)])
