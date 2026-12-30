@@ -929,9 +929,7 @@ TEST_CASE("scrub: a private key is known by its structure, whatever its seed and
                 for (const bool uneven : {false, true}) {
                     std::string text = form.before + key.begin() + form.after;
                     for (std::size_t at = 0, n = 0; at < key.letters.size(); ++n) {
-                        // Of 3 letters or more, as a `"+` alone may join two strings of a source.
-                        const auto size =
-                            uneven ? std::max(std::min(width, 3UZ), width - n * 5 % width) : width;
+                        const auto size = uneven ? width - n * 5 % width : width;
                         text += form.before + key.letters.substr(at, size) + form.after;
                         at += size;
                     }
@@ -977,6 +975,125 @@ TEST_CASE("scrub: the structure of a private key is found beside what is none of
     }
 }
 
+TEST_CASE("scrub: a private key in the strings of a source is known, however they are joined",
+          "[config][scrub]") {
+    // Failure first: a string of one `+` was taken for the sign that joins two of them, and that
+    // sign for a letter where a tab stood in front of it, so the key was not as long as it says.
+    struct Language {
+        std::string quote;
+        std::string joiner;
+        std::string comment;
+        std::string after = {}; // the comment
+    };
+
+    const auto language = GENERATE(values<Language>({
+        {"\"", "+", "//"},        // Java, JavaScript, C#, Go
+        {"'", "+", "#"},          // Python
+        {"`", "+", "/*", " */"},  // JavaScript
+        {"'", ".", "#"},          // PHP, Perl
+        {"\"", "..", "--"},       // Lua
+        {"\"", "<<", "//"},       // C++
+        {"'", "||", "--"},        // SQL
+        {"\"", "&", "'"},         // Visual Basic
+        {"\"", "", "//"},         // C
+        {"'", "", "#"},           // Python
+        {"\"", ",", "//"},        // an array
+        {"\"", ",", ";"},         // an assembler
+        {"'", ").append(", "//"}, // a call for each
+        {"\"", "\\", ""},         // a shell
+    }));
+    std::vector<lol::test::DerKey> keys;
+    for (const auto& seed : lol::test::der_seeds()) {
+        for (auto& key : lol::test::der_keys(seed)) {
+            if (key.letters.size() < 1000) { // not RSA: the longer ones take their time
+                keys.push_back(std::move(key));
+            }
+        }
+    }
+    std::size_t turn = 0;
+    for (std::size_t width = 1; width <= 15; ++width) {
+        for (const std::string blank : {"", " ", "\t", " \t "}) {
+            for (const std::string line_end : {"", "\n    ", "\r\n\t"}) {
+                for (const bool commented : {false, true}) {
+                    for (int i = 0; i < 5; ++i) {
+                        const auto& key = keys.at(turn++ % keys.size());
+                        if (commented && (line_end.empty() || language.comment.empty())) {
+                            continue;
+                        }
+                        const auto between =
+                            language.quote + blank + language.joiner + blank +
+                            (commented ? " " + language.comment + " the \"web\" key, it's" +
+                                             language.after
+                                       : "") +
+                            line_end + language.quote;
+                        std::string text = "k = " + language.quote + key.begin();
+                        for (std::size_t at = 0; at < key.letters.size(); at += width) {
+                            text += between + key.letters.substr(at, width);
+                        }
+                        text += between + key.end() + language.quote;
+                        CAPTURE(key.kind, width, text);
+                        CHECK(lol::config::scrubbed(text, nullptr) ==
+                              "k = " + language.quote + r() + language.quote);
+                    }
+                }
+            }
+        }
+    }
+}
+
+TEST_CASE("scrub: the strings of a source that has a private key may stand in other text",
+          "[config][scrub]") {
+    const auto lines =
+        [](const lol::test::DerKey& key, std::string_view before, std::string_view after) {
+            std::string out;
+            for (std::size_t at = 0; at < key.letters.size(); at += 7) {
+                out += std::string(before) + key.letters.substr(at, 7) + std::string(after);
+            }
+            return out;
+        };
+    const auto as_json = [](std::string_view text) {
+        std::string out = "\"";
+        for (const char c : text) {
+            out += c == '\n'               ? "\\n"
+                   : c == '"' || c == '\\' ? std::string{'\\', c}
+                                           : std::string(1, c);
+        }
+        return out + "\"";
+    };
+    for (const auto& seed : lol::test::der_seeds()) {
+        const auto key = lol::test::der_keys(seed).front();
+        CAPTURE(seed);
+        // Quotes of both kinds, blanks and breaks inside, a word in front of the header.
+        CHECK(lol::config::scrubbed("k = 'web: " + key.begin() + "\\n' + \"" +
+                                        lines(key, " ", "\\n\" + '' + \"") + key.end() + "\"",
+                                    nullptr) == "k = 'web: " + r() + "\"");
+        // The header is in a comment, or all of the source is one.
+        CHECK(lol::config::scrubbed("# " + key.begin() + "\nk = (" + lines(key, "'", "' # it's\n") +
+                                        ")\n# " + key.end(),
+                                    nullptr) == "# " + r());
+        CHECK(lol::config::scrubbed("// \"" + key.begin() + "\" <<\n" +
+                                        lines(key, "// \"", "\" <<\n") + "// \"" + key.end() + "\"",
+                                    nullptr) == "// \"" + r() + "\"");
+        // A notebook has a source in JSON, and a log may have that in JSON again.
+        auto source = "\"" + key.begin() + "\" + // it's\n" + lines(key, "\"", "\" + // it's\n") +
+                      "\"" + key.end() + "\"";
+        for (int depth = 1; depth <= 4; ++depth) {
+            source = as_json(source);
+            CAPTURE(depth, source);
+            const auto clean = lol::config::scrubbed(source, nullptr);
+            CHECK(clean.contains(r()));
+            CHECK_FALSE(clean.contains(key.letters.substr(0, 7)));
+        }
+        // JSON as some write it.
+        std::string body;
+        for (const char c : lines(key, "", "\n")) {
+            body += c == '+' ? "\\u002B" : c == '/' ? "\\/" : c == '\n' ? "\\n" : std::string(1, c);
+        }
+        CHECK(lol::config::scrubbed("{\"k\":\"" + key.begin() + "\\n" + body + key.end() + "\"}",
+                                    nullptr) == "{\"k\":\"" + r() + "\"}");
+    }
+}
+
 TEST_CASE("scrub: a private key that is not whole is known by its letters", "[config][scrub]") {
     // The structure says to the byte how long it is. Without it the letters of a random seed are
     // still those of a key, and the ones of a seed of zeros could be anything.
@@ -997,6 +1114,12 @@ TEST_CASE("scrub: a private key that is not whole is known by its letters", "[co
                   .starts_with("«the header of a private key»\nMC4C\n"));
     }
     CHECK(lol::config::scrubbed(text(random, random.letters), nullptr) == r());
+    std::string joined = "\"" + random.begin() + "\""; // in one line of a source
+    for (std::size_t at = 0; at + 4 < random.letters.size(); at += 4) {
+        joined += "\t+ \"" + random.letters.substr(at, 4) + "\"";
+    }
+    CHECK(lol::config::scrubbed(joined + " + \"" + random.end() + "\"", nullptr) ==
+          "\"" + r() + "\"");
     for (const auto& letters :
          {random.letters.substr(0, random.letters.size() - 1), random.letters + "AA"}) {
         CAPTURE(letters);

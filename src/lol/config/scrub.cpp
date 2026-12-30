@@ -5,12 +5,15 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <charconv>
 #include <deque>
 #include <iterator>
 #include <limits>
 #include <map>
 #include <ranges>
 #include <tuple>
+
+using namespace std::string_view_literals;
 
 namespace lol::config {
 
@@ -377,23 +380,17 @@ bool wrapped_lines(const Pieces& lines) {
     return !alike && ((one_width && random_letters(of_width)) || random_case(letters));
 }
 
-// All the letters of a text, as where a key was folded into a line, or into groups. The `+` that
-// joins two strings of a source is none.
+// All the letters of a text, as where a key was folded into a line, or into groups.
 Pieces runs_of(std::string_view text) {
     Pieces runs;
-    char before = '\0'; // the last one that is no blank
-    for (std::size_t i = 0; i < text.size();) {
-        auto end = i;
-        while (end < text.size() && is_base64(text[end]) && text[end] != '=') {
-            ++end;
+    for (std::size_t i = 0; i < text.size(); ++i) {
+        const auto from = i;
+        while (i < text.size() && is_base64(text[i]) && text[i] != '=') {
+            ++i;
         }
-        if (const auto run = text.substr(i, end - i);
-            !run.empty() && (run != "+" || !std::string_view("\"'`").contains(before))) {
-            runs.push_back(run);
+        if (i > from) {
+            runs.push_back(text.substr(from, i - from));
         }
-        end = std::max(end, i + 1);
-        before = text[end - 1] == ' ' ? before : text[end - 1];
-        i = end;
     }
     return runs;
 }
@@ -406,6 +403,109 @@ bool one_width(const Pieces& runs) {
     });
 }
 
+// What the backslash at `at` and what is behind it stand for, and where that ends.
+std::pair<char, std::size_t> escape_at(std::string_view text, std::size_t at) {
+    const char kind = at + 1 < text.size() ? text[at + 1] : '\n';
+    if (kind == 'n' || kind == 'r') {
+        return {'\n', at + 2};
+    }
+    if (kind == 't') {
+        return {'\t', at + 2};
+    }
+    if (kind == 'u' || kind == 'x') { // `\u002B` is how some write a `+` in JSON
+        const auto number = text.substr(at + 2, kind == 'u' ? 4 : 2);
+        unsigned code = 0;
+        const auto [end, ec] =
+            std::from_chars(number.data(), number.data() + number.size(), code, 16);
+        if (ec == std::errc() && end == number.data() + number.size() && code < 0x80) {
+            return {static_cast<char>(code), at + 2 + number.size()};
+        }
+    }
+    return {kind, at + 2};
+}
+
+std::string unescaped(std::string_view text) {
+    std::string out;
+    for (std::size_t i = 0; i < text.size();) {
+        const auto [sign, next] = text[i] == '\\' ? escape_at(text, i) : std::pair(text[i], i + 1);
+        out += sign;
+        i = next;
+    }
+    return out;
+}
+
+// What starts a comment in the languages that look the same here. One that `/*` starts ends at a
+// `*/`, any other with its line.
+using Comments = std::array<std::string_view, 3>;
+constexpr std::array<Comments, 5> kComments{{
+    {}, // also where all of the source is one
+    {"//", "/*", "#"},
+    {"--"},
+    {";"},
+    {"'"},
+}};
+
+// Where the comment that starts at `at` ends; `at`: none does.
+std::size_t comment_end(std::string_view text, std::size_t at, const Comments& comments) {
+    const auto start = std::ranges::find_if(comments, [&](std::string_view sign) {
+        return !sign.empty() && text.substr(at).starts_with(sign);
+    });
+    if (start == comments.end()) {
+        return at;
+    }
+    const std::string_view end = *start == "/*" ? "*/" : "\n";
+    const auto found = text.find(end, at + start->size());
+    return found == std::string_view::npos ? text.size() : found + end.size();
+}
+
+constexpr std::string_view kQuotes = "\"'`"; // each opens a string and closes that one
+
+// The letters of a key that stand in the strings of a source. What joins those is outside of them:
+// a `+`, a comma, a call, blanks, a comment. `open`: the quote of the string that the text starts
+// in, 0: it starts in none. Empty: the strings have no key.
+std::string in_strings(std::string_view text, char open, const Comments& comments) {
+    std::string out;
+    for (std::size_t i = 0; i < text.size();) {
+        if (open == '\0') {
+            const auto next = comment_end(text, i, comments);
+            open = next == i && kQuotes.contains(text[i]) ? text[i] : '\0';
+            i = std::max(next, i + 1);
+        } else if (text[i] == open) {
+            open = '\0';
+            ++i;
+        } else {
+            const auto [sign, next] =
+                text[i] == '\\' ? escape_at(text, i) : std::pair(text[i], i + 1);
+            i = next;
+            if (is_base64(sign) && sign != '=') {
+                if (out.empty() && sign != 'M' && sign != 'b') {
+                    return out; // neither a SEQUENCE nor OpenSSH's name starts so
+                }
+                out += sign;
+            }
+        }
+    }
+    return out;
+}
+
+// Whether a text is the source of a program with all of a key in its strings. Which comments that
+// has is not known, nor whether the header stands in a string, too, so each way is tried: no other
+// than the right one gives a key.
+bool holds_key_in_strings(std::string_view text) {
+    if (text.find_first_of(kQuotes) == std::string_view::npos) {
+        return false;
+    }
+    return std::ranges::any_of(kComments, [text](const Comments& comments) {
+        const bool has_one = std::ranges::any_of(comments, [text](std::string_view sign) {
+            return !sign.empty() && text.contains(sign);
+        });
+        return (has_one || comments.front().empty()) &&
+               std::ranges::any_of(std::string_view("\"'`\0", 4), [&](char open) {
+                   return is_whole_key({in_strings(text, open, comments)});
+               });
+    });
+}
+
 // Whether what stands between the header of a private key and its END line is its body, at whatever
 // width that was wrapped: by its structure, or by its letters where it has none, as a key that is
 // encrypted under its `DEK-Info:`, or not all of it is there, or something else is between.
@@ -413,11 +513,16 @@ bool wrapped_key(std::string_view between) {
     if (between.contains(kPemBegin)) {
         return false; // which is looked at by itself
     }
-    std::string text; // without the backslashes that JSON may have before a `/`
-    for (std::size_t i = 0; i < between.size(); ++i) {
-        if (!between.substr(i).starts_with("\\/")) {
-            text += between[i];
+    // JSON may have a source in it, and other JSON that one, but hardly any deeper.
+    std::string text(between);
+    for (int level = 0; level < 6; ++level) {
+        if (is_whole_key(runs_of(text)) || holds_key_in_strings(text)) {
+            return true;
         }
+        if (!text.contains('\\')) {
+            break;
+        }
+        text = unescaped(text);
     }
     // The ends of the lines above the END line, and of all by what the lines have in front of them:
     // a comment has something else there than a key's line, and so may each line of a log.
@@ -441,11 +546,12 @@ bool wrapped_key(std::string_view between) {
             }
         }
     }
-    const auto runs = runs_of(text);
     for (auto& lines : groups | std::views::values) {
         lines = without_sign(std::move(lines));
     }
-    return is_whole_key(without_sign(std::move(above))) || is_whole_key(runs) ||
+    auto runs = runs_of(text);
+    std::erase(runs, "+"); // which joins two strings of a source
+    return is_whole_key(without_sign(std::move(above))) ||
            std::ranges::any_of(groups | std::views::values, is_whole_key) ||
            std::ranges::any_of(groups | std::views::values, wrapped_lines) ||
            (runs.size() == 1 ? random_letters(runs.front())
