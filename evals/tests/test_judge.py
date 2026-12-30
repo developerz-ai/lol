@@ -1366,6 +1366,19 @@ class UsageTest(unittest.TestCase):
         self.assertIn("OPENROUTER_API_KEY", said)
         self.assertNotIn("sk-x", said)
 
+    def test_no_case_begins_when_no_call_can_go_out_any_more(self):
+        # The real run_case, for the second case: the first one's call has cost all there was.
+        real = judge.run_case
+
+        def run_case(lol, case, slot, *rest):
+            return self.one_case(lol, case, slot, *rest) if slot == "fix-0" else real(lol, case, slot, *rest)
+
+        with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(io.StringIO()) as said:
+            out = Path(tmp) / "r.jsonl"
+            self.two_cases(out, run_case, [sse_lines({"choices": [], "usage": {"cost": 1.0}})])
+            self.assertEqual([json.loads(row)["skipped"] for row in out.read_text().splitlines()], [False, True])
+        self.assertIn("1 run(s) not started", said.getvalue())
+
     def test_no_call_goes_out_once_the_run_is_over(self):
         # The provider's threads outlive it: a call then would be paid for, and its row is gone.
         late = []

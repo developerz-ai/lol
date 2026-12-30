@@ -7,6 +7,7 @@ Run: python3 -m unittest discover -s evals/tests
 
 import argparse
 import contextlib
+import datetime as dt
 import http.client
 import io
 import json
@@ -246,6 +247,38 @@ class TestBudget(Base):
             with budget.LEDGER.open("a") as f:
                 f.write(row.replace("null", cost) + "\n")
         self.assertAlmostEqual(budget.check("m7", None), 2.0 - 0.75)
+
+    def test_the_month_is_the_one_it_is_in_utc(self):
+        # Every other test names its month: this one is what a run asks.
+        class Clock(dt.datetime):
+            @classmethod
+            def now(cls, tz=None):  # half past midnight in the new year, two hours east of UTC
+                there = dt.timezone(dt.timedelta(hours=2))
+                return dt.datetime(2027, 1, 1, 0, 30, tzinfo=there).astimezone(tz or there)
+
+        with mock.patch.object(budget.dt, "datetime", Clock):
+            self.assertEqual(budget.month(), "2026-12")
+
+    def test_the_prices_are_read_from_openrouters_list_without_a_key(self):
+        listing = {"data": [{"id": "a/b", "pricing": {"prompt": "0.000001", "completion": "0.000002"}}]}
+        asked = []
+
+        def urlopen(what, timeout):
+            asked.append(what)
+            return io.BytesIO(json.dumps(listing).encode())
+
+        with mock.patch.object(budget.urllib.request, "urlopen", urlopen):
+            self.assertEqual(budget.fetch_prices("a/b"), budget.Prices(1e-6, 2e-6, 0.0))
+            with self.assertRaisesRegex(budget.BudgetError, "cannot be bounded"):
+                budget.fetch_prices("c/d")
+        self.assertEqual(asked, [budget.MODELS] * 2)  # an address and nothing with it
+        broken = mock.MagicMock()
+        broken.__enter__.return_value.read.side_effect = http.client.IncompleteRead(b"{")
+        for how in ({"side_effect": urllib.error.URLError("down")}, {"return_value": io.BytesIO(b"<html>")},
+                    {"return_value": broken}):
+            with (self.subTest(how), mock.patch.object(budget.urllib.request, "urlopen", **how),
+                  self.assertRaisesRegex(budget.BudgetError, "OpenRouter's model list")):
+                budget.fetch_prices("a/b")
 
     def test_what_was_turned_away_cost_nothing_and_no_other_failure_is_known_to(self):
         # OpenRouter takes nothing for a reply that ends in an error, and blocks before a provider sees
@@ -542,16 +575,16 @@ class TestBudget(Base):
     def test_a_row_cut_short_is_taken_back_before_another_thread_writes(self):
         # The other one's row stood behind the half one, so that could not go any more.
         test, rows = self, self.fx.tmp / "rows.jsonl"
-        lock, went = threading.Lock(), threading.Event()
+        lock, went = budget.ONE_ROW, threading.Event()
 
-        class SaysWhoWaits:
+        class SaysWhoWaits:  # the real lock locks: this only tells that somebody waits for it
             def __enter__(self):
-                if not lock.acquire(blocking=False):
+                if lock.locked():
                     went.set()  # as far as it gets
-                    lock.acquire()
+                return lock.__enter__()
 
-            def __exit__(self, *_):
-                lock.release()
+            def __exit__(self, *raised):
+                return lock.__exit__(*raised)
 
         def append():
             budget.append(rows, {"n": 2})
