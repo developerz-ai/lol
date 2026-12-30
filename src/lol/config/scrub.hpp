@@ -13,6 +13,8 @@
 namespace lol::config {
 
 inline constexpr std::string_view kRedacted = "«redacted»";
+// Scrubber::scrub_bodies() puts it where a text only names the header of a private key.
+inline constexpr std::string_view kHeaderNamed = "«the header of a private key»";
 
 // Configured values shorter than this are not treated as secrets: no real API key is that short,
 // and a short value ("x", a placeholder) would redact every occurrence of it in all output.
@@ -52,6 +54,11 @@ inline constexpr std::array kKeyShapes{
     KeyShape{.kind = "Slack token", .prefix = "xoxr-", .min_tail = 10, .mixed = true},
     KeyShape{.kind = "Slack token", .prefix = "xoxs-", .min_tail = 10, .mixed = true},
 };
+
+// The byte that a key right behind `text` follows: its last one, or a break where that ends one as
+// JSON and source write it (`\n`, `\\n`). `before`: the same for `text` itself. A key shape starts
+// a word, so one is none behind a letter, a digit or `_`.
+[[nodiscard]] char last_before(std::string_view text, char before = '\0');
 
 // A query parameter that signs a URL: whoever has the URL has what it opens, until it expires. Its
 // value is redacted, the rest of the URL stays readable. Matched only after `?`, `&`, `&amp;` or
@@ -97,24 +104,28 @@ public:
         std::size_t open_from = 0; // ... from here
         bool pem_open = false;     // a PEM private key body runs past the end ...
         std::size_t pem_from = 0;  // ... from its header here
+        std::vector<Span> named;   // headers with no key behind them; find() has none
     };
 
     // The secret spans in `text`. `before` is the byte preceding it (a stream's last emitted
-    // byte; '\0' at the start): a key shape only starts a word.
+    // byte; '\0' at the start), and '\n' where an escaped break does: a key shape only starts a
+    // word, and one starts behind the `n` of `\n`, too.
     [[nodiscard]] Found find(std::string_view text, char before = '\0') const;
 
     [[nodiscard]] std::string scrub(std::string_view text, char before) const;
 
     // As scrub(), for a text whose end someone needs: a private key without its END line is taken
     // as far as what follows its header looks like one, the rule of a cut, and not with all the
-    // rest of the text.
+    // rest of the text. A header with no key behind it becomes kHeaderNamed: scrubbed once more as
+    // a part of a longer text, it would reach into what comes behind this one there.
     [[nodiscard]] std::string scrub_bodies(std::string_view text) const;
 
     // Where to cut `text` instead of at `at`, so that the cut goes through no secret: before the
     // one it would go through, or behind it. Only kLongestSecret bytes on either side are read.
     // `more`: `text` is itself the start of a longer one, so a secret may run past its end.
-    // A private key without its END line counts as far as what follows its header looks like one: a
-    // page that names the header, as `grep` prints it, keeps its cut.
+    // A private key without its END line, which has the header's label and is no further on than a
+    // key is long, counts as far as what follows its header looks like one: a page that names the
+    // header, as `grep` prints it, keeps its cut.
     [[nodiscard]] std::size_t
     cut_before(std::string_view text, std::size_t at, bool more = false) const;
     [[nodiscard]] std::size_t cut_behind(std::string_view text, std::size_t at) const;
@@ -171,7 +182,7 @@ private:
     enum class Unclosed : std::uint8_t { to_the_end, by_body };
     [[nodiscard]] Found search(std::string_view text, char before, Unclosed unclosed) const;
     // `text` with a mark for each of the spans.
-    [[nodiscard]] static std::string without(std::string_view text, const std::vector<Span>& spans);
+    [[nodiscard]] static std::string without(std::string_view text, const Found& found);
 
     // A part of a text as far as a secret can reach around `at`, and what is in it.
     struct Around {
@@ -229,7 +240,7 @@ private:
 
     const Scrubber* scrubber_;
     std::string pending_;
-    char before_ = '\0'; // the last byte emitted
+    char before_ = '\0'; // the last byte emitted, as find() takes it
     Mode mode_ = Mode::text;
 };
 

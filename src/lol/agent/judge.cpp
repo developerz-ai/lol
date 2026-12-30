@@ -51,7 +51,7 @@ Judge::judge(std::string_view goal,
     }
     items = shown(items);
     const auto asked = shown(goal);
-    const auto ev = shown(evidence.render());
+    const auto ev = shown(evidence.render(redact_));
     std::array vars{
         prompt::Var{"goal", asked}, prompt::Var{"done_when", items}, prompt::Var{"evidence", ev}};
     auto text = prompt::render(prompt_, vars);

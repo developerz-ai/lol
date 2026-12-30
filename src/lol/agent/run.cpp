@@ -361,8 +361,10 @@ boost::asio::awaitable<std::vector<std::string>> bent_gaps(Agent& agent,
     for (const auto& file : files) {
         shown += part_about(diff, file);
     }
-    const auto change = rows_of(evidence.loosened, files) + (shown.empty() ? diff : shown);
-    const auto goal = pins.goal_with_user_lines();
+    // Without keys, each by itself, before they are one question.
+    const auto change =
+        agent.scrubbed(rows_of(evidence.loosened, files)) + (shown.empty() ? diff : shown);
+    const auto goal = agent.scrubbed(pins.goal_with_user_lines());
     const auto sources = read_before(evidence, files);
     const auto answer = co_await on_behalf(
         agent, judging.judge.ask(bent_question(goal, sources, change), failover_notice(observer)));

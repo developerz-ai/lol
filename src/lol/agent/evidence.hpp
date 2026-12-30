@@ -73,7 +73,10 @@ struct Evidence {
     // Did the request change a file, a data file that git ignores included? Not its PRs: they are
     // the session's, so a question after a run that opened one has some.
     [[nodiscard]] bool changed() const;
-    [[nodiscard]] std::string render() const;
+    // `redact`: what each part goes through by itself (Judge::Redact), a file of the change as one:
+    // what one names is not the start of a key that ends in another.
+    [[nodiscard]] std::string
+    render(const std::function<std::string(std::string_view)>& redact = {}) const;
     // Over everything but the final text, what was said before and what was sent back: a new fact,
     // or none.
     [[nodiscard]] std::uint64_t fingerprint() const;

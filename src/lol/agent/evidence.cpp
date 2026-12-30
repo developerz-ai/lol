@@ -289,13 +289,16 @@ bool Evidence::changed() const {
     return !data.empty() || (!diff_stat.empty() && !diff_stat.starts_with("unavailable: "));
 }
 
-std::string Evidence::render() const {
+std::string Evidence::render(const std::function<std::string(std::string_view)>& redact) const {
+    const auto own = [&redact](std::string_view text) {
+        return redact ? redact(text) : std::string(text);
+    };
     // What a later round repeats comes first and what it changes last (the final message), so two
     // rounds share a cached prefix.
     std::string out;
     if (!conversation.empty()) {
         out += "Said before this request (quoted, the newest last; context, not the goal):\n" +
-               conversation + "\n\n";
+               own(conversation) + "\n\n";
     }
     out += std::format("Commands run this session, and every other tool call (at most {}; "
                        "their output below them, whole unless a line says that lol shortened or "
@@ -354,7 +357,7 @@ std::string Evidence::render() const {
             const auto& p = proofs[i];
             const auto& c = p.call;
             out += std::format("- item \"{}\": #{} [{}] {}{} → {}{}\n",
-                               one_line(p.item),
+                               one_line(own(p.item)),
                                c.seq,
                                c.agent,
                                c.tool == "bash" ? "" : c.tool + " ",
@@ -374,34 +377,41 @@ std::string Evidence::render() const {
         out += size + "\n";
     }
     if (!change.empty()) {
-        out += "\nWhat the run changed in them (its new tests by name):\n" + change;
+        out += "\nWhat the run changed in them (its new tests by name):\n";
+        for (std::string_view rest = change; !rest.empty();) { // a file's own lines have a mark
+            const auto next = rest.find("\n--- ");
+            const auto file = rest.substr(0, next == rest.npos ? rest.size() : next + 1);
+            out += own(file);
+            rest.remove_prefix(file.size());
+        }
     }
     if (!loosened.empty()) {
-        out += "\nChecks this run changed (lol compared them):\n" + loosened + "\n";
+        out += "\nChecks this run changed (lol compared them):\n" + own(loosened) + "\n";
     }
     if (!hosts.empty()) {
-        out += "\n" + hosts + "\n";
+        out += "\n" + own(hosts) + "\n";
     }
     if (!data.empty()) {
         out += "\nData files in the checkout, also ones git ignores, that changed while the run "
                "worked (lol compared them):\n" +
-               data + "\n";
+               own(data) + "\n";
     }
     if (!unpushed.empty()) {
-        out += "\n" + unpushed + "\n";
+        out += "\n" + own(unpushed) + "\n";
     }
     if (!user_work.empty()) {
         out += "\nUncommitted before the request started (the user's, set apart: lol compared each "
                "with how it was, so none needs checking):\n";
-        out += user_work + "\n";
+        out += own(user_work) + "\n";
     }
     if (!ledger.empty()) {
-        out += "\nThis run's PRs, as its own tools reported them:\n" + ledger + "\n";
+        out += "\nThis run's PRs, as its own tools reported them:\n" + own(ledger) + "\n";
     }
-    out += "\nPR states:\n" + pr_states + "\n";
+    out += "\nPR states:\n" + own(pr_states) + "\n";
     if (!status_yml.empty()) {
         out += "\nstatus.yml (quoted):\n";
-        for (std::string_view rest = status_yml; !rest.empty();) {
+        const auto quoted = own(status_yml);
+        for (std::string_view rest = quoted; !rest.empty();) {
             const auto line = rest.substr(0, rest.find('\n'));
             rest.remove_prefix(std::min(rest.size(), line.size() + 1));
             out += std::format("> {}\n", line);
@@ -412,7 +422,8 @@ std::string Evidence::render() const {
         // The newest first when not all of their output fits.
         auto left = kEvidenceOutput / 4;
         std::vector<std::string> rows;
-        for (const auto& what : running | std::views::reverse) {
+        for (const auto& one : running | std::views::reverse) {
+            const auto what = own(one);
             const auto head = what.substr(0, what.find('\n'));
             const auto output =
                 std::string_view(what).substr(std::min(what.size(), head.size() + 1));
@@ -432,7 +443,7 @@ std::string Evidence::render() const {
         out += "\nGaps you sent back before in this run (the agent worked on them since):\n";
         const auto from = sent_back.size() - std::min(sent_back.size(), kSentBackShown);
         for (const auto& gap : sent_back | std::views::drop(from)) {
-            out += std::format("- {}\n", middle_cut(one_line(gap), kArgsMax));
+            out += std::format("- {}\n", middle_cut(one_line(own(gap)), kArgsMax));
         }
     }
     // The agent's own words, quoted line by line: a heading or a ledger-like row in them can
@@ -441,7 +452,8 @@ std::string Evidence::render() const {
     if (final_text.empty()) {
         out += "> (empty)";
     }
-    for (std::string_view rest = final_text; !rest.empty();) {
+    const auto last = own(final_text);
+    for (std::string_view rest = last; !rest.empty();) {
         auto line = rest.substr(0, rest.find('\n'));
         rest.remove_prefix(std::min(rest.size(), line.size() + 1));
         out += "> ";

@@ -105,7 +105,12 @@ RunResult drive_rig(Rig& rig, std::string prompt) {
             auto services = r.services();
             services.now = r.now;
             Agent agent(ex2, spec, services);
-            Judge judge(r.judge_model, "judge-model", std::string(kJudgePrompt));
+            Judge judge(r.judge_model,
+                        "judge-model",
+                        std::string(kJudgePrompt),
+                        [&r](std::string_view text) {
+                            return lol::config::scrubbed(text, r.scrubber ? r.scrubber() : nullptr);
+                        });
             EvidenceCollector ev(r.shell, r.dir.path(), "abc123");
             ev.use_ledger(&r.ledger);
             Judging judging{judge, ev, r.commands, &r.report};
@@ -1349,13 +1354,21 @@ TEST_CASE("run: met with a test bent to fit is asked about once more, once a fil
         words = "the fee is 2.9 % now";
         rounds = 1;
     }
+    std::string more;
+    SECTION("the header of a private key in the user's words takes the change with it no more") {
+        prompt = std::format("Read \"{}\" too. The fee is 2.9 % now", kPemBegin);
+        words = "too. The fee is 2.9 % now";
+        more = "+    end = \"-----END PRIVATE KEY-----\"\n";
+        rounds = 1;
+    }
     Rig rig(prompt);
     rig.shell.on("git diff --numstat", 0, std::string("1\t1\trates.py\0", 13));
     rig.shell.on(
         "git diff --no-color --no-ext-diff -U1 abc123 -- ':(top,literal)tests/fee_test.py'",
         0,
         "diff --git a/tests/fee_test.py b/tests/fee_test.py\n"
-        "-    assert fee(1000) == 61\n+    assert fee(1000) == 59\n");
+        "-    assert fee(1000) == 61\n+    assert fee(1000) == 59\n" +
+            more);
     rig.loosened = [] { return bent_check(); };
     rig.model.respond([](const auto&) { return FakeProvider::Reply(say(std::string(kReport))); });
     rig.judge_model.respond([&words](const auto& req) {
@@ -1372,7 +1385,7 @@ TEST_CASE("run: met with a test bent to fit is asked about once more, once a fil
     const auto asked = rig.judge_model.requests();
     REQUIRE(asked.size() == rounds + 1); // a verdict a round, and the one question
     CHECK(last_text(asked[1]).contains("+    assert fee(1000) == 59"));
-    CHECK(last_text(asked[1]).contains(prompt));
+    CHECK(last_text(asked[1]).contains(lol::config::scrubbed(prompt, nullptr)));
     CHECK(last_text(asked[1]).contains(
         "do not ask for what the old test guarded to go: no.\n")); // see bent.cpp
     if (rounds == 2) {

@@ -291,7 +291,7 @@ TEST_CASE("e2e: the judge reads on behind the header of a private key", "[e2e]")
         return q.body.contains("You are the judge of an autonomous engineering run");
     });
     REQUIRE(asked != requests.end());
-    CHECK(asked->body.contains("PRIVATE KEY-----"));
+    CHECK(asked->body.contains("  | «the header of a private key»"));
     CHECK(asked->body.contains("  | AFTER-IT"));
     CHECK(asked->body.contains("BUILT"));
 }

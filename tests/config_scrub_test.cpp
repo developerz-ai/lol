@@ -85,6 +85,33 @@ TEST_CASE("scrub: common key shapes are redacted", "[config][scrub]") {
                  " KEY-----\nMIIEow") == "x " + r());
 }
 
+TEST_CASE("scrub: a key starts behind a break as JSON and source write it", "[config][scrub]") {
+    // Failure first: the `n` of `\n` was a letter in front of the key, which so was the end of a
+    // word: a call's arguments, with a key at the start of a line in them, went to the judge whole.
+    const std::string token = std::string("ghp_") + "abcdefghijklmnopqrstuvwxyzABCDEFGHIJ";
+    for (const auto* const br :
+         {R"(\n)", R"(\r)", R"(\t)", R"(\r\n)", R"(\n\n\t)", R"(\\n)", R"(\\\\t)"}) {
+        CAPTURE(br);
+        CHECK(redact(std::format(R"({{"content":"a{0}{1}{0}b"}})", br, token)) ==
+              std::format(R"({{"content":"a{0}{1}{0}b"}})", br, r()));
+        CHECK(redact(br + token) == br + r());
+    }
+    CHECK(redact(R"(C:\new\)" + token) == R"(C:\new\)" + r());
+    // Not behind any other letter, and a word that only starts like a break is none of a key's.
+    for (const std::string text : {R"(\nested-token-0123456789abcdef)",
+                                   R"(\ntask-0123456789abcdefghij)",
+                                   R"(\desk-0123456789abcdefghij)",
+                                   R"(\nsk-learn-is-a-python-library-name)",
+                                   "nsk-0123456789abcdefghij",
+                                   "n\\ask-0123456789abcdefghij"}) {
+        CHECK(redact(text) == text);
+    }
+    // Nor does the break get lost where only a part of the text is read for a cut: a key as long as
+    // that part starts at its edge.
+    const auto longest = R"(x\nghp_)" + std::string(17'000, 'a');
+    CHECK(lol::config::first_bytes(longest, 3 + lol::config::kLongestSecret, nullptr) == R"(x\n)");
+}
+
 TEST_CASE("scrub: ordinary URLs and what looks like a signature stay as they are",
           "[config][scrub]") {
     const std::string digits(40, '7'); // an id, however long, is not the 64 hex digits of S3
@@ -147,6 +174,9 @@ TEST_CASE("scrub: the signature of a signed URL goes, the rest of the URL stays"
          R"({"url":"https:\/\/x\/k?sig=)" + r() + "\"}"},
         {R"({"url":"https://x/k?a=1\u0026X-Amz-Signature=)" + hex + "\"}",
          R"({"url":"https://x/k?a=1\u0026X-Amz-Signature=)" + r() + "\"}"},
+        // JSON in JSON, and what comes behind it there.
+        {R"("{\"u\":\"https:\\/\\/x\\/k?a=1\\u0026sig=aB3\\/)" + base64 + R"(\\nb\"}")",
+         R"("{\"u\":\"https:\\/\\/x\\/k?a=1\\u0026sig=)" + r() + R"(\\nb\"}")"},
     };
     const Scrubber scrubber{std::vector<std::string>{}};
     for (const auto& c : cases) {
@@ -380,16 +410,33 @@ TEST_CASE("scrub: by its body, a header takes no text with it that is no key", "
         "commit 3f1a9b0c7d2e4f5a6b7c8d9e0f1a2b3c4d5e6f70\n"
         " a.cpp | 60 +++++++++++++++++++++++++++++++++++++++++++++++++++++++-----\n"
         "============================ 3 passed in 0.12s ============================\n";
-    CHECK(clean(source) == source);
-    CHECK(redact(source) != source); // as ever
-    // The END line of another text further on, in another file of a diff, does not make it one.
+    const auto marked = [](std::string text) {
+        return text.replace(text.find(kBegin), kBegin.size(), "«the header of a private key»");
+    };
+    CHECK(clean(source) == marked(source));
+    CHECK(redact(source) == "if (text.contains(\"" + r()); // as ever
+    // So that it is no start of one when this text is a part of another that is scrubbed again.
+    CHECK(clean(marked(source) + key_body(5)) == marked(source) + key_body(5));
+    // The END line of another text further on, in another file of a diff, does not make it one, nor
+    // does that of anything else but such a key.
     const auto far = source + std::string(17'000, '.') + "\n" + std::string(kEnd) + "\n";
-    CHECK(clean(far) == far);
+    CHECK(clean(far) == marked(far));
+    for (const auto* const other : {"CERTIFICATE", "RSA PRIVATE KEY", "PRIVATE KEY BLOCK"}) {
+        const auto closed = std::format("{}-----END {}-----\n", source, other);
+        CHECK(clean(closed) == marked(closed));
+        cut_everywhere(closed, closed.size(), closed.size(), nullptr); // no cut moves, either
+    }
+    const std::string rsa = "-----BEGIN RSA PRIVATE"
+                            " KEY-----";
+    CHECK(clean(std::format("{0}\n{1}\nanything\n{1}\n-----END RSA PRIVATE KEY-----\n{1}",
+                            rsa,
+                            kEnd)) == std::format("{}\n{}", r(), kEnd));
     // One that is a key goes, with all that stands between its lines, and what follows stays.
     const auto broken = std::format("{}\n{}exit=0 (12 ms)\n", kBegin, key_body(5));
     CHECK(clean("a\n" + broken) == "a\n" + r() + "\nexit=0 (12 ms)\n");
     const auto apart = source + std::string(600, '.') + "\n";
-    CHECK(clean(apart + broken) == apart + r() + "\nexit=0 (12 ms)\n");
+    CHECK(clean(apart + broken) == marked(apart) + r() + "\nexit=0 (12 ms)\n");
+    CHECK(clean(rsa + "\n" + broken) == r() + "\nexit=0 (12 ms)\n");
     const auto whole = std::format("{}\nanything at all\n{}", kBegin, kEnd);
     CHECK(clean("a\n" + whole + "\nb") == "a\n" + r() + "\nb");
 }
@@ -642,6 +689,7 @@ TEST_CASE("scrub: every SIMD implementation of the start prefilter scrubs like s
                                                "mixedKey12345678",
                                                "mar_live_ab12cd34",
                                                "\n",
+                                               "\\n",
                                                "日本"};
     std::vector<std::string> inputs;
     for (int round = 0; round < 80; ++round) {
@@ -711,6 +759,7 @@ TEST_CASE("scrub stream: every chunk is whole characters, wherever the text is s
         "→" + key + "—" + key + "🙂",
         "é" + wide + "é→" + wide,
         "—" + shape + " → " + shape + "—日本",
+        R"(→\n)" + shape + R"(\\t)" + shape + R"(\r\n)" + key,
         std::string{"→ -----BEGIN RSA "} +
             "PRIVATE KEY-----\nMIIé\n-----END RSA PRIVATE KEY----- → —",
         "🙂🙂🙂🙂🙂🙂🙂🙂🙂🙂🙂🙂🙂🙂🙂🙂🙂🙂 ghp_🙂 sk-→ " + key.substr(0, 9) + "→",

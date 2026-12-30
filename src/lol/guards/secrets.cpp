@@ -74,7 +74,7 @@ std::optional<std::string_view> key_shape_in(std::string_view text) {
     }());
     KeyRun run;
     for (auto i = kStarts.find(text); i != simd::kNpos; i = kStarts.find(text, i + 1)) {
-        if (i > 0 && word_char(text[i - 1])) {
+        if (word_char(config::last_before(text.substr(0, i)))) {
             continue; // a shape starts a word: "task-…" holds "sk-"
         }
         const config::KeyShape* shape = nullptr;
