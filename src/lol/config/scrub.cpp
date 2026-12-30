@@ -111,13 +111,24 @@ bool is_upper(char c) {
 // The lines of a key's body are no shorter than this, but for the last one.
 constexpr std::size_t kShortestLine = 16;
 
+// Whether letters in a row are random by their case alone, digits or not. In a long name one in six
+// is a capital, in random letters one in two: of 1,523 names of real source 8 have three in ten, of
+// random lines of 48 letters all but one in 200 do, and one in 5,000 of those has no digit.
+bool random_case(std::string_view piece) {
+    constexpr std::size_t kLong = 48;
+    const auto capitals = static_cast<std::size_t>(std::ranges::count_if(piece, is_upper));
+    const auto small = static_cast<std::size_t>(
+        std::ranges::count_if(piece, [](char c) { return c >= 'a' && c <= 'z'; }));
+    return piece.size() >= kLong && std::min(capitals, small) * 10 >= piece.size() * 3;
+}
+
 // Whether letters and digits in a row are a piece of a key, at whatever width its lines were
-// wrapped: as mixed as random ones are. A long name is not (48 random letters without a digit are
-// one in 5,000). `+` and `/` end a piece, as a path would be one otherwise.
+// wrapped: as mixed as random ones are. `+` and `/` end a piece, as a path would be one otherwise.
 bool of_key(std::string_view piece) {
-    return piece.size() >= kShortestLine && std::ranges::any_of(piece, is_digit) &&
-           std::ranges::any_of(piece, is_upper) &&
-           std::ranges::any_of(piece, [](char c) { return is_letter(c) && !is_upper(c); });
+    return random_case(piece) ||
+           (piece.size() >= kShortestLine && std::ranges::any_of(piece, is_digit) &&
+            std::ranges::any_of(piece, is_upper) &&
+            std::ranges::any_of(piece, [](char c) { return is_letter(c) && !is_upper(c); }));
 }
 
 // Whether a piece with a `_` beside it is one all the same, as where the line breaks of a key were
@@ -130,7 +141,7 @@ bool of_key_in_name(std::string_view piece) {
             ++numbers;
         }
     }
-    return piece.size() >= kLong && numbers >= 2;
+    return random_case(piece) || (piece.size() >= kLong && numbers >= 2);
 }
 
 // Whether what stands alone on a line behind a piece of a key can be more of it: a word (`PASS`) is
@@ -920,6 +931,74 @@ Marks marks_in(std::string_view text) {
         return n;
     };
     return {.redacted = count(kRedacted), .named = count(kHeaderNamed)};
+}
+
+bool holds_each(std::string_view text, const std::map<std::string, std::size_t>& keys) {
+    // Aho–Corasick over the keys. A node counts how much more often the text has what it stands for
+    // than the keys do.
+    struct Node {
+        std::uint32_t child = 0; // the first one, and the next one of the same parent; 0: none
+        std::uint32_t sibling = 0;
+        std::uint32_t fail = 0;
+        char letter = 0;
+        std::int64_t more = 0;
+    };
+
+    std::vector<Node> nodes(1);
+    const auto child = [&nodes](std::uint32_t at, char letter) {
+        auto next = nodes[at].child;
+        while (next != 0 && nodes[next].letter != letter) {
+            next = nodes[next].sibling;
+        }
+        return next;
+    };
+    const auto step = [&nodes, &child](std::uint32_t at, char letter) {
+        auto next = child(at, letter);
+        while (next == 0 && at != 0) {
+            at = nodes[at].fail;
+            next = child(at, letter);
+        }
+        return next;
+    };
+    std::vector<std::uint32_t> ends; // of each key
+    for (const auto& [key, times] : keys) {
+        std::uint32_t at = 0;
+        for (const char letter : key) {
+            auto next = child(at, letter);
+            if (next == 0) {
+                next = static_cast<std::uint32_t>(nodes.size());
+                nodes.push_back({.sibling = nodes[at].child, .letter = letter});
+                nodes[at].child = next;
+            }
+            at = next;
+        }
+        ends.push_back(at);
+    }
+    std::vector<std::uint32_t> order{0}; // breadth first: what a node falls back to is in front
+    for (std::size_t i = 0; i < order.size(); ++i) {
+        const auto at = order[i];
+        for (auto next = nodes[at].child; next != 0; next = nodes[next].sibling) {
+            nodes[next].fail = at == 0 ? 0 : step(nodes[at].fail, nodes[next].letter);
+            order.push_back(next);
+        }
+    }
+    const auto pass = [&nodes, &step](std::string_view over, std::int64_t weight) {
+        searched().fetch_add(over.size(), std::memory_order_relaxed);
+        std::uint32_t at = 0;
+        for (const char letter : over) {
+            at = step(at, letter);
+            nodes[at].more += weight;
+        }
+    };
+    pass(text, 1);
+    for (const auto& [key, times] : keys) {
+        pass(key, -static_cast<std::int64_t>(times));
+    }
+    // Where one ends, the shorter ones that it ends in do, too.
+    for (const auto at : order | std::views::drop(1) | std::views::reverse) {
+        nodes[nodes[at].fail].more += nodes[at].more;
+    }
+    return std::ranges::all_of(ends, [&nodes](std::uint32_t at) { return nodes[at].more >= 0; });
 }
 
 namespace {

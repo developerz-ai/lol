@@ -5,6 +5,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <map>
 #include <span>
 #include <string>
 #include <string_view>
@@ -245,8 +246,15 @@ struct Marks {
 
 [[nodiscard]] Marks marks_in(std::string_view text);
 
-// How many bytes secrets_in() and marks_in() have read in this process, on whichever thread: what a
-// test holds the cost of a page or an edit to.
+// Whether a text has each of some keys, which come with how often there is one, as often as all of
+// them together do. A place counts for each key that it is one of: one inside another, and one that
+// shares letters with it. So nothing that the keys were is lost, wherever in the text each of them
+// went. One pass over the text and the keys, however many there are.
+[[nodiscard]] bool holds_each(std::string_view text,
+                              const std::map<std::string, std::size_t>& keys);
+
+// How many bytes secrets_in(), marks_in() and holds_each() have read in this process, on whichever
+// thread: what a test holds the cost of a page or an edit to.
 [[nodiscard]] std::uint64_t bytes_searched() noexcept;
 
 // Scrubs a stream of chunks (SSE text deltas, log lines): holds back just enough tail to catch a

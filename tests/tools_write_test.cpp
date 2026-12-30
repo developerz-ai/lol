@@ -216,6 +216,55 @@ TEST_CASE("write: a key that the file has twice is not lost at one place", "[too
     CHECK(attempt(both, std::format("B=\"{}\"\nA=\"{}\"\n", longer, one))); // in any order
 }
 
+TEST_CASE("write: keys that share letters in the text are all there", "[tools][write]") {
+    // Failure first: the longer one took the only place of the shorter one, and it was refused.
+    const std::string mark(lol::config::kRedacted);
+    const lol::config::Scrubber known{std::vector<std::string>{"abcdefghijkl", "ijklmnop"}};
+    ToolHarness h;
+    h.services.scrubber = [&known] { return &known; };
+    put(h.dir, "a.env", "abcdefghijkl\nijklmnop\n");
+    read_it(h, "a.env");
+    const auto r = write(h, "a.env", mark + "\nabcdefghijklmnop\nabcdefghijkl\n");
+    INFO(r.content);
+    CHECK_FALSE(r.is_error);
+}
+
+TEST_CASE("write: many keys cost a pass over the text, not one each", "[tools][write]") {
+    // Failure first: the text was searched from its start for each key that the file has.
+    const std::string mark(lol::config::kRedacted);
+    ToolHarness h;
+    h.services.scrubber = lol::test::fake_keys;
+    const auto searched = [&h](const std::string& theirs, const std::string& ours, bool refused) {
+        put(h.dir, "a.log", theirs);
+        read_it(h, "a.log");
+        const auto before = lol::config::bytes_searched();
+        const auto r = write(h, "a.log", ours);
+        INFO(r.content.substr(0, 300));
+        CHECK(r.is_error == refused);
+        // The file and what is searched twice of it, then the text: for marks, for the first key,
+        // and for all of them, with those themselves.
+        CHECK(lol::config::bytes_searched() - before <
+              theirs.size() + 64UZ * 1024 + 4 * (ours.size() + 1024));
+    };
+    const std::string plain(1024UZ * 1024, '.');
+    std::string copies;
+    for (int i = 0; i < 100'000; ++i) {
+        copies += std::format("{}\n", lol::test::kFakeKey);
+    }
+    searched(copies, std::format("{}{}\n{}\n", mark, plain, lol::test::kFakeKey), true);
+    searched(copies, mark + plain + copies, false);
+    // As many different ones, in another order and with one of them gone.
+    const auto token = [](int i) { return std::format("ghp_{:036}\n", i); }; // made up
+    std::string different;
+    std::string turned;
+    for (int i = 0; i < 20'000; ++i) {
+        different += token(i);
+        turned += token(19'999 - i);
+    }
+    searched(different, mark + plain + turned, false);
+    searched(different, mark + plain + turned.substr(41), true);
+}
+
 TEST_CASE("write: looking for a key stops at the first one", "[tools][write]") {
     ToolHarness h;
     h.services.scrubber = lol::test::fake_keys;

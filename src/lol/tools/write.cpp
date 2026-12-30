@@ -20,6 +20,7 @@
 #include <algorithm>
 #include <chrono>
 #include <format>
+#include <map>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -116,27 +117,6 @@ unread(std::string why, const std::filesystem::path& path, Ctx& ctx) {
     co_return page;
 }
 
-// Whether a text has all of these keys, each at a place of its own: one that stands in the file
-// twice is lost when the text has it once.
-bool has_each(std::string text, std::vector<std::string> keys) {
-    // The longest first, as one may be a part of another, and the same ones one behind the other.
-    std::ranges::sort(keys, [](const std::string& a, const std::string& b) {
-        return std::pair(b.size(), std::string_view(b)) < std::pair(a.size(), std::string_view(a));
-    });
-    const std::string* before = nullptr;
-    std::size_t from = 0;
-    for (const auto& key : keys) {
-        const auto at = text.find(key, before != nullptr && *before == key ? from : 0);
-        if (at == std::string::npos) {
-            return false;
-        }
-        from = at + key.size();
-        text.replace(at, key.size(), key.size(), '\0');
-        before = &key;
-    }
-    return true;
-}
-
 // An error where `content` would lose a key of the file it replaces that the model does not know:
 // `read` shows none that goes over a line break, and in a history restored from lol.db a mark of
 // the scrubber stands for each, so with a mark in the text all of them have to be in it. The file
@@ -166,9 +146,12 @@ std::expected<void, std::string> keeps_keys(const MappedFile& file,
                               mark));
     };
     Keys keys(file, known, kAhead);
-    std::string text;                // `content` with `\n` for each line end, as the keys below
-    std::vector<std::string> needed; // the keys it must have
-    std::size_t bytes = 0;           // in them
+    // What it may hold of keys is what the text has room for, and a little for those that share
+    // letters in it.
+    constexpr std::size_t kShared = 64UZ * 1024;
+    std::string text; // `content` with `\n` for each line end, as the keys below
+    std::map<std::string, std::size_t> needed; // the keys it must have, and how often
+    std::size_t bytes = 0;                     // in them
     for (std::uint64_t from = 0;;) {
         const auto found = keys.next(from, Keys::kEnd);
         if (!found) {
@@ -189,15 +172,19 @@ std::expected<void, std::string> keeps_keys(const MappedFile& file,
         if (needed.empty()) {
             text = edit::with_endings(content, false);
         }
-        const auto& last = needed.emplace_back(edit::with_endings(*as_it_is, false));
-        bytes += last.size();
-        // No more of them are held than the text can have, and none is looked for behind one that
-        // is missing.
-        if (bytes > text.size() || !text.contains(last)) {
-            return lost();
+        const auto [one, is_new] = needed.try_emplace(edit::with_endings(*as_it_is, false));
+        ++one->second;
+        if (is_new) {
+            bytes += one->first.size();
+            // The first one is looked for at once: where the text has none, as with a mark in its
+            // place, the rest of the file need not be searched.
+            if (bytes > text.size() + kShared ||
+                (needed.size() == 1 && !config::holds_each(text, needed))) {
+                return lost();
+            }
         }
     }
-    if (!has_each(std::move(text), std::move(needed))) {
+    if (!config::holds_each(text, needed)) {
         return lost();
     }
     return {};

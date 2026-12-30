@@ -11,6 +11,8 @@
 #include <array>
 #include <cstddef>
 #include <format>
+#include <iterator>
+#include <map>
 #include <numeric>
 #include <random>
 #include <string>
@@ -508,6 +510,7 @@ TEST_CASE("scrub: a name of any length behind a header is no key", "[config][scr
           "def test_ThatParsingAPrivateKeyFailsWhenItsHeaderIsNotClosed_rsa():",
           "def test_ThatParsingAnEd25519KeyFailsWhenItsHeaderIsNotClosedAtAll_():",
           "class PrivateKeyWithoutAnEndLineIsNotAcceptedByTheReaderException {",
+          "use(\"LLVMOrcCAPIDefinitionGeneratorTryToGenerateFunction\")", // 29 % of it capitals
           "--- FAIL: TestParsePrivateKeyReturnsAnErrorWhenTheHeaderIsTruncated"}) {
         const auto text =
             std::format("if (s.contains(\"{}\")) {{\n    parse(s);\n}}\n{}\nend\n", kBegin, source);
@@ -523,6 +526,84 @@ TEST_CASE("scrub: a name of any length behind a header is no key", "[config][scr
                             kBegin,
                             "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQDf")) == r() + "_x");
     CHECK_FALSE(clean(std::format("{}\n{}", kBegin, line)).contains(line.substr(0, 12)));
+}
+
+TEST_CASE("scrub: a line of a private key without a digit is one", "[config][scrub]") {
+    // Failure first: all that a cut had left of a key was such a line, and it was shown.
+    const std::string line = "MIIEvQIBADANBgkqhkiGqZyXwVuTsRqPoNmLkJiHgFeDcBaAbCdEfGhIjKlMnOpQ";
+    const std::string letters = [&line] {
+        std::string out;
+        std::ranges::copy_if(
+            line, std::back_inserter(out), [](char c) { return c < '0' || c > '9'; });
+        return out;
+    }();
+    REQUIRE(letters.size() == 64);
+    for (const auto size : {48UZ, 56UZ, 64UZ}) {
+        for (const std::string between : {"\n", "\r\n", "\\n", " ", "_", "\n7: "}) {
+            CAPTURE(size, between);
+            const auto text = std::format("{}{}{}", kBegin, between, letters.substr(0, size));
+            CHECK(lol::config::scrubbed(text, nullptr) == r());
+            CHECK(lol::config::scrubbed(text + "\nPASS\n", nullptr) == r() + "\nPASS\n");
+        }
+    }
+}
+
+TEST_CASE("scrub: keys are counted in a text as they are in the keys themselves",
+          "[config][scrub]") {
+    using lol::config::holds_each;
+    using Counts = std::map<std::string, std::size_t>;
+    CHECK(holds_each("", Counts{}));
+    CHECK(holds_each("abcdefghijklmnop\nabcdefghijkl\n",
+                     Counts{{"abcdefghijkl", 1}, {"ijklmnop", 1}}));
+    CHECK_FALSE(holds_each("abcdefghijklmnop", Counts{{"abcdefghijkl", 2}}));
+    // One that is a part of another: the file has it twice then, by itself and in there.
+    CHECK_FALSE(holds_each("long-one-more", Counts{{"long-one", 1}, {"long-one-more", 1}}));
+    CHECK(holds_each("long-one-more long-one", Counts{{"long-one", 1}, {"long-one-more", 1}}));
+    CHECK(holds_each("aaaa", Counts{{"aaa", 2}})); // places that overlap
+
+    // Against a count that looks at each place.
+    const auto count = [](std::string_view text, std::string_view key) {
+        std::size_t n = 0;
+        for (std::size_t at = 0; at < text.size(); ++at) {
+            n += text.substr(at).starts_with(key) ? 1U : 0U;
+        }
+        return n;
+    };
+    std::minstd_rand next(5); // NOLINT(bugprone-random-generator-seed): the same ones each time
+    const auto random = [&next](std::size_t n) { return (next() >> 8U) % n; };
+    const auto letters = [&random](std::size_t size, std::size_t kinds) {
+        std::string out;
+        while (out.size() < size) {
+            out += std::string_view("ab\n").at(random(kinds));
+        }
+        return out;
+    };
+    std::size_t held = 0;
+    for (int i = 0; i < 4000; ++i) {
+        const auto kinds = 1 + random(3);
+        const auto text = letters(random(40), kinds);
+        Counts keys;
+        for (std::size_t n = random(5); n > 0; --n) {
+            const auto from = random(text.size() + 1);
+            const auto key =
+                random(4) == 0 ? letters(1 + random(5), kinds) : text.substr(from, 1 + random(6));
+            if (!key.empty()) {
+                ++keys[key];
+            }
+        }
+        const bool want = std::ranges::all_of(keys, [&](const auto& one) {
+            std::size_t needed = 0;
+            for (const auto& [key, times] : keys) {
+                needed += times * count(key, one.first);
+            }
+            return count(text, one.first) >= needed;
+        });
+        CAPTURE(text, i);
+        CHECK(holds_each(text, keys) == want);
+        held += want ? 1U : 0U;
+    }
+    CHECK(held > 500); // and as many are refused
+    CHECK(held < 3500);
 }
 
 TEST_CASE("scrub: a private key between its header and its END line is one at any width",
