@@ -225,6 +225,62 @@ class TestContainer(unittest.TestCase):
         self.assertNotIn("the-key-77", argv)
         self.assertEqual(env, "env=the-key-77")
 
+    # A container engine whose lol has made one call, says what `body` says and has a second call out.
+    ENGINE = """#!{python}
+import json, os, signal, sqlite3, sys, time
+if sys.argv[1] != "run":
+    sys.exit()
+home = next(a.removesuffix(":/home/user") for a in sys.argv if a.endswith(":/home/user"))
+os.makedirs(home + "/.lol")
+db = sqlite3.connect(home + "/.lol/lol.db")
+db.execute("CREATE TABLE usage (cost_usd REAL)")
+def used(cost):
+    db.execute("INSERT INTO usage VALUES (?)", (cost,))
+    db.commit()
+def say(**event):
+    print(json.dumps(event), flush=True)
+def stopped(*_):
+    used(0.002)  # what lol thinks the call it had out has cost
+    say(t="text", agent="main", delta="x" * 300_000)  # more than a pipe holds
+    say(t="done", agent="main", exit=1, report="stopped by SIGTERM")
+    sys.exit(1)
+signal.signal(signal.SIGTERM, stopped)
+used(0.01)
+{body}
+time.sleep(60)
+"""
+    LISTS = "say(t='tool', agent='main', name='done_when', args={'items': ['a']})\n"
+
+    def tried(self, body: str, timeout: float = 60) -> dict:
+        with tempfile.TemporaryDirectory() as d:
+            engine = Path(d) / "docker"
+            engine.write_text(self.ENGINE.format(python=sys.executable, body=body))
+            engine.chmod(0o755)
+            args = argparse.Namespace(engine=str(engine), image="img", lol="/b/lol", model="m",
+                                      try_cost=0.01, timeout=timeout, stop="list", label="t", user=[])
+            task = early.harness.load_tasks(early.harness.TASKS_DIR, ["31-shop-orders-nightly"])[0]
+            with unittest.mock.patch.dict(early.os.environ, {"OPENROUTER_API_KEY": "k"}):
+                return early.one_try(args, task, 1, Path(d), "r")
+
+    def test_lol_is_asked_to_end_and_its_last_call_counts(self):
+        # The normal end of a try: it was killed with a call out, which stood nowhere.
+        row = self.tried(self.LISTS)
+        self.assertEqual((row["stopped"], row["done_when"], row["void"]), ("list", ["a"], False))
+        self.assertAlmostEqual(row["cost_usd"], 0.012)
+
+    def test_a_try_that_had_to_be_killed_has_an_unknown_cost(self):
+        with unittest.mock.patch.object(early.harness, "GRACE_S", 0.3):
+            row = self.tried("signal.signal(signal.SIGTERM, signal.SIG_IGN)\n" + self.LISTS)
+        self.assertEqual((row["stopped"], row["cost_usd"]), ("list", None))
+
+    def test_a_call_without_a_cost_makes_the_trys_unknown(self):
+        self.assertIsNone(self.tried("used(None)\n" + self.LISTS)["cost_usd"])
+
+    def test_a_try_stopped_at_its_timeout_is_no_sample_though_lol_says_done(self):
+        row = self.tried("", timeout=1)
+        self.assertEqual((row["stopped"], row["void"]), ("timeout", True))
+        self.assertAlmostEqual(row["cost_usd"], 0.012)
+
     def test_the_startup_check_runs_without_the_key(self):
         seen = {}
 
@@ -305,6 +361,23 @@ class TestBudget(unittest.TestCase):
         with self.assertRaisesRegex(early.harness.budget.BudgetError, "never measured"):
             early.harness.budget.check("12-ab", None)
 
+    def test_a_try_of_unknown_cost_leaves_an_unknown_spend(self):
+        self.main(lambda n: {"cost_usd": None if n == 1 else 0.1, "void": n == 1}, "--budget", "12-ab")
+        self.assertEqual(self.spends(), [None])
+        self.assertIn("at least $0.2000", early.harness.budget.read()[-1]["note"])
+
+    def test_a_try_of_unknown_cost_counts_against_the_cap_as_the_most_it_may_cost(self):
+        code, caps = self.main(lambda n: {"cost_usd": None, "void": True}, "--budget", "12-ab",
+                               "--max-cost", "0.35", "--try-cost", "0.1")
+        self.assertEqual((code, len(caps)), (3, 3))
+
+    def test_the_ledger_is_no_result_file(self):
+        kept = self.ledger.read_bytes()
+        with self.assertRaisesRegex(SystemExit, "is an eval budget ledger"):
+            self.main(lambda n: {"cost_usd": 0.1, "void": False}, "--budget", "12-ab",
+                      "--out", str(self.ledger))
+        self.assertEqual(self.ledger.read_bytes(), kept)
+
     def test_the_cap_is_what_the_pool_has_left_and_the_spend_is_recorded(self):
         early.harness.budget.record("12-ab", 0.4, "earlier")
         code, caps = self.main(lambda n: {"cost_usd": 0.05, "void": False}, "--budget", "12-ab",
@@ -321,6 +394,7 @@ class TestBudget(unittest.TestCase):
         self.assertEqual((code, caps), (0, [2.0, 2.0]))
         spend = early.harness.budget.read()[-1]
         self.assertEqual((spend["pool"], spend["usd"], spend["run"]), ("2027-01", 0.1, "tries.jsonl"))
+        self.assertIn("about", spend["note"])
 
     def test_without_a_budget_the_cap_is_required(self):
         with self.assertRaisesRegex(SystemExit, "--max-cost or --budget"):

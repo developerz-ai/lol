@@ -227,13 +227,18 @@ class TestBudget(Base):
             budget.check("m7", 1.0)
 
     def test_a_malformed_ledger_refuses(self):
-        for line in ("not json", '{"t": "spend", "pool": "m7", "usd": -1}',
-                     '{"t": "allocate", "pool": "m7", "usd": null}', '{"t": "gift", "pool": "m7"}',
-                     '{"t": "allocate", "pool": "m7", "usd": 9, "per_run": "2"}',
-                     # Counted in no month: the cap would never see it.
-                     '{"t": "spend", "pool": "month", "usd": 1}'):
+        for line, why in (("not json", "Expecting value"),
+                          ('{"t": "spend", "pool": "m7", "usd": -1, "run": "r"}', "non-negative"),
+                          ('{"t": "allocate", "pool": "m7", "usd": null}', "non-negative"),
+                          ('{"t": "gift", "pool": "m7"}', "allocate|spend"),
+                          ('{"t": "allocate", "pool": "m7", "usd": 9, "per_run": "2"}', "non-negative"),
+                          # Counted in no month: the cap would never see it.
+                          ('{"t": "spend", "pool": "month", "usd": 1, "run": "r"}', "YYYY-MM"),
+                          # Which result did it pay for?
+                          ('{"t": "spend", "pool": "m7", "usd": 1, "note": "for r.jsonl"}', "`run`")):
             self.ledger.write_text(line + "\n")
-            with self.subTest(line), self.assertRaisesRegex(budget.BudgetError, "budget.jsonl:1: "):
+            with self.subTest(line), \
+                    self.assertRaisesRegex(budget.BudgetError, f"budget.jsonl:1: .*{re.escape(why)}"):
                 budget.check("m7", None)
 
     def test_the_cap_is_what_is_left_or_the_asked_cap_when_lower(self):
@@ -285,6 +290,18 @@ class TestBudget(Base):
             "2026-12: $10.00 allocated, $3.0000 spent, $7.0000 left, at most $2.00 a run",
             "m7: $2.00 allocated, $0.0000 spent, $2.0000 left"])
 
+    def test_a_spend_nobody_measured_leaves_the_sum_of_the_others_to_be_seen(self):
+        self.allocate_months()
+        budget.record("2027-01", 1.5, "r1")
+        budget.record("2027-01", None, "r2")
+        self.assertEqual(budget.summary(), "2027-01, this month: $10.00 allocated, at least $1.5000 "
+                                           "spent, 1 spend(s) not measured: refuses runs")
+        with self.assertRaisesRegex(budget.BudgetError, r"never measured \(r2\)"):
+            budget.check("2027-01", None)
+        budget.record("2027-01", 8.5, "r3")  # spent already, whatever r2 cost
+        with self.assertRaisesRegex(budget.BudgetError, "is spent"):
+            budget.check("2027-01", None)
+
     def test_the_committed_ledger_holds_the_plans_pools_and_the_months_cap(self):
         # Every row, not the last one per pool: two allocations of a pool add up.
         rows = budget.read(harness.ROOT / "evals/results/budget.jsonl")
@@ -295,12 +312,84 @@ class TestBudget(Base):
 
     def test_every_result_on_record_stands_in_the_ledger(self):
         # A run that spent and wrote no row leaves the month's total short, and the cap never bites.
+        # Only `run` counts: a note that names a file may say that its cost is not in the row.
         results = harness.ROOT / "evals/results"
-        spends = [r for r in budget.read(results / "budget.jsonl") if r["t"] == "spend"]
-        named = " ".join(f"{r['run']} {r.get('note', '')}" for r in spends)
-        missing = [f.name for f in sorted(results.glob("*.jsonl"))
-                   if f.name != "budget.jsonl" and f.stem not in named]
-        self.assertEqual(missing, [], "add the run's spend row to evals/results/budget.jsonl")
+        paid = {r["run"] for r in budget.read(results / "budget.jsonl") if r["t"] == "spend"}
+        missing = {f"evals/results/{f.name}" for f in results.glob("*.jsonl")
+                   if f.name != "budget.jsonl"} - paid
+        self.assertEqual(missing, set(), "each needs a spend row in evals/results/budget.jsonl whose "
+                                         "`run` is this file (usd null when nobody measured it)")
+
+    def ledgers_by_other_names(self) -> dict[str, Path]:
+        """Paths that all end in a ledger."""
+        there = self.fx.tmp / "there"
+        there.mkdir()
+        (there / "link.jsonl").symlink_to(self.ledger)
+        (there / "dir").symlink_to(self.ledger.parent)
+        os.link(self.ledger, there / "hard.jsonl")
+        other = there / "budget.jsonl"  # another checkout's: this one's runs never hold it
+        other.write_text(self.ledger.read_text())
+        return {"itself": self.ledger, "relative": Path(os.path.relpath(self.ledger)),
+                "a symlink": there / "link.jsonl", "through a directory": there / "dir/budget.jsonl",
+                "a hard link": there / "hard.jsonl", "another checkout's": other}
+
+    def test_no_run_opens_a_ledger_as_its_result(self):
+        self.allocate()
+        kept = self.ledger.read_bytes()
+        for name, out in self.ledgers_by_other_names().items():
+            for pool in ("m7", None):  # a run that no pool pays for can erase it just as well
+                with (self.subTest(name, pool=pool), contextlib.redirect_stdout(io.StringIO()) as said,
+                      self.assertRaisesRegex(budget.BudgetError, "is an eval budget ledger")):
+                    with budget.capped(pool, 1.0, self.fx.tmp / "r.md", out):
+                        self.fail("the run began")
+                self.assertEqual(said.getvalue(), "", "refused before the budget is approved")
+        self.assertEqual(self.ledger.read_bytes(), kept)
+
+    def test_the_task_suite_and_its_report_refuse_the_ledger_as_their_output(self):
+        self.allocate()
+        kept = self.ledger.read_bytes()
+        os.environ[KEY_VAR] = KEY
+        binary, caps = self.fake_lol_with_ledger(0.3)
+        os.environ["LOL_BIN"] = binary
+        rows = self.fx.tmp / "rows.jsonl"
+        rows.write_text(json.dumps({"task": "t", "kind": "bugfix", "agent": "lol", "run": 1, "pass": True,
+                                    "human_messages": 0, "tokens_in": 1, "tokens_out": 1,
+                                    "cache_read": 0, "cost_usd": 0.1, "wall_s": 1.0}) + "\n")
+        for argv in (["run", "lol", "--budget", "m7", "--billing", "ledger",
+                      "--tasks-dir", str(self.fx.tasks), "--workdir", str(self.fx.tmp / "w"),
+                      "--cache", str(self.fx.work / "shared")], ["report", str(rows)]):
+            with (self.subTest(argv[0]), contextlib.redirect_stderr(io.StringIO()) as err,
+                  contextlib.redirect_stdout(io.StringIO())):
+                self.assertEqual(harness.main([*argv, "--out", str(self.ledger)]), 1)
+                self.assertIn("is an eval budget ledger", err.getvalue())
+        self.assertEqual(self.ledger.read_bytes(), kept)
+        self.assertFalse(caps.exists())
+
+    def test_a_row_after_a_line_without_its_end_is_a_line_of_its_own(self):
+        # Someone wrote a cost in by hand, and the editor left no newline: the ledger was lost.
+        self.allocate()
+        text = self.ledger.read_text().rstrip("\n")
+        self.ledger.write_text(text)
+        budget.record("m7", 0.5, "r1")
+        self.assertEqual(self.spends(), [0.5])
+        with contextlib.redirect_stdout(io.StringIO()), \
+                budget.spending("m7", self.fx.tmp / "r2", lambda: (0.25, "")):
+            self.ledger.write_text(text)  # put back by hand, meanwhile
+        self.assertEqual(self.spends(), [0.25])
+
+    def test_a_runs_row_stands_with_null_until_its_cost_is_written_over_it(self):
+        self.allocate()
+        before = self.ledger.read_text()
+        with contextlib.redirect_stdout(io.StringIO()):
+            with budget.spending("m7", self.fx.tmp / "a.jsonl", lambda: (0.5, "")):
+                self.assertEqual([(r["usd"], r["run"]) for r in budget.read()[1:]], [(None, "a.jsonl")])
+                self.allocate("big", 9.0)  # by hand, meanwhile
+            self.assertTrue(self.ledger.read_text().startswith(before))
+            self.assertEqual([(r["pool"], r["usd"]) for r in budget.read()[1:]], [("m7", 0.5), ("big", 9.0)])
+            self.assertRegex(self.ledger.read_text(), r"^(\{.*\}\n){3}$")  # 0.5 is shorter than null
+            with budget.spending("m7", self.fx.tmp / "b.jsonl", lambda: (0.25, "")):
+                self.ledger.write_text(before)  # the file was put back: the row is gone
+            self.assertEqual([(r["usd"], r["run"]) for r in budget.read()[1:]], [(0.25, "b.jsonl")])
 
     def fake_lol_with_ledger(self, cost: float):
         """A lol that writes its calls into the ledger of the HOME it was given."""
@@ -368,7 +457,6 @@ class TestBudget(Base):
         self.assertIn("is spent", err.getvalue())
         self.assertFalse(caps.exists())
 
-
     def child(self, body: str) -> subprocess.Popen:
         """A process of its own on this ledger, which runs `body` with `budget` and `harness`. It
         takes signals as a command in a terminal does, whatever this one was started to ignore."""
@@ -392,10 +480,10 @@ class TestBudget(Base):
     def spends(self):
         return [r["usd"] for r in budget.read() if r["t"] == "spend"]
 
-    def test_a_run_that_a_signal_ends_records_its_spend_and_leaves_no_agent(self):
-        # SIGTERM wrote no row, and the next run was offered the same money. Ctrl-C is the measure.
+    def test_a_run_that_a_signal_ends_records_an_unknown_spend_and_leaves_no_agent(self):
+        # The agent had a call out: no ledger has its cost, and the next run was offered that money.
         for number, code in ((signal.SIGINT, 128 + signal.SIGINT), (signal.SIGTERM, 143),
-                             (signal.SIGHUP, 129)):
+                             (signal.SIGHUP, 129), (signal.SIGKILL, 137)):
             with self.subTest(number.name):
                 self.ledger.unlink(missing_ok=True)
                 self.allocate(usd=2.0)
@@ -422,12 +510,21 @@ class TestBudget(Base):
                 while not pid.exists() and run.poll() is None and time.monotonic() < deadline:
                     time.sleep(0.02)
                 self.assertTrue(pid.exists(), "the agent did not start")
+                agent = int(pid.read_text())
+                self.assertEqual(self.spends(), [None], "on record before the agent starts")
                 run.send_signal(number)
                 ended = run.wait(30)
-                self.assertEqual(self.spends(), [0.3])
+                self.assertEqual(self.spends(), [None])
                 self.assertEqual(ended % 256 if ended >= 0 else 128 - ended, code)
+                with self.assertRaisesRegex(budget.BudgetError, "never measured"):
+                    budget.check("m7", None)
+                if number == signal.SIGKILL:
+                    os.killpg(agent, signal.SIGKILL)  # nobody was left to end it,
+                    (self.fx.tmp / f"w{number}/cache").chmod(0o700)  # nor to unseal the cache
+                    continue
+                self.assertIn("at least $0.3000", budget.read()[-1]["note"])
                 with self.assertRaises(ProcessLookupError):
-                    os.kill(int(pid.read_text()), 0)
+                    os.kill(agent, 0)
 
     def test_a_second_signal_does_not_cut_the_record_short(self):
         # `timeout` signals its child and then the group, a terminal that closes hangs up twice.
@@ -497,11 +594,64 @@ class TestBudget(Base):
     def test_a_signal_while_the_cost_is_read_records_an_unknown_spend(self):
         self.allocate()
         for error in (KeyboardInterrupt, SystemExit):
-            spend = mock.Mock()
-            spend.spent.side_effect = error  # the bill is read over the network: seconds
-            with self.assertRaises(error):
-                harness.record_spend("m7", spend, self.fx.tmp / "rows.jsonl")
+            cost = mock.Mock(side_effect=error)  # the bill is read over the network: seconds
+            with self.assertRaises(error), budget.spending("m7", self.fx.tmp / "rows.jsonl", cost):
+                pass
         self.assertEqual(self.spends(), [None, None])
+
+    def run_on_m7(self, binary: str, *argv, agent: str = "lol") -> int:
+        os.environ.update({KEY_VAR: KEY, f"{agent.upper()}_BIN": binary})
+        with contextlib.redirect_stdout(io.StringIO()):
+            return harness.main(["run", agent, "--budget", "m7", "--billing", "ledger", "--nudges", "0",
+                                 "--tasks-dir", str(self.fx.tasks), "--workdir", str(self.fx.tmp / "w"),
+                                 "--cache", str(self.fx.work / "shared"),
+                                 "--out", str(self.fx.tmp / "rows.jsonl"), *argv])
+
+    def test_an_agent_killed_at_its_timeout_leaves_an_unknown_spend(self):
+        # lol writes a call's cost when it ends: the one it was killed in stands in no ledger.
+        self.allocate()
+        lol, _ = self.fake_lol_with_ledger(0.3)
+        with open(lol, "a") as f:
+            f.write("import time\nsys.stdout.flush()\ntime.sleep(60)\n")
+        self.assertEqual(self.run_on_m7(lol, "--timeout", "0.02", "--k", "2"), 0)
+        self.assertEqual(len((self.fx.tmp / "rows.jsonl").read_text().splitlines()), 2, "it goes on")
+        self.assertEqual(self.spends(), [None])
+        self.assertIn("at least $0.6000", budget.read()[-1]["note"])
+
+    def test_the_keys_bill_does_not_settle_a_call_an_agent_was_killed_in(self):
+        # It is read right after the kill; a host that writes the reply to its end bills it later.
+        sleeps = script(self.fx.tmp / "sleeps", "import time\ntime.sleep(60)\n")
+        with mock.patch.object(harness.Spend, "_key_usage", staticmethod(lambda: 1.0)):
+            for agent in ("lol", "claude"):
+                with self.subTest(agent):
+                    self.ledger.unlink(missing_ok=True)
+                    self.allocate()
+                    self.assertEqual(self.run_on_m7(sleeps, "--timeout", "0.01", "--billing", "openrouter",
+                                                    agent=agent), 0)
+                    self.assertEqual(self.spends(), [None])
+
+    def test_an_agent_that_ends_when_asked_to_at_its_timeout_is_settled(self):
+        self.allocate()
+        lol, _ = self.fake_lol_with_ledger(0.3)
+        with open(lol, "a") as f:
+            f.write(textwrap.dedent("""
+                import signal, time
+                def stopped(*_):  # as lol does: it writes down what the call it had out has cost
+                    db.execute("INSERT INTO usage VALUES (0.05)")
+                    db.commit()
+                    sys.exit(1)
+                signal.signal(signal.SIGTERM, stopped)
+                sys.stdout.flush()
+                time.sleep(60)
+                """))
+        self.assertEqual(self.run_on_m7(lol, "--timeout", "0.03"), 0)
+        self.assertIn("timed out", json.loads((self.fx.tmp / "rows.jsonl").read_text())["error"])
+        self.assertEqual(self.spends(), [0.35])
+
+    def test_an_agent_that_never_started_cost_nothing(self):
+        self.allocate()
+        self.assertEqual(self.run_on_m7(str(self.fx.tmp / "no-such-lol")), 0)
+        self.assertEqual(self.spends(), [0.0])
 
 
 FAKE_GH = """

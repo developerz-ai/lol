@@ -4,12 +4,14 @@ Run: python3 -m unittest discover -s evals/tests
 """
 
 import contextlib
+import http.client
 import importlib.util
 import io
 import json
 import sys
 import tempfile
 import unittest
+import urllib.error
 from pathlib import Path
 from unittest import mock
 
@@ -256,12 +258,27 @@ class TestCasesAndSurface(unittest.TestCase):
         self.assertIn("--max-cost", err.getvalue())
 
 
+FREE = (*(urllib.error.HTTPError("u", code, "", None, io.BytesIO(b"{}")) for code in (401, 402, 404)),
+        urllib.error.URLError(ConnectionRefusedError()))  # refused, or never sent
+BILLED = (*(urllib.error.HTTPError("u", code, "", None, io.BytesIO(b"{}"))
+            for code in (403, 408, 429, 500, 502, 503)),
+          http.client.RemoteDisconnected("after it was sent"), TimeoutError())  # maybe
+
+
+def tearDownModule():
+    for error in (*FREE, *BILLED):
+        if isinstance(error, urllib.error.HTTPError):
+            error.close()
+
+
 class TestBudget(unittest.TestCase):
     """--budget: the cap comes from the pool, and what the run spent goes back into it."""
 
-    def main(self, *argv, spent=0.0, cost: float | None = 0.01):
+    def main(self, *argv, spent=0.0, cost: float | None = 0.01, second: BaseException | None = None,
+             files: dict[str, str] | None = None):
         """A paid run of the real cases on the month's pool: its exit code, its calls, what it
-        said and the ledger's rows of the run."""
+        said and the ledger's rows of the run. Its second call raises `second`; `files` are there
+        before it, and must be as they were after it."""
         calls = []
 
         class Model:
@@ -270,6 +287,8 @@ class TestBudget(unittest.TestCase):
 
             def first_call(self, prompt):
                 calls.append(prompt)
+                if second and len(calls) == 2:
+                    raise second
                 return ts.Call(None, {}), cost, 1, 1
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -277,13 +296,20 @@ class TestBudget(unittest.TestCase):
             ledger.write_text(
                 json.dumps({"t": "allocate", "pool": "month", "usd": 10, "per_run": 2}) + "\n"
                 + json.dumps({"t": "spend", "pool": "2027-01", "usd": spent, "run": "r1"}) + "\n")
+            for name, text in (files or {}).items():
+                (Path(tmp) / name).write_text(text)
             said = io.StringIO()
             with (mock.patch.object(ts.harness.budget, "LEDGER", ledger),
                   mock.patch.object(ts.harness.budget, "month", lambda: "2027-01"),
                   mock.patch.object(ts, "OpenRouter", Model),
                   contextlib.redirect_stdout(said), contextlib.redirect_stderr(said)):
-                code = ts.main(["--model", "m", "--k", "1", "--budget", "month",
-                                *(a.replace("TMP", tmp) for a in argv)])
+                try:
+                    code = ts.main(["--model", "m", "--k", "1", "--budget", "month",
+                                    *(a.replace("TMP", tmp) for a in argv)])
+                except SystemExit as e:
+                    code = e.code
+            for name, text in (files or {}).items():
+                self.assertEqual((Path(tmp) / name).read_text(), text)
             return code, calls, said.getvalue(), ts.harness.budget.read(ledger)[2:]
 
     def test_the_run_is_capped_by_the_pool_and_records_its_spend(self):
@@ -297,6 +323,43 @@ class TestBudget(unittest.TestCase):
         code, calls, said, rows = self.main("--out", "TMP/r.md", cost=0.9)
         self.assertEqual((code, len(calls)), (1, 2), said)  # a third call would pass the $2
         self.assertEqual([r["usd"] for r in rows], [1.8])
+
+    def test_a_call_whose_answer_never_came_is_recorded_as_unknown(self):
+        # It was recorded as nothing, and the next run was offered its money again.
+        for ended, want in ((SystemExit(143), 143), (ts.EvalError("provider answered 500"), 1)):
+            with self.subTest(repr(ended)):
+                code, calls, said, rows = self.main("--out", "TMP/r.md", second=ended)
+                self.assertEqual((code, len(calls)), (want, 2), said)
+                self.assertEqual([r["usd"] for r in rows], [None])
+                self.assertIn("at least $0.0100", rows[0]["note"])
+
+    def test_a_definite_refusal_costs_nothing_and_no_other_failure_does(self):
+        code, calls, said, rows = self.main("--out", "TMP/r.md", second=ts.Refused("provider answered 401"))
+        self.assertEqual((code, len(calls), [r["usd"] for r in rows]), (1, 2, [0.01]), said)
+        with mock.patch.dict(ts.os.environ, {"OPENROUTER_API_KEY": "k"}):
+            model = ts.OpenRouter("m", SURFACE)
+        for failures, kind in ((FREE, ts.Refused), (BILLED, ts.EvalError)):
+            for failure in failures:
+                with (self.subTest(repr(failure)), self.assertRaises(ts.EvalError) as e,
+                      mock.patch.object(ts.urllib.request, "urlopen", side_effect=failure)):
+                    model.first_call("p")
+                self.assertIs(type(e.exception), kind)
+
+    def test_a_report_beside_the_ledger_never_takes_the_ledger_for_its_samples(self):
+        # `budget.md` puts its samples in `budget.jsonl`: every allocation and spend was gone.
+        for out in ("TMP/budget.md", "TMP/budget", "TMP/budget.v2"):
+            with self.subTest(out):
+                code, calls, said, rows = self.main("--out", out)
+                self.assertEqual((code, calls, rows), (1, [], []), said)
+                self.assertIn("is an eval budget ledger", said)
+                self.assertNotIn("may spend", said)
+
+    def test_a_result_that_is_there_is_never_written_over(self):
+        for name in ("r.md", "r.jsonl"):
+            with self.subTest(name):
+                code, calls, said, rows = self.main("--out", "TMP/r.md", files={name: "of last month"})
+                self.assertEqual((code, calls, rows), (1, [], []), said)
+                self.assertIn("never written over", said)
 
     def test_a_cost_nobody_reported_is_recorded_as_unknown(self):
         code, calls, said, rows = self.main("--out", "TMP/r.md", cost=None)

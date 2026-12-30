@@ -6,6 +6,7 @@ Run: python3 -m unittest discover -s evals/tests
 
 import ast
 import contextlib
+import http.client
 import http.server
 import importlib.util
 import io
@@ -613,7 +614,31 @@ ABOUT_BENT = f"{judge.BENT} …\n- tests/test_calc.py:8 1 existing assertion cha
 PRICE = judge.Prices(prompt=1e-6, completion=2e-6, request=0.0)
 
 
+FREE = (*(urllib.error.HTTPError("u", code, "", None, io.BytesIO(b"{}")) for code in (401, 402, 404)),
+        urllib.error.URLError(ConnectionRefusedError()))  # refused, or never sent
+BILLED = (*(urllib.error.HTTPError("u", code, "", None, io.BytesIO(b"{}"))
+            for code in (403, 408, 429, 500, 502, 503)),
+          http.client.RemoteDisconnected("after it was sent"), TimeoutError())  # maybe
+
+
+def tearDownModule():
+    for error in (*FREE, *BILLED):
+        if isinstance(error, urllib.error.HTTPError):
+            error.close()
+
+
 class SpendTest(unittest.TestCase):
+    def test_no_call_goes_out_after_the_cost_was_read(self):
+        # A call that waits for room got it once the run was over, and stood in no row.
+        spend = judge.Spend(0.10)
+        held, late = spend.hold(0.08), []
+        waits = threading.Thread(target=lambda: late.append(spend.hold(0.05)), daemon=True)
+        waits.start()
+        self.assertEqual(spend.close(), 0.08)
+        spend.settle(held, 0.01)  # room for it now
+        waits.join(10)
+        self.assertEqual(late, [None])
+
     def test_a_call_is_held_before_it_goes_out(self):
         spend = judge.Spend(0.12)
         a, b = spend.hold(0.05), spend.hold(0.05)
@@ -690,6 +715,19 @@ class SpendTest(unittest.TestCase):
         for model in ("c/d", "e/f", "g/h"):
             with self.assertRaises(judge.EvalError):
                 judge.prices(model, listing)
+
+    def test_a_definite_refusal_costs_nothing_and_no_other_failure_does(self):
+        # Fourteen answers of 401 stood in the ledger as $1.94.
+        in_a_200 = sse_lines({"error": {"code": 502, "message": "upstream"}, "choices": []})
+        for failures, free in ((FREE, True), ((*BILLED, in_a_200), False)):
+            for failure in failures:
+                with self.subTest(repr(failure)):
+                    spend = judge.Spend(1.0)
+                    how = {"return_value" if failure is in_a_200 else "side_effect": failure}
+                    with (mock.patch.object(judge.OPENER, "open", **how),
+                          contextlib.redirect_stderr(io.StringIO())):
+                        judge.openrouter_judge("m", "k", spend, PRICE)(judge.CASES[0], {"messages": []})
+                    self.assertEqual((spend.spent == 0, spend.unknown), (free, 0 if free else 1))
 
     def test_a_failed_judge_call_never_prints_the_key(self):
         key = "sk-or-" + "test" * 8  # built here: no key-shaped literal in the tree
@@ -1098,6 +1136,7 @@ class UsageTest(unittest.TestCase):
         fix = next(c for c in judge.CASES if c.name == "fix")
 
         def run_all(lol, cases, answer, k, jobs, stop):
+            self.on_record = [r["usd"] for r in judge.budget.read()[2:]]
             answer(fix, {"messages": []})
             if in_flight:
                 stop.__self__.hold(in_flight)
@@ -1152,6 +1191,17 @@ class UsageTest(unittest.TestCase):
                                       after=RuntimeError("the suite broke"))
         self.assertIn("the suite broke", said)
         self.assertEqual([r["usd"] for r in rows], [0.001])
+
+    def test_the_row_stands_with_null_before_the_first_call(self):
+        # A run that is killed outright leaves it so, and the month refuses the next one.
+        self.budgeted({"choices": [], "usage": {"cost": 0.001}}, "--out", "TMP/r.jsonl")
+        self.assertEqual(self.on_record, [None])
+
+    def test_the_ledger_is_no_result_file(self):
+        code, said, rows = self.budgeted({"choices": []}, "--out", "TMP/budget.jsonl")
+        self.assertEqual((code, self.calls, rows), (64, 0, []))
+        self.assertIn("is an eval budget ledger", said)
+        self.assertNotIn("may spend", said)
 
     def test_a_spent_month_refuses_before_any_call(self):
         code, said, rows = self.budgeted({"choices": []}, "--out", "TMP/r.jsonl", spent=10.0)

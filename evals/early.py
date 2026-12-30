@@ -6,7 +6,7 @@
       --out tries.jsonl
 
 A whole run costs a lot and gives one data point; what it will miss is usually decided by its
-done-when list. Each try starts lol on a task's base in a HOME of its own and is killed
+done-when list. Each try starts lol on a task's base in a HOME of its own and is ended
   --stop list   at its first `done_when` call, or
   --stop edit   before its first file change,
 whichever comes first; `requests` counts main's replies up to there (round trips), `batched` its
@@ -14,7 +14,9 @@ calls that came inside a `batch`. "First file change" is the first main-agent `e
 checkout, or any tool result after which `git status` of the checkout differs from its start (a
 `bash` redirect, a worker), checked at every tool result. A line per try: what it said, its lists, why it stopped, its cost from that
 try's own lol.db (a shared key's usage would count other people's work). Whether a try passes is
-graded on those lines with evals/early.md, blind to the version.
+graded on those lines with evals/early.md, blind to the version. A try is ended with a call out, so
+lol is asked to end first (SIGTERM) and writes down what it thinks that call has cost: the cost is
+an estimate to that extent. It is null when lol had to be killed, or a call in lol.db has no cost.
 
 A try that ends in a provider error, or that lol ends with no `done` event before any stop, is void:
 kept in the file, not counted, repeated. Each line has a run id and a try id that are unique
@@ -32,19 +34,20 @@ The image is yours to name: any one with git, python3 and sqlite3 whose libc run
 (a static release build runs anywhere). Nothing starts once the cost so far plus one --try-cost
 passes --max-cost. --budget POOL takes --max-cost from the eval budget ledger
 (evals/results/budget.jsonl, evals/budget.py): what the pool has left, or --max-cost when lower;
-a spent pool refuses the run, and what the run spent is written back at its end.
+a spent pool refuses the run, and what the run spent is written back at its end, or null when the
+cost of a try is not known. Such a try counts as its whole --try-cost against the cap.
 """
 
 from __future__ import annotations
 
 import argparse
+import collections
 import contextlib
 import concurrent.futures
 import importlib.util
 import json
 import os
 import re
-import sqlite3
 import subprocess
 import sys
 import shlex
@@ -163,14 +166,6 @@ def read_until(lines, stop: str, work: Path, changed=lambda: False) -> dict:
     return result()
 
 
-def ledger(home: Path) -> float:
-    db = home / ".lol" / "lol.db"
-    if not db.exists():
-        return 0.0
-    with sqlite3.connect(db, timeout=30) as conn:
-        return float(conn.execute("SELECT coalesce(sum(cost_usd), 0) FROM usage").fetchone()[0])
-
-
 INSIDE = Path("/work")  # the checkout, as the agent sees it
 
 
@@ -261,7 +256,10 @@ def attempt(args, task, n: int, here: Path, run_id: str) -> dict:
                     ["-p", "--json", "-m", args.model, "--max-cost", str(args.try_cost),
                      task.prompt + harness.PROMPT_SUFFIX], args.user)
 
+    late = threading.Event()  # the timeout came first
+
     def stop():
+        harness.ask_to_end(proc.pid)  # the container's client hands the signal on to lol
         try:  # a stuck daemon must not hold the try: the local client dies either way
             subprocess.run([args.engine, "kill", name], capture_output=True, env=engine_env(),
                            timeout=30)
@@ -277,24 +275,32 @@ def attempt(args, task, n: int, here: Path, run_id: str) -> dict:
         proc = subprocess.Popen(cmd, cwd=work, env=engine_env(key=True), stdin=subprocess.DEVNULL,
                                 stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                                 start_new_session=True)
-        timer = threading.Timer(args.timeout, stop)
+        timer = threading.Timer(args.timeout, lambda: (late.set(), stop()))
         timer.start()
+        # What lol still says when it ends is read, or a full pipe would keep it from ending.
+        drain = threading.Thread(target=lambda: collections.deque(proc.stdout, maxlen=0), daemon=True)
         try:
             seen = read_until(proc.stdout, args.stop, INSIDE, lambda: tree_state(work) != start)
+            timed_out = late.is_set()  # then its last event answers our signal
         finally:
             timer.cancel()
             timer.join()  # a firing timer must be done with the pid before it is reaped
+            drain.start()
             stop()
             code = proc.wait()
+            drain.join()
             proc.stdout.close()
-    if seen["stopped"] == "eof":
-        # No done event and no stop of ours: a crash, a config error or the timeout. Not a sample.
-        timed_out = time.monotonic() - started >= args.timeout
+    if timed_out or seen["stopped"] == "eof":
+        # No end of its own and no stop of ours: a crash, a config error or the timeout. Not a sample.
         seen["stopped"], seen["void"] = ("timeout" if timed_out else f"exit {code}"), True
+    # The client ends with lol's own exit code, 128 and more for a signal: then a call of lol's may
+    # stand in no ledger. One that answered has a ledger.
+    killed = not 0 <= code < 128
+    cost = None if killed else harness.Spend._ledger_usage(seen["requests"] > 0, home)
     key = os.environ["OPENROUTER_API_KEY"]
     seen = {k: redact(v, key) if k in ("said", "todo", "done_when") else v for k, v in seen.items()}
     return {"run": run_id, "id": f"{run_id}-{n}", "task": task.id, "model": args.model,
-            "label": args.label, "stop": args.stop, "try": n, **seen, "cost_usd": ledger(home),
+            "label": args.label, "stop": args.stop, "try": n, **seen, "cost_usd": cost,
             "s": round(time.monotonic() - started, 1)}
 
 
@@ -319,7 +325,7 @@ def main() -> int:
     if args.budget is None and args.max_cost is None:
         sys.exit("early: --max-cost or --budget is required: a paid run is capped before it starts")
     try:
-        with harness.budget.capped(args.budget, args.max_cost) as args.max_cost:
+        with harness.budget.capped(args.budget, args.max_cost, args.out) as args.max_cost:
             return budgeted(args)
     except harness.budget.BudgetError as e:
         sys.exit(f"early: {e}")
@@ -337,19 +343,17 @@ def budgeted(args) -> int:
         return 75
     task = harness.load_tasks(harness.TASKS_DIR, [args.task])[0]
     run_id = uuid.uuid4().hex[:8]
-    tally = {"spent": 0.0}  # what the finished tries cost
-    with contextlib.ExitStack() as ledger:
-        if args.budget is not None:
-            def record(exc_type, exc, tb):
-                # A run that raised may have tries still spending: its cost is unknown, and the
-                # pool refuses runs until someone writes it in (never a guess that undercounts).
-                harness.budget.record(
-                    args.budget, None if exc_type else tally["spent"],
-                    harness.budget.proof(args.out),
-                    note=f"early {args.task} {args.label}".strip()
-                    + (f"; stopped: {exc_type.__name__}, at least ${tally['spent']:.4f}" if exc_type else ""))
-                return False
-            ledger.push(record)
+    # What the tries whose cost is known have cost, and how many others there are, running or ended.
+    tally = {"spent": 0.0, "unsettled": 0}
+
+    def cost() -> tuple[float | None, str]:
+        note = f"early {args.task} {args.label}".strip()
+        if tally["unsettled"]:
+            return None, (f"{note}; at least ${tally['spent']:.4f}: the cost of {tally['unsettled']} "
+                          "tries is not known")
+        return tally["spent"], f"{note}; about: lol estimates the call a try is ended in"
+
+    with harness.budget.spending(args.budget, args.out, cost):
         return run_tries(args, task, run_id, tally)
 
 
@@ -359,11 +363,12 @@ def run_tries(args, task, run_id: str, tally: dict) -> int:
           args.out.open("a") as out,
           concurrent.futures.ThreadPoolExecutor(args.jobs) as pool):
         while True:
-            # Every running try may still spend its whole cap.
+            # Every running try may still spend its whole cap, one of unknown cost may have.
             while (good + len(running) < args.tries and len(running) < args.jobs
                    and n < args.tries * 3
-                   and tally["spent"] + (len(running) + 1) * args.try_cost <= args.max_cost):
+                   and tally["spent"] + (tally["unsettled"] + 1) * args.try_cost <= args.max_cost):
                 n += 1
+                tally["unsettled"] += 1
                 running[pool.submit(one_try, args, task, n, Path(tmp), run_id)] = n
             if not running:
                 break
@@ -371,7 +376,9 @@ def run_tries(args, task, run_id: str, tally: dict) -> int:
             for f in ready:
                 del running[f]
                 row = f.result()
-                tally["spent"] += row["cost_usd"]
+                if row["cost_usd"] is not None:
+                    tally["spent"] += row["cost_usd"]
+                    tally["unsettled"] -= 1
                 good += not row["void"]
                 out.write(json.dumps(row, ensure_ascii=False) + "\n")
                 out.flush()

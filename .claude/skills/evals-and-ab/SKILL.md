@@ -20,12 +20,17 @@ The harness's own tests are free and run in the gate's `bench` stage: `python3 -
 
 ## Rules
 1. **Dry first.** Every change to a suite, a task or a scorer passes its dry run before a cent is spent: a scorer that cannot tell the gold answer from the null one measures nothing.
-2. **Paid runs are capped before they start, by the ledger** (`evals/results/budget.jsonl`): `--budget <pool>` takes the cap from what the pool has left and writes the run's cost back, so many runs cannot add up past it.
+2. **Paid runs are capped before they start, by the ledger** (`evals/results/budget.jsonl`): `--budget <pool>` takes the cap from what the pool has left and writes the run's cost into a row of its own, so many runs cannot add up past it.
    - `--budget month`: this month's pool, $10 a month and at most $2 a run, for a run no plan set money aside for. A plan's pool (`--budget m7`) is counted by itself.
    - `evals/run.sh budget` shows what this month has cost (its first line) and what each pool has left.
-   - `--max-cost` beside it only lowers the cap. Alone it is counted nowhere: add the run's `spend` row by hand, or the harness's tests fail on its result file.
+   - `--max-cost` beside it only lowers the cap. Alone it is counted nowhere: add the run's `spend` row by hand, its `run` the raw result file, or the harness's tests fail.
+   - The row says `null` from before the first call until the cost is known. A run that was cut off in a call leaves it so (the judge suite writes the most that call can cost), and the pool refuses runs until you write the cost in: a zero would offer that money again.
    - A run that needs more gets a pool of its own, an `allocate` row the plan or the owner sets: a run never raises its own cap.
-   - A shared key counts other people's spend: use `--billing ledger` there.
+   - `--billing openrouter` counts all that the key is charged, so on a key others use too, their spend as well. What to do there, by suite:
+     - tasks with `run lol` (also the big-task track): `--billing ledger`, lol's own ledger. A capped run needs one of the two.
+     - tasks with `run claude` (M7): only `openrouter` works, so give it a key nobody else uses.
+     - tools: leave `--billing` out (`openrouter` is all it takes): it counts what each reply says it cost.
+     - judge, early: they have no `--billing` and count their own calls.
 3. **An A/B changes one thing.** Same tasks, model, caps and tries on both arms; the result names the commit of each arm.
 4. **Results are committed:** `evals/results/<date>-<suite>-<what>.jsonl` (raw) and `.md` (the report: arms, n, pass rate, cost, steps, the verdict in one line), in one PR with the run's row in the ledger. A report without its raw file is not evidence.
 5. **No claim without a result.** README, the guide and PR bodies cite the `evals/results/` file for any "better", "cheaper" or "faster".

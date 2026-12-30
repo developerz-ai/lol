@@ -15,7 +15,7 @@ Every Wednesday. Keep the evals honest and cheap: the free suites run every week
 A dry run that fails is a broken suite: fix it in a PR (the scorer, a task, a fixture), never by loosening what it checks.
 
 ## Paid run, only within the cap
-- **Monthly cap: $10 of model spend, at most $2 per run.** `--budget month` holds it: the run gets what the month has left in `evals/results/budget.jsonl`, never more than $2, a spent month refuses it, and its cost is written back as a row. Always pass it: a run without it is counted nowhere, and the cap does not bite.
+- **Monthly cap: $10 of model spend, at most $2 per run.** `--budget month` holds it: the run gets what the month has left in `evals/results/budget.jsonl`, never more than $2, a spent month refuses it, and its cost is written into a row of its own. Always pass it: a run without it is counted nowhere, and the cap does not bite.
 - Run a paid suite only when `prompts/`, `skills/`, the judge or the tool surface changed on main since the last paid run, and only the suite that change affects. `--max-cost <usd>` beside `--budget month` lowers the cap of one run.
 - Merge the PR of an earlier paid run first, if it is still open: the code counts the rows it finds, and main does not have that one yet.
 
@@ -26,8 +26,8 @@ evals/run.sh judge --lol <lol> --model <ref> --budget month --out evals/results/
 heavy evals/run.sh run lol --tasks <ids> --model <ref> --budget month --billing openrouter --out evals/results/<date>-<what>-<model>.jsonl
 ```
 
-- Results go to `evals/results/<date>-<suite>-<model>.{jsonl,md}`, committed in one PR with the ledger's row. The harness's own tests fail while a result file stands in no row.
-- A run that Ctrl-C, SIGTERM or SIGHUP ends writes its row, once what it had started has ended (the judge suite: up to 150 s). SIGKILL, also one sent before that, and a power cut leave none. Add it: `{"t": "spend", "pool": "<YYYY-MM>", "usd": <cost>, "run": "<its result file>", "at": "<date>"}`, with `null` for a cost nobody measured. A `null` refuses every run of that month until the cost is written in: a guess would let the cap be passed.
+- Results go to `evals/results/<date>-<suite>-<model>.{jsonl,md}`, committed in one PR with the ledger's row. The harness's own tests fail while a `.jsonl` there is the `run` of no row.
+- A run's row says `"usd": null` from before its first call until its cost is known. It stays so when the run was cut off in a call (the judge suite writes the most that call can cost instead) or killed outright (SIGKILL, a power cut), and it refuses every run of that month: a zero or a guess would let the cap be passed. Write in what it cost (its `note` says at least how much, where it has one), or the most it can have cost, and say so in the `note`.
 
 ## May change
 - `evals/results/**`, in `evals/results/budget.jsonl` the `spend` rows only; a fix to a broken dry suite under `evals/`.

@@ -64,6 +64,10 @@ _spec.loader.exec_module(harness)
 EvalError = harness.EvalError
 
 
+class Refused(EvalError):
+    """The request failed and cost nothing (budget.cost_nothing)."""
+
+
 @dataclasses.dataclass(frozen=True)
 class Case:
     id: str
@@ -315,10 +319,10 @@ class OpenRouter:
         try:
             with urllib.request.urlopen(req, timeout=120) as resp:
                 return first_call_from(json.load(resp))
-        except urllib.error.HTTPError as e:
-            raise EvalError(f"provider answered {e.code}: {e.read()[:300]!r}") from e
         except (OSError, ValueError) as e:
-            raise EvalError(f"provider request failed: {e}") from e
+            said = (f"provider answered {e.code}: {e.read()[:300]!r}" if isinstance(e, urllib.error.HTTPError)
+                    else f"provider request failed: {e}")
+            raise (Refused if harness.budget.cost_nothing(e) else EvalError)(said) from e
 
 
 class Scripted:
@@ -372,7 +376,13 @@ def run(cases: list[Case], model, k: int, spend, schemas: dict[str, dict],
                 if left is not None and left < dearest:
                     raise harness.SpendCapError(f"${left:.4f} left, and a call has cost "
                                                 f"${dearest:.4f}: run stopped before the cap")
-            call, cost, tin, tout = model.first_call(c.prompt)
+                spend.sending()
+            try:
+                call, cost, tin, tout = model.first_call(c.prompt)
+            except Refused:
+                if spend is not None:
+                    spend.unsettled -= 1
+                raise
             if spend is not None:
                 spend.record(harness.Usage(tin, tout, 0, cost))
             dearest = max(dearest, cost or 0.0)
@@ -461,14 +471,15 @@ def main(argv: list[str]) -> int:
         if problems:
             raise EvalError("cases do not match the surface:\n" + "\n".join(problems))
         model = OpenRouter(args.model, surface)
+        files = [Path(args.out), Path(args.out).with_suffix(".jsonl")] if args.out else []
         with contextlib.ExitStack() as stack:
-            spend = harness.Spend(stack.enter_context(harness.budget.capped(args.budget, args.max_cost)),
-                                  args.billing)
-            samples = None
-            if args.out:
-                samples = stack.enter_context(Path(args.out).with_suffix(".jsonl").open("w"))
-            if args.budget is not None:
-                stack.callback(harness.record_spend, args.budget, spend, Path(samples.name))
+            cap = stack.enter_context(harness.budget.capped(args.budget, args.max_cost, *files))
+            if there := [str(f) for f in files if f.exists()]:
+                raise EvalError(f"{', '.join(there)}: a result is never written over, name another --out")
+            spend = harness.Spend(cap, args.billing)
+            samples = stack.enter_context(files[1].open("x")) if files else None
+            stack.enter_context(harness.budget.spending(args.budget, files[-1] if files else None,
+                                                        spend.cost))
 
             def save(row: dict) -> None:
                 if samples:
