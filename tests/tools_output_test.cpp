@@ -120,6 +120,11 @@ TEST_CASE("of a failed command the lines left out that say why are shown", "[too
     CHECK_FALSE(c.render().contains("no member")); // it ended well: nothing to explain
     // of a background task: ahead of the last lines its reminder shows
     CHECK(c.failures_before(20, 1) == "  40: src/a.cpp:12:3: error: no member named 'x'\n");
+    // Failure first: a line without its end, all of it in the log by now, counted as not shown.
+    OutputCapture open(dir / "open.log");
+    open.feed("src/a.cpp:12:3: error: no member named 'x'\n" + std::string(64UZ * 1024, '.'));
+    CHECK(open.tail_text(1, 1000).ends_with("..."));
+    CHECK(open.failures_before(1, 1) == "  1: src/a.cpp:12:3: error: no member named 'x'\n");
 }
 
 TEST_CASE("a line that tells of a failure is told from one that only has the word",

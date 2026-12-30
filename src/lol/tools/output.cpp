@@ -754,7 +754,7 @@ std::string OutputCapture::failures_before(std::size_t shown, std::size_t max_li
         }
         return text;
     };
-    shown -= !line_.empty() && shown > 0 ? 1U : 0U;
+    shown -= (partial_ || !line_.empty()) && shown > 0 ? 1U : 0U; // tail_text() shows that one too
     const auto tail = less_last(tail_);
     const auto head = elided_lines_ > 0 ? std::string_view(head_) : less_last(head_);
     Failures all;
