@@ -1,7 +1,9 @@
 #include "lol/tools/executor.hpp"
 
+#include "lol/config/scrub.hpp"
 #include "lol/simd/utf8.hpp"
 #include "lol/tools/fs.hpp"
+#include "lol/tools/services.hpp"
 #include "lol/tools/state.hpp"
 
 #include <boost/asio/error.hpp>
@@ -60,20 +62,12 @@ std::size_t count_lines(std::string_view s) {
            (s.empty() || s.back() == '\n' ? 0 : 1);
 }
 
-// Where `text`'s last `n` bytes start, moved forward to a character boundary.
-std::size_t tail_start(std::string_view text, std::size_t n) {
-    auto at = text.size() - std::min(n, text.size());
-    while (at < text.size() && (static_cast<unsigned char>(text[at]) & 0xC0U) == 0x80U) {
-        ++at;
-    }
-    return at;
-}
-
 } // namespace
 
 std::string keep_ends(std::string_view text,
                       std::size_t limit,
-                      const std::function<std::string(std::size_t, std::size_t)>& note) {
+                      const std::function<std::string(std::size_t, std::size_t)>& note,
+                      const config::Scrubber* known) {
     if (text.size() <= limit) {
         return std::string(text);
     }
@@ -92,9 +86,14 @@ std::string keep_ends(std::string_view text,
         nl != std::string_view::npos && nl + 1 >= head.size() / 2) {
         head = head.substr(0, nl + 1);
     }
-    auto tail = text.substr(tail_start(text, tail_bytes));
-    if (const auto nl = tail.find('\n'); nl != std::string_view::npos && nl < tail.size() / 2) {
-        tail = tail.substr(nl + 1);
+    head = config::first_bytes(text, head.size(), known);
+    auto from = text.size() - std::min(tail_bytes, text.size());
+    if (const auto nl = text.find('\n', from); nl < from + (text.size() - from) / 2) {
+        from = nl + 1;
+    }
+    auto tail = config::last_bytes(text, text.size() - from, known);
+    if (tail.size() < text.size() - from && tail.starts_with('\n')) {
+        tail.remove_prefix(1); // of a key's last line
     }
     const auto from_line = count_lines(head) + (head.empty() || head.ends_with('\n') ? 1 : 0);
     const auto cut = text.size() - head.size() - tail.size();
@@ -121,24 +120,28 @@ bool bound(ToolResult& r, Ctx& ctx, std::size_t limit, std::string_view whole) {
     const auto id = ctx.call_id.empty() ? std::string("call") : ctx.call_id;
     auto saved = spill_text(ctx.scratch_dir / "out", id, whole);
     const auto lines = count_lines(whole);
-    r.content = keep_ends(whole, limit, [&](std::size_t from_line, std::size_t bytes) {
-        if (!saved) {
-            return std::format("[left out: {} bytes from line {} of {}; saving it failed: {}. "
-                               "Narrow the call (a path, a filter, `| tail -n 200`) to see it]",
+    r.content = keep_ends(
+        whole,
+        limit,
+        [&](std::size_t from_line, std::size_t bytes) {
+            if (!saved) {
+                return std::format("[left out: {} bytes from line {} of {}; saving it failed: {}. "
+                                   "Narrow the call (a path, a filter, `| tail -n 200`) to see it]",
+                                   bytes,
+                                   from_line,
+                                   lines,
+                                   saved.error());
+            }
+            return std::format("[left out: {} bytes from line {} of {}; saved to {}; next: {}, or "
+                               "grep {{\"pattern\": \"…\", \"path\": {}}}]",
                                bytes,
                                from_line,
                                lines,
-                               saved.error());
-        }
-        return std::format("[left out: {} bytes from line {} of {}; saved to {}; next: {}, or "
-                           "grep {{\"pattern\": \"…\", \"path\": {}}}]",
-                           bytes,
-                           from_line,
-                           lines,
-                           saved->string(),
-                           page_call(*saved, from_line),
-                           boost::json::serialize(boost::json::string(saved->string())));
-    });
+                               saved->string(),
+                               page_call(*saved, from_line),
+                               boost::json::serialize(boost::json::string(saved->string())));
+        },
+        ctx.services.known());
     return saved.has_value();
 }
 
@@ -159,7 +162,7 @@ LocalExecutor::dispatch(std::string_view name, const boost::json::value& args, C
     std::string note; // arguments repair dropped on purpose
     ToolResult r;
     try {
-        auto repaired = repair(registry_, name, args);
+        auto repaired = repair(registry_, name, args, ctx.services.known());
         if (!repaired) {
             r = fail(repaired.error());
         } else {

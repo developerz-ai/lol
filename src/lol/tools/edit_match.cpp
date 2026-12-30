@@ -1,5 +1,6 @@
 #include "lol/tools/edit_match.hpp"
 
+#include "lol/config/scrub.hpp"
 #include "lol/simd/simd.hpp"
 #include "lol/simd/utf8.hpp"
 #include "lol/tools/fs.hpp"
@@ -999,14 +1000,15 @@ Region region_of(std::string_view text,
 std::string miss_hint(std::string_view text,
                       std::string_view old,
                       std::string_view new_text,
-                      std::string_view other) {
+                      std::string_view other,
+                      const config::Scrubber* known) {
     const auto lines = split_lines(text);
     const auto old_lines = split_lines(old);
     const auto [region, too_common] = region_of(text, lines, old, old_lines);
     const auto line_text = [&](std::size_t i) { return text_of(text, lines[i]); };
     const auto shown = [&](std::size_t i) {
         const auto line = line_text(i);
-        const auto head = utf8_prefix(line, kHintLineChars);
+        const auto head = config::first_bytes(line, kHintLineChars, known);
         return std::format("{}: {}{}\n", i + 1, head, head.size() < line.size() ? " …" : "");
     };
     // `new` in the file proves the edit landed only when it is no part of `old` (a deletion's
@@ -1138,7 +1140,10 @@ bool has_numbers_of_its_own(std::string_view text, std::string_view mark) {
 } // namespace
 
 std::expected<std::optional<Unnumbered>, std::string>
-find_unnumbered(std::string_view text, std::string_view old, std::string_view replacement) {
+find_unnumbered(std::string_view text,
+                std::string_view old,
+                std::string_view replacement,
+                const config::Scrubber* known) {
     struct Reading {
         ShownText shown;
         Match match;
@@ -1190,7 +1195,7 @@ find_unnumbered(std::string_view text, std::string_view old, std::string_view re
                 "what may be one more or the text: `{}`. Nothing was changed; send `old` and `new` "
                 "without line numbers",
                 n,
-                utf8_prefix(line, kHintLineChars)));
+                config::first_bytes(line, kHintLineChars, known)));
         } else {
             out.replacement += line;
         }

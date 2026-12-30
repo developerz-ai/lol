@@ -12,6 +12,10 @@
 #include <string_view>
 #include <vector>
 
+namespace lol::config {
+class Scrubber;
+} // namespace lol::config
+
 namespace lol::tools::edit {
 
 // A byte range [begin, end) of the text that was searched. Always a literal slice of it.
@@ -84,18 +88,24 @@ struct Unnumbered {
 
 // For an `old` that is not in the text as it is: text that starts with a number of its own is never
 // touched. nullopt: it carries no line numbers, or is not there without them either. An error: a
-// line of `new` starts with what may be a line number or the text; it is named, not guessed at.
+// line of `new` starts with what may be a line number or the text; it is named, not guessed at, and
+// cut through no key of `known`.
 [[nodiscard]] std::expected<std::optional<Unnumbered>, std::string>
-find_unnumbered(std::string_view text, std::string_view old, std::string_view replacement);
+find_unnumbered(std::string_view text,
+                std::string_view old,
+                std::string_view replacement,
+                const config::Scrubber* known = nullptr);
 
 // Why an edit missed, phrased as the next move: "already applied" when `new_text` is where `old`
 // was meant to go (or nothing says where that is), else the numbered lines (at most 12) around
 // what differs in the region `old` comes closest to, so the next `old` needs no read. `other`: a
-// file that does hold `old`, named (empty: none is known).
+// file that does hold `old`, named (empty: none is known). `known`: whose keys no line that is cut
+// goes through (Services).
 [[nodiscard]] std::string miss_hint(std::string_view text,
                                     std::string_view old,
                                     std::string_view new_text,
-                                    std::string_view other = {});
+                                    std::string_view other = {},
+                                    const config::Scrubber* known = nullptr);
 
 // 1-based line number of a byte offset.
 [[nodiscard]] std::size_t line_of(std::string_view text, std::size_t offset);

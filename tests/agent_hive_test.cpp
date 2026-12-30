@@ -168,7 +168,7 @@ struct Rig {
     std::string session;
     std::string id;
     std::vector<imports::SkillDef> skills;
-    std::function<std::string(std::string_view)> scrub;
+    std::function<const lol::config::Scrubber*()> scrubber;
     std::function<Learned()> learned;
     std::chrono::milliseconds long_step{std::chrono::minutes{15}};
     asio::any_io_executor blocking{}; // none: spills and reloads run inline
@@ -223,7 +223,7 @@ struct Rig {
         setup.session = session;
         setup.id = id;
         setup.skills = skills;
-        setup.scrub = scrub;
+        setup.scrubber = scrubber;
         setup.learned = learned;
         setup.long_step = long_step;
         setup.brief_template = std::string(kSystem);
@@ -648,6 +648,28 @@ TEST_CASE("hive: a change in another agent's claim is theirs only when their edi
                        "set), out/f00.txt"));
     CHECK_FALSE(out.contains("lib/a.cpp")); // worker:lib's edit, as it left it: left out
     CHECK(out.contains(" and 12 more"));    // 32 paths: 20 named
+}
+
+TEST_CASE("hive: a claimed pass of a command with a key in it is backed by its record",
+          "[agent][hive]") {
+    // The log has it without the key (Agent::record_call), the worker's report with it.
+    Rig rig;
+    rig.scrubber = fake_keys;
+    rig.provider.respond([&](const auto& req) -> FakeProvider::Reply {
+        if (req.messages.size() == 1) {
+            rig.commands.record(CommandRecord{
+                .agent = "worker:net", .command = "TOKEN=«redacted» make unit", .exit_code = 0});
+        }
+        return say(std::format(
+            "Status: done\nChanged: x\nRan: TOKEN={} make unit → ok\nNot done: none", kFakeKey));
+    });
+    const auto out = with_hive(rig, [](std::shared_ptr<Hive> hive) -> asio::awaitable<std::string> {
+        co_return (
+            co_await task(hive, {{"prompt", "net"}, {"files_owned", boost::json::array{"net/**"}}}))
+            .result.content;
+    });
+    INFO(out);
+    CHECK_FALSE(out.contains("not accepted"));
 }
 
 TEST_CASE("hive: a claimed pass with no run of its own behind it is not accepted",
@@ -2407,9 +2429,8 @@ TEST_CASE("hive: a report in the shape workers are shown is one line per PR, too
 
 TEST_CASE("hive: a key in a worktree's name is refused before the branch exists", "[agent][hive]") {
     Rig rig;
-    rig.scrub = [](std::string_view text) {
-        return text.contains("k3y-of-mine") ? std::string("«redacted»") : std::string(text);
-    };
+    const lol::config::Scrubber known{std::vector<std::string>{"k3y-of-mine"}};
+    rig.scrubber = [&known] { return &known; };
     const auto out = with_hive(rig, [](std::shared_ptr<Hive> hive) -> asio::awaitable<CallOutcome> {
         co_return co_await task(hive, {{"prompt", "x"}, {"worktree", "try-k3y-of-mine"}});
     });

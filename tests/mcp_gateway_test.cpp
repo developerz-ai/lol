@@ -1,15 +1,18 @@
 // The MCP gateway (contracts § 9): four constant tools, lazy dial, one id spelling, refusals that
 // repair, spilled results behind handles, and per-turn loop guards.
 
+#include "lol/config/scrub.hpp"
 #include "lol/tools/mcp/gateway.hpp"
 #include "lol/tools/mcp/manager.hpp"
 
+#include "support/fake_key.hpp"
 #include "support/tools_fakes.hpp"
 #include "support/tools_mcp_fakes.hpp"
 
 #include <boost/json/parse.hpp>
 #include <boost/json/serialize.hpp>
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 
 #include <cstdint>
 #include <filesystem>
@@ -189,6 +192,114 @@ TEST_CASE("mcp gateway: describe gives one schema; call uses the listed ids verb
     const auto failed = g.call("call", {{"server", "fake"}, {"tool", "fail"}});
     CHECK(failed.is_error);
     CHECK(failed.content == "[mcp fake · fail]\nit broke");
+}
+
+TEST_CASE("mcp gateway: no page of a large result holds a part of a key",
+          "[tools][mcp][concurrency][cut]") {
+    // Failure first: a page ended in the middle of a key, and the next one began there.
+    if (lol::test::python3().empty()) {
+        SKIP("python3 not installed");
+    }
+    using lol::test::holds_cut_key;
+    const std::vector<std::string> keys{std::string(lol::test::kFakeKey)};
+    const lol::config::Scrubber scrubber{keys};
+    Gate g({fake_stdio("fake")});
+    g.h.services.scrubber = [&scrubber] { return &scrubber; };
+    int kept = 0;
+    for (const std::size_t at : {0UZ, 4UZ, 8UZ, 12UZ}) {
+        CAPTURE(at);
+        const auto text = lol::test::keys_from(at, 110UZ * 1024);
+        const auto big =
+            g.call("call", {{"server", "fake"}, {"tool", "echo"}, {"args", {{"text", text}}}});
+        CHECK(has(big.content, "\npreview:\n"));
+        CHECK_FALSE(holds_cut_key(big.content));
+        const auto handle = std::format("r{}", ++kept);
+        std::string all;
+        for (const int chunk : {1, 2, 3}) {
+            const auto page = g.call("fetch", {{"handle", handle}, {"chunk", chunk}}).content;
+            CHECK_FALSE(holds_cut_key(page));
+            all += page.substr(page.find('\n') + 1);
+        }
+        CHECK(all == std::format("{{\"text\": \"{}\"}}", text)); // nothing twice, nothing left out
+        const auto value = g.call("fetch", {{"handle", handle}, {"path", "text"}}).content;
+        CHECK(has(value, "… cut at 48 KB"));
+        CHECK_FALSE(holds_cut_key(value));
+    }
+}
+
+TEST_CASE("mcp gateway: a page ends in front of a key longer than any private key",
+          "[tools][mcp][concurrency][cut]") {
+    // Failure first: 16 KB behind the page's end were looked at, and a key of 20 KB was none there.
+    if (lol::test::python3().empty()) {
+        SKIP("python3 not installed");
+    }
+    const std::vector<std::string> keys{lol::test::long_key()};
+    const lol::config::Scrubber scrubber{keys};
+    Gate g({fake_stdio("fake")});
+    g.h.services.scrubber = [&scrubber] { return &scrubber; };
+    const auto text = std::string((48UZ * 1024) - 100, '.') + lol::test::long_key() +
+                      std::string(48UZ * 1024, '.');
+    (void)g.call("call", {{"server", "fake"}, {"tool", "echo"}, {"args", {{"text", text}}}});
+    for (const int chunk : {1, 2, 3}) {
+        CAPTURE(chunk);
+        const auto page = g.call("fetch", {{"handle", "r1"}, {"chunk", chunk}});
+        CHECK_FALSE(page.is_error);
+        CHECK_FALSE(lol::test::holds_edge_of_long_key(scrubber.scrub(page.content)));
+    }
+}
+
+TEST_CASE("mcp gateway: pages of a result with secrets on their edges stay under the cap",
+          "[tools][mcp][concurrency][cut]") {
+    // Failure first: a page whose end moved behind its 48 KB did not end sooner for that, so it was
+    // over the executor's cap and saved once more; and one began at a signature, without its name.
+    if (lol::test::python3().empty()) {
+        SKIP("python3 not installed");
+    }
+    constexpr std::size_t kPage = 48UZ * 1024;
+    const std::string pem = std::format(
+        "{}\n{}-----END PRIVATE KEY-----\n", lol::test::kPemBegin, lol::test::pem_body(9000));
+    const std::string url =
+        std::format("https://b.example/x?X-Amz-Signature={}&y=1 ", std::string(64, 'a'));
+    const auto kept = [](std::string_view text) { // as json.dumps writes it
+        return json::serialize(json::value(text));
+    };
+    const auto secret = GENERATE_COPY(std::string(pem), std::string(url));
+    Gate g({fake_stdio("fake")});
+    int handles = 0;
+    for (const std::size_t before : {secret.size() - 1, secret.size() / 2, 40UZ, 25UZ, 1UZ}) {
+        CAPTURE(before);
+        // One on the edge of each page, and nothing else: each edge moves the ones behind it.
+        std::string text;
+        for (int i = 1; i <= 3; ++i) {
+            text +=
+                std::string((kPage * static_cast<std::size_t>(i)) - before - 12 - text.size(), '.');
+            text += secret;
+        }
+        text += std::string(kPage, '.');
+        (void)g.call("call", {{"server", "fake"}, {"tool", "echo"}, {"args", {{"text", text}}}});
+        const auto handle = std::format("r{}", ++handles);
+        std::string all;
+        for (int chunk = 1, chunks = 1; chunk <= chunks; ++chunk) {
+            CAPTURE(chunk, chunks);
+            const auto page = g.call("fetch", {{"handle", handle}, {"chunk", chunk}});
+            REQUIRE_FALSE(page.is_error);
+            const auto head = page.content.substr(0, page.content.find('\n'));
+            chunks = std::stoi(head.substr(head.rfind(' ') + 1));
+            const auto shown = page.content.substr(head.size() + 1);
+            CHECK(shown.size() <= kPage);
+            CHECK(page.content.size() <= kResultCapBytes);
+            // Whoever scrubs the page by itself finds all of it.
+            const auto clean = lol::config::Scrubber{{}}.scrub(shown);
+            CHECK_FALSE(lol::test::holds_part_of_pem(clean));
+            CHECK_FALSE(clean.contains("aaaaaaaa"));
+            all += shown;
+        }
+        CHECK(all ==
+              std::format("{{\"text\": {}}}", kept(text))); // nothing twice, nothing left out
+        const auto past = g.call("fetch", {{"handle", handle}, {"chunk", 9}});
+        CHECK(past.is_error);
+        CHECK(has(past.content, "chunks of 48 KB (1–"));
+    }
 }
 
 TEST_CASE("mcp gateway: a large result is kept under a handle and paged",

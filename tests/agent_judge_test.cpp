@@ -1,3 +1,4 @@
+#include "lol/agent/change_shown.hpp"
 #include "lol/agent/judge.hpp"
 #include "lol/agent/run.hpp"
 #include "lol/tools/state.hpp"
@@ -480,6 +481,78 @@ TEST_CASE("judge: goal, items and evidence go through redaction", "[agent][judge
     CHECK_FALSE(last_text(model.requests().at(0)).contains("SECRET"));
 }
 
+TEST_CASE("judge: a private key's header in one part of the evidence takes no other with it",
+          "[agent][judge]") {
+    // Failure first: each call was scrubbed by itself, and then all of the question once more. A
+    // name with digits in it reads like a piece of a key, so `- #1 grep … → exit 1` and
+    // `- #2 go test … → exit 0` came to the judge as one row, `- #1 grep … → exit 0`; and an END
+    // line in the third file took the second one with it.
+    CommandLog log;
+    const auto ran = [&log](std::string command, int exit, std::string output) {
+        log.record({.agent = "main",
+                    .command = std::move(command),
+                    .exit_code = exit,
+                    .output = excerpt("bash", output)});
+    };
+    ran(std::format("grep -rn -- '{}' src", kPemBegin), 1, "exit=1 (3 ms)");
+    ran("go test -run TestParsePKCS8PrivateKey ./...", 0, "exit=0 (9 ms)\nok");
+    ran(std::format("grep -rn -- '{}' .", kPemBegin), 0, std::format("a.go:1: {}", kPemBegin));
+    ran("go vet -run Ed25519PublicKeyParser9 ./...", 2, "exit=2 (9 ms)\nPKCS8EncodedKeySpec1 lost");
+    const auto file = [](std::string_view name, std::string_view line) {
+        return std::format(
+            "diff --git a/{0} b/{0}\n--- a/{0}\n+++ b/{0}\n@@ -1 +1 @@\n+{1}\n", name, line);
+    };
+    const std::string last = GENERATE("var end = \"-----END PRIVATE KEY-----\"",
+                                      "var end = \"-----END CERTIFICATE-----\"",
+                                      "x509.ParsePKCS8PrivateKey1(der)");
+    Evidence ev;
+    ev.commands = log.last(9);
+    ev.change = change_shown(file("a_test.go", std::format("var head = \"{}\"", kPemBegin)) +
+                             file("b_test.go", "\tt.Skip()") + file("c_test.go", last));
+    ev.loosened = std::format("- a_test.go:1 `{}`", kPemBegin);
+    ev.data = "- app.db (ParsePKCS8PrivateKey1)";
+    ev.status_yml = std::format("find: \"{}\"", kPemBegin);
+    ev.final_text = "Verified: go test -run TestParsePKCS8PrivateKey → exit 0";
+    FakeProvider model;
+    model.push(say(verdict_json(true)));
+    const std::vector<std::string> items{
+        std::format("`load()` refuses a file with nothing but `{}` in it", kPemBegin),
+        "`go test -run TestParsePKCS8PrivateKey ./...` passes",
+        "the docs name `-----END PRIVATE KEY-----`"};
+    const auto judged = run_co(
+        [](FakeProvider& m,
+           const std::vector<std::string>& list,
+           const Evidence& evidence) -> asio::awaitable<bool> {
+            Judge judge(m, "j", std::string(kJudgePrompt), [](std::string_view text) {
+                return lol::config::scrubbed(text, nullptr);
+            });
+            const auto v = co_await judge.judge("goal", list, evidence);
+            co_return v.has_value();
+        },
+        model,
+        items,
+        ev);
+    CHECK(judged);
+    const auto asked = last_text(model.requests().at(0));
+    INFO(asked);
+    CHECK(asked.contains(
+        "1. `load()` refuses a file with nothing but `«the header of a private key»` in it\n"
+        "2. `go test -run TestParsePKCS8PrivateKey ./...` passes\n"
+        "3. the docs name `-----END PRIVATE KEY-----`\n"));
+    CHECK(asked.contains("- #1 [main] grep -rn -- '«the header of a private key»' src → exit 1\n"
+                         "  | exit=1 (3 ms)\n"
+                         "- #2 [main] go test -run TestParsePKCS8PrivateKey ./... → exit 0\n"));
+    CHECK(asked.contains("  | a.go:1: «the header of a private key»\n"
+                         "- #4 [main] go vet -run Ed25519PublicKeyParser9 ./... → exit 2\n"
+                         "  | exit=2 (9 ms)\n  | PKCS8EncodedKeySpec1 lost\n"));
+    CHECK(asked.contains("  | +var head = \"«the header of a private key»\"\n"));
+    CHECK(asked.contains("--- b_test.go\n"));
+    CHECK(asked.contains("  | +\tt.Skip()\n"));
+    CHECK(asked.contains(last));
+    CHECK(asked.contains("- app.db (ParsePKCS8PrivateKey1)"));
+    CHECK(asked.contains("> Verified: go test -run TestParsePKCS8PrivateKey → exit 0"));
+}
+
 TEST_CASE("run: the form of a report never sends finished work back", "[agent][judge]") {
     Rig rig;
     std::string_view said;
@@ -856,6 +929,8 @@ TEST_CASE("run: a line the user typed mid-run reaches the judge, below the goal 
     const auto inbox = std::make_shared<Mailbox>();
     rig.tools.add("note", [&](const auto& c, const auto&) {
         inbox->post(Mail{.from = "user", .text = "no PR, just commit"});
+        inbox->post(Mail{.from = "user", .text = std::format("refuse {} alone", kPemBegin)});
+        inbox->post(Mail{.from = "user", .text = "and run TestParsePKCS8PrivateKey"});
         return ok(c, "noted");
     });
     rig.model.push(calls({call("n1", "note", {})}));
@@ -885,7 +960,10 @@ TEST_CASE("run: a line the user typed mid-run reaches the judge, below the goal 
     // The goal first: a list in front of it would read as the goal.
     CHECK(
         asked.contains("GOAL=make the tests pass\n\nThe user added while it ran (the newest last; "
-                       "these win over the goal where they differ):\n- no PR, just commit\n"));
+                       "these win over the goal where they differ):\n- no PR, just commit\n"
+                       // each scrubbed by itself: no line takes the next one for a key's body
+                       "- refuse «the header of a private key» alone\n"
+                       "- and run TestParsePKCS8PrivateKey\n"));
 }
 
 TEST_CASE("run: a judge that never says `progress` cannot keep a flailing run going",

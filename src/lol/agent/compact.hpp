@@ -90,9 +90,11 @@ inline constexpr std::int64_t kEarlyElidePercent = 50;
 // Step 1, no model call: tool results older than the last `keep_turns` assistant turns become
 // `[elided: <tool> <first line>]`. Returns how many were elided. When any were, the last usage
 // reading is kept less the bytes taken out (the provider's count stays the base: call arguments
-// and text are in it, not in the bytes), and every older one is dropped.
+// and text are in it, not in the bytes), and every older one is dropped. That line is cut, so
+// the keys of `known` go out of the result first.
 std::size_t elide_old_tool_output(provider::Messages& history,
-                                  std::size_t keep_turns = kElideAfterTurns);
+                                  std::size_t keep_turns = kElideAfterTurns,
+                                  const config::Scrubber* known = nullptr);
 
 // Early, cache-friendly elision (from kEarlyElidePercent of the threshold): a `read` result that a
 // later read of the same path and range supersedes becomes a stub, and one an edit or write of
@@ -224,12 +226,14 @@ public:
               std::function<std::vector<std::string>()> model,
               std::string prompt,
               std::int64_t input_budget = 0,
-              KeepReplaced keep_replaced = {})
+              KeepReplaced keep_replaced = {},
+              std::function<const config::Scrubber*()> scrubber = {})
         : provider_(provider)
         , model_(std::move(model))
         , prompt_(std::move(prompt))
         , input_budget_(input_budget)
-        , keep_replaced_(std::move(keep_replaced)) {}
+        , keep_replaced_(std::move(keep_replaced))
+        , scrubber_(std::move(scrubber)) {}
 
     // Step 2: the summary call, sent as the last message of the full history (a cache hit) or,
     // past the compact model's input budget, one call per part that fits and then one that merges
@@ -279,6 +283,8 @@ private:
     std::string prompt_;
     std::int64_t input_budget_;
     KeepReplaced keep_replaced_;
+    // The keys lol knows, as they are now: the history goes to another model without them.
+    std::function<const config::Scrubber*()> scrubber_;
 };
 
 // When no summary could be written: history = a note saying why + pins + the last `keep` tokens

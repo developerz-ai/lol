@@ -344,7 +344,7 @@ asio::awaitable<ToolResult> pr_reply_action(const Args& args, Ctx& ctx) {
                   .resolve = !o.contains("resolve") || o.at("resolve").as_bool()});
     }
     // Nothing is posted until every body passes the public-text scan: replies are public forever.
-    const auto* known = ctx.services.scrubber ? ctx.services.scrubber() : nullptr;
+    const auto* known = ctx.services.known();
     for (const auto& r : replies) {
         if (auto bad = guards::scan_public_text(r.body, known)) {
             co_return fail(

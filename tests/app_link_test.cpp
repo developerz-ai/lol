@@ -650,6 +650,24 @@ TEST_CASE("app link: a line of `in` that is none of its three is told and skippe
     CHECK_FALSE(rig.link->take().has_value());
 }
 
+TEST_CASE("app link: a refused line is quoted without a part of a key", "[app]") {
+    // Failure first: it was cut at 80 bytes as it came, and scrubbed when it was told.
+    const Rig rig;
+    for (std::size_t at = 0; at <= kKey.size(); at += 3) {
+        std::string line = R"({"t":"quit","of":")" + std::string(at, '.');
+        while (line.size() < 200) {
+            line += std::format("/{}", kKey);
+        }
+        rig.writes(line + "\"}\n");
+        const auto why = rig.refused();
+        INFO(why);
+        CHECK(why.starts_with(R"(a line of `in` is no `line`, `esc` or `answer`: {"t":"quit")"));
+        for (std::size_t i = 0; i + 4 <= kKey.size(); i += 4) {
+            CHECK_FALSE(why.contains(kKey.substr(i, 4)));
+        }
+    }
+}
+
 TEST_CASE("app link: a line over 1 MiB is refused, the next one is taken", "[app]") {
     const Rig rig;
     const std::string start = R"({"t":"line","text":")";

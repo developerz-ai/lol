@@ -2,7 +2,7 @@
 
 #include "lol/tools/forge/ci_logs.hpp"
 
-#include "lol/simd/utf8.hpp"
+#include "lol/config/scrub.hpp"
 #include "lol/tools/builtin.hpp"
 #include "lol/tools/forge/common.hpp"
 #include "lol/tools/fs.hpp"
@@ -133,8 +133,11 @@ asio::awaitable<std::expected<std::vector<FailedJob>, std::string>> jobs_of_run(
 
 } // namespace
 
-std::string
-digest_log(std::string_view log, std::size_t context, std::size_t tail, std::size_t most) {
+std::string digest_log(std::string_view log,
+                       std::size_t context,
+                       std::size_t tail,
+                       std::size_t most,
+                       const config::Scrubber* known) {
     std::vector<std::string_view> lines;
     while (!log.empty()) {
         const auto nl = log.find('\n');
@@ -184,8 +187,8 @@ digest_log(std::string_view log, std::size_t context, std::size_t tail, std::siz
         kept += fresh;
     }
     std::string out = "error lines:\n";
-    const auto show = [&out](std::string_view line) {
-        out += line.substr(0, simd::utf8_floor(line, kLineBytes));
+    const auto show = [&out, known](std::string_view line) {
+        out += config::first_bytes(line, kLineBytes, known);
         out += line.size() > kLineBytes ? "…\n" : "\n";
     };
     bool any = false;
@@ -424,7 +427,7 @@ asio::awaitable<ToolResult> pr_logs_action(const Args& args, Ctx& ctx) {
             out += "log unavailable: " + log.error();
             continue;
         }
-        out += digest_log(*log, 5, tail, most);
+        out += digest_log(*log, 5, tail, most, ctx.services.known());
         std::string unsaved; // why
         if (!saved && ec) {
             unsaved = std::format("{}: {}", dir.string(), ec.message());

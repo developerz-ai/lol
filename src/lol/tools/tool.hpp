@@ -20,6 +20,10 @@
 #include <string_view>
 #include <vector>
 
+namespace lol::config {
+class Scrubber;
+} // namespace lol::config
+
 namespace lol::tools {
 
 struct Services;
@@ -130,11 +134,13 @@ struct RepairedArgs {
 // the registry test, so this aborts with the message instead of returning.
 [[nodiscard]] boost::json::object schema(std::string_view json_text);
 
-[[nodiscard]] std::expected<Repaired, std::string>
-repair(const Registry& registry, std::string_view name, const boost::json::value& raw_args);
+[[nodiscard]] std::expected<Repaired, std::string> repair(const Registry& registry,
+                                                          std::string_view name,
+                                                          const boost::json::value& raw_args,
+                                                          const config::Scrubber* known = nullptr);
 // The arguments half of repair(), for a tool outside the registry (the agent's own `task`).
-[[nodiscard]] std::expected<RepairedArgs, std::string>
-repair_args(const Tool& tool, const boost::json::value& raw_args);
+[[nodiscard]] std::expected<RepairedArgs, std::string> repair_args(
+    const Tool& tool, const boost::json::value& raw_args, const config::Scrubber* known = nullptr);
 // The one of `names` a called name means (alias, case, separators), or why there is none.
 [[nodiscard]] std::expected<std::string, std::string> meant_name(std::span<const std::string> names,
                                                                  std::string_view called);

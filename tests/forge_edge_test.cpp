@@ -2,11 +2,13 @@
 // check beside CI, a mergeability that never comes, more reviews than a page holds, code in a
 // review. Every bug here was found in v1.3; the last cases damage answers at random.
 
+#include "lol/config/scrub.hpp"
 #include "lol/simd/utf8.hpp"
 #include "lol/tools/builtin.hpp"
 #include "lol/tools/forge/common.hpp"
 #include "lol/tools/forge/review_text.hpp"
 
+#include "support/fake_key.hpp"
 #include "support/process_state.hpp"
 #include "support/tools_fakes.hpp"
 #include "support/tools_forge_fakes.hpp"
@@ -548,6 +550,32 @@ TEST_CASE("a colour the user forces never reaches what lol reads from gh", "[too
     const auto r = lol::test::run(io, gh.run({"api", "x"}, {}, dir.path()));
     REQUIRE(r);
     CHECK(r->out == "unset|unset");
+}
+
+TEST_CASE("forge edge: what gh says as it fails holds no part of a key, however long the key",
+          "[tools][forge][gh][cut]") {
+    // Failure first: the last 8 KB of it were kept, and began inside of a key of 20 KB, which
+    // nothing knew any more.
+    const lol::test::TempDir dir;
+    const auto bin = dir.path() / "bin";
+    std::filesystem::create_directories(bin);
+    std::ofstream(bin / "gh") << "#!/bin/sh\nprintf '%s' '" << std::string(18'000, '.')
+                              << lol::test::long_key() << " no such host' >&2\nexit 1\n";
+    std::filesystem::permissions(bin / "gh", std::filesystem::perms::owner_all);
+    const lol::test::ScopedEnv env({{"PATH", bin.c_str()}});
+    const lol::config::Scrubber scrubber{std::vector{lol::test::long_key()}};
+    forge::ProcessGhRunner gh(dir.path() / "scratch");
+    gh.use([&scrubber] { return &scrubber; });
+    boost::asio::io_context io;
+    const auto text = lol::test::run(io, forge::run_text(gh, {"api", "x"}, dir.path()));
+    const auto json = lol::test::run(io, forge::run_json(gh, {"api", "x"}, dir.path()));
+    REQUIRE_FALSE(text);
+    REQUIRE_FALSE(json);
+    for (const auto& said : {text.error(), json.error()}) {
+        INFO(said);
+        CHECK(said.ends_with(" no such host"));
+        CHECK_FALSE(lol::test::holds_edge_of_long_key(said));
+    }
 }
 
 // ---- any answer at all -------------------------------------------------------------------------

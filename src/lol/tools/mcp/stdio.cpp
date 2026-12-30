@@ -1,5 +1,6 @@
 #include "lol/tools/mcp/stdio.hpp"
 
+#include "lol/config/scrub.hpp"
 #include "lol/tools/process.hpp"
 #include "lol/tools/result.hpp"
 
@@ -220,8 +221,9 @@ public:
 
     std::string diagnostics() const override {
         std::string out = dead_reason_.empty() ? std::string("connection closed") : dead_reason_;
-        // Redacted before it is cut: a credential spanning the cut would leave a part behind.
-        if (const auto tail = last_lines(redact(stderr_tail_), 5); !tail.empty()) {
+        // Redacted before it is cut to lines: a credential spanning the cut would leave a part
+        // behind.
+        if (const auto tail = last_lines(redact(end_of_stderr()), 5); !tail.empty()) {
             out += "; stderr: " + tail;
         } else if (const auto printed = last_lines(redact(printed_lines()), 5); !printed.empty()) {
             out += "; stdout: " + printed;
@@ -241,6 +243,31 @@ public:
     }
 
 private:
+    [[nodiscard]] std::size_t longest_secret() const {
+        return secrets_.empty() ? 0 : secrets_.front().size();
+    }
+
+    // The last bytes of stderr, cut through no key shape and no credential, however short: a part
+    // of one is known to nobody.
+    [[nodiscard]] std::string end_of_stderr() const {
+        const std::string_view all = stderr_tail_;
+        for (auto max = kStderrTail;;) {
+            const auto end = config::last_bytes(all, max, nullptr);
+            const auto from = all.size() - end.size();
+            auto cut = from;
+            for (const auto& secret : secrets_) {
+                const auto at = cut > 0 ? all.rfind(secret, cut - 1) : std::string_view::npos;
+                if (at != std::string_view::npos) {
+                    cut = std::max(cut, at + secret.size());
+                }
+            }
+            if (cut == from) {
+                return std::string(end);
+            }
+            max = all.size() - cut;
+        }
+    }
+
     struct Pending {
         asio::steady_timer timer;
         std::optional<std::expected<json::value, RpcError>> result;
@@ -401,8 +428,10 @@ private:
                                                          asio::as_tuple(asio::use_awaitable));
             auto& [ec, n] = awaited;
             self->stderr_tail_.append(buf.data(), n);
-            if (self->stderr_tail_.size() > 2 * kStderrTail) {
-                self->stderr_tail_.erase(0, self->stderr_tail_.size() - kStderrTail);
+            const auto kept =
+                kStderrTail + std::max(config::kLongestSecret, self->longest_secret());
+            if (self->stderr_tail_.size() > 2 * kept) {
+                self->stderr_tail_.erase(0, self->stderr_tail_.size() - kept);
             }
             if (ec) {
                 co_return;

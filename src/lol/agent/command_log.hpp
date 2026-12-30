@@ -1,5 +1,7 @@
 #pragma once
 
+#include "lol/agent/ports.hpp"
+
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -26,7 +28,9 @@ struct CallRef {
 // One tool call of the run and what came back: a fact the judge can hold a claim against.
 struct CommandRecord {
     std::string agent;
-    std::string command;     // of bash; of any other tool its arguments. CommandLog cuts a long one
+    // Of bash; of any other tool its arguments. As it was sent; CommandLog keeps shown_call() of
+    // it.
+    std::string command;
     int exit_code = 0;       // of bash; of any other tool 1 = it failed
     std::uint64_t epoch = 0; // the change epoch when it started
     bool of_tree = true;     // it looked at the tree or ran on it: an edit after it → stale
@@ -42,8 +46,9 @@ struct CommandRecord {
 inline constexpr std::size_t kExcerptMax = 1200;
 
 // What the judge is shown of a result: the end of what a command or an agent printed, where the
-// verdict is, and the start of anything else.
-[[nodiscard]] std::string excerpt(std::string_view tool, std::string_view result);
+// verdict is, and the start of anything else. Without keys (config::scrubbed()).
+[[nodiscard]] std::string
+excerpt(std::string_view tool, std::string_view result, const config::Scrubber* known = nullptr);
 
 // A done-when item and the call that proved it: kept for the whole run, whatever the evidence
 // window shows (09 § 5), so a run of 20 PRs can still be shown to be met.
@@ -58,7 +63,8 @@ class CommandLog {
 public:
     static constexpr std::size_t kRecordsKept = 400;
 
-    void record(CommandRecord record);
+    // `known`: whose keys the command is kept without.
+    void record(CommandRecord record, const config::Scrubber* known = nullptr);
     // A file edit succeeded: commands recorded before it checked an older tree.
     void note_change();
     [[nodiscard]] std::uint64_t epoch() const;
@@ -116,8 +122,12 @@ inline constexpr std::size_t kArgsMax = 300;
 [[nodiscard]] std::size_t command_max(std::string_view tool);
 // A recorded call on its row. The text of a long `write` or `edit` is left out whole: a piece of it
 // reads like a file that lacks the rest, and Evidence::change shows what it came to. So is that of
-// a .env file, however short: the judge may be another provider than the one that saw it.
-[[nodiscard]] std::string shown_call(std::string_view tool, const std::string& command);
+// a .env file, however short: the judge may be another provider than the one that saw it. The rest
+// is without keys, but asked for with the command as it was sent: the arguments of a call are no
+// JSON any more once one is taken out of them.
+[[nodiscard]] std::string shown_call(std::string_view tool,
+                                     const std::string& command,
+                                     const config::Scrubber* known = nullptr);
 
 // Hash of what `calls` came to, their order left out: running the same failing checks again in turn
 // is no new evidence.

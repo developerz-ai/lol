@@ -88,9 +88,10 @@ public:
         std::vector<std::size_t> picks;
     };
 
-    // It is none of them; `why` tells the user.
+    // It is none of them; `why` tells the user. `line` waits there for take(), which quotes it.
     struct Refused {
         std::string why;
+        std::string line{};
     };
 
     using Input = std::variant<Line, Esc, Answer, Refused>;

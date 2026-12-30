@@ -3,6 +3,7 @@
 
 #include "lol/tools/web/fetch.hpp"
 
+#include "lol/config/scrub.hpp"
 #include "lol/simd/utf8.hpp"
 #include "lol/tools/executor.hpp"
 #include "lol/tools/fs.hpp"
@@ -199,7 +200,8 @@ private:
 std::string shown_part(std::string_view page,
                        std::size_t limit,
                        std::size_t names,
-                       const std::filesystem::path& file) {
+                       const std::filesystem::path& file,
+                       const config::Scrubber* known) {
     if (page.size() <= limit) {
         return std::string(page);
     }
@@ -208,8 +210,9 @@ std::string shown_part(std::string_view page,
         cut = page.rfind('\n', limit);
     }
     if (cut == std::string_view::npos || cut < limit / 2) {
-        cut = utf8_prefix(page, limit).size(); // never inside a character
+        cut = limit;
     }
+    cut = config::first_bytes(page, cut, known).size();
     std::string sections;
     std::size_t more = 0;
     std::size_t next = 0; // the first line left out, or cut short
@@ -226,7 +229,8 @@ std::string shown_part(std::string_view page,
             closing = fence.end();
         }
         if (at > cut && !code && text.starts_with('#')) {
-            const auto name = std::format("\n  line {}: {}", line, utf8_prefix(text, kSectionName));
+            const auto name = std::format(
+                "\n  line {}: {}", line, config::first_bytes(text, kSectionName, known));
             if (more == 0 && sections.size() + name.size() <= names) {
                 sections += name;
             } else {
@@ -305,11 +309,13 @@ public:
     Chrome(std::function<std::filesystem::path()> find,
            std::filesystem::path profile,
            SpawnHooks hooks,
-           std::vector<std::string> secret_env)
+           std::vector<std::string> secret_env,
+           const config::Scrubber* known)
         : find_(std::move(find))
         , profile_(std::move(profile))
         , hooks_(std::move(hooks))
-        , secret_env_(std::move(secret_env)) {}
+        , secret_env_(std::move(secret_env))
+        , known_(known) {}
 
     asio::awaitable<std::expected<Browser*, std::string>> get() {
         const auto permit = co_await gate_.take();
@@ -324,7 +330,8 @@ public:
                 browser_ = co_await Browser::launch({.exe = std::move(exe),
                                                      .profile_dir = profile_,
                                                      .hooks = hooks_,
-                                                     .secret_env = secret_env_});
+                                                     .secret_env = secret_env_,
+                                                     .known = known_});
             }
         }
         if (!browser_) {
@@ -344,6 +351,7 @@ private:
     std::filesystem::path profile_;
     SpawnHooks hooks_;
     std::vector<std::string> secret_env_;
+    const config::Scrubber* known_;
     Semaphore gate_{1};
     bool tried_ = false;
     std::expected<std::unique_ptr<Browser>, std::string> browser_ =
@@ -688,7 +696,8 @@ run_fetch(std::shared_ptr<FetchState> state, const Args& args, Ctx& ctx) {
         ctx.scratch_dir / "web" /
             std::format("chrome-{:016x}", hash_bytes(ctx.call_id + ctx.session_id)),
         SpawnHooks{.on_spawn = ctx.services.on_spawn, .on_exit = ctx.services.on_exit},
-        ctx.services.secret_env);
+        ctx.services.secret_env,
+        ctx.services.known());
     const Request req{.state = std::move(state),
                       .chrome = chrome,
                       .http = ctx.services.http,
@@ -731,7 +740,7 @@ run_fetch(std::shared_ptr<FetchState> state, const Args& args, Ctx& ctx) {
         out += out.empty() ? "" : "\n\n";
         out += item.text;
         if (!item.page.empty()) {
-            out += "\n\n" + shown_part(item.page, part[i], names, item.file);
+            out += "\n\n" + shown_part(item.page, part[i], names, item.file, ctx.services.known());
         }
         any_ok = any_ok || item.ok;
     }

@@ -4,6 +4,7 @@
 // and stops at max. `def` and `refs` go through the code graph where there is one
 // (tools/grep_graph.hpp), else through lol's own symbol index (tools/index.hpp).
 
+#include "lol/config/scrub.hpp"
 #include "lol/simd/simd.hpp"
 #include "lol/tools/builtin.hpp"
 #include "lol/tools/code_index.hpp"
@@ -106,7 +107,7 @@ constexpr std::size_t kMaxJsonLine = 32UZ * 1024 * 1024;
 
 // A long line cut to kMaxLineChars around its match (at byte `at`): the head of a minified file's
 // one line would hide the very text that was asked for.
-std::string clip(std::string_view line, std::size_t at = 0) {
+std::string clip(std::string_view line, std::size_t at, const config::Scrubber* known) {
     while (!line.empty() && (line.back() == '\n' || line.back() == '\r')) {
         line.remove_suffix(1);
     }
@@ -116,12 +117,11 @@ std::string clip(std::string_view line, std::size_t at = 0) {
     constexpr std::size_t kLead = 100; // shown before a match further in
     std::string out;
     if (at < line.size() && at > kMaxLineChars / 2) {
-        // On a character boundary: half a UTF-8 sequence would make the result invalid text.
-        const auto skipped = utf8_prefix(line, at - kLead).size();
-        out = std::format("[{} chars cut]… ", skipped);
-        line.remove_prefix(skipped);
+        const auto rest = config::last_bytes(line, line.size() - (at - kLead), known);
+        out = std::format("[{} chars cut]… ", line.size() - rest.size());
+        line = rest;
     }
-    const auto shown = utf8_prefix(line, kMaxLineChars);
+    const auto shown = config::first_bytes(line, kMaxLineChars, known);
     out += shown;
     if (shown.size() < line.size()) {
         out += " …[line cut]";
@@ -187,7 +187,11 @@ struct LineHit {
 };
 
 // The lines at `hits` (in order, each once) as matches, with `context` lines around each, merged.
-void add_hits(std::string_view text, std::span<const LineHit> hits, int context, FileHits& out) {
+void add_hits(std::string_view text,
+              std::span<const LineHit> hits,
+              int context,
+              const config::Scrubber* known,
+              FileHits& out) {
     const auto around = static_cast<std::uint64_t>(std::max(context, 0));
     std::uint64_t number = 1; // the first line not yet shown, and where it starts
     std::size_t begin = 0;
@@ -206,10 +210,10 @@ void add_hits(std::string_view text, std::span<const LineHit> hits, int context,
              ++number) {
             const auto end = std::min(text.find('\n', begin), text.size());
             const bool match = next < hits.size() && hits[next].number == number;
-            out.lines.push_back(
-                HitLine{.number = number,
-                        .text = clip(text.substr(begin, end - begin), match ? hits[next].at : 0),
-                        .match = match});
+            out.lines.push_back(HitLine{
+                .number = number,
+                .text = clip(text.substr(begin, end - begin), match ? hits[next].at : 0, known),
+                .match = match});
             if (match) {
                 last = number + around;
                 ++next;
@@ -229,6 +233,7 @@ struct Matcher {
     // For a line with more than ASCII in it: the engine takes a byte for a character.
     std::optional<Alphabet> alphabet;
     boost::regex narrow_re;
+    const config::Scrubber* known = nullptr; // GrepQuery::known
 };
 
 // No regex syntax: the pattern is its own literal.
@@ -303,7 +308,7 @@ std::size_t search_text(std::string_view text,
     if (budget == 0) {
         return hits.size(); // the first match of this file is past max: nothing of it is shown
     }
-    add_hits(text, hits, context, out);
+    add_hits(text, hits, context, matcher.known, out);
     return hits.size();
 }
 
@@ -431,10 +436,12 @@ GlobFilter::Narrowing GlobFilter::narrowing() const {
 
 RgCollector::RgCollector(std::size_t max,
                          int context,
-                         std::function<bool(std::string_view path)> keep)
+                         std::function<bool(std::string_view path)> keep,
+                         const config::Scrubber* known)
     : max_(max == 0 ? std::numeric_limits<std::size_t>::max() : max)
     , context_(std::max(context, 0))
-    , keep_(std::move(keep)) {
+    , keep_(std::move(keep))
+    , known_(known) {
 }
 
 bool RgCollector::feed(std::string_view chunk) {
@@ -526,10 +533,10 @@ bool RgCollector::line(std::string_view json) {
     if (files_.empty() || files_.back().path != path) {
         files_.push_back(FileHits{.path = std::move(path), .lines = {}});
     }
-    files_.back().lines.push_back(
-        HitLine{.number = number,
-                .text = clip(text_of(d.if_contains("lines")), match ? first_match_at(d) : 0),
-                .match = match});
+    files_.back().lines.push_back(HitLine{
+        .number = number,
+        .text = clip(text_of(d.if_contains("lines")), match ? first_match_at(d) : 0, known_),
+        .match = match});
     return !more_ || context_ > 0;
 }
 
@@ -639,6 +646,7 @@ std::expected<Matcher, std::string> matcher_of(const GrepQuery& q) {
         return std::unexpected(bad_regex(q.pattern, "backreferences are not supported"));
     }
     Matcher out;
+    out.known = q.known;
     const auto flags = static_cast<boost::regex::flag_type>(
         boost::regex::perl | (q.case_insensitive ? boost::regex::icase : 0));
     try {
@@ -810,7 +818,7 @@ GrepFindings findings_at(std::span<const Site> sites, const GrepQuery& q) {
             }
         }
         FileHits fh{.path = display_path(path, q.cwd), .lines = {}};
-        add_hits(*text, hits, q.context, fh);
+        add_hits(*text, hits, q.context, q.known, fh);
         if (!fh.lines.empty()) {
             out.files.push_back(std::move(fh));
         }
@@ -976,13 +984,16 @@ rg_findings(const std::vector<std::string>& argv,
             const Ctx& ctx,
             std::stop_source& cut) {
     search::RgCollector collector(
-        max, q.context, [&keep, last = std::string(), kept = false](std::string_view path) mutable {
+        max,
+        q.context,
+        [&keep, last = std::string(), kept = false](std::string_view path) mutable {
             if (path != last) {
                 last = path;
                 kept = keep(path);
             }
             return kept;
-        });
+        },
+        q.known);
     SpawnSpec spec{.argv = argv,
                    .cwd = q.cwd,
                    .env = child_environment({.strip = ctx.services.secret_env, .set = {}}),
@@ -1603,6 +1614,7 @@ asio::awaitable<ToolResult> run_grep(const Args& args, Ctx& ctx) {
     }
     q.cwd = ctx.cwd;
     q.scratch = ctx.scratch_dir;
+    q.known = ctx.services.known();
     if (args.contains("glob")) {
         q.glob = meant_glob(args.at("glob").as_string(), q.root, q.cwd, LeadingSlash::search_root);
     }

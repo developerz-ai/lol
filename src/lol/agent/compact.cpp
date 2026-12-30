@@ -4,7 +4,9 @@
 #include "lol/agent/failover.hpp"
 #include "lol/agent/history.hpp"
 #include "lol/agent/loop.hpp"
+#include "lol/agent/redact.hpp"
 #include "lol/agent/repeat.hpp"
+#include "lol/config/scrub.hpp"
 #include "lol/provider/quirks.hpp"
 #include "lol/tools/todo_list.hpp"
 
@@ -79,6 +81,16 @@ std::int64_t bytes_tokens(const provider::Messages& messages) {
         bytes += wire_bytes(m);
     }
     return bytes_to_tokens(bytes);
+}
+
+provider::Messages without_keys(provider::Messages messages, const config::Scrubber* known) {
+    const Scrub scrub = [known](std::string_view text) { return config::scrubbed(text, known); };
+    for (std::size_t i = 0; i < messages.size(); ++i) {
+        if (auto clean = scrub_message(messages[i], scrub); clean != messages[i]) {
+            messages.edit(i) = std::move(clean);
+        }
+    }
+    return messages;
 }
 
 // Cuts a message's text and tool output to about `budget` tokens, keeping each part's head.
@@ -373,7 +385,9 @@ std::string stub_for(std::string stub, std::string_view was) {
 
 } // namespace
 
-std::size_t elide_old_tool_output(provider::Messages& history, std::size_t keep_turns) {
+std::size_t elide_old_tool_output(provider::Messages& history,
+                                  std::size_t keep_turns,
+                                  const config::Scrubber* known) {
     // Find the index where the last `keep_turns` assistant turns begin.
     std::size_t turns = 0;
     std::size_t cutoff = 0;
@@ -417,9 +431,10 @@ std::size_t elide_old_tool_output(provider::Messages& history, std::size_t keep_
                 auto* r = std::get_if<provider::ToolResult>(&part);
                 auto it = names.find(r->call_id);
                 auto tool = it == names.end() ? std::string("tool") : it->second;
+                const auto clean = config::scrubbed(r->content, known);
                 // A line that says "still there" goes no later than what it points at.
                 const auto was = is_repeat_line(r->content) ? std::string_view("the same as before")
-                                                            : first_line(r->content);
+                                                            : first_line(clean);
                 auto stub = stub_for(std::format("{}{} {}]", kElidedHead, tool, was), r->content);
                 if (i < reading && stub.size() < r->content.size()) {
                     saved += r->content.size() - stub.size();
@@ -871,6 +886,10 @@ Compactor::summarise(provider::Messages& history,
         leave_out_last_exchange(as_sent, tail);
     }
     const auto room = cached || budget <= 0 ? 0 : std::max<std::int64_t>(budget - reserved, 1);
+    // What the compact model reads. That one has not seen the tools' output, and may be another
+    // provider's: it gets no key, and what is cut to fit has none to be cut through.
+    auto shown =
+        cached ? std::move(as_sent) : without_keys(history, scrubber_ ? scrubber_() : nullptr);
     auto request = [&](provider::Messages msgs, std::string_view prompt) {
         msgs = fit_input(std::move(msgs), room);
         if (!sees && !cached) { // that model has taken them, and they are in what it has cached
@@ -906,12 +925,12 @@ Compactor::summarise(provider::Messages& history,
         bytes_to_tokens(part_header(kMost, kMost).size() + 2 +
                         (part_prompt(kMost, kMost).size() - prompt_.size()) + 2) +
         8; // the joins, and the per-message rounding of the header
-    auto parts = room > 0 && bytes_tokens(history) > room
-                     ? split_parts(history, std::max<std::int64_t>(room - part_extra, 1))
+    auto parts = room > 0 && bytes_tokens(shown) > room
+                     ? split_parts(shown, std::max<std::int64_t>(room - part_extra, 1))
                      : std::vector<provider::Messages>{};
     std::expected<std::string, Failure> summary;
     if (parts.size() <= 1) {
-        auto all_at_once = request(cached ? std::move(as_sent) : history, prompt_);
+        auto all_at_once = request(std::move(shown), prompt_);
         summary = co_await ask(std::move(all_at_once), models, on_switch);
     } else {
         std::string merged;

@@ -42,6 +42,7 @@ The gate is `bin/check`; CI runs exactly it, on GCC 14 and Clang 19. A change th
 **Layering**
 - An include against the dependency rule in `docs/idea/12-architecture.md` § Modules (the one source; the scripts stage of `bin/check` enforces it). A change to the rule changes that doc in the same PR.
 - Logging to stdout/stderr from REPL code paths: it corrupts the status line. Logs go to `~/.lol/logs/` (`app/log.hpp`).
+- A text cut before its keys are out (`substr`, `utf8_prefix`, `first_line` in front of what is stored, shown or sent): half a key is one no scrubber knows. Scrub first, or cut with `config::first_bytes` / `last_bytes`.
 - Writing a `.lol/` directory into a repo. Project state is `.claude/`, scratch is `tmp/lol/` (decision 004).
 - A dependency added outside `vcpkg.json`, or a FetchContent/CPM download.
 - Third-party source in git: a `third_party/` or `vendor/` dir, copied library files, a tracked `.tar`/`.zip`/`.a`/`.so`. vcpkg downloads everything, pinned by baseline or SHA512; a library not in the registry becomes an overlay port under `vcpkg-ports/` (recipe only).

@@ -10,6 +10,7 @@
 #include "lol/provider/request.hpp"
 #include "lol/tools/state.hpp"
 
+#include "support/fake_key.hpp"
 #include "support/strict_wire.hpp"
 #include "support/temp_dir.hpp"
 #include <sys/wait.h>
@@ -50,6 +51,14 @@ namespace lol::agent::test {
 
 namespace asio = boost::asio;
 namespace fs = std::filesystem;
+using lol::test::fake_keys;
+using lol::test::holds_part_of_key;
+using lol::test::holds_part_of_pem;
+using lol::test::keys_from;
+using lol::test::kFakeKey;
+using lol::test::kPemBegin;
+using lol::test::pem_body;
+using lol::test::plain_lines;
 using provider::Message;
 using provider::Messages;
 

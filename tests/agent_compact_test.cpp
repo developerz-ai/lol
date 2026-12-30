@@ -112,6 +112,19 @@ TEST_CASE("elision: only tool output older than the last 10 turns, once", "[agen
     CHECK(elide_old_tool_output(short_h) == 0);
 }
 
+TEST_CASE("elision: the line that stays of an output holds no part of a key", "[agent][compact]") {
+    // Failure first: it was cut at 160 bytes, and only then stored without the keys it still held.
+    for (std::size_t at = 0; at <= kFakeKey.size(); at += 3) {
+        CAPTURE(at);
+        auto h = rounds(12, "x");
+        std::get<lol::provider::ToolResult>(h.edit(2).parts[0]).content = keys_from(at, 400);
+        REQUIRE(elide_old_tool_output(h, kElideAfterTurns, fake_keys()) == 2);
+        const auto& stub = std::get<lol::provider::ToolResult>(h[2].parts[0]).content;
+        CHECK(stub.starts_with("[elided: bash "));
+        CHECK_FALSE(holds_part_of_key(stub));
+    }
+}
+
 TEST_CASE("tail: starts at a boundary (never a bare tool result) and fits the budget",
           "[agent][compact]") {
     Messages h{user_message(std::string(400, 'o')), say("a"), user_message("recent"), say("b")};
@@ -664,6 +677,84 @@ TEST_CASE("summary: a cut message never ends inside a UTF-8 character", "[agent]
         }
     }
     CHECK(cut);
+}
+
+TEST_CASE("summary: what is cut to fit the compact model holds no part of a key",
+          "[agent][compact]") {
+    // Failure first: it was cut, and the summary, which is kept, may quote what was left of the
+    // key.
+    const auto big = [](std::size_t at) { return user_message(keys_from(at, 60'000)); };
+    for (std::size_t at = 0; at <= kFakeKey.size(); at += 3) {
+        // The last message, and the first one: a call that is too long by itself.
+        auto one = calls({call("b", "bash", {{"command", keys_from(at, 60'000)}})});
+        for (Messages h : {Messages{big(at)}, Messages{std::move(one), tool_turn("b", "done")}}) {
+            CAPTURE(at, h.size());
+            FakeProvider p;
+            p.respond([](const auto&) { return FakeProvider::Reply(say("summary")); });
+            auto r = run_co(
+                [](FakeProvider& model,
+                   Messages& history) -> asio::awaitable<std::expected<void, Failure>> {
+                    Compactor c(
+                        model,
+                        [] { return std::vector<std::string>{"cheap"}; },
+                        "SUMMARISE",
+                        8'000,
+                        {},
+                        fake_keys);
+                    co_return co_await c.summarise(history, "sys", Pins{}, 0);
+                },
+                p,
+                h);
+            REQUIRE(r);
+            const auto sent = all_text(p.requests().at(0).messages);
+            CHECK(sent.contains("cut to fit the compact model"));
+            CHECK_FALSE(holds_part_of_key(sent));
+        }
+    }
+}
+
+TEST_CASE("summary: another model reads the history without the keys in it", "[agent][compact]") {
+    // Failure first: a history that fit went out as it was, and the compact model may be another
+    // provider's. The one that wrote the history reads what it has cached, word for word.
+    const bool same = GENERATE(false, true);
+    CAPTURE(same);
+    FakeProvider p;
+    p.respond([](const auto&) { return FakeProvider::Reply(say("summary")); });
+    const std::string key(kFakeKey);
+    Messages h{user_message("read .env"),
+               calls({call("a", "bash", {{"command", "curl -H " + key}})}),
+               tool_turn("a", "TOKEN=" + key),
+               say("the token is " + key),
+               user_message("go on")};
+    lol::provider::Request like;
+    like.model = same ? "cheap" : "main";
+    const Messages cached = same ? h : Messages{};
+    auto r = run_co(
+        [](FakeProvider& model,
+           Messages& history,
+           const lol::provider::Request& shape,
+           Messages as_sent) -> asio::awaitable<std::expected<void, Failure>> {
+            Compactor c(
+                model,
+                [] { return std::vector<std::string>{"cheap"}; },
+                "SUMMARISE",
+                0,
+                {},
+                fake_keys);
+            const Pins pins;
+            co_return co_await c.summarise(history, shape, pins, 0, {}, std::move(as_sent));
+        },
+        p,
+        h,
+        like,
+        cached);
+    REQUIRE(r);
+    const auto sent = p.requests().at(0).messages;
+    const auto* const asked = std::get_if<lol::provider::ToolCall>(&sent[1].parts.at(0));
+    REQUIRE(asked != nullptr);
+    const auto text = all_text(sent) + boost::json::serialize(asked->args);
+    CHECK(text.contains("TOKEN="));
+    CHECK(holds_part_of_key(text) == same);
 }
 
 TEST_CASE("summary: a last message larger than the compact budget is cut, not sent whole",

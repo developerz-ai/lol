@@ -1109,7 +1109,8 @@ Outcome Session::run(Work work) {
                             });
                         },
                         .proven = [&proof, &work] { return proof.holds(work.run.user_work); },
-                        .system = [this] { return system_at_summary(); }});
+                        .system = [this] { return system_at_summary(); },
+                        .scrubber = [this] { return scrubber_.operator->(); }});
     agent.on_cancel([this] { hive_->cancel_all(); });
     // For the record, when it has to come before main's first turn.
     const auto recording = asio::make_strand(io_);
@@ -1642,13 +1643,14 @@ std::vector<std::string> Session::background_work() const {
     for (const auto& task : tasks_.list()) {
         auto what = task.description;
         std::ranges::replace(what, '\n', ' ');
-        out.push_back(task.running
-                          ? std::format("command {} {} still runs", task.id, what)
-                          : std::format("command {} {} ended, exit {}\n{}",
-                                        task.id,
-                                        what,
-                                        task.exit_code,
-                                        agent::excerpt("bash", tasks_.output_of(task.id))));
+        out.push_back(task.running ? std::format("command {} {} still runs", task.id, what)
+                                   : std::format("command {} {} ended, exit {}\n{}",
+                                                 task.id,
+                                                 what,
+                                                 task.exit_code,
+                                                 agent::excerpt("bash",
+                                                                tasks_.output_of(task.id),
+                                                                scrubber_.operator->())));
     }
     return out;
 }

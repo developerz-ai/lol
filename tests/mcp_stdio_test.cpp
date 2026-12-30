@@ -357,6 +357,32 @@ TEST_CASE("mcp stdio: a multi-line credential across the stderr cut is redacted 
     run(io, s.transport->close());
 }
 
+TEST_CASE("mcp stdio: a credential on the edge of the stderr that is kept is redacted whole",
+          "[tools][mcp]") {
+    // Failure first: the last 8 KB were kept and only then searched, and began inside of it.
+    for (const std::string token : {"q7Zx", "q7ZxW4p", "q7Zx-W4pR-abcd-efgh-JKLM"}) {
+        CAPTURE(token);
+        const auto half = token.size() / 2;
+        ServerConfig server;
+        server.name = "says";
+        server.kind = lol::tools::mcp::Kind::stdio;
+        server.command = "/bin/sh";
+        server.args = {
+            "-c",
+            std::format("printf '%09000d%s%0{}d done' 0 \"$SERVICE_TOKEN\" 0 >&2; exit 1",
+                        (8UZ * 1024) - half - std::string_view(" done").size())};
+        server.env = {{"SERVICE_TOKEN", token}};
+        boost::asio::io_context io;
+        auto s = start(io, server);
+        REQUIRE_FALSE(run(io, s.client->handshake(Clock::now() + 10s)));
+        REQUIRE(lol::test::run_until( // all of it was read: only then the cut is where it matters
+            io,
+            [&s] { return s.transport->diagnostics().ends_with("0 done"); }));
+        CHECK_FALSE(s.transport->diagnostics().contains(token.substr(token.size() - half)));
+        run(io, s.transport->close());
+    }
+}
+
 TEST_CASE("mcp stdio: cancelling a call whose write is blocked still kills the server",
           "[tools][mcp][concurrency][slow]") {
     if (lol::test::python3().empty()) {

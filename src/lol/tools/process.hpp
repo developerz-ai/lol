@@ -25,6 +25,10 @@
 #include <string_view>
 #include <vector>
 
+namespace lol::config {
+class Scrubber;
+}
+
 namespace lol::tools {
 
 // Tells the app about every process group lol starts, so a restart after lol itself was SIGKILLed
@@ -48,6 +52,9 @@ struct SpawnSpec {
     bool separate_stderr = false; // false: stderr goes to the stdout pipe
     bool report_cwd = false;      // fd 3 is a pipe the command may write its final cwd to
     SpawnHooks hooks{};
+    // Whose keys run_command() and stream_command() never cut a long stderr through; null: the key
+    // shapes alone.
+    const config::Scrubber* known = nullptr;
 };
 
 enum class KillOutcome : std::uint8_t {

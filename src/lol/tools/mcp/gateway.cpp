@@ -1,10 +1,12 @@
 #include "lol/tools/mcp/gateway.hpp"
 
+#include "lol/config/scrub.hpp"
 #include "lol/tools/fs.hpp"
 #include "lol/tools/mcp/client.hpp"
 #include "lol/tools/mcp/ids.hpp"
 #include "lol/tools/mcp/jsonrpc.hpp"
 #include "lol/tools/mcp/manager.hpp"
+#include "lol/tools/services.hpp"
 #include "lol/tools/state.hpp"
 
 #include <boost/json/error.hpp>
@@ -489,7 +491,7 @@ asio::awaitable<ToolResult> run_call(std::shared_ptr<Gateway> g, Args args, Ctx&
         const auto shape = full.substr(0, char_start(full, std::min(kOutline, cap / 4)));
         // The preview leaves most of the cap to the handle line and the paging hint.
         const auto preview =
-            r.content.substr(0, char_start(r.content, std::min(kPreview, cap / 4)));
+            config::first_bytes(r.content, std::min(kPreview, cap / 4), ctx.services.known());
         const auto handle = g->manager.keep(ctx.scratch_dir / "mcp", r.content);
         if (!handle) {
             co_return fail(std::format("{} the result ({} bytes) is too large to show and could "
@@ -581,6 +583,28 @@ json::value only_fields(const json::value& v, const json::array& fields) {
     return out;
 }
 
+// Where each page of a kept result starts, and the end of the last one: at most kChunk bytes each,
+// and each from where the one before it ends, on a whole character and in front of a key that both
+// would have a part of. So the pages before one say where it starts.
+std::expected<std::vector<std::size_t>, std::string> pages_of(const Manager& manager,
+                                                              const std::string& handle,
+                                                              std::size_t size,
+                                                              const config::Scrubber* known) {
+    std::vector<std::size_t> starts{0};
+    while (size - starts.back() > kChunk) {
+        const auto text =
+            manager.read_kept(handle, starts.back(), kChunk + config::longest_secret(known));
+        if (!text) {
+            return std::unexpected(text.error());
+        }
+        const auto page = config::first_bytes(*text, kChunk, known).size();
+        // Empty only before a configured key as long as a page.
+        starts.push_back(starts.back() + (page > 0 ? page : kChunk));
+    }
+    starts.push_back(size);
+    return starts;
+}
+
 asio::awaitable<ToolResult> run_fetch(std::shared_ptr<Gateway> g, Args args, Ctx& ctx) {
     const auto handle = text_arg(args, "handle");
     if (!handle) {
@@ -615,29 +639,27 @@ asio::awaitable<ToolResult> run_fetch(std::shared_ptr<Gateway> g, Args args, Ctx
     const bool project = args.contains("path") || args.contains("where") ||
                          args.contains("fields") || args.contains("offset") ||
                          args.contains("limit");
-    const auto chunks = std::max<std::size_t>(1, (*size + kChunk - 1) / kChunk);
+    const auto pages_now = [&] {
+        return pages_of(g->manager, *handle, *size, ctx.services.known());
+    };
     if (!project) {
+        const auto starts = pages_now();
+        if (!starts) {
+            co_return fail(starts.error());
+        }
+        const auto chunks = starts->size() - 1;
         const auto chunk = int_arg(args, "chunk").value_or(1);
         if (chunk < 1 || static_cast<std::size_t>(chunk) > chunks) {
             co_return fail(std::format(
                 "chunk {}: {} has {} chunks of 48 KB (1–{})", chunk, *handle, chunks, chunks));
         }
         const auto c = static_cast<std::size_t>(chunk);
-        // A little more on both sides, so a page starts and ends on a whole UTF-8 character.
-        const auto start = (c - 1) * kChunk;
-        const auto base = start - std::min<std::size_t>(start, 3);
-        const auto text = g->manager.read_kept(*handle, base, kChunk + 4);
+        const auto start = starts->at(c - 1);
+        const auto text = g->manager.read_kept(*handle, start, starts->at(c) - start);
         if (!text) {
             co_return fail(text.error());
         }
-        const auto from = char_start(*text, start - base);
-        const auto to = char_start(*text, start - base + kChunk);
-        co_return ok(std::format("{} · chunk {} of {}\n{}{}",
-                                 *handle,
-                                 c,
-                                 chunks,
-                                 std::string_view(*text).substr(from, to - from),
-                                 note));
+        co_return ok(std::format("{} · chunk {} of {}\n{}{}", *handle, c, chunks, *text, note));
     }
     const auto all = g->manager.read_kept(*handle, 0, *size);
     if (!all) {
@@ -645,13 +667,17 @@ asio::awaitable<ToolResult> run_fetch(std::shared_ptr<Gateway> g, Args args, Ctx
     }
     auto parsed = parse_json(*all);
     if (!parsed) {
+        const auto starts = pages_now();
+        if (!starts) {
+            co_return fail(starts.error());
+        }
         co_return fail(std::format("{} is {}: page it with chunk (1–{}) instead of "
                                    "path/where/fields/offset/limit",
                                    *handle,
                                    parsed.error() == json::error::too_deep
                                        ? "nested over 100 levels deep"
                                        : "text, not JSON",
-                                   chunks));
+                                   starts->size() - 1));
     }
     auto v = std::move(*parsed);
     std::string header = *handle;
@@ -735,7 +761,7 @@ asio::awaitable<ToolResult> run_fetch(std::shared_ptr<Gateway> g, Args args, Ctx
     }
     auto out = json::serialize(v);
     if (out.size() > kChunk) {
-        out.resize(char_start(out, kChunk));
+        out.resize(config::first_bytes(out, kChunk, ctx.services.known()).size());
         out += "\n… cut at 48 KB: narrow it with path or fields";
     }
     co_return ok(std::format("{}\n{}{}", header, out, note));

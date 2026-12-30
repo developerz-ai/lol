@@ -22,6 +22,10 @@
 #include <string_view>
 #include <vector>
 
+namespace lol::config {
+class Scrubber;
+} // namespace lol::config
+
 namespace lol::tools::search {
 
 // wildmatch as git uses it for .gitignore: `*` and `?` stop at '/', `**` crosses directories
@@ -287,6 +291,7 @@ struct GrepQuery {
     Rules rules = Rules::all;                 // rules_for(root)
     boost::asio::any_io_executor pool{};      // the walk's helpers (WalkOptions::pool)
     std::stop_token stop{};
+    const config::Scrubber* known = nullptr; // whose keys no cut line goes through (Services)
 };
 
 struct HitLine {
@@ -336,7 +341,11 @@ private:
 // one; then feed() returns false (enough: the caller kills rg).
 class RgCollector {
 public:
-    RgCollector(std::size_t max, int context, std::function<bool(std::string_view path)> keep);
+    // `known`: as in GrepQuery.
+    RgCollector(std::size_t max,
+                int context,
+                std::function<bool(std::string_view path)> keep,
+                const config::Scrubber* known = nullptr);
 
     // Any slicing of the output; false once nothing more is wanted. A record too long to hold is
     // left out, and its file named in the findings.
@@ -349,6 +358,7 @@ private:
     std::size_t max_;
     int context_;
     std::function<bool(std::string_view)> keep_;
+    const config::Scrubber* known_;
     std::string partial_;
     bool too_long_ = false; // inside a record that is left out
     std::string current_;   // the file rg is at

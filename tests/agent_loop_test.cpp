@@ -67,7 +67,8 @@ std::vector<const lol::provider::ToolResult*> results_of(const Message& m) {
     return out;
 }
 
-// Refuses a call without a `path` as the executor refuses one that misses a required argument.
+// Refuses a call without a `path` as the executor refuses one that misses a required argument, with
+// its `content`, if it has one, quoted.
 class MalformedWithoutPath final : public Toolbox {
 public:
     explicit MalformedWithoutPath(FakeTools& tools) : tools_(tools) {}
@@ -83,7 +84,13 @@ public:
     asio::awaitable<CallOutcome> call(const lol::provider::ToolCall& c,
                                       const CallContext& ctx) override {
         if (!c.args.contains("path")) {
-            co_return CallOutcome{lol::provider::ToolResult{c.id, "write needs path", true}, true};
+            const auto* const sent = c.args.if_contains("content");
+            co_return CallOutcome{
+                lol::provider::ToolResult{
+                    c.id,
+                    "write needs path" + (sent == nullptr ? "" : std::string(sent->as_string())),
+                    true},
+                true};
         }
         co_return co_await tools_.call(c, ctx);
     }
@@ -1821,6 +1828,204 @@ TEST_CASE("loop: a spill preview never ends inside a UTF-8 character", "[agent][
     CHECK(shown.substr(0, kSpillPreview) == std::string(kSpillPreview - 1, 'a') + "\n");
 }
 
+TEST_CASE("loop: a spill preview holds no part of a key", "[agent][loop]") {
+    // Failure first: the message was cut, and only then stored without the keys it still held.
+    const std::string tool = GENERATE("read", "bash"); // its head; its head and its tail
+    for (std::size_t at = 0; at <= kFakeKey.size(); at += 3) {
+        CAPTURE(tool, at);
+        Rig rig;
+        std::string big = "exit=0 (1 ms)\n";
+        while (big.size() < 2 * lol::tools::kStepCapBytes) {
+            big += keys_from(at, 1500) + "\n";
+        }
+        rig.tools.add(tool, [&](const auto& c, const auto&) { return ok(c, big); }, true);
+        rig.provider.push(calls({call("r", tool, {{"path", "a"}, {"command", "x"}})}));
+        rig.provider.push(say("ok"));
+        Messages history;
+        run_async([&](auto ex) {
+            return [](auto ex2, Rig& r, Messages& h) -> asio::awaitable<TurnEnd> {
+                auto services = r.services();
+                services.scrubber = fake_keys;
+                Agent agent(ex2, r.spec(), std::move(services));
+                auto e = co_await agent.run("look");
+                h = agent.history();
+                co_return e;
+            }(ex, rig, history);
+        });
+        const auto results = results_of(history[2]);
+        REQUIRE(results.size() == 1);
+        CHECK(results[0]->content.contains("[… output saved: "));
+        CHECK(results[0]->content.contains(std::format(", {} bytes)", big.size())));
+        CHECK_FALSE(holds_part_of_key(results[0]->content));
+        CHECK(rig.dir.read("tmp/lol/out/main-r-1.txt") == big); // the agent's own file: as it was
+    }
+}
+
+TEST_CASE("loop: a spill preview full of short keys is no longer than its room", "[agent][loop]") {
+    // Failure first: the mark is longer than a key of eight letters, and the preview was cut before
+    // the marks stood in it.
+    const std::string tool = GENERATE("read", "bash");
+    Rig rig;
+    std::string big = "exit=0 (1 ms)\n";
+    for (int line = 2; big.size() < 2 * lol::tools::kStepCapBytes; ++line) {
+        big += std::format("{} abcd1234 abcd1234 abcd1234 abcd1234 abcd1234\n", line);
+    }
+    rig.tools.add(tool, [&](const auto& c, const auto&) { return ok(c, big); }, true);
+    rig.provider.push(calls({call("r", tool, {{"path", "a"}, {"command", "x"}})}));
+    rig.provider.push(say("ok"));
+    Messages history;
+    run_async([&](auto ex) {
+        return [](auto ex2, Rig& r, Messages& h) -> asio::awaitable<TurnEnd> {
+            auto services = r.services();
+            services.scrubber = [] {
+                static const lol::config::Scrubber kShort{std::vector<std::string>{"abcd1234"}};
+                return &kShort;
+            };
+            Agent agent(ex2, r.spec(), std::move(services));
+            auto e = co_await agent.run("look");
+            h = agent.history();
+            co_return e;
+        }(ex, rig, history);
+    });
+    const auto results = results_of(history[2]);
+    REQUIRE(results.size() == 1);
+    const auto& shown = results[0]->content;
+    INFO(shown);
+    CHECK(shown.contains("«redacted» «redacted»"));
+    CHECK_FALSE(shown.contains("abcd1234"));
+    const auto notice = shown.substr(shown.find("[… output saved: "));
+    CHECK(shown.size() - notice.substr(0, notice.find(']') + 1).size() <= kSpillPreview + 2);
+    // The next page starts at the first line that is not whole above, not where the raw text broke.
+    const auto head = shown.substr(0, shown.find("[… output saved: "));
+    const auto whole = std::ranges::count(head.substr(0, head.rfind('\n')), '\n');
+    CHECK(notice.contains(std::format("\"offset\": {}}}", whole + 1)));
+    CHECK_FALSE(head.contains(std::format("\n{} «redacted»", whole + 2)));
+}
+
+TEST_CASE("loop: the page behind a spill preview starts at a line of the saved text",
+          "[agent][loop]") {
+    // Failure first: the lines of what is shown were counted, where a private key is one mark, so
+    // the next page began in the middle of the key, and nothing said there that it was one.
+    const bool short_keys = GENERATE(false, true); // their marks are longer: less is shown
+    static const auto short_key = [] {
+        static const lol::config::Scrubber known{std::vector<std::string>{"abcd1234"}};
+        return &known;
+    };
+    Rig rig;
+    std::string big =
+        std::format("{}\n{}-----END PRIVATE KEY-----\n", kPemBegin, lol::test::pem_body(300));
+    const auto key_lines = static_cast<std::size_t>(std::ranges::count(big, '\n'));
+    for (int i = 0; short_keys && i < 100; ++i) {
+        big += std::format("{} abcd1234 abcd1234 abcd1234 abcd1234 abcd1234\n", i);
+    }
+    big += plain_lines(2 * lol::tools::kStepCapBytes);
+    rig.tools.add("read", [&](const auto& c, const auto&) { return ok(c, big); }, true);
+    rig.provider.push(calls({call("r", "read", {{"path", "a"}})}));
+    rig.provider.push(say("ok"));
+    Messages history;
+    run_async([&](auto ex) {
+        return [](auto ex2, Rig& r, Messages& h) -> asio::awaitable<TurnEnd> {
+            auto services = r.services();
+            services.scrubber = short_key;
+            Agent agent(ex2, r.spec(), std::move(services));
+            auto e = co_await agent.run("look");
+            h = agent.history();
+            co_return e;
+        }(ex, rig, history);
+    });
+    const auto results = results_of(history[2]);
+    REQUIRE(results.size() == 1);
+    const auto& shown = results[0]->content;
+    INFO(shown);
+    CHECK(shown.starts_with("«redacted»\n"));
+    const auto notice = shown.find("\n[… output saved: ");
+    REQUIRE(notice != std::string::npos);
+    CHECK(notice <= kSpillPreview);
+    const auto head = shown.substr(0, notice);
+    const std::string_view number = "\"offset\": ";
+    const auto next = std::stoul(shown.substr(shown.find(number, notice) + number.size()));
+    CHECK(next > key_lines);
+    // It is the line that what is shown breaks off in, and the one before it is there whole.
+    const auto line = [&](std::size_t n) {
+        std::size_t from = 0;
+        for (std::size_t i = 1; i < n; ++i) {
+            from = big.find('\n', from) + 1;
+        }
+        return big.substr(from, big.find('\n', from) - from);
+    };
+    const auto shown_line = [&](std::size_t n) {
+        return lol::config::scrubbed(line(n), short_key());
+    };
+    CHECK(shown_line(next).starts_with(head.substr(head.rfind('\n') + 1)));
+    CHECK(head.contains("\n" + shown_line(next - 1) + "\n"));
+}
+
+TEST_CASE("loop: a spill preview keeps its end behind the header of a private key",
+          "[agent][loop]") {
+    // Failure first: from the header on all was a key's, and the preview had no tail.
+    const bool real =
+        GENERATE(false, true); // or a key, which each of the preview's cuts falls into
+    for (const std::size_t from_end : {300U, 2000U, 15'000U}) {
+        CAPTURE(real, from_end);
+        Rig rig;
+        const auto key = std::format("{}\n{}", kPemBegin, real ? pem_body(3000) : "");
+        const auto big = std::format("exit=0 (1 ms)\n{}{}{}{}",
+                                     plain_lines(from_end),
+                                     key,
+                                     std::string(2 * lol::tools::kStepCapBytes, '.') + "\n",
+                                     key + plain_lines(from_end));
+        rig.tools.add("bash", [&](const auto& c, const auto&) { return ok(c, big); }, true);
+        rig.provider.push(calls({call("r", "bash", {{"command", "x"}})}));
+        rig.provider.push(say("ok"));
+        Messages history;
+        run_async([&](auto ex) {
+            return [](auto ex2, Rig& r, Messages& h) -> asio::awaitable<TurnEnd> {
+                Agent agent(ex2, r.spec(), r.services());
+                auto e = co_await agent.run("look");
+                h = agent.history();
+                co_return e;
+            }(ex, rig, history);
+        });
+        const auto results = results_of(history[2]);
+        REQUIRE(results.size() == 1);
+        const auto& shown = results[0]->content;
+        INFO(shown);
+        CHECK(shown.starts_with("exit=0 (1 ms)\nstep 0 of the build is done\n"));
+        CHECK(shown.contains(std::format(", {} bytes)", big.size())));
+        CHECK(shown.ends_with("\nLAST-LINE\n"));
+        CHECK_FALSE(holds_part_of_pem(shown));
+    }
+}
+
+TEST_CASE("loop: why a turn of steps that ran nothing ends holds no part of a key",
+          "[agent][loop]") {
+    // Failure first: what the last call was told was cut at 160 bytes, for the report.
+    for (std::size_t at = 0; at <= kFakeKey.size(); at += 3) {
+        CAPTURE(at);
+        Rig rig;
+        rig.tools.add("write", [](const auto& c, const auto&) { return ok(c, "wrote"); });
+        MalformedWithoutPath tools{rig.tools};
+        rig.provider.respond([at, n = 0](const auto&) mutable { // the same call is told of itself
+            const auto sent = std::format("{}{}", ++n % 10, keys_from(at, 400));
+            return FakeProvider::Reply(
+                calls({call(std::format("w{}", n), "write", {{"content", sent}})}));
+        });
+        const auto end = run_async([&](auto ex) {
+            return [](auto ex2, Rig& r, Toolbox& t) -> asio::awaitable<TurnEnd> {
+                const auto s = r.services();
+                Services with{s.model, t, s.observer, s.cwd, s.scratch_dir, nullptr, s.commands};
+                with.scrubber = fake_keys;
+                Agent agent(ex2, r.spec(), std::move(with));
+                co_return co_await agent.run("write it");
+            }(ex, rig, tools);
+        });
+        INFO(end.text);
+        CHECK(end.stopped);
+        CHECK(end.text.contains("was told: write needs path"));
+        CHECK_FALSE(holds_part_of_key(end.text));
+    }
+}
+
 TEST_CASE("loop: a failed spill's notice counts against the step cap", "[agent][loop]") {
     Rig rig;
     std::filesystem::create_directories(rig.dir.path() / "tmp");
@@ -2024,6 +2229,61 @@ TEST_CASE("loop: read-only calls run side by side, at most one per core (8)",
     CHECK(rig.tools.max_in_flight() <= limit);
     CHECK(rig.tools.max_in_flight() == std::min(limit, 20));
     CHECK(rig.tools.log().size() == 20);
+}
+
+TEST_CASE("loop: what is recorded for the judge holds no part of a key", "[agent][loop][judge]") {
+    // Failure first: a long command and what it printed were cut for the record, and the judge's
+    // question scrubbed of the keys that were left whole.
+    for (std::size_t at = 0; at <= kFakeKey.size(); at += 3) {
+        CAPTURE(at);
+        Rig rig;
+        for (const auto* const name : {"bash", "read"}) { // of one its end, of the other its start
+            rig.tools.add(name,
+                          [at](const auto& c, const auto&) { return ok(c, keys_from(at, 3000)); });
+        }
+        rig.provider.push(calls({call("b", "bash", {{"command", "curl " + keys_from(at, 3000)}}),
+                                 call("r", "read", {{"path", keys_from(at, 600)}})}));
+        rig.provider.push(say("ok"));
+        run_async([&](auto ex) {
+            return [](auto ex2, Rig& r) -> asio::awaitable<TurnEnd> {
+                auto services = r.services();
+                services.scrubber = fake_keys;
+                Agent agent(ex2, r.spec(), std::move(services));
+                co_return co_await agent.run("look");
+            }(ex, rig);
+        });
+        const auto records = rig.commands.last(2);
+        REQUIRE(records.size() == 2);
+        for (const auto& record : records) {
+            CHECK(record.output.contains("[lol shortened this copy: "));
+            CHECK_FALSE(holds_part_of_key(record.output));
+            CHECK(record.command.contains(" … "));
+            CHECK_FALSE(holds_part_of_key(record.command));
+        }
+    }
+}
+
+TEST_CASE("loop: the call is recorded as it was sent, whatever is taken out of it later",
+          "[agent][loop][judge]") {
+    // Failure first: the log got it without its keys, and these arguments were no JSON any more.
+    Rig rig;
+    rig.tools.add("write", [](const auto& c, const auto&) { return ok(c, "hunter2 written"); });
+    rig.provider.push(
+        calls({call("w",
+                    "write",
+                    {{"content", std::format("DB_PASSWORD=hunter2\nKEY=\"{}\n", kPemBegin)},
+                     {"path", ".env"}})}));
+    rig.provider.push(say("ok"));
+    run_async([&](auto ex) {
+        return [](auto ex2, Rig& r) -> asio::awaitable<TurnEnd> {
+            Agent agent(ex2, r.spec(), r.services());
+            co_return co_await agent.run("write it");
+        }(ex, rig);
+    });
+    const auto records = rig.commands.last(1);
+    REQUIRE(records.size() == 1);
+    CHECK(records[0].command == ".env");
+    CHECK_FALSE(records[0].output.contains("hunter2"));
 }
 
 TEST_CASE("loop: `Bash` is recorded as the command it ran, with its exit code",

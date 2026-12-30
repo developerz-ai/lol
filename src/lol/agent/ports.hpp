@@ -12,6 +12,7 @@
 #include <cstdint>
 #include <expected>
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <span>
@@ -25,6 +26,10 @@ class Reminders;
 
 // The seams the agent layer talks through. Production adapts slice 06's tool registry and
 // executor to them; tests pass in-process fakes (tests/support/agent_fakes.hpp).
+namespace lol::config {
+class Scrubber;
+} // namespace lol::config
+
 namespace lol::agent {
 
 class Mailbox;

@@ -1,6 +1,7 @@
 #include "lol/agent/brief.hpp"
 #include "lol/agent/subagents.hpp"
 #include "lol/app/plan_status.hpp"
+#include "lol/tools/executor.hpp"
 
 #include "support/agent_fakes.hpp"
 #include "support/agent_surface.hpp"
@@ -39,7 +40,7 @@ constexpr std::string_view kHeading = "What this run learned already";
 
 struct Rig : SurfaceRig {
     std::function<Learned()> learned;
-    std::function<std::string(std::string_view)> scrub;
+    std::function<const lol::config::Scrubber*()> scrubber;
     std::size_t width = 4;
     asio::any_io_executor blocking{}; // none: read inline
 
@@ -55,7 +56,7 @@ struct Rig : SurfaceRig {
         setup.plan_brief = "PLAN WELL";
         setup.advisor_brief = "ADVISE";
         setup.learned = learned;
-        setup.scrub = scrub;
+        setup.scrubber = scrubber;
         return Hive::create(ex,
                             HiveDeps{.model = provider,
                                      .tools = tools,
@@ -224,16 +225,30 @@ TEST_CASE("hive: a worker is told once: a follow-up is main's words alone", "[ag
 
 TEST_CASE("hive: a key in what the run learned is masked", "[agent][hive]") {
     Rig rig;
-    rig.learned = [] { return Learned{.from = "x", .works = {"curl with KEY"}}; };
-    rig.scrub = [](std::string_view text) {
-        std::string out(text);
-        if (const auto at = out.find("KEY"); at != std::string::npos) {
-            out.replace(at, 3, "<redacted>");
-        }
-        return out;
+    rig.learned = [] {
+        return Learned{.from = "x", .works = {std::format("curl with {}", kFakeKey)}};
     };
+    rig.scrubber = fake_keys;
     run(rig, {worker("fix the lexer")});
-    CHECK(rig.first_messages().at(0).ends_with("Works:\n- curl with <redacted>"));
+    CHECK(rig.first_messages().at(0).ends_with("Works:\n- curl with «redacted»"));
+}
+
+TEST_CASE("hive: a worker cuts no key in two, either", "[agent][hive]") {
+    // Failure first: main's agent alone had what takes keys out.
+    Rig rig;
+    rig.scrubber = fake_keys;
+    rig.tools.add("read", [](const auto& c, const auto&) {
+        return ok(c, keys_from(3, 2 * lol::tools::kStepCapBytes));
+    });
+    rig.provider.push(calls({call("r", "read", {{"path", "a"}})}));
+    run(rig, {worker("fix the lexer")});
+    const auto requests = rig.provider.requests();
+    REQUIRE(requests.size() == 2);
+    const auto& last = requests[1].messages.back();
+    const auto* const result = std::get_if<lol::provider::ToolResult>(&last.parts.front());
+    REQUIRE(result != nullptr);
+    CHECK(result->content.contains("[… output saved: "));
+    CHECK_FALSE(holds_part_of_key(result->content));
 }
 
 TEST_CASE("hive: what the run learned is read as the worker starts, off its thread",

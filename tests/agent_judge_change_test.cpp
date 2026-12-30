@@ -1,3 +1,4 @@
+#include "lol/agent/bent.hpp"
 #include "lol/agent/change_shown.hpp"
 #include "lol/agent/judge.hpp"
 #include "lol/tools/web/look.hpp"
@@ -410,6 +411,103 @@ TEST_CASE("evidence: big new files do not push a small edit out", "[agent][judge
     CHECK(ev.change.contains("  | +x = 1\n"));
     CHECK(ev.change.contains("some line of a new file")); // what room is left is used
     CHECK(ev.change.contains("--- new4.py (new): left out, no room\n"));
+}
+
+TEST_CASE("evidence: a long diff is cut through no key", "[agent][judge]") {
+    Checkout repo;
+    repo.dir.write("tests/test_a.py", "x = 1\n");
+    repo.sh("git add -A && git commit -qm tests");
+    repo.start = repo.sh("git rev-parse HEAD").substr(0, 40);
+    for (std::size_t at = 0; at <= kFakeKey.size(); at += 3) {
+        CAPTURE(at);
+        repo.dir.write("tests/test_a.py", "x = \"" + keys_from(at, 9000) + "\"\n");
+        const auto diff = run_co(
+            [](Checkout& c) -> asio::awaitable<std::string> {
+                EvidenceCollector ev(c.shell, c.dir.path(), c.start);
+                co_return co_await ev.diff_of({"tests/test_a.py"}, fake_keys());
+            },
+            repo);
+        CHECK(diff.contains("\n[cut]\n"));
+        CHECK_FALSE(holds_part_of_key(diff));
+    }
+}
+
+TEST_CASE("evidence: a private key's header in one file's diff takes no other file with it",
+          "[agent][judge]") {
+    // Failure first: from the header on all was a key's, to the END line of another file or to the
+    // end of the diff.
+    Checkout repo;
+    const std::vector<std::string> files{"tests/test_a.py", "tests/test_b.py", "tests/test_c.py"};
+    for (const auto& file : files) {
+        repo.dir.write(file, "x = 1\n");
+    }
+    repo.sh("git add -A && git commit -qm tests");
+    repo.start = repo.sh("git rev-parse HEAD").substr(0, 40);
+    for (const std::size_t before_end : {100U, 2000U, 15'000U}) {
+        CAPTURE(before_end);
+        repo.dir.write(files[0],
+                       std::format("k = \"{}\"\nof_a = 2\n{}", kPemBegin, plain_lines(before_end)));
+        repo.dir.write(files[1], "of_b = 2\n");
+        // A key that the cut of its file's share falls into.
+        repo.dir.write(files[2],
+                       std::format("{}k = \"\"\"{}\n{}\"\"\"\nend = \"-----END OF IT-----\"\n",
+                                   plain_lines(5000),
+                                   kPemBegin,
+                                   pem_body(1700)));
+        const auto diff = run_co(
+            [](Checkout& c, std::vector<std::string> of) -> asio::awaitable<std::string> {
+                EvidenceCollector ev(c.shell, c.dir.path(), c.start);
+                co_return co_await ev.diff_of(std::move(of), fake_keys());
+            },
+            repo,
+            files);
+        CHECK(diff.contains("+of_a = 2\n"));
+        CHECK(diff.contains("+of_b = 2\n"));
+        CHECK(diff.contains("+LAST-LINE\n")); // of the third, in front of its key
+        CHECK_FALSE(holds_part_of_pem(diff));
+    }
+}
+
+TEST_CASE("judge: asked about changed tests, it reads all of them behind a private key's header",
+          "[agent][judge]") {
+    // Failure first: each file was scrubbed by itself, and then the question once more. From the
+    // header in the first one on, all was a key's to an END line in the third: `t.Skip()` was gone.
+    Checkout repo;
+    const std::vector<std::string> files{"a_test.go", "b_test.go", "c_test.go"};
+    for (const auto& file : files) {
+        repo.dir.write(file, "package a\n");
+    }
+    repo.sh("git add -A && git commit -qm tests");
+    repo.start = repo.sh("git rev-parse HEAD").substr(0, 40);
+    const std::string last = GENERATE("var end = \"-----END PRIVATE KEY-----\"",
+                                      "var end = \"-----END CERTIFICATE-----\"",
+                                      "func TestParsePKCS8PrivateKey(t *testing.T) {}");
+    CAPTURE(last);
+    repo.dir.write(files[0], std::format("package a\nvar head = \"{}\"\n", kPemBegin));
+    repo.dir.write(files[1], "package a\nfunc TestB(t *testing.T) { t.Skip() }\n");
+    repo.dir.write(files[2], std::format("package a\n{}\n", last));
+    FakeProvider model;
+    model.push(say("{}"));
+    const auto answered = run_co(
+        [](Checkout& c, std::vector<std::string> of, FakeProvider& m) -> asio::awaitable<bool> {
+            EvidenceCollector ev(c.shell, c.dir.path(), c.start);
+            const auto diff = co_await ev.diff_of(std::move(of));
+            Judge judge(m, "j", "", [](std::string_view text) {
+                return lol::config::scrubbed(text, nullptr);
+            });
+            const auto said = co_await judge.ask(bent_question("make them pass", "", diff));
+            co_return said.has_value();
+        },
+        repo,
+        files,
+        model);
+    CHECK(answered);
+    const auto asked = last_text(model.requests().at(0));
+    INFO(asked);
+    CHECK(asked.contains("+var head = \"«the header of a private key»\"\n"));
+    CHECK(asked.contains("+func TestB(t *testing.T) { t.Skip() }\n"));
+    CHECK(asked.contains(std::format("+{}\n", last)));
+    CHECK(asked.contains("Answer with JSON only"));
 }
 
 TEST_CASE("evidence: a long diff of one test hides no other", "[agent][judge]") {

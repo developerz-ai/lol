@@ -18,6 +18,10 @@
 #include <string_view>
 #include <vector>
 
+namespace lol::config {
+class Scrubber;
+} // namespace lol::config
+
 namespace lol::tools {
 
 // Whether a line of a log says that something went wrong: `error:`, `TypeError`, `2 failed`,
@@ -48,6 +52,10 @@ public:
     OutputCapture(OutputCapture&&) noexcept;
     OutputCapture& operator=(OutputCapture&&) noexcept;
     ~OutputCapture();
+
+    // Whose keys no cut goes through, asked at each cut; unset: the key shapes alone. Before the
+    // first feed().
+    void scrub_with(std::function<const config::Scrubber*()> known) { known_ = std::move(known); }
 
     // Feeds raw bytes; true when at least one completed line was new, or the unfinished line grew
     // past what the last completed line already said (the silence detector's signal: a loop
@@ -103,6 +111,11 @@ private:
     void sanitize(std::string_view raw);
     [[nodiscard]] bool in_escape(unsigned char c);
     void end_line();
+
+    [[nodiscard]] const config::Scrubber* known() const { return known_ ? known_() : nullptr; }
+
+    // tail_ without the lines of a private key that starts in what was let go.
+    [[nodiscard]] std::string_view shown_tail() const;
     void push_line(std::string_view line); // with its newline
     void trim_tail();
     void spill_partial();
@@ -124,7 +137,7 @@ private:
         std::vector<Failure> others;
 
         // Those of `text`, whose first line has the number `first`.
-        void look(std::string_view text, std::uint64_t first);
+        void look(std::string_view text, std::uint64_t first, const config::Scrubber* known);
         [[nodiscard]] std::string text(std::size_t max_lines) const;
     };
 
@@ -136,15 +149,18 @@ private:
     std::filesystem::path spill_path_;
     Limits limits_;
     std::string line_; // the line being assembled, carried across chunks
-    // A line longer than kMaxPartialLine: its start and its end, kept in RAM like any long line's;
-    // the whole line goes to the spill in pieces, with no newline invented between them.
+    // A line longer than kMaxPartialLine: its start as it is shown, and its end with what tells
+    // whether the cut before it goes through a key. The whole line goes to the spill in pieces,
+    // with no newline invented between them.
     std::string partial_head_;
     std::string partial_end_;
-    std::string last_line_; // the last completed line (its first kMaxLineInRam bytes)
+    std::string last_line_; // the last completed line (its first kMaxLineInRam bytes at most)
     std::string head_;      // whole lines, each with its newline
     std::string tail_;      // the same: what came after them, less what was let go
     Failures gone_;         // of the lines let go
+    std::string before_;    // the last of them, as far back as a key can start (shown_tail)
     std::function<void(std::string_view)> on_line_;
+    std::function<const config::Scrubber*()> known_;
     UniqueFd spill_;
     std::string spill_buf_; // written out by flush_spill() at the end of feed() and finish()
     std::string spill_error_;

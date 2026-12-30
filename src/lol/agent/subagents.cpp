@@ -8,6 +8,7 @@
 #include "lol/agent/history.hpp"
 #include "lol/agent/task_args.hpp"
 #include "lol/agent/tree_audit.hpp"
+#include "lol/config/scrub.hpp"
 #include "lol/store/heavy.hpp"
 #include "lol/tools/fs.hpp"
 #include "lol/tools/heavy.hpp"
@@ -350,6 +351,11 @@ void Hive::rest(const std::shared_ptr<Member>& member) {
 
 std::shared_ptr<Hive> Hive::create(asio::any_io_executor executor, HiveDeps deps, HiveSetup setup) {
     return std::shared_ptr<Hive>(new Hive(std::move(executor), std::move(deps), std::move(setup)));
+}
+
+std::string HiveSetup::masked(std::string text) const {
+    const auto* const keys = known();
+    return keys == nullptr ? text : keys->scrub(text);
 }
 
 Hive::Hive(asio::any_io_executor executor, HiveDeps deps, HiveSetup setup)
@@ -909,6 +915,7 @@ void Hive::build(const std::shared_ptr<Member>& member) {
                       deps_.commands,
                       deps_.compactor,
                       [m = member.get()] { return Pins{.goal = m->brief}; }};
+    services.scrubber = setup_.scrubber;
     member->agent = std::make_unique<Agent>(executor_, std::move(spec), std::move(services));
 }
 
@@ -1212,7 +1219,7 @@ Hive::spawn(const boost::json::object& args) {
         if (deps_.worktrees == nullptr) {
             co_return std::unexpected("worktrees are not available in this session");
         }
-        if (setup_.scrub && setup_.scrub(worktree) != worktree) {
+        if (setup_.masked(worktree) != worktree) {
             co_return std::unexpected("the worktree name holds a key: it would be published as the "
                                       "name of its branch; pick another");
         }
@@ -1360,7 +1367,7 @@ Hive::spawn(const boost::json::object& args) {
     if (!rendered) {
         co_return std::unexpected("subagent prompt: " + rendered.error().message);
     }
-    member->system = setup_.scrub ? setup_.scrub(*rendered) : std::move(*rendered);
+    member->system = setup_.masked(std::move(*rendered));
     member->inbox = deps_.post.join(member->name);
     {
         std::scoped_lock lock(mu_); // use() may change the compactor and policy meanwhile
@@ -1435,7 +1442,8 @@ std::string Hive::unbacked(const Member& member, std::string_view report) const 
     if (deps_.commands == nullptr) {
         return {};
     }
-    const auto unbacked = unbacked_claims(report, member.name, deps_.commands->last(kClaimRecords));
+    const auto unbacked = unbacked_claims(
+        config::scrubbed(report, setup_.known()), member.name, deps_.commands->last(kClaimRecords));
     if (unbacked.empty()) {
         return {};
     }
@@ -1488,7 +1496,7 @@ asio::awaitable<std::string> Hive::learned_for(const Member& member) {
         if (!block.empty()) {
             block.insert(0, "\n\n");
         }
-        co_return setup_.scrub ? setup_.scrub(block) : block;
+        co_return setup_.masked(std::move(block));
     } catch (const std::exception& e) { // it is a help, not the task
         deps_.observer.on_notice(std::format(
             "{} starts without what the run learned already: {}", member.name, e.what()));

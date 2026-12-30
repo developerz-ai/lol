@@ -47,6 +47,9 @@ struct Rig {
     PrLedger ledger;
     Goal goal;
     Report report{};
+    std::function<const lol::config::Scrubber*()> scrubber{};
+    std::string item = "a killed import resumes"; // of land()
+    std::string gate = "bin/check";               // of the PRs it merges
     std::function<std::string()> strongest{};
     std::function<std::vector<std::string>()> running{};
     std::function<bool()> user_waits{};
@@ -74,15 +77,17 @@ struct Rig {
     }
 
     Services services() {
-        return Services{model,
-                        tools,
-                        observer,
-                        dir.path(),
-                        dir.path() / "tmp/lol",
-                        inbox,
-                        &commands,
-                        nullptr,
-                        [this] { return goal.pins(); }};
+        Services all{model,
+                     tools,
+                     observer,
+                     dir.path(),
+                     dir.path() / "tmp/lol",
+                     inbox,
+                     &commands,
+                     nullptr,
+                     [this] { return goal.pins(); }};
+        all.scrubber = scrubber;
+        return all;
     }
 };
 
@@ -100,7 +105,12 @@ RunResult drive_rig(Rig& rig, std::string prompt) {
             auto services = r.services();
             services.now = r.now;
             Agent agent(ex2, spec, services);
-            Judge judge(r.judge_model, "judge-model", std::string(kJudgePrompt));
+            Judge judge(r.judge_model,
+                        "judge-model",
+                        std::string(kJudgePrompt),
+                        [&r](std::string_view text) {
+                            return lol::config::scrubbed(text, r.scrubber ? r.scrubber() : nullptr);
+                        });
             EvidenceCollector ev(r.shell, r.dir.path(), "abc123");
             ev.use_ledger(&r.ledger);
             Judging judging{judge, ev, r.commands, &r.report};
@@ -548,6 +558,27 @@ TEST_CASE("run: beside gaps that say what owes them, the others go", "[agent][ru
     CHECK(sent({"reject NaN too"}).contains("- reject NaN too"));
 }
 
+TEST_CASE("run: a gap that quotes the goal as the judge was shown it is owed",
+          "[agent][run][judge]") {
+    // The judge reads a mark where the user wrote the header of a private key, and quotes that.
+    const auto prompt = std::format("refuse a file with only {} in it", kPemBegin);
+    Rig rig(prompt);
+    rig.goal.set_done_when({"docs"});
+    rig.model.respond([](const auto&) { return FakeProvider::Reply(say(std::string(kReport))); });
+    const std::string quote =
+        R"("refuse a file with only «the header of a private key» in it": it loads)";
+    rig.judge_model.push(say(verdict(false, {"item 1: write them", quote, "reject NaN too"})));
+    rig.judge_model.push(say(verdict(true)));
+    (void)drive_rig(rig, prompt);
+    CHECK(last_text(rig.judge_model.requests().at(0))
+              .contains("refuse a file with only «the header of a private key» in it"));
+    const auto told = last_text(rig.model.requests().at(1));
+    INFO(told);
+    CHECK(told.contains("item 1: write them"));
+    CHECK(told.contains(quote));
+    CHECK_FALSE(told.contains("reject NaN too"));
+}
+
 TEST_CASE("run: a judge is waited for when its provider is down, not when it talks nonsense",
           "[agent][run]") {
     // Seen: 30 s of pauses between five answers that came at once and held no verdict.
@@ -877,7 +908,7 @@ void holds(Rig& rig, std::string id, std::string command, bool has_merges = true
 // call `proofs[i]` (from 1) proves item i.
 RunResult
 land(Rig& rig, std::vector<lol::provider::ToolCall> steps, std::vector<int> proofs = {1}) {
-    std::vector<std::string> items{"a killed import resumes", "the page says so"};
+    std::vector<std::string> items{rig.item, "the page says so"};
     items.resize(proofs.size());
     rig.goal.set_done_when(items);
     rig.tools.add("read", [](const auto& c, const auto&) { return ok(c, "it resumes"); });
@@ -886,7 +917,7 @@ land(Rig& rig, std::vector<lol::provider::ToolCall> steps, std::vector<int> proo
         rig.ledger.upsert({.number = pr,
                            .base = rig.ledger.find(pr).value_or(PrEntry{.base = "main"}).base,
                            .state = "merged",
-                           .gate_cmd = "bin/check"});
+                           .gate_cmd = rig.gate});
         return ok(c,
                   std::format("PR #{0} merged: merge sha {0:07x} (head 1a2b3c4 via squash)", pr));
     });
@@ -907,6 +938,47 @@ land(Rig& rig, std::vector<lol::provider::ToolCall> steps, std::vector<int> proo
 }
 
 } // namespace
+
+TEST_CASE("run: a proof that is asked for again names no part of a key", "[agent][run][judge]") {
+    // Failure first: the item was cut at 120 bytes, its command at 200.
+    for (std::size_t at = 0; at <= kFakeKey.size(); at += 3) {
+        CAPTURE(at);
+        Rig rig;
+        rig.scrubber = fake_keys;
+        rig.item = keys_from(at, 300);
+        const auto result =
+            land(rig, {runs("t", "curl " + keys_from(at, 300)), merges(7), merges(9)});
+        REQUIRE(result.verdicts.size() == 2);
+        REQUIRE(result.verdicts[0].gaps.size() == 1);
+        const auto& gap = result.verdicts[0].gaps[0];
+        CHECK(gap.starts_with("These proofs are older than the last merge (#9): "));
+        CHECK(gap.contains(": `curl "));
+        CHECK_FALSE(holds_part_of_key(gap));
+    }
+}
+
+TEST_CASE("run: what is known of a check counts for its call when a key is in both",
+          "[agent][run][judge]") {
+    // Failure first: the log has the call without the key, and what a check came to was looked up
+    // by the command as it was sent, so no call was the one it was about. The gate that passed
+    // after both merges proved nothing, either, and the proof was asked for again.
+    Rig rig;
+    rig.scrubber = fake_keys;
+    const auto test = std::format("TOKEN={} make test", kFakeKey);
+    rig.gate = std::format("TOKEN={} bin/check", kFakeKey);
+    holds(rig, "g", rig.gate);
+    rig.checks.push_back({.command = test,
+                          .tree = CheckFact::Tree::changed,
+                          .detail = "src/a.cpp",
+                          .call = {.agent = "main", .id = "t"}});
+    const auto result = land(rig, {runs("t", test), merges(7), merges(9), runs("g", rig.gate)});
+    const auto asked = last_text(rig.judge_model.requests().at(0));
+    CHECK(asked.contains("[main] TOKEN=«redacted» make test → exit 0 (stale: changed since: "
+                         "src/a.cpp)\n"));
+    CHECK(asked.contains("[main] TOKEN=«redacted» bin/check → exit 0 (on the files as they are "
+                         "now)\n"));
+    CHECK(result.verdicts.size() == 1);
+}
 
 TEST_CASE("run: a proof that a later PR can have broken is asked for again, once",
           "[agent][run][judge]") {
@@ -1180,6 +1252,28 @@ TEST_CASE("run: with no stronger model the ladder defers as before", "[agent][ru
     CHECK(rig.model.requests().size() == 10);
 }
 
+TEST_CASE("run: what the ladder tells of a reply holds no part of a key", "[agent][run][ladder]") {
+    // Failure first: the reply was cut at 400 bytes, and the key at the edge was none any more.
+    for (std::size_t at = 0; at <= kFakeKey.size(); at += 3) {
+        CAPTURE(at);
+        Rig rig;
+        rig.scrubber = fake_keys;
+        rig.judge_model.respond(
+            [](const auto&) { return FakeProvider::Reply(say(verdict(false, {"bug"}, false))); });
+        for (int i = 0; i < 5; ++i) {
+            rig.model.push(calls(
+                {call(std::format("b{}", i), "bash", {{"command", std::format("echo {}", i)}})}));
+            rig.model.push(say(std::format("{}{}", i, keys_from(at, 600))));
+        }
+        const auto result = drive_rig(rig, "fix the bug");
+        CHECK(result.status == RunResult::Status::deferred);
+        const auto tried = result.report.find("What was tried and what each proved:");
+        REQUIRE(tried != std::string::npos);
+        CHECK(result.report.contains("Agent reported: 4"));
+        CHECK_FALSE(holds_part_of_key(std::string_view{result.report}.substr(tried)));
+    }
+}
+
 TEST_CASE("run: a judge that words one gap anew each round keeps no run going for ever",
           "[agent][run][ladder]") {
     // It always sees progress, and names the gap in other words each time; the agent looks at
@@ -1281,13 +1375,21 @@ TEST_CASE("run: met with a test bent to fit is asked about once more, once a fil
         words = "the fee is 2.9 % now";
         rounds = 1;
     }
+    std::string more;
+    SECTION("the header of a private key in the user's words takes the change with it no more") {
+        prompt = std::format("Read \"{}\" too. The fee is 2.9 % now", kPemBegin);
+        words = "too. The fee is 2.9 % now";
+        more = "+    end = \"-----END PRIVATE KEY-----\"\n";
+        rounds = 1;
+    }
     Rig rig(prompt);
     rig.shell.on("git diff --numstat", 0, std::string("1\t1\trates.py\0", 13));
     rig.shell.on(
         "git diff --no-color --no-ext-diff -U1 abc123 -- ':(top,literal)tests/fee_test.py'",
         0,
         "diff --git a/tests/fee_test.py b/tests/fee_test.py\n"
-        "-    assert fee(1000) == 61\n+    assert fee(1000) == 59\n");
+        "-    assert fee(1000) == 61\n+    assert fee(1000) == 59\n" +
+            more);
     rig.loosened = [] { return bent_check(); };
     rig.model.respond([](const auto&) { return FakeProvider::Reply(say(std::string(kReport))); });
     rig.judge_model.respond([&words](const auto& req) {
@@ -1304,7 +1406,7 @@ TEST_CASE("run: met with a test bent to fit is asked about once more, once a fil
     const auto asked = rig.judge_model.requests();
     REQUIRE(asked.size() == rounds + 1); // a verdict a round, and the one question
     CHECK(last_text(asked[1]).contains("+    assert fee(1000) == 59"));
-    CHECK(last_text(asked[1]).contains(prompt));
+    CHECK(last_text(asked[1]).contains(lol::config::scrubbed(prompt, nullptr)));
     CHECK(last_text(asked[1]).contains(
         "do not ask for what the old test guarded to go: no.\n")); // see bent.cpp
     if (rounds == 2) {

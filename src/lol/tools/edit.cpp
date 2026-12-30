@@ -5,6 +5,7 @@
 // `regex` or `dry_run` select the replace mode (decision 013): every match in every file of a
 // glob, literal or regex, staged and renamed in together or not at all.
 
+#include "lol/config/scrub.hpp"
 #include "lol/simd/simd.hpp"
 #include "lol/tools/builtin.hpp"
 #include "lol/tools/edit_match.hpp"
@@ -208,7 +209,8 @@ struct Located {
     std::string note{};           // how it was read, when not as it was sent
 };
 
-std::expected<Located, std::string> locate(std::string_view text, const Spec& s, std::size_t n) {
+std::expected<Located, std::string>
+locate(std::string_view text, const Spec& s, std::size_t n, const config::Scrubber* keys) {
     Located out{.match = edit::find(text, s.old), .old = s.old, .replacement = s.replacement};
     if (out.match) {
         return out;
@@ -223,7 +225,7 @@ std::expected<Located, std::string> locate(std::string_view text, const Spec& s,
         }
     }
     // Copied with the line numbers read and grep show.
-    auto found = edit::find_unnumbered(text, s.old, s.replacement);
+    auto found = edit::find_unnumbered(text, s.old, s.replacement, keys);
     if (!found) {
         return std::unexpected(std::format("edit {}: {}", n, found.error()));
     }
@@ -244,6 +246,7 @@ std::expected<std::vector<Planned>, std::string> plan_one(std::string_view text,
                                                           std::size_t n,
                                                           const Basis& basis,
                                                           const Elsewhere& elsewhere,
+                                                          const config::Scrubber* keys,
                                                           std::size_t& plan_bytes,
                                                           std::vector<std::string>& notes) {
     std::vector<Planned> planned;
@@ -259,13 +262,13 @@ std::expected<std::vector<Planned>, std::string> plan_one(std::string_view text,
             n,
             line));
     }
-    auto there = locate(text, s, n);
+    auto there = locate(text, s, n, keys);
     if (!there) {
         return std::unexpected(std::move(there.error()));
     }
     if (!there->match) {
         return std::unexpected(std::format(
-            "edit {}: {}", n, edit::miss_hint(text, s.old, s.replacement, elsewhere(s.old))));
+            "edit {}: {}", n, edit::miss_hint(text, s.old, s.replacement, elsewhere(s.old), keys)));
     }
     const auto match = std::move(there->match);
     const auto old = std::move(there->old);
@@ -429,8 +432,10 @@ struct Fold {
 
 // An `old` that only an earlier edit of the call writes means the file as that edit leaves it: it
 // changes that edit's `new` and is done.
-std::vector<Fold>
-fold_into_earlier(std::string_view text, std::span<Spec> specs, std::vector<std::string>& notes) {
+std::vector<Fold> fold_into_earlier(std::string_view text,
+                                    std::span<Spec> specs,
+                                    const config::Scrubber* keys,
+                                    std::vector<std::string>& notes) {
     constexpr std::size_t kShownText = 200;
     std::vector<Fold> folds(specs.size());
     for (std::size_t i = 1; i < specs.size(); ++i) {
@@ -446,7 +451,7 @@ fold_into_earlier(std::string_view text, std::span<Spec> specs, std::vector<std:
             continue; // in no `new`, or in more than one place
         }
         const auto writer = std::distance(earlier.begin(), host) + 1;
-        const auto there = locate(text, specs[i], i + 1);
+        const auto there = locate(text, specs[i], i + 1, keys);
         if (!there) {
             continue; // refused for what it is, by plan_one
         }
@@ -460,7 +465,7 @@ fold_into_earlier(std::string_view text, std::span<Spec> specs, std::vector<std:
                 i + 1,
                 writer,
                 edit::line_of(text, at.begin),
-                utf8_prefix(line, kShownText));
+                config::first_bytes(line, kShownText, keys));
             continue;
         }
         if (host->all && !specs[i].all) {
@@ -484,9 +489,10 @@ std::expected<std::vector<Planned>, std::string> plan(std::string_view text,
                                                       std::span<const Spec> sent,
                                                       const Basis& basis,
                                                       const Elsewhere& elsewhere,
+                                                      const config::Scrubber* keys,
                                                       std::vector<std::string>& notes) {
     std::vector<Spec> specs(sent.begin(), sent.end());
-    const auto folds = fold_into_earlier(text, specs, notes);
+    const auto folds = fold_into_earlier(text, specs, keys, notes);
     constexpr std::size_t kMaxWhy = 4UZ * 1024; // past it an edit is named without its hint
     std::vector<Planned> planned;
     std::size_t plan_bytes = 0;
@@ -504,7 +510,7 @@ std::expected<std::vector<Planned>, std::string> plan(std::string_view text,
         }
         const auto told = notes.size();
         auto one = folds[i].refused.empty()
-                       ? plan_one(text, specs[i], i + 1, basis, elsewhere, plan_bytes, notes)
+                       ? plan_one(text, specs[i], i + 1, basis, elsewhere, keys, plan_bytes, notes)
                        : std::unexpected(folds[i].refused);
         if (one) {
             const auto as_it_is = [text](const Planned& p) {
@@ -827,6 +833,7 @@ struct EditJob {
     std::vector<FileState::Probe> others; // the files it saw last, for an `old` that is not in this
     std::filesystem::path cwd;
     std::filesystem::path scratch;
+    const config::Scrubber* keys = nullptr; // Services::known(), for the lines a hint quotes
 };
 
 // What a dry run of one file says: the plan the same call without dry_run applies.
@@ -1026,7 +1033,7 @@ edit_one(PathLocks& locks, const EditJob& job, const std::stop_token& stop) {
     const auto basis = basis_of(path, job.seen, job.seen ? hash_bytes(bytes) : 0);
     const edit::Normalized norm(bytes);
     std::vector<std::string> notes;
-    auto planned = plan(norm.text(), job.specs, basis, among(job), notes);
+    auto planned = plan(norm.text(), job.specs, basis, among(job), job.keys, notes);
     if (!planned) {
         return std::unexpected(std::move(planned.error())); // the call named the file
     }
@@ -1774,7 +1781,8 @@ boost::asio::awaitable<ToolResult> run_edit(const Args& args, Ctx& ctx) {
                                .seen = ctx.agent.files.seen_as(path),
                                .others = ctx.agent.files.probes(kLookedThrough),
                                .cwd = ctx.cwd,
-                               .scratch = ctx.scratch_dir}](const std::stop_token& stop) {
+                               .scratch = ctx.scratch_dir,
+                               .keys = ctx.services.known()}](const std::stop_token& stop) {
         return edit_one(locks, job, stop);
     };
     auto done = co_await offload(ctx.services.blocking, std::move(work));

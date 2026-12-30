@@ -41,7 +41,7 @@ Judge::judge(std::string_view goal,
     };
     std::string items; // numbered: `proved` names an item by its number
     for (std::size_t i = 0; i < done_when.size(); ++i) {
-        items += std::format("{}. {}\n", i + 1, done_when[i]);
+        items += std::format("{}. {}\n", i + 1, shown(done_when[i]));
     }
     if (items.empty()) {
         // contracts § 4 derives items with a separate call; folding it into this one saves the
@@ -49,9 +49,8 @@ Judge::judge(std::string_view goal,
         items = "(none recorded: derive the checkable items from the goal yourself and judge "
                 "against them; name each missing one as a gap)";
     }
-    items = shown(items);
     const auto asked = shown(goal);
-    const auto ev = shown(evidence.render());
+    const auto ev = shown(evidence.render(redact_));
     std::array vars{
         prompt::Var{"goal", asked}, prompt::Var{"done_when", items}, prompt::Var{"evidence", ev}};
     auto text = prompt::render(prompt_, vars);

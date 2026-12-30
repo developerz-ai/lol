@@ -602,12 +602,25 @@ TEST_CASE("guards: secrets in added lines are found with file:line and no value"
     CHECK(message(v).find(row.line.substr(row.line.size() - 6)) == std::string::npos);
 }
 
+TEST_CASE("guards: a key right behind an escaped line break is a key", "[guards]") {
+    // As JSON has it, JSON in JSON, and a string in source.
+    const auto* const escape = GENERATE("\\n", "\\r", "\\t", "\\\\n", "\\r\\n");
+    const auto line = std::format(
+        "{{\"note\": \"token:{}gh{}\"}}", escape, "p_1a2B3c4D5e6F7g8H9i0J1k2L3m4N5o6P7q8R");
+    INFO(line);
+    const auto hits = scan_diff(diff_adding("notes.json", line));
+    REQUIRE(hits.size() == 1);
+    CHECK(hits.front().kind == "GitHub token");
+    CHECK_FALSE(allowed(check_commit_diff(diff_adding("notes.json", line))));
+}
+
 TEST_CASE("guards: key-looking text that is not a key passes", "[guards]") {
     const auto line =
         GENERATE(std::string("docs: set OPENAI_API_KEY=sk-..."),
                  std::string("example: sk-xxxxxxxxxxxxxxxxxxxxxxxxxxxx"),
                  std::string("const prefix = \"ghp_\";"),
                  std::string("name: task-runner-sk-helper-module-for-docs"),
+                 std::string("path: C:\\new\\task-runner-4-helper-module-for-docs"),
                  std::string("-----BEGIN PUBLIC KEY-----"),
                  std::string("AKIA is the AWS prefix"),
                  // AWS's own documented example key

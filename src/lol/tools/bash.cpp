@@ -712,7 +712,7 @@ asio::awaitable<ToolResult> run_bash(const Args& args, Ctx& ctx, std::int64_t st
     auto& svc = ctx.services;
     const auto user_work = svc.user_work ? svc.user_work() : nullptr;
     const bool background = args.contains("background") && args.at("background").as_bool();
-    const auto* const known = svc.scrubber ? svc.scrubber() : nullptr;
+    const auto* const known = svc.known();
     // A readiness loop is allowed where it cannot block the agent: in the background, or behind
     // `until`.
     const guards::Where where{.repo_root = ctx.repo_root,
@@ -836,6 +836,7 @@ asio::awaitable<ToolResult> run_bash(const Args& args, Ctx& ctx, std::int64_t st
         .grace = svc.bash.kill_grace,
         .pipe_drain = svc.bash.pipe_drain,
         .heavy = std::move(lease),
+        .scrubber = svc.scrubber,
     };
     const auto job = Job::start(svc.executor, std::move(spec));
     if (!job) {

@@ -228,16 +228,24 @@ TEST_CASE(
 
 TEST_CASE("e2e: a cut in what is kept or told leaves no part of a key", "[e2e]") {
     // Failure first: the report was cut to 32 KiB, and then a key was looked for. The one at the
-    // edge had no end any more, and what was left of it went into lol.db.
+    // edge had no end any more, and what was left of it went into lol.db. So did the start of an
+    // output that was too long for its step.
     ScriptedModel model{kModel};
     const std::string key = "e2e-not-a-real-key"; // LolWorld's
     // In a text without a blank, as a URL is: else the cut goes back to where a word begins. A key
     // and its `/` are 19 letters, so at one of these the edge falls into the middle of it.
-    std::string built = "BUILT" + std::string(GENERATE(0U, 5U, 10U, 15U), '.');
+    const std::string start(GENERATE(0U, 5U, 10U, 15U), '.');
+    std::string built = "BUILT" + start;
     while (built.size() < 48UZ * 1024) {
         built += "/" + key;
     }
-    model.main({{Say{report(built)}}});
+    const auto prints = std::format(
+        R"({{"command":"l=$(printf %0100d 0 | sed 's|0|/{}|g'); for i in $(seq 60); do echo LINE{}$l; done"}})",
+        key,
+        start);
+    model.main(
+        {{Call{"p1", "bash", prints}, Call{"p2", "bash", prints}, Call{"p3", "bash", prints}},
+         {Say{report(built)}}});
     auto r = rig(model, [answer = model.responder()](const HttpRequest& q) {
         return q.body.contains("You are the judge of an autonomous engineering run")
                    ? HttpResponse{.status = 401, .body = "{}"}
@@ -246,11 +254,46 @@ TEST_CASE("e2e: a cut in what is kept or told leaves no part of a key", "[e2e]")
     const auto ran = r.world.run(r.repo.root(), {"-p", "THE-GOAL"});
     REQUIRE(ran.has_value());
     CHECK(ran->exit.code == 2);
+    // The judge reads the end of what each call printed, and may be another provider.
+    std::size_t judged = 0;
+    for (const auto& q : r.provider->requests()) {
+        if (q.body.contains("You are the judge of an autonomous engineering run")) {
+            ++judged;
+            CHECK(q.body.contains("[lol shortened this copy: "));
+            CHECK_FALSE(q.body.contains("e2e-not"));
+            CHECK_FALSE(q.body.contains("real-key"));
+        }
+    }
+    CHECK(judged > 0);
     std::ifstream in(r.world.home() / ".lol" / "lol.db", std::ios::binary);
     const std::string stored{std::istreambuf_iterator<char>(in), {}};
     CHECK(stored.contains(R"("report":"BUILT)"));
+    CHECK(stored.contains("[… output saved: "));
     CHECK_FALSE(stored.contains("e2e-not"));
     CHECK_FALSE(stored.contains("real-key"));
+}
+
+TEST_CASE("e2e: the judge reads on behind the header of a private key", "[e2e]") {
+    // Failure first: all that came behind it in the question was a key's, so of a run that only
+    // looked for one the judge read neither the calls after it nor the report.
+    ScriptedModel model{kModel};
+    model.main({{Call{"p1", "bash", R"({"command":"echo -----BEGIN\\ PRIVATE\\ KEY-----"})"}},
+                {Call{"p2", "bash", R"({"command":"echo AFTER-IT"})"}},
+                {Say{report("BUILT")}}});
+    model.judge({ScriptedModel::met()});
+    const auto r = rig(model);
+    const auto ran = r.world.run(r.repo.root(), {"-p", "THE-GOAL"});
+    REQUIRE(ran.has_value());
+    INFO(show(*ran));
+    CHECK(ran->exit.code == 0);
+    const auto requests = r.provider->requests();
+    const auto asked = std::ranges::find_if(requests, [](const auto& q) {
+        return q.body.contains("You are the judge of an autonomous engineering run");
+    });
+    REQUIRE(asked != requests.end());
+    CHECK(asked->body.contains("  | «the header of a private key»"));
+    CHECK(asked->body.contains("  | AFTER-IT"));
+    CHECK(asked->body.contains("BUILT"));
 }
 
 TEST_CASE("e2e: with --json stderr says why main was refused, and leaves the report to the stream",

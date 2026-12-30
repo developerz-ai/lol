@@ -226,8 +226,16 @@ public:
 
     [[nodiscard]] ForgeState& state() noexcept { return state_; }
 
+    // Whose keys no cut of what gh said goes through (Services::scrubber); before the first run.
+    void use(std::function<const config::Scrubber*()> scrubber) { scrubber_ = std::move(scrubber); }
+
+    [[nodiscard]] const config::Scrubber* known() const {
+        return scrubber_ ? scrubber_() : nullptr;
+    }
+
 private:
     ForgeState state_;
+    std::function<const config::Scrubber*()> scrubber_;
 };
 
 // GitHub refused the whole call for a rate limit (403/429, secondary limit, abuse detection); the

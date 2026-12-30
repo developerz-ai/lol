@@ -13,6 +13,8 @@
 namespace lol::config {
 
 inline constexpr std::string_view kRedacted = "«redacted»";
+// Scrubber::scrub_bodies() puts it where a text only names the header of a private key.
+inline constexpr std::string_view kHeaderNamed = "«the header of a private key»";
 
 // Configured values shorter than this are not treated as secrets: no real API key is that short,
 // and a short value ("x", a placeholder) would redact every occurrence of it in all output.
@@ -52,6 +54,11 @@ inline constexpr std::array kKeyShapes{
     KeyShape{.kind = "Slack token", .prefix = "xoxr-", .min_tail = 10, .mixed = true},
     KeyShape{.kind = "Slack token", .prefix = "xoxs-", .min_tail = 10, .mixed = true},
 };
+
+// The byte that a key right behind `text` follows: its last one, or a break where that ends one as
+// JSON and source write it (`\n`, `\\n`). `before`: the same for `text` itself. A key shape starts
+// a word, so one is none behind a letter, a digit or `_`.
+[[nodiscard]] char last_before(std::string_view text, char before = '\0');
 
 // A query parameter that signs a URL: whoever has the URL has what it opens, until it expires. Its
 // value is redacted, the rest of the URL stays readable. Matched only after `?`, `&`, `&amp;` or
@@ -97,13 +104,37 @@ public:
         std::size_t open_from = 0; // ... from here
         bool pem_open = false;     // a PEM private key body runs past the end ...
         std::size_t pem_from = 0;  // ... from its header here
+        std::vector<Span> named;   // headers with no key behind them; find() has none
+
+        // `cut`, or where the first of the spans starts that it would go through, and the last one
+        // ends. One may start inside the one before it: a key that ends in a parameter's name.
+        [[nodiscard]] std::size_t in_front(std::size_t cut) const;
+        [[nodiscard]] std::size_t behind(std::size_t cut) const;
     };
 
     // The secret spans in `text`. `before` is the byte preceding it (a stream's last emitted
-    // byte; '\0' at the start): a key shape only starts a word.
+    // byte; '\0' at the start), and '\n' where an escaped break does: a key shape only starts a
+    // word, and one starts behind the `n` of `\n`, too.
     [[nodiscard]] Found find(std::string_view text, char before = '\0') const;
 
     [[nodiscard]] std::string scrub(std::string_view text, char before) const;
+
+    // As scrub(), for a text whose end someone needs: a private key without its END line is taken
+    // as far as what follows its header looks like one, the rule of a cut, and not with all the
+    // rest of the text. A header with no key behind it becomes kHeaderNamed: scrubbed once more as
+    // a part of a longer text, it would reach into what comes behind this one there.
+    [[nodiscard]] std::string scrub_bodies(std::string_view text) const;
+
+    // Where to cut `text` instead of at `at`, so that the cut goes through no secret: before the
+    // one it would go through, or behind it. Only longest_secret() bytes on either side are read.
+    // `more`: `text` is itself the start of a longer one, so a secret may run past its end.
+    // A signed parameter is one with its name: what starts at its value has nothing that says what
+    // it is. A private key without its END line, which has the header's label, stands before the
+    // next header with it and is no further on than a key is long, counts as far as what follows
+    // its header looks like one: a page that names the header, as `grep` prints it, keeps its cut.
+    [[nodiscard]] std::size_t
+    cut_before(std::string_view text, std::size_t at, bool more = false) const;
+    [[nodiscard]] std::size_t cut_behind(std::string_view text, std::size_t at) const;
 
     // The length of the longest suffix of `text` that a configured literal starts with: bytes a
     // stream must not emit before dropping what follows unseen.
@@ -152,6 +183,22 @@ private:
     [[nodiscard]] std::uint32_t child(std::uint32_t node, unsigned char byte) const;
     [[nodiscard]] std::uint32_t step(std::uint32_t node, unsigned char byte) const;
 
+    // How far a private key without an END line goes: to the end of the text, or to the end of its
+    // body.
+    enum class Unclosed : std::uint8_t { to_the_end, by_body };
+    [[nodiscard]] Found search(std::string_view text, char before, Unclosed unclosed) const;
+    // `text` with a mark for each of the spans.
+    [[nodiscard]] static std::string without(std::string_view text, const Found& found);
+
+    // A part of a text as far as a secret can reach around `at`, and what is in it.
+    struct Around {
+        std::size_t from; // where it starts in the text
+        std::size_t to;
+        Found found;
+    };
+
+    [[nodiscard]] Around around(std::string_view text, std::size_t at) const;
+
     std::vector<Node> nodes_;
     std::vector<Pattern> patterns_;
     // Where a pattern may start (16 § SIMD): the automaton skips straight there from its root.
@@ -159,6 +206,28 @@ private:
     simd::MultiLiteral param_starts_; // signed parameters
     std::size_t longest_ = 0;
 };
+
+// No key shape and no private key is taken to be longer: an RSA key of 16384 bits is 12.7 KB in
+// PEM.
+inline constexpr std::size_t kLongestSecret = std::size_t{16} * 1024;
+
+// How much of a text beside a cut must be kept to see the secret the cut goes through: so much, or
+// the longest configured key's length. `known` as for first_bytes().
+[[nodiscard]] std::size_t longest_secret(const Scrubber* known);
+
+// The first bytes of `text`, and its last ones: `max` at most, cut through no character and no
+// secret. The part of a key that a cut leaves is a key to nobody any more, so a text that is
+// stored, shown or sent later is cut here, or scrubbed before it is cut: never cut first and
+// scrubbed then. `known`: whose keys, as they are now; null: the key shapes alone. `more` as for
+// cut_before().
+[[nodiscard]] std::string_view
+first_bytes(std::string_view text, std::size_t max, const Scrubber* known, bool more = false);
+[[nodiscard]] std::string_view
+last_bytes(std::string_view text, std::size_t max, const Scrubber* known);
+
+// What is handed to another model of a text, or of the part that such a cut left: without the keys
+// in it (Scrubber::scrub_bodies). `known` as above.
+[[nodiscard]] std::string scrubbed(std::string_view text, const Scrubber* known);
 
 // Scrubs a stream of chunks (SSE text deltas, log lines): holds back just enough tail to catch a
 // secret split across chunks. Once a PEM private key header is seen, the body is dropped until its
@@ -182,7 +251,7 @@ private:
 
     const Scrubber* scrubber_;
     std::string pending_;
-    char before_ = '\0'; // the last byte emitted
+    char before_ = '\0'; // the last byte emitted, as find() takes it
     Mode mode_ = Mode::text;
 };
 

@@ -92,6 +92,7 @@ Job::Job(Strand strand, std::unique_ptr<Child> child, JobSpec spec)
     , watch_timer_(strand_)
     , line_timer_(strand_) {
     child_->set_grace(spec_.grace);
+    output_.scrub_with(spec_.scrubber);
     if (spec_.until) {
         // on the strand: the capture is fed by read_loop
         output_.on_line([this](std::string_view line) { offer(line); });

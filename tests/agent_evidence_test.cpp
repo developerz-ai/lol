@@ -402,6 +402,126 @@ TEST_CASE("evidence: calls of earlier requests are told apart from this one's", 
     CHECK(old < now);
 }
 
+TEST_CASE("evidence: the copy of a result holds no part of a key", "[agent][judge]") {
+    // Only its end, or its start, is read (300 KB is what a big window allows): the count of bytes
+    // is of all of it.
+    for (std::size_t at = 0; at <= kFakeKey.size(); at += 3) {
+        CAPTURE(at);
+        const auto result = keys_from(at, 300'000);
+        for (const auto* const tool : {"bash", "read"}) {
+            const auto copy = excerpt(tool, result, fake_keys());
+            CHECK(copy.contains(std::format(" of {} bytes]", result.size())));
+            CHECK(copy.size() > 1000);
+            CHECK_FALSE(holds_part_of_key(copy));
+        }
+    }
+    // As good as all of what is read is keys: what is left of it shows both of its edges.
+    const std::string key(900, 'k');
+    std::string result;
+    while (result.size() < 100'000) {
+        result += key + "/";
+    }
+    const lol::config::Scrubber known{std::vector{key}};
+    for (const auto* const tool : {"bash", "read"}) {
+        const auto copy = excerpt(tool, result, &known);
+        CHECK(copy.contains("«redacted»/«redacted»"));
+        CHECK_FALSE(copy.contains('k'));
+    }
+}
+
+TEST_CASE("evidence: the copy of a result says where a key longer than any private key was",
+          "[agent][judge]") {
+    const lol::config::Scrubber known{std::vector{lol::test::long_key()}};
+    const auto dots = std::string(5000, '.');
+    CHECK(excerpt("bash", dots + lol::test::long_key() + "\nexit now", &known)
+              .ends_with("«redacted»\nexit now"));
+    CHECK(excerpt("read", "first\n" + lol::test::long_key() + dots, &known)
+              .starts_with("first\n«redacted»."));
+}
+
+TEST_CASE("evidence: the copy of a result keeps its end behind the header of a private key",
+          "[agent][judge]") {
+    // Failure first: from the header on all was a key's, and the judge read a command without the
+    // line that says how it ended.
+    for (const std::size_t before_end : {200U, 2000U, 15'000U}) {
+        CAPTURE(before_end);
+        const auto named = std::format("{}a.cpp:12: if (text.contains(\"{}\")) {{\n{}",
+                                       plain_lines(3000),
+                                       kPemBegin,
+                                       plain_lines(before_end));
+        CHECK(excerpt("bash", named).ends_with("LAST-LINE\n"));
+    }
+    // One that is there is not shown, wherever the copy begins in it: at its edge, or at that of
+    // the part that is read for it.
+    for (const std::size_t before_end : {600U, 1200U, 16'600U, 17'400U}) {
+        CAPTURE(before_end);
+        const auto real = std::format(
+            "{}{}\n{}{}", plain_lines(3000), kPemBegin, pem_body(1700), plain_lines(before_end));
+        const auto end = excerpt("bash", real);
+        CHECK(end.ends_with("LAST-LINE\n"));
+        CHECK_FALSE(holds_part_of_pem(end));
+        CHECK_FALSE(holds_part_of_pem(
+            excerpt("read", real.substr(real.find(kPemBegin) - std::min(before_end, 2900UZ)))));
+    }
+}
+
+TEST_CASE("evidence: a call is known by what was sent, and kept without its keys",
+          "[agent][judge]") {
+    // Failure first: its keys were taken out before it was looked at. From the header on nothing
+    // of the arguments was left, so they were no JSON and named no .env file, and a push that came
+    // behind it was none.
+    CommandLog log;
+    const auto kept = [&log](std::string tool, std::string command) {
+        log.record({.agent = "main",
+                    .command = std::move(command),
+                    .tool = std::move(tool),
+                    .output = "DB_PASSWORD=hunter2"},
+                   fake_keys());
+        return log.last(1).at(0);
+    };
+    const auto content = std::format("DB_PASSWORD=hunter2\nKEY=\"{}\n", kPemBegin);
+    for (const auto* const tool : {"write", "edit"}) {
+        const auto args = boost::json::object{
+            {tool == std::string("write") ? "content" : "new", content}, {"path", "web/.env"}};
+        const auto file = kept(tool, boost::json::serialize(args));
+        CHECK(file.command == "web/.env");
+        CHECK(file.output == "[left out: a .env file may hold secrets]");
+    }
+    CHECK_FALSE(log.reached_forge());
+    const auto push = kept(
+        "bash",
+        std::format("export K={}; git commit -m \"find {}\" && git push", kFakeKey, kPemBegin));
+    CHECK(log.reached_forge());
+    CHECK(push.command.starts_with("export K=«redacted»; git commit"));
+    CHECK(push.command.ends_with(" && git push"));
+    // A long one is cut in its middle.
+    const auto wrote = kept("bash",
+                            std::format("cat > k <<E\n{}\n{}E\n{} && echo ALL-DONE",
+                                        kPemBegin,
+                                        pem_body(1700),
+                                        keys_from(0, 900)));
+    CHECK(wrote.command.starts_with("cat > k <<E\\n«redacted»"));
+    CHECK(wrote.command.ends_with(" ALL-DONE"));
+    CHECK_FALSE(holds_part_of_pem(wrote.command));
+    CHECK_FALSE(holds_part_of_key(wrote.command));
+    // The path is shown alone, and may name one.
+    const auto path = boost::json::object{{"path", std::format("a/{}", kFakeKey)},
+                                          {"content", content + content}};
+    CHECK(kept("write", boost::json::serialize(path) + std::string(300, ' ')).command ==
+          "a/«redacted»");
+}
+
+TEST_CASE("evidence: what was said before is cut through no key", "[agent][judge]") {
+    for (std::size_t at = 0; at <= kFakeKey.size(); at += 3) {
+        CAPTURE(at);
+        Messages history;
+        history.push_back(user_message(keys_from(at, 4000)));
+        const auto said = said_before(history, fake_keys());
+        CHECK(said.contains(" … "));
+        CHECK_FALSE(holds_part_of_key(said));
+    }
+}
+
 TEST_CASE("evidence: what was said before is quoted, bounded, and no tool output",
           "[agent][judge]") {
     Messages history;

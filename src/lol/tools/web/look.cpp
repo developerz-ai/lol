@@ -1,5 +1,6 @@
 #include "lol/tools/web/look.hpp"
 
+#include "lol/config/scrub.hpp"
 #include "lol/os/places.hpp"
 #include "lol/tools/fs.hpp"
 #include "lol/tools/services.hpp"
@@ -70,20 +71,11 @@ constexpr std::size_t kShownPictures = 4;         // of one call; more are saved
 // them and becomes the browser.
 constexpr const char* kOnPipes = R"(exec "$0" "$@" 3<&0 4>&1 </dev/null >&2)";
 
-std::string cut(std::string_view s, std::size_t max) {
-    std::string out;
-    for (const char c : s.substr(0, max)) {
-        out += c == '\n' || c == '\r' || c == '\t' ? ' ' : c;
-    }
-    if (s.size() > max) {
-        while (!out.empty() && (static_cast<unsigned char>(out.back()) & 0xC0U) == 0x80U) {
-            out.pop_back(); // never half a character
-        }
-        if (!out.empty() && (static_cast<unsigned char>(out.back()) & 0x80U) != 0) {
-            out.pop_back();
-        }
-        out += "…";
-    }
+std::string cut(std::string_view s, std::size_t max, const config::Scrubber* known) {
+    const auto shown = config::first_bytes(s, max, known);
+    std::string out(shown);
+    std::ranges::replace_if(out, [](char c) { return c == '\n' || c == '\r' || c == '\t'; }, ' ');
+    out += shown.size() < s.size() ? "…" : "";
     return out;
 }
 
@@ -137,15 +129,16 @@ private:
 // What the page said while it loaded.
 struct Events {
     Look& look;
+    const config::Scrubber* known = nullptr;
     bool loaded = false;
     std::string frame{}; // the page's own, not an <iframe>'s
     int page_status = 0; // what the page itself answered, the last time it loaded
     std::unordered_map<std::string, std::string> urls{}; // requests under way: id → URL
     std::chrono::steady_clock::time_point last{};        // when one started or ended, or the load
 
-    static void add(std::vector<std::string>& list, std::string_view line) {
+    void add(std::vector<std::string>& list, std::string_view line) const {
         if (list.size() < kMaxListed) {
-            list.push_back(cut(line, kMaxLine));
+            list.push_back(cut(line, kMaxLine, known));
         } else if (list.size() == kMaxListed) {
             list.emplace_back("… more not shown");
         }
@@ -242,23 +235,26 @@ struct Pending {
 
 // One tab's session: what its page said, and a wake for whoever waits on it.
 struct Tab {
-    explicit Tab(const asio::any_io_executor& ex) : wake(ex, 1) {}
+    Tab(const asio::any_io_executor& ex, const config::Scrubber* known)
+        : wake(ex, 1), events{.look = look, .known = known} {}
 
     Wake wake;
     Look look;
-    Events events{.look = look};
+    Events events;
 };
 
 // The DevTools connection: JSON messages, each ended by a NUL, over two pipes. Shared with the
 // coroutines that read it: replies go to their caller by id, events to their tab by session id.
 // Writes go one at a time.
 struct Wire {
-    explicit Wire(const asio::any_io_executor& ex) : to(ex), from(ex), said_all(ex, 1) {}
+    Wire(const asio::any_io_executor& ex, const config::Scrubber* keys)
+        : to(ex), from(ex), said_all(ex, 1), known(keys) {}
 
     asio::writable_pipe to;
     asio::readable_pipe from;
     Semaphore writing{1};
     Wake said_all; // the browser's own output has ended
+    const config::Scrubber* known;
     std::mutex mutex;
     std::int64_t next = 1;
     std::unordered_map<std::int64_t, std::shared_ptr<Pending>> pending;
@@ -318,7 +314,9 @@ std::string deliver(Wire& w, std::string_view text) {
     return {};
 }
 
-// The browser's own output, kept to its last bytes: why it ended, when it ends early.
+// The browser's own output, kept to its last bytes: why it ended, when it ends early. Far more of
+// them than are shown: a key may come in two reads, and what is left of one that lost its start
+// here is known to nobody, but too far from the end to be shown.
 asio::awaitable<void> listen(asio::readable_pipe pipe, std::shared_ptr<Wire> w) {
     std::array<char, 4096> chunk{};
     for (;;) {
@@ -327,8 +325,9 @@ asio::awaitable<void> listen(asio::readable_pipe pipe, std::shared_ptr<Wire> w) 
         auto& [ec, n] = awaited;
         const std::scoped_lock lock(w->mutex);
         w->said.append(chunk.data(), n);
-        if (w->said.size() > 2 * kMaxSaid) {
-            w->said.erase(0, w->said.size() - kMaxSaid);
+        const auto kept = kMaxSaid + config::longest_secret(w->known);
+        if (w->said.size() > 2 * kept) {
+            w->said.erase(0, w->said.size() - kept);
         }
         if (ec) {
             (void)w->said_all.try_send(boost::system::error_code{});
@@ -385,9 +384,7 @@ asio::awaitable<void> read_loop(std::shared_ptr<Wire> w) {
         std::string said;
         {
             const std::scoped_lock lock(w->mutex);
-            said = cut(std::string_view(w->said).substr(
-                           w->said.size() > kMaxSaid ? w->said.size() - kMaxSaid : 0),
-                       kMaxSaid);
+            said = cut(config::last_bytes(w->said, kMaxSaid, w->known), kMaxSaid, w->known);
         }
         said.erase(said.find_last_not_of(' ') + 1); // the end of its last line
         hang_up(*w,
@@ -537,7 +534,7 @@ load(Wire& w, Opened& o, const std::string& url, Viewport viewport, bool for_tex
         co_return std::unexpected(attached.error());
     }
     o.session = std::string(str_at(*attached, "sessionId"));
-    o.tab = std::make_shared<Tab>(ex);
+    o.tab = std::make_shared<Tab>(ex, w.known);
     o.tab->events.frame = o.target; // a tab's main frame has its id
     {
         const std::scoped_lock lock(w.mutex);
@@ -613,7 +610,7 @@ look_in(Wire& w, Opened& o, std::string url, Viewport viewport) {
     look.title = std::move(title);
     look.final_url = std::move(href);
     if (const auto* nodes = tree->if_contains("nodes"); nodes != nullptr && nodes->is_array()) {
-        look.outline = ax_outline(nodes->get_array(), kMaxOutline);
+        look.outline = ax_outline(nodes->get_array(), kMaxOutline, w.known);
     }
     look.png_base64 = std::string(str_at(*shot, "data"));
     if (look.png_base64.empty()) {
@@ -682,7 +679,9 @@ std::string_view value_of(const json::object& node, std::string_view key) {
 
 struct Browser::Impl {
     Impl(Spec s, const asio::any_io_executor& ex)
-        : spec(std::move(s)), profile(spec.profile_dir), wire(std::make_shared<Wire>(ex)) {}
+        : spec(std::move(s))
+        , profile(spec.profile_dir)
+        , wire(std::make_shared<Wire>(ex, spec.known)) {}
 
     Impl(const Impl&) = delete;
     Impl& operator=(const Impl&) = delete;
@@ -869,7 +868,7 @@ std::filesystem::path find_browser() {
     return best;
 }
 
-std::string ax_outline(const json::array& nodes, std::size_t max) {
+std::string ax_outline(const json::array& nodes, std::size_t max, const config::Scrubber* known) {
     std::unordered_map<std::string_view, const json::object*> by_id;
     by_id.reserve(nodes.size());
     for (const auto& n : nodes) {
@@ -906,11 +905,11 @@ std::string ax_outline(const json::array& nodes, std::size_t max) {
         if (!hidden && !quiet(role) && !(text && (name.empty() || name == parent_name))) {
             std::string line(static_cast<std::size_t>(depth) * 2, ' ');
             if (text) {
-                line += std::format("text \"{}\"", cut(name, kMaxName));
+                line += std::format("text \"{}\"", cut(name, kMaxName, known));
             } else {
                 line += role;
                 if (!name.empty()) {
-                    line += std::format(" \"{}\"", cut(name, kMaxName));
+                    line += std::format(" \"{}\"", cut(name, kMaxName, known));
                 }
                 if (const auto* props = node.if_contains("properties");
                     props != nullptr && props->is_array()) {
@@ -924,7 +923,7 @@ std::string ax_outline(const json::array& nodes, std::size_t max) {
                     }
                 }
                 if (const auto value = value_of(node, "value"); !value.empty()) {
-                    line += std::format(" value=\"{}\"", cut(value, kMaxName));
+                    line += std::format(" value=\"{}\"", cut(value, kMaxName, known));
                 }
             }
             if (out.size() + line.size() + 1 > max) {
@@ -1051,7 +1050,8 @@ asio::awaitable<ToolResult> run_look(std::vector<LookAt> pages, Ctx& ctx) {
         {.exe = std::move(exe),
          .profile_dir = dir / ("chrome-" + id(0)),
          .hooks = {.on_spawn = ctx.services.on_spawn, .on_exit = ctx.services.on_exit},
-         .secret_env = ctx.services.secret_env});
+         .secret_env = ctx.services.secret_env,
+         .known = ctx.services.known()});
     if (!browser) {
         co_return fail(std::format("## {}\nerror: {}", pages.front().url, browser.error()));
     }

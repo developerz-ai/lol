@@ -164,6 +164,23 @@ struct Steered : FarEnd {
         });
     }
 
+    // A long line with LolWorld's key in it again and again, and no blank: at one of these the edge
+    // of a quote of it falls into a key.
+    void enter_keys(std::string_view start) const {
+        for (const std::size_t at : {0U, 5U, 10U, 15U}) {
+            std::string line = std::string{start} + std::string(at, '.');
+            while (line.size() < 200) {
+                line += "/e2e-not-a-real-key";
+            }
+            enter(line);
+        }
+    }
+
+    // No notice holds a part of that key.
+    [[nodiscard]] bool told_of_key() const {
+        return told("e2e-not") || told("real-key") || told("t-a-re");
+    }
+
     // One notice does.
     [[nodiscard]] bool told(std::string_view text) const {
         return std::ranges::any_of(said("notice", "text"), [text](const std::string& notice) {
@@ -541,10 +558,13 @@ TEST_CASE("e2e: a line that no request of a lol -p took is there for lol -c", "[
     auto child = lol.start({"-p", "go"});
     REQUIRE(within(60s, [&asked] { return asked.load(); }));
     lol.enter("LATER");
+    lol.enter_keys("KEPT");
     lol.send({{"t", "esc"}});
     CHECK(code_of(child) == 1);
     go = true;
     CHECK(lol.told("kept for lol -c: LATER"));
+    CHECK(lol.told("kept for lol -c: KEPT"));
+    CHECK_FALSE(lol.told_of_key());
     const auto again = lol.run({"-c", "-p"});
     INFO(show(again));
     INFO(model.misses_text());
@@ -572,8 +592,11 @@ TEST_CASE("e2e: a line that comes when a lol -p is over is not lost without a wo
                                .stdin_data = {}});
     REQUIRE(child.has_value());
     REQUIRE(child->read_until(60s, [&reader] { return ::lol::test::full(reader.get()); }));
+    lol.enter_keys("NO-MORE");
     lol.enter("TOO-LATE");
     CHECK(within(30s, [&lol] { return lol.told("not kept: TOO-LATE: "); }));
+    CHECK(lol.told("not kept: NO-MORE"));
+    CHECK_FALSE(lol.told_of_key());
     CHECK(lol.said("say", "text") == std::vector<std::string>{"hi"});
     child->signal(SIGTERM); // which gives the reader up
     CHECK(code_of(*child) == 1);
@@ -620,11 +643,14 @@ TEST_CASE("e2e: a lol -p that has to ask is blocked, and says there how to answe
     lol.send({{"t", "answer"}, {"picks", json::array{0}}});
     lol.enter("/model opus");
     lol.enter("!ls");
+    lol.enter_keys("!curl");
     lol.send({{"t", "quit"}});
     REQUIRE(within(60s, [&] { return lol.told("is no `line`, `esc` or `answer`"); }));
     CHECK(lol.told("no question waits"));
     CHECK(lol.told("not run: /model opus: "));
     CHECK(lol.told("not run: !ls: "));
+    CHECK(lol.told("not run: !curl"));
+    CHECK_FALSE(lol.told_of_key());
     CHECK(lol.said("say", "text") == std::vector<std::string>{"one step"});
     here.open();
     CHECK(code_of(child) == 4);

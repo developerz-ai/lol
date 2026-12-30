@@ -192,6 +192,21 @@ bool is_owed(std::string_view gap, std::size_t items, std::string_view goal) {
            goal.contains(folded(gap.substr(1, close - 1)));
 }
 
+// What the judge is asked about, as it reads it: the goal, each line the user added and each item
+// without keys by itself, since one that names a key's header reaches into the next otherwise. What
+// the judge quotes is looked up in these, too.
+Pins as_shown(const Agent& agent, const Pins& pins) {
+    const auto each = [&agent](std::vector<std::string> texts) {
+        for (auto& text : texts) {
+            text = agent.scrubbed(text);
+        }
+        return texts;
+    };
+    return {.goal = agent.scrubbed(pins.goal),
+            .done_when = each(pins.done_when),
+            .user_lines = each(pins.user_lines)};
+}
+
 // A judge that finds one more thing each round buries a finished run: beside gaps that say what
 // owes them, those that do not go. Alone they stay, since the judge may be right and only miss the
 // form.
@@ -348,7 +363,7 @@ boost::asio::awaitable<std::vector<std::string>> bent_gaps(Agent& agent,
     if (files.empty()) {
         co_return std::vector<std::string>{};
     }
-    const auto diff = (co_await on_behalf(agent, judging.evidence.diff_of(files)))
+    const auto diff = (co_await on_behalf(agent, judging.evidence.diff_of(files, agent.known())))
                           .value_or("(git does not show it)"); // empty for one git has never had
     std::erase_if(files, [&](const std::string& f) {
         const auto rows = rows_of(evidence.loosened, {f});
@@ -361,7 +376,9 @@ boost::asio::awaitable<std::vector<std::string>> bent_gaps(Agent& agent,
     for (const auto& file : files) {
         shown += part_about(diff, file);
     }
-    const auto change = rows_of(evidence.loosened, files) + (shown.empty() ? diff : shown);
+    // Without keys, each by itself, before they are one question.
+    const auto change =
+        agent.scrubbed(rows_of(evidence.loosened, files)) + (shown.empty() ? diff : shown);
     const auto goal = pins.goal_with_user_lines();
     const auto sources = read_before(evidence, files);
     const auto answer = co_await on_behalf(
@@ -448,8 +465,10 @@ constexpr std::string_view kOldProofs = "These proofs are older than the last me
 // after them all. A later pass counts when it is one of `saw` (saw_merges()). Only commands: what a
 // page, a file or GitHub (`gh`) showed is no check that a merge turns red. And only this run's: the
 // log keeps those of the session's goals before it.
-std::optional<std::string>
-old_proofs(const CommandLog& log, std::vector<PrEntry> prs, const std::set<std::uint64_t>& saw) {
+std::optional<std::string> old_proofs(const Agent& agent,
+                                      const CommandLog& log,
+                                      std::vector<PrEntry> prs,
+                                      const std::set<std::uint64_t>& saw) {
     std::erase_if(prs, [](const PrEntry& pr) { return pr.state != "merged"; });
     const auto merges_since = [&prs](std::chrono::steady_clock::time_point at) {
         return std::ranges::count_if(prs, [at](const PrEntry& pr) { return pr.merged_here >= at; });
@@ -468,7 +487,8 @@ old_proofs(const CommandLog& log, std::vector<PrEntry> prs, const std::set<std::
             continue;
         }
         if (merges == 0 && std::ranges::any_of(prs, [&](const PrEntry& pr) {
-                return !pr.gate_cmd.empty() && runs_whole(call.command, pr.gate_cmd);
+                return !pr.gate_cmd.empty() &&
+                       runs_whole(call.command, agent.scrubbed(pr.gate_cmd));
             })) {
             return std::nullopt;
         }
@@ -482,7 +502,7 @@ old_proofs(const CommandLog& log, std::vector<PrEntry> prs, const std::set<std::
     for (const auto& p : old) {
         items += std::format("{}{}: `{}`",
                              items.empty() ? "" : "; ",
-                             opening(p.item, 120),
+                             opening(agent.scrubbed(p.item), 120),
                              opening(p.call.command, 200));
     }
     // The first one's base: a stacked PR names the branch below it, which is gone by now.
@@ -645,7 +665,8 @@ drive(Agent& agent, Goal& goal, std::string prompt, Judging* judging, Observer& 
         watchdog.emplace(sample());
     }
 
-    const auto conversation = judging == nullptr ? std::string{} : said_before(agent.history());
+    const auto conversation =
+        judging == nullptr ? std::string{} : said_before(agent.history(), agent.known());
     // What the run delivers, and, without lol's own word in it, what the judge reads.
     Report own;
     auto& report = judging != nullptr && judging->report != nullptr ? *judging->report : own;
@@ -773,9 +794,13 @@ drive(Agent& agent, Goal& goal, std::string prompt, Judging* judging, Observer& 
             }
             // Without them the change epoch says what is current, as far as it knows.
             collected->checks = std::move(checks).value_or(std::vector<CheckFact>{});
+            for (auto& check : collected->checks) { // as the log has the call it is about
+                check.command = shown_call("bash", check.command, agent.known());
+            }
         }
         const auto& evidence = *collected;
-        auto judged = co_await verdict_of(agent, *judging, pins, evidence, observer);
+        const auto asked = as_shown(agent, pins);
+        auto judged = co_await verdict_of(agent, *judging, asked, evidence, observer);
         if (!judged) {
             co_return cancelled();
         }
@@ -803,7 +828,7 @@ drive(Agent& agent, Goal& goal, std::string prompt, Judging* judging, Observer& 
             verdict.met = true; // it would wait, and nothing runs that could still bring anything
         }
         if (verdict.met) {
-            auto gaps = co_await bent_gaps(agent, *judging, pins, evidence, asked_about, observer);
+            auto gaps = co_await bent_gaps(agent, *judging, asked, evidence, asked_about, observer);
             if (agent.cancelled()) {
                 co_return cancelled();
             }
@@ -833,14 +858,15 @@ drive(Agent& agent, Goal& goal, std::string prompt, Judging* judging, Observer& 
         std::optional<std::string> old;
         if (verdict.met && !old_proofs_asked) {
             const auto prs = judging->evidence.own_prs();
-            old = old_proofs(judging->commands, prs, {});
+            old = old_proofs(agent, judging->commands, prs, {});
             if (old) { // git is asked only then
                 const auto saw = co_await on_behalf(
                     agent, saw_merges(judging->evidence, judging->commands, prs, evidence.checks));
                 if (agent.cancelled()) {
                     co_return cancelled();
                 }
-                old = old_proofs(judging->commands, prs, saw.value_or(std::set<std::uint64_t>{}));
+                old = old_proofs(
+                    agent, judging->commands, prs, saw.value_or(std::set<std::uint64_t>{}));
             }
         }
         if (verdict.met && !old) {
@@ -919,7 +945,7 @@ drive(Agent& agent, Goal& goal, std::string prompt, Judging* judging, Observer& 
         if (verdict.gaps.empty()) {
             verdict.gaps.emplace_back(kStillAtWork);
         }
-        keep_owed(verdict.gaps, pins);
+        keep_owed(verdict.gaps, asked);
         ++round;
         for (const auto& gap : verdict.gaps) {
             sent_back.push_back(std::format("round {}: {}", round, gap));
@@ -988,7 +1014,7 @@ drive(Agent& agent, Goal& goal, std::string prompt, Judging* judging, Observer& 
                                                    : verdict.gaps.front());
         } else {
             strong_try.clear(); // it got somewhere: the ladder goes on as usual
-            auto climb = ladder.next(verdict, moved, end.text);
+            auto climb = ladder.next(verdict, moved, agent.scrubbed(end.text));
             if (overdue && !climb.turn.empty()) { // slow is not stuck: the ladder says that alone
                 climb.turn += "\n\n" + *overdue;
             }

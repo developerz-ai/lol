@@ -3,6 +3,7 @@
 #include "lol/tools/builtin.hpp"
 #include "lol/tools/output.hpp"
 
+#include "support/fake_key.hpp"
 #include "support/process_state.hpp"
 #include "support/tools_fakes.hpp"
 #include <sys/stat.h>
@@ -337,6 +338,32 @@ TEST_CASE("always_spill logs from the first byte", "[tools][output]") {
     c.finish();
     CHECK(slurp(dir, "bg.log") == "one\n");
     CHECK_FALSE(c.truncated());
+}
+
+TEST_CASE("tail_text shows the end of a line that is still being written, however long",
+          "[tools][output][cut]") {
+    // Failure first: a line without its end goes to the log in pieces of 64 KB, and only what came
+    // behind the last piece was shown: it began inside of a key, or there was nothing yet.
+    const std::vector<std::string> keys{std::string(lol::test::kFakeKey), lol::test::long_key()};
+    const lol::config::Scrubber scrubber{keys};
+    constexpr std::size_t kPiece = 64UZ * 1024;
+    for (const auto& key : keys) {
+        for (const std::size_t behind : {0UZ, 500UZ, 2990UZ}) { // of the 3,000 bytes shown
+            CAPTURE(key.size(), behind);
+            const lol::test::TempDir dir;
+            OutputCapture c(dir / "x.log");
+            c.scrub_with([&scrubber] { return &scrubber; });
+            c.feed("first\n" + std::string(kPiece - (key.size() / 2), '.'));
+            c.feed(key + std::string(behind, '-'));
+            const auto shown = c.tail_text(20, 3000);
+            INFO(shown);
+            const auto clean = scrubber.scrub(shown);
+            CHECK_FALSE(lol::test::holds_part_of_key(clean));
+            CHECK_FALSE(lol::test::holds_edge_of_long_key(clean));
+            CHECK(shown.ends_with(behind > 0 ? "-" : shown.contains(key) ? key : "»"));
+            CHECK(shown.size() >= std::min(behind, 2000UZ));
+        }
+    }
 }
 
 TEST_CASE("tail_text returns the last lines within the byte budget", "[tools][output]") {
