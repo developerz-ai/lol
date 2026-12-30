@@ -2,6 +2,7 @@
 
 #include "lol/agent/files.hpp"
 #include "lol/agent/history.hpp"
+#include "lol/config/scrub.hpp"
 #include "lol/guards/guards.hpp"
 
 #include <boost/json.hpp>
@@ -18,7 +19,7 @@ namespace {
 
 constexpr std::size_t kCommandMax = 1000;
 
-// A cut goes where a word ends, when one does nearby: half a key is one no redaction knows.
+// A cut goes where a word ends, when one does nearby.
 constexpr std::size_t kWordMax = 200;
 
 std::string_view head_of(std::string_view text, std::size_t max) {
@@ -147,20 +148,32 @@ std::uint64_t facts_of(const std::vector<CommandRecord>& calls) {
     return hash_of(facts);
 }
 
-std::string excerpt(std::string_view tool, std::string_view result) {
+std::string excerpt(std::string_view tool, std::string_view result, const Scrub& scrub) {
     if (result.size() <= kExcerptMax) {
-        return std::string(result);
+        return scrubbed(scrub, result);
     }
-    if (tool != "bash" && tool != "task") {
-        const auto head = head_of(result, kExcerptMax);
-        return std::format("{}\n[lol shortened this copy: the first {} of {} bytes]",
-                           head,
-                           head.size(),
-                           result.size());
+    const bool end = tool == "bash" || tool == "task";
+    // Scrubbed before it is cut, but only as far as a key can reach into what is shown: a result
+    // may be hundreds of KB, and this runs at every call.
+    constexpr auto kRead = kExcerptMax + config::kLongestSecret;
+    const auto part = end ? config::last_bytes(result, kRead, nullptr)
+                          : config::first_bytes(result, kRead, nullptr);
+    auto text = scrubbed(scrub, part);
+    if (text.size() <= kExcerptMax) { // so much of it was keys that both ends of it are shown
+        text = scrubbed(scrub, result);
     }
-    const auto tail = tail_of(result, kExcerptMax);
-    return std::format(
-        "[lol shortened this copy: the last {} of {} bytes]\n{}", tail.size(), result.size(), tail);
+    if (text.size() <= kExcerptMax) {
+        return text;
+    }
+    const auto shown = end ? tail_of(text, kExcerptMax) : head_of(text, kExcerptMax);
+    return end ? std::format("[lol shortened this copy: the last {} of {} bytes]\n{}",
+                             shown.size(),
+                             result.size(),
+                             shown)
+               : std::format("{}\n[lol shortened this copy: the first {} of {} bytes]",
+                             shown,
+                             shown.size(),
+                             result.size());
 }
 
 void CommandLog::record(CommandRecord record) {

@@ -1076,7 +1076,7 @@ void Agent::record_call(const provider::ToolCall& call,
     // The tool that ran, not the name as written: `Bash {command}` is a command with an exit code.
     const std::string tool(ran_as(call, outcome));
     const bool bash = tool == "bash";
-    auto output = excerpt(tool, outcome.result.content);
+    auto output = excerpt(tool, outcome.result.content, services_.scrub);
     if (outcome.image) {
         output += limits_.images == false ? "\n[the model cannot see pictures: not shown to it]"
                   : limits_.images        ? "\n[the picture itself was shown to the model]"
@@ -1090,7 +1090,7 @@ void Agent::record_call(const provider::ToolCall& call,
     const auto code = bash ? bash_exit_code(outcome.result.content) : std::nullopt;
     services_.commands->record(CommandRecord{
         .agent = spec_.name,
-        .command = bash ? string_arg(call, "command") : boost::json::serialize(call.args),
+        .command = scrubbed(bash ? string_arg(call, "command") : boost::json::serialize(call.args)),
         .exit_code = code.value_or(outcome.result.is_error ? 1 : 0),
         .epoch = started,
         .of_tree = looked,

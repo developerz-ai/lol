@@ -1,5 +1,6 @@
 #include "lol/tools/tool.hpp"
 
+#include "lol/config/scrub.hpp"
 #include "lol/tools/fs.hpp"
 
 #include <boost/json/parse.hpp>
@@ -669,12 +670,12 @@ constexpr int kDeepest = 8;
 // boundary, then …), arrays past kShownItems items cut. Built without copying what is cut, so a
 // call with megabytes of content costs a preview, not a copy. For showing only: a cut value is
 // never offered back as an argument.
-json::value preview(const json::value& v, int depth = 0) {
+json::value preview(const json::value& v, const config::Scrubber* known, int depth = 0) {
     if (v.is_string()) {
         const std::string_view s = v.get_string();
         return s.size() <= kShownString
                    ? v
-                   : json::value(std::string(utf8_prefix(s, kShownString)) + "…");
+                   : json::value(std::string(config::first_bytes(s, kShownString, known)) + "…");
     }
     if (depth >= kDeepest && (v.is_array() || v.is_object())) {
         return "…";
@@ -686,14 +687,14 @@ json::value preview(const json::value& v, int depth = 0) {
                 out.emplace_back("…");
                 break;
             }
-            out.push_back(preview(item, depth + 1));
+            out.push_back(preview(item, known, depth + 1));
         }
         return out;
     }
     if (v.is_object()) {
         json::object out;
         for (const auto& [k, item] : v.get_object()) {
-            out[k] = preview(item, depth + 1);
+            out[k] = preview(item, known, depth + 1);
         }
         return out;
     }
@@ -763,11 +764,14 @@ bool made_up(const json::value& v) {
 }
 
 // "<tool>: <why>; you sent <args>. Try: <tool> <a valid call>": the fix, not the schema.
-std::string corrected(const Tool& t, std::string_view why, const json::value& sent) {
+std::string corrected(const Tool& t,
+                      std::string_view why,
+                      const json::value& sent,
+                      const config::Scrubber* known) {
     constexpr std::size_t kShownArgs = 300;
-    auto shown = json::serialize(preview(sent));
+    auto shown = json::serialize(preview(sent, known));
     if (shown.size() > kShownArgs) {
-        shown = std::string(utf8_prefix(shown, kShownArgs)) + "…";
+        shown = std::string(config::first_bytes(shown, kShownArgs, known)) + "…";
     }
     // The suggested call is runnable, so it never holds a value it could not show whole: a big
     // field is left out of it and named, to be sent again as it was.
@@ -832,13 +836,15 @@ const Tool* resolve_tool(const Registry& registry, std::string_view name) {
     return tool ? *tool : nullptr;
 }
 
-std::expected<Repaired, std::string>
-repair(const Registry& registry, std::string_view name, const json::value& raw_args) {
+std::expected<Repaired, std::string> repair(const Registry& registry,
+                                            std::string_view name,
+                                            const json::value& raw_args,
+                                            const config::Scrubber* known) {
     auto tool = resolve_name(registry, name);
     if (!tool) {
         return std::unexpected(tool.error());
     }
-    auto args = repair_args(**tool, raw_args);
+    auto args = repair_args(**tool, raw_args, known);
     if (!args) {
         return std::unexpected(std::move(args.error()));
     }
@@ -881,12 +887,14 @@ void repair_look(json::object& args) {
 
 } // namespace
 
-std::expected<RepairedArgs, std::string> repair_args(const Tool& t, const json::value& raw_args) {
+std::expected<RepairedArgs, std::string>
+repair_args(const Tool& t, const json::value& raw_args, const config::Scrubber* known) {
     json::value v = raw_args;
     if (v.is_string()) {
         auto parsed = parse_json(v.get_string());
         if (!parsed) {
-            return std::unexpected(corrected(t, "the arguments are not JSON", json::object{}));
+            return std::unexpected(
+                corrected(t, "the arguments are not JSON", json::object{}, known));
         }
         v = std::move(*parsed);
     }
@@ -894,7 +902,7 @@ std::expected<RepairedArgs, std::string> repair_args(const Tool& t, const json::
         v = json::object{};
     }
     if (!v.is_object()) {
-        return std::unexpected(corrected(t, "the arguments must be an object", v));
+        return std::unexpected(corrected(t, "the arguments must be an object", v, known));
     }
     auto& raw = v.get_object();
     // edit called in the single str_replace shape → edits:[{old,new,all}] (item aliases are
@@ -934,7 +942,7 @@ std::expected<RepairedArgs, std::string> repair_args(const Tool& t, const json::
         args = coerce_object(std::move(args), t.schema); // out of its list, "mobile" is "phone"
     }
     if (auto valid = validate(t.schema, args); !valid) {
-        return std::unexpected(corrected(t, valid.error(), json::value(args)));
+        return std::unexpected(corrected(t, valid.error(), json::value(args), known));
     }
     return RepairedArgs{.args = std::move(args), .note = std::move(note)};
 }

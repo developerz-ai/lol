@@ -1,5 +1,6 @@
 #include "lol/tools/web/look.hpp"
 
+#include "lol/config/scrub.hpp"
 #include "lol/os/places.hpp"
 #include "lol/tools/fs.hpp"
 #include "lol/tools/services.hpp"
@@ -71,19 +72,10 @@ constexpr std::size_t kShownPictures = 4;         // of one call; more are saved
 constexpr const char* kOnPipes = R"(exec "$0" "$@" 3<&0 4>&1 </dev/null >&2)";
 
 std::string cut(std::string_view s, std::size_t max) {
-    std::string out;
-    for (const char c : s.substr(0, max)) {
-        out += c == '\n' || c == '\r' || c == '\t' ? ' ' : c;
-    }
-    if (s.size() > max) {
-        while (!out.empty() && (static_cast<unsigned char>(out.back()) & 0xC0U) == 0x80U) {
-            out.pop_back(); // never half a character
-        }
-        if (!out.empty() && (static_cast<unsigned char>(out.back()) & 0x80U) != 0) {
-            out.pop_back();
-        }
-        out += "…";
-    }
+    const auto shown = config::first_bytes(s, max, nullptr); // a page's URLs may be signed
+    std::string out(shown);
+    std::ranges::replace_if(out, [](char c) { return c == '\n' || c == '\r' || c == '\t'; }, ' ');
+    out += shown.size() < s.size() ? "…" : "";
     return out;
 }
 

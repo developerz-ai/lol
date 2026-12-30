@@ -1,5 +1,6 @@
 #include "lol/provider/provider.hpp"
 
+#include "lol/config/scrub.hpp"
 #include "lol/net/sse.hpp"
 #include "lol/provider/dialect_util.hpp"
 #include "lol/provider/estimate.hpp"
@@ -285,10 +286,11 @@ void not_a_stream(std::string_view head,
         error.body = redact(std::string{head}, endpoint);
         return;
     }
-    auto line = head.substr(0, std::min(head.find_first_of("\r\n"), std::size_t{200}));
+    const auto line = redact(std::string{head.substr(0, head.find_first_of("\r\n"))}, endpoint);
     error.kind = ErrorKind::broken;
-    error.message =
-        redact(std::format("the reply is no event stream ({}): {}", type, line), endpoint);
+    error.message = std::format("the reply is no event stream ({}): {}",
+                                redact(std::string{type}, endpoint),
+                                config::first_bytes(line, 200, nullptr));
 }
 
 } // namespace

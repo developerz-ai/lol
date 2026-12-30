@@ -1436,7 +1436,8 @@ std::string Hive::unbacked(const Member& member, std::string_view report) const 
     if (deps_.commands == nullptr) {
         return {};
     }
-    const auto unbacked = unbacked_claims(report, member.name, deps_.commands->last(kClaimRecords));
+    const auto unbacked = unbacked_claims(
+        scrubbed(setup_.scrub, report), member.name, deps_.commands->last(kClaimRecords));
     if (unbacked.empty()) {
         return {};
     }

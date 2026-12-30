@@ -402,6 +402,47 @@ TEST_CASE("evidence: calls of earlier requests are told apart from this one's", 
     CHECK(old < now);
 }
 
+TEST_CASE("evidence: the copy of a result holds no part of a key", "[agent][judge]") {
+    // Only its end, or its start, is read (300 KB is what a big window allows): the count of bytes
+    // is of all of it.
+    for (std::size_t at = 0; at <= kFakeKey.size(); at += 3) {
+        CAPTURE(at);
+        const auto result = keys_from(at, 300'000);
+        for (const auto* const tool : {"bash", "read"}) {
+            const auto copy = excerpt(tool, result, without_fake_key);
+            CHECK(copy.contains(std::format(" of {} bytes]", result.size())));
+            CHECK(copy.size() > 1000);
+            CHECK_FALSE(holds_part_of_key(copy));
+        }
+    }
+    // As good as all of what is read is keys: what is left of it shows both of its edges.
+    const std::string key(900, 'k');
+    std::string result;
+    while (result.size() < 100'000) {
+        result += key + "/";
+    }
+    const auto scrub = [&key](std::string_view text) {
+        std::string out(text);
+        for (auto i = out.find(key); i != std::string::npos; i = out.find(key, i)) {
+            out.replace(i, key.size(), "#");
+        }
+        return out;
+    };
+    CHECK_FALSE(excerpt("bash", result, scrub).contains('k'));
+    CHECK_FALSE(excerpt("read", result, scrub).contains('k'));
+}
+
+TEST_CASE("evidence: what was said before is cut through no key", "[agent][judge]") {
+    for (std::size_t at = 0; at <= kFakeKey.size(); at += 3) {
+        CAPTURE(at);
+        Messages history;
+        history.push_back(user_message(keys_from(at, 4000)));
+        const auto said = said_before(history, without_fake_key);
+        CHECK(said.contains(" … "));
+        CHECK_FALSE(holds_part_of_key(said));
+    }
+}
+
 TEST_CASE("evidence: what was said before is quoted, bounded, and no tool output",
           "[agent][judge]") {
     Messages history;

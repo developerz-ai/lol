@@ -115,9 +115,7 @@ struct Services {
     // told the agent what changed in it since is gone then. Unset or empty: it stays as it is. No
     // Esc reaches it, and it does not throw: what it answers is what the agent goes on behind.
     std::function<boost::asio::awaitable<std::string>()> system{};
-    // A text without the keys lol knows, for what the agent cuts and lol stores or shows: the part
-    // of a key that a cut leaves is known to nobody later on. Unset: as it is.
-    Scrub scrub{};
+    Scrub scrub{}; // for what the agent cuts, and what it records for the judge
 };
 
 // From here (in % of the compaction threshold; of the window when off) the agent is told, once
@@ -262,8 +260,10 @@ public:
 
     // `text` as Services::scrub leaves it: what is cut goes through this first.
     [[nodiscard]] std::string scrubbed(std::string_view text) const {
-        return services_.scrub ? services_.scrub(text) : std::string(text);
+        return agent::scrubbed(services_.scrub, text);
     }
+
+    [[nodiscard]] const Scrub& scrub() const { return services_.scrub; }
 
     // How long it only waited so far (CI, a review, a command, a heavy slot), with no agent of its
     // own at work meanwhile.

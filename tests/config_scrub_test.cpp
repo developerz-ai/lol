@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <format>
 #include <numeric>
 #include <random>
 #include <string>
@@ -205,6 +206,175 @@ TEST_CASE("scrub: no configured key survives any input (property)", "[config][sc
             CHECK(streamed.find(secret) == std::string::npos);
         }
     }
+}
+
+namespace {
+
+// `text` cut at every place, for its first and its last bytes: one inside its only secret,
+// text[begin, end), moves before it or behind it, and any other stays where it was. `from`: where
+// what makes it one starts, when that is readable (`?sig=`).
+void cut_everywhere(const std::string& text,
+                    std::size_t begin,
+                    std::size_t end,
+                    const Scrubber* known,
+                    std::size_t from = std::string::npos) {
+    CAPTURE(text, begin, end);
+    from = std::min(from, begin);
+    std::vector<std::size_t> wrong;
+    for (std::size_t at = 0; at <= text.size(); ++at) {
+        const auto first = lol::config::first_bytes(text, at, known);
+        const auto last = lol::config::last_bytes(text, text.size() - at, known);
+        if (first != std::string_view(text).substr(0, at > begin && at < end ? begin : at) ||
+            last != std::string_view(text).substr(at > from && at < end ? end : at)) {
+            wrong.push_back(at);
+        }
+    }
+    CHECK(wrong == std::vector<std::size_t>{});
+}
+
+// `lines` lines of a private key's body, each ended by `eol`, behind `prefix`.
+std::string key_body(int lines, std::string_view eol = "\n", std::string_view prefix = "") {
+    std::string out;
+    for (int i = 0; i < lines; ++i) {
+        out += std::string(prefix) +
+               "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQDf/0+aBcDeFgHi" +
+               std::string(eol);
+    }
+    return out + std::string(prefix) + "q8Zt1w==" + std::string(eol);
+}
+
+constexpr std::string_view kBegin = "-----BEGIN PRIVATE"
+                                    " KEY-----";
+constexpr std::string_view kEnd = "-----END PRIVATE KEY-----";
+
+} // namespace
+
+TEST_CASE("cut: no cut goes through a key, and any other stays where it was", "[config][scrub]") {
+    const std::vector<std::string> secrets{"correct-horse-battery"};
+    const Scrubber known{secrets};
+    const auto within = [&](std::string_view secret, const Scrubber* scrubber = nullptr) {
+        // No blank anywhere: a cut that goes back to the end of a word finds none.
+        const auto text = std::format("https://h.example/a/{}/b/c.html?d", secret);
+        const auto at = text.find(secret);
+        cut_everywhere(text, at, at + secret.size(), scrubber);
+        cut_everywhere(std::string(secret), 0, secret.size(), scrubber);
+    };
+    within(secrets.front(), &known);
+    within("sk-ant-"
+           "api03-abcDEF123456ghiJKL7890"); // unknown: the shapes go all the same
+    within("ghp_"
+           "abcdefghijklmnopqrstuvwxyzABCDEFGHIJ");
+    within("AKIA"
+           "IOSFODNN7EXAMPLE");
+}
+
+TEST_CASE("cut: a signed URL keeps its name, and nobody gets a part of its value",
+          "[config][scrub]") {
+    const std::string value(64, 'a');
+    const auto text = std::format("GET https://b.example/x?e=60&X-Amz-Signature={}&y=1 200", value);
+    // Behind a cut inside the name nothing says any more what the value is.
+    cut_everywhere(
+        text, text.find(value), text.find(value) + value.size(), nullptr, text.find("&X-Amz"));
+}
+
+TEST_CASE("cut: no cut goes through a private key, however a text quotes it", "[config][scrub]") {
+    const auto within = [](const std::string& key) {
+        const auto text = std::format("cat key.pem\n{}\nDone.\nAll is well.\n", key);
+        const auto at = text.find(kBegin);
+        cut_everywhere(text, at, text.rfind('-') + 1, nullptr);
+    };
+    within(std::format("{}\n{}{}", kBegin, key_body(4), kEnd));
+    within(std::format("{}\\n{}{}", kBegin, key_body(4, "\\n"), kEnd)); // in JSON
+    within(std::format("{}\nProc-Type: 4,ENCRYPTED\nDEK-Info: AES-128-CBC,0A1B\n\n{}{}",
+                       kBegin,
+                       key_body(3),
+                       kEnd));
+}
+
+TEST_CASE("cut: a private key without its END line ends with its body", "[config][scrub]") {
+    // Cut short by who wrote it (`head -20 key.pem`), or its END line is further on than is read.
+    const auto within =
+        [](std::string_view header, const std::string& body, std::string_view next) {
+            const auto text = std::format("cat key.pem\n{}{}{}", header, body, next);
+            cut_everywhere(text, text.find(kBegin), text.size() - next.size() - 1, nullptr);
+        };
+    const auto header = std::string(kBegin) + "\n";
+    within(header, key_body(5), "exit=0 (12 ms)\n");
+    within("1: " + header, key_body(5, "\n", "2: "), "grep: no more\n"); // as `read` shows it
+    within("k.pem:1:" + header, key_body(5, "\n", "k.pem-2-"), "a.cpp:1: x\n"); // and `grep -A`
+    within("+" + header, key_body(5, "\n", "+"), "diff --git a/x b/x\n");
+    within(header + "Proc-Type: 4,ENCRYPTED\nDEK-Info: AES-128-CBC,0A1B\n\n",
+           key_body(3),
+           "exit=0 (12 ms)\n");
+    // Nothing behind it: all of it to the end is the key's.
+    const auto text = std::format("cat key.pem\n{}{}", header, key_body(5));
+    const auto cut = text.size() - 100;
+    CHECK(lol::config::first_bytes(text, cut, nullptr) == "cat key.pem\n");
+    CHECK(lol::config::last_bytes(text, text.size() - cut, nullptr) == "\n");
+}
+
+TEST_CASE("cut: a text that names the header of a private key keeps its cut", "[config][scrub]") {
+    // Failure first: from the header on all was a key's, as for the scrubber, and the end of what
+    // a `grep` for it printed was gone.
+    std::string text;
+    for (int i = 0; i < 8; ++i) {
+        text +=
+            std::format("src/a{}.cpp:{}:  if (text.contains(\"{}\")) {{ // key\n", i, i, kBegin);
+        text += std::format("src/b{}.pem:1:{}\n", i, kBegin);
+    }
+    cut_everywhere(text, text.size(), text.size(), nullptr);
+
+    // Another key among them is found all the same.
+    const std::vector<std::string> secrets{"correct-horse-battery"};
+    const Scrubber known{secrets};
+    const auto at = text.size() / 2;
+    text.insert(at, "\n" + secrets.front() + "\n");
+    cut_everywhere(text, at + 1, at + 1 + secrets.front().size(), &known);
+}
+
+TEST_CASE("cut: it is the same far inside a long text", "[config][scrub]") {
+    const std::string secret = "sk-ant-"
+                               "api03-abcDEF123456ghiJKL7890";
+    std::string text(300'000, '.');
+    const std::size_t at = 150'000;
+    text.replace(at, secret.size(), secret);
+    CHECK(lol::config::first_bytes(text, at + 9, nullptr).size() == at);
+    CHECK(lol::config::last_bytes(text, text.size() - at - 9, nullptr).size() ==
+          text.size() - at - secret.size());
+    CHECK(lol::config::first_bytes(text, at + secret.size(), nullptr).size() == at + secret.size());
+
+    const auto key = std::format("{}\n{}{}", kBegin, key_body(190), kEnd); // 12.5 KB
+    text.replace(at, key.size(), key);
+    CHECK(lol::config::first_bytes(text, at + 12'000, nullptr).size() == at);
+    CHECK(lol::config::last_bytes(text, text.size() - at - 100, nullptr).size() ==
+          text.size() - at - key.size());
+}
+
+TEST_CASE("cut: the start of a longer text ends before what may be a key's", "[config][scrub]") {
+    const std::vector<std::string> secrets{"correct-horse-battery"};
+    const Scrubber known{secrets};
+    const auto part = [&known](std::string_view text) {
+        return lol::config::first_bytes(text, text.size(), &known, /*more=*/true);
+    };
+    CHECK(part("a=correct-hor") == "a=");
+    CHECK(part("a=correct-horse-battery b") == "a=correct-horse-battery b");
+    CHECK(part("a=sk-ant-api0") == "a="); // too short yet
+    CHECK(part("a=ghp_"
+               "abcdefghijklmnopqrstuvwxyzABCDEFGHIJ") == "a="); // it may go on
+    CHECK(part(std::format("k: {}\\n{}", kBegin, key_body(1, "\\n").substr(0, 70))) == "k: ");
+    CHECK(part("nothing here") == "nothing here");
+}
+
+TEST_CASE("cut: never inside a character", "[config][scrub]") {
+    const std::string text = "a€€sk-ant-"
+                             "api03-abcDEF123456ghiJKL7890€b";
+    const auto key = text.find("sk-");
+    CHECK(lol::config::first_bytes(text, 3, nullptr) == "a");
+    CHECK(lol::config::first_bytes(text, key + 4, nullptr) == "a€€");
+    CHECK(lol::config::first_bytes(text, text.size() - 2, nullptr).ends_with("7890"));
+    CHECK(lol::config::last_bytes(text, 3, nullptr) == "b");
+    CHECK(lol::config::last_bytes(text, text.size() - key - 4, nullptr) == "€b");
+    CHECK(lol::config::last_bytes(text, text.size() - 2, nullptr) == text.substr(4));
 }
 
 TEST_CASE("scrub: a stream catches a key split across chunks", "[config][scrub]") {

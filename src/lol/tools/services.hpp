@@ -102,6 +102,9 @@ struct Services {
     std::function<std::shared_ptr<const guards::UserWork>()> user_work{};
     // The live one: configured keys are secrets in a commit or PR too. Empty = none configured.
     std::function<const config::Scrubber*()> scrubber{};
+
+    [[nodiscard]] const config::Scrubber* known() const { return scrubber ? scrubber() : nullptr; }
+
     // The run's checks, the newest of each command, the full gate first, held against the files as
     // they are now. Empty = nobody records them, and a PR says nothing about checks.
     std::function<boost::asio::awaitable<std::vector<CheckRecord>>()> checks{};

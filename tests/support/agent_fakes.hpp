@@ -10,6 +10,7 @@
 #include "lol/provider/request.hpp"
 #include "lol/tools/state.hpp"
 
+#include "support/fake_key.hpp"
 #include "support/strict_wire.hpp"
 #include "support/temp_dir.hpp"
 #include <sys/wait.h>
@@ -50,6 +51,10 @@ namespace lol::agent::test {
 
 namespace asio = boost::asio;
 namespace fs = std::filesystem;
+using lol::test::holds_part_of_key;
+using lol::test::keys_from;
+using lol::test::kFakeKey;
+using lol::test::without_fake_key;
 using provider::Message;
 using provider::Messages;
 
@@ -123,37 +128,6 @@ inline Message calls(std::vector<provider::ToolCall> cs, std::string text = {}) 
 }
 
 // A provider failure as slice 05 reports it: a non-2xx (status != 0) or a transport error.
-// A key in a text without a blank, as in a URL, so that no cut finds the end of a word: `/` and the
-// key over and over, `size` bytes of it or a little more, the first one `at` bytes further on.
-inline constexpr std::string_view kFakeKey = "KEY-0123456789";
-
-inline std::string keys_from(std::size_t at, std::size_t size) {
-    std::string out(at, '.');
-    while (out.size() < size) {
-        out += std::format("/{}", kFakeKey);
-    }
-    return out;
-}
-
-// What a session's scrubber does (Services::scrub): it knows a key only whole.
-inline std::string without_fake_key(std::string_view text) {
-    std::string out(text);
-    for (auto i = out.find(kFakeKey); i != std::string::npos; i = out.find(kFakeKey, i)) {
-        out.replace(i, kFakeKey.size(), "<redacted>");
-    }
-    return out;
-}
-
-// Any four letters of it in a row are a part of it.
-inline bool holds_part_of_key(std::string_view text) {
-    for (std::size_t i = 0; i + 4 <= kFakeKey.size(); ++i) {
-        if (text.contains(kFakeKey.substr(i, 4))) {
-            return true;
-        }
-    }
-    return false;
-}
-
 inline provider::Error fake_error(int status, std::string body) {
     provider::Error e;
     e.kind = status == 0 ? provider::ErrorKind::transport : provider::ErrorKind::http;

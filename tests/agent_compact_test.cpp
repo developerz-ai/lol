@@ -679,6 +679,40 @@ TEST_CASE("summary: a cut message never ends inside a UTF-8 character", "[agent]
     CHECK(cut);
 }
 
+TEST_CASE("summary: what is cut to fit the compact model holds no part of a key",
+          "[agent][compact]") {
+    // Failure first: it was cut, and the summary, which is kept, may quote what was left of the
+    // key.
+    const auto big = [](std::size_t at) { return user_message(keys_from(at, 60'000)); };
+    for (std::size_t at = 0; at <= kFakeKey.size(); at += 3) {
+        // The last message, and the first one: a call that is too long by itself.
+        auto one = calls({call("b", "bash", {{"command", keys_from(at, 60'000)}})});
+        for (Messages h : {Messages{big(at)}, Messages{std::move(one), tool_turn("b", "done")}}) {
+            CAPTURE(at, h.size());
+            FakeProvider p;
+            p.respond([](const auto&) { return FakeProvider::Reply(say("summary")); });
+            auto r = run_co(
+                [](FakeProvider& model,
+                   Messages& history) -> asio::awaitable<std::expected<void, Failure>> {
+                    Compactor c(
+                        model,
+                        [] { return std::vector<std::string>{"cheap"}; },
+                        "SUMMARISE",
+                        8'000,
+                        {},
+                        without_fake_key);
+                    co_return co_await c.summarise(history, "sys", Pins{}, 0);
+                },
+                p,
+                h);
+            REQUIRE(r);
+            const auto sent = all_text(p.requests().at(0).messages);
+            CHECK(sent.contains("cut to fit the compact model"));
+            CHECK_FALSE(holds_part_of_key(sent));
+        }
+    }
+}
+
 TEST_CASE("summary: a last message larger than the compact budget is cut, not sent whole",
           "[agent][compact]") {
     FakeProvider p;

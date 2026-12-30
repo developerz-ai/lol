@@ -1059,7 +1059,8 @@ EvidenceCollector::has_commits(std::filesystem::path checkout,
     co_return asked && asked->exit_code == 0;
 }
 
-boost::asio::awaitable<std::string> EvidenceCollector::diff_of(std::vector<std::string> files) {
+boost::asio::awaitable<std::string> EvidenceCollector::diff_of(std::vector<std::string> files,
+                                                               Scrub scrub) {
     // Each file has its own share: one cut away would read as one that git does not have.
     const auto share = std::clamp(
         24'000 / std::max<std::size_t>(files.size(), 1), std::size_t{1000}, std::size_t{6000});
@@ -1073,8 +1074,9 @@ boost::asio::awaitable<std::string> EvidenceCollector::diff_of(std::vector<std::
         co_return std::format("(git does not show it: {})",
                               diff ? first_line(diff->output) : std::string_view(diff.error()));
     }
+    const auto clean = scrubbed(scrub, diff->output);
     std::string out;
-    for (std::string_view rest = diff->output; !rest.empty();) {
+    for (std::string_view rest = clean; !rest.empty();) {
         const auto next = rest.find("\ndiff --git ");
         const auto part = rest.substr(0, next == rest.npos ? rest.size() : next + 1);
         out += part.size() <= share ? std::string(part)
@@ -1084,7 +1086,7 @@ boost::asio::awaitable<std::string> EvidenceCollector::diff_of(std::vector<std::
     co_return out;
 }
 
-std::string said_before(const provider::Messages& history) {
+std::string said_before(const provider::Messages& history, const Scrub& scrub) {
     constexpr std::size_t kAll = 6000;
     constexpr std::size_t kEach = 1500;
     const auto prompts = prompt::Library::builtin();
@@ -1101,7 +1103,7 @@ std::string said_before(const provider::Messages& history) {
             continue;
         }
         std::string said = user ? "> user: " : "> agent: ";
-        for (const char c : middle_cut(std::string(text), kEach)) {
+        for (const char c : middle_cut(scrubbed(scrub, text), kEach)) {
             said += c == '\n' ? std::string("\n>   ") : std::string(1, c);
         }
         size += said.size();

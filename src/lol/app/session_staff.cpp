@@ -1,5 +1,6 @@
 #include "lol/app/init.hpp"
 #include "lol/app/log.hpp"
+#include "lol/app/redact.hpp"
 #include "lol/app/session.hpp"
 #include "lol/app/within.hpp"
 #include "lol/config/env.hpp"
@@ -320,7 +321,8 @@ std::expected<Session::Helpers, Error> Session::make_helpers() {
         /*input_budget=*/0,
         [this](std::string agent, provider::Messages replaced) {
             return keep_replaced(std::move(agent), std::move(replaced));
-        });
+        },
+        [this](std::string_view text) { return scrub_text(*scrubber_, text); });
     return Helpers{.judge = std::move(judge), .compactor = std::move(compactor)};
 }
 

@@ -1,5 +1,6 @@
 #include "lol/tools/forge/verdict.hpp"
 
+#include "lol/config/scrub.hpp"
 #include "lol/tools/forge/gh.hpp"
 #include "lol/tools/forge/review_text.hpp"
 #include "lol/tools/result.hpp"
@@ -244,16 +245,11 @@ std::string round_note(const PrFacts& f) {
 
 using ReviewOf = std::pair<std::string, std::string>; // bot, commit
 
-// The first line of `body`, cut at a character: enough to know what it is about.
+// The first line of `body`, cut: enough to know what it is about.
 std::string first_words(std::string_view body) {
     constexpr std::size_t kMost = 160;
-    const auto line = body.substr(0, body.find('\n'));
-    auto end = std::min(line.size(), kMost);
-    while (end < line.size() && end > 0 &&
-           (static_cast<unsigned char>(line[end]) & 0xC0U) == 0x80U) {
-        --end;
-    }
-    return std::format("{}{}", line.substr(0, end), end < body.size() ? " …" : "");
+    const auto shown = config::first_bytes(body.substr(0, body.find('\n')), kMost, nullptr);
+    return std::format("{}{}", shown, shown.size() < body.size() ? " …" : "");
 }
 
 // A person of the repository, not the PR's author, wrote it, and it has no answer.

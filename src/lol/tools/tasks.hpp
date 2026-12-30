@@ -47,7 +47,8 @@ struct JobSpec {
     std::function<bool(std::string_view line)> until{};
     std::chrono::milliseconds grace{2'000};
     std::chrono::milliseconds pipe_drain{2'000};
-    std::unique_ptr<HeavyLease> heavy{}; // held until the job settles
+    std::unique_ptr<HeavyLease> heavy{};                 // held until the job settles
+    std::function<const config::Scrubber*()> scrubber{}; // Services::scrubber, for its output
 };
 
 struct JobResult {

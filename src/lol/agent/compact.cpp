@@ -82,10 +82,11 @@ std::int64_t bytes_tokens(const provider::Messages& messages) {
 }
 
 // Cuts a message's text and tool output to about `budget` tokens, keeping each part's head.
-void cut_to(provider::Message& m, std::int64_t budget) {
+void cut_to(provider::Message& m, std::int64_t budget, const Scrub& scrub) {
     auto left = static_cast<std::size_t>(std::max<std::int64_t>(budget, 0)) * 4;
-    auto cut = [&left](std::string& text) {
+    auto cut = [&left, &scrub](std::string& text) {
         if (text.size() > left) {
+            text = scrubbed(scrub, text);
             text.resize(utf8_prefix(text, left).size());
             text += "\n[… cut to fit the compact model's input]";
         }
@@ -134,7 +135,7 @@ void lead_with(provider::Messages& msgs, std::string text) {
 // the compactions before, always; then the newest part that fits, starting at a boundary, with a
 // note saying how much of the middle was left out. When not even the last message fits, it is cut
 // down rather than sent whole.
-provider::Messages fit_input(provider::Messages msgs, std::int64_t budget) {
+provider::Messages fit_input(provider::Messages msgs, std::int64_t budget, const Scrub& scrub) {
     if (budget <= 0 || msgs.empty() || bytes_tokens(msgs) <= budget) {
         return msgs;
     }
@@ -146,7 +147,7 @@ provider::Messages fit_input(provider::Messages msgs, std::int64_t budget) {
         first = flat_text(msgs.front());
         const auto share = static_cast<std::size_t>(room / 3) * 4;
         if (first.size() > share) {
-            first = std::string(utf8_prefix(first, share)) +
+            first = std::string(utf8_prefix(scrubbed(scrub, first), share)) +
                     "\n[… cut to fit the compact model's input]";
         }
         room -= bytes_to_tokens(first.size());
@@ -175,7 +176,7 @@ provider::Messages fit_input(provider::Messages msgs, std::int64_t budget) {
             }
             msgs.edit(*start) = user_message(std::move(text));
         }
-        cut_to(msgs.edit(*start), room);
+        cut_to(msgs.edit(*start), room, scrub);
     }
     provider::Messages out;
     out.append(msgs.begin() + static_cast<std::ptrdiff_t>(*start), msgs.end());
@@ -418,7 +419,7 @@ elide_old_tool_output(provider::Messages& history, std::size_t keep_turns, const
                 auto* r = std::get_if<provider::ToolResult>(&part);
                 auto it = names.find(r->call_id);
                 auto tool = it == names.end() ? std::string("tool") : it->second;
-                const auto clean = scrub ? scrub(r->content) : r->content;
+                const auto clean = scrubbed(scrub, r->content);
                 // A line that says "still there" goes no later than what it points at.
                 const auto was = is_repeat_line(r->content) ? std::string_view("the same as before")
                                                             : first_line(clean);
@@ -874,7 +875,7 @@ Compactor::summarise(provider::Messages& history,
     }
     const auto room = cached || budget <= 0 ? 0 : std::max<std::int64_t>(budget - reserved, 1);
     auto request = [&](provider::Messages msgs, std::string_view prompt) {
-        msgs = fit_input(std::move(msgs), room);
+        msgs = fit_input(std::move(msgs), room, scrub_);
         if (!sees && !cached) { // that model has taken them, and they are in what it has cached
             (void)drop_images(msgs, "[image left out of what is summarised]");
         }

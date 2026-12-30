@@ -1,5 +1,6 @@
 #include "lol/provider/error.hpp"
 
+#include "lol/config/scrub.hpp"
 #include "lol/net/https_client.hpp"
 #include "lol/provider/json_util.hpp"
 
@@ -607,7 +608,10 @@ std::string body_line(const Error& error) {
     boost::system::error_code ec{};
     const auto v = boost::json::parse(error.body, ec);
     const auto said = ec ? Said{} : said_by(v, error.status);
-    auto line = one_line(said.message.empty() ? error.body : said.message);
+    // Before the cut, as half a key is none that a scrubber knows. The provider's own is out of its
+    // body already (redact()); of another provider's only the known shapes are found here.
+    static const config::Scrubber kShapes{{}};
+    auto line = kShapes.scrub(one_line(said.message.empty() ? error.body : said.message));
     if (line.size() > kCut) {
         auto end = kCut; // back to a character boundary
         while (end > 0 && (static_cast<unsigned char>(line[end]) & 0xC0U) == 0x80U) {

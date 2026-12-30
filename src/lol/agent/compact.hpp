@@ -87,9 +87,6 @@ inline constexpr std::int64_t kEarlyElidePercent = 50;
 // tokens than bytes / 4. Between 1 and 3; 1 without a reading.
 [[nodiscard]] double token_density(const provider::Messages& history, std::int64_t prefix);
 
-// A text without the keys lol knows.
-using Scrub = std::function<std::string(std::string_view)>;
-
 // Step 1, no model call: tool results older than the last `keep_turns` assistant turns become
 // `[elided: <tool> <first line>]`. Returns how many were elided. When any were, the last usage
 // reading is kept less the bytes taken out (the provider's count stays the base: call arguments
@@ -229,12 +226,14 @@ public:
               std::function<std::vector<std::string>()> model,
               std::string prompt,
               std::int64_t input_budget = 0,
-              KeepReplaced keep_replaced = {})
+              KeepReplaced keep_replaced = {},
+              Scrub scrub = {})
         : provider_(provider)
         , model_(std::move(model))
         , prompt_(std::move(prompt))
         , input_budget_(input_budget)
-        , keep_replaced_(std::move(keep_replaced)) {}
+        , keep_replaced_(std::move(keep_replaced))
+        , scrub_(std::move(scrub)) {}
 
     // Step 2: the summary call, sent as the last message of the full history (a cache hit) or,
     // past the compact model's input budget, one call per part that fits and then one that merges
@@ -284,6 +283,7 @@ private:
     std::string prompt_;
     std::int64_t input_budget_;
     KeepReplaced keep_replaced_;
+    Scrub scrub_; // before a part is cut to fit
 };
 
 // When no summary could be written: history = a note saying why + pins + the last `keep` tokens

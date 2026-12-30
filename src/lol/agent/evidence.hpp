@@ -85,7 +85,7 @@ struct Evidence {
 // What the user and the agent said so far, the newest of it, without tool calls: a question about
 // the conversation can only be judged by it. Of an earlier `/goal x` it is `/goal x`, whose words
 // hold in this request too, and not the prompt they came in.
-[[nodiscard]] std::string said_before(const provider::Messages& history);
+[[nodiscard]] std::string said_before(const provider::Messages& history, const Scrub& scrub = {});
 
 // The size of a change from `git diff --numstat -z` (09 § 6): files, lines, the share of test
 // files, the top `top` files by churn and the rest rolled up per directory. Empty for no change.
@@ -151,7 +151,8 @@ public:
                                                            const std::vector<std::string>& commits);
 
     // What the run changed in these files (from the checkout's top), a few KB of it at most.
-    [[nodiscard]] boost::asio::awaitable<std::string> diff_of(std::vector<std::string> files);
+    [[nodiscard]] boost::asio::awaitable<std::string> diff_of(std::vector<std::string> files,
+                                                              Scrub scrub = {});
 
     // The run's own PRs: the judge asks about exactly these.
     // Without one (or while it is empty) it lists the user's newest PRs.

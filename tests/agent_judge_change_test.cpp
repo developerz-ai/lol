@@ -412,6 +412,25 @@ TEST_CASE("evidence: big new files do not push a small edit out", "[agent][judge
     CHECK(ev.change.contains("--- new4.py (new): left out, no room\n"));
 }
 
+TEST_CASE("evidence: a long diff is cut through no key", "[agent][judge]") {
+    Checkout repo;
+    repo.dir.write("tests/test_a.py", "x = 1\n");
+    repo.sh("git add -A && git commit -qm tests");
+    repo.start = repo.sh("git rev-parse HEAD").substr(0, 40);
+    for (std::size_t at = 0; at <= kFakeKey.size(); at += 3) {
+        CAPTURE(at);
+        repo.dir.write("tests/test_a.py", "x = \"" + keys_from(at, 9000) + "\"\n");
+        const auto diff = run_co(
+            [](Checkout& c) -> asio::awaitable<std::string> {
+                EvidenceCollector ev(c.shell, c.dir.path(), c.start);
+                co_return co_await ev.diff_of({"tests/test_a.py"}, without_fake_key);
+            },
+            repo);
+        CHECK(diff.contains("\n[cut]\n"));
+        CHECK_FALSE(holds_part_of_key(diff));
+    }
+}
+
 TEST_CASE("evidence: a long diff of one test hides no other", "[agent][judge]") {
     // Seen: four test files deleted, the first 6 KB long, and the run was told that git does not
     // show how the other three were.

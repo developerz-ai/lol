@@ -1,5 +1,7 @@
 #include "lol/config/scrub.hpp"
 
+#include "lol/simd/utf8.hpp"
+
 #include <algorithm>
 #include <array>
 #include <deque>
@@ -66,6 +68,57 @@ bool is_digest(std::string_view text) {
     return text.size() == kSha256 && std::ranges::all_of(text, [](char c) {
                return is_digit(c) || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
            });
+}
+
+// Where the line that starts at `at` ends, and where the next one starts. A text that quotes
+// another writes a break as `\n`, or `\\n`.
+std::pair<std::size_t, std::size_t> line_at(std::string_view text, std::size_t at) {
+    for (auto end = text.find_first_of("\n\\", at); end != std::string_view::npos;
+         end = text.find_first_of("\n\\", end + 1)) {
+        if (text[end] == '\n') {
+            return {end, end + 1};
+        }
+        const auto next = std::min(text.find_first_not_of('\\', end), text.size());
+        if (next < text.size() && (text[next] == 'n' || text[next] == 'r')) {
+            return {end, next + 1};
+        }
+        end = next - 1;
+    }
+    return {text.size(), text.size()};
+}
+
+// The body of a private key that has no END line, from behind its header at `at`: where it ends,
+// `at` when what follows is no body. Its lines are base64, whatever stands in front of them (a line
+// number, a file's name, a quote): full ones, then a shorter last one. An encrypted key has a few
+// lines of its own before them.
+std::size_t body_end(std::string_view text, std::size_t at) {
+    constexpr std::size_t kFull = 48; // openssl writes 64, ssh-keygen 70
+    auto end = at;
+    for (bool began = false; at < text.size();) {
+        const auto [stop, next] = line_at(text, at);
+        auto line = text.substr(at, stop - at);
+        line = line.substr(0, line.find_last_not_of(" \t\r\"',;\\") + 1);
+        auto base64 = line.size();
+        while (base64 > 0 && (is_digit(line[base64 - 1]) || is_letter(line[base64 - 1]) ||
+                              std::string_view("+/=\\").contains(line[base64 - 1]))) {
+            --base64;
+        }
+        const auto before = line.substr(0, base64);
+        const auto size = line.size() - base64;
+        const bool part = size > 0 && (std::ranges::none_of(before, is_letter) ||
+                                       std::string_view(":-|").contains(before.back()));
+        if (size >= kFull || (part && stop == text.size())) { // that one may go on
+            began = true;
+            end = stop;
+        } else if (began) {
+            return part ? stop : end;
+        } else if (std::ranges::any_of(line, is_letter) && !line.contains("Proc-Type:") &&
+                   !line.contains("DEK-Info:")) {
+            return end;
+        }
+        at = next;
+    }
+    return end;
 }
 
 using Edge = std::pair<unsigned char, std::uint32_t>;
@@ -247,10 +300,15 @@ std::size_t Scrubber::literal_prefix(std::string_view text) const {
 }
 
 Scrubber::Found Scrubber::find(std::string_view text, char before) const {
+    return search(text, before, Unclosed::to_the_end);
+}
+
+Scrubber::Found Scrubber::search(std::string_view text, char before, Unclosed unclosed) const {
     Found found;
     std::vector<Span> spans;
     std::size_t shape_until = 0; // a shape span already covers text before this
     std::size_t pem_until = 0;   // a PEM span already covers text before this
+    bool no_end = false;         // no END line comes any more
     const auto mark_open = [&](std::size_t from) {
         found.open_from = found.open ? std::min(found.open_from, from) : from;
         found.open = true;
@@ -330,13 +388,20 @@ Scrubber::Found Scrubber::find(std::string_view text, char before) const {
                     continue;
                 }
                 const auto body = i + 1 + header_end + kPemDashes.size();
-                const auto end_marker = text.find(kPemEnd, body);
+                const auto end_marker = no_end ? std::string_view::npos : text.find(kPemEnd, body);
+                no_end = end_marker == std::string_view::npos;
                 const auto close = end_marker == std::string_view::npos
                                        ? std::string_view::npos
                                        : text.find(kPemDashes, end_marker + kPemEnd.size());
                 std::size_t end = text.size();
                 if (close == std::string_view::npos) {
-                    if (!found.pem_open) {
+                    if (unclosed == Unclosed::by_body) {
+                        end = body_end(text, body);
+                        if (end == body) {
+                            continue; // the header alone is no secret
+                        }
+                    }
+                    if (end == text.size() && !found.pem_open) {
                         found.pem_open = true;
                         found.pem_from = begin;
                     }
@@ -376,6 +441,79 @@ std::string Scrubber::scrub(std::string_view text, char before) const {
     }
     out.append(text.substr(at));
     return out;
+}
+
+Scrubber::Around Scrubber::around(std::string_view text, std::size_t at) const {
+    const auto reach = std::max(kLongestSecret, longest_);
+    const auto from = at - std::min(at, reach);
+    const auto to = at + std::min(text.size() - at, reach);
+    return {.from = from,
+            .to = to,
+            .found = search(
+                text.substr(from, to - from), from > 0 ? text[from - 1] : '\0', Unclosed::by_body)};
+}
+
+std::size_t Scrubber::cut_before(std::string_view text, std::size_t at, bool more) const {
+    const auto [from, to, found] = around(text, at);
+    auto cut = at - from;
+    if (more && to == text.size()) {
+        const auto part = text.substr(from);
+        cut = std::min(cut, part.size() - literal_prefix(part));
+        cut = found.open ? std::min(cut, found.open_from) : cut;
+        cut = found.pem_open ? std::min(cut, found.pem_from) : cut;
+    }
+    for (const auto& span : found.spans) {
+        if (span.begin < cut && span.end > cut) {
+            cut = span.begin;
+        }
+    }
+    return from + cut;
+}
+
+std::size_t Scrubber::cut_behind(std::string_view text, std::size_t at) const {
+    while (at < text.size()) {
+        const auto [from, to, found] = around(text, at);
+        const auto through = std::ranges::find_if(found.spans, [cut = at - from](const Span& span) {
+            return span.from < cut && span.end > cut;
+        });
+        if (through == found.spans.end()) {
+            break;
+        }
+        at = from + through->end;
+        if (at < to) {
+            break; // spans are merged: nothing goes through its end
+        }
+    }
+    return at;
+}
+
+namespace {
+
+const Scrubber& known_or_shapes(const Scrubber* known) {
+    static const Scrubber kShapes{{}};
+    return known != nullptr ? *known : kShapes;
+}
+
+} // namespace
+
+std::string_view
+first_bytes(std::string_view text, std::size_t max, const Scrubber* known, bool more) {
+    if (text.size() <= max && !more) {
+        return text;
+    }
+    return text.substr(0,
+                       known_or_shapes(known).cut_before(text, simd::utf8_floor(text, max), more));
+}
+
+std::string_view last_bytes(std::string_view text, std::size_t max, const Scrubber* known) {
+    if (text.size() <= max) {
+        return text;
+    }
+    auto at = text.size() - max;
+    while (at < text.size() && (static_cast<unsigned char>(text[at]) & 0xC0U) == 0x80U) {
+        ++at;
+    }
+    return text.substr(known_or_shapes(known).cut_behind(text, at));
 }
 
 namespace {

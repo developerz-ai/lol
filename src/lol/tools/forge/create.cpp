@@ -50,7 +50,7 @@ std::int64_t number_of(std::string_view url) {
 asio::awaitable<ToolResult> pr_create_action(const Args& args, Ctx& ctx) {
     auto* gh = ctx.services.gh;
     // Nothing is posted until title and body pass the public-text scan: a PR is public forever.
-    const auto* known = ctx.services.scrubber ? ctx.services.scrubber() : nullptr;
+    const auto* known = ctx.services.known();
     if (auto bad = guards::scan_public_text(opt_str(args, "title") + "\n" + opt_str(args, "body"),
                                             known)) {
         co_return fail(std::format("not posted (title is line 1, the body follows): {}", *bad));

@@ -1,9 +1,11 @@
 // The MCP gateway (contracts § 9): four constant tools, lazy dial, one id spelling, refusals that
 // repair, spilled results behind handles, and per-turn loop guards.
 
+#include "lol/config/scrub.hpp"
 #include "lol/tools/mcp/gateway.hpp"
 #include "lol/tools/mcp/manager.hpp"
 
+#include "support/fake_key.hpp"
 #include "support/tools_fakes.hpp"
 #include "support/tools_mcp_fakes.hpp"
 
@@ -189,6 +191,39 @@ TEST_CASE("mcp gateway: describe gives one schema; call uses the listed ids verb
     const auto failed = g.call("call", {{"server", "fake"}, {"tool", "fail"}});
     CHECK(failed.is_error);
     CHECK(failed.content == "[mcp fake · fail]\nit broke");
+}
+
+TEST_CASE("mcp gateway: no page of a large result holds a part of a key",
+          "[tools][mcp][concurrency][cut]") {
+    // Failure first: a page ended in the middle of a key, and the next one began there.
+    if (lol::test::python3().empty()) {
+        SKIP("python3 not installed");
+    }
+    using lol::test::holds_cut_key;
+    const std::vector<std::string> keys{std::string(lol::test::kFakeKey)};
+    const lol::config::Scrubber scrubber{keys};
+    Gate g({fake_stdio("fake")});
+    g.h.services.scrubber = [&scrubber] { return &scrubber; };
+    int kept = 0;
+    for (const std::size_t at : {0UZ, 4UZ, 8UZ, 12UZ}) {
+        CAPTURE(at);
+        const auto text = lol::test::keys_from(at, 110UZ * 1024);
+        const auto big =
+            g.call("call", {{"server", "fake"}, {"tool", "echo"}, {"args", {{"text", text}}}});
+        CHECK(has(big.content, "\npreview:\n"));
+        CHECK_FALSE(holds_cut_key(big.content));
+        const auto handle = std::format("r{}", ++kept);
+        std::string all;
+        for (const int chunk : {1, 2, 3}) {
+            const auto page = g.call("fetch", {{"handle", handle}, {"chunk", chunk}}).content;
+            CHECK_FALSE(holds_cut_key(page));
+            all += page.substr(page.find('\n') + 1);
+        }
+        CHECK(all == std::format("{{\"text\": \"{}\"}}", text)); // nothing twice, nothing left out
+        const auto value = g.call("fetch", {{"handle", handle}, {"path", "text"}}).content;
+        CHECK(has(value, "… cut at 48 KB"));
+        CHECK_FALSE(holds_cut_key(value));
+    }
 }
 
 TEST_CASE("mcp gateway: a large result is kept under a handle and paged",

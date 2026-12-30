@@ -105,6 +105,15 @@ public:
 
     [[nodiscard]] std::string scrub(std::string_view text, char before) const;
 
+    // Where to cut `text` instead of at `at`, so that the cut goes through no secret: before the
+    // one it would go through, or behind it. Only kLongestSecret bytes on either side are read.
+    // `more`: `text` is itself the start of a longer one, so a secret may run past its end.
+    // A private key without its END line counts as far as its lines look like a key's: a page that
+    // names the header, as `grep` prints it, keeps its cut.
+    [[nodiscard]] std::size_t
+    cut_before(std::string_view text, std::size_t at, bool more = false) const;
+    [[nodiscard]] std::size_t cut_behind(std::string_view text, std::size_t at) const;
+
     // The length of the longest suffix of `text` that a configured literal starts with: bytes a
     // stream must not emit before dropping what follows unseen.
     [[nodiscard]] std::size_t literal_prefix(std::string_view text) const;
@@ -152,6 +161,20 @@ private:
     [[nodiscard]] std::uint32_t child(std::uint32_t node, unsigned char byte) const;
     [[nodiscard]] std::uint32_t step(std::uint32_t node, unsigned char byte) const;
 
+    // How far a private key without an END line goes: to the end of the text, or, for a cut, to the
+    // end of its body.
+    enum class Unclosed : std::uint8_t { to_the_end, by_body };
+    [[nodiscard]] Found search(std::string_view text, char before, Unclosed unclosed) const;
+
+    // A part of a text as far as a secret can reach around `at`, and what is in it.
+    struct Around {
+        std::size_t from; // where it starts in the text
+        std::size_t to;
+        Found found;
+    };
+
+    [[nodiscard]] Around around(std::string_view text, std::size_t at) const;
+
     std::vector<Node> nodes_;
     std::vector<Pattern> patterns_;
     // Where a pattern may start (16 § SIMD): the automaton skips straight there from its root.
@@ -159,6 +182,19 @@ private:
     simd::MultiLiteral param_starts_; // signed parameters
     std::size_t longest_ = 0;
 };
+
+// No secret is taken to be longer: an RSA key of 16384 bits is 12.7 KB in PEM.
+inline constexpr std::size_t kLongestSecret = std::size_t{16} * 1024;
+
+// The first bytes of `text`, and its last ones: `max` at most, cut through no character and no
+// secret. The part of a key that a cut leaves is a key to nobody any more, so a text that is
+// stored, shown or sent later is cut here, or scrubbed before it is cut: never cut first and
+// scrubbed then. `known`: whose keys, as they are now; null: the key shapes alone. `more` as for
+// cut_before().
+[[nodiscard]] std::string_view
+first_bytes(std::string_view text, std::size_t max, const Scrubber* known, bool more = false);
+[[nodiscard]] std::string_view
+last_bytes(std::string_view text, std::size_t max, const Scrubber* known);
 
 // Scrubs a stream of chunks (SSE text deltas, log lines): holds back just enough tail to catch a
 // secret split across chunks. Once a PEM private key header is seen, the body is dropped until its

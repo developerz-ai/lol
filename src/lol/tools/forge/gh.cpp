@@ -1,5 +1,6 @@
 #include "lol/tools/forge/gh.hpp"
 
+#include "lol/config/scrub.hpp"
 #include "lol/tools/forge/body_file.hpp"
 #include "lol/tools/process.hpp"
 #include "lol/tools/result.hpp"
@@ -27,15 +28,6 @@ namespace {
 
 constexpr std::size_t kMaxOut = 32UZ * 1024 * 1024;
 constexpr std::size_t kExcerpt = 200;
-
-// The last `n` bytes of `s` at most, from a whole character on.
-std::string tail(std::string_view s, std::size_t n) {
-    auto from = s.size() - std::min(s.size(), n);
-    while (from > 0 && from < s.size() && (static_cast<unsigned char>(s[from]) & 0xC0U) == 0x80U) {
-        ++from;
-    }
-    return std::string(s.substr(from));
-}
 
 std::string trimmed(std::string_view s) {
     while (!s.empty() && (s.back() == '\n' || s.back() == '\r' || s.back() == ' ')) {
@@ -316,7 +308,7 @@ std::expected<std::string, std::string> text_of(std::string_view label,
         return std::unexpected(std::format("{}: {}", label, r.error()));
     }
     if (r->exit_code != 0) {
-        auto why = trimmed(tail(r->err.empty() ? r->out : r->err, 600));
+        auto why = trimmed(config::last_bytes(r->err.empty() ? r->out : r->err, 600, nullptr));
         return std::unexpected(std::format("{}: exit {}: {}", label, r->exit_code, why));
     }
     return std::move(r->out);
@@ -559,7 +551,7 @@ run_json(GhRunner& gh, std::vector<std::string> args, const std::filesystem::pat
             !v.as_object().at("data").is_null()) {
             co_return v;
         }
-        auto why = trimmed(tail(r->err.empty() ? r->out : r->err, 600));
+        auto why = trimmed(config::last_bytes(r->err.empty() ? r->out : r->err, 600, nullptr));
         co_return std::unexpected(std::format("{}: exit {}: {}", label, r->exit_code, why));
     }
     if (ec) {

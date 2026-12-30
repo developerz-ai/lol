@@ -12,6 +12,7 @@
 #include <cstdint>
 #include <expected>
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <span>
@@ -26,6 +27,14 @@ class Reminders;
 // The seams the agent layer talks through. Production adapts slice 06's tool registry and
 // executor to them; tests pass in-process fakes (tests/support/agent_fakes.hpp).
 namespace lol::agent {
+
+// A text without the keys lol knows; unset: as it is. What is cut goes through it first: the part
+// of a key that a cut leaves is a key to nobody.
+using Scrub = std::function<std::string(std::string_view)>;
+
+[[nodiscard]] inline std::string scrubbed(const Scrub& scrub, std::string_view text) {
+    return scrub ? scrub(text) : std::string(text);
+}
 
 class Mailbox;
 

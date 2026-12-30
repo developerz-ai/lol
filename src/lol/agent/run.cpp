@@ -348,7 +348,7 @@ boost::asio::awaitable<std::vector<std::string>> bent_gaps(Agent& agent,
     if (files.empty()) {
         co_return std::vector<std::string>{};
     }
-    const auto diff = (co_await on_behalf(agent, judging.evidence.diff_of(files)))
+    const auto diff = (co_await on_behalf(agent, judging.evidence.diff_of(files, agent.scrub())))
                           .value_or("(git does not show it)"); // empty for one git has never had
     std::erase_if(files, [&](const std::string& f) {
         const auto rows = rows_of(evidence.loosened, {f});
@@ -647,7 +647,8 @@ drive(Agent& agent, Goal& goal, std::string prompt, Judging* judging, Observer& 
         watchdog.emplace(sample());
     }
 
-    const auto conversation = judging == nullptr ? std::string{} : said_before(agent.history());
+    const auto conversation =
+        judging == nullptr ? std::string{} : said_before(agent.history(), agent.scrub());
     // What the run delivers, and, without lol's own word in it, what the judge reads.
     Report own;
     auto& report = judging != nullptr && judging->report != nullptr ? *judging->report : own;

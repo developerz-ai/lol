@@ -2095,6 +2095,38 @@ TEST_CASE("loop: read-only calls run side by side, at most one per core (8)",
     CHECK(rig.tools.log().size() == 20);
 }
 
+TEST_CASE("loop: what is recorded for the judge holds no part of a key", "[agent][loop][judge]") {
+    // Failure first: a long command and what it printed were cut for the record, and the judge's
+    // question scrubbed of the keys that were left whole.
+    for (std::size_t at = 0; at <= kFakeKey.size(); at += 3) {
+        CAPTURE(at);
+        Rig rig;
+        for (const auto* const name : {"bash", "read"}) { // of one its end, of the other its start
+            rig.tools.add(name,
+                          [at](const auto& c, const auto&) { return ok(c, keys_from(at, 3000)); });
+        }
+        rig.provider.push(calls({call("b", "bash", {{"command", "curl " + keys_from(at, 3000)}}),
+                                 call("r", "read", {{"path", keys_from(at, 600)}})}));
+        rig.provider.push(say("ok"));
+        run_async([&](auto ex) {
+            return [](auto ex2, Rig& r) -> asio::awaitable<TurnEnd> {
+                auto services = r.services();
+                services.scrub = without_fake_key;
+                Agent agent(ex2, r.spec(), std::move(services));
+                co_return co_await agent.run("look");
+            }(ex, rig);
+        });
+        const auto records = rig.commands.last(2);
+        REQUIRE(records.size() == 2);
+        for (const auto& record : records) {
+            CHECK(record.output.contains("[lol shortened this copy: "));
+            CHECK_FALSE(holds_part_of_key(record.output));
+            CHECK(record.command.contains(" … "));
+            CHECK_FALSE(holds_part_of_key(record.command));
+        }
+    }
+}
+
 TEST_CASE("loop: `Bash` is recorded as the command it ran, with its exit code",
           "[agent][loop][owner]") {
     // The judge and the hive's claim check read commands by tool: a repaired name is still bash.

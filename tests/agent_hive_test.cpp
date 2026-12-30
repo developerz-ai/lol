@@ -650,6 +650,28 @@ TEST_CASE("hive: a change in another agent's claim is theirs only when their edi
     CHECK(out.contains(" and 12 more"));    // 32 paths: 20 named
 }
 
+TEST_CASE("hive: a claimed pass of a command with a key in it is backed by its record",
+          "[agent][hive]") {
+    // The log has it without the key (Agent::record_call), the worker's report with it.
+    Rig rig;
+    rig.scrub = without_fake_key;
+    rig.provider.respond([&](const auto& req) -> FakeProvider::Reply {
+        if (req.messages.size() == 1) {
+            rig.commands.record(CommandRecord{
+                .agent = "worker:net", .command = "TOKEN=«redacted» make unit", .exit_code = 0});
+        }
+        return say(std::format(
+            "Status: done\nChanged: x\nRan: TOKEN={} make unit → ok\nNot done: none", kFakeKey));
+    });
+    const auto out = with_hive(rig, [](std::shared_ptr<Hive> hive) -> asio::awaitable<std::string> {
+        co_return (
+            co_await task(hive, {{"prompt", "net"}, {"files_owned", boost::json::array{"net/**"}}}))
+            .result.content;
+    });
+    INFO(out);
+    CHECK_FALSE(out.contains("not accepted"));
+}
+
 TEST_CASE("hive: a claimed pass with no run of its own behind it is not accepted",
           "[agent][hive]") {
     Rig rig;

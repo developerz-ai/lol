@@ -1,5 +1,7 @@
 #pragma once
 
+#include "lol/agent/ports.hpp"
+
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -26,7 +28,8 @@ struct CallRef {
 // One tool call of the run and what came back: a fact the judge can hold a claim against.
 struct CommandRecord {
     std::string agent;
-    std::string command;     // of bash; of any other tool its arguments. CommandLog cuts a long one
+    // Of bash; of any other tool its arguments. Without keys, as `output`: a long one is cut.
+    std::string command;
     int exit_code = 0;       // of bash; of any other tool 1 = it failed
     std::uint64_t epoch = 0; // the change epoch when it started
     bool of_tree = true;     // it looked at the tree or ran on it: an edit after it → stale
@@ -42,8 +45,9 @@ struct CommandRecord {
 inline constexpr std::size_t kExcerptMax = 1200;
 
 // What the judge is shown of a result: the end of what a command or an agent printed, where the
-// verdict is, and the start of anything else.
-[[nodiscard]] std::string excerpt(std::string_view tool, std::string_view result);
+// verdict is, and the start of anything else. Without keys.
+[[nodiscard]] std::string
+excerpt(std::string_view tool, std::string_view result, const Scrub& scrub = {});
 
 // A done-when item and the call that proved it: kept for the whole run, whatever the evidence
 // window shows (09 § 5), so a run of 20 PRs can still be shown to be met.

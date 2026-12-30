@@ -1641,6 +1641,7 @@ std::vector<std::string> Session::background_work() const {
     for (const auto& name : agents()) {
         out.push_back(std::format("agent {} still works", name));
     }
+    const auto scrub = [this](std::string_view text) { return scrub_text(*scrubber_, text); };
     for (const auto& task : tasks_.list()) {
         auto what = task.description;
         std::ranges::replace(what, '\n', ' ');
@@ -1650,7 +1651,7 @@ std::vector<std::string> Session::background_work() const {
                                         task.id,
                                         what,
                                         task.exit_code,
-                                        agent::excerpt("bash", tasks_.output_of(task.id))));
+                                        agent::excerpt("bash", tasks_.output_of(task.id), scrub)));
     }
     return out;
 }

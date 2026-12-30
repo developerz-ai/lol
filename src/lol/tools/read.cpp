@@ -4,6 +4,7 @@
 // directories → a capped listing; `diff` → a range's files by churn, or one file's hunks; a missing
 // path → the nearest one that does. Records what it showed for the stale-read guard.
 
+#include "lol/config/scrub.hpp"
 #include "lol/tools/builtin.hpp"
 #include "lol/tools/executor.hpp"
 #include "lol/tools/fs.hpp"
@@ -274,22 +275,34 @@ ToolResult listing(const std::filesystem::path& dir) {
     return ok(std::move(out));
 }
 
+// What a page may show, and whose keys no cut line of it goes through.
+struct Page {
+    std::size_t bytes = 0;
+    const config::Scrubber* known = nullptr;
+};
+
+Page less(Page page, std::size_t bytes) {
+    page.bytes -= std::min(page.bytes, bytes);
+    return page;
+}
+
 // One `N: text` line, appended to `out` only when the page has room for it (or it is the first).
 // `head` is the start of a line of `full` bytes (CR already dropped), cut at kMaxLineChars on a
 // character boundary.
 bool append_line(std::string& out,
-                 std::size_t page,
+                 Page page,
                  bool first,
                  std::int64_t n,
                  std::string_view head,
                  std::size_t full) {
     const bool whole = full <= kMaxLineChars;
-    // Back to a character boundary: never half a UTF-8 sequence in the output.
-    const auto text = whole ? head.substr(0, full) : utf8_prefix(head, kMaxLineChars);
+    const auto text =
+        whole ? head.substr(0, full)
+              : config::first_bytes(head, kMaxLineChars, page.known, /*more=*/head.size() < full);
     const auto number = std::to_string(n) + ": "; // so short that neither it nor "\n" allocates
     const auto end = whole ? std::string("\n")
                            : std::format(" … [line cut at {} of {} chars]\n", text.size(), full);
-    if (!first && out.size() + number.size() + text.size() + end.size() > page) {
+    if (!first && out.size() + number.size() + text.size() + end.size() > page.bytes) {
         return false;
     }
     out.append(number).append(text).append(end);
@@ -300,9 +313,9 @@ class Pager {
 public:
     // `call`: the arguments of the next call besides offset (`diff: "a..b", path: "x"`), named in
     // the continuation hint when the offset alone would not say what to read.
-    Pager(std::int64_t offset, std::int64_t limit, std::size_t page, std::string call = {})
+    Pager(std::int64_t offset, std::int64_t limit, Page page, std::string call = {})
         : offset_(offset), limit_(limit), page_(page), call_(std::move(call)) {
-        out_.reserve(page + kPageReserve); // one buffer per page, never regrown line by line
+        out_.reserve(page.bytes + kPageReserve); // one buffer per page, never regrown line by line
     }
 
     // false: the page is full and `n` is the first line left out.
@@ -343,7 +356,7 @@ public:
 private:
     std::int64_t offset_;
     std::int64_t limit_;
-    std::size_t page_;
+    Page page_;
     std::string call_;
     std::string out_;
     std::int64_t shown_ = 0;
@@ -364,8 +377,7 @@ std::int64_t first_line_of(std::int64_t offset, std::uint64_t total) {
 }
 
 // `N: text` for lines [offset, offset+limit) of text in memory.
-std::string
-numbered(std::string_view text, std::int64_t offset, std::int64_t limit, std::size_t page) {
+std::string numbered(std::string_view text, std::int64_t offset, std::int64_t limit, Page page) {
     text = without_bom(text);
     if (offset < 0) {
         const auto breaks = static_cast<std::uint64_t>(std::ranges::count(text, '\n'));
@@ -398,7 +410,7 @@ std::expected<std::string, std::string> numbered(const MappedFile& file,
                                                  const LineIndex& index,
                                                  std::int64_t offset,
                                                  std::int64_t limit,
-                                                 std::size_t page,
+                                                 Page page,
                                                  std::string call = {}) {
     offset = first_line_of(offset, index.lines);
     Pager pager(offset, limit, page, std::move(call));
@@ -467,11 +479,12 @@ std::expected<std::string, std::string> numbered(const MappedFile& file,
 
 // How many bytes this read may show: the result cap for the model's window, less what other calls
 // of this step already took.
-std::size_t page_bytes(const Ctx& ctx) {
-    auto page = result_cap_bytes(ctx.context_window) - kPageReserve;
+Page page_of(const Ctx& ctx) {
+    Page page{.bytes = result_cap_bytes(ctx.context_window) - kPageReserve,
+              .known = ctx.services.known()};
     if (ctx.step != nullptr) {
         const auto left = ctx.step->left();
-        page = std::min(page, left > kPageReserve ? left - kPageReserve : 0);
+        page.bytes = std::min(page.bytes, left > kPageReserve ? left - kPageReserve : 0);
     }
     return page;
 }
@@ -552,7 +565,7 @@ enum class Images : std::uint8_t { no, yes };
 MappedPage page_mapped(const std::filesystem::path& path,
                        std::int64_t offset,
                        std::int64_t limit,
-                       std::size_t page,
+                       Page page,
                        Images images,
                        const std::stop_token& stop,
                        std::string call = {}) {
@@ -603,8 +616,8 @@ read_diff(const Args& args, Ctx& ctx, std::string range, std::int64_t offset, st
         })) {
         co_return fail(std::format("diff \"{}\": give a range like main..HEAD or HEAD~3", range));
     }
-    const auto page = page_bytes(ctx);
-    if (page < kMinPage) {
+    const auto page = page_of(ctx);
+    if (page.bytes < kMinPage) {
         co_return budget_spent(std::format("diff {}", range), offset);
     }
     if (!args.contains("path")) {
@@ -636,8 +649,7 @@ read_diff(const Args& args, Ctx& ctx, std::string range, std::int64_t offset, st
                         added,
                         removed,
                         out->truncated ? " (the list was cut: narrow the range)" : "");
-        Pager pager(
-            offset, limit, page - std::min(page, text.size()), std::format("diff: \"{}\"", range));
+        Pager pager(offset, limit, less(page, text.size()), std::format("diff: \"{}\"", range));
         for (std::size_t i = static_cast<std::size_t>(offset - 1); i < files.size(); ++i) {
             const auto& f = files[i];
             const auto row = f.binary ? std::format("binary {}", f.path)
@@ -708,7 +720,7 @@ read_diff(const Args& args, Ctx& ctx, std::string range, std::int64_t offset, st
     auto work = [saved,
                  offset,
                  limit,
-                 page = page - std::min(page, header.size()),
+                 page = less(page, header.size()),
                  call = std::format("diff: \"{}\", path: \"{}\"",
                                     range,
                                     std::string_view(args.at("path").as_string()))](
@@ -726,7 +738,7 @@ boost::asio::awaitable<ToolResult> read_mapped(Ctx& ctx,
                                                const std::filesystem::path& path,
                                                std::int64_t offset,
                                                std::int64_t limit,
-                                               std::size_t page) {
+                                               Page page) {
     auto work = [path, offset, limit, page](const std::stop_token& stop) {
         return page_mapped(path, offset, limit, page, Images::yes, stop);
     };
@@ -742,7 +754,7 @@ boost::asio::awaitable<ToolResult> read_pdf(Ctx& ctx,
                                             std::uint64_t size,
                                             std::int64_t offset,
                                             std::int64_t limit,
-                                            std::size_t page) {
+                                            Page page) {
     if (find_program("pdftotext").empty()) {
         co_return fail(std::format("{} is a PDF ({} bytes) and pdftotext is not installed "
                                    "(poppler-utils); install it to read PDFs",
@@ -813,8 +825,8 @@ boost::asio::awaitable<ToolResult> run_read(const Args& args, Ctx& ctx) {
     if (!std::filesystem::is_regular_file(status)) {
         co_return fail(std::format("{} is not a regular file", path.string()));
     }
-    const auto page = page_bytes(ctx);
-    if (page < kMinPage) {
+    const auto page = page_of(ctx);
+    if (page.bytes < kMinPage) {
         co_return budget_spent(path, offset);
     }
     // Small files are loaded with plain reads (procfs files say size 0 and cannot be mapped); a

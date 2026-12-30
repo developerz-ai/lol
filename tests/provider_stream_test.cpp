@@ -377,6 +377,38 @@ TEST_CASE("describe: a long message is cut at a character, its code kept", "[pro
     CHECK(said.size() < 350);
 }
 
+TEST_CASE("describe: a long message is cut through no key of a known kind", "[provider][error]") {
+    // Failure first: it was cut at 300 bytes, and the start of a key there was a key to nobody.
+    const std::string_view key = "sk-ant-"
+                                 "api03-abcDEF123456ghiJKL7890";
+    for (std::size_t before = 299 - key.size(); before < 300; before += 4) {
+        CAPTURE(before);
+        const auto said = describe(
+            Error{.kind = ErrorKind::http,
+                  .status = 400,
+                  .body = std::format("{}/{}/{}", std::string(before, '.'), key, "and more")});
+        CHECK_FALSE(said.contains("sk-a"));
+    }
+}
+
+TEST_CASE("stream: a page in place of a stream is quoted without a part of the key",
+          "[provider][error]") {
+    // Failure first: its first line was cut at 200 bytes before the key was looked for.
+    for (std::size_t before = 170; before < 200; before += 5) {
+        CAPTURE(before);
+        FakeTransport transport;
+        transport.push(response(200, std::string(before, '.') + "/plain-key-0123456789/x\n<p>"));
+        auto ep = chat_endpoint();
+        ep.key = "plain-key-0123456789";
+        Provider p(ep, {.transport = transport});
+        RecordingSink sink;
+        const auto r = run(p.stream(hello(), sink));
+        REQUIRE_FALSE(r.has_value());
+        CHECK(r.error().message.contains("the reply is no event stream"));
+        CHECK_FALSE(r.error().message.contains("plain-k"));
+    }
+}
+
 TEST_CASE("stream: an escaped key inside an upstream's raw text is not spelled out",
           "[provider][error]") {
     FakeTransport transport;

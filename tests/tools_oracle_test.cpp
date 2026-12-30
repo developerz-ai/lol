@@ -774,5 +774,9 @@ TEST_CASE("oracle: output is the same however it is sliced", "[tools][output]") 
 }
 
 TEST_CASE("oracle: output, the same over many streams", "[tools][output][slow][nightly]") {
-    seeds(10'000, 5'000, output_in_any_slices);
+    seeds(10'000, 2'500, output_in_any_slices);
+}
+
+TEST_CASE("oracle: output, the same over many more streams", "[tools][output][slow][nightly]") {
+    seeds(12'500, 2'500, output_in_any_slices);
 }

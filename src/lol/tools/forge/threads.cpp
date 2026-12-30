@@ -2,6 +2,7 @@
 
 #include "lol/tools/forge/threads.hpp"
 
+#include "lol/config/scrub.hpp"
 #include "lol/tools/builtin.hpp"
 #include "lol/tools/forge/common.hpp"
 #include "lol/tools/forge/review_text.hpp"
@@ -532,17 +533,13 @@ void mark_answered(std::vector<ConversationComment>& comments) {
 
 namespace {
 
-// `body` cut to kSaidMax bytes on a UTF-8 boundary, with what was cut, unless `all`.
+// `body` cut to kSaidMax bytes, with what was cut, unless `all`. A bot's comment may hold a signed
+// link.
 std::string cut_said(std::string_view body, bool all) {
-    std::size_t end = all ? body.size() : std::min(body.size(), kSaidMax);
-    while (end < body.size() && end > 0 &&
-           (static_cast<unsigned char>(body[end]) & 0xC0U) == 0x80U) {
-        --end; // not inside a UTF-8 character
-    }
+    const auto shown = all ? body : config::first_bytes(body, kSaidMax, nullptr);
+    const auto left = body.size() - shown.size();
     return std::format(
-        "{}{}",
-        body.substr(0, end),
-        end < body.size() ? std::format(" [… {} more bytes: all: true]", body.size() - end) : "");
+        "{}{}", shown, left > 0 ? std::format(" [… {} more bytes: all: true]", left) : "");
 }
 
 } // namespace

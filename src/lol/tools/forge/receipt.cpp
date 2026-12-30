@@ -193,8 +193,7 @@ asio::awaitable<std::string> refresh_receipt(GhRunner& gh, std::int64_t pr, cons
         // An Esc: what GitHub did before this (a merge, the answers) is done, and is told.
         co_return not_updated("stopped");
     }
-    const auto receipt =
-        render_receipt(checks, ctx.services.scrubber ? ctx.services.scrubber() : nullptr);
+    const auto receipt = render_receipt(checks, ctx.services.known());
     if (receipt.empty() || gh.state().receipt(pr) == receipt) {
         co_return std::string(); // nothing recorded, or nothing new
     }

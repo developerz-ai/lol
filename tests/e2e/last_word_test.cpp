@@ -254,6 +254,17 @@ TEST_CASE("e2e: a cut in what is kept or told leaves no part of a key", "[e2e]")
     const auto ran = r.world.run(r.repo.root(), {"-p", "THE-GOAL"});
     REQUIRE(ran.has_value());
     CHECK(ran->exit.code == 2);
+    // The judge reads the end of what each call printed, and may be another provider.
+    std::size_t judged = 0;
+    for (const auto& q : r.provider->requests()) {
+        if (q.body.contains("You are the judge of an autonomous engineering run")) {
+            ++judged;
+            CHECK(q.body.contains("[lol shortened this copy: "));
+            CHECK_FALSE(q.body.contains("e2e-not"));
+            CHECK_FALSE(q.body.contains("real-key"));
+        }
+    }
+    CHECK(judged > 0);
     std::ifstream in(r.world.home() / ".lol" / "lol.db", std::ios::binary);
     const std::string stored{std::istreambuf_iterator<char>(in), {}};
     CHECK(stored.contains(R"("report":"BUILT)"));

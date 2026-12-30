@@ -1,10 +1,12 @@
 #include "lol/tools/mcp/gateway.hpp"
 
+#include "lol/config/scrub.hpp"
 #include "lol/tools/fs.hpp"
 #include "lol/tools/mcp/client.hpp"
 #include "lol/tools/mcp/ids.hpp"
 #include "lol/tools/mcp/jsonrpc.hpp"
 #include "lol/tools/mcp/manager.hpp"
+#include "lol/tools/services.hpp"
 #include "lol/tools/state.hpp"
 
 #include <boost/json/error.hpp>
@@ -489,7 +491,7 @@ asio::awaitable<ToolResult> run_call(std::shared_ptr<Gateway> g, Args args, Ctx&
         const auto shape = full.substr(0, char_start(full, std::min(kOutline, cap / 4)));
         // The preview leaves most of the cap to the handle line and the paging hint.
         const auto preview =
-            r.content.substr(0, char_start(r.content, std::min(kPreview, cap / 4)));
+            config::first_bytes(r.content, std::min(kPreview, cap / 4), ctx.services.known());
         const auto handle = g->manager.keep(ctx.scratch_dir / "mcp", r.content);
         if (!handle) {
             co_return fail(std::format("{} the result ({} bytes) is too large to show and could "
@@ -623,15 +625,18 @@ asio::awaitable<ToolResult> run_fetch(std::shared_ptr<Gateway> g, Args args, Ctx
                 "chunk {}: {} has {} chunks of 48 KB (1–{})", chunk, *handle, chunks, chunks));
         }
         const auto c = static_cast<std::size_t>(chunk);
-        // A little more on both sides, so a page starts and ends on a whole UTF-8 character.
+        // More on both sides: a page starts where the one before it ends, on a whole character and
+        // in front of a key that both would have a part of.
+        constexpr auto kMore = config::kLongestSecret + 4;
         const auto start = (c - 1) * kChunk;
-        const auto base = start - std::min<std::size_t>(start, 3);
-        const auto text = g->manager.read_kept(*handle, base, kChunk + 4);
+        const auto base = start - std::min(start, kMore);
+        const auto text = g->manager.read_kept(*handle, base, start - base + kChunk + kMore);
         if (!text) {
             co_return fail(text.error());
         }
-        const auto from = char_start(*text, start - base);
-        const auto to = char_start(*text, start - base + kChunk);
+        const auto* const known = ctx.services.known();
+        const auto from = config::first_bytes(*text, start - base, known).size();
+        const auto to = config::first_bytes(*text, start - base + kChunk, known).size();
         co_return ok(std::format("{} · chunk {} of {}\n{}{}",
                                  *handle,
                                  c,
@@ -735,7 +740,7 @@ asio::awaitable<ToolResult> run_fetch(std::shared_ptr<Gateway> g, Args args, Ctx
     }
     auto out = json::serialize(v);
     if (out.size() > kChunk) {
-        out.resize(char_start(out, kChunk));
+        out.resize(config::first_bytes(out, kChunk, ctx.services.known()).size());
         out += "\n… cut at 48 KB: narrow it with path or fields";
     }
     co_return ok(std::format("{}\n{}{}", header, out, note));
