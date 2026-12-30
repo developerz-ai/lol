@@ -395,6 +395,15 @@ class TestBudget(unittest.TestCase):
                                "--max-cost", "0.35", "--try-cost", "0.1")
         self.assertEqual((code, len(caps)), (3, 3))
 
+    def test_two_runs_add_their_tries_to_one_file_but_not_at_once(self):
+        out = self.dir / "tries.jsonl"
+        for _ in range(2):  # an arm each, told apart by its label
+            self.main(lambda n: {"try": n, "cost_usd": 0.1, "void": False}, "--max-cost", "1")
+        self.assertEqual(len(out.read_text().splitlines()), 4)
+        with (early.harness.budget.result(out, new=False),
+              self.assertRaisesRegex(SystemExit, "another paid run holds tries.jsonl")):
+            self.main(lambda n: self.fail("a try was paid for"), "--max-cost", "1")
+
     def test_the_ledger_is_no_result_file(self):
         kept = self.ledger.read_bytes()
         with self.assertRaisesRegex(SystemExit, "is an eval budget ledger"):

@@ -353,8 +353,8 @@ def budgeted(args) -> int:
                           "tries is not known")
         return tally["spent"], f"{note}; about: lol estimates the call a try is ended in"
 
-    harness.budget.make(args.out)
-    with harness.budget.spending(args.budget, args.out, cost):
+    with (harness.budget.result(args.out, new=False),  # each row says its run and its label
+          harness.budget.spending(args.budget, args.out, cost)):
         return run_tries(args, task, run_id, tally)
 
 

@@ -3,8 +3,8 @@
 evals/results/budget.jsonl, one JSON object per line, append-only:
   {"t": "allocate", "pool": "m7", "usd": 20, "plan": "2026/12/18/101", "at": "2026-12-18"}
   {"t": "allocate", "pool": "month", "usd": 10, "per_run": 2, "plan": "…", "at": "…"}
-  {"t": "spend", "pool": "m7", "usd": null, "run": "evals/results/….jsonl", "id": "1f0c9a2e", "at": "…"}
-  {"t": "spend", "pool": "m7", "usd": 1.234, "run": "evals/results/….jsonl", "id": "1f0c9a2e", "at": "…"}
+  {"t": "spend", "pool": "m7", "usd": null, "run": "evals/results/….jsonl", "id": "1f0c9a2e…", "at": "…"}
+  {"t": "spend", "pool": "m7", "usd": 1.234, "run": "evals/results/….jsonl", "id": "1f0c9a2e…", "at": "…"}
 
 A paid run names its pool (`--budget m7`). Before it starts, the ledger gives what is left of
 that pool and the run takes that as its --max-cost (or its own --max-cost when that is lower); a
@@ -29,7 +29,8 @@ plan's pool is counted by itself: its money is set aside beside the month's.
 A paid run holds the ledger (`hold`, an exclusive flock on the file) from its check to its record:
 two runs that both read $5 left would each get a $5 cap, so a second run in this checkout refuses
 while one is on. Another checkout has a ledger of its own, and knows of this one's runs once their
-rows are merged.
+rows are merged. The file a paid run's rows go to is held the same way (`result`), also without a
+pool.
 """
 
 from __future__ import annotations
@@ -51,6 +52,7 @@ import urllib.request
 import uuid
 from collections.abc import Callable, Iterator
 from pathlib import Path
+from typing import IO
 
 ROOT = Path(__file__).resolve().parent.parent
 LEDGER = ROOT / "evals" / "results" / "budget.jsonl"
@@ -58,6 +60,7 @@ KINDS = ("allocate", "spend")
 MODELS = "https://openrouter.ai/api/v1/models"
 MONTH = "month"  # the allocation every month's pool draws on
 A_MONTH = re.compile(r"\d{4}-\d{2}")
+ONE_ROW = threading.Lock()  # a run's threads append one at a time; other runs are kept out by `_alone`
 
 
 class BudgetError(Exception):
@@ -174,12 +177,16 @@ def hold(path: Path | None = None) -> Iterator[None]:
         yield  # no ledger, no pool: check refuses the run
         return
     with lock:
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            raise BudgetError(f"another paid run holds {path.name}: one budgeted run at a time, "
-                              "so two never share what is left") from None
+        _alone(lock, "one budgeted run at a time, so two never share what is left")
         yield
+
+
+def _alone(file: IO, why: str) -> None:
+    """Holds an open file until it is closed, by the kernel if the process dies."""
+    try:
+        fcntl.flock(file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        raise BudgetError(f"another paid run holds {Path(file.name).name}: {why}") from None
 
 
 def check(pool: str, asked: float | None, path: Path | None = None) -> float:
@@ -341,20 +348,45 @@ def cost_nothing(error: Exception) -> bool:
     return isinstance(error, urllib.error.URLError)
 
 
-def make(path: Path) -> None:
-    """The file the results go to, before anything is paid for: one nobody can write refuses the run."""
+def taken(path: Path) -> BudgetError:
+    return BudgetError(f"{path} is there: a result is never written over, name another --out")
+
+
+def _open(path: Path, how: str) -> IO:
     try:
-        path.open("a").close()
+        return path.open(how)
+    except FileExistsError:
+        raise taken(path) from None
     except OSError as e:
         raise BudgetError(f"{path} cannot be written: {e}") from e
 
 
+@contextlib.contextmanager
+def result(path: Path, new: bool) -> Iterator[None]:
+    """The file a paid run's rows go to, opened before anything is paid for and held until the block
+    exits: a second run onto it is refused, or both pay for one result. `new`: no row may be there, as
+    the rows do not say which run they are of. Else they go behind those of earlier runs."""
+    with _open(path, "a") as file:
+        _alone(file, "one run at a time writes a result, name another --out")
+        # Behind the lock, or another run ends in between. An empty one is of a run that was refused; it
+        # is never deleted: a run that has it open would write into a file that has no name any more.
+        if new and os.fstat(file.fileno()).st_size:
+            raise taken(path)
+        yield
+
+
+def write_report(path: Path, text: str) -> None:
+    """The report, never over one that is there: its verdict is written by hand."""
+    with _open(path, "x") as file:
+        file.write(text)
+
+
 def append(path: Path, row: dict) -> None:
-    """One row more, in one write behind whatever is there by then: no other writer's row is lost or
-    mixed with it. One that is cut short (a full disk) is taken back, or nothing could be read; only
-    a SIGKILL in the middle of the write leaves half a row, which `read` then names."""
+    """One row more, in one write behind whatever is there by then. One that is cut short (a full disk)
+    is taken back before another thread writes, or nothing could be read; only a SIGKILL in the middle
+    of the write leaves half a row, which `read` then names."""
     try:
-        with path.open("a+b", buffering=0) as f:
+        with ONE_ROW, path.open("a+b", buffering=0) as f:
             f.seek(max(0, f.seek(0, os.SEEK_END) - 1))
             joined = f.read(1) not in (b"", b"\n")  # someone's last line has no end of its own
             line = b"\n" * joined + json.dumps(row).encode() + b"\n"
@@ -372,15 +404,24 @@ def append(path: Path, row: dict) -> None:
         raise BudgetError(f"{path.name}: a row could not be written: {e}") from e
 
 
+def _new_id(path: Path) -> str:
+    """One that no row of the ledger has: two runs with one id would count as one."""
+    taken = {row.get("id") for row in read(path)}
+    while (run_id := uuid.uuid4().hex) in taken:
+        pass
+    return run_id
+
+
 def record(pool: str, usd: float | None, run: str, path: Path | None = None, run_id: str = "",
            note: str = "") -> dict:
     """Appends a spend (None: not measured); with the id of an earlier one, what counts for it now."""
+    path = path or LEDGER
     row = {"t": "spend", "pool": pool, "usd": None if usd is None else round(usd, 6), "run": run,
-           "id": run_id or uuid.uuid4().hex[:8],
+           "id": run_id or _new_id(path),
            "at": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")}
     if note:
         row["note"] = note
-    append(path or LEDGER, row)
+    append(path, row)
     return row
 
 

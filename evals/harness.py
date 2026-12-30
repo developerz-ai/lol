@@ -1965,9 +1965,9 @@ def main(argv: list[str]) -> int:
             if args.out:
                 budget.refuse_ledger(Path(args.out))
             text = report(read_rows(args.results))
-            if args.out:
-                Path(args.out).write_text(text)
             sys.stdout.write(text)
+            if args.out:
+                budget.write_report(Path(args.out), text)
             return 0
         tasks = load_tasks(Path(args.tasks_dir).resolve(), task_list(args.tasks))
         if not (math.isfinite(args.timeout) and args.timeout > 0):
@@ -2009,7 +2009,7 @@ def main(argv: list[str]) -> int:
             agent = make_agent(args.agent, args.model, home)
             spend = Spend(cap, args.billing, home)
             out.parent.mkdir(parents=True, exist_ok=True)
-            budget.make(out)
+            stack.enter_context(budget.result(out, new=False))  # the tasks left go to the same file
             stack.enter_context(budget.spending(args.budget, out, spend.cost))
             for task in tasks:
                 for k in range(1, args.k + 1):

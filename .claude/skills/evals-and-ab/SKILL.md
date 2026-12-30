@@ -33,6 +33,6 @@ The harness's own tests are free and run in the gate's `bench` stage: `python3 -
      - tools: leave `--billing` out (`openrouter` is all it takes): it counts what each reply says it cost.
      - judge, early: they have no `--billing` and count their own calls.
 3. **An A/B changes one thing.** Same tasks, model, caps and tries on both arms; the result names the commit of each arm.
-4. **Results are committed:** `evals/results/<date>-<suite>-<what>.jsonl` (raw) and `.md` (the report: arms, n, pass rate, cost, steps, the verdict in one line), in one PR with the run's row in the ledger. A report without its raw file is not evidence.
+4. **Results are committed:** `evals/results/<date>-<suite>-<what>.jsonl` (raw) and `.md` (the report: arms, n, pass rate, cost, steps, the verdict in one line), in one PR with the run's row in the ledger. A report without its raw file is not evidence. No run writes over a result: tools, judge and `report` refuse an `--out` that is there (the empty `.jsonl` of a run that was refused can be used again). The tasks and early add their rows to it (the tasks left, the other arm), one run at a time.
 5. **No claim without a result.** README, the guide and PR bodies cite the `evals/results/` file for any "better", "cheaper" or "faster".
 6. Never put a key, a private repo or a person in a task, a fixture or a result: the repo is public.

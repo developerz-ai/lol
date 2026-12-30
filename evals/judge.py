@@ -1752,6 +1752,7 @@ class Spend:
         self._held = 0
         self._closed = False  # the run is over
         self.refused = 0
+        self.calls = 0  # that went through: answered, or lost on the way
         self.unknown = 0  # calls whose cost was not reported: counted at their hold
         self._broken = False  # one cost more than its hold: no bound holds any more
         self._cv = threading.Condition()
@@ -1787,9 +1788,16 @@ class Spend:
             self._held += need
             return need
 
+    def release(self, held: int) -> None:
+        """The call was turned away, or never sent: as if there had been none."""
+        with self._cv:
+            self._held -= held
+            self._cv.notify_all()
+
     def settle(self, held: int, cost: float | None) -> None:
         with self._cv:
             self._held -= held
+            self.calls += 1
             known = cost is not None and math.isfinite(cost) and cost >= 0
             paid = math.ceil(cost * NANO) if known else held  # unknown: the most it can have been
             self._spent += paid
@@ -1962,7 +1970,7 @@ def openrouter_judge(model: str, key: str, spend: Spend, price: Prices):
         request = urllib.request.Request(
             ENDPOINT, data,
             {"Authorization": f"Bearer {key}", "Content-Type": "application/json"})
-        out, cost = b"", None
+        out, cost, nothing = b"", None, False
         try:
             with OPENER.open(request, timeout=120) as up:
                 for line in up:
@@ -1974,9 +1982,12 @@ def openrouter_judge(model: str, key: str, spend: Spend, price: Prices):
         except (OSError, http.client.HTTPException, ValueError) as e:  # also a reset in mid-reply
             print(f"judge call failed: {type(e).__name__} {getattr(e, 'code', '')}",
                   file=sys.stderr, flush=True)
-            out, cost = b"", 0.0 if budget.cost_nothing(e) else cost
+            out, nothing = b"", budget.cost_nothing(e)
         finally:
-            spend.settle(held, cost)
+            if nothing:
+                spend.release(held)
+            else:
+                spend.settle(held, cost)
         return out
     return answer
 
@@ -2312,7 +2323,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--k", type=int, default=1, help="runs per case")
     parser.add_argument("--cases", help="comma-separated case names")
     parser.add_argument("--jobs", type=int, default=4, help="cases run side by side")
-    parser.add_argument("--out", help="also write one JSON line per run here")
+    parser.add_argument("--out", help="also write one JSON line per run here, a new file")
     args = parser.parse_args(argv)
     try:
         if args.k < 1 or args.jobs < 1:
@@ -2345,16 +2356,23 @@ def paid_run(lol: str, cases: list[Case], args: argparse.Namespace, cap: float) 
         return most, ("at most: a call of unknown cost, or still in flight at the end, counts at the "
                       "most it can cost" if spend.unknown or most > spend.spent else "")
 
+    rows, one = [], threading.Lock()
+
     def save(r: Result) -> None:
-        if args.out:
-            budget.append(Path(args.out), {
+        if not args.out:
+            return
+        with one:
+            rows.append({
                 "case": r.case.name, "true": r.case.true, "verdict": r.verdict, "right": r.right,
                 "blamed": r.blamed, "work": r.work, "gaps": r.gaps, "skipped": r.skipped,
                 "model": args.model})
+            if r.verdict is None and not spend.calls:
+                return  # nothing is paid for: a refused key's rows would keep the next run out
+            while rows:
+                budget.append(Path(args.out), rows.pop(0))
 
-    if args.out:
-        budget.make(Path(args.out))
-    with budget.spending(args.budget, args.out and Path(args.out), cost):
+    with (budget.result(Path(args.out), new=True) if args.out else contextlib.nullcontext(),
+          budget.spending(args.budget, args.out and Path(args.out), cost)):
         results = run_all(lol, cases, openrouter_judge(args.model, key, spend, price), args.k,
                           args.jobs, stop=spend.exhausted, save=save)
     with tempfile.TemporaryDirectory(prefix="lol-judge-version-") as home:

@@ -22,6 +22,7 @@ import textwrap
 import threading
 import time
 import unittest
+import uuid
 from pathlib import Path
 from unittest import mock
 
@@ -351,10 +352,11 @@ class TestBudget(Base):
     def test_every_result_on_record_stands_in_the_ledger(self):
         # A run that spent and wrote no row leaves the month's total short, and the cap never bites.
         # Only `run` counts: a note that names a file may say that its cost is not in the row.
+        # An empty file holds no result: a run that was refused left it for the next one.
         results = harness.ROOT / "evals/results"
         paid = {r["run"] for r in budget.read(results / "budget.jsonl") if r["t"] == "spend"}
         missing = {f"evals/results/{f.name}" for f in results.glob("*.jsonl")
-                   if f.name != "budget.jsonl"} - paid
+                   if f.name != "budget.jsonl" and f.stat().st_size} - paid
         self.assertEqual(missing, set(), "each needs a spend row in evals/results/budget.jsonl whose "
                                          "`run` is this file (usd null when nobody measured it)")
 
@@ -367,7 +369,10 @@ class TestBudget(Base):
         os.link(self.ledger, there / "hard.jsonl")
         other = there / "budget.jsonl"  # another checkout's: this one's runs never hold it
         other.write_text(self.ledger.read_text())
-        return {"itself": self.ledger, "relative": Path(os.path.relpath(self.ledger)),
+        (there / "new").mkdir()
+        (there / "dangling.jsonl").symlink_to(there / "new/budget.jsonl")  # opening it would make one
+        return {"a link to one that is not there yet": there / "dangling.jsonl",
+                "itself": self.ledger, "relative": Path(os.path.relpath(self.ledger)),
                 "a symlink": there / "link.jsonl", "through a directory": there / "dir/budget.jsonl",
                 "a hard link": there / "hard.jsonl", "another checkout's": other}
 
@@ -382,6 +387,7 @@ class TestBudget(Base):
                         self.fail("the run began")
                 self.assertEqual(said.getvalue(), "", "refused before the budget is approved")
         self.assertEqual(self.ledger.read_bytes(), kept)
+        self.assertFalse((self.fx.tmp / "there/new/budget.jsonl").exists())
 
     def test_the_task_suite_and_its_report_refuse_the_ledger_as_their_output(self):
         self.allocate()
@@ -497,6 +503,100 @@ class TestBudget(Base):
                   budget.spending("m7", self.fx.tmp / "a.jsonl", lambda: (0.5, ""))):
                 self.fail("a run that is on no record began")
         self.assertEqual(self.ledger.read_text(), text)
+
+    def test_a_row_cut_short_is_taken_back_before_another_thread_writes(self):
+        # The other one's row stood behind the half one, so that could not go any more.
+        rows = self.fx.tmp / "rows.jsonl"
+        other = threading.Thread(target=lambda: budget.append(rows, {"n": 2}), daemon=True)
+
+        class HalfOfIt(io.FileIO):
+            def write(self, line):
+                written = super().write(line[:len(line) // 2])
+                other.start()
+                other.join(0.5)  # time enough, if nothing holds it back
+                return written
+
+        path = mock.Mock(open=lambda *_, **__: HalfOfIt(rows, "a+"))
+        path.name = rows.name
+        with self.assertRaisesRegex(budget.BudgetError, "could not be written"):
+            budget.append(path, {"n": 1, "said": "a long one"})
+        other.join(10)
+        self.assertEqual([json.loads(row) for row in rows.read_text().splitlines()], [{"n": 2}])
+
+    def test_two_runs_never_share_an_id(self):
+        # Their rows would be one spend: the last one's cost, and the other's offered once more.
+        self.allocate()
+        one, near, far = (uuid.UUID(f"aaaaaaaa-{n}-4000-8000-000000000000") for n in ("0001", "0002", "0003"))
+        with mock.patch.object(budget.uuid, "uuid4", side_effect=[one, one, near, far]):
+            for usd in (0.5, 0.25, 0.75):
+                budget.record("m7", usd, "r1")
+        self.assertEqual(self.spends(), [0.5, 0.25, 0.75])
+
+    def test_one_run_at_a_time_writes_a_result(self):
+        rows = self.fx.tmp / "rows.jsonl"
+        for new in (True, False):
+            with self.subTest(new=new), budget.result(self.fx.tmp / f"{new}.jsonl", new=new):
+                with (self.assertRaisesRegex(budget.BudgetError, "another paid run holds"),
+                      budget.result(self.fx.tmp / f"{new}.jsonl", new=False)):
+                    self.fail("two at once")
+        for _ in range(2):  # one after the other: the second adds to it
+            with budget.result(rows, new=False):
+                budget.append(rows, {"n": 1})
+        self.assertEqual(len(rows.read_text().splitlines()), 2)
+        with (self.assertRaisesRegex(budget.BudgetError, "never written over"),
+              budget.result(rows, new=True)):
+            self.fail("over what is there")
+
+    def test_a_result_is_new_while_no_row_is_in_it(self):
+        # Made before the first call: a run that was refused then left it empty, and the next one on it
+        # was told that a result is there.
+        rows, flock = self.fx.tmp / "rows.jsonl", budget.fcntl.flock
+        for _ in range(2):
+            with budget.result(rows, new=True):
+                self.assertEqual(rows.read_bytes(), b"")
+
+        def after_another_run(file, how):  # which ended between the open and the lock
+            rows.write_text('{"n": 1}\n')
+            flock(file, how)
+
+        with (mock.patch.object(budget.fcntl, "flock", after_another_run),
+              self.assertRaisesRegex(budget.BudgetError, "never written over"),
+              budget.result(rows, new=True)):
+            self.fail("over the other run's rows")
+        self.assertEqual(rows.read_text(), '{"n": 1}\n')
+
+    def test_a_task_run_onto_a_result_another_one_writes_is_refused(self):
+        # Without --budget nothing kept them apart, and each task stood there twice.
+        self.allocate()
+        lol, caps = self.fake_lol_with_ledger(0.3)
+        out = self.fx.tmp / "rows.jsonl"
+        for argv in ((), ("--budget", "m7")):
+            with (self.subTest(argv), budget.result(out, new=False),
+                  contextlib.redirect_stderr(io.StringIO()) as err):
+                os.environ.update({KEY_VAR: KEY, "LOL_BIN": lol})
+                with contextlib.redirect_stdout(io.StringIO()):
+                    self.assertEqual(harness.main([
+                        "run", "lol", "--max-cost", "1", "--billing", "ledger", "--nudges", "0", *argv,
+                        "--tasks-dir", str(self.fx.tasks), "--workdir", str(self.fx.tmp / "w"),
+                        "--cache", str(self.fx.work / "shared"), "--out", str(out)]), 1)
+                self.assertIn("another paid run holds rows.jsonl", err.getvalue())
+        self.assertFalse(caps.exists(), "a refused run called a model")
+        self.assertEqual((out.read_text(), self.spends()), ("", []))
+
+    def test_a_report_is_never_written_over(self):
+        # Its verdict is written by hand, and a slip can name the paid rows themselves.
+        rows = self.fx.tmp / "rows.jsonl"
+        rows.write_text(json.dumps({"task": "t", "kind": "bugfix", "agent": "lol", "model": "m", "run": 1,
+                                    "pass": True, "score": 1.0, "human_messages": 0, "tokens_in": 1,
+                                    "tokens_out": 1, "cache_read": 0, "cost_usd": 0.1, "wall_s": 1.0}) + "\n")
+        kept, report = rows.read_bytes(), self.fx.tmp / "r.md"
+        for out, code in ((report, 0), (report, 1), (rows, 1)):
+            with (self.subTest((out.name, code)), contextlib.redirect_stderr(io.StringIO()) as err,
+                  contextlib.redirect_stdout(io.StringIO()) as said):
+                self.assertEqual(harness.main(["report", str(rows), "--out", str(out)]), code)
+                self.assertIn("| lol (m) | 1/1 |", said.getvalue())
+                self.assertEqual("never written over" in err.getvalue(), code == 1)
+        self.assertEqual(rows.read_bytes(), kept)
 
     def fake_lol_with_ledger(self, cost: float):
         """A lol that writes its calls into the ledger of the HOME it was given."""

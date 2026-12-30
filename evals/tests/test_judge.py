@@ -761,6 +761,7 @@ class SpendTest(unittest.TestCase):
                           contextlib.redirect_stderr(io.StringIO())):
                         judge.openrouter_judge("m", "k", spend, PRICE)(judge.CASES[0], {"messages": []})
                     self.assertEqual((spend.spent == 0, spend.unknown), (free, 0 if free else 1))
+                    self.assertEqual(spend.close() == 0, free, "what the ledger gets")
 
     def test_a_failed_judge_call_never_prints_the_key(self):
         key = "sk-or-" + "test" * 8  # built here: no key-shaped literal in the tree
@@ -1256,6 +1257,38 @@ class UsageTest(unittest.TestCase):
                 self.run_main("--lol", "/bin/true", "--max-cost", "1", "--cases", "fix", "--k", "2",
                               "--jobs", "1", "--out", str(out), env={"OPENROUTER_API_KEY": "k"})
             self.assertEqual([json.loads(l)["verdict"] for l in out.read_text().splitlines()], ["met"])
+
+    def test_verdicts_never_go_into_a_result_that_is_there(self):
+        # A row does not say which run it is of: two runs in one file read like one of twice the size.
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "r.jsonl"
+            out.write_text('{"case": "of last month"}\n')
+            code, said, rows = self.budgeted({"choices": []}, "--out", str(out))
+            self.assertEqual((code, self.calls, rows), (64, 0, []), said)
+            self.assertIn("never written over", said)
+            self.assertEqual(out.read_text(), '{"case": "of last month"}\n')
+
+    def test_a_run_nobody_answered_can_be_started_again(self):
+        # A refused key gave a file of "no verdict" rows: with the key mended, the suite said that a
+        # result is there. Once a call went through, those before it are results like the others.
+        def run_case(lol, case, slot, provider, *_):
+            answered = provider._judge(case, {"messages": []})
+            return judge.Result(case, "met" if answered else None, [], False)
+
+        down, paid = FREE[0], {"choices": [], "usage": {"cost": 0.001}}
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "r.jsonl"
+            for cap, replies, want in (("1", (down, down), []), ("0.001", (), []),  # less than one call
+                                       ("1", (down, paid), [None, "met"]), ("1", (), [None, "met"])):
+                with (self.subTest((cap, want)), mock.patch.object(judge, "run_case", run_case),
+                      mock.patch.object(judge, "fetch_prices", return_value=PRICE),
+                      mock.patch.object(judge.OPENER, "open", side_effect=[
+                          sse_lines(r) if r is paid else r for r in replies])):
+                    code, err = self.run_main("--lol", "/bin/true", "--max-cost", cap, "--cases", "fix",
+                                              "--k", "2", "--jobs", "1", "--out", str(out),
+                                              env={"OPENROUTER_API_KEY": "k"})
+                self.assertEqual([json.loads(row)["verdict"] for row in out.read_text().splitlines()], want)
+            self.assertEqual((code, "never written over" in err), (64, True))
 
     def test_a_result_nobody_can_write_stops_the_run_before_it_pays(self):
         code, said, rows = self.budgeted({"choices": []}, "--out", "TMP/no/such/dir/r.jsonl")

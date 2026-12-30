@@ -479,12 +479,12 @@ def main(argv: list[str]) -> int:
         files = [Path(args.out), Path(args.out).with_suffix(".jsonl")] if args.out else []
         with contextlib.ExitStack() as stack:
             cap = stack.enter_context(harness.budget.capped(args.budget, args.max_cost, *files))
-            if there := [str(f) for f in files if f.exists()]:
-                raise EvalError(f"{', '.join(there)}: a result is never written over, name another --out")
+            if files and files[0].exists():  # written at the end: said before anything is paid for
+                raise harness.budget.taken(files[0])
             model = OpenRouter(args.model, surface)
             spend = harness.Spend(cap, args.billing)
             if files:
-                harness.budget.make(files[1])
+                stack.enter_context(harness.budget.result(files[1], new=True))
             stack.enter_context(harness.budget.spending(args.budget, files[-1] if files else None,
                                                         spend.cost))
 
@@ -495,9 +495,9 @@ def main(argv: list[str]) -> int:
             # cases would read like a score.
             rows = run(cases, model, args.k, spend, schemas_of(surface), save)
         text = report(rows, args.model)
-        if args.out:
-            Path(args.out).write_text(text)
         sys.stdout.write(text)
+        if files:
+            harness.budget.write_report(files[0], text)
         return 0
     except (EvalError, harness.budget.BudgetError) as e:
         print(f"evals tools: {e}", file=sys.stderr)
