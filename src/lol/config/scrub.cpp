@@ -7,6 +7,7 @@
 #include <deque>
 #include <limits>
 #include <map>
+#include <ranges>
 
 namespace lol::config {
 
@@ -594,6 +595,20 @@ std::string Scrubber::without(std::string_view text, const Found& found) {
     return out;
 }
 
+std::size_t Scrubber::Found::in_front(std::size_t cut) const {
+    for (const auto& span : std::views::reverse(spans)) {
+        cut = span.from < cut && span.end > cut ? span.from : cut;
+    }
+    return cut;
+}
+
+std::size_t Scrubber::Found::behind(std::size_t cut) const {
+    for (const auto& span : spans) {
+        cut = span.from < cut && span.end > cut ? span.end : cut;
+    }
+    return cut;
+}
+
 Scrubber::Around Scrubber::around(std::string_view text, std::size_t at) const {
     const auto reach = std::max(kLongestSecret, longest_);
     const auto from = at - std::min(at, reach);
@@ -614,27 +629,17 @@ std::size_t Scrubber::cut_before(std::string_view text, std::size_t at, bool mor
         cut = found.open ? std::min(cut, found.open_from) : cut;
         cut = found.pem_open ? std::min(cut, found.pem_from) : cut;
     }
-    for (const auto& span : found.spans) {
-        if (span.from < cut && span.end > cut) {
-            cut = span.from;
-        }
-    }
-    return from + cut;
+    return from + found.in_front(cut);
 }
 
 std::size_t Scrubber::cut_behind(std::string_view text, std::size_t at) const {
     while (at < text.size()) {
         const auto [from, to, found] = around(text, at);
-        const auto through = std::ranges::find_if(found.spans, [cut = at - from](const Span& span) {
-            return span.from < cut && span.end > cut;
-        });
-        if (through == found.spans.end()) {
-            break;
+        const auto cut = from + found.behind(at - from);
+        if (cut == at || cut < to) {
+            return cut;
         }
-        at = from + through->end;
-        if (at < to) {
-            break; // spans are merged: nothing goes through its end
-        }
+        at = cut; // that one may go on behind what was searched
     }
     return at;
 }
@@ -793,19 +798,11 @@ std::string ScrubStream::drain(bool final) {
         // A literal or shape prefix may be cut in half at the end of the chunk; a complete span
         // is never cut in half.
         const auto hold = scrubber_->longest_pattern() - 1;
-        const auto settle = [&](std::size_t cut) {
-            for (const auto& span : found.spans) {
-                if (span.from < cut && span.end > cut) {
-                    return span.from;
-                }
-            }
-            return cut;
-        };
         std::size_t cut = pending_.size() > hold ? pending_.size() - hold : 0;
         if (found.open) {
             cut = std::min(cut, found.open_from);
         }
-        cut = settle(character_start(pending_, cut));
+        cut = found.in_front(character_start(pending_, cut));
         // Only an unfinished key shape holds without bound; a held literal is at most `hold`, and
         // a complete span crossing the cut is at most its own length.
         if (found.open && pending_.size() - cut > std::max(kMaxHold, hold)) {
@@ -819,7 +816,7 @@ std::string ScrubStream::drain(bool final) {
                 return out;
             }
             // Not (yet) a key: let it go, but never the last `hold` bytes.
-            cut = settle(character_start(pending_, pending_.size() - hold));
+            cut = found.in_front(character_start(pending_, pending_.size() - hold));
         }
         emit(cut, out);
         return out;

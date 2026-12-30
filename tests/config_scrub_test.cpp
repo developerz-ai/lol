@@ -306,6 +306,30 @@ TEST_CASE("cut: no cut goes through a signed parameter, nor between its name and
     cut_everywhere(text, text.find("&X-Amz"), text.find(value) + value.size(), nullptr);
 }
 
+TEST_CASE("cut: no cut goes through a key that ends inside a signed parameter's name",
+          "[config][scrub]") {
+    // Failure first: a cut in the value went back to the parameter, so into the key, and one in the
+    // key went behind it, so into the name. A stream let the first part of the key out.
+    const std::vector<std::string> secrets{"correct-horse&X-Amz-Sig"};
+    const Scrubber known{secrets};
+    const auto secret = std::format("{}nature={}", secrets.front(), std::string(64, 'a'));
+    const auto text = std::format("GET https://b.example/x?e=60{}&y=1 200", secret);
+    cut_everywhere(text, text.find(secret), text.find(secret) + secret.size(), &known);
+
+    const auto longer = text + std::string(200, '.');
+    for (std::size_t size = 1; size <= longer.size(); ++size) {
+        CAPTURE(size);
+        ScrubStream stream{known};
+        std::string out;
+        for (std::size_t at = 0; at < longer.size(); at += size) {
+            out += stream.push(std::string_view(longer).substr(at, size));
+        }
+        out += stream.finish();
+        CHECK_FALSE(out.contains("horse"));
+        CHECK_FALSE(out.contains("aaaa"));
+    }
+}
+
 TEST_CASE("cut: no cut goes through a private key, however a text quotes it", "[config][scrub]") {
     const auto within = [](const std::string& key) {
         const auto text = std::format("cat key.pem\n{}\nDone.\nAll is well.\n", key);

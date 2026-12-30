@@ -72,6 +72,23 @@ TEST_CASE("app: a stored message holds no configured key and still parses", "[ap
     CHECK(std::get<provider::ToolResult>(back->parts[3]).content == "env: «redacted»");
 }
 
+TEST_CASE("app: a key of digits alone goes where a call has it as a number, too", "[app]") {
+    // Failure first: only strings were looked at.
+    const config::Scrubber secrets{std::vector<std::string>{"4929123412341234"}};
+    provider::Message m;
+    m.role = provider::Role::assistant;
+    m.parts.emplace_back(
+        provider::ToolCall{.id = "t1",
+                           .name = "web",
+                           .args = {{"pin", 4929123412341234}, {"list", {4929123412341234U, 7}}},
+                           .raw_args = R"({"pin":4929123412341234,"list":[4929123412341234,7]})"});
+    const auto stored = boost::json::serialize(provider::to_json(scrub_message(m, secrets)));
+    CHECK_FALSE(stored.contains("4929"));
+    const auto back = provider::parse_message(stored);
+    REQUIRE(back.has_value());
+    CHECK(std::get<provider::ToolCall>(back->parts.at(0)).args.at("list").at(1) == 7);
+}
+
 TEST_CASE("app: no observer sees a key, not even one split across text deltas", "[app]") {
     const auto secrets = scrubber();
     const std::string key{kKey};

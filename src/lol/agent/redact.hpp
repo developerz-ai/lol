@@ -13,9 +13,10 @@ namespace lol::agent {
 // Takes the keys out of one text.
 using Scrub = std::function<std::string(std::string_view)>;
 
-// Scrubs every string inside a JSON value, object keys included (tool args can carry a pasted
-// key anywhere, e.g. {"sk-…": true}). Two keys that scrub to the same text both survive: the
-// later one gets a `#2`, `#3`, … suffix, so no value is dropped.
+// Scrubs every string and whole number inside a JSON value, object keys included (tool args can
+// carry a pasted key anywhere, e.g. {"sk-…": true}, and a key may be digits alone). Two keys that
+// scrub to the same text both survive: the later one gets a `#2`, `#3`, … suffix, so no value is
+// dropped.
 [[nodiscard]] boost::json::value scrub_json(const boost::json::value& v, const Scrub& scrub);
 
 // A call's arguments, parsed and raw, without keys.

@@ -1867,8 +1867,8 @@ TEST_CASE("loop: a spill preview full of short keys is no longer than its room",
     const std::string tool = GENERATE("read", "bash");
     Rig rig;
     std::string big = "exit=0 (1 ms)\n";
-    while (big.size() < 2 * lol::tools::kStepCapBytes) {
-        big += "abcd1234 abcd1234 abcd1234 abcd1234 abcd1234\n";
+    for (int line = 2; big.size() < 2 * lol::tools::kStepCapBytes; ++line) {
+        big += std::format("{} abcd1234 abcd1234 abcd1234 abcd1234 abcd1234\n", line);
     }
     rig.tools.add(tool, [&](const auto& c, const auto&) { return ok(c, big); }, true);
     rig.provider.push(calls({call("r", tool, {{"path", "a"}, {"command", "x"}})}));
@@ -1895,6 +1895,11 @@ TEST_CASE("loop: a spill preview full of short keys is no longer than its room",
     CHECK_FALSE(shown.contains("abcd1234"));
     const auto notice = shown.substr(shown.find("[… output saved: "));
     CHECK(shown.size() - notice.substr(0, notice.find(']') + 1).size() <= kSpillPreview + 2);
+    // The next page starts at the first line that is not whole above, not where the raw text broke.
+    const auto head = shown.substr(0, shown.find("[… output saved: "));
+    const auto whole = std::ranges::count(head.substr(0, head.rfind('\n')), '\n');
+    CHECK(notice.contains(std::format("\"offset\": {}}}", whole + 1)));
+    CHECK_FALSE(head.contains(std::format("\n{} «redacted»", whole + 2)));
 }
 
 TEST_CASE("loop: a spill preview keeps its end behind the header of a private key",

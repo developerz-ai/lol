@@ -314,7 +314,9 @@ std::string deliver(Wire& w, std::string_view text) {
     return {};
 }
 
-// The browser's own output, kept to its last bytes: why it ended, when it ends early.
+// The browser's own output, kept to its last bytes: why it ended, when it ends early. Far more of
+// them than are shown: a key may come in two reads, and what is left of one that lost its start
+// here is known to nobody, but too far from the end to be shown.
 asio::awaitable<void> listen(asio::readable_pipe pipe, std::shared_ptr<Wire> w) {
     std::array<char, 4096> chunk{};
     for (;;) {
@@ -323,8 +325,9 @@ asio::awaitable<void> listen(asio::readable_pipe pipe, std::shared_ptr<Wire> w) 
         auto& [ec, n] = awaited;
         const std::scoped_lock lock(w->mutex);
         w->said.append(chunk.data(), n);
-        if (w->said.size() > 2 * kMaxSaid) {
-            w->said = std::string(config::last_bytes(w->said, kMaxSaid, w->known));
+        constexpr auto kKept = kMaxSaid + config::kLongestSecret;
+        if (w->said.size() > 2 * kKept) {
+            w->said.erase(0, w->said.size() - kKept);
         }
         if (ec) {
             (void)w->said_all.try_send(boost::system::error_code{});

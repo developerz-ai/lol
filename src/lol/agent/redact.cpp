@@ -36,10 +36,14 @@ json::value scrub_json(const json::value& v, const Scrub& scrub) {
         }
         return out;
     }
+    case json::kind::int64:
+    case json::kind::uint64: { // a key may be digits alone
+        const auto text = json::serialize(v);
+        const auto clean = scrub(text);
+        return clean == text ? v : json::value(clean);
+    }
     case json::kind::null:
     case json::kind::bool_:
-    case json::kind::int64:
-    case json::kind::uint64:
     case json::kind::double_:
         return v;
     }

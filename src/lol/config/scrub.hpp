@@ -105,6 +105,11 @@ public:
         bool pem_open = false;     // a PEM private key body runs past the end ...
         std::size_t pem_from = 0;  // ... from its header here
         std::vector<Span> named;   // headers with no key behind them; find() has none
+
+        // `cut`, or where the first of the spans starts that it would go through, and the last one
+        // ends. One may start inside the one before it: a key that ends in a parameter's name.
+        [[nodiscard]] std::size_t in_front(std::size_t cut) const;
+        [[nodiscard]] std::size_t behind(std::size_t cut) const;
     };
 
     // The secret spans in `text`. `before` is the byte preceding it (a stream's last emitted

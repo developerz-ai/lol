@@ -475,35 +475,67 @@ TEST_CASE("cut: what a page in the browser says", "[tools][web][look][cut]") {
     }
 }
 
+namespace {
+
+// What `web` says of a page whose browser is a script that ends without a word to lol.
+std::string last_words(Rig& rig, std::string_view script, bool look) {
+    const auto exe =
+        lol::test::put(rig.h.dir, "chromium", std::format("#!/bin/sh\n{}\nexit 1\n", script));
+    std::filesystem::permissions(exe, std::filesystem::perms::owner_all);
+    const lol::test::ScopedEnv env{{"PATH", rig.h.dir.path().c_str()}};
+    lol::test::ScriptedHttp http;
+    http.on("https://app.example/",
+            lol::test::response(403, lol::test::web_fixture("blocked_cf.html")));
+    rig.h.services.http = &http;
+    const auto tool = web::web_tool_on(
+        std::make_shared<web::FetchState>(web::FetchLimits{.browser = [exe] { return exe; }}));
+    json::object args{{"urls", {"https://app.example/"}}};
+    if (look) {
+        args["look"] = "desktop";
+    }
+    auto said = rig.h.call(tool, std::move(args)).content;
+    CHECK(said.contains("chrome: exited before it opened a page: "));
+    return said;
+}
+
+} // namespace
+
 TEST_CASE("cut: the last words of a browser that does not start", "[tools][web][look][cut]") {
     // Failure first: a page's look and a fetch each start one, and knew the shapes of keys alone.
     const bool look = GENERATE(true, false);
-    const auto size = GENERATE(900UZ, 3000UZ); // read at once, or shortened on the way in, too
     for (const auto at : offsets()) {
-        CAPTURE(look, size, at);
+        CAPTURE(look, at);
         Rig rig;
-        const auto exe = lol::test::put(rig.h.dir,
-                                        "chromium",
-                                        std::format("#!/bin/sh\necho '{}{}' >&2\nexit 1\n",
-                                                    keys_from(0, size),
-                                                    std::string(at, '.')));
-        std::filesystem::permissions(exe, std::filesystem::perms::owner_all);
-        const lol::test::ScopedEnv env{{"PATH", rig.h.dir.path().c_str()}};
-        lol::test::ScriptedHttp http;
-        http.on("https://app.example/",
-                lol::test::response(403, lol::test::web_fixture("blocked_cf.html")));
-        rig.h.services.http = &http;
-        const auto tool = web::web_tool_on(
-            std::make_shared<web::FetchState>(web::FetchLimits{.browser = [exe] { return exe; }}));
-        json::object args{{"urls", {"https://app.example/"}}};
-        if (look) {
-            args["look"] = "desktop";
-        }
-        const auto said = rig.h.call(tool, std::move(args)).content;
+        const auto said = last_words(
+            rig, std::format("echo '{}{}' >&2", keys_from(0, 900), std::string(at, '.')), look);
         INFO(said);
-        CHECK(said.contains("chrome: exited before it opened a page: "));
         CHECK_FALSE(holds_cut_key(said));
     }
+}
+
+TEST_CASE("cut: a key in the last words of a browser that comes in two reads",
+          "[tools][web][look][cut]") {
+    // Failure first: they were cut to what is shown after each read, so the start of the key was
+    // gone before its end was there, and nothing knew the rest of it any more.
+    const auto [key, before] = GENERATE(table<std::string, std::size_t>(
+        {{lol::test::pem_letters(2000), 0}, {private_key(), kHeader.size() + 1}}));
+    const auto more = GENERATE(0UZ, 40000UZ); // behind it: as much as is kept, and dropped
+    CAPTURE(before, more);
+    Rig rig;
+    rig.secrets.push_back(lol::test::pem_letters(2000));
+    rig.scrubber = lol::config::Scrubber{rig.secrets};
+    const auto half = before + 1300;
+    const auto said = last_words(rig,
+                                 std::format("printf '%s' '{}' >&2\n/bin/sleep 0.2\n"
+                                             "printf '%s\\n' '{}{} bye' >&2",
+                                             key.substr(0, half),
+                                             key.substr(half),
+                                             std::string(more, '.')),
+                                 false);
+    INFO(said);
+    CHECK(said.contains(" bye"));
+    CHECK_FALSE(lol::test::holds_part_of_pem(said));
+    CHECK_FALSE(said.contains(kBody.substr(20, 12)));
 }
 
 TEST_CASE("cut: a comment on a PR that is shown in part", "[tools][forge][cut]") {
