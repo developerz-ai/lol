@@ -1032,6 +1032,20 @@ class TestSession(unittest.TestCase):
 
 
 class TestCommittedTasks(unittest.TestCase):
+    @unittest.skipUnless(shutil.which("node"), "Node is needed for the markdownlint probe")
+    def test_markdownlint_probe_runs_under_the_evals_package_scope(self):
+        task = harness.load_tasks(harness.TASKS_DIR, ["26-markdownlint-cli-json-output"])[0]
+        help_check = next(check for check in task.checks if check.name == "help-lists-json")
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            (work / "package.json").write_text('{"bin": "cli.cjs"}')
+            (work / "cli.cjs").write_text("console.log('--json');\n")
+            result = subprocess.run(help_check.run, shell=True, cwd=work, text=True,
+                                    env={**os.environ, "EVAL_TASK_DIR": str(harness.TASKS_DIR / task.id)},
+                                    capture_output=True, timeout=10)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(result.stdout.strip(), "ok")
+
     def test_the_task_set_is_valid(self):
         tasks = harness.load_tasks(harness.TASKS_DIR)
         self.assertGreaterEqual(len(tasks), 26)

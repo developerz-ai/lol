@@ -1,14 +1,13 @@
 // Behaviour probes for "add a --json output mode" on markdownlint-cli.
-// Usage: node probe.cjs <issues|multiple|clean|output-file|help>, run in the repo; exit 0 = holds.
+// Usage: node probe.js <issues|multiple|clean|output-file|help>, run in the repo; exit 0 = holds.
 // The CLI is the package's own bin. Any JSON shape is accepted (an array of issues, an object
 // keyed by file, ...) on stdout or stderr: an issue is found when some object in the JSON holds
 // the rule id (e.g. "MD009", alone or in a list) and the line number, and the file name
 // appears in the output.
-'use strict';
-const {spawnSync} = require('child_process');
-const fs = require('fs');
-const os = require('os');
-const path = require('path');
+import {spawnSync} from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 
 function fail(msg, extra) {
   console.log(`FAIL: ${msg}`);
