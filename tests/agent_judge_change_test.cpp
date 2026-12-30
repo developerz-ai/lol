@@ -423,11 +423,47 @@ TEST_CASE("evidence: a long diff is cut through no key", "[agent][judge]") {
         const auto diff = run_co(
             [](Checkout& c) -> asio::awaitable<std::string> {
                 EvidenceCollector ev(c.shell, c.dir.path(), c.start);
-                co_return co_await ev.diff_of({"tests/test_a.py"}, without_fake_key);
+                co_return co_await ev.diff_of({"tests/test_a.py"}, fake_keys());
             },
             repo);
         CHECK(diff.contains("\n[cut]\n"));
         CHECK_FALSE(holds_part_of_key(diff));
+    }
+}
+
+TEST_CASE("evidence: a private key's header in one file's diff takes no other file with it",
+          "[agent][judge]") {
+    // Failure first: from the header on all was a key's, to the END line of another file or to the
+    // end of the diff.
+    Checkout repo;
+    const std::vector<std::string> files{"tests/test_a.py", "tests/test_b.py", "tests/test_c.py"};
+    for (const auto& file : files) {
+        repo.dir.write(file, "x = 1\n");
+    }
+    repo.sh("git add -A && git commit -qm tests");
+    repo.start = repo.sh("git rev-parse HEAD").substr(0, 40);
+    for (const std::size_t before_end : {100U, 2000U, 15'000U}) {
+        CAPTURE(before_end);
+        repo.dir.write(files[0],
+                       std::format("k = \"{}\"\nof_a = 2\n{}", kPemBegin, plain_lines(before_end)));
+        repo.dir.write(files[1], "of_b = 2\n");
+        // A key that the cut of its file's share falls into.
+        repo.dir.write(files[2],
+                       std::format("{}k = \"\"\"{}\n{}\"\"\"\nend = \"-----END OF IT-----\"\n",
+                                   plain_lines(5000),
+                                   kPemBegin,
+                                   pem_body(1700)));
+        const auto diff = run_co(
+            [](Checkout& c, std::vector<std::string> of) -> asio::awaitable<std::string> {
+                EvidenceCollector ev(c.shell, c.dir.path(), c.start);
+                co_return co_await ev.diff_of(std::move(of), fake_keys());
+            },
+            repo,
+            files);
+        CHECK(diff.contains("+of_a = 2\n"));
+        CHECK(diff.contains("+of_b = 2\n"));
+        CHECK(diff.contains("+LAST-LINE\n")); // of the third, in front of its key
+        CHECK_FALSE(holds_part_of_pem(diff));
     }
 }
 

@@ -118,7 +118,7 @@ TEST_CASE("elision: the line that stays of an output holds no part of a key", "[
         CAPTURE(at);
         auto h = rounds(12, "x");
         std::get<lol::provider::ToolResult>(h.edit(2).parts[0]).content = keys_from(at, 400);
-        REQUIRE(elide_old_tool_output(h, kElideAfterTurns, without_fake_key) == 2);
+        REQUIRE(elide_old_tool_output(h, kElideAfterTurns, fake_keys()) == 2);
         const auto& stub = std::get<lol::provider::ToolResult>(h[2].parts[0]).content;
         CHECK(stub.starts_with("[elided: bash "));
         CHECK_FALSE(holds_part_of_key(stub));
@@ -700,7 +700,7 @@ TEST_CASE("summary: what is cut to fit the compact model holds no part of a key"
                         "SUMMARISE",
                         8'000,
                         {},
-                        without_fake_key);
+                        fake_keys);
                     co_return co_await c.summarise(history, "sys", Pins{}, 0);
                 },
                 p,

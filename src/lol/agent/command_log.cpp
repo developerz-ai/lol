@@ -30,7 +30,7 @@ std::string_view head_of(std::string_view text, std::size_t max) {
 }
 
 std::string_view tail_of(std::string_view text, std::size_t max) {
-    auto tail = text.substr(text.size() - max);
+    auto tail = text.substr(text.size() - std::min(text.size(), max));
     if (const auto gap = tail.find_first_of(" \t\n"); gap < kWordMax) {
         return tail.substr(gap + 1);
     }
@@ -123,7 +123,8 @@ std::size_t command_max(std::string_view tool) {
     return tool.starts_with("bash") ? kCommandMax : kArgsMax; // also one without an exit code
 }
 
-std::string shown_call(std::string_view tool, const std::string& command) {
+std::string
+shown_call(std::string_view tool, const std::string& command, const config::Scrubber* known) {
     if (tool == "write" || tool == "edit") {
         boost::system::error_code ec;
         const auto args = boost::json::parse(command, ec);
@@ -131,13 +132,13 @@ std::string shown_call(std::string_view tool, const std::string& command) {
             ec || !args.is_object() ? nullptr : args.get_object().if_contains("path");
         const bool secret = of_env_file(tool, command);
         if (path != nullptr && path->is_string() && (command.size() > kArgsMax || secret)) {
-            return middle_cut(one_line(path->get_string()), kArgsMax);
+            return middle_cut(one_line(config::scrubbed(path->get_string(), known)), kArgsMax);
         }
         if (secret) { // under another name than `path`
             return "(a .env file: left out, it may hold secrets)";
         }
     }
-    return middle_cut(one_line(command), command_max(tool));
+    return middle_cut(one_line(config::scrubbed(command, known)), command_max(tool));
 }
 
 std::uint64_t facts_of(const std::vector<CommandRecord>& calls) {
@@ -148,23 +149,17 @@ std::uint64_t facts_of(const std::vector<CommandRecord>& calls) {
     return hash_of(facts);
 }
 
-std::string excerpt(std::string_view tool, std::string_view result, const Scrub& scrub) {
+std::string excerpt(std::string_view tool, std::string_view result, const config::Scrubber* known) {
     if (result.size() <= kExcerptMax) {
-        return scrubbed(scrub, result);
+        return config::scrubbed(result, known);
     }
     const bool end = tool == "bash" || tool == "task";
-    // Scrubbed before it is cut, but only as far as a key can reach into what is shown: a result
-    // may be hundreds of KB, and this runs at every call.
+    // More than is shown, so that a key at its edge reads as one that was taken out; but not all: a
+    // result may be hundreds of KB, and this runs at every call.
     constexpr auto kRead = kExcerptMax + config::kLongestSecret;
-    const auto part = end ? config::last_bytes(result, kRead, nullptr)
-                          : config::first_bytes(result, kRead, nullptr);
-    auto text = scrubbed(scrub, part);
-    if (text.size() <= kExcerptMax) { // so much of it was keys that both ends of it are shown
-        text = scrubbed(scrub, result);
-    }
-    if (text.size() <= kExcerptMax) {
-        return text;
-    }
+    const auto text = config::scrubbed(end ? config::last_bytes(result, kRead, known)
+                                           : config::first_bytes(result, kRead, known),
+                                       known);
     const auto shown = end ? tail_of(text, kExcerptMax) : head_of(text, kExcerptMax);
     return end ? std::format("[lol shortened this copy: the last {} of {} bytes]\n{}",
                              shown.size(),
@@ -176,7 +171,7 @@ std::string excerpt(std::string_view tool, std::string_view result, const Scrub&
                              result.size());
 }
 
-void CommandLog::record(CommandRecord record) {
+void CommandLog::record(CommandRecord record, const config::Scrubber* known) {
     const auto fact =
         fact_of(record); // of the whole command: what differs in the middle is another
     // By the words, wherever they stand (`git -C dir push`, `bash -c '…'`): one too many costs a
@@ -188,7 +183,7 @@ void CommandLog::record(CommandRecord record) {
     if (of_env_file(record.tool, record.command)) {
         record.output = "[left out: a .env file may hold secrets]";
     }
-    record.command = shown_call(record.tool, record.command);
+    record.command = shown_call(record.tool, record.command, known);
     record.at = std::chrono::steady_clock::now();
     std::scoped_lock lock(mu_);
     facts_.insert(fact);

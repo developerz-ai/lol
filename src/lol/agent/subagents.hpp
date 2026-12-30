@@ -123,9 +123,13 @@ struct HiveSetup {
     // An agent at one step (a reply, a command) for this long: main hears of it, and again each
     // time that doubled, so a run never waits without end for one that hangs.
     std::chrono::milliseconds long_step{std::chrono::minutes{15}};
-    // Masks the keys lol knows in a member's system prompt (its instructions may name one).
-    // Empty = as rendered.
-    std::function<std::string(std::string_view)> scrub{};
+    // The keys lol knows, as they are now: for what a member cuts (Services::scrubber), and masked
+    // in its system prompt, as its instructions may name one. Unset: that is as rendered.
+    std::function<const config::Scrubber*()> scrubber{};
+
+    [[nodiscard]] const config::Scrubber* known() const { return scrubber ? scrubber() : nullptr; }
+
+    [[nodiscard]] std::string masked(std::string text) const;
 };
 
 // Everything a hive borrows; owned by the app (or a test) and outliving the hive.

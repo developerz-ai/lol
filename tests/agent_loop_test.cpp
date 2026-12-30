@@ -1845,7 +1845,7 @@ TEST_CASE("loop: a spill preview holds no part of a key", "[agent][loop]") {
         run_async([&](auto ex) {
             return [](auto ex2, Rig& r, Messages& h) -> asio::awaitable<TurnEnd> {
                 auto services = r.services();
-                services.scrub = without_fake_key;
+                services.scrubber = fake_keys;
                 Agent agent(ex2, r.spec(), std::move(services));
                 auto e = co_await agent.run("look");
                 h = agent.history();
@@ -1858,6 +1858,43 @@ TEST_CASE("loop: a spill preview holds no part of a key", "[agent][loop]") {
         CHECK(results[0]->content.contains(std::format(", {} bytes)", big.size())));
         CHECK_FALSE(holds_part_of_key(results[0]->content));
         CHECK(rig.dir.read("tmp/lol/out/main-r-1.txt") == big); // the agent's own file: as it was
+    }
+}
+
+TEST_CASE("loop: a spill preview keeps its end behind the header of a private key",
+          "[agent][loop]") {
+    // Failure first: from the header on all was a key's, and the preview had no tail.
+    const bool real =
+        GENERATE(false, true); // or a key, which each of the preview's cuts falls into
+    for (const std::size_t from_end : {300U, 2000U, 15'000U}) {
+        CAPTURE(real, from_end);
+        Rig rig;
+        const auto key = std::format("{}\n{}", kPemBegin, real ? pem_body(3000) : "");
+        const auto big = std::format("exit=0 (1 ms)\n{}{}{}{}",
+                                     plain_lines(from_end),
+                                     key,
+                                     std::string(2 * lol::tools::kStepCapBytes, '.') + "\n",
+                                     key + plain_lines(from_end));
+        rig.tools.add("bash", [&](const auto& c, const auto&) { return ok(c, big); }, true);
+        rig.provider.push(calls({call("r", "bash", {{"command", "x"}})}));
+        rig.provider.push(say("ok"));
+        Messages history;
+        run_async([&](auto ex) {
+            return [](auto ex2, Rig& r, Messages& h) -> asio::awaitable<TurnEnd> {
+                Agent agent(ex2, r.spec(), r.services());
+                auto e = co_await agent.run("look");
+                h = agent.history();
+                co_return e;
+            }(ex, rig, history);
+        });
+        const auto results = results_of(history[2]);
+        REQUIRE(results.size() == 1);
+        const auto& shown = results[0]->content;
+        INFO(shown);
+        CHECK(shown.starts_with("exit=0 (1 ms)\nstep 0 of the build is done\n"));
+        CHECK(shown.contains(std::format(", {} bytes)", big.size())));
+        CHECK(shown.ends_with("\nLAST-LINE\n"));
+        CHECK_FALSE(holds_part_of_pem(shown));
     }
 }
 
@@ -1878,7 +1915,7 @@ TEST_CASE("loop: why a turn of steps that ran nothing ends holds no part of a ke
             return [](auto ex2, Rig& r, Toolbox& t) -> asio::awaitable<TurnEnd> {
                 const auto s = r.services();
                 Services with{s.model, t, s.observer, s.cwd, s.scratch_dir, nullptr, s.commands};
-                with.scrub = without_fake_key;
+                with.scrubber = fake_keys;
                 Agent agent(ex2, r.spec(), std::move(with));
                 co_return co_await agent.run("write it");
             }(ex, rig, tools);
@@ -2111,7 +2148,7 @@ TEST_CASE("loop: what is recorded for the judge holds no part of a key", "[agent
         run_async([&](auto ex) {
             return [](auto ex2, Rig& r) -> asio::awaitable<TurnEnd> {
                 auto services = r.services();
-                services.scrub = without_fake_key;
+                services.scrubber = fake_keys;
                 Agent agent(ex2, r.spec(), std::move(services));
                 co_return co_await agent.run("look");
             }(ex, rig);
@@ -2125,6 +2162,29 @@ TEST_CASE("loop: what is recorded for the judge holds no part of a key", "[agent
             CHECK_FALSE(holds_part_of_key(record.command));
         }
     }
+}
+
+TEST_CASE("loop: the call is recorded as it was sent, whatever is taken out of it later",
+          "[agent][loop][judge]") {
+    // Failure first: the log got it without its keys, and these arguments were no JSON any more.
+    Rig rig;
+    rig.tools.add("write", [](const auto& c, const auto&) { return ok(c, "hunter2 written"); });
+    rig.provider.push(
+        calls({call("w",
+                    "write",
+                    {{"content", std::format("DB_PASSWORD=hunter2\nKEY=\"{}\n", kPemBegin)},
+                     {"path", ".env"}})}));
+    rig.provider.push(say("ok"));
+    run_async([&](auto ex) {
+        return [](auto ex2, Rig& r) -> asio::awaitable<TurnEnd> {
+            Agent agent(ex2, r.spec(), r.services());
+            co_return co_await agent.run("write it");
+        }(ex, rig);
+    });
+    const auto records = rig.commands.last(1);
+    REQUIRE(records.size() == 1);
+    CHECK(records[0].command == ".env");
+    CHECK_FALSE(records[0].output.contains("hunter2"));
 }
 
 TEST_CASE("loop: `Bash` is recorded as the command it ran, with its exit code",

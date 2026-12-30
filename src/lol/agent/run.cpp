@@ -348,7 +348,7 @@ boost::asio::awaitable<std::vector<std::string>> bent_gaps(Agent& agent,
     if (files.empty()) {
         co_return std::vector<std::string>{};
     }
-    const auto diff = (co_await on_behalf(agent, judging.evidence.diff_of(files, agent.scrub())))
+    const auto diff = (co_await on_behalf(agent, judging.evidence.diff_of(files, agent.known())))
                           .value_or("(git does not show it)"); // empty for one git has never had
     std::erase_if(files, [&](const std::string& f) {
         const auto rows = rows_of(evidence.loosened, {f});
@@ -470,7 +470,8 @@ std::optional<std::string> old_proofs(const Agent& agent,
             continue;
         }
         if (merges == 0 && std::ranges::any_of(prs, [&](const PrEntry& pr) {
-                return !pr.gate_cmd.empty() && runs_whole(call.command, pr.gate_cmd);
+                return !pr.gate_cmd.empty() &&
+                       runs_whole(call.command, agent.scrubbed(pr.gate_cmd));
             })) {
             return std::nullopt;
         }
@@ -485,7 +486,7 @@ std::optional<std::string> old_proofs(const Agent& agent,
         items += std::format("{}{}: `{}`",
                              items.empty() ? "" : "; ",
                              opening(agent.scrubbed(p.item), 120),
-                             opening(agent.scrubbed(p.call.command), 200));
+                             opening(p.call.command, 200));
     }
     // The first one's base: a stacked PR names the branch below it, which is gone by now.
     const auto& base = prs.front().base;
@@ -648,7 +649,7 @@ drive(Agent& agent, Goal& goal, std::string prompt, Judging* judging, Observer& 
     }
 
     const auto conversation =
-        judging == nullptr ? std::string{} : said_before(agent.history(), agent.scrub());
+        judging == nullptr ? std::string{} : said_before(agent.history(), agent.known());
     // What the run delivers, and, without lol's own word in it, what the judge reads.
     Report own;
     auto& report = judging != nullptr && judging->report != nullptr ? *judging->report : own;
@@ -776,6 +777,9 @@ drive(Agent& agent, Goal& goal, std::string prompt, Judging* judging, Observer& 
             }
             // Without them the change epoch says what is current, as far as it knows.
             collected->checks = std::move(checks).value_or(std::vector<CheckFact>{});
+            for (auto& check : collected->checks) { // as the log has the call it is about
+                check.command = shown_call("bash", check.command, agent.known());
+            }
         }
         const auto& evidence = *collected;
         auto judged = co_await verdict_of(agent, *judging, pins, evidence, observer);

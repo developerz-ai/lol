@@ -27,7 +27,7 @@ namespace lol::agent {
 struct CheckFact {
     enum class Tree : std::uint8_t { same, changed, unknown };
 
-    std::string command{}; // the line as the agent sent it, whole
+    std::string command{}; // the line as the agent sent it; in an Evidence as the log has it
     Tree tree = Tree::unknown;
     std::string detail{}; // the files that changed, or why it is not known
     // Its checks that are red, and first so on files this run had changed: green before that, or
@@ -85,7 +85,8 @@ struct Evidence {
 // What the user and the agent said so far, the newest of it, without tool calls: a question about
 // the conversation can only be judged by it. Of an earlier `/goal x` it is `/goal x`, whose words
 // hold in this request too, and not the prompt they came in.
-[[nodiscard]] std::string said_before(const provider::Messages& history, const Scrub& scrub = {});
+[[nodiscard]] std::string said_before(const provider::Messages& history,
+                                      const config::Scrubber* known = nullptr);
 
 // The size of a change from `git diff --numstat -z` (09 § 6): files, lines, the share of test
 // files, the top `top` files by churn and the rest rolled up per directory. Empty for no change.
@@ -150,9 +151,10 @@ public:
     [[nodiscard]] boost::asio::awaitable<bool> has_commits(std::filesystem::path checkout,
                                                            const std::vector<std::string>& commits);
 
-    // What the run changed in these files (from the checkout's top), a few KB of it at most.
-    [[nodiscard]] boost::asio::awaitable<std::string> diff_of(std::vector<std::string> files,
-                                                              Scrub scrub = {});
+    // What the run changed in these files (from the checkout's top), a few KB of it at most,
+    // without the keys in it.
+    [[nodiscard]] boost::asio::awaitable<std::string>
+    diff_of(std::vector<std::string> files, const config::Scrubber* known = nullptr);
 
     // The run's own PRs: the judge asks about exactly these.
     // Without one (or while it is empty) it lists the user's newest PRs.

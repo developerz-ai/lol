@@ -273,6 +273,29 @@ TEST_CASE("e2e: a cut in what is kept or told leaves no part of a key", "[e2e]")
     CHECK_FALSE(stored.contains("real-key"));
 }
 
+TEST_CASE("e2e: the judge reads on behind the header of a private key", "[e2e]") {
+    // Failure first: all that came behind it in the question was a key's, so of a run that only
+    // looked for one the judge read neither the calls after it nor the report.
+    ScriptedModel model{kModel};
+    model.main({{Call{"p1", "bash", R"({"command":"echo -----BEGIN\\ PRIVATE\\ KEY-----"})"}},
+                {Call{"p2", "bash", R"({"command":"echo AFTER-IT"})"}},
+                {Say{report("BUILT")}}});
+    model.judge({ScriptedModel::met()});
+    const auto r = rig(model);
+    const auto ran = r.world.run(r.repo.root(), {"-p", "THE-GOAL"});
+    REQUIRE(ran.has_value());
+    INFO(show(*ran));
+    CHECK(ran->exit.code == 0);
+    const auto requests = r.provider->requests();
+    const auto asked = std::ranges::find_if(requests, [](const auto& q) {
+        return q.body.contains("You are the judge of an autonomous engineering run");
+    });
+    REQUIRE(asked != requests.end());
+    CHECK(asked->body.contains("PRIVATE KEY-----"));
+    CHECK(asked->body.contains("  | AFTER-IT"));
+    CHECK(asked->body.contains("BUILT"));
+}
+
 TEST_CASE("e2e: with --json stderr says why main was refused, and leaves the report to the stream",
           "[e2e]") {
     ScriptedModel model{kModel};

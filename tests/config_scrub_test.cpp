@@ -1,9 +1,11 @@
 #include "lol/config/scrub.hpp"
 #include "lol/simd/simd.hpp"
 
+#include "support/fake_key.hpp"
 #include "support/simd_fakes.hpp"
 
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 
 #include <algorithm>
 #include <cstddef>
@@ -332,6 +334,66 @@ TEST_CASE("cut: a text that names the header of a private key keeps its cut", "[
     cut_everywhere(text, at + 1, at + 1 + secrets.front().size(), &known);
 }
 
+TEST_CASE("cut: a private key is one at whatever width it was wrapped", "[config][scrub]") {
+    // Failure first: a line of fewer than 48 letters was none of a key's, so a cut went through the
+    // key, and behind the header alone nothing was taken out.
+    using lol::test::pem_body;
+    constexpr std::size_t kSize = 768;
+    const auto body = GENERATE(values<std::string>({
+        pem_body(kSize),
+        pem_body(kSize, 76, "", "\r\n"),
+        pem_body(kSize, 32),
+        pem_body(kSize, 16),
+        pem_body(kSize, 64, "", " "),            // a variable of the environment has it on one line
+        pem_body(kSize, 64, "", "\\n"),          // in JSON
+        pem_body(kSize, 40, "    \"", "\" +\n"), // in a source file
+        pem_body(kSize, 64, "+"),
+        pem_body(kSize, 64, "> > "),
+        pem_body(kSize, 64, "2030-01-02T03:04:05Z web-1 | "),
+        pem_body(kSize, 64, "deploy/a/b/c/d/e/f/g/keys/web.pem-17-"),
+    }));
+    const auto text =
+        std::format("cat key.pem\n{}\n{}exit=0 (12 ms)\nAll is well.\n", kBegin, body);
+    std::vector<std::size_t> wrong;
+    for (std::size_t at = 0; at <= text.size(); at += 5) {
+        const auto first =
+            lol::config::scrubbed(lol::config::first_bytes(text, at, nullptr), nullptr);
+        const auto last = lol::config::scrubbed(
+            lol::config::last_bytes(text, text.size() - at, nullptr), nullptr);
+        if (lol::test::holds_part_of_pem(first) || lol::test::holds_part_of_pem(last) ||
+            (at < text.size() - 30 && !last.ends_with("(12 ms)\nAll is well.\n"))) {
+            wrong.push_back(at);
+        }
+    }
+    CAPTURE(text, lol::config::scrubbed(text, nullptr));
+    CHECK(wrong == std::vector<std::size_t>{});
+}
+
+TEST_CASE("scrub: by its body, a header takes no text with it that is no key", "[config][scrub]") {
+    // Failure first: what the judge read ended at the first header that a page only named.
+    const auto clean = [](std::string_view text) { return lol::config::scrubbed(text, nullptr); };
+    const auto source =
+        std::format("if (text.contains(\"{}\")) {{\n", kBegin) +
+        "    const auto at = X509_check(certificate_store_of_session, 0x1F);\n"
+        "    return find_certificate(at).transform(&Certificate::sha256_digest);\n"
+        "/srv/Work/App2/builds/src/Crypto/Reader9/private/keys/of/this/module/a.cpp\n"
+        "commit 3f1a9b0c7d2e4f5a6b7c8d9e0f1a2b3c4d5e6f70\n"
+        " a.cpp | 60 +++++++++++++++++++++++++++++++++++++++++++++++++++++++-----\n"
+        "============================ 3 passed in 0.12s ============================\n";
+    CHECK(clean(source) == source);
+    CHECK(redact(source) != source); // as ever
+    // The END line of another text further on, in another file of a diff, does not make it one.
+    const auto far = source + std::string(17'000, '.') + "\n" + std::string(kEnd) + "\n";
+    CHECK(clean(far) == far);
+    // One that is a key goes, with all that stands between its lines, and what follows stays.
+    const auto broken = std::format("{}\n{}exit=0 (12 ms)\n", kBegin, key_body(5));
+    CHECK(clean("a\n" + broken) == "a\n" + r() + "\nexit=0 (12 ms)\n");
+    const auto apart = source + std::string(600, '.') + "\n";
+    CHECK(clean(apart + broken) == apart + r() + "\nexit=0 (12 ms)\n");
+    const auto whole = std::format("{}\nanything at all\n{}", kBegin, kEnd);
+    CHECK(clean("a\n" + whole + "\nb") == "a\n" + r() + "\nb");
+}
+
 TEST_CASE("cut: it is the same far inside a long text", "[config][scrub]") {
     const std::string secret = "sk-ant-"
                                "api03-abcDEF123456ghiJKL7890";
@@ -362,6 +424,8 @@ TEST_CASE("cut: the start of a longer text ends before what may be a key's", "[c
     CHECK(part("a=ghp_"
                "abcdefghijklmnopqrstuvwxyzABCDEFGHIJ") == "a="); // it may go on
     CHECK(part(std::format("k: {}\\n{}", kBegin, key_body(1, "\\n").substr(0, 70))) == "k: ");
+    CHECK(part(std::format("k: {}\n{}", kBegin, key_body(1).substr(0, 65))) ==
+          "k: "); // a whole line
     CHECK(part("nothing here") == "nothing here");
 }
 

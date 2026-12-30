@@ -47,8 +47,9 @@ struct Rig {
     PrLedger ledger;
     Goal goal;
     Report report{};
-    Scrub scrub{};
+    std::function<const lol::config::Scrubber*()> scrubber{};
     std::string item = "a killed import resumes"; // of land()
+    std::string gate = "bin/check";               // of the PRs it merges
     std::function<std::string()> strongest{};
     std::function<std::vector<std::string>()> running{};
     std::function<bool()> user_waits{};
@@ -85,7 +86,7 @@ struct Rig {
                      &commands,
                      nullptr,
                      [this] { return goal.pins(); }};
-        all.scrub = scrub;
+        all.scrubber = scrubber;
         return all;
     }
 };
@@ -890,7 +891,7 @@ land(Rig& rig, std::vector<lol::provider::ToolCall> steps, std::vector<int> proo
         rig.ledger.upsert({.number = pr,
                            .base = rig.ledger.find(pr).value_or(PrEntry{.base = "main"}).base,
                            .state = "merged",
-                           .gate_cmd = "bin/check"});
+                           .gate_cmd = rig.gate});
         return ok(c,
                   std::format("PR #{0} merged: merge sha {0:07x} (head 1a2b3c4 via squash)", pr));
     });
@@ -917,7 +918,7 @@ TEST_CASE("run: a proof that is asked for again names no part of a key", "[agent
     for (std::size_t at = 0; at <= kFakeKey.size(); at += 3) {
         CAPTURE(at);
         Rig rig;
-        rig.scrub = without_fake_key;
+        rig.scrubber = fake_keys;
         rig.item = keys_from(at, 300);
         const auto result =
             land(rig, {runs("t", "curl " + keys_from(at, 300)), merges(7), merges(9)});
@@ -928,6 +929,29 @@ TEST_CASE("run: a proof that is asked for again names no part of a key", "[agent
         CHECK(gap.contains(": `curl "));
         CHECK_FALSE(holds_part_of_key(gap));
     }
+}
+
+TEST_CASE("run: what is known of a check counts for its call when a key is in both",
+          "[agent][run][judge]") {
+    // Failure first: the log has the call without the key, and what a check came to was looked up
+    // by the command as it was sent, so no call was the one it was about. The gate that passed
+    // after both merges proved nothing, either, and the proof was asked for again.
+    Rig rig;
+    rig.scrubber = fake_keys;
+    const auto test = std::format("TOKEN={} make test", kFakeKey);
+    rig.gate = std::format("TOKEN={} bin/check", kFakeKey);
+    holds(rig, "g", rig.gate);
+    rig.checks.push_back({.command = test,
+                          .tree = CheckFact::Tree::changed,
+                          .detail = "src/a.cpp",
+                          .call = {.agent = "main", .id = "t"}});
+    const auto result = land(rig, {runs("t", test), merges(7), merges(9), runs("g", rig.gate)});
+    const auto asked = last_text(rig.judge_model.requests().at(0));
+    CHECK(asked.contains("[main] TOKEN=«redacted» make test → exit 0 (stale: changed since: "
+                         "src/a.cpp)\n"));
+    CHECK(asked.contains("[main] TOKEN=«redacted» bin/check → exit 0 (on the files as they are "
+                         "now)\n"));
+    CHECK(result.verdicts.size() == 1);
 }
 
 TEST_CASE("run: a proof that a later PR can have broken is asked for again, once",
@@ -1207,7 +1231,7 @@ TEST_CASE("run: what the ladder tells of a reply holds no part of a key", "[agen
     for (std::size_t at = 0; at <= kFakeKey.size(); at += 3) {
         CAPTURE(at);
         Rig rig;
-        rig.scrub = without_fake_key;
+        rig.scrubber = fake_keys;
         rig.judge_model.respond(
             [](const auto&) { return FakeProvider::Reply(say(verdict(false, {"bug"}, false))); });
         for (int i = 0; i < 5; ++i) {

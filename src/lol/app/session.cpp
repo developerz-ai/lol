@@ -966,7 +966,7 @@ std::expected<void, Error> Session::open_agent(agent::Observer* ui) {
                     return learned_so_far(
                         repo_root_, cwd_, facts_->plan().dir, run ? run->goal : std::string{});
                 },
-            .scrub = [this](std::string_view text) { return scrubber_->scrub(text); }});
+            .scrubber = [this] { return scrubber_.operator->(); }});
     // A merge of the run's PRs: the worktrees stacked on it move onto its base. The hand-over and
     // status.yml read the ledger on main's strand.
     facts_->ledger().set_on_merged(

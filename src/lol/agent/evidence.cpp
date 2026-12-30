@@ -7,6 +7,7 @@
 #include "lol/agent/history.hpp"
 #include "lol/agent/open_work.hpp"
 #include "lol/agent/user_work.hpp"
+#include "lol/config/scrub.hpp"
 #include "lol/guards/guards.hpp"
 #include "lol/prompt/library.hpp"
 
@@ -1060,7 +1061,7 @@ EvidenceCollector::has_commits(std::filesystem::path checkout,
 }
 
 boost::asio::awaitable<std::string> EvidenceCollector::diff_of(std::vector<std::string> files,
-                                                               Scrub scrub) {
+                                                               const config::Scrubber* known) {
     // Each file has its own share: one cut away would read as one that git does not have.
     const auto share = std::clamp(
         24'000 / std::max<std::size_t>(files.size(), 1), std::size_t{1000}, std::size_t{6000});
@@ -1074,19 +1075,19 @@ boost::asio::awaitable<std::string> EvidenceCollector::diff_of(std::vector<std::
         co_return std::format("(git does not show it: {})",
                               diff ? first_line(diff->output) : std::string_view(diff.error()));
     }
-    const auto clean = scrubbed(scrub, diff->output);
     std::string out;
-    for (std::string_view rest = clean; !rest.empty();) {
+    for (std::string_view rest = diff->output; !rest.empty();) {
         const auto next = rest.find("\ndiff --git ");
         const auto part = rest.substr(0, next == rest.npos ? rest.size() : next + 1);
-        out += part.size() <= share ? std::string(part)
-                                    : std::format("{}\n[cut]\n", utf8_prefix(part, share));
+        // By itself: what one file names is not the start of a key in another.
+        out += config::scrubbed(config::first_bytes(part, share, known), known);
+        out += part.size() <= share ? "" : "\n[cut]\n";
         rest.remove_prefix(part.size());
     }
     co_return out;
 }
 
-std::string said_before(const provider::Messages& history, const Scrub& scrub) {
+std::string said_before(const provider::Messages& history, const config::Scrubber* known) {
     constexpr std::size_t kAll = 6000;
     constexpr std::size_t kEach = 1500;
     const auto prompts = prompt::Library::builtin();
@@ -1103,7 +1104,7 @@ std::string said_before(const provider::Messages& history, const Scrub& scrub) {
             continue;
         }
         std::string said = user ? "> user: " : "> agent: ";
-        for (const char c : middle_cut(scrubbed(scrub, text), kEach)) {
+        for (const char c : middle_cut(config::scrubbed(text, known), kEach)) {
             said += c == '\n' ? std::string("\n>   ") : std::string(1, c);
         }
         size += said.size();

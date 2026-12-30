@@ -312,7 +312,8 @@ std::expected<Session::Helpers, Error> Session::make_helpers() {
         *staffed_,
         [this] { return staff_board_->judge_now(); },
         std::move(*judge_md),
-        [this](std::string_view text) { return scrubber_->scrub(text); });
+        // To the end of a private key's body, and not of the evidence.
+        [this](std::string_view text) { return scrubber_->scrub_bodies(text); });
     judge->set_session(session_secret_); // its calls go out as `judge` of this session (RT1)
     auto compactor = std::make_unique<agent::Compactor>(
         *staffed_,
@@ -322,7 +323,7 @@ std::expected<Session::Helpers, Error> Session::make_helpers() {
         [this](std::string agent, provider::Messages replaced) {
             return keep_replaced(std::move(agent), std::move(replaced));
         },
-        [this](std::string_view text) { return scrub_text(*scrubber_, text); });
+        [this] { return scrubber_.operator->(); });
     return Helpers{.judge = std::move(judge), .compactor = std::move(compactor)};
 }
 

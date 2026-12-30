@@ -6,6 +6,7 @@
 #include "lol/agent/history.hpp"
 #include "lol/agent/repeat.hpp"
 #include "lol/agent/toolset.hpp"
+#include "lol/config/scrub.hpp"
 #include "lol/guards/guards.hpp"
 #include "lol/os/places.hpp"
 #include "lol/provider/catalog.hpp"
@@ -157,12 +158,16 @@ std::string describe(const std::exception_ptr& ep) {
 }
 
 // The last whole lines of `text` that fit in `max` bytes; empty when not even one does.
-std::string_view line_tail(std::string_view text, std::size_t max) {
-    if (text.size() <= max) {
-        return text;
+std::string_view line_tail(std::string_view text,
+                           std::size_t shown,
+                           std::size_t max,
+                           const config::Scrubber* known) {
+    if (text.size() - shown <= max) {
+        return text.substr(shown);
     }
-    auto from = text.find('\n', text.size() - max);
-    return from == std::string_view::npos ? std::string_view{} : text.substr(from + 1);
+    const auto tail = config::last_bytes(text, max, known);
+    const auto from = tail.find('\n');
+    return from == std::string_view::npos ? std::string_view{} : tail.substr(from + 1);
 }
 
 std::size_t line_count(std::string_view text) {
@@ -747,7 +752,7 @@ asio::awaitable<std::expected<void, Failure>> Agent::maybe_compact(Why why) {
     PutBack change(history_);
     const auto whole = history_; // shared, not copied: with what is elided next
     elide_stale(1);
-    elide_old_tool_output(history_, elide_hard_ ? 1 : kElideAfterTurns, services_.scrub);
+    elide_old_tool_output(history_, elide_hard_ ? 1 : kElideAfterTurns, known());
     auto after = context_tokens();
     bool summarised = false;
     if (why != Why::due || (threshold && after * 100 >= *threshold * kElisionEnoughPercent)) {
@@ -796,7 +801,7 @@ asio::awaitable<std::expected<void, Failure>> Agent::maybe_compact(Why why) {
         // now and at the next threshold, so that elision alone may do then.
         elide_hard_ = threshold && after * 100 > *threshold * kAfterCompactPercent;
         if (elide_hard_) {
-            elide_old_tool_output(history_, 1, services_.scrub);
+            elide_old_tool_output(history_, 1, known());
         }
     }
     // Here, before the new history stands: behind an Esc that came as the summary did, the await of
@@ -1070,13 +1075,18 @@ std::optional<provider::ToolResult> Agent::guard(const provider::ToolCall& call)
     return std::nullopt;
 }
 
+std::string Agent::scrubbed(std::string_view text) const {
+    return config::scrubbed(text, known());
+}
+
 void Agent::record_call(const provider::ToolCall& call,
                         const CallOutcome& outcome,
                         std::uint64_t started) {
     // The tool that ran, not the name as written: `Bash {command}` is a command with an exit code.
     const std::string tool(ran_as(call, outcome));
     const bool bash = tool == "bash";
-    auto output = excerpt(tool, outcome.result.content, services_.scrub);
+    const auto* const keys = known();
+    auto output = excerpt(tool, outcome.result.content, keys);
     if (outcome.image) {
         output += limits_.images == false ? "\n[the model cannot see pictures: not shown to it]"
                   : limits_.images        ? "\n[the picture itself was shown to the model]"
@@ -1088,17 +1098,19 @@ void Agent::record_call(const provider::ToolCall& call,
     const auto timed = bash ? std::min(text.size(), text.find('\n')) : 0;
     const bool looked = tool == "read" || tool == "grep" || tool == "glob" || bash;
     const auto code = bash ? bash_exit_code(outcome.result.content) : std::nullopt;
-    services_.commands->record(CommandRecord{
-        .agent = spec_.name,
-        .command = scrubbed(bash ? string_arg(call, "command") : boost::json::serialize(call.args)),
-        .exit_code = code.value_or(outcome.result.is_error ? 1 : 0),
-        .epoch = started,
-        .of_tree = looked,
-        // A command that went to the background has no exit code yet.
-        .tool = bash && !code ? std::string("bash (no exit code)") : tool,
-        .output = std::move(output),
-        .result = fnv1a(text.substr(timed)),
-        .id = call.id});
+    services_.commands->record(
+        CommandRecord{.agent = spec_.name,
+                      .command =
+                          bash ? string_arg(call, "command") : boost::json::serialize(call.args),
+                      .exit_code = code.value_or(outcome.result.is_error ? 1 : 0),
+                      .epoch = started,
+                      .of_tree = looked,
+                      // A command that went to the background has no exit code yet.
+                      .tool = bash && !code ? std::string("bash (no exit code)") : tool,
+                      .output = std::move(output),
+                      .result = fnv1a(text.substr(timed)),
+                      .id = call.id},
+        keys);
 }
 
 asio::awaitable<CallOutcome> Agent::run_one(const provider::ToolCall& call, std::size_t same_tool) {
@@ -1486,22 +1498,21 @@ std::vector<bool> Agent::apply_output_budget(std::span<const provider::ToolCall>
             // A command's verdict is in its last lines: it keeps head and tail. A read keeps its
             // head, and the next page goes on from there.
             const bool bash = ran_as(calls[i], outcomes[i]) == "bash";
-            const auto clean = scrubbed(r.content);
-            const auto head = utf8_prefix(clean, bash ? head_len / 2 : head_len);
-            const auto tail = bash ? line_tail(std::string_view(clean).substr(head.size()),
-                                               head_len - head.size())
+            const auto* const keys = known();
+            const auto head = config::first_bytes(r.content, bash ? head_len / 2 : head_len, keys);
+            const auto tail = bash ? line_tail(r.content, head.size(), head_len - head.size(), keys)
                                    : std::string_view{};
             // The next page starts at the line the head breaks off in: nothing is skipped.
             const auto next = static_cast<std::size_t>(std::ranges::count(head, '\n')) + 1;
             r.content = std::format("{}{}[… output saved: {} ({} lines, {} bytes). Next: {}]{}{}",
-                                    head,
+                                    config::scrubbed(head, keys),
                                     head.empty() ? "" : "\n",
                                     saved->string(),
                                     line_count(r.content),
                                     r.content.size(),
                                     tools::page_call(*saved, next),
                                     tail.empty() ? "" : "\n",
-                                    tail);
+                                    config::scrubbed(tail, keys));
         } else {
             r.content = std::format(
                 "output dropped: this step passed its {} KB output budget and saving it failed "

@@ -168,7 +168,7 @@ struct Rig {
     std::string session;
     std::string id;
     std::vector<imports::SkillDef> skills;
-    std::function<std::string(std::string_view)> scrub;
+    std::function<const lol::config::Scrubber*()> scrubber;
     std::function<Learned()> learned;
     std::chrono::milliseconds long_step{std::chrono::minutes{15}};
     asio::any_io_executor blocking{}; // none: spills and reloads run inline
@@ -223,7 +223,7 @@ struct Rig {
         setup.session = session;
         setup.id = id;
         setup.skills = skills;
-        setup.scrub = scrub;
+        setup.scrubber = scrubber;
         setup.learned = learned;
         setup.long_step = long_step;
         setup.brief_template = std::string(kSystem);
@@ -654,7 +654,7 @@ TEST_CASE("hive: a claimed pass of a command with a key in it is backed by its r
           "[agent][hive]") {
     // The log has it without the key (Agent::record_call), the worker's report with it.
     Rig rig;
-    rig.scrub = without_fake_key;
+    rig.scrubber = fake_keys;
     rig.provider.respond([&](const auto& req) -> FakeProvider::Reply {
         if (req.messages.size() == 1) {
             rig.commands.record(CommandRecord{
@@ -2429,9 +2429,8 @@ TEST_CASE("hive: a report in the shape workers are shown is one line per PR, too
 
 TEST_CASE("hive: a key in a worktree's name is refused before the branch exists", "[agent][hive]") {
     Rig rig;
-    rig.scrub = [](std::string_view text) {
-        return text.contains("k3y-of-mine") ? std::string("«redacted»") : std::string(text);
-    };
+    const lol::config::Scrubber known{std::vector<std::string>{"k3y-of-mine"}};
+    rig.scrubber = [&known] { return &known; };
     const auto out = with_hive(rig, [](std::shared_ptr<Hive> hive) -> asio::awaitable<CallOutcome> {
         co_return co_await task(hive, {{"prompt", "x"}, {"worktree", "try-k3y-of-mine"}});
     });

@@ -1074,7 +1074,6 @@ Outcome Session::run(Work work) {
     // cli parses --max-turns as an int, so the narrowing below never changes the value.
     spec.max_turns = launch_.run.max_turns ? static_cast<int>(*launch_.run.max_turns) : 0;
     UncommittedProof proof(facts_, run_shell(), blocking_.get_executor(), repo_root_);
-    const auto scrub = [this](std::string_view text) { return scrub_text(*scrubber_, text); };
     agent::Agent agent(
         io_.get_executor(),
         std::move(spec),
@@ -1111,7 +1110,7 @@ Outcome Session::run(Work work) {
                         },
                         .proven = [&proof, &work] { return proof.holds(work.run.user_work); },
                         .system = [this] { return system_at_summary(); },
-                        .scrub = scrub});
+                        .scrubber = [this] { return scrubber_.operator->(); }});
     agent.on_cancel([this] { hive_->cancel_all(); });
     // For the record, when it has to come before main's first turn.
     const auto recording = asio::make_strand(io_);
@@ -1641,17 +1640,17 @@ std::vector<std::string> Session::background_work() const {
     for (const auto& name : agents()) {
         out.push_back(std::format("agent {} still works", name));
     }
-    const auto scrub = [this](std::string_view text) { return scrub_text(*scrubber_, text); };
     for (const auto& task : tasks_.list()) {
         auto what = task.description;
         std::ranges::replace(what, '\n', ' ');
-        out.push_back(task.running
-                          ? std::format("command {} {} still runs", task.id, what)
-                          : std::format("command {} {} ended, exit {}\n{}",
-                                        task.id,
-                                        what,
-                                        task.exit_code,
-                                        agent::excerpt("bash", tasks_.output_of(task.id), scrub)));
+        out.push_back(task.running ? std::format("command {} {} still runs", task.id, what)
+                                   : std::format("command {} {} ended, exit {}\n{}",
+                                                 task.id,
+                                                 what,
+                                                 task.exit_code,
+                                                 agent::excerpt("bash",
+                                                                tasks_.output_of(task.id),
+                                                                scrubber_.operator->())));
     }
     return out;
 }
