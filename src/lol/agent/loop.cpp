@@ -600,16 +600,18 @@ bool Agent::cache_cold() const {
     return age < age.zero() || age > cache_life(history_); // before: a clock that was set back
 }
 
+std::int64_t Agent::wanted_reply() const {
+    const std::int64_t most = spec_.max_tokens;
+    return reply_limit_ > 0 ? std::min(most, reply_limit_) : most;
+}
+
 provider::Request Agent::request_shape() const {
     provider::Request req;
     req.model = std::string(model());
     req.system = spec_.system;
     req.system_tail = spec_.system_tail;
     req.tools = tools_;
-    req.max_tokens = reply_room(limits_, spec_.max_tokens);
-    if (reply_limit_ > 0) {
-        req.max_tokens = std::min(req.max_tokens, reply_limit_);
-    }
+    req.max_tokens = reply_room(limits_, wanted_reply());
     req.agent = spec_.name;
     if (spec_.role != "main") {
         req.longest_park = kLongestPark;
@@ -735,7 +737,7 @@ asio::awaitable<std::expected<void, Failure>> Agent::maybe_compact(Why why) {
                                   0) >>
                               std::max(overflows_ - 1, 0);
             shape.max_tokens =
-                std::min(shape.max_tokens, std::max<std::int64_t>(room / 4, kSummaryFloor));
+                std::min(wanted_reply(), std::max<std::int64_t>(room / 4, kSummaryFloor));
             // What no request has carried to the model yet stays whole (up to a quarter of the
             // window): the summary is written by a model that has not seen it either.
             const auto keep =
@@ -1868,6 +1870,7 @@ asio::awaitable<TurnEnd> Agent::take_turns(Report& report) {
 
         auto req = request_shape();
         req.messages = history_;
+        req.max_tokens = wanted_reply(); // of which each model of the list gets what it can give
         req.long_reply = reply_limit_ == 0;
         req.broken_since = broken_since_;
         req.ask_on = asks_on_;

@@ -1551,3 +1551,21 @@ TEST_CASE("router: a request that breaks the first one is told from an outage pa
     CHECK(asked == std::vector<std::string>{"a"});
     CHECK(r.error().no_help.size() == 1);
 }
+
+TEST_CASE("router: each target is asked for at most what its list allows", "[provider][router]") {
+    World w;
+    w.transport.push(status(401));
+    w.transport.push(status(401));
+    w.transport.push_fixture("openrouter/text.sse");
+    auto router = w.router({{.provider = &w.first, .model = "a", .max_output = 12'000},
+                            {.provider = &w.second, .model = "b", .max_output = 8'000},
+                            {.provider = &w.second, .model = "c"}});
+    auto request = hello();
+    request.max_tokens = 10'000;
+    RecordingSink sink;
+    REQUIRE(run(router.stream(request, sink)).has_value());
+    REQUIRE(w.transport.requests.size() == 3);
+    CHECK(w.transport.requests[0].body.contains(R"("max_tokens":10000)"));
+    CHECK(w.transport.requests[1].body.contains(R"("max_tokens":8000)"));
+    CHECK(w.transport.requests[2].body.contains(R"("max_tokens":10000)")); // not the one before's
+}

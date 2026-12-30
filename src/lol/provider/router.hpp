@@ -50,6 +50,7 @@ struct Target {
     // The levels its list says it takes (ModelInfo::efforts): a request for a higher one asks for
     // the highest of them.
     std::vector<Reasoning> efforts{};
+    std::int64_t max_output = 0; // the most it writes in a reply (ModelInfo::max_output); 0: unsaid
 };
 
 struct UsageRecord {

@@ -492,17 +492,19 @@ Router::stream_targets(Request request, EventSink& sink, NewKey new_key, Answers
                 request.reasons = target->reasons;
                 request.thinking_form = target->thinking_form;
                 request.stands_for = target->stands_for;
-                request.max_tokens = usual;
+                const auto room =
+                    target->max_output > 0 ? std::min(usual, target->max_output) : usual;
+                request.max_tokens = room;
                 if (target == &targets_.front() && request.reasoning > Reasoning::high &&
                     target->provider->says_over_high(target->model, target->stands_for)) {
                     const std::scoped_lock lock(gaps_->mutex);
                     request.max_tokens =
-                        gaps_->short_only ? usual : std::max(usual, request.longest_reply);
+                        gaps_->short_only ? room : std::max(room, request.longest_reply);
                 }
 
                 bool out_of_fuel = false;
                 for (std::size_t attempt = 0;; ++attempt) {
-                    auto result = co_await try_long(*target, request, usual, sink, new_key);
+                    auto result = co_await try_long(*target, request, room, sink, new_key);
                     report(*target, request, result);
                     if (result) {
                         if (of_no_use) {

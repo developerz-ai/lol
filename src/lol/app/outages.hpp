@@ -36,6 +36,8 @@ public:
         Wait& operator=(Wait&&) = delete;
         ~Wait();
 
+        [[nodiscard]] const std::string& provider() const { return provider_; }
+
         // The provider answered another call meanwhile: what fails now is a new outage.
         [[nodiscard]] bool over() const;
 

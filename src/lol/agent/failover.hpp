@@ -28,8 +28,10 @@ using OnSwitch =
 // (docs/idea/15 § 2): the first that broke on this very request (provider::Error::only_this: the
 // caller can change it, or ask on), else the last that may be back. Those that fail for good
 // (provider::fails_for_good: a key, no credit) are behind it, in Error::no_help; when all do, the
-// first one's error comes first. The same request goes to each, never copied: only its `model`
-// changes, left on the one that answered or whose error it is, as is `answered`, when given. The
+// first one's error comes first. The same request goes to each, never copied: only its `model` and
+// `max_tokens` change. The model is left on the one that answered or whose error it is, as is
+// `answered`, when given. `max_tokens` is what the caller wants of a reply: each model is asked for
+// as much of it as it can give (reply_room), which is left there; to call again, set it again. The
 // caller keeps `request` alive until this is done.
 [[nodiscard]] boost::asio::awaitable<std::expected<provider::Message, provider::Error>>
 stream_through(Model& model,

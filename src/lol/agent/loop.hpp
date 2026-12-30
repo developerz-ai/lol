@@ -308,6 +308,8 @@ private:
     // has counted this history, an estimate at the density it counted the last one with.
     [[nodiscard]] std::int64_t context_tokens() const;
     [[nodiscard]] std::int64_t window() const;
+    // Of a reply, before what the model that is asked can give (reply_room).
+    [[nodiscard]] std::int64_t wanted_reply() const;
     // What a step's output is a share of: the window, or less where a longer prompt costs more.
     [[nodiscard]] std::int64_t room() const;
     // Where it compacts, for the model the next request goes to; nullopt = /autocompact off.

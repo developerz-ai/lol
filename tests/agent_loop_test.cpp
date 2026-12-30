@@ -3352,6 +3352,39 @@ TEST_CASE("loop: an agent whose next model has no key still changes what its own
     CHECK(end.text == "done without it");
 }
 
+TEST_CASE("loop: who stands in for a subagent's model is asked for a reply that it can give",
+          "[agent][loop]") {
+    // Failure first: it was asked for the first one's, and its 400 ended the subagent.
+    const auto [of_a, of_b] =
+        GENERATE(table<std::int64_t, std::int64_t>({{12'000, 8'000}, {4'000, 12'000}}));
+    CAPTURE(of_a, of_b);
+    Rig rig;
+    rig.tools.add("read", [](const auto& c, const auto&) { return ok(c, "text"); }, true);
+    rig.provider.known_of["model-a"].max_output = of_a;
+    rig.provider.known_of["model-b"].max_output = of_b;
+    rig.provider.respond([](const auto& req) -> FakeProvider::Reply {
+        if (req.model == "model-a") {
+            return std::unexpected(fake_error(429, "slow down"));
+        }
+        return req.messages.size() == 1 ? calls({call("r1", "read", {{"path", "a"}})})
+                                        : say("done");
+    });
+    const auto end = run_async([&](auto ex) {
+        return [](auto ex2, Rig& r) -> asio::awaitable<TurnEnd> {
+            auto spec = r.spec("worker:1");
+            spec.role = "worker";
+            Agent agent(ex2, std::move(spec), r.services());
+            co_return co_await agent.run("read it");
+        }(ex, rig);
+    });
+    CHECK(end.text == "done");
+    std::vector<std::int64_t> asked;
+    for (const auto& request : rig.provider.requests()) {
+        asked.push_back(request.max_tokens);
+    }
+    CHECK(asked == std::vector<std::int64_t>{of_a, of_b, of_a, of_b});
+}
+
 TEST_CASE("loop: a request that breaks one model goes to the next of the list", "[agent][loop]") {
     Rig rig;
     rig.provider.respond([](const auto& req) -> FakeProvider::Reply {

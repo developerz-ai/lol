@@ -75,7 +75,8 @@ constexpr std::string_view kList = R"json({"data":[
    "name":"Z.ai: GLM 5.3 (free)","created":1787086655,"context_length":1048576,
    "pricing":{"prompt":"0","completion":"0"},"supported_parameters":["tools"]},
   {"id":"anthropic/claude-test","name":"Anthropic: Claude Test","created":1790000000,
-   "context_length":200000,"pricing":{"prompt":"0.000003","completion":"0.000015"}}],
+   "context_length":200000,"pricing":{"prompt":"0.000003","completion":"0.000015"},
+   "top_provider":{"context_length":200000,"max_completion_tokens":64000}}],
   "total_count":3,"links":{"next":null}})json";
 
 // The same address asked with an `anthropic-version` header: other ids, no prices.
@@ -1806,6 +1807,21 @@ TEST_CASE("hub: who stands in for a model is not asked for that model's longest 
     r.net.script.emplace_back(response(401, "expired"));
     REQUIRE(send(hub, step()).has_value());
     CHECK(asked_for(r.net) == Limits{128'000, 32'000});
+}
+
+TEST_CASE("hub: who stands in for a model is asked for no more than its own list allows",
+          "[app][provider][failover]") {
+    // Failure first: it was asked for what the first one can write, a 400 that ended the call.
+    Rig r;
+    auto hub = r.hub(false);
+    REQUIRE(hub.set_fallbacks(kGlm, {"openrouter/anthropic/claude-test"}).has_value());
+    REQUIRE(ask(hub, kGlm).has_value());
+    r.net.requests.clear();
+    r.net.script.emplace_back(response(401, "expired"));
+    auto request = holding("go on");
+    request.max_tokens = 100'000;
+    REQUIRE(send(hub, request).has_value());
+    CHECK(asked_for(r.net) == Limits{100'000, 64'000});
 }
 
 TEST_CASE("hub: an Esc during an outage ends the call as cancelled, and the wait with it",
@@ -3542,6 +3558,91 @@ TEST_CASE("failover: a run that only its fallback can carry waits for that one, 
     REQUIRE(events.size() == 2);
     CHECK(events[0].starts_with("wait spare 503; main/z-ai/glm-5.3: key refused (401), fix: "));
     CHECK(events[1] == "over spare 1");
+}
+
+TEST_CASE("failover: a wait goes over to the fallback once the first model is gone for good",
+          "[app][provider][failover]") {
+    // Failure first: the wait stayed that of the first model, so nobody saw the fallback come back.
+    using std::chrono::minutes;
+    KeyRig r;
+    r.clock.cancel_from = 300;
+    auto hub = r.hub();
+    REQUIRE(ask(hub, kKeyed).has_value());
+    REQUIRE(ask(hub, "spare/z-ai/glm-5.3").has_value());
+    const auto start = r.clock.now();
+    r.net.by_request = [&](const net::Request& request) -> std::optional<net::Response> {
+        const auto past = r.clock.now() - start;
+        if (request.url.contains("main.example")) {
+            return past < minutes{10} ? response(503, "busy") : response(401, "revoked");
+        }
+        return past < minutes{40} ? std::optional{response(503, "busy")} : std::nullopt;
+    };
+    const auto reply = ask(hub, kKeyed);
+    REQUIRE(reply.has_value());
+    CHECK(reply->provider == "spare");
+    const auto events = r.seen.events();
+    REQUIRE(events.size() == 4);
+    CHECK(events[0] == "wait main 503");
+    CHECK(events[1] == "over main 0"); // nobody waits for it any more
+    CHECK(events[2].starts_with("wait spare 503; main/z-ai/glm-5.3: key refused (401), fix: "));
+    CHECK(events[3] == "over spare 1");
+    CHECK(std::ranges::none_of(r.seen.notices,
+                               [](const auto& line) { return line.contains("key refused"); }));
+}
+
+TEST_CASE("failover: a model that is waited for anew is asked anew whether it answers at all",
+          "[app][provider][failover]") {
+    // Failure first: the question of the wait before held for half an hour, though nobody waited.
+    using std::chrono::minutes;
+    KeyRig r;
+    r.clock.cancel_from = 300;
+    auto hub = r.hub();
+    REQUIRE(ask(hub, kKeyed).has_value());
+    REQUIRE(ask(hub, "spare/z-ai/glm-5.3").has_value());
+    const auto start = r.clock.now();
+    std::vector<minutes> asked;
+    r.net.by_request = [&](const net::Request& request) -> std::optional<net::Response> {
+        const auto past = std::chrono::duration_cast<minutes>(r.clock.now() - start);
+        const bool away = past >= minutes{5} && past < minutes{10};
+        if (!request.url.contains("main.example")) {
+            return away ? response(503, "busy") : response(401, "expired");
+        }
+        if (away) {
+            return response(401, "revoked");
+        }
+        if (is_tiny(request)) {
+            asked.push_back(past);
+            return past < minutes{5} ? std::optional{response(503, "down")} : std::nullopt;
+        }
+        return response(500, "oops"); // it breaks on this one, each time
+    };
+    const auto reply = send(hub, holding("hello", kKeyed));
+    REQUIRE_FALSE(reply.has_value());
+    CHECK(reply.error().only_this);
+    REQUIRE(asked.size() == 2);
+    CHECK(asked[0] < minutes{5});
+    CHECK(asked[1] < minutes{30}); // not half an hour after the first
+}
+
+TEST_CASE("failover: a fallback whose reply is cut off says nothing of the model that is down",
+          "[app][provider][failover]") {
+    // Failure first: `main answers again`, while it was down.
+    using std::chrono::minutes;
+    KeyRig r;
+    r.clock.cancel_from = 300;
+    auto hub = r.hub();
+    REQUIRE(ask(hub, kKeyed).has_value());
+    const auto start = r.clock.now();
+    r.net.by_request = [&](const net::Request& request) -> std::optional<net::Response> {
+        const bool down =
+            request.url.contains("main.example") || r.clock.now() - start < minutes{2};
+        return down ? std::optional{response(503, "busy")} : std::nullopt;
+    };
+    r.net.script.emplace_back(cut_reply());
+    const auto reply = ask(hub, kKeyed);
+    REQUIRE(reply.has_value());
+    CHECK(reply->provider == "spare");
+    CHECK(r.seen.events() == std::vector<std::string>{"wait main 503", "over main 0"});
 }
 
 TEST_CASE("failover: a fallback that never answered is not waited for because the first model did",

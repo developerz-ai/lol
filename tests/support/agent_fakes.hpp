@@ -202,7 +202,8 @@ inline std::optional<::lol::test::strict::Refusal> strict_refusal(const provider
 
 // Answers each request from a responder (chosen by request content) or the next queued step.
 // A step may hang until cancelled, to test Esc. Strict: a request the vendor would refuse gets
-// its 400 (strict_refusal) and leaves the queue as it was.
+// its 400 (strict_refusal, or a reply longer than the model's limit) and leaves the queue as it
+// was.
 class FakeProvider final : public Model {
 public:
     using Reply = std::expected<Message, provider::Error>;
@@ -265,6 +266,15 @@ public:
             requests_.push_back(std::move(rec));
             if (auto refusal = strict_refusal(req)) {
                 step.reply = std::unexpected(fake_error(refusal->status, std::move(refusal->body)));
+            } else if (const auto most = limits_of(req.model).max_output;
+                       most > 0 && req.max_tokens > most) {
+                step.reply = std::unexpected(fake_error(
+                    400,
+                    std::format("max_tokens: {} > {}, which is the maximum allowed number of "
+                                "output tokens for {}",
+                                req.max_tokens,
+                                most,
+                                req.model)));
             } else if (!queue_.empty()) {
                 step = std::move(queue_.front());
                 queue_.pop_front();
@@ -292,10 +302,16 @@ public:
     }
 
     ModelLimits known; // what limits() answers, for every model
+    std::map<std::string, ModelLimits, std::less<>> known_of; // but these
 
-    asio::awaitable<ModelLimits> limits(std::string /*model*/) override { co_return known; }
+    asio::awaitable<ModelLimits> limits(std::string model) override { co_return limits_of(model); }
 
 private:
+    [[nodiscard]] ModelLimits limits_of(std::string_view model) const {
+        const auto it = known_of.find(model);
+        return it == known_of.end() ? known : it->second;
+    }
+
     struct Step {
         Reply reply;
         bool hang = false;

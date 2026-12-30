@@ -83,9 +83,7 @@ Judge::answer(std::string text, OnSwitch on_switch, bool ask_on) {
     req.session_secret = session_;
     req.cache = false; // one message, asked once: a cache written for it is never read
     req.messages.push_back(user_message(std::move(text)));
-    // A reasoning model thinks in them first; never more than the model gives or its window
-    // leaves, as for the compactor.
-    req.max_tokens = reply_room(co_await provider_.limits(req.model), room_);
+    req.max_tokens = room_; // a reasoning model thinks in them first
     if (plain_) {
         req.reasoning = provider::Reasoning::off;
         req.reasoning_chosen = true;
@@ -97,7 +95,7 @@ Judge::answer(std::string text, OnSwitch on_switch, bool ask_on) {
         // one that broke on it is asked, which need not be the first of the list.
         req.ask_on = true;
         req.broken_since = reply.error().broken_since;
-        req.max_tokens = reply_room(co_await provider_.limits(req.model), room_);
+        req.max_tokens = room_;
         models = {req.model};
         reply =
             co_await stream_through(provider_, req, sink, std::move(models), nullptr, on_switch);

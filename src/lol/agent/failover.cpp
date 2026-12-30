@@ -1,5 +1,7 @@
 #include "lol/agent/failover.hpp"
 
+#include "lol/agent/loop.hpp"
+
 #include <algorithm>
 #include <format>
 #include <iterator>
@@ -36,6 +38,7 @@ stream_through(Model& model,
         models.push_back(request.model);
     }
     user_chain = std::min(user_chain, models.size());
+    const auto wanted = request.max_tokens;
     std::vector<std::string> failed; // who answered so, maybe in another's place: not asked again
     std::optional<Failed> refused;   // its content: remembered so an outage cannot cross the chain
     std::optional<Failed> broken;    // the first that breaks on this request alone
@@ -53,6 +56,8 @@ stream_through(Model& model,
         if (answered != nullptr) {
             *answered = request.model;
         }
+        // Costs no request: the call reads the same list first, and most are known by now.
+        request.max_tokens = reply_room(co_await model.limits(models[i]), wanted);
         auto reply = co_await model.stream(request, sink);
         if (reply) {
             co_return reply;

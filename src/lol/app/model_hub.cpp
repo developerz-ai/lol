@@ -790,7 +790,8 @@ ModelHub::member(std::shared_ptr<const HubConfig> snap, ModelRef ref, bool alone
                      .reasons = info && info->reasoning == true,
                      .thinking_form = info ? info->thinking_form : std::nullopt,
                      .stands_for = info ? info->stands_for : std::string{},
-                     .efforts = info ? info->efforts : std::vector<provider::Reasoning>{}};
+                     .efforts = info ? info->efforts : std::vector<provider::Reasoning>{},
+                     .max_output = info ? info->max_output : 0};
 }
 
 provider::Target ModelHub::target_locked(Route& route, Member member) {
@@ -804,7 +805,8 @@ provider::Target ModelHub::target_locked(Route& route, Member member) {
             .reasons = member.reasons,
             .thinking_form = member.thinking_form,
             .stands_for = std::move(member.stands_for),
-            .efforts = std::move(member.efforts)};
+            .efforts = std::move(member.efforts),
+            .max_output = member.max_output};
 }
 
 boost::asio::awaitable<std::optional<provider::Target>>
@@ -1003,7 +1005,7 @@ ModelHub::stream(const provider::Request& request, provider::EventSink& sink) {
                              std::chrono::milliseconds{0},
                              outage_gap(tries++, deps_.roll ? deps_.roll() : roll()));
         } else if (provider::is_cut_off(error)) {
-            note_answer(ref->provider);
+            note_answer(error.provider.empty() ? ref->provider : error.provider);
             waiting.reset();
             tries = 0;
             if (cuts == kCutGaps.size()) {
@@ -1033,7 +1035,13 @@ ModelHub::stream(const provider::Request& request, provider::EventSink& sink) {
                     error.message.empty() ? provider::to_string(error.kind) : error.message);
                 co_return reply;
             }
-            if (!waiting || waiting->over()) {
+            // Another one than before: the first model is gone for good, or it may be back after
+            // all.
+            const bool moved = waiting && waiting->provider() != who.provider;
+            if (moved) {
+                waits.questions.erase(waiting->provider());
+            }
+            if (!waiting || moved || waiting->over()) {
                 waiting.reset();
                 log::warn("waiting for {}: {}", who.provider, provider::describe(error));
                 if (provider::gateway_verdict(error)) {

@@ -292,6 +292,7 @@ private:
         std::optional<provider::ThinkingForm> thinking_form{};
         std::string stands_for{};
         std::vector<provider::Reasoning> efforts{};
+        std::int64_t max_output = 0;
     };
 
     // `ref` looked up, then connected as `snap` has it; the error names it.

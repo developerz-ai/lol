@@ -728,24 +728,6 @@ TEST_CASE("judge: a request the first model breaks on is asked on, whatever the 
 
 namespace {
 
-// Two judges with an output limit each.
-struct Rooms final : Model {
-    FakeProvider& next;
-
-    explicit Rooms(FakeProvider& model) : next(model) {}
-
-    asio::awaitable<ModelLimits> limits(std::string model) override {
-        ModelLimits known;
-        known.max_output = model == "judge-a" ? 12'000 : 8'000;
-        co_return known;
-    }
-
-    asio::awaitable<FakeProvider::Reply> stream(const lol::provider::Request& req,
-                                                lol::provider::EventSink& sink) override {
-        co_return co_await next.stream(req, sink);
-    }
-};
-
 std::expected<Verdict, Failure> judged_by_two(Model& model) {
     return run_co(
         [](Model& m) -> asio::awaitable<std::expected<Verdict, Failure>> {
@@ -764,8 +746,12 @@ TEST_CASE("judge: the judge that broke on the request is the one asked on, with 
           "[agent][judge]") {
     // Failure first: the first of the list was, and its refused key left the run unproven.
     const int status = GENERATE(401, 402, 404, 503);
-    CAPTURE(status);
+    const auto [of_a, of_b] =
+        GENERATE(table<std::int64_t, std::int64_t>({{12'000, 8'000}, {4'000, 12'000}}));
+    CAPTURE(status, of_a, of_b);
     FakeProvider model;
+    model.known_of["judge-a"].max_output = of_a;
+    model.known_of["judge-b"].max_output = of_b;
     model.respond([&](const auto& req) -> FakeProvider::Reply {
         if (req.ask_on && req.model == "judge-b") {
             return say(verdict_json(true));
@@ -774,16 +760,17 @@ TEST_CASE("judge: the judge that broke on the request is the one asked on, with 
         error.only_this = req.model == "judge-b";
         return std::unexpected(std::move(error));
     });
-    Rooms rooms{model};
-    const auto verdict = judged_by_two(rooms);
-    REQUIRE(verdict);
-    CHECK(verdict->met);
+    const auto verdict = judged_by_two(model);
     const auto asked = model.requests();
     REQUIRE(asked.size() == 3);
     CHECK(asked[0].model == "judge-a");
-    CHECK(asked[0].max_tokens == 12'000);
+    CHECK(asked[0].max_tokens == of_a);
+    CHECK(asked[1].model == "judge-b");
+    CHECK(asked[1].max_tokens == of_b); // the first request to it too
     CHECK(asked[2].model == "judge-b");
-    CHECK(asked[2].max_tokens == 8'000);
+    CHECK(asked[2].max_tokens == of_b);
+    REQUIRE(verdict);
+    CHECK(verdict->met);
 }
 
 TEST_CASE("judge: one that is down may be back, whatever the next one's key is", "[agent][judge]") {
