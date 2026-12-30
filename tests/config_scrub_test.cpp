@@ -548,6 +548,54 @@ TEST_CASE("scrub: a line of a private key without a digit is one", "[config][scr
     }
 }
 
+TEST_CASE("scrub: a line of a private key without a digit is one with a sign in it, too",
+          "[config][scrub]") {
+    // Failure first: a `+` or `/` ends a piece, and neither half of the line was long enough.
+    const auto clean = [](std::string_view text) { return lol::config::scrubbed(text, nullptr); };
+    const std::string line = "xewHXJBiQzzicaQUaUUxhuwGZk/TXeQNaxSvzAUzmmHdbXDgumOyzzDMYWEQuzot";
+    for (const std::size_t at : {0UZ, 1UZ, 26UZ, 40UZ, 63UZ}) {
+        for (const char sign : {'+', '/'}) {
+            auto one = line;
+            one[26] = 'k';
+            one[at] = sign;
+            CAPTURE(one);
+
+            struct Form {
+                std::string before;
+                std::string after;
+            };
+
+            for (const auto& [before, after] : std::vector<Form>{{"\n", ""},
+                                                                 {"\n", "\nPASS"},
+                                                                 {"\r\n", "\r\nb"},
+                                                                 {"\\n", "\\n\", 1"},
+                                                                 {"\n7: ", "\n8: b"},
+                                                                 {"\nk.pem-8-", "\nb"},
+                                                                 {"\nweb-1 | ", "\nweb-1 | b"},
+                                                                 {"\n  \"", "\\n\" +\n"},
+                                                                 {"\n    ", "==\nb"},
+                                                                 {" ", ""},
+                                                                 {"_", ""}}) {
+                CAPTURE(before, after);
+                const auto rest = after.starts_with("==") ? after.substr(2) : after;
+                CHECK(clean(std::string(kBegin) + before + one + after) == r() + rest);
+            }
+        }
+    }
+    // Paths have as many capitals, but something else on their line, or are called.
+    const std::string mark = "«the header of a private key»";
+    for (const std::string_view source :
+         {" * [MDN](https://developer.example.org/docs/Web/API/GPUPipelineError/GPUPipelineError)",
+          "[MDN](https://example.org/en-US/docs/Web/API/GPUPipelineError/GPUPipelineError)",
+          "import x from \"@types/docs/Web/API/GPUPipelineError/GPUPipelineError\";",
+          "see docs/Web/API/GPUPipelineError/GPUPipelineError/XMLHttpRequest/ABC",
+          "LLVMOrc/CAPIDefinitionGenerator/TryToGenerateDEFINITIONS/GPU(x);"}) {
+        CAPTURE(source);
+        CHECK(clean(std::format("{}\n{}\nend\n", kBegin, source)) ==
+              std::format("{}\n{}\nend\n", mark, source));
+    }
+}
+
 TEST_CASE("scrub: keys are counted in a text as they are in the keys themselves",
           "[config][scrub]") {
     using lol::config::holds_each;

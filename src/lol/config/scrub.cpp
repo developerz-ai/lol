@@ -10,6 +10,7 @@
 #include <limits>
 #include <map>
 #include <ranges>
+#include <tuple>
 
 namespace lol::config {
 
@@ -159,6 +160,55 @@ bool goes_on(std::string_view line) {
            (letters.size() >= kShortestLine && capitals > 0 && capitals < all);
 }
 
+// The base64 that ends a line of a key, and what the line has in front of it but for numbers and
+// blanks: `web-| ` of `web-1 | MIIE`. What a source puts behind it (a quote, a comma, a `+` that
+// joins two strings) is left out.
+struct LineEnd {
+    std::string front;
+    std::string_view letters; // without the `=` at its end
+};
+
+LineEnd line_end(std::string_view line) {
+    const auto trim = [&line] {
+        while (!line.empty() && !is_base64(line.back())) {
+            line.remove_suffix(1);
+        }
+    };
+    trim();
+    if (const auto before = line.find_last_not_of("+ \t");
+        line.ends_with('+') && before != std::string_view::npos &&
+        std::string_view("\"'`").contains(line[before])) {
+        line = line.substr(0, before);
+        trim();
+    }
+    line = line.substr(0, line.find_last_not_of('=') + 1);
+    auto from = line.size();
+    while (from > 0 && is_base64(line[from - 1]) && line[from - 1] != '=') {
+        --from;
+    }
+    LineEnd out{.front = {}, .letters = line.substr(from)};
+    std::ranges::copy_if(line.substr(0, from), std::back_inserter(out.front), [](char c) {
+        return !is_digit(c) && c != ' ' && c != '\t';
+    });
+    return out;
+}
+
+// Where the base64 of a line that has nothing else ends, when it is random by its case: with its
+// `+` and `/`, which would be a path's on any other line. Quotes, a number and a prefix are nothing
+// else: `web-1 | `, `k.pem:7:`, and `k.pem-8-`, but not the `en-` of a URL. 0: it is not such a
+// line.
+std::size_t bare_line_end(std::string_view line) {
+    const auto letters = line_end(line).letters;
+    const auto at = static_cast<std::size_t>(letters.data() - line.data());
+    const auto front = line.substr(0, line.substr(0, at).find_last_not_of(" \t") + 1);
+    const bool numbered =
+        front.ends_with('-') && front.size() > 1 && is_digit(front[front.size() - 2]);
+    const bool alone = std::ranges::none_of(front, is_letter) || front.ends_with(':') ||
+                       front.ends_with('|') || numbered;
+    const auto end = at + letters.size();
+    return alone && random_case(letters) && !line.substr(end).starts_with('(') ? end : 0;
+}
+
 // The body of a private key that has no END line, from behind its header at `at`: where it ends,
 // `at` when what follows is no body. It goes on for as long as the next piece of a key is near,
 // whatever stands between: a break, a line number, a file's name, a quote, the lines that say how
@@ -169,7 +219,21 @@ std::size_t body_end(std::string_view text, std::size_t at, std::size_t& plain) 
     text = text.substr(0, text.find(kPemBegin, at));
     auto end = at;
     auto i = std::max(at, plain);
+    auto line_stop = i; // where this one ends, and where the next one starts
+    auto next_line = i;
     while (i < text.size() && i - end <= kNear) {
+        if (i >=
+            line_stop) { // at the break: the `n` of an escaped one is a letter to the next piece
+            const auto line = next_line;
+            std::tie(line_stop, next_line) = line_at(text, line);
+            const auto size =
+                line_stop - line <= kNear ? bare_line_end(text.substr(line, line_stop - line)) : 0;
+            if (size > 0) {
+                end = line + size;
+                i = end;
+                continue;
+            }
+        }
         const auto from = i;
         while (i < text.size() && (is_digit(text[i]) || is_letter(text[i]))) {
             ++i;
@@ -228,39 +292,6 @@ bool random_letters(std::string_view letters) {
     return letters.size() >= kLeast && std::ranges::any_of(letters, is_upper) &&
            std::ranges::any_of(letters, [](char c) { return c >= 'a' && c <= 'z'; }) &&
            std::ranges::any_of(letters, [](char c) { return is_digit(c) || c == '+' || c == '/'; });
-}
-
-// The base64 that ends a line of a key, and what the line has in front of it but for numbers and
-// blanks: `web-| ` of `web-1 | MIIE`. What a source puts behind it (a quote, a comma, a `+` that
-// joins two strings) is left out.
-struct LineEnd {
-    std::string front;
-    std::string_view letters; // without the `=` at its end
-};
-
-LineEnd line_end(std::string_view line) {
-    const auto trim = [&line] {
-        while (!line.empty() && !is_base64(line.back())) {
-            line.remove_suffix(1);
-        }
-    };
-    trim();
-    if (const auto before = line.find_last_not_of("+ \t");
-        line.ends_with('+') && before != std::string_view::npos &&
-        std::string_view("\"'`").contains(line[before])) {
-        line = line.substr(0, before);
-        trim();
-    }
-    line = line.substr(0, line.find_last_not_of('=') + 1);
-    auto from = line.size();
-    while (from > 0 && is_base64(line[from - 1]) && line[from - 1] != '=') {
-        --from;
-    }
-    LineEnd out{.front = {}, .letters = line.substr(from)};
-    std::ranges::copy_if(line.substr(0, from), std::back_inserter(out.front), [](char c) {
-        return !is_digit(c) && c != ' ' && c != '\t';
-    });
-    return out;
 }
 
 bool is_word_letter(char c) {
