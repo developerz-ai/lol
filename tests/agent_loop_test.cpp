@@ -1906,13 +1906,17 @@ TEST_CASE("loop: the page behind a spill preview starts at a line of the saved t
           "[agent][loop]") {
     // Failure first: the lines of what is shown were counted, where a private key is one mark, so
     // the next page began in the middle of the key, and nothing said there that it was one.
-    const std::size_t short_keys = GENERATE(0UZ, 20UZ); // their marks are longer: less is shown
+    const bool short_keys = GENERATE(false, true); // their marks are longer: less is shown
+    static const auto short_key = [] {
+        static const lol::config::Scrubber known{std::vector<std::string>{"abcd1234"}};
+        return &known;
+    };
     Rig rig;
     std::string big =
-        std::format("{}\n{}-----END PRIVATE KEY-----\n", kPemBegin, lol::test::pem_body(900));
+        std::format("{}\n{}-----END PRIVATE KEY-----\n", kPemBegin, lol::test::pem_body(300));
     const auto key_lines = static_cast<std::size_t>(std::ranges::count(big, '\n'));
-    for (std::size_t i = 0; i < short_keys; ++i) {
-        big += std::format("{} {}\n", i, kFakeKey);
+    for (int i = 0; short_keys && i < 100; ++i) {
+        big += std::format("{} abcd1234 abcd1234 abcd1234 abcd1234 abcd1234\n", i);
     }
     big += plain_lines(2 * lol::tools::kStepCapBytes);
     rig.tools.add("read", [&](const auto& c, const auto&) { return ok(c, big); }, true);
@@ -1922,7 +1926,7 @@ TEST_CASE("loop: the page behind a spill preview starts at a line of the saved t
     run_async([&](auto ex) {
         return [](auto ex2, Rig& r, Messages& h) -> asio::awaitable<TurnEnd> {
             auto services = r.services();
-            services.scrubber = fake_keys;
+            services.scrubber = short_key;
             Agent agent(ex2, r.spec(), std::move(services));
             auto e = co_await agent.run("look");
             h = agent.history();
@@ -1949,8 +1953,11 @@ TEST_CASE("loop: the page behind a spill preview starts at a line of the saved t
         }
         return big.substr(from, big.find('\n', from) - from);
     };
-    CHECK(line(next).starts_with(head.substr(head.rfind('\n') + 1)));
-    CHECK(head.contains("\n" + lol::config::scrubbed(line(next - 1), fake_keys()) + "\n"));
+    const auto shown_line = [&](std::size_t n) {
+        return lol::config::scrubbed(line(n), short_key());
+    };
+    CHECK(shown_line(next).starts_with(head.substr(head.rfind('\n') + 1)));
+    CHECK(head.contains("\n" + shown_line(next - 1) + "\n"));
 }
 
 TEST_CASE("loop: a spill preview keeps its end behind the header of a private key",

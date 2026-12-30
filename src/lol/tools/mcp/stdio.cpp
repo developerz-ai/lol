@@ -91,8 +91,7 @@ public:
         , child_(std::move(child))
         , name_(std::move(name))
         , options_(options)
-        , secrets_(std::move(secrets))
-        , known_(secrets_) {
+        , secrets_(std::move(secrets)) {
         child_->set_grace(options_.kill_grace);
     }
 
@@ -222,10 +221,9 @@ public:
 
     std::string diagnostics() const override {
         std::string out = dead_reason_.empty() ? std::string("connection closed") : dead_reason_;
-        // Cut through no credential, and redacted before it is cut to lines: a part of one is known
-        // to nobody.
-        const auto said = config::last_bytes(stderr_tail_, kStderrTail, &known_);
-        if (const auto tail = last_lines(redact(std::string(said)), 5); !tail.empty()) {
+        // Redacted before it is cut to lines: a credential spanning the cut would leave a part
+        // behind.
+        if (const auto tail = last_lines(redact(end_of_stderr()), 5); !tail.empty()) {
             out += "; stderr: " + tail;
         } else if (const auto printed = last_lines(redact(printed_lines()), 5); !printed.empty()) {
             out += "; stdout: " + printed;
@@ -245,6 +243,31 @@ public:
     }
 
 private:
+    [[nodiscard]] std::size_t longest_secret() const {
+        return secrets_.empty() ? 0 : secrets_.front().size();
+    }
+
+    // The last bytes of stderr, cut through no key shape and no credential, however short: a part
+    // of one is known to nobody.
+    [[nodiscard]] std::string end_of_stderr() const {
+        const std::string_view all = stderr_tail_;
+        for (auto max = kStderrTail;;) {
+            const auto end = config::last_bytes(all, max, nullptr);
+            const auto from = all.size() - end.size();
+            auto cut = from;
+            for (const auto& secret : secrets_) {
+                const auto at = cut > 0 ? all.rfind(secret, cut - 1) : std::string_view::npos;
+                if (at != std::string_view::npos) {
+                    cut = std::max(cut, at + secret.size());
+                }
+            }
+            if (cut == from) {
+                return std::string(end);
+            }
+            max = all.size() - cut;
+        }
+    }
+
     struct Pending {
         asio::steady_timer timer;
         std::optional<std::expected<json::value, RpcError>> result;
@@ -405,7 +428,8 @@ private:
                                                          asio::as_tuple(asio::use_awaitable));
             auto& [ec, n] = awaited;
             self->stderr_tail_.append(buf.data(), n);
-            const auto kept = kStderrTail + config::longest_secret(&self->known_);
+            const auto kept =
+                kStderrTail + std::max(config::kLongestSecret, self->longest_secret());
             if (self->stderr_tail_.size() > 2 * kept) {
                 self->stderr_tail_.erase(0, self->stderr_tail_.size() - kept);
             }
@@ -522,7 +546,6 @@ private:
     std::string name_;
     StdioOptions options_;
     std::vector<std::string> secrets_; // longest first
-    config::Scrubber known_;           // them, for a cut that goes through none
     LineFramer framer_;
     std::map<std::int64_t, Pending*> pending_;
     std::int64_t next_id_ = 1;

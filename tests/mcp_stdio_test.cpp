@@ -360,23 +360,25 @@ TEST_CASE("mcp stdio: a multi-line credential across the stderr cut is redacted 
 TEST_CASE("mcp stdio: a credential on the edge of the stderr that is kept is redacted whole",
           "[tools][mcp]") {
     // Failure first: the last 8 KB were kept and only then searched, and began inside of it.
-    ServerConfig server;
-    server.name = "says";
-    server.kind = lol::tools::mcp::Kind::stdio;
-    server.command = "/bin/sh";
-    server.args = {"-c", R"(printf '%09000d%s%08180d' 0 "$SERVICE_TOKEN" 0 >&2; exit 1)"};
-    server.env = {{"SERVICE_TOKEN", "svc-s3cr3t-5150-abcdefgh"}};
-    boost::asio::io_context io;
-    auto s = start(io, server);
-    REQUIRE_FALSE(run(io, s.client->handshake(Clock::now() + 10s)));
-    REQUIRE(lol::test::run_until(
-        io, [&s] { return s.transport->diagnostics().ends_with(std::string(8000, '0')); }));
-    const auto said = s.transport->diagnostics();
-    for (const auto* const part : {"svc-", "s3cr3t", "5150", "abcd", "efgh"}) {
-        CAPTURE(part);
-        CHECK_FALSE(said.contains(part));
+    for (const std::string token : {"q7Zx", "q7ZxW4p", "q7Zx-W4pR-abcd-efgh-JKLM"}) {
+        CAPTURE(token);
+        const auto half = token.size() / 2;
+        ServerConfig server;
+        server.name = "says";
+        server.kind = lol::tools::mcp::Kind::stdio;
+        server.command = "/bin/sh";
+        server.args = {"-c",
+                       std::format("printf '%09000d%s%0{}d' 0 \"$SERVICE_TOKEN\" 0 >&2; exit 1",
+                                   (8UZ * 1024) - half)};
+        server.env = {{"SERVICE_TOKEN", token}};
+        boost::asio::io_context io;
+        auto s = start(io, server);
+        REQUIRE_FALSE(run(io, s.client->handshake(Clock::now() + 10s)));
+        REQUIRE(lol::test::run_until(
+            io, [&s] { return s.transport->diagnostics().ends_with(std::string(8000, '0')); }));
+        CHECK_FALSE(s.transport->diagnostics().contains(token.substr(token.size() - half)));
+        run(io, s.transport->close());
     }
-    run(io, s.transport->close());
 }
 
 TEST_CASE("mcp stdio: cancelling a call whose write is blocked still kills the server",
