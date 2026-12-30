@@ -558,6 +558,27 @@ TEST_CASE("run: beside gaps that say what owes them, the others go", "[agent][ru
     CHECK(sent({"reject NaN too"}).contains("- reject NaN too"));
 }
 
+TEST_CASE("run: a gap that quotes the goal as the judge was shown it is owed",
+          "[agent][run][judge]") {
+    // The judge reads a mark where the user wrote the header of a private key, and quotes that.
+    const auto prompt = std::format("refuse a file with only {} in it", kPemBegin);
+    Rig rig(prompt);
+    rig.goal.set_done_when({"docs"});
+    rig.model.respond([](const auto&) { return FakeProvider::Reply(say(std::string(kReport))); });
+    const std::string quote =
+        R"("refuse a file with only «the header of a private key» in it": it loads)";
+    rig.judge_model.push(say(verdict(false, {"item 1: write them", quote, "reject NaN too"})));
+    rig.judge_model.push(say(verdict(true)));
+    (void)drive_rig(rig, prompt);
+    CHECK(last_text(rig.judge_model.requests().at(0))
+              .contains("refuse a file with only «the header of a private key» in it"));
+    const auto told = last_text(rig.model.requests().at(1));
+    INFO(told);
+    CHECK(told.contains("item 1: write them"));
+    CHECK(told.contains(quote));
+    CHECK_FALSE(told.contains("reject NaN too"));
+}
+
 TEST_CASE("run: a judge is waited for when its provider is down, not when it talks nonsense",
           "[agent][run]") {
     // Seen: 30 s of pauses between five answers that came at once and held no verdict.

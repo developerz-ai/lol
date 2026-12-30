@@ -192,6 +192,21 @@ bool is_owed(std::string_view gap, std::size_t items, std::string_view goal) {
            goal.contains(folded(gap.substr(1, close - 1)));
 }
 
+// What the judge is asked about, as it reads it: the goal, each line the user added and each item
+// without keys by itself, since one that names a key's header reaches into the next otherwise. What
+// the judge quotes is looked up in these, too.
+Pins as_shown(const Agent& agent, const Pins& pins) {
+    const auto each = [&agent](std::vector<std::string> texts) {
+        for (auto& text : texts) {
+            text = agent.scrubbed(text);
+        }
+        return texts;
+    };
+    return {.goal = agent.scrubbed(pins.goal),
+            .done_when = each(pins.done_when),
+            .user_lines = each(pins.user_lines)};
+}
+
 // A judge that finds one more thing each round buries a finished run: beside gaps that say what
 // owes them, those that do not go. Alone they stay, since the judge may be right and only miss the
 // form.
@@ -364,7 +379,7 @@ boost::asio::awaitable<std::vector<std::string>> bent_gaps(Agent& agent,
     // Without keys, each by itself, before they are one question.
     const auto change =
         agent.scrubbed(rows_of(evidence.loosened, files)) + (shown.empty() ? diff : shown);
-    const auto goal = agent.scrubbed(pins.goal_with_user_lines());
+    const auto goal = pins.goal_with_user_lines();
     const auto sources = read_before(evidence, files);
     const auto answer = co_await on_behalf(
         agent, judging.judge.ask(bent_question(goal, sources, change), failover_notice(observer)));
@@ -784,7 +799,8 @@ drive(Agent& agent, Goal& goal, std::string prompt, Judging* judging, Observer& 
             }
         }
         const auto& evidence = *collected;
-        auto judged = co_await verdict_of(agent, *judging, pins, evidence, observer);
+        const auto asked = as_shown(agent, pins);
+        auto judged = co_await verdict_of(agent, *judging, asked, evidence, observer);
         if (!judged) {
             co_return cancelled();
         }
@@ -812,7 +828,7 @@ drive(Agent& agent, Goal& goal, std::string prompt, Judging* judging, Observer& 
             verdict.met = true; // it would wait, and nothing runs that could still bring anything
         }
         if (verdict.met) {
-            auto gaps = co_await bent_gaps(agent, *judging, pins, evidence, asked_about, observer);
+            auto gaps = co_await bent_gaps(agent, *judging, asked, evidence, asked_about, observer);
             if (agent.cancelled()) {
                 co_return cancelled();
             }
@@ -929,7 +945,7 @@ drive(Agent& agent, Goal& goal, std::string prompt, Judging* judging, Observer& 
         if (verdict.gaps.empty()) {
             verdict.gaps.emplace_back(kStillAtWork);
         }
-        keep_owed(verdict.gaps, pins);
+        keep_owed(verdict.gaps, asked);
         ++round;
         for (const auto& gap : verdict.gaps) {
             sent_back.push_back(std::format("round {}: {}", round, gap));

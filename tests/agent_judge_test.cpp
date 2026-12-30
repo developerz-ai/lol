@@ -515,19 +515,30 @@ TEST_CASE("judge: a private key's header in one part of the evidence takes no ot
     ev.final_text = "Verified: go test -run TestParsePKCS8PrivateKey → exit 0";
     FakeProvider model;
     model.push(say(verdict_json(true)));
+    const std::vector<std::string> items{
+        std::format("`load()` refuses a file with nothing but `{}` in it", kPemBegin),
+        "`go test -run TestParsePKCS8PrivateKey ./...` passes",
+        "the docs name `-----END PRIVATE KEY-----`"};
     const auto judged = run_co(
-        [](FakeProvider& m, const Evidence& evidence) -> asio::awaitable<bool> {
+        [](FakeProvider& m,
+           const std::vector<std::string>& list,
+           const Evidence& evidence) -> asio::awaitable<bool> {
             Judge judge(m, "j", std::string(kJudgePrompt), [](std::string_view text) {
                 return lol::config::scrubbed(text, nullptr);
             });
-            const auto v = co_await judge.judge("goal", {"item"}, evidence);
+            const auto v = co_await judge.judge("goal", list, evidence);
             co_return v.has_value();
         },
         model,
+        items,
         ev);
     CHECK(judged);
     const auto asked = last_text(model.requests().at(0));
     INFO(asked);
+    CHECK(asked.contains(
+        "1. `load()` refuses a file with nothing but `«the header of a private key»` in it\n"
+        "2. `go test -run TestParsePKCS8PrivateKey ./...` passes\n"
+        "3. the docs name `-----END PRIVATE KEY-----`\n"));
     CHECK(asked.contains("- #1 [main] grep -rn -- '«the header of a private key»' src → exit 1\n"
                          "  | exit=1 (3 ms)\n"
                          "- #2 [main] go test -run TestParsePKCS8PrivateKey ./... → exit 0\n"));
@@ -918,6 +929,8 @@ TEST_CASE("run: a line the user typed mid-run reaches the judge, below the goal 
     const auto inbox = std::make_shared<Mailbox>();
     rig.tools.add("note", [&](const auto& c, const auto&) {
         inbox->post(Mail{.from = "user", .text = "no PR, just commit"});
+        inbox->post(Mail{.from = "user", .text = std::format("refuse {} alone", kPemBegin)});
+        inbox->post(Mail{.from = "user", .text = "and run TestParsePKCS8PrivateKey"});
         return ok(c, "noted");
     });
     rig.model.push(calls({call("n1", "note", {})}));
@@ -947,7 +960,10 @@ TEST_CASE("run: a line the user typed mid-run reaches the judge, below the goal 
     // The goal first: a list in front of it would read as the goal.
     CHECK(
         asked.contains("GOAL=make the tests pass\n\nThe user added while it ran (the newest last; "
-                       "these win over the goal where they differ):\n- no PR, just commit\n"));
+                       "these win over the goal where they differ):\n- no PR, just commit\n"
+                       // each scrubbed by itself: no line takes the next one for a key's body
+                       "- refuse «the header of a private key» alone\n"
+                       "- and run TestParsePKCS8PrivateKey\n"));
 }
 
 TEST_CASE("run: a judge that never says `progress` cannot keep a flailing run going",
