@@ -1,6 +1,7 @@
 #include "lol/config/scrub.hpp"
 #include "lol/simd/simd.hpp"
 
+#include "support/der_key.hpp"
 #include "support/fake_key.hpp"
 #include "support/simd_fakes.hpp"
 
@@ -692,6 +693,21 @@ TEST_CASE("scrub: a list of names between a header and an END line is no key", "
         {"K7QF", "W2ND", "B8RT", "M4XZ", "T9LC", "H3VG", "P6SJ", "D5YU", "N1EA", "C0WK"},
         {"k7qf", "w2nd", "b8rt", "m4xz", "t9lc", "h3vg", "p6sj", "d5yu", "n1ea", "c0wk"},
         {"Alpha", "Gimel", "Delta", "Omega", "Theta", "Sigma", "Kappa", "Zebra", "Quoin"},
+        // Its first letters are a SEQUENCE of 62 bytes, and all of them that long.
+        {"MD5",
+         "SHA1",
+         "SHA224",
+         "SHA256",
+         "SHA384",
+         "SHA512",
+         "RIPEMD160",
+         "Whirlpool",
+         "Blake2b",
+         "Blake2s",
+         "Keccak256",
+         "SM3",
+         "Streebog",
+         "MD4"},
         // Seven letters are the middle width, and enough for a key, but of a few lines only.
         {"Ed25519",
          "Rsa",
@@ -775,15 +791,15 @@ TEST_CASE("scrub: a header that is named hides nothing in front of the next key"
 
 TEST_CASE("scrub: a private key is no list for a few letters that are the same",
           "[config][scrub]") {
-    // Failure first: in 1 of 700 files with an elliptic curve key without its public part. The
-    // last of its two lines has a few letters, and one was the letter above it. Made up.
-    // By its case and the runs of its letters that long line is none of a key: the END line tells.
+    // Failure first: the last line of a short key has a few letters, and one was the letter above
+    // it. This one, which is made up, has no structure, as one that is encrypted or not whole. By
+    // its case and the runs of its letters that long line is none of a key: the END line tells.
     const std::string line =
-        std::string("MDECAQEEIAr7+KQzRWC/CMX4vnT9SLb+") + "WDYe2HUPFJa/3GoKI8TNq+VBXZcMRAwQ";
+        std::string("QDECAQEEIAr7+KQzRWC/CMX4vnT9SLb+") + "WDYe2HUPFJa/3GoKI8TNq+VBXZcMRAwQ";
     REQUIRE(line.size() == 64);
     REQUIRE(lol::config::scrubbed(std::format("{}\n{}\n", kBegin, line), nullptr).contains(line));
     // Or the key has that one line, as an Ed25519 key does.
-    for (const auto* last : {"", "\nzQcH", "\nMQcH", "\nzDcH==", "\nMDcH", "\nMDEH", "\nMDEC=="}) {
+    for (const auto* last : {"", "\nzQcH", "\nQQcH", "\nzDcH==", "\nQDcH", "\nQDEH", "\nQDEC=="}) {
         CAPTURE(last);
         CHECK(lol::config::scrubbed(std::format("a\n{}\n{}{}\n{}\nb\n", kBegin, line, last, kEnd),
                                     nullptr) == "a\n" + r() + "\nb\n");
@@ -869,6 +885,122 @@ TEST_CASE("scrub: a private key between its header and its END line is one at an
             }
             CHECK(clean(text) == std::format("a: 1\n{}{}\nb: 2\n", form.before, r()));
         }
+    }
+}
+
+TEST_CASE("scrub: a private key is known by its structure, whatever its seed and its lines are",
+          "[config][scrub]") {
+    // Failure first: an Ed25519 key with a seed of one byte over and over, wrapped at four letters.
+    // Its lines are as alike as those of a list, and `read` showed them.
+    struct Form {
+        std::string before; // of each line, the header's and the END line's too
+        std::string after;
+    };
+
+    const auto form = GENERATE(values<Form>({
+        {"", "\n"},
+        {"", "\r\n"},
+        {"", "\\n"},             // in JSON
+        {"    \"", "\\n\" +\n"}, // in a source file
+        {"  '", "',\n"},
+        {"+", "\n"},
+        {"// ", "\n"},
+        {"12:00 INFO ", "\n"},
+        {"", " "}, // folded into one line
+    }));
+    for (const auto& seed : lol::test::der_seeds()) {
+        for (const auto& key : lol::test::der_keys(seed)) {
+            for (const std::size_t width : {1UZ,
+                                            2UZ,
+                                            3UZ,
+                                            4UZ,
+                                            5UZ,
+                                            6UZ,
+                                            7UZ,
+                                            8UZ,
+                                            9UZ,
+                                            10UZ,
+                                            11UZ,
+                                            12UZ,
+                                            13UZ,
+                                            14UZ,
+                                            15UZ,
+                                            64UZ}) {
+                for (const bool uneven : {false, true}) {
+                    std::string text = form.before + key.begin() + form.after;
+                    for (std::size_t at = 0, n = 0; at < key.letters.size(); ++n) {
+                        // Of 3 letters or more, as a `"+` alone may join two strings of a source.
+                        const auto size =
+                            uneven ? std::max(std::min(width, 3UZ), width - n * 5 % width) : width;
+                        text += form.before + key.letters.substr(at, size) + form.after;
+                        at += size;
+                    }
+                    text += form.before + key.end();
+                    if (text.size() > lol::config::kLongestSecret) {
+                        continue; // further apart than a key is long
+                    }
+                    CAPTURE(key.kind, seed, width, uneven, form.before, form.after);
+                    CHECK(lol::config::scrubbed("a: 1\n" + text + "\nb: 2\n", nullptr) ==
+                          std::format("a: 1\n{}{}\nb: 2\n", form.before, r()));
+                }
+            }
+        }
+    }
+}
+
+TEST_CASE("scrub: the structure of a private key is found beside what is none of it",
+          "[config][scrub]") {
+    for (const auto& seed : lol::test::der_seeds()) {
+        for (const auto& key : lol::test::der_keys(seed)) {
+            for (const std::size_t width : {3UZ, 4UZ, 8UZ, 15UZ}) {
+                CAPTURE(key.kind, seed, width);
+                std::string comments = key.begin() + "\n";
+                std::string levels = "0:01 INFO " + key.begin() + "\n";
+                std::string joined = "\"" + key.begin() + "\" + "; // in one line of a source
+                for (std::size_t at = 0, n = 0; at < key.letters.size(); at += width, ++n) {
+                    const auto line = key.letters.substr(at, width);
+                    comments += line + (n % 4 == 1 ? "\nComment: web\n" : "\n");
+                    joined += "\"" + line + "\" + ";
+                    levels += std::format("0:01 {} {}\n", n % 3 == 0 ? "WARN" : "INFO", line);
+                }
+                comments += key.end();
+                levels += "0:02 INFO " + key.end();
+                joined += "\"" + key.end() + "\"";
+                if (levels.size() > lol::config::kLongestSecret) {
+                    continue;
+                }
+                CHECK(lol::config::scrubbed(comments, nullptr) == r());
+                CHECK(lol::config::scrubbed(joined, nullptr) == "\"" + r() + "\"");
+                CHECK(lol::config::scrubbed(levels, nullptr) == "0:01 INFO " + r());
+            }
+        }
+    }
+}
+
+TEST_CASE("scrub: a private key that is not whole is known by its letters", "[config][scrub]") {
+    // The structure says to the byte how long it is. Without it the letters of a random seed are
+    // still those of a key, and the ones of a seed of zeros could be anything.
+    const auto text = [](const lol::test::DerKey& key, std::string_view letters) {
+        std::string out = key.begin() + "\n";
+        for (std::size_t at = 0; at < letters.size(); at += 4) {
+            out += std::string(letters.substr(at, 4)) + "\n";
+        }
+        return out + key.end();
+    };
+    const auto zeros = lol::test::der_keys(lol::test::der_seeds().front()).front();
+    const auto random = lol::test::der_keys(lol::test::der_seeds().back()).front();
+    CHECK(lol::config::scrubbed(text(zeros, zeros.letters), nullptr) == r());
+    for (const auto& letters :
+         {zeros.letters.substr(0, zeros.letters.size() - 1), zeros.letters + "AA"}) {
+        CAPTURE(letters);
+        CHECK(lol::config::scrubbed(text(zeros, letters), nullptr)
+                  .starts_with("«the header of a private key»\nMC4C\n"));
+    }
+    CHECK(lol::config::scrubbed(text(random, random.letters), nullptr) == r());
+    for (const auto& letters :
+         {random.letters.substr(0, random.letters.size() - 1), random.letters + "AA"}) {
+        CAPTURE(letters);
+        CHECK(lol::config::scrubbed(text(random, letters), nullptr) == r());
     }
 }
 

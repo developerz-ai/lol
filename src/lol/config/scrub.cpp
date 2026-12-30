@@ -169,17 +169,14 @@ struct LineEnd {
 };
 
 LineEnd line_end(std::string_view line) {
-    const auto trim = [&line] {
-        while (!line.empty() && !is_base64(line.back())) {
-            line.remove_suffix(1);
-        }
-    };
-    trim();
+    line = line.substr(0, line.find_last_not_of(" \t\r") + 1);
     if (const auto before = line.find_last_not_of("+ \t");
         line.ends_with('+') && before != std::string_view::npos &&
         std::string_view("\"'`").contains(line[before])) {
         line = line.substr(0, before);
-        trim();
+    }
+    while (!line.empty() && !is_base64(line.back())) {
+        line.remove_suffix(1);
     }
     line = line.substr(0, line.find_last_not_of('=') + 1);
     auto from = line.size();
@@ -297,18 +294,62 @@ bool is_word_letter(char c) {
     return is_digit(c) || is_letter(c);
 }
 
+// Letters of base64, in the pieces that a text has them in.
+using Pieces = std::vector<std::string_view>;
+
+// Without the `+` of a diff or the `//` of a comment on each of them, which are base64, too.
+Pieces without_sign(Pieces pieces) {
+    while (!pieces.empty() && std::ranges::all_of(pieces, [&pieces](std::string_view piece) {
+        return !piece.empty() && piece.front() == pieces.front().front() &&
+               !is_word_letter(piece.front());
+    })) {
+        std::ranges::for_each(pieces, [](std::string_view& piece) { piece.remove_prefix(1); });
+    }
+    return pieces;
+}
+
+// Whether they are all of a private key by what they say themselves, whatever its seed is and
+// however its lines were cut: the name of OpenSSH's format, or a DER SEQUENCE that is as long as
+// they are and has a number (PKCS#8, PKCS#1, SEC1) or a SEQUENCE (an encrypted PKCS#8) first.
+bool is_whole_key(const Pieces& pieces) {
+    constexpr std::string_view kOpenssh = "b3BlbnNzaC1rZXktdjEA"; // `openssh-key-v1` and a zero
+    constexpr std::string_view kLetters =
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    std::string start;
+    std::size_t size = 0;
+    for (const auto piece : pieces) {
+        start += piece.substr(0, kOpenssh.size() - start.size());
+        size += piece.size();
+    }
+    if (start.size() < kOpenssh.size() || size % 4 == 1) {
+        return false;
+    }
+    std::uint64_t bits = 0; // of the first six bytes
+    for (const char letter : std::string_view(start).substr(0, 8)) {
+        bits = bits << 6U | kLetters.find(letter);
+    }
+    const auto byte = [bits](std::size_t at) -> std::size_t {
+        return bits >> (40 - 8 * at) & 0xFFU;
+    };
+    // The length, or how many bytes that has: one of three is of more than a key may have.
+    auto length = byte(1);
+    std::size_t at = 2;
+    if (length == 0x81) {
+        length = byte(2);
+        at = 3;
+    } else if (length == 0x82) {
+        length = byte(2) << 8U | byte(3);
+        at = 4;
+    }
+    return start == kOpenssh || (byte(0) == 0x30 && (byte(at) == 0x02 || byte(at) == 0x30) &&
+                                 at + length == size * 3 / 4);
+}
+
 // Whether letters that stand in lines one below the other are those of a key: random ones, in one
 // width on half of the lines at least, or uneven but random by their case alone. Names of one width
 // may be as mixed, but they are alike: in half of 698 lists of real source more than one letter in
 // two was the one above it. In a key it is one in 64, and was 13 % at most in those tried.
-bool wrapped_lines(std::vector<std::string_view> lines) {
-    // The `+` of a diff and the `//` of a comment stand on each line, and are base64, too.
-    while (!lines.empty() && std::ranges::all_of(lines, [&lines](std::string_view line) {
-        return line.starts_with(lines.front().substr(0, 1)) && !line.empty() &&
-               !is_word_letter(line.front());
-    })) {
-        std::ranges::for_each(lines, [](std::string_view& line) { line.remove_prefix(1); });
-    }
+bool wrapped_lines(const Pieces& lines) {
     if (lines.size() < 2) {
         return false;
     }
@@ -336,30 +377,38 @@ bool wrapped_lines(std::vector<std::string_view> lines) {
     return !alike && ((one_width && random_letters(of_width)) || random_case(letters));
 }
 
-// Whether a text is a key by the letters in it, which all stand in runs of one length, the last one
-// shorter or not: one that was folded into a line, or into groups.
-bool one_width(std::string_view text) {
-    std::vector<std::string_view> runs;
+// All the letters of a text, as where a key was folded into a line, or into groups. The `+` that
+// joins two strings of a source is none.
+Pieces runs_of(std::string_view text) {
+    Pieces runs;
+    char before = '\0'; // the last one that is no blank
     for (std::size_t i = 0; i < text.size();) {
         auto end = i;
         while (end < text.size() && is_base64(text[end]) && text[end] != '=') {
             ++end;
         }
-        if (const auto run = text.substr(i, end - i); std::ranges::any_of(run, is_word_letter)) {
-            if (!runs.empty() &&
-                (runs.back().size() != runs.front().size() || run.size() > runs.front().size())) {
-                return false;
-            }
+        if (const auto run = text.substr(i, end - i);
+            !run.empty() && (run != "+" || !std::string_view("\"'`").contains(before))) {
             runs.push_back(run);
         }
-        i = std::max(end, i + 1);
+        end = std::max(end, i + 1);
+        before = text[end - 1] == ' ' ? before : text[end - 1];
+        i = end;
     }
-    return runs.size() == 1 ? random_letters(runs.front()) : wrapped_lines(std::move(runs));
+    return runs;
+}
+
+// Whether they are of one length, the last one shorter or not.
+bool one_width(const Pieces& runs) {
+    return !runs.empty() && std::ranges::all_of(runs, [&runs](const std::string_view& run) {
+        return run.size() == runs.front().size() ||
+               (&run == &runs.back() && run.size() < runs.front().size());
+    });
 }
 
 // Whether what stands between the header of a private key and its END line is its body, at whatever
-// width that was wrapped. Lines with another front, as a comment or the level of a log has, are a
-// group of their own and hide none of them.
+// width that was wrapped: by its structure, or by its letters where it has none, as a key that is
+// encrypted under its `DEK-Info:`, or not all of it is there, or something else is between.
 bool wrapped_key(std::string_view between) {
     if (between.contains(kPemBegin)) {
         return false; // which is looked at by itself
@@ -370,7 +419,10 @@ bool wrapped_key(std::string_view between) {
             text += between[i];
         }
     }
-    std::map<std::string, std::vector<std::string_view>> groups; // the ends of lines, by the front
+    // The ends of the lines above the END line, and of all by what the lines have in front of them:
+    // a comment has something else there than a key's line, and so may each line of a log.
+    Pieces above;
+    std::map<std::string, Pieces> groups;
     for (std::size_t at = 0; at < text.size();) {
         const auto [stop, next] = line_at(text, at);
         const auto line = std::string_view(text).substr(at, stop - at);
@@ -378,14 +430,26 @@ bool wrapped_key(std::string_view between) {
         // Behind its letters a line of a key has nothing but what a source needs there. Any other
         // sign ends what stands in front of them: of the END line's, or of none on a blank line.
         const auto end = line.find_last_not_of(" \t\r");
-        if (std::ranges::any_of(line, is_word_letter) &&
-            (is_base64(line[end]) || std::string_view("\"'`,;\\").contains(line[end]))) {
-            if (const auto [front, letters] = line_end(line); !letters.empty()) {
-                groups[front].push_back(letters);
+        if (end == std::string_view::npos ||
+            (!is_base64(line[end]) && !std::string_view("\"'`,;\\").contains(line[end]))) {
+            continue;
+        }
+        if (const auto [front, letters] = line_end(line); !letters.empty()) {
+            groups[front].push_back(letters);
+            if (stop < text.size()) {
+                above.push_back(letters);
             }
         }
     }
-    return std::ranges::any_of(groups | std::views::values, wrapped_lines) || one_width(text);
+    const auto runs = runs_of(text);
+    for (auto& lines : groups | std::views::values) {
+        lines = without_sign(std::move(lines));
+    }
+    return is_whole_key(without_sign(std::move(above))) || is_whole_key(runs) ||
+           std::ranges::any_of(groups | std::views::values, is_whole_key) ||
+           std::ranges::any_of(groups | std::views::values, wrapped_lines) ||
+           (runs.size() == 1 ? random_letters(runs.front())
+                             : one_width(runs) && wrapped_lines(runs));
 }
 
 // The return of a line end of two bytes, also where the text ends between them. A configured key is
