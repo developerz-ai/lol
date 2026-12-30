@@ -161,6 +161,39 @@ TEST_CASE("write: a mark of the scrubber is never written over a key", "[tools][
     CHECK(slurp(h.dir, "about.md") == "Now: " + mark + "\n");
 }
 
+TEST_CASE("write: a mark goes over no key, whatever line ends it or the file has",
+          "[tools][write]") {
+    // Failure first: a key of `\n` was none in a file of `\r\n`, nor the other way round.
+    const std::string lf = "alpha-1111\nbravo-2222\ncharlie-3333";
+    const std::string crlf = "alpha-1111\r\nbravo-2222\r\ncharlie-3333";
+    const auto configured = GENERATE_COPY(lf, crlf);
+    const auto written = GENERATE_COPY(lf, crlf);
+    const lol::config::Scrubber known{std::vector{configured}};
+    ToolHarness h;
+    h.services.scrubber = [&known] { return &known; };
+    const auto theirs = std::format("PORT=1\r\nKEY=\"{}\"\r\n", written);
+    put(h.dir, "a.env", theirs);
+    read_it(h, "a.env");
+    for (const auto mark : {lol::config::kRedacted, lol::config::kHeaderNamed}) {
+        const auto r = write(h, "a.env", std::format("PORT=2\nKEY=\"{}\"\n", mark));
+        CAPTURE(configured, written, r.content);
+        CHECK(r.is_error);
+        CHECK(has(r.content, "in your text stands for a key"));
+        CHECK(slurp(h.dir, "a.env") == theirs);
+    }
+}
+
+TEST_CASE("write: looking for a key stops at the first one", "[tools][write]") {
+    ToolHarness h;
+    h.services.scrubber = lol::test::fake_keys;
+    const auto path = put(h.dir, "a.log", std::format("KEY={}\n", lol::test::kFakeKey));
+    std::filesystem::resize_file(path, 200UZ * 1024 * 1024); // a hole behind it: no disk used
+    const auto before = lol::config::bytes_searched();
+    const auto r = write(h, "a.log", std::format("KEY={}\n", lol::config::kRedacted));
+    CHECK(has(r.content, "in your text stands for a key"));
+    CHECK(lol::config::bytes_searched() - before < 5UZ * 1024 * 1024);
+}
+
 TEST_CASE("write: a refusal that cannot show the file does not count as a read", "[tools][write]") {
     ToolHarness h;
     const std::string binary("\0\1\2\3\0\0", 6);

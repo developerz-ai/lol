@@ -16,10 +16,6 @@ namespace lol::config {
 class Scrubber;
 } // namespace lol::config
 
-namespace lol::tools {
-class MappedFile;
-} // namespace lol::tools
-
 namespace lol::tools::edit {
 
 // A byte range [begin, end) of the text that was searched. Always a literal slice of it.
@@ -160,23 +156,6 @@ private:
 // The paths a write to `p` touches: `p`, plus where its symlinks lead when that differs. Every
 // one must pass the ownership check (files_owned).
 [[nodiscard]] std::vector<std::filesystem::path> write_targets(const std::filesystem::path& p);
-
-// A model may write a mark of the scrubber (config::kRedacted, config::kHeaderNamed) where the file
-// has a key: `read` shows one for a key over several lines, a history restored from lol.db for any,
-// and for all that follows a private key's header. No text puts one in the place of a key: that is,
-// has more of them than what it replaces, where a key is in that.
-//
-// The mark that `text` has more often than `replaced`; empty: none.
-[[nodiscard]] std::string_view added_mark(std::string_view text, std::string_view replaced);
-[[nodiscard]] std::expected<std::string_view, std::string> added_mark(std::string_view text,
-                                                                      const MappedFile& replaced);
-// What the scrubber takes out of a text or a file, in its order, the header of a private key that
-// is only named, too. `known`: whose keys; null: the key shapes alone.
-[[nodiscard]] std::vector<Span> keys_in(std::string_view text, const config::Scrubber* known);
-[[nodiscard]] std::expected<std::vector<Span>, std::string> keys_in(const MappedFile& file,
-                                                                    const config::Scrubber* known);
-// Whether `replaced` has a part of one of them.
-[[nodiscard]] bool touches(const std::vector<Span>& keys, Span replaced);
 
 // Lines like `// ... rest of code` or `# ... existing code ...`: an omission the model left in
 // place of real content. Returns the first such line (1-based), or 0.

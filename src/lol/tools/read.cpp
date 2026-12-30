@@ -8,6 +8,7 @@
 #include "lol/tools/builtin.hpp"
 #include "lol/tools/executor.hpp"
 #include "lol/tools/fs.hpp"
+#include "lol/tools/keys.hpp"
 #include "lol/tools/near.hpp"
 #include "lol/tools/process.hpp"
 #include "lol/tools/services.hpp"
@@ -27,7 +28,6 @@
 #include <cstdlib>
 #include <format>
 #include <optional>
-#include <span>
 #include <stop_token>
 #include <string>
 #include <system_error>
@@ -310,133 +310,60 @@ bool append_line(std::string& out,
     return true;
 }
 
-// Takes the secrets out of a page that go over a line break. Each line gets its number in front, so
-// such a secret is none any more to whoever scrubs the page later, and nothing tells that a page
-// which starts or ends inside one has a part of it. A secret within its line stays: they know it.
-class BrokenSecrets {
-public:
-    // `page` and `limit`: how much a page shows at most, in bytes and in lines.
-    BrokenSecrets(const config::Scrubber* known, std::size_t page, std::int64_t limit)
-        : known_(known)
-        , reach_(config::longest_secret(known))
-        , ahead_(std::cmp_less(limit, page / kMaxLineChars)
-                     ? static_cast<std::size_t>(limit) * kMaxLineChars
-                     : page) {}
+// More than a line shows, as its cut looks at what is behind it.
+constexpr std::size_t kLineHead = kMaxLineChars + 4;
 
-    struct Part {
-        std::uint64_t from;
-        std::size_t bytes;
-    };
+// How much of a text a page shows at most, or a line of it.
+std::size_t shown_at_most(Page page, std::int64_t limit) {
+    const auto lines = static_cast<std::uint64_t>(limit);
+    return std::max(lines < page.bytes / kMaxLineChars ? lines * kMaxLineChars : page.bytes,
+                    kLineHead);
+}
 
-    // What search() needs of the text (or as much of it as there is) before line() can tell what
-    // to take out of the one at `at`: from a longest secret in front of it to one behind the page.
-    [[nodiscard]] std::optional<Part> needs(std::uint64_t at, std::string_view head) const {
-        if (at + std::min(head.size(), kHead) <= searched_) {
-            return std::nullopt;
-        }
-        const std::size_t before = std::min<std::uint64_t>(at, reach_);
-        return Part{.from = at - before, .bytes = before + std::max(ahead_, kHead) + reach_};
-    }
-
-    void search(Part part, std::string_view text) {
-        searched_ = part.from + part.bytes - reach_;
-        from_ = part.from;
-        next_ = 0;
-        spans_.clear();
-        auto found = config::secrets_in(text, known_).spans;
-        if (text.contains("\r\n")) { // a key may be configured with the line ends of another system
-            add_without_returns(text, found);
-        }
-        std::size_t until = 0; // where the last of them ends
-        for (const auto& span : found) {
-            // One may start inside it: a key that ends in the name of a signed parameter.
-            if (span.from < until ||
-                text.substr(span.begin, span.end - span.begin).contains('\n')) {
-                spans_.push_back(span);
-                until = std::max(until, span.end);
-            }
-        }
-    }
-
-    struct Line {
-        std::string text; // empty: as it is
-        std::size_t full = 0;
-    };
-
-    // The start of the line at `at`, of `full` bytes, with a mark for each part of such a secret.
-    [[nodiscard]] Line line(std::uint64_t at, std::string_view head, std::size_t full) {
-        head = head.substr(0, std::min(full, kHead));
-        Line out;
-        std::size_t done = 0;
-        while (next_ < spans_.size() && from_ + spans_[next_].end <= at) {
-            ++next_;
-        }
-        for (const auto& span : std::span(spans_).subspan(next_)) {
-            const std::size_t begin = std::max(from_ + span.begin, at) - at;
-            const std::size_t end = std::clamp(from_ + span.end, at, at + head.size()) - at;
-            if (begin >= head.size()) {
-                break;
-            }
-            if (begin >= done && end > begin) { // else it goes on from the one before it
-                out.text.append(head.substr(done, begin - done)).append(config::kRedacted);
-            }
-            done = std::max(done, end);
-        }
-        if (!out.text.empty()) {
-            out.text.append(head.substr(done));
-            out.full = full - head.size() + out.text.size();
-        }
-        return out;
-    }
-
-private:
-    // More than a line shows, as its cut looks at what is behind it.
-    static constexpr std::size_t kHead = kMaxLineChars + 4;
-
-    // The secrets of `text` without the returns at the ends of its lines.
-    void add_without_returns(std::string_view text, std::vector<config::Scrubber::Span>& found) {
-        std::string plain;
-        plain.reserve(text.size());
-        std::vector<std::size_t> gone; // where the breaks are in `plain` that had one in front
-        for (std::size_t at = 0; at < text.size();) {
-            const auto end = std::min(text.find("\r\n", at), text.size());
-            plain += text.substr(at, end - at);
-            if (end < text.size()) {
-                gone.push_back(plain.size());
-            }
-            at = end + 1; // behind the return
-        }
-        const auto there = [&gone](std::size_t at) {
-            return at + static_cast<std::size_t>(std::ranges::upper_bound(gone, at) - gone.begin());
-        };
-        const auto in_plain = config::secrets_in(plain, known_).spans;
-        for (const auto& span : in_plain) {
-            found.push_back({.begin = there(span.begin),
-                             .end = there(span.end - 1) + 1,
-                             .from = there(span.from)});
-        }
-        std::ranges::sort(found, {}, &config::Scrubber::Span::begin);
-    }
-
-    const config::Scrubber* known_;
-    std::size_t reach_;
-    std::size_t ahead_;
-    std::uint64_t searched_ = 0; // up to there line() can tell
-    std::uint64_t from_ = 0;     // where the searched part starts
-    std::vector<config::Scrubber::Span> spans_;
-    std::size_t next_ = 0; // the first of them that may reach into the next line
+struct LineText {
+    std::string text;
+    std::size_t full = 0;
 };
+
+// The start of the line at `at`, of `full` bytes, with a mark for each key that goes over a line
+// break, or for the part of it that is there: nobody knows it any more behind the numbers of its
+// lines, nor by a part, where a page starts or ends in it. nullopt: the line has none, and a key
+// within it stays, as whoever scrubs the page later knows that one.
+std::expected<std::optional<LineText>, std::string>
+without_broken(Keys& keys, std::uint64_t at, std::string_view head, std::size_t full) {
+    head = head.substr(0, std::min(full, kLineHead));
+    std::string text;
+    std::size_t done = 0;
+    for (auto from = at;;) {
+        const auto found = keys.next(from, at + head.size());
+        if (!found) {
+            return std::unexpected(found.error());
+        }
+        const auto& key = *found;
+        if (!key) {
+            break;
+        }
+        from = key->end;
+        if (key->broken) {
+            const std::size_t begin = std::max(key->begin, at) - at;
+            text.append(head.substr(done, begin - done)).append(config::kRedacted);
+            done = std::min<std::uint64_t>(key->end - at, head.size());
+        }
+    }
+    if (text.empty()) {
+        return std::nullopt;
+    }
+    text.append(head.substr(done));
+    const auto now = full - head.size() + text.size();
+    return LineText{.text = std::move(text), .full = now};
+}
 
 class Pager {
 public:
     // `call`: the arguments of the next call besides offset (`diff: "a..b", path: "x"`), named in
     // the continuation hint when the offset alone would not say what to read.
     Pager(std::int64_t offset, std::int64_t limit, Page page, std::string call = {})
-        : offset_(offset)
-        , limit_(limit)
-        , page_(page)
-        , call_(std::move(call))
-        , secrets_(page.known, page.bytes, limit) {
+        : offset_(offset), limit_(limit), page_(page), call_(std::move(call)) {
         out_.reserve(page.bytes + kPageReserve); // one buffer per page, never regrown line by line
     }
 
@@ -454,30 +381,23 @@ public:
         return true;
     }
 
-    // The line at `at` of a text, of which `take` gives a part: the secrets that go over a line
-    // break are taken out of it. false as above.
-    template <class Take>
+    // The line at `at` of a text with these keys. false as above.
     std::expected<bool, std::string>
-    add(std::int64_t n, std::uint64_t at, std::string_view head, std::size_t full, Take&& take) {
-        if (shown_ < limit_) {
-            if (const auto part = secrets_.needs(at, head)) {
-                const auto text = std::forward<Take>(take)(part->from, part->bytes);
-                if (!text) {
-                    return std::unexpected(text.error());
-                }
-                secrets_.search(*part, *text);
-            }
-            if (const auto line = secrets_.line(at, head, full); !line.text.empty()) {
-                const bool added = add(n, line.text, line.full);
-                whole_ = whole_ && !added;
-                return added;
-            }
+    add(std::int64_t n, Keys& keys, std::uint64_t at, std::string_view head, std::size_t full) {
+        if (shown_ >= limit_) {
+            return add(n, head, full);
         }
-        return add(n, head, full);
+        const auto line = without_broken(keys, at, head, full);
+        if (!line) {
+            return std::unexpected(line.error());
+        }
+        if (!*line) {
+            return add(n, head, full);
+        }
+        const bool added = add(n, (*line)->text, (*line)->full);
+        lacks_key_ = lacks_key_ || added;
+        return added;
     }
-
-    // No secret was taken out of what it shows.
-    [[nodiscard]] bool whole() const { return whole_; }
 
     // `total`: how many lines `of` has (for a list: its entries, named by `what`).
     [[nodiscard]] std::string finish(std::uint64_t total,
@@ -489,7 +409,7 @@ public:
                        : std::format(
                              "(offset {} is past the end: {} has {} {})", offset_, of, total, what);
         }
-        if (!whole_) {
+        if (lacks_key_) {
             out_ +=
                 std::format("[{}: a key over several lines, which the file has as it is; change "
                             "the other lines with edit, a write is refused]\n",
@@ -512,22 +432,10 @@ private:
     Page page_;
     std::string call_;
     std::string out_;
-    BrokenSecrets secrets_;
     std::int64_t shown_ = 0;
     std::int64_t next_ = 0; // first line not shown, 0 = all shown
-    bool whole_ = true;
+    bool lacks_key_ = false;
 };
-
-// What a page shows, and whether no secret was taken out of it.
-struct PageText {
-    std::string text;
-    bool whole = true;
-};
-
-PageText finished(Pager&& pager, std::uint64_t total) {
-    const bool whole = pager.whole();
-    return {.text = std::move(pager).finish(total), .whole = whole};
-}
 
 std::string_view without_bom(std::string_view text) {
     if (text.starts_with("\xEF\xBB\xBF")) {
@@ -543,17 +451,14 @@ std::int64_t first_line_of(std::int64_t offset, std::uint64_t total) {
 }
 
 // `N: text` for lines [offset, offset+limit) of text in memory.
-PageText numbered(std::string_view text, std::int64_t offset, std::int64_t limit, Page page) {
+std::string numbered(std::string_view text, std::int64_t offset, std::int64_t limit, Page page) {
     text = without_bom(text);
     if (offset < 0) {
         const auto breaks = static_cast<std::uint64_t>(std::ranges::count(text, '\n'));
         offset = first_line_of(offset, breaks + (text.empty() || text.ends_with('\n') ? 0 : 1));
     }
     Pager pager(offset, limit, page);
-    const auto take = [text](std::uint64_t from,
-                             std::size_t n) -> std::expected<std::string_view, std::string> {
-        return text.substr(from, n);
-    };
+    Keys keys(text, page.known, shown_at_most(page, limit));
     std::uint64_t line = 0;
     std::size_t pos = 0;
     while (pos < text.size()) {
@@ -566,31 +471,31 @@ PageText numbered(std::string_view text, std::int64_t offset, std::int64_t limit
                 content.remove_suffix(1);
             }
             const auto number = static_cast<std::int64_t>(line);
-            if (!pager.add(number, pos, content, content.size(), take).value_or(false)) {
+            if (!pager.add(number, keys, pos, content, content.size()).value_or(false)) {
                 break;
             }
         }
         pos = end + 1;
     }
-    return finished(std::move(pager), line);
+    return std::move(pager).finish(line);
 }
 
 // The same over a mapped file: a jump to the line's checkpoint in its index, then at most
 // LineIndex::kStride lines scanned to reach it, and only the shown lines' heads copied, and once
-// what BrokenSecrets needs around them.
-std::expected<PageText, std::string> numbered(const MappedFile& file,
-                                              const LineIndex& index,
-                                              std::int64_t offset,
-                                              std::int64_t limit,
-                                              Page page,
-                                              std::string call = {}) {
+// what is searched for keys around them.
+std::expected<std::string, std::string> numbered(const MappedFile& file,
+                                                 const LineIndex& index,
+                                                 std::int64_t offset,
+                                                 std::int64_t limit,
+                                                 Page page,
+                                                 std::string call = {}) {
     offset = first_line_of(offset, index.lines);
     Pager pager(offset, limit, page, std::move(call));
     const auto want = static_cast<std::uint64_t>(offset);
     if (want > index.lines) {
-        return finished(std::move(pager), index.lines);
+        return std::move(pager).finish(index.lines);
     }
-    const auto take = [&file](std::uint64_t from, std::size_t n) { return file.copy(from, n); };
+    Keys keys(file, page.known, shown_at_most(page, limit));
     const auto k =
         std::min<std::uint64_t>((want - 1) / LineIndex::kStride, index.starts.size() - 1);
     std::uint64_t pos = index.starts[k];
@@ -610,7 +515,7 @@ std::expected<PageText, std::string> numbered(const MappedFile& file,
         pos = *end + 1;
     }
     // Each line's head lands here: a page copies no line onto the heap.
-    std::array<char, kMaxLineChars + 4> line_buf{};
+    std::array<char, kLineHead> line_buf{};
     for (; line <= index.lines; ++line) {
         auto end = end_of(pos);
         if (!end) {
@@ -644,7 +549,7 @@ std::expected<PageText, std::string> numbered(const MappedFile& file,
                 --full;
             }
         }
-        const auto added = pager.add(static_cast<std::int64_t>(line), start, text, full, take);
+        const auto added = pager.add(static_cast<std::int64_t>(line), keys, start, text, full);
         if (!added) {
             return std::unexpected(added.error());
         }
@@ -653,7 +558,7 @@ std::expected<PageText, std::string> numbered(const MappedFile& file,
         }
         pos = *end + 1;
     }
-    return finished(std::move(pager), index.lines);
+    return std::move(pager).finish(index.lines);
 }
 
 // How many bytes this read may show: the result cap for the model's window, less what other calls
@@ -675,19 +580,14 @@ ToolResult budget_spent(const std::filesystem::path& path, std::int64_t offset) 
                           offset));
 }
 
-// Shown, so recorded as read; a result spilled anyway (executor, loop) un-reads the path. One with
-// a secret taken out is enough for an edit, but a write from it would lose the secret, and no page
-// without it makes up for that.
+// Shown, so recorded as read; a result spilled anyway (executor, loop) un-reads the path.
 ToolResult shown(Ctx& ctx,
                  const std::filesystem::path& path,
                  std::uint64_t hash,
                  const std::optional<FileStamp>& stamp,
-                 PageText page) {
-    const auto before = ctx.agent.files.seen_as(path);
-    const bool lacked =
-        before && before->op == FileOp::read && !before->whole && before->hash == hash;
-    ctx.agent.files.record(path, hash, stamp, FileOp::read, page.whole && !lacked);
-    ToolResult r = ok(std::move(page.text));
+                 std::string text) {
+    ctx.agent.files.record(path, hash, stamp, FileOp::read);
+    ToolResult r = ok(std::move(text));
     r.forget_on_spill.push_back(path);
     return r;
 }
@@ -741,7 +641,6 @@ std::vector<Churn> parse_numstat(std::string_view out) {
 struct MappedPage {
     ToolResult result{};
     std::optional<Digest> seen{}; // a text page was shown: its file's hash and stamp
-    bool whole = true;            // PageText::whole
 };
 
 enum class Images : std::uint8_t { no, yes };
@@ -791,9 +690,8 @@ MappedPage page_mapped(const std::filesystem::path& path,
     if (!text) {
         return {.result = fail(text.error())};
     }
-    return {.result = ok(std::move(text->text)),
-            .seen = Digest{.hash = (*index)->hash, .stamp = file->stamp()},
-            .whole = text->whole};
+    return {.result = ok(std::move(*text)),
+            .seen = Digest{.hash = (*index)->hash, .stamp = file->stamp()}};
 }
 
 boost::asio::awaitable<ToolResult>
@@ -933,8 +831,7 @@ boost::asio::awaitable<ToolResult> read_mapped(Ctx& ctx,
     if (!done.seen) {
         co_return std::move(done.result);
     }
-    PageText text{.text = std::move(done.result.content), .whole = done.whole};
-    co_return shown(ctx, path, done.seen->hash, done.seen->stamp, std::move(text));
+    co_return shown(ctx, path, done.seen->hash, done.seen->stamp, std::move(done.result.content));
 }
 
 boost::asio::awaitable<ToolResult> read_pdf(Ctx& ctx,
@@ -973,8 +870,8 @@ boost::asio::awaitable<ToolResult> read_pdf(Ctx& ctx,
             size,
             path.string()));
     }
-    auto shown_text = std::format(
-        "PDF {} as text:\n{}", path.string(), numbered(text->out, offset, limit, page).text);
+    auto shown_text =
+        std::format("PDF {} as text:\n{}", path.string(), numbered(text->out, offset, limit, page));
     if (text->truncated) {
         shown_text += std::format("\n[the extracted text was cut at {} bytes: later pages are not "
                                   "available here; run `pdftotext -f N -l M {} -` through bash for "

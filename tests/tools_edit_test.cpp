@@ -362,6 +362,105 @@ TEST_CASE("edit: a mark goes beside a key, and over no part of one", "[tools][ed
     }
 }
 
+TEST_CASE("edit: a mark goes over no key, whatever line ends it or the file has", "[tools][edit]") {
+    // Failure first: a key of `\n` was none in a file of `\r\n`, nor the other way round, so the
+    // mark took its place.
+    const std::string mark(lol::config::kRedacted);
+    const auto dos = [](std::string_view text) {
+        std::string out;
+        for (const char c : text) {
+            out += c == '\n' ? "\r\n" : std::string(1, c);
+        }
+        return out;
+    };
+    const std::string lines = "alpha-1111\nbravo-2222\ncharlie-3333";
+    const bool dos_key = GENERATE(false, true);
+    const bool dos_file = GENERATE(false, true);
+    const std::size_t padding = GENERATE(0UZ, lol::tools::kInMemoryEditBytes);
+    CAPTURE(dos_key, dos_file, padding);
+    const lol::config::Scrubber known{std::vector{dos_key ? dos(lines) : lines}};
+    ToolHarness h;
+    h.services.scrubber = [&known] { return &known; };
+    const auto lf = std::format("a = 1\nkey = {}\nb = 2\n", lines);
+    const auto unix_text = lf + std::string(padding, '\n');
+    const auto text = dos_file ? dos(unix_text) : unix_text;
+    const auto p = put(h.dir, "a.txt", text);
+
+    const auto edit = [&](const std::string& by, std::string_view old, bool regex) {
+        const json::object one{{"old", old}, {"new", mark}, {"regex", regex}};
+        return h.call(lol::tools::edit_tool(),
+                      json::object{{by, by == "path" ? p.string() : std::string("*.txt")},
+                                   {"edits", json::array{one}}});
+    };
+    read_it(h, p);
+    for (const std::string by : {"path", "paths"}) {
+        for (const auto& old : {std::string("bravo-2222"),
+                                std::string("1111\nbravo-2222"),
+                                "key = " + lines,
+                                std::string("bravo-[0-9]+")}) {
+            const bool regex = old.ends_with('+');
+            if (padding > 0 && !old.starts_with("1111")) {
+                continue; // no regex works on a file of that size; the others are as this one
+            }
+            const auto r = edit(by, old, regex);
+            CAPTURE(old, by, r.content);
+            CHECK(r.is_error);
+            CHECK(has(r.content, mark + " in new stands for a key"));
+        }
+    }
+    CHECK(slurp(h.dir, "a.txt") == text);
+    CHECK_FALSE(edit("path", "a = 1", false).is_error); // beside it
+    CHECK(slurp(h.dir, "a.txt") == mark + text.substr(5));
+}
+
+TEST_CASE("edit: looking for keys costs what the edit touches, not the file nor each place",
+          "[tools][edit]") {
+    // Failure first: a mark in `new` had every key of the file looked for and held, and the marks
+    // of one replacement were counted again at each of its places.
+    const std::string mark(lol::config::kRedacted);
+    ToolHarness h;
+    const lol::config::Scrubber known{std::vector<std::string>{"the-users-own"}};
+    h.services.scrubber = [&known] { return &known; };
+    const auto searched = [&](json::object args) {
+        const auto before = lol::config::bytes_searched();
+        const auto r = h.call(lol::tools::edit_tool(), std::move(args));
+        INFO(r.content);
+        CHECK_FALSE(r.is_error);
+        return lol::config::bytes_searched() - before;
+    };
+    constexpr std::size_t kMiB = 1024UZ * 1024;
+    std::string keys = "about: x\n" + std::string(64UZ * 1024, '\n');
+    while (keys.size() < 2 * kMiB) {
+        keys += "the-users-own\n";
+    }
+    for (const std::string by : {"path", "paths"}) {
+        for (const std::size_t behind : {0UZ, 9 * kMiB}) { // and in a file that is mapped
+            CAPTURE(by, behind);
+            const auto p = put(h.dir, "a.log", keys + std::string(behind, '\n'));
+            const json::object one{{"old", "about: x"}, {"new", "about: " + mark}};
+            CHECK(searched(json::object{{by, by == "path" ? p.string() : std::string("*.log")},
+                                        {"edits", json::array{one}}}) < kMiB);
+        }
+        // A long replacement at many places: its marks are counted once.
+        const std::string long_one = mark + std::string(1024, '.');
+        std::string places;
+        for (int i = 0; i < 20'000; ++i) {
+            places += "place\n";
+        }
+        for (const std::string old : {"place", "pl[a-z]ce"}) {
+            const auto p = put(h.dir, "b.txt", places);
+            read_it(h, p);
+            CAPTURE(by, old);
+            json::object one{{"old", old}, {"new", long_one}, {"regex", old != "place"}};
+            if (by == "path") {
+                one["all"] = true;
+            }
+            CHECK(searched(json::object{{by, by == "path" ? p.string() : std::string("*.txt")},
+                                        {"edits", json::array{one}}}) < kMiB);
+        }
+    }
+}
+
 TEST_CASE("edit paths: a codemod across more files than may be open, in one call",
           "[tools][edit]") {
     // Proves one call edits every file of a glob, a dry run first. The limit on open files stands

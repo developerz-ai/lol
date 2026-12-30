@@ -4,11 +4,13 @@
 // replaced only when git has its very bytes at HEAD; else the refusal carries its text, and the
 // next try goes through. A scratch-looking file at the repo root goes to tmp/lol/ (hygiene guard).
 
+#include "lol/config/scrub.hpp"
 #include "lol/guards/guards.hpp"
 #include "lol/guards/shell.hpp"
 #include "lol/tools/builtin.hpp"
 #include "lol/tools/edit_match.hpp"
 #include "lol/tools/fs.hpp"
+#include "lol/tools/keys.hpp"
 #include "lol/tools/process.hpp"
 #include "lol/tools/services.hpp"
 #include "lol/tools/state.hpp"
@@ -93,14 +95,6 @@ unread(std::string why, const std::filesystem::path& path, Ctx& ctx) {
             "{}; read it first (a blind write would discard its content), or use edit", why));
     }
     page.is_error = true;
-    if (const auto seen = ctx.agent.files.seen_as(path); seen && !seen->whole) {
-        page.content = std::format("{}. Nothing was written, since a write would lose a key in it "
-                                   "that goes over several lines, which read does not show: "
-                                   "change the other lines with edit.\n{}",
-                                   why,
-                                   page.content);
-        co_return page;
-    }
     if (page.content.contains("\n… more lines follow; ") ||
         page.content.contains(" … [line cut at ")) { // a part of it: that is no read of the file
         ctx.agent.files.forget(path);
@@ -119,6 +113,82 @@ unread(std::string why, const std::filesystem::path& path, Ctx& ctx) {
                     why,
                     page.content);
     co_return page;
+}
+
+// The mark of the scrubber that `content` has more of than the file it replaces; empty: none.
+std::expected<std::string_view, std::string> added_mark(std::string_view content,
+                                                        const MappedFile& file) {
+    const auto marks = config::marks_in(content);
+    for (const auto& [mark, count] : {std::pair(config::kRedacted, marks.redacted),
+                                      std::pair(config::kHeaderNamed, marks.named)}) {
+        std::uint64_t from = 0;
+        for (std::size_t n = 0; n < count; ++n) {
+            const auto at = file.find(mark, from);
+            if (!at) {
+                return std::unexpected(at.error());
+            }
+            if (*at == MappedFile::npos) {
+                return mark;
+            }
+            from = *at + mark.size();
+        }
+    }
+    return std::string_view();
+}
+
+// An error where `content` would lose a key of the file it replaces. The model does not know all of
+// them: a mark of the scrubber stands for one in a history restored from lol.db, and `read` shows
+// none that goes over a line break. So the file is asked, and no note of what was read: that is
+// gone with a page that was spilled. `kept`: git has the file as it is, so nothing is lost but to a
+// mark.
+std::expected<void, std::string> keeps_keys(const MappedFile& file,
+                                            std::string_view content,
+                                            const config::Scrubber* known,
+                                            bool kept) {
+    constexpr std::size_t kAhead = 4UZ * 1024 * 1024;
+    const auto mark = added_mark(content, file);
+    if (!mark) {
+        return std::unexpected(mark.error());
+    }
+    if (mark->empty() && kept) {
+        return {};
+    }
+    Keys keys(file, known, kAhead);
+    std::optional<std::string> text; // of `content`, whatever its line ends are
+    for (std::uint64_t from = 0;;) {
+        const auto found = keys.next(from, Keys::kEnd);
+        if (!found) {
+            return std::unexpected(found.error());
+        }
+        const auto& key = *found;
+        if (!key) {
+            return {};
+        }
+        if (!mark->empty()) {
+            return std::unexpected(std::format("{}: {} in your text stands for a key, and this "
+                                               "write would put it in the key's place; nothing was "
+                                               "written: change the other lines with edit",
+                                               file.path().string(),
+                                               *mark));
+        }
+        if (key->broken) {
+            const auto bytes = file.copy(key->begin, key->end - key->begin);
+            if (!bytes) {
+                return std::unexpected(bytes.error());
+            }
+            if (!text) {
+                text = edit::with_endings(content, false);
+            }
+            if (!text->contains(edit::with_endings(*bytes, false))) {
+                return std::unexpected(std::format(
+                    "{}: it has a key over several lines, which read does not show and your text "
+                    "does not have; nothing was written: change the other lines with edit (if the "
+                    "key is to go, delete the file first)",
+                    file.path().string()));
+            }
+        }
+        from = key->end;
+    }
 }
 
 // The write under the path's lock, judged on `seen` (the strand's snapshot): for the blocking
@@ -150,27 +220,16 @@ std::expected<WriteDone, std::string> write_locked(PathLocks& locks,
         if (!file) {
             return std::unexpected(file.error());
         }
-        const auto mark = edit::added_mark(content, *file);
-        if (!mark) {
-            return std::unexpected(mark.error());
-        }
-        const auto keys = mark->empty() ? std::vector<edit::Span>{} : edit::keys_in(*file, known);
-        if (!keys) {
-            return std::unexpected(keys.error());
-        }
-        if (!keys->empty()) {
-            return std::unexpected(std::format("{}: {} in your text stands for a key, and this "
-                                               "write would put it in the key's place; nothing was "
-                                               "written: change the other lines with edit",
-                                               path.string(),
-                                               *mark));
-        }
         auto now = digest_file(path);
         if (!now) {
             return std::unexpected(now.error());
         }
+        const bool committed = !seen && at_head && at_head->hash == now->hash;
+        if (auto safe = keeps_keys(*file, content, known, committed); !safe) {
+            return std::unexpected(std::move(safe.error()));
+        }
         if (!seen) {
-            if (!at_head || at_head->hash != now->hash) {
+            if (!committed) {
                 return WriteDone{
                     .unread = std::format("{} exists and you have not read it", path.string())};
             }
@@ -179,12 +238,9 @@ std::expected<WriteDone, std::string> write_locked(PathLocks& locks,
             why.resize(std::min(why.size(), why.rfind("; read it again")));
             return WriteDone{.unread = std::move(why)};
         } else if (!seen->whole) {
-            return WriteDone{
-                .unread = std::format("{}: you have {}",
-                                      path.string(),
-                                      seen->op == FileOp::read
-                                          ? "read it, but not all of it was shown"
-                                          : "edited it, but never read all of it as it is now")};
+            return WriteDone{.unread = std::format("{}: you have edited it, but never read all of "
+                                                   "it as it is now",
+                                                   path.string())};
         }
         // Its conventions and its own read prefixes are judged on its head: a big file is never
         // loaded for that.

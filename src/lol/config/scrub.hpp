@@ -234,6 +234,21 @@ last_bytes(std::string_view text, std::size_t max, const Scrubber* known);
 // Where that is which it takes out.
 [[nodiscard]] Scrubber::Found secrets_in(std::string_view text, const Scrubber* known);
 
+// How often a text has each mark of the scrubber.
+struct Marks {
+    std::size_t redacted = 0; // kRedacted
+    std::size_t named = 0;    // kHeaderNamed
+
+    // The mark there is more of than in `other`; empty: none.
+    [[nodiscard]] std::string_view more_than(const Marks& other) const;
+};
+
+[[nodiscard]] Marks marks_in(std::string_view text);
+
+// How many bytes secrets_in() and marks_in() have read in this process, on whichever thread: what a
+// test holds the cost of a page or an edit to.
+[[nodiscard]] std::uint64_t bytes_searched() noexcept;
+
 // Scrubs a stream of chunks (SSE text deltas, log lines): holds back just enough tail to catch a
 // secret split across chunks. Once a PEM private key header is seen, the body is dropped until its
 // END line, however long, so no key byte is ever held or emitted. finish() flushes the rest.

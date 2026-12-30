@@ -1,10 +1,10 @@
 #include "lol/config/scrub.hpp"
 #include "lol/tools/builtin.hpp"
 
-#include "support/cpu_clock.hpp"
 #include "support/fake_key.hpp"
 #include "support/tools_fakes.hpp"
 
+#include <boost/asio/thread_pool.hpp>
 #include <boost/json.hpp>
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>
@@ -632,23 +632,52 @@ TEST_CASE("read: a source that defines the header and the END line is shown and 
             .is_error);
 }
 
-TEST_CASE("read: a key is found in a file with the line ends of another system", "[tools][read]") {
+TEST_CASE("read: a key is found whatever line ends it or the file has", "[tools][read]") {
     KeyRig rig(GENERATE(0UZ, kMapped));
     CAPTURE(rig.padding);
     std::string dos;
-    for (const char c : std::string_view(kThreeLines)) {
+    std::string mixed;
+    for (const char c : kThreeLines) {
         dos += c == '\n' ? "\r\n" : std::string(1, c);
+        mixed += c == '\n' && mixed.size() < 20 ? "\r\n" : std::string(1, c);
     }
-    const auto text = std::format("a\r\nkey = {} # mine\r\nb\r\n", dos);
-    const auto configured = GENERATE(false, true); // with these line ends itself
-    if (configured) {
-        rig.secrets = {dos};
+    for (const auto& configured : {std::string(kThreeLines), dos, mixed}) {
+        rig.secrets = {configured};
         rig.scrubber = lol::config::Scrubber{rig.secrets};
+        for (const auto& written : {std::string(kThreeLines), dos, mixed}) {
+            CAPTURE(configured, written);
+            const auto text = std::format("a\r\nkey = {} # mine\r\nb\n", written);
+            CHECK(rig.page(text, 1, 5)
+                      .starts_with(std::format("1: a\n2: key = {0}\n3: {0}\n4: {0} # mine\n5: b\n[",
+                                               kGone)));
+            CHECK(rig.page(text, 3, 1).starts_with(std::format("3: {}\n[", kGone)));
+        }
     }
-    CHECK(
-        rig.page(text, 1, 5)
-            .starts_with(std::format("1: a\n2: key = {0}\n3: {0}\n4: {0} # mine\n5: b\n[", kGone)));
-    CHECK(rig.page(text, 3, 1).starts_with(std::format("3: {}\n[", kGone)));
+}
+
+TEST_CASE("read: a private key in narrow lines shows none of them", "[tools][read]") {
+    // Failure first: under 16 letters a line it was taken for a header that a source names.
+    KeyRig rig(GENERATE(0UZ, kMapped));
+    const std::string before = GENERATE("", "    ", "\t# ");
+    const std::string end = GENERATE("\n", "\r\n");
+    for (const std::size_t width : {1UZ, 8UZ, 12UZ, 64UZ}) {
+        CAPTURE(rig.padding, before, end, width);
+        const auto text = std::format("key: |{2}{0}{1}{2}{3}{0}-----END PRIVATE KEY-----{2}b: 2{2}",
+                                      before,
+                                      lol::test::kPemBegin,
+                                      end,
+                                      lol::test::pem_body(256, width, before, end));
+        const auto last = static_cast<std::int64_t>(3 + (256 + width - 1) / width); // its END line
+        std::string want = "1: key: |\n";
+        for (std::int64_t n = 2; n <= last; ++n) {
+            want += std::format("{}: {}{}\n", n, n == 2 ? before : "", kGone);
+        }
+        want += std::format("{}: b: 2\n[", last + 1);
+        CHECK(rig.page(text, 1, last + 1).starts_with(want));
+        for (const std::int64_t n : {std::int64_t{3}, last}) { // and a page that starts in it
+            CHECK(rig.page(text, n, 1).starts_with(std::format("{}: {}\n[", n, kGone)));
+        }
+    }
 }
 
 TEST_CASE("read: a key over the breaks of long lines, and one that a signature follows",
@@ -716,26 +745,89 @@ TEST_CASE("read: a file whose page lacks a key counts as read for edits, not for
     CHECK(on_disk().contains("b = 3"));
 }
 
-TEST_CASE("read: looking for keys costs no more in a bigger file", "[tools][read]") {
+TEST_CASE("write: a key that read does not show is not lost, whatever came before",
+          "[tools][read][write][edit]") {
+    // Failure first: what a page lacked was noted by the last call that recorded the file, so an
+    // edit, then a page of a line without the key, let a text without it through.
+    KeyRig rig(GENERATE(0UZ, kMapped));
+    const std::string end = GENERATE("\n", "\r\n");
+    CAPTURE(rig.padding, end);
+    const auto with_ends = [&end](std::string_view text) {
+        std::string out;
+        for (const char c : text) {
+            out += c == '\n' ? end : std::string(1, c);
+        }
+        return out;
+    };
+    const auto text = with_ends(std::format(
+        "a = 1\nkey = \"{}\"\nb = 2\nc = 3\n{}", kThreeLines, std::string(rig.padding, '\n')));
+    const auto path = put(rig.h.dir, "f.txt", text);
+    const auto on_disk = [&] {
+        std::ifstream f(path, std::ios::binary);
+        return std::string{std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>()};
+    };
+    const auto edit = [&](std::string_view old, std::string_view with) {
+        const auto done = rig.h.call(
+            lol::tools::edit_tool(),
+            {{"path", "f.txt"}, {"edits", boost::json::array{{{"old", old}, {"new", with}}}}});
+        INFO(done.content);
+        REQUIRE_FALSE(done.is_error);
+    };
+    const auto refused = [&](std::string_view content) {
+        const auto before = on_disk();
+        const auto r =
+            rig.h.call(lol::tools::write_tool(), {{"path", "f.txt"}, {"content", content}});
+        INFO(r.content);
+        CHECK(r.is_error);
+        CHECK(has(r.content, "change the other lines with edit"));
+        CHECK_FALSE(lol::config::scrubbed(r.content, &rig.scrubber) != r.content); // quotes no key
+        CHECK(on_disk() == before);
+    };
+    refused("a = 1\nb = 2\n"); // never read
+    (void)read(rig.h, "f.txt");
+    edit("b = 2", "b = 3");
+    (void)read(rig.h, "f.txt", 6, 1);
+    refused("a = 1\nb = 3\nc = 3\n");
+    refused("a = 1\nkey = \"<your key>\"\nb = 3\nc = 3\n"); // a mark of the model's own
+    refused(std::format("a = 1\nkey = \"{}\"\nb = 3\n", kThreeLines.substr(0, 40)));
+    (void)read(rig.h, "f.txt");
+    rig.h.agent.files.forget(path); // the page was spilled
+    (void)read(rig.h, "f.txt", 6, 1);
+    refused("a = 1\nb = 3\nc = 3\n");
+    // With the key in it, it is a write as any other, whatever its line ends are.
+    (void)read(rig.h, "f.txt");
+    const auto whole = std::format("key = \"{}\"\nb = 4\n", kThreeLines);
+    const auto r = rig.h.call(lol::tools::write_tool(), {{"path", "f.txt"}, {"content", whole}});
+    INFO(r.content);
+    CHECK_FALSE(r.is_error);
+    CHECK(on_disk().contains(with_ends(kThreeLines)));
+}
+
+TEST_CASE("read: looking for keys costs no more in a bigger file", "[tools][read][concurrency]") {
     ToolHarness h;
+    boost::asio::thread_pool pool(2); // the search runs there, as in a session
+    h.services.blocking = pool.get_executor();
     std::string lines;
     for (int i = 0; i < 100'000; ++i) {
         lines += "a line without a key\n";
     }
-    const auto cost = [&](std::string_view name, std::uint64_t size) {
+    const auto file = [&](std::string_view name, std::uint64_t size) {
         std::ofstream(h.dir / name) << lines;
         std::filesystem::resize_file(h.dir / name, size); // a hole behind them: no disk used
-        (void)read(h, name, 1, 10);                       // builds the index of its lines
-        auto best = std::chrono::nanoseconds::max();
-        for (int i = 0; i < 5; ++i) {
-            const auto start = lol::test::ThreadCpuClock::now();
-            CHECK(has(read(h, name, 1, 10).content, "10: a line without a key\n"));
-            best = std::min(best, lol::test::ThreadCpuClock::now() - start);
-        }
-        return best;
     };
-    const auto small = cost("small.log", 3UZ * 1024 * 1024);
-    const auto big = cost("big.log", 600UZ * 1024 * 1024);
-    CAPTURE(small, big);
-    CHECK(big < 4 * small + std::chrono::milliseconds(5)); // all of it: 80 ms at the least
+    file("small.log", 3UZ * 1024 * 1024);
+    file("big.log", 600UZ * 1024 * 1024);
+    for (const std::int64_t offset : {1, 50'000}) {
+        const auto searched = [&](std::string_view name) {
+            const auto before = lol::config::bytes_searched();
+            CHECK(has(read(h, name, offset, 10).content, ": a line without a key\n"));
+            return lol::config::bytes_searched() - before;
+        };
+        CAPTURE(offset);
+        const auto small = searched("small.log");
+        CHECK(small > 0);
+        CHECK(small < 100UZ * 1024); // ten lines, and as much as a key is long on both sides
+        CHECK(searched("big.log") == small);
+    }
+    pool.join();
 }

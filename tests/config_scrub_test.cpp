@@ -466,13 +466,22 @@ TEST_CASE("scrub: a header and an END line without a key between them hide nothi
     // Failure first: all from the one to the other was gone, as from a source that defines both.
     const auto clean = [](std::string_view text) { return lol::config::scrubbed(text, nullptr); };
     const std::string mark = "«the header of a private key»";
-    for (const auto* const between : {"\"\nPEM_END = \"",
-                                      "\nanything at all\n",
-                                      "\\n...\\nKh9NV...\\n...\\n",
-                                      "\n[your key]\n",
-                                      "\");\n    return x509.ParsePKCS8PrivateKey(der, \"",
-                                      "\", keys.test_toOpenSSHEd25519, \"",
-                                      ""}) {
+    for (const auto* const between :
+         {"\"\nPEM_END = \"",
+          "\nanything at all\n",
+          "\\n...\\nKh9NV...\\n...\\n",
+          "\n[your key]\n",
+          "\");\n    return x509.ParsePKCS8PrivateKey(der, \"",
+          "\", keys.test_toOpenSSHEd25519, \"",
+          "\"\nDIR = \"/srv/Work/App2/builds/Reader9/keys/of/a\"\nE = \"",
+          "\",\n  \"PKCS8\",\n  \"a\",\n  \"",
+          " and an END line, as OpenSSL 3 writes it in PKCS8 form: ",
+          "\"\nimport os\nDIR = \"/srv/Work/App2\"\nWIDTH = 64\ndef Wrap(key):\n    # RFC 7468\n   "
+          " out = []\n"
+          "    while key:\n        out.append(key[:64])\n    return out\n\nNAMES = [\n    "
+          "\"PKCS8\",\n"
+          "    \"SEC1\",\n    \"OpenSSH\",\n]\nE = \"",
+          ""}) {
         const auto text = std::format("a = \"{}{}{}\"\nb = 2\n", kBegin, between, kEnd);
         CAPTURE(text);
         CHECK(clean(text) == std::format("a = \"{}{}{}\"\nb = 2\n", mark, between, kEnd));
@@ -484,6 +493,150 @@ TEST_CASE("scrub: a header and an END line without a key between them hide nothi
     const auto key = std::format("{}\n{}{}", kBegin, key_body(1), kEnd);
     CHECK(clean(std::format("{}\n{}\n{}\nb", kBegin, kEnd, key)) ==
           std::format("{}\n{}\n{}\nb", mark, kEnd, r()));
+}
+
+TEST_CASE("scrub: a private key between its header and its END line is one at any width",
+          "[config][scrub]") {
+    // Failure first: a piece of 16 letters was asked for, so one that was wrapped at fewer was
+    // taken for a header that a source names, and `read` showed all of it.
+    const auto clean = [](std::string_view text) { return lol::config::scrubbed(text, nullptr); };
+
+    struct Form {
+        std::string before; // of each line, the header's and the END line's too
+        std::string after;
+    };
+
+    const auto form = GENERATE(values<Form>({
+        {"", "\n"},
+        {"", "\r\n"},
+        {"", "\\n"},        // in JSON
+        {"", "\\\\n"},      // and in JSON in JSON
+        {"        ", "\n"}, // a YAML block
+        {"\t", "\r\n"},
+        {"    \"", "\\n\" +\n"}, // in a source file
+        {"  '", "',\n"},
+        {"> > ", "\n"},
+        {"# ", "\n"},
+        {"web-1  | ", "\n"},
+        {"", " "}, // folded into one line
+        {"", "_"}, // or its line breaks lost in a name
+    }));
+    for (const auto width : {1UZ, 2UZ, 3UZ, 7UZ, 8UZ, 12UZ, 15UZ, 16UZ, 40UZ, 64UZ, 76UZ}) {
+        for (const std::size_t size : {64UZ, 1624UZ}) { // an ed25519 key, and RSA of 2048 bits
+            CAPTURE(form.before, form.after, width, size);
+            const auto text =
+                std::format("a: 1\n{0}{2}{1}{3}{0}-----END PRIVATE KEY-----\nb: 2\n",
+                            form.before,
+                            form.after,
+                            kBegin,
+                            lol::test::pem_body(size, width, form.before, form.after));
+            if (text.size() > lol::config::kLongestSecret) {
+                continue; // further apart than a key is long: the END line is not looked for there
+            }
+            CHECK(clean(text) == std::format("a: 1\n{}{}\nb: 2\n", form.before, r()));
+        }
+    }
+}
+
+TEST_CASE(
+    "scrub: a private key whose lines are numbered or uneven, between its header and END line",
+    "[config][scrub]") {
+    const auto clean = [](std::string_view text) { return lol::config::scrubbed(text, nullptr); };
+    const auto letters = lol::test::pem_letters(400);
+    std::string numbered;
+    std::string uneven;
+    std::string sealed = "1: Proc-Type: 4,ENCRYPTED\n2: DEK-Info: AES-128-CBC,0A1B2C3D\n3: \n";
+    for (std::size_t at = 0, n = 1; at < letters.size(); ++n) {
+        const auto width = 5 + (n * 7 % 9);
+        const auto line = std::string_view(letters).substr(at, width);
+        numbered += std::format("k.pem-{}-{}\n", n + 8, line);
+        uneven += std::format("{}{}\n", std::string(n % 3, ' '), line);
+        sealed += std::format("{}: {}\n", n + 3, line);
+        at += width;
+    }
+    for (const auto& body :
+         {numbered + "k.pem-99-", uneven, uneven + "Zm9v==", sealed + "98: ==\n99: "}) {
+        CAPTURE(body);
+        CHECK(clean(std::format("a\n{}\n{}{}\nb\n", kBegin, body, kEnd)) ==
+              std::format("a\n{}\nb\n", r()));
+    }
+    // One of 32 bytes without its public part (`openssl ec -no_public`), whose `+` and `/` leave no
+    // piece with a digit, and one that is broken off, its line breaks lost in a name.
+    const std::string ec = "MDICAQEEIabcdefghijkl+nopqrstuvwxyzabcdef/hijklmnopqrstu+wxyzoAoG";
+    CHECK(clean(std::format("{}\n{}\nCCqG\n{}\nb", kBegin, ec, kEnd)) == r() + "\nb");
+    CHECK(clean(std::format("{}_{}", kBegin, lol::test::pem_body(256, 64, "", "_"))) == r() + "_");
+}
+
+TEST_CASE("scrub: a line that is none of a private key's, between its lines, hides none of them",
+          "[config][scrub]") {
+    // Failure first: one line with something else in front was enough to take the header for one
+    // that a source names, and `read` showed the body.
+    const auto clean = [](std::string_view text) { return lol::config::scrubbed(text, nullptr); };
+    const auto letters = lol::test::pem_letters(400);
+    for (std::size_t width = 1; width <= 16; ++width) {
+        std::string log; // of a program that names the level in front
+        for (std::size_t at = 0, n = 0; at < letters.size(); at += width, ++n) {
+            log += std::format("12:00:{} {} web: {}\n",
+                               n,
+                               n % 3 == 0 ? "WARN" : "INFO",
+                               std::string_view(letters).substr(at, width));
+        }
+        CAPTURE(width);
+        CHECK(clean(std::format("{}\n{}12:01:00 INFO web: {}\nb\n", kBegin, log, kEnd)) ==
+              r() + "\nb\n");
+        for (const std::string_view other :
+             {"# the key of web-1", "Comment: web", "web", "a b/c"}) {
+            for (const std::size_t place : {0UZ, 1UZ, 3UZ}) { // the first line, or behind some
+                CAPTURE(other, place);
+                std::string body;
+                for (std::size_t at = 0, n = 0; at < letters.size(); at += width, ++n) {
+                    body += n == place ? std::format("{}\n", other) : "";
+                    body += std::format("{}\n", std::string_view(letters).substr(at, width));
+                }
+                CHECK(clean(std::format("a\n{}\n{}{}\nb\n", kBegin, body, kEnd)) ==
+                      std::format("a\n{}\nb\n", r()));
+            }
+        }
+    }
+}
+
+TEST_CASE("scrub: a configured key is found whatever line ends it or the text has",
+          "[config][scrub]") {
+    // Failure first: one of `\n` was none in a file of `\r\n`, nor the other way round.
+    const std::string lf = "alpha-1111\nbravo-2222\ncharlie-3333";
+    const std::string crlf = "alpha-1111\r\nbravo-2222\r\ncharlie-3333";
+    const std::string mixed = "alpha-1111\r\nbravo-2222\ncharlie-3333";
+    for (const auto& configured : {lf, crlf, mixed, crlf + "\r"}) {
+        const Scrubber known{std::vector{configured}};
+        for (const auto& written : {lf, crlf, mixed}) {
+            CAPTURE(configured, written);
+            const auto text = std::format("a\r\nkey = {} # mine\r\nb\r\n", written);
+            const auto want = std::format("a\r\nkey = {} # mine\r\nb\r\n", r());
+            CHECK(known.scrub(text) == want);
+            CHECK(lol::config::scrubbed(text, &known) == want);
+            CHECK(known.holds_literal(text));
+            const auto at = text.find("alpha");
+            cut_everywhere(text, at, at + written.size(), &known);
+            for (std::size_t size = 1; size < 20; ++size) {
+                ScrubStream stream{known};
+                std::string out;
+                for (std::size_t from = 0; from < text.size(); from += size) {
+                    out += stream.push(std::string_view(text).substr(from, size));
+                }
+                CHECK(out + stream.finish() == want);
+            }
+            // The start of one at the end of a text that goes on is held back whole.
+            for (std::size_t end = at + 1; end < at + written.size(); ++end) {
+                CHECK(lol::config::first_bytes(text.substr(0, end), 400, &known, true) ==
+                      text.substr(0, at));
+            }
+        }
+    }
+    // One that starts with the break, and a return that ends no line is a letter as any other.
+    const Scrubber known{std::vector<std::string>{"\nalpha-1111", "a\nbravo-2222", "delta\r4444"}};
+    CHECK(known.scrub("x\r\nalpha-1111.") == "x\r" + r() + ".");
+    CHECK(known.scrub("a\r\nbravo-2222.") == r() + ".");
+    CHECK(known.scrub("delta\r4444 delta4444") == r() + " delta4444");
 }
 
 TEST_CASE("scrub: what follows a broken-off private key is not taken for its last line",

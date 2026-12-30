@@ -4,7 +4,9 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <deque>
+#include <iterator>
 #include <limits>
 #include <map>
 #include <ranges>
@@ -108,13 +110,13 @@ bool is_upper(char c) {
 
 // The lines of a key's body are no shorter than this, but for the last one.
 constexpr std::size_t kShortestLine = 16;
+constexpr std::size_t kLongPiece = 48;
 
 // Whether letters and digits in a row are a piece of a key, at whatever width its lines were
 // wrapped: far more of them than a word has, or as mixed as random ones are. `+` and `/` end a
 // piece, as a path would be one otherwise.
 bool of_key(std::string_view piece) {
-    constexpr std::size_t kLong = 48;
-    return piece.size() >= kLong ||
+    return piece.size() >= kLongPiece ||
            (piece.size() >= kShortestLine && std::ranges::any_of(piece, is_digit) &&
             std::ranges::any_of(piece, is_upper) &&
             std::ranges::any_of(piece, [](char c) { return is_letter(c) && !is_upper(c); }));
@@ -151,9 +153,10 @@ std::size_t body_end(std::string_view text, std::size_t at, std::size_t& plain) 
             ++i;
         }
         // The name of a function may be as mixed, but PEM has neither of these beside its letters.
+        // No name is as long as a line of a key.
         const bool name = (from > at && text[from - 1] == '_') ||
                           (i < text.size() && (text[i] == '_' || text[i] == '('));
-        if (!name && of_key(text.substr(from, i - from))) {
+        if ((!name || i - from >= kLongPiece) && of_key(text.substr(from, i - from))) {
             end = i;
         }
         i += i == from ? 1 : 0;
@@ -193,6 +196,145 @@ std::size_t body_end(std::string_view text, std::size_t at, std::size_t& plain) 
         }
     }
     return end;
+}
+
+// Whether letters are random, and as many as the smallest key has: words, even many of them, lack a
+// digit or a capital.
+bool random_letters(std::string_view letters) {
+    constexpr std::size_t kLeast = 40;
+    return letters.size() >= kLeast && std::ranges::any_of(letters, is_upper) &&
+           std::ranges::any_of(letters, [](char c) { return c >= 'a' && c <= 'z'; }) &&
+           std::ranges::any_of(letters, [](char c) { return is_digit(c) || c == '+' || c == '/'; });
+}
+
+// The base64 that ends a line of a key, and what the line has in front of it but for numbers and
+// blanks: `web-| ` of `web-1 | MIIE`. What a source puts behind it (a quote, a comma, a `+` that
+// joins two strings) is left out.
+struct LineEnd {
+    std::string front;
+    std::string_view letters; // without the `=` at its end
+};
+
+LineEnd line_end(std::string_view line) {
+    const auto trim = [&line] {
+        while (!line.empty() && !is_base64(line.back())) {
+            line.remove_suffix(1);
+        }
+    };
+    trim();
+    if (const auto before = line.find_last_not_of("+ \t");
+        line.ends_with('+') && before != std::string_view::npos &&
+        std::string_view("\"'`").contains(line[before])) {
+        line = line.substr(0, before);
+        trim();
+    }
+    line = line.substr(0, line.find_last_not_of('=') + 1);
+    auto from = line.size();
+    while (from > 0 && is_base64(line[from - 1]) && line[from - 1] != '=') {
+        --from;
+    }
+    LineEnd out{.front = {}, .letters = line.substr(from)};
+    std::ranges::copy_if(line.substr(0, from), std::back_inserter(out.front), [](char c) {
+        return !is_digit(c) && c != ' ' && c != '\t';
+    });
+    return out;
+}
+
+bool is_word_letter(char c) {
+    return is_digit(c) || is_letter(c);
+}
+
+// Whether a text is a key by the letters in it, which all stand in runs of one length, the last one
+// shorter or not: one that was folded into a line, or into groups.
+bool one_width(std::string_view text) {
+    std::string letters;
+    std::size_t width = 0;
+    std::size_t last = 0;
+    for (std::size_t i = 0; i < text.size();) {
+        auto end = i;
+        while (end < text.size() && is_base64(text[end]) && text[end] != '=') {
+            ++end;
+        }
+        if (const auto run = text.substr(i, end - i); std::ranges::any_of(run, is_word_letter)) {
+            width = width == 0 ? run.size() : width;
+            if ((last != 0 && last != width) || run.size() > width) {
+                return false;
+            }
+            last = run.size();
+            letters += run;
+        }
+        i = std::max(end, i + 1);
+    }
+    return random_letters(letters);
+}
+
+// Whether what stands between the header of a private key and its END line is its body, at whatever
+// width that was wrapped: random letters behind the same front on several lines. Lines with another
+// front, as a comment or the level of a log has, are a group of their own and hide none of them.
+// The text of a source that names both has no such group.
+bool wrapped_key(std::string_view between) {
+    if (between.contains(kPemBegin)) {
+        return false; // which is looked at by itself
+    }
+    std::string text; // without the backslashes that JSON may have before a `/`
+    for (std::size_t i = 0; i < between.size(); ++i) {
+        if (!between.substr(i).starts_with("\\/")) {
+            text += between[i];
+        }
+    }
+
+    struct Group {
+        std::string letters;
+        std::size_t lines = 0;
+    };
+
+    std::map<std::string, Group> groups; // by the front
+    for (std::size_t at = 0; at < text.size();) {
+        const auto [stop, next] = line_at(text, at);
+        const auto line = std::string_view(text).substr(at, stop - at);
+        at = stop == text.size() ? stop : next;
+        // Behind its letters a line of a key has nothing but what a source needs there. Any other
+        // sign ends what stands in front of them: of the END line's, or of none on a blank line.
+        const auto end = line.find_last_not_of(" \t\r");
+        if (std::ranges::none_of(line, is_word_letter) || line.contains("Proc-Type:") ||
+            line.contains("DEK-Info:") ||
+            !(is_base64(line[end]) || std::string_view("\"'`,;\\").contains(line[end]))) {
+            continue;
+        }
+        auto [front, run] = line_end(line);
+        auto& group = groups[std::move(front)];
+        group.letters += run;
+        ++group.lines;
+    }
+    return std::ranges::any_of(groups,
+                               [](const auto& entry) {
+                                   const auto& [front, group] = entry;
+                                   // A name in front of a single line is no prefix.
+                                   return (group.lines > 1 ||
+                                           std::ranges::none_of(front, is_letter)) &&
+                                          random_letters(group.letters);
+                               }) ||
+           one_width(text);
+}
+
+// The return of a line end of two bytes, also where the text ends between them. A configured key is
+// looked for without it, so it is the same one with Unix and with Windows line ends.
+bool is_return(std::string_view text, std::size_t at) {
+    return text[at] == '\r' && (at + 1 == text.size() || text[at + 1] == '\n');
+}
+
+// Where a match of `length` bytes starts that ends behind `last`: further back by the `returns`
+// that were passed in it.
+std::size_t
+start_of(std::size_t last, std::size_t length, const std::vector<std::size_t>& returns) {
+    auto begin = last + 1 - length;
+    for (const auto at : std::views::reverse(returns)) {
+        if (at < begin) {
+            break;
+        }
+        --begin;
+    }
+    return begin;
 }
 
 using Edge = std::pair<unsigned char, std::uint32_t>;
@@ -263,9 +405,10 @@ public:
         return close == std::string_view::npos ? close : close + kPemDashes.size();
     }
 
-    // That of a key with this label, no further on than a key is long: one further on, of anything
-    // else, or behind the next header with the label, is no END of it.
-    std::size_t of(std::string_view label, std::size_t body) {
+    // That of a key with this label whose header starts at `begin`, all of it no longer than a key
+    // is: one further on, of anything else, or behind the next header with the label, is no END of
+    // it.
+    std::size_t of(std::string_view label, std::size_t begin, std::size_t body) {
         if (!read_) { // all of them at once: each header may have another label
             read_ = true;
             read(kPemBegin, body, &Lines::begins);
@@ -280,8 +423,9 @@ public:
             return at == lines.end() ? std::string_view::npos : *at;
         };
         const auto at = next(known->second.ends);
-        return at < next(known->second.begins) && at - body <= kLongestSecret
-                   ? at + kPemEnd.size() + label.size() + kPemDashes.size()
+        const auto line = kPemEnd.size() + label.size() + kPemDashes.size();
+        return at < next(known->second.begins) && at + line - begin <= kLongestSecret
+                   ? at + line
                    : std::string_view::npos;
     }
 
@@ -312,10 +456,22 @@ private:
 Scrubber::Scrubber(std::span<const std::string> secrets) {
     std::vector<std::string> texts; // for the start prefilter
     nodes_.emplace_back();
-    for (const auto& secret : secrets) {
+    for (const auto& configured : secrets) {
+        std::string secret;
+        for (std::size_t i = 0; i < configured.size(); ++i) {
+            if (!is_return(configured, i)) {
+                secret += configured[i];
+            }
+        }
         if (secret.size() >= kMinSecretLength) {
-            texts.push_back(secret);
             add(secret, Pattern{.length = secret.size(), .kind = Kind::literal});
+            longest_ = std::max(longest_,
+                                secret.size() +
+                                    static_cast<std::size_t>(std::ranges::count(secret, '\n')));
+            if (secret[1] == '\n') {
+                texts.push_back(secret.substr(0, 1) + "\r");
+            }
+            texts.push_back(std::move(secret));
         }
     }
     for (const auto& shape : kKeyShapes) {
@@ -415,8 +571,11 @@ std::uint32_t Scrubber::step(std::uint32_t node, unsigned char byte) const {
 
 bool Scrubber::holds_literal(std::string_view text) const {
     std::uint32_t node = 0;
-    for (const char c : text) {
-        node = step(node, static_cast<unsigned char>(c));
+    for (std::size_t i = 0; i < text.size(); ++i) {
+        if (node != 0 && is_return(text, i)) {
+            continue;
+        }
+        node = step(node, static_cast<unsigned char>(text[i]));
         if (nodes_.at(node).longest_literal > 0) {
             return true;
         }
@@ -426,14 +585,22 @@ bool Scrubber::holds_literal(std::string_view text) const {
 
 std::size_t Scrubber::literal_prefix(std::string_view text) const {
     std::uint32_t node = 0;
-    for (const char c : text) {
-        node = step(node, static_cast<unsigned char>(c));
+    std::vector<std::size_t> returns;
+    for (std::size_t i = 0; i < text.size(); ++i) {
+        if (node != 0 && is_return(text, i)) {
+            returns.push_back(i);
+            continue;
+        }
+        node = step(node, static_cast<unsigned char>(text[i]));
+        if (node == 0) {
+            returns.clear();
+        }
     }
     // The state is the longest suffix that is a prefix of any pattern; its fail chain holds the
     // shorter ones, longest first.
     for (; node != 0; node = nodes_.at(node).fail) {
         if (nodes_.at(node).starts_literal) {
-            return nodes_.at(node).depth;
+            return text.size() - start_of(text.size() - 1, nodes_.at(node).depth, returns);
         }
     }
     return 0;
@@ -461,8 +628,10 @@ Scrubber::Found Scrubber::search(std::string_view text, char before, Unclosed un
     auto next_param = param_starts_.find(text);
 
     std::uint32_t node = 0;
+    std::vector<std::size_t> returns; // passed since the root
     for (std::size_t i = 0; i < text.size(); ++i) {
         if (node == 0) {
+            returns.clear();
             // At the root no match is under way, and one can only start where a prefilter says a
             // pattern may (exact: every pattern start is a candidate).
             if (next_start < i) {
@@ -476,11 +645,15 @@ Scrubber::Found Scrubber::search(std::string_view text, char before, Unclosed un
                 break;
             }
         }
+        if (node != 0 && is_return(text, i)) {
+            returns.push_back(i);
+            continue;
+        }
         node = step(node, static_cast<unsigned char>(text[i]));
         const auto& state = nodes_.at(node);
         if (state.longest_literal > 0) {
             // Shorter literals ending here lie inside this one.
-            const auto begin = i + 1 - state.longest_literal;
+            const auto begin = start_of(i, state.longest_literal, returns);
             spans.push_back(Span{.begin = begin, .end = i + 1, .from = begin});
         }
         for (auto at = state.special_link; at != kNone;
@@ -531,10 +704,13 @@ Scrubber::Found Scrubber::search(std::string_view text, char before, Unclosed un
                 }
                 const auto body = i + 1 + header_end + kPemDashes.size();
                 const bool by_body = unclosed == Unclosed::by_body;
-                auto end = by_body ? footers.of(label, body) : footers.any(body);
+                auto end = by_body ? footers.of(label, begin, body) : footers.any(body);
                 const auto broken_off =
                     by_body ? body_end(text.substr(0, end), body, plain) : text.size();
-                if (broken_off == body && by_body) { // no key behind it, up to an END line or not
+                // No key behind it, up to an END line or not.
+                if (by_body && broken_off == body &&
+                    (end == std::string_view::npos ||
+                     !wrapped_key(text.substr(body, text.rfind(kPemEnd, end) - body)))) {
                     found.named.push_back(Span{.begin = begin, .end = body, .from = begin});
                     continue;
                 }
@@ -690,8 +866,41 @@ std::string scrubbed(std::string_view text, const Scrubber* known) {
     return known_or_shapes(known).scrub_bodies(text);
 }
 
+namespace {
+
+std::atomic<std::uint64_t>& searched() {
+    static std::atomic<std::uint64_t> bytes{0};
+    return bytes;
+}
+
+} // namespace
+
+std::uint64_t bytes_searched() noexcept {
+    return searched().load(std::memory_order_relaxed);
+}
+
 Scrubber::Found secrets_in(std::string_view text, const Scrubber* known) {
+    searched().fetch_add(text.size(), std::memory_order_relaxed);
     return known_or_shapes(known).find_bodies(text);
+}
+
+std::string_view Marks::more_than(const Marks& other) const {
+    return redacted > other.redacted ? kRedacted
+           : named > other.named     ? kHeaderNamed
+                                     : std::string_view();
+}
+
+Marks marks_in(std::string_view text) {
+    searched().fetch_add(text.size(), std::memory_order_relaxed);
+    const auto count = [text](std::string_view mark) {
+        std::size_t n = 0;
+        for (auto at = text.find(mark); at != std::string_view::npos;
+             at = text.find(mark, at + mark.size())) {
+            ++n;
+        }
+        return n;
+    };
+    return {.redacted = count(kRedacted), .named = count(kHeaderNamed)};
 }
 
 namespace {
