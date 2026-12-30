@@ -270,6 +270,21 @@ describe('the arrow back', () => {
     expect(nav.sheet()).toEqual({ name: 'keys' });
   });
 
+  test('what a step that never came was to pass by is seen on the next one', () => {
+    const page = aWindow('#/settings', 'from there');
+    page.host.history.replaceState({ deck: { depth: 60 } }, '');
+    const nav = createNav(page.host);
+    nav.back((place) => place.at === 'session');
+    page.land();
+    page.later();
+    nav.go({ at: 'session', session: 'home/1' });
+    nav.go({ at: 'box', box: 'home/b1' });
+    page.host.history.back();
+    page.land();
+    expect(page.host.location.hash).toBe('#/session/home/1');
+    nav.stop();
+  });
+
   test('what the page that is left finds out only now opens over no other', () => {
     const { nav, seen, land } = open('#/', 'from there');
     nav.go({ at: 'settings' });

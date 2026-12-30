@@ -115,6 +115,22 @@ describe('two things at once, and a browser that takes a step only later', () =>
     expect(seen()).toEqual([ONE, undefined]);
   });
 
+  test('the sections of the settings are one page, also for who is quicker than a step', () => {
+    const { nav, seen, land } = open(FLEET, 'from there');
+    nav.go({ at: 'settings' });
+    nav.go({ at: 'settings', section: 'key' });
+    nav.go({ at: 'settings', section: 'look' });
+    nav.back();
+    nav.go({ at: 'settings', section: 'account' });
+    land();
+    expect(seen()).toEqual(['#/settings/account', undefined]);
+    for (const before of ['#/settings', FLEET]) {
+      nav.back();
+      land();
+      expect(seen()).toEqual([before, undefined]);
+    }
+  });
+
   test('closed is closed at once, and the next one is not drawn anew', () => {
     const { nav, seen, land } = open(ONE, 'from there');
     nav.open({ name: 'keys' });

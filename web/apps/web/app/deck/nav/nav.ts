@@ -69,6 +69,9 @@ const entryOf = (state: unknown): Entry => {
 /** A step is taken within some 30 ms. One that is not, for the browser keeps only so many, holds nothing up. */
 const LANDS_MS = 1000;
 
+const sectionOf = (place: Place): string | undefined =>
+  place.at === 'settings' ? place.section : undefined;
+
 /** Its step is free for what comes next. */
 const takes = ({ sheet, spare }: Entry): boolean => sheet !== undefined || spare === true;
 
@@ -142,12 +145,11 @@ export const createNav = (host: NavHost): Nav & { stop(): void } => {
   const step = (next: Pick<Entry, 'sheet'>, url = host.location.hash): void => {
     const over = takes(at);
     const isHere = next.sheet === undefined && url === host.location.hash;
+    // Beside each other the sections of the settings are one page: Back leaves them all.
+    const isBeside = [at.hash, url].every((each) => sectionOf(placeOf(each)) !== undefined);
+    const stays = over || isHere || (next.sheet === undefined && isBeside);
     // Where one was before the sheet is no step: Back would show the same page twice.
-    write(
-      { ...next, depth: over || isHere ? at.depth : at.depth + 1, spare: over && isHere },
-      over || isHere,
-      url,
-    );
+    write({ ...next, depth: stays ? at.depth : at.depth + 1, spare: over && isHere }, stays, url);
   };
 
   const goBack = (): void => {
@@ -156,7 +158,9 @@ export const createNav = (host: NavHost): Nav & { stop(): void } => {
       steps += 1;
       const mine = steps;
       host.setTimeout(() => {
-        if (mine === steps) goOn();
+        if (mine !== steps || !stepping) return;
+        passes = undefined; // it was for that step alone
+        goOn();
       }, LANDS_MS);
       host.history.back();
     } else if (passes === undefined) {

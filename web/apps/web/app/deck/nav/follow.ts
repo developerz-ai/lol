@@ -2,10 +2,7 @@
 // own in the history, above that of a sheet that is open or was closed a moment ago, and Back would
 // open that again.
 import { useNav } from './nav';
-import { type Place, placeOf } from './place';
-
-const sectionOf = (place: Place): string | undefined =>
-  place.at === 'settings' ? place.section : undefined;
+import { placeOf } from './place';
 
 /**
  * For what holds them all. A link has no `onClick` that leads elsewhere: Solid hears clicks at the
@@ -18,9 +15,6 @@ export const useFollow = (): ((event: MouseEvent) => void) => {
     // Into another tab or window it is the browser's.
     if (!href?.startsWith('#/') || event.ctrlKey || event.metaKey || event.shiftKey) return;
     event.preventDefault();
-    const [from, to] = [nav.place(), placeOf(href)];
-    // Beside each other the sections of the settings are one page: back leaves them all.
-    const isBeside = sectionOf(from) !== undefined && sectionOf(to) !== undefined;
-    nav.go(to, { replace: isBeside });
+    nav.go(placeOf(href));
   };
 };
