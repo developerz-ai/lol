@@ -165,6 +165,13 @@ class TestHarness(unittest.TestCase):
         with self.assertRaisesRegex(harness.SpendCapError, "spend cap"):
             spend.remaining()
 
+    def test_a_call_whose_cost_never_came_ends_a_capped_run_before_and_after_an_attempt(self):
+        spend = harness.Spend(5.0)
+        spend.record(harness.Usage(cost_usd=0.1), cut=True)
+        for ask in (spend.remaining, spend.reconcile):
+            with self.subTest(ask.__name__), self.assertRaisesRegex(harness.SpendCapError, "never came"):
+                ask()
+
     def test_a_cap_that_is_not_a_positive_number_is_refused(self):
         for cap in (float("nan"), float("inf"), 0.0, -1.0):
             with self.assertRaisesRegex(harness.EvalError, "positive"):

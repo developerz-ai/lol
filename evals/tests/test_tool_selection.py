@@ -514,6 +514,19 @@ class TestBudget(unittest.TestCase):
                     self.assertEqual((code, len(calls)), (1, 1), said)
                     self.assertEqual([r["usd"] for r in rows], [None])
 
+    def test_a_last_call_of_unknown_cost_fails_the_run_and_keeps_its_samples(self):
+        # No call comes after it, so nothing asked: exit 0, and the pool refused the next run.
+        with (tempfile.TemporaryDirectory() as tmp,
+              mock.patch.object(ts.harness.Spend, "_key_usage", staticmethod(lambda: 1.0))):
+            one, out = Path(tmp) / "one.jsonl", Path(tmp) / "r.md"
+            one.write_text(ts.CASES.read_text().splitlines()[0] + "\n")
+            code, calls, said, rows = self.main("--out", str(out), "--cases", str(one),
+                                                "--billing", "openrouter", cost=None)
+            samples = out.with_suffix(".jsonl").read_text().splitlines()
+        self.assertEqual((code, len(calls), [r["usd"] for r in rows]), (1, 1, [None]), said)
+        self.assertIn("never came", said)
+        self.assertEqual([json.loads(row)["cost_usd"] for row in samples], [None])
+
     def test_a_spent_month_refuses_before_any_call(self):
         code, calls, said, rows = self.main("--out", "TMP/r.md", spent=10.0)
         self.assertEqual((code, calls, rows), (1, [], []))

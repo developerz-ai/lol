@@ -1497,14 +1497,18 @@ class Spend:
             return None, f"at least ${spent:.4f}: cut off in a call whose cost never came"
         return spent, ""
 
+    def _settled(self) -> float:
+        """What the run has cost, for the cap; raises too while nobody has the cost of a call."""
+        if self.unsettled:
+            raise SpendCapError("an attempt was cut off in a call whose cost never came: it may have "
+                                "spent all that was left, run stopped")
+        return self.spent()
+
     def remaining(self) -> float | None:
         """Before an attempt: the budget it may use."""
         if self.cap is None:
             return None
-        if self.unsettled:
-            raise SpendCapError("an attempt was cut off in a call whose cost never came: it may have "
-                                "spent all that was left, run stopped")
-        spent = self.spent()
+        spent = self._settled()
         # Rounded down to the 4 decimals agents are given, so no attempt is offered more than
         # what is left.
         left = math.floor((self.cap - spent) * 10_000 + 1e-9) / 10_000  # 1e-9: float noise
@@ -1516,7 +1520,7 @@ class Spend:
         """After every attempt, the last one included: the spend must be known and within cap."""
         if self.cap is None:
             return
-        spent = self.spent()
+        spent = self._settled()
         if spent > self.cap:
             raise SpendCapError(f"spend cap ${self.cap:.2f} exceeded (spent ${spent:.4f}): run stopped")
 
@@ -1966,6 +1970,8 @@ def main(argv: list[str]) -> int:
             print(budget.summary())
             return 0
         if args.cmd == "report":
+            if args.out:
+                budget.refuse_ledger(Path(args.out))  # also where there is none yet
             text = report(read_rows(args.results))
             sys.stdout.write(text)
             if args.out:

@@ -357,8 +357,10 @@ class TestBudget(unittest.TestCase):
                 unittest.mock.patch.object(early, "identity", lambda e: []), \
                 unittest.mock.patch.object(early, "one_try", fake_try), \
                 unittest.mock.patch.object(early.sys, "argv", argv), \
-                contextlib.redirect_stdout(io.StringIO()):
-            return early.main(), caps
+                contextlib.redirect_stdout(io.StringIO()) as said:
+            code = early.main()
+        self.said = said.getvalue()
+        return code, caps
 
     def spends(self):
         return [r["usd"] for r in early.harness.budget.read() if r["t"] == "spend"]
@@ -394,14 +396,22 @@ class TestBudget(unittest.TestCase):
         self.assertEqual([json.loads(l)["try"] for l in (self.dir / "tries.jsonl").read_text().splitlines()], [2])
         self.assertEqual(self.spends(), [None])
 
-    def test_a_try_of_unknown_cost_leaves_an_unknown_spend(self):
-        self.main(lambda n: {"cost_usd": None if n == 1 else 0.1, "void": n == 1}, "--budget", "12-ab")
-        self.assertEqual(self.spends(), [None])
+    def test_a_try_of_unknown_cost_leaves_an_unknown_spend_and_fails_the_run(self):
+        # The pool refuses the next one, so this one is not "all is well", though its tries are enough.
+        code, _ = self.main(lambda n: {"try": n, "cost_usd": None if n == 1 else 0.1, "void": n == 1},
+                            "--budget", "12-ab")
+        self.assertEqual((code, self.spends()), (1, [None]))
+        rows = (self.dir / "tries.jsonl").read_text().splitlines()
+        self.assertEqual([json.loads(row)["try"] for row in rows], [1, 2, 3])
+        self.assertIn("2/2 tries, 1 void", self.said)
         self.assertIn("at least $0.2000", early.harness.budget.read()[-1]["note"])
 
     def test_a_try_of_unknown_cost_counts_against_the_cap_as_the_most_it_may_cost(self):
         code, caps = self.main(lambda n: {"cost_usd": None, "void": True}, "--budget", "12-ab",
                                "--max-cost", "0.35", "--try-cost", "0.1")
+        self.assertEqual((code, len(caps)), (1, 3))
+        (self.dir / "tries.jsonl").unlink()  # without a pool nothing is refused: too few tries, no more
+        code, caps = self.main(lambda n: {"cost_usd": None, "void": True}, "--max-cost", "0.35")
         self.assertEqual((code, len(caps)), (3, 3))
 
     def test_two_runs_add_their_tries_to_one_file_but_not_at_once(self):

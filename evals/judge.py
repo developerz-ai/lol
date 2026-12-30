@@ -1770,6 +1770,7 @@ class Spend:
         goes out after this, as it would stand in no row."""
         with self._cv:
             self._closed = True
+            self._cv.notify_all()  # who waits for room is refused now, not when the call before it ends
             return (self._spent + self._held) / NANO
 
     def hold(self, bound: float) -> int | None:
@@ -1777,7 +1778,8 @@ class Spend:
         the calls in flight, once settled, may leave room for this one."""
         need = math.ceil(bound * NANO)
         with self._cv:
-            while (not self._broken and self._held and self._spent + need <= self._cap
+            while (not self._closed and not self._broken and self._held
+                   and self._spent + need <= self._cap
                    and self._spent + self._held + need > self._cap):
                 self._cv.wait()
             if self._closed or self._broken or self._spent + self._held + need > self._cap:

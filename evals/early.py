@@ -35,7 +35,8 @@ The image is yours to name: any one with git, python3 and sqlite3 whose libc run
 passes --max-cost. --budget POOL takes --max-cost from the eval budget ledger
 (evals/results/budget.jsonl, evals/budget.py): what the pool has left, or --max-cost when lower;
 a spent pool refuses the run, and what the run spent is written back at its end, or null when the
-cost of a try is not known. Such a try counts as its whole --try-cost against the cap.
+cost of a try is not known. Such a try counts as its whole --try-cost against the cap, and the run
+exits 1: the pool refuses the next one until the cost is written in. Exit 3: too few tries that count.
 """
 
 from __future__ import annotations
@@ -386,6 +387,8 @@ def run_tries(args, task, run_id: str, tally: dict) -> int:
                 good += not row["void"]
     print(f"{args.label} {args.task} {args.model}: {good}/{args.tries} tries, "
           f"{n - good} void, ${tally['spent']:.3f}")
+    if args.budget is not None and tally["unsettled"]:
+        return 1  # the pool refuses every other run until that cost is written in
     return 0 if good == args.tries else 3
 
 

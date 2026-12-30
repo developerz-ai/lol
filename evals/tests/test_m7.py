@@ -422,19 +422,26 @@ class TestBudget(Base):
         self.assertEqual(self.ledger.read_bytes(), kept)
         self.assertFalse((self.fx.tmp / "there/new/budget.jsonl").exists())
 
-    def test_the_task_suite_refuses_the_ledger_as_its_output(self):
-        self.allocate()
-        kept = self.ledger.read_bytes()
-        os.environ[KEY_VAR] = KEY
+    ROW = {"task": "t", "kind": "bugfix", "agent": "lol", "model": "m", "run": 1, "pass": True, "score": 1.0,
+           "human_messages": 0, "tokens_in": 1, "tokens_out": 1, "cache_read": 0, "cost_usd": 0.1, "wall_s": 1.0}
+
+    def test_the_task_suite_and_its_report_refuse_the_ledger_as_their_output(self):
         binary, caps = self.fake_lol_with_ledger(0.3)
-        os.environ["LOL_BIN"] = binary
-        with contextlib.redirect_stderr(io.StringIO()) as err, contextlib.redirect_stdout(io.StringIO()):
-            self.assertEqual(harness.main([
-                "run", "lol", "--budget", "m7", "--billing", "ledger", "--tasks-dir", str(self.fx.tasks),
-                "--workdir", str(self.fx.tmp / "w"), "--cache", str(self.fx.work / "shared"),
-                "--out", str(self.ledger)]), 1)
-        self.assertIn("is an eval budget ledger", err.getvalue())
-        self.assertEqual(self.ledger.read_bytes(), kept)
+        os.environ.update({KEY_VAR: KEY, "LOL_BIN": binary})
+        rows = self.fx.tmp / "rows.jsonl"
+        rows.write_text(json.dumps(self.ROW) + "\n")
+        run = ["run", "lol", "--budget", "m7", "--billing", "ledger", "--tasks-dir", str(self.fx.tasks),
+               "--workdir", str(self.fx.tmp / "w"), "--cache", str(self.fx.work / "shared")]
+        self.allocate()
+        for kept in (self.ledger.read_bytes(), None):  # none there yet: a report in its place is no ledger
+            if kept is None:
+                self.ledger.unlink()
+            for argv in (run, ["report", str(rows)]):
+                with (self.subTest((argv[0], kept is not None)), contextlib.redirect_stderr(io.StringIO()) as err,
+                      contextlib.redirect_stdout(io.StringIO())):
+                    self.assertEqual(harness.main([*argv, "--out", str(self.ledger)]), 1)
+                    self.assertIn("is an eval budget ledger", err.getvalue())
+                    self.assertEqual(self.ledger.read_bytes() if self.ledger.exists() else None, kept)
         self.assertFalse(caps.exists())
 
     def test_a_row_after_a_line_without_its_end_is_a_line_of_its_own(self):
@@ -621,20 +628,17 @@ class TestBudget(Base):
         self.assertEqual((out.read_text(), self.spends()), ("", []))
 
     def test_a_report_is_never_written_over(self):
-        # Its verdict is written by hand, and a slip can name the paid rows themselves, or the ledger.
-        self.allocate()
+        # Its verdict is written by hand, and a slip can name the paid rows themselves.
         rows = self.fx.tmp / "rows.jsonl"
-        rows.write_text(json.dumps({"task": "t", "kind": "bugfix", "agent": "lol", "model": "m", "run": 1,
-                                    "pass": True, "score": 1.0, "human_messages": 0, "tokens_in": 1,
-                                    "tokens_out": 1, "cache_read": 0, "cost_usd": 0.1, "wall_s": 1.0}) + "\n")
-        kept, report = (rows.read_bytes(), self.ledger.read_bytes()), self.fx.tmp / "r.md"
-        for out, code in ((report, 0), (report, 1), (rows, 1), (self.ledger, 1)):
+        rows.write_text(json.dumps(self.ROW) + "\n")
+        kept, report = rows.read_bytes(), self.fx.tmp / "r.md"
+        for out, code in ((report, 0), (report, 1), (rows, 1)):
             with (self.subTest((out.name, code)), contextlib.redirect_stderr(io.StringIO()) as err,
                   contextlib.redirect_stdout(io.StringIO()) as said):
                 self.assertEqual(harness.main(["report", str(rows), "--out", str(out)]), code)
                 self.assertIn("| lol (m) | 1/1 |", said.getvalue())
                 self.assertEqual("never written over" in err.getvalue(), code == 1)
-        self.assertEqual((rows.read_bytes(), self.ledger.read_bytes()), kept)
+        self.assertEqual(rows.read_bytes(), kept)
 
     def fake_lol_with_ledger(self, cost: float):
         """A lol that writes its calls into the ledger of the HOME it was given."""
@@ -706,7 +710,8 @@ class TestBudget(Base):
         self.allocate(usd=0.25)
         lol, _ = self.fake_lol_with_ledger(0.3)
         with open(lol, "a") as f:
-            f.write("import time\nsys.stdout.flush()\ntime.sleep(60)\n")
+            f.write("import signal, time\nsignal.signal(signal.SIGTERM, lambda *_: sys.exit(1))\n"
+                    "sys.stdout.flush()\ntime.sleep(60)\n")
         with contextlib.redirect_stderr(io.StringIO()):
             self.assertEqual(self.run_on_m7(lol, "--timeout", "0.02"), 1)
         error = json.loads((self.fx.tmp / "rows.jsonl").read_text())["error"]
@@ -919,12 +924,17 @@ class TestBudget(Base):
         sleeps = script(self.fx.tmp / "sleeps", "import time\ntime.sleep(60)\n")
         with mock.patch.object(harness.Spend, "_key_usage", staticmethod(lambda: 1.0)):
             for agent in ("lol", "claude"):
-                with self.subTest(agent):
+                with self.subTest(agent), contextlib.redirect_stderr(io.StringIO()) as err:
                     self.ledger.unlink(missing_ok=True)
+                    (self.fx.tmp / "rows.jsonl").unlink(missing_ok=True)
                     self.allocate()
+                    # Also after the last attempt: "all is well" while the pool refuses every other run.
                     self.assertEqual(self.run_on_m7(sleeps, "--timeout", "0.01", "--billing", "openrouter",
-                                                    agent=agent), 0)
+                                                    agent=agent), 1)
+                    self.assertIn("cut off", err.getvalue())
                     self.assertEqual(self.spends(), [None])
+                    row, = map(json.loads, (self.fx.tmp / "rows.jsonl").read_text().splitlines())
+                    self.assertRegex(row["error"], f"^an attempt was cut off .*\n{agent} timed out")
 
     def test_an_agent_that_ends_when_asked_to_at_its_timeout_is_settled(self):
         self.allocate()

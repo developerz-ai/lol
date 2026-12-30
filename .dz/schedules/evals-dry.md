@@ -26,7 +26,7 @@ evals/run.sh judge --lol <lol> --model <ref> --budget month --out evals/results/
 heavy evals/run.sh run lol --tasks <ids> --model <ref> --budget month --billing openrouter --out evals/results/<date>-<what>-<model>.jsonl
 ```
 
-- Results go to `evals/results/<date>-<suite>-<model>.{jsonl,md}`, committed in one PR with the ledger's row. The harness's own tests fail while a `.jsonl` there is the `run` of no row.
+- Results go to `evals/results/<date>-<suite>-<model>.{jsonl,md}`, committed in one PR with the rows the run added to the ledger: a `null` as it began, and its cost under the same `id`. Both stay, the last one counts. The harness's own tests fail while a `.jsonl` there is the `run` of no row.
 - A run whose cost never came leaves a `null`, and the month refuses runs. The refusal prints the row to add: write what the run cost into it, or the most it can have cost, and say so in the `note`.
 
 ## May change

@@ -616,15 +616,19 @@ PRICE = judge.Prices(prompt=1e-6, completion=2e-6, request=0.0)
 
 class SpendTest(unittest.TestCase):
     def test_no_call_goes_out_after_the_cost_was_read(self):
-        # A call that waits for room got it once the run was over, and stood in no row.
+        # A call that waits for room got it once the run was over, and stood in no row. It is refused as
+        # the run ends: the call it waits for can take two minutes more.
         spend = judge.Spend(0.10)
         held, late = spend.hold(0.08), []
         waits = threading.Thread(target=lambda: late.append(spend.hold(0.05)), daemon=True)
         waits.start()
+        waits.join(0.2)
+        self.assertTrue(waits.is_alive(), "it waits")
         self.assertEqual(spend.close(), 0.08)
-        spend.settle(held, 0.01)  # room for it now
-        waits.join(10)
+        waits.join(5)
         self.assertEqual(late, [None])
+        spend.settle(held, 0.01)
+        self.assertIsNone(spend.hold(0.05), "room for it now, and no run")
 
     def test_a_call_is_held_before_it_goes_out(self):
         spend = judge.Spend(0.12)
