@@ -274,5 +274,18 @@ std::size_t most(std::uint64_t a, std::size_t b) { return ${max}(a, b); }
       },
       slow,
     );
+
+    const printed = (format: string) => `#include <cinttypes>
+#include <cstdio>
+void say(std::uint64_t n) { std::printf(${format}, n); }
+`;
+    test(
+      'the format of such a type, and not the one <cinttypes> gives',
+      async () => {
+        expect(await refused('format.cpp', printed('"%lu"'))).toContain('unsigned long long');
+        expect(await refused('macro.cpp', printed('"%" PRIu64'))).toBe('');
+      },
+      slow,
+    );
   },
 );
