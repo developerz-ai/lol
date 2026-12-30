@@ -150,11 +150,15 @@ std::expected<WriteDone, std::string> write_locked(PathLocks& locks,
         if (!file) {
             return std::unexpected(file.error());
         }
-        const auto mark = edit::key_mark(content, *file, known);
+        const auto mark = edit::added_mark(content, *file);
         if (!mark) {
             return std::unexpected(mark.error());
         }
-        if (!mark->empty()) {
+        const auto keys = mark->empty() ? std::vector<edit::Span>{} : edit::keys_in(*file, known);
+        if (!keys) {
+            return std::unexpected(keys.error());
+        }
+        if (!keys->empty()) {
             return std::unexpected(std::format("{}: {} in your text stands for a key, and this "
                                                "write would put it in the key's place; nothing was "
                                                "written: change the other lines with edit",

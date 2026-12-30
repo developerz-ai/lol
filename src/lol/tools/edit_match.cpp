@@ -1313,50 +1313,94 @@ namespace {
 
 constexpr std::array kMarks{config::kRedacted, config::kHeaderNamed};
 
-// Whether the scrubber takes anything out of `text`, a header of a private key alone included.
-bool has_key(std::string_view text, const config::Scrubber* known) {
-    return config::scrubbed(text, known) != text;
+std::size_t count_of(std::string_view mark, std::string_view text) {
+    std::size_t n = 0;
+    for (auto at = text.find(mark); at != std::string_view::npos;
+         at = text.find(mark, at + mark.size())) {
+        ++n;
+    }
+    return n;
+}
+
+void add_keys(std::vector<Span>& out,
+              std::size_t at,
+              std::string_view text,
+              const config::Scrubber* known) {
+    const auto found = config::secrets_in(text, known);
+    for (const auto* const spans : {&found.spans, &found.named}) {
+        for (const auto& span : *spans) {
+            out.push_back({.begin = at + span.begin, .end = at + span.end});
+        }
+    }
+}
+
+// By their start, and none in another, so that their ends are in order, too.
+std::vector<Span> in_order(std::vector<Span> spans) {
+    std::ranges::sort(spans, {}, &Span::begin);
+    std::vector<Span> out;
+    for (const auto& span : spans) {
+        if (!out.empty() && span.begin <= out.back().end) {
+            out.back().end = std::max(out.back().end, span.end);
+        } else {
+            out.push_back(span);
+        }
+    }
+    return out;
 }
 
 } // namespace
 
-std::string_view
-key_mark(std::string_view text, std::string_view file, const config::Scrubber* known) {
+std::string_view added_mark(std::string_view text, std::string_view replaced) {
     for (const auto mark : kMarks) {
-        if (text.contains(mark) && !file.contains(mark)) {
-            return has_key(file, known) ? mark : std::string_view{};
+        if (count_of(mark, text) > count_of(mark, replaced)) {
+            return mark;
         }
     }
     return {};
 }
 
-std::expected<std::string_view, std::string>
-key_mark(std::string_view text, const MappedFile& file, const config::Scrubber* known) {
-    // Looked at in windows, each with the start of the next one: as much as a key may need.
-    constexpr std::size_t kWindow = 4UZ * 1024 * 1024;
+std::expected<std::string_view, std::string> added_mark(std::string_view text,
+                                                        const MappedFile& replaced) {
     for (const auto mark : kMarks) {
-        if (!text.contains(mark)) {
-            continue;
-        }
-        const auto own = file.find(mark, 0);
-        if (!own) {
-            return std::unexpected(own.error());
-        }
-        if (*own != MappedFile::npos) {
-            continue;
-        }
-        for (std::uint64_t at = 0; at < file.size(); at += kWindow) {
-            const auto part = file.copy(at, kWindow + config::longest_secret(known));
-            if (!part) {
-                return std::unexpected(part.error());
+        auto more = count_of(mark, text); // than were found so far
+        for (std::uint64_t from = 0; more > 0; --more) {
+            const auto at = replaced.find(mark, from);
+            if (!at) {
+                return std::unexpected(at.error());
             }
-            if (has_key(*part, known)) {
+            if (*at == MappedFile::npos) {
                 return mark;
             }
+            from = *at + mark.size();
         }
-        return std::string_view{};
     }
     return std::string_view{};
+}
+
+std::vector<Span> keys_in(std::string_view text, const config::Scrubber* known) {
+    std::vector<Span> out;
+    add_keys(out, 0, text, known);
+    return in_order(std::move(out));
+}
+
+std::expected<std::vector<Span>, std::string> keys_in(const MappedFile& file,
+                                                      const config::Scrubber* known) {
+    // In windows, each with the start of the next one: as much as a key may need.
+    constexpr std::size_t kWindow = 4UZ * 1024 * 1024;
+    std::vector<Span> out;
+    for (std::uint64_t at = 0; at < file.size(); at += kWindow) {
+        const auto part = file.copy(at, kWindow + config::longest_secret(known));
+        if (!part) {
+            return std::unexpected(part.error());
+        }
+        add_keys(out, at, *part, known);
+    }
+    return in_order(std::move(out));
+}
+
+bool touches(const std::vector<Span>& keys, Span replaced) {
+    const auto key = std::ranges::upper_bound(keys, replaced.begin, {}, &Span::end);
+    return key != keys.end() && key->begin < replaced.end;
 }
 
 std::optional<std::string> refuse_path(const std::filesystem::path& p) {

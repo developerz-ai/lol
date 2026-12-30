@@ -231,8 +231,8 @@ last_bytes(std::string_view text, std::size_t max, const Scrubber* known);
 // What is handed to another model of a text, or of the part that such a cut left: without the keys
 // in it (Scrubber::scrub_bodies). `known` as above.
 [[nodiscard]] std::string scrubbed(std::string_view text, const Scrubber* known);
-// Where the secrets are that it takes out, by their start.
-[[nodiscard]] std::vector<Scrubber::Span> secrets_in(std::string_view text, const Scrubber* known);
+// Where that is which it takes out.
+[[nodiscard]] Scrubber::Found secrets_in(std::string_view text, const Scrubber* known);
 
 // Scrubs a stream of chunks (SSE text deltas, log lines): holds back just enough tail to catch a
 // secret split across chunks. Once a PEM private key header is seen, the body is dropped until its

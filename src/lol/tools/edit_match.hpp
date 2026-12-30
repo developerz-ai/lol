@@ -161,15 +161,22 @@ private:
 // one must pass the ownership check (files_owned).
 [[nodiscard]] std::vector<std::filesystem::path> write_targets(const std::filesystem::path& p);
 
-// The mark of the scrubber (config::kRedacted, config::kHeaderNamed) in a model's `text` that
-// stands for a key of `file`: it has no such mark itself, and the scrubber (`known`; null: the key
-// shapes alone) would take something out of it. `read` shows a mark for a key over several lines,
-// and a history restored from lol.db for any, and for all that follows a private key's header.
-// Empty: none.
-[[nodiscard]] std::string_view
-key_mark(std::string_view text, std::string_view file, const config::Scrubber* known);
-[[nodiscard]] std::expected<std::string_view, std::string>
-key_mark(std::string_view text, const MappedFile& file, const config::Scrubber* known);
+// A model may write a mark of the scrubber (config::kRedacted, config::kHeaderNamed) where the file
+// has a key: `read` shows one for a key over several lines, a history restored from lol.db for any,
+// and for all that follows a private key's header. No text puts one in the place of a key: that is,
+// has more of them than what it replaces, where a key is in that.
+//
+// The mark that `text` has more often than `replaced`; empty: none.
+[[nodiscard]] std::string_view added_mark(std::string_view text, std::string_view replaced);
+[[nodiscard]] std::expected<std::string_view, std::string> added_mark(std::string_view text,
+                                                                      const MappedFile& replaced);
+// What the scrubber takes out of a text or a file, in its order, the header of a private key that
+// is only named, too. `known`: whose keys; null: the key shapes alone.
+[[nodiscard]] std::vector<Span> keys_in(std::string_view text, const config::Scrubber* known);
+[[nodiscard]] std::expected<std::vector<Span>, std::string> keys_in(const MappedFile& file,
+                                                                    const config::Scrubber* known);
+// Whether `replaced` has a part of one of them.
+[[nodiscard]] bool touches(const std::vector<Span>& keys, Span replaced);
 
 // Lines like `// ... rest of code` or `# ... existing code ...`: an omission the model left in
 // place of real content. Returns the first such line (1-based), or 0.

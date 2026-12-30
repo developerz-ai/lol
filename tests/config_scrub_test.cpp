@@ -449,9 +449,9 @@ TEST_CASE("scrub: by its body, a header takes no text with it that is no key", "
     }
     const std::string rsa = "-----BEGIN RSA PRIVATE"
                             " KEY-----";
-    CHECK(clean(std::format("{0}\n{1}\nanything\n{1}\n-----END RSA PRIVATE KEY-----\n{1}",
-                            rsa,
-                            kEnd)) == std::format("{}\n{}", r(), kEnd));
+    CHECK(clean(std::format(
+              "{0}\n{1}\n{2}{1}\n-----END RSA PRIVATE KEY-----\n{1}", rsa, kEnd, key_body(1))) ==
+          std::format("{}\n{}", r(), kEnd));
     // One that is a key goes, with all that stands between its lines, and what follows stays.
     const auto broken = std::format("{}\n{}exit=0 (12 ms)\n", kBegin, key_body(5));
     CHECK(clean("a\n" + broken) == "a\n" + r() + "\nexit=0 (12 ms)\n");
@@ -459,8 +459,31 @@ TEST_CASE("scrub: by its body, a header takes no text with it that is no key", "
     CHECK(clean(apart + broken) == marked(apart) + r() + "\nexit=0 (12 ms)\n");
     CHECK(clean(rsa + "\n" + broken) ==
           "«the header of a private key»\n" + r() + "\nexit=0 (12 ms)\n");
-    const auto whole = std::format("{}\nanything at all\n{}", kBegin, kEnd);
-    CHECK(clean("a\n" + whole + "\nb") == "a\n" + r() + "\nb");
+}
+
+TEST_CASE("scrub: a header and an END line without a key between them hide nothing",
+          "[config][scrub]") {
+    // Failure first: all from the one to the other was gone, as from a source that defines both.
+    const auto clean = [](std::string_view text) { return lol::config::scrubbed(text, nullptr); };
+    const std::string mark = "«the header of a private key»";
+    for (const auto* const between : {"\"\nPEM_END = \"",
+                                      "\nanything at all\n",
+                                      "\\n...\\nKh9NV...\\n...\\n",
+                                      "\n[your key]\n",
+                                      "\");\n    return x509.ParsePKCS8PrivateKey(der, \"",
+                                      "\", keys.test_toOpenSSHEd25519, \"",
+                                      ""}) {
+        const auto text = std::format("a = \"{}{}{}\"\nb = 2\n", kBegin, between, kEnd);
+        CAPTURE(text);
+        CHECK(clean(text) == std::format("a = \"{}{}{}\"\nb = 2\n", mark, between, kEnd));
+        cut_everywhere(text, text.size(), text.size(), nullptr); // no cut moves for it
+        // What is stored loses it as ever: there a mark too many costs nothing.
+        CHECK(redact(text) == "a = \"" + r() + "\"\nb = 2\n");
+    }
+    // A key right behind it is one, whatever stood before.
+    const auto key = std::format("{}\n{}{}", kBegin, key_body(1), kEnd);
+    CHECK(clean(std::format("{}\n{}\n{}\nb", kBegin, kEnd, key)) ==
+          std::format("{}\n{}\n{}\nb", mark, kEnd, r()));
 }
 
 TEST_CASE("scrub: what follows a broken-off private key is not taken for its last line",

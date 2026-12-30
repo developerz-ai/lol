@@ -150,7 +150,10 @@ std::size_t body_end(std::string_view text, std::size_t at, std::size_t& plain) 
         while (i < text.size() && (is_digit(text[i]) || is_letter(text[i]))) {
             ++i;
         }
-        if (of_key(text.substr(from, i - from))) {
+        // The name of a function may be as mixed, but PEM has neither of these beside its letters.
+        const bool name = (from > at && text[from - 1] == '_') ||
+                          (i < text.size() && (text[i] == '_' || text[i] == '('));
+        if (!name && of_key(text.substr(from, i - from))) {
             end = i;
         }
         i += i == from ? 1 : 0;
@@ -529,12 +532,14 @@ Scrubber::Found Scrubber::search(std::string_view text, char before, Unclosed un
                 const auto body = i + 1 + header_end + kPemDashes.size();
                 const bool by_body = unclosed == Unclosed::by_body;
                 auto end = by_body ? footers.of(label, body) : footers.any(body);
+                const auto broken_off =
+                    by_body ? body_end(text.substr(0, end), body, plain) : text.size();
+                if (broken_off == body && by_body) { // no key behind it, up to an END line or not
+                    found.named.push_back(Span{.begin = begin, .end = body, .from = begin});
+                    continue;
+                }
                 if (end == std::string_view::npos) {
-                    end = by_body ? body_end(text, body, plain) : text.size();
-                    if (end == body && by_body) { // the header alone is no secret
-                        found.named.push_back(Span{.begin = begin, .end = body, .from = begin});
-                        continue;
-                    }
+                    end = broken_off;
                     if (!found.pem_open && std::ranges::none_of(text.substr(end), is_word)) {
                         found.pem_open = true;
                         found.pem_from = begin;
@@ -685,8 +690,8 @@ std::string scrubbed(std::string_view text, const Scrubber* known) {
     return known_or_shapes(known).scrub_bodies(text);
 }
 
-std::vector<Scrubber::Span> secrets_in(std::string_view text, const Scrubber* known) {
-    return known_or_shapes(known).find_bodies(text).spans;
+Scrubber::Found secrets_in(std::string_view text, const Scrubber* known) {
+    return known_or_shapes(known).find_bodies(text);
 }
 
 namespace {

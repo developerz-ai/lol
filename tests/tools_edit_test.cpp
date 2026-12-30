@@ -317,23 +317,48 @@ TEST_CASE("edit: the marks of the scrubber go into a file without a key", "[tool
     }
 }
 
-TEST_CASE("edit: a key anywhere in a big file keeps the marks out", "[tools][edit]") {
-    // It is looked for in windows: over the end of one, and in the last one.
+TEST_CASE("edit: a mark goes beside a key, and over no part of one", "[tools][edit]") {
+    // Failure first: a key anywhere in the file kept the mark out of all of it, so no test about
+    // the marks could be added to a file with a made-up key.
     constexpr std::size_t kMiB = 1024UZ * 1024;
+    const std::string mark(lol::config::kRedacted);
     ToolHarness h;
     const lol::config::Scrubber known{std::vector<std::string>{"the-users-own"}};
     h.services.scrubber = [&known] { return &known; };
-    for (const std::size_t at : {1 * kMiB, 4 * kMiB - 6, 4 * kMiB, 6 * kMiB, 8 * kMiB - 1}) {
-        CAPTURE(at);
-        std::string text = "about: x\n" + std::string(9 * kMiB, '\n');
+    // A big file is looked at in windows: over the end of one, and in the last one.
+    const std::size_t size = GENERATE(1 * kMiB, 9 * kMiB);
+    for (const std::size_t at : {30UZ, size / 2, 4 * kMiB - 6, 4 * kMiB, 8 * kMiB - 1, size - 13}) {
+        if (at + 13 > size) {
+            continue;
+        }
+        CAPTURE(size, at);
+        std::string text = "about: x\n" + std::string(size - 9, '\n');
         text.replace(at, 13, "the-users-own");
         const auto p = put(h.dir, "a.log", text);
-        const auto r =
-            h.call(lol::tools::edit_tool(),
-                   one_edit(p, "about: x", "about: " + std::string(lol::config::kRedacted)));
-        CHECK(r.is_error);
-        CHECK(has(r.content, "in new stands for a key"));
-        CHECK(slurp(h.dir, "a.log") == text);
+        const auto edit = [&](std::string_view old, std::string_view with, bool regex) {
+            json::object one{{"old", old}, {"new", with}, {"regex", regex}};
+            return h.call(
+                lol::tools::edit_tool(),
+                json::object{{"path", p.string()}, {"edits", json::array{std::move(one)}}});
+        };
+        for (const std::string_view part : {"the-users-own", "the-us", "rs-own", "users"}) {
+            for (const bool regex : {false, true}) {
+                if (regex && size > lol::tools::kInMemoryEditBytes) {
+                    continue; // none works on a file of that size
+                }
+                CAPTURE(part, regex);
+                const auto r = edit(part, mark, regex);
+                CHECK(r.is_error);
+                CHECK(has(r.content, mark + " in new stands for a key"));
+                CHECK(slurp(h.dir, "a.log") == text);
+            }
+        }
+        const auto beside = edit("about: x", "about: " + mark, false);
+        INFO(beside.content);
+        CHECK_FALSE(beside.is_error);
+        CHECK(slurp(h.dir, "a.log") == text.replace(7, 1, mark));
+        // One that was there may move with its line.
+        CHECK_FALSE(edit("about: " + mark, "on: " + mark, false).is_error);
     }
 }
 

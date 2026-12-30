@@ -140,6 +140,16 @@ TEST_CASE("write: a mark of the scrubber is never written over a key", "[tools][
     CHECK_FALSE(write(h, "keys.md", "What lol writes: " + mark + "\n").is_error);
     CHECK(slurp(h.dir, "keys.md") == "What lol writes: " + mark + "\n");
 
+    // One that has a mark, and a key as well: failure first, one more mark went over the key.
+    const auto both = std::format("A={}\nB={}\n", mark, lol::test::kFakeKey);
+    put(h.dir, "both.env", both);
+    read_it(h, "both.env");
+    const auto more = write(h, "both.env", std::format("A={0}\nB={0}\n", mark));
+    CHECK(more.is_error);
+    CHECK(has(more.content, "change the other lines with edit"));
+    CHECK(slurp(h.dir, "both.env") == both);
+    CHECK_FALSE(write(h, "both.env", "PORT=1\n" + both).is_error); // no more of them than it had
+
     // And a new file, an empty one, and one that has them already.
     CHECK_FALSE(write(h, "new.md", text).is_error);
     put(h.dir, "empty.md", "");

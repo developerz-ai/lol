@@ -611,6 +611,27 @@ TEST_CASE("read: a file that only names a private key's header is shown as it is
     CHECK(want.ends_with(rig.page(text, 20, 21)));
 }
 
+TEST_CASE("read: a source that defines the header and the END line is shown and can be changed",
+          "[tools][read][write][edit]") {
+    // Failure first: both lines were «redacted», and neither `write` nor `edit` took the file.
+    KeyRig rig(GENERATE(0UZ, kMapped));
+    CAPTURE(rig.padding);
+    const auto text =
+        std::format("PEM_BEGIN = \"{}\"\nPEM_END = \"-----END PRIVATE KEY-----\"\nport = 1\n",
+                    lol::test::kPemBegin);
+    CHECK(rig.page(text, 1, 3) ==
+          std::format(
+              "1: PEM_BEGIN = \"{}\"\n2: PEM_END = \"-----END PRIVATE KEY-----\"\n3: port = 1",
+              lol::test::kPemBegin));
+    const boost::json::object edit{
+        {"path", "f.txt"},
+        {"edits", boost::json::array{{{"old", "PEM_END = \""}, {"new", "PEM_LAST = \""}}}}};
+    CHECK_FALSE(rig.h.call(lol::tools::edit_tool(), edit).is_error);
+    CHECK_FALSE(
+        rig.h.call(lol::tools::write_tool(), {{"path", "f.txt"}, {"content", text + "# more\n"}})
+            .is_error);
+}
+
 TEST_CASE("read: a key is found in a file with the line ends of another system", "[tools][read]") {
     KeyRig rig(GENERATE(0UZ, kMapped));
     CAPTURE(rig.padding);

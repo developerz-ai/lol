@@ -343,7 +343,7 @@ public:
         from_ = part.from;
         next_ = 0;
         spans_.clear();
-        auto found = config::secrets_in(text, known_);
+        auto found = config::secrets_in(text, known_).spans;
         if (text.contains("\r\n")) { // a key may be configured with the line ends of another system
             add_without_returns(text, found);
         }
@@ -409,7 +409,8 @@ private:
         const auto there = [&gone](std::size_t at) {
             return at + static_cast<std::size_t>(std::ranges::upper_bound(gone, at) - gone.begin());
         };
-        for (const auto& span : config::secrets_in(plain, known_)) {
+        const auto in_plain = config::secrets_in(plain, known_).spans;
+        for (const auto& span : in_plain) {
             found.push_back({.begin = there(span.begin),
                              .end = there(span.end - 1) + 1,
                              .from = there(span.from)});
