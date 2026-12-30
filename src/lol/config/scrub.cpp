@@ -111,16 +111,17 @@ bool is_upper(char c) {
 
 // The lines of a key's body are no shorter than this, but for the last one.
 constexpr std::size_t kShortestLine = 16;
+// From so many letters on, a name and random ones differ by more than what kinds there are.
+constexpr std::size_t kLongPiece = 48;
 
 // Whether letters in a row are random by their case alone, digits or not. In a long name one in six
 // is a capital, in random letters one in two: of 1,523 names of real source 8 have three in ten, of
 // random lines of 48 letters all but one in 200 do, and one in 5,000 of those has no digit.
 bool random_case(std::string_view piece) {
-    constexpr std::size_t kLong = 48;
     const auto capitals = static_cast<std::size_t>(std::ranges::count_if(piece, is_upper));
     const auto small = static_cast<std::size_t>(
         std::ranges::count_if(piece, [](char c) { return c >= 'a' && c <= 'z'; }));
-    return piece.size() >= kLong && std::min(capitals, small) * 10 >= piece.size() * 3;
+    return piece.size() >= kLongPiece && std::min(capitals, small) * 10 >= piece.size() * 3;
 }
 
 // Whether letters and digits in a row are a piece of a key, at whatever width its lines were
@@ -135,14 +136,13 @@ bool of_key(std::string_view piece) {
 // Whether a piece with a `_` beside it is one all the same, as where the line breaks of a key were
 // lost in a name. A name may be as mixed, but hardly one of this length has numbers in two places.
 bool of_key_in_name(std::string_view piece) {
-    constexpr std::size_t kLong = 48;
     std::size_t numbers = 0;
     for (std::size_t i = 0; i < piece.size(); ++i) {
         if (is_digit(piece[i]) && (i == 0 || !is_digit(piece[i - 1]))) {
             ++numbers;
         }
     }
-    return random_case(piece) || (piece.size() >= kLong && numbers >= 2);
+    return random_case(piece) || (piece.size() >= kLongPiece && numbers >= 2);
 }
 
 // Whether what stands alone on a line behind a piece of a key can be more of it: a word (`PASS`) is
@@ -222,8 +222,8 @@ std::size_t body_end(std::string_view text, std::size_t at, std::size_t& plain) 
     auto line_stop = i; // where this one ends, and where the next one starts
     auto next_line = i;
     while (i < text.size() && i - end <= kNear) {
-        if (i >=
-            line_stop) { // at the break: the `n` of an escaped one is a letter to the next piece
+        // At the break, as the `n` of an escaped one is a letter to the next piece.
+        if (i >= line_stop) {
             const auto line = next_line;
             std::tie(line_stop, next_line) = line_at(text, line);
             const auto size =
@@ -377,10 +377,18 @@ bool is_return(std::string_view text, std::size_t at) {
     return text[at] == '\r' && (at + 1 == text.size() || text[at + 1] == '\n');
 }
 
+// The returns that a search has passed over, but for those that are too far back to be in a match
+// that is still open.
+void pass_return(std::deque<std::size_t>& returns, std::size_t at, std::size_t longest) {
+    returns.push_back(at);
+    while (returns.front() + longest < at) {
+        returns.pop_front();
+    }
+}
+
 // Where a match of `length` bytes starts that ends behind `last`: further back by the `returns`
 // that were passed in it.
-std::size_t
-start_of(std::size_t last, std::size_t length, const std::vector<std::size_t>& returns) {
+std::size_t start_of(std::size_t last, std::size_t length, const std::deque<std::size_t>& returns) {
     auto begin = last + 1 - length;
     for (const auto at : std::views::reverse(returns)) {
         if (at < begin) {
@@ -646,16 +654,13 @@ bool Scrubber::holds_literal(std::string_view text) const {
 
 std::size_t Scrubber::literal_prefix(std::string_view text) const {
     std::uint32_t node = 0;
-    std::vector<std::size_t> returns;
+    std::deque<std::size_t> returns;
     for (std::size_t i = 0; i < text.size(); ++i) {
         if (node != 0 && is_return(text, i)) {
-            returns.push_back(i);
+            pass_return(returns, i, longest_);
             continue;
         }
         node = step(node, static_cast<unsigned char>(text[i]));
-        if (node == 0) {
-            returns.clear();
-        }
     }
     // The state is the longest suffix that is a prefix of any pattern; its fail chain holds the
     // shorter ones, longest first.
@@ -689,10 +694,9 @@ Scrubber::Found Scrubber::search(std::string_view text, char before, Unclosed un
     auto next_param = param_starts_.find(text);
 
     std::uint32_t node = 0;
-    std::vector<std::size_t> returns; // passed since the root
+    std::deque<std::size_t> returns;
     for (std::size_t i = 0; i < text.size(); ++i) {
         if (node == 0) {
-            returns.clear();
             // At the root no match is under way, and one can only start where a prefilter says a
             // pattern may (exact: every pattern start is a candidate).
             if (next_start < i) {
@@ -707,7 +711,7 @@ Scrubber::Found Scrubber::search(std::string_view text, char before, Unclosed un
             }
         }
         if (node != 0 && is_return(text, i)) {
-            returns.push_back(i);
+            pass_return(returns, i, longest_);
             continue;
         }
         node = step(node, static_cast<unsigned char>(text[i]));
@@ -965,14 +969,20 @@ Marks marks_in(std::string_view text) {
 }
 
 bool holds_each(std::string_view text, const std::map<std::string, std::size_t>& keys) {
-    // Aho–Corasick over the keys. A node counts how much more often the text has what it stands for
-    // than the keys do.
+    // Aho–Corasick over the keys.
     struct Node {
         std::uint32_t child = 0; // the first one, and the next one of the same parent; 0: none
         std::uint32_t sibling = 0;
         std::uint32_t fail = 0;
+        std::uint32_t key = 0;     // the one that ends here, counted from 1; 0: none
+        std::uint32_t shorter = 0; // where the longest key ends that is behind this in every text
         char letter = 0;
-        std::int64_t more = 0;
+    };
+
+    struct Count {
+        std::size_t size = 0;
+        std::size_t end = 0;   // of the last place that was counted
+        std::int64_t more = 0; // places that the text has, less those that the keys have
     };
 
     std::vector<Node> nodes(1);
@@ -991,7 +1001,7 @@ bool holds_each(std::string_view text, const std::map<std::string, std::size_t>&
         }
         return next;
     };
-    std::vector<std::uint32_t> ends; // of each key
+    std::vector<Count> counts;
     for (const auto& [key, times] : keys) {
         std::uint32_t at = 0;
         for (const char letter : key) {
@@ -1003,33 +1013,44 @@ bool holds_each(std::string_view text, const std::map<std::string, std::size_t>&
             }
             at = next;
         }
-        ends.push_back(at);
+        counts.push_back({.size = key.size()});
+        nodes[at].key = static_cast<std::uint32_t>(counts.size());
     }
     std::vector<std::uint32_t> order{0}; // breadth first: what a node falls back to is in front
     for (std::size_t i = 0; i < order.size(); ++i) {
         const auto at = order[i];
         for (auto next = nodes[at].child; next != 0; next = nodes[next].sibling) {
-            nodes[next].fail = at == 0 ? 0 : step(nodes[at].fail, nodes[next].letter);
+            const auto fail = at == 0 ? 0 : step(nodes[at].fail, nodes[next].letter);
+            nodes[next].fail = fail;
+            nodes[next].shorter = nodes[fail].key != 0 ? fail : nodes[fail].shorter;
             order.push_back(next);
         }
     }
-    const auto pass = [&nodes, &step](std::string_view over, std::int64_t weight) {
-        searched().fetch_add(over.size(), std::memory_order_relaxed);
+    std::size_t behind = 0; // the letters of all texts so far, so no place is in two of them
+    const auto count = [&](std::string_view over, std::int64_t times) {
         std::uint32_t at = 0;
+        std::size_t hits = 0;
         for (const char letter : over) {
+            ++behind;
             at = step(at, letter);
-            nodes[at].more += weight;
+            for (auto end = nodes[at].key != 0 ? at : nodes[at].shorter; end != 0;
+                 end = nodes[end].shorter) {
+                ++hits;
+                // The leftmost place first leaves the most room, as all of a key are of one size.
+                auto& key = counts[nodes[end].key - 1];
+                if (behind - key.size >= key.end) {
+                    key.more += times;
+                    key.end = behind;
+                }
+            }
         }
+        searched().fetch_add(over.size() + hits, std::memory_order_relaxed);
     };
-    pass(text, 1);
+    count(text, 1);
     for (const auto& [key, times] : keys) {
-        pass(key, -static_cast<std::int64_t>(times));
+        count(key, -static_cast<std::int64_t>(times));
     }
-    // Where one ends, the shorter ones that it ends in do, too.
-    for (const auto at : order | std::views::drop(1) | std::views::reverse) {
-        nodes[nodes[at].fail].more += nodes[at].more;
-    }
-    return std::ranges::all_of(ends, [&nodes](std::uint32_t at) { return nodes[at].more >= 0; });
+    return std::ranges::all_of(counts, [](const Count& key) { return key.more >= 0; });
 }
 
 namespace {

@@ -607,15 +607,22 @@ TEST_CASE("scrub: keys are counted in a text as they are in the keys themselves"
     // One that is a part of another: the file has it twice then, by itself and in there.
     CHECK_FALSE(holds_each("long-one-more", Counts{{"long-one", 1}, {"long-one-more", 1}}));
     CHECK(holds_each("long-one-more long-one", Counts{{"long-one", 1}, {"long-one-more", 1}}));
-    CHECK(holds_each("aaaa", Counts{{"aaa", 2}})); // places that overlap
+    // Failure first: two settings with the same key were found in one value that has it twice only
+    // with shared letters.
+    CHECK_FALSE(holds_each("A=abc123abc123abc\nB=\n", Counts{{"abc123abc", 2}}));
+    CHECK(holds_each("A=abc123abc123abc\nB=abc123abc", Counts{{"abc123abc", 2}}));
+    CHECK(holds_each("abc123abcabc123abc", Counts{{"abc123abc", 2}}));
 
-    // Against a count that looks at each place.
+    // Against the most places that do not overlap, whichever they are.
     const auto count = [](std::string_view text, std::string_view key) {
-        std::size_t n = 0;
-        for (std::size_t at = 0; at < text.size(); ++at) {
-            n += text.substr(at).starts_with(key) ? 1U : 0U;
+        std::vector<std::size_t> most(text.size() + 1); // in the first `end` letters
+        for (std::size_t end = 1; end <= text.size(); ++end) {
+            most[end] = most[end - 1];
+            if (text.substr(0, end).ends_with(key)) {
+                most[end] = std::max(most[end], most[end - key.size()] + 1);
+            }
         }
-        return n;
+        return most.back();
     };
     std::minstd_rand next(5); // NOLINT(bugprone-random-generator-seed): the same ones each time
     const auto random = [&next](std::size_t n) { return (next() >> 8U) % n; };
@@ -652,6 +659,22 @@ TEST_CASE("scrub: keys are counted in a text as they are in the keys themselves"
     }
     CHECK(held > 500); // and as many are refused
     CHECK(held < 3500);
+}
+
+TEST_CASE("scrub: keys that end in one another cost no more than the root of what they hold",
+          "[config][scrub]") {
+    std::map<std::string, std::size_t> keys;
+    std::size_t held = 0;
+    for (std::size_t size = 8; size < 72; ++size) { // all 64 of them end at each place
+        keys[std::string(size, 'a')] = 1;
+        held += size;
+    }
+    const std::string text(100'000, 'a');
+    const auto before = lol::config::bytes_searched();
+    CHECK(lol::config::holds_each(text, keys));
+    const auto steps = lol::config::bytes_searched() - before;
+    CHECK(steps > 64 * text.size());
+    CHECK(steps * steps < 4 * held * (text.size() + held) * (text.size() + held));
 }
 
 TEST_CASE("scrub: a private key between its header and its END line is one at any width",

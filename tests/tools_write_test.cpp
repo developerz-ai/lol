@@ -229,6 +229,22 @@ TEST_CASE("write: keys that share letters in the text are all there", "[tools][w
     CHECK_FALSE(r.is_error);
 }
 
+TEST_CASE("write: a key that a text has twice with shared letters is there once",
+          "[tools][write]") {
+    // Failure first: one value held both, and the other setting lost its key to a mark.
+    const lol::config::Scrubber known{std::vector<std::string>{"abc123abc"}};
+    ToolHarness h;
+    h.services.scrubber = [&known] { return &known; };
+    const std::string theirs = "A=abc123abc\nB=abc123abc\n";
+    put(h.dir, "a.env", theirs);
+    read_it(h, "a.env");
+    const auto r =
+        write(h, "a.env", std::format("A=abc123abc123abc\nB={}\n", lol::config::kRedacted));
+    INFO(r.content);
+    CHECK(r.is_error);
+    CHECK(slurp(h.dir, "a.env") == theirs);
+}
+
 TEST_CASE("write: many keys cost a pass over the text, not one each", "[tools][write]") {
     // Failure first: the text was searched from its start for each key that the file has.
     const std::string mark(lol::config::kRedacted);

@@ -247,14 +247,16 @@ struct Marks {
 [[nodiscard]] Marks marks_in(std::string_view text);
 
 // Whether a text has each of some keys, which come with how often there is one, as often as all of
-// them together do. A place counts for each key that it is one of: one inside another, and one that
-// shares letters with it. So nothing that the keys were is lost, wherever in the text each of them
-// went. One pass over the text and the keys, however many there are.
+// them together do. Two places of one key share no letters; those of different keys may, as where
+// one is inside another. So nothing that the keys were is lost, wherever in the text each of them
+// went. One pass over the text and the keys. At a place it looks at each key that ends there: these
+// end in one another, so with n bytes of keys they are fewer than the root of 2n.
 [[nodiscard]] bool holds_each(std::string_view text,
                               const std::map<std::string, std::size_t>& keys);
 
 // How many bytes secrets_in(), marks_in() and holds_each() have read in this process, on whichever
-// thread: what a test holds the cost of a page or an edit to.
+// thread, each key that ends at a place as one more: what a test holds the cost of a page or an
+// edit to.
 [[nodiscard]] std::uint64_t bytes_searched() noexcept;
 
 // Scrubs a stream of chunks (SSE text deltas, log lines): holds back just enough tail to catch a
