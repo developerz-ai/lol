@@ -1,14 +1,20 @@
-// A link of the sidebar, pressed while the sidebar lies over the page.
+// Every link from one place of the deck to another. Left to the browser, it would make a step of its
+// own in the history, above that of a sheet that is open or was closed a moment ago, and Back would
+// open that again.
 import { useNav } from './nav';
 import { placeOf } from './place';
 
-/** Its place takes the sheet's step in the history: back does not open the sheet again. */
+/**
+ * For what holds them all. A link has no `onClick` that leads elsewhere: Solid hears clicks at the
+ * document, after this.
+ */
 export const useFollow = (): ((event: MouseEvent) => void) => {
   const nav = useNav();
   return (event) => {
-    // Without a sheet, or into another tab, it is the browser's.
-    if (nav.sheet() === undefined || event.ctrlKey || event.metaKey || event.shiftKey) return;
+    const href = (event.target as Element).closest('a')?.getAttribute('href');
+    // Into another tab or window it is the browser's.
+    if (!href?.startsWith('#/') || event.ctrlKey || event.metaKey || event.shiftKey) return;
     event.preventDefault();
-    nav.go(placeOf((event.currentTarget as HTMLElement).getAttribute('href') ?? ''));
+    nav.go(placeOf(href));
   };
 };

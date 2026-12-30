@@ -10,7 +10,9 @@ describeStage('side-phone', (it) => {
     let stopped = false;
     const row = rows().findLast((each) => each.getAttribute('href') === href);
     if (row === undefined) expect.unreachable(`no row leads to ${href}`);
-    it.page().fire(row, 'click', {
+    // It rises to the frame, which follows every link; the micro-DOM leaves that to us.
+    it.page().fire(it.page().find('main')?.parentNode as typeof row, 'click', {
+      target: row,
       preventDefault: () => {
         stopped = true;
       },
@@ -65,6 +67,25 @@ describeStage('side-phone', (it) => {
     await tap('#/session/home/1');
     expect(it.stage().nav.sheet()).toBeUndefined();
     expect(it.stage().nav.place()).toEqual({ at: 'session', session: HERE });
+  });
+
+  test('a link of the page goes the same way, and one to another site does not', async () => {
+    const frame = it.page().find('main')?.parentNode as ReturnType<typeof rows>[number];
+    const press = (target: unknown): void => {
+      it.page().fire(frame, 'click', { target, preventDefault: () => undefined });
+    };
+    const anchor = (href: string) => {
+      const link = document.createElement('a');
+      link.setAttribute('href', href);
+      return link;
+    };
+    for (const other of [anchor('https://example.com/#/box/home/box-1'), frame]) press(other);
+    await it.settle();
+    expect(it.stage().nav.place()).toEqual({ at: 'session', session: HERE });
+    press(anchor('#/box/home/box-1'));
+    await it.arrives({ at: 'box', box: 'home/box-1' });
+    it.stage().nav.back();
+    await it.arrives({ at: 'session', session: HERE });
   });
 
   test('its field leads to the search, and a server starts work from here', async () => {

@@ -36,6 +36,11 @@ test('what has no sign is text or data, also when it was cut in the middle of a 
   expect(sniff(bytes('a\0b'))).toEqual({ is: 'data' });
   expect(sniff(bytes('PN'))).toEqual({ is: 'text' });
   expect(sniff(text('true story'))).toEqual({ is: 'text' });
+  // Parquet, with and without a password: as with every file that is no text there is a zero in it soon.
+  for (const word of ['PARENT,quantity\n', 'PAR1,PAR2\n']) {
+    expect(sniff(text(word))).toEqual({ is: 'text' });
+    expect(sniff(text(`${word}\0`))).toEqual({ is: 'data', called: 'Parquet' });
+  }
   expect(sniff(glb())).toEqual({ is: 'data' });
 });
 

@@ -35,6 +35,7 @@ export function RouterSignIn(props: {
   const [busy, setBusy] = createSignal(false);
 
   const begin = async (): Promise<void> => {
+    if (busy()) return; // Enter is not locked as the button is
     const asked = address().trim();
     if (asked === '') return;
     setProblem(undefined);

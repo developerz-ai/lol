@@ -74,8 +74,10 @@ public:
     void set_session(std::string secret) { session_ = std::move(secret); }
 
 private:
-    boost::asio::awaitable<std::expected<std::string, Failure>> answer(std::string text,
-                                                                       OnSwitch on_switch);
+    // `ask_on`: the run ends without this answer, so a request its provider breaks on is asked on
+    // (Request::ask_on).
+    boost::asio::awaitable<std::expected<std::string, Failure>>
+    answer(std::string text, OnSwitch on_switch, bool ask_on);
 
     Model& provider_;
     std::function<std::vector<std::string>()> model_;
@@ -89,6 +91,9 @@ private:
 
 // `Not done yet. Gaps:\n- …\nContinue.` (contracts § 4)
 inline constexpr std::string_view kGapsHead = "Not done yet. Gaps:\n";
+// The open gap of a run whose judge only a person can bring back, for the turn that goes on.
+inline constexpr std::string_view kNoJudge =
+    "No judge could be reached to weigh your last report: it stands, and only the proof is owed.";
 [[nodiscard]] std::string gaps_turn(const std::vector<std::string>& gaps);
 
 // What a run ends with when a verdict's gaps brought no new fact: asking again would cost a round

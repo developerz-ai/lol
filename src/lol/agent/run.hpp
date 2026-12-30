@@ -38,6 +38,11 @@ private:
 // cached prefix, and the whole conversation new at each `/goal` typed in one.
 [[nodiscard]] LocalTool done_when_tool(Goal& goal, bool judged = true);
 
+// No try, no model and no wait gets past it.
+[[nodiscard]] constexpr bool needs_person(Failure::Cause cause) {
+    return cause == Failure::Cause::human || cause == Failure::Cause::machine;
+}
+
 struct RunResult {
     enum class Status {
         done,      // unjudged run ended its turn
@@ -49,7 +54,10 @@ struct RunResult {
     };
 
     Status status = Status::done;
-    Failure::Cause cause = Failure::Cause::other; // of a failed run
+    // Of a failed run, and of a deferred one whose judge only a person can bring back: that is why
+    // it has no proof, and `report` still says what was done.
+    Failure::Cause cause = Failure::Cause::other;
+    std::string why; // with a cause: the words for it, which `report` holds somewhere, too
     std::string report;
     std::vector<Verdict> verdicts;
 };
@@ -89,6 +97,9 @@ struct Judging {
     Judge& judge;
     EvidenceCollector& evidence;
     CommandLog& commands;
+    // What the run has reported so far. Whoever stores the run hands it in again when that goes on,
+    // and reads it on drive()'s strand, or after it. Null: drive() keeps its own.
+    Report* report = nullptr;
     // What works or has ended in the background when the agent reports; the judge is told.
     std::function<std::vector<std::string>()> running{};
     // Did the user type something that no round has read yet? Asked at a `met`, where the run would

@@ -1,8 +1,9 @@
 // One member while the relay runs: a host per box, the pages connected, and what flows between.
-import type { Box, Me, Push, Sample, Session, Snapshot, SshKey } from '@web/protocol';
+import type { Box, KeptKeys, Me, Push, Sample, Session, Snapshot, SshKey } from '@web/protocol';
 import type { BoxEnv, BoxHost, BoxSpec, KeyPair, Ssh } from './box/port';
 import { Budget } from './budget';
 import { History } from './history';
+import { Keyring, OLD_KEY_DAYS } from './keyring';
 import { type Notifier, needsYou, noticeOf } from './notify';
 import type { Page } from './page';
 import { Pages } from './pages';
@@ -30,14 +31,6 @@ const SENT_AT_ONCE = 2 * 1024 * 1024;
 const SENT_A_SECOND = 256 * 1024;
 /** Closed, reloaded, or gone elsewhere: what a browser says of a page that nobody lost. */
 const LEFT: ReadonlySet<number> = new Set([1000, 1001, 1005]);
-/** A box that hangs does not hold up a new key, or a goodbye. */
-const DISTRUST_WITHIN = 5_000;
-
-const shownKey = ({ publicKey, fingerprint, source }: SshKey): SshKey => ({
-  publicKey,
-  fingerprint,
-  source,
-});
 
 export class Member {
   readonly pages: Pages;
@@ -47,11 +40,11 @@ export class Member {
   private readonly hosts = new Map<string, BoxHost>();
   private readonly watched = new Set<string>();
   private readonly pasts = new Map<string, History>();
-  /** Without its private half; still known when an operator deleted the rows. */
-  private key: SshKey;
+  private readonly keyring: Keyring;
+  private left: Promise<readonly KeptKeys[]> | undefined;
 
   get shownKey(): SshKey {
-    return this.key;
+    return this.keyring.shown;
   }
 
   /** `null` when it was taken off the list. */
@@ -72,7 +65,13 @@ export class Member {
       push: (key, push) => this.push(key, push),
       changed: () => this.each((host) => host.syncProviders()),
     });
-    this.key = shownKey(store.key());
+    this.keyring = new Keyring({
+      store,
+      hosts: this.hosts,
+      now: parts.providers.now,
+      log: parts.log,
+      tell: (box) => this.tellBox(box),
+    });
     for (const spec of store.boxes()) this.makeHost(spec).open();
   }
 
@@ -84,11 +83,22 @@ export class Member {
     for (const page of this.pages) page.push(key, push);
   }
 
+  /** With what only the store knows of it. */
+  private shown(box: Box): Box {
+    const old = this.store.oldKey(box.id);
+    return old === null ? box : { ...box, oldKeyUntil: old.until };
+  }
+
+  private tellBox(box: Box): void {
+    this.push(`box:${box.id}`, { t: 'box', box: this.shown(box) });
+  }
+
   private makeHost(spec: BoxSpec): BoxHost {
     const { id } = spec;
     const env: BoxEnv = {
       spec,
       key: () => this.store.key(),
+      oldKey: () => this.store.oldKey(id)?.privateKey ?? null,
       providers: () => this.store.providers(),
       defaults: () => ({ model: this.store.model() }),
       notes: this.store.notes(id),
@@ -100,11 +110,14 @@ export class Member {
     const { log, providers } = this.parts;
     const way = wayOf(() => this.me.login, log, providers.now);
     const host: BoxHost = this.parts.ssh.host(env, {
+      signedIn: () => {
+        if (isMine()) void this.keyring.handOver(id, host);
+      },
       box: (box) => {
         if (!isMine()) return; // a last word of one that was removed
         way(box);
         for (const page of this.pages) page.drop(`vitals:${id}`);
-        this.push(`box:${id}`, { t: 'box', box });
+        this.tellBox(box);
       },
       vitals: (vitals) => {
         if (!isMine()) return;
@@ -119,6 +132,7 @@ export class Member {
       },
     });
     this.hosts.set(id, host);
+    this.keyring.add(id);
     host.expect(this.pages.any);
     this.pasts.set(id, new History());
     return host;
@@ -185,11 +199,11 @@ export class Member {
     const hosts = [...this.hosts.values()];
     return {
       me: this.me,
-      relay,
-      boxes: hosts.map((host) => host.box()).sort((a, b) => a.order - b.order),
+      relay: { ...relay, oldKeyDays: OLD_KEY_DAYS },
+      boxes: hosts.map((host) => this.shown(host.box())).sort((a, b) => a.order - b.order),
       sessions: hosts.flatMap((host) => host.sessions()),
       providers: this.providers.list(),
-      key: this.key,
+      key: this.shownKey,
       defaults: { model: this.store.model() },
     };
   }
@@ -263,14 +277,15 @@ export class Member {
     for (const spec of moved) {
       const its = this.host(spec.id);
       its.edit(spec);
-      this.push(`box:${spec.id}`, { t: 'box', box: its.box() });
+      this.tellBox(its.box());
     }
-    return host.box();
+    return this.shown(host.box());
   }
 
   async removeBox(id: string): Promise<void> {
     const host = this.host(id);
     this.hosts.delete(id);
+    this.keyring.remove(id);
     this.pasts.delete(id);
     this.watched.delete(id);
     for (const { id: session } of host.sessions()) this.gone(id, session);
@@ -295,65 +310,58 @@ export class Member {
     }
   }
 
+  changeKey(key: KeyPair): Promise<void> {
+    return this.keyring.change(key);
+  }
+
+  /** The key before it goes now, whoever still waits for it: its member says so. */
+  forgetOldKeys(): void {
+    this.keyring.forget();
+  }
+
+  sweep(): void {
+    this.keyring.sweep();
+  }
+
   /**
-   * The new key goes to every box that answers before it takes the old one's place, and the old one
-   * leaves those that took it: it may be replaced because somebody else has it.
+   * For good: the keys that are deleted here are taken off the boxes. Returns those that may have
+   * one still. All pages are closed but the one that `asks`: it waits for that. Asked again it is
+   * the same goodbye, with the same answer.
    */
-  async changeKey(key: KeyPair): Promise<void> {
-    const old = this.key;
-    const took: BoxHost[] = [];
-    await Promise.all(
-      this.online().map(async (host) => {
-        try {
-          await host.trust(key);
-          took.push(host);
-        } catch (thrown) {
-          this.parts.log('a box did not take a key', thrown);
-        }
-      }),
-    );
-    this.store.setKey(key);
-    this.key = shownKey(key);
-    if (old.publicKey !== key.publicKey) await this.distrust(took, old, { leaving: false });
-    // One that did not take the old key may take this one; by itself it does not ask again.
-    this.each((host) => {
-      if (host.box().state === 'refused') host.open();
-    });
+  leave(code: number, why: string, asks?: Page): Promise<readonly KeptKeys[]> {
+    this.left ??= this.takeKeys(code, why, asks);
+    return this.left;
   }
 
-  private online(): readonly BoxHost[] {
-    return [...this.hosts.values()].filter((host) => host.box().state === 'online');
-  }
-
-  /** Only a key the relay made: the member's own may have been there before, as their only way in. */
-  private async distrust(
-    hosts: readonly BoxHost[],
-    key: SshKey,
-    how: { readonly leaving: boolean },
-  ): Promise<void> {
-    if (key.source !== 'made') return;
-    const done = hosts.map((host) =>
-      host.distrust(key.publicKey, how).catch((thrown) => {
-        this.parts.log('a box kept an old key', thrown);
-      }),
-    );
-    await Promise.race([Promise.all(done), Bun.sleep(DISTRUST_WITHIN)]);
-  }
-
-  /** For good: the key that is deleted here is taken off the boxes that can be reached. */
-  async leave(code: number, why: string): Promise<void> {
-    this.pages.close(code, why);
-    await this.distrust(this.online(), this.key, { leaving: true });
-    await this.close(code, why);
+  private async takeKeys(code: number, why: string, asks?: Page): Promise<readonly KeptKeys[]> {
+    // First of all: they may join again while this goes on.
+    this.store.end();
+    const hosts = this.letGo(code, why, asks);
+    const kept = await this.keyring.takeOff(hosts);
+    if (kept.length > 0) {
+      const names = kept.map(({ name }) => name).join(', ');
+      this.parts.log(`${this.me.login} left, and may still have a key of this relay on ${names}`);
+    }
+    await this.closeAll(hosts);
+    return kept;
   }
 
   /** `why` tells the pages; the boxes and what runs on them stay as they are. */
-  async close(code: number, why: string): Promise<void> {
-    this.pages.close(code, why);
+  close(code: number, why: string): Promise<void> {
+    return this.closeAll(this.letGo(code, why));
+  }
+
+  /** All but its hosts, which it hands over: nothing comes from them, or goes to them, any more. */
+  private letGo(code: number, why: string, asks?: Page): Map<string, BoxHost> {
+    this.pages.close(code, why, asks);
     this.providers.close();
     this.parts.uploads.endMember(this.me.uid);
-    const hosts = [...this.hosts.values()];
+    const hosts = new Map(this.hosts);
     this.hosts.clear();
-    await Promise.allSettled(hosts.map((host) => host.close()));
+    return hosts;
+  }
+
+  private async closeAll(hosts: ReadonlyMap<string, BoxHost>): Promise<void> {
+    await Promise.allSettled([...hosts.values()].map((host) => host.close()));
   }
 }

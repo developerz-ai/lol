@@ -18,6 +18,9 @@ const isField = (target: EventTarget | null): boolean =>
 const isOver = (target: EventTarget | null): boolean =>
   target instanceof Element && target.closest('dialog, [role="menu"]') !== null;
 
+/** By Escape: the browser gives the keys back at once, and tells the page that it did so only later. */
+const isShut = (): boolean => document.querySelector('dialog:not([open])') !== null;
+
 /** So long after a letter the next one belongs to the same word, wherever the focus went. */
 const WORD_MS = 1000;
 
@@ -85,7 +88,7 @@ export function Shortcuts(): null {
     const isLetter =
       !(event.altKey || event.ctrlKey || event.metaKey) &&
       (event.key.length === 1 || event.key === 'Enter');
-    const sheet = nav.sheet()?.name;
+    const sheet = isShut() ? undefined : nav.sheet()?.name;
     // A sheet asked for and not drawn yet: until it is, a letter would go into what lies under it.
     if (isLetter && sheet !== undefined && !isOver(event.target)) return true;
     const shortcut = shortcutOf(event, isLetter && isTaken(event));

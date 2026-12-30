@@ -15,7 +15,11 @@
 #include <optional>
 #include <ranges>
 #include <sstream>
+#include <stop_token>
+#include <string>
+#include <string_view>
 #include <system_error>
+#include <vector>
 
 // Merged worktrees moved out of the way (07-storage.md § worktrees): what one would lose, and the
 // move to the trash, which worktree_trash.cpp empties. Nothing here deletes a file or a branch.
@@ -49,14 +53,16 @@ std::optional<std::chrono::system_clock::duration> head_still_for(
 
 // The first file in the ignored `rel` (a dir ends with '/') that nothing proves is no only copy;
 // nullopt when every file in it is proven.
-std::optional<std::string>
-lost_ignored(const fs::path& tree, std::string_view rel, Evidence& evidence) {
+std::optional<std::string> lost_ignored(const fs::path& tree,
+                                        std::string_view rel,
+                                        Evidence& evidence,
+                                        const std::stop_token& stop) {
     std::optional<std::string> lost;
     const auto look = [&](const fs::path& file) {
         if (!evidence.again(file)) {
             lost = file.generic_string();
         }
-        return !lost;
+        return !lost && !stop.stop_requested();
     };
     if (rel.ends_with('/')) {
         worktrees::each_file(tree, fs::path{rel}, look);
@@ -86,8 +92,10 @@ std::expected<std::vector<std::string>, Error> unwatched_files(const fs::path& t
 
 // What removing the worktree at `tree` would lose: the first changed, untracked or ignored path
 // nothing says is made again; nullopt = none found.
-std::expected<std::optional<std::string>, Error>
-lost_with(const fs::path& repo_root, const fs::path& tree, const RunCommand& run) {
+std::expected<std::optional<std::string>, Error> lost_with(const fs::path& repo_root,
+                                                           const fs::path& tree,
+                                                           const PruneOptions& options,
+                                                           const RunCommand& run) {
     // -z: raw paths; --ignored: what git ignores is listed too, each ignored dir once; untracked
     // files whatever the user's status.showUntrackedFiles says.
     auto status =
@@ -95,7 +103,7 @@ lost_with(const fs::path& repo_root, const fs::path& tree, const RunCommand& run
     if (!status) {
         return std::unexpected(status.error());
     }
-    std::optional<Evidence> evidence; // asked for only when git ignores something here
+    std::vector<std::string_view> ignored;
     std::string_view rest = *status;
     while (!rest.empty()) {
         const auto record = rest.substr(0, rest.find('\0'));
@@ -109,17 +117,7 @@ lost_with(const fs::path& repo_root, const fs::path& tree, const RunCommand& run
             rest.remove_prefix(std::min(rest.size(), rest.find('\0') + 1)); // the old side
         }
         if (code == "!!") {
-            if (!evidence) {
-                auto committed = worktrees::files_of(tree, "HEAD", run);
-                if (!committed) {
-                    return std::unexpected(Error{
-                        .exit = Exit::stopped, .message = std::move(committed.error()), .fix = {}});
-                }
-                evidence.emplace(tree, repo_root, std::move(*committed));
-            }
-            if (const auto lost = lost_ignored(tree, rel, *evidence)) {
-                return std::optional<std::string>{std::format("ignored {} would be lost", *lost)};
-            }
+            ignored.push_back(rel);
             continue;
         }
         const auto* what = code == "??" ? "untracked" : "changed";
@@ -134,6 +132,50 @@ lost_with(const fs::path& repo_root, const fs::path& tree, const RunCommand& run
         if (fs::symlink_status(tree / rel, ec).type() != fs::file_type::not_found) {
             return std::optional<std::string>{std::format(
                 "{} would be lost: git was told not to look at it (assume-unchanged)", rel)};
+        }
+    }
+    if (!ignored.empty()) {
+        auto committed = worktrees::files_of(tree, "HEAD", run);
+        if (!committed) {
+            return std::unexpected(
+                Error{.exit = Exit::stopped, .message = std::move(committed.error()), .fix = {}});
+        }
+        Evidence evidence{tree, repo_root, std::move(*committed), options, run};
+        // A gigabyte is read only when nothing cheaper keeps the worktree: it may stay for a year.
+        evidence.read_later();
+        do {
+            for (const auto rel : ignored) {
+                const auto lost = lost_ignored(tree, rel, evidence, options.stop);
+                if (options.stop.stop_requested()) { // half a look proves nothing
+                    return std::optional<std::string>{"lol ended while it looked through it"};
+                }
+                if (lost) {
+                    return std::optional<std::string>{
+                        std::format("ignored {} would be lost", *lost)};
+                }
+            }
+        } while (evidence.read_owed());
+    }
+    return std::optional<std::string>{};
+}
+
+// Why git will neither move nor remove `tree` unforced: a submodule checked out in it. nullopt
+// = none. Said up front, so the worktree stays with a reason a person can act on.
+std::expected<std::optional<std::string>, Error> submodules_in(const fs::path& tree,
+                                                               const RunCommand& run) {
+    std::error_code ec;
+    if (!fs::exists(tree / ".gitmodules", ec)) {
+        return std::optional<std::string>{};
+    }
+    auto status = git_ok(run, tree, {"submodule", "status"});
+    if (!status) {
+        return std::unexpected(status.error());
+    }
+    std::istringstream lines(*status);
+    for (std::string line; std::getline(lines, line);) {
+        if (!line.empty() && line.front() != '-') { // '-' = not checked out
+            return std::optional<std::string>{
+                "its submodules are checked out, and git moves no such worktree"};
         }
     }
     return std::optional<std::string>{};
@@ -174,29 +216,10 @@ std::expected<std::optional<std::string>, Error> keep_reason(const fs::path& rep
         !stray || stray->has_value()) {
         return stray;
     }
-    return lost_with(repo_root, wt.path, run);
-}
-
-// Why git will neither move nor remove `tree` unforced: a submodule checked out in it. nullopt
-// = none. Said up front, so the worktree stays with a reason a person can act on.
-std::expected<std::optional<std::string>, Error> submodules_in(const fs::path& tree,
-                                                               const RunCommand& run) {
-    std::error_code ec;
-    if (!fs::exists(tree / ".gitmodules", ec)) {
-        return std::optional<std::string>{};
+    if (auto pinned = submodules_in(wt.path, run); !pinned || pinned->has_value()) {
+        return pinned;
     }
-    auto status = git_ok(run, tree, {"submodule", "status"});
-    if (!status) {
-        return std::unexpected(status.error());
-    }
-    std::istringstream lines(*status);
-    for (std::string line; std::getline(lines, line);) {
-        if (!line.empty() && line.front() != '-') { // '-' = not checked out
-            return std::optional<std::string>{
-                "its submodules are checked out, and git moves no such worktree"};
-        }
-    }
-    return std::optional<std::string>{};
+    return lost_with(repo_root, wt.path, options, run);
 }
 
 // What one prune pass knows of the repo.
@@ -228,13 +251,6 @@ std::expected<fs::path, std::string> quarantine(const PruneScope& at, Listed wt)
         return std::unexpected(why.error().message);
     }
     if (auto reason = std::move(*why)) {
-        return std::unexpected(std::move(*reason));
-    }
-    auto pinned = submodules_in(wt.path, at.run);
-    if (!pinned) {
-        return std::unexpected(pinned.error().message);
-    }
-    if (auto reason = std::move(*pinned)) {
         return std::unexpected(std::move(*reason));
     }
     std::error_code ec;

@@ -1054,6 +1054,47 @@ TEST_CASE("app board: a run taken up again is reported whole", "[app]") {
     CHECK(report.unknown.empty());
 }
 
+TEST_CASE("app board: a run taken up again goes on where its status line was", "[app]") {
+    Rig r;
+    Ledger ledger(std::nullopt, {}, {});
+    // $10 for what this session did before the run, $4 for the run.
+    ledger.resume({.tokens = 9000, .cost_usd = 14.0});
+    r.board.begin("g",
+                  "goal",
+                  ledger.totals(),
+                  {.worked = 90min, .tokens = 5000, .tokens_subs = 4000, .cost_usd = 4.0});
+    r.now += 5min;
+    const auto view = [&] { return r.board.whole_view(ledger, std::nullopt); };
+    CHECK(view().elapsed == 95min);
+    CHECK(view().tokens == 9000);
+    CHECK(view().tokens_subs == 4000);
+    CHECK(view().cost.usd == 14.0);
+    CHECK(r.board.rows(/*main=*/true).at(0).elapsed == 95min); // main's row, right under it
+    CHECK(r.board.pulse_state().elapsed == 95min);
+
+    // What is to come is what the whole run cost by what of it is done.
+    r.todo(R"([{"text":"a","status":"done"},{"text":"b","status":"in_progress"}])");
+    ledger.on_usage({.usage = {.in = 100}, .cost_usd = 1.0});
+    CHECK(view().tokens == 9100);
+    CHECK(view().cost.usd == 15.0);
+    CHECK(view().cost.projected_usd == 20.0); // $10, and twice the $5 of half a run
+
+    // Programs and the pulse's clock have this lol's own.
+    const auto own = r.board.view(ledger.totals(), std::nullopt);
+    CHECK(own.elapsed == 5min);
+    CHECK(own.tokens == 100);
+    CHECK(own.tokens_subs == 0);
+    CHECK(own.cost.usd == 1.0);
+    CHECK(r.board.elapsed() == 5min);
+
+    // The next run has a time of its own, and what the session cost does not fall.
+    r.board.begin("h", "", ledger.totals(), {}, /*plain=*/true);
+    CHECK(view().elapsed == 0s);
+    CHECK(view().tokens == 9100);
+    CHECK(view().tokens_subs == 0);
+    CHECK(view().cost.usd == 15.0);
+}
+
 TEST_CASE("app board: a cost of which a part is unknown is left out, before or after a stop",
           "[app]") {
     Rig r;

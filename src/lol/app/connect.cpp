@@ -201,6 +201,15 @@ NoKey failed(const DeviceGrant& grant, std::string_view why) {
             .look = "try again, or make a key in its console and put it in ~/.lol/config.toml"};
 }
 
+// Of a call that got no answer: about a certificate net knows what to do.
+NoKey failed(const DeviceGrant& grant, const net::Error& error) {
+    auto out = failed(grant, std::string_view{error.message});
+    if (auto fix = provider::from_net(error, {}).fix; !fix.empty()) {
+        out.look = std::move(fix);
+    }
+    return out;
+}
+
 NoKey ended(NoKey::End end, std::string why) {
     return {.end = end, .why = std::move(why), .look = {}};
 }
@@ -283,10 +292,8 @@ find_sign_in(provider::Transport& transport,
         co_return std::nullopt; // it answered: whether it is a provider, its key will tell
     }
     if (!response) {
-        co_return std::unexpected(no_list(
-            provider,
-            {.kind = provider::kind_of(response.error().code), .message = response.error().message},
-            proxy));
+        co_return std::unexpected(
+            no_list(provider, provider::from_net(response.error(), provider.name), proxy));
     }
     // A router whose proxy answers for it while it restarts: asking for a key would send the user
     // for one he does not need.
@@ -348,7 +355,7 @@ sign_in(provider::Transport& transport,
     if (!started) {
         co_return std::unexpected(started.error().code == net::Code::cancelled
                                       ? stopped()
-                                      : failed(grant, started.error().message));
+                                      : failed(grant, started.error()));
     }
     if (started->status != 200) {
         co_return std::unexpected(failed(grant, said(*started)));
@@ -389,7 +396,7 @@ sign_in(provider::Transport& transport,
                 co_return std::unexpected(stopped());
             }
             if (provider::kind_of(error.code) != provider::ErrorKind::transport) {
-                co_return std::unexpected(failed(grant, error.message));
+                co_return std::unexpected(failed(grant, error));
             }
             trouble = error.message;
         } else {

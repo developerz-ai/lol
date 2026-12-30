@@ -23,7 +23,8 @@ struct Unfinished {
     std::string goal; // what the judge holds the run to, whatever was typed since
     std::vector<std::string> done_when;
     std::vector<std::string> gaps;
-    std::string model; // what its command's `model:` names; empty = the session's
+    std::string report{}; // what it had delivered or still owes the user (agent::Report::text)
+    std::string model;    // what its command's `model:` names; empty = the session's
     PlanProgress plan{};
     bool judged = true;
     // A repo's command or a skill of the user's: its turn ends as a message's does, and it may ask
@@ -63,7 +64,8 @@ struct WorkState {
     // What was the user's at the last line, for the next one (agent::carried); a run has its own.
     std::optional<guards::UserWork> user_work{};
     std::vector<tools::TodoItem> todo{};
-    Sent sent{}; // what the stored messages were last sent behind
+    Sent sent{};            // what the stored messages were last sent behind
+    bool estimated = false; // part of what the session used is lol's own count
 };
 
 [[nodiscard]] std::string to_json(const WorkState& state);

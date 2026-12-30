@@ -65,6 +65,27 @@ test('a file of an older relay takes the new steps and keeps its rows', () => {
   db.close();
 });
 
+test('a file from before old keys were kept takes that step, and keeps one from then on', () => {
+  const path = join(home, 'first.db');
+  const first = new Database(path, { create: true, strict: true });
+  migrate(first, STEPS.slice(0, 1));
+  first.run('PRAGMA foreign_keys = ON');
+  const before = new Store(first, SECRET);
+  before.join(me, key, 1);
+  before.of(me.uid).addBox(box);
+  before.close();
+
+  const now = Store.open(path, SECRET).of(me.uid);
+  expect(now.key()).toEqual(key);
+  expect(now.oldKey('b1')).toBeNull();
+  now.replaceKey({ ...key, publicKey: 'new', privateKey: 'PRIVATE-2' }, 9, new Set());
+  expect(now.oldKey('b1')).toEqual({ privateKey: 'PRIVATE-1', until: 9 });
+  // The relay from before does not start on it, and says which image does.
+  const later = new Database(path, { strict: true });
+  expect(() => migrate(later, STEPS.slice(0, 1))).toThrow('step 2, this relay knows 1');
+  later.close();
+});
+
 test('another secret is found when the store opens', () => {
   const path = join(home, 'secret.db');
   Store.open(path, SECRET).close();
@@ -86,11 +107,34 @@ test('no key and no token stands readable in the file', () => {
   expect(mine.key()).toEqual(key);
   expect(mine.providers()).toEqual([provider]);
   expect(mine.notifyToken()).toBe('NOTIFY-TOKEN-1');
+  mine.addBox(box);
+  mine.replaceKey({ ...key, publicKey: 'new', privateKey: 'PRIVATE-2' }, 9, new Set());
+  expect(mine.oldKey('b1')?.privateKey).toBe('PRIVATE-1');
   store.close();
   const bytes = readFileSync(path, 'latin1');
-  for (const secret of ['PRIVATE-1', 'KEY-OF-P-1', 'NOTIFY-TOKEN-1']) {
+  for (const secret of ['PRIVATE-1', 'PRIVATE-2', 'KEY-OF-P-1', 'NOTIFY-TOKEN-1']) {
     expect(bytes).not.toContain(secret);
   }
+});
+
+test('a new key is on the disk before a server is told to forget the one before it', () => {
+  const path = join(home, 'power.db');
+  const store = Store.open(path, SECRET);
+  store.join(me, key, 1);
+  // How much of a commit has to survive a power cut (1 NORMAL, 2 FULL), as each key is written.
+  const spy = new Database(path, { strict: true });
+  spy.run('CREATE TABLE seen (level INTEGER)');
+  spy.run(
+    `CREATE TRIGGER spy AFTER UPDATE ON keys
+     BEGIN INSERT INTO seen SELECT synchronous FROM pragma_synchronous; END`,
+  );
+  const mine = store.of(me.uid);
+  mine.setKey(key);
+  mine.replaceKey({ ...key, publicKey: 'new' }, 9, new Set());
+  mine.setKey(key); // and what comes after it costs no more than before
+  expect(spy.query('SELECT level FROM seen').values()).toEqual([[1], [2], [1]]);
+  spy.close();
+  store.close();
 });
 
 test('the rows of a member are reached only as that member', () => {
@@ -109,6 +153,13 @@ test('the rows of a member are reached only as that member', () => {
   theirs.notes('b1').set('host-key', null);
   theirs.setState('b1', 'b1.1', 'done');
   theirs.setState('b1', 'b1.1', null);
+  mine.replaceKey({ ...key, publicKey: 'new' }, 9, new Set());
+  theirs.dropOldKeys(null);
+  theirs.dropOldKeys('b1');
+  theirs.keepOldKey('b1', 99);
+  theirs.takenOff('b1', key.publicKey);
+  expect([theirs.oldKey('b1'), theirs.oldKeys('b1')]).toEqual([null, []]);
+  expect([theirs.madeBefore('b1'), theirs.waiting()]).toEqual([[], []]);
   expect(theirs.removeProvider('p')).toBe(false);
   expect(theirs.boxes()).toEqual([]);
   expect(theirs.providers()).toEqual([]);
@@ -117,6 +168,7 @@ test('the rows of a member are reached only as that member', () => {
   expect(theirs.state('b1.1')).toBeNull();
 
   expect(mine.boxes()).toEqual([box]);
+  expect(mine.oldKey('b1')?.until).toBe(9);
   expect(mine.notes('b1').get('host-key')).toBe('abc');
   expect(mine.state('b1.1')).toBe('working');
   expect(mine.providers()).toEqual([provider]);
@@ -158,6 +210,32 @@ test('who leaves takes everything along; the relay keeps its id', () => {
   expect(store.of(me.uid).model()).toBeNull();
   expect(store.of(me.uid).notifyToken()).toBeNull();
   expect(store.id()).toBe(id);
+});
+
+test('who has left reaches no rows of who joined again, and a last note of a box goes nowhere', () => {
+  const store = Store.open(':memory:', SECRET);
+  store.join(me, key, 1);
+  const before = store.of(me.uid);
+  before.addBox(box);
+  const notes = before.notes(box.id);
+  store.leave(me.uid);
+  before.end();
+  store.join(me, key, 2);
+  const acts = [
+    () => before.key(),
+    () => before.boxes(),
+    () => before.providers(),
+    () => before.addBox(box),
+    () => before.setKey(key),
+    () => before.replaceKey(key, 1, new Set()),
+    () => before.saveProvider(provider),
+    () => before.setModel('m'),
+    () => before.setNotifyToken('n'),
+  ];
+  for (const act of acts) expect(act).toThrow('You have left this relay.');
+  notes.set('host-key', 'abc');
+  expect(notes.get('host-key')).toBeNull();
+  expect(store.of(me.uid).boxes()).toEqual([]);
 });
 
 test('a backup made in use is whole', () => {

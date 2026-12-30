@@ -138,17 +138,33 @@ TEST_CASE("ca: probe order for a static OpenSSL", "[net][ca]") {
                   "/my/ca.pem", env_of({{"SSL_CERT_FILE", "/env.pem"}}), probe) ==
               CaSource{.kind = CaSource::Kind::file, .path = "/my/ca.pem"});
     }
-    SECTION("SSL_CERT_FILE, then SSL_CERT_DIR, when they exist") {
+    SECTION("SSL_CERT_FILE, then SSL_CERT_DIR") {
         files = {"/env.pem", "/etc/ssl/cert.pem"};
         dirs = {"/env.d"};
         CHECK(lol::net::find_ca_bundle(
                   "", env_of({{"SSL_CERT_FILE", "/env.pem"}, {"SSL_CERT_DIR", "/env.d"}}), probe) ==
               CaSource{.kind = CaSource::Kind::file, .path = "/env.pem"});
+        CHECK(lol::net::find_ca_bundle("", env_of({{"SSL_CERT_DIR", "/env.d"}}), probe) ==
+              CaSource{.kind = CaSource::Kind::dir, .path = "/env.d"});
+    }
+    SECTION(
+        "what the environment names and is not there is not replaced, so loading fails loudly") {
+        files = {"/etc/ssl/cert.pem"};
+        dirs = {"/env.d"};
+        CHECK(lol::net::find_ca_bundle("", env_of({{"SSL_CERT_FILE", "/gone.pem"}}), probe) ==
+              CaSource{.kind = CaSource::Kind::file, .path = "/gone.pem"});
+        // As curl has it: the directory does not make up for the file.
         CHECK(lol::net::find_ca_bundle(
                   "",
                   env_of({{"SSL_CERT_FILE", "/gone.pem"}, {"SSL_CERT_DIR", "/env.d"}}),
-                  probe) == CaSource{.kind = CaSource::Kind::dir, .path = "/env.d"});
-        CHECK(lol::net::find_ca_bundle("", env_of({{"SSL_CERT_DIR", "/gone.d"}}), probe) ==
+                  probe) == CaSource{.kind = CaSource::Kind::file, .path = "/gone.pem"});
+        CHECK(lol::net::find_ca_bundle("", env_of({{"SSL_CERT_DIR", "/gone.d:/off.d"}}), probe) ==
+              CaSource{.kind = CaSource::Kind::dir, .path = "/gone.d:/off.d"});
+    }
+    SECTION("an empty variable is one that is not set") {
+        files = {"/etc/ssl/cert.pem"};
+        CHECK(lol::net::find_ca_bundle(
+                  "", env_of({{"SSL_CERT_FILE", ""}, {"SSL_CERT_DIR", ""}}), probe) ==
               CaSource{.kind = CaSource::Kind::file, .path = "/etc/ssl/cert.pem"});
     }
     SECTION("SSL_CERT_DIR is a ':'-separated list; the directories that exist are kept") {

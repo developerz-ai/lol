@@ -1,6 +1,8 @@
 // ModelHub against a router that speaks both formats (OpenRouter): which dialect each model gets,
 // where prices come from, and that --max-cost still refuses what has none.
 
+#include "lol/agent/history.hpp"
+#include "lol/agent/loop.hpp"
 #include "lol/app/list_refresher.hpp"
 #include "lol/app/log.hpp"
 #include "lol/app/model_hub.hpp"
@@ -21,6 +23,7 @@
 #include <boost/asio/bind_cancellation_slot.hpp>
 #include <boost/asio/cancellation_signal.hpp>
 #include <boost/asio/co_spawn.hpp>
+#include <boost/asio/detached.hpp>
 #include <boost/asio/executor_work_guard.hpp>
 #include <boost/asio/experimental/awaitable_operators.hpp>
 #include <boost/asio/io_context.hpp>
@@ -45,6 +48,7 @@
 #include <iterator>
 #include <optional>
 #include <semaphore>
+#include <set>
 #include <span>
 #include <string>
 #include <string_view>
@@ -71,7 +75,8 @@ constexpr std::string_view kList = R"json({"data":[
    "name":"Z.ai: GLM 5.3 (free)","created":1787086655,"context_length":1048576,
    "pricing":{"prompt":"0","completion":"0"},"supported_parameters":["tools"]},
   {"id":"anthropic/claude-test","name":"Anthropic: Claude Test","created":1790000000,
-   "context_length":200000,"pricing":{"prompt":"0.000003","completion":"0.000015"}}],
+   "context_length":200000,"pricing":{"prompt":"0.000003","completion":"0.000015"},
+   "top_provider":{"context_length":200000,"max_completion_tokens":64000}}],
   "total_count":3,"links":{"next":null}})json";
 
 // The same address asked with an `anthropic-version` header: other ids, no prices.
@@ -103,6 +108,7 @@ class OpenRouter final : public provider::Transport {
 public:
     std::vector<net::Request> requests;
     bool lists = true;
+    std::string levels;        // GLM's, over `low`, as the list says them: `"high","max"`
     std::string expired;       // a key: all but model calls get a 401 with it (those: `script`)
     bool hangs = false;        // the list never comes
     std::string hangs_at;      // the same for one of several
@@ -116,7 +122,10 @@ public:
     std::function<void()> on_list;    // the same for a list of models
     std::chrono::milliseconds slow{0};
     std::deque<std::variant<net::Response, net::Error>> script; // replies before the good one
-    std::string before_error;        // what arrives before an error of the script
+    std::string before_error; // what arrives before an error of the script
+    // Before the script: what a request gets for what it holds; nullopt = as any other.
+    std::function<std::optional<net::Response>(const net::Request&)> by_request;
+    std::function<bool(const net::Request&)> hangs_on; // it never comes, until an Esc
     std::function<void()> on_stream; // runs once, while the next reply is under way
 
     boost::asio::awaitable<std::expected<net::Response, net::Error>>
@@ -162,6 +171,11 @@ public:
             if (const auto at = list.find(id); gateway && at != std::string::npos) {
                 list.insert(at + id.size(), R"("billing_class":"subscription",)");
             }
+            if (const auto at = list.find(id); !levels.empty() && at != std::string::npos) {
+                list.insert(
+                    at + id.size(),
+                    std::format(R"("reasoning":{{"supported_efforts":["low",{}]}},)", levels));
+            }
             co_return lists ? response(200, std::move(list)) : response(503, "busy");
         }
         co_return response(200, R"({"type":"message","content":[{"type":"text","text":"h"}]})");
@@ -170,9 +184,18 @@ public:
     boost::asio::awaitable<std::expected<net::Response, net::Error>>
     stream(net::Request request, net::OnChunk on_chunk) override {
         const bool anthropic = has(request, "anthropic-version");
+        auto said = by_request ? by_request(request) : std::nullopt;
+        const bool stuck = hangs_on && hangs_on(request);
         requests.push_back(std::move(request));
         if (auto hook = std::exchange(on_stream, nullptr)) {
             hook();
+        }
+        if (stuck) {
+            (void)co_await cancelled_in(std::chrono::minutes{1});
+            co_return std::unexpected(cancelled_call());
+        }
+        if (said) {
+            co_return std::move(*said);
         }
         auto reply = fixture(anthropic ? "anthropic/text.sse" : "openrouter/text.sse");
         if (!script.empty()) {
@@ -1163,6 +1186,644 @@ TEST_CASE(
           std::vector<std::string>{std::format("wait openrouter {}", status), "over openrouter 1"});
 }
 
+namespace {
+
+using Reply = std::expected<provider::Message, provider::Error>;
+
+constexpr const char* kGlm = "openrouter/z-ai/glm-5.3";
+constexpr std::string_view kPoison = "the text it breaks on";
+
+// The tiny request that asks whether a provider answers at all, and nothing the agents sent.
+bool is_tiny(const net::Request& request) {
+    return request.body.contains(R"("max_tokens":16,)") ||
+           request.body.contains(R"("max_tokens":16})");
+}
+
+std::ptrdiff_t tiny_ones(const std::vector<net::Request>& requests) {
+    return std::ranges::count_if(requests, is_tiny);
+}
+
+// It works, and answers a request that holds kPoison with `status` each time.
+auto breaks_on_poison(unsigned status) {
+    return [status](const net::Request& request) -> std::optional<net::Response> {
+        return request.body.contains(kPoison)
+                   ? std::optional{response(status, R"({"error":{"message":"internal error"}})")}
+                   : std::nullopt;
+    };
+}
+
+provider::Request holding(std::string_view text, std::string model = kGlm) {
+    provider::Request request;
+    request.model = std::move(model);
+    request.max_tokens = 1000;
+    request.agent = "main";
+    request.messages.push_back(provider::Message{.parts = {provider::Text{std::string{text}}}});
+    return request;
+}
+
+Reply send(app::ModelHub& hub, const provider::Request& request) {
+    RecordingSink sink;
+    return run(hub.stream(request, sink));
+}
+
+// Time for several calls on one thread: it moves on to whoever is due first, once all sleep.
+class SharedClock final : public provider::Clock {
+public:
+    [[nodiscard]] provider::SystemTime now() const override { return now_; }
+
+    boost::asio::awaitable<bool> sleep_for(std::chrono::milliseconds duration) override {
+        const auto due = due_.insert(now_ + duration);
+        do { // whoever is awake goes first
+            co_await boost::asio::post(co_await boost::asio::this_coro::executor,
+                                       boost::asio::use_awaitable);
+        } while (due != due_.begin());
+        now_ = std::max(now_, *due);
+        due_.erase(due);
+        co_return ++sleeps_ < 1000; // a call that waits without end ends here
+    }
+
+private:
+    provider::SystemTime now_ = FakeClock{}.now();
+    std::multiset<provider::SystemTime> due_;
+    int sleeps_ = 0;
+};
+
+} // namespace
+
+namespace {
+
+// A provider that is ill from now on: it refuses the long requests, which hold kPoison, for
+// `long_`, and answers any other. In between, `down` for `outage`, it answers nobody.
+auto ill_for(const FakeClock& clock,
+             std::chrono::minutes long_,
+             std::chrono::minutes down = std::chrono::hours{100},
+             std::chrono::minutes outage = {}) {
+    return [&clock, start = clock.now(), long_, down, outage](
+               const net::Request& request) -> std::optional<net::Response> {
+        const auto past = clock.now() - start;
+        if (past >= down && past < down + outage) {
+            return response(503, "maintenance");
+        }
+        return past < long_ && request.body.contains(kPoison) ? std::optional{response(500, "oops")}
+                                                              : std::nullopt;
+    };
+}
+
+// The last thing its agent can do for it.
+provider::Request last_try(const FakeClock& clock) {
+    auto request = holding(kPoison);
+    request.ask_on = true;
+    request.broken_since = clock.now();
+    return request;
+}
+
+constexpr std::chrono::minutes kForEver = std::chrono::hours{1000};
+
+} // namespace
+
+TEST_CASE("hub: a request that the provider breaks on each time is not waited for without end",
+          "[app][provider]") {
+    // Failure first: a provider that worked for every other request was waited for, for ever.
+    const auto status = GENERATE(500U, 502U, 504U, 520U);
+    CAPTURE(status);
+    Rig r;
+    r.clock.cancel_from = 300; // where it did wait for ever, this ends it
+    auto hub = r.hub(false);
+    REQUIRE(ask(hub, kGlm).has_value());
+    r.usage.records.clear();
+    r.net.requests.clear();
+    r.net.by_request = breaks_on_poison(status);
+    const auto reply = send(hub, holding(kPoison));
+    REQUIRE_FALSE(reply.has_value());
+    CHECK(reply.error().status == static_cast<int>(status));
+    CHECK_FALSE(provider::is_retryable(reply.error()));
+    CHECK(provider::can_fail_over(reply.error())); // another model may take it
+    const auto said = provider::describe(reply.error());
+    CHECK(said.contains(std::to_string(status)));
+    CHECK(said.contains("internal error"));
+    CHECK(said.contains("it answers other requests"));
+    // Three rounds, one question, and one more round: the last word is the real request's.
+    CHECK(slept(r) == std::chrono::seconds{(4 * 15) + 12 + 24}); // roll 0: each gap a fifth less
+    CHECK(tiny_ones(r.net.requests) == 1);
+    CHECK(r.net.requests.size() == 21);
+    CHECK(r.seen.events() ==
+          std::vector<std::string>{std::format("wait openrouter {}", status), "over openrouter 1"});
+    REQUIRE(r.usage.records.size() == 1); // the question is billed, and counted
+    CHECK(r.usage.records[0].agent == "main");
+    CHECK(r.usage.records[0].cost_usd.has_value());
+    // What it holds is no word of the user's, and no tool.
+    const auto tiny = std::ranges::find_if(r.net.requests, is_tiny);
+    REQUIRE(tiny != r.net.requests.end());
+    CHECK_FALSE(tiny->body.contains("tools"));
+}
+
+TEST_CASE("hub: a provider that is down is asked every half hour whether it is, and waited for",
+          "[app][provider]") {
+    using std::chrono::hours;
+    Rig r;
+    auto hub = r.hub(false);
+    REQUIRE(ask(hub, kGlm).has_value());
+    r.net.requests.clear();
+    r.net.by_request = [&r, start = r.clock.now()](const auto&) {
+        return r.clock.now() - start < hours{3} ? std::optional{response(500, "oops")}
+                                                : std::nullopt;
+    };
+    REQUIRE(send(hub, holding("hello")).has_value());
+    CHECK(slept(r) >= hours{3});
+    CHECK(slept(r) < hours{3} + std::chrono::minutes{6});
+    CHECK(tiny_ones(r.net.requests) >= 5);
+    CHECK(tiny_ones(r.net.requests) <= 6);
+    CHECK(r.seen.events() == std::vector<std::string>{"wait openrouter 500", "over openrouter 1"});
+}
+
+TEST_CASE("hub: a question that got no answer is asked again, and the request is found out",
+          "[app][provider]") {
+    // Failure first: the tiny request met a limit, or the end of an outage, and the wait for a
+    // request that the provider breaks on was without an end again.
+    using std::chrono::minutes;
+    const auto status = GENERATE(429U, 500U, 401U);
+    CAPTURE(status);
+    Rig r;
+    r.clock.cancel_from = 300;
+    auto hub = r.hub(false);
+    REQUIRE(ask(hub, kGlm).has_value());
+    r.net.requests.clear();
+    r.net.by_request = [&, asked = 0](const net::Request& request) mutable {
+        if (is_tiny(request) && ++asked == 1) {
+            return std::optional{response(status, "not now")};
+        }
+        return breaks_on_poison(500)(request);
+    };
+    const auto reply = send(hub, holding(kPoison));
+    REQUIRE_FALSE(reply.has_value());
+    CHECK(reply.error().only_this);
+    CHECK(tiny_ones(r.net.requests) == 2);
+    CHECK(slept(r) >= minutes{30});
+    CHECK(slept(r) <= minutes{38});
+}
+
+TEST_CASE("hub: a question whose agent is stopped is the next one's to ask", "[app][provider]") {
+    Rig r;
+    SharedClock clock;
+    app::ModelHub hub{
+        {config::Provider{.name = "openrouter", .profile = "", .url = r.base, .key = r.key}},
+        r.keys,
+        app::HubDeps{.transport = r.net,
+                     .cache = r.kv,
+                     .clock = clock,
+                     .gauge = r.gauge,
+                     .catalog = r.catalog,
+                     .listener = &r.usage,
+                     .observer = &r.seen,
+                     .roll = [] { return 0.5; }}};
+    REQUIRE(ask(hub, kGlm).has_value());
+    r.net.requests.clear();
+    r.net.by_request = breaks_on_poison(500);
+    boost::asio::io_context io;
+    boost::asio::cancellation_signal stop;
+    r.net.hangs_on = [&, first = true](const net::Request& request) mutable {
+        if (!is_tiny(request) || !std::exchange(first, false)) {
+            return false;
+        }
+        boost::asio::post(io, [&stop] { stop.emit(boost::asio::cancellation_type::terminal); });
+        return true;
+    };
+    const auto call = [](app::ModelHub& h,
+                         std::optional<Reply>& out) -> boost::asio::awaitable<void> {
+        const auto request = holding(kPoison);
+        RecordingSink sink;
+        out = co_await h.stream(request, sink);
+    };
+    std::optional<Reply> stopped;
+    std::optional<Reply> goes_on;
+    boost::asio::co_spawn(io,
+                          call(hub, stopped),
+                          boost::asio::bind_cancellation_slot(stop.slot(), boost::asio::detached));
+    boost::asio::co_spawn(io, call(hub, goes_on), boost::asio::detached);
+    const auto start = clock.now();
+    io.run();
+    REQUIRE(goes_on.has_value());
+    REQUIRE_FALSE(must(goes_on).has_value());
+    CHECK(must(goes_on).error().only_this);
+    CHECK(clock.now() - start < std::chrono::minutes{10}); // not half an hour later
+    CHECK(tiny_ones(r.net.requests) == 2);
+}
+
+TEST_CASE("hub: a provider that is coming back is not asked about the request it stumbles on",
+          "[app][provider]") {
+    // Failure first: after ten minutes of outage the first 500 passed for the third round of them,
+    // and main left out its newest tool output over a provider that was starting up.
+    using std::chrono::minutes;
+    Rig r;
+    r.clock.cancel_from = 300;
+    auto hub = r.hub(false);
+    REQUIRE(ask(hub, kGlm).has_value());
+    r.net.requests.clear();
+    r.net.by_request = ill_for(r.clock, minutes{20 + 8}, minutes{0}, minutes{20});
+    REQUIRE(send(hub, holding(kPoison)).has_value());
+    CHECK(slept(r) >= minutes{28});
+    CHECK(tiny_ones(r.net.requests) == 0);
+    CHECK(r.seen.events() == std::vector<std::string>{"wait openrouter 503", "over openrouter 1"});
+}
+
+TEST_CASE("hub: a short outage costs no question", "[app][provider]") {
+    Rig r;
+    auto hub = r.hub(false);
+    REQUIRE(ask(hub, kGlm).has_value());
+    for (int i = 0; i < 10; ++i) {
+        r.net.script.emplace_back(response(500, "oops"));
+    }
+    r.net.requests.clear();
+    REQUIRE(send(hub, holding("hello")).has_value());
+    CHECK(tiny_ones(r.net.requests) == 0);
+}
+
+TEST_CASE("hub: what is no riddle is waited for without a question", "[app][provider]") {
+    // By its own word it has no room or is back later, or nobody answered: a tiny request that gets
+    // through says nothing of a long one.
+    const std::vector<std::variant<net::Response, net::Error>> answers{
+        response(503, "busy"),
+        response(529, "overloaded"),
+        response(429, "slow down"),
+        response(500, "oops", {{"retry-after", "20"}}),
+        response(502, R"({"error":{"message":"cooling","router":{"retryable":true}}})"),
+        net::Error{.code = net::Code::connect, .message = "refused", .fix = {}}};
+    for (std::size_t n = 0; n < answers.size(); ++n) {
+        CAPTURE(n);
+        Rig r;
+        auto hub = r.hub(false);
+        REQUIRE(ask(hub, kGlm).has_value());
+        r.net.script.assign(60, answers[n]);
+        r.net.requests.clear();
+        REQUIRE(send(hub, holding("hello")).has_value());
+        CHECK(tiny_ones(r.net.requests) == 0);
+    }
+}
+
+TEST_CASE("hub: a request with nothing left to change is asked on for half an hour",
+          "[app][provider]") {
+    // Failure first: a provider that was ill for ten minutes, and gave its long requests alone a
+    // 500, ended a run of days in three.
+    using std::chrono::minutes;
+    Rig r;
+    r.clock.cancel_from = 500;
+    auto hub = r.hub(false);
+    REQUIRE(ask(hub, kGlm).has_value());
+    r.net.requests.clear();
+    const auto start = r.clock.now();
+    const bool gets_well = GENERATE(true, false);
+    CAPTURE(gets_well);
+    r.net.by_request = ill_for(r.clock, gets_well ? minutes{12} : kForEver);
+    const auto reply = send(hub, last_try(r.clock));
+    const auto took = r.clock.now() - start;
+    if (gets_well) {
+        REQUIRE(reply.has_value());
+        CHECK(took >= minutes{12});
+        CHECK(took <= minutes{18});
+    } else {
+        REQUIRE_FALSE(reply.has_value());
+        CHECK(reply.error().only_this);
+        CHECK(took >= minutes{30});
+        CHECK(took <= minutes{31});
+    }
+    CHECK(tiny_ones(r.net.requests) == 0); // it is known by now
+    CHECK(r.seen.events().empty());        // no outage: it answers others, and the line says so
+    REQUIRE(r.seen.notices.size() == 1);
+    CHECK(r.seen.notices[0] ==
+          std::format("⏸ openrouter answers other requests, but not this one (500): lol asks again "
+                      "until {}, then the run ends",
+                      ui::show::clock_hm(start + minutes{30})));
+}
+
+TEST_CASE("hub: an outage in between starts the half hour anew", "[app][provider]") {
+    using std::chrono::minutes;
+    Rig r;
+    r.clock.cancel_from = 1000;
+    auto hub = r.hub(false);
+    REQUIRE(ask(hub, kGlm).has_value());
+    const auto start = r.clock.now();
+    // Ill, then down for two hours, then ill again for a while.
+    r.net.by_request = ill_for(r.clock, minutes{5 + 120 + 15}, minutes{5}, minutes{120});
+    const auto reply = send(hub, last_try(r.clock));
+    REQUIRE(reply.has_value());
+    CHECK(r.clock.now() - start >= minutes{140});
+    CHECK(r.seen.events() == std::vector<std::string>{"wait openrouter 503", "over openrouter 1"});
+}
+
+TEST_CASE("hub: main outlasts a provider that is ill, and ends when it stays so",
+          "[app][provider][agent]") {
+    using std::chrono::minutes;
+    const auto [ill, going_on] = GENERATE(
+        table<minutes, bool>({{minutes{12}, true}, {minutes{25}, true}, {kForEver, false}}));
+    CAPTURE(ill.count());
+    Rig r;
+    r.clock.cancel_from = 500;
+    auto hub = r.hub(false);
+    REQUIRE(ask(hub, kGlm).has_value());
+    r.net.requests.clear();
+    const auto start = r.clock.now();
+    r.net.by_request = ill_for(r.clock, ill);
+    agent::test::FakeTools tools;
+    const lol::test::TempDir dir;
+    const auto end = agent::test::run_async([&](auto ex) {
+        return [](auto ex2, app::ModelHub& h, Rig& rig, auto& t, std::filesystem::path cwd)
+                   -> boost::asio::awaitable<agent::TurnEnd> {
+            agent::AgentSpec spec;
+            spec.models = {kGlm};
+            agent::Agent main(ex2,
+                              std::move(spec),
+                              agent::Services{.model = h,
+                                              .tools = t,
+                                              .observer = rig.seen,
+                                              .cwd = cwd,
+                                              .scratch_dir = cwd,
+                                              .inbox = nullptr});
+            co_return co_await main.run(std::string{kPoison});
+        }(ex, hub, r, tools, dir.path());
+    });
+    const auto took = r.clock.now() - start;
+    CHECK(tiny_ones(r.net.requests) == 1); // the first time; none while it asks on
+    if (going_on) {
+        CHECK(end.status == agent::TurnEnd::Status::end_turn);
+        CHECK(took >= ill);
+    } else {
+        CHECK(end.status == agent::TurnEnd::Status::failed);
+        CHECK(end.text.contains("it answers other requests, so this one alone fails"));
+        CHECK(took >= minutes{30}); // from the first failure, not from the last step
+        CHECK(took <= minutes{35});
+    }
+}
+
+TEST_CASE("hub: agents that wait for the same provider ask it one question between them",
+          "[app][provider]") {
+    const bool down = GENERATE(true, false);
+    CAPTURE(down);
+    Rig r;
+    SharedClock clock;
+    app::ModelHub hub{
+        {config::Provider{.name = "openrouter", .profile = "", .url = r.base, .key = r.key}},
+        r.keys,
+        app::HubDeps{.transport = r.net,
+                     .cache = r.kv,
+                     .clock = clock,
+                     .gauge = r.gauge,
+                     .catalog = r.catalog,
+                     .listener = &r.usage,
+                     .observer = &r.seen,
+                     .roll = [] { return 0.5; }}};
+    REQUIRE(ask(hub, kGlm).has_value());
+    r.net.requests.clear();
+    r.net.by_request = [&](const net::Request& request) -> std::optional<net::Response> {
+        const bool back = clock.now() - FakeClock{}.now() > std::chrono::hours{1};
+        if (down ? !back : request.body.contains(kPoison)) {
+            return response(500, "oops");
+        }
+        return std::nullopt;
+    };
+    boost::asio::io_context io;
+    std::vector<std::optional<Reply>> replies(3);
+    for (auto& reply : replies) {
+        boost::asio::co_spawn(
+            io,
+            [](app::ModelHub& h, std::optional<Reply>& out) -> boost::asio::awaitable<void> {
+                const auto request = holding(kPoison);
+                RecordingSink sink;
+                out = co_await h.stream(request, sink);
+            }(hub, reply),
+            boost::asio::detached);
+    }
+    io.run();
+    for (const auto& reply : replies) {
+        REQUIRE(reply.has_value());
+        CHECK(must(reply).has_value() == down);
+        if (!down) {
+            CHECK(provider::describe(must(reply).error()).contains("it answers other requests"));
+        }
+    }
+    CHECK(tiny_ones(r.net.requests) == (down ? 2 : 1)); // in that hour, one each half of it
+}
+
+TEST_CASE("hub: a request that breaks one of a chain goes on to what stands in, unasked",
+          "[app][provider][failover]") {
+    Rig r;
+    auto hub = r.hub(false);
+    REQUIRE(hub.set_fallbacks(kGlm, {"openrouter/anthropic/claude-test"}).has_value());
+    REQUIRE(ask(hub, kGlm).has_value());
+    r.net.requests.clear();
+    const bool other_is_down = GENERATE(false, true);
+    r.net.by_request = [&](const net::Request& request) -> std::optional<net::Response> {
+        if (request.body.contains("claude-test")) {
+            return other_is_down ? std::optional{response(503, "busy")} : std::nullopt;
+        }
+        return breaks_on_poison(500)(request);
+    };
+    if (other_is_down) {
+        r.clock.cancel_from = 60; // it may be back: waited for, and no question settles that
+        CHECK(send(hub, holding(kPoison)).error().kind == provider::ErrorKind::cancelled);
+    } else {
+        const auto reply = send(hub, holding(kPoison));
+        REQUIRE(reply.has_value());
+        CHECK(reply->model == "anthropic/claude-test");
+    }
+    CHECK(tiny_ones(r.net.requests) == 0);
+}
+
+namespace {
+
+// The output limits of the model calls so far, in order; and forgets them.
+std::vector<std::int64_t> asked_for(OpenRouter& net) {
+    std::vector<std::int64_t> out;
+    for (const auto& request : std::exchange(net.requests, {})) {
+        if (request.method == net::Method::post) {
+            const auto body = boost::json::parse(request.body);
+            out.push_back(body.at("max_tokens").to_number<std::int64_t>());
+        }
+    }
+    return out;
+}
+
+using Limits = std::vector<std::int64_t>;
+
+constexpr const char* kAllLevels = R"("medium","high","xhigh","max")";
+
+// How much the last model call asked for thinking.
+std::string last_effort(const OpenRouter& net) {
+    return std::string{
+        boost::json::parse(net.requests.back().body).at("reasoning").at("effort").as_string()};
+}
+
+// A step of an agent's own work, as its loop sends it.
+provider::Request step(std::string_view text = "go on") {
+    auto request = holding(text);
+    request.max_tokens = 32'000;
+    request.long_reply = true;
+    return request;
+}
+
+} // namespace
+
+TEST_CASE("hub: a level above `high` may take a longer reply, as long as it fits the window",
+          "[app][provider][reasoning]") {
+    // Failure first: `max` thought in the same 32k as any other level, and was cut off.
+    using provider::Reasoning;
+    Rig r;
+    r.net.levels = kAllLevels;
+    auto hub = r.hub(false);
+    REQUIRE(ask(hub, kGlm).has_value()); // its list is read
+    r.net.requests.clear();
+    const auto [level, limit] =
+        GENERATE(table<std::optional<Reasoning>, std::int64_t>({{std::nullopt, 32'000},
+                                                                {Reasoning::off, 32'000},
+                                                                {Reasoning::high, 32'000},
+                                                                {Reasoning::xhigh, 128'000},
+                                                                {Reasoning::max, 128'000}}));
+    hub.set_effort(level);
+    REQUIRE(send(hub, step()).has_value());
+    CHECK(asked_for(r.net) == Limits{limit});
+    if (limit == 32'000) {
+        return;
+    }
+    // A summary, a pulse: nothing of an agent's own work.
+    auto other = step();
+    other.long_reply = false;
+    REQUIRE(send(hub, other).has_value());
+    // A window of 1M that fills: half of it fits, then no more than ever.
+    REQUIRE(send(hub, step(std::string(2'700'000, 'x'))).has_value());
+    REQUIRE(send(hub, step(std::string(2'900'000, 'x'))).has_value());
+    CHECK(asked_for(r.net) == Limits{32'000, 64'000, 32'000});
+    // The second model of the list has no output limit there, and is not said to think.
+    auto unknown = step();
+    unknown.model = "openrouter/z-ai/glm-5.3:free";
+    REQUIRE(send(hub, unknown).has_value());
+    CHECK(asked_for(r.net) == Limits{32'000});
+}
+
+TEST_CASE("hub: a longer reply goes by the level that is sent, not by the one the user chose",
+          "[app][provider][reasoning]") {
+    // Failure first: a model that was asked for `high` might write 128k, as `max` was chosen.
+    using provider::Reasoning;
+
+    struct Case {
+        const char* levels; // of its list
+        Reasoning chosen;
+        const char* sent;
+        std::int64_t limit;
+    };
+
+    const auto c = GENERATE(values<Case>({
+        {"", Reasoning::max, "high", 32'000}, // it says that it thinks, and not how much
+        {R"("high")", Reasoning::max, "high", 32'000},
+        {R"("high","max")", Reasoning::xhigh, "high", 32'000},
+        {R"("high","xhigh")", Reasoning::max, "xhigh", 128'000},
+        {R"("high","max")", Reasoning::max, "max", 128'000},
+    }));
+    CAPTURE(c.levels, c.sent);
+    Rig r;
+    r.net.levels = c.levels;
+    auto hub = r.hub(false);
+    REQUIRE(ask(hub, kGlm).has_value());
+    r.net.requests.clear();
+    hub.set_effort(c.chosen);
+    REQUIRE(send(hub, step()).has_value());
+    CHECK(last_effort(r.net) == c.sent);
+    CHECK(asked_for(r.net) == Limits{c.limit});
+}
+
+TEST_CASE("hub: a level that its provider refuses takes the longer reply with it",
+          "[app][provider][reasoning]") {
+    Rig r;
+    r.net.levels = kAllLevels; // more than who answers takes
+    auto hub = r.hub(false);
+    REQUIRE(ask(hub, kGlm).has_value());
+    r.net.requests.clear();
+    hub.set_effort(provider::Reasoning::max);
+    r.net.script.emplace_back(response(
+        400,
+        R"({"error":{"message":"Unsupported value: 'max' is not supported with this model."}})"));
+    REQUIRE(send(hub, step()).has_value());
+    CHECK(last_effort(r.net) == "high");
+    CHECK(asked_for(r.net) == Limits{128'000, 32'000});
+    REQUIRE(send(hub, step()).has_value());
+    CHECK(last_effort(r.net) == "high");
+    CHECK(asked_for(r.net) == Limits{32'000});
+}
+
+TEST_CASE("hub: under --max-cost a reply is no longer than at any other level",
+          "[app][provider][reasoning]") {
+    Rig r;
+    r.net.levels = kAllLevels;
+    auto hub = r.hub(true);
+    hub.set_effort(provider::Reasoning::max);
+    REQUIRE(send(hub, step()).has_value());
+    CHECK(asked_for(r.net).back() == 32'000);
+}
+
+TEST_CASE("hub: a provider that refuses a longer reply is asked for the usual one, from then on",
+          "[app][provider][reasoning]") {
+    Rig r;
+    r.net.levels = kAllLevels;
+    auto hub = r.hub(false);
+    REQUIRE(ask(hub, kGlm).has_value());
+    r.net.requests.clear();
+    hub.set_effort(provider::Reasoning::xhigh);
+    r.net.script.emplace_back(response(
+        402,
+        R"({"error":{"code":402,"message":"This request requires more credits, or fewer max_tokens. You requested up to 128000 tokens, but can only afford 40000."}})"));
+    REQUIRE(send(hub, step()).has_value());
+    CHECK(asked_for(r.net) == Limits{128'000, 32'000});
+    REQUIRE(send(hub, step()).has_value());
+    CHECK(asked_for(r.net) == Limits{32'000});
+    CHECK(r.clock.sleeps.empty());
+}
+
+TEST_CASE("hub: a request refused for more than its length fails as it did",
+          "[app][provider][reasoning]") {
+    Rig r;
+    r.net.levels = kAllLevels;
+    auto hub = r.hub(false);
+    REQUIRE(ask(hub, kGlm).has_value());
+    r.net.requests.clear();
+    hub.set_effort(provider::Reasoning::max);
+    r.net.script.emplace_back(response(402, "no credit"));
+    r.net.script.emplace_back(response(402, "no credit"));
+    const auto reply = send(hub, step());
+    REQUIRE_FALSE(reply.has_value());
+    CHECK(reply.error().status == 402);
+    CHECK(asked_for(r.net) == Limits{128'000, 32'000});
+    REQUIRE(send(hub, step()).has_value()); // topped up: nothing was learned from it
+    CHECK(asked_for(r.net) == Limits{128'000});
+}
+
+TEST_CASE("hub: who stands in for a model is not asked for that model's longest reply",
+          "[app][provider][failover][reasoning]") {
+    Rig r;
+    r.net.levels = kAllLevels;
+    auto hub = r.hub(false);
+    REQUIRE(hub.set_fallbacks(kGlm, {"openrouter/anthropic/claude-test"}).has_value());
+    REQUIRE(ask(hub, kGlm).has_value());
+    REQUIRE(ask(hub, "openrouter/anthropic/claude-test").has_value());
+    r.net.requests.clear();
+    hub.set_effort(provider::Reasoning::max);
+    r.net.script.emplace_back(response(401, "expired"));
+    REQUIRE(send(hub, step()).has_value());
+    CHECK(asked_for(r.net) == Limits{128'000, 32'000});
+}
+
+TEST_CASE("hub: who stands in for a model is asked for no more than its own list allows",
+          "[app][provider][failover]") {
+    // Failure first: it was asked for what the first one can write, a 400 that ended the call.
+    Rig r;
+    auto hub = r.hub(false);
+    REQUIRE(hub.set_fallbacks(kGlm, {"openrouter/anthropic/claude-test"}).has_value());
+    REQUIRE(ask(hub, kGlm).has_value());
+    r.net.requests.clear();
+    r.net.script.emplace_back(response(401, "expired"));
+    auto request = holding("go on");
+    request.max_tokens = 100'000;
+    REQUIRE(send(hub, request).has_value());
+    CHECK(asked_for(r.net) == Limits{100'000, 64'000});
+}
+
 TEST_CASE("hub: an Esc during an outage ends the call as cancelled, and the wait with it",
           "[app][provider]") {
     Rig r;
@@ -1256,6 +1917,44 @@ TEST_CASE("hub: what waiting cannot cure comes back at once, in the middle of a 
         r.net.script.clear();
     }
     CHECK(r.clock.sleeps.empty());
+}
+
+TEST_CASE("hub: a certificate this machine rules out ends the call at once, on a resume too",
+          "[app][provider]") {
+    // Failure first: a run whose provider had worked waited for ever over a wrong SSL_CERT_FILE.
+    const bool resumed = GENERATE(false, true);
+    CAPTURE(resumed);
+    Rig r;
+    auto hub = r.hub(false);
+    if (resumed) {
+        hub.wait_from_start("openrouter");
+    } else {
+        REQUIRE(ask(hub, "openrouter/z-ai/glm-5.3").has_value());
+    }
+    r.net.script.emplace_back(net::Error{.code = net::Code::trust,
+                                         .message = "cannot load CA certificates from '/no.pem'",
+                                         .fix = "correct SSL_CERT_FILE, or unset it"});
+    const auto failed = ask(hub, "openrouter/z-ai/glm-5.3");
+    REQUIRE_FALSE(failed.has_value());
+    CHECK(provider::describe(failed.error()) ==
+          "openrouter/z-ai/glm-5.3: cannot load CA certificates from '/no.pem' (fix: correct "
+          "SSL_CERT_FILE, or unset it)");
+    CHECK(r.clock.sleeps.empty());
+    CHECK(r.seen.events().empty());
+}
+
+TEST_CASE("hub: a key that cannot be read is told apart from a config that is wrong",
+          "[app][provider]") {
+    Rig r;
+    r.key = "$NOT_SET";
+    auto hub = r.hub(false);
+    const auto failed = ask(hub, "openrouter/z-ai/glm-5.3");
+    REQUIRE_FALSE(failed.has_value());
+    CHECK(failed.error().kind == provider::ErrorKind::unset);
+    CHECK(provider::fails_for_good(failed.error()));
+    CHECK(provider::describe(failed.error()).contains("key $NOT_SET is not set"));
+    CHECK(r.net.requests.empty());
+    CHECK(ask(hub, "nobody/z-ai/glm-5.3").error().kind == provider::ErrorKind::config);
 }
 
 TEST_CASE("hub: a reply cut off is asked again, and said to be void", "[app][provider]") {
@@ -1688,6 +2387,7 @@ struct FailoverRig {
         [](std::string_view) -> std::optional<std::string> { return {}; },
         [](std::string_view) -> std::expected<std::string, config::Error> { return "k"; }};
 
+    std::string dead_key = "literal-key";
     bool priced_only = false;
     std::chrono::milliseconds list_wait = std::chrono::minutes{1}; // a wait by accident shows
 
@@ -1699,7 +2399,7 @@ struct FailoverRig {
             {config::Provider{.name = dead_name,
                               .profile = std::move(dead_profile),
                               .url = std::string{kDead},
-                              .key = "literal-key"},
+                              .key = dead_key},
              config::Provider{
                  .name = "openrouter", .profile = "", .url = std::string{kBase}, .key = "k2"}},
             keys,
@@ -1737,6 +2437,20 @@ TEST_CASE("failover: without a fallback a dead host ends the call", "[app][provi
     REQUIRE_FALSE(reply.has_value());
     CHECK(reply.error().kind == provider::ErrorKind::transport);
     CHECK(r.failovers().empty());
+}
+
+TEST_CASE("failover: a first key that cannot be read is told though a fallback fails, too",
+          "[app][provider][failover]") {
+    // Failure first: the 404 was all that came back, and nobody can put that right.
+    FailoverRig r;
+    r.dead_key = "$NOT_SET";
+    auto hub = r.hub(kChain);
+    r.router.script.emplace_back(response(404, "no such model"));
+    const auto reply = ask(hub, "dead/z-ai/glm-5.3");
+    REQUIRE_FALSE(reply.has_value());
+    CHECK(reply.error().kind == provider::ErrorKind::unset);
+    REQUIRE(reply.error().no_help.size() == 1);
+    CHECK(reply.error().no_help.front().status == 404);
 }
 
 TEST_CASE("hub: a provider entry the config changed is used at the next call, its fallbacks too",
@@ -2081,7 +2795,6 @@ struct KeyRig {
 constexpr const char* kKeyed = "main/z-ai/glm-5.3";
 
 using Calls = std::vector<std::string>;
-using Reply = std::expected<provider::Message, provider::Error>;
 
 // All streams on one thread, and key commands on the pool, which hang until they are let go once
 // `stuck` is set: from the start, or once the first key of `main` is in use (`first_key`).
@@ -2178,6 +2891,39 @@ TEST_CASE("hub: a command key that ran out is fetched again before anybody stand
 
     REQUIRE(ask(hub, kKeyed).has_value());
     CHECK(r.calls() == Calls{"main Bearer token-2"});
+}
+
+TEST_CASE("hub: a tiny request refused for its key has the key renewed, and says nothing else",
+          "[app][provider]") {
+    const bool new_one = GENERATE(true, false);
+    CAPTURE(new_one);
+    KeyRig r;
+    r.clock.cancel_from = 60;
+    auto hub = r.hub();
+    hub.reconfigure(r.both, {}); // nobody stands in
+    REQUIRE(ask(hub, kKeyed).has_value());
+    if (!new_one) {
+        r.command = [](std::string_view) { return std::string{"token-1"}; };
+    }
+    (void)r.calls();
+    r.net.by_request = [](const net::Request& request) -> std::optional<net::Response> {
+        if (request.body.contains(kPoison)) {
+            return response(500, "oops");
+        }
+        const auto key = net::find_header(request.headers, "authorization");
+        return key == "Bearer token-1" ? std::optional{response(401, "expired")} : std::nullopt;
+    };
+    const auto reply = send(hub, holding(kPoison, kKeyed));
+    REQUIRE_FALSE(reply.has_value());
+    CHECK(r.runs == 2); // once a call, whoever was refused
+    const auto calls = r.calls();
+    REQUIRE_FALSE(calls.empty());
+    if (new_one) {
+        CHECK(provider::describe(reply.error()).contains("it answers other requests"));
+        CHECK(calls.back() == "main Bearer token-2");
+    } else { // a 401 is no answer to the question: it is waited for as before
+        CHECK(reply.error().kind == provider::ErrorKind::cancelled);
+    }
 }
 
 TEST_CASE("hub: a fallback's own key is fetched again too", "[app][provider][failover]") {
@@ -2574,7 +3320,8 @@ TEST_CASE("hub: why a first key did not come is told", "[app][provider][failover
     auto hub = r.hub();
     const auto reply = ask(hub, kKeyed);
     REQUIRE_FALSE(reply.has_value());
-    CHECK(reply.error().message.contains("a `!command` key exited 3 (run it in a shell)"));
+    CHECK(reply.error().message == "a `!command` key exited 3");
+    CHECK(reply.error().fix == "run it in a shell");
     CHECK(r.calls().empty());
 }
 
@@ -2663,12 +3410,14 @@ TEST_CASE("failover: a fallback is asked nothing before a call needs it",
     CHECK(r.net.dead_calls == 0);
     CHECK(r.failovers().size() == 1);
 
-    // Needed at last, it does not answer: the call ends with the last answer there was.
+    // Needed at last, it does not answer: the call ends with the answers there were, in order.
     r.router.script.emplace_back(response(403, "no"));
     r.router.script.emplace_back(response(403, "nor here"));
     const auto spent = ask(hub, "openrouter/z-ai/glm-5.3");
     REQUIRE_FALSE(spent.has_value());
-    CHECK(spent.error().body == "nor here");
+    CHECK(spent.error().body == "no");
+    REQUIRE(spent.error().no_help.size() == 1);
+    CHECK(spent.error().no_help[0].body == "nor here");
     CHECK(r.net.dead_calls > 0);
 }
 
@@ -2799,6 +3548,338 @@ TEST_CASE("failover: a run its fallback has carried waits out an outage of that 
     const auto reply = ask(hub, "dead/z-ai/glm-5.3");
     REQUIRE(reply.has_value());
     CHECK(reply->provider == "openrouter");
+}
+
+TEST_CASE("failover: a run whose first key is not set waits for the fallback, and says so",
+          "[app][provider][failover]") {
+    // Failure first: it said that it waits for the model that has no key, and not that it has none.
+    FailoverRig r;
+    r.dead_key = "$NOT_SET";
+    auto hub = r.hub(kChain);
+    REQUIRE(ask(hub, "dead/z-ai/glm-5.3").has_value());
+    for (int i = 0; i < 7; ++i) {
+        r.router.script.emplace_back(response(503, "busy"));
+    }
+    const auto reply = ask(hub, "dead/z-ai/glm-5.3");
+    REQUIRE(reply.has_value());
+    CHECK(reply->provider == "openrouter");
+    CHECK(r.seen.events() ==
+          std::vector<std::string>{
+              "wait openrouter 503; dead/z-ai/glm-5.3: key $NOT_SET is not set, fix: export "
+              "NOT_SET=… (a key that works), or: lol connect http://127.0.0.1:9/v1",
+              "over openrouter 1"});
+}
+
+TEST_CASE("failover: a first key that is not set is told when the fallback breaks on the request",
+          "[app][provider][failover]") {
+    FailoverRig r;
+    r.dead_key = "$NOT_SET";
+    r.clock.cancel_from = 300;
+    auto hub = r.hub(kChain);
+    REQUIRE(ask(hub, "dead/z-ai/glm-5.3").has_value());
+    r.router.by_request = breaks_on_poison(500);
+    auto request = holding(kPoison);
+    request.model = "dead/z-ai/glm-5.3";
+    const auto reply = send(hub, request);
+    REQUIRE_FALSE(reply.has_value());
+    CHECK(reply.error().only_this);
+    REQUIRE(reply.error().no_help.size() == 1);
+    CHECK(reply.error().no_help.front().kind == provider::ErrorKind::unset);
+}
+
+TEST_CASE("failover: a run waits for its model while the fallback's key is refused",
+          "[app][provider][failover]") {
+    // Failure first: a night's outage ended on the second model's expired key.
+    using std::chrono::minutes;
+    const bool at_once = GENERATE(true, false); // or the network was gone first, for both
+    CAPTURE(at_once);
+    KeyRig r;
+    r.clock.cancel_from = 300;
+    auto hub = r.hub();
+    REQUIRE(ask(hub, kKeyed).has_value());
+    (void)r.calls();
+    const auto start = r.clock.now();
+    r.net.by_request = [&](const net::Request& request) -> std::optional<net::Response> {
+        const auto past = r.clock.now() - start;
+        if (request.url.contains("main.example")) {
+            return past < minutes{60} ? std::optional{response(503, "busy")} : std::nullopt;
+        }
+        return at_once || past > minutes{5} ? response(401, "expired") : response(503, "no way");
+    };
+    const auto reply = ask(hub, kKeyed);
+    REQUIRE(reply.has_value());
+    CHECK(reply->provider == "main");
+    CHECK(slept(r) >= minutes{60});
+    CHECK(slept(r) <= minutes{66});
+    const std::string both =
+        "spare/z-ai/glm-5.3: key refused (401), fix: lol connect https://openrouter.ai/api/v1";
+    const auto told = std::ranges::count_if(r.seen.notices,
+                                            [&](const auto& line) { return line.contains(both); });
+    if (at_once) {
+        CHECK(r.seen.events() == std::vector<std::string>{"wait main 503; " + both, "over main 1"});
+        CHECK(told == 0);
+        CHECK(r.seen.notices.size() == 1); // ▶ failover, the first time
+    } else {
+        CHECK(r.seen.events() == std::vector<std::string>{"wait main 503", "over main 1"});
+        CHECK(told == 1);
+    }
+}
+
+TEST_CASE("failover: a fallback whose certificate is ruled out is named with what to do",
+          "[app][provider][failover]") {
+    // Failure first: the line said `refused (0)`.
+    KeyRig r;
+    auto hub = r.hub();
+    REQUIRE(ask(hub, kKeyed).has_value());
+    r.net.by_request = [](const net::Request& request) {
+        return request.url.contains("main.example") ? std::optional{response(503, "busy")}
+                                                    : std::nullopt;
+    };
+    r.net.script.assign(
+        9, net::Error{.code = net::Code::trust, .message = "denied", .fix = "allow it"});
+    r.clock.cancel_from = 8;
+    REQUIRE_FALSE(ask(hub, kKeyed).has_value());
+    CHECK(r.seen.events() ==
+          std::vector<std::string>{"wait main 503; spare/z-ai/glm-5.3: denied, fix: allow it",
+                                   "over main 0"});
+}
+
+TEST_CASE("failover: a run that only its fallback can carry waits for that one, and says so",
+          "[app][provider][failover]") {
+    // Failure first: it said that it waits for the model whose key is refused.
+    using std::chrono::minutes;
+    KeyRig r;
+    r.clock.cancel_from = 300;
+    auto hub = r.hub();
+    REQUIRE(ask(hub, kKeyed).has_value());
+    REQUIRE(ask(hub, "spare/z-ai/glm-5.3").has_value());
+    const auto start = r.clock.now();
+    r.net.by_request = [&](const net::Request& request) -> std::optional<net::Response> {
+        if (request.url.contains("main.example")) {
+            return response(401, "revoked");
+        }
+        return r.clock.now() - start < minutes{10} ? std::optional{response(503, "busy")}
+                                                   : std::nullopt;
+    };
+    const auto reply = ask(hub, kKeyed);
+    REQUIRE(reply.has_value());
+    CHECK(reply->provider == "spare");
+    const auto events = r.seen.events();
+    REQUIRE(events.size() == 2);
+    CHECK(events[0].starts_with("wait spare 503; main/z-ai/glm-5.3: key refused (401), fix: "));
+    CHECK(events[1] == "over spare 1");
+}
+
+TEST_CASE("failover: a wait goes over to the fallback once the first model is gone for good",
+          "[app][provider][failover]") {
+    // Failure first: the wait stayed that of the first model, so nobody saw the fallback come back.
+    using std::chrono::minutes;
+    KeyRig r;
+    r.clock.cancel_from = 300;
+    auto hub = r.hub();
+    REQUIRE(ask(hub, kKeyed).has_value());
+    REQUIRE(ask(hub, "spare/z-ai/glm-5.3").has_value());
+    const auto start = r.clock.now();
+    r.net.by_request = [&](const net::Request& request) -> std::optional<net::Response> {
+        const auto past = r.clock.now() - start;
+        if (request.url.contains("main.example")) {
+            return past < minutes{10} ? response(503, "busy") : response(401, "revoked");
+        }
+        return past < minutes{40} ? std::optional{response(503, "busy")} : std::nullopt;
+    };
+    const auto reply = ask(hub, kKeyed);
+    REQUIRE(reply.has_value());
+    CHECK(reply->provider == "spare");
+    const auto events = r.seen.events();
+    REQUIRE(events.size() == 4);
+    CHECK(events[0] == "wait main 503");
+    CHECK(events[1] == "over main 0"); // nobody waits for it any more
+    CHECK(events[2].starts_with("wait spare 503; main/z-ai/glm-5.3: key refused (401), fix: "));
+    CHECK(events[3] == "over spare 1");
+    CHECK(std::ranges::none_of(r.seen.notices,
+                               [](const auto& line) { return line.contains("key refused"); }));
+}
+
+TEST_CASE("failover: a model that is waited for anew is asked anew whether it answers at all",
+          "[app][provider][failover]") {
+    // Failure first: the question of the wait before held for half an hour, though nobody waited.
+    using std::chrono::minutes;
+    KeyRig r;
+    r.clock.cancel_from = 300;
+    auto hub = r.hub();
+    REQUIRE(ask(hub, kKeyed).has_value());
+    REQUIRE(ask(hub, "spare/z-ai/glm-5.3").has_value());
+    const auto start = r.clock.now();
+    std::vector<minutes> asked;
+    r.net.by_request = [&](const net::Request& request) -> std::optional<net::Response> {
+        const auto past = std::chrono::duration_cast<minutes>(r.clock.now() - start);
+        const bool away = past >= minutes{5} && past < minutes{10};
+        if (!request.url.contains("main.example")) {
+            return away ? response(503, "busy") : response(401, "expired");
+        }
+        if (away) {
+            return response(401, "revoked");
+        }
+        if (is_tiny(request)) {
+            asked.push_back(past);
+            return past < minutes{5} ? std::optional{response(503, "down")} : std::nullopt;
+        }
+        return response(500, "oops"); // it breaks on this one, each time
+    };
+    const auto reply = send(hub, holding("hello", kKeyed));
+    REQUIRE_FALSE(reply.has_value());
+    CHECK(reply.error().only_this);
+    REQUIRE(asked.size() == 2);
+    CHECK(asked[0] < minutes{5});
+    CHECK(asked[1] < minutes{30}); // not half an hour after the first
+}
+
+TEST_CASE("failover: a fallback whose reply is cut off says nothing of the model that is down",
+          "[app][provider][failover]") {
+    // Failure first: `main answers again`, while it was down.
+    using std::chrono::minutes;
+    KeyRig r;
+    r.clock.cancel_from = 300;
+    auto hub = r.hub();
+    REQUIRE(ask(hub, kKeyed).has_value());
+    const auto start = r.clock.now();
+    r.net.by_request = [&](const net::Request& request) -> std::optional<net::Response> {
+        const bool down =
+            request.url.contains("main.example") || r.clock.now() - start < minutes{2};
+        return down ? std::optional{response(503, "busy")} : std::nullopt;
+    };
+    r.net.script.emplace_back(cut_reply());
+    const auto reply = ask(hub, kKeyed);
+    REQUIRE(reply.has_value());
+    CHECK(reply->provider == "spare");
+    CHECK(r.seen.events() == std::vector<std::string>{"wait main 503", "over main 0"});
+}
+
+TEST_CASE("failover: a fallback that never answered is not waited for because the first model did",
+          "[app][provider][failover]") {
+    // Failure first: a refused key and a wrong URL made a run that waited for ever.
+    FailoverRig r;
+    r.clock.cancel_from = 40;
+    r.kv.put(provider::probe_cache_key("dead", kDead), // probed on an earlier day
+             R"({"anthropic":false,"openai_chat":true,"openai_responses":false})");
+    auto hub = r.hub({{.ref = "openrouter/z-ai/glm-5.3", .then = {"dead/z-ai/glm-5.3"}}});
+    REQUIRE(ask(hub, "openrouter/z-ai/glm-5.3").has_value());
+    r.router.by_request = [](const auto&) { return std::optional{response(401, "revoked")}; };
+    const auto reply = ask(hub, "openrouter/z-ai/glm-5.3");
+    REQUIRE_FALSE(reply.has_value());
+    CHECK(reply.error().provider == "dead");
+    CHECK(reply.error().message.starts_with("no reply yet from "));
+    REQUIRE(reply.error().no_help.size() == 1);
+    CHECK(reply.error().no_help[0].status == 401);
+    CHECK(r.seen.events().empty());
+}
+
+TEST_CASE("failover: when neither can come back, the run ends at once with the first one's error",
+          "[app][provider][failover]") {
+    KeyRig r;
+    auto hub = r.hub();
+    REQUIRE(ask(hub, kKeyed).has_value());
+    r.net.by_request = [](const net::Request& request) {
+        return std::optional{
+            response(401, request.url.contains("main.example") ? "revoked" : "expired")};
+    };
+    const auto reply = ask(hub, kKeyed);
+    REQUIRE_FALSE(reply.has_value());
+    CHECK(provider::describe(reply.error()) ==
+          "main/z-ai/glm-5.3: 401 — revoked; spare/z-ai/glm-5.3: 401 — expired");
+    CHECK(r.clock.sleeps.empty());
+    CHECK(r.seen.events().empty());
+}
+
+TEST_CASE("failover: a model that cannot even be connected is waited for, past a useless fallback",
+          "[app][provider][failover]") {
+    FailoverRig r;
+    r.clock.cancel_from = 40; // it stays away
+    auto hub = r.hub(kChain);
+    hub.wait_from_start("dead"); // the resumed run had it
+    r.router.by_request = [](const auto&) { return std::optional{response(401, "expired")}; };
+    const auto reply = ask(hub, "dead/z-ai/glm-5.3");
+    REQUIRE_FALSE(reply.has_value());
+    CHECK(reply.error().kind == provider::ErrorKind::cancelled);
+    REQUIRE_FALSE(r.seen.events().empty());
+    CHECK(r.seen.events().front().starts_with("wait dead "));
+    CHECK(r.seen.events().front().contains("openrouter/z-ai/glm-5.3: key refused (401)"));
+    CHECK(r.failovers().size() == 1); // not at each round
+
+    r.router.by_request = {}; // it has a new key
+    r.clock.cancel_from = 1000;
+    REQUIRE(ask(hub, "dead/z-ai/glm-5.3").has_value());
+    CHECK(r.failovers().size() == 2);
+}
+
+TEST_CASE("failover: a request that its model breaks on is asked on, and the useless fallback told",
+          "[app][provider][failover]") {
+    KeyRig r;
+    r.clock.cancel_from = 300;
+    auto hub = r.hub();
+    REQUIRE(ask(hub, kKeyed).has_value());
+    r.net.by_request = [](const net::Request& request) -> std::optional<net::Response> {
+        if (!request.url.contains("main.example")) {
+            return response(402, "pay");
+        }
+        return is_tiny(request) ? std::nullopt : std::optional{response(500, "oops")};
+    };
+    auto request = last_try(r.clock);
+    request.model = kKeyed;
+    const auto reply = send(hub, request);
+    REQUIRE_FALSE(reply.has_value());
+    CHECK(reply.error().only_this);
+    CHECK(reply.error().provider == "main");
+    CHECK(std::ranges::count_if(r.seen.notices, [](const auto& line) {
+              return line.contains("spare/z-ai/glm-5.3: no credit (402), fix: ");
+          }) == 1);
+}
+
+TEST_CASE("failover: no line about a useless fallback is longer than what the screen shows",
+          "[app][provider][failover]") {
+    KeyRig r;
+    r.clock.cancel_from = 40;
+    r.chain[0].then = {"spare/z-ai/glm-5.3", "spare/z-ai/glm-5.1", "spare/anthropic/claude-test"};
+    auto hub = r.hub();
+    REQUIRE(ask(hub, kKeyed).has_value());
+    r.net.by_request = [](const net::Request& request) {
+        return std::optional{request.url.contains("main.example") ? response(503, "busy")
+                                                                  : response(401, "expired")};
+    };
+    REQUIRE_FALSE(ask(hub, kKeyed).has_value());
+    auto lines = r.seen.events();
+    std::ranges::copy(r.seen.notices, std::back_inserter(lines));
+    for (const auto& model : r.chain[0].then) {
+        CAPTURE(model);
+        CHECK(std::ranges::count_if(lines, [&](const auto& line) {
+                  return line.contains(model + ": key refused (401), fix: lol connect ");
+              }) == 1);
+    }
+    for (const auto& line : lines) {
+        CAPTURE(line);
+        CHECK(agent::opening(line.starts_with("wait main ") ? line.substr(10) : line)
+                  .ends_with(line.substr(line.size() - 5)));
+    }
+}
+
+TEST_CASE("failover: a park names a fallback that is of no use, once",
+          "[app][provider][failover]") {
+    KeyRig r;
+    auto hub = r.hub();
+    REQUIRE(ask(hub, kKeyed).has_value());
+    r.net.by_request = [](const net::Request& request) {
+        return request.url.contains("main.example") ? std::nullopt
+                                                    : std::optional{response(404, "unknown")};
+    };
+    for (int i = 0; i < 2; ++i) {
+        r.gauge.mark_exhausted("main", "z-ai/glm-5.3", r.clock.now() + std::chrono::hours{2});
+        const auto reply = ask(hub, kKeyed);
+        REQUIRE(reply.has_value());
+        CHECK(reply->provider == "main");
+    }
+    CHECK(std::ranges::count_if(r.seen.notices, [](const auto& line) {
+              return line.contains("spare/z-ai/glm-5.3: no such model (404), fix: ");
+          }) == 2); // two parks, one after the other
 }
 
 TEST_CASE("failover: a gateway that cools down does not hold up a model that is back sooner",

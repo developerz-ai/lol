@@ -127,9 +127,13 @@ struct Outcome {
     bool paused = false; // Esc stopped a run: the next plain line goes on with it
     // Esc stopped a plain line: that is over, and the next one is the next message (decision 027).
     bool interrupted = false;
-    bool not_proven = false; // over for good, and the judge never called it met
+    // The report stands, and the judge never called it met. Over for good, unless `blocked`.
+    bool not_proven = false;
+    // Of Exit::config: what the provider said, alone. `report` has what was done before it, too.
+    std::string why{};
     // Only a person can fix it (payment, a refused key, a file it cannot read), and what it is.
     std::string blocked{};
+    bool restart = false; // it is this machine's certificates: the report says how, then lol anew
     std::vector<agent::Question> asked{}; // Exit::input: what the run stopped to ask
 };
 
@@ -341,6 +345,10 @@ public:
     [[nodiscard]] const std::filesystem::path& repo_root() const { return repo_root_; }
 
     [[nodiscard]] const config::Scrubber& scrubber() const { return *scrubber_; }
+
+    // The first line of `text`, at most `max` bytes, without secrets. Scrubbed before it is cut:
+    // what is left of a key at the edge is not known as one.
+    [[nodiscard]] std::string scrubbed_line(std::string_view text, std::size_t max = 160) const;
 
     [[nodiscard]] Ledger& ledger() { return *ledger_; }
 

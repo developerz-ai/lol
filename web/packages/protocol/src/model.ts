@@ -15,6 +15,11 @@ export interface RelayInfo {
   readonly id: string;
   readonly name: string;
   readonly version: string;
+  /**
+   * When a member's SSH key is replaced: so many days it keeps the one before it for a server that
+   * is away, to put the new one there. Unset by an older relay, on which that is done by hand.
+   */
+  readonly oldKeyDays?: number;
 }
 
 /** Used and total bytes. */
@@ -156,6 +161,11 @@ export interface Box {
   readonly vitals?: Vitals;
   readonly setup: readonly Step[];
   readonly care: Care;
+  /**
+   * The member's new SSH key has not signed in here yet, and the relay keeps the one before it for
+   * this server: until then, and while it is connected for as long as that takes.
+   */
+  readonly oldKeyUntil?: Millis;
 }
 
 export interface Dir {

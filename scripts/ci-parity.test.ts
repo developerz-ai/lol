@@ -178,8 +178,12 @@ message(STATUS "e2e \${LOL_TEST_PART_E2E}")
   });
 
   test("the legs' parts: each file in one, the setup in all, the end-to-end suite's in the last", () => {
-    const parts = legs.filter((l) => l.part !== '1/1').map((l) => part(l.part));
-    expect(parts.length).toBeGreaterThan(1);
+    const split = legs.filter((l) => l.part !== '1/1');
+    const compilers = [...new Set(split.map((l) => l.cxx))].sort();
+    expect(compilers).toEqual(['clang++-19', 'g++-14']);
+    // Every compiler's machines take the same parts: k/n for each k, held above.
+    const parts = split.filter((l) => l.cxx === compilers[0]).map((l) => part(l.part));
+    expect(split).toHaveLength(compilers.length * parts.length);
     const setup = 'process_setup_test.cpp';
     const cases = parts.flatMap((p) => p?.files.filter((f) => f !== setup) ?? []);
     expect(cases.sort()).toEqual(files.filter((f) => f !== setup));

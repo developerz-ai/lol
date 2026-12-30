@@ -687,12 +687,15 @@ describe.concurrent('the end', () => {
 
   test('killed with the step: the issue hears that too', async () => {
     const lol = `echo $$ > "$FAKE_LOL/at-work"\n${AT_WORK}`;
-    const r = await use({ ...issue, lol, cancel: 'SIGKILL' });
+    const tmp = mkdtempSync(join(scratch, 'tmp-'));
+    const r = await use({ ...issue, lol, cancel: 'SIGKILL', env: { TMPDIR: tmp } });
     expect({ failed: r.failed, output: r.outputs['exit-code'] }).toEqual({
       failed: true,
       output: '',
     });
     expect(r.posted).toContain('did not get to its end');
+    // No trap runs then: what it installed into is gone before lol starts.
+    expect(readdirSync(tmp).filter((name) => name.startsWith('lol-action.'))).toEqual([]);
   });
 });
 

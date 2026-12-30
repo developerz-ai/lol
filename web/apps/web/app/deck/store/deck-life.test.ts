@@ -1,7 +1,9 @@
 import { afterEach, describe, expect, mock, test } from 'bun:test';
 import type { LinkEvent } from '@web/protocol';
-import { aHub, deckOver, HOME, signedOut, why } from '../../../test/deck';
+import { ADA, aHub, deckOver, HOME, signedOut, why } from '../../../test/deck';
 import { aBox, aSession, settle } from '../../../test/relay';
+import type { Hub } from './hub';
+import type { Deck, HubRelay } from './types';
 
 // The browser's Solid: under `bun test` its name answers the server's, where nothing reacts.
 mock.module('solid-js', () => require('../../../../../node_modules/solid-js/dist/solid.js'));
@@ -10,6 +12,8 @@ const { createDeck, hostOf } = await import('./deck');
 
 const { open, stopAll } = deckOver(createDeck, flush);
 afterEach(stopAll);
+
+const PLACE = { host: '203.0.113.7', port: 22, user: 'dev' };
 
 describe('looking and not looking', () => {
   const start = async () => {
@@ -202,12 +206,195 @@ describe('relays come and go', () => {
     expect(deck.relays()[0]?.name).toBe('other');
     const left = deck.leave('new');
     await settle();
-    await host.socket.answer('leave', null);
+    const kept = [{ ...PLACE, name: 'box-1', keys: ['ssh-ed25519 AAAA lol'] }];
+    await host.socket.answer('leave', kept);
     await left;
     flush();
+    expect(deck.keysLeft()).toEqual(kept);
+    deck.keysSeen();
+    flush();
+    expect(deck.keysLeft()).toEqual([]);
     expect(deck.relays()).toEqual([]);
     expect(deck.boxIds()).toEqual([]);
     expect(world.removed).toEqual(['new']);
+  });
+
+  describe('while the hub has yet to say which there are', () => {
+    /** It answers when it is told to, with what it had when it was asked. */
+    const slowly = (relays: readonly HubRelay[]) => {
+      const world = aHub();
+      const listed = [...relays];
+      const answers: (() => void)[] = [];
+      /** What takes one off its list waits for this. */
+      const removal = { waits: Promise.resolve() };
+      const hub: Hub = {
+        ...world.hub,
+        start: () => {
+          const { promise, resolve } = Promise.withResolvers<Awaited<ReturnType<Hub['start']>>>();
+          const start = { me: ADA, relays: [...listed] };
+          answers.push(() => resolve(start));
+          return promise;
+        },
+        add: async (input) => {
+          const given = await world.hub.add(input);
+          listed.push(given.relay);
+          return given;
+        },
+        rename: async (id, name) => {
+          listed.splice(
+            0,
+            listed.length,
+            ...listed.map((one) => (one.id === id ? { ...one, name } : one)),
+          );
+        },
+        remove: async (id) => {
+          await removal.waits;
+          listed.splice(0, listed.length, ...listed.filter((relay) => relay.id !== id));
+        },
+      };
+      const answer = async (): Promise<void> => {
+        for (const each of answers.splice(0)) each();
+        await settle();
+        flush();
+      };
+      return { world: { ...world, hub }, answer, removal };
+    };
+    const joinIn = (deck: Deck) => {
+      const seen = { joined: false };
+      void deck.join({ address: 'https://new.example.com', password: 'yes' }).then(() => {
+        seen.joined = true;
+      });
+      return seen;
+    };
+    const names = (deck: Deck) => deck.relays().map((relay) => relay.id);
+
+    test('one is joined, and an answer from before that does not end it', async () => {
+      const { world, answer } = slowly([]);
+      const { deck, host, welcome } = open(world);
+      const seen = joinIn(deck);
+      await settle();
+      await answer();
+      expect(names(deck)).toEqual(['new']);
+      await welcome();
+      expect(seen.joined).toBe(true);
+      await answer();
+      expect([names(deck), deck.ready()]).toEqual([['new'], true]);
+      expect(host.sockets).toHaveLength(1);
+    });
+
+    test('nor does it take away one that is in already', async () => {
+      const { world, answer } = slowly([]);
+      const { deck, welcome } = open(world);
+      const seen = joinIn(deck);
+      await settle();
+      await welcome({ boxes: [aBox('b1')] });
+      expect(seen.joined).toBe(true);
+      await answer();
+      await answer();
+      expect([names(deck), deck.boxIds()]).toEqual([['new'], ['new/b1']]);
+    });
+
+    /** Of somebody who was here before: the relay is there before the hub has said a word. */
+    const again = async () => {
+      const before = open();
+      await settle();
+      before.deck.stop();
+      const { world, ...rest } = slowly([HOME]);
+      const { deck } = open(world, before.host);
+      expect(names(deck)).toEqual(['home']);
+      return { deck, ...rest };
+    };
+
+    test('one that was left does not come back', async () => {
+      const { deck, answer } = await again();
+      await deck.leave('home');
+      await answer();
+      await answer();
+      expect([names(deck), deck.ready()]).toEqual([[], true]);
+    });
+
+    test('nor one that is still being left: the hub names it until it has heard of that', async () => {
+      const { deck, answer, removal } = await again();
+      const { promise, resolve } = Promise.withResolvers<void>();
+      removal.waits = promise;
+      const left = deck.leave('home');
+      await answer();
+      await answer();
+      expect([names(deck), deck.ready()]).toEqual([[], true]);
+      resolve();
+      await left;
+      flush();
+      expect(names(deck)).toEqual([]);
+    });
+
+    test('one that got another name keeps it', async () => {
+      const { deck, answer } = await again();
+      await deck.rename('home', 'other');
+      await answer();
+      expect(deck.relays()[0]?.name).toBe('other');
+      await answer();
+      expect(deck.relays()[0]?.name).toBe('other');
+    });
+  });
+
+  test('what relays left on servers is said before the hub answers, also when it fails, and adds up', async () => {
+    const world = aHub();
+    const { promise, reject } = Promise.withResolvers<void>();
+    const remove = () => promise;
+    const { deck, host, welcome } = open({ ...world, hub: { ...world.hub, remove } });
+    await settle();
+    await welcome({});
+    const left = why(deck.leave('home'));
+    await settle();
+    await host.socket.answer('leave', [{ ...PLACE, name: 'box-1', keys: ['k'] }]);
+    flush();
+    expect(deck.keysLeft()).toEqual([{ ...PLACE, name: 'box-1', keys: ['k'] }]);
+    expect(deck.relays()).toEqual([]);
+    reject(new RangeError('no network'));
+    expect(await left).toBe('no_hub');
+
+    const joined = deck.join({ address: 'https://new.example.com', password: 'yes' });
+    await settle();
+    await welcome({});
+    await joined;
+    flush();
+    const other = why(deck.leave('new'));
+    await settle();
+    await host.socket.answer('leave', [{ ...PLACE, name: 'box-2', keys: ['l'] }]);
+    await other;
+    flush();
+    expect(deck.keysLeft().map(({ name }) => name)).toEqual(['box-1', 'box-2']);
+  });
+
+  test('one that the hub could not take off its list is there again when it lists it', async () => {
+    const first = open();
+    await settle();
+    first.deck.stop();
+    const world = aHub();
+    let away = true;
+    const orAway = async <T>(answer: Promise<T>): Promise<T> => {
+      if (away) throw new RangeError('no network');
+      return await answer;
+    };
+    const { deck, host } = open(
+      {
+        ...world,
+        hub: {
+          ...world.hub,
+          start: () => orAway(world.hub.start()),
+          remove: (id) => orAway(world.hub.remove(id)),
+        },
+      },
+      first.host,
+    );
+    await settle();
+    expect(await why(deck.leave('home'))).toBe('no_hub');
+    flush();
+    expect(deck.relays()).toEqual([]);
+    away = false;
+    await host.pass(15_000);
+    flush();
+    expect(deck.relays()).toHaveLength(1);
   });
 
   test('joining one that is there keeps it, whatever comes of it; one that is gone can be left', async () => {

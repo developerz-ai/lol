@@ -141,7 +141,7 @@ private:
                 link_->tick();
             }
             const auto state = board_.pulse_state();
-            if (schedule.due(state.elapsed, ui::fingerprint(state)) && !session_.over_budget() &&
+            if (schedule.due(board_.elapsed(), ui::fingerprint(state)) && !session_.over_budget() &&
                 !pulser_.hopeless()) {
                 (void)pulser_.start(session_.compact_model(), state, board_.pace());
             }
@@ -149,11 +149,10 @@ private:
     }
 
     void status() {
-        const auto v = view();
-        if (json_ != nullptr) {
-            json_->status(status_of(v));
+        if (json_ != nullptr) { // of this lol alone (15-contracts § 6)
+            json_->status(status_of(board_.view(session_.ledger().totals(), std::nullopt)));
         } else if (watched_) {
-            say({ui::status_line(v, width(), ui::Style{})});
+            say({ui::status_line(view(), width(), ui::Style{})});
         }
     }
 
@@ -185,7 +184,7 @@ private:
     }
 
     [[nodiscard]] ui::RunView view() {
-        auto v = board_.view(session_.ledger().totals(), session_.compact_at());
+        auto v = board_.whole_view(session_.ledger(), session_.compact_at());
         v.fuel = session_.fuel();
         return v;
     }
@@ -430,6 +429,20 @@ std::string next_step(const cli::Run& run, Session& session, const Outcome& outc
     return {};
 }
 
+// What to do about a provider's error. The run is kept, so `again`, the same command, goes on with
+// it once that is put right.
+std::string fix_of(const Outcome& outcome, std::string_view again) {
+    if (outcome.restart) {
+        return std::format("put that right, then: {}", again);
+    }
+    if (outcome.not_proven) { // main worked, so its model is not the one to change
+        return std::format("add credit or a working key, then: {}", again);
+    }
+    return std::format("{}try another model: {} -m <model> (lol models)",
+                       outcome.blocked.empty() ? "" : "add credit or a working key, or ",
+                       again);
+}
+
 // What to run next, on stderr for a script and for who reads its log. The questions on stdout end
 // with it, so a terminal that shows both does not get it twice.
 void say_next(std::string_view next, bool asks) {
@@ -474,14 +487,13 @@ TitleState state_of(const Session& session, const Outcome& outcome) {
             "{} question{}", outcome.asked.size(), outcome.asked.size() == 1 ? "" : "s");
     } else if (!outcome.blocked.empty()) {
         out.state = RunState::blocked;
-        out.reason = session.scrubber().scrub(outcome.blocked);
+        out.reason = session.scrubbed_line(outcome.blocked);
     } else if (outcome.exit == Exit::done) {
         out.state = RunState::done;
     } else {
         out.state = RunState::stopped;
-        out.reason = session.unfinished()
-                         ? session.scrubber().scrub(agent::first_line(outcome.report, 60))
-                         : "not proven";
+        out.reason =
+            session.unfinished() ? session.scrubbed_line(outcome.report, 60) : "not proven";
     }
     return out;
 }
@@ -691,7 +703,7 @@ int run_headless(const cli::Run& run,
              again <= kSelfResumes &&
              resumes_itself(outcome, (*session)->over_budget(), (*session)->unfinished());
              ++again) {
-            const auto why = (*session)->scrubber().scrub(agent::first_line(outcome.report, 120));
+            const auto why = (*session)->scrubbed_line(outcome.report, 120);
             log::warn("run failed ({}); resuming it, {} of {}", why, again, kSelfResumes);
             const auto said = std::format("the run stopped ({}); resuming it ({} of {})",
                                           ui::text::sanitize(why),
@@ -750,6 +762,16 @@ int run_headless(const cli::Run& run,
         return outcome.exit == Exit::done && !whole ? Exit::stopped : outcome.exit;
     };
     auto exit = outcome.exit;
+    if (outcome.exit == Exit::config) {
+        // The provider's error, not a report: stdout stays for what the run delivers. With --json,
+        // too: a job's log is often stderr alone. There the stream has what was done before it.
+        const auto& why = outcome.not_proven                 ? outcome.blocked
+                          : run.json && !outcome.why.empty() ? outcome.why
+                                                             : outcome.report;
+        tell_stderr(std::format("lol: {}\nfix: {}\n",
+                                for_fd(STDERR_FILENO, (*session)->scrubber().scrub(why)),
+                                fix_of(outcome, next.empty() ? "lol -p" : next)));
+    }
     if (run.json) {
         if (asks) {
             events.ask(questions_of(outcome), next);
@@ -760,16 +782,7 @@ int run_headless(const cli::Run& run,
         events.done(code(exit), outcome.report, next, &all);
         delivered = !events.failed();
     } else {
-        if (outcome.exit == Exit::config) {
-            // The provider's error, not a report: stdout stays for what the run delivers.
-            tell_stderr(std::format(
-                "lol: {}\n", for_fd(STDERR_FILENO, (*session)->scrubber().scrub(outcome.report))));
-            // The run is kept, so the same command goes on with it once this is put right.
-            tell_stderr(
-                std::format("fix: {}try another model: {} -m <model> (lol models)\n",
-                            outcome.blocked.empty() ? "" : "add credit or a working key, or ",
-                            next.empty() ? "lol -p" : next));
-        } else {
+        if (outcome.exit != Exit::config || outcome.not_proven) {
             const auto report =
                 for_fd(STDOUT_FILENO, (*session)->scrubber().scrub(outcome.report)) + "\n";
             delivered = write_all(STDOUT_FILENO, report); // a full disk shows only here

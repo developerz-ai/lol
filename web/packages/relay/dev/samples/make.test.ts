@@ -23,6 +23,8 @@ test.each([
   ['scan.ply', 'ply\n'],
   ['orders.csv', 'order,day,city'],
   ['budget.xlsx', 'PK\x03\x04'],
+  ['stock.ods', 'PK\x03\x04'],
+  ['sales.parquet', 'PAR1'],
   ['training.ipynb', '{\n "cells": ['],
   ['app.sqlite', 'SQLite format 3\0'],
   ['app.sqlite-wal', '\x37\x7f\x06\x83'],

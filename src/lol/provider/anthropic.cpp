@@ -188,7 +188,7 @@ std::int64_t thinking_budget(Reasoning reasoning, std::int64_t max_tokens) {
     case Reasoning::high:
         budget = kHigh;
         break;
-    case Reasoning::xhigh: // of 32k: more than `high`, with room for a long edit
+    case Reasoning::xhigh: // of 32k or more: over `high`, with room for a long edit
         budget =
             std::max(kHigh, max_tokens / 6 * 5); // never less than `high`, of a short reply too
         break;

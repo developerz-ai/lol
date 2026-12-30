@@ -240,7 +240,7 @@ TEST_CASE("client: a missing ca_file fails loudly", "[net][client][tls]") {
     const FakeServer tls([](const Received&) { return ok(); }, &ca);
     auto res = run(ioc, client.request({.url = tls.url()}));
     REQUIRE_FALSE(res.has_value());
-    CHECK(res.error().code == Code::tls);
+    CHECK(res.error().code == Code::trust);
     CHECK(res.error().message.find("/nonexistent/ca.pem") != std::string::npos);
 }
 

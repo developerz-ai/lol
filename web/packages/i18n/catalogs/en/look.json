@@ -109,6 +109,29 @@
     "words": "Pictures, documents, 3D models and videos open in the files window of a terminal. This page only holds what draws them."
   },
   "pages": "Page {page} of {of}",
+  "parquet": {
+    "absent": "Not shown here: {what}.",
+    "column": "Column",
+    "columns": "Columns",
+    "first": "The file has {all} rows. These are the first {shown} of them.",
+    "holds": "The file has {rows}.",
+    "others_one": "{many} more",
+    "others_other": "{many} more",
+    "packed": "Packed with",
+    "rows": "Rows",
+    "size": "Size",
+    "type": "Type",
+    "why": {
+      "broken": "{names} (damaged)",
+      "elsewhere": "{names} (in another file)",
+      "encoded": "{names} (written as {name}, which is not read here)",
+      "locked": "{names} (encrypted)",
+      "nested": "{names} (many values in one row)",
+      "packing": "{names} (packed with {name}, which this browser cannot unpack)",
+      "tooBig": "{names} (too large)",
+      "tooMany": "{names} (there are more columns than this can show)"
+    }
+  },
   "points": "{many} points",
   "remotePicture": "Picture on the net: {name}",
   "stop": "Stop the download",
@@ -130,6 +153,7 @@
   "why": {
     "broken": "This file cannot be read. It is damaged, or this browser does not know its kind.",
     "changed": "The file has changed on the server while it was read.",
+    "encoded": "Its values are written as {name}, which is not read here. Its columns stand beside this.",
     "locked": "It is locked with a password, so it cannot be shown here.",
     "manyFonts": "There are several fonts in this file (a collection), which cannot be shown here.",
     "manyPixels": "It has {width} × {height} pixels, which is too much to draw here.",

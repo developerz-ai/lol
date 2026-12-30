@@ -21,6 +21,7 @@ import { Fleet } from './fleet/fleet';
 import { BottomBar } from './nav/bottom-bar';
 import { CloseQuestion } from './nav/close-question';
 import { CloserContext, createCloser } from './nav/closer';
+import { useFollow } from './nav/follow';
 import { LinkSheet } from './nav/link-sheet';
 import { type Nav, NavContext, useNav } from './nav/nav';
 import { COMING, createOpener, OpenerContext } from './nav/new-terminal';
@@ -51,10 +52,12 @@ import { DesksContext, hearsOfDesks } from './term/splits';
 const SessionPage = part(() => import('./session/session-page'), 'SessionPage');
 const ShellsPage = part(() => import('./term/shells-page'), 'ShellsPage');
 const StartSheet = part(() => import('./start/start-sheet'), 'StartSheet');
-const Settings = part(() => import('./setup/settings'), 'Settings');
-const FirstSteps = part(() => import('./setup/first-steps'), 'FirstSteps');
-const Join = part(() => import('./setup/join'), 'Join');
-const AddBox = part(() => import('./setup/add-box'), 'AddBox');
+const loadSetup = () => import('./setup/setup');
+const Settings = part(loadSetup, 'Settings');
+const FirstSteps = part(loadSetup, 'FirstSteps');
+const Join = part(loadSetup, 'Join');
+const AddBox = part(loadSetup, 'AddBox');
+const KeysLeft = part(loadSetup, 'KeysLeft');
 const Switcher = part(() => import('./nav/switcher'), 'Switcher');
 const FilesWindow = part(() => import('./files/files-window'), 'FilesWindow');
 const KeySheet = part(() => import('./nav/key-sheet'), 'KeySheet');
@@ -115,11 +118,17 @@ function Terminals(props: { readonly children: JSX.Element }): JSX.Element {
 }
 
 function Frame(): JSX.Element {
+  const deck = useDeck();
   const nav = useNav();
   const side = useSide();
   const onSession = (): boolean => nav.place().at === 'session';
+  const follow = useFollow();
   return (
-    <div class={[styles.frame, { [styles.narrow ?? '']: side.narrow() }] as string[]}>
+    <div
+      class={[styles.frame, { [styles.narrow ?? '']: side.narrow() }] as string[]}
+      // What is pressed are the links in it.
+      ref={(el) => el.addEventListener('click', follow)}
+    >
       <Apart instead={<PlainNav />}>
         <Sidebar />
       </Apart>
@@ -139,6 +148,13 @@ function Frame(): JSX.Element {
         <Sheets />
       </Errored>
       <Apart>
+        <Show when={deck.keysLeft().length > 0}>
+          <Loading>
+            <KeysLeft />
+          </Loading>
+        </Show>
+      </Apart>
+      <Apart>
         <Shortcuts />
       </Apart>
       <Apart>
@@ -154,7 +170,7 @@ function Frame(): JSX.Element {
 }
 
 function Ahead(): null {
-  ahead(Switcher, StartSheet, SessionPage, ShellsPage);
+  ahead(Switcher, StartSheet, SessionPage, ShellsPage, AddBox);
   return null;
 }
 
@@ -312,11 +328,14 @@ function Unopened(props: { readonly error: unknown; readonly again: () => void }
 
 function Sheets(): JSX.Element {
   const nav = useNav();
-  const close = (): void => nav.close();
   return (
     <Loading>
       <Show when={nav.sheet()} keyed>
         {(sheet) => {
+          // A dialog says that it was shut a turn later: another one may be open by then.
+          const close = (): void => {
+            if (nav.sheet() === sheet) nav.close();
+          };
           switch (sheet.name) {
             case 'start':
               return (

@@ -13,20 +13,25 @@ export const MOST_TEXTS = 2_000_000;
 /** Of a cell: some more than Excel has. */
 export const MOST_LOOKS = 65_535;
 
-/**
- * A text as it is shown: `_x000D_` is a sign that XML cannot say. Of a long one that takes some
- * milliseconds, so it is done once for each when it is read, and not in each cell that names it.
- */
-export const seen = (text: string): string => {
-  const letters = text
-    .slice(0, MOST_SIGNS)
-    .replace(/_x([\dA-Fa-f]{4})_/g, (_, code: string) =>
-      String.fromCharCode(Number.parseInt(code, 16)),
-    );
+/** A text as it is shown, and no longer than one can be. */
+export const shown = (letters: string): string => {
   if (letters.length <= MOST_LETTERS) return asSeen(letters);
   // Not in the middle of one that takes two places.
   return asSeen(`${letters.slice(0, MOST_LETTERS).replace(/[\ud800-\udbff]$/, '')}…`);
 };
+
+/**
+ * `_x000D_` is a sign that XML cannot say. Of a long text it takes some milliseconds to be made ready,
+ * so that is done once for each when it is read, and not in each cell that names it.
+ */
+export const seen = (text: string): string =>
+  shown(
+    text
+      .slice(0, MOST_SIGNS)
+      .replace(/_x([\dA-Fa-f]{4})_/g, (_, code: string) =>
+        String.fromCharCode(Number.parseInt(code, 16)),
+      ),
+  );
 
 /** The texts that cells name by their number. How it is to be read aloud in Japanese is none of it. */
 export const readTexts = async (part: string, still: Still): Promise<readonly string[]> => {

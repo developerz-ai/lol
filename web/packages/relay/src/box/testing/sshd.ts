@@ -166,9 +166,13 @@ export const startSshd = async (options: SshdOptions = {}): Promise<Sshd> => {
       void tried(() => child.stdin.end());
     });
     const pump = async (from: ReadableStream<Uint8Array>, to: NodeJS.WritableStream) => {
-      for await (const bytes of from) {
-        if (gone) break;
-        if (to.write(bytes)) continue;
+      const reader = from.getReader();
+      // At once, and not with the next bytes: those are what it must not get rid of.
+      channel.once('close', () => void reader.cancel());
+      for (;;) {
+        const { value, done } = await reader.read();
+        if (done || gone) break;
+        if (to.write(value)) continue;
         await new Promise<void>((resolve) => {
           to.once('drain', resolve);
           channel.once('close', resolve);

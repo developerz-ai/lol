@@ -159,3 +159,13 @@ export function jobs(env: Readonly<Record<string, string | undefined>>, cores: n
   const cap = Number(env['LOL_JOBS']);
   return Number.isInteger(cap) && cap >= 1 ? Math.min(cap, cores) : cores;
 }
+
+/**
+ * ctest's processes for the end-to-end suite, and for TSan's tests, most of which are that suite: a
+ * quarter more than the cores. A case waits for lol, for git and for timers: with one a core, CI's
+ * four cores were busy 67 % of the time under ASan and 76 % under TSan (run 52559514534).
+ */
+export const waitingJobs = (
+  env: Readonly<Record<string, string | undefined>>,
+  cores: number,
+): number => jobs(env, Math.floor(cores * 1.25));

@@ -94,14 +94,16 @@ jobs:
       # compiler grades it every night, and the newest GCC that Ubuntu packages all the other tests:
       # bin/check takes it where no other GCC is, and it warns of what 14 does not (#229). The three
       # stages that compile nothing are the lint job.
-      # GCC takes three times as long as Clang to compile lol's tests, and longer to run them: two
-      # machines with half of the tests' files each (`part`: LOL_TEST_PART, cmake/test_part.cmake).
+      # Each compiler has two machines with half of the unit tests' files each (`part`: LOL_TEST_PART,
+      # cmake/test_part.cmake). GCC takes three times as long as Clang to compile them; with all of
+      # them on one machine Clang's took 217 s to run, the longest wait of a run (52559514534).
       LEGS: |
         - { name: gcc-14-1, cc: gcc-14, cxx: g++-14, args: "--only asan", part: 1/2 }
         - { name: gcc-14-2, cc: gcc-14, cxx: g++-14, args: "--only asan", part: 2/2 }
         - { name: gcc-14-e2e, cc: gcc-14, cxx: g++-14, args: "--only e2e", nightly: true }
         - { name: gcc-16, cc: gcc-16, cxx: g++-16, args: "--only asan", nightly: true }
-        - { name: clang-19, cc: clang-19, cxx: clang++-19, args: "--only asan" }
+        - { name: clang-19-1, cc: clang-19, cxx: clang++-19, args: "--only asan", part: 1/2 }
+        - { name: clang-19-2, cc: clang-19, cxx: clang++-19, args: "--only asan", part: 2/2 }
         - { name: clang-19-e2e, cc: clang-19, cxx: clang++-19, args: "--only e2e" }
         - { name: bench, cc: clang-19, cxx: clang++-19, args: "--only bench" }
         - { name: tsan, cc: clang-19, cxx: clang++-19, args: "--only tsan" }
@@ -189,7 +191,7 @@ jobs:
       # would save the others' again. The price: tidy legs of 3-7 min.
       TIDY_READS: ${{ startsWith(matrix.name, 'tidy') && github.event_name != 'schedule' && github.event_name != 'workflow_dispatch' }}
       # An e2e leg builds a part of what another leg builds: it reads that one's ccache, saves none.
-      CCACHE_LEG: ${{ matrix.name == 'gcc-14-e2e' && 'gcc-14-2' || matrix.name == 'clang-19-e2e' && 'clang-19' || matrix.name }}
+      CCACHE_LEG: ${{ matrix.name == 'gcc-14-e2e' && 'gcc-14-2' || matrix.name == 'clang-19-e2e' && 'clang-19-2' || matrix.name }}
       # Its objects are for main too, when it merges: not a fork's, as main's runs start from them, and
       # not the bench's 3 MB.
       KEEPS: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && matrix.name != 'bench' }}
@@ -225,7 +227,7 @@ jobs:
             gcc-14*) packages="$build" ;;
             gcc-*) packages="$build g++-${LEG#gcc-}" ;;
             tidy-*) packages="$build clang-19 clang-tidy-22" ;;
-            # clang-19, clang-19-e2e, tsan; bench: the kernel bench's LTO link needs llvm-19.
+            # clang-19-*, tsan; bench: the kernel bench's LTO link needs llvm-19.
             *) packages="$build clang-19 libclang-rt-19-dev llvm-19" ;;
           esac
           echo "packages=$packages" >> "$GITHUB_OUTPUT"
@@ -563,7 +565,7 @@ jobs:
   # macOS on Apple silicon (docs/decisions/022-macos-arm64.md): the debug build and the fast tests
   # whenever GCC's legs run, every other test at night and by hand. No sanitizer, tidy or bench: those
   # grade code the Linux legs share. This runner has 3 cores and starts a program slowly, so its tests
-  # were the longest wait of a pull request: two machines have half of their files each, as GCC's do
+  # were the longest wait of a pull request: two machines have half of their files each, as on Linux
   # (LOL_TEST_PART). Its cache names are no prefix of release.yml's, nor the other way: it runs what a
   # merged pull request compiled (warm.yml), and no release takes anything from it
   # (scripts/workflows.test.ts).
@@ -579,6 +581,8 @@ jobs:
       matrix: { part: [1, 2] }
     env:
       LOL_TEST_PART: ${{ matrix.part }}/${{ strategy.job-total }}
+      # tests/net_ca_test.cpp may trust and deny a CA of its own in this machine's System keychain.
+      LOL_TEST_KEYCHAIN: 1
       HOMEBREW_NO_AUTO_UPDATE: 1
       HOMEBREW_NO_INSTALL_CLEANUP: 1
       CCACHE_MAXSIZE: 800M

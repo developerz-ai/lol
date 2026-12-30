@@ -182,7 +182,7 @@
   "reload": "Load again",
   "remove": {
     "title": "Remove {name}?",
-    "words": "The relay forgets it. The server keeps its files, and tasks that run there go on without you."
+    "words": "The relay forgets it. The server keeps its files, and tasks that run there go on without you. The relay's key stays in ~/.ssh/authorized_keys there."
   },
   "retry": "Try again",
   "select": {

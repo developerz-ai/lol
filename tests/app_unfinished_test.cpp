@@ -1,9 +1,12 @@
 // What lol.db keeps of the work of a session, and what the next one tells the model of it.
+#include "lol/agent/judge.hpp"
 #include "lol/app/unfinished.hpp"
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <format>
 #include <string>
+#include <string_view>
 
 using namespace lol;
 using namespace lol::app;
@@ -37,6 +40,13 @@ TEST_CASE("unfinished: what was the user's at the last line is kept for the next
     CHECK(back.run.value_or(Unfinished{}).as_message);
 }
 
+TEST_CASE("unfinished: that a part of the cost was lol's own estimate is kept", "[app]") {
+    CHECK(work_state_from(to_json(WorkState{.run = std::nullopt, .estimated = true})).estimated);
+    const auto exact = to_json(WorkState{});
+    CHECK_FALSE(exact.contains("estimated")); // reads as it always did
+    CHECK_FALSE(work_state_from(exact).estimated);
+}
+
 TEST_CASE("unfinished: a plain goal of v1.7 is still a run that goes on", "[app]") {
     const auto back = work_state_from(
         R"({"run":{"goal":"add auth","done_when":[],"gaps":[],"model":"","judged":true,)"
@@ -64,6 +74,34 @@ TEST_CASE("unfinished: a run taken up again gets its rules first, when they are 
     CHECK(plain.starts_with("lol was closed before this run was done."));
     CHECK(after_resume(run, "and tests", "# /goal\n\nTHE-RULES") ==
           "# /goal\n\nTHE-RULES\n\n" + plain);
+}
+
+TEST_CASE("unfinished: a run that no judge could weigh is told what it owes", "[app]") {
+    // Failure first: main was told that the run was not done, and nothing of the judge. In a new
+    // lol that has no commands to go by, so "it is all done" is no proof for it.
+    Unfinished run;
+    run.goal = "THE-GOAL";
+    constexpr std::string_view kAgain = "run the checks again, then give the whole report";
+    CHECK_FALSE(after_resume(run, "").contains(kAgain));
+    CHECK(after_stop(run, "go on").starts_with("The run stopped before it was done."));
+    run.gaps = {"docs", std::string(agent::kNoJudge)};
+    CHECK(after_resume(run, "").contains(std::format("- {}\n", agent::kNoJudge)));
+    CHECK(after_resume(run, "").contains(kAgain));
+    const auto here = after_stop(run, "go on");
+    CHECK(here.starts_with(agent::kNoJudge));
+    CHECK_FALSE(here.contains(kAgain)); // its commands are still known
+    CHECK(here.ends_with("go on"));
+}
+
+TEST_CASE("unfinished: what a run had reported is kept with it", "[app]") {
+    Unfinished run;
+    run.goal = "THE-GOAL";
+    run.report = "BUILT\n\"it\"";
+    WorkState state{.run = run};
+    CHECK(work_state_from(to_json(state)).run == state.run);
+    run.report.clear();
+    state.run = run;
+    CHECK_FALSE(to_json(state).contains("report")); // reads as it always did
 }
 
 TEST_CASE("unfinished: a cut-off line says by what, and that it is not to be taken up", "[app]") {

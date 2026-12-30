@@ -33,10 +33,6 @@ std::string first_claude_id(std::string_view body) {
     return {};
 }
 
-Error transport_error(const net::Error& e, const Endpoint& endpoint) {
-    return Error{.kind = kind_of(e.code), .message = e.message, .provider = endpoint.name};
-}
-
 boost::json::value to_json(const Capabilities& c) {
     return {{"anthropic", c.anthropic},
             {"openai_chat", c.openai_chat},
@@ -132,13 +128,13 @@ probe(Transport& transport, KvCache& cache, const Endpoint& endpoint) {
     auto list =
         co_await transport.request(http_get(url, auth_headers(Dialect::openai_chat, endpoint.key)));
     if (!list) {
-        co_return std::unexpected(transport_error(list.error(), endpoint));
+        co_return std::unexpected(from_net(list.error(), endpoint.name));
     }
     if (list->status == 400 || list->status == 401 || list->status == 403) {
         auto other = co_await transport.request(
             http_get(url, auth_headers(Dialect::anthropic, endpoint.key, endpoint.bearer)));
         if (!other) {
-            co_return std::unexpected(transport_error(other.error(), endpoint));
+            co_return std::unexpected(from_net(other.error(), endpoint.name));
         }
         // "No such path" to the second way does not take back that the first was refused.
         if (other->status != 404 && other->status != 405) {
@@ -192,7 +188,7 @@ probe(Transport& transport, KvCache& cache, const Endpoint& endpoint) {
                              .headers = std::move(h),
                              .body = boost::json::serialize(body)});
             if (!one) {
-                co_return std::unexpected(transport_error(one.error(), endpoint));
+                co_return std::unexpected(from_net(one.error(), endpoint.name));
             }
             // Support needs a real Messages answer, not just a 200 (a router's HTML fallback).
             caps.anthropic = one->status >= 200 && one->status < 300 && is_message(one->body);

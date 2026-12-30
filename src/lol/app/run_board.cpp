@@ -165,6 +165,26 @@ std::chrono::seconds RunBoard::elapsed_locked() const {
                    : std::chrono::seconds{0});
 }
 
+std::chrono::seconds RunBoard::elapsed() const {
+    const std::scoped_lock lock(mutex_);
+    return elapsed_locked();
+}
+
+std::chrono::seconds RunBoard::worked_locked() const {
+    return elapsed_locked() + std::chrono::duration_cast<std::chrono::seconds>(run_.earlier.worked);
+}
+
+Ledger::Totals RunBoard::used_locked(const Ledger::Totals& spent) const {
+    const auto& earlier = run_.earlier;
+    auto here = spent;
+    here.tokens -= run_.before.tokens;
+    here.cost_usd = here.cost_usd.transform(
+        [this](double usd) { return usd - run_.before.cost_usd.value_or(0); });
+    return here + Ledger::Totals{.tokens = earlier.tokens,
+                                 .cost_usd = earlier.cost_usd,
+                                 .estimated = earlier.estimated};
+}
+
 RunBoard::Agent* RunBoard::find_locked(std::string_view name) {
     const auto it = std::ranges::find(
         run_.agents, name, [](const Agent& a) { return std::string_view{a.row.name}; });
@@ -313,8 +333,22 @@ std::vector<ui::Stage> RunBoard::stages_locked() const {
     return out;
 }
 
+ui::RunView RunBoard::whole_view(const Ledger& ledger, std::optional<std::int64_t> compact_at) {
+    const std::scoped_lock lock(mutex_);
+    auto v = view_locked(ledger.totals(), ledger.session(), compact_at);
+    v.elapsed = worked_locked();
+    v.tokens_subs += unsigned_of(run_.earlier.tokens_subs);
+    return v;
+}
+
 ui::RunView RunBoard::view(const Ledger::Totals& spent, std::optional<std::int64_t> compact_at) {
     const std::scoped_lock lock(mutex_);
+    return view_locked(spent, spent, compact_at);
+}
+
+ui::RunView RunBoard::view_locked(const Ledger::Totals& spent,
+                                  const Ledger::Totals& shown,
+                                  std::optional<std::int64_t> compact_at) {
     ui::RunView v;
     v.goal = run_.goal;
     for (const auto& a : run_.agents) {
@@ -335,16 +369,16 @@ ui::RunView RunBoard::view(const Ledger::Totals& spent, std::optional<std::int64
     const auto known = prs();
     v.prs_merged = merged_of(known);
     v.prs_opened = static_cast<int>(known.size());
-    v.tokens = unsigned_of(spent.tokens);
+    v.tokens = unsigned_of(shown.tokens);
     v.tokens_subs = subs_tokens_locked();
-    v.cost.usd = spent.cost_usd;
-    v.cost.estimated = spent.estimated;
-    if (spent.cost_usd && total > 0 && !run_.plain) {
-        // This run's own money: what the session spent before it is not part of its pace.
-        const auto before = run_.before.cost_usd.value_or(0.0);
-        run_.projection.update(*spent.cost_usd - before, static_cast<double>(done) / total);
+    v.cost.usd = shown.cost_usd;
+    v.cost.estimated = shown.estimated;
+    // This run's own money, all of it: what the session spent on others is not part of its pace.
+    const auto used = used_locked(spent).cost_usd;
+    if (used && shown.cost_usd && total > 0 && !run_.plain) {
+        run_.projection.update(*used, static_cast<double>(done) / total);
         if (const auto p = run_.projection.projected(); p && done < total) {
-            v.cost.projected_usd = std::max(before + *p, *spent.cost_usd);
+            v.cost.projected_usd = *shown.cost_usd + std::max(*p - *used, 0.0);
         }
     }
     v.stages = stages_locked();
@@ -385,7 +419,7 @@ std::vector<ui::AgentRow> RunBoard::rows(bool main) const {
         row.elapsed = std::chrono::duration_cast<std::chrono::seconds>(
             row.finished_at.value_or(clock_()) - a.started);
         if (a.row.name == kMain) {
-            row.elapsed = elapsed_locked();
+            row.elapsed = worked_locked();
         }
         if (row.state == ui::AgentState::working) {
             auto now = doing_locked(a);
@@ -457,7 +491,7 @@ ui::PulseSnapshot RunBoard::pulse_state() const {
     for (const auto& t : recent_) {
         s.recent.push_back(std::format("{} {} {} {}", t.ok ? "✓" : "✗", t.name, t.summary, t.note));
     }
-    s.elapsed = elapsed_locked();
+    s.elapsed = worked_locked();
     s.finished = run_.finished;
     return s;
 }
@@ -479,19 +513,13 @@ ui::Report RunBoard::report(std::string outcome, const Ledger::Totals& spent) co
     ui::Report r;
     r.outcome = std::move(outcome);
     r.plain = run_.plain;
-    const auto& earlier = run_.earlier;
-    r.elapsed = elapsed_locked() + std::chrono::duration_cast<std::chrono::seconds>(earlier.worked);
-    r.tokens = unsigned_of(spent.tokens - run_.before.tokens) + unsigned_of(earlier.tokens);
-    r.tokens_subs = subs_tokens_locked() + unsigned_of(earlier.tokens_subs);
-    // Both or none: the one without the other would pass for the whole.
-    const bool priced =
-        (spent.tokens == 0 || spent.cost_usd) && (earlier.tokens == 0 || earlier.cost_usd);
-    if (priced && (spent.cost_usd || earlier.cost_usd)) {
-        r.cost.usd = spent.cost_usd.value_or(0.0) - run_.before.cost_usd.value_or(0.0) +
-                     earlier.cost_usd.value_or(0.0);
-        r.cost.estimated = spent.estimated || earlier.estimated;
-    }
-    r.unknown = earlier.unknown;
+    r.elapsed = worked_locked();
+    const auto used = used_locked(spent);
+    r.tokens = unsigned_of(used.tokens);
+    r.tokens_subs = subs_tokens_locked() + unsigned_of(run_.earlier.tokens_subs);
+    r.cost.usd = used.cost_usd;
+    r.cost.estimated = used.cost_usd && used.estimated;
+    r.unknown = run_.earlier.unknown;
     if (const auto files = facts_->files(); !files.empty()) {
         std::string changed;
         int added = 0;

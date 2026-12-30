@@ -6,9 +6,11 @@
 // first byte of output; a gateway's own refusal (`error.router`) is tried once, as each try walks
 // all its accounts, and the outage wait takes it from there, as it does a retry-after of a minute
 // or more; then the next model in the list (also after 401, 403, 404 and 402, and after refused
-// content, in mid-reply too); then the error. Never across profiles: a work key never spends a
-// personal account.
+// content, in mid-reply too); then the error. One that fails_for_good() ends nothing while another
+// may be back. Never across profiles: a work key never spends a personal account.
 // Out of fuel everywhere → park until the earliest reset, then start over (docs/idea/02 § Fuel).
+// Every target broke on the request with a 5xx, and each answers another one → the request's fault
+// (Error::only_this), for a caller that asks (Answers).
 
 #include "lol/provider/catalog.hpp"
 #include "lol/provider/error.hpp"
@@ -30,6 +32,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -47,6 +50,7 @@ struct Target {
     // The levels its list says it takes (ModelInfo::efforts): a request for a higher one asks for
     // the highest of them.
     std::vector<Reasoning> efforts{};
+    std::int64_t max_output = 0; // the most it writes in a reply (ModelInfo::max_output); 0: unsaid
 };
 
 struct UsageRecord {
@@ -107,6 +111,11 @@ struct RouterDeps {
 using NewKey =
     std::function<boost::asio::awaitable<bool>(const Target& refused, const std::string& key)>;
 
+// Whether `failed`, which may_be_the_request() is said of, answers other requests now. Asked of
+// each target in turn, once a call, and only when all of them failed so: one that is down, or out
+// of fuel, may be back.
+using Answers = std::function<boost::asio::awaitable<bool>(const Target& failed)>;
+
 // Cost of one call: what the server says it charged (Usage::cost_usd), else from per-million
 // prices; nullopt when the call used a token class (cache read or write) whose price is unknown.
 // Never of several calls summed: the size of the one prompt decides whether the list's long-prompt
@@ -134,12 +143,22 @@ public:
     // `request.model` is replaced by each target's model in turn, and its reasoning is sent only
     // to a target that reasons. An agent that once waited past kLongGap between calls gets hour
     // long cache marks from then on (Request::cache_hour). `new_key` (empty: never) is asked before
-    // a refused key counts as a failure.
+    // a refused key counts as a failure. `answers` (empty: never): when every target says yes, each
+    // is asked for `request` once more, and what fails so again is Error::only_this.
     [[nodiscard]] boost::asio::awaitable<std::expected<Message, Error>>
-    stream(Request request, EventSink& sink, NewKey new_key = {});
+    stream(Request request, EventSink& sink, NewKey new_key = {}, Answers answers = {});
+
+    // One tiny request to `target` in the name of the agent of `like`, billed as any other: whether
+    // a reply came. A refused key is renewed as in stream(), and is no reply.
+    [[nodiscard]] boost::asio::awaitable<bool>
+    answers_at_all(const Target& target, const Request& like, NewKey new_key) const;
 
     // How many agents' call gaps the router keeps: those that called within kForgetAfter.
     [[nodiscard]] std::size_t remembered_agents() const;
+
+    // It failed for good (fails_for_good) when it was asked last. A switch to such a stand-in is
+    // told once it answers, not at every round of a wait.
+    [[nodiscard]] bool is_no_help(const Target& target) const;
 
 private:
     Router(std::vector<Target> targets, RouterDeps deps)
@@ -148,13 +167,29 @@ private:
     // The wait before the next try: the ladder's step or a longer retry-after, spread by roll.
     [[nodiscard]] std::chrono::milliseconds
     backoff(std::chrono::milliseconds step, std::optional<std::chrono::milliseconds> told) const;
+    // One try, and the same once more with the key that `new_key` has for one that was refused.
+    [[nodiscard]] static boost::asio::awaitable<std::expected<Message, Error>>
+    try_once(const Target& target, const Request& request, EventSink& sink, const NewKey& new_key);
+    // The same for the first target, which may write a longer reply: refused for that, it is asked
+    // for `usual` tokens at once, and from then on.
+    [[nodiscard]] boost::asio::awaitable<std::expected<Message, Error>>
+    try_long(const Target& target,
+             Request& request,
+             std::int64_t usual,
+             EventSink& sink,
+             const NewKey& new_key) const;
+    // What a try cost, a failed one too: as the server says, or estimated from its bytes, which
+    // then stand in the reply's usage as far as the server said nothing.
+    void report(const Target& target,
+                const Request& request,
+                std::expected<Message, Error>& result) const;
     // `request` says whose call it was and whether it asked for the hour-long cache.
     void report_usage(const Target& target, const Request& request, const Usage& usage) const;
     void report_estimate(const Target& target, const Request& request, Estimate estimate) const;
 
     // The calls of one turn, without the gap bookkeeping.
     [[nodiscard]] boost::asio::awaitable<std::expected<Message, Error>>
-    stream_targets(Request request, EventSink& sink, NewKey new_key);
+    stream_targets(Request request, EventSink& sink, NewKey new_key, Answers answers);
     // Whether this agent (session secret + name) ever waited past kLongGap between two calls.
     [[nodiscard]] bool waits_long(std::string_view agent);
     // `reply`: what came of the call made at `started`, nullptr for an error.
@@ -192,6 +227,8 @@ private:
 
         std::mutex mutex;
         std::map<std::string, Agent, std::less<>> by_agent; // per session and agent (agent_key)
+        std::set<std::string, std::less<>> no_help; // who fails_for_good(), by provider/model
+        bool short_only = false; // the first target refused Request::longest_reply, not max_tokens
     };
 
     std::vector<Target> targets_{};

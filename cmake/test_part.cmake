@@ -1,11 +1,13 @@
-# LOL_TEST_PART=<k>/<n> in the environment (CI's gcc-14 legs and macOS, .github/workflows/ci.yml):
-# keeps of LOL_TEST_SOURCES the k-th of n parts, and sets LOL_TEST_PART_E2E, ON in the last part alone.
-# Unset it is 1/1, everything. Why: with no cache GCC compiles lol in 17 minutes, tests/*_test.cpp in
-# 26 and tests/e2e in 4; two machines share the tests. A file's part follows from its name alone, so
-# a new file or a longer one sends no other to the machine whose ccache does not have it. Of the
-# digits of the name's MD5 the one at 19 halves the time best on both: some 510 and 470 s of work with
-# GCC, 295 and 295 on macOS (seven runs of 2026-12-29). Another digit moves half of the files to the
-# other machine, which then compiles them once.
+# LOL_TEST_PART=<k>/<n> in the environment (CI's gcc-14 and clang-19 legs and macOS,
+# .github/workflows/ci.yml): keeps of LOL_TEST_SOURCES the k-th of n parts, and sets
+# LOL_TEST_PART_E2E, ON in the last part alone. Unset it is 1/1, everything. Why: the unit tests are
+# the longest step of a run, and with no cache GCC takes some 20 minutes to compile them: two machines
+# share them. A file's part follows from its name alone, so a new file or a longer one sends no other
+# to the machine whose ccache does not have it. Of the digits of the name's MD5 the last one halves
+# the tests' time best, by what each case took in runs of 2026-12-28 and 29: 356 and 348 s of work on
+# macOS (four runs in CI), 50.5 and 49.5 % with GCC's ASan (three local ones). The one at 19, picked
+# when it halved them too, had come to 305 and 399 s on macOS. Another digit moves half of the files to
+# the other machine, which then compiles them once.
 set(lol_part $ENV{LOL_TEST_PART})
 if(NOT lol_part)
   set(lol_part 1/1)
@@ -19,7 +21,7 @@ set(lol_part_files)
 foreach(file IN LISTS LOL_TEST_SOURCES)
   get_filename_component(name ${file} NAME)
   string(MD5 digest ${name})
-  string(SUBSTRING ${digest} 19 1 digit)
+  string(SUBSTRING ${digest} 31 1 digit)
   math(EXPR k "0x${digit} % ${lol_part_n} + 1")
   # process_setup_test.cpp is no test: it sets every test process up, so it is in every part.
   if(k EQUAL lol_part_k OR name STREQUAL "process_setup_test.cpp")

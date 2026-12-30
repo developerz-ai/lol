@@ -1,5 +1,5 @@
 // The relays of a fake deck: a signal, and what a real relay does to them when it is asked.
-import type { Box, Call, Input, Output, Provider } from '@web/protocol';
+import type { Box, Call, Input, KeptKeys, Output, Provider } from '@web/protocol';
 import { createSignal } from 'solid-js';
 import type { Deck, RelayLink } from '../store/types';
 import { box, type Change, type SceneRelay } from './scene';
@@ -12,7 +12,10 @@ export type Answer<C extends Call> = (
 export type Answers = { [C in Call]?: Answer<C> };
 
 export interface FakeRelays {
-  readonly deck: Pick<Deck, 'relays' | 'relayOf' | 'join' | 'rename' | 'leave'>;
+  readonly deck: Pick<
+    Deck,
+    'relays' | 'relayOf' | 'join' | 'rename' | 'leave' | 'keysLeft' | 'keysSeen'
+  >;
   readonly answers: Answers;
   set(id: string, next: Change<SceneRelay>): void;
 }
@@ -32,6 +35,7 @@ export const fakeRelays = (parts: {
   readonly setBoxes: (change: (all: readonly Box[]) => readonly Box[]) => void;
 }): FakeRelays => {
   const [relays, setRelays] = createSignal<readonly SceneRelay[]>(parts.relays);
+  const [keysLeft, setKeysLeft] = createSignal<readonly KeptKeys[]>([]);
   const links = new Map<string, RelayLink>();
   const find = (id: string): SceneRelay | undefined => relays().find((relay) => relay.id === id);
   const idOf = (at: string): string => at.split('/')[0] ?? '';
@@ -61,7 +65,10 @@ export const fakeRelays = (parts: {
         const seen = read().seenAt;
         return seen === undefined ? parts.now() : seen;
       },
-      info: () => ({ id, name: read().name, version: '0.1.0' }),
+      info: () => {
+        const { name, oldKeyDays } = read();
+        return { id, name, version: '0.1.0', ...(oldKeyDays === undefined ? {} : { oldKeyDays }) };
+      },
       key: () => read().key,
       providers: () => read().providers,
       defaults: () => read().defaults,
@@ -114,9 +121,13 @@ export const fakeRelays = (parts: {
       },
       rename: async (id, name) => set(id, { name }),
       leave: async (id) => {
+        const { keeps = [] } = find(id) ?? {};
         setRelays((all) => all.filter((relay) => relay.id !== id));
         parts.setBoxes((all) => all.filter((each) => idOf(each.id) !== id));
+        setKeysLeft((all) => [...all, ...keeps]);
       },
+      keysLeft,
+      keysSeen: () => void setKeysLeft([]),
     },
     answers: {
       'box.add': ({ host, port, user, name }, at) => {
@@ -181,6 +192,14 @@ export const fakeRelays = (parts: {
         const key = { ...parts.model.key, publicKey: 'ssh-ed25519 AAAAnew lol-relay' };
         set(idOf(at), { key });
         return key;
+      },
+      'key.forget': (_, at) => {
+        parts.setBoxes((all) =>
+          all.map(({ oldKeyUntil, ...box }) =>
+            oldKeyUntil === undefined || idOf(box.id) === idOf(at) ? box : { ...box, oldKeyUntil },
+          ),
+        );
+        return null;
       },
     },
   };

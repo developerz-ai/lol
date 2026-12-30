@@ -1,5 +1,6 @@
 #include "lol/app/unfinished.hpp"
 
+#include "lol/agent/judge.hpp"
 #include "lol/simd/utf8.hpp"
 #include "lol/tools/todo_list.hpp"
 
@@ -325,6 +326,9 @@ std::string to_json(const WorkState& state) {
         if (run->asked) {
             o["run"].as_object()["asked"] = true;
         }
+        if (!run->report.empty()) {
+            o["run"].as_object()["report"] = run->report;
+        }
         if (run->as_message) {
             o["run"].as_object()["as_message"] = true;
         }
@@ -356,6 +360,9 @@ std::string to_json(const WorkState& state) {
     if (!state.sent.model.empty()) {
         o["sent"] = to_json(state.sent);
     }
+    if (state.estimated) {
+        o["estimated"] = true;
+    }
     // One bad byte (a pasted line, a file's name) and nothing of it would be read back.
     return simd::valid_utf8(json::serialize(o));
 }
@@ -374,6 +381,7 @@ WorkState work_state_from(std::string_view text) {
             state.run = Unfinished{.goal = std::move(goal),
                                    .done_when = list_at(run, "done_when"),
                                    .gaps = list_at(run, "gaps"),
+                                   .report = text_at(run, "report"),
                                    .model = text_at(run, "model"),
                                    .plan = plan_at(run),
                                    .judged = flag_at(run, "judged"),
@@ -405,6 +413,7 @@ WorkState work_state_from(std::string_view text) {
     }
     state.message = text_at(*o, "message");
     state.user_work = user_work_at(*o);
+    state.estimated = flag_at(*o, "estimated");
     if (const auto* v = o->if_contains("todo"); v != nullptr && v->is_array()) {
         for (const auto& entry : v->get_array()) {
             if (const auto* item = entry.if_object()) {
@@ -422,6 +431,14 @@ WorkState work_state_from(std::string_view text) {
     }
     return state;
 }
+
+namespace {
+
+bool awaits_judge(const Unfinished& run) {
+    return std::ranges::contains(run.gaps, agent::kNoJudge);
+}
+
+} // namespace
 
 std::string cut_off_note(CutOff by) {
     constexpr std::string_view kGoOn = "Go on with it only if the user's next message says so.";
@@ -451,8 +468,9 @@ std::string after_stop(const Unfinished& run, std::string_view line) {
                            line);
     }
     return std::format("{} The goal stands; take this into account and continue:\n{}",
-                       run.paused ? "Interrupted by the user."
-                                  : "The run stopped before it was done.",
+                       run.paused          ? "Interrupted by the user."
+                       : awaits_judge(run) ? agent::kNoJudge
+                                           : "The run stopped before it was done.",
                        line);
 }
 
@@ -478,6 +496,10 @@ std::string after_resume(const Unfinished& run, std::string_view line, std::stri
     };
     add("Done-when", run.done_when);
     add("The judge's last gaps", run.gaps);
+    if (awaits_judge(run)) { // the CommandLog went with the lol that kept it
+        out += "What you ran before lol was closed counts for no judge now: run the checks again, "
+               "then give the whole report.\n";
+    }
     std::vector<std::string> decided;
     std::ranges::transform(run.decided, std::back_inserter(decided), agent::decision_line);
     add("Decided at its start", decided);

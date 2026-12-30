@@ -17,6 +17,7 @@
 #include <boost/asio/use_awaitable.hpp>
 #include <boost/asio/use_future.hpp>
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 
 #include <chrono>
 #include <cstddef>
@@ -526,6 +527,24 @@ TEST_CASE("app: an answer that no wait cures ends the sign-in", "[app][connect]"
         CHECK(got.error().why.contains(says));
         CHECK(r.clock.sleeps.size() == 1);
     }
+}
+
+TEST_CASE("app: a certificate that ends the sign-in is told with what to do", "[app][connect]") {
+    const net::Error denied{
+        .code = net::Code::trust, .message = "denied by this machine", .fix = "allow it"};
+    const bool started_first = GENERATE(false, true); // else the start itself gets it
+    CAPTURE(started_first);
+    Rig r;
+    if (started_first) {
+        r.web.push(response(200, started()));
+    }
+    r.web.push(denied);
+    const auto got = r.sign_in();
+    REQUIRE_FALSE(got.has_value());
+    CHECK(got.error().end == NoKey::End::failed);
+    CHECK(got.error().why.contains("denied by this machine"));
+    CHECK(got.error().look == "allow it"); // no "try again": that gets the same
+    CHECK(r.clock.sleeps.size() == (started_first ? 1 : 0));
 }
 
 TEST_CASE("app: a router is asked at its origin whether it has a sign-in", "[app][connect]") {

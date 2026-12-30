@@ -125,7 +125,7 @@ const EXTENSIONS: readonly (readonly [string, Kind])[] = [
   ['mk makefile', BUILD],
   ['cmake', CMAKE],
   ['diff patch', kind(iconGitBranch, 'orange', 'diff')],
-  [`${ENDINGS.table} xls ods`, kind(iconTable2, 'green')],
+  [`${ENDINGS.table} xls`, kind(iconTable2, 'green')],
   ['svg', kind(iconImage, 'purple', 'markup')],
   [ENDINGS.image, kind(iconImage, 'purple')],
   ['pdf', kind('PDF', 'orange')],

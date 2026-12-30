@@ -54,6 +54,8 @@ export interface Unpacking {
 export class PackedTape implements Tape {
   at = 0;
   end: End = 'all';
+  /** Streams that were begun: with nothing in them they take their time all the same. */
+  members = 1;
   readonly #slices: Slices;
   readonly #turn = turns();
   #reader: ReadableStreamDefaultReader<Bytes>;
@@ -65,7 +67,6 @@ export class PackedTape implements Tape {
   #came = 0;
   /** Of all that came what belongs to this member of a gzip. */
   #length = 0;
-  #members = 1;
   /** The file could not be read: that is another matter than one that is cut. */
   #failure: { readonly error: unknown } | undefined;
 
@@ -182,8 +183,8 @@ export class PackedTape implements Tape {
     const isNext = given !== undefined && given !== this.#first;
     const isComplete = isNext && this.#slices.isEnd(this.#length);
     if (isComplete && isMember(given, 0)) {
-      this.#members += 1;
-      if (this.#members <= MOST_MEMBERS) {
+      this.members += 1;
+      if (this.members <= MOST_MEMBERS) {
         this.#reader = this.#begin(given);
         return true;
       }

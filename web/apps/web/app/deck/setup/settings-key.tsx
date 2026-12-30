@@ -2,9 +2,9 @@
 
 import type { JSX } from '@solidjs/web';
 import type { Problem } from '@web/protocol';
-import { createSignal, Show } from 'solid-js';
+import { createMemo, createSignal, Show } from 'solid-js';
 import { Button } from '../parts/button';
-import { TextField } from '../parts/field';
+import { days } from '../parts/format';
 import { Confirm } from '../parts/sheet';
 import { useT } from '../parts/text';
 import { useToast } from '../parts/toast';
@@ -15,8 +15,10 @@ import type { RelayLink } from '../store/types';
 import form from './form.module.scss';
 import { keyCommand, publicKeyLine } from './key-command';
 import { KeyLine } from './key-line';
-import { looksPrivate } from './private-key';
+import { createOwnKey, OwnKey } from './own-key';
 import styles from './settings.module.scss';
+
+const DAY = 24 * 60 * 60_000;
 
 export function KeySettings(props: { readonly relay: RelayLink }): JSX.Element {
   const t = useT();
@@ -26,6 +28,15 @@ export function KeySettings(props: { readonly relay: RelayLink }): JSX.Element {
   const make = async (): Promise<void> => {
     await deck.call(props.relay.id, 'key.make', {});
     toast.say(t('setup.key.made'));
+  };
+  /** An older relay does it only where it is connected. */
+  const makeWords = (): string => {
+    const kept = props.relay.info()?.oldKeyDays;
+    const offline =
+      kept === undefined
+        ? t('setup.key.makeWordsHand')
+        : t('setup.key.makeWordsKept', { days: days(t.locale, kept) });
+    return `${t('setup.key.makeWords')} ${offline}`;
   };
   return (
     <>
@@ -49,6 +60,7 @@ export function KeySettings(props: { readonly relay: RelayLink }): JSX.Element {
           </section>
         )}
       </Show>
+      <OldKey relay={props.relay} />
       <section class={styles.group}>
         <Show
           when={over() === 'bring'}
@@ -69,10 +81,50 @@ export function KeySettings(props: { readonly relay: RelayLink }): JSX.Element {
           onConfirm={make}
           onClose={() => setOver(undefined)}
         >
-          {t('setup.key.makeWords')}
+          {makeWords()}
         </Confirm>
       </Show>
     </>
+  );
+}
+
+/** The servers that have yet to take the new key, while the relay keeps the old one for them. */
+function OldKey(props: { readonly relay: RelayLink }): JSX.Element {
+  const t = useT();
+  const deck = useDeck();
+  const [asking, setAsking] = createSignal(false);
+  const waiting = createMemo(() =>
+    deck.boxIds().flatMap((id) => {
+      const box = deck.relayOf(id)?.id === props.relay.id ? deck.box(id) : undefined;
+      return box?.oldKeyUntil === undefined ? [] : [{ name: box.name, until: box.oldKeyUntil }];
+    }),
+  );
+  const names = (): string =>
+    new Intl.ListFormat(t.locale).format(waiting().map(({ name }) => name));
+  /** One that is there has all of them, at each try: the first to run out is one that is away. */
+  const left = (): string => {
+    const until = Math.min(...waiting().map((box) => box.until));
+    return days(t.locale, Math.max(1, Math.ceil((until - deck.now()) / DAY)));
+  };
+  return (
+    <Show when={waiting().length > 0}>
+      <section class={styles.group}>
+        <p class={form.words}>{t('setup.key.waits', { names: names(), days: left() })}</p>
+        <div class={form.actions}>
+          <Button onClick={() => setAsking(true)}>{t('setup.key.forget')}</Button>
+        </div>
+      </section>
+      <Show when={asking()}>
+        <Confirm
+          title={t('setup.key.forgetTitle')}
+          action={t('setup.key.forget')}
+          onConfirm={() => deck.call(props.relay.id, 'key.forget', {})}
+          onClose={() => setAsking(false)}
+        >
+          {t('setup.key.forgetWords', { names: names() })}
+        </Confirm>
+      </Show>
+    </Show>
   );
 }
 
@@ -80,21 +132,16 @@ function Bring(props: { readonly relay: RelayLink; readonly onClose: () => void 
   const t = useT();
   const deck = useDeck();
   const toast = useToast();
-  const [text, setText] = createSignal('');
-  const [passphrase, setPassphrase] = createSignal('');
-  const [wrong, setWrong] = createSignal(false);
+  const own = createOwnKey();
   const [problem, setProblem] = createSignal<Problem | undefined>();
   const [busy, setBusy] = createSignal(false);
   const use = async (): Promise<void> => {
+    if (busy()) return; // Enter is not locked as the button is
     setProblem(undefined);
-    setWrong(!looksPrivate(text()));
-    if (!looksPrivate(text())) return;
+    if (!own.check()) return;
     setBusy(true);
     try {
-      await deck.call(props.relay.id, 'key.set', {
-        privateKey: text(),
-        ...(passphrase() === '' ? {} : { passphrase: passphrase() }),
-      });
+      await deck.call(props.relay.id, 'key.set', own.input());
       toast.say(t('setup.key.used'));
       props.onClose();
     } catch (error) {
@@ -104,28 +151,7 @@ function Bring(props: { readonly relay: RelayLink; readonly onClose: () => void 
   };
   return (
     <div class={form.form}>
-      <p class={form.words}>{t('setup.key.bringWords')}</p>
-      <TextField
-        autofocus
-        label={t('setup.key.private')}
-        machine
-        rows={6}
-        value={text()}
-        placeholder={t('setup.key.privateExample')}
-        error={wrong() ? t('setup.key.notPrivate') : undefined}
-        onInput={(value) => {
-          setText(value);
-          setWrong(false);
-        }}
-      />
-      <TextField
-        label={t('setup.key.passphrase')}
-        hint={t('setup.key.passphraseHint')}
-        type="secret"
-        value={passphrase()}
-        onInput={setPassphrase}
-        onEnter={() => void use()}
-      />
+      <OwnKey autofocus of={own} rows={6} onEnter={() => void use()} />
       <Show when={problem()}>{(what) => <Trouble problem={what()} />}</Show>
       <div class={form.actions}>
         <Button kind="primary" busy={busy()} onClick={() => void use()}>

@@ -1,7 +1,7 @@
 // The sessions of a box that pages look at: each goes on by itself after a lost connection.
 import { problemIn, refuse } from '../problem';
 import type { Share } from './bounds';
-import { Following } from './events';
+import { earlier, Following } from './events';
 import type { EventSink, Follow } from './port';
 import type { Line } from './ssh/line';
 
@@ -36,6 +36,10 @@ export class Follows {
     }
     this.#open.add(follow);
     return follow;
+  }
+
+  earlier(id: string, before: number): ReturnType<typeof earlier> {
+    return this.share.use(() => earlier(this.line, id, before, this.share.events));
   }
 
   #again(follow: Following): void {

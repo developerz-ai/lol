@@ -327,6 +327,45 @@ TEST_CASE("summary: a summary cut at its limit is asked again once, shorter", "[
     CHECK(text_of(h.front()).contains("## Goal\nshort"));
 }
 
+TEST_CASE("summary: who stands in for the compact model has its own output limit",
+          "[agent][compact]") {
+    // Failure first: it was asked for the first one's, and its 400 ended the compaction.
+    const auto [of_a, of_b] =
+        GENERATE(table<std::int64_t, std::int64_t>({{12'000, 8'000}, {4'000, 12'000}}));
+    CAPTURE(of_a, of_b);
+    FakeProvider model;
+    model.known_of["cheap-a"].max_output = of_a;
+    model.known_of["cheap-b"].max_output = of_b;
+    model.respond([n = 0](const auto& req) mutable -> FakeProvider::Reply {
+        if (req.model == "cheap-a") {
+            return std::unexpected(fake_error(401, "no key"));
+        }
+        auto reply = say("the summary");
+        if (++n == 1) {
+            reply.stop = lol::provider::StopReason::max_tokens; // so both are asked once more
+        }
+        return reply;
+    });
+    lol::provider::Messages history;
+    history.push_back(user_message("the goal"));
+    history.push_back(say("some work"));
+    const auto done = run_co(
+        [](FakeProvider& m,
+           lol::provider::Messages& h) -> asio::awaitable<std::expected<void, Failure>> {
+            Compactor compactor(
+                m, [] { return std::vector<std::string>{"cheap-a", "cheap-b"}; }, "SUMMARISE", 0);
+            co_return co_await compactor.summarise(h, "sys", Pins{});
+        },
+        model,
+        history);
+    CHECK(done.has_value());
+    std::vector<std::int64_t> asked;
+    for (const auto& request : model.requests()) {
+        asked.push_back(request.max_tokens);
+    }
+    CHECK(asked == std::vector<std::int64_t>{of_a, of_b, of_a, of_b});
+}
+
 TEST_CASE("summary: a model that thought until its limit is asked again without thinking",
           "[agent][compact]") {
     FakeProvider provider;
@@ -467,6 +506,40 @@ TEST_CASE("agent: a compact model that fails over is reported like the agent's o
     });
     REQUIRE(r);
     CHECK(std::ranges::contains(obs.notices, "▶ failover: cheap-a → cheap-b (429)"));
+}
+
+TEST_CASE("agent: a summary may take what the compact model gives, whatever the agent's own does",
+          "[agent][compact]") {
+    // Failure first: a main model with short replies had its summaries cut at that length.
+    FakeProvider model;
+    FakeProvider cheap;
+    FakeTools tools;
+    RecordingObserver obs;
+    TempDir dir;
+    model.known_of["main"].max_output = 2'000;
+    cheap.known.max_output = 8'000;
+    cheap.push(say("summary"));
+    const auto done = run_async([&](auto ex) {
+        return [](auto ex2,
+                  FakeProvider& m,
+                  FakeProvider& c,
+                  FakeTools& t,
+                  RecordingObserver& o,
+                  TempDir& d) -> asio::awaitable<std::expected<void, Failure>> {
+            Compactor compactor(c, "cheap", "SUMMARISE", 0);
+            AgentSpec spec;
+            spec.models = {"main"};
+            Agent agent(
+                ex2,
+                spec,
+                Services{m, t, o, d.path(), d.path(), nullptr, nullptr, &compactor, nullptr});
+            REQUIRE(agent.restore(rounds(12, "old tool output")));
+            co_return co_await agent.compact_now();
+        }(ex, model, cheap, tools, obs, dir);
+    });
+    REQUIRE(done);
+    REQUIRE(cheap.requests().size() == 1);
+    CHECK(cheap.requests()[0].max_tokens == 8'000);
 }
 
 TEST_CASE("agent: /compact without a compact model says so and changes nothing",

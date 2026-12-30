@@ -1,6 +1,6 @@
-// bin/tidy's cache of clean results. clang-tidy costs nine times the compile (49 s for
-// src/lol/store/kv.cpp); preprocessing the same file costs a second. So a file whose every input is
-// the one that was clean before is not analysed again.
+// bin/tidy's cache of clean results. clang-tidy costs two to three times the compile of the same file
+// (6.9 s of CPU for src/lol/store/kv.cpp); a hit, which preprocesses it, takes a second. So a file whose
+// every input is the one that was clean before is not analysed again.
 //
 // A missing input is a false clean, which is worse than no cache. fingerprint() is the one place
 // that lists them, and drifted() proves after each run that the list was whole. When either cannot

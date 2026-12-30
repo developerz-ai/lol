@@ -4,6 +4,7 @@
 #include "lol/app/provider_fix.hpp"
 
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 
 #include <string>
 #include <string_view>
@@ -13,6 +14,7 @@ using lol::app::no_list;
 using lol::config::Provider;
 using lol::provider::Error;
 using lol::provider::ErrorKind;
+using lol::provider::from_net;
 
 namespace {
 
@@ -49,14 +51,14 @@ TEST_CASE("app: a refused key is fixed where it is set", "[app]") {
     named.key = "$WORK_KEY";
     CHECK(fix(named, http(401)) ==
           "export WORK_KEY=… (a key that works), or: lol connect https://llm.example/v1");
-    CHECK(fix(named, {.kind = ErrorKind::config, .message = "key $WORK_KEY is not set"}) ==
+    CHECK(fix(named, {.kind = ErrorKind::unset, .message = "key $WORK_KEY is not set"}) ==
           "export WORK_KEY=… (a key that works), or: lol connect https://llm.example/v1");
     named.profile = "work"; // the command then says which one
     CHECK(fix(named, http(401)) ==
           "export WORK_KEY=… (a key that works), or: lol connect https://llm.example/v1 work");
     named.profile.clear();
     named.key = "!pass show work";
-    CHECK(fix(named, {.kind = ErrorKind::config, .message = "a `!command` key exited 1"}) ==
+    CHECK(fix(named, {.kind = ErrorKind::key, .message = "a `!command` key exited 1"}) ==
           "run its key command in a shell to see why, or: lol connect https://llm.example/v1");
     // A url can hold a password, or a key in its query.
     named.url = "https://me:hunter2@llm.example:443/?api-key=hunter3";
@@ -125,6 +127,19 @@ TEST_CASE("app: no answer sends the user to the network, the proxy or the local 
         .name = "ollama", .profile = {}, .url = "http://localhost:11434/v1", .key = {}};
     CHECK(fix(local, lost()) == "start the server at http://localhost:11434 (ollama: ollama "
                                 "serve), or: lol init, then: r ollama");
+}
+
+TEST_CASE("app: a certificate that is refused is not blamed on the network or the proxy", "[app]") {
+    const auto code = GENERATE(lol::net::Code::tls, lol::net::Code::trust);
+    const lol::net::Error missing{.code = code,
+                                  .message = "cannot load CA certificates from '/no/ca.pem'",
+                                  .fix = "correct SSL_CERT_FILE, or unset it"};
+    const auto error = from_net(missing, "work");
+    CHECK(fix(kWork, error, {.https = "http://proxy.example:3128"}) == missing.fix);
+    CHECK(no_list(kWork, error, {}).why == missing.message); // what to do is said once, behind it
+    // Of anything else net's fix stays where it is: what helps depends on the provider.
+    CHECK(from_net({.code = lol::net::Code::connect, .message = "x", .fix = "y"}, "work")
+              .fix.empty());
 }
 
 TEST_CASE("app: a provider that is down or wants money is not a setup to change", "[app]") {

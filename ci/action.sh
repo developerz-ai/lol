@@ -198,6 +198,7 @@ install_lol() {
     LOL_VERSION=$version LOL_INSTALL_DIR=$bin PATH=$bin:$PATH sh "$GITHUB_ACTION_PATH/install.sh" 2>&1 </dev/null ||
         die "lol $version was not installed; the lines above say why"
     mv "$bin/lol" "$DIR/lol"
+    rm -rf "$bin" # now: a step that is killed runs no trap
 }
 
 # Settings for every git below this script, in its environment: no file is changed.

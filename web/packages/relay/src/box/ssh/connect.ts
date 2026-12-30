@@ -12,6 +12,10 @@ export interface Attempt {
   readonly user: string;
   readonly privateKey: string;
   readonly publicKey: string;
+  /** The private key before it, tried first: the server may not have the new one yet. */
+  readonly before?: string;
+  /** Ends the attempt, for a reason made by `refuse`. */
+  readonly ends?: AbortSignal;
   readonly password?: string;
   /** The host key this server had, `ssh-ed25519 AAAA…`; `null` at the first use. */
   readonly pinned: string | null;
@@ -75,10 +79,10 @@ const algorithmsFor = (pinned: string | null): string[] => {
 
 /**
  * The password first when there is one, and nothing after a wrong one: each refused method counts
- * for a server that bans.
+ * for a server that bans. Without one the key before it, where there is one, then the key.
  */
 const authOrder = (attempt: Attempt, tried: string[]): AuthHandlerMiddleware => {
-  const { user: username, password, privateKey: key } = attempt;
+  const { user: username, password, privateKey: key, before } = attempt;
   return (left, _partial, next) => {
     // ssh2 takes `false` for "nothing left"; its types do not know it.
     const stop = () => (next as unknown as (none: false) => void)(false);
@@ -89,9 +93,14 @@ const authOrder = (attempt: Attempt, tried: string[]): AuthHandlerMiddleware => 
       tried.push(password === undefined ? 'publickey' : 'password');
       return next(
         password === undefined
-          ? { type: 'publickey', username, key }
+          ? { type: 'publickey', username, key: before ?? key }
           : { type: 'password', username, password },
       );
+    }
+    const isBefore = password === undefined && before !== undefined && tried.length === 1;
+    if (isBefore && allowed?.includes('publickey')) {
+      tried.push('publickey');
+      return next({ type: 'publickey', username, key });
     }
     if (last !== 'password' || password === undefined || allowed?.includes('password')) {
       return stop();
@@ -188,6 +197,9 @@ export const connect = (
       onFailure({ why, refused, failures, ...(accepted ? { accepted: hostKey } : {}) });
       reject(error);
     };
+
+    const { ends } = attempt;
+    ends?.addEventListener('abort', () => fail(ends.reason, false, met ? 1 : 0));
 
     client.on('error', (error: Error & { level?: string; code?: string }) => {
       if (changed) {

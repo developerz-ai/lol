@@ -25,6 +25,7 @@ import {
   fileNames,
   foundPaths,
   junk,
+  keptKeys,
   key,
   me,
   problem,
@@ -67,7 +68,7 @@ const ANSWERS: { readonly [C in Call]: Fit<Output<C>> } = {
     {},
   ),
   renew: heard,
-  leave: heard,
+  leave: orNull(list(keptKeys)),
   'box.add': box,
   'box.edit': box,
   'box.remove': heard,
@@ -116,6 +117,7 @@ const ANSWERS: { readonly [C in Call]: Fit<Output<C>> } = {
   'defaults.set': defaults,
   'key.set': key,
   'key.make': key,
+  'key.forget': heard,
 };
 
 /** The answer to a call, `undefined` when it is none. */

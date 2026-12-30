@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test';
-import { bytes, count, cutAt, decimal, duration, percent, rate, share } from './format';
+import { bytes, count, cutAt, days, decimal, duration, percent, rate, share } from './format';
 
 describe('sizes', () => {
   test.each([
@@ -33,6 +33,10 @@ describe('times', () => {
     [3 * 86_400 + 4 * 3600, '3d 4h'],
   ])('%p seconds are %p', (value, text) => {
     expect(duration('en', value)).toBe(text);
+  });
+  test('days in a sentence are written out, one of them as one', () => {
+    expect([1, 30].map((value) => days('en', value))).toEqual(['1 day', '30 days']);
+    expect(days('de', 1)).toBe('1 Tag');
   });
 });
 

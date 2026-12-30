@@ -63,6 +63,11 @@ function Relay(props: { readonly relay: RelayLink }): JSX.Element {
       .filter((box) => box !== undefined),
   );
   const online = (): boolean => props.relay.state() === 'online';
+  /** What leaving it does. One that refuses its member has nothing of theirs: it was left before. */
+  const leaves = () => {
+    if (online()) return 'leaveWords';
+    return wantsPassword(props.relay.why()) ? 'leaveUnknown' : 'leaveUnheard';
+  };
   return (
     <section class={styles.group}>
       <div class={styles.head}>
@@ -116,7 +121,7 @@ function Relay(props: { readonly relay: RelayLink }): JSX.Element {
           onConfirm={() => deck.leave(props.relay.id)}
           onClose={() => setOver(undefined)}
         >
-          {online() ? t('setup.relay.leaveWords') : t('setup.relay.leaveUnheard')}
+          {t(`setup.relay.${leaves()}`)}
         </Confirm>
       </Show>
     </section>
@@ -130,6 +135,7 @@ function Rename(props: { readonly relay: RelayLink; readonly onClose: () => void
   const [name, setName] = createSignal(() => props.relay.name);
   const [busy, setBusy] = createSignal(false);
   const save = async (): Promise<void> => {
+    if (busy()) return; // Enter is not locked as the button is
     setBusy(true);
     try {
       await deck.rename(props.relay.id, name().trim() || hostOf(props.relay.address));

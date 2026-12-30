@@ -15,10 +15,11 @@ export const HELP = `Usage: bin/ci <leg> [--any-compiler] | bin/ci --list
   --list           every leg and job, one per line: whether CI runs it for this change (against
                    origin/main, committed or not) and why (scripts/lib/ci-scope.ts, the module CI's
                    changes job asks); then the script and release jobs
-  <leg>            e.g. gcc-14-1, clang-19, tidy-1, web-unit, or a job of its own: lint, revert-guard [<pr>],
+  <leg>            e.g. gcc-14-1, tsan, tidy-1, web-unit, or a job of its own: lint, revert-guard [<pr>],
                    fuzz, macos (on whatever machine this is), or release-bench and release-budgets (release.yml's
                    bench and budgets jobs, on ci/build-musl.sh's binary)
-                   Without its number, all of a stage that CI spreads over machines: gcc-14, tidy
+                   Without its number, all of a stage that CI spreads over machines: gcc-14,
+                   clang-19, tidy
   --any-compiler   grade with the C++23 compiler bin/setup picks when the leg's is not installed
                    (it says so: the result is then not the leg's)
 

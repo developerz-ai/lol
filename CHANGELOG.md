@@ -2,6 +2,7 @@
 
 What each version of lol changes for you, one file per version. How to update, and what never breaks in a 1.x: [Upgrading](docs/guide/upgrading.md).
 
+- [1.16.0](docs/changelog/1.16.0.md) · 2026-12-30 · A run no longer waits for ever over one broken request, and merged worktrees with Bun or Python clear themselves.
 - [1.15.3](docs/changelog/1.15.3.md) · 2026-12-29 · A force-push to your default branch no longer slips through behind a variable, and an early stop leaves no git lock behind.
 - [1.15.2](docs/changelog/1.15.2.md) · 2026-12-29 · lol.db stays quick, and an error text no longer ends up in a git command.
 - [1.15.1](docs/changelog/1.15.1.md) · 2026-12-29 · In a container, lol starts and leaves at once again.

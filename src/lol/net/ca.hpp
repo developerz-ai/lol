@@ -1,10 +1,13 @@
 #pragma once
 
 #include "lol/net/proxy.hpp"
+#include "lol/os/trust.hpp"
 
 #include <cstdint>
 #include <functional>
+#include <map>
 #include <optional>
+#include <span>
 #include <string>
 
 namespace lol::net {
@@ -24,7 +27,9 @@ using PathProbe = std::function<bool(const std::string& path, bool dir)>;
 // A statically linked OpenSSL's OPENSSLDIR points into the build tree, so the
 // system CA store has to be found by hand (research cpp-stack.md § 8):
 // `configured` (ClientOptions::ca_file) → $SSL_CERT_FILE → $SSL_CERT_DIR → the distro
-// bundles. nullopt = nothing found; the caller falls back to OpenSSL defaults.
+// bundles. nullopt = nothing found; the caller falls back to OpenSSL defaults. What is named and is
+// not there is returned as it is named, for the load to fail: the system's certificates in its
+// place would be trust that whoever named it did not give.
 [[nodiscard]] std::optional<CaSource>
 find_ca_bundle(const std::string& configured, const EnvLookup& env, const PathProbe& exists);
 
@@ -40,6 +45,19 @@ find_ca_dir(const std::function<bool(const std::string& dir)>& hashed);
 
 // Whether `dir` holds a certificate named by hash: the real probe of find_ca_dir.
 [[nodiscard]] bool holds_hashed_certificates(const std::string& dir);
+
+// What a Mac's trust settings say of a certificate in the chain of a TLS server.
+enum class TlsTrust : std::uint8_t {
+    none,    // nothing, or nothing that is sure
+    root,    // a chain may end at it, if it signed itself
+    as_root, // a chain may end at it, if another signed it
+    denied,  // no chain may hold it
+};
+
+// The word on each certificate in `records`, by its DER. In doubt it is `none`: a setting that
+// cannot be read or is for one host or program only trusts nothing, and Apple's rule that the first
+// setting that fits decides holds for what is left. A denial wins wherever it stands.
+[[nodiscard]] std::map<std::string, TlsTrust> tls_trust(std::span<const os::TrustRecord> records);
 
 // The real filesystem probe.
 [[nodiscard]] bool path_exists(const std::string& path, bool dir);

@@ -1,5 +1,4 @@
 // The page as `screen.ts` needs it.
-import { frameLoop } from '@ultimat3/ui/motion';
 import type { ScreenHost } from './screen';
 import { themeOf } from './theme';
 
@@ -9,6 +8,27 @@ export const isMac = (platform: string): boolean => /mac|iphone|ipad/i.test(plat
 export const later = (fn: () => void, ms: number): (() => void) => {
   const timer = setTimeout(fn, ms);
   return () => clearTimeout(timer);
+};
+
+/** After a pause, as in a tab that was not seen, it goes on as after a slow frame. */
+const LONGEST_FRAME_MS = 100;
+
+/** For a scroll that runs out by itself, and not at all for who wants less motion. */
+const frames = (tick: (ms: number) => void): (() => void) => {
+  if (matchMedia('(prefers-reduced-motion: reduce)').matches) return () => undefined;
+  let last: number | undefined;
+  let next = 0;
+  const book = (): void => {
+    // why: it ends within seconds, and the kit's loop is 3 kB on every device for what never does.
+    next = requestAnimationFrame((at) => {
+      book(); // before the tick, which may call it off
+      const ms = at - (last ?? at);
+      last = at;
+      tick(Math.min(ms, LONGEST_FRAME_MS));
+    });
+  };
+  book();
+  return () => cancelAnimationFrame(next);
 };
 
 export const browserHost = (
@@ -26,7 +46,7 @@ export const browserHost = (
     ...acts,
     later,
     now: () => performance.now(),
-    frames: (tick) => frameLoop(tick, { el }),
+    frames,
   };
 };
 

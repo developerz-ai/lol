@@ -32,17 +32,25 @@ lines_of() { # key [-v]
 
 plain() { local type blob; read -r type blob _ <<<"$1"; echo "$type $blob"; }
 
+# One at a time: a machine that is on the list under two names gets a new key from both at once. The
+# setup brings flock where it is missing; until then a key may stand there twice.
+alone() { exec 9<"${f%/*}" && { ! command -v flock >/dev/null || flock -w 10 9; }; }
+
 case $1 in
 trust)
-  mkdir -p "$(dirname "$f")" || exit 1
+  mkdir -p "${f%/*}" && alone || exit 1
   [[ -e $f ]] || : >"$f" || exit 1
   [[ -z $(lines_of "$(plain "$2")" <"$f") ]] || exit 0
+  # Whoever asked may have hung up while this waited, and taken the key off by now. Then nobody reads
+  # what is said here, and that ends it.
+  echo || exit 1
   # The last line may have no end, and two keys in one line are none.
   [[ ! -s $f || -z $(tail -c 1 "$f") ]] || echo >>"$f"
   printf '%s\n' "$2" >>"$f"
   ;;
 distrust)
   [[ -e $f ]] || { [[ -z $3 ]] && exit 0; exit 7; }
+  alone || exit 1
   # The file behind a link is the one to write.
   f=$(readlink -f "$f") || exit 1
   old=$(plain "$2")

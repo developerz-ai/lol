@@ -61,6 +61,8 @@ export const textOf = (bytes: Uint8Array): string => {
 class Xml {
   /** Of the element that begins or ends here, without what stands before its colon. */
   name = '';
+  /** Where the last one stands that has begun. */
+  start = 0;
   #at = 0;
   /** So many are open. */
   #deep = 0;
@@ -101,7 +103,7 @@ class Xml {
     return this.#ends();
   }
 
-  /** What stands in the element that begins here, up to the next one. */
+  /** What stands in the element that begins here, up to the next one; or behind the one that ends. */
   words(): string {
     if (this.#isEmpty) return '';
     let words = '';
@@ -145,6 +147,7 @@ class Xml {
   #begins(from: number): 'begins' {
     const { text } = this;
     if (this.#deep === MOST_DEEP) throw because('tooLong');
+    this.start = from - 1;
     let at = this.#afterName(from, true);
     this.#names[this.#deep] = this.name;
     this.#starts[this.#deep] = from;
@@ -227,14 +230,16 @@ class Xml {
 }
 
 /** What is asked of an element where it begins. */
-export type Tag = Pick<Xml, 'name' | 'words' | 'said'>;
+export type Tag = Pick<Xml, 'name' | 'start' | 'words' | 'said'>;
+/** And where it ends. */
+export type End = Pick<Xml, 'name' | 'at' | 'words'>;
 
 /** Each element of it in turn: where it begins, and where it ends. */
 export const readXml = async (
   part: string,
   still: Still,
   begins: (tag: Tag) => void,
-  ends: (tag: Pick<Tag, 'name'>) => void = () => undefined,
+  ends: (tag: End) => void = () => undefined,
 ): Promise<void> => {
   const xml = new Xml(part);
   const turns = new Turns(still);

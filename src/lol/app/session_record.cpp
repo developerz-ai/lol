@@ -35,6 +35,15 @@ constexpr std::size_t kOtherGoalShown = 80; // of what another lol here works on
 // A longer line is a file, not something to send again: its session has it.
 constexpr std::size_t kTypedKept = std::size_t{256} << 10U;
 
+Ledger::Totals sum_of(const std::vector<store::UsageTotal>& bill) {
+    Ledger::Totals all;
+    for (const auto& used : bill) {
+        all = all + Ledger::Totals{.tokens = used.tokens.in + used.tokens.out + used.tokens.cached,
+                                   .cost_usd = used.cost_usd};
+    }
+    return all;
+}
+
 } // namespace
 
 std::expected<std::vector<store::Session>, Error> Session::recent() {
@@ -335,6 +344,16 @@ std::expected<void, Error> Session::open_record() {
         unfinished_->so_far.killed = true;
     }
     resumed_ = unfinished_.has_value();
+    // Once, here: the screen shows it from its first frame on. Some 1.5 us a reply.
+    if (const auto used = store::usage::since(*db_, session_id_, 0)) {
+        auto before = sum_of(*used);
+        // A lol that was killed may have had a reply in flight, which was never billed to it.
+        before.estimated = before.tokens > 0 && (still->status == "active" || work.estimated ||
+                                                 (unfinished_ && unfinished_->so_far.estimated));
+        ledger_->resume(before);
+    } else {
+        log::warn("what the session used before: {}", used.error().message);
+    }
     // The provider the run itself used (its command's `model:`, else the session's) answered
     // before: down now, it is waited for.
     if (const auto ref =
@@ -526,16 +545,9 @@ Earlier Session::earlier_of(const SoFar& run) {
     }
     out.by_model = std::move(*bill);
     out.tokens_subs = session->tokens_subs - run.subs_before;
-    double cost = 0;
-    for (const auto& used : out.by_model) {
-        out.tokens += used.tokens.in + used.tokens.out + used.tokens.cached;
-        cost += used.cost_usd.value_or(0);
-    }
-    if (!out.by_model.empty() && std::ranges::all_of(out.by_model, [](const auto& used) {
-            return used.cost_usd.has_value();
-        })) {
-        out.cost_usd = cost;
-    }
+    const auto used = sum_of(out.by_model);
+    out.tokens = used.tokens;
+    out.cost_usd = used.cost_usd;
     return out;
 }
 
@@ -604,6 +616,7 @@ void Session::set_message(std::string line) {
 
 WorkState Session::work_state() {
     WorkState state{.run = unfinished(), .todo = main_tools_.toolbox->state("main").todo};
+    state.estimated = ledger_->session().estimated;
     {
         const std::scoped_lock lock(agent_mutex_);
         state.message = message_;
@@ -621,6 +634,7 @@ WorkState Session::work_state() {
         }
         std::ranges::for_each(state.run->done_when, scrub);
         std::ranges::for_each(state.run->gaps, scrub);
+        scrub(state.run->report);
         std::ranges::for_each(state.run->so_far.files, scrub, &FileChange::path);
         std::ranges::for_each(state.run->so_far.checks, scrub, &PastCheck::command);
     }
