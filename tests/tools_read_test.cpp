@@ -639,8 +639,9 @@ TEST_CASE("read: a key whose value ends in a line break is one within its line",
     CHECK_FALSE(r.is_error);
 }
 
-TEST_CASE("read: the end of a long key is known by its start", "[tools][read]") {
-    // As much as a key can be long is searched in front of a page.
+TEST_CASE("read: the end of a long key is known by its start, and its start by its end",
+          "[tools][read]") {
+    // As much as a key can be long is searched in front of a page, and behind it.
     KeyRig rig(GENERATE(0UZ, kMapped));
     const auto pem = std::format("{}\n{}-----END PRIVATE KEY-----",
                                  lol::test::kPemBegin,
@@ -651,7 +652,7 @@ TEST_CASE("read: the end of a long key is known by its start", "[tools][read]") 
     for (const auto& key : {pem, configured.substr(0, configured.size() - 1)}) {
         const auto lines = std::ranges::count(key, '\n') + 1;
         CAPTURE(rig.padding, lines);
-        for (const auto line : {lines - 2, lines}) {
+        for (const auto line : {std::ptrdiff_t{1}, lines - 2, lines}) {
             CHECK(rig.page(key + "\nnext\n", line, 1)
                       .starts_with(std::format("{}: {}\n[", line, kGone)));
         }

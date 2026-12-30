@@ -225,7 +225,9 @@ std::size_t body_end(std::string_view text, std::size_t at) {
         if (i >= line_stop) {
             const auto line = next_line;
             std::tie(line_stop, next_line) = line_at(text, line);
-            const auto size = bare_line_end(text.substr(line, line_stop - line));
+            // What ends a longer line is not near: the hash at the end of a minified file.
+            const auto size =
+                line_stop - line <= kNear ? bare_line_end(text.substr(line, line_stop - line)) : 0;
             if (size > 0) {
                 end = line + size;
                 i = end;

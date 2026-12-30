@@ -692,6 +692,25 @@ TEST_CASE("scrub: a list of names between a header and an END line is no key", "
         {"K7QF", "W2ND", "B8RT", "M4XZ", "T9LC", "H3VG", "P6SJ", "D5YU", "N1EA", "C0WK"},
         {"k7qf", "w2nd", "b8rt", "m4xz", "t9lc", "h3vg", "p6sj", "d5yu", "n1ea", "c0wk"},
         {"Alpha", "Gimel", "Delta", "Omega", "Theta", "Sigma", "Kappa", "Zebra", "Quoin"},
+        // Seven letters are the middle width, and enough for a key, but of a few lines only.
+        {"Ed25519",
+         "Rsa",
+         "Argon2id",
+         "Blake2b",
+         "X448",
+         "Secp256k1",
+         "Serpent",
+         "Md5",
+         "Twofish",
+         "Camellia",
+         "Sha3",
+         "HkdfSha256",
+         "Whirlpl",
+         "Falcon512",
+         "ChaCha8",
+         "Idea",
+         "Rabbit",
+         "Bcrypt"},
     };
 
     struct Source {
@@ -723,6 +742,37 @@ TEST_CASE("scrub: a list of names between a header and an END line is no key", "
     }
 }
 
+TEST_CASE("scrub: the end of a long line is not near a header", "[config][scrub]") {
+    // Failure first: the hash that ends a lock file of one line was a line of the key whose header
+    // stands in the line above, so all between them was hidden: `sha512-` reads as `k.pem-8-`.
+    for (const std::size_t packages : {50UZ, 1500UZ}) {
+        std::string line = "{\"packages\":[";
+        for (std::size_t i = 0; i < packages; ++i) {
+            line += "{\"name\":\"left-pad\",\"version\":\"1.3.0\"},";
+        }
+        line += "{\"integrity\":\"sha512-" + lol::test::pem_letters(86) + "==\"}]}\n";
+        CAPTURE(line.size());
+        CHECK(lol::config::scrubbed(std::format("starts with {}\n{}", kBegin, line), nullptr) ==
+              "starts with «the header of a private key»\n" + line);
+    }
+}
+
+TEST_CASE("scrub: a header that is named hides nothing in front of the next key",
+          "[config][scrub]") {
+    // The END line of the first one stands behind a key of another label.
+    const std::string rsa = std::string("-----BEGIN RSA PRIVATE") + " KEY-----";
+    for (const std::size_t width : {5UZ, 12UZ, 64UZ}) {
+        CAPTURE(width);
+        const auto text = std::format("{}\nname = web\n{}\n{}-----END RSA PRIVATE KEY-----\n{}\n",
+                                      kBegin,
+                                      rsa,
+                                      lol::test::pem_body(400, width),
+                                      kEnd);
+        CHECK(lol::config::scrubbed(text, nullptr) ==
+              std::format("«the header of a private key»\nname = web\n{}\n{}\n", r(), kEnd));
+    }
+}
+
 TEST_CASE("scrub: a private key is no list for a few letters that are the same",
           "[config][scrub]") {
     // Failure first: in 1 of 700 files with an elliptic curve key without its public part. The
@@ -732,9 +782,10 @@ TEST_CASE("scrub: a private key is no list for a few letters that are the same",
         std::string("MDECAQEEIAr7+KQzRWC/CMX4vnT9SLb+") + "WDYe2HUPFJa/3GoKI8TNq+VBXZcMRAwQ";
     REQUIRE(line.size() == 64);
     REQUIRE(lol::config::scrubbed(std::format("{}\n{}\n", kBegin, line), nullptr).contains(line));
-    for (const auto* last : {"zQcH", "MQcH", "zDcH==", "MDcH", "MDEH", "MDEC=="}) {
+    // Or the key has that one line, as an Ed25519 key does.
+    for (const auto* last : {"", "\nzQcH", "\nMQcH", "\nzDcH==", "\nMDcH", "\nMDEH", "\nMDEC=="}) {
         CAPTURE(last);
-        CHECK(lol::config::scrubbed(std::format("a\n{}\n{}\n{}\n{}\nb\n", kBegin, line, last, kEnd),
+        CHECK(lol::config::scrubbed(std::format("a\n{}\n{}{}\n{}\nb\n", kBegin, line, last, kEnd),
                                     nullptr) == "a\n" + r() + "\nb\n");
     }
 }
