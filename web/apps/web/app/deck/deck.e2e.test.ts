@@ -312,6 +312,28 @@ e2eTest(
     await it.type('echo there $((6 * 7))');
     await pressKey(page, 'Enter');
     await it.prints('cart.ts:3:export', 'back 42', 'there 42');
+
+    // The sections of the settings are one page: a step back leaves them all.
+    const goes = async (href: string): Promise<void> => {
+      await it.click(`a[href="${href}"]`);
+      await it.until(`location.hash === '${href}'`);
+    };
+    for (const section of ['', '/account', '/key', '/relays']) await goes(`#/settings${section}`);
+    await it.run('history.back()');
+    await it.until(`location.hash === '#/settings'`);
+
+    // Who leaves while a server is away hears where the relay's key is left.
+    await box.listen(false);
+    await it.wait('the relay has lost the server', async () =>
+      logs.some((line) => line.includes(`${BOX} is offline`)),
+    );
+    await it.press(`More for ${at}`);
+    await it.press('Leave relay');
+    await it.says(`Leave ${at}?`);
+    await it.press('Leave relay');
+    await it.says(`The relay could not take its key off ${BOX}.`);
+    const [type, key] = (await box.read('.ssh/authorized_keys'))?.split(' ') ?? [];
+    await it.says(`${type} ${key}`);
   },
   { timeoutMs: LIMIT_MS },
 );

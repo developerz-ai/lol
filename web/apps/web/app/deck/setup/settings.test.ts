@@ -321,8 +321,10 @@ describeStage(
       await it.until(() => it.text('dialog').includes('A key is left'));
       const said = it.text('dialog');
       expect(said).toContain('The relay could not take its key off box-1 and box-4.');
-      expect(said.split('ssh-ed25519 AAAAone lol-relay')).toHaveLength(2);
-      expect(said).toContain('ssh-ed25519 AAAAtwo lol-relay');
+      expect(said.split('ssh-ed25519 AAAAone')).toHaveLength(2);
+      expect(said).toContain('ssh-ed25519 AAAAtwo');
+      // What stands behind it in the file is `lol`, or `lol-relay` when somebody added it by hand.
+      expect(said).not.toContain('lol-relay');
       // What is no key is not handed on to be pasted anywhere.
       expect(said).not.toContain('rm -rf');
       await it.press('Close');

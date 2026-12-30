@@ -127,7 +127,7 @@
   "relay": {
     "add": "Add relay",
     "is": "The one part that is yours to run: a small program that keeps your keys and reaches your servers. This site never sees either.",
-    "kept": "The relay could not take its key off {names}. Take this out of ~/.ssh/authorized_keys there:",
+    "kept": "The relay could not take its key off {names}. Look for it in ~/.ssh/authorized_keys there, and take its line out:",
     "keptTitle": "A key is left",
     "leave": "Leave relay",
     "leaveTitle": "Leave {name}?",

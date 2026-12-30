@@ -6,7 +6,7 @@ import { CopyCode } from '../parts/code';
 import { useT } from '../parts/text';
 import { Trouble } from '../parts/trouble';
 
-/** `line`: of `keyCommand` or `publicKeyLine`. */
+/** `line`: of `keyCommand`, `publicKeyLine` or `bareKey`. */
 export function KeyLine(props: { readonly line: string | undefined }): JSX.Element {
   const t = useT();
   return (

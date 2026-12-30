@@ -16,7 +16,7 @@ import { useDeck } from '../store/context';
 import type { RelayLink, RelayState } from '../store/types';
 import form from './form.module.scss';
 import { hostOf } from './join';
-import { publicKeyLine } from './key-command';
+import { bareKey } from './key-command';
 import { KeyLine } from './key-line';
 import { RelayForm, wantsPassword } from './relay-form';
 import { addressOf } from './servers';
@@ -55,7 +55,7 @@ export function RelaySettings(): JSX.Element {
         <Sheet title={t('setup.relay.keptTitle')} onClose={() => setKept([])}>
           <p class={form.words}>{t('setup.relay.kept', { names: names() })}</p>
           <For each={[...new Set(kept().flatMap(({ keys }) => keys))]}>
-            {(key) => <KeyLine line={publicKeyLine(key)} />}
+            {(key) => <KeyLine line={bareKey(key)} />}
           </For>
         </Sheet>
       </Show>

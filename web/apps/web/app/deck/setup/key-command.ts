@@ -8,10 +8,16 @@ const KEY =
 /** Ours, whatever the relay says: it is how one finds the line again in `authorized_keys`. */
 const COMMENT = 'lol-relay';
 
+/** The key alone, to look for in a file: what stands behind it there may be another's word. */
+export const bareKey = (sent: unknown): string | undefined => {
+  const [, type, body] = (typeof sent === 'string' && KEY.exec(sent.trim())) || [];
+  return type === undefined || body === undefined ? undefined : `${type} ${body}`;
+};
+
 /** The key in one line, or `undefined` for anything that is none. */
 export const publicKeyLine = (sent: unknown): string | undefined => {
-  const [, type, body] = (typeof sent === 'string' && KEY.exec(sent.trim())) || [];
-  return type === undefined || body === undefined ? undefined : `${type} ${body} ${COMMENT}`;
+  const key = bareKey(sent);
+  return key && `${key} ${COMMENT}`;
 };
 
 /** `cd` alone goes home, from wherever it is pasted. */
