@@ -147,9 +147,12 @@ export const createNav = (host: NavHost): Nav & { stop(): void } => {
     const isHere = next.sheet === undefined && url === host.location.hash;
     // Beside each other the sections of the settings are one page: Back leaves them all.
     const isBeside = [at.hash, url].every((each) => sectionOf(placeOf(each)) !== undefined);
-    const stays = over || isHere || (next.sheet === undefined && isBeside);
-    // Where one was before the sheet is no step: Back would show the same page twice.
-    write({ ...next, depth: stays ? at.depth : at.depth + 1, spare: over && isHere }, stays, url);
+    const isSame = next.sheet === undefined && (isHere || isBeside);
+    const stays = over || isSame;
+    // The step before that of a sheet has the page it lay over, and is no step of its own: Back
+    // would show the same page twice.
+    const under = over && isSame ? { spare: true, below: url } : { spare: false };
+    write({ ...next, ...under, depth: stays ? at.depth : at.depth + 1 }, stays, url);
   };
 
   const goBack = (): void => {

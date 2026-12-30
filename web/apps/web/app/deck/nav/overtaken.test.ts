@@ -131,6 +131,36 @@ describe('two things at once, and a browser that takes a step only later', () =>
     }
   });
 
+  for (const isOpen of [false, true]) {
+    test(`they are one page over a sheet that ${isOpen ? 'is open' : 'was closed'} as well`, () => {
+      const { nav, seen, land } = open(FLEET, 'from there');
+      nav.go({ at: 'settings' });
+      nav.go({ at: 'settings', section: 'key' });
+      nav.open({ name: 'keys' });
+      if (!isOpen) nav.close();
+      nav.go({ at: 'settings', section: 'look' });
+      expect(seen()).toEqual(['#/settings/look', undefined]);
+      nav.go({ at: 'box', box: 'home/b1' });
+      for (const before of ['#/settings/look', '#/settings', FLEET]) {
+        nav.back();
+        land();
+        expect(seen()).toEqual([before, undefined]);
+      }
+    });
+
+    test(`and Back leaves them at once, with a sheet that ${isOpen ? 'is open' : 'was closed'}`, () => {
+      const { nav, seen, land } = open(FLEET, 'from there');
+      nav.go({ at: 'settings' });
+      nav.go({ at: 'settings', section: 'key' });
+      nav.open({ name: 'keys' });
+      if (!isOpen) nav.close();
+      nav.go({ at: 'settings', section: 'look' });
+      nav.back();
+      land();
+      expect(seen()).toEqual(['#/settings', undefined]);
+    });
+  }
+
   test('closed is closed at once, and the next one is not drawn anew', () => {
     const { nav, seen, land } = open(ONE, 'from there');
     nav.open({ name: 'keys' });
