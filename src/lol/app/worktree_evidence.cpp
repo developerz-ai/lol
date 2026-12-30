@@ -14,11 +14,11 @@
 #include <cstdint>
 #include <cstring>
 #include <format>
-#include <fstream>
 #include <iterator>
 #include <memory>
 #include <ranges>
 #include <span>
+#include <sstream>
 #include <system_error>
 
 namespace lol::app::worktrees {
@@ -324,7 +324,7 @@ const Evidence::NinjaLog& Evidence::ninja_log(const fs::path& dir) {
     const auto rules = read_file(tree_ / dir / "build.ninja");
     const bool restat = !rules || rules->contains("restat") || rules->contains("include ") ||
                         rules->contains("subninja ");
-    std::ifstream log(tree_ / dir / ".ninja_log");
+    std::istringstream log(read_file(tree_ / dir / ".ninja_log").value_or(""));
     for (std::string line; std::getline(log, line);) {
         std::array<std::string_view, 5> fields;
         std::string_view rest = line;

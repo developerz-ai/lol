@@ -3,7 +3,10 @@
 #include "lol/app/log.hpp"
 #include "lol/os/process.hpp"
 
+#include <fcntl.h>
 #include <sys/file.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 #include <algorithm>
 #include <array>
@@ -209,14 +212,29 @@ std::expected<bool, Error> landed(const RunCommand& run,
     return same_patches(run, dir, base, std::string{trim(*whole)});
 }
 
+tools::UniqueFd open_file(const fs::path& path) {
+    tools::UniqueFd fd(::open(path.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC));
+    struct stat st{};
+    return fd && ::fstat(fd.get(), &st) == 0 && S_ISREG(st.st_mode) ? std::move(fd)
+                                                                    : tools::UniqueFd{};
+}
+
 std::expected<std::string, Error> read_file(const fs::path& path) {
-    std::ifstream in(path, std::ios::binary);
-    if (!in) {
-        return std::unexpected(Error{.exit = Exit::stopped,
-                                     .message = std::format("cannot read {}", path.string()),
-                                     .fix = {}});
+    std::string text;
+    std::array<char, 16UZ * 1024> piece{};
+    for (const auto fd = open_file(path); fd;) {
+        const auto n = ::read(fd.get(), piece.data(), piece.size());
+        if (n == 0) {
+            return text;
+        }
+        if (n > 0) {
+            text.append(piece.data(), static_cast<std::size_t>(n));
+        } else if (errno != EINTR) {
+            break;
+        }
     }
-    return std::string(std::istreambuf_iterator<char>(in), {});
+    return std::unexpected(Error{
+        .exit = Exit::stopped, .message = std::format("cannot read {}", path.string()), .fix = {}});
 }
 
 std::expected<std::string, Error> read_if_exists(const fs::path& path) {

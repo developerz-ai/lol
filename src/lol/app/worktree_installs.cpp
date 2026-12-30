@@ -20,7 +20,6 @@
 #include <cerrno>
 #include <cstddef>
 #include <format>
-#include <fstream>
 #include <memory>
 #include <ranges>
 #include <system_error>
@@ -434,9 +433,8 @@ Pins pins_of_requirements(std::string_view text) {
 std::optional<CompiledFrom> compiled_header(const fs::path& p) {
     // The version's own number and `\r\n`, 0 for "by time and size", then these two.
     std::array<unsigned char, 16> bytes{};
-    std::ifstream in(p, std::ios::binary);
-    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast): istream reads into char
-    if (!in.read(reinterpret_cast<char*>(bytes.data()), bytes.size())) {
+    const auto fd = open_file(p);
+    if (!fd || ::read(fd.get(), bytes.data(), bytes.size()) != std::ssize(bytes)) {
         return std::nullopt;
     }
     const auto number = [&bytes](std::size_t at) {
@@ -609,7 +607,7 @@ bool Venv::made(const fs::path& inside, Bytes& bytes) const {
     const auto st = look(file);
     if (const auto source = compiled_from(inside)) {
         const auto of = look(at_.tree / at_.rel / *source);
-        const auto says = compiled_header(file);
+        const auto says = st && S_ISREG(st->st_mode) ? compiled_header(file) : std::nullopt;
         return listed(*source) != nullptr && says &&
                (of ? says->written == static_cast<std::uint32_t>(of->st_mtim.tv_sec) &&
                          says->size == static_cast<std::uint32_t>(of->st_size)

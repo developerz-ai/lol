@@ -307,6 +307,32 @@ struct Python : Kinds {
     }
 };
 
+const std::string kCore = std::string{kSite} + "click/__pycache__/core.cpython-315.pyc";
+const std::string kRecord = std::string{kSite} + "click-8.1.7.dist-info/RECORD";
+
+// What somebody does in a worktree, below `rel`.
+Python::Make noted(const std::string& rel) {
+    return [rel](const fs::path& wt) { write_file(wt / rel, "mine\n"); };
+}
+
+Python::Make added(const std::string& rel, const std::string& text) {
+    return [rel, text](const fs::path& wt) {
+        std::ofstream(wt / rel, std::ios::app | std::ios::binary) << text;
+    };
+}
+
+// Nobody writes into the pipe: to open it as a file waits for ever.
+Python::Make piped(const std::string& rel) {
+    return [rel](const fs::path& wt) {
+        fs::remove(wt / rel);
+        REQUIRE(::mkfifo((wt / rel).c_str(), 0600) == 0);
+    };
+}
+
+Python::Make installed(const std::string& dist, const Python::Files& files) {
+    return [dist, files](const fs::path& wt) { Python::package(wt, dist, files); };
+}
+
 } // namespace
 
 TEST_CASE("app: what Bun installed goes, the cache it came from stays as it is",
@@ -490,16 +516,7 @@ TEST_CASE("app: a patched module, a note or a setting in a virtual environment s
           "[app][worktree]") {
     Python t{"uv.lock", kUvLock};
     const Python::Make click = [&](const fs::path& wt) { t.click(wt); };
-    const Python::Make by_pip = [&](const fs::path& wt) { t.click(wt, Python::By::pip); };
     const auto site = std::string{kSite};
-    const auto noted = [](const std::string& rel) {
-        return [rel](const fs::path& wt) { write_file(wt / rel, "mine\n"); };
-    };
-    const auto added = [](const std::string& rel, const std::string& text) {
-        return [rel, text](const fs::path& wt) {
-            std::ofstream(wt / rel, std::ios::app | std::ios::binary) << text;
-        };
-    };
     const Python::Make samesize = [&](const fs::path& wt) {
         write_file(wt / kSite / "click/core.py", "ANSWER = 2\n");
     };
@@ -507,7 +524,7 @@ TEST_CASE("app: a patched module, a note or a setting in a virtual environment s
     t.stays("noted", click, noted(site + "click/NOTES"), site + "click/NOTES");
     const std::string pyc = "click/__pycache__/";
     t.stays("gone", click, noted(site + pyc + "gone.cpython-315.pyc"), site + pyc + "gone");
-    t.stays("uncompiled", click, noted(site + pyc + "core.cpython-315.pyc"), site + pyc + "core");
+    t.stays("uncompiled", click, noted(kCore), kCore);
     t.stays("exported",
             click,
             added(".venv/bin/activate", "export TOKEN=mine\n"),
@@ -526,6 +543,19 @@ TEST_CASE("app: a patched module, a note or a setting in a virtual environment s
         },
         ".venv/pyvenv.cfg");
     t.stays("script", click, noted(".venv/bin/deploy"), ".venv/bin/deploy");
+    // Somebody's pipe is no file.
+    t.stays("pipe", click, piped(kCore), kCore);
+    t.stays("pipedcfg", click, piped(".venv/pyvenv.cfg"), ".venv/");
+    t.stays("pipedrecord", click, piped(kRecord), ".venv/");
+    t.stays( // nor is a link, whatever it leads to
+        "linked",
+        click,
+        [&](const fs::path& wt) {
+            const auto mine = t.root.parent_path() / "mine.pyc";
+            fs::rename(wt / kCore, mine);
+            fs::create_symlink(mine, wt / kCore);
+        },
+        kCore);
     t.stays(
         "python",
         click,
@@ -534,44 +564,6 @@ TEST_CASE("app: a patched module, a note or a setting in a virtual environment s
             fs::create_symlink("/opt/mine/bin/python3.15", wt / ".venv/bin/python");
         },
         ".venv/bin/python");
-
-    // A line in a RECORD is somebody's when no installer writes it, whether it reads as one or not.
-    const auto record = site + "click-8.1.7.dist-info/RECORD";
-    const auto first = ".venv/"; // none of the package's files has a proof any more
-    t.stays("words", click, added(record, "remember this"), first);
-    t.stays("commas", click, added(record, "review before release,,\n"), first);
-    t.stays("hashed", click, added(record, "review,sha256=before,3\n"), first);
-    t.stays(
-        "quoted",
-        click,
-        [&](const fs::path& wt) {
-            auto text = slurp(wt / record);
-            const std::string line = "click/py.typed,";
-            write_file(wt / record,
-                       text.replace(text.find(line), line.size(), "\"click/py.typed\","));
-        },
-        first);
-    t.stays("twice", by_pip, added(record, "click/__pycache__/core.cpython-315.pyc,,\r\n"), first);
-
-    // What the next install would not write again.
-    const auto installed = [](const std::string& dist, const Python::Files& files) {
-        return [dist, files](const fs::path& wt) { Python::package(wt, dist, files); };
-    };
-    t.stays("unpinned", click, installed("ipython-9.0.0", {{"ipython/x.py", "x\n"}}), first);
-    t.stays("newer", click, installed("flask_login-0.6.1", {{"login.py", "x\n"}}), first);
-    t.stays("folder", // built from what was in it that day
-            click,
-            installed("my_proj-0.1.0",
-                      {{"my_proj-0.1.0.dist-info/direct_url.json",
-                        R"({"url":"file:///src","dir_info":{}})"}}),
-            first);
-
-    t.stays("wheels", // the pinned version, from a folder of them: uv notes when it was built
-            click,
-            installed("flask_login-0.6.0",
-                      {{"login.py", "mine\n"},
-                       {"flask_login-0.6.0.dist-info/uv_cache.json", R"({"timestamp":{}})"}}),
-            first);
 
     // Nothing is read as long as a name is enough: `.venv/` comes first, and is not to blame.
     t.stays(
@@ -604,6 +596,46 @@ TEST_CASE("app: a patched module, a note or a setting in a virtual environment s
 
     fs::remove_all(t.root / ".venv");
     t.stays("alone", click, [](const fs::path&) {}, ".venv/");
+}
+
+TEST_CASE("app: what no lock file and no RECORD stands for keeps a virtual environment",
+          "[app][worktree]") {
+    Python t{"uv.lock", kUvLock};
+    const Python::Make click = [&](const fs::path& wt) { t.click(wt); };
+    const Python::Make by_pip = [&](const fs::path& wt) { t.click(wt, Python::By::pip); };
+    // A line in a RECORD is somebody's when no installer writes it, whether it reads as one or not.
+    const auto first = ".venv/"; // none of the package's files has a proof any more
+    t.stays("words", click, added(kRecord, "remember this"), first);
+    t.stays("commas", click, added(kRecord, "review before release,,\n"), first);
+    t.stays("hashed", click, added(kRecord, "review,sha256=before,3\n"), first);
+    t.stays(
+        "quoted",
+        click,
+        [&](const fs::path& wt) {
+            auto text = slurp(wt / kRecord);
+            const std::string line = "click/py.typed,";
+            write_file(wt / kRecord,
+                       text.replace(text.find(line), line.size(), "\"click/py.typed\","));
+        },
+        first);
+    t.stays("twice", by_pip, added(kRecord, "click/__pycache__/core.cpython-315.pyc,,\r\n"), first);
+
+    // What the next install would not write again.
+    t.stays("unpinned", click, installed("ipython-9.0.0", {{"ipython/x.py", "x\n"}}), first);
+    t.stays("newer", click, installed("flask_login-0.6.1", {{"login.py", "x\n"}}), first);
+    t.stays("folder", // built from what was in it that day
+            click,
+            installed("my_proj-0.1.0",
+                      {{"my_proj-0.1.0.dist-info/direct_url.json",
+                        R"({"url":"file:///src","dir_info":{}})"}}),
+            first);
+
+    t.stays("wheels", // the pinned version, from a folder of them: uv notes when it was built
+            click,
+            installed("flask_login-0.6.0",
+                      {{"login.py", "mine\n"},
+                       {"flask_login-0.6.0.dist-info/uv_cache.json", R"({"timestamp":{}})"}}),
+            first);
 }
 
 TEST_CASE("app: requirements bring back what they pin, and only those beside the environment",

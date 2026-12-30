@@ -45,6 +45,9 @@ rev_parse_path(const RunCommand& run, const std::filesystem::path& dir, std::str
                                                      std::string_view a,
                                                      std::string_view b);
 
+// `path` to read from, when it is a file or leads to one: a pipe that somebody left there would be
+// waited for until another program writes into it. None: there is none, or it cannot be read.
+[[nodiscard]] tools::UniqueFd open_file(const std::filesystem::path& path);
 [[nodiscard]] std::expected<std::string, Error> read_file(const std::filesystem::path& path);
 [[nodiscard]] std::expected<std::string, Error> read_if_exists(const std::filesystem::path& path);
 // Appends `lines` to a file whose current text is `existing`, keeping what is there.
