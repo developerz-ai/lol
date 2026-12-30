@@ -386,15 +386,39 @@ std::int64_t reply_room(const ModelLimits& limits, std::int64_t wanted) {
     return limits.window > 0 ? std::min(wanted, limits.window / 4) : wanted;
 }
 
+namespace {
+
+// Who can bring that model back; Cause::provider: nobody has to.
+Failure::Cause who_cures(const provider::Error& error) {
+    if (error.kind == provider::ErrorKind::trust) {
+        return Failure::Cause::machine;
+    }
+    return error.kind == provider::ErrorKind::key || error.status == 401 || error.status == 403 ||
+                   provider::out_of_credit(error)
+               ? Failure::Cause::human
+               : Failure::Cause::provider;
+}
+
+} // namespace
+
 Failure failure_of(const provider::Error& error, std::string_view what) {
-    const bool human = error.status == 401 || error.status == 403 || provider::out_of_credit(error);
-    const bool machine = error.kind == provider::ErrorKind::trust;
-    const bool same_again = error.only_this || provider::refuses_content(error);
-    return Failure{.message = std::string(what) + provider::describe(error),
-                   .cause = same_again ? Failure::Cause::content
-                            : machine  ? Failure::Cause::machine
-                            : human    ? Failure::Cause::human
-                                       : Failure::Cause::provider};
+    Failure out{.message = std::string(what) + provider::describe(error)};
+    if (provider::refuses_content(error)) {
+        out.cause = Failure::Cause::content;
+        return out;
+    }
+    out.cause = error.only_this ? Failure::Cause::content : who_cures(error);
+    if ((out.cause == Failure::Cause::content || out.cause == Failure::Cause::provider) &&
+        (error.only_this || provider::fails_for_good(error))) {
+        // That one will not answer. One of the others that a person can bring back would, wherever
+        // the list has it; a key before a certificate, as that takes no new lol.
+        for (const auto cure : {Failure::Cause::machine, Failure::Cause::human}) {
+            if (std::ranges::contains(error.no_help, cure, who_cures)) {
+                out.cause = cure;
+            }
+        }
+    }
+    return out;
 }
 
 struct Agent::Alarm {

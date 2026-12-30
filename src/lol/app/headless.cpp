@@ -763,6 +763,14 @@ int run_headless(const cli::Run& run,
         return outcome.exit == Exit::done && !whole ? Exit::stopped : outcome.exit;
     };
     auto exit = outcome.exit;
+    if (outcome.exit == Exit::config) {
+        // The provider's error, not a report: stdout stays for what the run delivers. With --json,
+        // too: a job's log is often stderr alone.
+        const auto& why = outcome.not_proven ? outcome.blocked : outcome.report;
+        tell_stderr(std::format("lol: {}\nfix: {}\n",
+                                for_fd(STDERR_FILENO, (*session)->scrubber().scrub(why)),
+                                fix_of(outcome, next.empty() ? "lol -p" : next)));
+    }
     if (run.json) {
         if (asks) {
             events.ask(questions_of(outcome), next);
@@ -773,13 +781,6 @@ int run_headless(const cli::Run& run,
         events.done(code(exit), outcome.report, next, &all);
         delivered = !events.failed();
     } else {
-        if (outcome.exit == Exit::config) {
-            // The provider's error, not a report: stdout stays for what the run delivers.
-            const auto& why = outcome.not_proven ? outcome.blocked : outcome.report;
-            tell_stderr(std::format("lol: {}\nfix: {}\n",
-                                    for_fd(STDERR_FILENO, (*session)->scrubber().scrub(why)),
-                                    fix_of(outcome, next.empty() ? "lol -p" : next)));
-        }
         if (outcome.exit != Exit::config || outcome.not_proven) {
             const auto report =
                 for_fd(STDOUT_FILENO, (*session)->scrubber().scrub(outcome.report)) + "\n";

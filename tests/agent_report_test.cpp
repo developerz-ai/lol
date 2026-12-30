@@ -367,8 +367,10 @@ TEST_CASE("report: a run that stopped in the round after its report gets it back
                      user_message("Not done yet. Gaps:\n- x\nContinue.")};
     CHECK(report_before_stop(stopped, "add search").text() == kWhole);
     CHECK_FALSE(report_before_stop(stopped, "another goal").kept());
-    // The report went out with a last call beside it: the turn went on, unless that only ticked
-    // the list off.
+    auto echoed = stopped; // the judge says it in the goal's words
+    echoed.edit(3) = user_message("Not done yet. Gaps:\n- add search to the menu\nContinue.");
+    CHECK(report_before_stop(echoed, "add search").text() == kWhole);
+    // The report went out with a last call beside it.
     auto beside = stopped;
     beside.edit(2) = calls({call("b2", "bash", {{"command", "git push"}})}, std::string(kWhole));
     Message pushed;
@@ -378,18 +380,51 @@ TEST_CASE("report: a run that stopped in the round after its report gets it back
     CHECK(report_before_stop(beside, "add search").text() == kWhole);
     beside.edit(2) =
         calls({call("t1", "todo", {{"items", boost::json::array{}}})}, std::string(kWhole));
-    CHECK_FALSE(report_before_stop(beside, "add search").kept());
+    CHECK(report_before_stop(beside, "add search").text() == kWhole);
     CHECK_FALSE(report_before_stop({}, "add search").kept());
 
     auto answered = stopped;
     answered.edit(2) = say("All endpoints need a token now."); // no report by its form, and judged
     CHECK(report_before_stop(answered, "add search").text() == "All endpoints need a token now.");
 
-    auto ended = stopped; // that run ended its turn: what comes next is another run
+    auto ended = stopped; // its last turn ended, and nobody could weigh that
     ended.push_back(say("done"));
-    CHECK_FALSE(report_before_stop(ended, "add search").kept());
+    CHECK(report_before_stop(ended, "add search").text() ==
+          std::format("{}\n\nSince then:\ndone", kWhole));
 
     // A newer request in the same session, stopped before it reported anything.
     ended.push_back(user_message("add search, but in German"));
     CHECK_FALSE(report_before_stop(ended, "in German").kept());
+}
+
+TEST_CASE("report: a run that stopped twice still has what it first reported", "[agent][run]") {
+    // Failure first: the turn that goes on in a new lol names the goal, and was taken for its
+    // start.
+    const auto resumed = [](std::string_view goal) {
+        return user_message(std::format(
+            "# /goal\nTHE-RULES\n\n{} Check it.\nGoal:\n{}\nThe judge's last gaps:\n- {}\n",
+            kResumed,
+            goal,
+            kNoJudge));
+    };
+    const Messages twice{user_message("add search"),
+                         say(std::string(kWhole)),
+                         resumed("add search"),
+                         say("All of it is in place, see above.")};
+    CHECK(report_before_stop(twice, "add search").text() ==
+          std::format("{}\n\nSince then:\nAll of it is in place, see above.", kWhole));
+
+    // A compaction left nothing of what came before that turn.
+    CHECK(
+        report_before_stop(Messages{resumed("add search"), say(std::string(kWhole))}, "add search")
+            .text() == kWhole);
+
+    // An answer is no report by its form, and was delivered all the same, for want of a judge.
+    Messages answered{user_message("which port?"), say("The server listens on 8080.")};
+    CHECK(report_before_stop(answered, "which port?", true).kept());
+    CHECK_FALSE(report_before_stop(answered, "which port?").kept()); // "I wait for the build"
+    answered.push_back(resumed("which port?"));
+    answered.push_back(say("As I said."));
+    CHECK(report_before_stop(answered, "which port?", true).text() ==
+          "The server listens on 8080.\n\nSince then:\nAs I said.");
 }

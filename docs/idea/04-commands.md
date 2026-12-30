@@ -186,7 +186,7 @@ The orchestrator is the one model you chose with `/model`; a plain "using X" nev
 
 **A list for any role.** Every role but main takes several models, one rule for all (plan, explore, worker, judge/review, compact, advisor through plan, custom roles through worker):
 - **Commas or "and" mix**: "workers deepseek 4, hy4 flash, sonnet". Agents of the role started in parallel rotate across the mix; each call falls back through the rest of it.
-- **` then ` falls back** ([decision 016](../decisions/016-provider-failover-words.md)): "workers deepseek 4 then hy4 flash then sonnet". Every agent starts on the first; the others stand in for that call only, in order, when a call fails on 016's conditions (before any output: a 429, a 5xx, no connection, 401/403/404, no credit), after the ref's own chain.
+- **` then ` falls back** ([decision 016](../decisions/016-provider-failover-words.md)): "workers deepseek 4 then hy4 flash then sonnet". Every agent starts on the first; the others stand in for that call only, in order, when a call fails on 016's conditions (before any output: a 429, a 5xx, no connection, 401/403/404, a key that cannot be read, no credit), after the ref's own chain.
 - **Both**: "workers ds 4, hy4 flash then sonnet" is a mix of two with sonnet behind both. Split on ` then ` first: the head is the mix, the tail the fallbacks.
 - **The judge** starts on the first model of its list of a family that did none of the work; none → the list's order.
 - **Main is one model**, the boss with its prompt cache: a mix for it ("main kimi, glm", "just kimi, glm") is refused with the `then` form as the fix; "kimi then glm orchestrates" sets its fallbacks as `/model kimi then glm` does.

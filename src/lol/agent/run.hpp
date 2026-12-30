@@ -54,7 +54,7 @@ struct RunResult {
     };
 
     Status status = Status::done;
-    // Of a failed run, and of a deferred one that only a person can bring any further: that is why
+    // Of a failed run, and of a deferred one whose judge only a person can bring back: that is why
     // it has no proof, and `report` still says what was done.
     Failure::Cause cause = Failure::Cause::other;
     std::string why; // with a cause: the words for it, which `report` holds somewhere, too
@@ -97,6 +97,9 @@ struct Judging {
     Judge& judge;
     EvidenceCollector& evidence;
     CommandLog& commands;
+    // Of a run that stopped and goes on: its goal as it was first asked, by which what it reported
+    // since is found (report_before_stop). Empty: the run begins.
+    std::string goes_on{};
     // What works or has ended in the background when the agent reports; the judge is told.
     std::function<std::vector<std::string>()> running{};
     // Did the user type something that no round has read yet? Asked at a `met`, where the run would

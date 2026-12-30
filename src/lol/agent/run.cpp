@@ -647,8 +647,11 @@ drive(Agent& agent, Goal& goal, std::string prompt, Judging* judging, Observer& 
 
     const auto conversation = judging == nullptr ? std::string{} : said_before(agent.history());
     // What the run delivers, and, without lol's own word in it, what the judge reads.
+    const auto awaits_judge = [&goal] { return std::ranges::contains(goal.pins().gaps, kNoJudge); };
     auto report =
-        judging == nullptr ? Report{} : report_before_stop(agent.history(), goal.pins().goal);
+        judging == nullptr
+            ? Report{}
+            : report_before_stop(agent.history(), judging->goes_on, /*delivered=*/awaits_judge());
     // Esc, or a signal that ends lol like one: a report that was written is still delivered.
     const auto cancelled = [&] {
         result.status = RunResult::Status::cancelled;
@@ -659,7 +662,9 @@ drive(Agent& agent, Goal& goal, std::string prompt, Judging* judging, Observer& 
         return std::format("{}\n\n{}", report.text(), why);
     };
     // The work stands. Whether the run is over, or a person has to bring back who would prove it.
-    const auto deferred = [&](std::string_view why, Failure::Cause cause, std::string failure) {
+    const auto deferred = [&](std::string_view why,
+                              Failure::Cause cause = Failure::Cause::other,
+                              std::string failure = {}) {
         result.status = RunResult::Status::deferred;
         result.report = reported(why);
         if (needs_person(cause)) {
@@ -685,9 +690,10 @@ drive(Agent& agent, Goal& goal, std::string prompt, Judging* judging, Observer& 
         if (end.stopped ? judging == nullptr : end.status == TurnEnd::Status::failed) {
             if (!strong_try.empty() && end.cause != Failure::Cause::other) {
                 // The one more try did not come about: what was done and tried before it stands.
+                // Every rung was climbed, so the run is over, whoever could bring that model back.
                 const auto why =
                     std::format("{}\n- once more on {}: {}", strong_try, agent.model(), end.text);
-                co_return deferred(why, end.cause, std::move(end.text));
+                co_return deferred(why);
             }
             result.status = RunResult::Status::failed;
             result.why = end.text;
@@ -770,6 +776,11 @@ drive(Agent& agent, Goal& goal, std::string prompt, Judging* judging, Observer& 
         if (!*judged) {
             // The work stands; only its proof is missing. A failed run would throw it away.
             auto& failure = judged->error();
+            if (needs_person(failure.cause) && !awaits_judge()) {
+                auto gaps = goal.pins().gaps;
+                gaps.emplace_back(kNoJudge); // the turn that goes on is told
+                goal.set_gaps(std::move(gaps));
+            }
             const auto why = std::format(
                 "Deferred: the judge gave no verdict ({}); the work above stands, but is not "
                 "proven. {}",
@@ -1010,7 +1021,7 @@ drive(Agent& agent, Goal& goal, std::string prompt, Judging* judging, Observer& 
                 end.text + "\nIt was asked again and got no further; another model may.";
             co_return result;
         }
-        co_return deferred(why, Failure::Cause::other, {});
+        co_return deferred(why);
     }
 }
 

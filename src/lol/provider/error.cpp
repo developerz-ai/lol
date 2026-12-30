@@ -169,15 +169,16 @@ std::optional<std::size_t> named_image(std::string_view error_body, std::string_
 }
 
 std::string_view to_string(ErrorKind kind) {
-    static constexpr std::array<std::string_view, 9> kNames{"transport",
-                                                            "cancelled",
-                                                            "http",
-                                                            "stream",
-                                                            "truncated",
-                                                            "config",
-                                                            "store",
-                                                            "broken",
-                                                            "certificate"};
+    static constexpr std::array<std::string_view, 10> kNames{"transport",
+                                                             "cancelled",
+                                                             "http",
+                                                             "stream",
+                                                             "truncated",
+                                                             "config",
+                                                             "store",
+                                                             "broken",
+                                                             "certificate",
+                                                             "key"};
     return kNames.at(std::to_underlying(kind));
 }
 
@@ -359,6 +360,7 @@ bool passes_by_itself(const Error& error) {
     case ErrorKind::store:
     case ErrorKind::broken:
     case ErrorKind::trust:
+    case ErrorKind::key:
         return false;
     }
     return false;
@@ -414,7 +416,8 @@ bool can_fail_over(const Error& error) {
     if (error.output_started) {
         return false;
     }
-    if (is_retryable(error) || error.only_this || error.kind == ErrorKind::trust) {
+    if (is_retryable(error) || error.only_this || error.kind == ErrorKind::trust ||
+        error.kind == ErrorKind::key) {
         return true;
     }
     if ((error.kind != ErrorKind::http && error.kind != ErrorKind::stream) ||

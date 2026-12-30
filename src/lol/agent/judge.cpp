@@ -5,9 +5,12 @@
 #include "lol/agent/loop.hpp"
 #include "lol/prompt/render.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <format>
+#include <iterator>
+#include <utility>
 
 namespace lol::agent {
 
@@ -97,8 +100,18 @@ Judge::answer(std::string text, OnSwitch on_switch, bool ask_on) {
         req.broken_since = reply.error().broken_since;
         req.max_tokens = room_;
         models = {req.model};
+        auto others = std::move(reply.error().no_help);
         reply =
             co_await stream_through(provider_, req, sink, std::move(models), nullptr, on_switch);
+        if (!reply) { // who failed for good still did: a person may cure that (failure_of)
+            auto& told = reply.error().no_help;
+            std::erase_if(others, [&told](const provider::Error& other) {
+                return std::ranges::any_of(told, [&other](const provider::Error& it) {
+                    return it.provider == other.provider && it.model == other.model;
+                });
+            });
+            std::ranges::move(others, std::back_inserter(told));
+        }
     }
     if (!reply) {
         cuts_ = 0; // an outage: that one waits before it asks again

@@ -543,6 +543,7 @@ boost::asio::awaitable<std::expected<provider::Endpoint, provider::Error>> Model
         }
         if (!resolved) {
             auto e = unknown_provider(provider_name);
+            e.kind = provider::ErrorKind::key;
             // Without the provider's name: describe() puts Error::provider in front.
             const auto& [code, message, fix] = resolved.error();
             e.message = std::format("{}{}", message, fix.empty() ? "" : " (" + fix + ")");
@@ -1421,9 +1422,11 @@ ModelHub::ask(const ModelRef& ref,
         !route->router->is_no_help(route->router->targets().front())) {
         relay_.on_failover(*missed, route->router->targets().front()); // it is of use again
     }
-    if (!reply && missed && provider::is_retryable(*missed) &&
+    if (!reply && missed &&
+        (provider::is_retryable(*missed) || provider::fails_for_good(*missed)) &&
         provider::fails_for_good(reply.error())) {
-        // The first ref could not be reached, but may be back: who stood in ends nothing.
+        // The first ref could not be reached. It may be back, and who stood in ends nothing; or
+        // neither will, and the user hears of both.
         auto first = std::move(reply.error());
         missed->no_help = std::exchange(first.no_help, {});
         missed->no_help.insert(missed->no_help.begin(), std::move(first));

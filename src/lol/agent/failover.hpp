@@ -20,11 +20,11 @@ using OnSwitch =
 
 // Sends `request` to each of `models` in turn (none: to request.model alone) and returns the first
 // answer. The next model is asked only when the last failed the way a ref's fallback chain moves
-// on for: before any output a 429, 5xx, no connection, 401/403/404 or no credit
-// (provider::can_fail_over). Refused content stops an automatic list: only the `user_chain` leading
-// entries of `models` (a chain the user named) go on to their next model for that. Any other error
-// ends the call. Never one that has just failed at it, standing in for the model before it.
-// When nobody answers, the error is that of who may still, as in a ref's own chain
+// on for: before any output a 429, 5xx, no connection, 401/403/404, a key that cannot be read or no
+// credit (provider::can_fail_over). Refused content stops an automatic list: only the `user_chain`
+// leading entries of `models` (a chain the user named) go on to their next model for that. Any
+// other error ends the call. Never one that has just failed at it, standing in for the model before
+// it. When nobody answers, the error is that of who may still, as in a ref's own chain
 // (docs/idea/15 § 2): the first that broke on this very request (provider::Error::only_this: the
 // caller can change it, or ask on), else the last that may be back. Those that fail for good
 // (provider::fails_for_good: a key, no credit) are behind it, in Error::no_help; when all do, the

@@ -1,7 +1,6 @@
 #include "lol/app/provider_fix.hpp"
 
 #include "lol/config/env_profile.hpp"
-#include "lol/provider/endpoint.hpp"
 
 #include <format>
 #include <utility>
@@ -32,11 +31,6 @@ std::string change_url(const config::Provider& p) {
     }
     return std::format("export {}=…, or unset it",
                        anthropic ? "ANTHROPIC_BASE_URL" : "OPENAI_BASE_URL");
-}
-
-// A local server may have no key and plain http; anything else must be https.
-bool may_be_asked(const config::Provider& p) {
-    return provider::check_endpoint({.base_url = p.url}).has_value();
 }
 
 // No answer at all: the way there, before the url itself.
@@ -113,8 +107,8 @@ no_list(const config::Provider& provider, provider::Error error, const net::Prox
         out.look = fix;
     } else if (error.kind == provider::ErrorKind::transport) {
         see_to_network(out, provider, proxy);
-    } else if (error.kind == provider::ErrorKind::config && may_be_asked(provider)) {
-        out.key = true; // it could not be read: a variable that is not set, a command that failed
+    } else if (error.kind == provider::ErrorKind::key) {
+        out.key = true;
         out.look = provider.key.starts_with('!') ? "run its key command in a shell to see why" : "";
         out.change = change_key(provider);
     } else {

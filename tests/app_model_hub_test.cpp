@@ -1943,6 +1943,20 @@ TEST_CASE("hub: a certificate this machine rules out ends the call at once, on a
     CHECK(r.seen.events().empty());
 }
 
+TEST_CASE("hub: a key that cannot be read is told apart from a config that is wrong",
+          "[app][provider]") {
+    Rig r;
+    r.key = "$NOT_SET";
+    auto hub = r.hub(false);
+    const auto failed = ask(hub, "openrouter/z-ai/glm-5.3");
+    REQUIRE_FALSE(failed.has_value());
+    CHECK(failed.error().kind == provider::ErrorKind::key);
+    CHECK(provider::fails_for_good(failed.error()));
+    CHECK(provider::describe(failed.error()).contains("key $NOT_SET is not set"));
+    CHECK(r.net.requests.empty());
+    CHECK(ask(hub, "nobody/z-ai/glm-5.3").error().kind == provider::ErrorKind::config);
+}
+
 TEST_CASE("hub: a reply cut off is asked again, and said to be void", "[app][provider]") {
     Rig r;
     auto hub = r.hub(false);
@@ -2373,6 +2387,7 @@ struct FailoverRig {
         [](std::string_view) -> std::optional<std::string> { return {}; },
         [](std::string_view) -> std::expected<std::string, config::Error> { return "k"; }};
 
+    std::string dead_key = "literal-key";
     bool priced_only = false;
     std::chrono::milliseconds list_wait = std::chrono::minutes{1}; // a wait by accident shows
 
@@ -2384,7 +2399,7 @@ struct FailoverRig {
             {config::Provider{.name = dead_name,
                               .profile = std::move(dead_profile),
                               .url = std::string{kDead},
-                              .key = "literal-key"},
+                              .key = dead_key},
              config::Provider{
                  .name = "openrouter", .profile = "", .url = std::string{kBase}, .key = "k2"}},
             keys,
@@ -2422,6 +2437,20 @@ TEST_CASE("failover: without a fallback a dead host ends the call", "[app][provi
     REQUIRE_FALSE(reply.has_value());
     CHECK(reply.error().kind == provider::ErrorKind::transport);
     CHECK(r.failovers().empty());
+}
+
+TEST_CASE("failover: a first key that cannot be read is told though a fallback fails, too",
+          "[app][provider][failover]") {
+    // Failure first: the 404 was all that came back, and nobody can put that right.
+    FailoverRig r;
+    r.dead_key = "$NOT_SET";
+    auto hub = r.hub(kChain);
+    r.router.script.emplace_back(response(404, "no such model"));
+    const auto reply = ask(hub, "dead/z-ai/glm-5.3");
+    REQUIRE_FALSE(reply.has_value());
+    CHECK(reply.error().kind == provider::ErrorKind::key);
+    REQUIRE(reply.error().no_help.size() == 1);
+    CHECK(reply.error().no_help.front().status == 404);
 }
 
 TEST_CASE("hub: a provider entry the config changed is used at the next call, its fallbacks too",

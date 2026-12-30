@@ -165,12 +165,19 @@ TEST_CASE("e2e: a key without credit: what to do, and the command goes on with t
         return poor ? refuses(402, "billing_error", "Your credit balance is too low")(r)
                     : scripted(r);
     }};
-    const auto ran = first.run({"-m", "env.anthropic/claude-e2e-1", "-p", "hello"});
+    // Failure first: with --json stderr held the next command, and not a word of why.
+    const bool json = GENERATE(false, true);
+    std::vector<std::string> args{"-m", "env.anthropic/claude-e2e-1", "-p", "hello"};
+    if (json) {
+        args.emplace_back("--json");
+    }
+    const auto ran = first.run(args);
     INFO(show(ran));
     CHECK(ran.exit.code == 2);
     CHECK(ran.err.contains("Your credit balance is too low"));
-    CHECK(ran.err.contains("fix: add credit or a working key, or try another model: "
-                           "lol -p --resume=id:1 -m <model> (lol models)\n"));
+    CHECK(ran.err.contains(std::format("fix: add credit or a working key, or try another model: "
+                                       "lol -p --resume=id:1{} -m <model> (lol models)\n",
+                                       json ? " --json" : "")));
 
     const auto again = first.run({"-p", "--resume=id:1", "-m", "glm-e2e"});
     INFO(show(again));

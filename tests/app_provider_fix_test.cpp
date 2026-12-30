@@ -51,14 +51,14 @@ TEST_CASE("app: a refused key is fixed where it is set", "[app]") {
     named.key = "$WORK_KEY";
     CHECK(fix(named, http(401)) ==
           "export WORK_KEY=… (a key that works), or: lol connect https://llm.example/v1");
-    CHECK(fix(named, {.kind = ErrorKind::config, .message = "key $WORK_KEY is not set"}) ==
+    CHECK(fix(named, {.kind = ErrorKind::key, .message = "key $WORK_KEY is not set"}) ==
           "export WORK_KEY=… (a key that works), or: lol connect https://llm.example/v1");
     named.profile = "work"; // the command then says which one
     CHECK(fix(named, http(401)) ==
           "export WORK_KEY=… (a key that works), or: lol connect https://llm.example/v1 work");
     named.profile.clear();
     named.key = "!pass show work";
-    CHECK(fix(named, {.kind = ErrorKind::config, .message = "a `!command` key exited 1"}) ==
+    CHECK(fix(named, {.kind = ErrorKind::key, .message = "a `!command` key exited 1"}) ==
           "run its key command in a shell to see why, or: lol connect https://llm.example/v1");
     // A url can hold a password, or a key in its query.
     named.url = "https://me:hunter2@llm.example:443/?api-key=hunter3";

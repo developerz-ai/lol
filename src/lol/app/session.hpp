@@ -453,8 +453,9 @@ private:
     struct Work {
         std::string prompt;
         Unfinished run;
-        bool wake = false;  // run_wake(): never takes the place of an unfinished run
-        bool plain = false; // a plain line: no run, so nothing of it is left to go on with
+        bool wake = false;    // run_wake(): never takes the place of an unfinished run
+        bool plain = false;   // a plain line: no run, so nothing of it is left to go on with
+        bool goes_on = false; // `run` had stopped, and is taken up again
     };
 
     [[nodiscard]] Outcome run(Work work);

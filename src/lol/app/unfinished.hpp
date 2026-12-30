@@ -71,6 +71,12 @@ struct WorkState {
 // Text that does not parse is an empty state: the session still resumes as a conversation.
 [[nodiscard]] WorkState work_state_from(std::string_view json);
 
+// What the user types at an open run belongs to its goal: the judge reads that, and not the
+// conversation.
+void add_to_goal(Unfinished& run, std::string_view line);
+// The goal without what was added: as the conversation holds it.
+[[nodiscard]] std::string first_goal(const Unfinished& run);
+
 // What cut a plain line off.
 enum class CutOff : std::uint8_t {
     esc,

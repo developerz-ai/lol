@@ -46,6 +46,8 @@ struct Rig {
     CommandLog commands;
     PrLedger ledger;
     Goal goal;
+    std::string goes_on{};
+    Messages history_before{};
     std::function<std::string()> strongest{};
     std::function<std::vector<std::string>()> running{};
     std::function<bool()> user_waits{};
@@ -99,10 +101,11 @@ RunResult drive_rig(Rig& rig, std::string prompt) {
             auto services = r.services();
             services.now = r.now;
             Agent agent(ex2, spec, services);
+            CHECK(agent.restore(r.history_before));
             Judge judge(r.judge_model, "judge-model", std::string(kJudgePrompt));
             EvidenceCollector ev(r.shell, r.dir.path(), "abc123");
             ev.use_ledger(&r.ledger);
-            Judging judging{judge, ev, r.commands};
+            Judging judging{judge, ev, r.commands, r.goes_on};
             judging.judge_backoff = r.judge_backoff;
             judging.end_wait = 5ms;
             if (r.now) {
@@ -1159,8 +1162,7 @@ TEST_CASE("run: a strongest model that cannot be reached leaves what the run did
     INFO(result.report);
     CHECK(result.report.contains("Deferred: no progress after all 4 escalation rungs."));
     CHECK(result.report.contains("- once more on strong-model: provider error: 402"));
-    CHECK(result.cause == Failure::Cause::human); // paid for, the run goes on to that try
-    CHECK(result.why.starts_with("provider error: 402"));
+    CHECK(result.cause == Failure::Cause::other); // every rung was climbed: it is over
     CHECK(rig.models_after == std::vector<std::string>{"main-model"});
 }
 
@@ -1794,7 +1796,37 @@ TEST_CASE("run: a report stands though the round after it was stopped halfway", 
     const Messages history{
         user_message("fix it"), say(std::string(kReport)), user_message("Not done yet"), half};
     CHECK(report_before_stop(history, "fix it").text() == kReport);
-    CHECK_FALSE(report_before_stop(Messages{user_message("fix it"), say(std::string(kReport))},
-                                   "fix it")
-                    .kept()); // that run ended with it
+}
+
+TEST_CASE("run: one that goes on keeps what it had reported, another one does not",
+          "[agent][run]") {
+    // Failure first: "see above" was the report, and what the first one deferred was gone.
+    const bool goes_on = GENERATE(true, false);
+    CAPTURE(goes_on);
+    Rig rig{"fix it\nThe user added: go on"};
+    rig.goes_on = goes_on ? "fix it" : "";
+    rig.history_before = {user_message("fix it"),
+                          say("Done.\nChanged: a.cpp\nVerified: make test → 0\nDeferred: PDF")};
+    rig.model.push(say("All of it is in place, see above."));
+    rig.judge_model.push(say(verdict(true)));
+    const auto result = drive_rig(rig, "go on");
+    CHECK(result.status == RunResult::Status::met);
+    CHECK(result.report.contains("Deferred: PDF") == goes_on);
+    CHECK(result.report.contains("All of it is in place"));
+}
+
+TEST_CASE("run: an answer that no judge could weigh stands when the run goes on", "[agent][run]") {
+    Rig rig{"which port?"};
+    rig.model.push(say("The server listens on 8080."));
+    rig.judge_model.push(FakeProvider::Reply(std::unexpected(fake_error(401, "key revoked"))));
+    CHECK(drive_rig(rig, "which port?").cause == Failure::Cause::human);
+    CHECK(rig.goal.pins().gaps == std::vector<std::string>{std::string(kNoJudge)});
+
+    rig.goes_on = "which port?";
+    rig.history_before = rig.history_after;
+    rig.model.push(say("As I said."));
+    rig.judge_model.push(FakeProvider::Reply(std::unexpected(fake_error(401, "key revoked"))));
+    const auto again = drive_rig(rig, "go on");
+    CHECK(again.report.starts_with("The server listens on 8080.\n\nSince then:\nAs I said.\n"));
+    CHECK(rig.goal.pins().gaps.size() == 1); // told once
 }

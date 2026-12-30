@@ -786,6 +786,47 @@ TEST_CASE("judge: one that is down may be back, whatever the next one's key is",
     CHECK(verdict.error().message.contains("401"));
 }
 
+TEST_CASE("judge: in a list, what a person can put right counts wherever it stands",
+          "[agent][judge]") {
+    // Failure first: 401 then 404 kept the run, 404 then 401 ended it.
+    const auto [first, second] = GENERATE(
+        table<int, int>({{401, 404}, {404, 401}, {404, 402}, {500, 401}})); // 500: this one alone
+    CAPTURE(first, second);
+    FakeProvider model;
+    model.respond([&](const auto& req) -> FakeProvider::Reply {
+        auto error = fake_error(req.model == "judge-a" ? first : second, "no");
+        error.only_this = error.status == 500;
+        return std::unexpected(std::move(error));
+    });
+    const auto verdict = judged_by_two(model);
+    REQUIRE_FALSE(verdict);
+    CHECK(verdict.error().cause == Failure::Cause::human);
+    CHECK(verdict.error().message.contains(std::to_string(first)));
+    CHECK(verdict.error().message.contains(std::to_string(second)));
+}
+
+TEST_CASE("judge: a key that cannot be read is a person's to put right, and the next one is asked",
+          "[agent][judge]") {
+    // Failure first: five tries for a variable that is not set, then the run was over; and the
+    // second of the list, whose key works, was never asked.
+    const bool next_works = GENERATE(false, true);
+    CAPTURE(next_works);
+    FakeProvider model;
+    model.respond([&](const auto& req) -> FakeProvider::Reply {
+        if (next_works && req.model == "judge-b") {
+            return say(verdict_json(true));
+        }
+        return std::unexpected(lol::provider::Error{.kind = lol::provider::ErrorKind::key,
+                                                    .message = "key $SPARE is not set"});
+    });
+    const auto verdict = judged_by_two(model);
+    CHECK(verdict.has_value() == next_works);
+    if (!verdict) {
+        CHECK(verdict.error().cause == Failure::Cause::human);
+        CHECK(verdict.error().message.contains("key $SPARE is not set"));
+    }
+}
+
 TEST_CASE("run: a line the user typed mid-run reaches the judge, below the goal it wins over",
           "[agent][judge]") {
     Rig rig;

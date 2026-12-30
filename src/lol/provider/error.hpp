@@ -25,6 +25,7 @@ enum class ErrorKind : std::uint8_t {
     store,     // lol.db could not be read or written
     broken,    // no usable response, the same each time: bad URL, redirects, malformed, too large
     trust,     // this machine rules its certificate out, for as long as lol runs (net::Code::trust)
+    key,       // its key cannot be read: a variable that is not set, a command that failed
 };
 
 struct Error {
@@ -105,15 +106,16 @@ struct Error {
 // The same, after output had started: the reply is lost, and asking again can bring it whole.
 [[nodiscard]] bool is_cut_off(const Error& error);
 
-// The same call can work elsewhere: refused content, auth, payment, not-found, a certificate this
-// machine rules out, plus everything retryable; never what a gateway marked not retryable (the call
-// ends at once with its sentence). Before any output, but for refused content: what came of that
-// reply is void, and whoever asks the next model says so (EventSink::on_restart).
+// The same call can work elsewhere: refused content, auth, a key that cannot be read, payment,
+// not-found, a certificate this machine rules out, plus everything retryable; never what a gateway
+// marked not retryable (the call ends at once with its sentence). Before any output, but for
+// refused content: what came of that reply is void, and whoever asks the next model says so
+// (EventSink::on_restart).
 [[nodiscard]] bool can_fail_over(const Error& error);
 
-// The fault of that model's own account or name (401, 402, 403, 404) or of its host's certificate
-// (ErrorKind::trust), not of the request, and no wait cures it. Of one that stands in, it is no
-// reason to give up on who may be back.
+// The fault of that model's own account or name (401, 402, 403, 404, ErrorKind::key) or of its
+// host's certificate (ErrorKind::trust), not of the request, and no wait cures it. Of one that
+// stands in, it is no reason to give up on who may be back.
 [[nodiscard]] bool fails_for_good(const Error& error);
 
 // What a gateway that serves many accounts (multi-ai-router) says of its own refusal, in the

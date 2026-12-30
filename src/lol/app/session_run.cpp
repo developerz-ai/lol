@@ -706,8 +706,8 @@ Outcome Session::run_input(const std::string& line,
         auto prompt =
             resumed_ ? after_resume(*open, *said, lost_rules(*open)) : after_stop(*open, *said);
         // The judge reads the goal, not the conversation: what the user adds belongs to it.
-        open->goal += std::format("\nThe user added: {}", line);
-        return run({.prompt = std::move(prompt), .run = std::move(*open)});
+        add_to_goal(*open, line);
+        return run({.prompt = std::move(prompt), .run = std::move(*open), .goes_on = true});
     }
     if (invocation.kind == Kind::plain && launch_.run.headless) {
         invocation.kind = Kind::goal; // nobody is there to say "go on" (decision 027)
@@ -751,7 +751,9 @@ Outcome Session::continue_run() {
     if (auto refused = refuse_run()) {
         return std::move(*refused);
     }
-    return run({.prompt = after_resume(*open, {}, lost_rules(*open)), .run = std::move(*open)});
+    return run({.prompt = after_resume(*open, {}, lost_rules(*open)),
+                .run = std::move(*open),
+                .goes_on = true});
 }
 
 Outcome Session::run_wake() {
@@ -1274,6 +1276,7 @@ Outcome Session::run(Work work) {
            agent::Goal& g,
            agent::Observer& o,
            std::string prompt,
+           std::string goes_on,
            bool with_judge,
            RecordGate& record,
            const agent::EvidenceCollector::Start& from,
@@ -1294,6 +1297,7 @@ Outcome Session::run(Work work) {
                 .judge = *s.judge_,
                 .evidence = evidence,
                 .commands = s.commands_,
+                .goes_on = std::move(goes_on),
                 .running = [&s] { return s.background_work(); },
                 .user_waits = [&s] { return s.launch_.run.headless && s.inbox_->user_waits(); },
                 .loosened = std::move(loose),
@@ -1318,6 +1322,8 @@ Outcome Session::run(Work work) {
                                                           goal,
                                                           observer,
                                                           std::move(work.prompt),
+                                                          work.goes_on ? first_goal(work.run)
+                                                                       : std::string{},
                                                           judged,
                                                           tools,
                                                           started,
