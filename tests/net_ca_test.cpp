@@ -736,6 +736,25 @@ TEST_CASE("client: a CA nobody trusts is refused, and the fix says what helps he
           std::format("set SSL_CERT_FILE to the CA that signed it{}", lol::os::kOrTrustTheCa));
 }
 
+// Failure first: "set SSL_CERT_FILE" for a certificate of another name, which cures nothing and
+// leaves lol with that one CA for every host.
+TEST_CASE("client: a trusted CA's certificate for another host has no CA to blame",
+          "[net][client][tls][ca]") {
+    const ScopedEnv env = nothing_named();
+    const auto ca = TestCa::generate("DNS:elsewhere.example.com");
+    const TempDir dir;
+    const auto file = (dir.path() / "ca.pem").string();
+    std::ofstream(file) << ca.ca_pem;
+    const FakeServer server([](const Received&) { return ok(); }, &ca);
+    asio::io_context ioc;
+    HttpsClient client(ClientOptions{.ca_file = file, .trust_records = nullptr});
+    const auto res = run(ioc, client.request({.url = server.url()}));
+    REQUIRE_FALSE(res.has_value());
+    CHECK(res.error().code == Code::tls);
+    CHECK(res.error().message.contains("mismatch"));
+    CHECK(res.error().fix.empty());
+}
+
 // The one proof that a Mac says what the cases above make up. It changes the System keychain, so it
 // runs only where the machine is thrown away afterwards: CI's.
 TEST_CASE("client: the administrator of a Mac decides which CA counts",

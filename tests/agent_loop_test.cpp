@@ -3310,19 +3310,22 @@ TEST_CASE("loop: only an agent's own steps may take a longer reply, and a cut th
         cut.stop = lol::provider::StopReason::max_tokens;
         return cut;
     });
+    // The fake writes 10, as a model that was allowed more would, or one that stands in and has a
+    // lower limit than the one that was asked for.
+    const int most = GENERATE(5, 32'000);
     run_async([&](auto ex) {
-        return [](auto ex2, Rig& r) -> asio::awaitable<void> {
+        return [](auto ex2, Rig& r, int tokens) -> asio::awaitable<void> {
             auto spec = r.spec();
-            spec.max_tokens = 5; // the fake writes 10, as a model that was allowed more would
+            spec.max_tokens = tokens;
             Agent agent(ex2, std::move(spec), r.services());
             (void)co_await agent.run("go");
             CHECK_FALSE(agent.request_shape().long_reply); // what a summary is made of
-        }(ex, rig);
+        }(ex, rig, most);
     });
     CHECK(longer == std::vector<bool>{true, true});
     const auto told = all_text(rig.provider.requests().back().messages);
     CAPTURE(told);
-    CHECK(told.contains("(10 tokens)"));
+    CHECK(told.contains("after 10 tokens"));
 }
 
 TEST_CASE("loop: an agent whose next model has no key still changes what its own breaks on",

@@ -172,6 +172,19 @@ TEST_CASE("staffed model: a pick that is gone hands over to main for the session
     CHECK(rig.model.acting("r/cheap", "worker:c") == "r/main");
 }
 
+TEST_CASE("staffed model: a pick whose certificate is ruled out goes, and it is said what to do",
+          "[app][staff]") {
+    Rig rig; // Failure first: "does not work here (certificate)", and the cure nowhere, not in the
+             // log
+    rig.hub.push(FakeProvider::Reply(
+        std::unexpected(lol::provider::Error{.kind = lol::provider::ErrorKind::trust,
+                                             .message = "set to Never Trust",
+                                             .fix = "change that in Keychain Access"})));
+    CHECK(rig.ask("r/cheap", "worker:a").has_value());
+    CHECK(rig.notices == Refs{"r/cheap does not work here (set to Never Trust, fix: change that in "
+                              "Keychain Access): r/main takes over"});
+}
+
 TEST_CASE("staffed model: a pick's provider that is down is not waited for, main's is",
           "[app][staff]") {
     Rig rig;

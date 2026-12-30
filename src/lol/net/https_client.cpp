@@ -802,6 +802,22 @@ bool signed_by(const STACK_OF(X509) * chain,
     return false;
 }
 
+// Whether a CA that is trusted cures what was found: a date or a name stays wrong with any.
+bool lacks_ca(long verify) {
+    switch (verify) {
+    case X509_V_ERR_UNABLE_TO_GET_ISSUER_CERT:
+    case X509_V_ERR_UNABLE_TO_GET_ISSUER_CERT_LOCALLY:
+    case X509_V_ERR_UNABLE_TO_VERIFY_LEAF_SIGNATURE:
+    case X509_V_ERR_DEPTH_ZERO_SELF_SIGNED_CERT:
+    case X509_V_ERR_SELF_SIGNED_CERT_IN_CHAIN:
+    case X509_V_ERR_CERT_UNTRUSTED:
+    case X509_V_ERR_CERT_SIGNATURE_FAILURE: // one of that name is trusted, with another key
+        return true;
+    default:
+        return false;
+    }
+}
+
 Error denied_error(const std::string& host) {
     return make_error(Code::trust,
                       std::format("TLS certificate of {} rejected: a certificate in its chain is "
@@ -1456,12 +1472,14 @@ ClientCore::handshake(Connection& conn, const Url& url, ssl::context& trusted, C
         if (const long verify = SSL_get_verify_result(native); verify != X509_V_OK) {
             refused.reset(X509_chain_up_ref(SSL_get_peer_cert_chain(native)));
             const std::string_view or_else = options.trust_records ? os::kOrTrustTheCa : "";
-            co_return std::unexpected(
-                make_error(Code::tls,
-                           std::format("TLS certificate of {} rejected: {}",
-                                       url.host,
-                                       X509_verify_cert_error_string(verify)),
-                           std::format("set SSL_CERT_FILE to the CA that signed it{}", or_else)));
+            co_return std::unexpected(make_error(
+                Code::tls,
+                std::format("TLS certificate of {} rejected: {}",
+                            url.host,
+                            X509_verify_cert_error_string(verify)),
+                lacks_ca(verify)
+                    ? std::format("set SSL_CERT_FILE to the CA that signed it{}", or_else)
+                    : std::string{}));
         }
         co_return std::unexpected(
             to_error(ec, std::format("TLS handshake with {}", url.host), Code::tls));

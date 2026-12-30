@@ -196,6 +196,7 @@ TEST_CASE("e2e: CA certificates that cannot be loaded end a run at once, with wh
     CHECK(said != std::string::npos);
     CHECK(ran.err.find(todo, said + 1) == std::string::npos); // once
     CHECK_FALSE(ran.err.contains("working key"));
+    CHECK_FALSE(ran.err.contains("another model")); // they all need that CA
 }
 
 TEST_CASE("e2e: the first start says what to type, later ones do not", "[e2e]") {

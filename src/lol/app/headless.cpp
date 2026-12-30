@@ -764,10 +764,13 @@ int run_headless(const cli::Run& run,
             tell_stderr(std::format(
                 "lol: {}\n", for_fd(STDERR_FILENO, (*session)->scrubber().scrub(outcome.report))));
             // The run is kept, so the same command goes on with it once this is put right.
-            const bool account = !outcome.blocked.empty() && !outcome.restart;
-            tell_stderr(std::format("fix: {}try another model: {} -m <model> (lol models)\n",
-                                    account ? "add credit or a working key, or " : "",
-                                    next.empty() ? "lol -p" : next));
+            const auto again = next.empty() ? std::string{"lol -p"} : next;
+            tell_stderr(
+                outcome.restart
+                    ? std::format("fix: put that right, then: {}\n", again)
+                    : std::format("fix: {}try another model: {} -m <model> (lol models)\n",
+                                  outcome.blocked.empty() ? "" : "add credit or a working key, or ",
+                                  again));
         } else {
             const auto report =
                 for_fd(STDOUT_FILENO, (*session)->scrubber().scrub(outcome.report)) + "\n";

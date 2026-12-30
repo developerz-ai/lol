@@ -714,7 +714,7 @@ void ReplDesk::say_end(const Job& job, const Outcome& outcome) {
     // What net said of a certificate holds until lol starts again.
     const std::string refused_fix =
         outcome.restart
-            ? "fix: put that right and start lol again (lol -c goes on), or /model for another one"
+            ? "fix: put that right and start lol again: lol -c goes on"
             : "fix: add credit or a working key, or /model for another one; then: go on";
     if (outcome.exit != Exit::done && report.tokens == 0 && report.changed.empty()) {
         // Nothing ran, so there is nothing to report but why. A run that is over has said it.

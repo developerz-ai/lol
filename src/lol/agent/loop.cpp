@@ -1085,11 +1085,12 @@ asio::awaitable<CallOutcome> Agent::run_one(const provider::ToolCall& call, std:
     const auto cut = [&] {
         return error_result(
             call.id,
-            std::format("your reply was cut inside this call, at the output limit ({} tokens) or "
-                        "because it ran on in blanks: nothing ran. Send the call again; if it was "
-                        "long, in smaller pieces (write part of the file, then add the rest with "
-                        "edits).",
-                        cut_at_));
+            std::format(
+                "your reply was cut inside this call after {} tokens, at the output limit "
+                "or because it ran on in blanks: nothing ran. Send the call again; if it was "
+                "long, in smaller pieces (write part of the file, then add the rest with "
+                "edits).",
+                cut_at_));
     };
     // Inside its arguments, or before they began: then it is the reply's last part, and a tool that
     // requires none would run without those it was meant to have.
@@ -1925,8 +1926,10 @@ asio::awaitable<TurnEnd> Agent::take_turns(Report& report) {
             settling_ = false;
         }
 
-        // What was asked for, or more where the model could write a longer reply.
-        const auto written = std::max(req.max_tokens, history_.back().usage.out);
+        // The limit of whoever answered may be another than the one that was asked for: longer
+        // where the level allows it, shorter for one that stands in.
+        const auto out = history_.back().usage.out;
+        const auto written = out > 0 ? out : req.max_tokens;
         cut_at_ = history_.back().stop == provider::StopReason::max_tokens ? written : 0;
         std::vector<provider::ToolCall> calls;
         for (const auto* c : tool_calls_of(history_.back())) {
