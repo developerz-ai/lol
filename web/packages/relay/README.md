@@ -83,7 +83,7 @@ When a certificate is refused, `relay join` says why instead of printing a link,
 | Volume | `/data`. The relay does not chown: `fsGroup: 10001` |
 | Security | uid and gid 10001, read-only root, all capabilities dropped, no privilege escalation, as `relay.sh` starts it too. It writes `/data` and `/tmp` (an `emptyDir`) |
 | Probes | live `/healthz`, ready `/readyz` (503 from `SIGTERM` on). Neither waits for the hub |
-| Stop | at most 5 s; a grace period of 15 s is plenty. What runs on the servers goes on |
+| Stop | at most 8 s, most of it only while somebody is leaving; a grace period of 15 s is plenty. What runs on the servers goes on |
 | Secrets | `RELAY_PASSWORD` and `RELAY_SECRET` from a secret, as value or `_FILE` |
 | Proxy | WebSockets on `/ws`, no response buffering. Uploads are requests of 1 MB each. `X-Forwarded-For` set by the proxy, with the client's own address (in Kubernetes: `externalTrafficPolicy: Local`, or the PROXY protocol) |
 | Goes out to | SSH on any port, https to the hub and to the providers members name, DNS |

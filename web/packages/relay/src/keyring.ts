@@ -194,17 +194,20 @@ export class Keyring {
 
   /**
    * The member goes: every key the relay made is taken off these. They are no member's any more, so
-   * nothing is handed over there. Returns those that may have a key still.
+   * nothing is handed over there. Returns those that may have a key still. One that has none goes
+   * from `from` and is closed at once: it would go on to sign in while the others take their time.
    */
-  async takeOff(from: readonly (readonly [string, BoxHost])[]): Promise<readonly KeptKeys[]> {
+  async takeOff(from: Map<string, BoxHost>): Promise<readonly KeptKeys[]> {
     const { publicKey, source } = this.key;
-    const all = from.map(([id, host]) => {
+    const all = [...from].map(([id, host]) => {
       // Not the member's own: it may have been there before, as their only way in.
       const made = [...(this.before.get(id) ?? []), ...(source === 'made' ? [publicKey] : [])];
+      if (made.length === 0) from.delete(id);
       return { host, keys: new Set(made) };
     });
     await inTime(
       all.map(async ({ host, keys }) => {
+        if (keys.size === 0) await host.close();
         for (const each of keys) {
           try {
             await host.distrust(each, { leaving: true });

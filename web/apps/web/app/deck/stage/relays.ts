@@ -1,5 +1,5 @@
 // The relays of a fake deck: a signal, and what a real relay does to them when it is asked.
-import type { Box, Call, Input, Output, Provider } from '@web/protocol';
+import type { Box, Call, Input, KeptKeys, Output, Provider } from '@web/protocol';
 import { createSignal } from 'solid-js';
 import type { Deck, RelayLink } from '../store/types';
 import { box, type Change, type SceneRelay } from './scene';
@@ -12,7 +12,10 @@ export type Answer<C extends Call> = (
 export type Answers = { [C in Call]?: Answer<C> };
 
 export interface FakeRelays {
-  readonly deck: Pick<Deck, 'relays' | 'relayOf' | 'join' | 'rename' | 'leave'>;
+  readonly deck: Pick<
+    Deck,
+    'relays' | 'relayOf' | 'join' | 'rename' | 'leave' | 'keysLeft' | 'keysSeen'
+  >;
   readonly answers: Answers;
   set(id: string, next: Change<SceneRelay>): void;
 }
@@ -32,6 +35,7 @@ export const fakeRelays = (parts: {
   readonly setBoxes: (change: (all: readonly Box[]) => readonly Box[]) => void;
 }): FakeRelays => {
   const [relays, setRelays] = createSignal<readonly SceneRelay[]>(parts.relays);
+  const [keysLeft, setKeysLeft] = createSignal<readonly KeptKeys[]>([]);
   const links = new Map<string, RelayLink>();
   const find = (id: string): SceneRelay | undefined => relays().find((relay) => relay.id === id);
   const idOf = (at: string): string => at.split('/')[0] ?? '';
@@ -116,12 +120,14 @@ export const fakeRelays = (parts: {
         return linkOf(id) as RelayLink;
       },
       rename: async (id, name) => set(id, { name }),
-      leave: async (id, kept) => {
-        const { keeps } = find(id) ?? {};
+      leave: async (id) => {
+        const { keeps = [] } = find(id) ?? {};
         setRelays((all) => all.filter((relay) => relay.id !== id));
         parts.setBoxes((all) => all.filter((each) => idOf(each.id) !== id));
-        if (keeps !== undefined) kept(keeps);
+        setKeysLeft((all) => [...all, ...keeps]);
       },
+      keysLeft,
+      keysSeen: () => void setKeysLeft([]),
     },
     answers: {
       'box.add': ({ host, port, user, name }, at) => {

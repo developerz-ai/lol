@@ -169,7 +169,7 @@ export const fakeDeck = (scene: Scene): Stage => {
       return relays.deck.join(input);
     },
     rename: (id, name) => hub('rename', id, name, () => relays.deck.rename(id, name)),
-    leave: (id, kept) => hub('leave', id, undefined, () => relays.deck.leave(id, kept)),
+    leave: (id) => hub('leave', id, undefined, () => relays.deck.leave(id)),
     forget: () => undefined,
     distrust: () => void asked.push({ at: '', name: 'distrust', input: undefined }),
     boxIds: () =>

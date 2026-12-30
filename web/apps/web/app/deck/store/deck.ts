@@ -1,6 +1,6 @@
 // The deck's one store: all relays behind one interface (`types.ts`).
 
-import type { Box, Me, Problem, Sample, Session, Vitals } from '@web/protocol';
+import type { Box, KeptKeys, Me, Problem, Sample, Session, Vitals } from '@web/protocol';
 import { createMemo, createRoot } from 'solid-js';
 import { needsYou } from '../parts/state';
 import type { Host } from './browser';
@@ -51,6 +51,7 @@ export const createDeck = (input: DeckInput): Deck & { stop(): void } =>
     const me = createCell<Me | undefined>(undefined);
     const ready = createCell(false);
     const relays = createCell<readonly Relay[]>([]);
+    const keysLeft = createCell<readonly KeptKeys[]>([]);
     const now = createCell(host.now());
     let all: readonly Relay[] = [];
     let who: Me | undefined;
@@ -375,16 +376,16 @@ export const createDeck = (input: DeckInput): Deck & { stop(): void } =>
         setAll([...all]);
         keep();
       },
-      leave: async (id, kept) => {
+      leave: async (id) => {
         const { connection } = sure(id);
         // One that is gone for good can still be taken off the list.
         const servers = connection.online ? await connection.call('leave', {}) : null;
-        try {
-          await drop(id);
-        } finally {
-          if (servers?.length) kept(servers);
-        }
+        // Before the hub is asked, which may take its time or fail.
+        if (servers?.length) keysLeft.write([...keysLeft.read(), ...servers]);
+        await drop(id);
       },
+      keysLeft: keysLeft.read,
+      keysSeen: () => keysLeft.write([]),
       boxIds,
       box: (id) => tables.boxes.get(id),
       vitals: (id) => tables.vitals.get(id),

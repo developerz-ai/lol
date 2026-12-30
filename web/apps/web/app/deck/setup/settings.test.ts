@@ -283,6 +283,14 @@ describeStage(
       await it.settle();
       await it.pick(`More for ${home()?.name}`, 'Leave relay');
       expect(it.text('dialog')).toContain('It does not answer now');
+      // Its answer to a goodbye was lost: that is done all the same, and nothing waits there.
+      const why = { code: 'not_member', message: 'Enter its password.' } as const;
+      it.stage().setRelay('home', { state: 'refused', why });
+      await it.settle();
+      expect(it.text('dialog')).toContain('does not know you');
+      expect(it.text('dialog')).not.toContain('stay stored');
+      expect(it.text('dialog')).toContain('ends in lol-relay or lol');
+      it.stage().setRelay('home', { state: 'lost', why: undefined });
       await it.press('Keep');
       it.stage().setRelay('home', { state: 'online' });
       const { refuse, refuseTo } = it.stage();
@@ -318,7 +326,10 @@ describeStage(
       await it.pick(`More for ${relay?.name}`, 'Leave relay');
       expect(it.text('dialog')).toContain('takes its key off your servers');
       await it.press('Leave relay');
-      await it.until(() => it.text('dialog').includes('A key is left'));
+      await it.until(() => it.text('dialog').includes('A key may be left'));
+      // Another page does not take it away; without a relay that is the one with the first steps.
+      it.stage().nav.go({ at: 'fleet' });
+      await it.arrives({ at: 'setup' });
       const said = it.text('dialog');
       expect(said).toContain('The relay could not take its key off box-1 and box-4.');
       expect(said.split('ssh-ed25519 AAAAone')).toHaveLength(2);

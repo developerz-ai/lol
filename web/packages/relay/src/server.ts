@@ -109,11 +109,19 @@ export const startRelay = (options: RelayOptions): Relay => {
   const invited = new Set(store.invited());
   const memberOf = (uid: string) => (invited.has(uid) ? undefined : members.get(uid));
 
+  /** Whose keys are still being taken off their servers. */
+  const goodbyes = new Set<Promise<unknown>>();
   /** For good: the rows are deleted already. */
-  const end = (member: Member, reason: string, asks?: Page): Promise<readonly KeptKeys[]> => {
+  const end = async (member: Member, reason: string, asks?: Page): Promise<readonly KeptKeys[]> => {
     members.delete(member.me.uid);
     invited.delete(member.me.uid);
-    return member.leave(CLOSE_LEFT, reason, asks);
+    const goodbye = member.leave(CLOSE_LEFT, reason, asks);
+    goodbyes.add(goodbye);
+    try {
+      return await goodbye;
+    } finally {
+      goodbyes.delete(goodbye);
+    }
   };
 
   const parts: ConnectionParts = {
@@ -146,7 +154,8 @@ export const startRelay = (options: RelayOptions): Relay => {
       store.rename(me);
       member.me = me;
     },
-    leave(member, page) {
+    async leave(member, page) {
+      if (stopping) throw refuse('offline', 'The relay is restarting.');
       store.leave(member.me.uid);
       log(`${member.me.login} left`);
       return end(member, 'left', page);
@@ -334,6 +343,9 @@ export const startRelay = (options: RelayOptions): Relay => {
       ended.abort();
       setups?.stop();
       for (const timer of timers) clearInterval(timer);
+      await Promise.allSettled(goodbyes);
+      // why: a turn for the answer: whoever left hears where a key stays before their page closes.
+      await Bun.sleep(0);
       for (const connection of [...connections]) connection.close(1001, 'the relay restarts');
       await Promise.all([...members.values()].map((member) => member.close(1001, 'restart')));
       members.clear();

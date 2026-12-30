@@ -57,6 +57,7 @@ const Settings = part(loadSetup, 'Settings');
 const FirstSteps = part(loadSetup, 'FirstSteps');
 const Join = part(loadSetup, 'Join');
 const AddBox = part(loadSetup, 'AddBox');
+const KeysLeft = part(loadSetup, 'KeysLeft');
 const Switcher = part(() => import('./nav/switcher'), 'Switcher');
 const FilesWindow = part(() => import('./files/files-window'), 'FilesWindow');
 const KeySheet = part(() => import('./nav/key-sheet'), 'KeySheet');
@@ -117,6 +118,7 @@ function Terminals(props: { readonly children: JSX.Element }): JSX.Element {
 }
 
 function Frame(): JSX.Element {
+  const deck = useDeck();
   const nav = useNav();
   const side = useSide();
   const onSession = (): boolean => nav.place().at === 'session';
@@ -145,6 +147,13 @@ function Frame(): JSX.Element {
       <Errored fallback={(error, reset) => <Unopened error={error()} again={reset} />}>
         <Sheets />
       </Errored>
+      <Apart>
+        <Show when={deck.keysLeft().length > 0}>
+          <Loading>
+            <KeysLeft />
+          </Loading>
+        </Show>
+      </Apart>
       <Apart>
         <Shortcuts />
       </Apart>

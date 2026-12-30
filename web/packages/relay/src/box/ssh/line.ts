@@ -111,9 +111,7 @@ export class Line {
   #still: ReturnType<typeof setInterval> | undefined;
   #tries = 0;
   #since = 0;
-  /** Whether a key of ours may be there: one of us was in once, or a person was told to put it there. */
-  #known = false;
-  /** Rises with every `open`, `reconnect` and `close`: what an older one still does is dropped. */
+  /** Rises with every `open`, `close` and `last`: what an older one still does is dropped. */
   #turn = 0;
   readonly #leashed = new Set<ClientChannel>();
   #expected = false;
@@ -134,7 +132,6 @@ export class Line {
 
   /** Connects, now; drops the connection there was. With something given it is one attempt. */
   open(given: OpenWith = {}): void {
-    this.#known ||= this.#target.pinned() !== null;
     this.#drop();
     this.#tries = 0;
     void this.#connect(this.#turn, given);
@@ -159,10 +156,15 @@ export class Line {
     this.#again(this.#turn);
   }
 
-  #drop(): void {
+  /** Whatever is on its way to sign in comes to nothing, and nothing tries again. */
+  #halt(): void {
     this.#turn += 1;
     clearTimeout(this.#retry);
     this.#hurry = null;
+  }
+
+  #drop(): void {
+    this.#halt();
     clearInterval(this.#still);
     const trunks = this.#trunks;
     this.#trunks = [];
@@ -230,7 +232,6 @@ export class Line {
       if (accepted !== undefined) this.#target.pin(accepted);
       // A person waits for this one: they try again, not we.
       const ends = refused || given.password !== undefined || given.accept !== undefined;
-      if (why.code === 'refused_key') this.#known = true;
       if (why.code === 'cut') this.#tries = Math.max(this.#tries, CUT_TRIES);
       this.#events.down(why, ends);
       if (!ends && turn === this.#turn) this.#again(turn, AWAY.has(why.code));
@@ -238,7 +239,6 @@ export class Line {
     }
     const { hostKey, by } = dialed.opened;
     this.#target.pin(hostKey);
-    this.#known = true;
     this.#since = performance.now();
     this.#hold(dialed.opened, turn, true);
     this.#still = setInterval(() => {
@@ -334,16 +334,14 @@ export class Line {
   }
 
   /**
-   * The last that is asked of the connection there is: nothing signs in for it, as the keys may be
-   * deleted by now, and what else runs or is about to is cut off. It has a place, however many
-   * channels are open: fewer are used than sshd allows. `null` for a server that is away and never
-   * let anybody in: there is nothing of ours.
+   * The last that is asked of the connection there is: nothing signs in for it or after it, as the
+   * keys may be deleted by now, and what else runs or is about to is cut off. It has a place,
+   * however many channels are open: fewer are used than sshd allows.
    */
-  async last(script: string, args: readonly string[]): Promise<Ran | null> {
+  async last(script: string, args: readonly string[]): Promise<Ran> {
+    this.#halt();
     const [trunk] = this.#trunks;
-    if (trunk === undefined && !this.#known) return null;
     if (trunk === undefined) throw OFFLINE();
-    this.#turn += 1;
     for (const cut of [...this.#running]) cut();
     return this.#run(
       script,

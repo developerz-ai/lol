@@ -5,5 +5,6 @@ export { EditBox } from '../box/edit-box';
 export { AddBox } from './add-box';
 export { FirstSteps } from './first-steps';
 export { Join } from './join';
+export { KeysLeft } from './keys-left';
 export { LetIn } from './let-in';
 export { Settings } from './settings';

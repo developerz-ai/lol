@@ -334,7 +334,7 @@ export class Member {
 
   private async takeKeys(code: number, why: string, asks?: Page): Promise<readonly KeptKeys[]> {
     this.pages.close(code, why, asks);
-    const hosts = [...this.hosts];
+    const hosts = new Map(this.hosts);
     this.hosts.clear(); // nothing is handed over from here on
     const kept = await this.keyring.takeOff(hosts);
     if (kept.length > 0) {
@@ -346,11 +346,11 @@ export class Member {
   }
 
   /** `why` tells the pages; the boxes and what runs on them stay as they are. */
-  async close(code: number, why: string, hosts = [...this.hosts], asks?: Page): Promise<void> {
+  async close(code: number, why: string, hosts = new Map(this.hosts), asks?: Page): Promise<void> {
     this.pages.close(code, why, asks);
     this.providers.close();
     this.parts.uploads.endMember(this.me.uid);
     this.hosts.clear();
-    await Promise.allSettled(hosts.map(([, host]) => host.close()));
+    await Promise.allSettled([...hosts.values()].map((host) => host.close()));
   }
 }

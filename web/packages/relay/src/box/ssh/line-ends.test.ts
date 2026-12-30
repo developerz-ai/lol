@@ -79,6 +79,27 @@ test('the last word gets through with every place taken, and what still ran is c
   expect([await sshd.read('ran'), await sshd.read('alone')]).toEqual([null, null]);
   box.line.close();
   await expect(box.line.last('true', [])).rejects.toThrow('not connected');
-  using never = testLine(sshd);
-  expect(await never.line.last('true', [])).toBeNull();
+});
+
+test('the last word to one that is not connected ends what is on its way there, and the next try', async () => {
+  await using sshd = await startSshd();
+  await using front = await frontOf(sshd);
+  using signing = testLine(front.sshd);
+  front.hold(true);
+  signing.line.open();
+  while (sshd.connections() === 0) await Bun.sleep(1);
+  await expect(signing.line.last('true', [])).rejects.toThrow('not connected');
+  front.hold(false);
+  while (sshd.connections() > 0 && signing.told.length === 0) await Bun.sleep(1);
+  expect(signing.told).toEqual([]);
+
+  await sshd.listen(false);
+  sshd.logins.splice(0);
+  using waiting = testLine(sshd, { pauses: [0.05] });
+  waiting.line.open();
+  await waiting.next();
+  await expect(waiting.line.last('true', [])).rejects.toThrow('not connected');
+  await sshd.listen(true);
+  await Bun.sleep(200);
+  expect([waiting.told.length, sshd.logins]).toEqual([1, []]);
 });
