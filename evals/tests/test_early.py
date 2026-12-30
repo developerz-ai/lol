@@ -313,6 +313,15 @@ class TestBudget(unittest.TestCase):
         self.assertEqual(caps, [0.6, 0.6])
         self.assertEqual(self.spends(), [0.4, 0.1])
 
+    def test_the_month_gives_a_run_its_share_and_the_spend_names_its_file(self):
+        with self.ledger.open("a") as f:
+            f.write(json.dumps({"t": "allocate", "pool": "month", "usd": 10, "per_run": 2}) + "\n")
+        with unittest.mock.patch.object(early.harness.budget, "month", lambda: "2027-01"):
+            code, caps = self.main(lambda n: {"cost_usd": 0.05, "void": False}, "--budget", "month")
+        self.assertEqual((code, caps), (0, [2.0, 2.0]))
+        spend = early.harness.budget.read()[-1]
+        self.assertEqual((spend["pool"], spend["usd"], spend["run"]), ("2027-01", 0.1, "tries.jsonl"))
+
     def test_without_a_budget_the_cap_is_required(self):
         with self.assertRaisesRegex(SystemExit, "--max-cost or --budget"):
             self.main(lambda n: {"cost_usd": 0.0, "void": False})

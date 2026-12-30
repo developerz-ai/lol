@@ -8,7 +8,8 @@ Usage (through evals/run.sh):
                                 [--forge-owner OWNER] [--out FILE]
   evals/run.sh run --dry-run [--tasks a,b|@file]
   evals/run.sh report <results.jsonl>... [--out FILE]
-  evals/run.sh budget                       what each eval pool has left (evals/budget.py)
+  evals/run.sh budget                       this month's cost and what each eval pool has left
+                                            (evals/budget.py)
 
 A task (evals/tasks/<id>/task.json) names a public repo by URL and two commits: `base`, the
 state the agent starts from, and `gold`, the upstream commit that did the work. The runner
@@ -73,6 +74,7 @@ run needs --billing openrouter, which reads the paying key instead, and stops wh
 fails. A crashed or timed-out attempt is still charged. --budget POOL takes the cap from the eval
 budget ledger (evals/results/budget.jsonl): what the pool has left, or --max-cost when lower; a
 spent pool refuses the run, and the run's measured spend is appended to the ledger at its end.
+`--budget month` is this month's pool, for a run no plan set money aside for (evals/budget.py).
 
 Isolation: setup and checker commands get an allowlisted environment, no credentials (they run
 upstream and agent-written code). Each run works in its own dir outside this repo, with a
@@ -1874,9 +1876,7 @@ def main(argv: list[str]) -> int:
     r.add_argument("--k", type=int, default=1)
     r.add_argument("--model")
     r.add_argument("--max-cost", type=float)
-    r.add_argument("--budget", metavar="POOL",
-                   help="take the cap from this pool of evals/results/budget.jsonl (what is left, or "
-                        "--max-cost when lower) and record the run's spend there")
+    budget.add_option(r)
     r.add_argument("--forge-owner", help="GitHub account or org for big tasks' scratch repos")
     r.add_argument("--billing", choices=("openrouter", "ledger"),
                    help="also read lol's spend from here: its OpenRouter key's total, or lol's own "
@@ -1889,7 +1889,7 @@ def main(argv: list[str]) -> int:
     p = sub.add_parser("report", help="render result JSONL files as the markdown table")
     p.add_argument("results", nargs="+")
     p.add_argument("--out")
-    sub.add_parser("budget", help="what each eval budget pool has left")
+    sub.add_parser("budget", help="this month's cost and what each eval budget pool has left")
     args = ap.parse_args(argv)
 
     try:
@@ -1940,11 +1940,8 @@ def main(argv: list[str]) -> int:
             forge = Forge(args.forge_owner) if big else None
             if not os.environ.get(PROVIDER_KEY):
                 raise EvalError(f"{PROVIDER_KEY} is not set: it is the one key both agents get")
-            cap = args.max_cost
-            if args.budget is not None:
-                stack.enter_context(budget.hold())  # released after record_spend, pushed below
-                cap = budget.check(args.budget, args.max_cost)
-                print(f"budget {args.budget}: this run may spend ${cap:.4f}", flush=True)
+            # The ledger is released after record_spend, pushed below.
+            cap = stack.enter_context(budget.capped(args.budget, args.max_cost))
             home = make_home(work)
             agent = make_agent(args.agent, args.model, home)
             spend = Spend(cap, args.billing, home)
@@ -1978,11 +1975,7 @@ def record_spend(pool: str, spend: Spend, out: Path) -> None:
         usd, note = spend.spent(), ""
     except SpendCapError as e:
         usd, note = None, str(e)
-    try:
-        run = str(out.resolve().relative_to(ROOT))
-    except ValueError:
-        run = out.name  # outside the repo: a path of this machine says nothing in the ledger
-    row = budget.record(pool, usd, run, note=note)
+    row = budget.record(pool, usd, budget.proof(out), note=note)
     spent = "an unknown amount: the pool refuses runs until it is written in" if usd is None \
         else f"${row['usd']:.4f}"
     print(f"budget {pool}: this run spent {spent}", flush=True)

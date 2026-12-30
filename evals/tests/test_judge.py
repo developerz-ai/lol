@@ -1091,6 +1091,78 @@ class UsageTest(unittest.TestCase):
         self.assertIn("passed the cap", err)
         self.assertIn("judged right 1/1", out.getvalue())
 
+    def budgeted(self, reply: dict, *argv, spent=0.0, in_flight=0.0, after=None):
+        """A paid run on the month's pool, with one judge call that gets `reply` and one of
+        `in_flight` dollars that outlives the suite: its exit code, what it printed, and the
+        ledger's rows of the run."""
+        fix = next(c for c in judge.CASES if c.name == "fix")
+
+        def run_all(lol, cases, answer, k, jobs, stop):
+            answer(fix, {"messages": []})
+            if in_flight:
+                stop.__self__.hold(in_flight)
+            if after:
+                raise after
+            return [judge.Result(fix, "met", [], False)]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ledger = Path(tmp) / "budget.jsonl"
+            ledger.write_text(
+                json.dumps({"t": "allocate", "pool": "month", "usd": 10, "per_run": 2}) + "\n"
+                + json.dumps({"t": "spend", "pool": "2027-01", "usd": spent, "run": "r1"}) + "\n")
+            out = io.StringIO()
+            with (mock.patch.object(judge.budget, "LEDGER", ledger),
+                  mock.patch.object(judge.budget, "month", lambda: "2027-01"),
+                  mock.patch.object(judge, "run_all", run_all),
+                  mock.patch.object(judge, "fetch_prices", return_value=PRICE),
+                  mock.patch.object(judge.OPENER, "open", return_value=sse_lines(reply)) as called,
+                  contextlib.redirect_stdout(out)):
+                argv = [a.replace("TMP", tmp) for a in argv]
+                try:
+                    code, err = self.run_main("--lol", "/bin/true", "--budget", "month", *argv,
+                                              env={"OPENROUTER_API_KEY": "k"})
+                except RuntimeError as e:
+                    code, err = None, str(e)
+            self.calls = called.call_count
+            return code, out.getvalue() + err, judge.budget.read(ledger)[2:]
+
+    def test_a_budgeted_run_is_capped_by_the_pool_and_records_its_spend(self):
+        reply = {"choices": [], "usage": {"cost": 0.001}}
+        code, said, rows = self.budgeted(reply, "--max-cost", "5", "--out", "TMP/r.jsonl")
+        self.assertEqual(code, 0, said)
+        self.assertIn("cost $0.0010 of $2.00", said)
+        self.assertEqual([(r["pool"], r["usd"], r["run"], r.get("note")) for r in rows],
+                         [("2027-01", 0.001, "r.jsonl", None)])
+
+    def test_a_call_of_unknown_cost_is_recorded_at_the_most_it_can_have_cost(self):
+        code, said, rows = self.budgeted({"choices": []}, "--out", "TMP/r.jsonl")
+        self.assertEqual(code, 0, said)
+        self.assertGreater(rows[0]["usd"], 0)
+        self.assertIn("at most", rows[0]["note"])
+
+    def test_a_call_still_in_flight_is_recorded_at_the_most_it_can_cost(self):
+        # The provider's threads are not waited for: lol was killed, and its judge still answers.
+        _, _, rows = self.budgeted({"choices": [], "usage": {"cost": 0.001}}, "--out", "TMP/r.jsonl",
+                                   in_flight=0.5)
+        self.assertEqual(rows[0]["usd"], 0.501)
+        self.assertIn("at most", rows[0]["note"])
+
+    def test_a_run_that_raises_still_records_what_it_spent(self):
+        _, said, rows = self.budgeted({"choices": [], "usage": {"cost": 0.001}}, "--out", "TMP/r.jsonl",
+                                      after=RuntimeError("the suite broke"))
+        self.assertIn("the suite broke", said)
+        self.assertEqual([r["usd"] for r in rows], [0.001])
+
+    def test_a_spent_month_refuses_before_any_call(self):
+        code, said, rows = self.budgeted({"choices": []}, "--out", "TMP/r.jsonl", spent=10.0)
+        self.assertEqual((code, self.calls, rows), (64, 0, []))
+        self.assertIn("is spent", said)
+
+    def test_a_budgeted_run_names_the_file_that_proves_its_spend(self):
+        code, said, rows = self.budgeted({"choices": []})
+        self.assertEqual((code, self.calls, rows), (64, 0, []))
+        self.assertIn("--out", said)
+
     def test_a_red_dry_run_names_the_case_and_why(self):
         # Seen: red in CI, and no line of the log said which case.
         said = judge.Result(judge.CASES[0], "not_met", ["nobody read it"], False)

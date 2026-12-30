@@ -5,6 +5,7 @@ and `gh` binaries; no network, no model.
 Run: python3 -m unittest discover -s evals/tests
 """
 
+import argparse
 import contextlib
 import io
 import json
@@ -187,9 +188,16 @@ class TestBudget(Base):
         patch.start()
         self.addCleanup(patch.stop)
 
-    def allocate(self, pool="m7", usd=2.0):
+    def allocate(self, pool="m7", usd=2.0, **more):
         with self.ledger.open("a") as f:
-            f.write(json.dumps({"t": "allocate", "pool": pool, "usd": usd}) + "\n")
+            f.write(json.dumps({"t": "allocate", "pool": pool, "usd": usd, **more}) + "\n")
+
+    def allocate_months(self, now="2027-01"):
+        """The weekly brief's cap, $10 a month and $2 a run, and the month it is now."""
+        self.allocate("month", 10.0, per_run=2.0)
+        patch = mock.patch.object(budget, "month", lambda: now)
+        patch.start()
+        self.addCleanup(patch.stop)
 
     def test_a_second_paid_run_refuses_while_one_holds_the_ledger(self):
         self.allocate(usd=5.0)
@@ -218,9 +226,12 @@ class TestBudget(Base):
 
     def test_a_malformed_ledger_refuses(self):
         for line in ("not json", '{"t": "spend", "pool": "m7", "usd": -1}',
-                     '{"t": "allocate", "pool": "m7", "usd": null}', '{"t": "gift", "pool": "m7"}'):
+                     '{"t": "allocate", "pool": "m7", "usd": null}', '{"t": "gift", "pool": "m7"}',
+                     '{"t": "allocate", "pool": "m7", "usd": 9, "per_run": "2"}',
+                     # Counted in no month: the cap would never see it.
+                     '{"t": "spend", "pool": "month", "usd": 1}'):
             self.ledger.write_text(line + "\n")
-            with self.assertRaises(budget.BudgetError, msg=line):
+            with self.subTest(line), self.assertRaisesRegex(budget.BudgetError, "budget.jsonl:1: "):
                 budget.check("m7", None)
 
     def test_the_cap_is_what_is_left_or_the_asked_cap_when_lower(self):
@@ -231,10 +242,63 @@ class TestBudget(Base):
         self.assertEqual(budget.check("m7", 0.5), 0.5)
         self.assertIn("m7: $2.00 allocated, $0.7500 spent, $1.2500 left", budget.summary())
 
-    def test_the_committed_ledger_holds_the_plans_pools(self):
+    def test_a_month_that_is_spent_refuses_and_the_next_one_has_the_whole_sum_again(self):
+        self.allocate_months()
+        budget.record("2026-12", 19.87, "r1")
+        with self.assertRaisesRegex(budget.BudgetError, r"'2026-12' is spent: \$19.8700 of \$10.00"):
+            budget.check("2026-12", None)
+        budget.record("2027-01", 9.25, "r2")
+        self.assertEqual(budget.check("2027-01", None), 0.75)
+
+    def test_one_run_takes_no_more_than_the_pool_gives_a_run(self):
+        self.allocate_months()
+        self.assertEqual(budget.check("2027-01", None), 2.0)
+        self.assertEqual(budget.check("2027-01", 5.0), 2.0)
+        self.assertEqual(budget.check("2027-01", 0.5), 0.5)
+
+    def test_a_cap_that_is_no_number_of_dollars_refuses(self):
+        self.allocate()
+        for asked in (float("nan"), -1.0):  # min() would let a NaN through as the whole pool
+            with self.assertRaisesRegex(budget.BudgetError, "--max-cost"):
+                budget.check("m7", asked)
+
+    def test_the_option_names_this_months_pool_and_no_other_month(self):
+        self.allocate_months()
+        parser = argparse.ArgumentParser()
+        budget.add_option(parser)
+        self.assertEqual(parser.parse_args(["--budget", "month"]).budget, "2027-01")
+        self.assertEqual(parser.parse_args(["--budget", "m7"]).budget, "m7")
+        self.assertIsNone(parser.parse_args([]).budget)
+        with contextlib.redirect_stderr(io.StringIO()) as err, self.assertRaises(SystemExit):
+            parser.parse_args(["--budget", "2027-02"])  # next month's money, spent early
+        self.assertIn("--budget month", err.getvalue())
+
+    def test_the_summary_opens_with_what_this_month_has_cost_and_has_left(self):
+        self.allocate()
+        self.allocate_months()
+        budget.record("2026-12", 3.0, "r1")
+        budget.record("2027-01", 1.5, "r2")
+        self.assertEqual(budget.summary().splitlines(), [
+            "2027-01, this month: $10.00 allocated, $1.5000 spent, $8.5000 left, at most $2.00 a run",
+            "2026-12: $10.00 allocated, $3.0000 spent, $7.0000 left, at most $2.00 a run",
+            "m7: $2.00 allocated, $0.0000 spent, $2.0000 left"])
+
+    def test_the_committed_ledger_holds_the_plans_pools_and_the_months_cap(self):
+        # Every row, not the last one per pool: two allocations of a pool add up.
         rows = budget.read(harness.ROOT / "evals/results/budget.jsonl")
-        allocated = {r["pool"]: r["usd"] for r in rows if r["t"] == "allocate"}
-        self.assertEqual(allocated, {"02-ab": 5, "12-ab": 5, "m7": 20, "big": 10})
+        self.assertEqual(sorted((r["pool"], r["usd"], r.get("per_run"))
+                                for r in rows if r["t"] == "allocate"),
+                         [("02-ab", 5, None), ("12-ab", 5, None), ("big", 10, None), ("m7", 20, None),
+                          ("month", 10, 2)])
+
+    def test_every_result_on_record_stands_in_the_ledger(self):
+        # A run that spent and wrote no row leaves the month's total short, and the cap never bites.
+        results = harness.ROOT / "evals/results"
+        spends = [r for r in budget.read(results / "budget.jsonl") if r["t"] == "spend"]
+        named = " ".join(f"{r['run']} {r.get('note', '')}" for r in spends)
+        missing = [f.name for f in sorted(results.glob("*.jsonl"))
+                   if f.name != "budget.jsonl" and f.stem not in named]
+        self.assertEqual(missing, [], "add the run's spend row to evals/results/budget.jsonl")
 
     def fake_lol_with_ledger(self, cost: float):
         """A lol that writes its calls into the ledger of the HOME it was given."""
@@ -271,6 +335,22 @@ class TestBudget(Base):
         self.assertEqual([r["usd"] for r in spends], [0.5, 0.3])
         self.assertEqual(spends[-1]["run"], out.name)  # outside the repo: no machine path
         self.assertEqual(budget.check("m7", None), 1.2)
+
+    def test_a_run_on_the_month_is_capped_per_run_and_recorded_under_the_month(self):
+        self.allocate_months()
+        os.environ[KEY_VAR] = KEY
+        binary, caps = self.fake_lol_with_ledger(0.3)
+        os.environ["LOL_BIN"] = binary
+        with contextlib.redirect_stdout(io.StringIO()):
+            code = harness.main(["run", "lol", "--budget", "month", "--max-cost", "5",
+                                 "--billing", "ledger", "--tasks-dir", str(self.fx.tasks),
+                                 "--workdir", str(self.fx.tmp / "w"),
+                                 "--cache", str(self.fx.work / "shared"),
+                                 "--out", str(self.fx.tmp / "rows.jsonl")])
+        self.assertEqual(code, 0)
+        self.assertEqual(caps.read_text().split(), ["2.0000"])
+        self.assertEqual([(r["pool"], r["usd"]) for r in budget.read() if r["t"] == "spend"],
+                         [("2027-01", 0.3)])
 
     def test_a_budgeted_run_on_a_spent_pool_never_starts_the_agent(self):
         self.allocate(usd=1.0)

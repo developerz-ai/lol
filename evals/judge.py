@@ -8,7 +8,8 @@ with work undone.
 
 Usage (through evals/run.sh):
   evals/run.sh judge --dry-run [--lol PATH]
-  evals/run.sh judge --max-cost USD [--model REF] [--k N] [--cases a,b] [--lol PATH] [--out FILE]
+  evals/run.sh judge --max-cost USD [--budget POOL] [--model REF] [--k N] [--cases a,b] [--lol PATH]
+                     [--out FILE]
 
 Each case is a request, the work the agent does for it and the report it ends with, scripted:
 lol runs for real (`lol -p --json`, the real binary, a real git checkout of a small fixture
@@ -40,9 +41,10 @@ pass, the background command wrote its file). That proves the fixture, the scrip
 wait and the scoring work end to end through the real binary, and that the scorer discriminates.
 CI runs it.
 
-Spend: a paid run needs --max-cost, a hard cap on what the judge's calls cost. Before each call
-the most it can cost is held against the cap: the model's OpenRouter prices (fetched at start; a
-model without them is refused) times the request's bytes (a token is at least one byte) and its
+Spend: a paid run needs --max-cost, a hard cap on what the judge's calls cost, or --budget POOL,
+which takes it from the eval budget ledger and records the spend there (evals/budget.py).
+Before each call the most it can cost is held against the cap: the model's OpenRouter prices
+(fetched at start; a model without them is refused) times the request's bytes (a token is at least one byte) and its
 max_tokens (set on the request), plus the per-request price; the request carries those prices as
 OpenRouter's provider.max_price, so no dearer endpoint serves it. When the call ends the hold is
 settled with OpenRouter's own usage.cost. A call that does not fit waits for the calls in flight
@@ -62,6 +64,7 @@ import contextlib
 import dataclasses
 import http.client
 import http.server
+import importlib.util
 import json
 import math
 import os
@@ -85,6 +88,13 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
+
+# Loaded by path, as harness.py does: `python3 -I` puts no script dir on sys.path.
+_budget_spec = importlib.util.spec_from_file_location("budget", HERE / "budget.py")
+budget = importlib.util.module_from_spec(_budget_spec)
+sys.modules.setdefault("budget", budget)
+_budget_spec.loader.exec_module(budget)
+
 ENDPOINT = "https://openrouter.ai/api/v1/chat/completions"
 DEFAULT_MODEL = "z-ai/glm-5.1"
 MAX_BODY = 16 << 20  # a request lol sends is far smaller
@@ -1752,6 +1762,12 @@ class Spend:
     def spent(self) -> float:
         return self._spent / NANO
 
+    @property
+    def at_most(self) -> float:
+        """The spend when each call still in flight costs the most it can."""
+        with self._cv:
+            return (self._spent + self._held) / NANO
+
     def hold(self, bound: float) -> int | None:
         """Holds `bound` for one call and returns the hold, or None when refused; waits while
         the calls in flight, once settled, may leave room for this one."""
@@ -2327,6 +2343,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--lol", help="the lol binary (default: lol on PATH)")
     parser.add_argument("--model", default=DEFAULT_MODEL, help="the judge's model on OpenRouter")
     parser.add_argument("--max-cost", type=float, help="USD cap on the judge's calls (paid runs)")
+    budget.add_option(parser)
     parser.add_argument("--k", type=int, default=1, help="runs per case")
     parser.add_argument("--cases", help="comma-separated case names")
     parser.add_argument("--jobs", type=int, default=4, help="cases run side by side")
@@ -2339,19 +2356,33 @@ def main(argv: list[str] | None = None) -> int:
         lol = find_lol(args.lol)
         if args.dry_run:
             return dry_run(lol, cases, args.jobs)
-        if args.max_cost is None:
-            raise EvalError("a paid run needs --max-cost USD (or --dry-run)")
-        spend = Spend(args.max_cost)
-        key = os.environ.get("OPENROUTER_API_KEY", "")
-        if not key:
-            raise EvalError("a paid run needs OPENROUTER_API_KEY in the environment")
-        price = fetch_prices(args.model)
-    except EvalError as e:
+        if args.max_cost is None and args.budget is None:
+            raise EvalError("a paid run needs --max-cost USD or --budget POOL (or --dry-run)")
+        if args.budget is not None and not args.out:
+            raise EvalError("--budget needs --out: the ledger names the file that proves the spend")
+        with budget.capped(args.budget, args.max_cost) as cap:
+            return paid_run(lol, cases, args, cap)
+    except (EvalError, budget.BudgetError) as e:
         print(f"judge suite: {e}", file=sys.stderr)
         return 64
+
+
+def paid_run(lol: str, cases: list[Case], args: argparse.Namespace, cap: float) -> int:
+    spend = Spend(cap)
+    key = os.environ.get("OPENROUTER_API_KEY", "")
+    if not key:
+        raise EvalError("a paid run needs OPENROUTER_API_KEY in the environment")
+    price = fetch_prices(args.model)
     started = time.time()
-    results = run_all(lol, cases, openrouter_judge(args.model, key, spend, price), args.k,
-                      args.jobs, stop=spend.exhausted)
+    try:
+        results = run_all(lol, cases, openrouter_judge(args.model, key, spend, price), args.k,
+                          args.jobs, stop=spend.exhausted)
+    finally:
+        if args.budget is not None:
+            most = spend.at_most
+            budget.record(args.budget, most, budget.proof(Path(args.out)),
+                          note="at most: a call of unknown cost, or still in flight at the end, counts "
+                               "at the most it can cost" if spend.unknown or most > spend.spent else "")
     with tempfile.TemporaryDirectory(prefix="lol-judge-version-") as home:
         version = subprocess.run([lol, "-v"], capture_output=True, text=True, check=False,
                                  env=isolated_env(Path(home), LOL_NO_UPDATE_CHECK="1"))

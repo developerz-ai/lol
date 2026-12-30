@@ -11,6 +11,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 HERE = Path(__file__).resolve().parent
 spec = importlib.util.spec_from_file_location("tool_selection", HERE.parent / "tool_selection.py")
@@ -253,6 +254,64 @@ class TestCasesAndSurface(unittest.TestCase):
         with contextlib.redirect_stderr(io.StringIO()) as err:
             self.assertEqual(ts.main(["--model", "m"]), 1)
         self.assertIn("--max-cost", err.getvalue())
+
+
+class TestBudget(unittest.TestCase):
+    """--budget: the cap comes from the pool, and what the run spent goes back into it."""
+
+    def main(self, *argv, spent=0.0, cost: float | None = 0.01):
+        """A paid run of the real cases on the month's pool: its exit code, its calls, what it
+        said and the ledger's rows of the run."""
+        calls = []
+
+        class Model:
+            def __init__(self, model, surface):
+                pass
+
+            def first_call(self, prompt):
+                calls.append(prompt)
+                return ts.Call(None, {}), cost, 1, 1
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ledger = Path(tmp) / "budget.jsonl"
+            ledger.write_text(
+                json.dumps({"t": "allocate", "pool": "month", "usd": 10, "per_run": 2}) + "\n"
+                + json.dumps({"t": "spend", "pool": "2027-01", "usd": spent, "run": "r1"}) + "\n")
+            said = io.StringIO()
+            with (mock.patch.object(ts.harness.budget, "LEDGER", ledger),
+                  mock.patch.object(ts.harness.budget, "month", lambda: "2027-01"),
+                  mock.patch.object(ts, "OpenRouter", Model),
+                  contextlib.redirect_stdout(said), contextlib.redirect_stderr(said)):
+                code = ts.main(["--model", "m", "--k", "1", "--budget", "month",
+                                *(a.replace("TMP", tmp) for a in argv)])
+            return code, calls, said.getvalue(), ts.harness.budget.read(ledger)[2:]
+
+    def test_the_run_is_capped_by_the_pool_and_records_its_spend(self):
+        code, calls, said, rows = self.main("--max-cost", "5", "--out", "TMP/r.md")
+        self.assertEqual(code, 0, said)
+        self.assertIn("may spend $2.0000", said)
+        self.assertEqual([(r["pool"], r["usd"], r["run"]) for r in rows],
+                         [("2027-01", round(0.01 * len(calls), 6), "r.jsonl")])
+
+    def test_a_run_stopped_at_the_cap_records_what_it_spent(self):
+        code, calls, said, rows = self.main("--out", "TMP/r.md", cost=0.9)
+        self.assertEqual((code, len(calls)), (1, 2), said)  # a third call would pass the $2
+        self.assertEqual([r["usd"] for r in rows], [1.8])
+
+    def test_a_cost_nobody_reported_is_recorded_as_unknown(self):
+        code, calls, said, rows = self.main("--out", "TMP/r.md", cost=None)
+        self.assertEqual((code, len(calls)), (1, 1), said)
+        self.assertEqual([r["usd"] for r in rows], [None])
+
+    def test_a_spent_month_refuses_before_any_call(self):
+        code, calls, said, rows = self.main("--out", "TMP/r.md", spent=10.0)
+        self.assertEqual((code, calls, rows), (1, [], []))
+        self.assertIn("is spent", said)
+
+    def test_a_budgeted_run_names_the_file_that_proves_its_spend(self):
+        code, calls, said, rows = self.main()
+        self.assertEqual((code, calls, rows), (1, [], []))
+        self.assertIn("--out", said)
 
 
 class TestCommittedSuite(unittest.TestCase):

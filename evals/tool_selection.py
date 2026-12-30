@@ -8,7 +8,8 @@ description no longer wins its goals, shows here before it ships.
 
 Usage (through evals/run.sh):
   evals/run.sh tools --dry-run
-  evals/run.sh tools --model REF [--k 3] [--max-cost USD] [--billing openrouter] [--out FILE]
+  evals/run.sh tools --model REF [--k 3] [--max-cost USD] [--budget POOL] [--billing openrouter]
+                                 [--out FILE]
 
 The surface is evals/tool-selection/surface.json: the system prompt and tool definitions the
 main agent of a judged run is really given, generated from lol's own code and checked against
@@ -30,8 +31,9 @@ case as specified must score 100%, and a contrarian picking a forbidden or wrong
 every case, which proves the scorer discriminates.
 
 Paid runs go through OpenRouter's OpenAI-compatible endpoint (OPENROUTER_API_KEY) with the
-existing spend cap (--max-cost, --billing openrouter), k samples per case; the report gives
-pass^k per case and the overall first-call accuracy.
+existing spend cap (--max-cost, --billing openrouter; --budget POOL takes it from the eval budget
+ledger and records the spend there, evals/budget.py), k samples per case; the report gives pass^k
+per case and the overall first-call accuracy.
 """
 
 from __future__ import annotations
@@ -434,6 +436,7 @@ def main(argv: list[str]) -> int:
     ap.add_argument("--model")
     ap.add_argument("--k", type=int, default=3)
     ap.add_argument("--max-cost", type=float)
+    harness.budget.add_option(ap)
     ap.add_argument("--billing", choices=("openrouter",))
     ap.add_argument("--surface", default=str(SURFACE))
     ap.add_argument("--cases", default=str(CASES))
@@ -448,17 +451,25 @@ def main(argv: list[str]) -> int:
             raise EvalError("a paid run needs --model (or --dry-run)")
         if args.k < 1:
             raise EvalError("--k must be >= 1")
-        if args.max_cost is None:
-            raise EvalError("a paid run needs --max-cost")
+        if args.max_cost is None and args.budget is None:
+            raise EvalError("a paid run needs --max-cost or --budget")
+        if args.budget is not None and not args.out:
+            raise EvalError("--budget needs --out: the ledger names the file that proves the spend")
         if args.out and Path(args.out).suffix == ".jsonl":
             raise EvalError("--out names the report (.md); the samples go to a .jsonl beside it")
         problems = validate(cases, surface)
         if problems:
             raise EvalError("cases do not match the surface:\n" + "\n".join(problems))
-        spend = harness.Spend(args.max_cost, args.billing)
         model = OpenRouter(args.model, surface)
-        samples = Path(args.out).with_suffix(".jsonl").open("w") if args.out else None
-        with samples or contextlib.nullcontext():
+        with contextlib.ExitStack() as stack:
+            spend = harness.Spend(stack.enter_context(harness.budget.capped(args.budget, args.max_cost)),
+                                  args.billing)
+            samples = None
+            if args.out:
+                samples = stack.enter_context(Path(args.out).with_suffix(".jsonl").open("w"))
+            if args.budget is not None:
+                stack.callback(harness.record_spend, args.budget, spend, Path(samples.name))
+
             def save(row: dict) -> None:
                 if samples:
                     samples.write(json.dumps(row) + "\n")
@@ -471,7 +482,7 @@ def main(argv: list[str]) -> int:
             Path(args.out).write_text(text)
         sys.stdout.write(text)
         return 0
-    except EvalError as e:
+    except (EvalError, harness.budget.BudgetError) as e:
         print(f"evals tools: {e}", file=sys.stderr)
         return 1
 

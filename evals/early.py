@@ -311,7 +311,7 @@ def main() -> int:
     p.add_argument("--timeout", type=float, default=420)
     p.add_argument("--try-cost", type=float, default=0.10)
     p.add_argument("--max-cost", type=float, help="required without --budget")
-    p.add_argument("--budget", metavar="POOL", help="cap from this pool of evals/results/budget.jsonl")
+    harness.budget.add_option(p)
     p.add_argument("--out", type=Path, required=True)
     args = p.parse_args()
     if not os.environ.get("OPENROUTER_API_KEY"):
@@ -319,7 +319,7 @@ def main() -> int:
     if args.budget is None and args.max_cost is None:
         sys.exit("early: --max-cost or --budget is required: a paid run is capped before it starts")
     try:
-        with harness.budget.hold() if args.budget is not None else contextlib.nullcontext():
+        with harness.budget.capped(args.budget, args.max_cost) as args.max_cost:
             return budgeted(args)
     except harness.budget.BudgetError as e:
         sys.exit(f"early: {e}")
@@ -327,9 +327,6 @@ def main() -> int:
 
 def budgeted(args) -> int:
     """main past its arguments, with the ledger held when the run spends from a pool."""
-    if args.budget is not None:
-        args.max_cost = harness.budget.check(args.budget, args.max_cost)
-        print(f"early: budget {args.budget}: this run may spend ${args.max_cost:.4f}", flush=True)
     args.lol = str(Path(args.lol).resolve())
     args.engine = shutil.which("docker") or shutil.which("podman")
     args.user = identity(args.engine) if args.engine else []
@@ -347,7 +344,8 @@ def budgeted(args) -> int:
                 # A run that raised may have tries still spending: its cost is unknown, and the
                 # pool refuses runs until someone writes it in (never a guess that undercounts).
                 harness.budget.record(
-                    args.budget, None if exc_type else tally["spent"], args.out.name,
+                    args.budget, None if exc_type else tally["spent"],
+                    harness.budget.proof(args.out),
                     note=f"early {args.task} {args.label}".strip()
                     + (f"; stopped: {exc_type.__name__}, at least ${tally['spent']:.4f}" if exc_type else ""))
                 return False
