@@ -554,8 +554,9 @@ Decision decide(const PrFacts& f, TimePoint now) {
         for (const auto& a : c.annotations) {
             if (names_billing(a)) {
                 return {.verdict = Verdict::billing,
-                        .reason = std::format(
-                            "{} names a billing/account lock: {}", c.name, utf8_prefix(a, 160))};
+                        .reason = std::format("{} names a billing/account lock: {}",
+                                              c.name,
+                                              config::first_bytes(a, 160, f.known))};
             }
         }
     }

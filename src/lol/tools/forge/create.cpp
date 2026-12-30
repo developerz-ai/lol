@@ -1,5 +1,6 @@
 // pr_write create (contracts § 3b): opens a PR ready for review; a draft only when asked.
 
+#include "lol/config/scrub.hpp"
 #include "lol/guards/guards.hpp"
 #include "lol/tools/builtin.hpp"
 #include "lol/tools/forge/body_file.hpp"
@@ -95,7 +96,8 @@ asio::awaitable<ToolResult> pr_create_action(const Args& args, Ctx& ctx) {
     }
     const auto url = pr_url(*out);
     if (url.empty()) {
-        co_return fail(std::format("gh pr create printed no PR url: {}", utf8_prefix(*out, 200)));
+        co_return fail(std::format("gh pr create printed no PR url: {}",
+                                   config::first_bytes(*out, 200, gh->known())));
     }
     const auto n = number_of(url);
     if (n != 0) {

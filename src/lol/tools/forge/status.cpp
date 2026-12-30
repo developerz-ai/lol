@@ -461,6 +461,7 @@ asio::awaitable<std::expected<Landed, std::string>>
 fetch_landed(GhRunner& gh, const Repo& repo, const std::string& sha, const std::string& base) {
     Landed out;
     auto& f = out.facts;
+    f.known = gh.known();
     f.state = "OPEN";
     f.mergeable = "MERGEABLE";
     f.head_sha = sha;

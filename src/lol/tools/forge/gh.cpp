@@ -556,8 +556,10 @@ run_json(GhRunner& gh, std::vector<std::string> args, const std::filesystem::pat
         co_return std::unexpected(std::format("{}: exit {}: {}", label, r->exit_code, why));
     }
     if (ec) {
-        co_return std::unexpected(std::format(
-            "{}: expected JSON, got: {}", label, trimmed(utf8_prefix(r->out, kExcerpt))));
+        co_return std::unexpected(
+            std::format("{}: expected JSON, got: {}",
+                        label,
+                        trimmed(config::first_bytes(r->out, kExcerpt, gh.known()))));
     }
     co_return v;
 }

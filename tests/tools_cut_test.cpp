@@ -6,6 +6,7 @@
 #include "lol/tools/edit_match.hpp"
 #include "lol/tools/executor.hpp"
 #include "lol/tools/forge/ci_logs.hpp"
+#include "lol/tools/forge/common.hpp"
 #include "lol/tools/forge/threads.hpp"
 #include "lol/tools/forge/verdict.hpp"
 #include "lol/tools/output.hpp"
@@ -379,6 +380,31 @@ TEST_CASE("cut: what gh and a PR say, by the keys of the session", "[tools][forg
         CHECK(text.error().contains("exit 1: "));
         CHECK_FALSE(holds_cut_key(text.error()));
 
+        // An answer that is no JSON, a new PR without its address, a commit that has landed.
+        gh.reset({"api", "graphql"}, {.exit_code = 0, .out = keys_from(at, 900), .err = {}});
+        const auto no_json = rig.h.call(forge::pr_tool(), {{"pr", 12}}).content;
+        INFO(no_json);
+        CHECK(no_json.contains("expected JSON, got: "));
+        CHECK_FALSE(holds_cut_key(no_json));
+        gh.on({"pr", "create"}, {.exit_code = 0, .out = keys_from(at, 900), .err = {}});
+        const auto created =
+            rig.h
+                .call(forge::pr_write_tool(), {{"action", "create"}, {"title", "t"}, {"body", "b"}})
+                .content;
+        INFO(created);
+        CHECK(created.contains("printed no PR url: "));
+        CHECK_FALSE(holds_cut_key(created));
+        gh.reset({"api", "graphql"},
+                 {.exit_code = 0,
+                  .out = R"({"data":{"repository":{"object":{"oid":"abc"}}}})",
+                  .err = {}});
+        const forge::Repo repo{.host = "github.com", .owner = "o", .name = "r"};
+        const std::string sha = "abc";
+        const std::string base = "main";
+        const auto landed = lol::test::run(rig.h.io, forge::fetch_landed(gh, repo, sha, base));
+        REQUIRE(landed.has_value());
+        CHECK(landed->facts.known == &rig.scrubber); // for the title of a bot that refused it
+
         forge::ConversationComment comment;
         comment.author = "ana";
         comment.insider = true;
@@ -414,6 +440,13 @@ TEST_CASE("cut: what gh and a PR say, by the keys of the session", "[tools][forg
         INFO(decision.reason);
         CHECK(decision.reason.contains("which did not look at the change"));
         CHECK_FALSE(holds_cut_key(decision.reason));
+        facts.checks[0].annotations = {"The job was not started because of a payment: " +
+                                       comment.body};
+        const auto unpaid =
+            forge::decide(facts, lol::test::must(forge::parse_time("2026-12-14T10:05:00Z")));
+        INFO(unpaid.reason);
+        CHECK(unpaid.reason.contains("names a billing/account lock: "));
+        CHECK_FALSE(holds_cut_key(unpaid.reason));
     }
 }
 
