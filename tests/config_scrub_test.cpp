@@ -1067,6 +1067,14 @@ TEST_CASE("scrub: the strings of a source that has a private key may stand in ot
         CHECK(lol::config::scrubbed("k = 'web: " + key.begin() + "\\n' + \"" +
                                         lines(key, " ", "\\n\" + '' + \"") + key.end() + "\"",
                                     nullptr) == "k = 'web: " + r() + "\"");
+        // A tab, which is no letter, and letters by their number.
+        std::string numbered;
+        for (const char c : lines(key, "'\\t", "\\n' + ")) {
+            numbered += c == 'A' ? "\\x41" : std::string(1, c);
+        }
+        CHECK(
+            lol::config::scrubbed("k = '" + key.begin() + "' + " + numbered + "'" + key.end() + "'",
+                                  nullptr) == "k = '" + r() + "'");
         // The header is in a comment, or all of the source is one.
         CHECK(lol::config::scrubbed("# " + key.begin() + "\nk = (" + lines(key, "'", "' # it's\n") +
                                         ")\n# " + key.end(),

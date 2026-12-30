@@ -13,8 +13,6 @@
 #include <ranges>
 #include <tuple>
 
-using namespace std::string_view_literals;
-
 namespace lol::config {
 
 char last_before(std::string_view text, char before) {
@@ -492,17 +490,10 @@ std::string in_strings(std::string_view text, char open, const Comments& comment
 // has is not known, nor whether the header stands in a string, too, so each way is tried: no other
 // than the right one gives a key.
 bool holds_key_in_strings(std::string_view text) {
-    if (text.find_first_of(kQuotes) == std::string_view::npos) {
-        return false;
-    }
     return std::ranges::any_of(kComments, [text](const Comments& comments) {
-        const bool has_one = std::ranges::any_of(comments, [text](std::string_view sign) {
-            return !sign.empty() && text.contains(sign);
+        return std::ranges::any_of(std::string_view("\"'`\0", 4), [&](char open) {
+            return is_whole_key({in_strings(text, open, comments)});
         });
-        return (has_one || comments.front().empty()) &&
-               std::ranges::any_of(std::string_view("\"'`\0", 4), [&](char open) {
-                   return is_whole_key({in_strings(text, open, comments)});
-               });
     });
 }
 
