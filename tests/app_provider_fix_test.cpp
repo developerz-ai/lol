@@ -51,7 +51,7 @@ TEST_CASE("app: a refused key is fixed where it is set", "[app]") {
     named.key = "$WORK_KEY";
     CHECK(fix(named, http(401)) ==
           "export WORK_KEY=… (a key that works), or: lol connect https://llm.example/v1");
-    CHECK(fix(named, {.kind = ErrorKind::key, .message = "key $WORK_KEY is not set"}) ==
+    CHECK(fix(named, {.kind = ErrorKind::unset, .message = "key $WORK_KEY is not set"}) ==
           "export WORK_KEY=… (a key that works), or: lol connect https://llm.example/v1");
     named.profile = "work"; // the command then says which one
     CHECK(fix(named, http(401)) ==

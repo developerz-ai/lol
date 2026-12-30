@@ -17,6 +17,9 @@ namespace lol::agent {
 // conditional, or say nothing when absent (Next).
 [[nodiscard]] std::vector<std::string_view> missing_report_sections(std::string_view report);
 
+// The final report, with nothing but the list ticked off beside it: the run is over.
+[[nodiscard]] bool ends_with_report(const provider::Message& reply);
+
 // A report that lacks some of them says so: "Deferred: not stated". Asking the model for them
 // starts it working again on a task that is done. A plain answer stays as it is.
 [[nodiscard]] std::string with_all_sections(std::string report);
@@ -84,19 +87,9 @@ private:
     bool stands_ = false;
 };
 
-// How lol begins the turn that goes on with a run in a new lol, which names the goal once more
-// (app/unfinished.cpp).
-inline constexpr std::string_view kResumed = "lol was closed before this run was done.";
-// The open gap of a run whose judge only a person can bring back. The turn that goes on holds it,
-// too.
-inline constexpr std::string_view kNoJudge =
-    "No judge could be reached to weigh your last report: it stands, and only the proof is owed.";
-
-// What a run that stopped and goes on has reported: its closing replies since `goal` was first
-// asked, when one of them is kept(). So is one that was delivered for want of a judge, whatever its
-// form; `delivered`: the last one was.
-[[nodiscard]] Report report_before_stop(const provider::Messages& history,
-                                        std::string_view goal,
-                                        bool delivered = false);
+// What a run reported before it stopped in the middle of a later turn (the provider failed in the
+// round after the report): its closing replies since `goal` was asked, when one of them is kept().
+// Nothing when the last turn of `history` had ended: what comes next is another run.
+[[nodiscard]] Report report_before_stop(const provider::Messages& history, std::string_view goal);
 
 } // namespace lol::agent

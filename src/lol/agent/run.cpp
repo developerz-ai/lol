@@ -647,11 +647,17 @@ drive(Agent& agent, Goal& goal, std::string prompt, Judging* judging, Observer& 
 
     const auto conversation = judging == nullptr ? std::string{} : said_before(agent.history());
     // What the run delivers, and, without lol's own word in it, what the judge reads.
-    const auto awaits_judge = [&goal] { return std::ranges::contains(goal.pins().gaps, kNoJudge); };
-    auto report =
-        judging == nullptr
-            ? Report{}
-            : report_before_stop(agent.history(), judging->goes_on, /*delivered=*/awaits_judge());
+    Report own;
+    auto& report = judging != nullptr && judging->report != nullptr ? *judging->report : own;
+    if (judging != nullptr) {
+        if (!report.kept()) { // none stored: an older lol's, or killed before it was
+            report = report_before_stop(agent.history(), goal.pins().goal);
+        }
+        // Told in `prompt`. Whether it still holds is for what comes of this turn to say.
+        auto gaps = goal.pins().gaps;
+        std::erase(gaps, kNoJudge);
+        goal.set_gaps(std::move(gaps));
+    }
     // Esc, or a signal that ends lol like one: a report that was written is still delivered.
     const auto cancelled = [&] {
         result.status = RunResult::Status::cancelled;
@@ -776,10 +782,11 @@ drive(Agent& agent, Goal& goal, std::string prompt, Judging* judging, Observer& 
         if (!*judged) {
             // The work stands; only its proof is missing. A failed run would throw it away.
             auto& failure = judged->error();
-            if (needs_person(failure.cause) && !awaits_judge()) {
+            if (needs_person(failure.cause)) {
                 auto gaps = goal.pins().gaps;
-                gaps.emplace_back(kNoJudge); // the turn that goes on is told
+                gaps.emplace_back(kNoJudge);
                 goal.set_gaps(std::move(gaps));
+                report.stands(); // delivered, whatever its form
             }
             const auto why = std::format(
                 "Deferred: the judge gave no verdict ({}); the work above stands, but is not "

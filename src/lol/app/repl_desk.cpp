@@ -719,7 +719,7 @@ void ReplDesk::say_end(const Job& job, const Outcome& outcome) {
             : outcome.not_proven // main worked, so its model is not the one to change
                 ? "fix: add credit or a working key; then: go on"
                 : "fix: add credit or a working key, or /model for another one; then: go on");
-        if (outcome.not_proven) { // the work looks done, and the next line like a new request
+        if (outcome.not_proven && !outcome.restart) { // the next line may look like a new request
             cure.emplace_back(
                 "Any line you type goes on with this run; /goal <what> starts another");
         }

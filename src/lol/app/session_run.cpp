@@ -706,8 +706,8 @@ Outcome Session::run_input(const std::string& line,
         auto prompt =
             resumed_ ? after_resume(*open, *said, lost_rules(*open)) : after_stop(*open, *said);
         // The judge reads the goal, not the conversation: what the user adds belongs to it.
-        add_to_goal(*open, line);
-        return run({.prompt = std::move(prompt), .run = std::move(*open), .goes_on = true});
+        open->goal += std::format("\nThe user added: {}", line);
+        return run({.prompt = std::move(prompt), .run = std::move(*open)});
     }
     if (invocation.kind == Kind::plain && launch_.run.headless) {
         invocation.kind = Kind::goal; // nobody is there to say "go on" (decision 027)
@@ -751,9 +751,7 @@ Outcome Session::continue_run() {
     if (auto refused = refuse_run()) {
         return std::move(*refused);
     }
-    return run({.prompt = after_resume(*open, {}, lost_rules(*open)),
-                .run = std::move(*open),
-                .goes_on = true});
+    return run({.prompt = after_resume(*open, {}, lost_rules(*open)), .run = std::move(*open)});
 }
 
 Outcome Session::run_wake() {
@@ -907,6 +905,16 @@ Outcome Session::run(Work work) {
         }
         return pins;
     };
+    // Stored with the run, as main may say no more than "see above" when it goes on.
+    agent::Report reported;
+    if (!work.run.report.empty()) {
+        reported.add(work.run.report);
+        reported.stands();
+    }
+    const auto to_store = [&reported] {
+        constexpr std::size_t kMost = 32UZ * 1024; // as of a line of the user's (user_words.cpp)
+        return reported.kept() ? agent::middle_cut(reported.text(), kMost) : std::string{};
+    };
     const auto mark = [&](const std::vector<std::string>& gaps) {
         if (at_work) {
             work.run.user_work->as_of = agent::wall_clock_ns();
@@ -921,6 +929,7 @@ Outcome Session::run(Work work) {
         set_unfinished(Unfinished{.goal = std::move(pins.goal),
                                   .done_when = std::move(pins.done_when),
                                   .gaps = gaps,
+                                  .report = to_store(),
                                   .model = own_model,
                                   .plan = facts_->plan(),
                                   .judged = judged,
@@ -1276,7 +1285,7 @@ Outcome Session::run(Work work) {
            agent::Goal& g,
            agent::Observer& o,
            std::string prompt,
-           std::string goes_on,
+           agent::Report& told,
            bool with_judge,
            RecordGate& record,
            const agent::EvidenceCollector::Start& from,
@@ -1297,7 +1306,7 @@ Outcome Session::run(Work work) {
                 .judge = *s.judge_,
                 .evidence = evidence,
                 .commands = s.commands_,
-                .goes_on = std::move(goes_on),
+                .report = &told,
                 .running = [&s] { return s.background_work(); },
                 .user_waits = [&s] { return s.launch_.run.headless && s.inbox_->user_waits(); },
                 .loosened = std::move(loose),
@@ -1322,8 +1331,7 @@ Outcome Session::run(Work work) {
                                                           goal,
                                                           observer,
                                                           std::move(work.prompt),
-                                                          work.goes_on ? first_goal(work.run)
-                                                                       : std::string{},
+                                                          reported,
                                                           judged,
                                                           tools,
                                                           started,
@@ -1430,6 +1438,7 @@ Outcome Session::run(Work work) {
         Unfinished left{.goal = std::move(pins.goal),
                         .done_when = std::move(pins.done_when),
                         .gaps = std::move(pins.gaps),
+                        .report = to_store(),
                         .model = own_model,
                         .plan = facts_->plan(),
                         .judged = judged,
@@ -1456,6 +1465,7 @@ Outcome Session::run(Work work) {
                 left.done_when.insert(
                     left.done_when.end(), older->done_when.begin(), older->done_when.end());
                 left.gaps.insert(left.gaps.end(), older->gaps.begin(), older->gaps.end());
+                left.report = older->report;
                 left.model = left.model.empty() ? older->model : left.model;
                 left.plan = older->plan;
                 left.judged = left.judged || older->judged;

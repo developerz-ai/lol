@@ -169,7 +169,7 @@ std::optional<std::size_t> named_image(std::string_view error_body, std::string_
 }
 
 std::string_view to_string(ErrorKind kind) {
-    static constexpr std::array<std::string_view, 10> kNames{"transport",
+    static constexpr std::array<std::string_view, 11> kNames{"transport",
                                                              "cancelled",
                                                              "http",
                                                              "stream",
@@ -178,7 +178,8 @@ std::string_view to_string(ErrorKind kind) {
                                                              "store",
                                                              "broken",
                                                              "certificate",
-                                                             "key"};
+                                                             "key",
+                                                             "unset"};
     return kNames.at(std::to_underlying(kind));
 }
 
@@ -361,6 +362,7 @@ bool passes_by_itself(const Error& error) {
     case ErrorKind::broken:
     case ErrorKind::trust:
     case ErrorKind::key:
+    case ErrorKind::unset:
         return false;
     }
     return false;
@@ -417,7 +419,7 @@ bool can_fail_over(const Error& error) {
         return false;
     }
     if (is_retryable(error) || error.only_this || error.kind == ErrorKind::trust ||
-        error.kind == ErrorKind::key) {
+        error.kind == ErrorKind::key || error.kind == ErrorKind::unset) {
         return true;
     }
     if ((error.kind != ErrorKind::http && error.kind != ErrorKind::stream) ||

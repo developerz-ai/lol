@@ -103,14 +103,14 @@ no_list(const config::Provider& provider, provider::Error error, const net::Prox
         out.change = change_key(provider);
     } else if (error.status == 408 || error.status == 429 || error.status >= 500) {
         out.look = "the provider is busy or down, not your setup: try again in a few minutes";
+    } else if (error.kind == provider::ErrorKind::key || error.kind == provider::ErrorKind::unset) {
+        out.key = true;
+        out.look = provider.key.starts_with('!') ? "run its key command in a shell to see why" : "";
+        out.change = change_key(provider);
     } else if (!fix.empty()) { // its certificate, not the network
         out.look = fix;
     } else if (error.kind == provider::ErrorKind::transport) {
         see_to_network(out, provider, proxy);
-    } else if (error.kind == provider::ErrorKind::key) {
-        out.key = true;
-        out.look = provider.key.starts_with('!') ? "run its key command in a shell to see why" : "";
-        out.change = change_key(provider);
     } else {
         out.change = change_url(provider);
         out.look = out.change.empty()

@@ -97,9 +97,9 @@ struct Judging {
     Judge& judge;
     EvidenceCollector& evidence;
     CommandLog& commands;
-    // Of a run that stopped and goes on: its goal as it was first asked, by which what it reported
-    // since is found (report_before_stop). Empty: the run begins.
-    std::string goes_on{};
+    // What the run has reported so far. Whoever stores the run hands it in again when that goes on,
+    // and reads it on drive()'s strand, or after it. Null: drive() keeps its own.
+    Report* report = nullptr;
     // What works or has ended in the background when the agent reports; the judge is told.
     std::function<std::vector<std::string>()> running{};
     // Did the user type something that no round has read yet? Asked at a `met`, where the run would

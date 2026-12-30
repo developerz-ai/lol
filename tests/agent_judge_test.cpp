@@ -809,21 +809,24 @@ TEST_CASE("judge: a key that cannot be read is a person's to put right, and the 
           "[agent][judge]") {
     // Failure first: five tries for a variable that is not set, then the run was over; and the
     // second of the list, whose key works, was never asked.
+    using lol::provider::ErrorKind;
     const bool next_works = GENERATE(false, true);
-    CAPTURE(next_works);
+    // An export after its start never reaches a lol: it has to start again.
+    const auto [kind, cause] = GENERATE(table<ErrorKind, Failure::Cause>(
+        {{ErrorKind::unset, Failure::Cause::machine}, {ErrorKind::key, Failure::Cause::human}}));
+    CAPTURE(next_works, cause);
     FakeProvider model;
     model.respond([&](const auto& req) -> FakeProvider::Reply {
         if (next_works && req.model == "judge-b") {
             return say(verdict_json(true));
         }
-        return std::unexpected(lol::provider::Error{.kind = lol::provider::ErrorKind::key,
-                                                    .message = "key $SPARE is not set"});
+        return std::unexpected(lol::provider::Error{.kind = kind, .message = "no key"});
     });
     const auto verdict = judged_by_two(model);
     CHECK(verdict.has_value() == next_works);
     if (!verdict) {
-        CHECK(verdict.error().cause == Failure::Cause::human);
-        CHECK(verdict.error().message.contains("key $SPARE is not set"));
+        CHECK(verdict.error().cause == cause);
+        CHECK(verdict.error().message.contains("no key"));
     }
 }
 

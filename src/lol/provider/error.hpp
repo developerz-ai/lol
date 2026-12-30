@@ -25,7 +25,8 @@ enum class ErrorKind : std::uint8_t {
     store,     // lol.db could not be read or written
     broken,    // no usable response, the same each time: bad URL, redirects, malformed, too large
     trust,     // this machine rules its certificate out, for as long as lol runs (net::Code::trust)
-    key,       // its key cannot be read: a variable that is not set, a command that failed
+    key,       // its key cannot be read: the command for it failed
+    unset,     // nor this one: its variable is not set, for as long as lol runs
 };
 
 struct Error {
@@ -113,9 +114,9 @@ struct Error {
 // (EventSink::on_restart).
 [[nodiscard]] bool can_fail_over(const Error& error);
 
-// The fault of that model's own account or name (401, 402, 403, 404, ErrorKind::key) or of its
-// host's certificate (ErrorKind::trust), not of the request, and no wait cures it. Of one that
-// stands in, it is no reason to give up on who may be back.
+// The fault of that model's own account or name (401, 402, 403, 404, ErrorKind::key,
+// ErrorKind::unset) or of its host's certificate (ErrorKind::trust), not of the request, and no
+// wait cures it. Of one that stands in, it is no reason to give up on who may be back.
 [[nodiscard]] bool fails_for_good(const Error& error);
 
 // What a gateway that serves many accounts (multi-ai-router) says of its own refusal, in the

@@ -390,7 +390,7 @@ namespace {
 
 // Who can bring that model back; Cause::provider: nobody has to.
 Failure::Cause who_cures(const provider::Error& error) {
-    if (error.kind == provider::ErrorKind::trust) {
+    if (error.kind == provider::ErrorKind::trust || error.kind == provider::ErrorKind::unset) {
         return Failure::Cause::machine;
     }
     return error.kind == provider::ErrorKind::key || error.status == 401 || error.status == 403 ||

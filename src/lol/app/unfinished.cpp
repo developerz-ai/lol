@@ -1,7 +1,6 @@
 #include "lol/app/unfinished.hpp"
 
-#include "lol/agent/files.hpp"
-#include "lol/agent/report.hpp"
+#include "lol/agent/judge.hpp"
 #include "lol/simd/utf8.hpp"
 #include "lol/tools/todo_list.hpp"
 
@@ -327,6 +326,9 @@ std::string to_json(const WorkState& state) {
         if (run->asked) {
             o["run"].as_object()["asked"] = true;
         }
+        if (!run->report.empty()) {
+            o["run"].as_object()["report"] = run->report;
+        }
         if (run->as_message) {
             o["run"].as_object()["as_message"] = true;
         }
@@ -379,6 +381,7 @@ WorkState work_state_from(std::string_view text) {
             state.run = Unfinished{.goal = std::move(goal),
                                    .done_when = list_at(run, "done_when"),
                                    .gaps = list_at(run, "gaps"),
+                                   .report = text_at(run, "report"),
                                    .model = text_at(run, "model"),
                                    .plan = plan_at(run),
                                    .judged = flag_at(run, "judged"),
@@ -431,23 +434,11 @@ WorkState work_state_from(std::string_view text) {
 
 namespace {
 
-constexpr std::string_view kUserAdded = "\nThe user added";
-
 bool awaits_judge(const Unfinished& run) {
     return std::ranges::contains(run.gaps, agent::kNoJudge);
 }
 
 } // namespace
-
-void add_to_goal(Unfinished& run, std::string_view line) {
-    run.goal += std::format("{}: {}", kUserAdded, line);
-}
-
-std::string first_goal(const Unfinished& run) {
-    // While it ran (Pins::goal_with_user_lines), or at its stop.
-    return std::string{
-        agent::trim_chars(std::string_view{run.goal}.substr(0, run.goal.find(kUserAdded)), "\r\n")};
-}
 
 std::string cut_off_note(CutOff by) {
     constexpr std::string_view kGoOn = "Go on with it only if the user's next message says so.";
@@ -487,13 +478,12 @@ std::string after_resume(const Unfinished& run, std::string_view line, std::stri
     std::string out{rules};
     out += rules.empty() ? "" : "\n\n";
     out += std::format(
-        "{} The workspace may have moved since: check it "
+        "lol was closed before this run was done. The workspace may have moved since: check it "
         "(git status, the PR, status.yml) before you act, then continue until the goal is met. "
         "Its background commands and subagents ended with it; their files, branches and "
         "worktrees are still there (`git worktree list`, `gh pr list`). Start again what is still "
         "needed.\n"
         "Goal:\n{}\n",
-        agent::kResumed,
         run.goal);
     const auto add = [&out](std::string_view title, const std::vector<std::string>& items) {
         if (items.empty()) {

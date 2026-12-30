@@ -1,6 +1,5 @@
 // What lol.db keeps of the work of a session, and what the next one tells the model of it.
-#include "lol/agent/compact.hpp"
-#include "lol/agent/report.hpp"
+#include "lol/agent/judge.hpp"
 #include "lol/app/unfinished.hpp"
 
 #include <catch2/catch_test_macros.hpp>
@@ -94,23 +93,15 @@ TEST_CASE("unfinished: a run that no judge could weigh is told what it owes", "[
     CHECK(here.ends_with("go on"));
 }
 
-TEST_CASE("unfinished: what the user adds belongs to the goal, which is still known without it",
-          "[app]") {
+TEST_CASE("unfinished: what a run had reported is kept with it", "[app]") {
     Unfinished run;
-    run.goal = "THE-GOAL\nin two lines";
-    CHECK(first_goal(run) == "THE-GOAL\nin two lines");
-    add_to_goal(run, "and tests");
-    add_to_goal(run, "go on");
-    CHECK(run.goal == "THE-GOAL\nin two lines\nThe user added: and tests\nThe user added: go on");
-    CHECK(first_goal(run) == "THE-GOAL\nin two lines");
-
-    agent::Pins typed; // while it ran
-    typed.goal = "THE-GOAL";
-    typed.user_lines = {"no PR"};
-    run.goal = typed.goal_with_user_lines();
-    REQUIRE(run.goal.contains("no PR"));
-    add_to_goal(run, "go on");
-    CHECK(first_goal(run) == "THE-GOAL");
+    run.goal = "THE-GOAL";
+    run.report = "BUILT\n\"it\"";
+    WorkState state{.run = run};
+    CHECK(work_state_from(to_json(state)).run == state.run);
+    run.report.clear();
+    state.run = run;
+    CHECK_FALSE(to_json(state).contains("report")); // reads as it always did
 }
 
 TEST_CASE("unfinished: a cut-off line says by what, and that it is not to be taken up", "[app]") {

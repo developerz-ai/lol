@@ -543,10 +543,11 @@ boost::asio::awaitable<std::expected<provider::Endpoint, provider::Error>> Model
         }
         if (!resolved) {
             auto e = unknown_provider(provider_name);
-            e.kind = provider::ErrorKind::key;
+            const bool unset = resolved.error().code == config::Code::missing_key;
+            e.kind = unset ? provider::ErrorKind::unset : provider::ErrorKind::key;
             // Without the provider's name: describe() puts Error::provider in front.
-            const auto& [code, message, fix] = resolved.error();
-            e.message = std::format("{}{}", message, fix.empty() ? "" : " (" + fix + ")");
+            e.message = std::move(resolved.error().message);
+            e.fix = unset ? no_list(entry, e, {}).fix() : std::move(resolved.error().fix);
             co_return std::unexpected(std::move(e));
         }
         key = std::move(*resolved);
@@ -1278,7 +1279,7 @@ std::shared_ptr<ModelHub::Question> ModelHub::question(const std::string& provid
 }
 
 std::string ModelHub::no_help(const provider::Error& error) const {
-    if (error.kind == provider::ErrorKind::trust) {
+    if (!error.fix.empty()) {
         return std::format(
             "{}/{}: {}, fix: {}", error.provider, error.model, error.message, error.fix);
     }
@@ -1422,9 +1423,11 @@ ModelHub::ask(const ModelRef& ref,
         !route->router->is_no_help(route->router->targets().front())) {
         relay_.on_failover(*missed, route->router->targets().front()); // it is of use again
     }
-    if (!reply && missed &&
-        (provider::is_retryable(*missed) || provider::fails_for_good(*missed)) &&
-        provider::fails_for_good(reply.error())) {
+    const bool gone = missed && provider::fails_for_good(*missed);
+    if (!reply && gone && provider::is_retryable(reply.error())) {
+        reply.error().no_help.push_back(std::move(*missed)); // so the other one is waited for
+    } else if (!reply && missed && (gone || provider::is_retryable(*missed)) &&
+               provider::fails_for_good(reply.error())) {
         // The first ref could not be reached. It may be back, and who stood in ends nothing; or
         // neither will, and the user hears of both.
         auto first = std::move(reply.error());

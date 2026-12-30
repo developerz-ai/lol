@@ -45,9 +45,9 @@ struct Failure {
         other,
         provider, // the provider refused or never answered
         content,  // what was sent: its filter refused it, or it breaks on it, the same each time
-        human,    // and only a person can change that: payment, a key refused or not to be read
+        human,    // and only a person can change that: payment, a refused key, a key's command
         machine // the same, on this machine, and lol has to start again for it: a certificate that
-                // is ruled out here
+                // is ruled out here, a key's variable that is not set
     };
 
     std::string message;

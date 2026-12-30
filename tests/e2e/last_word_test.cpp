@@ -170,7 +170,8 @@ TEST_CASE(
     // Failure first: exit 1 as for work that is not convincing, not a word of the key but in the
     // report, and the run was over: `next:` began another one, 'prove it'.
     ScriptedModel model{kModel};
-    model.main({{Say{report("BUILT")}},
+    const std::string key = "e2e-not-a-real-key"; // LolWorld's
+    model.main({{Say{report("BUILT with " + key)}},
                 {Say{"STILL-THERE, see above."}},
                 {Say{"PROVEN: all of it is in place, see above."}}});
     model.judge({ScriptedModel::met()});
@@ -182,11 +183,15 @@ TEST_CASE(
                    : answer(q);
     });
     r.world.set("GITHUB_ACTIONS=true");
-    const bool json = GENERATE(false, true);
-    CAPTURE(json);
+    // Of a repo's command the conversation holds the page, and not the line that is the goal.
+    std::filesystem::create_directories(r.repo.root() / ".claude" / "commands");
+    std::ofstream(r.repo.root() / ".claude" / "commands" / "lgoal.md") << "PAGE: $ARGUMENTS\n";
+    const auto [json, line] =
+        GENERATE(table<bool, std::string>({{false, "THE-GOAL"}, {true, "/lgoal THE-GOAL"}}));
+    CAPTURE(json, line);
     const auto ran = r.world.run(r.repo.root(),
-                                 json ? std::vector<std::string>{"-p", "--json", "THE-GOAL"}
-                                      : std::vector<std::string>{"-p", "THE-GOAL"});
+                                 json ? std::vector<std::string>{"-p", "--json", line}
+                                      : std::vector<std::string>{"-p", line});
     REQUIRE(ran.has_value());
     INFO(show(*ran));
     CHECK(ran->exit.code == 2);
@@ -202,6 +207,10 @@ TEST_CASE(
     if (json) {
         CHECK(last(ran->out, "done").at("continue").as_string() == next);
     }
+    std::ifstream in(r.world.home() / ".lol" / "lol.db", std::ios::binary);
+    const std::string stored{std::istreambuf_iterator<char>(in), {}};
+    CHECK(stored.contains(R"("report":"BUILT with «redacted»)"));
+    CHECK_FALSE(stored.contains(key));
 
     // Once while the key is still refused, once after: each has the report, whatever main says.
     for (const bool works : {false, true}) {
@@ -223,12 +232,17 @@ TEST_CASE("e2e: at the prompt a run whose judge is out of reach waits for the us
     const std::string what = GENERATE("refused", "not set", "no command", "certificate");
     CAPTURE(what);
     const bool certificate = what == "certificate";
+    const bool restarts = certificate || what == "not set"; // what lol reads once
     ScriptedModel model{kModel};
-    model.main(
-        {{Call{"j0", "set_models", R"({"role":"judge","model":"spare.x/judge-1","until":"exit"})"}},
-         {Say{"JUDGE-MOVED"}},
-         {Say{report("BUILT")}},
-         {Say{"PROVEN: all of it is in place, see above."}}});
+    std::vector<ScriptedModel::Turn> turns{
+        {Call{"j0", "set_models", R"({"role":"judge","model":"spare.x/judge-1","until":"exit"})"}},
+        {Say{"JUDGE-MOVED"}},
+        {Say{report("BUILT")}}};
+    if (what == "refused") {
+        turns.push_back({Say{"IN-THE-MENU, see above."}});
+    }
+    turns.push_back({Say{"PROVEN: all of it is in place, see above."}});
+    model.main(std::move(turns));
     model.judge({ScriptedModel::met()});
     const auto refused = std::make_shared<std::atomic<bool>>(true);
     const auto spare = FakeProvider::start([refused,
@@ -265,14 +279,23 @@ TEST_CASE("e2e: at the prompt a run whose judge is out of reach waits for the us
                      : what == "no command" ? "exited 3"
                                             : "KEY-IS-OFF"));
     CHECK(repl.shows("stopped: not proven"));
-    CHECK(repl.shows(certificate ? "fix: put that right and start lol again: lol -c goes on"
-                                 : "fix: add credit or a working key; then: go on"));
-    CHECK(repl.shows("Any line you type goes on with this run; /goal <what> starts another"));
+    CHECK(repl.shows(restarts ? "fix: put that right and start lol again: lol -c goes on"
+                              : "fix: add credit or a working key; then: go on"));
     CHECK(repl.shows("\x1b]2;⏸ lol")); // blocked, not stopped
+    constexpr std::string_view kJoins =
+        "Any line you type goes on with this run; /goal <what> starts another";
+    CHECK(repl.since().contains(kJoins) == !restarts); // it would be paid for, and for nothing
+    if (what == "refused") { // a line in the goal's own words, and refused once more
+        repl.mark();
+        repl.type("THE-GOAL in the menu, too");
+        CHECK(repl.shows("IN-THE-MENU"));
+        CHECK(repl.shows(kJoins));
+        CHECK(repl.shows("\x1b]2;⏸ lol"));
+    }
     repl.mark();
-    if (certificate) {
+    if (restarts) {
         CHECK(repl.quit());
-        repl.world().set("SSL_CERT_FILE=");
+        repl.world().set(certificate ? "SSL_CERT_FILE=" : "SPARE_KEY=KEY-SPARE-9876543210");
         repl.start({"-c"}); // the judge until exit is main's model again
     } else {
         *refused = false;

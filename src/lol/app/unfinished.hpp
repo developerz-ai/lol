@@ -23,7 +23,8 @@ struct Unfinished {
     std::string goal; // what the judge holds the run to, whatever was typed since
     std::vector<std::string> done_when;
     std::vector<std::string> gaps;
-    std::string model; // what its command's `model:` names; empty = the session's
+    std::string report{}; // what it had delivered or still owes the user (agent::Report::text)
+    std::string model;    // what its command's `model:` names; empty = the session's
     PlanProgress plan{};
     bool judged = true;
     // A repo's command or a skill of the user's: its turn ends as a message's does, and it may ask
@@ -70,12 +71,6 @@ struct WorkState {
 [[nodiscard]] std::string to_json(const WorkState& state);
 // Text that does not parse is an empty state: the session still resumes as a conversation.
 [[nodiscard]] WorkState work_state_from(std::string_view json);
-
-// What the user types at an open run belongs to its goal: the judge reads that, and not the
-// conversation.
-void add_to_goal(Unfinished& run, std::string_view line);
-// The goal without what was added: as the conversation holds it.
-[[nodiscard]] std::string first_goal(const Unfinished& run);
 
 // What cut a plain line off.
 enum class CutOff : std::uint8_t {

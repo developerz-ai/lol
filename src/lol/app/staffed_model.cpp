@@ -209,8 +209,7 @@ StaffedModel::stream(const provider::Request& request, provider::EventSink& sink
             say_stands_in(sent.model, reply.error());
         } else if (const auto& why = reply.error(); !provider::is_retryable(why)) {
             give_up(sent.model,
-                    why.kind == provider::ErrorKind::trust
-                        ? std::format("{}, fix: {}", why.message, why.fix)
+                    !why.fix.empty()  ? std::format("{}, fix: {}", why.message, why.fix)
                     : why.status != 0 ? std::format("HTTP {}", why.status)
                                       : std::string{provider::to_string(why.kind)});
         }

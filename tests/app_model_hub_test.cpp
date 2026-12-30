@@ -1950,7 +1950,7 @@ TEST_CASE("hub: a key that cannot be read is told apart from a config that is wr
     auto hub = r.hub(false);
     const auto failed = ask(hub, "openrouter/z-ai/glm-5.3");
     REQUIRE_FALSE(failed.has_value());
-    CHECK(failed.error().kind == provider::ErrorKind::key);
+    CHECK(failed.error().kind == provider::ErrorKind::unset);
     CHECK(provider::fails_for_good(failed.error()));
     CHECK(provider::describe(failed.error()).contains("key $NOT_SET is not set"));
     CHECK(r.net.requests.empty());
@@ -2448,7 +2448,7 @@ TEST_CASE("failover: a first key that cannot be read is told though a fallback f
     r.router.script.emplace_back(response(404, "no such model"));
     const auto reply = ask(hub, "dead/z-ai/glm-5.3");
     REQUIRE_FALSE(reply.has_value());
-    CHECK(reply.error().kind == provider::ErrorKind::key);
+    CHECK(reply.error().kind == provider::ErrorKind::unset);
     REQUIRE(reply.error().no_help.size() == 1);
     CHECK(reply.error().no_help.front().status == 404);
 }
@@ -3320,7 +3320,8 @@ TEST_CASE("hub: why a first key did not come is told", "[app][provider][failover
     auto hub = r.hub();
     const auto reply = ask(hub, kKeyed);
     REQUIRE_FALSE(reply.has_value());
-    CHECK(reply.error().message.contains("a `!command` key exited 3 (run it in a shell)"));
+    CHECK(reply.error().message == "a `!command` key exited 3");
+    CHECK(reply.error().fix == "run it in a shell");
     CHECK(r.calls().empty());
 }
 
@@ -3547,6 +3548,26 @@ TEST_CASE("failover: a run its fallback has carried waits out an outage of that 
     const auto reply = ask(hub, "dead/z-ai/glm-5.3");
     REQUIRE(reply.has_value());
     CHECK(reply->provider == "openrouter");
+}
+
+TEST_CASE("failover: a run whose first key is not set waits for the fallback, and says so",
+          "[app][provider][failover]") {
+    // Failure first: it said that it waits for the model that has no key, and not that it has none.
+    FailoverRig r;
+    r.dead_key = "$NOT_SET";
+    auto hub = r.hub(kChain);
+    REQUIRE(ask(hub, "dead/z-ai/glm-5.3").has_value());
+    for (int i = 0; i < 7; ++i) {
+        r.router.script.emplace_back(response(503, "busy"));
+    }
+    const auto reply = ask(hub, "dead/z-ai/glm-5.3");
+    REQUIRE(reply.has_value());
+    CHECK(reply->provider == "openrouter");
+    CHECK(r.seen.events() ==
+          std::vector<std::string>{
+              "wait openrouter 503; dead/z-ai/glm-5.3: key $NOT_SET is not set, fix: export "
+              "NOT_SET=… (a key that works), or: lol connect http://127.0.0.1:9/v1",
+              "over openrouter 1"});
 }
 
 TEST_CASE("failover: a run waits for its model while the fallback's key is refused",

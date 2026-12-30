@@ -518,6 +518,12 @@ std::string with_all_sections(std::string report) {
     return report;
 }
 
+bool ends_with_report(const provider::Message& reply) {
+    const auto calls = tool_calls_of(reply);
+    return is_final_report(provider::text_of(reply)) && !calls.empty() &&
+           std::ranges::all_of(calls, [](const auto* call) { return call->name == "todo"; });
+}
+
 void Report::add(std::string said) {
     if (!kept()) {
         parts_.clear();
@@ -605,42 +611,33 @@ std::string Report::owed() const {
     return out;
 }
 
-Report
-report_before_stop(const provider::Messages& history, std::string_view goal, bool delivered) {
-    // Not a gap in the goal's words, nor the turn that takes the run up again: what was reported
-    // stands before those. After a compaction that turn can be all that names the goal.
-    const auto names_goal = [goal](const provider::Message& message, bool resumed) {
-        const auto text = provider::text_of(message);
-        return message.role == provider::Role::user && text.contains(goal) &&
-               text.contains(kResumed) == resumed && !text.starts_with(kGapsHead);
-    };
-    if (goal.empty()) {
-        return {}; // the run begins
+Report report_before_stop(const provider::Messages& history, std::string_view goal) {
+    // A last reply that was stopped halfway (Agent::keep_stopped_reply) is no end of a run.
+    const bool answered = !history.empty() && history.back().role == provider::Role::assistant &&
+                          history.back().stop != provider::StopReason::max_tokens;
+    if (goal.empty() || history.empty() || answered ||
+        (history.back().role == provider::Role::tool && history.size() > 1 &&
+         ends_with_report(history[history.size() - 2]))) {
+        return {};
     }
     auto from = history.size();
-    while (from > 0 && !names_goal(history[from - 1], /*resumed=*/false)) {
+    while (from > 0 && !(history[from - 1].role == provider::Role::user &&
+                         provider::text_of(history[from - 1]).contains(goal))) {
         --from;
     }
     if (from == 0) {
-        while (from < history.size() && !names_goal(history[from], /*resumed=*/true)) {
-            ++from;
-        }
+        return {}; // the goal was never asked in it: another run's history
     }
     Report report;
     for (auto i = from; i < history.size(); ++i) {
         const auto& message = history[i];
-        const auto text = provider::text_of(message);
         if (message.role == provider::Role::assistant &&
             (tool_calls_of(message).empty() ? message.stop == provider::StopReason::end_turn
-                                            : is_final_report(text))) {
-            report.add(text);
-        } else if (message.role == provider::Role::user &&
-                   (text.starts_with(kGapsHead) || text.contains(kNoJudge))) {
+                                            : is_final_report(provider::text_of(message)))) {
+            report.add(provider::text_of(message));
+        } else if (provider::text_of(message).starts_with(kGapsHead)) {
             report.stands();
         }
-    }
-    if (delivered) {
-        report.stands();
     }
     return report.kept() ? std::move(report) : Report{};
 }

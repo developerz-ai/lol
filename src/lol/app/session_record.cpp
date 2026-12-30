@@ -634,6 +634,7 @@ WorkState Session::work_state() {
         }
         std::ranges::for_each(state.run->done_when, scrub);
         std::ranges::for_each(state.run->gaps, scrub);
+        scrub(state.run->report);
         std::ranges::for_each(state.run->so_far.files, scrub, &FileChange::path);
         std::ranges::for_each(state.run->so_far.checks, scrub, &PastCheck::command);
     }
