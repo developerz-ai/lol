@@ -997,6 +997,7 @@ TEST_CASE("scrub: a private key in the strings of a source is known, however the
         {"'", "||", "--"},                             // SQL
         {"'", "||", "/* isn't */ --"},                 // and with both of its comments
         {"\"", "&", "'"},                              // Visual Basic
+        {"b'", "+", "#", "", "'"},                     // Python, whose `'` stands behind a letter
         {"\"", "", "//"},                              // C
         {"'", "", "#"},                                // Python
         {"\"", ",", "//"},                             // an array
@@ -1118,6 +1119,62 @@ TEST_CASE("scrub: a private key in raw strings of C++, whose names are no letter
                     text = as_json(text);
                 }
             }
+        }
+    }
+}
+
+TEST_CASE("scrub: a private key in a source with other quotes and openers around its strings",
+          "[config][scrub]") {
+    // All in one line, as one piece a line is found by its letters, too.
+    for (const auto& seed : lol::test::der_seeds()) {
+        const auto key = lol::test::der_keys(seed).front();
+        const auto pieces = [&key](std::string_view before, std::string_view after) {
+            std::string out;
+            for (std::size_t at = 0, n = 2; at < key.letters.size(); at += 8, ++n) {
+                out += std::vformat(before, std::make_format_args(n)) + "\"" +
+                       key.letters.substr(at, 8) + "\"" + std::string(after);
+            }
+            return out;
+        };
+        // Failure first: the last opener in front of the header was taken for that of its string,
+        // also one that is only named in there, or in a comment above.
+        const auto decoys = [&](std::string_view above, std::string_view inside) {
+            return std::format("{}k = R\"pem(as in {} here\n{})pem\" \"\\n\" {}\"\\n{}\";",
+                               above,
+                               inside,
+                               key.begin(),
+                               pieces("", " "),
+                               key.end());
+        };
+        // Failure first: the `'` of a number opened a string, which had the next piece outside.
+        const auto among = [&](std::string_view before, std::string_view after) {
+            const int one = 1;
+            const int last = 10;
+            return std::format("k = {}\"{}\\n\"{}{}{}\"\\n{}\"{};",
+                               std::vformat(before, std::make_format_args(one)),
+                               key.begin(),
+                               after,
+                               pieces(before, after),
+                               std::vformat(before, std::make_format_args(last)),
+                               key.end(),
+                               after);
+        };
+        for (const std::string& text : {
+                 decoys("", "R\"x("),
+                 decoys("// R\"y(\n", "R\"x("),
+                 decoys("// R\"y(\n", "LR\"a\"b( R\"( R\"R\"c("),
+                 decoys("", "R\"1( R\"2( R\"3( R\"4( R\"5( R\"6( R\"7("),
+                 among("{{{}'000, ", "}, "),
+                 among("{{0x{}F'FF'00, ", "}, "),
+                 among("{{'\"', {}'000, ", "}, "),
+                 among("{{'\\\"', 'x', {}, ", "}, "),
+                 among("({}, ", " as &'static str), "),
+                 among("(x' {} <> ", " <> f'), "),
+             }) {
+            CAPTURE(text);
+            const auto clean = lol::config::scrubbed(text, nullptr);
+            CHECK(clean.contains(r()));
+            CHECK_FALSE(clean.contains("the header"));
         }
     }
 }

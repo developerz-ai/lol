@@ -475,39 +475,45 @@ std::string raw_closer(std::string_view text, std::size_t at) {
     return opens ? ")" + std::string(name.substr(0, end)) + '"' : std::string();
 }
 
-// What may close the raw string that a text ends in: the last one that is opened there and not
-// closed. More than one where its name has an `R"` in it. Not those of earlier ones, which would
-// only cost their time.
+// What may close the raw string that a text ends in, for each that is opened there: one may only be
+// named in a comment, or inside of the right one. The last few, for the time that many would cost.
 std::vector<std::string> open_raw(std::string_view text) {
+    constexpr std::size_t kMost = 8;
     std::vector<std::string> closers;
-    std::size_t last = 0; // where that one starts
-    for (auto at = text.find("R\""); at != std::string_view::npos; at = text.find("R\"", at + 1)) {
-        const auto closer = raw_closer(text, at);
-        const auto inside = at + closer.size() + 1;
-        if (!closer.empty() && text.find(closer, inside) == std::string_view::npos) {
-            if (inside != last) {
-                closers.clear();
-            }
-            closers.push_back(closer);
-            last = inside;
+    for (auto at = text.rfind("R\""); at != std::string_view::npos && closers.size() < kMost;
+         at = at == 0 ? std::string_view::npos : text.rfind("R\"", at - 1)) {
+        auto closer = raw_closer(text, at);
+        if (!closer.empty() && !std::ranges::contains(closers, closer)) {
+            closers.push_back(std::move(closer));
         }
     }
     return closers;
 }
 
+// One way to read a text as the source of a program.
+struct Way {
+    std::string closer;      // of the string that it starts in; empty: it starts in none
+    std::string_view quotes; // that open a string
+    Comments comments;
+    bool raw = false; // whether R"name( opens one, too
+};
+
 // The letters of a key that stand in the strings of a source. What joins those is outside of them:
-// a `+`, a comma, a call, blanks, a comment. `closer`: what closes the string that the text starts
-// in, empty: it starts in none. `raw`: it has raw strings of C++. Empty: the strings have no key.
-std::string
-in_strings(std::string_view text, std::string closer, const Comments& comments, bool raw) {
+// a `+`, a comma, a call, blanks, a comment. Empty: the strings have no key.
+std::string in_strings(std::string_view text, Way way) {
     std::string out;
+    auto& closer = way.closer;
     for (std::size_t i = 0; i < text.size();) {
         if (closer.empty()) {
-            const auto next = comment_end(text, i, comments);
+            const auto next = comment_end(text, i, way.comments);
             if (next == i) {
-                closer = raw ? raw_closer(text, i) : std::string();
+                closer = way.raw ? raw_closer(text, i) : std::string();
                 i += closer.size(); // and the one letter more
-                if (closer.empty() && kQuotes.contains(text[i])) {
+                // Where a `'` opens no string, it may stand around a letter that is a quote.
+                if (!way.quotes.contains('\'') && text.substr(i).starts_with("'\"'")) {
+                    i += 2;
+                }
+                if (closer.empty() && way.quotes.contains(text[i])) {
                     closer = text[i];
                 }
             }
@@ -532,25 +538,50 @@ in_strings(std::string_view text, std::string closer, const Comments& comments, 
 
 // Whether a text is the source of a program with all of a key in its strings. `front`: what stands
 // before the header, whose raw string is closed in the text by a name that only the front has.
-// Which comments the source has is not known, nor whether the header stands in a string, nor
-// whether R"x"+f(…) is a raw string of C++ or Python's R"x", so each way is tried: no other than
-// the right one gives a key.
+// Which language it is in is not known, so each way is tried: with which comments; whether a `'`
+// opens a string or stands in a number (1'000), a name (x') or a lifetime ('a); whether R"x"+f(…)
+// is a raw string of C++ or Python's R"x"; whether the header stands in a string. No other than the
+// right one gives a key.
 bool holds_key_in_strings(std::string_view front, std::string_view text) {
     if (text.find_first_of(kQuotes) == std::string_view::npos) {
         return false; // most texts, at a tenth of the time
     }
-    const std::array<std::string, 4> plain{"\"", "'", "`", ""};
-    const auto raw = open_raw(front);
-    return std::ranges::any_of(kComments, [&](const Comments& comments) {
-        const auto is_key = [&](bool has_raw) {
-            return [&, has_raw](const std::string& closer) {
-                return is_whole_key({in_strings(text, closer, comments, has_raw)});
+    // What is not in the text makes no difference.
+    const auto absent = [text](std::string_view sign) { return !text.contains(sign); };
+    std::vector<std::string> closers{"", "\"", "'", "`"};
+    std::erase_if(closers, absent);
+    auto raw = open_raw(front);
+    std::erase_if(raw, absent);
+    std::vector<Comments> all_comments;
+    for (auto comments : kComments) {
+        std::ranges::replace_if(comments, absent, "");
+        if (!std::ranges::contains(all_comments, comments)) {
+            all_comments.push_back(comments);
+        }
+    }
+    const bool one_quote = absent("'") && absent("`");
+    for (const auto quotes : {kQuotes, kQuotes.substr(0, 1)}) {
+        for (const auto& comments : all_comments) {
+            const auto is_key = [&](bool has_raw) {
+                return [&, has_raw](const std::string& closer) {
+                    return is_whole_key({in_strings(text,
+                                                    {.closer = closer,
+                                                     .quotes = quotes,
+                                                     .comments = comments,
+                                                     .raw = has_raw})});
+                };
             };
-        };
-        return std::ranges::any_of(plain, is_key(false)) ||
-               std::ranges::any_of(raw, is_key(true)) ||
-               (text.contains("R\"") && std::ranges::any_of(plain, is_key(true)));
-    });
+            if (std::ranges::any_of(closers, is_key(false)) ||
+                std::ranges::any_of(raw, is_key(true)) ||
+                (!absent("R\"") && std::ranges::any_of(closers, is_key(true)))) {
+                return true;
+            }
+        }
+        if (one_quote) {
+            break;
+        }
+    }
+    return false;
 }
 
 // Whether what stands between the header of a private key and its END line is its body, at whatever
