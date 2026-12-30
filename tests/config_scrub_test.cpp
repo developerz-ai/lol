@@ -988,25 +988,30 @@ TEST_CASE("scrub: a private key in the strings of a source is known, however the
     };
 
     const auto language = GENERATE(values<Language>({
-        {"\"", "+", "//"},                  // Java, JavaScript, C#, Go
-        {"'", "+", "#"},                    // Python
-        {"`", "+", "/*", " */"},            // JavaScript
-        {"'", ".", "#"},                    // PHP, Perl
-        {"\"", "..", "--"},                 // Lua
-        {"\"", "<<", "//"},                 // C++
-        {"'", "||", "--"},                  // SQL
-        {"'", "||", "/* isn't */ --"},      // and with both of its comments
-        {"\"", "&", "'"},                   // Visual Basic
-        {"\"", "", "//"},                   // C
-        {"'", "", "#"},                     // Python
-        {"\"", ",", "//"},                  // an array
-        {"\"", ",", ";"},                   // an assembler
-        {"'", ").append(", "//"},           // a call for each
-        {"\"", "\\", ""},                   // a shell
-        {"u8R\"(", "", "/*", " */", ")\""}, // the raw strings of C++
-        {"r#\"", ",", "//", "", "\"#"},     // of Rust
-        {"#\"", "+", "//", "", "\"#"},      // of Swift
-        {"R\"", "", "#", "", "\""},         // of Python, and its long ones
+        {"\"", "+", "//"},                             // Java, JavaScript, C#, Go
+        {"'", "+", "#"},                               // Python
+        {"`", "+", "/*", " */"},                       // JavaScript
+        {"'", ".", "#"},                               // PHP, Perl
+        {"\"", "..", "--"},                            // Lua
+        {"\"", "<<", "//"},                            // C++
+        {"'", "||", "--"},                             // SQL
+        {"'", "||", "/* isn't */ --"},                 // and with both of its comments
+        {"\"", "&", "'"},                              // Visual Basic
+        {"\"", "", "//"},                              // C
+        {"'", "", "#"},                                // Python
+        {"\"", ",", "//"},                             // an array
+        {"\"", ",", ";"},                              // an assembler
+        {"'", ").append(", "//"},                      // a call for each
+        {"\"", "\\", ""},                              // a shell
+        {"u8R\"(", "", "/*", " */", ")\""},            // the raw strings of C++
+        {"R\"pem(", "", "//", "", ")pem\""},           // which may have a name
+        {"LR\"x\"y(", "\"\\n\"", "//", "", ")x\"y\""}, // with a quote in it
+        {"UR\"R\"MC(", ",", "/*", " */", ")R\"MC\""},
+        {"R\"0123456789abcdef(", "", "//", "", ")0123456789abcdef\""}, // the longest one
+        {"R\"", "+s(\"\")+", "#", "", "\""}, // of Python, which looks like it: R"MC4C"+s(
+        {"r#\"", ",", "//", "", "\"#"},      // of Rust
+        {"#\"", "+", "//", "", "\"#"},       // of Swift
+        {"R\"", "", "#", "", "\""},          // of Python, and its long ones
         {"rb\"\"\"", "+", "#", "", "\"\"\""},
         {"@\"", "+", "//", "", "\""}, // of C#
     }));
@@ -1051,6 +1056,98 @@ TEST_CASE("scrub: a private key in the strings of a source is known, however the
             }
         }
     }
+}
+
+TEST_CASE("scrub: a private key in raw strings of C++, whose names are no letters of it",
+          "[config][scrub]") {
+    const auto as_json = [](std::string_view text) {
+        std::string out;
+        for (const char c : text) {
+            out += c == '\n'               ? "\\n"
+                   : c == '"' || c == '\\' ? std::string{'\\', c}
+                                           : std::string(1, c);
+        }
+        return out;
+    };
+    const auto raw = [](std::string_view name, std::string_view text) {
+        return std::format("R\"{0}({1}){0}\"", name, text);
+    };
+    for (const auto& seed : lol::test::der_seeds()) {
+        const auto key = lol::test::der_keys(seed).front();
+        std::vector<std::string> four;
+        for (std::size_t at = 0; at < key.letters.size(); at += 4) {
+            four.push_back(key.letters.substr(at, 4));
+        }
+        const auto rest = [&four](std::size_t from, const auto& literal) {
+            std::string out;
+            for (std::size_t i = from; i < four.size(); ++i) {
+                out += literal(four.at(i), i) + " ";
+            }
+            return out;
+        };
+        const auto plain = [](std::string_view text, std::size_t) {
+            return std::format("\"{}\"", text);
+        };
+        for (const std::string name :
+             {"pem", "x\"y", "", "\"", "MC4C", "R\"", "R\"R\"x", "//", "'"}) {
+            const auto named = [&](std::string_view text, std::size_t) { return raw(name, text); };
+            const auto own = [&](std::string_view text, std::size_t i) {
+                return raw(std::format("{}{}", i, name), text);
+            };
+            const auto head = raw(name, key.begin());
+            const auto with_first =
+                raw(name, "s = R\"y(web)y\"; " + key.begin() + "\n" + four.front());
+            const auto foot = raw(name, key.end());
+            // Failure first, each of them: the name was taken for letters of the key, a quote in it
+            // for the end of the string, and the closer of the header's own string was guessed.
+            for (const std::string& source : {
+                     head + rest(0, named) + foot,
+                     head + " " + rest(0, own) + foot,
+                     with_first + " " + rest(1, plain) + "\"" + key.end() + "\"",
+                     with_first + "\"\\n\"" + rest(1, plain) + foot,
+                     with_first + "\"\\n\"" + rest(1, named) + foot,
+                     with_first + "\n" + rest(1, own) + foot,
+                     "\"" + key.begin() + "\\n\" /* )" + name + "\" */ " + rest(0, named) + foot,
+                 }) {
+                auto text = "auto a = R\"x(web)x\", k = " + source + ";\n";
+                for (int depth = 0; depth < 3; ++depth) {
+                    CAPTURE(name, depth, text);
+                    const auto clean = lol::config::scrubbed(text, nullptr);
+                    CHECK(clean.contains(r()));
+                    CHECK_FALSE(clean.contains("the header"));
+                    text = as_json(text);
+                }
+            }
+        }
+    }
+}
+
+TEST_CASE("scrub: a private key in raw strings is the same in a part of a text",
+          "[config][scrub]") {
+    // What stands in front of the header says how its string is closed. A cut looks no further than
+    // the longest key, so it would not see that of a key which is as long.
+    const auto key = lol::test::der_keys(lol::test::der_seeds().front()).at(3);
+    REQUIRE(key.kind == "PKCS#1");
+    std::string pieces;
+    for (std::size_t at = 0; at < key.letters.size(); at += 8) {
+        pieces += std::format(" R\"pem({})pem\"", key.letters.substr(at, 8));
+    }
+    std::size_t known = 0;
+    for (const std::size_t room : {0UZ, 1UZ, 5UZ, 6UZ, 7UZ, 100UZ, 255UZ, 256UZ, 257UZ, 1000UZ}) {
+        auto text = key.begin() + ")pem\"" + pieces;
+        const auto size = lol::config::kLongestSecret - room - std::string_view(" R\"pem(").size();
+        REQUIRE(text.size() + key.end().size() < size);
+        text += std::string(size - text.size() - key.end().size(), ' ') + " R\"pem(" + key.end();
+        REQUIRE(text.size() == lol::config::kLongestSecret - room);
+        text = std::string(3000, '.') + "\nk = R\"pem(" + text;
+        const bool whole = lol::config::scrubbed(text, nullptr).ends_with(r());
+        const auto cut = lol::config::first_bytes(text, text.size() - 1, nullptr);
+        CAPTURE(room, whole);
+        CHECK(cut.ends_with("k = R\"pem(") == whole);
+        CHECK(whole == (room >= std::string_view("R\"pem(").size()));
+        known += whole ? 1 : 0;
+    }
+    CHECK(known == 7);
 }
 
 TEST_CASE("scrub: the strings of a source that has a private key may stand in other text",

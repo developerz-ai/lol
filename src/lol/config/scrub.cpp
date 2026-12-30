@@ -461,19 +461,60 @@ std::size_t comment_end(std::string_view text, std::size_t at, const Comments& c
 
 constexpr std::string_view kQuotes = "\"'`"; // each opens a string and closes that one
 
+// What closes the raw string of C++ that starts at `at`, R"name(…)name": all of `)name"`, which is
+// one letter shorter than what opens it. Empty: none starts there.
+std::string raw_closer(std::string_view text, std::size_t at) {
+    constexpr std::size_t kLongestName = 16;
+    constexpr std::string_view kOpener = "R\"";
+    if (!text.substr(at).starts_with(kOpener)) {
+        return {};
+    }
+    const auto name = text.substr(at + kOpener.size(), kLongestName + 1);
+    const auto end = name.find_first_of(" \t\r\n()\\");
+    const bool opens = end != std::string_view::npos && name[end] == '(';
+    return opens ? ")" + std::string(name.substr(0, end)) + '"' : std::string();
+}
+
+// What may close the raw string that a text ends in: the last one that is opened there and not
+// closed. More than one where its name has an `R"` in it. Not those of earlier ones, which would
+// only cost their time.
+std::vector<std::string> open_raw(std::string_view text) {
+    std::vector<std::string> closers;
+    std::size_t last = 0; // where that one starts
+    for (auto at = text.find("R\""); at != std::string_view::npos; at = text.find("R\"", at + 1)) {
+        const auto closer = raw_closer(text, at);
+        const auto inside = at + closer.size() + 1;
+        if (!closer.empty() && text.find(closer, inside) == std::string_view::npos) {
+            if (inside != last) {
+                closers.clear();
+            }
+            closers.push_back(closer);
+            last = inside;
+        }
+    }
+    return closers;
+}
+
 // The letters of a key that stand in the strings of a source. What joins those is outside of them:
-// a `+`, a comma, a call, blanks, a comment. `open`: the quote of the string that the text starts
-// in, 0: it starts in none. Empty: the strings have no key.
-std::string in_strings(std::string_view text, char open, const Comments& comments) {
+// a `+`, a comma, a call, blanks, a comment. `closer`: what closes the string that the text starts
+// in, empty: it starts in none. `raw`: it has raw strings of C++. Empty: the strings have no key.
+std::string
+in_strings(std::string_view text, std::string closer, const Comments& comments, bool raw) {
     std::string out;
     for (std::size_t i = 0; i < text.size();) {
-        if (open == '\0') {
+        if (closer.empty()) {
             const auto next = comment_end(text, i, comments);
-            open = next == i && kQuotes.contains(text[i]) ? text[i] : '\0';
+            if (next == i) {
+                closer = raw ? raw_closer(text, i) : std::string();
+                i += closer.size(); // and the one letter more
+                if (closer.empty() && kQuotes.contains(text[i])) {
+                    closer = text[i];
+                }
+            }
             i = std::max(next, i + 1);
-        } else if (text[i] == open) {
-            open = '\0';
-            ++i;
+        } else if (text[i] == closer.front() && text.substr(i).starts_with(closer)) {
+            i += closer.size();
+            closer.clear();
         } else {
             const auto [sign, next] =
                 text[i] == '\\' ? escape_at(text, i) : std::pair(text[i], i + 1);
@@ -489,36 +530,48 @@ std::string in_strings(std::string_view text, char open, const Comments& comment
     return out;
 }
 
-// Whether a text is the source of a program with all of a key in its strings. Which comments that
-// has is not known, nor whether the header stands in a string, too, so each way is tried: no other
-// than the right one gives a key.
-bool holds_key_in_strings(std::string_view text) {
+// Whether a text is the source of a program with all of a key in its strings. `front`: what stands
+// before the header, whose raw string is closed in the text by a name that only the front has.
+// Which comments the source has is not known, nor whether the header stands in a string, nor
+// whether R"x"+f(…) is a raw string of C++ or Python's R"x", so each way is tried: no other than
+// the right one gives a key.
+bool holds_key_in_strings(std::string_view front, std::string_view text) {
     if (text.find_first_of(kQuotes) == std::string_view::npos) {
         return false; // most texts, at a tenth of the time
     }
-    return std::ranges::any_of(kComments, [text](const Comments& comments) {
-        return std::ranges::any_of(std::string_view("\"'`\0", 4), [&](char open) {
-            return is_whole_key({in_strings(text, open, comments)});
-        });
+    const std::array<std::string, 4> plain{"\"", "'", "`", ""};
+    const auto raw = open_raw(front);
+    return std::ranges::any_of(kComments, [&](const Comments& comments) {
+        const auto is_key = [&](bool has_raw) {
+            return [&, has_raw](const std::string& closer) {
+                return is_whole_key({in_strings(text, closer, comments, has_raw)});
+            };
+        };
+        return std::ranges::any_of(plain, is_key(false)) ||
+               std::ranges::any_of(raw, is_key(true)) ||
+               (text.contains("R\"") && std::ranges::any_of(plain, is_key(true)));
     });
 }
 
 // Whether what stands between the header of a private key and its END line is its body, at whatever
 // width that was wrapped: by its structure, or by its letters where it has none, as a key that is
 // encrypted under its `DEK-Info:`, or not all of it is there, or something else is between.
-bool wrapped_key(std::string_view between) {
+// `before`: the end of what stands in front of the header.
+bool wrapped_key(std::string_view before, std::string_view between) {
     if (between.contains(kPemBegin)) {
         return false; // which is looked at by itself
     }
     // JSON may have a source in it, and other JSON that one, but hardly any deeper.
+    std::string ahead(before);
     std::string text(between);
     for (int level = 0; level < 6; ++level) {
-        if (is_whole_key(runs_of(text)) || holds_key_in_strings(text)) {
+        if (is_whole_key(runs_of(text)) || holds_key_in_strings(ahead, text)) {
             return true;
         }
         if (!text.contains('\\')) {
             break;
         }
+        ahead = unescaped(ahead);
         text = unescaped(text);
     }
     // The ends of the lines above the END line, and of all by what the lines have in front of them:
@@ -956,10 +1009,18 @@ Scrubber::Found Scrubber::search(std::string_view text, char before, Unclosed un
                 const bool by_body = unclosed == Unclosed::by_body;
                 auto end = by_body ? footers.of(label, begin, body) : footers.any(body);
                 const auto broken_off = by_body ? body_end(text.substr(0, end), body) : text.size();
-                // No key behind it, up to an END line or not.
+                // No key behind it, up to an END line or not. What stands in front of the header
+                // says how its string is closed. With that a key is no longer than the longest one,
+                // so whoever searches a part of a text finds the same.
+                const auto in_front = [&] {
+                    constexpr std::size_t kMost = 256;
+                    const auto size = std::min({begin, kMost, kLongestSecret - (end - begin)});
+                    return text.substr(begin - size, size);
+                };
                 if (by_body && broken_off == body &&
                     (end == std::string_view::npos ||
-                     !wrapped_key(text.substr(body, text.rfind(kPemEnd, end) - body)))) {
+                     !wrapped_key(in_front(),
+                                  text.substr(body, text.rfind(kPemEnd, end) - body)))) {
                     found.named.push_back(Span{.begin = begin, .end = body, .from = begin});
                     continue;
                 }
