@@ -597,6 +597,21 @@ TEST_CASE("run: a judge whose provider breaks on what it is shown is asked on, o
     CHECK(result.report.contains("it answers other requests"));
 }
 
+TEST_CASE("run: a judge whose certificate is ruled out is asked once", "[agent][run]") {
+    // Failure first: five tries with a pause before each, over what only the user can change.
+    Rig rig;
+    rig.model.push(say(std::string(kReport)));
+    rig.judge_model.respond([](const auto&) -> FakeProvider::Reply {
+        return std::unexpected(
+            lol::provider::Error{.kind = lol::provider::ErrorKind::trust, .message = "denied"});
+    });
+    const auto result = drive_rig(rig, "go");
+    CHECK(result.status == RunResult::Status::deferred);
+    CHECK(rig.judge_model.requests().size() == 1);
+    CHECK(result.report.starts_with(kReport));
+    CHECK(result.report.contains("denied"));
+}
+
 TEST_CASE("run: a judge that never answers defers the run, its work kept", "[agent][run]") {
     Rig rig;
     rig.model.push(say(std::string(kReport)));

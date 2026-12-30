@@ -8,6 +8,7 @@
 #include "support/scripted_model.hpp"
 
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 
 #include <algorithm>
 #include <chrono>
@@ -177,6 +178,26 @@ TEST_CASE("e2e: a key without credit: what to do, and the command goes on with t
     CHECK(again.out.contains("ANSWERED"));
 }
 
+TEST_CASE("e2e: CA certificates that cannot be loaded end a run at once, with what to do",
+          "[e2e]") {
+    FirstHour first{answers().responder()};
+    first.world.set("ANTHROPIC_BASE_URL=https://127.0.0.1:9");
+    first.world.set("SSL_CERT_FILE=/no/ca.pem");
+    const bool in_the_run = GENERATE(false, true); // else its list of models is asked first
+    CAPTURE(in_the_run);
+    const auto ran = in_the_run ? first.run({"-m", "env.anthropic/claude-e2e-1", "-p", "hello"})
+                                : first.run({"-p", "hello"});
+    INFO(show(ran));
+    CHECK(ran.exit.code == 2);
+    CHECK(ran.err.contains("cannot load CA certificates from '/no/ca.pem'"));
+    const std::string todo =
+        "fix: correct SSL_CERT_FILE, or unset it for the system's certificates";
+    const auto said = ran.err.find(todo);
+    CHECK(said != std::string::npos);
+    CHECK(ran.err.find(todo, said + 1) == std::string::npos); // once
+    CHECK_FALSE(ran.err.contains("working key"));
+}
+
 TEST_CASE("e2e: the first start says what to type, later ones do not", "[e2e]") {
     constexpr std::string_view kWelcome =
         "type what you want; /goal <what> works until it is done; / lists the commands";
@@ -204,6 +225,22 @@ TEST_CASE("e2e: in the REPL a refusal is shown whole, with what to do", "[e2e]")
     repl.type("hello");
     CHECK(repl.shows("purchase credits.")); // the end of it used to be cut off
     CHECK(repl.shows("fix: add credit"));
+    CHECK(repl.quit());
+}
+
+TEST_CASE("e2e: in the REPL a certificate that is ruled out is not blamed on the key", "[e2e]") {
+    Repl repl{answers()};
+    repl.start();
+    repl.type("hello");
+    REQUIRE(repl.done()); // so its model is known, and the next start asks for no list
+    REQUIRE(repl.quit());
+    repl.world().set("ANTHROPIC_BASE_URL=https://127.0.0.1:9");
+    repl.world().set("SSL_CERT_FILE=/no/ca.pem");
+    repl.start({"-c"});
+    repl.type("again");
+    CHECK(repl.shows("cannot load CA certificates from"));
+    CHECK(repl.shows("fix: put that right and start lol again"));
+    CHECK_FALSE(repl.since().contains("working key"));
     CHECK(repl.quit());
 }
 

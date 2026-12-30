@@ -388,9 +388,11 @@ std::int64_t reply_room(const ModelLimits& limits, std::int64_t wanted) {
 
 Failure failure_of(const provider::Error& error, std::string_view what) {
     const bool human = error.status == 401 || error.status == 403 || provider::out_of_credit(error);
+    const bool machine = error.kind == provider::ErrorKind::trust;
     const bool same_again = error.only_this || provider::refuses_content(error);
     return Failure{.message = std::string(what) + provider::describe(error),
                    .cause = same_again ? Failure::Cause::content
+                            : machine  ? Failure::Cause::machine
                             : human    ? Failure::Cause::human
                                        : Failure::Cause::provider};
 }

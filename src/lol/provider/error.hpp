@@ -24,6 +24,7 @@ enum class ErrorKind : std::uint8_t {
     config,    // nothing to call (empty model list, mixed profiles)
     store,     // lol.db could not be read or written
     broken,    // no usable response, the same each time: bad URL, redirects, malformed, too large
+    trust,     // this machine rules its certificate out, for as long as lol runs (net::Code::trust)
 };
 
 struct Error {
@@ -67,7 +68,8 @@ struct Error {
                                                      std::string_view sent);
 
 // The kind of a call that got no response: transport when the network may come back (DNS,
-// connect, TLS, timeout, a closed connection, the proxy), broken when asking again gets the same.
+// connect, TLS, timeout, a closed connection, the proxy), trust or broken when asking again gets
+// the same.
 [[nodiscard]] ErrorKind kind_of(net::Code code);
 // `provider` could not be asked at all.
 [[nodiscard]] Error from_net(const net::Error& error, std::string_view provider);
@@ -103,14 +105,15 @@ struct Error {
 // The same, after output had started: the reply is lost, and asking again can bring it whole.
 [[nodiscard]] bool is_cut_off(const Error& error);
 
-// The same call can work elsewhere: refused content, auth, payment, not-found, plus everything
-// retryable; never what a gateway marked not retryable (the call ends at once with its sentence).
-// Before any output, but for refused content: what came of that reply is void, and whoever asks the
-// next model says so (EventSink::on_restart).
+// The same call can work elsewhere: refused content, auth, payment, not-found, a certificate this
+// machine rules out, plus everything retryable; never what a gateway marked not retryable (the call
+// ends at once with its sentence). Before any output, but for refused content: what came of that
+// reply is void, and whoever asks the next model says so (EventSink::on_restart).
 [[nodiscard]] bool can_fail_over(const Error& error);
 
-// The fault of that model's own account or name (401, 402, 403, 404), not of the request, and no
-// wait cures it. Of one that stands in, it is no reason to give up on who may be back.
+// The fault of that model's own account or name (401, 402, 403, 404) or of its host's certificate
+// (ErrorKind::trust), not of the request, and no wait cures it. Of one that stands in, it is no
+// reason to give up on who may be back.
 [[nodiscard]] bool fails_for_good(const Error& error);
 
 // What a gateway that serves many accounts (multi-ai-router) says of its own refusal, in the
@@ -145,7 +148,8 @@ struct Park {
 
 // "mar/glm-5.4: 402 — out of credits (credits_exhausted)": one line for the user, with the
 // provider's own message and code taken out of its JSON body, control characters removed, cut to
-// 300 bytes. refuses_content(): "mar/glm-5.4: refused the content — …", whatever the status.
+// 300 bytes. refuses_content(): "mar/glm-5.4: refused the content — …", whatever the status. Behind
+// it `Error::fix`, where there is one.
 [[nodiscard]] std::string describe(const Error& error);
 
 // Why in a word or two, for a line that names the model already: "503", "content refused",

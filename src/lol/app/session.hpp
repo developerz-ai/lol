@@ -130,6 +130,7 @@ struct Outcome {
     bool not_proven = false; // over for good, and the judge never called it met
     // Only a person can fix it (payment, a refused key, a file it cannot read), and what it is.
     std::string blocked{};
+    bool restart = false; // it is this machine's certificates: the report says how, then lol anew
     std::vector<agent::Question> asked{}; // Exit::input: what the run stopped to ask
 };
 

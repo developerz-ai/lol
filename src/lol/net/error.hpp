@@ -12,7 +12,9 @@ enum class Code : std::uint8_t {
     bad_url,            // unparsable or unsupported URL
     resolve,            // DNS lookup failed
     connect,            // no endpoint accepted the TCP connection
-    tls,                // handshake failed, including certificate verification
+    tls,                // handshake failed, including a certificate that nobody vouches for
+    trust,              // this machine rules it out: a CA that cannot be loaded, a denied
+                        // certificate. The same for as long as this process runs
     timeout,            // connect timeout, or no bytes for the idle timeout
     cancelled,          // the caller's cancellation slot fired
     closed,             // peer closed before a complete response
@@ -46,6 +48,8 @@ struct Error {
         return "connect";
     case Code::tls:
         return "tls";
+    case Code::trust:
+        return "trust";
     case Code::timeout:
         return "timeout";
     case Code::cancelled:

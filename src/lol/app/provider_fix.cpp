@@ -94,6 +94,7 @@ NoList
 no_list(const config::Provider& provider, provider::Error error, const net::ProxyConfig& proxy) {
     error.provider.clear(); // the caller names it
     error.model.clear();
+    const auto fix = std::exchange(error.fix, {}); // it goes behind the reason, not into it
     NoList out{.why = provider::describe(error), .look = {}, .change = {}, .key = false};
     if (provider::out_of_credit(error)) {
         out.key = true;
@@ -108,8 +109,8 @@ no_list(const config::Provider& provider, provider::Error error, const net::Prox
         out.change = change_key(provider);
     } else if (error.status == 408 || error.status == 429 || error.status >= 500) {
         out.look = "the provider is busy or down, not your setup: try again in a few minutes";
-    } else if (!error.fix.empty()) { // its certificate, not the network
-        out.look = error.fix;
+    } else if (!fix.empty()) { // its certificate, not the network
+        out.look = fix;
     } else if (error.kind == provider::ErrorKind::transport) {
         see_to_network(out, provider, proxy);
     } else if (error.kind == provider::ErrorKind::config && may_be_asked(provider)) {

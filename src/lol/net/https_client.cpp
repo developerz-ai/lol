@@ -103,6 +103,12 @@ struct SessionFree {
 
 using SessionPtr = std::unique_ptr<SSL_SESSION, SessionFree>;
 
+struct ChainFree {
+    void operator()(STACK_OF(X509) * chain) const noexcept { OSSL_STACK_OF_X509_free(chain); }
+};
+
+using Chain = std::unique_ptr<STACK_OF(X509), ChainFree>;
+
 bool iequals(std::string_view a, std::string_view b) {
     return std::ranges::equal(a, b, [](char x, char y) {
         return std::tolower(static_cast<unsigned char>(x)) ==
@@ -615,6 +621,9 @@ struct ClientCore : std::enable_shared_from_this<ClientCore> {
     // Whether the chain of `conn` holds a certificate the keychain denies; nullopt: it has not
     // answered yet. Then the connection stays one to look at.
     std::optional<bool> denies(Connection& conn);
+    // The same of a chain that every set refused, or of who signed it. The keychain is one of them,
+    // so it has answered.
+    bool denies(const Chain& refused);
     // Before the first byte of a request goes out on `conn`: an error when its chain is denied.
     asio::awaitable<std::expected<void, Error>> look_at(Connection& conn);
     void warn_once(const std::string& why); // ClientOptions::denials_unseen
@@ -652,11 +661,11 @@ struct ClientCore : std::enable_shared_from_this<ClientCore> {
                  std::string key,
                  asio::execution_context* owner,
                  ssl::context* trusted,
-                 bool& refused);
+                 Chain& refused);
     asio::awaitable<std::expected<void, Error>>
     tunnel(Connection& conn, const Url& url, const Url& proxy) const;
     asio::awaitable<std::expected<void, Error>>
-    handshake(Connection& conn, const Url& url, ssl::context& trusted, bool& refused);
+    handshake(Connection& conn, const Url& url, ssl::context& trusted, Chain& refused);
     asio::awaitable<std::expected<Stream, Error>>
     open_once(std::shared_ptr<ClientCore> self, const Url& url, const Request& request);
 };
@@ -724,7 +733,7 @@ std::expected<ssl::context, Error> make_bundle_context(const std::string& ca_fil
     if (ec) {
         const bool dirs = source && source->kind == CaSource::Kind::dir;
         return std::unexpected(
-            make_error(Code::tls,
+            make_error(Code::trust, // kept: it is not read again
                        std::format("cannot load CA certificates from '{}': {}",
                                    source ? source->path : "OpenSSL defaults",
                                    ec.message()),
@@ -776,6 +785,29 @@ bool holds(const STACK_OF(X509) * chain, const std::vector<std::shared_ptr<X509>
         }
     }
     return false;
+}
+
+// Whether one of `certificates` signed one of `chain`: a root is seldom sent.
+bool signed_by(const STACK_OF(X509) * chain,
+               const std::vector<std::shared_ptr<X509>>& certificates) {
+    for (int i = 0; i < sk_X509_num(chain); ++i) {
+        X509* cert = sk_X509_value(chain, i);
+        if (std::ranges::any_of(certificates, [&](const auto& c) {
+                return X509_check_issued(c.get(), cert) == X509_V_OK &&
+                       X509_verify(cert, X509_get0_pubkey(c.get())) == 1;
+            })) {
+            return true;
+        }
+    }
+    return false;
+}
+
+Error denied_error(const std::string& host) {
+    return make_error(Code::trust,
+                      std::format("TLS certificate of {} rejected: a certificate in its chain is "
+                                  "set to Never Trust in the keychain",
+                                  host),
+                      "if it is to be trusted, change that in Keychain Access");
 }
 
 // With the bundle: of what goes through a company's proxy, some passes it untouched.
@@ -1315,14 +1347,23 @@ asio::awaitable<std::expected<void, Error>> ClientCore::look_at(Connection& conn
     if (!denied) {
         warn_once(std::format("no answer in {}", options.trust_wait));
     } else if (*denied) {
-        co_return std::unexpected(make_error(
-            Code::tls,
-            std::format("TLS certificate of {} rejected: a certificate in its chain is set to "
-                        "Never Trust in the keychain",
-                        conn.host),
-            "if it is to be trusted, change that in Keychain Access"));
+        co_return std::unexpected(denied_error(conn.host));
     }
     co_return std::expected<void, Error>{};
+}
+
+bool ClientCore::denies(const Chain& refused) {
+    if (!options.trust_records) {
+        return false;
+    }
+    const auto answer = ask_keychain();
+    const std::scoped_lock lock(answer->mutex);
+    const auto& result = answer->result;
+    if (!result || !*result) {
+        return false;
+    }
+    const auto& denied = (*result)->denied;
+    return holds(refused.get(), denied) || signed_by(refused.get(), denied);
 }
 
 void ClientCore::warn_once(const std::string& why) {
@@ -1379,10 +1420,10 @@ asio::awaitable<std::expected<ssl::context*, Error>> ClientCore::trust(Roots roo
     co_return stored(made);
 }
 
-// `refused` is set when `trusted` does not vouch for this server. Another set may: that takes a new
-// connection.
+// `refused` is the server's chain when `trusted` does not vouch for it. Another set may: that takes
+// a new connection.
 asio::awaitable<std::expected<void, Error>>
-ClientCore::handshake(Connection& conn, const Url& url, ssl::context& trusted, bool& refused) {
+ClientCore::handshake(Connection& conn, const Url& url, ssl::context& trusted, Chain& refused) {
     conn.start_tls(trusted);
     TlsStream& tls = *conn.tls();
     SSL* native = tls.native_handle();
@@ -1413,7 +1454,7 @@ ClientCore::handshake(Connection& conn, const Url& url, ssl::context& trusted, b
             co_return std::unexpected(make_error(Code::cancelled, "TLS handshake cancelled"));
         }
         if (const long verify = SSL_get_verify_result(native); verify != X509_V_OK) {
-            refused = true;
+            refused.reset(X509_chain_up_ref(SSL_get_peer_cert_chain(native)));
             const std::string_view or_else = options.trust_records ? os::kOrTrustTheCa : "";
             co_return std::unexpected(
                 make_error(Code::tls,
@@ -1438,7 +1479,7 @@ ClientCore::connect(const Url& url,
                     std::string key,
                     asio::execution_context* owner) {
     std::expected<std::unique_ptr<Connection>, Error> conn;
-    bool refused = false;
+    Chain refused; // null: it was not
     if (!url.tls) {
         conn = co_await connect_once(url, proxy, std::move(key), owner, nullptr, refused);
         co_return conn;
@@ -1457,21 +1498,25 @@ ClientCore::connect(const Url& url,
             Error why = context.error();
             if (refused && why.code != Code::cancelled) {
                 why.message = std::format("{}; {}", conn.error().message, why.message);
+                why.code = conn.error().code; // of this server; the sets asked serve others
             }
             co_return std::unexpected(std::move(why));
         }
         if (*context == nullptr) {
             continue;
         }
-        refused = false;
+        refused.reset();
         conn = co_await connect_once(url, proxy, key, owner, *context, refused);
         if (conn) {
             const std::scoped_lock lock(mutex);
             vouched = roots;
         }
         if (!refused) {
-            break;
+            co_return conn;
         }
+    }
+    if (denies(refused)) {
+        co_return std::unexpected(denied_error(url.host));
     }
     co_return conn;
 }
@@ -1482,7 +1527,7 @@ ClientCore::connect_once(const Url& url,
                          std::string key,
                          asio::execution_context* owner,
                          ssl::context* trusted,
-                         bool& refused) {
+                         Chain& refused) {
     const Url& hop = proxy ? *proxy : url;
     auto endpoints = co_await resolve(hop.host, hop.port);
     if (!endpoints) {

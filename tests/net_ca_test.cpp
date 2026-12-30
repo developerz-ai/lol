@@ -334,7 +334,10 @@ TEST_CASE("client: what the keychain does not trust for TLS is refused", "[net][
          {{.certificate = TestCa::der(stranger.ca_pem), .admin = true, .settings = all}},
          "certificate signature failure"}, // it has the same name
         {"for mail only", {{.certificate = root, .admin = true, .settings = mail}}, unknown},
-        {"it is denied", {{.certificate = root, .admin = true, .settings = denied}}, unknown},
+        {"it is denied", {{.certificate = root, .admin = true, .settings = denied}}, no},
+        {"another CA of its name is",
+         {{.certificate = TestCa::der(stranger.ca_pem), .admin = true, .settings = denied}},
+         unknown},
         {"the CA between is denied",
          {{.certificate = root, .admin = true, .settings = all},
           {.certificate = middle, .admin = false, .settings = denied}},
@@ -362,7 +365,8 @@ TEST_CASE("client: what the keychain does not trust for TLS is refused", "[net][
         const auto res = run(ioc, client.request({.url = server.url()}));
         CHECK(res.has_value() == c.refusal.empty());
         if (!res) {
-            CHECK(res.error().code == Code::tls);
+            // Only what is denied stays so: whoever serves the rest may be gone in an hour.
+            CHECK(res.error().code == (c.refusal == no ? Code::trust : Code::tls));
             CHECK(res.error().message ==
                   std::format("TLS certificate of 127.0.0.1 rejected: {}", c.refusal));
         }
@@ -508,13 +512,29 @@ TEST_CASE("client: a CA that is named and is not there is an error that says so"
     HttpsClient client;
     const auto res = run(ioc, client.request({.url = server.url()}));
     REQUIRE_FALSE(res.has_value());
-    CHECK(res.error().code == Code::tls);
+    CHECK(res.error().code == Code::trust); // it is read once: no wait brings another answer
     INFO(res.error().message);
     CHECK(res.error().message.starts_with(
         std::format("cannot load CA certificates from '{}': ", c.unread)));
     CHECK(res.error().fix ==
           std::format("correct {}, or unset it for the system's certificates", c.variable));
     CHECK(client.stats().connects == 0);
+}
+
+TEST_CASE(
+    "client: a server nobody vouches for may be gone later, also when a bundle cannot be read",
+    "[net][client][tls][ca]") {
+    const TempDir dir;
+    const auto stranger = TestCa::generate();
+    const FakeServer server([](const Received&) { return ok(); }, &stranger);
+    asio::io_context ioc;
+    HttpsClient client(ClientOptions{.ca_file = (dir.path() / "gone").string(),
+                                     .ca_dir = TestCa::generate().write_hashed(dir.path())});
+    const auto res = run(ioc, client.request({.url = server.url()}));
+    REQUIRE_FALSE(res.has_value());
+    CHECK(res.error().code == Code::tls); // the directory works: another server would be served
+    CHECK(res.error().message.contains("rejected: "));
+    CHECK(res.error().message.contains("cannot load CA certificates from"));
 }
 
 TEST_CASE("client: what the keychain denies is refused, also when the bundle vouches for it",
@@ -554,7 +574,7 @@ TEST_CASE("client: what the keychain denies is refused, also when the bundle vou
             const auto res = run(ioc, client.request({.url = server.url()}));
             CHECK(res.has_value() == c.served);
             if (!res) {
-                CHECK(res.error().code == Code::tls);
+                CHECK(res.error().code == Code::trust);
                 CHECK(res.error().message == kDenied);
                 CHECK_FALSE(res.error().sent);
             }

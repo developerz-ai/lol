@@ -4,6 +4,7 @@
 #include "lol/app/provider_fix.hpp"
 
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 
 #include <string>
 #include <string_view>
@@ -129,11 +130,13 @@ TEST_CASE("app: no answer sends the user to the network, the proxy or the local 
 }
 
 TEST_CASE("app: a certificate that is refused is not blamed on the network or the proxy", "[app]") {
-    const lol::net::Error missing{.code = lol::net::Code::tls,
+    const auto code = GENERATE(lol::net::Code::tls, lol::net::Code::trust);
+    const lol::net::Error missing{.code = code,
                                   .message = "cannot load CA certificates from '/no/ca.pem'",
                                   .fix = "correct SSL_CERT_FILE, or unset it"};
     const auto error = from_net(missing, "work");
     CHECK(fix(kWork, error, {.https = "http://proxy.example:3128"}) == missing.fix);
+    CHECK(no_list(kWork, error, {}).why == missing.message); // what to do is said once, behind it
     // Of anything else net's fix stays where it is: what helps depends on the provider.
     CHECK(from_net({.code = lol::net::Code::connect, .message = "x", .fix = "y"}, "work")
               .fix.empty());

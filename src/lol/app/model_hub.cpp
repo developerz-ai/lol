@@ -1277,6 +1277,10 @@ std::shared_ptr<ModelHub::Question> ModelHub::question(const std::string& provid
 }
 
 std::string ModelHub::no_help(const provider::Error& error) const {
+    if (error.kind == provider::ErrorKind::trust) {
+        return std::format(
+            "{}/{}: {}, fix: {}", error.provider, error.model, error.message, error.fix);
+    }
     const std::string_view what = provider::out_of_credit(error) ? "no credit"
                                   : error.status == 401          ? "key refused"
                                   : error.status == 404          ? "no such model"

@@ -169,8 +169,15 @@ std::optional<std::size_t> named_image(std::string_view error_body, std::string_
 }
 
 std::string_view to_string(ErrorKind kind) {
-    static constexpr std::array<std::string_view, 8> kNames{
-        "transport", "cancelled", "http", "stream", "truncated", "config", "store", "broken"};
+    static constexpr std::array<std::string_view, 9> kNames{"transport",
+                                                            "cancelled",
+                                                            "http",
+                                                            "stream",
+                                                            "truncated",
+                                                            "config",
+                                                            "store",
+                                                            "broken",
+                                                            "certificate"};
     return kNames.at(std::to_underlying(kind));
 }
 
@@ -185,6 +192,8 @@ ErrorKind kind_of(net::Code code) {
     case net::Code::closed:
     case net::Code::proxy:
         return ErrorKind::transport;
+    case net::Code::trust:
+        return ErrorKind::trust;
     case net::Code::bad_url:
     case net::Code::protocol:
     case net::Code::too_many_redirects:
@@ -196,10 +205,11 @@ ErrorKind kind_of(net::Code code) {
 }
 
 Error from_net(const net::Error& error, std::string_view provider) {
+    const bool certificate = error.code == net::Code::tls || error.code == net::Code::trust;
     return Error{.kind = kind_of(error.code),
                  .message = error.message,
                  .provider = std::string{provider},
-                 .fix = error.code == net::Code::tls ? error.fix : std::string{}};
+                 .fix = certificate ? error.fix : std::string{}};
 }
 
 namespace {
@@ -348,6 +358,7 @@ bool passes_by_itself(const Error& error) {
     case ErrorKind::config:
     case ErrorKind::store:
     case ErrorKind::broken:
+    case ErrorKind::trust:
         return false;
     }
     return false;
@@ -403,7 +414,7 @@ bool can_fail_over(const Error& error) {
     if (error.output_started) {
         return false;
     }
-    if (is_retryable(error) || error.only_this) {
+    if (is_retryable(error) || error.only_this || error.kind == ErrorKind::trust) {
         return true;
     }
     if ((error.kind != ErrorKind::http && error.kind != ErrorKind::stream) ||
@@ -634,7 +645,13 @@ std::string describe(const Error& error) {
     if (error.only_this) {
         out += "; it answers other requests, so this one alone fails";
     }
-    for (const auto& other : error.no_help) {
+    if (!error.fix.empty()) {
+        out += std::format(" (fix: {})", error.fix);
+    }
+    for (auto other : error.no_help) {
+        if (other.fix == error.fix) {
+            other.fix.clear(); // said once
+        }
         out += "; " + describe(other);
     }
     return out;

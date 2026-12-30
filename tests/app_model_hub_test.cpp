@@ -1919,6 +1919,30 @@ TEST_CASE("hub: what waiting cannot cure comes back at once, in the middle of a 
     CHECK(r.clock.sleeps.empty());
 }
 
+TEST_CASE("hub: a certificate this machine rules out ends the call at once, on a resume too",
+          "[app][provider]") {
+    // Failure first: a run whose provider had worked waited for ever over a wrong SSL_CERT_FILE.
+    const bool resumed = GENERATE(false, true);
+    CAPTURE(resumed);
+    Rig r;
+    auto hub = r.hub(false);
+    if (resumed) {
+        hub.wait_from_start("openrouter");
+    } else {
+        REQUIRE(ask(hub, "openrouter/z-ai/glm-5.3").has_value());
+    }
+    r.net.script.emplace_back(net::Error{.code = net::Code::trust,
+                                         .message = "cannot load CA certificates from '/no.pem'",
+                                         .fix = "correct SSL_CERT_FILE, or unset it"});
+    const auto failed = ask(hub, "openrouter/z-ai/glm-5.3");
+    REQUIRE_FALSE(failed.has_value());
+    CHECK(provider::describe(failed.error()) ==
+          "openrouter/z-ai/glm-5.3: cannot load CA certificates from '/no.pem' (fix: correct "
+          "SSL_CERT_FILE, or unset it)");
+    CHECK(r.clock.sleeps.empty());
+    CHECK(r.seen.events().empty());
+}
+
 TEST_CASE("hub: a reply cut off is asked again, and said to be void", "[app][provider]") {
     Rig r;
     auto hub = r.hub(false);
@@ -3532,6 +3556,25 @@ TEST_CASE("failover: a run waits for its model while the fallback's key is refus
         CHECK(r.seen.events() == std::vector<std::string>{"wait main 503", "over main 1"});
         CHECK(told == 1);
     }
+}
+
+TEST_CASE("failover: a fallback whose certificate is ruled out is named with what to do",
+          "[app][provider][failover]") {
+    // Failure first: the line said `refused (0)`.
+    KeyRig r;
+    auto hub = r.hub();
+    REQUIRE(ask(hub, kKeyed).has_value());
+    r.net.by_request = [](const net::Request& request) {
+        return request.url.contains("main.example") ? std::optional{response(503, "busy")}
+                                                    : std::nullopt;
+    };
+    r.net.script.assign(
+        9, net::Error{.code = net::Code::trust, .message = "denied", .fix = "allow it"});
+    r.clock.cancel_from = 8;
+    REQUIRE_FALSE(ask(hub, kKeyed).has_value());
+    CHECK(r.seen.events() ==
+          std::vector<std::string>{"wait main 503; spare/z-ai/glm-5.3: denied, fix: allow it",
+                                   "over main 0"});
 }
 
 TEST_CASE("failover: a run that only its fallback can carry waits for that one, and says so",

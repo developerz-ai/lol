@@ -289,9 +289,10 @@ verdict_of(Agent& agent,
             judged ? judged->error()
                    : Failure{.message = judged.error(), .cause = Failure::Cause::provider});
         const auto cause = verdict.error().cause;
-        if (cause == Failure::Cause::human || cause == Failure::Cause::content ||
-            judging.judge.cuts() >= kJudgeCuts) {
-            break; // a key, a payment, a filter, or no room is enough: asking again changes nothing
+        if (cause == Failure::Cause::human || cause == Failure::Cause::machine ||
+            cause == Failure::Cause::content || judging.judge.cuts() >= kJudgeCuts) {
+            // A key, a payment, a certificate, a filter, or no room: asking again changes nothing.
+            break;
         }
     }
     if (agent.cancelled()) {

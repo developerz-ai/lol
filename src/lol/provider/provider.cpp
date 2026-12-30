@@ -547,8 +547,10 @@ boost::asio::awaitable<std::expected<Message, Error>> Provider::stream(const Req
             return message;
         };
         if (!response && !whole) {
-            base.kind = kind_of(response.error().code);
-            base.message = response.error().message;
+            auto lost = from_net(response.error(), name_);
+            base.kind = lost.kind;
+            base.message = std::move(lost.message);
+            base.fix = std::move(lost.fix);
             // An Esc or a timeout stops the wait, not the bill: the server had the request and may
             // have thought all the while. A reset before any byte took nothing: not counted, or
             // the retries of an outage would spend the cap.

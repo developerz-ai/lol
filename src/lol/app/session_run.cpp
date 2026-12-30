@@ -1378,8 +1378,9 @@ Outcome Session::run(Work work) {
     } else if (result.cause != Cause::other) {
         out.exit = Exit::config; // the provider's doing (01 § Exit codes)
     }
-    if (result.cause == Cause::human) {
+    if (result.cause == Cause::human || result.cause == Cause::machine) {
         out.blocked = agent::first_line(out.report);
+        out.restart = result.cause == Cause::machine;
     }
     const bool by_esc = result.status == S::cancelled && !closing && !over_budget_;
     out.paused = by_esc && !work.plain;

@@ -711,8 +711,11 @@ void ReplDesk::say_end(const Job& job, const Outcome& outcome) {
     }
     // The provider refused, and only a person can change that.
     const bool refused = !outcome.blocked.empty() && outcome.exit == Exit::config;
-    constexpr std::string_view kRefusedFix =
-        "fix: add credit or a working key, or /model for another one; then: go on";
+    // What net said of a certificate holds until lol starts again.
+    const std::string refused_fix =
+        outcome.restart
+            ? "fix: put that right and start lol again (lol -c goes on), or /model for another one"
+            : "fix: add credit or a working key, or /model for another one; then: go on";
     if (outcome.exit != Exit::done && report.tokens == 0 && report.changed.empty()) {
         // Nothing ran, so there is nothing to report but why. A run that is over has said it.
         if (why.empty()) {
@@ -720,7 +723,7 @@ void ReplDesk::say_end(const Job& job, const Outcome& outcome) {
         } else if (!outcome.not_proven) {
             out_.show_all(ui::text::wrap_line(why, width(), 2));
             if (refused) {
-                say(std::string{kRefusedFix});
+                say(refused_fix);
             }
         }
         return;
@@ -756,7 +759,7 @@ void ReplDesk::say_end(const Job& job, const Outcome& outcome) {
         lines.push_back(clean(where));
     }
     if (refused) {
-        lines.emplace_back(kRefusedFix);
+        lines.push_back(refused_fix);
     } else if (outcome.exit != Exit::done && !session_.over_budget() && session_.unfinished()) {
         lines.emplace_back("your next line continues it");
     }
