@@ -42,21 +42,21 @@ wait and the scoring work end to end through the real binary, and that the score
 CI runs it.
 
 Spend: a paid run needs --max-cost, a hard cap on what the judge's calls cost, or --budget POOL,
-which takes it from the eval budget ledger and records the spend there (evals/budget.py).
-Before each call the most it can cost is held against the cap: the model's OpenRouter prices
-(fetched at start, the dearest of any hour; a model without them is refused) times the request's
-bytes (a token is at least one byte) and its max_tokens (set on the request), plus the per-request
-price; the request carries those prices as OpenRouter's provider.max_price, so no dearer endpoint
-serves it. When the call ends the hold is settled with what its usage says it cost, an own upstream
-key's part included. A call that does not fit waits for the calls in flight
-to settle, and goes out only if it fits then; a case is skipped only when nothing is in flight
-and the spend leaves no room. A call that was turned away for its key, credit or model, or never
-went out, costs nothing. One whose cost is not reported (a dropped connection) counts as the most
-it can have cost, and lol asks again; one that cost more than was held stops all further calls and
-fails the run. The key is read from OPENROUTER_API_KEY, sent to
-openrouter.ai only (redirects are refused, so it follows no other host), never printed, and
-never in the environment of git or lol. The fake provider answers only requests that carry this
-run's own random token, so no other local process can spend through it.
+which takes it from the eval budget ledger and records the spend there (evals/budget.py). Before
+each call the most it can cost is held against the cap: the model's OpenRouter prices (fetched
+at start, the dearest of any hour; a model without them is refused) times the request's bytes (a
+token is at least one byte) and its max_tokens (set on the request), plus the per-request price;
+the request carries those prices as OpenRouter's provider.max_price, so no dearer endpoint
+serves it. When the call ends the hold is settled with what its usage says it cost, an own
+upstream key's part included. A call that does not fit waits for the calls in flight to settle,
+and goes out only if it fits then; a case is skipped only when nothing is in flight and the
+spend leaves no room. A call that was turned away before a model saw it (its key, credit, model,
+a budget or a rate limit; budget.cost_nothing), or never went out, costs nothing. One whose cost
+is not reported (a dropped connection) counts as the most it can have cost, and lol asks again;
+one that cost more than was held stops all further calls and fails the run. The key is read from
+OPENROUTER_API_KEY, sent to openrouter.ai only (redirects are refused, so it follows no other
+host), never printed, and never in the environment of git or lol. The fake provider answers only
+requests that carry this run's own random token, so no other local process can spend through it.
 """
 
 from __future__ import annotations
