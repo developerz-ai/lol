@@ -226,6 +226,59 @@ TEST_CASE(
     CHECK(asked.back().body.contains("BUILT"));
 }
 
+TEST_CASE("e2e: a cut in what is kept or told leaves no part of a key", "[e2e]") {
+    // Failure first: the report was cut to 32 KiB, and then a key was looked for. The one at the
+    // edge had no end any more, and what was left of it went into lol.db.
+    ScriptedModel model{kModel};
+    const std::string key = "e2e-not-a-real-key"; // LolWorld's
+    // In a text without a blank, as a URL is: else the cut goes back to where a word begins. A key
+    // and its `/` are 19 letters, so at one of these the edge falls into the middle of it.
+    std::string built = "BUILT" + std::string(GENERATE(0U, 5U, 10U, 15U), '.');
+    while (built.size() < 48UZ * 1024) {
+        built += "/" + key;
+    }
+    model.main({{Say{report(built)}}});
+    auto r = rig(model, [answer = model.responder()](const HttpRequest& q) {
+        return q.body.contains("You are the judge of an autonomous engineering run")
+                   ? HttpResponse{.status = 401, .body = "{}"}
+                   : answer(q);
+    });
+    const auto ran = r.world.run(r.repo.root(), {"-p", "THE-GOAL"});
+    REQUIRE(ran.has_value());
+    CHECK(ran->exit.code == 2);
+    std::ifstream in(r.world.home() / ".lol" / "lol.db", std::ios::binary);
+    const std::string stored{std::istreambuf_iterator<char>(in), {}};
+    CHECK(stored.contains(R"("report":"BUILT)"));
+    CHECK_FALSE(stored.contains("e2e-not"));
+    CHECK_FALSE(stored.contains("real-key"));
+}
+
+TEST_CASE("e2e: with --json stderr says why main was refused, and leaves the report to the stream",
+          "[e2e]") {
+    ScriptedModel model{kModel};
+    model.main({{Say{report("BUILT")}}});
+    model.judge({ScriptedModel::not_met("ONE-GAP")});
+    auto r = rig(model, [answer = model.responder()](const HttpRequest& q) {
+        return q.body.contains("ONE-GAP") &&
+                       !q.body.contains("You are the judge of an autonomous engineering run")
+                   ? HttpResponse{.status = 402,
+                                  .body = R"({"type":"error","error":{"message":"NO-CREDIT"}})"}
+                   : answer(q);
+    });
+    const bool json = GENERATE(false, true);
+    const auto ran = r.world.run(r.repo.root(),
+                                 json ? std::vector<std::string>{"-p", "--json", "THE-GOAL"}
+                                      : std::vector<std::string>{"-p", "THE-GOAL"});
+    REQUIRE(ran.has_value());
+    INFO(show(*ran));
+    CHECK(ran->exit.code == 2);
+    CHECK(line_after(ran->err, "lol: ").contains("NO-CREDIT"));
+    CHECK(ran->err.contains("BUILT") == !json); // without the stream it stands nowhere else
+    if (json) {
+        CHECK(std::string_view{last(ran->out, "done").at("report").as_string()}.contains("BUILT"));
+    }
+}
+
 TEST_CASE("e2e: at the prompt a run whose judge is out of reach waits for the user, and goes on",
           "[e2e]") {
     // Failure first: `stopped: not proven`, no word of what to do, and no run to go on with.

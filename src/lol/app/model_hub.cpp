@@ -1424,8 +1424,10 @@ ModelHub::ask(const ModelRef& ref,
         relay_.on_failover(*missed, route->router->targets().front()); // it is of use again
     }
     const bool gone = missed && provider::fails_for_good(*missed);
-    if (!reply && gone && provider::is_retryable(reply.error())) {
-        reply.error().no_help.push_back(std::move(*missed)); // so the other one is waited for
+    if (!reply && gone && (provider::is_retryable(reply.error()) || reply.error().only_this)) {
+        // The other one is waited for, or breaks on this request alone: its error, and what keeps
+        // the first one away behind it.
+        reply.error().no_help.push_back(std::move(*missed));
     } else if (!reply && missed && (gone || provider::is_retryable(*missed)) &&
                provider::fails_for_good(reply.error())) {
         // The first ref could not be reached. It may be back, and who stood in ends nothing; or

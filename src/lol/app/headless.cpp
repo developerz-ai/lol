@@ -487,14 +487,13 @@ TitleState state_of(const Session& session, const Outcome& outcome) {
             "{} question{}", outcome.asked.size(), outcome.asked.size() == 1 ? "" : "s");
     } else if (!outcome.blocked.empty()) {
         out.state = RunState::blocked;
-        out.reason = session.scrubber().scrub(agent::first_line(outcome.blocked));
+        out.reason = session.scrubbed_line(outcome.blocked);
     } else if (outcome.exit == Exit::done) {
         out.state = RunState::done;
     } else {
         out.state = RunState::stopped;
-        out.reason = session.unfinished()
-                         ? session.scrubber().scrub(agent::first_line(outcome.report, 60))
-                         : "not proven";
+        out.reason =
+            session.unfinished() ? session.scrubbed_line(outcome.report, 60) : "not proven";
     }
     return out;
 }
@@ -704,7 +703,7 @@ int run_headless(const cli::Run& run,
              again <= kSelfResumes &&
              resumes_itself(outcome, (*session)->over_budget(), (*session)->unfinished());
              ++again) {
-            const auto why = (*session)->scrubber().scrub(agent::first_line(outcome.report, 120));
+            const auto why = (*session)->scrubbed_line(outcome.report, 120);
             log::warn("run failed ({}); resuming it, {} of {}", why, again, kSelfResumes);
             const auto said = std::format("the run stopped ({}); resuming it ({} of {})",
                                           ui::text::sanitize(why),
@@ -765,8 +764,10 @@ int run_headless(const cli::Run& run,
     auto exit = outcome.exit;
     if (outcome.exit == Exit::config) {
         // The provider's error, not a report: stdout stays for what the run delivers. With --json,
-        // too: a job's log is often stderr alone.
-        const auto& why = outcome.not_proven ? outcome.blocked : outcome.report;
+        // too: a job's log is often stderr alone. There the stream has what was done before it.
+        const auto& why = outcome.not_proven                 ? outcome.blocked
+                          : run.json && !outcome.why.empty() ? outcome.why
+                                                             : outcome.report;
         tell_stderr(std::format("lol: {}\nfix: {}\n",
                                 for_fd(STDERR_FILENO, (*session)->scrubber().scrub(why)),
                                 fix_of(outcome, next.empty() ? "lol -p" : next)));

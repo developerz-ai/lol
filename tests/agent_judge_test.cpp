@@ -805,6 +805,26 @@ TEST_CASE("judge: in a list, what a person can put right counts wherever it stan
     CHECK(verdict.error().message.contains(std::to_string(second)));
 }
 
+TEST_CASE("judge: a key that can be put right in this lol counts before what takes a new one",
+          "[agent][judge]") {
+    // Failure first: with the variable of the first not set, the refused key of the second was not
+    // looked at, and the user was sent to start lol again.
+    const std::string refused = GENERATE("judge-a", "judge-b");
+    CAPTURE(refused);
+    FakeProvider model;
+    model.respond([&](const auto& req) -> FakeProvider::Reply {
+        if (req.model == refused) {
+            return std::unexpected(fake_error(401, "no"));
+        }
+        return std::unexpected(lol::provider::Error{.kind = lol::provider::ErrorKind::unset,
+                                                    .message = "$KEY is not set"});
+    });
+    const auto verdict = judged_by_two(model);
+    REQUIRE_FALSE(verdict);
+    CHECK(verdict.error().cause == Failure::Cause::human);
+    CHECK(verdict.error().message.contains("$KEY is not set"));
+}
+
 TEST_CASE("judge: a key that cannot be read is a person's to put right, and the next one is asked",
           "[agent][judge]") {
     // Failure first: five tries for a variable that is not set, then the run was over; and the

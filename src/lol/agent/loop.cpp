@@ -408,10 +408,10 @@ Failure failure_of(const provider::Error& error, std::string_view what) {
         return out;
     }
     out.cause = error.only_this ? Failure::Cause::content : who_cures(error);
-    if ((out.cause == Failure::Cause::content || out.cause == Failure::Cause::provider) &&
+    if (out.cause != Failure::Cause::human &&
         (error.only_this || provider::fails_for_good(error))) {
         // That one will not answer. One of the others that a person can bring back would, wherever
-        // the list has it; a key before a certificate, as that takes no new lol.
+        // the list has it; a key that this lol can read anew before what takes a new lol.
         for (const auto cure : {Failure::Cause::machine, Failure::Cause::human}) {
             if (std::ranges::contains(error.no_help, cure, who_cures)) {
                 out.cause = cure;

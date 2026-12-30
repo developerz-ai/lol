@@ -811,6 +811,10 @@ std::string Session::command_model(const std::string& named) {
     return chain->front();
 }
 
+std::string Session::scrubbed_line(std::string_view text, std::size_t max) const {
+    return std::string{agent::first_line(scrubber_->scrub(text), max)};
+}
+
 Outcome Session::run(Work work) {
     const auto began = std::chrono::system_clock::now();
     const auto at_work_since = std::chrono::steady_clock::now();
@@ -911,9 +915,10 @@ Outcome Session::run(Work work) {
         reported.add(work.run.report);
         reported.stands();
     }
-    const auto to_store = [&reported] {
+    const auto to_store = [&reported, this] {
         constexpr std::size_t kMost = 32UZ * 1024; // as of a line of the user's (user_words.cpp)
-        return reported.kept() ? agent::middle_cut(reported.text(), kMost) : std::string{};
+        return reported.kept() ? agent::middle_cut(scrubber_->scrub(reported.text()), kMost)
+                               : std::string{};
     };
     const auto mark = [&](const std::vector<std::string>& gaps) {
         if (at_work) {
@@ -1395,8 +1400,11 @@ Outcome Session::run(Work work) {
     const bool blocked = agent::needs_person(result.cause);
     if (blocked) {
         constexpr std::size_t kWhyMax = 1000; // a provider says at the end what to do about it
-        out.blocked = agent::first_line(result.why, kWhyMax);
+        out.blocked = scrubbed_line(result.why, kWhyMax);
         out.restart = result.cause == Cause::machine;
+    }
+    if (out.exit == Exit::config) {
+        out.why = std::move(result.why);
     }
     const bool by_esc = result.status == S::cancelled && !closing && !over_budget_;
     out.paused = by_esc && !work.plain;
@@ -1426,13 +1434,13 @@ Outcome Session::run(Work work) {
     } else {
         // A report that already says why it stopped (`stopped: --max-turns 4 reached`) is not
         // prefixed again.
-        const auto why = agent::first_line(blocked ? out.blocked : out.report, 80);
+        const auto why = scrubbed_line(blocked ? out.blocked : out.report, 80);
         status = out.paused                     ? "paused"
                  : out.interrupted              ? "stopped: Esc"
                  : needs_input                  ? "stopped: needs input"
                  : closing                      ? "stopped: lol was closed"
                  : over_budget_                 ? "stopped: --max-cost"
-                 : why.starts_with("stopped: ") ? std::string{why}
+                 : why.starts_with("stopped: ") ? why
                                                 : std::format("stopped: {}", why);
         auto pins = pinned();
         Unfinished left{.goal = std::move(pins.goal),

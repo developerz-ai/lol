@@ -3570,6 +3570,23 @@ TEST_CASE("failover: a run whose first key is not set waits for the fallback, an
               "over openrouter 1"});
 }
 
+TEST_CASE("failover: a first key that is not set is told when the fallback breaks on the request",
+          "[app][provider][failover]") {
+    FailoverRig r;
+    r.dead_key = "$NOT_SET";
+    r.clock.cancel_from = 300;
+    auto hub = r.hub(kChain);
+    REQUIRE(ask(hub, "dead/z-ai/glm-5.3").has_value());
+    r.router.by_request = breaks_on_poison(500);
+    auto request = holding(kPoison);
+    request.model = "dead/z-ai/glm-5.3";
+    const auto reply = send(hub, request);
+    REQUIRE_FALSE(reply.has_value());
+    CHECK(reply.error().only_this);
+    REQUIRE(reply.error().no_help.size() == 1);
+    CHECK(reply.error().no_help.front().kind == provider::ErrorKind::unset);
+}
+
 TEST_CASE("failover: a run waits for its model while the fallback's key is refused",
           "[app][provider][failover]") {
     // Failure first: a night's outage ended on the second model's expired key.
