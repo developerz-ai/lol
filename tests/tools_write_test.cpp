@@ -196,8 +196,7 @@ TEST_CASE("write: a key that the file has twice is not lost at one place", "[too
     const lol::config::Scrubber known{std::vector{one, longer}};
     ToolHarness h;
     h.services.scrubber = [&known] { return &known; };
-    const auto attempt = [&](const std::string& theirs, const std::string& settings) {
-        const auto ours = settings + std::string(200, '#') + "\n"; // room for all of them
+    const auto attempt = [&](const std::string& theirs, const std::string& ours) {
         put(h.dir, "a.env", theirs);
         read_it(h, "a.env");
         const auto r = write(h, "a.env", ours);
@@ -279,6 +278,43 @@ TEST_CASE("write: many keys cost a pass over the text, not one each", "[tools][w
     }
     searched(different, mark + plain + turned, false);
     searched(different, mark + plain + turned.substr(41), true);
+}
+
+TEST_CASE("write: a key over several lines, in a text of other line ends and in a committed file",
+          "[tools][write]") {
+    const std::string key = "alpha-1111\nbravo-2222";
+    const lol::config::Scrubber known{std::vector{key}};
+    ToolHarness h;
+    const auto theirs = std::format("a = 1\nkey = \"{}\"\n", key);
+    put(h.dir, "a.env", theirs);
+    put(h.dir, "read.env", theirs);
+    git(h, "init -q && git add a.env");
+    git(h, "-c user.name=t -c user.email=t@example.com commit -qm base");
+    h.services.scrubber = [&known] { return &known; }; // not before: a known key is not committed
+    // The key is there, though the model wrote its lines with the ends of another system.
+    read_it(h, "read.env");
+    const auto dos = write(h, "read.env", "key = \"alpha-1111\r\nbravo-2222\"\r\na = 2\r\n");
+    INFO(dos.content);
+    CHECK_FALSE(dos.is_error);
+    // Nothing is lost where git has the file as it is, and the result says how to get it back.
+    const auto kept = write(h, "a.env", "a = 2\n");
+    INFO(kept.content);
+    CHECK_FALSE(kept.is_error);
+    CHECK(has(kept.content, "git checkout HEAD -- "));
+}
+
+TEST_CASE("write: no more keys are held than the text has room for", "[tools][write]") {
+    // A dump of tokens: the text has the first of them, and that is no reason to keep them all.
+    ToolHarness h;
+    std::string dump;
+    for (int i = 0; dump.size() < 9UZ * 1024 * 1024; ++i) {
+        dump += std::format("ghp_{:036}\n", i); // made up
+    }
+    put(h.dir, "a.log", dump);
+    const auto before = lol::config::bytes_searched();
+    const auto r = write(h, "a.log", std::format("ghp_{:036}\n{}\n", 0, lol::config::kRedacted));
+    CHECK(has(r.content, "in your text stands for a key"));
+    CHECK(lol::config::bytes_searched() - before < 5UZ * 1024 * 1024);
 }
 
 TEST_CASE("write: looking for a key stops at the first one", "[tools][write]") {

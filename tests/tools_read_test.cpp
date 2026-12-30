@@ -261,6 +261,31 @@ TEST_CASE("read: diff takes the path literally and leaves only whole snapshots",
     }
 }
 
+TEST_CASE("read: a page of a diff says that a key is left out, not what to do with the file",
+          "[tools][read]") {
+    // Failure first: it told to change the other lines with edit, and that a write is refused.
+    ToolHarness h;
+    const auto git = [&](const std::string& args) {
+        const auto command =
+            std::format("cd '{}' && git {} >/dev/null 2>&1", h.dir.path().string(), args);
+        REQUIRE(std::system(command.c_str()) == 0); // NOLINT(concurrency-mt-unsafe)
+    };
+    git("init -q -b main");
+    git("-c user.email=t@t -c user.name=t commit -q --allow-empty -m base");
+    put(h.dir,
+        "k.pem",
+        std::format(
+            "{}\n{}-----END PRIVATE KEY-----\n", lol::test::kPemBegin, lol::test::pem_body(1600)));
+    git("add -A");
+    git("-c user.email=t@t -c user.name=t commit -q -m change");
+    h.repo_root = h.dir.path();
+    const auto r = h.call(lol::tools::read_tool(), {{"diff", "HEAD~1..HEAD"}, {"path", "k.pem"}});
+    REQUIRE_FALSE(r.is_error);
+    CHECK_FALSE(lol::test::holds_part_of_pem(r.content));
+    CHECK(has(r.content, "a key over several lines, which is left out here]"));
+    CHECK_FALSE(has(r.content, "edit"));
+}
+
 TEST_CASE("read: diff lists a range's files by churn, then pages one file's hunks",
           "[tools][read]") {
     ToolHarness h;
@@ -570,6 +595,84 @@ TEST_CASE("read: a key within one line is shown, as the later scrubbing knows it
     CHECK(rig.page(text, 1, 2) == std::format("1: x = {}\n2: y = 2", lol::test::kFakeKey));
     // One whose break is its end leaves no mark on the line behind it.
     CHECK(rig.page("x = ends-with-a-break\ny = 2\n", 2, 1) == "2: y = 2");
+}
+
+TEST_CASE("read: a line that is cut within a key ends in front of it", "[tools][read]") {
+    // Failure first: of a private key on one line, as in JSON, a file that is mapped showed the
+    // first 2,000 letters. Only the start of a line is read there, and by that alone nobody knows
+    // a key in narrow lines, nor one whose last line is cut behind a few letters.
+    KeyRig rig(GENERATE(0UZ, kMapped));
+    for (const std::size_t before : {0UZ, 13UZ, 26UZ, 39UZ, 52UZ, 1500UZ, 1990UZ, 2001UZ}) {
+        for (const std::size_t width : {8UZ, 12UZ, 64UZ, 5000UZ}) {
+            CAPTURE(rig.padding, before, width);
+            const auto text = std::format("{}{}\\n{}-----END PRIVATE KEY-----\\n\",\nnext\n",
+                                          std::string(before, '.'),
+                                          lol::test::kPemBegin,
+                                          lol::test::pem_body(3000, width, "", "\\n"));
+            const auto line = text.find('\n');
+            const auto shown = std::min(before, 2000UZ);
+            CHECK(rig.page(text, 1, 2) ==
+                  std::format("1: {} … [line cut at {} of {} chars]\n2: next",
+                              std::string(shown, '.'),
+                              shown,
+                              line));
+        }
+    }
+    // One that ends in time is shown, as it is known to whoever scrubs the page.
+    const auto whole = std::string(1900, '.') + std::string(lol::test::kFakeKey);
+    rig.secrets = {std::string(lol::test::kFakeKey)};
+    rig.scrubber = lol::config::Scrubber{rig.secrets};
+    CHECK(rig.page(whole + std::string(500, '.') + "\n", 1, 1).starts_with("1: " + whole));
+}
+
+TEST_CASE("read: a key whose value ends in a line break is one within its line",
+          "[tools][read][write]") {
+    // Failure first: `read` hid it as one over several lines, and `write` refused a text without
+    // it.
+    KeyRig rig(GENERATE(0UZ, kMapped));
+    rig.secrets = {"alpha-9876\n"};
+    rig.scrubber = lol::config::Scrubber{rig.secrets};
+    CHECK(rig.page("key = alpha-9876\nb = 2\n", 1, 2) == "1: key = alpha-9876\n2: b = 2");
+    const auto r =
+        rig.h.call(lol::tools::write_tool(), {{"path", "f.txt"}, {"content", "b = 2\n"}});
+    INFO(r.content);
+    CHECK_FALSE(r.is_error);
+}
+
+TEST_CASE("read: the end of a long key is known by its start", "[tools][read]") {
+    // As much as a key can be long is searched in front of a page.
+    KeyRig rig(GENERATE(0UZ, kMapped));
+    const auto pem = std::format("{}\n{}-----END PRIVATE KEY-----",
+                                 lol::test::kPemBegin,
+                                 lol::test::pem_body(12'500)); // RSA of 16,384 bits
+    const auto configured = lol::test::pem_body(20'000, 100);  // longer than any private key
+    rig.secrets = {configured};
+    rig.scrubber = lol::config::Scrubber{rig.secrets};
+    for (const auto& key : {pem, configured.substr(0, configured.size() - 1)}) {
+        const auto lines = std::ranges::count(key, '\n') + 1;
+        CAPTURE(rig.padding, lines);
+        for (const auto line : {lines - 2, lines}) {
+            CHECK(rig.page(key + "\nnext\n", line, 1)
+                      .starts_with(std::format("{}: {}\n[", line, kGone)));
+        }
+        CHECK(rig.page(key + "\nnext\n", lines + 1, 1) == std::format("{}: next", lines + 1));
+    }
+}
+
+TEST_CASE("read: a mark stands where the key stood, behind a BOM and on a long line",
+          "[tools][read]") {
+    KeyRig rig(GENERATE(0UZ, kMapped));
+    CAPTURE(rig.padding);
+    CHECK(rig.page(std::format("\xEF\xBB\xBF{} # mine\nb\n", kThreeLines), 1, 4)
+              .starts_with(std::format("1: {0}\n2: {0}\n3: {0} # mine\n4: b\n[", kGone)));
+    // With the mark the line is short enough, but only its start was read: it says that it is cut.
+    const auto tail = lol::test::pem_letters(300);
+    rig.secrets = {"alpha-1111\n" + tail};
+    rig.scrubber = lol::config::Scrubber{rig.secrets};
+    const auto shown =
+        rig.page(std::format("alpha-1111\n{}{}\nb\n", tail, std::string(1800, '.')), 2, 1);
+    CHECK(shown.starts_with(std::format("2: {}..", kGone)));
+    CHECK(shown.contains("… [line cut at "));
 }
 
 TEST_CASE("read: no page has lines of a private key, wherever it starts", "[tools][read]") {

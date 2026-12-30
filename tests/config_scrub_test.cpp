@@ -677,6 +677,107 @@ TEST_CASE("scrub: keys that end in one another cost no more than the root of wha
     CHECK(steps * steps < 4 * held * (text.size() + held) * (text.size() + held));
 }
 
+TEST_CASE("scrub: a list of names between a header and an END line is no key", "[config][scrub]") {
+    // Failure first: 40 letters with a capital, a small one and a digit were a key, in whatever
+    // lines they stood, so `read` hid the list and `write` refused any text without it.
+    const auto clean = [](std::string_view text) { return lol::config::scrubbed(text, nullptr); };
+    using Names = std::vector<std::string_view>;
+    const std::vector<Names> lists{
+        {"P256", "P384", "Secp256k1", "BrainpoolP256r1", "BrainpoolP384r1", "BrainpoolP512r1"},
+        {"KindEd25519", "KindX25519", "KindEcdsaP256", "KindEcdsaP384", "KindRsa2048"},
+        {"sign2", "verify2", "KeyObject", "createHmac", "X509Certificate", "generateKeyPair"},
+        {"Aes128Cbc", "Aes192Cbc", "Aes256Cbc", "Aes128Gcm", "Aes256Gcm"},      // of one width
+        {"NonZeroI8", "NonZeroI16", "NonZeroI32", "NonZeroI64", "NonZeroI128"}, // many capitals
+        {"0x68B5", "0x68A0", "0x68BA", "0x690F", "0x688D", "0x687E", "0x6890", "0x68FD"},
+        {"K7QF", "W2ND", "B8RT", "M4XZ", "T9LC", "H3VG", "P6SJ", "D5YU", "N1EA", "C0WK"},
+        {"k7qf", "w2nd", "b8rt", "m4xz", "t9lc", "h3vg", "p6sj", "d5yu", "n1ea", "c0wk"},
+        {"Alpha", "Gimel", "Delta", "Omega", "Theta", "Sigma", "Kappa", "Zebra", "Quoin"},
+    };
+
+    struct Source {
+        std::string_view text; // {0}: the header, {1}: the list, {2}: the END line
+        std::string_view line;
+        std::string_view between = "\n";
+    };
+
+    const std::vector<Source> sources{
+        {"PEM_BEGIN = \"{0}\"\nCURVES = [\n{1}\n]\nPEM_END = \"{2}\"\n", "    \"{}\","},
+        {"const begin = \"{0}\"\nconst (\n{1}\n)\nconst end = \"{2}\"\n", "\t{}"},
+        {"const b = '{0}';\nconst {{\n{1}\n}} = crypto;\nconst e = '{2}';\n", "  {},"},
+        {"Starts with `{0}`:\n\n{1}\n\nand ends with `{2}`.\n", "- `{}`"},
+        {"`{0}`\n{1}\n`{2}`\n", "* {}"},
+        {"B = \"{0}\"; N = [{1}]; E = \"{2}\"\n", "\"{}\"", ", "},
+    };
+    for (const auto& names : lists) {
+        for (const auto& source : sources) {
+            std::string list;
+            for (const auto name : names) {
+                list += list.empty() ? "" : source.between;
+                list += std::vformat(source.line, std::make_format_args(name));
+            }
+            const auto with = [&](std::string_view header) {
+                return std::vformat(source.text, std::make_format_args(header, list, kEnd));
+            };
+            CHECK(clean(with(kBegin)) == with("«the header of a private key»"));
+        }
+    }
+}
+
+TEST_CASE("scrub: a private key is no list for a few letters that are the same",
+          "[config][scrub]") {
+    // Failure first: in 1 of 700 files with an elliptic curve key without its public part. The
+    // last of its two lines has a few letters, and one was the letter above it. Made up.
+    // By its case and the runs of its letters that long line is none of a key: the END line tells.
+    const std::string line =
+        std::string("MDECAQEEIAr7+KQzRWC/CMX4vnT9SLb+") + "WDYe2HUPFJa/3GoKI8TNq+VBXZcMRAwQ";
+    REQUIRE(line.size() == 64);
+    REQUIRE(lol::config::scrubbed(std::format("{}\n{}\n", kBegin, line), nullptr).contains(line));
+    for (const auto* last : {"zQcH", "MQcH", "zDcH==", "MDcH", "MDEH", "MDEC=="}) {
+        CAPTURE(last);
+        CHECK(lol::config::scrubbed(std::format("a\n{}\n{}\n{}\n{}\nb\n", kBegin, line, last, kEnd),
+                                    nullptr) == "a\n" + r() + "\nb\n");
+    }
+}
+
+TEST_CASE("scrub: a narrow private key in a diff, a comment or JSON with escaped slashes",
+          "[config][scrub]") {
+    const auto clean = [](std::string_view text) { return lol::config::scrubbed(text, nullptr); };
+    for (const std::size_t width : {1UZ, 2UZ, 3UZ, 5UZ, 8UZ, 12UZ, 15UZ}) {
+        for (const std::string_view front : {"+", "//", "-", "// "}) { // on each line of it
+            CAPTURE(width, front);
+            const auto text = std::format("a\n{0}{1}\n{2}{0}{3}\nb\n",
+                                          front,
+                                          kBegin,
+                                          lol::test::pem_body(64, width, front, "\n"),
+                                          kEnd);
+            CHECK(clean(text) == std::format("a\n{}{}\nb\n", front, r()));
+        }
+        auto letters = lol::test::pem_letters(64); // of an Ed25519 key, whose lines are few
+        for (std::size_t i = 3; i < letters.size(); i += 7) {
+            letters.at(i) = '/';
+        }
+        std::string body;
+        for (std::size_t i = 0; i < letters.size(); ++i) {
+            body += letters.at(i) == '/' ? "\\/" : std::string(1, letters.at(i));
+            body += i % width == width - 1 ? "\\n" : "";
+        }
+        CHECK(clean(std::format("{{\"key\":\"{}\\n{}\\n{}\"}}", kBegin, body, kEnd)) ==
+              std::format("{{\"key\":\"{}\"}}", r()));
+    }
+}
+
+TEST_CASE("scrub: a private key is known up to the longest one, its header and END line with it",
+          "[config][scrub]") {
+    // Whoever searches a part of a file has that much on either side, and no more.
+    const auto between = lol::config::kLongestSecret - kBegin.size() - kEnd.size() - 1;
+    const auto body = lol::test::pem_body(between, 1).substr(0, between);
+    const auto text = std::format("{}\n{}{}\n", kBegin, body, kEnd);
+    REQUIRE(text.size() == lol::config::kLongestSecret + 1);
+    CHECK(lol::config::scrubbed(text, nullptr) == r() + "\n");
+    const auto longer = std::format("{}\n\n{}{}\n", kBegin, body, kEnd);
+    CHECK(lol::config::scrubbed(longer, nullptr).starts_with("«the header of a private key»"));
+}
+
 TEST_CASE("scrub: a private key between its header and its END line is one at any width",
           "[config][scrub]") {
     // Failure first: a piece of 16 letters was asked for, so one that was wrapped at fewer was
@@ -802,10 +903,12 @@ TEST_CASE("scrub: a configured key that ends in a return is known by what stands
             CHECK(out + stream.finish() == want);
         }
     }
-    // Any number of them, and one that ends no line is a letter of the key.
+    // Any number of them, on either side, and one within the key that ends no line is a letter.
     CHECK(Scrubber{std::vector<std::string>{"hunter2\r\r"}}.scrub("a hunter2\r\rb") ==
           "a " + r() + "\r\rb");
-    for (const std::string key : {"hun\rter2", "\rhunter2", "hunter\r\r2"}) {
+    CHECK(Scrubber{std::vector<std::string>{"\rhunter2"}}.scrub("a \rhunter2b") ==
+          "a \r" + r() + "b");
+    for (const std::string key : {"hun\rter2", "hunter\r\r2"}) {
         CAPTURE(key);
         const Scrubber one{std::vector{key}};
         CHECK(one.scrub("a " + key + "b") == "a " + r() + "b");
@@ -819,6 +922,23 @@ TEST_CASE("scrub: a configured key that ends in a return is known by what stands
          {"hunter2 short\r\n", "x\n\n\n\n\n\ny\n", "a\nb\nc\n", "\r\r\r\n"}) {
         CHECK(none.scrub(text) == text);
     }
+}
+
+TEST_CASE("scrub: the line ends around a configured key are none of it", "[config][scrub]") {
+    // Failure first: one made with `echo` ended in a break. Without it, as in a request or in
+    // quotes, it was no key, and with it one over several lines.
+    for (const std::string configured :
+         {"alpha-9876\n", "alpha-9876\r\n", "\nalpha-9876", "\r\n\nalpha-9876\n\r\n"}) {
+        CAPTURE(configured);
+        const Scrubber known{std::vector{configured}};
+        CHECK(known.scrub("\"alpha-9876\" alpha-9876") == std::format("\"{0}\" {0}", r()));
+        CHECK(known.scrub("x\r\nalpha-9876\r\ny") == "x\r\n" + r() + "\r\ny");
+    }
+    // They count as one letter, however many there are: a short word or blank lines are no key.
+    const Scrubber none{
+        std::vector<std::string>{"\n\n\n\n\n\n\n\n\n", "short\n\n\n\n", "a\nb\nc\n"}};
+    CHECK(none.scrub("a\n\n\n\n\n\n\n\n\n\n\nshort\n\n\n\na\nb\nc\n") ==
+          "a\n\n\n\n\n\n\n\n\n\n\nshort\n\n\n\na\nb\nc\n");
 }
 
 TEST_CASE("scrub: a stream finds a configured key with returns anywhere, cut at any place",
@@ -941,7 +1061,7 @@ TEST_CASE("scrub: a configured key is found whatever line ends it or the text ha
     }
     // One that starts with the break, and a return that ends no line is a letter as any other.
     const Scrubber known{std::vector<std::string>{"\nalpha-1111", "a\nbravo-2222", "delta\r4444"}};
-    CHECK(known.scrub("x\r\nalpha-1111.") == "x\r" + r() + ".");
+    CHECK(known.scrub("x\r\nalpha-1111.") == "x\r\n" + r() + "."); // it is none of the key
     CHECK(known.scrub("a\r\nbravo-2222.") == r() + ".");
     CHECK(known.scrub("delta\r4444 delta4444") == r() + " delta4444");
 }

@@ -247,7 +247,7 @@ constexpr std::size_t kKeysAhead = 256UZ * 1024;
 // there. Empty: another reason. No line of the file is quoted, as it may be one of the key's.
 std::expected<std::string, std::string>
 why_missed(Keys& keys, std::string_view old, std::size_t n) {
-    const auto mark = config::marks_in(old).more_than({});
+    const auto mark = config::mark_in(old);
     if (mark.empty()) {
         return std::string();
     }
@@ -262,25 +262,21 @@ why_missed(Keys& keys, std::string_view old, std::size_t n) {
                 : std::string();
 }
 
-// An error where an edit would put a mark of the scrubber in the place of a key: what replaces
-// `old`, the bytes of the file at `at`, has more of them (`with`), and a key has a byte there.
+// An error where an edit would put a mark of the scrubber in the place of a key: what replaces the
+// `size` bytes of the file at `at` has one (`mark`, empty: none), and a key has a byte there.
 std::expected<void, std::string>
-keeps_key(Keys& keys, std::uint64_t at, std::string_view old, const config::Marks& with) {
-    if (with.more_than({}).empty()) {
-        return {};
-    }
-    const auto mark = with.more_than(config::marks_in(old));
+keeps_key(Keys& keys, std::uint64_t at, std::size_t size, std::string_view mark) {
     if (mark.empty()) {
         return {};
     }
-    const auto key = keys.next(at, at + old.size());
+    const auto key = keys.next(at, at + size);
     if (!key) {
         return std::unexpected(key.error());
     }
     if (*key) {
         return std::unexpected(
-            std::format("{} in new stands for a key, and this edit would put it in the key's "
-                        "place; nothing was changed: leave those lines out of old and new",
+            std::format("{} in new stands for a key, and old takes in a key of the file; nothing "
+                        "was changed: narrow the edit so that it leaves the key's line alone",
                         mark));
     }
     return {};
@@ -569,20 +565,20 @@ std::expected<std::vector<Planned>, std::string> plan(const edit::Normalized& no
                 ? plan_one(
                       text, specs[i], i + 1, basis, elsewhere, keys, file_keys, plan_bytes, notes)
                 : std::unexpected(folds[i].refused);
-        // Those of each distinct replacement, which may go to a million places.
-        std::unordered_map<const std::string*, config::Marks> marks;
+        // That of each distinct replacement, which may go to a million places.
+        std::unordered_map<const std::string*, std::string_view> marks;
         for (std::size_t k = 0; one && k < one->size(); ++k) {
             const auto& p = one->at(k);
-            const auto [with, fresh_text] = marks.try_emplace(p.replacement.get());
-            if (fresh_text) {
-                with->second = config::marks_in(*p.replacement);
+            const auto [mark, is_new] = marks.try_emplace(p.replacement.get());
+            if (is_new) {
+                mark->second = config::mark_in(*p.replacement);
             }
-            if (with->second.more_than({}).empty()) {
+            if (mark->second.empty()) {
                 continue;
             }
             const auto begin = norm.raw_offset(p.span.begin);
-            const auto old = bytes.substr(begin, norm.raw_offset(p.span.end) - begin);
-            if (auto kept = keeps_key(file_keys, begin, old, with->second); !kept) {
+            const auto size = norm.raw_offset(p.span.end) - begin;
+            if (auto kept = keeps_key(file_keys, begin, size, mark->second); !kept) {
                 one = std::unexpected(std::format("edit {}: {}", i + 1, kept.error()));
             }
         }
@@ -1015,9 +1011,9 @@ std::expected<EditDone, std::string> edit_mapped(const EditJob& job) {
                             *near,
                             kInMemoryEditBytes));
         }
-        const auto marks = config::marks_in(with);
+        const auto mark = config::mark_in(with);
         for (const auto at : hits) {
-            if (auto kept = keeps_key(file_keys, at, old, marks); !kept) {
+            if (auto kept = keeps_key(file_keys, at, old.size(), mark); !kept) {
                 return std::unexpected(std::format("edit {}: {}", n, kept.error()));
             }
             tagged.push_back(
@@ -1334,7 +1330,7 @@ std::expected<std::vector<Splice>, std::string> matches_in(std::string_view text
                                                            std::size_t& removed) {
     std::vector<Tagged> found;
     std::size_t plan_bytes = 0; // distinct regex expansions held
-    config::Marks marks;        // in owned.back()
+    std::string_view mark;      // in owned.back()
     for (std::size_t i = 0; i < rules.size(); ++i) {
         const auto& r = rules[i];
         if (r.re) {
@@ -1414,12 +1410,12 @@ std::expected<std::vector<Splice>, std::string> matches_in(std::string_view text
                             return std::unexpected(too_many(std::format("edit {}", i + 1)));
                         }
                         owned.push_back(std::move(*expanded));
-                        marks = config::marks_in(owned.back());
+                        mark = config::mark_in(owned.back());
                     }
                     const auto& with = owned.back();
                     const std::uint64_t begin = in_text(m[0].first);
                     const std::uint64_t len = groups[0].size();
-                    if (auto kept = keeps_key(keys, begin, groups[0], marks); !kept) {
+                    if (auto kept = keeps_key(keys, begin, len, mark); !kept) {
                         return std::unexpected(std::move(kept.error()));
                     }
                     found.push_back(
@@ -1436,7 +1432,7 @@ std::expected<std::vector<Splice>, std::string> matches_in(std::string_view text
         }
         const auto& old = owned.emplace_back(edit::with_endings(r.old, crlf));
         const auto& with = owned.emplace_back(edit::with_endings(r.with, crlf));
-        marks = config::marks_in(with);
+        mark = config::mark_in(with);
         std::size_t from = 0;
         while (from <= text.size()) {
             const auto at = simd::find_literal(text.substr(from), old);
@@ -1451,7 +1447,7 @@ std::expected<std::vector<Splice>, std::string> matches_in(std::string_view text
             if (old == with) {
                 break; // as `new` has it, here and further on
             }
-            if (auto kept = keeps_key(keys, begin, old, marks); !kept) {
+            if (auto kept = keeps_key(keys, begin, old.size(), mark); !kept) {
                 return std::unexpected(std::move(kept.error()));
             }
             found.push_back(
@@ -1579,9 +1575,9 @@ plan_file(const std::filesystem::path& f,
         if (old == with) {
             continue;
         }
-        const auto marks = config::marks_in(with);
+        const auto mark = config::mark_in(with);
         for (const auto at : *hits) {
-            if (auto kept = keeps_key(file_keys, at, old, marks); !kept) {
+            if (auto kept = keeps_key(file_keys, at, old.size(), mark); !kept) {
                 return std::unexpected(std::format("{}: {}", f.string(), kept.error()));
             }
             found.push_back(Tagged{.splice = {.begin = at, .end = at + old.size(), .with = with},

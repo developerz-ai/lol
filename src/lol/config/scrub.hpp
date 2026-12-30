@@ -235,16 +235,8 @@ last_bytes(std::string_view text, std::size_t max, const Scrubber* known);
 // Where that is which it takes out.
 [[nodiscard]] Scrubber::Found secrets_in(std::string_view text, const Scrubber* known);
 
-// How often a text has each mark of the scrubber.
-struct Marks {
-    std::size_t redacted = 0; // kRedacted
-    std::size_t named = 0;    // kHeaderNamed
-
-    // The mark there is more of than in `other`; empty: none.
-    [[nodiscard]] std::string_view more_than(const Marks& other) const;
-};
-
-[[nodiscard]] Marks marks_in(std::string_view text);
+// The mark of the scrubber that a text has; empty: none.
+[[nodiscard]] std::string_view mark_in(std::string_view text);
 
 // Whether a text has each of some keys, which come with how often there is one, as often as all of
 // them together do. Two places of one key share no letters; those of different keys may, as where
@@ -254,7 +246,7 @@ struct Marks {
 [[nodiscard]] bool holds_each(std::string_view text,
                               const std::map<std::string, std::size_t>& keys);
 
-// How many bytes secrets_in(), marks_in() and holds_each() have read in this process, on whichever
+// How many bytes secrets_in(), mark_in() and holds_each() have read in this process, on whichever
 // thread, each key that ends at a place as one more: what a test holds the cost of a page or an
 // edit to.
 [[nodiscard]] std::uint64_t bytes_searched() noexcept;

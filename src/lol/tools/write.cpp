@@ -127,7 +127,7 @@ std::expected<void, std::string> keeps_keys(const MappedFile& file,
                                             const config::Scrubber* known,
                                             bool kept) {
     constexpr std::size_t kAhead = 4UZ * 1024 * 1024;
-    const auto mark = config::marks_in(content).more_than({});
+    const auto mark = config::mark_in(content);
     if (mark.empty() && kept) {
         return {};
     }

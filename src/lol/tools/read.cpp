@@ -323,39 +323,49 @@ std::size_t shown_at_most(Page page, std::int64_t limit) {
 struct LineText {
     std::string text;
     std::size_t full = 0;
+    bool marked = false; // with a mark for a key that goes over a line break
 };
 
 // The start of the line at `at`, of `full` bytes, with a mark for each key that goes over a line
 // break, or for the part of it that is there: nobody knows it any more behind the numbers of its
-// lines, nor by a part, where a page starts or ends in it. nullopt: the line has none, and a key
-// within it stays, as whoever scrubs the page later knows that one.
+// lines, nor by a part, where a page starts or ends in it. A key within the line stays, as whoever
+// scrubs the page later knows that one, but for one that goes on behind `head`: the line ends in
+// front of it. nullopt: the line has neither.
 std::expected<std::optional<LineText>, std::string>
-without_broken(Keys& keys, std::uint64_t at, std::string_view head, std::size_t full) {
+without_part_of_key(Keys& keys, std::uint64_t at, std::string_view head, std::size_t full) {
     head = head.substr(0, std::min(full, kLineHead));
     std::string text;
-    std::size_t done = 0;
+    std::size_t done = 0; // of `head`
+    bool marked = false;
     for (auto from = at;;) {
-        const auto found = keys.next(from, at + head.size());
-        if (!found) {
-            return std::unexpected(found.error());
+        const auto next = keys.next(from, at + head.size());
+        if (!next) {
+            return std::unexpected(next.error());
         }
-        const auto& key = *found;
+        const auto& key = *next;
         if (!key) {
+            if (!marked) {
+                return std::nullopt;
+            }
+            text.append(head.substr(done));
+            done = head.size();
             break;
         }
         from = key->end;
+        const std::size_t begin = std::max(key->begin, at) - at;
+        const std::size_t end = std::min<std::uint64_t>(key->end - at, head.size());
         if (key->broken) {
-            const std::size_t begin = std::max(key->begin, at) - at;
             text.append(head.substr(done, begin - done)).append(config::kRedacted);
-            done = std::min<std::uint64_t>(key->end - at, head.size());
+            done = end;
+            marked = true;
+        } else if (key->end > at + head.size()) {
+            text.append(head.substr(done, begin - done));
+            done = begin;
+            break;
         }
     }
-    if (text.empty()) {
-        return std::nullopt;
-    }
-    text.append(head.substr(done));
-    const auto now = full - head.size() + text.size();
-    return LineText{.text = std::move(text), .full = now};
+    const auto now = full - done + text.size();
+    return LineText{.text = std::move(text), .full = now, .marked = marked};
 }
 
 class Pager {
@@ -384,10 +394,7 @@ public:
     // The line at `at` of a text with these keys. false as above.
     std::expected<bool, std::string>
     add(std::int64_t n, Keys& keys, std::uint64_t at, std::string_view head, std::size_t full) {
-        if (shown_ >= limit_) {
-            return add(n, head, full);
-        }
-        const auto line = without_broken(keys, at, head, full);
+        const auto line = without_part_of_key(keys, at, head, full);
         if (!line) {
             return std::unexpected(line.error());
         }
@@ -395,7 +402,7 @@ public:
             return add(n, head, full);
         }
         const bool added = add(n, (*line)->text, (*line)->full);
-        lacks_key_ = lacks_key_ || added;
+        lacks_key_ = lacks_key_ || (added && (*line)->marked);
         return added;
     }
 
@@ -410,10 +417,12 @@ public:
                              "(offset {} is past the end: {} has {} {})", offset_, of, total, what);
         }
         if (lacks_key_) {
-            out_ +=
-                std::format("[{}: a key over several lines, which the file has as it is; change "
-                            "the other lines with edit, a write is refused]\n",
-                            config::kRedacted);
+            // `call_`: of a diff, whose lines are changed by no tool.
+            out_ += std::format("[{}: a key over several lines, which {}]\n",
+                                config::kRedacted,
+                                call_.empty() ? "the file has as it is; change the other lines "
+                                                "with edit, a write is refused"
+                                              : "is left out here");
         }
         if (next_ != 0) {
             out_ += std::format("… more lines follow; continue with offset={}", next_);

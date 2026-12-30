@@ -317,6 +317,43 @@ TEST_CASE("edit: the marks of the scrubber go into a file without a key", "[tool
     }
 }
 
+TEST_CASE("edit: a mark goes over no key that old takes in, whatever else old has",
+          "[tools][edit]") {
+    const std::string mark(lol::config::kRedacted);
+    ToolHarness h;
+    const lol::config::Scrubber known{std::vector<std::string>{"the-users-own"}};
+    h.services.scrubber = [&known] { return &known; };
+    const auto refused = [&](const std::string& text, const json::array& edits) {
+        const auto p = put(h.dir, "a.env", text);
+        read_it(h, p);
+        for (const std::string by : {"path", "paths"}) {
+            const auto r =
+                h.call(lol::tools::edit_tool(),
+                       json::object{{by, by == "path" ? p.string() : "*.env"}, {"edits", edits}});
+            CAPTURE(by, r.content);
+            CHECK(r.is_error);
+            CHECK(has(r.content, "narrow the edit so that it leaves the key's line alone"));
+            CHECK(slurp(h.dir, "a.env") == text);
+        }
+    };
+    const auto one = [](std::string_view old, std::string_view with, bool regex = false) {
+        return json::object{{"old", old}, {"new", with}, {"regex", regex}};
+    };
+    // Failure first: the mark that the file had was counted for the one that took the key's place.
+    const auto both = std::format("A={}\nKEY=the-users-own\n", mark);
+    refused(both, {one("A=[^z]*own", "KEY=" + mark, true)});
+    refused(both, {one(both, std::format("KEY={}\n", mark))});
+    // The place is counted in the file's own bytes, and line ends have two of them there.
+    std::string dos;
+    for (int i = 0; i < 100; ++i) {
+        dos += "a line\r\n";
+    }
+    refused(dos + "KEY=the-users-own\r\nb\r\n", {one("KEY=the-users-own\nb", mark)});
+    // And one edit's place may be far in front of the one before.
+    const auto far = "KEY=the-users-own\n" + std::string(600UZ * 1024, '\n') + "END\n";
+    refused(far, {one("END", mark), one("the-users-own", mark)});
+}
+
 TEST_CASE("edit: a mark goes beside a key, and over no part of one", "[tools][edit]") {
     // Failure first: a key anywhere in the file kept the mark out of all of it, so no test about
     // the marks could be added to a file with a made-up key.
