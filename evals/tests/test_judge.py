@@ -713,8 +713,41 @@ class SpendTest(unittest.TestCase):
                             {"id": "e/f"}]}
         self.assertEqual(judge.prices("a/b", listing), judge.Prices(1e-6, 4e-6, 0.0))
         for model in ("c/d", "e/f", "g/h"):
-            with self.assertRaises(judge.EvalError):
+            with self.assertRaisesRegex(judge.budget.BudgetError, "cannot be bounded"):
                 judge.prices(model, listing)
+
+    def listed(self, *overrides):
+        """The prices of a model whose entry in the list has these overrides, as OpenRouter has them."""
+        return judge.prices("a/b", {"data": [{"id": "a/b", "pricing": {
+            "prompt": "0.000001", "completion": "0.000002", "request": "0.001",
+            "overrides": list(overrides)}}]})
+
+    def test_a_model_that_costs_more_at_some_hours_is_bounded_at_the_dearest(self):
+        # deepseek-v4.1-flash-1214 costs twice as much on weekdays from 01:00 to 04:00 UTC: a bound at
+        # the base price lets a call pass its hold, and max_price then refuses the model at that hour.
+        price = self.listed(
+            {"utc_days": ["saturday", "sunday"], "prompt": "0.000001", "completion": "0.000002"},
+            {"utc_days": ["monday"], "utc_start": 100, "utc_end": 400, "prompt": "0.000002",
+             "completion": "0.000004"},
+            {"utc_start": 400, "utc_end": 600, "completion": "0.000005"})  # its prompt: the base price
+        self.assertAlmostEqual(price.bound(b"x" * 1000, 100), 0.001 + 0.002 + 0.0005)
+        self.assertEqual(price.max_price({}), {"prompt": 2.0, "completion": 5.0, "request": 0.001})
+
+    def test_the_price_of_a_long_prompt_counts_only_for_a_request_that_can_be_one(self):
+        price = self.listed({"min_prompt_tokens": 1000, "prompt": "0.000002", "completion": "0.000003"},
+                            {"min_prompt_tokens": 5000, "prompt": "0.000004", "completion": "0.000006"})
+        for size, prompt, completion in ((1000, 1e-6, 2e-6), (1001, 2e-6, 3e-6), (5001, 4e-6, 6e-6)):
+            with self.subTest(size):  # "strictly greater than this threshold", and a token is a byte or more
+                self.assertAlmostEqual(price.bound(b"x" * size, 100),
+                                       0.001 + size * prompt + 100 * completion)
+        self.assertEqual(price.max_price({"messages": []})["prompt"], 1.0)
+        self.assertEqual(price.max_price({"messages": "x" * 2000})["prompt"], 2.0)
+
+    def test_an_override_that_is_no_price_leaves_the_model_without_a_bound(self):
+        for override in ({"prompt": "-1"}, {"completion": "NaN"}, {"min_prompt_tokens": "many"}, "dear"):
+            with self.subTest(override), self.assertRaisesRegex(judge.budget.BudgetError,
+                                                                "cannot be bounded"):
+                self.listed(override)
 
     def test_a_definite_refusal_costs_nothing_and_no_other_failure_does(self):
         # Fourteen answers of 401 stood in the ledger as $1.94.
@@ -778,6 +811,20 @@ class SpendTest(unittest.TestCase):
             self.assertNotEqual(answer(judge.CASES[0], {"messages": []}), b"")
         self.assertAlmostEqual(spend.spent, 0.0123)
         self.assertFalse(spend.overrun())
+
+    def test_with_an_own_upstream_key_the_fee_alone_is_not_the_cost(self):
+        for details, unknown in (({"upstream_inference_cost": 0.01}, 0), ({}, 1)):
+            with self.subTest(details):
+                spend = judge.Spend(1.0)
+                reply = sse_lines({"choices": [], "usage": {"cost": 0.0005, "is_byok": True,
+                                                            "cost_details": details}})
+                with mock.patch.object(judge.OPENER, "open", return_value=reply):
+                    judge.openrouter_judge("m", "k", spend, PRICE)(judge.CASES[0], {"messages": []})
+                self.assertEqual(spend.unknown, unknown)
+                if unknown:  # the most it can have cost
+                    self.assertGreater(spend.spent, judge.MAX_TOKENS * PRICE.completion)
+                else:
+                    self.assertAlmostEqual(spend.spent, 0.0105)
 
     def test_a_redirect_never_carries_the_key(self):
         seen = {"source": [], "elsewhere": []}
@@ -1113,7 +1160,7 @@ class UsageTest(unittest.TestCase):
     def test_spend_past_the_cap_fails_a_run_whose_verdicts_are_right(self):
         fix = next(c for c in judge.CASES if c.name == "fix")
 
-        def run_all(lol, cases, answer, k, jobs, stop):
+        def run_all(lol, cases, answer, k, jobs, stop, save):
             answer(fix, {"messages": []})  # the last call: it costs more than was held
             return [judge.Result(fix, "met", [], False)]
 
@@ -1135,7 +1182,7 @@ class UsageTest(unittest.TestCase):
         ledger's rows of the run."""
         fix = next(c for c in judge.CASES if c.name == "fix")
 
-        def run_all(lol, cases, answer, k, jobs, stop):
+        def run_all(lol, cases, answer, k, jobs, stop, save):
             self.on_record = [r["usd"] for r in judge.budget.read()[2:]]
             answer(fix, {"messages": []})
             if in_flight:
@@ -1196,6 +1243,24 @@ class UsageTest(unittest.TestCase):
         # A run that is killed outright leaves it so, and the month refuses the next one.
         self.budgeted({"choices": [], "usage": {"cost": 0.001}}, "--out", "TMP/r.jsonl")
         self.assertEqual(self.on_record, [None])
+
+    def test_verdicts_are_saved_as_they_come(self):
+        # They were written at the end: a run that was stopped had paid for verdicts nobody has.
+        fix = next(c for c in judge.CASES if c.name == "fix")
+        ends = [judge.Result(fix, "met", [], False), RuntimeError("the suite broke")]
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "r.jsonl"
+            with (mock.patch.object(judge, "run_case", side_effect=ends),
+                  mock.patch.object(judge, "fetch_prices", return_value=PRICE),
+                  self.assertRaisesRegex(RuntimeError, "the suite broke")):
+                self.run_main("--lol", "/bin/true", "--max-cost", "1", "--cases", "fix", "--k", "2",
+                              "--jobs", "1", "--out", str(out), env={"OPENROUTER_API_KEY": "k"})
+            self.assertEqual([json.loads(l)["verdict"] for l in out.read_text().splitlines()], ["met"])
+
+    def test_a_result_nobody_can_write_stops_the_run_before_it_pays(self):
+        code, said, rows = self.budgeted({"choices": []}, "--out", "TMP/no/such/dir/r.jsonl")
+        self.assertEqual((code, self.calls, rows), (64, 0, []))
+        self.assertIn("cannot be written", said)
 
     def test_the_ledger_is_no_result_file(self):
         code, said, rows = self.budgeted({"choices": []}, "--out", "TMP/budget.jsonl")

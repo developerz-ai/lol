@@ -27,10 +27,11 @@ heavy evals/run.sh run lol --tasks <ids> --model <ref> --budget month --billing 
 ```
 
 - Results go to `evals/results/<date>-<suite>-<model>.{jsonl,md}`, committed in one PR with the ledger's row. The harness's own tests fail while a `.jsonl` there is the `run` of no row.
-- A run's row says `"usd": null` from before its first call until its cost is known. It stays so when the run was cut off in a call (the judge suite writes the most that call can cost instead) or killed outright (SIGKILL, a power cut), and it refuses every run of that month: a zero or a guess would let the cap be passed. Write in what it cost (its `note` says at least how much, where it has one), or the most it can have cost, and say so in the `note`.
+- The ledger only grows. A run adds a row with `"usd": null` before its first call and one of the same `id` with its cost at the end; the last row of an id counts. The `null` stands when the run was cut off in a call (the judge suite writes the most that call can cost instead) or killed outright (SIGKILL, a power cut), and it refuses every run of that month: a zero or a guess would let the cap be passed.
+- To write a cost in, copy the last row of that `id` to the end of the file, with what it cost in `usd` (its `note` says at least how much, where it has one), or the most it can have cost, and say so in the `note`.
 
 ## May change
-- `evals/results/**`, in `evals/results/budget.jsonl` the `spend` rows only; a fix to a broken dry suite under `evals/`.
+- `evals/results/**`, in `evals/results/budget.jsonl` only by adding `spend` rows; a fix to a broken dry suite under `evals/`.
 - Never: `prompts/`, `skills/`, `src/`, a task's gold answer to make a run pass, the cap (the ledger's `allocate` rows).
 
 ## Report

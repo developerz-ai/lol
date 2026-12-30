@@ -66,7 +66,8 @@ must pass and `null` (no change) must fail. That proves the clone, the hidden-fi
 the checker discriminate before anyone spends a token.
 
 Spend: --max-cost is a hard cap across the whole run. Each attempt gets the remaining budget
-(lol --max-cost, claude --max-budget-usd); the runner stops before an attempt when the cap is
+(lol --max-cost, claude --max-budget-usd), and the agent stops after the call that reaches it, so a
+run can end the cost of such a call above its cap; the runner stops before an attempt when the cap is
 spent, reconciles after every attempt (the last included), and stops when the spend is unknown.
 lol's `usage` events leave out its judge and compactor (contracts § 6), so their sum, the cost in
 the report, is a lower bound, and Claude Code prices a non-Anthropic model by guesswork: a capped
@@ -1396,7 +1397,8 @@ class Spend:
         self.home = home  # the agents' HOME, where lol's ledger is; None: this process's HOME
         self.reported = 0.0
         self.unknown = False  # some attempt's cost was not reported
-        self.unsettled = 0  # attempts with a call whose cost nobody has: under way, or cut in one
+        self.unsettled = False  # nobody has the cost of a call: one is out, or an attempt was cut in it
+        self._cut = False  # one was cut, and stays unsettled
         self._attempted = False  # an attempt ran: from then on its costs must be in the ledger
         self._key_start = None
         if billing:
@@ -1440,10 +1442,12 @@ class Spend:
         for attempt in range(3):  # a reset connection is common and transient
             try:
                 with urllib.request.urlopen(req, timeout=15) as resp:
-                    usage = float(json.load(resp)["data"]["usage"])
-                    if not (math.isfinite(usage) and usage >= 0):  # max() would drop a NaN
-                        raise ValueError(f"usage is {usage}")
-                    return usage
+                    data = json.load(resp)["data"]
+                    # What went through an own upstream key is counted beside `usage`, not in it.
+                    parts = [float(data["usage"]), float(data.get("byok_usage") or 0)]
+                    if not all(math.isfinite(usd) and usd >= 0 for usd in parts):  # max() would drop a NaN
+                        raise ValueError(f"usage is {parts}")
+                    return sum(parts)
             except (OSError, ValueError, KeyError, TypeError) as e:
                 error = e
                 time.sleep(2 * (attempt + 1))
@@ -1452,7 +1456,11 @@ class Spend:
 
     def sending(self) -> None:
         """Before an attempt: from here on it may cost, and only `record` knows what."""
-        self.unsettled += 1
+        self.unsettled = True
+
+    def unsent(self) -> None:
+        """It never went out, or was turned away: it cost nothing."""
+        self.unsettled = self._cut
 
     def record(self, usage: Usage, cut: bool = False) -> None:
         """After an attempt. The call it was `cut` in stands in no ledger, nor for certain in the
@@ -1462,8 +1470,8 @@ class Spend:
             self.unknown = True
         else:
             self.reported += usage.cost_usd
-        if not cut:
-            self.unsettled -= 1
+        self._cut |= cut
+        self.unsettled = self._cut
 
     def spent(self) -> float:
         """What the run has cost so far; raises when that cannot be established."""
@@ -1492,6 +1500,9 @@ class Spend:
         """Before an attempt: the budget it may use."""
         if self.cap is None:
             return None
+        if self.unsettled:
+            raise SpendCapError("an attempt was cut off in a call whose cost never came: it may have "
+                                "spent all that was left, run stopped")
         spent = self.spent()
         # Rounded down to the 4 decimals agents are given, so no attempt is offered more than
         # what is left.
@@ -1703,7 +1714,7 @@ def run_task(ws: Workspace, task: Task, agent: Agent, run_no: int, nudges: int, 
                     result = agent.attempt(task, work, message, attempt == 0, budget, timeout_s,
                                            extra_env)
             except EvalError:
-                spend.unsettled -= 1  # it never started
+                spend.unsent()
                 raise
             spend.record(result.usage, result.cut)
             total.add(result.usage)
@@ -1998,18 +2009,17 @@ def main(argv: list[str]) -> int:
             agent = make_agent(args.agent, args.model, home)
             spend = Spend(cap, args.billing, home)
             out.parent.mkdir(parents=True, exist_ok=True)
+            budget.make(out)
             stack.enter_context(budget.spending(args.budget, out, spend.cost))
-            with out.open("a") as f:
-                for task in tasks:
-                    for k in range(1, args.k + 1):
-                        row = run_task(ws, task, agent, k, args.nudges, spend, timeout_s,
-                                       f"{args.agent}-{stamp}", forge if task.kind == "big" else None)
-                        f.write(json.dumps(row) + "\n")
-                        f.flush()
-                        print(f"{task.id:<32} run {k}: {'pass' if row['pass'] else 'FAIL'} "
-                              f"msgs={row['human_messages']} cost={fmt_cost(row['cost_usd'])}"
-                              f"{' error: ' + row['error'].splitlines()[0] if row['error'] else ''}",
-                              flush=True)
+            for task in tasks:
+                for k in range(1, args.k + 1):
+                    row = run_task(ws, task, agent, k, args.nudges, spend, timeout_s,
+                                   f"{args.agent}-{stamp}", forge if task.kind == "big" else None)
+                    budget.append(out, row)
+                    print(f"{task.id:<32} run {k}: {'pass' if row['pass'] else 'FAIL'} "
+                          f"msgs={row['human_messages']} cost={fmt_cost(row['cost_usd'])}"
+                          f"{' error: ' + row['error'].splitlines()[0] if row['error'] else ''}",
+                          flush=True)
             print(f"results: {out}")
             return 0
     except (EvalError, budget.BudgetError) as e:

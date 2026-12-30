@@ -24,7 +24,8 @@ The harness's own tests are free and run in the gate's `bench` stage: `python3 -
    - `--budget month`: this month's pool, $10 a month and at most $2 a run, for a run no plan set money aside for. A plan's pool (`--budget m7`) is counted by itself.
    - `evals/run.sh budget` shows what this month has cost (its first line) and what each pool has left.
    - `--max-cost` beside it only lowers the cap. Alone it is counted nowhere: add the run's `spend` row by hand, its `run` the raw result file, or the harness's tests fail.
-   - The row says `null` from before the first call until the cost is known. A run that was cut off in a call leaves it so (the judge suite writes the most that call can cost), and the pool refuses runs until you write the cost in: a zero would offer that money again.
+   - The ledger only grows: a run adds a row with `null` before its first call and one of the same `id` with its cost at the end, and the last row of an id counts. A run that was cut off in a call leaves the `null` standing (the judge suite writes the most that call can cost), and the pool refuses runs: a zero would offer that money again. To write the cost in, copy the last row of that id to the end of the file with the cost in it.
+   - No call goes out that may cost more than is left (tools, judge). An agent (tasks, early) stops only after the call that reaches its cap, and a task run stops after an agent that was killed in a call: that one may have spent the rest.
    - A run that needs more gets a pool of its own, an `allocate` row the plan or the owner sets: a run never raises its own cap.
    - `--billing openrouter` counts all that the key is charged, so on a key others use too, their spend as well. What to do there, by suite:
      - tasks with `run lol` (also the big-task track): `--billing ledger`, lol's own ledger. A capped run needs one of the two.

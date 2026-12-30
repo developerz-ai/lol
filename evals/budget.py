@@ -1,9 +1,10 @@
 """The eval budget ledger: what was set aside for paid eval runs, and what they spent.
 
-evals/results/budget.jsonl, one JSON object per line:
+evals/results/budget.jsonl, one JSON object per line, append-only:
   {"t": "allocate", "pool": "m7", "usd": 20, "plan": "2026/12/18/101", "at": "2026-12-18"}
   {"t": "allocate", "pool": "month", "usd": 10, "per_run": 2, "plan": "…", "at": "…"}
-  {"t": "spend", "pool": "m7", "usd": 1.234, "run": "evals/results/….jsonl", "at": "…"}
+  {"t": "spend", "pool": "m7", "usd": null, "run": "evals/results/….jsonl", "id": "1f0c9a2e", "at": "…"}
+  {"t": "spend", "pool": "m7", "usd": 1.234, "run": "evals/results/….jsonl", "id": "1f0c9a2e", "at": "…"}
 
 A paid run names its pool (`--budget m7`). Before it starts, the ledger gives what is left of
 that pool and the run takes that as its --max-cost (or its own --max-cost when that is lower); a
@@ -11,11 +12,14 @@ pool with nothing left, or with a spend nobody could measure, refuses the run. W
 money is spent by many runs on many days, and a cap per run alone lets them add up past it.
 
 A run's row stands in the ledger before its first call goes out (`spending`), with `usd` null: not
-measured. Its cost is written over the null at the end, also when the run stopped on an error or a
-signal ended it. The null stays when the cost of a call never came, and when the run was killed
-outright (SIGKILL, a power cut): that pool refuses runs until someone writes in what it cost. Why:
-a zero, or no row, offers the next run money that is gone. `run` is the raw result (.jsonl) the
-row paid for, and nothing else says so: a note may name a file whose cost is not in the row.
+measured. Its cost comes at the end in a second row of the same `id`, also when the run stopped on
+an error or a signal ended it: the last row of an id is the one that counts. The null counts when
+the cost of a call never came, and when the run was killed outright (SIGKILL, a power cut): that
+pool refuses runs until someone writes in what it cost. By hand that is the same second row: copy
+the last one of the id to the end of the file, with the cost in it. Why: a zero, or no row, offers
+the next run money that is gone, and a row that is written over can take another one along.
+`run` is the raw result (.jsonl) the row paid for, and nothing else says so: a note may name a file
+whose cost is not in the row.
 
 What no plan set money aside for is paid by the month (`--budget month`): each calendar month (UTC)
 has a pool of its own, YYYY-MM, and all of them draw on the one `month` allocation, so the sum is
@@ -32,7 +36,9 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import dataclasses
 import datetime as dt
+import errno
 import fcntl
 import json
 import math
@@ -41,12 +47,15 @@ import re
 import signal
 import threading
 import urllib.error
+import urllib.request
+import uuid
 from collections.abc import Callable, Iterator
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 LEDGER = ROOT / "evals" / "results" / "budget.jsonl"
 KINDS = ("allocate", "spend")
+MODELS = "https://openrouter.ai/api/v1/models"
 MONTH = "month"  # the allocation every month's pool draws on
 A_MONTH = re.compile(r"\d{4}-\d{2}")
 
@@ -76,29 +85,41 @@ def add_option(parser: argparse.ArgumentParser) -> None:
                              "run's spend there")
 
 
-def _usd(value, where: str, allow_none: bool) -> float | None:
-    if value is None and allow_none:
-        return None
+def _amount(value) -> float | None:
+    """A number of dollars, or None when it is none."""
     if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) \
             or value < 0:
-        raise BudgetError(f"{where}: usd must be a non-negative number, not {value!r}")
+        return None
     return float(value)
 
 
+def _usd(value, where: str, allow_none: bool) -> float | None:
+    usd = _amount(value)
+    if usd is None and not (value is None and allow_none):
+        raise BudgetError(f"{where}: usd must be a non-negative number, not {value!r}")
+    return usd
+
+
 def read(path: Path | None = None) -> list[dict]:
-    """Every row, validated: a ledger that cannot be read is no ledger, so it refuses runs."""
+    """Every row, validated, each spend as its last row has it: a ledger that cannot be read is no
+    ledger, so it refuses runs."""
     path = path or LEDGER
     if not path.exists():
         return []
-    rows = []
-    for i, line in enumerate(path.read_text().splitlines(), 1):
+    rows: list[dict] = []
+    spends: dict[str, int] = {}  # id -> where its spend stands in rows
+    text = path.read_text()
+    for i, line in enumerate(text.splitlines(), 1):
         if not line.strip():
             continue
         where = f"{path.name}:{i}"
         try:
             row = json.loads(line)
         except json.JSONDecodeError as e:
-            raise BudgetError(f"{where}: {e}") from e
+            cut = not text.endswith("\n") and i == len(text.splitlines())
+            raise BudgetError(f"{where}: {e}" + (" (cut off: a run that was killed as it wrote this row "
+                                                 "leaves half of it; then delete the line)" if cut else "")
+                              ) from e
         if not isinstance(row, dict) or row.get("t") not in KINDS \
                 or not isinstance(row.get("pool"), str) or not row["pool"]:
             raise BudgetError(f"{where}: each row is {{t: allocate|spend, pool, usd, …}}")
@@ -111,12 +132,23 @@ def read(path: Path | None = None) -> list[dict]:
         row["usd"] = _usd(row.get("usd"), where, allow_none=row["t"] == "spend")
         if "per_run" in row:
             row["per_run"] = _usd(row["per_run"], where, allow_none=False)
+        if row["t"] == "spend" and (row["usd"] is None or "id" in row):
+            run_id = row.get("id")
+            if not isinstance(run_id, str) or not run_id:
+                raise BudgetError(f"{where}: a spend of null needs an `id`, for the row with its cost")
+            if run_id in spends:
+                first = rows[spends[run_id]]
+                if (first["pool"], first["run"]) != (row["pool"], row["run"]):
+                    raise BudgetError(f"{where}: the id {run_id!r} is of another pool or run")
+                rows[spends[run_id]] = row
+                continue
+            spends[run_id] = len(rows)
         rows.append(row)
     return rows
 
 
-def status(pool: str, path: Path | None = None) -> tuple[float, float, list[str], float | None]:
-    """(allocated, the measured spends' sum, the runs nobody measured, the most one run may take) of
+def status(pool: str, path: Path | None = None) -> tuple[float, float, list[dict], float | None]:
+    """(allocated, the measured spends' sum, the rows nobody measured, the most one run may take) of
     one pool; the last is None when the pool names no such limit."""
     path = path or LEDGER
     rows = read(path)
@@ -127,7 +159,7 @@ def status(pool: str, path: Path | None = None) -> tuple[float, float, list[str]
         raise BudgetError(f"no allocation for pool {pool!r} (pools: {', '.join(known) or 'none'})")
     spends = [r for r in rows if r["t"] == "spend" and r["pool"] == pool]
     return (sum(r["usd"] for r in allocations), sum(r["usd"] or 0.0 for r in spends),
-            [r["run"] for r in spends if r["usd"] is None],
+            [r for r in spends if r["usd"] is None],
             min((r["per_run"] for r in allocations if "per_run" in r), default=None))
 
 
@@ -159,9 +191,9 @@ def check(pool: str, asked: float | None, path: Path | None = None) -> float:
     if left <= 0:
         raise BudgetError(f"pool {pool!r} is spent: ${spent:.4f} of ${allocated:.2f}")
     if unmeasured:
-        raise BudgetError(f"pool {pool!r} has a spend that was never measured "
-                          f"({', '.join(unmeasured)}): write its cost into {path.name} before "
-                          "another run")
+        raise BudgetError(f"pool {pool!r} has a spend that was never measured. Add its row again at the "
+                          f"end of {path.name}, with its cost for the null and the same id (without "
+                          "that it is one spend more):\n" + "\n".join(map(json.dumps, unmeasured)))
     return min(cap for cap in (left, per_run, asked) if cap is not None)
 
 
@@ -223,6 +255,83 @@ def proof(out: Path) -> str:
         return out.name  # outside the repo: a path of this machine says nothing in the ledger
 
 
+@dataclasses.dataclass(frozen=True)
+class Prices:
+    """A model's OpenRouter prices, USD per token and per request. `overrides` are those of some
+    hours, or of a prompt of more tokens than the number beside them (0: of any prompt)."""
+    prompt: float
+    completion: float
+    request: float
+    overrides: tuple[tuple[float, Prices], ...] = ()
+
+    def _dearest(self, size: int) -> tuple[float, float, float]:
+        """What a request of so many bytes can meet: a token is at least one byte. The hour is not
+        looked at, because a run can last into a dearer one."""
+        met = [self, *(p for tokens, p in self.overrides if size > tokens)]
+        return (max(p.prompt for p in met), max(p.completion for p in met),
+                max(p.request for p in met))
+
+    def bound(self, body: bytes, max_tokens: int) -> float:
+        prompt, completion, request = self._dearest(len(body))
+        return request + len(body) * prompt + max_tokens * completion
+
+    def max_price(self, body: dict) -> dict:
+        """OpenRouter's provider.max_price for this request (USD per million tokens, per request): no
+        endpoint that charges more than these, which the bound assumed, may serve the call."""
+        prompt, completion, request = self._dearest(len(json.dumps(body)))
+        return {"prompt": prompt * 1e6, "completion": completion * 1e6, "request": request}
+
+
+def _priced(p: dict) -> Prices:
+    """One `pricing` of the list; raises when a price is missing or is none."""
+    got = [float(v) for v in (p["prompt"], p["completion"], p.get("internal_reasoning") or 0,
+                              p.get("request") or 0)]
+    if None in map(_amount, got):
+        raise ValueError(f"no prices: {got}")
+    prompt, completion, reasoning, request = got
+    return Prices(prompt, max(completion, reasoning), request)
+
+
+def prices(model: str, listing: dict) -> Prices:
+    """The model's prices from OpenRouter's model list; refused when any is missing. What an override
+    leaves out is the base price."""
+    for m in listing.get("data", []):
+        if m.get("id") != model:
+            continue
+        p = m.get("pricing") or {}
+        try:
+            each = [{**p, **o} for o in p.get("overrides") or []]
+            return dataclasses.replace(_priced(p), overrides=tuple(
+                (float(o.get("min_prompt_tokens") or 0), _priced(o)) for o in each))
+        except (KeyError, TypeError, ValueError):
+            break
+    raise BudgetError(f"no prices for {model} on OpenRouter: its cost cannot be bounded")
+
+
+def fetch_prices(model: str) -> Prices:
+    try:
+        with urllib.request.urlopen(MODELS, timeout=30) as r:  # sends no key
+            return prices(model, json.load(r))
+    except (OSError, ValueError) as e:
+        raise BudgetError(f"OpenRouter's model list: {type(e).__name__}") from None
+
+
+def billed(usage: dict) -> float | None:
+    """What a reply's `usage` says the call cost, read as lol reads it (`billed_usd` in
+    src/lol/provider/dialect_util.hpp); None: it does not say. With an own upstream key `cost` is
+    OpenRouter's fee alone, and what the upstream took stands beside it."""
+    cost, details = _amount(usage.get("cost")), usage.get("cost_details")
+    if cost is None:
+        return None
+    upstream = _amount(details.get("upstream_inference_cost")) if isinstance(details, dict) else None
+    own_key = usage.get("is_byok")
+    if not isinstance(own_key, bool):  # not said: a part above the whole can only stand beside it
+        own_key = (upstream or 0) > cost
+    if not own_key:
+        return cost
+    return cost + upstream if upstream else None
+
+
 def cost_nothing(error: Exception) -> bool:
     """A failed request that cost nothing for certain: turned away for its key, its credit or its
     model (401, 402, 404), or never sent whole (urllib's URLError; what is lost after that is raised
@@ -232,47 +341,68 @@ def cost_nothing(error: Exception) -> bool:
     return isinstance(error, urllib.error.URLError)
 
 
-def _append(row: dict, path: Path) -> None:
-    """A line of its own, also behind one that was written in by hand without its newline."""
-    text = path.read_bytes() if path.exists() else b""
-    with path.open("ab") as f:
-        f.write((b"\n" if text and not text.endswith(b"\n") else b"") + json.dumps(row).encode() + b"\n")
-        f.flush()
-        os.fsync(f.fileno())  # a power cut must not take back what a run is about to spend
+def make(path: Path) -> None:
+    """The file the results go to, before anything is paid for: one nobody can write refuses the run."""
+    try:
+        path.open("a").close()
+    except OSError as e:
+        raise BudgetError(f"{path} cannot be written: {e}") from e
 
 
-def record(pool: str, usd: float | None, run: str, path: Path | None = None) -> dict:
-    """Appends a spend (None: not measured)."""
+def append(path: Path, row: dict) -> None:
+    """One row more, in one write behind whatever is there by then: no other writer's row is lost or
+    mixed with it. One that is cut short (a full disk) is taken back, or nothing could be read; only
+    a SIGKILL in the middle of the write leaves half a row, which `read` then names."""
+    try:
+        with path.open("a+b", buffering=0) as f:
+            f.seek(max(0, f.seek(0, os.SEEK_END) - 1))
+            joined = f.read(1) not in (b"", b"\n")  # someone's last line has no end of its own
+            line = b"\n" * joined + json.dumps(row).encode() + b"\n"
+            written = 0
+            try:
+                written = f.write(line)
+                if written < len(line):
+                    raise OSError(errno.ENOSPC, "only a part of it fits")
+                os.fsync(f.fileno())  # a power cut must not take back what a run is about to spend
+            except OSError:
+                if written and f.tell() == os.fstat(f.fileno()).st_size:  # it is still the last
+                    f.truncate(f.tell() - written)
+                raise
+    except OSError as e:
+        raise BudgetError(f"{path.name}: a row could not be written: {e}") from e
+
+
+def record(pool: str, usd: float | None, run: str, path: Path | None = None, run_id: str = "",
+           note: str = "") -> dict:
+    """Appends a spend (None: not measured); with the id of an earlier one, what counts for it now."""
     row = {"t": "spend", "pool": pool, "usd": None if usd is None else round(usd, 6), "run": run,
+           "id": run_id or uuid.uuid4().hex[:8],
            "at": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")}
-    _append(row, path or LEDGER)
+    if note:
+        row["note"] = note
+    append(path or LEDGER, row)
     return row
 
 
 @contextlib.contextmanager
 def spending(pool: str | None, out: Path, cost: Callable[[], tuple[float | None, str]]) -> Iterator[None]:
-    """The part of a paid run that calls a model: its row stands before the block with null, and gets
-    after it what `cost` says, (USD or None when nobody knows, a note). Without a pool: nothing."""
+    """The part of a paid run that calls a model: its null stands in the ledger before the block, and
+    after it comes what `cost` says, (USD or None when nobody knows, a note). Without a pool: nothing."""
     if pool is None:
         yield
         return
-    row = record(pool, None, proof(out))
+    run = proof(out)
+    run_id = record(pool, None, run)["id"]
     try:
         yield
     finally:
-        usd, note = cost()  # raises: the null stays
-        settled = row | {"usd": None if usd is None else round(usd, 6)} | ({"note": note} if note else {})
-        old, text = json.dumps(row).encode(), LEDGER.read_bytes()
-        if (at := text.rfind(old)) < 0:  # the file was put back meanwhile
-            _append(settled, LEDGER)
-        else:  # one write: killed before the cut, the file ends in a blank line, never half a row
-            with LEDGER.open("r+b") as f:
-                f.seek(at)
-                f.write(json.dumps(settled).encode() + text[at + len(old):])
-                f.truncate()
-        print(f"budget {pool}: this run spent " + (
-            f"${usd:.4f}" if usd is not None else f"an unknown amount ({note}): the pool refuses runs "
-            "until it is written in"), flush=True)
+        usd, note = cost()  # raises: the null counts
+        try:
+            record(pool, usd, run, run_id=run_id, note=note)
+        finally:
+            print(f"budget {pool}: this run spent " + (
+                f"${usd:.4f}" if usd is not None else f"an unknown amount ({note}): the pool refuses "
+                "runs until it is written in"), flush=True)
 
 
 def summary(path: Path | None = None) -> str:

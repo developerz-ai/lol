@@ -102,6 +102,9 @@ DEPLOY_RUNS = json.loads((Path(__file__).resolve().parents[1] / "tasks" / "34-re
                           / "task.json").read_text())["never_runs"]
 
 
+KEY_USAGE = harness.Spend._key_usage  # the real one: TestHarness replaces it for all its tests
+
+
 class TestHarness(unittest.TestCase):
     def setUp(self):
         # Hermetic: no billing endpoint and no ambient credentials, whatever the caller exported.
@@ -199,13 +202,21 @@ class TestHarness(unittest.TestCase):
                 with self.assertRaisesRegex(harness.SpendCapError, "cannot be enforced"):
                     spend.remaining()
 
+    def test_what_an_own_upstream_key_paid_for_is_billed_too(self):
+        # OpenRouter: byok_usage "is not included in the `usage*` fields".
+        for more, want in (("", 1.5), (', "byok_usage": 0', 1.5), (', "byok_usage": 20.25', 21.75)):
+            body = f'{{"data": {{"usage": 1.5{more}}}}}'.encode()
+            with self.subTest(more), mock.patch.dict(os.environ, {"OPENROUTER_API_KEY": "k"}), \
+                    mock.patch("urllib.request.urlopen", lambda *a, **k: io.BytesIO(body)):
+                self.assertEqual(KEY_USAGE(), want)
+
     def test_a_usage_reading_that_is_no_amount_is_a_failed_reading(self):
-        for usage in ('"NaN"', "-1"):
+        for usage in ('"NaN"', "-1", '1, "byok_usage": -1'):
             body = f'{{"data": {{"usage": {usage}}}}}'.encode()
             with mock.patch.dict(os.environ, {"OPENROUTER_API_KEY": "k"}), \
                     mock.patch("urllib.request.urlopen", lambda *a, **k: io.BytesIO(body)), \
                     mock.patch("time.sleep"), contextlib.redirect_stderr(io.StringIO()):
-                self.assertIsNone(harness.Spend._key_usage())
+                self.assertIsNone(KEY_USAGE())
 
     def ledger(self, *costs):
         """A HOME whose lol.db holds one call per cost."""

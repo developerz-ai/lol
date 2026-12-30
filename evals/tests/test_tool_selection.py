@@ -207,6 +207,16 @@ class TestCasesAndSurface(unittest.TestCase):
             "usage": {"prompt_tokens": 10, "completion_tokens": 2, "cost": 0.001}})
         self.assertEqual((call, cost, tin, tout), (ts.Call("read", {"path": "a"}), 0.001, 10, 2))
 
+    def test_with_an_own_upstream_key_the_fee_alone_is_not_the_cost(self):
+        for details, want in (({"upstream_inference_cost": 0.01}, 0.0105), ({}, None)):
+            for message in ({"content": "hi"}, {"content": ""},
+                            {"tool_calls": [{"function": {"name": "read", "arguments": "{}"}}]}):
+                with self.subTest((details, message)):
+                    _, cost, _, _ = ts.first_call_from({
+                        "choices": [{"message": message}],
+                        "usage": {"cost": 0.0005, "is_byok": True, "cost_details": details}})
+                    self.assertEqual(cost, want)
+
     def test_a_plain_answer_is_no_call_and_unknown_cost(self):
         call, cost, _, _ = ts.first_call_from({"choices": [{"message": {"content": "hi"}}]})
         self.assertEqual((call.name, cost), (None, None))
@@ -219,6 +229,9 @@ class TestCasesAndSurface(unittest.TestCase):
 
     def test_samples_paid_for_before_a_stop_are_saved(self):
         class Model:
+            def bound(self, prompt):
+                return 0.6
+
             def first_call(self, prompt):
                 return ts.Call("read", {"path": "x"}), 0.6, 1, 1
 
@@ -285,6 +298,9 @@ class TestBudget(unittest.TestCase):
             def __init__(self, model, surface):
                 pass
 
+            def bound(self, prompt):
+                return 0.02 if cost is None else cost
+
             def first_call(self, prompt):
                 calls.append(prompt)
                 if second and len(calls) == 2:
@@ -336,14 +352,37 @@ class TestBudget(unittest.TestCase):
     def test_a_definite_refusal_costs_nothing_and_no_other_failure_does(self):
         code, calls, said, rows = self.main("--out", "TMP/r.md", second=ts.Refused("provider answered 401"))
         self.assertEqual((code, len(calls), [r["usd"] for r in rows]), (1, 2, [0.01]), said)
-        with mock.patch.dict(ts.os.environ, {"OPENROUTER_API_KEY": "k"}):
-            model = ts.OpenRouter("m", SURFACE)
+        model = self.real_model()
         for failures, kind in ((FREE, ts.Refused), (BILLED, ts.EvalError)):
             for failure in failures:
                 with (self.subTest(repr(failure)), self.assertRaises(ts.EvalError) as e,
                       mock.patch.object(ts.urllib.request, "urlopen", side_effect=failure)):
                     model.first_call("p")
                 self.assertIs(type(e.exception), kind)
+
+    def real_model(self, price=ts.harness.budget.Prices(prompt=1e-6, completion=2e-6, request=0.001)):
+        with (mock.patch.dict(ts.os.environ, {"OPENROUTER_API_KEY": "k"}),
+              mock.patch.object(ts.harness.budget, "fetch_prices", return_value=price)):
+            return ts.OpenRouter("m", SURFACE)
+
+    def test_a_first_call_that_may_cost_more_than_is_left_is_not_sent(self):
+        # Only what a call had cost held the next one back, so the first one always went out.
+        code, calls, said, rows = self.main("--out", "TMP/r.md", spent=9.99, cost=0.02)
+        self.assertEqual((code, calls, [r["usd"] for r in rows]), (1, [], [0.0]), said)
+        self.assertIn("before the cap", said)
+
+    def test_the_bound_is_of_the_request_that_goes_out_at_prices_no_endpoint_may_pass(self):
+        model, sent = self.real_model(), []
+
+        def urlopen(request, timeout):
+            sent.append(request.data)
+            raise ts.urllib.error.URLError("down")
+
+        with mock.patch.object(ts.urllib.request, "urlopen", urlopen), self.assertRaises(ts.Refused):
+            model.first_call("p")
+        self.assertAlmostEqual(model.bound("p"), 0.001 + len(sent[0]) * 1e-6 + ts.MAX_TOKENS * 2e-6)
+        self.assertEqual(json.loads(sent[0])["provider"]["max_price"],
+                         {"prompt": 1.0, "completion": 2.0, "request": 0.001})
 
     def test_a_report_beside_the_ledger_never_takes_the_ledger_for_its_samples(self):
         # `budget.md` puts its samples in `budget.jsonl`: every allocation and spend was gone.
@@ -362,9 +401,12 @@ class TestBudget(unittest.TestCase):
                 self.assertIn("never written over", said)
 
     def test_a_cost_nobody_reported_is_recorded_as_unknown(self):
-        code, calls, said, rows = self.main("--out", "TMP/r.md", cost=None)
-        self.assertEqual((code, len(calls)), (1, 1), said)
-        self.assertEqual([r["usd"] for r in rows], [None])
+        with mock.patch.object(ts.harness.Spend, "_key_usage", staticmethod(lambda: 1.0)):
+            for billing in ((), ("--billing", "openrouter")):  # the bill may come later: no second call
+                with self.subTest(billing):
+                    code, calls, said, rows = self.main("--out", "TMP/r.md", *billing, cost=None)
+                    self.assertEqual((code, len(calls)), (1, 1), said)
+                    self.assertEqual([r["usd"] for r in rows], [None])
 
     def test_a_spent_month_refuses_before_any_call(self):
         code, calls, said, rows = self.main("--out", "TMP/r.md", spent=10.0)

@@ -33,7 +33,8 @@ every case, which proves the scorer discriminates.
 Paid runs go through OpenRouter's OpenAI-compatible endpoint (OPENROUTER_API_KEY) with the
 existing spend cap (--max-cost, --billing openrouter; --budget POOL takes it from the eval budget
 ledger and records the spend there, evals/budget.py), k samples per case; the report gives pass^k
-per case and the overall first-call accuracy.
+per case and the overall first-call accuracy. No call goes out that may cost more than is left, at
+the model's prices (budget.Prices, as in the judge suite); a model without prices is refused.
 """
 
 from __future__ import annotations
@@ -281,19 +282,18 @@ def first_call_from(response: dict) -> tuple[Call, float | None, int, int]:
     message = choices[0].get("message") or {}
     calls = message.get("tool_calls") or []
     usage = response.get("usage") or {}
-    cost = usage.get("cost")
+    cost = harness.budget.billed(usage)
     tokens = (int(usage.get("prompt_tokens") or 0), int(usage.get("completion_tokens") or 0))
     if not calls and not message.get("content"):  # cut off while still reasoning, say
-        return Call(NO_ANSWER, {}), None if cost is None else float(cost), *tokens
+        return Call(NO_ANSWER, {}), cost, *tokens
     if not calls:
-        return Call(None, {}), None if cost is None else float(cost), *tokens
+        return Call(None, {}), cost, *tokens
     fn = calls[0].get("function", {})
     try:
         args = json.loads(fn.get("arguments") or "{}")
     except json.JSONDecodeError:
         args = {"_unparsed": fn.get("arguments")}
-    return Call(fn.get("name"), args if isinstance(args, dict) else {}), \
-        None if cost is None else float(cost), *tokens
+    return Call(fn.get("name"), args if isinstance(args, dict) else {}), cost, *tokens
 
 
 class OpenRouter:
@@ -306,15 +306,23 @@ class OpenRouter:
             raise EvalError("OPENROUTER_API_KEY is not set")
         self.system = surface["system"]
         self.tools = openai_tools(surface)
+        self.price = harness.budget.fetch_prices(model)
 
-    def first_call(self, prompt: str) -> tuple[Call, float | None, int, int]:
-        body = json.dumps({
+    def body(self, prompt: str) -> bytes:
+        body = {
             "model": self.model, "max_tokens": MAX_TOKENS, "tool_choice": "auto",
             "messages": [{"role": "system", "content": self.system},
                          {"role": "user", "content": prompt}],
             "tools": self.tools, "usage": {"include": True},
-        }).encode()
-        req = urllib.request.Request(ENDPOINT, data=body, headers={
+        }
+        return json.dumps({**body, "provider": {"max_price": self.price.max_price(body)}}).encode()
+
+    def bound(self, prompt: str) -> float:
+        """The most the call can cost."""
+        return self.price.bound(self.body(prompt), MAX_TOKENS)
+
+    def first_call(self, prompt: str) -> tuple[Call, float | None, int, int]:
+        req = urllib.request.Request(ENDPOINT, data=self.body(prompt), headers={
             "Authorization": f"Bearer {self.key}", "Content-Type": "application/json"})
         try:
             with urllib.request.urlopen(req, timeout=120) as resp:
@@ -368,24 +376,22 @@ def run(cases: list[Case], model, k: int, spend, schemas: dict[str, dict],
         save=lambda row: None) -> list[dict]:
     """`save` gets each row as soon as it is paid for: a later failure must not lose it."""
     rows = []
-    dearest = 0.0  # every call sends the same system prompt and tools, so costs are close
     for c in cases:
         for sample in range(1, k + 1):
             if spend is not None:
-                left = spend.remaining()
-                if left is not None and left < dearest:
-                    raise harness.SpendCapError(f"${left:.4f} left, and a call has cost "
-                                                f"${dearest:.4f}: run stopped before the cap")
+                left, most = spend.remaining(), model.bound(c.prompt)
+                if left is not None and left < most:
+                    raise harness.SpendCapError(f"${left:.4f} left, and a call can cost "
+                                                f"${most:.4f}: run stopped before the cap")
                 spend.sending()
             try:
                 call, cost, tin, tout = model.first_call(c.prompt)
             except Refused:
                 if spend is not None:
-                    spend.unsettled -= 1
+                    spend.unsent()
                 raise
             if spend is not None:
-                spend.record(harness.Usage(tin, tout, 0, cost))
-            dearest = max(dearest, cost or 0.0)
+                spend.record(harness.Usage(tin, tout, 0, cost), cut=cost is None)
             ok, why = score(c, call, schemas)
             rows.append({"case": c.id, "sample": sample, "pass": ok, "why": why, "tool": call.name,
                          "args": call.args, "cost_usd": cost, "tokens_in": tin, "tokens_out": tout})
@@ -470,21 +476,21 @@ def main(argv: list[str]) -> int:
         problems = validate(cases, surface)
         if problems:
             raise EvalError("cases do not match the surface:\n" + "\n".join(problems))
-        model = OpenRouter(args.model, surface)
         files = [Path(args.out), Path(args.out).with_suffix(".jsonl")] if args.out else []
         with contextlib.ExitStack() as stack:
             cap = stack.enter_context(harness.budget.capped(args.budget, args.max_cost, *files))
             if there := [str(f) for f in files if f.exists()]:
                 raise EvalError(f"{', '.join(there)}: a result is never written over, name another --out")
+            model = OpenRouter(args.model, surface)
             spend = harness.Spend(cap, args.billing)
-            samples = stack.enter_context(files[1].open("x")) if files else None
+            if files:
+                harness.budget.make(files[1])
             stack.enter_context(harness.budget.spending(args.budget, files[-1] if files else None,
                                                         spend.cost))
 
             def save(row: dict) -> None:
-                if samples:
-                    samples.write(json.dumps(row) + "\n")
-                    samples.flush()
+                if files:
+                    harness.budget.append(files[1], row)
             # A run that stops early leaves its samples and no report: a table over some of the
             # cases would read like a score.
             rows = run(cases, model, args.k, spend, schemas_of(surface), save)

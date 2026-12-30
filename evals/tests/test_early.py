@@ -281,6 +281,13 @@ time.sleep(60)
         self.assertEqual((row["stopped"], row["void"]), ("timeout", True))
         self.assertAlmostEqual(row["cost_usd"], 0.012)
 
+    def test_what_lol_says_is_read_while_the_timer_ends_it(self):
+        # The list came as the timer fired: nobody read what followed, and lol was killed over it.
+        with unittest.mock.patch.object(early.harness, "GRACE_S", 2):
+            row = self.tried("signal.signal(signal.SIGTERM, lambda *_: ("
+                             + self.LISTS.strip() + ", stopped()))", timeout=1)
+        self.assertAlmostEqual(row["cost_usd"], 0.012)
+
     def test_the_startup_check_runs_without_the_key(self):
         seen = {}
 
@@ -360,6 +367,23 @@ class TestBudget(unittest.TestCase):
         self.assertEqual(self.spends(), [None])
         with self.assertRaisesRegex(early.harness.budget.BudgetError, "never measured"):
             early.harness.budget.check("12-ab", None)
+
+    def test_a_try_that_ends_after_the_run_was_stopped_is_kept(self):
+        # A run that is stopped waits for its running tries, and pays for them.
+        started = early.threading.Event()
+
+        def one_try(n):
+            if n == 1:
+                started.wait(10)
+                raise RuntimeError("the run is stopped")
+            started.set()
+            early.time.sleep(0.3)
+            return {"try": n, "cost_usd": 0.1, "void": False}
+
+        with self.assertRaises(RuntimeError):
+            self.main(one_try, "--budget", "12-ab", "--jobs", "2")
+        self.assertEqual([json.loads(l)["try"] for l in (self.dir / "tries.jsonl").read_text().splitlines()], [2])
+        self.assertEqual(self.spends(), [None])
 
     def test_a_try_of_unknown_cost_leaves_an_unknown_spend(self):
         self.main(lambda n: {"cost_usd": None if n == 1 else 0.1, "void": n == 1}, "--budget", "12-ab")

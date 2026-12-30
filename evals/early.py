@@ -283,9 +283,9 @@ def attempt(args, task, n: int, here: Path, run_id: str) -> dict:
             seen = read_until(proc.stdout, args.stop, INSIDE, lambda: tree_state(work) != start)
             timed_out = late.is_set()  # then its last event answers our signal
         finally:
+            drain.start()  # before the timer is waited for: it may be the one that ends lol
             timer.cancel()
             timer.join()  # a firing timer must be done with the pid before it is reaped
-            drain.start()
             stop()
             code = proc.wait()
             drain.join()
@@ -353,14 +353,19 @@ def budgeted(args) -> int:
                           "tries is not known")
         return tally["spent"], f"{note}; about: lol estimates the call a try is ended in"
 
+    harness.budget.make(args.out)
     with harness.budget.spending(args.budget, args.out, cost):
         return run_tries(args, task, run_id, tally)
 
 
 def run_tries(args, task, run_id: str, tally: dict) -> int:
+    def kept(n: int) -> dict:  # by the try itself: a run that is stopped still pays for it
+        row = one_try(args, task, n, Path(tmp), run_id)
+        harness.budget.append(args.out, row)
+        return row
+
     good, n, running = 0, 0, {}
     with (tempfile.TemporaryDirectory(prefix="lol-early-", ignore_cleanup_errors=True) as tmp,
-          args.out.open("a") as out,
           concurrent.futures.ThreadPoolExecutor(args.jobs) as pool):
         while True:
             # Every running try may still spend its whole cap, one of unknown cost may have.
@@ -369,7 +374,7 @@ def run_tries(args, task, run_id: str, tally: dict) -> int:
                    and tally["spent"] + (tally["unsettled"] + 1) * args.try_cost <= args.max_cost):
                 n += 1
                 tally["unsettled"] += 1
-                running[pool.submit(one_try, args, task, n, Path(tmp), run_id)] = n
+                running[pool.submit(kept, n)] = n
             if not running:
                 break
             ready, _ = concurrent.futures.wait(running, return_when="FIRST_COMPLETED")
@@ -380,8 +385,6 @@ def run_tries(args, task, run_id: str, tally: dict) -> int:
                     tally["spent"] += row["cost_usd"]
                     tally["unsettled"] -= 1
                 good += not row["void"]
-                out.write(json.dumps(row, ensure_ascii=False) + "\n")
-                out.flush()
     print(f"{args.label} {args.task} {args.model}: {good}/{args.tries} tries, "
           f"{n - good} void, ${tally['spent']:.3f}")
     return 0 if good == args.tries else 3

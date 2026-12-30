@@ -9,9 +9,9 @@
 {"t": "spend", "pool": "2026-12", "usd": 1.292661, "run": "evals/results/2026-12-17-batch-ab.jsonl", "at": "2026-12-17", "note": "at most, by its .md: $1.1627 in these rows, $0.04 in a pilot, at most $0.09 in three tries killed mid-run"}
 {"t": "spend", "pool": "2026-12", "usd": 0.44764, "run": "evals/results/2026-12-17-early-deepseek-v4.1-flash.jsonl", "at": "2026-12-17"}
 {"t": "spend", "pool": "2026-12", "usd": 2.34408, "run": "evals/results/2026-12-17-early-glm-5.1.jsonl", "at": "2026-12-17"}
-{"t": "spend", "pool": "2026-12", "usd": null, "run": "evals/results/2026-12-17-early-grades.jsonl", "at": "2026-12-17", "note": "the agents that graded the early tries, by 2026-12-17-early-readiness.md: nobody measured them"}
+{"t": "spend", "pool": "2026-12", "usd": null, "run": "evals/results/2026-12-17-early-grades.jsonl", "id": "graders-early", "at": "2026-12-17", "note": "the agents that graded the early tries, by 2026-12-17-early-readiness.md: nobody measured them"}
 {"t": "spend", "pool": "2026-12", "usd": 2.68211, "run": "evals/results/2026-12-17-prompts-old-new-glm-5.1.jsonl", "at": "2026-12-17", "note": "about: the $2.73 its .md gives in total, less the $0.0479 of the tool selection in it, which has its own row"}
-{"t": "spend", "pool": "2026-12", "usd": null, "run": "evals/results/2026-12-17-prompts-old-new-glm-5.1.jsonl", "at": "2026-12-17", "note": "the agent that graded the transcripts, by its .md: nobody measured it"}
+{"t": "spend", "pool": "2026-12", "usd": null, "run": "evals/results/2026-12-17-prompts-old-new-glm-5.1.jsonl", "id": "graders-prompts", "at": "2026-12-17", "note": "the agent that graded the transcripts, by its .md: nobody measured it"}
 {"t": "spend", "pool": "2026-12", "usd": 0.04789, "run": "evals/results/2026-12-17-tool-selection-prompts-glm-5.3.jsonl", "at": "2026-12-17"}
 {"t": "spend", "pool": "2026-12", "usd": 3.8, "run": "evals/results/2026-12-23-judge-gpt-6-luna.jsonl", "at": "2026-12-23", "note": "about, by its .md, trials included"}
 {"t": "spend", "pool": "2026-12", "usd": 3.26, "run": "evals/results/2026-12-23-judge-v1.4-gpt-6-luna.jsonl", "at": "2026-12-23", "note": "by its .md, trials included"}
