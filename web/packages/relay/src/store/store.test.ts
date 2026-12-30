@@ -212,6 +212,32 @@ test('who leaves takes everything along; the relay keeps its id', () => {
   expect(store.id()).toBe(id);
 });
 
+test('who has left reaches no rows of who joined again, and a last note of a box goes nowhere', () => {
+  const store = Store.open(':memory:', SECRET);
+  store.join(me, key, 1);
+  const before = store.of(me.uid);
+  before.addBox(box);
+  const notes = before.notes(box.id);
+  store.leave(me.uid);
+  before.end();
+  store.join(me, key, 2);
+  const acts = [
+    () => before.key(),
+    () => before.boxes(),
+    () => before.providers(),
+    () => before.addBox(box),
+    () => before.setKey(key),
+    () => before.replaceKey(key, 1, new Set()),
+    () => before.saveProvider(provider),
+    () => before.setModel('m'),
+    () => before.setNotifyToken('n'),
+  ];
+  for (const act of acts) expect(act).toThrow('You have left this relay.');
+  notes.set('host-key', 'abc');
+  expect(notes.get('host-key')).toBeNull();
+  expect(store.of(me.uid).boxes()).toEqual([]);
+});
+
 test('a backup made in use is whole', () => {
   const path = join(home, 'live.db');
   const store = Store.open(path, SECRET);

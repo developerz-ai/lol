@@ -111,10 +111,14 @@ export const startRelay = (options: RelayOptions): Relay => {
 
   /** Whose keys are still being taken off their servers. */
   const goodbyes = new Set<Promise<unknown>>();
+  /** Not one who has left: who joined again since then is another one, in the same rows. */
+  const isHere = (member: Member): boolean => members.get(member.me.uid) === member;
   /** For good: the rows are deleted already. */
   const end = async (member: Member, reason: string, asks?: Page): Promise<readonly KeptKeys[]> => {
-    members.delete(member.me.uid);
-    invited.delete(member.me.uid);
+    if (isHere(member)) {
+      members.delete(member.me.uid);
+      invited.delete(member.me.uid);
+    }
     const goodbye = member.leave(CLOSE_LEFT, reason, asks);
     goodbyes.add(goodbye);
     try {
@@ -155,9 +159,11 @@ export const startRelay = (options: RelayOptions): Relay => {
       member.me = me;
     },
     async leave(member, page) {
-      if (stopping) throw refuse('offline', 'The relay is restarting.');
-      store.leave(member.me.uid);
-      log(`${member.me.login} left`);
+      if (isHere(member)) {
+        if (stopping) throw refuse('offline', 'The relay is restarting.');
+        store.leave(member.me.uid);
+        log(`${member.me.login} left`);
+      }
       return end(member, 'left', page);
     },
     noise(address) {

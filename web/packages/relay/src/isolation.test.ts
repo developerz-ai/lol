@@ -3,7 +3,7 @@
 import { expect, test } from 'bun:test';
 import { allowHost } from '@ultimat3/testing';
 import type { Call } from '@web/protocol';
-import { makeWorld } from './testing/world';
+import { makeWorld, type World } from './testing/world';
 
 interface Theirs {
   readonly box: string;
@@ -67,8 +67,8 @@ const TABLE: { readonly [C in Exclude<Call, 'hello'>]: Attack } = {
 
 const calls = Object.entries(TABLE) as [keyof typeof TABLE, Attack][];
 
-test.each(calls)('%s reaches nothing of another member', async (call, attack) => {
-  await using world = await makeWorld();
+/** Ann, with something of all that a member can have. */
+const arrive = async (world: World) => {
   const ann = await world.page(1, { notify: 'notify-of-ann' });
   const added = await ann.ask('box.add', { host: '203.0.113.7', port: 22, user: 'root' });
   const host = world.ssh.at(added.id);
@@ -94,6 +94,12 @@ test.each(calls)('%s reaches nothing of another member', async (call, attack) =>
       theirs.notifyToken(),
       theirs.state(session),
     ]);
+  return { ann, added, host, session, term, rows };
+};
+
+test.each(calls)('%s reaches nothing of another member', async (call, attack) => {
+  await using world = await makeWorld();
+  const { ann, added, host, session, term, rows } = await arrive(world);
   const [before, asked] = [rows(), host.calls.length];
 
   const mallory = await world.connect();
@@ -128,6 +134,48 @@ test.each(calls)('%s reaches nothing of another member', async (call, attack) =>
   await ann.until(() => ann.pushes.length === 2);
   expect(JSON.stringify(mallory.pushes)).not.toContain(added.id);
 });
+
+/** Those that touch no row, and need no member: the others are refused to who has left. */
+const HARMLESS: ReadonlySet<Call> = new Set(['renew', 'box.watch', 'session.look']);
+
+test.each(calls)(
+  '%s from a page whose member has left reaches nothing of who joined again',
+  async (call, attack) => {
+    await using world = await makeWorld();
+    const stale = await world.page(1);
+    const old = await stale.ask('box.add', { host: '203.0.113.50', port: 22, user: 'root' });
+    const { promise: held, resolve: go } = Promise.withResolvers<void>();
+    using whatever = new DisposableStack();
+    whatever.defer(go);
+    world.ssh.at(old.id).distrust = () => held;
+    const left = stale.ask('leave', {});
+    while (world.store.has('gh:1')) await Bun.sleep(1);
+
+    // In another tab, while the relay is still busy with the goodbye.
+    const { ann, added, host, session, term, rows } = await arrive(world);
+    const [before, asked] = [rows(), host.calls.length];
+    const own = typeof attack !== 'function';
+    const input = own ? attack.own : attack({ box: added.id, session, term });
+    const token = await world.token(1);
+    const answer = stale.refused(call, call === 'renew' ? { token } : input);
+    // It is the same goodbye: the page is closed with its one answer.
+    if (call !== 'leave') {
+      const { code } = await answer;
+      if (!HARMLESS.has(call))
+        expect(['not_member', ...(own ? [] : ['not_found'])]).toContain(code);
+    } else await stale.ask('renew', { token });
+    expect(rows()).toBe(before);
+    go();
+    expect(await left).toEqual([]);
+    await stale.until(() => stale.closed !== null);
+    expect(rows()).toBe(before);
+    expect(host.calls.length).toBe(asked);
+    expect(ann.closed).toBeNull();
+    // And one more page of theirs finds the same member.
+    const next = await world.page(1);
+    await next.ask('box.edit', { box: added.id, name: 'mine' });
+  },
+);
 
 test('box.watch of a box of somebody else watches nothing', async () => {
   await using world = await makeWorld();

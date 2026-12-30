@@ -312,14 +312,20 @@ describeStage(
       expect(it.text('dialog')).toBe('');
     });
 
-    test('a relay that could not take its key off some servers: which, and the line to take out', async () => {
+    test('a relay that could not take its key off some servers: which, and the lines to take out of each', async () => {
       await go('relays');
       const line = (body: string) => `ssh-ed25519 ${body} lol`;
       const [relay] = it.stage().deck.relays();
+      const at = (host: string, name = host, port = 22) => ({ name, host, port, user: 'dev' });
       it.stage().setRelay(relay?.id ?? '', {
         keeps: [
-          { name: 'box-1', keys: [line('AAAAone')] },
-          { name: 'box-4', keys: [line('AAAAone'), line('AAAAtwo'), 'x; rm -rf ~'] },
+          { ...at('203.0.113.1', 'box'), keys: [line('AAAAone')] },
+          {
+            ...at('203.0.113.2', 'box', 2222),
+            keys: [line('AAAAtwo'), line('AAAAone'), 'x; rm ~'],
+          },
+          { ...at('203.0.113.3'), keys: [line('AAAAone')] },
+          { ...at('203.0.113.4', 'zoo'), keys: ['x; rm ~', line('AAAAone'), line('AAAAtwo')] },
         ],
       });
       await it.settle();
@@ -331,13 +337,19 @@ describeStage(
       it.stage().nav.go({ at: 'fleet' });
       await it.arrives({ at: 'setup' });
       const said = it.text('dialog');
-      expect(said).toContain('The relay could not take its key off box-1 and box-4.');
-      expect(said.split('ssh-ed25519 AAAAone')).toHaveLength(2);
-      expect(said).toContain('ssh-ed25519 AAAAtwo');
+      // Each with its own keys, and those with the same ones together.
+      const [, first = '', second = ''] = said.split(/(?=box \()/);
+      expect(first).toStartWith('box (dev@203.0.113.1) and dev@203.0.113.3');
+      expect(first).toContain('ssh-ed25519 AAAAone');
+      expect(first).not.toContain('AAAAtwo');
+      expect(second).toStartWith('box (dev@203.0.113.2:2222) and zoo (dev@203.0.113.4)');
+      expect(second).toContain('ssh-ed25519 AAAAone');
+      expect(second).toContain('ssh-ed25519 AAAAtwo');
+      expect(said.split('ssh-ed25519')).toHaveLength(4);
       // What stands behind it in the file is `lol`, or `lol-relay` when somebody added it by hand.
       expect(said).not.toContain('lol-relay');
       // What is no key is not handed on to be pasted anywhere.
-      expect(said).not.toContain('rm -rf');
+      expect(said).not.toContain('rm ~');
       await it.press('Close');
       expect(it.text('dialog')).toBe('');
     });

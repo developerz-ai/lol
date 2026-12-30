@@ -220,6 +220,9 @@ export class Keyring {
     );
     return all
       .filter(({ keys }) => keys.size > 0)
-      .map(({ host, keys }) => ({ name: host.box().name, keys: [...keys] }));
+      .map(({ host: its, keys }) => {
+        const { name, host, port, user } = its.box();
+        return { name, host, port, user, keys: [...keys] };
+      });
   }
 }

@@ -14,7 +14,7 @@ export interface Attempt {
   readonly publicKey: string;
   /** The private key before it, tried first: the server may not have the new one yet. */
   readonly before?: string;
-  /** Ends the attempt: that key is deleted. */
+  /** Ends the attempt, for a reason made by `refuse`. */
   readonly ends?: AbortSignal;
   readonly password?: string;
   /** The host key this server had, `ssh-ed25519 AAAA…`; `null` at the first use. */
@@ -198,12 +198,8 @@ export const connect = (
       reject(error);
     };
 
-    const gone = () =>
-      refuse(
-        'offline',
-        'The old key was deleted while it signed in. The next try is with the new one.',
-      );
-    attempt.ends?.addEventListener('abort', () => fail(gone(), false, met ? 1 : 0));
+    const { ends } = attempt;
+    ends?.addEventListener('abort', () => fail(ends.reason, false, met ? 1 : 0));
 
     client.on('error', (error: Error & { level?: string; code?: string }) => {
       if (changed) {

@@ -1,11 +1,13 @@
 // Who leaves a relay takes its keys off the servers, on real ones: also where one hangs, is full or
 // is away. What is left over there is said, and never forgotten in silence.
 import { afterAll, expect, setDefaultTimeout, test } from 'bun:test';
+import { allowHost } from '@ultimat3/testing';
 import { ssh } from './box';
 import { type Gate, makeGate } from './box/ssh/gate';
 import { furnish } from './box/testing/host';
 import { closeLeft, startSshd } from './box/testing/sshd';
 import { refuse } from './problem';
+import { HUB } from './testing/hub';
 import { away, FILE, online, startReal } from './testing/real';
 import { makeWorld } from './testing/world';
 
@@ -17,6 +19,11 @@ const hangs = (name: string, calls: 'first' | 'all' = 'first') => `#!/bin/sh
 if mkdir ~/held 2>/dev/null || ${calls === 'all'}; then until [ -e ~/go ]; do sleep 0.01; done; fi
 exec /usr/bin/${name} "$@"
 `;
+
+/** A server as whoever left is told of it: by its name and how one signs in there. */
+const at = (host: string, { port }: { readonly port: number }) => ({
+  ...{ name: host, host, port, user: 'dev' },
+});
 
 test('a server that hangs in the middle of taking a new key: that is cut off, and all keys go at once', async () => {
   await using it = await startReal();
@@ -49,7 +56,9 @@ test('one that hangs with the file in its hand is named after five seconds, with
   const began = performance.now();
   const kept = await it.member().leave(4403, 'left');
   expect(performance.now() - began).toBeLessThan(8000);
-  expect(kept).toEqual([{ name: 'one.example.com', keys: [it.key.publicKey, key.publicKey] }]);
+  expect(kept).toEqual([
+    { ...at('one.example.com', sshd), keys: [it.key.publicKey, key.publicKey] },
+  ]);
   expect(it.logs.at(-1)).toContain('one.example.com');
   expect(it.logs.join()).not.toMatch(/ssh-ed25519|PRIVATE|SHA256/);
   await sshd.write('go', '');
@@ -77,8 +86,8 @@ test('one whose disk is full, one that is away and one that is well: the first t
   const kept = await it.member().leave(4403, 'left');
   expect(performance.now() - began).toBeLessThan(4000);
   expect(kept).toEqual([
-    { name: 'full.example.com', keys: [it.key.publicKey] },
-    { name: 'gone.example.com', keys: [it.key.publicKey] },
+    { ...at('full.example.com', full.sshd), keys: [it.key.publicKey] },
+    { ...at('gone.example.com', gone.sshd), keys: [it.key.publicKey] },
   ]);
   // Nothing of the file is lost there.
   expect(await full.sshd.read(FILE)).toBe(was);
@@ -121,7 +130,7 @@ test('one that has the key and is yet to sign in with it for the first time is n
   while (passed < 2) await Bun.sleep(5);
   expect(await sshd.read(FILE)).toBe(`${it.key.publicKey}\n`);
   expect(await it.member().leave(4403, 'left')).toEqual([
-    { name: 'new.example.com', keys: [it.key.publicKey] },
+    { ...at('new.example.com', sshd), keys: [it.key.publicKey] },
   ]);
 });
 
@@ -174,7 +183,8 @@ test.each(made)('one still signing in during a slow goodbye gets no key: %s', as
   await Bun.sleep(300);
   expect([other.logins, await other.read(FILE)]).toEqual([[], null]);
   await sshd.write('go', '');
-  const named = source === 'made' ? [{ name: 'new.example.com', keys: [it.key.publicKey] }] : [];
+  const named =
+    source === 'made' ? [{ ...at('new.example.com', other), keys: [it.key.publicKey] }] : [];
   expect(await left).toEqual(named);
 });
 
@@ -192,7 +202,8 @@ test('a key of one’s own is named nowhere, and a goodbye that is said twice is
 test('a relay that is stopped finishes who is leaving first, and they hear where a key stays', async () => {
   const world = await makeWorld();
   const [page, other] = [await world.page(1), await world.page(2)];
-  const { id, name } = await page.ask('box.add', { host: '203.0.113.7', port: 22, user: 'dev' });
+  const address = { host: '203.0.113.7', port: 22, user: 'dev' };
+  const { id, name } = await page.ask('box.add', address);
   const asked = Promise.withResolvers<void>();
   const { promise: held, resolve: go } = Promise.withResolvers<void>();
   const server = world.ssh.at(id);
@@ -210,9 +221,53 @@ test('a relay that is stopped finishes who is leaving first, and they hear where
   expect(world.store.has('gh:2')).toBe(true);
   expect(server.calls).not.toContain('close');
   go();
-  expect(await answer).toEqual([{ name, keys: [key] }]);
+  expect(await answer).toEqual([{ name, ...address, keys: [key] }]);
   await stopped;
   await Promise.all([page, other].map((each) => each.until(() => each.closed !== null)));
   expect([page.closed?.code, other.closed?.code]).toEqual([4403, 1001]);
   expect(world.logs.join('\n')).toContain(`may still have a key of this relay on ${name}`);
+});
+
+test('what was asked before a goodbye, and the end of the goodbye, reach nothing of who joined again', async () => {
+  await using world = await makeWorld();
+  allowHost(world.url);
+  const address = { host: '203.0.113.7', port: 22, user: 'dev' };
+  const page = await world.page(1);
+  const old = await page.ask('box.add', address);
+  const [made, over] = [Promise.withResolvers<void>(), Promise.withResolvers<void>()];
+  using whatever = new DisposableStack();
+  whatever.defer(over.resolve);
+  world.ssh.at(old.id).distrust = () => over.promise;
+  const { makeKey } = world.ssh;
+  const slow = Promise.withResolvers<void>();
+  world.ssh.makeKey = async () => {
+    world.ssh.makeKey = makeKey;
+    made.resolve();
+    await slow.promise;
+    return makeKey();
+  };
+  const change = page.refused('key.make', {});
+  await made.promise;
+  const left = page.ask('leave', {});
+  while (world.store.has('gh:1')) await Bun.sleep(1);
+
+  const anew = await world.page(1);
+  const { id } = await anew.ask('box.add', address);
+  const session = world.ssh.at(id).tell(1, 'idle').id;
+  const send = async (query: string) => {
+    const response = await fetch(`http://${world.url}/upload?session=${session}&name=a&${query}`, {
+      method: 'POST',
+      headers: { origin: HUB, authorization: `Bearer ${await world.token(1)}` },
+      body: 'ab',
+    });
+    return await response.json();
+  };
+  const part = await send('size=4&at=0');
+  const key = world.store.of('gh:1').key();
+  slow.resolve();
+  expect((await change).code).toBe('not_member');
+  expect(world.store.of('gh:1').key()).toEqual(key);
+  over.resolve();
+  expect(await left).toEqual([]);
+  expect(await send(`size=4&at=2&id=${part.id}`)).toMatchObject({ path: 'up/a' });
 });

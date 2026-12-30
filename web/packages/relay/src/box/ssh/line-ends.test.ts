@@ -81,20 +81,43 @@ test('the last word gets through with every place taken, and what still ran is c
   await expect(box.line.last('true', [])).rejects.toThrow('not connected');
 });
 
-test('the last word to one that is not connected ends what is on its way there, and the next try', async () => {
-  await using sshd = await startSshd();
-  await using front = await frontOf(sshd);
-  using signing = testLine(front.sshd);
-  front.hold(true);
-  signing.line.open();
-  while (sshd.connections() === 0) await Bun.sleep(1);
-  await expect(signing.line.last('true', [])).rejects.toThrow('not connected');
-  front.hold(false);
-  while (sshd.connections() > 0 && signing.told.length === 0) await Bun.sleep(1);
-  expect(signing.told).toEqual([]);
+test.each([
+  { by: 'the key', how: 'last' },
+  { by: 'the key', how: 'close' },
+  { by: 'a password', how: 'last' },
+  { by: 'a password', how: 'close' },
+  { by: 'the key for one more connection', how: 'last' },
+  { by: 'the key for one more connection', how: 'close' },
+] as const)(
+  'a sign-in with $by that is under way is none for the server either, after "$how"',
+  async ({ by, how }) => {
+    await using sshd = await startSshd({ methods: ['publickey', 'password'], password: 'right' });
+    await using front = await frontOf(sshd);
+    using box = testLine(front.sshd);
+    const more = by === 'the key for one more connection';
+    if (more) {
+      box.line.open();
+      await box.next();
+    }
+    const [told, before] = [box.told.length, sshd.connections()];
+    sshd.logins.splice(0);
+    front.hold(true);
+    if (more) void box.line.runAnew('true').catch(() => undefined);
+    else box.line.open(by === 'a password' ? { password: 'right' } : {});
+    while (sshd.connections() === before) await Bun.sleep(1);
+    if (how === 'close') box.line.close();
+    else void box.line.last('true', []).catch(() => undefined);
+    front.hold(false);
+    // It would be through long before that: a sign-in here takes some 20 ms.
+    await Bun.sleep(300);
+    expect(sshd.logins).toEqual([]);
+    expect(box.told).toHaveLength(told);
+  },
+);
 
+test('the last word to one that is not connected is refused, and nothing tries again', async () => {
+  await using sshd = await startSshd();
   await sshd.listen(false);
-  sshd.logins.splice(0);
   using waiting = testLine(sshd, { pauses: [0.05] });
   waiting.line.open();
   await waiting.next();

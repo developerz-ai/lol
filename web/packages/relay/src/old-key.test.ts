@@ -284,7 +284,8 @@ test('who leaves while a server takes a key does not wait for it, and is told wh
   // The page that asked hears it before it is closed, the others are closed at once.
   const said = other.ask('leave', {});
   void other.ask('leave', {}); // it is one goodbye, and the first to ask is not cut short by it
-  expect(await said).toEqual([{ name: 'box-1', keys: ['ssh-ed25519 key1'] }]);
+  const at = { host: '203.0.113.7', port: 1, user: 'root' };
+  expect(await said).toEqual([{ name: 'box-1', ...at, keys: ['ssh-ed25519 key1'] }]);
   await Promise.all([page, other].map((each) => each.until(() => each.closed !== null)));
   expect([page.closed?.code, other.closed?.code]).toEqual([4403, 4403]);
   expect(server.calls.slice(-2)).toEqual(['distrust "ssh-ed25519 key2" true', 'close']);

@@ -2,6 +2,7 @@
 import type { Database, SQLQueryBindings } from 'bun:sqlite';
 import type { Millis, SessionState, Sort } from '@web/protocol';
 import type { BoxSpec, KeyPair, Notes, ProviderSecret } from '../box/port';
+import { refuse } from '../problem';
 import type { Seal } from '../secret';
 
 export interface StoredProvider extends ProviderSecret {
@@ -24,11 +25,27 @@ const MINE = 'box IN (SELECT id FROM boxes WHERE member = ?)';
 const MOST_OLD_KEYS = 5;
 
 export class MemberStore {
+  private left = false;
+
   constructor(
-    private readonly db: Database,
+    private readonly file: Database,
     private readonly seal: Seal,
     private readonly uid: string,
   ) {}
+
+  /** The way to every row but a box's notes. */
+  private get db(): Database {
+    if (this.left) throw refuse('not_member', 'You have left this relay.');
+    return this.file;
+  }
+
+  /**
+   * The member has left. Rows go by who they are, so whoever joins again has theirs in the same
+   * place: what still runs for the one who left, or comes from a page of then, is refused them.
+   */
+  end(): void {
+    this.left = true;
+  }
 
   private run(sql: string, ...values: SQLQueryBindings[]): number {
     return this.db.query(sql).run(...values).changes;
@@ -73,8 +90,13 @@ export class MemberStore {
     this.run('DELETE FROM boxes WHERE id = ? AND member = ?', id, this.uid);
   }
 
+  /**
+   * Of one box, whose id is never another's: without its row there is nothing to read, and nothing
+   * is written. So this refuses nothing: a host that is about to end may note something still.
+   */
   notes(box: string): Notes {
-    const { db, uid } = this;
+    const { file: db, uid } = this;
+    const run = (sql: string, ...values: SQLQueryBindings[]) => db.query(sql).run(...values);
     return {
       get: (name) =>
         db
@@ -84,11 +106,11 @@ export class MemberStore {
           .get(box, name, uid)?.value ?? null,
       set: (name, value) => {
         if (value === null) {
-          this.run(`DELETE FROM notes WHERE box = ? AND name = ? AND ${MINE}`, box, name, uid);
+          run(`DELETE FROM notes WHERE box = ? AND name = ? AND ${MINE}`, box, name, uid);
           return;
         }
         // From the member's own box or not at all: a note that comes after the box is gone has no row.
-        this.run(
+        run(
           `INSERT INTO notes (box, name, value) SELECT id, ?, ? FROM boxes WHERE id = ? AND member = ?
            ON CONFLICT (box, name) DO UPDATE SET value = excluded.value`,
           name,

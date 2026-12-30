@@ -26,6 +26,12 @@ const AWAY = new Set(['no_ssh', 'timeout', 'unreachable']);
 const STILL_HERE_MS = 60_000;
 const STEADY_MS = 60_000;
 
+const OLD_KEY_GONE = () =>
+  refuse(
+    'offline',
+    'The old key was deleted while it signed in. The next try is with the new one.',
+  );
+
 export interface LineTarget {
   readonly address: () => Promise<string>;
   readonly port: number;
@@ -102,8 +108,8 @@ export class Line {
   #trunks: Trunk[] = [];
   /** Each for one script alone. */
   readonly #alone = new Set<Trunk>();
-  /** Attempts under way that have the key before it. */
-  readonly #withBefore = new Set<AbortController>();
+  /** Attempts under way, and whether each has the key before it. */
+  readonly #dials = new Map<AbortController, boolean>();
   /** Ends each script that runs, as if the connection were lost. */
   readonly #running = new Set<() => void>();
   #spare: Promise<void> | null = null;
@@ -138,12 +144,18 @@ export class Line {
   }
 
   close(): void {
+    this.#cutDials();
     this.#drop();
+  }
+
+  /** Now, and not when they are through: a server is not to let in who has gone. */
+  #cutDials(): void {
+    for (const ends of this.#dials.keys()) ends.abort(OFFLINE());
   }
 
   /** The key before it is deleted: nobody goes on to sign in with it. */
   forgetBefore(): void {
-    for (const attempt of this.#withBefore) attempt.abort();
+    for (const [ends, before] of this.#dials) if (before) ends.abort(OLD_KEY_GONE());
   }
 
   /** Hangs up on a box that takes too much, and tries it again later, each time after a longer pause. */
@@ -186,14 +198,15 @@ export class Line {
         // It may have waited for minutes: only now is it seen who still wants it, and with what.
         if (turn !== this.#turn) throw OFFLINE();
         const before = alone || given.password !== undefined ? null : this.#target.before();
-        if (before !== null) this.#withBefore.add(ends);
+        this.#dials.set(ends, before !== null);
         return connect(
           {
             address,
             port: this.#target.port,
             user: this.#target.user,
             ...this.#target.key(),
-            ...(before === null ? {} : { before, ends: ends.signal }),
+            ...(before === null ? {} : { before }),
+            ends: ends.signal,
             pinned: this.#target.pinned(),
             ...given,
             ...(this.#timeoutMs === undefined ? {} : { timeoutMs: this.#timeoutMs }),
@@ -217,7 +230,7 @@ export class Line {
       if (why.code === 'too_many_tries') this.#tries = this.#pauses.length;
       return { failure: { why, refused: false, failures: 0 } };
     } finally {
-      this.#withBefore.delete(ends);
+      this.#dials.delete(ends);
     }
   }
 
@@ -339,6 +352,7 @@ export class Line {
    * however many channels are open: fewer are used than sshd allows.
    */
   async last(script: string, args: readonly string[]): Promise<Ran> {
+    this.#cutDials();
     this.#halt();
     const [trunk] = this.#trunks;
     if (trunk === undefined) throw OFFLINE();

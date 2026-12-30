@@ -325,7 +325,8 @@ export class Member {
 
   /**
    * For good: the keys that are deleted here are taken off the boxes. Returns those that may have
-   * one still. All pages are closed but the one that `asks`: it waits for that.
+   * one still. All pages are closed but the one that `asks`: it waits for that. Asked again it is
+   * the same goodbye, with the same answer.
    */
   leave(code: number, why: string, asks?: Page): Promise<readonly KeptKeys[]> {
     this.left ??= this.takeKeys(code, why, asks);
@@ -333,24 +334,34 @@ export class Member {
   }
 
   private async takeKeys(code: number, why: string, asks?: Page): Promise<readonly KeptKeys[]> {
-    this.pages.close(code, why, asks);
-    const hosts = new Map(this.hosts);
-    this.hosts.clear(); // nothing is handed over from here on
+    // First of all: they may join again while this goes on.
+    this.store.end();
+    const hosts = this.letGo(code, why, asks);
     const kept = await this.keyring.takeOff(hosts);
     if (kept.length > 0) {
       const names = kept.map(({ name }) => name).join(', ');
       this.parts.log(`${this.me.login} left, and may still have a key of this relay on ${names}`);
     }
-    await this.close(code, why, hosts, asks);
+    await this.closeAll(hosts);
     return kept;
   }
 
   /** `why` tells the pages; the boxes and what runs on them stay as they are. */
-  async close(code: number, why: string, hosts = new Map(this.hosts), asks?: Page): Promise<void> {
+  close(code: number, why: string): Promise<void> {
+    return this.closeAll(this.letGo(code, why));
+  }
+
+  /** All but its hosts, which it hands over: nothing comes from them, or goes to them, any more. */
+  private letGo(code: number, why: string, asks?: Page): Map<string, BoxHost> {
     this.pages.close(code, why, asks);
     this.providers.close();
     this.parts.uploads.endMember(this.me.uid);
+    const hosts = new Map(this.hosts);
     this.hosts.clear();
+    return hosts;
+  }
+
+  private async closeAll(hosts: ReadonlyMap<string, BoxHost>): Promise<void> {
     await Promise.allSettled([...hosts.values()].map((host) => host.close()));
   }
 }

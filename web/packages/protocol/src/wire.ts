@@ -35,9 +35,8 @@ export interface Snapshot {
   readonly defaults: Defaults;
 }
 
-/** A server that could not be told that its member has left the relay. */
-export interface KeptKeys {
-  readonly name: string;
+/** A server that could not be told that its member has left the relay, and how one signs in there. */
+export interface KeptKeys extends Pick<Box, 'name' | 'host' | 'port' | 'user'> {
   /** Lines of its `authorized_keys`: whoever may sign in there takes them out. */
   readonly keys: readonly string[];
 }

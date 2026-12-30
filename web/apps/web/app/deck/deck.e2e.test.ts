@@ -331,7 +331,8 @@ e2eTest(
     await it.press('Leave relay');
     await it.says(`Leave ${at}?`);
     await it.press('Leave relay');
-    await it.says(`The relay could not take its key off ${BOX}.`);
+    await it.says('The relay could not clean up everywhere.');
+    await it.says(`dev@${BOX}:${box.port}`);
     const [type, key] = (await box.read('.ssh/authorized_keys'))?.split(' ') ?? [];
     await it.says(`${type} ${key}`);
   },

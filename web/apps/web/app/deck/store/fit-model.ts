@@ -52,7 +52,10 @@ const meter = row<Meter>({ used: amount, total: amount }, {});
 export const texts = list(text);
 
 export const me = row<Me>({ uid: id, login: text, name: text, avatar: orNull(text) }, {});
-export const keptKeys = row<KeptKeys>({ name: text, keys: list(text) }, {});
+export const keptKeys = row<KeptKeys>(
+  { name: text, host: text, port: amount, user: text, keys: list(text) },
+  {},
+);
 export const relayInfo = row<RelayInfo>({ id, name: text, version: text }, { oldKeyDays: amount });
 
 const load: Fit<Vitals['load']> = (value) => {

@@ -13,6 +13,8 @@ const { createDeck, hostOf } = await import('./deck');
 const { open, stopAll } = deckOver(createDeck, flush);
 afterEach(stopAll);
 
+const PLACE = { host: '203.0.113.7', port: 22, user: 'dev' };
+
 describe('looking and not looking', () => {
   const start = async () => {
     const world = open();
@@ -204,7 +206,7 @@ describe('relays come and go', () => {
     expect(deck.relays()[0]?.name).toBe('other');
     const left = deck.leave('new');
     await settle();
-    const kept = [{ name: 'box-1', keys: ['ssh-ed25519 AAAA lol'] }];
+    const kept = [{ ...PLACE, name: 'box-1', keys: ['ssh-ed25519 AAAA lol'] }];
     await host.socket.answer('leave', kept);
     await left;
     flush();
@@ -344,9 +346,9 @@ describe('relays come and go', () => {
     await welcome({});
     const left = why(deck.leave('home'));
     await settle();
-    await host.socket.answer('leave', [{ name: 'box-1', keys: ['k'] }]);
+    await host.socket.answer('leave', [{ ...PLACE, name: 'box-1', keys: ['k'] }]);
     flush();
-    expect(deck.keysLeft()).toEqual([{ name: 'box-1', keys: ['k'] }]);
+    expect(deck.keysLeft()).toEqual([{ ...PLACE, name: 'box-1', keys: ['k'] }]);
     expect(deck.relays()).toEqual([]);
     reject(new RangeError('no network'));
     expect(await left).toBe('no_hub');
@@ -358,7 +360,7 @@ describe('relays come and go', () => {
     flush();
     const other = why(deck.leave('new'));
     await settle();
-    await host.socket.answer('leave', [{ name: 'box-2', keys: ['l'] }]);
+    await host.socket.answer('leave', [{ ...PLACE, name: 'box-2', keys: ['l'] }]);
     await other;
     flush();
     expect(deck.keysLeft().map(({ name }) => name)).toEqual(['box-1', 'box-2']);
