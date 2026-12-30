@@ -18,7 +18,6 @@ import { useT } from '../parts/text';
 import { useDeck } from '../store/context';
 import type { DeckId } from '../store/types';
 import { BoxGroup } from './box-group';
-import { useFollow } from './follow';
 import { useNav } from './nav';
 import { inView, useOpener } from './new-terminal';
 import { linkOf, type Place } from './place';
@@ -158,7 +157,6 @@ export function SideList(props: {
   const deck = useDeck();
   const nav = useNav();
   const here = useHere();
-  const follow = useFollow();
   return (
     <nav
       class={[styles.list, { [styles.over ?? '']: props.over === true }] as string[]}
@@ -168,7 +166,6 @@ export function SideList(props: {
         class={styles.link}
         data-row
         onKeyDown={walk}
-        onClick={follow}
         href={linkOf({ at: 'fleet' })}
         aria-current={here({ at: 'fleet' })}
       >
@@ -187,7 +184,6 @@ export function SideList(props: {
 function Waiting(): JSX.Element {
   const t = useT();
   const deck = useDeck();
-  const follow = useFollow();
   const shown = createMemo((): readonly DeckId[] => deck.needs().slice(0, MOST));
   const more = (): number => deck.needs().length - shown().length;
   return (
@@ -199,7 +195,6 @@ function Waiting(): JSX.Element {
           class={[styles.link, styles.dim] as string[]}
           data-row
           onKeyDown={walk}
-          onClick={follow}
           href={linkOf({ at: 'fleet' })}
         >
           {t('deck.needs.more', { count: more() })}

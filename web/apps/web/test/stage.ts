@@ -310,7 +310,12 @@ export const describeStage = (
       // A label presses what it stands for; the micro-DOM leaves that to us.
       const input = target.nodeName === 'LABEL' ? target.querySelector('input') : null;
       if (input === null) {
-        mounted().fire(target, 'click', { preventDefault: () => undefined });
+        const event = { target, preventDefault: () => undefined };
+        // A click on a link rises to the frame, which follows it; the micro-DOM leaves that to us.
+        // What a component listens for comes after it: Solid hears that at the document.
+        const frame = mounted().find('main')?.parentNode;
+        if (target.nodeName === 'A' && frame) mounted().fire(frame as Element, 'click', event);
+        mounted().fire(target, 'click', event);
         submit(target);
       } else {
         input.checked = true;

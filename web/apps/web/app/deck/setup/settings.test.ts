@@ -43,6 +43,9 @@ describeStage(
       await it.arrives({ at: 'settings', section: 'account' });
       await it.press('Relays and servers');
       await it.arrives({ at: 'settings', section: 'relays' });
+      // Beside each other they are one page: one step back leaves them all.
+      it.stage().nav.back();
+      await it.arrives({ at: 'settings' });
     });
 
     test('a relay gets another name; one without a name is called by its address', async () => {

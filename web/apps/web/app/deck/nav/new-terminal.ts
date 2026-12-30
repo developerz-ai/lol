@@ -77,7 +77,7 @@ export const createOpener = (deck: Deck, nav: Nav, toast: Pick<Toasts, 'fail'>):
   const start = async (input: NewShell): Promise<void> => {
     const before = document.activeElement as HTMLElement | null;
     // The picker has its answer: from now on the letters are the terminal's.
-    nav.close({ stay: true });
+    nav.close();
     setOpening(input.box);
     const from = linkOf(untrack(nav.place));
     /** Somebody who went on, or opened a sheet to write in, is not called back. */

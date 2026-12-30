@@ -21,6 +21,7 @@ import { Fleet } from './fleet/fleet';
 import { BottomBar } from './nav/bottom-bar';
 import { CloseQuestion } from './nav/close-question';
 import { CloserContext, createCloser } from './nav/closer';
+import { useFollow } from './nav/follow';
 import { LinkSheet } from './nav/link-sheet';
 import { type Nav, NavContext, useNav } from './nav/nav';
 import { COMING, createOpener, OpenerContext } from './nav/new-terminal';
@@ -119,8 +120,13 @@ function Frame(): JSX.Element {
   const nav = useNav();
   const side = useSide();
   const onSession = (): boolean => nav.place().at === 'session';
+  const follow = useFollow();
   return (
-    <div class={[styles.frame, { [styles.narrow ?? '']: side.narrow() }] as string[]}>
+    <div
+      class={[styles.frame, { [styles.narrow ?? '']: side.narrow() }] as string[]}
+      // What is pressed are the links in it.
+      ref={(el) => el.addEventListener('click', follow)}
+    >
       <Apart instead={<PlainNav />}>
         <Sidebar />
       </Apart>

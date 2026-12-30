@@ -12,7 +12,6 @@ import { useDeck } from '../store/context';
 import type { DeckId } from '../store/types';
 import type { Row } from '../term/splits';
 import { useCloser } from './closer';
-import { useFollow } from './follow';
 import { useNav } from './nav';
 import { inView, placeOfShell } from './new-terminal';
 import { linkOf, type Place } from './place';
@@ -30,7 +29,6 @@ export function SessionLink(props: {
 }): JSX.Element {
   const deck = useDeck();
   const nav = useNav();
-  const follow = useFollow();
   const closer = useCloser();
   const t = useT();
   const session = createMemo(() => deck.session(props.id));
@@ -83,7 +81,6 @@ export function SessionLink(props: {
               walk(event);
               props.onKey?.(event);
             }}
-            onClick={follow}
             href={linkOf(place())}
             aria-current={here()}
             title={

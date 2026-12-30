@@ -7,6 +7,7 @@ export const memoryHost = (hash: string): NavHost => {
   const listeners = new Set<() => void>();
   const current = (): { state: unknown; hash: string } => entries[at] ?? { state: null, hash };
   return {
+    setTimeout: (run, ms) => setTimeout(run, ms),
     location: {
       get hash() {
         return current().hash;
