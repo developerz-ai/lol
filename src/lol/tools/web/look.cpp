@@ -325,9 +325,9 @@ asio::awaitable<void> listen(asio::readable_pipe pipe, std::shared_ptr<Wire> w) 
         auto& [ec, n] = awaited;
         const std::scoped_lock lock(w->mutex);
         w->said.append(chunk.data(), n);
-        constexpr auto kKept = kMaxSaid + config::kLongestSecret;
-        if (w->said.size() > 2 * kKept) {
-            w->said.erase(0, w->said.size() - kKept);
+        const auto kept = kMaxSaid + config::longest_secret(w->known);
+        if (w->said.size() > 2 * kept) {
+            w->said.erase(0, w->said.size() - kept);
         }
         if (ec) {
             (void)w->said_all.try_send(boost::system::error_code{});

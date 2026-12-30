@@ -270,7 +270,11 @@ asio::awaitable<std::expected<GhOutput, std::string>> ProcessGhRunner::run(
     // With either of them gh writes into a pipe as to a terminal: its JSON is coloured, and no
     // answer parses.
     env.strip.insert(env.strip.end(), {"CLICOLOR_FORCE", "GH_FORCE_TTY"});
-    SpawnSpec spec{.argv = {"gh"}, .cwd = cwd, .env = child_environment(env), .hooks = hooks_};
+    SpawnSpec spec{.argv = {"gh"},
+                   .cwd = cwd,
+                   .env = child_environment(env),
+                   .hooks = hooks_,
+                   .known = known()};
     spec.argv.insert(spec.argv.end(), args.begin(), args.end());
     auto r = co_await run_command(std::move(spec), kMaxOut, deadline_);
     if (!r) {

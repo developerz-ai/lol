@@ -517,6 +517,7 @@ SpawnSpec git_spec(const Ctx& ctx, std::vector<std::string> argv) {
     spec.env = child_environment(
         ChildEnv{.strip = ctx.services.secret_env, .set = {"GIT_LITERAL_PATHSPECS=1"}});
     spec.hooks = {.on_spawn = ctx.services.on_spawn, .on_exit = ctx.services.on_exit};
+    spec.known = ctx.services.known();
     return spec;
 }
 

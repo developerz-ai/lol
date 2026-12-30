@@ -592,7 +592,8 @@ std::expected<std::vector<std::size_t>, std::string> pages_of(const Manager& man
                                                               const config::Scrubber* known) {
     std::vector<std::size_t> starts{0};
     while (size - starts.back() > kChunk) {
-        const auto text = manager.read_kept(handle, starts.back(), kChunk + config::kLongestSecret);
+        const auto text =
+            manager.read_kept(handle, starts.back(), kChunk + config::longest_secret(known));
         if (!text) {
             return std::unexpected(text.error());
         }

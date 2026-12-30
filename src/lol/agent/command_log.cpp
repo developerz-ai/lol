@@ -156,9 +156,9 @@ std::string excerpt(std::string_view tool, std::string_view result, const config
     const bool end = tool == "bash" || tool == "task";
     // More than is shown, so that a key at its edge reads as one that was taken out; but not all: a
     // result may be hundreds of KB, and this runs at every call.
-    constexpr auto kRead = kExcerptMax + config::kLongestSecret;
-    const auto text = config::scrubbed(end ? config::last_bytes(result, kRead, known)
-                                           : config::first_bytes(result, kRead, known),
+    const auto read = kExcerptMax + config::longest_secret(known);
+    const auto text = config::scrubbed(end ? config::last_bytes(result, read, known)
+                                           : config::first_bytes(result, read, known),
                                        known);
     const auto shown = end ? tail_of(text, kExcerptMax) : head_of(text, kExcerptMax);
     return end ? std::format("[lol shortened this copy: the last {} of {} bytes]\n{}",

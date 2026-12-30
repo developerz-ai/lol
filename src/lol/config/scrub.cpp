@@ -610,7 +610,7 @@ std::size_t Scrubber::Found::behind(std::size_t cut) const {
 }
 
 Scrubber::Around Scrubber::around(std::string_view text, std::size_t at) const {
-    const auto reach = std::max(kLongestSecret, longest_);
+    const auto reach = longest_secret(this);
     const auto from = at - std::min(at, reach);
     const auto to = at + std::min(text.size() - at, reach);
     return {.from = from,
@@ -652,6 +652,10 @@ const Scrubber& known_or_shapes(const Scrubber* known) {
 }
 
 } // namespace
+
+std::size_t longest_secret(const Scrubber* known) {
+    return known != nullptr ? std::max(kLongestSecret, known->longest_pattern()) : kLongestSecret;
+}
 
 std::string_view
 first_bytes(std::string_view text, std::size_t max, const Scrubber* known, bool more) {

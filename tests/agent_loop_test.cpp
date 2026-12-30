@@ -1902,6 +1902,57 @@ TEST_CASE("loop: a spill preview full of short keys is no longer than its room",
     CHECK_FALSE(head.contains(std::format("\n{} «redacted»", whole + 2)));
 }
 
+TEST_CASE("loop: the page behind a spill preview starts at a line of the saved text",
+          "[agent][loop]") {
+    // Failure first: the lines of what is shown were counted, where a private key is one mark, so
+    // the next page began in the middle of the key, and nothing said there that it was one.
+    const std::size_t short_keys = GENERATE(0UZ, 20UZ); // their marks are longer: less is shown
+    Rig rig;
+    std::string big =
+        std::format("{}\n{}-----END PRIVATE KEY-----\n", kPemBegin, lol::test::pem_body(900));
+    const auto key_lines = static_cast<std::size_t>(std::ranges::count(big, '\n'));
+    for (std::size_t i = 0; i < short_keys; ++i) {
+        big += std::format("{} {}\n", i, kFakeKey);
+    }
+    big += plain_lines(2 * lol::tools::kStepCapBytes);
+    rig.tools.add("read", [&](const auto& c, const auto&) { return ok(c, big); }, true);
+    rig.provider.push(calls({call("r", "read", {{"path", "a"}})}));
+    rig.provider.push(say("ok"));
+    Messages history;
+    run_async([&](auto ex) {
+        return [](auto ex2, Rig& r, Messages& h) -> asio::awaitable<TurnEnd> {
+            auto services = r.services();
+            services.scrubber = fake_keys;
+            Agent agent(ex2, r.spec(), std::move(services));
+            auto e = co_await agent.run("look");
+            h = agent.history();
+            co_return e;
+        }(ex, rig, history);
+    });
+    const auto results = results_of(history[2]);
+    REQUIRE(results.size() == 1);
+    const auto& shown = results[0]->content;
+    INFO(shown);
+    CHECK(shown.starts_with("«redacted»\n"));
+    const auto notice = shown.find("\n[… output saved: ");
+    REQUIRE(notice != std::string::npos);
+    CHECK(notice <= kSpillPreview);
+    const auto head = shown.substr(0, notice);
+    const std::string_view number = "\"offset\": ";
+    const auto next = std::stoul(shown.substr(shown.find(number, notice) + number.size()));
+    CHECK(next > key_lines);
+    // It is the line that what is shown breaks off in, and the one before it is there whole.
+    const auto line = [&](std::size_t n) {
+        std::size_t from = 0;
+        for (std::size_t i = 1; i < n; ++i) {
+            from = big.find('\n', from) + 1;
+        }
+        return big.substr(from, big.find('\n', from) - from);
+    };
+    CHECK(line(next).starts_with(head.substr(head.rfind('\n') + 1)));
+    CHECK(head.contains("\n" + lol::config::scrubbed(line(next - 1), fake_keys()) + "\n"));
+}
+
 TEST_CASE("loop: a spill preview keeps its end behind the header of a private key",
           "[agent][loop]") {
     // Failure first: from the header on all was a key's, and the preview had no tail.

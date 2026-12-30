@@ -227,6 +227,27 @@ TEST_CASE("mcp gateway: no page of a large result holds a part of a key",
     }
 }
 
+TEST_CASE("mcp gateway: a page ends in front of a key longer than any private key",
+          "[tools][mcp][concurrency][cut]") {
+    // Failure first: 16 KB behind the page's end were looked at, and a key of 20 KB was none there.
+    if (lol::test::python3().empty()) {
+        SKIP("python3 not installed");
+    }
+    const std::vector<std::string> keys{lol::test::long_key()};
+    const lol::config::Scrubber scrubber{keys};
+    Gate g({fake_stdio("fake")});
+    g.h.services.scrubber = [&scrubber] { return &scrubber; };
+    const auto text = std::string((48UZ * 1024) - 100, '.') + lol::test::long_key() +
+                      std::string(48UZ * 1024, '.');
+    (void)g.call("call", {{"server", "fake"}, {"tool", "echo"}, {"args", {{"text", text}}}});
+    for (const int chunk : {1, 2, 3}) {
+        CAPTURE(chunk);
+        const auto page = g.call("fetch", {{"handle", "r1"}, {"chunk", chunk}});
+        CHECK_FALSE(page.is_error);
+        CHECK_FALSE(lol::test::holds_edge_of_long_key(scrubber.scrub(page.content)));
+    }
+}
+
 TEST_CASE("mcp gateway: pages of a result with secrets on their edges stay under the cap",
           "[tools][mcp][concurrency][cut]") {
     // Failure first: a page whose end moved behind its 48 KB did not end sooner for that, so it was

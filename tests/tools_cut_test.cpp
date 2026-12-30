@@ -212,6 +212,22 @@ TEST_CASE("cut: a private key in a command's output", "[tools][output][cut]") {
     CHECK(gone > 0);
 }
 
+TEST_CASE("cut: a key longer than any private key in a command's output", "[tools][output][cut]") {
+    // Failure first: 16 KB of what was let go were kept to know a key by, and one of 20 KB had lost
+    // its start there.
+    Rig rig;
+    rig.secrets = {lol::test::long_key(), lol::test::pem_body(lol::test::long_key().size())};
+    rig.scrubber = lol::config::Scrubber{rig.secrets};
+    for (const auto& key : rig.secrets) { // in one line, and in many
+        CAPTURE(key.contains('\n'));
+        const auto shown = captured(
+            steps(0, 2000) + std::string(100'000, '.') + key + "\n" + steps(0, 5), rig, 4000);
+        INFO(shown);
+        CHECK(shown.ends_with("step 4 of the build is done"));
+        CHECK_FALSE(lol::test::holds_edge_of_long_key(rig.scrubber.scrub(shown)));
+    }
+}
+
 TEST_CASE("cut: the last lines of a command", "[tools][output][cut]") {
     const Rig rig;
     const lol::test::TempDir dir;
@@ -536,6 +552,21 @@ TEST_CASE("cut: a key in the last words of a browser that comes in two reads",
     CHECK(said.contains(" bye"));
     CHECK_FALSE(lol::test::holds_part_of_pem(said));
     CHECK_FALSE(said.contains(kBody.substr(20, 12)));
+}
+
+TEST_CASE("cut: a key longer than any private key in the last words of a browser",
+          "[tools][web][look][cut]") {
+    // Failure first: 16 KB beside what is shown were kept to know a key by.
+    Rig rig;
+    rig.secrets = {lol::test::long_key()};
+    rig.scrubber = lol::config::Scrubber{rig.secrets};
+    const auto said = last_words(
+        rig,
+        std::format("printf '%s' '{}{} bye' >&2", std::string(18'000, '.'), lol::test::long_key()),
+        false);
+    INFO(said);
+    CHECK(said.contains(" bye"));
+    CHECK_FALSE(lol::test::holds_edge_of_long_key(said));
 }
 
 TEST_CASE("cut: a comment on a PR that is shown in part", "[tools][forge][cut]") {

@@ -436,9 +436,10 @@ void OutputCapture::spill_partial() {
 }
 
 void OutputCapture::keep_partial_end() {
-    constexpr auto kKept = kLineEnd + config::kLongestSecret;
-    partial_end_ += std::string_view(line_).substr(line_.size() - std::min(line_.size(), kKept));
-    partial_end_.erase(0, partial_end_.size() - std::min(partial_end_.size(), kKept));
+    // Of a line that is still being written, tail_text() shows more than its end.
+    const auto kept = kMaxLineInRam + config::longest_secret(known());
+    partial_end_ += std::string_view(line_).substr(line_.size() - std::min(line_.size(), kept));
+    partial_end_.erase(0, partial_end_.size() - std::min(partial_end_.size(), kept));
 }
 
 void OutputCapture::end_line() {
@@ -543,10 +544,11 @@ void OutputCapture::trim_tail() {
     overflow_to_disk();
     gone_.look(text.substr(0, from), head_lines_ + elided_lines_ + 1, known());
     elided_lines_ += std::exchange(tail_lines_, lines) - lines;
-    const auto near = std::min(from, config::kLongestSecret);
+    const auto reach = config::longest_secret(known());
+    const auto near = std::min(from, reach);
     before_ += text.substr(from - near, near);
-    if (before_.size() > 2 * config::kLongestSecret) { // not at every read
-        before_.erase(0, before_.size() - config::kLongestSecret);
+    if (before_.size() > 2 * reach) { // not at every read
+        before_.erase(0, before_.size() - reach);
     }
     tail_.erase(0, from);
 }
@@ -698,7 +700,9 @@ std::string OutputCapture::tail_text(std::size_t max_lines, std::size_t max_byte
         const auto nl = text.rfind('\n');
         return nl == std::string_view::npos ? text : text.substr(nl + 1);
     };
-    const auto newest = !line_.empty()   ? std::string_view(line_)
+    // The unfinished line, or its end: what of it went to the log is no longer in line_.
+    const auto open = partial_ ? partial_end_ + line_ : line_;
+    const auto newest = !open.empty()    ? std::string_view(open)
                         : !tail_.empty() ? newest_of(lines(tail))
                                          : newest_of(lines(head_));
     if (max_lines > 0 && newest.size() >= max_bytes) {
@@ -722,14 +726,14 @@ std::string OutputCapture::tail_text(std::size_t max_lines, std::size_t max_byte
         out.insert(0, text.substr(from));
         return from == 0;
     };
-    if (take(line_.empty() ? std::string() : line_ + '\n') && take(tail) && whole) {
+    if (take(open.empty() ? std::string() : open + '\n') && take(tail) && whole) {
         (void)take(head_);
     }
     if (out.empty()) {
         return whole ? out : std::string(config::kRedacted);
     }
     // These lines may be the last ones of a private key that starts before them.
-    const auto all = std::format("{}{}{}{}", head_, tail, line_, line_.empty() ? "" : "\n");
+    const auto all = std::format("{}{}{}{}", head_, tail, open, open.empty() ? "" : "\n");
     auto end = config::last_bytes(all, out.size(), known());
     if (end.size() < out.size() && end.starts_with('\n')) {
         end.remove_prefix(1); // of the key's last line

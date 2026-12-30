@@ -1,5 +1,6 @@
 #include "lol/tools/process.hpp"
 
+#include "lol/config/scrub.hpp"
 #include "lol/os/process.hpp"
 #include "lol/proc/spawn.hpp"
 #include "lol/tools/fs.hpp"
@@ -628,10 +629,14 @@ struct RunGuard {
     }
 };
 
-// The stderr reader of run_command: keeps the last kErrTail bytes; `signal` wakes the joiner.
+// The stderr reader of run_command: keeps the last kErrTail bytes, and before them what a key that
+// a cut there goes through is known by; `signal` wakes the joiner.
 struct ErrTail {
-    explicit ErrTail(const asio::any_io_executor& ex) : signal(ex) {}
+    ErrTail(const asio::any_io_executor& ex, const config::Scrubber* keys)
+        : known(keys), kept(kErrTail + config::longest_secret(keys)), signal(ex) {}
 
+    const config::Scrubber* known;
+    std::size_t kept;
     std::string text;
     bool done = false;
     asio::steady_timer signal;
@@ -652,8 +657,8 @@ asio::awaitable<void> drain_tail(std::shared_ptr<Child> child,
             silence->expires_after(limit);
         }
         tail->text.append(buf.data(), n);
-        if (tail->text.size() > 2 * kErrTail) {
-            tail->text.erase(0, tail->text.size() - kErrTail);
+        if (tail->text.size() > 2 * tail->kept) {
+            tail->text.erase(0, tail->text.size() - tail->kept);
         }
         if (ec) {
             break;
@@ -743,7 +748,7 @@ asio::awaitable<std::expected<Ran, std::string>> run_on_strand(
     }
     const RunGuard guard(std::shared_ptr<Child>(std::move(*spawned)),
                          std::make_shared<asio::steady_timer>(ex, limit));
-    auto err = std::make_shared<ErrTail>(ex);
+    auto err = std::make_shared<ErrTail>(ex, spec.known);
     asio::co_spawn(
         ex, drain_tail(guard.child, err, idle ? guard.deadline : nullptr, limit), asio::detached);
     asio::co_spawn(
@@ -801,8 +806,7 @@ asio::awaitable<std::expected<Ran, std::string>> run_on_strand(
         err->signal.expires_after(kErrDrain);
         (void)co_await err->signal.async_wait(asio::as_tuple(asio::use_awaitable));
     }
-    const std::string_view text = err->text;
-    ran.err = std::string(text.substr(text.size() - std::min(text.size(), kErrTail)));
+    ran.err = std::string(config::last_bytes(err->text, kErrTail, err->known));
     co_return ran;
 }
 

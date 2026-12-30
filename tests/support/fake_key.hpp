@@ -88,6 +88,19 @@ inline bool holds_part_of_pem(std::string_view text) {
     return false;
 }
 
+// A configured key longer than any private key: whoever keeps a fixed number of bytes beside a cut
+// loses its start, and then nothing knows the rest of it.
+inline const std::string& long_key() {
+    static const auto key = pem_letters(20UZ * 1024);
+    return key;
+}
+
+// The first letters of it, or the last ones.
+inline bool holds_edge_of_long_key(std::string_view text) {
+    const std::string_view key = long_key();
+    return text.contains(key.substr(0, 12)) || text.contains(key.substr(key.size() - 12));
+}
+
 // `size` bytes of lines without a key, or a line more, the last one `LAST-LINE`.
 inline std::string plain_lines(std::size_t size) {
     std::string out;

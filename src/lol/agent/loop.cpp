@@ -1499,16 +1499,22 @@ std::vector<bool> Agent::apply_output_budget(std::span<const provider::ToolCall>
             // head, and the next page goes on from there.
             const bool bash = ran_as(calls[i], outcomes[i]) == "bash";
             const auto* const keys = known();
-            const auto head = config::first_bytes(r.content, bash ? head_len / 2 : head_len, keys);
-            const auto tail = bash ? line_tail(r.content, head.size(), head_len - head.size(), keys)
+            auto head = config::first_bytes(r.content, bash ? head_len / 2 : head_len, keys);
+            const auto head_room = head.size();
+            const auto tail = bash ? line_tail(r.content, head_room, head_len - head_room, keys)
                                    : std::string_view{};
-            // A key may be shorter than the mark in its place, and the room is for what is sent.
-            const auto head_clean = config::scrubbed(head, keys);
             const auto tail_clean = config::scrubbed(tail, keys);
-            const auto head_shown = config::first_bytes(head_clean, head.size(), keys);
-            // The next page starts at the line that what is shown breaks off in: nothing is
-            // skipped.
-            const auto next = static_cast<std::size_t>(std::ranges::count(head_shown, '\n')) + 1;
+            // A key may be shorter than the mark in its place, and the room is for what is sent: so
+            // less of the text is taken, and its marks are never cut.
+            auto head_shown = config::scrubbed(head, keys);
+            while (head_shown.size() > head_room) {
+                const auto over = std::min(head.size(), head_shown.size() - head_room);
+                head = config::first_bytes(r.content, head.size() - over, keys);
+                head_shown = config::scrubbed(head, keys);
+            }
+            // The next page starts at the line that the head breaks off in, so nothing is skipped:
+            // a line of the saved text, where a private key has more of them than its mark.
+            const auto next = static_cast<std::size_t>(std::ranges::count(head, '\n')) + 1;
             r.content = std::format("{}{}[… output saved: {} ({} lines, {} bytes). Next: {}]{}{}",
                                     head_shown,
                                     head.empty() ? "" : "\n",

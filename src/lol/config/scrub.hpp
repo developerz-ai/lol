@@ -126,7 +126,7 @@ public:
     [[nodiscard]] std::string scrub_bodies(std::string_view text) const;
 
     // Where to cut `text` instead of at `at`, so that the cut goes through no secret: before the
-    // one it would go through, or behind it. Only kLongestSecret bytes on either side are read.
+    // one it would go through, or behind it. Only longest_secret() bytes on either side are read.
     // `more`: `text` is itself the start of a longer one, so a secret may run past its end.
     // A signed parameter is one with its name: what starts at its value has nothing that says what
     // it is. A private key without its END line, which has the header's label, stands before the
@@ -207,8 +207,13 @@ private:
     std::size_t longest_ = 0;
 };
 
-// No secret is taken to be longer: an RSA key of 16384 bits is 12.7 KB in PEM.
+// No key shape and no private key is taken to be longer: an RSA key of 16384 bits is 12.7 KB in
+// PEM.
 inline constexpr std::size_t kLongestSecret = std::size_t{16} * 1024;
+
+// How much of a text beside a cut must be kept to see the secret the cut goes through: so much, or
+// the longest configured key's length. `known` as for first_bytes().
+[[nodiscard]] std::size_t longest_secret(const Scrubber* known);
 
 // The first bytes of `text`, and its last ones: `max` at most, cut through no character and no
 // secret. The part of a key that a cut leaves is a key to nobody any more, so a text that is

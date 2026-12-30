@@ -429,6 +429,16 @@ TEST_CASE("evidence: the copy of a result holds no part of a key", "[agent][judg
     }
 }
 
+TEST_CASE("evidence: the copy of a result says where a key longer than any private key was",
+          "[agent][judge]") {
+    const lol::config::Scrubber known{std::vector{lol::test::long_key()}};
+    const auto dots = std::string(5000, '.');
+    CHECK(excerpt("bash", dots + lol::test::long_key() + "\nexit now", &known)
+              .ends_with("«redacted»\nexit now"));
+    CHECK(excerpt("read", "first\n" + lol::test::long_key() + dots, &known)
+              .starts_with("first\n«redacted»."));
+}
+
 TEST_CASE("evidence: the copy of a result keeps its end behind the header of a private key",
           "[agent][judge]") {
     // Failure first: from the header on all was a key's, and the judge read a command without the

@@ -1,5 +1,6 @@
 #include "lol/tools/mcp/stdio.hpp"
 
+#include "lol/config/scrub.hpp"
 #include "lol/tools/process.hpp"
 #include "lol/tools/result.hpp"
 
@@ -90,7 +91,8 @@ public:
         , child_(std::move(child))
         , name_(std::move(name))
         , options_(options)
-        , secrets_(std::move(secrets)) {
+        , secrets_(std::move(secrets))
+        , known_(secrets_) {
         child_->set_grace(options_.kill_grace);
     }
 
@@ -220,8 +222,10 @@ public:
 
     std::string diagnostics() const override {
         std::string out = dead_reason_.empty() ? std::string("connection closed") : dead_reason_;
-        // Redacted before it is cut: a credential spanning the cut would leave a part behind.
-        if (const auto tail = last_lines(redact(stderr_tail_), 5); !tail.empty()) {
+        // Cut through no credential, and redacted before it is cut to lines: a part of one is known
+        // to nobody.
+        const auto said = config::last_bytes(stderr_tail_, kStderrTail, &known_);
+        if (const auto tail = last_lines(redact(std::string(said)), 5); !tail.empty()) {
             out += "; stderr: " + tail;
         } else if (const auto printed = last_lines(redact(printed_lines()), 5); !printed.empty()) {
             out += "; stdout: " + printed;
@@ -401,8 +405,9 @@ private:
                                                          asio::as_tuple(asio::use_awaitable));
             auto& [ec, n] = awaited;
             self->stderr_tail_.append(buf.data(), n);
-            if (self->stderr_tail_.size() > 2 * kStderrTail) {
-                self->stderr_tail_.erase(0, self->stderr_tail_.size() - kStderrTail);
+            const auto kept = kStderrTail + config::longest_secret(&self->known_);
+            if (self->stderr_tail_.size() > 2 * kept) {
+                self->stderr_tail_.erase(0, self->stderr_tail_.size() - kept);
             }
             if (ec) {
                 co_return;
@@ -517,6 +522,7 @@ private:
     std::string name_;
     StdioOptions options_;
     std::vector<std::string> secrets_; // longest first
+    config::Scrubber known_;           // them, for a cut that goes through none
     LineFramer framer_;
     std::map<std::int64_t, Pending*> pending_;
     std::int64_t next_id_ = 1;
