@@ -7,12 +7,12 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { STAGES, TSAN_LABELS } from './check';
 import { CI_SCRIPT_JOBS, planFor, RELEASE_JOBS, WORKFLOW, webPlanFor } from './ci';
-import { CI_GCC } from './gcc-syntax';
 import { LLVM_MAJOR, TIDY_MAJOR } from './lib/llvm';
 import { PINNED_TOOLS } from './lib/pinned-tools';
 import { parseWebPart } from './lib/web';
 import { WEB_DOCUMENT } from './lib/web-stage';
 import { jobBody, jobIds, jobRuns, parseLegs, parseWebLegs } from './lib/workflow';
+import { CI_GCC, ciClang } from './syntax';
 
 const root = join(import.meta.dir, '..');
 const workflow = readFileSync(join(root, WORKFLOW), 'utf8');
@@ -286,9 +286,10 @@ describe('release.yml jobs bin/ci reproduces', () => {
 });
 
 describe('tool versions', () => {
-  test('the GCC the scoped gate looks for a stand-in for is the one CI builds with', () => {
-    const gcc = legs.filter((l) => l.cxx.startsWith('g++') && !l.nightly).map((l) => l.cxx);
-    expect(new Set(gcc)).toEqual(new Set([`g++-${CI_GCC}`]));
+  test('the GCC the scoped gate looks for a stand-in for, and its Clang, are what CI builds with', () => {
+    const cxx = legs.filter((l) => !l.nightly).map((l) => l.cxx);
+    const clang = ciClang((name) => name).cxx;
+    expect(new Set(cxx)).toEqual(new Set([`g++-${CI_GCC}`, clang ?? '']));
   });
 
   test('CI installs the LLVM majors the local gate pins, for every LLVM tool and Clang leg', () => {

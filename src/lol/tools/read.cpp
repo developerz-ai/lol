@@ -315,7 +315,7 @@ constexpr std::size_t kLineHead = kMaxLineChars + 4;
 
 // How much of a text a page shows at most, or a line of it.
 std::size_t shown_at_most(Page page, std::int64_t limit) {
-    const auto lines = static_cast<std::uint64_t>(limit);
+    const auto lines = static_cast<std::size_t>(limit);
     return std::max(lines < page.bytes / kMaxLineChars ? lines * kMaxLineChars : page.bytes,
                     kLineHead);
 }

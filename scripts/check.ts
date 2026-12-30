@@ -4,7 +4,6 @@
 import { existsSync } from 'node:fs';
 import { availableParallelism } from 'node:os';
 import { basename, join, relative, resolve } from 'node:path';
-import { gccMajor, installGcc, secondGcc, units } from './gcc-syntax';
 import { flagBool, flagString, onlyFlags, parseArgs } from './lib/args';
 import {
   build,
@@ -60,6 +59,7 @@ import {
 } from './lib/toolchain';
 import { isWeb } from './lib/web';
 import { needWeb, webChanged, webScoped, webStage } from './lib/web-stage';
+import { ciClang, gccMajor, installGcc, secondGcc, units } from './syntax';
 
 export const STAGES = [
   'public-tree',
@@ -76,7 +76,7 @@ export type Stage = (typeof STAGES)[number];
 
 export const HELP = `Usage: bin/check [--only <stages>] [--skip <stages>]     the full gate
        bin/check <path>...                                   the scoped fast gate
-       bin/check --syntax <path>...                          only: does GCC accept these files?
+       bin/check --syntax <path>...                          only: do GCC and Clang accept these files?
 
 The full gate's stages, in order (<stages> is a comma list):
   public-tree  bin/check-public-tree --self-test, then the scan
@@ -128,19 +128,21 @@ tmp/lol/check@<name>/: for a run that nobody should wait for (a soak, other flag
 The scoped gate, for the files you touched: the public-tree scan, clang-format on those files, the
 scripts stage when bin/, scripts/, ci/ or a workflow changed (for a document, .claude/ or .dz/ its
 tests alone, which hold what those say), and for C++: the debug build; the touched files read
-by a second GCC, the one here nearest to CI's 14 (syntax and its warnings, seconds; the summary says
-so when there is none: scripts/gcc-syntax.ts); the tests of every module those files, and those
-including a touched header, belong to (ctest label <module> = the Catch2 tag; a module with no tagged
-test is red); and last, being the slowest, clang-tidy on all of those. A prompts/ or skills/ change
-builds and runs every fast test (they are compiled in); a tests/e2e/*_test.cpp builds lol_e2e_tests
-and runs that file's cases. A path under web/: x verify's static steps over web/, then the unit
-tests the path reaches (x impact); no container, no browser. A path neither in the tree nor deleted
-in git is bad usage (64). Passing exits 79.
+by a second GCC, the one here nearest to CI's 14, and by CI's Clang 19 with macOS's 64-bit types
+(syntax and warnings, seconds; the summary says so when one is not here: scripts/syntax.ts); the
+tests of every module those files, and those including a touched header, belong to (ctest label
+<module> = the Catch2 tag; a module with no tagged test is red); and last, being the slowest,
+clang-tidy on all of those. A prompts/ or skills/ change builds and runs every fast test (they are
+compiled in); a tests/e2e/*_test.cpp builds lol_e2e_tests and runs that file's cases. A path under
+web/: x verify's static steps over web/, then the unit tests the path reaches (x impact); no
+container, no browser. A path neither in the tree nor deleted in git is bad usage (64). Passing
+exits 79.
 
---syntax reads the .cpp and .hpp files you name with GCC -fsyntax-only -Werror, on the flags of
-build/debug: some 5 s a file, no build, no queue and no lock, so it disturbs nobody else's. It is the
-check for an agent in a checkout where another one builds. The compilers: the one build/debug is built
-with, if that is a GCC, and the one nearest to CI's 14. What it cannot see: the linker, the tests, and
+--syntax reads the .cpp and .hpp files you name with -fsyntax-only -Werror, on the flags of
+build/debug: 10 s for one file, a minute for 30, no build, no queue and no lock, so it disturbs
+nobody else's. It is the check for an agent in a checkout where another one builds. The compilers: the GCC build/debug is built
+with, if it is one, the one nearest to CI's 14, and CI's Clang 19, which reads uint64_t and int64_t as
+macOS has them (without it: said, not refused). What it cannot see: the linker, the tests, and
 warnings that need the optimizer. A new file is read on the flags of the nearest one that is built;
 one that has none is named, and the exit is 75. It needs one build of the debug preset before
 (bin/test). Passing exits 79.
@@ -555,7 +557,8 @@ export async function scoped(c: Ctx, paths: readonly string[]): Promise<number> 
     needVcpkg(SCRIPT);
     const cxx = await needCxx(c.run, SCRIPT, c.env, provenCxx(c.root, 'debug'));
     const second = await secondGcc(c.run, cxx.cxx);
-    if (second.note !== undefined) c.steps.note(second.note);
+    const readers = [second, ciClang()];
+    for (const { note } of readers) if (note !== undefined) c.steps.note(note);
     await c.steps.markCcache();
     await holds.build('debug');
     await configure(c.steps, c.root, 'debug', cxx);
@@ -581,12 +584,13 @@ export async function scoped(c: Ctx, paths: readonly string[]): Promise<number> 
       throw refuse(
         `${SCRIPT}: build/${buildName('debug')}/compile_commands.json lacks ${absent.join(' ')}: ${configureLine(buildName('debug'))} --fresh`,
       );
-    if (cpp.length > 0 && second.cxx !== undefined)
-      await c.steps.step(
-        `${second.cxx} syntax`,
-        ['bun', 'scripts/gcc-syntax.ts', second.cxx, buildDir(c.root, 'debug'), ...cpp],
-        { cwd: c.root, heavy: true },
-      );
+    for (const { cxx: reader } of cpp.length > 0 ? readers : [])
+      if (reader !== undefined)
+        await c.steps.step(
+          `${reader} syntax`,
+          ['bun', 'scripts/syntax.ts', reader, buildDir(c.root, 'debug'), ...cpp],
+          { cwd: c.root, heavy: true },
+        );
     const lint = reached.filter((f) => built.has(f));
     linted = lint.length;
     // Test every module a linted translation unit belongs to, not only the touched files' own.
@@ -625,7 +629,7 @@ export async function scoped(c: Ctx, paths: readonly string[]): Promise<number> 
   return EXIT.scoped;
 }
 
-/** bin/check --syntax: the named files alone, by every GCC whose word counts; builds and locks nothing. */
+/** bin/check --syntax: the named files alone, by every compiler whose word counts; builds and locks nothing. */
 export async function syntaxOnly(c: Ctx, paths: readonly string[]): Promise<number> {
   const { cpp } = await named(c, paths);
   if (cpp.length === 0) throw usage(`${SCRIPT}: --syntax wants .cpp or .hpp files`);
@@ -637,17 +641,18 @@ export async function syntaxOnly(c: Ctx, paths: readonly string[]): Promise<numb
       `${SCRIPT}: --syntax reads the flags of build/debug, and there is none: bin/test -R embed makes it`,
     );
   const second = await secondGcc(c.run, built);
-  if (second.note !== undefined) c.steps.note(second.note);
+  const clang = ciClang();
+  for (const { note } of [second, clang]) if (note !== undefined) c.steps.note(note);
   const own = (await gccMajor(c.run, built)) === undefined ? [] : [built];
-  const gccs = [...own, ...(second.cxx === undefined ? [] : [second.cxx])];
+  const gccs = [...own, second.cxx].filter((cxx) => cxx !== undefined);
   if (gccs.length === 0) throw refuse(`${SCRIPT}: --syntax needs a GCC: ${installGcc()}`);
   const { units: known, skipped } = units(cpp, db, await c.git.sources());
   if (known.length > 0) {
     // Not through heavy: a slot is what the build it must not wait for holds.
-    for (const gcc of gccs)
+    for (const cxx of clang.cxx === undefined ? gccs : [...gccs, clang.cxx])
       await c.steps.step(
-        `${basename(gcc)} syntax`,
-        ['bun', 'scripts/gcc-syntax.ts', gcc, dir, ...known.map((u) => u.file)],
+        `${basename(cxx)} syntax`,
+        ['bun', 'scripts/syntax.ts', cxx, dir, ...known.map((u) => u.file)],
         { cwd: c.root },
       );
     await c.steps.summary('syntax passes', `${known.length} C++ file(s); no build, no tests`);

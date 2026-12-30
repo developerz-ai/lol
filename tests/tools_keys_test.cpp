@@ -77,7 +77,9 @@ TEST_CASE("keys: the same ones are found whatever window they lie on the edge of
         CAPTURE(begin, end);
         for (const auto at : {begin, (begin + end) / 2, end - 1}) {
             const auto key = next(keys, at, at + 1).value_or(lol::tools::KeySpan{});
-            CHECK(std::tuple(key.begin, key.end, key.broken) == std::tuple(begin, end, broken));
+            CHECK(key.begin == begin);
+            CHECK(key.end == end);
+            CHECK(key.broken == broken);
         }
         CHECK_FALSE(next(keys, end, end + 1));
         CHECK_FALSE(next(keys, begin, begin));

@@ -47,7 +47,7 @@ bin/setup                       # toolchain, vcpkg, linters; again after vcpkg.j
 bin/doctor [--prune]            # after a reboot or an unexplained failure: caches, stale builds, worktrees
 bin/dev <args>                  # builds lol (debug) and runs it where you are
 bin/test --changed              # inner loop: the touched modules; or ctest's arguments: -R <name>, -L <module>
-bin/check --syntax <files>      # a seat in a shared checkout: GCC reads them, nothing is built
+bin/check --syntax <files>      # a seat in a shared checkout: GCC and Clang read them, nothing is built
 bin/check <paths>               # before the push: those files, their modules' tests, clang-tidy
 bin/check                       # THE gate, whole. CI runs exactly it, in legs: you rarely need to
 bin/ci <leg>                    # one of those legs here, exactly (--list)
