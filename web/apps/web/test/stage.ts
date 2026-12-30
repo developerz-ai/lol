@@ -296,6 +296,8 @@ export const describeStage = (
       });
     };
     const type = async (selector: string, text: string): Promise<void> => {
+      // What was pressed before may load the form it is in.
+      await wait(() => mounted().find(selector) !== null);
       const field = mounted().find(selector);
       if (field === null) expect.unreachable(`no ${selector}`);
       (field as { value: string }).value = text;
@@ -323,10 +325,14 @@ export const describeStage = (
       }
       await settle();
     };
+    const idOf = (label: string): string | null | undefined =>
+      mounted()
+        .all('label[for]')
+        .findLast((each) => each.textContent.trim() === label)
+        ?.getAttribute('for');
     /** The field that is called so, the last one where several are. */
     const called = (label: string): Element => {
-      const named = mounted().all('label[for]');
-      const id = named.findLast((each) => each.textContent.trim() === label)?.getAttribute('for');
+      const id = idOf(label);
       const field = id ? mounted().find(`input[id="${id}"], textarea[id="${id}"]`) : null;
       if (field === null) expect.unreachable(`no field is called "${label}"`);
       return field;
@@ -352,12 +358,13 @@ export const describeStage = (
       },
       type,
       fill: async (label, text) => {
-        const named = mounted().all('label[for]');
-        const id = named.findLast((each) => each.textContent.trim() === label)?.getAttribute('for');
+        await wait(() => Boolean(idOf(label)));
+        const id = idOf(label);
         if (!id) expect.unreachable(`no field is called "${label}"`);
         await type(`[id="${id}"]`, text);
       },
       choose: async (label, words, typed) => {
+        await wait(() => Boolean(idOf(label)));
         const field = called(label);
         mounted().fire(field, 'click');
         if (typed !== undefined) {
