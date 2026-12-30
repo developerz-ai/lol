@@ -1309,6 +1309,56 @@ std::optional<std::string> refuse_one(const std::filesystem::path& p) {
 
 } // namespace
 
+namespace {
+
+constexpr std::array kMarks{config::kRedacted, config::kHeaderNamed};
+
+// Whether the scrubber takes anything out of `text`, a header of a private key alone included.
+bool has_key(std::string_view text, const config::Scrubber* known) {
+    return config::scrubbed(text, known) != text;
+}
+
+} // namespace
+
+std::string_view
+key_mark(std::string_view text, std::string_view file, const config::Scrubber* known) {
+    for (const auto mark : kMarks) {
+        if (text.contains(mark) && !file.contains(mark)) {
+            return has_key(file, known) ? mark : std::string_view{};
+        }
+    }
+    return {};
+}
+
+std::expected<std::string_view, std::string>
+key_mark(std::string_view text, const MappedFile& file, const config::Scrubber* known) {
+    // Looked at in windows, each with the start of the next one: as much as a key may need.
+    constexpr std::size_t kWindow = 4UZ * 1024 * 1024;
+    for (const auto mark : kMarks) {
+        if (!text.contains(mark)) {
+            continue;
+        }
+        const auto own = file.find(mark, 0);
+        if (!own) {
+            return std::unexpected(own.error());
+        }
+        if (*own != MappedFile::npos) {
+            continue;
+        }
+        for (std::uint64_t at = 0; at < file.size(); at += kWindow) {
+            const auto part = file.copy(at, kWindow + config::longest_secret(known));
+            if (!part) {
+                return std::unexpected(part.error());
+            }
+            if (has_key(*part, known)) {
+                return mark;
+            }
+        }
+        return std::string_view{};
+    }
+    return std::string_view{};
+}
+
 std::optional<std::string> refuse_path(const std::filesystem::path& p) {
     if (auto r = refuse_one(p)) {
         return r;

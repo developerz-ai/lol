@@ -93,6 +93,14 @@ unread(std::string why, const std::filesystem::path& path, Ctx& ctx) {
             "{}; read it first (a blind write would discard its content), or use edit", why));
     }
     page.is_error = true;
+    if (const auto seen = ctx.agent.files.seen_as(path); seen && !seen->whole) {
+        page.content = std::format("{}. Nothing was written, since a write would lose a key in it "
+                                   "that goes over several lines, which read does not show: "
+                                   "change the other lines with edit.\n{}",
+                                   why,
+                                   page.content);
+        co_return page;
+    }
     if (page.content.contains("\n… more lines follow; ") ||
         page.content.contains(" … [line cut at ")) { // a part of it: that is no read of the file
         ctx.agent.files.forget(path);
@@ -122,6 +130,7 @@ std::expected<WriteDone, std::string> write_locked(PathLocks& locks,
                                                    std::string content,
                                                    const std::optional<FileState::Seen>& seen,
                                                    const std::optional<AtHead>& at_head,
+                                                   const config::Scrubber* known,
                                                    const std::stop_token& stop) {
     const auto guard = locks.lock(path);
     // A call cancelled while it waited for the lock (Esc during a codemod) writes nothing.
@@ -137,6 +146,21 @@ std::expected<WriteDone, std::string> write_locked(PathLocks& locks,
             return std::unexpected(
                 std::format("{} exists and is not a regular file", path.string()));
         }
+        const auto file = MappedFile::open(path);
+        if (!file) {
+            return std::unexpected(file.error());
+        }
+        const auto mark = edit::key_mark(content, *file, known);
+        if (!mark) {
+            return std::unexpected(mark.error());
+        }
+        if (!mark->empty()) {
+            return std::unexpected(std::format("{}: {} in your text stands for a key, and this "
+                                               "write would put it in the key's place; nothing was "
+                                               "written: change the other lines with edit",
+                                               path.string(),
+                                               *mark));
+        }
         auto now = digest_file(path);
         if (!now) {
             return std::unexpected(now.error());
@@ -151,16 +175,15 @@ std::expected<WriteDone, std::string> write_locked(PathLocks& locks,
             why.resize(std::min(why.size(), why.rfind("; read it again")));
             return WriteDone{.unread = std::move(why)};
         } else if (!seen->whole) {
-            return WriteDone{.unread = std::format("{}: you have edited it, but never read all of "
-                                                   "it as it is now",
-                                                   path.string())};
+            return WriteDone{
+                .unread = std::format("{}: you have {}",
+                                      path.string(),
+                                      seen->op == FileOp::read
+                                          ? "read it, but not all of it was shown"
+                                          : "edited it, but never read all of it as it is now")};
         }
         // Its conventions and its own read prefixes are judged on its head: a big file is never
         // loaded for that.
-        auto file = MappedFile::open(path);
-        if (!file) {
-            return std::unexpected(file.error());
-        }
         auto head = head_of(*file, kConventionBytes);
         if (!head) {
             return std::unexpected(head.error());
@@ -248,9 +271,10 @@ boost::asio::awaitable<ToolResult> run_write(const Args& args, Ctx& ctx) {
                  parent = target->parent_path(),
                  content = std::move(content),
                  seen,
-                 committed](const std::stop_token& stop) mutable {
+                 committed,
+                 known = ctx.services.known()](const std::stop_token& stop) mutable {
         return write_locked(
-            locks, scratch, path, parent, std::move(content), seen, committed, stop);
+            locks, scratch, path, parent, std::move(content), seen, committed, known, stop);
     };
     auto done = co_await offload(ctx.services.blocking, std::move(work));
     if (!done) {

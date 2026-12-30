@@ -1,10 +1,15 @@
+#include "lol/config/scrub.hpp"
 #include "lol/tools/builtin.hpp"
 
+#include "support/cpu_clock.hpp"
+#include "support/fake_key.hpp"
 #include "support/tools_fakes.hpp"
 
 #include <boost/json.hpp>
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 
+#include <algorithm>
 #include <cstdlib>
 #include <format>
 #include <fstream>
@@ -491,4 +496,225 @@ TEST_CASE("read: a scanned PDF and a BMP say how to see them", "[tools][read]") 
     CHECK(r.is_error);
     CHECK(has(r.content, "no text layer"));
     CHECK(has(r.content, "pdftoppm"));
+}
+
+namespace {
+
+// A key of three lines, as a config may have one, and what a page shows of a part of it.
+constexpr std::string_view kThreeLines = "alpha-1111-alpha\nbravo-2222-bravo\ncharlie-3333-charlie";
+const std::string kGone(lol::config::kRedacted);
+
+// A session that knows it. `padding`: behind each file, so that it is loaded, or mapped.
+struct KeyRig {
+    ToolHarness h;
+    std::vector<std::string> secrets{std::string(kThreeLines)};
+    lol::config::Scrubber scrubber{secrets};
+    std::size_t padding = 0;
+
+    explicit KeyRig(std::size_t behind = 0) : padding(behind) {
+        h.services.scrubber = [this] { return &scrubber; };
+    }
+
+    KeyRig(const KeyRig&) = delete;
+    KeyRig& operator=(const KeyRig&) = delete;
+    KeyRig(KeyRig&&) = delete;
+    KeyRig& operator=(KeyRig&&) = delete;
+    ~KeyRig() = default;
+
+    // The lines [offset, offset + limit) of a file with this text, as the page has them.
+    std::string page(const std::string& text, std::int64_t offset, std::int64_t limit) {
+        put(h.dir, "f.txt", text + std::string(padding, '\n'));
+        auto shown = read(h, "f.txt", offset, limit).content;
+        return shown.substr(0, shown.find("\n… more lines follow; "));
+    }
+};
+
+constexpr std::size_t kMapped = lol::tools::kMapAboveBytes;
+
+} // namespace
+
+TEST_CASE("read: a configured key that goes over line breaks is on no page", "[tools][read]") {
+    // Failure first: each line has its number in front, so no scrubber found the key any more, and
+    // of a page that starts or ends inside it nobody could tell that this is a part of one.
+    KeyRig rig(GENERATE(0UZ, kMapped));
+    CAPTURE(rig.padding);
+    const auto text = std::format("a = 1\nkey = \"{}\" # mine\nb = 2\nc = 3\n", kThreeLines);
+    const std::vector<std::string> lines{"1: a = 1",
+                                         "2: key = \"" + kGone,
+                                         "3: " + kGone,
+                                         "4: " + kGone + "\" # mine",
+                                         "5: b = 2",
+                                         "6: c = 3"};
+    for (std::size_t from = 1; from <= lines.size(); ++from) {
+        for (std::size_t count = 1; from + count - 1 <= lines.size(); ++count) {
+            CAPTURE(from, count);
+            std::string want;
+            for (std::size_t i = from; i < from + count; ++i) {
+                want += (want.empty() ? "" : "\n") + lines.at(i - 1);
+            }
+            const auto shown =
+                rig.page(text, static_cast<std::int64_t>(from), static_cast<std::int64_t>(count));
+            CHECK(shown.starts_with(want));
+            // Said where one was taken out, and only there.
+            CHECK(shown.contains("over several lines") == want.contains(kGone));
+        }
+    }
+}
+
+TEST_CASE("read: a key within one line is shown, as the later scrubbing knows it",
+          "[tools][read]") {
+    KeyRig rig(GENERATE(0UZ, kMapped));
+    rig.secrets = {std::string(lol::test::kFakeKey), "ends-with-a-break\n"};
+    rig.scrubber = lol::config::Scrubber{rig.secrets};
+    const auto text = std::format("x = {}\ny = 2\n", lol::test::kFakeKey);
+    CHECK(rig.page(text, 1, 2) == std::format("1: x = {}\n2: y = 2", lol::test::kFakeKey));
+    // One whose break is its end leaves no mark on the line behind it.
+    CHECK(rig.page("x = ends-with-a-break\ny = 2\n", 2, 1) == "2: y = 2");
+}
+
+TEST_CASE("read: no page has lines of a private key, wherever it starts", "[tools][read]") {
+    // `read id_rsa offset=2` had all of the key but its header, which tells that it is one.
+    KeyRig rig(GENERATE(0UZ, kMapped));
+    const std::string end = GENERATE("\n", "\r\n");
+    CAPTURE(rig.padding, end);
+    const auto body = lol::test::pem_body(1600, 64, "", end); // 25 lines
+    const auto text = std::format("host = a{0}{1}{0}{2}-----END PRIVATE KEY-----{0}host = b{0}",
+                                  end,
+                                  lol::test::kPemBegin,
+                                  body);
+    for (const std::int64_t offset : {1, 2, 3, 14, 27, 28, 29}) {
+        for (const std::int64_t limit : {1, 5, 100}) {
+            CAPTURE(offset, limit);
+            const auto shown = rig.page(text, offset, limit);
+            CHECK_FALSE(lol::test::holds_part_of_pem(shown));
+            CHECK_FALSE(shown.contains("PRIVATE KEY"));
+            CHECK(shown.starts_with(offset == 1    ? "1: host = a"
+                                    : offset == 29 ? "29: host = b"
+                                                   : std::format("{}: {}", offset, kGone)));
+        }
+    }
+    CHECK(rig.page(text, 28, 2).starts_with(std::format("28: {}\n29: host = b", kGone)));
+}
+
+TEST_CASE("read: a file that only names a private key's header is shown as it is",
+          "[tools][read]") {
+    KeyRig rig(GENERATE(0UZ, kMapped));
+    std::string text = std::format("if (text.contains(\"{}\")) {{\n", lol::test::kPemBegin);
+    std::string want = "1: " + text;
+    for (int i = 2; i <= 40; ++i) {
+        const auto line = std::format("    parse(line_{}); // of a key's body\n", i);
+        text += line;
+        want += std::format("{}: {}", i, line);
+    }
+    want.pop_back();
+    CHECK(rig.page(text, 1, 40) == want);
+    CHECK(want.ends_with(rig.page(text, 20, 21)));
+}
+
+TEST_CASE("read: a key is found in a file with the line ends of another system", "[tools][read]") {
+    KeyRig rig(GENERATE(0UZ, kMapped));
+    CAPTURE(rig.padding);
+    std::string dos;
+    for (const char c : std::string_view(kThreeLines)) {
+        dos += c == '\n' ? "\r\n" : std::string(1, c);
+    }
+    const auto text = std::format("a\r\nkey = {} # mine\r\nb\r\n", dos);
+    const auto configured = GENERATE(false, true); // with these line ends itself
+    if (configured) {
+        rig.secrets = {dos};
+        rig.scrubber = lol::config::Scrubber{rig.secrets};
+    }
+    CHECK(
+        rig.page(text, 1, 5)
+            .starts_with(std::format("1: a\n2: key = {0}\n3: {0}\n4: {0} # mine\n5: b\n[", kGone)));
+    CHECK(rig.page(text, 3, 1).starts_with(std::format("3: {}\n[", kGone)));
+}
+
+TEST_CASE("read: a key over the breaks of long lines, and one that a signature follows",
+          "[tools][read]") {
+    KeyRig rig(GENERATE(0UZ, kMapped));
+    CAPTURE(rig.padding);
+    // Lines whose shown part ends before the key begins, inside it, and behind it.
+    for (const std::size_t before : {10UZ, 1990UZ, 2500UZ, 40'000UZ}) {
+        for (const std::size_t behind : {10UZ, 1990UZ, 40'000UZ}) {
+            CAPTURE(before, behind);
+            const auto text = std::format(
+                "{}{}{}\nnext\n", std::string(before, '.'), kThreeLines, std::string(behind, '.'));
+            for (const std::int64_t offset : {1, 2, 3}) {
+                const auto shown = rig.page(text, offset, 4);
+                CHECK_FALSE(shown.contains("1111"));
+                CHECK_FALSE(shown.contains("2222"));
+                CHECK_FALSE(shown.contains("3333"));
+                CHECK(shown.contains("\n4: next"));
+                CHECK(shown.contains("[line cut at ") ==
+                      ((offset == 1 && before >= 1990) || behind >= 1990));
+            }
+        }
+    }
+    // A key that ends in the name of a parameter leaves its value to nobody.
+    rig.secrets = {"alpha-1111\nbravo-2222&X-Amz-Sig"};
+    rig.scrubber = lol::config::Scrubber{rig.secrets};
+    const auto url = std::format("x{}nature={} y\n", rig.secrets.front(), std::string(64, 'a'));
+    CHECK(rig.page(url, 2, 1).starts_with(std::format("2: {0}nature={0} y", kGone)));
+}
+
+TEST_CASE("read: a file whose page lacks a key counts as read for edits, not for a write",
+          "[tools][read][write]") {
+    // Or the model writes the page back as it has it, and the user's key is gone.
+    KeyRig rig(GENERATE(0UZ, kMapped));
+    const auto text =
+        std::format("a = 1\nkey = \"{}\"\nb = 2\n{}", kThreeLines, std::string(rig.padding, '\n'));
+    const auto path = put(rig.h.dir, "f.txt", text);
+    const auto write = [&](std::string_view key) {
+        const auto r =
+            rig.h.call(lol::tools::write_tool(),
+                       {{"path", "f.txt"}, {"content", std::format("a = 1\nkey = \"{}\"\n", key)}});
+        INFO(r.content);
+        CHECK(r.is_error);
+        CHECK(has(r.content, "change the other lines with edit"));
+        CHECK_FALSE(has(r.content, "write again")); // that one would be refused as well
+        CHECK_FALSE(has(r.content, "read the rest first"));
+    };
+    const auto on_disk = [&] {
+        std::ifstream f(path, std::ios::binary);
+        return std::string{std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>()};
+    };
+    (void)read(rig.h, "f.txt");
+    for (int i = 0; i < 2; ++i) {
+        write(kGone);
+        write("<your key>");              // a mark of the model's own
+        (void)read(rig.h, "f.txt", 5, 1); // a page without the key makes up for nothing
+    }
+    CHECK(on_disk() == text);
+    boost::json::object edit{{"path", "f.txt"},
+                             {"edits", boost::json::array{{{"old", "b = 2"}, {"new", "b = 3"}}}}};
+    const auto edited = rig.h.call(lol::tools::edit_tool(), std::move(edit));
+    INFO(edited.content);
+    CHECK_FALSE(edited.is_error);
+    CHECK(on_disk().contains(kThreeLines));
+    CHECK(on_disk().contains("b = 3"));
+}
+
+TEST_CASE("read: looking for keys costs no more in a bigger file", "[tools][read]") {
+    ToolHarness h;
+    std::string lines;
+    for (int i = 0; i < 100'000; ++i) {
+        lines += "a line without a key\n";
+    }
+    const auto cost = [&](std::string_view name, std::uint64_t size) {
+        std::ofstream(h.dir / name) << lines;
+        std::filesystem::resize_file(h.dir / name, size); // a hole behind them: no disk used
+        (void)read(h, name, 1, 10);                       // builds the index of its lines
+        auto best = std::chrono::nanoseconds::max();
+        for (int i = 0; i < 5; ++i) {
+            const auto start = lol::test::ThreadCpuClock::now();
+            CHECK(has(read(h, name, 1, 10).content, "10: a line without a key\n"));
+            best = std::min(best, lol::test::ThreadCpuClock::now() - start);
+        }
+        return best;
+    };
+    const auto small = cost("small.log", 3UZ * 1024 * 1024);
+    const auto big = cost("big.log", 600UZ * 1024 * 1024);
+    CAPTURE(small, big);
+    CHECK(big < 4 * small + std::chrono::milliseconds(5)); // all of it: 80 ms at the least
 }

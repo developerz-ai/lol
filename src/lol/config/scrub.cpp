@@ -563,7 +563,11 @@ std::string Scrubber::scrub(std::string_view text, char before) const {
 }
 
 std::string Scrubber::scrub_bodies(std::string_view text) const {
-    return without(text, search(text, '\0', Unclosed::by_body));
+    return without(text, find_bodies(text));
+}
+
+Scrubber::Found Scrubber::find_bodies(std::string_view text) const {
+    return search(text, '\0', Unclosed::by_body);
 }
 
 std::string Scrubber::without(std::string_view text, const Found& found) {
@@ -679,6 +683,10 @@ std::string_view last_bytes(std::string_view text, std::size_t max, const Scrubb
 
 std::string scrubbed(std::string_view text, const Scrubber* known) {
     return known_or_shapes(known).scrub_bodies(text);
+}
+
+std::vector<Scrubber::Span> secrets_in(std::string_view text, const Scrubber* known) {
+    return known_or_shapes(known).find_bodies(text).spans;
 }
 
 namespace {

@@ -16,6 +16,10 @@ namespace lol::config {
 class Scrubber;
 } // namespace lol::config
 
+namespace lol::tools {
+class MappedFile;
+} // namespace lol::tools
+
 namespace lol::tools::edit {
 
 // A byte range [begin, end) of the text that was searched. Always a literal slice of it.
@@ -156,6 +160,16 @@ private:
 // The paths a write to `p` touches: `p`, plus where its symlinks lead when that differs. Every
 // one must pass the ownership check (files_owned).
 [[nodiscard]] std::vector<std::filesystem::path> write_targets(const std::filesystem::path& p);
+
+// The mark of the scrubber (config::kRedacted, config::kHeaderNamed) in a model's `text` that
+// stands for a key of `file`: it has no such mark itself, and the scrubber (`known`; null: the key
+// shapes alone) would take something out of it. `read` shows a mark for a key over several lines,
+// and a history restored from lol.db for any, and for all that follows a private key's header.
+// Empty: none.
+[[nodiscard]] std::string_view
+key_mark(std::string_view text, std::string_view file, const config::Scrubber* known);
+[[nodiscard]] std::expected<std::string_view, std::string>
+key_mark(std::string_view text, const MappedFile& file, const config::Scrubber* known);
 
 // Lines like `// ... rest of code` or `# ... existing code ...`: an omission the model left in
 // place of real content. Returns the first such line (1-based), or 0.

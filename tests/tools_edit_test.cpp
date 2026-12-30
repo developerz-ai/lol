@@ -1,4 +1,6 @@
+#include "lol/config/scrub.hpp"
 #include "lol/tools/builtin.hpp"
+#include "lol/tools/fs.hpp"
 
 #include "support/platform.hpp"
 #include "support/tools_fakes.hpp"
@@ -9,6 +11,7 @@
 #include <boost/asio/use_future.hpp>
 #include <boost/json.hpp>
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 
 #include <chrono>
 #include <format>
@@ -159,6 +162,179 @@ TEST_CASE("edit: a file over 5 MiB takes exact matches through the mapping", "[t
     REQUIRE_FALSE(r.is_error);
     CHECK(r.content == "ok: 459999 edits, +459999 −459999");
     CHECK(h.agent.files.check_fresh(p).has_value());
+}
+
+namespace {
+
+// A key of three lines, as `read` never shows it, in a file of this size.
+constexpr std::string_view kKeyLines = "alpha-1111-alpha\nbravo-2222-bravo\ncharlie-3333-charlie";
+
+std::string with_key(std::size_t padding) {
+    return std::format(
+        "port = 1\nkey = \"{}\"\nhost = 2\n{}", kKeyLines, std::string(padding, '\n'));
+}
+
+constexpr std::size_t kOverMemory = lol::tools::kInMemoryEditBytes + 1;
+
+} // namespace
+
+TEST_CASE("edit: an old with a mark of the scrubber says so and shows no line of the key",
+          "[tools][edit]") {
+    // Failure first: of marked lines alone it said to read the file again, which shows the mark
+    // again; with others beside them it printed the lines of the key.
+    const std::string mark(GENERATE(lol::config::kRedacted, lol::config::kHeaderNamed));
+    const auto padding = GENERATE(0UZ, kOverMemory);
+    const bool seen = GENERATE(true, false);
+    CAPTURE(mark, padding, seen);
+    ToolHarness h;
+    const lol::config::Scrubber known{std::vector{std::string(kKeyLines)}};
+    h.services.scrubber = [&known] { return &known; };
+    const auto text = with_key(padding);
+    const auto p = put(h.dir, "a.toml", text);
+    if (seen) {
+        read_it(h, p);
+    }
+    for (const auto& old : {mark,
+                            mark + "\n" + mark,
+                            std::format("port = 1\nkey = \"{0}\n{0}\n{0}\"\nhost = 2", mark),
+                            std::format("3: {0}\n4: {0}\"\n5: host = 2", mark)}) {
+        CAPTURE(old);
+        auto args = one_edit(p, old, "x");
+        // The call is refused as a whole, as for any miss.
+        args.at("edits").as_array().push_back(
+            json::object{{"old", "host = 2"}, {"new", "host = 3"}});
+        const auto r = h.call(lol::tools::edit_tool(), args);
+        INFO(r.content);
+        CHECK(r.is_error);
+        CHECK(
+            has(r.content,
+                "edit 1: " + mark +
+                    " in old stands for a key that is in the file: leave those lines out of old"));
+        CHECK_FALSE(has(r.content, "read the file again"));
+        CHECK_FALSE(has(r.content, "1111"));
+        CHECK_FALSE(has(r.content, "2222"));
+        CHECK_FALSE(has(r.content, "3333"));
+        CHECK(slurp(h.dir, "a.toml") == text);
+    }
+    // The other lines can be changed, and what stands beside the key.
+    CHECK_FALSE(h.call(lol::tools::edit_tool(), one_edit(p, "host = 2", "host = 3")).is_error);
+    CHECK_FALSE(h.call(lol::tools::edit_tool(), one_edit(p, "key = \"", "token = \"")).is_error);
+    CHECK(slurp(h.dir, "a.toml")
+              .starts_with(std::format("port = 1\ntoken = \"{}\"\nhost = 3\n", kKeyLines)));
+}
+
+TEST_CASE("edit: a mark of the scrubber never takes the place of a key", "[tools][edit]") {
+    // Failure first: `KEY=.*` to the mark, over a glob, and every key in it was gone.
+    const std::string mark(GENERATE(lol::config::kRedacted, lol::config::kHeaderNamed));
+    const auto padding = GENERATE(0UZ, kOverMemory);
+    CAPTURE(mark, padding);
+    ToolHarness h;
+    const lol::config::Scrubber known{std::vector<std::string>{"the-users-own"}};
+    h.services.scrubber = [&known] { return &known; };
+    const auto text = "PORT=1\nKEY=the-users-own\n" + std::string(padding, '\n');
+    const auto p = put(h.dir, "a.env", text);
+    const auto about = "KEY=x\nwhat lol writes: " + mark + "\n" + std::string(padding, '\n');
+    put(h.dir, "about.env", about);
+    const auto refused = [&](json::object args, std::string_view where) {
+        for (const bool dry : {true, false}) {
+            args["dry_run"] = dry;
+            const auto r = h.call(lol::tools::edit_tool(), args);
+            INFO(r.content);
+            CHECK(r.is_error);
+            CHECK(has(r.content, where));
+            CHECK(has(r.content, mark + " in new stands for a key"));
+            CHECK(slurp(h.dir, "a.env") == text);
+            CHECK(slurp(h.dir, "about.env") == about); // all of the call or nothing
+        }
+    };
+    for (const bool seen : {false, true}) {
+        CAPTURE(seen);
+        if (seen) {
+            read_it(h, p);
+        }
+        refused(one_edit(p, "KEY=the-users-own", "KEY=" + mark), "edit 1: ");
+    }
+    const auto each = [&](std::string_view paths, std::string_view old, bool regex) {
+        return json::object{
+            {"paths", paths},
+            {"edits",
+             json::array{json::object{{"old", old}, {"new", "KEY=" + mark}, {"regex", regex}}}}};
+    };
+    refused(each("*.env", "KEY=the-users-own", false), "a.env: ");
+    if (padding == 0) { // a regex reaches no bigger file
+        refused(each("*.env", "KEY=.*", true), "a.env: ");
+        auto one = each("", "KEY=.*", true);
+        one.erase("paths");
+        one["path"] = p.string();
+        refused(one, "a.env: ");
+    }
+    // A file that has the mark already is about it, and one without a match is no reason.
+    const auto meant = h.call(lol::tools::edit_tool(), each("*.env", "KEY=x", false));
+    INFO(meant.content);
+    CHECK_FALSE(meant.is_error);
+    CHECK(slurp(h.dir, "about.env").starts_with("KEY=" + mark + "\n"));
+    CHECK(slurp(h.dir, "a.env") == text);
+    CHECK_FALSE(
+        h.call(lol::tools::edit_tool(), one_edit(h.dir / "about.env", "what", mark)).is_error);
+}
+
+TEST_CASE("edit: the marks of the scrubber go into a file without a key", "[tools][edit]") {
+    // Failure first: the first `«redacted»` of a page about it was refused, whatever the tool.
+    const std::string mark(GENERATE(lol::config::kRedacted, lol::config::kHeaderNamed));
+    const auto padding = GENERATE(0UZ, kOverMemory);
+    CAPTURE(mark, padding);
+    ToolHarness h;
+    const lol::config::Scrubber known{std::vector<std::string>{"the-users-own"}};
+    h.services.scrubber = [&known] { return &known; };
+    const auto text = "# Keys\nlol takes KEY=x out.\n" + std::string(padding, '\n');
+    const auto p = put(h.dir, "a.md", text);
+    read_it(h, p);
+    // An `old` with the mark is only not there, and the file is no secret.
+    const auto missed = h.call(lol::tools::edit_tool(),
+                               one_edit(p, "lol takes KEY=x out.\nand " + mark, "nothing"));
+    INFO(missed.content);
+    CHECK(missed.is_error);
+    CHECK_FALSE(has(missed.content, "stands for a key"));
+    CHECK(has(missed.content, "2: lol takes KEY=x out."));
+
+    CHECK_FALSE(h.call(lol::tools::edit_tool(), one_edit(p, "KEY=x", "KEY=" + mark)).is_error);
+    CHECK(slurp(h.dir, "a.md").starts_with("# Keys\nlol takes KEY=" + mark + " out.\n"));
+    const auto all = [&](std::string_view old, bool regex) {
+        put(h.dir, "a.md", text);
+        const auto r =
+            h.call(lol::tools::edit_tool(),
+                   json::object{
+                       {"paths", "*.md"},
+                       {"edits",
+                        json::array{json::object{{"old", old}, {"new", mark}, {"regex", regex}}}}});
+        INFO(r.content);
+        CHECK_FALSE(r.is_error);
+        CHECK(slurp(h.dir, "a.md").starts_with("# Keys\nlol takes " + mark + " out.\n"));
+    };
+    all("KEY=x", false);
+    if (padding == 0) {
+        all("KEY=.", true);
+    }
+}
+
+TEST_CASE("edit: a key anywhere in a big file keeps the marks out", "[tools][edit]") {
+    // It is looked for in windows: over the end of one, and in the last one.
+    constexpr std::size_t kMiB = 1024UZ * 1024;
+    ToolHarness h;
+    const lol::config::Scrubber known{std::vector<std::string>{"the-users-own"}};
+    h.services.scrubber = [&known] { return &known; };
+    for (const std::size_t at : {1 * kMiB, 4 * kMiB - 6, 4 * kMiB, 6 * kMiB, 8 * kMiB - 1}) {
+        CAPTURE(at);
+        std::string text = "about: x\n" + std::string(9 * kMiB, '\n');
+        text.replace(at, 13, "the-users-own");
+        const auto p = put(h.dir, "a.log", text);
+        const auto r =
+            h.call(lol::tools::edit_tool(),
+                   one_edit(p, "about: x", "about: " + std::string(lol::config::kRedacted)));
+        CHECK(r.is_error);
+        CHECK(has(r.content, "in new stands for a key"));
+        CHECK(slurp(h.dir, "a.log") == text);
+    }
 }
 
 TEST_CASE("edit paths: a codemod across more files than may be open, in one call",

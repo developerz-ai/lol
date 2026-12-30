@@ -192,6 +192,13 @@ std::string no_op(std::size_t n) {
     return std::format("edit {} changes nothing (old and new are identical): skipped", n);
 }
 
+// Why no edit writes a mark of the scrubber into a file with a key (edit::key_mark).
+std::string mark_in_new(std::string_view mark) {
+    return std::format("{} in new stands for a key, and this edit would put it in the key's place: "
+                       "leave those lines out of old and new",
+                       mark);
+}
+
 constexpr std::string_view kAllNoOps = "every edit has identical old and new: nothing to change";
 constexpr std::string_view kNoByte =
     "no edit changes a byte: the file is as new has it already, or what new leaves out of old is "
@@ -239,6 +246,32 @@ locate(std::string_view text, const Spec& s, std::size_t n, const config::Scrubb
     return out;
 }
 
+// Why edit `n` cannot be made in `file` (its text, or its mapping): a mark of the scrubber in it
+// stands for a key there. No line of the file is quoted, as it may be one of the key's.
+template <class File>
+std::expected<void, std::string>
+without_marks(const Spec& s, std::size_t n, const File& file, const config::Scrubber* keys) {
+    const std::expected<std::string_view, std::string> in_old = edit::key_mark(s.old, file, keys);
+    if (!in_old) {
+        return std::unexpected(in_old.error());
+    }
+    if (!in_old->empty()) {
+        return std::unexpected(std::format("edit {}: {} in old stands for a key that is in the "
+                                           "file: leave those lines out of old",
+                                           n,
+                                           *in_old));
+    }
+    const std::expected<std::string_view, std::string> in_new =
+        edit::key_mark(s.replacement, file, keys);
+    if (!in_new) {
+        return std::unexpected(in_new.error());
+    }
+    if (!in_new->empty()) {
+        return std::unexpected(std::format("edit {}: {}", n, mark_in_new(*in_new)));
+    }
+    return {};
+}
+
 // The spans and replacements of edit `n`. `plan_bytes`: every replacement held so far, one budget
 // per file.
 std::expected<std::vector<Planned>, std::string> plan_one(std::string_view text,
@@ -252,6 +285,9 @@ std::expected<std::vector<Planned>, std::string> plan_one(std::string_view text,
     std::vector<Planned> planned;
     if (s.old.empty()) {
         return std::unexpected(std::format("edit {}: old is empty; use write to create a file", n));
+    }
+    if (auto kept = without_marks(s, n, text, keys); !kept) {
+        return std::unexpected(std::move(kept.error()));
     }
     if (const auto line = edit::omission_placeholder(s.replacement);
         line != 0 && edit::omission_placeholder(s.old) == 0) {
@@ -877,6 +913,9 @@ std::expected<EditDone, std::string> edit_mapped(const EditJob& job) {
             notes += "\n" + no_op(n);
             continue;
         }
+        if (auto kept = without_marks(s, n, file, job.keys); !kept) {
+            return std::unexpected(std::move(kept.error()));
+        }
         const auto& old = owned.emplace_back(edit::with_endings(s.old, big->crlf));
         const auto& with = owned.emplace_back(edit::with_endings(s.replacement, big->crlf));
         std::vector<std::uint64_t> hits;
@@ -1395,6 +1434,7 @@ struct ReplaceJob {
     std::string what; // the glob or the path, as the model wrote it
     std::filesystem::path cwd;
     std::filesystem::path scratch;
+    const config::Scrubber* keys = nullptr; // Services::known()
 };
 
 // One file's part of a replace. The splices point into `owned` and are cut from `source()`.
@@ -1416,12 +1456,39 @@ struct FilePlan {
     }
 };
 
+// Whether the splices put no mark of the scrubber in the place of a key of `file` (its text, or its
+// mapping): each file of a glob is judged by itself, and only where a rule matched.
+template <class File>
+std::expected<void, std::string> keep_keys(const std::filesystem::path& path,
+                                           std::span<const Rule> rules,
+                                           std::span<const Splice> splices,
+                                           const File& file,
+                                           const config::Scrubber* keys) {
+    for (const auto& rule : rules) {
+        if (splices.empty()) {
+            break;
+        }
+        const std::expected<std::string_view, std::string> mark =
+            edit::key_mark(rule.with, file, keys);
+        if (!mark) {
+            return std::unexpected(mark.error());
+        }
+        if (!mark->empty() &&
+            std::ranges::any_of(splices, [&](const Splice& s) { return s.with.contains(*mark); })) {
+            return std::unexpected(
+                std::format("{}: {}; no file was changed", path.string(), mark_in_new(*mark)));
+        }
+    }
+    return {};
+}
+
 // Every match of every rule in one file; `per_rule` counts them across the files. nullopt: the
 // file is gone.
 std::expected<std::optional<FilePlan>, std::string>
 plan_file(const std::filesystem::path& f,
           const std::optional<FileState::Seen>& seen,
           std::span<const Rule> rules,
+          const config::Scrubber* keys,
           std::vector<std::size_t>& per_rule) {
     const auto stamp = stamp_of(f);
     if (!stamp) {
@@ -1454,6 +1521,9 @@ plan_file(const std::filesystem::path& f,
             return std::unexpected(std::format("{}: {}", f.string(), splices.error()));
         }
         p.splices = std::move(*splices);
+        if (auto kept = keep_keys(f, rules, p.splices, std::string_view(p.bytes), keys); !kept) {
+            return std::unexpected(std::move(kept.error()));
+        }
         for (auto& splice : p.splices) {
             splice.begin += start;
             splice.end += start;
@@ -1501,6 +1571,9 @@ plan_file(const std::filesystem::path& f,
                                            in_order.error().second));
     }
     p.splices = std::move(*in_order);
+    if (auto kept = keep_keys(f, rules, p.splices, big->file, keys); !kept) {
+        return std::unexpected(std::move(kept.error()));
+    }
     p.mapped = std::move(big->file);
     return p;
 }
@@ -1556,7 +1629,8 @@ replace_files(PathLocks& locks, const ReplaceJob& job, const std::stop_token& st
             return std::unexpected(std::string("cancelled; no file was changed"));
         }
         const bool writable = f.refused.empty();
-        auto planned = plan_file(f.path, f.seen, job.rules, writable ? per_rule : skipped);
+        auto planned =
+            plan_file(f.path, f.seen, job.rules, job.keys, writable ? per_rule : skipped);
         if (!planned && !writable) { // what stops a write there stops nothing
             left_out.add("left out: " + f.refused);
             continue;
@@ -1665,6 +1739,7 @@ boost::asio::awaitable<ToolResult> run_replace(const Args& args, Ctx& ctx) {
     job.globbed = args.contains("paths");
     job.cwd = ctx.cwd;
     job.scratch = ctx.scratch_dir;
+    job.keys = ctx.services.known();
     auto rules = rules_of(args);
     if (!rules) {
         co_return fail(rules.error());

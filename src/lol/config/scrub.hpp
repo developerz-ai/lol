@@ -125,6 +125,9 @@ public:
     // a part of a longer text, it would reach into what comes behind this one there.
     [[nodiscard]] std::string scrub_bodies(std::string_view text) const;
 
+    // What scrub_bodies() takes out of `text`.
+    [[nodiscard]] Found find_bodies(std::string_view text) const;
+
     // Where to cut `text` instead of at `at`, so that the cut goes through no secret: before the
     // one it would go through, or behind it. Only longest_secret() bytes on either side are read.
     // `more`: `text` is itself the start of a longer one, so a secret may run past its end.
@@ -228,6 +231,8 @@ last_bytes(std::string_view text, std::size_t max, const Scrubber* known);
 // What is handed to another model of a text, or of the part that such a cut left: without the keys
 // in it (Scrubber::scrub_bodies). `known` as above.
 [[nodiscard]] std::string scrubbed(std::string_view text, const Scrubber* known);
+// Where the secrets are that it takes out, by their start.
+[[nodiscard]] std::vector<Scrubber::Span> secrets_in(std::string_view text, const Scrubber* known);
 
 // Scrubs a stream of chunks (SSE text deltas, log lines): holds back just enough tail to catch a
 // secret split across chunks. Once a PEM private key header is seen, the body is dropped until its

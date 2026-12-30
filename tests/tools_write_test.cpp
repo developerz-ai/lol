@@ -1,6 +1,8 @@
+#include "lol/config/scrub.hpp"
 #include "lol/tools/builtin.hpp"
 #include "lol/tools/fs.hpp"
 
+#include "support/fake_key.hpp"
 #include "support/tools_fakes.hpp"
 #include "support/tools_small_fakes.hpp"
 #include <sys/stat.h>
@@ -93,6 +95,60 @@ TEST_CASE("write: a refusal that shows a part of the file does not count as a re
             .is_error);
     CHECK_FALSE(write(h, "a.txt", "meant\n").is_error);
     CHECK(slurp(h.dir, "a.txt") == "meant\n");
+}
+
+TEST_CASE("write: a mark of the scrubber is never written over a key", "[tools][write]") {
+    // Failure first: a history restored from lol.db has the mark where a key was, and the user's
+    // key was gone once a model wrote such a text back, even one it had never read here.
+    const std::string mark(GENERATE(lol::config::kRedacted, lol::config::kHeaderNamed));
+    CAPTURE(mark);
+    ToolHarness h;
+    const auto theirs = std::format("PORT=1\nKEY={}\n", lol::test::kFakeKey);
+    for (const auto* name : {"committed.env", "never.env", "read.env"}) {
+        put(h.dir, name, theirs);
+    }
+    git(h, "init -q && git add committed.env");
+    git(h, "-c user.name=t -c user.email=t@example.com commit -qm base");
+    h.services.scrubber = lol::test::fake_keys; // not before: a known key is not committed
+    read_it(h, "read.env");
+    const auto text = std::format("PORT=2\nKEY={}\n", mark);
+    for (const auto* name : {"committed.env", "never.env", "read.env"}) {
+        for (int i = 0; i < 2; ++i) { // the second try fares no better
+            CAPTURE(name, i);
+            const auto r = write(h, name, text);
+            CHECK(r.is_error);
+            CHECK(has(r.content, mark));
+            CHECK(has(r.content, "change the other lines with edit"));
+            CHECK(slurp(h.dir, name) == theirs);
+        }
+    }
+    // With the key in it, it is a write as any other.
+    CHECK_FALSE(write(h, "read.env", "PORT=2\n" + theirs.substr(7)).is_error);
+
+    // A source that names the header of a private key has no key, but lol.db has the mark from
+    // there to the end of the text: a write from that history would lose all of it.
+    const auto source =
+        std::format("if (has(\"{}\")) {{\n    parse();\n}}\n", lol::test::kPemBegin);
+    put(h.dir, "parse.cpp", source);
+    read_it(h, "parse.cpp");
+    CHECK(write(h, "parse.cpp", "if (has(\"" + mark).is_error);
+    CHECK(slurp(h.dir, "parse.cpp") == source);
+
+    // A text about the marks, in a file without a key: failure first, it was refused there.
+    put(h.dir, "keys.md", "What lol does with keys.\n");
+    read_it(h, "keys.md");
+    CHECK_FALSE(write(h, "keys.md", "What lol writes: " + mark + "\n").is_error);
+    CHECK(slurp(h.dir, "keys.md") == "What lol writes: " + mark + "\n");
+
+    // And a new file, an empty one, and one that has them already.
+    CHECK_FALSE(write(h, "new.md", text).is_error);
+    put(h.dir, "empty.md", "");
+    read_it(h, "empty.md");
+    CHECK_FALSE(write(h, "empty.md", text).is_error);
+    put(h.dir, "about.md", "What lol writes: " + mark + "\n");
+    read_it(h, "about.md");
+    CHECK_FALSE(write(h, "about.md", "Now: " + mark + "\n").is_error);
+    CHECK(slurp(h.dir, "about.md") == "Now: " + mark + "\n");
 }
 
 TEST_CASE("write: a refusal that cannot show the file does not count as a read", "[tools][write]") {
