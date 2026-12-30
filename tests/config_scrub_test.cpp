@@ -1004,9 +1004,12 @@ TEST_CASE("scrub: a private key in the strings of a source is known, however the
         {"\"", "\\", ""},                    // a shell
         {"R\"pem(", "", "//", "", ")pem\""}, // the raw strings of C++, whose end has a name
         {"u8R\"(", "", "/*", " */", ")\""},
-        {"r#\"", ",", "//", "", "\"#"}, // of Rust
-        {"#\"", "+", "//", "", "\"#"},  // of Swift
-        {"R\"", "", "#", "", "\""},     // of Python, and its long ones
+        {"LR\"x\"y(", "\"\\n\"", "//", "", ")x\"y\""}, // which may have a quote in it
+        {"r#\"", ",", "//", "", "\"#"},                // of Rust
+        {"#\"", "+", "//", "", "\"#"},                 // of Swift
+        {"R\"0123456789abcdef(", "", "//", "", ")0123456789abcdef\""}, // the longest name
+        {"R\"", "+s(\"\")+", "#", "", "\""}, // of Python, which looks like C++'s: R"MC4C"+s(
+        {"R\"", "", "#", "", "\""},          // of Python, and its long ones
         {"rb\"\"\"", "+", "#", "", "\"\"\""},
         {"@\"", "+", "//", "", "\""}, // of C#
     }));
@@ -1040,6 +1043,9 @@ TEST_CASE("scrub: a private key in the strings of a source is known, however the
                             text += between + key.letters.substr(at, width);
                         }
                         text += between + key.end() + end;
+                        if (text.size() > lol::config::kLongestSecret) {
+                            continue; // further apart than a key is long
+                        }
                         CAPTURE(key.kind, width, text);
                         CHECK(lol::config::scrubbed(text, nullptr) ==
                               "k = " + language.quote + r() + end);
@@ -1084,6 +1090,13 @@ TEST_CASE("scrub: the strings of a source that has a private key may stand in ot
         CHECK(
             lol::config::scrubbed("k = '" + key.begin() + "' + " + numbered + "'" + key.end() + "'",
                                   nullptr) == "k = '" + r() + "'");
+        // Raw strings of C++, each with a name of its own, a part of the key beside the header.
+        std::string raw = "R\"M\"C(" + key.begin() + "\n" + key.letters.substr(0, 4) + ")M\"C\"";
+        for (std::size_t at = 4, n = 0; at < key.letters.size(); at += 4, ++n) {
+            raw += std::format("\nuR\"{0}\"MI({1}\n){0}\"MI\"", n, key.letters.substr(at, 4));
+        }
+        CHECK(lol::config::scrubbed(raw + " R\"\"(" + key.end() + ")\"\"", nullptr) ==
+              "R\"M\"C(" + r() + ")\"\"");
         // The header is in a comment, or all of the source is one.
         CHECK(lol::config::scrubbed("# " + key.begin() + "\nk = (" + lines(key, "'", "' # it's\n") +
                                         ")\n# " + key.end(),

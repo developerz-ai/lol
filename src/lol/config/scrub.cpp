@@ -461,23 +461,67 @@ std::size_t comment_end(std::string_view text, std::size_t at, const Comments& c
 
 constexpr std::string_view kQuotes = "\"'`"; // each opens a string and closes that one
 
+// What may be the name of a raw string of C++ at `at`, R"name(…)name", up to the sign that is in
+// none, and one letter more than a name can have.
+std::string_view raw_name(std::string_view text, std::size_t at) {
+    constexpr std::size_t kMost = 16;
+    const auto name = text.substr(at, kMost + 1);
+    return name.substr(0, name.find_first_of(" \t\r\n()\\"));
+}
+
+// A source with its raw strings of C++ as plain ones: a quote for each opener and for its own
+// closer. The first string may start in front of the text, and the last one end behind it.
+std::string without_raw(std::string_view text) {
+    std::string out;
+    std::size_t done = 0; // of `text`
+    auto close = text.find(')');
+    const auto last_quote = text.rfind('"');
+    for (auto at = text.find("R\""); at != std::string_view::npos;
+         at = text.find("R\"", std::max(done, at + 2))) {
+        const auto name = raw_name(text, at + 2);
+        const auto inside = at + 2 + name.size() + 1;
+        if (inside > text.size() || text[inside - 1] != '(') {
+            continue;
+        }
+        const auto closer = std::string(name) + '"';
+        close = close < inside ? text.find(')', inside) : close;
+        const bool closed =
+            close != std::string_view::npos && text.substr(close + 1).starts_with(closer);
+        if (!closed && last_quote >= inside) {
+            continue; // a raw string of Python
+        }
+        const auto front = text.substr(0, at);
+        const auto first = done == 0 ? front.find(')') : std::string_view::npos;
+        if (first != std::string_view::npos) {
+            // The closer of the one that the header stands in, with whatever name. A quote too many
+            // does no harm, as the text is tried from outside of a string, too.
+            const auto size = raw_name(front, first + 1).rfind('"');
+            if (size != std::string_view::npos) {
+                out.append(text.substr(0, first)).append("\"");
+                done = first + 1 + size + 1;
+            }
+        }
+        out.append(text.substr(done, at - done)).append("\"");
+        done = inside;
+        if (closed) {
+            out.append(text.substr(done, close - done)).append("\"");
+            done = close + 1 + closer.size();
+        }
+    }
+    return out.append(text.substr(done));
+}
+
 // The letters of a key that stand in the strings of a source. What joins those is outside of them:
-// a `+`, a comma, a call, blanks, a comment. `open`: what ends the string that the text starts in,
-// a quote or the `)` of a raw one of C++, R"pem(…)pem"; 0: it starts in none. Empty: they have no
-// key.
+// a `+`, a comma, a call, blanks, a comment. `open`: the quote of the string that the text starts
+// in, 0: it starts in none. Empty: the strings have no key.
 std::string in_strings(std::string_view text, char open, const Comments& comments) {
     std::string out;
     for (std::size_t i = 0; i < text.size();) {
-        if (open == '\0' && text.substr(i).starts_with("R\"")) {
-            const auto name_end = std::min(text.find_first_of("(\"", i + 2), text.size() - 1);
-            open = text[name_end] == '(' ? ')' : '"'; // or a raw one of Python
-            i = open == ')' ? name_end + 1 : i + 2;
-        } else if (open == '\0') {
+        if (open == '\0') {
             const auto next = comment_end(text, i, comments);
             open = next == i && kQuotes.contains(text[i]) ? text[i] : '\0';
             i = std::max(next, i + 1);
         } else if (text[i] == open) {
-            i = open == ')' ? std::min(text.find('"', i), text.size() - 1) : i;
             open = '\0';
             ++i;
         } else {
@@ -502,9 +546,10 @@ bool holds_key_in_strings(std::string_view text) {
     if (text.find_first_of(kQuotes) == std::string_view::npos) {
         return false; // most texts, at a tenth of the time
     }
-    return std::ranges::any_of(kComments, [text](const Comments& comments) {
-        return std::ranges::any_of(std::string_view("\"'`)\0", 5), [&](char open) {
-            return is_whole_key({in_strings(text, open, comments)});
+    const auto source = without_raw(text);
+    return std::ranges::any_of(kComments, [&source](const Comments& comments) {
+        return std::ranges::any_of(std::string_view("\"'`\0", 4), [&](char open) {
+            return is_whole_key({in_strings(source, open, comments)});
         });
     });
 }
