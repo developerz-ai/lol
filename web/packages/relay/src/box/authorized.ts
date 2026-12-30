@@ -50,9 +50,9 @@ export const distrust = async (
 ): Promise<void> => {
   const ran =
     now === null
-      ? await line.run(keysScript, { args: ['distrust', publicKey, ''] })
+      ? await line.last(keysScript, ['distrust', publicKey, ''])
       : await replaced(line, publicKey, now);
-  if (ran.code === 0) return;
+  if (ran === null || ran.code === 0) return;
   if (ran.code === 7) {
     throw refuse('no_new_key', 'Your new key is not on this server, so the old one stays there.');
   }

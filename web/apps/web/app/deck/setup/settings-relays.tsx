@@ -1,7 +1,7 @@
 // The relays one is on, and the servers behind each.
 
 import type { JSX } from '@solidjs/web';
-import type { Box } from '@web/protocol';
+import type { Box, KeptKeys } from '@web/protocol';
 import { createMemo, createSignal, For, Show } from 'solid-js';
 import { EditBox } from '../box/edit-box';
 import { useNav } from '../nav/nav';
@@ -16,6 +16,8 @@ import { useDeck } from '../store/context';
 import type { RelayLink, RelayState } from '../store/types';
 import form from './form.module.scss';
 import { hostOf } from './join';
+import { publicKeyLine } from './key-command';
+import { KeyLine } from './key-line';
 import { RelayForm, wantsPassword } from './relay-form';
 import { addressOf } from './servers';
 import styles from './settings.module.scss';
@@ -26,11 +28,14 @@ export function RelaySettings(): JSX.Element {
   const t = useT();
   const deck = useDeck();
   const [adding, setAdding] = createSignal(false);
+  /** Of a relay that is off the list by now. */
+  const [kept, setKept] = createSignal<readonly KeptKeys[]>([]);
+  const names = (): string => new Intl.ListFormat(t.locale).format(kept().map(({ name }) => name));
   const open = (): boolean => adding() || deck.relays().length === 0;
   return (
     <>
       <For each={deck.relays()} keyed={(relay) => relay.id}>
-        {(relay) => <Relay relay={relay()} />}
+        {(relay) => <Relay relay={relay()} onKept={setKept} />}
       </For>
       <section class={styles.group}>
         <Show
@@ -46,11 +51,22 @@ export function RelaySettings(): JSX.Element {
           <RelayForm onJoined={() => setAdding(false)} />
         </Show>
       </section>
+      <Show when={kept().length > 0}>
+        <Sheet title={t('setup.relay.keptTitle')} onClose={() => setKept([])}>
+          <p class={form.words}>{t('setup.relay.kept', { names: names() })}</p>
+          <For each={[...new Set(kept().flatMap(({ keys }) => keys))]}>
+            {(key) => <KeyLine line={publicKeyLine(key)} />}
+          </For>
+        </Sheet>
+      </Show>
     </>
   );
 }
 
-function Relay(props: { readonly relay: RelayLink }): JSX.Element {
+function Relay(props: {
+  readonly relay: RelayLink;
+  readonly onKept: (servers: readonly KeptKeys[]) => void;
+}): JSX.Element {
   const t = useT();
   const deck = useDeck();
   const nav = useNav();
@@ -113,7 +129,7 @@ function Relay(props: { readonly relay: RelayLink }): JSX.Element {
         <Confirm
           title={t('setup.relay.leaveTitle', { name: props.relay.name })}
           action={t('setup.relay.leave')}
-          onConfirm={() => deck.leave(props.relay.id)}
+          onConfirm={() => deck.leave(props.relay.id, props.onKept)}
           onClose={() => setOver(undefined)}
         >
           {online() ? t('setup.relay.leaveWords') : t('setup.relay.leaveUnheard')}

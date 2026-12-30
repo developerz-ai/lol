@@ -1,5 +1,5 @@
 // The relay's one port: the WebSocket, uploads, health, and a page that says what this is.
-import type { Millis, RelayInfo } from '@web/protocol';
+import type { KeptKeys, Millis, RelayInfo } from '@web/protocol';
 import { UPLOAD_PART_BYTES } from '@web/protocol';
 import type { Ssh } from './box/port';
 import { Brake } from './brake';
@@ -7,7 +7,7 @@ import { CLOSE_LEFT, Connection, type ConnectionParts } from './connection';
 import { openConsole } from './console';
 import { Member, type MemberParts } from './member';
 import type { Notifier } from './notify';
-import { FULL } from './page';
+import { FULL, type Page } from './page';
 import { problemIn, refuse } from './problem';
 import type { Fetch } from './providers/models';
 import { type Dial, networkOf } from './reach';
@@ -110,10 +110,10 @@ export const startRelay = (options: RelayOptions): Relay => {
   const memberOf = (uid: string) => (invited.has(uid) ? undefined : members.get(uid));
 
   /** For good: the rows are deleted already. */
-  const end = async (member: Member, reason: string): Promise<void> => {
+  const end = (member: Member, reason: string, asks?: Page): Promise<readonly KeptKeys[]> => {
     members.delete(member.me.uid);
     invited.delete(member.me.uid);
-    await member.leave(CLOSE_LEFT, reason);
+    return member.leave(CLOSE_LEFT, reason, asks);
   };
 
   const parts: ConnectionParts = {
@@ -146,10 +146,10 @@ export const startRelay = (options: RelayOptions): Relay => {
       store.rename(me);
       member.me = me;
     },
-    async leave(member) {
+    leave(member, page) {
       store.leave(member.me.uid);
       log(`${member.me.login} left`);
-      await end(member, 'left');
+      return end(member, 'left', page);
     },
     noise(address) {
       noise.wrong([address]);

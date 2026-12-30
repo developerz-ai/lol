@@ -116,9 +116,11 @@ export const fakeRelays = (parts: {
         return linkOf(id) as RelayLink;
       },
       rename: async (id, name) => set(id, { name }),
-      leave: async (id) => {
+      leave: async (id, kept) => {
+        const { keeps } = find(id) ?? {};
         setRelays((all) => all.filter((relay) => relay.id !== id));
         parts.setBoxes((all) => all.filter((each) => idOf(each.id) !== id));
+        if (keeps !== undefined) kept(keeps);
       },
     },
     answers: {

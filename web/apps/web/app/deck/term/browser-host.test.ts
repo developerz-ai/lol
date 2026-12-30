@@ -9,6 +9,8 @@ const NAMES = [
   'open',
   'addEventListener',
   'removeEventListener',
+  'requestAnimationFrame',
+  'cancelAnimationFrame',
 ] as const;
 
 let own: Map<string, PropertyDescriptor | undefined>;
@@ -18,6 +20,9 @@ let system: EventTarget & { matches: boolean };
 let watching: { run: () => void; watched: boolean }[];
 let opened: unknown[][];
 const colours: Record<string, string> = {};
+/** What waits for the next frame; at most one does. */
+let booked: Map<number, (at: number) => void>;
+let still: boolean;
 
 beforeEach(() => {
   own = new Map(NAMES.map((name) => [name, Object.getOwnPropertyDescriptor(globalThis, name)]));
@@ -26,9 +31,12 @@ beforeEach(() => {
   system = Object.assign(new EventTarget(), { matches: true });
   watching = [];
   opened = [];
+  booked = new Map();
+  still = false;
+  let frame = 0;
   const fakes: Record<(typeof NAMES)[number], unknown> = {
     document: page,
-    matchMedia: () => system,
+    matchMedia: (query: string) => (query.includes('reduced-motion') ? { matches: still } : system),
     getComputedStyle: () => ({ getPropertyValue: (name: string) => colours[name] ?? '' }),
     MutationObserver: class {
       readonly #entry;
@@ -46,6 +54,12 @@ beforeEach(() => {
     open: (...given: unknown[]) => void opened.push(given),
     addEventListener: win.addEventListener.bind(win),
     removeEventListener: win.removeEventListener.bind(win),
+    requestAnimationFrame: (run: (at: number) => void) => {
+      frame += 1;
+      booked.set(frame, run);
+      return frame;
+    },
+    cancelAnimationFrame: (id: number) => booked.delete(id),
   };
   for (const name of NAMES) {
     Object.defineProperty(globalThis, name, { value: fakes[name], configurable: true });
@@ -99,6 +113,32 @@ test('its clock goes on, also while `Date` is set by somebody', async () => {
   const before = now();
   await Bun.sleep(5);
   expect(now()).toBeGreaterThan(before);
+});
+
+const draw = (at: number): void => {
+  const all = [...booked.values()];
+  booked.clear();
+  for (const run of all) run(at);
+};
+
+test('a scroll that runs out hears how long each frame took, until it is told to stop', () => {
+  const heard: number[] = [];
+  const stop = browserHost({} as HTMLElement, ACTS).frames((ms) => {
+    heard.push(ms);
+    if (heard.length === 4) stop();
+  });
+  for (const at of [1000, 1016, 1033]) draw(at);
+  // The page was not seen for a minute: it does not jump by that much.
+  draw(61_033);
+  expect(heard).toEqual([0, 16, 17, 100]);
+  expect(booked.size).toBe(0);
+});
+
+test('who wants less motion gets none of it', () => {
+  still = true;
+  const stop = browserHost({} as HTMLElement, ACTS).frames(() => expect.unreachable());
+  expect(booked.size).toBe(0);
+  stop();
 });
 
 test('light and dark are told whoever turns them, until nobody listens', () => {

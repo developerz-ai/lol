@@ -127,10 +127,12 @@
   "relay": {
     "add": "Add relay",
     "is": "The one part that is yours to run: a small program that keeps your keys and reaches your servers. This site never sees either.",
+    "kept": "The relay could not take its key off {names}. Take this out of ~/.ssh/authorized_keys there:",
+    "keptTitle": "A key is left",
     "leave": "Leave relay",
     "leaveTitle": "Leave {name}?",
     "leaveUnheard": "It does not answer now, so it only goes off this list: your servers, your providers and your key stay stored there. Wait until it is connected to have them deleted.",
-    "leaveWords": "It deletes your servers, your providers and your key there. The servers keep their files, and tasks that run go on without you.",
+    "leaveWords": "It deletes your servers, your providers and your key there, and takes its key off your servers. The servers keep their files, and tasks that run go on without you.",
     "link": "Link of the relay",
     "linkExample": "https://lol.developerz.ai/deck#/join/…",
     "linkHint": "Or its address: then you are asked for its password.",

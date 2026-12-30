@@ -298,6 +298,32 @@ describeStage(
           .map(({ id }) => id),
       ).toEqual(['new']);
       expect(it.stage().deck.boxIds()).toEqual([]);
+      expect(it.text('dialog')).toBe('');
+    });
+
+    test('a relay that could not take its key off some servers: which, and the line to take out', async () => {
+      await go('relays');
+      const line = (body: string) => `ssh-ed25519 ${body} lol`;
+      const [relay] = it.stage().deck.relays();
+      it.stage().setRelay(relay?.id ?? '', {
+        keeps: [
+          { name: 'box-1', keys: [line('AAAAone')] },
+          { name: 'box-4', keys: [line('AAAAone'), line('AAAAtwo'), 'x; rm -rf ~'] },
+        ],
+      });
+      await it.settle();
+      await it.pick(`More for ${relay?.name}`, 'Leave relay');
+      expect(it.text('dialog')).toContain('takes its key off your servers');
+      await it.press('Leave relay');
+      await it.until(() => it.text('dialog').includes('A key is left'));
+      const said = it.text('dialog');
+      expect(said).toContain('The relay could not take its key off box-1 and box-4.');
+      expect(said.split('ssh-ed25519 AAAAone lol-relay')).toHaveLength(2);
+      expect(said).toContain('ssh-ed25519 AAAAtwo lol-relay');
+      // What is no key is not handed on to be pasted anywhere.
+      expect(said).not.toContain('rm -rf');
+      await it.press('Close');
+      expect(it.text('dialog')).toBe('');
     });
   },
   { globals },

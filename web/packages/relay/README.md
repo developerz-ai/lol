@@ -20,7 +20,7 @@ It looks whether the ports are free, puts Docker there when there is none, start
 | set somebody up from the console | `docker exec -i lol-relay relay setup <github login> < me.json`: see below |
 | change the password | `curl … \| RELAY_PASSWORD=<new> sh`. Members who are in stay in |
 | see who is in | `docker exec lol-relay relay members` |
-| take somebody out | `docker exec lol-relay relay remove <github login>`, or the `gh:…` that `relay members` shows, when two have the same login. Their keys and servers go from the relay, their page and connections close within a second, and the keys the relay made for them go from the servers it can reach. Change the password too |
+| take somebody out | `docker exec lol-relay relay remove <github login>`, or the `gh:…` that `relay members` shows, when two have the same login. Their keys and servers go from the relay, their page and connections close within a second, and the keys the relay made for them go from the servers it is connected to; its log names those that may still have one. Change the password too |
 | see why a connection is bad | `docker logs lol-relay`: a line when a server is lost, with the reason and how long it had been there, and when it is back; one when a page's connection breaks (a page that is closed is no news) |
 | back up | `docker exec lol-relay relay backup /data/copy.db`, then copy that file and `/data/secret` |
 | remove it | `curl … \| sh -s -- --uninstall`. It also closes the ports it opened in ufw; a rule that was there before stays. The data stays in the volume: `docker volume rm lol-relay` deletes it |
@@ -120,10 +120,10 @@ A newer relay brings the file up to date when it starts. An older image does not
 | `src/commands.ts`, `src/console.ts` | `relay join`, `members`, …; `relay setup`, on both ends of its socket file |
 | `src/run.ts`, `src/front/` | start order; Caddy, names and certificates |
 | `src/server.ts`, `src/connection.ts`, `src/calls.ts` | the port, one socket, what each request does |
-| `src/member.ts`, `src/pages.ts`, `src/page.ts` | what is live for a member; the bound over all their pages; what goes to one page, and what waits while it is slow |
+| `src/member.ts`, `src/keyring.ts`, `src/pages.ts`, `src/page.ts` | what is live for a member; their SSH key on the way to and off their servers; the bound over all their pages; what goes to one page, and what waits while it is slow |
 | `src/store/`, `src/secret.ts` | the tables, the seal |
 | `src/providers/`, `src/notify.ts`, `src/uploads.ts` | providers and the router sign-in, push messages, files in parts |
-| `src/box/` | everything that touches SSH; `port.ts` is the line between. `ssh/line.ts` keeps the connection, `ssh/trunk.ts` the channels on it |
+| `src/box/` | everything that touches SSH; `port.ts` is the line between. `ssh/line.ts` keeps the connection, `ssh/trunk.ts` the channels on it, `ssh/run.ts` is one script |
 | `dev/` | the same server with scripted servers behind it; the soak |
 
 ```sh

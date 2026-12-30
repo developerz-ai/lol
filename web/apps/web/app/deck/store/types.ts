@@ -4,6 +4,7 @@ import type {
   Call,
   Defaults,
   Input,
+  KeptKeys,
   LinkEvent,
   Me,
   Millis,
@@ -106,8 +107,11 @@ export interface Deck {
     readonly name?: string;
   }): Promise<RelayLink>;
   rename(relay: string, name: string): Promise<void>;
-  /** Leaves it: what the relay holds of this member is deleted. */
-  leave(relay: string): Promise<void>;
+  /**
+   * Leaves it: what the relay holds of this member is deleted. `kept` hears of the servers that may
+   * let it in still, if there are any, also when the hub then fails.
+   */
+  leave(relay: string, kept: (servers: readonly KeptKeys[]) => void): Promise<void>;
   /** Signing out: deletes what this browser keeps, and keeps nothing more until a reload. */
   forget(): void;
   /** Something here made the page fail: the next visit starts without it. */

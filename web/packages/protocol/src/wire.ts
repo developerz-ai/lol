@@ -35,6 +35,13 @@ export interface Snapshot {
   readonly defaults: Defaults;
 }
 
+/** A server that could not be told that its member has left the relay. */
+export interface KeptKeys {
+  readonly name: string;
+  /** Lines of its `authorized_keys`: whoever may sign in there takes them out. */
+  readonly keys: readonly string[];
+}
+
 /** Each request: what the page sends, and what the relay answers. */
 export interface Calls {
   /** The first frame of every connection. `password` joins; `notify` lets the relay send pushes. */
@@ -49,8 +56,11 @@ export interface Calls {
   };
   /** A fresh hub token before the old one runs out. */
   renew: { in: { readonly token: string }; out: null };
-  /** Leaves the relay: its boxes, keys and providers here are deleted. */
-  leave: { in: Record<never, never>; out: null };
+  /**
+   * Leaves the relay: its boxes, keys and providers here are deleted, and its keys taken off the
+   * boxes. The answer has those that may let one of them in still; an older relay says `null`.
+   */
+  leave: { in: Record<never, never>; out: readonly KeptKeys[] | null };
 
   'box.add': {
     in: {

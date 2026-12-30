@@ -1,5 +1,5 @@
 // The setup steps of a box: which are done, which are due, and one after the other through them.
-import type { Step, StepId, StepState } from '@web/protocol';
+import type { SessionKind, Step, StepId, StepState } from '@web/protocol';
 import { problemIn, refuse } from '../problem';
 import { syncConfig } from './config';
 import { type Login, signIn, startLogin } from './github';
@@ -179,8 +179,14 @@ export class Steps {
     return next;
   }
 
-  /** Once what was asked for last is written there, or could not be. */
-  async synced(): Promise<void> {
+  /** For a session that is about to start: lol is there when it needs it, and knows its providers. */
+  async ready(kind: SessionKind): Promise<void> {
+    const { state, detail } = this.get('lol');
+    // Without the link a session would stand there as starting, and nobody would know why.
+    if (kind === 'lol' && state === 'failed') {
+      throw refuse('no_lol', detail ?? 'lol could not be installed there.', 'Run the setup again.');
+    }
+    // It reads them once, when it starts: written there by then, or they could not be.
     await this.#syncing.catch(() => undefined);
   }
 

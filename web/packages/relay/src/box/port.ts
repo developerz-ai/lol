@@ -173,7 +173,9 @@ export interface BoxHost {
    * Takes this key (the text of `SshKey.publicKey`) out of `authorized_keys` there.
    * `leaving: false`: another key of the member has taken its place. That one signs in for it and
    * has to be in the file. Else, and when it is the very same key, it refuses and nothing is removed.
-   * `leaving: true`: the member goes, and so does the key, also when it is the only one.
+   * `leaving: true`: the member goes, and so does the key, also when it is the only one. Whatever
+   * else was asked of the server is cut off for that: only `close` comes after it.
+   * One that is away, and never let the relay in, has nothing to take off.
    */
   distrust(publicKey: string, how: { readonly leaving: boolean }): Promise<void>;
   /** `BoxEnv.oldKey` is deleted: a sign-in with it that is under way ends. */

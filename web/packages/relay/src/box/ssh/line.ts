@@ -6,14 +6,15 @@ import { problemIn, refuse } from '../../problem';
 import { afterMark, BOOT, ptyCommand, scriptBytes } from './command';
 import { connect, type Failure, type Opened } from './connect';
 import { type Gate, gate as theGate } from './gate';
-import { type ChannelOptions, LATE, OFFLINE, OPEN_WITHIN_MS, Trunk, within } from './trunk';
+import { type Ran, RUN_TIMEOUT_MS, type RunOptions, runOn } from './run';
+import { type ChannelOptions, OFFLINE, OPEN_WITHIN_MS, Trunk, within } from './trunk';
+
+export type { Ran, RunOptions } from './run';
 
 /** Seconds between tries after a loss. The last one goes on. */
 const PAUSES = [1, 2, 5, 10, 20, 30, 60, 120, 300];
 /** Connections to one box, all its terminals and events together. */
 const MAX_TRUNKS = 6;
-/** What a script may answer, where the caller does not say more. */
-const MAX_OUTPUT = 256 * 1024;
 /** After a box was let go for talking too much, the pauses begin here. */
 const LOUD_TRIES = 4;
 /** A server that cuts the sign-in may be starting up. Each such try can count as a failure there. */
@@ -21,9 +22,6 @@ const CUT_TRIES = 4;
 /** Nobody signs in at a server that is away, so it may be asked this often while somebody looks. */
 const LOOKED_AT_S = 20;
 const AWAY = new Set(['no_ssh', 'timeout', 'unreachable']);
-/** What of a script's complaints is worth more than its cost. */
-const MAX_WORDS = 4000;
-const RUN_TIMEOUT_MS = 30_000;
 /** Scripts that stay end when they hear nothing for five minutes: see `leash` in the scripts. */
 const STILL_HERE_MS = 60_000;
 const STEADY_MS = 60_000;
@@ -50,20 +48,6 @@ export interface LineOptions {
   readonly gate?: Gate;
   readonly pauses?: readonly number[];
   readonly timeoutMs?: number;
-}
-
-export interface Ran {
-  readonly code: number;
-  readonly out: string;
-  readonly err: string;
-}
-
-export interface RunOptions {
-  readonly args?: readonly string[];
-  readonly input?: string | Uint8Array | ReadableStream<Uint8Array>;
-  readonly timeoutMs?: number;
-  /** Bytes it may answer. */
-  readonly max?: number;
 }
 
 /** What a person gives for one attempt. */
@@ -120,11 +104,15 @@ export class Line {
   readonly #alone = new Set<Trunk>();
   /** Attempts under way that have the key before it. */
   readonly #withBefore = new Set<AbortController>();
+  /** Ends each script that runs, as if the connection were lost. */
+  readonly #running = new Set<() => void>();
   #spare: Promise<void> | null = null;
   #retry: ReturnType<typeof setTimeout> | undefined;
   #still: ReturnType<typeof setInterval> | undefined;
   #tries = 0;
   #since = 0;
+  /** Whether a key of ours may be there: one of us was in once, or a person was told to put it there. */
+  #known = false;
   /** Rises with every `open`, `reconnect` and `close`: what an older one still does is dropped. */
   #turn = 0;
   readonly #leashed = new Set<ClientChannel>();
@@ -146,6 +134,7 @@ export class Line {
 
   /** Connects, now; drops the connection there was. With something given it is one attempt. */
   open(given: OpenWith = {}): void {
+    this.#known ||= this.#target.pinned() !== null;
     this.#drop();
     this.#tries = 0;
     void this.#connect(this.#turn, given);
@@ -241,6 +230,7 @@ export class Line {
       if (accepted !== undefined) this.#target.pin(accepted);
       // A person waits for this one: they try again, not we.
       const ends = refused || given.password !== undefined || given.accept !== undefined;
+      if (why.code === 'refused_key') this.#known = true;
       if (why.code === 'cut') this.#tries = Math.max(this.#tries, CUT_TRIES);
       this.#events.down(why, ends);
       if (!ends && turn === this.#turn) this.#again(turn, AWAY.has(why.code));
@@ -248,6 +238,7 @@ export class Line {
     }
     const { hostKey, by } = dialed.opened;
     this.#target.pin(hostKey);
+    this.#known = true;
     this.#since = performance.now();
     this.#hold(dialed.opened, turn, true);
     this.#still = setInterval(() => {
@@ -342,6 +333,25 @@ export class Line {
     }
   }
 
+  /**
+   * The last that is asked of the connection there is: nothing signs in for it, as the keys may be
+   * deleted by now, and what else runs or is about to is cut off. It has a place, however many
+   * channels are open: fewer are used than sshd allows. `null` for a server that is away and never
+   * let anybody in: there is nothing of ours.
+   */
+  async last(script: string, args: readonly string[]): Promise<Ran | null> {
+    const [trunk] = this.#trunks;
+    if (trunk === undefined && !this.#known) return null;
+    if (trunk === undefined) throw OFFLINE();
+    this.#turn += 1;
+    for (const cut of [...this.#running]) cut();
+    return this.#run(
+      script,
+      { args },
+      async (how) => (await trunk.channel(BOOT, how)) ?? Promise.reject(OFFLINE()),
+    );
+  }
+
   /** A channel for `command`, on a connection that has room for it. */
   async #channel(command: string, options: ChannelOptions = {}): Promise<ClientChannel> {
     const until = performance.now() + (options.timeoutMs ?? OPEN_WITHIN_MS);
@@ -371,53 +381,18 @@ export class Line {
     open: (how: ChannelOptions) => Promise<ClientChannel>,
     args = () => options.args,
   ): Promise<Ran> {
+    const turn = this.#turn;
     const timeoutMs = options.timeoutMs ?? RUN_TIMEOUT_MS;
     const channel = await open({ timeoutMs: Math.min(timeoutMs, OPEN_WITHIN_MS) });
     let bytes: ReturnType<typeof scriptBytes>;
     try {
+      if (turn !== this.#turn) throw OFFLINE();
       bytes = scriptBytes(script, args());
     } catch (thrown) {
       channel.close();
       throw thrown;
     }
-    return new Promise((resolve, reject) => {
-      const out: Buffer[] = [];
-      const err: Buffer[] = [];
-      let size = 0;
-      let code: number | null = null;
-      const stop = (error: Error): void => {
-        clearTimeout(timer);
-        channel.close();
-        reject(error);
-      };
-      const timer = setTimeout(() => stop(LATE()), timeoutMs);
-      const keep = (into: Buffer[]) => (bytes: Buffer) => {
-        size += bytes.length;
-        if (size > (options.max ?? MAX_OUTPUT))
-          return stop(refuse('too_much', 'The server answered too much.'));
-        into.push(bytes);
-      };
-      channel.on('data', afterMark(keep(out)));
-      channel.stderr.on('data', keep(err));
-      channel.on('exit', (status: number | null) => {
-        code = status ?? 255;
-      });
-      channel.on('error', () => undefined);
-      channel.on('close', () => {
-        clearTimeout(timer);
-        if (code === null) return reject(OFFLINE());
-        resolve({
-          code,
-          out: Buffer.concat(out).toString('utf8'),
-          // The end says why. It is shown to a person, and kept with a step of the setup.
-          err: Buffer.concat(err).toString('utf8').trim().slice(-MAX_WORDS),
-        });
-      });
-      channel.write(bytes);
-      void feed(channel, options.input).catch((error: unknown) =>
-        stop(error instanceof Error ? error : OFFLINE()),
-      );
-    });
+    return runOn(channel, bytes, options, this.#running);
   }
 
   /** Runs a script that stays, until it ends or `close` is called. */
@@ -467,23 +442,3 @@ export class Line {
     return this.#channel(ptyCommand(script, args), { pty: size });
   }
 }
-
-const feed = async (channel: ClientChannel, input: RunOptions['input']): Promise<void> => {
-  if (input instanceof ReadableStream) {
-    for await (const chunk of input) {
-      if (channel.write(chunk)) continue;
-      await new Promise<void>((resolve) => {
-        const go = (): void => {
-          channel.off('drain', go);
-          channel.off('close', go);
-          resolve();
-        };
-        channel.on('drain', go);
-        channel.on('close', go);
-      });
-    }
-  } else if (input !== undefined) {
-    channel.write(input);
-  }
-  channel.end();
-};

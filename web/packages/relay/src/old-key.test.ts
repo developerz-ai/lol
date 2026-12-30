@@ -261,33 +261,35 @@ test('a server that hangs has one more key to wait for, however many are made me
   ]);
 });
 
-test('who leaves while a server takes a key: it goes from there once it has come', async () => {
+test('who leaves while a server takes a key does not wait for it, and is told who may have one still', async () => {
   await using world = await makeWorld();
   const page = await world.page();
   const { id } = await add(page, 1);
   const server = world.ssh.at(id);
   server.state = 'setup';
-  const trusted = Promise.withResolvers<void>();
   const asked = Promise.withResolvers<void>();
-  server.trust = async () => {
+  server.trust = () => {
     asked.resolve();
-    await trusted.promise;
-    server.calls.push('trusted');
+    return new Promise(() => undefined);
   };
   void page.ask('key.make', {}).catch(() => undefined);
   await asked.promise;
-  const member = await world.page();
-  void member.ask('leave', {});
-  await member.until(() => member.closed !== null);
-  await Bun.sleep(5);
-  trusted.resolve();
-  while (server.calls.at(-1) !== 'close') await Bun.sleep(1);
-  expect(server.calls.slice(-4)).toEqual([
-    'trusted',
-    'distrust "ssh-ed25519 key1" true',
-    'distrust "ssh-ed25519 key2" true',
-    'close',
-  ]);
+  const { distrust } = server;
+  server.distrust = async (key, how) => {
+    await Bun.sleep(20);
+    if (key.endsWith('key1')) throw new TypeError('no room');
+    await distrust.call(server, key, how);
+  };
+  const other = await world.page();
+  // The page that asked hears it before it is closed, the others are closed at once.
+  const said = other.ask('leave', {});
+  void other.ask('leave', {}); // it is one goodbye, and the first to ask is not cut short by it
+  expect(await said).toEqual([{ name: 'box-1', keys: ['ssh-ed25519 key1'] }]);
+  await Promise.all([page, other].map((each) => each.until(() => each.closed !== null)));
+  expect([page.closed?.code, other.closed?.code]).toEqual([4403, 4403]);
+  expect(server.calls.slice(-2)).toEqual(['distrust "ssh-ed25519 key2" true', 'close']);
+  expect(world.logs.join()).toContain('a key of this relay on box-1');
+  expect(world.store.has('gh:1')).toBe(false);
 });
 
 test('new keys without end for a server that takes none are refused, with its name', async () => {

@@ -356,7 +356,7 @@ test('leaving deletes everything, and nothing of anybody else', async () => {
   const [page, other] = [await world.page(1), await world.page(2)];
   const { id } = await page.ask('box.add', box);
   await page.ask('provider.set', { name: 'p', url: 'https://a.example.com', key: 'k-123456' });
-  expect(await page.ask('leave', {})).toBeNull();
+  expect(await page.ask('leave', {})).toEqual([]);
   await page.until(() => page.closed !== null);
   expect(page.closed?.code).toBe(4403);
   await Bun.sleep(5);

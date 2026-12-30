@@ -10,7 +10,7 @@ import type {
   Step,
   Vitals,
 } from '@web/protocol';
-import { problemIn, refuse } from '../problem';
+import { problemIn } from '../problem';
 import { distrust, letIn, prove, STILL_REFUSED, trust } from './authorized';
 import { once, type Share, shareOf } from './bounds';
 import { Keeper } from './care';
@@ -385,6 +385,7 @@ export class Host implements BoxHost {
   }
 
   distrust(publicKey: string, { leaving }: { readonly leaving: boolean }): Promise<void> {
+    if (leaving) this.#over();
     return distrust(this.#line, publicKey, leaving ? null : () => this.#env.key().publicKey);
   }
 
@@ -421,12 +422,7 @@ export class Host implements BoxHost {
 
   async start(input: StartSession): Promise<Session> {
     await this.#known();
-    const { state, detail } = this.#steps.get('lol');
-    // Without the link a session would stand there as starting, and nobody would know why.
-    if (input.kind === 'lol' && state === 'failed') {
-      throw refuse('no_lol', detail ?? 'lol could not be installed there.', 'Run the setup again.');
-    }
-    await this.#steps.synced(); // lol reads its providers once, when it starts
+    await this.#steps.ready(input.kind);
     try {
       const session = await this.#sessions.start(input);
       // Where a split happened to be is nobody's choice of a folder.

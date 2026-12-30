@@ -1,6 +1,6 @@
 // What each request does. Everything goes through the member's own hosts and rows, so an id of
 // somebody else is `not_found` before anything is touched.
-import type { Call, Input, Output } from '@web/protocol';
+import type { Call, Input, KeptKeys, Output } from '@web/protocol';
 import { whenRead } from './box/bytes';
 import type { KeyPair, Ssh } from './box/port';
 import type { Member } from './member';
@@ -14,7 +14,7 @@ export interface Place {
   /** Runs once the answer is sent: what a stream says first must not overtake it. */
   after(act: () => void): void;
   renew(token: string): Promise<void>;
-  leave(): Promise<void>;
+  leave(): Promise<readonly KeptKeys[]>;
 }
 
 type Handlers = {
@@ -57,10 +57,7 @@ export const calls: Handlers = {
     await place.renew(token);
     return null;
   },
-  leave: (place) => {
-    place.after(() => void place.leave());
-    return null;
-  },
+  leave: (place) => place.leave(),
 
   'box.add': ({ member }, input) => member.addBox(input),
   'box.edit': ({ member }, { box, ...change }) => member.editBox(box, change),

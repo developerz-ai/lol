@@ -375,11 +375,15 @@ export const createDeck = (input: DeckInput): Deck & { stop(): void } =>
         setAll([...all]);
         keep();
       },
-      leave: async (id) => {
-        const relay = sure(id);
+      leave: async (id, kept) => {
+        const { connection } = sure(id);
         // One that is gone for good can still be taken off the list.
-        if (relay.connection.online) await relay.connection.call('leave', {});
-        await drop(id);
+        const servers = connection.online ? await connection.call('leave', {}) : null;
+        try {
+          await drop(id);
+        } finally {
+          if (servers?.length) kept(servers);
+        }
       },
       boxIds,
       box: (id) => tables.boxes.get(id),

@@ -41,6 +41,9 @@ trust)
   mkdir -p "${f%/*}" && alone || exit 1
   [[ -e $f ]] || : >"$f" || exit 1
   [[ -z $(lines_of "$(plain "$2")" <"$f") ]] || exit 0
+  # Whoever asked may have hung up while this waited, and taken the key off by now. Then nobody reads
+  # what is said here, and that ends it.
+  echo || exit 1
   # The last line may have no end, and two keys in one line are none.
   [[ ! -s $f || -z $(tail -c 1 "$f") ]] || echo >>"$f"
   printf '%s\n' "$2" >>"$f"
