@@ -27,7 +27,7 @@ heavy evals/run.sh run lol --tasks <ids> --model <ref> --budget month --billing 
 ```
 
 - Results go to `evals/results/<date>-<suite>-<model>.{jsonl,md}`, committed in one PR with the ledger's row. The harness's own tests fail while a result file stands in no row.
-- A run that was killed writes no row. Add it: `{"t": "spend", "pool": "<YYYY-MM>", "usd": <cost>, "run": "<its result file>", "at": "<date>"}`, with `null` for a cost nobody measured. A `null` refuses every run of that month until the cost is written in: a guess would let the cap be passed.
+- A run that Ctrl-C, SIGTERM or SIGHUP ends writes its row, once what it had started has ended (the judge suite: up to 150 s). SIGKILL, also one sent before that, and a power cut leave none. Add it: `{"t": "spend", "pool": "<YYYY-MM>", "usd": <cost>, "run": "<its result file>", "at": "<date>"}`, with `null` for a cost nobody measured. A `null` refuses every run of that month until the cost is written in: a guess would let the cap be passed.
 
 ## May change
 - `evals/results/**`, in `evals/results/budget.jsonl` the `spend` rows only; a fix to a broken dry suite under `evals/`.

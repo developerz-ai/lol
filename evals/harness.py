@@ -1971,11 +1971,13 @@ def main(argv: list[str]) -> int:
 def record_spend(pool: str, spend: Spend, out: Path) -> None:
     """At the end of a budgeted run, stopped or not: what it cost goes into the ledger. A spend
     that cannot be measured is written as null, which makes the pool refuse the next run."""
+    usd, note = None, "ended while its cost was read"  # by a signal: the reading takes seconds
     try:
         usd, note = spend.spent(), ""
     except SpendCapError as e:
-        usd, note = None, str(e)
-    row = budget.record(pool, usd, budget.proof(out), note=note)
+        note = str(e)
+    finally:
+        row = budget.record(pool, usd, budget.proof(out), note=note)
     spent = "an unknown amount: the pool refuses runs until it is written in" if usd is None \
         else f"${row['usd']:.4f}"
     print(f"budget {pool}: this run spent {spent}", flush=True)

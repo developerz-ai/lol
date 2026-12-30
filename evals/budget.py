@@ -8,8 +8,9 @@ evals/results/budget.jsonl, one JSON object per line, append-only:
 A paid run names its pool (`--budget m7`). Before it starts, the ledger gives what is left of
 that pool and the run takes that as its --max-cost (or its own --max-cost when that is lower); a
 pool with nothing left, or with a spend nobody could measure, refuses the run. After the run its
-measured spend is appended, also when it stopped on an error. Why: the plan's money is spent by
-many runs on many days, and a cap per run alone lets them add up past it.
+measured spend is appended, also when it stopped on an error or a signal ended it (SIGKILL leaves
+no row). Why: the plan's money is spent by many runs on many days, and a cap per run alone lets
+them add up past it.
 
 What no plan set money aside for is paid by the month (`--budget month`): each calendar month (UTC)
 has a pool of its own, YYYY-MM, and all of them draw on the one `month` allocation, so the sum is
@@ -29,6 +30,8 @@ import fcntl
 import json
 import math
 import re
+import signal
+import threading
 from collections.abc import Iterator
 from pathlib import Path
 
@@ -150,13 +153,40 @@ def check(pool: str, asked: float | None, path: Path | None = None) -> float:
 
 
 @contextlib.contextmanager
+def _ended_as_by_ctrl_c() -> Iterator[None]:
+    """SIGTERM and SIGHUP raise in the block, as Ctrl-C does: the run ends its children and records
+    its spend, then exits with 128 + the signal. Only the first one raises: `timeout` and a terminal
+    that closes send two, and the second would cut the record short."""
+    if threading.current_thread() is not threading.main_thread():
+        yield  # only the main thread may set a handler
+        return
+
+    def end(number, frame):
+        for each in before:
+            signal.signal(each, lambda *_: None)  # not SIG_IGN: a child would inherit it
+        raise SystemExit(128 + number)
+
+    # An ignored one stays ignored (nohup); None is a handler that could not be put back.
+    before = {each: handler for each in (signal.SIGTERM, signal.SIGHUP)
+              if (handler := signal.getsignal(each)) not in (signal.SIG_IGN, None)}
+    try:
+        for each in before:
+            signal.signal(each, end)
+        yield
+    finally:
+        for each, handler in before.items():
+            signal.signal(each, handler)
+
+
+@contextlib.contextmanager
 def capped(pool: str | None, asked: float | None) -> Iterator[float | None]:
-    """The cap of a paid run: from its pool, with the ledger held until the block exits, so its
-    record belongs inside. Without a pool it is the --max-cost it asked for."""
+    """The cap of a paid run: from its pool, with the ledger held until the block exits and a signal
+    that ends the run raised in it, so its record belongs inside. Without a pool it is the
+    --max-cost it asked for."""
     if pool is None:
         yield asked
         return
-    with hold():
+    with hold(), _ended_as_by_ctrl_c():
         cap = check(pool, asked)
         print(f"budget {pool}: this run may spend ${cap:.4f}", flush=True)
         yield cap

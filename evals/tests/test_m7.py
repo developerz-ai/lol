@@ -12,11 +12,13 @@ import json
 import os
 import re
 import shutil
+import signal
 import sqlite3
 import subprocess
 import sys
 import tempfile
 import textwrap
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -365,6 +367,141 @@ class TestBudget(Base):
         self.assertEqual(code, 1)
         self.assertIn("is spent", err.getvalue())
         self.assertFalse(caps.exists())
+
+
+    def child(self, body: str) -> subprocess.Popen:
+        """A process of its own on this ledger, which runs `body` with `budget` and `harness`. It
+        takes signals as a command in a terminal does, whatever this one was started to ignore."""
+        code = textwrap.dedent("""
+            import os, signal, sys, time
+            from pathlib import Path
+            from test_harness import harness
+            budget = harness.budget
+            budget.LEDGER = Path(sys.argv[1])
+            signal.signal(signal.SIGINT, signal.default_int_handler)
+            signal.signal(signal.SIGTERM, signal.SIG_DFL)
+            signal.signal(signal.SIGHUP, signal.SIG_DFL)
+            """) + textwrap.dedent(body)
+        proc = subprocess.Popen([sys.executable, "-c", code, str(self.ledger)], text=True,
+                                cwd=Path(__file__).parent, stdin=subprocess.PIPE,
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        self.addCleanup(proc.communicate)  # its pipes, once it is dead
+        self.addCleanup(proc.kill)
+        return proc
+
+    def spends(self):
+        return [r["usd"] for r in budget.read() if r["t"] == "spend"]
+
+    def test_a_run_that_a_signal_ends_records_its_spend_and_leaves_no_agent(self):
+        # SIGTERM wrote no row, and the next run was offered the same money. Ctrl-C is the measure.
+        for number, code in ((signal.SIGINT, 128 + signal.SIGINT), (signal.SIGTERM, 143),
+                             (signal.SIGHUP, 129)):
+            with self.subTest(number.name):
+                self.ledger.unlink(missing_ok=True)
+                self.allocate(usd=2.0)
+                pid = self.fx.tmp / f"pid-{number}"
+                lol = script(self.fx.tmp / "lol", f"""
+                    import sqlite3, time
+                    os.makedirs(os.path.expanduser("~/.lol"), exist_ok=True)
+                    db = sqlite3.connect(os.path.expanduser("~/.lol/lol.db"))
+                    db.execute("CREATE TABLE usage (cost_usd REAL)")
+                    db.execute("INSERT INTO usage VALUES (0.3)")
+                    db.commit()
+                    open({str(pid) + ".new"!r}, "w").write(str(os.getpid()))
+                    os.rename({str(pid) + ".new"!r}, {str(pid)!r})
+                    time.sleep(120)
+                    """)
+                argv = ["run", "lol", "--budget", "m7", "--billing", "ledger",
+                        "--tasks-dir", str(self.fx.tasks), "--workdir", str(self.fx.tmp / f"w{number}"),
+                        "--cache", str(self.fx.work / "shared"), "--out", str(self.fx.tmp / "rows.jsonl")]
+                run = self.child(f"""
+                    os.environ.update({{{KEY_VAR!r}: {KEY!r}, "LOL_BIN": {lol!r}}})
+                    sys.exit(harness.main({argv!r}))
+                    """)
+                deadline = time.monotonic() + 60
+                while not pid.exists() and run.poll() is None and time.monotonic() < deadline:
+                    time.sleep(0.02)
+                self.assertTrue(pid.exists(), "the agent did not start")
+                run.send_signal(number)
+                ended = run.wait(30)
+                self.assertEqual(self.spends(), [0.3])
+                self.assertEqual(ended % 256 if ended >= 0 else 128 - ended, code)
+                with self.assertRaises(ProcessLookupError):
+                    os.kill(int(pid.read_text()), 0)
+
+    def test_a_second_signal_does_not_cut_the_record_short(self):
+        # `timeout` signals its child and then the group, a terminal that closes hangs up twice.
+        self.allocate()
+        for first, second in ((signal.SIGTERM, signal.SIGTERM), (signal.SIGHUP, signal.SIGTERM)):
+            with self.subTest(f"{first.name}, {second.name}"):
+                run = self.child("""
+                    with budget.capped("m7", None):
+                        try:
+                            print("running", flush=True)
+                            time.sleep(60)
+                        finally:
+                            print("ending", flush=True)
+                            sys.stdin.readline()
+                            budget.record("m7", 0.25, "r1")
+                    """)
+                self.assertIn("may spend", run.stdout.readline())
+                self.assertEqual(run.stdout.readline(), "running\n")
+                run.send_signal(first)
+                self.assertEqual(run.stdout.readline(), "ending\n")
+                run.send_signal(second)
+                with contextlib.suppress(BrokenPipeError):  # it is gone already
+                    run.stdin.write("\n")
+                    run.stdin.flush()
+                self.assertEqual(run.wait(30), 128 + first)
+        self.assertEqual(self.spends(), [0.25, 0.25])
+
+    def test_a_signal_that_was_ignored_stays_ignored(self):
+        self.allocate()
+        run = self.child("""
+            signal.signal(signal.SIGHUP, signal.SIG_IGN)  # nohup
+            with budget.capped("m7", None):
+                os.kill(os.getpid(), signal.SIGHUP)
+                budget.record("m7", 0.5, "r1")
+            """)
+        self.assertEqual(run.wait(30), 0)
+        self.assertEqual(self.spends(), [0.5])
+
+    def test_the_handlers_of_before_are_back_after_the_run(self):
+        self.allocate()
+        mine = lambda *_: None
+        for number in (signal.SIGTERM, signal.SIGHUP):
+            self.addCleanup(signal.signal, number, signal.signal(number, mine))
+        with contextlib.redirect_stdout(io.StringIO()):
+            with budget.capped("m7", None):
+                self.assertIsNot(signal.getsignal(signal.SIGTERM), mine)
+                self.assertIsNot(signal.getsignal(signal.SIGHUP), mine)
+            with self.assertRaises(RuntimeError), budget.capped("m7", None):
+                raise RuntimeError("the suite broke")
+        self.assertIs(signal.getsignal(signal.SIGTERM), mine)
+        self.assertIs(signal.getsignal(signal.SIGHUP), mine)
+
+    def test_a_run_outside_the_main_thread_has_its_cap_and_no_handler(self):
+        self.allocate(usd=2.0)
+        before, seen = signal.getsignal(signal.SIGTERM), []
+
+        def run():
+            with budget.capped("m7", None) as cap:
+                seen.extend((cap, signal.getsignal(signal.SIGTERM)))
+
+        with contextlib.redirect_stdout(io.StringIO()):
+            thread = threading.Thread(target=run)
+            thread.start()
+            thread.join(30)
+        self.assertEqual(seen, [2.0, before])
+
+    def test_a_signal_while_the_cost_is_read_records_an_unknown_spend(self):
+        self.allocate()
+        for error in (KeyboardInterrupt, SystemExit):
+            spend = mock.Mock()
+            spend.spent.side_effect = error  # the bill is read over the network: seconds
+            with self.assertRaises(error):
+                harness.record_spend("m7", spend, self.fx.tmp / "rows.jsonl")
+        self.assertEqual(self.spends(), [None, None])
 
 
 FAKE_GH = """
