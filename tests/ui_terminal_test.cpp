@@ -238,7 +238,8 @@ TEST_CASE("ui terminal: one guard at a time, restored on destruction", "[ui]") {
     CHECK(again.has_value());
 }
 
-TEST_CASE("ui terminal: a fatal signal restores the terminal before it kills", "[ui][pty]") {
+TEST_CASE("ui terminal: a fatal signal restores the terminal before it kills",
+          "[ui][pty][concurrency]") {
     test::PtyChild child{24, 80, [] {
                              auto guard = TerminalGuard::install(STDIN_FILENO);
                              auto raw = RawMode::enter(STDIN_FILENO);
@@ -266,7 +267,7 @@ TEST_CASE("ui terminal: a fatal signal restores the terminal before it kills", "
 }
 
 TEST_CASE("ui terminal: a fatal signal gives back the title lol pushed, and only then",
-          "[ui][pty]") {
+          "[ui][pty][concurrency]") {
     for (const bool pushed : {true, false}) {
         INFO("title pushed: " << pushed);
         test::PtyChild child{24, 80, [pushed] {
@@ -293,7 +294,7 @@ TEST_CASE("ui terminal: a fatal signal gives back the title lol pushed, and only
 }
 
 TEST_CASE("ui terminal: with stdin read-only, a fatal signal still gives back the title on stdout",
-          "[ui][pty]") {
+          "[ui][pty][concurrency]") {
     test::PtyChild child{24, 80, [] {
                              // `lol </dev/tty`: the same terminal, opened for reading only.
                              const char* tty =
@@ -327,7 +328,7 @@ TEST_CASE("ui terminal: with stdin read-only, a fatal signal still gives back th
 
 TEST_CASE("ui terminal: a fatal signal while another writer holds the terminal still ends paste "
           "mode",
-          "[ui][pty]") {
+          "[ui][pty][concurrency]") {
     test::PtyChild child{24, 80, [] {
                              auto guard = TerminalGuard::install(STDIN_FILENO);
                              auto raw = RawMode::enter(STDIN_FILENO);
