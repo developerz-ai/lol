@@ -1502,17 +1502,20 @@ std::vector<bool> Agent::apply_output_budget(std::span<const provider::ToolCall>
             const auto head = config::first_bytes(r.content, bash ? head_len / 2 : head_len, keys);
             const auto tail = bash ? line_tail(r.content, head.size(), head_len - head.size(), keys)
                                    : std::string_view{};
+            // A key may be shorter than the mark in its place, and the room is for what is sent.
+            const auto head_shown = config::scrubbed(head, keys);
+            const auto tail_shown = config::scrubbed(tail, keys);
             // The next page starts at the line the head breaks off in: nothing is skipped.
             const auto next = static_cast<std::size_t>(std::ranges::count(head, '\n')) + 1;
             r.content = std::format("{}{}[… output saved: {} ({} lines, {} bytes). Next: {}]{}{}",
-                                    config::scrubbed(head, keys),
+                                    config::first_bytes(head_shown, head.size(), keys),
                                     head.empty() ? "" : "\n",
                                     saved->string(),
                                     line_count(r.content),
                                     r.content.size(),
                                     tools::page_call(*saved, next),
                                     tail.empty() ? "" : "\n",
-                                    config::scrubbed(tail, keys));
+                                    config::last_bytes(tail_shown, tail.size(), keys));
         } else {
             r.content = std::format(
                 "output dropped: this step passed its {} KB output budget and saving it failed "

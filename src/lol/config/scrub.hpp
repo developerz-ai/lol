@@ -123,9 +123,10 @@ public:
     // Where to cut `text` instead of at `at`, so that the cut goes through no secret: before the
     // one it would go through, or behind it. Only kLongestSecret bytes on either side are read.
     // `more`: `text` is itself the start of a longer one, so a secret may run past its end.
-    // A private key without its END line, which has the header's label and is no further on than a
-    // key is long, counts as far as what follows its header looks like one: a page that names the
-    // header, as `grep` prints it, keeps its cut.
+    // A signed parameter is one with its name: what starts at its value has nothing that says what
+    // it is. A private key without its END line, which has the header's label, stands before the
+    // next header with it and is no further on than a key is long, counts as far as what follows
+    // its header looks like one: a page that names the header, as `grep` prints it, keeps its cut.
     [[nodiscard]] std::size_t
     cut_before(std::string_view text, std::size_t at, bool more = false) const;
     [[nodiscard]] std::size_t cut_behind(std::string_view text, std::size_t at) const;

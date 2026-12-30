@@ -1861,6 +1861,42 @@ TEST_CASE("loop: a spill preview holds no part of a key", "[agent][loop]") {
     }
 }
 
+TEST_CASE("loop: a spill preview full of short keys is no longer than its room", "[agent][loop]") {
+    // Failure first: the mark is longer than a key of eight letters, and the preview was cut before
+    // the marks stood in it.
+    const std::string tool = GENERATE("read", "bash");
+    Rig rig;
+    std::string big = "exit=0 (1 ms)\n";
+    while (big.size() < 2 * lol::tools::kStepCapBytes) {
+        big += "abcd1234 abcd1234 abcd1234 abcd1234 abcd1234\n";
+    }
+    rig.tools.add(tool, [&](const auto& c, const auto&) { return ok(c, big); }, true);
+    rig.provider.push(calls({call("r", tool, {{"path", "a"}, {"command", "x"}})}));
+    rig.provider.push(say("ok"));
+    Messages history;
+    run_async([&](auto ex) {
+        return [](auto ex2, Rig& r, Messages& h) -> asio::awaitable<TurnEnd> {
+            auto services = r.services();
+            services.scrubber = [] {
+                static const lol::config::Scrubber kShort{std::vector<std::string>{"abcd1234"}};
+                return &kShort;
+            };
+            Agent agent(ex2, r.spec(), std::move(services));
+            auto e = co_await agent.run("look");
+            h = agent.history();
+            co_return e;
+        }(ex, rig, history);
+    });
+    const auto results = results_of(history[2]);
+    REQUIRE(results.size() == 1);
+    const auto& shown = results[0]->content;
+    INFO(shown);
+    CHECK(shown.contains("«redacted» «redacted»"));
+    CHECK_FALSE(shown.contains("abcd1234"));
+    const auto notice = shown.substr(shown.find("[… output saved: "));
+    CHECK(shown.size() - notice.substr(0, notice.find(']') + 1).size() <= kSpillPreview + 2);
+}
+
 TEST_CASE("loop: a spill preview keeps its end behind the header of a private key",
           "[agent][loop]") {
     // Failure first: from the header on all was a key's, and the preview had no tail.

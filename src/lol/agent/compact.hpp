@@ -283,7 +283,7 @@ private:
     std::string prompt_;
     std::int64_t input_budget_;
     KeepReplaced keep_replaced_;
-    // The keys lol knows, as they are now: a part that is cut to fit goes without them.
+    // The keys lol knows, as they are now: the history goes to another model without them.
     std::function<const config::Scrubber*()> scrubber_;
 };
 

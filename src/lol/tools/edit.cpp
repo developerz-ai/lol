@@ -209,7 +209,8 @@ struct Located {
     std::string note{};           // how it was read, when not as it was sent
 };
 
-std::expected<Located, std::string> locate(std::string_view text, const Spec& s, std::size_t n) {
+std::expected<Located, std::string>
+locate(std::string_view text, const Spec& s, std::size_t n, const config::Scrubber* keys) {
     Located out{.match = edit::find(text, s.old), .old = s.old, .replacement = s.replacement};
     if (out.match) {
         return out;
@@ -224,7 +225,7 @@ std::expected<Located, std::string> locate(std::string_view text, const Spec& s,
         }
     }
     // Copied with the line numbers read and grep show.
-    auto found = edit::find_unnumbered(text, s.old, s.replacement);
+    auto found = edit::find_unnumbered(text, s.old, s.replacement, keys);
     if (!found) {
         return std::unexpected(std::format("edit {}: {}", n, found.error()));
     }
@@ -261,7 +262,7 @@ std::expected<std::vector<Planned>, std::string> plan_one(std::string_view text,
             n,
             line));
     }
-    auto there = locate(text, s, n);
+    auto there = locate(text, s, n, keys);
     if (!there) {
         return std::unexpected(std::move(there.error()));
     }
@@ -450,7 +451,7 @@ std::vector<Fold> fold_into_earlier(std::string_view text,
             continue; // in no `new`, or in more than one place
         }
         const auto writer = std::distance(earlier.begin(), host) + 1;
-        const auto there = locate(text, specs[i], i + 1);
+        const auto there = locate(text, specs[i], i + 1, keys);
         if (!there) {
             continue; // refused for what it is, by plan_one
         }

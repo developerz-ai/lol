@@ -713,6 +713,50 @@ TEST_CASE("summary: what is cut to fit the compact model holds no part of a key"
     }
 }
 
+TEST_CASE("summary: another model reads the history without the keys in it", "[agent][compact]") {
+    // Failure first: a history that fit went out as it was, and the compact model may be another
+    // provider's. The one that wrote the history reads what it has cached, word for word.
+    const bool same = GENERATE(false, true);
+    CAPTURE(same);
+    FakeProvider p;
+    p.respond([](const auto&) { return FakeProvider::Reply(say("summary")); });
+    const std::string key(kFakeKey);
+    Messages h{user_message("read .env"),
+               calls({call("a", "bash", {{"command", "curl -H " + key}})}),
+               tool_turn("a", "TOKEN=" + key),
+               say("the token is " + key),
+               user_message("go on")};
+    lol::provider::Request like;
+    like.model = same ? "cheap" : "main";
+    const Messages cached = same ? h : Messages{};
+    auto r = run_co(
+        [](FakeProvider& model,
+           Messages& history,
+           const lol::provider::Request& shape,
+           Messages as_sent) -> asio::awaitable<std::expected<void, Failure>> {
+            Compactor c(
+                model,
+                [] { return std::vector<std::string>{"cheap"}; },
+                "SUMMARISE",
+                0,
+                {},
+                fake_keys);
+            const Pins pins;
+            co_return co_await c.summarise(history, shape, pins, 0, {}, std::move(as_sent));
+        },
+        p,
+        h,
+        like,
+        cached);
+    REQUIRE(r);
+    const auto sent = p.requests().at(0).messages;
+    const auto* const asked = std::get_if<lol::provider::ToolCall>(&sent[1].parts.at(0));
+    REQUIRE(asked != nullptr);
+    const auto text = all_text(sent) + boost::json::serialize(asked->args);
+    CHECK(text.contains("TOKEN="));
+    CHECK(holds_part_of_key(text) == same);
+}
+
 TEST_CASE("summary: a last message larger than the compact budget is cut, not sent whole",
           "[agent][compact]") {
     FakeProvider p;

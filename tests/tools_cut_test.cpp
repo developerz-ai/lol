@@ -7,19 +7,26 @@
 #include "lol/tools/executor.hpp"
 #include "lol/tools/forge/ci_logs.hpp"
 #include "lol/tools/forge/threads.hpp"
+#include "lol/tools/forge/verdict.hpp"
 #include "lol/tools/output.hpp"
 #include "lol/tools/walk.hpp"
+#include "lol/tools/web/fetch.hpp"
+#include "lol/tools/web/look.hpp"
 
 #include "support/fake_key.hpp"
 #include "support/tools_fakes.hpp"
+#include "support/tools_forge_fakes.hpp"
 #include "support/tools_web_fakes.hpp"
 
 #include <boost/json.hpp>
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>
 
+#include <array>
 #include <cstddef>
+#include <filesystem>
 #include <format>
+#include <memory>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -266,6 +273,32 @@ TEST_CASE("cut: a long line of a file, read and searched", "[tools][read][grep][
     }
 }
 
+TEST_CASE("cut: a long line of a mapped file, where a token's prefix is on the edge",
+          "[tools][read][cut]") {
+    // Only the start of the line is read from such a file, so what follows the edge is not known:
+    // the letters that say what the secret is may stay, which everybody has, and not one of its
+    // own.
+    const auto [names, own] = GENERATE(
+        table<std::string, std::string>({{"github_pat_", "11ABCDEFG0123456789_abcdefghijklmnop"},
+                                         {"?X-Amz-Signature=", std::string(64, 'a')}}));
+    const auto secret = names + own;
+    for (std::size_t before = 2000 - secret.size() - 1; before <= 2004; ++before) {
+        CAPTURE(before);
+        Rig rig;
+        lol::test::put(rig.h.dir,
+                       "min.js",
+                       std::format("{} {} {}\nnext line\n{}",
+                                   std::string(before - 1, '.'),
+                                   secret,
+                                   std::string(3000, '.'),
+                                   std::string(2UZ * 1024 * 1024, '\n')));
+        const auto page = rig.call("read", {{"path", "min.js"}, {"limit", 2}});
+        CHECK(page.contains(" … [line cut at "));
+        CHECK(page.contains("\n2: next line\n")); // the next line, and not the rest of this one
+        CHECK(page.contains(names + own.front()) == page.contains(secret));
+    }
+}
+
 TEST_CASE("cut: a line that says why an edit missed", "[tools][edit][cut]") {
     for (const auto at : offsets()) {
         CAPTURE(at);
@@ -286,6 +319,12 @@ TEST_CASE("cut: a line that says why an edit missed", "[tools][edit][cut]") {
         INFO(twice);
         CHECK(twice.contains("edit 2: old is in what edit 1 writes"));
         CHECK_FALSE(holds_cut_key(twice));
+        // A line of `new` behind what may be a line number.
+        const auto number = edit({{{"old", "3: port = 1\n4: host = 2"},
+                                   {"new", "3: port = 1\n9: x = " + keys_from(at, 600)}}});
+        INFO(number);
+        CHECK(number.contains("starts with what may be one more or the text: `9: x = "));
+        CHECK_FALSE(holds_cut_key(number));
     }
 }
 
@@ -319,9 +358,123 @@ TEST_CASE("cut: a line of a CI log", "[tools][forge][cut]") {
     }
 }
 
+TEST_CASE("cut: what gh and a PR say, by the keys of the session", "[tools][forge][cut]") {
+    // Failure first: they knew the shapes of keys alone, and this one has none.
+    for (const auto at : offsets()) {
+        CAPTURE(at);
+        lol::test::FakeGhRunner gh;
+        Rig rig;
+        rig.h.services.gh = &gh;
+        gh.use(rig.h.services.scrubber);
+        const auto said = keys_from(0, 900) + std::string(at, '.'); // its end is shown
+        // Asked for JSON, and for text.
+        gh.on({"api", "graphql"}, {.exit_code = 1, .out = {}, .err = said});
+        const auto refused = rig.h.call(forge::pr_tool(), {{"pr", 12}}).content;
+        INFO(refused);
+        CHECK(refused.contains("exit 1: "));
+        CHECK_FALSE(holds_cut_key(refused));
+        gh.on({"tell"}, {.exit_code = 1, .out = {}, .err = said});
+        const auto text = lol::test::run(rig.h.io, forge::run_text(gh, {"tell"}, rig.h.dir.path()));
+        REQUIRE_FALSE(text.has_value());
+        CHECK(text.error().contains("exit 1: "));
+        CHECK_FALSE(holds_cut_key(text.error()));
+
+        forge::ConversationComment comment;
+        comment.author = "ana";
+        comment.insider = true;
+        comment.id = "c1";
+        comment.body = keys_from(at, 9000);
+        const auto shown = forge::render_conversation({comment}, false, &rig.scrubber);
+        CHECK(shown.contains(" more bytes: all: true]"));
+        CHECK_FALSE(holds_cut_key(shown));
+        forge::Said review;
+        review.author = "ana";
+        review.body = comment.body;
+        CHECK_FALSE(holds_cut_key(forge::render_said({review}, false, &rig.scrubber)));
+
+        const auto waiting = forge::unanswered_of(std::array{comment}, "bob", &rig.scrubber);
+        REQUIRE(waiting.size() == 1);
+        CHECK(waiting[0].said.ends_with(" …"));
+        CHECK_FALSE(holds_cut_key(waiting[0].said));
+        forge::PrFacts facts;
+        facts.state = "OPEN";
+        facts.known = &rig.scrubber;
+        facts.mergeable = "MERGEABLE";
+        facts.merge_state = "CLEAN";
+        forge::Check test;
+        test.name = "test";
+        test.state = forge::CheckState::success;
+        forge::Check bot;
+        bot.name = "bot";
+        bot.state = forge::CheckState::refused;
+        bot.title = comment.body;
+        facts.checks = {test, bot};
+        const auto decision =
+            forge::decide(facts, lol::test::must(forge::parse_time("2026-12-14T10:05:00Z")));
+        INFO(decision.reason);
+        CHECK(decision.reason.contains("which did not look at the change"));
+        CHECK_FALSE(holds_cut_key(decision.reason));
+    }
+}
+
+TEST_CASE("cut: what a page in the browser says", "[tools][web][look][cut]") {
+    const Rig rig;
+    for (const auto at : offsets()) {
+        CAPTURE(at);
+        const auto text = keys_from(at, 900);
+        const json::array nodes{
+            {{"nodeId", "1"}, {"role", {{"value", "RootWebArea"}}}, {"childIds", {"2", "3"}}},
+            {{"nodeId", "2"},
+             {"parentId", "1"},
+             {"role", {{"value", "textbox"}}},
+             {"name", {{"value", text}}},
+             {"value", {{"value", "v" + text}}}},
+            {{"nodeId", "3"},
+             {"parentId", "1"},
+             {"role", {{"value", "StaticText"}}},
+             {"name", {{"value", "s" + text}}}}};
+        const auto outline = web::ax_outline(nodes, 16UZ * 1024, &rig.scrubber);
+        INFO(outline);
+        CHECK(outline.contains("textbox \""));
+        CHECK(outline.contains(" value=\"v"));
+        CHECK(outline.contains("text \"s"));
+        CHECK_FALSE(holds_cut_key(outline));
+    }
+}
+
+TEST_CASE("cut: the last words of a browser that does not start", "[tools][web][look][cut]") {
+    // Failure first: a page's look and a fetch each start one, and knew the shapes of keys alone.
+    const bool look = GENERATE(true, false);
+    const auto size = GENERATE(900UZ, 3000UZ); // read at once, or shortened on the way in, too
+    for (const auto at : offsets()) {
+        CAPTURE(look, size, at);
+        Rig rig;
+        const auto exe = lol::test::put(rig.h.dir,
+                                        "chromium",
+                                        std::format("#!/bin/sh\necho '{}{}' >&2\nexit 1\n",
+                                                    keys_from(0, size),
+                                                    std::string(at, '.')));
+        std::filesystem::permissions(exe, std::filesystem::perms::owner_all);
+        const lol::test::ScopedEnv env{{"PATH", rig.h.dir.path().c_str()}};
+        lol::test::ScriptedHttp http;
+        http.on("https://app.example/",
+                lol::test::response(403, lol::test::web_fixture("blocked_cf.html")));
+        rig.h.services.http = &http;
+        const auto tool = web::web_tool_on(
+            std::make_shared<web::FetchState>(web::FetchLimits{.browser = [exe] { return exe; }}));
+        json::object args{{"urls", {"https://app.example/"}}};
+        if (look) {
+            args["look"] = "desktop";
+        }
+        const auto said = rig.h.call(tool, std::move(args)).content;
+        INFO(said);
+        CHECK(said.contains("chrome: exited before it opened a page: "));
+        CHECK_FALSE(holds_cut_key(said));
+    }
+}
+
 TEST_CASE("cut: a comment on a PR that is shown in part", "[tools][forge][cut]") {
-    // Only the shapes are looked for: a bot's comment has a signed link sooner than this user's
-    // key.
+    // The shapes are looked for whoever asks: a bot's comment may have a signed link.
     const std::string signature(44, 'a');
     for (std::size_t before = forge::kSaidMax - 60; before < forge::kSaidMax; before += 7) {
         CAPTURE(before);
@@ -330,7 +483,6 @@ TEST_CASE("cut: a comment on a PR that is shown in part", "[tools][forge][cut]")
         comment.bot = true;
         comment.body = std::format("{}?sig={}1&x=1 log", std::string(before, '.'), signature);
         const auto shown = forge::render_conversation({comment}, false);
-        const auto part = shown.find("aaaa") != std::string::npos;
-        CHECK(part == shown.contains(signature + "1"));
+        CHECK(shown.contains("aaaa") == shown.contains(signature + "1"));
     }
 }

@@ -246,9 +246,9 @@ std::string round_note(const PrFacts& f) {
 using ReviewOf = std::pair<std::string, std::string>; // bot, commit
 
 // The first line of `body`, cut: enough to know what it is about.
-std::string first_words(std::string_view body) {
+std::string first_words(std::string_view body, const config::Scrubber* known) {
     constexpr std::size_t kMost = 160;
-    const auto shown = config::first_bytes(body.substr(0, body.find('\n')), kMost, nullptr);
+    const auto shown = config::first_bytes(body.substr(0, body.find('\n')), kMost, known);
     return std::format("{}{}", shown, shown.size() < body.size() ? " …" : "");
 }
 
@@ -304,7 +304,7 @@ std::set<ReviewOf> read_words(const json::value& pr, PrFacts& f) {
     auto conversation = conversation_of(comments);
     mark_answered(conversation);
     const auto opener = str_at(pr, {"author", "login"});
-    f.unanswered = unanswered_of(conversation, opener);
+    f.unanswered = unanswered_of(conversation, opener, f.known);
     for (std::size_t i = 0; i < comments.size(); ++i) {
         const auto& c = comments[i];
         const auto& comment = conversation[i];
@@ -394,14 +394,15 @@ std::string dropped_for(const json::value& drop, const PrFacts& f) {
 } // namespace
 
 std::vector<Unanswered> unanswered_of(std::span<const ConversationComment> comments,
-                                      std::string_view opener) {
+                                      std::string_view opener,
+                                      const config::Scrubber* known) {
     std::vector<Unanswered> out;
     for (const auto& c : comments) {
         if (wants_answer(c, opener)) {
             out.push_back({.id = c.id,
                            .updated = c.updated,
                            .author = c.author,
-                           .said = first_words(c.body)});
+                           .said = first_words(c.body, known)});
         }
     }
     return out;
@@ -758,7 +759,7 @@ Decision decide(const PrFacts& f, TimePoint now) {
         if (c.state == CheckState::refused) {
             reason += std::format(". Not counted: {}, which did not look at the change (\"{}\")",
                                   c.name,
-                                  first_words(c.title));
+                                  first_words(c.title, f.known));
         }
     }
     if (!rule.empty() && f.required_checks) {
@@ -774,7 +775,7 @@ Decision decide(const PrFacts& f, TimePoint now) {
                         "when its limit is over, or report the PR as open for this",
                         refused->name,
                         f.base_ref,
-                        first_words(refused->title))};
+                        first_words(refused->title, f.known))};
         }
         std::vector<std::string_view> missing;
         for (const auto& name : *f.required_checks) {
@@ -851,11 +852,13 @@ void read_commit(const json::value& commit, PrFacts& f) {
     }
 }
 
-std::expected<PrFacts, std::string> facts_from_json(const json::value& pr) {
+std::expected<PrFacts, std::string> facts_from_json(const json::value& pr,
+                                                    const config::Scrubber* known) {
     if (!pr.is_object()) {
         return std::unexpected(std::string("no pull request in the response"));
     }
     PrFacts f;
+    f.known = known;
     if (const auto* n = at(pr, {"number"}); n != nullptr && n->is_int64()) {
         f.number = n->as_int64();
     }

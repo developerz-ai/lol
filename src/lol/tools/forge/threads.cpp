@@ -533,10 +533,9 @@ void mark_answered(std::vector<ConversationComment>& comments) {
 
 namespace {
 
-// `body` cut to kSaidMax bytes, with what was cut, unless `all`. A bot's comment may hold a signed
-// link.
-std::string cut_said(std::string_view body, bool all) {
-    const auto shown = all ? body : config::first_bytes(body, kSaidMax, nullptr);
+// `body` cut to kSaidMax bytes, with what was cut, unless `all`.
+std::string cut_said(std::string_view body, bool all, const config::Scrubber* known) {
+    const auto shown = all ? body : config::first_bytes(body, kSaidMax, known);
     const auto left = body.size() - shown.size();
     return std::format(
         "{}{}", shown, left > 0 ? std::format(" [… {} more bytes: all: true]", left) : "");
@@ -544,7 +543,9 @@ std::string cut_said(std::string_view body, bool all) {
 
 } // namespace
 
-std::string render_conversation(const std::vector<ConversationComment>& comments, bool all) {
+std::string render_conversation(const std::vector<ConversationComment>& comments,
+                                bool all,
+                                const config::Scrubber* known) {
     if (comments.empty()) {
         return {};
     }
@@ -573,7 +574,7 @@ std::string render_conversation(const std::vector<ConversationComment>& comments
                                        : tag(it->outsider),
                             it->answered ? " [answered]" : "",
                             it->ours || it->id.empty() ? std::string() : " " + it->id,
-                            cut_said(it->body, all));
+                            cut_said(it->body, all, known));
     }
     const auto& last = comments.back();
     auto out = std::format("\n\nconversation: {} comments ({} by bots); last word: {}",
@@ -598,11 +599,11 @@ std::string render_conversation(const std::vector<ConversationComment>& comments
     return out + list;
 }
 
-std::string render_said(const std::vector<Said>& said, bool all) {
+std::string render_said(const std::vector<Said>& said, bool all, const config::Scrubber* known) {
     std::string out;
     for (const auto& s : said) {
         out += std::format(
-            "\n\n- {}{} ({}): {}", s.author, tag(s.outsider), s.what, cut_said(s.body, all));
+            "\n\n- {}{} ({}): {}", s.author, tag(s.outsider), s.what, cut_said(s.body, all, known));
     }
     return out.empty() ? out
                        : "\n\nsaid outside threads (nothing to resolve: check each claim, fix what "
@@ -819,8 +820,9 @@ asio::awaitable<ToolResult> pr_threads_action(const Args& args, Ctx& ctx) {
     for (const auto& c : conversation) { // read whole here: pr_write merge need not show it again
         gh->state().note_told(c.id, c.updated);
     }
-    const auto shown = render_threads(*threads, view) + render_said(said, view.all) +
-                       render_conversation(conversation, view.all);
+    const auto* const known = ctx.services.known();
+    const auto shown = render_threads(*threads, view) + render_said(said, view.all, known) +
+                       render_conversation(conversation, view.all, known);
     co_return ok(std::format(
         "PR #{}\n{}{}", *pr, shown.contains(tag(true)) ? kOutsider : std::string_view(), shown));
 }

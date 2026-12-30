@@ -94,7 +94,8 @@ struct Unanswered {
 
 // Those among `comments` (answers marked: threads.hpp); never the PR author's own.
 [[nodiscard]] std::vector<Unanswered> unanswered_of(std::span<const ConversationComment> comments,
-                                                    std::string_view opener);
+                                                    std::string_view opener,
+                                                    const config::Scrubber* known = nullptr);
 
 struct PrFacts {
     // Ordered by alignment, the ints and bools last, so the struct carries no padding to speak of.
@@ -133,6 +134,8 @@ struct PrFacts {
     // the rest is green and GitHub still blocks the merge: a required check that never registered
     // on this head is absent from `checks`, and must not read as passed. nullopt: not read.
     std::optional<std::vector<std::string>> required_checks;
+    // Whose keys no cut title or comment goes through (GhRunner::known()).
+    const config::Scrubber* known = nullptr;
     int unresolved_threads = 0;
     int review_rounds = 0;    // heads of this PR that bots reviewed
     bool cross_repo = false;  // the head branch lives in another repository (a fork)
@@ -168,7 +171,8 @@ inline constexpr int kLastRound = 3; // from here on only what breaks normal use
 
 // The pullRequest object of the status GraphQL query → facts. Missing optional branches are fine;
 // a response without a pullRequest is an error.
-[[nodiscard]] std::expected<PrFacts, std::string> facts_from_json(const boost::json::value& pr);
+[[nodiscard]] std::expected<PrFacts, std::string>
+facts_from_json(const boost::json::value& pr, const config::Scrubber* known = nullptr);
 
 // What a Commit of the GraphQL answer says about its checks and workflow runs, added to `facts`.
 void read_commit(const boost::json::value& commit, PrFacts& facts);

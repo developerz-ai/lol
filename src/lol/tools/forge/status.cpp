@@ -380,7 +380,7 @@ fetch_status(GhRunner& gh, std::optional<std::int64_t> pr, const std::filesystem
         co_return std::unexpected(
             std::string("the response has no review thread list; no verdict without it"));
     }
-    auto facts = facts_from_json(*node);
+    auto facts = facts_from_json(*node, gh.known());
     if (!facts) {
         co_return std::unexpected(facts.error());
     }
@@ -418,7 +418,7 @@ fetch_status(GhRunner& gh, std::optional<std::int64_t> pr, const std::filesystem
         if (!whole) {
             co_return std::unexpected(whole.error());
         }
-        facts->unanswered = unanswered_of(*whole, str_at(*node, {"author", "login"}));
+        facts->unanswered = unanswered_of(*whole, str_at(*node, {"author", "login"}), gh.known());
     }
     Status s{.facts = std::move(*facts), .decision = {}};
     s.decision = decide(s.facts, gh.state().now());
@@ -434,7 +434,7 @@ fetch_status(GhRunner& gh, std::optional<std::int64_t> pr, const std::filesystem
         }
         auto all = *node;
         all.as_object()["said"] = json::object{{"nodes", std::move(*reviews)}};
-        if (auto told = facts_from_json(all)) {
+        if (auto told = facts_from_json(all, gh.known())) {
             s.facts.outside = std::move(told->outside);
             s.facts.review_rounds = told->review_rounds;
             s.decision = decide(s.facts, gh.state().now());

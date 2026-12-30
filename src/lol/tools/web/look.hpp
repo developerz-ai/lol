@@ -63,6 +63,8 @@ public:
         SpawnHooks hooks{};
         std::vector<std::string> secret_env{};             // env variables the browser does not get
         std::chrono::milliseconds page_limit = kPageLimit; // one page: load, read, picture
+        // Whose keys no cut line of what a page says goes through (Services::known()).
+        const config::Scrubber* known = nullptr;
     };
 
     // Starts the browser and connects to it.
@@ -112,8 +114,10 @@ private:
                                      bool rooted = true);
 
 // The DevTools accessibility tree (Accessibility.getFullAXTree's `nodes`) as an outline: one line
-// per node that has a role worth naming, at most `max` bytes.
-[[nodiscard]] std::string ax_outline(const boost::json::array& nodes, std::size_t max);
+// per node that has a role worth naming, at most `max` bytes. `known` as in Browser::Spec.
+[[nodiscard]] std::string ax_outline(const boost::json::array& nodes,
+                                     std::size_t max,
+                                     const config::Scrubber* known = nullptr);
 
 struct LookAt {
     std::string url;

@@ -4,6 +4,7 @@
 #include "lol/agent/failover.hpp"
 #include "lol/agent/history.hpp"
 #include "lol/agent/loop.hpp"
+#include "lol/agent/redact.hpp"
 #include "lol/agent/repeat.hpp"
 #include "lol/config/scrub.hpp"
 #include "lol/provider/quirks.hpp"
@@ -82,12 +83,22 @@ std::int64_t bytes_tokens(const provider::Messages& messages) {
     return bytes_to_tokens(bytes);
 }
 
+provider::Messages without_keys(provider::Messages messages, const config::Scrubber* known) {
+    const Scrub scrub = [known](std::string_view text) { return config::scrubbed(text, known); };
+    for (std::size_t i = 0; i < messages.size(); ++i) {
+        if (auto clean = scrub_message(messages[i], scrub); clean != messages[i]) {
+            messages.edit(i) = std::move(clean);
+        }
+    }
+    return messages;
+}
+
 // Cuts a message's text and tool output to about `budget` tokens, keeping each part's head.
-void cut_to(provider::Message& m, std::int64_t budget, const config::Scrubber* known) {
+void cut_to(provider::Message& m, std::int64_t budget) {
     auto left = static_cast<std::size_t>(std::max<std::int64_t>(budget, 0)) * 4;
-    auto cut = [&left, known](std::string& text) {
+    auto cut = [&left](std::string& text) {
         if (text.size() > left) {
-            text = config::scrubbed(config::first_bytes(text, left, known), known);
+            text.resize(utf8_prefix(text, left).size());
             text += "\n[… cut to fit the compact model's input]";
         }
         left -= std::min(left, text.size());
@@ -135,8 +146,7 @@ void lead_with(provider::Messages& msgs, std::string text) {
 // the compactions before, always; then the newest part that fits, starting at a boundary, with a
 // note saying how much of the middle was left out. When not even the last message fits, it is cut
 // down rather than sent whole.
-provider::Messages
-fit_input(provider::Messages msgs, std::int64_t budget, const config::Scrubber* known) {
+provider::Messages fit_input(provider::Messages msgs, std::int64_t budget) {
     if (budget <= 0 || msgs.empty() || bytes_tokens(msgs) <= budget) {
         return msgs;
     }
@@ -148,7 +158,7 @@ fit_input(provider::Messages msgs, std::int64_t budget, const config::Scrubber* 
         first = flat_text(msgs.front());
         const auto share = static_cast<std::size_t>(room / 3) * 4;
         if (first.size() > share) {
-            first = config::scrubbed(config::first_bytes(first, share, known), known) +
+            first = std::string(utf8_prefix(first, share)) +
                     "\n[… cut to fit the compact model's input]";
         }
         room -= bytes_to_tokens(first.size());
@@ -177,7 +187,7 @@ fit_input(provider::Messages msgs, std::int64_t budget, const config::Scrubber* 
             }
             msgs.edit(*start) = user_message(std::move(text));
         }
-        cut_to(msgs.edit(*start), room, known);
+        cut_to(msgs.edit(*start), room);
     }
     provider::Messages out;
     out.append(msgs.begin() + static_cast<std::ptrdiff_t>(*start), msgs.end());
@@ -876,8 +886,12 @@ Compactor::summarise(provider::Messages& history,
         leave_out_last_exchange(as_sent, tail);
     }
     const auto room = cached || budget <= 0 ? 0 : std::max<std::int64_t>(budget - reserved, 1);
+    // What the compact model reads. That one has not seen the tools' output, and may be another
+    // provider's: it gets no key, and what is cut to fit has none to be cut through.
+    auto shown =
+        cached ? std::move(as_sent) : without_keys(history, scrubber_ ? scrubber_() : nullptr);
     auto request = [&](provider::Messages msgs, std::string_view prompt) {
-        msgs = fit_input(std::move(msgs), room, scrubber_ ? scrubber_() : nullptr);
+        msgs = fit_input(std::move(msgs), room);
         if (!sees && !cached) { // that model has taken them, and they are in what it has cached
             (void)drop_images(msgs, "[image left out of what is summarised]");
         }
@@ -911,12 +925,12 @@ Compactor::summarise(provider::Messages& history,
         bytes_to_tokens(part_header(kMost, kMost).size() + 2 +
                         (part_prompt(kMost, kMost).size() - prompt_.size()) + 2) +
         8; // the joins, and the per-message rounding of the header
-    auto parts = room > 0 && bytes_tokens(history) > room
-                     ? split_parts(history, std::max<std::int64_t>(room - part_extra, 1))
+    auto parts = room > 0 && bytes_tokens(shown) > room
+                     ? split_parts(shown, std::max<std::int64_t>(room - part_extra, 1))
                      : std::vector<provider::Messages>{};
     std::expected<std::string, Failure> summary;
     if (parts.size() <= 1) {
-        auto all_at_once = request(cached ? std::move(as_sent) : history, prompt_);
+        auto all_at_once = request(std::move(shown), prompt_);
         summary = co_await ask(std::move(all_at_once), models, on_switch);
     } else {
         std::string merged;

@@ -1140,7 +1140,10 @@ bool has_numbers_of_its_own(std::string_view text, std::string_view mark) {
 } // namespace
 
 std::expected<std::optional<Unnumbered>, std::string>
-find_unnumbered(std::string_view text, std::string_view old, std::string_view replacement) {
+find_unnumbered(std::string_view text,
+                std::string_view old,
+                std::string_view replacement,
+                const config::Scrubber* known) {
     struct Reading {
         ShownText shown;
         Match match;
@@ -1192,7 +1195,7 @@ find_unnumbered(std::string_view text, std::string_view old, std::string_view re
                 "what may be one more or the text: `{}`. Nothing was changed; send `old` and `new` "
                 "without line numbers",
                 n,
-                config::first_bytes(line, kHintLineChars, nullptr))); // the call's own text
+                config::first_bytes(line, kHintLineChars, known)));
         } else {
             out.replacement += line;
         }

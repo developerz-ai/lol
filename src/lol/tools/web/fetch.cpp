@@ -309,11 +309,13 @@ public:
     Chrome(std::function<std::filesystem::path()> find,
            std::filesystem::path profile,
            SpawnHooks hooks,
-           std::vector<std::string> secret_env)
+           std::vector<std::string> secret_env,
+           const config::Scrubber* known)
         : find_(std::move(find))
         , profile_(std::move(profile))
         , hooks_(std::move(hooks))
-        , secret_env_(std::move(secret_env)) {}
+        , secret_env_(std::move(secret_env))
+        , known_(known) {}
 
     asio::awaitable<std::expected<Browser*, std::string>> get() {
         const auto permit = co_await gate_.take();
@@ -328,7 +330,8 @@ public:
                 browser_ = co_await Browser::launch({.exe = std::move(exe),
                                                      .profile_dir = profile_,
                                                      .hooks = hooks_,
-                                                     .secret_env = secret_env_});
+                                                     .secret_env = secret_env_,
+                                                     .known = known_});
             }
         }
         if (!browser_) {
@@ -348,6 +351,7 @@ private:
     std::filesystem::path profile_;
     SpawnHooks hooks_;
     std::vector<std::string> secret_env_;
+    const config::Scrubber* known_;
     Semaphore gate_{1};
     bool tried_ = false;
     std::expected<std::unique_ptr<Browser>, std::string> browser_ =
@@ -692,7 +696,8 @@ run_fetch(std::shared_ptr<FetchState> state, const Args& args, Ctx& ctx) {
         ctx.scratch_dir / "web" /
             std::format("chrome-{:016x}", hash_bytes(ctx.call_id + ctx.session_id)),
         SpawnHooks{.on_spawn = ctx.services.on_spawn, .on_exit = ctx.services.on_exit},
-        ctx.services.secret_env);
+        ctx.services.secret_env,
+        ctx.services.known());
     const Request req{.state = std::move(state),
                       .chrome = chrome,
                       .http = ctx.services.http,

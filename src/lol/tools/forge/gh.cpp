@@ -303,12 +303,13 @@ std::string describe(const std::vector<std::string>& args) {
 namespace {
 
 std::expected<std::string, std::string> text_of(std::string_view label,
-                                                std::expected<GhOutput, std::string> r) {
+                                                std::expected<GhOutput, std::string> r,
+                                                const config::Scrubber* known) {
     if (!r) {
         return std::unexpected(std::format("{}: {}", label, r.error()));
     }
     if (r->exit_code != 0) {
-        auto why = trimmed(config::last_bytes(r->err.empty() ? r->out : r->err, 600, nullptr));
+        auto why = trimmed(config::last_bytes(r->err.empty() ? r->out : r->err, 600, known));
         return std::unexpected(std::format("{}: exit {}: {}", label, r->exit_code, why));
     }
     return std::move(r->out);
@@ -517,7 +518,7 @@ asio::awaitable<std::expected<std::string, std::string>>
 run_text(GhRunner& gh, std::vector<std::string> args, const std::filesystem::path& cwd) {
     const auto label = describe(args);
     auto r = co_await run_paced(gh, args, cwd);
-    co_return text_of(label, std::move(r));
+    co_return text_of(label, std::move(r), gh.known());
 }
 
 asio::awaitable<std::expected<std::string, std::string>>
@@ -531,7 +532,7 @@ run_raw(GhRunner& gh, std::string path, const std::filesystem::path& cwd) {
         std::vector<std::string> plain{"api", std::move(path)};
         r = co_await run_paced(gh, plain, cwd);
     }
-    co_return text_of(label, std::move(r)).transform([](const std::string& s) {
+    co_return text_of(label, std::move(r), gh.known()).transform([](const std::string& s) {
         return plain_text(s);
     });
 }
@@ -551,7 +552,7 @@ run_json(GhRunner& gh, std::vector<std::string> args, const std::filesystem::pat
             !v.as_object().at("data").is_null()) {
             co_return v;
         }
-        auto why = trimmed(config::last_bytes(r->err.empty() ? r->out : r->err, 600, nullptr));
+        auto why = trimmed(config::last_bytes(r->err.empty() ? r->out : r->err, 600, gh.known()));
         co_return std::unexpected(std::format("{}: exit {}: {}", label, r->exit_code, why));
     }
     if (ec) {

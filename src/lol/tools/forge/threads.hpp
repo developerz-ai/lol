@@ -9,6 +9,10 @@
 #include <string>
 #include <vector>
 
+namespace lol::config {
+class Scrubber;
+} // namespace lol::config
+
 namespace lol::tools::forge {
 
 struct ThreadComment {
@@ -85,8 +89,10 @@ parse_comment_page(const boost::json::value& response);
 // The conversation section of pr threads: the count, who had the last word, and what still wants
 // an answer: every comment of a person that has none, a bot's since our last word (all of them
 // with `all`), each cut to kSaidMax unless `all`. Empty for none.
+// `known`: whose keys no cut goes through; null: the key shapes alone.
 [[nodiscard]] std::string render_conversation(const std::vector<ConversationComment>& comments,
-                                              bool all);
+                                              bool all,
+                                              const config::Scrubber* known = nullptr);
 
 struct ThreadPage {
     std::vector<ReviewThread> threads;
@@ -104,7 +110,8 @@ parse_thread_page(const boost::json::value& response);
 
 // What they say, as a reader sees it, each cut to kSaidMax unless `all`. Empty for none.
 inline constexpr std::size_t kSaidMax = 4000;
-[[nodiscard]] std::string render_said(const std::vector<Said>& said, bool all);
+[[nodiscard]] std::string
+render_said(const std::vector<Said>& said, bool all, const config::Scrubber* known = nullptr);
 
 // Which threads `pr threads` shows: unresolved ones (all: resolved too) under `path` (a file, or a
 // directory and everything below it; empty: every path), `limit` of them from `offset`.

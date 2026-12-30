@@ -655,6 +655,7 @@ std::expected<void, Error> Session::open_tools() {
     search_ = std::move(*backend);
     gh_ = std::make_unique<tools::forge::ProcessGhRunner>(scratch_dir_,
                                                           [this] { return secret_env_.names(); });
+    gh_->use([this] { return scrubber_.operator->(); }); // a renewed key replaces it
     gh_->state().wait_first /= test_clock_speed();
     gh_->state().wait_max /= test_clock_speed();
 
