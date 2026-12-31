@@ -26,7 +26,8 @@ Found find(Known known, std::string_view text) {
 }
 
 // Where they are in step(text). It changes a character or an escape sequence whatever stands beside
-// it, so a part of the text becomes the same part of the result.
+// it (a tab is four blanks in every column), so a part of the text becomes the same part of the
+// result.
 Spans moved(Spans spans, std::string_view text, std::string (*step)(std::string_view)) {
     std::size_t done = 0; // of text
     std::size_t size = 0; // of step() of that

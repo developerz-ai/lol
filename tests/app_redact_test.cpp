@@ -182,6 +182,19 @@ TEST_CASE("app: a colour code behind a part of a key that is one itself hides no
           "\x1b[31mred\x1b[0m\t«redacted»");
 }
 
+TEST_CASE("app: a key with a tab in it is hidden whole in every column", "[app]") {
+    // The marks are moved to where the key is once each tab is four blanks, which it is in every
+    // column: were it as wide as a terminal's, the key's last letters would show.
+    const config::Scrubber known{std::vector<std::string>{"abcdef\tSECRET"}};
+    for (std::size_t column = 0; column <= 16; ++column) {
+        const std::string before(column, 'x');
+        CAPTURE(column);
+        CHECK(shown_text({&known}, before + " abcdef\tSECRET") == before + " «redacted»");
+        CHECK(shown_text({&known}, before + "\t\x1b[1mabcdef\tSEC\x1b[0mRET\tz\nabcdef\tSECRET.") ==
+              before + "    «redacted»    z\n«redacted».");
+    }
+}
+
 TEST_CASE("app: a key split by colour codes is found in a stream and in what is stored", "[app]") {
     const auto secrets = scrubber();
     const std::string key{kKey};
