@@ -243,8 +243,8 @@ locate(std::string_view text, const Spec& s, std::size_t n, const config::Scrubb
 // How much of a file is searched for keys at once behind the place of an edit.
 constexpr std::size_t kKeysAhead = 256UZ * 1024;
 
-// Why `old`, which is not in the file, cannot be: a mark of the scrubber in it stands for a key
-// there. Empty: another reason. No line of the file is quoted, as it may be one of the key's.
+// Why `old`, which is not in the file, may not be: a mark of the scrubber in it, where the file has
+// a key. Empty: another reason. No line of the file is quoted, as it may be one of the key's.
 std::expected<std::string, std::string>
 why_missed(Keys& keys, std::string_view old, std::size_t n) {
     const auto mark = config::mark_in(old);
@@ -255,10 +255,11 @@ why_missed(Keys& keys, std::string_view old, std::size_t n) {
     if (!key) {
         return std::unexpected(key.error());
     }
-    return *key ? std::format("edit {}: {} in old stands for a key that is in the file: leave "
-                              "those lines out of old",
-                              n,
-                              mark)
+    return *key ? std::format(
+                      "edit {}: old is not in the file. {} in it may stand for a key that is: "
+                      "leave such lines out of old",
+                      n,
+                      mark)
                 : std::string();
 }
 

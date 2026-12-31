@@ -15,7 +15,7 @@ Every Wednesday. Keep the evals honest and cheap: the free suites run every week
 A dry run that fails is a broken suite: fix it in a PR (the scorer, a task, a fixture), never by loosening what it checks.
 
 ## Paid run, only within the cap
-- **Monthly cap: $10 of model spend, at most $2 per run.** `--budget month` holds it: the run gets what the month has left in `evals/results/budget.jsonl`, never more than $2, a spent month refuses it, and its cost is written into a row of its own. Always pass it: a run without it is counted nowhere, and the cap does not bite.
+- **Monthly cap: $10 of model spend, at most $2 per run.** `--budget month` holds it: the run gets what the month has left in `evals/results/budget.jsonl`, never more than $2 (an agent stops behind the call that reaches it), a spent month refuses it, and its cost is written into a row of its own. Always pass it: a run without it is counted nowhere, and the cap does not bite.
 - Run a paid suite only when `prompts/`, `skills/`, the judge or the tool surface changed on main since the last paid run, and only the suite that change affects. `--max-cost <usd>` beside `--budget month` lowers the cap of one run.
 - Merge the PR of an earlier paid run first, if it is still open: the code counts the rows it finds, and main does not have that one yet.
 

@@ -377,7 +377,7 @@ std::chrono::steady_clock::duration leave_during_maintenance(const lol::store::P
 
 } // namespace
 
-TEST_CASE("app: exit stops maintenance without waiting for its VACUUM, and gives the day back",
+TEST_CASE("app: exit stops maintenance before its VACUUM, and gives the day back",
           "[app][store][slow]") {
     // Proves: a lol that exits while the day's maintenance runs neither goes on to the VACUUM nor
     // counts the day as done.

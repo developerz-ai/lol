@@ -206,10 +206,9 @@ TEST_CASE("edit: an old with a mark of the scrubber says so and shows no line of
         const auto r = h.call(lol::tools::edit_tool(), args);
         INFO(r.content);
         CHECK(r.is_error);
-        CHECK(
-            has(r.content,
-                "edit 1: " + mark +
-                    " in old stands for a key that is in the file: leave those lines out of old"));
+        CHECK(has(r.content,
+                  "edit 1: old is not in the file. " + mark +
+                      " in it may stand for a key that is: leave such lines out of old"));
         CHECK_FALSE(has(r.content, "read the file again"));
         CHECK_FALSE(has(r.content, "1111"));
         CHECK_FALSE(has(r.content, "2222"));
@@ -294,7 +293,7 @@ TEST_CASE("edit: the marks of the scrubber go into a file without a key", "[tool
                                one_edit(p, "lol takes KEY=x out.\nand " + mark, "nothing"));
     INFO(missed.content);
     CHECK(missed.is_error);
-    CHECK_FALSE(has(missed.content, "stands for a key"));
+    CHECK_FALSE(has(missed.content, "stand for a key"));
     CHECK(has(missed.content, "2: lol takes KEY=x out."));
 
     CHECK_FALSE(h.call(lol::tools::edit_tool(), one_edit(p, "KEY=x", "KEY=" + mark)).is_error);

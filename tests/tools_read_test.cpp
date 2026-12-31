@@ -15,6 +15,7 @@
 #include <format>
 #include <fstream>
 #include <optional>
+#include <ranges>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -907,7 +908,9 @@ TEST_CASE("write: a key that read does not show is not lost, whatever came befor
         INFO(r.content);
         CHECK(r.is_error);
         CHECK(has(r.content, "change the other lines with edit"));
-        CHECK_FALSE(lol::config::scrubbed(r.content, &rig.scrubber) != r.content); // quotes no key
+        for (const auto line : std::views::split(kThreeLines, '\n')) { // quotes none of the key
+            CHECK_FALSE(has(r.content, std::string_view(line)));
+        }
         CHECK(on_disk() == before);
     };
     refused("a = 1\nb = 2\n"); // never read

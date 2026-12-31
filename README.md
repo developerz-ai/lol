@@ -79,7 +79,7 @@ Each opens your browser and shows a code. Sign in, compare the code, approve. Th
 No router yet? [Set one up](https://github.com/developerz-ai/multi-ai-router#-quick-start), it is open source. More on [two routers side by side](docs/guide/providers.md#two-orgs-two-routers), and on [other providers](docs/guide/providers.md).
 
 ## Measured
-By `bench/run.sh` on the v1.16.1 release binary, on a GitHub runner, 2026-12-30 ([the run](https://github.com/developerz-ai/lol/actions/runs/52748051293), [every release](https://developerz-ai.github.io/lol/measured.html)). GitHub picks the processor, and this one (EPYC 7763) is the slowest we have been given: the first token is over its budget on it, as [the limits](docs/idea/00-thesis.md#limits) say.
+By `bench/run.sh` on the v1.16.1 release binary, on a GitHub runner, 2026-12-30 ([the run](https://github.com/developerz-ai/lol/actions/runs/52748051293), [every release](https://developerz-ai.github.io/lol/measured.html)). GitHub picks the processor, and this one (EPYC 7763) is the slowest of those we noted: this release's first token is over its budget on it, as [the limits](docs/idea/00-thesis.md#limits) say.
 
 | | measured | budget |
 |---|---|---|

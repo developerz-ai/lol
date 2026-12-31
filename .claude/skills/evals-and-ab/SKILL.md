@@ -20,7 +20,7 @@ The harness's own tests are free and run in the gate's `bench` stage: `python3 -
 
 ## Rules
 1. **Dry first.** Every change to a suite, a task or a scorer passes its dry run before a cent is spent: a scorer that cannot tell the gold answer from the null one measures nothing.
-2. **Paid runs are capped before they start, by the ledger** (`evals/results/budget.jsonl`): `--budget <pool>` takes the cap from what the pool has left and writes the run's cost into a row of its own, so many runs cannot add up past it.
+2. **Paid runs are capped before they start, by the ledger** (`evals/results/budget.jsonl`): `--budget <pool>` takes the cap from what the pool has left and writes the run's cost into a row of its own, so many runs cannot add up past it by more than the last call of an agent, which stops only behind the call that reaches its cap.
    - `--budget month`: this month's pool, $10 a month and at most $2 a run, for a run no plan set money aside for. A plan's pool (`--budget m7`) is counted by itself.
    - `evals/run.sh budget` shows what this month has cost (its first line) and what each pool has left.
    - `--max-cost` beside it only lowers the cap. Alone it is counted nowhere: add the run's `spend` row by hand, its `run` the raw result file, or the harness's tests fail.
