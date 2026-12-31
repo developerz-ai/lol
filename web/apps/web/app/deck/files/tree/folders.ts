@@ -120,13 +120,17 @@ export const createFolders = (
       asked.delete(dir);
     },
     move: (was, to) => {
+      const isMoved = (dir: string): boolean =>
+        isIn(was, dir) || (to !== undefined && isIn(to, dir));
+      // What is still on its way was said of what had that name before.
+      for (const [dir, turn] of turns) if (isMoved(dir)) turns.set(dir, turn + 1);
       lists.move(box, was, to);
       const next = new Map<string, Folder>();
       for (const [dir, folder] of now) {
         if (!isIn(was, dir)) next.set(dir, folder);
         else if (to !== undefined) next.set(movedPath(dir, was, to), folder);
       }
-      for (const dir of [...asked]) if (isIn(was, dir)) asked.delete(dir);
+      for (const dir of [...asked]) if (isMoved(dir)) asked.delete(dir);
       tell(next);
     },
   };

@@ -351,6 +351,24 @@ const editor = (it: Driver): void => {
     expect(field()).toBeNull();
   });
 
+  test('read again after it was edited, the search gives its keys to the text that is there', async () => {
+    file.now = 'one two\none\n';
+    await edit();
+    const gone = field();
+    await it.press('Read');
+    expect(field()).toBeNull();
+    await hold('f', { ctrlKey: true });
+    await it.type('dialog search input', 'two');
+    await it.key('dialog search', 'Escape');
+    expect(document.activeElement === (view() as never)).toBe(true);
+    expect(document.activeElement === (gone as never)).toBe(false);
+    // And it begins where somebody is there, not where they were in the field.
+    await hold('f', { ctrlKey: true });
+    await it.type('dialog search input', 'one');
+    expect(it.text('dialog search [role="status"]')).toBe('1 of 2');
+    await it.key('dialog search', 'Escape');
+  });
+
   test('E begins to edit, and the head says which file it is', async () => {
     await read();
     expect(head()).toContain('src\u00a0/\u00a0a.ts');

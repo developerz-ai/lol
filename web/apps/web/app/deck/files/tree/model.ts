@@ -7,7 +7,7 @@ import type { Names } from '../names';
 import { above, between, inFolder, isIn, isUnder, nameOf } from '../paths';
 import type { ReposHere } from '../repos-here';
 import type { FilesState } from '../window-state';
-import { createDeeds } from './deeds';
+import { createDeeds, type DeedsOf } from './deeds';
 import { createFolders } from './folders';
 import { keepFresh } from './fresh';
 import { type FieldAt, type Item, isItem, shownIn } from './rows';
@@ -24,13 +24,15 @@ export interface TreeModelOf {
   readonly here: ReposHere;
   readonly state: FilesState;
   readonly names: Pick<Names, 'forget'>;
+  readonly unsavedAt: DeedsOf['unsavedAt'];
 }
 
 /** All folders that this row stands for: more than one in a chain. */
 const foldersOf = ({ top, path }: Item): readonly string[] =>
   top === path ? [top] : [top, ...between(top, path), path];
 
-export const createTreeModel = ({ deck, box, repos, here, state, names }: TreeModelOf) => {
+export const createTreeModel = (of: TreeModelOf) => {
+  const { deck, box, repos, here, state, names, unsavedAt } = of;
   const folders = createFolders(deck, box, here.found);
   const [field, setField] = createSignal<Naming>();
   const shown = createMemo(() =>
@@ -56,7 +58,7 @@ export const createTreeModel = ({ deck, box, repos, here, state, names }: TreeMo
   });
   keepFresh({ told: here.told, marks: here.marks, dirs, folders, onStir: names.forget });
   const deeds = createDeeds({
-    ...{ deck, box, state, folders, names, repos, here },
+    ...{ deck, box, state, folders, names, repos, here, unsavedAt },
     dirs: () => untrack(dirs),
   });
 
@@ -85,9 +87,9 @@ export const createTreeModel = ({ deck, box, repos, here, state, names }: TreeMo
     shown,
     deeds: {
       ...deeds,
-      remove: async (path: string, kind: 'dir' | 'file'): Promise<void> => {
+      remove: async (path: string, kind: 'dir' | 'file', seen?: number): Promise<void> => {
         const next = beside(path);
-        await deeds.remove(path, kind);
+        await deeds.remove(path, kind, seen);
         setActive(next);
       },
     },

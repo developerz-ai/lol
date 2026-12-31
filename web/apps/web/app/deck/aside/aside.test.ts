@@ -195,6 +195,29 @@ describeStage(
       waits.resolve(null);
       await it.until(() => !here().slice(0, here().indexOf('Changes')).includes('#14'));
     });
+
+    test('the same number in another repository is another pull request, and stays in the list', async () => {
+      const url = 'https://github.com/acme/shop/pull/14';
+      it.stage().answer('repo.pr', () => ({ number: 14, state: 'open', title: 'cart', url }));
+      says(it, [], {
+        repo: {
+          ...{ root: SHOP, branch: 'fix/cart', commit: 'a2', upstream: null },
+          ...{ ahead: 0, behind: 0 },
+        },
+      });
+      const list = () => here().slice(here().indexOf('Changes'));
+      const other = { number: 14, state: 'open', title: 'guide', repo: 'acme/docs' };
+      it.stage().nav.go({ at: 'fleet' });
+      await it.settle();
+      it.stage().nav.go({ at: 'session', session: TASK });
+      await it.until(() => here().includes('fix/cart#14 cart open'));
+      const prs = [{ number: 14, state: 'open', url }, other];
+      it.stage().push(TASK, at([{ t: 'prs', prs }], later));
+      await it.settle();
+      // The branch's own stands above, once.
+      expect(list().match(/#14/g)).toHaveLength(1);
+      expect(list()).toContain('acme/docs#14guide');
+    });
   },
   { globals: task.globals, media: WIDE },
 );

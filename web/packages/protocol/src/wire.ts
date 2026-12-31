@@ -193,19 +193,32 @@ export interface Calls {
   /**
    * For good: a folder with all that is in it, of a link the link alone. Refused with `not_allowed`
    * for what holds more than a person means: `/`, their home and what it is in, a repository, a disk;
-   * with `changed` when it is no longer of the `kind` that they were asked about.
+   * with `changed` when it is no longer of the `kind` that they were asked about, or was last written
+   * at another time than `seen`, the `at` that git's list had.
    */
   'files.delete': {
-    in: { readonly box: string; readonly path: string; readonly kind: 'file' | 'dir' };
+    in: {
+      readonly box: string;
+      readonly path: string;
+      readonly kind: 'file' | 'dir';
+      readonly seen?: number;
+    };
     out: null;
   };
   /**
    * As the last commit has it. What was changed in it since is lost, so it is only done to what the
    * person has seen, and else refused with `changed`: `seen` is the `stamp` of its text, or the `at`
-   * that git's list had, or null for a file that is gone, in the folder and by git's own word.
+   * that git's list had, or null for a file that is gone, in the folder and by git's own word. What is
+   * staged and is neither that text nor the last commit's (`isStagedApart`) is lost as well, so that
+   * is refused with `changed` until `isStagedToo` says that the person was told.
    */
   'files.restore': {
-    in: { readonly box: string; readonly path: string; readonly seen: string | number | null };
+    in: {
+      readonly box: string;
+      readonly path: string;
+      readonly seen: string | number | null;
+      readonly isStagedToo?: boolean;
+    };
     out: null;
   };
   /**
@@ -229,8 +242,12 @@ export interface Calls {
   /**
    * The pull request of the branch that is checked out where this folder is, as `gh` on the server
    * tells it: `null` when there is none, and also when `gh` cannot say. It asks GitHub each time.
+   * Refused with `changed` when `branch` is not the one that is checked out by then.
    */
-  'repo.pr': { in: { readonly box: string; readonly dir: string }; out: Pr | null };
+  'repo.pr': {
+    in: { readonly box: string; readonly dir: string; readonly branch: string };
+    out: Pr | null;
+  };
   /** What could be freed. */
   'box.reclaim': { in: { readonly box: string }; out: readonly Reclaim[] };
   'box.clean': {

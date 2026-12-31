@@ -130,8 +130,11 @@ const sides = (it: Driver): void => {
     expect(it.text('dialog nav')).toContain('Not saved');
     await it.press('src/b.ts');
     expect(tabs()).toEqual(['src/a.ts*', '<src/b.ts*>']);
-    await fire('dialog textarea', 'focus');
-    expect(await press('KeyW', { altKey: true, key: '∑' })).toBe(true);
+    // While somebody types a Mac has a sign of its own there.
+    (it.page().find('dialog textarea') as unknown as HTMLElement).focus();
+    expect(await press('KeyW', { altKey: true, key: '∑' })).toBe(false);
+    expect(tabs()).toEqual(['src/a.ts*', '<src/b.ts*>']);
+    expect(await press('KeyW', { altKey: true })).toBe(true);
     expect(tabs()).toEqual(['<src/a.ts*>']);
     await it.press('Close a.ts');
     expect([tabs(), it.text('dialog')]).toEqual([[], expect.stringContaining('Pick a file')]);
@@ -254,7 +257,63 @@ const sides = (it: Driver): void => {
     await shows('src/a.ts');
   });
 
+  test('where the file lies over the list, the arrows walk the list alone', async () => {
+    await open();
+    await reopen({ side: 'search' });
+    await it.type('dialog input[data-keys]', 'total');
+    await it.until(() => lines().length === 3);
+    const isOpen = () => window_()?.getAttribute('data-open') === 'true';
+    await fire('dialog input[data-keys]', 'keydown', { key: 'ArrowDown' });
+    await fire('dialog input[data-keys]', 'keydown', { key: 'ArrowDown' });
+    expect([picked(), isOpen(), tabs()]).toEqual(['return total;', false, []]);
+    expect(document.activeElement === (sought() as never)).toBe(true);
+    await fire('dialog input[data-keys]', 'keydown', { key: 'Enter' });
+    await shows('src/b.ts');
+    expect([isOpen(), document.activeElement === (sought() as never)]).toEqual([true, false]);
+    // A finger on a line means that one.
+    await reopen({ side: 'search' });
+    await it.until(() => lines().length === 3);
+    await fire(all('dialog [role="option"]')[2] as Element, 'click');
+    await shows('notes.txt');
+    expect(isOpen()).toBe(true);
+  });
+
+  test('Enter before the lines are here opens none of what was looked for before', async () => {
+    it.media.add('(min-width: 48rem)');
+    await open();
+    await reopen({ side: 'search' });
+    await it.type('dialog input[data-keys]', 'total');
+    await it.until(() => lines().length === 3);
+    const late = Promise.withResolvers<void>();
+    it.stage().answer('files.search', async () => {
+      await late.promise;
+      return { lines: [{ name: 'notes.txt', line: 1, text: 'other', at: [] }], more: false };
+    });
+    await it.type('dialog input[data-keys]', 'other');
+    const asked = it.asked('files.search').length;
+    await fire('dialog input[data-keys]', 'keydown', { key: 'Enter' });
+    await fire('dialog input[data-keys]', 'keydown', { key: 'ArrowDown' });
+    expect([tabs(), picked()]).toEqual([[], '']);
+    // It does not wait for a pause then.
+    await it.until(() => it.asked('files.search').length === asked + 1);
+    late.resolve();
+    await it.until(() => lines().length === 1);
+    await fire('dialog input[data-keys]', 'keydown', { key: 'Enter' });
+    await shows('notes.txt');
+    it.media.clear();
+  });
+
+  test('a search that found nothing in its time is not said to have looked at all of it', async () => {
+    await open();
+    await reopen({ side: 'search' });
+    it.stage().answer('files.search', () => ({ lines: [], more: true }));
+    await it.type('dialog input[data-keys]', 'total');
+    await it.until(() => it.text('dialog [role="status"]').includes('took too long'));
+    expect(it.text('dialog [role="status"]')).not.toContain('No line matches');
+  });
+
   test('the lines that have a word are walked with the arrows, and Enter goes into the file', async () => {
+    it.media.add('(min-width: 48rem)');
     await open();
     expect(await press('KeyF', { ctrlKey: true, shiftKey: true })).toBe(true);
     await it.until(() => sought() !== null);
@@ -307,6 +366,7 @@ const sides = (it: Driver): void => {
     }));
     await ask('x');
     await it.until(() => it.text('dialog [role="status"]').startsWith('These are the first'));
+    it.media.clear();
   });
 
   test('an older relay cannot search, and what is no pattern is said in the server’s words', async () => {

@@ -34,7 +34,7 @@ const notSeen = (): ReturnType<typeof refuse> =>
 const rootOf = (path: string): string => /^.*?\/workspace\/[^/]+\/[^/]+/.exec(path)?.[0] ?? path;
 
 export interface ScriptedFiles extends Files {
-  pr(dir: string): Promise<Pr | null>;
+  pr(dir: string, branch: string): Promise<Pr | null>;
 }
 
 export const scriptedFiles = (
@@ -115,10 +115,12 @@ export const scriptedFiles = (
       const [{ repo, name }, place] = [one(from), at(to)];
       repo.move(name, place.repo, place.name);
     },
-    delete: async (path, kind) => {
+    delete: async (path, kind, seen) => {
       const { repo, name } = one(path);
       const isFile = repo.get(name) !== undefined;
-      if (repo.has(name) && isFile !== (kind === 'file')) throw notSeen();
+      const isSeen =
+        isFile === (kind === 'file') && (seen ?? repo.timeOf(name)) === repo.timeOf(name);
+      if (repo.has(name) && !isSeen) throw notSeen();
       repo.delete(name);
     },
     restore: async (path, seen) => {
@@ -136,8 +138,11 @@ export const scriptedFiles = (
       const { repo, name } = at(dir);
       return repo.search(name, wanted);
     },
-    pr: async (dir) => {
-      const [name = 'shop', org = 'acme'] = at(dir).repo.root.split('/').toReversed();
+    pr: async (dir, branch) => {
+      const { repo } = at(dir);
+      if (repo.branch !== branch)
+        throw refuse('changed', 'Another branch is checked out there by now.');
+      const [name = 'shop', org = 'acme'] = repo.root.split('/').toReversed();
       return {
         number: 45,
         title: 'Let a customer change an order after paying',

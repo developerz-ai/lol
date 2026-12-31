@@ -1,5 +1,5 @@
 # Makes, moves and deletes for the page: make <file or dir> <path>, move <from> <to>, or
-# delete <file or dir> <path>.
+# delete <file or dir> <path> [when it was last written, in milliseconds].
 # 3: not there. 4: not allowed. 12: that name is taken. 13: it will not, and says a word for why.
 # 14: a file has the name of a folder on the way. 15: some of it is still there. 17: it is not what was
 # asked about, and a word for that.
@@ -78,6 +78,10 @@ case $1 in
     # As the tree has it: a link is what it leads to, and one that leads nowhere is a file.
     if [[ -d $at ]]; then kind='dir'; else kind='file'; fi
     [[ $kind == "$2" ]] || { printf kind && exit 17; }
+    if [[ ${4-} ]]; then
+      now=$(stat -c %.3Y -- "$at" 2>/dev/null)
+      [[ $now == *.* && $((10#${now/./})) == "$4" ]] || { printf seen && exit 17; }
+    fi
     if [[ $kind == dir && ! -L $at ]]; then
       # A worktree has a file of that name, and work in it that is nowhere else.
       while IFS= read -rd '' each; do

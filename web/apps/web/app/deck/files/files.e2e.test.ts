@@ -8,6 +8,7 @@ import {
   expect,
   type PageLike,
   pressKey,
+  setViewport,
 } from '@ultimat3/testing';
 import { startFake } from '../../../../../packages/relay/dev/fake-relay';
 
@@ -390,5 +391,36 @@ e2eTest(
     await hasKeys('package.json');
     const said = (await consoleMessages(page)).map(({ text }) => text);
     expect(said.filter((text) => /\[[A-Z]+(?:_[A-Z]+)+\]/.test(text))).toEqual([]);
+  },
+);
+
+e2eTest(
+  'in a narrow window the arrows walk what was found, and Enter goes to it',
+  async ({ page }) => {
+    const { run, until } = await start(page);
+    await run(`${FILES}.click()`);
+    await until(row('src'));
+    await setViewport(page, { width: 390, height: 800 });
+    const field = `document.querySelector('dialog input[data-keys]')`;
+    await run(`[...document.querySelectorAll('dialog [role="tab"]')]
+    .find((one) => one.innerText.trim() === 'Search').click()`);
+    await until(field);
+    await run(`(() => {
+    ${field}.focus();
+    ${field}.value = 'order';
+    ${field}.dispatchEvent(new InputEvent('input', { bubbles: true }));
+  })()`);
+    await until(`document.querySelectorAll('dialog [role="option"]').length > 2`);
+    await pressKey(page, 'ArrowDown');
+    await pressKey(page, 'ArrowDown');
+    await until(`document.querySelectorAll('dialog [role="option"]')[1].ariaSelected === 'true'`);
+    expect(
+      await run<boolean>(`document.activeElement === ${field} && ${field}.checkVisibility()`),
+    ).toBe(true);
+    await pressKey(page, 'Enter');
+    await until(`document.querySelector('dialog [data-file]')?.checkVisibility()`);
+    await until(`!${field}.checkVisibility()`);
+    await setViewport(page, { width: 1280, height: 720 });
+    await until(`${field}.checkVisibility()`);
   },
 );

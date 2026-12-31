@@ -1,31 +1,32 @@
 // Files and folders made, moved and deleted from the page. Nothing here ever takes the place of
 // something that is there, and nothing goes that is more than a person means.
-import { posix } from 'node:path';
 import { refuse } from '../problem';
-import { checked, type Runs, runner } from './refusal';
+import { exact, type Runs, runner } from './refusal';
 import script from './scripts/edit.sh' with { type: 'text' };
 
 export interface Edit {
   make(path: string, kind: 'file' | 'dir'): Promise<void>;
   move(from: string, to: string): Promise<void>;
-  /** Refused with `changed` when it is no longer of that kind, a link being what it leads to. */
-  delete(path: string, kind: 'file' | 'dir'): Promise<void>;
+  /**
+   * Refused with `changed` when it is no longer of that kind, a link being what it leads to, or was
+   * last written at another time than `seen`, the `at` that git's list had.
+   */
+  delete(path: string, kind: 'file' | 'dir', seen?: number): Promise<void>;
 }
 
 /** A folder can have a hundred thousand files. */
 const DELETE_MS = 5 * 60_000;
 
-/** As it is written, without `..` and a slash at its end: those would name another thing. */
-const plain = (path: string): string => {
-  const at = posix.normalize(checked(path));
-  return at === '/' ? at : at.replace(/\/$/, '');
-};
+/** Without a slash at its end: of a link that would be what it leads to. Two are as one. */
+const plain = (path: string): string =>
+  exact(path)
+    .replace(/\/+/g, '/')
+    .replace(/(?<=.)\/$/, '');
 
 /** A name for something that is not there yet. */
 const fresh = (path: string): string => {
-  const at = plain(path);
-  if (at === '/' || /\/\.{0,2}$/.test(path)) throw refuse('invalid', 'This is no name for a file.');
-  return at;
+  if (path.endsWith('/')) throw refuse('invalid', 'This is no name for a file.');
+  return plain(path);
 };
 
 export const editOf = (line: Runs): Edit => {
@@ -37,8 +38,8 @@ export const editOf = (line: Runs): Edit => {
     move: async (from, to) => {
       await run(['move', plain(from), fresh(to)]);
     },
-    delete: async (path, kind) => {
-      await run(['delete', kind, plain(path)], { timeoutMs: DELETE_MS });
+    delete: async (path, kind, seen) => {
+      await run(['delete', kind, plain(path), String(seen ?? '')], { timeoutMs: DELETE_MS });
     },
   };
 };

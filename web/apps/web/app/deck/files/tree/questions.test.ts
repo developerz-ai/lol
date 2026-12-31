@@ -156,6 +156,93 @@ const questions = (it: Driver): void => {
     expect(asks()).toBe('');
   });
 
+  test('a file that is another one by now is not deleted before somebody says so once more', async () => {
+    await open();
+    await menu('notes.txt');
+    await choose('Delete');
+    await it.until(() => asks().includes('so you can bring it back.'));
+    const deleted = () => it.asked('files.delete').length;
+    const before = deleted();
+    // As the last commit has it, when they were asked. Then somebody writes in it.
+    server.files.set('notes.txt', 'an hour of work');
+    await it.press('Delete notes.txt');
+    await it.until(() => asks().includes('changed in the meantime'));
+    expect(deleted()).toBe(before);
+    expect(asks()).toContain('What changed since is gone for good.');
+    expect(asks()).not.toContain('so you can bring it back.');
+    // Written once more in the very moment: the relay sees that one.
+    const { files } = server;
+    const { answer } = it.stage();
+    answer('files.changed', () => {
+      const told = {
+        ...{ path: path('notes.txt'), name: 'notes.txt', state: 'changed' as const },
+        at: 1001,
+      };
+      const repo = { root: server.root, branch: 'main', commit: '1a2b3c4', upstream: null };
+      return { files: [told], more: false, repo: { ...repo, ahead: 0, behind: 0 } };
+    });
+    files.set('notes.txt', 'two hours of work');
+    await it.press('Delete notes.txt');
+    await it.until(() => deleted() === before + 1);
+    expect(last('files.delete')).toMatchObject({ kind: 'file', seen: 1001 });
+    await it.until(() => asks().includes('changed in the meantime'));
+    expect(files.get('notes.txt')).toBe('two hours of work');
+    await it.press('Keep');
+    expect([asks(), focused()]).toEqual(['', 'notes.txt']);
+  });
+
+  test('a file that is gone by the time somebody answers is said to be', async () => {
+    await open();
+    await menu('notes.txt');
+    await choose('Delete');
+    await it.until(() => asks() !== '');
+    server.files.delete('notes.txt');
+    await it.press('Delete notes.txt');
+    await it.until(() => asks().includes('It is not there any more.'));
+    await it.until(() => isGone('notes.txt'));
+    await it.press('Keep');
+    expect(asks()).toBe('');
+  });
+
+  test('what is staged is lost as well when a file is rolled back, and that is said first', async () => {
+    await open();
+    server.files.set('notes.txt', 'an edit');
+    server.staged.set('notes.txt', 'the one that was staged');
+    await again();
+    await it.until(() => stateOf('notes.txt') === 'changed');
+    await menu('notes.txt');
+    await choose('Roll back');
+    await it.until(() => asks() !== '');
+    expect(asks()).toContain('A different version of it is staged');
+    await it.press('Roll back');
+    await it.until(() => server.files.get('notes.txt') === 'notes');
+    expect(last('files.restore')).toMatchObject({ isStagedToo: true });
+    // Staged after they were asked, they are asked again; until then nobody has said so.
+    server.files.set('notes.txt', 'an edit');
+    await again();
+    await it.until(() => stateOf('notes.txt') === 'changed');
+    await menu('notes.txt');
+    await choose('Roll back');
+    await it.until(() => asks() !== '');
+    expect(asks()).not.toContain('staged');
+    server.staged.set('notes.txt', 'a third text');
+    await it.press('Roll back');
+    await it.until(() => asks().includes('A different version of it is staged'));
+    expect(last('files.restore')).not.toHaveProperty('isStagedToo');
+    expect(server.files.get('notes.txt')).toBe('an edit');
+    await it.press('Keep');
+    // The one press that brings a file back asks then, too.
+    server.files.delete('notes.txt');
+    await again();
+    await it.until(() => isGone('notes.txt'));
+    await menu('notes.txt');
+    await choose('Roll back');
+    await it.until(() => asks().includes('A different version of it is staged'));
+    expect(server.files.has('notes.txt')).toBe(false);
+    await it.press('Roll back');
+    await it.until(() => server.files.get('notes.txt') === 'notes');
+  });
+
   test('a file that is a folder by now is not deleted with all that is in it', async () => {
     await open();
     await key('notes.txt', 'Delete');

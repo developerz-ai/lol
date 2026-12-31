@@ -199,6 +199,20 @@ test('a few edits in a large file are found, however it was changed besides', ()
   expect(hunks.length).toBeGreaterThan(2000);
 });
 
+test('hundreds of changes among lines that are all there many times are each their own', () => {
+  const block = (n: number, b: string): readonly string[] => ['a', n % 2 === 0 ? b : 'b'];
+  const all = (b: string) => Array.from({ length: 600 }, (_, n) => block(n, b)).flat();
+  const [was, now] = [text(...all('b')), text(...all('c'))];
+  const hunks = hunksOf(was, now);
+  expect(hunks).toHaveLength(300);
+  expect(hunks.every((hunk) => hunk.was[1] - hunk.was[0] === 1)).toBe(true);
+  expect(applied(was, now, hunks[7] as Hunk).split('c')).toHaveLength(300);
+  // With lines that came and went besides, from one end to the other.
+  const more = text(...all('c').flatMap((line, n) => (n % 7 === 0 ? [line, 'a'] : [line])));
+  expect(redone(was, more, hunksOf(was, more))).toBe(more);
+  expect(hunksOf(was, more).length).toBeGreaterThan(250);
+});
+
 test.each([
   ['another file', large(50_000)],
   ['its halves changed over', [...large(0).slice(4000), ...large(0).slice(0, 4000)]],

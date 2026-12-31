@@ -1,7 +1,7 @@
 # Next
 
-- **On the web, a second sidebar shows what changed in the repository you are in:** the branch, its pull request with the checks, and every changed, new or deleted file with its lines, a few seconds after an agent wrote it. It stands on the right beside every task and terminal, and `Alt+Shift+G` hides it. A task's to-do list, agents and cost are below it now. Both sidebars can be dragged wider or narrower.
-- **On the web, see what changed in a file as in an IDE:** bars beside the line numbers, the old lines one press away, **Roll back** for one place or the whole file, and all changes in two columns or one. `F7` goes through every change of every file.
+- **On the web, a second sidebar shows what changed in the repository you are in:** the branch, its pull request with the checks, and every changed, new or deleted file with its lines (the first 1,000), a few seconds after an agent wrote it. It stands on the right beside every task and terminal, and `Alt+Shift+G` hides it. A task's to-do list, agents and cost are below it now. Both sidebars can be dragged wider or narrower.
+- **On the web, see what changed in a file as in an IDE:** bars beside the line numbers, the old lines one press away, **Roll back** for one place or the whole file, and all changes in two columns or one. `F7` goes through every change of every file in that list.
 - **On the web, the editor has colours, line numbers and the same marks while you type,** and Tab, comments and moving lines work as you expect.
 - **On the web, make, rename, move and delete files and folders** in the tree, search in all files, and keep several files open as tabs.
 - **On the web, lol is dark now,** with calmer colours. The light theme and its switch are gone.

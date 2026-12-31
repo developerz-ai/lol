@@ -7,7 +7,7 @@ import { createSignal, flush } from 'solid-js';
 import { Kit, startKit } from '../../parts/kit';
 import { Text } from '../../parts/text';
 import { DiffView } from './diff-view';
-import { SCENES, type SceneName } from './sample';
+import { SCENES, type Scene, type SceneName } from './sample';
 import { keepSideBySide } from './sides';
 
 export interface DiffProps {
@@ -33,7 +33,7 @@ export interface DiffHook {
 export function mount(el: HTMLElement, props: DiffProps): () => void {
   startKit();
   if (props.isWide === true) keepSideBySide(() => localStorage, true);
-  const [texts, setTexts] = createSignal<{ was: string; now: string }>(SCENES[props.scene]);
+  const [texts, setTexts] = createSignal<Scene>(SCENES[props.scene]);
   const asked: [string, string | number][] = [];
   const to = (next: Partial<ReturnType<typeof texts>>): void => {
     setTexts((before) => ({ ...before, ...next }));
@@ -58,6 +58,7 @@ export function mount(el: HTMLElement, props: DiffProps): () => void {
               <DiffView
                 was={texts().was}
                 now={texts().now}
+                isNew={texts().isNew}
                 language="script"
                 label={props.label}
                 ref={(element) => lolDiff?.view(element)}

@@ -373,10 +373,10 @@ export class ScriptedBox extends ScriptedSessions implements BoxHost {
     this.pace === 0 ? undefined : (millis, act) => this.later(millis, act),
   );
 
-  async pr(dir: string): Promise<Pr | null> {
+  async pr(dir: string, branch: string): Promise<Pr | null> {
     this.ready();
     await this.takes(600);
-    return this.files.pr(dir);
+    return this.files.pr(dir, branch);
   }
 
   async clone(repo: string): Promise<Dir> {

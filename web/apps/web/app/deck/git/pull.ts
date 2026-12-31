@@ -19,7 +19,7 @@ export interface Pulls {
 
 /** An open one: its checks end, somebody merges it. */
 const OPEN_MS = 60_000;
-/** Somebody may open one. */
+/** None, or a closed one: somebody may open it, and neither a commit nor a push tells of that. */
 const NONE_MS = 120_000;
 const LOOK_MS = 10_000;
 
@@ -28,6 +28,7 @@ interface Entry {
   readonly tell: (pr: Pr | null | undefined) => void;
   readonly box: DeckId;
   readonly root: string;
+  readonly branch: string;
   /** What was asked for: another one may be pushed by now. */
   at: string;
   holders: number;
@@ -36,7 +37,21 @@ interface Entry {
   turn: number;
 }
 
-export const isOver = (pr: Pr): boolean => ['merged', 'closed'].includes(pr.state.toLowerCase());
+/** Until it is worth to ask again. What is merged stays merged. */
+const waitFor = (pr: Pr | null): number => {
+  const state = pr?.state.toLowerCase();
+  if (state === 'merged') return Number.POSITIVE_INFINITY;
+  return state === undefined || state === 'closed' ? NONE_MS : OPEN_MS;
+};
+
+const waitAfter = (error: unknown): number => {
+  const { code } = problemOf(error);
+  // A relay that does not know the question will not know it in a minute either.
+  if (code === 'invalid') return Number.POSITIVE_INFINITY;
+  // Another branch is checked out by now, which says nothing of this one. The page learns of it
+  // within seconds and lets go of this one; if not, it was only for a moment.
+  return code === 'changed' ? 0 : OPEN_MS;
+};
 
 const browser: ReposHost = { now: () => performance.now(), every: visibleInterval };
 
@@ -45,13 +60,13 @@ export const createPulls = (deck: Pick<Deck, 'call'>, host: ReposHost = browser)
   let stop: (() => void) | undefined;
 
   /** By branch: what belongs to another one is not shown while this one is asked for. */
-  const entryOf = (box: DeckId, { root, branch }: Repo): Entry => {
-    const key = `${box}\n${root}\n${branch ?? ''}`;
+  const entryOf = (box: DeckId, root: string, branch: string): Entry => {
+    const key = `${box}\n${root}\n${branch}`;
     const known = entries.get(key);
     if (known !== undefined) return known;
     const [pr, setPr] = createSignal<Pr | null | undefined>(undefined, { equals: equal });
     const entry: Entry = {
-      ...{ box, root, pr, at: '', holders: 0, next: Number.NEGATIVE_INFINITY, turn: 0 },
+      ...{ box, root, branch, pr, at: '', holders: 0, next: Number.NEGATIVE_INFINITY, turn: 0 },
       tell: (now) => void setPr(now),
     };
     entries.set(key, entry);
@@ -59,23 +74,20 @@ export const createPulls = (deck: Pick<Deck, 'call'>, host: ReposHost = browser)
   };
 
   const ask = (entry: Entry): void => {
-    const { box, root } = entry;
+    const { box, root, branch } = entry;
     entry.turn += 1;
     const { turn } = entry;
     entry.next = Number.POSITIVE_INFINITY; // one question at a time
     const answered = (tell: () => number): void => {
       if (entry.turn === turn) entry.next = host.now() + tell();
     };
-    deck.call(box, 'repo.pr', { box, dir: root }).then(
+    deck.call(box, 'repo.pr', { box, dir: root, branch }).then(
       (pr) =>
         answered(() => {
           entry.tell(pr);
-          if (pr === null) return NONE_MS;
-          return isOver(pr) ? Number.POSITIVE_INFINITY : OPEN_MS;
+          return waitFor(pr);
         }),
-      (error) =>
-        // A relay that does not know the question will not know it in a minute either.
-        answered(() => (problemOf(error).code === 'invalid' ? Number.POSITIVE_INFINITY : OPEN_MS)),
+      (error) => answered(() => waitAfter(error)),
     );
   };
 
@@ -86,9 +98,10 @@ export const createPulls = (deck: Pick<Deck, 'call'>, host: ReposHost = browser)
   };
 
   return {
-    of: (box, repo) => entryOf(box, repo).pr(),
+    of: (box, { root, branch }) => (branch === null ? undefined : entryOf(box, root, branch).pr()),
     hold: (box, repo) => {
-      const entry = entryOf(box, repo);
+      if (repo.branch === null) return () => undefined;
+      const entry = entryOf(box, repo.root, repo.branch);
       const at = `${repo.commit} ${repo.ahead}`;
       entry.holders += 1;
       if (entry.at !== at || host.now() >= entry.next) {

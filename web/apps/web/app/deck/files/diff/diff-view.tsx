@@ -27,6 +27,8 @@ export interface DiffViewProps {
   readonly label: string;
   /** What scrolls, and takes the keys. */
   readonly ref: (element: HTMLElement) => void;
+  /** The last commit has no such file: there is nothing to go back to. One that was empty is another. */
+  readonly isNew?: boolean | undefined;
   /** With the whole text as it is once a change is rolled back. */
   readonly onRevert?: ((text: string) => void) | undefined;
   /** To this line of the text now, counted from 1. */
@@ -92,8 +94,7 @@ export function DiffView(props: DiffViewProps): JSX.Element {
   const deeds: Deeds = {
     get onRevert() {
       const { onRevert } = props;
-      // Of a new file nothing would be left.
-      if (onRevert === undefined || wasText() === '') return undefined;
+      if (onRevert === undefined || props.isNew === true) return undefined;
       return (hunk: Hunk) => {
         onRevert(applied(wasText(), nowText(), hunk));
         takeKeys();

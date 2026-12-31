@@ -107,6 +107,34 @@ test('an answer that comes after a newer one is dropped, and one that says the s
   expect(drawn).toBe(before);
 });
 
+test('what a folder was said to hold before it was moved does not come back for its old name', async () => {
+  const files: Record<string, readonly string[]> = { '/w/src': ['a'], '/w/src/in': ['b'] };
+  const server = serverOf(files);
+  const folders = createRoot(() => createFolders(server.deck, server.box, () => {}));
+  await folders.open(['/w/src']);
+  server.delay(true);
+  void folders.again(['/w/src', '/w/src/in']);
+  await settled();
+  folders.move('/w/src', '/w/lib');
+  await settled();
+  for (const go of server.late.splice(0)) go();
+  await settled();
+  expect([folders.of('/w/src'), folders.of('/w/src/in')]).toEqual([{}, {}]);
+  expect(namesIn(folders.of('/w/lib').list)).toEqual(['a']);
+  // Nor for one that is gone; one that takes its name is read.
+  void folders.again(['/w/lib']);
+  await settled();
+  folders.move('/w/lib', undefined);
+  for (const go of server.late.splice(0)) go();
+  await settled();
+  expect(folders.of('/w/lib')).toEqual({});
+  files['/w/lib'] = ['new'];
+  server.delay(false);
+  await folders.open(['/w/lib']);
+  await settled();
+  expect(namesIn(folders.of('/w/lib').list)).toEqual(['new']);
+});
+
 test('one that cannot be read keeps what it had; one that is gone does not, and the one above is read', async () => {
   const files: Record<string, readonly string[]> = { '/w': ['a'], '/w/a': ['b', '.git'] };
   const server = serverOf(files);

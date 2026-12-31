@@ -103,6 +103,7 @@ const open = async (
       Object.defineProperties(element, {
         clientWidth: { value: more.width ?? 700, writable: true },
         clientHeight: { value: HEIGHT, writable: true },
+        scrollHeight: { get: () => sizeOf(element as unknown as Element) },
         // Never above its top; how far down it goes no test has to know.
         scrollTop: {
           get: () => top,
@@ -261,6 +262,16 @@ test('somebody who scrolls is at the change they see', async () => {
   expect(it.status()).toBe('3 of 4');
 });
 
+test('at the very end one is at the last change, however far down it is seen', async () => {
+  it = await open('default');
+  it.key('F7');
+  // The last change is in sight then, and below where the keys put one.
+  it.page.scroll(it.view(), { top: it.view().scrollHeight - HEIGHT });
+  expect(it.status()).toBe('4 of 4');
+  it.key('F7');
+  expect(it.asked.at(-1)).toEqual(['end', 1]);
+});
+
 test('a change is rolled back alone, and the next one is the one after it', async () => {
   it = await open('default');
   it.key('F7');
@@ -405,6 +416,13 @@ test('a new file is one column of new lines, and there is nothing to go back to'
   const buttons = it.page.all('button').map((each) => each.getAttribute('aria-label'));
   expect(buttons.some((label) => label?.startsWith('Side'))).toBe(false);
   expect(it.page.all('button').some((each) => each.textContent === 'Roll back')).toBe(false);
+});
+
+test('what was written into an empty file can be rolled back, a file is left then', async () => {
+  it = await open('default');
+  it.to({ was: '', now: 'a\n' });
+  it.press('Roll back');
+  expect(it.asked).toEqual([['text', '']]);
 });
 
 test('a file that is gone is one column of lines that can come back', async () => {

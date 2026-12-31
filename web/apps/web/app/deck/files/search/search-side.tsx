@@ -38,9 +38,11 @@ export interface SearchSideProps {
   readonly search: Search;
   readonly dir: string;
   readonly ref: (field: HTMLInputElement) => void;
-  /** `isDone`: this is the one, and the file gets the keys. */
-  readonly onGo: (path: string, line: number, isDone: boolean) => void;
+  readonly onGo: (path: string, line: number, how: Way) => void;
 }
+
+/** On the way past a line, by a press on it, or as the one that was looked for: that has the keys. */
+export type Way = 'walk' | 'press' | 'done';
 
 export function SearchSide(props: SearchSideProps): JSX.Element {
   const t = useT();
@@ -65,11 +67,11 @@ export function SearchSide(props: SearchSideProps): JSX.Element {
       ?.querySelectorAll<HTMLElement>('[role="option"]')
       [row]?.scrollIntoView({ block: 'nearest' });
   });
-  const go = (row: number, isDone: boolean): void => {
+  const go = (row: number, how: Way): void => {
     const [found, line] = [search.found(), untrack(lines)[row]];
     if (found === undefined || line === undefined) return;
     setAt(row);
-    props.onGo(inFolder(found.dir, line.name), line.line, isDone);
+    props.onGo(inFolder(found.dir, line.name), line.line, how);
   };
   const keys = (event: KeyboardEvent): void => {
     if (event.isComposing) return;
@@ -79,10 +81,12 @@ export function SearchSide(props: SearchSideProps): JSX.Element {
     if (step !== undefined && last >= 0) {
       event.preventDefault();
       const from = now ?? (step > 0 ? -1 : last + 1);
-      go(Math.min(last, Math.max(0, from + step)), false);
+      // Those of the words before are still in sight, and nobody means them any more.
+      if (search.isFresh()) go(Math.min(last, Math.max(0, from + step)), 'walk');
     } else if (event.key === 'Enter') {
       event.preventDefault();
-      go(now ?? 0, true);
+      if (search.isFresh()) go(now ?? 0, 'done');
+      else search.again();
     }
   };
   /** How many there are, or why there are none; nothing while nobody knows. */
@@ -93,7 +97,7 @@ export function SearchSide(props: SearchSideProps): JSX.Element {
     if (why !== undefined) return words(why);
     const found = search.found();
     if (found === undefined) return search.isBusy() ? t('tree.search.busy') : '';
-    if (found.lines.length === 0) return t('tree.search.none');
+    if (found.lines.length === 0) return t(found.more ? 'tree.search.cut' : 'tree.search.none');
     const count = found.lines.length;
     return found.more
       ? t('tree.search.more', { count })
@@ -181,8 +185,8 @@ export function SearchSide(props: SearchSideProps): JSX.Element {
                       title={line.text.trim()}
                       tabindex={-1}
                       aria-selected={at() === row() ? 'true' : 'false'}
-                      onClick={() => go(row(), false)}
-                      onDblClick={() => go(row(), true)}
+                      onClick={() => go(row(), 'press')}
+                      onDblClick={() => go(row(), 'done')}
                     >
                       <span class={styles.number}>{line.line}</span>
                       <span class={styles.text}>

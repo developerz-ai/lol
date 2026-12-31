@@ -9,10 +9,12 @@ export interface Differs {
 
 /** Almost always it is a few places in a file: they are found before anything else is worked out. */
 const FEW_EDITS = 64;
-/** As many edits are looked for before the lists are cut in parts, which is quicker and less exact. */
+/** As many edits are looked for in one go. Then the lists are cut in parts, which is less exact. */
 const MOST_EDITS = 256;
 /** Steps in all, some 20 ms. What is not compared by then differs. */
 const MOST_STEPS = 4_000_000;
+/** Of those as many for a part where nothing holds the lists in place: they are the slow ones. */
+const MOST_ONWARDS = 1_000_000;
 
 /** A part of both lists. */
 interface Box {
@@ -54,9 +56,15 @@ const allOf = ({ differs }: Work, { a, aEnd, b, bEnd }: Box): void => {
 /**
  * Myers' greedy search: after each edit it knows how far down `was` a path can be on every diagonal
  * (as many entries taken from `was` as from `now`, and `k` more). What it knew before each edit is
- * kept, to walk back from the end. False when it takes too many edits or steps.
+ * kept, to walk back from the end. When it takes too many edits or steps nothing is found, or with
+ * `isPart` what the path has that came furthest. Answers what is left after that.
  */
-const shortest = (work: Work, { a, aEnd, b, bEnd }: Box, edits: number): boolean => {
+const shortest = (
+  work: Work,
+  { a, aEnd, b, bEnd }: Box,
+  edits: number,
+  isPart = false,
+): Box | undefined => {
   const { was, now, differs } = work;
   const [n, m] = [aEnd - a, bEnd - b];
   const most = Math.min(edits, n + m);
@@ -65,8 +73,8 @@ const shortest = (work: Work, { a, aEnd, b, bEnd }: Box, edits: number): boolean
   const known: Int32Array[] = [];
   const isDown = (at: Int32Array, center: number, k: number, d: number): boolean =>
     k === -d || (k !== d && (at[center + k - 1] ?? 0) < (at[center + k + 1] ?? 0));
-  const walkBack = (from: number): void => {
-    let [x, y] = [n, m];
+  const walkBack = (from: number, to: readonly [x: number, y: number]): Box => {
+    let [x, y] = to;
     for (let left = from; left > 0; left -= 1) {
       const before = known[left - 1] ?? far;
       const down = isDown(before, left - 1, x - y, left);
@@ -76,6 +84,7 @@ const shortest = (work: Work, { a, aEnd, b, bEnd }: Box, edits: number): boolean
       if (down) differs.now[b + y] = 1;
       else differs.was[a + x] = 1;
     }
+    return { a: a + to[0], aEnd, b: b + to[1], bEnd };
   };
   for (let d = 0; d <= most && work.steps < MOST_STEPS; d += 1) {
     for (let k = -d; k <= d; k += 2) {
@@ -84,14 +93,19 @@ const shortest = (work: Work, { a, aEnd, b, bEnd }: Box, edits: number): boolean
       while (x < n && x - k < m && was[a + x] === now[b + x - k]) x += 1;
       far[mid + k] = x;
       work.steps += x - from + 1;
-      if (x >= n && x - k >= m) {
-        walkBack(d);
-        return true;
-      }
+      if (x >= n && x - k >= m) return walkBack(d, [n, m]);
     }
     known.push(far.slice(mid - d, mid + d + 1));
   }
-  return false;
+  const last = known.length - 1;
+  if (!isPart || last < 1) return undefined;
+  let best: readonly [x: number, y: number] = [0, 0];
+  for (let k = -last; k <= last; k += 2) {
+    const x = known[last]?.[last + k] ?? 0;
+    // One that has left the lists is no way through them.
+    if (x <= n && x - k <= m && 2 * x - k > best[0] + best[1]) best = [x, x - k];
+  }
+  return best[0] + best[1] === 0 ? undefined : walkBack(last, best);
 };
 
 /** Where each entry stands that is there once; -1 for the others. */
@@ -131,13 +145,26 @@ const anchors = ({ was, now }: Work, { a, aEnd, b, bEnd }: Box): readonly Anchor
   return all.reverse();
 };
 
+/** Where nothing holds the lists in place: as far as one gets, and on from there. */
+const onwards = (work: Work, whole: Box): void => {
+  const most = Math.min(MOST_STEPS, work.steps + MOST_ONWARDS);
+  let left = whole;
+  while (left.a < left.aEnd && left.b < left.bEnd && work.steps < most) {
+    // Few at a time: twice as many are found in twice the time then, and not in four times that.
+    const next = shortest(work, left, FEW_EDITS, true);
+    if (next === undefined) break;
+    left = next;
+  }
+  allOf(work, left);
+};
+
 const search = (work: Work, whole: Box): void => {
   const box = cut(work, whole);
   const isOneSided = box.a === box.aEnd || box.b === box.bEnd;
-  if (!isOneSided && shortest(work, box, MOST_EDITS)) return;
+  if (!isOneSided && shortest(work, box, MOST_EDITS) !== undefined) return;
   const found = isOneSided || work.steps >= MOST_STEPS ? [] : anchors(work, box);
   if (found.length === 0) {
-    allOf(work, box);
+    onwards(work, box);
     return;
   }
   let { a, b } = box;
@@ -209,6 +236,6 @@ export const compare = (was: readonly string[], now: readonly string[]): Differs
   const work: Work = { was, now, differs, steps: 0 };
   const box = cut(work, { a: 0, aEnd: was.length, b: 0, bEnd: now.length });
   if (box.a === box.aEnd || box.b === box.bEnd) allOf(work, box);
-  else if (!shortest(work, box, FEW_EDITS)) searchLong(work, box);
+  else if (shortest(work, box, FEW_EDITS) === undefined) searchLong(work, box);
   return differs;
 };

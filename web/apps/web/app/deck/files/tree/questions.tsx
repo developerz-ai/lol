@@ -1,6 +1,7 @@
 // What is asked before something goes or moves that nobody can put back with one key.
 
 import type { JSX } from '@solidjs/web';
+import type { ChangedFile } from '@web/protocol';
 import { untrack } from 'solid-js';
 import { Confirm } from '../../parts/sheet';
 import { useT } from '../../parts/text';
@@ -11,12 +12,21 @@ import type { Deeds } from './deeds';
 import { goesWith } from './goes-with';
 
 export type Question =
-  | { readonly ask: 'delete'; readonly path: string; readonly kind: 'dir' | 'file' }
+  | {
+      readonly ask: 'delete';
+      readonly path: string;
+      readonly kind: 'dir' | 'file';
+      /** What git said of this file when they were asked. */
+      readonly change?: ChangedFile | undefined;
+      readonly isAgain?: boolean | undefined;
+    }
   | {
       readonly ask: 'restore';
       readonly path: string;
       /** When the one was written that is asked about; `null`: it is gone. */
       readonly seen: number | null;
+      /** Another text of it is staged. */
+      readonly isStaged: boolean;
       /** They have said yes once, to one that was another by then. */
       readonly isAgain?: boolean | undefined;
     }
@@ -41,6 +51,7 @@ export function Questions(props: {
   const name = nameOf(question.path);
   const typed = untrack(() => deeds.drafts(question.path)).length;
   const draft = typed === 0 ? '' : ` ${t('tree.ask.draft', { count: typed })}`;
+  const again = question.ask !== 'move' && question.isAgain ? `${t('tree.ask.again')} ` : '';
   if (question.ask === 'move') {
     return (
       <Confirm
@@ -61,7 +72,10 @@ export function Questions(props: {
         onConfirm={() => props.onYes()}
         onClose={props.onClose}
       >
-        {(question.isAgain ? `${t('tree.ask.again')} ` : '') + t('tree.ask.restored') + draft}
+        {again +
+          t('tree.ask.restored') +
+          (question.isStaged ? ` ${t('tree.ask.staged')}` : '') +
+          draft}
       </Confirm>
     );
   }
@@ -71,11 +85,17 @@ export function Questions(props: {
     const index = names.index();
     const said = here.around(question.path)?.said;
     const isRepo = said?.repo !== undefined;
+    const { change } = question;
+    const files = here.files();
     const { count, backed } = goesWith({
       path: question.path,
       kind: question.kind,
       isRepo,
-      changed: here.files(),
+      // Asked a moment ago, it can know more than what is asked every few seconds.
+      changed:
+        change === undefined || files.has(change.path)
+          ? files
+          : new Map([...files, [change.path, change] as const]),
       isCut: said?.more === true || said?.why !== undefined,
       names:
         index === undefined || names.isMore()
@@ -89,7 +109,7 @@ export function Questions(props: {
           ? `${t('tree.ask.whole')} `
           : `${t(isRepo ? 'tree.ask.known' : 'tree.ask.files', { count })} `;
     const back = backed === 'some' && question.kind === 'file' ? 'older' : (backed ?? 'unknown');
-    return `${much}${t(`tree.ask.${back}`)}${draft}`;
+    return `${again}${much}${t(`tree.ask.${back}`)}${draft}`;
   };
   return (
     <Confirm

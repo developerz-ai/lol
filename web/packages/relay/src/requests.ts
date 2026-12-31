@@ -22,6 +22,8 @@ const none = t.object({});
 const path = t.string.min(1).max(4096);
 /** Of a text, as `files.read` gives it. */
 const stamp = t.string.pattern(/^[0-9a-f]{64}$/);
+/** When a file was last written, as `files.changed` gives it. */
+const time = t.number.int().min(0).max(Number.MAX_SAFE_INTEGER);
 const ofBox = t.object({ box: id });
 const ofSession = t.object({ session: id });
 
@@ -102,11 +104,12 @@ const SHAPES: { readonly [C in Call]: unknown } = {
   'files.before': t.object({ box: id, path }),
   'files.make': t.object({ box: id, path, kind: t.enum(['file', 'dir']) }),
   'files.move': t.object({ box: id, from: path, to: path }),
-  'files.delete': t.object({ box: id, path, kind: t.enum(['file', 'dir']) }),
+  'files.delete': t.object({ box: id, path, kind: t.enum(['file', 'dir']), seen: time.optional() }),
   'files.restore': t.object({
     box: id,
     path,
-    seen: t.union(stamp, t.number.int().min(0).max(Number.MAX_SAFE_INTEGER)).nullable(),
+    seen: t.union(stamp, time).nullable(),
+    isStagedToo: t.boolean.optional(),
   }),
   'files.search': t.object({
     box: id,
@@ -116,7 +119,7 @@ const SHAPES: { readonly [C in Call]: unknown } = {
     isWord: t.boolean.optional(),
     isPattern: t.boolean.optional(),
   }),
-  'repo.pr': t.object({ box: id, dir: path }),
+  'repo.pr': t.object({ box: id, dir: path, branch: t.string.min(1).max(1000) }),
   'box.reclaim': ofBox,
   'box.clean': t.object({ box: id, ids: t.array(id, { max: 50 }) }),
   'box.github': ofBox,

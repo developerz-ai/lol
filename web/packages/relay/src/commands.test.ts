@@ -143,6 +143,12 @@ test('before an update and after one that did not work: what is kept, and what c
   const store = Store.open(database, SECRET);
   store.join(me, key, 1);
   expect(await command('keep')).toEqual({ code: 0, out: '', err: '' });
+  // Who is taken out now would be a member again after a way back.
+  expect(await command('remove', 'ann')).toMatchObject({
+    code: 1,
+    err: expect.stringContaining('ann is still a member: an update may still be taken back'),
+  });
+  expect(store.has('gh:1')).toBe(true);
   store.close();
   const newer = new Database(database);
   newer.run('PRAGMA user_version = 99');

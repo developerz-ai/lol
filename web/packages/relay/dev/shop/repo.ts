@@ -52,6 +52,8 @@ export class ScriptedRepo {
   private readonly renamed = new Map(RENAMED);
   private turn = 0;
 
+  readonly branch = 'feat/refund-reasons';
+
   constructor(readonly root: string) {
     const began = Date.now() - HOUR;
     for (const [at, name] of Object.keys(NOW).entries()) this.times.set(name, began + at * 60_000);
@@ -160,7 +162,7 @@ export class ScriptedRepo {
   }
 
   private repo(): Repo {
-    const branch = 'feat/refund-reasons';
+    const { branch } = this;
     return {
       root: this.root,
       branch,

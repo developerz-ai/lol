@@ -4,7 +4,16 @@ import { existsSync, readFileSync } from 'node:fs';
 import { type Config, databaseOf, type Env, readConfig } from './config';
 import type { Said } from './console';
 import type { Fetch } from './providers/models';
-import { backup, forgetKept, goBack, keep, type Listed, NOT_YET, Store } from './store/store';
+import {
+  backup,
+  forgetKept,
+  goBack,
+  keep,
+  keptOf,
+  type Listed,
+  NOT_YET,
+  Store,
+} from './store/store';
 
 export interface CommandParts {
   readonly env: Env;
@@ -34,6 +43,10 @@ relay back               after one that did not work, with no relay running: tha
                          again, where the relay from before cannot read the data any more
 relay forget             after one that works: that copy goes
 relay health             0 when it answers`;
+
+/** Why nobody comes or goes while the copy of an update is there. */
+const ON_TRIAL =
+  'an update may still be taken back. Try again in five minutes; with no update under way, run `relay forget` first';
 
 const withStore = <T>(config: Config, act: (store: Store) => T): T => {
   const store = Store.open(databaseOf(config), config.secret);
@@ -70,6 +83,11 @@ const members = ({ env, out }: CommandParts): number => {
  * login is only a name: GitHub gives one that was let go to somebody else, so it may be here twice.
  */
 const remove = ({ env, out, err }: CommandParts, who: string): number => {
+  if (keptOf(databaseOf(readConfig(env))) !== null) {
+    // Taken back, the update would bring the member back as well.
+    err(`${who} is still a member: ${ON_TRIAL}`);
+    return 1;
+  }
   const wanted = who.replace(/^@/, '').toLowerCase();
   const found = withStore(readConfig(env), (store) => {
     const all = store
@@ -97,7 +115,11 @@ const setup = async (parts: CommandParts, who: string): Promise<number> => {
   try {
     const response = await parts.fetch(`http://relay/?who=${encodeURIComponent(who)}`, init);
     if (!response.ok) {
-      parts.err(response.status === 413 ? 'the document is too large' : 'the relay failed at this');
+      parts.err(
+        { 413: 'the document is too large', 503: `nothing was set up: ${ON_TRIAL}` }[
+          response.status
+        ] ?? 'the relay failed at this',
+      );
       return 1;
     }
     let rest = '';

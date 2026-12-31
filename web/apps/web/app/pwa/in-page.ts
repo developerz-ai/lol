@@ -53,9 +53,12 @@ export const hearWorker = (
   count: () => void,
 ): (() => void) => {
   // Others speak here as well: a player, and the framework of a new release.
-  const hear = ({ data }: MessageEvent<Told | null>): void => {
+  const hear = ({ data, ports }: MessageEvent<Told | null>): void => {
     if (data?.count === true) count();
-    if (data?.go) goTo(nav, data.go);
+    if (!data?.go) return;
+    goTo(nav, data.go);
+    // Else the worker takes it that nobody hears it, and leads the page by its address.
+    ports[0]?.postMessage(true);
   };
   worker?.addEventListener('message', hear);
   return () => worker?.removeEventListener('message', hear);

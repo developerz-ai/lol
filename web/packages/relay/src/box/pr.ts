@@ -3,7 +3,7 @@
 import type { Pr } from '@web/protocol';
 import { makeSlots } from './bounds';
 import { type Fields, fields, list, parse, readPrs, text } from './read';
-import { checked, type Runs } from './refusal';
+import { checked, failed, named, type Runs } from './refusal';
 import script from './scripts/pr.sh' with { type: 'text' };
 
 /** A pull request with some hundred checks. */
@@ -35,18 +35,23 @@ export const readPr = (out: string): Pr | null => {
   return pr === undefined ? null : { ...pr, ...(checks === undefined ? {} : { checks }) };
 };
 
-export const prsOf = (line: Runs): ((dir: string) => Promise<Pr | null>) => {
+export const prsOf = (line: Runs): ((dir: string, branch: string) => Promise<Pr | null>) => {
   const slots = makeSlots(1, WAITING);
   const asked = new Map<string, Promise<Pr | null>>();
-  return async (dir) => {
-    const args = [checked(dir)];
+  return async (dir, branch) => {
+    const args = [checked(dir), named(branch)];
+    const question = args.join('\0');
     const answer =
-      asked.get(dir) ??
+      asked.get(question) ??
       slots
         .use(() => line.run(script, { args, max: ANSWER }))
-        .then(({ code, out }) => (code === 0 ? readPr(out) : null))
-        .finally(() => asked.delete(dir));
-    asked.set(dir, answer);
+        .then((ran) => {
+          // Of another branch there is an answer as well, and it is to another question.
+          if (ran.code === 17) throw failed(ran);
+          return ran.code === 0 ? readPr(ran.out) : null;
+        })
+        .finally(() => asked.delete(question));
+    asked.set(question, answer);
     return answer;
   };
 };

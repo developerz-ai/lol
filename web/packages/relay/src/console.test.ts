@@ -51,6 +51,15 @@ const hosts = (world: World, uid: string) =>
     .boxes()
     .map(({ name, host, port, user }) => `${name} ${user}@${host}:${port}`);
 
+test('while an update may be taken back nothing is set up, and why is said', async () => {
+  const { world, setup } = await make({ isOnTrial: () => true });
+  await using _ = world;
+  const { code, said } = await setup('ann', FULL);
+  expect([code, said.length]).toEqual([1, 1]);
+  expect(said[0]).toStartWith('nothing was set up: an update may still be taken back');
+  expect(world.store.listed()).toEqual([]);
+});
+
 test('a member gets key, providers, model and servers, and an open page sees them come', async () => {
   const { world, setup } = await make();
   await using _ = world;

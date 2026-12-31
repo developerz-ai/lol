@@ -40,7 +40,7 @@ place() {
     [[ ! -e $dir && ! -L $dir ]] || taken=1
     rest=${dir##*/}/$rest dir=${dir%/*}
   done
-  cd -- "$dir/" 2>/dev/null || exit 4
+  cd -P -- "$dir/" 2>/dev/null || exit 4
   name=$(git rev-parse --show-prefix 2>/dev/null)$rest
   top=$(git rev-parse --show-toplevel 2>/dev/null) && cd -- "$top" || return
 }
@@ -52,6 +52,29 @@ has() {
 }
 
 not() { printf %s "$1" && exit 17; }
+
+# git's own list has a text of `name`, or rights, that are neither the last commit's nor the folder's.
+apart() {
+  # `<mode> <blob> <stage>\t<name>`: nothing where it is gone from the list as well.
+  local listed
+  listed=$(git --literal-pathspecs ls-files -s -- "$name")
+  [[ $listed && $listed != "$mode $blob 0"$'\t'* ]] || return 1
+  [[ -e $name || -L $name ]] || return 0
+  # Where two branches meet, each of its texts is in a commit.
+  [[ $listed == *' 0'$'\t'* ]] && ! git --literal-pathspecs diff --quiet --no-ext-diff -- "$name"
+}
+
+# Writes `name` as the last commit has it, where nothing is: over what is there by then `git restore`
+# would write. This one does not, but it takes files from git's list only: so it has one of its own.
+anew() {
+  local why
+  list=$(mktemp -d) || exit 1
+  trap 'rm -rf -- "$list"' EXIT
+  why=$(export GIT_INDEX_FILE=$list/index &&
+    git -c core.splitIndex=false read-tree HEAD 2>&1 && git checkout-index -- "$name" 2>&1) && return
+  [[ $why != *' already exists, no checkout'* && $why != *': File exists'* ]] || not seen
+  printf '%s\n' "$why" >&2 && exit 1
+}
 
 case $1 in
   changed)
@@ -105,14 +128,7 @@ case $1 in
     # git would take what has its place out of the way, and say nothing: only what was seen may go.
     [[ -z $taken ]] || exit 14
     case $3 in
-      gone)
-        [[ ! -e $name && ! -L $name ]] || not seen
-        # `<mode> <blob> <stage>\t<name>`, and `<mode> blob <blob>\t<name>`: nothing where it is gone
-        # from git's list as well.
-        listed=$(git --literal-pathspecs ls-files -s -- "$name")
-        read -r mode _ <<<"$(git --literal-pathspecs ls-tree HEAD -- "$name")"
-        [[ -z $listed || $listed == "$mode $blob 0"$'\t'* ]] || not staged
-        ;;
+      gone) [[ ! -e $name && ! -L $name ]] || not seen ;;
       text)
         now=$([[ -f $name ]] && sha256sum <"$name")
         [[ ${now%% *} == "$4" ]] || not seen
@@ -124,6 +140,15 @@ case $1 in
         ;;
       *) exit 1 ;;
     esac
-    git --literal-pathspecs restore --source=HEAD --staged --worktree -- "$name" || exit 1
+    read -r mode _ <<<"$(git --literal-pathspecs ls-tree HEAD -- "$name")" # and `blob <blob>\t<name>`
+    [[ $5 ]] || ! apart || not staged
+    if [[ $3 == gone ]]; then
+      anew
+      # Also where the list has it still: it notes the size, and one of another size is another file to
+      # git, even when only the ends of its lines are.
+      git update-index --add --cacheinfo "$mode,$blob,$name" || exit 1
+    else
+      git --literal-pathspecs restore --source=HEAD --staged --worktree -- "$name" || exit 1
+    fi
     ;;
 esac

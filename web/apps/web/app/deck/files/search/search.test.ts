@@ -116,6 +116,27 @@ test('never two at once: what was typed meanwhile is asked for then, and an old 
   expect(it.names()).toEqual(['of abcd']);
 });
 
+test('lines are of what is looked for now only once they have come for it', async () => {
+  const it = searchOf();
+  const isFresh = () => it.search.isFresh();
+  expect(isFresh()).toBe(false);
+  it.search.set({ text: 'a' });
+  await it.pause();
+  await it.answer(found('of a'));
+  expect(isFresh()).toBe(true);
+  it.search.set({ text: 'ab' });
+  // At once, and not only when it is drawn: the next key may be Enter.
+  expect([isFresh(), it.names()]).toEqual([false, ['of a']]);
+  await it.pause();
+  expect(isFresh()).toBe(false);
+  await it.answer(found('of ab'));
+  expect(isFresh()).toBe(true);
+  // The same words in another folder are something else.
+  it.setDir('/w/src');
+  flush();
+  expect(isFresh()).toBe(false);
+});
+
 test('an empty field has no lines, and what comes for it later is dropped', async () => {
   const it = searchOf();
   it.search.again();

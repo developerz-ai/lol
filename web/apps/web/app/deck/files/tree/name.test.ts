@@ -55,6 +55,19 @@ test('what is known to be there is said while somebody types', () => {
   ]);
 });
 
+test('on top of all folders the way up has an end', () => {
+  const list = (dir: string) => ({
+    ...{ dir, more: false },
+    entries: [{ name: 'etc', kind: 'file', size: 1 } as const],
+  });
+  const fault = (typed: string) => faultOf({ dir: '/', typed, list });
+  expect([fault('new.ts'), fault('a/new.ts'), fault('etc/new.ts')]).toEqual([
+    undefined,
+    undefined,
+    'taken',
+  ]);
+});
+
 test('what is typed over is the name without its ending', () => {
   expect([
     stemOf('page.test.ts', 'file'),

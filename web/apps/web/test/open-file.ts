@@ -37,6 +37,8 @@ interface World {
   commit: string;
   /** There, although git says that it is gone. */
   isThere: boolean;
+  /** Of a third text, whatever git has told so far. */
+  isStagedApart: boolean;
   isOldRelay: boolean;
   /** Until then nothing is read, or written. */
   late: Promise<void> | undefined;
@@ -46,7 +48,15 @@ interface World {
 }
 
 const FRESH: World = {
-  ...{ now: NOW, was: WAS, change: undefined, commit: 'c', isThere: false, isOldRelay: false },
+  ...{
+    now: NOW,
+    was: WAS,
+    change: undefined,
+    commit: 'c',
+    isThere: false,
+    isStagedApart: false,
+    isOldRelay: false,
+  },
   ...{ late: undefined, slow: undefined, hasCommands: true },
 };
 
@@ -114,11 +124,14 @@ export const openFile = (it: Driver) => {
     }));
     it.stage().answer('files.names', () => ({ names: ['src/a.ts'], more: false }));
     it.stage().answer('files.read', async () => {
+      const got = { text: world.now, stamp: `of ${world.now}` };
+      const isThere = stamp() !== null;
+      // It is of the moment it was asked for, however long it takes.
       await world.late;
-      if (stamp() === null) {
+      if (!isThere) {
         throw it.stage().refuse({ code: 'not_found', message: 'It is not there any more.' });
       }
-      return { text: world.now, stamp: `of ${world.now}` };
+      return got;
     });
     it.stage().answer('files.before', () => {
       if (world.isOldRelay) throw it.stage().refuse({ code: 'invalid', message: 'What is that?' });
@@ -132,8 +145,8 @@ export const openFile = (it: Driver) => {
       world.now = text;
       return { stamp: `of ${world.now}` };
     });
-    it.stage().answer('files.restore', ({ seen }) => {
-      if (seen !== stamp()) {
+    it.stage().answer('files.restore', ({ seen, isStagedToo }) => {
+      if (seen !== stamp() || (world.isStagedApart && isStagedToo !== true)) {
         throw it.stage().refuse({ code: 'changed', message: 'It is another one by now.' });
       }
       world.now = world.was ?? '';

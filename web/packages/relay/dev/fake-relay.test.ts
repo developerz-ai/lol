@@ -339,7 +339,8 @@ test('files: a small repo in each folder, and a save that meets another one', as
   const path = `${dir}/src/change.ts`;
   expect(files.find(({ name }) => name === 'src/refund.ts')?.state).toBe('changed');
   expect(files.find((file) => file.path === path)?.state).toBe('new');
-  expect(await page.ask('repo.pr', { box, dir })).toMatchObject({ number: 45, state: 'open' });
+  const asked = { box, dir, branch: 'feat/refund-reasons' };
+  expect(await page.ask('repo.pr', asked)).toMatchObject({ number: 45, state: 'open' });
   const { stamp } = await page.ask('files.read', { box, path });
   await page.ask('files.write', { box, path, text: 'mine', stamp });
   expect((await page.ask('files.read', { box, path })).text).toBe('mine');

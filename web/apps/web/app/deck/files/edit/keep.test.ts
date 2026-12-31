@@ -17,6 +17,14 @@ const keeping = (it: Driver): void => {
       .asked('files.restore')
       .slice(since)
       .map((each) => (each as { seen: unknown }).seen);
+  /** The words of the lines that are new among the changes. */
+  const lines = (is: 'new' | 'gone'): readonly string[] =>
+    it
+      .page()
+      .all(`dialog [data-is="${is}"]`)
+      .map(
+        (one) => (one.children as unknown as { textContent: string }[]).at(-1)?.textContent ?? '',
+      );
   /** Closing the tab, or loading it anew: whether the browser asks first. */
   const isWarned = (): boolean => {
     const event = new Event('beforeunload', { cancelable: true });
@@ -29,15 +37,10 @@ const keeping = (it: Driver): void => {
     Object.assign(file, { change: state('gone'), isThere: true, now: 'hours of work\n' });
     await open();
     await it.press('Bring it back');
-    await it.until(isAsked);
+    await it.until(() => shown().includes('nothing was rolled back'));
     expect([file.now, seen(before)]).toEqual(['hours of work\n', [null]]);
-    expect(it.text('dialog[open] p')).toContain('nothing was rolled back');
-    // What is there is what one sees by now.
-    expect(shown()).toContain('hours of work');
-    await it.press('Keep it');
-    await it.until(() => !isAsked());
-    expect(file.now).toBe('hours of work\n');
-    expect(ask('files.restore')).toBe(before + 1);
+    // What is there is what one sees by now, and nothing goes on by itself.
+    expect([shown().includes('hours of work'), isAsked()]).toEqual([true, false]);
     await it.press('Roll back all');
     await it.press('Roll back');
     await it.until(() => file.now === WAS);
@@ -52,16 +55,19 @@ const keeping = (it: Driver): void => {
     await it.until(isAsked);
     await tell(state('changed', { at: 2 }), `${NOW}news();\n`);
     await it.press('Roll back');
-    await it.until(() => it.text('dialog').includes('nothing was rolled back'));
+    await it.until(() => !isAsked());
+    expect(shown()).toContain('nothing was rolled back');
     expect([file.now, seen(before)]).toEqual([`${NOW}news();\n`, [`of ${NOW}`]]);
     expect(shown()).toContain('news();');
+    await it.press('Roll back all');
+    expect(shown()).not.toContain('nothing was rolled back');
     await it.press('Roll back');
     await it.until(() => file.now === WAS);
     await it.until(() => !isAsked());
     expect(seen(before)).toEqual([`of ${NOW}`, `of ${NOW}news();\n`]);
   });
 
-  test('with a text of one’s own, what was seen of the server is what it was typed in', async () => {
+  test('with a text of one’s own, that of the server is shown before it can be rolled back', async () => {
     const before = ask('files.restore');
     file.change = state('changed');
     await edit();
@@ -69,16 +75,125 @@ const keeping = (it: Driver): void => {
     await tell(state('changed', { at: 2 }), 'theirs\n');
     await it.until(() => shown().includes('changed on the server'));
     await it.press('Changes');
+    await it.until(() => lines('new').join() === 'mine');
     await it.press('Roll back all');
     await it.press('Roll back');
-    await it.until(() => it.text('dialog').includes('nothing was rolled back'));
-    expect([file.now, seen(before)]).toEqual(['theirs\n', [`of ${NOW}`]]);
-    await it.press('Keep it');
     await it.until(() => !isAsked());
+    // What it was typed in is what was seen of the server.
+    expect([file.now, seen(before)]).toEqual(['theirs\n', [`of ${NOW}`]]);
+    expect(shown()).toContain('nothing was rolled back');
+    // Now it is theirs that stands there, and mine is kept.
+    expect(lines('new')).toEqual(['theirs']);
     expect(head()).toContain('Not saved');
+    // No change of theirs goes into my text from here.
+    expect(
+      it
+        .page()
+        .all('dialog [data-file] section button')
+        .map((one) => one.textContent),
+    ).toEqual([]);
+    await it.press('Roll back all');
+    expect(it.text('dialog[open] p')).toContain('Your text that is not saved stays');
+    await it.press('Roll back');
+    await it.until(() => file.now === WAS);
+    expect(seen(before)).toEqual([`of ${NOW}`, 'of theirs\n']);
+    await it.until(() => !isAsked());
+    await it.press('Text');
+    expect(field()?.value).toBe('mine\n');
+    await it.press('Open what is on the server');
+    await it.until(() => field()?.value === WAS);
+  });
+
+  test('from the text of the server one goes back to one’s own', async () => {
+    file.change = state('changed');
+    await edit();
+    await it.type('dialog textarea', 'mine\n');
+    file.now = 'theirs\n';
+    await it.press('Changes');
+    await it.press('Roll back all');
+    await it.press('Roll back');
+    await it.until(() => lines('new').join() === 'theirs');
+    await it.press('Back to the text');
+    expect(field()?.value).toBe('mine\n');
+    expect(shown()).not.toContain('nothing was rolled back');
+    // The next letter leads nobody back there.
+    await it.type('dialog textarea', 'mine, too\n');
+    expect(field()?.value).toBe('mine, too\n');
+    await it.press('Changes');
+    await it.until(() => lines('new').join() === 'mine, too');
     await it.press('Text');
     await it.press('Open what is on the server');
-    await it.until(() => !head().includes('Not saved'));
+    await it.until(() => field()?.value === 'theirs\n');
+  });
+
+  test('another text that is staged is lost with the rest, so that is said first', async () => {
+    const before = ask('files.restore');
+    file.isStagedApart = true;
+    file.change = state('changed', { isStagedApart: true });
+    await open({ isChange: true });
+    await it.press('Roll back all');
+    expect(it.text('dialog[open] p')).toContain('staged');
+    await it.press('Roll back');
+    await it.until(() => file.now === WAS);
+    expect(it.asked('files.restore').slice(before)).toMatchObject([
+      { seen: `of ${NOW}`, isStagedToo: true },
+    ]);
+  });
+
+  test('of a file that is gone as well: then it is a question, and git may tell of it late', async () => {
+    const before = ask('files.restore');
+    file.isStagedApart = true;
+    file.change = state('gone');
+    await open();
+    await it.press('Bring it back');
+    await it.until(() => shown().includes('It is another one by now.'));
+    // Nobody was told of what is staged, so nobody has agreed to that.
+    expect(it.asked('files.restore').slice(before)).toEqual([
+      expect.not.objectContaining({ isStagedToo: true }),
+    ]);
+    await tell(state('gone', { isStagedApart: true }));
+    await it.press('Bring it back');
+    expect(it.text('dialog[open] p')).toContain('staged');
+    expect(ask('files.restore')).toBe(before + 1);
+    await it.press('Roll back');
+    await it.until(() => file.now === WAS && file.change === undefined);
+    expect(it.asked('files.restore').at(-1)).toMatchObject({ seen: null, isStagedToo: true });
+  });
+
+  test('what was read first and comes last is not what the server has', async () => {
+    file.change = state('changed');
+    const { promise, resolve } = Promise.withResolvers<void>();
+    [file.late, file.now] = [promise, 'old\n'];
+    await open();
+    file.late = undefined;
+    await tell(state('changed', { at: 2 }), 'new\n');
+    await it.until(() => code() === 'new\n');
+    resolve();
+    await it.settle();
+    await it.settle();
+    expect(code()).toBe('new\n');
+    // And a save is one over that.
+    await it.press('Edit');
+    await it.type('dialog textarea', 'mine\n');
+    await save();
+    await it.until(() => file.now === 'mine\n');
+  });
+
+  test('asked for in place of one’s own text it takes that away, whichever read is the last', async () => {
+    file.change = state('changed');
+    await edit();
+    await it.type('dialog textarea', 'mine\n');
+    await tell(state('changed', { at: 2 }), 'theirs\n');
+    await it.until(() => shown().includes('changed on the server'));
+    const { promise, resolve } = Promise.withResolvers<void>();
+    file.late = promise;
+    await it.press('Open what is on the server');
+    file.late = undefined;
+    await tell(state('changed', { at: 3 }), 'theirs, later\n');
+    await it.settle();
+    resolve();
+    await it.until(() => field()?.value === 'theirs, later\n');
+    expect(head()).not.toContain('Not saved');
   });
 
   test('a page with something not saved is not left without a question', async () => {

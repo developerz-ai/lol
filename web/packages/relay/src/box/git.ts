@@ -7,7 +7,7 @@ import {
   type Millis,
   type Repo,
 } from '@web/protocol';
-import { checked, type Runs, runner, textIn } from './refusal';
+import { checked, exact, type Runs, runner, textIn } from './refusal';
 import script from './scripts/git.sh' with { type: 'text' };
 
 const MOST_CHANGED = 1000;
@@ -24,9 +24,10 @@ export interface Git {
   before(path: string): Promise<{ readonly text: string | null }>;
   /**
    * Refused with `changed` when it is not as somebody has `seen` it: the stamp of its text, the `at`
-   * of `changed`, or `null` for one that is gone.
+   * of `changed`, or `null` for one that is gone. A text that is staged and nowhere else goes only when
+   * `isStagedToo`.
    */
-  restore(path: string, seen: string | number | null): Promise<void>;
+  restore(path: string, seen: string | number | null, isStagedToo?: boolean): Promise<void>;
 }
 
 type Lines = readonly [added: number, removed: number];
@@ -51,12 +52,22 @@ const readEntry = (part: string, was: string): Draft | null => {
   if (unsettled !== undefined) {
     // The file is there, with both in it or one of them, or somebody has deleted it.
     const state = /^0+$/.test(inFolder ?? '') ? 'gone' : 'changed';
-    return { name: unsettled, state, isConflict: true };
+    // The texts of both are in git's list still, and of one that is gone nowhere else that is seen.
+    const apart = state === 'gone' ? ({ isStagedApart: true } as const) : {};
+    return { name: unsettled, state, isConflict: true, ...apart };
   }
-  const [, marks = '', kind, rest = ''] = /^[12] (..) (.)\S* (?:\S+ ){5}(.+)$/s.exec(part) ?? [];
+  // The rights and the text: of the last commit, and staged. Of the folder there are only the rights.
+  const [, marks = '', kind, asWas, asStaged, text, staged, rest = ''] =
+    /^[12] (..) (.)\S* (\S+) (\S+) \S+ (\S+) (\S+) (.+)$/s.exec(part) ?? [];
   if (rest === '') return null;
-  // Another repository in this one: its lines are not lines of a file.
-  const more = kind === 'S' ? ({ isUncounted: true } as const) : {};
+  const isStaged = asWas !== asStaged || text !== staged;
+  const more =
+    // Another repository in this one: its lines are not lines of a file.
+    kind === 'S'
+      ? ({ isUncounted: true } as const)
+      : isStaged && !marks.endsWith('.')
+        ? ({ isStagedApart: true } as const)
+        : {};
   const state = stateOf(marks);
   if (part.startsWith('1')) return { name: rest, state, ...more };
   const name = rest.slice(rest.indexOf(' ') + 1);
@@ -208,9 +219,10 @@ export const gitOf = (line: Runs): Git => {
       const out = await run(args, { max: MAX_FILE_BYTES * 3 });
       return { text: out === '' ? null : textIn(out.slice(1)) };
     },
-    restore: async (path, seen) => {
+    restore: async (path, seen, isStagedToo = false) => {
       const how = seen === null ? 'gone' : typeof seen === 'number' ? 'time' : 'text';
-      await run(['restore', checked(path), how, String(seen ?? '')]);
+      const args = [exact(path), how, String(seen ?? ''), isStagedToo ? 'staged' : ''];
+      await run(['restore', ...args]);
     },
   };
 };

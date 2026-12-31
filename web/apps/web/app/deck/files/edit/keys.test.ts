@@ -119,3 +119,10 @@ test('lines change places with nothing added or lost, also where the first one i
     }
   }
 });
+
+test('any number of lines is taken out at once', () => {
+  // Chrome ends a call with some 125,000 arguments, Bun one with a million.
+  const text = 'x\n'.repeat(1_100_000);
+  const edit = comment(text, { from: 0, to: text.length }, ['#', '']);
+  expect(edit?.text.length).toBe(4 * 1_100_000 - 1);
+});

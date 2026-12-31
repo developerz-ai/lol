@@ -152,6 +152,27 @@ const tree = (it: Driver): void => {
     expect(it.asked('files.move')).toHaveLength(moves);
   });
 
+  test('the last folder of a chain is called otherwise in the row of the chain', async () => {
+    await open();
+    // What is in it is known once it was open.
+    await it.press('lib');
+    await it.until(() => names().includes('lib/deep/down'));
+    await key('lib/deep/down', 'ArrowLeft');
+    expect(names()).toEqual(['docs', 'lib/deep/down', 'src', 'notes.txt']);
+    await key('lib/deep/down', 'F2');
+    await it.until(() => field() !== null);
+    expect([field().value, names()]).toEqual(['down', ['docs', 'src', 'notes.txt']]);
+    await type('up');
+    await enter();
+    // The last commit has it under the old name: that one is told of beside it.
+    await it.until(() => names().includes(' up'));
+    expect(isGone('down')).toBe(true);
+    expect(last('files.move')).toMatchObject({
+      from: path('lib/deep/down'),
+      to: path('lib/deep/up'),
+    });
+  });
+
   test('what the server refuses stands under the name, and an older relay is told as that', async () => {
     await open();
     await it.press('New file');

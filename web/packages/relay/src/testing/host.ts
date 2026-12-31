@@ -222,8 +222,10 @@ export class FakeHost implements BoxHost {
     },
     make: async (path, kind) => this.note('files.make', path, kind),
     move: async (from, to) => this.note('files.move', from, to),
-    delete: async (path, kind) => this.note('files.delete', path, kind),
-    restore: async (path, seen) => this.note('files.restore', path, seen),
+    delete: async (path, kind, seen) =>
+      this.note('files.delete', path, kind, ...(seen === undefined ? [] : [seen])),
+    restore: async (path, seen, isStagedToo) =>
+      this.note('files.restore', path, seen, ...(isStagedToo === undefined ? [] : [isStagedToo])),
     search: async (dir, wanted) => {
       this.note('files.search', dir, wanted);
       return this.search();
@@ -231,8 +233,8 @@ export class FakeHost implements BoxHost {
   };
   /** What `files.search` answers; a test puts its own here. */
   search = (): FoundLines | Promise<FoundLines> => ({ lines: [], more: false });
-  async pr(dir: string): Promise<Pr | null> {
-    this.note('pr', dir);
+  async pr(dir: string, branch: string): Promise<Pr | null> {
+    this.note('pr', dir, branch);
     return null;
   }
   async clone(repo: string) {

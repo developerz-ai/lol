@@ -18,6 +18,7 @@
     "restore": "Roll back {name}?",
     "restored": "The changes since the last commit are lost.",
     "some": "What the last commit has can be brought back. The rest is gone for good.",
+    "staged": "A different version of it is staged. That one is lost too.",
     "unknown": "Anything that is not committed is gone for good.",
     "whole": "The folder and everything in it."
   },
@@ -41,7 +42,8 @@
   "name": {
     "bad": "This name is not allowed",
     "inside": "A folder cannot be moved into itself",
-    "taken": "This name is taken"
+    "taken": "This name is taken",
+    "unsaved": "There is unsaved text under the name {name}. Save it or throw it away first."
   },
   "new": "new",
   "newFile": "New file",
@@ -62,6 +64,7 @@
   "restore": "Roll back",
   "search": {
     "busy": "Searching",
+    "cut": "The search took too long and stopped. Type more to narrow it down.",
     "files_one": "1 file",
     "files_other": "{count} files",
     "found_one": "1 line in {files}",

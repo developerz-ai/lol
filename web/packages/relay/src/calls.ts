@@ -105,19 +105,19 @@ export const calls: Handlers = {
     await member.host(box).files.move(from, to);
     return null;
   },
-  'files.delete': async ({ member }, { box, path, kind }) => {
-    await member.host(box).files.delete(path, kind);
+  'files.delete': async ({ member }, { box, path, kind, seen }) => {
+    await member.host(box).files.delete(path, kind, seen);
     return null;
   },
-  'files.restore': async ({ member }, { box, path, seen }) => {
-    await member.host(box).files.restore(path, seen);
+  'files.restore': async ({ member }, { box, path, seen, isStagedToo }) => {
+    await member.host(box).files.restore(path, seen, isStagedToo);
     return null;
   },
   'files.search': ({ member, page }, { box, dir, ...wanted }) => {
     const { files } = member.host(box);
     return page.large(() => files.search(dir, wanted));
   },
-  'repo.pr': ({ member }, { box, dir }) => member.host(box).pr(dir),
+  'repo.pr': ({ member }, { box, dir, branch }) => member.host(box).pr(dir, branch),
   'box.reclaim': ({ member }, { box }) => member.host(box).reclaim(),
   'box.clean': ({ member }, { box, ids }) => member.host(box).clean(ids),
   'box.github': ({ member }, { box }) => member.host(box).github(),

@@ -21,7 +21,7 @@ import styles from './edit/file.module.scss';
 import { FileHead } from './edit/file-head';
 import { createHeld } from './edit/held';
 import { Notes } from './edit/notes';
-import { createRollBack, RollBackQuestion } from './edit/roll-back';
+import { createRollBack, LateNote, type RollBack, RollBackQuestion } from './edit/roll-back';
 import { lineHeight } from './edit/sight';
 import { languageIn } from './kinds';
 import { type Way, Ways } from './look/ways';
@@ -165,14 +165,32 @@ export function FileView(props: TextProps): JSX.Element {
           ...(isAny() ? (['changes'] as const) : []),
         ],
   );
-  /** What somebody has typed beside what the server has: they are to choose. */
-  const [compares, setCompares] = createSignal(false);
-  const view = createMemo((): 'text' | 'changes' | 'mine' => {
-    if (compares() && held.isBehind()) return 'mine';
+  /**
+   * What somebody has typed beside what the server has: they are to choose. Or `theirs`: what the
+   * server has beside the last commit, although somebody has typed another text.
+   */
+  const [shows, setShows] = createSignal<'mine' | 'theirs'>();
+  const view = createMemo((): 'text' | 'changes' | 'mine' | 'theirs' => {
+    if (shows() === 'mine' && held.isBehind()) return 'mine';
+    if (shows() === 'theirs' && draft() !== undefined && held.known() !== undefined)
+      return 'theirs';
     return isGone() || (props.way === 'changes' && isAny()) ? 'changes' : 'text';
   });
 
+  createEffect(
+    () => ({ view: view(), isOver: shows() !== undefined && shows() !== view() }),
+    ({ view: now, isOver }) => {
+      // Good for once: the next letter that is typed brings nobody back there.
+      if (isOver) setShows(undefined);
+      if (now === 'text') rollBack.forget();
+    },
+  );
+
+  const isTheirs = (): boolean => view() === 'theirs';
   const canRevert = (): boolean =>
+    (view() === 'changes' || isTheirs()) &&
+    // Not of what is not to be seen.
+    sides() !== undefined &&
     // Gone for git, and there after all: a commit is to take it away, somebody has written it again.
     (props.change?.state === 'changed' || (props.change?.state === 'gone' && !isGone())) &&
     props.change.was === undefined &&
@@ -180,11 +198,12 @@ export function FileView(props: TextProps): JSX.Element {
   const language = createMemo(() => languageIn(name, (isGone() ? was() : now()) ?? ''));
   /** What stands beside what. */
   const sides = createMemo(() => {
-    const then = view() === 'mine' ? held.known()?.text : (before.text() ?? undefined);
-    const isNew = view() === 'changes' && before.text() === null;
+    const theirs = held.known()?.text;
+    const then = view() === 'mine' ? theirs : (before.text() ?? undefined);
+    const isNew = view() !== 'mine' && before.text() === null;
     if (then === undefined && !isNew) return undefined;
     const label = view() === 'mine' ? t('edit.mine', { name }) : t('diff.label', { name });
-    return { was: then ?? '', now: now() ?? '', label };
+    return { was: then ?? '', now: (view() === 'theirs' ? theirs : now()) ?? '', label, isNew };
   });
 
   /** A press on a line among the changes goes there in the text; good until another is asked for. */
@@ -195,7 +214,7 @@ export function FileView(props: TextProps): JSX.Element {
   });
   const goLine = (line: number): void => {
     setOwn({ to: { path, line }, over: props.to });
-    setCompares(false);
+    setShows(undefined);
     props.onWay('text');
   };
 
@@ -256,7 +275,7 @@ export function FileView(props: TextProps): JSX.Element {
   };
   const begin = (): void => {
     if (view() !== 'text') {
-      setCompares(false);
+      setShows(undefined);
       props.onWay('text');
     }
     setWrites(true);
@@ -279,7 +298,7 @@ export function FileView(props: TextProps): JSX.Element {
   };
   const compare = async (isOn: boolean): Promise<void> => {
     if (!isOn) {
-      setCompares(false);
+      setShows(undefined);
       flush();
       // What was pressed is gone, and the keys with it.
       focus();
@@ -288,16 +307,18 @@ export function FileView(props: TextProps): JSX.Element {
     // After a save that was refused: what the server has by now, and no more word of that.
     if (held.why() !== undefined) await held.read();
     flush();
-    setCompares(held.isBehind());
+    setShows(held.isBehind() ? 'mine' : undefined);
     flush();
     focus();
   };
-  const rollBack = createRollBack(deck, {
-    ...{ box, path, held, isGone },
-    onBack: async () => {
+  const rollBack: RollBack = createRollBack(deck, {
+    ...{ box, path, held },
+    isStaged: () => props.change?.isStagedApart === true,
+    isTheirs,
+    showTheirs: (isOn) => setShows(isOn ? 'theirs' : undefined),
+    onThere: () => {
       // Git says so a little later.
       if (isGone()) setIsBack(true);
-      else await held.read();
     },
     onSaid: () => props.onSaved(path),
   });
@@ -372,7 +393,7 @@ export function FileView(props: TextProps): JSX.Element {
             {t('edit.restore')}
           </Button>
         </Show>
-        <Show when={view() === 'changes' && canRevert()}>
+        <Show when={canRevert()}>
           <Button small kind="quiet" onClick={rollBack.ask}>
             {t('edit.revertAll')}
           </Button>
@@ -400,7 +421,7 @@ export function FileView(props: TextProps): JSX.Element {
           way={view() === 'text' ? 'text' : 'changes'}
           ways={ways()}
           onWay={(way) => {
-            setCompares(false);
+            setShows(undefined);
             props.onWay(way);
           }}
         />
@@ -413,7 +434,10 @@ export function FileView(props: TextProps): JSX.Element {
           onThrowAway={throwAway}
         />
       </Show>
-      <Show when={view() === 'changes' && before.why()}>
+      <Show when={rollBack.isLate() && view() !== 'text'}>
+        <LateNote onBack={isTheirs() ? begin : undefined} />
+      </Show>
+      <Show when={view() !== 'text' && view() !== 'mine' && before.why()}>
         {(problem) => (
           <Trouble
             problem={problem()}
@@ -440,8 +464,10 @@ export function FileView(props: TextProps): JSX.Element {
                 now={both().now}
                 language={language()}
                 label={both().label}
-                onRevert={isGone() || ends() === null ? undefined : type}
-                onLine={isGone() ? undefined : goLine}
+                isNew={both().isNew}
+                // Neither is for the text of the server: they are of the one somebody has typed.
+                onRevert={isGone() || isTheirs() || ends() === null ? undefined : type}
+                onLine={isGone() || isTheirs() ? undefined : goLine}
                 onEnd={(way) => props.onNextFile?.(way)}
               />
             )}

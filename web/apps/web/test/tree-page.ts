@@ -43,6 +43,9 @@ export const treePage = (it: Driver) => {
     get commit() {
       return opened().commit;
     },
+    get staged() {
+      return opened().staged;
+    },
     refuse: (...of) => opened().refuse(...of),
   };
   let count = 0;

@@ -293,6 +293,7 @@ test('one that is gone comes back only over nothing: no new file, and no text th
   expect(files.every(({ state }) => state === 'gone')).toBe(true);
   // Its text is in git's list and in no commit: after this it would be nowhere.
   for (const name of ['src/a.ts', 'x.sh']) {
+    expect(files.find((file) => file.name === name)?.isStagedApart).toBe(true);
     expect(await back(name)).toMatchObject({
       code: 'changed',
       message: expect.stringContaining('git holds'),
@@ -312,6 +313,86 @@ test('one that is gone comes back only over nothing: no new file, and no text th
   );
 });
 
+/** A git that is slower than somebody else: what it is asked to write is there before it does. */
+const SLOW_GIT = `#!/bin/bash
+[[ ! -e ~/faster || ! " $* " =~ ' '(checkout-index|restore)' ' ]] || echo work >"\${@: -1}"
+exec /usr/bin/git "$@"
+`;
+
+test('nor over one that is written while it is brought back, and git keeps its list', async () => {
+  await using at = await start(`${REPO} git rm -q old.txt && rm b.md && touch ~/faster`);
+  await at.sshd.write('bin/git', SLOW_GIT, 0o755);
+  const back = (name: string) => code(at.files.restore(`${at.home}/shop/${name}`, null));
+  const list = () => at.sshd.shell('git -C shop ls-files -s');
+  const before = await list();
+  for (const name of ['b.md', 'old.txt']) {
+    expect(await back(name)).toBe('changed');
+    expect(await at.sshd.shell(`cat shop/${name}`)).toBe('work\n');
+  }
+  expect(await list()).toBe(before);
+  await at.sshd.shell('rm faster shop/b.md shop/old.txt');
+  for (const name of ['b.md', 'old.txt']) expect(await back(name)).toBe('it worked');
+  expect(await at.files.changed(`${at.home}/shop`)).toMatchObject(NONE);
+});
+
+test('it comes back as a checkout writes it, and leaves nothing of the way there', async () => {
+  await using at =
+    await start(`${REPO} mkdir win && printf '*.bat text eol=crlf\\n' >win/.gitattributes
+    printf 'a\\nb\\n' >win/w.bat && echo run >x.sh && chmod +x x.sh && git add . && git commit -qm two
+    rm -r win x.sh && git rm -q --cached x.sh && mkdir ~/tmp`);
+  // Its own list is written to where temporary files go.
+  const mktemp = '#!/bin/sh\nexec /usr/bin/mktemp "$@" -p ~/tmp\n';
+  await at.sshd.write('bin/mktemp', mktemp, 0o755);
+  for (const name of ['win/w.bat', 'x.sh']) {
+    expect(await code(at.files.restore(`${at.home}/shop/${name}`, null))).toBe('it worked');
+  }
+  expect(await at.sshd.shell('cat shop/win/w.bat; test -x shop/x.sh && ls -A tmp')).toBe(
+    'a\r\nb\r\n',
+  );
+  const { files } = await at.files.changed(`${at.home}/shop`);
+  expect(files.map(said)).toEqual(['gone win/.gitattributes +0 -1']);
+});
+
+test('a text that is staged and nowhere else goes only when the person was told', async () => {
+  await using at = await start(`${REPO} touch gone && git add gone && git commit -qm two
+    git mv old.txt moved.txt && echo more >>moved.txt
+    for each in src/a.ts b.md gone new; do echo staged >$each; done
+    git add src/a.ts b.md gone new && echo later >src/a.ts && echo later >new && rm gone`);
+  const all = () => at.sshd.shell('git -C shop ls-files -s; cat shop/src/a.ts');
+  const look = async () => (await at.files.changed(`${at.home}/shop`)).files;
+  const files = await look();
+  // One that is staged as it is in the folder is not apart, and a new name for a text is no text.
+  expect(files.filter((file) => file.isStagedApart).map(({ name }) => name)).toEqual([
+    'gone',
+    'new',
+    'src/a.ts',
+  ]);
+  const path = `${at.home}/shop/src/a.ts`;
+  const back = (name: string, isTold?: boolean) => {
+    const seen = files.find((file) => file.name === name)?.at ?? null;
+    return at.files.restore(`${at.home}/shop/${name}`, seen, isTold).then(() => null, problemIn);
+  };
+  const before = await all();
+  const { stamp } = await at.files.read(path);
+  for (const refused of [
+    await back('src/a.ts'),
+    await back('src/a.ts', false),
+    await back('gone'),
+    await at.files.restore(path, stamp).then(() => null, problemIn),
+  ]) {
+    expect(refused).toMatchObject({
+      code: 'changed',
+      message: expect.stringContaining('git holds'),
+    });
+  }
+  // Told of what is staged, and what is in the folder is another text by now.
+  expect(await code(at.files.restore(path, '0'.repeat(64), true))).toBe('changed');
+  expect(await all()).toBe(before);
+  expect(await back('b.md')).toBeNull();
+  for (const name of ['src/a.ts', 'gone']) expect(await back(name, true)).toBeNull();
+  expect((await look()).map(({ name }) => name).toSorted()).toEqual(['moved.txt', 'new']);
+});
+
 test('one that two branches changed goes back to ours, and not while nobody has seen it', async () => {
   await using at = await start(`${REPO}
     git checkout -qb other && printf 'theirs\\n' >src/a.ts && git commit -qam two
@@ -323,6 +404,7 @@ test('one that two branches changed goes back to ours, and not while nobody has 
   expect((await at.files.before(path)).text).toBe('ours\n');
   await at.sshd.shell('mv shop/src/a.ts aside');
   expect(await code(at.files.restore(path, null))).toBe('changed');
+  expect((await at.files.changed(`${at.home}/shop`)).files[0]?.isStagedApart).toBe(true);
   await at.sshd.shell('mv aside shop/src/a.ts');
   await at.files.restore(path, file?.at ?? null);
   expect(await at.files.changed(`${at.home}/shop`)).toMatchObject(NONE);

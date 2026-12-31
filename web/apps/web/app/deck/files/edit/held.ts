@@ -66,6 +66,9 @@ export const createHeld = (
   let closed = false;
   /** Saves that went through: what was read before one is the text it replaced. */
   let saves = 0;
+  /** The reads in the order they were asked for, and the last one that has told something. */
+  let reads = 0;
+  let heard = 0;
   onCleanup(() => {
     closed = true;
   });
@@ -92,23 +95,30 @@ export const createHeld = (
       if (isNext && instead === undefined) save();
     }
     const before = saves;
+    reads += 1;
+    const turn = reads;
     try {
       const got = await deck.call(box, 'files.read', { box, path });
       if (closed || saves !== before) return;
-      const now = { ...readText(got.text), stamp: got.stamp };
-      const was = untrack(known);
-      // The same as before is not drawn anew.
-      if (now.stamp === was?.stamp && now.text === was.text) setIsOld(false);
-      else still(() => learn(now));
+      // Answered after a later one it is the older text.
+      if (turn > heard) {
+        heard = turn;
+        const now = { ...readText(got.text), stamp: got.stamp };
+        const was = untrack(known);
+        // The same as before is not drawn anew.
+        if (now.stamp === was?.stamp && now.text === was.text) setIsOld(false);
+        else still(() => learn(now));
+      }
       if (instead !== undefined && draftOf(box, path) === instead) keep(undefined);
       // It can be read again: what was said of that is over. A save that was refused is not.
       if (isQuiet && untrack(why)?.code !== 'changed') setWhy(undefined);
     } catch (error) {
-      if (closed || saves !== before) return;
+      if (closed || saves !== before || turn < heard) return;
       const problem = problemOf(error);
       if (NO_TEXT.has(problem.code) && untrack(draft) === undefined && onNoText()) return;
       // Nobody has asked, and what is there may well be so: git tells it once more.
       if (isQuiet && problem.code !== 'not_found') return;
+      heard = turn;
       // What it was before is nothing to read when nobody knows whether it is so.
       if (untrack(isOld) || isQuiet) setKnown(undefined);
       setWhy(problem);

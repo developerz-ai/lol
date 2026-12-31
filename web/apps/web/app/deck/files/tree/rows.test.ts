@@ -64,6 +64,8 @@ const drawn = (...given: Parameters<typeof treeOf>) => treeOf(...given).rows.map
 
 test('a chain of folders that hold nothing else is one row, and opens as one', () => {
   expect(drawn([])).toEqual(['> deep/down/here', '> src', 'a.ts', 'b.ts']);
+  // Folded it is named by what is in them, so that they are read again as well.
+  expect(treeOf([]).dirs).toEqual(['/w', '/w/deep', '/w/deep/down']);
   const open = treeOf(['/w/deep']);
   expect(open.rows.map(say)).toEqual([
     'v deep/down/here',
@@ -84,6 +86,16 @@ test('a chain of folders that hold nothing else is one row, and opens as one', (
   expect(drawn([], { changed: [['/w/deep/old.ts', 'gone']] })[0]).toBe('> deep');
 });
 
+test('the last folder of a chain gets another name in the place of the chain', () => {
+  const field = { dir: '/w/deep/down', path: '/w/deep/down/here' };
+  expect(drawn([], { field })).toEqual(['[field]', '> src', 'a.ts', 'b.ts']);
+  expect(drawn(['/w/deep'], { field })[0]).toBe('[field]');
+  // A new one stands beside the only one, so it is no chain any more.
+  expect(
+    drawn(['/w/deep', '/w/deep/down'], { field: { dir: '/w/deep/down' } }).slice(0, 3),
+  ).toEqual(['v deep/down', '  [field]', '  > here']);
+});
+
 test('a link that leads back up makes no row without an end', () => {
   const files = new Proxy({} as Files, { get: () => ['a/'] });
   expect(drawn([], { files })).toEqual([`> ${Array(21).fill('a').join('/')}`]);
@@ -97,7 +109,7 @@ test('a folder that is gone has what git knows of it, and nobody asks the server
     ],
   });
   expect(all.rows.map(say).slice(1, 4)).toEqual(['v lost gone', '  > in gone', '  b.ts gone']);
-  expect([all.dirs, all.gone]).toEqual([['/w'], ['/w/lost']]);
+  expect([all.dirs, all.gone]).toEqual([['/w', '/w/deep', '/w/deep/down'], ['/w/lost']]);
   const [, lost] = all.rows;
   expect(lost).toMatchObject({ at: 2, of: 5, mark: { inside: 2 } });
 });

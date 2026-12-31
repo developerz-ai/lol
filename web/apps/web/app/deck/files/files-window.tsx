@@ -37,11 +37,11 @@ import styles from './files.module.scss';
 import { GoTo } from './go-to';
 import { FilePane } from './look/file-pane';
 import { createNames } from './names';
-import { isUnder, from as nameFrom } from './paths';
+import { isUnder, from as nameFrom, nameOf } from './paths';
 import { dropPlaces } from './places';
 import { createReposHere } from './repos-here';
 import { createSearch } from './search/search';
-import { SearchSide } from './search/search-side';
+import { SearchSide, type Way } from './search/search-side';
 import { beside } from './side/beside';
 import { ChangesSide } from './side/changes-side';
 import { createFilesSide, LEAST, MOST, USUAL } from './side/kept';
@@ -49,7 +49,7 @@ import { SideWays } from './side/ways';
 import { createLeads } from './tree/leads';
 import { createTreeModel } from './tree/model';
 import { TreeSide } from './tree/tree-side';
-import { markedText, windowKey } from './window-keys';
+import { isField, markedText, windowKey } from './window-keys';
 import { createFilesState, type FilesSheet } from './window-state';
 
 export interface FilesWindowProps {
@@ -81,7 +81,8 @@ function Files(props: FilesWindowProps): JSX.Element {
   onSettled(() => nav.settle({ name: 'files', box, of, dir: from }));
   const here = createReposHere(repos, box, state.dir);
   const names = createNames(deck, box, state.dir);
-  const model = untrack(() => createTreeModel({ deck, box, repos, here, state, names }));
+  const unsavedAt = (path: string): string => t('tree.name.unsaved', { name: nameOf(path) });
+  const model = untrack(() => createTreeModel({ deck, box, repos, here, state, names, unsavedAt }));
   const leads = createLeads({ deck, nav, box, of });
   const search = createSearch({ deck, box, dir: state.dir, later });
   const side = createFilesSide(() => localStorage);
@@ -116,7 +117,8 @@ function Files(props: FilesWindowProps): JSX.Element {
   // Heard here as well: under a sheet the page has no panes to hear it.
   hearKeys((event) => {
     if (isUnderneath) return false;
-    const does = shortcutOf(event, true)?.does === 'file' ? 'file' : windowKey(event);
+    const isTyping = isField(document.activeElement);
+    const does = shortcutOf(event, true)?.does === 'file' ? 'file' : windowKey(event, isTyping);
     const open = untrack(state.open);
     if (does === undefined || (does === 'close' && open === undefined)) return false;
     if (does === 'file') {
@@ -144,6 +146,12 @@ function Files(props: FilesWindowProps): JSX.Element {
   const isRoomy = createMedia(ROOMY);
   /** With the file beside the way to it there is no way back: the text was thrown away. */
   const leave = (path: string): void => (isRoomy() ? state.close(path) : state.back());
+  const goToLine = (path: string, line: number, how: Way): void => {
+    // Where the file lies over the list, one who walks it would be gone from it with the first step.
+    if (!isRoomy() && how === 'walk') return;
+    const keys = how === 'done' || !isRoomy() ? 'file' : 'quiet';
+    state.show(path, { line, isChange: false, keys });
+  };
   const nextFile = (path: string, way: 1 | -1): void => {
     const next = beside(untrack(here.repos), path, way);
     if (next !== undefined) state.show(next.path, { isChange: true, keys: 'file' });
@@ -225,9 +233,7 @@ function Files(props: FilesWindowProps): JSX.Element {
                   ref={(element) => {
                     sought = element;
                   }}
-                  onGo={(path, line, isDone) =>
-                    state.show(path, { line, isChange: false, keys: isDone ? 'file' : 'quiet' })
-                  }
+                  onGo={goToLine}
                 />
               </Match>
             </Switch>

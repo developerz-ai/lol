@@ -34,7 +34,8 @@ test('what an agent has left: nine files in several folders, on a branch with a 
   expect(changed.every(({ at, state }) => (at === undefined) === (state === 'gone'))).toBe(true);
   const { text } = await files.read(`${ROOT}/src/orders/policy.ts`);
   expect(text.split('\n').length).toBeGreaterThan(150);
-  expect(await files.pr(`${ROOT}/src`)).toMatchObject({
+  expect(await code(files.pr(`${ROOT}/src`, 'main'))).toBe('changed');
+  expect(await files.pr(`${ROOT}/src`, 'feat/refund-reasons')).toMatchObject({
     ...{ number: 45, state: 'open', checks: 'running' },
     url: 'https://github.com/acme/shop/pull/45',
   });
@@ -59,6 +60,12 @@ test('all that can be done to a file changes what git says of it', async () => {
   expect(await saysOf(files)).toEqual(start.filter((one) => !one.includes('credit')));
   expect((await files.before(`${ROOT}/src/refund.ts`)).text).toContain('let sum = 0');
   expect((await files.before(`${ROOT}/src/change.ts`)).text).toBeNull();
+  // Of a renamed one it is asked by the name it had, as the page does: by the other a server has none,
+  // and a page that asks so has to find out here.
+  const was = await files.before(`${ROOT}/src/orders/return-window.ts`);
+  expect(was.text).not.toBe((await files.read(`${ROOT}/src/orders/window.ts`)).text);
+  expect(was.text?.split('\n').length).toBeGreaterThan(5);
+  expect((await files.before(`${ROOT}/src/orders/window.ts`)).text).toBeNull();
   // Moved by hand it is gone and new, as for a git that nobody has told.
   await files.move(`${ROOT}/src/orders/window.ts`, `${ROOT}/src/window.ts`);
   expect(await saysOf(files)).toContain('gone src/orders/return-window.ts +0 -9');
@@ -93,12 +100,16 @@ test('only what somebody has seen goes', async () => {
   }
   expect(await code(files.restore(`${ROOT}/src/legacy/credit.ts`, at))).toBe('changed');
   expect(await code(files.delete(path, 'dir'))).toBe('changed');
+  expect(await code(files.delete(path, 'file', at + 1))).toBe('changed');
   expect(await code(files.delete(`${ROOT}/src`, 'file'))).toBe('changed');
   expect(await saysOf(files)).toEqual(start);
   await files.restore(path, stamp);
   const policy = (await files.changed(ROOT)).files.find(({ name }) => name.endsWith('policy.ts'));
   await files.restore(policy?.path ?? '', policy?.at ?? null);
   expect((await saysOf(files)).length).toBe(start.length - 2);
+  const made = (await files.changed(ROOT)).files.find(({ name }) => name === 'src/change.ts');
+  await files.delete(made?.path ?? '', 'file', made?.at);
+  expect((await saysOf(files)).length).toBe(start.length - 3);
 });
 
 test('its texts can be searched', async () => {

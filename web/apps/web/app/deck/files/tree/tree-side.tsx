@@ -2,7 +2,7 @@
 // tree, and what is asked or refused of it.
 
 import type { JSX } from '@solidjs/web';
-import type { Problem } from '@web/protocol';
+import type { ChangedFile, Problem } from '@web/protocol';
 import { createMemo, createSignal, For, flush, onCleanup, Show, untrack } from 'solid-js';
 import { asSeen } from '../../parts/from-relay';
 import { createMedia, ROOMY } from '../../parts/media';
@@ -28,6 +28,9 @@ import { type Question, Questions } from './questions';
 import type { Item } from './rows';
 import { Tree } from './tree';
 import styles from './tree.module.scss';
+
+type ToDelete = Extract<Question, { readonly ask: 'delete' }>;
+type ToRestore = Extract<Question, { readonly ask: 'restore' }>;
 
 export interface TreeSideProps {
   readonly box: DeckId;
@@ -111,45 +114,70 @@ export function TreeSide(props: TreeSideProps): JSX.Element {
     return is === 'changed' ? at : undefined;
   };
   /** Answers with what is to be asked now, where it is another one than was seen. */
-  const rollBack = async (path: string, seen: number | null): Promise<Question | undefined> => {
+  const rollBack = async (asked: ToRestore): Promise<Question | undefined> => {
+    const { path, seen, isStaged } = asked;
     try {
-      await deeds.restore(path, seen);
+      await deeds.restore(path, seen, isStaged);
       return undefined;
     } catch (error) {
       if (!isOther(error)) throw error;
     }
     const now = await deeds.changeOf(path);
-    if (now?.state === 'changed' && now.at !== undefined) {
-      return { ask: 'restore', path, seen: now.at, isAgain: true };
-    }
+    const isApart = now?.isStagedApart === true;
+    const next = { ask: 'restore', path, isStaged: isApart, isAgain: true } as const;
+    if (now?.state === 'changed' && now.at !== undefined) return { ...next, seen: now.at };
+    // Gone as before, so it was for what is staged. Told of that once, something else is there.
+    if (now?.state === 'gone' && isApart && !isStaged) return { ...next, seen: null };
     nothingDone(path);
     return undefined;
   };
-  const remove = async (path: string, kind: 'dir' | 'file'): Promise<void> => {
+  /** Of a file in a repository: git says something else of it than when they were asked. */
+  const isWrittenSince = (asked: ToDelete, now: ChangedFile | undefined): boolean =>
+    now?.state !== 'gone' && (now?.state !== asked.change?.state || now?.at !== asked.change?.at);
+  const remove = async (asked: ToDelete): Promise<Question | undefined> => {
+    const { path, kind, change } = asked;
+    // The relay is told when it was written, but of one that is as in the last commit nobody knows.
+    if (kind === 'file' && untrack(() => here.around(path))?.said.repo !== undefined) {
+      const now = await deeds.changeOf(path);
+      if (isWrittenSince(asked, now)) return { ...asked, change: now, isAgain: true };
+    }
     try {
-      await deeds.remove(path, kind);
+      await deeds.remove(path, kind, change?.at);
+      return undefined;
     } catch (error) {
       if (!isOther(error)) throw error;
-      const message = t(`tree.other.${kind}`, { name: nameOf(path) });
-      setWhy({ code: 'changed', message });
     }
+    if (kind === 'file' && untrack(() => model.itemAt(path))?.kind === kind) {
+      return { ...asked, change: await deeds.changeOf(path), isAgain: true };
+    }
+    const message = t(`tree.other.${kind}`, { name: nameOf(path) });
+    setWhy({ code: 'changed', message });
+    return undefined;
+  };
+  const askDelete = ({ path, kind }: Item): void => {
+    const change = kind === 'file' ? untrack(here.files).get(path) : undefined;
+    ask({ ask: 'delete', path, kind, change });
   };
   const restore = (item: Item): void => {
     const { path } = item;
     // Of this moment: the menu may have been open for a while.
     const seen = seenOf(item);
-    if (seen === undefined) nothingDone(path);
-    // Of what is gone nothing can be lost by it.
-    else if (seen === null && deeds.drafts(path).length === 0) {
-      dared(rollBack(path, null).then((next) => next && ask(next)));
-    } else ask({ ask: 'restore', path, seen });
+    if (seen === undefined) {
+      nothingDone(path);
+      return;
+    }
+    const isStaged = untrack(here.files).get(path)?.isStagedApart === true;
+    const asked = { ask: 'restore', path, seen, isStaged } as const;
+    // Of what is gone, and nowhere else, nothing can be lost by it.
+    if (seen === null && !isStaged && deeds.drafts(path).length === 0) {
+      dared(rollBack(asked).then((then) => then && ask(then)));
+    } else ask(asked);
   };
   /** What is asked as soon as this question is closed. */
   let next: Question | undefined;
   const answered = async (asked: Question): Promise<void> => {
     if (asked.ask === 'move') await deeds.move(asked.path, asked.to);
-    else if (asked.ask === 'delete') await remove(asked.path, asked.kind);
-    else next = await rollBack(asked.path, asked.seen);
+    else next = await (asked.ask === 'delete' ? remove(asked) : rollBack(asked));
   };
   const entriesOf = (item: Item): readonly (readonly Entry[])[] => {
     const { path, kind, isGone } = item;
@@ -170,7 +198,7 @@ export function TreeSide(props: TreeSideProps): JSX.Element {
         { label: t('tree.rename'), onSelect: () => model.rename(item) },
         {
           label: t('tree.delete'),
-          onSelect: () => ask({ ask: 'delete', path, kind }),
+          onSelect: () => askDelete(item),
           isDanger: true,
         },
       ],
@@ -287,7 +315,7 @@ export function TreeSide(props: TreeSideProps): JSX.Element {
         }}
         onDrawn={drawn}
         onCopy={copy}
-        onDelete={({ path, kind }) => ask({ ask: 'delete', path, kind })}
+        onDelete={askDelete}
         onDrop={drop}
         onMenu={(item, at) => {
           // A finger that stays is told twice, by the browser and by us.

@@ -45,7 +45,7 @@ export function RepoHead(props: RepoHeadProps): JSX.Element {
   const repo = createMemo(() => props.said?.repo, { equals: equal });
   createEffect(
     () => ({ box: props.box, repo: repo() }),
-    ({ box, repo: one }) => (one?.branch ? pullsOf(deck).hold(box, one) : undefined),
+    ({ box, repo: one }) => one && pullsOf(deck).hold(box, one),
   );
   return (
     <Show when={repo()}>

@@ -157,8 +157,17 @@ test('the keys of the window are those of every editor, and no letter that is ty
     'side',
   ]);
   expect(key('KeyF', { ctrlKey: true, shiftKey: true })).toBe('search');
-  // A Mac types a sign of its own with it.
+  // A Mac types a sign of its own with it: in a field that is what somebody wants.
+  const typing = (more: object) =>
+    windowKey(
+      {
+        ...{ key: 'w', code: 'KeyW', altKey: true, ctrlKey: false, metaKey: false },
+        ...{ shiftKey: false, ...more },
+      },
+      true,
+    );
   expect(key('KeyW', { altKey: true, key: '∑' })).toBe('close');
+  expect([typing({ key: '∑' }), typing({})]).toEqual([undefined, 'close']);
   for (const none of [
     key('KeyP'),
     key('KeyF', { ctrlKey: true }),

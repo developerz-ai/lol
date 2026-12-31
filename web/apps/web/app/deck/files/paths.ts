@@ -8,7 +8,9 @@ export const above = (path: string): string => path.slice(0, path.lastIndexOf('/
 /** Without its folder. */
 export const nameOf = (path: string): string => path.slice(path.lastIndexOf('/') + 1);
 
-export const isUnder = (dir: string, path: string): boolean => path.startsWith(inFolder(dir, ''));
+/** `/` is not under itself either: a way up ends there. */
+export const isUnder = (dir: string, path: string): boolean =>
+  path !== dir && path.startsWith(inFolder(dir, ''));
 
 export const isIn = (dir: string, path: string): boolean => path === dir || isUnder(dir, path);
 

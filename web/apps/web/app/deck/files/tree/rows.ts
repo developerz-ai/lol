@@ -42,7 +42,7 @@ export interface FieldAt {
 
 export interface Shown {
   readonly rows: readonly TreeRow[];
-  /** The folders whose content is in them and is on the server. */
+  /** The folders whose content is in them, if only as the name of a chain, and is on the server. */
   readonly dirs: readonly string[];
   /** Those among them that git alone knows of. */
   readonly gone: readonly string[];
@@ -82,7 +82,9 @@ export const shownIn = (tree: TreeOf): Shown => {
   /** The folder in `dir` that is all there is in it. */
   const onlyIn = (dir: string, isGone: boolean): Row | undefined => {
     const { list } = tree.folder(dir);
-    if ((list === undefined && !isGone) || list?.more === true || field?.dir === dir) return;
+    // A new one will stand beside it; one that is called otherwise is the only one all the same.
+    const isJoined = field?.dir === dir && field.path === undefined;
+    if ((list === undefined && !isGone) || list?.more === true || isJoined) return;
     const [only, ...others] = inside(dir, isGone);
     return only?.kind === 'dir' && others.length === 0 ? only : undefined;
   };
@@ -99,7 +101,8 @@ export const shownIn = (tree: TreeOf): Shown => {
         for (let step = 0; step < MOST_CHAIN; step += 1) {
           const only = onlyIn(path, lost);
           if (only === undefined) break;
-          if (tree.unfolded.has(top)) (lost ? gone : dirs).push(path);
+          // Its row is named by what is in it, folded or not.
+          (lost ? gone : dirs).push(path);
           path = inFolder(path, only.name);
           name = `${name}/${only.name}`;
           lost = only.isGone;

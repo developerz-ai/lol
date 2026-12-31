@@ -3,7 +3,7 @@
 
 /** From the worker to a page of the deck. */
 export interface Told {
-  /** Somebody tapped a message: the place it leads to, empty for wherever one is. */
+  /** Somebody tapped a message: the place it leads to. Once it is there the page answers on the port. */
   readonly go?: string;
   /** The icon says that something came. How much waits only a page knows. */
   readonly count?: true;
@@ -13,7 +13,8 @@ interface Page {
   readonly url: string;
   readonly visibilityState: 'visible' | 'hidden';
   focus(): Promise<unknown>;
-  postMessage(told: Told): void;
+  navigate(url: string): Promise<unknown>;
+  postMessage(told: Told, ports?: MessagePort[]): void;
 }
 
 interface Event {
@@ -36,8 +37,11 @@ export interface WorkerScope {
   };
 }
 
-/** It runs as text in the worker: nothing from outside of it is there but what it is given. */
-export const answerPeople = (scope: WorkerScope, deck: string): void => {
+/**
+ * It runs as text in the worker: nothing from outside of it is there but what it is given. A page
+ * that does not answer in a second is still loading, or is broken.
+ */
+export const answerPeople = (scope: WorkerScope, deck: string, longest = 1_000): void => {
   const { origin } = scope.location;
   /** The one that was looked at last is the first. */
   const pages = async (): Promise<readonly Page[]> => {
@@ -53,6 +57,22 @@ export const answerPeople = (scope: WorkerScope, deck: string): void => {
       return '';
     }
   };
+  /** Whether the page went there. While it loads nobody in it hears a message, and it is lost. */
+  const leads = async (page: Page, go: string): Promise<boolean> => {
+    const { port1, port2 } = new MessageChannel();
+    let late: ReturnType<typeof setTimeout> | undefined;
+    const answered = new Promise<boolean>((resolve) => {
+      port1.onmessage = () => resolve(true);
+      late = setTimeout(() => resolve(false), longest);
+    });
+    try {
+      page.postMessage({ go }, [port2]);
+      return await answered;
+    } finally {
+      clearTimeout(late);
+      port1.close();
+    }
+  };
   // Before the one of the framework, which opens a second window beside a deck that is elsewhere.
   scope.addEventListener('notificationclick', (event) => {
     event.stopImmediatePropagation();
@@ -64,8 +84,10 @@ export const answerPeople = (scope: WorkerScope, deck: string): void => {
         await scope.clients.openWindow(deck + go);
         return;
       }
-      page.postMessage({ go });
+      const isThere = go === '' || leads(page, go);
       await page.focus();
+      // Only its address changes: a page that was slow and not deaf is not loaded anew.
+      if (!(await isThere)) await page.navigate(deck + go);
     };
     event.waitUntil(lead());
   });

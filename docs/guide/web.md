@@ -89,7 +89,7 @@ Going to a terminal on another server and back is at once: the last six you left
 These work inside a terminal too, as do `Ctrl+K` (`Cmd+K` on a Mac) to find a task or a server and `Alt+1` to `Alt+9` for the first nine; nearly every other key is the shell's. Outside of one, `?` shows all keys. The layout is there again after a reload, in the same browser only.
 
 ## See what changed
-**On the right** stands the repository you are in, beside every task and terminal: its branch, how many commits it is ahead of or behind the one it follows (`↑2 ↓1`), the branch's pull request with its checks, and every file that differs from the last commit. Blue is changed, green is new, struck through is gone; `+12 −3` counts the lines. It is up to date within seconds, so you see an agent's edits as they come. For a task its to-do list, agents, server and cost are below.
+**On the right** stands the repository you are in, beside every task and terminal: its branch, how many commits it is ahead of or behind the one it follows (`↑2 ↓1`), the branch's pull request with its checks, and every file that differs from the last commit. The list ends at 1,000 files, and says when there are more. Blue is changed, green is new, struck through is gone; `+12 −3` counts the lines. It is up to date within seconds, so you see an agent's edits as they come. For a task its to-do list, agents, server and cost are below.
 
 Press a file to see its changes. The button at the right end of the page's head, or `Alt+Shift+G`, hides the sidebar and brings it back. Drag the edge of either sidebar to make it as wide as you like; press the edge twice to put it back. On a small window the same button opens it over the page.
 
@@ -98,8 +98,8 @@ Press a file to see its changes. The button at the right end of the page's head,
 | To | Do |
 |---|---|
 | read a file | press it. It is read again when an agent writes it |
-| see what changed in it | **Changes** over the text, or a bar beside the line numbers: green is added, blue is changed, a wedge is where lines were removed. Press a bar for the old lines, and **Roll back** to have them again |
-| go through all changes | `F7`, and `Shift+F7` to go back; after the last one in a file comes the next file |
+| see what changed in it | **Changes** over the text, or a bar beside the line numbers: green is added, blue is changed, a wedge is where lines were removed. Press a bar for the old lines, and **Roll back** to have them again. **Roll back all** puts the whole file back to the last commit. What is staged of it is lost too, and the question says so when that is a third version |
+| go through all changes | `F7`, and `Shift+F7` to go back; after the last one in a file comes the next file of the list |
 | change a file | **Edit**, or `E`, then `Ctrl+S`. If an agent has written the file meanwhile, nothing is overwritten and you are told. What you typed and did not save is still there when you open the file again |
 | find a file | `Ctrl+P`, or `Alt+Shift+O` from a terminal, and a part of its name; `name:42` goes to the line |
 | find a word | `Ctrl+F` in this file, `Ctrl+Shift+F` in all of them |

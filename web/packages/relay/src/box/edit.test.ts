@@ -34,13 +34,13 @@ test('a new file or folder, with the folders on the way, and never over another 
     }
     if (!isRoot) expect(await make('locked/in', kind)).toBe('not_allowed');
     expect(await make('n'.repeat(300), kind)).toBe('invalid');
-    for (const none of ['a/..', 'a/.', 'a/', '']) expect(await make(none, kind)).toBe('invalid');
+    for (const none of ['a/..', 'a/.', 'a/', '', 'up/../other', './a'])
+      expect(await make(none, kind)).toBe('invalid');
   }
   expect(await at.all()).toBe(before);
   expect(await make("a b/$(id)/it's\nnew")).toBe('it worked');
   expect(await make('-rf', 'dir')).toBe('it worked');
-  expect(await make('up/../other', 'dir')).toBe('it worked');
-  const made = `cd x && [[ -d -rf && -d other && ! -e up && -f a\\ b/'$(id)'/it\\'s$'\\n'new ]]`;
+  const made = `cd x && [[ -d -rf && ! -e other && ! -e up && -f a\\ b/'$(id)'/it\\'s$'\\n'new ]]`;
   expect(await at.sshd.shell(`${made} && echo yes`)).toBe('yes\n');
 });
 
@@ -135,6 +135,43 @@ test('what became something else since somebody was asked about it stays', async
   expect(await at.all()).toBe(before);
 });
 
+test('a file that was written again since git listed it stays, to the millisecond', async () => {
+  await using at = await start(`mkdir x && cd x && touch -d '2026-01-02 03:04:05.678 UTC' a b
+    ln -s a link && touch -h -d '2026-01-02 03:04:05.008 UTC' link`);
+  const written = Date.UTC(2026, 0, 2, 3, 4, 5, 678);
+  const gone = (name: string, seen: number) =>
+    at.files.delete(`${at.home}/x/${name}`, 'file', seen);
+  for (const other of [0, written - 1, written + 1]) {
+    expect(await gone('a', other).then(() => null, problemIn)).toMatchObject({
+      code: 'changed',
+      message: expect.stringContaining('not what you saw'),
+    });
+  }
+  expect(await at.sshd.shell('ls x')).toBe('a\nb\nlink\n');
+  await gone('a', written);
+  // Of a link it is the link's own, as git has it.
+  expect(await code(gone('link', written))).toBe('changed');
+  await gone('link', written - 670);
+  expect(await at.sshd.shell('ls x')).toBe('b\n');
+});
+
+test('above a link is another folder than its letters say, so no such path is taken', async () => {
+  await using at = await start(`mkdir -p x a/deep && printf mine >x/note && printf other >a/note
+    ln -s ../a/deep x/link`);
+  const before = await at.all();
+  const [note, fresh] = [`${at.home}/x/link/../note`, `${at.home}/x/link/../new`];
+  for (const asked of [
+    at.files.delete(note, 'file'),
+    at.files.move(note, `${at.home}/x/new`),
+    at.files.move(`${at.home}/x/note`, fresh),
+    at.files.make(fresh, 'file'),
+    at.files.restore(note, null),
+  ]) {
+    expect(await code(asked)).toBe('invalid');
+  }
+  expect(await at.all()).toBe(before);
+});
+
 /** With an `rm` and an `mv` that only note what they were asked: whatever is wrong with a refusal,
  *  nothing of the machine the tests run on goes. */
 const harmless = async (setup: string) => {
@@ -156,7 +193,7 @@ test('what is more than one thing in a tree is never deleted and never moved', a
   const { home, files } = at;
   const above = home.slice(0, home.lastIndexOf('/'));
   const whole = [
-    ...['/', '//', above, '/tmp', home, `${home}/`, `${home}/me/../.`, `${home}/x/..`],
+    ...['/', '//', above, '/tmp', home, `${home}/`],
     ...['workspace', 'workspace/acme', 'me/workspace', 'shop', 'tree', 'plain/bare'].map(
       (name) => `${home}/${name}`,
     ),

@@ -45,16 +45,21 @@ test('what is done to a file is done on the server that was named', async () => 
   expect(await page.ask('files.make', { box, path: '/w/a', kind: 'dir' })).toBeNull();
   expect(await page.ask('files.move', { box, from: '/w/a', to: '/w/b' })).toBeNull();
   expect(await page.ask('files.delete', { box, path: '/w/b', kind: 'dir' })).toBeNull();
+  expect(await page.ask('files.delete', { box, path: '/w/c', kind: 'file', seen: 5 })).toBeNull();
   const seen = ['0'.repeat(64), 1_800_000_000_123, null] as const;
   for (const one of seen) {
     expect(await page.ask('files.restore', { box, path: '/w/a', seen: one })).toBeNull();
   }
-  expect(await page.ask('repo.pr', { box, dir: '/w' })).toBeNull();
+  const told = { box, path: '/w/a', seen: null, isStagedToo: true };
+  expect(await page.ask('files.restore', told)).toBeNull();
+  expect(await page.ask('repo.pr', { box, dir: '/w', branch: 'main' })).toBeNull();
   expect(world.ssh.at(box).calls.slice(before)).toEqual([
     ...['files.before "/w/a"', 'files.make "/w/a" "dir"', 'files.move "/w/a" "/w/b"'],
     'files.delete "/w/b" "dir"',
+    'files.delete "/w/c" "file" 5',
     ...seen.map((one) => `files.restore "/w/a" ${JSON.stringify(one)}`),
-    'pr "/w"',
+    'files.restore "/w/a" null true',
+    'pr "/w" "main"',
   ]);
   // A page that does not say what it has seen is one of before, and nothing is done for it.
   for (const wrong of [{}, { seen: 'x' }, { seen: -1 }, { seen: 0.5 }]) {
@@ -62,7 +67,7 @@ test('what is done to a file is done on the server that was named', async () => 
     expect(refused.code).toBe('invalid');
   }
   expect((await page.refused('files.delete', { box, path: '/w/b' })).code).toBe('invalid');
-  expect(world.ssh.at(box).calls).toHaveLength(before + 8);
+  expect(world.ssh.at(box).calls).toHaveLength(before + 10);
 });
 
 test('one line of text is looked for, and what is none is told in plain words', async () => {

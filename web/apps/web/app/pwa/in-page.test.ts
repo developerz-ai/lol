@@ -68,6 +68,21 @@ test('how the page itself was opened is told once more after a reload, and is no
   expect(() => hearLaunches(undefined, nav)).not.toThrow();
 });
 
+test('once it is there the page says so: a worker that hears nothing leads it by its address', async () => {
+  const { nav, at } = aNav();
+  const worker = new EventTarget();
+  const stop = hearWorker(worker as never, nav, () => undefined);
+  const { port1, port2 } = new MessageChannel();
+  const answered = new Promise((resolve) => {
+    port1.onmessage = () => resolve(at());
+  });
+  const data = { go: '#/session/r/s' };
+  worker.dispatchEvent(new MessageEvent('message', { data, ports: [port2] }));
+  expect(await answered).toEqual(['#/session/r/s', undefined]);
+  port1.close();
+  stop();
+});
+
 test('the worker leads to a place and asks for the number, until nobody listens', () => {
   const { nav, at } = aNav();
   const worker = new EventTarget();

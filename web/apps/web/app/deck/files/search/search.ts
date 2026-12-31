@@ -13,6 +13,8 @@ export interface Sought {
 }
 
 export interface Found extends FoundLines {
+  /** What they were asked for. */
+  readonly of: Sought;
   /** The folder it was asked for: the names go from there on. */
   readonly dir: string;
 }
@@ -60,7 +62,7 @@ export const createSearch = ({ deck, box, dir, later }: SearchOf) => {
     try {
       const { lines, more } = await deck.call(box, 'files.search', { box, dir: from, ...asked });
       if (isWanted()) {
-        setFound({ lines, more, dir: from });
+        setFound({ lines, more, dir: from, of: asked });
         setWhy(undefined);
       }
     } catch (error) {
@@ -104,6 +106,11 @@ export const createSearch = ({ deck, box, dir, later }: SearchOf) => {
       if (now.text.trim() !== '') soon(0);
     },
     found,
+    /** The lines are of what is looked for now, and not of what was before it. */
+    isFresh: (): boolean => {
+      const lines = untrack(found);
+      return lines !== undefined && lines.of === now && lines.dir === untrack(dir);
+    },
     why,
     isBusy,
   };

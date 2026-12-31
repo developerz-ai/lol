@@ -116,7 +116,9 @@ const windowOn = async (...paths: readonly string[]) => {
         forgotten += 1;
       },
     };
-    return { state, model: createTreeModel({ deck, box, repos, here, state, names }) };
+    const unsavedAt = (path: string): string => `unsaved at ${path}`;
+    const of = { deck, box, repos, here, state, names, unsavedAt };
+    return { state, model: createTreeModel(of) };
   });
   await settled();
   const { model, state } = made;
@@ -126,6 +128,7 @@ const windowOn = async (...paths: readonly string[]) => {
     asked,
     touched,
     files,
+    dirs,
     forgotten: () => forgotten,
     refuse: (why: string | undefined, as = 'exists') => {
       refusal = why;
@@ -230,6 +233,20 @@ test('what is open in a folder that gets another name goes along, with what was 
   expect([it.rows(), it.model.stop()?.path]).toEqual([['b', ' 3'], '/w/b/3']);
 });
 
+test('the end of a chain that is folded goes from its name when it is deleted', async () => {
+  const it = await windowOn('/w/a/b/c/x', '/w/z');
+  it.model.toggle(it.item('/w/a'), true);
+  await settled();
+  it.model.toggle(it.item('/w/a'), false);
+  await settled();
+  expect(it.rows()).toEqual(['a/b/c', 'z']);
+  // What it was in stays, with nothing in it.
+  it.dirs.add('/w/a/b');
+  await it.model.deeds.remove('/w/a/b/c', 'dir');
+  await settled();
+  expect(it.rows()).toEqual(['a/b', 'z']);
+});
+
 test('the last row leaves the keys to the one before it', async () => {
   const it = await windowOn('/w/a', '/w/b');
   await it.model.deeds.remove('/w/b', 'file');
@@ -269,11 +286,48 @@ test('refused as it is another one by now, nothing goes here, and folder and git
   expect([it.item('/w/a').kind, it.touched, it.forgotten()]).toEqual(['dir', ['/w/a'], 1]);
   await expect(it.model.deeds.restore('/w/b', 7)).rejects.toThrow('another one');
   expect([it.asked.at(-1), it.touched]).toEqual(['files.restore /w/b 7', ['/w/a', '/w/b']]);
+  // Nor is the row left there of one that is gone altogether.
+  it.refuse('not there', 'not_found');
+  it.files.delete('/w/b');
+  await expect(it.model.deeds.remove('/w/b', 'file')).rejects.toThrow('not there');
+  await settled();
+  expect(it.rows()).not.toContain('b');
+  it.touched.length = 2;
   // Any other refusal says nothing of what is there.
   it.refuse('no');
   await expect(it.model.deeds.remove('/w/b', 'file')).rejects.toThrow('no');
   expect(it.touched).toHaveLength(2);
   keepDraft(it.box, '/w/a', undefined);
+});
+
+test('nothing is moved over what was typed in a file that is gone', async () => {
+  const it = await windowOn('/w/a', '/w/dir/x');
+  const draft = (text: string) => ({ text, stamp: 'x', ends: '\n' }) as const;
+  // The agent has deleted this one while somebody had typed in it.
+  keepDraft(it.box, '/w/b', draft('of b'));
+  keepDraft(it.box, '/w/a', draft('of a'));
+  flush();
+  await expect(it.model.deeds.move('/w/a', '/w/b')).rejects.toThrow('unsaved at /w/b');
+  await expect(it.model.deeds.move('/w/dir', '/w/b')).rejects.toThrow('unsaved at /w/b');
+  expect(it.asked).toEqual([]);
+  expect([draftOf(it.box, '/w/a')?.text, draftOf(it.box, '/w/b')?.text]).toEqual(['of a', 'of b']);
+  // In a folder that is to take the name of one that was there.
+  keepDraft(it.box, '/w/old/x', draft('of x'));
+  flush();
+  await expect(it.model.deeds.move('/w/dir', '/w/old')).rejects.toThrow('unsaved at /w/old/x');
+  // Typed while the server was at it: then both stay, each under its own name.
+  keepDraft(it.box, '/w/b', undefined);
+  flush();
+  const move = it.model.deeds.move('/w/a', '/w/b');
+  keepDraft(it.box, '/w/b', draft('typed just now'));
+  await move;
+  await settled();
+  expect(it.asked).toEqual(['files.move /w/a /w/b']);
+  expect([draftOf(it.box, '/w/a')?.text, draftOf(it.box, '/w/b')?.text]).toEqual([
+    'of a',
+    'typed just now',
+  ]);
+  for (const path of ['/w/a', '/w/b', '/w/old/x']) keepDraft(it.box, path, undefined);
 });
 
 test('a row is dropped where it is not yet, and never in itself', async () => {

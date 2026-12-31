@@ -19,6 +19,7 @@ import { useDeck } from '../store/context';
 import { useNow, useSession } from './feed-context';
 import { Folded } from './folded';
 import { LaneRow } from './lanes';
+import { isSamePr } from './pr';
 import { PrList } from './prs';
 import styles from './rail.module.scss';
 import { countOf, viewOf } from './todo';
@@ -76,10 +77,6 @@ const TodoList = (props: { readonly items: readonly TodoItem[] }): JSX.Element =
   );
 };
 
-const isSame = (one: Pr, other: Pr | undefined): boolean =>
-  one.number === other?.number &&
-  (one.url === undefined || other.url === undefined || one.url === other.url);
-
 export function Rail(props: {
   /** The pull request that stands above, at its branch. */
   readonly above: Pr | undefined;
@@ -92,7 +89,7 @@ export function Rail(props: {
   const vitals = createMemo(() => deck.vitals(session().box));
   onSettled(() => deck.watch(session().box));
   const prs = createMemo(() =>
-    (now().prs.length > 0 ? now().prs : session().prs).filter((pr) => !isSame(pr, props.above)),
+    (now().prs.length > 0 ? now().prs : session().prs).filter((pr) => !isSamePr(pr, props.above)),
   );
   const facts = createMemo(() =>
     [

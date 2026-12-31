@@ -4,7 +4,7 @@
 import type { ChangedFile } from '@web/protocol';
 import { untrack } from 'solid-js';
 import type { Repos } from '../../git/repos';
-import { problemOf } from '../../store/error';
+import { problemOf, relayError } from '../../store/error';
 import type { Deck, DeckId } from '../../store/types';
 import { draftOf, keepDraft, saved, unsavedOn } from '../drafts';
 import type { Names } from '../names';
@@ -24,6 +24,8 @@ export interface DeedsOf {
   readonly here: Pick<ReposHere, 'around'>;
   /** The folders whose content is in sight. */
   readonly dirs: () => readonly string[];
+  /** In words: something was typed and not saved in a file that had this name. */
+  readonly unsavedAt: (path: string) => string;
 }
 
 /** Another one is there than somebody was asked about, and nothing was done to it. */
@@ -31,7 +33,7 @@ export const isOther = (error: unknown): boolean => problemOf(error).code === 'c
 
 /** Each rejects with what the relay says, and then nothing has changed here either. */
 export const createDeeds = (of: DeedsOf) => {
-  const { deck, box, state, folders, names, repos, here, dirs } = of;
+  const { deck, box, state, folders, names, repos, here, dirs, unsavedAt } = of;
   /** Of each of these the folder that is in sight and nearest to it is read again. */
   const after = async (paths: readonly string[]): Promise<void> => {
     names.forget();
@@ -55,7 +57,7 @@ export const createDeeds = (of: DeedsOf) => {
     try {
       await work;
     } catch (error) {
-      if (isOther(error)) await after([path]);
+      if (isOther(error) || problemOf(error).code === 'not_found') await after([path]);
       throw error;
     }
   };
@@ -67,10 +69,16 @@ export const createDeeds = (of: DeedsOf) => {
       await after([path]);
     },
     move: async (from: string, to: string): Promise<void> => {
+      // The server has none of that name any more, and this page has the only text of it.
+      const [other] = drafts(to);
+      if (other !== undefined) throw relayError({ code: 'exists', message: unsavedAt(other) });
       await quiet(from);
       await deck.call(box, 'files.move', { box, from, to });
       for (const path of drafts(from)) {
-        keepDraft(box, movedPath(path, from, to), draftOf(box, path));
+        const now = movedPath(path, from, to);
+        // Typed there since: both stay, this one under the name it had.
+        if (draftOf(box, now) !== undefined) continue;
+        keepDraft(box, now, draftOf(box, path));
         keepDraft(box, path, undefined);
       }
       texts.move(box, from, to);
@@ -78,20 +86,25 @@ export const createDeeds = (of: DeedsOf) => {
       state.moved(from, to);
       await after([from, to]);
     },
-    /** `kind`: what somebody was asked about. */
-    remove: async (path: string, kind: 'dir' | 'file'): Promise<void> => {
+    /** `kind`, and when it was written where git says so: of what somebody was asked about. */
+    remove: async (path: string, kind: 'dir' | 'file', seen?: number): Promise<void> => {
       await quiet(path);
-      await orLook(path, deck.call(box, 'files.delete', { box, path, kind }));
+      const asked = { box, path, kind, ...(seen !== undefined && { seen }) };
+      await orLook(path, deck.call(box, 'files.delete', asked));
       for (const each of drafts(path)) keepDraft(box, each, undefined);
       texts.move(box, path, undefined);
       folders.move(path, undefined);
       state.gone(path);
       await after([path]);
     },
-    /** `seen`: when it was written, of the one somebody was asked about; `null`: it was gone. */
-    restore: async (path: string, seen: number | null): Promise<void> => {
+    /**
+     * `seen`: when it was written, of the one somebody was asked about; `null`: it was gone.
+     * `isStagedToo`: they were told that another text of it is staged, and is lost with it.
+     */
+    restore: async (path: string, seen: number | null, isStagedToo = false): Promise<void> => {
       await quiet(path);
-      await orLook(path, deck.call(box, 'files.restore', { box, path, seen }));
+      const asked = { box, path, seen, ...(isStagedToo && { isStagedToo }) };
+      await orLook(path, deck.call(box, 'files.restore', asked));
       keepDraft(box, path, undefined);
       state.anew(path);
       await after([path]);

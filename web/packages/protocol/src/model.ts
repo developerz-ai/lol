@@ -262,6 +262,8 @@ export interface ChangedFile {
   /** Lines since the last commit. Unset where nobody counted: no text, too much of it. */
   readonly added?: number;
   readonly removed?: number;
+  /** A third text of it is staged: neither the one in the folder nor the last commit's. */
+  readonly isStagedApart?: boolean;
   /** When it was last written, so that a page sees that it was written again. Unset when it is gone. */
   readonly at?: Millis;
 }

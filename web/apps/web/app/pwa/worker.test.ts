@@ -7,9 +7,11 @@ const HERE = 'https://lol.example.com';
 interface Window {
   readonly url: string;
   readonly visibilityState?: 'visible' | 'hidden';
+  /** Nobody in it hears a message: it is still loading. */
+  readonly isDeaf?: boolean;
 }
 
-const aWorker = (windows: readonly Window[], start = answerPeople) => {
+const aWorker = (windows: readonly Window[], start = answerPeople, longest?: number) => {
   const did: string[] = [];
   const told: Told[] = [];
   const heard = new Map<string, (event: never) => void>();
@@ -26,17 +28,22 @@ const aWorker = (windows: readonly Window[], start = answerPeople) => {
       clients: {
         matchAll: async (which: object) => {
           expect(which).toEqual({ type: 'window', includeUncontrolled: true });
-          return windows.map(({ url, visibilityState = 'hidden' }) => ({
+          return windows.map(({ url, visibilityState = 'hidden', isDeaf = false }) => ({
             url: HERE + url,
             visibilityState,
             focus: async () => did.push(`focus ${url}`),
-            postMessage: (said: Told) => told.push(said),
+            navigate: async (to: string) => did.push(`${url} loads ${to}`),
+            postMessage: (said: Told, [port]: readonly MessagePort[] = []) => {
+              told.push(said);
+              if (!isDeaf) port?.postMessage(true);
+            },
           }));
         },
         openWindow: async (url: string) => did.push(`open ${url}`),
       },
     } as never,
     '/deck',
+    longest,
   );
   const send = async (type: string, event: object): Promise<void> => {
     let work: Promise<unknown> | undefined;
@@ -60,6 +67,18 @@ test('a tapped message goes on in the deck that is open, wherever that is by now
   await tap('/deck#/session/r/s%201');
   expect(told).toEqual([{ go: '#/session/r/s%201' }]);
   expect(did).toEqual(['mine', 'close', 'focus /deck#/settings']);
+});
+
+test('a deck that is still loading hears nothing: it is led there by its address', async () => {
+  const { did, tap } = aWorker([{ url: '/deck#/settings', isDeaf: true }], answerPeople, 1);
+  await tap('/deck#/session/r/s');
+  expect(did).toEqual([
+    ...['mine', 'close', 'focus /deck#/settings'],
+    '/deck#/settings loads /deck#/session/r/s',
+  ]);
+  // Without a place in it there is nothing to wait for.
+  await tap('/deck');
+  expect(did.slice(4)).toEqual(['mine', 'close', 'focus /deck#/settings']);
 });
 
 test('without one it opens the deck there', async () => {
@@ -98,10 +117,11 @@ test('as the text it is sent as it needs nothing from this file', async () => {
   const [own = '', rest] = text.split(';\nOF THE');
   expect(rest).toBe(' FRAMEWORK');
   let scope: unknown;
-  const { did, tap } = aWorker([], (given) => {
+  const { did, told, tap } = aWorker([{ url: '/deck' }], (given) => {
     scope = given;
     new Function('self', own)(scope);
   });
   await tap('/deck#/session/r/s');
-  expect(did).toContain('open /deck#/session/r/s');
+  expect(told).toEqual([{ go: '#/session/r/s' }]);
+  expect(did).toEqual(['mine', 'close', 'focus /deck']);
 });

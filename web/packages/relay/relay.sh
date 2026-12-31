@@ -12,6 +12,8 @@ image=${RELAY_IMAGE:-ghcr.io/developerz-ai/lol-relay:latest}
 name=lol-relay
 # The one an update puts aside: it comes back when the new one does not work.
 before=lol-relay-before
+# The one that is asked. It is that one while it comes back.
+at=$name
 volume=lol-relay
 settings='RELAY_HOST RELAY_NAME RELAY_HUB RELAY_PASSWORD RELAY_SECRET RELAY_LAN RELAY_ACME_CA'
 rules='80/tcp 443/tcp 443/udp'
@@ -87,7 +89,7 @@ check_ports() {
 	for port in 80 443; do
 		who=$(holder "$port")
 		[ -n "$who" ] || continue
-		[ "$who" != "the container $name" ] || continue
+		case $who in "the container $name" | "the container $before") continue ;; esac
 		die "port $port is taken by $who" \
 			"stop it, or run the relay behind it with RELAY_TLS=off (see the README of the relay)"
 	done
@@ -119,11 +121,11 @@ close_firewall() {
 	[ -z "$closed" ] || say "closed in ufw:$closed"
 }
 
-# The variables given now, else those of the container that is replaced. An empty one clears it.
+# The variables given now, else those of the container $1, which is replaced. An empty one clears it.
 write_settings() {
 	env_file=$(mktemp)
 	chmod 600 "$env_file"
-	old=$(docker_ inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$name" 2>/dev/null) || old=''
+	old=$(docker_ inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$1" 2>/dev/null) || old=''
 	kept=''
 	for setting in $settings; do
 		eval "given=\${$setting+yes} value=\${$setting:-}"
@@ -152,35 +154,47 @@ once() {
 	docker_ run --rm --network none -v "$volume:/data" --env-file "$env_file" $confined "$image" "$1"
 }
 
-# The new one may change the data in a way that the one from before cannot read. That it can be copied
-# also shows that the new image runs here, with these settings, while the old one still answers.
+# A copy of the data, as the new one may change it in a way that the one from before cannot read.
 keep_data() {
-	if said=$(once keep 2>&1); then
-		kept_data=yes
-		return 0
-	else
-		code=$?
-	fi
-	# An image older than this script: it knows no such command.
-	[ "$code" = 2 ] || die "the new relay does not start here, so nothing was changed: $said"
+	kept_data=yes # already: who stops the script now leaves no copy behind
+	said=$(once keep 2>&1) && return 0
+	# 2: an image older than this script, which knows no such command.
+	[ $? = 2 ] || die "$1: $said"
+	kept_data=''
 }
 
-# From here on `finish` brings it back, whatever ends this script.
+# From here on `finish` brings it back, whatever ends this script. Its name goes first: by that the
+# next run knows that there is one to bring back, wherever a power failure stops this one.
 put_aside() {
 	aside=yes
-	docker_ stop "$name" >/dev/null || die 'the relay there is cannot be stopped'
 	docker_ rename "$name" "$before" || die 'the relay there is cannot be put aside'
+	docker_ stop "$before" >/dev/null || die 'the relay there is cannot be stopped'
+	# Once more, now that nobody writes: who joined or left since the first copy would else be gone, or
+	# be a member again, when the new one does not work.
+	[ "$kept_data" != yes ] || keep_data 'the data cannot be copied'
+}
+
+# The relay from before: first its data (where $1 is yes), then itself, and last its name, so that what
+# is cut off here begins anew with the next run. Fails when it does not answer.
+come_back() {
+	if docker_ inspect "$before" >/dev/null 2>&1; then
+		docker_ rm -f "$name" >/dev/null 2>&1 || true
+		at=$before
+		# 2: an image that knows no such command. Then the data is as the update found it.
+		[ "$1" != yes ] || said=$(once back 2>&1) || [ $? = 2 ] ||
+			say "Its data could not be put back: $said" >&2
+	fi
+	docker_ start "$at" >/dev/null || true
+	answered=yes
+	wait_for_link 30 || answered=''
+	[ "$at" = "$name" ] || docker_ rename "$before" "$name"
+	at=$name
+	[ "$answered" = yes ]
 }
 
 bring_back() {
 	aside=''
-	if docker_ inspect "$before" >/dev/null 2>&1; then
-		docker_ rm -f "$name" >/dev/null 2>&1
-		[ "$kept_data" != yes ] || once back >/dev/null || say 'Its data could not be put back.' >&2
-		docker_ rename "$before" "$name"
-	fi
-	docker_ start "$name" >/dev/null
-	if wait_for_link 30; then
+	if come_back "$kept_data"; then
 		say 'The relay from before is back, with its settings and its data. Nothing was lost.' >&2
 	else
 		say "The relay from before does not answer yet. Why: docker logs $name" >&2
@@ -191,27 +205,23 @@ bring_back() {
 # anybody knows: so it comes back first, on data it can read, and then all begins anew.
 take_up() {
 	docker_ inspect "$before" >/dev/null 2>&1 || return 0
-	if has_link && stays; then
+	if answers && stays; then
 		let_go
 		return 0
 	fi
 	say 'an update was cut off: bringing back the relay from before ...'
-	docker_ rm -f "$name" >/dev/null 2>&1 || true
-	docker_ rename "$before" "$name"
 	# Its settings, too.
-	write_settings
-	# No copy, or an image that knows no such command: then the data is as the update found it.
-	once back >/dev/null 2>&1 || true
-	docker_ start "$name" >/dev/null || true
-	wait_for_link 30 || die 'an update was cut off, and the relay from before does not start again' \
+	write_settings "$before"
+	come_back yes || die 'an update was cut off, and the relay from before does not start again' \
 		"docker logs $name. Or run this once more: that puts the new one in its place, on the same data"
 }
 
 # The new one works: nobody goes back any more.
 let_go() {
 	docker_ rm -f "$before" >/dev/null 2>&1 || true
-	# What a member has who leaves is in the copy, too. Where this is not reached, the relay itself
-	# deletes it once it has run for an hour.
+	# While the copy is there the relay lets nobody in: what they did would be lost with a way back. And
+	# what a member has who leaves is in it, too. Where this is not reached, the relay deletes it itself
+	# when it has answered for five minutes.
 	docker_ exec "$name" relay forget >/dev/null 2>&1 || true
 }
 
@@ -229,17 +239,20 @@ start() {
 }
 
 # There is a link as soon as it runs and there is a certificate.
-has_link() { link=$(docker_ exec "$name" relay join 2>/dev/null); }
+has_link() { link=$(docker_ exec "$at" relay join 2>/dev/null); }
+
+# The link is only a file. Whether it also answers, over HTTP, is asked for itself.
+answers() { has_link && docker_ exec "$at" relay health >/dev/null 2>&1; }
 
 # How often Docker has started it again, because it ended by itself.
-restarts() { docker_ inspect --format '{{.RestartCount}}' "$name" 2>/dev/null || echo 0; }
+restarts() { docker_ inspect --format '{{.RestartCount}}' "$at" 2>/dev/null || echo 0; }
 
 # With a certificate from before the link is there at once, also of one that falls over right after: so
 # it has to be there ten seconds later, and to have been there all the time.
 stays() {
 	count=$(restarts)
 	sleep 10
-	has_link && [ "$(restarts)" = "$count" ]
+	answers && [ "$(restarts)" = "$count" ]
 }
 
 # Asks $1 times, every other second.
@@ -247,7 +260,7 @@ wait_for_link() {
 	tries=0
 	while [ "$tries" -lt "$1" ]; do
 		tries=$((tries + 1))
-		if has_link; then
+		if answers; then
 			if stays; then return 0; fi
 			tries=$((tries + 5))
 		fi
@@ -259,7 +272,10 @@ wait_for_link() {
 }
 
 no_link() {
-	if why=$(docker_ exec "$name" relay join 2>&1); then why='it starts, and soon ends by itself'; fi
+	if why=$(docker_ exec "$name" relay join 2>&1); then
+		why='it starts, and soon ends by itself'
+		[ "$(restarts)" != 0 ] || why='it has a link, and does not answer'
+	fi
 	# Docker's own words are only that it does not run.
 	case $why in *daemon* | *'No such container'*) why='' ;; esac
 	why=${why:-the relay does not start}
@@ -302,7 +318,11 @@ finish() {
 	set +e
 	trap - EXIT
 	trap '' HUP INT PIPE TERM # half a way back is none
-	[ "$aside" != yes ] || bring_back
+	if [ "$aside" = yes ]; then
+		bring_back
+	elif [ "$kept_data" = yes ]; then
+		once back >/dev/null 2>&1 # the old one never stopped, and the copy holds keys
+	fi
 	[ -z "$env_file" ] || rm -f "$env_file"
 	exit "$code"
 }
@@ -328,10 +348,12 @@ main() {
 	docker_ pull -q "$image" >/dev/null || die "$image cannot be downloaded"
 	open_firewall
 	take_up
-	[ -n "$env_file" ] || write_settings
+	[ -n "$env_file" ] || write_settings "$name"
 	old_image=$(image_of)
 	if has_link; then
-		keep_data
+		# That it can be copied shows that the new image runs here, with these settings, while the old
+		# one still answers.
+		keep_data 'the new relay does not start here, so nothing was changed'
 		put_aside
 	else
 		# It does not work, or there is none: nothing to come back to.
@@ -343,7 +365,8 @@ main() {
 		die 'the container did not start' "docker logs $name"
 	fi
 	wait_for_link 90 || no_link
-	aside=''
+	# Both at once: a copy that is put back now would go over the data of a relay that runs.
+	aside='' kept_data=''
 	let_go
 	drop_old "$old_image"
 	check_from_outside

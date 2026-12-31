@@ -173,7 +173,11 @@ export const comment = (text: string, marked: Marked, [open, close]: Signs): Edi
   const isBack =
     full.length > 0 &&
     full.every((line) => line.trim().startsWith(open) && line.trimEnd().endsWith(close));
-  const least = Math.min(...(full.length > 0 ? full : lines).map(blankOf));
+  // One by one: a call takes only so many arguments, and a file can have more lines.
+  const least = (full.length > 0 ? full : lines).reduce(
+    (most, line) => Math.min(most, blankOf(line)),
+    Number.POSITIVE_INFINITY,
+  );
   return byLine(text, marked, (line) => {
     // A line with nothing on it is left alone, but not the only one: somebody is about to write.
     if (line.trim() === '' && full.length > 0) return { at: 0, cut: 0, put: '' };

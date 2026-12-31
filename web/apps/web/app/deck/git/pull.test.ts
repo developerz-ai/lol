@@ -31,11 +31,13 @@ const setup = () => {
   };
 };
 
-test('it is asked once for all who show it, of the root of the repository', async () => {
+test('it is asked once for all who show it, of the root of the repository and its branch', async () => {
   const { pulls, asked, answer, of } = setup();
   pulls.hold('r/1', repo);
   pulls.hold('r/1', repo);
-  expect(asked).toEqual([{ name: 'repo.pr', input: { box: 'r/1', dir: '/w/shop' } }]);
+  expect(asked).toEqual([
+    { name: 'repo.pr', input: { box: 'r/1', dir: '/w/shop', branch: 'fix/voucher' } },
+  ]);
   expect(of()).toBeUndefined();
   await answer(pr);
   expect(of()).toEqual(pr);
@@ -70,6 +72,44 @@ test('one that is merged is over: it is asked for again when something is commit
   expect(asked).toHaveLength(2);
   // Until then the last one stands there.
   expect(of()?.state).toBe('MERGED');
+});
+
+test('one that is closed may be opened again: it is asked for as seldom as where there is none', async () => {
+  const { pulls, asked, answer, pass, of } = setup();
+  pulls.hold('r/1', repo);
+  await answer({ ...pr, state: 'closed' });
+  await pass(110_000);
+  expect(asked).toHaveLength(1);
+  await pass(10_000);
+  expect(asked).toHaveLength(2);
+  await answer(pr);
+  expect(of()?.state).toBe('open');
+});
+
+test('another branch was checked out by then: what is known stays, and the next look asks again', async () => {
+  const { pulls, asked, answer, refuse, pass, of } = setup();
+  const release = pulls.hold('r/1', repo);
+  await answer(pr);
+  await pass(60_000);
+  await refuse(relayError({ code: 'changed', message: 'Another branch is checked out.' }));
+  // It says nothing of this branch, not even that it has none.
+  expect(of()).toEqual(pr);
+  expect(asked).toHaveLength(2);
+  await pass(10_000);
+  expect(asked).toHaveLength(3);
+  await refuse(relayError({ code: 'changed', message: 'Another branch is checked out.' }));
+  // The page has seen the other branch by now, and goes back to this one later.
+  release();
+  await pass(60_000);
+  expect(asked).toHaveLength(3);
+  pulls.hold('r/1', repo);
+  expect(asked).toHaveLength(4);
+});
+
+test('a commit without a branch has none to ask for', () => {
+  const { pulls, asked, timers } = setup();
+  pulls.hold('r/1', { ...repo, branch: null })();
+  expect([asked, timers()]).toEqual([[], 0]);
 });
 
 test('what was pushed is asked for at once, and an answer to the question before is let go', async () => {

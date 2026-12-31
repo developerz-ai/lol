@@ -87,6 +87,11 @@ export const createSpot = (hunks: () => readonly Hunk[]): Spot => {
     look: () => {
       if (view === undefined || view.scrollTop === placed) return;
       placed = undefined;
+      // At its end nothing comes up to there any more: what is below is seen as well as it can be.
+      if (view.scrollTop + view.clientHeight >= view.scrollHeight - 1) {
+        setLine(hunks().at(-1)?.was[0]);
+        return;
+      }
       // Where `goTo` puts one, and a little below for what a browser rounds.
       const at = topOf(view) + view.clientHeight * SHARE + 2;
       const all = hunks();

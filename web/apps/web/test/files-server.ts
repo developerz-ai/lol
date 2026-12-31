@@ -9,6 +9,8 @@ export interface Server {
   readonly files: Map<string, string>;
   /** As the last commit has them; a file that is not in it is new. */
   readonly commit: Map<string, string>;
+  /** What is staged, of a file where that is a third text. */
+  readonly staged: Map<string, string>;
   /** From now on this is refused, with these words. */
   refuse(call: 'files.make' | 'files.move' | 'files.delete' | 'files.search', code?: string): void;
 }
@@ -20,6 +22,7 @@ export const serve = (
 ): Server => {
   const files = new Map(Object.entries(begin));
   const commit = new Map(files);
+  const staged = new Map<string, string>();
   const dirs = new Set<string>();
   const refused = new Map<string, string>();
   const { answer, refuse } = it.stage();
@@ -39,6 +42,10 @@ export const serve = (
     const at = (last?.at ?? 1000) + 1;
     written.set(name, { text, at });
     return at;
+  };
+  const isApart = (name: string): boolean => {
+    const text = staged.get(name);
+    return text !== undefined && text !== files.get(name) && text !== commit.get(name);
   };
   answer('files.list', ({ dir }): FileList => {
     const under = dir === root ? '' : `${nameOf(dir)}/`;
@@ -66,7 +73,14 @@ export const serve = (
         if (was === now) return [];
         const state = was === undefined ? 'new' : now === undefined ? 'gone' : 'changed';
         const at = atOf(name);
-        return [{ path: `${root}/${name}`, name, state, ...(at !== null && { at }) }];
+        const isStagedApart = isApart(name);
+        return [
+          {
+            ...{ path: `${root}/${name}`, name, state },
+            ...(at !== null && { at }),
+            ...(isStagedApart && { isStagedApart }),
+          },
+        ];
       },
     );
     const repo = {
@@ -98,19 +112,24 @@ export const serve = (
     }
     return null;
   });
-  answer('files.delete', ({ path, kind }) => {
+  answer('files.delete', ({ path, kind, seen }) => {
     guard('files.delete');
-    if (files.has(nameOf(path)) !== (kind === 'file')) {
+    if (![...files.keys(), ...dirs].some((name) => isIn(nameOf(path), name))) {
+      throw refuse({ code: 'not_found', message: 'It is not there any more.' });
+    }
+    const isSeen = seen === undefined || seen === atOf(nameOf(path));
+    if (!isSeen || files.has(nameOf(path)) !== (kind === 'file')) {
       throw refuse({ code: 'changed', message: 'It is another thing.' });
     }
     for (const name of [...files.keys()]) if (isIn(nameOf(path), name)) files.delete(name);
     return null;
   });
-  answer('files.restore', ({ path, seen }) => {
-    if (seen !== atOf(nameOf(path))) {
+  answer('files.restore', ({ path, seen, isStagedToo }) => {
+    if (seen !== atOf(nameOf(path)) || (isApart(nameOf(path)) && isStagedToo !== true)) {
       throw refuse({ code: 'changed', message: 'It is not what was seen.' });
     }
     files.set(nameOf(path), commit.get(nameOf(path)) ?? '');
+    staged.delete(nameOf(path));
     return null;
   });
   answer('files.search', ({ text }) => {
@@ -128,6 +147,7 @@ export const serve = (
     root,
     files,
     commit,
+    staged,
     refuse: (call, code = 'exists') => {
       refused.set(call, code);
     },

@@ -3,17 +3,21 @@
 
 import type { JSX } from '@solidjs/web';
 import { createSignal, flush, Show } from 'solid-js';
+import { Button } from '../../parts/button';
 import { Confirm } from '../../parts/sheet';
 import { useT } from '../../parts/text';
 import { problemOf } from '../../store/error';
 import type { Deck, DeckId } from '../../store/types';
+import styles from './file.module.scss';
 import type { Held } from './held';
 
 interface Question {
-  /** The text it is about, by its stamp. */
-  readonly seen: string;
-  /** The answer to the one before came too late. */
-  readonly isAgain?: true;
+  /** The text it is about, by its stamp; `null`: that the file is gone. */
+  readonly seen: string | null;
+  /** Another text of it is staged, and goes with it. */
+  readonly isStaged: boolean;
+  /** It is about the text of the server alone: what somebody has typed beside it stays. */
+  readonly isTheirs: boolean;
 }
 
 export interface RollBack {
@@ -21,10 +25,13 @@ export interface RollBack {
   readonly ask: () => void;
   readonly question: () => Question | undefined;
   readonly confirm: (question: Question) => Promise<void>;
-  readonly close: (question: Question) => void;
+  readonly close: () => void;
   /** Of a file that is gone: nothing is lost, so nobody is asked. */
   readonly bringBack: () => Promise<void>;
   readonly busy: () => boolean;
+  /** The answer came too late, and what is there now is shown. */
+  readonly isLate: () => boolean;
+  readonly forget: () => void;
 }
 
 export const createRollBack = (
@@ -33,9 +40,12 @@ export const createRollBack = (
     readonly box: DeckId;
     readonly path: string;
     readonly held: Held;
-    readonly isGone: () => boolean;
-    /** It is there again, or another text than before. */
-    readonly onBack: () => Promise<void>;
+    readonly isStaged: () => boolean;
+    /** What the server has is what is shown, and not what somebody has typed. */
+    readonly isTheirs: () => boolean;
+    readonly showTheirs: (isOn: boolean) => void;
+    /** It is there, whatever git has said last. */
+    readonly onThere: () => void;
     /** Git is to be asked about it. */
     readonly onSaid: () => void;
   },
@@ -43,41 +53,56 @@ export const createRollBack = (
   const { box, path, held } = file;
   const [question, setQuestion] = createSignal<Question>();
   const [busy, setBusy] = createSignal(false);
-  /** `null`: that it is gone. */
-  const restore = async (seen: string | null): Promise<void> => {
+  const [isLate, setIsLate] = createSignal(false);
+  const restore = async ({ seen, isStaged, isTheirs }: Question): Promise<void> => {
     try {
-      await deck.call(box, 'files.restore', { box, path, seen });
+      const told = isStaged ? { isStagedToo: true } : {};
+      await deck.call(box, 'files.restore', { box, path, seen, ...told });
     } catch (error) {
       if (problemOf(error).code !== 'changed') throw error;
-      // Another text by now, or there after all: that one is shown, and somebody is asked about it.
+      file.onSaid();
+      // Another text by now, or there after all. It is shown, and somebody has to ask for it anew:
+      // a question that lies over it would be answered before it is read.
       await held.read();
       flush();
-      const now = held.known();
-      if (now === undefined || held.why() !== undefined) throw error;
-      if (file.isGone()) await file.onBack();
-      file.onSaid();
-      setQuestion({ seen: now.stamp, isAgain: true });
+      if (held.known() === undefined || held.why() !== undefined) throw error;
+      file.onThere();
+      file.showTheirs(held.draft() !== undefined);
+      setIsLate(true);
       return;
     }
-    held.drop();
-    await file.onBack();
+    if (isTheirs) file.showTheirs(false);
+    else held.drop();
+    file.onThere();
+    await held.read();
     file.onSaid();
   };
+  const about = (seen: string | null): Question => ({
+    ...{ seen, isStaged: file.isStaged(), isTheirs: file.isTheirs() },
+  });
   return {
-    ...{ question, busy },
+    ...{ question, busy, isLate },
     ask: () => {
+      const theirs = held.known()?.stamp;
       // With a text of their own they have seen what that was typed in.
-      const seen = held.draft()?.stamp ?? held.known()?.stamp;
-      if (seen !== undefined) setQuestion({ seen });
+      const seen = file.isTheirs() ? theirs : (held.draft()?.stamp ?? theirs);
+      if (seen === undefined) return;
+      setIsLate(false);
+      setQuestion(about(seen));
     },
-    confirm: ({ seen }) => restore(seen),
-    // Not the one that has come in its place.
-    close: (one) => setQuestion((now) => (now === one ? undefined : now)),
+    confirm: restore,
+    close: () => setQuestion(undefined),
     bringBack: async () => {
+      const gone = about(null);
+      if (gone.isStaged) {
+        setQuestion(gone);
+        return;
+      }
       setBusy(true);
-      await restore(null).catch(held.fail);
+      await restore(gone).catch(held.fail);
       setBusy(false);
     },
+    forget: () => setIsLate(false),
   };
 };
 
@@ -86,18 +111,46 @@ export function RollBackQuestion(props: {
   readonly of: RollBack;
 }): JSX.Element {
   const t = useT();
+  const words = ({ isStaged, isTheirs }: Question): string =>
+    [
+      t('edit.revertWords'),
+      ...(isStaged ? [t('edit.revertStaged')] : []),
+      ...(isTheirs ? [t('edit.revertKeeps')] : []),
+    ].join(' ');
   return (
-    <Show when={props.of.question()} keyed>
-      {(one) => (
+    <Show when={props.of.question()}>
+      {(question) => (
         <Confirm
           title={t('edit.revertTitle', { name: props.name })}
           action={t('edit.revert')}
-          onConfirm={() => props.of.confirm(one)}
-          onClose={() => props.of.close(one)}
+          onConfirm={() => props.of.confirm(question())}
+          onClose={props.of.close}
         >
-          {t(one.isAgain === true ? 'edit.revertAgain' : 'edit.revertWords')}
+          {words(question())}
         </Confirm>
       )}
     </Show>
+  );
+}
+
+/** Over what is there now, instead of what somebody has agreed to lose. */
+export function LateNote(props: {
+  /** Back to what somebody has typed; unset where that is what is shown. */
+  readonly onBack: (() => void) | undefined;
+}): JSX.Element {
+  const t = useT();
+  return (
+    <div class={styles.note}>
+      <span class={styles.words} role="status">
+        {t('edit.revertLate')}
+      </span>
+      <Show when={props.onBack}>
+        {(back) => (
+          <Button small onClick={() => back()()}>
+            {t('edit.back')}
+          </Button>
+        )}
+      </Show>
+    </div>
   );
 }

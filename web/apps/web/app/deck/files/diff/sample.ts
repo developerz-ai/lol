@@ -61,13 +61,19 @@ const REWRITTEN = {
   now: textOf(Array.from({ length: 8000 }, (_, n) => `  "item-${n}": cost("${n * 7}"),`)),
 };
 
+export interface Scene {
+  readonly was: string;
+  readonly now: string;
+  readonly isNew?: boolean;
+}
+
 /** What a picture and a test ask for by name. */
 export const SCENES = {
   basket: BASKET,
-  fresh: { was: '', now: BASKET.now },
+  fresh: { was: '', now: BASKET.now, isNew: true },
   gone: { was: BASKET.was, now: '' },
   same: { was: BASKET.was, now: BASKET.was },
   rewritten: REWRITTEN,
-} as const;
+} as const satisfies Readonly<Record<string, Scene>>;
 
 export type SceneName = keyof typeof SCENES;

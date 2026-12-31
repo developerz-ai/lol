@@ -231,6 +231,7 @@ const changedFile = row<ChangedFile>(
   { path: text, name: text, state: oneOf('new', 'changed', 'gone') },
   {
     isConflict: (value) => (value === true ? value : undefined),
+    isStagedApart: (value) => (value === true ? value : undefined),
     was: text,
     added: amount,
     removed: amount,

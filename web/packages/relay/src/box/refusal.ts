@@ -25,6 +25,7 @@ const NOT_SEEN: Readonly<Record<string, readonly [message: string, fix?: string]
     'git holds a text of it that is in no commit yet, so it was left as it is.',
     'To have that one back, in a terminal there: git restore <file>',
   ],
+  branch: ['Another branch is checked out there by now.'],
   kind: ['What has this name is something else now, so it was left as it is.', 'Look at it again.'],
 };
 
@@ -99,6 +100,16 @@ export const named = (path: string): string => {
 };
 /** Absolute, too. */
 export const checked = (path: string): string => named(path.startsWith('/') ? path : '');
+/**
+ * For what is changed there: one place, whoever reads it. Above a link is not above it by its letters,
+ * so a path with `..` in it can name two things.
+ */
+export const exact = (path: string): string => {
+  if (/\/\.\.?(\/|$)/.test(checked(path))) {
+    throw refuse('invalid', 'A path with `.` or `..` in it is not taken here.');
+  }
+  return path;
+};
 
 export type Runs = Pick<Line, 'run'>;
 

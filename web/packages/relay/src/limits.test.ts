@@ -22,6 +22,17 @@ const door = async (world: World, address: string): Promise<number> => {
 const OPEN = 426; // it may connect, and this was no WebSocket
 const SHUT = 429;
 
+test('while an update may be taken back nobody gets in, and from then on everybody', async () => {
+  let isOnTrial = true;
+  await using world = await makeWorld({ isOnTrial: () => isOnTrial });
+  expect(await door(world, '203.0.113.9')).toBe(503);
+  // For relay.sh it is one that works.
+  expect((await fetch(`http://${world.url}/healthz`)).status).toBe(200);
+  isOnTrial = false;
+  expect(await door(world, '203.0.113.9')).toBe(OPEN);
+  await world.page();
+});
+
 test('before hello a large frame closes the socket, whatever is in it', async () => {
   await using world = await makeWorld();
   const token = await world.token(1);
