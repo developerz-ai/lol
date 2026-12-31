@@ -5,9 +5,11 @@
 
 #include "support/der_key.hpp"
 #include "support/fake_key.hpp"
+#include "support/platform.hpp"
 #include "support/process_state.hpp"
 #include "support/tools_fakes.hpp"
 #include <sys/stat.h>
+#include <unistd.h>
 
 #include <boost/json/serialize.hpp>
 #include <boost/json/value.hpp>
@@ -274,6 +276,16 @@ TEST_CASE("binary output is reported by size", "[tools][output]") {
     c.finish();
     CHECK(c.binary());
     CHECK(c.render() == "[binary output, 11 bytes]");
+    // Failure first: the log that a job in the background has from its first byte stayed open for
+    // as long as the job is kept.
+    const auto before = lol::test::open_descriptors(::getpid());
+    OutputCapture job(dir / "job.log", {.always_spill = true});
+    job.feed("text first\n");
+    CHECK(lol::test::open_descriptors(::getpid()) == before + 1);
+    job.feed(std::string("\0\1\2", 3));
+    job.finish();
+    CHECK(job.binary());
+    CHECK(lol::test::open_descriptors(::getpid()) == before);
 }
 
 TEST_CASE("a repeated line is not new output; a new one is", "[tools][output]") {
@@ -705,6 +717,63 @@ TEST_CASE("a line is cut in memory with the key that goes on in it from the line
             }
         }
     }
+}
+
+TEST_CASE("a private key's header is seen where a long line is let go of in its middle",
+          "[tools][output][cut]") {
+    // Failure first: it was looked for in both parts of the line, each by itself.
+    const auto key = lol::test::der_keys(lol::test::der_seeds().back()).at(3);
+    REQUIRE(key.letters.size() > 1500);
+    const auto rest =
+        key.begin() + " " + key.letters.substr(0, 1500) + "\n" + key.letters.substr(1500) + "\n";
+    for (std::size_t in = 0; in <= key.begin().size(); ++in) { // so much of it in the first part
+        const lol::test::TempDir dir;
+        OutputCapture c(dir / "x.log");
+        c.feed(std::string(65'536 - in, '.') + rest + key.end() + "\nlast\n");
+        for (const auto& out : {c.render(), c.render(true), c.tail_text(20, 4000)}) {
+            const auto shown = lol::config::scrubbed(out, nullptr);
+            CAPTURE(in);
+            CHECK(shown.contains("last"));
+            CHECK_FALSE(shown.contains(key.letters.substr(1400, 64)));
+            CHECK_FALSE(shown.contains(key.letters.substr(1500, 64)));
+        }
+    }
+}
+
+TEST_CASE("a long line that is printed for ever is no news", "[tools][output]") {
+    // Failure first: one of over 4 KB was not known again while it was not finished yet, so what
+    // ends a silent command never came.
+    for (const std::size_t size : {3000UZ, 10'000UZ, 60'000UZ}) {
+        const lol::test::TempDir dir;
+        OutputCapture c(dir / "x.log");
+        const auto line = std::string(size, 'x') + "\n";
+        std::string loop;
+        for (int i = 0; i < 50; ++i) {
+            loop += line;
+        }
+        int news = 0;
+        for (std::size_t at = 0; at < loop.size(); at += 4096) {
+            news += c.feed(std::string_view(loop).substr(at, 4096)) && at > line.size() ? 1 : 0;
+        }
+        CAPTURE(size);
+        CHECK(news == 0);
+        CHECK(c.feed("another\n"));
+    }
+}
+
+TEST_CASE("no failure is named that is among the last lines", "[tools][output]") {
+    // Failure first: one that the tail had let go of was, where more lines were asked for than that
+    // holds.
+    const lol::test::TempDir dir;
+    OutputCapture c(dir / "x.log", {.head_bytes = 60, .tail_lines = 1});
+    for (int i = 1; i <= 30; ++i) {
+        c.feed(i == 10 ? "error: soon\n" : i == 27 ? "error: late\n" : std::format("step {}\n", i));
+    }
+    c.finish();
+    CHECK(c.tail_text(5, 3000).contains("error: late"));
+    CHECK(c.failures_before(5, 9) == "  10: error: soon\n");
+    CHECK(c.failures_before(3, 9) == "  10: error: soon\n  27: error: late\n");
+    CHECK(c.failures_before(999, 9).empty());
 }
 
 TEST_CASE("the last lines go no further back than a key is known", "[tools][output][cut]") {

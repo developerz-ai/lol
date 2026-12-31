@@ -50,6 +50,7 @@ public:
     OutputCapture(std::filesystem::path spill_path, Limits limits);
     OutputCapture(const OutputCapture&) = delete;
     OutputCapture& operator=(const OutputCapture&) = delete;
+    // What was moved from is only assigned to, or destroyed.
     OutputCapture(OutputCapture&&) noexcept;
     OutputCapture& operator=(OutputCapture&&) noexcept;
     ~OutputCapture();
@@ -63,7 +64,7 @@ public:
     // printing the same line forever, in one chunk or several, or a spinner, is silence; progress
     // dots are not).
     bool feed(std::string_view raw);
-    // Flushes the partial last line (call once the child's output ended).
+    // Flushes the partial last line (call once the child's output ended). Nothing is fed after it.
     void finish();
 
     // Called with each completed line as the model would see it (cleaned, before any cut). A line
@@ -187,7 +188,7 @@ private:
     // with no newline invented between them.
     std::string partial_head_;
     std::string partial_end_;
-    std::string last_line_;  // the last completed line (its first kMaxLineInRam bytes at most)
+    std::string last_line_;  // the last completed line; its start, where it was let go of in pieces
     std::string head_;       // whole lines, each with its newline
     std::string tail_;       // the same: what came after them, less what was let go
     Failures gone_;          // of the lines let go, as far as they were looked at (look_on)

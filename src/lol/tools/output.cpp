@@ -280,11 +280,8 @@ bool OutputCapture::feed(std::string_view raw) {
 }
 
 void OutputCapture::finish() {
-    if (binary_) {
-        return;
-    }
     pending_cr_ = false;
-    if (!line_.empty() || partial_) {
+    if (!binary_ && (!line_.empty() || partial_)) {
         end_line();
         trim_tail();
     }
@@ -479,9 +476,9 @@ std::optional<std::string> OutputCapture::above_line() const {
     const auto most = config::longest_secret(known());
     const auto of_tail = last(tail_, most);
     const auto above = last(above_tail(), most - of_tail.size());
+    const auto open = partial_end_ + line_; // as one: a header may lie over both
     std::size_t reach = 0;
-    for (const std::string_view text :
-         {above, of_tail, std::string_view(partial_end_), std::string_view(line_)}) {
+    for (const std::string_view text : {above, of_tail, std::string_view(open)}) {
         reach = std::max(reach, config::reach_over_lines(text, known()));
     }
     if (reach == 0) {
@@ -552,7 +549,7 @@ void OutputCapture::end_line() {
     // The line before once more: a loop that prints one line for ever is worth no look further.
     if (line_ != last_line_) {
         saw_novel_ = novel(line_) || saw_novel_;
-        last_line_.assign(line_, 0, kMaxLineInRam);
+        last_line_ = line_;
     }
     const bool cut = line_.size() > kMaxLineInRam;
     if (cut) {
@@ -835,6 +832,7 @@ std::string OutputCapture::failures_before(std::size_t shown, std::size_t max_li
         return text;
     };
     shown -= (partial_ || !line_.empty()) && shown > 0 ? 1U : 0U; // tail_text() shows that one too
+    const auto last = line_count_ - std::min<std::uint64_t>(line_count_, shown);
     const auto tail = less_last(tail_).size();
     const auto head = elided_lines_ > 0 ? head_.size() : less_last(head_).size();
     Failures all;
@@ -849,6 +847,9 @@ std::string OutputCapture::failures_before(std::size_t shown, std::size_t max_li
         all.look(head_, held(), tail, head_lines_ + 1, known());
     } else {
         look_on(all, before_ + held(), before_.size() + tail);
+    }
+    for (auto* const kind : {&all.placed, &all.others}) { // the last ones may be let go of already
+        std::erase_if(*kind, [last](const Failure& f) { return f.number > last; });
     }
     return all.text(max_lines);
 }
