@@ -493,14 +493,21 @@ struct LateWords {
         server.kind = lol::tools::mcp::Kind::stdio;
         server.command = "/bin/sh";
         const auto other = stream == 1 ? "2>&-" : ">&-";
-        server.args = {"-c",
-                       std::format("{0}\nsetsid sh -c 'while [ ! -e \"{1}/go\" ]; do sleep 0.01; "
-                                   "done; echo \"fatal: no luck\" >&{2}' <&- {3} &\n"
-                                   "touch '{1}/left'\nexit 1",
-                                   first,
-                                   dir.path().string(),
-                                   stream,
-                                   other)};
+        // The server ends once the other one is out of its session, which ends with it. macOS has
+        // no `setsid`, but a perl.
+        server.args = {
+            "-c",
+            std::format(
+                "{0}\n"
+                "own() {{ if command -v setsid >/dev/null 2>&1; then exec setsid \"$@\"; fi\n"
+                "exec perl -MPOSIX -e 'POSIX::setsid(); exec @ARGV' \"$@\"; }}\n"
+                "own sh -c ': > \"{1}/left\"; while [ ! -e \"{1}/go\" ]; do sleep 0.01; "
+                "done; echo \"fatal: no luck\" >&{2}' <&- {3} &\n"
+                "while [ ! -e '{1}/left' ]; do sleep 0.01; done\nexit 1",
+                first,
+                dir.path().string(),
+                stream,
+                other)};
     }
 
     void let_go() const { std::ofstream(dir / "go") << "\n"; }
