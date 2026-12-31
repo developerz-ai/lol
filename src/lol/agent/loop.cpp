@@ -6,6 +6,7 @@
 #include "lol/agent/history.hpp"
 #include "lol/agent/repeat.hpp"
 #include "lol/agent/toolset.hpp"
+#include "lol/config/env.hpp"
 #include "lol/config/scrub.hpp"
 #include "lol/guards/guards.hpp"
 #include "lol/os/places.hpp"
@@ -734,9 +735,12 @@ asio::awaitable<std::expected<void, Failure>> Agent::maybe_compact(Why why) {
     };
     // Early and in batches (a twentieth of the window at least), and only when the cached prefix is
     // cold anyway: a rewrite of a warm one costs more than it saves for a long time.
-    if (why == Why::due && before * 100 >= point * kEarlyElidePercent && cache_cold() &&
-        elide_stale(std::max<std::int64_t>(window / 20, 1))) {
-        before = context_tokens();
+    if (why == Why::due && before * 100 >= point * kEarlyElidePercent && cache_cold()) {
+        const auto was = history_;
+        if (elide_stale(std::max<std::int64_t>(window / 20, 1))) {
+            before = context_tokens();
+            forget_gone(was);
+        }
     }
     const auto growth = before - settled_;
     const bool grown =
@@ -811,12 +815,20 @@ asio::awaitable<std::expected<void, Failure>> Agent::maybe_compact(Why why) {
     // rewritten() itself would throw, and nobody would hear that the history is another one.
     co_await asio::this_coro::reset_cancellation_state(asio::disable_cancellation());
     change.keep();
-    co_await rewritten(before, summarised);
+    co_await rewritten(whole, before, summarised);
     co_return std::expected<void, Failure>{};
 }
 
-asio::awaitable<void> Agent::rewritten(std::int64_t before, bool summarised) {
+void Agent::forget_gone(const provider::Messages& was) {
+    if (const auto gone = calls_gone(was, history_); !gone.empty()) {
+        services_.tools.forget_shown(spec_.name, gone);
+    }
+}
+
+asio::awaitable<void>
+Agent::rewritten(const provider::Messages& was, std::int64_t before, bool summarised) {
     const auto after = context_tokens();
+    forget_gone(was);
     if (summarised) {
         settled_ = after;
         settling_ = true;
@@ -1028,13 +1040,14 @@ asio::awaitable<void> Agent::hand_over() {
     const auto shape = request_shape();
     // Changes the history only once the whole summary is there.
     const auto density = has_reading(history_) ? token_density(history_, prefix_tokens_) : density_;
+    const auto was = history_;
     auto done = co_await services_.compactor->summarise(
         history_, shape, pins, last_exchange_tokens(history_), failover_notice(services_.observer));
     if (done) {
         density_ = density;
         // As in maybe_compact(): the summary stands already.
         co_await asio::this_coro::reset_cancellation_state(asio::disable_cancellation());
-        co_await rewritten(before, true);
+        co_await rewritten(was, before, true);
     }
     services_.hand_over->done(before, std::move(done).transform([&] { return context_tokens(); }));
 }
@@ -1062,20 +1075,84 @@ void Agent::notice_changes() {
     }
 }
 
-std::optional<provider::ToolResult> Agent::guard(const provider::ToolCall& call) {
+namespace {
+
+// Does the call say what it found, so that another answer is another situation? What starts
+// something (`task`, a command in the background) names it anew each time.
+bool finds(std::string_view tool, std::string_view result) {
+    static constexpr std::array<std::string_view, 6> kFind{
+        "read", "grep", "glob", "web", "pr", "mcp"};
+    return tool == "bash" ? bash_exit_code(result).has_value() : std::ranges::contains(kFind, tool);
+}
+
+constexpr std::string_view kHowToWait =
+    "If you wait for something outside, let one command do it, in the background, and its end is "
+    "told to you: `until <it is there>; do sleep 30; done`. If not, what it says anew each time "
+    "brings you no further: change approach.";
+
+} // namespace
+
+asio::awaitable<std::optional<provider::ToolResult>> Agent::guard(const provider::ToolCall& call) {
     std::pmr::monotonic_buffer_resource arena(&pool_);
     notice_changes();
-    const auto count = ++repeats_[call_fingerprint(call, arena)];
+    const auto fp = call_fingerprint(call, arena);
+    ++repeats_[fp].count;
+    ++repeats_[fp].runs;
+    if (const auto left = repeats_[fp].files;
+        repeats_[fp].runs >= kLoopNote && left && !left->empty()) {
+        const auto now = co_await services_.tools.files_now(spec_.name, services_.cwd, *left);
+        if (!now.empty() && now != *left) {
+            repeats_.clear();
+            seen_results_.clear();
+        }
+        // As it is now: a call beside this one may have started the counts over, too.
+        repeats_[fp].count = std::max(repeats_[fp].count, 1);
+        repeats_[fp].runs = std::max(repeats_[fp].runs, 1);
+    }
+    const auto count = repeats_[fp].count;
+    const auto runs = repeats_[fp].runs;
+    if (count < kLoopRefuse && runs >= kRunsRefuse) {
+        --repeats_[fp].runs; // this one does not run
+        co_return error_result(
+            call.id,
+            std::format(
+                "refused: this exact call has run {} times, and no file changed in between. "
+                "{}",
+                runs - 1,
+                kHowToWait));
+    }
     if (count >= kLoopRefuse) {
-        return error_result(
+        co_return error_result(
             call.id,
             std::format("refused: this exact {} call has run {} times with nothing changed in "
-                        "between. Change approach: restate the problem, list your assumptions, "
-                        "test the weakest one, take a new route.",
+                        "between and nothing new in what it said. Change approach: restate the "
+                        "problem, list your assumptions, test the weakest one, take a new route.",
                         call.name,
                         count));
     }
-    return std::nullopt;
+    co_return std::nullopt;
+}
+
+asio::awaitable<void> Agent::note_answer(const provider::ToolCall& call,
+                                         const CallOutcome& outcome) {
+    std::pmr::monotonic_buffer_resource arena(&pool_);
+    const auto fp = call_fingerprint(call, arena);
+    const auto& said = outcome.result.content;
+    auto& repeat = repeats_[fp];
+    if (finds(ran_as(call, outcome), said) &&
+        repeat.said.insert(gist(said, call.id, config::process_env()("TMPDIR").value_or("")))
+            .second) {
+        repeat.count = 1;
+    }
+    if (repeat.runs < kLoopNote - 1 || (repeat.files && repeat.files->empty())) {
+        co_return; // the next one runs whatever changed, or nobody can tell
+    }
+    try {
+        auto files = co_await services_.tools.files_now(spec_.name, services_.cwd, {});
+        repeats_[fp].files = std::move(files);
+    } catch (const boost::system::system_error&) { // an Esc: the call ran all the same
+        repeats_[fp].files.reset();
+    }
 }
 
 std::string Agent::scrubbed(std::string_view text) const {
@@ -1141,7 +1218,7 @@ asio::awaitable<CallOutcome> Agent::run_one(const provider::ToolCall& call, std:
     if (was_cut()) {
         outcome.result = cut();
         dead_call(outcome.result.content);
-    } else if (auto refused = guard(call)) {
+    } else if (auto refused = co_await guard(call)) {
         outcome.result = std::move(*refused);
         dead_call(outcome.result.content);
     } else if (opens_batches_ && is_batch(call.name)) { // every batch that opens was: not this
@@ -1166,6 +1243,7 @@ asio::awaitable<CallOutcome> Agent::run_one(const provider::ToolCall& call, std:
         if (services_.commands != nullptr) {
             record_call(call, outcome, started_epoch);
         }
+        co_await note_answer(call, outcome);
         // A successful state-changing call starts a new situation at once: identical reads or
         // test runs after it, even later in the same reply, are not a loop.
         // Only a file change counts as one: a serial `bash true` changes nothing it can prove.
@@ -1301,7 +1379,9 @@ Agent::run_calls(const std::vector<const provider::ToolCall*>& calls,
     co_return outcomes;
 }
 
-bool Agent::note_seen(const provider::ToolCall& call, const CallOutcome& outcome) {
+bool Agent::note_seen(const provider::ToolCall& call,
+                      const CallOutcome& outcome,
+                      std::uint64_t fingerprint) {
     // `exit=0 (12 ms)`: the same result took another time.
     const std::string_view text = outcome.result.content;
     const bool bash = ran_as(call, outcome) == "bash";
@@ -1309,6 +1389,9 @@ bool Agent::note_seen(const provider::ToolCall& call, const CallOutcome& outcome
     std::string key(ran_as(call, outcome));
     key += '\x1f';
     key += body;
+    if (body.empty()) { // `mkdir`, `cp`, `sed -i`: what works in silence is not the last one again
+        key += std::format("{} {}", fingerprint, bash_exit_code(text).value_or(0));
+    }
     if (seen_results_.size() >= kSeenResultsKept || seen_results_.insert(fnv1a(key)).second) {
         same_results_ = 0; // new, or past what is remembered: nothing to say
         return false;
@@ -1774,8 +1857,10 @@ asio::awaitable<std::optional<TurnEnd>> Agent::after_error(const provider::Error
     const bool overflow = provider::is_context_overflow(error); // the pictures are not to blame
     const bool refused = provider::refuses_content(error);
     broken_since_ = error.broken_since;
+    const auto was = history_;
     if ((refused || error.only_this) && !std::exchange(content_left_out_, true) &&
         leave_out_last_output(history_, provider::describe(error))) {
+        forget_gone(was);
         if (error.output_started) {
             services_.observer.on_restart(spec_.name);
         }
@@ -2047,14 +2132,21 @@ asio::awaitable<TurnEnd> Agent::take_turns(Report& report) {
                     continue; // it did not run
                 }
                 const auto fp = call_fingerprint(flat[i], arena);
-                const auto count = repeats_[fp];
-                const bool nothing_new = note_seen(flat[i], outcomes[i]);
+                const auto count = repeats_[fp].count;
+                const auto runs = repeats_[fp].runs;
+                const bool nothing_new = note_seen(flat[i], outcomes[i], fp);
                 bodies[i] = point_back(flat[i], outcomes[i], fp, pointed.contains(fp));
                 if (count >= kLoopNote && count < kLoopRefuse) {
                     outcomes[i].result.content += std::format(
                         "\n<lol-reminder>this exact call has run {} times; if it is not getting "
                         "anywhere, change approach</lol-reminder>",
                         count);
+                } else if (runs % kRunsNote == 0 && runs > 0 && runs < kRunsRefuse) {
+                    outcomes[i].result.content +=
+                        std::format("\n<lol-reminder>this exact call has run {} times, and no file "
+                                    "changed in between. {}</lol-reminder>",
+                                    runs,
+                                    kHowToWait);
                 }
                 if (nothing_new) {
                     outcomes[i].result.content += std::format(

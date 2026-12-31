@@ -5,9 +5,11 @@
 // backoff 1 s, 2 s, 4 s, 8 s (a longer retry-after wins; up to 20 % spread), only before the
 // first byte of output; a gateway's own refusal (`error.router`) is tried once, as each try walks
 // all its accounts, and the outage wait takes it from there, as it does a retry-after of a minute
-// or more; then the next model in the list (also after 401, 403, 404 and 402, and after refused
-// content, in mid-reply too); then the error. One that fails_for_good() ends nothing while another
-// may be back. Never across profiles: a work key never spends a personal account.
+// or more; one that sent only keep-alives (Error::silent) is not asked twice while another may
+// answer, nor for a while after that; then the next model in the list (also after 401, 403, 404 and
+// 402, and after refused content, in mid-reply too); then the error. One that fails_for_good() ends
+// nothing while another may be back. Never across profiles: a work key never spends a personal
+// account.
 // Out of fuel everywhere → park until the earliest reset, then start over (docs/idea/02 § Fuel).
 // Every target broke on the request with a 5xx, and each answers another one → the request's fault
 // (Error::only_this), for a caller that asks (Answers).
@@ -85,9 +87,17 @@ public:
     // A target failed and the next one takes over.
     virtual void on_failover(const Error& error, const Target& next) = 0;
 
-    // `spent` was not asked: it is known to be out of fuel until `until`, so `next` is, in its
-    // place. Every call that does so says it; to tell the user once is the listener's.
-    virtual void on_skip(const Target& /*spent*/, SystemTime /*until*/, const Target& /*next*/) {}
+    // `spent` was not asked: it is known to be out of fuel until `until`, or, with `silent`, was
+    // silent for so long that it is left alone until then. So `next` is, in its place. Every call
+    // that does so says it; to tell the user once is the listener's.
+    virtual void on_skip(const Target& /*spent*/,
+                         SystemTime /*until*/,
+                         const Target& /*next*/,
+                         const Error* /*silent*/) {}
+
+    // Its server sent only keep-alives (Error::silent), nobody else can be asked, and it is asked
+    // once more: that may take as long again, and longer.
+    virtual void on_ask_again(const Error& /*error*/) {}
 };
 
 struct RouterDeps {
@@ -133,6 +143,14 @@ public:
                                                                        std::chrono::seconds{2},
                                                                        std::chrono::seconds{4},
                                                                        std::chrono::seconds{8}};
+
+    // For how long a target that failed with such an error (Error::silent) is not asked while
+    // another answers. Four times as long as it was listened to: so one that stays silent costs a
+    // run a fifth of its time at most.
+    [[nodiscard]] static std::chrono::milliseconds rest_after(const Error& silent) {
+        constexpr int kTimes = 4;
+        return silent.silent * kTimes;
+    }
 
     // Fails on an empty list, a null provider, or targets from more than one profile.
     [[nodiscard]] static std::expected<Router, Error> create(std::vector<Target> targets,
@@ -194,6 +212,15 @@ private:
     [[nodiscard]] bool waits_long(std::string_view agent);
     // `reply`: what came of the call made at `started`, nullptr for an error.
     void call_ended(std::string_view agent, SystemTime started, const Message* reply);
+
+    // Its last reply was only keep-alives, and it is left alone for now.
+    struct Rest {
+        SystemTime until{};
+        Error why{};
+    };
+
+    [[nodiscard]] std::optional<Rest> rest_of(const Target& target) const;
+    void note_silence(const Target& target, const Error& error);
     // This conversation still holds what `target` refused: it would refuse again, and bill for it.
     [[nodiscard]] bool still_refuses(const Target& target, const Request& request) const;
     void note_refusal(const Target& target, const Request& request);
@@ -227,7 +254,8 @@ private:
 
         std::mutex mutex;
         std::map<std::string, Agent, std::less<>> by_agent; // per session and agent (agent_key)
-        std::set<std::string, std::less<>> no_help; // who fails_for_good(), by provider/model
+        std::set<std::string, std::less<>> no_help;       // who fails_for_good(), by provider/model
+        std::map<std::string, Rest, std::less<>> resting; // the same, of who was silent
         bool short_only = false; // the first target refused Request::longest_reply, not max_tokens
     };
 

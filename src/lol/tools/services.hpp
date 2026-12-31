@@ -31,6 +31,7 @@ class TaskTable;
 class PathLocks;
 class Reminders;
 class HeavyGate;
+struct HeavyWait;
 class SkillSource;
 class Summarizer;
 
@@ -58,6 +59,9 @@ struct BashOptions {
     // A light foreground command quiet for this long that listens on a port is a server: it moves
     // to the background at once instead of being waited for until the silence kills it.
     std::chrono::milliseconds server_check{10'000};
+    // A background command that serves (Job::share_slot) and did no work for this long has built,
+    // and gives its slot of the heavy queue back.
+    std::chrono::milliseconds slot_idle{60'000};
     std::chrono::milliseconds fast_fail_window{1'000}; // background: checked this long for a crash
     std::chrono::milliseconds kill_grace{2'000};       // SIGTERM → this → SIGKILL
     std::chrono::milliseconds pipe_drain{2'000}; // after exit, how long a pipe holder may keep it
@@ -86,6 +90,11 @@ struct Services {
     BashOptions bash{};
     std::vector<std::string> secret_env{}; // env var names never passed to children (provider keys)
     HeavyGate* heavy = nullptr;
+    // A command of `agent` waits for a slot of the heavy queue; not `waits`: it waits no more, as
+    // it started, gave up its place or was cancelled. From any thread. Empty: nobody is told.
+    std::function<void(
+        std::string_view agent, std::string_view command, const HeavyWait& wait, bool waits)>
+        on_heavy_wait{};
     SkillSource* skills = nullptr;
     Summarizer* summarizer = nullptr; // fetch's `question` pass (a cheap-model call)
     web::Http* http = nullptr;

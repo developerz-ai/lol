@@ -3,6 +3,7 @@
 
 #include "lol/os/process.hpp"
 #include "lol/tools/fs.hpp"
+#include "lol/tools/heavy.hpp"
 #include "lol/tools/process.hpp"
 #include "lol/tools/tasks.hpp"
 
@@ -17,9 +18,11 @@
 #include <csignal>
 #include <filesystem>
 #include <format>
+#include <limits>
 #include <memory>
 #include <string>
 #include <string_view>
+#include <utility>
 
 using namespace lol::tools;
 using std::chrono::milliseconds;
@@ -237,6 +240,165 @@ TEST_CASE("silence: a flood of one repeated line is no work", "[tools][bash]") {
     }
     s.to_the_end();
     CHECK(s.job->result().kill_reason.starts_with("silence 0.1 s without new output"));
+}
+
+namespace {
+
+// A command in the background that holds a slot of the heavy queue, on a clock that the test moves
+// a quarter of slot_idle at a time.
+struct Held {
+    lol::test::FakeSteadyClock clock;
+    bool held = true;
+    lol::test::ToolHarness h;
+    std::shared_ptr<Job> job;
+
+    struct Slot final : HeavyLease {
+        bool& is_held;
+
+        explicit Slot(bool& flag) : is_held(flag) {}
+
+        Slot(const Slot&) = delete;
+        Slot& operator=(const Slot&) = delete;
+        Slot(Slot&&) = delete;
+        Slot& operator=(Slot&&) = delete;
+
+        ~Slot() override { is_held = false; }
+    };
+
+    // `ready`: a line of `until`; empty: none was given.
+    Held(const std::string& script, std::string ready) {
+        JobSpec spec{.spawn = SpawnSpec{.argv = {"bash", "-c", script},
+                                        .cwd = h.dir.path(),
+                                        .env = child_environment({})},
+                     .command = script,
+                     .log = h.dir / "job.log",
+                     .silence = milliseconds(0),
+                     .clock = clock.fn(),
+                     .grace = milliseconds(300),
+                     .heavy = std::make_unique<Slot>(held),
+                     .slot_idle = kWindow};
+        if (!ready.empty()) {
+            spec.until = [ready = std::move(ready)](std::string_view line) {
+                return line == ready;
+            };
+        }
+        auto started = Job::start(h.io.get_executor(), std::move(spec));
+        REQUIRE(started);
+        job = std::move(*started);
+        job->share_slot();
+    }
+
+    // The job has read what the script says first.
+    void said(std::string_view what) {
+        REQUIRE(lol::test::run_until(h.io, [&] { return job->output().render().contains(what); }));
+    }
+
+    // A quarter later, and whoever watches the slot has looked.
+    void look() {
+        clock.advance(kWindow / 4);
+        const auto looks = clock.reads();
+        REQUIRE(lol::test::run_until(h.io, [&] { return clock.reads() > looks || !held; }));
+    }
+
+    void some_work() {
+        const auto before = used_by(job->pgid()).cpu;
+        REQUIRE(
+            lol::test::poll_until([&] { return used_by(job->pgid()).cpu >= before + kSomeCpu; }));
+    }
+
+    // Whether the slot is free after so many looks at most, the command still running.
+    bool gives_back(int looks) {
+        for (; looks > 0 && held; --looks) {
+            look();
+        }
+        REQUIRE_FALSE(job->settled());
+        return !held;
+    }
+};
+
+constexpr int kSoon = 200; // a start is work, and on a loaded machine a long one
+constexpr int kLong = 40;  // ten times what an idle server takes
+
+} // namespace
+
+TEST_CASE("heavy slot: a server gives it back once its build is over", "[tools][bash]") {
+    // `make dev`, `mvn spring-boot:run`, `tsc --watch` in the background held it until somebody
+    // stopped them.
+    struct Row {
+        std::string_view script;
+        std::string_view ready{};
+        std::string_view program{};
+    };
+
+    const auto row = GENERATE(
+        Row{.script = "echo ready; sleep 600; true", .ready = "ready"},
+        Row{.script = "sleep 600; : tsc --watch"},
+        Row{.script = "echo 'Found 0 errors. Watching for file changes.'; sleep 600; true"},
+        Row{.script = "timeout 600 python3 -m http.server 0 --bind 127.0.0.1; true",
+            .program = "python3"},
+        // The client of a server that is ready builds nothing.
+        Row{.script = "printf '#!/bin/sh\\nsleep 600\\n' > docker; chmod +x docker; echo ready; "
+                      "./docker; true",
+            .ready = "ready"});
+    CAPTURE(row.script);
+    if (!row.program.empty() && find_program(row.program).empty()) {
+        SKIP(row.program << " is not on PATH");
+    }
+    Held s(std::string(row.script), std::string(row.ready));
+    CHECK(s.gives_back(kSoon));
+}
+
+TEST_CASE("heavy slot: a compiler that says nothing keeps it, whatever it said before",
+          "[tools][bash]") {
+    const auto [script, ready] = GENERATE(table<std::string, std::string>({
+        // `until` matched in the middle of a build.
+        {"echo ready; while [ ! -e built ]; do :; done; sleep 600; true", "ready"},
+        {"while [ ! -e built ]; do :; done; sleep 600; : tsc --watch", ""},
+    }));
+    CAPTURE(script);
+    Held s(script, ready);
+    if (!ready.empty()) {
+        s.said("ready");
+    }
+    for (int i = 0; i < 12; ++i) {
+        s.some_work();
+        s.look();
+        REQUIRE(s.held);
+    }
+    put(s.h.dir, "built", "");
+    CHECK(s.gives_back(kSoon));
+}
+
+TEST_CASE("heavy slot: one that only waits keeps it, as a build does for a lock or a daemon",
+          "[tools][bash]") {
+    const auto [script, client] = GENERATE(table<std::string, bool>({
+        {"echo 'Blocking waiting for file lock on build directory'; sleep 600; true", false},
+        // Its daemon builds, whatever else the line says.
+        {"printf '#!/bin/sh\\nsleep 600\\n' > docker; chmod +x docker; ./docker; : npm --watch",
+         true},
+    }));
+    CAPTURE(script);
+#if defined(__APPLE__)
+    if (client) {
+        SKIP("a script goes by its interpreter's name here, and is no client");
+    }
+#endif
+    Held s(script, "");
+    if (client) {
+        REQUIRE(lol::test::poll_until([&] { return !used_by(s.job->pgid()).client.empty(); }));
+    }
+    CHECK_FALSE(s.gives_back(kLong));
+}
+
+TEST_CASE("used_by says whether it saw the command at all", "[tools][process]") {
+    // With no /proc nothing seems to work, and a build would lose its slot.
+    lol::test::ToolHarness h;
+    const auto child = Child::spawn(
+        h.io.get_executor(),
+        SpawnSpec{.argv = {"sleep", "600"}, .cwd = h.dir.path(), .env = child_environment({})});
+    REQUIRE(child);
+    CHECK(used_by((*child)->pid()).seen);
+    CHECK_FALSE(used_by(std::numeric_limits<pid_t>::max()).seen);
 }
 
 TEST_CASE("a killed command leaves nothing of the groups its session made", "[tools][process]") {

@@ -239,6 +239,69 @@ TEST_CASE("strict: every call is answered, and only calls are", "[fakes]") {
         R"({"model":"m","input":[{"role":"user","content":"go"},{"type":"function_call","call_id":"f1"},{"type":"function_call_output","call_id":"f1","output":"x"}]})"));
 }
 
+TEST_CASE("strict: a call another model made is taken only as this one takes it", "[fakes]") {
+    const auto turns = [](std::string_view first, std::string_view second, std::string_view name) {
+        const auto turn = [name](std::string_view id) {
+            return std::format(
+                R"({{"role":"assistant","content":[{{"type":"tool_use","id":"{0}","name":"{1}","input":{{}}}}]}},)"
+                R"({{"role":"user","content":[{{"type":"tool_result","tool_use_id":"{0}","content":"1"}}]}})",
+                id,
+                name);
+        };
+        return std::format(
+            R"([{{"role":"user","content":"go"}},{},{}])", turn(first), turn(second));
+    };
+    CHECK(message_of(strict::check(
+              Wire::anthropic,
+              anthropic("claude-opus-4-6", turns("functions.read:0", "b", "read")))) ==
+          "messages.1.content.0.tool_use.id: String should match pattern '^[a-zA-Z0-9_-]+$'");
+    CHECK(message_of(strict::check(
+              Wire::anthropic, anthropic("claude-opus-4-6", turns("call_0", "call_0", "read")))) ==
+          "messages.3.content.0: `tool_use` ids must be unique");
+    CHECK(message_of(strict::check(
+              Wire::anthropic, anthropic("claude-opus-4-6", turns("a", "b", "functions.read")))) ==
+          "messages.1.content.0.tool_use.name: String should match pattern "
+          "'^[a-zA-Z0-9_-]{1,128}$'");
+    CHECK_FALSE(strict::check(Wire::anthropic,
+                              anthropic("claude-opus-4-6", turns("call_0", "call_1", "read"))));
+    // Kimi's own ids, back at Kimi.
+    CHECK_FALSE(
+        strict::check(Wire::anthropic,
+                      anthropic("kimi-k3", turns("functions.read:0", "functions.read:0", "read"))));
+
+    const auto call = [](Wire wire, std::string_view name, std::string_view arguments) {
+        const boost::json::object made{{"name", name}, {"arguments", arguments}};
+        if (wire == Wire::openai_responses) {
+            auto item = made;
+            item["type"] = "function_call";
+            item["call_id"] = "a";
+            return strict::check(
+                wire,
+                boost::json::serialize(boost::json::object{
+                    {"input",
+                     {item,
+                      {{"type", "function_call_output"}, {"call_id", "a"}, {"output", "1"}}}}}));
+        }
+        return strict::check(
+            wire,
+            boost::json::serialize(boost::json::object{
+                {"messages",
+                 {{{"role", "assistant"}, {"tool_calls", {{{"id", "a"}, {"function", made}}}}},
+                  {{"role", "tool"}, {"tool_call_id", "a"}, {"content", "1"}}}}}));
+    };
+    for (const auto wire : {Wire::openai_chat, Wire::openai_responses}) {
+        CHECK(message_of(call(wire, "multi_tool_use.parallel", "{}"))
+                  .ends_with("name': string does not match pattern. Expected a string that matches "
+                             "the pattern '^[a-zA-Z0-9_-]+$'."));
+        for (const std::string_view arguments : {R"({"path": "a)", "", R"(["a"])", R"("{}")"}) {
+            CAPTURE(arguments);
+            CHECK(message_of(call(wire, "read", arguments))
+                      .starts_with("Failed to parse tool call arguments as JSON: "));
+        }
+        CHECK_FALSE(call(wire, "read", R"({"path": "a"})"));
+    }
+}
+
 TEST_CASE("strict: roles, empty text, cache marks", "[fakes]") {
     CHECK(message_of(
               strict::check(Wire::anthropic,

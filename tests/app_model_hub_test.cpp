@@ -123,6 +123,8 @@ public:
     std::chrono::milliseconds slow{0};
     std::deque<std::variant<net::Response, net::Error>> script; // replies before the good one
     std::string before_error; // what arrives before an error of the script
+    std::size_t silent = 0;   // so many replies are keep-alives and nothing else, by `clock`
+    FakeClock* clock = nullptr;
     // Before the script: what a request gets for what it holds; nullopt = as any other.
     std::function<std::optional<net::Response>(const net::Request&)> by_request;
     std::function<bool(const net::Request&)> hangs_on; // it never comes, until an Esc
@@ -196,6 +198,12 @@ public:
         }
         if (said) {
             co_return std::move(*said);
+        }
+        if (silent > 0) {
+            --silent;
+            (void)on_chunk(before_error);
+            (void)hold_the_line(*clock, on_chunk);
+            co_return response(200, "", {{"content-type", "text/event-stream"}});
         }
         auto reply = fixture(anthropic ? "anthropic/text.sse" : "openrouter/text.sse");
         if (!script.empty()) {
@@ -1133,6 +1141,55 @@ TEST_CASE("hub: an outage of hours is a pause, said once", "[app][provider]") {
     CHECK(r.seen.events() == std::vector<std::string>{"wait openrouter 503", "over openrouter 1"});
 }
 
+TEST_CASE("hub: a server that only holds the line open is waited for as any that is down",
+          "[app][provider]") {
+    // Failure first: 3.8 hours of asking (6.8 where the reply may be long), and not a word of it.
+    Rig r;
+    r.net.clock = &r.clock;
+    auto hub = r.hub(false);
+    REQUIRE(ask(hub, "openrouter/z-ai/glm-5.3").has_value()); // known to work
+    const auto began = r.clock.now();
+    r.net.silent = 3; // 10 min, then 20, and 20 in the first round of the wait
+    REQUIRE(ask(hub, "openrouter/z-ai/glm-5.3").has_value());
+    CHECK(r.clock.now() - began < std::chrono::minutes{55});
+    CHECK(r.seen.notices == std::vector<std::string>{
+                                "openrouter/z-ai/glm-5.3: nothing but keep-alives for 10 min, so "
+                                "lol asks once more"});
+    CHECK(r.seen.events() ==
+          std::vector<std::string>{"wait openrouter nothing but keep-alives for 20 min",
+                                   "over openrouter 1"});
+
+    // One that falls silent in mid-reply is asked again like any cut reply, and that is told.
+    r.net.before_error = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Hi\"}}]}\n\n";
+    r.net.silent = 1;
+    REQUIRE(ask(hub, "openrouter/z-ai/glm-5.3").has_value());
+    CHECK(r.seen.notices.size() == 2);
+}
+
+TEST_CASE("failover: a server that only holds the line open is left alone for a while, and told so",
+          "[app][provider][failover]") {
+    Rig r;
+    r.net.clock = &r.clock;
+    auto hub = r.hub(false);
+    REQUIRE(hub.set_fallbacks("openrouter/z-ai/glm-5.3", {"openrouter/anthropic/claude-test"})
+                .has_value());
+    r.net.silent = 1;
+    const auto began = r.clock.now();
+    for (int step = 0; step < 3; ++step) {
+        const auto reply = ask(hub, "openrouter/z-ai/glm-5.3");
+        REQUIRE(reply.has_value());
+        CHECK(reply->model == "anthropic/claude-test");
+    }
+    // Once, and until when: the calls after it say nothing.
+    const auto until = r.clock.now() + std::chrono::minutes{40};
+    CHECK(r.seen.notices ==
+          std::vector<std::string>{std::format(
+              "▶ failover: openrouter/z-ai/glm-5.3 → openrouter/anthropic/claude-test (nothing but "
+              "keep-alives for 10 min, not asked until {})",
+              app::until_text(until, r.clock.now()))});
+    CHECK(r.clock.now() - began < std::chrono::minutes{12});
+}
+
 TEST_CASE("hub: a server that says when it is back is not asked before, nor left alone for days",
           "[app][provider]") {
     using std::chrono::hours;
@@ -2064,7 +2121,7 @@ TEST_CASE("hub: the window an overflow states is kept for the endpoint that said
     constexpr std::string_view kMoved = "https://eu.openrouter.ai/api/v1";
     const auto listed = run(hub.limits(kModel)).window;
     const auto kept = [&r](std::string_view url) {
-        return r.kv.values.contains("context:v2:openrouter:" + provider::endpoint_identity(url));
+        return r.kv.values.contains("context:v3:openrouter:" + provider::endpoint_identity(url));
     };
 
     // The endpoint moves while the request is under way: the answer is not about the new one.
@@ -2085,6 +2142,100 @@ TEST_CASE("hub: the window an overflow states is kept for the endpoint that said
     CHECK(hub.known_limits(kModel).window == 262'144);
     CHECK(kept(kMoved));
     CHECK_FALSE(kept(kBase));
+}
+
+TEST_CASE("hub: a window named in a 422 is learned as one in a 400 is", "[app][provider]") {
+    // Failure first: only a 400 and a 413 taught one, so behind Together AI and Hugging Face's
+    // text-generation-inference the next compaction was for the listed window again.
+    constexpr auto kModel = "openrouter/z-ai/glm-5.3";
+    for (const auto& [body, window] :
+         {std::pair{R"({"error":{"message":"The input (45012 tokens) is longer than the model's )"
+                    R"(context length (32768 tokens).","type":"invalid_request_error"}})",
+                    32'768},
+          std::pair{R"({"error":"Input validation error: `inputs` tokens + `max_new_tokens` must )"
+                    R"(be <= 4096. Given: 4000 `inputs` tokens and 1000 `max_new_tokens`",)"
+                    R"("error_type":"validation"})",
+                    4096}}) {
+        CAPTURE(body);
+        Rig r;
+        auto hub = r.hub(false);
+        REQUIRE(run(hub.limits(kModel)).window > window);
+        r.net.script.emplace_back(response(422, body));
+        REQUIRE_FALSE(ask(hub, kModel).has_value());
+        CHECK(hub.known_limits(kModel).window == window);
+        CHECK(r.kv.values.contains("context:v3:openrouter:" + provider::endpoint_identity(kBase)));
+    }
+
+    // A 422 about the reply's length names a number too, and it is no window.
+    Rig r;
+    auto hub = r.hub(false);
+    const auto listed = run(hub.limits(kModel)).window;
+    const auto kept = r.kv.values;
+    r.net.script.emplace_back(
+        response(422,
+                 R"({"error":"Input validation error: `max_new_tokens` must be <= 512. Given: )"
+                 R"(1000","error_type":"validation"})"));
+    REQUIRE_FALSE(ask(hub, kModel).has_value());
+    CHECK(hub.known_limits(kModel).window == listed);
+    CHECK(r.kv.values == kept);
+}
+
+TEST_CASE("hub: a learned window goes once the server shows that it is no more",
+          "[app][provider]") {
+    // Failure first: a llama-server started anew with a larger -c kept its old window for ever.
+    constexpr auto kModel = "openrouter/z-ai/glm-5.3";
+    Rig r;
+    auto hub = r.hub(false);
+    const auto listed = run(hub.limits(kModel)).window;
+    const auto learn = [&] {
+        r.net.script.emplace_back(response(
+            400,
+            R"({"error":{"code":400,"message":"request (9012 tokens) exceeds the available context )"
+            R"(size (8192 tokens), try increasing it","type":"exceed_context_size_error"}})"));
+        REQUIRE_FALSE(ask(hub, kModel).has_value());
+        REQUIRE(hub.known_limits(kModel).window == 8192);
+    };
+    const auto answer = [&](int prompt, int cached) {
+        r.net.script.emplace_back(response(
+            200,
+            std::format("data: {{\"choices\":[{{\"index\":0,\"delta\":{{\"content\":\"Hi\"}},"
+                        "\"finish_reason\":\"stop\"}}]}}\n\ndata: {{\"choices\":[],\"usage\":{{"
+                        "\"prompt_tokens\":{},\"completion_tokens\":1,\"prompt_tokens_details\":{{"
+                        "\"cached_tokens\":{}}}}}}}\n\ndata: [DONE]\n\n",
+                        prompt,
+                        cached)));
+        REQUIRE(ask(hub, kModel).has_value());
+    };
+
+    SECTION("it took a longer prompt") {
+        learn();
+        answer(8192, 8000);
+        CHECK(hub.known_limits(kModel).window == 8192); // all of it, and no more
+        answer(8193, 8000);
+        CHECK(hub.known_limits(kModel).window == listed);
+        Rig next; // the next lol
+        next.kv.values = r.kv.values;
+        auto later = next.hub(false);
+        CHECK(run(later.limits(kModel)).window == listed);
+    }
+    SECTION("its list, read since, says another") {
+        learn();
+        r.clock.advance(provider::Catalog::kTtl);
+        std::ignore = run(hub.refresh("openrouter")); // models.dev is down here
+        REQUIRE(run(hub.models("openrouter")).has_value());
+        CHECK(hub.known_limits(kModel).window == listed);
+    }
+    SECTION("a week has passed") {
+        learn();
+        r.clock.advance(std::chrono::hours{24 * 7});
+        CHECK(hub.known_limits(kModel).window == listed);
+    }
+    SECTION("what a key may send in a minute is no window: a cached prompt may be longer") {
+        r.net.script.emplace_back(provider::testing::fixture("openai/429-request-too-large.http"));
+        REQUIRE_FALSE(ask(hub, kModel).has_value());
+        answer(40'000, 39'000);
+        CHECK(hub.known_limits(kModel).window == 30'000);
+    }
 }
 
 TEST_CASE("hub: a connection reset after the reply had started is a cut, not the end",

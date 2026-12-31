@@ -55,6 +55,11 @@ struct Request {
     // more on a fresh connection. Off by default: the server may have acted on it. A model call
     // turns it on: the server never answered, and a stale keep-alive is the usual cause.
     bool replay_unanswered = false;
+    // A server that closes a TLS connection without a word (no close_notify) has ended a body that
+    // says neither its length nor its chunks, as browsers take it: for a page to read. Off by
+    // default: anybody on the way can cut a connection, and half a reply or half a download must
+    // not pass for a whole one.
+    bool close_ends_body = false;
 };
 
 // Case-insensitive header lookup; the first match.

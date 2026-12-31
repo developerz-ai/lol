@@ -4,6 +4,7 @@
 #include "lol/agent/history.hpp"
 #include "lol/agent/loop.hpp"
 #include "lol/agent/repeat.hpp"
+#include "lol/tools/fs.hpp"
 
 #include "support/agent_fakes.hpp"
 
@@ -94,6 +95,43 @@ struct Rig {
 };
 
 } // namespace
+
+TEST_CASE("gist: what is another at each run of the same thing is no news", "[agent][loop]") {
+    const auto same = [](std::string_view a, std::string_view b) {
+        return gist(a, "toolu_01Ab") == gist(b, "functions.bash:7");
+    };
+    CHECK(same("exit=1 (812 ms)\nFAIL a", "exit=1 (1204 ms)\nFAIL a"));
+    CHECK(same("1 failed in 0.12s", "1 failed in 1m3s"));
+    CHECK(same("took 59 s", "took 1 min 2 s"));
+    CHECK(same("12:31:05 GET / in 3 µs", "09:02:44.120 GET / in 41 ms"));
+    CHECK(same("pid 48213, port :43211", "pid 9120, port :50001"));
+    CHECK(same("leak at 0x7f3a00c0", "leak at 0x55d1e0f8a"));
+    CHECK(same("ok a\nok b\nFAIL c", "FAIL c\nok b\nok a"));
+    CHECK(same("full log: tmp/lol/bash/7/toolu_01Ab.log",
+               "full log: tmp/lol/bash/7/" + lol::tools::safe_stem("functions.bash:7") + ".log"));
+
+    CHECK(same("tmp_path = PosixPath('/tmp/pytest-of-me/pytest-47/test_a0')",
+               "tmp_path = PosixPath('/tmp/pytest-of-me/pytest-48/test_a0')"));
+    CHECK(same("cd /tmp/tmp.X8sk2jQ9Zb: denied", "cd /tmp/tmp.aB3dE5fG7h: denied"));
+    CHECK(same("/var/folders/zz/T/x1/a.py:12: bad", "/private/tmp/y2/a.py:12: bad"));
+    CHECK(same("in file:///dev/shm/run-a/x.log", "in file:///dev/shm/run-b/x.log"));
+    CHECK(same("job 5d1c0f3e-9a41-4d2b-8c77-0b1de2f3a4b5 failed",
+               "job 00c1a2b3-1111-4222-8333-c4d5e6f7a8b9 failed"));
+    CHECK(same("container 3f9ad01c22be exited", "container b7e4410d9c5a exited"));
+    CHECK(gist("at /home/me/t/a1/x", {}, "/home/me/t/") ==
+          gist("at /home/me/t/b2/x", {}, "/home/me/t/"));
+
+    CHECK_FALSE(same("/tmp/x/a.py:12: bad", "/tmp/x/a.py:14: bad"));
+    CHECK_FALSE(same("at /home/me/t/a1/x", "at /home/me/t/b2/x"));
+    CHECK_FALSE(same("see ./tmp/lol/a", "see ./tmp/lol/b"));
+    CHECK_FALSE(same("defaced", "effaced")); // words
+    CHECK_FALSE(same("up 311", "up 312"));   // the loop has a last resort for these
+    CHECK_FALSE(same("3 failed in 0.12s", "2 failed in 0.12s"));
+    CHECK_FALSE(same("exit=1 (3 ms)", "exit=0 (3 ms)"));
+    CHECK_FALSE(same("[ 45%] a.cpp", "[ 60%] a.cpp"));
+    CHECK_FALSE(same("FAIL test_12", "FAIL test_13"));
+    CHECK_FALSE(same("3 more", "3 minor"));
+}
 
 TEST_CASE("repeat: an unchanged read is answered by one line that says where it stands",
           "[agent][loop]") {

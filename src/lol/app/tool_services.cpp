@@ -108,18 +108,32 @@ HeavyQueue::HeavyQueue(std::filesystem::path db,
     , retry_(retry) {
 }
 
+namespace {
+
+// What it cannot read of the queue it leaves out: the command waits all the same.
+tools::HeavyWait waits_for(store::heavy::Ticket& ticket) {
+    tools::HeavyWait out{.ahead = ticket.ahead().value_or(0)};
+    if (auto held = ticket.held_by(); held && *held) {
+        out.holder = std::move((*held)->cmd);
+        out.repo = std::move((*held)->repo);
+    }
+    return out;
+}
+
+} // namespace
+
 asio::awaitable<std::expected<std::unique_ptr<tools::HeavyLease>, std::string>>
-HeavyQueue::acquire(std::string label) {
-    return wait_in(store::heavy::kHeavyPool, slots_, std::move(label));
+HeavyQueue::acquire(std::string label, tools::OnHeavyWait waits) {
+    return wait_in(store::heavy::kHeavyPool, slots_, std::move(label), std::move(waits));
 }
 
 asio::awaitable<std::expected<std::unique_ptr<tools::HeavyLease>, std::string>>
-HeavyQueue::acquire_small(std::string label) {
-    return wait_in(store::heavy::kSmallPool, small_slots_, std::move(label));
+HeavyQueue::acquire_small(std::string label, tools::OnHeavyWait waits) {
+    return wait_in(store::heavy::kSmallPool, small_slots_, std::move(label), std::move(waits));
 }
 
 asio::awaitable<std::expected<std::unique_ptr<tools::HeavyLease>, std::string>>
-HeavyQueue::wait_in(std::string_view pool, int slots, std::string label) {
+HeavyQueue::wait_in(std::string_view pool, int slots, std::string label, tools::OnHeavyWait waits) {
     // The place in the queue, left under the lock however the wait ends (Esc included).
     struct Place {
         std::shared_ptr<Ledger> ledger;
@@ -142,7 +156,8 @@ HeavyQueue::wait_in(std::string_view pool, int slots, std::string label) {
     // tried again on the next poll, never the end of the command.
     const auto busy = [](const store::Error& e) { return e.code == store::Code::busy; };
     asio::steady_timer timer(co_await asio::this_coro::executor);
-    for (;;) {
+    for (int full = 0;;) { // tries that found no slot free
+        std::optional<tools::HeavyWait> told;
         {
             const std::scoped_lock lock(ledger_->mutex);
             auto db = ledger_->open();
@@ -179,8 +194,14 @@ HeavyQueue::wait_in(std::string_view pool, int slots, std::string label) {
                     if (auto& slot = *taken; slot.has_value()) {
                         co_return std::make_unique<Lease>(ledger_, std::move(*slot));
                     }
+                    if (++full == 2 && waits) {
+                        told = waits_for(*place.ticket);
+                    }
                 }
             }
+        }
+        if (told) {
+            waits(*told);
         }
         timer.expires_after(retry_);
         co_await timer.async_wait(asio::use_awaitable);

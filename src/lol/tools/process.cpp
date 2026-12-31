@@ -908,11 +908,7 @@ bool is_client(const os::Process& process, const std::map<pid_t, os::Process>& a
     return process.name != "ssh" || parent == all.end() || parent->second.name != "git";
 }
 
-} // namespace
-
-Used used_by(pid_t leader) {
-    const auto all = os::processes();
-    // The session, not the group: `timeout` runs its command in a group of its own.
+std::set<pid_t> led_by(pid_t leader, const std::map<pid_t, os::Process>& all) {
     std::set<pid_t> ours;
     for (std::size_t before = 1; before != ours.size();) {
         before = ours.size();
@@ -922,8 +918,21 @@ Used used_by(pid_t leader) {
             }
         }
     }
+    return ours;
+}
+
+} // namespace
+
+std::vector<pid_t> processes_of(pid_t leader) {
+    const auto ours = led_by(leader, os::processes());
+    return {ours.begin(), ours.end()};
+}
+
+Used used_by(pid_t leader) {
+    const auto all = os::processes();
+    const auto ours = led_by(leader, all);
     std::chrono::nanoseconds cpu{};
-    Used out;
+    Used out{.seen = ours.contains(leader)};
     for (const auto pid : ours) {
         if (out.client.empty() && is_client(all.at(pid), all)) {
             out.client = all.at(pid).name;

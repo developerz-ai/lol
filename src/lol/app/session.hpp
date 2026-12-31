@@ -115,6 +115,9 @@ struct Launch {
     agent::Observer* link = nullptr;
     // Session::own_typed() of the one before it in this process.
     std::vector<std::int64_t> own_typed{};
+    // What takes minutes while it opens, a line each before it begins: the checkout of a `-w`.
+    // Nothing else shows yet that lol is at work. Empty: nobody hears it.
+    std::function<void(std::string_view line)> says{};
 };
 
 // How a run or a plain line ended, mapped to lol's exit codes (contracts § 13).
@@ -599,6 +602,11 @@ private:
     // cannot.
     void save_end(std::string status);
     [[nodiscard]] Error scrubbed(Error error) const;
+    // Launch::says, and the link.
+    void say_opening(std::string_view line) const;
+    // run_command as the worktree helpers take it. Owned by the session: an exit stops a git that
+    // hangs, and the guard reaps it.
+    [[nodiscard]] RunCommand run_within(std::chrono::milliseconds limit);
     // Appends what `history` holds past the saved prefix, keys scrubbed; when a compaction or an
     // extended last message changed that prefix, the stored messages are replaced (any thread;
     // under db_mutex_). `work` (work_state()) goes into the same transaction: a crash never leaves
@@ -689,6 +697,7 @@ private:
     agent::Asker* asker_ = nullptr;
 
     std::unique_ptr<NetWebHttp> web_http_;
+    std::unique_ptr<NetWebHttp> mcp_http_;
     std::unique_ptr<tools::web::SearchBackend> search_;
     std::unique_ptr<tools::forge::ProcessGhRunner> gh_;
     tools::TaskTable tasks_;

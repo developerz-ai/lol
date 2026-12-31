@@ -14,7 +14,7 @@ import {
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { onlyFlags, parseArgs } from './lib/args';
-import { changedSince, type FailedIn } from './lib/changed-since';
+import { type Changed, changedSince, type FailedIn } from './lib/changed-since';
 import { Causes, FailedTests, saysNothing } from './lib/ci-log';
 import { type Runner, run } from './lib/exec';
 import { EXIT, main, usage } from './lib/exit';
@@ -36,9 +36,10 @@ Where the project stands, on one screen; a line that asks for work ends with the
   relay    what $LOL_RELAY_HEALTH answers, the URL of a relay's /healthz; left out without it
   flaky    tests that were red on main, on two branches, or on a commit that then passed, in the
            last 60 runs of ci, but for those that passed 3 full runs since (the nightly, main's by
-           hand) on other commits. "test file changed after that run was made: <sha>" is what the
-           local clone says of main: a run tests what main was when it was made, also when it is run
-           again. That commit may have mended the test, or not; without it nothing is known
+           hand) on other commits. "test file changed after that run was made: <sha>", or "helper
+           changed …" for a header or module only tests use, is what the local clone says of main: a
+           run tests what main was when it was made, also when it is run again. That commit may have
+           mended the test, or not; without it nothing is known
 It changes nothing and judges nothing. What does not answer within 20 s is one line that says so.
 What the logs of finished runs said is kept in tmp/lol/state/, so only the first call reads them.
 
@@ -303,8 +304,8 @@ export interface Deps {
   readonly red: RedJobs;
   /** The review policy on main, which says what a PR's verdict needs. */
   readonly policy: () => Promise<string | undefined>;
-  /** The commit on main that changed the test's file since, as far as the clone can tell. */
-  readonly changedSince: (failed: FailedIn) => Promise<string | undefined>;
+  /** What changed on main since, the test's file or a helper of it, as far as the clone can tell. */
+  readonly changedSince: (failed: FailedIn) => Promise<Changed | undefined>;
   readonly get: (url: string) => Promise<Answer>;
   /** Our relay's /healthz: its address is not public, so it is not in this tree. */
   readonly relay?: string | undefined;
@@ -497,10 +498,11 @@ async function flakyTests({ gh, red, now, changedSince }: Deps): Promise<string[
       found.map((f, i) => {
         const where = onMain(f.run) ? 'main' : f.run.branch;
         const last = `last: ${f.job}, ${where}, ${ago(now() - Date.parse(redAt(f)))} ago`;
+        const change = changes[i];
         const changed =
-          changes[i] === undefined
+          change === undefined
             ? ''
-            : `; test file changed after that run was made: ${changes[i]}`;
+            : `; ${change.what} changed after that run was made: ${change.commit}`;
         return `  ${f.times}x ${clip(f.test, 90)} (${last}${changed}) → ${showRun(f.run, f.attempt)}`;
       }),
       'gh run list --workflow ci.yml --status failure',

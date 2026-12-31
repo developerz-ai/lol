@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <expected>
 #include <functional>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -76,7 +77,14 @@ private:
     // `ask_on`: the run ends without this answer, so a request its provider breaks on is asked on
     // (Request::ask_on).
     boost::asio::awaitable<std::expected<std::string, Failure>>
-    answer(std::string text, OnSwitch on_switch, bool ask_on);
+    answer(provider::Messages question, OnSwitch on_switch, bool ask_on);
+
+    // An answer that held no verdict: asked the same again, its model is told why.
+    struct Unread {
+        std::string question;
+        std::string answer;
+        std::string why;
+    };
 
     Model& provider_;
     std::function<std::vector<std::string>()> model_;
@@ -86,6 +94,7 @@ private:
     int cuts_ = 0;
     bool plain_ = false;              // no reasoning any more
     std::int64_t room_ = kJudgeReply; // of a reply
+    std::optional<Unread> unread_;    // to the last question
 };
 
 // `Not done yet. Gaps:\n- …\nContinue.` (contracts § 4)

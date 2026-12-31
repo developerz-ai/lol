@@ -350,6 +350,8 @@ private:
     // A context-overflow error states the real window: remembered for the model, unless a reload
     // retired `route` meanwhile: then the answer was to the old key or URL.
     void learn(const ModelRef& ref, const provider::Error& error, const Route& route);
+    // A reply came: a window learned for its model is forgotten once the prompt was longer.
+    void note_prompt(const provider::Message& reply, const Route& route);
     // One provider::Provider per (provider, dialect), under mutex_, each with the key of
     // resolved_keys_.
     std::shared_ptr<provider::Provider> live(provider::Endpoint endpoint);
@@ -370,15 +372,20 @@ private:
         // Told once a run, until the model that is passed over should be back.
         void on_skip(const provider::Target& spent,
                      provider::SystemTime until,
-                     const provider::Target& next) override;
+                     const provider::Target& next,
+                     const provider::Error* silent) override;
+        void on_ask_again(const provider::Error& error) override;
         void begin_run();
 
     private:
-        // It is told that `next` stands in for `spent`, which is out of quota until `until`: true
-        // when it was before.
+        // It is told that `next` stands in for `spent`, which is not asked until `until`: true when
+        // it was before.
         bool
         knows(const std::string& spent, const provider::Target& next, provider::SystemTime until);
         void tell(const provider::Error& error, const provider::Target& next);
+        // A Router::rest_after(): the error that says until when.
+        [[nodiscard]] provider::Error left_alone(provider::Error silent,
+                                                 provider::SystemTime until) const;
 
         const ModelHub& hub_;
         provider::RouterListener* next_;
@@ -414,8 +421,14 @@ private:
         }
     };
 
-    std::map<std::string, Account, std::less<>> accounts_;     // providers that say what is left
-    std::map<std::string, std::int64_t, std::less<>> learned_; // ref → window, listed or not
+    std::map<std::string, Account, std::less<>> accounts_; // providers that say what is left
+
+    struct Learned {
+        provider::LearnedWindow window{};
+        bool of_key = false; // what the key may send in a minute: no window, and for this run
+    };
+
+    std::map<std::string, Learned, std::less<>> learned_; // by ref, listed or not
     Outages outages_;
     std::map<std::string, std::weak_ptr<Question>, std::less<>> questions_; // provider →
     Relay relay_;

@@ -237,6 +237,11 @@ std::optional<ModelInfo> model_from_list_entry(const boost::json::object& m) {
     info.context = json::int_at(m, "context_length")
                        .or_else([&] { return json::int_at(m, "max_input_tokens"); })
                        .or_else([&] { return json::int_at(m, "context_window"); })
+                       .or_else([&] { return json::int_at(m, "max_model_len"); }) // vLLM
+                       .or_else([&]() -> std::optional<std::int64_t> {            // llama-server
+                           const auto* meta = json::object_at(m, "meta");
+                           return meta != nullptr ? json::int_at(*meta, "n_ctx") : std::nullopt;
+                       })
                        .value_or(0);
     if (const auto* top = json::object_at(m, "top_provider")) {
         info.max_output = json::int_at(*top, "max_completion_tokens").value_or(0);
@@ -294,20 +299,25 @@ std::optional<ModelInfo> model_from_list_entry(const boost::json::object& m) {
     return info;
 }
 
+// The number behind the first `marker` that has one, a bracket or two characters between them.
 std::optional<std::int64_t> number_after(std::string_view text, std::string_view marker) {
-    const auto at = text.find(marker);
-    if (at == std::string_view::npos) {
-        return std::nullopt;
+    for (auto at = text.find(marker); at != std::string_view::npos; at = text.find(marker, at)) {
+        at += marker.size();
+        const auto digits = text.find_first_of("0123456789", at);
+        if (digits == std::string_view::npos) {
+            return std::nullopt;
+        }
+        if (digits - at > 3) {
+            continue;
+        }
+        std::int64_t value = 0;
+        const auto [ptr, ec] =
+            std::from_chars(text.data() + digits, text.data() + text.size(), value);
+        if (ec == std::errc{} && value > 0) {
+            return value;
+        }
     }
-    auto rest = text.substr(at + marker.size());
-    const auto start = rest.find_first_of("0123456789");
-    if (start == std::string_view::npos || start > 3) {
-        return std::nullopt;
-    }
-    rest.remove_prefix(start);
-    std::int64_t value = 0;
-    const auto [ptr, ec] = std::from_chars(rest.data(), rest.data() + rest.size(), value);
-    return ec == std::errc{} && value > 0 ? std::optional{value} : std::nullopt;
+    return std::nullopt;
 }
 
 std::optional<std::int64_t> number_before(std::string_view text, std::string_view marker) {
@@ -326,6 +336,87 @@ std::optional<std::int64_t> number_before(std::string_view text, std::string_vie
     std::int64_t value = 0;
     const auto [ptr, ec] = std::from_chars(text.data() + begin, text.data() + end, value);
     return ec == std::errc{} && begin < end && value > 0 ? std::optional{value} : std::nullopt;
+}
+
+std::string lower(std::string_view text) {
+    std::string out{text};
+    std::ranges::transform(out, out.begin(), [](char c) {
+        return c >= 'A' && c <= 'Z' ? static_cast<char>(c + 32) : c;
+    });
+    return out;
+}
+
+// How servers say that a request is longer than the model's window, in lower case. Each stands in
+// tests/provider_catalog_test.cpp as its server sends it, with where that is known from; so do the
+// other 400s that sound alike. The window's size comes right behind these.
+constexpr std::array<std::string_view, 18> kWindowBehind{
+    "maximum context length is",                    // OpenAI, vLLM, SGLang, DeepSeek, OpenRouter
+    "maximum context length of",                    // LiteLLM
+    "maximum context length (",                     // vLLM
+    "maximum context length:",                      // Fireworks
+    "maximum prompt length is",                     // xAI
+    "maximum model length of",                      // vLLM
+    "exceeds the maximum number of tokens allowed", // Gemini
+    "maximum allowed input length of",              // Poolside, by way of OpenRouter
+    "exceeds the available context size",           // llama.cpp
+    "longer than the model's context length",       // Together AI
+    "context length is only",                       // vLLM until 2026
+    "context length of only",                       // LM Studio until 2026
+    "context length of",
+    "context window of",
+    "exceeded model token limit",                    // Kimi
+    "range of input length should be [1,",           // Alibaba
+    "`inputs` tokens + `max_new_tokens` must be <=", // Hugging Face's TGI, Together AI
+    "`inputs` must have less than",                  // TGI
+};
+
+// The same without a number, or with one that is not looked for: the known window stands.
+constexpr std::array<std::string_view, 18> kTooLong{
+    "context_length_exceeded", // OpenAI, Codex, Groq, Cerebras
+    "context length exceeded",
+    "context window exceeded",               // LiteLLM, before it asks anybody
+    "prompt is too long",                    // Anthropic, Fireworks
+    "prompt too long",                       // z.ai, Ollama's cloud
+    "prompt-too-long",                       // a gateway's signal
+    "prompt exceeds max length",             // z.ai in China
+    "token length too long",                 // z.ai
+    "exceeds the model's context window",    // a Claude subscription behind a gateway
+    "exceeds the context window",            // OpenAI
+    "exceed context limit",                  // Anthropic
+    "exceed_context_size_error",             // llama.cpp
+    "exceeds the available context size",    // llama.cpp before it named the size
+    "greater than the context length",       // LM Studio
+    "when context the overflows",            // LM Studio until 2026
+    "context window exceeds limit",          // MiniMax
+    "exceeds the context length",            // Ollama
+    "input is too long for requested model", // Amazon Bedrock
+};
+
+// Of a text in lower case.
+std::optional<std::int64_t> window_in(std::string_view text) {
+    for (const auto words : kWindowBehind) {
+        if (auto n = number_after(text, words)) {
+            return n;
+        }
+    }
+    if (auto n = number_before(text, "maximum context length")) { // Mistral: "with 32768 maximum …"
+        return n;
+    }
+    // Anthropic: "prompt is too long: 210000 tokens > 200000 maximum", and "input length and
+    // `max_tokens` exceed context limit: 188240 + 21333 > 200000".
+    if (text.contains("prompt is too long")) {
+        return number_before(text, "maximum");
+    }
+    if (const auto at = text.find("exceed context limit"); at != std::string_view::npos) {
+        return number_after(text.substr(at), ">");
+    }
+    return std::nullopt;
+}
+
+bool says_too_long(std::string_view said) {
+    const auto text = lower(said);
+    return std::ranges::any_of(kTooLong, [&](auto words) { return text.contains(words); }) ||
+           window_in(text);
 }
 
 // v5: a v4 list lacks the levels a model thinks at and what only a gateway's catalog names (v3:
@@ -402,11 +493,11 @@ bool awaits_price(const std::vector<ModelInfo>& models,
     return match != nullptr && !match->pricing && !match->price_varies;
 }
 
-// One record per endpoint ({model: limit}): a cached list costs one lookup, not one per model.
-// v2: a v1 record may hold a key's tokens per minute for a model's window; one refusal teaches a
-// real window again.
+// One record per endpoint ({model: {tokens, at}}): a cached list costs one lookup, not one per
+// model. v3: a v1 record may hold a key's tokens per minute for a model's window, and a v2 one does
+// not say since when it holds; one refusal teaches a real window again.
 std::string context_key(const Endpoint& endpoint) {
-    return std::format("context:v2:{}:{}", endpoint.name, endpoint_identity(endpoint.base_url));
+    return std::format("context:v3:{}:{}", endpoint.name, endpoint_identity(endpoint.base_url));
 }
 
 } // namespace
@@ -783,28 +874,7 @@ void apply_gateway_catalog(std::string_view body, std::vector<ModelInfo>& models
 }
 
 std::optional<std::int64_t> context_limit_from_error(std::string_view body) {
-    if (auto n = number_after(body, "maximum context length is")) {
-        return n;
-    }
-    if (auto n = number_before(body, "maximum")) { // "210000 tokens > 200000 maximum"
-        return n;
-    }
-    if (auto n = number_after(body, "context window of")) {
-        return n;
-    }
-    if (auto n = number_after(body, "context length of")) {
-        return n;
-    }
-    if (auto n = number_after(body, "exceeded model token limit")) { // Kimi: "…: 262144"
-        return n;
-    }
-    // Anthropic: "input length and `max_tokens` exceed context limit: 188240 + 21333 > 200000".
-    if (const auto at = body.find("exceed context limit"); at != std::string_view::npos) {
-        if (auto n = number_after(body.substr(at), ">")) {
-            return n;
-        }
-    }
-    return std::nullopt;
+    return window_in(lower(body));
 }
 
 std::optional<std::int64_t> rate_size_from_error(const Error& error) {
@@ -815,28 +885,11 @@ bool is_context_overflow(const Error& error) {
     if (over_rate_size(error)) {
         return !error.output_started;
     }
-    if (error.output_started || (error.status != 400 && error.status != 413) ||
-        (error.kind != ErrorKind::http && error.kind != ErrorKind::stream)) {
-        return false;
-    }
-    if (context_limit_from_error(error.body) || context_limit_from_error(error.message)) {
-        return true;
-    }
-    // Without a number: OpenAI's and Codex's code, Anthropic's words (a Claude subscription
-    // behind a gateway: "the prompt exceeds the model's context window"), a gateway's signal,
-    // z.ai (1261) and Kimi.
-    static constexpr std::array<std::string_view, 9> kSaid{"context_length_exceeded",
-                                                           "prompt is too long",
-                                                           "Prompt too long",
-                                                           "token length too long",
-                                                           "prompt-too-long",
-                                                           "exceeds the model's context window",
-                                                           "exceeds the context window",
-                                                           "exceed context limit",
-                                                           "context length exceeded"};
-    return std::ranges::any_of(kSaid, [&](std::string_view words) {
-        return error.body.contains(words) || error.message.contains(words);
-    });
+    // 422: Hugging Face's TGI, and Together AI. 500: LM Studio, whose `internal_error` it is.
+    constexpr std::array kStatuses{400, 413, 422, 500};
+    return !error.output_started && std::ranges::contains(kStatuses, error.status) &&
+           (error.kind == ErrorKind::http || error.kind == ErrorKind::stream) &&
+           (says_too_long(error.body) || says_too_long(error.message));
 }
 
 boost::json::value to_json(const ModelInfo& m) {
@@ -845,6 +898,9 @@ boost::json::value to_json(const ModelInfo& m) {
                           {"context", m.context},
                           {"max_output", m.max_output},
                           {"created", m.created}};
+    if (m.context_at > 0) {
+        o["context_at"] = m.context_at;
+    }
     if (const auto& p = m.pricing) {
         auto price = stored_prices(p->in, p->out, p->cache_read, p->cache_write);
         if (!p->steps.empty()) {
@@ -907,6 +963,7 @@ std::optional<ModelInfo> model_from_json(const boost::json::value& v) {
     ModelInfo m{.id = std::string{json::string_at(*o, "id")},
                 .name = std::string{json::string_at(*o, "name")},
                 .context = json::int_at(*o, "context").value_or(0),
+                .context_at = json::int_at(*o, "context_at").value_or(0),
                 .max_output = json::int_at(*o, "max_output").value_or(0),
                 .created = json::int_at(*o, "created").value_or(0),
                 .unfit = std::string{json::string_at(*o, "unfit")},
@@ -986,27 +1043,72 @@ void Catalog::cache_list(std::string_view key,
                                                    {"models", std::move(stored)}}));
 }
 
-void Catalog::apply_learned(const Endpoint& endpoint, std::vector<ModelInfo>& models) const {
+bool LearnedWindow::holds(const ModelInfo* listed, SystemTime now) const {
+    return now - at < kLearnedLife &&
+           (listed == nullptr || listed->context <= 0 || listed->context_at <= unix_seconds(at));
+}
+
+Catalog::LearnedWindows Catalog::stored_windows(const Endpoint& endpoint) const {
+    LearnedWindows out{};
     const auto raw = cache_.get(context_key(endpoint));
-    if (!raw) {
-        return;
-    }
     boost::system::error_code ec{};
-    const auto v = boost::json::parse(*raw, ec);
-    const auto* learned = ec ? nullptr : v.if_object();
-    if (learned == nullptr) {
+    const auto v = raw ? boost::json::parse(*raw, ec) : boost::json::value{};
+    const auto* rows = ec ? nullptr : v.if_object();
+    if (rows == nullptr) {
+        return out;
+    }
+    for (const auto& [id, row] : *rows) {
+        const auto* o = row.if_object();
+        const auto tokens = o != nullptr ? json::int_at(*o, "tokens").value_or(0) : 0;
+        if (tokens > 0) {
+            out.emplace(id,
+                        LearnedWindow{.tokens = tokens,
+                                      .at = SystemTime{std::chrono::seconds{
+                                          json::int_at(*o, "at").value_or(0)}}});
+        }
+    }
+    return out;
+}
+
+void Catalog::store_windows(const Endpoint& endpoint, const LearnedWindows& windows) {
+    boost::json::object rows{};
+    for (const auto& [id, window] : windows) {
+        if (window.holds(nullptr, clock_.now())) {
+            rows[id] =
+                boost::json::object{{"tokens", window.tokens}, {"at", unix_seconds(window.at)}};
+        }
+    }
+    cache_.put(context_key(endpoint), boost::json::serialize(rows));
+}
+
+std::string Catalog::id_of(std::string_view provider, std::string_view model) const {
+    const auto known = known_.find(provider);
+    const auto* listed = known == known_.end() ? nullptr : lookup(known->second.value, model).match;
+    return std::string{listed != nullptr ? std::string_view{listed->id} : model};
+}
+
+void Catalog::apply_learned(std::string_view provider, ModelInfo& model) const {
+    const auto windows = windows_.find(provider);
+    if (windows == windows_.end()) {
         return;
     }
-    for (auto& m : models) {
-        if (const auto limit = json::int_at(*learned, m.id); limit && *limit > 0) {
-            m.context = *limit;
-        }
+    const auto learned = windows->second.find(model.id);
+    if (learned != windows->second.end() && learned->second.holds(&model, clock_.now())) {
+        model.context = learned->second.tokens;
     }
 }
 
-void Catalog::remember(std::string_view provider, Stamped<std::vector<ModelInfo>> list) {
+void Catalog::remember(const Endpoint& endpoint,
+                       Stamped<std::vector<ModelInfo>> list,
+                       std::vector<ModelInfo>* models) {
     const std::scoped_lock lock(mutex_);
-    known_.insert_or_assign(std::string{provider}, std::move(list));
+    known_.insert_or_assign(endpoint.name, std::move(list));
+    windows_.insert_or_assign(endpoint.name, stored_windows(endpoint));
+    if (models != nullptr) {
+        for (auto& m : *models) {
+            apply_learned(endpoint.name, m);
+        }
+    }
 }
 
 bool Catalog::stale(std::string_view provider) const {
@@ -1087,8 +1189,7 @@ boost::asio::awaitable<std::expected<void, Error>> Catalog::refresh(const Endpoi
         if (!cached || expired(cached->fetched)) {
             return false;
         }
-        apply_learned(endpoint, cached->value);
-        remember(endpoint.name, std::move(*cached));
+        remember(endpoint, std::move(*cached));
         return true;
     };
     if (take_new() || !claim_refresh(cache_, clock_.now(), list_key(endpoint)) || take_new()) {
@@ -1107,8 +1208,7 @@ boost::asio::awaitable<std::expected<void, Error>> Catalog::refresh(const Endpoi
     enrich(list.value, dev->value, models_dev_seller(endpoint));
     list.fetched = std::min(list.fetched, dev->fetched); // expires with the older
     cache_list(enriched_key(endpoint), endpoint, list);
-    apply_learned(endpoint, list.value);
-    remember(endpoint.name, std::move(list));
+    remember(endpoint, std::move(list));
     co_return std::expected<void, Error>{};
 }
 
@@ -1124,6 +1224,12 @@ Catalog::fetch_list(const Endpoint& endpoint) {
                      auth_headers(endpoint.dialect, endpoint.key, endpoint.bearer)));
         if (r && r->status == 200) {
             apply_gateway_catalog(r->body, *models);
+        }
+    }
+    if (models) {
+        const auto now = unix_seconds(clock_.now());
+        for (auto& m : *models) {
+            m.context_at = m.context > 0 ? now : 0;
         }
     }
     co_return models;
@@ -1209,8 +1315,7 @@ Catalog::models(const Endpoint& endpoint) {
     };
     auto enriched = cached_list(enriched_key(endpoint), endpoint, missed.unlisted);
     const auto answer = [&] {
-        apply_learned(endpoint, enriched->value);
-        remember(endpoint.name, *enriched);
+        remember(endpoint, *enriched, &enriched->value);
         return CatalogResult{.models = std::move(enriched->value),
                              .metadata_error = {},
                              .fetched = enriched->fetched,
@@ -1289,8 +1394,7 @@ Catalog::models(const Endpoint& endpoint) {
     } else {
         result.metadata_error = std::move(dev.error());
     }
-    apply_learned(endpoint, models);
-    remember(endpoint.name, {.value = models, .fetched = result.fetched});
+    remember(endpoint, {.value = models, .fetched = result.fetched}, &models);
     result.models = std::move(models);
     result.stale = expired(result.fetched);
     co_return result;
@@ -1301,27 +1405,30 @@ void Catalog::learn_context(const Endpoint& endpoint,
                             std::int64_t context) {
     // One lock across read, merge and write: two models learned at once must not drop either.
     const std::scoped_lock lock(mutex_);
-    const auto known = known_.find(endpoint.name);
-    const auto* listed = known == known_.end() ? nullptr : lookup(known->second.value, model).match;
-    const std::string id{listed != nullptr ? std::string_view{listed->id} : model};
-    const auto key = context_key(endpoint);
-    boost::json::object learned{};
-    if (const auto raw = cache_.get(key)) {
-        boost::system::error_code ec{};
-        auto v = boost::json::parse(*raw, ec);
-        if (auto* o = ec ? nullptr : v.if_object()) {
-            learned = std::move(*o);
-        }
+    auto windows = stored_windows(endpoint);
+    windows.insert_or_assign(id_of(endpoint.name, model),
+                             LearnedWindow{.tokens = context, .at = clock_.now()});
+    store_windows(endpoint, windows);
+    windows_.insert_or_assign(endpoint.name, std::move(windows));
+}
+
+void Catalog::note_prompt(const Endpoint& endpoint, std::string_view model, std::int64_t tokens) {
+    const std::scoped_lock lock(mutex_);
+    const auto known = windows_.find(endpoint.name);
+    if (known == windows_.end()) {
+        return;
     }
-    learned[id] = context;
-    cache_.put(key, boost::json::serialize(learned));
-    if (known != known_.end()) {
-        for (auto& m : known->second.value) {
-            if (m.id == id) {
-                m.context = context;
-            }
-        }
+    const auto id = id_of(endpoint.name, model);
+    const auto learned = known->second.find(id);
+    if (learned == known->second.end() || learned->second.tokens >= tokens) {
+        return; // of nearly every reply
     }
+    auto windows = stored_windows(endpoint);
+    if (const auto it = windows.find(id); it != windows.end() && it->second.tokens < tokens) {
+        windows.erase(it);
+        store_windows(endpoint, windows);
+    }
+    known->second = std::move(windows);
 }
 
 std::optional<ModelInfo> Catalog::find(std::string_view provider, std::string_view model) const {
@@ -1331,7 +1438,9 @@ std::optional<ModelInfo> Catalog::find(std::string_view provider, std::string_vi
             if (!match->pricing) {
                 missed_[std::string{provider}].unpriced = model;
             }
-            return *match;
+            auto info = *match;
+            apply_learned(provider, info);
+            return info;
         }
     }
     missed_[std::string{provider}].unlisted = model;

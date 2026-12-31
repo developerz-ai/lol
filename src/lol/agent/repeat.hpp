@@ -23,6 +23,14 @@ inline constexpr std::size_t kRepeatMin = 512;
 // What of a result can repeat: all of it, but for `bash` not its first line (`exit=0 (12 ms)`).
 [[nodiscard]] std::string_view repeatable(std::string_view tool, std::string_view result);
 
+// What a call found, for whether it found anything new since it last ran: a hash of its result, in
+// whatever order the lines came (tests side by side), without what is another at each run of the
+// same thing: how long it took and when it was, addresses, numbers of four digits or more (a pid, a
+// port, a seed), names that a program drew (a container's id, a UUID), where in a temp directory it
+// worked, and the call's own id, which its log is named by. `temp`: $TMPDIR, beside the usual ones.
+[[nodiscard]] std::uint64_t
+gist(std::string_view result, std::string_view call_id, std::string_view temp = {});
+
 // The bytes of one result of a step that can repeat, and where they stand in it.
 struct Body {
     std::uint64_t call = 0; // the call's fingerprint
@@ -61,6 +69,8 @@ private:
 // The line for `bytes` bytes, `steps` steps above; 0 = above in the same reply.
 [[nodiscard]] std::string repeat_line(std::size_t bytes, std::size_t steps);
 [[nodiscard]] bool is_repeat_line(std::string_view body);
+// `was` was such a line, and `now` is the result it pointed at, put into its place.
+[[nodiscard]] bool says_it_again(std::string_view was, std::string_view now);
 
 // The same tool with the same arguments, whatever their order.
 [[nodiscard]] bool same_call(const provider::ToolCall& a, const provider::ToolCall& b);

@@ -47,6 +47,8 @@ struct Fixture {
     Db db = Db::open(paths.db()).value();
     Maintenance maintenance{db, paths, clock.now()};
 
+    Fixture() { clock.past_the_files(std::chrono::days(30)); }
+
     std::int64_t session_in(const fs::path& repo) {
         const auto id =
             sessions::create(db, {.cwd = repo.string(), .repo_root = repo.string()}, clock.at())
@@ -232,6 +234,28 @@ TEST_CASE("maintenance: scratch deletes only old files, only inside tmp/lol and 
     CHECK(f.maintenance.scratch().value() == "removed 0 scratch files");
 }
 
+TEST_CASE("maintenance: what was unpacked into scratch is as old as that, not as its times say",
+          "[store]") {
+    // Failure first: a source tree of last year, unpacked an hour ago, was gone at the next start.
+    Fixture f;
+    const auto repo = make_repo(f.dir.path() / "repo");
+    f.session_in(repo);
+    const fs::path tree = repo / "tmp" / "lol" / "lib-1.2";
+    write_file(tree / "src" / "main.c", "x");
+    fs::create_directories(tree / "empty");
+    f.clock.past_the_files(std::chrono::days(1));
+    for (const fs::path& p : {tree / "src" / "main.c", tree / "src", tree / "empty", tree}) {
+        set_mtime(p, f.clock.at() - std::chrono::days(400));
+    }
+    CHECK(f.maintenance.scratch().value() == "removed 0 scratch files");
+    CHECK(fs::exists(tree / "src" / "main.c"));
+    CHECK(fs::exists(tree / "empty"));
+
+    f.clock.past_the_files(std::chrono::days(8)); // and a week later it is old
+    CHECK(f.maintenance.scratch().value() == "removed 1 scratch files");
+    CHECK_FALSE(fs::exists(tree));
+}
+
 TEST_CASE("maintenance: scratch leaves what is mounted into it alone", "[store]") {
     if (!lol::test::kernel_gives_mount_ids()) {
         SKIP("this kernel gives no mount ids: scratch is swept only at its top");
@@ -243,6 +267,7 @@ TEST_CASE("maintenance: scratch leaves what is mounted into it alone", "[store]"
     write_file(paths.cache / "abc" / "old.bin", "x");
     fs::create_directories(paths.cache / "data");
     FakeClock clock;
+    clock.past_the_files(std::chrono::days(30));
     for (const fs::path& p : {mine / "old.txt", paths.cache / "abc" / "old.bin"}) {
         set_mtime(p, clock.at() - std::chrono::days(8));
     }
@@ -351,6 +376,7 @@ TEST_CASE("maintenance: a resume while the sweep runs gets its own pad, which su
             REQUIRE(pad);
             resumed_at = pad->path();
             write_file(resumed_at / "new.py", "print(2)");
+            set_mtime(resumed_at, f.clock.at());
             resumed.emplace(std::move(*pad));
         }
         return f.clock.at();
@@ -509,6 +535,34 @@ TEST_CASE("maintenance: a spill a live session names outlives the 7-day sweep", 
     CHECK(fs::exists(out / "w-2.txt"));         // its subagent's
     CHECK_FALSE(fs::exists(out / "old-3.txt")); // no lol holds that session
     CHECK_FALSE(fs::exists(out / "main-1.txt.bak"));
+}
+
+TEST_CASE("maintenance: a scratch file an open session names from its checkout stays", "[store]") {
+    Fixture f;
+    const auto repo = make_repo(f.dir.path() / "repo");
+    const auto other = make_repo(f.dir.path() / "other");
+    f.session_in(other);
+    const auto live = f.session_in(repo);
+    const auto says = [&](std::string_view text) {
+        REQUIRE(messages::append(
+            f.db,
+            live,
+            {.role = "assistant", .content_json = std::format(R"({{"text":"{}"}})", text)},
+            f.clock.at()));
+    };
+    says("cat ./tmp/lol/plan.md|head -3 && wc -l tmp/lol/out/a.log");
+    says("What is left is in tmp/lol/left.txt.");
+    for (const auto* name : {"plan.md", "out/a.log", "left.txt", "unnamed.txt"}) {
+        write_file(repo / "tmp" / "lol" / name, "x");
+    }
+    write_file(other / "tmp" / "lol" / "plan.md", "x"); // of another checkout: nobody names it
+    const auto window = SessionLock::acquire(f.paths.locks(), live).value();
+    CHECK(f.maintenance.scratch().value() == "removed 2 scratch files");
+    for (const auto* name : {"plan.md", "out/a.log", "left.txt"}) {
+        INFO(name);
+        CHECK(fs::exists(repo / "tmp" / "lol" / name));
+    }
+    CHECK_FALSE(fs::exists(other / "tmp" / "lol" / "plan.md"));
 }
 
 TEST_CASE("maintenance: a checkout whose path has a space keeps its named spills", "[store]") {

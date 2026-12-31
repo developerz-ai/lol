@@ -42,6 +42,12 @@ public:
                            const std::string* result,
                            const std::stop_token& stop)>
             around{};
+        // agent::Toolbox::files_now() for the checkout `cwd` is in, on the blocking pool. Empty =
+        // nobody can ever tell.
+        std::function<std::string(const std::filesystem::path& cwd,
+                                  const std::string& since,
+                                  const std::stop_token& stop)>
+            files_now{};
     };
 
     RegistryToolbox(const tools::Registry& registry,
@@ -77,6 +83,10 @@ public:
     // A spilled result's reads are forgotten: an edit of those files asks for a read first.
     void forget_reads(std::string_view agent,
                       std::span<const std::filesystem::path> paths) override;
+    // Gone from its history: a `write` over a file that only these calls showed asks for its text.
+    void forget_shown(std::string_view agent, std::span<const std::string> calls) override;
+    boost::asio::awaitable<std::string>
+    files_now(std::string_view agent, std::filesystem::path start, std::string since) override;
 
     [[nodiscard]] std::filesystem::path cwd(std::string_view agent,
                                             const std::filesystem::path& start) override;

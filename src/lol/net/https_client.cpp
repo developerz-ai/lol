@@ -1631,6 +1631,7 @@ struct Stream::Impl {
     std::string url;
     std::chrono::milliseconds idle_timeout{};
     std::chrono::milliseconds first_byte_timeout{}; // until the body's first byte
+    bool close_ends_body = false;                   // Request::close_ends_body
     bool body_started = false;
     std::optional<Clock::time_point> end_by{}; // no read waits past it
     bool sent = false;                // the whole request was written: Error::sent of every failure
@@ -1756,7 +1757,9 @@ asio::awaitable<std::expected<std::span<const char>, Error>> Stream::read() {
             co_return std::unexpected(
                 s.fail(make_error(Code::cancelled, "response read cancelled")));
         }
-        if (ec == asio::error::eof && n == 0) {
+        const bool ended =
+            ec == asio::error::eof || (s.close_ends_body && ec == ssl::error::stream_truncated);
+        if (ended && n == 0) {
             s.parser->put_eof(ec); // ends a close-delimited body; anything else is cut short
         }
         if (ec) {
@@ -1830,6 +1833,7 @@ ClientCore::open_once(std::shared_ptr<ClientCore> self, const Url& url, const Re
         impl->url = std::format("{}{}", url.origin(), url.target);
         impl->idle_timeout = request.idle_timeout;
         impl->first_byte_timeout = std::max(request.idle_timeout, request.first_byte_timeout);
+        impl->close_ends_body = request.close_ends_body;
         Connection& c = *impl->conn;
         auto ec = co_await write_all(c, first, body.substr(joined), request.idle_timeout);
         sent = sent || !ec;

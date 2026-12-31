@@ -4,6 +4,7 @@
 // for an instant failure, then report back through a reminder. `until` (decision 019) returns, or
 // wakes the agent, at the first line that matches.
 
+#include "lol/config/scrub.hpp"
 #include "lol/guards/guards.hpp"
 #include "lol/tools/builtin.hpp"
 #include "lol/tools/git_stop.hpp"
@@ -15,8 +16,12 @@
 #include "lol/tools/services.hpp"
 #include "lol/tools/state.hpp"
 #include "lol/tools/tasks.hpp"
+#include "lol/tools/user_files.hpp"
 #include "lol/tools/walk.hpp"
 #include "lol/tools/workers.hpp"
+
+#include <fcntl.h>
+#include <unistd.h>
 
 #include <boost/asio/co_spawn.hpp>
 #include <boost/asio/deferred.hpp>
@@ -27,6 +32,7 @@
 #include <boost/regex.hpp>
 
 #include <algorithm>
+#include <cerrno>
 #include <chrono>
 #include <cstdint>
 #include <exception>
@@ -325,7 +331,18 @@ Weight weigh(std::string_view command, std::span<const std::string> gate_command
 
 namespace {
 
-constexpr milliseconds kGitDeadline{30'000}; // a probe: answers at once or never
+// Whether the line itself puts a command behind the external queue: `heavy bun test a.test.ts`.
+bool calls_heavy(std::string_view command) {
+    return std::ranges::any_of(guards::command_words(command),
+                               [](const Words& w) { return !w.empty() && w.front() == "heavy"; });
+}
+
+// What such a call does in a line that stands behind that queue as a whole: it runs the command. A
+// second place in a queue of one would wait for the first.
+constexpr std::string_view kNoSecondQueue =
+    R"(heavy() { while :; do case ${1-} in --label|--mb) shift; shift;; --) shift; break;; )"
+    R"(-*) shift;; *) break;; esac; done; "$@"; }; )";
+
 constexpr std::size_t kTailLines = 20;
 constexpr std::size_t kTailBytes = 3000;
 constexpr std::size_t kNameBytes = 80;
@@ -411,123 +428,6 @@ std::string wrap(std::string_view command,
                        noted,
                        command,
                        last ? kLast : std::string_view());
-}
-
-std::string first_word(std::string_view out) {
-    return std::string(out.substr(0, out.find_first_of(" \n")));
-}
-
-// A git command's stdout (its first 4 KiB), or why it failed.
-asio::awaitable<std::expected<std::string, Failed>> git_out(const Ctx& ctx,
-                                                            const std::filesystem::path& root,
-                                                            const std::vector<std::string>& env,
-                                                            std::vector<std::string> argv) {
-    const auto what = std::format("git {}", argv.at(1));
-    auto run = co_await run_command(
-        SpawnSpec{.argv = std::move(argv),
-                  .cwd = root,
-                  .env = env,
-                  .hooks = {.on_spawn = ctx.services.on_spawn, .on_exit = ctx.services.on_exit}},
-        ctx.services.known(),
-        4096,
-        kGitDeadline);
-    if (!run) {
-        co_return std::unexpected(Failed{.why = std::format("{}: {}", what, run.error())});
-    }
-    if (run->exit_code != 0) {
-        const std::string_view said = run->err.shown();
-        Failed failed{
-            .why = std::format(
-                "{}: exit {}: {}", what, run->exit_code, said.substr(0, said.find('\n')))};
-        failed.said = std::move(run->err);
-        co_return std::unexpected(std::move(failed));
-    }
-    co_return std::move(run->out);
-}
-
-// The tracked files' staged and unstaged state as one commit (`git stash create`: the stash stack
-// is not touched), under a ref of lol's own so no gc takes it. kept/ holds the working files only:
-// a staged version that differs from its working file would be lost to a reset. Empty: nothing
-// tracked differs from HEAD (on an unborn branch: nothing staged), or no git here.
-asio::awaitable<std::expected<std::string, std::string>>
-keep_index(const Ctx& ctx, const std::filesystem::path& root, std::vector<std::string> env) {
-    std::error_code ec;
-    if (!std::filesystem::exists(root / ".git", ec)) {
-        co_return std::string();
-    }
-    // The commit is lol's backup, never published: any identity does, the user's may be unset.
-    for (const auto* e : {"LC_ALL=C",
-                          "GIT_OPTIONAL_LOCKS=0",
-                          "GIT_AUTHOR_NAME=lol",
-                          "GIT_AUTHOR_EMAIL=lol@localhost",
-                          "GIT_COMMITTER_NAME=lol",
-                          "GIT_COMMITTER_EMAIL=lol@localhost"}) {
-        env.emplace_back(e);
-    }
-    const auto cannot = [](std::string_view why) {
-        return std::format("not run: the user's staged changes could not be kept first ({}). "
-                           "Move the files out of the way by name instead.",
-                           why);
-    };
-    const auto git = [&ctx, &root, &env](std::vector<std::string> argv) {
-        return git_out(ctx, root, env, std::move(argv));
-    };
-    // With HEAD: the index and the working files as one stash commit. Without (an unborn
-    // branch): `stash create` refuses, and the index alone is kept, as a root commit of its tree;
-    // the working files are in kept/.
-    bool unborn = false;
-    // (each argv named first: GCC 16 crashes on a braced list inside a co_await's call)
-    std::vector<std::string> stash{
-        "git", "stash", "create", "lol: kept before a loss the user asked for"};
-    auto made = co_await git(std::move(stash));
-    if (!made && made.error().said.contains("initial commit")) {
-        unborn = true;
-        std::vector<std::string> ls{"git", "ls-files", "--cached"};
-        auto listed = co_await git(std::move(ls));
-        if (!listed) {
-            co_return std::unexpected(cannot(listed.error().why));
-        }
-        if (listed->empty()) {
-            co_return std::string(); // nothing staged, nothing tracked: nothing to keep
-        }
-        std::vector<std::string> write{"git", "write-tree"};
-        auto tree = co_await git(std::move(write));
-        if (!tree) {
-            co_return std::unexpected(cannot(tree.error().why));
-        }
-        std::vector<std::string> commit{"git",
-                                        "commit-tree",
-                                        first_word(*tree),
-                                        "-m",
-                                        "lol: index kept before a loss the user asked for"};
-        made = co_await git(std::move(commit));
-    }
-    if (!made) {
-        co_return std::unexpected(cannot(made.error().why));
-    }
-    auto sha = first_word(*made);
-    if (sha.empty()) {
-        co_return std::string();
-    }
-    const auto ref = std::format("refs/lol/kept/{}",
-                                 std::chrono::system_clock::now().time_since_epoch() /
-                                     std::chrono::nanoseconds(1));
-    std::vector<std::string> pin{"git", "update-ref", ref, sha};
-    if (auto pinned = co_await git(std::move(pin)); !pinned) {
-        co_return std::unexpected(cannot(pinned.error().why));
-    }
-    if (unborn) {
-        co_return std::format("kept the user's staged files in commit {} ({}) first: `git "
-                              "read-tree {}` brings the index back",
-                              sha,
-                              ref,
-                              sha);
-    }
-    co_return std::format("kept the user's tracked files as staged and as edited in commit {} "
-                          "({}) first: `git stash apply --index {}` brings both back",
-                          sha,
-                          ref,
-                          sha);
 }
 
 asio::awaitable<std::string> log_note_of(const std::shared_ptr<Job>& job) {
@@ -650,6 +550,84 @@ asio::awaitable<std::optional<Leased>> slot_or_line(asio::awaitable<Leased> pend
     std::rethrow_exception(no_slot); // the queue failed, or an Esc ended both
 }
 
+// A slot for `line` (slot_or_line), and the user is told while it waits for one.
+asio::awaitable<std::optional<Leased>>
+stand_in_line(HeavyGate& gate, Weight weight, std::string line, const Ctx& ctx) {
+    const auto& tell = ctx.services.on_heavy_wait;
+    const auto told = std::make_shared<bool>(false);
+    OnHeavyWait waits;
+    if (tell) {
+        waits = [&tell, &agent = ctx.agent.name, line, told](const HeavyWait& wait) {
+            *told = true;
+            tell(agent, line, wait, true);
+        };
+    }
+    auto pending = weight == Weight::small ? gate.acquire_small(line, std::move(waits))
+                                           : gate.acquire(line, std::move(waits));
+    std::optional<Leased> got;
+    std::exception_ptr failed;
+    try {
+        got = co_await slot_or_line(std::move(pending), ctx.user);
+    } catch (...) {
+        failed = std::current_exception();
+    }
+    // Here, and by no destructor: one runs for a frame that lol's end throws away, too, and whoever
+    // was told is gone by then.
+    if (*told) {
+        tell(ctx.agent.name, line, {}, false);
+    }
+    if (failed) {
+        std::rethrow_exception(failed);
+    }
+    co_return got;
+}
+
+// How lol knows that a command behind an external `heavy` has begun: its shell writes to a file.
+class BeginMark {
+public:
+    // The shell's part, in front of the line. The name comes in a variable of its environment.
+    static constexpr std::string_view kWrite =
+        R"({ echo >|"$__LOL_BEGIN"; } 2>/dev/null; unset __LOL_BEGIN; )";
+
+    [[nodiscard]] static std::expected<std::shared_ptr<BeginMark>, std::string>
+    make(const std::filesystem::path& dir) {
+        std::error_code ec;
+        std::filesystem::create_directories(dir, ec);
+        auto name = (dir / "begin-XXXXXX").string();
+        const UniqueFd made(ec ? -1 : ::mkostemp(name.data(), O_CLOEXEC));
+        if (!made) {
+            return std::unexpected(std::format(
+                "{}: {}", name, ec ? ec.message() : std::generic_category().message(errno)));
+        }
+        return std::shared_ptr<BeginMark>(new BeginMark(std::move(name)));
+    }
+
+    BeginMark(const BeginMark&) = delete;
+    BeginMark& operator=(const BeginMark&) = delete;
+    BeginMark(BeginMark&&) = delete;
+    BeginMark& operator=(BeginMark&&) = delete;
+
+    ~BeginMark() {
+        std::error_code gone;
+        std::filesystem::remove(file_, gone);
+    }
+
+    [[nodiscard]] std::string variable() const { return "__LOL_BEGIN=" + file_.string(); }
+
+    // Also when the file is gone: nobody could say it any more, and a command that is stuck would
+    // be waited for without an end.
+    [[nodiscard]] bool written() const {
+        std::error_code ec;
+        const auto size = std::filesystem::file_size(file_, ec);
+        return ec || size > 0;
+    }
+
+private:
+    explicit BeginMark(std::filesystem::path file) : file_(std::move(file)) {}
+
+    std::filesystem::path file_;
+};
+
 // `until` as a line matcher, or why the pattern cannot be one (a broken or runaway regex).
 std::expected<std::function<bool(std::string_view)>, std::string>
 until_matcher(std::string_view pattern) {
@@ -700,6 +678,18 @@ void remind_on_match(Job& job, const std::string& id, const Ctx& ctx) {
     });
 }
 
+// What to do about a command that the system does not start for its length: 128 KB on Linux, a
+// megabyte on macOS. Empty: it failed for another reason.
+std::string too_long(std::string_view command, std::string_view error) {
+    constexpr std::size_t kNearly = 100UZ * 1000; // with less, the environment is what is too long
+    if (command.size() < kNearly || !error.contains(std::generic_category().message(E2BIG))) {
+        return {};
+    }
+    return std::format(". The command has {} KB, more than the system takes in one: put the long "
+                       "text in a file with `write`, then run a short command that reads it.",
+                       command.size() / 1000);
+}
+
 asio::awaitable<ToolResult> run_bash(const Args& args, Ctx& ctx, std::int64_t started) {
     const std::string command(args.at("command").as_string());
     if (command.find_first_not_of(" \t\n") == std::string::npos) {
@@ -714,28 +704,45 @@ asio::awaitable<ToolResult> run_bash(const Args& args, Ctx& ctx, std::int64_t st
         until = std::move(*matcher);
     }
     auto& svc = ctx.services;
-    const auto user_work = svc.user_work ? svc.user_work() : nullptr;
+    auto user_work = svc.user_work ? svc.user_work() : nullptr;
     const bool background = args.contains("background") && args.at("background").as_bool();
     const auto* const known = svc.known();
     // A readiness loop is allowed where it cannot block the agent: in the background, or behind
     // `until`.
-    const guards::Where where{.repo_root = ctx.repo_root,
-                              .cwd = ctx.cwd,
-                              .scratch = ctx.scratch_dir,
-                              .user_work = user_work.get(),
-                              .background = background || static_cast<bool>(until),
-                              .known = known};
-    const auto verdict = guards::inspect_command(command, where);
+    guards::Where where{.repo_root = ctx.repo_root,
+                        .cwd = ctx.cwd,
+                        .scratch = ctx.scratch_dir,
+                        .user_work = user_work.get(),
+                        .background = background || static_cast<bool>(until),
+                        .known = known};
+    auto env = child_environment({.strip = svc.secret_env,
+                                  .set = {std::format("LOL_SESSION_ID={}", ctx.session_id),
+                                          std::format("LOL_TOOL_CALL_ID={}", ctx.call_id)}});
+    auto verdict = guards::inspect_command(command, where);
+    // The record is as old as the request: what of it was committed since, no command can lose. Git
+    // is asked only where it matters, and right before the command.
+    std::string not_known; // why git did not say
+    const auto* const allowed = std::get_if<guards::Allow>(&verdict);
+    if (user_work && (allowed == nullptr || !allowed->keep.empty())) {
+        auto left = co_await still_uncommitted(ctx, user_work, env);
+        if (!left) {
+            not_known =
+                std::format("\n[which of the user's files are committed by now is not known: "
+                            "{}]",
+                            left.error());
+        } else if (*left != user_work) {
+            user_work = std::move(*left);
+            where.user_work = user_work.get();
+            verdict = guards::inspect_command(command, where);
+        }
+    }
     const auto stops = guards::git_stops(command, known);
     const auto* const redirect = std::get_if<guards::Redirect>(&verdict);
     if (const auto& why = redirect != nullptr ? redirect->message : stops.refusal; !why.empty()) {
         // Said last, too: after a refusal in the middle of a line an agent went to look which of
         // its steps had run.
-        co_return fail(why + "\nNothing of this call ran.");
+        co_return fail(why + not_known + "\nNothing of this call ran.");
     }
-    auto env = child_environment({.strip = svc.secret_env,
-                                  .set = {std::format("LOL_SESSION_ID={}", ctx.session_id),
-                                          std::format("LOL_TOOL_CALL_ID={}", ctx.call_id)}});
     // A loss of the user's files that may happen: a copy first, named in the result.
     std::string kept;
     if (const auto* a = std::get_if<guards::Allow>(&verdict)) {
@@ -776,19 +783,36 @@ asio::awaitable<ToolResult> run_bash(const Args& args, Ctx& ctx, std::int64_t st
 
     const auto weight = weigh(command, svc.bash.gate_commands);
     const bool heavy = weight != Weight::light;
+    // In front of a line that calls it by itself, too: only then lol knows when the wait is over.
+    const bool calls = svc.bash.external_heavy && calls_heavy(command);
+    const bool behind = calls || (svc.bash.external_heavy && weight == Weight::heavy);
     // Not in its own argv: `pkill -f <pattern>` matched the line it stood in, and ended the call.
-    env.push_back("__LOL_RUN=" +
-                  wrap(command, heavy, svc.bash.gate_commands, stop ? stop->prelude(stops) : ""));
-    std::vector<std::string> argv{"bash", "-c", R"(eval "unset __LOL_RUN; $__LOL_RUN")"};
+    env.push_back("__LOL_RUN=" + wrap(command,
+                                      heavy,
+                                      svc.bash.gate_commands,
+                                      std::string(calls ? kNoSecondQueue : "") +
+                                          (stop ? stop->prelude(stops) : "")));
+    std::string run = R"(eval "unset __LOL_RUN; $__LOL_RUN")";
+    std::vector<std::string> argv{"bash", "-c"};
     std::unique_ptr<HeavyLease> lease;
     std::chrono::steady_clock::duration waited_in_queue{};
-    if (weight == Weight::heavy && svc.bash.external_heavy) {
+    std::shared_ptr<BeginMark> mark;
+    if (behind) {
+        auto made = BeginMark::make(ctx.scratchpad.empty() ? ctx.scratch_dir : ctx.scratchpad);
+        if (!made) {
+            co_return fail(std::format("not run: lol could not make the file that tells when the "
+                                       "command leaves the queue of `heavy` ({}).",
+                                       made.error()));
+        }
+        mark = std::move(*made);
+        env.push_back(mark->variable());
+        run.insert(0, BeginMark::kWrite);
         argv.insert(argv.begin(), {"heavy", "--label", "lol"});
     } else if (heavy && svc.heavy != nullptr && !svc.bash.external_heavy) {
-        auto pending =
-            weight == Weight::small ? svc.heavy->acquire_small("lol") : svc.heavy->acquire("lol");
         const auto queued = std::chrono::steady_clock::now();
-        auto got = co_await slot_or_line(std::move(pending), ctx.user);
+        // What others that wait for it are told of this one: scrubbed before it is cut.
+        auto got = co_await stand_in_line(
+            *svc.heavy, weight, name_of(config::scrubbed(command, known)), ctx);
         waited_in_queue = std::chrono::steady_clock::now() - queued;
         if (!got) {
             auto gave_up = fail("not started: the user wrote to you while this waited in the heavy "
@@ -803,6 +827,7 @@ asio::awaitable<ToolResult> run_bash(const Args& args, Ctx& ctx, std::int64_t st
         }
         lease = std::move(**got);
     }
+    argv.push_back(std::move(run));
 
     // A background command is a server or a watcher: quiet is fine unless the call says otherwise.
     auto silence = background ? milliseconds(0) : svc.bash.default_silence;
@@ -840,11 +865,24 @@ asio::awaitable<ToolResult> run_bash(const Args& args, Ctx& ctx, std::int64_t st
         .grace = svc.bash.kill_grace,
         .pipe_drain = svc.bash.pipe_drain,
         .heavy = std::move(lease),
+        .slot_idle = svc.bash.slot_idle,
         .scrubber = svc.scrubber,
     };
+    const bool has_slot = spec.heavy != nullptr;
+    if (mark) {
+        spec.begun = [mark] { return mark->written(); };
+        if (svc.on_heavy_wait) {
+            // Copies: it may wait on in the background when this call has returned.
+            spec.on_queue = [tell = svc.on_heavy_wait,
+                             agent = ctx.agent.name,
+                             line = name_of(config::scrubbed(command, known))](bool waits) {
+                tell(agent, line, {}, waits);
+            };
+        }
+    }
     const auto job = Job::start(svc.executor, std::move(spec));
     if (!job) {
-        co_return fail(job.error());
+        co_return fail(job.error() + too_long(command, job.error()));
     }
     if (stop) {
         stop->serve(**job);
@@ -857,12 +895,12 @@ asio::awaitable<ToolResult> run_bash(const Args& args, Ctx& ctx, std::int64_t st
     }
 
     const bool waits_for_line = args.contains("until");
-    const auto with_kept = [&kept, &raised, waited_in_queue](ToolResult r) {
+    const auto with_kept = [&kept, &raised, waited_in_queue, &job](ToolResult r) {
         r.content += raised;
         if (!kept.empty()) {
             r.content = kept + "\n" + r.content;
         }
-        r.waited = waited_in_queue;
+        r.waited = waited_in_queue + (*job)->queued();
         return r;
     };
     const auto ended = [&stop](ToolResult r) {
@@ -890,16 +928,23 @@ asio::awaitable<ToolResult> run_bash(const Args& args, Ctx& ctx, std::int64_t st
             remind_on_match(**job, id, ctx);
         }
         const auto log = co_await log_note_of(*job);
+        // Else a server that nobody can tell from a build keeps the agent's own next build waiting.
+        const std::string_view slot =
+            has_slot && !waits_for_line
+                ? "\n[it holds a slot of the heavy queue, which other builds wait for, until it "
+                  "ends or, as a server, is idle; `until` with its ready line tells that it is one]"
+                : "";
         co_return with_kept(
             ok(std::format("task {} started (pgid {}); a reminder arrives {}when it exits. "
                            "Keep working meanwhile, or end your turn if nothing else can go on: "
                            "it wakes you\n"
-                           "{}\nstop it: kill -TERM -{}",
+                           "{}\nstop it: kill -TERM -{}{}",
                            id,
                            (*job)->pgid(),
                            waits_for_line ? "when a line matches `until`, and " : "",
                            log,
-                           (*job)->pgid())));
+                           (*job)->pgid(),
+                           slot)));
     }
     const auto front = co_await wait_in_front(*job, ctx, weight == Weight::light);
     const auto& waited = front.job;
@@ -963,8 +1008,9 @@ asio::awaitable<ToolResult> run_bash(const Args& args, Ctx& ctx, std::int64_t st
         co_return with_kept(std::move(moved));
     }
     co_return with_kept(
-        ok(std::format("still running after {} s; moved to the background as {} (pgid {}), "
+        ok(std::format("still {} after {} s; moved to the background as {} (pgid {}), "
                        "not killed. A reminder arrives {}when it exits.\noutput so far:\n{}",
+                       (*job)->begun() ? "running" : "waiting in the queue of `heavy`",
                        svc.bash.foreground_window.count() / 1000,
                        bg,
                        (*job)->pgid(),

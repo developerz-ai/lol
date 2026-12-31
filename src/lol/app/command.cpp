@@ -324,7 +324,12 @@ std::expected<CommandResult, std::string> run_command(std::span<const std::strin
         return std::unexpected(std::format("{} stopped", argv[0]));
     }
     if (!*exited) {
-        return std::unexpected(std::format("{} timed out after {}", argv[0], timeout));
+        constexpr std::chrono::minutes kMinute{1};
+        return std::unexpected(timeout % kMinute == timeout.zero()
+                                   ? std::format("{} timed out after {}",
+                                                 argv[0],
+                                                 std::chrono::floor<std::chrono::minutes>(timeout))
+                                   : std::format("{} timed out after {}", argv[0], timeout));
     }
     result.exit = WIFEXITED(raw) ? WEXITSTATUS(raw) : -1;
     return result;

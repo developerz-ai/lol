@@ -2,9 +2,10 @@
 
 // The directory walk grep's fallback and glob share (16 § FS essentials "Walk"): .gitignore scopes
 // loaded as the walk descends (git-exact matching, deepest scope wins), ignored directories never
-// entered, .git never entered, fixed prunes, no symlinks followed. Directories are read by a few
-// worker threads that steal from each other; files still reach the caller one at a time, in the
-// sorted order a single-threaded walk gives.
+// entered, .git never entered, fixed prunes, no symlinks followed but those the call names (the
+// root, a glob's literal prefix). Directories are read by a few worker threads that steal from each
+// other; files still reach the caller one at a time, in the sorted order a single-threaded walk
+// gives.
 
 #include <boost/asio/any_io_executor.hpp>
 
@@ -104,7 +105,8 @@ struct Tracked {
 };
 
 // Which directories a walk enters (glob's literal prefixes): `no` never, `yes` by the usual rules,
-// `named` even when its name is pruned (the caller spelled it out; .gitignore still applies).
+// `named` even when its name is pruned or it is a link to one (the caller spelled it out;
+// .gitignore still applies).
 enum class Enter : std::uint8_t { no, yes, named };
 
 // The directories on the way to, or below, one of `prefixes` (walk-root-relative, '/'-separated;
@@ -116,6 +118,8 @@ public:
     [[nodiscard]] Enter operator()(std::string_view rel_dir) const;
 
     [[nodiscard]] bool everything() const noexcept;
+
+    [[nodiscard]] const std::vector<std::string>& prefixes() const noexcept { return prefixes_; }
 
 private:
     std::vector<std::string> prefixes_;
@@ -157,9 +161,8 @@ struct WalkOptions {
     std::filesystem::path ignore_base{};
     // What git tracks among the prunable names (null: prune them all).
     std::shared_ptr<const Tracked> tracked{};
-    // Run on the worker threads, so thread-safe: which directories to enter (default: all), which
-    // files to hand to on_file (default: all).
-    std::function<Enter(std::string_view rel_dir)> enter{};
+    std::optional<PrefixGate> enter{}; // which directories to enter (default: all)
+    // Which files to hand to on_file (default: all). Run on the worker threads, so thread-safe.
     std::function<bool(std::string_view rel)> keep{};
     // Run on a worker for each kept file, side by side: what can be done before the file's turn
     // comes (reading it). Its answer is on_file's WalkEntry::prepared; when it throws, that stays

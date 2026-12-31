@@ -5,8 +5,8 @@
 
 namespace lol::tools {
 
-std::vector<std::string> listening_on(pid_t pgid) {
-    return os::listening_on(group_members(pgid));
+std::vector<std::string> listening_on(pid_t leader) {
+    return os::listening_on(processes_of(leader));
 }
 
 } // namespace lol::tools

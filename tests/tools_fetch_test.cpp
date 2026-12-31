@@ -16,16 +16,19 @@
 #include "support/tools_web_fakes.hpp"
 #include <unistd.h>
 
+#include <boost/asio/as_tuple.hpp>
 #include <boost/asio/bind_cancellation_slot.hpp>
 #include <boost/asio/cancellation_signal.hpp>
 #include <boost/asio/co_spawn.hpp>
 #include <boost/asio/detached.hpp>
 #include <boost/asio/io_context.hpp>
 #include <boost/asio/post.hpp>
+#include <boost/asio/steady_timer.hpp>
 #include <boost/asio/this_coro.hpp>
 #include <boost/asio/use_awaitable.hpp>
 #include <boost/json/parse.hpp>
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 
 #include <algorithm>
 #include <atomic>
@@ -1064,6 +1067,9 @@ TEST_CASE("a URL as typed in a browser is fetched, whatever its query holds",
     CHECK(full_url("[::1]:3000/x") == "http://[::1]:3000/x");
     CHECK(full_url("http://[::1]:3000/x[1]") == "http://[::1]:3000/x%5B1%5D");
     CHECK(full_url("file:///etc/hosts") == "file:///etc/hosts"); // refused by name, not changed
+    CHECK(full_url("bücher.example/straße") == "https://xn--bcher-kva.example/stra%C3%9Fe");
+    CHECK(full_url("me:pw@docs.example/x@y") == "https://me:pw@docs.example/x@y");
+    CHECK(full_url("me:pw@localhost:3000/") == "http://me:pw@localhost:3000/");
     Fixture f;
     f.http.on("https://a.example/issues?f%5Bstate%5D=open&done=100%25",
               test::response(200, "<p>the issues</p>"));
@@ -1083,6 +1089,140 @@ TEST_CASE("a redirect to a URL no RFC allows is followed as a browser does",
     const auto r = f.fetch(urls({"https://a.example/1"}));
     INFO(r.content);
     CHECK(r.content.ends_with("landed"));
+}
+
+TEST_CASE("a login in a URL is told to its server in a header, and to no other",
+          "[tools][web][fetch]") {
+    // It was dropped without a word, and the answer was a 401.
+    Fixture f;
+    const auto auth = [&f](std::size_t n) {
+        const auto& headers = f.http.requests.at(n).headers;
+        const auto it =
+            std::ranges::find(headers, "Authorization", &tools::web::Headers::value_type::first);
+        return it == headers.end() ? std::string("none") : it->second;
+    };
+    f.http.on("https://a.example/in", test::response(302, "", {{"Location", "/page"}}));
+    f.http.on("https://a.example/page",
+              test::response(302, "", {{"Location", "https://b.example/"}}));
+    f.http.on("https://b.example/", test::response(200, "<p>landed</p>"));
+    const auto r = f.fetch(urls({"https://u:p%40w@a.example/in"}));
+    INFO(r.content);
+    CHECK(r.content.ends_with("landed"));
+    REQUIRE(f.http.requests.size() == 3);
+    CHECK(auth(0) == "Basic dTpwQHc="); // u:p@w
+    CHECK(auth(1) == "Basic dTpwQHc=");
+    CHECK(auth(2) == "none");
+    f.http.on("https://c.example/", test::response(200, "<p>private</p>"));
+    const auto token = f.fetch(urls({"https://tok@c.example/"}));
+    CHECK(auth(3) == "Basic dG9rOg==");                          // tok:
+    CHECK(token.content.starts_with("## https://c.example/\n")); // where it was read, no secret
+}
+
+namespace {
+
+// A server that never ends its answer: what it says at first, then nothing that ends it.
+class Endless final : public tools::web::Http {
+public:
+    explicit Endless(std::string says) : says_(std::move(says)) {}
+
+    int asked = 0;
+
+    boost::asio::awaitable<std::expected<tools::web::HttpResponse, std::string>>
+    request(tools::web::HttpRequest req) override {
+        ++asked;
+        CHECK_FALSE(req.enough(says_));
+        boost::asio::steady_timer t(co_await boost::asio::this_coro::executor, 30s);
+        (void)co_await t.async_wait(boost::asio::as_tuple(boost::asio::use_awaitable));
+        co_return std::unexpected("request cancelled"); // as net's client: no throw
+    }
+
+private:
+    std::string says_;
+};
+
+} // namespace
+
+TEST_CASE("a login in a URL is in nothing that is said of it", "[tools][web][fetch]") {
+    // An answer goes to lol.db, the screen and the judge, and a page to a file.
+    const auto clean = [](const tools::ToolResult& r) {
+        INFO(r.content);
+        CHECK_FALSE(r.content.contains("letmein"));
+        CHECK_FALSE(r.content.contains("ci:"));
+    };
+    SECTION("no answer") {
+        Fixture f;
+        f.http.routes["https://a.example/x?to=me@b.example"].error = "connection refused";
+        const auto r = f.fetch(urls({"https://ci:letmein@a.example/x?to=me@b.example"}));
+        clean(r);
+        CHECK(r.content == "## https://a.example/x?to=me@b.example\nerror: connection refused");
+    }
+    SECTION("no end") {
+        Endless http("data: 1\n\n");
+        test::ToolHarness h;
+        h.services.http = &http;
+        const auto tool = tools::web::web_tool_on(std::make_shared<FetchState>(
+            tools::web::FetchLimits{.page = std::chrono::milliseconds(50), .browser = {}}));
+        const auto r = h.call(tool, urls({"ci:letmein@a.example/events"}));
+        clean(r);
+        CHECK(r.content.starts_with("## https://a.example/events\nerror: "));
+        CHECK(r.content.contains("`curl -sN -m 10 https://a.example/events`"));
+    }
+    SECTION("a redirect that leads nowhere") {
+        const std::string to = GENERATE("https://", "//");
+        Fixture f;
+        f.http.on("https://a.example/",
+                  test::response(302, "", {{"Location", to + "ci:letmein@[b/"}}));
+        const auto r = f.fetch(urls({"https://a.example/"}));
+        clean(r);
+        CHECK(r.content.contains("bad redirect target \"" + to + "[b/\""));
+    }
+}
+
+TEST_CASE("a login in a URL is in nothing that is said of it by way of Chrome",
+          "[tools][web][fetch][chrome]") {
+    // The one that shows no text, and the one that renders no document at all.
+    const std::string html = GENERATE("<html><body></body></html>", "");
+    ChromeFixture f({.html = html});
+    f.http.on("https://app.example/",
+              test::response(200, "<html><body><script src=\"/app.js\"></script></body></html>"));
+    const auto r = f.fetch(urls({"https://ci:letmein@app.example/"}));
+    INFO(r.content);
+    CHECK_FALSE(r.content.contains("letmein"));
+    CHECK(r.content.contains(html.empty() ? "chrome: https://app.example/ rendered no document"
+                                          : "web {urls: [\"https://app.example/\"]"));
+    const auto at = r.content.find("\nsaved: ") + 8;
+    const auto saved = test::slurp(f.h.dir, r.content.substr(at, r.content.find('\n', at) - at));
+    CHECK(saved.contains("the page builds itself with JavaScript"));
+    CHECK_FALSE(saved.contains("letmein"));
+    // Chrome is told, or it would show the page of a stranger.
+    const auto calls = f.devtools.calls();
+    CHECK(std::ranges::any_of(calls, [](const auto& c) {
+        return c.at("method") == "Page.navigate" &&
+               c.at("params").at("url") == "https://ci:letmein@app.example/";
+    }));
+}
+
+TEST_CASE("a page that never ends is given up, and said to be a stream", "[tools][web][fetch]") {
+    // A keep-alive now and then kept the transport's own silence limit from ending it: for ever.
+    const auto said = [](std::string body) {
+        Endless http(std::move(body));
+        test::ToolHarness h;
+        h.services.http = &http;
+        const auto state = std::make_shared<FetchState>(
+            tools::web::FetchLimits{.page = std::chrono::milliseconds(50), .browser = {}});
+        const auto tool = tools::web::web_tool_on(state);
+        const auto began = std::chrono::steady_clock::now();
+        const auto r = h.call(tool, urls({"https://a.example/events?a=1&b=2"}));
+        CHECK(std::chrono::steady_clock::now() - began < 10s);
+        CHECK(r.is_error);
+        CHECK(http.asked == 1);
+        CHECK(r.content.contains("bash: `curl -sN -m 10 'https://a.example/events?a=1&b=2'`"));
+        return r.content;
+    };
+    CHECK(said(": keep-alive\n\n")
+              .contains("14 bytes: it is an endless stream (server-sent events), not a page."));
+    CHECK(said("frame").contains(
+        "5 bytes: it is an endless stream (a live log, a camera), or its server is very slow."));
 }
 
 TEST_CASE("a redirect loop that a cookie ends is followed to its end", "[tools][web][fetch]") {

@@ -16,6 +16,7 @@
 #include <algorithm>
 #include <array>
 #include <cerrno>
+#include <cstdint>
 #include <expected>
 #include <filesystem>
 #include <format>
@@ -53,6 +54,24 @@ void read_it(ToolHarness& h, std::string_view path) {
     REQUIRE_FALSE(h.call(lol::tools::read_tool(), {{"path", path}}).is_error);
 }
 
+lol::tools::ToolResult
+read_lines(ToolHarness& h, std::string_view path, std::int64_t offset, std::int64_t limit) {
+    auto r =
+        h.call(lol::tools::read_tool(), {{"path", path}, {"offset", offset}, {"limit", limit}});
+    INFO(r.content);
+    REQUIRE_FALSE(r.is_error);
+    return r;
+}
+
+// `line 1` … `line <n>`, each with `padding` behind it: over a MiB of it is read through a mapping.
+std::string lines_to(int n, std::size_t padding = 0) {
+    std::string out;
+    for (int i = 1; i <= n; ++i) {
+        out += std::format("line {}{}\n", i, std::string(padding, '.'));
+    }
+    return out;
+}
+
 } // namespace
 
 TEST_CASE("write: refuses to overwrite a file it never read, and shows it", "[tools][write]") {
@@ -74,27 +93,191 @@ TEST_CASE("write: a refusal that shows a part of the file does not count as a re
           "[tools][write]") {
     // Of 5,000 lines 2,000 came with it, and the next write dropped the other 3,000.
     ToolHarness h;
-    std::string big;
-    for (int i = 1; i <= 5000; ++i) {
-        big += std::format("line {}\n", i);
-    }
+    const auto big = lines_to(5000);
     put(h.dir, "a.txt", big);
-    put(h.dir, "wide.txt", "short\n" + std::string(100'000, 'x') + "\n");
-    for (int i = 0; i < 2; ++i) {
-        const auto r = write(h, "a.txt", "clobber\n");
-        CHECK(r.is_error);
-        CHECK(has(r.content, "\n2000: line 2000\n"));
-        CHECK(has(r.content, "read the rest first"));
-        CHECK_FALSE(has(r.content, "counts as read"));
-        CHECK(r.content.ends_with("continue with offset=2001"));
-        CHECK(write(h, "wide.txt", "clobber\n").is_error); // a line of it was cut
-    }
+    const auto r = write(h, "a.txt", "clobber\n");
+    CHECK(r.is_error);
+    CHECK(has(r.content, "\n2000: line 2000\n"));
+    CHECK(has(r.content, "read the rest first, from offset=2001 on, or use edit.\n"));
+    CHECK_FALSE(has(r.content, "counts as read"));
+    CHECK(r.content.ends_with("continue with offset=2001"));
     CHECK(slurp(h.dir, "a.txt") == big);
     REQUIRE_FALSE(
         h.call(lol::tools::read_tool(), {{"path", "a.txt"}, {"offset", 2001}, {"limit", 3000}})
             .is_error);
     CHECK_FALSE(write(h, "a.txt", "meant\n").is_error);
     CHECK(slurp(h.dir, "a.txt") == "meant\n");
+}
+
+TEST_CASE("write: a file is replaced once every line of it was shown", "[tools][write][read]") {
+    // Failure first: any page counted as the whole file, so ten lines read and a write lost the
+    // other ninety without a word.
+    ToolHarness h;
+    const auto text = lines_to(100);
+    put(h.dir, "a.txt", text);
+    SECTION("after a part of it the refusal brings the rest") {
+        read_lines(h, "a.txt", 1, 10);
+        const auto r = write(h, "a.txt", "clobber\n");
+        INFO(r.content);
+        CHECK(r.is_error);
+        CHECK(has(r.content, "a.txt: you do not have all of it as it is now in view"));
+        CHECK(has(r.content,
+                  "The rest of it is below and counts as read: write again, or use edit."));
+        CHECK(has(r.content, "\n11: line 11\n"));
+        CHECK_FALSE(has(r.content, "\n10: line 10\n"));
+        CHECK(slurp(h.dir, "a.txt") == text);
+        CHECK_FALSE(write(h, "a.txt", "meant\n").is_error);
+        CHECK(slurp(h.dir, "a.txt") == "meant\n");
+    }
+    SECTION("pages add up, in any order and with lines in common") {
+        read_lines(h, "a.txt", 61, 40);
+        read_lines(h, "a.txt", 1, 20);
+        read_lines(h, "a.txt", 15, 46);
+        CHECK_FALSE(write(h, "a.txt", "meant\n").is_error);
+    }
+    SECTION("a line between two pages is still missing") {
+        read_lines(h, "a.txt", 1, 49);
+        read_lines(h, "a.txt", 51, 50);
+        const auto r = write(h, "a.txt", "clobber\n");
+        CHECK(r.is_error);
+        CHECK(has(r.content, "\n50: line 50\n"));
+    }
+    SECTION("pages of two states of the file are no read of either") {
+        read_lines(h, "a.txt", 1, 50);
+        put(h.dir, "a.txt", "of the user\n" + text);
+        read_lines(h, "a.txt", 51, 51);
+        const auto r = write(h, "a.txt", "clobber\n");
+        CHECK(r.is_error);
+        CHECK(has(r.content, "\n1: of the user\n"));
+    }
+    SECTION("the last lines alone are not all of it") {
+        read_lines(h, "a.txt", -5, 5);
+        CHECK(write(h, "a.txt", "clobber\n").is_error);
+    }
+    SECTION("a page past its end shows none of it") {
+        read_lines(h, "a.txt", 500, 5);
+        CHECK(write(h, "a.txt", "clobber\n").is_error);
+    }
+}
+
+TEST_CASE("write: a big file read page by page is read whole", "[tools][write][read]") {
+    ToolHarness h;
+    put(h.dir, "big.txt", lines_to(700, 1700)); // mapped: over 1 MiB
+    read_lines(h, "big.txt", 1, 20);
+    CHECK(write(h, "big.txt", "clobber\n").is_error);
+    CHECK(lol::test::read_to_end(h, "big.txt") > 1);
+    CHECK_FALSE(write(h, "big.txt", "meant\n").is_error);
+}
+
+TEST_CASE("write: a line longer than read shows is no read of its file, and the refusal says so",
+          "[tools][write][read]") {
+    ToolHarness h;
+    const auto text = "short\n" + std::string(100'000, 'x') + "\nend\n";
+    put(h.dir, "wide.txt", text);
+    read_it(h, "wide.txt");
+    for (int i = 0; i < 2; ++i) {
+        const auto r = write(h, "wide.txt", "clobber\n");
+        CHECK(r.is_error);
+        CHECK(has(r.content,
+                  "Line 2 is longer than read shows: change the file with edit, or delete it first "
+                  "if all of it is to go."));
+        CHECK_FALSE(has(r.content, "read the rest first"));
+    }
+    CHECK(slurp(h.dir, "wide.txt") == text);
+}
+
+TEST_CASE("write: an edit goes on after a part was read, and makes no read of the rest",
+          "[tools][write][read][edit]") {
+    ToolHarness h;
+    put(h.dir, "a.txt", lines_to(100));
+    read_lines(h, "a.txt", 1, 10);
+    const auto edit = [&](std::string_view old, std::string_view with) {
+        return h.call(
+            lol::tools::edit_tool(),
+            {{"path", "a.txt"}, {"edits", boost::json::array{{{"old", old}, {"new", with}}}}});
+    };
+    const auto near = edit("line 5  \nline 6", "five\nsix"); // no exact match: a known file's
+    INFO(near.content);
+    CHECK_FALSE(near.is_error);
+    CHECK_FALSE(edit("line 90", "ninety").is_error); // of a line that was on no page
+    CHECK(write(h, "a.txt", "clobber\n").is_error);
+    CHECK_FALSE(write(h, "a.txt", "meant\n").is_error); // the refusal showed all of it
+}
+
+namespace {
+
+// As when a summary took the place of every call so far.
+void summarise(ToolHarness& h) {
+    std::vector<std::string> calls;
+    for (int i = 1; i <= h.calls; ++i) {
+        calls.push_back(std::format("call_{}", i));
+    }
+    h.agent.files.forget_shown(calls);
+}
+
+} // namespace
+
+TEST_CASE("write: once what was shown is gone from the history it is shown again",
+          "[tools][write][read][edit]") {
+    // A summary took the place of what was read, and the write went over lines nobody had in view.
+    ToolHarness h;
+    put(h.dir, "read.txt", "a\nb\n");
+    put(h.dir, "part.txt", "a\nb\n");
+    read_it(h, "read.txt");
+    read_lines(h, "part.txt", 1, 1);
+    REQUIRE_FALSE(write(h, "own.txt", "a\nb\n").is_error);
+    summarise(h);
+    read_lines(h, "part.txt", 2, 1);
+    for (const auto* name : {"read.txt", "part.txt", "own.txt"}) {
+        CAPTURE(name);
+        const auto r = write(h, name, "clobber\n");
+        CHECK(r.is_error);
+        CHECK(has(r.content, "\n1: a\n2: b"));
+        CHECK(has(r.content, "Its text is below and counts as read"));
+        CHECK_FALSE(write(h, name, "meant\n").is_error);
+    }
+    summarise(h);
+    const auto edited = h.call(
+        lol::tools::edit_tool(),
+        {{"path", "own.txt"}, {"edits", boost::json::array{{{"old", "meant  "}, {"new", "x"}}}}});
+    INFO(edited.content);
+    CHECK_FALSE(edited.is_error); // still read, as far as an edit goes
+}
+
+TEST_CASE("write: a refused write goes through behind the summary that it made due itself",
+          "[tools][write]") {
+    // In a small window its text and the file's filled it, and each new try was refused again.
+    ToolHarness h;
+    put(h.dir, "a.txt", "a\nb\n");
+    REQUIRE(write(h, "a.txt", "meant\n").is_error);
+    summarise(h);
+    SECTION("once") {
+        CHECK_FALSE(write(h, "a.txt", "meant\n").is_error);
+    }
+    SECTION("not over what has changed since") {
+        put(h.dir, "a.txt", "of the user\n");
+        CHECK(write(h, "a.txt", "meant\n").is_error);
+        CHECK(slurp(h.dir, "a.txt") == "of the user\n");
+    }
+    SECTION("not behind a second one") {
+        summarise(h);
+        const auto r = write(h, "a.txt", "meant\n");
+        CHECK(r.is_error);
+        CHECK(has(r.content, "\n1: a\n2: b"));
+    }
+}
+
+TEST_CASE("write: a part read of a file git holds as it is does not hold a write up",
+          "[tools][write][read]") {
+    // Unread it would go through, since nothing can be lost.
+    ToolHarness h;
+    put(h.dir, "a.txt", lines_to(100));
+    commit_all(h);
+    read_lines(h, "a.txt", 1, 10);
+    const auto r = write(h, "a.txt", "new\n");
+    INFO(r.content);
+    REQUIRE_FALSE(r.is_error);
+    CHECK(has(r.content, "you had not read all of it: 100 lines are gone, just as git has them"));
 }
 
 TEST_CASE("write: a mark of the scrubber is never written over a key", "[tools][write]") {
@@ -251,7 +434,7 @@ TEST_CASE("write: many keys cost a pass over the text, not one each", "[tools][w
     h.services.scrubber = lol::test::fake_keys;
     const auto searched = [&h](const std::string& theirs, const std::string& ours, bool refused) {
         put(h.dir, "a.log", theirs);
-        read_it(h, "a.log");
+        lol::test::read_to_end(h, "a.log"); // or the write is refused for what was not seen
         const auto before = lol::config::bytes_searched();
         const auto r = write(h, "a.log", ours);
         INFO(r.content.substr(0, 300));

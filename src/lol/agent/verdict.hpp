@@ -61,8 +61,8 @@ struct Verdict {
 
 // The judge's JSON, tolerant of prose or a code fence around it.
 [[nodiscard]] std::expected<Verdict, std::string> parse_verdict(std::string_view text);
-// Every whole JSON object and array in an answer, in order. Prose around them may hold braces of
-// its own; what is nested in one is no value of its own.
+// Every whole JSON object and array in an answer, in order, a comma behind a last item forgiven.
+// Prose around them may hold braces of its own; what is nested in one is no value of its own.
 [[nodiscard]] std::vector<boost::json::value> json_in(std::string_view text);
 
 // Without the gaps that cost the user a round for nothing they asked for (contracts § 4, "Whose

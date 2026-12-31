@@ -135,6 +135,106 @@ private:
     std::string last_{};
 };
 
+// A reply that says nothing while its server holds the line open with comments (`: keep-alive`) and
+// pings. Bytes come, so no idle limit ends it, and a run waited for ever on a gateway that had lost
+// its upstream.
+class Silence {
+public:
+    explicit Silence(const Request& request)
+        : most_(std::max<std::chrono::milliseconds>(
+                    detail::kFirstByte, std::chrono::seconds{request.max_tokens / kSlowest}) *
+                request.patience) {}
+
+    // At a piece of the body, with how many events were decoded so far. True: it is given up.
+    [[nodiscard]] bool too_long(std::int64_t events, SystemTime now) {
+        if (events != events_) {
+            events_ = events;
+            since_ = now;
+            pieces_ = 0;
+        }
+        return ++pieces_ > kFewestPieces && now - since_ > most_;
+    }
+
+    [[nodiscard]] std::chrono::milliseconds most() const { return most_; }
+
+private:
+    // Tokens a second. A long thought may be all pings: what Claude thinks is not shown unless
+    // asked for, and at `max` that has lasted five minutes for 35k tokens. Who gives up too early
+    // asks again and is billed again. So a thought may take as long as a slow vendor needs to fill
+    // the whole reply with it, and never less than is waited for a first byte. Should one take
+    // longer all the same, the router is more patient the next time (Request::patience).
+    static constexpr std::int64_t kSlowest = 30;
+    // In a silence as long as most_ more pieces than this have come, as net's idle limit is two
+    // minutes. Fewer: the clock was set, or it ran on while the machine slept.
+    static constexpr int kFewestPieces = 4;
+
+    std::chrono::milliseconds most_;
+    std::int64_t events_ = -1; // the first byte counts like an event
+    SystemTime since_{};
+    int pieces_ = 0; // since then
+};
+
+// Puts a character back together that a server cut in two: JavaScript counts an emoji as two
+// halves, and a server written in it that cuts a text by length sends one as `\ud83d` at the end of
+// an event and the other, `\ude00`, at the start of the next. Neither is JSON that a parser takes,
+// and the reply was lost over it. A first half that no second follows says nothing: it is dropped.
+class Halves {
+public:
+    // The payload of the next event, with a first half at its end kept back for the one after it.
+    // Valid until the next call.
+    std::string_view whole(std::string_view data) {
+        std::size_t done = 0; // of `data`, what is in fixed_
+        fixed_.clear();
+        for (auto at = data.find('\\'); at < data.size(); at = data.find('\\', at)) {
+            const auto half = half_at(data, at);
+            if (half == Half::none) {
+                at += 2; // an escaped backslash is no start of one
+                continue;
+            }
+            if (half == Half::first && half_at(data, at + kHalf) == Half::second) {
+                at += 2 * kHalf;
+                continue;
+            }
+            fixed_ += data.substr(done, at - done);
+            if (half == Half::first) {
+                kept_ = data.substr(at, kHalf);
+            } else if (kept_.empty()) {
+                fixed_ += "\\ufffd";
+            } else {
+                fixed_ += std::exchange(kept_, {});
+                fixed_ += data.substr(at, kHalf);
+            }
+            at += kHalf;
+            done = at;
+        }
+        if (done == 0) {
+            return data;
+        }
+        fixed_ += data.substr(done);
+        return fixed_;
+    }
+
+private:
+    enum class Half : std::uint8_t { none, first, second };
+
+    static constexpr std::size_t kHalf = 6; // `\ud83d`
+
+    static Half half_at(std::string_view data, std::size_t at) {
+        const auto escape = data.substr(std::min(at, data.size()), kHalf);
+        if (escape.size() < kHalf || escape[0] != '\\' || escape[1] != 'u' ||
+            (escape[2] != 'd' && escape[2] != 'D')) {
+            return Half::none;
+        }
+        if (std::string_view{"89abAB"}.contains(escape[3])) {
+            return Half::first;
+        }
+        return std::string_view{"cdefCDEF"}.contains(escape[3]) ? Half::second : Half::none;
+    }
+
+    std::string kept_{};
+    std::string fixed_{};
+};
+
 // Forwards to the caller and the assembler, and remembers what the router must know: whether
 // output started, the first in-stream error, and whether the turn outgrew kMaxTurnBytes or would
 // not end (then nothing more is forwarded and reading stops).
@@ -150,6 +250,7 @@ public:
         if (over_budget_ || endless_) {
             return;
         }
+        ++events_;
         bytes_ += payload_bytes(event);
         if (bytes_ > kMaxTurnBytes) {
             over_budget_ = true;
@@ -198,6 +299,9 @@ public:
 
     [[nodiscard]] bool output_started() const { return output_started_; }
 
+    // What the decoder made of the stream so far, empty deltas included.
+    [[nodiscard]] std::int64_t events() const { return events_; }
+
     [[nodiscard]] std::size_t bytes() const { return bytes_; }
 
     [[nodiscard]] bool over_budget() const { return over_budget_; }
@@ -243,6 +347,7 @@ private:
     bool over_budget_ = false;
     bool endless_ = false;
     Runaway runaway_;
+    std::int64_t events_ = 0;
     std::size_t bytes_ = 0;
     std::optional<std::pair<int, std::string>> error_{};
     std::optional<Refusal> refusal_{};
@@ -465,6 +570,9 @@ boost::asio::awaitable<std::expected<Message, Error>> Provider::stream(const Req
         auto decoder = make_decoder(dialect_);
         Assembler assembler{};
         TurnSink turn(sink, assembler, endpoint, request.max_tokens);
+        Halves halves{};
+        Silence silence(request);
+        bool silent = false;
         std::optional<std::string> parse_error{};
         bool any_event = false;
         std::string head{}; // the body's start while no event came: what a 200 that is no SSE said
@@ -480,7 +588,7 @@ boost::asio::awaitable<std::expected<Message, Error>> Provider::stream(const Req
                     return true;
                 }
                 any_event = true;
-                decoder->on_event((*next)->event, (*next)->data, turn);
+                decoder->on_event((*next)->event, halves.whole((*next)->data), turn);
                 if (turn.error() || turn.over_budget() || decoder->done()) {
                     // An error event or a runaway turn ends it; after the dialect's last event
                     // nothing more is decoded, so what follows cannot cost a whole reply.
@@ -501,7 +609,8 @@ boost::asio::awaitable<std::expected<Message, Error>> Provider::stream(const Req
                 }
                 parser.feed(bytes);
                 if (drain([&] { return parser.next(); })) {
-                    return net::Next::more;
+                    silent = silence.too_long(turn.events(), now());
+                    return silent ? net::Next::stop : net::Next::more;
                 }
                 // Only a reply that ended by itself leaves a connection worth keeping: any other
                 // is closed, or the server would go on writing (and billing) it.
@@ -548,6 +657,17 @@ boost::asio::awaitable<std::expected<Message, Error>> Provider::stream(const Req
             message.provider = name_;
             return message;
         };
+        if (silent && !whole) {
+            // A connection that is as good as lost, though no quick try is worth it: the router
+            // goes by Error::silent. Billed: it may have thought all the while.
+            base.kind = ErrorKind::transport;
+            base.silent = silence.most();
+            base.message =
+                std::format("nothing but keep-alives for {} min",
+                            std::chrono::duration_cast<std::chrono::minutes>(base.silent).count());
+            note_output(true);
+            co_return std::unexpected(std::move(base));
+        }
         if (!response && !whole) {
             auto lost = from_net(response.error(), name_);
             base.kind = lost.kind;
@@ -609,8 +729,8 @@ boost::asio::awaitable<std::expected<Message, Error>> Provider::stream(const Req
             const auto event = parser.finish().value_or(std::nullopt);
             if (event) {
                 any_event = true;
-                if (whole_payload(event->data)) {
-                    decoder->on_event(event->event, event->data, turn);
+                if (const auto data = halves.whole(event->data); whole_payload(data)) {
+                    decoder->on_event(event->event, data, turn);
                 }
             }
             decoder->finish(turn);

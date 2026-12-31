@@ -38,13 +38,15 @@ constexpr std::string_view kStampKey = "maintenance_at";
 
 constexpr int kDirFlags = O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC;
 
-// mtime without following a symlink: a link in scratch is judged (and removed) itself.
-std::optional<TimePoint> modified(const fs::path& path) {
+// When `path` was last written or put there, the later one: what an archive is unpacked to has the
+// times it was packed with, years ago. A symlink is not followed: a link in scratch is judged (and
+// removed) itself.
+std::optional<TimePoint> touched(const fs::path& path) {
     struct stat st{};
     if (::lstat(path.c_str(), &st) != 0) {
         return std::nullopt;
     }
-    return TimePoint{std::chrono::seconds{st.st_mtim.tv_sec}};
+    return TimePoint{std::chrono::seconds{std::max(st.st_mtim.tv_sec, st.st_ctim.tv_sec)}};
 }
 
 bool exists(const fs::path& path) {
@@ -64,18 +66,23 @@ bool real_dir(const fs::path& path) {
     return fs::symlink_status(path, ec).type() == fs::file_type::directory;
 }
 
-// Every path under one of `dirs` that `text` names, as written: the dir (whatever it holds, a
-// space included), then up to the first character no spill name holds (a quote, a space, a
-// bracket, JSON's escape).
+// Adds each path in `text` that begins with `dir`, `in` put in front of it: the dir as written
+// (whatever it holds, a space included), then up to the first character no spill name holds (a
+// quote, a space, a bracket, JSON's escape, what a shell line goes on with). A sentence ends in a
+// dot, which is no part of the name then: both are added.
 void paths_named(std::string_view text,
-                 const std::vector<std::string>& dirs,
+                 std::string_view dir,
+                 std::string_view in,
                  std::set<std::string, std::less<>>& out) {
-    constexpr std::string_view kEnds = "\"'`<>()[]{}\\ \t\n\r,;";
-    for (const std::string& dir : dirs) {
-        for (auto at = text.find(dir); at != std::string_view::npos; at = text.find(dir, at + 1)) {
-            const auto end = text.find_first_of(kEnds, at + dir.size());
-            out.emplace(text.substr(at, end == std::string_view::npos ? end : end - at));
+    constexpr std::string_view kEnds = "\"'`<>()[]{}\\ \t\n\r,;:|&";
+    for (auto at = text.find(dir); at != std::string_view::npos; at = text.find(dir, at + 1)) {
+        const auto end = text.find_first_of(kEnds, at + dir.size());
+        auto path = std::string{in};
+        path += text.substr(at, end == std::string_view::npos ? end : end - at);
+        if (path.ends_with('.')) {
+            out.insert(path.substr(0, path.size() - 1));
         }
+        out.insert(std::move(path));
     }
 }
 
@@ -136,9 +143,9 @@ Result<void> sweep_old(const fs::path& root,
                 it.disable_recursion_pending(); // mounted here from elsewhere: not lol's scratch
                 continue;
             }
-            const auto at = modified(it->path());
+            const auto at = touched(it->path());
             dirs.push_back({.path = it->path(), .old = at && *at < cutoff});
-        } else if (const auto at = modified(it->path());
+        } else if (const auto at = touched(it->path());
                    at && *at < cutoff && !exempt.contains(it->path().string())) {
             files.push_back(it->path());
         }
@@ -499,9 +506,15 @@ Maintenance::referenced(const std::vector<fs::path>& dirs) {
         for (const Session& session : *live) {
             q->reset();
             q->bind(1, session.id);
+            const auto own = session.repo_root.empty() ? std::string{} : session.repo_root + "/";
             while (q->executeStep()) {
-                const auto* text = q->getColumn(0).getText();
-                paths_named(text, roots, named);
+                const std::string_view text = q->getColumn(0).getText();
+                for (const auto& root : roots) {
+                    paths_named(text, root, {}, named);
+                }
+                if (!own.empty()) { // as the model writes them: `cat tmp/lol/notes.md`
+                    paths_named(text, "tmp/lol/", own, named);
+                }
             }
         }
         return named;

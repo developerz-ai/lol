@@ -409,18 +409,45 @@ struct Manager::Impl : std::enable_shared_from_this<Manager::Impl> {
                     co_return;
                 }
                 if (listed) {
-                    // The gateway's next list or describe sees the new list.
-                    it->second.tools = std::move(listed->tools);
-                    it->second.dropped = std::move(listed->dropped);
-                    if (self->cache != nullptr) {
-                        self->cache->put(it->second.hash, serialize_tools(it->second.tools));
-                    }
+                    self->take_list(it->second, std::move(*listed));
                 }
                 if (!it->second.refresh_pending) {
                     it->second.refreshing = false;
                     co_return;
                 }
             }
+        }
+    }
+
+    // The gateway's next list or describe sees the new list (caller holds mu).
+    void take_list(Server& s, Handshake listed) const {
+        s.tools = std::move(listed.tools);
+        s.dropped = std::move(listed.dropped);
+        if (cache != nullptr) {
+            cache->put(s.hash, serialize_tools(s.tools));
+        }
+    }
+
+    // Asks a server that is up for its list again where a change of it may have gone unheard
+    // (Transport::hears_changes); the last list stays when it does not answer.
+    static asio::awaitable<void> list_anew(std::shared_ptr<Impl> self, std::string name) {
+        std::shared_ptr<Client> client;
+        std::uint64_t gen = 0;
+        {
+            const std::scoped_lock lock(self->mu);
+            const auto it = self->servers.find(name);
+            if (it == self->servers.end() || it->second.state != State::ready ||
+                !it->second.client || it->second.client->transport().hears_changes()) {
+                co_return;
+            }
+            client = it->second.client;
+            gen = it->second.gen;
+        }
+        auto listed = co_await client->list_tools(Clock::now() + self->options.list_wait);
+        const std::scoped_lock lock(self->mu);
+        const auto it = self->servers.find(name);
+        if (listed && it != self->servers.end() && it->second.gen == gen) {
+            self->take_list(it->second, std::move(*listed));
         }
     }
 
@@ -688,6 +715,7 @@ struct Manager::Impl : std::enable_shared_from_this<Manager::Impl> {
                                                         std::vector<std::string> ids) {
         std::vector<std::string> names;
         std::vector<Watch> watches;
+        std::vector<std::string> known; // named by the call, and listed before it
         Pending pending;
         {
             const std::scoped_lock lock(self->mu);
@@ -697,8 +725,8 @@ struct Manager::Impl : std::enable_shared_from_this<Manager::Impl> {
                 }
                 names.push_back(name);
                 watches.emplace_back(*self, s);
-                if (!self->stopped) {
-                    (void)self->want_connect(s, pending);
+                if (!self->stopped && !self->want_connect(s, pending) && !ids.empty()) {
+                    known.push_back(name);
                 }
             }
         }
@@ -706,6 +734,9 @@ struct Manager::Impl : std::enable_shared_from_this<Manager::Impl> {
         const auto until = Clock::now() + (ids.empty() ? std::min(self->options.list_wait,
                                                                   self->options.connect_deadline)
                                                        : self->options.connect_deadline);
+        for (const auto& name : known) {
+            co_await list_anew(self, name);
+        }
         std::vector<Listed> out;
         for (std::size_t i = 0; i < names.size(); ++i) {
             const auto& name = names[i];
@@ -728,28 +759,37 @@ struct Manager::Impl : std::enable_shared_from_this<Manager::Impl> {
         std::string name;
         std::optional<Watch> watch;
         Pending pending;
+        bool known = false; // listed before this call
         {
             const std::scoped_lock lock(self->mu);
             if (auto* s = self->by_id(id); s != nullptr) {
                 name = s->config.name;
                 watch.emplace(*self, *s);
-                if (!self->stopped) {
-                    (void)self->want_connect(*s, pending);
-                }
+                known = !self->stopped && !self->want_connect(*s, pending);
             }
         }
         self->spawn(pending);
         co_await self->wait_connect(name);
-        const std::scoped_lock lock(self->mu);
+        auto found = self->look_up(name, tool, watch);
+        if (!found.def && known) {
+            co_await list_anew(self, name);
+            found = self->look_up(name, tool, watch);
+        }
+        co_return found;
+    }
+
+    // `tool` in the list as it is now; the watch has read the server's state and is let go.
+    Found look_up(const std::string& name, const std::string& tool, std::optional<Watch>& watch) {
+        const std::scoped_lock lock(mu);
         if (watch) {
             watch->release_locked();
         }
-        const auto it = self->servers.find(name);
-        if (it == self->servers.end()) {
-            co_return Found{.state = "no longer configured"};
+        const auto it = servers.find(name);
+        if (it == servers.end()) {
+            return Found{.state = "no longer configured"};
         }
         const auto& tools = it->second.tools;
-        Found out{.state = self->state_of(it->second), .any_tools = !tools.empty()};
+        Found out{.state = state_of(it->second), .any_tools = !tools.empty()};
         if (const auto t = std::ranges::find(tools, tool, &ToolDef::name); t != tools.end()) {
             out.def = *t;
         } else {
@@ -760,7 +800,7 @@ struct Manager::Impl : std::enable_shared_from_this<Manager::Impl> {
             }
             out.near = near_names(tool, names);
         }
-        co_return out;
+        return out;
     }
 
     // The server code_server() asks (caller holds mu). One that is up and says another name, or

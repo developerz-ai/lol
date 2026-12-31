@@ -141,6 +141,14 @@ inline constexpr std::size_t kSpillNoticeMax = 512;   // room kept for one spill
 inline constexpr std::size_t kReminderReserve = 8192; // reminders and mail shown with a step
 inline constexpr int kLoopNote = 3;                   // the 3rd identical call gets a reminder
 inline constexpr int kLoopRefuse = 8;                 // the 8th is refused
+// The same of a call that says something new each time, and no file changed. Two cases look alike:
+// a poll of something outside (a deploy, a queue), which is right to go on, and a test whose output
+// has a number of its own in each run (a seed, an uptime), which goes round. So it is told how to
+// wait at the 12th, the 24th and the 36th: well past what a person would look by hand. The 40th is
+// refused: a poll a minute has had more than half an hour by then, one command can wait for the
+// rest, and what goes round is paid for 40 times, not without end.
+inline constexpr int kRunsNote = 12;
+inline constexpr int kRunsRefuse = 40;
 inline constexpr int kMalformedSwitch = 3;
 // Calls in a row whose results were all seen before since the last change: one reminder.
 inline constexpr int kSameResultsNote = 6;
@@ -299,11 +307,14 @@ private:
     enum class Why : std::uint8_t { due, overflow, user };
     boost::asio::awaitable<std::expected<void, Failure>> maybe_compact(Why why);
     boost::asio::awaitable<std::optional<TurnEnd>> compact_for_request(Why why);
-    // The history was rewritten from `before` tokens to what it has now: what was remembered of
-    // where its results stand, and of which calls said nothing new, no longer holds. `summarised`:
-    // a summary stands for its older messages.
-    // Called with cancellation disabled: half of it is a history that nobody knows was changed.
-    boost::asio::awaitable<void> rewritten(std::int64_t before, bool summarised);
+    // What the history had in `was` and has no longer was not seen, as far as the files go.
+    void forget_gone(const provider::Messages& was);
+    // The history was rewritten from `was`, of `before` tokens, to what it has now: what was
+    // remembered of where its results stand, and of which calls said nothing new, no longer holds.
+    // `summarised`: a summary stands for its older messages. Called with cancellation disabled:
+    // half of it is a history that nobody knows was changed.
+    boost::asio::awaitable<void>
+    rewritten(const provider::Messages& was, std::int64_t before, bool summarised);
     boost::asio::awaitable<Pins> gather_pins();
     // Before each request: what changed on disk, what background work said, and the context note,
     // on the message the request ends with.
@@ -384,16 +395,23 @@ private:
     // `same_tool`: calls of this tool in the reply (CallContext::same_tool).
     boost::asio::awaitable<CallOutcome> run_one(const provider::ToolCall& call,
                                                 std::size_t same_tool);
-    std::optional<provider::ToolResult> guard(const provider::ToolCall& call);
+    // The call counted. Once it has run too often with nothing changed: why it does not run.
+    boost::asio::awaitable<std::optional<provider::ToolResult>>
+    guard(const provider::ToolCall& call);
+    // The call ran: its count starts over when it says something new. An Esc leaves its result.
+    boost::asio::awaitable<void> note_answer(const provider::ToolCall& call,
+                                             const CallOutcome& outcome);
     // Forgets the counts of repeated calls once someone edited a file or HEAD moved.
     void notice_changes();
     void after_call(const provider::ToolCall& call,
                     const CallOutcome& outcome,
                     std::vector<std::string>& reminders);
-    // `calls` = the step's calls, in the order of `outcomes`.
     // Remembers what the call brought. True: the kSameResultsNote-th call in a row that brought
     // nothing new, and it gets a reminder (never a refusal: it may be waiting on purpose).
-    [[nodiscard]] bool note_seen(const provider::ToolCall& call, const CallOutcome& outcome);
+    // `fingerprint`: the call's.
+    [[nodiscard]] bool note_seen(const provider::ToolCall& call,
+                                 const CallOutcome& outcome,
+                                 std::uint64_t fingerprint);
     // The call brought what it brought before and the history still holds: one line that points
     // there (repeat.hpp). `asked_again`: its last answer was such a line, so the model did not
     // find it and gets the whole result.
@@ -406,7 +424,7 @@ private:
     void point_within_step(std::span<Body> bodies,
                            std::span<CallOutcome> outcomes,
                            const std::vector<bool>& whole);
-    // Per call: is its result shown whole?
+    // Per call: is its result shown whole? `outcomes` in the order of `calls`, the step's.
     std::vector<bool> apply_output_budget(std::span<const provider::ToolCall> calls,
                                           std::vector<CallOutcome>& outcomes,
                                           std::size_t reserved);
@@ -437,7 +455,19 @@ private:
     provider::Messages history_; // shared with each request made from it, and the session's copy
     provider::Usage usage_;
     std::size_t model_index_ = 0;
-    std::map<std::uint64_t, int> repeats_;           // canonical call fingerprint → count
+
+    // The same call again and again, since anything changed.
+    struct Repeat {
+        int count = 0;                          // since it last said something new
+        int runs = 0;                           // whatever it said
+        std::unordered_set<std::uint64_t> said; // gist() of each answer
+        // Toolbox::files_now() once it had run, from the second time on: a shell line changes files
+        // too (`sed -i`), which no edit tells of, and what the call itself writes is no change.
+        // Empty: nobody can tell, and nobody is asked again.
+        std::optional<std::string> files;
+    };
+
+    std::map<std::uint64_t, Repeat> repeats_;        // by the call's fingerprint
     std::unordered_set<std::uint64_t> seen_results_; // tool + result since the last change
     std::unordered_set<std::uint64_t> pointed_;      // calls whose last answer was a line
     Brought brought_;                                // where history_ holds what each call brought

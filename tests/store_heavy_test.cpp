@@ -53,7 +53,10 @@ TEST_CASE("heavy: the small pool never waits for a gate, nor a gate for it", "[s
     auto small =
         heavy::Request{.repo = "/r", .cmd = "pytest a.py", .pool = std::string(heavy::kSmallPool)};
     auto test = heavy::Ticket::enqueue(db, small, 2, clock.at()).value();
-    CHECK(test.ahead().value() == 0); // the queued gate is in the other pool
+    CHECK(test.ahead().value() == 0);    // the queued gate is in the other pool
+    CHECK_FALSE(test.held_by().value()); // and so is the one that runs
+    const auto before = queued_gate.held_by().value();
+    CHECK(before.transform([](const auto& holder) { return holder.cmd; }) == "bin/check");
     auto ran = test.try_take(clock.at()).value();
     CHECK(ran);
     CHECK_FALSE(queued_gate.try_take(clock.at()).value()); // still one gate at a time

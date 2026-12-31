@@ -37,8 +37,9 @@ enum class LeadingSlash : std::uint8_t { file_system, search_root };
 
 // A file glob as a model writes it, as the search under `root` takes it, so a search that would
 // match nothing finds what was meant: `src/**/*.ts` from the cwd while the path already is src
-// (`**/*.ts`), a directory (`src/api` → `src/api/**`), a list (`*.ts,*.tsx` → `{*.ts,*.tsx}`). A
-// leading `!` stays. A glob that has a meaning as it stands is returned as it is.
+// (`**/*.ts`), a directory (`src/api` → `src/api/**`), a list (`*.ts,*.tsx` → `{*.ts,*.tsx}`),
+// segments no path has (`./src//*.ts` → `src/*.ts`), each also in an alternative of a brace group.
+// A leading `!` stays. A glob that has a meaning as it stands is returned as it is.
 [[nodiscard]] std::string meant_glob(std::string_view glob,
                                      const std::filesystem::path& root,
                                      const std::filesystem::path& cwd,

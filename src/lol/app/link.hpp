@@ -127,6 +127,10 @@ public:
                  std::chrono::system_clock::time_point since,
                  std::string_view why) override;
     void on_wait_over(std::string_view provider, bool answered) override;
+    void on_queue(std::string_view agent,
+                  std::string_view command,
+                  const tools::HeavyWait& wait,
+                  bool waits) override;
     void on_restart(std::string_view agent) override;
     void on_notice(std::string_view text) override;
 

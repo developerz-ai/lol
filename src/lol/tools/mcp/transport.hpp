@@ -58,6 +58,10 @@ public:
     // HTTP: forget the session id before a re-initialize. stdio: nothing to forget.
     virtual void reset_session() {}
 
+    // Whether every notification of the server's arrives. Else its tools may be others than the
+    // last list says, and nobody told.
+    [[nodiscard]] virtual bool hears_changes() const { return true; }
+
     // The protocol version initialize negotiated; HTTP sends it on every later request.
     virtual void use_protocol(std::string /*version*/) {}
 

@@ -29,7 +29,8 @@ namespace lol::tools::web {
 
 struct Fetched {
     std::string url;       // as asked
-    std::string final_url; // after redirects and a meta refresh
+    std::string final_url; // after redirects and a meta refresh, without a login
+    std::string login{};   // the `user:password` its server was told, as a URL has it; empty: none
     int status = 0;
     std::string content_type{};
     std::string body{};
@@ -52,6 +53,8 @@ struct FetchLimits {
     std::size_t in_flight = 8;
     std::size_t per_host = 2;
     int max_redirects = 10;
+    // For one page: a stream that never ends (server-sent events, a live log) is not waited for.
+    std::chrono::milliseconds page{120'000};
     // Where the machine's Chrome is: the fallback for a blocked or script-built page (018).
     std::function<std::filesystem::path()> browser = find_browser;
 };

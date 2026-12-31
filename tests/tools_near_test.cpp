@@ -64,6 +64,19 @@ TEST_CASE("near: a glob is taken as the search under its root means it", "[tools
          {"", "*.ts", "api/*.ts", "**/*.{ts,tsx}", "a.ts", "other/x.ts", "/api/*.ts"}) {
         CHECK(meant(same) == same);
     }
+    // Segments that no path has: with them nothing matched, and nothing said why.
+    CHECK(meant("./api/*.ts") == "api/*.ts");
+    CHECK(meant("./src/api/*.ts") == "api/*.ts");
+    CHECK(meant("api//*.ts") == "api/*.ts");
+    CHECK(meant("api/./*.ts") == "api/*.ts");
+    CHECK(meant("lib/../api/*.ts") == "api/*.ts");
+    CHECK(meant("./**/*.ts") == "**/*.ts");
+    CHECK(meant("./") == "**");
+    CHECK(meant("!./api/**") == "!api/**");
+    CHECK(meant("{./api/*.ts,*.md}") == "{api/*.ts,*.md}");
+    CHECK(meant("{src/api,src/other/*.md}") == "{api/**,other/*.md}");
+    CHECK(meant("{a,b/../c}.ts") == "{a.ts,c.ts}");
+    CHECK(meant("*/../a.ts") == "*/../a.ts"); // of any directory: which, only the search knows
     // A leading `/` is the file system's, but in grep the search root's.
     const auto in_grep = [&](std::string_view glob) {
         return meant_glob(glob, root, t.path(), LeadingSlash::search_root);
@@ -73,6 +86,9 @@ TEST_CASE("near: a glob is taken as the search under its root means it", "[tools
     CHECK(meant(root.string()) == root.string() + "/**");
     CHECK(in_grep((root / "api/*.ts").string()) == "/api/*.ts");
     CHECK(in_grep((root / "api").string()) == "/api/**");
+    CHECK(in_grep("./api/*.ts") == "api/*.ts");
+    CHECK(in_grep("./*.ts") == "/*.ts"); // here, where `*.ts` alone is anywhere
+    CHECK(in_grep("{./*.ts,*.md}") == "{/*.ts,*.md}");
     (void)put(t, "src/src/b.ts", "x"); // there is a src in src: that one is meant
     CHECK(meant("src/*.ts") == "src/*.ts");
 }

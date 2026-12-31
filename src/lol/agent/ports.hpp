@@ -22,7 +22,8 @@
 
 namespace lol::tools {
 class Reminders;
-}
+struct HeavyWait;
+} // namespace lol::tools
 
 // The seams the agent layer talks through. Production adapts slice 06's tool registry and
 // executor to them; tests pass in-process fakes (tests/support/agent_fakes.hpp).
@@ -167,6 +168,19 @@ public:
     virtual void forget_reads(std::string_view /*agent*/,
                               std::span<const std::filesystem::path> /*paths*/) {}
 
+    // The words of these calls, by their ids, are gone from `agent`'s history: what they showed or
+    // wrote of a file is no longer seen (contracts § 3, File-state).
+    virtual void forget_shown(std::string_view /*agent*/, std::span<const std::string> /*calls*/) {}
+
+    // What the files of the checkout that `agent` works in hold now, whoever changed them and
+    // however, as a text to hand back later: `since` again when none changed from then on but lol's
+    // own output and notes in tmp/. Empty: nobody can tell. Disk work off the agent's strand; it
+    // throws only when it is cancelled.
+    virtual boost::asio::awaitable<std::string>
+    files_now(std::string_view /*agent*/, std::filesystem::path /*start*/, std::string /*since*/) {
+        co_return std::string{};
+    }
+
     // Where `agent`'s shell is now (`cd` persists between calls); `start` until it has moved.
     [[nodiscard]] virtual std::filesystem::path cwd(std::string_view /*agent*/,
                                                     const std::filesystem::path& start) {
@@ -267,6 +281,13 @@ public:
 
     // It answered again, or (not `answered`) nobody waits for it any more.
     virtual void on_wait_over(std::string_view /*provider*/, bool /*answered*/) {}
+
+    // A command of `agent` waits for a slot of the heavy queue; not `waits`: that is over, as it
+    // runs, or gave up its place.
+    virtual void on_queue(std::string_view /*agent*/,
+                          std::string_view /*command*/,
+                          const tools::HeavyWait& /*wait*/,
+                          bool /*waits*/) {}
 
     // The agent asks for a reply: `model` first, then what stands in for it.
     virtual void on_ask(std::string_view /*agent*/, std::string_view /*model*/) {}

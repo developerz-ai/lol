@@ -522,16 +522,18 @@ test('a flaky test whose file changed since says by which commit; one that is no
   const asked: unknown[] = [];
   const w = world({
     ci: [failed],
-    logs: { '2-1': `${red('ui: it blinks')}${red('ui: it hangs')}` },
+    logs: { '2-1': `${red('ui: it blinks')}${red('ui: it drifts')}${red('ui: it hangs')}` },
     changed: async (f) => {
       asked.push(f);
-      return f.test === 'ui: it blinks' ? 'abc1234' : undefined;
+      if (f.test === 'ui: it blinks') return { what: 'test file', commit: 'abc1234' };
+      return f.test === 'ui: it drifts' ? { what: 'helper', commit: 'def5678' } : undefined;
     },
   });
   await state(w.deps);
   expect(w.text()).toContain(
     '1x ui: it blinks (last: macos, main, 5h ago; test file changed after that run was made: abc1234) → bin/ci',
   );
+  expect(w.text()).toContain('5h ago; helper changed after that run was made: def5678) → bin/ci');
   expect(w.text()).toContain('1x ui: it hangs (last: macos, main, 5h ago) → bin/ci');
   expect(asked).toContainEqual({ test: 'ui: it hangs', commit: failed.head, at: failed.at });
 });

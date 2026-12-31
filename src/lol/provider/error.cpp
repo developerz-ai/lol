@@ -2,6 +2,7 @@
 
 #include "lol/config/scrub.hpp"
 #include "lol/net/https_client.hpp"
+#include "lol/provider/catalog.hpp"
 #include "lol/provider/json_util.hpp"
 
 #include <boost/json/parse.hpp>
@@ -351,8 +352,8 @@ bool passes_by_itself(const Error& error) {
             net::find_header(error.headers, "x-should-retry") == std::string_view{"false"}) {
             return false;
         }
-        if (out_of_credit(error) || over_rate_size(error) || error.status == 501 ||
-            error.status == 505) {
+        if (out_of_credit(error) || over_rate_size(error) || is_context_overflow(error) ||
+            error.status == 501 || error.status == 505) {
             return false;
         }
         return error.status == 408 || error.status == 429 ||

@@ -2,7 +2,7 @@
 // output budget. A file up to 1 MiB is loaded; a bigger one is paged through a mapped view and its
 // cached line index, never copied whole. Images → an Image part; PDFs → text via pdftotext;
 // directories → a capped listing; `diff` → a range's files by churn, or one file's hunks; a missing
-// path → the nearest one that does. Records what it showed for the stale-read guard.
+// path → the nearest one that does. Records which lines it showed for the stale-read guard.
 
 #include "lol/config/scrub.hpp"
 #include "lol/tools/builtin.hpp"
@@ -287,6 +287,11 @@ Page less(Page page, std::size_t bytes) {
     return page;
 }
 
+// Whether a page shows a line of `full` bytes to its end, given its start.
+bool fits(std::string_view head, std::size_t full) {
+    return full <= kMaxLineChars && head.size() >= full;
+}
+
 // One `N: text` line, appended to `out` only when the page has room for it (or it is the first).
 // `head` is the start of a line of `full` bytes (CR already dropped), cut at kMaxLineChars on a
 // character boundary.
@@ -296,7 +301,7 @@ bool append_line(std::string& out,
                  std::int64_t n,
                  std::string_view head,
                  std::size_t full) {
-    const bool whole = full <= kMaxLineChars && head.size() >= full;
+    const bool whole = fits(head, full);
     const auto text =
         whole ? head.substr(0, full)
               : config::first_bytes(head, kMaxLineChars, page.known, /*more=*/head.size() < full);
@@ -388,7 +393,19 @@ public:
             return false;
         }
         ++shown_;
+        if (fits(head, full)) {
+            seen_.lines.add(n, n);
+        } else if (seen_.cut == 0) {
+            seen_.cut = n;
+        }
         return true;
+    }
+
+    // What the agent has seen with this page of a file with `total` lines.
+    [[nodiscard]] ShownLines seen(std::uint64_t total) const {
+        auto out = seen_;
+        out.total = total;
+        return out;
     }
 
     // The line at `at` of a text with these keys. false as above.
@@ -443,8 +460,20 @@ private:
     std::string out_;
     std::int64_t shown_ = 0;
     std::int64_t next_ = 0; // first line not shown, 0 = all shown
+    ShownLines seen_{};
     bool lacks_key_ = false;
 };
+
+// A page of a file, and what the agent then has seen of it.
+struct TextPage {
+    std::string text;
+    ShownLines seen;
+};
+
+TextPage finished(Pager pager, std::uint64_t total) {
+    auto seen = pager.seen(total);
+    return {.text = std::move(pager).finish(total), .seen = std::move(seen)};
+}
 
 std::string_view without_bom(std::string_view text) {
     if (text.starts_with("\xEF\xBB\xBF")) {
@@ -460,12 +489,11 @@ std::int64_t first_line_of(std::int64_t offset, std::uint64_t total) {
 }
 
 // `N: text` for lines [offset, offset+limit) of text in memory.
-std::string numbered(std::string_view text, std::int64_t offset, std::int64_t limit, Page page) {
+TextPage numbered(std::string_view text, std::int64_t offset, std::int64_t limit, Page page) {
     text = without_bom(text);
-    if (offset < 0) {
-        const auto breaks = static_cast<std::uint64_t>(std::ranges::count(text, '\n'));
-        offset = first_line_of(offset, breaks + (text.empty() || text.ends_with('\n') ? 0 : 1));
-    }
+    const auto total = static_cast<std::uint64_t>(std::ranges::count(text, '\n')) +
+                       (text.empty() || text.ends_with('\n') ? 0 : 1);
+    offset = first_line_of(offset, total);
     Pager pager(offset, limit, page);
     Keys keys(text, page.known, shown_at_most(page, limit));
     std::uint64_t line = 0;
@@ -486,23 +514,23 @@ std::string numbered(std::string_view text, std::int64_t offset, std::int64_t li
         }
         pos = end + 1;
     }
-    return std::move(pager).finish(line);
+    return finished(std::move(pager), total);
 }
 
 // The same over a mapped file: a jump to the line's checkpoint in its index, then at most
 // LineIndex::kStride lines scanned to reach it, and only the shown lines' heads copied, and once
 // what is searched for keys around them.
-std::expected<std::string, std::string> numbered(const MappedFile& file,
-                                                 const LineIndex& index,
-                                                 std::int64_t offset,
-                                                 std::int64_t limit,
-                                                 Page page,
-                                                 std::string call = {}) {
+std::expected<TextPage, std::string> numbered(const MappedFile& file,
+                                              const LineIndex& index,
+                                              std::int64_t offset,
+                                              std::int64_t limit,
+                                              Page page,
+                                              std::string call = {}) {
     offset = first_line_of(offset, index.lines);
     Pager pager(offset, limit, page, std::move(call));
     const auto want = static_cast<std::uint64_t>(offset);
     if (want > index.lines) {
-        return std::move(pager).finish(index.lines);
+        return finished(std::move(pager), index.lines);
     }
     Keys keys(file, page.known, shown_at_most(page, limit));
     const auto k =
@@ -567,7 +595,7 @@ std::expected<std::string, std::string> numbered(const MappedFile& file,
         }
         pos = *end + 1;
     }
-    return std::move(pager).finish(index.lines);
+    return finished(std::move(pager), index.lines);
 }
 
 // How many bytes this read may show: the result cap for the model's window, less what other calls
@@ -594,9 +622,9 @@ ToolResult shown(Ctx& ctx,
                  const std::filesystem::path& path,
                  std::uint64_t hash,
                  const std::optional<FileStamp>& stamp,
-                 std::string text) {
-    ctx.agent.files.record(path, hash, stamp, FileOp::read);
-    ToolResult r = ok(std::move(text));
+                 TextPage page) {
+    ctx.agent.files.record_page(path, hash, stamp, page.seen, ctx.call_id);
+    ToolResult r = ok(std::move(page.text));
     r.forget_on_spill.push_back(path);
     return r;
 }
@@ -649,6 +677,7 @@ std::vector<Churn> parse_numstat(std::string_view out) {
 struct MappedPage {
     ToolResult result{};
     std::optional<Digest> seen{}; // a text page was shown: its file's hash and stamp
+    ShownLines lines{};           // then: which
 };
 
 enum class Images : std::uint8_t { no, yes };
@@ -698,8 +727,9 @@ MappedPage page_mapped(const std::filesystem::path& path,
     if (!text) {
         return {.result = fail(text.error())};
     }
-    return {.result = ok(std::move(*text)),
-            .seen = Digest{.hash = (*index)->hash, .stamp = file->stamp()}};
+    return {.result = ok(std::move(text->text)),
+            .seen = Digest{.hash = (*index)->hash, .stamp = file->stamp()},
+            .lines = std::move(text->seen)};
 }
 
 boost::asio::awaitable<ToolResult>
@@ -841,7 +871,12 @@ boost::asio::awaitable<ToolResult> read_mapped(Ctx& ctx,
     if (!done.seen) {
         co_return std::move(done.result);
     }
-    co_return shown(ctx, path, done.seen->hash, done.seen->stamp, std::move(done.result.content));
+    co_return shown(
+        ctx,
+        path,
+        done.seen->hash,
+        done.seen->stamp,
+        TextPage{.text = std::move(done.result.content), .seen = std::move(done.lines)});
 }
 
 boost::asio::awaitable<ToolResult> read_pdf(Ctx& ctx,
@@ -883,8 +918,8 @@ boost::asio::awaitable<ToolResult> read_pdf(Ctx& ctx,
             size,
             path.string()));
     }
-    auto shown_text =
-        std::format("PDF {} as text:\n{}", path.string(), numbered(text->out, offset, limit, page));
+    auto shown_text = std::format(
+        "PDF {} as text:\n{}", path.string(), numbered(text->out, offset, limit, page).text);
     if (text->truncated) {
         shown_text += std::format("\n[the extracted text was cut at {} bytes: later pages are not "
                                   "available here; run `pdftotext -f N -l M {} -` through bash for "

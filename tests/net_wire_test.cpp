@@ -742,14 +742,19 @@ TEST_CASE("wire: an Esc at any step of a request is Code::cancelled, never an ex
             });
     }
     SECTION("over TLS through a proxy") {
-        const FakeServer server(plain, &ca);
+        const auto elsewhere = TestCa::generate("DNS:api.example.com"); // here none is asked
+        const TempDir its;
+        const auto its_ca = elsewhere.write_ca(its.path());
+        const FakeServer server(plain, &elsewhere);
         const FakeProxy proxy;
         cancel_everywhere(
             [&] {
                 return HttpsClient({.proxy = {.https = proxy.url(), .http = {}, .no_proxy = {}},
-                                    .ca_file = ca_file});
+                                    .ca_file = its_ca});
             },
-            [&](HttpsClient& client) { return client.request({.url = server.url()}); });
+            [&](HttpsClient& client) {
+                return client.request({.url = server.url("/", "api.example.com")});
+            });
     }
     SECTION("a pre-warm") {
         const FakeServer server(plain, &ca);

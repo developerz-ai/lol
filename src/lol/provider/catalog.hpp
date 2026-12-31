@@ -56,7 +56,9 @@ struct Pricing {
 struct ModelInfo {
     std::string id{}; // exactly as the provider lists it
     std::string name{};
-    std::int64_t context = 0;    // 0 = unknown
+    std::int64_t context = 0; // 0 = unknown
+    // When the provider's own list said that `context`, in unix seconds; 0: models.dev did.
+    std::int64_t context_at = 0;
     std::int64_t max_output = 0; // 0 = unknown
     std::optional<Pricing> pricing{};
     bool price_varies = false; // listed at -1 (OpenRouter's routers): who answers sets the price
@@ -88,6 +90,17 @@ struct ModelInfo {
     std::optional<Dialect> dialect{};
 
     bool operator==(const ModelInfo&) const = default;
+};
+
+// The window an overflow named, and when. The server may be started anew with another one, and the
+// account may move to another tier.
+struct LearnedWindow {
+    std::int64_t tokens = 0;
+    SystemTime at{};
+
+    // For kLearnedLife, unless the server's own list has named one since. `listed`: nullptr when no
+    // list has the model.
+    [[nodiscard]] bool holds(const ModelInfo* listed, SystemTime now) const;
 };
 
 // models.dev, reduced to what lol reads, keyed "<models.dev provider id>/<model id>" exactly
@@ -142,9 +155,9 @@ void apply_gateway_catalog(std::string_view body, std::vector<ModelInfo>& models
 // not the model's window: it bounds this process and is never stored.
 [[nodiscard]] std::optional<std::int64_t> rate_size_from_error(const Error& error);
 
-// The request did not fit the model's window: a 400 or 413 (or the same in-stream) that states the
-// limit, or says so without a number (then the known window stands), or over_rate_size(), whose
-// limit is what the key can send at once. Compaction is the cure.
+// The request did not fit the model's window: a 400, 413, 422 or 500 (or the same in-stream) that
+// states the limit, or says so without a number (then the known window stands), or
+// over_rate_size(), whose limit is what the key can send at once. Compaction is the cure, no wait.
 [[nodiscard]] bool is_context_overflow(const Error& error);
 
 [[nodiscard]] boost::json::value to_json(const ModelInfo& model);
@@ -212,8 +225,11 @@ public:
     [[nodiscard]] std::optional<RunPrice> run_price(std::string_view provider,
                                                     std::string_view model) const;
 
-    // Records a context-overflow limit for one model; it outlives the cached list.
+    // Records a context-overflow limit for one model; it outlives the cached list, for as long as
+    // it holds (LearnedWindow::holds).
     void learn_context(const Endpoint& endpoint, std::string_view model, std::int64_t context);
+    // The model answered a prompt of so many tokens: a learned window below that is none any more.
+    void note_prompt(const Endpoint& endpoint, std::string_view model, std::int64_t tokens);
 
     // From the last models() result of that provider: the exact id, else the one entry with the
     // same priced_id() (a dialect prefix on either side); nothing when that is ambiguous. An id
@@ -257,19 +273,29 @@ private:
     // Without the unlisted model when it is known absent.
     [[nodiscard]] SystemTime relisted_at(const Endpoint& endpoint) const;
     [[nodiscard]] Missed take_missed(std::string_view provider);
-    void apply_learned(const Endpoint& endpoint, std::vector<ModelInfo>& models) const;
+    using LearnedWindows = std::map<std::string, LearnedWindow, std::less<>>; // by model id
+    [[nodiscard]] LearnedWindows stored_windows(const Endpoint& endpoint) const;
+    void store_windows(const Endpoint& endpoint, const LearnedWindows& windows);
+    // The id the last list of that provider has `model` under, else `model`. Requires mutex_.
+    [[nodiscard]] std::string id_of(std::string_view provider, std::string_view model) const;
+    // The window that was learned in place of the listed one, while it holds. Requires mutex_.
+    void apply_learned(std::string_view provider, ModelInfo& model) const;
     // The provider's list, and for a gateway (a list that says `billing_class`) its own catalog.
     [[nodiscard]] boost::asio::awaitable<std::expected<std::vector<ModelInfo>, Error>>
     fetch_list(const Endpoint& endpoint);
     [[nodiscard]] boost::asio::awaitable<std::expected<std::vector<ModelInfo>, Error>>
     fetch_pages(const Endpoint& endpoint);
-    void remember(std::string_view provider, Stamped<std::vector<ModelInfo>> list);
+    // For find(), as the sources said it; `models` with the learned windows.
+    void remember(const Endpoint& endpoint,
+                  Stamped<std::vector<ModelInfo>> list,
+                  std::vector<ModelInfo>* models = nullptr);
 
     Transport& transport_;
     KvCache& cache_;
     const Clock& clock_;
     mutable std::mutex mutex_;
     std::map<std::string, Stamped<std::vector<ModelInfo>>, std::less<>> known_{};
+    std::map<std::string, LearnedWindows, std::less<>> windows_{}; // by provider
     // {provider, model} → its price when this run first used it.
     mutable std::map<std::pair<std::string, std::string>, Pricing> started_{};
     mutable std::map<std::string, Missed, std::less<>> missed_{}; // by provider

@@ -82,6 +82,9 @@ struct Request {
     // The agent waited past 5 minutes between two calls once: cache marks last an hour (2x a write,
     // against rewriting all after each gap). The router sets it.
     bool cache_hour = false;
+    // How many times as long as usual its server may hold the line and send nothing but keep-alives
+    // (Error::silent). The router sets it per target.
+    int patience = 1;
 };
 
 } // namespace lol::provider

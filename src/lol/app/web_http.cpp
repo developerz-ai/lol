@@ -94,7 +94,8 @@ NetWebHttp::request(tools::web::HttpRequest request) {
                      .headers = {},
                      .body = std::move(request.body),
                      .idle_timeout = request.idle_timeout,
-                     .follow_redirects = request.follow_redirects};
+                     .follow_redirects = request.follow_redirects,
+                     .close_ends_body = pages_};
     out.headers.reserve(request.headers.size());
     for (auto& [name, value] : request.headers) {
         out.headers.push_back(net::Header{.name = std::move(name), .value = std::move(value)});

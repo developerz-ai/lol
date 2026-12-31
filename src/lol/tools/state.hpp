@@ -23,6 +23,7 @@
 #include <stop_token>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace lol::tools {
@@ -84,6 +85,28 @@ private:
 
 enum class FileOp : std::uint8_t { read, write };
 
+// Lines of a file, from 1, as ranges in order that neither touch nor overlap.
+class LineSet {
+public:
+    void add(std::int64_t first, std::int64_t last);
+    // The first line that is not in it.
+    [[nodiscard]] std::int64_t first_missing() const;
+
+    [[nodiscard]] std::span<const std::pair<std::int64_t, std::int64_t>> ranges() const {
+        return ranges_;
+    }
+
+private:
+    std::vector<std::pair<std::int64_t, std::int64_t>> ranges_;
+};
+
+// What a page showed of a file.
+struct ShownLines {
+    LineSet lines{};         // each to its end
+    std::int64_t cut = 0;    // the first one that is longer than a page shows of a line; 0: none
+    std::uint64_t total = 0; // how many the file has
+};
+
 // abs path → what this agent last saw (contracts § 3 file-state contract): the content hash, the
 // stamp stat gave then, and whether a change on disk was already reported. An LRU: a record moves
 // a path to the front, and past kMaxEntries the least recently recorded goes, which only makes that
@@ -96,9 +119,12 @@ public:
     struct Seen {
         std::uint64_t hash = 0;
         FileOp op = FileOp::read;
-        // The agent read these bytes, or wrote all of them. False once it edited a file it never
-        // read, or one that had changed since: more edits are safe, replacing the file is not.
+        // The agent was shown every line of these bytes, or wrote all of them. False after a part
+        // of them, and once it edited a file it had not read so, or one that had changed since:
+        // edits are safe, replacing the file is not.
         bool whole = true;
+        std::int64_t unseen = 1; // not whole: the first line it was not shown to its end
+        std::int64_t cut = 0;    // not whole: ShownLines::cut, which no page shows
     };
 
     static constexpr std::size_t kMaxEntries = 16384;
@@ -111,9 +137,31 @@ public:
                 std::uint64_t hash,
                 const std::optional<FileStamp>& stamp,
                 FileOp op,
-                bool whole = true);
+                std::string_view call = {});
+    // A page of a file with this hash was shown. Pages of the same bytes add up: once they have
+    // every line, the file is read whole.
+    void record_page(const std::filesystem::path& path,
+                     std::uint64_t hash,
+                     const std::optional<FileStamp>& stamp,
+                     const ShownLines& page,
+                     std::string_view call);
+    // An edit made these bytes. `whole`: what it changed had been seen whole, and so is this: by
+    // the calls that showed that, and this one.
+    void record_edit(const std::filesystem::path& path,
+                     std::uint64_t hash,
+                     const std::optional<FileStamp>& stamp,
+                     bool whole,
+                     std::string_view call);
     // The path is no longer "read" (a read whose page was never shown).
     void forget(const std::filesystem::path& path);
+    // The words of these calls (Ctx::call_id) are gone from the history: elided, or a summary
+    // stands for them. A file seen by one of them stays read, for an edit and for what changes on
+    // disk, but none of its lines counts as seen, also where the agent wrote it.
+    void forget_shown(std::span<const std::string> calls);
+    // The last call on this file was a write, refused with the text it would have discarded. That
+    // counts as seen for one forget_shown() longer: in a small window the two can make a summary
+    // due by themselves, and the same write would be refused for ever.
+    void outlive_once(const std::filesystem::path& path);
     [[nodiscard]] bool seen(const std::filesystem::path& path) const;
     [[nodiscard]] std::optional<Seen> seen_as(const std::filesystem::path& path) const;
 
@@ -162,13 +210,20 @@ public:
     [[nodiscard]] std::vector<Change> changed_on_disk();
 
 private:
+    // Does what was seen outlive its call (outlive_once)?
+    enum class Outlives : std::uint8_t { no, once, did }; // did: the next forget_shown() takes it
+
     struct Entry {
         std::uint64_t hash = 0;
         FileOp op = FileOp::read;
         std::optional<FileStamp> stamp{}; // as last seen on disk (by the record or a check)
         std::int64_t stamped_at = 0;      // when, for racy()
         bool whole = true;                // Seen::whole
-        bool reported = false;            // the change to reported_hash (or the delete) was said
+        LineSet shown{};                  // not whole: the lines of the pages so far
+        std::int64_t cut = 0;             // Seen::cut
+        std::vector<std::string> calls{}; // whose words all of that is in, the newest last
+        Outlives outlives = Outlives::no;
+        bool reported = false; // the change to reported_hash (or the delete) was said
         std::uint64_t reported_hash = 0;
     };
 
@@ -238,12 +293,18 @@ void note_writer(const std::filesystem::path& path, std::string_view agent, cons
 [[nodiscard]] std::optional<std::string> writer_of(const std::filesystem::path& path,
                                                    const FileStamp& now);
 
-// A write this agent made, recorded on its strand: its file state now holds the new bytes, and
-// other agents that see the change are told this agent made it. `whole`: FileState::Seen::whole.
+// A write this agent made in `call`, recorded on its strand: its file state now holds the new
+// bytes, and other agents that see the change are told this agent made it.
 void record_write(AgentState& agent,
                   const std::filesystem::path& path,
                   const Written& written,
-                  bool whole = true);
+                  std::string_view call);
+// The same for an edit. `whole` as in FileState::record_edit().
+void record_edit(AgentState& agent,
+                 const std::filesystem::path& path,
+                 const Written& written,
+                 bool whole,
+                 std::string_view call);
 
 // XXH64 (seed 0), streamed: content identity for the stale-read guard, the line index and stable
 // ids. Word-at-a-time, about 20 times the byte-wise FNV it replaced, with no dependency.

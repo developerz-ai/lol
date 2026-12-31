@@ -10,10 +10,15 @@
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>
 
+#include <chrono>
+#include <cstddef>
+#include <cstdint>
 #include <format>
 #include <functional>
 #include <span>
 #include <string>
+#include <string_view>
+#include <utility>
 #include <vector>
 
 using namespace lol::provider;
@@ -586,6 +591,387 @@ TEST_CASE("stream: an in-stream error type maps onto the status the router decid
     CHECK(transport.requests.size() == 1);
     // The provider's own words reach the user, not just "error event in stream".
     CHECK_FALSE(describe(r.error()).ends_with("error event in stream"));
+}
+
+TEST_CASE("stream: an error is heard in whatever shape a server says it", "[provider][stream]") {
+    // Failure first: each of these was passed over, and "stream ended before the model stopped" was
+    // asked again and again, though the server had said why it stopped.
+    struct Case {
+        const char* who;
+        Dialect dialect;
+        std::string body;
+        int status;
+        bool retryable;
+        const char* said;
+    };
+
+    const auto c = GENERATE(
+        // lmstudio-ai/lmstudio-bug-tracker#237 and the reports of 2026 after it: too long, so no
+        // wait helps (is_context_overflow), whatever the status.
+        Case{
+            "LM Studio",
+            Dialect::openai_chat,
+            "event: error\n"
+            R"(data: {"error":{"message":"The number of tokens to keep from the initial prompt is greater than the context length. Try to load the model with a larger context length, or provide a shorter input","type":"internal_error","param":null,"code":"unknown"}})"
+            "\n\n",
+            500,
+            false,
+            "greater than the context length"},
+        Case{
+            "LM Studio, a string",
+            Dialect::openai_chat,
+            R"(data: {"error":"The number of tokens to keep from the initial prompt is greater than the context length."})"
+            "\n\n",
+            500,
+            false,
+            "greater than the context length"},
+        // text-generation-inference, router/src/server.rs and infer/mod.rs (error_type).
+        Case{
+            "TGI",
+            Dialect::openai_chat,
+            R"(data: {"error":"Request failed during generation: CUDA out of memory","error_type":"generation"})"
+            "\n\n",
+            500,
+            true,
+            "CUDA out of memory"},
+        Case{"TGI, overloaded",
+             Dialect::openai_chat,
+             R"(data: {"error":"Model is overloaded","error_type":"overloaded"})"
+             "\n\n",
+             529,
+             true,
+             "Model is overloaded"},
+        Case{
+            "TGI, a wrong request",
+            Dialect::openai_chat,
+            R"(data: {"error":"Input validation error: `temperature` must be strictly positive","error_type":"validation"})"
+            "\n\n",
+            400,
+            false,
+            "strictly positive"},
+        // sglang, entrypoints/openai/serving_base.py: ErrorResponse(object="error"); older vLLM.
+        Case{
+            "SGLang",
+            Dialect::openai_chat,
+            R"(data: {"object":"error","message":"The engine died.","type":"InternalServerError","param":null,"code":500})"
+            "\n\n",
+            500,
+            true,
+            "The engine died."},
+        // litellm/proxy/_types.py: ProxyException.code is a string.
+        Case{
+            "LiteLLM",
+            Dialect::openai_chat,
+            R"(data: {"error":{"message":"litellm.ServiceUnavailableError: upstream","type":"None","param":"None","code":"503"}})"
+            "\n\n",
+            503,
+            true,
+            "ServiceUnavailableError"},
+        Case{"in plain text",
+             Dialect::openai_chat,
+             "event: error\ndata: upstream connect error\n\n",
+             500,
+             true,
+             "upstream connect error"},
+        Case{"without a type",
+             Dialect::anthropic,
+             "event: error\ndata: {\"message\":\"the upstream is gone\"}\n\n",
+             500,
+             true,
+             "the upstream is gone"},
+        Case{"OpenAI's shape in Anthropic's format",
+             Dialect::anthropic,
+             R"(data: {"error":{"message":"slow down","type":"rate_limit_error"}})"
+             "\n\n",
+             429,
+             true,
+             "slow down"},
+        Case{"Chat's shape in Responses' format",
+             Dialect::openai_responses,
+             R"(data: {"error":{"message":"no credit","code":402}})"
+             "\n\n",
+             402,
+             false,
+             "no credit"});
+    CAPTURE(c.who);
+    FakeTransport transport;
+    transport.push(response(200, c.body, {{"content-type", "text/event-stream"}}));
+    auto endpoint = chat_endpoint();
+    endpoint.dialect = c.dialect;
+    Provider p(endpoint, {.transport = transport});
+    RecordingSink sink;
+    const auto r = run(p.stream(hello(), sink));
+    REQUIRE_FALSE(r.has_value());
+    CHECK(r.error().kind == ErrorKind::stream);
+    CHECK(r.error().status == c.status);
+    CHECK(is_retryable(r.error()) == c.retryable);
+    INFO(describe(r.error()));
+    CHECK(describe(r.error()).contains(c.said));
+}
+
+TEST_CASE("stream: a chunk that says there is no error is none", "[provider][stream]") {
+    FakeTransport transport;
+    transport.push(response(
+        200,
+        R"(data: {"error":null,"object":"chat.completion.chunk","choices":[{"index":0,"delta":{"content":"Hi"}}]})"
+        "\n\n"
+        R"(data: {"error":"","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]})"
+        "\n\ndata: [DONE]\n\n",
+        {{"content-type", "text/event-stream"}}));
+    Provider p(chat_endpoint(), {.transport = transport});
+    RecordingSink sink;
+    const auto r = run(p.stream(hello(), sink));
+    REQUIRE(r.has_value());
+    CHECK(text_of(*r) == "Hi");
+}
+
+TEST_CASE("stream: a character cut in two between events is whole again", "[provider][stream]") {
+    // Failure first: "malformed stream event", and the reply was lost.
+    struct Case {
+        const char* who;
+        std::vector<std::string> pieces; // as they stand in the JSON
+        std::string text;
+    };
+
+    const std::string pizza = "\xF0\x9F\x8D\x95";
+    const std::vector<Case> cases{
+        {.who = "cut", .pieces = {R"(a \ud83c)", R"(\udf55 b)"}, .text = "a " + pizza + " b"},
+        {.who = "alone in its event",
+         .pieces = {R"(a)", R"(\uD83C)", R"(\uDF55)"},
+         .text = "a" + pizza},
+        {.who = "cut twice in a row",
+         .pieces = {R"(\ud83c)", R"(\udf55\ud83c)", R"(\udf55)"},
+         .text = pizza + pizza},
+        {.who = "whole", .pieces = {R"(\ud83c\udf55)", R"(!)"}, .text = pizza + "!"},
+        {.who = "a first half alone", .pieces = {R"(a\ud83c)", R"(b)"}, .text = "ab"},
+        {.who = "a second half alone",
+         .pieces = {R"(a\udf55)", R"(b)"},
+         .text = "a\xEF\xBF\xBD"
+                 "b"},
+        {.who = "only written so",
+         .pieces = {R"(C:\\ud83c)", R"(\\\ud83c)", R"(\udf55)"},
+         .text = "C:\\ud83c\\" + pizza},
+    };
+    const auto chunk = [](std::string_view delta) {
+        return std::format("data: {{\"choices\":[{{\"index\":0,\"delta\":{}}}]}}\n\n", delta);
+    };
+    const std::string end =
+        "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n"
+        "data: [DONE]\n\n";
+    for (const auto& c : cases) {
+        CAPTURE(c.who);
+        std::string text;
+        std::string args = chunk(
+            R"({"tool_calls":[{"index":0,"id":"a","function":{"name":"write","arguments":"{\"text\":\""}}]})");
+        for (const auto& piece : c.pieces) {
+            text += chunk(std::format(R"({{"content":"{}"}})", piece));
+            args += chunk(std::format(
+                R"({{"tool_calls":[{{"index":0,"function":{{"arguments":"{}"}}}}]}})", piece));
+        }
+        args += chunk(R"({"tool_calls":[{"index":0,"function":{"arguments":"\"}"}}]})");
+        FakeTransport transport;
+        transport.push(response(200, text + end, {{"content-type", "text/event-stream"}}));
+        transport.push(response(200, args + end, {{"content-type", "text/event-stream"}}));
+        Provider p(chat_endpoint(), {.transport = transport});
+        RecordingSink sink;
+        const auto said = run(p.stream(hello(), sink));
+        REQUIRE(said.has_value());
+        CHECK(text_of(*said) == c.text);
+        const auto called = run(p.stream(hello(), sink));
+        REQUIRE(called.has_value());
+        if (std::string_view{c.who} != "only written so") { // an escape of the arguments' own then
+            const auto& call = std::get<ToolCall>(called->parts.at(0));
+            CHECK(call.raw_args.empty());
+            CHECK(call.args.at("text").as_string() == c.text);
+        }
+    }
+}
+
+namespace {
+
+// Sends its pieces with time between them, and nothing after the last.
+class Drip final : public Transport {
+public:
+    struct Piece {
+        std::chrono::seconds after;
+        std::string bytes;
+    };
+
+    Drip(FakeClock& clock, std::vector<Piece> pieces) : clock_(clock), pieces_(std::move(pieces)) {}
+
+    boost::asio::awaitable<std::expected<lol::net::Response, lol::net::Error>>
+    request(lol::net::Request /*request*/) override {
+        co_return std::unexpected(net_error(lol::net::Code::connect, "unused"));
+    }
+
+    boost::asio::awaitable<std::expected<lol::net::Response, lol::net::Error>>
+    stream(lol::net::Request /*request*/, lol::net::OnChunk on_chunk) override {
+        for (const auto& piece : pieces_) {
+            clock_.advance(piece.after);
+            ++sent;
+            if (on_chunk(std::span<const char>(piece.bytes)) != lol::net::Next::more) {
+                break;
+            }
+        }
+        co_return response(200, "", {{"content-type", "text/event-stream"}});
+    }
+
+    std::size_t sent = 0;
+
+private:
+    FakeClock& clock_;
+    std::vector<Piece> pieces_;
+};
+
+// `bytes` every 15 s for so long.
+void hold(std::vector<Drip::Piece>& pieces, std::chrono::seconds time, std::string_view bytes) {
+    constexpr std::chrono::seconds kGap{15};
+    pieces.insert(pieces.end(),
+                  static_cast<std::size_t>(time / kGap),
+                  {.after = kGap, .bytes = std::string{bytes}});
+}
+
+constexpr std::string_view kComment = ": keep-alive\n\n";
+constexpr std::string_view kPing = "event: ping\ndata: {\"type\":\"ping\"}\n\n";
+constexpr std::chrono::hours kDay{24};
+
+} // namespace
+
+TEST_CASE("stream: a server that only holds the line open is given up like a lost connection",
+          "[provider][stream]") {
+    // Failure first: bytes kept coming, so no idle limit ended it and the run stood still for good.
+    const auto dialect =
+        GENERATE(Dialect::anthropic, Dialect::openai_chat, Dialect::openai_responses);
+    const bool spoke = GENERATE(false, true);
+    CAPTURE(to_string(dialect), spoke);
+    std::vector<Drip::Piece> pieces;
+    if (spoke) {
+        pieces.push_back(
+            {.after = std::chrono::seconds{1},
+             .bytes =
+                 dialect == Dialect::anthropic
+                     ? R"(data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":"Hi"}})"
+                 : dialect == Dialect::openai_chat
+                     ? R"(data: {"choices":[{"index":0,"delta":{"content":"Hi"}}]})"
+                     : R"(data: {"type":"response.output_text.delta","delta":"Hi"})"});
+        pieces.back().bytes += "\n\n";
+    }
+    hold(pieces, kDay, dialect == Dialect::anthropic ? kPing : kComment);
+    FakeClock clock;
+    Drip transport(clock, std::move(pieces));
+    auto endpoint = chat_endpoint();
+    endpoint.dialect = dialect;
+    Provider p(endpoint, {.transport = transport, .clock = &clock});
+    RecordingSink sink;
+    const auto r = run(p.stream(hello(), sink));
+    REQUIRE_FALSE(r.has_value());
+    CHECK(transport.sent * 15 >= 600);
+    CHECK(transport.sent * 15 <= 660);
+    CHECK(r.error().kind == ErrorKind::transport);
+    CHECK(r.error().output_started == spoke);
+    CHECK(is_retryable(r.error()) == !spoke);
+    CHECK(can_fail_over(r.error()) == !spoke);
+    CHECK(is_cut_off(r.error()) == spoke);
+    CHECK(in_brief(r.error()) == "nothing but keep-alives for 10 min");
+    CHECK(r.error().at_most != Usage{}); // it may have thought all the while: billed
+}
+
+TEST_CASE("stream: a long silent thought is waited for", "[provider][stream]") {
+    constexpr std::string_view kStart =
+        R"(data: {"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"","signature":""}})"
+        "\n\n";
+    constexpr std::string_view kEmpty = // what the API sends while it does not show the thinking
+        R"(data: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":""}})"
+        "\n\n";
+    const auto answer = fixture("anthropic/text.sse").body;
+
+    struct Case {
+        const char* who;
+        std::int64_t max_tokens;
+        std::chrono::seconds time;
+        std::string_view bytes;
+        bool waits;
+    };
+
+    const auto c = GENERATE_REF(
+        Case{"pings, under the least", 16384, std::chrono::minutes{9}, kPing, true},
+        // 128k tokens at the 115 a second that were measured are 19 minutes, at 30 a second 71.
+        Case{"pings, a reply of 128k tokens", 128'000, std::chrono::minutes{70}, kPing, true},
+        Case{"pings, longer than that takes", 128'000, std::chrono::minutes{73}, kPing, false},
+        Case{"empty pieces of thinking", 16384, std::chrono::hours{3}, kEmpty, true});
+    CAPTURE(c.who);
+    std::vector<Drip::Piece> pieces{
+        {.after = std::chrono::minutes{9}, .bytes = std::string{kStart}}};
+    hold(pieces, c.time, c.bytes);
+    pieces.push_back({.after = std::chrono::seconds{15}, .bytes = answer});
+    FakeClock clock;
+    Drip transport(clock, std::move(pieces));
+    auto endpoint = chat_endpoint();
+    endpoint.dialect = Dialect::anthropic;
+    Provider p(endpoint, {.transport = transport, .clock = &clock});
+    auto request = hello();
+    request.max_tokens = c.max_tokens;
+    RecordingSink sink;
+    const auto r = run(p.stream(request, sink));
+    CHECK(r.has_value() == c.waits);
+    if (r) {
+        CHECK(text_of(*r) == "Hello from lol.");
+    }
+}
+
+TEST_CASE("stream: how long a silence is waited out is a multiple that the request names",
+          "[provider][stream]") {
+    // Else a thought that takes longer than lol waits is billed again and again, and never heard.
+    std::vector<Drip::Piece> pieces;
+    hold(pieces, std::chrono::minutes{15}, kPing);
+    pieces.push_back(
+        {.after = std::chrono::seconds{15}, .bytes = fixture("anthropic/text.sse").body});
+    FakeClock clock;
+    Drip transport(clock, std::move(pieces));
+    auto endpoint = chat_endpoint();
+    endpoint.dialect = Dialect::anthropic;
+    Provider p(endpoint, {.transport = transport, .clock = &clock});
+    RecordingSink sink;
+    auto request = hello();
+    // The same each time: what the calls of other agents met is no reason to wait longer.
+    for (int agent = 0; agent < 4; ++agent) {
+        const auto r = run(p.stream(request, sink));
+        REQUIRE_FALSE(r.has_value());
+        CHECK(r.error().silent == std::chrono::minutes{10});
+    }
+    request.patience = 2;
+    CHECK(run(p.stream(request, sink)).has_value());
+}
+
+TEST_CASE("stream: a clock that jumps is no silence", "[provider][stream]") {
+    // The lid was shut for a night in the middle of a thought, and the connection lived.
+    std::vector<Drip::Piece> pieces{
+        {.after = std::chrono::seconds{1}, .bytes = std::string{kPing}},
+        {.after = kDay, .bytes = std::string{kPing}},
+        {.after = std::chrono::seconds{15}, .bytes = fixture("anthropic/text.sse").body}};
+    FakeClock clock;
+    Drip transport(clock, std::move(pieces));
+    auto endpoint = chat_endpoint();
+    endpoint.dialect = Dialect::anthropic;
+    Provider p(endpoint, {.transport = transport, .clock = &clock});
+    RecordingSink sink;
+    CHECK(run(p.stream(hello(), sink)).has_value());
+}
+
+TEST_CASE("stream: a reply that is whole is kept when its server then only holds the line open",
+          "[provider][stream]") {
+    auto body = fixture("openrouter/text.sse").body;
+    body.resize(body.find("data: [DONE]"));
+    std::vector<Drip::Piece> pieces{{.after = std::chrono::seconds{1}, .bytes = body}};
+    hold(pieces, kDay, kComment);
+    FakeClock clock;
+    Drip transport(clock, std::move(pieces));
+    Provider p(chat_endpoint(), {.transport = transport, .clock = &clock});
+    RecordingSink sink;
+    const auto r = run(p.stream(hello(), sink));
+    REQUIRE(r.has_value());
+    CHECK(text_of(*r) == "Hello from lol.");
+    CHECK(transport.sent < 60);
 }
 
 TEST_CASE("stream: a reply that would not end is ended, as at max_tokens", "[provider][stream]") {

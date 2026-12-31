@@ -81,8 +81,10 @@ public:
     // nullopt = still waiting: the caller parks on a 2 s timer and tries again.
     [[nodiscard]] Result<std::optional<Slot>> try_take(TimePoint now);
 
-    // How many tickets wait ahead of this one (for "heavy: waiting, 2 ahead").
+    // For whoever is told that it waits: how many tickets of its pool wait ahead of this one, and
+    // who holds a slot there the longest. nullopt: nobody does by now.
     [[nodiscard]] Result<int> ahead();
+    [[nodiscard]] Result<std::optional<Holder>> held_by();
 
 private:
     Ticket(Db& db, std::int64_t id, int slots, Request request);

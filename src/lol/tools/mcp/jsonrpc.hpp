@@ -80,8 +80,16 @@ struct BadReply {
 
 [[nodiscard]] std::optional<BadReply> bad_reply(const boost::json::value& v);
 
-// Integer request ids only (lol sends integers); nullopt for anything else.
+// The integer lol sent as a request's id, also where a server gives it back as `"1"` or `1.0`;
+// nullopt for anything else.
 [[nodiscard]] std::optional<std::int64_t> id_of(const boost::json::value& id);
+
+// What a call that got no answer adds when one came with an id of no request, the newest being
+// `last`; else empty. A text is the server's own and not repeated: it may hold a credential.
+[[nodiscard]] std::string strange_answer(const boost::json::value& id, std::int64_t last);
+
+// lol's answer to a request of the server's: a ping is answered, and lol offers nothing else.
+[[nodiscard]] boost::json::object reply_to(const Incoming& request);
 
 // Splits a byte stream into lines. A line longer than the cap fails the stream for good.
 class LineFramer {

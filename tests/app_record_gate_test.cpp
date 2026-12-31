@@ -61,6 +61,17 @@ public:
                       std::span<const std::filesystem::path> paths) override {
         forgotten.assign(paths.begin(), paths.end());
     }
+
+    std::vector<std::string> gone;
+
+    void forget_shown(std::string_view /*agent*/, std::span<const std::string> ids) override {
+        gone.assign(ids.begin(), ids.end());
+    }
+
+    asio::awaitable<std::string>
+    files_now(std::string_view /*agent*/, std::filesystem::path start, std::string since) override {
+        co_return since + " files of " + start.string();
+    }
 };
 
 asio::awaitable<void> pause(std::chrono::milliseconds time) {
@@ -176,6 +187,21 @@ TEST_CASE("record gate: what only looks waits for nothing", "[app]") {
         INFO(name);
         CHECK_FALSE(lol::app::only_looks(name));
     }
+}
+
+TEST_CASE("record gate: what left the history, and what the files hold, pass it by", "[app]") {
+    Tools tools;
+    asio::io_context io;
+    int records = 0;
+    RecordGate gate(tools, io.get_executor(), [&] { return count_record(&records); });
+    const std::vector<std::string> gone{"r1", "b1#2"};
+    gate.forget_shown("main", gone);
+    CHECK(tools.gone == gone);
+    const std::filesystem::path root{"/repo"};
+    auto files = asio::co_spawn(io, gate.files_now("main", root, "the"), asio::use_future);
+    io.run();
+    CHECK(files.get() == "the files of /repo");
+    CHECK(records == 0); // nobody works yet: nothing to record
 }
 
 TEST_CASE("record gate: each step and each spilled read reach the tools behind it", "[app]") {

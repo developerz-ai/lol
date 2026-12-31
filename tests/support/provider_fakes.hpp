@@ -206,6 +206,52 @@ private:
     SystemTime now_;
 };
 
+// What a gateway that lost its upstream sends: a comment every 15 s and nothing else, until whoever
+// reads it hangs up. How long that took; a day is the most.
+inline std::chrono::minutes hold_the_line(FakeClock& clock, const net::OnChunk& on_chunk) {
+    constexpr std::string_view kComment = ": keep-alive\n\n";
+    const auto began = clock.now();
+    do {
+        clock.advance(std::chrono::seconds{15});
+    } while (clock.now() - began < std::chrono::hours{24} &&
+             on_chunk(std::span<const char>(kComment)) == net::Next::more);
+    return std::chrono::duration_cast<std::chrono::minutes>(clock.now() - began);
+}
+
+// Such a gateway, for its next `silent` calls; to those after them it answers.
+class SilentTransport final : public Transport {
+public:
+    explicit SilentTransport(FakeClock& clock) : clock_(clock) {}
+
+    std::size_t silent = std::numeric_limits<std::size_t>::max();
+    std::string before{};                   // what comes ahead of the silence
+    std::vector<std::chrono::minutes> held; // how long lol listened to each of them
+    std::size_t answered = 0;
+
+    boost::asio::awaitable<std::expected<net::Response, net::Error>>
+    request(net::Request /*request*/) override {
+        co_return std::unexpected(net_error(net::Code::connect, "unused"));
+    }
+
+    boost::asio::awaitable<std::expected<net::Response, net::Error>>
+    stream(net::Request /*request*/, net::OnChunk on_chunk) override {
+        if (silent > 0) {
+            --silent;
+            if (!before.empty()) {
+                (void)on_chunk(std::span<const char>(before));
+            }
+            held.push_back(hold_the_line(clock_, on_chunk));
+        } else {
+            ++answered;
+            (void)on_chunk(std::span<const char>(fixture("openrouter/text.sse").body));
+        }
+        co_return response(200, "", {{"content-type", "text/event-stream"}});
+    }
+
+private:
+    FakeClock& clock_;
+};
+
 class MemoryKv final : public KvCache {
 public:
     std::map<std::string, std::string, std::less<>> values;

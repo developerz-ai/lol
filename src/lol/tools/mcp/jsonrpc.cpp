@@ -5,9 +5,11 @@
 #include <boost/json/error.hpp>
 #include <boost/json/parse.hpp>
 #include <boost/json/parse_options.hpp>
+#include <boost/json/serialize.hpp>
 
 #include <algorithm>
 #include <charconv>
+#include <cmath>
 #include <format>
 #include <system_error>
 #include <utility>
@@ -70,7 +72,7 @@ std::optional<std::int64_t> id_of_deep(std::string_view message) {
                 continue;
             }
             auto value = message.substr(i + 1);
-            value.remove_prefix(std::min(value.find_first_not_of(" \t:"), value.size()));
+            value.remove_prefix(std::min(value.find_first_not_of(" \t:\""), value.size()));
             std::int64_t id = 0;
             if (std::from_chars(value.data(), value.data() + value.size(), id).ec == std::errc{}) {
                 return id;
@@ -113,7 +115,35 @@ std::optional<std::int64_t> id_of(const json::value& id) {
     if (id.is_uint64()) {
         return static_cast<std::int64_t>(id.get_uint64());
     }
+    if (const auto* text = id.if_string()) {
+        std::int64_t n = 0;
+        const auto* end = text->data() + text->size();
+        const auto read = std::from_chars(text->data(), end, n);
+        return read.ec == std::errc{} && read.ptr == end ? std::optional(n) : std::nullopt;
+    }
+    if (const auto* number = id.if_double()) {
+        constexpr double kExact = 9'007'199'254'740'992.0; // 2^53: beyond it a double skips some
+        if (std::abs(*number) <= kExact && std::trunc(*number) == *number) {
+            return static_cast<std::int64_t>(*number);
+        }
+    }
     return std::nullopt;
+}
+
+std::string strange_answer(const json::value& id, std::int64_t last) {
+    const auto n = id_of(id);
+    if (id.is_null() || (n && *n >= 1 && *n <= last)) {
+        return {};
+    }
+    return std::format("; the server sent an answer with {}, which no request had",
+                       id.is_number() ? "id " + json::serialize(id) : "an id that is no number");
+}
+
+json::object reply_to(const Incoming& request) {
+    constexpr std::int64_t kNoSuchMethod = -32601;
+    return request.method == "ping"
+               ? make_result(request.id, json::object{})
+               : make_error(request.id, kNoSuchMethod, "method not supported by lol");
 }
 
 namespace {

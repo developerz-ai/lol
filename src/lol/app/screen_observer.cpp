@@ -217,6 +217,16 @@ void ScreenObserver::on_wait_over(std::string_view provider, bool answered) {
     }
 }
 
+void ScreenObserver::on_queue(std::string_view agent,
+                              std::string_view command,
+                              const tools::HeavyWait& wait,
+                              bool waits) {
+    if (agent == "main" && waits) {
+        const std::scoped_lock lock(mutex_);
+        say_line("⏸ " + ui::text::sanitize(queue_line(command, wait)));
+    }
+}
+
 void ScreenObserver::on_restart(std::string_view agent) {
     if (agent != "main") {
         return;

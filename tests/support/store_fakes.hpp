@@ -51,6 +51,13 @@ public:
 
     void advance(std::chrono::milliseconds by) { *now_ += by; }
 
+    // So far past the real time: a file made now was put there that long ago. Nobody can set that
+    // time, only that of the last write.
+    void past_the_files(std::chrono::days by) {
+        *now_ =
+            std::chrono::floor<std::chrono::milliseconds>(std::chrono::system_clock::now()) + by;
+    }
+
 private:
     std::shared_ptr<TimePoint> now_;
 };

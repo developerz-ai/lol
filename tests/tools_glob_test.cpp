@@ -44,13 +44,53 @@ TEST_CASE("glob: a brace pattern past the budget is an error", "[tools][glob]") 
     CHECK(r.content.find("brace alternatives") != std::string::npos);
 }
 
-TEST_CASE("glob: a literal prefix through a symlink is not followed", "[tools][glob]") {
+TEST_CASE("glob: a link to a directory that the pattern names is followed, no other",
+          "[tools][glob]") {
+    // Failure first: "no files match lsrc/**", where `path: "lsrc"` and grep's rg list them.
     ToolHarness h;
-    (void)put(h.dir, "src/real/x.ts", "x");
-    std::filesystem::create_directory_symlink(h.dir / "src/real", h.dir / "src/link");
-    CHECK(h.call(glob_tool(), {{"pattern", "src/link/*.ts"}}).content ==
-          "no files match src/link/*.ts");
-    CHECK(h.call(glob_tool(), {{"pattern", "src/**/*.ts"}}).content == "src/real/x.ts");
+    const lol::test::TempDir outside;
+    touch(put(h.dir, "src/x.ts", "x"), 1);
+    touch(put(h.dir, "src/deep/y.ts", "x"), 2);
+    touch(put(outside, "z.ts", "x"), 3);
+    std::filesystem::create_directory_symlink("src", h.dir / "lsrc");
+    std::filesystem::create_directory_symlink("..", h.dir / "src/up");
+    std::filesystem::create_directory_symlink(outside.path(), h.dir / "out");
+    std::filesystem::create_directory_symlink("nowhere", h.dir / "broken");
+    const auto glob = [&h](std::string_view pattern) {
+        return h.call(glob_tool(), {{"pattern", pattern}}).content;
+    };
+    CHECK(glob("lsrc/**") == "lsrc/x.ts\nlsrc/deep/y.ts");
+    CHECK(glob("lsrc") == "lsrc/x.ts\nlsrc/deep/y.ts");
+    CHECK(glob("lsrc/deep/*.ts") == "lsrc/deep/y.ts");
+    CHECK(glob("{lsrc,none}/*.ts") == "lsrc/x.ts");
+    CHECK(glob("src/up/src/*.ts") == "src/up/src/x.ts"); // round by name, as far as it is named
+    CHECK(glob("out/*.ts") == "out/z.ts");
+    CHECK(glob("broken/**") == "no files match broken/**");
+    // One it only meets leads out of the tree, or round in a circle.
+    CHECK(glob("**/*.ts") == "src/x.ts\nsrc/deep/y.ts");
+    CHECK(glob("src/up/**/*.ts") == "src/up/src/x.ts\nsrc/up/src/deep/y.ts");
+}
+
+TEST_CASE("glob: a link that is named shows nothing a walk leaves out", "[tools][glob]") {
+    ToolHarness h;
+    const lol::test::ScopedEnv home({{"HOME", h.dir.path().c_str()}});
+    (void)put(h.dir, ".gitignore", "data/\n");
+    (void)put(h.dir, ".lol/config.toml", "key = \"sk-test\"\n");
+    (void)put(h.dir, "tmp/lol/out/1.txt", "x");
+    (void)put(h.dir, "a.txt", "x");
+    std::filesystem::create_directory_symlink(".lol", h.dir / "state");
+    std::filesystem::create_directory_symlink(".lol/logs", h.dir / "logs");
+    std::filesystem::create_directory_symlink(".", h.dir / "self");
+    std::filesystem::create_directory_symlink("tmp", h.dir / "data");
+    std::filesystem::create_directories(h.dir / ".lol/logs");
+    (void)put(h.dir, ".lol/logs/lol.log", "x");
+    const auto glob = [&h](std::string_view pattern) {
+        return h.call(glob_tool(), {{"pattern", pattern}}).content;
+    };
+    CHECK(glob("state/**") == "no files match state/**");
+    CHECK(glob("logs/**") == "no files match logs/**");
+    CHECK(glob("self/**/*.{txt,toml,log}") == "self/a.txt");
+    CHECK(glob("data/**") == "no files match data/**\n[not listed, .gitignore hides it: data/]");
 }
 
 TEST_CASE("glob: a literal prefix inside an ignored directory matches nothing", "[tools][glob]") {

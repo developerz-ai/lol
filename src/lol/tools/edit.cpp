@@ -798,7 +798,7 @@ struct EditDone {
 
 void recorded(Ctx& ctx, const EditDone& done) {
     for (const auto& f : done.files) {
-        record_write(ctx.agent, f.path, f.written, f.whole);
+        record_edit(ctx.agent, f.path, f.written, f.whole, ctx.call_id);
     }
 }
 

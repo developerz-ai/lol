@@ -80,6 +80,34 @@ TEST_CASE("proxy: picks the proxy by scheme and honours NO_PROXY", "[net][proxy]
     CHECK_FALSE(direct->has_value());
 }
 
+TEST_CASE("proxy: this machine is reached directly, whatever NO_PROXY says", "[net][proxy]") {
+    const ProxyConfig config{.https = "corp:3128", .http = "http://corp:3128", .no_proxy = {}};
+    for (const auto* local : {"http://localhost:11434/v1",
+                              "http://LocalHost:8080/",
+                              "http://localhost.:8080/",
+                              "http://llm.localhost/",
+                              "https://127.0.0.1:8443/",
+                              "http://127.8.0.1/",
+                              "http://[::1]:1234/",
+                              "http://[::ffff:127.0.0.1]:1234/",
+                              "http://0.0.0.0:11434/"}) {
+        INFO(local);
+        const auto proxy = lol::net::proxy_for(config, url(local));
+        REQUIRE(proxy.has_value());
+        CHECK_FALSE(proxy->has_value());
+    }
+    for (const auto* elsewhere : {"http://192.168.1.7:11434/",
+                                  "http://notlocalhost/",
+                                  "http://localhost.example.com/",
+                                  "http://127.0.0.1.example.com/",
+                                  "http://[::ffff:10.0.0.1]/"}) {
+        INFO(elsewhere);
+        const auto proxy = lol::net::proxy_for(config, url(elsewhere));
+        REQUIRE(proxy.has_value());
+        CHECK(proxy->has_value());
+    }
+}
+
 TEST_CASE("proxy: NO_PROXY matching", "[net][proxy]") {
     struct Case {
         Case(const char* n, const char* h, std::uint16_t p, bool m)

@@ -8,7 +8,9 @@
 #include <compare>
 #include <cstring>
 #include <format>
+#include <iterator>
 #include <map>
+#include <unordered_set>
 #include <utility>
 
 namespace lol::tools {
@@ -297,8 +299,19 @@ std::optional<std::string> writer_of(const std::filesystem::path& path, const Fi
 void record_write(AgentState& agent,
                   const std::filesystem::path& path,
                   const Written& written,
-                  bool whole) {
-    agent.files.record(path, written.hash, written.stamp, FileOp::write, whole);
+                  std::string_view call) {
+    agent.files.record(path, written.hash, written.stamp, FileOp::write, call);
+    if (written.stamp) {
+        note_writer(path, agent.name, *written.stamp);
+    }
+}
+
+void record_edit(AgentState& agent,
+                 const std::filesystem::path& path,
+                 const Written& written,
+                 bool whole,
+                 std::string_view call) {
+    agent.files.record_edit(path, written.hash, written.stamp, whole, call);
     if (written.stamp) {
         note_writer(path, agent.name, *written.stamp);
     }
@@ -312,14 +325,110 @@ void FileState::record(const std::filesystem::path& path,
                        std::uint64_t hash,
                        const std::optional<FileStamp>& stamp,
                        FileOp op,
-                       bool whole) {
-    entries_.put(
-        path.string(),
-        Entry{.hash = hash, .op = op, .stamp = stamp, .stamped_at = now_ns(), .whole = whole});
+                       std::string_view call) {
+    entries_.put(path.string(),
+                 Entry{.hash = hash,
+                       .op = op,
+                       .stamp = stamp,
+                       .stamped_at = now_ns(),
+                       .calls = {std::string(call)}});
+}
+
+void FileState::record_edit(const std::filesystem::path& path,
+                            std::uint64_t hash,
+                            const std::optional<FileStamp>& stamp,
+                            bool whole,
+                            std::string_view call) {
+    Entry now{
+        .hash = hash, .op = FileOp::write, .stamp = stamp, .stamped_at = now_ns(), .whole = false};
+    if (auto* before = entries_.find(path.string()); whole && before != nullptr && before->whole) {
+        now.whole = true;
+        now.calls = std::move(before->calls);
+        now.calls.emplace_back(call);
+        // What stands in no message any more is not brought back by an edit of it.
+        now.outlives = before->outlives == Outlives::did ? Outlives::did : Outlives::no;
+    }
+    entries_.put(path.string(), std::move(now));
+}
+
+void LineSet::add(std::int64_t first, std::int64_t last) {
+    // The ranges that it touches become one with it: each ends no earlier than right before it, and
+    // starts no later than right behind it.
+    const auto from =
+        std::ranges::partition_point(ranges_, [&](const auto& r) { return r.second + 1 < first; });
+    const auto to = std::partition_point(
+        from, ranges_.end(), [&](const auto& r) { return r.first <= last + 1; });
+    if (from != to) {
+        first = std::min(first, from->first);
+        last = std::max(last, std::prev(to)->second);
+    }
+    ranges_.insert(ranges_.erase(from, to), {first, last});
+}
+
+std::int64_t LineSet::first_missing() const {
+    return ranges_.empty() || ranges_.front().first > 1 ? 1 : ranges_.front().second + 1;
+}
+
+void FileState::record_page(const std::filesystem::path& path,
+                            std::uint64_t hash,
+                            const std::optional<FileStamp>& stamp,
+                            const ShownLines& page,
+                            std::string_view call) {
+    const auto all_in = [&page](const LineSet& lines) {
+        return static_cast<std::uint64_t>(lines.first_missing()) > page.total;
+    };
+    Entry now{.hash = hash, .op = FileOp::read, .stamp = stamp, .stamped_at = now_ns()};
+    now.whole = false;
+    if (auto* before = entries_.find(path.string()); before != nullptr && before->hash == hash) {
+        now.whole = before->whole;
+        now.shown = std::move(before->shown);
+        now.cut = before->cut;
+        now.calls = std::move(before->calls);
+        now.outlives = before->outlives;
+    }
+    if (all_in(page.lines)) { // whatever showed it before may go
+        now.whole = true;
+        now.calls = {std::string(call)};
+        now.outlives = Outlives::no;
+    } else if (!now.whole) {
+        for (const auto& [first, last] : page.lines.ranges()) {
+            now.shown.add(first, last);
+        }
+        now.cut = now.cut != 0 ? now.cut : page.cut;
+        now.whole = all_in(now.shown);
+        now.calls.emplace_back(call);
+    }
+    if (now.whole) {
+        now.shown = {};
+    }
+    entries_.put(path.string(), std::move(now));
 }
 
 void FileState::forget(const std::filesystem::path& path) {
     entries_.erase(path.string());
+}
+
+void FileState::forget_shown(std::span<const std::string> calls) {
+    std::unordered_set<std::string_view> gone(calls.begin(), calls.end());
+    gone.erase(""); // a call without an id is none of them
+    const auto went = [&gone](const std::string& call) { return gone.contains(call); };
+    for (auto& [path, entry] : entries_) {
+        if (entry.outlives == Outlives::once && went(entry.calls.back())) {
+            entry.outlives = Outlives::did;
+        } else if (entry.outlives == Outlives::did || std::ranges::any_of(entry.calls, went)) {
+            entry.whole = false;
+            entry.shown = {};
+            entry.cut = 0;
+            entry.calls.clear();
+            entry.outlives = Outlives::no;
+        }
+    }
+}
+
+void FileState::outlive_once(const std::filesystem::path& path) {
+    if (auto* entry = entries_.find(path.string()); entry != nullptr && !entry->calls.empty()) {
+        entry->outlives = Outlives::once;
+    }
 }
 
 bool FileState::seen(const std::filesystem::path& path) const {
@@ -356,7 +465,11 @@ std::optional<FileState::Seen> FileState::seen_as(const std::filesystem::path& p
     if (e == nullptr) {
         return std::nullopt;
     }
-    return Seen{.hash = e->hash, .op = e->op, .whole = e->whole};
+    return Seen{.hash = e->hash,
+                .op = e->op,
+                .whole = e->whole,
+                .unseen = e->shown.first_missing(),
+                .cut = e->cut};
 }
 
 std::expected<void, std::string>

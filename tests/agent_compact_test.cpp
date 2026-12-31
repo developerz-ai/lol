@@ -2,6 +2,7 @@
 #include "lol/agent/history.hpp"
 #include "lol/agent/loop.hpp"
 #include "lol/agent/mailbox.hpp"
+#include "lol/agent/repeat.hpp"
 
 #include "support/agent_fakes.hpp"
 
@@ -1043,6 +1044,68 @@ TEST_CASE("elision: superseded and stale reads become stubs, in batches", "[agen
     CHECK(h[7].usage.in < 9'000); // the reading stays, less what the stubs took out
     CHECK(h[7].usage.in > 4'000);
     CHECK(elide_superseded_reads(h, 1, *std::pmr::get_default_resource()) == 0); // once
+}
+
+TEST_CASE("elision: the calls that lost their words are known, and no others", "[agent][compact]") {
+    const auto read = [](std::string id, std::string path) {
+        return calls({call(std::move(id), "read", {{"path", std::move(path)}})});
+    };
+    const auto text = [](char c) { return std::string(8000, c); };
+    using Ids = std::vector<std::string>;
+    namespace json = boost::json;
+    Messages h{user_message("go"), read("r1", "a.cpp"), tool_turn("r1", text('a'))};
+    h.push_back(read("r2", "b.cpp"));
+    h.push_back(tool_turn("r2", text('b')));
+    h.push_back(calls({call("w1", "write", {{"path", "c.cpp"}, {"content", text('c')}})}));
+    h.push_back(tool_turn("w1", "wrote 1 lines"));
+    h.push_back(read("r3", "a.cpp"));
+    h.push_back(tool_turn("r3", text('a')));
+    CHECK(calls_gone(h, h).empty());
+
+    auto early = h; // the first read of a.cpp, which the last one shows as well
+    REQUIRE(elide_superseded_reads(early, 1, *std::pmr::get_default_resource()) > 0);
+    CHECK(calls_gone(h, early) == Ids{"r1"});
+    auto later = early;
+    elide_old_tool_output(later, 1);
+    // r1 had lost its words before, and what w1 wrote stands in the call.
+    CHECK(calls_gone(early, later) == Ids{"r2"});
+    Messages refused{
+        user_message("go"), h[5], tool_turn("w1", "Nothing was written. " + text('u'))};
+    std::get<lol::provider::ToolResult>(refused.edit(2).parts[0]).is_error = true;
+    refused.push_back(say("so"));
+    auto unshown = refused;
+    elide_old_tool_output(unshown, 1);
+    CHECK(calls_gone(refused, unshown) == Ids{"w1"}); // the text of the user's file
+
+    // Failure first: a summary took them all for gone, also what stands word for word behind it.
+    auto summed = h;
+    pin_without_summary(summed, Pins{.goal = "g"}, 4'500, "test");
+    CHECK(calls_gone(h, summed) == Ids{"r1", "r2"});
+
+    // A result that was only pointed at is put where the line was.
+    const std::string line = repeat_line(8000, 1);
+    Messages pointed{user_message("go"), read("r1", "a.cpp"), tool_turn("r1", text('a'))};
+    pointed.push_back(read("r2", "a.cpp"));
+    pointed.push_back(tool_turn("r2", line + "\n<lol-reminder>mail</lol-reminder>"));
+    auto brought = pointed;
+    pin_without_summary(brought, Pins{.goal = "g"}, 200, "test");
+    REQUIRE(all_text(brought).contains(text('a')));
+    CHECK(calls_gone(pointed, brought) == Ids{"r1"});
+    auto stubbed = pointed;
+    stubbed.push_back(say("so"));
+    const auto before = stubbed;
+    elide_old_tool_output(stubbed, 1);
+    CHECK(calls_gone(before, stubbed) == Ids{"r1", "r2"});
+
+    const auto inner = json::array{json::object{{"tool", "read"}, {"args", {{"path", "a.cpp"}}}},
+                                   json::object{{"tool", "read"}, {"args", {{"path", "b.cpp"}}}}};
+    const Messages batch{user_message("go"),
+                         calls({call("b1", "batch", {{"calls", inner}})}),
+                         tool_turn("b1", text('x')),
+                         say("so")};
+    auto stub = batch;
+    elide_old_tool_output(stub, 1);
+    CHECK(calls_gone(batch, stub) == Ids{"b1", "b1#1", "b1#2"});
 }
 
 TEST_CASE("elision: a call id a provider uses again names its newest call", "[agent][compact]") {
@@ -2158,6 +2221,18 @@ TEST_CASE("elision: a warm cache is not rewritten below the threshold", "[agent]
     cold.step = std::chrono::minutes{10};
     cold.run();
     CHECK(cold.elided());
+}
+
+TEST_CASE("agent: a read that is elided without a summary was not seen", "[agent][compact]") {
+    // Failure first: the file still counted as read whole, and a write went over text of the user's
+    // that nobody had in view any more.
+    RereadRig rig;
+    rig.step = std::chrono::minutes{10}; // the cache is cold: elided early, and nothing else is
+    rig.run();
+    REQUIRE(rig.elided());
+    REQUIRE_FALSE(rig.tools.gone.empty());
+    CHECK(rig.tools.gone.front() == "main r0");
+    CHECK_FALSE(std::ranges::contains(rig.tools.gone, "main r4")); // it shows the file as it is
 }
 
 TEST_CASE("elision: the next line and a resume know how warm the conversation still is",

@@ -17,6 +17,10 @@ class object;
 class value;
 } // namespace boost::json
 
+namespace lol::tools {
+struct HeavyWait;
+} // namespace lol::tools
+
 namespace lol::ui {
 struct PrOutcome;
 struct Pulse;
@@ -115,6 +119,9 @@ public:
               std::chrono::system_clock::time_point since,
               std::string_view why);
     void wait_over(std::string_view provider, bool answered);
+    // The agent's command waits for a slot of the heavy queue, until queue_over.
+    void queue(std::string_view agent, std::string_view command, const tools::HeavyWait& wait);
+    void queue_over(std::string_view agent, std::string_view command);
     // The agent's reply is asked again: its text since its last other event is void.
     void restart(std::string_view agent);
     // A compaction of `agent`'s context: its tokens before and after.

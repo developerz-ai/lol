@@ -256,6 +256,7 @@ void a_day(Db& db, const FakeClock& clock, const Paths& paths, std::int64_t old)
         auto ticket =
             heavy::Ticket::enqueue(db, {.repo = "/r1", .cmd = "make"}, 1, clock.at()).value();
         REQUIRE(ticket.ahead());
+        REQUIRE(ticket.held_by());
         const auto slot = ticket.try_take(clock.at()).value();
         REQUIRE(heavy::holders(db));
     }

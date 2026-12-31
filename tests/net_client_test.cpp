@@ -586,13 +586,13 @@ TEST_CASE("client: a peer looping on 1xx heads is a protocol error", "[net][clie
 
 TEST_CASE("client: a proxy refusing CONNECT is Code::proxy", "[net][client][proxy]") {
     const FakeProxy proxy(407);
-    const auto ca = TestCa::generate();
+    const auto ca = TestCa::generate("DNS:api.example.com");
     const FakeServer server([](const Received&) { return ok(); }, &ca);
     const TempDir dir;
     asio::io_context ioc;
     HttpsClient client(ClientOptions{.proxy = {.https = proxy.url(), .http = {}, .no_proxy = {}},
                                      .ca_file = ca.write_ca(dir.path())});
-    auto res = run(ioc, client.request({.url = server.url()}));
+    auto res = run(ioc, client.request({.url = server.url("/", "api.example.com")}));
     REQUIRE_FALSE(res.has_value());
     CHECK(res.error().code == Code::proxy);
     CHECK(res.error().message.find("407") != std::string::npos);
@@ -1729,22 +1729,59 @@ TEST_CASE("client: stream() stops reading a non-2xx body at 1 MiB", "[net][clien
     CHECK(res->body.size() == std::size_t{1} << 20U);
 }
 
+TEST_CASE("client: a TLS server that closes without a word ends a page, and nothing else",
+          "[net][client]") {
+    // Failure first: a page of such a server was "reading response body: stream truncated".
+    const auto ca = TestCa::generate();
+    const FakeServer server(
+        [](const Received& r) {
+            const std::string_view head = r.target == "/length"
+                                              ? "HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n"
+                                              : "HTTP/1.1 200 OK\r\n\r\n";
+            return r.target == "/chunks"
+                       ? Script{Send{chunked_head(200, "text/html")},
+                                Send{chunk("<p>half")},
+                                Close{}}
+                       : Script{Send{std::string(head) + "<p>all of it"}, Close{}};
+        },
+        &ca);
+    const TempDir dir;
+    asio::io_context ioc;
+    HttpsClient client(ClientOptions{.ca_file = ca.write_ca(dir.path())});
+    const auto ask = [&](std::string_view path, bool page) {
+        return run(ioc, client.request({.url = server.url(path), .close_ends_body = page}));
+    };
+    const auto page = ask("/", true);
+    REQUIRE(page.has_value());
+    CHECK(page->body == "<p>all of it");
+    // A reply of a model, a download: it may have been cut on the way.
+    const auto reply = ask("/", false);
+    REQUIRE_FALSE(reply.has_value());
+    CHECK(reply.error().code == Code::closed);
+    for (const auto* cut : {"/length", "/chunks"}) {
+        INFO(cut);
+        const auto got = ask(cut, true);
+        REQUIRE_FALSE(got.has_value());
+        CHECK(got.error().code == Code::closed);
+    }
+}
+
 TEST_CASE("client: HTTPS through a CONNECT proxy with credentials", "[net][client][proxy]") {
     const FakeProxy proxy;
-    const auto ca = TestCa::generate();
+    const auto ca = TestCa::generate("DNS:api.example.com");
     const FakeServer server([](const Received&) { return ok("tunnelled"); }, &ca);
     const TempDir dir;
     asio::io_context ioc;
     HttpsClient client(ClientOptions{
         .proxy = {.https = proxy.url("user:pa%20ss"), .http = {}, .no_proxy = "example.invalid"},
         .ca_file = ca.write_ca(dir.path())});
-    auto res = run(ioc, client.request({.url = server.url()}));
+    auto res = run(ioc, client.request({.url = server.url("/", "api.example.com")}));
     REQUIRE(res.has_value());
     CHECK(res->body == "tunnelled");
     const auto seen = proxy.seen();
     REQUIRE(seen.size() == 1);
     CHECK(seen[0].method == "CONNECT");
-    CHECK(seen[0].target == std::format("127.0.0.1:{}", server.port()));
+    CHECK(seen[0].target == std::format("api.example.com:{}", server.port()));
     CHECK(seen[0].proxy_authorization == "Basic dXNlcjpwYSBzcw=="); // user:pa ss
 }
 
@@ -1762,9 +1799,22 @@ TEST_CASE("client: plain HTTP through a proxy uses absolute-form", "[net][client
 TEST_CASE("client: NO_PROXY bypasses the proxy", "[net][client][proxy]") {
     const FakeProxy proxy;
     const FakeServer server([](const Received&) { return ok("direct"); });
+    const FakeResolver dns({{"llm.test", "127.0.0.1"}});
     asio::io_context ioc;
     HttpsClient client(
-        ClientOptions{.proxy = {.https = {}, .http = proxy.url(), .no_proxy = "127.0.0.1"}});
+        ClientOptions{.proxy = {.https = {}, .http = proxy.url(), .no_proxy = "llm.test"},
+                      .resolver = dns.resolver()});
+    auto res = run(ioc, client.request({.url = server.url("/", "llm.test")}));
+    REQUIRE(res.has_value());
+    CHECK(res->body == "direct");
+    CHECK(proxy.seen().empty());
+}
+
+TEST_CASE("client: a server on this machine never hears of the proxy", "[net][client][proxy]") {
+    const FakeProxy proxy;
+    const FakeServer server([](const Received&) { return ok("direct"); });
+    asio::io_context ioc;
+    HttpsClient client(ClientOptions{.proxy = {.https = {}, .http = proxy.url(), .no_proxy = {}}});
     auto res = run(ioc, client.request({.url = server.url()}));
     REQUIRE(res.has_value());
     CHECK(res->body == "direct");

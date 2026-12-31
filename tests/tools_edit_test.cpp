@@ -564,7 +564,8 @@ TEST_CASE("edit paths: a file that changed since it was read is edited as it is 
     const json::object whole{{"path", p.string()}, {"content", "baz\n"}};
     const auto blind = h.call(lol::tools::write_tool(), whole);
     CHECK(blind.is_error);
-    CHECK(has(blind.content, "never read all of it as it is now. Nothing was written"));
+    CHECK(
+        has(blind.content, "you do not have all of it as it is now in view. Nothing was written"));
     CHECK(has(blind.content, "\n1: baz bar")); // the read it needs comes with the refusal
     CHECK(slurp(h.dir, "b.txt") == "baz bar\n");
     CHECK_FALSE(h.call(lol::tools::write_tool(), whole).is_error);

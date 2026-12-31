@@ -1,5 +1,7 @@
 #include "lol/tools/near.hpp"
 
+#include "lol/tools/walk.hpp"
+
 #include <algorithm>
 #include <array>
 #include <cctype>
@@ -8,6 +10,7 @@
 #include <ranges>
 #include <system_error>
 #include <tuple>
+#include <utility>
 
 namespace lol::tools {
 
@@ -183,6 +186,68 @@ std::optional<std::string> comma_list(std::string_view body) {
     return std::format("{{{}}}", out);
 }
 
+// `./src//*.c` as `src/*.c`, `src/../lib/*.c` as `lib/*.c`: no path a search meets has such
+// segments, so with them the glob matched nothing. A `..` behind a wildcard stays.
+std::string without_dots(std::string_view glob) {
+    std::vector<std::string_view> kept;
+    for (const auto each : std::views::split(glob, '/')) {
+        const std::string_view segment(each);
+        if (segment.empty() || segment == ".") {
+            continue;
+        }
+        if (segment == ".." && !kept.empty() && kept.back() != ".." &&
+            kept.back().find_first_of("*?[{},\\") == std::string_view::npos) {
+            kept.pop_back();
+            continue;
+        }
+        kept.push_back(segment);
+    }
+    std::string out(glob.starts_with('/') ? "/" : "");
+    for (const auto segment : kept) {
+        out.append(segment).append("/");
+    }
+    if (!kept.empty() && !glob.ends_with('/')) {
+        out.pop_back();
+    }
+    return out;
+}
+
+// meant_glob() of a glob without its `!`, or of one alternative of it.
+std::string meant_one(std::string_view glob,
+                      const std::filesystem::path& root,
+                      const std::filesystem::path& cwd,
+                      LeadingSlash slash) {
+    const bool from_root = slash == LeadingSlash::search_root;
+    const bool here = glob.starts_with("./");
+    auto body = without_dots(glob);
+    if (body.empty() && !glob.empty()) {
+        return "**"; // `.`: all that is in it
+    }
+    if (from_root && body.starts_with(root.generic_string() + "/")) {
+        body.erase(0, root.generic_string().size()); // absolute, and below the root: from there
+    }
+    std::error_code ec;
+    const auto under = root.lexically_relative(cwd).generic_string();
+    if (!under.empty() && under != "." && !under.starts_with("..") &&
+        body.starts_with(under + "/") && !std::filesystem::exists(root / under, ec)) {
+        body.erase(0, under.size() + 1);
+    }
+    if (body.find_first_of("*?[{\\") == std::string::npos) {
+        while (body.ends_with('/')) {
+            body.pop_back();
+        }
+        // `root / body` is `body` itself where that is absolute.
+        const auto dir = root / body.substr(from_root && body.starts_with('/') ? 1 : 0);
+        if (!body.empty() && std::filesystem::is_directory(dir, ec)) {
+            body += "/**";
+        }
+    }
+    if (from_root && here && !body.contains('/')) {
+        body.insert(0, "/"); // `./*.c` is of this directory; to grep `*.c` is of any
+    }
+    return body;
+}
+
 } // namespace
 
 std::string meant_glob(std::string_view glob,
@@ -194,33 +259,30 @@ std::string meant_glob(std::string_view glob,
     std::error_code ec;
     if (body.find('{') == std::string::npos && body.find(',') != std::string::npos &&
         !std::filesystem::exists(root / body, ec)) {
-        if (const auto list = comma_list(body)) {
-            return std::format("{}{}", sign, *list);
+        if (auto list = comma_list(body)) {
+            body = std::move(*list);
         }
     }
-    const bool from_root = slash == LeadingSlash::search_root;
-    if (from_root && body.starts_with(root.generic_string() + "/")) {
-        body.erase(0, root.generic_string().size()); // absolute, and below the root: from there
+    body = meant_one(body, root, cwd, slash);
+    if (body.find('{') == std::string::npos) {
+        return std::format("{}{}", sign, body);
     }
-    const auto under = root.lexically_relative(cwd).generic_string();
-    if (!under.empty() && under != "." && !under.starts_with("..") &&
-        body.starts_with(under + "/") && !std::filesystem::exists(root / under, ec)) {
-        body.erase(0, under.size() + 1);
+    // Of `{./src/*.c,docs}` each alternative is a glob of its own.
+    const auto each = search::expand_braces(body);
+    if (!each || each->size() < 2) {
+        return std::format("{}{}", sign, body); // too many, which the tool says, or a name with one
     }
-    if (body.find_first_of("*?[{\\") == std::string::npos) {
-        while (body.ends_with('/')) {
-            body.pop_back();
+    std::string list;
+    bool other = false;
+    for (const auto& one : *each) {
+        const auto meant = meant_one(one, root, cwd, slash);
+        other = other || meant != one;
+        if (meant.contains(',')) { // it would be two in a list
+            return std::format("{}{}", sign, body);
         }
-        if (body == ".") {
-            return std::format("{}**", sign);
-        }
-        // `root / body` is `body` itself where that is absolute.
-        const auto named = root / body.substr(from_root && body.starts_with('/') ? 1 : 0);
-        if (!body.empty() && std::filesystem::is_directory(named, ec)) {
-            body += "/**";
-        }
+        list += std::format("{}{}", list.empty() ? "" : ",", meant);
     }
-    return std::format("{}{}", sign, body);
+    return other ? std::format("{}{{{}}}", sign, list) : std::format("{}{}", sign, body);
 }
 
 } // namespace lol::tools

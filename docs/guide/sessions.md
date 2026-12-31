@@ -45,7 +45,7 @@ $ git worktree list
 /home/me/shop                                  77f806e [main]
 /home/me/shop/.claude/worktrees/discounts      22e75c6 [lol/discounts]
 ```
-It copies your ignored `.env` files there and runs the setup command that your `CLAUDE.md` names, if there is one. The report ends with where the work is. The same name later goes on in the same worktree, and `lol -w discounts -c` continues its session.
+It copies your ignored `.env` files there and runs the setup command that your `CLAUDE.md` names, if there is one. Both can take minutes in a large project, so lol says what it is at. The report ends with where the work is. The same name later goes on in the same worktree, and `lol -w discounts -c` continues its session.
 
 **You need not clean up.** Once its pull request is merged (or after two weeks, if nobody ever committed anything in it) and nothing in it could be lost, lol moves the worktree to `.claude/worktrees/.trash/`, and empties that a day later:
 - What git has, and what the build makes again, goes. A file that is found nowhere else stays in the trash, and the [log](trouble.md#the-log) names it. The branch is never deleted.

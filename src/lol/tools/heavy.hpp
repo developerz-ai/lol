@@ -1,13 +1,15 @@
 #pragma once
 
 // The heavy queue seen from bash (contracts § 8): classify a command, then hold a machine-wide slot
-// for as long as it runs. The ledger itself lives in store (heavy_slots); the app adapts it to
-// HeavyGate. With an external `heavy` on PATH the command is prefixed instead.
+// for as long as it runs or, in the background, builds (Job::share_slot). The ledger itself lives
+// in store (heavy_slots); the app adapts it to HeavyGate. With an external `heavy` on PATH the
+// command is prefixed instead.
 
 #include <boost/asio/awaitable.hpp>
 
 #include <cstdint>
 #include <expected>
+#include <functional>
 #include <memory>
 #include <span>
 #include <string>
@@ -28,6 +30,16 @@ public:
     virtual ~HeavyLease() = default;
 };
 
+// Why a queued command has not started: every slot of its pool is taken.
+struct HeavyWait {
+    std::string
+        holder{};       // the command in the slot that is held longest, one line; empty: not known
+    std::string repo{}; // where that runs; empty: not known
+    int ahead = 0;      // commands that wait in front of this one
+};
+
+using OnHeavyWait = std::function<void(const HeavyWait&)>;
+
 class HeavyGate {
 public:
     HeavyGate() = default;
@@ -37,17 +49,19 @@ public:
     HeavyGate& operator=(HeavyGate&&) = delete;
     virtual ~HeavyGate() = default;
 
-    // Parks (no polling by the model) until a slot is free.
+    // Parks (no polling by the model) until a slot is free. `label`: the command, as others that
+    // wait for its slot are told of it. `waits` is called once, when none was free at the first
+    // try; it may be empty.
     [[nodiscard]] virtual boost::asio::awaitable<
         std::expected<std::unique_ptr<HeavyLease>, std::string>>
-    acquire(std::string label) = 0;
+    acquire(std::string label, OnHeavyWait waits) = 0;
 
     // The same in the larger pool of light commands (Weight::small). A gate without one queues
     // them with the heavy ones.
     [[nodiscard]] virtual boost::asio::awaitable<
         std::expected<std::unique_ptr<HeavyLease>, std::string>>
-    acquire_small(std::string label) {
-        return acquire(std::move(label));
+    acquire_small(std::string label, OnHeavyWait waits) {
+        return acquire(std::move(label), std::move(waits));
     }
 };
 

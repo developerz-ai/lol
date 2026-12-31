@@ -86,6 +86,9 @@ private:
     SystemTime started_;
 };
 
+// What an error taught about a server is kept for so long: it may be another one by then.
+inline constexpr std::chrono::hours kLearnedLife{24 * 7};
+
 // String key → string value, persisted (lol.db `kv` in production). Values that expire carry
 // their own timestamp. A failed write costs only a cache miss later, so implementations log
 // their own write failures instead of returning them.

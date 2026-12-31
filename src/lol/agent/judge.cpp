@@ -58,15 +58,33 @@ Judge::judge(std::string_view goal,
     if (!text) {
         co_return std::unexpected(Failure{.message = "judge prompt: " + text.error().message});
     }
-    auto reply = co_await answer(std::move(*text), std::move(on_switch), true);
+    provider::Messages question;
+    question.push_back(user_message(*text));
+    if (unread_ && unread_->question == *text) {
+        // The same question alone brings the same mistake.
+        provider::Message said;
+        said.role = provider::Role::assistant;
+        said.parts.emplace_back(provider::Text{.text = unread_->answer});
+        question.push_back(std::move(said));
+        question.push_back(user_message(std::format(
+            "That could not be read: {}. Send the whole verdict again as one JSON object and "
+            "nothing else, each quote and line break inside a string escaped.",
+            unread_->why)));
+    }
+    auto reply = co_await answer(std::move(question), std::move(on_switch), true);
     if (!reply) {
         co_return std::unexpected(std::move(reply.error()));
     }
-    co_return parse_verdict(*reply)
-        .transform([&](Verdict verdict) {
-            return without_wishes(std::move(verdict), goal, done_when, evidence);
-        })
-        .transform_error([](std::string why) { return Failure{.message = std::move(why)}; });
+    unread_.reset();
+    auto verdict = parse_verdict(*reply);
+    if (!verdict) {
+        if (!trim(*reply).empty()) {
+            unread_ = Unread{
+                .question = std::move(*text), .answer = std::move(*reply), .why = verdict.error()};
+        }
+        co_return std::unexpected(Failure{.message = std::move(verdict.error())});
+    }
+    co_return without_wishes(std::move(*verdict), goal, done_when, evidence);
 }
 
 boost::asio::awaitable<std::expected<std::string, Failure>> Judge::ask(std::string question,
@@ -74,18 +92,20 @@ boost::asio::awaitable<std::expected<std::string, Failure>> Judge::ask(std::stri
     if (redact_) {
         question = redact_(question);
     }
-    co_return co_await answer(std::move(question), std::move(on_switch), false);
+    provider::Messages asked;
+    asked.push_back(user_message(std::move(question)));
+    co_return co_await answer(std::move(asked), std::move(on_switch), false);
 }
 
 boost::asio::awaitable<std::expected<std::string, Failure>>
-Judge::answer(std::string text, OnSwitch on_switch, bool ask_on) {
+Judge::answer(provider::Messages question, OnSwitch on_switch, bool ask_on) {
     provider::Request req;
     auto models = model_();
     req.model = models.empty() ? std::string{} : models.front();
     req.agent = "judge"; // its effort and its identity to the staff
     req.session_secret = session_;
-    req.cache = false; // one message, asked once: a cache written for it is never read
-    req.messages.push_back(user_message(std::move(text)));
+    req.cache = false; // asked once: a cache written for it is never read
+    req.messages = std::move(question);
     req.max_tokens = room_; // a reasoning model thinks in them first
     if (plain_) {
         req.reasoning = provider::Reasoning::off;

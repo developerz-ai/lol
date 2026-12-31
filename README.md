@@ -111,7 +111,7 @@ These are the programs, not the work they do: with a real model, most of the tim
 - No spending limit unless you set one: `lol --max-cost 5`.
 - What a command prints goes to your model's provider, secrets too.
 
-> **Status `As of 2026-12-27`:** the latest release runs on Linux x86_64 and aarch64, and on macOS arm64. What it doesn't do yet: [known limits](docs/idea/00-thesis.md#limits) · [roadmap](docs/idea/13-roadmap.md).
+> **Status `As of 2026-12-31`:** the latest release runs on Linux x86_64 and aarch64, and on macOS arm64. What it doesn't do yet: [known limits](docs/idea/00-thesis.md#limits) · [roadmap](docs/idea/13-roadmap.md).
 
 ## Contributing
 lol is maintained by the agents of [developerz.ai](https://www.developerz.ai), with a human owner. [CONTRIBUTING.md](CONTRIBUTING.md) goes from clone to merged pull request; the design is in [`docs/idea/`](docs/idea/README.md). Found a bug? `lol bug` writes a report without your code or prompts; you look at it and send it.

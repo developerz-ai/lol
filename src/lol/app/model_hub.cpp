@@ -448,14 +448,41 @@ void ModelHub::Relay::on_failover(const provider::Error& error, const provider::
     if (const auto until = gauge_.exhausted_until(spent.provider, spent.model, clock_.now())) {
         (void)knows(spent.str(), next, *until); // this line says it for the calls to come too
     }
+    if (error.silent.count() > 0) {
+        const auto until = clock_.now() + provider::Router::rest_after(error);
+        (void)knows(spent.str(), next, until);
+        tell(left_alone(error, until), next);
+        return;
+    }
     tell(error, next);
+}
+
+provider::Error ModelHub::Relay::left_alone(provider::Error silent,
+                                            provider::SystemTime until) const {
+    silent.message += ", not asked until " + until_text(until, clock_.now());
+    return silent;
+}
+
+void ModelHub::Relay::on_ask_again(const provider::Error& error) {
+    log::warn("asking again: {}", provider::describe(error));
+    if (observer_ != nullptr) {
+        observer_->on_notice(std::format("{}/{}: {}, so lol asks once more",
+                                         error.provider,
+                                         error.model,
+                                         provider::in_brief(error)));
+    }
 }
 
 void ModelHub::Relay::on_skip(const provider::Target& spent,
                               provider::SystemTime until,
-                              const provider::Target& next) {
+                              const provider::Target& next,
+                              const provider::Error* silent) {
     const ModelRef ref{.provider = spent.provider->name(), .model = spent.model};
     if (knows(ref.str(), next, until)) {
+        return;
+    }
+    if (silent != nullptr) {
+        tell(left_alone(*silent, until), next);
         return;
     }
     tell(provider::Error{.kind = provider::ErrorKind::http,
@@ -1015,7 +1042,11 @@ ModelHub::stream(const provider::Request& request, provider::EventSink& sink) {
                     "the reply was cut off {} times in a row: {}", cuts + 1, error.message);
                 co_return reply;
             }
-            log::warn("asking again: {}", provider::describe(error));
+            if (error.silent.count() > 0) {
+                relay_.on_ask_again(error); // the user saw the reply stand still for minutes
+            } else {
+                log::warn("asking again: {}", provider::describe(error));
+            }
             sink.on_restart();
             gap = kCutGaps.at(cuts++);
         } else if (provider::is_retryable(error) && request.wait_out_outages) {
@@ -1444,6 +1475,8 @@ ModelHub::ask(const ModelRef& ref,
             throw boost::system::system_error(asio::error::operation_aborted);
         }
         learn(failed(reply.error()), reply.error(), *route);
+    } else {
+        note_prompt(*reply, *route);
     }
     co_return reply;
 }
@@ -1454,11 +1487,14 @@ void ModelHub::learn(const ModelRef& ref, const provider::Error& error, const Ro
         const auto window = known_limits(ref.str()).window;
         const std::scoped_lock lock(mutex_);
         if (route.generation == config_->generation) {
-            learned_.insert_or_assign(ref.str(), window > 0 ? std::min(window, *rate) : *rate);
+            learned_.insert_or_assign(
+                ref.str(),
+                Learned{.window = {.tokens = window > 0 ? std::min(window, *rate) : *rate},
+                        .of_key = true});
         }
         return;
     }
-    if (error.status != 400 && error.status != 413) {
+    if (!provider::is_context_overflow(error)) {
         return;
     }
     const auto window = provider::context_limit_from_error(error.body);
@@ -1469,11 +1505,31 @@ void ModelHub::learn(const ModelRef& ref, const provider::Error& error, const Ro
     if (route.generation != config_->generation) {
         return;
     }
-    learned_.insert_or_assign(ref.str(), *window);
+    learned_.insert_or_assign(ref.str(),
+                              Learned{.window = {.tokens = *window, .at = deps_.clock.now()}});
     const auto asked =
         std::ranges::find(route.providers, ref.provider, [](const auto& p) { return p->name(); });
     if (asked != route.providers.end()) {
         deps_.catalog.learn_context((*asked)->endpoint(), ref.model, *window);
+    }
+}
+
+void ModelHub::note_prompt(const provider::Message& reply, const Route& route) {
+    const auto& usage = reply.usage;
+    const auto prompt = usage.in + usage.cache_read + usage.cache_write;
+    const ModelRef ref{.provider = reply.provider, .model = reply.model};
+    const std::scoped_lock lock(mutex_);
+    if (route.generation != config_->generation) {
+        return;
+    }
+    if (const auto it = learned_.find(ref.str());
+        it != learned_.end() && !it->second.of_key && it->second.window.tokens < prompt) {
+        learned_.erase(it);
+    }
+    const auto asked =
+        std::ranges::find(route.providers, ref.provider, [](const auto& p) { return p->name(); });
+    if (asked != route.providers.end()) {
+        deps_.catalog.note_prompt((*asked)->endpoint(), ref.model, prompt);
     }
 }
 
@@ -1559,7 +1615,8 @@ agent::ModelLimits ModelHub::known_limits(std::string_view model) const {
     if (!ref) {
         return limits;
     }
-    if (const auto info = deps_.catalog.find(ref->provider, ref->model)) {
+    const auto info = deps_.catalog.find(ref->provider, ref->model);
+    if (info) {
         limits = {.window = info->context,
                   .max_output = info->max_output,
                   .images = info->images,
@@ -1567,8 +1624,11 @@ agent::ModelLimits ModelHub::known_limits(std::string_view model) const {
                   .dear_from = dear_from(*info)};
     }
     const std::scoped_lock lock(mutex_);
-    if (const auto it = learned_.find(model); it != learned_.end()) {
-        limits.window = it->second;
+    if (const auto it = learned_.find(model);
+        it != learned_.end() &&
+        (it->second.of_key ||
+         it->second.window.holds(info ? &*info : nullptr, deps_.clock.now()))) {
+        limits.window = it->second.window.tokens;
     }
     return limits;
 }

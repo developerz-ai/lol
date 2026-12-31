@@ -96,6 +96,15 @@ TEST_CASE("parse_model_list reads every source's shape", "[provider][catalog]") 
     CHECK(c.context == 1000000);
     CHECK(c.max_output == 128000);
     CHECK(c.created == 1793491200);
+
+    // Failure first: vLLM's window went unread, so its first overflow was how lol learned of it.
+    const auto vllm = rows_of(
+        R"({"object":"list","data":[{"id":"qwen","object":"model","created":1790000000,"owned_by":"vllm","root":"qwen","parent":null,"max_model_len":32768,"permission":[]}]})");
+    CHECK(vllm.at(0).context == 32768);
+    CHECK(vllm.at(0).max_output == 0); // of both together
+    CHECK(
+        rows_of(R"({"object":"list","data":[{"id":"lora","max_model_len":null}]})").at(0).context ==
+        0);
 }
 
 TEST_CASE("models.dev: first-party entry wins, enrich fills only unknowns", "[provider][catalog]") {
@@ -166,6 +175,175 @@ TEST_CASE("context overflow: with or without a number, never another 400", "[pro
     CHECK(is_context_overflow(error) == c.overflow);
 }
 
+TEST_CASE("context overflow: every server's own words, and the window they name",
+          "[provider][catalog]") {
+    // Failure first: where these were not known, the run ended with a 400 that a compaction cures
+    // (or, at LM Studio, waited for a 500 to pass). Each as its server sends it; read 2026-12-31.
+    struct Case {
+        std::string_view who; // and where the words are from
+        int status;
+        std::string_view body;
+        std::int64_t window = 0; // 0: it names none
+    };
+
+    const auto c = GENERATE(Case{"llama.cpp, tools/server/server-context.cpp",
+                                 400,
+                                 R"({"error":{"code":400,"message":"request (45012 tokens) exceeds the available context size (32768 tokens), try increasing it","type":"exceed_context_size_error","n_prompt_tokens":45012,"n_ctx":32768}})",
+                                 32768},
+                            Case{
+                                "llama.cpp of 2025, OtohaCo/SwiftAgent#69",
+                                400,
+                                R"({"error":{"code":400,"message":"the request exceeds the available context size, try increasing it","type":"exceed_context_size_error"}})"},
+                            Case{
+                                "xAI, microsoft/data-formulator#595",
+                                400,
+                                R"({"code":"Client specified an invalid argument","error":"This model's maximum prompt length is 131072 but the request contains 136973 tokens."})",
+                                131072},
+                            Case{
+                                "Gemini, omnigent-ai/omnigent#17361",
+                                400,
+                                R"([{"error":{"code":400,"message":"The input token count exceeds the maximum number of tokens allowed (1048576); input token count: 1051200.","status":"INVALID_ARGUMENT"}}])",
+                                1048576},
+                            Case{
+                                "Gemini, NousResearch/hermes-agent#152938",
+                                400,
+                                R"([{"error":{"code":400,"message":"The input token count (135538) exceeds the maximum number of tokens allowed (131072).","status":"INVALID_ARGUMENT"}}])",
+                                131072},
+                            Case{
+                                "LM Studio, OtohaCo/SwiftAgent#69",
+                                500,
+                                R"({"error":{"message":"The number of tokens to keep from the initial prompt is greater than the context length. Try to load the model with a larger context length, or provide a shorter input","type":"internal_error","param":null,"code":"unknown"}})"},
+                            Case{
+                                "LM Studio until 2026, lmstudio-ai/lmstudio-bug-tracker#237",
+                                400,
+                                R"({"error":"Trying to keep the first 15857 tokens when context the overflows. However, the model is loaded with context length of only 4096 tokens, which is not enough. Try to load the model with a larger context length"})",
+                                4096},
+                            Case{
+                                "vLLM, vllm/renderers/params.py",
+                                400,
+                                R"({"error":{"message":"This model's maximum context length is 32768 tokens. However, your prompt contains 45012 input tokens, which exceeds this limit even without any output tokens. Please reduce the length of the input prompt.","type":"BadRequestError","param":"input_tokens","code":400}})",
+                                32768},
+                            Case{
+                                "vLLM, vllm/entrypoints/serve/utils/api_utils.py",
+                                400,
+                                R"({"error":{"message":"Input length (265330) exceeds model's maximum context length (262144).","type":"BadRequestError","param":null,"code":400}})",
+                                262144},
+                            Case{
+                                "vLLM until 2026, MODSetter/SurfSense#2568",
+                                400,
+                                R"({"object":"error","message":"The decoder prompt (length 40000) is longer than the maximum model length of 32768.","type":"BadRequestError","param":null,"code":400})",
+                                32768},
+                            Case{
+                                "SGLang, srt/managers/tokenizer_manager.py",
+                                400,
+                                R"({"object":"error","message":"Requested token count exceeds the model's maximum context length. This model's maximum context length is 32768 tokens on this server. You requested a total of 45012 tokens: 37012 tokens from the input messages and 8000 tokens for the completion.","type":"BadRequestError","param":null,"code":400})",
+                                32768},
+                            Case{
+                                "LiteLLM, earendil-works/pi overflow.ts, like the next four",
+                                400,
+                                R"({"error":{"message":"Requested token count exceeds the model's maximum context length of 131072 tokens.","type":"None","param":"None","code":"400"}})",
+                                131072},
+                            Case{
+                                "LiteLLM, before it asks anybody",
+                                400,
+                                R"({"error":{"message":"litellm.ContextWindowExceededError: Context Window exceeded for given call.","type":"None","param":"None","code":"400"}})"},
+                            Case{
+                                "Together AI",
+                                422,
+                                R"({"error":{"message":"The input (45012 tokens) is longer than the model's context length (32768 tokens).","type":"invalid_request_error"}})",
+                                32768},
+                            Case{
+                                "Poolside, by way of OpenRouter",
+                                400,
+                                R"({"error":{"message":"Input length 140000 exceeds the maximum allowed input length of 131040 tokens.","code":400}})",
+                                131040},
+                            Case{
+                                "Mistral",
+                                400,
+                                R"({"object":"error","message":"Prompt contains 40000 tokens and 0 draft tokens, too large for model with 32768 maximum context length","type":"invalid_request_prompt","code":"3051"})",
+                                32768},
+                            Case{"text-generation-inference, router/src/validation.rs", 422, R"({"error":"Input validation error: `inputs` tokens + `max_new_tokens` must be <= 4096. Given: 4000 `inputs` tokens and 1000 `max_new_tokens`","error_type":"validation"})", 4096},
+                            Case{
+                                "text-generation-inference, the same file",
+                                422,
+                                R"({"error":"Input validation error: `inputs` must have less than 4095 tokens. Given: 5000","error_type":"validation"})",
+                                4095},
+                            Case{
+                                "Alibaba, proma-ai/Proma#1045",
+                                400,
+                                R"({"error":{"message":"<400> InternalError.Algo.InvalidParameter: Range of input length should be [1, 202752]","type":"invalid_request_error","param":null,"code":"invalid_parameter_error"}})",
+                                202752},
+                            Case{
+                                "MiniMax, MiniMax-AI/minimax-code#539",
+                                400,
+                                R"j({"type":"error","error":{"type":"invalid_request_error","message":"invalid params, context window exceeds limit (2013)"},"request_id":"072b"})j"},
+                            Case{
+                                "z.ai in China, earendil-works/pi overflow.ts",
+                                400,
+                                R"({"error":{"code":"1261","message":"Prompt exceeds max length"}})"},
+                            Case{
+                                "Ollama, server/routes.go",
+                                400,
+                                R"({"error":{"message":"the input length exceeds the context length","type":"invalid_request_error","param":null,"code":null}})"},
+                            Case{
+                                "Ollama's cloud, MODSetter/SurfSense#2568: by how much, not the "
+                                "window",
+                                400,
+                                R"({"error":"prompt too long; exceeded max context length by 668997 tokens"})"},
+                            Case{"Amazon Bedrock, earendil-works/pi overflow.ts",
+                                 400,
+                                 R"({"message":"Input is too long for requested model."})"},
+                            Case{
+                                "OpenAI",
+                                400,
+                                R"({"error":{"message":"Your input exceeds the context window of this model. Please adjust your input and try again.","type":"invalid_request_error","param":"input","code":"context_length_exceeded"}})"});
+    CAPTURE(c.who);
+    for (const auto kind : {ErrorKind::http, ErrorKind::stream}) {
+        const Error error{.kind = kind, .status = c.status, .body = std::string{c.body}};
+        CHECK(is_context_overflow(error));
+        CHECK_FALSE(is_retryable(error)); // no wait makes it shorter
+    }
+    CHECK(context_limit_from_error(c.body).value_or(0) == c.window);
+}
+
+TEST_CASE("context overflow: a 400 about anything else is none", "[provider][catalog]") {
+    // A compaction would throw the conversation's detail away and the same 400 would come again.
+    const std::string_view body = GENERATE(
+        // About the reply's length or another number of the request.
+        R"({"type":"error","error":{"type":"invalid_request_error","message":"max_tokens: 64000 > 32000, which is the maximum allowed number of output tokens for claude-opus-4-1"}})",
+        R"({"error":{"message":"max_tokens is too large: 200000. This model supports at most 128000 completion tokens, whereas you provided 200000.","type":"invalid_request_error","param":"max_tokens","code":"invalid_value"}})",
+        R"({"error":{"message":"Range of max_tokens should be [1, 8192]","type":"invalid_request_error","param":null,"code":"invalid_parameter_error"}})",
+        R"({"error":"Input validation error: `max_new_tokens` must be <= 512. Given: 1000","error_type":"validation"})",
+        // About a part of it.
+        R"({"type":"error","error":{"type":"invalid_request_error","message":"messages.3.content.0.image.source.base64: image exceeds 5 MB maximum: 6291456 bytes > 5242880 bytes"}})",
+        R"({"type":"error","error":{"type":"invalid_request_error","message":"A maximum of 4 blocks with cache_control may be provided. Found 5."}})",
+        R"({"error":{"message":"Invalid 'tools': array too long. Expected an array with maximum length 128, but got an array with length 129 instead.","type":"invalid_request_error","param":"tools","code":"array_above_max_length"}})",
+        R"({"error":{"message":"Invalid 'prompt_cache_key': string too long. Expected a string with maximum length 64, but got a string with length 65 instead.","type":"invalid_request_error","param":"prompt_cache_key","code":"string_above_max_length"}})",
+        // Made up: a number before "maximum" was enough once.
+        R"({"error":{"message":"too many pictures: 101 > 100 maximum","type":"invalid_request_error"}})",
+        // About its form.
+        R"({"error":{"code":500,"message":"Failed to parse tool call arguments as JSON: unexpected end of input","type":"server_error"}})",
+        R"({"type":"error","error":{"type":"invalid_request_error","message":"messages.1.content.0.tool_use.id: String should match pattern '^[a-zA-Z0-9_-]+$'"}})",
+        R"({"error":{"message":"Unsupported parameter: 'max_tokens' is not supported with this model. Use 'max_completion_tokens' instead.","type":"invalid_request_error","param":"max_tokens","code":"unsupported_parameter"}})",
+        // llama.cpp, of one question and its batch.
+        R"j({"error":{"code":400,"message":"the question and its options (900 tokens) are too large to process. increase the batch size (current batch size: 512)","type":"invalid_request_error"}})j");
+    CAPTURE(body);
+    for (const int status : {400, 413, 422, 500}) {
+        CHECK_FALSE(is_context_overflow(
+            Error{.kind = ErrorKind::http, .status = status, .body = std::string{body}}));
+    }
+    CHECK_FALSE(context_limit_from_error(body).has_value());
+}
+
+TEST_CASE("context overflow: a limit on requests is none, whatever it says",
+          "[provider][catalog]") {
+    for (const int status : {401, 402, 403, 404, 429, 502, 503, 529}) {
+        CHECK_FALSE(is_context_overflow(Error{.kind = ErrorKind::http,
+                                              .status = status,
+                                              .body = R"({"error":"prompt is too long"})"}));
+    }
+}
+
 TEST_CASE("catalog: a failed list is an error; models.dev failure is reported, not fatal",
           "[provider][catalog]") {
     FakeTransport t;
@@ -213,7 +391,7 @@ TEST_CASE("catalog: fetch, enrich, cache 6 h, learn limits", "[provider][catalog
     CHECK(must(catalog.find("openai", "gpt-test")).context == 272000);
     CHECK_FALSE(catalog.find("other", "gpt-test").has_value());
 
-    clock.advance(std::chrono::hours{24 * 30}); // long expired: the old list at once, no request
+    clock.advance(std::chrono::hours{24 * 6}); // long expired: the old list at once, no request
     const auto old = run(catalog.models(openai));
     REQUIRE(old.has_value());
     CHECK(old->stale);
@@ -228,7 +406,10 @@ TEST_CASE("catalog: fetch, enrich, cache 6 h, learn limits", "[provider][catalog
     CHECK_FALSE(fresh->stale);
     CHECK(fresh->fetched == clock.now());
     CHECK(t.requests.size() == 4);
-    CHECK(fresh->models[0].context == 272000); // the learned limit outlives the list cache
+    // The learned limit outlives the list cache: that server's list names none, and what models.dev
+    // says is no word of the server's.
+    CHECK(fresh->models[0].context == 272000);
+    CHECK(must(catalog.find("openai", "gpt-test")).context == 272000);
     CHECK_FALSE(catalog.find("openai", "nope").has_value());
 }
 
@@ -528,11 +709,63 @@ TEST_CASE("catalog: a learned window of an earlier build is learned again", "[pr
     FakeClock clock;
     const auto openai = ep("openai", "https://api.openai.com/v1");
     kv.put("context:openai:" + endpoint_identity(openai.base_url), R"({"gpt-test":12000})");
+    // And those until 1.16.3 did not say since when it held.
+    kv.put("context:v2:openai:" + endpoint_identity(openai.base_url), R"({"gpt-test":8192})");
     Catalog catalog(t, kv, clock);
     t.push(ok(kOpenAiList));
     t.push(ok(kModelsDev));
     REQUIRE(run(catalog.models(openai)).has_value());
     CHECK(must(catalog.find("openai", "gpt-test")).context == 400000);
+}
+
+TEST_CASE("catalog: a learned window holds for a week, and no longer than the server's own list",
+          "[provider][catalog]") {
+    // Failure first: it was kept for ever, also against what the server's list said later.
+    FakeTransport t;
+    MemoryKv kv;
+    FakeClock clock;
+    const auto local = ep("local", "http://localhost:8080/v1");
+    // llama-server's list (tools/server/server-context.cpp): what it runs with, and what the model
+    // was trained on.
+    const auto list = [](int window) {
+        return ok(std::format(
+            R"({{"object":"list","data":[{{"id":"qwen","object":"model","owned_by":"llamacpp",)"
+            R"("meta":{{"n_vocab":151936,"n_ctx":{},"n_ctx_train":262144}}}}]}})",
+            window));
+    };
+    Catalog catalog(t, kv, clock);
+    const auto window = [&] { return must(catalog.find("local", "qwen")).context; };
+    t.push(list(131072));
+    t.push(ok(kModelsDev));
+    REQUIRE(run(catalog.models(local)).has_value());
+    CHECK(window() == 131072);
+
+    // Started anew with -c 8192: the list in the cache is older than what the server says now.
+    clock.advance(std::chrono::minutes{1});
+    catalog.learn_context(local, "qwen", 8192);
+    CHECK(window() == 8192);
+    REQUIRE(run(catalog.models(local)).has_value());
+    CHECK(window() == 8192);
+
+    SECTION("a list read since says how it is by now") {
+        clock.advance(Catalog::kTtl);
+        t.push(list(65536));
+        t.push(ok(kModelsDev));
+        REQUIRE(run(catalog.refresh(local)).has_value());
+        CHECK(window() == 65536);
+        Catalog later(t, kv, clock);
+        REQUIRE(run(later.models(local)).has_value());
+        CHECK(must(later.find("local", "qwen")).context == 65536);
+    }
+    SECTION("no list was read since: a week") {
+        clock.advance(std::chrono::hours{24 * 7} - std::chrono::minutes{1});
+        CHECK(window() == 8192);
+        clock.advance(std::chrono::minutes{1});
+        CHECK(window() == 131072);
+        Catalog later(t, kv, clock);
+        REQUIRE(run(later.models(local)).has_value());
+        CHECK(must(later.find("local", "qwen")).context == 131072);
+    }
 }
 
 TEST_CASE("models.dev: what is kept answers as the whole document does", "[provider][catalog]") {
@@ -928,9 +1161,100 @@ TEST_CASE("probe: Anthropic itself, OpenAI itself, and a list that is missing",
     CHECK(*run(probe(t, kv, ep("openai", "https://api.openai.com/v1"))) ==
           Capabilities{.openai_chat = true, .openai_responses = true});
 
-    t.push(response(404, "not found"));
+    t.push(response(404, "not found")); // no list
+    t.push(response(404, "not found")); // and no Messages API
     CHECK(*run(probe(t, kv, ep("local", "http://localhost:8000/v1"))) ==
           Capabilities{.openai_chat = true});
+    CHECK(*run(probe(t, kv, ep("local", "http://localhost:8000/v1"))) ==
+          Capabilities{.openai_chat = true});
+    CHECK(t.requests.size() == 5); // remembered
+}
+
+TEST_CASE("probe: a gateway without a list is asked in Anthropic's format before Chat is assumed",
+          "[provider][probe]") {
+    // Failure first: taken for OpenAI's format, and for good: every request was a 404.
+    struct Case {
+        const char* who;
+        lol::net::Response messages; // to one token in Anthropic's format
+        lol::net::Response chat;     // then in Chat's, when it has the first
+        Capabilities found;
+        bool kept = true; // the answer is remembered
+    };
+
+    const auto missing = response(404, R"({"detail":"Not Found"})");
+    const std::vector<Case> cases{
+        {"it answers", ok(R"({"type":"message","content":[]})"), missing, {.anthropic = true}},
+        {"it knows no such model",
+         response(
+             404,
+             R"({"type":"error","error":{"type":"not_found_error","message":"model: claude"}})"),
+         response(404,
+                  R"({"type":"error","error":{"type":"not_found_error","message":"Not found"}})"),
+         {.anthropic = true}},
+        {"nor does this one, in words of its own",
+         response(404, R"({"error":{"message":"Unknown model, please check the model code."}})"),
+         missing,
+         {.anthropic = true}},
+        {"it refuses the request",
+         response(400, R"({"error":{"code":"1211","message":"Unknown model"}})"),
+         missing,
+         {.anthropic = true}},
+        {"it refuses the key, in Anthropic's words",
+         response(401, R"({"type":"error","error":{"type":"authentication_error","message":"x"}})"),
+         missing,
+         {.anthropic = true}},
+        {"it has both",
+         ok(R"({"type":"message","content":[]})"),
+         response(400, R"({"error":{"message":"no such model"}})"),
+         {.anthropic = true, .openai_chat = true}},
+        {"it has neither path", missing, missing, {.openai_chat = true}},
+        {"the key comes before the path",
+         response(401, R"({"error":"Unauthorized"})"),
+         missing,
+         {.openai_chat = true},
+         false},
+        {"it is down", response(503, "busy"), missing, {.openai_chat = true}, false},
+        {"a page", ok("<html>welcome</html>"), missing, {.openai_chat = true}, false},
+    };
+    for (const auto& c : cases) {
+        CAPTURE(c.who);
+        for (const unsigned no_list : {404U, 405U}) {
+            FakeTransport t;
+            MemoryKv kv;
+            t.push(response(no_list, "404 page not found"));
+            t.push(c.messages);
+            t.push(c.chat);
+            auto gateway = ep("env", "https://gateway.example.test");
+            gateway.bearer = true; // ANTHROPIC_AUTH_TOKEN
+            CHECK(*run(probe(t, kv, gateway)) == c.found);
+            CHECK(kv.values.size() == (c.kept ? 1U : 0U));
+            REQUIRE(t.requests.size() == (c.found.anthropic ? 3U : 2U));
+            CHECK(t.requests[1].url == "https://gateway.example.test/v1/messages");
+            const auto asked = boost::json::parse(t.requests[1].body);
+            CHECK(asked.at("max_tokens") == 1);
+            CHECK(lol::net::find_header(t.requests[1].headers, "authorization") == "Bearer k");
+            if (c.found.anthropic) {
+                CHECK(t.requests[2].url == "https://gateway.example.test/v1/chat/completions");
+            }
+            CHECK(pick_dialect(c.found, "claude-opus-test") ==
+                  (c.found.anthropic ? Dialect::anthropic : Dialect::openai_chat));
+        }
+    }
+}
+
+TEST_CASE("probe: what an older lol remembered of a gateway without a list is asked again",
+          "[provider][probe]") {
+    FakeTransport t;
+    MemoryKv kv;
+    const auto gateway = ep("env", "https://gateway.example.test");
+    auto old = probe_cache_key(gateway.name, gateway.base_url);
+    REQUIRE(old.starts_with("probe:v3:"));
+    old.replace(0, 9, "probe:v2:");
+    kv.put(old, R"({"anthropic":false,"openai_chat":true,"openai_responses":false})");
+    t.push(response(404, "not found"));
+    t.push(ok(R"({"type":"message","content":[]})"));
+    t.push(response(404, "not found"));
+    CHECK(*run(probe(t, kv, gateway)) == Capabilities{.anthropic = true});
 }
 
 TEST_CASE("probe: a transient failure is not cached as an answer", "[provider][probe]") {

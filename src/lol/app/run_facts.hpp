@@ -115,6 +115,11 @@ public:
                std::string_view result,
                const std::stop_token& stop);
     void task_ended(const std::string& task, std::string result, const std::stop_token& stop);
+    // agent::Toolbox::files_now(): a TreePrint of the checkout `cwd` is in, as text. From where
+    // starts() is, for kLookBound at most.
+    [[nodiscard]] std::string files_now(const std::filesystem::path& cwd,
+                                        const std::string& since,
+                                        const std::stop_token& stop) const;
     // Holds every check of the run against the files as they are now.
     void look(const std::stop_token& stop);
 

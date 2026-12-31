@@ -203,6 +203,27 @@ void RegistryToolbox::forget_reads(std::string_view agent,
     }
 }
 
+void RegistryToolbox::forget_shown(std::string_view agent, std::span<const std::string> calls) {
+    state(agent).files.forget_shown(calls);
+}
+
+boost::asio::awaitable<std::string>
+RegistryToolbox::files_now(std::string_view agent, std::filesystem::path start, std::string since) {
+    if (!where_.files_now) {
+        co_return std::string{};
+    }
+    std::stop_token asked;
+    auto look = [&, dir = cwd(agent, start)](const std::stop_token& stop) {
+        asked = stop;
+        return where_.files_now(dir, since, stop);
+    };
+    auto files = co_await tools::offload(services_.blocking, std::move(look));
+    if (asked.stop_requested()) { // offload has used the stop up: whoever asked would go on
+        throw boost::system::system_error(boost::asio::error::operation_aborted);
+    }
+    co_return files;
+}
+
 // The pool's function is over before this frame is, also when the call is cancelled. False then:
 // offload has used that stop up, and what comes next would not hear of it.
 boost::asio::awaitable<bool> RegistryToolbox::look_around(const provider::ToolCall& call,

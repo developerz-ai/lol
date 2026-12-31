@@ -44,6 +44,7 @@ void append_system(json::Writer& input, std::string_view role, std::string_view 
 // The turn's output items in the order they came: reasoning belongs before what it led to.
 void append_assistant(json::Writer& input, const Message& m, const Endpoint& endpoint) {
     const bool replays = replays_thinking(m, endpoint);
+    std::string spare{};         // detail::tool_name()'s
     auto held = m.parts.begin(); // reasoning from here on waits for its item: alone it is a 400
     const auto led_to = [&](std::vector<Part>::const_iterator item) {
         for (; held != item; ++held) {
@@ -71,7 +72,7 @@ void append_assistant(json::Writer& input, const Message& m, const Endpoint& end
             input.begin_object()
                 .member("type", "function_call")
                 .member("call_id", call->id)
-                .member("name", call->name);
+                .member("name", detail::tool_name(call->name, spare));
             detail::write_arguments(input, *call).end_object();
         }
     }
@@ -196,11 +197,15 @@ Usage usage_of(const boost::json::object& u) {
 
 class ResponsesDecoder final : public Decoder {
 public:
-    void on_event(std::string_view /*event*/, std::string_view data, EventSink& out) override {
+    void on_event(std::string_view event, std::string_view data, EventSink& out) override {
         const detail::EventJson parsed(data);
         const auto* o = parsed.object();
         if (o == nullptr) {
-            detail::malformed(data, out);
+            detail::no_object(event, data, out);
+            return;
+        }
+        if (const auto status = detail::status_of_event(event, *o)) {
+            out.on_event(ProviderError{*status, data});
             return;
         }
         const auto type = json::string_at(*o, "type");
@@ -262,10 +267,6 @@ public:
             const auto* error = response != nullptr ? json::object_at(*response, "error") : nullptr;
             out.on_event(ProviderError{
                 error != nullptr ? detail::status_of_error(*error, response) : 400, data});
-        } else if (type == "error") {
-            const auto* error = json::object_at(*o, "error"); // wrapped as in an HTTP body, or bare
-            out.on_event(
-                ProviderError{detail::status_of_error(error != nullptr ? *error : *o), data});
         }
     }
 

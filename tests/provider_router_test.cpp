@@ -33,6 +33,7 @@ public:
     Park parked;                        // the last one
     std::vector<std::string> failovers; // "<status> → <next provider>"
     std::vector<std::string> skips;     // "<model not asked> → <model asked>"
+    std::vector<std::string> again;     // why the same one is asked once more
 
     void on_usage(const UsageRecord& record) override { usage.push_back(record); }
 
@@ -45,9 +46,15 @@ public:
         failovers.push_back(std::to_string(error.status) + " → " + next.provider->name());
     }
 
-    void on_skip(const Target& spent, SystemTime /*until*/, const Target& next) override {
-        skips.push_back(spent.model + " → " + next.model);
+    void on_skip(const Target& spent,
+                 SystemTime /*until*/,
+                 const Target& next,
+                 const Error* silent) override {
+        skips.push_back(spent.model + " → " + next.model +
+                        (silent != nullptr ? ": " + in_brief(*silent) : ""));
     }
+
+    void on_ask_again(const Error& error) override { again.push_back(in_brief(error)); }
 };
 
 Endpoint endpoint(std::string name, std::string profile = "", Dialect d = Dialect::openai_chat) {
@@ -1550,6 +1557,146 @@ TEST_CASE("router: a request that breaks the first one is told from an outage pa
     CHECK(r.error().status == 500);
     CHECK(asked == std::vector<std::string>{"a"});
     CHECK(r.error().no_help.size() == 1);
+}
+
+namespace {
+
+// A gateway that has lost its upstream, and one that answers.
+struct Hush {
+    FakeClock clock;
+    SilentTransport quiet{clock};
+    FakeTransport other;
+    FuelGauge gauge;
+    RecordingListener listener;
+    Provider first{endpoint("mar"), {.transport = quiet, .clock = &clock}};
+    Provider second{endpoint("openrouter"), {.transport = other, .clock = &clock}};
+
+    Router router(std::vector<Target> targets) {
+        auto r = Router::create(std::move(targets),
+                                {.clock = clock, .gauge = gauge, .listener = &listener});
+        REQUIRE(r.has_value());
+        return std::move(*r);
+    }
+
+    static Request long_one() {
+        auto request = hello();
+        request.max_tokens = 32'000; // 17.8 min at 30 tokens a second
+        return request;
+    }
+};
+
+using Minutes = std::vector<std::chrono::minutes>;
+
+} // namespace
+
+TEST_CASE("router: the next model is asked at once when a server only holds the line open",
+          "[provider][router]") {
+    // Failure first: the same one was asked five times, twice as patiently each time: 6.8 hours
+    // before the fallback was.
+    Hush w;
+    auto router = w.router({{&w.first, "glm"}, {&w.second, "glm"}});
+    RecordingSink sink;
+    const auto ask = [&] {
+        w.other.push_fixture("openrouter/text.sse");
+        const auto r = run(router.stream(Hush::long_one(), sink));
+        REQUIRE(r.has_value());
+        return r->provider;
+    };
+    CHECK(ask() == "openrouter");
+    CHECK(w.quiet.held == Minutes{std::chrono::minutes{18}});
+    CHECK(w.clock.sleeps.empty());
+    CHECK(w.listener.failovers == std::vector<std::string>{"0 → openrouter"});
+
+    // Nor does each step after it cost another 18 minutes.
+    CHECK(ask() == "openrouter");
+    CHECK(ask() == "openrouter");
+    CHECK(w.quiet.held.size() == 1);
+    CHECK(w.listener.skips ==
+          std::vector<std::string>(2, "glm → glm: nothing but keep-alives for 17 min"));
+
+    // It is asked again after four times as long, and no more patiently: somebody else can answer.
+    w.clock.advance(std::chrono::minutes{72});
+    CHECK(ask() == "openrouter");
+    CHECK(w.quiet.held == Minutes(2, std::chrono::minutes{18}));
+
+    // Once it answers it comes first again.
+    w.quiet.silent = 0;
+    w.clock.advance(std::chrono::minutes{72});
+    CHECK(ask() == "mar");
+    CHECK(ask() == "mar");
+}
+
+TEST_CASE("router: with nobody else to ask, a silent server is asked once more, then waited for",
+          "[provider][router]") {
+    // Failure first: five times inside the call, 6.8 hours in which nobody was told.
+    Hush w;
+    auto router = w.router({{&w.first, "glm"}});
+    RecordingSink sink;
+    const auto ask = [&] { return run(router.stream(Hush::long_one(), sink)); };
+    const auto r = ask();
+    REQUIRE_FALSE(r.has_value());
+    CHECK(is_retryable(r.error())); // whoever waits for an outage waits for this
+    CHECK(w.quiet.held == Minutes{std::chrono::minutes{18}, std::chrono::minutes{36}});
+    CHECK(w.listener.again == std::vector<std::string>{"nothing but keep-alives for 17 min"});
+
+    // In the rounds of that wait once each, as patiently as the last time and no more.
+    CHECK_FALSE(ask().has_value());
+    CHECK_FALSE(ask().has_value());
+    CHECK(w.quiet.held.size() == 4);
+    CHECK(w.quiet.held.back() == std::chrono::minutes{36});
+    CHECK(w.listener.again.size() == 1);
+    CHECK(w.listener.skips.empty());
+
+    // It is heard again: what comes later begins anew.
+    w.quiet.silent = 0;
+    CHECK(ask().has_value());
+    w.quiet.silent = 1;
+    w.quiet.held.clear();
+    CHECK(ask().has_value());
+    CHECK(w.quiet.held == Minutes{std::chrono::minutes{18}});
+}
+
+TEST_CASE("router: who only held the line open is asked when nobody else answers",
+          "[provider][router]") {
+    // Passed over for its silence, it must not be what ends or parks the call: it may be back.
+    Hush w;
+    auto router = w.router({{&w.first, "glm"}, {&w.second, "glm"}});
+    RecordingSink sink;
+    w.quiet.silent = 1;
+    w.other.push_fixture("openrouter/text.sse");
+    REQUIRE(run(router.stream(Hush::long_one(), sink)).has_value());
+
+    const auto how = GENERATE("its key is refused", "it is out of quota", "it is down");
+    CAPTURE(how);
+    if (how == std::string_view{"its key is refused"}) {
+        w.other.push(status(401));
+    } else if (how == std::string_view{"it is out of quota"}) {
+        w.gauge.mark_exhausted("openrouter", "glm", w.clock.now() + std::chrono::hours{5});
+    } else {
+        for (std::size_t i = 0; i <= Router::kBackoff.size(); ++i) {
+            w.other.push(status(503));
+        }
+    }
+    const auto r = run(router.stream(Hush::long_one(), sink));
+    REQUIRE(r.has_value());
+    CHECK(r->provider == "mar");
+    CHECK(w.listener.parks.empty());
+}
+
+TEST_CASE("router: a server that falls silent in mid-reply is passed over by the next call",
+          "[provider][router]") {
+    // The caller asks again (is_cut_off), and would sit through the same silence six times.
+    Hush w;
+    auto router = w.router({{&w.first, "glm"}, {&w.second, "glm"}});
+    RecordingSink sink;
+    w.quiet.before = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Hi\"}}]}\n\n";
+    const auto cut = run(router.stream(Hush::long_one(), sink));
+    REQUIRE_FALSE(cut.has_value());
+    CHECK(is_cut_off(cut.error()));
+    w.other.push_fixture("openrouter/text.sse");
+    CHECK(run(router.stream(Hush::long_one(), sink)).has_value());
+    CHECK(w.quiet.held.size() == 1);
+    CHECK(w.listener.skips.size() == 1); // no other line said why another one answers
 }
 
 TEST_CASE("router: each target is asked for at most what its list allows", "[provider][router]") {

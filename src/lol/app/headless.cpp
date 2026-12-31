@@ -629,7 +629,12 @@ int run_headless(const cli::Run& run,
     JsonObserver json(events);
     std::optional<RunBoard> opened_board; // outlives the session, whose agents report to the end
     auto session = Session::open(
-        Launch{.run = run, .cwd = cwd, .pick = {}, .resume_id = {}, .link = link.get()},
+        Launch{.run = run,
+               .cwd = cwd,
+               .pick = {},
+               .resume_id = {},
+               .link = link.get(),
+               .says = [](std::string_view line) { tell_stderr(std::format("lol: {}\n", line)); }},
         run.json ? &json : nullptr);
     if (!session) {
         return setup_failed(session.error());

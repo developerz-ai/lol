@@ -412,6 +412,39 @@ TEST_CASE("toolbox: only a line the user typed takes an agent from its foregroun
     CHECK(inbox->count() == 3); // the loop's to read
 }
 
+TEST_CASE("toolbox: what left an agent's history was not seen, for that agent", "[app]") {
+    test::ToolHarness h;
+    tools::Registry registry;
+    REQUIRE(tools::register_builtins(registry, {.forge = false, .tier = tools::Tier::main}));
+    tools::LocalExecutor executor{registry};
+    app::RegistryToolbox box{registry, executor, h.services, {{}, h.dir.path(), "s"}};
+    const auto file = std::filesystem::canonical(h.dir.path()) / "notes.txt";
+    std::ofstream(file) << "one\ntwo\n";
+    const auto as = [&](std::string_view agent, std::string id, std::string name, auto args) {
+        provider::ToolCall call;
+        call.id = std::move(id);
+        call.name = std::move(name);
+        call.args = std::move(args);
+        agent::CallContext ctx;
+        ctx.agent = agent;
+        ctx.cwd = file.parent_path();
+        return test::run(h.io, box.call(call, ctx)).result;
+    };
+    const json::object path{{"path", file.string()}};
+    const json::object text{{"path", file.string()}, {"content", "mine\n"}};
+    REQUIRE_FALSE(as("main", "r1", "read", path).is_error);
+    REQUIRE_FALSE(as("worker:a", "r1", "read", path).is_error);
+    const std::vector<std::string> gone{"r1"};
+    const std::vector<std::string> others{"r2", "r3"};
+    box.forget_shown("main", gone);
+    // Failure first: it went over the lines that only the summary's model had seen.
+    const auto refused = as("main", "w1", "write", text);
+    CHECK(refused.is_error);
+    CHECK(refused.content.contains("two"));
+    box.forget_shown("worker:a", others); // what it read stands in the messages that were kept
+    CHECK_FALSE(as("worker:a", "w2", "write", text).is_error);
+}
+
 TEST_CASE("toolbox: a write by any name outside the agent's files is refused", "[app][owner]") {
     test::ToolHarness h;
     tools::Registry registry;

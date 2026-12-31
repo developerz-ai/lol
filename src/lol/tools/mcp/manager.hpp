@@ -57,7 +57,8 @@ struct ManagerOptions {
     std::filesystem::path ulsp{};
     std::chrono::milliseconds connect_deadline{30'000}; // the whole handshake, per server
     std::chrono::milliseconds call_timeout{300'000};
-    std::chrono::milliseconds list_wait{8'000};    // a list of every server waits this long for one
+    // How long a list of every server waits for one, and a list asked for again for its answer.
+    std::chrono::milliseconds list_wait{8'000};
     std::chrono::milliseconds shutdown_limit{900}; // for every server together
     std::chrono::milliseconds backoff_min{1'000};  // after a server was connected: 1 s → 10 s
     std::chrono::milliseconds backoff_max{10'000};
@@ -121,7 +122,8 @@ public:
 
     // The tools of `ids` (all servers when empty), dialling each that is not connected; every dial
     // starts at once, then each is awaited: the connect deadline bounds it, and list_wait when all
-    // are listed. One that is still connecting then says so, and on_up tells when it is up.
+    // are listed. One that is still connecting then says so, and on_up tells when it is up. One
+    // named in `ids` that was up already is asked again where a change may have gone unheard.
     [[nodiscard]] boost::asio::awaitable<std::vector<Listed>> list(std::vector<std::string> ids);
 
     struct Found {
@@ -131,7 +133,8 @@ public:
         std::vector<std::string> near{}; // else the listed names a typo away from it
     };
 
-    // One tool of server `id`, dialled first when it is not connected.
+    // One tool of server `id`, dialled first when it is not connected, and asked for its list once
+    // more before the tool is said not to be there, where a change of it may have gone unheard.
     [[nodiscard]] boost::asio::awaitable<Found> find(std::string id, std::string tool);
 
     struct CodeServer {

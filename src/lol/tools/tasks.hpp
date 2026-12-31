@@ -47,7 +47,14 @@ struct JobSpec {
     std::function<bool(std::string_view line)> until{};
     std::chrono::milliseconds grace{2'000};
     std::chrono::milliseconds pipe_drain{2'000};
-    std::unique_ptr<HeavyLease> heavy{};                 // held until the job settles
+    std::unique_ptr<HeavyLease> heavy{};         // held until the job settles, or share_slot() says
+    std::chrono::milliseconds slot_idle{60'000}; // share_slot(): so long without work
+    // Behind a queue that is no lease (an external `heavy` in front of it): whether the command
+    // itself has begun. Until it has, no silence counts and no time of its own passes. Empty: it
+    // begins at once.
+    std::function<bool()> begun{};
+    // That it waits there, two seconds after it was put in; then `false`, once that is over.
+    std::function<void(bool waits)> on_queue{};
     std::function<const config::Scrubber*()> scrubber{}; // Services::scrubber, for its output
 };
 
@@ -101,6 +108,19 @@ public:
     void keep_log();
     // From here on the job may stay quiet as long as it likes: it turned out to be a server.
     void allow_silence();
+    // From here on it holds its slot of the heavy queue no longer than it builds. A server behind a
+    // build (`make dev`, `mvn spring-boot:run`, `tsc --watch`) held it until somebody stopped it,
+    // and every other build of the machine waited. Two things have to be so, as each alone is so of
+    // a build, too. It serves: `until` has matched, one of its processes listens on a port, or it
+    // says that it watches. And for slot_idle its processes did no work (process.hpp, worked): a
+    // compiler that says nothing has its CPU, a build's server that listens has a build beside it.
+    void share_slot();
+
+    // How long the command has stood in the queue of JobSpec::begun, so far; and whether it has
+    // left it. From any thread.
+    [[nodiscard]] std::chrono::milliseconds queued() const noexcept { return queued_.load(); }
+
+    [[nodiscard]] bool begun() const noexcept { return begun_; }
 
     // Callbacks run on the job's strand once it settles (registered before or after).
     void on_settled(std::function<void(const Job&)> fn);
@@ -127,6 +147,9 @@ private:
     Job(Strand strand, std::unique_ptr<Child> child, JobSpec spec);
     boost::asio::awaitable<void> read_loop();
     boost::asio::awaitable<void> watch_silence();
+    boost::asio::awaitable<void> await_begin();
+    boost::asio::awaitable<void> watch_slot();
+    [[nodiscard]] bool serves() const;
     boost::asio::awaitable<void> supervise();
     boost::asio::awaitable<void> do_kill(std::string reason);
     void stop_now(const std::string& reason) noexcept; // the ladder itself; strand or idle only
@@ -145,10 +168,13 @@ private:
     bool reading_ = true;
     bool killing_ = false;
     std::atomic<bool> settled_ = false; // read by owners on other strands
+    std::atomic<bool> begun_;
+    std::atomic<std::chrono::milliseconds> queued_{std::chrono::milliseconds(0)};
     JobResult result_;
-    boost::asio::steady_timer drain_signal_;          // cancelled when the reader hits EOF
-    boost::asio::steady_timer watch_timer_;           // the silence watchdog; cancelled on settle
-    boost::asio::steady_timer line_timer_;            // offer_once_quiet(); cancelled on settle
+    boost::asio::steady_timer drain_signal_; // cancelled when the reader hits EOF
+    boost::asio::steady_timer watch_timer_;  // the silence watchdog; cancelled on settle
+    boost::asio::steady_timer line_timer_;   // offer_once_quiet(); cancelled on settle
+    boost::asio::steady_timer queue_timer_;  // await_begin() or watch_slot(); cancelled on settle
     std::vector<boost::asio::steady_timer*> waiters_; // wait_for() timers, cancelled to wake it
     std::vector<std::function<void(const Job&)>> on_settled_;
     std::optional<std::string> matched_;

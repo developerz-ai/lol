@@ -32,7 +32,9 @@ struct ProxyConfig {
 
 // NOLINTEND(readability-redundant-member-init)
 
-// The proxy to use for `target`, or nullopt for a direct connection.
+// The proxy to use for `target`, or nullopt for a direct connection. This machine is always reached
+// directly, whatever NO_PROXY says: a proxy elsewhere would look for the server on its own machine,
+// and get the key with the request.
 // A configured but unparsable proxy URL is an error, never a silent bypass.
 [[nodiscard]] std::expected<std::optional<Url>, Error> proxy_for(const ProxyConfig& config,
                                                                  const Url& target);

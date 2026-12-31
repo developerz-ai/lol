@@ -373,6 +373,23 @@ public:
         forgotten.insert(forgotten.end(), paths.begin(), paths.end());
     }
 
+    std::vector<std::string> gone{}; // forget_shown: `<agent> <call>`, in order
+
+    void forget_shown(std::string_view agent, std::span<const std::string> calls) override {
+        std::scoped_lock lock(mu_);
+        for (const auto& call : calls) {
+            gone.push_back(std::format("{} {}", agent, call));
+        }
+    }
+
+    std::function<std::string()> files{}; // files_now; unset: nobody can tell
+
+    asio::awaitable<std::string> files_now(std::string_view /*agent*/,
+                                           std::filesystem::path /*start*/,
+                                           std::string /*since*/) override {
+        co_return files ? files() : std::string{};
+    }
+
     std::shared_ptr<tools::Reminders> reminders(std::string_view /*agent*/) override {
         return news;
     }

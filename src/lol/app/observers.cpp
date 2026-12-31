@@ -4,6 +4,7 @@
 #include "lol/agent/judge.hpp"
 #include "lol/app/redact.hpp"
 #include "lol/os/process.hpp"
+#include "lol/tools/heavy.hpp"
 #include "lol/ui/format.hpp"
 #include "lol/ui/text.hpp"
 
@@ -20,6 +21,7 @@
 #include <cerrno>
 #include <cstddef>
 #include <ctime>
+#include <filesystem>
 #include <format>
 #include <functional>
 #include <mutex>
@@ -181,6 +183,18 @@ void Fanout::on_wait(std::string_view provider,
 void Fanout::on_wait_over(std::string_view provider, bool answered) {
     for (auto* s : sinks_) {
         s->on_wait_over(provider, answered);
+    }
+}
+
+void Fanout::on_queue(std::string_view agent,
+                      std::string_view command,
+                      const tools::HeavyWait& wait,
+                      bool waits) {
+    const auto shown = clean(command);
+    const tools::HeavyWait holds{
+        .holder = clean(wait.holder), .repo = clean(wait.repo), .ahead = wait.ahead};
+    for (auto* s : sinks_) {
+        s->on_queue(agent, shown, holds, waits);
     }
 }
 
@@ -486,6 +500,18 @@ void JsonObserver::on_wait_over(std::string_view provider, bool answered) {
     events_.wait_over(provider, answered);
 }
 
+void JsonObserver::on_queue(std::string_view agent,
+                            std::string_view command,
+                            const tools::HeavyWait& wait,
+                            bool waits) {
+    const std::scoped_lock lock(mutex_);
+    if (waits) {
+        events_.queue(agent, command, wait);
+    } else {
+        events_.queue_over(agent, command);
+    }
+}
+
 void JsonObserver::on_restart(std::string_view agent) {
     const std::scoped_lock lock(mutex_);
     events_.restart(agent);
@@ -647,6 +673,30 @@ void StderrObserver::on_wait(std::string_view provider,
 void StderrObserver::on_wait_over(std::string_view provider, bool answered) {
     if (answered) {
         tell_stderr(std::format("lol: {} answers again\n", provider));
+    }
+}
+
+std::string queue_line(std::string_view command, const tools::HeavyWait& wait) {
+    auto line = std::format("`{}` waits for a heavy slot", command);
+    if (!wait.holder.empty()) {
+        const auto where = std::filesystem::path{wait.repo}.filename().string();
+        line += std::format(": `{}`{} has it", wait.holder, where.empty() ? "" : " in " + where);
+    }
+    if (wait.ahead > 0) {
+        line += std::format(", {} more wait{} before it", wait.ahead, wait.ahead == 1 ? "s" : "");
+    }
+    return line;
+}
+
+// Of any agent's command: no panel shows here what the others are at.
+void StderrObserver::on_queue(std::string_view agent,
+                              std::string_view command,
+                              const tools::HeavyWait& wait,
+                              bool waits) {
+    if (waits) {
+        tell_stderr(std::format("lol: ⏸ {}{}\n",
+                                agent == "main" ? "" : std::format("{}: ", agent),
+                                for_fd(STDERR_FILENO, queue_line(command, wait))));
     }
 }
 

@@ -1,6 +1,7 @@
 #include "lol/tools/tasks.hpp"
 
 #include "lol/config/scrub.hpp"
+#include "lol/tools/listening.hpp"
 
 #include <boost/asio/as_tuple.hpp>
 #include <boost/asio/co_spawn.hpp>
@@ -39,6 +40,7 @@ constexpr std::size_t kReminderBytes = 3000;
 constexpr std::size_t kReminderFailures = 10; // error lines ahead of those, of a task that failed
 constexpr milliseconds kLineQuiet{500};       // then a line without its break is offered to `until`
 constexpr milliseconds kClaimWait{100};       // kill_sync: for the strand to pick the ladder up
+constexpr milliseconds kInQueue{2'000};       // behind another queue: then the user is told
 // Printed between two looks with nothing new in it, it is a loop gone wild, not a sign of work.
 constexpr std::uint64_t kFlood = 1U << 20U;
 
@@ -66,6 +68,11 @@ milliseconds watch_period(milliseconds silence) {
     return std::clamp(silence / 4, milliseconds(10), milliseconds(1000));
 }
 
+// Each look reads /proc once: four in the minute that a server is given.
+milliseconds slot_period(milliseconds idle) {
+    return std::clamp(idle / 4, milliseconds(10), milliseconds(15'000));
+}
+
 // CI=1 alone ends no `jest --watch`: it keeps a script such as react-scripts from adding the flag.
 constexpr std::string_view kWatchMode =
     ". It looks like a watch mode, which ends only when it is stopped: run it once, without its "
@@ -90,9 +97,11 @@ Job::Job(Strand strand, std::unique_ptr<Child> child, JobSpec spec)
     , output_(spec_.log, OutputCapture::Limits{.always_spill = spec_.log_always, .fresh_log = true})
     , started_(spec_.clock())
     , last_output_(started_)
+    , begun_(!spec_.begun)
     , drain_signal_(strand_)
     , watch_timer_(strand_)
-    , line_timer_(strand_) {
+    , line_timer_(strand_)
+    , queue_timer_(strand_) {
     child_->set_grace(spec_.grace);
     output_.scrub_with(spec_.scrubber);
     if (spec_.until) {
@@ -195,6 +204,9 @@ asio::awaitable<void> Job::watch_silence() {
         if (spec_.silence.count() <= 0) {
             break; // `until` matched: no silence kill from here on
         }
+        if (!begun_) {
+            continue;
+        }
         const auto now = spec_.clock();
         const auto quiet = now - last_output_;
         if (quiet < spec_.silence / 2) {
@@ -239,10 +251,72 @@ asio::awaitable<void> Job::watch_silence() {
     }
 }
 
+// The command stands in the queue of a program in front of it, which says nothing and does nothing
+// there: two minutes of that were taken for a command that is stuck, and killed.
+asio::awaitable<void> Job::await_begin() {
+    auto self = shared_from_this();
+    const auto put_in = steady_clock::now();
+    bool told = false;
+    while (!settled_ && !killing_ && !begun_) {
+        const auto now = spec_.clock();
+        queued_ = duration_cast<milliseconds>(now - started_);
+        if (spec_.begun()) {
+            started_ = last_output_ = now;
+            begun_ = true;
+            break;
+        }
+        if (!told && spec_.on_queue && queued_.load() >= kInQueue) {
+            told = true;
+            spec_.on_queue(true);
+        }
+        queue_timer_.expires_after(next_look(steady_clock::now() - put_in));
+        co_await queue_timer_.async_wait(asio::as_tuple(asio::use_awaitable));
+    }
+    if (told) {
+        spec_.on_queue(false);
+    }
+    spec_.begun = {}; // and the file it looks at goes
+}
+
+bool Job::serves() const {
+    return matched_ || watches(spec_.command) || watches(output_.render()) ||
+           !listening_on(pgid_).empty();
+}
+
+asio::awaitable<void> Job::watch_slot() {
+    auto self = shared_from_this();
+    std::optional<Used> before;
+    steady_clock::time_point looked;
+    steady_clock::time_point idle_since;
+    while (spec_.heavy && !settled_ && !killing_) {
+        queue_timer_.expires_after(slot_period(spec_.slot_idle));
+        co_await queue_timer_.async_wait(asio::as_tuple(asio::use_awaitable));
+        if (settled_ || killing_ || child_->reaped()) {
+            break; // settle() gives it back
+        }
+        auto used = used_by(pgid_);
+        const auto now = spec_.clock();
+        // What a daemon outside does for a client (`docker`) shows nowhere. Behind a ready line the
+        // client of a server waits for no build.
+        const bool works = !before || !used.seen || (!used.client.empty() && !matched_) ||
+                           worked(*before, used, duration_cast<milliseconds>(now - looked));
+        before = std::move(used);
+        looked = now;
+        if (works) {
+            idle_since = now;
+        } else if (now - idle_since >= spec_.slot_idle && serves()) {
+            spec_.heavy.reset();
+        }
+    }
+}
+
 asio::awaitable<void> Job::supervise() {
     auto self = shared_from_this();
     asio::co_spawn(strand_, read_loop(), asio::detached);
     asio::co_spawn(strand_, watch_silence(), asio::detached);
+    if (!begun_) {
+        asio::co_spawn(strand_, await_begin(), asio::detached);
+    }
     (void)co_await child_->wait();
     // What ends together with it, a helper of git's or the last of a pipe, gets a moment to.
     asio::steady_timer moment(strand_);
@@ -353,6 +427,7 @@ void Job::settle() {
     settled_ = true;
     watch_timer_.cancel();
     line_timer_.cancel();
+    queue_timer_.cancel();
     wake_waiters();
     on_matched_.clear(); // settled without a match: never called
     for (auto& fn : std::exchange(on_settled_, {})) {
@@ -462,6 +537,14 @@ void Job::allow_silence() {
     });
 }
 
+void Job::share_slot() {
+    asio::post(strand_, [self = shared_from_this()] {
+        if (self->spec_.heavy && !self->settled_) {
+            asio::co_spawn(self->strand_, self->watch_slot(), asio::detached);
+        }
+    });
+}
+
 std::expected<void, std::string> TaskTable::adopt(std::string id,
                                                   std::shared_ptr<Job> job,
                                                   std::string description,
@@ -493,7 +576,8 @@ std::expected<void, std::string> TaskTable::adopt(std::string id,
         }
         tasks_.emplace(id, Entry{.job = job, .description = description});
     }
-    job->keep_log();                              // before the reminder below names the log
+    job->keep_log(); // before the reminder below names the log
+    job->share_slot();
     auto held = Reminders::expect(notify, false); // let go with the callback, after its push
     job->on_settled([id, description, notify, held = std::move(held), told = told_](const Job& j) {
         if (told) {

@@ -50,6 +50,10 @@ public:
                  std::chrono::system_clock::time_point since,
                  std::string_view why) override;
     void on_wait_over(std::string_view provider, bool answered) override;
+    void on_queue(std::string_view agent,
+                  std::string_view command,
+                  const tools::HeavyWait& wait,
+                  bool waits) override;
     void on_judging(std::string_view model) override;
     void on_ask(std::string_view agent, std::string_view model) override;
     void on_restart(std::string_view agent) override;
@@ -189,6 +193,9 @@ void tell_stderr(std::string_view text) noexcept;
 [[nodiscard]] std::string out_of_fuel(const provider::Park& park,
                                       std::chrono::system_clock::time_point now);
 
+// "`make test` waits for a heavy slot: `bin/check` in api has it, 2 more wait before it".
+[[nodiscard]] std::string queue_line(std::string_view command, const tools::HeavyWait& wait);
+
 // `lol -p` on stderr: why the run stands still, and what the user should know. stdout stays the
 // report's, or the --json stream's.
 class StderrObserver final : public agent::Observer {
@@ -198,6 +205,10 @@ public:
                  std::chrono::system_clock::time_point since,
                  std::string_view why) override;
     void on_wait_over(std::string_view provider, bool answered) override;
+    void on_queue(std::string_view agent,
+                  std::string_view command,
+                  const tools::HeavyWait& wait,
+                  bool waits) override;
     void on_notice(std::string_view text) override;
 };
 
@@ -229,6 +240,10 @@ public:
                  std::chrono::system_clock::time_point since,
                  std::string_view why) override;
     void on_wait_over(std::string_view provider, bool answered) override;
+    void on_queue(std::string_view agent,
+                  std::string_view command,
+                  const tools::HeavyWait& wait,
+                  bool waits) override;
     void on_restart(std::string_view agent) override;
     void on_notice(std::string_view text) override;
 

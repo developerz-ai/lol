@@ -927,8 +927,11 @@ Error submodules_failed(const fs::path& tree, const std::string& line, std::stri
                  .fix = line};
 }
 
-std::expected<Prepared, Error>
-prepare_worktree(const fs::path& start, std::string_view name, const RunCommand& run) {
+// `checkout`: see ensure_worktree().
+std::expected<Prepared, Error> prepare_worktree(const fs::path& start,
+                                                std::string_view name,
+                                                const RunCommand& run,
+                                                const RunCommand& checkout) {
     if (auto ok = check_worktree_name(name); !ok) {
         return std::unexpected(ok.error());
     }
@@ -1007,13 +1010,14 @@ prepare_worktree(const fs::path& start, std::string_view name, const RunCommand&
                 repo_root, wt.path.parent_path() / std::format("{}-{}", now, name), wt.branch, run);
             branch->exit = 1; // made again from HEAD below
         }
-        const auto path = wt.path.string();
-        auto added =
-            branch->exit == 0
-                ? git_ok(run, repo_root, {"worktree", "add", "--quiet", path, wt.branch})
-                : git_ok(run, repo_root, {"worktree", "add", "--quiet", "-b", wt.branch, path});
-        if (!added) {
-            return std::unexpected(added.error());
+        std::vector<std::string> add{"worktree", "add", "--quiet"};
+        if (branch->exit == 0) {
+            add.insert(add.end(), {wt.path.string(), wt.branch});
+        } else {
+            add.insert(add.end(), {"-b", wt.branch, wt.path.string()});
+        }
+        if (auto added = git_ok(checkout ? checkout : run, repo_root, add); !added) {
+            return std::unexpected(std::move(added.error()));
         }
         wt.created = true;
     }
@@ -1131,8 +1135,9 @@ std::expected<Worktree, Error> ensure_worktree(const fs::path& repo_root,
                                                std::string_view name,
                                                const RunCommand& run,
                                                const RunCommand& setup_run,
-                                               const config::Scrubber* known) {
-    auto prepared = prepare_worktree(repo_root, name, run);
+                                               const config::Scrubber* known,
+                                               const RunCommand& checkout) {
+    auto prepared = prepare_worktree(repo_root, name, run, checkout);
     if (!prepared) {
         return std::unexpected(std::move(prepared.error()));
     }
@@ -1242,10 +1247,12 @@ struct Opened {
     std::shared_ptr<tools::UniqueFd> live;
 };
 
-std::expected<Opened, std::string>
-open_locked(const fs::path& root, const std::string& name, const RunCommand& run) {
+std::expected<Opened, std::string> open_locked(const fs::path& root,
+                                               const std::string& name,
+                                               const RunCommand& run,
+                                               const RunCommand& checkout) {
     for (int attempt = 0; attempt < 3; ++attempt) {
-        auto prepared = prepare_worktree(root, name, run);
+        auto prepared = prepare_worktree(root, name, run, checkout);
         if (!prepared) {
             return std::unexpected(flat(prepared.error()));
         }
@@ -1287,8 +1294,10 @@ auto on_pool(const boost::asio::any_io_executor& pool, F f)
 boost::asio::awaitable<std::expected<agent::Worktrees::Lease, std::string>>
 GitWorktrees::open(std::string name) {
     namespace asio = boost::asio;
-    auto opened = co_await on_pool(
-        blocking_, [root = repo_root_, n = name, run = run_] { return open_locked(root, n, run); });
+    auto opened = co_await on_pool(blocking_,
+                                   [root = repo_root_, n = name, run = run_, checkout = checkout_] {
+                                       return open_locked(root, n, run, checkout);
+                                   });
     if (!opened) {
         co_return std::unexpected(std::move(opened.error()));
     }
@@ -1317,7 +1326,7 @@ GitWorktrees::open(std::string name) {
         // of the pool waits for it.
         std::unique_ptr<tools::HeavyLease> slot;
         if (step->heavy && heavy_ != nullptr) {
-            auto got = co_await heavy_->acquire(std::format("worktree setup {}", name));
+            auto got = co_await heavy_->acquire(std::format("worktree setup {}", name), {});
             if (!got) {
                 co_return std::unexpected(std::move(got.error()));
             }

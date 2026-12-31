@@ -1,8 +1,9 @@
 // write (contracts § 3): create or replace a whole file, atomically (temp → fsync → rename,
 // keeping mode, through symlinks; a hard-linked file is refused). Refuses omission placeholders,
-// pasted read prefixes, .git/ and lockfiles. A file this agent has not read as it is now is
-// replaced only when git has its very bytes at HEAD; else the refusal carries its text, and the
-// next try goes through. A scratch-looking file at the repo root goes to tmp/lol/ (hygiene guard).
+// pasted read prefixes, .git/ and lockfiles. A file of which this agent has not read every line as
+// it is now is replaced only when git has its very bytes at HEAD; else the refusal carries what the
+// agent has not seen, and the next try goes through once that was all. A scratch-looking file at
+// the repo root goes to tmp/lol/ (hygiene guard).
 
 #include "lol/config/scrub.hpp"
 #include "lol/guards/guards.hpp"
@@ -43,8 +44,10 @@ constexpr std::chrono::milliseconds kGitDeadline{30'000};
 struct WriteDone {
     Written written{};
     std::size_t lines = 0;
-    std::string
-        unread{}; // nothing was written, since the agent has not read the file as it is: why
+    // Nothing was written, since the agent has not read the file as it is: why, and from which line
+    // on it has not.
+    std::string unread{};
+    std::int64_t unread_from = 1;
 };
 
 struct AtHead {
@@ -87,33 +90,38 @@ std::string brings_back(const std::filesystem::path& path, const std::filesystem
                        guards::shell_word(path.filename().string()));
 }
 
-// The refusal of a write over what the agent has not read. The text comes with it and counts as
-// read, as if it had asked: the next try is then the write, not a read.
+// The refusal of a write over what the agent has not read, from line `from` on. The text comes with
+// it and counts as read, as if it had asked: the next try is then the write, not a read.
 boost::asio::awaitable<ToolResult>
-unread(std::string why, const std::filesystem::path& path, Ctx& ctx) {
-    const Args args{{"path", path.string()}};
+unread(std::string why, std::int64_t from, const std::filesystem::path& path, Ctx& ctx) {
+    const Args args{{"path", path.string()}, {"offset", from}};
     auto page = co_await read_tool().run(args, ctx);
-    if (page.is_error || page.image || page.forget_on_spill.empty()) { // no text of it was shown
+    const auto seen = ctx.agent.files.seen_as(path);
+    // no text of it was shown
+    if (page.is_error || page.image || page.forget_on_spill.empty() || !seen) {
         co_return fail(std::format(
             "{}; read it first (a blind write would discard its content), or use edit", why));
     }
-    page.is_error = true;
-    if (page.content.contains("\n… more lines follow; ") ||
-        page.content.contains(" … [line cut at ")) { // a part of it: that is no read of the file
-        ctx.agent.files.forget(path);
-        page.content =
-            std::format("{}. Nothing was written, since that would discard what you have "
-                        "not seen. A part of its text is below: read the rest first, or "
-                        "use edit.\n{}",
-                        why,
-                        page.content);
-        co_return page;
+    if (seen->whole) {
+        ctx.agent.files.outlive_once(path);
     }
+    const std::string_view what = from == 1 ? "Its text" : "The rest of it";
+    const auto next =
+        seen->whole ? std::format("{} is below and counts as read: write again, or use edit", what)
+        : seen->cut != 0 // reading on would end here again
+            ? std::format("Line {} is longer than read shows: change the file with edit, or delete "
+                          "it first if all of it is to go",
+                          seen->cut)
+            : std::format("A part of {} is below: read the rest first, from offset={} on, or use "
+                          "edit",
+                          from == 1 ? "its text" : "the rest",
+                          seen->unseen);
+    page.is_error = true;
     page.content =
         std::format("{}. Nothing was written, since that would discard what you have not "
-                    "seen. Its text is below and counts as read: write again, or use "
-                    "edit.\n{}",
+                    "seen. {}.\n{}",
                     why,
+                    next,
                     page.content);
     co_return page;
 }
@@ -224,23 +232,27 @@ std::expected<WriteDone, std::string> write_locked(PathLocks& locks,
         if (!now) {
             return std::unexpected(now.error());
         }
-        const bool committed = !seen && at_head && at_head->hash == now->hash;
+        // Looked up only where not all of the file was read.
+        const bool committed = at_head && at_head->hash == now->hash;
         if (auto safe = keeps_keys(*file, content, known, committed); !safe) {
             return std::unexpected(std::move(safe.error()));
         }
-        if (!seen) {
-            if (!committed) {
-                return WriteDone{
-                    .unread = std::format("{} exists and you have not read it", path.string())};
+        if (!seen && !committed) {
+            return WriteDone{.unread =
+                                 std::format("{} exists and you have not read it", path.string())};
+        }
+        if (seen && !committed) {
+            if (auto current = fresh(path, *seen, now->hash); !current) {
+                auto why = std::move(current.error());
+                why.resize(std::min(why.size(), why.rfind("; read it again")));
+                return WriteDone{.unread = std::move(why)};
             }
-        } else if (auto current = fresh(path, *seen, now->hash); !current) {
-            auto why = std::move(current.error());
-            why.resize(std::min(why.size(), why.rfind("; read it again")));
-            return WriteDone{.unread = std::move(why)};
-        } else if (!seen->whole) {
-            return WriteDone{.unread = std::format("{}: you have edited it, but never read all of "
-                                                   "it as it is now",
-                                                   path.string())};
+            if (!seen->whole) {
+                return WriteDone{
+                    .unread = std::format("{}: you do not have all of it as it is now in view",
+                                          path.string()),
+                    .unread_from = seen->unseen};
+            }
         }
         // Its conventions and its own read prefixes are judged on its head: a big file is never
         // loaded for that.
@@ -319,7 +331,7 @@ boost::asio::awaitable<ToolResult> run_write(const Args& args, Ctx& ctx) {
     const auto seen = ctx.agent.files.seen_as(path);
     std::optional<AtHead> committed;
     std::error_code ec;
-    if (!seen && std::filesystem::is_regular_file(*target, ec)) {
+    if (!(seen && seen->whole) && std::filesystem::is_regular_file(*target, ec)) {
         committed = co_await at_head(*target, ctx);
     }
 
@@ -341,12 +353,13 @@ boost::asio::awaitable<ToolResult> run_write(const Args& args, Ctx& ctx) {
         co_return fail(done.error());
     }
     if (!done->unread.empty()) {
-        co_return co_await unread(std::move(done->unread), path, ctx);
+        co_return co_await unread(std::move(done->unread), done->unread_from, path, ctx);
     }
-    record_write(ctx.agent, path, done->written);
+    record_write(ctx.agent, path, done->written, ctx.call_id);
     if (committed) {
-        note += std::format("\n[you had not read it: {} lines are gone, just as git has them; `{}` "
+        note += std::format("\n[you had not read {}: {} lines are gone, just as git has them; `{}` "
                             "brings them back]",
+                            seen ? "all of it" : "it",
                             committed->lines,
                             brings_back(*target, ctx.cwd));
     }

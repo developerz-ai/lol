@@ -4,6 +4,7 @@
 #include "lol/tools/web/fetch.hpp"
 
 #include "lol/config/scrub.hpp"
+#include "lol/guards/shell.hpp"
 #include "lol/simd/utf8.hpp"
 #include "lol/tools/executor.hpp"
 #include "lol/tools/fs.hpp"
@@ -12,21 +13,26 @@
 #include "lol/tools/state.hpp"
 #include "lol/tools/web/charset.hpp"
 #include "lol/tools/web/chrome.hpp"
+#include "lol/tools/web/host.hpp"
 #include "lol/tools/web/html.hpp"
 #include "lol/tools/web/summarizer.hpp"
 #include "lol/tools/workers.hpp"
 
 #include <openssl/evp.h>
 
+#include <boost/asio/as_tuple.hpp>
 #include <boost/asio/co_spawn.hpp>
 #include <boost/asio/deferred.hpp>
+#include <boost/asio/experimental/awaitable_operators.hpp>
 #include <boost/asio/experimental/parallel_group.hpp>
 #include <boost/asio/ip/address.hpp>
+#include <boost/asio/steady_timer.hpp>
 #include <boost/asio/this_coro.hpp>
 #include <boost/asio/use_awaitable.hpp>
 #include <boost/json/monotonic_resource.hpp>
 #include <boost/json/parse.hpp>
 #include <boost/json/serialize.hpp>
+#include <boost/url/pct_string_view.hpp>
 
 #include <algorithm>
 #include <array>
@@ -159,6 +165,66 @@ std::string base64(std::string_view bytes) {
                                    static_cast<int>(bytes.size()));
     out.resize(static_cast<std::size_t>(std::max(n, 0)));
     return out;
+}
+
+std::string with_login(std::string url, std::string_view login) {
+    if (!login.empty()) {
+        url.insert(url.find("://") + 3, std::format("{}@", login));
+    }
+    return url;
+}
+
+// The scheme, host and port of a URL without a login.
+std::string origin_of(std::string_view url) {
+    return lower(url.substr(0, url.find_first_of("/?#", url.find("://") + 3)));
+}
+
+std::string basic_auth(std::string_view login) {
+    const auto encoded = boost::urls::make_pct_string_view(login);
+    auto words = encoded ? encoded->decode() : std::string(login);
+    if (!login.contains(':')) {
+        words += ':'; // no password: the token of `https://<token>@host/`
+    }
+    return "Basic " + base64(words);
+}
+
+// One request, the body with it, over in `limit`. The transport ends a server that is silent, but
+// not one that says something now and then for ever.
+asio::awaitable<std::expected<HttpResponse, std::string>>
+within(Http& http, HttpRequest req, std::chrono::milliseconds limit) {
+    struct SoFar {
+        std::size_t bytes = 0;
+        bool events = false;
+    };
+
+    const auto so_far = std::make_shared<SoFar>();
+    req.enough = [so_far](std::string_view body) {
+        constexpr std::array<std::string_view, 5> kFields{":", "data:", "event:", "id:", "retry:"};
+        so_far->bytes = body.size();
+        so_far->events = std::ranges::any_of(
+            kFields, [body](std::string_view field) { return body.starts_with(field); });
+        return false;
+    };
+    const auto url = req.url;
+    asio::steady_timer timer(co_await asio::this_coro::executor, limit);
+    using namespace asio::experimental::awaitable_operators;
+    auto raced = co_await (http.request(std::move(req)) ||
+                           timer.async_wait(asio::as_tuple(asio::use_awaitable)));
+    if (raced.index() == 0) {
+        co_return std::get<0>(std::move(raced));
+    }
+    if (std::get<0>(std::get<1>(raced)) == asio::error::operation_aborted) {
+        co_return std::unexpected(std::string("cancelled")); // the caller was
+    }
+    co_return std::unexpected(std::format(
+        "not at its end after {} s and {} bytes: {}. For what it says at first, bash: `curl -sN -m "
+        "10 {}`",
+        std::chrono::duration_cast<std::chrono::seconds>(limit).count(),
+        so_far->bytes,
+        so_far->events
+            ? "it is an endless stream (server-sent events), not a page"
+            : "it is an endless stream (a live log, a camera), or its server is very slow",
+        guards::shell_word(url)));
 }
 
 struct Item {
@@ -507,12 +573,12 @@ struct Shown {
 };
 
 asio::awaitable<std::expected<Shown, std::string>> through_chrome(const Request& req,
-                                                                  const std::string& url) {
+                                                                  const Fetched& plain) {
     auto browser = co_await req.chrome->get();
     if (!browser) {
         co_return std::unexpected(browser.error());
     }
-    auto r = co_await (*browser)->render(url);
+    auto r = co_await (*browser)->render(with_login(plain.final_url, plain.login));
     if (!r) {
         co_return std::unexpected(r.error());
     }
@@ -542,7 +608,8 @@ asio::awaitable<Item> fetch_one(Request req, std::string url, std::size_t index)
         }
     }
     if (!got) {
-        co_return Item{.text = std::format("## {}\nerror: {}", url, got.error()), .ok = false};
+        co_return Item{.text = std::format("## {}\nerror: {}", without_login(url), got.error()),
+                       .ok = false};
     }
     const auto& f = *got;
     const auto type = lower(f.content_type);
@@ -553,7 +620,7 @@ asio::awaitable<Item> fetch_one(Request req, std::string url, std::size_t index)
     std::string via;  // how the page was read, when not by a plain request
     std::string note; // what the reader should know about the text below
     if (!req.raw && looks_blocked(f.status, type, f.body)) {
-        auto r = co_await through_chrome(req, f.final_url);
+        auto r = co_await through_chrome(req, f);
         if (!r) {
             co_return Item{
                 .text = std::format("## {}\nstatus: {}\nblocked ({}). A browser MCP server can do "
@@ -625,8 +692,7 @@ asio::awaitable<Item> fetch_one(Request req, std::string url, std::size_t index)
             std::ranges::count_if(content, [](unsigned char c) { return std::isspace(c) == 0; });
         if (static_cast<std::size_t>(visible) < kNoText &&
             lower(body).find("<script") != std::string::npos) {
-            if (auto r = co_await through_chrome(req, f.final_url);
-                r && !r->page.markdown.empty()) {
+            if (auto r = co_await through_chrome(req, f); r && !r->page.markdown.empty()) {
                 title = r->page.title.empty() ? title : std::move(r->page.title);
                 content = std::move(r->page.markdown);
                 where = std::move(r->final_url);
@@ -638,7 +704,7 @@ asio::awaitable<Item> fetch_one(Request req, std::string url, std::size_t index)
                 const auto failed =
                     r ? std::format("headless Chrome shows no text in it either; see it with web "
                                     "{{urls: [\"{}\"], look: \"desktop\"}}",
-                                    f.url)
+                                    without_login(f.url))
                       : std::format("headless Chrome could not read it: {}", r.error());
                 status = r && r->status >= 400 ? r->status : status;
                 if (visible == 0) {
@@ -847,9 +913,10 @@ std::string full_url(std::string_view typed) {
     if (scheme != std::string_view::npos && typed.find_first_of("/?#.") > scheme) {
         return encode_url(typed);
     }
-    // An IPv6 address stands in brackets, and holds colons of its own.
-    const auto host =
-        typed.substr(0, typed.starts_with('[') ? typed.find(']') + 1 : typed.find_first_of("/:?#"));
+    // An IPv6 address stands in brackets, and holds colons of its own; a login stands in front.
+    auto host = typed.substr(0, typed.find_first_of("/?#"));
+    host.remove_prefix(host.rfind('@') + 1); // none: npos + 1 is 0
+    host = host.substr(0, host.starts_with('[') ? host.find(']') + 1 : host.find(':'));
     return encode_url(std::format("{}{}", private_host(host) ? "http://" : "https://", typed));
 }
 
@@ -1027,6 +1094,8 @@ FetchState::shared(Http& http, std::string url, bool raw) {
 asio::awaitable<std::expected<Fetched, std::string>>
 FetchState::fetch(Http& http, std::string url, bool raw) {
     Fetched out{.url = url, .final_url = encode_url(url)};
+    std::string login;        // a URL named it,
+    std::string login_origin; // for this server and no other
     bool refreshed = false;
     auto headers = chrome_headers();
     if (!raw) {
@@ -1038,6 +1107,12 @@ FetchState::fetch(Http& http, std::string url, bool raw) {
         }
     }
     for (;;) {
+        // No request line has one: the server is told in a header.
+        if (auto named = take_login(out.final_url); !named.empty()) {
+            login = std::move(named);
+            login_origin = origin_of(out.final_url);
+        }
+        out.login = origin_of(out.final_url) == login_origin ? login : std::string();
         const auto parts = split_url(out.final_url);
         if (!parts || (parts->scheme != "http" && parts->scheme != "https") ||
             parts->host.empty()) {
@@ -1049,13 +1124,16 @@ FetchState::fetch(Http& http, std::string url, bool raw) {
         if (auto cookie = jar_.header_for(out.final_url); !cookie.empty()) {
             req.headers.emplace_back("Cookie", std::move(cookie));
         }
+        if (!out.login.empty()) {
+            req.headers.emplace_back("Authorization", basic_auth(out.login));
+        }
         std::expected<HttpResponse, std::string> resp;
         {
             auto slots = host_slots(parts->host);
             // Host slot first: a request parked behind its host never holds one of the 8.
             const auto host_permit = co_await slots->take();
             const auto permit = co_await in_flight_.take();
-            resp = co_await http.request(std::move(req));
+            resp = co_await within(http, std::move(req), limits_.page);
         }
         if (!resp) {
             co_return std::unexpected(resp.error());
@@ -1085,8 +1163,9 @@ FetchState::fetch(Http& http, std::string url, bool raw) {
         }
         auto resolved = resolve_url(out.final_url, *next);
         if (!resolved) {
-            co_return std::unexpected(
-                std::format("bad redirect target \"{}\" from {}", *next, out.final_url));
+            co_return std::unexpected(std::format("bad redirect target \"{}\" from {}",
+                                                  without_login(encode_url(*next)),
+                                                  out.final_url));
         }
         out.final_url = std::move(*resolved);
     }

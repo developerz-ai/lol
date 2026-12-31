@@ -1,7 +1,8 @@
 // The bytes of a request. A vendor's prompt cache is keyed by them, and so is Claude's signed
 // thinking: one key that moves makes every user's next request a cold read of the whole
 // conversation. So what v1.13.0 sent, which still built a tree of it, is kept, and each case has to
-// come out the same.
+// come out the same. Changed since then: calls that had the whole conversation refused, by their
+// arguments (no JSON of an object), their id (Claude) or their name.
 
 #include "lol/provider/estimate.hpp"
 #include "lol/provider/json_util.hpp"
@@ -71,7 +72,7 @@ std::vector<std::string> lines_now() {
 
 } // namespace
 
-TEST_CASE("encode: every body is, byte for byte, what v1.13 sent", "[provider][encode]") {
+TEST_CASE("encode: every body is, byte for byte, the one that is kept", "[provider][encode]") {
     const auto now = lines_now();
     // Read once, before anything else runs in this test.
     // NOLINTNEXTLINE(concurrency-mt-unsafe)

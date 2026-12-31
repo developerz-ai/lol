@@ -975,6 +975,35 @@ TEST_CASE("grep and glob: a glob from the cwd under a path, a directory, a list"
     CHECK(glob(".", "src/api/") == "src/api/a.ts");
 }
 
+TEST_CASE("grep: a glob from `./`, or through a linked directory, finds its files, by either "
+          "engine",
+          "[tools][grep]") {
+    // `./src/**` matched nothing and said "no matches"; the engine that runs without rg said so of
+    // a linked directory as well.
+    ToolHarness h;
+    const lol::test::ScopedEnv home({{"HOME", h.dir.path().c_str()}});
+    (void)put(h.dir, "src/a.ts", "needle\n");
+    (void)put(h.dir, "top.ts", "needle\n");
+    (void)put(h.dir, ".lol/config.toml", "needle = \"sk-test\"\n");
+    std::filesystem::create_directory_symlink("src", h.dir / "lsrc");
+    std::filesystem::create_directory_symlink("..", h.dir / "src/up");
+    std::filesystem::create_directory_symlink(".lol", h.dir / "state");
+    with_each_engine([&](bool with_rg) {
+        const auto grep = [&h](std::string_view glob) {
+            return h.call(grep_tool(), {{"pattern", "needle"}, {"glob", glob}}).content;
+        };
+        INFO(with_rg);
+        CHECK(grep("./src/**") == "src/a.ts\n1:needle");
+        CHECK(grep("src//*.ts") == "src/a.ts\n1:needle");
+        CHECK(grep("{./src/*.ts,*.md}") == "src/a.ts\n1:needle");
+        CHECK(grep("./*.ts") == "top.ts\n1:needle");
+        CHECK(grep("!./src/**") == "top.ts\n1:needle");
+        CHECK(grep("lsrc/**") == "lsrc/a.ts\n1:needle");
+        CHECK(grep("lsrc/up/lsrc/*.ts") == "lsrc/up/lsrc/a.ts\n1:needle");
+        CHECK(grep("state/**") == "no matches"); // lol's keys, whatever the link is called
+    });
+}
+
 TEST_CASE("grep: a line of .gitignore that is no pattern is skipped, as git does",
           "[tools][grep]") {
     // rg ends with 2 for it: "no matches" was the error "rg failed", every match had a note.

@@ -3,6 +3,7 @@
 // differences. Caching is automatic upstream, but for the models cached_by_mark(): those get
 // Anthropic-style cache_control blocks where the host passes them on.
 
+#include "lol/provider/call_ids.hpp"
 #include "lol/provider/dialect.hpp"
 #include "lol/provider/dialect_util.hpp"
 #include "lol/provider/estimate.hpp"
@@ -36,7 +37,11 @@ bool has_part(const Message& m) {
 class ChatEncoder {
 public:
     ChatEncoder(const Endpoint& endpoint, const Request& request)
-        : endpoint_(endpoint), request_(request), q_(endpoint.quirks), out_(body_bytes(request)) {}
+        : endpoint_(endpoint)
+        , request_(request)
+        , q_(endpoint.quirks)
+        , claude_(detail::is_claude(detail::true_name(endpoint, request)))
+        , out_(body_bytes(request)) {}
 
     net::Request encode() {
         out_.begin_object()
@@ -182,6 +187,7 @@ private:
 
     void append_assistant(const Message& m) {
         const bool calls = has_part<ToolCall>(m);
+        ids_.next_turn();
         out_.begin_object().member("role", "assistant").key("content");
         if (calls && !q_.non_null_assistant_content && !has_text(m)) {
             out_.null();
@@ -192,8 +198,11 @@ private:
             out_.key("tool_calls").begin_array();
             for (const auto& part : m.parts) {
                 if (const auto* call = std::get_if<ToolCall>(&part)) {
-                    out_.begin_object().member("id", call->id).member("type", "function");
-                    out_.key("function").begin_object().member("name", call->name);
+                    out_.begin_object()
+                        .member("id", ids_.call(call->id, !claude_))
+                        .member("type", "function");
+                    out_.key("function").begin_object();
+                    out_.member("name", detail::tool_name(call->name, spare_));
                     detail::write_arguments(out_, *call).end_object().end_object();
                     names_.emplace_back(call->id, call->name);
                 }
@@ -215,8 +224,7 @@ private:
             return th != nullptr && !th->redacted && !th->text.empty() ? th : nullptr;
         };
         // Claude reads none of its own thinking without the signature, which is in details.
-        if (replays && std::ranges::any_of(m.parts, plain) &&
-            !detail::is_claude(detail::true_name(endpoint_, request_))) {
+        if (replays && std::ranges::any_of(m.parts, plain) && !claude_) {
             out_.key("reasoning_content").begin_string();
             for (const auto& part : m.parts) {
                 if (const auto* th = plain(part)) {
@@ -267,13 +275,14 @@ private:
     void append_tool_results(const Message& m) {
         for (const auto& part : m.parts) {
             if (const auto* r = std::get_if<ToolResult>(&part)) {
-                out_.begin_object().member("role", "tool").member("tool_call_id", r->call_id);
+                out_.begin_object().member("role", "tool");
+                out_.member("tool_call_id", ids_.result(r->call_id));
                 out_.key("content");
                 const auto begin = out_.size();
                 out_.string(r->content);
                 note_content(begin);
                 if (q_.tool_result_name) {
-                    out_.member("name", name_of(r->call_id));
+                    out_.member("name", detail::tool_name(name_of(r->call_id), spare_));
                 }
                 out_.end_object();
             } else if (const auto* img = std::get_if<Image>(&part)) {
@@ -418,8 +427,11 @@ private:
     const Endpoint& endpoint_;
     const Request& request_;
     const Quirks& q_;
+    bool claude_;
     json::Writer out_;
+    detail::CallIds ids_{};
     std::vector<Call> names_{};
+    std::string spare_{}; // detail::tool_name()'s
     std::vector<const Image*> pending_images_{};
     Content newest_{};
     Content before_{};      // the newest before the last answer that stands before newest_
@@ -472,7 +484,7 @@ Usage usage_of(const boost::json::object& u) {
 
 class ChatDecoder final : public Decoder {
 public:
-    void on_event(std::string_view /*event*/, std::string_view data, EventSink& out) override {
+    void on_event(std::string_view event, std::string_view data, EventSink& out) override {
         if (data == "[DONE]") {
             finish(out);
             done_ = true;
@@ -481,11 +493,11 @@ public:
         const detail::EventJson parsed(data);
         const auto* o = parsed.object();
         if (o == nullptr) {
-            detail::malformed(data, out);
+            detail::no_object(event, data, out);
             return;
         }
-        if (const auto* error = json::object_at(*o, "error")) {
-            out.on_event(ProviderError{detail::status_of_error(*error), data});
+        if (const auto status = detail::status_of_event(event, *o)) {
+            out.on_event(ProviderError{*status, data});
             return;
         }
         if (const auto status = detail::base_resp_status(*o)) {
@@ -629,19 +641,27 @@ private:
     void on_tool_delta(const boost::json::object& call, std::int64_t position, EventSink& out) {
         const auto index = json::int_at(call, "index").value_or(position);
         const auto* fn = json::object_at(call, "function");
+        const auto name = fn != nullptr ? json::string_at(*fn, "name") : std::string_view{};
         const auto said_id = json::string_at(call, "id");
         // Calls are keyed by `index`, the wire's own key: an id or name on an index that has a
         // call is that call's (a late id), and a new index starts one. Only two ids the server
         // gave on one index are two calls: some servers number every call 0.
-        auto it = std::ranges::find(calls_ | std::views::reverse, index, &Call::index).base();
+        const auto newest = calls_ | std::views::reverse;
+        auto it = std::ranges::find(newest, index, &Call::index).base();
+        // Some give every call of a reply one id. A new index that names a tool is a call of its
+        // own then, and one that names none goes on with the call of that id.
+        const auto same_id =
+            said_id.empty() ? calls_.begin() : std::ranges::find(newest, said_id, &Call::id).base();
+        if (it == calls_.begin() && name.empty()) {
+            it = same_id;
+        }
         if (it == calls_.begin() ||
             (!said_id.empty() && std::prev(it)->named && std::prev(it)->id != said_id)) {
-            const bool named = !said_id.empty();
+            const bool named = !said_id.empty() && same_id == calls_.begin();
             calls_.push_back(
                 {index, named ? std::string{said_id} : detail::synthetic_call_id(), false, named});
             it = calls_.end();
-            out.on_event(
-                ToolCallStart{calls_.back().id, fn != nullptr ? json::string_at(*fn, "name") : ""});
+            out.on_event(ToolCallStart{calls_.back().id, name});
         }
         const auto& id = std::prev(it)->id;
         if (fn == nullptr) {
@@ -670,7 +690,7 @@ private:
         std::int64_t index{};
         std::string id{};
         bool closed{};
-        bool named{}; // the id is the server's, not made up here
+        bool named{}; // the id is the server's, and this call's alone: not made up here
     };
 
     std::string refusal_{}; // the model's own words for no
