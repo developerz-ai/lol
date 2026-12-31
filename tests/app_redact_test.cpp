@@ -10,6 +10,7 @@
 
 #include <array>
 #include <string>
+#include <vector>
 
 using namespace lol;
 using namespace lol::app;
@@ -119,6 +120,15 @@ TEST_CASE("app: no observer sees a key, not even one split across text deltas", 
     CHECK(seen.text.contains("other "));
     CHECK_FALSE(seen.rest.contains(key));
     CHECK_FALSE(ui::text::sanitize(seen.rest).contains(key));
+}
+
+TEST_CASE("app: a key with a tab or a line break in it is found between colour codes", "[app]") {
+    // Failure first: the codes were dropped together with the tab and the return.
+    const config::Scrubber secrets{
+        std::vector<std::string>{"tab\tkey-1234-5678", "two-12\nend-34"}};
+    CHECK(scrub_text(secrets, "a tab\tkey-\x1b[31m1234-5678") == "a «redacted»");
+    CHECK(scrub_text(secrets, "a \x1b[31mtwo-12\x1b[0m\r\n\x1b[31mend-34\x1b[0m") ==
+          "a «redacted»");
 }
 
 TEST_CASE("app: a key split by colour codes is found in a stream and in what is stored", "[app]") {

@@ -20,6 +20,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <vector>
 
 using lol::config::kRedacted;
@@ -2731,6 +2732,19 @@ TEST_CASE("scrub: a text that has its marks is cut through none of them", "[conf
         CHECK(lol::config::first_marked(text, text.size()) == text);
         CHECK(lol::config::last_marked(text, 2) == "é");
     }
+}
+
+TEST_CASE("scrub: what a program said long ago is not why it failed", "[config][scrub]") {
+    // Failure first: the phrase was looked for in all that was held, so a git with a broken index
+    // that had warned of something else before was no repository.
+    using lol::config::Said;
+    const Said said(
+        "not a git repository: x\n" + std::string(100, '.') + "\nfatal: broken\n", 100, nullptr);
+    CHECK_FALSE(said.contains("not a git repository"));
+    CHECK(said.contains("fatal: broken"));
+    CHECK(said.shown().ends_with("\nfatal: broken\n"));
+    // A buffer that was read into is no text of lol's: its words need their marks.
+    STATIC_CHECK_FALSE(std::is_constructible_v<Said, char(&)[64]>); // NOLINT(*-avoid-c-arrays)
 }
 
 TEST_CASE("scrub: the first and the last lines of a text lose none to a guess",

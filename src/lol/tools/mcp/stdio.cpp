@@ -297,15 +297,16 @@ private:
     }
 
     // Of the last unshown_ bytes of printed_, all but `far` at either end: not from within a key,
-    // as a line that is short once its keys are marked is shown from there on, too.
+    // as a line that is short once its keys are marked is shown from there on, too. A blank stands
+    // for it: a key of a known shape is one only where a word starts.
     void drop_middle(std::size_t far) {
         const auto from = printed_.size() - unshown_;
         const auto text = std::string_view(printed_).substr(from);
         const auto found = secrets_in(text);
         const auto begin = simd::utf8_floor(text, found.in_front(far));
         const auto end = simd::utf8_floor(text, found.behind(text.size() - far));
-        printed_.erase(from + begin, end - begin);
-        unshown_ -= end - begin;
+        printed_.replace(from + begin, end - begin, " ");
+        unshown_ -= end - begin - 1;
     }
 
     // So much of printed_ has the last lines in it, whatever stands between them.
@@ -733,7 +734,11 @@ start_stdio(const asio::any_io_executor& executor,
     }
     std::vector<std::string> credentials;
     for (const auto& [k, v] : config.env) {
-        credentials.push_back(v);
+        // A line break at its end, as `echo` writes it, is no letter of it.
+        const auto end = v.find_last_not_of("\r\n");
+        if (end != std::string::npos && end - v.find_first_not_of("\r\n") + 1 >= kMinSecret) {
+            credentials.push_back(v);
+        }
     }
     auto t = std::make_shared<StdioTransport>(
         executor, std::move(*child), config.name, options, credentials);

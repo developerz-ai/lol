@@ -1751,6 +1751,7 @@ std::string_view last_marked(std::string_view text, std::size_t max) {
 
 Said::Said(std::string words, std::size_t max, const Scrubber* known)
     : words_(std::move(words)), shown_(scrubbed_lines(last_bytes(words_, max, known), known)) {
+    words_.erase(0, words_.size() - std::min(words_.size(), max));
 }
 
 Said Said::lower() const {

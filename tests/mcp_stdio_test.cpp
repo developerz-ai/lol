@@ -477,6 +477,28 @@ TEST_CASE("mcp stdio: blank lines on stdout do not push out why a server ended",
     }
 }
 
+TEST_CASE("mcp stdio: a key of a known shape is one behind what is let go of a line, too",
+          "[tools][mcp]") {
+    // Failure first: the two ends of the line stood side by side, and no word started there.
+    std::string own;
+    while (own.size() < 17'000) {
+        own += std::format("{:x}-", own.size() * 7919);
+    }
+    own += 'z'; // a letter: behind it no word starts
+    const auto far = std::max(lol::config::longest_secret(nullptr), own.size()); // StdioTransport
+    const auto ends = 200 + (3 * far);
+    for (auto at = ends - 2; at <= ends + 2; ++at) {
+        CAPTURE(at, ends);
+        auto line = own + own;
+        line.resize(at, 'x');
+        line += " sk-ABCD1234efgh5678IJKL9012 " + std::string(far, 'y');
+        const auto said = last_words(line + "\nbye\n", false, nullptr, own);
+        INFO(said);
+        CHECK_FALSE(said.contains("sk-ABCD"));
+        CHECK(said.ends_with("\nbye"));
+    }
+}
+
 TEST_CASE("mcp stdio: of a line on stdout no half mark is shown", "[tools][mcp]") {
     const auto said =
         last_words(std::string(195, 'x') + " sk-ABCD1234efgh5678IJKL9012\nbye\n", false, nullptr);
@@ -762,6 +784,7 @@ TEST_CASE("mcp stdio: a server's last words have no part of a key", "[tools][mcp
         {"a key of lol's in a value", {one}, "<" + one + ">", "<" + one + ">", {"KEY-"}, mark},
         {"over the cut of a line", {}, "", std::string(185, 'x') + " " + shape, {"sk-"}, ""},
         {"over what is let go of it", {letters, one}, "", held, {"KEY-", "56789"}, ""},
+        {"three letters and a break", {}, "dev\n", "the device", {mark}, "the device"},
         {"none",
          {},
          "",

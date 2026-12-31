@@ -303,13 +303,17 @@ class Said {
 public:
     Said() = default;
 
-    // Of `words` the last `max` bytes are shown, any line of which may be picked. `known` as above.
+    // Of `words` the last `max` bytes: what came before is not why it failed. Any line of what is
+    // shown may be picked. `known` as above.
     Said(std::string words, std::size_t max, const Scrubber* known);
 
     // Words that stand in lol's source: no key is in them.
     template <std::size_t N>
     Said(const char (&words)[N]) // NOLINT(google-explicit-constructor,*-avoid-c-arrays)
         : words_(words), shown_(words) {}
+
+    template <std::size_t N>
+    Said(char (&buffer)[N]) = delete; // NOLINT(google-explicit-constructor,*-avoid-c-arrays)
 
     [[nodiscard]] bool contains(std::string_view phrase) const { return words_.contains(phrase); }
 

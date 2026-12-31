@@ -9,9 +9,12 @@ namespace lol::app {
 std::string scrub_text(const config::Scrubber& scrubber, std::string_view text) {
     auto out = scrubber.scrub(text);
     if (out.contains('\x1b')) {
-        const auto plain = ui::text::sanitize(out);
-        if (auto again = scrubber.scrub(plain); again != plain) {
-            return again;
+        // Without the colours alone first: sanitize() makes blanks of a tab and drops a return,
+        // which may stand in a key.
+        for (const auto& plain : {ui::text::strip_ansi(out), ui::text::sanitize(out)}) {
+            if (auto again = scrubber.scrub(plain); again != plain) {
+                return again;
+            }
         }
     }
     return out;
