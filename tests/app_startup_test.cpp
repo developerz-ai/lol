@@ -323,54 +323,71 @@ TEST_CASE("app: maintenance is a newer lol's once it migrated lol.db", "[app][st
     CHECK(raw.execAndGet("SELECT COUNT(*) FROM kv").getInt() == 0); // not even claimed
 }
 
+namespace {
+
+double free_share(lol::store::Db& db) {
+    const auto free = db.raw().execAndGet("PRAGMA freelist_count").getInt64();
+    return static_cast<double>(free) /
+           static_cast<double>(db.raw().execAndGet("PRAGMA page_count").getInt64());
+}
+
+// 48 MiB kept, 24 MiB freed: a file worth a VACUUM (over 64 MiB), and a VACUUM that rewrites
+// 48 MiB. Filled without a WAL and its fsyncs, which only cost time here.
+void fill_for_vacuum(const lol::store::Paths& paths) {
+    auto db = lol::store::Db::open(paths.db()).value();
+    REQUIRE(db.exec("PRAGMA journal_mode = DELETE; PRAGMA synchronous = OFF"));
+    REQUIRE(db.exec("CREATE TABLE kept (b BLOB); CREATE TABLE junk (b BLOB)"));
+    for (const auto& [table, mib] : {std::pair{"kept", 48}, std::pair{"junk", 24}}) {
+        REQUIRE(db.exec(std::format(
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < {})"
+            " INSERT INTO {} SELECT zeroblob(1048576) FROM n",
+            mib,
+            table)));
+    }
+    REQUIRE(db.exec("DROP TABLE junk"));
+    REQUIRE(free_share(db) > 0.25);
+}
+
+// Starts the day's maintenance and leaves while its round is at the claim, which asks the clock
+// first: the clock answers once the exit has told the round to stop. How long the exit took.
+std::chrono::steady_clock::duration leave_during_maintenance(const lol::store::Paths& paths) {
+    std::atomic<bool> claimed{false};
+    std::stop_token told;
+    const lol::store::Now now = [&] {
+        claimed = true;
+        for (int i = 0; i < 1000 && !told.stop_requested(); ++i) { // bounded: 10 s
+            std::this_thread::sleep_for(10ms);
+        }
+        return std::chrono::system_clock::now();
+    };
+    BackgroundTasks tasks{[](std::string_view, std::string_view) {}};
+    tasks.start_periodic("maintenance",
+                         std::chrono::hours{24},
+                         [&, run = lol::app::maintenance_task(paths, now)](std::stop_token stop) {
+                             told = stop;
+                             return run(std::move(stop));
+                         });
+    while (!claimed) {
+        std::this_thread::yield();
+    }
+    const auto started = std::chrono::steady_clock::now();
+    tasks.join();
+    return std::chrono::steady_clock::now() - started;
+}
+
+} // namespace
+
 TEST_CASE("app: exit stops maintenance without waiting for its VACUUM, and gives the day back",
           "[app][store][slow]") {
-    // Proves: a lol that exits while the day's maintenance runs neither waits for the VACUUM nor
+    // Proves: a lol that exits while the day's maintenance runs neither goes on to the VACUUM nor
     // counts the day as done.
     const lol::store::test::TempDir dir;
     const auto paths = lol::store::test::paths_of(dir);
-    const auto free_share = [](lol::store::Db& db) {
-        const auto free = db.raw().execAndGet("PRAGMA freelist_count").getInt64();
-        return static_cast<double>(free) /
-               static_cast<double>(db.raw().execAndGet("PRAGMA page_count").getInt64());
-    };
-    {
-        // 48 MiB kept, 24 MiB freed: a file worth a VACUUM (over 64 MiB), and a VACUUM that
-        // rewrites 48 MiB. Filled without a WAL and its fsyncs, which only cost time here.
-        auto db = lol::store::Db::open(paths.db()).value();
-        REQUIRE(db.exec("PRAGMA journal_mode = DELETE; PRAGMA synchronous = OFF"));
-        REQUIRE(db.exec("CREATE TABLE kept (b BLOB); CREATE TABLE junk (b BLOB)"));
-        for (const auto& [table, mib] : {std::pair{"kept", 48}, std::pair{"junk", 24}}) {
-            REQUIRE(db.exec(std::format(
-                "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < {})"
-                " INSERT INTO {} SELECT zeroblob(1048576) FROM n",
-                mib,
-                table)));
-        }
-        REQUIRE(db.exec("DROP TABLE junk"));
-        REQUIRE(free_share(db) > 0.25);
-    }
-    // The claim asks the clock first: from then on the round is under way.
-    std::atomic<bool> claimed{false};
-    const lol::store::Now now = [&claimed] {
-        claimed = true;
-        return std::chrono::system_clock::now();
-    };
-    std::chrono::steady_clock::duration took{};
-    {
-        BackgroundTasks tasks{[](std::string_view, std::string_view) {}};
-        tasks.start_periodic(
-            "maintenance", std::chrono::hours{24}, lol::app::maintenance_task(paths, now));
-        while (!claimed) {
-            std::this_thread::yield();
-        }
-        const auto started = std::chrono::steady_clock::now();
-        tasks.join();
-        took = std::chrono::steady_clock::now() - started;
-    }
+    fill_for_vacuum(paths);
+    const auto took = leave_during_maintenance(paths);
     auto db = lol::store::Db::open(paths.db()).value();
-    // Exit did not wait for the VACUUM: the free pages are still there. (The generous bound is
-    // for a shared box under sanitizers; the store test times the interrupt itself.)
+    // The free pages are still there. (The generous bound is for a shared box under sanitizers. A
+    // VACUUM in flight is the store test's: "a stop interrupts a running VACUUM at once".)
     CHECK(free_share(db) > 0.25);
     CHECK(took < 2s);
     CHECK(db.raw().execAndGet("PRAGMA integrity_check").getString() == "ok");

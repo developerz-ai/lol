@@ -1159,9 +1159,9 @@ TEST_CASE("task: background agents report by mail; agents mail each other",
 namespace {
 
 // Two tasks from one reply, the slow one first: each returns at once, and main reads the fast
-// report while the slow one still runs (it waits, bounded, until the fast report is in).
-asio::awaitable<std::pair<std::vector<std::string>, std::vector<Mail>>>
-two_in_one_reply(std::shared_ptr<Hive> hive, std::shared_ptr<Mailbox> main_box) {
+// report while the slow one still runs (it waits, bounded, until `*fast_in`).
+asio::awaitable<std::pair<std::vector<std::string>, std::vector<Mail>>> two_in_one_reply(
+    std::shared_ptr<Hive> hive, std::shared_ptr<Mailbox> main_box, std::atomic<bool>* fast_in) {
     auto tool = hive->task_tool();
     const CallContext ctx{.agent = "main", .cwd = {}, .window = 0, .same_tool = 2};
     std::vector<std::string> results;
@@ -1178,6 +1178,7 @@ two_in_one_reply(std::shared_ptr<Hive> hive, std::shared_ptr<Mailbox> main_box) 
     asio::steady_timer timer(co_await asio::this_coro::executor);
     for (int i = 0; i < 1000 && got.size() < 2; ++i) {
         for (auto& m : main_box->drain()) {
+            *fast_in = fast_in->load() || m.from == "worker:fast";
             got.push_back(std::move(m));
         }
         timer.expires_after(10ms);
@@ -1209,12 +1210,8 @@ TEST_CASE("task: two tasks in one reply go to the background; the fast report is
         }
         return say("fast done");
     });
-    main_box->on_post([&] {
-        // Main reads the fast report while the slow worker is still at it.
-        fast_in = fast_in.load() || main_box->count("worker:fast") > 0;
-    });
-    auto [results, mail] = with_hive(h, [main_box](std::shared_ptr<Hive> hive) {
-        return two_in_one_reply(std::move(hive), main_box);
+    auto [results, mail] = with_hive(h, [&](std::shared_ptr<Hive> hive) {
+        return two_in_one_reply(std::move(hive), main_box, &fast_in);
     });
     REQUIRE(results.size() == 2);
     for (const auto& r : results) {
