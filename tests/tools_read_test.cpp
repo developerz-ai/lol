@@ -708,8 +708,10 @@ TEST_CASE("read: a private key whose string starts in the line above is on no pa
     KeyRig rig(GENERATE(0UZ, kMapped));
     const auto key = lol::test::der_keys(lol::test::der_seeds().front()).front();
     std::string text = "// web\nk = R\"pem(\n" + key.begin() + ")pem\"";
-    for (std::size_t at = 0; at < key.letters.size(); at += 4) {
-        text += std::format(" R\"pem({})pem\"", key.letters.substr(at, 4));
+    for (std::size_t at = 0; at < key.letters.size(); at += 4) { // with no rule but the strings
+        const auto piece = key.letters.substr(at, 4);
+        text += at % 12 == 4 || at % 28 == 8 ? std::format(" \"{}\"", piece)
+                                             : std::format(" R\"pem({})pem\"", piece);
     }
     text += " \"" + key.end() + "\";\nport = 1\n";
     for (const std::int64_t offset : {1, 2, 3, 4}) {

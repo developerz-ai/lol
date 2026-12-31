@@ -10,6 +10,7 @@
 #include <iterator>
 #include <limits>
 #include <map>
+#include <numeric>
 #include <optional>
 #include <ranges>
 #include <set>
@@ -292,43 +293,6 @@ std::size_t body_end(std::string_view text, std::size_t at) {
     return end;
 }
 
-// Where the lines end that start in text[from, to), which may be the body of a private key: the
-// base64 that is as mixed as a key, or stands alone, or is the last there is of it, at `last`. And
-// any that is as long as one of these and has the same in front of it: one line of a key in some
-// has no digit. Not where a line has more behind it, as `--- FAIL: TestParsePKCS8PrivateKey
-// (0.00s)`.
-std::vector<std::pair<std::size_t, std::size_t>>
-line_ends(std::string_view text, std::size_t from, std::size_t to, std::size_t last) {
-    std::vector<std::tuple<std::string, std::size_t, std::size_t>> lines; // front, begin, end
-    std::set<std::pair<std::string, std::size_t>> known;                  // front, letters
-    while (from < to) {
-        const auto [stop, next] = line_at(text, from);
-        auto [front, letters] = line_end(text.substr(from, stop - from));
-        from = next;
-        const auto begin = static_cast<std::size_t>(letters.data() - text.data());
-        const auto end = std::min(text.find_first_not_of('=', begin + letters.size()), text.size());
-        const bool called = text.substr(end).starts_with('(');
-        const bool in_name = begin > 0 && text[begin - 1] == '_';
-        const bool alone =
-            letters.size() >= kShortestLine && std::ranges::none_of(front, is_letter);
-        if (letters.empty() || called) {
-            continue;
-        }
-        if (alone || end == last || (in_name ? of_key_in_name(letters) : of_key(letters))) {
-            known.emplace(front, letters.size());
-        }
-        lines.emplace_back(std::move(front), begin, end);
-    }
-    std::vector<std::pair<std::size_t, std::size_t>> ends;
-    for (const auto& [front, begin, end] : lines) {
-        const auto letters = text.substr(begin, end - begin);
-        if (known.contains({front, letters.find_last_not_of('=') + 1})) {
-            ends.emplace_back(begin, end);
-        }
-    }
-    return ends;
-}
-
 // Whether a text is nothing but lines of base64, as the body of a key is and what tells of a
 // failure is not.
 bool only_base64(std::string_view text) {
@@ -370,22 +334,31 @@ Pieces without_sign(Pieces pieces) {
     return pieces;
 }
 
-// Whether they are all of a private key by what they say themselves, whatever its seed is and
-// however its lines were cut: the name of OpenSSH's format, or a DER SEQUENCE that is as long as
-// they are and has a number (PKCS#8, PKCS#1, SEC1) or a SEQUENCE (an encrypted PKCS#8) first.
-bool is_whole_key(const Pieces& pieces) {
+std::size_t letters_in(const Pieces& pieces) {
+    return std::accumulate(pieces.begin(), pieces.end(), std::size_t{0}, [](auto sum, auto piece) {
+        return sum + piece.size();
+    });
+}
+
+// How many letters a private key has that starts with these, by what they say themselves, whatever
+// its seed is and however its lines were cut: they start with the name of OpenSSH's format, which
+// does not say it, so all there are; or with a DER SEQUENCE that has a number (PKCS#8, PKCS#1,
+// SEC1) or a SEQUENCE (an encrypted PKCS#8) first. 0: they start no key.
+std::size_t letters_of_key(const Pieces& pieces) {
     // `openssh-key-v1`, a zero, and the first three bytes of how long the cipher's name is.
     constexpr std::string_view kOpenssh = "b3BlbnNzaC1rZXktdjEAAAAA";
     constexpr std::string_view kLetters =
         "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     std::string start;
-    std::size_t size = 0;
     for (const auto piece : pieces) {
         start += piece.substr(0, kOpenssh.size() - start.size());
-        size += piece.size();
     }
-    if (start.size() < kOpenssh.size() || size % 4 == 1) {
-        return false;
+    if (start == kOpenssh) {
+        const auto size = letters_in(pieces);
+        return size > start.size() && size % 4 != 1 ? size : 0;
+    }
+    if (start.size() < kOpenssh.size()) {
+        return 0;
     }
     std::uint64_t bits = 0; // of the first six bytes
     for (const char letter : std::string_view(start).substr(0, 8)) {
@@ -404,9 +377,32 @@ bool is_whole_key(const Pieces& pieces) {
         length = byte(2) << 8U | byte(3);
         at = 4;
     }
-    return (start == kOpenssh && size > start.size()) ||
-           (byte(0) == 0x30 && (byte(at) == 0x02 || byte(at) == 0x30) &&
-            at + length == size * 3 / 4);
+    const bool starts = byte(0) == 0x30 && (byte(at) == 0x02 || byte(at) == 0x30);
+    return starts ? ((at + length) * 4 + 2) / 3 : 0;
+}
+
+bool is_whole_key(const Pieces& pieces) {
+    const auto letters = letters_of_key(pieces);
+    return letters > 0 && letters == letters_in(pieces);
+}
+
+// The same where lines of something else stand between a key's: its own are those of the width that
+// most have. Its last one, which is shorter, is not among them, so less than a line is missing.
+bool has_whole_key(Pieces pieces) {
+    std::map<std::size_t, std::size_t> widths;
+    for (const auto piece : pieces) {
+        ++widths[piece.size()];
+    }
+    if (widths.empty()) {
+        return false;
+    }
+    const auto width =
+        std::ranges::max_element(widths, {}, &std::pair<const std::size_t, std::size_t>::second)
+            ->first;
+    std::erase_if(pieces, [width](std::string_view piece) { return piece.size() != width; });
+    const auto letters = letters_of_key(pieces);
+    const auto there = letters_in(pieces);
+    return letters >= there && letters - there < width;
 }
 
 // Whether letters that stand in lines one below the other are those of a key: random ones, in one
@@ -441,19 +437,95 @@ bool wrapped_lines(const Pieces& lines) {
     return !alike && ((one_width && random_letters(of_width)) || random_case(letters));
 }
 
-// All the letters of a text, as where a key was folded into a line, or into groups.
-Pieces runs_of(std::string_view text) {
+// All the letters of a text, as where a key was folded into a line, or into groups. `padding`: an
+// empty piece where a `=` has none in front of it, as on a last line that has no more.
+Pieces runs_of(std::string_view text, bool padding = false) {
     Pieces runs;
     for (std::size_t i = 0; i < text.size(); ++i) {
         const auto from = i;
         while (i < text.size() && is_base64(text[i]) && text[i] != '=') {
             ++i;
         }
-        if (i > from) {
+        if (i > from || (padding && text[i] == '=' && (i == 0 || !is_base64(text[i - 1])))) {
             runs.push_back(text.substr(from, i - from));
         }
     }
     return runs;
+}
+
+// Whether letters behind `front` are the name of what belongs to something: `pem::ParsesPKCS8Keys`,
+// `Pem.ParsesPKCS8Keys`, `App\Tests\ParsesPKCS8Keys`; not `\tMIIE`, as JSON has a tab.
+bool is_member(std::string_view front, char first) {
+    const auto word = front.substr(0, front.find_last_not_of('\\') + 1);
+    return front.ends_with("::") ||
+           (front.ends_with('.') && front.size() > 1 && is_letter(front[front.size() - 2])) ||
+           (word.size() < front.size() && !word.empty() && is_letter(word.back()) &&
+            is_upper(first));
+}
+
+// What goes of the lines that start in text[from, to), which may be the body of a private key: the
+// base64 at a line's end that is as mixed as a key, or stands alone, or is the last there is of it,
+// at `last`; and a long run that is random, wherever it stands. And any that is as long as one of
+// these and has the same in front of it: one line of a key in some has no digit. Not a name with
+// more behind it, as in `--- FAIL: TestParsePKCS8PrivateKey (0.00s)`.
+std::vector<std::pair<std::size_t, std::size_t>>
+guessed(std::string_view text, std::size_t from, std::size_t to, std::size_t last) {
+    std::vector<std::tuple<std::string, std::size_t, std::size_t>> runs; // front, begin, end
+    std::set<std::pair<std::string, std::size_t>> known;                 // front, letters
+    const auto look = [&](std::string_view line, bool whole) {
+        auto [front, letters] = line_end(line);
+        const auto begin = static_cast<std::size_t>(letters.data() - text.data());
+        const auto end = std::min(text.find_first_not_of('=', begin + letters.size()), text.size());
+        const auto before = line.substr(0, begin - from);
+        const bool random = random_case(letters);
+        if (letters.empty() || text.substr(end).starts_with('(') ||
+            (!runs.empty() && std::get<1>(runs.back()) == begin) ||
+            (!random && is_member(before, letters.front()))) {
+            return;
+        }
+        const bool alone =
+            letters.size() >= kShortestLine && std::ranges::none_of(front, is_letter);
+        const bool mixed = before.ends_with('_') ? of_key_in_name(letters) : of_key(letters);
+        if (random || (whole && (alone || mixed || end == last))) {
+            known.emplace(front, letters.size());
+        }
+        runs.emplace_back(std::move(front), begin, end);
+    };
+    while (from < to) {
+        const auto [stop, next] = line_at(text, from);
+        const auto line = text.substr(from, stop - from);
+        for (const auto run : runs_of(line)) {
+            if (run.size() >= kLongPiece) {
+                look(
+                    line.substr(0, static_cast<std::size_t>(run.data() - line.data()) + run.size()),
+                    false);
+            }
+        }
+        look(line, true);
+        from = next;
+    }
+    std::vector<std::pair<std::size_t, std::size_t>> gone;
+    for (const auto& [front, begin, end] : runs) {
+        const auto letters = text.substr(begin, end - begin);
+        if (known.contains({front, letters.find_last_not_of('=') + 1})) {
+            gone.emplace_back(begin, end);
+        }
+    }
+    return gone;
+}
+
+// Where the letters end that stand right behind the header at `body` on its line, as where a shell
+// lost the breaks of a key; `body`: there are none, and the header may only be named.
+std::size_t header_line_end(std::string_view text, std::size_t body) {
+    text = text.substr(0, line_at(text, body).first);
+    const auto first = std::min(text.find_first_not_of(" \t", body), text.size());
+    const auto runs = runs_of(text.substr(first));
+    if (runs.empty() || runs.front().data() != text.data() + first || !of_key(runs.front())) {
+        return body;
+    }
+    const auto end = body_end(text, body);
+    const auto rest = std::min(text.find_first_not_of(" \t", end), text.size());
+    return goes_on(text.substr(rest)) ? text.size() : end; // the last ones, if they are few
 }
 
 // Whether they are of one length, the last one shorter or not.
@@ -686,6 +758,61 @@ std::optional<std::string> key_in_strings(std::string_view front, std::string_vi
     return std::nullopt;
 }
 
+// Whether the lines of a text have all of a key with something else in front of the letters or
+// behind them: `{"msg":"MIIE…","ts":17}`, `MIIE…<br>`, `MIIE… # web`. Its letters are then the
+// first base64 of each line, or the second and so on, counted from the line's start or from its
+// end, or the longest. Or they are every second run of all, third or fourth, where something else
+// stands for a break (`&#10;`). Lines of something else may stand between them. One that is
+// encrypted has no structure, but lines that are too long and too mixed for names or hashes.
+// `text`: from behind the header to the END line, so it starts and ends within a line.
+bool in_columns(std::string_view text) {
+    const auto is_key = [](Pieces letters) {
+        letters = without_sign(std::move(letters));
+        if (is_whole_key(letters) || has_whole_key(letters)) {
+            return true;
+        }
+        std::erase_if(letters, [](std::string_view run) { return run.size() < kLongPiece; });
+        std::string all;
+        std::ranges::for_each(letters, [&all](std::string_view run) { all += run; });
+        return one_width(letters) && wrapped_lines(letters) && random_case(all);
+    };
+    std::vector<Pieces> from_start;
+    std::vector<Pieces> from_end;
+    Pieces longest;
+    const auto last = text.rfind('\n') + 1; // npos + 1: there is one line
+    for (auto at = std::min(line_at(text, 0).second, text.size()); at < last;) {
+        const auto [stop, next] = line_at(text, at);
+        const auto runs = runs_of(text.substr(at, stop - at), true);
+        at = next;
+        from_start.resize(std::max(from_start.size(), runs.size()));
+        from_end.resize(from_start.size());
+        for (std::size_t i = 0; i < runs.size(); ++i) {
+            from_start[i].push_back(runs[i]);
+            from_end[i].push_back(runs[runs.size() - 1 - i]);
+        }
+        if (!runs.empty()) {
+            longest.push_back(*std::ranges::max_element(runs, {}, &std::string_view::size));
+        }
+    }
+    if (is_key(longest) || std::ranges::any_of(from_start, is_key) ||
+        std::ranges::any_of(from_end, is_key)) {
+        return true;
+    }
+    const auto runs = runs_of(text, true);
+    for (std::size_t step = 2; step <= 4; ++step) {
+        for (std::size_t first = 0; first < std::min(step, runs.size()); ++first) {
+            Pieces letters;
+            for (auto i = first; i < runs.size(); i += step) {
+                letters.push_back(runs[i]);
+            }
+            if (is_key(std::move(letters))) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 // Whether what stands between the header of a private key and its END line is its body, at whatever
 // width that was wrapped: by its structure, or by its letters where it has none, as a key that is
 // encrypted under its `DEK-Info:`, or not all of it is there, or something else is between.
@@ -699,7 +826,7 @@ std::optional<std::size_t> wrapped_key(std::string_view before, std::string_view
     std::string ahead(before);
     std::string text(between);
     for (int level = 0; level < 6; ++level) {
-        if (is_whole_key(runs_of(text))) {
+        if (is_whole_key(runs_of(text)) || in_columns(text)) {
             return before.size();
         }
         if (const auto closer = key_in_strings(ahead, text)) {
@@ -1161,13 +1288,18 @@ Scrubber::Found Scrubber::search(std::string_view text, char before, Unclosed un
                         start = begin - near;
                     }
                     if (!start) {
-                        found.named.push_back(Span{.begin = begin, .end = body, .from = begin});
                         const auto own = before_end.substr(0, before_end.find(kPemBegin, body));
+                        const auto on_line = by_line ? header_line_end(own, body) : body;
+                        if (on_line > body) {
+                            spans.push_back(Span{.begin = begin, .end = on_line, .from = begin});
+                        } else {
+                            found.named.push_back(Span{.begin = begin, .end = body, .from = begin});
+                        }
                         const auto to = broken_off == body
                                             ? body
                                             : std::min(closed ? own.size() : broken_off,
                                                        begin + kLongestSecret);
-                        for (const auto& [first, stop] : line_ends(own, body, to, broken_off)) {
+                        for (const auto& [first, stop] : guessed(own, on_line, to, broken_off)) {
                             spans.push_back(
                                 Span{.begin = first, .end = stop, .from = begin, .guess = true});
                         }
@@ -1307,28 +1439,40 @@ std::size_t Scrubber::cut_behind(std::string_view text, std::size_t at) const {
     return cut_behind(text, at, Unclosed::by_body);
 }
 
-std::size_t Scrubber::cut_before_line(std::string_view text, std::size_t at) const {
+Scrubber::Lines Scrubber::lines_before(std::string_view text, std::size_t at) const {
     const auto [from, to, found] = around(text, at, Unclosed::by_line);
-    const auto cut = found.in_front(at - from);
     const auto part = text.substr(from);
+    auto cut = found.in_front(at - from);
+    auto known = cut;
     const auto guess = std::ranges::find_if(found.spans, [cut](const Span& span) {
         return span.guess && span.from < cut && span.end > cut;
     });
-    // The first letters of its line's end are known to nobody: that line is left out.
-    return from + (guess == found.spans.end() || part.substr(0, cut).ends_with('\n')
-                       ? cut
-                       : std::max(part.rfind('\n', cut - 1) + 1, guess->from)); // npos + 1: 0
+    if (guess != found.spans.end()) {
+        // The first letters of its line's end are known to nobody: that line is left out.
+        if (!part.substr(0, cut).ends_with('\n')) {
+            cut = std::max(part.rfind('\n', cut - 1) + 1, guess->from); // npos + 1: 0
+        }
+        known = guess->from;
+        for (const auto& span : find_bodies(part.substr(0, cut)).spans) {
+            known = span.begin <= guess->from ? std::max(known, span.end) : known;
+        }
+    }
+    return {
+        .text =
+            std::string(text.substr(0, from + known)).append(found.marked(part, known, cut, cut)),
+        .cut = from + cut};
 }
 
-std::string Scrubber::lines_behind(std::string_view text, std::size_t at) const {
+Scrubber::Lines Scrubber::lines_behind(std::string_view text, std::size_t at) const {
     auto cut = cut_behind(text, at, Unclosed::by_line);
     if (cut > at && text.substr(cut).starts_with('\n')) {
         ++cut; // of the key's last line
     }
     const auto [from, to, found] = around(text, at, Unclosed::by_line);
-    return cut < to ? found.marked(text.substr(from), cut - from, to - from, at - from)
-                          .append(text.substr(to))
-                    : std::string(text.substr(cut));
+    const auto near = std::max(cut, to);
+    return {.text = found.marked(text.substr(from), cut - from, near - from, at - from)
+                        .append(text.substr(near)),
+            .cut = cut};
 }
 
 std::size_t Scrubber::cut_behind(std::string_view text, std::size_t at, Unclosed unclosed) const {
@@ -1385,15 +1529,14 @@ std::string_view last_bytes(std::string_view text, std::size_t max, const Scrubb
                : text.substr(known_or_shapes(known).cut_behind(text, start_of_last(text, max)));
 }
 
-std::string_view first_lines(std::string_view text, std::size_t max, const Scrubber* known) {
+Scrubber::Lines first_lines(std::string_view text, std::size_t max, const Scrubber* known) {
     return text.size() <= max
-               ? text
-               : text.substr(
-                     0, known_or_shapes(known).cut_before_line(text, simd::utf8_floor(text, max)));
+               ? Scrubber::Lines{.text = std::string(text), .cut = text.size()}
+               : known_or_shapes(known).lines_before(text, simd::utf8_floor(text, max));
 }
 
-std::string last_lines(std::string_view text, std::size_t max, const Scrubber* known) {
-    return text.size() <= max ? std::string(text)
+Scrubber::Lines last_lines(std::string_view text, std::size_t max, const Scrubber* known) {
+    return text.size() <= max ? Scrubber::Lines{.text = std::string(text)}
                               : known_or_shapes(known).lines_behind(text, start_of_last(text, max));
 }
 

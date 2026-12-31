@@ -536,18 +536,18 @@ std::string OutputCapture::below_head() const {
     return after_.size() < config::longest_secret(known()) ? after_ + tail_ : after_;
 }
 
-std::string_view OutputCapture::shown_head() const {
+std::string OutputCapture::shown_head() const {
     if (elided_lines_ == 0) {
         return head_;
     }
-    const auto shown = config::first_lines(head_ + below_head(), head_.size(), known()).size();
-    return shown == head_.size() ? std::string_view(head_)
-           : shown == 0          ? std::string_view()
-                        : std::string_view(head_).substr(0, head_.rfind('\n', shown - 1) + 1);
+    auto shown = config::first_lines(head_ + below_head(), head_.size(), known()).text;
+    shown.resize(shown.rfind('\n') + 1); // whole lines; npos + 1: none
+    return shown;
 }
 
 std::string OutputCapture::shown_tail() const {
-    return elided_lines_ == 0 ? tail_ : config::last_lines(before_ + tail_, tail_.size(), known());
+    return elided_lines_ == 0 ? tail_
+                              : config::last_lines(before_ + tail_, tail_.size(), known()).text;
 }
 
 // Lets go of the lines before the last tail_lines and tail_bytes, all of them in one go: what a
@@ -683,7 +683,7 @@ std::string OutputCapture::render(bool failed) const {
         const auto lines = [](std::string_view text) {
             return static_cast<std::uint64_t>(std::ranges::count(text, '\n'));
         };
-        const auto of_head = lines(std::string_view(head_).substr(head.size()));
+        const auto of_head = lines(head_) - lines(head);
         const auto of_tail = lines(tail_) - lines(tail);
         out += std::format("… {} lines elided (from line {} of the log){}\n{}",
                            of_head + elided_lines_ + of_tail,
@@ -740,7 +740,7 @@ std::string OutputCapture::tail_text(std::size_t max_lines, std::size_t max_byte
         from = start;
     }
     // A key may start in a line above any of these.
-    auto end = config::last_lines(text, text.size() - from, known());
+    auto end = config::last_lines(text, text.size() - from, known()).text;
     if (end.empty()) {
         return std::string(from < text.size() ? config::kRedacted : "");
     }

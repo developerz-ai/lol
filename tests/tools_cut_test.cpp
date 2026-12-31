@@ -164,6 +164,27 @@ TEST_CASE("cut: a result that names the header of a private key loses no failure
     }
 }
 
+TEST_CASE("cut: a shortened result says how much of the original is left out",
+          "[tools][executor][cut]") {
+    // Failure first: marks are shorter than what they stand for, and that counted, too.
+    std::string text = steps(0, 800) + std::string(kHeader) + "\n";
+    for (int i = 0; i < 400; ++i) {
+        text += "=== RUN   TestParsePKCS8PrivateKey\n";
+    }
+    std::size_t left_out = 0;
+    const auto shown = keep_ends(text, 20'000, [&left_out](std::size_t, std::size_t bytes) {
+        left_out = bytes;
+        return std::string("[left out]");
+    });
+    const auto at = shown.find("[left out]\n");
+    REQUIRE(at != std::string::npos);
+    const auto tail = std::string_view(shown).substr(at + 11);
+    CHECK(tail.starts_with("=== RUN   " + std::string(lol::config::kRedacted) + "\n"));
+    CHECK(left_out == text.size() - at -
+                          (static_cast<std::size_t>(std::ranges::count(tail, '\n')) *
+                           std::string_view("=== RUN   TestParsePKCS8PrivateKey\n").size()));
+}
+
 TEST_CASE("cut: the arguments of a refused call", "[tools][executor][cut]") {
     for (const auto at : offsets()) {
         CAPTURE(at);

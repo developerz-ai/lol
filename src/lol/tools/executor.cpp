@@ -80,25 +80,24 @@ std::string keep_ends(std::string_view text,
     const auto budget = std::max<std::size_t>(room(count_lines(text)), 2) - 2;
     const auto head_bytes = std::min(kKeepHead, budget / 5);
     const auto tail_bytes = std::min(kKeepTail, budget - head_bytes);
-    auto head = text.substr(0, simd::utf8_floor(text, head_bytes));
+    auto start = text.substr(0, simd::utf8_floor(text, head_bytes));
     // Whole lines where a line ends near the cut: the model reads lines, not bytes.
-    if (const auto nl = head.rfind('\n');
-        nl != std::string_view::npos && nl + 1 >= head.size() / 2) {
-        head = head.substr(0, nl + 1);
+    if (const auto nl = start.rfind('\n');
+        nl != std::string_view::npos && nl + 1 >= start.size() / 2) {
+        start = start.substr(0, nl + 1);
     }
-    head = config::first_lines(text, head.size(), known);
+    const auto [head, head_end] = config::first_lines(text, start.size(), known);
     auto from = text.size() - std::min(tail_bytes, text.size());
     if (const auto nl = text.find('\n', from); nl < from + (text.size() - from) / 2) {
         from = nl + 1;
     }
-    const auto tail = config::last_lines(text, text.size() - from, known);
+    const auto [tail, tail_start] = config::last_lines(text, text.size() - from, known);
     const auto from_line = count_lines(head) + (head.empty() || head.ends_with('\n') ? 1 : 0);
-    const auto cut = text.size() - head.size() - tail.size();
-    auto out = std::string(head);
+    auto out = head;
     if (!out.empty() && !out.ends_with('\n')) {
         out += '\n';
     }
-    auto line = note(from_line, cut);
+    auto line = note(from_line, tail_start - head_end);
     out += line;
     if (!tail.empty()) {
         out += '\n';

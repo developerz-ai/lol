@@ -122,7 +122,7 @@ private:
     }
 
     // head_ and tail_ without the lines of a key that goes over what was let go.
-    [[nodiscard]] std::string_view shown_head() const;
+    [[nodiscard]] std::string shown_head() const;
     [[nodiscard]] std::string shown_tail() const;
     void push_line(std::string_view line); // with its newline
     void trim_tail();

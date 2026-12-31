@@ -103,6 +103,12 @@ inline constexpr std::array<std::string_view, 6> kPemFailures{
     "--- FAIL: TestMarshalPKCS8PublicKey (0.01s)",
     "FAIL\tcrypto/x509\t0.412s"};
 
+// What googletest and PHPUnit print at the end: a line ends in the name of a test.
+inline constexpr std::array<std::string_view, 3> kPemNames{
+    "[  FAILED  ] Pem.ParsePKCS8PrivateKey",
+    "[  FAILED  ] Pem.ParsePKCS1PrivateKey",
+    "2) App\\Tests\\PemTest::testLoadsPKCS1PrivateKey"};
+
 // The log of a server that names the header once: `count` requests, each with a name as mixed.
 inline std::string log_of_requests(int count) {
     auto out = std::format("no block that starts with {}\n", kPemBegin);

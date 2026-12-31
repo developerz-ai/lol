@@ -591,9 +591,14 @@ TEST_CASE("whatever is shown of an output has no part of a key that goes over it
         std::string seed(32, '\0');
         std::ranges::generate(seed, [&] { return static_cast<char>(any(256)); });
         const auto key = lol::test::der_keys(seed).at(any(6));
-        const auto kind = any(6);
-        const bool ends = (kind != 2 && kind != 3) || any(3) != 0;
-        const auto width = kind == 3 ? 64 : ends ? 4 + any(12) : 16 + any(40);
+        const auto kind = any(8);
+        const bool behind = kind >= 6; // each line has more behind the letters
+        const bool ends = (kind != 2 && kind != 3 && !behind) || any(3) != 0;
+        const auto width = kind == 3        ? 64
+                           : ends && behind ? 4 + any(61)
+                           : ends           ? 4 + any(12)
+                           : behind         ? 48 + any(17)
+                                            : 16 + any(40);
         std::vector<std::string> rows;
         std::vector<std::string> parts; // that nobody may see
         for (std::size_t at = 0; at < key.letters.size(); at += width) {
@@ -621,6 +626,20 @@ TEST_CASE("whatever is shown of an output has no part of a key that goes over it
                 rows.push_back(part + (parts.size() < 400 && any(3) == 0 ? " error: no" : ""));
                 configured = (rows.size() == 1 ? "" : configured + "\n") + rows.back();
             }
+        } else if (behind) { // an entry of a log each, a line of a page, of a table
+            const auto form = any(4);
+            const auto entry = [&](const std::string& line) {
+                rows.push_back(form == 0 ? std::format(R"({{"level":"error","msg":"{}","ts":{}}})",
+                                                       line,
+                                                       1'700'000 + rows.size())
+                               : form == 1 ? line + "<br>"
+                               : form == 2
+                                   ? std::format("error: {} (line {})", line, rows.size())
+                                   : std::format("| {} | {} | failed |", rows.size(), line));
+            };
+            entry(key.begin());
+            std::ranges::for_each(parts, entry);
+            entry(ends ? key.end() : "no more of it");
         } else { // as it is, or each line behind the level of a log
             const std::string level = parts.size() < 400 && any(2) == 0 ? "error: " : "";
             rows.push_back(level + key.begin());
@@ -639,17 +658,25 @@ TEST_CASE("whatever is shown of an output has no part of a key that goes over it
             };
             source = pad() + boost::json::serialize(boost::json::value(source)) + pad() + "\n";
         }
+        if (behind && source.size() > lol::config::kLongestSecret) {
+            continue; // a part is searched for no more than that: § Limits says so
+        }
         // A header that is only named, in front: the failures behind it are not the key's.
         const bool named = any(3) == 0;
-        const auto text = (named ? filler(any(12'000)) + lol::test::log_of_pem_tests() : "") +
+        auto log = lol::test::log_of_pem_tests();
+        for (const auto line : lol::test::kPemNames) {
+            log.append(line).append("\n");
+        }
+        const auto text = (named ? filler(any(12'000)) + log : "") +
                           filler(any(3) == 0 ? any(100'000) : any(8000)) + source +
                           filler(any(3) == 0 ? any(100'000) : any(24'000)) +
                           (any(3) == 0 ? "half of a li" : "");
         const lol::config::Scrubber known{std::vector<std::string>{configured}};
         if (!ends) { // as much of it as is known in the whole text
-            std::erase_if(parts, [clean = lol::config::scrubbed(text, &known)](const auto& part) {
-                return clean.contains(part);
-            });
+            std::erase_if(parts,
+                          [&, clean = lol::config::scrubbed(text, &known)](const auto& part) {
+                              return clean.contains(part) || (behind && part.size() < 48);
+                          });
         }
         const auto shows = [&](std::string_view shown) {
             return std::ranges::any_of(parts, [&](const std::string& part) {
@@ -669,8 +696,12 @@ TEST_CASE("whatever is shown of an output has no part of a key that goes over it
         if (any(3) != 0) {
             c.finish();
         }
-        for (const auto line : lol::test::kPemFailures) {
-            CHECK((!named || c.render(true).contains(line)));
+        if (named) { // no failure is lost to the header, nor the name of a test
+            for (const auto line : lol::test::kPemFailures) {
+                CHECK(c.render(true).contains(line));
+            }
+            CHECK(c.render(true).contains(lol::test::kPemNames.at(0)));
+            CHECK(c.render(true).contains(lol::test::kPemNames.at(1)));
         }
         over_gap += c.truncated() && !shows(c.render()) ? 1 : 0;
         for (const auto& out :

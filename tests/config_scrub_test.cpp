@@ -36,6 +36,18 @@ std::string r() {
     return std::string{kRedacted};
 }
 
+// The letters in the strings of a source, on one line: raw ones, whose name is `pem`, and among
+// them others with no rule, so that nothing but the strings tells the key.
+std::string in_mixed_strings(std::string_view letters, std::size_t width) {
+    std::string out;
+    for (std::size_t at = 0, n = 0; at < letters.size(); at += width, ++n) {
+        const auto piece = letters.substr(at, width);
+        out += n % 3 == 1 || n % 7 == 2 ? std::format(" \"{}\"", piece)
+                                        : std::format(" R\"pem({})pem\"", piece);
+    }
+    return out;
+}
+
 // As JSON has a text between its quotes.
 std::string in_json(std::string_view text) {
     std::string out;
@@ -1264,7 +1276,8 @@ TEST_CASE("scrub: a cut in front of a private key takes nothing that does not be
     for (const bool json : {false, true}) {
         const auto as = [json](std::string text) { return json ? in_json(text) : text; };
         const auto front = as("// R\"pem(\nk = ");
-        const auto twice = front + as("R\"pem(" + key.begin() + ")pem\"" + noted);
+        const auto twice = front + as("R\"pem(" + key.begin() + ")pem\"" +
+                                      in_mixed_strings(key.letters, 4) + " \"" + key.end() + "\";");
         CHECK(lol::config::first_bytes(twice, front.size() + 20, nullptr) == front);
         CHECK(lol::config::scrubbed(
                   lol::config::last_bytes(twice, twice.size() - front.size(), nullptr), nullptr) ==
@@ -1278,10 +1291,7 @@ TEST_CASE("scrub: a private key in raw strings may be as long as any, and is cut
     // against the 16 KiB. And a cut between the two left a key that nobody knew any more.
     const auto key = lol::test::der_keys(lol::test::der_seeds().front()).at(3);
     REQUIRE(key.kind == "PKCS#1");
-    std::string pieces;
-    for (std::size_t at = 0; at < key.letters.size(); at += 8) {
-        pieces += std::format(" R\"pem({})pem\"", key.letters.substr(at, 8));
-    }
+    const auto pieces = in_mixed_strings(key.letters, 8);
     for (const std::size_t in_front : {6UZ, 100UZ, 256UZ}) { // from the opener to the header
         for (const std::size_t size : {lol::config::kLongestSecret, 10'000UZ}) {
             const auto opener = "R\"pem(" + std::string(in_front - 6, '#');
@@ -1445,22 +1455,28 @@ TEST_CASE("scrub: the name of OpenSSH's format alone is no key", "[config][scrub
 TEST_CASE("scrub: a private key that is not whole is known by its letters", "[config][scrub]") {
     // The structure says to the byte how long it is. Without it the letters of a random seed are
     // still those of a key, and the ones of a seed of zeros could be anything.
-    const auto text = [](const lol::test::DerKey& key, std::string_view letters) {
-        std::string out = key.begin() + "\n";
-        for (std::size_t at = 0; at < letters.size(); at += 4) {
-            out += std::string(letters.substr(at, 4)) + "\n";
-        }
-        return out + key.end();
-    };
+    const auto text =
+        [](const lol::test::DerKey& key, std::string_view letters, std::size_t width = 4) {
+            std::string out = key.begin() + "\n";
+            for (std::size_t at = 0; at < letters.size(); at += width) {
+                out += std::string(letters.substr(at, width)) + "\n";
+            }
+            return out + key.end();
+        };
     const auto zeros = lol::test::der_keys(lol::test::der_seeds().front()).front();
     const auto random = lol::test::der_keys(lol::test::der_seeds().back()).front();
     CHECK(lol::config::scrubbed(text(zeros, zeros.letters), nullptr) == r());
     for (const auto& letters :
-         {zeros.letters.substr(0, zeros.letters.size() - 1), zeros.letters + "AA"}) {
+         {zeros.letters.substr(0, zeros.letters.size() - 1), zeros.letters + "AAAA"}) {
         CAPTURE(letters);
         CHECK(lol::config::scrubbed(text(zeros, letters), nullptr)
                   .starts_with("«the header of a private key»\nMC4C\n"));
     }
+    // All of it, and a line of something else behind it; or all but its last line, or but two.
+    REQUIRE(zeros.letters.size() == 64);
+    CHECK(lol::config::scrubbed(text(zeros, zeros.letters.substr(0, 60), 12), nullptr) == r());
+    CHECK(lol::config::scrubbed(text(zeros, zeros.letters.substr(0, 48), 12), nullptr) != r());
+    CHECK(lol::config::scrubbed(text(zeros, zeros.letters + "AA"), nullptr) == r());
     CHECK(lol::config::scrubbed(text(random, random.letters), nullptr) == r());
     std::string joined = "\"" + random.begin() + "\""; // in one line of a source
     for (std::size_t at = 0; at + 4 < random.letters.size(); at += 4) {
@@ -2209,6 +2225,150 @@ TEST_CASE("scrub: of what may only be a private key the ends of its lines go",
     }
 }
 
+TEST_CASE("scrub: a private key is known whatever else each of its lines has",
+          "[config][scrub][cut]") {
+    // Failure first: its structure was looked for in the ends of the lines alone. So up to an END
+    // line, too, it was a guess, of which nothing went, and narrow it was not known at all.
+    using lol::config::scrubbed;
+    using lol::config::scrubbed_lines;
+
+    struct Form {
+        std::string_view before;
+        std::string_view after;
+    };
+
+    const std::vector<Form> forms{
+        {"{\"level\":\"error\",\"msg\":\"", "\",\"ts\":1700000}\n"},
+        {"time=2026-12-31T02:10:00Z level=error msg=\"", "\" caller=main.go:7\n"},
+        {"", "<br>\n"},
+        {"", "<br/>"},
+        {"", "&#10;"},
+        {"<p>", "</p>\n"},
+        {"error: ", " (line 3)\n"},
+        {"| 1 | ", " | ok |\n"},
+        {"", "  # of the web\n"},
+    };
+    const auto look = [](const std::string& text, const std::string& start, std::string_view end) {
+        const auto clean = scrubbed_lines(text, nullptr);
+        CHECK(clean == scrubbed(text, nullptr));
+        CHECK(clean == start + r() + std::string(end));
+    };
+    for (const auto& form : forms) {
+        for (const std::size_t width : {4UZ, 11UZ, 24UZ, 64UZ}) {
+            CAPTURE(form.before, form.after, width);
+            const auto laid = [&](const std::string& begin,
+                                  std::string_view letters,
+                                  const std::string& end) {
+                auto text = std::format("{}{}{}", form.before, begin, form.after);
+                for (std::size_t at = 0; at < letters.size(); at += width) {
+                    text +=
+                        std::format("{}{}{}", form.before, letters.substr(at, width), form.after);
+                }
+                return text + std::string(form.before) + end + std::string(form.after);
+            };
+            for (const auto& key : lol::test::der_keys(lol::test::der_seeds().back())) {
+                CAPTURE(key.kind);
+                const auto text = laid(key.begin(), key.letters + "=", key.end());
+                if (in_json(text).size() > lol::config::kLongestSecret) {
+                    continue;
+                }
+                const auto start = "a\n" + std::string(form.before);
+                const auto end = std::string(form.after) + "b\n";
+                look("a\n" + text + "b\n", start, end);
+                look(in_json("a\n" + text + "b\n"), in_json(start), in_json(end));
+            }
+            if (width == 64) { // encrypted under its DEK-Info: only its letters tell
+                const auto legacy = laid("-----BEGIN RSA PRIVATE"
+                                         " KEY-----",
+                                         lol::test::pem_letters(1600),
+                                         "-----END RSA PRIVATE"
+                                         " KEY-----");
+                look(legacy, std::string(form.before), form.after);
+            }
+        }
+    }
+    // Other words on each, more of them on some: the longest is the key's.
+    const auto key = lol::test::der_keys(lol::test::der_seeds().back()).at(3);
+    std::string mixed = "web " + key.begin() + "\n";
+    for (std::size_t at = 0; at < key.letters.size(); at += 32) {
+        mixed += std::format("{}{} # {}\n",
+                             at % 3 == 0 ? "api two " : "web ",
+                             key.letters.substr(at, 32),
+                             at % 5 == 0 ? "of the api" : "web");
+    }
+    look(mixed + key.end() + "\nb\n", "web ", "\nb\n");
+    // Narrow, the longest is another word: only the count from the start of a line tells its
+    // letters where what is behind them differs, and from its end where what is in front does.
+    std::string behind = key.begin() + "\n";
+    std::string in_front = key.begin() + "\n";
+    for (std::size_t at = 0; at < key.letters.size(); at += 4) {
+        const auto piece = key.letters.substr(at, 4);
+        const std::string_view words = at % 12 == 0   ? "deployed"
+                                       : at % 20 == 0 ? "deployed again today"
+                                                      : "deployed twice";
+        behind += std::format("{} {}\n", piece, words);
+        in_front += std::format("{} {} on web\n", words, piece);
+    }
+    look(behind + key.end() + "\nb\n", "", "\nb\n");
+    look(in_front + key.end() + "\nb\n", "", "\nb\n");
+    // Failure first: with other lines of a log between them they were a guess again.
+    std::string between = key.begin() + "  # web\n";
+    for (std::size_t at = 0; at < key.letters.size(); at += 20) {
+        between += key.letters.substr(at, 20) + "  # web\n" + (at % 60 == 0 ? "GET /a 200\n" : "");
+    }
+    look(between + "GET /b 200\n" + key.end() + "\nb\n", "", "\nb\n");
+    // Hashes are no key, nor what each of these lines has twice.
+    const std::string hash = "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08";
+    const std::string letters = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+    for (const auto& same : {hash, letters}) {
+        const auto list = std::format(
+            "{}\nx {} y\nx {} y\nx {} y\n{}\n", key.begin(), same, same, same, key.end());
+        CHECK(scrubbed_lines(list, nullptr).contains(lol::config::kHeaderNamed));
+    }
+}
+
+TEST_CASE("scrub: of a guess the names stay, and what only a key can be goes",
+          "[config][scrub][cut]") {
+    using lol::config::scrubbed_lines;
+    const std::string named{lol::config::kHeaderNamed};
+    const std::string header{lol::test::kPemBegin};
+    const auto wide = lol::test::pem_letters(256);
+    // Failure first: the two of googletest's summary were one line without a name.
+    const std::string names =
+        "\n[  FAILED  ] Pem.ParsePKCS8PrivateKey\n"
+        "[  FAILED  ] Pem.ParsePKCS1PrivateKey\n"
+        "2) App\\Tests\\PemTest::testLoadsPKCS1PrivateKey\n"
+        "3) App\\Tests\\ParsesPKCS1PrivateKeys\n"
+        "sha256 9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08 is not it\n"
+        "[  FAILED  ] Pem.ParsePKCS8PrivateKey\n";
+    CHECK(scrubbed_lines(header + names, nullptr) == named + names);
+    CHECK(scrubbed_lines(in_json(header + names), nullptr) == named + in_json(names));
+    CHECK(scrubbed_lines(header + "\nerror:\t" + wide.substr(0, 20) + "\n", nullptr) ==
+          named + "\nerror:\t" + r() + "\n");
+    CHECK(scrubbed_lines(in_json(header + "\nerror\t" + wide.substr(0, 20) + "\n"), nullptr) ==
+          named + "\\nerror\\" + r() + "\\n");
+    // Failure first: with text behind it a line of a key was shown, where no END line came.
+    std::string open = header + "\n";
+    std::string shown = named + "\n";
+    for (std::size_t at = 0; at < wide.size(); at += 64) {
+        open += std::format("error: {} (line {})\nGET /a 200\n", wide.substr(at, 64), at);
+        shown += std::format("error: {} (line {})\nGET /a 200\n", r(), at);
+    }
+    CHECK(scrubbed_lines(open, nullptr) == shown);
+    // Failure first: a shell that lost the breaks, and a key that is cut short: only the end of the
+    // line went. No text that only names a header has base64 right behind it.
+    std::string flat = header;
+    for (std::size_t at = 0; at < wide.size(); at += 64) {
+        flat += " " + wide.substr(at, 64);
+    }
+    CHECK(scrubbed_lines("KEY " + flat + "\nerror: no\n", nullptr) ==
+          "KEY " + r() + "\nerror: no\n");
+    CHECK(scrubbed_lines(flat + " abC9\nerror: no\n", nullptr) == r() + "\nerror: no\n");
+    CHECK(scrubbed_lines(flat + ", error: no\n", nullptr) == r() + ", error: no\n");
+    CHECK(scrubbed_lines(header + " is not there\nerror: no\n", nullptr) ==
+          named + " is not there\nerror: no\n");
+}
+
 TEST_CASE("scrub: the first and the last lines of a text lose none to a guess",
           "[config][scrub][cut]") {
     // Failure first: a cut behind a header that is only named moved in front of it, or behind the
@@ -2226,16 +2386,24 @@ TEST_CASE("scrub: the first and the last lines of a text lose none to a guess",
     const auto header = log.find(lol::test::kPemBegin);
     for (auto at = log.find('\n') + 1; at < log.size(); at = log.find('\n', at) + 1) {
         CAPTURE(at);
-        CHECK(lol::config::first_lines(log, at, nullptr) == log.substr(0, at));
+        CHECK(lol::config::first_lines(log, at, nullptr).text == log.substr(0, at));
         const auto rest = log.substr(at);
-        CHECK(lol::config::last_lines(log, rest.size(), nullptr) ==
+        CHECK(lol::config::last_lines(log, rest.size(), nullptr).text ==
               (at > header ? marked(rest) : rest));
     }
     // Within a line, that one is left out: the start of its end is known to nobody.
     const auto run = log.find("RUN   TestParsePKCS1");
-    CHECK(lol::config::first_lines(log, run + 15, nullptr) == log.substr(0, run - 4));
-    CHECK(lol::config::first_lines(log, header + 3, nullptr) == log.substr(0, header));
-    CHECK(lol::config::first_lines(log, header + 28, nullptr) == log.substr(0, header));
+    CHECK(lol::config::first_lines(log, run + 15, nullptr).text == log.substr(0, run - 4));
+    CHECK(lol::config::first_lines(log, header + 3, nullptr).text == log.substr(0, header));
+    CHECK(lol::config::first_lines(log, header + 28, nullptr).text == log.substr(0, header));
+    // Failure first: the last lines in front of a cut were told from names by what came behind
+    // them.
+    const std::string piece = "FS8i+hzmwE1+JM5L";
+    const auto two = std::string(lol::test::kPemBegin) +
+                     "\nerror: AEcvDBVRgROGwX5h\nerror: no\nerror: " + piece +
+                     "\nerror: 3XUMym1SsH0ARy8M\n";
+    CHECK(lol::config::first_lines(two, two.size() - 24, nullptr).text ==
+          two.substr(0, two.find(piece)) + r() + "\n");
     // A key with its END line is cut as before, and of one without it no end of a line is behind
     // the cut, wherever that is: also within a line, and never more than what was asked for.
     const auto body =
@@ -2255,13 +2423,13 @@ TEST_CASE("scrub: the first and the last lines of a text lose none to a guess",
     REQUIRE(hidden.size() > 150);
     for (std::size_t at = 3; at < open.size() - 1; ++at) {
         CAPTURE(at);
-        const auto behind = lol::config::last_lines(open, open.size() - at, nullptr);
+        const auto behind = lol::config::last_lines(open, open.size() - at, nullptr).text;
         CHECK(behind.size() <= open.size() - at);
         CHECK(behind.ends_with("b\n"));
         CHECK(std::ranges::none_of(hidden, [&](const std::string& part) {
             return at > header_end && behind.contains(part);
         }));
-        CHECK(lol::config::last_lines(whole, whole.size() - at, nullptr) == "b\n");
-        CHECK(lol::config::first_lines(whole, at, nullptr) == "a\n");
+        CHECK(lol::config::last_lines(whole, whole.size() - at, nullptr).text == "b\n");
+        CHECK(lol::config::first_lines(whole, at, nullptr).text == "a\n");
     }
 }

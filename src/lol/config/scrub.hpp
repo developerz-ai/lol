@@ -102,6 +102,12 @@ public:
                               // header stands at `from`
     };
 
+    // The first or the last lines of a text, with their marks, and where that is cut for them.
+    struct Lines {
+        std::string text;
+        std::size_t cut = 0;
+    };
+
     struct Found {
         std::vector<Span> spans;   // sorted, merged
         bool open = false;         // a key shape or PEM header may continue past the end ...
@@ -155,10 +161,11 @@ public:
     cut_before(std::string_view text, std::size_t at, bool more = false) const;
     [[nodiscard]] std::size_t cut_behind(std::string_view text, std::size_t at) const;
     // The same by find_lines(): between two lines a cut goes through a guess, and within one it
-    // moves to its start. What is behind it has no header that says so, so there the ends of its
-    // lines are marked.
-    [[nodiscard]] std::size_t cut_before_line(std::string_view text, std::size_t at) const;
-    [[nodiscard]] std::string lines_behind(std::string_view text, std::size_t at) const;
+    // moves to its start. What the part does not know by itself any more is marked: behind the cut
+    // all ends of the guess's lines, as the header that says so is in front of it, and there the
+    // last ones, which only what came behind them told from names.
+    [[nodiscard]] Lines lines_before(std::string_view text, std::size_t at) const;
+    [[nodiscard]] Lines lines_behind(std::string_view text, std::size_t at) const;
 
     // The length of the longest suffix of `text` that a configured literal starts with: bytes a
     // stream must not emit before dropping what follows unseen.
@@ -253,10 +260,11 @@ first_bytes(std::string_view text, std::size_t max, const Scrubber* known, bool 
 last_bytes(std::string_view text, std::size_t max, const Scrubber* known);
 
 // The same for the first and the last lines of a text that tells how something went, where nothing
-// may be lost to a guess (Scrubber::cut_before_line, lines_behind).
-[[nodiscard]] std::string_view
+// may be lost to a guess (Scrubber::lines_before, lines_behind).
+[[nodiscard]] Scrubber::Lines
 first_lines(std::string_view text, std::size_t max, const Scrubber* known);
-[[nodiscard]] std::string last_lines(std::string_view text, std::size_t max, const Scrubber* known);
+[[nodiscard]] Scrubber::Lines
+last_lines(std::string_view text, std::size_t max, const Scrubber* known);
 
 // What is handed to another model of a text, or of the part that such a cut left: without the keys
 // in it (Scrubber::scrub_bodies). `known` as above.
