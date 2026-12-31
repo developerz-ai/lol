@@ -775,6 +775,12 @@ TEST_CASE(
         s.ulsp.answers({{"relations upsert", frame("ok", "1 uses", "src/use.cpp:2 calls")}});
         why = "an answer lol cannot read: 1 uses";
     }
+    SECTION("another shape, with a key at the end of what is said") {
+        s.ulsp.answers(
+            {{"relations upsert",
+              frame("ok", std::string(110, 'x') + " sk-ABCD1234efgh5678IJKL9012", "x")}});
+        why = "an answer lol cannot read: " + std::string(110, 'x') + " ";
+    }
     SECTION("another version") {
         s.ulsp.say({{"old", true}});
         why = "another version than lol knows: its `relations` lists no references";
@@ -798,6 +804,7 @@ TEST_CASE(
     REQUIRE_FALSE(s.log.empty());
     INFO(s.log.front());
     CHECK(s.log.front().contains(why));
+    CHECK_FALSE(s.log.front().contains("sk-"));
     CHECK((s.log.size() == 1 || why == "down: ")); // it counts its tries
 
     // And once it is well again it answers.

@@ -78,6 +78,10 @@ public:
         return partial_ ? std::string_view() : std::string_view(line_);
     }
 
+    // Whether a key goes on in that line, or the one that on_line() gives, from the lines above, or
+    // may go on below it: by that line alone nobody would know it.
+    [[nodiscard]] bool in_key() const;
+
     // Opens the log now and writes every line held so far: a job moved to the background
     // announces its log path, which must then exist and hold the whole output.
     void start_spill();

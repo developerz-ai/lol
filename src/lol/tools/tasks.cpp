@@ -1,5 +1,7 @@
 #include "lol/tools/tasks.hpp"
 
+#include "lol/config/scrub.hpp"
+
 #include <boost/asio/as_tuple.hpp>
 #include <boost/asio/co_spawn.hpp>
 #include <boost/asio/detached.hpp>
@@ -103,7 +105,7 @@ void Job::offer(std::string_view line) {
     if (matched_ || !spec_.until(line)) {
         return;
     }
-    const auto& matched = matched_.emplace(line);
+    const auto& matched = matched_.emplace(output_.in_key() ? config::kRedacted : line);
     if (!spec_.silence_after_match) {
         spec_.silence = milliseconds(0); // ready: a quiet server from here on is fine
     }

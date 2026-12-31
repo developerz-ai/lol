@@ -656,10 +656,7 @@ asio::awaitable<void> drain_tail(std::shared_ptr<Child> child,
         if (n > 0 && silence) {
             silence->expires_after(limit);
         }
-        tail->text.append(buf.data(), n);
-        if (tail->text.size() > 2 * tail->kept) {
-            tail->text.erase(0, tail->text.size() - tail->kept);
-        }
+        keep_end(tail->text, std::string_view(buf.data(), n), tail->kept);
         if (ec) {
             break;
         }
@@ -812,16 +809,23 @@ asio::awaitable<std::expected<Ran, std::string>> run_on_strand(
 
 } // namespace
 
+void keep_end(std::string& end, std::string_view more, std::size_t kept) {
+    end.append(more);
+    if (end.size() > 2 * kept) { // not at every read
+        end.erase(0, end.size() - kept);
+    }
+}
+
 asio::awaitable<std::expected<CommandOutput, std::string>> run_command(
     SpawnSpec spec, std::size_t max_out, std::chrono::milliseconds deadline, std::string input) {
     auto ex = co_await asio::this_coro::executor;
     CommandOutput out;
-    // Past the cap the rest is read and dropped, so the child is never killed for talking. By
-    // reference: the run ends before this frame does.
-    Sink sink = [&out, max_out](std::string_view chunk) {
-        const auto room = max_out - std::min(max_out, out.out.size());
-        out.out.append(chunk.substr(0, std::min(chunk.size(), room)));
-        out.truncated = out.truncated || chunk.size() > room;
+    const auto* const known = spec.known;
+    // Past the cap, and what a key that the cut goes through is known by, the rest is read and
+    // dropped, so the child is never killed for talking. By reference: the run ends before this
+    // frame does.
+    Sink sink = [&out, kept = max_out + config::longest_secret(known)](std::string_view chunk) {
+        out.out.append(chunk.substr(0, kept - std::min(kept, out.out.size())));
         return true;
     };
     auto ran = co_await asio::co_spawn(
@@ -833,6 +837,8 @@ asio::awaitable<std::expected<CommandOutput, std::string>> run_command(
     }
     out.exit_code = ran->exit_code;
     out.err = std::move(ran->err);
+    out.truncated = out.out.size() > max_out;
+    out.out.resize(config::first_bytes(out.out, max_out, known).size());
     co_return out;
 }
 

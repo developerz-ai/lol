@@ -76,11 +76,14 @@ struct SetupCommand {
 // or a submodule in it, is made anew when all in it is in its commit too, else refused. `run` is
 // git's;
 // `setup` runs only the project's setup line: an install or a first build, so the caller gives it
-// kSetupTimeout and a heavy slot, never git's short limit.
-[[nodiscard]] std::expected<Worktree, Error> ensure_worktree(const std::filesystem::path& repo_root,
-                                                             std::string_view name,
-                                                             const RunCommand& run,
-                                                             const RunCommand& setup);
+// kSetupTimeout and a heavy slot, never git's short limit. `known`: the keys that stay out of what
+// is told of one that failed; null: the key shapes alone.
+[[nodiscard]] std::expected<Worktree, Error>
+ensure_worktree(const std::filesystem::path& repo_root,
+                std::string_view name,
+                const RunCommand& run,
+                const RunCommand& setup,
+                const config::Scrubber* known = nullptr);
 
 // The shared flock of the worktree at `dir` that marks it live: a prune never moves one while it is
 // held (it takes the exclusive lock first). nullopt when `dir` was moved away before the lock
@@ -159,18 +162,21 @@ public:
     // `heavy`: the queue a worktree's setup waits in (none: it runs at once). `secrets`: the env
     // names a setup never gets, as they are when it starts; it outlives this. `hooks`: told of the
     // process group of a setup or a submodule checkout, so that all it started ends with lol.
+    // `scrubber`: the keys known now, for what is told of a setup that failed.
     GitWorktrees(std::filesystem::path repo_root,
                  RunCommand run,
                  boost::asio::any_io_executor blocking,
                  tools::HeavyGate* heavy = nullptr,
                  const SecretEnv* secrets = nullptr,
-                 tools::SpawnHooks hooks = {})
+                 tools::SpawnHooks hooks = {},
+                 std::function<const config::Scrubber*()> scrubber = {})
         : repo_root_(std::move(repo_root))
         , run_(std::move(run))
         , blocking_(std::move(blocking))
         , heavy_(heavy)
         , secrets_(secrets)
-        , hooks_(std::move(hooks)) {}
+        , hooks_(std::move(hooks))
+        , scrubber_(std::move(scrubber)) {}
 
     // Git work runs on the blocking pool; the setup as an async child behind the heavy queue.
     // The lease's hold is a shared flock on the worktree's directory: pruning keeps it while held.
@@ -185,6 +191,7 @@ private:
     tools::HeavyGate* heavy_;
     const SecretEnv* secrets_;
     tools::SpawnHooks hooks_;
+    std::function<const config::Scrubber*()> scrubber_;
 };
 
 // A worktree's setup: an install or a first build may take long, and is killed only past this.

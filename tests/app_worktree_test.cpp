@@ -2,12 +2,14 @@
 #include "lol/config/scrub.hpp"
 
 #include "support/app_fakes.hpp"
+#include "support/fake_key.hpp"
 #include "support/tools_fakes.hpp"
 #include <unistd.h>
 
 #include <boost/asio/io_context.hpp>
 #include <boost/asio/thread_pool.hpp>
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 
 #include <algorithm>
 #include <array>
@@ -303,6 +305,43 @@ TEST_CASE("app: a setup that failed runs again when the worktree is reused", "[a
     const auto done = ensure_worktree(root, "wt", git.runner(), git.runner());
     REQUIRE(done.has_value());
     CHECK_FALSE(done->setup.has_value()); // succeeded once: not run again
+}
+
+TEST_CASE("app: what is told of a setup that failed has no part of a key", "[app]") {
+    // Failure first: the last 2,000 bytes of what it said were cut wherever they began.
+    const lol::config::Scrubber known{std::vector<std::string>{std::string(lol::test::kWideKey)}};
+    TempDir dir;
+    GitRunner git{dir.path()};
+    const auto root = make_repo(git, dir.path(), false);
+    write_file(root / "CLAUDE.md", "## Commands\n```\nsh setup.sh   # install deps\n```\n");
+    // On stderr, or on stdout alone; from a run whose own cut is far away.
+    const auto* const stream = GENERATE("", " >&2");
+    const auto said = std::format(
+        "a\n{}\n{}", lol::test::kWideKey, std::string(2000 - lol::test::kWideKey.size() / 2, '.'));
+    write_file(root / "setup.sh", std::format("echo '{}'{}\nexit 1\n", said, stream));
+    git.git(root, {"add", "CLAUDE.md", "setup.sh"});
+    git.git(root, {"commit", "-q", "-m", "setup"});
+    std::string told;
+    SECTION("lol -w") {
+        const auto failed = ensure_worktree(root, "wt", git.runner(), git.runner(), &known);
+        REQUIRE_FALSE(failed.has_value());
+        told = failed.error().message;
+    }
+    SECTION("a worker's") {
+        boost::asio::io_context io;
+        boost::asio::thread_pool pool{1};
+        lol::app::GitWorktrees trees{
+            root, git.runner(), pool.get_executor(), nullptr, nullptr, {}, [&known] {
+                return &known;
+            }};
+        const auto failed = lol::test::run(io, trees.open("wt"));
+        REQUIRE_FALSE(failed.has_value());
+        told = failed.error();
+        pool.join();
+    }
+    INFO(told);
+    CHECK_FALSE(lol::test::holds_part_of_wide(told));
+    CHECK(told.contains("...."));
 }
 
 TEST_CASE("app: a dir in the worktree slot that is not a worktree is refused", "[app]") {

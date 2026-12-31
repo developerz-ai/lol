@@ -76,8 +76,10 @@ public:
 
     struct Waited {
         bool settled = false;
-        std::optional<std::string> matched{}; // the line `until` accepted, once it has
-        bool called_off = false;              // `call_off` said so
+        // The line `until` accepted, once it has; a mark where a key goes on in it from the lines
+        // around it.
+        std::optional<std::string> matched{};
+        bool called_off = false; // `call_off` said so
     };
 
     // Resumes on the caller's executor once the job settled, `until` matched, `limit` passed, or

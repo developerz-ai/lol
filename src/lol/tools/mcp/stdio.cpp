@@ -21,6 +21,7 @@
 #include <format>
 #include <map>
 #include <optional>
+#include <ranges>
 #include <utility>
 
 namespace lol::tools::mcp {
@@ -58,8 +59,11 @@ constexpr std::array<std::string_view, 22> kEnvFloor{
 };
 
 constexpr std::size_t kStderrTail = 8UZ * 1024;
-constexpr std::size_t kLogLines = 20;
+constexpr std::size_t kLastWords = 5; // lines of it
 constexpr std::size_t kLogLineBytes = 200;
+// Of the lines on stdout that are no message: so much of each that the last ones are all held.
+constexpr std::size_t kPrintedTail = 64UZ * 1024;
+constexpr std::size_t kPrintedLine = 12UZ * 1024;
 constexpr std::size_t kReadChunk = 64UZ * 1024;
 
 std::string last_lines(std::string_view text, std::size_t n) {
@@ -221,12 +225,16 @@ public:
 
     std::string diagnostics() const override {
         std::string out = dead_reason_.empty() ? std::string("connection closed") : dead_reason_;
-        // Redacted before it is cut to lines: a credential spanning the cut would leave a part
-        // behind.
-        if (const auto tail = last_lines(redact(end_of_stderr()), 5); !tail.empty()) {
+        if (const auto tail = last_words(stderr_tail_, kStderrTail); !tail.empty()) {
             out += "; stderr: " + tail;
-        } else if (const auto printed = last_lines(redact(printed_lines()), 5); !printed.empty()) {
-            out += "; stdout: " + printed;
+        } else if (const auto printed = last_words(printed_, kPrintedTail); !printed.empty()) {
+            // Banners and logs, for some servers the reason they end.
+            std::string cut;
+            for (const auto line : std::views::split(printed, '\n')) {
+                cut += cut.empty() ? "" : "\n";
+                cut += utf8_prefix(std::string_view(line), kLogLineBytes);
+            }
+            out += "; stdout: " + cut;
         }
         return redact(std::move(out)); // a server may print its configured credential
     }
@@ -243,16 +251,28 @@ public:
     }
 
 private:
-    [[nodiscard]] std::size_t longest_secret() const {
-        return secrets_.empty() ? 0 : secrets_.front().size();
+    [[nodiscard]] const config::Scrubber* known() const {
+        return options_.scrubber ? options_.scrubber() : nullptr;
     }
 
-    // The last bytes of stderr, cut through no key shape and no credential, however short: a part
-    // of one is known to nobody.
-    [[nodiscard]] std::string end_of_stderr() const {
-        const std::string_view all = stderr_tail_;
-        for (auto max = kStderrTail;;) {
-            const auto end = config::last_bytes(all, max, nullptr);
+    // Of what the server prints: its last `max` bytes, and as far in front of them as a key goes.
+    void keep(std::string& tail, std::string_view more, std::size_t max) const {
+        keep_end(tail,
+                 more,
+                 max + std::max(config::longest_secret(known()),
+                                secrets_.empty() ? 0 : secrets_.front().size()));
+    }
+
+    // The last lines of that. Redacted before it is cut to them: a line of a key that goes over
+    // several is known to nobody.
+    [[nodiscard]] std::string last_words(std::string_view tail, std::size_t max) const {
+        return last_lines(config::scrubbed_lines(redact(end_of(tail, max)), known()), kLastWords);
+    }
+
+    // The last bytes of it, cut through no key and no credential, however short.
+    [[nodiscard]] std::string end_of(std::string_view all, std::size_t max) const {
+        for (;;) {
+            const auto end = config::last_bytes(all, max, known());
             const auto from = all.size() - end.size();
             auto cut = from;
             for (const auto& secret : secrets_) {
@@ -299,17 +319,6 @@ private:
     static std::chrono::milliseconds until(Clock::time_point by, std::chrono::milliseconds most) {
         const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(by - Clock::now());
         return std::clamp(left, std::chrono::milliseconds(0), most);
-    }
-
-    // What the server printed on stdout that is no message: banners, logs, for some the reason they
-    // end.
-    [[nodiscard]] std::string printed_lines() const {
-        std::string out;
-        for (const auto& line : log_) {
-            out += line;
-            out += '\n';
-        }
-        return out;
     }
 
     // Waits up to exit_wait for the server to exit by itself (then true), a third of the time there
@@ -427,12 +436,7 @@ private:
             auto awaited = co_await err->async_read_some(asio::buffer(buf),
                                                          asio::as_tuple(asio::use_awaitable));
             auto& [ec, n] = awaited;
-            self->stderr_tail_.append(buf.data(), n);
-            const auto kept =
-                kStderrTail + std::max(config::longest_secret(nullptr), self->longest_secret());
-            if (self->stderr_tail_.size() > 2 * kept) {
-                self->stderr_tail_.erase(0, self->stderr_tail_.size() - kept);
-            }
+            self->keep(self->stderr_tail_, std::string_view(buf.data(), n), kStderrTail);
             if (ec) {
                 co_return;
             }
@@ -457,12 +461,9 @@ private:
             }
         } else if (!v || !handle_message(*v)) {
             // Servers print banners and logs to stdout; skipping beats killing a working server.
-            // Redacted before it is cut, as stderr is.
-            log_.emplace_back(
-                utf8_prefix(redact(std::string(line.substr(0, kReadChunk))), kLogLineBytes));
-            if (log_.size() > kLogLines) {
-                log_.pop_front();
-            }
+            keep(printed_,
+                 std::string(config::first_bytes(line, kPrintedLine, known())) + '\n',
+                 kPrintedTail);
         }
     }
 
@@ -557,8 +558,8 @@ private:
     Clock::time_point close_by_ = Clock::time_point::max();
     std::shared_ptr<asio::steady_timer> exit_timer_; // while a voluntary exit is waited for
     std::string dead_reason_;
-    std::string stderr_tail_;
-    std::deque<std::string> log_;
+    std::string stderr_tail_; // the end of it (keep, last_words)
+    std::string printed_;     // the same of its stdout's lines that are no message
     NotificationFn on_notification_;
 };
 

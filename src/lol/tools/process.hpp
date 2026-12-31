@@ -52,8 +52,8 @@ struct SpawnSpec {
     bool separate_stderr = false; // false: stderr goes to the stdout pipe
     bool report_cwd = false;      // fd 3 is a pipe the command may write its final cwd to
     SpawnHooks hooks{};
-    // Whose keys run_command() and stream_command() never cut a long stderr through; null: the key
-    // shapes alone.
+    // Whose keys run_command() never cuts a long output through, nor stream_command() a long
+    // stderr; null: the key shapes alone.
     const config::Scrubber* known = nullptr;
 };
 
@@ -141,6 +141,10 @@ private:
     // The session's other groups (`timeout` makes one), as of the leader's exit or the last signal.
     std::vector<pid_t> others_;
 };
+
+// Adds to what is held of a stream whose end counts: its last `kept` bytes at least. For an end cut
+// through no key (config::last_bytes) that is the end and config::longest_secret() in front of it.
+void keep_end(std::string& end, std::string_view more, std::size_t kept);
 
 struct CommandOutput {
     int exit_code = 0;

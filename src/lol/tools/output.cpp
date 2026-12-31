@@ -502,6 +502,16 @@ std::string OutputCapture::line_start() const {
     return text.substr(above->size(), cut - above->size());
 }
 
+bool OutputCapture::in_key() const {
+    const auto above = above_line();
+    if (!above) {
+        return false;
+    }
+    const auto text = *above + line_ + '\n';
+    return config::first_bytes(text, above->size(), known()).size() < above->size() ||
+           config::first_bytes(text, text.size(), known(), true).size() < text.size();
+}
+
 std::string OutputCapture::shown_line() const {
     if (!partial_ && line_.size() <= kMaxLineInRam) {
         return line_;

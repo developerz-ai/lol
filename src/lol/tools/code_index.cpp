@@ -1,5 +1,6 @@
 #include "lol/tools/code_index.hpp"
 
+#include "lol/config/scrub.hpp"
 #include "lol/tools/mcp/client.hpp"
 #include "lol/tools/mcp/manager.hpp"
 
@@ -22,6 +23,11 @@ namespace lol::tools {
 
 namespace asio = boost::asio;
 namespace json = boost::json;
+
+namespace {
+constexpr std::size_t kSaid = 120; // bytes of an answer that an error quotes
+} // namespace
+
 using mcp::Clock;
 
 namespace ulsp {
@@ -203,7 +209,8 @@ std::expected<Relations, std::string> parse_relations(const Frame& frame) {
     constexpr std::string_view kHints = "unexplained: ";
     constexpr std::string_view kMore = "- +";
     const auto strange = [](std::string_view line) {
-        return std::unexpected(std::format("an answer lol cannot read: {}", line.substr(0, 120)));
+        return std::unexpected(std::format("an answer lol cannot read: {}",
+                                           config::first_bytes(line, kSaid, nullptr)));
     };
     Relations out;
     std::string_view file; // whose rows follow
@@ -631,10 +638,11 @@ CodeIndex::Got<std::string> CodeIndex::ask(Asking& to, std::string tool, json::o
     }
     constexpr std::array<std::string_view, 3> kAnswers{"ok", "not_found", "refused"};
     if (!std::ranges::contains(kAnswers, std::string_view(frame.status))) {
-        co_return std::unexpected(
-            Miss{.why = std::format("{} failed: {}",
-                                    tool,
-                                    frame.summary.empty() ? text.substr(0, 120) : frame.summary)});
+        co_return std::unexpected(Miss{
+            .why = std::format("{} failed: {}",
+                               tool,
+                               frame.summary.empty() ? config::first_bytes(text, kSaid, nullptr)
+                                                     : std::string_view(frame.summary))});
     }
     if (!frame.fresh) {
         co_return std::unexpected(

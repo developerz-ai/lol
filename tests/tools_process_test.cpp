@@ -1,6 +1,8 @@
+#include "lol/config/scrub.hpp"
 #include "lol/tools/fs.hpp"
 #include "lol/tools/process.hpp"
 
+#include "support/fake_key.hpp"
 #include "support/platform.hpp"
 #include "support/process_state.hpp"
 #include "support/tools_fakes.hpp"
@@ -460,6 +462,20 @@ TEST_CASE("run_command caps stdout and says so", "[tools][process]") {
     REQUIRE(r);
     CHECK(r->out.size() == 100);
     CHECK(r->truncated);
+}
+
+TEST_CASE("run_command cuts its stdout through no key", "[tools][process]") {
+    // Failure first: the cap cut wherever it was.
+    const lol::config::Scrubber known{std::vector<std::string>{std::string(lol::test::kWideKey)}};
+    for (const std::size_t cap : {4UZ, 20UZ, 40UZ}) {
+        asio::io_context io;
+        auto spec = sh(std::format("printf 'ab\\n{}\\nmore'", lol::test::kWideKey));
+        spec.known = &known;
+        const auto r = lol::test::run(io, run_command(std::move(spec), cap, milliseconds(5000)));
+        REQUIRE(r);
+        CHECK(r->out == "ab\n");
+        CHECK(r->truncated);
+    }
 }
 
 TEST_CASE("find_program looks on PATH", "[tools][process]") {

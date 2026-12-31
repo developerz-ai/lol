@@ -1,3 +1,4 @@
+#include "lol/config/scrub.hpp"
 #include "lol/guards/guards.hpp"
 #include "lol/os/process.hpp"
 #include "lol/tools/builtin.hpp"
@@ -7,6 +8,7 @@
 #include "lol/tools/services.hpp"
 #include "lol/tools/tasks.hpp"
 
+#include "support/fake_key.hpp"
 #include "support/tools_fakes.hpp"
 #include "support/tools_small_fakes.hpp"
 #include <unistd.h>
@@ -1230,6 +1232,42 @@ TEST_CASE("until sees a ready line that nobody ends", "[tools][bash][concurrency
     CHECK(r.content.starts_with("matched: Listening on 3000\nstill running as bg_1"));
     long_silence(h, clock); // as after any match: a ready server may be quiet
     CHECK(h.tasks.running() == 1);
+}
+
+TEST_CASE("until quotes no line that a key goes on in", "[tools][bash][concurrency]") {
+    // Failure first: the line stood in the answer and in the reminder without the rest of the key,
+    // so nobody knew it.
+    const lol::config::Scrubber known{std::vector<std::string>{std::string(lol::test::kWideKey)}};
+    for (const std::string word : {"1111", "2222", "3333", "ready"}) {
+        for (const bool background : {false, true}) {
+            CAPTURE(word, background);
+            lol::test::ToolHarness h;
+            h.services.scrubber = [&known] { return &known; };
+            h.services.bash.fast_fail_window = milliseconds(1);
+            auto args = cmd(std::format("echo '{}'; echo is ready; sleep 30", lol::test::kWideKey));
+            args["until"] = word;
+            args["background"] = background;
+            const auto call = h.start(bash_tool(), args);
+            REQUIRE(lol::test::run_until(h.io, [&] { return call->done(); }));
+            auto said = call->result.get().content;
+            if (background) {
+                std::vector<std::string> notes;
+                REQUIRE(lol::test::run_until(h.io, [&] {
+                    std::ranges::move(h.agent.reminders->drain(), std::back_inserter(notes));
+                    return !notes.empty();
+                }));
+                said = notes.front();
+            }
+            const auto shown = lol::config::scrubbed(said, &known);
+            INFO(shown);
+            CHECK_FALSE(lol::test::holds_part_of_wide(shown));
+            const auto quoted =
+                word == "ready" ? std::string_view("is ready") : lol::config::kRedacted;
+            CHECK(shown.starts_with(background
+                                        ? std::format("task bg_1 matched: {}", quoted)
+                                        : std::format("matched: {}\nstill running", quoted)));
+        }
+    }
 }
 
 TEST_CASE("until matches a prompt once, not again when its line ends",

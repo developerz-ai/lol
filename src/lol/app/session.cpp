@@ -434,12 +434,18 @@ std::expected<void, Error> Session::open_config() {
         };
         // Held for the session: a maintenance prune in another lol never moves it while it
         // works here. A prune that moved it before the hold took makes it be made again.
-        auto wt = ensure_worktree(repo_root_, launch_.run.worktree, within(kCommandTimeout), setup);
+        const auto ready = [&] {
+            return ensure_worktree(repo_root_,
+                                   launch_.run.worktree,
+                                   within(kCommandTimeout),
+                                   setup,
+                                   scrubber_.operator->());
+        };
+        auto wt = ready();
         for (int again = 0; wt && !worktree_hold_ && again < 2; ++again) {
             worktree_hold_ = hold_live(wt->path);
             if (!worktree_hold_) {
-                wt = ensure_worktree(
-                    repo_root_, launch_.run.worktree, within(kCommandTimeout), setup);
+                wt = ready();
             }
         }
         if (!wt) {
@@ -467,7 +473,9 @@ std::expected<void, Error> Session::open_config() {
 }
 
 CommandOwner Session::command_owner() {
-    return {.stop = stop_commands_.get_token(), .guard = guard_ ? &*guard_ : nullptr};
+    return {.stop = stop_commands_.get_token(),
+            .guard = guard_ ? &*guard_ : nullptr,
+            .scrubber = [this] { return scrubber_.operator->(); }};
 }
 
 CommandOwner Session::harness_owner() {
@@ -719,6 +727,7 @@ std::expected<void, Error> Session::open_tools() {
     mcp_options.stdio.hooks = {
         .on_spawn = [this](pid_t pgid, std::string_view cmd) { return on_spawn(pgid, cmd); },
         .on_exit = [this](std::uint64_t token) { on_exit(token); }};
+    mcp_options.stdio.scrubber = [this] { return scrubber_.operator->(); };
     mcp_ = std::make_unique<tools::mcp::Manager>(
         io_.get_executor(), std::move(mcp_options), nullptr, web_http_.get());
     // Dials nothing: the first mcp call does.
@@ -899,7 +908,8 @@ std::expected<void, Error> Session::open_agent(agent::Observer* ui) {
             tools::SpawnHooks{
                 .on_spawn = [this](pid_t pgid,
                                    std::string_view cmd) { return on_spawn(pgid, cmd); },
-                .on_exit = [this](std::uint64_t token) { on_exit(token); }});
+                .on_exit = [this](std::uint64_t token) { on_exit(token); }},
+            [this] { return scrubber_.operator->(); });
     }
     auto helpers = make_helpers();
     if (!helpers) {

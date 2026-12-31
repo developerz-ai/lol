@@ -73,7 +73,9 @@ constexpr const char* kOnPipes = R"(exec "$0" "$@" 3<&0 4>&1 </dev/null >&2)";
 
 std::string cut(std::string_view s, std::size_t max, const config::Scrubber* known) {
     const auto shown = config::first_bytes(s, max, known);
-    std::string out(shown);
+    // A key over several lines is known to nobody once they are one.
+    std::string out(shown.contains('\n') ? config::scrubbed_lines(shown, known)
+                                         : std::string(shown));
     std::ranges::replace_if(out, [](char c) { return c == '\n' || c == '\r' || c == '\t'; }, ' ');
     out += shown.size() < s.size() ? "…" : "";
     return out;

@@ -1,8 +1,10 @@
+#include "lol/config/scrub.hpp"
 #include "lol/tools/mcp/client.hpp"
 #include "lol/tools/mcp/stdio.hpp"
 #include "lol/tools/process.hpp"
 
 #include "support/children.hpp"
+#include "support/fake_key.hpp"
 #include "support/tools_fakes.hpp"
 #include "support/tools_mcp_fakes.hpp"
 
@@ -11,10 +13,12 @@
 #include <boost/json/parse.hpp>
 #include <catch2/catch_test_macros.hpp>
 
+#include <algorithm>
 #include <charconv>
 #include <csignal>
 #include <expected>
 #include <filesystem>
+#include <format>
 #include <fstream>
 #include <optional>
 #include <sstream>
@@ -381,6 +385,90 @@ TEST_CASE("mcp stdio: a credential on the edge of the stderr that is kept is red
         CHECK_FALSE(s.transport->diagnostics().contains(token.substr(token.size() - half)));
         run(io, s.transport->close());
     }
+}
+
+TEST_CASE("mcp stdio: a server's last words have no part of a key that goes over several lines",
+          "[tools][mcp]") {
+    // Failure first: the last five lines were picked of what had only the server's own credentials
+    // taken out, and on stdout those were looked for in each line by itself.
+    const lol::config::Scrubber known{std::vector<std::string>{std::string(lol::test::kWideKey)}};
+    const auto pem = std::format("{}\n{}", lol::test::kPemBegin, lol::test::pem_body(640, 64));
+    const std::string own = "own-4444-of-it\nown-5555-of-it\nown-6666-of-it";
+    const auto line = std::string(185, 'x') + " sk-ABCD1234efgh5678IJKL9012";
+
+    struct Case {
+        std::string_view name;
+        std::string says;
+        std::vector<std::string> hidden;
+        std::string_view shown;
+    };
+
+    const std::vector<Case> cases{
+        {"a private key", pem, {}, "\nno luck"},
+        {"lol's own", std::string(lol::test::kWideKey), {"1111", "2222", "3333"}, "\nno luck"},
+        {"the server's", own, {"4444", "5555", "6666"}, "[redacted]\nno luck"},
+        {"over the cut of a line", line, {"sk-ABCD"}, "\nno luck"},
+        {"none", "a\nb\nc\nd\n" + std::string(100, 'e'), {}, ""},
+    };
+    for (const auto* stream : {"", " >&2"}) {
+        for (const auto& [name, says, hidden, shown] : cases) {
+            CAPTURE(name, stream);
+            ServerConfig server;
+            server.name = "says";
+            server.kind = lol::tools::mcp::Kind::stdio;
+            server.command = "/bin/sh";
+            server.args = {"-c",
+                           std::format("printf '%s\\nno luck\\n' \"$SAYS\"{}; exit 1", stream)};
+            server.env = {{"SAYS", says}, {"OWN", own}};
+            if (name != "the server's") { // what it says is no credential then
+                server.args.at(1) =
+                    std::format("printf '%s\\nno luck\\n' '{}'{}; exit 1", says, stream);
+                server.env.clear();
+            }
+            boost::asio::io_context io;
+            auto s =
+                start(io, server, {.exit_wait = 300ms, .kill_grace = 300ms, .scrubber = [&known] {
+                                       return &known;
+                                   }});
+            REQUIRE_FALSE(run(io, s.client->handshake(Clock::now() + 10s)));
+            REQUIRE(lol::test::run_until(
+                io, [&s] { return s.transport->diagnostics().ends_with("no luck"); }));
+            const auto said = s.transport->diagnostics();
+            INFO(said);
+            CHECK_FALSE(lol::test::holds_part_of_pem(said));
+            CHECK(std::ranges::none_of(
+                hidden, [&said](const std::string& part) { return said.contains(part); }));
+            CHECK(said.contains(shown));
+            if (name == "none") {
+                CHECK(said.ends_with(std::format("{}: b\nc\nd\n{}\nno luck",
+                                                 *stream == '\0' ? "; stdout" : "; stderr",
+                                                 std::string(100, 'e'))));
+            }
+            run(io, s.transport->close());
+        }
+    }
+}
+
+TEST_CASE("mcp stdio: of a long line on stdout a server's last words have the start",
+          "[tools][mcp]") {
+    ServerConfig server;
+    server.name = "says";
+    server.kind = lol::tools::mcp::Kind::stdio;
+    server.command = "/bin/sh";
+    server.args = {
+        "-c",
+        "for i in 1 2 3 4 5 6; do printf \"$i:\"; head -c 100000 /dev/zero | tr '\\0' x; "
+        "echo; done; exit 1"};
+    boost::asio::io_context io;
+    auto s = start(io, server);
+    REQUIRE_FALSE(run(io, s.client->handshake(Clock::now() + 10s)));
+    std::string want;
+    for (int i = 2; i <= 6; ++i) {
+        want += std::format("{}{}:{}", want.empty() ? "" : "\n", i, std::string(198, 'x'));
+    }
+    REQUIRE(lol::test::run_until(io, [&s] { return s.transport->diagnostics().contains("\n6:"); }));
+    CHECK(s.transport->diagnostics().ends_with("; stdout: " + want));
+    run(io, s.transport->close());
 }
 
 TEST_CASE("mcp stdio: cancelling a call whose write is blocked still kills the server",

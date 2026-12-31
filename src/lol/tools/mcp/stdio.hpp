@@ -12,6 +12,7 @@
 
 #include <expected>
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
@@ -27,6 +28,7 @@ struct StdioOptions {
     std::chrono::milliseconds exit_wait{2000}; // after stdin closes, before the kill ladder
     std::chrono::milliseconds kill_grace{2000};
     SpawnHooks hooks{}; // the server's process group, reported like any tool's (Services)
+    std::function<const config::Scrubber*()> scrubber{}; // Services::scrubber, for what it prints
 };
 
 [[nodiscard]] std::expected<std::shared_ptr<Transport>, std::string>

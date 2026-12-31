@@ -1006,6 +1006,18 @@ TEST_CASE("pr threads pages with cursors, dedups by id, hides resolved", "[tools
     CHECK(has(all.content, "thread PRRT_2 · src/a.cpp:42 [resolved]"));
 }
 
+TEST_CASE("pr threads: a hunk's last lines are none of a private key's", "[tools][forge]") {
+    // Failure first: 15 lines of the key stood there, its header above them.
+    forge::ReviewThread thread;
+    thread.path = "server.pem";
+    thread.diff_hunk = std::format(
+        "@@ -0,0 +1,28 @@\n+{}\n{}", lol::test::kPemBegin, lol::test::pem_body(1600, 64, "+"));
+    const auto shown = forge::render_threads({thread}, {}, nullptr);
+    INFO(shown);
+    CHECK_FALSE(lol::test::holds_part_of_pem(shown));
+    CHECK(shown.contains("  hunk:\n"));
+}
+
 TEST_CASE("pr threads stops on a repeated cursor instead of looping", "[tools][forge]") {
     ForgeHarness f;
     f.gh.on_json({"reviewThreads", "cursor="}, gh_fixture("threads_loop.json"));

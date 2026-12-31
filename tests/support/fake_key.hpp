@@ -19,6 +19,12 @@ namespace lol::test {
 // A key in a text without a blank, as in a URL, so that no cut finds the end of a word: `/` and the
 // key over and over, `size` bytes of it or a little more, the first one `at` bytes further on.
 inline constexpr std::string_view kFakeKey = "KEY-0123456789";
+// A configured one that goes over three lines, and whether a text has a line of it.
+inline constexpr std::string_view kWideKey = "one-1111-of-it\ntwo-2222-of-it\nend-3333-of-it";
+
+inline bool holds_part_of_wide(std::string_view text) {
+    return text.contains("1111") || text.contains("2222") || text.contains("3333");
+}
 
 inline std::string keys_from(std::size_t at, std::size_t size) {
     std::string out(at, '.');

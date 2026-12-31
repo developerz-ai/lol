@@ -626,7 +626,7 @@ bool under(std::string_view file, std::string_view path) {
     return file.starts_with(path) && file.size() > path.size() && file[path.size()] == '/';
 }
 
-void render_thread(const ReviewThread& t, std::string& out) {
+void render_thread(const ReviewThread& t, const config::Scrubber* known, std::string& out) {
     out += std::format("\nthread {} · {}:{}{}{}{}\n",
                        t.id,
                        t.path,
@@ -638,7 +638,8 @@ void render_thread(const ReviewThread& t, std::string& out) {
                        t.bot ? " [bot]" : "");
     if (!t.diff_hunk.empty()) {
         out += "  hunk:\n";
-        const auto hunk = last_lines(t.diff_hunk, kHunkLines);
+        // All of it, before lines are picked: nobody knows a line of a key by itself.
+        const auto hunk = last_lines(config::scrubbed_lines(t.diff_hunk, known), kHunkLines);
         std::string_view rest(hunk);
         while (!rest.empty()) {
             const auto nl = rest.find('\n');
@@ -728,7 +729,9 @@ std::string near_paths(const std::vector<ReviewThread>& threads, std::string_vie
 
 } // namespace
 
-std::string render_threads(const std::vector<ReviewThread>& threads, const ThreadView& view) {
+std::string render_threads(const std::vector<ReviewThread>& threads,
+                           const ThreadView& view,
+                           const config::Scrubber* known) {
     std::vector<const ReviewThread*> picked;
     std::size_t unresolved = 0;
     for (const auto& t : threads) {
@@ -750,7 +753,7 @@ std::string render_threads(const std::vector<ReviewThread>& threads, const Threa
     const auto to = std::min(picked.size(), from + std::max<std::size_t>(view.limit, 1));
     std::string out;
     for (auto i = from; i < to; ++i) {
-        render_thread(*picked[i], out);
+        render_thread(*picked[i], known, out);
     }
     const auto shown = to - from;
     auto head = std::format("{} unresolved of {} threads{}; showing ",
@@ -821,7 +824,7 @@ asio::awaitable<ToolResult> pr_threads_action(const Args& args, Ctx& ctx) {
         gh->state().note_told(c.id, c.updated);
     }
     const auto* const known = ctx.services.known();
-    const auto shown = render_threads(*threads, view) + render_said(said, view.all, known) +
+    const auto shown = render_threads(*threads, view, known) + render_said(said, view.all, known) +
                        render_conversation(conversation, view.all, known);
     co_return ok(std::format(
         "PR #{}\n{}{}", *pr, shown.contains(tag(true)) ? kOutsider : std::string_view(), shown));

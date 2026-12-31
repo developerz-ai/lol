@@ -11,6 +11,10 @@
 #include <string>
 #include <vector>
 
+namespace lol::config {
+class Scrubber;
+} // namespace lol::config
+
 namespace lol::app {
 
 // What run_command keeps of a child's output: stdout from its start, stderr from its end (the
@@ -27,7 +31,9 @@ class SecretEnv;
 // result; without one the run is an error, as past its timeout. `secrets`: the env vars the command
 // does not get, as of its start: a project's setup script, a git hook or a command file's `!cmd` is
 // not lol's code. `out_cap`: how much of its stdout is kept, for a caller that needs all of a long
-// list. `env`: its whole environment (KEY=VALUE), in place of lol's less `secrets`.
+// list. `env`: its whole environment (KEY=VALUE), in place of lol's less `secrets`. `scrubber`: the
+// keys known now, null for the key shapes alone; they are out of its stderr, and no cut goes
+// through one.
 struct CommandOwner {
     std::stop_token stop{};
     ProcessGuard* guard = nullptr;
@@ -35,12 +41,13 @@ struct CommandOwner {
     const SecretEnv* secrets = nullptr;
     std::size_t out_cap = kOutputCap;
     std::optional<std::vector<std::string>> env{};
+    std::function<const config::Scrubber*()> scrubber{};
 };
 
 struct CommandResult {
     int exit = -1; // exit status; -1 when killed by a signal
     std::string out;
-    std::string err;
+    std::string err;        // for whoever reads why: no key in it
     bool truncated = false; // a stream went past its cap
     bool stopped = false;   // a stop request ended it, within the owner's grace
 };
