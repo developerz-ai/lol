@@ -1181,9 +1181,9 @@ Scrubber::Scrubber(std::span<const std::string> secrets) {
         if (secret.size() + (value.size() < configured.size() ? 1 : 0) >= kMinSecretLength) {
             add(secret, Pattern{.length = secret.size(), .kind = Kind::literal});
             // As a text may have it: with a return in front of each `\n`.
-            longest_ = std::max(longest_,
-                                secret.size() +
-                                    static_cast<std::size_t>(std::ranges::count(secret, '\n')));
+            const auto breaks = static_cast<std::size_t>(std::ranges::count(secret, '\n'));
+            longest_ = std::max(longest_, secret.size() + breaks);
+            over_lines_ = breaks > 0 ? std::max(over_lines_, secret.size() + breaks) : over_lines_;
             if (secret[1] == '\n') {
                 texts.push_back(secret.substr(0, 1) + "\r");
             }
@@ -1641,6 +1641,14 @@ const Scrubber& known_or_shapes(const Scrubber* known) {
 std::size_t longest_secret(const Scrubber* known) {
     constexpr auto kPrivateKey = kLongestSecret + kInFront;
     return known != nullptr ? std::max(kPrivateKey, known->longest_pattern()) : kPrivateKey;
+}
+
+std::size_t reach_over_lines(std::string_view text, const Scrubber* known) {
+    constexpr auto kWord = kPemBegin.substr(kPemDashes.size()); // rows of dashes are common
+    if (text.contains(kWord)) {
+        return longest_secret(known);
+    }
+    return known != nullptr ? known->over_lines() : 0;
 }
 
 std::string_view

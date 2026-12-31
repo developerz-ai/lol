@@ -34,14 +34,7 @@ constexpr std::size_t kSlack = 64UZ * 1024;          // let go of in one go, not
 constexpr std::size_t kFailures = 20;                // lines of a gap shown, and kept of each kind
 constexpr std::size_t kFailureBytes = 160;           // of each
 
-// A line over kMaxLineInRam as its start and its end: what went wrong is as often in the end (one
-// line of JSON with the error last). `start` and `end` may be the same whole line.
-std::string cut_line(std::string_view start, std::string_view end, const config::Scrubber* known) {
-    std::string out(config::first_bytes(start, kMaxLineInRam - kLineEnd, known));
-    out += " …[line cut]… ";
-    out += config::last_bytes(end, kLineEnd, known);
-    return out;
-}
+constexpr std::string_view kLineCut = " …[line cut]… ";
 
 // Every word of a failure starts with one of these pairs of letters.
 const simd::MultiLiteral& failure_starts() {
@@ -465,13 +458,64 @@ void OutputCapture::spill_partial() {
     overflow_to_disk();
     write_spill(line_);
     if (!partial_) {
-        partial_head_ = config::first_bytes(line_, kMaxLineInRam - kLineEnd, known());
+        partial_head_ = line_start();
         partial_ = true;
     }
     keep_partial_end();
     line_.clear();
     reach_ = 0;
     back_to_ = std::string::npos;
+}
+
+std::optional<std::string> OutputCapture::above_line() const {
+    const auto last = [](std::string_view text, std::size_t bytes) {
+        return text.substr(text.size() - std::min(text.size(), bytes));
+    };
+    const auto most = config::longest_secret(known());
+    const auto of_tail = last(tail_, most);
+    const auto above = last(above_tail(), most - of_tail.size());
+    std::size_t reach = 0;
+    for (const std::string_view text :
+         {above, of_tail, std::string_view(partial_end_), std::string_view(line_)}) {
+        reach = std::max(reach, config::reach_over_lines(text, known()));
+    }
+    if (reach == 0) {
+        return std::nullopt;
+    }
+    return std::string(last(std::string(above).append(of_tail), reach));
+}
+
+std::string OutputCapture::line_start() const {
+    constexpr auto kStart = kMaxLineInRam - kLineEnd;
+    const auto above = above_line();
+    if (!above) {
+        return std::string(config::first_bytes(line_, kStart, known()));
+    }
+    const auto text = *above + line_;
+    const auto at = above->size() + kStart;
+    auto cut = config::first_bytes(text, at, known()).size();
+    if (cut < above->size()) { // of a key whose first lines are held: all of it
+        cut = text.size() - config::last_bytes(text, text.size() - at, known()).size();
+    }
+    return text.substr(above->size(), cut - above->size());
+}
+
+std::string OutputCapture::shown_line() const {
+    if (!partial_ && line_.size() <= kMaxLineInRam) {
+        return line_;
+    }
+    const auto over = above_line();
+    const auto above = partial_ ? std::string() : over.value_or("");
+    const auto start = partial_ ? partial_head_ : line_start();
+    const auto text = above + (partial_ ? partial_end_ : "") + line_;
+    auto end = text.size() - config::last_bytes(text, kLineEnd, known()).size();
+    if (over) { // from where one starts that may go on in the next line
+        end = std::min(end, config::first_bytes(text, text.size(), known(), true).size());
+    }
+    if (!partial_ && end <= above.size() + start.size()) {
+        return line_;
+    }
+    return start + std::string(kLineCut) + text.substr(end);
 }
 
 void OutputCapture::keep_partial_end() {
@@ -488,11 +532,11 @@ void OutputCapture::end_line() {
     if (partial_) {
         write_spill(line_);
         write_spill("\n");
-        keep_partial_end();
+        const auto shown = shown_line();
         line_.clear();
+        partial_end_.clear();
         partial_ = false;
         last_line_ = std::exchange(partial_head_, {});
-        const auto shown = cut_line(last_line_, std::exchange(partial_end_, {}), known());
         saw_novel_ = novel(shown) || saw_novel_;
         push_line(shown + "\n");
         return;
@@ -510,7 +554,7 @@ void OutputCapture::end_line() {
         cut_line_ = true;
         overflow_to_disk();
     }
-    const auto shown = cut ? cut_line(line_, line_, known()) + "\n" : std::string();
+    const auto shown = cut ? shown_line() + "\n" : std::string();
     line_ += '\n';
     write_spill(line_);
     push_line(cut ? shown : line_);
@@ -534,10 +578,7 @@ void OutputCapture::push_line(std::string_view line) {
 }
 
 std::string OutputCapture::held() const {
-    if (partial_) {
-        return tail_ + cut_line(partial_head_, partial_end_ + line_, known());
-    }
-    return tail_ + (line_.size() > kMaxLineInRam ? cut_line(line_, line_, known()) : line_);
+    return tail_ + shown_line();
 }
 
 std::string OutputCapture::below_head() const {
@@ -750,8 +791,9 @@ std::string OutputCapture::tail_text(std::size_t max_lines, std::size_t max_byte
     if (binary_) {
         return render();
     }
-    // The unfinished line, or its end: what of it went to the log is no longer in line_.
-    const auto open = partial_ ? partial_end_ + line_ : line_;
+    // The unfinished line, or its two ends: what of it went to the log is no longer in line_.
+    const auto open =
+        partial_ ? partial_head_ + std::string(kLineCut) + partial_end_ + line_ : line_;
     const auto text = std::format("{}{}{}{}", above_tail(), tail_, open, open.empty() ? "" : "\n");
     auto from = text.size();
     for (std::size_t lines = 0; from > 0 && lines < max_lines; ++lines) {

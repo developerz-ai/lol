@@ -21,6 +21,8 @@
 #include <random>
 #include <span>
 #include <string>
+#include <string_view>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -617,6 +619,82 @@ TEST_CASE("a key that ends on a line without its break yet is known in what is s
     }
 }
 
+TEST_CASE("a line is cut in memory with the key that goes on in it from the lines around it",
+          "[tools][output][cut]") {
+    // Failure first: a line over 4 KB was cut by itself, through a key that starts in a line above
+    // or ends in one below. What stayed of that was one to nobody any more.
+    const auto letters = [](std::size_t n, unsigned seed) {
+        std::minstd_rand next(seed); // NOLINT(bugprone-random-generator-seed): the same each time
+        std::string out;
+        while (out.size() < n) {
+            out += "abcdefghijkmnpqrstuvwxyz"[(next() >> 4U) % 24];
+        }
+        return out;
+    };
+    const std::string first = "error: " + letters(20, 1);
+    const std::string last = letters(20, 2);
+
+    struct Case {
+        std::string_view name;
+        std::string before; // on the key's first line
+        std::string key;
+        std::string behind; // on its last one
+    };
+
+    std::vector<Case> cases;
+    for (const std::size_t size : {3000UZ, 3500UZ, 5000UZ, 12'000UZ}) {
+        const auto wide = letters(size, 3);
+        const auto pad = std::string(5000, '.');
+        cases.push_back({"its last line is long", "", first + "\n" + wide, ""});
+        cases.push_back({"and more is behind it", "", first + "\n" + wide, " " + pad});
+        cases.push_back({"and very much", "", first + "\n" + wide, std::string(150'000, '.')});
+        cases.push_back({"its first line is long", "", wide + "\n" + last, ""});
+        cases.push_back({"and more is in front of it", pad + " ", wide + "\n" + last, ""});
+        cases.push_back({"and very much", std::string(150'000, '.'), wide + "\n" + last, ""});
+        cases.push_back({"one between is long", "", first + "\n" + wide + "\n" + last, ""});
+        cases.push_back({"two are", "", wide + "\n" + letters(size, 4), ""});
+    }
+    for (const auto& [name, before, key, behind] : cases) {
+        const lol::config::Scrubber known{std::vector<std::string>{key}};
+        // Nobody may see eight letters of it in a row.
+        std::unordered_set<std::string_view> parts;
+        for (std::size_t i = 0; i + 8 <= key.size(); ++i) {
+            if (const auto part = std::string_view(key).substr(i, 8); !part.contains('\n')) {
+                parts.insert(part);
+            }
+        }
+        const auto shows = [&parts](std::string_view text) {
+            for (std::size_t i = 0; i + 8 <= text.size(); ++i) {
+                if (parts.contains(text.substr(i, 8))) {
+                    return true;
+                }
+            }
+            return false;
+        };
+        for (const std::size_t kept : {1UZ, 2UZ, 500UZ}) {
+            for (const bool ends : {false, true}) {
+                CAPTURE(name, key.size(), kept, ends);
+                const lol::test::TempDir dir;
+                OutputCapture c(dir / "x.log", {.head_bytes = 20, .tail_lines = kept});
+                c.scrub_with([&known] { return &known; });
+                const auto text = "a step\n" + before + key + behind + (ends ? "\nlast\n" : "");
+                for (std::size_t at = 0; at < text.size(); at += 1000) {
+                    c.feed(std::string_view(text).substr(at, 1000));
+                }
+                for (const auto& out : {c.render(),
+                                        c.render(true),
+                                        c.failures_before(0, 20),
+                                        c.tail_text(20, 3000),
+                                        c.tail_text(20, 40'000)}) {
+                    CHECK_FALSE(shows(lol::config::scrubbed(out, &known)));
+                }
+                CHECK(c.render().starts_with("a step\n"));
+                CHECK(c.render().contains("\nlast") == ends);
+            }
+        }
+    }
+}
+
 TEST_CASE("a private key's header that is only named costs an output no failure",
           "[tools][output][cut]") {
     // Failure first: the names of the tests behind it, or of the requests, were taken for the key.
@@ -774,8 +852,10 @@ TEST_CASE("whatever is shown of an output has no part of a key that goes over it
                     parts.push_back(std::format("{}-{}", i, any(100'000)));
                 }
             }
+            const bool wide = any(3) == 0; // with lines that are cut in memory
             for (const auto& part : parts) {
-                rows.push_back(part + (any(3) == 0 ? " error: no" : ""));
+                rows.push_back(part + (wide && any(4) == 0 ? std::string(any(9000), 'x') : "") +
+                               (any(3) == 0 ? " error: no" : ""));
                 configured = (rows.size() == 1 ? "" : configured + "\n") + rows.back();
             }
         } else if (behind) { // an entry of a log each, a line of a page, of a table
@@ -792,6 +872,9 @@ TEST_CASE("whatever is shown of an output has no part of a key that goes over it
             entry(key.begin());
             std::ranges::for_each(parts, entry);
             entry(ends ? key.end() : "no more of it");
+            if (ends && any(2) == 0) { // a line that is cut in memory
+                rows.at(any(rows.size())) += " " + std::string(any(9000), '.');
+            }
         } else if (brief) {
             const auto form = any(4);
             const auto entry = [&](const std::string& line) {

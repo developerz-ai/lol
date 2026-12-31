@@ -14,6 +14,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <functional>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -116,6 +117,15 @@ private:
 
     // tail_ and the unfinished line as it is shown: a key may end on that.
     [[nodiscard]] std::string held() const;
+    // The line that is assembled as it is held and shown: one over kMaxLineInRam as its start and
+    // its end, as what went wrong is as often in the end (one line of JSON with the error last). A
+    // key that goes on in it from a line above, or may go on below, stays whole: by the part that
+    // a cut leaves nobody would know it.
+    [[nodiscard]] std::string shown_line() const;
+    [[nodiscard]] std::string line_start() const;
+    // What stands in front of it, as far as a key can go on from there. None: no key goes over
+    // several lines here.
+    [[nodiscard]] std::optional<std::string> above_line() const;
     // What goes on behind head_, and what stands in front of tail_, as far as a key can.
     [[nodiscard]] std::string below_head() const;
 

@@ -177,6 +177,9 @@ public:
     // Bytes a stream must hold back so a literal or a shape prefix split across chunks is caught.
     [[nodiscard]] std::size_t longest_pattern() const { return longest_; }
 
+    // The length of the longest configured key that goes over several lines; 0: none does.
+    [[nodiscard]] std::size_t over_lines() const { return over_lines_; }
+
     // Whether both redact the same: the automaton holds everything the secrets decide.
     bool operator==(const Scrubber& other) const {
         return nodes_ == other.nodes_ && patterns_ == other.patterns_;
@@ -238,6 +241,7 @@ private:
     simd::MultiLiteral starts_;       // keys and PEM headers
     simd::MultiLiteral param_starts_; // signed parameters
     std::size_t longest_ = 0;
+    std::size_t over_lines_ = 0; // the longest configured key that goes over several lines
 };
 
 // No key shape and no private key is taken to be longer, from its header to its END line: an RSA
@@ -248,6 +252,9 @@ inline constexpr std::size_t kLongestSecret = std::size_t{16} * 1024;
 // what is in front of a private key's header (Span::from), or the longest configured key's length.
 // `known` as for first_bytes().
 [[nodiscard]] std::size_t longest_secret(const Scrubber* known);
+// How far a key can go on over the lines of `text`, or from it into others. 0: nothing in it is
+// a private key's header, and no configured key goes over several lines.
+[[nodiscard]] std::size_t reach_over_lines(std::string_view text, const Scrubber* known);
 
 // The first bytes of `text`, and its last ones: `max` at most, cut through no character and no
 // secret. The part of a key that a cut leaves is a key to nobody any more, so a text that is
