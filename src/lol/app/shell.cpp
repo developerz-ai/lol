@@ -113,9 +113,10 @@ ProcessShell::stream(std::vector<std::string> argv,
     }
     tools::SpawnSpec spec{
         .argv = std::move(argv), .cwd = std::move(cwd), .env = tools::child_environment(env)};
+    const auto* const known = owner_.scrubber ? owner_.scrubber() : nullptr;
     auto ran = co_await tools::stream_command(
         std::move(spec),
-        owner_.scrubber ? owner_.scrubber() : nullptr,
+        known,
         [&on_out](std::string_view chunk) { // the stream ends before this frame does
             on_out(chunk);
             return true;
