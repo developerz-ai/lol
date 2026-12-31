@@ -10,6 +10,7 @@
 #include <iterator>
 #include <limits>
 #include <map>
+#include <optional>
 #include <ranges>
 #include <set>
 #include <tuple>
@@ -481,97 +482,123 @@ std::string raw_closer(std::string_view text, std::size_t at) {
 }
 
 // What may close the raw string that a private key's header stands in: `front` ends with that, and
-// may name others, in a comment or inside of the right one. Of those that are closed in the text
-// behind the header the ones that are so first, and only a few, for the time that many would cost.
-std::vector<std::string> open_raw(std::string_view front, std::string_view text) {
-    constexpr std::size_t kMost = 8;
-    std::set<std::pair<std::size_t, std::string>> closed;
+// may name others, in a comment or inside of the right one. No order tells which it is.
+std::set<std::string> open_raw(std::string_view front) {
+    std::set<std::string> closers;
     for (auto at = front.find("R\""); at != std::string_view::npos;
          at = front.find("R\"", at + 1)) {
-        const auto closer = raw_closer(front, at);
-        if (const auto end = text.find(closer); !closer.empty() && end != std::string_view::npos) {
-            closed.emplace(end, closer);
-        }
+        closers.insert(raw_closer(front, at));
     }
-    std::vector<std::string> closers;
-    std::ranges::copy(closed | std::views::values | std::views::take(kMost),
-                      std::back_inserter(closers));
+    closers.erase("");
     return closers;
 }
 
-// Where the first raw string of C++ starts in a text, also where that stands in JSON; its end: none
-// does.
-std::size_t first_raw(std::string_view text) {
-    for (auto at = text.find('R'); at != std::string_view::npos; at = text.find('R', at + 1)) {
-        const auto quote = text.substr(std::min(text.find_first_not_of('\\', at + 1), text.size()));
-        if (quote.starts_with('"') || quote.starts_with("u0022") || quote.starts_with("x22")) {
-            return at;
+// Where the last raw string starts that `closer` ends, in a text that shows it only once it is
+// unescaped `levels` times.
+std::size_t raw_start(std::string_view text, std::string_view closer, int levels) {
+    auto at = text.size();
+    for (bool here = false; !here && at > 0;) {
+        std::string rest(text.substr(--at));
+        for (int level = 0; level < levels; ++level) {
+            rest = unescaped(rest);
         }
+        here = raw_closer(rest, 0) == closer;
     }
-    return text.size();
+    return at;
 }
 
-// One way to read a text as the source of a program.
+// One way to read a text as the source of a program: what opens a string, and what a comment.
 struct Way {
-    std::string closer;      // of the string that it starts in; empty: it starts in none
-    std::string_view quotes; // that open a string
+    std::string_view quotes;
     Comments comments;
-    bool raw = false; // whether R"name( opens one, too
+    bool raw = false; // whether R"name( opens a string, too
 };
 
 // The letters of a key that stand in the strings of a source. What joins those is outside of them:
-// a `+`, a comma, a call, blanks, a comment. Empty: the strings have no key.
-std::string in_strings(std::string_view text, Way way) {
-    std::string out;
-    auto& closer = way.closer;
-    for (std::size_t i = 0; i < text.size();) {
-        if (closer.empty()) {
-            const auto next = comment_end(text, i, way.comments);
-            if (next == i) {
-                closer = way.raw ? raw_closer(text, i) : std::string();
-                i += closer.size(); // and the one letter more
-                // Where a `'` opens no string, it may stand around a letter that is a quote.
-                if (!way.quotes.contains('\'') && text.substr(i).starts_with("'\"'")) {
-                    i += 2;
+// a `+`, a comma, a call, blanks, a comment.
+class Strings {
+public:
+    Strings(std::string_view text, Way way) : text_(text), way_(way), rest_(text.size() + 1) {}
+
+    // `closer`: of the string that the text starts in; empty: it starts in none. Empty when there
+    // is no key.
+    std::string_view letters(std::string closer) {
+        std::string out;
+        std::vector<std::pair<std::size_t, std::size_t>> closed; // where, and the letters by then
+        for (std::size_t i = 0; i < text_.size();) {
+            if (closer.empty()) {
+                i = open(i, closer);
+            } else if (text_[i] == closer.front() && text_.substr(i).starts_with(closer)) {
+                i += closer.size();
+                closer.clear();
+                if (const auto& rest = rest_[i]) { // from here on it is as it was the last time
+                    out += *rest;
+                    break;
                 }
-                if (closer.empty() && way.quotes.contains(text[i])) {
-                    closer = text[i];
+                closed.emplace_back(i, out.size());
+            } else {
+                const auto [sign, next] =
+                    text_[i] == '\\' ? escape_at(text_, i) : std::pair(text_[i], i + 1);
+                i = next;
+                if (is_base64(sign) && sign != '=') {
+                    if (out.empty() && sign != 'M' && sign != 'b') {
+                        return {}; // neither a SEQUENCE nor OpenSSH's name starts so
+                    }
+                    out += sign;
                 }
-            }
-            i = std::max(next, i + 1);
-        } else if (text[i] == closer.front() && text.substr(i).starts_with(closer)) {
-            i += closer.size();
-            closer.clear();
-        } else {
-            const auto [sign, next] =
-                text[i] == '\\' ? escape_at(text, i) : std::pair(text[i], i + 1);
-            i = next;
-            if (is_base64(sign) && sign != '=') {
-                if (out.empty() && sign != 'M' && sign != 'b') {
-                    return out; // neither a SEQUENCE nor OpenSSH's name starts so
-                }
-                out += sign;
             }
         }
+        const std::string_view all = walked_.emplace_back(std::move(out));
+        for (const auto& [at, letters] : closed) {
+            rest_[at] = all.substr(letters);
+        }
+        return all;
     }
-    return out;
-}
 
-// Whether a text is the source of a program with all of a key in its strings. `front`: what stands
-// before the header, whose raw string is closed in the text by a name that only the front has.
+private:
+    // Outside of a string: past a comment, what opens a string, or one letter.
+    std::size_t open(std::size_t at, std::string& closer) const {
+        if (const auto end = comment_end(text_, at, way_.comments); end > at) {
+            return end;
+        }
+        closer = way_.raw ? raw_closer(text_, at) : std::string();
+        if (!closer.empty()) {
+            return at + closer.size() + 1;
+        }
+        // Where a `'` opens no string, it may stand around a letter that is a quote.
+        if (!way_.quotes.contains('\'') && text_.substr(at).starts_with("'\"'")) {
+            return at + 3;
+        }
+        if (way_.quotes.contains(text_[at])) {
+            closer = text_[at];
+        }
+        return at + 1;
+    }
+
+    std::string_view text_;
+    Way way_;
+    std::deque<std::string> walked_; // the letters of each walk
+    // Those behind each place where one went out of a string: whoever goes out there has the same.
+    std::vector<std::optional<std::string_view>> rest_;
+};
+
+// Whether a text is the source of a program with all of a key in its strings, and what closes the
+// one that the header stands in where only `front` tells: what stands before the header, with the
+// name of a raw string. Empty: the text alone tells that it is a key.
 // Which language it is in is not known, so each way is tried: with which comments; whether a `'`
 // opens a string or stands in a number (1'000), a name (x') or a lifetime ('a); whether R"x"+f(…)
 // is a raw string of C++ or Python's R"x"; whether the header stands in a string. No other than the
 // right one gives a key.
-bool holds_key_in_strings(std::string_view front, std::string_view text) {
+std::optional<std::string> key_in_strings(std::string_view front, std::string_view text) {
     if (text.find_first_of(kQuotes) == std::string_view::npos) {
-        return false; // most texts, at a tenth of the time
+        return std::nullopt; // most texts, at a tenth of the time
     }
     // What is not in the text makes no difference.
     const auto absent = [text](std::string_view sign) { return !text.contains(sign); };
     std::vector<std::string> closers{"", "\"", "'", "`"};
     std::erase_if(closers, absent);
-    const auto raw = open_raw(front, text);
+    auto raw = open_raw(front);
+    std::erase_if(raw, absent);
     std::vector<Comments> all_comments;
     for (auto comments : kComments) {
         std::ranges::replace_if(comments, absent, "");
@@ -582,42 +609,46 @@ bool holds_key_in_strings(std::string_view front, std::string_view text) {
     const bool one_quote = absent("'") && absent("`");
     for (const auto quotes : {kQuotes, kQuotes.substr(0, 1)}) {
         for (const auto& comments : all_comments) {
-            const auto is_key = [&](bool has_raw) {
-                return [&, has_raw](const std::string& closer) {
-                    return is_whole_key({in_strings(text,
-                                                    {.closer = closer,
-                                                     .quotes = quotes,
-                                                     .comments = comments,
-                                                     .raw = has_raw})});
+            for (const bool has_raw : {false, true}) {
+                Strings strings(text, {.quotes = quotes, .comments = comments, .raw = has_raw});
+                const auto is_key = [&strings](const std::string& closer) {
+                    return is_whole_key({strings.letters(closer)});
                 };
-            };
-            if (std::ranges::any_of(closers, is_key(false)) ||
-                std::ranges::any_of(raw, is_key(true)) ||
-                (!absent("R\"") && std::ranges::any_of(closers, is_key(true)))) {
-                return true;
+                if ((!has_raw || !absent("R\"")) && std::ranges::any_of(closers, is_key)) {
+                    return "";
+                }
+                if (has_raw) {
+                    if (const auto it = std::ranges::find_if(raw, is_key); it != raw.end()) {
+                        return *it;
+                    }
+                }
             }
         }
         if (one_quote) {
             break;
         }
     }
-    return false;
+    return std::nullopt;
 }
 
 // Whether what stands between the header of a private key and its END line is its body, at whatever
 // width that was wrapped: by its structure, or by its letters where it has none, as a key that is
 // encrypted under its `DEK-Info:`, or not all of it is there, or something else is between.
-// `before`: the end of what stands in front of the header.
-bool wrapped_key(std::string_view before, std::string_view between) {
+// `before`: the end of what stands in front of the header. The key starts in there where a raw
+// string does whose name it is known by, else at its end; none: it is no key.
+std::optional<std::size_t> wrapped_key(std::string_view before, std::string_view between) {
     if (between.contains(kPemBegin)) {
-        return false; // which is looked at by itself
+        return std::nullopt; // which is looked at by itself
     }
     // JSON may have a source in it, and other JSON that one, but hardly any deeper.
     std::string ahead(before);
     std::string text(between);
     for (int level = 0; level < 6; ++level) {
-        if (is_whole_key(runs_of(text)) || holds_key_in_strings(ahead, text)) {
-            return true;
+        if (is_whole_key(runs_of(text))) {
+            return before.size();
+        }
+        if (const auto closer = key_in_strings(ahead, text)) {
+            return closer->empty() ? before.size() : raw_start(before, *closer, level);
         }
         if (!text.contains('\\')) {
             break;
@@ -652,11 +683,12 @@ bool wrapped_key(std::string_view before, std::string_view between) {
     }
     auto runs = runs_of(text);
     std::erase(runs, "+"); // which joins two strings of a source
-    return is_whole_key(without_sign(std::move(above))) ||
-           std::ranges::any_of(groups | std::views::values, is_whole_key) ||
-           std::ranges::any_of(groups | std::views::values, wrapped_lines) ||
-           (runs.size() == 1 ? random_letters(runs.front())
-                             : one_width(runs) && wrapped_lines(runs));
+    const bool is_key =
+        is_whole_key(without_sign(std::move(above))) ||
+        std::ranges::any_of(groups | std::views::values, is_whole_key) ||
+        std::ranges::any_of(groups | std::views::values, wrapped_lines) ||
+        (runs.size() == 1 ? random_letters(runs.front()) : one_width(runs) && wrapped_lines(runs));
+    return is_key ? std::optional(before.size()) : std::nullopt;
 }
 
 // The return of a line end of two bytes, also where the text ends between them. A configured key is
@@ -1062,14 +1094,17 @@ Scrubber::Found Scrubber::search(std::string_view text, char before, Unclosed un
                 const auto broken_off = by_body ? body_end(text.substr(0, end), body) : text.size();
                 auto from = begin;
                 if (by_body && broken_off == body) { // no long piece of one: known as a whole only
-                    const auto size = std::min(begin, kInFront);
-                    const auto front = text.substr(begin - size, size);
-                    if (end == std::string_view::npos ||
-                        !wrapped_key(front, text.substr(body, text.rfind(kPemEnd, end) - body))) {
+                    const auto near = begin - std::min(begin, kInFront);
+                    const auto start =
+                        end == std::string_view::npos
+                            ? std::nullopt
+                            : wrapped_key(text.substr(near, begin - near),
+                                          text.substr(body, text.rfind(kPemEnd, end) - body));
+                    if (!start) {
                         found.named.push_back(Span{.begin = begin, .end = body, .from = begin});
                         continue;
                     }
-                    from -= size - first_raw(front);
+                    from = near + *start;
                 }
                 if (end == std::string_view::npos) {
                     end = broken_off;

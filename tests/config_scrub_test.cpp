@@ -16,6 +16,7 @@
 #include <map>
 #include <numeric>
 #include <random>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -33,6 +34,18 @@ std::string redact(std::string_view text, std::vector<std::string> secrets = {})
 // «redacted», as a std::string for concatenation in expectations.
 std::string r() {
     return std::string{kRedacted};
+}
+
+// As JSON has a text between its quotes.
+std::string in_json(std::string_view text) {
+    std::string out;
+    for (const char c : text) {
+        out += c == '\n'               ? "\\n"
+               : c == '\t'             ? "\\t"
+               : c == '"' || c == '\\' ? std::string{'\\', c}
+                                       : std::string(1, c);
+    }
+    return out;
 }
 
 } // namespace
@@ -1061,15 +1074,6 @@ TEST_CASE("scrub: a private key in the strings of a source is known, however the
 
 TEST_CASE("scrub: a private key in raw strings of C++, whose names are no letters of it",
           "[config][scrub]") {
-    const auto as_json = [](std::string_view text) {
-        std::string out;
-        for (const char c : text) {
-            out += c == '\n'               ? "\\n"
-                   : c == '"' || c == '\\' ? std::string{'\\', c}
-                                           : std::string(1, c);
-        }
-        return out;
-    };
     const auto raw = [](std::string_view name, std::string_view text) {
         return std::format("R\"{0}({1}){0}\"", name, text);
     };
@@ -1116,7 +1120,7 @@ TEST_CASE("scrub: a private key in raw strings of C++, whose names are no letter
                     const auto clean = lol::config::scrubbed(text, nullptr);
                     CHECK(clean.contains(r()));
                     CHECK_FALSE(clean.contains("the header"));
-                    text = as_json(text);
+                    text = in_json(text);
                 }
             }
         }
@@ -1159,7 +1163,7 @@ TEST_CASE("scrub: a private key in a source with other quotes and openers around
                                key.end(),
                                after);
         };
-        // More of them than are tried, each with a closer: that of the header's string comes first.
+        // Each with a closer, too, behind that of the header's string.
         auto closed = decoys("// R\"1( R\"2( R\"3( R\"4( R\"5( R\"6( R\"7( R\"8( R\"9(\n", "");
         closed.insert(closed.rfind("\"\\n-----END"),
                       "/* )1\" )2\" )3\" )4\" )5\" )6\" )7\" )8\" )9\" */ ");
@@ -1181,6 +1185,90 @@ TEST_CASE("scrub: a private key in a source with other quotes and openers around
             CHECK(clean.contains(r()));
             CHECK_FALSE(clean.contains("the header"));
         }
+    }
+}
+
+TEST_CASE("scrub: a raw string is known by its name whatever others are named around it",
+          "[config][scrub]") {
+    // Failure first: a few of them were tried, the last ones or those that are closed first. Here
+    // each has its closer, in front of the right one or behind it, and there may be many.
+    const std::string signs = "_-.:;,!?#%&*<>[]{}|~^";
+    std::vector<std::string> names; // none has a letter of a key in it
+    for (const char a : signs) {
+        for (const char b : signs) {
+            names.push_back({a, b});
+        }
+    }
+    for (const auto& key : lol::test::der_keys(lol::test::der_seeds().back())) {
+        for (const std::size_t many : {8UZ, 9UZ, 40UZ}) {
+            const auto list = [&](std::string_view before, std::string_view after) {
+                std::string out;
+                for (const auto& name : std::span(names).first(many)) {
+                    out.append(before).append(name).append(after);
+                }
+                return out;
+            };
+            const auto open = list("R\"", "(");
+            const auto close = list(")", "\"");
+            std::string pieces;
+            for (std::size_t at = 4; at < key.letters.size(); at += 8) {
+                pieces += std::format(" R\"pem({})pem\"", key.letters.substr(at, 8));
+            }
+            const auto text =
+                [&](std::string_view above, std::string_view in, std::string_view on) {
+                    return std::format("{}k = R\"pem({}{} {}\n{})pem\"{}{};\n",
+                                       above,
+                                       in,
+                                       key.begin(),
+                                       on,
+                                       key.letters.substr(0, 4),
+                                       pieces,
+                                       " \"" + key.end() + "\"");
+                };
+            CAPTURE(key.kind, many);
+            CHECK(lol::config::scrubbed(text("// " + open + "\n", "", close), nullptr) ==
+                  "// " + open + "\nk = R\"pem(" + r() + "\";\n");
+            CHECK(lol::config::scrubbed(text("", open, close), nullptr) ==
+                  "k = R\"pem(" + open + r() + "\";\n");
+        }
+    }
+}
+
+TEST_CASE("scrub: a cut in front of a private key takes nothing that does not belong to it",
+          "[config][scrub][cut]") {
+    // Failure first: any `R"` above was taken for the start of the string that the header is in.
+    const auto key = lol::test::der_keys(lol::test::der_seeds().back()).front();
+    std::string narrow = key.begin() + "\n";
+    for (std::size_t at = 0; at < key.letters.size(); at += 4) {
+        narrow += key.letters.substr(at, 4) + "\n";
+    }
+    narrow += key.end();
+    // With a word behind each, only the strings are the key.
+    std::string noted;
+    for (std::size_t at = 0; at < key.letters.size(); at += 4) {
+        noted += " \"" + key.letters.substr(at, 4) + "\" // web\n";
+    }
+    noted += " \"" + key.end() + "\";";
+    for (const std::string above : {"name = \"R\"\n", "// see R\"pem(\n", "k = R\"x(1)x\";\n"}) {
+        for (const auto& [before, source] :
+             {std::pair{above, narrow}, {above + "k = \"", key.begin() + "\"" + noted}}) {
+            CAPTURE(before);
+            const auto text = before + source;
+            REQUIRE(lol::config::scrubbed(text, nullptr).starts_with(before + r()));
+            for (const auto at : {0UZ, 1UZ, 40UZ}) {
+                CHECK(lol::config::first_bytes(text, before.size() + at, nullptr) == before);
+            }
+        }
+    }
+    // Of two with the name the last one is enough to know the key by, in JSON as well.
+    for (const bool json : {false, true}) {
+        const auto as = [json](std::string text) { return json ? in_json(text) : text; };
+        const auto front = as("// R\"pem(\nk = ");
+        const auto twice = front + as("R\"pem(" + key.begin() + ")pem\"" + noted);
+        CHECK(lol::config::first_bytes(twice, front.size() + 20, nullptr) == front);
+        CHECK(lol::config::scrubbed(
+                  lol::config::last_bytes(twice, twice.size() - front.size(), nullptr), nullptr) ==
+              as("R\"pem(") + r() + as("\";"));
     }
 }
 
@@ -1255,14 +1343,7 @@ TEST_CASE("scrub: wherever a source with a private key is cut, no part shows any
         }
         text += " " + literal(key.end()) + ";\nport = 1\n";
         if (any(3) == 0) { // in JSON
-            std::string json;
-            for (const char c : text) {
-                json += c == '\n' ? "\\n"
-                        : c == '"' || c == '\\' || c == '\t'
-                            ? std::string{'\\', c == '\t' ? 't' : c}
-                            : std::string(1, c);
-            }
-            text = "{\"source\": \"" + json + "\"}\n";
+            text = "{\"source\": \"" + in_json(text) + "\"}\n";
         }
         CAPTURE(text);
         const auto whole = lol::config::scrubbed(text, nullptr);
@@ -1291,15 +1372,6 @@ TEST_CASE("scrub: the strings of a source that has a private key may stand in ot
             }
             return out;
         };
-    const auto as_json = [](std::string_view text) {
-        std::string out = "\"";
-        for (const char c : text) {
-            out += c == '\n'               ? "\\n"
-                   : c == '"' || c == '\\' ? std::string{'\\', c}
-                                           : std::string(1, c);
-        }
-        return out + "\"";
-    };
     for (const auto& seed : lol::test::der_seeds()) {
         const auto key = lol::test::der_keys(seed).front();
         CAPTURE(seed);
@@ -1335,7 +1407,7 @@ TEST_CASE("scrub: the strings of a source that has a private key may stand in ot
         auto source = "\"" + key.begin() + "\" + // it's\n" + lines(key, "\"", "\" + // it's\n") +
                       "\"" + key.end() + "\"";
         for (int depth = 1; depth <= 4; ++depth) {
-            source = as_json(source);
+            source = "\"" + in_json(source) + "\"";
             CAPTURE(depth, source);
             const auto clean = lol::config::scrubbed(source, nullptr);
             CHECK(clean.contains(r()));

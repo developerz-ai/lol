@@ -114,10 +114,17 @@ private:
 
     [[nodiscard]] const config::Scrubber* known() const { return known_ ? known_() : nullptr; }
 
-    // tail_ without the lines of a private key that starts in what was let go.
+    // What goes on behind head_, and what stands in front of tail_, as far as a key can.
+    [[nodiscard]] std::string below_head() const;
+
+    [[nodiscard]] const std::string& above_tail() const {
+        return elided_lines_ == 0 ? head_ : before_;
+    }
+
+    // head_ and tail_ without the lines of a key that goes over what was let go.
+    [[nodiscard]] std::string_view shown_head() const;
     [[nodiscard]] std::string_view shown_tail() const;
     void push_line(std::string_view line); // with its newline
-    void end_head();
     void trim_tail();
     void spill_partial();
     void keep_partial_end();
@@ -137,8 +144,13 @@ private:
         std::vector<Failure> placed;
         std::vector<Failure> others;
 
-        // Those of `text`, whose first line has the number `first`.
-        void look(std::string_view text, std::uint64_t first, const config::Scrubber* known);
+        // Those of the first `size` bytes of `held`, whose first line has the number `first`; none
+        // of a key that goes over several lines. `above`: what stands in front of it.
+        void look(std::string_view above,
+                  std::string_view held,
+                  std::size_t size,
+                  std::uint64_t first,
+                  const config::Scrubber* known);
         [[nodiscard]] std::string text(std::size_t max_lines) const;
     };
 
@@ -159,7 +171,8 @@ private:
     std::string head_;      // whole lines, each with its newline
     std::string tail_;      // the same: what came after them, less what was let go
     Failures gone_;         // of the lines let go
-    std::string before_;    // the last of them, as far back as a key can start (shown_tail)
+    std::string after_;     // the first of them, as far as a key goes on (below_head)
+    std::string before_;    // the head and them, the last, as far back as one starts (above_tail)
     std::function<void(std::string_view)> on_line_;
     std::function<const config::Scrubber*()> known_;
     UniqueFd spill_;

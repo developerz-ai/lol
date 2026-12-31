@@ -370,7 +370,8 @@ TEST_CASE("cut: a line of a CI log", "[tools][forge][cut]") {
         const auto digest =
             forge::digest_log("error: " + keys_from(at, 900) + "\n", 5, 100, 300, &rig.scrubber);
         CHECK(digest.contains("…"));
-        CHECK(digest.contains(kFakeKey));
+        CHECK(digest.contains(lol::config::kRedacted)); // all of it is scrubbed before it is cut
+        CHECK_FALSE(digest.contains(kFakeKey));
         CHECK_FALSE(holds_cut_key(digest));
     }
 }

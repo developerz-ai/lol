@@ -138,15 +138,23 @@ std::string digest_log(std::string_view log,
                        std::size_t tail,
                        std::size_t most,
                        const config::Scrubber* known) {
-    std::vector<std::string_view> lines;
+    std::string text;
     while (!log.empty()) {
         const auto nl = log.find('\n');
         auto line = log.substr(0, nl);
         if (!line.empty() && line.back() == '\r') {
             line.remove_suffix(1);
         }
-        lines.push_back(strip_stamp(line));
+        text += strip_stamp(line);
+        text += '\n';
         log = nl == std::string_view::npos ? std::string_view{} : log.substr(nl + 1);
+    }
+    // All of it, before lines are picked: nobody knows a line of a key by itself.
+    text = config::scrubbed(text, known);
+    std::vector<std::string_view> lines;
+    for (std::string_view rest = text; !rest.empty();) {
+        lines.push_back(rest.substr(0, rest.find('\n')));
+        rest.remove_prefix(std::min(rest.size(), lines.back().size() + 1));
     }
     // Windows that reach into the tail are printed there, once, not twice.
     const auto from = lines.size() > tail ? lines.size() - tail : 0;

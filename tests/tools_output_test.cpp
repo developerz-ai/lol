@@ -9,12 +9,16 @@
 #include "support/tools_fakes.hpp"
 #include <sys/stat.h>
 
+#include <boost/json/serialize.hpp>
+#include <boost/json/value.hpp>
 #include <catch2/catch_test_macros.hpp>
 
 #include <algorithm>
+#include <array>
 #include <format>
 #include <fstream>
 #include <optional>
+#include <random>
 #include <span>
 #include <string>
 #include <utility>
@@ -430,11 +434,154 @@ TEST_CASE("a private key in short pieces that starts in the head has none of the
                 CHECK(std::ranges::none_of(
                     pieces, [&](const std::string& piece) { return shown.contains(piece); }));
             }
-            // The key's first line is the first that is left out.
-            CHECK(c.render().contains(std::format(" lines elided (from line {} of the log)",
+            // The key's first line is the first that is left out, and with the lines that are shown
+            // each is counted: all but the note and the log's path.
+            const auto shown = std::ranges::count(c.render(), '\n') + 1 - 2;
+            CHECK(c.render().contains(std::format("… {} lines elided (from line {} of the log)",
+                                                  std::ranges::count(text, '\n') - shown,
                                                   std::ranges::count(above, '\n') + 1)));
         }
     }
+}
+
+TEST_CASE("the failures of a gap have no line of a key that goes over several",
+          "[tools][output][cut]") {
+    // Failure first: the line stood there without the rest of the key, so nobody knew it.
+    const auto key = lol::test::der_keys(lol::test::der_seeds().back()).front();
+    std::string source = "k = \"" + key.begin() + "\"\n";
+    std::string configured;
+    for (std::size_t at = 0; at < key.letters.size(); at += 8) {
+        const auto part = key.letters.substr(at, 8);
+        source += std::format("\"{}\" // src/a.cpp:3: error: no\n", part);
+        configured += std::format("{}error: {}", configured.empty() ? "" : "\n", part);
+    }
+    source += "\"" + key.end() + "\";\n";
+    const lol::config::Scrubber known{
+        std::vector<std::string>{configured, std::string(lol::test::kFakeKey)}};
+    // One that stands within its line is known there, and what went wrong with it is shown.
+    const auto other = std::format("error: {} was refused\n", lol::test::kFakeKey);
+    for (const auto& keys : {source, configured + "\n"}) {
+        for (const std::size_t above : {6000UZ, 40'000UZ}) { // over the head's end, and behind it
+            CAPTURE(keys, above);
+            const lol::test::TempDir dir;
+            OutputCapture c(dir / "x.log");
+            c.scrub_with([&known] { return &known; });
+            c.feed(lol::test::plain_lines(above) + "fatal: before\n" + keys + other +
+                   lol::test::plain_lines(40'000));
+            c.finish();
+            for (const auto& out : {c.render(true), c.failures_before(20, 5)}) {
+                INFO(out);
+                CHECK(out.contains("fatal: before\n"));
+                CHECK(out.contains(": " + other));
+                CHECK_FALSE(out.contains("src/a.cpp:3"));
+                CHECK_FALSE(out.contains(": error: " + key.letters.substr(0, 8)));
+            }
+        }
+    }
+}
+
+TEST_CASE("whatever is shown of an output has no part of a key that goes over its lines",
+          "[tools][output][cut]") {
+    // What a command's result, its reminder and its digest of failures show, scrubbed again as it
+    // is stored and sent: wherever the key stands to the head, the 500 lines, a cut line and the
+    // end, however it came in, and with a failure on its lines.
+    constexpr int kOutputs = 120;
+    std::minstd_rand next(12); // NOLINT(bugprone-random-generator-seed): the same ones each time
+    const auto any = [&next](std::size_t n) { return (next() >> 4U) % n; };
+    const std::vector<std::string> notes{
+        "", " // error: bad", " // src/a.cpp:3: error: no", " // warning: unused"};
+    const auto filler = [&any](std::size_t bytes) {
+        const auto width = std::array{3UZ, 40UZ, 200UZ, 5000UZ}.at(any(4));
+        std::string out;
+        while (out.size() < bytes) {
+            const auto row = any(12) == 0 ? "error: step failed" : "a step of the build is done ";
+            out += row + std::string(width, '.') + "\n";
+        }
+        return out;
+    };
+    int over_gap = 0; // of the outputs: some lines are left out, of a key that is shown in part
+    for (int n = 0; n < kOutputs; ++n) {
+        std::string seed(32, '\0');
+        std::ranges::generate(seed, [&] { return static_cast<char>(any(256)); });
+        const auto key = lol::test::der_keys(seed).at(any(6));
+        const auto kind = any(6);
+        const auto width = kind == 3 ? 64 : 4 + any(12);
+        std::vector<std::string> rows;
+        std::vector<std::string> parts; // that nobody may see
+        for (std::size_t at = 0; at < key.letters.size(); at += width) {
+            parts.push_back(key.letters.substr(at, width));
+        }
+        std::string configured = "none";
+        if (kind == 0 || kind == 1 || kind == 5) { // strings of a source, raw ones, all in JSON
+            const auto literal = [raw = kind == 1](std::string_view text) {
+                return raw ? std::format("R\"pem({})pem\"", text) : std::format("\"{}\"", text);
+            };
+            const auto note = parts.size() < 400 ? any(notes.size()) : 0;
+            rows.push_back("k = " + literal(key.begin()));
+            for (const auto& part : parts) {
+                rows.push_back(literal(part) + (any(3) == 0 ? notes.at(note) : ""));
+            }
+            rows.push_back(literal(key.end()) + ";");
+        } else if (kind == 4) { // a configured one
+            parts.resize(std::min(parts.size(), 3 + any(12)));
+            if (any(3) == 0) {
+                for (int i = 0; i < 700; ++i) {
+                    parts.push_back(std::format("{}-{}", i, any(100'000)));
+                }
+            }
+            for (const auto& part : parts) {
+                rows.push_back(part + (parts.size() < 400 && any(3) == 0 ? " error: no" : ""));
+                configured = (rows.size() == 1 ? "" : configured + "\n") + rows.back();
+            }
+        } else { // as it is, or each line behind the level of a log
+            const std::string level = parts.size() < 400 && any(2) == 0 ? "error: " : "";
+            rows.push_back(level + key.begin());
+            for (const auto& part : parts) {
+                rows.push_back(level + part);
+            }
+            rows.push_back(level + key.end());
+        }
+        std::string source;
+        for (const auto& row : rows) {
+            source += row + "\n";
+        }
+        if (kind == 5) {
+            const auto pad = [&] {
+                return std::string(any(4) * any(2500) + any(8) / 7 * 70'000, '-');
+            };
+            source = pad() + boost::json::serialize(boost::json::value(source)) + pad() + "\n";
+        }
+        const auto text = filler(any(3) == 0 ? any(100'000) : any(8000)) + source +
+                          filler(any(3) == 0 ? any(100'000) : any(24'000)) +
+                          (any(3) == 0 ? "half of a li" : "");
+        const lol::config::Scrubber known{std::vector<std::string>{configured}};
+        const auto shows = [&](std::string_view shown) {
+            return std::ranges::any_of(parts, [&](const std::string& part) {
+                return part.size() >= 4 && shown.contains(part);
+            });
+        };
+        CAPTURE(n, kind, width, key.kind);
+        REQUIRE_FALSE(shows(lol::config::scrubbed(text, &known)));
+
+        const lol::test::TempDir dir;
+        OutputCapture c(dir / "x.log");
+        c.scrub_with([&known] { return &known; });
+        const auto chunk = std::array{text.size(), 4096UZ, 1UZ + any(300)}.at(any(3));
+        for (std::size_t at = 0; at < text.size(); at += chunk) {
+            c.feed(std::string_view(text).substr(at, chunk));
+        }
+        if (any(3) != 0) {
+            c.finish();
+        }
+        over_gap += c.truncated() && !shows(c.render()) ? 1 : 0;
+        for (const auto& out :
+             {c.render(), c.render(true), c.tail_text(20, 3000), c.failures_before(20, 5)}) {
+            INFO(out);
+            CHECK_FALSE(shows(lol::config::scrubbed(out, &known)));
+            CHECK_FALSE(shows(known.scrub(out)));
+        }
+    }
+    CHECK(over_gap > kOutputs / 10);
 }
 
 TEST_CASE("tail_text returns the last lines within the byte budget", "[tools][output]") {
