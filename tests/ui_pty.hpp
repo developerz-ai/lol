@@ -114,6 +114,8 @@ public:
         ::ioctl(master_, TIOCSWINSZ, &ws);
     }
 
+    void signal(int sig) const { ::kill(pid_, sig); }
+
     // Closes the terminal under the child: it gets a SIGHUP, and its reads end.
     void hang_up() {
         ::close(std::exchange(slave_, -1));

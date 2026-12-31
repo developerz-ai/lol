@@ -4,11 +4,15 @@
 #include "support/temp_dir.hpp"
 #include "support/ui_fakes.hpp"
 #include "ui_pty.hpp"
+#include <unistd.h>
 
 #include <catch2/catch_test_macros.hpp>
 
 #include <array>
+#include <cerrno>
+#include <chrono>
 #include <clocale>
+#include <csignal>
 #include <cstdlib>
 #include <format>
 #include <optional>
@@ -223,6 +227,40 @@ TEST_CASE("ui repl: the line editor leaves the locale alone", "[ui][pty]") {
                          }};
     REQUIRE(child.ok());
     CHECK(child.wait_exit() == 0);
+}
+
+// ThreadSanitizer, up to GCC 14, runs the handler of a signal that comes in a read only once the
+// read is back: with one that began anew lol lived on, and kept the terminal, until the next key.
+TEST_CASE("ui repl: a signal that ends lol ends its wait for a key", "[ui][pty]") {
+    for (const int sig : {SIGTERM, SIGHUP, SIGINT, SIGQUIT}) {
+        INFO("signal " << sig);
+        test::PtyChild child{
+            24, 60, [sig] {
+                // What comes after the editor's own handler: nothing here, so the wait's end shows.
+                if (::signal(sig, [](int) {}) == SIG_ERR) {
+                    return 100;
+                }
+                test::VtSink sink{24, 60};
+                Screen screen{sink, {.size = {.rows = 24, .cols = 60}, .style = {}}};
+                EchoHandler handler{screen};
+                Pastes pastes;
+                const auto repl = Repl::create(screen, handler, pastes, {.color = false});
+                FdSink out{STDOUT_FILENO};
+                if (!repl || !out.write("ready")) {
+                    return 100;
+                }
+                char key = 0;
+                return ::read(STDIN_FILENO, &key, 1) < 0 && errno == EINTR ? 0 : 1;
+            }};
+        REQUIRE(child.ok());
+        REQUIRE(child.wait_for("ready"));
+        int end = -1;
+        for (int tries = 0; end == -1 && tries < 100; ++tries) {
+            child.signal(sig); // again, as the first may come before the read has begun
+            end = child.wait_exit(std::chrono::milliseconds{50});
+        }
+        CHECK(end == 0);
+    }
 }
 
 TEST_CASE("ui repl: typing while busy queues; Esc interrupts; keys reach the app; Ctrl-C ×2 quits",
