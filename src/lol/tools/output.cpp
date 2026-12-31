@@ -488,16 +488,9 @@ void OutputCapture::push_line(std::string_view line) {
     }
     if (!head_full_) {
         head_full_ = true;
-        // It ends before a private key that goes on: from its first line on that one is the tail's.
-        head_ += line;
-        auto end = head_.size() - line.size();
-        if (const auto cut = config::first_bytes(head_, end, known()).size(); cut < end) {
-            end = cut == 0 ? 0 : head_.rfind('\n', cut - 1) + 1; // npos + 1: the first line
-        }
-        tail_ = head_.substr(end);
-        head_.erase(end);
-        tail_lines_ = static_cast<std::uint64_t>(std::ranges::count(tail_, '\n'));
-        head_lines_ -= tail_lines_ - 1;
+        tail_ = line;
+        tail_lines_ = 1;
+        end_head();
     } else {
         tail_ += line;
         ++tail_lines_;
@@ -505,6 +498,21 @@ void OutputCapture::push_line(std::string_view line) {
     if (tail_.size() > limits_.tail_bytes + kSlack) {
         trim_tail();
     }
+}
+
+// The head ends before a private key that goes on: from its first line on that one is the tail's.
+void OutputCapture::end_head() {
+    const auto cut = config::first_bytes(head_ + tail_, head_.size(), known()).size();
+    if (cut == head_.size()) {
+        return;
+    }
+    const auto end = cut == 0 ? 0 : head_.rfind('\n', cut - 1) + 1; // npos + 1: the first line
+    const auto moved =
+        static_cast<std::uint64_t>(std::ranges::count(std::string_view(head_).substr(end), '\n'));
+    tail_.insert(0, head_, end);
+    head_.erase(end);
+    head_lines_ -= moved;
+    tail_lines_ += moved;
 }
 
 std::string_view OutputCapture::shown_tail() const {
@@ -525,6 +533,9 @@ std::string_view OutputCapture::shown_tail() const {
 void OutputCapture::trim_tail() {
     if (tail_.size() <= limits_.tail_bytes && tail_lines_ <= limits_.tail_lines) {
         return;
+    }
+    if (elided_lines_ == 0) {
+        end_head(); // once more: a key in short pieces is known only now that its END line is there
     }
     const std::string_view text = tail_;
     const auto last = text.size() < 2 ? std::string_view::npos : text.rfind('\n', text.size() - 2);
@@ -705,8 +716,10 @@ std::string OutputCapture::tail_text(std::size_t max_lines, std::size_t max_byte
     const auto newest = !open.empty()    ? std::string_view(open)
                         : !tail_.empty() ? newest_of(lines(tail))
                                          : newest_of(lines(head_));
+    // A key may start in a line above any of these.
+    const auto all = std::format("{}{}{}{}", head_, tail, open, open.empty() ? "" : "\n");
     if (max_lines > 0 && newest.size() >= max_bytes) {
-        const auto end = config::last_bytes(newest, max_bytes, known());
+        const auto end = config::last_bytes(lines(all), max_bytes, known());
         return std::string(end.empty() ? config::kRedacted : end);
     }
     std::string out;
@@ -732,8 +745,6 @@ std::string OutputCapture::tail_text(std::size_t max_lines, std::size_t max_byte
     if (out.empty()) {
         return whole ? out : std::string(config::kRedacted);
     }
-    // These lines may be the last ones of a private key that starts before them.
-    const auto all = std::format("{}{}{}{}", head_, tail, open, open.empty() ? "" : "\n");
     auto end = config::last_bytes(all, out.size(), known());
     if (end.size() < out.size() && end.starts_with('\n')) {
         end.remove_prefix(1); // of the key's last line

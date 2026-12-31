@@ -3,6 +3,7 @@
 #include "lol/tools/builtin.hpp"
 #include "lol/tools/output.hpp"
 
+#include "support/der_key.hpp"
 #include "support/fake_key.hpp"
 #include "support/process_state.hpp"
 #include "support/tools_fakes.hpp"
@@ -367,6 +368,71 @@ TEST_CASE("tail_text shows the end of a line that is still being written, howeve
             CHECK_FALSE(lol::test::holds_edge_of_long_key(clean));
             CHECK(shown.ends_with(behind > 0 ? "-" : shown.contains(key) ? key : "»"));
             CHECK(shown.size() >= std::min(behind, 2000UZ));
+        }
+    }
+}
+
+TEST_CASE("tail_text cuts the newest line with what those above it say of a key",
+          "[tools][output][cut]") {
+    // Failure first: a line longer than what is shown was cut by itself, and the header of the
+    // private key, whose body is not wrapped, stood in the line above.
+    for (const bool ends : {false, true}) {
+        const lol::test::TempDir dir;
+        OutputCapture c(dir / "x.log");
+        c.feed(std::format("first\n{}\n{}{}",
+                           lol::test::kPemBegin,
+                           lol::test::pem_letters(1600),
+                           ends ? "\n" : ""));
+        for (const std::size_t bytes : {60UZ, 500UZ, 1500UZ, 3000UZ}) {
+            CAPTURE(ends, bytes);
+            CHECK_FALSE(lol::test::holds_part_of_pem(
+                lol::config::scrubbed(c.tail_text(5, bytes), nullptr)));
+        }
+    }
+}
+
+TEST_CASE("a private key in short pieces that starts in the head has none of them in the tail",
+          "[tools][output][cut]") {
+    // Failure first: such a key is known by its END line, which was not there yet as the head
+    // ended. So its header stayed there, and nobody knew the pieces that the tail began with.
+    const auto key = lol::test::der_keys(lol::test::der_seeds().front()).at(3);
+    REQUIRE(key.kind == "PKCS#1");
+    const OutputCapture::Limits limits;
+    const auto fill = [](std::size_t bytes) {
+        std::string out;
+        while (out.size() < bytes) {
+            out += std::string(99, '.') + "\n";
+        }
+        return out;
+    };
+    for (const auto& [open, close] : {std::pair{"\"", "\""}, std::pair{"R\"pem(", ")pem\""}}) {
+        std::vector<std::string> pieces;
+        auto source = std::format("k = {}{}{}\n", open, key.begin(), close);
+        for (std::size_t at = 0; at < key.letters.size(); at += 8) {
+            pieces.push_back(std::format("{}{}{}", open, key.letters.substr(at, 8), close));
+            source += pieces.back() + "\n";
+        }
+        source += std::format("{}{}{};\n", open, key.end(), close);
+        const auto above = fill(limits.head_bytes - 400);
+        const auto text = above + source + fill(limits.tail_bytes - (source.size() / 2)) + "last\n";
+        for (const std::size_t chunk : {text.size(), 4096UZ, 100UZ}) {
+            CAPTURE(open, chunk);
+            const lol::test::TempDir dir;
+            OutputCapture c(dir / "x.log");
+            for (std::size_t at = 0; at < text.size(); at += chunk) {
+                c.feed(std::string_view(text).substr(at, chunk));
+            }
+            c.finish();
+            for (const auto& out : {c.render(), c.tail_text(400, 40'000)}) {
+                const auto shown = lol::config::scrubbed(out, nullptr);
+                INFO(shown);
+                CHECK(shown.contains("last"));
+                CHECK(std::ranges::none_of(
+                    pieces, [&](const std::string& piece) { return shown.contains(piece); }));
+            }
+            // The key's first line is the first that is left out.
+            CHECK(c.render().contains(std::format(" lines elided (from line {} of the log)",
+                                                  std::ranges::count(above, '\n') + 1)));
         }
     }
 }

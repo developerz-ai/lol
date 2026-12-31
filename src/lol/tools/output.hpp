@@ -117,6 +117,7 @@ private:
     // tail_ without the lines of a private key that starts in what was let go.
     [[nodiscard]] std::string_view shown_tail() const;
     void push_line(std::string_view line); // with its newline
+    void end_head();
     void trim_tail();
     void spill_partial();
     void keep_partial_end();

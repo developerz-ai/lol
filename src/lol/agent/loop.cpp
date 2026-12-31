@@ -165,9 +165,16 @@ std::string_view line_tail(std::string_view text,
     if (text.size() - shown <= max) {
         return text.substr(shown);
     }
-    const auto tail = config::last_bytes(text, max, known);
-    const auto from = tail.find('\n');
-    return from == std::string_view::npos ? std::string_view{} : tail.substr(from + 1);
+    const auto end = text.find('\n', text.size() - max); // of the line that is only there in part
+    if (end == std::string_view::npos) {
+        return {};
+    }
+    // Cut last: a key may start in the line that is left out, and nobody knows it by the rest.
+    auto tail = config::last_bytes(text, text.size() - (end + 1), known);
+    if (tail.starts_with('\n')) {
+        tail.remove_prefix(1); // of a key's last line
+    }
+    return tail;
 }
 
 std::size_t line_count(std::string_view text) {

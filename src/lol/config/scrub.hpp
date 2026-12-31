@@ -96,7 +96,8 @@ public:
     struct Span {
         std::size_t begin;
         std::size_t end;
-        std::size_t from = 0; // where its match starts: before `begin` when a part stays readable
+        std::size_t from = 0; // where its match starts, before `begin` when a part stays readable:
+                              // a parameter's name, the raw string that a PEM header stands in
     };
 
     struct Found {
@@ -133,9 +134,10 @@ public:
     // one it would go through, or behind it. Only longest_secret() bytes on either side are read.
     // `more`: `text` is itself the start of a longer one, so a secret may run past its end.
     // A signed parameter is one with its name: what starts at its value has nothing that says what
-    // it is. A private key without its END line, which has the header's label, stands before the
-    // next header with it and is no further on than a key is long, counts as far as what follows
-    // its header looks like one: a page that names the header, as `grep` prints it, keeps its cut.
+    // it is. So is a private key in raw strings of C++ with the start of the first: R"name(. A
+    // private key without its END line, which has the header's label, stands before the next header
+    // with it and is no further on than a key is long, counts as far as what follows its header
+    // looks like one: a page that names the header, as `grep` prints it, keeps its cut.
     [[nodiscard]] std::size_t
     cut_before(std::string_view text, std::size_t at, bool more = false) const;
     [[nodiscard]] std::size_t cut_behind(std::string_view text, std::size_t at) const;
@@ -211,12 +213,13 @@ private:
     std::size_t longest_ = 0;
 };
 
-// No key shape and no private key is taken to be longer: an RSA key of 16384 bits is 12.7 KB in
-// PEM.
+// No key shape and no private key is taken to be longer, from its header to its END line: an RSA
+// key of 16384 bits is 12.7 KB in PEM.
 inline constexpr std::size_t kLongestSecret = std::size_t{16} * 1024;
 
-// How much of a text beside a cut must be kept to see the secret the cut goes through: so much, or
-// the longest configured key's length. `known` as for first_bytes().
+// How much of a text beside a cut must be kept to see the secret the cut goes through: so much with
+// what is in front of a private key's header (Span::from), or the longest configured key's length.
+// `known` as for first_bytes().
 [[nodiscard]] std::size_t longest_secret(const Scrubber* known);
 
 // The first bytes of `text`, and its last ones: `max` at most, cut through no character and no

@@ -53,8 +53,9 @@ std::expected<void, std::string> Keys::search(std::uint64_t from) {
     for (const auto& span : found.spans) {
         // One may start inside the one before it: a key that ends in the name of a signed
         // parameter, whose value is none to anybody without it.
+        // And a private key may stand in a string that starts in a line above.
         const bool broken =
-            span.from < until || part.substr(span.begin, span.end - span.begin).contains('\n');
+            span.from < until || part.substr(span.from, span.end - span.from).contains('\n');
         until = broken ? span.end : until;
         all.push_back({.begin = begin + span.begin, .end = begin + span.end, .broken = broken});
     }

@@ -11,6 +11,7 @@
 #include <limits>
 #include <map>
 #include <ranges>
+#include <set>
 #include <tuple>
 
 namespace lol::config {
@@ -33,6 +34,10 @@ constexpr std::size_t kMaxHold = std::size_t{64} * 1024;
 
 // A PEM header line ends within this many bytes of its BEGIN marker.
 constexpr std::size_t kMaxPemHeader = 128;
+
+// So much in front of a private key's header is read for how the string is closed that the header
+// stands in: a raw one of C++ ends with its name.
+constexpr std::size_t kInFront = 256;
 
 constexpr std::string_view kPemBegin = "-----BEGIN ";
 constexpr std::string_view kPemEnd = "-----END ";
@@ -475,19 +480,35 @@ std::string raw_closer(std::string_view text, std::size_t at) {
     return opens ? ")" + std::string(name.substr(0, end)) + '"' : std::string();
 }
 
-// What may close the raw string that a text ends in, for each that is opened there: one may only be
-// named in a comment, or inside of the right one. The last few, for the time that many would cost.
-std::vector<std::string> open_raw(std::string_view text) {
+// What may close the raw string that a private key's header stands in: `front` ends with that, and
+// may name others, in a comment or inside of the right one. Of those that are closed in the text
+// behind the header the ones that are so first, and only a few, for the time that many would cost.
+std::vector<std::string> open_raw(std::string_view front, std::string_view text) {
     constexpr std::size_t kMost = 8;
-    std::vector<std::string> closers;
-    for (auto at = text.rfind("R\""); at != std::string_view::npos && closers.size() < kMost;
-         at = at == 0 ? std::string_view::npos : text.rfind("R\"", at - 1)) {
-        auto closer = raw_closer(text, at);
-        if (!closer.empty() && !std::ranges::contains(closers, closer)) {
-            closers.push_back(std::move(closer));
+    std::set<std::pair<std::size_t, std::string>> closed;
+    for (auto at = front.find("R\""); at != std::string_view::npos;
+         at = front.find("R\"", at + 1)) {
+        const auto closer = raw_closer(front, at);
+        if (const auto end = text.find(closer); !closer.empty() && end != std::string_view::npos) {
+            closed.emplace(end, closer);
         }
     }
+    std::vector<std::string> closers;
+    std::ranges::copy(closed | std::views::values | std::views::take(kMost),
+                      std::back_inserter(closers));
     return closers;
+}
+
+// Where the first raw string of C++ starts in a text, also where that stands in JSON; its end: none
+// does.
+std::size_t first_raw(std::string_view text) {
+    for (auto at = text.find('R'); at != std::string_view::npos; at = text.find('R', at + 1)) {
+        const auto quote = text.substr(std::min(text.find_first_not_of('\\', at + 1), text.size()));
+        if (quote.starts_with('"') || quote.starts_with("u0022") || quote.starts_with("x22")) {
+            return at;
+        }
+    }
+    return text.size();
 }
 
 // One way to read a text as the source of a program.
@@ -550,8 +571,7 @@ bool holds_key_in_strings(std::string_view front, std::string_view text) {
     const auto absent = [text](std::string_view sign) { return !text.contains(sign); };
     std::vector<std::string> closers{"", "\"", "'", "`"};
     std::erase_if(closers, absent);
-    auto raw = open_raw(front);
-    std::erase_if(raw, absent);
+    const auto raw = open_raw(front, text);
     std::vector<Comments> all_comments;
     for (auto comments : kComments) {
         std::ranges::replace_if(comments, absent, "");
@@ -1040,20 +1060,16 @@ Scrubber::Found Scrubber::search(std::string_view text, char before, Unclosed un
                 const bool by_body = unclosed == Unclosed::by_body;
                 auto end = by_body ? footers.of(label, begin, body) : footers.any(body);
                 const auto broken_off = by_body ? body_end(text.substr(0, end), body) : text.size();
-                // No key behind it, up to an END line or not. What stands in front of the header
-                // says how its string is closed. With that a key is no longer than the longest one,
-                // so whoever searches a part of a text finds the same.
-                const auto in_front = [&] {
-                    constexpr std::size_t kMost = 256;
-                    const auto size = std::min({begin, kMost, kLongestSecret - (end - begin)});
-                    return text.substr(begin - size, size);
-                };
-                if (by_body && broken_off == body &&
-                    (end == std::string_view::npos ||
-                     !wrapped_key(in_front(),
-                                  text.substr(body, text.rfind(kPemEnd, end) - body)))) {
-                    found.named.push_back(Span{.begin = begin, .end = body, .from = begin});
-                    continue;
+                auto from = begin;
+                if (by_body && broken_off == body) { // no long piece of one: known as a whole only
+                    const auto size = std::min(begin, kInFront);
+                    const auto front = text.substr(begin - size, size);
+                    if (end == std::string_view::npos ||
+                        !wrapped_key(front, text.substr(body, text.rfind(kPemEnd, end) - body))) {
+                        found.named.push_back(Span{.begin = begin, .end = body, .from = begin});
+                        continue;
+                    }
+                    from -= size - first_raw(front);
                 }
                 if (end == std::string_view::npos) {
                     end = broken_off;
@@ -1062,7 +1078,7 @@ Scrubber::Found Scrubber::search(std::string_view text, char before, Unclosed un
                         found.pem_from = begin;
                     }
                 }
-                spans.push_back(Span{.begin = begin, .end = end, .from = begin});
+                spans.push_back(Span{.begin = begin, .end = end, .from = from});
                 pem_until = end;
             }
         }
@@ -1180,7 +1196,8 @@ const Scrubber& known_or_shapes(const Scrubber* known) {
 } // namespace
 
 std::size_t longest_secret(const Scrubber* known) {
-    return known != nullptr ? std::max(kLongestSecret, known->longest_pattern()) : kLongestSecret;
+    constexpr auto kPrivateKey = kLongestSecret + kInFront;
+    return known != nullptr ? std::max(kPrivateKey, known->longest_pattern()) : kPrivateKey;
 }
 
 std::string_view

@@ -1159,11 +1159,16 @@ TEST_CASE("scrub: a private key in a source with other quotes and openers around
                                key.end(),
                                after);
         };
+        // More of them than are tried, each with a closer: that of the header's string comes first.
+        auto closed = decoys("// R\"1( R\"2( R\"3( R\"4( R\"5( R\"6( R\"7( R\"8( R\"9(\n", "");
+        closed.insert(closed.rfind("\"\\n-----END"),
+                      "/* )1\" )2\" )3\" )4\" )5\" )6\" )7\" )8\" )9\" */ ");
         for (const std::string& text : {
+                 closed,
                  decoys("", "R\"x("),
                  decoys("// R\"y(\n", "R\"x("),
                  decoys("// R\"y(\n", "LR\"a\"b( R\"( R\"R\"c("),
-                 decoys("", "R\"1( R\"2( R\"3( R\"4( R\"5( R\"6( R\"7("),
+                 decoys("", "R\"1( R\"2( R\"3( R\"4( R\"5( R\"6( R\"7( R\"8( R\"9( R\"a("),
                  among("{{{}'000, ", "}, "),
                  among("{{0x{}F'FF'00, ", "}, "),
                  among("{{'\"', {}'000, ", "}, "),
@@ -1179,32 +1184,101 @@ TEST_CASE("scrub: a private key in a source with other quotes and openers around
     }
 }
 
-TEST_CASE("scrub: a private key in raw strings is the same in a part of a text",
-          "[config][scrub]") {
-    // What stands in front of the header says how its string is closed. A cut looks no further than
-    // the longest key, so it would not see that of a key which is as long.
+TEST_CASE("scrub: a private key in raw strings may be as long as any, and is cut with its opener",
+          "[config][scrub][cut]") {
+    // Failure first: what stands in front of the header, and says how its string is closed, counted
+    // against the 16 KiB. And a cut between the two left a key that nobody knew any more.
     const auto key = lol::test::der_keys(lol::test::der_seeds().front()).at(3);
     REQUIRE(key.kind == "PKCS#1");
     std::string pieces;
     for (std::size_t at = 0; at < key.letters.size(); at += 8) {
         pieces += std::format(" R\"pem({})pem\"", key.letters.substr(at, 8));
     }
-    std::size_t known = 0;
-    for (const std::size_t room : {0UZ, 1UZ, 5UZ, 6UZ, 7UZ, 100UZ, 255UZ, 256UZ, 257UZ, 1000UZ}) {
-        auto text = key.begin() + ")pem\"" + pieces;
-        const auto size = lol::config::kLongestSecret - room - std::string_view(" R\"pem(").size();
-        REQUIRE(text.size() + key.end().size() < size);
-        text += std::string(size - text.size() - key.end().size(), ' ') + " R\"pem(" + key.end();
-        REQUIRE(text.size() == lol::config::kLongestSecret - room);
-        text = std::string(3000, '.') + "\nk = R\"pem(" + text;
-        const bool whole = lol::config::scrubbed(text, nullptr).ends_with(r());
-        const auto cut = lol::config::first_bytes(text, text.size() - 1, nullptr);
-        CAPTURE(room, whole);
-        CHECK(cut.ends_with("k = R\"pem(") == whole);
-        CHECK(whole == (room >= std::string_view("R\"pem(").size()));
-        known += whole ? 1 : 0;
+    for (const std::size_t in_front : {6UZ, 100UZ, 256UZ}) { // from the opener to the header
+        for (const std::size_t size : {lol::config::kLongestSecret, 10'000UZ}) {
+            const auto opener = "R\"pem(" + std::string(in_front - 6, '#');
+            auto span = key.begin() + ")pem\"" + pieces;
+            const auto foot = " R\"pem(" + key.end();
+            span += std::string(size - span.size() - foot.size(), ' ') + foot;
+            const auto before = std::string(20'000, '.') + "\nk = ";
+            const auto text =
+                std::format("{}{}{})pem\";\n{}", before, opener, span, std::string(20'000, '-'));
+            const auto whole = lol::config::scrubbed(text, nullptr);
+            CAPTURE(in_front, size);
+            CHECK(whole ==
+                  std::format("{}{}{})pem\";\n{}", before, opener, r(), std::string(20'000, '-')));
+            const auto header = before.size() + opener.size();
+            for (const auto at : {before.size() + 1,
+                                  before.size() + 5,
+                                  header,
+                                  header + 1,
+                                  header + (size / 2),
+                                  header + size - 1}) {
+                CAPTURE(at);
+                CHECK(lol::config::first_bytes(text, at, nullptr) == before);
+                CHECK(lol::config::last_bytes(text, text.size() - at, nullptr) ==
+                      std::string_view(text).substr(header + size));
+            }
+            CHECK(whole.ends_with(lol::config::scrubbed(
+                lol::config::last_bytes(text, text.size() - before.size(), nullptr), nullptr)));
+        }
     }
-    CHECK(known == 7);
+}
+
+TEST_CASE("scrub: wherever a source with a private key is cut, no part shows any of it",
+          "[config][scrub][cut][slow]") {
+    // A part of a text is scrubbed later by whoever stores or sends it, so it has to have the key
+    // with all that says what it is, or nothing of it: it is then a part of the scrubbed whole.
+    std::minstd_rand next(11); // NOLINT(bugprone-random-generator-seed): the same texts each time
+    const auto any = [&next](std::size_t n) { return (next() >> 4U) % n; };
+    const std::vector<std::string> names{"", "pem", "x\"y", "MC4C", "R\"", "0123456789abcdef"};
+    const std::vector<std::string> gaps{
+        " ", "\n  ", "\t\"\\n\" ", " // it's R\"x(\n", " /* \"web\" */ "};
+    const auto seeds = lol::test::der_seeds();
+    for (int n = 0; n < 60; ++n) {
+        const auto keys = lol::test::der_keys(seeds.at(any(seeds.size())));
+        const auto& key = keys.at(any(3)); // the short ones
+        const auto shared = names.at(any(names.size()));
+        const auto kind = any(4); // plain strings, raw ones, each with its own name, any of them
+        const auto literal = [&](const std::string& text) {
+            if (kind == 0 || (kind == 3 && any(2) == 0)) {
+                return "\"" + text + "\"";
+            }
+            const auto name = kind == 2 ? names.at(any(names.size())) : shared;
+            return std::format("R\"{0}({1}){0}\"", name, text);
+        };
+        const auto width = 4 + any(12);
+        auto text = std::string(any(2) * any(600), '.') +
+                    "\nk = " + literal((any(3) == 0 ? "as in R\"y( here " : "") + key.begin());
+        for (std::size_t at = 0; at < key.letters.size(); at += width) {
+            text += gaps.at(any(gaps.size())) + literal(key.letters.substr(at, width));
+        }
+        text += " " + literal(key.end()) + ";\nport = 1\n";
+        if (any(3) == 0) { // in JSON
+            std::string json;
+            for (const char c : text) {
+                json += c == '\n' ? "\\n"
+                        : c == '"' || c == '\\' || c == '\t'
+                            ? std::string{'\\', c == '\t' ? 't' : c}
+                            : std::string(1, c);
+            }
+            text = "{\"source\": \"" + json + "\"}\n";
+        }
+        CAPTURE(text);
+        const auto whole = lol::config::scrubbed(text, nullptr);
+        REQUIRE(whole.contains(r()));
+        REQUIRE_FALSE(whole.contains("the header"));
+        for (auto at = 1 + any(5); at < text.size(); at += 1 + any(9)) {
+            CAPTURE(at);
+            const auto start = lol::config::first_bytes(text, at, nullptr);
+            CHECK(whole.starts_with(lol::config::scrubbed(start, nullptr)));
+            const auto end = lol::config::last_bytes(text, text.size() - at, nullptr);
+            const auto end_clean = lol::config::scrubbed(end, nullptr);
+            CHECK(whole.ends_with(end_clean));
+            const auto middle = lol::config::first_bytes(end, end.size() / 2, nullptr);
+            CHECK(end_clean.starts_with(lol::config::scrubbed(middle, nullptr)));
+        }
+    }
 }
 
 TEST_CASE("scrub: the strings of a source that has a private key may stand in other text",

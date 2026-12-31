@@ -1997,6 +1997,40 @@ TEST_CASE("loop: a spill preview keeps its end behind the header of a private ke
     }
 }
 
+TEST_CASE("loop: a spill preview's end leaves out no line that a private key starts in",
+          "[agent][loop]") {
+    // Failure first: the end was cut through no key, and then its first line went, as only a part
+    // of it was there. That one had the header, and nobody knew the lines behind it.
+    for (std::size_t from_end = 0; from_end <= 9000; from_end += 1500) {
+        CAPTURE(from_end);
+        Rig rig;
+        const auto big =
+            std::format("exit=0 (1 ms)\n{}\nKEY={}\"{}\n{}-----END PRIVATE KEY-----\"\n{}",
+                        std::string(2 * lol::tools::kStepCapBytes, '.'),
+                        std::string(3000, ' '),
+                        kPemBegin,
+                        pem_body(300),
+                        plain_lines(from_end));
+        rig.tools.add("bash", [&](const auto& c, const auto&) { return ok(c, big); }, true);
+        rig.provider.push(calls({call("r", "bash", {{"command", "x"}})}));
+        rig.provider.push(say("ok"));
+        Messages history;
+        run_async([&](auto ex) {
+            return [](auto ex2, Rig& r, Messages& h) -> asio::awaitable<TurnEnd> {
+                Agent agent(ex2, r.spec(), r.services());
+                auto e = co_await agent.run("look");
+                h = agent.history();
+                co_return e;
+            }(ex, rig, history);
+        });
+        const auto results = results_of(history[2]);
+        REQUIRE(results.size() == 1);
+        INFO(results[0]->content);
+        CHECK(results[0]->content.ends_with("\nLAST-LINE\n"));
+        CHECK_FALSE(holds_part_of_pem(results[0]->content));
+    }
+}
+
 TEST_CASE("loop: why a turn of steps that ran nothing ends holds no part of a key",
           "[agent][loop]") {
     // Failure first: what the last call was told was cut at 160 bytes, for the report.

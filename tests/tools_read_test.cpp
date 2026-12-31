@@ -1,6 +1,7 @@
 #include "lol/config/scrub.hpp"
 #include "lol/tools/builtin.hpp"
 
+#include "support/der_key.hpp"
 #include "support/fake_key.hpp"
 #include "support/tools_fakes.hpp"
 
@@ -698,6 +699,26 @@ TEST_CASE("read: no page has lines of a private key, wherever it starts", "[tool
         }
     }
     CHECK(rig.page(text, 28, 2).starts_with(std::format("28: {}\n29: host = b", kGone)));
+}
+
+TEST_CASE("read: a private key whose string starts in the line above is on no page",
+          "[tools][read]") {
+    // Failure first: all of it stands in one line, so the page showed that line, for whoever scrubs
+    // it later. But a page that starts there has nothing that says how the string is closed.
+    KeyRig rig(GENERATE(0UZ, kMapped));
+    const auto key = lol::test::der_keys(lol::test::der_seeds().front()).front();
+    std::string text = "// web\nk = R\"pem(\n" + key.begin() + ")pem\"";
+    for (std::size_t at = 0; at < key.letters.size(); at += 4) {
+        text += std::format(" R\"pem({})pem\"", key.letters.substr(at, 4));
+    }
+    text += " \"" + key.end() + "\";\nport = 1\n";
+    for (const std::int64_t offset : {1, 2, 3, 4}) {
+        CAPTURE(rig.padding, offset);
+        const auto shown = rig.page(text, offset, 4);
+        CHECK_FALSE(shown.contains("(MC4C)"));
+        CHECK(shown.contains(std::format("3: {}\";", kGone)) == (offset <= 3));
+        CHECK(shown.contains("4: port = 1"));
+    }
 }
 
 TEST_CASE("read: a file that only names a private key's header is shown as it is",
