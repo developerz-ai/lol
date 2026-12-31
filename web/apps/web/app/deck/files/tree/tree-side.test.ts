@@ -172,14 +172,7 @@ const tree = (it: Driver): void => {
   test('the menu has what fits the row, and a changed file shows its changes or goes back', async () => {
     await open();
     expect(await menu('notes.txt')).toEqual([
-      ...[
-        'New file',
-        'New folder',
-        'Rename',
-        'Delete',
-        'Copy path',
-        'Copy path from the repository',
-      ],
+      ...['New file', 'New folder', 'Rename', 'Delete', 'Copy path', 'Copy relative path'],
       ...['Open terminal here', 'New task about this'],
     ]);
     const list = () => it.page().find('dialog [role="menu"]');
@@ -210,7 +203,7 @@ const tree = (it: Driver): void => {
     await menu('notes.txt');
     await choose('Copy path');
     await menu('notes.txt');
-    await choose('Copy path from the repository');
+    await choose('Copy relative path');
     await key('notes.txt', 'c', { ctrlKey: true });
     Reflect.deleteProperty(navigator, 'clipboard');
     Reflect.deleteProperty(document, 'getSelection');
@@ -234,7 +227,7 @@ const tree = (it: Driver): void => {
     await it.press('docs');
     await it.until(() => names().includes(' web.md'));
     expect(await menu('web.md')).toEqual([
-      ...['Copy path', 'Copy path from the repository', 'Show changes', 'Roll back'],
+      ...['Copy path', 'Copy relative path', 'Show changes', 'Roll back'],
     ]);
     await choose('Roll back');
     await it.until(() => server.files.has('docs/web.md'));

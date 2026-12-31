@@ -22,7 +22,16 @@ type Way = readonly [name: string, start: (setup: string) => Promise<At>];
 
 /** Both ways have to answer the same. */
 const WAYS: readonly Way[] = [
-  ['rg', startFiles],
+  [
+    'rg',
+    async (setup) => {
+      const at = await startFiles(setup);
+      // Without it grep would answer, and this would only be the other way once more.
+      if (!(await at.sshd.shell('command -v rg || true')).trim())
+        throw new TypeError('these tests need ripgrep: apt install ripgrep, brew install ripgrep');
+      return at;
+    },
+  ],
   [
     'grep',
     async (setup) => {

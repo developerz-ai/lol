@@ -29,7 +29,7 @@
   "conflict": "in conflict: two branches changed it",
   "copied": "Path copied",
   "copy": "Copy path",
-  "copyShort": "Copy path from the repository",
+  "copyShort": "Copy relative path",
   "delete": "Delete",
   "empty": "Nothing in here",
   "foldAll": "Collapse all",

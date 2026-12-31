@@ -52,6 +52,8 @@
   color: inherit;
   font-family: inherit;
   text-align: start;
+  // On two lines, in a font wider than ours, the menu would be higher than was worked out.
+  white-space: nowrap;
   cursor: pointer;
 
   &:focus {
