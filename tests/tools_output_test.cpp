@@ -581,6 +581,42 @@ TEST_CASE("the failures of a gap are the same ones however an output came in", "
     }
 }
 
+TEST_CASE("a key that ends on a line without its break yet is known in what is shown",
+          "[tools][output][cut]") {
+    // Failure first: all of the key had come, but its last line was looked at by itself. So the
+    // failures of the gap had its first one, and the tail those between.
+    const std::vector<std::string> lines{
+        "error: one-of-the-key", "two-of-the-key", "end-of-the-key"};
+    const lol::config::Scrubber known{
+        std::vector<std::string>{lines[0] + "\n" + lines[1] + "\n" + lines[2]}};
+    const std::string far(70'000, '.'); // so long that what is held of the line is its two ends
+    for (const std::size_t kept : {1UZ, 2UZ, 3UZ}) {
+        for (const auto* above : {"", "fatal: before\n"}) {
+            for (const std::string& behind : {std::string(), std::string(" (more)"), " " + far}) {
+                CAPTURE(kept, above, behind.size());
+                const lol::test::TempDir dir;
+                OutputCapture c(dir / "x.log", {.head_bytes = 20, .tail_lines = kept});
+                c.scrub_with([&known] { return &known; });
+                c.feed(std::string("a step of the build\n") + above);
+                c.feed(lines[0] + "\n");
+                c.feed(lines[1] + "\n");
+                c.feed(lines[2] + behind);
+                for (const auto& out : {c.render(),
+                                        c.render(true),
+                                        c.failures_before(0, 20),
+                                        c.failures_before(1, 20)}) {
+                    const auto shown = lol::config::scrubbed(out, &known);
+                    INFO(shown);
+                    CHECK(std::ranges::none_of(
+                        lines, [&](const std::string& line) { return shown.contains(line); }));
+                }
+                CHECK(c.render().contains(behind.empty() ? "a step" : behind.substr(0, 7)));
+                CHECK(c.failures_before(0, 20).contains("fatal: before") == (*above != '\0'));
+            }
+        }
+    }
+}
+
 TEST_CASE("a private key's header that is only named costs an output no failure",
           "[tools][output][cut]") {
     // Failure first: the names of the tests behind it, or of the requests, were taken for the key.
@@ -801,10 +837,14 @@ TEST_CASE("whatever is shown of an output has no part of a key that goes over it
             (named ? filler(any(12'000)) + log : "") +
             filler(edge == 0 ? limits.head_bytes - std::min(limits.head_bytes, in_key)
                              : any(any(3) == 0 ? 100'000 : 8000));
-        const auto text = above + source +
-                          filler(edge == 1 ? limits.tail_bytes - std::min(limits.tail_bytes, in_key)
-                                           : any(any(3) == 0 ? 100'000 : 24'000)) +
-                          (any(3) == 0 ? "half of a li" : "");
+        // Or the key ends the output, without a line break.
+        const bool open = edge == 2 && any(2) == 0;
+        const auto text =
+            open ? above + source.substr(0, source.size() - 1)
+                 : above + source +
+                       filler(edge == 1 ? limits.tail_bytes - std::min(limits.tail_bytes, in_key)
+                                        : any(any(3) == 0 ? 100'000 : 24'000)) +
+                       (any(3) == 0 ? "half of a li" : "");
         const lol::config::Scrubber known{std::vector<std::string>{configured}};
         if (brief) { // fewer letters are no secret: the end of a curve's name
             std::erase_if(parts, [](const auto& part) { return part.size() < 16; });

@@ -1118,39 +1118,44 @@ private:
 
 using Span = Scrubber::Span;
 
-// One more, which starts behind all of them or in the last one or right behind that.
-void add_to(std::vector<Span>& spans, const Span& span) {
-    if (spans.empty() || span.begin > spans.back().end) {
-        spans.push_back(span);
-        return;
+// Of sorted ones, those that share letters or touch as one. In place: a text may have millions.
+void join(std::vector<Span>& spans) {
+    auto last = spans.begin();
+    for (auto it = spans.begin(); it != spans.end(); ++it) {
+        if (it->begin <= last->end) {
+            last->end = std::max(last->end, it->end);
+            last->from = std::min(last->from, it->from);
+        } else {
+            *++last = *it;
+        }
     }
-    spans.back().end = std::max(spans.back().end, span.end);
-    spans.back().from = std::min(spans.back().from, span.from);
+    spans.erase(spans.empty() ? last : last + 1, spans.end());
 }
 
-// Sorted, and those that share letters or touch as one, the guesses by themselves. A guess goes as
-// far as each key that shares letters with it: what it would leave of that is a key to nobody.
-std::vector<Span> merged(std::vector<Span> spans) {
-    std::ranges::sort(spans, {}, &Span::begin);
-    std::vector<Span> keys;
-    std::vector<Span> guesses;
-    for (const auto& span : spans) {
-        add_to(span.guess ? guesses : keys, span);
-    }
-    std::vector<Span> wide;
+// Sorted and joined, the guesses by themselves. A guess goes as far as each key that shares letters
+// with it: what it would leave of that is a key to nobody.
+std::vector<Span> merged(std::vector<Span> keys) {
+    std::ranges::sort(keys, {}, [](const Span& span) { return std::pair(span.guess, span.begin); });
+    const auto first = std::ranges::find(keys, true, &Span::guess);
+    std::vector<Span> guesses(first, keys.end());
+    keys.erase(first, keys.end());
+    join(keys);
+    join(guesses);
     auto key = keys.begin();
-    for (auto guess : guesses) {
+    for (auto& guess : guesses) {
         key = std::find_if(key, keys.end(), [&](const Span& k) { return k.end > guess.begin; });
         for (auto it = key; it != keys.end() && it->begin < guess.end; ++it) {
             guess.begin = std::min(guess.begin, it->begin);
             guess.end = std::max(guess.end, it->end);
         }
         guess.from = std::min(guess.from, guess.begin);
-        add_to(wide, guess);
     }
-    std::vector<Span> all;
-    std::ranges::merge(wide, keys, std::back_inserter(all), {}, &Span::begin, &Span::begin);
-    return all;
+    join(guesses);
+    // In front of a key that starts where a guess does: that has all of it.
+    keys.insert(keys.begin(), guesses.begin(), guesses.end());
+    std::ranges::inplace_merge(
+        keys, keys.begin() + static_cast<std::ptrdiff_t>(guesses.size()), {}, &Span::begin);
+    return keys;
 }
 
 } // namespace

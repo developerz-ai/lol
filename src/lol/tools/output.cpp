@@ -533,8 +533,15 @@ void OutputCapture::push_line(std::string_view line) {
     }
 }
 
+std::string OutputCapture::held() const {
+    if (partial_) {
+        return tail_ + cut_line(partial_head_, partial_end_ + line_, known());
+    }
+    return tail_ + (line_.size() > kMaxLineInRam ? cut_line(line_, line_, known()) : line_);
+}
+
 std::string OutputCapture::below_head() const {
-    return after_.size() < config::longest_secret(known()) ? after_ + tail_ : after_;
+    return after_.size() < config::longest_secret(known()) ? after_ + held() : after_;
 }
 
 std::string OutputCapture::shown_head() const {
@@ -547,8 +554,9 @@ std::string OutputCapture::shown_head() const {
 }
 
 std::string OutputCapture::shown_tail() const {
-    return elided_lines_ == 0 ? tail_
-                              : config::last_lines(before_ + tail_, tail_.size(), known()).text;
+    auto shown = held();
+    return elided_lines_ == 0 ? shown
+                              : config::last_lines(before_ + shown, shown.size(), known()).text;
 }
 
 // Lets go of the lines before the last tail_lines and tail_bytes, all of them in one go: what a
@@ -698,7 +706,7 @@ std::string OutputCapture::render(bool failed) const {
         std::string why;
         if (failed) {
             auto all = gone_;
-            look_on(all, before_ + tail_, before_.size());
+            look_on(all, before_ + held(), before_.size());
             why = all.text(kFailures);
         }
         const auto lines = [](std::string_view text) {
@@ -713,11 +721,7 @@ std::string OutputCapture::render(bool failed) const {
                            why.empty() ? why : why + "…\n");
     }
     out += tail;
-    if (partial_) {
-        out += cut_line(partial_head_, partial_end_ + line_, known());
-        out += '\n';
-    } else if (!line_.empty()) {
-        out += line_.size() > kMaxLineInRam ? cut_line(line_, line_, known()) : line_;
+    if (!out.empty() && !out.ends_with('\n')) { // the unfinished line
         out += '\n';
     }
     if (truncated()) {
@@ -794,9 +798,9 @@ std::string OutputCapture::failures_before(std::size_t shown, std::size_t max_li
         });
     }
     if (elided_lines_ == 0) {
-        all.look(head_, tail_, tail, head_lines_ + 1, known());
+        all.look(head_, held(), tail, head_lines_ + 1, known());
     } else {
-        look_on(all, before_ + tail_, before_.size() + tail);
+        look_on(all, before_ + held(), before_.size() + tail);
     }
     return all.text(max_lines);
 }

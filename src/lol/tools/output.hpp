@@ -114,6 +114,8 @@ private:
 
     [[nodiscard]] const config::Scrubber* known() const { return known_ ? known_() : nullptr; }
 
+    // tail_ and the unfinished line as it is shown: a key may end on that.
+    [[nodiscard]] std::string held() const;
     // What goes on behind head_, and what stands in front of tail_, as far as a key can.
     [[nodiscard]] std::string below_head() const;
 
@@ -121,7 +123,7 @@ private:
         return elided_lines_ == 0 ? head_ : before_;
     }
 
-    // head_ and tail_ without the lines of a key that goes over what was let go.
+    // head_ and held() without the lines of a key that goes over what was let go.
     [[nodiscard]] std::string shown_head() const;
     [[nodiscard]] std::string shown_tail() const;
     void push_line(std::string_view line); // with its newline
