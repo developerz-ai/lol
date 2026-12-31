@@ -17,6 +17,7 @@
 #include <boost/json/parse.hpp>
 #include <boost/json/serialize.hpp>
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 
 #include <algorithm>
 #include <chrono>
@@ -615,7 +616,9 @@ TEST_CASE("forge edge: what gh refused is known also where a key is a part of it
         CHECK(r.content.contains("this branch has an open PR, #34"));
     }
     SECTION("a limit") {
-        const lol::config::Scrubber known{std::vector<std::string>{"rate limit exceeded"}};
+        const auto* const key = GENERATE("rate limit exceeded", "Retry-After: 7");
+        CAPTURE(key);
+        const lol::config::Scrubber known{std::vector<std::string>{key}};
         const forge::GhOutput limited{
             .exit_code = 1,
             .out = {},

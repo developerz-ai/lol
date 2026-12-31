@@ -237,8 +237,7 @@ void ReplDesk::leave() {
 }
 
 std::string ReplDesk::clean(std::string_view text) const {
-    // First, as a tab or a return in a key is another character on the screen.
-    return ui::text::sanitize(scrub_text(session_.scrubber(), text));
+    return shown_text({&session_.scrubber()}, text);
 }
 
 std::string ReplDesk::brief(std::string_view text) const {

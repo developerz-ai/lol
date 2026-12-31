@@ -131,6 +131,30 @@ TEST_CASE("app: a key with a tab or a line break in it is found between colour c
           "a «redacted»");
 }
 
+TEST_CASE("app: what is shown has no key that one of two knows, nor one that a step makes",
+          "[app]") {
+    // Failure first: they looked one after the other, so the mark of a key that is a part of
+    // another left the rest of that; and nobody looked again at what sanitize() had made.
+    const std::string whole = "outer-key-1234-5678-tail";
+    const config::Scrubber file{std::vector<std::string>{"key-1234-5678"}};
+    const config::Scrubber session{std::vector<std::string>{whole, "with    blanks-9"}};
+    CHECK(shown_text({&file, &session}, "a " + whole + " z") == "a «redacted» z");
+    CHECK(shown_text({&session, &file}, "a " + whole + " z") == "a «redacted» z");
+    CHECK(shown_text({&file, nullptr}, "a key-1234-5678 z") == "a «redacted» z");
+    // A tab goes to the next of every four or eight columns: one of them makes the key.
+    const auto blanks = [](std::string_view s) { return ui::text::sanitize(s); };
+    const auto split = std::string("key-12\x1b[31m34-5678\x1b[0m");
+    for (std::size_t in_front = 0; in_front < 8; ++in_front) {
+        const auto text = split + "\n" + std::string(in_front, '.') + "with\tblanks-9";
+        CAPTURE(in_front, blanks(text));
+        const auto shown = shown_text({&file, &session}, text);
+        CHECK_FALSE(shown.contains("with    blanks-9"));
+        CHECK_FALSE(shown.contains("5678"));
+        const auto stored = scrub_text(session, "\x1b[1m" + text);
+        CHECK_FALSE(ui::text::sanitize(stored).contains("with    blanks-9"));
+    }
+}
+
 TEST_CASE("app: a key split by colour codes is found in a stream and in what is stored", "[app]") {
     const auto secrets = scrubber();
     const std::string key{kKey};

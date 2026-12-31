@@ -437,6 +437,17 @@ TEST_CASE("run_command kills a command past its deadline", "[tools][process]") {
     CHECK(zombie_children().empty());
 }
 
+TEST_CASE("a child whose exit no descriptor tells is looked at less often as it runs on",
+          "[tools][process]") {
+    // Failure first: every 50 ms, for a server that is up all day.
+    using namespace std::chrono_literals;
+    using lol::tools::next_look;
+    CHECK(next_look(0ms) == 50ms);
+    CHECK(next_look(1s) == 50ms);
+    CHECK(next_look(10s) == 500ms);
+    CHECK(next_look(std::chrono::hours(24)) == 1000ms);
+}
+
 TEST_CASE("run_command returns at its deadline when a process outside the group holds its output",
           "[tools][process]") {
     asio::io_context io;

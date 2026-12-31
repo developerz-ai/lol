@@ -13,7 +13,6 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
-#include <charconv>
 #include <format>
 #include <iterator>
 #include <system_error>
@@ -464,17 +463,11 @@ std::optional<RateLimit> rate_limited(const GhOutput& out) {
     }
     RateLimit limit;
     constexpr std::string_view kHeader = "retry-after:";
-    text.insert(0, err.shown() + "\n");
-    if (const auto at = text.find(kHeader); at != std::string::npos) {
-        auto rest = std::string_view(text).substr(at + kHeader.size());
-        rest.remove_prefix(std::min(rest.size(), rest.find_first_not_of(' ')));
-        std::int64_t seconds = 0;
-        if (std::from_chars(rest.data(), rest.data() + rest.size(), seconds).ec == std::errc{} &&
-            seconds > 0) {
-            constexpr std::int64_t kMostSeconds =
-                std::int64_t{15} * 60; // a bigger ask is a broken header
-            limit.retry_after = std::chrono::seconds(std::min(seconds, kMostSeconds));
-        }
+    const auto told = err.number_behind(kHeader);
+    const auto seconds = (told ? told : config::number_behind(text, kHeader)).value_or(0);
+    if (seconds > 0) {
+        constexpr std::int64_t kMostSeconds = std::int64_t{15} * 60; // more is a broken header
+        limit.retry_after = std::chrono::seconds(std::min(seconds, kMostSeconds));
     }
     return limit;
 }

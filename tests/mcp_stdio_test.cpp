@@ -486,7 +486,7 @@ TEST_CASE("mcp stdio: a key of a known shape is one behind what is let go of a l
     }
     own += 'z'; // a letter: behind it no word starts
     const auto far = std::max(lol::config::longest_secret(nullptr), own.size()); // StdioTransport
-    const auto ends = 200 + (3 * far);
+    const auto ends = 3 * far;
     for (auto at = ends - 2; at <= ends + 2; ++at) {
         CAPTURE(at, ends);
         auto line = own + own;
@@ -495,6 +495,22 @@ TEST_CASE("mcp stdio: a key of a known shape is one behind what is let go of a l
         const auto said = last_words(line + "\nbye\n", false, nullptr, own);
         INFO(said);
         CHECK_FALSE(said.contains("sk-ABCD"));
+        CHECK(said.ends_with("\nbye"));
+    }
+}
+
+TEST_CASE("mcp stdio: a key of one letter has no part in a longer row of it", "[tools][mcp]") {
+    // Failure first: the row is one span, so all behind the start of the line was let go, and what
+    // was left of it was too short for the key.
+    const std::string own(300, 'q');
+    const auto far = lol::config::longest_secret(nullptr); // StdioTransport's
+    for (const auto size : {4 * far, (4 * far) + 1, (5 * far) + 299, (7 * far) - 1}) {
+        CAPTURE(size);
+        const auto said =
+            last_words("on " + std::string(size, 'q') + "\nbye\n", false, nullptr, own);
+        INFO(said);
+        CHECK(said.contains("; stdout: on «redacted»"));
+        CHECK_FALSE(said.contains("qq"));
         CHECK(said.ends_with("\nbye"));
     }
 }
@@ -785,6 +801,8 @@ TEST_CASE("mcp stdio: a server's last words have no part of a key", "[tools][mcp
         {"over the cut of a line", {}, "", std::string(185, 'x') + " " + shape, {"sk-"}, ""},
         {"over what is let go of it", {letters, one}, "", held, {"KEY-", "56789"}, ""},
         {"three letters and a break", {}, "dev\n", "the device", {mark}, "the device"},
+        {"four bytes, a return one of them", {}, "q\r\nz", "bad q\r\nz", {"q", "z"}, "bad " + mark},
+        {"the same without the return", {}, "q\r\nz", "bad q\nz", {"q", "z"}, "bad " + mark},
         {"none",
          {},
          "",

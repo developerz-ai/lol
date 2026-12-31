@@ -98,7 +98,7 @@ public:
         , name_(std::move(name))
         , all_read_(ex_)
         , options_(options)
-        , own_(credentials, kMinSecret) {
+        , own_(credentials, 1) { // start_stdio() left out the shorter ones
         child_->set_grace(options_.kill_grace);
     }
 
@@ -276,37 +276,45 @@ private:
     // goes, which no key reaches from either end.
     void keep_printed(std::string_view line) {
         const auto far = reach();
-        if (!is_blank(line)) {
-            const auto start = line.substr(0, kLogLineBytes);
-            printed_ += start;
-            line.remove_prefix(start.size());
-            unshown_ = 0;
-        }
+        line_ = is_blank(line) ? line_ : 0;
         for (bool more = true; more;) {
             const auto part = line.substr(0, far);
             line.remove_prefix(part.size());
             more = !line.empty();
             printed_ += part;
             printed_ += more ? "" : "\n";
-            unshown_ += part.size() + (more ? 0 : 1);
-            if (unshown_ > 3 * far) {
+            line_ += part.size() + (more ? 0 : 1);
+            if (line_ > kLogLineBytes + (3 * far)) {
                 drop_middle(far);
             }
         }
         keep_end(printed_, "", printed_max() + far);
     }
 
-    // Of the last unshown_ bytes of printed_, all but `far` at either end: not from within a key,
-    // as a line that is short once its keys are marked is shown from there on, too. A blank stands
-    // for it: a key of a known shape is one only where a word starts.
+    // Of the last line_ bytes of printed_, all but what is shown of a line with `far` behind it,
+    // and `far` at the end: not from within a key, as a line that is short once its keys are marked
+    // is shown from there on, too. A mark stands for it where a key begins in front of it, else a
+    // blank: a key of a known shape is one only where a word starts.
     void drop_middle(std::size_t far) {
-        const auto from = printed_.size() - unshown_;
+        const auto from = printed_.size() - line_;
         const auto text = std::string_view(printed_).substr(from);
         const auto found = secrets_in(text);
-        const auto begin = simd::utf8_floor(text, found.in_front(far));
-        const auto end = simd::utf8_floor(text, found.behind(text.size() - far));
-        printed_.replace(from + begin, end - begin, " ");
-        unshown_ -= end - begin - 1;
+        const auto front = kLogLineBytes + far;
+        const auto back = text.size() - far;
+        const auto begin = found.in_front(front);
+        auto end = found.behind(back);
+        if (end > back) {
+            // Keys that overlap, as those in a row of one letter do, are one span, and it may go on
+            // in what comes: what is left starts with a whole one.
+            const auto left = secrets_in(text.substr(back)).spans;
+            end = left.empty() ? end : std::min(end, back + left.front().begin);
+        }
+        const auto first = simd::utf8_floor(text, begin);
+        const auto dropped = simd::utf8_floor(text, end) - first;
+        const auto instead = begin < front ? config::kRedacted : std::string_view(" ");
+        printed_.replace(from + first, dropped, instead);
+        line_ += instead.size();
+        line_ -= dropped;
     }
 
     // So much of printed_ has the last lines in it, whatever stands between them.
@@ -655,7 +663,7 @@ private:
     std::string dead_reason_;
     std::string stderr_tail_; // the end of it (last_words)
     std::string printed_;     // the same of its stdout's lines that are no message (keep_printed)
-    std::size_t unshown_ = 0; // of the end of that, so much is behind the start of a line
+    std::size_t line_ = 0;    // the end of that: its last line, and the blank ones behind it
     NotificationFn on_notification_;
 };
 

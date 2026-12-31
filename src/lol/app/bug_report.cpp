@@ -610,12 +610,8 @@ bool stopped_unexpectedly(const store::Session& session, const fs::path& locks_d
 BugReport make_bug_report(const BugInput& input) {
     const auto paths = lol_paths();
     const auto setup = read_setup(paths, input.scrubber);
-    // As it is and without its escape codes, before a tab or a return becomes something else: each
-    // may stand in a key.
     const auto clean = [&setup, &input](std::string_view text) {
-        const auto out = scrub_text(setup.scrubber, text);
-        return ui::text::sanitize(input.scrubber == nullptr ? out
-                                                            : scrub_text(*input.scrubber, out));
+        return shown_text({&setup.scrubber, input.scrubber}, text);
     };
     const auto text = without_homes(clean(input.text), paths ? paths->home.string() : "");
     const auto system = this_system();

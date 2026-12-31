@@ -1180,7 +1180,8 @@ Scrubber::Scrubber(std::span<const std::string> secrets, std::size_t shortest) {
         }
         // They count as one letter of it, and the returns within it as none: a few letters in lines
         // of their own would be a key.
-        if (secret.size() + (value.size() < configured.size() ? 1 : 0) >= shortest) {
+        if (!secret.empty() &&
+            secret.size() + (value.size() < configured.size() ? 1 : 0) >= shortest) {
             add(secret, Pattern{.length = secret.size(), .kind = Kind::literal});
             // As a text may have it: with a return in front of each `\n`.
             const auto breaks = static_cast<std::size_t>(std::ranges::count(secret, '\n'));
@@ -1749,6 +1750,18 @@ std::string_view last_marked(std::string_view text, std::size_t max) {
     return text.size() <= max ? text : text.substr(before_mark(text, start_of_last(text, max)));
 }
 
+std::optional<std::int64_t> number_behind(std::string_view text, std::string_view phrase) {
+    const auto at = text.find(phrase);
+    if (at == std::string_view::npos) {
+        return std::nullopt;
+    }
+    auto rest = text.substr(at + phrase.size());
+    rest.remove_prefix(std::min(rest.size(), rest.find_first_not_of(' ')));
+    std::int64_t number = 0;
+    const auto read = std::from_chars(rest.data(), rest.data() + rest.size(), number);
+    return read.ec == std::errc{} ? std::optional(number) : std::nullopt;
+}
+
 Said::Said(std::string words, std::size_t max, const Scrubber* known)
     : words_(std::move(words)), shown_(scrubbed_lines(last_bytes(words_, max, known), known)) {
     words_.erase(0, words_.size() - std::min(words_.size(), max));
@@ -1762,6 +1775,10 @@ Said Said::lower() const {
         });
     }
     return out;
+}
+
+std::optional<std::int64_t> Said::number_behind(std::string_view phrase) const {
+    return config::number_behind(words_, phrase);
 }
 
 void Said::add(std::string_view own) {

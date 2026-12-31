@@ -8,6 +8,7 @@
 #include "lol/app/log.hpp"
 #include "lol/app/observers.hpp"
 #include "lol/app/pulser.hpp"
+#include "lol/app/redact.hpp"
 #include "lol/app/run.hpp"
 #include "lol/app/run_board.hpp"
 #include "lol/app/session.hpp"
@@ -464,7 +465,7 @@ void annotate_job(const Session& session, const Outcome& outcome) {
         return;
     }
     auto what = asks ? agent::questions_text(outcome.asked) : outcome.blocked;
-    what = ui::text::sanitize(session.scrubber().scrub(what));
+    what = shown_text({&session.scrubber()}, what);
     what.erase(what.find_last_not_of('\n') + 1);
     std::string message; // one line, with the runner's own escapes
     for (const char c : what) {
@@ -639,8 +640,7 @@ int run_headless(const cli::Run& run,
         return stopped_early(*sig);
     }
     for (const auto& warning : (*session)->warnings()) {
-        tell_stderr(
-            std::format("lol: {}\n", ui::text::sanitize((*session)->scrubber().scrub(warning))));
+        tell_stderr(std::format("lol: {}\n", shown_text({&(*session)->scrubber()}, warning)));
     }
     StderrObserver standstill; // a parked run looks hung otherwise
     (*session)->observers().add(standstill);

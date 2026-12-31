@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <map>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -296,6 +297,10 @@ last_lines(std::string_view text, std::size_t max, const Scrubber* known);
 [[nodiscard]] std::string_view first_marked(std::string_view text, std::size_t max);
 [[nodiscard]] std::string_view last_marked(std::string_view text, std::size_t max);
 
+// As Said::number_behind(), of any text.
+[[nodiscard]] std::optional<std::int64_t> number_behind(std::string_view text,
+                                                        std::string_view phrase);
+
 // What a program said, for whoever asks why it failed. A phrase that lol knows is looked for in the
 // words as they came, since a configured key may be a part of it; what is shown has a mark for each
 // key, and the words themselves are handed to nobody.
@@ -316,6 +321,9 @@ public:
     Said(char (&buffer)[N]) = delete; // NOLINT(google-explicit-constructor,*-avoid-c-arrays)
 
     [[nodiscard]] bool contains(std::string_view phrase) const { return words_.contains(phrase); }
+
+    // The number that the first of these phrases has behind it, blanks between them or not.
+    [[nodiscard]] std::optional<std::int64_t> number_behind(std::string_view phrase) const;
 
     [[nodiscard]] const std::string& shown() const { return shown_; }
 

@@ -50,16 +50,19 @@ TEST_CASE("a tool knows a failure by its words also where a key is a part of the
         ToolHarness h;
         h.services.scrubber = [&known] { return &known; };
         (void)put(h.dir, "a.txt", "x\n");
-        const auto fails =
-            put(h.dir,
-                std::format(".bin/{}", program),
-                std::format(
-                    "#!/bin/sh\nprintf '{}\\n' >&2\nexit {}\n", says, program == "git" ? 128 : 2));
+        (void)put(h.dir, ".git/HEAD", "ref: refs/heads/main\n"); // else git is not asked at all
+        const auto fails = put(h.dir,
+                               std::format(".bin/{}", program),
+                               std::format("#!/bin/sh\n: > '{}'\nprintf '{}\\n' >&2\nexit {}\n",
+                                           (h.dir / "asked").string(),
+                                           says,
+                                           program == "git" ? 128 : 2));
         std::filesystem::permissions(fails, std::filesystem::perms::owner_all);
         const auto path = std::format("{}:/usr/bin:/bin", fails.parent_path().string());
         const lol::test::ScopedEnv env({{"PATH", path.c_str()}});
         const auto r = h.call(tool, {{"pattern", tool.name == "glob" ? "*.txt" : "x"}});
         INFO(r.content);
+        CHECK(std::filesystem::exists(h.dir / "asked"));
         CHECK(r.content.starts_with(then));
     }
 }

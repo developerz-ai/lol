@@ -449,6 +449,13 @@ bool Child::group_gone(bool scan) noexcept {
     return true;
 }
 
+std::chrono::milliseconds next_look(std::chrono::steady_clock::duration waited) {
+    constexpr std::chrono::milliseconds kMost{1000};
+    return std::clamp(std::chrono::duration_cast<std::chrono::milliseconds>(waited / 20),
+                      std::chrono::milliseconds(kPoll),
+                      kMost);
+}
+
 asio::awaitable<int> Child::wait() {
     if (exit_code_) {
         (void)group_gone();
@@ -468,8 +475,9 @@ asio::awaitable<int> Child::wait() {
     // busy machine the reactor can hand a new descriptor an event of the one that had its slot
     // before.
     asio::steady_timer t(executor_);
+    const auto since = std::chrono::steady_clock::now();
     while (!try_reap()) {
-        t.expires_after(kPoll);
+        t.expires_after(next_look(std::chrono::steady_clock::now() - since));
         co_await t.async_wait(asio::use_awaitable);
     }
     (void)group_gone();

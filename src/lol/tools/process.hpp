@@ -136,6 +136,10 @@ private:
     std::vector<pid_t> others_;
 };
 
+// When a child of which no descriptor tells that it exited is looked at again, after `waited`: soon
+// at first, and once a second for one that runs for as long as lol does.
+[[nodiscard]] std::chrono::milliseconds next_look(std::chrono::steady_clock::duration waited);
+
 // Adds to what is held of a stream whose end counts: its last `kept` bytes at least. For an end cut
 // through no key (config::last_bytes) that is the end and config::longest_secret() in front of it.
 void keep_end(std::string& end, std::string_view more, std::size_t kept);
