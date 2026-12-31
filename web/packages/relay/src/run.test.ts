@@ -95,3 +95,20 @@ test('a certificate that comes while it stops opens nothing', async () => {
   expect(did).toEqual([`front ${ALL}`, 'front stops']);
   expect(link()).toBeNull();
 });
+
+test('the copy an update has made is the way back until this relay has run for a while, not longer', async () => {
+  const { parts } = make('kept', { tls: false, origin: 'https://r.example.com' });
+  const kept = join(parts.config.data, 'relay.db.before');
+  writeFileSync(kept, 'the data before an update');
+  // It has its link, and falls over soon after, again and again.
+  for (let start = 0; start < 3; start += 1) {
+    const running = await run({ ...parts, provenMs: 40 });
+    await running.ready;
+    await running.stop();
+  }
+  await Bun.sleep(60);
+  expect(existsSync(kept)).toBe(true);
+  const running = await run({ ...parts, provenMs: 10 });
+  while (existsSync(kept)) await Bun.sleep(5);
+  await running.stop();
+});

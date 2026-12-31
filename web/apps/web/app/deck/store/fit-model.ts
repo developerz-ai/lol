@@ -13,6 +13,8 @@ import type {
   FileEntry,
   FileList,
   FileNames,
+  FoundLine,
+  FoundLines,
   FoundPath,
   KeptKeys,
   Me,
@@ -24,6 +26,7 @@ import type {
   Question,
   Reclaim,
   RelayInfo,
+  Repo,
   Sample,
   Session,
   SshKey,
@@ -148,7 +151,10 @@ export const box = row<Box>(
   },
 );
 
-export const pr = row<Pr>({ number: amount, state: text }, { repo: text, title: text, url: text });
+export const pr = row<Pr>(
+  { number: amount, state: text },
+  { repo: text, title: text, url: text, checks: oneOf('passed', 'failed', 'running') },
+);
 export const question = row<Question>({ q: text, options: texts }, { why: text });
 const ask = row<Ask>({ questions: list(question), until: orNull(moment) }, {});
 
@@ -223,13 +229,42 @@ export const fileList = row<FileList>(
 );
 const changedFile = row<ChangedFile>(
   { path: text, name: text, state: oneOf('new', 'changed', 'gone') },
+  {
+    isConflict: (value) => (value === true ? value : undefined),
+    was: text,
+    added: amount,
+    removed: amount,
+    at: moment,
+  },
+);
+const repo = row<Repo>(
+  {
+    root: text,
+    branch: orNull(text),
+    commit: orNull(text),
+    upstream: orNull(text),
+    ahead: amount,
+    behind: amount,
+  },
   {},
 );
 const foundPath = row<FoundPath>({ path: text, kind: oneOf('dir', 'file'), root: text }, {});
 /** One for each path that was asked for: what does not fit is no file, and keeps its place. */
 export const foundPaths = list<FoundPath | null>((value) => foundPath(value) ?? null);
 export const fileNames = row<FileNames>({ names: list(text), more: flag }, {});
-export const changedFiles = row<ChangedFiles>({ files: list(changedFile), more: flag }, {});
+export const changedFiles = row<ChangedFiles>({ files: list(changedFile), more: flag }, { repo });
+/** Two places in a text, the first before the second. */
+const span: Fit<readonly [number, number]> = (value) => {
+  const [from, to] = list(amount)(value) ?? [];
+  return from !== undefined && to !== undefined && from < to ? [from, to] : undefined;
+};
+export const foundLines = row<FoundLines>(
+  {
+    lines: list(row<FoundLine>({ name: text, line: amount, text, at: list(span) }, {})),
+    more: flag,
+  },
+  {},
+);
 
 export const todo = list(
   row<TodoItem>({ text, state: oneOf('pending', 'in_progress', 'done', 'dropped') }, { pr: text }),

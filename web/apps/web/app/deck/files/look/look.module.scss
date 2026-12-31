@@ -186,8 +186,6 @@
 // ---- What is scrolled: pages of a PDF or a Word file ----
 
 .scroller {
-  @include t.custom-scrollbar;
-
   flex: 1;
   min-block-size: 0;
   overflow: auto;
@@ -331,7 +329,6 @@
 // ---- Documents ----
 
 .reader {
-  @include t.custom-scrollbar;
   @include t.focus-ring($offset: t.rem(-2px));
 
   flex: 1;
@@ -475,7 +472,6 @@
 
   pre {
     @include t.type(small);
-    @include t.custom-scrollbar;
     @include t.focus-ring($offset: 0);
 
     margin: 0;
@@ -572,8 +568,6 @@
 }
 
 .tabs {
-  @include t.custom-scrollbar($track: 'bg');
-
   flex: 0 1 auto;
   min-inline-size: 0;
   display: flex;
@@ -674,8 +668,6 @@
 }
 
 .grid {
-  @include t.custom-scrollbar($track: 'bg');
-
   flex: 1;
   min-block-size: 0;
   overflow: auto;
@@ -849,7 +841,6 @@
 
 .chosenText {
   @include t.type(small);
-  @include t.custom-scrollbar($track: 'bg');
   @include t.focus-ring($offset: 0);
 
   flex: 1;

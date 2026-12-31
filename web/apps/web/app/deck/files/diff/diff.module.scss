@@ -1,0 +1,267 @@
+@use '../../../../shared/tokens' as t;
+
+.view {
+  flex: 1;
+  min-block-size: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.bar {
+  @include t.rule;
+
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: t.space(1);
+  min-block-size: t.space(8);
+  padding-inline: t.space(3);
+}
+
+.count {
+  @include t.type(small);
+  @include t.figures;
+
+  flex: 1;
+  padding-inline: t.space(1);
+  color: t.role('fg-muted');
+}
+
+// The letters of the file as it is read and written. They stay as small under a finger: nothing is
+// typed here, and a line has more room.
+.scroller {
+  // Its numbers, one or two of them, and the sign.
+  --gutter: calc(var(--numbers) * (var(--digits) + 2) * 1ch);
+  --sign: 3ch;
+
+  flex: 1;
+  min-block-size: 0;
+  padding-block: t.space(2);
+  background: t.role('bg');
+  color: t.role('fg');
+  font: #{t.rem(13px)} / 1.5 var(--font-mono);
+  font-synthesis-weight: none;
+  // `=>` is two letters, and one of them can be the new one.
+  font-variant-ligatures: none;
+  tab-size: 2;
+  overflow: hidden auto;
+
+  &:focus-visible {
+    outline: none;
+    box-shadow: 0 calc(-1 * #{t.stroke(thick)}) 0 t.role('focus');
+  }
+}
+
+.none {
+  @include t.type(small);
+
+  margin: 0;
+  padding: t.space(1) t.space(4);
+  color: t.role('fg-muted');
+  font-family: var(--font-sans);
+}
+
+// What is out of sight is not laid out. A line that is wrapped makes it higher than it says here.
+.chunk {
+  content-visibility: auto;
+  contain-intrinsic-block-size: auto calc(var(--lines) * 1.5em);
+}
+
+.plain {
+  padding-inline-start: calc(var(--gutter) + var(--sign));
+}
+
+.plain,
+.text {
+  padding-inline-end: t.space(3);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.pair {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+
+  > :last-child {
+    border-inline-start: t.stroke(hairline) solid t.role('line', 0.65);
+  }
+}
+
+.line {
+  display: grid;
+  grid-template-columns: var(--gutter) var(--sign) minmax(0, 1fr);
+
+  // The numbers are not in the text: they are not copied with it, and not read out.
+  &::before {
+    padding-inline-end: 1ch;
+    color: t.role('fg-muted');
+    text-align: end;
+    white-space: pre;
+    content: attr(data-n);
+
+    @supports (content: 'a' / 'b') {
+      content: attr(data-n) / '';
+    }
+  }
+
+  &[data-is='new'] {
+    background: t.role('chart-3', 0.1);
+  }
+
+  &[data-is='gone'] {
+    background: t.role('danger', 0.1);
+  }
+
+  &[data-is='none'] {
+    background: t.role('fg', 0.03);
+  }
+}
+
+.sign {
+  grid-column: 2;
+  text-align: center;
+  user-select: none;
+
+  [data-is='new'] > & {
+    color: t.role('chart-3');
+  }
+
+  [data-is='gone'] > & {
+    color: t.role('danger');
+  }
+}
+
+.text {
+  grid-column: 3;
+
+  [data-marking='was'] [data-side='now'] > &,
+  [data-marking='now'] [data-side='was'] > & {
+    user-select: none;
+  }
+}
+
+// The words that are others in a line that is not. They are in ink: on a ground that is seen at once
+// the colours of the language could not be read any more, a comment least of all.
+.other {
+  border-radius: t.radius(sm);
+  color: t.role('fg-strong');
+  box-decoration-break: clone;
+
+  > * {
+    color: inherit;
+  }
+
+  [data-is='new'] & {
+    background: t.role('chart-3', 0.32);
+  }
+
+  [data-is='gone'] & {
+    background: t.role('danger', 0.36);
+  }
+}
+
+.cut {
+  margin-inline-start: t.space(3);
+  color: t.role('fg-muted');
+  font-family: var(--font-sans);
+  user-select: none;
+}
+
+.hunk {
+  position: relative;
+
+  // The one that "2 of 7" speaks of.
+  &[aria-current]::after {
+    position: absolute;
+    inset-block: 0;
+    inset-inline-start: 0;
+    z-index: t.z(raised);
+    inline-size: t.stroke(thick);
+    background: t.role('accent');
+    content: '';
+  }
+}
+
+// Over its first line, and on top of what is in sight of a long one. It takes no room of its own.
+.head {
+  position: sticky;
+  inset-block-start: 0;
+  z-index: t.z(raised);
+  display: flex;
+  justify-content: flex-end;
+  align-items: flex-start;
+  block-size: 0;
+  padding-inline-end: t.space(2);
+  opacity: 0;
+  pointer-events: none;
+
+  .hunk:hover > &,
+  .hunk:focus-within > & {
+    opacity: 1;
+    pointer-events: auto;
+  }
+
+  // A finger does not come by: it is there, on a line of its own.
+  @media (pointer: coarse) {
+    position: static;
+    block-size: auto;
+    opacity: 1;
+    pointer-events: auto;
+  }
+}
+
+.tools {
+  display: flex;
+  border: t.stroke(hairline) solid t.role('line');
+  border-radius: t.radius(md);
+  background: t.role('surface-raised');
+  font-family: var(--font-sans);
+
+  // Inside the box: outside it the ring would lie over the button beside it.
+  button:focus-visible {
+    outline-offset: calc(-1 * #{t.stroke(thick)});
+  }
+
+  @media (pointer: coarse) {
+    border: 0;
+    background: none;
+  }
+}
+
+.fold {
+  @include t.type(small);
+  @include t.focus-ring($offset: t.rem(-2px));
+
+  display: grid;
+  grid-template-columns: var(--gutter) var(--sign) minmax(0, 1fr);
+  align-items: center;
+  inline-size: 100%;
+  min-block-size: t.rem(26px);
+  margin-block: t.space(1);
+  padding: 0;
+  border: 0;
+  background: t.role('fg', 0.04);
+  color: t.role('fg-muted');
+  font-family: var(--font-mono);
+  text-align: start;
+  cursor: pointer;
+
+  > :first-child {
+    justify-self: end;
+    margin-inline-end: 1ch;
+  }
+
+  > :last-child {
+    grid-column: 3;
+    font-family: var(--font-sans);
+  }
+
+  &:hover {
+    background: t.role('fg', 0.08);
+    color: t.role('fg-strong');
+  }
+
+  @media (pointer: coarse) {
+    min-block-size: t.touch(target);
+  }
+}

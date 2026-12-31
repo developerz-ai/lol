@@ -2,17 +2,24 @@
 # A lol relay on this machine, installed or updated:
 #   curl -fsSL https://lol.developerz.ai/relay.sh | sh
 # It needs ports 80 and 443, and puts Docker here when there is none. Run it again to update: the
-# data and the password stay. Settings go in as variables, and are kept for the next time:
+# data and the password stay, and so does the relay there was, until the new one works. Settings go
+# in as variables, and are kept for the next time:
 #   curl -fsSL https://lol.developerz.ai/relay.sh | RELAY_HOST=relay.example.com sh
 #   curl -fsSL https://lol.developerz.ai/relay.sh | sh -s -- --uninstall
 set -eu
 
 image=${RELAY_IMAGE:-ghcr.io/developerz-ai/lol-relay:latest}
 name=lol-relay
+# The one an update puts aside: it comes back when the new one does not work.
+before=lol-relay-before
 volume=lol-relay
 settings='RELAY_HOST RELAY_NAME RELAY_HUB RELAY_PASSWORD RELAY_SECRET RELAY_LAN RELAY_ACME_CA'
 rules='80/tcp 443/tcp 443/udp'
+# It needs to write to its data and to /tmp, and to become nobody else.
+confined='--read-only --tmpfs /tmp --cap-drop ALL --security-opt no-new-privileges'
 env_file=''
+aside=''
+kept_data=''
 
 say() { printf '%s\n' "$*"; }
 
@@ -139,33 +146,126 @@ drop_old() {
 	docker_ rmi "$1" >/dev/null 2>&1 || true
 }
 
-# It needs to write to its data and to /tmp, and to become nobody else.
+# A command of the new image, on the data.
+once() {
+	# shellcheck disable=SC2086 # several words
+	docker_ run --rm --network none -v "$volume:/data" --env-file "$env_file" $confined "$image" "$1"
+}
+
+# The new one may change the data in a way that the one from before cannot read. That it can be copied
+# also shows that the new image runs here, with these settings, while the old one still answers.
+keep_data() {
+	if said=$(once keep 2>&1); then
+		kept_data=yes
+		return 0
+	else
+		code=$?
+	fi
+	# An image older than this script: it knows no such command.
+	[ "$code" = 2 ] || die "the new relay does not start here, so nothing was changed: $said"
+}
+
+# From here on `finish` brings it back, whatever ends this script.
+put_aside() {
+	aside=yes
+	docker_ stop "$name" >/dev/null || die 'the relay there is cannot be stopped'
+	docker_ rename "$name" "$before" || die 'the relay there is cannot be put aside'
+}
+
+bring_back() {
+	aside=''
+	if docker_ inspect "$before" >/dev/null 2>&1; then
+		docker_ rm -f "$name" >/dev/null 2>&1
+		[ "$kept_data" != yes ] || once back >/dev/null || say 'Its data could not be put back.' >&2
+		docker_ rename "$before" "$name"
+	fi
+	docker_ start "$name" >/dev/null
+	if wait_for_link 30; then
+		say 'The relay from before is back, with its settings and its data. Nothing was lost.' >&2
+	else
+		say "The relay from before does not answer yet. Why: docker logs $name" >&2
+	fi
+}
+
+# An update that a power failure cut off has left the relay from before aside. It works, as far as
+# anybody knows: so it comes back first, on data it can read, and then all begins anew.
+take_up() {
+	docker_ inspect "$before" >/dev/null 2>&1 || return 0
+	if has_link && stays; then
+		let_go
+		return 0
+	fi
+	say 'an update was cut off: bringing back the relay from before ...'
+	docker_ rm -f "$name" >/dev/null 2>&1 || true
+	docker_ rename "$before" "$name"
+	# Its settings, too.
+	write_settings
+	# No copy, or an image that knows no such command: then the data is as the update found it.
+	once back >/dev/null 2>&1 || true
+	docker_ start "$name" >/dev/null || true
+	wait_for_link 30 || die 'an update was cut off, and the relay from before does not start again' \
+		"docker logs $name. Or run this once more: that puts the new one in its place, on the same data"
+}
+
+# The new one works: nobody goes back any more.
+let_go() {
+	docker_ rm -f "$before" >/dev/null 2>&1 || true
+	# What a member has who leaves is in the copy, too. Where this is not reached, the relay itself
+	# deletes it once it has run for an hour.
+	docker_ exec "$name" relay forget >/dev/null 2>&1 || true
+}
+
 # The addresses are written out: Docker can be set to publish on 127.0.0.1 alone when they are not.
 start() {
 	set -- -p 0.0.0.0:80:80 -p 0.0.0.0:443:443 -p 0.0.0.0:443:443/udp
 	if [ -n "$(cat /proc/net/if_inet6 2>/dev/null)" ]; then
 		set -- "$@" -p '[::]:80:80' -p '[::]:443:443' -p '[::]:443:443/udp'
 	fi
-	docker_ rm -f "$name" >/dev/null 2>&1 || true
+	# shellcheck disable=SC2086 # several words
 	docker_ run -d --name "$name" --restart unless-stopped "$@" \
-		-v "$volume:/data" --env-file "$env_file" \
-		--read-only --tmpfs /tmp --cap-drop ALL --security-opt no-new-privileges \
+		-v "$volume:/data" --env-file "$env_file" $confined \
 		--log-opt max-size=10m --log-opt max-file=3 \
-		"$image" >/dev/null || die 'the container did not start' "docker logs $name"
+		"$image" >/dev/null
 }
 
-# There is a link as soon as there is a certificate.
+# There is a link as soon as it runs and there is a certificate.
+has_link() { link=$(docker_ exec "$name" relay join 2>/dev/null); }
+
+# How often Docker has started it again, because it ended by itself.
+restarts() { docker_ inspect --format '{{.RestartCount}}' "$name" 2>/dev/null || echo 0; }
+
+# With a certificate from before the link is there at once, also of one that falls over right after: so
+# it has to be there ten seconds later, and to have been there all the time.
+stays() {
+	count=$(restarts)
+	sleep 10
+	has_link && [ "$(restarts)" = "$count" ]
+}
+
+# Asks $1 times, every other second.
 wait_for_link() {
 	tries=0
-	while [ "$tries" -lt 90 ]; do
+	while [ "$tries" -lt "$1" ]; do
 		tries=$((tries + 1))
-		if link=$(docker_ exec "$name" relay join 2>/dev/null); then return 0; fi
+		if has_link; then
+			if stays; then return 0; fi
+			tries=$((tries + 5))
+		fi
+		# Nobody waits three minutes for one that falls over each time, while another one could run.
+		if [ "$aside" = yes ] && [ "$(restarts)" -ge 5 ]; then return 1; fi
 		sleep 2
 	done
-	why=$(docker_ exec "$name" relay join 2>&1) || true
+	return 1
+}
+
+no_link() {
+	if why=$(docker_ exec "$name" relay join 2>&1); then why='it starts, and soon ends by itself'; fi
+	# Docker's own words are only that it does not run.
+	case $why in *daemon* | *'No such container'*) why='' ;; esac
+	why=${why:-the relay does not start}
 	docker_ logs --tail 20 "$name" >&2 || true
-	die "${why:-the relay does not start}" \
-		"it goes on trying by itself. When that is put right: docker exec $name relay join"
+	[ "$aside" != yes ] || die "the update did not work: $why"
+	die "$why" "it goes on trying by itself. When that is put right: docker exec $name relay join"
 }
 
 # At the address the page will use, not at localhost, where a relay answers that nobody reaches.
@@ -191,14 +291,25 @@ check_from_outside() {
 
 uninstall() {
 	find_docker || die 'Docker does not run, so there is no relay to remove'
-	docker_ rm -f "$name" >/dev/null 2>&1 || true
+	docker_ rm -f "$name" "$before" >/dev/null 2>&1 || true
 	close_firewall
 	say 'The relay is gone. What runs on your servers goes on.'
 	say "Its data is still here, with your keys. To delete it: docker volume rm $volume"
 }
 
+finish() {
+	code=$?
+	set +e
+	trap - EXIT
+	trap '' HUP INT PIPE TERM # half a way back is none
+	[ "$aside" != yes ] || bring_back
+	[ -z "$env_file" ] || rm -f "$env_file"
+	exit "$code"
+}
+
 main() {
-	trap '[ -z "$env_file" ] || rm -f "$env_file"' EXIT
+	trap finish EXIT
+	trap 'exit 1' HUP INT PIPE TERM
 	case ${1:-} in
 	'') ;;
 	--uninstall)
@@ -216,11 +327,24 @@ main() {
 	say "getting $image ..."
 	docker_ pull -q "$image" >/dev/null || die "$image cannot be downloaded"
 	open_firewall
-	write_settings
+	take_up
+	[ -n "$env_file" ] || write_settings
 	old_image=$(image_of)
-	start
+	if has_link; then
+		keep_data
+		put_aside
+	else
+		# It does not work, or there is none: nothing to come back to.
+		docker_ rm -f "$name" >/dev/null 2>&1 || true
+	fi
 	say 'starting, and getting a certificate (up to three minutes) ...'
-	wait_for_link
+	if ! start; then
+		[ "$aside" != yes ] || die 'the update did not work: the new container does not start'
+		die 'the container did not start' "docker logs $name"
+	fi
+	wait_for_link 90 || no_link
+	aside=''
+	let_go
 	drop_old "$old_image"
 	check_from_outside
 	say ''

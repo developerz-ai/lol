@@ -36,3 +36,4 @@ One record per one-way door: what was decided, why, and what follows. A new argu
 | [030](030-link.md) | `LOL_LINK=<dir>`: events, state and an input FIFO beside a lol, for a program that shows it elsewhere |
 | [031](031-openrouter-sort.md) | OpenRouter: `sort = "price"` by default, `throughput`, `latency` or `balanced` in `config.toml`, `cheapest` and `fastest` in words |
 | [032](032-updates-itself.md) | lol updates itself: the REPL's daily check installs the new release through `lol update`, within the major version; the next start has it |
+| [033](033-files-beside-the-work.md) | lol on the web has two sidebars, the right one with the repository of what is in front; the page itself compares files with the last commit; files are made, moved and deleted there; one theme, dark |

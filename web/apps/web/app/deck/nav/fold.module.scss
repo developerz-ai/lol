@@ -30,6 +30,15 @@
   }
 }
 
+.none {
+  flex: none;
+  inline-size: t.space(5);
+
+  @media (pointer: coarse) {
+    inline-size: t.rem(36px);
+  }
+}
+
 .open > :first-child {
   transform: rotate(90deg);
 }

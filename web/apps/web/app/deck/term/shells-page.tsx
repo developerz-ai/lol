@@ -4,6 +4,8 @@
 import type { JSX } from '@solidjs/web';
 import type { Session } from '@web/protocol';
 import { createEffect, createMemo, createSignal, Show, untrack } from 'solid-js';
+import { AboutButton } from '../aside/about-button';
+import { Beside } from '../aside/beside';
 import { useNav } from '../nav/nav';
 import { linkOf, type Place } from '../nav/place';
 import { hostBeside } from '../parts/address';
@@ -68,10 +70,11 @@ export function ShellsPage(props: {
                 {t('session.head.server', { box: deck.box(box)?.name ?? '' })}
               </LinkButton>
             </span>
+            <AboutButton />
           </>
         }
       />
-      <div class={styles.body}>
+      <Beside front={front()} title={t('deck.about.label')}>
         <Desk
           of={box}
           panes={shells()}
@@ -79,7 +82,7 @@ export function ShellsPage(props: {
           onGo={(session) => nav.go({ at: 'session', session }, { replace: true })}
           onEmpty={() => setEmpty(true)}
         />
-      </div>
+      </Beside>
     </div>
   );
 }

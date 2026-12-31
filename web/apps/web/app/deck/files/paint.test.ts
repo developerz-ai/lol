@@ -5,7 +5,7 @@ import { Glob } from 'bun';
 import { stopwatch } from '../../../test/stopwatch';
 import { kindOf, languageIn } from './kinds';
 import { marksOf, rowsOf } from './marks';
-import { paint } from './paint';
+import { paint, repaint } from './paint';
 
 const textOf = (lines: ReturnType<typeof paint>): string =>
   lines.map((line) => line.map(([, words]) => words).join('')).join('\n');
@@ -110,6 +110,84 @@ test('comments, texts, numbers and words, and none of them inside another', () =
   ]);
 });
 
+test('a sentence among the code does not turn what follows inside out', () => {
+  expect(painted('a.tsx', "<p>Don't</p>;\nconst a = 'b';")).toEqual([
+    'tag:p',
+    'type:Don',
+    'tag:p',
+    'keyword:const',
+    "string:'b'",
+  ]);
+  expect(painted('a.sh', "cat <<end\nit doesn't.\nend\nexit 0 # 'a'")).toEqual([
+    'keyword:exit',
+    'number:0',
+    "comment:# 'a'",
+  ]);
+  expect(painted('a.sh', "echo 'a\nb' $'c'")).toEqual([
+    'keyword:echo',
+    "string:'a",
+    "string:b'",
+    "string:$'c'",
+  ]);
+  expect(painted('a.yml', "about: It isn't on, no\nhow: 'on'")).toEqual([
+    'key:about',
+    'key:how',
+    "string:'on'",
+  ]);
+});
+
+test('a value of settings is a word of theirs only as a whole', () => {
+  expect(painted('a.yml', 'a: true\nb: [no, Off] # c\n- yes\nd: turn it on')).toEqual([
+    'key:a',
+    'keyword:true',
+    'key:b',
+    'keyword:no',
+    'keyword:Off',
+    'comment:# c',
+    'keyword:yes',
+    'key:d',
+  ]);
+  expect(painted('a.toml', 'a = false\n[b]')).toEqual(['key:a', 'keyword:false', 'type:[b]']);
+});
+
+test('an address in a stylesheet is no comment', () => {
+  expect(painted('a.css', 'a { b: url(https://c/d); } // e\n/* f */')).toEqual([
+    'key:b',
+    'call:url',
+    'comment:// e',
+    'comment:/* f */',
+  ]);
+});
+
+test('a raw text of C++ goes on over its lines, and what is in it is no code', () => {
+  expect(painted('a.cpp', 'auto a = R"sql(select "b"\n// c)sql"; int d;')).toEqual([
+    'keyword:auto',
+    'string:R"sql(select "b"',
+    'string:// c)sql"',
+    'keyword:int',
+  ]);
+  expect(painted('a.cc', 'f(R"(")", 1)')).toEqual(['call:f', 'string:R"(")"', 'number:1']);
+});
+
+test('each of the languages people write here has its words', () => {
+  const words = (name: string, text: string): readonly string[] =>
+    painted(name, text).flatMap((each) => /^keyword:(.*)/.exec(each)?.[1] ?? []);
+  expect(words('a.go', 'func f(a uint8) error { return nil }')).toEqual([
+    'func',
+    'uint8',
+    'error',
+    'return',
+    'nil',
+  ]);
+  expect(words('a.rs', 'pub fn f(a: u16) -> f64')).toEqual(['pub', 'fn', 'u16', 'f64']);
+  expect(words('a.rb', 'def f; end # end')).toEqual(['def', 'end']);
+  expect(words('a.sql', 'BEGIN; select 1; Commit;')).toEqual(['BEGIN', 'select', 'Commit']);
+  expect(words('Dockerfile', 'FROM a AS b\nRUN from')).toEqual(['FROM', 'AS', 'RUN']);
+  expect(words('a.json', '{ "true": null }')).toEqual(['null']);
+  expect(languageIn('.prettierrc', '{}')).toBe('json');
+  expect(languageIn('.clang-tidy', '')).toBe('settings');
+});
+
 test('code in Markdown has the colours of its language', () => {
   expect(painted('README.md', '# Shop\n\n```ts\nconst a = 1;\n```\n\nand `this`')).toEqual([
     'heading:# Shop',
@@ -132,6 +210,60 @@ test('a fence ends with its own mark, or never; what looks like one is text', ()
     'comment:```ts',
     'keyword:const',
   ]);
+});
+
+test('typed into, a text is painted as if all of it were new, whatever was opened or closed', () => {
+  const pieces = [
+    '/*',
+    '*/',
+    '`',
+    '"',
+    "'",
+    '\n',
+    '\n\n',
+    '```ts\n',
+    '~~~\n',
+    '#',
+    '//',
+    '<!--',
+    '-->',
+  ];
+  const more = [...pieces, "'''", '"""', 'a', ' ', '\\', '{', ': ', `\n${'x'.repeat(2100)}`, '🚀'];
+  let seed = 1;
+  /** Always the same ones, in no order anybody would think of. */
+  const some = (most: number): number => {
+    seed = (seed * 48_271) % 2_147_483_647;
+    return seed % most;
+  };
+  for (const name of ['a.ts', 'a.md', 'a.py', 'a.html', 'a.yml', 'a.sh', 'a.cpp', 'a.unknown']) {
+    const language = languageIn(name, '');
+    let text = Array.from({ length: 30 }, () => more[some(more.length)]).join('');
+    let now = repaint(text, language);
+    for (let n = 0; n < 150; n += 1) {
+      const at = some(text.length + 1);
+      const put = some(4) === 0 ? '' : more[some(more.length)];
+      text = text.slice(0, at) + put + text.slice(at + some(some(3) === 0 ? 30 : 2));
+      now = repaint(text, language, now);
+      expect(now).toEqual(repaint(text, language));
+    }
+  }
+});
+
+test('a key press looks at no more than it has to', () => {
+  const text = 'const a = 1;\n'.repeat(3000);
+  const before = repaint(text, 'script');
+  const now = repaint(`${text.slice(0, 13_000)}x${text.slice(13_000)}`, 'script', before);
+  const others = now.lines.filter((line, n) => line !== before.lines[n]);
+  expect(others).toEqual([
+    [
+      [undefined, 'xconst a = '],
+      ['number', '1'],
+      [undefined, ';'],
+    ],
+  ]);
+  expect(repaint(text, 'script', before)).toBe(before);
+  // In another language nothing of it is of use.
+  expect(repaint(text, 'python', before).name).toBe('python');
 });
 
 test('a line made for a machine is left as it is', () => {

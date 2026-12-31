@@ -1,0 +1,38 @@
+{
+  "back": "Back to the text",
+  "before": "Before",
+  "changed": "This file changed on the server since you started typing.",
+  "changes": "Changes",
+  "count": "{added} lines added, {removed} removed",
+  "difference": "Show the difference",
+  "find": {
+    "at": "{at} of {all}",
+    "before": "Previous match",
+    "case": "Match case",
+    "label": "Find in this file",
+    "many": "{at} of {all}+",
+    "next": "Next match",
+    "none": "Not found"
+  },
+  "gone": "Deleted",
+  "keepMine": "Keep my text",
+  "keys": "Tab indents the line. To leave the editor press Escape, then Tab.",
+  "mark": {
+    "added": "New at line {line}",
+    "changed": "Changed at line {line}",
+    "removed": "Removed above line {line}"
+  },
+  "marks": "Changes since the last commit",
+  "mine": "{name}: your text compared with the server",
+  "noneBefore": "Nothing was here before",
+  "restore": "Bring it back",
+  "revert": "Roll back",
+  "revertAgain": "The file changed in the meantime, so nothing was rolled back. If you roll back now, what is there now is lost, too.",
+  "revertAll": "Roll back all",
+  "revertTitle": "Roll back {name}?",
+  "revertWords": "The file goes back to the last commit. All changes since then are lost.",
+  "strip": "Go to a change",
+  "text": "Text",
+  "tooLarge": "This text is too large to save here: at most {most} KB.",
+  "tooLargeFix": "It stays in the editor. Make it shorter, or write the file in a terminal."
+}

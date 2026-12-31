@@ -1,0 +1,90 @@
+@use '../../../../shared/tokens' as t;
+
+.ways {
+  flex: 1;
+  min-inline-size: 0;
+  display: flex;
+  gap: t.space(1);
+}
+
+.way {
+  @include t.type(small);
+  @include t.focus-ring($offset: t.rem(-2px));
+
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: t.space(1);
+  min-block-size: t.rem(28px);
+  padding-inline: t.space(2);
+  border: 0;
+  border-radius: t.radius(md);
+  background: none;
+  color: t.role('fg-muted');
+  font-family: inherit;
+  cursor: pointer;
+
+  svg {
+    inline-size: t.rem(15px);
+    block-size: t.rem(15px);
+  }
+
+  &:hover {
+    color: t.role('fg-strong');
+  }
+
+  &[aria-selected='true'] {
+    background: t.role('fg', 0.1);
+    color: t.role('fg-strong');
+    font-weight: t.weight(medium);
+  }
+
+  @media (pointer: coarse) {
+    flex: 1;
+    justify-content: center;
+    min-block-size: t.touch(target);
+  }
+}
+
+// In a narrow side the one that is chosen says its name, the others by their sign alone.
+@container (max-width: 16.5rem) {
+  .way:not([aria-selected='true']) .word {
+    @include t.visually-hidden;
+  }
+}
+
+.count {
+  @include t.type(micro);
+  @include t.figures;
+
+  color: t.role('chart-1');
+}
+
+.scroll {
+  flex: 1;
+  min-block-size: 0;
+  padding: 0 t.space(2) t.space(3);
+  overflow: auto;
+
+  // Only until its first row is there to take the keys.
+  &:focus-visible {
+    outline: none;
+    box-shadow: inset 0 t.stroke(thick) 0 t.role('focus');
+  }
+}
+
+.repo + .repo {
+  margin-block-start: t.space(4);
+  padding-block-start: t.space(3);
+  border-block-start: t.stroke(hairline) solid t.role('line', 0.65);
+}
+
+.name {
+  @include t.type(small);
+  @include t.truncate;
+
+  margin: 0;
+  padding-inline: t.space(1);
+  color: t.role('fg-strong');
+  font-weight: t.weight(semibold);
+}

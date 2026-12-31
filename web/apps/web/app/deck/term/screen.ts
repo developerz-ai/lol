@@ -28,7 +28,7 @@ export interface ScreenHost {
   readonly mac: boolean;
   /** A finger is what points here. */
   readonly hand: boolean;
-  readonly theme: () => ITheme;
+  readonly theme: ITheme;
   readonly font: string;
   readonly copy: (text: string) => void;
   /** Whatever a program called a link: it may be no web page. */
@@ -56,7 +56,6 @@ export interface Screen extends Paper {
   fit(font: number | null): void;
   /** Only one that is seen draws with the graphics card: a page may not have many. */
   show(on: boolean): void;
-  restyle(): void;
   focus(): void;
   press(key: BarKey, ctrl: boolean): void;
   type(text: string): void;
@@ -118,7 +117,7 @@ export const openScreen = (options: ScreenOptions): Screen => {
     linkHandler: { activate: (_event, link) => follow(link) },
     minimumContrastRatio: CONTRAST,
     scrollback: SCROLLBACK,
-    theme: host.theme(),
+    theme: host.theme,
   });
   const fitting = new xterm.FitAddon();
   terminal.loadAddon(fitting);
@@ -383,9 +382,6 @@ export const openScreen = (options: ScreenOptions): Screen => {
       onSize(told);
     },
     show,
-    restyle: () => {
-      terminal.options.theme = host.theme();
-    },
     focus: () => terminal.focus(),
     press: (key, ctrl) =>
       terminal.input(barKey(key, ctrl, terminal.modes.applicationCursorKeysMode)),

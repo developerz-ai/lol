@@ -149,6 +149,14 @@
   @include t.machine;
 }
 
+.steps {
+  @include t.type(body);
+
+  margin: 0;
+  padding-inline-start: t.space(5);
+  color: t.role('fg');
+}
+
 // Compared by eye: never cut.
 .print {
   @include t.type(small);

@@ -1,3 +1,4 @@
+import { Database } from 'bun:sqlite';
 import { afterAll, expect, test } from 'bun:test';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -135,6 +136,26 @@ test('a backup is a store of its own, and never overwrites one', async () => {
   expect(restored.of('gh:1').key()).toEqual(key);
   restored.close();
   expect(command('backup', copy)).rejects.toThrow('exists');
+});
+
+test('before an update and after one that did not work: what is kept, and what counts then', async () => {
+  const { command, database } = make('update');
+  const store = Store.open(database, SECRET);
+  store.join(me, key, 1);
+  expect(await command('keep')).toEqual({ code: 0, out: '', err: '' });
+  store.close();
+  const newer = new Database(database);
+  newer.run('PRAGMA user_version = 99');
+  newer.close();
+  expect(command('members')).rejects.toThrow('newer relay');
+  expect((await command('back')).out).toBe('the data is as it was before the update');
+  expect((await command('members')).out).toContain('Ann');
+  expect((await command('back')).out).toBe('the data can stay as it is');
+  await command('keep');
+  expect(await Bun.file(`${database}.before`).exists()).toBe(true);
+  expect(await command('forget')).toEqual({ code: 0, out: '', err: '' });
+  expect(await Bun.file(`${database}.before`).exists()).toBe(false);
+  expect((await command('keep', 'x')).code).toBe(2);
 });
 
 test('join gives the link, or why there is none yet', async () => {

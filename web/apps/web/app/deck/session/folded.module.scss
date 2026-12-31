@@ -27,7 +27,12 @@
 }
 
 .sign {
-  padding-block-start: t.rem(3px);
-  font-size: t.rem(14px);
-  line-height: 0;
+  display: grid;
+  place-items: center;
+  inline-size: t.rem(14px);
+  block-size: t.rem(20px);
+
+  > svg {
+    font-size: t.rem(14px);
+  }
 }

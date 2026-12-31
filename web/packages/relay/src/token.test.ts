@@ -74,6 +74,37 @@ test('the keys are asked for once, and again for a new one, at most once a minut
   expect(hub.asked).toBe(2);
 });
 
+test('a hub that was away for a moment is asked again in a moment, and less often the longer it is', async () => {
+  const { clock, hub, why } = await make();
+  const token = await hub.token();
+  hub.down = true;
+  const began = clock.now;
+  expect(await why(token)).toContain('hub does not answer');
+  // Not at once: everybody who is there asks the relay again and again.
+  clock.now += 1_000;
+  expect(await why(token)).toContain('hub does not answer');
+  expect(hub.asked).toBe(1);
+  const asked = [0];
+  for (let last = 1; clock.now < began + 300_000; clock.now += 1_000) {
+    expect(await why(token)).toContain('hub does not answer');
+    if (hub.asked > last) asked.push((clock.now - began) / 1000);
+    last = hub.asked;
+  }
+  expect(asked).toEqual([0, 2, 6, 14, 30, 62, 122, 182, 242]);
+  hub.down = false;
+  clock.now = began + 302_000;
+  expect(await why(token)).toBe('accepted');
+  // From then on it is as before: the next one waits a moment, not a minute.
+  await hub.rotate();
+  hub.down = true;
+  clock.now += 60_000;
+  const next = await hub.token();
+  expect(await why(next)).toContain('hub does not answer');
+  hub.down = false;
+  clock.now += 2_000;
+  expect(await why(next)).toBe('accepted');
+});
+
 test('a hub that is down stops only who it does not know', async () => {
   const { clock, hub, why } = await make();
   expect(await why(await hub.token())).toBe('accepted');

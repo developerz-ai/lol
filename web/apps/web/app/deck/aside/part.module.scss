@@ -1,0 +1,88 @@
+@use '../../../shared/tokens' as t;
+
+.part {
+  @include t.type(small);
+
+  min-inline-size: 0;
+}
+
+// What it is and how many stays in sight while a long list goes by under it.
+.head {
+  position: sticky;
+  inset-block-start: 0;
+  z-index: t.z(raised);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: t.space(2);
+  min-block-size: t.rem(26px);
+  background: var(--ground, #{t.role('surface')});
+}
+
+.title {
+  @include t.type(small);
+
+  min-inline-size: 0;
+  margin: 0;
+}
+
+.name {
+  @include t.focus-ring($offset: 0);
+
+  display: flex;
+  align-items: center;
+  gap: t.space(1);
+  max-inline-size: 100%;
+  min-block-size: t.rem(26px);
+  padding: 0;
+  border: 0;
+  border-radius: t.radius(sm);
+  background: none;
+  color: t.role('fg-muted');
+  font: inherit;
+  font-weight: t.weight(medium);
+  text-align: start;
+  cursor: pointer;
+
+  @media (hover: hover) {
+    &:hover {
+      color: t.role('fg-strong');
+    }
+  }
+
+  @media (pointer: coarse) {
+    min-block-size: t.touch(target);
+  }
+}
+
+.words {
+  @include t.truncate;
+}
+
+.arrow {
+  @include t.on-kit {
+    font-size: t.rem(12px);
+    @include t.transition(transform);
+  }
+
+  &.open {
+    transform: rotate(90deg);
+  }
+}
+
+.count {
+  @include t.figures;
+
+  flex: none;
+  font-weight: t.weight(normal);
+}
+
+.note {
+  @include t.figures;
+
+  flex: none;
+  display: inline-flex;
+  align-items: baseline;
+  gap: t.space(2);
+  color: t.role('fg-muted');
+}

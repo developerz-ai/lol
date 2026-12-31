@@ -7,7 +7,10 @@ const KEY = `-----BEGIN OPENSSH ${HALF}-----\nAAAA\n-----END OPENSSH ${HALF}----
 
 const went: string[] = [];
 const hub = { refuses: true, calls: [] as string[] };
+const win = new EventTarget();
 const globals = {
+  addEventListener: win.addEventListener.bind(win),
+  removeEventListener: win.removeEventListener.bind(win),
   location: { hostname: 'lol.example.com', assign: (to: string) => void went.push(to) },
   fetch: async (input: RequestInfo | URL) => {
     hub.calls.push(String(input instanceof Request ? input.url : input));
@@ -251,13 +254,30 @@ describeStage(
       expect(main()).toContain('No provider yet.');
     });
 
-    test('this device: its colours are kept, and what it cannot do is said', async () => {
+    test('this device: what it cannot do is said, and what it is not offered is not', async () => {
       await go('look');
-      await it.press('Dark');
-      expect([...it.kept.values()]).toContain('dark');
-      await it.press('As the system');
-      expect([...it.kept.values()]).not.toContain('dark');
       expect(main()).toContain('This browser has no notifications for web pages.');
+      expect(main()).not.toContain('Install');
+      expect(main()).not.toContain('home screen');
+    });
+
+    test('lol is made an app when the browser has that to offer, by one press', async () => {
+      const asked: string[] = [];
+      const offer = Object.assign(new Event('beforeinstallprompt'), {
+        prompt: async () => void asked.push('install'),
+        userChoice: Promise.resolve({ outcome: 'accepted' }),
+      });
+      win.dispatchEvent(offer);
+      await it.settle();
+      expect(main()).toContain('Install lol as an app');
+      // Kept for whoever opens the settings later as well.
+      await go('account');
+      await go('look');
+      expect(asked).toEqual([]);
+      await it.press('Install');
+      expect(asked).toEqual(['install']);
+      await it.settle();
+      expect(main()).not.toContain('Install');
     });
 
     test('the account: who, out, and gone after a question', async () => {
@@ -355,4 +375,31 @@ describeStage(
     });
   },
   { globals },
+);
+
+describeStage(
+  'settings-device',
+  (it) => {
+    test('an iPhone has no such offer: the way there is told, in two steps', async () => {
+      await it.until(() => it.text('main').includes('Put lol on the home screen'));
+      expect(
+        it
+          .page()
+          .all('main ol li')
+          .map((step) => step.textContent),
+      ).toEqual(['Tap Share, in the bar of the browser.', 'Then tap Add to Home Screen.']);
+      expect(it.button('Install')).toBeUndefined();
+      // Why somebody would: notifications wait for it.
+      expect(it.text('main')).toContain('this works once lol is on the home screen');
+    });
+  },
+  {
+    globals: {
+      ...globals,
+      navigator: {
+        userAgent: 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X)',
+        platform: '',
+      },
+    },
+  },
 );

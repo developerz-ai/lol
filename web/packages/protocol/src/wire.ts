@@ -9,8 +9,10 @@ import type {
   FileList,
   FileNames,
   FilePart,
+  FoundLines,
   FoundPath,
   Me,
+  Pr,
   Problem,
   Provider,
   Reclaim,
@@ -163,6 +165,72 @@ export interface Calls {
     /** `path`: what was written, another file where that is a link; an older relay does not say. */
     out: { readonly stamp: string; readonly path?: string };
   };
+  /*
+   * An older relay knows none of the calls from here to `repo.pr`.
+   */
+  /**
+   * What the last commit has of a file, to be compared with what is there now: `null` where it has
+   * none of that name. Of one that was renamed `path` is the name it had. As `files.read` it is for
+   * text of up to `MAX_FILE_BYTES`.
+   */
+  'files.before': {
+    in: { readonly box: string; readonly path: string };
+    out: { readonly text: string | null };
+  };
+  /**
+   * A new file with nothing in it, or a new folder, and the folders on the way there. Refused with
+   * `exists` when that name is taken.
+   */
+  'files.make': {
+    in: { readonly box: string; readonly path: string; readonly kind: 'file' | 'dir' };
+    out: null;
+  };
+  /** Another name, another folder, or both; made as above, and refused with `exists` as well. */
+  'files.move': {
+    in: { readonly box: string; readonly from: string; readonly to: string };
+    out: null;
+  };
+  /**
+   * For good: a folder with all that is in it, of a link the link alone. Refused with `not_allowed`
+   * for what holds more than a person means: `/`, their home and what it is in, a repository, a disk;
+   * with `changed` when it is no longer of the `kind` that they were asked about.
+   */
+  'files.delete': {
+    in: { readonly box: string; readonly path: string; readonly kind: 'file' | 'dir' };
+    out: null;
+  };
+  /**
+   * As the last commit has it. What was changed in it since is lost, so it is only done to what the
+   * person has seen, and else refused with `changed`: `seen` is the `stamp` of its text, or the `at`
+   * that git's list had, or null for a file that is gone, in the folder and by git's own word.
+   */
+  'files.restore': {
+    in: { readonly box: string; readonly path: string; readonly seen: string | number | null };
+    out: null;
+  };
+  /**
+   * The lines under a folder that have `text`, of the files `files.names` tells of that are text. Up
+   * to `MOST_LINES`. Refused with `invalid` when it is to be a pattern and is none.
+   */
+  'files.search': {
+    in: {
+      readonly box: string;
+      readonly dir: string;
+      readonly text: string;
+      /** Capitals count. */
+      readonly isCase?: boolean | undefined;
+      /** Not inside of a longer word. */
+      readonly isWord?: boolean | undefined;
+      /** A regular expression, as ripgrep reads them. */
+      readonly isPattern?: boolean | undefined;
+    };
+    out: FoundLines;
+  };
+  /**
+   * The pull request of the branch that is checked out where this folder is, as `gh` on the server
+   * tells it: `null` when there is none, and also when `gh` cannot say. It asks GitHub each time.
+   */
+  'repo.pr': { in: { readonly box: string; readonly dir: string }; out: Pr | null };
   /** What could be freed. */
   'box.reclaim': { in: { readonly box: string }; out: readonly Reclaim[] };
   'box.clean': {
@@ -374,6 +442,8 @@ export const MOST_FIND_PATHS = 32;
 export const MOST_FIND_DIRS = 4;
 /** Of `files.names`. */
 export const MOST_NAMES = 50_000;
+/** Of `files.search`. */
+export const MOST_LINES = 1000;
 
 const TERM_HEAD = 4;
 

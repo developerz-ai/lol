@@ -1,0 +1,65 @@
+@use '../../../../shared/tokens' as t;
+
+// Where the pointer is, and inside of the window with all of it: how large it is follows from its
+// rows, so nothing has to be measured.
+.menu {
+  --row: #{t.space(8)};
+  --width: #{t.rem(232px)};
+  --height: calc(
+    var(--rows) * var(--row) + var(--lines) * (#{t.space(2)} + #{t.stroke(hairline)}) +
+      #{t.space(3)}
+  );
+
+  position: fixed;
+  inset: auto;
+  inset-block-start: max(#{t.space(2)}, min(var(--y), 100dvh - var(--height) - #{t.space(2)}));
+  // By the pointer, which knows no reading direction.
+  left: max(#{t.space(2)}, min(var(--x), 100vw - var(--width) - #{t.space(2)}));
+  inline-size: var(--width);
+  max-block-size: calc(100dvh - #{t.space(4)});
+  margin: 0;
+  padding: t.space(1);
+  overflow-y: auto;
+  border: t.stroke(hairline) solid t.role('line');
+  border-radius: t.radius(lg);
+  background: t.role('surface-raised');
+  color: t.role('fg');
+  box-shadow: t.shadow(lg);
+
+  @media (pointer: coarse) {
+    --row: #{t.touch(target)};
+  }
+}
+
+.group + .group {
+  margin-block-start: t.space(1);
+  padding-block-start: t.space(1);
+  border-block-start: t.stroke(hairline) solid t.role('line', 0.65);
+}
+
+.entry {
+  @include t.type(body);
+  @include t.focus-ring($offset: t.rem(-2px));
+
+  display: flex;
+  align-items: center;
+  inline-size: 100%;
+  min-block-size: var(--row);
+  padding-inline: t.space(3);
+  border: 0;
+  border-radius: t.radius(sm);
+  background: none;
+  color: inherit;
+  font-family: inherit;
+  text-align: start;
+  cursor: pointer;
+
+  &:focus {
+    background: t.role('fg', 0.08);
+    color: t.role('fg-strong');
+  }
+
+  &[data-danger] {
+    color: t.role('danger');
+  }
+}

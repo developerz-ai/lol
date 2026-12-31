@@ -1,7 +1,7 @@
 // What stands in a transcript and beside it, as a browser draws it.
 import { expect, test } from '@ultimat3/testing';
 import { describeStage } from '../../../test/stage';
-import { agent, at, call, result, words } from './sample';
+import { at, words } from './sample';
 
 const later = 1_766_660_000_000;
 const DAY = 24 * 3_600_000;
@@ -186,70 +186,4 @@ describeStage(
     });
   },
   { globals: { navigator: { clipboard } } },
-);
-
-describeStage(
-  'task-long',
-  (it) => {
-    test('with room for it the rail stands beside it, with what is done as one line', async () => {
-      const place = '[data-pane="agent"] > div';
-      await it.until(() => it.page().find(place) !== null);
-      const width = async (pixels: number): Promise<void> => {
-        it.page().resize(it.page().find(place) as never, { width: pixels });
-        await it.settle();
-      };
-      // A window as wide, and a terminal beside it: by the room there is, not by the window.
-      await width(600);
-      expect(it.page().find('main aside')).toBeNull();
-      await width(1000);
-      await it.until(() => it.text('main aside').includes('42 done'));
-      const rail = (): string => it.text('main aside');
-      expect(rail()).toContain('42 of 60');
-      expect(rail()).not.toContain('The cart keeps its price (part 1)');
-      await it.press('42 done');
-      expect(rail()).toContain('The cart keeps its price (part 1)');
-      await it.press('10 more');
-      expect(rail()).toContain('(part 4)');
-    });
-
-    test('many pull requests: the open ones, and the rest as one line', async () => {
-      const merged = [1, 2, 3, 4, 5].map((number) => ({
-        number,
-        title: `n${number}`,
-        state: 'merged',
-      }));
-      const open = { number: 9, state: 'open', url: 'javascript:alert(1)' };
-      const push = async (prs: readonly object[]): Promise<void> => {
-        it.stage().push('home/8', at([{ t: 'prs', prs: prs as never }], later));
-        await it.settle();
-      };
-      await push([...merged, { number: 6, state: 'closed' }, open]);
-      expect(it.text('main aside')).toContain('#9open');
-      expect(it.text('main aside')).toContain('6 merged or closed');
-      expect(it.text('main aside')).not.toContain('#1n1');
-      expect(
-        it
-          .page()
-          .all('main aside a')
-          .some((a) => a.getAttribute('href')?.startsWith('javascript')),
-      ).toBe(false);
-      await push([...merged, { number: 6, state: 'merged' }]);
-      await it.press('6 merged');
-      expect(it.text('main aside')).toContain('#1n1merged');
-    });
-
-    test('agents of a run stand there while they work', async () => {
-      it.stage().push(
-        'home/8',
-        at([agent('w7', 'start'), call('c', 'read', { path: 'a.ts' }, 'w7')], later),
-      );
-      await it.settle();
-      expect(it.text('main aside')).toContain('w7Reads a.ts');
-      it.stage().push('home/8', at([result('c', true, 'ok', 'w7'), agent('w7', 'done')], later));
-      await it.settle();
-      expect(it.text('main aside')).not.toContain('w7');
-    });
-  },
-  // The room is counted in letters, and the micro-DOM has no styles to ask.
-  { globals: { getComputedStyle: () => ({ fontSize: '16px' }) } },
 );

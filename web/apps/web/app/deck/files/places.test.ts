@@ -1,16 +1,7 @@
 import { afterAll, afterEach, expect, test } from 'bun:test';
-import {
-  between,
-  dropPlaces,
-  isUnder,
-  keepPlace,
-  lookedAt,
-  MOST_PLACES,
-  MOST_SEEN,
-  placeFor,
-  texts,
-  unfold,
-} from './places';
+import { freshPlace, MOST_SEEN, shown, unfold } from './moves';
+import { between, isUnder } from './paths';
+import { dropPlaces, keepPlace, MOST_PLACES, placeFor, texts } from './places';
 
 const own = Object.getOwnPropertyDescriptor(globalThis, 'sessionStorage');
 const tab = new Map<string, string>();
@@ -40,10 +31,8 @@ const at = (path: string, more: object = {}) =>
 
 test('each terminal has its own, by the folder it was in, and none begins with what is empty', () => {
   const fresh = placeFor('r/1', DIR, undefined);
-  expect(fresh).toEqual({
-    ...{ dir: DIR, seen: [], isOpen: false, unfolded: [], scroll: 0, typed: '' },
-  });
-  const left = { ...lookedAt(fresh, `${DIR}/src/a.ts`), scroll: 40, typed: 'a.t' };
+  expect(fresh).toEqual(freshPlace(DIR));
+  const left = { ...shown(fresh, `${DIR}/src/a.ts`), scroll: 40, typed: 'a.t' };
   keepPlace('r/1', DIR, left);
   expect(placeFor('r/1', DIR, undefined)).toEqual(left);
   expect(placeFor('r/2', DIR, undefined)).toEqual(fresh);
@@ -54,10 +43,32 @@ test('each terminal has its own, by the folder it was in, and none begins with w
   expect([...tab.values()].join('')).not.toContain('secret');
 });
 
+test('the tabs and the side come back, and an older page’s file gets a tab', () => {
+  const left = {
+    ...shown(shown(freshPlace(DIR), `${DIR}/a.ts`, { isKept: true }), `${DIR}/b.ts`),
+    side: 'search',
+  } as const;
+  keepPlace('r/1', DIR, left);
+  expect(placeFor('r/1', DIR, undefined)).toEqual(left);
+  const { tabs, side, ...old } = left;
+  tab.set('lol.files', JSON.stringify([[`r/1\n${DIR}`, old]]));
+  expect(placeFor('r/1', DIR, undefined)).toMatchObject({
+    tabs: [{ path: `${DIR}/b.ts`, isKept: false, isChange: false }],
+    side: 'tree',
+  });
+  // What nobody can read is left out.
+  tab.set(
+    'lol.files',
+    JSON.stringify([[`r/1\n${DIR}`, { ...old, isOpen: false, tabs: [3, {}], side: 'x' }]]),
+  );
+  expect(placeFor('r/1', DIR, undefined)).toMatchObject({ tabs: [], side: 'tree' });
+  // Its changes are asked for: they are what its tab shows.
+  const file = placeFor('r/2', DIR, at(`${DIR}/c.ts`, { isChange: true }));
+  expect(file.tabs).toEqual([{ path: `${DIR}/c.ts`, isKept: false, isChange: true }]);
+});
+
 test('what is asked for is shown over what was left, and the folders stay unfolded', () => {
-  const left = unfold(lookedAt(placeFor('r/1', DIR, undefined), `${DIR}/src/a.ts`), [
-    `${DIR}/docs`,
-  ]);
+  const left = unfold(shown(placeFor('r/1', DIR, undefined), `${DIR}/src/a.ts`), [`${DIR}/docs`]);
   keepPlace('r/1', DIR, left);
   const file = placeFor('r/1', DIR, at(`${DIR}/web/app/b.ts`));
   expect(file.seen.map(({ path }) => path)).toEqual([`${DIR}/web/app/b.ts`, `${DIR}/src/a.ts`]);
@@ -91,11 +102,8 @@ test('the last twenty places and files are kept, and none of a terminal that is 
   expect(placeFor('r/1', DIR, undefined).scroll).toBe(0);
   expect(placeFor('r/7', DIR, undefined).scroll).toBe(8);
   let many = place;
-  for (let n = 0; n < 30; n += 1) many = lookedAt(many, `${DIR}/${n}.ts`);
-  many = lookedAt(
-    { ...many, seen: many.seen.map((each) => ({ ...each, top: 9 })) },
-    `${DIR}/28.ts`,
-  );
+  for (let n = 0; n < 30; n += 1) many = shown(many, `${DIR}/${n}.ts`);
+  many = shown({ ...many, seen: many.seen.map((each) => ({ ...each, top: 9 })) }, `${DIR}/28.ts`);
   expect(many.seen).toHaveLength(MOST_SEEN);
   expect(many.seen[0]).toEqual({ path: `${DIR}/28.ts`, top: 9 });
 });
@@ -130,6 +138,18 @@ test('the way down to a file, also from the root of the server', () => {
     true,
     false,
   ]);
+});
+
+test('a text goes with its file to another name, and is forgotten with it', () => {
+  const text = { text: 'a', stamp: '', ends: null };
+  for (const path of ['/m/a/1', '/m/ab', '/m/a']) texts.keep('r/m', path, text);
+  texts.move('r/m', '/m/a', '/m/b');
+  const known = (...paths: readonly string[]) => paths.map((path) => texts.of('r/m', path)?.text);
+  expect(known('/m/a/1', '/m/a', '/m/b/1', '/m/b', '/m/ab')).toEqual([
+    ...[undefined, undefined, 'a', 'a', 'a'],
+  ]);
+  texts.move('r/m', '/m/b', undefined);
+  expect(known('/m/b/1', '/m/b', '/m/ab')).toEqual([undefined, undefined, 'a']);
 });
 
 test('only the last few texts stay in memory', () => {

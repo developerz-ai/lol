@@ -1,0 +1,159 @@
+@use '../../../../shared/tokens' as t;
+
+// Over the text, at its first line: what is in it is placed by the lines, and stays at the edge when
+// a long line is read to its end.
+.gutter {
+  position: sticky;
+  z-index: t.z(raised);
+  inset-inline-start: 0;
+  inline-size: 0;
+  block-size: 0;
+}
+
+.marks {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+// Blue is changed, green is new, as everywhere. A bar of 3 in a place of 12, which a hand can meet.
+.mark {
+  @include t.focus-ring($offset: t.rem(-2px));
+
+  position: absolute;
+  inset-block-start: calc(var(--at) * var(--line));
+  inset-inline-start: calc(var(--gutter) - #{t.space(3)} + #{t.rem(2px)});
+  inline-size: t.space(3);
+  block-size: calc(var(--of) * var(--line));
+  padding: 0;
+  border: 0;
+  background: linear-gradient(currentcolor 0 0) center / #{t.rem(3px)} 100% no-repeat;
+  color: t.role('chart-1');
+  font: inherit;
+  cursor: pointer;
+
+  &[data-kind='added'] {
+    color: t.role('chart-3');
+  }
+
+  &:hover,
+  &[aria-expanded='true'] {
+    background-size: t.rem(7px) 100%;
+  }
+
+  // Between two lines, where the ones that are gone were.
+  &[data-kind='removed'] {
+    inset-block-start: calc(var(--at) * var(--line) - 0.5em);
+    block-size: 1em;
+    background: none;
+    color: t.role('fg-muted');
+
+    &::before {
+      content: '';
+      position: absolute;
+      inset-block-start: calc(50% - #{t.rem(5px)});
+      inset-inline-start: t.rem(3px);
+      border: t.rem(5px) solid transparent;
+      border-inline-start-color: currentcolor;
+      border-inline-end-width: 0;
+    }
+
+    &:hover,
+    &[aria-expanded='true'] {
+      color: t.role('fg-strong');
+    }
+  }
+
+  @media (forced-colors: active) {
+    forced-color-adjust: none;
+  }
+
+  @media (pointer: coarse) {
+    inset-inline-start: 0;
+    inline-size: calc(var(--gutter) + #{t.space(1)});
+    min-block-size: var(--line);
+    background-position: right #{t.rem(5px)} center;
+
+    &[data-kind='removed']::before {
+      inset-inline: auto t.rem(4px);
+    }
+  }
+}
+
+.before {
+  @include t.focus-ring($offset: 0);
+
+  position: absolute;
+  inset-block-start: calc(var(--at) * var(--line) + #{t.rem(2px)});
+  inset-inline-start: calc(var(--gutter) + #{t.space(1)});
+  inline-size: min(#{t.rem(760px)}, var(--across) - var(--gutter) - #{t.space(8)});
+  border: t.stroke(hairline) solid t.role('line');
+  border-radius: t.radius(lg);
+  background: t.role('surface-raised');
+  color: t.role('fg');
+  box-shadow: t.shadow(lg);
+  overflow: hidden;
+}
+
+.head {
+  display: flex;
+  align-items: center;
+  gap: t.space(1);
+  padding: t.space(1) t.space(1) t.space(1) t.space(3);
+  font-family: var(--font-sans);
+}
+
+.title {
+  @include t.type(small);
+
+  flex: 1;
+  color: t.role('fg-muted');
+}
+
+.lines {
+  @include t.focus-ring($offset: t.rem(-2px));
+
+  max-block-size: calc(14 * var(--line));
+  margin: 0;
+  padding: t.space(1) t.space(3) t.space(2);
+  border-block-start: t.stroke(hairline) solid t.role('line', 0.65);
+  overflow: auto;
+  overscroll-behavior: contain;
+  font: inherit;
+  white-space: pre;
+}
+
+// As high as the lines are together, and no higher than what they are seen in.
+.strip {
+  flex: none;
+  align-self: flex-start;
+  position: relative;
+  box-sizing: border-box;
+  inline-size: t.space(3);
+  block-size: min(100%, calc(var(--total) * var(--line) + #{t.space(4)}));
+  padding: 0;
+  border: 0;
+  background: none;
+  font: inherit;
+  cursor: pointer;
+}
+
+.spot {
+  position: absolute;
+  inset-inline: t.rem(3px);
+  inset-block-start: min(var(--at), 100% - #{t.rem(3px)});
+  block-size: max(#{t.rem(3px)}, var(--of));
+  background: t.role('chart-1');
+
+  &[data-kind='added'] {
+    background: t.role('chart-3');
+  }
+
+  &[data-kind='removed'] {
+    background: t.role('fg-muted');
+  }
+
+  @media (forced-colors: active) {
+    forced-color-adjust: none;
+  }
+}

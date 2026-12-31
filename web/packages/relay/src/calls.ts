@@ -24,8 +24,6 @@ type Handlers = {
   ) => Output<C> | Promise<Output<C>>;
 };
 
-const MOST_FOLLOWS = 32;
-
 /** Holds what a stream says until its request is answered. */
 const gate = (place: Place): ((act: () => void) => void) => {
   let waiting: (() => void)[] | null = [];
@@ -95,6 +93,31 @@ export const calls: Handlers = {
   },
   'files.write': ({ member }, { box, path, text, stamp }) =>
     member.host(box).files.write(path, text, stamp),
+  'files.before': ({ member, page }, { box, path }) => {
+    const { files } = member.host(box);
+    return page.large(() => files.before(path));
+  },
+  'files.make': async ({ member }, { box, path, kind }) => {
+    await member.host(box).files.make(path, kind);
+    return null;
+  },
+  'files.move': async ({ member }, { box, from, to }) => {
+    await member.host(box).files.move(from, to);
+    return null;
+  },
+  'files.delete': async ({ member }, { box, path, kind }) => {
+    await member.host(box).files.delete(path, kind);
+    return null;
+  },
+  'files.restore': async ({ member }, { box, path, seen }) => {
+    await member.host(box).files.restore(path, seen);
+    return null;
+  },
+  'files.search': ({ member, page }, { box, dir, ...wanted }) => {
+    const { files } = member.host(box);
+    return page.large(() => files.search(dir, wanted));
+  },
+  'repo.pr': ({ member }, { box, dir }) => member.host(box).pr(dir),
   'box.reclaim': ({ member }, { box }) => member.host(box).reclaim(),
   'box.clean': ({ member }, { box, ids }) => member.host(box).clean(ids),
   'box.github': ({ member }, { box }) => member.host(box).github(),
@@ -110,9 +133,6 @@ export const calls: Handlers = {
   'session.open': async (place, { session, from }) => {
     const { member, page } = place;
     const host = member.hostOf(session);
-    if (page.follows.size >= MOST_FOLLOWS) {
-      throw refuse('too_many', `At most ${MOST_FOLLOWS} sessions open at once.`);
-    }
     const turn = page.turn(session);
     const run = gate(place);
     try {

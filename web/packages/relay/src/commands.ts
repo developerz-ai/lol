@@ -4,7 +4,7 @@ import { existsSync, readFileSync } from 'node:fs';
 import { type Config, databaseOf, type Env, readConfig } from './config';
 import type { Said } from './console';
 import type { Fetch } from './providers/models';
-import { backup, type Listed, NOT_YET, Store } from './store/store';
+import { backup, forgetKept, goBack, keep, type Listed, NOT_YET, Store } from './store/store';
 
 export interface CommandParts {
   readonly env: Env;
@@ -29,6 +29,10 @@ relay setup <gh:id>      set a member up, or bring them up to date, from JSON on
                          "providers": [{"kind": "openrouter", "name": "…", "url": "…", "key": "…"}],
                          "boxes": [{"host": "…", "user": "…", "port": 22, "name": "…"}]}
 relay backup <file>      a whole copy of the data, while it runs
+relay keep               what relay.sh does before an update: a copy of the data beside it
+relay back               after one that did not work, with no relay running: that copy counts
+                         again, where the relay from before cannot read the data any more
+relay forget             after one that works: that copy goes
 relay health             0 when it answers`;
 
 const withStore = <T>(config: Config, act: (store: Store) => T): T => {
@@ -143,6 +147,19 @@ export const runCommand = async (
         return setup(parts, value ?? '');
       case 'backup':
         backup(databaseOf(readConfig(parts.env)), value ?? '');
+        return 0;
+      case 'keep':
+        keep(databaseOf(readConfig(parts.env)));
+        return 0;
+      case 'back':
+        parts.out(
+          goBack(databaseOf(readConfig(parts.env)))
+            ? 'the data is as it was before the update'
+            : 'the data can stay as it is',
+        );
+        return 0;
+      case 'forget':
+        forgetKept(databaseOf(readConfig(parts.env)));
         return 0;
       case 'health':
         return health(parts);

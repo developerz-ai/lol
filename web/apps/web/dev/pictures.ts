@@ -95,17 +95,17 @@ export const icons = (): readonly Drawing[] => [
 
 export const card = async (): Promise<Drawing> => {
   const t = useT();
-  const phone = await Bun.file(join(ASSETS, 'deck-phone-dark.webp')).bytes();
+  const phone = await Bun.file(join(ASSETS, 'deck-phone.webp')).bytes();
   return {
     file: join(ASSETS, 'og.png'),
     width: 1200,
     height: 630,
     html: page(
-      'body{position:relative;height:630px;background:#131317;color:#fafafc;font-family:Inter,Roboto,sans-serif}' +
+      'body{position:relative;height:630px;background:#0e0f12;color:#f1f3f7;font-family:Inter,Roboto,sans-serif}' +
         'svg{position:absolute;left:80px;top:80px;height:132px}' +
         'h1{position:absolute;left:80px;bottom:72px;width:650px;font-size:64px;line-height:1.1;letter-spacing:-.03em;font-weight:700}' +
         'span{display:block;text-wrap:balance}' +
-        'img{position:absolute;left:780px;top:80px;width:340px;border:1px solid #42424d;border-radius:28px}',
+        'img{position:absolute;left:780px;top:80px;width:340px;border:1px solid #383b46;border-radius:28px}',
       `${logo(ON_DARK)}<h1><span>${t('hub.home.headline')}</span><span>${t('hub.home.headlineYou')}</span></h1><img src="data:image/webp;base64,${phone.toBase64()}" alt="">`,
     ),
   };

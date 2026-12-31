@@ -55,29 +55,12 @@ A task's page shows what lol says and does, its questions as buttons, and at the
 
 **Yellow means it needs you**: a question, a finished task you have not looked at, or something only you can fix. Nothing else is yellow.
 
-**The sidebar** has what waits for you on top, then every server by name, with its address under that and what is on it. Each row has two lines: what the task was asked to do or the program that runs in the terminal, and under it the folder. What is bold is at work or waits for you; grey is a terminal at its prompt. Each online server has two buttons: the terminal opens a shell there, and **+** opens the new lol task dialog. Terminals that stand side by side are held together by a line. The cross on a terminal's row closes it, also from another page. Home and End jump to the ends of the list. The arrow folds a server, and the button beside **Switch** folds the sidebar. The numbered links take you to the servers in the same order; hover for their names.
+**The sidebar** has what waits for you on top, then every server by name, with its address beside it and what is on it. Each row has two lines: what the task was asked to do or the program that runs in the terminal, and under it the folder. What is bold is at work or waits for you; grey is a terminal at its prompt. Point at an online server for its two buttons: the terminal opens a shell there, and **+** opens the new lol task dialog. Terminals that stand side by side are held together by a line. The cross on a terminal's row closes it, also from another page. Home and End jump to the ends of the list. The arrow folds a server, and the button beside **Switch** folds the sidebar. The numbered links take you to the servers in the same order; hover for their names.
 
 ## Terminals, side by side
 **Terminal** at the top of the sidebar opens a shell on the server you are looking at, in the same folder. Use the arrow beside **Terminal** to pick another server without leaving your work. Split a terminal to the right or down, drag the line between the two, and give each its own work: `htop` in one, the logs in the other.
 
 On top stands how the server does: cpu, with the processor it has, memory and disk, in percent and in GB. Memory or a disk over 85 % is red. Press the red disk to have lol clean up: it opens a new task with the request written, and lol asks before it deletes anything.
-
-**Files**: the folder button beside the tabs, or `Alt+Shift+F`, opens the folder you are in over the page, as a tree. Colours are git's: blue is changed since the last commit, green is new, what is gone is struck through, and a folder has the colour of what is in it. Pick a file to read it, with line numbers and coloured code. **Edit** lets you change a little and save with `Ctrl+S`. If an agent has written the file meanwhile, nothing is overwritten and you are told. Esc takes you back to the terminal, and what you typed and did not save is still there when you open the file again.
-
-Pictures, PDFs, Word files, 3D models, video and sound open in the window, and so do:
-
-| A file | shows |
-|---|---|
-| `.csv` `.tsv` `.xlsx` `.ods` | rows and columns; sheets are tabs. Press a cell to read and copy all of it |
-| `.parquet` | the first rows, and under **Columns** each column with its type, how it is packed and how many rows the file has. A column of lists or maps, or one packed in a way the browser does not know, zstd for example, is named instead of shown |
-| `.db` `.sqlite` | the tables of a SQLite database, also the rows that stand only in its `-wal` file. When more than 16 MB were written there since SQLite last emptied it, be it one row again and again, none of it is read: the page then shows the older rows, and says so. Nothing is written |
-| `.zip` `.jar` `.whl` `.tar` `.tgz` `.gz` | the files in it; press one to look inside |
-| `.ipynb` | the notebook with its outputs. Nothing in it is run |
-| `.ttf` `.otf` `.woff` `.woff2` | the font, with a field for your own words |
-
-A very large file shows its first part and says so. **Rendered | Source** switches a file that is text as well: Markdown, SVG, CSV, a notebook. A file that is not shown as plain text can be downloaded, up to 512 MB.
-
-**Go to file**, or `Alt+Shift+O`, finds a file by part of its name; `name:42` goes to the line. The window comes back as you left it, for each terminal.
 
 The keyboard button beside the tabs shows shortcuts. Every terminal has a cross, on its tab and on its row in the sidebar; the middle mouse button on a tab does the same. The one in the task header closes the whole task. A tmux session that was not started from here, by VS Code for one, can be closed too: that always asks, as somebody may still use it.
 
@@ -98,11 +81,46 @@ Going to a terminal on another server and back is at once: the last six you left
 | an arrow | go to the terminal on that side |
 | +, - | larger, smaller |
 | X | close |
-| B | fold the sidebar |
+| B | fold the left sidebar |
+| G | hide or show the right one |
 | F | the files of this folder |
 | O | go to a file by its name |
 
 These work inside a terminal too, as do `Ctrl+K` (`Cmd+K` on a Mac) to find a task or a server and `Alt+1` to `Alt+9` for the first nine; nearly every other key is the shell's. Outside of one, `?` shows all keys. The layout is there again after a reload, in the same browser only.
+
+## See what changed
+**On the right** stands the repository you are in, beside every task and terminal: its branch, how many commits it is ahead of or behind the one it follows (`↑2 ↓1`), the branch's pull request with its checks, and every file that differs from the last commit. Blue is changed, green is new, struck through is gone; `+12 −3` counts the lines. It is up to date within seconds, so you see an agent's edits as they come. For a task its to-do list, agents, server and cost are below.
+
+Press a file to see its changes. The button at the right end of the page's head, or `Alt+Shift+G`, hides the sidebar and brings it back. Drag the edge of either sidebar to make it as wide as you like; press the edge twice to put it back. On a small window the same button opens it over the page.
+
+**Files**, or `Alt+Shift+F`, opens the folder you are in over the page. On the left are three lists: the files, the changes, and a search. Files you open are tabs; one you only look at gives its tab to the next, and pressing it twice keeps it.
+
+| To | Do |
+|---|---|
+| read a file | press it. It is read again when an agent writes it |
+| see what changed in it | **Changes** over the text, or a bar beside the line numbers: green is added, blue is changed, a wedge is where lines were removed. Press a bar for the old lines, and **Roll back** to have them again |
+| go through all changes | `F7`, and `Shift+F7` to go back; after the last one in a file comes the next file |
+| change a file | **Edit**, or `E`, then `Ctrl+S`. If an agent has written the file meanwhile, nothing is overwritten and you are told. What you typed and did not save is still there when you open the file again |
+| find a file | `Ctrl+P`, or `Alt+Shift+O` from a terminal, and a part of its name; `name:42` goes to the line |
+| find a word | `Ctrl+F` in this file, `Ctrl+Shift+F` in all of them |
+| make a file or folder | the buttons over the tree, or the menu of a row. `docs/notes/today.md` makes the folders too |
+| rename or move | `F2`, or drag it onto a folder |
+| delete | `Delete`. It asks, as it is for good: only what the last commit has can be brought back |
+
+The menu of a row (right mouse button, or the three dots) also copies its path, opens a terminal there, and starts a task about it.
+
+Pictures, PDFs, Word files, 3D models, video and sound open in the window, and so do:
+
+| A file | shows |
+|---|---|
+| `.csv` `.tsv` `.xlsx` `.ods` | rows and columns; sheets are tabs. Press a cell to read and copy all of it |
+| `.parquet` | the first rows, and under **Columns** each column with its type, how it is packed and how many rows the file has. A column of lists or maps, or one packed in a way the browser does not know, zstd for example, is named instead of shown |
+| `.db` `.sqlite` | the tables of a SQLite database, also the rows that stand only in its `-wal` file. When more than 16 MB were written there since SQLite last emptied it, be it one row again and again, none of it is read: the page then shows the older rows, and says so. Nothing is written |
+| `.zip` `.jar` `.whl` `.tar` `.tgz` `.gz` | the files in it; press one to look inside |
+| `.ipynb` | the notebook with its outputs. Nothing in it is run |
+| `.ttf` `.otf` `.woff` `.woff2` | the font, with a field for your own words |
+
+A very large file shows its first part and says so. **Rendered | Source** switches a file that is text as well: Markdown, SVG, CSV, a notebook. A file that is not shown as plain text can be downloaded, up to 512 MB.
 
 ## On the phone
 **Switch** at the bottom opens the same list as the sidebar, with the one you are looking at marked: tap a row to go there. On the page of a task or a terminal, tap its name at the top. A yellow number beside the name says how many others wait for you. The field on top of the list searches tasks, servers and folders. Terminals that stand side by side are tabs.
@@ -130,7 +148,7 @@ docker exec lol-relay relay join   # the link
 Your ingress must pass WebSockets on. Every setting, and what a Kubernetes deployment needs, is in [the relay's README](../../web/packages/relay/README.md).
 
 ## Update and remove
-- **Update the relay**: run the same `curl` line again. Your data and the password stay.
+- **Update the relay**: run the same `curl` line again. Your data and the password stay. If the new one does not work here, the one from before comes back by itself and the script says why.
 - **See the link again**: `docker exec lol-relay relay join`. Who is in: `docker exec lol-relay relay members`.
 - **A connection is bad**: `docker logs lol-relay` has a line each time a server is lost, with the reason and how long it had been there, when it is back, and when a page lost its connection.
 - **Take somebody out**: `docker exec lol-relay relay remove <github login>`, or the `gh:…` that `relay members` shows when two have the same login. Their keys and servers go from the relay at once. Change the password too, or the old link lets them back in: `curl -fsSL https://lol.developerz.ai/relay.sh | RELAY_PASSWORD=<new> sh`.

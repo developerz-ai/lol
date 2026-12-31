@@ -7,6 +7,7 @@
   "exports": {
     ".": "./src/index.ts",
     "./deck": "./src/deck.ts",
+    "./files": "./src/files.ts",
     "./look": "./src/look.ts"
   },
   "scripts": {

@@ -37,8 +37,12 @@ const HASH = String.raw`(?<![^\s;])#[^\n]*`;
 const DASHES = String.raw`--[^\n]*`;
 const DOUBLE = String.raw`"(?:\\[\s\S]|[^"\\\n])*"?`;
 const SINGLE = String.raw`'(?:\\[\s\S]|[^'\\\n])*'?`;
+/** `R"sql(…)sql"`, over as many lines as it likes. */
+const RAW = String.raw`(?:u8|[uUL])?R"\w{0,16}\([\s\S]*?(?:\)\w{0,16}"|$(?![\s\S]))`;
 const BACKTICK = '`(?:\\\\[\\s\\S]|[^`\\\\])*`?';
 const QUOTES = `${DOUBLE}|${SINGLE}`;
+/** Where there are sentences, too: the `'` in `don't` begins no text. */
+const APART = String.raw`${DOUBLE}|(?<!\w)${SINGLE}`;
 /** `'a'` is a letter there, and a lone `'` something else. */
 const LETTER = String.raw`'(?:\\[^\n]{1,8}?|[^'\\\n])'`;
 const TRIPLE = String.raw`[a-zA-Z]{0,2}(?:"""[\s\S]*?(?:"""|$(?![\s\S]))|'''[\s\S]*?(?:'''|$(?![\s\S])))`;
@@ -58,7 +62,7 @@ const WORDS = {
 
 const SCRIPT: Language = {
   comment: SLASHES,
-  string: `${QUOTES}|${BACKTICK}`,
+  string: `${APART}|${BACKTICK}`,
   extra: [
     // After what a value stands behind, else it is a division.
     [
@@ -87,7 +91,8 @@ const MARKUP: Language = {
 };
 
 const STYLE: Language = {
-  comment: SLASHES,
+  // The two in an address without quotes are none: `url(https://…)`.
+  comment: `(?<!:)(?:${SLASHES})`,
   string: QUOTES,
   extra: [
     ['keyword', String.raw`@[\w-]+|![a-z]+`],
@@ -102,7 +107,7 @@ const STYLE: Language = {
 /** Settings: `key: value`, `key = value` and `[part]`. */
 const SETTINGS: Language = {
   comment: `${HASH}|${String.raw`(?<=^[ \t]*);[^\n]*`}`,
-  string: `${TRIPLE}|${QUOTES}`,
+  string: `${TRIPLE}|${APART}`,
   extra: [
     ['type', String.raw`(?<=^[ \t]*)\[{1,2}[^\]\n]*\]{0,2}(?=[ \t]*(?:#[^\n]*)?$)`],
     [
@@ -111,15 +116,20 @@ const SETTINGS: Language = {
     ],
     DOLLAR,
     ['tag', String.raw`(?<=[\s[,])[&*!][\w!.\/-]+`],
+    // As a whole value alone: in a sentence they are words like the others.
+    [
+      'keyword',
+      String.raw`(?<=(?:[:=[-]|\[[^\]\n]{0,200},)[ \t]*)(?:[Tt]rue|[Ff]alse|[Nn]ull|[Yy]es|[Nn]o|[Oo]n|[Oo]ff)(?=[ \t]*(?:[,\]}#]|$))`,
+    ],
   ],
   wordChars: '.\\/@-',
-  words: 'true false null yes no on off',
   plainNames: true,
 };
 
 const SHELL: Language = {
   comment: HASH,
-  string: String.raw`"(?:\\[\s\S]|[^"\\])*"?|\$?'[^']*'?`,
+  // In the text of a help page one `'` would turn all that is below it inside out.
+  string: String.raw`"(?:\\[\s\S]|[^"\\])*"?|(?<!\w)\$?'[^']*'?`,
   extra: [DOLLAR, ['key', String.raw`(?<=\s)--?[A-Za-z][\w-]*`]],
   wordChars: '-',
   words:
@@ -163,7 +173,7 @@ const LANGUAGES = {
     comment: SLASHES,
     string: `${DOUBLE}|${LETTER}|${BACKTICK}`,
     words:
-      'any bool break byte case chan const continue default defer else error fallthrough false float32 float64 for func go goto if import int int32 int64 interface iota map nil package range return rune select string struct switch true type uint uint32 uint64 var',
+      'any bool break byte case chan comparable const continue default defer else error fallthrough false float32 float64 for func go goto if import int int8 int16 int32 int64 interface iota map nil package range return rune select string struct switch true type uint uint8 uint16 uint32 uint64 uintptr var',
   },
   rust: {
     comment: SLASHES,
@@ -173,11 +183,11 @@ const LANGUAGES = {
       ['tag', String.raw`'[a-z_]\w*`],
     ],
     words:
-      'as async await bool break const continue crate dyn else enum extern false fn for i32 i64 if impl in let loop match mod move mut pub ref return self Self static str struct super trait true type u8 u32 u64 union unsafe use usize where while',
+      'as async await bool break const continue crate dyn else enum extern f32 f64 false fn for i8 i16 i32 i64 i128 if impl in isize let loop match mod move mut pub ref return self Self static str struct super trait true type u8 u16 u32 u64 u128 union unsafe use usize where while',
   },
   c: {
     comment: SLASHES,
-    string: `${DOUBLE}|${LETTER}`,
+    string: `${RAW}|${DOUBLE}|${LETTER}`,
     extra: [
       ['keyword', String.raw`(?<=^[ \t]*)#[ \t]*\w+`],
       ['string', String.raw`(?<=#[ \t]*include[ \t]*)<[^>\n]*>?`],
@@ -205,7 +215,7 @@ const LANGUAGES = {
     string: `${SINGLE}|${DOUBLE}`,
     anyCase: true,
     words:
-      'add all alter and as asc between bigint boolean by cascade case check column commit constraint create cross default delete desc distinct drop else end enum exists false foreign from full function grant group having if in index inner insert int integer into is join json jsonb key left like limit materialized not null numeric offset on or order outer over partition policy primary references returning returns right rollback schema select set table text then timestamp timestamptz transaction trigger true truncate type union unique update using uuid values varchar view when where with',
+      'add all alter and as asc begin between bigint boolean by bytea cascade case check column commit constraint create cross date default delete desc distinct drop else end enum exists false foreign from full function grant group having if in index inner insert int integer interval into is join json jsonb key left like limit materialized not null numeric offset on or order outer over partition policy primary references returning returns right rollback schema select set table text then timestamp timestamptz transaction trigger true truncate type union unique update using uuid values varchar view when where with',
   },
   lua: {
     comment: String.raw`--\[\[[\s\S]*?(?:\]\]|$(?![\s\S]))|--[^\n]*`,

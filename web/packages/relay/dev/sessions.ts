@@ -40,7 +40,7 @@ export abstract class ScriptedSessions {
     protected spec: BoxSpec,
     protected readonly events: BoxEvents,
     /** What every wait is multiplied with: 1 is real time, 0 is at once. */
-    private readonly pace: number,
+    protected readonly pace: number,
   ) {}
 
   /** Throws `offline` while nothing can be asked of the server. */

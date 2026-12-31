@@ -80,6 +80,15 @@ test('any part of it, byte for byte, fewer at the end and none after it', async 
   });
 });
 
+test('the stamp has a point in its numbers, whatever the language of the server has', async () => {
+  // As a stat with German around it, which the machine of the tests may not have.
+  await using at = await start(`printf one >a
+    printf '#!/bin/sh\\n[ "$LC_ALL" = C ] && exec /usr/bin/stat "$@"; /usr/bin/stat "$@" | tr . ,\\n' >bin/stat
+    chmod 755 bin/stat`);
+  const { stamp } = await at.read(`${at.home}/a`, { at: 0, length: 1 });
+  expect(stamp).toMatch(/^[\d.-]+$/);
+});
+
 test('of a link it is said where the file really is, once, whatever that is called', async () => {
   await using at = await start(`mkdir -p data app "$(printf 'od d\\n1')" && printf one >data/a.db
     ln -s ../data/a.db app/a.db && ln -s app/a.db twice && ln -s data folder

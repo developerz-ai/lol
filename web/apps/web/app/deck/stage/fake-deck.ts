@@ -6,6 +6,7 @@ import { byName } from '../store/by-name';
 import { relayError } from '../store/error';
 import type { Deck, DeckId, FollowSink, TermSink } from '../store/types';
 import { type Answer, type Answers, fakeRelays } from './relays';
+import { changedIn, pullIn } from './repo';
 import { type Change, type Scene, type SceneRelay, session } from './scene';
 
 /** What the deck asks beside the calls of the protocol. */
@@ -92,6 +93,8 @@ export const fakeDeck = (scene: Scene): Stage => {
       usedAt: now(),
     }),
     'provider.models': () => scene.models,
+    'files.changed': ({ box, dir }) => changedIn(scene.dirs[box] ?? [], dir, scene.now),
+    'repo.pr': ({ dir }) => pullIn(dir),
     'session.earlier': ({ session: id, before }) => {
       const from = Math.max(0, before - PAGE);
       return { from, events: (events.get(id) ?? []).slice(from, before) };

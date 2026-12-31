@@ -1,5 +1,6 @@
 // relay.db: who is a member, and through `MemberStore` what is theirs.
 import { Database } from 'bun:sqlite';
+import { existsSync, renameSync, rmSync } from 'node:fs';
 import type { Me, Millis } from '@web/protocol';
 import type { KeyPair } from '../box/port';
 import { type Seal, sealWith } from '../secret';
@@ -154,4 +155,44 @@ export const backup = (from: string, to: string): void => {
   } finally {
     db.close();
   }
+};
+
+const beforeOf = (path: string): string => `${path}.before`;
+
+/** Before an update: the data as the relay of now can read it. */
+export const keep = (path: string): void => {
+  forgetKept(path);
+  backup(path, beforeOf(path));
+};
+
+/** The update works, so nobody goes back any more; and what a member has who leaves is in no copy. */
+export const forgetKept = (path: string): void => rmSync(beforeOf(path), { force: true });
+
+/** How far its tables are; `null` when it cannot be read. */
+const stepOf = (path: string): number | null => {
+  try {
+    using db = new Database(path, { readonly: true, strict: true });
+    return (
+      db.query<{ user_version: number }, []>('PRAGMA user_version').get()?.user_version ?? null
+    );
+  } catch {
+    return null; // not there, or broken: the copy is what counts then
+  }
+};
+
+/**
+ * After an update that did not work, while no relay runs. The copy only counts where the relay from
+ * before cannot read what is there now: else what was written since stays. Whether it was needed.
+ */
+export const goBack = (path: string): boolean => {
+  const copy = beforeOf(path);
+  if (!existsSync(copy)) return false;
+  if (stepOf(path) === stepOf(copy)) {
+    forgetKept(path);
+    return false;
+  }
+  // What was written and not yet put into the file is of the new one: over the copy it would break it.
+  for (const rest of ['-wal', '-shm']) rmSync(path + rest, { force: true });
+  renameSync(copy, path);
+  return true;
 };

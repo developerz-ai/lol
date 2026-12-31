@@ -1,47 +1,13 @@
 import { afterAll, expect, setDefaultTimeout, test } from 'bun:test';
-import { mkdtemp, readdir, rm, stat } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+import { readdir, stat } from 'node:fs/promises';
 import { join } from 'node:path';
 import { MAX_FILE_BYTES } from '@web/protocol';
-import { problemIn } from '../problem';
-import { filesOf } from './files';
 import script from './scripts/files.sh' with { type: 'text' };
-import { testLine } from './testing/line';
-import { closeLeft, startSshd } from './testing/sshd';
+import { code, REPO, startFiles as start, startScript } from './testing/files';
+import { closeLeft } from './testing/sshd';
 
 setDefaultTimeout(120_000);
 afterAll(closeLeft);
-
-const start = async (script: string) => {
-  const sshd = await startSshd();
-  const box = testLine(sshd);
-  box.line.open();
-  await box.next();
-  await sshd.shell(script);
-  const home = (await sshd.shell('pwd')).trim();
-  return {
-    sshd,
-    home,
-    files: filesOf(box.line),
-    [Symbol.asyncDispose]: async () => {
-      box[Symbol.dispose]();
-      await sshd[Symbol.asyncDispose]();
-    },
-  };
-};
-
-const code = (work: Promise<unknown>): Promise<string | undefined> =>
-  work.then(
-    () => 'it worked',
-    (thrown: unknown) => problemIn(thrown)?.code,
-  );
-
-const REPO = `
-  git -c init.defaultBranch=main init -q shop && cd shop
-  git config user.email a@example.com && git config user.name a
-  mkdir -p src && printf 'one\\n' >src/a.ts && printf 'two\\n' >b.md && printf 'x' >old.txt
-  git add . && git commit -qm one
-`;
 
 test('a save is refused when somebody else has written the file meanwhile, an agent for one', async () => {
   await using at = await start(REPO);
@@ -113,69 +79,17 @@ test('a folder: folders first, by name as a person counts, whatever the names ar
   expect(await code(at.files.list(`${at.home}/x/file-2`))).toBe('not_found');
 });
 
-test('what git sees changed, from any folder of the repo, and nothing outside of one', async () => {
-  await using at = await start(`${REPO}
-    printf 'more\\n' >>src/a.ts && rm old.txt && mkdir -p new/deep && touch new/deep/c.ts
-    git mv b.md 'b 2.md' && mkdir -p ~/plain`);
-  const root = `${at.home}/shop`;
-  const { files: found, more } = await at.files.changed(`${root}/src`);
-  expect(more).toBe(false);
-  expect(found.map(({ name, state }) => `${state} ${name}`).toSorted()).toEqual([
-    'changed b 2.md',
-    'changed src/a.ts',
-    'gone old.txt',
-    'new new/deep/c.ts',
-  ]);
-  expect(found.find(({ state }) => state === 'gone')?.path).toBe(`${root}/old.txt`);
-  expect(await at.files.changed(`${at.home}/plain`)).toEqual({ files: [], more: false });
-});
-
-test('an agent at work there is not disturbed: git writes nothing for a look, its index either', async () => {
-  // Touched and as it was: a git that may, notes that in its index, and holds the lock for it.
-  await using at = await start(`${REPO} touch -d '1 hour ago' src/a.ts b.md old.txt`);
-  const index = () => at.sshd.shell('stat -c "%i %Y %Z" shop/.git/index');
-  const before = await index();
-  expect(await at.files.changed(`${at.home}/shop`)).toEqual({ files: [], more: false });
-  expect(await index()).toBe(before);
-});
-
-test('a merge that stopped, a file added and gone again, and a repo in the repo', async () => {
-  await using at = await start(`${REPO}
-    git checkout -qb other && printf 'theirs\\n' >src/a.ts && git rm -q b.md && git commit -qam two
-    git checkout -q main && printf 'ours\\n' >src/a.ts && printf 'ours\\n' >b.md && git commit -qam three
-    git merge -q other >/dev/null 2>&1
-    touch brief && git add brief && rm brief && git init -q inner`);
-  const { files: found } = await at.files.changed(`${at.home}/shop`);
-  expect(found.map(({ name, state }) => `${state} ${name}`).toSorted()).toEqual([
-    'changed b.md',
-    'changed src/a.ts',
-    'gone brief',
-  ]);
-});
-
 /** The script by itself, where another `cp` can stand in front of the real one. */
 const here = async (setup: string) => {
-  const dir = await mkdtemp(join(tmpdir(), 'lol-files-'));
-  const run = async (args: readonly string[], input = '') => {
-    const ran = Bun.spawn(['bash', '-c', script, 'files', ...args], {
-      cwd: dir,
-      env: { ...process.env, PATH: `${dir}/bin:${process.env.PATH}` },
-      stdin: new TextEncoder().encode(input),
-      stderr: 'pipe',
-    });
-    const out = await new Response(ran.stdout).text();
-    return { code: await ran.exited, out };
-  };
-  await Bun.$`cd ${dir} && mkdir bin && bash -c ${setup}`.quiet();
-  const stampOf = async (name: string): Promise<string> =>
-    (await run(['read', join(dir, name), '9999'])).out.split('\n')[0] ?? '';
+  const at = await startScript(script, setup);
   return {
-    dir,
-    run,
-    stampOf,
-    write: (name: string, text: string, stamp: string) =>
-      run(['write', join(dir, name), stamp, String(new TextEncoder().encode(text).length)], text),
-    [Symbol.asyncDispose]: () => rm(dir, { recursive: true, force: true }),
+    ...at,
+    stampOf: async (name: string): Promise<string> =>
+      (await at.run(['read', join(at.dir, name), '9999'])).out.split('\n')[0] ?? '',
+    write: (name: string, text: string, stamp: string) => {
+      const size = String(new TextEncoder().encode(text).length);
+      return at.run(['write', join(at.dir, name), stamp, size], text);
+    },
   };
 };
 
@@ -197,19 +111,6 @@ test('a list that is cut still says that the folder is a repository', async () =
   const { entries, more } = await at.files.list(`${at.home}/many`);
   expect([entries.length, more]).toEqual([2000, true]);
   expect(entries.filter(({ name }) => name === '.git')).toHaveLength(1);
-});
-
-test('of more than a thousand the first are told, and that there are more', async () => {
-  await using at = await start(`${REPO} seq -f 'n%g' 1100 | xargs touch`);
-  const { files, more } = await at.files.changed(`${at.home}/shop`);
-  expect([files.length, more]).toEqual([1000, true]);
-});
-
-test('a git that gives up is told as that, and never as a folder without changes', async () => {
-  await using at =
-    await here(`printf '#!/bin/sh\\ncase "$*" in *status*) exit 124; esac; pwd\\n' >bin/git
-    chmod 755 bin/git`);
-  expect((await at.run(['changed', at.dir])).code).toBe(1);
 });
 
 test('a file with two names stays one, and of two saves by both names one is refused', async () => {

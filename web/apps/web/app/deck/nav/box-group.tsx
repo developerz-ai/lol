@@ -11,7 +11,7 @@ import { useDeck } from '../store/context';
 import type { DeckId } from '../store/types';
 import { type Desk, readDesk } from '../term/desk';
 import { type Row, shellRows, taskRows, useDesks } from '../term/splits';
-import { FoldArrow, Folded } from './fold';
+import { FoldArrow, Folded, NoArrow } from './fold';
 import { useNav } from './nav';
 import { inView, useOpener } from './new-terminal';
 import { linkOf } from './place';
@@ -82,7 +82,7 @@ export function BoxGroup(props: { readonly id: DeckId }): JSX.Element {
   return (
     <div class={styles.group}>
       <div class={styles.box}>
-        <Show when={rows().length > 0} fallback={<span class={styles.unfolded} />}>
+        <Show when={rows().length > 0} fallback={<NoArrow />}>
           <FoldArrow id={props.id} controls={listId} />
         </Show>
         <a
@@ -99,8 +99,13 @@ export function BoxGroup(props: { readonly id: DeckId }): JSX.Element {
           title={hostBeside(box())}
           aria-current={here()}
         >
-          <span class={styles.first}>
-            <span class={styles.name}>{name()}</span>
+          <span class={styles.who}>
+            <span class={styles.called}>{name()}</span>{' '}
+            <Show when={hostBeside(box())}>
+              {(host) => <span class={styles.host}>{host()}</span>}
+            </Show>
+          </span>{' '}
+          <span class={styles.end}>
             <Show
               when={trouble()}
               fallback={
@@ -118,10 +123,7 @@ export function BoxGroup(props: { readonly id: DeckId }): JSX.Element {
             >
               {(says) => <span class={[styles.dim, styles.bad] as string[]}>{says()}</span>}
             </Show>
-          </span>{' '}
-          <Show when={hostBeside(box())}>
-            {(host) => <span class={styles.host}>{host()}</span>}
-          </Show>
+          </span>
         </a>
         <Show when={box()?.state === 'online'}>
           <span class={styles.tools}>

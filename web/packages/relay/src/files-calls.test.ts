@@ -1,4 +1,4 @@
-// What a page may ask about paths: bounded, and checked before a server hears of it.
+// What a page may ask about files: bounded, and checked before a server hears of it.
 import { expect, test } from 'bun:test';
 import { MOST_FIND_DIRS, MOST_FIND_PATHS } from '@web/protocol';
 import { makeWorld } from './testing/world';
@@ -34,4 +34,78 @@ test('too many paths at once, or one without an end, are refused and go nowhere'
   expect(await page.ask('files.find', { box: id, dirs: [], paths: many(MOST_FIND_PATHS) })).toEqual(
     many(MOST_FIND_PATHS).map(() => null),
   );
+});
+
+test('what is done to a file is done on the server that was named', async () => {
+  await using world = await makeWorld();
+  const page = await world.page();
+  const { id: box } = await page.ask('box.add', { host: '203.0.113.7', port: 22, user: 'root' });
+  const before = world.ssh.at(box).calls.length;
+  expect(await page.ask('files.before', { box, path: '/w/a' })).toEqual({ text: null });
+  expect(await page.ask('files.make', { box, path: '/w/a', kind: 'dir' })).toBeNull();
+  expect(await page.ask('files.move', { box, from: '/w/a', to: '/w/b' })).toBeNull();
+  expect(await page.ask('files.delete', { box, path: '/w/b', kind: 'dir' })).toBeNull();
+  const seen = ['0'.repeat(64), 1_800_000_000_123, null] as const;
+  for (const one of seen) {
+    expect(await page.ask('files.restore', { box, path: '/w/a', seen: one })).toBeNull();
+  }
+  expect(await page.ask('repo.pr', { box, dir: '/w' })).toBeNull();
+  expect(world.ssh.at(box).calls.slice(before)).toEqual([
+    ...['files.before "/w/a"', 'files.make "/w/a" "dir"', 'files.move "/w/a" "/w/b"'],
+    'files.delete "/w/b" "dir"',
+    ...seen.map((one) => `files.restore "/w/a" ${JSON.stringify(one)}`),
+    'pr "/w"',
+  ]);
+  // A page that does not say what it has seen is one of before, and nothing is done for it.
+  for (const wrong of [{}, { seen: 'x' }, { seen: -1 }, { seen: 0.5 }]) {
+    const refused = await page.refused('files.restore', { box, path: '/w/a', ...wrong });
+    expect(refused.code).toBe('invalid');
+  }
+  expect((await page.refused('files.delete', { box, path: '/w/b' })).code).toBe('invalid');
+  expect(world.ssh.at(box).calls).toHaveLength(before + 8);
+});
+
+test('one line of text is looked for, and what is none is told in plain words', async () => {
+  await using world = await makeWorld();
+  const page = await world.page();
+  const { id: box } = await page.ask('box.add', { host: '203.0.113.7', port: 22, user: 'root' });
+  const before = world.ssh.at(box).calls.length;
+  for (const text of ['', 'a\nb', 'a\rb', 'a\0b', 'a'.repeat(1001)]) {
+    expect(await page.refused('files.search', { box, dir: '/w', text })).toEqual({
+      code: 'invalid',
+      message: 'What is looked for is one line of text, up to 1000 characters.',
+    });
+  }
+  const { code } = await page.refused('files.make', { box, path: '/w/a', kind: 'pipe' });
+  expect(code).toBe('invalid');
+  expect(world.ssh.at(box).calls).toHaveLength(before);
+  const wanted = { text: ' a ', isCase: true, isWord: false, isPattern: true };
+  await page.ask('files.search', { box, dir: '/w', ...wanted });
+  expect(world.ssh.at(box).calls.at(-1)).toBe(`files.search "/w" ${JSON.stringify(wanted)}`);
+});
+
+test('a page that searches on and on has one search at a time, and the small still goes', async () => {
+  await using world = await makeWorld();
+  const page = await world.page();
+  const { id: box } = await page.ask('box.add', { host: '203.0.113.7', port: 22, user: 'root' });
+  const host = world.ssh.at(box);
+  const { promise, resolve } = Promise.withResolvers<void>();
+  let [running, most] = [0, 0];
+  host.search = async () => {
+    running += 1;
+    most = Math.max(most, running);
+    await promise;
+    running -= 1;
+    return { lines: [], more: false };
+  };
+  const all = Array.from({ length: 10 }, () =>
+    page.ask('files.search', { box, dir: '/w', text: 'a' }),
+  );
+  const last = page.ask('files.before', { box, path: '/w/a' });
+  await page.ask('files.changed', { box, dir: '/w' });
+  expect(host.calls.filter((call) => call.startsWith('files.search'))).toHaveLength(1);
+  resolve();
+  expect(await Promise.all(all)).toHaveLength(10);
+  await last;
+  expect(most).toBe(1);
 });

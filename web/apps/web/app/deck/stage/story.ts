@@ -3,7 +3,7 @@
 import type { LinkEvent, Measured, TodoItem } from '@web/protocol';
 import { agent, at, call, reply, result, say, words } from '../session/sample';
 
-const DIR = '/home/me/workspace/acme/shop';
+export const DIR = '/home/me/workspace/acme/shop';
 const SUBS = ['worker:src/orders', 'worker:src/ui'] as const;
 
 const todo = (done: number): readonly TodoItem[] =>

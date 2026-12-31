@@ -13,6 +13,8 @@ export const createNames = (deck: Pick<Deck, 'call'>, box: DeckId, dir: Accessor
   const [whys, setWhys] = createSignal<ReadonlyMap<string, Problem>>(new Map());
   /** Folders this window has asked for, and whether the answer has come. */
   const asked = new Map<string, boolean>();
+  /** How often files came or went: a list that was asked for before may be without them. */
+  let turn = 0;
   const list = createMemo(() => {
     came();
     return nameLists.of(box, dir());
@@ -23,9 +25,11 @@ export const createNames = (deck: Pick<Deck, 'call'>, box: DeckId, dir: Accessor
     // Names of other folders may have taken the place of these.
     if (hasCome === false || (hasCome && nameLists.of(box, from))) return;
     asked.set(from, false);
+    const begun = turn;
     deck.call(box, 'files.names', { box, dir: from }).then(
       ({ names, more }) => {
-        asked.set(from, true);
+        if (turn === begun) asked.set(from, true);
+        else asked.delete(from);
         nameLists.keep(box, from, { names: names.slice(0, MOST_NAMES), more });
         setCame((count) => count + 1);
       },
@@ -37,6 +41,11 @@ export const createNames = (deck: Pick<Deck, 'call'>, box: DeckId, dir: Accessor
   };
   return {
     read,
+    /** Files have come or gone: the next one who looks for one asks again. */
+    forget: (): void => {
+      turn += 1;
+      for (const [from, hasCome] of asked) if (hasCome) asked.delete(from);
+    },
     /** `undefined`: nobody knows them yet. */
     index: createMemo(() => {
       const known = list();

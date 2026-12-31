@@ -11,30 +11,56 @@
 }
 
 .window {
+  position: relative;
   flex: 1;
   min-block-size: 0;
   display: grid;
-  grid-template-columns: minmax(t.rem(220px), 28%) minmax(0, 1fr);
+  // As wide as somebody has made it, and never more than leaves the file its half.
+  grid-template-columns: min(var(--side), 50%) minmax(0, 1fr);
+  // For the list of names, which is wider than the side it begins in.
+  container-type: inline-size;
 
-  position: relative;
-
-  // On a phone one after the other: the list, then the file.
+  // On a phone one after the other: the way to a file, then the file.
   @include t.respond-down(md) {
     grid-template-columns: minmax(0, 1fr);
 
+    &:not([data-open]) > .main,
     &[data-open]:not([data-find]) > .side,
-    &[data-open][data-find] > :not(.side),
-    &:not([data-open]) > .pick {
+    &[data-open][data-find] > .main {
       display: none;
+    }
+  }
+
+  @include t.respond-to(md) {
+    &[data-hidden] {
+      grid-template-columns: minmax(0, 1fr);
+
+      // Only to find one by its name: the field alone, over the file.
+      > .side {
+        position: absolute;
+        z-index: t.z(dropdown);
+        inline-size: min(#{t.rem(400px)}, 100%);
+        background: none;
+        border: 0;
+
+        > :not(.find) {
+          display: none;
+        }
+      }
+
+      &:not([data-find]) > .side {
+        display: none;
+      }
     }
   }
 }
 
 .side {
+  position: relative;
   min-block-size: 0;
   display: flex;
   flex-direction: column;
-  border-inline-end: t.stroke(hairline) solid t.role('line');
+  border-inline-end: t.stroke(hairline) solid t.role('line', 0.65);
   background: t.role('surface');
 
   @include t.respond-down(md) {
@@ -42,16 +68,60 @@
   }
 }
 
-.tree {
-  @include t.custom-scrollbar;
-
-  flex: 1;
-  min-block-size: 0;
-  padding: 0 t.space(3) t.space(3);
-  overflow: auto;
+.ways {
+  flex: none;
+  display: flex;
+  align-items: center;
+  padding: 0 t.space(2) t.space(2);
+  container-type: inline-size;
 }
 
-// One field and one list under it, over the tree and the file: `.window` is what it is placed in.
+// Of what lies beside each other: on a phone nothing does.
+.hide,
+.edge {
+  display: contents;
+
+  @include t.respond-down(md) {
+    display: none;
+  }
+}
+
+.panel {
+  flex: 1;
+  min-block-size: 0;
+  display: flex;
+  flex-direction: column;
+  container-type: inline-size;
+}
+
+.main {
+  min-inline-size: 0;
+  min-block-size: 0;
+  display: flex;
+  flex-direction: column;
+  background: t.role('bg');
+}
+
+.strip {
+  flex: none;
+  display: flex;
+  align-items: center;
+  block-size: t.rem(36px);
+  border-block-end: t.stroke(hairline) solid t.role('line', 0.65);
+  background: t.role('surface');
+
+  @include t.respond-down(md) {
+    display: none;
+  }
+}
+
+.front {
+  flex: 1;
+  min-block-size: 0;
+  display: grid;
+}
+
+// One field and one list under it, over the side and the file: `.side` is what it is placed in.
 .find {
   --field: #{t.space(8)};
 
@@ -94,8 +164,8 @@
   z-index: t.z(dropdown);
   inset-block-start: var(--above);
   inset-inline-start: t.space(3);
-  inline-size: min(#{t.rem(640px)}, 100% - #{t.space(6)});
-  max-block-size: min(#{t.rem(420px)}, 100% - var(--above) - var(--covered, 0px) - #{t.space(2)});
+  inline-size: min(#{t.rem(640px)}, 100cqi - #{t.space(6)});
+  max-block-size: min(#{t.rem(420px)}, 80dvh - var(--above) - var(--covered, 0px));
   padding: t.space(1);
   overflow-y: auto;
   overscroll-behavior: contain;
@@ -105,36 +175,7 @@
   box-shadow: t.shadow(lg);
 }
 
-.group {
-  @include t.type(small);
-
-  margin: 0;
-  padding: t.space(1) t.space(2);
-  color: t.role('fg-muted');
-  font-weight: t.weight(semibold);
-}
-
-.where {
-  display: flex;
-  align-items: center;
-  gap: t.space(2);
-  padding: t.space(1) t.space(1) t.space(1) t.space(2);
-
-  .rows + & {
-    margin-block-start: t.space(3);
-    padding-block-start: t.space(3);
-    border-block-start: t.stroke(hairline) solid t.role('line');
-  }
-}
-
-.path {
-  @include t.machine;
-  @include t.truncate;
-
-  flex: 1;
-  min-inline-size: 0;
-}
-
+// The rows of what is in an archive (`look/archive/list.ts`); the tree has its own.
 .rows {
   margin: 0;
   padding: 0;
@@ -150,8 +191,6 @@
   gap: t.space(1);
   inline-size: 100%;
   min-block-size: t.rem(26px);
-  // One that is brought into sight has others around it.
-  scroll-margin-block: t.space(16);
   padding-inline: calc(#{t.space(2)} + var(--level, 0) * #{t.space(4)}) t.space(2);
   border: 0;
   border-radius: t.radius(md);
@@ -160,19 +199,13 @@
   text-align: start;
   cursor: pointer;
 
-  &:hover:not(:disabled) {
-    background: t.role('fg', 0.05);
-  }
-
-  &[aria-current] {
-    background: t.role('fg', 0.08);
-    color: t.role('fg-strong');
-    font-weight: t.weight(semibold);
-  }
-
   &:disabled {
     color: t.role('fg-muted');
     cursor: default;
+  }
+
+  &:hover:not(:disabled) {
+    background: t.role('fg', 0.05);
   }
 
   @media (pointer: coarse) {
@@ -289,11 +322,6 @@
   color: t.role('chart-3');
 }
 
-.row[data-gone] .name {
-  color: t.role('fg-muted');
-  text-decoration: line-through;
-}
-
 .none,
 .pick {
   @include t.type(small);
@@ -304,160 +332,5 @@
 }
 
 .pick {
-  place-self: center;
-}
-
-.file {
-  min-block-size: 0;
-  display: flex;
-  flex-direction: column;
-}
-
-.head {
-  @include t.rule;
-
-  flex: none;
-  display: flex;
-  align-items: center;
-  gap: t.space(3);
-  min-block-size: t.space(12);
-  padding-inline: t.space(4);
-
-  .path {
-    color: t.role('fg-strong');
-    font-weight: t.weight(semibold);
-  }
-}
-
-.back {
-  display: none;
-
-  @include t.respond-down(md) {
-    display: contents;
-  }
-}
-
-.state {
-  @include t.type(small);
-
-  flex: none;
-  color: t.role('fg-muted');
-}
-
-// Both have the same lines in the same places: one takes the place of the other.
-.text,
-.code {
-  @include t.custom-scrollbar;
-
-  flex: 1;
-  min-block-size: 0;
-  margin: 0;
-  padding: t.space(3) t.space(4);
-  border: 0;
-  resize: none;
-  background: t.role('bg');
-  color: t.role('fg');
-  font: #{t.rem(13px)} / 1.5 var(--font-mono);
-  // What is saved is what is seen: `=>` is two letters.
-  font-variant-ligatures: none;
-  tab-size: 2;
-  white-space: pre;
-  overflow: auto;
-
-  // iOS zooms the page into any field below 16 px.
-  @media (pointer: coarse) {
-    font-size: 1rem;
-  }
-}
-
-.code {
-  --gutter: calc(var(--digits) * 1ch + #{t.space(5)});
-
-  // A line that is marked goes from side to side.
-  padding-inline: 0;
-}
-
-// A line over it, as the tab in front has one under it: the numbers of the lines would cut a ring.
-.text:focus-visible,
-.code:focus-visible {
-  outline: none;
-  box-shadow: 0 calc(-1 * #{t.stroke(thick)}) 0 t.role('focus');
-}
-
-// A file of 8,000 lines is there at once: what is out of sight is not laid out. Each part is as wide
-// as the longest line of all, or it would be cut off there, and its numbers would not stay in sight.
-.part {
-  display: flex;
-  inline-size: max-content;
-  min-inline-size: max(100%, calc(var(--widest) * 1ch + var(--gutter) + #{t.space(8)}));
-  content-visibility: auto;
-  contain-intrinsic-block-size: auto calc(var(--lines) * 1.5em);
-
-  // One line of it, as wide as the text is.
-  &[data-marked] {
-    background: linear-gradient(t.role('fg', 0.09) 0 0) 0 calc(var(--at) * 1.5em) / 100% 1.5em
-      no-repeat;
-  }
-
-  // The numbers are not in the text: they are not copied with it, and not read out.
-  &::before {
-    position: sticky;
-    inset-inline-start: 0;
-    flex: none;
-    box-sizing: border-box;
-    inline-size: var(--gutter);
-    margin-inline-end: t.space(4);
-    padding-inline-end: t.space(2);
-    background: t.role('bg');
-    color: t.role('fg-muted');
-    text-align: end;
-    content: attr(data-n);
-
-    @supports (content: 'a' / 'b') {
-      content: attr(data-n) / '';
-    }
-  }
-}
-
-.all {
-  margin: 0;
-  font: inherit;
-}
-
-.lines {
-  flex: 1;
-}
-
-.comment {
-  color: t.role('fg-muted');
-  font-style: italic;
-}
-
-.keyword {
-  color: t.role('chart-5');
-}
-
-.string,
-.added {
-  color: t.role('chart-3');
-}
-
-.number,
-.removed {
-  color: orange();
-}
-
-.call,
-.key {
-  color: t.role('chart-1');
-}
-
-.type,
-.tag {
-  color: teal();
-}
-
-.heading {
-  color: t.role('fg-strong');
-  font-weight: t.weight(semibold);
+  margin: auto;
 }

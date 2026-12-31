@@ -35,7 +35,6 @@ export interface CheckAsked extends Record<string, string> {
   readonly siteKey: string;
   /** Ours. hCaptcha holds the site key to its host, and cannot read that off a `data:` address. */
   readonly origin: string;
-  readonly theme: 'light' | 'dark';
   readonly size: 'normal' | 'compact';
   readonly language: string;
 }
@@ -69,7 +68,7 @@ addEventListener('message', ({ source, data }) => {
 window.checkReady = () => {
   hcaptcha.render('slot', {
     sitekey: asked.get('siteKey'),
-    theme: asked.get('theme'),
+    theme: 'dark',
     size: asked.get('size'),
     hl: asked.get('language'),
     callback: (token) => say('passed', token),

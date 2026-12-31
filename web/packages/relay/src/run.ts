@@ -1,10 +1,11 @@
 // From an environment to a relay that answers: in what order things start, and stop.
 import { rmSync, writeFileSync } from 'node:fs';
-import { type Config, joinLink } from './config';
+import { type Config, databaseOf, joinLink } from './config';
 import type { Front, FrontOptions } from './front/front';
 import { hostsFor, remember } from './front/hosts';
 import type { Fetch } from './providers/models';
 import type { Relay } from './server';
+import { forgetKept } from './store/store';
 
 export interface RunParts {
   readonly config: Config;
@@ -15,7 +16,12 @@ export interface RunParts {
   readonly joinFile: string;
   readonly whyFile: string;
   readonly log: (line: string) => void;
+  /** How long it has to run before the copy that an update has made is not needed any more. */
+  readonly provenMs?: number;
 }
+
+/** `relay.sh` deletes the copy after an update. Where it was cut off, it is this. */
+const PROVEN_MS = 60 * 60_000;
 
 export interface Running {
   /** Whoever gets the join link now reaches the relay with it. */
@@ -29,10 +35,14 @@ export const run = async (parts: RunParts): Promise<Running> => {
   let relay: Relay | null = null;
   let front: Front | null = null;
   let stopping = false;
+  let proven: ReturnType<typeof setTimeout> | undefined;
   // Of the container before a restart: its link may name another host.
   for (const file of [joinFile, whyFile]) rmSync(file, { force: true });
 
   const announce = (origin: string): void => {
+    // Not at once: one that falls over a second later still needs the way back. And not never: the
+    // keys of a member who leaves are in that copy as well.
+    proven = setTimeout(() => forgetKept(databaseOf(config)), parts.provenMs ?? PROVEN_MS);
     writeFileSync(joinFile, `${joinLink(hub, origin, password)}\n`, { mode: 0o600 });
     log(`relay ${version} answers at ${origin}, for ${hub}`);
   };
@@ -71,6 +81,7 @@ export const run = async (parts: RunParts): Promise<Running> => {
     ...(await start()),
     async stop() {
       stopping = true;
+      clearTimeout(proven);
       log('stopping: what runs on the servers goes on');
       await relay?.stop();
       await front?.stop();

@@ -12,25 +12,68 @@ interface Machine {
   readonly programs?: Readonly<Record<string, string | null>>;
   readonly env?: Readonly<Record<string, string>>;
   readonly args?: readonly string[];
+  /** Of the containers, beside those of a relay that runs; `null`: not there. */
+  readonly there?: Readonly<Record<string, string | null>>;
+  /** Whose the data is, and its copy; `null`: there is none. */
+  readonly data?: string;
+  readonly copy?: string | null;
 }
 
+/**
+ * Containers as files: `name` holds the settings, `name.image` its image, and `name.up` is there while
+ * it runs. A relay of a new image does what `NEW` says: works, never gets a link (`waits`), falls over
+ * at once or as soon as it has its link (`falls`, `ends`), or cannot even be started (`stuck`); and
+ * `KEEP` is how its look at the data ends. It makes `data` its own, and the old one then starts only on
+ * what `copy` has.
+ */
 const DOCKER = `
+cd "$HOME/boxes"
+for last; do :; done
 case "$1" in
-  exec) echo '${LINK}' ;;
+  exec)
+    [ -e "$2.up" ] || { echo 'Error response from daemon: it is not running' >&2; exit 1; }
+    [ "$last" != forget ] || { mv ../copy ../gone; exit 0; }
+    case "\${NEW:-works} $(cat "$2.image")" in works* | ends* | *old) echo '${LINK}' ;; *) echo 'no certificate for x' >&2; exit 1 ;; esac ;;
   inspect)
-    [ -e "$HOME/old" ] || exit 1
-    case "$3" in *.Image*) [ -e "$HOME/ran" ] && echo sha256:new || echo sha256:old ;; *) cat "$HOME/old" ;; esac ;;
+    [ -e "$last" ] || exit 1
+    case "$3" in *.Image*) cat "$last.image" ;; *RestartCount*)
+      case "$NEW $(cat "$last.image")" in falls*new) echo 5 ;; ends*new) echo >>../ends; grep -c '' ../ends ;; *) echo 0 ;; esac ;; *) cat "$last" ;; esac ;;
   image) echo 0 ;;
-  run) echo >"$HOME/ran"; for a; do [ "$last" = --env-file ] && sed 's/^/env /' "$a" >>"$HOME/log"; last=$a; done ;;
+  stop) mv "$2.up" "$2.down" ;;
+  start) ! grep -q old "$2.image" || grep -q old ../data || exit 0; echo >"$2.up" ;;
+  rename) for part in '' .image .down; do mv "$2$part" "$3$part"; done ;;
+  rm) shift 2; for one; do [ -e "$one" ] && for part in '' .image .up .down; do mv "$one$part" ../gone; done; done 2>/dev/null; : ;;
+  run)
+    [ "$last" != back ] || { mv ../copy ../data; exit; }
+    [ "$last" != keep ] || { [ -n "$KEEP" ] || cat ../data >../copy; echo 'what is wrong'; exit "\${KEEP:-0}"; }
+    while [ $# -gt 1 ]; do
+      case "$1" in --name) name=$2 ;; --env-file) sed 's/^/env /' "$2" >>"$HOME/log"; env=$(cat "$2") ;; esac
+      shift
+    done
+    echo "$env" >"$name"; echo sha256:new >"$name.image"
+    [ "$NEW" != stuck ] || { echo 'docker: port is already allocated' >&2; exit 125; }
+    echo >"$name.up"; echo new >../data ;;
 esac`;
 
-const run = async ({ programs = {}, env = {}, args = [] }: Machine = {}, old?: string) => {
+/** `old`: the settings of the relay that is there. */
+const run = async (
+  { programs = {}, env = {}, args = [], there = {}, data = 'old', copy = null }: Machine = {},
+  old?: string,
+) => {
   const home = mkdtempSync(join(tmpdir(), 'relay-sh-'));
+  const boxes = join(home, 'boxes');
   try {
     const bin = join(home, 'bin');
     mkdirSync(join(home, 'tmp'));
     mkdirSync(bin);
-    if (old !== undefined) writeFileSync(join(home, 'old'), old);
+    mkdirSync(boxes);
+    writeFileSync(join(home, 'data'), `${data}\n`);
+    if (copy !== null) writeFileSync(join(home, 'copy'), `${copy}\n`);
+    if (old !== undefined) {
+      const files = { 'lol-relay': old, 'lol-relay.image': 'sha256:old', 'lol-relay.up': '' };
+      for (const [name, text] of Object.entries({ ...files, ...there }))
+        if (text !== null) writeFileSync(join(boxes, name), text);
+    }
     // Nothing of this machine's own but the plain tools the script is written for.
     for (const tool of ['sh', 'sed', 'grep', 'head', 'tr', 'mktemp', 'mv', 'chmod']) {
       const path = Bun.which(tool);
@@ -68,7 +111,17 @@ const run = async ({ programs = {}, env = {}, args = [] }: Machine = {}, old?: s
       child.exited,
     ]);
     const log = (await Bun.file(join(home, 'log')).text()).trim().split('\n');
-    return { out, err, code, log, left: readdirSync(join(home, 'tmp')) };
+    return {
+      ...{ out, err, code, log },
+      left: readdirSync(join(home, 'tmp')),
+      data: (await Bun.file(join(home, 'data')).text()).trim(),
+      isKept: await Bun.file(join(home, 'copy')).exists(),
+      /** What is there now, but for what is put away. */
+      boxes: readdirSync(boxes).toSorted(),
+      image: await Bun.file(join(boxes, 'lol-relay.image'))
+        .text()
+        .catch(() => ''),
+    };
   } finally {
     rmSync(home, { recursive: true });
   }
@@ -123,25 +176,163 @@ test('run again it updates in place: its own ports, the same settings', async ()
   const old =
     'PATH=/usr/bin\nRELAY_HOST=old.example.com\nRELAY_NAME=ours\nRELAY_ACME_CA=https://a/dir\n';
   const own = DOCKER.replace('exec)', 'ps) echo lol-relay ;;\n  exec)');
-  const { code, log, out } = await run(
+  const { code, log, out, boxes, left, isKept } = await run(
     { programs: { docker: own }, env: { RELAY_NAME: 'new name', RELAY_ACME_CA: '' } },
     old,
   );
   expect(code).toBe(0);
-  const steps = log.filter((line) => /^docker (pull|rm|run)/.test(line)).map((l) => l.slice(0, 11));
-  expect(steps).toEqual(['docker pull', 'docker rm -', 'docker run ', 'docker rmi ']);
+  const steps = log
+    .filter((line) => /^docker (pull|run|stop|rename|start|rm)/.test(line))
+    .map((line) => line.replace(/ -.* (?=\S+$)/, ' '));
+  // The new one shows that it runs before the old one stops, and works before that one goes.
+  expect(steps).toEqual([
+    'docker pull ghcr.io/developerz-ai/lol-relay:latest',
+    'docker run keep',
+    'docker stop lol-relay',
+    'docker rename lol-relay lol-relay-before',
+    'docker run ghcr.io/developerz-ai/lol-relay:latest',
+    'docker rm lol-relay-before',
+    'docker rmi sha256:old',
+  ]);
+  expect(log.find((line) => line.endsWith(' keep'))).toContain(
+    'docker run --rm --network none -v lol-relay:/data --env-file',
+  );
   // A quarter of a gigabyte at each update, on a small server.
-  expect(log).toContain('docker rmi sha256:old');
   expect(log.filter((line) => line.startsWith('env '))).toEqual([
     'env RELAY_HOST=old.example.com',
     'env RELAY_NAME=new name',
   ]);
+  expect(boxes).toEqual(['lol-relay', 'lol-relay.image', 'lol-relay.up']);
+  expect(left).toEqual([]);
+  // What a member has who leaves is in no copy.
+  expect(log).toContain('docker exec lol-relay relay forget');
+  expect(isKept).toBe(false);
   expect(out).toContain('kept from before: RELAY_HOST (to clear one: RELAY_HOST= in front of sh)');
 });
 
+/** All that is left of an update that did not work: what was there before, as it was. */
+const OLD = ['lol-relay', 'lol-relay.down', 'lol-relay.image', 'lol-relay.up'];
+
+test.each([
+  ['gets no certificate', 'waits', 'the update did not work: no certificate for x'],
+  ['falls over each time', 'falls', 'the update did not work: no certificate for x'],
+  ['ends soon after it has its link', 'ends', 'the update did not work: it starts, and soon ends'],
+  ['cannot be started', 'stuck', 'the update did not work: the new container does not start'],
+])(
+  'an update whose relay %s brings the one from before back',
+  async (_, NEW, why) => {
+    const ran = await run({ env: { NEW, RELAY_NAME: 'new' } }, 'RELAY_NAME=old\n');
+    expect(ran.code).toBe(1);
+    expect(ran.err).toContain(`relay.sh: ${why}`);
+    expect(ran.err).toContain('The relay from before is back, with its settings and its data.');
+    // Nobody is told to look after one that is gone.
+    expect(ran.err).not.toContain('it goes on trying by itself');
+    expect(ran.out).not.toContain(LINK);
+    expect([ran.boxes, ran.image, ran.left]).toEqual([OLD, 'sha256:old', []]);
+    expect([ran.data, ran.isKept]).toEqual(['old', false]);
+    const from = ran.log.findIndex((line) => line.startsWith('docker rename'));
+    const steps = ran.log.slice(from).filter((line) => /^docker (rm|run|rename|start)/.test(line));
+    expect(steps.map((line) => line.replace(/ -.* (?=\S+$)/, ' '))).toEqual([
+      'docker rename lol-relay lol-relay-before',
+      'docker run ghcr.io/developerz-ai/lol-relay:latest',
+      'docker rm lol-relay',
+      // Before the old one starts: it could not read what the new one made of its data.
+      'docker run back',
+      'docker rename lol-relay-before lol-relay',
+      'docker start lol-relay',
+    ]);
+    // Nobody waits three minutes for one that does not stay up; the one from before gets its time.
+    const waits = ran.log.filter((line) => line.startsWith('sleep'));
+    if (NEW === 'falls') expect(waits).toEqual(['sleep 10']);
+    if (NEW === 'ends') expect(waits.length).toBeLessThan(8);
+  },
+  60_000, // it asks 90 times
+);
+
+test('a new relay that does not even run here changes nothing, and the old one never stops', async () => {
+  const ran = await run({ env: { KEEP: '125' } }, 'RELAY_NAME=old\n');
+  expect(ran.code).toBe(1);
+  expect(ran.err).toContain('does not start here, so nothing was changed: what is wrong');
+  expect(ran.log.some((line) => /^docker (stop|rename|rm)/.test(line))).toBe(false);
+  expect(ran.boxes).toEqual(['lol-relay', 'lol-relay.image', 'lol-relay.up']);
+  expect(ran.left).toEqual([]);
+  // An image from before there was this command: it is updated to all the same, and brought back
+  // without what was never kept.
+  const older = await run({ env: { KEEP: '2' } }, 'RELAY_NAME=old\n');
+  expect([older.code, older.image]).toEqual([0, 'sha256:new\n']);
+  const failed = await run({ env: { KEEP: '2', NEW: 'stuck' } }, 'RELAY_NAME=old\n');
+  expect([failed.code, failed.image]).toEqual([1, 'sha256:old']);
+  expect(failed.log.some((line) => line.endsWith(' back'))).toBe(false);
+});
+
+test('an update that is stopped in the middle goes back, and one that was cut off is taken up', async () => {
+  // As Ctrl+C, or a connection that breaks, while it waits for the certificate.
+  const sleep = '[ -e "$HOME/hit" ] || { echo >"$HOME/hit"; kill -HUP $PPID; }';
+  const hit = await run({ programs: { sleep }, env: { NEW: 'waits' } }, 'RELAY_NAME=old\n');
+  expect([hit.code, hit.boxes, hit.image, hit.left]).toEqual([1, OLD, 'sha256:old', []]);
+  expect(hit.err).toContain('The relay from before is back');
+
+  // A power failure: the old one is aside, and of the new one there is half or nothing.
+  const aside = {
+    'lol-relay-before': 'RELAY_NAME=old\n',
+    'lol-relay-before.image': 'sha256:old',
+    'lol-relay-before.down': '',
+  };
+  const none = { 'lol-relay': null, 'lol-relay.image': null, 'lol-relay.up': null };
+  const half = { 'lol-relay.up': null };
+  // The data may be the new one's by then, which the old one does not start on.
+  for (const [there, data] of [
+    [{ ...aside, ...none }, 'old'],
+    [{ ...aside, ...half }, 'new'],
+  ] as const) {
+    const ran = await run({ there, data, copy: 'old' }, 'RELAY_NAME=half\n');
+    expect(ran.code).toBe(0);
+    expect(ran.out).toContain('an update was cut off: bringing back the relay from before');
+    expect(ran.log).toContain('env RELAY_NAME=old');
+    expect(ran.log).toContain('docker start lol-relay');
+    expect(ran.boxes).toEqual(['lol-relay', 'lol-relay.image', 'lol-relay.up']);
+    // And when the next one does not work either, it is there again.
+    const input = { there, data, copy: 'old', env: { NEW: 'stuck' } };
+    const again = await run(input, 'RELAY_NAME=half\n');
+    expect([again.code, again.image, again.data]).toEqual([1, 'sha256:old', 'old']);
+    expect(again.boxes).toEqual(OLD);
+    expect(again.err).toContain('The relay from before is back');
+  }
+  // Without the copy it cannot start on them: then nothing is thrown away, and that is said.
+  const lost = await run({ there: { ...aside, ...half }, data: 'new' }, 'RELAY_NAME=half\n');
+  expect([lost.code, lost.image, lost.data]).toEqual([1, 'sha256:old', 'new']);
+  expect(lost.err).toContain('the relay from before does not start again');
+  expect(lost.err).toContain('Or run this once more');
+  // The new one works: then the other one goes, with nothing else.
+  const works = await run({ there: aside, copy: 'old' }, 'RELAY_NAME=new\n');
+  expect(works.log).toContain('env RELAY_NAME=new');
+  expect(works.log).not.toContain('docker start lol-relay');
+  expect(works.boxes).toEqual(['lol-relay', 'lol-relay.image', 'lol-relay.up']);
+});
+
+test('a relay that did not work before is replaced, and the new one goes on trying', async () => {
+  const there = { 'lol-relay.up': null };
+  const ran = await run({ there, env: { NEW: 'waits' } }, 'RELAY_NAME=old\n');
+  expect(ran.code).toBe(1);
+  expect(ran.err).toContain('relay.sh: no certificate for x');
+  expect(ran.err).toContain('it goes on trying by itself');
+  expect([ran.image, ran.left]).toEqual(['sha256:new\n', []]);
+  expect(ran.log).toContain('env RELAY_NAME=old');
+}, 60_000);
+
+test('one from before that does not come back either is not called back', async () => {
+  const start = DOCKER.replace('start)', 'start) exit 0;');
+  const ran = await run({ programs: { docker: start }, env: { NEW: 'stuck' } }, 'A=b\n');
+  expect(ran.code).toBe(1);
+  expect(ran.err).toContain(
+    'The relay from before does not answer yet. Why: docker logs lol-relay',
+  );
+  expect(ran.err).not.toContain('is back');
+}, 60_000);
+
 test('an image that still has a tag is a way back, and stays', async () => {
   // `docker rmi` by the id takes the only tag along, and with it the image.
-  const tagged = DOCKER.replace('echo 0', 'echo 1');
+  const tagged = DOCKER.replace('image) echo 0', 'image) echo 1');
   const { code, log } = await run({ programs: { docker: tagged } }, 'RELAY_NAME=ours\n');
   expect(code).toBe(0);
   expect(log).toContain('docker image inspect --format {{len .RepoTags}} sha256:old');
@@ -150,7 +341,7 @@ test('an image that still has a tag is a way back, and stays', async () => {
 
 test('without Docker it is installed, and started when it does not run', async () => {
   const curl = `case "$*" in *get.docker.com*) cat >"$4" <<'S'
-printf '%s\\n' '#!/bin/sh' 'echo "docker $*" >>"$HOME/log"' '[ "$1" != info ] || [ -e "$HOME/up" ] || exit 1' '[ "$1" != exec ] || echo "${LINK}"' >"$HOME/bin/docker"
+printf '%s\n' '#!/bin/sh' 'echo "docker $*" >>"$HOME/log"' '[ "$1" != info ] || [ -e "$HOME/up" ] || exit 1' '[ "$1" != exec ] || echo "${LINK}"' >"$HOME/bin/docker"
 chmod 755 "$HOME/bin/docker"
 S
 ;; esac`;
@@ -165,7 +356,7 @@ S
 
 /** A ufw with these rules in it. */
 const ufw = (state: string, ...added: string[]) =>
-  `case "$1" in status) echo 'Status: ${state}' ;; show) printf '%s\\n' ${added.map((rule) => `"${rule}"`).join(' ')} ;; esac`;
+  `case "$1" in status) echo 'Status: ${state}' ;; show) printf '%s\n' ${added.map((rule) => `"${rule}"`).join(' ')} ;; esac`;
 
 test('ufw is opened only where it is on, and what is open already is left alone', async () => {
   const rules = async (programs: Record<string, string>, args: readonly string[] = []) => {
@@ -195,14 +386,14 @@ test('IPv6 is published where the machine has it', async () => {
 });
 
 test('without a certificate there is no link, but the reason and the log', async () => {
-  const docker = `[ "$1" = exec ] && echo 'no certificate for x: open the ports' >&2 && exit 1; :`;
-  const { code, out, err, log } = await run({ programs: { docker } });
+  const { code, out, err, log } = await run({ env: { NEW: 'waits' } });
   expect(code).toBe(1);
   expect(out).not.toContain('/join/');
-  expect(err).toContain('relay.sh: no certificate for x: open the ports');
+  expect(err).toContain('relay.sh: no certificate for x');
   expect(err).toContain('fix: it goes on trying by itself');
   expect(log).toContain('docker logs --tail 20 lol-relay');
-  const dead = await run({ programs: { docker: '[ "$1" != exec ]' } });
+  const silent = DOCKER.replace('exec)', 'exec) exit 1 ;;\n  never)');
+  const dead = await run({ programs: { docker: silent } });
   expect(dead.err).toContain('the relay does not start');
 }, 120_000); // it asks 90 times, twice: a process each
 
@@ -236,7 +427,7 @@ test('uninstall takes the container and leaves the data; nothing else is an opti
   const { code, out, log } = await run({ args: ['--uninstall'] });
   expect(code).toBe(0);
   expect(out).toContain('docker volume rm lol-relay');
-  expect(log).toEqual(['docker info', 'docker rm -f lol-relay']);
+  expect(log).toEqual(['docker info', 'docker rm -f lol-relay lol-relay-before']);
   expect((await run({ args: ['--purge'] })).err).toContain('unknown option --purge');
   expect((await run({ programs: { uname: 'echo Darwin' } })).err).toContain('runs on Linux');
 });

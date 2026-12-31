@@ -7,6 +7,8 @@ import { ROOMY } from '../parts/media';
 const TASK = 'home/1';
 const SHELL = 'home/6';
 const HTOP = 'home/9';
+/** Between two panes; the sidebar has one of its own. */
+const LINE = 'main [role="separator"]';
 
 const about = (it: Driver) => {
   const tabs = () => [...it.page().all('[role="tab"]')].map((tab) => tab.textContent);
@@ -45,8 +47,20 @@ describeStage(
       it.stage().answer('session.start', () => {
         throw it.stage().refuse({ code: 'offline', message: 'box-1 does not answer.' });
       });
-      expect(it.button('Split to the right')?.textContent).toContain('Split to the right');
-      expect(it.button('Split down')?.textContent).toContain('Split down');
+      // Files says its name, the rest are signs with theirs in the tooltip.
+      const tools = [...it.page().all('main button[aria-label]')].map((each) =>
+        each.getAttribute('aria-label'),
+      );
+      expect(it.button('Files')?.textContent).toBe('Files');
+      expect(tools.slice(tools.indexOf('New terminal (Alt Shift T)'))).toEqual([
+        'New terminal (Alt Shift T)',
+        'Split to the right (Alt Shift R)',
+        'Split down (Alt Shift D)',
+        'Keys',
+        'Close the terminal (Alt Shift X)',
+      ]);
+      // lol's own terminal goes with its task: the cross has its place and does nothing.
+      expect(it.button('Close the terminal (Alt Shift X)')?.hasAttribute('disabled')).toBe(true);
       await it.press('Split to the right');
       expect(it.text()).toContain('box-1 does not answer.');
       expect(tabs()).toEqual(['Agent', 'Terminal', 'Shell']);
@@ -88,21 +102,21 @@ describeStage(
         expect.stringContaining(encodeURIComponent(SHELL.split('/')[1] ?? '')),
         expect.stringContaining(encodeURIComponent(fresh?.split('/')[1] ?? '')),
       ]);
-      expect(it.page().find('[role="separator"]')?.getAttribute('aria-valuenow')).toBe('50');
+      expect(it.page().find(LINE)?.getAttribute('aria-valuenow')).toBe('50');
     });
 
     test('keys and the line itself move the focus and the size', async () => {
-      const share = () => it.page().find('[role="separator"]')?.getAttribute('aria-valuenow');
+      const share = () => it.page().find(LINE)?.getAttribute('aria-valuenow');
       task.hold('ArrowLeft');
       await it.settle();
       expect(it.stage().nav.place()).toMatchObject({ tab: SHELL });
       task.hold('+');
       await it.settle();
       expect(share()).toBe('55');
-      await it.key('[role="separator"]', 'ArrowRight');
+      await it.key(LINE, 'ArrowRight');
       expect(share()).toBe('57');
-      expect(await it.key('[role="separator"]', 'ArrowUp')).toBe(false);
-      it.page().fire('[role="separator"]', 'dblclick');
+      expect(await it.key(LINE, 'ArrowUp')).toBe(false);
+      it.page().fire(LINE, 'dblclick');
       await it.settle();
       expect(share()).toBe('50');
     });
@@ -144,8 +158,8 @@ describeStage(
       await it.until(() => it.stage().term(panes()[1] ?? '') !== undefined);
       const seen = () => [it.stage().sizes.length, task.fake.terminals.map((one) => one.focused)];
       const before = seen();
-      for (let round = 0; round < 4; round += 1) await it.key('[role="separator"]', 'ArrowLeft');
-      expect(it.page().find('[role="separator"]')?.getAttribute('aria-valuenow')).toBe('42');
+      for (let round = 0; round < 4; round += 1) await it.key(LINE, 'ArrowLeft');
+      expect(it.page().find(LINE)?.getAttribute('aria-valuenow')).toBe('42');
       expect(seen()).toEqual(before);
       // Nor does a server that says how it is.
       it.stage().setBox('home/box-1', { name: 'box-1' });
@@ -370,7 +384,7 @@ describeStage(
       }
       await choose('Shell');
       expect(panes()).toEqual([SHELL]);
-      expect(it.page().find('[role="separator"]')).toBeNull();
+      expect(it.page().find(LINE)).toBeNull();
       // Of many tabs the one in front may lie beyond the edge.
       expect(seen).toEqual(['Shell']);
       expect(it.button('Close Shell')).toBeDefined();

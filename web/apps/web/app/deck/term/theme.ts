@@ -1,10 +1,10 @@
-// The terminal's colours, out of the page's own tokens: a program's red is the page's red, and
-// light and dark follow the page. No colour is written here.
+// The terminal's colours, out of the page's own tokens: a program's red is the page's red. No
+// colour is written here.
 import type { ITheme } from '@xterm/xterm';
 
 type Rgb = readonly [number, number, number];
 
-/** Reads one colour token as it is on the page now: `38 34 31`. */
+/** Reads one colour token of the page: `38 34 31`. */
 export type ReadToken = (name: string) => string;
 
 const channels = (text: string): Rgb => {
@@ -24,8 +24,6 @@ const mix = (a: Rgb, b: Rgb, share: number): Rgb => [
   a[2] + (b[2] - a[2]) * share,
 ];
 
-const light = ([r, g, b]: Rgb): number => 0.2126 * r + 0.7152 * g + 0.0722 * b;
-
 /** Contrast xterm makes sure of for text, whatever a program picked: WCAG AA. */
 export const CONTRAST = 4.5;
 
@@ -35,7 +33,6 @@ export const themeOf = (read: ReadToken): ITheme => {
   const fg = token('fg');
   const strong = token('fg-strong');
   const muted = token('fg-muted');
-  const accent = token('accent');
   const red = token('danger');
   const green = token('success');
   const yellow = token('warning');
@@ -43,22 +40,23 @@ export const themeOf = (read: ReadToken): ITheme => {
   const magenta = token('chart-5');
   const cyan = mix(green, blue, 0.5);
   const bright = (colour: Rgb): string => css(mix(colour, strong, 0.25));
-  const dark = light(bg) < light(fg);
   return {
     background: css(bg),
     foreground: css(fg),
-    cursor: css(accent),
+    cursor: css(token('accent')),
     cursorAccent: css(bg),
-    selectionBackground: css(accent, 0.35),
-    selectionInactiveBackground: css(accent, 0.2),
-    scrollbarSliderBackground: css(muted, 0.3),
-    scrollbarSliderHoverBackground: css(muted, 0.5),
+    // The blue of everything that is selected on the page; paler while the keys are elsewhere.
+    selectionBackground: css(token('chart-1'), 0.3),
+    selectionInactiveBackground: css(token('chart-1'), 0.18),
+    scrollbarSliderBackground: css(muted, 0.25),
+    scrollbarSliderHoverBackground: css(muted, 0.45),
     scrollbarSliderActiveBackground: css(muted, 0.6),
-    // "Black" and "white" are backgrounds as often as text: the ends of the page's own scale.
-    black: css(dark ? token('surface') : fg),
+    // "Black" and "white" are backgrounds as often as text: the ends of the page's own scale. Black
+    // is a step above the ground, or a bar that a program draws in it would not be seen.
+    black: css(token('surface')),
     brightBlack: css(muted),
-    white: css(dark ? fg : token('line')),
-    brightWhite: css(dark ? strong : token('surface-raised')),
+    white: css(fg),
+    brightWhite: css(strong),
     red: css(red),
     green: css(green),
     yellow: css(yellow),

@@ -34,6 +34,11 @@ const sessionStorage = {
   setItem: (key: string, value: string) => void tab.set(key, value),
 };
 
+const globals = {
+  sessionStorage,
+  getComputedStyle: () => ({ lineHeight: '20px', getPropertyValue: () => '' }),
+};
+
 const files = (it: Driver): void => {
   const text = () => it.page().find('dialog textarea');
   let kept = '';
@@ -92,6 +97,7 @@ const files = (it: Driver): void => {
     it.stage().nav.close();
     await it.settle();
     tab.clear();
+    it.media.clear();
   });
 
   test('what is not saved is listed from its first letter on, until it is saved', async () => {
@@ -130,10 +136,10 @@ const files = (it: Driver): void => {
     await open();
     await change();
     expect(text()?.value).toBe('one\ntwo\n');
-    expect(it.button('Save')?.hasAttribute('disabled')).toBe(true);
+    expect(it.button('Save')).toBeUndefined();
     await it.type('dialog textarea', 'one\n2\n');
     expect(it.text('dialog')).toContain('Not saved');
-    await it.key('dialog textarea', 's', { ctrlKey: true });
+    await it.key('dialog [data-file]', 's', { ctrlKey: true });
     await it.until(() => it.text('dialog').includes('Saved'));
     expect(kept).toBe('one\r\n2\r\n');
     await it.type('dialog textarea', 'one\n3\n');
@@ -195,7 +201,7 @@ const files = (it: Driver): void => {
     await again('src/a.ts');
     expect(text()?.value).toBe('mine\n');
     await it.until(() => it.text('dialog').includes('It is not there any more.'));
-    expect(it.text('dialog')).toContain('More has changed here');
+    expect(it.text('dialog')).toContain('More files changed than');
     // One that git never knew is in no list of its.
     it.stage().answer('files.changed', () => ({ files: [], more: false }));
     await again(`${dir}/src/a.ts`);
@@ -207,6 +213,22 @@ const files = (it: Driver): void => {
     await it.press('Throw my text away');
     expect(text()).toBeNull();
     await it.until(() => it.button(`${dir}/src/a.ts`) === undefined);
+  });
+
+  test('with the tree beside it a text that is thrown away leaves no empty tab', async () => {
+    it.media.add('(min-width: 48rem)');
+    await leave('mine\n');
+    gone();
+    it.stage().answer('files.changed', () => ({ files: [], more: false }));
+    // Its tab is still in front, so the list over the tree has no need to name it.
+    await it.press('Files');
+    await it.until(() => text() !== null);
+    expect(it.text('dialog nav')).not.toContain('Not saved');
+    const tabs = () => it.page().all('dialog [title][role="tab"]').length;
+    expect(tabs()).toBe(1);
+    await it.until(() => it.button('Throw my text away') !== undefined);
+    await it.press('Throw my text away');
+    expect([tabs(), text()]).toEqual([0, null]);
   });
 
   test('what was typed can be written although the file has two kinds of ends by now', async () => {
@@ -227,7 +249,7 @@ const files = (it: Driver): void => {
     await it.until(() => it.asked('files.read').length > 1);
     await it.settle();
     await it.type('dialog textarea', 'by an agent\n');
-    expect(it.button('Save')?.hasAttribute('disabled')).toBe(true);
+    expect(it.button('Save')).toBeUndefined();
     await it.type('dialog textarea', 'by an agent\nand me\n');
     await it.press('Save');
     await it.until(() => it.text('dialog').includes('Saved'));
@@ -299,15 +321,13 @@ const files = (it: Driver): void => {
     await it.press('Save');
     await again('src/a.ts');
     await it.type('dialog textarea', 'one\n2\n3\n');
-    await it.key('dialog textarea', 's', { ctrlKey: true });
+    await it.key('dialog [data-file]', 's', { ctrlKey: true });
     expect(it.asked('files.write').length - saves).toBe(1); // it waits for the one before
     answer.resolve();
-    await it.until(() => it.asked('files.read').length > 1);
-    await it.settle();
-    expect([kept, text()?.value]).toEqual(['one\r\n2\r\n', 'one\n2\n3\n']);
-    await it.press('Save');
+    // And then it comes by itself.
     await it.until(() => it.text('dialog').includes('Saved'));
-    expect(kept).toBe('one\r\n2\r\n3\r\n');
+    expect([kept, text()?.value]).toEqual(['one\r\n2\r\n3\r\n', 'one\n2\n3\n']);
+    expect(it.asked('files.write').length - saves).toBe(2);
   });
 
   test('what was read before a save and comes after it is not what the server has', async () => {
@@ -377,4 +397,4 @@ const files = (it: Driver): void => {
   });
 };
 
-describeStage('shells', files, { globals: { sessionStorage } });
+describeStage('shells', files, { globals });

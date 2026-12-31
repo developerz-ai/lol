@@ -301,7 +301,7 @@ e2eTest(
     // What is open when the page is loaded again is open again.
     await it.click(`a[data-row][href="${terminal}"]`);
     await it.prints('cart.ts:3:export', 'back 42');
-    await it.click('button[aria-label^="Files"]');
+    await it.press('Files');
     await it.pick('install.sh');
     await it.reads('echo installed');
     await it.run('Object.assign(window, { isOld: true }) && location.reload()');

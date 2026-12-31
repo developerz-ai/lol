@@ -2,7 +2,7 @@
 // in it is read as it is written. A picture on the net would tell its host who reads this, so it is a link.
 import type { parseMarkdown } from '@ultimat3/ui';
 import { webPage } from '../../../parts/web-page';
-import files from '../../files.module.scss';
+import colours from '../../code.module.scss';
 import { languageIn } from '../../kinds';
 import { paint } from '../../paint';
 import { make } from '../dom';
@@ -119,7 +119,7 @@ export class Paper {
       ...line.map(([colour, words]) => {
         if (colour === undefined) return words;
         const piece = make('span', undefined, [words]);
-        piece.className = files[colour] ?? '';
+        piece.className = colours[colour] ?? '';
         return piece;
       }),
     ]);

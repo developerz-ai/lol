@@ -1,0 +1,55 @@
+@use '../../../../shared/tokens' as t;
+
+.bar {
+  position: absolute;
+  z-index: t.z(raised);
+  inset-block-start: t.space(2);
+  inset-inline-end: t.space(6);
+  max-inline-size: calc(100% - #{t.space(8)});
+  display: flex;
+  align-items: center;
+  gap: t.space(1);
+  padding: t.space(1);
+  border: t.stroke(hairline) solid t.role('line');
+  border-radius: t.radius(lg);
+  background: t.role('surface-raised');
+  color: t.role('fg');
+  font-family: var(--font-sans);
+  box-shadow: t.shadow(md);
+}
+
+.field {
+  @include t.machine;
+  @include t.focus-ring($offset: 0);
+
+  flex: 1 1 t.rem(180px);
+  min-inline-size: t.space(16);
+  block-size: t.space(8);
+  padding-inline: t.space(2);
+  border: 0;
+  border-radius: t.radius(md);
+  background: t.role('bg');
+  color: t.role('fg-strong');
+
+  &::placeholder {
+    color: t.role('fg-muted');
+    font-family: var(--font-sans);
+    opacity: 1;
+  }
+
+  // iOS zooms the page into any field below 16 px.
+  @media (pointer: coarse) {
+    font-size: 1rem;
+  }
+}
+
+.count {
+  @include t.type(small);
+  @include t.figures;
+
+  flex: none;
+  min-inline-size: t.space(12);
+  padding-inline: t.space(1);
+  color: t.role('fg-muted');
+  white-space: nowrap;
+}

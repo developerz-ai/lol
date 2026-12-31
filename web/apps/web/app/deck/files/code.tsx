@@ -1,129 +1,403 @@
-// The text of a file to read: its lines with their numbers, in colours.
+// The text of a file: its lines with their numbers, in colours. To be read, and to be typed in: both
+// look the same, line for line, as the field lies under the same words.
 
 import type { JSX } from '@solidjs/web';
-import { createMemo, createSignal, For, onSettled } from 'solid-js';
-import styles from './files.module.scss';
+import {
+  createEffect,
+  createMemo,
+  createRenderEffect,
+  createSignal,
+  For,
+  flush,
+  onCleanup,
+  onSettled,
+  Show,
+  untrack,
+} from 'solid-js';
+import styles from './code.module.scss';
+import { applied, type Hunk } from './diff/hunks';
+import { createDrawn, type Drawing } from './edit/drawn';
+import { Field, type FieldHand } from './edit/field';
+import { samesOf, wordsFrom } from './edit/find';
+import { FindBar } from './edit/find-bar';
+import { createFinding } from './edit/finding';
+import { Gutter } from './edit/gutter';
+import { type Box, canHighlight, type Highlighted, highlight } from './edit/highlight';
+import type { Marked } from './edit/keys';
+import { type Part, partsOf } from './edit/parts';
+import { createSight } from './edit/sight';
+import { Strip } from './edit/strip';
+import { columnsOf, type Span } from './edit/where';
 import type { LanguageName } from './languages';
-import { type PaintedLine, paint } from './paint';
+import { lineAt, type Painted, type PaintedLine, repaint } from './paint';
+import { wordsOf } from './pieces';
 
-/** Lines that are laid out, and get their colours, together. */
-const PART = 80;
-
-interface Part {
-  /** The number of the line before it. */
-  readonly from: number;
-  readonly lines: readonly PaintedLine[];
-  /** The next line begins after it. */
-  readonly end: '\n' | '';
+/** What whoever shows the text can do with it. */
+export interface TextHand {
+  /** What scrolls. */
+  readonly view: HTMLElement;
+  readonly focus: () => void;
+  /** Runs this, which may bring another text: what is in sight stays there, and what is marked. */
+  readonly still: (run: () => void) => void;
+  /** Opens the search, with what is marked. */
+  readonly find: () => void;
+  readonly findNext: (way: 1 | -1) => void;
+  /** To the next change, or the one before; what stood there is shown. */
+  readonly toChange: (way: 1 | -1) => void;
 }
 
-const partsOf = (lines: readonly PaintedLine[]): readonly Part[] =>
-  Array.from({ length: Math.ceil(lines.length / PART) }, (_, n) => ({
-    from: n * PART,
-    lines: lines.slice(n * PART, (n + 1) * PART),
-    end: (n + 1) * PART < lines.length ? '\n' : '',
-  }));
-
-const plain = (line: PaintedLine): string => line.map(([, words]) => words).join('');
-
-/** In letters; a tab is as wide as two. */
-const widest = (text: string): number =>
-  text.split('\n').reduce((most, line) => {
-    const tabs = line.length > most / 2 ? (line.match(/\t/g)?.length ?? 0) : 0;
-    return Math.max(most, line.length + tabs);
-  }, 0);
-
-export function Code(props: {
+export interface CodeProps {
   readonly text: string;
+  /** Of the file. */
+  readonly name: string;
   readonly language: LanguageName | undefined;
   /** What a screen reader calls it. */
   readonly label: string;
-  readonly ref: (element: HTMLElement) => void;
+  readonly ref: (hand: TextHand) => void;
   /** Marked; past the end of the text it is the last one. */
   readonly line?: number | undefined;
   readonly onScroll?: ((event: { readonly currentTarget: HTMLElement }) => void) | undefined;
-}): JSX.Element {
-  const lines = createMemo(() => paint(props.text, props.language));
+  /** Somebody types in it. */
+  readonly isEdited: boolean;
+  readonly onType: (text: string) => void;
+  /** Begins to edit. Unset for one that can only be read. */
+  readonly onEdit?: (() => void) | undefined;
+  /** As the last commit has it, and where that differs. */
+  readonly was?: string | undefined;
+  readonly hunks: readonly Hunk[];
+}
+
+const widths = new WeakMap<readonly PaintedLine[], number>();
+/** In columns, of the widest of them. Those of a part that did not change are not counted again. */
+const widthOf = (lines: readonly PaintedLine[]): number => {
+  const known = widths.get(lines);
+  if (known !== undefined) return known;
+  const width = lines.reduce((most, line) => Math.max(most, columnsOf(wordsOf(line))), 0);
+  widths.set(lines, width);
+  return width;
+};
+
+export function Code(props: CodeProps): JSX.Element {
+  const painted = createMemo((before?: Painted) => repaint(props.text, props.language, before));
+  const parts = createMemo((before?: readonly Part[]) => partsOf(painted().lines, before));
+  const total = (): number => painted().lines.length;
   const marked = createMemo(() =>
-    props.line === undefined ? undefined : Math.min(props.line, lines().length) - 1,
+    props.line === undefined ? undefined : Math.min(props.line, total()) - 1,
   );
-  /** Of its own lines the one that is marked. */
-  const markIn = ({ from, lines: own }: Part): number | undefined => {
-    const at = (marked() ?? -1) - from;
-    return at >= 0 && at < own.length ? at : undefined;
-  };
+  let view: HTMLElement | undefined;
+  let all: HTMLElement | undefined;
+  let ruler: HTMLElement | undefined;
+  let field: FieldHand | undefined;
+  let finder: HTMLInputElement | undefined;
+
   /** Without an observer everything is in sight. */
   const isBlind = typeof IntersectionObserver !== 'function';
-  /** What a part does when it is about to be seen. */
-  const waiting = new Map<Element, () => void>();
-  let view: HTMLElement | undefined;
+  /** The parts that were in sight by now, or nearly. */
+  const [seen, setSeen] = createSignal<ReadonlySet<number>>(new Set());
+  const boxes = new Map<number, HTMLElement>();
+  const keys = new Map<Element, number>();
   let observer: IntersectionObserver | undefined;
+  /** How much of it is in sight, in pixels: the field is no smaller. */
+  const [room, setRoom] = createSignal({ across: 0, down: 0 });
+  onSettled(() => {
+    if (view === undefined) return;
+    const element = view;
+    const measure = (): void => {
+      setRoom({ across: element.clientWidth, down: element.clientHeight });
+    };
+    measure();
+    const sizes = new ResizeObserver(measure);
+    sizes.observe(element);
+    return () => sizes.disconnect();
+  });
   onSettled(() => {
     if (isBlind || view === undefined) return;
-    const seen = (entries: readonly IntersectionObserverEntry[]): void => {
-      for (const { target, isIntersecting } of entries) {
-        if (!isIntersecting) continue;
-        observer?.unobserve(target);
-        waiting.get(target)?.();
-        waiting.delete(target);
-      }
-    };
-    observer = new IntersectionObserver(seen, { root: view, rootMargin: '600px 0px' });
-    for (const part of waiting.keys()) observer.observe(part);
+    observer = new IntersectionObserver(
+      (entries) => {
+        const news = entries.filter(({ isIntersecting }) => isIntersecting);
+        if (news.length === 0) return;
+        for (const { target } of news) observer?.unobserve(target);
+        const now = news.flatMap(({ target }) => keys.get(target) ?? []);
+        setSeen((was) => new Set([...was, ...now]));
+      },
+      { root: view, rootMargin: '600px 0px' },
+    );
+    for (const element of keys.keys()) observer.observe(element);
     return () => observer?.disconnect();
   });
+
+  const sight = createSight(() => ({ view, all, ruler, painted: untrack(painted) }));
+  const [caret, setCaret] = createSignal<Marked | undefined>();
+  /** Where somebody is: at the caret, at what is marked, else at the first line in sight. */
+  const place = (): Marked => {
+    if (field !== undefined) return field.marked();
+    const at = sight.marked();
+    if (at !== undefined && sight.isIn(at.from)) return at;
+    const top = sight.top();
+    return { from: top, to: top };
+  };
+  const focus = (): void => {
+    if (field === undefined) view?.focus({ preventScroll: true });
+    else field.focus();
+  };
+  const mark = (span: Span): void => {
+    if (field === undefined) sight.mark(span);
+    else field.mark(span);
+  };
+
+  const finding = createFinding(
+    () => props.text,
+    (from, to) => {
+      sight.reveal({ from, to }, true);
+      // Then there is this one way to see it.
+      if (!canHighlight()) sight.mark({ from, to });
+    },
+  );
+  const find = (): void => {
+    const at = place();
+    const words = wordsFrom(untrack(() => props.text).slice(at.from, at.to));
+    if (finder?.isConnected === true) {
+      finder.focus();
+      finder.select();
+    } else finding.open(at.from, words);
+  };
+  const stopFinding = (): void => {
+    const hit = finding.hits()[finding.front() ?? -1];
+    const { length } = finding.words();
+    finding.close();
+    finder = undefined;
+    focus();
+    // Whoever goes on typing does so there.
+    if (hit !== undefined) mark({ from: hit, to: hit + length });
+  };
+  /** Pressed twice: the same word is marked wherever it is. */
+  const [same, setSame] = createSignal('');
+  const spansOf = (starts: readonly number[], length: number): readonly Span[] =>
+    starts.map((from) => ({ from, to: from + length }));
+  const lights = createMemo((): Readonly<Record<Highlighted, readonly Span[]>> => {
+    const { length } = finding.words();
+    const hits = spansOf(finding.hits(), length);
+    const front = hits[finding.front() ?? -1];
+    return {
+      'lol-find': hits.filter((hit) => hit !== front),
+      'lol-front': front === undefined ? [] : [front],
+      'lol-same': spansOf(samesOf(props.text, same()), same().length),
+    };
+  });
+  // The words of a part are others once it has its colours, or is changed: they are marked anew.
+  createEffect(
+    () => ({ lights: lights(), parts: parts(), seen: seen(), starts: painted().starts }),
+    ({ lights: all, parts: drawn, seen: now, starts }) => {
+      const shown = drawn.flatMap(({ key, from, lines }): readonly Box[] => {
+        const element = boxes.get(key);
+        if (element === undefined || !(isBlind || now.has(key))) return [];
+        const to = starts[from + lines.length] ?? Number.POSITIVE_INFINITY;
+        return [{ element, from: starts[from] ?? 0, to }];
+      });
+      for (const [name, spans] of Object.entries(all)) highlight(name as Highlighted, shown, spans);
+    },
+  );
+  onCleanup(() => {
+    for (const name of ['lol-find', 'lol-front', 'lol-same'] as const) highlight(name, [], []);
+  });
+
+  /** The change that is looked at: what it was tells it from the others, wherever it is by now. */
+  const [asked, setAsked] = createSignal<Hunk | undefined>();
+  const open = createMemo((): number | undefined => {
+    const was = asked()?.was;
+    if (was === undefined) return undefined;
+    const at = props.hunks.findIndex((one) => one.was[0] === was[0] && one.was[1] === was[1]);
+    return at < 0 ? undefined : at;
+  });
+  const lineStart = (line: number): number => painted().starts[line] ?? props.text.length;
+  const goTo = (hunk: Hunk): void => {
+    const at = lineStart(hunk.now[0]);
+    sight.reveal({ from: at, to: at }, true);
+  };
+  const toChange = (way: 1 | -1): void => {
+    const { hunks } = props;
+    const now = open();
+    const line = lineAt(painted().starts, place().from);
+    const near = way > 0 ? hunks.findIndex((one) => one.now[1] >= line) : -1;
+    const before = hunks.findLastIndex((one) => one.now[0] < line);
+    const at = now === undefined ? (way > 0 ? near : before) : now + way;
+    const hunk = hunks[at];
+    if (hunk === undefined) return;
+    goTo(hunk);
+    setAsked(hunk);
+  };
+  const revert = (hunk: Hunk): void => {
+    const next = applied(props.was ?? '', props.text, hunk);
+    props.onEdit?.();
+    flush();
+    field?.put(next);
+  };
+  /** Answers whether there was something to close. */
+  const closeOne = (): boolean => {
+    if (open() !== undefined) setAsked(undefined);
+    else if (finding.isOpen()) stopFinding();
+    else return false;
+    return true;
+  };
+
   /**
    * All of its text is on the page at once, to be searched and copied. The colours, an element for
    * each word, come as it is scrolled to: a large file has more of them than a page can take.
    */
-  const show = (part: Part): JSX.Element => {
-    const [isSeen, setIsSeen] = createSignal(isBlind);
-    const numbers = part.lines.map((_, n) => part.from + n + 1).join('\n');
+  const show = (part: () => Part): JSX.Element => {
+    const key = untrack(() => part().key);
+    const lines = createMemo(() => part().lines);
+    const end = createMemo(() => part().end);
+    const isSeen = createMemo(() => isBlind || seen().has(key));
+    /** Of its own lines the one that is marked. */
+    const markedIn = createMemo((): number | undefined => {
+      const at = (marked() ?? -1) - part().from;
+      return at >= 0 && at < part().lines.length ? at : undefined;
+    });
+    let element: HTMLElement | undefined;
+    let draw: ((drawing: Drawing) => void) | undefined;
+    const drawing = (): Drawing => ({ lines: lines(), end: end(), isColoured: isSeen() });
+    // With the page itself and not after it: what is marked in these words is marked then.
+    createRenderEffect(drawing, (next) => draw?.(next));
+    onCleanup(() => {
+      boxes.delete(key);
+      if (element === undefined) return;
+      keys.delete(element);
+      observer?.unobserve(element);
+    });
     return (
       <span
         class={styles.part}
-        style={{ '--lines': `${part.lines.length}`, '--at': `${markIn(part) ?? 0}` }}
-        data-n={numbers}
-        data-marked={markIn(part) === undefined ? undefined : 'true'}
-        ref={(element) => {
-          if (isBlind) return;
-          waiting.set(element, () => setIsSeen(true));
-          observer?.observe(element);
+        style={{ '--lines': `${part().lines.length}`, '--at': `${markedIn() ?? 0}` }}
+        data-n={part()
+          .lines.map((_, n) => part().from + n + 1)
+          .join('\n')}
+        data-marked={markedIn() === undefined ? undefined : 'true'}
+        ref={(own) => {
+          element = own;
+          keys.set(own, key);
+          observer?.observe(own);
         }}
       >
-        <span class={styles.lines}>
-          {isSeen()
-            ? part.lines.map((line, n) => [
-                n === 0 ? '' : '\n',
-                line.map(([colour, words]) =>
-                  colour === undefined ? words : <span class={styles[colour]}>{words}</span>,
-                ),
-              ])
-            : part.lines.map(plain).join('\n')}
-          {part.end}
-        </span>
+        <span
+          ref={(own) => {
+            boxes.set(key, own);
+            // Its words are there with it: a part that comes later may have no other turn.
+            draw = createDrawn(own, styles);
+            draw(untrack(drawing));
+          }}
+          class={styles.lines}
+        />
       </span>
     );
   };
   return (
-    // A key scrolls what has the focus.
-    <section
-      ref={(element) => {
-        view = element;
-        props.ref(element);
-      }}
-      class={styles.code}
+    <div
+      class={styles.view}
       style={{
-        '--digits': `${String(lines().length).length}`,
-        '--widest': `${widest(props.text)}`,
+        '--across': `${room().across}px`,
+        '--down': `${room().down}px`,
+        '--digits': `${String(total()).length}`,
+        '--widest': `${parts().reduce((most, { lines }) => Math.max(most, widthOf(lines)), 0)}`,
       }}
-      tabindex="0"
-      aria-label={props.label}
-      onScroll={(event) => props.onScroll?.(event)}
     >
-      <pre class={styles.all}>
-        <For each={partsOf(lines())}>{show}</For>
-      </pre>
-    </section>
+      {/* A key scrolls what has the focus; while somebody types that is the field. */}
+      <section
+        ref={(element) => {
+          view = element;
+          element.addEventListener('keydown', (event) => {
+            if (event.key === 'Escape' && !event.defaultPrevented && closeOne())
+              event.preventDefault();
+          });
+          props.ref({
+            ...{ view: element, focus, find, toChange, still: sight.still },
+            findNext: (way) => {
+              if (finding.isOpen()) finding.step(way);
+              else find();
+            },
+          });
+        }}
+        class={styles.code}
+        tabindex={props.isEdited ? -1 : 0}
+        aria-label={props.label}
+        onScroll={(event) => props.onScroll?.(event)}
+        onPointerDown={() => setSame('')}
+        onDblClick={() => {
+          if (!props.isEdited) setSame(sight.words().trim());
+        }}
+      >
+        <div class={styles.sheet}>
+          <Show when={props.isEdited}>
+            <Show when={caret()}>
+              {(now) => (
+                <div
+                  class={styles.here}
+                  style={{ '--at': `${lineAt(painted().starts, now().to)}` }}
+                />
+              )}
+            </Show>
+            <Field
+              text={props.text}
+              name={props.name}
+              label={props.label}
+              language={props.language}
+              total={total()}
+              begin={place()}
+              ref={(hand) => {
+                field = hand;
+              }}
+              onType={props.onType}
+              onCaret={(now, isTyped) => {
+                setCaret(now);
+                if (isTyped) sight.reveal({ from: now.to, to: now.to }, false);
+              }}
+              onPage={sight.page}
+              onEscape={closeOne}
+            />
+          </Show>
+          <Show when={props.hunks.length > 0}>
+            <Gutter
+              hunks={props.hunks}
+              was={props.was ?? ''}
+              language={props.language}
+              open={open()}
+              onOpen={(at) => setAsked(at === undefined ? undefined : props.hunks[at])}
+              onRevert={props.onEdit === undefined ? undefined : revert}
+              onLeave={focus}
+            />
+          </Show>
+          <pre
+            ref={(element) => {
+              all = element;
+            }}
+            class={styles.all}
+            aria-hidden={props.isEdited ? 'true' : undefined}
+          >
+            <For each={parts()} keyed={(part) => part.key}>
+              {show}
+            </For>
+          </pre>
+          <span
+            ref={(element) => {
+              ruler = element;
+            }}
+            class={styles.ruler}
+            aria-hidden="true"
+          />
+        </div>
+      </section>
+      <Show when={props.hunks.length > 0}>
+        <Strip hunks={props.hunks} total={total()} onGo={goTo} />
+      </Show>
+      <Show when={finding.isOpen()}>
+        <FindBar
+          finding={finding}
+          ref={(element) => {
+            finder = element;
+          }}
+          onClose={stopFinding}
+        />
+      </Show>
+    </div>
   );
 }

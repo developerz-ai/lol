@@ -4,9 +4,11 @@ import { mountOver } from '@ultimat3/render/client';
 import { deckStrings } from '@web/i18n/deck';
 import { flush } from 'solid-js';
 import { DeckApp } from './app';
+import { createSignedOut } from './files/signed-out';
 import { createNav, type Nav, type NavHost } from './nav/nav';
 import { startKit } from './parts/kit';
 import { setOver } from './parts/later';
+import { hearInstall } from './setup/install';
 import { fakeDeck, type Stage } from './stage/fake-deck';
 import { memoryHost } from './stage/host';
 import { bare, empty, sample } from './stage/sample';
@@ -31,6 +33,10 @@ export interface StageHook {
       /** What a browser has for the page when it is loaded again. */
       readonly history: Pick<NavHost['history'], 'state'>;
       readonly flush: () => void;
+      /** The hub says that nobody is signed in any more. */
+      readonly signOut: () => void;
+      /** How often the page went to where one signs in. */
+      readonly left: () => number;
     },
   ) => void;
   /** Where terminals come from; unset, as for a picture: the real ones. */
@@ -47,13 +53,22 @@ const SCENES: Readonly<Record<SceneName, () => Scene>> = {
 
 export function mount(el: HTMLElement, props: StageProps): () => void {
   startKit();
+  const deafen = hearInstall();
   const stage = fakeDeck(SCENES[props.scene ?? 'sample']());
   const host = memoryHost(props.at);
   const nav = createNav(host);
   if (props.sheet !== undefined) nav.open({ name: props.sheet });
   const hook = globalThis as StageHook;
-  hook.lolStage?.({ ...stage, nav, history: host.history, flush });
-  const app = (): JSX.Element => <DeckApp deck={stage.deck} nav={nav} strings={deckStrings} />;
+  let left = 0;
+  const out = createSignedOut(() => {
+    left += 1;
+  });
+  hook.lolStage?.({
+    ...{ ...stage, nav, history: host.history, flush, signOut: out.tell, left: () => left },
+  });
+  const app = (): JSX.Element => (
+    <DeckApp deck={stage.deck} nav={nav} strings={deckStrings} out={out} />
+  );
   const { lolXterm, lolOver } = hook;
   if (lolOver !== undefined) setOver(lolOver);
   const stop = mountOver(el, (root) =>
@@ -65,5 +80,6 @@ export function mount(el: HTMLElement, props: StageProps): () => void {
   return () => {
     stop();
     nav.stop();
+    deafen();
   };
 }

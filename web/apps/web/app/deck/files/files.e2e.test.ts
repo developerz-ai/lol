@@ -1,8 +1,21 @@
 // The files window in a real browser, over a relay with made-up servers: what depends on how a
 // browser lays out lines, which no test without one can see.
-import { afterAll, allowHost, e2eTest, expect, type PageLike, pressKey } from '@ultimat3/testing';
+import {
+  afterAll,
+  allowHost,
+  consoleMessages,
+  e2eTest,
+  expect,
+  type PageLike,
+  pressKey,
+} from '@ultimat3/testing';
 import { startFake } from '../../../../../packages/relay/dev/fake-relay';
 
+const FILES = `[...document.querySelectorAll('main button')].find((one) => one.innerText.trim() === 'Files')`;
+const ROWS = `[...document.querySelectorAll('dialog [role="treeitem"]')]`;
+/** The row of a file or folder, by its name without the letters of its sign. */
+const row = (name: string): string =>
+  `${ROWS}.find((one) => one.children[1].textContent === ${JSON.stringify(name)})`;
 const LINES = 3000;
 const WIDE = 400;
 
@@ -34,17 +47,19 @@ const start = async (page: PageLike) => {
     await until(`document.body.innerText.includes(':${relay.port}')`);
     await run(`document.querySelector('h2 ~ div button').click()`);
   } else {
+    // Each case has a window nobody was in before: it would open where the last one left it.
     await page.goto('/deck');
+    await run(`sessionStorage.removeItem('lol.files')`);
   }
   await until(`document.querySelector('a[href$="/demo2.3"]')`);
   await run(`document.querySelector('a[href$="/demo2.3"]').click()`);
-  await until(`document.querySelector('button[aria-label^="Files"]')`);
+  await until(FILES);
   return { run, until, press };
 };
 
 e2eTest('a long file keeps its place between Read and Edit, and is all there', async ({ page }) => {
   const { run, until, press } = await start(page);
-  await run(`document.querySelector('button[aria-label^="Files"]').click()`);
+  await run(`${FILES}.click()`);
   await until(`document.querySelector('dialog nav [aria-expanded]')`);
   await press('README.md');
   await until(
@@ -66,31 +81,26 @@ e2eTest('a long file keeps its place between Read and Edit, and is all there', a
   const typed = await run<string>(`document.querySelector('dialog pre').textContent`);
   expect(typed.split('\n')).toHaveLength(LINES);
 
-  /** The number the reader has on its first line: from its height of a line, as both have it. */
-  const top = (tag: 'section' | 'textarea') =>
+  /** The number the reader has on its first line: from its height of a line. */
+  const top = () =>
     run<number>(`(() => {
-        const view = document.querySelector('dialog section ${tag}');
+        const view = document.querySelector('dialog section section');
         return Math.round(view.scrollTop / parseFloat(getComputedStyle(view).lineHeight));
       })()`);
   await run(`document.querySelector('dialog section section').scrollTop = 1500 * 19.5`);
   await until(`document.querySelectorAll('dialog pre span span span').length > 0`);
-  const before = await top('section');
+  const before = await top();
   expect(before).toBeGreaterThan(1400);
   await press('Edit');
   await until(`document.querySelector('dialog textarea')`);
-  expect(await top('textarea')).toBe(before);
-  await press('Read');
-  await until(`document.querySelector('dialog pre')`);
-  expect(await top('section')).toBe(before);
-  // Both have all lines, each as high as the other's.
+  expect(await top()).toBe(before);
+  // The field lies over the lines, and is as high as all of them.
   const height = (tag: string) =>
     run<number>(`document.querySelector('dialog section ${tag}').scrollHeight`);
-  const read = await height('section');
-  await press('Edit');
-  await until(`document.querySelector('dialog textarea')`);
-  expect(Math.abs((await height('textarea')) - read)).toBeLessThan(20);
+  expect(Math.abs((await height('textarea')) - (await height('pre')))).toBeLessThan(20);
   await press('Read');
-  await until(`document.querySelector('dialog pre')`);
+  await until(`document.querySelector('dialog textarea') === null`);
+  expect(await top()).toBe(before);
 
   // To the end of the widest line: its last word is in sight, and so are the numbers.
   const seen = await run<{ readonly end: boolean; readonly number: boolean }>(`(async () => {
@@ -128,9 +138,9 @@ e2eTest('from a path in a terminal to its line, by name to another', async ({ pa
     })()`);
   const shown = () =>
     run<string>(`(() => {
-      const row = [...document.querySelectorAll('dialog nav [aria-current]')].at(-1);
+      const row = ${ROWS}.find((one) => one.ariaSelected === 'true');
       const file = document.querySelector('dialog section section');
-      return [row?.lastElementChild.textContent, file?.ariaLabel.split('/').at(-1),
+      return [row?.children[1].textContent, file?.ariaLabel.split('/').at(-1),
         file === document.activeElement].join(' ');
     })()`);
   // It takes the keys by itself; before that a letter is a shortcut of the page.
@@ -149,7 +159,7 @@ e2eTest('from a path in a terminal to its line, by name to another', async ({ pa
   await mouse('mousedown', down);
   await mouse('mouseup', down);
   await until(`document.querySelector('dialog pre [data-marked]')`);
-  await until(`document.querySelectorAll('dialog nav [aria-current]').length > 0`);
+  await until(`${ROWS}.some((one) => one.ariaSelected === 'true')`);
   expect(await shown()).toBe('refund.ts refund.ts true');
   const at = `document.querySelector('dialog [data-marked]').style.getPropertyValue('--at')`;
   expect(await run<string>(at)).toBe('4');
@@ -203,7 +213,7 @@ e2eTest(
     const sent = await run<readonly string[]>(`window.sent`);
     expect(sent.find((one) => one.includes('201~ b'))).toEndWith('echo a[201~ b');
 
-    await run(`document.querySelector('button[aria-label^="Files"]').click()`);
+    await run(`${FILES}.click()`);
     await until(`document.querySelector('dialog nav [aria-expanded]')`);
     await run(`(() => {
     const words = document.createElement('p');
@@ -229,5 +239,156 @@ e2eTest(
       getSelection().selectAllChildren(words);
     })()`);
     expect(await fire('copy', `document.getElementById('other')`)).toBe('');
+  },
+);
+
+e2eTest('the tree under the keys and the mouse, as a browser has them', async ({ page }) => {
+  const { run, until } = await start(page);
+  await run(`${FILES}.click()`);
+  await until(row('src'));
+  const hasKeys = (what: string) => run<boolean>(`document.activeElement === ${what}`);
+  // They are in the tree from the start, on its one row that Tab leads to.
+  await until(`document.activeElement === ${ROWS}[0]`);
+  await run(`${row('src')}.focus()`);
+  await pressKey(page, 'ArrowRight');
+  await until(row('index.ts'));
+  for (const key of 'mon') await pressKey(page, key);
+  expect(await hasKeys(row('money.ts'))).toBe(true);
+  await pressKey(page, 'Enter');
+  await until(`document.querySelector('dialog [data-file] pre')`);
+  expect(await hasKeys(row('money.ts'))).toBe(true);
+  expect(
+    await run<string>(
+      `getComputedStyle(document.querySelector('dialog [title][role="tab"] span:last-child')).fontStyle`,
+    ),
+  ).toBe('italic');
+
+  // The menu is all in the window, however low the row is, and Escape is for it alone.
+  await run(`${row('money.ts')}.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true,
+    cancelable: true, clientX: innerWidth - 4, clientY: innerHeight - 4 }))`);
+  await until(`document.querySelector('dialog [role="menu"]')?.matches(':popover-open')`);
+  await run(`${row('money.ts')}.dispatchEvent(new PointerEvent('pointerup', { bubbles: true }))`);
+  const box = await run<{
+    readonly right: number;
+    readonly bottom: number;
+    readonly fits: boolean;
+  }>(`(() => {
+    const menu = document.querySelector('dialog [role="menu"]');
+    const { left, top, right, bottom } = menu.getBoundingClientRect();
+    return { right: innerWidth - right, bottom: innerHeight - bottom,
+      fits: left >= 0 && top >= 0 && menu.scrollHeight <= menu.clientHeight };
+  })()`);
+  expect(box.fits).toBe(true);
+  expect(Math.min(box.right, box.bottom)).toBeGreaterThanOrEqual(0);
+  await pressKey(page, 'Escape');
+  await until(`document.querySelector('dialog [role="menu"]') === null`);
+  expect(await hasKeys(row('money.ts'))).toBe(true);
+
+  /** F2, which is none of the keys that can be pressed here. */
+  const rename = () =>
+    run(`document.activeElement.dispatchEvent(new KeyboardEvent('keydown', { key: 'F2',
+      bubbles: true, cancelable: true }))`);
+  // Another name: what is marked is the name without its ending, and Escape leaves it as it is.
+  await rename();
+  const field = `document.querySelector('dialog [role="tree"] input')`;
+  await until(field);
+  expect(
+    await run<string>(`${field}.value.slice(${field}.selectionStart, ${field}.selectionEnd)`),
+  ).toBe('money');
+  await pressKey(page, 'Escape');
+  await until(`${field} === null`);
+  expect(await hasKeys(row('money.ts'))).toBe(true);
+  await rename();
+  await until(field);
+  for (const key of 'cash') await pressKey(page, key);
+  await pressKey(page, 'Enter');
+  await until(row('cash.ts'));
+  await until(`document.querySelector('dialog [data-file]').ariaLabel.endsWith('/src/cash.ts')`);
+  await until(`document.activeElement === ${row('cash.ts')}`);
+
+  // Dropped on a folder it is in there.
+  await run(`(() => {
+    const dataTransfer = new DataTransfer();
+    const fire = (type, on) => on.dispatchEvent(new DragEvent(type, { dataTransfer, bubbles: true, cancelable: true }));
+    fire('dragstart', ${row('cash.ts')});
+    fire('dragover', ${row('orders')});
+    fire('drop', ${row('orders')});
+  })()`);
+  await until(
+    `document.querySelector('dialog [data-file]').ariaLabel.endsWith('/src/orders/cash.ts')`,
+  );
+
+  // Hidden, the side leaves the file all the room; it comes back to look for what is marked.
+  const side = `document.querySelector('dialog [role="separator"]').checkVisibility()`;
+  await pressKey(page, 'Control+b');
+  await until(`!${side}`);
+  await run(`(() => {
+    const words = document.createTreeWalker(document.querySelector('dialog pre'), NodeFilter.SHOW_TEXT);
+    while (!words.nextNode().data.includes('cents'));
+    const at = words.currentNode.data.indexOf('cents');
+    getSelection().setBaseAndExtent(words.currentNode, at, words.currentNode, at + 5);
+  })()`);
+  await pressKey(page, 'Control+Shift+f');
+  await until(side);
+  await until(`document.querySelector('dialog input[data-keys]')?.value === 'cents'`);
+  await until(`document.querySelectorAll('dialog mark').length > 1`);
+  await pressKey(page, 'ArrowDown');
+  await until(`document.querySelector('dialog pre [data-marked]')`);
+  expect(await hasKeys(`document.querySelector('dialog input[data-keys]')`)).toBe(true);
+});
+
+e2eTest(
+  'a question, a menu and a name end with the keys where they were, and no word of Solid',
+  async ({ page }) => {
+    const { run, until } = await start(page);
+    await run(`${FILES}.click()`);
+    await until(row('package.json'));
+    const asks = `document.querySelectorAll('dialog[open]').length > 1`;
+    const menu = async (name: string, does?: string): Promise<void> => {
+      await run(`${row(name)}.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true,
+      cancelable: true, clientX: 200, clientY: 200 }))`);
+      await until(`document.querySelector('[role="menu"]')`);
+      if (does !== undefined)
+        await run(`[...document.querySelectorAll('[role="menu"] button')]
+        .find((one) => one.textContent === '${does}').click()`);
+    };
+    const hasKeys = (name: string) => until(`document.activeElement === ${row(name)}`);
+    /** The way out has the keys: Enter presses it, and Escape is the browser's own. */
+    const leave = async (key: 'Enter' | 'Escape'): Promise<void> => {
+      await until(asks);
+      await until(`document.activeElement.closest('footer') !== null`);
+      await pressKey(page, key);
+      await until(`!(${asks})`);
+    };
+    await run(`${row('package.json')}.focus()`);
+    await pressKey(page, 'Delete');
+    await leave('Escape');
+    await hasKeys('package.json');
+    await pressKey(page, 'Delete');
+    await leave('Enter');
+    await hasKeys('package.json');
+    await menu('src', 'Delete');
+    await leave('Enter');
+    await hasKeys('src');
+    await menu('package.json');
+    await pressKey(page, 'Escape');
+    await hasKeys('package.json');
+    await menu('package.json', 'Rename');
+    await until(`document.querySelector('[role="tree"] input')`);
+    await pressKey(page, 'Escape');
+    await hasKeys('package.json');
+    // They were in the field that finds a file: it opens its list whenever it gets them.
+    await run(`document.querySelector('dialog input').focus()`);
+    await run(`(() => {
+    const dataTransfer = new DataTransfer();
+    const fire = (type, on) => on.dispatchEvent(new DragEvent(type, { dataTransfer, bubbles: true, cancelable: true }));
+    fire('dragstart', ${row('docs')});
+    fire('dragover', ${row('bin')});
+    fire('drop', ${row('bin')});
+  })()`);
+    await leave('Enter');
+    await hasKeys('package.json');
+    const said = (await consoleMessages(page)).map(({ text }) => text);
+    expect(said.filter((text) => /\[[A-Z]+(?:_[A-Z]+)+\]/.test(text))).toEqual([]);
   },
 );
