@@ -155,6 +155,33 @@ TEST_CASE("app: what is shown has no key that one of two knows, nor one that a s
     }
 }
 
+TEST_CASE("app: a colour code behind a part of a key that is one itself hides none of it",
+          "[app]") {
+    // Failure first: the shorter one had its mark before the codes were gone, and then nobody knew
+    // the longer one.
+    const std::string whole = "outer-key-1234-5678-tail";
+    const config::Scrubber file{std::vector<std::string>{"key-1234-5678"}};
+    const config::Scrubber session{std::vector<std::string>{whole}};
+    const config::Scrubber both{std::vector<std::string>{whole, "outer-key-12"}};
+    for (std::size_t at = 1; at < whole.size(); ++at) {
+        const auto text =
+            "\ta " + whole.substr(0, at) + "\x1b[31m" + whole.substr(at) + "\x1b[0m z";
+        CAPTURE(at);
+        CHECK(shown_text({&file, &session}, text) == "    a «redacted» z");
+        CHECK(shown_text({&session, &file}, text) == "    a «redacted» z");
+        CHECK(shown_text({&both}, text) == "    a «redacted» z");
+        CHECK(scrub_text(both, text) == "    a «redacted» z");
+    }
+    // Within an escape sequence, which is not shown, and between two.
+    CHECK(shown_text(
+              {&file},
+              "\x1b]8;;https://x.y/key-1234-5678\ahere\x1b]8;;\a \x1b[1mkey-1234-5678\x1b[0m\t.") ==
+          "here «redacted»    .");
+    // Nothing more is known without the codes: they stay.
+    CHECK(scrub_text(file, "\x1b[31mred\x1b[0m\tkey-1234-5678") ==
+          "\x1b[31mred\x1b[0m\t«redacted»");
+}
+
 TEST_CASE("app: a key split by colour codes is found in a stream and in what is stored", "[app]") {
     const auto secrets = scrubber();
     const std::string key{kKey};

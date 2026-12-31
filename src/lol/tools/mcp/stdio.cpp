@@ -284,8 +284,8 @@ private:
             printed_ += part;
             printed_ += more ? "" : "\n";
             line_ += part.size() + (more ? 0 : 1);
-            if (line_ > kLogLineBytes + (3 * far)) {
-                drop_middle(far);
+            if (line_ > kLogLineBytes + (3 * far) && drop_middle(far)) {
+                line.remove_prefix(std::min(line.size(), line.find_first_of(" \t")));
             }
         }
         keep_end(printed_, "", printed_max() + far);
@@ -294,16 +294,19 @@ private:
     // Of the last line_ bytes of printed_, all but what is shown of a line with `far` behind it,
     // and `far` at the end: not from within a key, as a line that is short once its keys are marked
     // is shown from there on, too. A mark stands for it where a key begins in front of it, else a
-    // blank: a key of a known shape is one only where a word starts.
-    void drop_middle(std::size_t far) {
+    // blank: a key of a known shape is one only where a word starts. Such a key may be of any
+    // length: one that starts in front of the end and has none yet goes with it. Then true: what
+    // comes is a part of it up to a blank.
+    bool drop_middle(std::size_t far) {
         const auto from = printed_.size() - line_;
         const auto text = std::string_view(printed_).substr(from);
         const auto found = secrets_in(text);
         const auto front = kLogLineBytes + far;
         const auto back = text.size() - far;
-        const auto begin = found.in_front(front);
-        auto end = found.behind(back);
-        if (end > back) {
+        const bool goes_on = found.open && found.open_from < back;
+        const auto begin = std::min(found.in_front(front), goes_on ? found.open_from : front);
+        auto end = goes_on ? text.size() : found.behind(back);
+        if (end > back && !goes_on) {
             // Keys that overlap, as those in a row of one letter do, are one span, and it may go on
             // in what comes: what is left starts with a whole one.
             const auto left = secrets_in(text.substr(back)).spans;
@@ -311,10 +314,11 @@ private:
         }
         const auto first = simd::utf8_floor(text, begin);
         const auto dropped = simd::utf8_floor(text, end) - first;
-        const auto instead = begin < front ? config::kRedacted : std::string_view(" ");
+        const auto instead = goes_on || begin < front ? config::kRedacted : std::string_view(" ");
         printed_.replace(from + first, dropped, instead);
         line_ += instead.size();
         line_ -= dropped;
+        return goes_on;
     }
 
     // So much of printed_ has the last lines in it, whatever stands between them.

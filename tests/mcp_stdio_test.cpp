@@ -515,6 +515,30 @@ TEST_CASE("mcp stdio: a key of one letter has no part in a longer row of it", "[
     }
 }
 
+TEST_CASE("mcp stdio: of a key of a known shape that goes on and on nothing is shown",
+          "[tools][mcp]") {
+    // Failure first: a mark stood for its start, and the rest behind that was a word like any
+    // other.
+    const auto far = lol::config::longest_secret(nullptr); // StdioTransport's
+    std::string tail;
+    while (tail.size() < 9 * far) {
+        tail += "aB3dE6gH9";
+    }
+    for (const auto at : {std::size_t{0}, std::size_t{190}, far, 2 * far, (3 * far) - 30}) {
+        for (const auto size : {(3 * far) + 201, 4 * far, (4 * far) + 7, 8 * far}) {
+            CAPTURE(at, size);
+            const auto said = last_words(std::string(at, '.') + " sk-" + tail.substr(0, size) +
+                                             " and more\nbye\n",
+                                         false,
+                                         nullptr);
+            INFO(said);
+            CHECK_FALSE(said.contains("aB3"));
+            CHECK_FALSE(said.contains("gH9"));
+            CHECK(said.ends_with("\nbye"));
+        }
+    }
+}
+
 TEST_CASE("mcp stdio: of a line on stdout no half mark is shown", "[tools][mcp]") {
     const auto said =
         last_words(std::string(195, 'x') + " sk-ABCD1234efgh5678IJKL9012\nbye\n", false, nullptr);
