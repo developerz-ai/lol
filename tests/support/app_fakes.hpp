@@ -96,7 +96,8 @@ public:
             for (const auto& a : args) {
                 cmd += a + ' ';
             }
-            throw std::runtime_error(std::format("{}failed: {}", cmd, r ? r->err : r.error()));
+            throw std::runtime_error(
+                std::format("{}failed: {}", cmd, r ? r->err.shown() : r.error()));
         }
         return r->out;
     }

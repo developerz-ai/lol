@@ -104,7 +104,7 @@ git config gpg.program "$PWD/../signer" && git config user.signingkey k &&
         const auto ran = lol::app::run_command(argv, root(dir));
         if (!ran || ran->exit != 0) {
             throw std::runtime_error(
-                std::format("{}: {}", command, ran ? ran->out + ran->err : ran.error()));
+                std::format("{}: {}", command, ran ? ran->out + ran->err.shown() : ran.error()));
         }
         return ran->out.substr(0, ran->out.find('\n'));
     }

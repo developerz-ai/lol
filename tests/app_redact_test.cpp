@@ -10,6 +10,7 @@
 
 #include <array>
 #include <string>
+#include <vector>
 
 using namespace lol;
 using namespace lol::app;
@@ -119,6 +120,79 @@ TEST_CASE("app: no observer sees a key, not even one split across text deltas", 
     CHECK(seen.text.contains("other "));
     CHECK_FALSE(seen.rest.contains(key));
     CHECK_FALSE(ui::text::sanitize(seen.rest).contains(key));
+}
+
+TEST_CASE("app: a key with a tab or a line break in it is found between colour codes", "[app]") {
+    // Failure first: the codes were dropped together with the tab and the return.
+    const config::Scrubber secrets{
+        std::vector<std::string>{"tab\tkey-1234-5678", "two-12\nend-34"}};
+    CHECK(scrub_text(secrets, "a tab\tkey-\x1b[31m1234-5678") == "a «redacted»");
+    CHECK(scrub_text(secrets, "a \x1b[31mtwo-12\x1b[0m\r\n\x1b[31mend-34\x1b[0m") ==
+          "a «redacted»");
+}
+
+TEST_CASE("app: what is shown has no key that one of two knows, nor one that a step makes",
+          "[app]") {
+    // Failure first: they looked one after the other, so the mark of a key that is a part of
+    // another left the rest of that; and nobody looked again at what sanitize() had made.
+    const std::string whole = "outer-key-1234-5678-tail";
+    const config::Scrubber file{std::vector<std::string>{"key-1234-5678"}};
+    const config::Scrubber session{std::vector<std::string>{whole, "with    blanks-9"}};
+    CHECK(shown_text({&file, &session}, "a " + whole + " z") == "a «redacted» z");
+    CHECK(shown_text({&session, &file}, "a " + whole + " z") == "a «redacted» z");
+    CHECK(shown_text({&file, nullptr}, "a key-1234-5678 z") == "a «redacted» z");
+    // A tab goes to the next of every four or eight columns: one of them makes the key.
+    const auto blanks = [](std::string_view s) { return ui::text::sanitize(s); };
+    const auto split = std::string("key-12\x1b[31m34-5678\x1b[0m");
+    for (std::size_t in_front = 0; in_front < 8; ++in_front) {
+        const auto text = split + "\n" + std::string(in_front, '.') + "with\tblanks-9";
+        CAPTURE(in_front, blanks(text));
+        const auto shown = shown_text({&file, &session}, text);
+        CHECK_FALSE(shown.contains("with    blanks-9"));
+        CHECK_FALSE(shown.contains("5678"));
+        const auto stored = scrub_text(session, "\x1b[1m" + text);
+        CHECK_FALSE(ui::text::sanitize(stored).contains("with    blanks-9"));
+    }
+}
+
+TEST_CASE("app: a colour code behind a part of a key that is one itself hides none of it",
+          "[app]") {
+    // Failure first: the shorter one had its mark before the codes were gone, and then nobody knew
+    // the longer one.
+    const std::string whole = "outer-key-1234-5678-tail";
+    const config::Scrubber file{std::vector<std::string>{"key-1234-5678"}};
+    const config::Scrubber session{std::vector<std::string>{whole}};
+    const config::Scrubber both{std::vector<std::string>{whole, "outer-key-12"}};
+    for (std::size_t at = 1; at < whole.size(); ++at) {
+        const auto text =
+            "\ta " + whole.substr(0, at) + "\x1b[31m" + whole.substr(at) + "\x1b[0m z";
+        CAPTURE(at);
+        CHECK(shown_text({&file, &session}, text) == "    a «redacted» z");
+        CHECK(shown_text({&session, &file}, text) == "    a «redacted» z");
+        CHECK(shown_text({&both}, text) == "    a «redacted» z");
+        CHECK(scrub_text(both, text) == "    a «redacted» z");
+    }
+    // Within an escape sequence, which is not shown, and between two.
+    CHECK(shown_text(
+              {&file},
+              "\x1b]8;;https://x.y/key-1234-5678\ahere\x1b]8;;\a \x1b[1mkey-1234-5678\x1b[0m\t.") ==
+          "here «redacted»    .");
+    // Nothing more is known without the codes: they stay.
+    CHECK(scrub_text(file, "\x1b[31mred\x1b[0m\tkey-1234-5678") ==
+          "\x1b[31mred\x1b[0m\t«redacted»");
+}
+
+TEST_CASE("app: a key with a tab in it is hidden whole in every column", "[app]") {
+    // The marks are moved to where the key is once each tab is four blanks, which it is in every
+    // column: were it as wide as a terminal's, the key's last letters would show.
+    const config::Scrubber known{std::vector<std::string>{"abcdef\tSECRET"}};
+    for (std::size_t column = 0; column <= 16; ++column) {
+        const std::string before(column, 'x');
+        CAPTURE(column);
+        CHECK(shown_text({&known}, before + " abcdef\tSECRET") == before + " «redacted»");
+        CHECK(shown_text({&known}, before + "\t\x1b[1mabcdef\tSEC\x1b[0mRET\tz\nabcdef\tSECRET.") ==
+              before + "    «redacted»    z\n«redacted».");
+    }
 }
 
 TEST_CASE("app: a key split by colour codes is found in a stream and in what is stored", "[app]") {

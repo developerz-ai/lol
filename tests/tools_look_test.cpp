@@ -1,3 +1,4 @@
+#include "lol/config/scrub.hpp"
 #include "lol/os/places.hpp"
 #include "lol/tools/builtin.hpp"
 #include "lol/tools/executor.hpp"
@@ -5,6 +6,7 @@
 #include "lol/tools/web/look.hpp"
 
 #include "support/cdp_fakes.hpp"
+#include "support/fake_key.hpp"
 #include "support/net_fakes.hpp"
 #include "support/process_state.hpp"
 #include "support/tools_fakes.hpp"
@@ -215,6 +217,30 @@ TEST_CASE("look: a browser that exits at once says what it printed", "[tools][we
     CHECK(got.error().starts_with("chrome: exited before it opened a page: "));
     CHECK(got.error().find("cannot open display") != std::string::npos);
     check_nothing_left(traces, profile);
+}
+
+TEST_CASE("look: a browser's last words have no key that went over several lines",
+          "[tools][web][look]") {
+    // Failure first: its line breaks were blanks before anybody looked for one.
+    const config::Scrubber known{std::vector<std::string>{std::string(lol::test::kWideKey)}};
+    lol::test::TempDir dir;
+    Traces traces;
+    boost::asio::io_context ioc;
+    const auto exe =
+        test::put(dir,
+                  "chromium",
+                  std::format("#!/bin/sh\necho 'a\n{}\nb' >&2\nexit 1\n", lol::test::kWideKey));
+    std::filesystem::permissions(exe, std::filesystem::perms::owner_all);
+    const auto got = lol::test::net::run(ioc,
+                                         look_once({.exe = exe,
+                                                    .profile_dir = dir.path() / "profile",
+                                                    .hooks = traces.hooks(),
+                                                    .known = &known},
+                                                   "http://127.0.0.1:1/",
+                                                   tools::web::kDesktop));
+    REQUIRE_FALSE(got.has_value());
+    CHECK(got.error() ==
+          std::format("chrome: exited before it opened a page: a {} b", config::kRedacted));
 }
 
 TEST_CASE("look: a browser whose system libraries are missing says which, and the way out",

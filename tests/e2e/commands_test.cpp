@@ -1,4 +1,5 @@
 // The REPL's own commands, `!cmd`, `@path`, `@agent`, Tab and Esc, through a real terminal.
+#include "../support/fake_key.hpp" // shared with the unit tests
 #include "support/repl.hpp"
 #include <unistd.h>
 
@@ -287,6 +288,20 @@ TEST_CASE("e2e: !cmd never shows or sends the provider key", "[e2e]") {
     REQUIRE(repl.done());
     CHECK_FALSE(repl.out().contains("e2e-not-a-real-key"));
     CHECK(repl.asked_with("e2e-not-a-real-key") == 0);
+    CHECK(repl.quit());
+}
+
+TEST_CASE("e2e: !cmd never shows or sends a key with a tab in it", "[e2e]") {
+    // Failure first: the tab was four spaces before a key was looked for.
+    Repl repl{answers({"ok"})};
+    repl.world().set("BRAVE_API_KEY=one-1111-of-it\ttwo-2222-of-it");
+    repl.start();
+    repl.type(R"(!printf 'key=one-%d-of-it\ttwo-%d-of-it\n' 1111 2222)");
+    REQUIRE(repl.shows("(exit 0, "));
+    repl.type("and?");
+    REQUIRE(repl.done());
+    CHECK_FALSE(lol::test::holds_part_of_wide(repl.out()));
+    CHECK(repl.asked_with("-1111-") == 0);
     CHECK(repl.quit());
 }
 

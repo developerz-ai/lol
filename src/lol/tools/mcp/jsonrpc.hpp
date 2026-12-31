@@ -91,6 +91,9 @@ public:
     [[nodiscard]] std::expected<void, std::string>
     feed(std::string_view bytes, const std::function<void(std::string_view)>& on_line);
 
+    // What came behind the last line break: at the end of the stream a line as well.
+    [[nodiscard]] std::string_view rest() const { return partial_; }
+
 private:
     std::size_t cap_;
     std::string partial_;

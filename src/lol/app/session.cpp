@@ -133,7 +133,8 @@ bool forge_available(const fs::path& repo_root, const CommandOwner& owner) {
     const std::vector<std::string> gh_auth{"gh", "auth", "token", "--hostname", "github.com"};
     const auto authed = run_command(gh_auth, repo_root, probe_limit(), gh_owner);
     if (!authed || authed->exit != 0) {
-        log::warn("forge tools off: gh auth token: {}", authed ? authed->err : authed.error());
+        log::warn("forge tools off: gh auth token: {}",
+                  authed ? authed->err.shown() : authed.error());
         return false;
     }
     return true;
@@ -434,12 +435,18 @@ std::expected<void, Error> Session::open_config() {
         };
         // Held for the session: a maintenance prune in another lol never moves it while it
         // works here. A prune that moved it before the hold took makes it be made again.
-        auto wt = ensure_worktree(repo_root_, launch_.run.worktree, within(kCommandTimeout), setup);
+        const auto ready = [&] {
+            return ensure_worktree(repo_root_,
+                                   launch_.run.worktree,
+                                   within(kCommandTimeout),
+                                   setup,
+                                   scrubber_.operator->());
+        };
+        auto wt = ready();
         for (int again = 0; wt && !worktree_hold_ && again < 2; ++again) {
             worktree_hold_ = hold_live(wt->path);
             if (!worktree_hold_) {
-                wt = ensure_worktree(
-                    repo_root_, launch_.run.worktree, within(kCommandTimeout), setup);
+                wt = ready();
             }
         }
         if (!wt) {
@@ -467,7 +474,9 @@ std::expected<void, Error> Session::open_config() {
 }
 
 CommandOwner Session::command_owner() {
-    return {.stop = stop_commands_.get_token(), .guard = guard_ ? &*guard_ : nullptr};
+    return {.stop = stop_commands_.get_token(),
+            .guard = guard_ ? &*guard_ : nullptr,
+            .scrubber = [this] { return scrubber_.operator->(); }};
 }
 
 CommandOwner Session::harness_owner() {
@@ -719,14 +728,16 @@ std::expected<void, Error> Session::open_tools() {
     mcp_options.stdio.hooks = {
         .on_spawn = [this](pid_t pgid, std::string_view cmd) { return on_spawn(pgid, cmd); },
         .on_exit = [this](std::uint64_t token) { on_exit(token); }};
+    mcp_options.stdio.scrubber = [this] { return scrubber_.operator->(); };
     mcp_ = std::make_unique<tools::mcp::Manager>(
         io_.get_executor(), std::move(mcp_options), nullptr, web_http_.get());
     // Dials nothing: the first mcp call does.
     mcp_->start(std::move(mcp_config));
     code_index_ = std::make_unique<tools::CodeIndex>(
-        *mcp_, tools::CodeIndexOptions{.log = [](const std::string& why) {
-            log::info("code graph: {}", why);
-        }});
+        *mcp_,
+        tools::CodeIndexOptions{
+            .log = [](const std::string& why) { log::info("code graph: {}", why); },
+            .scrubber = [this] { return scrubber_.operator->(); }});
     tool_services_->code_index = code_index_.get();
 
     // Main and workers get every tool; explore and review agents the reading ones only.
@@ -899,7 +910,8 @@ std::expected<void, Error> Session::open_agent(agent::Observer* ui) {
             tools::SpawnHooks{
                 .on_spawn = [this](pid_t pgid,
                                    std::string_view cmd) { return on_spawn(pgid, cmd); },
-                .on_exit = [this](std::uint64_t token) { on_exit(token); }});
+                .on_exit = [this](std::uint64_t token) { on_exit(token); }},
+            [this] { return scrubber_.operator->(); });
     }
     auto helpers = make_helpers();
     if (!helpers) {
@@ -1020,7 +1032,7 @@ void Session::start_background() {
     background_->start_periodic(
         "maintenance",
         std::chrono::duration_cast<std::chrono::milliseconds>(store::Maintenance::kEvery),
-        maintenance_task(paths_),
+        maintenance_task(paths_, store::system_now(), [this] { return scrubber_.operator->(); }),
         kMaintenanceAfter);
 }
 

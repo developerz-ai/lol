@@ -1,6 +1,7 @@
 #include "lol/app/worktree_git.hpp"
 
 #include "lol/app/log.hpp"
+#include "lol/config/scrub.hpp"
 #include "lol/os/process.hpp"
 
 #include <fcntl.h>
@@ -36,7 +37,7 @@ std::string_view trim(std::string_view s) {
 }
 
 std::string tail(std::string_view text, std::size_t max) {
-    return std::string{text.size() > max ? text.substr(text.size() - max) : text};
+    return std::string{config::last_marked(text, max)};
 }
 
 std::expected<CommandResult, Error>
@@ -71,7 +72,7 @@ git_ok(const RunCommand& run, const fs::path& dir, std::initializer_list<std::st
         }
         return std::unexpected(
             Error{.exit = Exit::stopped,
-                  .message = std::format("{} failed: {}", cmd, trim(tail(r->err))),
+                  .message = std::format("{} failed: {}", cmd, trim(tail(r->err.shown()))),
                   .fix = {}});
     }
     if (r->truncated) { // half an answer is a wrong one: a changed file would look unchanged
@@ -122,11 +123,12 @@ patch_of(const RunCommand& run, const fs::path& dir, std::string_view commit) {
         std::string{commit}};
     auto r = run(argv, dir);
     if (!r || r->exit != 0) {
-        return std::unexpected(Error{.exit = Exit::stopped,
-                                     .message = std::format("cannot read the patch of {}: {}",
-                                                            commit,
-                                                            r ? trim(tail(r->err)) : r.error()),
-                                     .fix = {}});
+        return std::unexpected(
+            Error{.exit = Exit::stopped,
+                  .message = std::format("cannot read the patch of {}: {}",
+                                         commit,
+                                         r ? trim(tail(r->err.shown())) : r.error()),
+                  .fix = {}});
     }
     return std::move(r->out);
 }
@@ -396,7 +398,7 @@ stray_commit(const fs::path& tree, const std::string& branch, const RunCommand& 
     const auto sha = trim(stray->out);
     if (stray->exit != 0) {
         return std::optional<std::string>{
-            std::format("its commits on no branch cannot be listed: {}", trim(stray->err))};
+            std::format("its commits on no branch cannot be listed: {}", trim(stray->err.shown()))};
     }
     return sha.empty() ? std::optional<std::string>{}
                        : std::optional<std::string>{std::format(

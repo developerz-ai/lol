@@ -1,6 +1,7 @@
 #include "lol/app/shell.hpp"
 
 #include "lol/app/secret_env.hpp"
+#include "lol/config/scrub.hpp"
 #include "lol/tools/process.hpp"
 
 #include <boost/asio/co_spawn.hpp>
@@ -65,8 +66,12 @@ ProcessShell::run(std::string command, std::filesystem::path cwd) {
     if (!ran) {
         co_return std::unexpected(ran.error());
     }
+    auto output = ran->out + ran->err.shown();
+    if (ran->exit != 0) { // whoever asked quotes a line of it, by which nobody knows a key
+        output = config::scrubbed_lines(output, owner_.scrubber ? owner_.scrubber() : nullptr);
+    }
     co_return agent::ShellResult{
-        .exit_code = ran->exit, .output = ran->out + ran->err, .truncated = ran->truncated};
+        .exit_code = ran->exit, .output = std::move(output), .truncated = ran->truncated};
 }
 
 boost::asio::awaitable<std::expected<ProcessShell::Scan, std::string>>
@@ -108,8 +113,10 @@ ProcessShell::stream(std::vector<std::string> argv,
     }
     tools::SpawnSpec spec{
         .argv = std::move(argv), .cwd = std::move(cwd), .env = tools::child_environment(env)};
+    const auto* const known = owner_.scrubber ? owner_.scrubber() : nullptr;
     auto ran = co_await tools::stream_command(
         std::move(spec),
+        known,
         [&on_out](std::string_view chunk) { // the stream ends before this frame does
             on_out(chunk);
             return true;
@@ -119,7 +126,8 @@ ProcessShell::stream(std::vector<std::string> argv,
         co_return std::unexpected(ran.error());
     }
     if (ran->exit_code != 0) {
-        co_return std::unexpected(std::format("{}: exit {}: {}", what, ran->exit_code, ran->err));
+        co_return std::unexpected(
+            std::format("{}: exit {}: {}", what, ran->exit_code, ran->err.shown()));
     }
     co_return std::expected<void, std::string>{};
 }

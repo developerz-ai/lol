@@ -78,29 +78,30 @@ git(std::vector<std::string> args,
         .stdin_pipe = !input.empty(),
         .hooks = {.on_spawn = ctx.services.on_spawn, .on_exit = ctx.services.on_exit},
     };
-    auto run = co_await run_command(std::move(spec), kListCap, kGitDeadline, std::move(input));
+    auto run = co_await run_command(
+        std::move(spec), ctx.services.known(), kListCap, kGitDeadline, std::move(input));
     if (!run) {
         if (run.error().ends_with("command not found on PATH")) {
             co_return std::nullopt;
         }
         co_return std::unexpected(std::format("git {}: {}", sub, run.error()));
     }
-    if (run->exit_code == 128 && run->err.find("not a git repository") != std::string::npos) {
+    if (run->exit_code == 128 && run->err.contains("not a git repository")) {
         co_return std::nullopt;
     }
-    if (run->exit_code == 128 && run->err.find("dubious ownership") != std::string::npos) {
+    if (run->exit_code == 128 && run->err.contains("dubious ownership")) {
         // A checkout another user owns (a mount in a container): git refuses it, the walk still
         // honours .gitignore. Said, with git's own fix, never an error that stops the search.
         ctx.agent.reminders->push(std::format(
             "git refuses {} (\"dubious ownership\": another user owns it), so it was searched "
             "without git; .gitignore still applied. To let git in: {}",
             dir.string(),
-            safe_directory_command(run->err, dir)));
+            safe_directory_command(run->err.shown(), dir)));
         co_return std::nullopt;
     }
     if (run->exit_code != 0) {
         co_return std::unexpected(
-            std::format("git {} exited {}: {}", sub, run->exit_code, first_line(run->err)));
+            std::format("git {} exited {}: {}", sub, run->exit_code, first_line(run->err.shown())));
     }
     if (run->truncated) {
         co_return std::unexpected(std::format(

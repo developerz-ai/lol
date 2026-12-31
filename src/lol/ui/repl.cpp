@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cctype>
+#include <csignal>
 #include <cstddef>
 #include <cstdio>
 #include <cstdlib>
@@ -52,6 +53,20 @@ constexpr long kHistoryKept = 200; // isocline takes no more
 void open_history() {
     static std::once_flag once;
     std::call_once(once, [] { ic_set_history(nullptr, kHistoryKept); });
+}
+
+// The editor waits for a key in read(2), which isocline's handlers (SA_RESTART) have begin anew. A
+// signal that ends lol ends that wait: ThreadSanitizer, up to GCC 14 and Clang 18, runs the handler
+// of a signal that comes in a read only once the read is back, so lol lived on until the next key.
+// In any other build the handler runs at once, and this changes nothing.
+void let_signals_end_the_wait() noexcept {
+    for (const int sig : {SIGTERM, SIGHUP, SIGINT, SIGQUIT}) {
+        struct sigaction now{};
+        if (::sigaction(sig, nullptr, &now) == 0 && (now.sa_flags & SA_RESTART) != 0) {
+            now.sa_flags &= ~SA_RESTART;
+            ::sigaction(sig, &now, nullptr);
+        }
+    }
 }
 
 std::string_view trim_left(std::string_view s) noexcept {
@@ -294,6 +309,9 @@ Repl::create(Screen& screen, ReplHandler& handler, Pastes& pastes, ReplOptions o
     // Without its editor isocline keeps what it writes to itself until lol ends: the screen has the
     // prompt then.
     ic_set_prompt_marker(repl->editing_ ? "❯ " : "", "  ");
+    if (repl->editing_) {
+        let_signals_end_the_wait(); // isocline's first call, above, put its handlers there
+    }
     ic_enable_color(repl->options_.color);
     ic_enable_hint(false); // hints and inline help draw rows the Screen does not track
     ic_enable_inline_help(false);

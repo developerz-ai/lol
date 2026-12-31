@@ -13,7 +13,6 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
-#include <charconv>
 #include <format>
 #include <iterator>
 #include <system_error>
@@ -270,13 +269,9 @@ asio::awaitable<std::expected<GhOutput, std::string>> ProcessGhRunner::run(
     // With either of them gh writes into a pipe as to a terminal: its JSON is coloured, and no
     // answer parses.
     env.strip.insert(env.strip.end(), {"CLICOLOR_FORCE", "GH_FORCE_TTY"});
-    SpawnSpec spec{.argv = {"gh"},
-                   .cwd = cwd,
-                   .env = child_environment(env),
-                   .hooks = hooks_,
-                   .known = known()};
+    SpawnSpec spec{.argv = {"gh"}, .cwd = cwd, .env = child_environment(env), .hooks = hooks_};
     spec.argv.insert(spec.argv.end(), args.begin(), args.end());
-    auto r = co_await run_command(std::move(spec), kMaxOut, deadline_);
+    auto r = co_await run_command(std::move(spec), known(), kMaxOut, deadline_);
     if (!r) {
         co_return std::unexpected(r.error());
     }
@@ -306,15 +301,26 @@ std::string describe(const std::vector<std::string>& args) {
 
 namespace {
 
-std::expected<std::string, std::string> text_of(std::string_view label,
-                                                std::expected<GhOutput, std::string> r,
-                                                const config::Scrubber* known) {
+// Why gh failed: a line of it may be all that is told.
+Failed failed(std::string_view label, GhOutput ran, const config::Scrubber* known) {
+    constexpr std::size_t kLastWords = 600;
+    auto said = ran.err.shown().empty() ? config::Said(std::move(ran.out), kLastWords, known)
+                                        : std::move(ran.err);
+    auto why = std::format("{}: exit {}: {}",
+                           label,
+                           ran.exit_code,
+                           trimmed(config::last_marked(said.shown(), kLastWords)));
+    return Failed{.why = std::move(why), .said = std::move(said)};
+}
+
+std::expected<std::string, Failed> text_of(std::string_view label,
+                                           std::expected<GhOutput, std::string> r,
+                                           const config::Scrubber* known) {
     if (!r) {
-        return std::unexpected(std::format("{}: {}", label, r.error()));
+        return std::unexpected(Failed{.why = std::format("{}: {}", label, r.error())});
     }
     if (r->exit_code != 0) {
-        auto why = trimmed(config::last_bytes(r->err.empty() ? r->out : r->err, 600, known));
-        return std::unexpected(std::format("{}: exit {}: {}", label, r->exit_code, why));
+        return std::unexpected(failed(label, std::move(*r), known));
     }
     return std::move(r->out);
 }
@@ -433,19 +439,22 @@ std::optional<RateLimit> rate_limited(const GhOutput& out) {
     if (out.exit_code == 0) {
         return std::nullopt;
     }
-    std::string text = out.err + "\n" + out.out;
+    std::string text = out.out;
     std::ranges::transform(text, text.begin(), [](char c) {
         return static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
     });
+    const auto err = out.err.lower();
+    const auto says = [&err, &text](std::string_view s) {
+        return err.contains(s) || text.contains(s);
+    };
     constexpr std::array<std::string_view, 5> kSigns{"secondary rate limit",
                                                      "rate limit exceeded",
                                                      "http 429",
                                                      "abuse detection",
                                                      "too many requests"};
     // "API rate limit already exceeded for user ID …" names both words apart.
-    const bool exceeded = text.contains("rate limit") && text.contains("exceeded");
-    if (!exceeded &&
-        std::ranges::none_of(kSigns, [&text](std::string_view s) { return text.contains(s); })) {
+    const bool exceeded = says("rate limit") && says("exceeded");
+    if (!exceeded && std::ranges::none_of(kSigns, says)) {
         return std::nullopt;
     }
     // What a mutation did before the limit it would do again, and a comment may quote a limit.
@@ -454,16 +463,11 @@ std::optional<RateLimit> rate_limited(const GhOutput& out) {
     }
     RateLimit limit;
     constexpr std::string_view kHeader = "retry-after:";
-    if (const auto at = text.find(kHeader); at != std::string::npos) {
-        auto rest = std::string_view(text).substr(at + kHeader.size());
-        rest.remove_prefix(std::min(rest.size(), rest.find_first_not_of(' ')));
-        std::int64_t seconds = 0;
-        if (std::from_chars(rest.data(), rest.data() + rest.size(), seconds).ec == std::errc{} &&
-            seconds > 0) {
-            constexpr std::int64_t kMostSeconds =
-                std::int64_t{15} * 60; // a bigger ask is a broken header
-            limit.retry_after = std::chrono::seconds(std::min(seconds, kMostSeconds));
-        }
+    const auto told = err.number_behind(kHeader);
+    const auto seconds = (told ? told : config::number_behind(text, kHeader)).value_or(0);
+    if (seconds > 0) {
+        constexpr std::int64_t kMostSeconds = std::int64_t{15} * 60; // more is a broken header
+        limit.retry_after = std::chrono::seconds(std::min(seconds, kMostSeconds));
     }
     return limit;
 }
@@ -488,9 +492,9 @@ run_paced(GhRunner& gh, const std::vector<std::string>& args, const std::filesys
         const auto limit = r ? rate_limited(*r) : std::nullopt;
         if (!limit || tried >= state.rate_retries) {
             if (limit) {
-                r->err += std::format("\n(GitHub's rate limit held through {} waits; try again "
-                                      "in a few minutes)",
-                                      tried);
+                r->err.add(std::format("\n(GitHub's rate limit held through {} waits; try again "
+                                       "in a few minutes)",
+                                       tried));
             }
             co_return r;
         }
@@ -518,7 +522,7 @@ std::expected<void, std::string> refuse_partial(const json::value& response) {
     return {};
 }
 
-asio::awaitable<std::expected<std::string, std::string>>
+asio::awaitable<std::expected<std::string, Failed>>
 run_text(GhRunner& gh, std::vector<std::string> args, const std::filesystem::path& cwd) {
     const auto label = describe(args);
     auto r = co_await run_paced(gh, args, cwd);
@@ -536,9 +540,9 @@ run_raw(GhRunner& gh, std::string path, const std::filesystem::path& cwd) {
         std::vector<std::string> plain{"api", std::move(path)};
         r = co_await run_paced(gh, plain, cwd);
     }
-    co_return text_of(label, std::move(r), gh.known()).transform([](const std::string& s) {
-        return plain_text(s);
-    });
+    co_return text_of(label, std::move(r), gh.known())
+        .transform([](const std::string& s) { return plain_text(s); })
+        .transform_error([](const Failed& f) { return f.why; });
 }
 
 asio::awaitable<std::expected<json::value, std::string>>
@@ -556,14 +560,14 @@ run_json(GhRunner& gh, std::vector<std::string> args, const std::filesystem::pat
             !v.as_object().at("data").is_null()) {
             co_return v;
         }
-        auto why = trimmed(config::last_bytes(r->err.empty() ? r->out : r->err, 600, gh.known()));
-        co_return std::unexpected(std::format("{}: exit {}: {}", label, r->exit_code, why));
+        co_return std::unexpected(failed(label, std::move(*r), gh.known()).why);
     }
     if (ec) {
         co_return std::unexpected(
             std::format("{}: expected JSON, got: {}",
                         label,
-                        trimmed(config::first_bytes(r->out, kExcerpt, gh.known()))));
+                        trimmed(config::scrubbed_lines(
+                            config::first_bytes(r->out, kExcerpt, gh.known()), gh.known()))));
     }
     co_return v;
 }

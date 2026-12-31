@@ -1,3 +1,4 @@
+#include "lol/config/scrub.hpp"
 #include "lol/os/places.hpp"
 #include "lol/simd/utf8.hpp"
 #include "lol/tools/builtin.hpp"
@@ -9,6 +10,7 @@
 #include "lol/tools/web/limiter.hpp"
 
 #include "support/cdp_fakes.hpp"
+#include "support/fake_key.hpp"
 #include "support/process_state.hpp"
 #include "support/tools_fakes.hpp"
 #include "support/tools_web_fakes.hpp"
@@ -107,6 +109,27 @@ TEST_CASE("fetch refuses non-http URLs and reports transport errors per URL",
     CHECK(r.is_error);
     CHECK(r.content.find("not an http(s) URL: ftp://a.example/x") != std::string::npos);
     CHECK(r.content.find("connection refused") != std::string::npos);
+}
+
+TEST_CASE("a configured key on a page is found before its lines are one", "[tools][web][fetch]") {
+    // Failure first: the page came with the key's letters and a space where its line break was,
+    // which neither lol.db nor the screen takes for a key.
+    Fixture f;
+    const std::string key(test::kWideKey);
+    const config::Scrubber known{std::vector<std::string>{key, "in-one-piece"}};
+    f.h.services.scrubber = [&known] { return &known; };
+    f.http.on("https://a.example/",
+              test::response(200,
+                             std::format("<html><title>of {0}</title><body><p>the key {0} of "
+                                         "in-one-piece {1}</p></body></html>",
+                                         key,
+                                         test::kPemBegin)));
+    const auto r = f.fetch(urls({"https://a.example/"})).content;
+    INFO(r);
+    CHECK_FALSE(test::holds_part_of_wide(r));
+    CHECK(r.contains("title: of «redacted»"));
+    CHECK(r.contains("the key «redacted» of in-one-piece")); // as it is: whoever keeps it knows it
+    CHECK(r.contains(test::kPemBegin));
 }
 
 TEST_CASE("a redirect loop stops after 10 hops", "[tools][web][fetch]") {
@@ -887,6 +910,36 @@ TEST_CASE("a challenge page of any size is blocked, not the page", "[tools][web]
     CHECK(r.is_error);
     CHECK(r.content.contains("blocked (still a challenge page in headless Chrome)"));
     f.check_nothing_left();
+}
+
+TEST_CASE("the saved text of a PDF is cut through no key", "[tools][web][fetch]") {
+    // Failure first: the 16 MiB that are kept of it ended wherever they did.
+    Fixture f;
+    f.h.services.scrubber = [] { return test::fake_keys(); };
+    const auto tool =
+        test::put(f.h.dir,
+                  "bin/pdftotext",
+                  std::format("#!/bin/sh\necho begins\nhead -c {} /dev/zero | tr '\\0' '\\n'\n"
+                              "printf '{}\\nmore\\n'\n",
+                              (16UZ * 1024 * 1024) - (test::kFakeKey.size() / 2) - 7,
+                              test::kFakeKey));
+    std::filesystem::permissions(tool, std::filesystem::perms::owner_all);
+    const auto dirs = std::format("{}:/usr/bin:/bin", tool.parent_path().string());
+    const test::ScopedEnv path({{"PATH", dirs.c_str()}});
+    f.http.on("https://a.example/doc.pdf",
+              test::response(200, "%PDF-1.7 body", {{"Content-Type", "application/pdf"}}));
+    CHECK(f.fetch(urls({"https://a.example/doc.pdf"})).content.contains("\nbegins"));
+    int texts = 0;
+    for (const auto& file : std::filesystem::directory_iterator(f.h.dir.path() / "tmp/lol/web")) {
+        if (file.path().extension() == ".txt") {
+            ++texts;
+            const auto text = tools::read_file(file.path());
+            REQUIRE(text);
+            CHECK(text->size() > 15UZ * 1024 * 1024);
+            CHECK_FALSE(test::holds_part_of_key(*text));
+        }
+    }
+    CHECK(texts == 1);
 }
 
 TEST_CASE("neither the browser nor pdftotext gets a provider's key",

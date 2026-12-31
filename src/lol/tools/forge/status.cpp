@@ -282,7 +282,7 @@ std::string why_missing(const json::value& response) {
 }
 
 // A count GitHub printed through --jq; nullopt when it is not one.
-std::optional<long long> count_of(const std::expected<std::string, std::string>& out) {
+std::optional<long long> count_of(const std::expected<std::string, Failed>& out) {
     if (!out) {
         return std::nullopt;
     }
@@ -698,12 +698,13 @@ settle_status(GhRunner& gh, const Status& s, const std::filesystem::path& cwd) {
         } else {
             gh.state().release_rerun(run); // only an accepted restart uses up the one re-run
             // Refused for good, not for now: a push is what starts it again.
+            const auto& [refusal, said] = r.error();
             const bool may_not =
-                !r.error().contains("rate limit") &&
-                (r.error().contains("HTTP 403") || r.error().contains("Must have admin rights"));
+                !said.contains("rate limit") &&
+                (said.contains("HTTP 403") || said.contains("Must have admin rights"));
             note += std::format(" run {}: {} ({});",
                                 run,
-                                r.error(),
+                                refusal,
                                 may_not ? "the gh login may not re-run it: `git commit "
                                           "--allow-empty -m 'ci: run again'` and a push start it "
                                           "again"

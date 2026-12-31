@@ -2,6 +2,7 @@
 
 #include "lol/app/guard.hpp"
 #include "lol/app/secret_env.hpp"
+#include "lol/config/scrub.hpp"
 #include "lol/os/process.hpp"
 #include "lol/proc/spawn.hpp"
 #include "lol/tools/process.hpp"
@@ -120,19 +121,35 @@ std::vector<std::string> child_env(const SecretEnv* secrets) {
 }
 
 // Keeps the first `out_cap` bytes of stdout and the last kErrorTail bytes of stderr.
-void keep(CommandResult& result, bool is_out, std::string_view chunk, std::size_t out_cap) {
-    if (is_out) {
-        const auto room = out_cap - std::min(out_cap, result.out.size());
-        result.out.append(chunk.substr(0, room));
-        result.truncated = result.truncated || chunk.size() > room;
-        return;
+class Kept {
+public:
+    Kept(std::size_t out_cap, const config::Scrubber* known)
+        : out_cap_(out_cap), reach_(config::longest_secret(known)), known_(known) {}
+
+    void add(bool is_out, std::string_view chunk) {
+        if (is_out) {
+            const auto most = out_cap_ + reach_;
+            out_.append(chunk.substr(0, most - std::min(most, out_.size())));
+        } else {
+            tools::keep_end(err_, chunk, kErrorTail + reach_);
+        }
     }
-    result.err.append(chunk);
-    if (result.err.size() > kErrorTail) {
-        result.err.erase(0, result.err.size() - kErrorTail);
-        result.truncated = true;
+
+    // What is over the caps goes now, when it is known what key a cut would go through.
+    void into(CommandResult& result) && {
+        result.truncated = out_.size() > out_cap_ || err_.size() > kErrorTail;
+        out_.resize(config::first_bytes(out_, out_cap_, known_).size());
+        result.out = std::move(out_);
+        result.err = config::Said(std::move(err_), kErrorTail, known_);
     }
-}
+
+private:
+    std::size_t out_cap_;
+    std::size_t reach_; // how far a key goes on behind a cut, or in front of it
+    const config::Scrubber* known_;
+    std::string out_;
+    std::string err_;
+};
 
 // Whether `pid` ended. It is not reaped: its pid, and so its group id, stays taken.
 std::expected<bool, std::string> has_exited(pid_t pid) {
@@ -148,12 +165,8 @@ std::expected<bool, std::string> has_exited(pid_t pid) {
 // Reads both pipes to EOF, or until kLastOutput after `group`'s leader exited: a helper it left
 // running (`server &`) may hold them for ever; after a stop, until the deadline. An error is a
 // deadline or a stop request (""), or a failed poll (its text).
-std::expected<void, std::string> drain(int out_fd,
-                                       int err_fd,
-                                       pid_t group,
-                                       Deadline& deadline,
-                                       CommandResult& result,
-                                       std::size_t out_cap) {
+std::expected<void, std::string>
+drain(int out_fd, int err_fd, pid_t group, Deadline& deadline, Kept& kept) {
     std::array<char, 16384> buf{};
     std::array<pollfd, 2> fds{pollfd{.fd = out_fd, .events = POLLIN, .revents = 0},
                               pollfd{.fd = err_fd, .events = POLLIN, .revents = 0}};
@@ -189,10 +202,7 @@ std::expected<void, std::string> drain(int out_fd,
             }
             const auto n = ::read(fds[i].fd, buf.data(), buf.size());
             if (n > 0) {
-                keep(result,
-                     i == 0,
-                     std::string_view{buf.data(), static_cast<std::size_t>(n)},
-                     out_cap);
+                kept.add(i == 0, std::string_view{buf.data(), static_cast<std::size_t>(n)});
             } else if (n == 0 || errno != EINTR) {
                 fds[i].fd = -1;
                 --open;
@@ -275,10 +285,9 @@ std::expected<CommandResult, std::string> run_command(std::span<const std::strin
     out_write.reset();
     err_write.reset();
 
-    CommandResult result;
+    Kept kept{owner.out_cap, owner.scrubber ? owner.scrubber() : nullptr};
     Deadline deadline{timeout, owner};
-    const auto drained =
-        drain(out_read.get(), err_read.get(), pid, deadline, result, owner.out_cap);
+    const auto drained = drain(out_read.get(), err_read.get(), pid, deadline, kept);
     // The exit is bounded by the same deadline: a child that closed its output early (a setup
     // script logging to a file) still cannot outlive it.
     std::expected<bool, std::string> exited = false;
@@ -299,6 +308,8 @@ std::expected<CommandResult, std::string> run_command(std::span<const std::strin
             return std::unexpected(errno_text("waitpid", errno));
         }
     }
+    CommandResult result;
+    std::move(kept).into(result);
     if (asked) {
         result.stopped = true;
         return result;

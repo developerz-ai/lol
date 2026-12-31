@@ -60,7 +60,7 @@ behind_base(GhRunner& gh, const PrFacts& f, const std::filesystem::path& cwd) {
     auto out = co_await run_text(gh, std::move(argv), cwd);
     if (!out) {
         co_return std::unexpected(
-            std::format("cannot compare with {}: {}", f.base_ref, out.error()));
+            std::format("cannot compare with {}: {}", f.base_ref, out.error().why));
     }
     long long n = -1;
     const auto text = trim(*out);
@@ -78,8 +78,8 @@ std::string first_line(std::string_view text) {
 
 // GitHub refused the method itself ("Squash merges are not allowed on this repository."), not the
 // PR.
-bool refuses_method(std::string_view error) {
-    return error.contains("merges are not allowed") || error.contains("commits are not allowed");
+bool refuses_method(const config::Said& said) {
+    return said.contains("merges are not allowed") || said.contains("commits are not allowed");
 }
 
 // The PR as the gate saw it last.
@@ -90,11 +90,11 @@ struct Look {
 
 // One attempt to merge the head the gate just saw. A base with a merge queue then is left to the
 // queue, which picks the method and builds on the tip itself: gh refuses a method there.
-asio::awaitable<std::expected<std::string, std::string>> attempt(GhRunner& gh,
-                                                                 const Look& look,
-                                                                 const std::string& method,
-                                                                 bool admin,
-                                                                 const std::filesystem::path& cwd) {
+asio::awaitable<std::expected<std::string, Failed>> attempt(GhRunner& gh,
+                                                            const Look& look,
+                                                            const std::string& method,
+                                                            bool admin,
+                                                            const std::filesystem::path& cwd) {
     const auto& f = look.status.facts;
     gh.state().note_merging(f.url);
     // Never --delete-branch: gh would then also delete the local branch and switch the user's
@@ -195,11 +195,11 @@ delete_head(GhRunner& gh, const PrFacts& f, const std::filesystem::path& cwd) {
     auto tip = co_await run_text(gh, std::move(tip_argv), cwd);
     if (!tip) {
         // GitHub's own auto-delete may have been first.
-        if (tip.error().contains("Not Found") || tip.error().contains("HTTP 404")) {
+        if (tip.error().said.contains("Not Found") || tip.error().said.contains("HTTP 404")) {
             co_return "branch deleted";
         }
         co_return std::format("branch kept: its tip could not be read ({})",
-                              first_line(tip.error()));
+                              first_line(tip.error().why));
     }
     if (const auto now = trim(*tip); now != f.head_sha) {
         co_return std::format("branch kept: {} moved to {} after the merge; those commits are "
@@ -214,10 +214,10 @@ delete_head(GhRunner& gh, const PrFacts& f, const std::filesystem::path& cwd) {
         std::format("repos/{{owner}}/{{repo}}/git/refs/heads/{}", url_segment(f.head_ref))};
     auto gone = co_await run_text(gh, std::move(argv), cwd);
     // GitHub's own auto-delete may have been first.
-    if (gone || gone.error().contains("Reference does not exist")) {
+    if (gone || gone.error().said.contains("Reference does not exist")) {
         co_return "branch deleted";
     }
-    co_return std::format("branch kept: {}", first_line(gone.error()));
+    co_return std::format("branch kept: {}", first_line(gone.error().why));
 }
 
 // A merge asked for twice, or somebody (the merge queue) was faster.
@@ -312,7 +312,7 @@ gate(GhRunner& gh, std::int64_t pr, Look& look, const std::string& refused, cons
                                    "into the branch, resolve, push, then pr {{action: \"wait\", "
                                    "pr: {}}} and merge again",
                                    why,
-                                   updated.error(),
+                                   updated.error().why,
                                    f.base_ref,
                                    pr));
     }
@@ -342,7 +342,7 @@ asio::awaitable<ToolResult> pr_merge_action(const Args& args, Ctx& ctx) {
         method = "squash";
     }
     auto merged = co_await attempt(*gh, look, method, false, ctx.cwd);
-    if (!merged && !look.status.facts.merge_queue && refuses_method(merged.error())) {
+    if (!merged && !look.status.facts.merge_queue && refuses_method(merged.error().said)) {
         const auto allowed = co_await instead_of(*gh, method, ctx.cwd);
         if (!allowed.empty() && asked) { // never swapped behind the caller's back
             std::string names;
@@ -351,12 +351,12 @@ asio::awaitable<ToolResult> pr_merge_action(const Args& args, Ctx& ctx) {
             }
             co_return fail(std::format("not merged: {}. This repository allows {}: merge again "
                                        "with that `method`\n{}",
-                                       merged.error(),
+                                       merged.error().why,
                                        names,
                                        look.text));
         }
         if (!allowed.empty()) {
-            refused = merged.error();
+            refused = merged.error().why;
             if (auto end = co_await gate(*gh, *pr, look, refused, ctx)) {
                 co_return std::move(*end);
             }
@@ -375,13 +375,13 @@ asio::awaitable<ToolResult> pr_merge_action(const Args& args, Ctx& ctx) {
         if (auto now = co_await read_back(*gh, *pr, ctx.cwd);
             now && str_at(*now, {"state"}) == "MERGED" && str_at(*now, {"headRefOid"}) == sha) {
             view = std::move(*now);
-            after = first_line(merged.error());
+            after = first_line(merged.error().why);
         }
     }
     if (!merged && !view) {
         // Only a head still green (every check passed, nothing pending, no open thread, no change
         // requested) may go past a rule, never anything else.
-        refused = merged.error();
+        refused = merged.error().why;
         if (auto end = co_await gate(*gh, *pr, look, refused, ctx)) {
             co_return std::move(*end);
         }
@@ -394,7 +394,7 @@ asio::awaitable<ToolResult> pr_merge_action(const Args& args, Ctx& ctx) {
                                        look.status.facts.base_ref,
                                        look.text));
         }
-        if (queue || d.verdict != Verdict::green || refuses_method(refused)) {
+        if (queue || d.verdict != Verdict::green || refuses_method(merged.error().said)) {
             co_return fail(std::format("not merged: {}\n{}", refused, look.text));
         }
         const auto rule =
@@ -426,7 +426,7 @@ asio::awaitable<ToolResult> pr_merge_action(const Args& args, Ctx& ctx) {
         }
         if (auto forced = co_await attempt(*gh, look, method, true, ctx.cwd); !forced) {
             co_return fail(std::format(
-                "not merged: {}; as an admin too: {}\n{}", rule, forced.error(), look.text));
+                "not merged: {}; as an admin too: {}\n{}", rule, forced.error().why, look.text));
         }
         admin = rule;
     }

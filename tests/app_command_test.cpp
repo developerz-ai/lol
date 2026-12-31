@@ -2,10 +2,12 @@
 #include "lol/app/guard.hpp"
 #include "lol/app/secret_env.hpp"
 #include "lol/config/keys.hpp"
+#include "lol/config/scrub.hpp"
 #include "lol/os/process.hpp"
 
 #include "support/app_fakes.hpp"
 #include "support/children.hpp"
+#include "support/fake_key.hpp"
 #include "support/process_state.hpp"
 #include <sys/wait.h>
 #include <unistd.h>
@@ -416,8 +418,8 @@ TEST_CASE("run_command: captured output is bounded; stderr keeps its tail", "[ap
     REQUIRE(ran.has_value());
     CHECK(ran->exit == 0);
     CHECK(ran->out.size() == lol::app::kOutputCap);
-    CHECK(ran->err.size() == lol::app::kErrorTail);
-    CHECK(ran->err.ends_with("xxLAST\n"));
+    CHECK(ran->err.shown().size() == lol::app::kErrorTail);
+    CHECK(ran->err.shown().ends_with("xxLAST\n"));
     CHECK(ran->truncated);
 
     // A caller that needs a long list whole says so.
@@ -428,13 +430,49 @@ TEST_CASE("run_command: captured output is bounded; stderr keeps its tail", "[ap
     CHECK_FALSE(whole->truncated);
 }
 
+TEST_CASE("run_command: no cut goes through a key, and stderr has none", "[app]") {
+    // Failure first: 4 MB of stdout and the last 64 KB of stderr were cut wherever they ended, and
+    // what a cut left of a key was one to nobody any more.
+    const lol::config::Scrubber known{std::vector<std::string>{std::string(lol::test::kWideKey)}};
+    lol::app::CommandOwner owner;
+    owner.scrubber = [&known] { return &known; };
+    for (const std::string_view key :
+         {lol::test::kWideKey, std::string_view("sk-ABCD1234efgh5678IJKL9012")}) {
+        CAPTURE(key);
+        const auto half = key.size() / 2;
+        const auto fill = [](std::size_t n) {
+            return std::format("head -c {} /dev/zero | tr '\\0' '\\n'", n);
+        };
+        const std::vector<std::string> argv{
+            "sh",
+            "-c",
+            std::format("{0}; printf '{1}\\nmore\\n'; {{ printf '{1}'; {2}; }} >&2",
+                        fill(lol::app::kOutputCap - half),
+                        key,
+                        fill(lol::app::kErrorTail - half))};
+        const auto ran = run_command(argv, {}, 30s, owner);
+        REQUIRE(ran.has_value());
+        CHECK(ran->truncated);
+        CHECK(ran->out == std::string(lol::app::kOutputCap - half, '\n'));
+        CHECK(ran->err.shown() == std::string(lol::app::kErrorTail - half, '\n'));
+
+        const std::vector<std::string> brief{
+            "sh", "-c", std::format("printf 'a {0} b'; printf 'a {0} b' >&2", key)};
+        const auto all = run_command(brief, {}, 30s, owner);
+        REQUIRE(all.has_value());
+        CHECK_FALSE(all->truncated);
+        CHECK(all->out == std::format("a {} b", key)); // data, for whoever asked
+        CHECK(all->err.shown() == std::format("a {} b", lol::config::kRedacted));
+    }
+}
+
 TEST_CASE("run_command: a small run is captured whole and not marked truncated", "[app]") {
     const std::vector<std::string> argv{"sh", "-c", "echo out; echo err >&2; exit 3"};
     const auto ran = run_command(argv, {});
     REQUIRE(ran.has_value());
     CHECK(ran->exit == 3);
     CHECK(ran->out == "out\n");
-    CHECK(ran->err == "err\n");
+    CHECK(ran->err.shown() == "err\n");
     CHECK_FALSE(ran->truncated);
 }
 

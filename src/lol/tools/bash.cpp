@@ -418,25 +418,29 @@ std::string first_word(std::string_view out) {
 }
 
 // A git command's stdout (its first 4 KiB), or why it failed.
-asio::awaitable<std::expected<std::string, std::string>>
-git_out(const Ctx& ctx,
-        const std::filesystem::path& root,
-        const std::vector<std::string>& env,
-        std::vector<std::string> argv) {
+asio::awaitable<std::expected<std::string, Failed>> git_out(const Ctx& ctx,
+                                                            const std::filesystem::path& root,
+                                                            const std::vector<std::string>& env,
+                                                            std::vector<std::string> argv) {
     const auto what = std::format("git {}", argv.at(1));
     auto run = co_await run_command(
         SpawnSpec{.argv = std::move(argv),
                   .cwd = root,
                   .env = env,
                   .hooks = {.on_spawn = ctx.services.on_spawn, .on_exit = ctx.services.on_exit}},
+        ctx.services.known(),
         4096,
         kGitDeadline);
     if (!run) {
-        co_return std::unexpected(std::format("{}: {}", what, run.error()));
+        co_return std::unexpected(Failed{.why = std::format("{}: {}", what, run.error())});
     }
     if (run->exit_code != 0) {
-        co_return std::unexpected(std::format(
-            "{}: exit {}: {}", what, run->exit_code, run->err.substr(0, run->err.find('\n'))));
+        const std::string_view said = run->err.shown();
+        Failed failed{
+            .why = std::format(
+                "{}: exit {}: {}", what, run->exit_code, said.substr(0, said.find('\n')))};
+        failed.said = std::move(run->err);
+        co_return std::unexpected(std::move(failed));
     }
     co_return std::move(run->out);
 }
@@ -476,12 +480,12 @@ keep_index(const Ctx& ctx, const std::filesystem::path& root, std::vector<std::s
     std::vector<std::string> stash{
         "git", "stash", "create", "lol: kept before a loss the user asked for"};
     auto made = co_await git(std::move(stash));
-    if (!made && made.error().contains("initial commit")) {
+    if (!made && made.error().said.contains("initial commit")) {
         unborn = true;
         std::vector<std::string> ls{"git", "ls-files", "--cached"};
         auto listed = co_await git(std::move(ls));
         if (!listed) {
-            co_return std::unexpected(cannot(listed.error()));
+            co_return std::unexpected(cannot(listed.error().why));
         }
         if (listed->empty()) {
             co_return std::string(); // nothing staged, nothing tracked: nothing to keep
@@ -489,7 +493,7 @@ keep_index(const Ctx& ctx, const std::filesystem::path& root, std::vector<std::s
         std::vector<std::string> write{"git", "write-tree"};
         auto tree = co_await git(std::move(write));
         if (!tree) {
-            co_return std::unexpected(cannot(tree.error()));
+            co_return std::unexpected(cannot(tree.error().why));
         }
         std::vector<std::string> commit{"git",
                                         "commit-tree",
@@ -499,7 +503,7 @@ keep_index(const Ctx& ctx, const std::filesystem::path& root, std::vector<std::s
         made = co_await git(std::move(commit));
     }
     if (!made) {
-        co_return std::unexpected(cannot(made.error()));
+        co_return std::unexpected(cannot(made.error().why));
     }
     auto sha = first_word(*made);
     if (sha.empty()) {
@@ -510,7 +514,7 @@ keep_index(const Ctx& ctx, const std::filesystem::path& root, std::vector<std::s
                                      std::chrono::nanoseconds(1));
     std::vector<std::string> pin{"git", "update-ref", ref, sha};
     if (auto pinned = co_await git(std::move(pin)); !pinned) {
-        co_return std::unexpected(cannot(pinned.error()));
+        co_return std::unexpected(cannot(pinned.error().why));
     }
     if (unborn) {
         co_return std::format("kept the user's staged files in commit {} ({}) first: `git "

@@ -5,6 +5,7 @@
 // (SIGTERM the group → grace → SIGKILL → confirm gone) that the destructor runs when the owner
 // never reaped it. Shared by bash, background tasks and MCP stdio servers.
 
+#include "lol/config/scrub.hpp"
 #include "lol/os/fd.hpp"
 
 #include <sys/types.h>
@@ -24,10 +25,6 @@
 #include <string>
 #include <string_view>
 #include <vector>
-
-namespace lol::config {
-class Scrubber;
-}
 
 namespace lol::tools {
 
@@ -52,9 +49,6 @@ struct SpawnSpec {
     bool separate_stderr = false; // false: stderr goes to the stdout pipe
     bool report_cwd = false;      // fd 3 is a pipe the command may write its final cwd to
     SpawnHooks hooks{};
-    // Whose keys run_command() and stream_command() never cut a long stderr through; null: the key
-    // shapes alone.
-    const config::Scrubber* known = nullptr;
 };
 
 enum class KillOutcome : std::uint8_t {
@@ -142,25 +136,41 @@ private:
     std::vector<pid_t> others_;
 };
 
+// When a child of which no descriptor tells that it exited is looked at again, after `waited`: soon
+// at first, and once a second for one that runs for as long as lol does.
+[[nodiscard]] std::chrono::milliseconds next_look(std::chrono::steady_clock::duration waited);
+
+// Adds to what is held of a stream whose end counts: its last `kept` bytes at least. For an end cut
+// through no key (config::last_bytes) that is the end and config::longest_secret() in front of it.
+void keep_end(std::string& end, std::string_view more, std::size_t kept);
+
 struct CommandOutput {
     int exit_code = 0;
-    std::string out{}; // stdout, whole up to the cap
-    std::string err{}; // stderr tail (≤ 8 KiB)
+    std::string out{};  // stdout as it is, whole up to the cap, and cut through no key
+    config::Said err{}; // the last 8 KiB of stderr
     bool truncated = false;
 };
 
 // Runs a short helper command lol itself needs (git diff, gh, rg, pdftotext) and collects its
 // output. The child is killed if this coroutine is cancelled or the deadline passes. `input`, when
-// given, is written to its stdin, then closed.
+// given, is written to its stdin, then closed. `known`: whose keys (Services::known()); null: the
+// key shapes alone. No default, for whoever would forget it.
 [[nodiscard]] boost::asio::awaitable<std::expected<CommandOutput, std::string>>
 run_command(SpawnSpec spec,
+            const config::Scrubber* known,
             std::size_t max_out,
             std::chrono::milliseconds deadline,
             std::string input = {});
 
+// Why a program did not do what lol asked of it.
+struct Failed {
+    std::string why;     // to be shown
+    config::Said said{}; // for who has to know which failure it was
+};
+
 struct StreamEnd {
     int exit_code = 0;
-    std::string err{};    // stderr tail (≤ 8 KiB)
+    config::Said err{};   // as CommandOutput::err
     bool stopped = false; // on_out returned false: the command was killed on purpose
 };
 
@@ -169,6 +179,7 @@ struct StreamEnd {
 // No wall-clock limit: killed only after `silence` without new output or work (an error then).
 [[nodiscard]] boost::asio::awaitable<std::expected<StreamEnd, std::string>>
 stream_command(SpawnSpec spec,
+               const config::Scrubber* known,
                std::function<bool(std::string_view)> on_out,
                std::chrono::milliseconds silence);
 

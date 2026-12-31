@@ -354,13 +354,14 @@ std::string bad_regex(std::string_view pattern, std::string_view reason) {
 }
 
 // rg's reason for a pattern it refused (its `error:` line), or nullopt for any other failure.
-std::optional<std::string> rg_regex_error(std::string_view err) {
-    if (err.find("is not allowed in a regex") != std::string_view::npos) {
+std::optional<std::string> rg_regex_error(const config::Said& said) {
+    if (said.contains("is not allowed in a regex")) {
         return std::string("a match cannot cross a line break");
     }
-    if (err.find("regex parse error") == std::string_view::npos) {
+    if (!said.contains("regex parse error")) {
         return std::nullopt;
     }
+    const std::string_view err = said.shown();
     const auto at = err.find("\nerror: ");
     if (at == std::string_view::npos) {
         return std::string("rg could not parse it");
@@ -1000,6 +1001,7 @@ rg_findings(const std::vector<std::string>& argv,
                    .hooks = {.on_spawn = ctx.services.on_spawn, .on_exit = ctx.services.on_exit}};
     auto run = co_await stream_command(
         std::move(spec),
+        q.known,
         // by reference: the stream ends before this frame does
         [&collector](std::string_view chunk) { return collector.feed(chunk); },
         kRgSilence);
@@ -1016,8 +1018,8 @@ rg_findings(const std::vector<std::string>& argv,
         if (auto reason = search::rg_regex_error(run->err)) {
             co_return std::unexpected(search::bad_regex(q.pattern, *reason));
         }
-        const auto error =
-            run->err.empty() ? std::string_view("it gave no reason") : rg_error(run->err);
+        const std::string_view said = run->err.shown();
+        const auto error = said.empty() ? std::string_view("it gave no reason") : rg_error(said);
         if (findings.files.empty() && !error.empty()) {
             co_return std::unexpected(std::format("rg failed: {}", error));
         }

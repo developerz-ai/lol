@@ -71,7 +71,8 @@ std::expected<std::string, Failure> run_lol(const std::filesystem::path& exe,
     }
     if (ran->exit != 0) {
         return std::unexpected(Failure{
-            .why = std::format("{} {}: exit {}: {}", argv[0], argv[1], ran->exit, ran->err)});
+            .why =
+                std::format("{} {}: exit {}: {}", argv[0], argv[1], ran->exit, ran->err.shown())});
     }
     return std::move(ran->out);
 }

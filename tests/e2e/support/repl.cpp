@@ -156,7 +156,15 @@ bool Repl::sends(std::string_view text, std::chrono::milliseconds limit) {
 }
 
 bool Repl::left() {
-    return child().wait(20s).has_value() && child().cooked_terminal();
+    if (!child().wait(20s)) {
+        UNSCOPED_INFO("lol was still there after 20 s");
+        return false;
+    }
+    if (!child().cooked_terminal()) {
+        UNSCOPED_INFO("lol is gone, and its terminal not as it was");
+        return false;
+    }
+    return true;
 }
 
 bool Repl::quit() {

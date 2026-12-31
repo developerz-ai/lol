@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <map>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -89,7 +90,9 @@ inline constexpr std::array kSignedParams{
 // `--json` all pass through it. Immutable after construction, so one instance is shared by threads.
 class Scrubber {
 public:
-    explicit Scrubber(std::span<const std::string> secrets);
+    // `shortest`: a secret of fewer bytes is none, as it would hit common words.
+    explicit Scrubber(std::span<const std::string> secrets,
+                      std::size_t shortest = kMinSecretLength);
 
     [[nodiscard]] std::string scrub(std::string_view text) const { return scrub(text, '\0'); }
 
@@ -124,6 +127,9 @@ public:
         // stands in front of `before`, and for what starts within such a mark.
         [[nodiscard]] std::string
         marked(std::string_view text, std::size_t from, std::size_t to, std::size_t before) const;
+        // What others know of the same text, too: spans that share bytes become one. To be done
+        // before a mark is put in, as that of one key breaks up another it is a part of.
+        void add(std::vector<Span> more);
     };
 
     // The secret spans in `text`. `before` is the byte preceding it (a stream's last emitted
@@ -132,6 +138,10 @@ public:
     [[nodiscard]] Found find(std::string_view text, char before = '\0') const;
 
     [[nodiscard]] std::string scrub(std::string_view text, char before) const;
+
+    // text[from, …) with a mark for each of the spans, or for as much of it as is there.
+    [[nodiscard]] static std::string
+    without(std::string_view text, const Found& found, std::size_t from = 0);
 
     // As scrub(), for a text whose end someone needs: a private key without its END line is taken
     // as far as what follows its header looks like one, the rule of a cut, and not with all the
@@ -221,8 +231,6 @@ private:
     // body, or of that no more than the ends of its lines.
     enum class Unclosed : std::uint8_t { to_the_end, by_body, by_line };
     [[nodiscard]] Found search(std::string_view text, char before, Unclosed unclosed) const;
-    // `text` with a mark for each of the spans.
-    [[nodiscard]] static std::string without(std::string_view text, const Found& found);
 
     // A part of a text as far as a secret can reach around `at`, and what is in it.
     struct Around {
@@ -284,6 +292,51 @@ last_lines(std::string_view text, std::size_t max, const Scrubber* known);
 
 // The mark of the scrubber that a text has; empty: none.
 [[nodiscard]] std::string_view mark_in(std::string_view text);
+// The first bytes of a text that has its marks already, `max` at most, and its last ones, `max` and
+// what a mark needs at most: cut through no character and no mark.
+[[nodiscard]] std::string_view first_marked(std::string_view text, std::size_t max);
+[[nodiscard]] std::string_view last_marked(std::string_view text, std::size_t max);
+
+// As Said::number_behind(), of any text.
+[[nodiscard]] std::optional<std::int64_t> number_behind(std::string_view text,
+                                                        std::string_view phrase);
+
+// What a program said, for whoever asks why it failed. A phrase that lol knows is looked for in the
+// words as they came, since a configured key may be a part of it; what is shown has a mark for each
+// key, and the words themselves are handed to nobody.
+class Said {
+public:
+    Said() = default;
+
+    // Of `words` the last `max` bytes: what came before is not why it failed. Any line of what is
+    // shown may be picked. `known` as above.
+    Said(std::string words, std::size_t max, const Scrubber* known);
+
+    // Words that stand in lol's source: no key is in them.
+    template <std::size_t N>
+    Said(const char (&words)[N]) // NOLINT(google-explicit-constructor,*-avoid-c-arrays)
+        : words_(words), shown_(words) {}
+
+    template <std::size_t N>
+    Said(char (&buffer)[N]) = delete; // NOLINT(google-explicit-constructor,*-avoid-c-arrays)
+
+    [[nodiscard]] bool contains(std::string_view phrase) const { return words_.contains(phrase); }
+
+    // The number that the first of these phrases has behind it, blanks between them or not.
+    [[nodiscard]] std::optional<std::int64_t> number_behind(std::string_view phrase) const;
+
+    [[nodiscard]] const std::string& shown() const { return shown_; }
+
+    // For a phrase that may stand there in capitals, too: all of it in small letters.
+    [[nodiscard]] Said lower() const;
+
+    // Something of lol's own behind it.
+    void add(std::string_view own);
+
+private:
+    std::string words_;
+    std::string shown_;
+};
 
 // Whether a text has each of some keys, which come with how often there is one, as often as all of
 // them together do. Two places of one key share no letters; those of different keys may, as where

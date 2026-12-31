@@ -1,5 +1,6 @@
 #include "lol/app/command.hpp"
 #include "lol/app/startup.hpp"
+#include "lol/config/scrub.hpp"
 #include "lol/net/https_client.hpp"
 #include "lol/proc/spawn.hpp"
 #include "lol/store/db.hpp"
@@ -9,6 +10,7 @@
 #include "lol/store/sessions.hpp"
 #include "lol/tools/process.hpp"
 
+#include "support/fake_key.hpp"
 #include "support/net_fakes.hpp"
 #include "support/process_state.hpp"
 #include "support/store_fakes.hpp"
@@ -174,10 +176,13 @@ TEST_CASE("app: a program starts with the open-file limit lol was started with",
     CHECK(own_command->out == wanted);
 
     boost::asio::io_context io; // the tools, MCP servers, the browser
-    const auto tool = lol::test::run(
-        io,
-        lol::tools::run_command(
-            {.argv = argv, .cwd = "/", .env = lol::tools::child_environment({})}, 4096, 10s));
+    const auto tool =
+        lol::test::run(io,
+                       lol::tools::run_command(
+                           {.argv = argv, .cwd = "/", .env = lol::tools::child_environment({})},
+                           nullptr,
+                           4096,
+                           10s));
     REQUIRE(tool);
     CHECK(tool->out == wanted);
 
@@ -619,4 +624,32 @@ TEST_CASE("app: maintenance trashes a merged worktree unless a live session work
     CHECK(lol::app::prune_merged_worktrees(db, paths, stop.get_token()).empty());
     CHECK_FALSE(fs::exists(tree));
     CHECK(fs::exists(repo / ".claude" / "worktrees" / ".trash"));
+}
+
+TEST_CASE("app: why the maintenance's git failed is told without a key", "[app][store]") {
+    // Failure first: the last 2,000 bytes of what it said were taken as they were.
+    const lol::store::test::TempDir dir;
+    const auto paths = lol::store::test::paths_of(dir);
+    const auto repo = lol::store::test::make_repo(dir.path() / "repo");
+    auto db = lol::store::Db::open(paths.db()).value();
+    lol::store::test::FakeClock clock;
+    REQUIRE(lol::store::sessions::create(
+        db, {.cwd = repo.string(), .repo_root = repo.string()}, clock.at()));
+    const auto bin = dir.path() / "bin";
+    std::filesystem::create_directories(bin);
+    std::ofstream(bin / "git") << std::format(
+        "#!/bin/sh\ncase \"$*\" in *'worktree list'*) printf '{}\\n{}' >&2; exit 1;; esac\n"
+        "exec '{}' \"$@\"\n",
+        lol::test::kWideKey,
+        std::string(2000 - (lol::test::kWideKey.size() / 2), '.'),
+        lol::tools::find_program("git").string());
+    std::filesystem::permissions(bin / "git", std::filesystem::perms::owner_all);
+    const auto path = std::format("{}:/usr/bin:/bin", bin.string());
+    const lol::test::ScopedEnv env({{"PATH", path.c_str()}});
+    const lol::config::Scrubber known{std::vector<std::string>{std::string(lol::test::kWideKey)}};
+    const auto told =
+        lol::app::prune_merged_worktrees(db, paths, std::stop_token{}, [&known] { return &known; });
+    INFO(told);
+    CHECK(told.contains("...."));
+    CHECK_FALSE(lol::test::holds_part_of_wide(told));
 }

@@ -1,3 +1,4 @@
+#include "lol/config/scrub.hpp"
 #include "lol/guards/guards.hpp"
 #include "lol/os/process.hpp"
 #include "lol/tools/builtin.hpp"
@@ -7,6 +8,7 @@
 #include "lol/tools/services.hpp"
 #include "lol/tools/tasks.hpp"
 
+#include "support/fake_key.hpp"
 #include "support/tools_fakes.hpp"
 #include "support/tools_small_fakes.hpp"
 #include <unistd.h>
@@ -1232,6 +1234,63 @@ TEST_CASE("until sees a ready line that nobody ends", "[tools][bash][concurrency
     CHECK(h.tasks.running() == 1);
 }
 
+TEST_CASE("until quotes no line that a key goes on in", "[tools][bash][concurrency]") {
+    // Failure first: the line stood in the answer and in the reminder without the rest of the key,
+    // so nobody knew it.
+    const lol::config::Scrubber known{std::vector<std::string>{std::string(lol::test::kWideKey)}};
+    for (const std::string word : {"1111", "2222", "3333", "ready"}) {
+        for (const bool background : {false, true}) {
+            CAPTURE(word, background);
+            lol::test::ToolHarness h;
+            h.services.scrubber = [&known] { return &known; };
+            h.services.bash.fast_fail_window = milliseconds(1);
+            // In one write: bash's echo makes one of each line, and what is shown of the output so
+            // far may have the first alone.
+            put(h.dir, "key.txt", std::string(lol::test::kWideKey) + "\n");
+            auto args = cmd("cat key.txt; echo is ready; sleep 30");
+            args["until"] = word;
+            args["background"] = background;
+            const auto call = h.start(bash_tool(), args);
+            REQUIRE(lol::test::run_until(h.io, [&] { return call->done(); }));
+            auto said = call->result.get().content;
+            if (background) {
+                std::vector<std::string> notes;
+                REQUIRE(lol::test::run_until(h.io, [&] {
+                    std::ranges::move(h.agent.reminders->drain(), std::back_inserter(notes));
+                    return !notes.empty();
+                }));
+                said = notes.front();
+            }
+            const auto shown = lol::config::scrubbed(said, &known);
+            INFO(shown);
+            CHECK_FALSE(lol::test::holds_part_of_wide(shown));
+            const auto quoted =
+                word == "ready" ? std::string_view("is ready") : lol::config::kRedacted;
+            CHECK(shown.starts_with(background
+                                        ? std::format("task bg_1 matched: {}", quoted)
+                                        : std::format("matched: {}\nstill running", quoted)));
+        }
+    }
+}
+
+TEST_CASE("until quotes no half line of a key either", "[tools][bash][concurrency]") {
+    // Failure first: a line without its break was looked at as if it had one, so it was no key's.
+    const lol::config::Scrubber known{std::vector<std::string>{std::string(lol::test::kWideKey)}};
+    for (const auto& [says, quoted] :
+         {std::pair{"one-1111-of-it\\ntwo-22", lol::config::kRedacted},
+          std::pair{"a step\\nyour two", std::string_view("your two")}}) {
+        CAPTURE(says);
+        lol::test::ToolHarness h;
+        h.services.scrubber = [&known] { return &known; };
+        auto args = cmd(std::format("printf '{}'; sleep 30", says));
+        args["until"] = "two";
+        const auto call = h.start(bash_tool(), args);
+        REQUIRE(lol::test::run_until(h.io, [&] { return call->done(); }));
+        CHECK(call->result.get().content.starts_with(
+            std::format("matched: {}\nstill running", quoted)));
+    }
+}
+
 TEST_CASE("until matches a prompt once, not again when its line ends",
           "[tools][bash][concurrency]") {
     lol::test::ToolHarness h;
@@ -2262,11 +2321,42 @@ TEST_CASE("a reset the user asked for keeps their staged version as well as the 
           std::string::npos); // the stack is untouched
 }
 
+TEST_CASE("why a staged version could not be kept is told without a line of a key",
+          "[tools][bash]") {
+    // Failure first: the first line of what git said was taken before a key was looked for.
+    const lol::config::Scrubber known{std::vector<std::string>{std::string(lol::test::kWideKey)}};
+    lol::test::ToolHarness h;
+    h.services.scrubber = [&known] { return &known; };
+    REQUIRE_FALSE(
+        h.call(bash_tool(), cmd("git init -q && echo staged > n.txt && git add n.txt")).is_error);
+    auto work = std::make_shared<lol::guards::UserWork>();
+    work->root = std::filesystem::canonical(h.dir.path());
+    work->files = {{.path = "n.txt", .hash = 1, .untracked = false}};
+    work->asked = {"remove n.txt"};
+    work->asked_all = true;
+    h.services.user_work = [work] { return work; };
+    const lol::test::TempDir bin;
+    std::ofstream(bin / "git") << std::format(
+        "#!/bin/sh\n[ \"$1\" = stash ] || exec '{}' \"$@\"\nprintf '{}\\nno luck\\n' >&2\nexit 1\n",
+        lol::tools::find_program("git").string(),
+        lol::test::kWideKey);
+    std::filesystem::permissions(bin / "git", std::filesystem::perms::owner_all);
+    const auto path = std::format("{}:/usr/bin:/bin", bin.path().string());
+    const lol::test::ScopedEnv env({{"PATH", path.c_str()}});
+    const auto r = h.call(bash_tool(), cmd("git rm -qf n.txt"));
+    INFO(r.content);
+    CHECK(r.content.contains(
+        std::format("could not be kept first (git stash: exit 1: {})", lol::config::kRedacted)));
+}
+
 TEST_CASE("a loss the user asked for on an unborn branch keeps their staged version first",
           "[tools][bash]") {
     // `git stash create` fails without HEAD; that was taken for "nothing to keep", so `git rm -f`
-    // took the staged version of a new file with the edited one.
+    // took the staged version of a new file with the edited one. So it was where a key is a part of
+    // what git says then.
+    const lol::config::Scrubber known{std::vector<std::string>{"initial commit"}};
     lol::test::ToolHarness h;
+    h.services.scrubber = [&known] { return &known; };
     REQUIRE_FALSE(h.call(bash_tool(),
                          cmd("git init -q && echo staged > n.txt && git add n.txt && "
                              "echo edited > n.txt"))

@@ -449,6 +449,13 @@ bool Child::group_gone(bool scan) noexcept {
     return true;
 }
 
+std::chrono::milliseconds next_look(std::chrono::steady_clock::duration waited) {
+    constexpr std::chrono::milliseconds kMost{1000};
+    return std::clamp(std::chrono::duration_cast<std::chrono::milliseconds>(waited / 20),
+                      std::chrono::milliseconds(kPoll),
+                      kMost);
+}
+
 asio::awaitable<int> Child::wait() {
     if (exit_code_) {
         (void)group_gone();
@@ -468,8 +475,9 @@ asio::awaitable<int> Child::wait() {
     // busy machine the reactor can hand a new descriptor an event of the one that had its slot
     // before.
     asio::steady_timer t(executor_);
+    const auto since = std::chrono::steady_clock::now();
     while (!try_reap()) {
-        t.expires_after(kPoll);
+        t.expires_after(next_look(std::chrono::steady_clock::now() - since));
         co_await t.async_wait(asio::use_awaitable);
     }
     (void)group_gone();
@@ -632,10 +640,9 @@ struct RunGuard {
 // The stderr reader of run_command: keeps the last kErrTail bytes, and before them what a key that
 // a cut there goes through is known by; `signal` wakes the joiner.
 struct ErrTail {
-    ErrTail(const asio::any_io_executor& ex, const config::Scrubber* keys)
-        : known(keys), kept(kErrTail + config::longest_secret(keys)), signal(ex) {}
+    ErrTail(const asio::any_io_executor& ex, const config::Scrubber* known)
+        : kept(kErrTail + config::longest_secret(known)), signal(ex) {}
 
-    const config::Scrubber* known;
     std::size_t kept;
     std::string text;
     bool done = false;
@@ -656,10 +663,7 @@ asio::awaitable<void> drain_tail(std::shared_ptr<Child> child,
         if (n > 0 && silence) {
             silence->expires_after(limit);
         }
-        tail->text.append(buf.data(), n);
-        if (tail->text.size() > 2 * tail->kept) {
-            tail->text.erase(0, tail->text.size() - tail->kept);
-        }
+        keep_end(tail->text, std::string_view(buf.data(), n), tail->kept);
         if (ec) {
             break;
         }
@@ -730,15 +734,19 @@ using Sink = std::function<bool(std::string_view)>;
 
 struct Ran {
     int exit_code = 0;
-    std::string err;
+    config::Said err;
     bool stopped = false; // the sink asked to stop: killed on purpose, not a failure
 };
 
 // The body of run_command and stream_command, on one strand: its readers, timer and cleanup never
 // run in parallel, on a multithreaded executor too. `idle`: the timer is a silence window, pushed
 // back by every chunk of output; else a deadline.
-asio::awaitable<std::expected<Ran, std::string>> run_on_strand(
-    SpawnSpec spec, Sink sink, std::chrono::milliseconds limit, bool idle, std::string input) {
+asio::awaitable<std::expected<Ran, std::string>> run_on_strand(SpawnSpec spec,
+                                                               const config::Scrubber* known,
+                                                               Sink sink,
+                                                               std::chrono::milliseconds limit,
+                                                               bool idle,
+                                                               std::string input) {
     spec.separate_stderr = true;
     spec.stdin_pipe = spec.stdin_pipe || !input.empty();
     auto ex = co_await asio::this_coro::executor;
@@ -748,7 +756,7 @@ asio::awaitable<std::expected<Ran, std::string>> run_on_strand(
     }
     const RunGuard guard(std::shared_ptr<Child>(std::move(*spawned)),
                          std::make_shared<asio::steady_timer>(ex, limit));
-    auto err = std::make_shared<ErrTail>(ex, spec.known);
+    auto err = std::make_shared<ErrTail>(ex, known);
     asio::co_spawn(
         ex, drain_tail(guard.child, err, idle ? guard.deadline : nullptr, limit), asio::detached);
     asio::co_spawn(
@@ -806,44 +814,57 @@ asio::awaitable<std::expected<Ran, std::string>> run_on_strand(
         err->signal.expires_after(kErrDrain);
         (void)co_await err->signal.async_wait(asio::as_tuple(asio::use_awaitable));
     }
-    ran.err = std::string(config::last_bytes(err->text, kErrTail, err->known));
+    ran.err = config::Said(std::move(err->text), kErrTail, known);
     co_return ran;
 }
 
 } // namespace
 
-asio::awaitable<std::expected<CommandOutput, std::string>> run_command(
-    SpawnSpec spec, std::size_t max_out, std::chrono::milliseconds deadline, std::string input) {
+void keep_end(std::string& end, std::string_view more, std::size_t kept) {
+    end.append(more);
+    if (end.size() > 2 * kept) { // not at every read
+        end.erase(0, end.size() - kept);
+    }
+}
+
+asio::awaitable<std::expected<CommandOutput, std::string>>
+run_command(SpawnSpec spec,
+            const config::Scrubber* known,
+            std::size_t max_out,
+            std::chrono::milliseconds deadline,
+            std::string input) {
     auto ex = co_await asio::this_coro::executor;
     CommandOutput out;
-    // Past the cap the rest is read and dropped, so the child is never killed for talking. By
-    // reference: the run ends before this frame does.
-    Sink sink = [&out, max_out](std::string_view chunk) {
-        const auto room = max_out - std::min(max_out, out.out.size());
-        out.out.append(chunk.substr(0, std::min(chunk.size(), room)));
-        out.truncated = out.truncated || chunk.size() > room;
+    // Past the cap, and what a key that the cut goes through is known by, the rest is read and
+    // dropped, so the child is never killed for talking. By reference: the run ends before this
+    // frame does.
+    Sink sink = [&out, kept = max_out + config::longest_secret(known)](std::string_view chunk) {
+        out.out.append(chunk.substr(0, kept - std::min(kept, out.out.size())));
         return true;
     };
     auto ran = co_await asio::co_spawn(
         asio::make_strand(ex),
-        run_on_strand(std::move(spec), std::move(sink), deadline, false, std::move(input)),
+        run_on_strand(std::move(spec), known, std::move(sink), deadline, false, std::move(input)),
         asio::use_awaitable);
     if (!ran) {
         co_return std::unexpected(std::move(ran.error()));
     }
     out.exit_code = ran->exit_code;
     out.err = std::move(ran->err);
+    out.truncated = out.out.size() > max_out;
+    out.out.resize(config::first_bytes(out.out, max_out, known).size());
     co_return out;
 }
 
 asio::awaitable<std::expected<StreamEnd, std::string>>
 stream_command(SpawnSpec spec,
+               const config::Scrubber* known,
                std::function<bool(std::string_view)> on_out,
                std::chrono::milliseconds silence) {
     auto ex = co_await asio::this_coro::executor;
     auto ran = co_await asio::co_spawn(
         asio::make_strand(ex),
-        run_on_strand(std::move(spec), std::move(on_out), silence, true, {}),
+        run_on_strand(std::move(spec), known, std::move(on_out), silence, true, {}),
         asio::use_awaitable);
     if (!ran) {
         co_return std::unexpected(std::move(ran.error()));

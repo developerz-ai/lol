@@ -3,6 +3,8 @@
 #include "lol/store/db.hpp"
 #include "lol/store/heavy.hpp"
 
+#include "../support/fake_key.hpp" // shared with the unit tests, as the next one
+#include "../support/tools_mcp_fakes.hpp"
 #include "support/fake_provider.hpp"
 #include "support/fixture_repo.hpp"
 #include "support/gate.hpp"
@@ -732,6 +734,107 @@ TEST_CASE("e2e: web answers a question from the page, the page stays out of the 
     INFO(text);
     CHECK(text.contains("THE-ANSWER is 42"));
     CHECK_FALSE(text.contains("PAGE-NOISE"));
+}
+
+TEST_CASE("e2e: of what a program said that failed no part of a configured key is told", "[e2e]") {
+    // The key goes over three lines: once a cut went through it, or a line of it was picked, nobody
+    // knows the rest. So each of these places is given the keys.
+    const auto key = lol::test::kWideKey;
+    const auto half = key.size() / 2;
+    auto r = rig({{Call{"m", "mcp", R"({"action":"call","server":"broken","tool":"ping"})"}},
+                  {Call{"t", "task", R"({"worktree":"w1","prompt":"AGENT-W do it"})"}},
+                  {report("Stopped.")}});
+    r.world.set(std::format("BRAVE_API_KEY={}", key));
+    r.put("CLAUDE.md", "## Commands\n```\nsh setup.sh   # setup\n```\n");
+    const auto commit = [&r] {
+        REQUIRE(r.repo.git({"add", "-A"}).has_value());
+        REQUIRE(r.repo.git({"commit", "-q", "-m", "setup"}).has_value());
+    };
+    SECTION("the setup of `lol -w`: more than lol reads, cut in the key") {
+        r.put("said", key);
+        r.put("setup.sh",
+              std::format(
+                  "head -c {} /dev/zero | tr '\\0' '\\n'; cat said; echo; echo more; exit 1\n",
+                  (4UZ * 1024 * 1024) - half));
+        commit();
+        const auto ran = r.run({"-w", "wt1", "-p", "where am I"});
+        INFO(show(ran));
+        CHECK(ran.exit.code == 1);
+        CHECK(ran.err.contains("setup.sh"));
+        CHECK_FALSE(lol::test::holds_part_of_wide(ran.out + ran.err));
+    }
+    // Of the last 2,000 bytes that are told, the first ones are the key's.
+    const auto said = std::format("a\n{}\n{}\n", key, std::string(2000 - half, '.'));
+    SECTION("the setup of `lol -w`: its last words") {
+        r.put("said", said);
+        r.put("setup.sh", "cat said; exit 1\n");
+        commit();
+        const auto ran = r.run({"-w", "wt1", "-p", "where am I"});
+        INFO(show(ran));
+        CHECK(ran.exit.code == 1);
+        CHECK(ran.err.contains("...."));
+        CHECK_FALSE(lol::test::holds_part_of_wide(ran.out + ran.err));
+    }
+    SECTION("an MCP server, and the setup of a worker's worktree") {
+        r.put("said", said);
+        r.put("setup.sh", "cat said; exit 1\n");
+        r.put("server-said", std::format("{}\nafter 1\nafter 2\nafter 3\n", key));
+        r.put(
+            ".mcp.json",
+            R"({"mcpServers":{"broken":{"command":"sh","args":["-c","cat server-said >&2; exit 1"]}}})");
+        commit();
+        const auto ran = r.run({"-p", "ship it"});
+        INFO(show(ran));
+        INFO(r.model.misses_text());
+        CHECK(r.result_of("m").text.contains("after 3"));
+        CHECK(r.requests_with("....") > 0);
+        for (const auto& request : r.provider->requests()) {
+            CHECK_FALSE(lol::test::holds_part_of_wide(request.body));
+        }
+    }
+}
+
+TEST_CASE("e2e: the log has no part of a configured key from a program that failed", "[e2e]") {
+    // It is scrubbed itself, and does not know what a cut left of one.
+    const auto key = lol::test::kWideKey;
+    const auto check = [&key](Rig& r, std::string_view says) {
+        r.world.set(std::format("BRAVE_API_KEY={}", key));
+        const auto ran = r.run({"-p", "go"});
+        INFO(show(ran));
+        INFO(r.model.misses_text());
+        std::ifstream in(r.world.home() / ".lol" / "logs" / "lol.log");
+        const std::string log{std::istreambuf_iterator<char>(in), {}};
+        INFO(log);
+        CHECK(log.contains(says));
+        CHECK_FALSE(lol::test::holds_part_of_wide(log));
+    };
+    SECTION("the code graph") {
+        if (lol::test::python3().empty()) {
+            SKIP("python3 not installed");
+        }
+        auto r = rig({{Call{"g", "grep", R"({"refs":"add"})"}}, {report("Looked.")}});
+        const TempDir bin{"bin"};
+        r.world.path_first(bin.path());
+        const lol::test::FakeUlsp ulsp{bin.path()};
+        ulsp.answers({{"relations add", std::format("[{}{}]", std::string(97, 'x'), key)}});
+        check(r, "relations failed: [xxx");
+    }
+    SECTION("the maintenance's git") {
+        // It starts a second after lol did.
+        auto r = rig({{Call{"w",
+                            "bash",
+                            R"({"command":"for i in $(seq 200); do grep -q 'maintenance: ' )"
+                            R"(\"$HOME/.lol/logs/lol.log\" && break; sleep 0.1; done"})"}},
+                      {report("Waited.")}});
+        const HeldProgram git{r.world,
+                              "git",
+                              "worktree list",
+                              std::format("printf '{}\\n{}' >&2; exit 1",
+                                          key,
+                                          std::string(2000 - (key.size() / 2), '.'))};
+        git.release();
+        check(r, "maintenance: worktrees of ");
+    }
 }
 
 TEST_CASE("e2e: a provider error in the middle of a run exits 2", "[e2e]") {

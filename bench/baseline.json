@@ -1,10 +1,10 @@
 {
-  "machine": "AMD EPYC 7763 64-Core Processor, 4 cores, Ubuntu 24.04.5 LTS",
-  "startup_ms": 0.955,
-  "startup_rss_mb": 2.094,
-  "binary_mb": 16.638,
-  "idle_rss_mb": 12.758,
-  "stream_rss_mb": 19.918,
-  "first_token_ms": 10.413,
-  "first_token_repo_ms": 18.239
+  "machine": "Intel(R) Xeon(R) 6973P-C, 4 cores, Ubuntu 24.04.5 LTS",
+  "startup_ms": 0.710,
+  "startup_rss_mb": 1.969,
+  "binary_mb": 16.724,
+  "idle_rss_mb": 12.977,
+  "stream_rss_mb": 25.836,
+  "first_token_ms": 7.241,
+  "first_token_repo_ms": 12.094
 }

@@ -68,7 +68,8 @@ boost::asio::awaitable<std::optional<AtHead>> at_head(std::filesystem::path path
                    .cwd = path.parent_path(),
                    .env = std::move(env),
                    .hooks = {.on_spawn = ctx.services.on_spawn, .on_exit = ctx.services.on_exit}};
-    const auto run = co_await run_command(std::move(spec), kMostAtHead, kGitDeadline);
+    const auto run =
+        co_await run_command(std::move(spec), ctx.services.known(), kMostAtHead, kGitDeadline);
     if (!run || run->exit_code != 0 || run->truncated) {
         co_return std::nullopt;
     }

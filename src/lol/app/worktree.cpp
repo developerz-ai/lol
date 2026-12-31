@@ -434,7 +434,7 @@ std::expected<std::optional<std::string>, Error> only_in_half_made(const fs::pat
                       .message = std::format("git cannot say what is in {}, whose checkout was cut "
                                              "short: {}",
                                              tree.string(),
-                                             r ? trim(tail(r->err)) : r.error()),
+                                             r ? trim(tail(r->err.shown())) : r.error()),
                       .fix = {}});
         }
         return std::move(r->out);
@@ -594,10 +594,10 @@ std::expected<std::vector<Submodule>, Error> submodules_of(const fs::path& tree,
     const auto no_answer = [&tree](const std::expected<CommandResult, Error>& r) {
         return std::unexpected(
             r ? Error{.exit = Exit::stopped,
-                      .message =
-                          std::format("git cannot say which submodules {} has: {}",
-                                      tree.string(),
-                                      r->truncated ? "more than lol reads" : trim(tail(r->err))),
+                      .message = std::format("git cannot say which submodules {} has: {}",
+                                             tree.string(),
+                                             r->truncated ? "more than lol reads"
+                                                          : trim(tail(r->err.shown()))),
                       .fix = {}}
               : r.error());
     };
@@ -910,8 +910,8 @@ submodules_due(const Worktree& wt, const Checkout& in, const RunCommand& run) {
 }
 
 // What a command that failed said last.
-std::string last_words(std::string_view out, std::string_view err) {
-    const std::string end = tail(err.empty() ? out : err);
+std::string last_words(std::string_view out, std::string_view err, const config::Scrubber* known) {
+    const std::string end = tail(config::scrubbed_lines(err.empty() ? out : err, known));
     const auto said = trim(end);
     return said.empty() ? "it said nothing" : std::string{said};
 }
@@ -1130,7 +1130,8 @@ std::expected<void, Error> end_step(const Prepared& p, const Step& step, std::st
 std::expected<Worktree, Error> ensure_worktree(const fs::path& repo_root,
                                                std::string_view name,
                                                const RunCommand& run,
-                                               const RunCommand& setup_run) {
+                                               const RunCommand& setup_run,
+                                               const config::Scrubber* known) {
     auto prepared = prepare_worktree(repo_root, name, run);
     if (!prepared) {
         return std::unexpected(std::move(prepared.error()));
@@ -1151,7 +1152,7 @@ std::expected<Worktree, Error> ensure_worktree(const fs::path& repo_root,
             if (const auto r = setup_run(step->argv, prepared->wt.path); !r) {
                 why = r.error();
             } else if (r->exit != 0) {
-                why = last_words(r->out, r->err);
+                why = last_words(r->out, r->err.shown(), known);
             }
         }
         if (auto ok = end_step(*prepared, *step, why); !ok) {
@@ -1331,12 +1332,13 @@ GitWorktrees::open(std::string name) {
                 {.strip = secrets_ != nullptr ? secrets_->names() : std::vector<std::string>{}});
             spec.separate_stderr = true;
             spec.hooks = hooks_;
+            const auto* const known = scrubber_ ? scrubber_() : nullptr;
             const auto r =
-                co_await tools::run_command(std::move(spec), kSetupOutput, kSetupTimeout);
+                co_await tools::run_command(std::move(spec), known, kSetupOutput, kSetupTimeout);
             if (!r) {
                 why = r.error();
             } else if (r->exit_code != 0) {
-                why = last_words(r->out, r->err);
+                why = last_words(r->out, r->err.shown(), known);
             }
         }
         if (auto ok = end_step(*p, *step, why); !ok) {

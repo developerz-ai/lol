@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cctype>
 #include <charconv>
 #include <deque>
 #include <iterator>
@@ -15,6 +16,7 @@
 #include <ranges>
 #include <set>
 #include <tuple>
+#include <utility>
 
 namespace lol::config {
 
@@ -1160,7 +1162,7 @@ std::vector<Span> merged(std::vector<Span> keys) {
 
 } // namespace
 
-Scrubber::Scrubber(std::span<const std::string> secrets) {
+Scrubber::Scrubber(std::span<const std::string> secrets, std::size_t shortest) {
     std::vector<std::string> texts; // for the start prefilter
     nodes_.emplace_back();
     for (const auto& configured : secrets) {
@@ -1178,7 +1180,8 @@ Scrubber::Scrubber(std::span<const std::string> secrets) {
         }
         // They count as one letter of it, and the returns within it as none: a few letters in lines
         // of their own would be a key.
-        if (secret.size() + (value.size() < configured.size() ? 1 : 0) >= kMinSecretLength) {
+        if (!secret.empty() &&
+            secret.size() + (value.size() < configured.size() ? 1 : 0) >= shortest) {
             add(secret, Pattern{.length = secret.size(), .kind = Kind::literal});
             // As a text may have it: with a return in front of each `\n`.
             const auto breaks = static_cast<std::size_t>(std::ranges::count(secret, '\n'));
@@ -1487,13 +1490,13 @@ Scrubber::Found Scrubber::find_lines(std::string_view text) const {
     return search(text, '\0', Unclosed::by_line);
 }
 
-std::string Scrubber::without(std::string_view text, const Found& found) {
+std::string Scrubber::without(std::string_view text, const Found& found, std::size_t from) {
     if (found.spans.empty() && found.named.empty()) {
-        return std::string{text};
+        return std::string{text.substr(from)};
     }
     std::string out;
-    out.reserve(text.size());
-    std::size_t at = 0;
+    out.reserve(text.size() - from);
+    std::size_t at = from;
     const auto put = [&](const Span& span, std::string_view mark) {
         if (span.end > at) { // a key and a header may share bytes
             const auto begin = std::max(span.begin, at);
@@ -1528,6 +1531,11 @@ std::size_t Scrubber::Found::behind(std::size_t cut) const {
         cut = !span.guess && span.from < cut && span.end > cut ? span.end : cut;
     }
     return cut;
+}
+
+void Scrubber::Found::add(std::vector<Span> more) {
+    more.insert(more.end(), spans.begin(), spans.end());
+    spans = merged(std::move(more));
 }
 
 std::string Scrubber::Found::marked(std::string_view text,
@@ -1717,6 +1725,65 @@ std::string_view mark_in(std::string_view text) {
     return text.contains(kRedacted)      ? kRedacted
            : text.contains(kHeaderNamed) ? kHeaderNamed
                                          : std::string_view();
+}
+
+namespace {
+
+// `at`, or where the mark starts that a cut there would go through.
+std::size_t before_mark(std::string_view text, std::size_t at) {
+    for (const auto mark : {kRedacted, kHeaderNamed}) {
+        const auto from = at - std::min(at, mark.size() - 1);
+        const auto found = text.substr(from, at - from + mark.size() - 1).find(mark);
+        at = found == std::string_view::npos ? at : from + found;
+    }
+    return at;
+}
+
+} // namespace
+
+std::string_view first_marked(std::string_view text, std::size_t max) {
+    return text.size() <= max ? text
+                              : text.substr(0, before_mark(text, simd::utf8_floor(text, max)));
+}
+
+std::string_view last_marked(std::string_view text, std::size_t max) {
+    return text.size() <= max ? text : text.substr(before_mark(text, start_of_last(text, max)));
+}
+
+std::optional<std::int64_t> number_behind(std::string_view text, std::string_view phrase) {
+    const auto at = text.find(phrase);
+    if (at == std::string_view::npos) {
+        return std::nullopt;
+    }
+    auto rest = text.substr(at + phrase.size());
+    rest.remove_prefix(std::min(rest.size(), rest.find_first_not_of(' ')));
+    std::int64_t number = 0;
+    const auto read = std::from_chars(rest.data(), rest.data() + rest.size(), number);
+    return read.ec == std::errc{} ? std::optional(number) : std::nullopt;
+}
+
+Said::Said(std::string words, std::size_t max, const Scrubber* known)
+    : words_(std::move(words)), shown_(scrubbed_lines(last_bytes(words_, max, known), known)) {
+    words_.erase(0, words_.size() - std::min(words_.size(), max));
+}
+
+Said Said::lower() const {
+    Said out = *this;
+    for (auto* text : {&out.words_, &out.shown_}) {
+        std::ranges::transform(*text, text->begin(), [](char c) {
+            return static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        });
+    }
+    return out;
+}
+
+std::optional<std::int64_t> Said::number_behind(std::string_view phrase) const {
+    return config::number_behind(words_, phrase);
+}
+
+void Said::add(std::string_view own) {
+    words_ += own;
+    shown_ += own;
 }
 
 bool holds_each(std::string_view text, const std::map<std::string, std::size_t>& keys) {

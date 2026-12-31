@@ -1,10 +1,12 @@
 // ulsp behind grep {def} and grep {refs}: its answers as recorded, and the tool over a scripted
 // one: what the model reads, and that lol's own index answers whenever ulsp does not.
 
+#include "lol/config/scrub.hpp"
 #include "lol/tools/builtin.hpp"
 #include "lol/tools/code_index.hpp"
 #include "lol/tools/mcp/manager.hpp"
 
+#include "support/fake_key.hpp"
 #include "support/tools_fakes.hpp"
 #include "support/tools_mcp_fakes.hpp"
 
@@ -70,6 +72,7 @@ struct Shop {
     FakeUlsp ulsp{h.pad.path()};
     mcp::Manager servers{h.io.get_executor(), options(ulsp.program()), nullptr, nullptr};
     std::vector<std::string> log;
+    lol::config::Scrubber known{std::vector<std::string>{std::string(lol::test::kWideKey)}};
     mcp::Clock::time_point now = mcp::Clock::now();
     CodeIndex index;
 
@@ -77,6 +80,7 @@ struct Shop {
         : index(servers,
                 {.wait = wait,
                  .log = [this](const std::string& why) { log.push_back(why); },
+                 .scrubber = [this] { return &known; },
                  .now = [this] { return now; }}) {
         h.repo_root = h.dir.path();
         (void)put(h.dir,
@@ -775,6 +779,28 @@ TEST_CASE(
         s.ulsp.answers({{"relations upsert", frame("ok", "1 uses", "src/use.cpp:2 calls")}});
         why = "an answer lol cannot read: 1 uses";
     }
+    SECTION("another shape, with a key at the end of what is said") {
+        s.ulsp.answers(
+            {{"relations upsert",
+              frame("ok", std::string(110, 'x') + " sk-ABCD1234efgh5678IJKL9012", "x")}});
+        why = "an answer lol cannot read: " + std::string(110, 'x') + " ";
+    }
+    SECTION("no answer of ulsp's, with a configured key where the quote ends") {
+        s.ulsp.answers({{"relations upsert",
+                         "[" + std::string(100, 'x') + std::string(lol::test::kWideKey) + "]"}});
+        why = "relations failed: [" + std::string(100, 'x');
+    }
+    SECTION("another shape, with a line of a configured key") {
+        s.ulsp.answers({{"relations upsert",
+                         frame("ok", "1 references within 1 hop", "one-1111-of-it\n- two-2222")}});
+        s.known = lol::config::Scrubber{std::vector<std::string>{"one-1111-of-it\n- two-2222"}};
+        why = "an answer lol cannot read: " + std::string(lol::config::kRedacted);
+    }
+    SECTION("an error with a line of a configured key") {
+        s.ulsp.answers({{"relations upsert", frame("error", "one-1111-of-it")}});
+        s.known = lol::config::Scrubber{std::vector<std::string>{"error\nsummary: one-1111-of-it"}};
+        why = "relations failed: " + std::string(lol::config::kRedacted);
+    }
     SECTION("another version") {
         s.ulsp.say({{"old", true}});
         why = "another version than lol knows: its `relations` lists no references";
@@ -798,6 +824,8 @@ TEST_CASE(
     REQUIRE_FALSE(s.log.empty());
     INFO(s.log.front());
     CHECK(s.log.front().contains(why));
+    CHECK_FALSE(s.log.front().contains("sk-"));
+    CHECK_FALSE(lol::test::holds_part_of_wide(s.log.front()));
     CHECK((s.log.size() == 1 || why == "down: ")); // it counts its tries
 
     // And once it is well again it answers.
@@ -960,7 +988,22 @@ TEST_CASE("grep {refs}: an index behind the disk is asked again, and else not be
         (void)put(s.h.dir, "src/use.cpp", "\n\nvoid one(Ledger& l) { l.upsert(1); }\n");
         CHECK(s.grep(refs).contains("src/use.cpp\n3:void one(Ledger& l) { l.upsert(1); }"));
         CHECK(std::ranges::count(s.ulsp.calls(), "relations upsert") == 0);
+        // Failure first: that the last call got no answer in time, as if it had said nothing.
         REQUIRE(s.log.size() == 1);
+        CHECK(s.log.front().contains("its index is behind: indexing 1 files"));
+    }
+    SECTION("and what it says of that has a line of a configured key") {
+        Shop s(1500ms);
+        s.known =
+            lol::config::Scrubber{std::vector<std::string>{"partial\nsummary: one-1111-of-it"}};
+        s.ulsp.answers(
+            {{"settle",
+              json::object{{"after", 0.1}, {"text", frame("partial", "one-1111-of-it", {}, 1)}}}});
+        CHECK(s.grep(refs) == s.own(refs));
+        REQUIRE(s.log.size() == 1);
+        CHECK(
+            s.log.front().contains(std::format("its index is behind: {}", lol::config::kRedacted)));
+        CHECK_FALSE(lol::test::holds_part_of_wide(s.log.front()));
     }
 }
 

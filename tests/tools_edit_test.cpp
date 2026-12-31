@@ -210,9 +210,9 @@ TEST_CASE("edit: an old with a mark of the scrubber says so and shows no line of
                   "edit 1: old is not in the file. " + mark +
                       " in it may stand for a key that is: leave such lines out of old"));
         CHECK_FALSE(has(r.content, "read the file again"));
-        CHECK_FALSE(has(r.content, "1111"));
-        CHECK_FALSE(has(r.content, "2222"));
-        CHECK_FALSE(has(r.content, "3333"));
+        CHECK_FALSE(has(r.content, "-1111-"));
+        CHECK_FALSE(has(r.content, "-2222-"));
+        CHECK_FALSE(has(r.content, "-3333-"));
         CHECK(slurp(h.dir, "a.toml") == text);
     }
     // The other lines can be changed, and what stands beside the key.

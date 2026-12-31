@@ -73,8 +73,12 @@ constexpr const char* kOnPipes = R"(exec "$0" "$@" 3<&0 4>&1 </dev/null >&2)";
 
 std::string cut(std::string_view s, std::size_t max, const config::Scrubber* known) {
     const auto shown = config::first_bytes(s, max, known);
-    std::string out(shown);
-    std::ranges::replace_if(out, [](char c) { return c == '\n' || c == '\r' || c == '\t'; }, ' ');
+    static constexpr std::string_view kNotOnOneLine = "\n\r\t";
+    // A key that has one of them is known to nobody once that is a space.
+    std::string out(shown.find_first_of(kNotOnOneLine) != std::string_view::npos
+                        ? config::scrubbed_lines(shown, known)
+                        : std::string(shown));
+    std::ranges::replace_if(out, [](char c) { return kNotOnOneLine.contains(c); }, ' ');
     out += shown.size() < s.size() ? "…" : "";
     return out;
 }
@@ -816,7 +820,8 @@ asio::awaitable<bool> has_root(SpawnHooks hooks, std::vector<std::string> secret
                    .cwd = "/",
                    .env = child_environment({.strip = std::move(secret_env), .set = {}}),
                    .hooks = std::move(hooks)};
-    const auto ran = co_await run_command(std::move(spec), 256, kPatience);
+    // What it says is for nobody.
+    const auto ran = co_await run_command(std::move(spec), nullptr, 256, kPatience);
     co_return ran && ran->exit_code == 0;
 }
 

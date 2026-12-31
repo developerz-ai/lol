@@ -20,6 +20,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <vector>
 
 using lol::config::kRedacted;
@@ -1939,6 +1940,29 @@ TEST_CASE("scrub: a stream drops a long PEM body without holding it", "[config][
     CHECK(out == "a " + r() + "\nb");
 }
 
+TEST_CASE("scrub: a secret as short as its owner says is one", "[config][scrub]") {
+    // An MCP server's own, in what that prints: with the returns of a text, too.
+    const std::vector<std::string> secrets{"a-1\nb-2", "k-9z", "abc", "ab\n\n"};
+    const Scrubber scrubber{secrets, 4};
+    CHECK(scrubber.scrub("x a-1\r\nb-2 k-9z y") == std::format("x {0} {0} y", r()));
+    CHECK(scrubber.scrub("abc ab\n\n") == "abc ab\n\n");
+    CHECK(Scrubber{secrets}.scrub("x a-1\nb-2 k-9z y") == "x a-1\nb-2 k-9z y");
+}
+
+TEST_CASE("scrub: what a program said is asked as it was and shown without its keys",
+          "[config][scrub]") {
+    const Scrubber known{std::vector<std::string>{"rate limit", "one-1111-of-it\ntwo-2222-of-it"}};
+    lol::config::Said said(
+        "one-1111-of-it\ntwo-2222-of-it\nHTTP 403: Rate limit, rate limit", 64, &known);
+    CHECK(said.contains("rate limit"));
+    CHECK_FALSE(said.contains("http 403"));
+    CHECK(said.lower().contains("http 403: rate limit"));
+    CHECK(said.shown() == std::format("{}\nHTTP 403: Rate limit, {}", r(), r()));
+    said.add(" (waited)");
+    CHECK(said.contains("limit (waited)"));
+    CHECK(said.shown().ends_with(" (waited)"));
+}
+
 TEST_CASE("scrub: a stream never emits part of a long configured key", "[config][scrub]") {
     std::string key(std::size_t{70} * 1024, 'k');
     key += "-end";
@@ -2668,6 +2692,59 @@ TEST_CASE("scrub: no line of a short private key is shown without its END line",
     CHECK(lol::config::scrubbed_lines(std::format("{}\n{}\nerror: no\n", curve.begin(), few),
                                       nullptr) ==
           std::format("{}\n{}\nerror: no\n", lol::config::kHeaderNamed, r()));
+}
+
+TEST_CASE("scrub: what two know of one text is marked at once", "[config][scrub]") {
+    // Failure first: the mark of the one stood inside a key of the other, which nobody knew then.
+    const Scrubber ours{std::vector<std::string>{"KEY-0123456789", "tail-of-ours"}};
+    const std::string_view text = "a KEY-0123456789 b 0123 c tail-of-ours";
+    auto found = ours.find_lines(text);
+    std::vector<Scrubber::Span> theirs;
+    for (auto at = text.find("0123"); at != std::string_view::npos;
+         at = text.find("0123", at + 1)) {
+        theirs.push_back({.begin = at, .end = at + 4, .from = at});
+    }
+    found.add(theirs);
+    CHECK(Scrubber::without(text, found) == "a «redacted» b «redacted» c «redacted»");
+    // From within one on: what is left of it is as much a part of it.
+    CHECK(Scrubber::without(text, found, text.find("456")) ==
+          "«redacted» b «redacted» c «redacted»");
+    CHECK(Scrubber::without(text, found, text.find("ours")) == "«redacted»");
+    CHECK(Scrubber::without(text, found, text.size()).empty());
+    CHECK(Scrubber::without("plain", ours.find_lines("plain"), 2) == "ain");
+}
+
+TEST_CASE("scrub: a text that has its marks is cut through none of them", "[config][scrub][cut]") {
+    const auto header = std::string(lol::config::kHeaderNamed);
+    for (const std::string& mark : {r(), header}) {
+        const auto text = "é " + mark + mark + " é";
+        for (std::size_t max = 0; max <= text.size() + 1; ++max) {
+            CAPTURE(mark, max);
+            const std::string first(lol::config::first_marked(text, max));
+            const std::string last(lol::config::last_marked(text, max));
+            const std::vector<std::string> starts{
+                "", "é", "é ", "é " + mark, "é " + mark + mark, "é " + mark + mark + " ", text};
+            CHECK(std::ranges::contains(starts, first));
+            CHECK(first.size() <= max);
+            CHECK(std::ranges::any_of(starts, [&](const auto& s) { return s + last == text; }));
+            CHECK(last.size() < max + mark.size());
+        }
+        CHECK(lol::config::first_marked(text, text.size()) == text);
+        CHECK(lol::config::last_marked(text, 2) == "é");
+    }
+}
+
+TEST_CASE("scrub: what a program said long ago is not why it failed", "[config][scrub]") {
+    // Failure first: the phrase was looked for in all that was held, so a git with a broken index
+    // that had warned of something else before was no repository.
+    using lol::config::Said;
+    const Said said(
+        "not a git repository: x\n" + std::string(100, '.') + "\nfatal: broken\n", 100, nullptr);
+    CHECK_FALSE(said.contains("not a git repository"));
+    CHECK(said.contains("fatal: broken"));
+    CHECK(said.shown().ends_with("\nfatal: broken\n"));
+    // A buffer that was read into is no text of lol's: its words need their marks.
+    STATIC_CHECK_FALSE(std::is_constructible_v<Said, char(&)[64]>); // NOLINT(*-avoid-c-arrays)
 }
 
 TEST_CASE("scrub: the first and the last lines of a text lose none to a guess",

@@ -1,6 +1,8 @@
 #include "lol/app/secret_env.hpp"
 #include "lol/app/shell.hpp"
+#include "lol/config/scrub.hpp"
 
+#include "support/fake_key.hpp"
 #include "support/process_state.hpp"
 #include "support/temp_dir.hpp"
 
@@ -208,6 +210,48 @@ TEST_CASE("diff scan: the whole diff of a real checkout, streamed", "[app]") {
     REQUIRE(found->rows.size() == 1);
     CHECK(found->rows.front().file == "a.js");
     CHECK(found->rows.front().line == 2);
+}
+
+TEST_CASE(
+    "shell: what a command that failed says has no key, the output of one that did not is data",
+    "[app]") {
+    // Failure first: whoever asked quotes its first line, here one of a key that has three.
+    const lol::config::Scrubber known{std::vector<std::string>{std::string(lol::test::kWideKey)}};
+    asio::thread_pool blocking{1};
+    lol::app::ProcessShell shell{blocking.get_executor(),
+                                 lol::app::kCommandTimeout,
+                                 {.scrubber = [&known] { return &known; }}};
+    const auto run = [&shell](std::string_view exit) {
+        asio::io_context io;
+        auto ran = asio::co_spawn(
+            io,
+            shell.run(std::format("echo '{}'; exit {}", lol::test::kWideKey, exit), {}),
+            asio::use_future);
+        io.run();
+        return ran.get().value();
+    };
+    CHECK(run("1").output == std::format("{}\n", lol::config::kRedacted));
+    CHECK(run("0").output == std::format("{}\n", lol::test::kWideKey));
+}
+
+TEST_CASE("diff scan: why git failed is told without a key", "[app]") {
+    const lol::test::TempDir dir;
+    std::filesystem::create_directories(dir / "bin");
+    std::ofstream(dir / "bin/git")
+        << std::format("#!/bin/sh\nprintf '{}\\nno luck\\n' >&2\nexit 1\n", lol::test::kFakeKey);
+    std::filesystem::permissions(dir / "bin/git", std::filesystem::perms::owner_all);
+    const auto path = std::format("{}:/usr/bin:/bin", (dir / "bin").string());
+    const lol::test::ScopedEnv env({{"PATH", path.c_str()}});
+    asio::io_context io;
+    asio::thread_pool blocking{1};
+    lol::app::ProcessShell shell{blocking.get_executor(),
+                                 lol::app::kCommandTimeout,
+                                 {.scrubber = [] { return lol::test::fake_keys(); }}};
+    auto scan = asio::co_spawn(io, shell.loosened("HEAD", dir.path()), asio::use_future);
+    io.run();
+    const auto failed = scan.get();
+    REQUIRE_FALSE(failed);
+    CHECK(failed.error().ends_with(std::format("{}\nno luck\n", lol::config::kRedacted)));
 }
 
 TEST_CASE("diff scan: the user's index is not written", "[app]") {
