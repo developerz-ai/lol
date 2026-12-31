@@ -121,7 +121,7 @@ public:
         [[nodiscard]] std::size_t in_front(std::size_t cut) const;
         [[nodiscard]] std::size_t behind(std::size_t cut) const;
         // text[from, to) with a mark, none longer than what was there, for each guess whose header
-        // stands in front of `before`.
+        // stands in front of `before`, and for what starts within such a mark.
         [[nodiscard]] std::string
         marked(std::string_view text, std::size_t from, std::size_t to, std::size_t before) const;
     };
@@ -286,9 +286,9 @@ last_lines(std::string_view text, std::size_t max, const Scrubber* known);
 [[nodiscard]] bool holds_each(std::string_view text,
                               const std::map<std::string, std::size_t>& keys);
 
-// How many bytes secrets_in(), mark_in() and holds_each() have read in this process, on whichever
-// thread, each key that ends at a place as one more, and in front of the letters of a guess: what a
-// test holds the cost of a page or an edit to.
+// How many bytes secrets_in(), secrets_in_lines(), mark_in() and holds_each() have read in this
+// process, on whichever thread, each key that ends at a place as one more, and in front of the
+// letters of a guess: what a test holds the cost of a page or an edit to.
 [[nodiscard]] std::uint64_t bytes_searched() noexcept;
 
 // Scrubs a stream of chunks (SSE text deltas, log lines): holds back just enough tail to catch a

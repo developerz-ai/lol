@@ -132,6 +132,45 @@ TEST_CASE("of a failed command the lines left out that say why are shown", "[too
     CHECK(open.failures_before(1, 1) == "  1: src/a.cpp:12:3: error: no member named 'x'\n");
 }
 
+TEST_CASE("a failure that the head and the gap both have is named once", "[tools][output]") {
+    // Failure first: it took two of the few lines a reminder has.
+    const lol::test::TempDir dir;
+    OutputCapture c(dir / "x.log",
+                    OutputCapture::Limits{.head_bytes = 60, .tail_bytes = 60, .tail_lines = 2});
+    const std::string_view failure = "src/a.cpp:12:3: error: no member named 'x'\n";
+    c.feed(failure);
+    for (int i = 0; i < 5000; ++i) { // so many that the first ones were looked at before the end
+        c.feed(i == 50 ? failure : i == 60 ? "error: two\n" : "a step of the build\n");
+    }
+    c.finish();
+    CHECK(c.failures_before(2, 20) == std::format("  1: {}  62: error: two\n", failure));
+}
+
+TEST_CASE("a place is a path, a line and nothing else", "[tools][output]") {
+    using lol::tools::names_place;
+    for (const auto* line : {"src/a.cpp:12",
+                             "(tests/b.py:40)",
+                             "at 'a.js:1:2'",
+                             "x: a.b:3",
+                             "a.b.c:1",
+                             "1:2 \"a.b:3",
+                             "error :1:1 a.cpp:7"}) {
+        INFO(line);
+        CHECK(names_place(line));
+    }
+    for (const auto* line :
+         {"", ":1", "a:1", ".a:1", "a.:1", "a.b", "a.b:", "a.b:x", "a.b c:1", "10:30 a. b:1"}) {
+        INFO(line);
+        CHECK_FALSE(names_place(line));
+    }
+    // Each `:1` was read from the line's start: 64 KB took a second, 4 MB more than an hour.
+    std::string far = "error ";
+    while (far.size() < 4UZ * 1024 * 1024) {
+        far += ":1";
+    }
+    CHECK_FALSE(names_place(far));
+}
+
 TEST_CASE("a line that tells of a failure is told from one that only has the word",
           "[tools][output]") {
     using lol::tools::tells_failure;
@@ -648,7 +687,20 @@ TEST_CASE("whatever is shown of an output has no part of a key that goes over it
         }
         return out;
     };
-    int over_gap = 0; // of the outputs: some lines are left out, of a key that is shown in part
+    // Where what is shown of a text would end and go on if there were no key in it.
+    const OutputCapture::Limits limits;
+    const auto edges_of = [&limits](std::string_view text) {
+        auto tail = text.size();
+        for (std::size_t lines = 0; lines < limits.tail_lines && tail > 0; ++lines) {
+            const auto start = text.substr(0, tail - 1).rfind('\n') + 1; // npos + 1: 0
+            if (text.size() - start > limits.tail_bytes) {
+                break;
+            }
+            tail = start;
+        }
+        return std::pair{limits.head_bytes, tail};
+    };
+    int over_edge = 0; // of the outputs: the key goes over the head's end, or the tail's start
     for (int n = 0; n < kOutputs; ++n) {
         std::string seed(32, '\0');
         std::ranges::generate(seed, [&] { return static_cast<char>(any(256)); });
@@ -742,9 +794,16 @@ TEST_CASE("whatever is shown of an output has no part of a key that goes over it
         for (const auto line : lol::test::kPemNames) {
             log.append(line).append("\n");
         }
-        const auto text = (named ? filler(any(12'000)) + log : "") +
-                          filler(any(3) == 0 ? any(100'000) : any(8000)) + source +
-                          filler(any(3) == 0 ? any(100'000) : any(24'000)) +
+        // Two of three have an edge of what is shown in the key, as near as whole lines come to it.
+        const auto edge = any(3);
+        const auto in_key = any(source.size());
+        const auto above =
+            (named ? filler(any(12'000)) + log : "") +
+            filler(edge == 0 ? limits.head_bytes - std::min(limits.head_bytes, in_key)
+                             : any(any(3) == 0 ? 100'000 : 8000));
+        const auto text = above + source +
+                          filler(edge == 1 ? limits.tail_bytes - std::min(limits.tail_bytes, in_key)
+                                           : any(any(3) == 0 ? 100'000 : 24'000)) +
                           (any(3) == 0 ? "half of a li" : "");
         const lol::config::Scrubber known{std::vector<std::string>{configured}};
         if (brief) { // fewer letters are no secret: the end of a curve's name
@@ -780,7 +839,12 @@ TEST_CASE("whatever is shown of an output has no part of a key that goes over it
             CHECK(c.render(true).contains(lol::test::kPemNames.at(0)));
             CHECK(c.render(true).contains(lol::test::kPemNames.at(1)));
         }
-        over_gap += c.truncated() && !shows(c.render()) ? 1 : 0;
+        const auto [head, tail] = edges_of(text);
+        const auto end = above.size() + source.size();
+        over_edge += c.truncated() && ((above.size() < head && head < end) ||
+                                       (above.size() < tail && tail < end))
+                         ? 1
+                         : 0;
         // The failures of what is left out show none even before they are scrubbed again.
         const auto failures = c.failures_before(20, 5);
         INFO(failures);
@@ -791,7 +855,7 @@ TEST_CASE("whatever is shown of an output has no part of a key that goes over it
             CHECK_FALSE(shows(known.scrub(out)));
         }
     }
-    CHECK(over_gap > kOutputs / 10);
+    CHECK(over_edge > kOutputs / 8);
 }
 
 TEST_CASE("tail_text returns the last lines within the byte budget", "[tools][output]") {

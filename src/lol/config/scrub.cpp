@@ -1530,13 +1530,16 @@ std::string Scrubber::Found::marked(std::string_view text,
                                     std::size_t to,
                                     std::size_t before) const {
     std::string out;
+    std::size_t gone = 0; // where the last mark ends: what starts in front of that lost its start
     for (const auto& span : spans) {
-        if (span.guess && span.from < before && span.end > from && span.begin < to) {
+        if (((span.guess && span.from < before) || span.from < gone) && span.end > from &&
+            span.begin < to) {
             const auto begin = std::max(span.begin, from);
             const auto end = std::min(span.end, to);
             out.append(text.substr(from, begin - from));
             out.append(end - begin < kRedacted.size() ? "" : kRedacted);
             from = end;
+            gone = end;
         }
     }
     return out.append(text.substr(from, to - from));
@@ -1603,10 +1606,9 @@ Scrubber::Lines Scrubber::lines_behind(std::string_view text, std::size_t at) co
     if (cut > at && text.substr(cut).starts_with('\n')) {
         ++cut; // of the key's last line
     }
-    const auto [from, to, found] = around(text, at, Unclosed::by_line);
-    const auto near = std::max(cut, to);
-    return {.text = found.marked(text.substr(from), cut - from, near - from, cut - from)
-                        .append(text.substr(near)),
+    const auto [from, to, found] = around(text, cut, Unclosed::by_line);
+    return {.text = found.marked(text.substr(from), cut - from, to - from, cut - from)
+                        .append(text.substr(to)),
             .cut = cut};
 }
 

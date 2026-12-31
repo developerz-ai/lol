@@ -14,6 +14,7 @@
 #include <cerrno>
 #include <cstring>
 #include <format>
+#include <iterator>
 #include <optional>
 #include <span>
 #include <system_error>
@@ -161,15 +162,15 @@ bool tells_failure(std::string_view line) {
 }
 
 bool names_place(std::string_view line) {
-    for (auto c = line.find(':'); c != std::string_view::npos; c = line.find(':', c + 1)) {
-        if (!is(line, c + 1, std::isdigit)) {
-            continue;
-        }
-        const auto before = line.find_last_of(" \t(\"'", c);
-        const auto start = before == std::string_view::npos ? 0 : before + 1;
-        const auto path = line.substr(start, c - start);
-        const auto dot = path.rfind('.');
-        if (dot != std::string_view::npos && dot > 0 && dot + 1 < path.size()) {
+    std::size_t start = 0; // of the word
+    std::size_t dot = 0;   // the last one behind its first character; `start`: none
+    for (std::size_t i = 0; i < line.size(); ++i) {
+        if (std::string_view(" \t(\"'").contains(line[i])) {
+            start = i + 1;
+            dot = start;
+        } else if (line[i] == '.' && i > start) {
+            dot = i;
+        } else if (line[i] == ':' && dot > start && dot + 1 < i && is(line, i + 1, std::isdigit)) {
             return true;
         }
     }
@@ -788,7 +789,9 @@ std::string OutputCapture::failures_before(std::size_t shown, std::size_t max_li
     all.look("", head_ + below_head(), head, 1, known());
     for (const auto& [from, to] :
          {std::pair{&gone_.placed, &all.placed}, std::pair{&gone_.others, &all.others}}) {
-        to->insert(to->end(), from->begin(), from->end());
+        std::ranges::copy_if(*from, std::back_inserter(*to), [to](const Failure& f) {
+            return !std::ranges::contains(*to, f.line, &Failure::line);
+        });
     }
     if (elided_lines_ == 0) {
         all.look(head_, tail_, tail, head_lines_ + 1, known());

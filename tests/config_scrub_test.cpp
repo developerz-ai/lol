@@ -2279,6 +2279,63 @@ TEST_CASE("scrub: a guess has a line's letters as far as a key is long, each rea
     }
 }
 
+TEST_CASE("scrub: a mark takes no header along of what stands behind it", "[config][scrub][cut]") {
+    // Failure first: a configured key that ends in the header of a private key, or in the name of a
+    // signed parameter, went with the guess it shares letters with, and nothing told any more what
+    // came behind it.
+    const std::string header{lol::test::kPemBegin};
+    const auto letters = lol::test::pem_letters(320);
+    const auto line = [&letters](std::size_t n) { return letters.substr(n * 64, 64); };
+    const std::string sign = "https://a.example/x?X-Amz-Signature=";
+    std::string digest; // 64 hex digits, as it signs with
+    for (std::size_t i = 0; i < 64; ++i) {
+        digest += "0123456789abcdef"[(i * 7 + i / 16) % 16];
+    }
+    std::string many; // of a key that holds a header, one behind the other
+    for (int i = 0; i < 450; ++i) {
+        many += "password-of-prod\n" + header + "\n";
+    }
+
+    struct Case {
+        std::string_view name;
+        std::string text;
+        std::vector<std::string> keys;
+        std::string hidden;
+        std::size_t step;
+    };
+
+    const std::vector<Case> cases{
+        {"the header of another key",
+         header + "\n" + line(0) + "\n" + header + "\n" + line(1) + "\n" + line(2) + "\nend\n",
+         {line(0).substr(44) + "\n" + header},
+         line(2).substr(0, 20),
+         1},
+        {"the name of a parameter",
+         header + "\n" + line(0) + "\n" + sign + digest + "\nend\n",
+         {line(0).substr(44) + "\n" + sign.substr(0, sign.size() - 8)},
+         digest.substr(20, 20),
+         1},
+        {"keys over more than a secret is long",
+         many + line(1) + "\n" + line(2) + "\nend\n",
+         {"password-of-prod\n" + header + "\npassword", "password-of-prod\n" + header},
+         line(2).substr(0, 20),
+         7},
+    };
+    for (const auto& [name, text, keys, hidden, step] : cases) {
+        const Scrubber known{keys};
+        REQUIRE_FALSE(lol::config::scrubbed_lines(text, &known).contains(hidden));
+        std::size_t shown = 0;
+        for (std::size_t at = 1; at < text.size(); at += step) {
+            const auto back = lol::config::last_lines(text, text.size() - at, &known);
+            // A cut within the letters is one that nobody asked to hide them from.
+            shown += lol::config::scrubbed(back.text, &known).contains(hidden) ? 1U : 0U;
+            CHECK(back.text.ends_with("end\n") == (back.cut + 4 <= text.size()));
+        }
+        INFO(name);
+        CHECK(shown == 0);
+    }
+}
+
 TEST_CASE("scrub: a key that has letters of a guess goes with it, all of it",
           "[config][scrub][cut]") {
     // Failure first: a mark stood for the guess alone, and what that left of a configured key was
