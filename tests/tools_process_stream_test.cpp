@@ -56,6 +56,7 @@ TEST_CASE("stream_command hands output over as it comes and ends with the exit",
     const auto r = lol::test::run(io,
                                   stream_command(
                                       sh("printf 'a\\nb\\n'; echo err >&2; exit 4"),
+                                      nullptr,
                                       [&got](std::string_view chunk) {
                                           got += chunk;
                                           return true;
@@ -76,6 +77,7 @@ TEST_CASE("stream_command kills the command once the consumer has enough", "[too
     const auto r = lol::test::run(io,
                                   stream_command(
                                       sh("yes line"), // never ends by itself
+                                      nullptr,
                                       [&seen](std::string_view chunk) {
                                           seen += chunk.size();
                                           return seen < 100'000;
@@ -108,7 +110,7 @@ TEST_CASE("stream_command has no deadline, only a silence window; stderr alone i
                               milliseconds silence) {
         return boost::asio::co_spawn(
             io,
-            stream_command(sh(std::move(script)), std::move(on_out), silence),
+            stream_command(sh(std::move(script)), nullptr, std::move(on_out), silence),
             boost::asio::use_future);
     };
     const auto ignore = [](std::string_view) { return true; };
@@ -154,6 +156,7 @@ TEST_CASE("stream_command lets a silent helper work: a search of a big tree with
         io,
         stream_command(
             sh("while [ ! -e " + (t / "stop").string() + " ]; do :; done; echo found"),
+            nullptr,
             [&got](std::string_view chunk) {
                 got += chunk;
                 return true;
@@ -171,8 +174,8 @@ TEST_CASE("stream_command lets a silent helper work: a search of a big tree with
 
 TEST_CASE("run_command feeds its input to stdin, then closes it", "[tools][process]") {
     boost::asio::io_context io;
-    const auto r =
-        lol::test::run(io, run_command(sh("tr a-z A-Z"), 1024, milliseconds(5000), "abc\n"));
+    const auto r = lol::test::run(
+        io, run_command(sh("tr a-z A-Z"), nullptr, 1024, milliseconds(5000), "abc\n"));
     REQUIRE(r);
     CHECK(r->out == "ABC\n");
     // a child that never reads its stdin still ends normally; lol ignores SIGPIPE process-wide
@@ -180,7 +183,8 @@ TEST_CASE("run_command feeds its input to stdin, then closes it", "[tools][proce
     const lol::test::ScopedSignal sigpipe(SIGPIPE, SIG_IGN); // back on every exit
     REQUIRE(sigpipe.ok());
     const auto ignored = lol::test::run(
-        io, run_command(sh("echo done"), 1024, milliseconds(5000), std::string(1 << 20, 'x')));
+        io,
+        run_command(sh("echo done"), nullptr, 1024, milliseconds(5000), std::string(1 << 20, 'x')));
     REQUIRE(ignored);
     CHECK(ignored->out == "done\n");
 }

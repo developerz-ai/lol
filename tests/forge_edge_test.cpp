@@ -578,6 +578,31 @@ TEST_CASE("forge edge: what gh says as it fails holds no part of a key, however 
     }
 }
 
+TEST_CASE("forge edge: why gh failed has a mark for a key, wherever gh says it",
+          "[tools][forge][gh][cut]") {
+    // Failure first: a merge tells the first line of it, here one of a key that has three.
+    const lol::config::Scrubber known{std::vector<std::string>{std::string(lol::test::kWideKey)}};
+    FakeGhRunner gh;
+    gh.use([&known] { return &known; });
+    const auto words = std::format("{}\nno luck", lol::test::kWideKey);
+    const lol::test::TempDir dir;
+    boost::asio::io_context io;
+    const auto want = std::format("{}\nno luck", lol::config::kRedacted);
+    for (const int exit : {1, 0}) { // 0: words where JSON was asked for
+        gh.reset({"api x"}, {.exit_code = exit, .out = words, .err = {}});
+        const auto json = lol::test::run(io, forge::run_json(gh, {"api", "x"}, dir.path()));
+        REQUIRE_FALSE(json);
+        CHECK(json.error().ends_with(want));
+        const auto text = lol::test::run(io, forge::run_text(gh, {"api", "x"}, dir.path()));
+        if (exit == 0) {
+            CHECK(text == words); // data, for whoever asked
+        } else {
+            REQUIRE_FALSE(text);
+            CHECK(text.error().ends_with(want));
+        }
+    }
+}
+
 // ---- any answer at all -------------------------------------------------------------------------
 
 namespace {

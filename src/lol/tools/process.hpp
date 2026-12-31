@@ -52,9 +52,6 @@ struct SpawnSpec {
     bool separate_stderr = false; // false: stderr goes to the stdout pipe
     bool report_cwd = false;      // fd 3 is a pipe the command may write its final cwd to
     SpawnHooks hooks{};
-    // Whose keys run_command() never cuts a long output through, nor stream_command() a long
-    // stderr; null: the key shapes alone.
-    const config::Scrubber* known = nullptr;
 };
 
 enum class KillOutcome : std::uint8_t {
@@ -148,23 +145,25 @@ void keep_end(std::string& end, std::string_view more, std::size_t kept);
 
 struct CommandOutput {
     int exit_code = 0;
-    std::string out{}; // stdout, whole up to the cap
-    std::string err{}; // stderr tail (≤ 8 KiB)
+    std::string out{}; // stdout as it is, whole up to the cap, and cut through no key
+    std::string err{}; // stderr tail (≤ 8 KiB), a mark for each key: whoever picks a line may
     bool truncated = false;
 };
 
 // Runs a short helper command lol itself needs (git diff, gh, rg, pdftotext) and collects its
 // output. The child is killed if this coroutine is cancelled or the deadline passes. `input`, when
-// given, is written to its stdin, then closed.
+// given, is written to its stdin, then closed. `known`: whose keys (Services::known()); null: the
+// key shapes alone. No default, for whoever would forget it.
 [[nodiscard]] boost::asio::awaitable<std::expected<CommandOutput, std::string>>
 run_command(SpawnSpec spec,
+            const config::Scrubber* known,
             std::size_t max_out,
             std::chrono::milliseconds deadline,
             std::string input = {});
 
 struct StreamEnd {
     int exit_code = 0;
-    std::string err{};    // stderr tail (≤ 8 KiB)
+    std::string err{};    // as CommandOutput::err
     bool stopped = false; // on_out returned false: the command was killed on purpose
 };
 
@@ -173,6 +172,7 @@ struct StreamEnd {
 // No wall-clock limit: killed only after `silence` without new output or work (an error then).
 [[nodiscard]] boost::asio::awaitable<std::expected<StreamEnd, std::string>>
 stream_command(SpawnSpec spec,
+               const config::Scrubber* known,
                std::function<bool(std::string_view)> on_out,
                std::chrono::milliseconds silence);
 

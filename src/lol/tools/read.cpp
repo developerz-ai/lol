@@ -610,7 +610,6 @@ SpawnSpec git_spec(const Ctx& ctx, std::vector<std::string> argv) {
     spec.env = child_environment(
         ChildEnv{.strip = ctx.services.secret_env, .set = {"GIT_LITERAL_PATHSPECS=1"}});
     spec.hooks = {.on_spawn = ctx.services.on_spawn, .on_exit = ctx.services.on_exit};
-    spec.known = ctx.services.known();
     return spec;
 }
 
@@ -717,7 +716,8 @@ read_diff(const Args& args, Ctx& ctx, std::string range, std::int64_t offset, st
     if (!args.contains("path")) {
         // Named locals: GCC ICEs on a braced temporary inside co_await.
         auto spec = git_spec(ctx, {"git", "diff", "--numstat", "-z", "--no-renames", range, "--"});
-        auto out = co_await run_command(std::move(spec), kMaxDiffList, kGitDeadline);
+        auto out =
+            co_await run_command(std::move(spec), ctx.services.known(), kMaxDiffList, kGitDeadline);
         if (!out) {
             co_return fail(out.error());
         }
@@ -790,7 +790,8 @@ read_diff(const Args& args, Ctx& ctx, std::string range, std::int64_t offset, st
     auto spec = git_spec(
         ctx,
         {"sh", "-c", std::string(kDiffToFile), "sh", range, path.string(), temp.path().string()});
-    auto out = co_await run_command(std::move(spec), 64UZ * 1024, kGitDeadline);
+    auto out =
+        co_await run_command(std::move(spec), ctx.services.known(), 64UZ * 1024, kGitDeadline);
     if (!out) {
         co_return fail(out.error());
     }
@@ -861,7 +862,8 @@ boost::asio::awaitable<ToolResult> read_pdf(Ctx& ctx,
     spec.cwd = ctx.cwd;
     spec.env = child_environment(ChildEnv{.strip = ctx.services.secret_env, .set = {}});
     spec.hooks = {.on_spawn = ctx.services.on_spawn, .on_exit = ctx.services.on_exit};
-    auto text = co_await run_command(std::move(spec), kMaxPdfText, kPdfDeadline);
+    auto text =
+        co_await run_command(std::move(spec), ctx.services.known(), kMaxPdfText, kPdfDeadline);
     if (!text) {
         co_return fail(text.error());
     }

@@ -733,9 +733,10 @@ std::expected<void, Error> Session::open_tools() {
     // Dials nothing: the first mcp call does.
     mcp_->start(std::move(mcp_config));
     code_index_ = std::make_unique<tools::CodeIndex>(
-        *mcp_, tools::CodeIndexOptions{.log = [](const std::string& why) {
-            log::info("code graph: {}", why);
-        }});
+        *mcp_,
+        tools::CodeIndexOptions{
+            .log = [](const std::string& why) { log::info("code graph: {}", why); },
+            .scrubber = [this] { return scrubber_.operator->(); }});
     tool_services_->code_index = code_index_.get();
 
     // Main and workers get every tool; explore and review agents the reading ones only.
@@ -1030,7 +1031,7 @@ void Session::start_background() {
     background_->start_periodic(
         "maintenance",
         std::chrono::duration_cast<std::chrono::milliseconds>(store::Maintenance::kEvery),
-        maintenance_task(paths_),
+        maintenance_task(paths_, store::system_now(), [this] { return scrubber_.operator->(); }),
         kMaintenanceAfter);
 }
 

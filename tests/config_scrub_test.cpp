@@ -2670,6 +2670,26 @@ TEST_CASE("scrub: no line of a short private key is shown without its END line",
           std::format("{}\n{}\nerror: no\n", lol::config::kHeaderNamed, r()));
 }
 
+TEST_CASE("scrub: what two know of one text is marked at once", "[config][scrub]") {
+    // Failure first: the mark of the one stood inside a key of the other, which nobody knew then.
+    const Scrubber ours{std::vector<std::string>{"KEY-0123456789", "tail-of-ours"}};
+    const std::string_view text = "a KEY-0123456789 b 0123 c tail-of-ours";
+    auto found = ours.find_lines(text);
+    std::vector<Scrubber::Span> theirs;
+    for (auto at = text.find("0123"); at != std::string_view::npos;
+         at = text.find("0123", at + 1)) {
+        theirs.push_back({.begin = at, .end = at + 4, .from = at});
+    }
+    found.add(theirs);
+    CHECK(Scrubber::without(text, found) == "a «redacted» b «redacted» c «redacted»");
+    // From within one on: what is left of it is as much a part of it.
+    CHECK(Scrubber::without(text, found, text.find("456")) ==
+          "«redacted» b «redacted» c «redacted»");
+    CHECK(Scrubber::without(text, found, text.find("ours")) == "«redacted»");
+    CHECK(Scrubber::without(text, found, text.size()).empty());
+    CHECK(Scrubber::without("plain", ours.find_lines("plain"), 2) == "ain");
+}
+
 TEST_CASE("scrub: the first and the last lines of a text lose none to a guess",
           "[config][scrub][cut]") {
     // Failure first: a cut behind a header that is only named moved in front of it, or behind the

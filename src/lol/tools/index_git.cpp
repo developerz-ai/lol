@@ -78,7 +78,8 @@ git(std::vector<std::string> args,
         .stdin_pipe = !input.empty(),
         .hooks = {.on_spawn = ctx.services.on_spawn, .on_exit = ctx.services.on_exit},
     };
-    auto run = co_await run_command(std::move(spec), kListCap, kGitDeadline, std::move(input));
+    auto run = co_await run_command(
+        std::move(spec), ctx.services.known(), kListCap, kGitDeadline, std::move(input));
     if (!run) {
         if (run.error().ends_with("command not found on PATH")) {
             co_return std::nullopt;

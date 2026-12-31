@@ -25,6 +25,10 @@
 #include <string_view>
 #include <vector>
 
+namespace lol::config {
+class Scrubber;
+}
+
 namespace lol::tools {
 
 namespace mcp {
@@ -67,12 +71,13 @@ struct Namesake {
 };
 
 struct Frame {
-    std::string status; // ok, partial, not_found, refused, error
-    std::string summary;
+    std::string_view text; // that it was read from
+    std::string status;    // ok, partial, not_found, refused, error
+    std::string_view summary;
     bool fresh = false;                 // every change on disk is in the index
     std::uint64_t epoch = 0;            // of the index: another one after every change
     std::string next;                   // the cursor of the next page
-    std::vector<std::string_view> body; // its lines, into the text it was read from
+    std::vector<std::string_view> body; // its lines, into `text`
 };
 
 [[nodiscard]] Frame parse_frame(std::string_view text);
@@ -88,8 +93,10 @@ struct Relations {
     std::vector<Place> hints;
 };
 
-// Empty, without an error, for a namespace: it has places and no uses.
-[[nodiscard]] std::expected<Relations, std::string> parse_relations(const Frame& frame);
+// Empty, without an error, for a namespace: it has places and no uses. `known`: whose keys an
+// error, which quotes a line, leaves out; null: the key shapes alone.
+[[nodiscard]] std::expected<Relations, std::string>
+parse_relations(const Frame& frame, const config::Scrubber* known = nullptr);
 
 // The rows of a `search` answer. A name that holds spaces, a test's title, reads as its first word
 // in a file that is not there: the caller looks.
@@ -113,7 +120,8 @@ struct CodeIndexOptions {
     // a minute. An answer that is no use costs its own question alone.
     std::chrono::milliseconds pause{2'000};
     std::chrono::milliseconds longest_pause{60'000};
-    std::function<void(const std::string&)> log{}; // why there was no answer, once per reason
+    std::function<void(const std::string&)> log{};       // why there was no answer, once per reason
+    std::function<const config::Scrubber*()> scrubber{}; // Services::scrubber, for that
     std::function<mcp::Clock::time_point()> now = [] { return mcp::Clock::now(); }; // of the pauses
 };
 
@@ -181,6 +189,10 @@ private:
     Got<std::vector<ulsp::Symbol>> search(Asking& to, const std::string& name);
     // The text of the answer, kept by the caller while it reads the frame.
     Got<std::string> ask(Asking& to, std::string tool, boost::json::object args);
+
+    [[nodiscard]] const config::Scrubber* known() const {
+        return options_.scrubber ? options_.scrubber() : nullptr;
+    }
 
     [[nodiscard]] bool pausing(const std::string& repo) const;
     void missed(const std::string& repo, const Miss& miss);

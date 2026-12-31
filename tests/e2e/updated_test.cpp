@@ -1,5 +1,6 @@
 // A lol that is still open after another one was put in its place and has migrated lol.db (decision
 // 032): it goes on, opens no other session, and says what does.
+#include "lol/app/worktree_git.hpp"
 #include "lol/store/db.hpp"
 
 #include "../../src/lol/os/fd.hpp"
@@ -99,15 +100,17 @@ TEST_CASE("e2e: after an update, /clear and /resume name the way on, and the ses
     put_in_place(exe, "99.0.0");
     migrate_ahead(repl.world());
 
-    // `lol` on this PATH is none, or another one: the one that is newer has a path.
+    // `lol` on this PATH is none, or another one: the one that is newer has a path, as a shell
+    // takes it (a build of one's own is in `debug@<seat>`).
+    const auto way = lol::app::worktrees::shell_word(exe.string());
     CHECK(
         answer(repl, "/clear")
             .ends_with(std::format("(fix: lol is 99.0.0 now: /exit, then {0}; this session goes on "
                                    "with {0} --resume=id:2)",
-                                   exe.string())));
-    CHECK(answer(repl, "/resume 1")
-              .ends_with(std::format("(fix: lol is 99.0.0 now: /exit, then {} --resume=id:1)",
-                                     exe.string())));
+                                   way)));
+    CHECK(
+        answer(repl, "/resume 1")
+            .ends_with(std::format("(fix: lol is 99.0.0 now: /exit, then {} --resume=id:1)", way)));
 
     repl.mark();
     repl.type("THIRD-LINE");

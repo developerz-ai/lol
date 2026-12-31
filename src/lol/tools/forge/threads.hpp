@@ -127,7 +127,8 @@ struct ThreadView {
 
 // The pr threads text for these threads: a count, the next offset when more are left, a per-file
 // summary when they span files, then each thread (its hunk cut to the last 15 lines, without the
-// private keys and those that `known` knows).
+// private keys and those that `known` knows; one of these over several lines is not known there, as
+// each line of a hunk has a `+`, a `-` or a blank in front).
 [[nodiscard]] std::string render_threads(const std::vector<ReviewThread>& threads,
                                          const ThreadView& view,
                                          const config::Scrubber* known);

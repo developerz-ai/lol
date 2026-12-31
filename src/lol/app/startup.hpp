@@ -18,6 +18,10 @@
 #include <thread>
 #include <vector>
 
+namespace lol::config {
+class Scrubber;
+} // namespace lol::config
+
 namespace lol::net {
 class HttpsClient;
 } // namespace lol::net
@@ -88,8 +92,11 @@ private:
 // walks directories does so on a thread of its own at low priority; what writes lol.db does not,
 // since the session's own saves wait for that lock. Its stop token ends it between jobs and
 // interrupts a VACUUM in flight (sqlite3_interrupt), so exit never waits for it (06 step 4).
-[[nodiscard]] BackgroundTasks::Task maintenance_task(store::Paths paths,
-                                                     store::Now now = store::system_now());
+// `scrubber`: CommandOwner::scrubber of the git it runs.
+[[nodiscard]] BackgroundTasks::Task
+maintenance_task(store::Paths paths,
+                 store::Now now = store::system_now(),
+                 std::function<const config::Scrubber*()> scrubber = {});
 
 // In every repo lol has sessions in, moves the worktrees under .claude/worktrees/ that are merged
 // and hold nothing of value to the trash, and empties what has been there for a day of all that is
@@ -97,7 +104,10 @@ private:
 // stop token ends the git calls, and the emptying between two files. The errors, as
 // maintenance_task reports them; "" = none.
 [[nodiscard]] std::string
-prune_merged_worktrees(store::Db& db, const store::Paths& paths, const std::stop_token& stop);
+prune_merged_worktrees(store::Db& db,
+                       const store::Paths& paths,
+                       const std::stop_token& stop,
+                       std::function<const config::Scrubber*()> scrubber = {});
 
 // Lowers the calling thread to SCHED_BATCH at nice 19 and the lowest best-effort I/O level: what
 // else runs goes first, yet the thread is never starved. Best effort: false when the kernel

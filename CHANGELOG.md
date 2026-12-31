@@ -2,6 +2,7 @@
 
 What each version of lol changes for you, one file per version. How to update, and what never breaks in a 1.x: [Upgrading](docs/guide/upgrading.md).
 
+- [1.16.3](docs/changelog/1.16.3.md) · 2026-12-31 · What a program said is searched for keys before lol picks a line of it.
 - [1.16.2](docs/changelog/1.16.2.md) · 2026-12-31 · lol no longer writes `«redacted»` over a key it knows.
 - [1.16.1](docs/changelog/1.16.1.md) · 2026-12-30 · What lol shortens is no longer cut through a key.
 - [1.16.0](docs/changelog/1.16.0.md) · 2026-12-30 · A run no longer waits for ever over one broken request, and merged worktrees with Bun or Python clear themselves.

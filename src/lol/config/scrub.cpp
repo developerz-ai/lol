@@ -1487,13 +1487,13 @@ Scrubber::Found Scrubber::find_lines(std::string_view text) const {
     return search(text, '\0', Unclosed::by_line);
 }
 
-std::string Scrubber::without(std::string_view text, const Found& found) {
+std::string Scrubber::without(std::string_view text, const Found& found, std::size_t from) {
     if (found.spans.empty() && found.named.empty()) {
-        return std::string{text};
+        return std::string{text.substr(from)};
     }
     std::string out;
-    out.reserve(text.size());
-    std::size_t at = 0;
+    out.reserve(text.size() - from);
+    std::size_t at = from;
     const auto put = [&](const Span& span, std::string_view mark) {
         if (span.end > at) { // a key and a header may share bytes
             const auto begin = std::max(span.begin, at);
@@ -1528,6 +1528,11 @@ std::size_t Scrubber::Found::behind(std::size_t cut) const {
         cut = !span.guess && span.from < cut && span.end > cut ? span.end : cut;
     }
     return cut;
+}
+
+void Scrubber::Found::add(std::vector<Span> more) {
+    more.insert(more.end(), spans.begin(), spans.end());
+    spans = merged(std::move(more));
 }
 
 std::string Scrubber::Found::marked(std::string_view text,

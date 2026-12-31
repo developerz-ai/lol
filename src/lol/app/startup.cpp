@@ -178,8 +178,11 @@ void quietly(const std::function<void()>& job) {
 
 } // namespace
 
-BackgroundTasks::Task maintenance_task(store::Paths paths, store::Now now) {
-    return [paths = std::move(paths), now = std::move(now)](const std::stop_token& stop) {
+BackgroundTasks::Task maintenance_task(store::Paths paths,
+                                       store::Now now,
+                                       std::function<const config::Scrubber*()> scrubber) {
+    return [paths = std::move(paths), now = std::move(now), scrubber = std::move(scrubber)](
+               const std::stop_token& stop) {
         auto db = store::Db::open(paths.db());
         if (!db && db.error().code == store::Code::newer_schema) {
             log::info("maintenance: left to the newer lol: {}", db.error().message);
@@ -206,7 +209,9 @@ BackgroundTasks::Task maintenance_task(store::Paths paths, store::Now now) {
             }
         }
         if (!stop.stop_requested()) {
-            quietly([&] { errors += prune_merged_worktrees(*db, paths, stop); }); // reads lol.db
+            quietly([&] { // reads lol.db
+                errors += prune_merged_worktrees(*db, paths, stop, scrubber);
+            });
             quietly([&] {
                 prune_data_copies(data_copies_dir(paths.lol_dir()),
                                   std::filesystem::file_time_type::clock::now());
@@ -223,8 +228,10 @@ BackgroundTasks::Task maintenance_task(store::Paths paths, store::Now now) {
     };
 }
 
-std::string
-prune_merged_worktrees(store::Db& db, const store::Paths& paths, const std::stop_token& stop) {
+std::string prune_merged_worktrees(store::Db& db,
+                                   const store::Paths& paths,
+                                   const std::stop_token& stop,
+                                   std::function<const config::Scrubber*()> scrubber) {
     if (tools::find_program("git").empty()) {
         return {}; // the session says so, once; here it would be a failure per project
     }
@@ -246,7 +253,7 @@ prune_merged_worktrees(store::Db& db, const store::Paths& paths, const std::stop
     };
     // git's list of a big repo's files: all of it, or nothing of a worktree is touched.
     constexpr std::size_t kListCap = 64UZ * 1024 * 1024;
-    const CommandOwner owner{.stop = stop, .out_cap = kListCap};
+    const CommandOwner owner{.stop = stop, .out_cap = kListCap, .scrubber = std::move(scrubber)};
     const RunCommand run = [&owner](std::span<const std::string> argv, const fs::path& cwd) {
         return run_command(argv, cwd, kCommandTimeout, owner);
     };

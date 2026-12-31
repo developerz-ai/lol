@@ -1000,6 +1000,7 @@ rg_findings(const std::vector<std::string>& argv,
                    .hooks = {.on_spawn = ctx.services.on_spawn, .on_exit = ctx.services.on_exit}};
     auto run = co_await stream_command(
         std::move(spec),
+        q.known,
         // by reference: the stream ends before this frame does
         [&collector](std::string_view chunk) { return collector.feed(chunk); },
         kRgSilence);

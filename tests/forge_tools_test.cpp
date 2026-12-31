@@ -1018,6 +1018,30 @@ TEST_CASE("pr threads: a hunk's last lines are none of a private key's", "[tools
     CHECK(shown.contains("  hunk:\n"));
 }
 
+TEST_CASE("pr threads knows the keys of the session", "[tools][forge]") {
+    // Failure first: a review was cut in one of them, and then nobody knew the rest.
+    ForgeHarness f;
+    f.h.services.scrubber = [] { return lol::test::fake_keys(); };
+    auto page = boost::json::parse(gh_fixture("threads_page2.json"));
+    auto& pr = page.at("data").at("repository").at("pullRequest").as_object();
+    const std::string before(forge::kSaidMax - (lol::test::kFakeKey.size() / 2), '.');
+    const boost::json::object review{
+        {"author", {{"login", "reviewer"}}},
+        {"state", "COMMENTED"},
+        {"body", std::format("{}{} and more", before, lol::test::kFakeKey)},
+        {"commit", {{"oid", "abcdabcd"}}}};
+    pr["reviews"] = boost::json::object{{"nodes", boost::json::array{review}}};
+    auto& comment = pr.at("reviewThreads").at("nodes").at(0).at("comments").at("nodes").at(0);
+    comment.as_object()["diffHunk"] = std::format("@@ -1 +1 @@\n+k = {}", lol::test::kFakeKey);
+    f.gh.on_json({"reviewThreads"}, boost::json::serialize(page));
+    const auto r = f.h.call(forge::pr_tool(), {{"action", "threads"}, {"pr", 12}});
+    REQUIRE_FALSE(r.is_error);
+    INFO(r.content);
+    CHECK(has(r.content, ".... [… "));
+    CHECK(has(r.content, std::format("+k = {}", lol::config::kRedacted)));
+    CHECK_FALSE(lol::test::holds_part_of_key(r.content));
+}
+
 TEST_CASE("pr threads stops on a repeated cursor instead of looping", "[tools][forge]") {
     ForgeHarness f;
     f.gh.on_json({"reviewThreads", "cursor="}, gh_fixture("threads_loop.json"));

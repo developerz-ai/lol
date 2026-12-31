@@ -595,6 +595,27 @@ TEST_CASE("the failures of a gap are the same ones however an output came in", "
     }
 }
 
+TEST_CASE("a line that a key goes on in is known at each of its letters", "[tools][output]") {
+    // Failure first: without its break it was one only once it had all its letters.
+    const std::string_view key = lol::test::kWideKey;
+    const auto second = key.find('\n') + 1;
+    const lol::config::Scrubber known{std::vector<std::string>{std::string(key)}};
+    const auto in_key = [&](std::string_view text) {
+        const lol::test::TempDir dir;
+        OutputCapture c(dir / "o.log");
+        c.scrub_with([&known] { return &known; });
+        c.feed(text);
+        return c.in_key();
+    };
+    for (auto size = second + 1; size <= key.size(); ++size) {
+        CAPTURE(size);
+        CHECK(in_key("a step\n" + std::string(key.substr(0, size))));
+    }
+    // Not where only its first line says so: what a prompt ends in may be its first letter.
+    CHECK_FALSE(in_key("a step\nyour name: o"));
+    CHECK_FALSE(in_key("one-1111-of-it\nyour name: "));
+}
+
 TEST_CASE("a key that ends on a line without its break yet is known in what is shown",
           "[tools][output][cut]") {
     // Failure first: all of the key had come, but its last line was looked at by itself. So the
@@ -1070,6 +1091,9 @@ TEST_CASE("whatever is shown of an output has no part of a key that goes over it
         if (brief) { // fewer letters are no secret: the end of a curve's name
             std::erase_if(parts, [](const auto& part) { return part.size() < 16; });
         } else if (!ends) { // as much of it as is known in the whole text
+            if (behind && key.label.starts_with("OPENSSH")) {
+                parts.pop_back(); // it does not say how long it is, so where it ends: § Limits
+            }
             std::erase_if(parts,
                           [&, clean = lol::config::scrubbed(text, &known)](const auto& part) {
                               return clean.contains(part) || (behind && part.size() < 48);

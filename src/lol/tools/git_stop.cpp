@@ -529,7 +529,7 @@ GitStop::run_git(std::vector<std::string> argv,
                  const std::vector<std::string>& env,
                  std::function<bool(std::string_view)> on_out) {
     SpawnSpec spec{.argv = std::move(argv), .cwd = cwd, .env = env, .hooks = spec_.hooks};
-    co_return co_await stream_command(std::move(spec), std::move(on_out), kGitSilence);
+    co_return co_await stream_command(std::move(spec), known(), std::move(on_out), kGitSilence);
 }
 
 // Why a commit must not be made; empty: it may.

@@ -270,13 +270,9 @@ asio::awaitable<std::expected<GhOutput, std::string>> ProcessGhRunner::run(
     // With either of them gh writes into a pipe as to a terminal: its JSON is coloured, and no
     // answer parses.
     env.strip.insert(env.strip.end(), {"CLICOLOR_FORCE", "GH_FORCE_TTY"});
-    SpawnSpec spec{.argv = {"gh"},
-                   .cwd = cwd,
-                   .env = child_environment(env),
-                   .hooks = hooks_,
-                   .known = known()};
+    SpawnSpec spec{.argv = {"gh"}, .cwd = cwd, .env = child_environment(env), .hooks = hooks_};
     spec.argv.insert(spec.argv.end(), args.begin(), args.end());
-    auto r = co_await run_command(std::move(spec), kMaxOut, deadline_);
+    auto r = co_await run_command(std::move(spec), known(), kMaxOut, deadline_);
     if (!r) {
         co_return std::unexpected(r.error());
     }
@@ -306,6 +302,12 @@ std::string describe(const std::vector<std::string>& args) {
 
 namespace {
 
+// Why gh failed, without a key: a line of it may be all that is told.
+std::string last_words(const GhOutput& ran, const config::Scrubber* known) {
+    const std::string_view said = ran.err.empty() ? ran.out : ran.err;
+    return trimmed(config::scrubbed_lines(config::last_bytes(said, 600, known), known));
+}
+
 std::expected<std::string, std::string> text_of(std::string_view label,
                                                 std::expected<GhOutput, std::string> r,
                                                 const config::Scrubber* known) {
@@ -313,7 +315,7 @@ std::expected<std::string, std::string> text_of(std::string_view label,
         return std::unexpected(std::format("{}: {}", label, r.error()));
     }
     if (r->exit_code != 0) {
-        auto why = trimmed(config::last_bytes(r->err.empty() ? r->out : r->err, 600, known));
+        auto why = last_words(*r, known);
         return std::unexpected(std::format("{}: exit {}: {}", label, r->exit_code, why));
     }
     return std::move(r->out);
@@ -556,14 +558,15 @@ run_json(GhRunner& gh, std::vector<std::string> args, const std::filesystem::pat
             !v.as_object().at("data").is_null()) {
             co_return v;
         }
-        auto why = trimmed(config::last_bytes(r->err.empty() ? r->out : r->err, 600, gh.known()));
+        auto why = last_words(*r, gh.known());
         co_return std::unexpected(std::format("{}: exit {}: {}", label, r->exit_code, why));
     }
     if (ec) {
         co_return std::unexpected(
             std::format("{}: expected JSON, got: {}",
                         label,
-                        trimmed(config::first_bytes(r->out, kExcerpt, gh.known()))));
+                        trimmed(config::scrubbed_lines(
+                            config::first_bytes(r->out, kExcerpt, gh.known()), gh.known()))));
     }
     co_return v;
 }

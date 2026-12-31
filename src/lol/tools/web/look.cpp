@@ -818,7 +818,8 @@ asio::awaitable<bool> has_root(SpawnHooks hooks, std::vector<std::string> secret
                    .cwd = "/",
                    .env = child_environment({.strip = std::move(secret_env), .set = {}}),
                    .hooks = std::move(hooks)};
-    const auto ran = co_await run_command(std::move(spec), 256, kPatience);
+    // What it says is for nobody.
+    const auto ran = co_await run_command(std::move(spec), nullptr, 256, kPatience);
     co_return ran && ran->exit_code == 0;
 }
 

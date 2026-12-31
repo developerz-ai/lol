@@ -2,6 +2,7 @@
 // default, half a JSON-RPC message, a crash in the middle of a call, a proxy that says "later".
 // Each case here was wrong once; most of them left a call waiting out its whole 300 s.
 
+#include "lol/config/scrub.hpp"
 #include "lol/simd/utf8.hpp"
 #include "lol/tools/mcp/client.hpp"
 #include "lol/tools/mcp/gateway.hpp"
@@ -318,7 +319,7 @@ TEST_CASE("mcp stdio: a credential a server prints on stdout is redacted, cut or
     const auto said = describe(r.error());
     CAPTURE(said);
     CHECK(said.contains("0000"));
-    CHECK(said.contains("[redacted]"));
+    CHECK(said.contains(lol::config::kRedacted));
     CHECK_FALSE(said.contains("svc-"));
 }
 

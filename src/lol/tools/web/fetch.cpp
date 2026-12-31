@@ -365,6 +365,7 @@ struct Request {
     Summarizer* summarizer = nullptr;
     SpawnHooks hooks;
     std::vector<std::string> secret_env; // kept from every program that opens a page
+    const config::Scrubber* known = nullptr;
     std::shared_ptr<FirstPicture> picture;
     boost::asio::any_io_executor pool; // the blocking pool: page extraction runs there
     std::filesystem::path dir;         // <scratch>/web
@@ -374,7 +375,8 @@ struct Request {
 
 asio::awaitable<std::string> pdf_text(const std::filesystem::path& pdf,
                                       SpawnHooks hooks,
-                                      const std::vector<std::string>& secret_env) {
+                                      const std::vector<std::string>& secret_env,
+                                      const config::Scrubber* known) {
     if (find_program("pdftotext").empty()) {
         co_return std::format(
             "PDF saved: {} (install pdftotext to read it as text, or read the file)", pdf.string());
@@ -383,7 +385,7 @@ asio::awaitable<std::string> pdf_text(const std::filesystem::path& pdf,
                    .cwd = pdf.parent_path(),
                    .env = child_environment({.strip = secret_env, .set = {}}),
                    .hooks = std::move(hooks)};
-    auto out = co_await run_command(std::move(spec), 16UZ * 1024 * 1024, kPdfDeadline);
+    auto out = co_await run_command(std::move(spec), known, 16UZ * 1024 * 1024, kPdfDeadline);
     if (!out) {
         co_return std::format("PDF saved: {} (pdftotext failed: {})", pdf.string(), out.error());
     }
@@ -586,7 +588,7 @@ asio::awaitable<Item> fetch_one(Request req, std::string url, std::size_t index)
                 .text = std::format("## {}\nerror: saving the PDF: {}", f.final_url, pdf.error()),
                 .ok = false};
         }
-        content = co_await pdf_text(*pdf, req.hooks, req.secret_env);
+        content = co_await pdf_text(*pdf, req.hooks, req.secret_env, req.known);
         ext = "txt";
     } else if (!req.raw && type.find("json") != std::string::npos) {
         content = pretty_json(body).value_or(body);
@@ -704,6 +706,7 @@ run_fetch(std::shared_ptr<FetchState> state, const Args& args, Ctx& ctx) {
                       .summarizer = ctx.services.summarizer,
                       .hooks = {.on_spawn = ctx.services.on_spawn, .on_exit = ctx.services.on_exit},
                       .secret_env = ctx.services.secret_env,
+                      .known = ctx.services.known(),
                       .picture = std::make_shared<FirstPicture>(),
                       .pool = ctx.services.blocking,
                       .dir = ctx.scratch_dir / "web",

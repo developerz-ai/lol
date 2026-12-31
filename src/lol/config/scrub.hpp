@@ -124,6 +124,9 @@ public:
         // stands in front of `before`, and for what starts within such a mark.
         [[nodiscard]] std::string
         marked(std::string_view text, std::size_t from, std::size_t to, std::size_t before) const;
+        // What others know of the same text, too: spans that share bytes become one. To be done
+        // before a mark is put in, as that of one key breaks up another it is a part of.
+        void add(std::vector<Span> more);
     };
 
     // The secret spans in `text`. `before` is the byte preceding it (a stream's last emitted
@@ -132,6 +135,10 @@ public:
     [[nodiscard]] Found find(std::string_view text, char before = '\0') const;
 
     [[nodiscard]] std::string scrub(std::string_view text, char before) const;
+
+    // text[from, …) with a mark for each of the spans, or for as much of it as is there.
+    [[nodiscard]] static std::string
+    without(std::string_view text, const Found& found, std::size_t from = 0);
 
     // As scrub(), for a text whose end someone needs: a private key without its END line is taken
     // as far as what follows its header looks like one, the rule of a cut, and not with all the
@@ -221,8 +228,6 @@ private:
     // body, or of that no more than the ends of its lines.
     enum class Unclosed : std::uint8_t { to_the_end, by_body, by_line };
     [[nodiscard]] Found search(std::string_view text, char before, Unclosed unclosed) const;
-    // `text` with a mark for each of the spans.
-    [[nodiscard]] static std::string without(std::string_view text, const Found& found);
 
     // A part of a text as far as a secret can reach around `at`, and what is in it.
     struct Around {

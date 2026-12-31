@@ -507,9 +507,16 @@ bool OutputCapture::in_key() const {
     if (!above) {
         return false;
     }
-    const auto text = *above + line_ + '\n';
-    return config::first_bytes(text, above->size(), known()).size() < above->size() ||
-           config::first_bytes(text, text.size(), known(), true).size() < text.size();
+    const auto cut_at = [this](std::string_view text, std::size_t at, bool more) {
+        return config::first_bytes(text, at, known(), more).size();
+    };
+    const auto ended = *above + line_ + '\n';
+    const auto open = std::string_view(ended).substr(0, ended.size() - 1);
+    return cut_at(ended, above->size(), false) < above->size() ||
+           cut_at(ended, ended.size(), true) < ended.size() ||
+           // Half of a key's line, as nothing has come behind it yet. Only one from above: a prompt
+           // may well end in the first letter of a key.
+           cut_at(open, open.size(), true) < above->size();
 }
 
 std::string OutputCapture::shown_line() const {

@@ -1,6 +1,7 @@
 #include "lol/tools/mcp/stdio.hpp"
 
 #include "lol/config/scrub.hpp"
+#include "lol/simd/utf8.hpp"
 #include "lol/tools/process.hpp"
 #include "lol/tools/result.hpp"
 
@@ -21,7 +22,6 @@
 #include <format>
 #include <map>
 #include <optional>
-#include <ranges>
 #include <utility>
 
 namespace lol::tools::mcp {
@@ -66,23 +66,27 @@ constexpr std::size_t kPrintedTail = 64UZ * 1024;
 constexpr std::size_t kPrintedLine = 12UZ * 1024;
 constexpr std::size_t kReadChunk = 64UZ * 1024;
 
-std::string last_lines(std::string_view text, std::size_t n) {
-    std::size_t pos = text.size();
-    while (pos > 0 && (text[pos - 1] == '\n' || text[pos - 1] == '\r')) {
-        --pos;
-    }
-    const auto end = pos;
-    for (std::size_t seen = 0; pos > 0; --pos) {
-        if (text[pos - 1] == '\n' && ++seen == n) {
-            break;
+bool is_blank(std::string_view line) {
+    return line.find_first_not_of(" \t\r") == std::string_view::npos;
+}
+
+// Blank ones not counted, and left out.
+std::vector<std::string_view> last_lines(std::string_view text, std::size_t n) {
+    std::vector<std::string_view> out;
+    for (auto end = text.size(); out.size() < n && end != std::string_view::npos;) {
+        const auto before = text.substr(0, end).rfind('\n'); // npos + 1: 0
+        const auto line = text.substr(before + 1, end - (before + 1));
+        if (!is_blank(line)) {
+            out.push_back(line.ends_with('\r') ? line.substr(0, line.size() - 1) : line);
         }
+        end = before;
     }
-    return std::string(text.substr(pos, end - pos));
+    std::ranges::reverse(out);
+    return out;
 }
 
 // A configured value shorter than this is not redacted (it would hit common words).
 constexpr std::size_t kMinSecret = 4;
-constexpr std::string_view kRedacted = "[redacted]";
 
 class StdioTransport final : public Transport, public std::enable_shared_from_this<StdioTransport> {
 public:
@@ -95,7 +99,8 @@ public:
         , child_(std::move(child))
         , name_(std::move(name))
         , options_(options)
-        , secrets_(std::move(secrets)) {
+        , secrets_(std::move(secrets))
+        , own_(secrets_) {
         child_->set_grace(options_.kill_grace);
     }
 
@@ -225,29 +230,14 @@ public:
 
     std::string diagnostics() const override {
         std::string out = dead_reason_.empty() ? std::string("connection closed") : dead_reason_;
-        if (const auto tail = last_words(stderr_tail_, kStderrTail); !tail.empty()) {
-            out += "; stderr: " + tail;
-        } else if (const auto printed = last_words(printed_, kPrintedTail); !printed.empty()) {
+        if (const auto said = last_words(stderr_tail_, kStderrTail, kStderrTail); !said.empty()) {
+            out += "; stderr: " + said;
+        } else if (const auto printed = last_words(printed_, kPrintedTail, kLogLineBytes);
+                   !printed.empty()) {
             // Banners and logs, for some servers the reason they end.
-            std::string cut;
-            for (const auto line : std::views::split(printed, '\n')) {
-                cut += cut.empty() ? "" : "\n";
-                cut += utf8_prefix(std::string_view(line), kLogLineBytes);
-            }
-            out += "; stdout: " + cut;
+            out += "; stdout: " + printed;
         }
-        return redact(std::move(out)); // a server may print its configured credential
-    }
-
-    // Every configured env value (the server's credentials) replaced in text lol shows.
-    [[nodiscard]] std::string redact(std::string text) const {
-        for (const auto& secret : secrets_) {
-            for (auto at = text.find(secret); at != std::string::npos;
-                 at = text.find(secret, at + kRedacted.size())) {
-                text.replace(at, secret.size(), kRedacted);
-            }
-        }
-        return text;
+        return out;
     }
 
 private:
@@ -255,37 +245,47 @@ private:
         return options_.scrubber ? options_.scrubber() : nullptr;
     }
 
-    // Of what the server prints: its last `max` bytes, and as far in front of them as a key goes.
-    void keep(std::string& tail, std::string_view more, std::size_t max) const {
-        keep_end(tail,
-                 more,
-                 max + std::max(config::longest_secret(known()),
-                                secrets_.empty() ? 0 : secrets_.front().size()));
-    }
-
-    // The last lines of that. Redacted before it is cut to them: a line of a key that goes over
-    // several is known to nobody.
-    [[nodiscard]] std::string last_words(std::string_view tail, std::size_t max) const {
-        return last_lines(config::scrubbed_lines(redact(end_of(tail, max)), known()), kLastWords);
-    }
-
-    // The last bytes of it, cut through no key and no credential, however short.
-    [[nodiscard]] std::string end_of(std::string_view all, std::size_t max) const {
-        for (;;) {
-            const auto end = config::last_bytes(all, max, known());
-            const auto from = all.size() - end.size();
-            auto cut = from;
-            for (const auto& secret : secrets_) {
-                const auto at = cut > 0 ? all.rfind(secret, cut - 1) : std::string_view::npos;
-                if (at != std::string_view::npos) {
-                    cut = std::max(cut, at + secret.size());
-                }
+    // Where lol's keys are in what the server said, and its own credentials (each env value it was
+    // given). Both in the text as it is: one may be a part of the other.
+    [[nodiscard]] config::Scrubber::Found secrets_in(std::string_view text) const {
+        auto found = config::secrets_in_lines(text, known());
+        auto own = own_.find_lines(text).spans;
+        for (const auto& secret : secrets_) { // the short ones, which are none to own_
+            for (auto at = text.find(secret); at != std::string_view::npos;
+                 at = text.find(secret, at + secret.size())) {
+                own.push_back({.begin = at, .end = at + secret.size(), .from = at});
             }
-            if (cut == from) {
-                return std::string(end);
-            }
-            max = all.size() - cut;
         }
+        found.add(std::move(own));
+        return found;
+    }
+
+    // How far a cut must see to know what it goes through.
+    [[nodiscard]] std::size_t reach() const {
+        return std::max(config::longest_secret(known()), config::longest_secret(&own_));
+    }
+
+    // The last lines of the last `max` bytes of what is held (keep_end, with reach() in front), the
+    // first `width` bytes of each. All of it is searched, and marked before a line is picked: by
+    // one line, or by what a cut leaves of it, nobody knows a key.
+    [[nodiscard]] std::string
+    last_words(std::string_view held, std::size_t max, std::size_t width) const {
+        const auto from = simd::utf8_floor(held, held.size() - std::min(held.size(), max));
+        const auto shown = config::Scrubber::without(held, secrets_in(held), from);
+        std::string out;
+        for (const auto line : last_lines(shown, kLastWords)) {
+            out += out.empty() ? "" : "\n";
+            out += utf8_prefix(line, width);
+        }
+        return out;
+    }
+
+    // A line on stdout that is no message, or a blank one, as a key may have.
+    void keep_printed(std::string_view line) {
+        const auto seen = line.substr(0, kPrintedLine + reach());
+        const auto cut = simd::utf8_floor(seen, std::min(seen.size(), kPrintedLine));
+        const auto kept = cut == seen.size() ? cut : secrets_in(seen).in_front(cut);
+        keep_end(printed_, std::string(seen.substr(0, kept)) + '\n', kPrintedTail + reach());
     }
 
     struct Pending {
@@ -436,7 +436,8 @@ private:
             auto awaited = co_await err->async_read_some(asio::buffer(buf),
                                                          asio::as_tuple(asio::use_awaitable));
             auto& [ec, n] = awaited;
-            self->keep(self->stderr_tail_, std::string_view(buf.data(), n), kStderrTail);
+            keep_end(
+                self->stderr_tail_, std::string_view(buf.data(), n), kStderrTail + self->reach());
             if (ec) {
                 co_return;
             }
@@ -444,7 +445,8 @@ private:
     }
 
     void handle_line(std::string_view line) {
-        if (line.find_first_not_of(" \t\r") == std::string_view::npos) {
+        if (is_blank(line)) {
+            keep_printed(line);
             return;
         }
         const auto v = parse_json(line);
@@ -461,9 +463,7 @@ private:
             }
         } else if (!v || !handle_message(*v)) {
             // Servers print banners and logs to stdout; skipping beats killing a working server.
-            keep(printed_,
-                 std::string(config::first_bytes(line, kPrintedLine, known())) + '\n',
-                 kPrintedTail);
+            keep_printed(line);
         }
     }
 
@@ -517,7 +517,8 @@ private:
             return;
         }
         if (!answer) {
-            answer.error().message = redact(std::move(answer.error().message));
+            const auto& said = answer.error().message;
+            answer.error().message = config::Scrubber::without(said, secrets_in(said));
         }
         it->second->result = std::move(answer);
         it->second->timer.cancel();
@@ -546,7 +547,8 @@ private:
     std::unique_ptr<Child> child_;
     std::string name_;
     StdioOptions options_;
-    std::vector<std::string> secrets_; // longest first
+    std::vector<std::string> secrets_; // its own credentials
+    config::Scrubber own_;             // knows those of config::kMinSecretLength and more
     LineFramer framer_;
     std::map<std::int64_t, Pending*> pending_;
     std::int64_t next_id_ = 1;
@@ -558,7 +560,7 @@ private:
     Clock::time_point close_by_ = Clock::time_point::max();
     std::shared_ptr<asio::steady_timer> exit_timer_; // while a voluntary exit is waited for
     std::string dead_reason_;
-    std::string stderr_tail_; // the end of it (keep, last_words)
+    std::string stderr_tail_; // the end of it (last_words)
     std::string printed_;     // the same of its stdout's lines that are no message
     NotificationFn on_notification_;
 };
@@ -642,7 +644,6 @@ start_stdio(const asio::any_io_executor& executor,
             secrets.push_back(v);
         }
     }
-    std::ranges::sort(secrets, [](const auto& a, const auto& b) { return a.size() > b.size(); });
     auto t = std::make_shared<StdioTransport>(
         executor, std::move(*child), config.name, options, std::move(secrets));
     t->begin();

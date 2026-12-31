@@ -3,6 +3,7 @@
 #include "lol/config/scrub.hpp"
 #include "lol/tools/mcp/client.hpp"
 #include "lol/tools/mcp/manager.hpp"
+#include "lol/tools/result.hpp"
 
 #include <boost/asio/cancellation_type.hpp>
 #include <boost/asio/this_coro.hpp>
@@ -26,6 +27,18 @@ namespace json = boost::json;
 
 namespace {
 constexpr std::size_t kSaid = 120; // bytes of an answer that an error quotes
+
+// `line` of `answer` for an error. Keys are looked for in all of it: by one line nobody knows one
+// that goes over several.
+std::string quoted(std::string_view answer, std::string_view line, const config::Scrubber* known) {
+    if (line.empty()) {
+        return {};
+    }
+    const auto from = static_cast<std::size_t>(line.data() - answer.data());
+    const auto rest =
+        config::Scrubber::without(answer, config::secrets_in_lines(answer, known), from);
+    return std::string(utf8_prefix(std::string_view(rest).substr(0, rest.find('\n')), kSaid));
+}
 } // namespace
 
 using mcp::Clock;
@@ -176,6 +189,7 @@ constexpr std::string_view kSeparators = ":.#";
 
 Frame parse_frame(std::string_view text) {
     Frame out;
+    out.text = text;
     while (!text.empty()) {
         const auto line = take_to(text, "\n");
         const auto field = [line](std::string_view key) {
@@ -204,13 +218,14 @@ Frame parse_frame(std::string_view text) {
     return out;
 }
 
-std::expected<Relations, std::string> parse_relations(const Frame& frame) {
+std::expected<Relations, std::string> parse_relations(const Frame& frame,
+                                                      const config::Scrubber* known) {
     constexpr std::string_view kSubject = "subject: ";
     constexpr std::string_view kHints = "unexplained: ";
     constexpr std::string_view kMore = "- +";
-    const auto strange = [](std::string_view line) {
-        return std::unexpected(std::format("an answer lol cannot read: {}",
-                                           config::first_bytes(line, kSaid, nullptr)));
+    const auto strange = [&](std::string_view line) {
+        return std::unexpected(
+            std::format("an answer lol cannot read: {}", quoted(frame.text, line, known)));
     };
     Relations out;
     std::string_view file; // whose rows follow
@@ -565,7 +580,7 @@ CodeIndex::relations(Asking& to, std::string symbol, std::size_t enough) {
             }
             co_return out;
         }
-        auto page = ulsp::parse_relations(frame);
+        auto page = ulsp::parse_relations(frame, known());
         if (!page) {
             co_return std::unexpected(Miss{.why = std::move(page.error())});
         }
@@ -633,16 +648,18 @@ CodeIndex::Got<std::string> CodeIndex::ask(Asking& to, std::string tool, json::o
     auto text = mcp::convert_result(*result).content;
     const auto frame = ulsp::parse_frame(text);
     if (frame.status == "partial" || text.contains("\nretry_after: ")) {
-        co_return std::unexpected(Miss{.why = std::format("its index is behind: {}", frame.summary),
-                                       .kind = Miss::Kind::behind});
+        co_return std::unexpected(Miss{
+            .why = std::format("its index is behind: {}", quoted(text, frame.summary, known())),
+            .kind = Miss::Kind::behind});
     }
     constexpr std::array<std::string_view, 3> kAnswers{"ok", "not_found", "refused"};
     if (!std::ranges::contains(kAnswers, std::string_view(frame.status))) {
-        co_return std::unexpected(Miss{
-            .why = std::format("{} failed: {}",
-                               tool,
-                               frame.summary.empty() ? config::first_bytes(text, kSaid, nullptr)
-                                                     : std::string_view(frame.summary))});
+        co_return std::unexpected(
+            Miss{.why = std::format("{} failed: {}",
+                                    tool,
+                                    frame.summary.empty()
+                                        ? std::string(config::first_bytes(text, kSaid, known()))
+                                        : quoted(text, frame.summary, known()))});
     }
     if (!frame.fresh) {
         co_return std::unexpected(

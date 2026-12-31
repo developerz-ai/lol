@@ -113,6 +113,7 @@ TEST_CASE("a command cannot reach lol's terminal: a tty prompt fails at once, no
         auto r = lol::test::run(
             io,
             run_command(sh("echo PAINTED-PROMPT >/dev/tty; read x </dev/tty; echo rc=$?"),
+                        nullptr,
                         1024,
                         milliseconds(5000)));
         const auto took = std::chrono::steady_clock::now() - start;
@@ -171,7 +172,9 @@ TEST_CASE("a project's own tests see the user's NO_COLOR and CI, never lol's", "
     asio::io_context io;
     const auto seen = [&io] {
         auto out = lol::test::run(
-            io, run_command(sh("echo ${NO_COLOR-unset} ${CI-unset}"), 4096, milliseconds(10'000)));
+            io,
+            run_command(
+                sh("echo ${NO_COLOR-unset} ${CI-unset}"), nullptr, 4096, milliseconds(10'000)));
         REQUIRE(out);
         return out->out;
     };
@@ -419,7 +422,7 @@ TEST_CASE("reported_cwd reads fd 3", "[tools][process]") {
 TEST_CASE("run_command collects stdout and stderr separately", "[tools][process]") {
     asio::io_context io;
     auto r = lol::test::run(
-        io, run_command(sh("echo out; echo err >&2; exit 3"), 1024, milliseconds(5000)));
+        io, run_command(sh("echo out; echo err >&2; exit 3"), nullptr, 1024, milliseconds(5000)));
     REQUIRE(r);
     CHECK(r->exit_code == 3);
     CHECK(r->out == "out\n");
@@ -428,7 +431,7 @@ TEST_CASE("run_command collects stdout and stderr separately", "[tools][process]
 
 TEST_CASE("run_command kills a command past its deadline", "[tools][process]") {
     asio::io_context io;
-    auto r = lol::test::run(io, run_command(sh("sleep 30"), 1024, milliseconds(200)));
+    auto r = lol::test::run(io, run_command(sh("sleep 30"), nullptr, 1024, milliseconds(200)));
     REQUIRE_FALSE(r);
     CHECK(r.error().find("deadline") != std::string::npos);
     CHECK(zombie_children().empty());
@@ -443,6 +446,7 @@ TEST_CASE("run_command returns at its deadline when a process outside the group 
     const auto r = lol::test::run(
         io,
         run_command(sh(std::format("setsid sleep 20 & echo $! > '{}'", (dir / "pid").string())),
+                    nullptr,
                     1024,
                     milliseconds(500)));
     const auto took = std::chrono::steady_clock::now() - t0;
@@ -457,25 +461,49 @@ TEST_CASE("run_command returns at its deadline when a process outside the group 
 
 TEST_CASE("run_command caps stdout and says so", "[tools][process]") {
     asio::io_context io;
-    auto r =
-        lol::test::run(io, run_command(sh("head -c 10000 /dev/zero"), 100, milliseconds(5000)));
+    auto r = lol::test::run(
+        io, run_command(sh("head -c 10000 /dev/zero"), nullptr, 100, milliseconds(5000)));
     REQUIRE(r);
     CHECK(r->out.size() == 100);
     CHECK(r->truncated);
 }
 
 TEST_CASE("run_command cuts its stdout through no key", "[tools][process]") {
-    // Failure first: the cap cut wherever it was.
-    const lol::config::Scrubber known{std::vector<std::string>{std::string(lol::test::kWideKey)}};
-    for (const std::size_t cap : {4UZ, 20UZ, 40UZ}) {
-        asio::io_context io;
-        auto spec = sh(std::format("printf 'ab\\n{}\\nmore'", lol::test::kWideKey));
-        spec.known = &known;
-        const auto r = lol::test::run(io, run_command(std::move(spec), cap, milliseconds(5000)));
-        REQUIRE(r);
-        CHECK(r->out == "ab\n");
-        CHECK(r->truncated);
+    // Failure first: the cap cut wherever it was. A key is known by all of it, however long: as
+    // much is read past the cap.
+    for (const auto& key : {std::string(lol::test::kWideKey), lol::test::long_key()}) {
+        const lol::config::Scrubber known{std::vector<std::string>{key}};
+        for (const std::size_t cap : {4UZ, 20UZ, 40UZ}) {
+            CAPTURE(key.size(), cap);
+            asio::io_context io;
+            const auto r =
+                lol::test::run(io,
+                               run_command(sh(std::format("printf 'ab\\n{}\\nmore'", key)),
+                                           &known,
+                                           cap,
+                                           milliseconds(5000)));
+            REQUIRE(r);
+            CHECK(r->out == "ab\n");
+            CHECK(r->truncated);
+        }
     }
+}
+
+TEST_CASE("what a command says on stderr has a mark for each key", "[tools][process]") {
+    // Failure first: it came as it was, and whoever picked a line of it, as errors do, showed that
+    // line of a key that goes over several.
+    const lol::config::Scrubber known{std::vector<std::string>{std::string(lol::test::kWideKey)}};
+    const auto script = std::format("printf '{}\\nno luck\\n' >&2; exit 1", lol::test::kWideKey);
+    asio::io_context io;
+    const auto whole = lol::test::run(io, run_command(sh(script), &known, 64, milliseconds(5000)));
+    REQUIRE(whole);
+    CHECK(whole->err == std::format("{}\nno luck\n", lol::config::kRedacted));
+    const auto streamed = lol::test::run(
+        io,
+        stream_command(
+            sh(script), &known, [](std::string_view) { return true; }, milliseconds(5000)));
+    REQUIRE(streamed);
+    CHECK(streamed->err == whole->err);
 }
 
 TEST_CASE("find_program looks on PATH", "[tools][process]") {

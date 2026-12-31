@@ -395,6 +395,30 @@ TEST_CASE("read: extracted PDF text past the cap says it was cut", "[tools][read
     CHECK(has(r.content, "[the extracted text was cut at 4194304 bytes"));
 }
 
+TEST_CASE("read: the text of a PDF is cut through no key", "[tools][read]") {
+    // Failure first: the 4 MiB that are kept of it ended wherever they did.
+    ToolHarness h;
+    h.services.scrubber = [] { return lol::test::fake_keys(); };
+    const auto lines = (4UZ * 1024 * 1024) - 7 - (lol::test::kFakeKey.size() / 2);
+    const auto tool =
+        put(h.dir,
+            "bin/pdftotext",
+            std::format("#!/bin/sh\necho begins\nhead -c {} /dev/zero | tr '\\0' '\\n'\n"
+                        "printf '{}\\nmore\\n'\n",
+                        lines,
+                        lol::test::kFakeKey));
+    std::filesystem::permissions(tool, std::filesystem::perms::owner_all);
+    // NOLINTNEXTLINE(concurrency-mt-unsafe): read before any thread starts
+    const char* old = std::getenv("PATH");
+    const auto path = tool.parent_path().string() + ":" + (old == nullptr ? "" : old);
+    const lol::test::ScopedEnv env({{"PATH", path.c_str()}});
+    put(h.dir, "doc.pdf", "%PDF-1.4\n");
+    const auto r = read(h, "doc.pdf", static_cast<std::int64_t>(lines) - 2);
+    INFO(r.content);
+    CHECK(has(r.content, "[the extracted text was cut at 4194304 bytes"));
+    CHECK_FALSE(lol::test::holds_cut_key(r.content));
+}
+
 TEST_CASE("read: a file is read to its end, not to the size stat reports", "[tools][read][linux]") {
 #if !defined(__linux__)
     SKIP("macOS has no file that says 0 bytes and has some");

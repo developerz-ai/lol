@@ -344,6 +344,32 @@ TEST_CASE("app: what is told of a setup that failed has no part of a key", "[app
     CHECK(told.contains("...."));
 }
 
+TEST_CASE("app: a worker's setup that says more than lol reads is not cut in a key", "[app]") {
+    // Failure first: what is read of its stdout ended in one, and those are its last words then.
+    const lol::config::Scrubber known{std::vector<std::string>{std::string(lol::test::kWideKey)}};
+    TempDir dir;
+    GitRunner git{dir.path()};
+    const auto root = make_repo(git, dir.path(), false);
+    write_file(root / "CLAUDE.md", "## Commands\n```\nsh setup.sh   # install deps\n```\n");
+    write_file(
+        root / "setup.sh",
+        std::format("head -c {} /dev/zero | tr '\\0' '.'; printf '\\n{}\\nmore\\n'; exit 1\n",
+                    lol::app::kSetupOutput - (lol::test::kWideKey.size() / 2),
+                    lol::test::kWideKey));
+    git.git(root, {"add", "CLAUDE.md", "setup.sh"});
+    git.git(root, {"commit", "-q", "-m", "setup"});
+    boost::asio::io_context io;
+    boost::asio::thread_pool pool{1};
+    lol::app::GitWorktrees trees{
+        root, git.runner(), pool.get_executor(), nullptr, nullptr, {}, [&known] { return &known; }};
+    const auto failed = lol::test::run(io, trees.open("wt"));
+    REQUIRE_FALSE(failed.has_value());
+    pool.join();
+    INFO(failed.error());
+    CHECK(failed.error().contains("...."));
+    CHECK_FALSE(lol::test::holds_part_of_wide(failed.error()));
+}
+
 TEST_CASE("app: a dir in the worktree slot that is not a worktree is refused", "[app]") {
     TempDir dir;
     GitRunner git{dir.path()};

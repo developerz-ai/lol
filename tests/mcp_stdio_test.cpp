@@ -52,6 +52,46 @@ bool gone(pid_t pgid) {
     return lol::tools::group_members(pgid).empty();
 }
 
+// lol::test::kWideKey with a blank line behind each of its lines.
+constexpr std::string_view kSpacedKey = "one-1111-of-it\n\ntwo-2222-of-it\n\nend-3333-of-it";
+
+std::string with_returns(std::string_view text) {
+    std::string out;
+    for (const char c : text) {
+        out += c == '\n' ? "\r\n" : std::string(1, c);
+    }
+    return out;
+}
+
+// What is said of a server that prints `text` and ends. The last line of that: all of it was read.
+std::string last_words(std::string_view text,
+                       bool on_stderr,
+                       const lol::config::Scrubber* known,
+                       std::string_view credential = "") {
+    const lol::test::TempDir dir;
+    std::ofstream(dir / "says", std::ios::binary) << text;
+    ServerConfig server;
+    server.name = "says";
+    server.kind = lol::tools::mcp::Kind::stdio;
+    server.command = "/bin/sh";
+    server.args = {
+        "-c", std::format("cat '{}'{}; exit 1", (dir / "says").string(), on_stderr ? " >&2" : "")};
+    if (!credential.empty()) {
+        server.env = {{"SERVICE_TOKEN", std::string(credential)}};
+    }
+    boost::asio::io_context io;
+    auto s = start(
+        io, server, {.exit_wait = 50ms, .kill_grace = 50ms, .scrubber = [known] { return known; }});
+    REQUIRE_FALSE(run(io, s.client->handshake(Clock::now() + 10s)));
+    const auto end = text.substr(text.rfind('\n', text.size() - 2) + 1);
+    REQUIRE(lol::test::run_until(io, [&s, &end] {
+        return s.transport->diagnostics().ends_with(end.substr(0, end.find('\n')));
+    }));
+    auto said = s.transport->diagnostics();
+    run(io, s.transport->close());
+    return said;
+}
+
 } // namespace
 
 TEST_CASE("mcp stdio: a server that never answers fails the handshake at the deadline",
@@ -336,7 +376,7 @@ TEST_CASE("mcp stdio: a configured credential printed on stderr is redacted in d
         io, [&s] { return s.transport->diagnostics().find("bad key") != std::string::npos; }));
     const auto said = s.transport->diagnostics() + describe(hs.error());
     CHECK(said.find("svc-s3cr3t-5150") == std::string::npos);
-    CHECK(said.find("[redacted]") != std::string::npos);
+    CHECK(said.contains(lol::config::kRedacted));
     run(io, s.transport->close());
 }
 
@@ -357,96 +397,141 @@ TEST_CASE("mcp stdio: a multi-line credential across the stderr cut is redacted 
     const auto said = s.transport->diagnostics();
     CHECK(said.find("s3cr3t") == std::string::npos);
     CHECK(said.find("k5-part") == std::string::npos);
-    CHECK(said.find("[redacted]") != std::string::npos);
+    CHECK(said.contains(lol::config::kRedacted));
     run(io, s.transport->close());
 }
 
-TEST_CASE("mcp stdio: a credential on the edge of the stderr that is kept is redacted whole",
+TEST_CASE("mcp stdio: a key on the edge of what is kept of a server's words is redacted whole",
           "[tools][mcp]") {
     // Failure first: the last 8 KB were kept and only then searched, and began inside of it.
     for (const std::string token : {"q7Zx", "q7ZxW4p", "q7Zx-W4pR-abcd-efgh-JKLM"}) {
-        CAPTURE(token);
-        const auto half = token.size() / 2;
-        ServerConfig server;
-        server.name = "says";
-        server.kind = lol::tools::mcp::Kind::stdio;
-        server.command = "/bin/sh";
-        server.args = {
-            "-c",
-            std::format("printf '%09000d%s%0{}d done' 0 \"$SERVICE_TOKEN\" 0 >&2; exit 1",
-                        (8UZ * 1024) - half - std::string_view(" done").size())};
-        server.env = {{"SERVICE_TOKEN", token}};
-        boost::asio::io_context io;
-        auto s = start(io, server);
-        REQUIRE_FALSE(run(io, s.client->handshake(Clock::now() + 10s)));
-        REQUIRE(lol::test::run_until( // all of it was read: only then the cut is where it matters
-            io,
-            [&s] { return s.transport->diagnostics().ends_with("0 done"); }));
-        CHECK_FALSE(s.transport->diagnostics().contains(token.substr(token.size() - half)));
-        run(io, s.transport->close());
+        const lol::config::Scrubber known{std::vector<std::string>{token}};
+        for (const bool own : {true, false}) {
+            CAPTURE(token, own);
+            if (!own && token.size() < lol::config::kMinSecretLength) {
+                continue; // no key to lol
+            }
+            const auto half = token.size() / 2;
+            const auto said = last_words(
+                std::format(
+                    "{}{}{}\ndone",
+                    std::string(9000, '0'),
+                    token,
+                    std::string((8UZ * 1024) - half - std::string_view("\ndone").size(), '0')),
+                true,
+                own ? nullptr : &known,
+                own ? std::string_view(token) : "");
+            CHECK_FALSE(said.contains(token.substr(token.size() - half)));
+        }
     }
 }
 
-TEST_CASE("mcp stdio: a server's last words have no part of a key that goes over several lines",
+TEST_CASE("mcp stdio: a key longer than a private key is known on the edge of what is kept",
           "[tools][mcp]") {
+    // As much is held in front of the edge as the longest key is long. How much more there is
+    // depends on how much came: some of these have no byte more.
+    const auto key = lol::test::pem_body(40UZ * 1024, 1000);
+    const lol::config::Scrubber known{std::vector<std::string>{key}};
+    const auto last = key.substr(key.size() - 13, 12);
+    for (const bool on_stderr : {true, false}) {
+        const auto edge = on_stderr ? 8UZ * 1024 : 64UZ * 1024;
+        for (const std::size_t before : {60'000UZ, 80'000UZ, 100'000UZ, 120'000UZ, 140'000UZ}) {
+            for (const bool own : {true, false}) {
+                CAPTURE(on_stderr, before, own);
+                const auto said = last_words(lol::test::plain_lines(before) + key +
+                                                 std::string(edge - 500, '\n') + "no luck\n",
+                                             on_stderr,
+                                             own ? nullptr : &known,
+                                             own ? std::string_view(key) : "");
+                CHECK_FALSE(said.contains(last));
+                CHECK(said.ends_with("no luck"));
+            }
+        }
+    }
+}
+
+TEST_CASE("mcp stdio: a server's last words have no part of a key", "[tools][mcp]") {
     // Failure first: the last five lines were picked of what had only the server's own credentials
-    // taken out, and on stdout those were looked for in each line by itself.
-    const lol::config::Scrubber known{std::vector<std::string>{std::string(lol::test::kWideKey)}};
+    // taken out, each by its exact bytes, and those before lol's keys: what stayed of one that has
+    // such a value in it was none any more. And blank lines on stdout were let go, also a key's.
+    const std::string wide(lol::test::kWideKey);
+    const std::string spaced(kSpacedKey);
+    const std::string one(lol::test::kFakeKey);
     const auto pem = std::format("{}\n{}", lol::test::kPemBegin, lol::test::pem_body(640, 64));
-    const std::string own = "own-4444-of-it\nown-5555-of-it\nown-6666-of-it";
-    const auto line = std::string(185, 'x') + " sk-ABCD1234efgh5678IJKL9012";
+    const std::string shape = "sk-ABCD1234efgh5678IJKL9012";
+    const std::string mark(lol::config::kRedacted);
+    // A line whose first 12 KB, which are held, end in the key, and are short once marked.
+    const auto letters = lol::test::pem_letters(12'200);
+    const auto held = letters + std::string((12UZ * 1024) - letters.size() - 6, '.') + one;
 
     struct Case {
         std::string_view name;
+        std::vector<std::string> known; // to lol
+        std::string own;                // the server's credential
         std::string says;
         std::vector<std::string> hidden;
-        std::string_view shown;
+        std::string shown; // empty: whatever it is
     };
 
+    const std::vector<std::string> lines{"1111", "2222", "3333"};
     const std::vector<Case> cases{
-        {"a private key", pem, {}, "\nno luck"},
-        {"lol's own", std::string(lol::test::kWideKey), {"1111", "2222", "3333"}, "\nno luck"},
-        {"the server's", own, {"4444", "5555", "6666"}, "[redacted]\nno luck"},
-        {"over the cut of a line", line, {"sk-ABCD"}, "\nno luck"},
-        {"none", "a\nb\nc\nd\n" + std::string(100, 'e'), {}, ""},
+        {"a private key", {}, "", pem, {}, ""},
+        {"lol's", {wide}, "", wide, lines, mark},
+        {"lol's, with returns", {wide}, "", with_returns(wide), lines, mark},
+        {"lol's, with blank lines", {spaced}, "", spaced, lines, mark},
+        {"lol's, with both", {spaced}, "", with_returns(spaced), lines, mark},
+        {"the server's", {}, wide, wide, lines, mark},
+        {"the server's, with returns", {}, wide, with_returns(wide), lines, mark},
+        {"the server's, with blank lines", {}, spaced, spaced, lines, mark},
+        {"a value in a key of lol's", {one}, "0123", "bad " + one, {"KEY-", "4567"}, "bad " + mark},
+        {"a value in a known shape", {}, "1234", "bad " + shape, {"sk-", "efgh"}, "bad " + mark},
+        {"a key of lol's in a value", {one}, "<" + one + ">", "<" + one + ">", {"KEY-"}, mark},
+        {"over the cut of a line", {}, "", std::string(185, 'x') + " " + shape, {"sk-"}, ""},
+        {"over the end of what is held of it", {letters, one}, "", held, {"KEY-"}, ""},
+        {"none",
+         {},
+         "",
+         "a\n\nb\n \nc\nd\n\n" + std::string(100, 'e'),
+         {},
+         "b\nc\nd\n" + std::string(100, 'e')},
     };
-    for (const auto* stream : {"", " >&2"}) {
-        for (const auto& [name, says, hidden, shown] : cases) {
-            CAPTURE(name, stream);
-            ServerConfig server;
-            server.name = "says";
-            server.kind = lol::tools::mcp::Kind::stdio;
-            server.command = "/bin/sh";
-            server.args = {"-c",
-                           std::format("printf '%s\\nno luck\\n' \"$SAYS\"{}; exit 1", stream)};
-            server.env = {{"SAYS", says}, {"OWN", own}};
-            if (name != "the server's") { // what it says is no credential then
-                server.args.at(1) =
-                    std::format("printf '%s\\nno luck\\n' '{}'{}; exit 1", says, stream);
-                server.env.clear();
-            }
-            boost::asio::io_context io;
-            auto s =
-                start(io, server, {.exit_wait = 300ms, .kill_grace = 300ms, .scrubber = [&known] {
-                                       return &known;
-                                   }});
-            REQUIRE_FALSE(run(io, s.client->handshake(Clock::now() + 10s)));
-            REQUIRE(lol::test::run_until(
-                io, [&s] { return s.transport->diagnostics().ends_with("no luck"); }));
-            const auto said = s.transport->diagnostics();
+    for (const bool on_stderr : {false, true}) {
+        for (const auto& [name, keys, own, says, hidden, shown] : cases) {
+            CAPTURE(name, on_stderr);
+            const lol::config::Scrubber known{keys};
+            const auto said = last_words(says + "\nno luck\n", on_stderr, &known, own);
             INFO(said);
             CHECK_FALSE(lol::test::holds_part_of_pem(said));
             CHECK(std::ranges::none_of(
                 hidden, [&said](const std::string& part) { return said.contains(part); }));
-            CHECK(said.contains(shown));
-            if (name == "none") {
-                CHECK(said.ends_with(std::format("{}: b\nc\nd\n{}\nno luck",
-                                                 *stream == '\0' ? "; stdout" : "; stderr",
-                                                 std::string(100, 'e'))));
+            if (!shown.empty()) {
+                CHECK(said.ends_with(
+                    std::format("{}: {}\nno luck", on_stderr ? "; stderr" : "; stdout", shown)));
             }
-            run(io, s.transport->close());
         }
     }
+}
+
+TEST_CASE("mcp stdio: a key in a server's error is found before its credentials are marked",
+          "[tools][mcp]") {
+    // Failure first: `KEY-[redacted]456789`, a key to nobody.
+    boost::asio::io_context io;
+    ServerConfig server;
+    server.name = "refuses";
+    server.kind = lol::tools::mcp::Kind::stdio;
+    server.command = "/bin/sh";
+    server.args = {"-c",
+                   std::format(R"(read -r _; echo '{{"jsonrpc":"2.0","id":1,"error":)"
+                               R"({{"code":-32000,"message":"bad {}"}}}}'; read -r _)",
+                               lol::test::kFakeKey)};
+    server.env = {{"PART", "0123"}};
+    auto s = start(io, server, {.exit_wait = 300ms, .kill_grace = 300ms, .scrubber = [] {
+                                    return lol::test::fake_keys();
+                                }});
+    const auto r = run(io, s.transport->request("tools/list", nullptr, Clock::now() + 10s));
+    REQUIRE_FALSE(r);
+    CHECK(r.error().message == std::format("bad {}", lol::config::kRedacted));
+    run(io, s.transport->close());
 }
 
 TEST_CASE("mcp stdio: of a long line on stdout a server's last words have the start",

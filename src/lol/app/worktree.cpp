@@ -1333,9 +1333,8 @@ GitWorktrees::open(std::string name) {
             spec.separate_stderr = true;
             spec.hooks = hooks_;
             const auto* const known = scrubber_ ? scrubber_() : nullptr;
-            spec.known = known;
             const auto r =
-                co_await tools::run_command(std::move(spec), kSetupOutput, kSetupTimeout);
+                co_await tools::run_command(std::move(spec), known, kSetupOutput, kSetupTimeout);
             if (!r) {
                 why = r.error();
             } else if (r->exit_code != 0) {

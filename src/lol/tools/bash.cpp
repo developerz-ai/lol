@@ -429,6 +429,7 @@ git_out(const Ctx& ctx,
                   .cwd = root,
                   .env = env,
                   .hooks = {.on_spawn = ctx.services.on_spawn, .on_exit = ctx.services.on_exit}},
+        ctx.services.known(),
         4096,
         kGitDeadline);
     if (!run) {
