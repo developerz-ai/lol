@@ -175,7 +175,8 @@ put_aside() {
 }
 
 # The relay from before: first its data (where $1 is yes), then itself, and last its name, so that what
-# is cut off here begins anew with the next run. Fails when it does not answer.
+# is cut off here begins anew with the next run. Fails when it does not answer, or does not get its name:
+# then `at` is still the other one.
 come_back() {
 	if docker_ inspect "$before" >/dev/null 2>&1; then
 		docker_ rm -f "$name" >/dev/null 2>&1 || true
@@ -187,15 +188,19 @@ come_back() {
 	docker_ start "$at" >/dev/null || true
 	answered=yes
 	wait_for_link 30 || answered=''
-	[ "$at" = "$name" ] || docker_ rename "$before" "$name"
+	[ "$at" = "$name" ] || docker_ rename "$before" "$name" || return 1
 	at=$name
 	[ "$answered" = yes ]
 }
+
+no_name="the relay from before did not get its name back, and is still $before"
 
 bring_back() {
 	aside=''
 	if come_back "$kept_data"; then
 		say 'The relay from before is back, with its settings and its data. Nothing was lost.' >&2
+	elif [ "$at" != "$name" ]; then
+		say "Careful: $no_name. Run this once more." >&2
 	else
 		say "The relay from before does not answer yet. Why: docker logs $name" >&2
 	fi
@@ -212,7 +217,9 @@ take_up() {
 	say 'an update was cut off: bringing back the relay from before ...'
 	# Its settings, too.
 	write_settings "$before"
-	come_back yes || die 'an update was cut off, and the relay from before does not start again' \
+	come_back yes && return 0
+	[ "$at" = "$name" ] || die "$no_name" 'run this once more'
+	die 'an update was cut off, and the relay from before does not start again' \
 		"docker logs $name. Or run this once more: that puts the new one in its place, on the same data"
 }
 
@@ -241,8 +248,12 @@ start() {
 # There is a link as soon as it runs and there is a certificate.
 has_link() { link=$(docker_ exec "$at" relay join 2>/dev/null); }
 
-# The link is only a file. Whether it also answers, over HTTP, is asked for itself.
-answers() { has_link && docker_ exec "$at" relay health >/dev/null 2>&1; }
+# The link is only a file. Whether it also answers, over HTTP, is asked for itself. 2: an image that knows
+# no such command. None that was released is one, but a relay is not down because it cannot be asked.
+answers() {
+	has_link || return 1
+	docker_ exec "$at" relay health >/dev/null 2>&1 || [ $? = 2 ]
+}
 
 # How often Docker has started it again, because it ended by itself.
 restarts() { docker_ inspect --format '{{.RestartCount}}' "$at" 2>/dev/null || echo 0; }

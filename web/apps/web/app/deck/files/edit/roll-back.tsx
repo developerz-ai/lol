@@ -55,6 +55,7 @@ export const createRollBack = (
   const [busy, setBusy] = createSignal(false);
   const [isLate, setIsLate] = createSignal(false);
   const restore = async ({ seen, isStaged, isTheirs }: Question): Promise<void> => {
+    const mine = held.draft();
     try {
       const told = isStaged ? { isStagedToo: true } : {};
       await deck.call(box, 'files.restore', { box, path, seen, ...told });
@@ -72,9 +73,9 @@ export const createRollBack = (
       return;
     }
     if (isTheirs) file.showTheirs(false);
-    else held.drop();
     file.onThere();
-    await held.read();
+    // What was typed goes with the rest, but not before there is a text to read in its place.
+    await held.read(isTheirs ? undefined : mine);
     file.onSaid();
   };
   const about = (seen: string | null): Question => ({

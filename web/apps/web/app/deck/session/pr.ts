@@ -23,9 +23,18 @@ export const prState = (t: DeckTranslator, state: string): string => {
 export const isOver = ({ state }: Pr): boolean =>
   ['merged', 'closed'].includes(state.toLowerCase());
 
+/** `[host, owner/repo]` out of the address. */
+const placeOf = ({ url }: Pr): readonly string[] =>
+  /^https:\/\/([^/]+)\/([^/]+\/[^/]+)\/pull\/\d+/.exec(url?.toLowerCase() ?? '')?.slice(1) ?? [];
+
 /** `owner/repo`: in lol's words, or out of the address. */
-const repoOf = ({ repo, url }: Pr): string | undefined =>
-  (repo ?? /^https:\/\/[^/]+\/([^/]+\/[^/]+)\/pull\/\d+/.exec(url ?? '')?.[1])?.toLowerCase();
+const repoOf = (pr: Pr): string | undefined => pr.repo?.toLowerCase() ?? placeOf(pr)[1];
+
+/** Not on two servers: of one without an address nobody knows its own. */
+const mayShareHost = (one: Pr, other: Pr): boolean => {
+  const [[here], [there]] = [placeOf(one), placeOf(other)];
+  return here === undefined || there === undefined || here === there;
+};
 
 /**
  * Two repositories can each have a number 7, so the number alone tells nothing. Where neither says
@@ -34,7 +43,7 @@ const repoOf = ({ repo, url }: Pr): string | undefined =>
 export const isSamePr = (one: Pr, other: Pr | undefined): boolean =>
   other !== undefined &&
   ((one.url !== undefined && one.url === other.url) ||
-    (one.number === other.number && repoOf(one) === repoOf(other)));
+    (one.number === other.number && repoOf(one) === repoOf(other) && mayShareHost(one, other)));
 
 /** So many that are over are still seen at a glance. */
 const FEW = 5;

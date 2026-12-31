@@ -196,6 +196,67 @@ const keeping = (it: Driver): void => {
     expect(head()).not.toContain('Not saved');
   });
 
+  test('one’s own text goes for that of the server only once that is there to be read', async () => {
+    file.change = state('changed');
+    await edit();
+    await it.type('dialog textarea', 'mine\n');
+    await tell(state('changed', { at: 2 }), 'theirs\n');
+    await it.until(() => shown().includes('changed on the server'));
+    const { promise, resolve } = Promise.withResolvers<void>();
+    file.late = promise;
+    await it.press('Open what is on the server');
+    file.late = undefined;
+    // Deleted before the answer comes: that text is not shown any more.
+    await tell(state('gone'));
+    await it.until(() => shown().includes('It is not there any more.'));
+    resolve();
+    await it.settle();
+    await it.settle();
+    expect([field()?.value, head().includes('Not saved')]).toEqual(['mine\n', true]);
+    expect(shown()).toContain('It is not there any more.');
+    await it.press('Throw my text away');
+    await it.until(() => !it.text('dialog').includes('Not saved'));
+  });
+
+  test('that a file is gone stays said when an older answer has its text', async () => {
+    file.change = state('changed');
+    await read();
+    const { promise, resolve } = Promise.withResolvers<void>();
+    file.late = promise;
+    await tell(state('changed', { at: 2 }), 'older\n');
+    file.late = undefined;
+    file.isOldRelay = true;
+    await tell(state('gone'));
+    await it.until(() => shown().includes('It is not there any more.'));
+    resolve();
+    await it.settle();
+    await it.settle();
+    expect(shown()).toContain('It is not there any more.');
+    expect(shown()).not.toContain('older');
+  });
+
+  test('rolled back, but nobody can read it: what was typed is kept until then', async () => {
+    file.change = state('changed');
+    await edit();
+    await it.type('dialog textarea', 'mine\n');
+    await it.press('Changes');
+    await it.press('Roll back all');
+    it.stage().answer('files.read', () => {
+      throw it.stage().refuse({ code: 'offline', message: 'The server is away.' });
+    });
+    await it.press('Roll back');
+    await it.until(() => file.now === WAS && !isAsked());
+    await it.until(() => shown().includes('The server is away.'));
+    expect(head()).toContain('Not saved');
+    it.stage().nav.close();
+    await it.settle();
+    await open();
+    await it.until(() => field()?.value === 'mine\n');
+    await it.press('Open what is on the server');
+    await it.until(() => field()?.value === WAS);
+    expect(head()).not.toContain('Not saved');
+  });
+
   test('a page with something not saved is not left without a question', async () => {
     await edit();
     expect(isWarned()).toBe(false);

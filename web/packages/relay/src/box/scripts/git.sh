@@ -64,15 +64,27 @@ apart() {
   [[ $listed == *' 0'$'\t'* ]] && ! git --literal-pathspecs diff --quiet --no-ext-diff -- "$name"
 }
 
-# Writes `name` as the last commit has it, where nothing is: over what is there by then `git restore`
-# would write. This one does not, but it takes files from git's list only: so it has one of its own.
+# Begins git's next list as git does: beside the one of now, by the name that keeps every other git from
+# writing one until `anew` puts it in its place, or this script ends. Fails while another git has it.
+hold() {
+  list=$(realpath -e -- "$(git rev-parse --git-path index)") || exit 1
+  (set -C && : >"$list.lock") || exit 1
+  trap 'rm -f -- "$list.lock"' EXIT
+  # With its time: by that git knows which files were written so late that their own time says nothing.
+  cp -p -- "$list" "$list.lock" || exit 1
+}
+
+# Writes `name` as the last commit has it, where nothing is, and has it in the list again: both or
+# neither. Over what is there by then `git restore` would write; this does not.
 anew() {
   local why
-  list=$(mktemp -d) || exit 1
-  trap 'rm -rf -- "$list"' EXIT
-  why=$(export GIT_INDEX_FILE=$list/index &&
-    git -c core.splitIndex=false read-tree HEAD 2>&1 && git checkout-index -- "$name" 2>&1) && return
-  [[ $why != *' already exists, no checkout'* && $why != *': File exists'* ]] || not seen
+  # The size is noted anew by that as well: one of another size is another file to git, even when only
+  # the ends of its lines are.
+  why=$(export GIT_INDEX_FILE=$list.lock &&
+    git update-index --add --cacheinfo "$mode,$blob,$name" 2>&1 && git checkout-index -- "$name" 2>&1) &&
+    mv -f -- "$list.lock" "$list" && return
+  [[ $why == *index.lock* || ($why != *' already exists, no checkout'* && $why != *': File exists'*) ]] ||
+    not seen
   printf '%s\n' "$why" >&2 && exit 1
 }
 
@@ -141,12 +153,10 @@ case $1 in
       *) exit 1 ;;
     esac
     read -r mode _ <<<"$(git --literal-pathspecs ls-tree HEAD -- "$name")" # and `blob <blob>\t<name>`
+    [[ $3 != gone ]] || hold # before it is asked what is staged: that stays so then
     [[ $5 ]] || ! apart || not staged
     if [[ $3 == gone ]]; then
       anew
-      # Also where the list has it still: it notes the size, and one of another size is another file to
-      # git, even when only the ends of its lines are.
-      git update-index --add --cacheinfo "$mode,$blob,$name" || exit 1
     else
       git --literal-pathspecs restore --source=HEAD --staged --worktree -- "$name" || exit 1
     fi

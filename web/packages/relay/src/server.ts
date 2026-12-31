@@ -195,6 +195,7 @@ export const startRelay = (options: RelayOptions): Relay => {
   };
 
   const allows = (origin: string | null): boolean => hub === null || origin === hub;
+  const isShut = (): boolean => stopping || isOnTrial();
 
   const upload = async (request: Request, url: URL): Promise<Response> => {
     const origin = request.headers.get('origin');
@@ -210,6 +211,8 @@ export const startRelay = (options: RelayOptions): Relay => {
       return new Response(null, { status: 204, headers: preflight });
     }
     if (request.method !== 'POST') return new Response(null, { status: 405, headers });
+    // As for a socket. With no problem in it the page tries again, as when nobody answers.
+    if (isShut()) return new Response(null, { status: 503, headers });
     try {
       const token = /^Bearer (\S+)$/.exec(request.headers.get('authorization') ?? '')?.[1];
       const { me } = await options.verifier.verify(token ?? '');
@@ -252,7 +255,7 @@ export const startRelay = (options: RelayOptions): Relay => {
       switch (url.pathname) {
         case '/ws': {
           if (!allows(request.headers.get('origin'))) return new Response(null, { status: 403 });
-          if (stopping || isOnTrial()) return new Response(null, { status: 503 });
+          if (isShut()) return new Response(null, { status: 503 });
           const address = addressOf(request, bun.requestIP(request)?.address);
           if (!mayOpen(address)) return new Response(null, { status: 429 });
           if (bun.upgrade(request, { data: { address } })) return undefined;

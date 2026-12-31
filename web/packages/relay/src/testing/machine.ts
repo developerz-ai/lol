@@ -33,7 +33,7 @@ fi`;
  * at once or as soon as it has its link (`falls`, `ends`), has one and does not answer (`deaf`), or
  * cannot even be started (`stuck`); and `KEEP` is how its look at the data ends, `AGAIN` the second one.
  * It makes `data` its own, and the old one then starts only on what `copy` has. As it stops, that one
- * still writes a line.
+ * still writes a line. An `OLD` that is `mute` knows `relay join`, and not `relay health`.
  */
 export const DOCKER = `
 cd "$HOME/boxes"
@@ -42,7 +42,7 @@ case "$1" in
   exec)
     [ -e "$2.up" ] || { echo 'Error response from daemon: it is not running' >&2; exit 1; }
     [ "$last" != forget ] || { mv ../copy ../gone; exit 0; }
-    case "$last $NEW $(cat "$2.image")" in 'health deaf '*new) exit 1 ;; esac
+    [ "$last" != health ] || case "$NEW $OLD $(cat "$2.image")" in deaf*new) exit 1 ;; *' mute '*old) echo 'relay join  the link' >&2; exit 2 ;; *) exit 0 ;; esac
     case "\${NEW:-works} $(cat "$2.image")" in works* | ends* | deaf* | *old) echo '${LINK}' ;; *) echo 'no certificate for x' >&2; exit 1 ;; esac ;;
   inspect)
     [ -e "$last" ] || exit 1

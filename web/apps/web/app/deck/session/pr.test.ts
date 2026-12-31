@@ -40,6 +40,12 @@ describe('isSamePr', () => {
     expect(isSamePr({ number: 7, state: 'open', url: at('org/b') }, branch)).toBe(false);
     expect(isSamePr({ number: 8, state: 'open', url: at('org/a', 8) }, branch)).toBe(false);
     expect(isSamePr(branch, undefined)).toBe(false);
+    // Nor is one on another server the same, as long as both say where they are.
+    const elsewhere = 'https://git.acme.example/org/a/pull/7';
+    expect(isSamePr({ number: 7, state: 'open', url: elsewhere }, branch)).toBe(false);
+    expect(isSamePr({ number: 7, state: 'open', repo: 'org/a', url: elsewhere }, branch)).toBe(
+      false,
+    );
   });
 
   test('one that says neither is known only among those of the same task', () => {

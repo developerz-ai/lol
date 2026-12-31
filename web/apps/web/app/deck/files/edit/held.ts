@@ -69,6 +69,8 @@ export const createHeld = (
   /** The reads in the order they were asked for, and the last one that has told something. */
   let reads = 0;
   let heard = 0;
+  /** That one, or a save after it, had the text: what is known is what the server has. */
+  let isTold = false;
   onCleanup(() => {
     closed = true;
   });
@@ -103,15 +105,17 @@ export const createHeld = (
       // Answered after a later one it is the older text.
       if (turn > heard) {
         heard = turn;
+        isTold = true;
         const now = { ...readText(got.text), stamp: got.stamp };
         const was = untrack(known);
         // The same as before is not drawn anew.
         if (now.stamp === was?.stamp && now.text === was.text) setIsOld(false);
         else still(() => learn(now));
+        // It can be read again: what was said of that is over. A save that was refused is not.
+        if (isQuiet && untrack(why)?.code !== 'changed') setWhy(undefined);
       }
-      if (instead !== undefined && draftOf(box, path) === instead) keep(undefined);
-      // It can be read again: what was said of that is over. A save that was refused is not.
-      if (isQuiet && untrack(why)?.code !== 'changed') setWhy(undefined);
+      // Only for a text that is there in its place: a later answer may have been that the file is gone.
+      if (isTold && instead !== undefined && draftOf(box, path) === instead) keep(undefined);
     } catch (error) {
       if (closed || saves !== before || turn < heard) return;
       const problem = problemOf(error);
@@ -119,6 +123,7 @@ export const createHeld = (
       // Nobody has asked, and what is there may well be so: git tells it once more.
       if (isQuiet && problem.code !== 'not_found') return;
       heard = turn;
+      isTold = false;
       // What it was before is nothing to read when nobody knows whether it is so.
       if (untrack(isOld) || isQuiet) setKnown(undefined);
       setWhy(problem);
@@ -144,6 +149,7 @@ export const createHeld = (
           ...{ box, path, stamp: from.stamp, text: whole },
         });
         saves += 1;
+        isTold = true;
         // Whoever typed on meanwhile has a draft of the file as it is now.
         const now = draftOf(box, path);
         keep(now === undefined || now.text === from.text ? undefined : { ...now, stamp });

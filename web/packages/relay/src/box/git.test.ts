@@ -335,19 +335,43 @@ test('nor over one that is written while it is brought back, and git keeps its l
   expect(await at.files.changed(`${at.home}/shop`)).toMatchObject(NONE);
 });
 
+test('while another git writes its list nothing comes back, and then all of it can', async () => {
+  await using at = await start(`${REPO} git rm -q old.txt && rm b.md && touch .git/index.lock`);
+  const back = (name: string) => code(at.files.restore(`${at.home}/shop/${name}`, null));
+  const all = () => at.sshd.shell('cd shop; git ls-files -s; ls -A . .git');
+  const before = await all();
+  for (const name of ['old.txt', 'b.md']) expect(await back(name)).toBe('busy');
+  expect(await all()).toBe(before);
+  // Not theirs to take away either: that git is still at it.
+  await at.sshd.shell('rm shop/.git/index.lock');
+  for (const name of ['old.txt', 'b.md']) expect(await back(name)).toBe('it worked');
+  expect(await at.files.changed(`${at.home}/shop`)).toMatchObject(NONE);
+});
+
+test('what was changed in the second git wrote its list is still told after it', async () => {
+  // git goes by the size and the time of a file, and looks into those that are as new as its list. The
+  // time a file was last touched at all would tell as well, but nobody can set that one here.
+  const second = "touch -d '2026-01-02 03:04:05 UTC'";
+  await using at = await start(`${REPO} git config core.trustctime false && ${second} b.md
+    git update-index -q --refresh; printf 'owt\\n' >b.md
+    ${second} b.md .git/index && rm old.txt`);
+  const names = async () => (await at.files.changed(`${at.home}/shop`)).files.map(said);
+  expect((await names()).toSorted()).toEqual(['changed b.md +1 -1', 'gone old.txt +0 -1']);
+  expect(await code(at.files.restore(`${at.home}/shop/old.txt`, null))).toBe('it worked');
+  expect(await names()).toEqual(['changed b.md +1 -1']);
+});
+
 test('it comes back as a checkout writes it, and leaves nothing of the way there', async () => {
   await using at =
     await start(`${REPO} mkdir win && printf '*.bat text eol=crlf\\n' >win/.gitattributes
     printf 'a\\nb\\n' >win/w.bat && echo run >x.sh && chmod +x x.sh && git add . && git commit -qm two
-    rm -r win x.sh && git rm -q --cached x.sh && mkdir ~/tmp`);
-  // Its own list is written to where temporary files go.
-  const mktemp = '#!/bin/sh\nexec /usr/bin/mktemp "$@" -p ~/tmp\n';
-  await at.sshd.write('bin/mktemp', mktemp, 0o755);
+    rm -r win x.sh && git rm -q --cached x.sh`);
+  const before = await at.sshd.shell('ls -A shop/.git');
   for (const name of ['win/w.bat', 'x.sh']) {
     expect(await code(at.files.restore(`${at.home}/shop/${name}`, null))).toBe('it worked');
   }
-  expect(await at.sshd.shell('cat shop/win/w.bat; test -x shop/x.sh && ls -A tmp')).toBe(
-    'a\r\nb\r\n',
+  expect(await at.sshd.shell('cat shop/win/w.bat; test -x shop/x.sh && ls -A shop/.git')).toBe(
+    `a\r\nb\r\n${before}`,
   );
   const { files } = await at.files.changed(`${at.home}/shop`);
   expect(files.map(said)).toEqual(['gone win/.gitattributes +0 -1']);

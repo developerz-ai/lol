@@ -160,6 +160,47 @@ test('an update that is stopped in the middle goes back, and one that was cut of
   expect(works.boxes).toEqual(['lol-relay', 'lol-relay.image', 'lol-relay.up']);
 });
 
+test('one from before that cannot be asked for its health is back when it has its link', async () => {
+  const env = { NEW: 'falls', OLD: 'mute' };
+  const ran = await run({ env }, 'RELAY_NAME=old\n');
+  expect(ran.log).toContain('docker exec lol-relay-before relay health');
+  expect([ran.code, ran.boxes, ran.image]).toEqual([1, OLD, 'sha256:old']);
+  expect(ran.err).toContain('The relay from before is back');
+  // Taken up after a power failure it is as good.
+  const aside = {
+    ...{ 'lol-relay': null, 'lol-relay.image': null, 'lol-relay.up': null },
+    ...{ 'lol-relay-before': 'RELAY_NAME=old\n', 'lol-relay-before.image': 'sha256:old' },
+  };
+  const taken = await run({ there: aside, copy: 'old', env: { OLD: 'mute' } }, 'A=b\n');
+  expect([taken.code, taken.image]).toEqual([0, 'sha256:new\n']);
+}, 60_000);
+
+test('one from before that does not get its name back is not told as back, and the next run finds it', async () => {
+  const refuses = (word: string) =>
+    `[ "$*" != 'rename lol-relay-before lol-relay' ] || { echo '${word}' >&2; exit 1; }${DOCKER}`;
+  const programs = { docker: refuses('no such name') };
+  const ran = await run({ programs, env: { NEW: 'falls' } }, 'RELAY_NAME=old\n');
+  expect(ran.code).toBe(1);
+  expect(ran.err).toContain('no such name');
+  expect(ran.err).not.toContain('is back');
+  expect(ran.err).toContain('is still lol-relay-before');
+  expect(ran.err).toContain('Run this once more');
+  expect(ran.boxes.filter((name) => !name.endsWith('.down'))).toEqual(
+    ['', '.image', '.up'].map((part) => `lol-relay-before${part}`),
+  );
+  expect([ran.data, ran.isKept]).toEqual(['old\nlast', false]);
+  // The next run says so too, and changes nothing.
+  const there = {
+    ...{ 'lol-relay': null, 'lol-relay.image': null, 'lol-relay.up': null },
+    ...{ 'lol-relay-before': 'A=b\n', 'lol-relay-before.image': 'sha256:old' },
+  };
+  const again = await run({ programs, there }, 'A=b\n');
+  expect(again.code).toBe(1);
+  expect(again.err).toContain('is still lol-relay-before');
+  expect(again.err).not.toContain('does not start again');
+  expect(again.boxes).toContain('lol-relay-before.up');
+}, 60_000);
+
 test('stopped while the first copy is made, it leaves none behind: there are keys in it', async () => {
   const docker = `case "$*" in *' keep') kill -HUP "$(cat "$HOME/pid")" ;; esac${DOCKER}`;
   const ran = await run({ programs: { docker } }, 'RELAY_NAME=old\n');

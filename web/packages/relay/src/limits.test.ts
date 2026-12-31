@@ -33,6 +33,37 @@ test('while an update may be taken back nobody gets in, and from then on everybo
   await world.page();
 });
 
+test('nor does a file of a member, who has been one since before the update', async () => {
+  let isOnTrial = false;
+  await using world = await makeWorld({ isOnTrial: () => isOnTrial });
+  allowHost(world.url);
+  const page = await world.page(1);
+  const { id } = await page.ask('box.add', box);
+  const session = world.ssh.at(id).tell(1, 'idle').id;
+  isOnTrial = true;
+  const headers = { origin: HUB, authorization: `Bearer ${await world.token(1)}` };
+  const send = (body: string | ReadableStream<Uint8Array>) =>
+    fetch(`http://${world.url}/upload?session=${session}&name=a&size=2&at=0`, {
+      ...{ method: 'POST', headers, body, signal: AbortSignal.timeout(3_000) },
+    });
+  let isRead = false;
+  // Answered before there is anything of the file: this one never sends its second half.
+  const half = new ReadableStream<Uint8Array>({
+    pull(controller) {
+      if (!isRead) controller.enqueue(new TextEncoder().encode('a'));
+      isRead = true;
+    },
+  });
+  const refused = await send(half);
+  expect(refused.status).toBe(503);
+  // Without words of its own, so that the page tries again; and it may read that.
+  expect(await refused.text()).toBe('');
+  expect(refused.headers.get('access-control-allow-origin')).toBe(HUB);
+  expect(world.ssh.at(id).calls.some((call) => call.startsWith('upload'))).toBe(false);
+  isOnTrial = false;
+  expect((await send('ab')).status).toBe(200);
+});
+
 test('before hello a large frame closes the socket, whatever is in it', async () => {
   await using world = await makeWorld();
   const token = await world.token(1);
