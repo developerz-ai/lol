@@ -3,7 +3,6 @@
 #include "lol/config/scrub.hpp"
 #include "lol/tools/mcp/client.hpp"
 #include "lol/tools/mcp/manager.hpp"
-#include "lol/tools/result.hpp"
 
 #include <boost/asio/cancellation_type.hpp>
 #include <boost/asio/this_coro.hpp>
@@ -37,7 +36,8 @@ std::string quoted(std::string_view answer, std::string_view line, const config:
     const auto from = static_cast<std::size_t>(line.data() - answer.data());
     const auto rest =
         config::Scrubber::without(answer, config::secrets_in_lines(answer, known), from);
-    return std::string(utf8_prefix(std::string_view(rest).substr(0, rest.find('\n')), kSaid));
+    return std::string(
+        config::first_marked(std::string_view(rest).substr(0, rest.find('\n')), kSaid));
 }
 } // namespace
 
@@ -453,6 +453,7 @@ asio::awaitable<std::optional<CodeIndex::Answer>> CodeIndex::lookup(Question que
         missed(question.repo, {.why = std::format("another version than lol knows: {}", lack)});
         co_return std::nullopt;
     }
+    std::optional<Miss> behind; // what it said of its index, if it did
     for (;;) {
         Asking to{.server = id, .repo = question.repo, .until = until};
         // Its watcher hears of an edit a moment after the edit: `settle` ends once every file on
@@ -473,9 +474,11 @@ asio::awaitable<std::optional<CodeIndex::Answer>> CodeIndex::lookup(Question que
             co_return std::nullopt; // the user's stop, no fault of ulsp's
         }
         if (miss->kind == Miss::Kind::behind && Clock::now() < until) {
+            behind = std::move(miss);
             continue;
         }
-        missed(question.repo, *miss);
+        // Asked again until the time was up: that it is behind is why, not the call cut off then.
+        missed(question.repo, behind && Clock::now() >= until ? *behind : *miss);
         co_return std::nullopt;
     }
 }

@@ -289,6 +289,10 @@ last_lines(std::string_view text, std::size_t max, const Scrubber* known);
 
 // The mark of the scrubber that a text has; empty: none.
 [[nodiscard]] std::string_view mark_in(std::string_view text);
+// The first bytes of a text that has its marks already, `max` at most, and its last ones, `max` and
+// what a mark needs at most: cut through no character and no mark.
+[[nodiscard]] std::string_view first_marked(std::string_view text, std::size_t max);
+[[nodiscard]] std::string_view last_marked(std::string_view text, std::size_t max);
 
 // Whether a text has each of some keys, which come with how often there is one, as often as all of
 // them together do. Two places of one key share no letters; those of different keys may, as where

@@ -844,9 +844,9 @@ TEST_CASE("read: a key over the breaks of long lines, and one that a signature f
                 "{}{}{}\nnext\n", std::string(before, '.'), kThreeLines, std::string(behind, '.'));
             for (const std::int64_t offset : {1, 2, 3}) {
                 const auto shown = rig.page(text, offset, 4);
-                CHECK_FALSE(shown.contains("1111"));
-                CHECK_FALSE(shown.contains("2222"));
-                CHECK_FALSE(shown.contains("3333"));
+                CHECK_FALSE(shown.contains("-1111-"));
+                CHECK_FALSE(shown.contains("-2222-"));
+                CHECK_FALSE(shown.contains("-3333-"));
                 CHECK(shown.contains("\n4: next"));
                 CHECK(shown.contains("[line cut at ") ==
                       ((offset == 1 && before >= 1990) || behind >= 1990));

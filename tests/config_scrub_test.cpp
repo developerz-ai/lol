@@ -2690,6 +2690,26 @@ TEST_CASE("scrub: what two know of one text is marked at once", "[config][scrub]
     CHECK(Scrubber::without("plain", ours.find_lines("plain"), 2) == "ain");
 }
 
+TEST_CASE("scrub: a text that has its marks is cut through none of them", "[config][scrub][cut]") {
+    const auto header = std::string(lol::config::kHeaderNamed);
+    for (const std::string& mark : {r(), header}) {
+        const auto text = "é " + mark + mark + " é";
+        for (std::size_t max = 0; max <= text.size() + 1; ++max) {
+            CAPTURE(mark, max);
+            const std::string first(lol::config::first_marked(text, max));
+            const std::string last(lol::config::last_marked(text, max));
+            const std::vector<std::string> starts{
+                "", "é", "é ", "é " + mark, "é " + mark + mark, "é " + mark + mark + " ", text};
+            CHECK(std::ranges::contains(starts, first));
+            CHECK(first.size() <= max);
+            CHECK(std::ranges::any_of(starts, [&](const auto& s) { return s + last == text; }));
+            CHECK(last.size() < max + mark.size());
+        }
+        CHECK(lol::config::first_marked(text, text.size()) == text);
+        CHECK(lol::config::last_marked(text, 2) == "é");
+    }
+}
+
 TEST_CASE("scrub: the first and the last lines of a text lose none to a guess",
           "[config][scrub][cut]") {
     // Failure first: a cut behind a header that is only named moved in front of it, or behind the

@@ -61,9 +61,11 @@ constexpr std::array<std::string_view, 22> kEnvFloor{
 constexpr std::size_t kStderrTail = 8UZ * 1024;
 constexpr std::size_t kLastWords = 5; // lines of it
 constexpr std::size_t kLogLineBytes = 200;
-// Of the lines on stdout that are no message: so much of each that the last ones are all held.
+// Of the lines on stdout that are no message: so much of each, and so few blank ones in a row (a
+// key may have some), that the last ones are all held.
 constexpr std::size_t kPrintedTail = 64UZ * 1024;
 constexpr std::size_t kPrintedLine = 12UZ * 1024;
+constexpr std::size_t kPrintedBlanks = 4;
 constexpr std::size_t kReadChunk = 64UZ * 1024;
 
 bool is_blank(std::string_view line) {
@@ -98,6 +100,7 @@ public:
         : ex_(std::move(ex))
         , child_(std::move(child))
         , name_(std::move(name))
+        , all_read_(ex_)
         , options_(options)
         , secrets_(std::move(secrets))
         , own_(secrets_) {
@@ -117,7 +120,7 @@ public:
 
     asio::awaitable<std::expected<json::value, RpcError>>
     request(std::string method, json::value params, Clock::time_point deadline) override {
-        if (!alive_) {
+        if (!alive_ && !telling()) {
             co_return std::unexpected(
                 RpcError{.kind = RpcError::Kind::transport, .message = diagnostics()});
         }
@@ -128,7 +131,9 @@ public:
         const auto id = next_id_++;
         Pending p{.timer = asio::steady_timer(ex_, deadline), .result = std::nullopt};
         pending_.emplace(id, &p);
-        enqueue(json::serialize(make_request(id, method, std::move(params))), id);
+        if (alive_) { // else it waits for the reason alone
+            enqueue(json::serialize(make_request(id, method, std::move(params))), id);
+        }
         (void)co_await p.timer.async_wait(asio::as_tuple(asio::use_awaitable));
         pending_.erase(id);
         if (p.result) {
@@ -168,11 +173,13 @@ public:
     asio::awaitable<std::expected<void, RpcError>>
     notify(std::string method, json::value params, Clock::time_point /*deadline*/) override {
         // Queued, not awaited: the write loop owns delivery and dies on a write error.
-        if (!alive_) {
+        if (!alive_ && !telling()) {
             co_return std::unexpected(
                 RpcError{.kind = RpcError::Kind::transport, .message = diagnostics()});
         }
-        enqueue(json::serialize(make_notification(method, std::move(params))));
+        if (alive_) { // else the next request says why it went nowhere
+            enqueue(json::serialize(make_notification(method, std::move(params))));
+        }
         co_return std::expected<void, RpcError>{};
     }
 
@@ -275,13 +282,19 @@ private:
         std::string out;
         for (const auto line : last_lines(shown, kLastWords)) {
             out += out.empty() ? "" : "\n";
-            out += utf8_prefix(line, width);
+            out += config::first_marked(line, width);
         }
         return out;
     }
 
-    // A line on stdout that is no message, or a blank one, as a key may have.
+    // A line on stdout that is no message.
     void keep_printed(std::string_view line) {
+        if (is_blank(line)) {
+            if (!printed_.ends_with(std::string(kPrintedBlanks + 1, '\n'))) {
+                printed_ += '\n';
+            }
+            return;
+        }
         const auto seen = line.substr(0, kPrintedLine + reach());
         const auto cut = simd::utf8_floor(seen, std::min(seen.size(), kPrintedLine));
         const auto kept = cut == seen.size() ? cut : secrets_in(seen).in_front(cut);
@@ -331,7 +344,9 @@ private:
         auto timer = std::make_shared<asio::steady_timer>(self->ex_, wait);
         self->exit_timer_ = timer;
         asio::co_spawn(self->ex_, await_exit(self, exited, timer), asio::detached);
-        (void)co_await timer->async_wait(asio::as_tuple(asio::use_awaitable));
+        if (!*exited) { // else it was gone before, and nothing is left that ends the wait
+            (void)co_await timer->async_wait(asio::as_tuple(asio::use_awaitable));
+        }
         self->exit_timer_.reset();
         const bool by_itself = *exited;
         if (!by_itself || !self->child_->gone()) {
@@ -348,12 +363,28 @@ private:
             co_return;
         }
         self->alive_ = false;
+        self->ending_ = true;
         self->dead_reason_ = std::move(what);
         const bool by_itself = co_await reap(self);
         if (const auto code = self->child_->exit_code(); by_itself && code) {
             self->dead_reason_ = std::format("server exited ({})", *code);
         }
+        // Why it ended may still be in its pipes: their readers are not done as it is.
+        if (self->reading_ > 0) {
+            self->all_read_.expires_after(until(self->close_by_, self->options_.drain_wait));
+            (void)co_await self->all_read_.async_wait(asio::as_tuple(asio::use_awaitable));
+        }
+        self->ending_ = false;
         self->fail_all(self->diagnostics());
+    }
+
+    // It ended, and how it went is not known yet: whoever asks meanwhile is told then.
+    [[nodiscard]] bool telling() const { return ending_ && !closed_; }
+
+    void read_to_the_end() {
+        if (--reading_ == 0) {
+            all_read_.cancel();
+        }
     }
 
     void enqueue(std::string line, std::int64_t request_id = 0) {
@@ -412,6 +443,7 @@ private:
                     self->framer_.feed(std::string_view(buf.data(), n),
                                        [&self](std::string_view line) { self->handle_line(line); });
                 if (!framed) {
+                    self->read_to_the_end();
                     self->die(framed.error());
                     if (!self->closed_) {
                         (void)co_await self->child_->kill_tree(self->options_.kill_grace);
@@ -423,6 +455,10 @@ private:
                 break;
             }
         }
+        if (const auto line = self->framer_.rest(); !line.empty() && !self->closed_) {
+            self->handle_line(line);
+        }
+        self->read_to_the_end();
         co_await ended(self, "the server closed its stdout");
     }
 
@@ -430,6 +466,7 @@ private:
         std::array<char, 4096> buf{};
         auto* err = self->child_->err();
         if (err == nullptr) {
+            self->read_to_the_end();
             co_return;
         }
         for (;;) {
@@ -439,6 +476,7 @@ private:
             keep_end(
                 self->stderr_tail_, std::string_view(buf.data(), n), kStderrTail + self->reach());
             if (ec) {
+                self->read_to_the_end();
                 co_return;
             }
         }
@@ -546,6 +584,7 @@ private:
     asio::any_io_executor ex_;
     std::unique_ptr<Child> child_;
     std::string name_;
+    asio::steady_timer all_read_; // ended() waits on it for the readers
     StdioOptions options_;
     std::vector<std::string> secrets_; // its own credentials
     config::Scrubber own_;             // knows those of config::kMinSecretLength and more
@@ -559,6 +598,8 @@ private:
     bool closed_ = false;
     Clock::time_point close_by_ = Clock::time_point::max();
     std::shared_ptr<asio::steady_timer> exit_timer_; // while a voluntary exit is waited for
+    bool ending_ = false;                            // in ended(): its last words are not all read
+    int reading_ = 2; // of its stdout and stderr, those not read to their end
     std::string dead_reason_;
     std::string stderr_tail_; // the end of it (last_words)
     std::string printed_;     // the same of its stdout's lines that are no message

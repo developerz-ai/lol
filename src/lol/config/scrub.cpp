@@ -1724,6 +1724,29 @@ std::string_view mark_in(std::string_view text) {
                                          : std::string_view();
 }
 
+namespace {
+
+// `at`, or where the mark starts that a cut there would go through.
+std::size_t before_mark(std::string_view text, std::size_t at) {
+    for (const auto mark : {kRedacted, kHeaderNamed}) {
+        const auto from = at - std::min(at, mark.size() - 1);
+        const auto found = text.substr(from, at - from + mark.size() - 1).find(mark);
+        at = found == std::string_view::npos ? at : from + found;
+    }
+    return at;
+}
+
+} // namespace
+
+std::string_view first_marked(std::string_view text, std::size_t max) {
+    return text.size() <= max ? text
+                              : text.substr(0, before_mark(text, simd::utf8_floor(text, max)));
+}
+
+std::string_view last_marked(std::string_view text, std::size_t max) {
+    return text.size() <= max ? text : text.substr(before_mark(text, start_of_last(text, max)));
+}
+
 bool holds_each(std::string_view text, const std::map<std::string, std::size_t>& keys) {
     // Aho–Corasick over the keys.
     struct Node {

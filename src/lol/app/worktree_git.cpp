@@ -1,6 +1,7 @@
 #include "lol/app/worktree_git.hpp"
 
 #include "lol/app/log.hpp"
+#include "lol/config/scrub.hpp"
 #include "lol/os/process.hpp"
 
 #include <fcntl.h>
@@ -36,7 +37,7 @@ std::string_view trim(std::string_view s) {
 }
 
 std::string tail(std::string_view text, std::size_t max) {
-    return std::string{text.size() > max ? text.substr(text.size() - max) : text};
+    return std::string{config::last_marked(text, max)};
 }
 
 std::expected<CommandResult, Error>

@@ -27,6 +27,8 @@ namespace lol::tools::mcp {
 struct StdioOptions {
     std::chrono::milliseconds exit_wait{2000}; // after stdin closes, before the kill ladder
     std::chrono::milliseconds kill_grace{2000};
+    // After its end, for what it said last: a process of another session may hold its pipes.
+    std::chrono::milliseconds drain_wait{500};
     SpawnHooks hooks{}; // the server's process group, reported like any tool's (Services)
     std::function<const config::Scrubber*()> scrubber{}; // Services::scrubber, for what it prints
 };

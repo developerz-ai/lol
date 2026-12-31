@@ -308,7 +308,8 @@ TEST_CASE("app: a setup that failed runs again when the worktree is reused", "[a
 }
 
 TEST_CASE("app: what is told of a setup that failed has no part of a key", "[app]") {
-    // Failure first: the last 2,000 bytes of what it said were cut wherever they began.
+    // Failure first: the last 2,000 bytes of what it said were cut wherever they began, in the key,
+    // and then in the mark of it.
     const lol::config::Scrubber known{std::vector<std::string>{std::string(lol::test::kWideKey)}};
     TempDir dir;
     GitRunner git{dir.path()};
@@ -316,8 +317,7 @@ TEST_CASE("app: what is told of a setup that failed has no part of a key", "[app
     write_file(root / "CLAUDE.md", "## Commands\n```\nsh setup.sh   # install deps\n```\n");
     // On stderr, or on stdout alone; from a run whose own cut is far away.
     const auto* const stream = GENERATE("", " >&2");
-    const auto said = std::format(
-        "a\n{}\n{}", lol::test::kWideKey, std::string(2000 - lol::test::kWideKey.size() / 2, '.'));
+    const auto said = std::format("a\n{}\n{}", lol::test::kWideKey, std::string(1992, '.'));
     write_file(root / "setup.sh", std::format("echo '{}'{}\nexit 1\n", said, stream));
     git.git(root, {"add", "CLAUDE.md", "setup.sh"});
     git.git(root, {"commit", "-q", "-m", "setup"});
@@ -341,7 +341,7 @@ TEST_CASE("app: what is told of a setup that failed has no part of a key", "[app
     }
     INFO(told);
     CHECK_FALSE(lol::test::holds_part_of_wide(told));
-    CHECK(told.contains("...."));
+    CHECK(told.contains(std::format("{}\n....", lol::config::kRedacted)));
 }
 
 TEST_CASE("app: a worker's setup that says more than lol reads is not cut in a key", "[app]") {

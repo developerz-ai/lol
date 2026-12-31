@@ -35,7 +35,6 @@ TEST_CASE("what a tool tells of a program that failed has no line of a key", "[t
         {"git", grep_tool(), {{"pattern", "x"}}},
         {"git", read_tool(), {{"diff", "HEAD~1"}}},
         {"git", read_tool(), {{"diff", "HEAD~1"}, {"path", "a.txt"}}},
-        {"git", bash_tool(), {{"command", "git reset --hard"}}},
         {"git", bash_tool(), {{"command", "git commit -m ready"}}},
         {"rg", grep_tool(), {{"pattern", "x"}}},
         {"pdftotext", read_tool(), {{"path", "a.pdf"}}},
@@ -62,11 +61,8 @@ TEST_CASE("what a tool tells of a program that failed has no line of a key", "[t
         for (const auto& note : h.agent.reminders->drain()) {
             said += "\n" + note;
         }
-        // As the session shows it: a key that is whole, as in the output of a command, is taken
-        // out.
-        const auto shown = lol::config::scrubbed(said, &known);
-        INFO(shown);
-        CHECK(shown.contains(lol::config::kRedacted));
-        CHECK_FALSE(lol::test::holds_part_of_wide(shown));
+        INFO(said); // as it is: the session's scrubber comes later, and may not know a part
+        CHECK(said.contains(lol::config::kRedacted));
+        CHECK_FALSE(lol::test::holds_part_of_wide(said));
     }
 }

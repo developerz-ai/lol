@@ -22,6 +22,7 @@ namespace lol::app::worktrees {
 inline constexpr std::string_view kTrash = ".trash";
 
 [[nodiscard]] std::string_view trim(std::string_view s);
+// The last bytes of what a program said, whose keys are marked (CommandResult::err).
 [[nodiscard]] std::string tail(std::string_view text, std::size_t max = 2000);
 
 // `git -C <dir> args...`; the result only when git ran (exit code still to be judged).

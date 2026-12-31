@@ -988,7 +988,22 @@ TEST_CASE("grep {refs}: an index behind the disk is asked again, and else not be
         (void)put(s.h.dir, "src/use.cpp", "\n\nvoid one(Ledger& l) { l.upsert(1); }\n");
         CHECK(s.grep(refs).contains("src/use.cpp\n3:void one(Ledger& l) { l.upsert(1); }"));
         CHECK(std::ranges::count(s.ulsp.calls(), "relations upsert") == 0);
+        // Failure first: that the last call got no answer in time, as if it had said nothing.
         REQUIRE(s.log.size() == 1);
+        CHECK(s.log.front().contains("its index is behind: indexing 1 files"));
+    }
+    SECTION("and what it says of that has a line of a configured key") {
+        Shop s(1500ms);
+        s.known =
+            lol::config::Scrubber{std::vector<std::string>{"partial\nsummary: one-1111-of-it"}};
+        s.ulsp.answers(
+            {{"settle",
+              json::object{{"after", 0.1}, {"text", frame("partial", "one-1111-of-it", {}, 1)}}}});
+        CHECK(s.grep(refs) == s.own(refs));
+        REQUIRE(s.log.size() == 1);
+        CHECK(
+            s.log.front().contains(std::format("its index is behind: {}", lol::config::kRedacted)));
+        CHECK_FALSE(lol::test::holds_part_of_wide(s.log.front()));
     }
 }
 

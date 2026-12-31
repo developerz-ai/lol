@@ -23,7 +23,8 @@ inline constexpr std::string_view kFakeKey = "KEY-0123456789";
 inline constexpr std::string_view kWideKey = "one-1111-of-it\ntwo-2222-of-it\nend-3333-of-it";
 
 inline bool holds_part_of_wide(std::string_view text) {
-    return text.contains("1111") || text.contains("2222") || text.contains("3333");
+    // With what stands beside them: a commit's hash or a name in /tmp may have the digits alone.
+    return text.contains("-1111-") || text.contains("-2222-") || text.contains("-3333-");
 }
 
 inline std::string keys_from(std::size_t at, std::size_t size) {

@@ -146,7 +146,7 @@ void keep_end(std::string& end, std::string_view more, std::size_t kept);
 struct CommandOutput {
     int exit_code = 0;
     std::string out{}; // stdout as it is, whole up to the cap, and cut through no key
-    std::string err{}; // stderr tail (≤ 8 KiB), a mark for each key: whoever picks a line may
+    std::string err{}; // of the last 8 KiB of stderr, a mark for each key: any line may be picked
     bool truncated = false;
 };
 
