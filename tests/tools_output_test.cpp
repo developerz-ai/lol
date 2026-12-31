@@ -590,15 +590,17 @@ TEST_CASE("whatever is shown of an output has no part of a key that goes over it
     for (int n = 0; n < kOutputs; ++n) {
         std::string seed(32, '\0');
         std::ranges::generate(seed, [&] { return static_cast<char>(any(256)); });
-        const auto key = lol::test::der_keys(seed).at(any(6));
-        const auto kind = any(8);
-        const bool behind = kind >= 6; // each line has more behind the letters
-        const bool ends = (kind != 2 && kind != 3 && !behind) || any(3) != 0;
-        const auto width = kind == 3        ? 64
-                           : ends && behind ? 4 + any(61)
-                           : ends           ? 4 + any(12)
-                           : behind         ? 48 + any(17)
-                                            : 16 + any(40);
+        const auto kind = any(9);
+        const bool brief = kind == 8; // of one to three lines, as `head` shows them: no END line
+        const auto key = brief ? lol::test::short_der_keys(seed).at(any(7))
+                               : lol::test::der_keys(seed).at(any(6));
+        const bool behind = kind == 6 || kind == 7; // each line has more behind the letters
+        const bool ends = !brief && ((kind != 2 && kind != 3 && !behind) || any(3) != 0);
+        const auto width = kind == 3 || brief ? 64
+                           : ends && behind   ? 4 + any(61)
+                           : ends             ? 4 + any(12)
+                           : behind           ? 48 + any(17)
+                                              : 16 + any(40);
         std::vector<std::string> rows;
         std::vector<std::string> parts; // that nobody may see
         for (std::size_t at = 0; at < key.letters.size(); at += width) {
@@ -640,6 +642,17 @@ TEST_CASE("whatever is shown of an output has no part of a key that goes over it
             entry(key.begin());
             std::ranges::for_each(parts, entry);
             entry(ends ? key.end() : "no more of it");
+        } else if (brief) {
+            const auto form = any(4);
+            const auto entry = [&](const std::string& line) {
+                rows.push_back(form == 0   ? line
+                               : form == 1 ? "error: " + line
+                               : form == 2
+                                   ? std::format("error: {} (line {})", line, rows.size())
+                                   : std::format(R"({{"level":"error","msg":"{}"}})", line));
+            };
+            entry(key.begin());
+            std::ranges::for_each(parts, entry);
         } else { // as it is, or each line behind the level of a log
             const std::string level = parts.size() < 400 && any(2) == 0 ? "error: " : "";
             rows.push_back(level + key.begin());
@@ -672,7 +685,9 @@ TEST_CASE("whatever is shown of an output has no part of a key that goes over it
                           filler(any(3) == 0 ? any(100'000) : any(24'000)) +
                           (any(3) == 0 ? "half of a li" : "");
         const lol::config::Scrubber known{std::vector<std::string>{configured}};
-        if (!ends) { // as much of it as is known in the whole text
+        if (brief) { // fewer letters are no secret: the end of a curve's name
+            std::erase_if(parts, [](const auto& part) { return part.size() < 16; });
+        } else if (!ends) { // as much of it as is known in the whole text
             std::erase_if(parts,
                           [&, clean = lol::config::scrubbed(text, &known)](const auto& part) {
                               return clean.contains(part) || (behind && part.size() < 48);
@@ -704,8 +719,11 @@ TEST_CASE("whatever is shown of an output has no part of a key that goes over it
             CHECK(c.render(true).contains(lol::test::kPemNames.at(1)));
         }
         over_gap += c.truncated() && !shows(c.render()) ? 1 : 0;
-        for (const auto& out :
-             {c.render(), c.render(true), c.tail_text(20, 3000), c.failures_before(20, 5)}) {
+        // The failures of what is left out show none even before they are scrubbed again.
+        const auto failures = c.failures_before(20, 5);
+        INFO(failures);
+        CHECK_FALSE(shows(failures));
+        for (const auto& out : {c.render(), c.render(true), c.tail_text(20, 3000), failures}) {
             INFO(out);
             CHECK_FALSE(shows(lol::config::scrubbed(out, &known)));
             CHECK_FALSE(shows(known.scrub(out)));

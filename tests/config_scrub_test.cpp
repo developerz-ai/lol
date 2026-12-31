@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cctype>
 #include <cstddef>
 #include <format>
 #include <iterator>
@@ -2367,6 +2368,100 @@ TEST_CASE("scrub: of a guess the names stay, and what only a key can be goes",
     CHECK(scrubbed_lines(flat + ", error: no\n", nullptr) == r() + ", error: no\n");
     CHECK(scrubbed_lines(header + " is not there\nerror: no\n", nullptr) ==
           named + " is not there\nerror: no\n");
+}
+
+TEST_CASE("scrub: no line of a short private key is shown without its END line",
+          "[config][scrub][cut]") {
+    // Failure first: `head -2 key.pem` showed half of all Ed25519 keys whole. The first line of a
+    // short one is what its format says, so it is not as mixed as random letters are, and such a
+    // long run was not asked whether it is all of its line.
+    constexpr int kSeeds = 300;
+    std::minstd_rand next(7); // NOLINT(bugprone-random-generator-seed): the same ones each time
+
+    struct Form {
+        std::string_view name;
+        std::string_view before;
+        std::string_view after;
+    };
+
+    const std::vector<Form> forms{
+        {"bare", "", ""},
+        {"numbered", "7: ", ""},
+        {"prefix", "error: ", ""},
+        {"JSON", R"({"level":"error","msg":")", R"(","ts":170})"},
+        {"text behind", "error: ", " (line 3)"},
+    };
+    std::map<std::string, int> shown; // of the keys, by kind and form
+    for (int n = 0; n < kSeeds; ++n) {
+        std::string seed(64, '\0');
+        std::ranges::generate(seed, [&] { return static_cast<char>((next() >> 4U) & 0xFFU); });
+        if (n == 0) { // a first line without a digit, but for the few letters behind its `////`
+            seed = std::string(29, '\0') + std::string(35, '\xFF');
+        }
+        for (const auto& key : lol::test::short_der_keys(seed)) {
+            for (const auto& form : forms) {
+                std::string text = "a\n";
+                std::vector<std::string> lines;
+                const auto add = [&](std::string_view line) {
+                    text += std::format("{}{}{}\n", form.before, line, form.after);
+                };
+                add(key.begin());
+                for (std::size_t at = 0; at < key.letters.size(); at += 64) {
+                    const auto line = key.letters.substr(at, 64);
+                    add(line);
+                    if (line.size() >= 16) { // `AwEH` is the end of the curve's name
+                        lines.push_back(line);
+                    }
+                }
+                text += "error: no\n";
+                const auto clean = lol::config::scrubbed_lines(text, nullptr);
+                const auto copy = lol::config::scrubbed(text, nullptr); // the judge's
+                CHECK(clean.ends_with("\nerror: no\n"));
+                CHECK(copy.ends_with("\nerror: no\n"));
+                shown[std::format("{}, {}", key.kind, form.name)] +=
+                    std::ranges::any_of(lines, [&](const std::string& line) {
+                        return clean.contains(line) || copy.contains(line);
+                    });
+            }
+        }
+    }
+    for (const auto& [which, count] : shown) {
+        INFO(which);
+        CHECK(count == 0);
+    }
+    // What stands behind such a key is not its last line, be it as long as that is: a word where
+    // that has fewer than 16 letters, a name that is too far away.
+    const auto keys = lol::test::short_der_keys(lol::test::der_seeds().back());
+    const auto shows =
+        [](const lol::test::DerKey& key, std::string_view first, std::string_view rest) {
+            const auto text = std::format("{}\nerror: {}{}", key.begin(), first, rest);
+            const auto want = std::format("{}\nerror: {}{}", lol::config::kHeaderNamed, r(), rest);
+            CHECK(lol::config::scrubbed_lines(text, nullptr) == want);
+        };
+    const auto& curve = keys.back();
+    REQUIRE(curve.letters.size() == 68);
+    shows(curve, curve.letters.substr(0, 64), "\nerror: step failed\n");
+    const auto& longer = keys.at(4);
+    REQUIRE(longer.letters.size() == 64 + std::string_view("ParsesTheKeyOfTheWebServer").size());
+    shows(longer,
+          longer.letters.substr(0, 64),
+          "\n" + lol::test::plain_lines(600) + "error: ParsesTheKeyOfTheWebServer (line 3)\n");
+    // With more letters right behind it a key is still one, and has no other line.
+    shows(keys.front(),
+          keys.front().letters + "AAAAAAAA",
+          " (line 3)\nerror: 9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08 is "
+          "not it\n");
+    // Failure first: the line of a key that is encrypted under its DEK-Info has no structure, and
+    // not always as many small letters as capitals.
+    auto few = lol::test::pem_letters(64);
+    for (std::size_t i = 0; i < few.size(); ++i) {
+        few[i] = i % 8 == 0 ? few[i]
+                            : static_cast<char>(std::toupper(static_cast<unsigned char>(few[i])));
+    }
+    shows(curve, few, "\nerror: no\n");
+    CHECK(lol::config::scrubbed_lines(std::format("{}\n{}\nerror: no\n", curve.begin(), few),
+                                      nullptr) ==
+          std::format("{}\n{}\nerror: no\n", lol::config::kHeaderNamed, r()));
 }
 
 TEST_CASE("scrub: the first and the last lines of a text lose none to a guess",

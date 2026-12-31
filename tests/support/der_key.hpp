@@ -111,6 +111,39 @@ inline std::vector<DerKey> der_keys(std::string_view seed) {
     };
 }
 
+// The keys of one to three lines, each kind as OpenSSL writes it: the first line is mostly what the
+// format says, so it has few small letters, and the last may have any number of letters.
+inline std::vector<DerKey> short_der_keys(std::string_view seed) {
+    constexpr unsigned char kNumber = 0x02;
+    constexpr unsigned char kBytes = 0x04;
+    constexpr unsigned char kSequence = 0x30;
+    const auto zero = der(kNumber, bytes_of({0}));
+    const auto edwards = [&](unsigned char name, std::size_t size) {
+        return base64_letters(der(kSequence,
+                                  zero + der(kSequence, bytes_of({0x06, 0x03, 0x2B, 0x65, name})) +
+                                      der(kBytes, der(kBytes, filled(seed, size)))));
+    };
+    const auto p256 = bytes_of({0x06, 0x08, 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x03, 0x01, 0x07});
+    const auto curve =
+        der(kSequence, bytes_of({0x06, 0x07, 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x02, 0x01}) + p256);
+    const auto secret = der(kNumber, bytes_of({1})) + der(kBytes, filled(seed, 32));
+    const auto point = der(0xA1, der(0x03, bytes_of({0, 4}) + filled(seed, 64)));
+    const auto pkcs8 = [&](const std::string& key) {
+        return base64_letters(der(kSequence, zero + curve + der(kBytes, der(kSequence, key))));
+    };
+    return {
+        {"", "Ed25519", edwards(0x70, 32)},
+        {"", "X25519", edwards(0x6E, 32)},
+        {"", "Ed448", edwards(0x71, 57)},
+        {"", "P-256, PKCS#8", pkcs8(secret + point)},
+        {"", "P-256, PKCS#8, no public part", pkcs8(secret)},
+        {"EC ", "P-256, SEC1", base64_letters(der(kSequence, secret + der(0xA0, p256) + point))},
+        {"EC ",
+         "P-256, SEC1, no public part",
+         base64_letters(der(kSequence, secret + der(0xA0, p256)))},
+    };
+}
+
 // Seeds as no random one is, and the secret keys of RFC 8032's first test vectors (§ 7.1).
 inline std::vector<std::string> der_seeds() {
     return {

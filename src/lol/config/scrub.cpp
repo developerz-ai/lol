@@ -125,6 +125,8 @@ bool is_upper(char c) {
 constexpr std::size_t kShortestLine = 16;
 // From so many letters on, a name and random ones differ by more than what kinds there are.
 constexpr std::size_t kLongPiece = 48;
+// How far behind the last one the next piece of a key is looked for.
+constexpr std::size_t kNear = 512;
 
 // Whether letters in a row are random by their case alone, digits or not. In a long name one in six
 // is a capital, in random letters one in two: of 1,523 names of real source 8 have three in ten, of
@@ -218,12 +220,11 @@ std::size_t bare_line_end(std::string_view line) {
     return alone && random_case(letters) && !line.substr(end).starts_with('(') ? end : 0;
 }
 
-// The body of a private key that has no END line, from behind its header at `at`: where it ends,
-// `at` when what follows is no body. It goes on for as long as the next piece of a key is near,
-// whatever stands between: a break, a line number, a file's name, a quote, the lines that say how
-// the key is encrypted; but not past the header of another one.
-std::size_t body_end(std::string_view text, std::size_t at) {
-    constexpr std::size_t kNear = 512;
+// The body of a private key that has no END line, from behind its header at `at`: where the last
+// piece of it ends, `at` when what follows is no body. It goes on for as long as the next piece of
+// a key is near, whatever stands between: a break, a line number, a file's name, a quote, the lines
+// that say how the key is encrypted; but not past the header of another one.
+std::size_t pieces_end(std::string_view text, std::size_t at) {
     text = text.substr(0, text.find(kPemBegin, at));
     auto end = at;
     auto i = at;
@@ -453,6 +454,44 @@ Pieces runs_of(std::string_view text, bool padding = false) {
     return runs;
 }
 
+// Whether a line starts a private key, by its format.
+bool starts_key(std::string_view line) {
+    return line.size() >= kLongPiece && letters_of_key({line}) > 0;
+}
+
+// How many letters the last line of a key has that starts with this one, by the length it says. 0:
+// there is no other, or fewer than 16, which a word has, too (`error: step failed`).
+std::size_t last_letters(std::string_view first) {
+    const auto all = letters_of_key({first});
+    const auto rest = all > first.size() ? all % first.size() : 0;
+    return rest < kShortestLine ? 0 : rest;
+}
+
+// Where the body ends, `at` when there is none. By its pieces, and by what its first line says:
+// that may lack a digit, and a `+` or `/` may part the last line into pieces that are none by
+// themselves.
+std::size_t body_end(std::string_view text, std::size_t at) {
+    text = text.substr(0, text.find(kPemBegin, at));
+    auto end = pieces_end(text, at);
+    text = text.substr(0, end + std::min(kNear, text.size() - end));
+    std::size_t rest = 0;
+    while (at < text.size()) {
+        const auto [stop, next] = line_at(text, at);
+        for (const auto run : runs_of(text.substr(at, stop - at))) {
+            const auto run_end = static_cast<std::size_t>(run.data() - text.data()) + run.size();
+            if (rest > 0 && run.size() == rest && run_end > end) {
+                return run_end;
+            }
+            if (rest == 0 && starts_key(run)) {
+                rest = last_letters(run);
+                end = std::max(end, run_end);
+            }
+        }
+        at = next;
+    }
+    return end;
+}
+
 // Whether letters behind `front` are the name of what belongs to something: `pem::ParsesPKCS8Keys`,
 // `Pem.ParsesPKCS8Keys`, `App\Tests\ParsesPKCS8Keys`; not `\tMIIE`, as JSON has a tab.
 bool is_member(std::string_view front, char first) {
@@ -466,20 +505,23 @@ bool is_member(std::string_view front, char first) {
 // What goes of the lines that start in text[from, to), which may be the body of a private key: the
 // base64 at a line's end that is as mixed as a key, or stands alone, or is the last there is of it,
 // at `last`; and a long run that is random, wherever it stands. And any that is as long as one of
-// these and has the same in front of it: one line of a key in some has no digit. Not a name with
-// more behind it, as in `--- FAIL: TestParsePKCS8PrivateKey (0.00s)`.
+// these and has the same in front of it: one line of a key in some has no digit. The last line of a
+// key has as many as its first one says. Not a name with more behind it, as in
+// `--- FAIL: TestParsePKCS8PrivateKey (0.00s)`.
 std::vector<std::pair<std::size_t, std::size_t>>
 guessed(std::string_view text, std::size_t from, std::size_t to, std::size_t last) {
     std::vector<std::tuple<std::string, std::size_t, std::size_t>> runs; // front, begin, end
     std::set<std::pair<std::string, std::size_t>> known;                 // front, letters
+    std::size_t rest = 0; // the letters of a key's last line
     const auto look = [&](std::string_view line, bool whole) {
         auto [front, letters] = line_end(line);
         const auto begin = static_cast<std::size_t>(letters.data() - text.data());
         const auto end = std::min(text.find_first_not_of('=', begin + letters.size()), text.size());
         const auto before = line.substr(0, begin - from);
-        const bool random = random_case(letters);
+        // The first line of a key is mostly what its format says, so it is not as mixed.
+        const bool first = starts_key(letters);
+        const bool random = random_case(letters) || first;
         if (letters.empty() || text.substr(end).starts_with('(') ||
-            (!runs.empty() && std::get<1>(runs.back()) == begin) ||
             (!random && is_member(before, letters.front()))) {
             return;
         }
@@ -489,13 +531,19 @@ guessed(std::string_view text, std::size_t from, std::size_t to, std::size_t las
         if (random || (whole && (alone || mixed || end == last))) {
             known.emplace(front, letters.size());
         }
-        runs.emplace_back(std::move(front), begin, end);
+        if (first && rest == 0) {
+            rest = last_letters(letters);
+            known.emplace(front, rest);
+        }
+        if (runs.empty() || std::get<1>(runs.back()) != begin) { // seen: a long one, at the end
+            runs.emplace_back(std::move(front), begin, end);
+        }
     };
     while (from < to) {
         const auto [stop, next] = line_at(text, from);
         const auto line = text.substr(from, stop - from);
         for (const auto run : runs_of(line)) {
-            if (run.size() >= kLongPiece) {
+            if (run.size() >= kLongPiece || run.size() == rest) {
                 look(
                     line.substr(0, static_cast<std::size_t>(run.data() - line.data()) + run.size()),
                     false);
