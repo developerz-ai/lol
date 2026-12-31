@@ -126,18 +126,27 @@ bool failure_at(std::string_view line, std::size_t at) {
     return !name && !counts_none(line, at, end);
 }
 
-// Where the keys stand in a text that are not within one line: a line of theirs says nothing of the
-// rest, so whoever has only that does not know it.
-std::vector<std::pair<std::size_t, std::size_t>> keys_over_lines(std::string_view text,
-                                                                 const config::Scrubber* known) {
-    std::vector<std::pair<std::size_t, std::size_t>> keys;
-    for (const auto& span : config::secrets_in(text, known).spans) {
-        if (text.substr(span.from, span.end - span.from).contains('\n')) {
-            keys.emplace_back(span.begin, span.end);
-        }
+// The lines of a text as each may stand by itself.
+class SingleLines {
+public:
+    SingleLines(std::string text, const config::Scrubber* known)
+        : text_(std::move(text)), found_(config::secrets_in_lines(text_, known)) {}
+
+    // Without its end where that may be a private key's. None: a line of a key that goes over
+    // several, of which nobody would know it. A key within its line is known there.
+    [[nodiscard]] std::optional<std::string> line(std::size_t from, std::size_t to) const {
+        const std::string_view text = text_;
+        const bool of_key = std::ranges::any_of(found_.spans, [&](const auto& span) {
+            return !span.guess && span.begin < to && span.end > from &&
+                   text.substr(span.from, span.end - span.from).contains('\n');
+        });
+        return of_key ? std::nullopt : std::optional(found_.marked(text, from, to, to));
     }
-    return keys;
-}
+
+private:
+    std::string text_;
+    config::Scrubber::Found found_;
+};
 
 } // namespace
 
@@ -173,15 +182,7 @@ void OutputCapture::Failures::look(std::string_view above,
                                    std::uint64_t first,
                                    const config::Scrubber* known) {
     const auto text = held.substr(0, size);
-    std::optional<std::vector<std::pair<std::size_t, std::size_t>>> keys; // of all, once needed
-    const auto in_key = [&](std::size_t from, std::size_t to) {
-        if (!keys) {
-            keys = keys_over_lines(std::string(above).append(held), known);
-        }
-        return std::ranges::any_of(*keys, [&](const auto& key) {
-            return key.first < above.size() + to && key.second > above.size() + from;
-        });
-    };
+    std::optional<SingleLines> lines; // of all there is, once needed
     const auto& starts = failure_starts();
     std::size_t counted = 0; // `first` is the number of the line that starts here
     for (auto at = starts.find(text); at != simd::kNpos;) {
@@ -200,11 +201,21 @@ void OutputCapture::Failures::look(std::string_view above,
         counted = from;
         auto& kind = names_place(line) ? placed : others;
         if (kind.size() < kFailures) {
-            const auto shown = config::first_bytes(line, kFailureBytes, known);
             // The same words again (a retry, a test run's own summary) say nothing more.
-            if (!std::ranges::contains(kind, shown, &Failure::line) &&
-                !in_key(from, from + line.size())) {
-                kind.push_back({.number = first, .line = std::string(shown)});
+            const auto fresh = [&](std::string_view all) {
+                const auto shown = config::first_bytes(all, kFailureBytes, known);
+                return !std::ranges::contains(kind, shown, &Failure::line);
+            };
+            if (fresh(line)) {
+                if (!lines) {
+                    lines.emplace(std::string(above).append(held), known);
+                }
+                const auto begin = above.size() + from;
+                if (const auto one = lines->line(begin, begin + line.size()); one && fresh(*one)) {
+                    kind.push_back(
+                        {.number = first,
+                         .line = std::string(config::first_bytes(*one, kFailureBytes, known))});
+                }
             }
         }
         at = starts.find(text, std::min(from + line.size(), text.size()));
@@ -529,22 +540,14 @@ std::string_view OutputCapture::shown_head() const {
     if (elided_lines_ == 0) {
         return head_;
     }
-    const auto shown = config::first_bytes(head_ + below_head(), head_.size(), known()).size();
+    const auto shown = config::first_lines(head_ + below_head(), head_.size(), known()).size();
     return shown == head_.size() ? std::string_view(head_)
            : shown == 0          ? std::string_view()
                         : std::string_view(head_).substr(0, head_.rfind('\n', shown - 1) + 1);
 }
 
-std::string_view OutputCapture::shown_tail() const {
-    if (elided_lines_ == 0) {
-        return tail_;
-    }
-    const auto shown = config::last_bytes(before_ + tail_, tail_.size(), known()).size();
-    auto tail = std::string_view(tail_).substr(tail_.size() - shown);
-    if (shown < tail_.size() && tail.starts_with('\n')) {
-        tail.remove_prefix(1); // of the key's last line
-    }
-    return tail;
+std::string OutputCapture::shown_tail() const {
+    return elided_lines_ == 0 ? tail_ : config::last_lines(before_ + tail_, tail_.size(), known());
 }
 
 // Lets go of the lines before the last tail_lines and tail_bytes, all of them in one go: what a
@@ -681,7 +684,7 @@ std::string OutputCapture::render(bool failed) const {
             return static_cast<std::uint64_t>(std::ranges::count(text, '\n'));
         };
         const auto of_head = lines(std::string_view(head_).substr(head.size()));
-        const auto of_tail = lines(std::string_view(tail_).substr(0, tail_.size() - tail.size()));
+        const auto of_tail = lines(tail_) - lines(tail);
         out += std::format("… {} lines elided (from line {} of the log){}\n{}",
                            of_head + elided_lines_ + of_tail,
                            head_lines_ - of_head + 1,
@@ -737,15 +740,12 @@ std::string OutputCapture::tail_text(std::size_t max_lines, std::size_t max_byte
         from = start;
     }
     // A key may start in a line above any of these.
-    auto end = config::last_bytes(text, text.size() - from, known());
-    if (end.size() < text.size() - from && end.starts_with('\n')) {
-        end.remove_prefix(1); // of the key's last line
-    }
+    auto end = config::last_lines(text, text.size() - from, known());
     if (end.empty()) {
         return std::string(from < text.size() ? config::kRedacted : "");
     }
-    end.remove_suffix(end.ends_with('\n') ? 1 : 0);
-    return std::string(end);
+    end.resize(end.size() - (end.ends_with('\n') ? 1 : 0));
+    return end;
 }
 
 std::string OutputCapture::failures_before(std::size_t shown, std::size_t max_lines) const {

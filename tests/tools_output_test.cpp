@@ -480,6 +480,93 @@ TEST_CASE("the failures of a gap have no line of a key that goes over several",
     }
 }
 
+TEST_CASE("a private key's header that is only named costs an output no failure",
+          "[tools][output][cut]") {
+    // Failure first: the names of the tests behind it, or of the requests, were taken for the key.
+    // So the digest named one failure of six, and head and tail ended at the header and behind the
+    // last name.
+    const lol::test::TempDir dir;
+    const auto fed = [&dir](const std::string& text) {
+        OutputCapture c(dir / "x.log", {.fresh_log = true});
+        c.feed(text);
+        c.finish();
+        return c;
+    };
+    const auto tests = lol::test::log_of_pem_tests();
+    const auto steps = lol::test::plain_lines(40'000);
+    SECTION("in the gap") {
+        const auto c = fed(steps + tests + steps);
+        for (const auto& out : {c.render(true), c.failures_before(20, 20)}) {
+            INFO(out);
+            for (const auto line : lol::test::kPemFailures) {
+                CHECK(out.contains(line));
+            }
+        }
+    }
+    // Whole lines, as many as there is room for: 6 KB, and 500 lines or 20 KB.
+    const auto head_of = [](const std::string& text) {
+        return text.substr(0, text.rfind('\n', 6143) + 1);
+    };
+    const auto tail_of = [](const std::string& text) {
+        auto at = text.size();
+        for (int lines = 0; lines < 500; ++lines) {
+            const auto start = text.rfind('\n', at - 2) + 1;
+            if (text.size() - start > 20'480) {
+                break;
+            }
+            at = start;
+        }
+        return text.substr(at);
+    };
+    SECTION("over the end of the head, and of the tail") {
+        for (std::size_t in = 0; in < tests.size(); in += 40) {
+            CAPTURE(in);
+            const auto text = steps.substr(0, 6144 - in) + "\n" + tests + steps;
+            CHECK(fed(text).render().starts_with(head_of(text) + "… "));
+            auto lines = steps + tests;
+            for (std::size_t n = 0; n < 500 - in / 40; ++n) {
+                lines += "a step\n";
+            }
+            const auto shown = fed(lines).render();
+            for (const auto line : lol::test::kPemFailures) {
+                CHECK(shown.contains(line) == tail_of(lines).contains(line));
+            }
+            CHECK(std::ranges::count(shown, '\n') ==
+                  std::ranges::count(head_of(lines) + tail_of(lines), '\n') + 1);
+        }
+    }
+    SECTION("in front of 900 requests") {
+        const auto text = lol::test::log_of_requests(900);
+        const auto c = fed(text);
+        const auto shown = c.render(true);
+        INFO(shown);
+        CHECK(shown.starts_with(head_of(text) + "… "));
+        CHECK(shown.contains("…\n" + tail_of(text)));
+        CHECK(shown.contains(" error: timeout talking to db\n  "));
+        const auto last = text.substr(0, text.size() - 1);
+        CHECK(last.ends_with("\n" + c.tail_text(20, 3000)));
+        CHECK(std::ranges::count(c.tail_text(20, 3000), '\n') == 19);
+        CHECK(std::ranges::count(c.failures_before(20, 5), '\n') == 5);
+        const auto few = lol::test::log_of_requests(200); // the header is near the last lines
+        CHECK(fed(few).tail_text(2, 3000) ==
+              "req=Aq1198Zk7PdWm3XtLb9 error: timeout talking to db\n"
+              "req=Aq1199Zk7PdWm3XtLb9 error: timeout talking to db");
+    }
+    SECTION("the end of a line that may be a key's is not shown") {
+        const auto body = lol::test::pem_body(1600, 64, "error: ");
+        const auto text = steps + std::string(lol::test::kPemBegin) + "\n" + body;
+        for (const std::size_t behind : {40'000UZ, 20'000UZ}) {
+            const auto c = fed(text + "fatal: no END line\n" + lol::test::plain_lines(behind));
+            for (const auto& out : {c.render(true), c.failures_before(20, 20)}) {
+                INFO(out);
+                CHECK(out.contains("error: " + std::string(lol::config::kRedacted)));
+                CHECK(out.contains("fatal: no END line"));
+                CHECK_FALSE(lol::test::holds_part_of_pem(out));
+            }
+        }
+    }
+}
+
 TEST_CASE("whatever is shown of an output has no part of a key that goes over its lines",
           "[tools][output][cut]") {
     // What a command's result, its reminder and its digest of failures show, scrubbed again as it
@@ -505,7 +592,8 @@ TEST_CASE("whatever is shown of an output has no part of a key that goes over it
         std::ranges::generate(seed, [&] { return static_cast<char>(any(256)); });
         const auto key = lol::test::der_keys(seed).at(any(6));
         const auto kind = any(6);
-        const auto width = kind == 3 ? 64 : 4 + any(12);
+        const bool ends = (kind != 2 && kind != 3) || any(3) != 0;
+        const auto width = kind == 3 ? 64 : ends ? 4 + any(12) : 16 + any(40);
         std::vector<std::string> rows;
         std::vector<std::string> parts; // that nobody may see
         for (std::size_t at = 0; at < key.letters.size(); at += width) {
@@ -539,7 +627,7 @@ TEST_CASE("whatever is shown of an output has no part of a key that goes over it
             for (const auto& part : parts) {
                 rows.push_back(level + part);
             }
-            rows.push_back(level + key.end());
+            rows.push_back(ends ? level + key.end() : "no more of it");
         }
         std::string source;
         for (const auto& row : rows) {
@@ -551,16 +639,24 @@ TEST_CASE("whatever is shown of an output has no part of a key that goes over it
             };
             source = pad() + boost::json::serialize(boost::json::value(source)) + pad() + "\n";
         }
-        const auto text = filler(any(3) == 0 ? any(100'000) : any(8000)) + source +
+        // A header that is only named, in front: the failures behind it are not the key's.
+        const bool named = any(3) == 0;
+        const auto text = (named ? filler(any(12'000)) + lol::test::log_of_pem_tests() : "") +
+                          filler(any(3) == 0 ? any(100'000) : any(8000)) + source +
                           filler(any(3) == 0 ? any(100'000) : any(24'000)) +
                           (any(3) == 0 ? "half of a li" : "");
         const lol::config::Scrubber known{std::vector<std::string>{configured}};
+        if (!ends) { // as much of it as is known in the whole text
+            std::erase_if(parts, [clean = lol::config::scrubbed(text, &known)](const auto& part) {
+                return clean.contains(part);
+            });
+        }
         const auto shows = [&](std::string_view shown) {
             return std::ranges::any_of(parts, [&](const std::string& part) {
                 return part.size() >= 4 && shown.contains(part);
             });
         };
-        CAPTURE(n, kind, width, key.kind);
+        CAPTURE(n, kind, width, key.kind, ends, named);
         REQUIRE_FALSE(shows(lol::config::scrubbed(text, &known)));
 
         const lol::test::TempDir dir;
@@ -572,6 +668,9 @@ TEST_CASE("whatever is shown of an output has no part of a key that goes over it
         }
         if (any(3) != 0) {
             c.finish();
+        }
+        for (const auto line : lol::test::kPemFailures) {
+            CHECK((!named || c.render(true).contains(line)));
         }
         over_gap += c.truncated() && !shows(c.render()) ? 1 : 0;
         for (const auto& out :

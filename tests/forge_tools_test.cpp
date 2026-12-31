@@ -1577,6 +1577,25 @@ TEST_CASE("digest_log shows no line of a key that goes over several", "[tools][f
     }
 }
 
+TEST_CASE("digest_log loses no failure to a private key's header that is only named",
+          "[tools][forge][cut]") {
+    // Failure first: from there to the last name of a test, as mixed as a key, all was one mark.
+    const auto tests = forge::digest_log("ok\n" + lol::test::log_of_pem_tests());
+    CAPTURE(tests);
+    for (const auto line : lol::test::kPemFailures) {
+        CHECK(has(tests, line));
+    }
+    CHECK(has(tests, "pkcs8_test.go:41: got \"\", want a block that starts with "));
+    CHECK(has(tests, "last 11 lines:")); // each is there
+    const auto log = lol::test::log_of_requests(900);
+    const auto requests = forge::digest_log(log);
+    CHECK_FALSE(has(requests, "(none matched"));
+    const auto tail = requests.substr(requests.find("last 100 lines:\n") + 16);
+    CHECK(log.ends_with("\n" + tail + "\n"));
+    CHECK(std::ranges::count(tail, '\n') == 99);
+    CHECK(has(requests, "req=Aq1700Zk7PdWm3XtLb9 error: timeout talking to db\n"));
+}
+
 TEST_CASE("pr logs digests every failed job of the PR and saves the full log", "[tools][forge]") {
     ForgeHarness f;
     f.gh.on_json({"api", "graphql", "number=12"}, gh_fixture("status_failing.json"));

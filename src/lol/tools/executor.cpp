@@ -86,15 +86,12 @@ std::string keep_ends(std::string_view text,
         nl != std::string_view::npos && nl + 1 >= head.size() / 2) {
         head = head.substr(0, nl + 1);
     }
-    head = config::first_bytes(text, head.size(), known);
+    head = config::first_lines(text, head.size(), known);
     auto from = text.size() - std::min(tail_bytes, text.size());
     if (const auto nl = text.find('\n', from); nl < from + (text.size() - from) / 2) {
         from = nl + 1;
     }
-    auto tail = config::last_bytes(text, text.size() - from, known);
-    if (tail.size() < text.size() - from && tail.starts_with('\n')) {
-        tail.remove_prefix(1); // of a key's last line
-    }
+    const auto tail = config::last_lines(text, text.size() - from, known);
     const auto from_line = count_lines(head) + (head.empty() || head.ends_with('\n') ? 1 : 0);
     const auto cut = text.size() - head.size() - tail.size();
     auto out = std::string(head);

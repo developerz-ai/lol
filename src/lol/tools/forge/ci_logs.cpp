@@ -150,7 +150,7 @@ std::string digest_log(std::string_view log,
         log = nl == std::string_view::npos ? std::string_view{} : log.substr(nl + 1);
     }
     // All of it, before lines are picked: nobody knows a line of a key by itself.
-    text = config::scrubbed(text, known);
+    text = config::scrubbed_lines(text, known);
     std::vector<std::string_view> lines;
     for (std::string_view rest = text; !rest.empty();) {
         lines.push_back(rest.substr(0, rest.find('\n')));

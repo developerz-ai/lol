@@ -108,6 +108,10 @@ std::pair<std::size_t, std::size_t> line_at(std::string_view text, std::size_t a
     return {text.size(), text.size()};
 }
 
+bool is_word_letter(char c) {
+    return is_digit(c) || is_letter(c);
+}
+
 bool is_base64(char c) {
     return is_digit(c) || is_letter(c) || c == '+' || c == '/' || c == '=';
 }
@@ -288,6 +292,61 @@ std::size_t body_end(std::string_view text, std::size_t at) {
     return end;
 }
 
+// Where the lines end that start in text[from, to), which may be the body of a private key: the
+// base64 that is as mixed as a key, or stands alone, or is the last there is of it, at `last`. And
+// any that is as long as one of these and has the same in front of it: one line of a key in some
+// has no digit. Not where a line has more behind it, as `--- FAIL: TestParsePKCS8PrivateKey
+// (0.00s)`.
+std::vector<std::pair<std::size_t, std::size_t>>
+line_ends(std::string_view text, std::size_t from, std::size_t to, std::size_t last) {
+    std::vector<std::tuple<std::string, std::size_t, std::size_t>> lines; // front, begin, end
+    std::set<std::pair<std::string, std::size_t>> known;                  // front, letters
+    while (from < to) {
+        const auto [stop, next] = line_at(text, from);
+        auto [front, letters] = line_end(text.substr(from, stop - from));
+        from = next;
+        const auto begin = static_cast<std::size_t>(letters.data() - text.data());
+        const auto end = std::min(text.find_first_not_of('=', begin + letters.size()), text.size());
+        const bool called = text.substr(end).starts_with('(');
+        const bool in_name = begin > 0 && text[begin - 1] == '_';
+        const bool alone =
+            letters.size() >= kShortestLine && std::ranges::none_of(front, is_letter);
+        if (letters.empty() || called) {
+            continue;
+        }
+        if (alone || end == last || (in_name ? of_key_in_name(letters) : of_key(letters))) {
+            known.emplace(front, letters.size());
+        }
+        lines.emplace_back(std::move(front), begin, end);
+    }
+    std::vector<std::pair<std::size_t, std::size_t>> ends;
+    for (const auto& [front, begin, end] : lines) {
+        const auto letters = text.substr(begin, end - begin);
+        if (known.contains({front, letters.find_last_not_of('=') + 1})) {
+            ends.emplace_back(begin, end);
+        }
+    }
+    return ends;
+}
+
+// Whether a text is nothing but lines of base64, as the body of a key is and what tells of a
+// failure is not.
+bool only_base64(std::string_view text) {
+    for (std::size_t at = 0; at < text.size();) {
+        const auto [stop, next] = line_at(text, at);
+        const auto line = text.substr(at, stop - at);
+        at = next;
+        const auto [front, letters] = line_end(line);
+        const bool blank = line.find_first_not_of(" \t\r") == std::string_view::npos;
+        const bool last = next >= text.size();
+        if (!blank &&
+            (std::ranges::any_of(front, is_letter) || (letters.size() < kShortestLine && !last))) {
+            return false;
+        }
+    }
+    return true;
+}
+
 // Whether letters are random, and as many as the smallest key has: words, even many of them, lack a
 // digit or a capital.
 bool random_letters(std::string_view letters) {
@@ -295,10 +354,6 @@ bool random_letters(std::string_view letters) {
     return letters.size() >= kLeast && std::ranges::any_of(letters, is_upper) &&
            std::ranges::any_of(letters, [](char c) { return c >= 'a' && c <= 'z'; }) &&
            std::ranges::any_of(letters, [](char c) { return is_digit(c) || c == '+' || c == '/'; });
-}
-
-bool is_word_letter(char c) {
-    return is_digit(c) || is_letter(c);
 }
 
 // Letters of base64, in the pieces that a text has them in.
@@ -1089,19 +1144,33 @@ Scrubber::Found Scrubber::search(std::string_view text, char before, Unclosed un
                     continue;
                 }
                 const auto body = i + 1 + header_end + kPemDashes.size();
-                const bool by_body = unclosed == Unclosed::by_body;
+                const bool by_body = unclosed != Unclosed::to_the_end;
+                const bool by_line = unclosed == Unclosed::by_line;
                 auto end = by_body ? footers.of(label, begin, body) : footers.any(body);
                 const auto broken_off = by_body ? body_end(text.substr(0, end), body) : text.size();
                 auto from = begin;
-                if (by_body && broken_off == body) { // no long piece of one: known as a whole only
+                // No long piece of one: known as a whole only. And nothing else is certain.
+                if (by_body && (by_line || broken_off == body)) {
                     const auto near = begin - std::min(begin, kInFront);
-                    const auto start =
-                        end == std::string_view::npos
-                            ? std::nullopt
-                            : wrapped_key(text.substr(near, begin - near),
-                                          text.substr(body, text.rfind(kPemEnd, end) - body));
+                    const bool closed = end != std::string_view::npos;
+                    const auto before_end = text.substr(0, closed ? text.rfind(kPemEnd, end) : end);
+                    const auto between = before_end.substr(body);
+                    auto start = closed ? wrapped_key(text.substr(near, begin - near), between)
+                                        : std::nullopt;
+                    if (by_line && closed && !start && only_base64(between)) {
+                        start = begin - near;
+                    }
                     if (!start) {
                         found.named.push_back(Span{.begin = begin, .end = body, .from = begin});
+                        const auto own = before_end.substr(0, before_end.find(kPemBegin, body));
+                        const auto to = broken_off == body
+                                            ? body
+                                            : std::min(closed ? own.size() : broken_off,
+                                                       begin + kLongestSecret);
+                        for (const auto& [first, stop] : line_ends(own, body, to, broken_off)) {
+                            spans.push_back(
+                                Span{.begin = first, .end = stop, .from = begin, .guess = true});
+                        }
                         continue;
                     }
                     from = near + *start;
@@ -1121,7 +1190,8 @@ Scrubber::Found Scrubber::search(std::string_view text, char before, Unclosed un
 
     std::ranges::sort(spans, {}, &Span::begin);
     for (const auto& span : spans) {
-        if (!found.spans.empty() && span.begin <= found.spans.back().end) {
+        if (!found.spans.empty() && span.begin <= found.spans.back().end &&
+            span.guess == found.spans.back().guess) {
             found.spans.back().end = std::max(found.spans.back().end, span.end);
             found.spans.back().from = std::min(found.spans.back().from, span.from);
         } else {
@@ -1141,6 +1211,14 @@ std::string Scrubber::scrub_bodies(std::string_view text) const {
 
 Scrubber::Found Scrubber::find_bodies(std::string_view text) const {
     return search(text, '\0', Unclosed::by_body);
+}
+
+std::string Scrubber::scrub_lines(std::string_view text) const {
+    return without(text, find_lines(text));
+}
+
+Scrubber::Found Scrubber::find_lines(std::string_view text) const {
+    return search(text, '\0', Unclosed::by_line);
 }
 
 std::string Scrubber::without(std::string_view text, const Found& found) {
@@ -1174,31 +1252,47 @@ std::string Scrubber::without(std::string_view text, const Found& found) {
 
 std::size_t Scrubber::Found::in_front(std::size_t cut) const {
     for (const auto& span : std::views::reverse(spans)) {
-        cut = span.from < cut && span.end > cut ? span.from : cut;
+        cut = !span.guess && span.from < cut && span.end > cut ? span.from : cut;
     }
     return cut;
 }
 
 std::size_t Scrubber::Found::behind(std::size_t cut) const {
     for (const auto& span : spans) {
-        cut = span.from < cut && span.end > cut ? span.end : cut;
+        cut = !span.guess && span.from < cut && span.end > cut ? span.end : cut;
     }
     return cut;
 }
 
-Scrubber::Around Scrubber::around(std::string_view text, std::size_t at) const {
+std::string Scrubber::Found::marked(std::string_view text,
+                                    std::size_t from,
+                                    std::size_t to,
+                                    std::size_t before) const {
+    std::string out;
+    for (const auto& span : spans) {
+        if (span.guess && span.from < before && span.end > from && span.begin < to) {
+            const auto begin = std::max(span.begin, from);
+            const auto end = std::min(span.end, to);
+            out.append(text.substr(from, begin - from));
+            out.append(end - begin < kRedacted.size() ? "" : kRedacted);
+            from = end;
+        }
+    }
+    return out.append(text.substr(from, to - from));
+}
+
+Scrubber::Around Scrubber::around(std::string_view text, std::size_t at, Unclosed unclosed) const {
     const auto reach = longest_secret(this);
     const auto from = at - std::min(at, reach);
     const auto to = at + std::min(text.size() - at, reach);
     return {.from = from,
             .to = to,
-            .found = search(text.substr(from, to - from),
-                            last_before(text.substr(0, from), '\0'),
-                            Unclosed::by_body)};
+            .found = search(
+                text.substr(from, to - from), last_before(text.substr(0, from), '\0'), unclosed)};
 }
 
 std::size_t Scrubber::cut_before(std::string_view text, std::size_t at, bool more) const {
-    const auto [from, to, found] = around(text, at);
+    const auto [from, to, found] = around(text, at, Unclosed::by_body);
     auto cut = at - from;
     if (more && to == text.size()) {
         const auto part = text.substr(from);
@@ -1210,8 +1304,36 @@ std::size_t Scrubber::cut_before(std::string_view text, std::size_t at, bool mor
 }
 
 std::size_t Scrubber::cut_behind(std::string_view text, std::size_t at) const {
+    return cut_behind(text, at, Unclosed::by_body);
+}
+
+std::size_t Scrubber::cut_before_line(std::string_view text, std::size_t at) const {
+    const auto [from, to, found] = around(text, at, Unclosed::by_line);
+    const auto cut = found.in_front(at - from);
+    const auto part = text.substr(from);
+    const auto guess = std::ranges::find_if(found.spans, [cut](const Span& span) {
+        return span.guess && span.from < cut && span.end > cut;
+    });
+    // The first letters of its line's end are known to nobody: that line is left out.
+    return from + (guess == found.spans.end() || part.substr(0, cut).ends_with('\n')
+                       ? cut
+                       : std::max(part.rfind('\n', cut - 1) + 1, guess->from)); // npos + 1: 0
+}
+
+std::string Scrubber::lines_behind(std::string_view text, std::size_t at) const {
+    auto cut = cut_behind(text, at, Unclosed::by_line);
+    if (cut > at && text.substr(cut).starts_with('\n')) {
+        ++cut; // of the key's last line
+    }
+    const auto [from, to, found] = around(text, at, Unclosed::by_line);
+    return cut < to ? found.marked(text.substr(from), cut - from, to - from, at - from)
+                          .append(text.substr(to))
+                    : std::string(text.substr(cut));
+}
+
+std::size_t Scrubber::cut_behind(std::string_view text, std::size_t at, Unclosed unclosed) const {
     while (at < text.size()) {
-        const auto [from, to, found] = around(text, at);
+        const auto [from, to, found] = around(text, at, unclosed);
         const auto cut = from + found.behind(at - from);
         if (cut == at || cut < to) {
             return cut;
@@ -1244,19 +1366,43 @@ first_bytes(std::string_view text, std::size_t max, const Scrubber* known, bool 
                        known_or_shapes(known).cut_before(text, simd::utf8_floor(text, max), more));
 }
 
-std::string_view last_bytes(std::string_view text, std::size_t max, const Scrubber* known) {
-    if (text.size() <= max) {
-        return text;
-    }
+namespace {
+
+// Where the last bytes of a longer text start, `max` at most, at a whole character.
+std::size_t start_of_last(std::string_view text, std::size_t max) {
     auto at = text.size() - max;
     while (at < text.size() && (static_cast<unsigned char>(text[at]) & 0xC0U) == 0x80U) {
         ++at;
     }
-    return text.substr(known_or_shapes(known).cut_behind(text, at));
+    return at;
+}
+
+} // namespace
+
+std::string_view last_bytes(std::string_view text, std::size_t max, const Scrubber* known) {
+    return text.size() <= max
+               ? text
+               : text.substr(known_or_shapes(known).cut_behind(text, start_of_last(text, max)));
+}
+
+std::string_view first_lines(std::string_view text, std::size_t max, const Scrubber* known) {
+    return text.size() <= max
+               ? text
+               : text.substr(
+                     0, known_or_shapes(known).cut_before_line(text, simd::utf8_floor(text, max)));
+}
+
+std::string last_lines(std::string_view text, std::size_t max, const Scrubber* known) {
+    return text.size() <= max ? std::string(text)
+                              : known_or_shapes(known).lines_behind(text, start_of_last(text, max));
 }
 
 std::string scrubbed(std::string_view text, const Scrubber* known) {
     return known_or_shapes(known).scrub_bodies(text);
+}
+
+std::string scrubbed_lines(std::string_view text, const Scrubber* known) {
+    return known_or_shapes(known).scrub_lines(text);
 }
 
 namespace {
@@ -1275,6 +1421,11 @@ std::uint64_t bytes_searched() noexcept {
 Scrubber::Found secrets_in(std::string_view text, const Scrubber* known) {
     searched().fetch_add(text.size(), std::memory_order_relaxed);
     return known_or_shapes(known).find_bodies(text);
+}
+
+Scrubber::Found secrets_in_lines(std::string_view text, const Scrubber* known) {
+    searched().fetch_add(text.size(), std::memory_order_relaxed);
+    return known_or_shapes(known).find_lines(text);
 }
 
 std::string_view mark_in(std::string_view text) {

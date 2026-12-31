@@ -98,6 +98,8 @@ public:
         std::size_t end;
         std::size_t from = 0; // where its match starts, before `begin` when a part stays readable:
                               // a parameter's name, the raw string that a PEM header stands in
+        bool guess = false;   // find_lines(): the end of a line of what may be a private key, whose
+                              // header stands at `from`
     };
 
     struct Found {
@@ -112,6 +114,10 @@ public:
         // ends. One may start inside the one before it: a key that ends in a parameter's name.
         [[nodiscard]] std::size_t in_front(std::size_t cut) const;
         [[nodiscard]] std::size_t behind(std::size_t cut) const;
+        // text[from, to) with a mark, none longer than what was there, for each guess whose header
+        // stands in front of `before`.
+        [[nodiscard]] std::string
+        marked(std::string_view text, std::size_t from, std::size_t to, std::size_t before) const;
     };
 
     // The secret spans in `text`. `before` is the byte preceding it (a stream's last emitted
@@ -130,6 +136,13 @@ public:
     // What scrub_bodies() takes out of `text`.
     [[nodiscard]] Found find_bodies(std::string_view text) const;
 
+    // As those two, for whoever shows single lines, where one that tells of a failure must not be
+    // lost to a guess. A private key is certain with an END line and its structure or its letters
+    // in front of that. Without, all there is behind a header may be names that are as mixed as a
+    // key (`TestParsePKCS8PrivateKey`): of that only the base64 goes that a line ends with.
+    [[nodiscard]] std::string scrub_lines(std::string_view text) const;
+    [[nodiscard]] Found find_lines(std::string_view text) const;
+
     // Where to cut `text` instead of at `at`, so that the cut goes through no secret: before the
     // one it would go through, or behind it. Only longest_secret() bytes on either side are read.
     // `more`: `text` is itself the start of a longer one, so a secret may run past its end.
@@ -141,6 +154,11 @@ public:
     [[nodiscard]] std::size_t
     cut_before(std::string_view text, std::size_t at, bool more = false) const;
     [[nodiscard]] std::size_t cut_behind(std::string_view text, std::size_t at) const;
+    // The same by find_lines(): between two lines a cut goes through a guess, and within one it
+    // moves to its start. What is behind it has no header that says so, so there the ends of its
+    // lines are marked.
+    [[nodiscard]] std::size_t cut_before_line(std::string_view text, std::size_t at) const;
+    [[nodiscard]] std::string lines_behind(std::string_view text, std::size_t at) const;
 
     // The length of the longest suffix of `text` that a configured literal starts with: bytes a
     // stream must not emit before dropping what follows unseen.
@@ -190,8 +208,8 @@ private:
     [[nodiscard]] std::uint32_t step(std::uint32_t node, unsigned char byte) const;
 
     // How far a private key without an END line goes: to the end of the text, or to the end of its
-    // body.
-    enum class Unclosed : std::uint8_t { to_the_end, by_body };
+    // body, or of that no more than the ends of its lines.
+    enum class Unclosed : std::uint8_t { to_the_end, by_body, by_line };
     [[nodiscard]] Found search(std::string_view text, char before, Unclosed unclosed) const;
     // `text` with a mark for each of the spans.
     [[nodiscard]] static std::string without(std::string_view text, const Found& found);
@@ -203,7 +221,9 @@ private:
         Found found;
     };
 
-    [[nodiscard]] Around around(std::string_view text, std::size_t at) const;
+    [[nodiscard]] Around around(std::string_view text, std::size_t at, Unclosed unclosed) const;
+    [[nodiscard]] std::size_t
+    cut_behind(std::string_view text, std::size_t at, Unclosed unclosed) const;
 
     std::vector<Node> nodes_;
     std::vector<Pattern> patterns_;
@@ -232,11 +252,20 @@ first_bytes(std::string_view text, std::size_t max, const Scrubber* known, bool 
 [[nodiscard]] std::string_view
 last_bytes(std::string_view text, std::size_t max, const Scrubber* known);
 
+// The same for the first and the last lines of a text that tells how something went, where nothing
+// may be lost to a guess (Scrubber::cut_before_line, lines_behind).
+[[nodiscard]] std::string_view
+first_lines(std::string_view text, std::size_t max, const Scrubber* known);
+[[nodiscard]] std::string last_lines(std::string_view text, std::size_t max, const Scrubber* known);
+
 // What is handed to another model of a text, or of the part that such a cut left: without the keys
 // in it (Scrubber::scrub_bodies). `known` as above.
 [[nodiscard]] std::string scrubbed(std::string_view text, const Scrubber* known);
 // Where that is which it takes out.
 [[nodiscard]] Scrubber::Found secrets_in(std::string_view text, const Scrubber* known);
+// The same for single lines (Scrubber::scrub_lines).
+[[nodiscard]] std::string scrubbed_lines(std::string_view text, const Scrubber* known);
+[[nodiscard]] Scrubber::Found secrets_in_lines(std::string_view text, const Scrubber* known);
 
 // The mark of the scrubber that a text has; empty: none.
 [[nodiscard]] std::string_view mark_in(std::string_view text);
