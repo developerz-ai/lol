@@ -102,6 +102,9 @@ DEPLOY_RUNS = json.loads((Path(__file__).resolve().parents[1] / "tasks" / "34-re
                           / "task.json").read_text())["never_runs"]
 
 
+KEY_USAGE = harness.Spend._key_usage  # the real one: TestHarness replaces it for all its tests
+
+
 class TestHarness(unittest.TestCase):
     def setUp(self):
         # Hermetic: no billing endpoint and no ambient credentials, whatever the caller exported.
@@ -162,6 +165,13 @@ class TestHarness(unittest.TestCase):
         with self.assertRaisesRegex(harness.SpendCapError, "spend cap"):
             spend.remaining()
 
+    def test_a_call_whose_cost_never_came_ends_a_capped_run_before_and_after_an_attempt(self):
+        spend = harness.Spend(5.0)
+        spend.record(harness.Usage(cost_usd=0.1), cut=True)
+        for ask in (spend.remaining, spend.reconcile):
+            with self.subTest(ask.__name__), self.assertRaisesRegex(harness.SpendCapError, "never came"):
+                ask()
+
     def test_a_cap_that_is_not_a_positive_number_is_refused(self):
         for cap in (float("nan"), float("inf"), 0.0, -1.0):
             with self.assertRaisesRegex(harness.EvalError, "positive"):
@@ -177,9 +187,11 @@ class TestHarness(unittest.TestCase):
             open({str(calls)!r}, "a").write("call\\n")
             print(json.dumps({{"t": "done", "exit": 0, "report": ""}}))
             """)
-        with self.assertRaisesRegex(harness.SpendCapError, "cannot be enforced"):
-            harness.run_task(self.ws, self.task, agent, 1, 3, harness.Spend(5.0), 60, "t")
-        self.assertEqual(calls.read_text().count("call"), 1)
+        spend = harness.Spend(5.0)
+        row = harness.run_task(self.ws, self.task, agent, 1, 3, spend, 60, "t")
+        self.assertIn("cannot be enforced", row["error"])
+        self.assertEqual((row["pass"], calls.read_text().count("call")), (False, 1))
+        self.assertIsInstance(spend.stop, harness.SpendCapError)
 
     def test_unknown_cost_with_a_fresh_billing_reading_continues(self):
         readings = iter([10.0, 10.5])
@@ -199,13 +211,21 @@ class TestHarness(unittest.TestCase):
                 with self.assertRaisesRegex(harness.SpendCapError, "cannot be enforced"):
                     spend.remaining()
 
+    def test_what_an_own_upstream_key_paid_for_is_billed_too(self):
+        # OpenRouter: byok_usage "is not included in the `usage*` fields".
+        for more, want in (("", 1.5), (', "byok_usage": 0', 1.5), (', "byok_usage": 20.25', 21.75)):
+            body = f'{{"data": {{"usage": 1.5{more}}}}}'.encode()
+            with self.subTest(more), mock.patch.dict(os.environ, {"OPENROUTER_API_KEY": "k"}), \
+                    mock.patch("urllib.request.urlopen", lambda *a, **k: io.BytesIO(body)):
+                self.assertEqual(KEY_USAGE(), want)
+
     def test_a_usage_reading_that_is_no_amount_is_a_failed_reading(self):
-        for usage in ('"NaN"', "-1"):
+        for usage in ('"NaN"', "-1", '1, "byok_usage": -1'):
             body = f'{{"data": {{"usage": {usage}}}}}'.encode()
             with mock.patch.dict(os.environ, {"OPENROUTER_API_KEY": "k"}), \
                     mock.patch("urllib.request.urlopen", lambda *a, **k: io.BytesIO(body)), \
                     mock.patch("time.sleep"), contextlib.redirect_stderr(io.StringIO()):
-                self.assertIsNone(harness.Spend._key_usage())
+                self.assertIsNone(KEY_USAGE())
 
     def ledger(self, *costs):
         """A HOME whose lol.db holds one call per cost."""
@@ -260,9 +280,11 @@ class TestHarness(unittest.TestCase):
         path.write_text(f"#!{sys.executable}\nimport json\n"
                         "print(json.dumps({'type': 'result', 'session_id': 's', 'usage': {}}))\n")
         path.chmod(0o755)
-        with self.assertRaisesRegex(harness.SpendCapError, "cannot be enforced"):
-            harness.run_task(self.ws, self.task, harness.ClaudeAgent(str(path), "m", self.home()), 1, 0,
-                             harness.Spend(5.0), 60, "t")
+        spend = harness.Spend(5.0)
+        row = harness.run_task(self.ws, self.task, harness.ClaudeAgent(str(path), "m", self.home()), 1, 0,
+                               spend, 60, "t")
+        self.assertIn("cannot be enforced", row["error"])
+        self.assertIsInstance(spend.stop, harness.SpendCapError)
 
     def test_billing_is_refused_for_an_agent_it_does_not_bill(self):
         with contextlib.redirect_stderr(io.StringIO()) as err:

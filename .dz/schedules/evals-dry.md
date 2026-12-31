@@ -15,13 +15,23 @@ Every Wednesday. Keep the evals honest and cheap: the free suites run every week
 A dry run that fails is a broken suite: fix it in a PR (the scorer, a task, a fixture), never by loosening what it checks.
 
 ## Paid run, only within the cap
-- **Monthly cap: $10 of model spend, at most $2 per run**, counted in `evals/results/budget.jsonl` (one line per run: date, suite, model, cap, spent). Read the month's total first; nothing starts once the total plus the run's `--max-cost` would pass $10.
-- Run a paid suite only when `prompts/`, `skills/`, the judge or the tool surface changed on main since the last paid run, and only the suite that change affects. Always `--max-cost`.
-- Results go to `evals/results/<date>-<suite>-<model>.{jsonl,md}`, committed in one PR with the budget line.
+- **Monthly cap: $10 of model spend, at most $2 per run.** `--budget month` holds it: the run gets what the month has left in `evals/results/budget.jsonl`, never more than $2 (an agent stops behind the call that reaches it), a spent month refuses it, and its cost is written into a row of its own. Always pass it: a run without it is counted nowhere, and the cap does not bite.
+- Run a paid suite only when `prompts/`, `skills/`, the judge or the tool surface changed on main since the last paid run, and only the suite that change affects. `--max-cost <usd>` beside `--budget month` lowers the cap of one run.
+- Merge the PR of an earlier paid run first, if it is still open: the code counts the rows it finds, and main does not have that one yet.
+
+```bash
+evals/run.sh budget    # its first line: what this month has cost, and what is left
+evals/run.sh tools --model <ref> --budget month --out evals/results/<date>-tool-selection-<model>.md
+evals/run.sh judge --lol <lol> --model <ref> --budget month --out evals/results/<date>-judge-<model>.jsonl
+heavy evals/run.sh run lol --tasks <ids> --model <ref> --budget month --billing openrouter --out evals/results/<date>-<what>-<model>.jsonl
+```
+
+- Results go to `evals/results/<date>-<suite>-<model>.{jsonl,md}`, committed in one PR with the rows the run added to the ledger: a `null` as it began, and its cost under the same `id`. Both stay, the last one counts. The harness's own tests fail while a `.jsonl` there is the `run` of no row.
+- A run whose cost never came leaves a `null`, and the month refuses runs. The refusal prints the row to add: write what the run cost into it, or the most it can have cost, and say so in the `note`.
 
 ## May change
-- `evals/results/**` and `evals/results/budget.jsonl`; a fix to a broken dry suite under `evals/`.
-- Never: `prompts/`, `skills/`, `src/`, a task's gold answer to make a run pass, the cap.
+- `evals/results/**`, in `evals/results/budget.jsonl` only by adding `spend` rows; a fix to a broken dry suite under `evals/`.
+- Never: `prompts/`, `skills/`, `src/`, a task's gold answer to make a run pass, the cap (the ledger's `allocate` rows).
 
 ## Report
-Each suite's dry result, whether a paid run was due and why, its cost and verdict against the previous result, and the month's spend so far against the cap.
+Each suite's dry result, whether a paid run was due and why, its cost and verdict against the previous result, and the month's spend so far against the cap (the first line of `evals/run.sh budget`).

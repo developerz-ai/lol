@@ -1,6 +1,7 @@
 #pragma once
 
-#include "lol/agent/judge.hpp"
+#include "lol/agent/command_log.hpp"
+#include "lol/agent/evidence.hpp"
 #include "lol/app/so_far.hpp"
 #include "lol/app/tool_facts.hpp"
 #include "lol/app/tree_print.hpp"

@@ -6,6 +6,7 @@
 #include "lol/config/scrub.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <format>
 #include <random>
@@ -73,6 +74,46 @@ inline std::string pem_body(std::size_t size,
     std::string out;
     for (std::size_t at = 0; at < size; at += width) {
         out += std::format("{}{}{}", before, std::string_view(letters).substr(at, width), after);
+    }
+    return out;
+}
+
+// What a run of tests about PEM prints. It only names a private key's header, and the names of the
+// tests are as mixed as a key.
+inline std::string log_of_pem_tests() {
+    return std::format("=== RUN   TestParsePKCS8PrivateKey\n"
+                       "    pkcs8_test.go:41: got \"\", want a block that starts with \"{}\"\n"
+                       "--- FAIL: TestParsePKCS8PrivateKey (0.00s)\n"
+                       "=== RUN   TestParsePKCS1PrivateKey\n"
+                       "    pkcs1_test.go:77: error: x509: failed to parse private key\n"
+                       "--- FAIL: TestParsePKCS1PrivateKey (0.00s)\n"
+                       "=== RUN   TestMarshalPKCS8PublicKey\n"
+                       "panic: runtime error: index out of range [3] with length 3\n"
+                       "--- FAIL: TestMarshalPKCS8PublicKey (0.01s)\n"
+                       "FAIL\tcrypto/x509\t0.412s\n",
+                       kPemBegin);
+}
+
+// The lines of it that tell of a failure.
+inline constexpr std::array<std::string_view, 6> kPemFailures{
+    "--- FAIL: TestParsePKCS8PrivateKey (0.00s)",
+    "pkcs1_test.go:77: error: x509: failed to parse private key",
+    "--- FAIL: TestParsePKCS1PrivateKey (0.00s)",
+    "panic: runtime error: index out of range [3] with length 3",
+    "--- FAIL: TestMarshalPKCS8PublicKey (0.01s)",
+    "FAIL\tcrypto/x509\t0.412s"};
+
+// What googletest and PHPUnit print at the end: a line ends in the name of a test.
+inline constexpr std::array<std::string_view, 3> kPemNames{
+    "[  FAILED  ] Pem.ParsePKCS8PrivateKey",
+    "[  FAILED  ] Pem.ParsePKCS1PrivateKey",
+    "2) App\\Tests\\PemTest::testLoadsPKCS1PrivateKey"};
+
+// The log of a server that names the header once: `count` requests, each with a name as mixed.
+inline std::string log_of_requests(int count) {
+    auto out = std::format("no block that starts with {}\n", kPemBegin);
+    for (int i = 0; i < count; ++i) {
+        out += std::format("req=Aq{}Zk7PdWm3XtLb9 error: timeout talking to db\n", 1000 + i);
     }
     return out;
 }

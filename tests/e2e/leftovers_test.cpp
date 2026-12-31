@@ -276,6 +276,7 @@ TEST_CASE("e2e: Esc then /exit leaves no process, zombie or lock behind", "[e2e]
     CHECK(count_comm(after_esc, "devserver.sh") == 1);
     // One deadline for both: lol exits and everything it started is gone.
     const auto deadline = std::chrono::steady_clock::now() + limit;
+    const auto before_exit = lol->out().size();
     REQUIRE(lol->write("/exit\r"));
     // This test is the subreaper: orphaned grandchildren come here, and it reaps them, as init
     // would, for no zombie is to be left either.
@@ -285,6 +286,8 @@ TEST_CASE("e2e: Esc then /exit leaves no process, zombie or lock behind", "[e2e]
         reaper.reap_orphans(lol->pid());
     }
     INFO("lol.log:\n" << read_log(world));
+    // A sanitizer's report comes last, on the terminal: without it a red run names no cause.
+    INFO("output since /exit:\n" << lol->out().substr(before_exit));
     REQUIRE(exit.has_value());
     CHECK(exit.value_or(Exit{}).code == 0); // Exit{} is -1: fails when missing
 

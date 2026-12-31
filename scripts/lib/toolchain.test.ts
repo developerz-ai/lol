@@ -2,7 +2,7 @@ import { describe, expect, test } from 'bun:test';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { CI_GCC } from '../gcc-syntax';
+import { CI_GCC } from '../syntax';
 import type { ScriptExit } from './exit';
 import { fakeRunner } from './fake-runner';
 import {

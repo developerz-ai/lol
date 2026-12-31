@@ -1,6 +1,7 @@
 #include "lol/app/guard.hpp"
 #include "lol/config/fd.hpp"
 
+#include "support/children.hpp"
 #include "support/mount_ids.hpp"
 #include "support/process_state.hpp"
 #include "support/temp_dir.hpp"

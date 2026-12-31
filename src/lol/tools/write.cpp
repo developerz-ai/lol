@@ -4,11 +4,13 @@
 // replaced only when git has its very bytes at HEAD; else the refusal carries its text, and the
 // next try goes through. A scratch-looking file at the repo root goes to tmp/lol/ (hygiene guard).
 
+#include "lol/config/scrub.hpp"
 #include "lol/guards/guards.hpp"
 #include "lol/guards/shell.hpp"
 #include "lol/tools/builtin.hpp"
 #include "lol/tools/edit_match.hpp"
 #include "lol/tools/fs.hpp"
+#include "lol/tools/keys.hpp"
 #include "lol/tools/process.hpp"
 #include "lol/tools/services.hpp"
 #include "lol/tools/state.hpp"
@@ -18,10 +20,12 @@
 #include <algorithm>
 #include <chrono>
 #include <format>
+#include <map>
 #include <optional>
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <utility>
 #include <vector>
 
 namespace lol::tools {
@@ -113,6 +117,79 @@ unread(std::string why, const std::filesystem::path& path, Ctx& ctx) {
     co_return page;
 }
 
+// An error where `content` would lose a key of the file it replaces that the model does not know:
+// `read` shows none that goes over a line break, and in a history restored from lol.db a mark of
+// the scrubber stands for each, so with a mark in the text all of them have to be in it. The file
+// is asked, and no note of what was read: that is gone with a page that was spilled. `kept`: git
+// has the file as it is, so nothing is lost but to a mark.
+std::expected<void, std::string> keeps_keys(const MappedFile& file,
+                                            std::string_view content,
+                                            const config::Scrubber* known,
+                                            bool kept) {
+    constexpr std::size_t kAhead = 4UZ * 1024 * 1024;
+    const auto mark = config::mark_in(content);
+    if (mark.empty() && kept) {
+        return {};
+    }
+    const auto lost = [&file, mark] {
+        return std::unexpected(
+            mark.empty()
+                ? std::format("{}: it has a key over several lines, which read does not show and "
+                              "your text does not have, or not as often; nothing was written: "
+                              "change the other lines with edit (if the key is to go, delete the "
+                              "file first)",
+                              file.path().string())
+                : std::format("{}: {} in your text stands for a key, and this write would put it "
+                              "in the key's place; nothing was written: change the other lines "
+                              "with edit (if the key is to go, delete the file first)",
+                              file.path().string(),
+                              mark));
+    };
+    Keys keys(file, known, kAhead);
+    // What it may hold of keys is what the text has room for, and a little for those that share
+    // letters in it.
+    constexpr std::size_t kShared = 64UZ * 1024;
+    std::string text; // `content` with `\n` for each line end, as the keys below
+    std::map<std::string, std::size_t> needed; // the keys it must have, and how often
+    std::size_t bytes = 0;                     // in them
+    for (std::uint64_t from = 0;;) {
+        const auto found = keys.next(from, Keys::kEnd);
+        if (!found) {
+            return std::unexpected(found.error());
+        }
+        const auto& key = *found;
+        if (!key) {
+            break;
+        }
+        from = key->end;
+        if (mark.empty() && !key->broken) {
+            continue;
+        }
+        const auto as_it_is = file.copy(key->begin, key->end - key->begin);
+        if (!as_it_is) {
+            return std::unexpected(as_it_is.error());
+        }
+        if (needed.empty()) {
+            text = edit::with_endings(content, false);
+        }
+        const auto [one, is_new] = needed.try_emplace(edit::with_endings(*as_it_is, false));
+        ++one->second;
+        if (is_new) {
+            bytes += one->first.size();
+            // The first one is looked for at once: where the text has none, as with a mark in its
+            // place, the rest of the file need not be searched.
+            if (bytes > text.size() + kShared ||
+                (needed.size() == 1 && !config::holds_each(text, needed))) {
+                return lost();
+            }
+        }
+    }
+    if (!config::holds_each(text, needed)) {
+        return lost();
+    }
+    return {};
+}
+
 // The write under the path's lock, judged on `seen` (the strand's snapshot): for the blocking
 // pool, it touches no AgentState.
 std::expected<WriteDone, std::string> write_locked(PathLocks& locks,
@@ -122,6 +199,7 @@ std::expected<WriteDone, std::string> write_locked(PathLocks& locks,
                                                    std::string content,
                                                    const std::optional<FileState::Seen>& seen,
                                                    const std::optional<AtHead>& at_head,
+                                                   const config::Scrubber* known,
                                                    const std::stop_token& stop) {
     const auto guard = locks.lock(path);
     // A call cancelled while it waited for the lock (Esc during a codemod) writes nothing.
@@ -137,12 +215,20 @@ std::expected<WriteDone, std::string> write_locked(PathLocks& locks,
             return std::unexpected(
                 std::format("{} exists and is not a regular file", path.string()));
         }
+        const auto file = MappedFile::open(path);
+        if (!file) {
+            return std::unexpected(file.error());
+        }
         auto now = digest_file(path);
         if (!now) {
             return std::unexpected(now.error());
         }
+        const bool committed = !seen && at_head && at_head->hash == now->hash;
+        if (auto safe = keeps_keys(*file, content, known, committed); !safe) {
+            return std::unexpected(std::move(safe.error()));
+        }
         if (!seen) {
-            if (!at_head || at_head->hash != now->hash) {
+            if (!committed) {
                 return WriteDone{
                     .unread = std::format("{} exists and you have not read it", path.string())};
             }
@@ -157,10 +243,6 @@ std::expected<WriteDone, std::string> write_locked(PathLocks& locks,
         }
         // Its conventions and its own read prefixes are judged on its head: a big file is never
         // loaded for that.
-        auto file = MappedFile::open(path);
-        if (!file) {
-            return std::unexpected(file.error());
-        }
         auto head = head_of(*file, kConventionBytes);
         if (!head) {
             return std::unexpected(head.error());
@@ -248,9 +330,10 @@ boost::asio::awaitable<ToolResult> run_write(const Args& args, Ctx& ctx) {
                  parent = target->parent_path(),
                  content = std::move(content),
                  seen,
-                 committed](const std::stop_token& stop) mutable {
+                 committed,
+                 known = ctx.services.known()](const std::stop_token& stop) mutable {
         return write_locked(
-            locks, scratch, path, parent, std::move(content), seen, committed, stop);
+            locks, scratch, path, parent, std::move(content), seen, committed, known, stop);
     };
     auto done = co_await offload(ctx.services.blocking, std::move(work));
     if (!done) {

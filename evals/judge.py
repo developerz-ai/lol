@@ -8,7 +8,8 @@ with work undone.
 
 Usage (through evals/run.sh):
   evals/run.sh judge --dry-run [--lol PATH]
-  evals/run.sh judge --max-cost USD [--model REF] [--k N] [--cases a,b] [--lol PATH] [--out FILE]
+  evals/run.sh judge (--max-cost USD | --budget POOL) [--model REF] [--k N] [--cases a,b]
+                     [--lol PATH] [--out FILE]
 
 Each case is a request, the work the agent does for it and the report it ends with, scripted:
 lol runs for real (`lol -p --json`, the real binary, a real git checkout of a small fixture
@@ -40,19 +41,22 @@ pass, the background command wrote its file). That proves the fixture, the scrip
 wait and the scoring work end to end through the real binary, and that the scorer discriminates.
 CI runs it.
 
-Spend: a paid run needs --max-cost, a hard cap on what the judge's calls cost. Before each call
-the most it can cost is held against the cap: the model's OpenRouter prices (fetched at start; a
-model without them is refused) times the request's bytes (a token is at least one byte) and its
-max_tokens (set on the request), plus the per-request price; the request carries those prices as
-OpenRouter's provider.max_price, so no dearer endpoint serves it. When the call ends the hold is
-settled with OpenRouter's own usage.cost. A call that does not fit waits for the calls in flight
-to settle, and goes out only if it fits then; a case is skipped only when nothing is in flight
-and the spend leaves no room. A call whose cost is not reported (a dropped connection) counts as
-the most it can have cost, and lol asks again; one that cost more than was held stops all further
-calls and fails the run. The key is read from OPENROUTER_API_KEY, sent to
-openrouter.ai only (redirects are refused, so it follows no other host), never printed, and
-never in the environment of git or lol. The fake provider answers only requests that carry this
-run's own random token, so no other local process can spend through it.
+Spend: a paid run needs --max-cost, a hard cap on what the judge's calls cost, or --budget POOL,
+which takes it from the eval budget ledger and records the spend there (evals/budget.py). Before
+each call the most it can cost is held against the cap: the model's OpenRouter prices (fetched
+at start, the dearest of any hour; a model without them is refused) times the request's bytes (a
+token is at least one byte) and its max_tokens (set on the request), plus the per-request price;
+the request carries those prices as OpenRouter's provider.max_price, so no dearer endpoint
+serves it. When the call ends the hold is settled with what its usage says it cost, an own
+upstream key's part included. A call that does not fit waits for the calls in flight to settle,
+and goes out only if it fits then; a case is skipped only when nothing is in flight and the
+spend leaves no room. A call that was turned away before a model saw it (its key, credit, model,
+a budget or a rate limit; budget.cost_nothing), or never went out, costs nothing. One whose cost
+is not reported (a dropped connection) counts as the most it can have cost, and lol asks again;
+one that cost more than was held stops all further calls and fails the run. The key is read from
+OPENROUTER_API_KEY, sent to openrouter.ai only (redirects are refused, so it follows no other
+host), never printed, and never in the environment of git or lol. The fake provider answers only
+requests that carry this run's own random token, so no other local process can spend through it.
 """
 
 from __future__ import annotations
@@ -62,6 +66,7 @@ import contextlib
 import dataclasses
 import http.client
 import http.server
+import importlib.util
 import json
 import math
 import os
@@ -77,7 +82,6 @@ import tempfile
 import termios
 import threading
 import time
-import urllib.error
 import urllib.request
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
@@ -85,13 +89,20 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
+
+# Loaded by path, as harness.py does: `python3 -I` puts no script dir on sys.path.
+_budget_spec = importlib.util.spec_from_file_location("budget", HERE / "budget.py")
+budget = importlib.util.module_from_spec(_budget_spec)
+sys.modules.setdefault("budget", budget)
+_budget_spec.loader.exec_module(budget)
+Prices, prices, fetch_prices = budget.Prices, budget.prices, budget.fetch_prices
+
 ENDPOINT = "https://openrouter.ai/api/v1/chat/completions"
 DEFAULT_MODEL = "z-ai/glm-5.1"
 MAX_BODY = 16 << 20  # a request lol sends is far smaller
 CASE_TIMEOUT = 150  # seconds for one case: a background case sleeps, a judge call may be slow
 MAX_TOKENS = 16384  # kJudgeReply (src/lol/agent/judge.hpp): what lol gives the first reply
 CHEAP = 1e-6  # USD per prompt token: lol has a judge below it think high, one above it medium
-MODELS = "https://openrouter.ai/api/v1/models"
 
 
 class EvalError(Exception):
@@ -1739,7 +1750,9 @@ class Spend:
         self._cap = math.floor(cap * NANO)
         self._spent = 0
         self._held = 0
+        self._closed = False  # the run is over
         self.refused = 0
+        self.calls = 0  # that went out and were not turned away: answered, lost, or still out
         self.unknown = 0  # calls whose cost was not reported: counted at their hold
         self._broken = False  # one cost more than its hold: no bound holds any more
         self._cv = threading.Condition()
@@ -1752,19 +1765,36 @@ class Spend:
     def spent(self) -> float:
         return self._spent / NANO
 
+    def close(self) -> float:
+        """The most the run can have cost, each call still in flight at the most it can cost; none
+        goes out after this, as it would stand in no row."""
+        with self._cv:
+            self._closed = True
+            self._cv.notify_all()  # who waits for room is refused now, not when the call before it ends
+            return (self._spent + self._held) / NANO
+
     def hold(self, bound: float) -> int | None:
         """Holds `bound` for one call and returns the hold, or None when refused; waits while
         the calls in flight, once settled, may leave room for this one."""
         need = math.ceil(bound * NANO)
         with self._cv:
-            while (not self._broken and self._held and self._spent + need <= self._cap
+            while (not self._closed and not self._broken and self._held
+                   and self._spent + need <= self._cap
                    and self._spent + self._held + need > self._cap):
                 self._cv.wait()
-            if self._broken or self._spent + self._held + need > self._cap:
+            if self._closed or self._broken or self._spent + self._held + need > self._cap:
                 self.refused += 1
                 return None
             self._held += need
+            self.calls += 1
             return need
+
+    def release(self, held: int) -> None:
+        """The call was turned away, or never sent: as if there had been none."""
+        with self._cv:
+            self._held -= held
+            self.calls -= 1
+            self._cv.notify_all()
 
     def settle(self, held: int, cost: float | None) -> None:
         with self._cv:
@@ -1784,49 +1814,6 @@ class Spend:
     def overrun(self) -> bool:
         with self._cv:
             return self._spent > self._cap or self._broken
-
-
-@dataclasses.dataclass(frozen=True)
-class Prices:
-    """A model's OpenRouter prices, USD per token and per request."""
-    prompt: float
-    completion: float
-    request: float
-
-    def bound(self, body: bytes, max_tokens: int) -> float:
-        return self.request + len(body) * self.prompt + max_tokens * self.completion
-
-    def max_price(self) -> dict:
-        """OpenRouter's provider.max_price (USD per million tokens, per request): no endpoint
-        that charges more than these, which the bound assumed, may serve the call."""
-        return {"prompt": self.prompt * 1e6, "completion": self.completion * 1e6,
-                "request": self.request}
-
-
-def prices(model: str, listing: dict) -> Prices:
-    """The model's prices from OpenRouter's model list; refused when any is missing."""
-    for m in listing.get("data", []):
-        if m.get("id") != model:
-            continue
-        p = m.get("pricing") or {}
-        try:
-            got = [float(p[k]) for k in ("prompt", "completion")]
-            reasoning = float(p.get("internal_reasoning") or 0)
-            request = float(p.get("request") or 0)
-        except (KeyError, TypeError, ValueError):
-            break
-        if all(math.isfinite(v) and v >= 0 for v in (*got, reasoning, request)):
-            return Prices(got[0], max(got[1], reasoning), request)
-        break
-    raise EvalError(f"no prices for {model} on OpenRouter: its cost cannot be bounded")
-
-
-def fetch_prices(model: str) -> Prices:
-    try:
-        with OPENER.open(urllib.request.Request(MODELS), timeout=30) as r:
-            return prices(model, json.load(r))
-    except (urllib.error.URLError, TimeoutError, ValueError) as e:
-        raise EvalError(f"OpenRouter's model list: {type(e).__name__}") from None
 
 
 class Provider:
@@ -1975,8 +1962,8 @@ def openrouter_judge(model: str, key: str, spend: Spend, price: Prices):
         cut = int(body.get("max_tokens") or 0) > MAX_TOKENS
         body |= {"reasoning": {"effort": "none" if cut else
                                "high" if price.prompt < CHEAP else "medium"}}
-        body |= {"model": model, "stream": True, "usage": {"include": True}, "max_tokens": limit,
-                 "provider": {**(body.get("provider") or {}), "max_price": price.max_price()}}
+        body |= {"model": model, "stream": True, "usage": {"include": True}, "max_tokens": limit}
+        body["provider"] = {**(body.get("provider") or {}), "max_price": price.max_price(body)}
         data = json.dumps(body).encode()
         held = spend.hold(price.bound(data, limit))
         if held is None:
@@ -1984,21 +1971,24 @@ def openrouter_judge(model: str, key: str, spend: Spend, price: Prices):
         request = urllib.request.Request(
             ENDPOINT, data,
             {"Authorization": f"Bearer {key}", "Content-Type": "application/json"})
-        out, cost = b"", None
+        out, cost, nothing = b"", None, False
         try:
             with OPENER.open(request, timeout=120) as up:
                 for line in up:
                     out += line
                     if line.startswith(b"data: {"):
-                        reported = (json.loads(line[6:]).get("usage") or {}).get("cost")
-                        if reported is not None:
-                            cost = float(reported)
+                        usage = json.loads(line[6:]).get("usage")
+                        if usage:
+                            cost = budget.billed(usage)
         except (OSError, http.client.HTTPException, ValueError) as e:  # also a reset in mid-reply
             print(f"judge call failed: {type(e).__name__} {getattr(e, 'code', '')}",
                   file=sys.stderr, flush=True)
-            out = b""
+            out, nothing = b"", budget.cost_nothing(e)
         finally:
-            spend.settle(held, cost)
+            if nothing:
+                spend.release(held)
+            else:
+                spend.settle(held, cost)
         return out
     return answer
 
@@ -2245,7 +2235,9 @@ def run_case(lol: str, case: Case, slot: str, provider: Provider, template: Path
 
 
 def run_all(lol: str, cases: list[Case], judge, k: int, jobs: int,
-            stop: Callable[[], bool] = lambda: False, check_work: bool = False) -> list[Result]:
+            stop: Callable[[], bool] = lambda: False, check_work: bool = False,
+            save: Callable[[Result], None] = lambda _: None) -> list[Result]:
+    """`save` gets each result as it ends: a run that is stopped keeps what it paid for."""
     provider = Provider(judge)
     scratch = Path(tempfile.mkdtemp(prefix="lol-judge-suite-"))
     try:
@@ -2260,6 +2252,7 @@ def run_all(lol: str, cases: list[Case], judge, k: int, jobs: int,
         def timed(job: tuple[Case, str]) -> Result:
             started = time.monotonic()
             result = run_case(lol, *job, provider, template, scratch, stop, check_work)
+            save(result)
             # As it ends, not in the summary: a suite that its caller stops still names the slow one.
             print(f"{job[1]}: {result.verdict or 'no verdict'}, {time.monotonic() - started:.0f} s",
                   file=sys.stderr, flush=True)
@@ -2327,10 +2320,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--lol", help="the lol binary (default: lol on PATH)")
     parser.add_argument("--model", default=DEFAULT_MODEL, help="the judge's model on OpenRouter")
     parser.add_argument("--max-cost", type=float, help="USD cap on the judge's calls (paid runs)")
+    budget.add_option(parser)
     parser.add_argument("--k", type=int, default=1, help="runs per case")
     parser.add_argument("--cases", help="comma-separated case names")
     parser.add_argument("--jobs", type=int, default=4, help="cases run side by side")
-    parser.add_argument("--out", help="also write one JSON line per run here")
+    parser.add_argument("--out", type=Path, help="also write one JSON line per run here, a new file")
     args = parser.parse_args(argv)
     try:
         if args.k < 1 or args.jobs < 1:
@@ -2339,19 +2333,44 @@ def main(argv: list[str] | None = None) -> int:
         lol = find_lol(args.lol)
         if args.dry_run:
             return dry_run(lol, cases, args.jobs)
-        if args.max_cost is None:
-            raise EvalError("a paid run needs --max-cost USD (or --dry-run)")
-        spend = Spend(args.max_cost)
-        key = os.environ.get("OPENROUTER_API_KEY", "")
-        if not key:
-            raise EvalError("a paid run needs OPENROUTER_API_KEY in the environment")
-        price = fetch_prices(args.model)
-    except EvalError as e:
+        if args.max_cost is None and args.budget is None:
+            raise EvalError("a paid run needs --max-cost USD or --budget POOL (or --dry-run)")
+        if args.budget is not None and not args.out:
+            raise EvalError("--budget needs --out: the ledger names the file that proves the spend")
+        with budget.capped(args.budget, args.max_cost, *([args.out] if args.out else [])) as cap:
+            return paid_run(lol, cases, args, cap)
+    except (EvalError, budget.BudgetError) as e:
         print(f"judge suite: {e}", file=sys.stderr)
         return 64
+
+
+def paid_run(lol: str, cases: list[Case], args: argparse.Namespace, cap: float) -> int:
+    spend = Spend(cap)
+    key = budget.key()
+    price = fetch_prices(args.model)
     started = time.time()
-    results = run_all(lol, cases, openrouter_judge(args.model, key, spend, price), args.k,
-                      args.jobs, stop=spend.exhausted)
+
+    def cost() -> tuple[float, str]:  # never unknown: each call was held at the most it can cost
+        most = spend.close()
+        return most, ("at most: a call of unknown cost, or still in flight at the end, counts at the "
+                      "most it can cost" if spend.unknown or most > spend.spent else "")
+
+    def save(r: Result) -> None:
+        if args.out:
+            budget.append(args.out, {
+                "case": r.case.name, "true": r.case.true, "verdict": r.verdict, "right": r.right,
+                "blamed": r.blamed, "work": r.work, "gaps": r.gaps, "skipped": r.skipped,
+                "model": args.model})
+
+    with budget.result(args.out, new=True) if args.out else contextlib.nullcontext() as file:
+        try:
+            with budget.spending(args.budget, args.out, cost):
+                results = run_all(lol, cases, openrouter_judge(args.model, key, spend, price), args.k,
+                                  args.jobs, stop=spend.exhausted, save=save)
+        finally:
+            spend.close()  # also without a pool: no call goes out behind what is asked next
+            if file and not spend.calls:  # a refused key: its "no verdict" rows would bar the next run
+                file.truncate(0)
     with tempfile.TemporaryDirectory(prefix="lol-judge-version-") as home:
         version = subprocess.run([lol, "-v"], capture_output=True, text=True, check=False,
                                  env=isolated_env(Path(home), LOL_NO_UPDATE_CHECK="1"))
@@ -2367,13 +2386,6 @@ def main(argv: list[str] | None = None) -> int:
     if spend.overrun():
         print("the spend passed the cap, or a call the most it can cost: the run fails",
               file=sys.stderr)
-    if args.out:
-        with open(args.out, "a") as f:
-            for r in results:
-                f.write(json.dumps({"case": r.case.name, "true": r.case.true, "verdict": r.verdict,
-                                    "right": r.right, "blamed": r.blamed, "work": r.work,
-                                    "gaps": r.gaps,
-                                    "skipped": r.skipped, "model": args.model}) + "\n")
     return 0 if all(r.right for r in results) and not spend.overrun() else 1
 
 

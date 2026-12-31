@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
 import { cpSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 
 // cmake/vcpkg_installed.cmake on a project of no language: what a build dir that is already
 // configured remembers when the dependency set changes.
@@ -32,11 +32,11 @@ describe('the shared vcpkg_installed tree', () => {
   });
   afterEach(() => rmSync(dir, { recursive: true, force: true }));
 
-  /** `onRunner`: as on GitHub's runners, whatever this one is. */
-  const configure = (onRunner = false) => {
+  /** `onRunner`: as on GitHub's runners, whatever this one is. `args` for cmake, into `build`. */
+  const configure = (onRunner = false, args: readonly string[] = [], build = 'b') => {
     const { VCPKG_INSTALLED_DIR: _, GITHUB_ACTIONS: __, ...env } = process.env;
     const runner = onRunner ? { GITHUB_ACTIONS: 'true' } : {};
-    const r = Bun.spawnSync(['cmake', '-B', join(dir, 'b'), dir], {
+    const r = Bun.spawnSync(['cmake', '-B', join(dir, build), ...args, dir], {
       env: { ...env, ...runner, XDG_CACHE_HOME: join(dir, 'cache') },
     });
     expect(r.exitCode, r.stderr.toString()).toBe(0);
@@ -55,6 +55,36 @@ describe('the shared vcpkg_installed tree', () => {
     expect(second.tree).not.toBe(first.tree);
     expect(second.foo).toBe(`${second.tree}/x64/share/foo`);
     expect(second.mine).toBe('/opt/foo');
+  });
+
+  /** A toolchain file: project() runs it, and it caches the triplet, as vcpkg's own does. */
+  const toolchain = (name: string, triplet: string): string => {
+    const path = join(dir, name);
+    mkdirSync(dirname(path), { recursive: true });
+    writeFileSync(path, `set(VCPKG_TARGET_TRIPLET "${triplet}" CACHE STRING "")\n`);
+    return `-DCMAKE_TOOLCHAIN_FILE=${path}`;
+  };
+  const arch = process.arch === 'arm64' ? 'arm64' : 'x64';
+  const host = `${arch}-${process.platform === 'darwin' ? 'osx' : 'linux'}`;
+
+  // Failure first: the second configure of a build dir named another tree, and all was compiled anew.
+  test('the first configure of a build dir names the tree of every later one, and of its neighbours', () => {
+    const vcpkg = toolchain('scripts/buildsystems/vcpkg.cmake', host);
+    const first = configure(false, [vcpkg]);
+    expect(first.tree).toStartWith(join(dir, 'cache/lol-vcpkg-installed/'));
+    expect(configure()).toEqual(first);
+    // Where the triplet was known from the start: the tree that build dirs in use have.
+    const known = configure(false, [vcpkg, `-DVCPKG_TARGET_TRIPLET=${host}`], 'known');
+    expect(known.tree).toBe(first.tree);
+    const other = configure(false, [vcpkg, '-DVCPKG_TARGET_TRIPLET=riscv64-linux'], 'other');
+    expect(other.tree).not.toBe(first.tree);
+    expect(configure(false, [], 'other')).toEqual(other);
+  });
+
+  test("a toolchain file that is not vcpkg's may pick any triplet: the tree is its build dir's own", () => {
+    const mine = toolchain('mine.cmake', 'x64-linux-musl');
+    expect(configure(false, [mine]).tree).toBe('');
+    expect(configure().tree).toBe('');
   });
 
   // Failure first: ccache goes by a header's path, so a patch to one port cost each leg every object.

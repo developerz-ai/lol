@@ -158,16 +158,19 @@ std::string describe(const std::exception_ptr& ep) {
 }
 
 // The last whole lines of `text` that fit in `max` bytes; empty when not even one does.
-std::string_view line_tail(std::string_view text,
-                           std::size_t shown,
-                           std::size_t max,
-                           const config::Scrubber* known) {
+std::string line_tail(std::string_view text,
+                      std::size_t shown,
+                      std::size_t max,
+                      const config::Scrubber* known) {
     if (text.size() - shown <= max) {
-        return text.substr(shown);
+        return std::string(text.substr(shown));
     }
-    const auto tail = config::last_bytes(text, max, known);
-    const auto from = tail.find('\n');
-    return from == std::string_view::npos ? std::string_view{} : tail.substr(from + 1);
+    const auto end = text.find('\n', text.size() - max); // of the line that is only there in part
+    if (end == std::string_view::npos) {
+        return {};
+    }
+    // Cut last: a key may start in the line that is left out, and nobody knows it by the rest.
+    return config::last_lines(text, text.size() - (end + 1), known).text;
 }
 
 std::size_t line_count(std::string_view text) {
@@ -1499,25 +1502,25 @@ std::vector<bool> Agent::apply_output_budget(std::span<const provider::ToolCall>
             // head, and the next page goes on from there.
             const bool bash = ran_as(calls[i], outcomes[i]) == "bash";
             const auto* const keys = known();
-            auto head = config::first_bytes(r.content, bash ? head_len / 2 : head_len, keys);
-            const auto head_room = head.size();
-            const auto tail = bash ? line_tail(r.content, head_room, head_len - head_room, keys)
-                                   : std::string_view{};
-            const auto tail_clean = config::scrubbed(tail, keys);
+            auto head = config::first_lines(r.content, bash ? head_len / 2 : head_len, keys);
+            const auto head_room = head.cut;
+            const auto tail =
+                bash ? line_tail(r.content, head_room, head_len - head_room, keys) : std::string{};
+            const auto tail_clean = config::scrubbed_lines(tail, keys);
             // A key may be shorter than the mark in its place, and the room is for what is sent: so
             // less of the text is taken, and its marks are never cut.
-            auto head_shown = config::scrubbed(head, keys);
+            auto head_shown = config::scrubbed_lines(head.text, keys);
             while (head_shown.size() > head_room) {
-                const auto over = std::min(head.size(), head_shown.size() - head_room);
-                head = config::first_bytes(r.content, head.size() - over, keys);
-                head_shown = config::scrubbed(head, keys);
+                const auto over = std::min(head.cut, head_shown.size() - head_room);
+                head = config::first_lines(r.content, head.cut - over, keys);
+                head_shown = config::scrubbed_lines(head.text, keys);
             }
             // The next page starts at the line that the head breaks off in, so nothing is skipped:
             // a line of the saved text, where a private key has more of them than its mark.
-            const auto next = static_cast<std::size_t>(std::ranges::count(head, '\n')) + 1;
+            const auto next = static_cast<std::size_t>(std::ranges::count(head.text, '\n')) + 1;
             r.content = std::format("{}{}[… output saved: {} ({} lines, {} bytes). Next: {}]{}{}",
                                     head_shown,
-                                    head.empty() ? "" : "\n",
+                                    head.text.empty() ? "" : "\n",
                                     saved->string(),
                                     line_count(r.content),
                                     r.content.size(),

@@ -6,6 +6,7 @@ Run: python3 -m unittest discover -s evals/tests
 
 import ast
 import contextlib
+import http.client
 import http.server
 import importlib.util
 import io
@@ -614,6 +615,38 @@ PRICE = judge.Prices(prompt=1e-6, completion=2e-6, request=0.0)
 
 
 class SpendTest(unittest.TestCase):
+    def waiting(self, spend: judge.Spend, bound: float) -> tuple[threading.Thread, list]:
+        """A call that waits for room: its thread, and the list its hold comes to. The thread says so
+        with the condition's lock in its hand, so what is done to `spend` next finds it waiting."""
+        there, got, wait = threading.Event(), [], spend._cv.wait
+
+        def waits():
+            there.set()
+            return wait()
+
+        def call():
+            got.append(spend.hold(bound))
+            there.set()
+
+        spend._cv.wait = waits
+        thread = threading.Thread(target=call, daemon=True)
+        thread.start()
+        self.assertTrue(there.wait(20))
+        self.assertEqual(got, [], "it waits: it is not refused, nor does it go out")
+        return thread, got
+
+    def test_no_call_goes_out_after_the_cost_was_read(self):
+        # A call that waits for room got it once the run was over, and stood in no row. It is refused as
+        # the run ends: the call it waits for can take two minutes more.
+        spend = judge.Spend(0.10)
+        held = spend.hold(0.08)
+        waiter, got = self.waiting(spend, 0.05)
+        self.assertEqual(spend.close(), 0.08)
+        waiter.join(5)
+        self.assertEqual(got, [None])
+        spend.settle(held, 0.01)
+        self.assertIsNone(spend.hold(0.05), "room for it now, and no run")
+
     def test_a_call_is_held_before_it_goes_out(self):
         spend = judge.Spend(0.12)
         a, b = spend.hold(0.05), spend.hold(0.05)
@@ -628,16 +661,20 @@ class SpendTest(unittest.TestCase):
     def test_a_call_that_does_not_fit_waits_for_the_calls_in_flight(self):
         spend = judge.Spend(0.10)
         a, b = spend.hold(0.05), spend.hold(0.05)
-        got = []
-        waiter = threading.Thread(target=lambda: got.append(spend.hold(0.05)), daemon=True)
-        waiter.start()
-        waiter.join(0.2)
-        self.assertTrue(waiter.is_alive(), "it waits, it is not refused")
+        waiter, got = self.waiting(spend, 0.05)
         self.assertFalse(spend.exhausted(), "contention is not an empty budget")
         spend.settle(a, 0.01)
         spend.settle(b, 0.01)
         waiter.join(5)
-        self.assertIsNotNone(got[0])
+        self.assertEqual(got, [round(0.05 * judge.NANO)])
+
+    def test_a_call_that_waits_goes_out_when_the_one_before_it_was_turned_away(self):
+        spend = judge.Spend(0.10)
+        held = spend.hold(0.08)
+        waiter, got = self.waiting(spend, 0.05)
+        spend.release(held)
+        waiter.join(5)
+        self.assertEqual(got, [round(0.05 * judge.NANO)])
 
     def test_settled_holds_leave_no_residue(self):
         # In floats 0.1 + 0.2 - 0.1 - 0.2 is not 0: a later full-cap hold would wait forever.
@@ -688,8 +725,54 @@ class SpendTest(unittest.TestCase):
                             {"id": "e/f"}]}
         self.assertEqual(judge.prices("a/b", listing), judge.Prices(1e-6, 4e-6, 0.0))
         for model in ("c/d", "e/f", "g/h"):
-            with self.assertRaises(judge.EvalError):
+            with self.assertRaisesRegex(judge.budget.BudgetError, "cannot be bounded"):
                 judge.prices(model, listing)
+
+    def listed(self, *overrides):
+        """The prices of a model whose entry in the list has these overrides, as OpenRouter has them."""
+        return judge.prices("a/b", {"data": [{"id": "a/b", "pricing": {
+            "prompt": "0.000001", "completion": "0.000002", "request": "0.001",
+            "overrides": list(overrides)}}]})
+
+    def test_a_model_that_costs_more_at_some_hours_is_bounded_at_the_dearest(self):
+        # deepseek-v4.1-flash-1214 costs twice as much on weekdays from 01:00 to 04:00 UTC: a bound at
+        # the base price lets a call pass its hold, and max_price then refuses the model at that hour.
+        price = self.listed(
+            {"utc_days": ["saturday", "sunday"], "prompt": "0.000001", "completion": "0.000002"},
+            {"utc_days": ["monday"], "utc_start": 100, "utc_end": 400, "prompt": "0.000002",
+             "completion": "0.000004"},
+            {"utc_start": 400, "utc_end": 600, "completion": "0.000005"})  # its prompt: the base price
+        self.assertAlmostEqual(price.bound(b"x" * 1000, 100), 0.001 + 0.002 + 0.0005)
+        self.assertEqual(price.max_price({}), {"prompt": 2.0, "completion": 5.0, "request": 0.001})
+
+    def test_the_price_of_a_long_prompt_counts_only_for_a_request_that_can_be_one(self):
+        price = self.listed({"min_prompt_tokens": 1000, "prompt": "0.000002", "completion": "0.000003"},
+                            {"min_prompt_tokens": 5000, "prompt": "0.000004", "completion": "0.000006"})
+        for size, prompt, completion in ((1000, 1e-6, 2e-6), (1001, 2e-6, 3e-6), (5001, 4e-6, 6e-6)):
+            with self.subTest(size):  # "strictly greater than this threshold", and a token is a byte or more
+                self.assertAlmostEqual(price.bound(b"x" * size, 100),
+                                       0.001 + size * prompt + 100 * completion)
+        self.assertEqual(price.max_price({"messages": []})["prompt"], 1.0)
+        self.assertEqual(price.max_price({"messages": "x" * 2000})["prompt"], 2.0)
+
+    def test_an_override_that_is_no_price_leaves_the_model_without_a_bound(self):
+        for override in ({"prompt": "-1"}, {"completion": "NaN"}, {"min_prompt_tokens": "many"}, "dear"):
+            with self.subTest(override), self.assertRaisesRegex(judge.budget.BudgetError,
+                                                                "cannot be bounded"):
+                self.listed(override)
+
+    def test_a_definite_refusal_costs_nothing_and_no_other_failure_does(self):
+        # Fourteen answers of 401 stood in the ledger as $1.94.
+        in_a_200 = sse_lines({"error": {"code": 502, "message": "upstream"}, "choices": []})
+        for how, free in (({"side_effect": urllib.error.URLError("down")}, True),
+                          ({"side_effect": TimeoutError()}, False), ({"return_value": in_a_200}, False)):
+            with self.subTest(how):
+                spend = judge.Spend(1.0)
+                with (mock.patch.object(judge.OPENER, "open", **how),
+                      contextlib.redirect_stderr(io.StringIO())):
+                    judge.openrouter_judge("m", "k", spend, PRICE)(judge.CASES[0], {"messages": []})
+                self.assertEqual((spend.spent == 0, spend.unknown), (free, 0 if free else 1))
+                self.assertEqual(spend.close() == 0, free, "what the ledger gets")
 
     def test_a_failed_judge_call_never_prints_the_key(self):
         key = "sk-or-" + "test" * 8  # built here: no key-shaped literal in the tree
@@ -700,6 +783,20 @@ class SpendTest(unittest.TestCase):
             self.assertEqual(answer(judge.CASES[0], {"messages": []}), b"")
         self.assertIn("judge call failed", err.getvalue())
         self.assertNotIn(key, err.getvalue())
+
+    def test_a_long_request_may_go_to_an_endpoint_at_the_price_of_long_ones(self):
+        price = self.listed({"min_prompt_tokens": 1000, "prompt": "0.000002", "completion": "0.000003"})
+        sent = []
+
+        def open_(request, timeout):
+            sent.append(json.loads(request.data)["provider"]["max_price"]["prompt"])
+            return sse_lines({"choices": [], "usage": {"cost": 0.001}})
+
+        with mock.patch.object(judge.OPENER, "open", open_):
+            for words in ("short", "long " * 300):
+                judge.openrouter_judge("m", "k", judge.Spend(1.0), price)(
+                    judge.CASES[0], {"messages": [{"role": "user", "content": words}]})
+        self.assertEqual(sent, [1.0, 2.0])
 
     def test_a_call_whose_bound_does_not_fit_does_not_go_out(self):
         spend = judge.Spend(0.01)  # max_tokens alone, at these prices, bounds it past $0.016
@@ -740,6 +837,20 @@ class SpendTest(unittest.TestCase):
             self.assertNotEqual(answer(judge.CASES[0], {"messages": []}), b"")
         self.assertAlmostEqual(spend.spent, 0.0123)
         self.assertFalse(spend.overrun())
+
+    def test_with_an_own_upstream_key_the_fee_alone_is_not_the_cost(self):
+        for details, unknown in (({"upstream_inference_cost": 0.01}, 0), ({}, 1)):
+            with self.subTest(details):
+                spend = judge.Spend(1.0)
+                reply = sse_lines({"choices": [], "usage": {"cost": 0.0005, "is_byok": True,
+                                                            "cost_details": details}})
+                with mock.patch.object(judge.OPENER, "open", return_value=reply):
+                    judge.openrouter_judge("m", "k", spend, PRICE)(judge.CASES[0], {"messages": []})
+                self.assertEqual(spend.unknown, unknown)
+                if unknown:  # the most it can have cost
+                    self.assertGreater(spend.spent, judge.MAX_TOKENS * PRICE.completion)
+                else:
+                    self.assertAlmostEqual(spend.spent, 0.0105)
 
     def test_a_redirect_never_carries_the_key(self):
         seen = {"source": [], "elsewhere": []}
@@ -1075,7 +1186,7 @@ class UsageTest(unittest.TestCase):
     def test_spend_past_the_cap_fails_a_run_whose_verdicts_are_right(self):
         fix = next(c for c in judge.CASES if c.name == "fix")
 
-        def run_all(lol, cases, answer, k, jobs, stop):
+        def run_all(lol, cases, answer, k, jobs, stop, save):
             answer(fix, {"messages": []})  # the last call: it costs more than was held
             return [judge.Result(fix, "met", [], False)]
 
@@ -1090,6 +1201,218 @@ class UsageTest(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn("passed the cap", err)
         self.assertIn("judged right 1/1", out.getvalue())
+
+    def budgeted(self, reply: dict, *argv, spent=0.0, in_flight=0.0, after=None):
+        """A paid run on the month's pool, with one judge call that gets `reply` and one of
+        `in_flight` dollars that outlives the suite: its exit code, what it printed, and the
+        ledger's rows of the run."""
+        fix = next(c for c in judge.CASES if c.name == "fix")
+
+        def run_all(lol, cases, answer, k, jobs, stop, save):
+            self.on_record = [r["usd"] for r in judge.budget.read()[2:]]
+            answer(fix, {"messages": []})
+            if in_flight:
+                stop.__self__.hold(in_flight)
+            if after:
+                raise after
+            return [judge.Result(fix, "met", [], False)]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ledger = Path(tmp) / "budget.jsonl"
+            ledger.write_text(
+                json.dumps({"t": "allocate", "pool": "month", "usd": 10, "per_run": 2}) + "\n"
+                + json.dumps({"t": "spend", "pool": "2027-01", "usd": spent, "run": "r1"}) + "\n")
+            out = io.StringIO()
+            with (mock.patch.object(judge.budget, "LEDGER", ledger),
+                  mock.patch.object(judge.budget, "month", lambda: "2027-01"),
+                  mock.patch.object(judge, "run_all", run_all),
+                  mock.patch.object(judge, "fetch_prices", return_value=PRICE),
+                  mock.patch.object(judge.OPENER, "open", return_value=sse_lines(reply)) as called,
+                  contextlib.redirect_stdout(out)):
+                argv = [a.replace("TMP", tmp) for a in argv]
+                try:
+                    code, err = self.run_main("--lol", "/bin/true", "--budget", "month", *argv,
+                                              env={"OPENROUTER_API_KEY": "k"})
+                except RuntimeError as e:
+                    code, err = None, str(e)
+            self.calls = called.call_count
+            return code, out.getvalue() + err, judge.budget.read(ledger)[2:]
+
+    def test_a_budgeted_run_is_capped_by_the_pool_and_records_its_spend(self):
+        reply = {"choices": [], "usage": {"cost": 0.001}}
+        code, said, rows = self.budgeted(reply, "--max-cost", "5", "--out", "TMP/r.jsonl")
+        self.assertEqual(code, 0, said)
+        self.assertIn("cost $0.0010 of $2.00", said)
+        self.assertEqual([(r["pool"], r["usd"], r["run"], r.get("note")) for r in rows],
+                         [("2027-01", 0.001, "r.jsonl", None)])
+
+    def test_a_call_of_unknown_cost_is_recorded_at_the_most_it_can_have_cost(self):
+        code, said, rows = self.budgeted({"choices": []}, "--out", "TMP/r.jsonl")
+        self.assertEqual(code, 0, said)
+        self.assertGreater(rows[0]["usd"], 0)
+        self.assertIn("at most", rows[0]["note"])
+
+    def test_a_call_still_in_flight_is_recorded_at_the_most_it_can_cost(self):
+        # The provider's threads are not waited for: lol was killed, and its judge still answers.
+        _, _, rows = self.budgeted({"choices": [], "usage": {"cost": 0.001}}, "--out", "TMP/r.jsonl",
+                                   in_flight=0.5)
+        self.assertEqual(rows[0]["usd"], 0.501)
+        self.assertIn("at most", rows[0]["note"])
+
+    def test_a_run_that_raises_still_records_what_it_spent(self):
+        _, said, rows = self.budgeted({"choices": [], "usage": {"cost": 0.001}}, "--out", "TMP/r.jsonl",
+                                      after=RuntimeError("the suite broke"))
+        self.assertIn("the suite broke", said)
+        self.assertEqual([r["usd"] for r in rows], [0.001])
+
+    def test_the_row_stands_with_null_before_the_first_call(self):
+        # A run that is killed outright leaves it so, and the month refuses the next one.
+        self.budgeted({"choices": [], "usage": {"cost": 0.001}}, "--out", "TMP/r.jsonl")
+        self.assertEqual(self.on_record, [None])
+
+    def two_cases(self, out: Path, run_case, replies, price=PRICE, cap="1"):
+        """A paid run of two cases onto `out`, one after the other: its exit code, what it said and the
+        verdicts that stand in `out`."""
+        with (mock.patch.object(judge, "run_case", run_case),
+              mock.patch.object(judge, "fetch_prices", return_value=price),
+              mock.patch.object(judge.OPENER, "open", side_effect=replies)):
+            code, said = self.run_main("--lol", "/bin/true", "--max-cost", cap, "--cases", "fix", "--k", "2",
+                                       "--jobs", "1", "--out", str(out), env={"OPENROUTER_API_KEY": "k"})
+        return code, said, [json.loads(row)["verdict"] for row in out.read_text().splitlines()]
+
+    @staticmethod
+    def one_case(lol, case, slot, provider, *_):
+        """What a case comes to, by its judge's call alone."""
+        answered = provider._judge(case, {"messages": []})
+        return judge.Result(case, "met" if answered else None, [], False)
+
+    def stopped(self, lol, case, slot, *rest):
+        """The same, in a run that ends with an error in its second case."""
+        if slot == "fix-1":
+            raise RuntimeError("the suite broke")
+        return self.one_case(lol, case, slot, *rest)
+
+    def test_verdicts_are_saved_as_they_come(self):
+        # They were written at the end: a run that was stopped had paid for verdicts nobody has.
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "r.jsonl"
+            with self.assertRaisesRegex(RuntimeError, "the suite broke"):
+                self.two_cases(out, self.stopped, [sse_lines({"choices": [], "usage": {"cost": 0.001}})])
+            self.assertEqual([json.loads(l)["verdict"] for l in out.read_text().splitlines()], ["met"])
+
+    def test_verdicts_never_go_into_a_result_that_is_there(self):
+        # A row does not say which run it is of: two runs in one file read like one of twice the size.
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "r.jsonl"
+            out.write_text('{"case": "of last month"}\n')
+            code, said, rows = self.budgeted({"choices": []}, "--out", str(out))
+            self.assertEqual((code, self.calls, rows), (64, 0, []), said)
+            self.assertIn("never written over", said)
+            self.assertEqual(out.read_text(), '{"case": "of last month"}\n')
+
+    def test_a_run_nobody_answered_can_be_started_again(self):
+        # A refused key gave a file of "no verdict" rows: with the key mended, the suite said that a
+        # result is there. Beside a call that went through they are results like the others.
+        down, free = urllib.error.URLError("down"), judge.Prices(0, 0, 0)
+        for price, cost in ((PRICE, 0.001), (free, 0)):  # what a free model says cost nothing, too
+            with self.subTest(price), tempfile.TemporaryDirectory() as tmp:
+                out = Path(tmp) / "r.jsonl"
+                self.assertEqual(self.two_cases(out, self.one_case, [down, down], price)[2], [])
+                with self.assertRaises(RuntimeError):
+                    self.two_cases(out, self.stopped, [down], price)
+                self.assertEqual(out.read_bytes(), b"")
+                if price is PRICE:
+                    self.assertEqual(self.two_cases(out, self.one_case, [], cap="0.001")[2], [], "no call fits")
+                paid = sse_lines({"choices": [], "usage": {"cost": cost}})
+                self.assertEqual(self.two_cases(out, self.one_case, [down, paid], price)[2], [None, "met"])
+                code, said, verdicts = self.two_cases(out, self.one_case, [], price)
+                self.assertEqual((code, verdicts), (64, [None, "met"]))
+                self.assertIn("never written over", said)
+
+    def test_a_run_that_ends_with_a_call_out_keeps_its_rows(self):
+        # lol's time was up, and the judge still answers: the ledger counts that call.
+        for price in (PRICE, judge.Prices(0, 0, 0)):
+            sent, over, calls = threading.Event(), threading.Event(), []
+
+            def reply(*_, **__):
+                sent.set()
+                over.wait(20)
+                return sse_lines({"choices": [], "usage": {"cost": 0}})
+
+            def run_case(lol, case, slot, provider, *_):
+                if not calls:
+                    calls.append(threading.Thread(target=provider._judge, args=(case, {"messages": []}),
+                                                  daemon=True))
+                    calls[0].start()
+                    self.assertTrue(sent.wait(20))
+                return judge.Result(case, None, ["no verdict"], False)
+
+            with self.subTest(price), tempfile.TemporaryDirectory() as tmp:
+                try:
+                    verdicts = self.two_cases(Path(tmp) / "r.jsonl", run_case, reply, price)[2]
+                finally:
+                    over.set()
+                    calls[0].join(20)
+                self.assertEqual(verdicts, [None, None])
+
+    def test_a_key_no_request_can_carry_is_refused_before_the_run(self):
+        # Each call was booked at the most it can cost, and none had connected.
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(judge, "run_all") as run:
+            out = Path(tmp) / "r.jsonl"
+            code, said = self.run_main("--lol", "/bin/true", "--max-cost", "1", "--out", str(out),
+                                       env={"OPENROUTER_API_KEY": "sk-x\r"})
+            self.assertEqual((code, out.exists()), (64, False))
+        run.assert_not_called()
+        self.assertIn("OPENROUTER_API_KEY", said)
+        self.assertNotIn("sk-x", said)
+
+    def test_no_case_begins_when_no_call_can_go_out_any_more(self):
+        # The real run_case, for the second case: the first one's call has cost all there was.
+        real = judge.run_case
+
+        def run_case(lol, case, slot, *rest):
+            return self.one_case(lol, case, slot, *rest) if slot == "fix-0" else real(lol, case, slot, *rest)
+
+        with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(io.StringIO()) as said:
+            out = Path(tmp) / "r.jsonl"
+            self.two_cases(out, run_case, [sse_lines({"choices": [], "usage": {"cost": 1.0}})])
+            self.assertEqual([json.loads(row)["skipped"] for row in out.read_text().splitlines()], [False, True])
+        self.assertIn("1 run(s) not started", said.getvalue())
+
+    def test_no_call_goes_out_once_the_run_is_over(self):
+        # The provider's threads outlive it: a call then would be paid for, and its row is gone.
+        late = []
+
+        def run_case(lol, case, slot, provider, *_):
+            late.append(lambda: provider._judge(case, {"messages": []}))
+            return judge.Result(case, None, ["no verdict"], False)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertEqual(self.two_cases(Path(tmp) / "r.jsonl", run_case, [])[2], [])
+        with mock.patch.object(judge.OPENER, "open") as opened:
+            self.assertEqual(late[0](), b"")
+        opened.assert_not_called()
+
+    def test_a_result_nobody_can_write_stops_the_run_before_it_pays(self):
+        code, said, rows = self.budgeted({"choices": []}, "--out", "TMP/no/such/dir/r.jsonl")
+        self.assertEqual((code, self.calls, rows), (64, 0, []))
+        self.assertIn("cannot be written", said)
+
+    def test_the_ledger_is_no_result_file(self):
+        code, said, rows = self.budgeted({"choices": []}, "--out", "TMP/budget.jsonl")
+        self.assertEqual((code, self.calls, rows), (64, 0, []))
+        self.assertIn("is an eval budget ledger", said)
+        self.assertNotIn("may spend", said)
+
+    def test_a_spent_month_refuses_before_any_call(self):
+        code, said, rows = self.budgeted({"choices": []}, "--out", "TMP/r.jsonl", spent=10.0)
+        self.assertEqual((code, self.calls, rows), (64, 0, []))
+        self.assertIn("is spent", said)
+
+    def test_a_budgeted_run_names_the_file_that_proves_its_spend(self):
+        code, said, rows = self.budgeted({"choices": []})
+        self.assertEqual((code, self.calls, rows), (64, 0, []))
+        self.assertIn("--out", said)
 
     def test_a_red_dry_run_names_the_case_and_why(self):
         # Seen: red in CI, and no line of the log said which case.

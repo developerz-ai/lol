@@ -1,7 +1,7 @@
 #include "lol/update/replace.hpp"
 #include "lol/update/self_update.hpp"
 
-#include "support/platform.hpp"
+#include "support/children.hpp"
 #include "support/update_fakes.hpp"
 #include <fcntl.h>
 #include <sys/file.h>

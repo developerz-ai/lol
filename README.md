@@ -79,15 +79,15 @@ Each opens your browser and shows a code. Sign in, compare the code, approve. Th
 No router yet? [Set one up](https://github.com/developerz-ai/multi-ai-router#-quick-start), it is open source. More on [two routers side by side](docs/guide/providers.md#two-orgs-two-routers), and on [other providers](docs/guide/providers.md).
 
 ## Measured
-By `bench/run.sh` on the v1.16.0 release binary, on a GitHub runner, 2026-12-30 ([the run](https://github.com/developerz-ai/lol/actions/runs/52683400885), [every release](https://developerz-ai.github.io/lol/measured.html)).
+By `bench/run.sh` on the v1.16.1 release binary, on a GitHub runner, 2026-12-30 ([the run](https://github.com/developerz-ai/lol/actions/runs/52748051293), [every release](https://developerz-ai.github.io/lol/measured.html)). GitHub picks the processor, and this one (EPYC 7763) is the slowest of those we noted: this release's first token is over its budget on it, as [the limits](docs/idea/00-thesis.md#limits) say.
 
 | | measured | budget |
 |---|---|---|
-| `lol -v`, from start to exit | 0.7 ms | 3 ms |
+| `lol -v`, from start to exit | 1.0 ms | 3 ms |
 | memory, waiting for you | 12.8 MiB | 25 MiB |
-| memory, six agents streaming, with the programs lol starts | 21.7 MiB | 40 MiB |
+| memory, six agents streaming, with the programs lol starts | 19.9 MiB | 40 MiB |
 | the one file to install | 16.6 MiB | 17 MiB |
-| first token, from a local test server | 7.7 ms | 10 ms |
+| first token, from a local test server | 10.4 ms | 10 ms, missed |
 
 Beside Claude Code and Codex, by [`bench/beside.py`](bench/beside.py): the middle of 10 rounds on one machine (EPYC 7282, 16 cores, Linux), 2026-12-28. Each program has an empty home and gets its answers from a local test server; its first start there is left out, and Codex runs without its background server.
 

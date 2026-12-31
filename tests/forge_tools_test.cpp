@@ -9,6 +9,8 @@
 #include "lol/tools/forge/review_text.hpp"
 #include "lol/tools/forge/threads.hpp"
 
+#include "support/der_key.hpp"
+#include "support/fake_key.hpp"
 #include "support/process_state.hpp"
 #include "support/tools_fakes.hpp"
 #include "support/tools_forge_fakes.hpp"
@@ -1535,6 +1537,82 @@ TEST_CASE("digest_log keeps error windows once, then the tail", "[tools][forge]"
     CHECK(forge::digest_log("a\nerror x\nb\nc\nd\ne\nf\nerror y\n", 1, 2) ==
           "error lines:\na\nerror x\nb\nlast 2 lines:\nf\nerror y");
     CHECK(has(forge::digest_log("all good\nfine\n"), "(none matched"));
+}
+
+TEST_CASE("digest_log shows no line of a key that goes over several", "[tools][forge][cut]") {
+    // Failure first: lines were picked and cut from the log as it was, and nobody knew what they
+    // were of: where the header was left out, and where the log ended inside the key.
+    const auto key = lol::test::der_keys(lol::test::der_seeds().back()).front();
+    const auto stamped = [](std::string_view line) {
+        return std::format("2026-12-14T10:00:00.1234567Z {}\r\n", line);
+    };
+    std::string narrow = stamped(key.begin());
+    std::string wide = stamped(key.begin());
+    for (std::size_t at = 0; at < key.letters.size(); at += 8) {
+        narrow += stamped("\"" + key.letters.substr(at, 8) + "\" // error: no");
+    }
+    for (int i = 0; i < 4; ++i) {
+        wide += stamped(lol::test::pem_letters(64));
+    }
+    const auto steps = [&stamped](int n) {
+        std::string out;
+        for (int i = 0; i < n; ++i) {
+            out += stamped(std::format("step output {}", i));
+        }
+        return out;
+    };
+    for (const auto& log : {
+             steps(20) + narrow + stamped(key.end()) + stamped("error: a real one") + steps(40),
+             steps(20) + stamped("error: a real one") + narrow + stamped(key.end()) + steps(12),
+             steps(20) + stamped("error: a real one") + steps(20) + wide,
+         }) {
+        const auto digest = forge::digest_log(log, 5, 15);
+        CAPTURE(digest);
+        CHECK(has(digest, "error: a real one"));
+        CHECK(has(digest, "step output "));
+        CHECK_FALSE(has(digest, "error: no"));
+        CHECK_FALSE(has(digest, key.letters.substr(8, 8)));
+        CHECK_FALSE(has(digest, lol::test::pem_letters(64)));
+        CHECK(has(digest, lol::config::kRedacted));
+    }
+}
+
+TEST_CASE("digest_log shows a failure that stands alone where a private key's body would",
+          "[tools][forge][cut]") {
+    // Failure first: with an END line behind it the word was taken for the key's last line.
+    const std::string end = "-----END PRIVATE"
+                            " KEY-----";
+    const auto digest = [&](std::string_view body) {
+        return forge::digest_log(
+            std::format(
+                "ok\n{}\n{}{}\n{}", lol::test::kPemBegin, body, end, lol::test::plain_lines(4000)),
+            0,
+            2);
+    };
+    CHECK(has(digest("FAIL\n"), "\nFAIL\n"));
+    CHECK(has(digest("ok\nFAIL\n"), "\nFAIL\n"));
+    for (const std::string_view none : {"ok\n", ""}) {
+        CHECK(has(digest(none), "(none matched"));
+    }
+}
+
+TEST_CASE("digest_log loses no failure to a private key's header that is only named",
+          "[tools][forge][cut]") {
+    // Failure first: from there to the last name of a test, as mixed as a key, all was one mark.
+    const auto tests = forge::digest_log("ok\n" + lol::test::log_of_pem_tests());
+    CAPTURE(tests);
+    for (const auto line : lol::test::kPemFailures) {
+        CHECK(has(tests, line));
+    }
+    CHECK(has(tests, "pkcs8_test.go:41: got \"\", want a block that starts with "));
+    CHECK(has(tests, "last 11 lines:")); // each is there
+    const auto log = lol::test::log_of_requests(900);
+    const auto requests = forge::digest_log(log);
+    CHECK_FALSE(has(requests, "(none matched"));
+    const auto tail = requests.substr(requests.find("last 100 lines:\n") + 16);
+    CHECK(log.ends_with("\n" + tail + "\n"));
+    CHECK(std::ranges::count(tail, '\n') == 99);
+    CHECK(has(requests, "req=Aq1700Zk7PdWm3XtLb9 error: timeout talking to db\n"));
 }
 
 TEST_CASE("pr logs digests every failed job of the PR and saves the full log", "[tools][forge]") {

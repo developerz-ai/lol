@@ -8,6 +8,7 @@
 #include "lol/tools/builtin.hpp"
 #include "lol/tools/executor.hpp"
 #include "lol/tools/fs.hpp"
+#include "lol/tools/keys.hpp"
 #include "lol/tools/near.hpp"
 #include "lol/tools/process.hpp"
 #include "lol/tools/services.hpp"
@@ -295,7 +296,7 @@ bool append_line(std::string& out,
                  std::int64_t n,
                  std::string_view head,
                  std::size_t full) {
-    const bool whole = full <= kMaxLineChars;
+    const bool whole = full <= kMaxLineChars && head.size() >= full;
     const auto text =
         whole ? head.substr(0, full)
               : config::first_bytes(head, kMaxLineChars, page.known, /*more=*/head.size() < full);
@@ -307,6 +308,64 @@ bool append_line(std::string& out,
     }
     out.append(number).append(text).append(end);
     return true;
+}
+
+// More than a line shows, as its cut looks at what is behind it.
+constexpr std::size_t kLineHead = kMaxLineChars + 4;
+
+// How much of a text a page shows at most, or a line of it.
+std::size_t shown_at_most(Page page, std::int64_t limit) {
+    const auto lines = static_cast<std::size_t>(limit);
+    return std::max(lines < page.bytes / kMaxLineChars ? lines * kMaxLineChars : page.bytes,
+                    kLineHead);
+}
+
+struct LineText {
+    std::string text;
+    std::size_t full = 0;
+    bool marked = false; // with a mark for a key that goes over a line break
+};
+
+// The start of the line at `at`, of `full` bytes, with a mark for each key that goes over a line
+// break, or for the part of it that is there: nobody knows it any more behind the numbers of its
+// lines, nor by a part, where a page starts or ends in it. A key within the line stays, as whoever
+// scrubs the page later knows that one, but for one that goes on behind `head`: the line ends in
+// front of it. nullopt: the line has neither.
+std::expected<std::optional<LineText>, std::string>
+without_part_of_key(Keys& keys, std::uint64_t at, std::string_view head, std::size_t full) {
+    head = head.substr(0, std::min(full, kLineHead));
+    std::string text;
+    std::size_t done = 0; // of `head`
+    bool marked = false;
+    for (auto from = at;;) {
+        const auto next = keys.next(from, at + head.size());
+        if (!next) {
+            return std::unexpected(next.error());
+        }
+        const auto& key = *next;
+        if (!key) {
+            if (!marked) {
+                return std::nullopt;
+            }
+            text.append(head.substr(done));
+            done = head.size();
+            break;
+        }
+        from = key->end;
+        const std::size_t begin = std::max(key->begin, at) - at;
+        const std::size_t end = std::min<std::uint64_t>(key->end - at, head.size());
+        if (key->broken) {
+            text.append(head.substr(done, begin - done)).append(config::kRedacted);
+            done = end;
+            marked = true;
+        } else if (key->end > at + head.size()) {
+            text.append(head.substr(done, begin - done));
+            done = begin;
+            break;
+        }
+    }
+    const auto now = full - done + text.size();
+    return LineText{.text = std::move(text), .full = now, .marked = marked};
 }
 
 class Pager {
@@ -332,6 +391,21 @@ public:
         return true;
     }
 
+    // The line at `at` of a text with these keys. false as above.
+    std::expected<bool, std::string>
+    add(std::int64_t n, Keys& keys, std::uint64_t at, std::string_view head, std::size_t full) {
+        const auto line = without_part_of_key(keys, at, head, full);
+        if (!line) {
+            return std::unexpected(line.error());
+        }
+        if (!*line) {
+            return add(n, head, full);
+        }
+        const bool added = add(n, (*line)->text, (*line)->full);
+        lacks_key_ = lacks_key_ || (added && (*line)->marked);
+        return added;
+    }
+
     // `total`: how many lines `of` has (for a list: its entries, named by `what`).
     [[nodiscard]] std::string finish(std::uint64_t total,
                                      std::string_view of = "the file",
@@ -341,6 +415,14 @@ public:
                        ? std::string("(empty file)")
                        : std::format(
                              "(offset {} is past the end: {} has {} {})", offset_, of, total, what);
+        }
+        if (lacks_key_) {
+            // `call_`: of a diff, whose lines are changed by no tool.
+            out_ += std::format("[{}: a key over several lines, which {}]\n",
+                                config::kRedacted,
+                                call_.empty() ? "the file has as it is; change the other lines "
+                                                "with edit, a write is refused"
+                                              : "is left out here");
         }
         if (next_ != 0) {
             out_ += std::format("… more lines follow; continue with offset={}", next_);
@@ -361,6 +443,7 @@ private:
     std::string out_;
     std::int64_t shown_ = 0;
     std::int64_t next_ = 0; // first line not shown, 0 = all shown
+    bool lacks_key_ = false;
 };
 
 std::string_view without_bom(std::string_view text) {
@@ -384,6 +467,7 @@ std::string numbered(std::string_view text, std::int64_t offset, std::int64_t li
         offset = first_line_of(offset, breaks + (text.empty() || text.ends_with('\n') ? 0 : 1));
     }
     Pager pager(offset, limit, page);
+    Keys keys(text, page.known, shown_at_most(page, limit));
     std::uint64_t line = 0;
     std::size_t pos = 0;
     while (pos < text.size()) {
@@ -395,7 +479,8 @@ std::string numbered(std::string_view text, std::int64_t offset, std::int64_t li
             if (content.ends_with('\r')) {
                 content.remove_suffix(1);
             }
-            if (!pager.add(static_cast<std::int64_t>(line), content, content.size())) {
+            const auto number = static_cast<std::int64_t>(line);
+            if (!pager.add(number, keys, pos, content, content.size()).value_or(false)) {
                 break;
             }
         }
@@ -405,7 +490,8 @@ std::string numbered(std::string_view text, std::int64_t offset, std::int64_t li
 }
 
 // The same over a mapped file: a jump to the line's checkpoint in its index, then at most
-// LineIndex::kStride lines scanned to reach it, and only the shown lines' heads copied.
+// LineIndex::kStride lines scanned to reach it, and only the shown lines' heads copied, and once
+// what is searched for keys around them.
 std::expected<std::string, std::string> numbered(const MappedFile& file,
                                                  const LineIndex& index,
                                                  std::int64_t offset,
@@ -418,6 +504,7 @@ std::expected<std::string, std::string> numbered(const MappedFile& file,
     if (want > index.lines) {
         return std::move(pager).finish(index.lines);
     }
+    Keys keys(file, page.known, shown_at_most(page, limit));
     const auto k =
         std::min<std::uint64_t>((want - 1) / LineIndex::kStride, index.starts.size() - 1);
     std::uint64_t pos = index.starts[k];
@@ -437,7 +524,7 @@ std::expected<std::string, std::string> numbered(const MappedFile& file,
         pos = *end + 1;
     }
     // Each line's head lands here: a page copies no line onto the heap.
-    std::array<char, kMaxLineChars + 4> line_buf{};
+    std::array<char, kLineHead> line_buf{};
     for (; line <= index.lines; ++line) {
         auto end = end_of(pos);
         if (!end) {
@@ -449,9 +536,11 @@ std::expected<std::string, std::string> numbered(const MappedFile& file,
             return std::unexpected(head.error());
         }
         std::string_view text(line_buf.data(), std::min<std::size_t>(*head, full));
+        auto start = pos;
         if (line == 1 && text.starts_with("\xEF\xBB\xBF")) {
             text.remove_prefix(3);
             full -= 3;
+            start += 3;
         }
         if (full > 0) {
             // The line's last byte: in the head when the line is short, else one more byte.
@@ -469,7 +558,11 @@ std::expected<std::string, std::string> numbered(const MappedFile& file,
                 --full;
             }
         }
-        if (!pager.add(static_cast<std::int64_t>(line), text, full)) {
+        const auto added = pager.add(static_cast<std::int64_t>(line), keys, start, text, full);
+        if (!added) {
+            return std::unexpected(added.error());
+        }
+        if (!*added) {
             break;
         }
         pos = *end + 1;

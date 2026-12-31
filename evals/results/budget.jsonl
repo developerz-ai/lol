@@ -2,3 +2,18 @@
 {"t": "allocate", "pool": "12-ab", "usd": 5, "plan": "2026/12/18/101", "at": "2026-12-18", "note": "slice 12 A/B: early.py plus the lazy tasks"}
 {"t": "allocate", "pool": "m7", "usd": 20, "plan": "2026/12/18/101", "at": "2026-12-18", "note": "M7: lol against Claude Code on evals/m7.txt"}
 {"t": "allocate", "pool": "big", "usd": 10, "plan": "2026/12/18/101", "at": "2026-12-18", "note": "the big-task track: lol only on 41-43"}
+{"t": "allocate", "pool": "month", "usd": 10, "per_run": 2, "plan": ".dz/schedules/evals-dry.md", "at": "2026-12-30", "note": "each calendar month anew, for the runs no plan set money aside for; their spends stand under the month, YYYY-MM"}
+{"t": "spend", "pool": "2026-12", "usd": 0.042707, "run": "evals/results/2026-12-15-tool-selection-glm-5.3.jsonl", "at": "2026-12-15"}
+{"t": "spend", "pool": "2026-12", "usd": 2.34, "run": "evals/results/2026-12-16-lol-live-glm-5.1.jsonl", "at": "2026-12-16", "note": "by its .md: lol's own ledger; the key was charged $2.33"}
+{"t": "spend", "pool": "2026-12", "usd": 0.065415, "run": "evals/results/2026-12-16-tool-selection-glm-5.3.jsonl", "at": "2026-12-16"}
+{"t": "spend", "pool": "2026-12", "usd": 1.292661, "run": "evals/results/2026-12-17-batch-ab.jsonl", "at": "2026-12-17", "note": "at most, by its .md: $1.1627 in these rows, $0.04 in a pilot, at most $0.09 in three tries killed mid-run"}
+{"t": "spend", "pool": "2026-12", "usd": 0.44764, "run": "evals/results/2026-12-17-early-deepseek-v4.1-flash.jsonl", "at": "2026-12-17"}
+{"t": "spend", "pool": "2026-12", "usd": 2.34408, "run": "evals/results/2026-12-17-early-glm-5.1.jsonl", "at": "2026-12-17"}
+{"t": "spend", "pool": "2026-12", "usd": null, "run": "evals/results/2026-12-17-early-grades.jsonl", "id": "graders-early", "at": "2026-12-17", "note": "the agents that graded the early tries, by 2026-12-17-early-readiness.md: nobody measured them"}
+{"t": "spend", "pool": "2026-12", "usd": 2.68211, "run": "evals/results/2026-12-17-prompts-old-new-glm-5.1.jsonl", "at": "2026-12-17", "note": "about: the $2.73 its .md gives in total, less the $0.0479 of the tool selection in it, which has its own row"}
+{"t": "spend", "pool": "2026-12", "usd": null, "run": "evals/results/2026-12-17-prompts-old-new-glm-5.1.jsonl", "id": "graders-prompts", "at": "2026-12-17", "note": "the agent that graded the transcripts, by its .md: nobody measured it"}
+{"t": "spend", "pool": "2026-12", "usd": 0.04789, "run": "evals/results/2026-12-17-tool-selection-prompts-glm-5.3.jsonl", "at": "2026-12-17"}
+{"t": "spend", "pool": "2026-12", "usd": 3.8, "run": "evals/results/2026-12-23-judge-gpt-6-luna.jsonl", "at": "2026-12-23", "note": "about, by its .md, trials included"}
+{"t": "spend", "pool": "2026-12", "usd": 3.26, "run": "evals/results/2026-12-23-judge-v1.4-gpt-6-luna.jsonl", "at": "2026-12-23", "note": "by its .md, trials included"}
+{"t": "spend", "pool": "2026-12", "usd": 2.87, "run": "evals/results/2026-12-25-judge-v1.11-gpt-6-luna.jsonl", "at": "2026-12-26", "note": "at most, by its .md, 25 and 26 December: calls of unknown cost and a run that was stopped are counted at their cap"}
+{"t": "spend", "pool": "2026-12", "usd": 0.67437, "run": "evals/results/2026-12-26-v1.10-v1.11-gpt-6-luna.jsonl", "at": "2026-12-26"}

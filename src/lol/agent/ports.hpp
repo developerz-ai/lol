@@ -91,6 +91,12 @@ public:
     virtual void give_up(std::string_view /*ref*/, std::string_view /*why*/) {}
 };
 
+// Who stood in when a role's list went on (failover.hpp): the model that failed, the one asked
+// next, and why. Here, as the judge and the compactor pass one on and need nothing else of that
+// header.
+using OnSwitch =
+    std::function<void(std::string_view from, std::string_view to, const provider::Error& why)>;
+
 // An already-computed value as an awaitable: a synchronous body behind a coroutine interface,
 // without a capturing coroutine lambda (whose state would live in a closure the frame does not
 // own).

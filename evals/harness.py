@@ -8,7 +8,8 @@ Usage (through evals/run.sh):
                                 [--forge-owner OWNER] [--out FILE]
   evals/run.sh run --dry-run [--tasks a,b|@file]
   evals/run.sh report <results.jsonl>... [--out FILE]
-  evals/run.sh budget                       what each eval pool has left (evals/budget.py)
+  evals/run.sh budget                       this month's cost and what each eval pool has left
+                                            (evals/budget.py)
 
 A task (evals/tasks/<id>/task.json) names a public repo by URL and two commits: `base`, the
 state the agent starts from, and `gold`, the upstream commit that did the work. The runner
@@ -65,14 +66,21 @@ must pass and `null` (no change) must fail. That proves the clone, the hidden-fi
 the checker discriminate before anyone spends a token.
 
 Spend: --max-cost is a hard cap across the whole run. Each attempt gets the remaining budget
-(lol --max-cost, claude --max-budget-usd); the runner stops before an attempt when the cap is
-spent, reconciles after every attempt (the last included), and stops when the spend is unknown.
+(lol --max-cost, claude --max-budget-usd), and the agent stops after the call that reaches it, so a
+run can end the cost of such a call above its cap; the runner stops before an attempt when the cap is
+spent, reconciles after every attempt (the last included), and stops when the spend is unknown. The
+task it stops in has its row, a failure: it was paid for.
 lol's `usage` events leave out its judge and compactor (contracts § 6), so their sum, the cost in
 the report, is a lower bound, and Claude Code prices a non-Anthropic model by guesswork: a capped
 run needs --billing openrouter, which reads the paying key instead, and stops when that reading
-fails. A crashed or timed-out attempt is still charged. --budget POOL takes the cap from the eval
-budget ledger (evals/results/budget.jsonl): what the pool has left, or --max-cost when lower; a
-spent pool refuses the run, and the run's measured spend is appended to the ledger at its end.
+fails. A crashed or timed-out attempt is still charged. At its timeout lol is asked to end first
+(SIGTERM): it then writes down what it thinks the call it had out has cost.
+
+--budget POOL takes the cap from the eval budget ledger (evals/results/budget.jsonl): what the pool
+has left, or --max-cost when lower; a spent pool refuses the run. The run's own row stands there
+before its first attempt, not measured, and gets the cost at the end; it stays unmeasured when an
+agent was killed in a call whose cost never came. `--budget month` is this month's pool, for a run
+no plan set money aside for (evals/budget.py).
 
 Isolation: setup and checker commands get an allowlisted environment, no credentials (they run
 upstream and agent-written code). Each run works in its own dir outside this repo, with a
@@ -89,6 +97,7 @@ import contextlib
 import dataclasses
 import datetime as dt
 import hashlib
+import http.client
 import importlib.util
 import json
 import math
@@ -408,6 +417,21 @@ def kill_tree(leader: int) -> None:
             pass  # exited meanwhile
 
 
+GRACE_S = 10.0  # for lol to end when asked to: some 2 s when a command of its own ignores it
+
+
+def ask_to_end(leader: int) -> None:
+    """SIGTERM to an agent, and up to GRACE_S for it to end. lol takes it like Esc: it writes the call
+    it had out into its ledger, at its own estimate, and exits; one that is killed leaves that call
+    in no ledger. What is left then is for kill_tree, and as there the leader stays unreaped."""
+    with contextlib.suppress(ProcessLookupError):
+        os.kill(leader, signal.SIGTERM)
+    deadline = time.monotonic() + GRACE_S
+    while (time.monotonic() < deadline
+           and os.waitid(os.P_PID, leader, os.WEXITED | os.WNOWAIT | os.WNOHANG) is None):
+        time.sleep(0.02)
+
+
 def tree_rss_kib(sid: int) -> int:
     """Resident memory of every process in session `sid`, summed (VmRSS of /proc/<pid>/status)."""
     total = 0
@@ -430,11 +454,12 @@ RSS_EVERY_S = 1.0  # how often a sampled command's tree is measured, as bin/soak
 class Ran:
     """A finished command. stdout is a file (bounded memory however much it printed)."""
 
-    returncode: int | None  # None: killed at the timeout or the output limit
+    returncode: int | None  # None: ended at the timeout or the output limit
     stdout: "tempfile._TemporaryFileWrapper"
     err_tail: str
     over_limit: bool = False
     peak_rss_kib: int = 0  # with sample_rss: the largest summed RSS of its process tree
+    killed: bool = False  # by a signal, whoever sent it
 
     def __enter__(self) -> "Ran":
         return self
@@ -466,12 +491,13 @@ class Ran:
             yield raw.decode(errors="replace")
 
 
-def run_cmd(cmd, cwd: Path, env=None, timeout: float | None = None, sample_rss: bool = False) -> Ran:
+def run_cmd(cmd, cwd: Path, env=None, timeout: float | None = None, sample_rss: bool = False,
+            ask: bool = False) -> Ran:
     """Runs a command (list, or str through bash) in a new session with stdout and stderr in
     temp files: no pipe a stray grandchild can hold open, no output held in memory, at most
     MAX_SPOOL bytes on disk. The leader is waited for without being reaped, the tree is killed,
     and only then is the leader reaped. With sample_rss, the tree's memory is measured every
-    RSS_EVERY_S while it runs."""
+    RSS_EVERY_S while it runs. With `ask`, it is asked to end at its timeout before it is killed."""
     out = tempfile.TemporaryFile()
     with tempfile.TemporaryFile() as err:
         try:
@@ -503,6 +529,8 @@ def run_cmd(cmd, cwd: Path, env=None, timeout: float | None = None, sample_rss: 
                     over = True
                     break
                 if deadline is not None and time.monotonic() >= deadline:
+                    if ask:
+                        ask_to_end(proc.pid)
                     break
                 time.sleep(0.02)
         finally:
@@ -512,7 +540,8 @@ def run_cmd(cmd, cwd: Path, env=None, timeout: float | None = None, sample_rss: 
         over = over or os.fstat(out.fileno()).st_size + os.fstat(err.fileno()).st_size > MAX_SPOOL
         err.seek(0, os.SEEK_END)
         err.seek(max(0, err.tell() - TAIL))
-        return Ran(code if finished else None, out, err.read().decode(errors="replace"), over, peak)
+        return Ran(code if finished else None, out, err.read().decode(errors="replace"), over, peak,
+                   killed=code < 0)
 
 
 def sh(cmd, cwd: Path, env=None, timeout: float | None = None) -> str:
@@ -1062,6 +1091,7 @@ class Attempt:
     calls: CallStats | None = None  # None: the agent does not report its calls
     progress: Progress | None = None  # None: the agent does not report its rounds
     peak_rss_kib: int = 0
+    cut: bool = False  # killed, maybe in the middle of a call
     # Whether it stopped to ask as the task says, and why not; None: a built-in agent.
     asked: tuple[bool, str] | None = None
 
@@ -1204,7 +1234,7 @@ class Agent:
         raise NotImplementedError
 
 
-PROVIDER_KEY = "OPENROUTER_API_KEY"  # the one credential an agent gets
+PROVIDER_KEY = budget.KEY  # the one credential an agent gets
 OPENROUTER_ANTHROPIC = "https://openrouter.ai/api"  # OpenRouter's Anthropic-compatible endpoint
 EVAL_IDENTITY = ("eval", "eval@example.com")
 # The checkers' allowlist, less what would point the agent back at the operator's own config.
@@ -1250,9 +1280,11 @@ class LolAgent(Agent):
         if budget is not None:
             cmd += ["--max-cost", f"{budget:.4f}"]
         env = agent_env(work, self.home, extra_env)
-        with run_cmd(cmd + [message], cwd=work, env=env, timeout=timeout_s, sample_rss=True) as r:
+        with run_cmd(cmd + [message], cwd=work, env=env, timeout=timeout_s, sample_rss=True,
+                     ask=True) as r:
             usage, exit_code, calls = parse_lol_events(r.out_lines())
-            seen = dict(progress=count_progress(r.out_lines()), peak_rss_kib=r.peak_rss_kib)
+            seen = dict(progress=count_progress(r.out_lines()), peak_rss_kib=r.peak_rss_kib,
+                        cut=r.killed)
             if r.over_limit:
                 return Attempt(usage, f"lol wrote over {MAX_SPOOL >> 20} MiB", calls, **seen)
             if r.returncode is None:
@@ -1310,14 +1342,12 @@ class ClaudeAgent(Agent):
         with run_cmd(cmd + [message], cwd=work, env=self.env(work, extra_env), timeout=timeout_s,
                      sample_rss=True) as r:
             usage, self.session = parse_claude_result(r.out_tail())
-            peak = r.peak_rss_kib
+            seen = dict(peak_rss_kib=r.peak_rss_kib, cut=r.killed)
             if r.returncode is None:
-                return Attempt(usage, f"claude timed out after {timeout_s:.0f} s", peak_rss_kib=peak)
+                return Attempt(usage, f"claude timed out after {timeout_s:.0f} s", **seen)
             if self.session is None:
-                return Attempt(usage, f"claude exited {r.returncode} with no result\n{r.err_tail}",
-                               peak_rss_kib=peak)
-            return Attempt(usage, peak_rss_kib=peak,
-                           asked=(False, "Claude Code has no way to stop and ask"))
+                return Attempt(usage, f"claude exited {r.returncode} with no result\n{r.err_tail}", **seen)
+            return Attempt(usage, asked=(False, "Claude Code has no way to stop and ask"), **seen)
 
 
 class GoldAgent(Agent):
@@ -1369,6 +1399,8 @@ class Spend:
         self.home = home  # the agents' HOME, where lol's ledger is; None: this process's HOME
         self.reported = 0.0
         self.unknown = False  # some attempt's cost was not reported
+        self.unsettled = False  # nobody has the cost of a call: one is out, or an attempt was cut in it
+        self.stop: SpendCapError | None = None  # why the run ends with the task it is in
         self._attempted = False  # an attempt ran: from then on its costs must be in the ledger
         self._key_start = None
         if billing:
@@ -1412,22 +1444,35 @@ class Spend:
         for attempt in range(3):  # a reset connection is common and transient
             try:
                 with urllib.request.urlopen(req, timeout=15) as resp:
-                    usage = float(json.load(resp)["data"]["usage"])
-                    if not (math.isfinite(usage) and usage >= 0):  # max() would drop a NaN
-                        raise ValueError(f"usage is {usage}")
-                    return usage
-            except (OSError, ValueError, KeyError, TypeError) as e:
+                    data = json.load(resp)["data"]
+                    # What went through an own upstream key is counted beside `usage`, not in it.
+                    parts = [float(data["usage"]), float(data.get("byok_usage") or 0)]
+                    if not all(math.isfinite(usd) and usd >= 0 for usd in parts):  # max() would drop a NaN
+                        raise ValueError(f"usage is {parts}")
+                    return sum(parts)
+            except (OSError, ValueError, KeyError, TypeError, http.client.HTTPException) as e:
                 error = e
                 time.sleep(2 * (attempt + 1))
         print(f"evals: could not read OpenRouter key usage ({error})", file=sys.stderr)
         return None
 
-    def record(self, usage: Usage) -> None:
+    def sending(self) -> None:
+        """Before an attempt: from here on it may cost, and only `record` knows what."""
+        self.unsettled = True
+
+    def unsent(self) -> None:
+        """It never went out, or was turned away: it cost nothing."""
+        self.unsettled = False
+
+    def record(self, usage: Usage, cut: bool = False) -> None:
+        """After an attempt. The call it was `cut` in stands in no ledger, nor for certain in the
+        key's bill, read right after: a host that writes the reply to its end bills it later."""
         self._attempted = True
         if usage.cost_usd is None:
             self.unknown = True
         else:
             self.reported += usage.cost_usd
+        self.unsettled = cut
 
     def spent(self) -> float:
         """What the run has cost so far; raises when that cannot be established."""
@@ -1442,11 +1487,28 @@ class Spend:
                                 "enforced, run stopped")
         return self.reported
 
+    def cost(self) -> tuple[float | None, str]:
+        """For the budget ledger, at the end: what the run cost, or None and why nobody knows."""
+        try:
+            spent = self.spent()
+        except SpendCapError as e:
+            return None, str(e)
+        if self.unsettled:
+            return None, f"at least ${spent:.4f}: cut off in a call whose cost never came"
+        return spent, ""
+
+    def _settled(self) -> float:
+        """What the run has cost, for the cap; raises too while nobody has the cost of a call."""
+        if self.unsettled:
+            raise SpendCapError("an attempt was cut off in a call whose cost never came: it may have "
+                                "spent all that was left, run stopped")
+        return self.spent()
+
     def remaining(self) -> float | None:
         """Before an attempt: the budget it may use."""
         if self.cap is None:
             return None
-        spent = self.spent()
+        spent = self._settled()
         # Rounded down to the 4 decimals agents are given, so no attempt is offered more than
         # what is left.
         left = math.floor((self.cap - spent) * 10_000 + 1e-9) / 10_000  # 1e-9: float noise
@@ -1458,7 +1520,7 @@ class Spend:
         """After every attempt, the last one included: the spend must be known and within cap."""
         if self.cap is None:
             return
-        spent = self.spent()
+        spent = self._settled()
         if spent > self.cap:
             raise SpendCapError(f"spend cap ${self.cap:.2f} exceeded (spent ${spent:.4f}): run stopped")
 
@@ -1626,14 +1688,15 @@ def run_task(ws: Workspace, task: Task, agent: Agent, run_no: int, nudges: int, 
              timeout_s: float, label: str, forge: Forge | None = None) -> dict:
     """One task, one agent, up to `nudges` follow-ups. A failing clone or setup and a crashed or
     stalled agent are this task's failure (recorded in `error`); only the spend cap stops the
-    run. Every attempt's usage is recorded before anything else is decided. A big task with a
-    `forge` runs against its scratch repo, gets no nudge, and is graded on what merged."""
+    run: it raises before the first attempt, and after one it is in `spend.stop`, beside the row of
+    what was paid for. Every attempt's usage is recorded before anything else is decided. A big task
+    with a `forge` runs against its scratch repo, gets no nudge, and is graded on what merged."""
     total = Usage()
     calls: CallStats | None = None
     progress: Progress | None = None
     peak_rss = 0
     started = time.monotonic()
-    human, error = 0, ""
+    attempts, error = 0, ""  # those that were paid for; each one after the first is a human message
     result_grade = Grade({c.name: False for c in task.checks}, "")
     work = None
     prs: list[dict] | None = None
@@ -1651,10 +1714,16 @@ def run_task(ws: Workspace, task: Task, agent: Agent, run_no: int, nudges: int, 
         for attempt in range(nudges + 1):
             message = task.prompt + suffix if attempt == 0 else NUDGE
             budget = spend.remaining()
-            with contextlib.nullcontext() if agent.reads_cache else ws.sealed():
-                result = agent.attempt(task, work, message, attempt == 0, budget, timeout_s,
-                                       extra_env)
-            spend.record(result.usage)
+            spend.sending()
+            try:
+                with contextlib.nullcontext() if agent.reads_cache else ws.sealed():
+                    result = agent.attempt(task, work, message, attempt == 0, budget, timeout_s,
+                                           extra_env)
+            except EvalError:
+                spend.unsent()
+                raise
+            spend.record(result.usage, result.cut)
+            attempts += 1
             total.add(result.usage)
             peak_rss = max(peak_rss, result.peak_rss_kib)
             if result.calls is not None:
@@ -1663,9 +1732,9 @@ def run_task(ws: Workspace, task: Task, agent: Agent, run_no: int, nudges: int, 
             if result.progress is not None:
                 progress = progress or Progress()
                 progress.add(result.progress)
+            error = result.error[-800:]
             spend.reconcile()
-            if result.error:
-                error = result.error[-800:]
+            if error:
                 break
             forge_verdict = None
             if forge:
@@ -1675,10 +1744,10 @@ def run_task(ws: Workspace, task: Task, agent: Agent, run_no: int, nudges: int, 
                                  forge.main if forge else None, result.asked)
             if result_grade.passed:
                 break
-            if attempt < nudges:
-                human += 1
-    except SpendCapError:
-        raise
+    except SpendCapError as e:
+        if not attempts:
+            raise
+        error, spend.stop = "\n".join(filter(None, (str(e), error))), e
     except GradeError as e:
         result_grade, error = e.grade, str(e)[-800:]
     except EvalError as e:
@@ -1706,7 +1775,7 @@ def run_task(ws: Workspace, task: Task, agent: Agent, run_no: int, nudges: int, 
         "score": round(result_grade.score, 3),
         "checks": result_grade.met,
         "unverified": list(result_grade.unverified),
-        "human_messages": human,
+        "human_messages": max(0, attempts - 1),
         "tokens_in": total.tokens_in,
         "tokens_out": total.tokens_out,
         "cache_read": total.cache_read,
@@ -1874,13 +1943,12 @@ def main(argv: list[str]) -> int:
     r.add_argument("--k", type=int, default=1)
     r.add_argument("--model")
     r.add_argument("--max-cost", type=float)
-    r.add_argument("--budget", metavar="POOL",
-                   help="take the cap from this pool of evals/results/budget.jsonl (what is left, or "
-                        "--max-cost when lower) and record the run's spend there")
+    budget.add_option(r)
     r.add_argument("--forge-owner", help="GitHub account or org for big tasks' scratch repos")
     r.add_argument("--billing", choices=("openrouter", "ledger"),
                    help="also read lol's spend from here: its OpenRouter key's total, or lol's own "
-                        "ledger (a HOME only this run uses) when others spend from that key too")
+                        "ledger (a HOME only this run uses) when others spend from that key too. The "
+                        "key's total can lag behind the last call of an agent that ended when asked")
     r.add_argument("--nudges", type=int, default=3)
     r.add_argument("--timeout", type=float, default=45, help="minutes per attempt")
     r.add_argument("--cache", default=str(ROOT / "tmp/lol/evals/cache"), help="shared clone cache")
@@ -1889,7 +1957,7 @@ def main(argv: list[str]) -> int:
     p = sub.add_parser("report", help="render result JSONL files as the markdown table")
     p.add_argument("results", nargs="+")
     p.add_argument("--out")
-    sub.add_parser("budget", help="what each eval budget pool has left")
+    sub.add_parser("budget", help="this month's cost and what each eval budget pool has left")
     args = ap.parse_args(argv)
 
     try:
@@ -1902,10 +1970,12 @@ def main(argv: list[str]) -> int:
             print(budget.summary())
             return 0
         if args.cmd == "report":
-            text = report(read_rows(args.results))
             if args.out:
-                Path(args.out).write_text(text)
+                budget.refuse_ledger(Path(args.out))  # also where there is none yet
+            text = report(read_rows(args.results))
             sys.stdout.write(text)
+            if args.out:
+                budget.write_report(Path(args.out), text)
             return 0
         tasks = load_tasks(Path(args.tasks_dir).resolve(), task_list(args.tasks))
         if not (math.isfinite(args.timeout) and args.timeout > 0):
@@ -1938,54 +2008,32 @@ def main(argv: list[str]) -> int:
             if big and not args.forge_owner:
                 raise EvalError(f"big tasks ({', '.join(big)}) need --forge-owner: their PRs need a forge")
             forge = Forge(args.forge_owner) if big else None
-            if not os.environ.get(PROVIDER_KEY):
-                raise EvalError(f"{PROVIDER_KEY} is not set: it is the one key both agents get")
-            cap = args.max_cost
-            if args.budget is not None:
-                stack.enter_context(budget.hold())  # released after record_spend, pushed below
-                cap = budget.check(args.budget, args.max_cost)
-                print(f"budget {args.budget}: this run may spend ${cap:.4f}", flush=True)
+            budget.key()  # the one that both agents get
+            stamp = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H%M%SZ")
+            out = Path(args.out or ws.shared.parent / f"results-{args.agent}-{stamp}.jsonl")
+            cap = stack.enter_context(budget.capped(args.budget, args.max_cost, out))
             home = make_home(work)
             agent = make_agent(args.agent, args.model, home)
             spend = Spend(cap, args.billing, home)
-            stamp = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H%M%SZ")
-            out = Path(args.out or ws.shared.parent / f"results-{args.agent}-{stamp}.jsonl")
             out.parent.mkdir(parents=True, exist_ok=True)
-            if args.budget is not None:
-                stack.callback(record_spend, args.budget, spend, out)
-            with out.open("a") as f:
-                for task in tasks:
-                    for k in range(1, args.k + 1):
-                        row = run_task(ws, task, agent, k, args.nudges, spend, timeout_s,
-                                       f"{args.agent}-{stamp}", forge if task.kind == "big" else None)
-                        f.write(json.dumps(row) + "\n")
-                        f.flush()
-                        print(f"{task.id:<32} run {k}: {'pass' if row['pass'] else 'FAIL'} "
-                              f"msgs={row['human_messages']} cost={fmt_cost(row['cost_usd'])}"
-                              f"{' error: ' + row['error'].splitlines()[0] if row['error'] else ''}",
-                              flush=True)
+            stack.enter_context(budget.result(out, new=False))  # the tasks left go to the same file
+            stack.enter_context(budget.spending(args.budget, out, spend.cost))
+            for task in tasks:
+                for k in range(1, args.k + 1):
+                    row = run_task(ws, task, agent, k, args.nudges, spend, timeout_s,
+                                   f"{args.agent}-{stamp}", forge if task.kind == "big" else None)
+                    budget.append(out, row)
+                    print(f"{task.id:<32} run {k}: {'pass' if row['pass'] else 'FAIL'} "
+                          f"msgs={row['human_messages']} cost={fmt_cost(row['cost_usd'])}"
+                          f"{' error: ' + row['error'].splitlines()[0] if row['error'] else ''}",
+                          flush=True)
+                    if spend.stop:
+                        raise spend.stop
             print(f"results: {out}")
             return 0
     except (EvalError, budget.BudgetError) as e:
         print(f"evals: {e}", file=sys.stderr)
         return 1
-
-
-def record_spend(pool: str, spend: Spend, out: Path) -> None:
-    """At the end of a budgeted run, stopped or not: what it cost goes into the ledger. A spend
-    that cannot be measured is written as null, which makes the pool refuse the next run."""
-    try:
-        usd, note = spend.spent(), ""
-    except SpendCapError as e:
-        usd, note = None, str(e)
-    try:
-        run = str(out.resolve().relative_to(ROOT))
-    except ValueError:
-        run = out.name  # outside the repo: a path of this machine says nothing in the ledger
-    row = budget.record(pool, usd, run, note=note)
-    spent = "an unknown amount: the pool refuses runs until it is written in" if usd is None \
-        else f"${row['usd']:.4f}"
-    print(f"budget {pool}: this run spent {spent}", flush=True)
 
 
 if __name__ == "__main__":

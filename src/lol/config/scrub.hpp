@@ -5,6 +5,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <map>
 #include <span>
 #include <string>
 #include <string_view>
@@ -82,10 +83,10 @@ inline constexpr std::array kSignedParams{
 };
 
 // Replaces secrets with «redacted»: every configured key value of kMinSecretLength or more
-// (exact, anywhere), the key shapes of kKeyShapes, the signatures of kSignedParams and PEM private
-// key blocks. One Aho–Corasick pass over the text for all of them: O(text) whatever the number of
-// keys (16 § Key scrubber). Logs, lol.db writes, display and `--json` all pass through it.
-// Immutable after construction, so one instance is shared by threads.
+// (exact but for the `\r` of a line end, anywhere), the key shapes of kKeyShapes, the signatures of
+// kSignedParams and PEM private key blocks. One Aho–Corasick pass over the text for all of them:
+// O(text) whatever the number of keys (16 § Key scrubber). Logs, lol.db writes, display and
+// `--json` all pass through it. Immutable after construction, so one instance is shared by threads.
 class Scrubber {
 public:
     explicit Scrubber(std::span<const std::string> secrets);
@@ -95,7 +96,16 @@ public:
     struct Span {
         std::size_t begin;
         std::size_t end;
-        std::size_t from = 0; // where its match starts: before `begin` when a part stays readable
+        std::size_t from = 0; // where its match starts, before `begin` when a part stays readable:
+                              // a parameter's name, the raw string that a PEM header stands in
+        bool guess = false;   // find_lines(): the end of a line of what may be a private key, whose
+                              // header stands at `from`, with each key that shares letters with it
+    };
+
+    // The first or the last lines of a text, with their marks, and where that is cut for them.
+    struct Lines {
+        std::string text;
+        std::size_t cut = 0;
     };
 
     struct Found {
@@ -110,6 +120,10 @@ public:
         // ends. One may start inside the one before it: a key that ends in a parameter's name.
         [[nodiscard]] std::size_t in_front(std::size_t cut) const;
         [[nodiscard]] std::size_t behind(std::size_t cut) const;
+        // text[from, to) with a mark, none longer than what was there, for each guess whose header
+        // stands in front of `before`, and for what starts within such a mark.
+        [[nodiscard]] std::string
+        marked(std::string_view text, std::size_t from, std::size_t to, std::size_t before) const;
     };
 
     // The secret spans in `text`. `before` is the byte preceding it (a stream's last emitted
@@ -125,16 +139,33 @@ public:
     // a part of a longer text, it would reach into what comes behind this one there.
     [[nodiscard]] std::string scrub_bodies(std::string_view text) const;
 
+    // What scrub_bodies() takes out of `text`.
+    [[nodiscard]] Found find_bodies(std::string_view text) const;
+
+    // As those two, for whoever shows single lines, where one that tells of a failure must not be
+    // lost to a guess. A private key is certain with an END line and its structure or its letters
+    // in front of that. Without, all there is behind a header may be names that are as mixed as a
+    // key (`TestParsePKCS8PrivateKey`): of that only the base64 goes that a line ends with.
+    [[nodiscard]] std::string scrub_lines(std::string_view text) const;
+    [[nodiscard]] Found find_lines(std::string_view text) const;
+
     // Where to cut `text` instead of at `at`, so that the cut goes through no secret: before the
     // one it would go through, or behind it. Only longest_secret() bytes on either side are read.
     // `more`: `text` is itself the start of a longer one, so a secret may run past its end.
     // A signed parameter is one with its name: what starts at its value has nothing that says what
-    // it is. A private key without its END line, which has the header's label, stands before the
-    // next header with it and is no further on than a key is long, counts as far as what follows
-    // its header looks like one: a page that names the header, as `grep` prints it, keeps its cut.
+    // it is. So is a private key in raw strings of C++ with the start of the first: R"name(. A
+    // private key without its END line, which has the header's label, stands before the next header
+    // with it and is no further on than a key is long, counts as far as what follows its header
+    // looks like one: a page that names the header, as `grep` prints it, keeps its cut.
     [[nodiscard]] std::size_t
     cut_before(std::string_view text, std::size_t at, bool more = false) const;
     [[nodiscard]] std::size_t cut_behind(std::string_view text, std::size_t at) const;
+    // The same by find_lines(): between two lines a cut goes through a guess, and within one it
+    // moves to its start. What the part does not know by itself any more is marked: behind the cut
+    // all ends of the guess's lines, as the header that says so is in front of it, and there the
+    // last ones, which only what came behind them told from names.
+    [[nodiscard]] Lines lines_before(std::string_view text, std::size_t at) const;
+    [[nodiscard]] Lines lines_behind(std::string_view text, std::size_t at) const;
 
     // The length of the longest suffix of `text` that a configured literal starts with: bytes a
     // stream must not emit before dropping what follows unseen.
@@ -145,6 +176,9 @@ public:
 
     // Bytes a stream must hold back so a literal or a shape prefix split across chunks is caught.
     [[nodiscard]] std::size_t longest_pattern() const { return longest_; }
+
+    // The length of the longest configured key that goes over several lines; 0: none does.
+    [[nodiscard]] std::size_t over_lines() const { return over_lines_; }
 
     // Whether both redact the same: the automaton holds everything the secrets decide.
     bool operator==(const Scrubber& other) const {
@@ -184,8 +218,8 @@ private:
     [[nodiscard]] std::uint32_t step(std::uint32_t node, unsigned char byte) const;
 
     // How far a private key without an END line goes: to the end of the text, or to the end of its
-    // body.
-    enum class Unclosed : std::uint8_t { to_the_end, by_body };
+    // body, or of that no more than the ends of its lines.
+    enum class Unclosed : std::uint8_t { to_the_end, by_body, by_line };
     [[nodiscard]] Found search(std::string_view text, char before, Unclosed unclosed) const;
     // `text` with a mark for each of the spans.
     [[nodiscard]] static std::string without(std::string_view text, const Found& found);
@@ -197,7 +231,9 @@ private:
         Found found;
     };
 
-    [[nodiscard]] Around around(std::string_view text, std::size_t at) const;
+    [[nodiscard]] Around around(std::string_view text, std::size_t at, Unclosed unclosed) const;
+    [[nodiscard]] std::size_t
+    cut_behind(std::string_view text, std::size_t at, Unclosed unclosed) const;
 
     std::vector<Node> nodes_;
     std::vector<Pattern> patterns_;
@@ -205,15 +241,20 @@ private:
     simd::MultiLiteral starts_;       // keys and PEM headers
     simd::MultiLiteral param_starts_; // signed parameters
     std::size_t longest_ = 0;
+    std::size_t over_lines_ = 0; // the longest configured key that goes over several lines
 };
 
-// No key shape and no private key is taken to be longer: an RSA key of 16384 bits is 12.7 KB in
-// PEM.
+// No key shape and no private key is taken to be longer, from its header to its END line: an RSA
+// key of 16384 bits is 12.7 KB in PEM.
 inline constexpr std::size_t kLongestSecret = std::size_t{16} * 1024;
 
-// How much of a text beside a cut must be kept to see the secret the cut goes through: so much, or
-// the longest configured key's length. `known` as for first_bytes().
+// How much of a text beside a cut must be kept to see the secret the cut goes through: so much with
+// what is in front of a private key's header (Span::from), or the longest configured key's length.
+// `known` as for first_bytes().
 [[nodiscard]] std::size_t longest_secret(const Scrubber* known);
+// How far a key can go on over the lines of `text`, or from it into others. 0: nothing in it is
+// a private key's header, and no configured key goes over several lines.
+[[nodiscard]] std::size_t reach_over_lines(std::string_view text, const Scrubber* known);
 
 // The first bytes of `text`, and its last ones: `max` at most, cut through no character and no
 // secret. The part of a key that a cut leaves is a key to nobody any more, so a text that is
@@ -225,9 +266,37 @@ first_bytes(std::string_view text, std::size_t max, const Scrubber* known, bool 
 [[nodiscard]] std::string_view
 last_bytes(std::string_view text, std::size_t max, const Scrubber* known);
 
+// The same for the first and the last lines of a text that tells how something went, where nothing
+// may be lost to a guess (Scrubber::lines_before, lines_behind).
+[[nodiscard]] Scrubber::Lines
+first_lines(std::string_view text, std::size_t max, const Scrubber* known);
+[[nodiscard]] Scrubber::Lines
+last_lines(std::string_view text, std::size_t max, const Scrubber* known);
+
 // What is handed to another model of a text, or of the part that such a cut left: without the keys
 // in it (Scrubber::scrub_bodies). `known` as above.
 [[nodiscard]] std::string scrubbed(std::string_view text, const Scrubber* known);
+// Where that is which it takes out.
+[[nodiscard]] Scrubber::Found secrets_in(std::string_view text, const Scrubber* known);
+// The same for single lines (Scrubber::scrub_lines).
+[[nodiscard]] std::string scrubbed_lines(std::string_view text, const Scrubber* known);
+[[nodiscard]] Scrubber::Found secrets_in_lines(std::string_view text, const Scrubber* known);
+
+// The mark of the scrubber that a text has; empty: none.
+[[nodiscard]] std::string_view mark_in(std::string_view text);
+
+// Whether a text has each of some keys, which come with how often there is one, as often as all of
+// them together do. Two places of one key share no letters; those of different keys may, as where
+// one is inside another. So nothing that the keys were is lost, wherever in the text each of them
+// went. One pass over the text and the keys. At a place it looks at each key that ends there: these
+// end in one another, so with n bytes of keys they are fewer than the root of 2n.
+[[nodiscard]] bool holds_each(std::string_view text,
+                              const std::map<std::string, std::size_t>& keys);
+
+// How many bytes secrets_in(), secrets_in_lines(), mark_in() and holds_each() have read in this
+// process, on whichever thread, each key that ends at a place as one more, and in front of the
+// letters of a guess: what a test holds the cost of a page or an edit to.
+[[nodiscard]] std::uint64_t bytes_searched() noexcept;
 
 // Scrubs a stream of chunks (SSE text deltas, log lines): holds back just enough tail to catch a
 // secret split across chunks. Once a PEM private key header is seen, the body is dropped until its

@@ -1997,6 +1997,77 @@ TEST_CASE("loop: a spill preview keeps its end behind the header of a private ke
     }
 }
 
+TEST_CASE("loop: a spill preview's end leaves out no line that a private key starts in",
+          "[agent][loop]") {
+    // Failure first: the end was cut through no key, and then its first line went, as only a part
+    // of it was there. That one had the header, and nobody knew the lines behind it.
+    for (std::size_t from_end = 0; from_end <= 9000; from_end += 1500) {
+        CAPTURE(from_end);
+        Rig rig;
+        const auto big =
+            std::format("exit=0 (1 ms)\n{}\nKEY={}\"{}\n{}-----END PRIVATE KEY-----\"\n{}",
+                        std::string(2 * lol::tools::kStepCapBytes, '.'),
+                        std::string(3000, ' '),
+                        kPemBegin,
+                        pem_body(300),
+                        plain_lines(from_end));
+        rig.tools.add("bash", [&](const auto& c, const auto&) { return ok(c, big); }, true);
+        rig.provider.push(calls({call("r", "bash", {{"command", "x"}})}));
+        rig.provider.push(say("ok"));
+        Messages history;
+        run_async([&](auto ex) {
+            return [](auto ex2, Rig& r, Messages& h) -> asio::awaitable<TurnEnd> {
+                Agent agent(ex2, r.spec(), r.services());
+                auto e = co_await agent.run("look");
+                h = agent.history();
+                co_return e;
+            }(ex, rig, history);
+        });
+        const auto results = results_of(history[2]);
+        REQUIRE(results.size() == 1);
+        INFO(results[0]->content);
+        CHECK(results[0]->content.ends_with("\nLAST-LINE\n"));
+        CHECK_FALSE(holds_part_of_pem(results[0]->content));
+    }
+}
+
+TEST_CASE("loop: a spill preview loses no failure to a header that is only named",
+          "[agent][loop]") {
+    // Failure first: from there on all was taken for a key, to the last name that is as mixed.
+    // In front of the preview's head, in front of its tail, and in the tail.
+    for (const int behind : {3000, 60, 10}) {
+        CAPTURE(behind);
+        Rig rig;
+        const auto log = (behind == 3000 ? "" : std::string(200'000, '.') + "\n") +
+                         lol::test::log_of_requests(behind);
+        REQUIRE(log.size() > 2 * lol::tools::kStepCapBytes);
+        rig.tools.add("bash", [&](const auto& c, const auto&) { return ok(c, log); }, true);
+        rig.provider.push(calls({call("r", "bash", {{"command", "x"}})}));
+        rig.provider.push(say("ok"));
+        Messages history;
+        run_async([&](auto ex) {
+            return [](auto ex2, Rig& r, Messages& h) -> asio::awaitable<TurnEnd> {
+                Agent agent(ex2, r.spec(), r.services());
+                auto e = co_await agent.run("look");
+                h = agent.history();
+                co_return e;
+            }(ex, rig, history);
+        });
+        const auto results = results_of(history[2]);
+        REQUIRE(results.size() == 1);
+        const auto& shown = results[0]->content;
+        INFO(shown);
+        const auto notice = shown.find("[… output saved: ");
+        REQUIRE(notice != std::string::npos);
+        const auto tail = shown.substr(shown.find('\n', notice) + 1);
+        const auto lines = std::ranges::count(tail, '\n');
+        CHECK(lines >= std::min(behind, 15));
+        CHECK(log.ends_with(tail.substr(tail.find("req="))));
+        CHECK((behind != 3000 ||
+               shown.substr(0, notice).contains("req=Aq1010Zk7PdWm3XtLb9 error: ")));
+    }
+}
+
 TEST_CASE("loop: why a turn of steps that ran nothing ends holds no part of a key",
           "[agent][loop]") {
     // Failure first: what the last call was told was cut at 160 bytes, for the report.

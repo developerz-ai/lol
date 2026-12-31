@@ -2,17 +2,24 @@ import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { run } from './lib/exec';
+import { fakeRunner } from './lib/fake-runner';
 import {
   CI_GCC,
+  ciClang,
   GNU_WARNINGS,
   installGcc,
   refusals,
   secondGcc,
   syntaxCommand,
   units,
-} from './gcc-syntax';
-import { run } from './lib/exec';
-import { fakeRunner } from './lib/fake-runner';
+} from './syntax';
+
+let dir = '';
+beforeAll(() => {
+  dir = mkdtempSync(join(tmpdir(), 'lol-syntax-'));
+});
+afterAll(() => rmSync(dir, { recursive: true, force: true }));
 
 /** A box with these compilers; a plain `g++` is of `plain`'s major. */
 const box = (installed: readonly string[], plain = 0) => {
@@ -51,6 +58,13 @@ describe('which GCC reads the change a second time', () => {
   });
 });
 
+test("CI's Clang reads it too, where it is here; else that is said, with the package", () => {
+  expect(ciClang((name) => name)).toEqual({ cxx: 'clang++-19' });
+  const { cxx, note } = ciClang((name) => (name === 'clang++-19' ? null : name));
+  expect(cxx).toBeUndefined();
+  expect(note).toContain('no clang++-19 here (package clang-19)');
+});
+
 const entry = {
   directory: '/r/build/debug',
   file: '/r/src/lol/a.cpp',
@@ -66,6 +80,23 @@ test("the build's own flags, without its outputs and what the compiler has no na
   for (const flag of ['-o', 'a.o', 'a.d', '-c', '-fno-range-for-ext-temps'])
     expect(argv).not.toContain(flag);
   expect(syntaxCommand('g++-15', 15, entry)).toContain('-fno-range-for-ext-temps');
+});
+
+test("a Clang gets macOS's 64-bit types before the system's, and nothing that is GCC's alone", () => {
+  const command = entry.command.replace('-Wshadow', '-Wshadow -Wno-mismatched-new-delete');
+  const argv = syntaxCommand('clang++-19', undefined, { ...entry, command }, '/r/h.hpp');
+  expect(argv.slice(0, 4)).toEqual([
+    'clang++-19',
+    '-fsyntax-only',
+    '-Werror',
+    '-Wno-unknown-warning-option', // -Wlogical-op and its like, which the build's flags have
+  ]);
+  expect(argv[argv.indexOf('-isystem') + 1]).toEndWith('scripts/stubs/macos');
+  for (const flag of ['-DX', '-I/r/src', '-Wshadow', '-include', '/r/h.hpp'])
+    expect(argv).toContain(flag);
+  for (const flag of ['-fno-range-for-ext-temps', '-Wno-mismatched-new-delete', ...GNU_WARNINGS])
+    expect(argv).not.toContain(flag);
+  expect(syntaxCommand('g++-16', 16, entry).join(' ')).not.toContain('stubs/macos');
 });
 
 test("the GNU-only warnings are CMake's, for a build with Clang", () => {
@@ -122,21 +153,30 @@ test("a file made since the last build is read on the nearest neighbour's flags"
   });
 });
 
+test('the canary that Clang must refuse is not read by it: a change of it would be red for its purpose', () => {
+  const root = join(import.meta.dir, '..');
+  const canary = 'tests/canary/mismatch_static.cpp';
+  const cmake = readFileSync(join(root, 'CMakeLists.txt'), 'utf8');
+  expect(cmake).toContain(`lol_canary_mismatch_static EXCLUDE_FROM_ALL ${canary})`);
+  const near = join(root, 'tests/near_test.cpp'); // whose flags it would be read on
+  const db = [{ directory: root, file: near, command: `g++ -c ${near}` }];
+  writeFileSync(join(dir, 'compile_commands.json'), JSON.stringify(db));
+  const p = Bun.spawnSync(['bun', 'scripts/syntax.ts', 'clang++-19', dir, canary], { cwd: root });
+  expect(p.stdout.toString()).toContain('clang++-19 passes 0 file(s)');
+  expect(p.exitCode).toBe(0);
+});
+
 test('the line that installs a GCC: not the Clang a Mac builds with', () => {
   expect(installGcc('darwin')).toBe('brew install gcc@14');
   expect(installGcc('linux')).toBe('sudo apt-get install -y g++-14');
 });
 
-// The real compiler, on what only CI once refused.
-const gcc = Bun.which('g++-13');
-describe.skipIf(gcc === null)('GCC 13 stands in for 14', () => {
-  let dir = '';
-  beforeAll(() => {
-    dir = mkdtempSync(join(tmpdir(), 'lol-gcc-'));
-  });
-  afterAll(() => rmSync(dir, { recursive: true, force: true }));
+// The real compilers, on what only CI once refused.
 
-  const refused = async (name: string, text: string): Promise<string> => {
+/** What `cxx` says of a file with this text, compiled by GCC 16 until now. */
+const refusedBy =
+  (cxx: string, major?: number) =>
+  async (name: string, text: string): Promise<string> => {
     const file = join(dir, name);
     writeFileSync(file, text);
     const source = join(dir, 'user.cpp');
@@ -145,12 +185,15 @@ describe.skipIf(gcc === null)('GCC 13 stands in for 14', () => {
       file: name,
       entry: { directory: dir, file: name.endsWith('.cpp') ? file : source, command },
     };
-    const [r] = await refusals(run, dir, { cxx: gcc ?? '', major: 13 }, [unit], 1);
+    const [r] = await refusals(run, dir, { cxx, major }, [unit], 1);
     return r?.said ?? '';
   };
 
-  // Seconds on a busy box.
-  const slow = 120_000;
+// Seconds on a busy box.
+const slow = 120_000;
+
+describe.skipIf(Bun.which('g++-13') === null)('GCC 13 stands in for 14', () => {
+  const refused = refusedBy('g++-13', 13);
   const say = (args: string) => `#include <print>\nvoid say(int n) { std::println(${args}); }\n`;
 
   test(
@@ -196,3 +239,53 @@ int sum() { int n = 0; for (int i : make().items()) n += i; return n; }
     slow,
   );
 });
+
+describe.skipIf(Bun.which('clang++-19') === null)(
+  "CI's Clang refuses what every GCC accepts",
+  () => {
+    const refused = refusedBy('clang++-19');
+
+    // CHECK(std::tuple(...) == std::tuple(...)): Catch2 puts its own type and `<=` before the first.
+    const compared = (right: string) => `#include <tuple>
+struct Left {};
+template <class T> bool operator<=(Left, const T&);
+bool same() { return Left{} <= ${right}; }
+`;
+    test(
+      'a tuple as the operand of a type that is none',
+      async () => {
+        expect(await refused('tuple.cpp', compared('std::tuple(1)'))).toContain('tuple_size<Left>');
+        expect(await refused('pair.cpp', compared('1'))).toBe('');
+      },
+      slow,
+    );
+
+    const most = (max: string) => `#include <algorithm>
+#include <cstdint>
+std::size_t most(std::uint64_t a, std::size_t b) { return ${max}(a, b); }
+`;
+    test(
+      'one type on Linux that is two on a Mac',
+      async () => {
+        expect(await refused('mixed.cpp', most('std::max'))).toContain(
+          "no matching function for call to 'max'",
+        );
+        expect(await refused('said.cpp', most('std::max<std::uint64_t>'))).toBe('');
+      },
+      slow,
+    );
+
+    const printed = (format: string) => `#include <cinttypes>
+#include <cstdio>
+void say(std::uint64_t n) { std::printf(${format}, n); }
+`;
+    test(
+      'the format of such a type, and not the one <cinttypes> gives',
+      async () => {
+        expect(await refused('format.cpp', printed('"%lu"'))).toContain('unsigned long long');
+        expect(await refused('macro.cpp', printed('"%" PRIu64'))).toBe('');
+      },
+      slow,
+    );
+  },
+);

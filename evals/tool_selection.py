@@ -8,7 +8,8 @@ description no longer wins its goals, shows here before it ships.
 
 Usage (through evals/run.sh):
   evals/run.sh tools --dry-run
-  evals/run.sh tools --model REF [--k 3] [--max-cost USD] [--billing openrouter] [--out FILE]
+  evals/run.sh tools --model REF [--k 3] [--max-cost USD] [--budget POOL] [--billing openrouter]
+                                 [--out FILE]
 
 The surface is evals/tool-selection/surface.json: the system prompt and tool definitions the
 main agent of a judged run is really given, generated from lol's own code and checked against
@@ -30,8 +31,10 @@ case as specified must score 100%, and a contrarian picking a forbidden or wrong
 every case, which proves the scorer discriminates.
 
 Paid runs go through OpenRouter's OpenAI-compatible endpoint (OPENROUTER_API_KEY) with the
-existing spend cap (--max-cost, --billing openrouter), k samples per case; the report gives
-pass^k per case and the overall first-call accuracy.
+existing spend cap (--max-cost, --billing openrouter; --budget POOL takes it from the eval budget
+ledger and records the spend there, evals/budget.py), k samples per case; the report gives pass^k
+per case and the overall first-call accuracy. No call goes out that may cost more than is left, at
+the model's prices (budget.Prices, as in the judge suite); a model without prices is refused.
 """
 
 from __future__ import annotations
@@ -39,6 +42,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import dataclasses
+import http.client
 import importlib.util
 import json
 import os
@@ -60,6 +64,10 @@ harness = importlib.util.module_from_spec(_spec)
 sys.modules.setdefault("harness", harness)
 _spec.loader.exec_module(harness)
 EvalError = harness.EvalError
+
+
+class Refused(EvalError):
+    """The request failed and cost nothing (budget.cost_nothing)."""
 
 
 @dataclasses.dataclass(frozen=True)
@@ -275,19 +283,18 @@ def first_call_from(response: dict) -> tuple[Call, float | None, int, int]:
     message = choices[0].get("message") or {}
     calls = message.get("tool_calls") or []
     usage = response.get("usage") or {}
-    cost = usage.get("cost")
+    cost = harness.budget.billed(usage)
     tokens = (int(usage.get("prompt_tokens") or 0), int(usage.get("completion_tokens") or 0))
     if not calls and not message.get("content"):  # cut off while still reasoning, say
-        return Call(NO_ANSWER, {}), None if cost is None else float(cost), *tokens
+        return Call(NO_ANSWER, {}), cost, *tokens
     if not calls:
-        return Call(None, {}), None if cost is None else float(cost), *tokens
+        return Call(None, {}), cost, *tokens
     fn = calls[0].get("function", {})
     try:
         args = json.loads(fn.get("arguments") or "{}")
     except json.JSONDecodeError:
         args = {"_unparsed": fn.get("arguments")}
-    return Call(fn.get("name"), args if isinstance(args, dict) else {}), \
-        None if cost is None else float(cost), *tokens
+    return Call(fn.get("name"), args if isinstance(args, dict) else {}), cost, *tokens
 
 
 class OpenRouter:
@@ -295,28 +302,36 @@ class OpenRouter:
 
     def __init__(self, model: str, surface: dict):
         self.model = model
-        self.key = os.environ.get("OPENROUTER_API_KEY")
-        if not self.key:
-            raise EvalError("OPENROUTER_API_KEY is not set")
+        self.key = harness.budget.key()
         self.system = surface["system"]
         self.tools = openai_tools(surface)
+        self.price = harness.budget.fetch_prices(model)
 
-    def first_call(self, prompt: str) -> tuple[Call, float | None, int, int]:
-        body = json.dumps({
+    def body(self, prompt: str) -> bytes:
+        body = {
             "model": self.model, "max_tokens": MAX_TOKENS, "tool_choice": "auto",
             "messages": [{"role": "system", "content": self.system},
                          {"role": "user", "content": prompt}],
             "tools": self.tools, "usage": {"include": True},
-        }).encode()
-        req = urllib.request.Request(ENDPOINT, data=body, headers={
+        }
+        return json.dumps({**body, "provider": {"max_price": self.price.max_price(body)}}).encode()
+
+    def bound(self, prompt: str) -> float:
+        """The most the call can cost."""
+        return self.price.bound(self.body(prompt), MAX_TOKENS)
+
+    def first_call(self, prompt: str) -> tuple[Call, float | None, int, int]:
+        req = urllib.request.Request(ENDPOINT, data=self.body(prompt), headers={
             "Authorization": f"Bearer {self.key}", "Content-Type": "application/json"})
         try:
             with urllib.request.urlopen(req, timeout=120) as resp:
                 return first_call_from(json.load(resp))
-        except urllib.error.HTTPError as e:
-            raise EvalError(f"provider answered {e.code}: {e.read()[:300]!r}") from e
-        except (OSError, ValueError) as e:
-            raise EvalError(f"provider request failed: {e}") from e
+        except (OSError, ValueError, http.client.HTTPException) as e:
+            said = f"provider request failed: {e}"
+            if isinstance(e, urllib.error.HTTPError):
+                with contextlib.suppress(OSError, http.client.HTTPException):
+                    said += f" {e.read()[:300]!r}"
+            raise (Refused if harness.budget.cost_nothing(e) else EvalError)(said) from e
 
 
 class Scripted:
@@ -362,18 +377,22 @@ def run(cases: list[Case], model, k: int, spend, schemas: dict[str, dict],
         save=lambda row: None) -> list[dict]:
     """`save` gets each row as soon as it is paid for: a later failure must not lose it."""
     rows = []
-    dearest = 0.0  # every call sends the same system prompt and tools, so costs are close
     for c in cases:
         for sample in range(1, k + 1):
             if spend is not None:
-                left = spend.remaining()
-                if left is not None and left < dearest:
-                    raise harness.SpendCapError(f"${left:.4f} left, and a call has cost "
-                                                f"${dearest:.4f}: run stopped before the cap")
-            call, cost, tin, tout = model.first_call(c.prompt)
+                left, most = spend.remaining(), model.bound(c.prompt)
+                if left is not None and left < most:
+                    raise harness.SpendCapError(f"${left:.4f} left, and a call can cost "
+                                                f"${most:.4f}: run stopped before the cap")
+                spend.sending()
+            try:
+                call, cost, tin, tout = model.first_call(c.prompt)
+            except Refused:
+                if spend is not None:
+                    spend.unsent()
+                raise
             if spend is not None:
-                spend.record(harness.Usage(tin, tout, 0, cost))
-            dearest = max(dearest, cost or 0.0)
+                spend.record(harness.Usage(tin, tout, 0, cost), cut=cost is None)
             ok, why = score(c, call, schemas)
             rows.append({"case": c.id, "sample": sample, "pass": ok, "why": why, "tool": call.name,
                          "args": call.args, "cost_usd": cost, "tokens_in": tin, "tokens_out": tout})
@@ -434,6 +453,7 @@ def main(argv: list[str]) -> int:
     ap.add_argument("--model")
     ap.add_argument("--k", type=int, default=3)
     ap.add_argument("--max-cost", type=float)
+    harness.budget.add_option(ap)
     ap.add_argument("--billing", choices=("openrouter",))
     ap.add_argument("--surface", default=str(SURFACE))
     ap.add_argument("--cases", default=str(CASES))
@@ -448,30 +468,40 @@ def main(argv: list[str]) -> int:
             raise EvalError("a paid run needs --model (or --dry-run)")
         if args.k < 1:
             raise EvalError("--k must be >= 1")
-        if args.max_cost is None:
-            raise EvalError("a paid run needs --max-cost")
+        if args.max_cost is None and args.budget is None:
+            raise EvalError("a paid run needs --max-cost or --budget")
+        if args.budget is not None and not args.out:
+            raise EvalError("--budget needs --out: the ledger names the file that proves the spend")
         if args.out and Path(args.out).suffix == ".jsonl":
             raise EvalError("--out names the report (.md); the samples go to a .jsonl beside it")
         problems = validate(cases, surface)
         if problems:
             raise EvalError("cases do not match the surface:\n" + "\n".join(problems))
-        spend = harness.Spend(args.max_cost, args.billing)
-        model = OpenRouter(args.model, surface)
-        samples = Path(args.out).with_suffix(".jsonl").open("w") if args.out else None
-        with samples or contextlib.nullcontext():
+        files = [Path(args.out), Path(args.out).with_suffix(".jsonl")] if args.out else []
+        with contextlib.ExitStack() as stack:
+            cap = stack.enter_context(harness.budget.capped(args.budget, args.max_cost, *files))
+            # The report is written at the end, where even a link to nothing would be in its way.
+            if files and os.path.lexists(files[0]):
+                raise harness.budget.taken(files[0])
+            model = OpenRouter(args.model, surface)
+            spend = harness.Spend(cap, args.billing)
+            if files:
+                stack.enter_context(harness.budget.result(files[1], new=True))
+            stack.enter_context(harness.budget.spending(args.budget, files[-1] if files else None,
+                                                        spend.cost))
+
             def save(row: dict) -> None:
-                if samples:
-                    samples.write(json.dumps(row) + "\n")
-                    samples.flush()
+                if files:
+                    harness.budget.append(files[1], row)
             # A run that stops early leaves its samples and no report: a table over some of the
             # cases would read like a score.
             rows = run(cases, model, args.k, spend, schemas_of(surface), save)
         text = report(rows, args.model)
-        if args.out:
-            Path(args.out).write_text(text)
         sys.stdout.write(text)
+        if files:
+            harness.budget.write_report(files[0], text)
         return 0
-    except EvalError as e:
+    except (EvalError, harness.budget.BudgetError) as e:
         print(f"evals tools: {e}", file=sys.stderr)
         return 1
 

@@ -1,6 +1,8 @@
+#include "lol/config/scrub.hpp"
 #include "lol/tools/builtin.hpp"
 #include "lol/tools/fs.hpp"
 
+#include "support/fake_key.hpp"
 #include "support/tools_fakes.hpp"
 #include "support/tools_small_fakes.hpp"
 #include <sys/stat.h>
@@ -93,6 +95,237 @@ TEST_CASE("write: a refusal that shows a part of the file does not count as a re
             .is_error);
     CHECK_FALSE(write(h, "a.txt", "meant\n").is_error);
     CHECK(slurp(h.dir, "a.txt") == "meant\n");
+}
+
+TEST_CASE("write: a mark of the scrubber is never written over a key", "[tools][write]") {
+    // Failure first: a history restored from lol.db has the mark where a key was, and the user's
+    // key was gone once a model wrote such a text back, even one it had never read here.
+    const std::string mark(GENERATE(lol::config::kRedacted, lol::config::kHeaderNamed));
+    CAPTURE(mark);
+    ToolHarness h;
+    const auto theirs = std::format("PORT=1\nKEY={}\n", lol::test::kFakeKey);
+    for (const auto* name : {"committed.env", "never.env", "read.env"}) {
+        put(h.dir, name, theirs);
+    }
+    git(h, "init -q && git add committed.env");
+    git(h, "-c user.name=t -c user.email=t@example.com commit -qm base");
+    h.services.scrubber = lol::test::fake_keys; // not before: a known key is not committed
+    read_it(h, "read.env");
+    const auto text = std::format("PORT=2\nKEY={}\n", mark);
+    for (const auto* name : {"committed.env", "never.env", "read.env"}) {
+        for (int i = 0; i < 2; ++i) { // the second try fares no better
+            CAPTURE(name, i);
+            const auto r = write(h, name, text);
+            CHECK(r.is_error);
+            CHECK(has(r.content, mark));
+            CHECK(has(r.content, "change the other lines with edit"));
+            CHECK(has(r.content, "if the key is to go, delete the file first"));
+            CHECK(slurp(h.dir, name) == theirs);
+        }
+    }
+    // With the key in it, it is a write as any other.
+    CHECK_FALSE(write(h, "read.env", "PORT=2\n" + theirs.substr(7)).is_error);
+
+    // A source that names the header of a private key has no key, but lol.db has the mark from
+    // there to the end of the text: a write from that history would lose all of it.
+    const auto source =
+        std::format("if (has(\"{}\")) {{\n    parse();\n}}\n", lol::test::kPemBegin);
+    put(h.dir, "parse.cpp", source);
+    read_it(h, "parse.cpp");
+    CHECK(write(h, "parse.cpp", "if (has(\"" + mark).is_error);
+    CHECK(slurp(h.dir, "parse.cpp") == source);
+
+    // A text about the marks, in a file without a key: failure first, it was refused there.
+    put(h.dir, "keys.md", "What lol does with keys.\n");
+    read_it(h, "keys.md");
+    CHECK_FALSE(write(h, "keys.md", "What lol writes: " + mark + "\n").is_error);
+    CHECK(slurp(h.dir, "keys.md") == "What lol writes: " + mark + "\n");
+
+    // One that has a mark, and a key as well: failure first, one more mark went over the key.
+    const auto both = std::format("A={}\nB={}\n", mark, lol::test::kFakeKey);
+    put(h.dir, "both.env", both);
+    read_it(h, "both.env");
+    const auto more = write(h, "both.env", std::format("A={0}\nB={0}\n", mark));
+    CHECK(more.is_error);
+    CHECK(has(more.content, "change the other lines with edit"));
+    CHECK(slurp(h.dir, "both.env") == both);
+    // Failure first: the file's own mark was counted for the one that stood in the key's place.
+    CHECK(write(h, "both.env", std::format("B={}\n", mark)).is_error);
+    CHECK(slurp(h.dir, "both.env") == both);
+    // One more of them is no loss while the key is there.
+    CHECK_FALSE(write(h, "both.env", std::format("C={}\n{}", mark, both)).is_error);
+    CHECK_FALSE(write(h, "both.env", "PORT=1\n").is_error); // without one, what goes is meant to
+
+    // And a new file, an empty one, and one that has them already.
+    CHECK_FALSE(write(h, "new.md", text).is_error);
+    put(h.dir, "empty.md", "");
+    read_it(h, "empty.md");
+    CHECK_FALSE(write(h, "empty.md", text).is_error);
+    put(h.dir, "about.md", "What lol writes: " + mark + "\n");
+    read_it(h, "about.md");
+    CHECK_FALSE(write(h, "about.md", "Now: " + mark + "\n").is_error);
+    CHECK(slurp(h.dir, "about.md") == "Now: " + mark + "\n");
+}
+
+TEST_CASE("write: a mark goes over no key, whatever line ends it or the file has",
+          "[tools][write]") {
+    // Failure first: a key of `\n` was none in a file of `\r\n`, nor the other way round.
+    const std::string lf = "alpha-1111\nbravo-2222\ncharlie-3333";
+    const std::string crlf = "alpha-1111\r\nbravo-2222\r\ncharlie-3333";
+    const auto configured = GENERATE_COPY(lf, crlf);
+    const auto written = GENERATE_COPY(lf, crlf);
+    const lol::config::Scrubber known{std::vector{configured}};
+    ToolHarness h;
+    h.services.scrubber = [&known] { return &known; };
+    const auto theirs = std::format("PORT=1\r\nKEY=\"{}\"\r\n", written);
+    put(h.dir, "a.env", theirs);
+    read_it(h, "a.env");
+    for (const auto mark : {lol::config::kRedacted, lol::config::kHeaderNamed}) {
+        const auto r = write(h, "a.env", std::format("PORT=2\nKEY=\"{}\"\n", mark));
+        CAPTURE(configured, written, r.content);
+        CHECK(r.is_error);
+        CHECK(has(r.content, "in your text stands for a key"));
+        CHECK(slurp(h.dir, "a.env") == theirs);
+    }
+}
+
+TEST_CASE("write: a key that the file has twice is not lost at one place", "[tools][write]") {
+    // Failure first: the one that the text kept was taken for both.
+    const std::string one = "alpha-1111\nbravo-2222";
+    const std::string longer = one + "\ncharlie-3333"; // the other one is a part of it
+    const lol::config::Scrubber known{std::vector{one, longer}};
+    ToolHarness h;
+    h.services.scrubber = [&known] { return &known; };
+    const auto attempt = [&](const std::string& theirs, const std::string& ours) {
+        put(h.dir, "a.env", theirs);
+        read_it(h, "a.env");
+        const auto r = write(h, "a.env", ours);
+        CAPTURE(theirs, ours, r.content);
+        CHECK(slurp(h.dir, "a.env") == (r.is_error ? theirs : ours));
+        CHECK(has(r.content, "change the other lines with edit") == r.is_error);
+        return !r.is_error;
+    };
+    const auto twice = std::format("A=\"{0}\"\nB=\"{0}\"\n", one);
+    CHECK_FALSE(attempt(twice, std::format("A=\"{}\"\n", one)));
+    CHECK_FALSE(attempt(twice, std::format("A=\"{}\"\nB=\"\"\n", one)));
+    CHECK(attempt(twice, "PORT=1\n" + twice));
+    const auto both = std::format("A=\"{}\"\nB=\"{}\"\n", one, longer);
+    CHECK_FALSE(attempt(both, std::format("B=\"{}\"\n", longer)));
+    CHECK_FALSE(attempt(both, twice));
+    CHECK(attempt(both, std::format("B=\"{}\"\nA=\"{}\"\n", longer, one))); // in any order
+}
+
+TEST_CASE("write: keys that share letters in the text are all there", "[tools][write]") {
+    // Failure first: the longer one took the only place of the shorter one, and it was refused.
+    const std::string mark(lol::config::kRedacted);
+    const lol::config::Scrubber known{std::vector<std::string>{"abcdefghijkl", "ijklmnop"}};
+    ToolHarness h;
+    h.services.scrubber = [&known] { return &known; };
+    put(h.dir, "a.env", "abcdefghijkl\nijklmnop\n");
+    read_it(h, "a.env");
+    const auto r = write(h, "a.env", mark + "\nabcdefghijklmnop\nabcdefghijkl\n");
+    INFO(r.content);
+    CHECK_FALSE(r.is_error);
+}
+
+TEST_CASE("write: a key that a text has twice with shared letters is there once",
+          "[tools][write]") {
+    // Failure first: one value held both, and the other setting lost its key to a mark.
+    const lol::config::Scrubber known{std::vector<std::string>{"abc123abc"}};
+    ToolHarness h;
+    h.services.scrubber = [&known] { return &known; };
+    const std::string theirs = "A=abc123abc\nB=abc123abc\n";
+    put(h.dir, "a.env", theirs);
+    read_it(h, "a.env");
+    const auto r =
+        write(h, "a.env", std::format("A=abc123abc123abc\nB={}\n", lol::config::kRedacted));
+    INFO(r.content);
+    CHECK(r.is_error);
+    CHECK(slurp(h.dir, "a.env") == theirs);
+}
+
+TEST_CASE("write: many keys cost a pass over the text, not one each", "[tools][write]") {
+    // Failure first: the text was searched from its start for each key that the file has.
+    const std::string mark(lol::config::kRedacted);
+    ToolHarness h;
+    h.services.scrubber = lol::test::fake_keys;
+    const auto searched = [&h](const std::string& theirs, const std::string& ours, bool refused) {
+        put(h.dir, "a.log", theirs);
+        read_it(h, "a.log");
+        const auto before = lol::config::bytes_searched();
+        const auto r = write(h, "a.log", ours);
+        INFO(r.content.substr(0, 300));
+        CHECK(r.is_error == refused);
+        // The file and what is searched twice of it, then the text: for marks, for the first key,
+        // and for all of them, with those themselves.
+        CHECK(lol::config::bytes_searched() - before <
+              theirs.size() + 64UZ * 1024 + 4 * (ours.size() + 1024));
+    };
+    const std::string plain(1024UZ * 1024, '.');
+    std::string copies;
+    for (int i = 0; i < 100'000; ++i) {
+        copies += std::format("{}\n", lol::test::kFakeKey);
+    }
+    searched(copies, std::format("{}{}\n{}\n", mark, plain, lol::test::kFakeKey), true);
+    searched(copies, mark + plain + copies, false);
+    // As many different ones, in another order and with one of them gone.
+    const auto token = [](int i) { return std::format("ghp_{:036}\n", i); }; // made up
+    std::string different;
+    std::string turned;
+    for (int i = 0; i < 20'000; ++i) {
+        different += token(i);
+        turned += token(19'999 - i);
+    }
+    searched(different, mark + plain + turned, false);
+    searched(different, mark + plain + turned.substr(41), true);
+}
+
+TEST_CASE("write: a key over several lines, in a text of other line ends and in a committed file",
+          "[tools][write]") {
+    const std::string key = "alpha-1111\nbravo-2222";
+    const lol::config::Scrubber known{std::vector{key}};
+    ToolHarness h;
+    const auto theirs = std::format("a = 1\nkey = \"{}\"\n", key);
+    put(h.dir, "a.env", theirs);
+    put(h.dir, "read.env", theirs);
+    git(h, "init -q && git add a.env");
+    git(h, "-c user.name=t -c user.email=t@example.com commit -qm base");
+    h.services.scrubber = [&known] { return &known; }; // not before: a known key is not committed
+    // The key is there, though the model wrote its lines with the ends of another system.
+    read_it(h, "read.env");
+    const auto dos = write(h, "read.env", "key = \"alpha-1111\r\nbravo-2222\"\r\na = 2\r\n");
+    INFO(dos.content);
+    CHECK_FALSE(dos.is_error);
+    // Nothing is lost where git has the file as it is, and the result says how to get it back.
+    const auto kept = write(h, "a.env", "a = 2\n");
+    INFO(kept.content);
+    CHECK_FALSE(kept.is_error);
+    CHECK(has(kept.content, "git checkout HEAD -- "));
+}
+
+TEST_CASE("write: no more keys are held than the text has room for", "[tools][write]") {
+    // A dump of tokens: the text has the first of them, and that is no reason to keep them all.
+    ToolHarness h;
+    std::string dump;
+    for (int i = 0; dump.size() < 9UZ * 1024 * 1024; ++i) {
+        dump += std::format("ghp_{:036}\n", i); // made up
+    }
+    put(h.dir, "a.log", dump);
+    const auto before = lol::config::bytes_searched();
+    const auto r = write(h, "a.log", std::format("ghp_{:036}\n{}\n", 0, lol::config::kRedacted));
+    CHECK(has(r.content, "in your text stands for a key"));
+    CHECK(lol::config::bytes_searched() - before < 5UZ * 1024 * 1024);
+}
+
+TEST_CASE("write: looking for a key stops at the first one", "[tools][write]") {
+    ToolHarness h;
+    h.services.scrubber = lol::test::fake_keys;
+    const auto path = put(h.dir, "a.log", std::format("KEY={}\n", lol::test::kFakeKey));
+    std::filesystem::resize_file(path, 200UZ * 1024 * 1024); // a hole behind it: no disk used
+    const auto before = lol::config::bytes_searched();
+    const auto r = write(h, "a.log", std::format("KEY={}\n", lol::config::kRedacted));
+    CHECK(has(r.content, "in your text stands for a key"));
+    CHECK(lol::config::bytes_searched() - before < 5UZ * 1024 * 1024);
 }
 
 TEST_CASE("write: a refusal that cannot show the file does not count as a read", "[tools][write]") {

@@ -429,7 +429,7 @@ private:
             auto& [ec, n] = awaited;
             self->stderr_tail_.append(buf.data(), n);
             const auto kept =
-                kStderrTail + std::max(config::kLongestSecret, self->longest_secret());
+                kStderrTail + std::max(config::longest_secret(nullptr), self->longest_secret());
             if (self->stderr_tail_.size() > 2 * kept) {
                 self->stderr_tail_.erase(0, self->stderr_tail_.size() - kept);
             }

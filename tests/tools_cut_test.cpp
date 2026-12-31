@@ -146,6 +146,45 @@ TEST_CASE("cut: a result that names the header of a private key keeps its end",
     CHECK(found.ends_with(tail));
 }
 
+TEST_CASE("cut: a result that names the header of a private key loses no failure to it",
+          "[tools][executor][cut]") {
+    // Failure first: from the header to the last name of a test all was taken for a key, so the
+    // result's start ended in front of it, and its end began behind.
+    const auto note = [](std::size_t, std::size_t) { return std::string("[left out]"); };
+    // In front of all, and near the place where the end begins.
+    for (const auto& log :
+         {lol::test::log_of_requests(900), steps(0, 2000) + lol::test::log_of_requests(200)}) {
+        const auto shown = keep_ends(log, 20'000, note);
+        const auto at = shown.find("[left out]\n");
+        REQUIRE(at != std::string::npos);
+        CHECK(at > kKeepHead - 100);
+        CHECK(shown.size() - at > kKeepTail - 100);
+        CHECK(log.starts_with(shown.substr(0, at)));
+        CHECK(log.ends_with(shown.substr(at + 11)));
+    }
+}
+
+TEST_CASE("cut: a shortened result says how much of the original is left out",
+          "[tools][executor][cut]") {
+    // Failure first: marks are shorter than what they stand for, and that counted, too.
+    std::string text = steps(0, 800) + std::string(kHeader) + "\n";
+    for (int i = 0; i < 400; ++i) {
+        text += "=== RUN   TestParsePKCS8PrivateKey\n";
+    }
+    std::size_t left_out = 0;
+    const auto shown = keep_ends(text, 20'000, [&left_out](std::size_t, std::size_t bytes) {
+        left_out = bytes;
+        return std::string("[left out]");
+    });
+    const auto at = shown.find("[left out]\n");
+    REQUIRE(at != std::string::npos);
+    const auto tail = std::string_view(shown).substr(at + 11);
+    CHECK(tail.starts_with("=== RUN   " + std::string(lol::config::kRedacted) + "\n"));
+    CHECK(left_out == text.size() - at -
+                          (static_cast<std::size_t>(std::ranges::count(tail, '\n')) *
+                           std::string_view("=== RUN   TestParsePKCS8PrivateKey\n").size()));
+}
+
 TEST_CASE("cut: the arguments of a refused call", "[tools][executor][cut]") {
     for (const auto at : offsets()) {
         CAPTURE(at);
@@ -370,7 +409,8 @@ TEST_CASE("cut: a line of a CI log", "[tools][forge][cut]") {
         const auto digest =
             forge::digest_log("error: " + keys_from(at, 900) + "\n", 5, 100, 300, &rig.scrubber);
         CHECK(digest.contains("…"));
-        CHECK(digest.contains(kFakeKey));
+        CHECK(digest.contains(lol::config::kRedacted)); // all of it is scrubbed before it is cut
+        CHECK_FALSE(digest.contains(kFakeKey));
         CHECK_FALSE(holds_cut_key(digest));
     }
 }

@@ -6,7 +6,6 @@ import { cpSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } fro
 import { availableParallelism, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { type Ctx, clangNote, full, type Stage, scoped, stagesFrom, syntaxOnly } from './check';
-import { installGcc } from './gcc-syntax';
 import { bareBox } from './lib/bare-box';
 import { DEPS_RECORD } from './lib/cmake';
 import { EXIT, type ScriptExit } from './lib/exit';
@@ -15,6 +14,7 @@ import { Git } from './lib/git';
 import { Steps, timeLimited } from './lib/log';
 import { PINNED_TOOLS, storedPath, type ToolName } from './lib/pinned-tools';
 import { waitingJobs } from './lib/toolchain';
+import { installGcc } from './syntax';
 
 const repo = join(import.meta.dir, '..');
 const logs = mkdtempSync(join(tmpdir(), 'lol-check-test-'));
@@ -54,6 +54,13 @@ function ctx(handler: Handler, env: Record<string, string> = {}, root = repo) {
     env: quiet,
   };
   return { c, calls: fake.calls };
+}
+
+/** CI's compilers on PATH. Its GCC is the first choice wherever it is: with it here, no other one of
+ * this machine counts. */
+function ciCompilers(): void {
+  for (const cxx of ['g++-14', 'clang++-19'])
+    writeFileSync(join(sandbox, cxx), '#!/bin/sh\nexit 1\n', { mode: 0o755 });
 }
 
 const everyStep: Handler = (argv) => (argv[0] === 'git' ? { stdout: 'bin/check\n' } : {});
@@ -130,7 +137,7 @@ describe('scoped', () => {
     expect(steps.slice(0, 2)).toEqual(['bin/check-public-tree', 'bun scripts/deps.ts']);
   });
 
-  test('a second GCC reads the touched files after the build; then the tests, and clang-tidy, the slowest, last', async () => {
+  test("a second GCC and CI's Clang read the touched files after the build; then the tests, and clang-tidy, the slowest, last", async () => {
     const net = [{ name: 'net: x', properties: [{ name: 'LABELS', value: ['net'] }] }];
     const file = join(sandbox, 'src/lol/net/x.cpp');
     for (const dir of ['src/lol/net', 'build/debug'])
@@ -140,8 +147,7 @@ describe('scoped', () => {
       join(sandbox, 'build/debug/compile_commands.json'),
       JSON.stringify([{ directory: sandbox, file, command: `c++ -c ${file}` }]),
     );
-    // CI's own is the first choice wherever it is: with it here, no other GCC of the machine counts.
-    writeFileSync(join(sandbox, 'g++-14'), '#!/bin/sh\nexit 1\n', { mode: 0o755 });
+    ciCompilers();
     const stepsFor = async (built: number): Promise<string[]> => {
       const answer: Handler = (argv) => {
         if (argv.includes('-dumpversion')) return { stdout: argv[0]?.split('-')[1] ?? '' };
@@ -156,10 +162,11 @@ describe('scoped', () => {
       return names(ran).filter((n) => /^(cmake --build|bun|ctest|bin\/tidy)/.test(n));
     };
     const before = ['bun scripts/deps.ts', 'cmake --build'];
+    const reads = 'bun scripts/syntax.ts';
     const after = ['ctest --preset', 'bin/tidy --preset'];
-    expect(await stepsFor(16)).toEqual([...before, 'bun scripts/gcc-syntax.ts', ...after]);
-    // Built with CI's own GCC: it has read them already.
-    expect(await stepsFor(14)).toEqual([...before, ...after]);
+    expect(await stepsFor(16)).toEqual([...before, reads, reads, ...after]);
+    // Built with CI's own GCC, which has read them already: Clang alone.
+    expect(await stepsFor(14)).toEqual([...before, reads, ...after]);
   });
 
   test('tooling, a workflow too, runs the scripts stage: the tests, the rule, the workflow linters', async () => {
@@ -226,7 +233,7 @@ describe('--syntax', () => {
   /** What a run on `paths` ends with, says, and has the compilers read. */
   async function syntax(root: string, paths: readonly string[], red = false) {
     const child: Handler = (argv, o) =>
-      red && argv[1] === 'scripts/gcc-syntax.ts' ? { code: 1 } : answer(argv, o);
+      red && argv[1] === 'scripts/syntax.ts' ? { code: 1 } : answer(argv, o);
     const { c, calls } = ctx(child, {}, root);
     const said: string[] = [];
     const steps = new Steps({
@@ -240,12 +247,12 @@ describe('--syntax', () => {
       { ...c, steps },
       paths.map((f) => join(root, f)),
     ).catch((e: ScriptExit) => e);
-    const ran = calls.filter((a) => a[1] === 'scripts/gcc-syntax.ts');
+    const ran = calls.filter((a) => a[1] === 'scripts/syntax.ts');
     return {
       code: typeof end === 'number' ? end : end.code,
       why: typeof end === 'number' ? '' : end.message,
       said: said.join(''),
-      gccs: ran.map((a) => a[2]),
+      compilers: ran.map((a) => a[2]),
       read: ran.map((a) => a.slice(4)),
       builds: new Set(ran.map((a) => a[3])),
     };
@@ -263,9 +270,8 @@ describe('--syntax', () => {
     }
   });
 
-  test("the build's own GCC and the one nearest CI's read the files; nothing builds or queues", async () => {
-    // CI's own is the first choice wherever it is: with it here, no other GCC of the machine counts.
-    writeFileSync(join(sandbox, 'g++-14'), '#!/bin/sh\nexit 1\n', { mode: 0o755 });
+  test("the build's own GCC, the one nearest CI's and CI's Clang read the files; nothing builds or queues", async () => {
+    ciCompilers();
     const read = async (cxx: string): Promise<(string | undefined)[]> => {
       const root = built(cxx);
       const r = await syntax(root, ['src/a.cpp', 'src/a.hpp', 'a.md']);
@@ -273,25 +279,28 @@ describe('--syntax', () => {
       expect(r.said).toContain('2 C++ file(s)');
       expect(r.builds).toEqual(new Set([join(root, 'build/debug')]));
       for (const files of r.read) expect(files).toEqual(['src/a.cpp', 'src/a.hpp']);
-      return r.gccs;
+      return r.compilers;
     };
-    expect(await read('/usr/bin/g++-16')).toEqual(['/usr/bin/g++-16', 'g++-14']);
-    expect(await read('/usr/bin/g++-14')).toEqual(['/usr/bin/g++-14']);
-    expect(await read('/usr/bin/clang++-19')).toEqual(['g++-14']);
+    expect(await read('/usr/bin/g++-16')).toEqual(['/usr/bin/g++-16', 'g++-14', 'clang++-19']);
+    expect(await read('/usr/bin/g++-14')).toEqual(['/usr/bin/g++-14', 'clang++-19']);
+    // A Clang's build had Linux's 64-bit types: it reads them again with a Mac's.
+    expect(await read('/usr/bin/clang++-19')).toEqual(['g++-14', 'clang++-19']);
   });
 
   test('a file that no flags are known for is no pass: 75 names it, and the count leaves it out', async () => {
+    ciCompilers();
     const root = built('/usr/bin/g++-14');
     const some = await syntax(root, ['src/new.hpp', 'cmake/pch.hpp']);
     expect(some.code).toBe(EXIT.refused);
     expect(some.why).toContain('cmake/pch.hpp');
     expect(some.why).not.toContain('new.hpp');
-    expect(some.read).toEqual([['src/new.hpp']]); // included by nothing: read all the same
+    // Included by nothing: read all the same, by each of the two.
+    expect(some.read).toEqual([['src/new.hpp'], ['src/new.hpp']]);
     expect(some.said).toContain('1 C++ file(s)');
     const none = await syntax(root, ['cmake/pch.hpp']);
-    expect({ code: none.code, gccs: none.gccs, said: none.said }).toEqual({
+    expect({ code: none.code, compilers: none.compilers, said: none.said }).toEqual({
       code: EXIT.refused,
-      gccs: [],
+      compilers: [],
       said: '',
     });
     // What a compiler refused is the news, not what was not read.
@@ -305,8 +314,12 @@ describe('--syntax', () => {
     try {
       process.env['PATH'] = join(root, 'src'); // no compiler of this machine
       const bare = await syntax(root, ['src/a.cpp']);
-      expect(bare).toMatchObject({ code: EXIT.refused, gccs: [] });
+      expect(bare).toMatchObject({ code: EXIT.refused, compilers: [] });
       expect(bare.why).toContain(`--syntax needs a GCC: ${installGcc()}`);
+      // No Clang is no refusal: what it would have read is CI's to find, and the summary says so.
+      const noClang = await syntax(built('/usr/bin/g++-14'), ['src/a.cpp']);
+      expect(noClang).toMatchObject({ code: EXIT.scoped, compilers: ['/usr/bin/g++-14'] });
+      expect(noClang.said).toContain('no clang++-19 here');
     } finally {
       process.env['PATH'] = path;
     }

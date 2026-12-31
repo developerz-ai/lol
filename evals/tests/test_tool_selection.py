@@ -4,13 +4,16 @@ Run: python3 -m unittest discover -s evals/tests
 """
 
 import contextlib
+import http.client
 import importlib.util
 import io
 import json
 import sys
 import tempfile
 import unittest
+import urllib.error
 from pathlib import Path
+from unittest import mock
 
 HERE = Path(__file__).resolve().parent
 spec = importlib.util.spec_from_file_location("tool_selection", HERE.parent / "tool_selection.py")
@@ -204,6 +207,16 @@ class TestCasesAndSurface(unittest.TestCase):
             "usage": {"prompt_tokens": 10, "completion_tokens": 2, "cost": 0.001}})
         self.assertEqual((call, cost, tin, tout), (ts.Call("read", {"path": "a"}), 0.001, 10, 2))
 
+    def test_with_an_own_upstream_key_the_fee_alone_is_not_the_cost(self):
+        for details, want in (({"upstream_inference_cost": 0.01}, 0.0105), ({}, None)):
+            for message in ({"content": "hi"}, {"content": ""},
+                            {"tool_calls": [{"function": {"name": "read", "arguments": "{}"}}]}):
+                with self.subTest((details, message)):
+                    _, cost, _, _ = ts.first_call_from({
+                        "choices": [{"message": message}],
+                        "usage": {"cost": 0.0005, "is_byok": True, "cost_details": details}})
+                    self.assertEqual(cost, want)
+
     def test_a_plain_answer_is_no_call_and_unknown_cost(self):
         call, cost, _, _ = ts.first_call_from({"choices": [{"message": {"content": "hi"}}]})
         self.assertEqual((call.name, cost), (None, None))
@@ -216,6 +229,9 @@ class TestCasesAndSurface(unittest.TestCase):
 
     def test_samples_paid_for_before_a_stop_are_saved(self):
         class Model:
+            def bound(self, prompt):
+                return 0.6
+
             def first_call(self, prompt):
                 return ts.Call("read", {"path": "x"}), 0.6, 1, 1
 
@@ -253,6 +269,273 @@ class TestCasesAndSurface(unittest.TestCase):
         with contextlib.redirect_stderr(io.StringIO()) as err:
             self.assertEqual(ts.main(["--model", "m"]), 1)
         self.assertIn("--max-cost", err.getvalue())
+
+
+class Scripted:
+    """A model that answers every goal in words, for a cent; `calls` has the goals."""
+
+    def __init__(self, calls: list):
+        self.calls = calls
+
+    def bound(self, prompt):
+        return 0.01
+
+    def first_call(self, prompt):
+        self.calls.append(prompt)
+        return ts.Call(None, {}), 0.01, 1, 1
+
+
+PRICE = ts.harness.budget.Prices(prompt=1e-6, completion=2e-6, request=0.001)
+
+
+class TestBudget(unittest.TestCase):
+    """--budget: the cap comes from the pool, and what the run spent goes back into it."""
+
+    def main(self, *argv, spent=0.0, cost: float | None = 0.01, second: BaseException | None = None,
+             files: dict[str, str] | None = None, model=None):
+        """A paid run of the real cases on the month's pool: its exit code, its calls, what it
+        said and the ledger's rows of the run. Its second call raises `second`; `files` are there
+        before it, and must be as they were after it."""
+        calls = []
+
+        class Model:
+            def __init__(self, model, surface):
+                pass
+
+            def bound(self, prompt):
+                return 0.02 if cost is None else cost
+
+            def first_call(self, prompt):
+                calls.append(prompt)
+                if second and len(calls) == 2:
+                    raise second
+                return ts.Call(None, {}), cost, 1, 1
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ledger = Path(tmp) / "budget.jsonl"
+            ledger.write_text(
+                json.dumps({"t": "allocate", "pool": "month", "usd": 10, "per_run": 2}) + "\n"
+                + json.dumps({"t": "spend", "pool": "2027-01", "usd": spent, "run": "r1"}) + "\n")
+            for name, text in (files or {}).items():
+                (Path(tmp) / name).write_text(text)
+            said = io.StringIO()
+            with (mock.patch.object(ts.harness.budget, "LEDGER", ledger),
+                  mock.patch.object(ts.harness.budget, "month", lambda: "2027-01"),
+                  mock.patch.object(ts, "OpenRouter", model or Model),
+                  contextlib.redirect_stdout(said), contextlib.redirect_stderr(said)):
+                try:
+                    code = ts.main(["--model", "m", "--k", "1", "--budget", "month",
+                                    *(a.replace("TMP", tmp) for a in argv)])
+                except SystemExit as e:
+                    code = e.code
+            for name, text in (files or {}).items():
+                self.assertEqual((Path(tmp) / name).read_text(), text)
+            return code, calls, said.getvalue(), ts.harness.budget.read(ledger)[2:]
+
+    def test_the_run_is_capped_by_the_pool_and_records_its_spend(self):
+        code, calls, said, rows = self.main("--max-cost", "5", "--out", "TMP/r.md")
+        self.assertEqual(code, 0, said)
+        self.assertIn("may spend $2.0000", said)
+        self.assertEqual([(r["pool"], r["usd"], r["run"]) for r in rows],
+                         [("2027-01", round(0.01 * len(calls), 6), "r.jsonl")])
+
+    def test_a_run_stopped_at_the_cap_records_what_it_spent(self):
+        code, calls, said, rows = self.main("--out", "TMP/r.md", cost=0.9)
+        self.assertEqual((code, len(calls)), (1, 2), said)  # a third call would pass the $2
+        self.assertEqual([r["usd"] for r in rows], [1.8])
+
+    def test_a_call_whose_answer_never_came_is_recorded_as_unknown(self):
+        # It was recorded as nothing, and the next run was offered its money again.
+        for ended, want in ((SystemExit(143), 143), (ts.EvalError("provider answered 500"), 1)):
+            with self.subTest(repr(ended)):
+                code, calls, said, rows = self.main("--out", "TMP/r.md", second=ended)
+                self.assertEqual((code, len(calls)), (want, 2), said)
+                self.assertEqual([r["usd"] for r in rows], [None])
+                self.assertIn("at least $0.0100", rows[0]["note"])
+
+    def test_a_definite_refusal_costs_nothing_and_no_other_failure_does(self):
+        code, calls, said, rows = self.main("--out", "TMP/r.md", second=ts.Refused("provider answered 401"))
+        self.assertEqual((code, len(calls), [r["usd"] for r in rows]), (1, 2, [0.01]), said)
+        for code, kind in ((403, ts.Refused), (500, ts.EvalError)):
+            failure = urllib.error.HTTPError("u", code, "", None, io.BytesIO(b"why"))
+            with (failure, self.subTest(code), self.assertRaisesRegex(ts.EvalError, f"{code}.*why") as e,
+                  mock.patch.object(ts.urllib.request, "urlopen", side_effect=failure)):
+                self.real_model().first_call("p")
+            self.assertIs(type(e.exception), kind)
+
+    def test_a_reply_that_breaks_off_is_a_call_of_unknown_cost(self):
+        # A traceback, and of an error's own page too.
+        broken = mock.MagicMock()
+        broken.__enter__.return_value.read.side_effect = http.client.IncompleteRead(b"{")
+        page = urllib.error.HTTPError("u", 500, "", None, None)
+        self.addCleanup(page.close)
+        for how in ({"return_value": broken}, {"side_effect": page}):
+            with (self.subTest(how), self.assertRaisesRegex(ts.EvalError, "request failed") as e,
+                  mock.patch.object(page, "read", side_effect=http.client.IncompleteRead(b"{")),
+                  mock.patch.object(ts.urllib.request, "urlopen", **how)):
+                self.real_model().first_call("p")
+            self.assertIs(type(e.exception), ts.EvalError)
+
+    def test_a_key_no_request_can_carry_is_refused_before_the_run_is_on_record(self):
+        # The end of a line of a file from Windows: the null stood in the ledger for a call that never
+        # connected.
+        with (mock.patch.dict(ts.os.environ, {"OPENROUTER_API_KEY": "sk-x\r"}),
+              mock.patch.object(ts.harness.budget, "fetch_prices", return_value=PRICE),
+              mock.patch.object(ts.urllib.request, "urlopen", side_effect=ValueError("Invalid header"))):
+            code, _, said, rows = self.main("--out", "TMP/r.md", model=ts.OpenRouter)
+        self.assertEqual((code, rows), (1, []), said)
+        self.assertIn("OPENROUTER_API_KEY", said)
+        self.assertNotIn("sk-x", said)
+
+    def real_model(self, price=PRICE):
+        with (mock.patch.dict(ts.os.environ, {"OPENROUTER_API_KEY": "k"}),
+              mock.patch.object(ts.harness.budget, "fetch_prices", return_value=price)):
+            return ts.OpenRouter("m", SURFACE)
+
+    def test_a_first_call_that_may_cost_more_than_is_left_is_not_sent(self):
+        # Only what a call had cost held the next one back, so the first one always went out.
+        code, calls, said, rows = self.main("--out", "TMP/r.md", spent=9.99, cost=0.02)
+        self.assertEqual((code, calls, [r["usd"] for r in rows]), (1, [], [0.0]), said)
+        self.assertIn("before the cap", said)
+
+    def test_the_bound_is_of_the_request_that_goes_out_at_prices_no_endpoint_may_pass(self):
+        model, sent = self.real_model(), []
+
+        def urlopen(request, timeout):
+            sent.append(request.data)
+            raise ts.urllib.error.URLError("down")
+
+        with mock.patch.object(ts.urllib.request, "urlopen", urlopen), self.assertRaises(ts.Refused):
+            model.first_call("p")
+        self.assertAlmostEqual(model.bound("p"), 0.001 + len(sent[0]) * 1e-6 + ts.MAX_TOKENS * 2e-6)
+        self.assertEqual(json.loads(sent[0])["provider"]["max_price"],
+                         {"prompt": 1.0, "completion": 2.0, "request": 0.001})
+
+    def test_a_report_beside_the_ledger_never_takes_the_ledger_for_its_samples(self):
+        # `budget.md` puts its samples in `budget.jsonl`: every allocation and spend was gone.
+        for out in ("TMP/budget.md", "TMP/budget", "TMP/budget.v2"):
+            with self.subTest(out):
+                code, calls, said, rows = self.main("--out", out)
+                self.assertEqual((code, calls, rows), (1, [], []), said)
+                self.assertIn("is an eval budget ledger", said)
+                self.assertNotIn("may spend", said)
+
+    def test_a_result_that_is_there_is_never_written_over(self):
+        for name in ("r.md", "r.jsonl"):
+            with self.subTest(name):
+                code, calls, said, rows = self.main("--out", "TMP/r.md", files={name: "of last month"})
+                self.assertEqual((code, calls, rows), (1, [], []), said)
+                self.assertIn("never written over", said)
+
+    def test_of_two_runs_onto_one_new_result_the_second_pays_for_nothing(self):
+        # Without --budget both saw that it was not there: one file held both runs' samples, and the
+        # second report was written over the first.
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "r.md"
+            calls, codes = [], []
+
+            def main():
+                codes.append(ts.main(["--model", "m", "--k", "1", "--max-cost", "1", "--out", str(out)]))
+
+            class Model(Scripted):
+                def __init__(self, model, surface):
+                    super().__init__(calls)
+                    if not codes:  # the other run passes by, while this one fetches the prices
+                        codes.append(None)
+                        main()
+
+            with (mock.patch.object(ts, "OpenRouter", Model), contextlib.redirect_stdout(io.StringIO()),
+                  contextlib.redirect_stderr(io.StringIO()) as err):
+                main()
+            self.assertEqual(codes, [None, 0, 1], err.getvalue())
+            self.assertIn("never written over", err.getvalue())
+            self.assertEqual(len(calls), len(ts.load_cases()))
+            self.assertEqual(len(out.with_suffix(".jsonl").read_text().splitlines()), len(calls))
+
+    def test_a_run_whose_first_call_was_refused_can_be_started_again(self):
+        # The sample file stood there, empty: with the key mended, "a result is never written over".
+        with tempfile.TemporaryDirectory() as tmp:
+            out, calls, refused = Path(tmp) / "r.md", [], [ts.Refused("provider answered 401")]
+
+            class Model(Scripted):
+                def __init__(self, model, surface):
+                    super().__init__(calls)
+
+                def first_call(self, prompt):
+                    if refused:
+                        raise refused.pop()
+                    return super().first_call(prompt)
+
+            for code, words in ((1, "401"), (0, ""), (1, "never written over")):
+                with (self.subTest(words), mock.patch.object(ts, "OpenRouter", Model),
+                      contextlib.redirect_stdout(io.StringIO()),
+                      contextlib.redirect_stderr(io.StringIO()) as err):
+                    self.assertEqual(ts.main(["--model", "m", "--k", "1", "--max-cost", "1",
+                                              "--out", str(out)]), code)
+                    self.assertIn(words, err.getvalue())
+                    self.assertEqual(out.exists(), words != "401", "no samples, no report")
+            self.assertEqual(len(calls), len(ts.load_cases()))
+            self.assertEqual(len(out.with_suffix(".jsonl").read_text().splitlines()), len(calls))
+
+    def test_a_report_that_came_meanwhile_is_not_written_over(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out, calls = Path(tmp) / "r.md", []
+
+            class Model(Scripted):
+                def __init__(self, model, surface):
+                    super().__init__(calls)
+                    out.write_text("of another run")
+
+            with (mock.patch.object(ts, "OpenRouter", Model), contextlib.redirect_stderr(io.StringIO()),
+                  contextlib.redirect_stdout(io.StringIO()) as said):
+                self.assertEqual(ts.main(["--model", "m", "--k", "1", "--max-cost", "1",
+                                          "--out", str(out)]), 1)
+            self.assertEqual(out.read_text(), "of another run")
+            self.assertIn("# Tool selection: m", said.getvalue(), "it was paid for")
+
+    def test_a_report_that_could_not_be_written_stops_the_run_before_it_pays(self):
+        # A link to nothing: "not there" for one who asks for the file, and in the way of a new one.
+        with tempfile.TemporaryDirectory() as tmp:
+            out, calls = Path(tmp) / "r.md", []
+            out.symlink_to(Path(tmp) / "nothing")
+            with (mock.patch.object(ts, "OpenRouter", lambda *_: Scripted(calls)),
+                  contextlib.redirect_stdout(io.StringIO()),
+                  contextlib.redirect_stderr(io.StringIO()) as err):
+                self.assertEqual(ts.main(["--model", "m", "--k", "1", "--max-cost", "1",
+                                          "--out", str(out)]), 1)
+            self.assertEqual(calls, [])
+            self.assertIn("never written over", err.getvalue())
+
+    def test_a_cost_nobody_reported_is_recorded_as_unknown(self):
+        with mock.patch.object(ts.harness.Spend, "_key_usage", staticmethod(lambda: 1.0)):
+            for billing in ((), ("--billing", "openrouter")):  # the bill may come later: no second call
+                with self.subTest(billing):
+                    code, calls, said, rows = self.main("--out", "TMP/r.md", *billing, cost=None)
+                    self.assertEqual((code, len(calls)), (1, 1), said)
+                    self.assertEqual([r["usd"] for r in rows], [None])
+
+    def test_a_last_call_of_unknown_cost_fails_the_run_and_keeps_its_samples(self):
+        # No call comes after it, so nothing asked: exit 0, and the pool refused the next run.
+        with (tempfile.TemporaryDirectory() as tmp,
+              mock.patch.object(ts.harness.Spend, "_key_usage", staticmethod(lambda: 1.0))):
+            one, out = Path(tmp) / "one.jsonl", Path(tmp) / "r.md"
+            one.write_text(ts.CASES.read_text().splitlines()[0] + "\n")
+            code, calls, said, rows = self.main("--out", str(out), "--cases", str(one),
+                                                "--billing", "openrouter", cost=None)
+            samples = out.with_suffix(".jsonl").read_text().splitlines()
+        self.assertEqual((code, len(calls), [r["usd"] for r in rows]), (1, 1, [None]), said)
+        self.assertIn("never came", said)
+        self.assertEqual([json.loads(row)["cost_usd"] for row in samples], [None])
+
+    def test_a_spent_month_refuses_before_any_call(self):
+        code, calls, said, rows = self.main("--out", "TMP/r.md", spent=10.0)
+        self.assertEqual((code, calls, rows), (1, [], []))
+        self.assertIn("is spent", said)
+
+    def test_a_budgeted_run_names_the_file_that_proves_its_spend(self):
+        code, calls, said, rows = self.main()
+        self.assertEqual((code, calls, rows), (1, [], []))
+        self.assertIn("--out", said)
 
 
 class TestCommittedSuite(unittest.TestCase):

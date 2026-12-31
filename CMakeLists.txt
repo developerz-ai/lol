@@ -251,7 +251,7 @@ if(LOL_BUILD_TESTS)
   find_package(Catch2 3 CONFIG REQUIRED)
   include(cmake/discover_tests.cmake)
   file(GLOB LOL_TEST_SOURCES CONFIGURE_DEPENDS ${CMAKE_SOURCE_DIR}/tests/*_test.cpp)
-  include(cmake/test_part.cmake) # some of CI's legs build a part of them each (LOL_TEST_PART)
+  include(cmake/test_part.cmake) # some of CI's legs and TSan build a part of them
   add_executable(lol_tests ${LOL_TEST_SOURCES})
   target_include_directories(lol_tests PRIVATE tests)
   target_link_libraries(lol_tests PRIVATE lol_core Catch2::Catch2WithMain)

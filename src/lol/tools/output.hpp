@@ -14,6 +14,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <functional>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -49,6 +50,7 @@ public:
     OutputCapture(std::filesystem::path spill_path, Limits limits);
     OutputCapture(const OutputCapture&) = delete;
     OutputCapture& operator=(const OutputCapture&) = delete;
+    // What was moved from is only assigned to, or destroyed.
     OutputCapture(OutputCapture&&) noexcept;
     OutputCapture& operator=(OutputCapture&&) noexcept;
     ~OutputCapture();
@@ -62,12 +64,12 @@ public:
     // printing the same line forever, in one chunk or several, or a spinner, is silence; progress
     // dots are not).
     bool feed(std::string_view raw);
-    // Flushes the partial last line (call once the child's output ended).
+    // Flushes the partial last line (call once the child's output ended). Nothing is fed after it.
     void finish();
 
     // Called with each completed line as the model would see it (cleaned, before any cut). A line
-    // longer than 64 KiB is never held whole, so it is never passed: a ready line is short, and a
-    // piece of a longer one would fake a line start or end to `^`, `$`, `\A` and `\z`.
+    // longer than longest_line() is never held whole, so it is never passed: a ready line is short,
+    // and a piece of a longer one would fake a line start or end to `^`, `$`, `\A` and `\z`.
     void on_line(std::function<void(std::string_view)> fn) { on_line_ = std::move(fn); }
 
     // The line as far as it goes, without its break: a prompt, or what a last `\r` left standing.
@@ -86,7 +88,8 @@ public:
     [[nodiscard]] std::string render(bool failed = false) const;
     // Where the whole output is, or why there is no log: binary output is never logged.
     [[nodiscard]] std::string log_note() const;
-    // The last max_lines lines (≤ max_bytes), for a background task's wake-up reminder.
+    // The last max_lines lines (≤ max_bytes, and 4 KiB: as far back a key is known by what is
+    // held), for a background task's wake-up reminder.
     [[nodiscard]] std::string tail_text(std::size_t max_lines, std::size_t max_bytes) const;
     // The first lines that tell of a failure, but for the last `shown` lines (tail_text's), each as
     // `  <number>: <line>`; empty: none.
@@ -110,12 +113,34 @@ public:
 private:
     void sanitize(std::string_view raw);
     [[nodiscard]] bool in_escape(unsigned char c);
+    // From how long on a line is no longer held whole: 64 KiB, or so far that no key reaches from
+    // its start, or from a line above, to what is kept of its end.
+    [[nodiscard]] std::size_t longest_line() const;
     void end_line();
 
     [[nodiscard]] const config::Scrubber* known() const { return known_ ? known_() : nullptr; }
 
-    // tail_ without the lines of a private key that starts in what was let go.
-    [[nodiscard]] std::string_view shown_tail() const;
+    // tail_ and the unfinished line as it is shown: a key may end on that.
+    [[nodiscard]] std::string held() const;
+    // The line that is assembled as it is held and shown: one over kMaxLineInRam as its start and
+    // its end, as what went wrong is as often in the end (one line of JSON with the error last). A
+    // key that goes on in it from a line above, or may go on below, stays whole: by the part that
+    // a cut leaves nobody would know it.
+    [[nodiscard]] std::string shown_line() const;
+    [[nodiscard]] std::string line_start() const;
+    // What stands in front of it, as far as a key can go on from there. None: no key goes over
+    // several lines here.
+    [[nodiscard]] std::optional<std::string> above_line() const;
+    // What goes on behind head_, and what stands in front of tail_, as far as a key can.
+    [[nodiscard]] std::string below_head() const;
+
+    [[nodiscard]] const std::string& above_tail() const {
+        return elided_lines_ == 0 ? head_ : before_;
+    }
+
+    // head_ and held() without the lines of a key that goes over what was let go.
+    [[nodiscard]] std::string shown_head() const;
+    [[nodiscard]] std::string shown_tail() const;
     void push_line(std::string_view line); // with its newline
     void trim_tail();
     void spill_partial();
@@ -136,10 +161,19 @@ private:
         std::vector<Failure> placed;
         std::vector<Failure> others;
 
-        // Those of `text`, whose first line has the number `first`.
-        void look(std::string_view text, std::uint64_t first, const config::Scrubber* known);
+        // Those of the first `size` bytes of `held`, whose first line has the number `first`; none
+        // of a key that goes over several lines. `above`: what stands in front of it.
+        void look(std::string_view above,
+                  std::string_view held,
+                  std::size_t size,
+                  std::uint64_t first,
+                  const config::Scrubber* known);
         [[nodiscard]] std::string text(std::size_t max_lines) const;
     };
+
+    // Those of the lines let go that were not looked at yet, up to `until` in `text`: before_, and
+    // what comes behind it. Not at once as they go: a line of a key is known by its other lines.
+    void look_on(Failures& all, std::string_view text, std::size_t until) const;
 
     static constexpr std::size_t kNovelty = 256; // a line is new if it is not among the last N
 
@@ -149,16 +183,18 @@ private:
     std::filesystem::path spill_path_;
     Limits limits_;
     std::string line_; // the line being assembled, carried across chunks
-    // A line longer than kMaxPartialLine: its start as it is shown, and its end with what tells
+    // A line longer than longest_line(): its start as it is shown, and its end with what tells
     // whether the cut before it goes through a key. The whole line goes to the spill in pieces,
     // with no newline invented between them.
     std::string partial_head_;
     std::string partial_end_;
-    std::string last_line_; // the last completed line (its first kMaxLineInRam bytes at most)
-    std::string head_;      // whole lines, each with its newline
-    std::string tail_;      // the same: what came after them, less what was let go
-    Failures gone_;         // of the lines let go
-    std::string before_;    // the last of them, as far back as a key can start (shown_tail)
+    std::string last_line_;  // the last completed line; its start, where it was let go of in pieces
+    std::string head_;       // whole lines, each with its newline
+    std::string tail_;       // the same: what came after them, less what was let go
+    Failures gone_;          // of the lines let go, as far as they were looked at (look_on)
+    std::string after_;      // the first of them, as far as a key goes on (below_head)
+    std::string before_;     // the head and them, the last, as far back as one starts (above_tail)
+    std::size_t looked_ = 0; // where in it the first line starts that was not looked at
     std::function<void(std::string_view)> on_line_;
     std::function<const config::Scrubber*()> known_;
     UniqueFd spill_;
@@ -167,6 +203,7 @@ private:
     std::uint64_t head_lines_ = 0;
     std::uint64_t tail_lines_ = 0;
     std::uint64_t elided_lines_ = 0;
+    std::uint64_t looked_lines_ = 0; // with the head's: how many stand in front of looked_
     std::uint64_t raw_bytes_ = 0;
     std::uint64_t line_count_ = 0;
     std::uint64_t logged_ = 0;

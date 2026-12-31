@@ -2,7 +2,7 @@
 #include "lol/update/pubkey.hpp"
 #include "lol/update/release.hpp"
 
-#include "support/platform.hpp"
+#include "support/children.hpp"
 #include "support/update_fakes.hpp"
 #include <fcntl.h>
 #include <openssl/pem.h>

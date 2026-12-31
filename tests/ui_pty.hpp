@@ -42,6 +42,11 @@ public:
                 ::_exit(120);
             }
             ::close(slave_);
+            // A program of its own, as lol is one: Catch's handlers came along, and the one that a
+            // guard hands a fatal signal on to would report it, which no handler may do.
+            for (const int sig : {SIGINT, SIGILL, SIGFPE, SIGSEGV, SIGTERM, SIGABRT}) {
+                ::signal(sig, SIG_DFL);
+            }
             // Hermetic: the runner's TERM may be unset or `dumb` (line editors then stop
             // editing), and COLUMNS/LINES would override the pty's size. The forked child has
             // one thread, so the environment calls cannot race.
