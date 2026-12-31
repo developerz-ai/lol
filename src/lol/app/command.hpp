@@ -1,5 +1,7 @@
 #pragma once
 
+#include "lol/config/scrub.hpp"
+
 #include <chrono>
 #include <cstddef>
 #include <expected>
@@ -10,10 +12,6 @@
 #include <stop_token>
 #include <string>
 #include <vector>
-
-namespace lol::config {
-class Scrubber;
-} // namespace lol::config
 
 namespace lol::app {
 
@@ -47,7 +45,7 @@ struct CommandOwner {
 struct CommandResult {
     int exit = -1; // exit status; -1 when killed by a signal
     std::string out;
-    std::string err;        // for whoever reads why: no key in it
+    config::Said err;       // for whoever reads why
     bool truncated = false; // a stream went past its cap
     bool stopped = false;   // a stop request ended it, within the owner's grace
 };

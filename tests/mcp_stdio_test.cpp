@@ -66,7 +66,7 @@ std::string with_returns(std::string_view text) {
     return out;
 }
 
-// What is said of a server that prints `text` and ends. The last line of that: all of it was read.
+// What a handshake is told of a server that prints `text` and ends.
 std::string last_words(std::string_view text,
                        bool on_stderr,
                        const lol::config::Scrubber* known,
@@ -83,14 +83,18 @@ std::string last_words(std::string_view text,
         server.env = {{"SERVICE_TOKEN", std::string(credential)}};
     }
     boost::asio::io_context io;
+    // Waits longer than any machine is slow: each ends with what it waits for.
     auto s = start(
-        io, server, {.exit_wait = 50ms, .kill_grace = 50ms, .scrubber = [known] { return known; }});
-    REQUIRE_FALSE(run(io, s.client->handshake(Clock::now() + 10s)));
+        io, server, {.exit_wait = 20s, .kill_grace = 20s, .drain_wait = 20s, .scrubber = [known] {
+                         return known;
+                     }});
+    const auto r = run(io, s.client->handshake(Clock::now() + 60s));
+    REQUIRE_FALSE(r);
+    auto said = describe(r.error());
+    INFO(said);
+    CHECK(said.contains("server exited (1)"));
     const auto end = text.substr(text.rfind('\n', text.size() - 2) + 1);
-    REQUIRE(lol::test::run_until(io, [&s, &end] {
-        return s.transport->diagnostics().ends_with(end.substr(0, end.find('\n')));
-    }));
-    auto said = s.transport->diagnostics();
+    CHECK(said.ends_with(end.substr(0, end.find('\n'))));
     run(io, s.transport->close());
     return said;
 }
@@ -292,9 +296,11 @@ TEST_CASE("mcp stdio: what a server left in a process group of its own ends with
     boost::asio::io_context io;
     ServerConfig c = fake_stdio("fake", {});
     c.command = "/bin/sh";
-    c.args = {"-c",
-              "timeout 60 sh -c 'echo $$ > " + (dir / "new").string() + " && mv " +
-                  (dir / "new").string() + " " + pid_file.string() + " && sleep 60' & exit 0"};
+    c.args = {"-c", // it exits once the helper is there: with it that ends
+              std::format("timeout 60 sh -c 'echo $$ > {0}/new && mv {0}/new {1} && sleep 60' &\n"
+                          "while [ ! -e {1} ]; do sleep 0.01; done",
+                          dir.path().string(),
+                          pid_file.string())};
     auto s = start(io, c);
     REQUIRE(lol::test::run_until(io, [&] { return std::filesystem::exists(pid_file); }, 10s));
     pid_t helper = 0;
@@ -479,16 +485,20 @@ TEST_CASE("mcp stdio: of a line on stdout no half mark is shown", "[tools][mcp]"
 
 namespace {
 
-// A server whose words come after its end: another process, of a session of its own, has its
-// `stream` and says "fatal: no luck" on it once the test lets it.
+// A server that ends while another process, of a session of its own, has its `stream`; that one
+// prints `words` on it once the test lets it, or is over.
 struct LateWords {
     lol::test::TempDir dir;
     ServerConfig server;
     // Longer than any machine is slow: the wait ends with the words.
     StdioOptions options{.exit_wait = 20s, .kill_grace = 300ms, .drain_wait = 20s};
 
-    // `first`: what the server does itself, before it ends.
-    explicit LateWords(int stream, std::string_view first = "") {
+    // `first` and `then`: what the server does itself, before the other one is there and after.
+    explicit LateWords(int stream,
+                       std::string_view first = "",
+                       std::string_view words = "fatal: no luck\n",
+                       std::string_view then = "exit 1") {
+        std::ofstream(dir / "words") << words;
         server.name = "late";
         server.kind = lol::tools::mcp::Kind::stdio;
         server.command = "/bin/sh";
@@ -501,14 +511,22 @@ struct LateWords {
                 "{0}\n"
                 "own() {{ if command -v setsid >/dev/null 2>&1; then exec setsid \"$@\"; fi\n"
                 "exec perl -MPOSIX -e 'POSIX::setsid(); exec @ARGV' \"$@\"; }}\n"
-                "own sh -c ': > \"{1}/left\"; while [ ! -e \"{1}/go\" ]; do sleep 0.01; "
-                "done; echo \"fatal: no luck\" >&{2}' <&- {3} &\n"
-                "while [ ! -e '{1}/left' ]; do sleep 0.01; done\nexit 1",
+                "own sh -c ': > \"{1}/left\"; while [ -d \"{1}\" ] && [ ! -e \"{1}/go\" ]; do "
+                "sleep 0.01; done; cat \"{1}/words\" >&{2}' <&- {3} &\n"
+                "while [ ! -e '{1}/left' ]; do sleep 0.01; done\n{4}",
                 first,
                 dir.path().string(),
                 stream,
-                other)};
+                other,
+                then)};
     }
+
+    LateWords(const LateWords&) = delete;
+    LateWords& operator=(const LateWords&) = delete;
+    LateWords(LateWords&&) = delete;
+    LateWords& operator=(LateWords&&) = delete;
+
+    ~LateWords() { let_go(); } // nobody else ends that process
 
     void let_go() const { std::ofstream(dir / "go") << "\n"; }
 };
@@ -572,7 +590,102 @@ TEST_CASE("mcp stdio: a server's last words are waited for as it ends",
         // Failure first: the exit of one that was gone already was waited for, all of exit_wait.
         run(io, s.transport->close());
         CHECK(Clock::now() - t0 < 15s);
+    }
+}
+
+TEST_CASE("mcp stdio: a server is over when its process is, whoever holds its pipes",
+          "[tools][mcp][concurrency]") {
+    // Failure first: only the end of its stdout told, or a write that failed. A server that took a
+    // call and died was waited for until the call's deadline while another process had that stdout.
+    constexpr std::string_view kTakes = "read -r _";
+    boost::asio::io_context io;
+    const auto ask = [&io](const Started& s) {
+        return boost::asio::co_spawn(
+            io,
+            s.transport->request("tools/call", nullptr, Clock::now() + 60s),
+            boost::asio::use_future);
+    };
+    const auto over = [&io](const Started& s) {
+        return lol::test::run_until(io, [&s] { return !s.transport->alive(); });
+    };
+    const auto told = [&io](const auto& asked) {
+        return lol::test::run_until(
+            io, [&asked] { return asked.wait_for(0s) == std::future_status::ready; });
+    };
+    SECTION("in the handshake, with its last words") {
+        const LateWords late(1, kTakes);
+        auto s = start(io, late.server, late.options);
+        auto asked = boost::asio::co_spawn(
+            io, s.client->handshake(Clock::now() + 60s), boost::asio::use_future);
+        REQUIRE(over(s));
         late.let_go();
+        REQUIRE(told(asked));
+        const auto r = asked.get();
+        REQUIRE_FALSE(r);
+        CHECK(describe(r.error()).ends_with("server exited (1); stdout: fatal: no luck"));
+        run(io, s.transport->close());
+    }
+    SECTION("a last line without its break is one of them") {
+        LateWords late(1, "read -r _; printf 'fatal: no luck'");
+        late.options.drain_wait = 200ms;
+        auto s = start(io, late.server, late.options);
+        auto asked = ask(s);
+        REQUIRE(told(asked));
+        const auto r = asked.get();
+        REQUIRE_FALSE(r);
+        CHECK(r.error().message == "server exited (1); stdout: fatal: no luck");
+        run(io, s.transport->close());
+    }
+    SECTION("an answer that is still in its stdout is one") {
+        const LateWords late(1,
+                             kTakes,
+                             R"({"jsonrpc":"2.0","id":1,"result":{"is":"here"}})"
+                             "\n");
+        auto s = start(io, late.server, late.options);
+        auto asked = ask(s);
+        REQUIRE(over(s));
+        CHECK(asked.wait_for(0s) != std::future_status::ready);
+        late.let_go();
+        REQUIRE(told(asked));
+        const auto r = asked.get();
+        REQUIRE(r);
+        CHECK(*r == json::value{{"is", "here"}});
+        run(io, s.transport->close());
+    }
+    SECTION("closed while its last words are waited for") {
+        const LateWords late(1, kTakes);
+        auto s = start(io, late.server, late.options);
+        auto asked = ask(s);
+        REQUIRE(over(s));
+        const auto t0 = Clock::now();
+        run(io, s.transport->close());
+        REQUIRE(told(asked));
+        CHECK(asked.get().error().message == "closed");
+        CHECK(Clock::now() - t0 < 15s); // exit_wait and drain_wait are 20 s
+    }
+    // Failure first: who read its stdout waited on, and the transport with it.
+    const auto left = [&io](Started& s) {
+        s = {};
+        io.restart();
+        io.run_for(10s);
+        return !io.stopped(); // else out of work, and not of time
+    };
+    SECTION("nothing is left of it once it is dropped") {
+        LateWords late(1, kTakes);
+        late.options.drain_wait = 50ms;
+        auto s = start(io, late.server, late.options);
+        auto asked = ask(s);
+        REQUIRE(told(asked));
+        CHECK_FALSE(asked.get());
+        CHECK_FALSE(left(s));
+    }
+    SECTION("nor of one that is dropped alive") {
+        const LateWords late(1, "", "", "exec cat > /dev/null");
+        auto s = start(io, late.server, late.options);
+        REQUIRE(
+            lol::test::run_until(io, [&] { return std::filesystem::exists(late.dir / "left"); }));
+        CHECK(s.transport->alive());
+        CHECK_FALSE(left(s));
     }
 }
 
@@ -588,13 +701,28 @@ TEST_CASE("mcp stdio: a server's last words have no part of a key", "[tools][mcp
     // such a value in it was none any more. And blank lines on stdout were let go, also a key's.
     const std::string wide(lol::test::kWideKey);
     const std::string spaced(kSpacedKey);
+    // Others with lines that are blank, and one that begins with them.
+    const std::string blanks = "one-1111-of-it\n   \ntwo-2222-of-it\n\t\nend-3333-of-it";
+    const std::string gap = "one-1111-of-it\n\n\n\n\n\ntwo-2222-of-it\n\n\n\n\n\n\nend-3333-of-it";
+    const std::string indented = "  \n\n one-1111-of-it\ntwo-2222-of-it\nend-3333-of-it";
+    const std::string listed = "one-1111-of-it\n[]\ntwo-2222-of-it\n[3]\nend-3333-of-it";
+    const std::string far(70'000, '\n');
+    const std::string longer(40'000, 'x');
+    const std::string small = "q-1\nz-2"; // shorter than any key of lol's
     const std::string one(lol::test::kFakeKey);
     const auto pem = std::format("{}\n{}", lol::test::kPemBegin, lol::test::pem_body(640, 64));
     const std::string shape = "sk-ABCD1234efgh5678IJKL9012";
     const std::string mark(lol::config::kRedacted);
-    // A line whose first 12 KB, which are held, end in the key, and are short once marked.
-    const auto letters = lol::test::pem_letters(12'200);
-    const auto held = letters + std::string((12UZ * 1024) - letters.size() - 6, '.') + one;
+    // A line of which the middle is let go, from within a key to within one, and which is short
+    // once it is marked: so much is held at either end as the longest key is long, behind the
+    // start.
+    const auto letters = lol::test::pem_letters(20'000);
+    auto held = letters;
+    while (held.size() < 200 + letters.size() + one.size()) {
+        held += one;
+    }
+    held.resize(200 + (3 * letters.size()) - 4, 'x');
+    held += one + std::string(letters.size() - 10, 'y');
 
     struct Case {
         std::string_view name;
@@ -615,11 +743,25 @@ TEST_CASE("mcp stdio: a server's last words have no part of a key", "[tools][mcp
         {"the server's", {}, wide, wide, lines, mark},
         {"the server's, with returns", {}, wide, with_returns(wide), lines, mark},
         {"the server's, with blank lines", {}, spaced, spaced, lines, mark},
+        {"the server's, with lines of blanks", {}, blanks, with_returns(blanks), lines, mark},
+        {"lol's, with lines of blanks", {blanks}, "", blanks, lines, mark},
+        {"the server's, with many empty lines", {}, gap, gap, lines, mark},
+        {"lol's, with many empty lines", {gap}, "", with_returns(gap), lines, mark},
+        {"blank lines without end in front of one that begins so",
+         {indented},
+         "",
+         far + indented,
+         lines,
+         mark},
+        {"a line that is JSON", {}, listed, listed, lines, mark},
+        {"from a line as long as a message on", {wide}, "", longer + wide, lines, ""},
+        {"the server's, short", {}, small, small, {"q-1", "z-2"}, mark},
+        {"the server's, short, with returns", {}, small, with_returns(small), {"q-1", "z-2"}, mark},
         {"a value in a key of lol's", {one}, "0123", "bad " + one, {"KEY-", "4567"}, "bad " + mark},
         {"a value in a known shape", {}, "1234", "bad " + shape, {"sk-", "efgh"}, "bad " + mark},
         {"a key of lol's in a value", {one}, "<" + one + ">", "<" + one + ">", {"KEY-"}, mark},
         {"over the cut of a line", {}, "", std::string(185, 'x') + " " + shape, {"sk-"}, ""},
-        {"over the end of what is held of it", {letters, one}, "", held, {"KEY-"}, ""},
+        {"over what is let go of it", {letters, one}, "", held, {"KEY-", "56789"}, ""},
         {"none",
          {},
          "",
@@ -668,24 +810,14 @@ TEST_CASE("mcp stdio: a key in a server's error is found before its credentials 
 
 TEST_CASE("mcp stdio: of a long line on stdout a server's last words have the start",
           "[tools][mcp]") {
-    ServerConfig server;
-    server.name = "says";
-    server.kind = lol::tools::mcp::Kind::stdio;
-    server.command = "/bin/sh";
-    server.args = {
-        "-c",
-        "for i in 1 2 3 4 5 6; do printf \"$i:\"; head -c 100000 /dev/zero | tr '\\0' x; "
-        "echo; done; exit 1"};
-    boost::asio::io_context io;
-    auto s = start(io, server);
-    REQUIRE_FALSE(run(io, s.client->handshake(Clock::now() + 10s)));
+    std::string says;
     std::string want;
-    for (int i = 2; i <= 6; ++i) {
-        want += std::format("{}{}:{}", want.empty() ? "" : "\n", i, std::string(198, 'x'));
+    for (int i = 1; i <= 6; ++i) {
+        says += std::format("{}:{}\n", i, std::string(100'000, 'x'));
+        want += i == 1 ? "" : std::format("\n{}:{}", i, std::string(198, 'x'));
     }
-    REQUIRE(lol::test::run_until(io, [&s] { return s.transport->diagnostics().contains("\n6:"); }));
-    CHECK(s.transport->diagnostics().ends_with("; stdout: " + want));
-    run(io, s.transport->close());
+    CHECK(last_words(says + "bye\n", false, nullptr)
+              .ends_with("; stdout: " + want.substr(want.find('\n', 1) + 1) + "\nbye"));
 }
 
 TEST_CASE("mcp stdio: cancelling a call whose write is blocked still kills the server",

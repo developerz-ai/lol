@@ -35,7 +35,7 @@ namespace lol::tools::forge {
 struct GhOutput {
     int exit_code = 0;
     std::string out;
-    std::string err;
+    config::Said err;
 };
 
 // One pr wait in flight. The coroutine holds it; the session's ForgeState holds it too and sets
@@ -292,7 +292,7 @@ run_json(GhRunner& gh, std::vector<std::string> args, const std::filesystem::pat
 [[nodiscard]] std::expected<void, std::string> refuse_partial(const boost::json::value& response);
 
 // Same, keeping stdout as text (logs, URLs).
-[[nodiscard]] boost::asio::awaitable<std::expected<std::string, std::string>>
+[[nodiscard]] boost::asio::awaitable<std::expected<std::string, Failed>>
 run_text(GhRunner& gh, std::vector<std::string> args, const std::filesystem::path& cwd);
 
 // The body GitHub answers `gh api <path>` with when that is text, not JSON (a job's log), as

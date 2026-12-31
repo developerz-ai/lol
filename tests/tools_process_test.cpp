@@ -426,7 +426,7 @@ TEST_CASE("run_command collects stdout and stderr separately", "[tools][process]
     REQUIRE(r);
     CHECK(r->exit_code == 3);
     CHECK(r->out == "out\n");
-    CHECK(r->err.find("err") != std::string::npos);
+    CHECK(r->err.contains("err"));
 }
 
 TEST_CASE("run_command kills a command past its deadline", "[tools][process]") {
@@ -497,13 +497,13 @@ TEST_CASE("what a command says on stderr has a mark for each key", "[tools][proc
     asio::io_context io;
     const auto whole = lol::test::run(io, run_command(sh(script), &known, 64, milliseconds(5000)));
     REQUIRE(whole);
-    CHECK(whole->err == std::format("{}\nno luck\n", lol::config::kRedacted));
+    CHECK(whole->err.shown() == std::format("{}\nno luck\n", lol::config::kRedacted));
     const auto streamed = lol::test::run(
         io,
         stream_command(
             sh(script), &known, [](std::string_view) { return true; }, milliseconds(5000)));
     REQUIRE(streamed);
-    CHECK(streamed->err == whole->err);
+    CHECK(streamed->err.shown() == whole->err.shown());
 }
 
 TEST_CASE("find_program looks on PATH", "[tools][process]") {

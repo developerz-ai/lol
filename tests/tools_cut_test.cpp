@@ -423,7 +423,8 @@ TEST_CASE("cut: what gh and a PR say, by the keys of the session", "[tools][forg
         Rig rig;
         rig.h.services.gh = &gh;
         gh.use(rig.h.services.scrubber);
-        const auto said = keys_from(0, 900) + std::string(at, '.'); // its end is shown
+        const auto words = keys_from(0, 900) + std::string(at, '.'); // its end is shown
+        const lol::config::Said said(words, words.size(), &rig.scrubber);
         // Asked for JSON, and for text.
         gh.on({"api", "graphql"}, {.exit_code = 1, .out = {}, .err = said});
         const auto refused = rig.h.call(forge::pr_tool(), {{"pr", 12}}).content;
@@ -433,8 +434,8 @@ TEST_CASE("cut: what gh and a PR say, by the keys of the session", "[tools][forg
         gh.on({"tell"}, {.exit_code = 1, .out = {}, .err = said});
         const auto text = lol::test::run(rig.h.io, forge::run_text(gh, {"tell"}, rig.h.dir.path()));
         REQUIRE_FALSE(text.has_value());
-        CHECK(text.error().contains("exit 1: "));
-        CHECK_FALSE(holds_cut_key(text.error()));
+        CHECK(text.error().why.contains("exit 1: "));
+        CHECK_FALSE(holds_cut_key(text.error().why));
 
         // An answer that is no JSON, a new PR without its address, a commit that has landed.
         gh.reset({"api", "graphql"}, {.exit_code = 0, .out = keys_from(at, 900), .err = {}});
@@ -528,6 +529,22 @@ TEST_CASE("cut: what a page in the browser says", "[tools][web][look][cut]") {
         CHECK(outline.contains(" value=\"v"));
         CHECK(outline.contains("text \"s"));
         CHECK_FALSE(holds_cut_key(outline));
+    }
+}
+
+TEST_CASE("cut: what a page in the browser says goes on one line without its keys",
+          "[tools][web][look][cut]") {
+    // Failure first: a tab or a return became a space, and nobody knew the key any more. Only for a
+    // line break was it searched before.
+    for (const std::string between : {"\t", "\n", "\r\n", "\r"}) {
+        const auto key = "one-1111-of-it" + between + "two-2222-of-it";
+        CAPTURE(key);
+        const lol::config::Scrubber known{std::vector<std::string>{key}};
+        const json::array nodes{{{"nodeId", "1"},
+                                 {"role", {{"value", "StaticText"}}},
+                                 {"name", {{"value", "bad " + key}}}}};
+        CHECK(web::ax_outline(nodes, 1024, &known)
+                  .contains(std::format("text \"bad {}\"", lol::config::kRedacted)));
     }
 }
 

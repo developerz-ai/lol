@@ -692,6 +692,30 @@ TEST_CASE("mcp manager: a server that died while idle is dialled again by the ne
     lol::test::run(h.io, m.shutdown());
 }
 
+TEST_CASE(
+    "mcp manager: a server that died in a call while another process has its pipes is dialled "
+    "again by the next call",
+    "[tools][mcp][concurrency]") {
+    if (lol::test::python3().empty()) {
+        SKIP("python3 not installed");
+    }
+    // Failure first: the call was over at its deadline, and the next one, too.
+    lol::test::ToolHarness h;
+    auto options = fast_options();
+    options.call_timeout = 60s;
+    Manager m(h.io.get_executor(), options, nullptr, nullptr);
+    m.reconcile({fake_stdio("fake")});
+    const auto t0 = std::chrono::steady_clock::now();
+    const auto died =
+        lol::test::run(h.io, m.call("fake", "die_held", {{"while", h.dir.path().string()}}));
+    REQUIRE_FALSE(died);
+    CHECK(died.error().contains("server exited (3)"));
+    (void)lol::test::run_until(h.io, [] { return false; }, 300ms); // more than its backoff
+    CHECK(text_of(lol::test::run(h.io, m.call("fake", "echo", {{"is", "new"}}))).contains("new"));
+    CHECK(std::chrono::steady_clock::now() - t0 < 30s);
+    lol::test::run(h.io, m.shutdown());
+}
+
 TEST_CASE("mcp manager: destruction leaves no server process behind", "[tools][mcp][concurrency]") {
     if (lol::test::python3().empty()) {
         SKIP("python3 not installed");

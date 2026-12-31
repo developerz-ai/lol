@@ -6,6 +6,7 @@
 #include "lol/store/kv.hpp"
 #include "lol/store/sessions.hpp"
 
+#include "../support/fake_key.hpp" // shared with the unit tests
 #include "support/fake_provider.hpp"
 #include "support/fixture_repo.hpp"
 #include "support/lol.hpp"
@@ -227,6 +228,14 @@ TEST_CASE("e2e: a key split by an escape code is still taken out of the text", "
     seed_private(b);
     (void)b.bug({"key acme-live-\x1b[1mkey-0123456789 here"});
     CHECK_FALSE(b.only().contains("key-0123456789"));
+}
+
+TEST_CASE("e2e: a key with a tab in it is taken out of the text", "[e2e]") {
+    // Failure first: the tab was four spaces before a key was looked for.
+    Bench b;
+    b.world.set("ANTHROPIC_API_KEY=one-1111-of-it\ttwo-2222-of-it");
+    (void)b.bug({"key one-1111-of-it\ttwo-2222-of-it here"});
+    CHECK_FALSE(lol::test::holds_part_of_wide(b.only()));
 }
 
 TEST_CASE("e2e: lol bug works in a home that never saw lol", "[e2e]") {

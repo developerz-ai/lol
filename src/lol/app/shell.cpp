@@ -66,7 +66,7 @@ ProcessShell::run(std::string command, std::filesystem::path cwd) {
     if (!ran) {
         co_return std::unexpected(ran.error());
     }
-    auto output = ran->out + ran->err;
+    auto output = ran->out + ran->err.shown();
     if (ran->exit != 0) { // whoever asked quotes a line of it, by which nobody knows a key
         output = config::scrubbed_lines(output, owner_.scrubber ? owner_.scrubber() : nullptr);
     }
@@ -126,7 +126,8 @@ ProcessShell::stream(std::vector<std::string> argv,
         co_return std::unexpected(ran.error());
     }
     if (ran->exit_code != 0) {
-        co_return std::unexpected(std::format("{}: exit {}: {}", what, ran->exit_code, ran->err));
+        co_return std::unexpected(
+            std::format("{}: exit {}: {}", what, ran->exit_code, ran->err.shown()));
     }
     co_return std::expected<void, std::string>{};
 }

@@ -726,7 +726,7 @@ using Sink = std::function<bool(std::string_view)>;
 
 struct Ran {
     int exit_code = 0;
-    std::string err;
+    config::Said err;
     bool stopped = false; // the sink asked to stop: killed on purpose, not a failure
 };
 
@@ -806,7 +806,7 @@ asio::awaitable<std::expected<Ran, std::string>> run_on_strand(SpawnSpec spec,
         err->signal.expires_after(kErrDrain);
         (void)co_await err->signal.async_wait(asio::as_tuple(asio::use_awaitable));
     }
-    ran.err = config::scrubbed_lines(config::last_bytes(err->text, kErrTail, known), known);
+    ran.err = config::Said(std::move(err->text), kErrTail, known);
     co_return ran;
 }
 

@@ -418,8 +418,8 @@ TEST_CASE("run_command: captured output is bounded; stderr keeps its tail", "[ap
     REQUIRE(ran.has_value());
     CHECK(ran->exit == 0);
     CHECK(ran->out.size() == lol::app::kOutputCap);
-    CHECK(ran->err.size() == lol::app::kErrorTail);
-    CHECK(ran->err.ends_with("xxLAST\n"));
+    CHECK(ran->err.shown().size() == lol::app::kErrorTail);
+    CHECK(ran->err.shown().ends_with("xxLAST\n"));
     CHECK(ran->truncated);
 
     // A caller that needs a long list whole says so.
@@ -454,7 +454,7 @@ TEST_CASE("run_command: no cut goes through a key, and stderr has none", "[app]"
         REQUIRE(ran.has_value());
         CHECK(ran->truncated);
         CHECK(ran->out == std::string(lol::app::kOutputCap - half, '\n'));
-        CHECK(ran->err == std::string(lol::app::kErrorTail - half, '\n'));
+        CHECK(ran->err.shown() == std::string(lol::app::kErrorTail - half, '\n'));
 
         const std::vector<std::string> brief{
             "sh", "-c", std::format("printf 'a {0} b'; printf 'a {0} b' >&2", key)};
@@ -462,7 +462,7 @@ TEST_CASE("run_command: no cut goes through a key, and stderr has none", "[app]"
         REQUIRE(all.has_value());
         CHECK_FALSE(all->truncated);
         CHECK(all->out == std::format("a {} b", key)); // data, for whoever asked
-        CHECK(all->err == std::format("a {} b", lol::config::kRedacted));
+        CHECK(all->err.shown() == std::format("a {} b", lol::config::kRedacted));
     }
 }
 
@@ -472,7 +472,7 @@ TEST_CASE("run_command: a small run is captured whole and not marked truncated",
     REQUIRE(ran.has_value());
     CHECK(ran->exit == 3);
     CHECK(ran->out == "out\n");
-    CHECK(ran->err == "err\n");
+    CHECK(ran->err.shown() == "err\n");
     CHECK_FALSE(ran->truncated);
 }
 

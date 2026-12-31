@@ -2,6 +2,7 @@
 #include "lol/app/run_facts.hpp"
 #include "lol/app/toolbox.hpp"
 #include "lol/app/tree_print.hpp"
+#include "lol/config/scrub.hpp"
 #include "lol/tools/builtin.hpp"
 #include "lol/tools/process.hpp"
 
@@ -399,6 +400,14 @@ TEST_CASE("app tree: where git cannot tell, it says why in plain words", "[app]"
         CHECK(
             r.trees.changed(lost, r.read(), patient()).error().starts_with("git could not tell ("));
     }
+}
+
+TEST_CASE("app tree: why git cannot tell is known also where a key is a part of it", "[app]") {
+    // Failure first: the key had its mark already as the words were looked for.
+    const lol::config::Scrubber known{std::vector<std::string>{"not a git repository"}};
+    const test::TempDir dir;
+    GitTrees trees{dir / "store", {.scrubber = [&known] { return &known; }}};
+    CHECK(trees.read(dir.path(), patient()).error() == "this folder is not in a git repository");
 }
 
 TEST_CASE("app tree: a git that hangs is given up on, and at once when lol is stopped", "[app]") {

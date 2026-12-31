@@ -1939,6 +1939,29 @@ TEST_CASE("scrub: a stream drops a long PEM body without holding it", "[config][
     CHECK(out == "a " + r() + "\nb");
 }
 
+TEST_CASE("scrub: a secret as short as its owner says is one", "[config][scrub]") {
+    // An MCP server's own, in what that prints: with the returns of a text, too.
+    const std::vector<std::string> secrets{"a-1\nb-2", "k-9z", "abc", "ab\n\n"};
+    const Scrubber scrubber{secrets, 4};
+    CHECK(scrubber.scrub("x a-1\r\nb-2 k-9z y") == std::format("x {0} {0} y", r()));
+    CHECK(scrubber.scrub("abc ab\n\n") == "abc ab\n\n");
+    CHECK(Scrubber{secrets}.scrub("x a-1\nb-2 k-9z y") == "x a-1\nb-2 k-9z y");
+}
+
+TEST_CASE("scrub: what a program said is asked as it was and shown without its keys",
+          "[config][scrub]") {
+    const Scrubber known{std::vector<std::string>{"rate limit", "one-1111-of-it\ntwo-2222-of-it"}};
+    lol::config::Said said(
+        "one-1111-of-it\ntwo-2222-of-it\nHTTP 403: Rate limit, rate limit", 64, &known);
+    CHECK(said.contains("rate limit"));
+    CHECK_FALSE(said.contains("http 403"));
+    CHECK(said.lower().contains("http 403: rate limit"));
+    CHECK(said.shown() == std::format("{}\nHTTP 403: Rate limit, {}", r(), r()));
+    said.add(" (waited)");
+    CHECK(said.contains("limit (waited)"));
+    CHECK(said.shown().ends_with(" (waited)"));
+}
+
 TEST_CASE("scrub: a stream never emits part of a long configured key", "[config][scrub]") {
     std::string key(std::size_t{70} * 1024, 'k');
     key += "-end";

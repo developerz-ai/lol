@@ -73,10 +73,12 @@ constexpr const char* kOnPipes = R"(exec "$0" "$@" 3<&0 4>&1 </dev/null >&2)";
 
 std::string cut(std::string_view s, std::size_t max, const config::Scrubber* known) {
     const auto shown = config::first_bytes(s, max, known);
-    // A key over several lines is known to nobody once they are one.
-    std::string out(shown.contains('\n') ? config::scrubbed_lines(shown, known)
-                                         : std::string(shown));
-    std::ranges::replace_if(out, [](char c) { return c == '\n' || c == '\r' || c == '\t'; }, ' ');
+    static constexpr std::string_view kNotOnOneLine = "\n\r\t";
+    // A key that has one of them is known to nobody once that is a space.
+    std::string out(shown.find_first_of(kNotOnOneLine) != std::string_view::npos
+                        ? config::scrubbed_lines(shown, known)
+                        : std::string(shown));
+    std::ranges::replace_if(out, [](char c) { return kNotOnOneLine.contains(c); }, ' ');
     out += shown.size() < s.size() ? "…" : "";
     return out;
 }

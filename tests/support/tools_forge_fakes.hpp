@@ -119,12 +119,15 @@ public:
             constexpr std::string_view kFlag = "--allow-escape-sequences";
             const bool flagged = std::ranges::contains(args, kFlag);
             if (flagged && !guards_escapes) {
-                co_return Output{.exit_code = 1,
-                                 .out = {},
-                                 .err = std::format("unknown flag: {}\n\nUsage:  gh api <endpoint> "
+                co_return Output{
+                    .exit_code = 1,
+                    .out = {},
+                    .err = config::Said(std::format("unknown flag: {}\n\nUsage:  gh api <endpoint> "
                                                     "[flags]\n\nFlags:\n{}",
                                                     kFlag,
-                                                    std::string(2000, '-'))};
+                                                    std::string(2000, '-')),
+                                        8192,
+                                        known())};
             }
             if (guards_escapes && !flagged && args.front() == "api" && out.exit_code == 0 &&
                 joined.ends_with("/logs") &&
@@ -140,7 +143,9 @@ public:
             co_return out;
         }
         co_return Output{
-            .exit_code = 1, .out = {}, .err = "fake gh: no rule for: " + joined.substr(0, 120)};
+            .exit_code = 1,
+            .out = {},
+            .err = config::Said("fake gh: no rule for: " + joined.substr(0, 120), 200, nullptr)};
     }
 
 private:

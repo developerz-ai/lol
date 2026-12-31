@@ -110,7 +110,7 @@ std::string failed(const std::expected<StreamEnd, std::string>& ran) {
     }
     return ran->stopped || ran->exit_code == 0
                ? std::string()
-               : std::format("git exit {}: {}", ran->exit_code, ran->err);
+               : std::format("git exit {}: {}", ran->exit_code, ran->err.shown());
 }
 
 // Hands each whole line that comes in pieces to `take`.

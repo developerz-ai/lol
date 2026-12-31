@@ -118,6 +118,9 @@ def call(name, args):
     if name == "spawn_child":
         children.append(subprocess.Popen(["sleep", "300"]))
         return {"content": [{"type": "text", "text": str(children[-1].pid)}]}
+    if name == "die_held":  # a process of another session has its pipes, for as long as `while` is there
+        subprocess.Popen(["sh", "-c", 'while [ -d "$0" ]; do sleep 0.05; done', args["while"]], start_new_session=True)
+        os._exit(3)
     if name == "stall":
         time.sleep(300)  # stops reading stdin: lol's writes to it block
         return {"content": [{"type": "text", "text": "woke"}]}

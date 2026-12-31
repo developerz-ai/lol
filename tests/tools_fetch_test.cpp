@@ -1,3 +1,4 @@
+#include "lol/config/scrub.hpp"
 #include "lol/os/places.hpp"
 #include "lol/simd/utf8.hpp"
 #include "lol/tools/builtin.hpp"
@@ -108,6 +109,27 @@ TEST_CASE("fetch refuses non-http URLs and reports transport errors per URL",
     CHECK(r.is_error);
     CHECK(r.content.find("not an http(s) URL: ftp://a.example/x") != std::string::npos);
     CHECK(r.content.find("connection refused") != std::string::npos);
+}
+
+TEST_CASE("a configured key on a page is found before its lines are one", "[tools][web][fetch]") {
+    // Failure first: the page came with the key's letters and a space where its line break was,
+    // which neither lol.db nor the screen takes for a key.
+    Fixture f;
+    const std::string key(test::kWideKey);
+    const config::Scrubber known{std::vector<std::string>{key, "in-one-piece"}};
+    f.h.services.scrubber = [&known] { return &known; };
+    f.http.on("https://a.example/",
+              test::response(200,
+                             std::format("<html><title>of {0}</title><body><p>the key {0} of "
+                                         "in-one-piece {1}</p></body></html>",
+                                         key,
+                                         test::kPemBegin)));
+    const auto r = f.fetch(urls({"https://a.example/"})).content;
+    INFO(r);
+    CHECK_FALSE(test::holds_part_of_wide(r));
+    CHECK(r.contains("title: of «redacted»"));
+    CHECK(r.contains("the key «redacted» of in-one-piece")); // as it is: whoever keeps it knows it
+    CHECK(r.contains(test::kPemBegin));
 }
 
 TEST_CASE("a redirect loop stops after 10 hops", "[tools][web][fetch]") {

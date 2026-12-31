@@ -5,6 +5,7 @@
 // (SIGTERM the group → grace → SIGKILL → confirm gone) that the destructor runs when the owner
 // never reaped it. Shared by bash, background tasks and MCP stdio servers.
 
+#include "lol/config/scrub.hpp"
 #include "lol/os/fd.hpp"
 
 #include <sys/types.h>
@@ -24,10 +25,6 @@
 #include <string>
 #include <string_view>
 #include <vector>
-
-namespace lol::config {
-class Scrubber;
-}
 
 namespace lol::tools {
 
@@ -145,8 +142,8 @@ void keep_end(std::string& end, std::string_view more, std::size_t kept);
 
 struct CommandOutput {
     int exit_code = 0;
-    std::string out{}; // stdout as it is, whole up to the cap, and cut through no key
-    std::string err{}; // of the last 8 KiB of stderr, a mark for each key: any line may be picked
+    std::string out{};  // stdout as it is, whole up to the cap, and cut through no key
+    config::Said err{}; // the last 8 KiB of stderr
     bool truncated = false;
 };
 
@@ -161,9 +158,15 @@ run_command(SpawnSpec spec,
             std::chrono::milliseconds deadline,
             std::string input = {});
 
+// Why a program did not do what lol asked of it.
+struct Failed {
+    std::string why;     // to be shown
+    config::Said said{}; // for who has to know which failure it was
+};
+
 struct StreamEnd {
     int exit_code = 0;
-    std::string err{};    // as CommandOutput::err
+    config::Said err{};   // as CommandOutput::err
     bool stopped = false; // on_out returned false: the command was killed on purpose
 };
 

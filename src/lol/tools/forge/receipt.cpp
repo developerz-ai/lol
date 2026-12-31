@@ -60,7 +60,7 @@ edit_body(GhRunner& gh, std::int64_t pr, std::string_view body, const Ctx& ctx) 
     std::vector<std::string> argv{
         "pr", "edit", std::to_string(pr), "--body-file", file->path().string()};
     if (auto edited = co_await run_text(gh, std::move(argv), ctx.cwd); !edited) {
-        co_return std::unexpected(edited.error());
+        co_return std::unexpected(edited.error().why);
     }
     co_return std::expected<void, std::string>{};
 }

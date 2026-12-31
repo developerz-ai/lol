@@ -95,7 +95,7 @@ std::string why(const CommandResult& ran) {
     case 92:
         return "git was told not to look at some files here (assume-unchanged or skip-worktree)";
     default:
-        return std::format("git could not tell ({})", agent::first_line(ran.err, 120));
+        return std::format("git could not tell ({})", agent::first_line(ran.err.shown(), 120));
     }
 }
 

@@ -253,7 +253,7 @@ TEST_CASE("app: a worktree switched off its lol/<name> branch is not reused", "[
     const std::vector<std::string> fix{"sh", "-c", again.error().fix};
     const auto fixed = git.runner()(fix, dir.path());
     REQUIRE(fixed.has_value());
-    INFO(again.error().fix << "\n" << fixed->err);
+    INFO(again.error().fix << "\n" << fixed->err.shown());
     CHECK(fixed->exit == 0);
     CHECK(ensure_worktree(root, "demo", git.runner(), git.runner()).has_value());
 }
@@ -542,7 +542,7 @@ TEST_CASE("app: a setup line in a bash fence runs in bash, and so does the print
     const std::vector<std::string> retry{"sh", "-c", failed.error().fix};
     const auto retried = git.runner()(retry, dir.path());
     REQUIRE(retried.has_value());
-    INFO(failed.error().fix << "\n" << retried->err);
+    INFO(failed.error().fix << "\n" << retried->err.shown());
     CHECK(retried->exit == 0);
 
     const auto wt = ensure_worktree(root, "demo", git.runner(), git.runner());

@@ -8,6 +8,7 @@
 #include "lol/app/model_choices.hpp"
 #include "lol/app/new_release.hpp"
 #include "lol/app/plan_status.hpp"
+#include "lol/app/redact.hpp"
 #include "lol/app/unfinished.hpp"
 #include "lol/app/work_elsewhere.hpp"
 #include "lol/store/paths.hpp"
@@ -236,7 +237,8 @@ void ReplDesk::leave() {
 }
 
 std::string ReplDesk::clean(std::string_view text) const {
-    return session_.scrubber().scrub(ui::text::sanitize(text));
+    // First, as a tab or a return in a key is another character on the screen.
+    return ui::text::sanitize(scrub_text(session_.scrubber(), text));
 }
 
 std::string ReplDesk::brief(std::string_view text) const {
@@ -1497,7 +1499,7 @@ void ReplDesk::run_shell(const std::stop_token& stop, const std::string& command
         how = ran->stopped      ? "stopped: Esc"
               : ran->exit == -1 ? "killed by a signal"
                                 : std::format("exit {}", ran->exit);
-        line.output = clean(ui::text::overprinted(ran->out + ran->err));
+        line.output = clean(ui::text::overprinted(ran->out + ran->err.shown()));
     }
     const auto took = std::chrono::duration_cast<std::chrono::seconds>(
         std::chrono::steady_clock::now() - started);

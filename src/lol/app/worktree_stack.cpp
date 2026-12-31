@@ -435,7 +435,7 @@ std::expected<Restacked, Error> restack_worktree(const fs::path& tree,
                   .message = std::format("git could not merge {} into {}: {} ({})",
                                          step.name,
                                          tree.string(),
-                                         worktrees::tail(trim(done->err)),
+                                         worktrees::tail(trim(done->err.shown())),
                                          stands),
                   .fix = fix});
     }

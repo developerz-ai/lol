@@ -390,8 +390,10 @@ asio::awaitable<std::string> pdf_text(const std::filesystem::path& pdf,
         co_return std::format("PDF saved: {} (pdftotext failed: {})", pdf.string(), out.error());
     }
     if (out->exit_code != 0) {
-        co_return std::format(
-            "PDF saved: {} (pdftotext exit {}: {})", pdf.string(), out->exit_code, out->err);
+        co_return std::format("PDF saved: {} (pdftotext exit {}: {})",
+                              pdf.string(),
+                              out->exit_code,
+                              out->err.shown());
     }
     if (out->out.find_first_not_of(" \t\r\n\f") == std::string::npos) {
         co_return std::format("PDF saved: {} (it holds no text: scanned pages)", pdf.string());
@@ -479,6 +481,24 @@ bool challenge_shown(const Page& page) {
            (title.starts_with("just a moment") || title.starts_with("attention required"));
 }
 
+// extract(), on a page whose text loses its line breaks and tabs there: a configured key that has
+// one is known to nobody then, so it goes first.
+Page read_page(std::string_view html,
+               std::string_view url,
+               const config::Scrubber* known,
+               std::stop_token stop) {
+    if (known == nullptr) {
+        return extract(html, url, true, std::move(stop));
+    }
+    auto found = known->find_lines(html);
+    std::erase_if(found.spans, [html, known](const auto& span) {
+        const auto key = html.substr(span.begin, span.end - span.begin);
+        return key.find_first_of("\n\r\t") == std::string_view::npos || !known->holds_literal(key);
+    });
+    found.named.clear();
+    return extract(config::Scrubber::without(html, found), url, true, std::move(stop));
+}
+
 // The page as headless Chrome renders it, extracted; why not when it cannot be.
 struct Shown {
     Page page;
@@ -496,8 +516,8 @@ asio::awaitable<std::expected<Shown, std::string>> through_chrome(const Request&
     if (!r) {
         co_return std::unexpected(r.error());
     }
-    auto page = co_await offload(req.pool, [&r](std::stop_token stop) {
-        return extract(r->html, r->final_url, true, std::move(stop));
+    auto page = co_await offload(req.pool, [&r, known = req.known](std::stop_token stop) {
+        return read_page(r->html, r->final_url, known, std::move(stop));
     });
     if (looks_blocked(200, "text/html", r->html) || challenge_shown(page)) {
         co_return std::unexpected(std::string("still a challenge page in headless Chrome"));
@@ -595,9 +615,10 @@ asio::awaitable<Item> fetch_one(Request req, std::string url, std::size_t index)
         ext = "json";
     } else if (!req.raw && looks_html(type, body)) {
         // Off the agent's strand: a page of megabytes must not hold the agent's other calls.
-        auto page = co_await offload(req.pool, [&body, &f](std::stop_token stop) {
-            return extract(body, f.final_url, true, std::move(stop));
-        });
+        auto page =
+            co_await offload(req.pool, [&body, &f, known = req.known](std::stop_token stop) {
+                return read_page(body, f.final_url, known, std::move(stop));
+            });
         title = std::move(page.title);
         content = std::move(page.markdown);
         const auto visible =

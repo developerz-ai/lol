@@ -77,9 +77,9 @@ asio::awaitable<ToolResult> pr_create_action(const Args& args, Ctx& ctx) {
     }
     auto out = co_await run_text(*gh, std::move(argv), ctx.cwd);
     if (!out) {
-        const auto& why = out.error();
+        const auto& [why, said] = out.error();
         // gh prints the open PR's url on a line of its own.
-        if (const auto open = pr_url(why); why.contains("already exists") && !open.empty()) {
+        if (const auto open = pr_url(why); said.contains("already exists") && !open.empty()) {
             const auto n = number_of(open);
             co_return fail(std::format(
                 "not created: this branch has an open PR, #{} {}; what you push is in it. next: pr "
@@ -90,7 +90,7 @@ asio::awaitable<ToolResult> pr_create_action(const Args& args, Ctx& ctx) {
                 n,
                 n));
         }
-        co_return fail(why.contains("must first push")
+        co_return fail(said.contains("must first push")
                            ? why + "\nnext: `git push -u origin HEAD`, then create it again"
                            : why);
     }

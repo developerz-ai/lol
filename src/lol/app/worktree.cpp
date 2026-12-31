@@ -434,7 +434,7 @@ std::expected<std::optional<std::string>, Error> only_in_half_made(const fs::pat
                       .message = std::format("git cannot say what is in {}, whose checkout was cut "
                                              "short: {}",
                                              tree.string(),
-                                             r ? trim(tail(r->err)) : r.error()),
+                                             r ? trim(tail(r->err.shown())) : r.error()),
                       .fix = {}});
         }
         return std::move(r->out);
@@ -594,10 +594,10 @@ std::expected<std::vector<Submodule>, Error> submodules_of(const fs::path& tree,
     const auto no_answer = [&tree](const std::expected<CommandResult, Error>& r) {
         return std::unexpected(
             r ? Error{.exit = Exit::stopped,
-                      .message =
-                          std::format("git cannot say which submodules {} has: {}",
-                                      tree.string(),
-                                      r->truncated ? "more than lol reads" : trim(tail(r->err))),
+                      .message = std::format("git cannot say which submodules {} has: {}",
+                                             tree.string(),
+                                             r->truncated ? "more than lol reads"
+                                                          : trim(tail(r->err.shown()))),
                       .fix = {}}
               : r.error());
     };
@@ -1152,7 +1152,7 @@ std::expected<Worktree, Error> ensure_worktree(const fs::path& repo_root,
             if (const auto r = setup_run(step->argv, prepared->wt.path); !r) {
                 why = r.error();
             } else if (r->exit != 0) {
-                why = last_words(r->out, r->err, known);
+                why = last_words(r->out, r->err.shown(), known);
             }
         }
         if (auto ok = end_step(*prepared, *step, why); !ok) {
@@ -1338,7 +1338,7 @@ GitWorktrees::open(std::string name) {
             if (!r) {
                 why = r.error();
             } else if (r->exit_code != 0) {
-                why = last_words(r->out, r->err, known);
+                why = last_words(r->out, r->err.shown(), known);
             }
         }
         if (auto ok = end_step(*p, *step, why); !ok) {

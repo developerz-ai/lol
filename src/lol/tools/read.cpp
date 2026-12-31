@@ -722,8 +722,8 @@ read_diff(const Args& args, Ctx& ctx, std::string range, std::int64_t offset, st
             co_return fail(out.error());
         }
         if (out->exit_code != 0) {
-            co_return fail(
-                std::format("git diff {} failed (exit {}): {}", range, out->exit_code, out->err));
+            co_return fail(std::format(
+                "git diff {} failed (exit {}): {}", range, out->exit_code, out->err.shown()));
         }
         auto files = parse_numstat(out->out);
         offset = first_line_of(offset, files.size());
@@ -800,7 +800,7 @@ read_diff(const Args& args, Ctx& ctx, std::string range, std::int64_t offset, st
                                    range,
                                    path.string(),
                                    out->exit_code,
-                                   out->err));
+                                   out->err.shown()));
     }
     if (::rename(temp.path().c_str(), saved.c_str()) != 0) {
         co_return fail(
@@ -868,8 +868,10 @@ boost::asio::awaitable<ToolResult> read_pdf(Ctx& ctx,
         co_return fail(text.error());
     }
     if (text->exit_code != 0) {
-        co_return fail(std::format(
-            "pdftotext {} failed (exit {}): {}", path.string(), text->exit_code, text->err));
+        co_return fail(std::format("pdftotext {} failed (exit {}): {}",
+                                   path.string(),
+                                   text->exit_code,
+                                   text->err.shown()));
     }
     if (std::ranges::all_of(
             text->out, [](char c) { return std::isspace(static_cast<unsigned char>(c)) != 0; })) {

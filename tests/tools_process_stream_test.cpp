@@ -65,7 +65,7 @@ TEST_CASE("stream_command hands output over as it comes and ends with the exit",
     REQUIRE(r);
     CHECK(got == "a\nb\n");
     CHECK(r->exit_code == 4);
-    CHECK(r->err == "err\n");
+    CHECK(r->err.shown() == "err\n");
     CHECK_FALSE(r->stopped);
     CHECK(zombie_children().empty());
 }
@@ -139,7 +139,7 @@ TEST_CASE("stream_command has no deadline, only a silence window; stderr alone i
     const auto reported = on_stderr.get();
     REQUIRE(reported);
     CHECK(reported->exit_code == 0);
-    CHECK(reported->err == kTen);
+    CHECK(reported->err.shown() == kTen);
     const auto killed = silent.get(); // an error that says why
     REQUIRE_FALSE(killed);
     CHECK(killed.error().find("without output") != std::string::npos);

@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cctype>
 #include <charconv>
 #include <deque>
 #include <iterator>
@@ -15,6 +16,7 @@
 #include <ranges>
 #include <set>
 #include <tuple>
+#include <utility>
 
 namespace lol::config {
 
@@ -1160,7 +1162,7 @@ std::vector<Span> merged(std::vector<Span> keys) {
 
 } // namespace
 
-Scrubber::Scrubber(std::span<const std::string> secrets) {
+Scrubber::Scrubber(std::span<const std::string> secrets, std::size_t shortest) {
     std::vector<std::string> texts; // for the start prefilter
     nodes_.emplace_back();
     for (const auto& configured : secrets) {
@@ -1178,7 +1180,7 @@ Scrubber::Scrubber(std::span<const std::string> secrets) {
         }
         // They count as one letter of it, and the returns within it as none: a few letters in lines
         // of their own would be a key.
-        if (secret.size() + (value.size() < configured.size() ? 1 : 0) >= kMinSecretLength) {
+        if (secret.size() + (value.size() < configured.size() ? 1 : 0) >= shortest) {
             add(secret, Pattern{.length = secret.size(), .kind = Kind::literal});
             // As a text may have it: with a return in front of each `\n`.
             const auto breaks = static_cast<std::size_t>(std::ranges::count(secret, '\n'));
@@ -1745,6 +1747,25 @@ std::string_view first_marked(std::string_view text, std::size_t max) {
 
 std::string_view last_marked(std::string_view text, std::size_t max) {
     return text.size() <= max ? text : text.substr(before_mark(text, start_of_last(text, max)));
+}
+
+Said::Said(std::string words, std::size_t max, const Scrubber* known)
+    : words_(std::move(words)), shown_(scrubbed_lines(last_bytes(words_, max, known), known)) {
+}
+
+Said Said::lower() const {
+    Said out = *this;
+    for (auto* text : {&out.words_, &out.shown_}) {
+        std::ranges::transform(*text, text->begin(), [](char c) {
+            return static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        });
+    }
+    return out;
+}
+
+void Said::add(std::string_view own) {
+    words_ += own;
+    shown_ += own;
 }
 
 bool holds_each(std::string_view text, const std::map<std::string, std::size_t>& keys) {

@@ -2322,7 +2322,8 @@ public:
         }
         ++pages;
         if (!fails.empty()) {
-            co_return forge::GhOutput{.exit_code = 1, .out = {}, .err = fails};
+            co_return forge::GhOutput{
+                .exit_code = 1, .out = {}, .err = lol::config::Said(fails, fails.size(), nullptr)};
         }
         auto sorted = comments;
         std::ranges::stable_sort(sorted, std::ranges::greater{}, [](const auto& c) {
@@ -3255,7 +3256,10 @@ public:
         if (at != args.end()) {
             const bool edit = args.at(1) == "edit";
             if (edit && !refuses.empty() && edits >= accepts) {
-                co_return forge::GhOutput{.exit_code = 1, .out = {}, .err = refuses};
+                co_return forge::GhOutput{.exit_code = 1,
+                                          .out = {},
+                                          .err =
+                                              lol::config::Said(refuses, refuses.size(), nullptr)};
             }
             if (edit && (revisions.empty() || revisions.front() != body)) {
                 revisions.insert(revisions.begin(), body); // GitHub keeps the text it has, too

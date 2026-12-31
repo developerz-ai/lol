@@ -140,7 +140,7 @@ public:
         result.truncated = out_.size() > out_cap_ || err_.size() > kErrorTail;
         out_.resize(config::first_bytes(out_, out_cap_, known_).size());
         result.out = std::move(out_);
-        result.err = config::scrubbed_lines(config::last_bytes(err_, kErrorTail, known_), known_);
+        result.err = config::Said(std::move(err_), kErrorTail, known_);
     }
 
 private:

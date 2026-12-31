@@ -2352,8 +2352,11 @@ TEST_CASE("why a staged version could not be kept is told without a line of a ke
 TEST_CASE("a loss the user asked for on an unborn branch keeps their staged version first",
           "[tools][bash]") {
     // `git stash create` fails without HEAD; that was taken for "nothing to keep", so `git rm -f`
-    // took the staged version of a new file with the edited one.
+    // took the staged version of a new file with the edited one. So it was where a key is a part of
+    // what git says then.
+    const lol::config::Scrubber known{std::vector<std::string>{"initial commit"}};
     lol::test::ToolHarness h;
+    h.services.scrubber = [&known] { return &known; };
     REQUIRE_FALSE(h.call(bash_tool(),
                          cmd("git init -q && echo staged > n.txt && git add n.txt && "
                              "echo edited > n.txt"))

@@ -441,7 +441,7 @@ TEST_CASE("app: what git says beside its answer is no failure", "[app][worktree]
     const RunCommand noisy = [&p](std::span<const std::string> argv, const fs::path& cwd) {
         auto r = p.git.runner()(argv, cwd);
         if (r) {
-            r->err += "trace: built-in: git\n";
+            r->err.add("trace: built-in: git\n");
         }
         return r;
     };

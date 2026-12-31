@@ -249,7 +249,10 @@ TEST_CASE("an excerpt of what gh printed never ends in half a character", "[tool
     CHECK(has(page, "expected JSON"));
     CHECK(lol::simd::valid_utf8(page) == page);
     Pr g; // an error is cut at its front
-    g.gh.on({"api", "graphql"}, {.exit_code = 1, .out = {}, .err = "é" + std::string(599, 'x')});
+    g.gh.on({"api", "graphql"},
+            {.exit_code = 1,
+             .out = {},
+             .err = lol::config::Said("é" + std::string(599, 'x'), 700, nullptr)});
     const auto error = g.read({});
     CHECK(has(error, "exit 1"));
     CHECK(lol::simd::valid_utf8(error) == error);
@@ -571,10 +574,55 @@ TEST_CASE("forge edge: what gh says as it fails holds no part of a key, however 
     const auto json = lol::test::run(io, forge::run_json(gh, {"api", "x"}, dir.path()));
     REQUIRE_FALSE(text);
     REQUIRE_FALSE(json);
-    for (const auto& said : {text.error(), json.error()}) {
+    for (const auto& said : {text.error().why, json.error()}) {
         INFO(said);
         CHECK(said.ends_with(" no such host"));
         CHECK_FALSE(lol::test::holds_edge_of_long_key(said));
+    }
+}
+
+TEST_CASE("forge edge: what gh refused is known also where a key is a part of its words",
+          "[tools][forge][gh]") {
+    // Failure first: the key had its mark already as the words were looked for.
+    const lol::test::TempDir dir;
+    boost::asio::io_context io;
+    const auto refuses = [](FakeGhRunner& gh,
+                            const lol::config::Scrubber& known,
+                            std::string words) {
+        gh.use([&known] { return &known; });
+        gh.on(
+            {"pr create"},
+            {.exit_code = 1, .out = {}, .err = lol::config::Said(std::move(words), 8192, &known)});
+    };
+    SECTION("a flag that an older gh does not know") {
+        const lol::config::Scrubber known{
+            std::vector<std::string>{"unknown flag: --allow-escape-sequences"}};
+        FakeGhRunner gh;
+        gh.use([&known] { return &known; });
+        gh.guards_escapes = false;
+        gh.on({"api x"}, {.exit_code = 0, .out = "the log", .err = {}});
+        CHECK(lol::test::run(io, forge::run_raw(gh, "x", dir.path())) == "the log");
+    }
+    SECTION("a PR that is there") {
+        const lol::config::Scrubber known{std::vector<std::string>{"already exists"}};
+        FakeGhRunner gh;
+        refuses(gh, known, "a pull request already exists:\nhttps://github.com/o/r/pull/34\n");
+        ToolHarness h;
+        h.services.gh = &gh;
+        const auto r =
+            h.call(forge::pr_write_tool(), {{"action", "create"}, {"title", "t"}, {"body", "b"}});
+        INFO(r.content);
+        CHECK(r.content.contains("this branch has an open PR, #34"));
+    }
+    SECTION("a limit") {
+        const lol::config::Scrubber known{std::vector<std::string>{"rate limit exceeded"}};
+        const forge::GhOutput limited{
+            .exit_code = 1,
+            .out = {},
+            .err = lol::config::Said("API rate limit exceeded\nRetry-After: 7", 8192, &known)};
+        const auto limit = forge::rate_limited(limited);
+        REQUIRE(limit);
+        CHECK(limit.value_or(forge::RateLimit{}).retry_after == 7s);
     }
 }
 
@@ -598,7 +646,7 @@ TEST_CASE("forge edge: why gh failed has a mark for a key, wherever gh says it",
             CHECK(text == words); // data, for whoever asked
         } else {
             REQUIRE_FALSE(text);
-            CHECK(text.error().ends_with(want));
+            CHECK(text.error().why.ends_with(want));
         }
     }
 }

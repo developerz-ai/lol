@@ -41,7 +41,7 @@ public:
         const std::vector<std::string> argv{"sh", "-c", command};
         const auto ran = lol::app::run_command(argv, dir_ / "me");
         REQUIRE(ran.has_value());
-        INFO(command << ": " << ran->err);
+        INFO(command << ": " << ran->err.shown());
         REQUIRE(ran->exit == 0);
         return ran->out.substr(0, ran->out.find('\n'));
     }

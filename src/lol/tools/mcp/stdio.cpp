@@ -22,6 +22,7 @@
 #include <format>
 #include <map>
 #include <optional>
+#include <span>
 #include <utility>
 
 namespace lol::tools::mcp {
@@ -59,13 +60,8 @@ constexpr std::array<std::string_view, 22> kEnvFloor{
 };
 
 constexpr std::size_t kStderrTail = 8UZ * 1024;
-constexpr std::size_t kLastWords = 5; // lines of it
-constexpr std::size_t kLogLineBytes = 200;
-// Of the lines on stdout that are no message: so much of each, and so few blank ones in a row (a
-// key may have some), that the last ones are all held.
-constexpr std::size_t kPrintedTail = 64UZ * 1024;
-constexpr std::size_t kPrintedLine = 12UZ * 1024;
-constexpr std::size_t kPrintedBlanks = 4;
+constexpr std::size_t kLastWords = 5;      // lines of it
+constexpr std::size_t kLogLineBytes = 200; // of one on stdout, which may be as long as any message
 constexpr std::size_t kReadChunk = 64UZ * 1024;
 
 bool is_blank(std::string_view line) {
@@ -87,7 +83,7 @@ std::vector<std::string_view> last_lines(std::string_view text, std::size_t n) {
     return out;
 }
 
-// A configured value shorter than this is not redacted (it would hit common words).
+// Shorter than config::kMinSecretLength: these are the server's own, in what it says itself.
 constexpr std::size_t kMinSecret = 4;
 
 class StdioTransport final : public Transport, public std::enable_shared_from_this<StdioTransport> {
@@ -96,14 +92,13 @@ public:
                    std::unique_ptr<Child> child,
                    std::string name,
                    StdioOptions options,
-                   std::vector<std::string> secrets)
+                   std::span<const std::string> credentials)
         : ex_(std::move(ex))
         , child_(std::move(child))
         , name_(std::move(name))
         , all_read_(ex_)
         , options_(options)
-        , secrets_(std::move(secrets))
-        , own_(secrets_) {
+        , own_(credentials, kMinSecret) {
         child_->set_grace(options_.kill_grace);
     }
 
@@ -116,6 +111,7 @@ public:
     void begin() {
         asio::co_spawn(ex_, read_loop(shared_from_this()), asio::detached);
         asio::co_spawn(ex_, drain_stderr(shared_from_this()), asio::detached);
+        asio::co_spawn(ex_, watch(shared_from_this()), asio::detached);
     }
 
     asio::awaitable<std::expected<json::value, RpcError>>
@@ -204,17 +200,10 @@ public:
         }
         auto self = shared_from_this();
         fail_all("closed");
-        boost::system::error_code
-            ignored; // closing our end: the server sees EOF, nothing to report
-        if (auto* in = child_->in()) {
-            in->close(ignored);
-        }
         // Spec order: stdin closed → wait for a voluntary exit → the shared kill ladder.
+        close_stdin();
         (void)co_await reap(self);
-        child_->out().close(ignored);
-        if (auto* err = child_->err()) {
-            err->close(ignored);
-        }
+        close_pipes();
     }
 
     void ask_to_stop() noexcept override {
@@ -231,6 +220,7 @@ public:
         alive_ = false;
         fail_all("closed");
         (void)child_->kill_tree_sync(until(by, options_.kill_grace));
+        close_pipes();
     }
 
     bool alive() const override { return alive_; }
@@ -239,7 +229,7 @@ public:
         std::string out = dead_reason_.empty() ? std::string("connection closed") : dead_reason_;
         if (const auto said = last_words(stderr_tail_, kStderrTail, kStderrTail); !said.empty()) {
             out += "; stderr: " + said;
-        } else if (const auto printed = last_words(printed_, kPrintedTail, kLogLineBytes);
+        } else if (const auto printed = last_words(printed_, printed_max(), kLogLineBytes);
                    !printed.empty()) {
             // Banners and logs, for some servers the reason they end.
             out += "; stdout: " + printed;
@@ -256,14 +246,7 @@ private:
     // given). Both in the text as it is: one may be a part of the other.
     [[nodiscard]] config::Scrubber::Found secrets_in(std::string_view text) const {
         auto found = config::secrets_in_lines(text, known());
-        auto own = own_.find_lines(text).spans;
-        for (const auto& secret : secrets_) { // the short ones, which are none to own_
-            for (auto at = text.find(secret); at != std::string_view::npos;
-                 at = text.find(secret, at + secret.size())) {
-                own.push_back({.begin = at, .end = at + secret.size(), .from = at});
-            }
-        }
-        found.add(std::move(own));
+        found.add(own_.find_lines(text).spans);
         return found;
     }
 
@@ -287,18 +270,47 @@ private:
         return out;
     }
 
-    // A line on stdout that is no message.
+    // A line on stdout that is no message. The start of one may be shown. What never is, the rest
+    // of a long one and the blank ones behind it, may have a part of a key that goes on in what is,
+    // so it is held as it came; only of more than three times what the longest key needs the middle
+    // goes, which no key reaches from either end.
     void keep_printed(std::string_view line) {
-        if (is_blank(line)) {
-            if (!printed_.ends_with(std::string(kPrintedBlanks + 1, '\n'))) {
-                printed_ += '\n';
-            }
-            return;
+        const auto far = reach();
+        if (!is_blank(line)) {
+            const auto start = line.substr(0, kLogLineBytes);
+            printed_ += start;
+            line.remove_prefix(start.size());
+            unshown_ = 0;
         }
-        const auto seen = line.substr(0, kPrintedLine + reach());
-        const auto cut = simd::utf8_floor(seen, std::min(seen.size(), kPrintedLine));
-        const auto kept = cut == seen.size() ? cut : secrets_in(seen).in_front(cut);
-        keep_end(printed_, std::string(seen.substr(0, kept)) + '\n', kPrintedTail + reach());
+        for (bool more = true; more;) {
+            const auto part = line.substr(0, far);
+            line.remove_prefix(part.size());
+            more = !line.empty();
+            printed_ += part;
+            printed_ += more ? "" : "\n";
+            unshown_ += part.size() + (more ? 0 : 1);
+            if (unshown_ > 3 * far) {
+                drop_middle(far);
+            }
+        }
+        keep_end(printed_, "", printed_max() + far);
+    }
+
+    // Of the last unshown_ bytes of printed_, all but `far` at either end: not from within a key,
+    // as a line that is short once its keys are marked is shown from there on, too.
+    void drop_middle(std::size_t far) {
+        const auto from = printed_.size() - unshown_;
+        const auto text = std::string_view(printed_).substr(from);
+        const auto found = secrets_in(text);
+        const auto begin = simd::utf8_floor(text, found.in_front(far));
+        const auto end = simd::utf8_floor(text, found.behind(text.size() - far));
+        printed_.erase(from + begin, end - begin);
+        unshown_ -= end - begin;
+    }
+
+    // So much of printed_ has the last lines in it, whatever stands between them.
+    [[nodiscard]] std::size_t printed_max() const {
+        return kLastWords * (kLogLineBytes + 3 * reach());
     }
 
     struct Pending {
@@ -347,7 +359,9 @@ private:
         if (!*exited) { // else it was gone before, and nothing is left that ends the wait
             (void)co_await timer->async_wait(asio::as_tuple(asio::use_awaitable));
         }
-        self->exit_timer_.reset();
+        if (self->exit_timer_ == timer) { // else it is close()'s, which came while ended() waited
+            self->exit_timer_.reset();
+        }
         const bool by_itself = *exited;
         if (!by_itself || !self->child_->gone()) {
             (void)co_await self->child_->kill_tree(
@@ -369,13 +383,47 @@ private:
         if (const auto code = self->child_->exit_code(); by_itself && code) {
             self->dead_reason_ = std::format("server exited ({})", *code);
         }
-        // Why it ended may still be in its pipes: their readers are not done as it is.
+        // Why it ended may still be in its pipes: their readers are not done as it is. Whoever
+        // holds them after drain_wait is not the server.
         if (self->reading_ > 0) {
             self->all_read_.expires_after(until(self->close_by_, self->options_.drain_wait));
             (void)co_await self->all_read_.async_wait(asio::as_tuple(asio::use_awaitable));
         }
+        self->close_pipes();
+        if (self->reading_ > 0) { // for a last line without its break: they end now
+            self->all_read_.expires_at(Clock::time_point::max());
+            (void)co_await self->all_read_.async_wait(asio::as_tuple(asio::use_awaitable));
+        }
         self->ending_ = false;
         self->fail_all(self->diagnostics());
+    }
+
+    // The process lol started is the server: once it is gone the server has ended, also while
+    // another one that it left holds its pipes, whose end the readers wait for.
+    static asio::awaitable<void> watch(std::shared_ptr<StdioTransport> self) {
+        try {
+            (void)co_await self->child_->wait();
+        } catch (const boost::system::system_error&) {
+            co_return; // the io_context is going away; the Child destructor kills
+        }
+        co_await ended(self, "server exited");
+    }
+
+    void close_stdin() {
+        boost::system::error_code ignored; // our end: nothing to report
+        if (auto* in = child_->in()) {
+            in->close(ignored);
+        }
+    }
+
+    // Ends whoever reads or writes one of them.
+    void close_pipes() {
+        close_stdin();
+        boost::system::error_code ignored;
+        child_->out().close(ignored);
+        if (auto* err = child_->err()) {
+            err->close(ignored);
+        }
     }
 
     // It ended, and how it went is not known yet: whoever asks meanwhile is told then.
@@ -490,8 +538,12 @@ private:
         const auto v = parse_json(line);
         const auto* batch = v ? v->if_array() : nullptr; // of protocol 2025-03-26
         if (batch != nullptr) {
-            for (const auto& message : *batch) {
-                (void)handle_message(message);
+            bool is_message = false;
+            for (const auto& one : *batch) {
+                is_message = handle_message(one) || is_message;
+            }
+            if (!is_message) {
+                keep_printed(line);
             }
         } else if (!v && v.error() == json::error::too_deep) {
             if (const auto id = id_of_deep(line)) {
@@ -586,8 +638,7 @@ private:
     std::string name_;
     asio::steady_timer all_read_; // ended() waits on it for the readers
     StdioOptions options_;
-    std::vector<std::string> secrets_; // its own credentials
-    config::Scrubber own_;             // knows those of config::kMinSecretLength and more
+    config::Scrubber own_; // knows the server's credentials
     LineFramer framer_;
     std::map<std::int64_t, Pending*> pending_;
     std::int64_t next_id_ = 1;
@@ -602,13 +653,14 @@ private:
     int reading_ = 2; // of its stdout and stderr, those not read to their end
     std::string dead_reason_;
     std::string stderr_tail_; // the end of it (last_words)
-    std::string printed_;     // the same of its stdout's lines that are no message
+    std::string printed_;     // the same of its stdout's lines that are no message (keep_printed)
+    std::size_t unshown_ = 0; // of the end of that, so much is behind the start of a line
     NotificationFn on_notification_;
 };
 
-// What start_stdio hands out. The readers hold the transport itself; dropping the last handle
-// kills the server (bounded, blocking, the destructor path), which ends both readers, which frees
-// the transport. Without it an idle server would outlive every owner.
+// What start_stdio hands out. The readers and watch() hold the transport itself; dropping the last
+// handle kills the server and closes its pipes (bounded, blocking, the destructor path), which ends
+// all three, which frees the transport. Without it an idle server would outlive every owner.
 class StdioHandle final : public Transport {
 public:
     explicit StdioHandle(std::shared_ptr<StdioTransport> inner) : inner_(std::move(inner)) {}
@@ -679,14 +731,12 @@ start_stdio(const asio::any_io_executor& executor,
     if (!child) {
         return std::unexpected(child.error());
     }
-    std::vector<std::string> secrets;
+    std::vector<std::string> credentials;
     for (const auto& [k, v] : config.env) {
-        if (v.size() >= kMinSecret) {
-            secrets.push_back(v);
-        }
+        credentials.push_back(v);
     }
     auto t = std::make_shared<StdioTransport>(
-        executor, std::move(*child), config.name, options, std::move(secrets));
+        executor, std::move(*child), config.name, options, credentials);
     t->begin();
     return std::shared_ptr<Transport>(std::make_shared<StdioHandle>(std::move(t)));
 }
