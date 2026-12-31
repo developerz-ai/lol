@@ -1244,7 +1244,10 @@ TEST_CASE("until quotes no line that a key goes on in", "[tools][bash][concurren
             lol::test::ToolHarness h;
             h.services.scrubber = [&known] { return &known; };
             h.services.bash.fast_fail_window = milliseconds(1);
-            auto args = cmd(std::format("echo '{}'; echo is ready; sleep 30", lol::test::kWideKey));
+            // In one write: bash's echo makes one of each line, and what is shown of the output so
+            // far may have the first alone.
+            put(h.dir, "key.txt", std::string(lol::test::kWideKey) + "\n");
+            auto args = cmd("cat key.txt; echo is ready; sleep 30");
             args["until"] = word;
             args["background"] = background;
             const auto call = h.start(bash_tool(), args);
