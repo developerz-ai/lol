@@ -2446,6 +2446,14 @@ TEST_CASE("scrub: no line of a short private key is shown without its END line",
     shows(longer,
           longer.letters.substr(0, 64),
           "\n" + lol::test::plain_lines(600) + "error: ParsesTheKeyOfTheWebServer (line 3)\n");
+    // The key's own last line is there: a name behind it that is as long is a name.
+    const std::string_view told = "\nin ParsesTheKeyOfTheWebServer it failed\n";
+    CHECK(lol::config::scrubbed(std::format("{}\n{}\n{}{}",
+                                            longer.begin(),
+                                            longer.letters.substr(0, 64),
+                                            longer.letters.substr(64),
+                                            told),
+                                nullptr) == std::format("{}{}", r(), told));
     // With more letters right behind it a key is still one, and has no other line.
     shows(keys.front(),
           keys.front().letters + "AAAAAAAA",

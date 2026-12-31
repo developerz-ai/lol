@@ -479,8 +479,8 @@ std::size_t body_end(std::string_view text, std::size_t at) {
         const auto [stop, next] = line_at(text, at);
         for (const auto run : runs_of(text.substr(at, stop - at))) {
             const auto run_end = static_cast<std::size_t>(run.data() - text.data()) + run.size();
-            if (rest > 0 && run.size() == rest && run_end > end) {
-                return run_end;
+            if (rest > 0 && run.size() == rest) {
+                return std::max(end, run_end);
             }
             if (rest == 0 && starts_key(run)) {
                 rest = last_letters(run);
