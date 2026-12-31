@@ -460,14 +460,28 @@ TEST_CASE("the failures of a gap have no line of a key that goes over several",
         std::vector<std::string>{configured, std::string(lol::test::kFakeKey)}};
     // One that stands within its line is known there, and what went wrong with it is shown.
     const auto other = std::format("error: {} was refused\n", lol::test::kFakeKey);
-    for (const auto& keys : {source, configured + "\n"}) {
-        for (const std::size_t above : {6000UZ, 40'000UZ}) { // over the head's end, and behind it
-            CAPTURE(keys, above);
+    // Failure first: a line that the tail let go of before the key's last one came was among them,
+    // as nobody knew it then.
+    std::vector<std::size_t> places{6000, 40'000}; // over the head's end, and behind it
+    for (std::size_t above = 38'800; above < 39'600; above += 100) {
+        places.push_back(above); // over where the lines let go are looked at the first time
+    }
+    for (const auto& [keys, tail_lines] : {std::pair{source, 500UZ},
+                                           std::pair{source, 1UZ},
+                                           std::pair{configured + "\n", 500UZ},
+                                           std::pair{configured + "\n", 1UZ}}) {
+        for (const auto above : places) {
+            CAPTURE(keys, above, tail_lines);
             const lol::test::TempDir dir;
-            OutputCapture c(dir / "x.log");
+            OutputCapture c(dir / "x.log", {.tail_lines = tail_lines});
             c.scrub_with([&known] { return &known; });
-            c.feed(lol::test::plain_lines(above) + "fatal: before\n" + keys + other +
-                   lol::test::plain_lines(40'000));
+            const auto text = lol::test::plain_lines(above) + "fatal: before\n" + keys + other +
+                              lol::test::plain_lines(40'000);
+            for (std::size_t at = 0; at < text.size();) { // all at once, or each line by itself
+                const auto end = tail_lines == 1 ? text.find('\n', at) + 1 : text.size();
+                c.feed(std::string_view(text).substr(at, end - at));
+                at = end;
+            }
             c.finish();
             for (const auto& out : {c.render(true), c.failures_before(20, 5)}) {
                 INFO(out);
@@ -477,6 +491,54 @@ TEST_CASE("the failures of a gap have no line of a key that goes over several",
                 CHECK_FALSE(out.contains(": error: " + key.letters.substr(0, 8)));
             }
         }
+    }
+}
+
+TEST_CASE("a configured key within its line that shares letters with a guess is shown to nobody",
+          "[tools][output][cut]") {
+    // Failure first: the failure named of the gap had a mark for the guess, and the rest of the key
+    // beside it.
+    const auto letters = lol::test::pem_letters(64);
+    const lol::config::Scrubber known{std::vector<std::string>{"db-pass-" + letters.substr(0, 12),
+                                                               letters.substr(52) + "-prod-eu"}};
+    const lol::test::TempDir dir;
+    OutputCapture c(dir / "x.log");
+    c.scrub_with([&known] { return &known; });
+    c.feed(std::format("{0}{1}\nerror: db-pass-{2}-prod-eu was refused\n{0}",
+                       lol::test::plain_lines(40'000),
+                       lol::test::kPemBegin,
+                       letters));
+    c.finish();
+    for (const auto& out : {c.render(true), c.failures_before(20, 5)}) {
+        INFO(out);
+        CHECK(out.contains(std::format(": error: {} was refused\n", lol::config::kRedacted)));
+    }
+}
+
+TEST_CASE("the failures of a gap are the same ones however an output came in", "[tools][output]") {
+    // They are looked at in parts, once a key's length has come behind them.
+    std::string text;
+    for (int i = 0; i < 9000; ++i) {
+        text += i % 700 == 650   ? std::format("src/a.cpp:{}: error: no such thing\n", i)
+                : i % 900 == 850 ? std::format("error: step {} failed\n", i)
+                                 : std::format("step {} of the build is done\n", i);
+    }
+    const lol::test::TempDir dir;
+    const auto fed = [&](std::size_t chunk) {
+        OutputCapture c(dir / "x.log");
+        for (std::size_t at = 0; at < text.size(); at += chunk) {
+            c.feed(std::string_view(text).substr(at, chunk));
+        }
+        c.finish();
+        return std::pair{c.render(true), c.failures_before(20, 40)};
+    };
+    const auto all = fed(text.size());
+    CHECK(all.first.contains("\n  651: src/a.cpp:650: error: no such thing\n"));
+    CHECK(all.first.contains("\n  7651: src/a.cpp:7650: error: no such thing\n"));
+    CHECK(all.second.contains("  851: error: step 850 failed\n"));
+    for (const std::size_t chunk : {29UZ, 4096UZ, 50'000UZ}) {
+        CAPTURE(chunk);
+        CHECK(fed(chunk) == all);
     }
 }
 
@@ -611,7 +673,7 @@ TEST_CASE("whatever is shown of an output has no part of a key that goes over it
             const auto literal = [raw = kind == 1](std::string_view text) {
                 return raw ? std::format("R\"pem({})pem\"", text) : std::format("\"{}\"", text);
             };
-            const auto note = parts.size() < 400 ? any(notes.size()) : 0;
+            const auto note = any(notes.size());
             rows.push_back("k = " + literal(key.begin()));
             for (const auto& part : parts) {
                 rows.push_back(literal(part) + (any(3) == 0 ? notes.at(note) : ""));
@@ -625,7 +687,7 @@ TEST_CASE("whatever is shown of an output has no part of a key that goes over it
                 }
             }
             for (const auto& part : parts) {
-                rows.push_back(part + (parts.size() < 400 && any(3) == 0 ? " error: no" : ""));
+                rows.push_back(part + (any(3) == 0 ? " error: no" : ""));
                 configured = (rows.size() == 1 ? "" : configured + "\n") + rows.back();
             }
         } else if (behind) { // an entry of a log each, a line of a page, of a table
@@ -654,7 +716,7 @@ TEST_CASE("whatever is shown of an output has no part of a key that goes over it
             entry(key.begin());
             std::ranges::for_each(parts, entry);
         } else { // as it is, or each line behind the level of a log
-            const std::string level = parts.size() < 400 && any(2) == 0 ? "error: " : "";
+            const std::string level = any(2) == 0 ? "error: " : "";
             rows.push_back(level + key.begin());
             for (const auto& part : parts) {
                 rows.push_back(level + part);
@@ -671,7 +733,7 @@ TEST_CASE("whatever is shown of an output has no part of a key that goes over it
             };
             source = pad() + boost::json::serialize(boost::json::value(source)) + pad() + "\n";
         }
-        if (behind && source.size() > lol::config::kLongestSecret) {
+        if (kind != 4 && source.size() > lol::config::kLongestSecret) {
             continue; // a part is searched for no more than that: § Limits says so
         }
         // A header that is only named, in front: the failures behind it are not the key's.

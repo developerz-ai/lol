@@ -154,6 +154,10 @@ private:
         [[nodiscard]] std::string text(std::size_t max_lines) const;
     };
 
+    // Those of the lines let go that were not looked at yet, up to `until` in `text`: before_, and
+    // what comes behind it. Not at once as they go: a line of a key is known by its other lines.
+    void look_on(Failures& all, std::string_view text, std::size_t until) const;
+
     static constexpr std::size_t kNovelty = 256; // a line is new if it is not among the last N
 
     // Ordered large to small (clang-analyzer optin.performance.Padding).
@@ -167,12 +171,13 @@ private:
     // with no newline invented between them.
     std::string partial_head_;
     std::string partial_end_;
-    std::string last_line_; // the last completed line (its first kMaxLineInRam bytes at most)
-    std::string head_;      // whole lines, each with its newline
-    std::string tail_;      // the same: what came after them, less what was let go
-    Failures gone_;         // of the lines let go
-    std::string after_;     // the first of them, as far as a key goes on (below_head)
-    std::string before_;    // the head and them, the last, as far back as one starts (above_tail)
+    std::string last_line_;  // the last completed line (its first kMaxLineInRam bytes at most)
+    std::string head_;       // whole lines, each with its newline
+    std::string tail_;       // the same: what came after them, less what was let go
+    Failures gone_;          // of the lines let go, as far as they were looked at (look_on)
+    std::string after_;      // the first of them, as far as a key goes on (below_head)
+    std::string before_;     // the head and them, the last, as far back as one starts (above_tail)
+    std::size_t looked_ = 0; // where in it the first line starts that was not looked at
     std::function<void(std::string_view)> on_line_;
     std::function<const config::Scrubber*()> known_;
     UniqueFd spill_;
@@ -181,6 +186,7 @@ private:
     std::uint64_t head_lines_ = 0;
     std::uint64_t tail_lines_ = 0;
     std::uint64_t elided_lines_ = 0;
+    std::uint64_t looked_lines_ = 0; // with the head's: how many stand in front of looked_
     std::uint64_t raw_bytes_ = 0;
     std::uint64_t line_count_ = 0;
     std::uint64_t logged_ = 0;

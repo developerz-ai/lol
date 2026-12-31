@@ -2226,6 +2226,147 @@ TEST_CASE("scrub: of what may only be a private key the ends of its lines go",
     }
 }
 
+TEST_CASE("scrub: a word between a private key's header and its END line is no key",
+          "[config][scrub][cut]") {
+    // Failure first: what stood alone there was taken for a key's last line, which is short, and
+    // the failure went with the header.
+    using lol::config::scrubbed_lines;
+    const std::string header{lol::test::kPemBegin};
+    const std::string named{lol::config::kHeaderNamed};
+    const std::string end = "\n-----END PRIVATE"
+                            " KEY-----\n";
+    for (const std::string body : {"\nFAIL", "\n\n  FAIL\n", "\nok", "", "\n", "\nerror"}) {
+        CAPTURE(body);
+        CHECK(scrubbed_lines(header + body + end, nullptr) == named + body + end);
+    }
+    // With a line of a key in front it may be one.
+    CHECK(scrubbed_lines(header + "\nabcdefghijklmnop\nFAIL" + end, nullptr) == r() + "\n");
+}
+
+TEST_CASE("scrub: a guess has a line's letters as far as a key is long, each read once",
+          "[config][scrub][cut]") {
+    // Failure first: with each of them went a copy of all that stood in front, so 4 MB of them on
+    // one line took more than 14 GB.
+    constexpr std::size_t kSize = 4UZ * 1024 * 1024;
+    const auto letters = lol::test::pem_letters(64);
+    const std::string header = std::string(lol::test::kPemBegin) + "\n";
+
+    struct Form {
+        std::string_view before; // all of the line
+        std::string_view open;
+        std::string_view close;
+    };
+
+    for (const auto& form : {Form{"", "", " "},
+                             Form{"web-1  | ", "", " "},
+                             Form{"", "\"", "\","},
+                             Form{"error: ", "", "= "}}) {
+        CAPTURE(form.before, form.close);
+        const auto field = std::format("{}{}{}", form.open, letters, form.close);
+        std::string line(form.before);
+        while (line.size() < kSize) {
+            line += field;
+        }
+        for (const std::string& text : {header + line, header + line + "\n" + letters + "\n"}) {
+            const auto before = lol::config::bytes_searched();
+            const auto found = lol::config::secrets_in_lines(text, nullptr);
+            CHECK(lol::config::bytes_searched() - before <=
+                  text.size() + lol::config::kLongestSecret);
+            const auto fields = (lol::config::kLongestSecret - form.before.size()) / field.size();
+            CHECK(found.spans.size() >= fields);
+            CHECK(found.spans.size() <= fields + 1);
+        }
+    }
+}
+
+TEST_CASE("scrub: a key that has letters of a guess goes with it, all of it",
+          "[config][scrub][cut]") {
+    // Failure first: a mark stood for the guess alone, and what that left of a configured key was
+    // one to nobody any more. And the lines behind a cut kept their letters where the header was in
+    // the key that the cut went through.
+    const std::string header{lol::test::kPemBegin};
+    std::vector<std::string> lines;
+    for (const std::size_t at : {0UZ, 64UZ, 192UZ, 256UZ}) {
+        lines.push_back(lol::test::pem_letters(320).substr(at, 64));
+    }
+    const auto text = std::format("first\n{}\nerror: db-pass-{}-of-prod was refused\n"
+                                  "error: {} {} (line 3)\nerror: {} (line 4)\nlast\n",
+                                  header,
+                                  lines[0],
+                                  lines[1],
+                                  lines[2],
+                                  lines[3]);
+
+    struct Case {
+        std::string_view name;
+        std::vector<std::string> keys;
+    };
+
+    const std::vector<Case> cases{
+        {"at its start", {"db-pass-" + lines[0].substr(0, 20)}},
+        {"within it", {lines[0].substr(20, 20)}},
+        {"at its end", {lines[0].substr(44) + "-of-prod"}},
+        {"around it", {"pass-" + lines[0] + "-of"}},
+        {"two, one at each end",
+         {"db-pass-" + lines[0].substr(0, 9), lines[0].substr(50) + "-of-prod"}},
+        {"two that share letters", {"db-pass-" + lines[0].substr(0, 9), "error: db-pass"}},
+        {"over two guesses", {lines[1].substr(50) + " " + lines[2].substr(0, 14)}},
+        {"over the end of a line",
+         {lines[0].substr(50) + "-of-prod was refused\nerror: " + lines[1]}},
+        {"up to a guess's line", {"-of-prod was refused\nerror: "}},
+        {"with the header", {"first\n" + header + "\nerror: db-pass-" + lines[0]}},
+    };
+    for (const auto& [name, keys] : cases) {
+        const Scrubber known{keys};
+        // Nobody may see a line of the guess, nor eight characters of a key in a row.
+        auto parts = lines;
+        for (const auto& key : keys) {
+            for (std::size_t i = 0; i + 8 <= key.size(); ++i) {
+                parts.push_back(key.substr(i, 8));
+            }
+        }
+        std::erase_if(parts, [&](const std::string& part) {
+            return lol::config::scrubbed_lines(text, &known).contains(part);
+        });
+        REQUIRE(parts.size() > lines.size());
+        const auto shows = [&](const std::string& shown) {
+            return std::ranges::any_of(
+                parts, [&](const std::string& part) { return shown.contains(part); });
+        };
+        for (std::size_t at = 1; at < text.size(); ++at) {
+            CAPTURE(name, at);
+            // As they are scrubbed once more when they are stored or sent.
+            const auto front =
+                lol::config::scrubbed(lol::config::first_lines(text, at, &known).text, &known);
+            const auto back = lol::config::scrubbed(
+                lol::config::last_lines(text, text.size() - at, &known).text, &known);
+            CHECK_FALSE(shows(front));
+            CHECK_FALSE(shows(back));
+        }
+        CHECK(lol::config::scrubbed_lines(text, &known).ends_with(" (line 4)\nlast\n"));
+    }
+    // Also one that is long and starts in the last guess there can be.
+    auto far = header + "\n";
+    while (far.size() < lol::config::kLongestSecret - 100) {
+        far += "error: " + lines[1] + " (line 3)\n";
+    }
+    std::string more;
+    while (more.size() < 2000) {
+        more += "-of-prod";
+    }
+    const Scrubber long_one{std::vector<std::string>{lines[0].substr(44) + more}};
+    far += "error: " + lines[0] + more + " was refused\n";
+    CHECK(lol::config::last_lines(far, far.size() - header.size() - 1, &long_one)
+              .text.ends_with(" (line 3)\nerror: " + r() + " was refused\n"));
+    // One mark for both, and what stands around them stays.
+    const Scrubber known{std::vector<std::string>{"db-pass-" + lines[0].substr(0, 20)}};
+    CHECK(lol::config::scrubbed_lines(text, &known) ==
+          std::format("first\n{0}\nerror: {1}-of-prod was refused\nerror: {1} {1} (line 3)\n"
+                      "error: {1} (line 4)\nlast\n",
+                      lol::config::kHeaderNamed,
+                      r()));
+}
+
 TEST_CASE("scrub: a private key is known whatever else each of its lines has",
           "[config][scrub][cut]") {
     // Failure first: its structure was looked for in the ends of the lines alone. So up to an END

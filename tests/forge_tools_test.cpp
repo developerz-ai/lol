@@ -1577,6 +1577,25 @@ TEST_CASE("digest_log shows no line of a key that goes over several", "[tools][f
     }
 }
 
+TEST_CASE("digest_log shows a failure that stands alone where a private key's body would",
+          "[tools][forge][cut]") {
+    // Failure first: with an END line behind it the word was taken for the key's last line.
+    const std::string end = "-----END PRIVATE"
+                            " KEY-----";
+    const auto digest = [&](std::string_view body) {
+        return forge::digest_log(
+            std::format(
+                "ok\n{}\n{}{}\n{}", lol::test::kPemBegin, body, end, lol::test::plain_lines(4000)),
+            0,
+            2);
+    };
+    CHECK(has(digest("FAIL\n"), "\nFAIL\n"));
+    CHECK(has(digest("ok\nFAIL\n"), "\nFAIL\n"));
+    for (const std::string_view none : {"ok\n", ""}) {
+        CHECK(has(digest(none), "(none matched"));
+    }
+}
+
 TEST_CASE("digest_log loses no failure to a private key's header that is only named",
           "[tools][forge][cut]") {
     // Failure first: from there to the last name of a test, as mixed as a key, all was one mark.

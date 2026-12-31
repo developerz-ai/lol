@@ -573,15 +573,30 @@ void OutputCapture::trim_tail() {
         return;
     }
     overflow_to_disk();
-    gone_.look(above_tail(), text, from, head_lines_ + elided_lines_ + 1, known());
     const auto reach = config::longest_secret(known());
     after_ += text.substr(0, std::min(from, reach - std::min(after_.size(), reach)));
-    before_ = std::string(above_tail()).append(text, 0, from);
-    if (before_.size() > 2 * reach) { // not at every read
-        before_.erase(0, before_.size() - reach);
+    if (elided_lines_ == 0) {
+        before_ = head_;
+        looked_ = head_.size();
+        looked_lines_ = head_lines_;
     }
+    before_.append(text, 0, from);
     elided_lines_ += std::exchange(tail_lines_, lines) - lines;
     tail_.erase(0, from);
+    if (before_.size() > looked_ + 2 * reach) { // not at every read
+        // A key that a line belongs to may go on for so long behind it.
+        const auto until = before_.rfind('\n', before_.size() - reach) + 1; // npos + 1: 0
+        look_on(gone_, before_, until);
+        looked_lines_ += static_cast<std::uint64_t>(
+            std::ranges::count(std::string_view(before_).substr(looked_, until - looked_), '\n'));
+        before_.erase(0, until - std::min(until, reach));
+        looked_ = std::min(until, reach);
+    }
+}
+
+void OutputCapture::look_on(Failures& all, std::string_view text, std::size_t until) const {
+    all.look(
+        text.substr(0, looked_), text.substr(looked_), until - looked_, looked_lines_ + 1, known());
 }
 
 void OutputCapture::overflow_to_disk() {
@@ -679,7 +694,12 @@ std::string OutputCapture::render(bool failed) const {
     const auto tail = shown_tail();
     out += head;
     if (elided_lines_ > 0) {
-        const auto why = failed ? gone_.text(kFailures) : std::string();
+        std::string why;
+        if (failed) {
+            auto all = gone_;
+            look_on(all, before_ + tail_, before_.size());
+            why = all.text(kFailures);
+        }
         const auto lines = [](std::string_view text) {
             return static_cast<std::uint64_t>(std::ranges::count(text, '\n'));
         };
@@ -770,7 +790,11 @@ std::string OutputCapture::failures_before(std::size_t shown, std::size_t max_li
          {std::pair{&gone_.placed, &all.placed}, std::pair{&gone_.others, &all.others}}) {
         to->insert(to->end(), from->begin(), from->end());
     }
-    all.look(above_tail(), tail_, tail, head_lines_ + elided_lines_ + 1, known());
+    if (elided_lines_ == 0) {
+        all.look(head_, tail_, tail, head_lines_ + 1, known());
+    } else {
+        look_on(all, before_ + tail_, before_.size() + tail);
+    }
     return all.text(max_lines);
 }
 

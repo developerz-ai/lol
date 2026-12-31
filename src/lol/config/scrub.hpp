@@ -99,7 +99,7 @@ public:
         std::size_t from = 0; // where its match starts, before `begin` when a part stays readable:
                               // a parameter's name, the raw string that a PEM header stands in
         bool guess = false;   // find_lines(): the end of a line of what may be a private key, whose
-                              // header stands at `from`
+                              // header stands at `from`, with each key that shares letters with it
     };
 
     // The first or the last lines of a text, with their marks, and where that is cut for them.
@@ -287,8 +287,8 @@ last_lines(std::string_view text, std::size_t max, const Scrubber* known);
                               const std::map<std::string, std::size_t>& keys);
 
 // How many bytes secrets_in(), mark_in() and holds_each() have read in this process, on whichever
-// thread, each key that ends at a place as one more: what a test holds the cost of a page or an
-// edit to.
+// thread, each key that ends at a place as one more, and in front of the letters of a guess: what a
+// test holds the cost of a page or an edit to.
 [[nodiscard]] std::uint64_t bytes_searched() noexcept;
 
 // Scrubs a stream of chunks (SSE text deltas, log lines): holds back just enough tail to catch a
