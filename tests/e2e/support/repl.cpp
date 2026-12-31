@@ -156,7 +156,15 @@ bool Repl::sends(std::string_view text, std::chrono::milliseconds limit) {
 }
 
 bool Repl::left() {
-    return child().wait(20s).has_value() && child().cooked_terminal();
+    if (!child().wait(20s)) {
+        UNSCOPED_INFO("REPL did not exit within 20 seconds");
+        return false;
+    }
+    const bool cooked = child().cooked_terminal();
+    if (!cooked) {
+        UNSCOPED_INFO("REPL exited without restoring cooked terminal mode");
+    }
+    return cooked;
 }
 
 bool Repl::quit() {

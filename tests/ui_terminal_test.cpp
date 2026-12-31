@@ -238,6 +238,42 @@ TEST_CASE("ui terminal: one guard at a time, restored on destruction", "[ui]") {
     CHECK(again.has_value());
 }
 
+TEST_CASE("ui terminal: only screen signals restart an interrupted read",
+          "[ui][pty][concurrency]") {
+    const Pty pty;
+    const auto action_for = [](int sig) {
+        struct sigaction action{};
+        REQUIRE(::sigaction(sig, nullptr, &action) == 0);
+        return action;
+    };
+    const auto check_action = [&](int sig, bool restart) {
+        CAPTURE(sig);
+        const auto before = action_for(sig);
+        {
+            const auto guard = TerminalGuard::install(pty.slave);
+            REQUIRE(guard.has_value());
+            const auto active = action_for(sig);
+            CHECK(((active.sa_flags & SA_RESTART) != 0) == restart);
+            CHECK(((active.sa_flags & SA_SIGINFO) != 0) == !restart);
+        }
+        const auto after = action_for(sig);
+        constexpr int kFlags = SA_RESTART | SA_SIGINFO;
+        CHECK((after.sa_flags & kFlags) == (before.sa_flags & kFlags));
+        if ((before.sa_flags & SA_SIGINFO) != 0) {
+            CHECK(after.sa_sigaction == before.sa_sigaction);
+        } else {
+            CHECK(after.sa_handler == before.sa_handler);
+        }
+    };
+    for (const int sig :
+         {SIGTERM, SIGHUP, SIGINT, SIGQUIT, SIGSEGV, SIGBUS, SIGFPE, SIGILL, SIGABRT}) {
+        check_action(sig, false);
+    }
+    for (const int sig : {SIGCONT, SIGTSTP, SIGWINCH}) {
+        check_action(sig, true);
+    }
+}
+
 TEST_CASE("ui terminal: a fatal signal restores the terminal before it kills",
           "[ui][pty][concurrency]") {
     test::PtyChild child{24, 80, [] {

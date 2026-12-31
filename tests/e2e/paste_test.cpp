@@ -307,6 +307,7 @@ TEST_CASE("e2e: every way out ends bracketed paste and gives the terminal back a
         INFO(how);
         Repl repl{answers(1)};
         repl.start();
+        REQUIRE(repl.out().contains(kOn));
         leave(repl);
         CHECK(repl.left());
         REQUIRE(repl.out().contains(kOff));

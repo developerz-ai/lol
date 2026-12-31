@@ -84,6 +84,8 @@ Next: [give it something big](big-tasks.md).
 | what you typed before | `↑`, also from earlier sessions; Ctrl-R searches |
 | to leave, and go on later | `/exit` or Ctrl-C twice, then `lol -c` in the same project |
 
+If lol receives `SIGTERM` while waiting at the prompt, it gives the terminal back to the shell with bracketed paste disabled. You do not need to press a key.
+
 In your shell, `lol -h` lists every command and flag, and a mistyped one gets the right one named. Each subcommand has its own `-h`: `lol connect -h`. Each short flag has a long form: `lol --help`, `lol --version`, `lol --print` (`-p`), `lol --continue`, `lol --resume`, `lol --model`, `lol --worktree`.
 
 ## All of `lol init`
