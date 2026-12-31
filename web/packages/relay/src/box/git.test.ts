@@ -348,6 +348,26 @@ test('while another git writes its list nothing comes back, and then all of it c
   expect(await at.files.changed(`${at.home}/shop`)).toMatchObject(NONE);
 });
 
+/** Another git is there for the next list in the moment in which this one has its place. */
+const NEXT_GIT = `#!/bin/bash
+/usr/bin/mv "$@" && [[ $1 == -f ]] && echo theirs >"\${@: -1}.lock"
+`;
+
+test('the lock of a git that comes right after it stays', async () => {
+  await using at = await start(`${REPO} rm b.md`);
+  await at.sshd.write('bin/mv', NEXT_GIT, 0o755);
+  await at.files.restore(`${at.home}/shop/b.md`, null);
+  expect(await at.sshd.shell('cat shop/b.md shop/.git/index.lock')).toBe('two\ntheirs\n');
+});
+
+test('where git has lost its list a file comes back all the same', async () => {
+  await using at = await start(`${REPO} rm b.md .git/index`);
+  await at.files.restore(`${at.home}/shop/b.md`, null);
+  expect(await at.sshd.shell('cat shop/b.md; git -C shop ls-files; ls shop/.git/index.lock')).toBe(
+    'two\nb.md\n',
+  );
+});
+
 test('what was changed in the second git wrote its list is still told after it', async () => {
   // git goes by the size and the time of a file, and looks into those that are as new as its list. The
   // time a file was last touched at all would tell as well, but nobody can set that one here.

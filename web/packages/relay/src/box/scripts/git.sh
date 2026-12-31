@@ -67,11 +67,16 @@ apart() {
 # Begins git's next list as git does: beside the one of now, by the name that keeps every other git from
 # writing one until `anew` puts it in its place, or this script ends. Fails while another git has it.
 hold() {
-  list=$(realpath -e -- "$(git rev-parse --git-path index)") || exit 1
+  list=$(realpath -m -- "$(git rev-parse --git-path index)") || exit 1
   (set -C && : >"$list.lock") || exit 1
   trap 'rm -f -- "$list.lock"' EXIT
-  # With its time: by that git knows which files were written so late that their own time says nothing.
-  cp -p -- "$list" "$list.lock" || exit 1
+  if [[ -e $list ]]; then
+    # With its time: by that git knows which files were written so late that their own time says nothing.
+    cp -p -- "$list" "$list.lock" || exit 1
+  else
+    # Who has taken a broken one away has none: to git that is one with nothing in it.
+    GIT_INDEX_FILE=$list.lock git read-tree --empty || exit 1
+  fi
 }
 
 # Writes `name` as the last commit has it, where nothing is, and has it in the list again: both or
@@ -80,9 +85,13 @@ anew() {
   local why
   # The size is noted anew by that as well: one of another size is another file to git, even when only
   # the ends of its lines are.
-  why=$(export GIT_INDEX_FILE=$list.lock &&
-    git update-index --add --cacheinfo "$mode,$blob,$name" 2>&1 && git checkout-index -- "$name" 2>&1) &&
-    mv -f -- "$list.lock" "$list" && return
+  if why=$(export GIT_INDEX_FILE=$list.lock &&
+    git update-index --add --cacheinfo "$mode,$blob,$name" 2>&1 && git checkout-index -- "$name" 2>&1); then
+    # From the moment it has its place the lock can be another git's: then it is not ours to take away,
+    # whatever ends this script.
+    trap '' HUP INT PIPE TERM
+    mv -f -- "$list.lock" "$list" && trap - EXIT && return
+  fi
   [[ $why == *index.lock* || ($why != *' already exists, no checkout'* && $why != *': File exists'*) ]] ||
     not seen
   printf '%s\n' "$why" >&2 && exit 1
