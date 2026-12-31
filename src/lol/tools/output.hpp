@@ -67,8 +67,8 @@ public:
     void finish();
 
     // Called with each completed line as the model would see it (cleaned, before any cut). A line
-    // longer than 64 KiB is never held whole, so it is never passed: a ready line is short, and a
-    // piece of a longer one would fake a line start or end to `^`, `$`, `\A` and `\z`.
+    // longer than longest_line() is never held whole, so it is never passed: a ready line is short,
+    // and a piece of a longer one would fake a line start or end to `^`, `$`, `\A` and `\z`.
     void on_line(std::function<void(std::string_view)> fn) { on_line_ = std::move(fn); }
 
     // The line as far as it goes, without its break: a prompt, or what a last `\r` left standing.
@@ -111,6 +111,9 @@ public:
 private:
     void sanitize(std::string_view raw);
     [[nodiscard]] bool in_escape(unsigned char c);
+    // From how long on a line is no longer held whole: 64 KiB, or so far that no key reaches from
+    // its start, or from a line above, to what is kept of its end.
+    [[nodiscard]] std::size_t longest_line() const;
     void end_line();
 
     [[nodiscard]] const config::Scrubber* known() const { return known_ ? known_() : nullptr; }
@@ -178,7 +181,7 @@ private:
     std::filesystem::path spill_path_;
     Limits limits_;
     std::string line_; // the line being assembled, carried across chunks
-    // A line longer than kMaxPartialLine: its start as it is shown, and its end with what tells
+    // A line longer than longest_line(): its start as it is shown, and its end with what tells
     // whether the cut before it goes through a key. The whole line goes to the spill in pieces,
     // with no newline invented between them.
     std::string partial_head_;

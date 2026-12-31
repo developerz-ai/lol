@@ -27,7 +27,7 @@ namespace {
 constexpr std::size_t kSniffBytes = 8UZ * 1024;      // git's buffer_is_binary window
 constexpr std::size_t kMaxLineInRam = 4UZ * 1024;    // longer lines are cut in RAM, whole on disk
 constexpr std::size_t kLineEnd = 1UZ * 1024;         // of which this much is the line's end
-constexpr std::size_t kMaxPartialLine = 64UZ * 1024; // a newline-free stream is broken here
+constexpr std::size_t kMaxPartialLine = 64UZ * 1024; // what a newline-free stream is broken at
 constexpr std::size_t kSpillBuffer = 64UZ * 1024;    // pending log bytes before a write(2)
 constexpr int kMaxLogSuffix = 1000;                  // fresh_log: `<stem>.2.log` … then an error
 constexpr std::size_t kSlack = 64UZ * 1024;          // let go of in one go, not line by line
@@ -302,20 +302,25 @@ void OutputCapture::start_spill() {
     flush_spill();
 }
 
+std::size_t OutputCapture::longest_line() const {
+    return std::max(kMaxPartialLine, 2 * (config::longest_secret(known()) + kMaxLineInRam));
+}
+
 void OutputCapture::sanitize(std::string_view raw) {
+    const auto most = longest_line();
     std::size_t i = 0;
     while (i < raw.size()) {
         if (esc_ == Esc::none && !pending_cr_ && back_to_ == std::string::npos) {
             // Printable ASCII up to the next control, escape or non-ASCII byte: appended in bulk
-            // (16 § SIMD), still broken at kMaxPartialLine.
+            // (16 § SIMD), still broken where a line is too long.
             const auto stop = simd::find_non_text(raw.substr(i));
             auto run = stop == simd::kNpos ? raw.size() - i : stop;
             while (run > 0) {
-                const auto take = std::min(run, kMaxPartialLine - line_.size());
+                const auto take = std::min(run, most - std::min(most, line_.size()));
                 line_.append(raw.substr(i, take));
                 i += take;
                 run -= take;
-                if (line_.size() >= kMaxPartialLine) {
+                if (line_.size() >= most) {
                     spill_partial();
                 }
             }
@@ -371,7 +376,7 @@ void OutputCapture::sanitize(std::string_view raw) {
             back_to_ = std::string::npos;
         }
         line_.push_back(ch);
-        if (line_.size() >= kMaxPartialLine) {
+        if (line_.size() >= most) {
             spill_partial();
         }
     }

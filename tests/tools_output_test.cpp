@@ -642,13 +642,20 @@ TEST_CASE("a line is cut in memory with the key that goes on in it from the line
     };
 
     std::vector<Case> cases;
-    for (const std::size_t size : {3000UZ, 3500UZ, 5000UZ, 12'000UZ}) {
+    // The last: longer than what a line is broken at that no key goes on in.
+    for (const std::size_t size : {3000UZ, 3500UZ, 5000UZ, 12'000UZ, 70'000UZ}) {
         const auto wide = letters(size, 3);
         const auto pad = std::string(5000, '.');
+        cases.push_back({"its last line is long, much behind it",
+                         "",
+                         first + "\n" + wide,
+                         std::string(150'000, '.')});
+        cases.push_back({"its first line is long", "", wide + "\n" + last, ""});
+        if (size == 70'000) { // enough: a run of these takes a while
+            continue;
+        }
         cases.push_back({"its last line is long", "", first + "\n" + wide, ""});
         cases.push_back({"and more is behind it", "", first + "\n" + wide, " " + pad});
-        cases.push_back({"and very much", "", first + "\n" + wide, std::string(150'000, '.')});
-        cases.push_back({"its first line is long", "", wide + "\n" + last, ""});
         cases.push_back({"and more is in front of it", pad + " ", wide + "\n" + last, ""});
         cases.push_back({"and very much", std::string(150'000, '.'), wide + "\n" + last, ""});
         cases.push_back({"one between is long", "", first + "\n" + wide + "\n" + last, ""});
@@ -671,15 +678,20 @@ TEST_CASE("a line is cut in memory with the key that goes on in it from the line
             }
             return false;
         };
-        for (const std::size_t kept : {1UZ, 2UZ, 500UZ}) {
+        // The usual tail, and one that has all the lines of the key.
+        const std::size_t usual = 20UZ * 1024;
+        for (const auto& [kept, bytes] :
+             {std::pair{1UZ, usual}, {2UZ, usual}, {500UZ, 300'000UZ}}) {
             for (const bool ends : {false, true}) {
                 CAPTURE(name, key.size(), kept, ends);
                 const lol::test::TempDir dir;
-                OutputCapture c(dir / "x.log", {.head_bytes = 20, .tail_lines = kept});
+                OutputCapture c(dir / "x.log",
+                                {.head_bytes = 20, .tail_bytes = bytes, .tail_lines = kept});
                 c.scrub_with([&known] { return &known; });
                 const auto text = "a step\n" + before + key + behind + (ends ? "\nlast\n" : "");
-                for (std::size_t at = 0; at < text.size(); at += 1000) {
-                    c.feed(std::string_view(text).substr(at, 1000));
+                const auto chunk = std::max(1000UZ, text.size() / 20);
+                for (std::size_t at = 0; at < text.size(); at += chunk) {
+                    c.feed(std::string_view(text).substr(at, chunk));
                 }
                 for (const auto& out : {c.render(),
                                         c.render(true),
