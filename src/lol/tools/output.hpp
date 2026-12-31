@@ -87,7 +87,8 @@ public:
     [[nodiscard]] std::string render(bool failed = false) const;
     // Where the whole output is, or why there is no log: binary output is never logged.
     [[nodiscard]] std::string log_note() const;
-    // The last max_lines lines (≤ max_bytes), for a background task's wake-up reminder.
+    // The last max_lines lines (≤ max_bytes, and 4 KiB: as far back a key is known by what is
+    // held), for a background task's wake-up reminder.
     [[nodiscard]] std::string tail_text(std::size_t max_lines, std::size_t max_bytes) const;
     // The first lines that tell of a failure, but for the last `shown` lines (tail_text's), each as
     // `  <number>: <line>`; empty: none.

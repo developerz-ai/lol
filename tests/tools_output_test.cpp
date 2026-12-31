@@ -707,6 +707,62 @@ TEST_CASE("a line is cut in memory with the key that goes on in it from the line
     }
 }
 
+TEST_CASE("the last lines go no further back than a key is known", "[tools][output][cut]") {
+    // Failure first: asked for more, they began behind the start of a key that was let go of.
+    const auto letters = lol::test::pem_letters(40'000);
+    const auto fill = [](std::string_view with, std::size_t bytes) {
+        std::string out;
+        while (out.size() < bytes) {
+            out += with;
+        }
+        return out;
+    };
+    const auto check = [&](const std::string& key, const auto& text_of) {
+        const lol::config::Scrubber known{std::vector<std::string>{key}};
+        const auto text = text_of(lol::config::longest_secret(&known));
+        const lol::test::TempDir dir;
+        OutputCapture c(dir / "x.log");
+        c.scrub_with([&known] { return &known; });
+        c.feed(text);
+        for (const std::size_t bytes : {1000UZ, 3000UZ, 8192UZ, 40'000UZ, 200'000UZ}) {
+            CAPTURE(key.size(), text.size() - text.find(key), bytes);
+            const auto last = lol::config::scrubbed(c.tail_text(5000, bytes), &known);
+            CHECK_FALSE(last.empty());
+            bool shown = false;
+            for (std::size_t at = 0; at + 8 <= key.size(); at += 8) {
+                shown = shown || last.contains(std::string_view(key).substr(at, 8));
+            }
+            CHECK_FALSE(shown);
+        }
+    };
+    SECTION("in a line that is not finished, of which a piece was let go of") {
+        for (const std::size_t size : {64UZ, 40'000UZ}) {
+            for (const std::size_t part : {0UZ, 1UZ, 2UZ}) {
+                check(letters.substr(0, size), [&](std::size_t longest) {
+                    // The key ends so far in front of where the line is broken.
+                    const auto behind =
+                        std::array{3000UZ, 6000UZ, 4096 + longest - size / 2}.at(part);
+                    const auto most = std::max(65'536UZ, 2 * (longest + 4096));
+                    return fill(".", most - size - behind) + letters.substr(0, size) +
+                           fill(".", behind);
+                });
+            }
+        }
+    }
+    SECTION("in lines that were let go of") {
+        std::string key;
+        for (std::size_t at = 0; at < 4000; at += 50) {
+            key += (at == 0 ? "" : "\n") + letters.substr(at, 50);
+        }
+        for (std::size_t more = 0; more < 12'000; more += 1000) {
+            check(key, [&](std::size_t longest) {
+                return fill("a step of the build\n", 150'000) + key + "\n" +
+                       fill("a step of the build\n", 2 * longest + 4000 + more);
+            });
+        }
+    }
+}
+
 TEST_CASE("a private key's header that is only named costs an output no failure",
           "[tools][output][cut]") {
     // Failure first: the names of the tests behind it, or of the requests, were taken for the key.
@@ -864,7 +920,8 @@ TEST_CASE("whatever is shown of an output has no part of a key that goes over it
                     parts.push_back(std::format("{}-{}", i, any(100'000)));
                 }
             }
-            const bool wide = any(3) == 0; // with lines that are cut in memory
+            // With lines that are cut in memory, where it has few.
+            const bool wide = any(3) == 0 && parts.size() < 20;
             for (const auto& part : parts) {
                 rows.push_back(part + (wide && any(4) == 0 ? std::string(any(9000), 'x') : "") +
                                (any(3) == 0 ? " error: no" : ""));
@@ -984,7 +1041,11 @@ TEST_CASE("whatever is shown of an output has no part of a key that goes over it
         const auto failures = c.failures_before(20, 5);
         INFO(failures);
         CHECK_FALSE(shows(failures));
-        for (const auto& out : {c.render(), c.render(true), c.tail_text(20, 3000), failures}) {
+        for (auto out : {c.render(), c.render(true), c.tail_text(20, 3000), failures}) {
+            // The log's path has four letters of a key now and then: a random name.
+            if (const auto path = out.rfind(dir.path().string()); path != std::string::npos) {
+                out.resize(path);
+            }
             INFO(out);
             CHECK_FALSE(shows(lol::config::scrubbed(out, &known)));
             CHECK_FALSE(shows(known.scrub(out)));

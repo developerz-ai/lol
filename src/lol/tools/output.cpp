@@ -796,9 +796,10 @@ std::string OutputCapture::tail_text(std::size_t max_lines, std::size_t max_byte
     if (binary_) {
         return render();
     }
-    // The unfinished line, or its two ends: what of it went to the log is no longer in line_.
-    const auto open =
-        partial_ ? partial_head_ + std::string(kLineCut) + partial_end_ + line_ : line_;
+    // No further back than there is a key's length in front of, whatever was let go of.
+    max_bytes = std::min(max_bytes, kMaxLineInRam);
+    // The unfinished line, or its end: what of it went to the log is no longer in line_.
+    const auto open = partial_ ? partial_end_ + line_ : line_;
     const auto text = std::format("{}{}{}{}", above_tail(), tail_, open, open.empty() ? "" : "\n");
     auto from = text.size();
     for (std::size_t lines = 0; from > 0 && lines < max_lines; ++lines) {
