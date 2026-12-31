@@ -293,7 +293,7 @@ describeStage(
         });
         await tap();
         it.stage().nav.open({ name: 'keys' });
-        await it.settle();
+        await it.until(() => it.stage().nav.sheet()?.name === 'keys');
         resolve();
         await it.settle();
         await it.until(() => it.stage().nav.sheet() !== undefined);

@@ -149,9 +149,9 @@ describeStage(
       task.hold('G');
       await it.until(() => it.page().find(HERE) !== null);
       expect(button()?.getAttribute('aria-pressed')).toBe('true');
-      // Over something else it waits.
+      // Over something else it waits. That opens once the browser has gone back from the sheet before.
       it.stage().nav.open({ name: 'keys' });
-      await it.settle();
+      await it.until(() => it.stage().nav.sheet()?.name === 'keys');
       expect(task.hold('G').defaultPrevented).toBe(true);
       await it.settle();
       expect(it.page().find(HERE)).not.toBeNull();
