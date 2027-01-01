@@ -369,6 +369,8 @@ export async function tidy(argv: readonly string[], d: TidyDeps): Promise<number
   const preset = flagString(args, 'preset') ?? buildName('debug', env);
   const all = flagBool(args, 'all');
   const named = [...new Set(args.positional.map((p) => relative(root, real(resolve(root, p)))))];
+  const absent = named.find((f) => !existsSync(join(root, f)));
+  if (absent !== undefined) throw usage(`${SCRIPT}: ${absent}: no such file`);
   needTools(SCRIPT, ['git']);
   // CI's major or a refusal (75): another one flags code that CI passes.
   const tool = await clangTidy(run, SCRIPT, d.which);
@@ -387,7 +389,7 @@ export async function tidy(argv: readonly string[], d: TidyDeps): Promise<number
   if (!all && named.length === 0)
     throw usage(`${SCRIPT}: name the files, or --all (bin/check <paths> picks a change's scope)`);
   let db = compileEntries(root, build);
-  const isNew = (file: string): boolean => db?.has(file) !== true && existsSync(join(root, file));
+  const isNew = (file: string): boolean => db?.has(file) !== true;
   // A preset by name is somebody's: bin/check holds its build dir while this runs.
   if (flagString(args, 'preset') === undefined && (db === undefined || named.some(isNew))) {
     await d.configure?.();
@@ -403,10 +405,7 @@ export async function tidy(argv: readonly string[], d: TidyDeps): Promise<number
     // sanitizer canary of another preset), said out loud.
     else if (!all)
       throw refuse(
-        `${SCRIPT}: ${file} is not in build/${preset}/compile_commands.json, so clang-tidy cannot check it` +
-          (existsSync(join(root, file))
-            ? `: newer than the build files? ${configureLine(preset)}`
-            : ''),
+        `${SCRIPT}: ${file} is not in build/${preset}/compile_commands.json, so clang-tidy cannot check it: newer than the build files? ${configureLine(preset)}`,
       );
     else say(`${file} is not built by the ${preset} preset, not checked here`);
   }

@@ -50,7 +50,7 @@ jobs:
                map(select(.ref | startswith("refs/heads/") and . != "refs/heads/main" and (IN($heads[]) | not))) +
                map(select(.ref | test("^refs/(heads/refs/)?tags/"))) +
                (map(select(.key | test("^(ccache|vcpkg|tidy|bun-web)-"))
-                    | . + {lineage: (.key | sub("-[0-9a-f]{40,}(-partial-[0-9]+-[0-9]+)?$"; ""))})
+                    | . + {lineage: (.key | sub("(-cmake[0-9.]+)?-[0-9a-f]{40,}(-partial-[0-9]+-[0-9]+)?$"; ""))})
                 | group_by([.ref, .lineage]) | map(sort_by(.createdAt) | .[:-1][])))
             | map(.id) | unique[]' <<< "$caches")
           for id in $ids; do

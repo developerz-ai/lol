@@ -10,6 +10,7 @@ import { needGh } from './lib/gh';
 import { Git } from './lib/git';
 import { heavyWrap } from './lib/heavy';
 import { ctestResult, digestFile, pruneRuns, runName } from './lib/log';
+import { needCxx, needTools, needVcpkg } from './lib/toolchain';
 
 export const HELP = `Usage: bin/integrate [<branch>|<PR number>...]
   (none)      every open PR from this repository's own branches, oldest first; a fork's PR runs
@@ -29,11 +30,29 @@ Env:  LOL_INTEGRATE_BUILD  build command, run with bash in the worktree after ea
       LOL_INTEGRATE_TEST   test command at the end (default: bin/test)
 
 Exit codes: 0 every target merged, built and passed · 1 a conflict, compile error or test
-            failure · 75 git, gh (for the default list) or bun is missing`;
+            failure · 75 git, gh (for the default list), bun or what the build needs is missing`;
 
 // Configured on every build: a merged PR may change a preset's cache variables or CMake itself.
 const DEFAULT_BUILD =
   'cmake --preset debug --log-level=WARNING && cmake --build --preset debug -- -k 0';
+
+/**
+ * What builds the worktree, with what it needs in `env`: without VCPKG_ROOT or a compiler CMake
+ * failed, and the verdict was that origin/main does not build. A missing one is refused (75).
+ */
+export async function buildCommand(
+  runner: Runner,
+  env: Record<string, string | undefined>,
+): Promise<string> {
+  const own = env['LOL_INTEGRATE_BUILD'];
+  if (own !== undefined) return own;
+  needTools('bin/integrate', ['cmake', 'ninja']);
+  needVcpkg('bin/integrate', env);
+  const { cxx, cc } = await needCxx(runner, 'bin/integrate', env);
+  env['CXX'] = cxx;
+  env['CC'] = cc;
+  return DEFAULT_BUILD;
+}
 
 const IDENTITY = {
   GIT_AUTHOR_NAME: 'bin-integrate',
@@ -248,6 +267,7 @@ if (import.meta.main) {
     // PR numbers (or none given: every open PR) are read through gh; branch names are not.
     if (args.positional.length === 0 || args.positional.some((t) => /^#?\d+$/.test(t)))
       needGh('bin/integrate');
+    const build = await buildCommand(run, process.env);
     const root = join(import.meta.dir, '..');
     const targets = args.positional.length > 0 ? args.positional : await openPrs(run, root);
     if (targets.length === 0) {
@@ -258,7 +278,7 @@ if (import.meta.main) {
       root,
       targets,
       run,
-      build: process.env['LOL_INTEGRATE_BUILD'] ?? DEFAULT_BUILD,
+      build,
       test: process.env['LOL_INTEGRATE_TEST'] ?? 'bin/test',
       env: process.env,
       write: (t) => process.stdout.write(t),

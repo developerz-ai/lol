@@ -537,6 +537,26 @@ TEST_CASE("maintenance: a spill a live session names outlives the 7-day sweep", 
     CHECK_FALSE(fs::exists(out / "main-1.txt.bak"));
 }
 
+TEST_CASE("maintenance: who is open cannot be read: no scratch file goes, and it says so",
+          "[store]") {
+    if (::geteuid() == 0) {
+        SKIP("root reads through mode 000");
+    }
+    Fixture f;
+    const auto repo = make_repo(f.dir.path() / "repo");
+    f.session_in(repo);
+    const fs::path old = repo / "tmp" / "lol" / "out" / "main-1.txt";
+    write_file(old, "x");
+    set_mtime(old, f.clock.at() - std::chrono::days(9));
+    fs::create_directories(f.paths.locks());
+    fs::permissions(f.paths.locks(), fs::perms::none);
+    const auto swept = f.maintenance.scratch();
+    fs::permissions(f.paths.locks(), fs::perms::owner_all);
+    REQUIRE_FALSE(swept);
+    CHECK(swept.error().message.contains("cannot read"));
+    CHECK(fs::exists(old)); // an open session might name it
+}
+
 TEST_CASE("maintenance: a scratch file an open session names from its checkout stays", "[store]") {
     Fixture f;
     const auto repo = make_repo(f.dir.path() / "repo");

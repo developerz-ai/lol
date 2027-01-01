@@ -1,8 +1,9 @@
 #!/bin/sh
 # Builds the release binary: fully static (musl) inside Alpine, used by .github/workflows/release.yml.
 #   docker run --rm -v "$PWD:/src" -w /src -e LOL_VERSION=0.1.0 alpine:3.23 sh ci/build-musl.sh
-# Output: build/dist-linux/lol, stripped, `lol --version` checked, and its symbols in lol.debug, all
-# owned by the checkout's owner, whoever runs the container.
+# Output: build/dist-linux/lol, stripped, `lol --version` checked, its symbols in lol.debug, and in
+# THIRD-PARTY-NOTICES the licences of what is linked in, all owned by the checkout's owner, whoever
+# runs the container.
 # vcpkg (pinned to the manifest's baseline) downloads and builds every dependency; set
 # VCPKG_BINARY_SOURCES to cache them, CCACHE_DIR to keep lol's own objects (cmake/speed.cmake uses
 # ccache when found), and VCPKG_ROOT to keep vcpkg's clone.
@@ -111,6 +112,21 @@ rc=0
 }
 echo "build-musl: $(uname -m): no .eh_frame registration at start, and a throw is caught without it"
 ls -l "$bin"
+# musl and GCC's runtime are linked in too, and Alpine installs no licence of theirs: each from the
+# source of the version that was linked.
+notices=$(mktemp -d)
+trap 'rm -rf "$notices"' EXIT
+take() { retry curl -fsSL --max-time 60 -o "$notices/$1" "https://$2"; }
+musl=$(apk list --installed musl 2>/dev/null | sed -n 's/^musl-\([0-9.]*\)-r.*/\1/p')
+alpine=$(cut -d. -f1,2 /etc/alpine-release)
+take musl.tar.gz "distfiles.alpinelinux.org/distfiles/v$alpine/musl-$musl.tar.gz" # what Alpine built it from
+tar -xzOf "$notices/musl.tar.gz" "musl-$musl/COPYRIGHT" >"$notices/musl"
+gcc=$(gcc -dumpfullversion)
+take gcc "raw.githubusercontent.com/gcc-mirror/gcc/releases/gcc-$gcc/COPYING.RUNTIME"
+take gpl "raw.githubusercontent.com/gcc-mirror/gcc/releases/gcc-$gcc/COPYING3"
+sh ci/third-party-notices.sh build/dist-linux "musl $musl=$notices/musl" \
+    "libstdc++ and libgcc $gcc, the exception to their licence=$notices/gcc" \
+    "libstdc++ and libgcc $gcc, their licence=$notices/gpl" >build/dist-linux/THIRD-PARTY-NOTICES
 # The size budget is graded on the binary that ships.
 size=$(stat -c %s "$bin")
 budget=$(jq -r '.binary_mb.budget' bench/budgets.json)

@@ -1,12 +1,15 @@
 #include "lol/store/backup.hpp"
 
+#include "support/process_state.hpp"
 #include "support/temp_dir.hpp"
+#include <sys/resource.h>
 
 #include <SQLiteCpp/Database.h>
 #include <catch2/catch_test_macros.hpp>
 
 #include <atomic>
 #include <chrono>
+#include <csignal>
 #include <filesystem>
 #include <set>
 #include <string>
@@ -50,6 +53,36 @@ TEST_CASE("backup: a database left with its -wal is copied, and nothing is made 
     CHECK(names_in(left) == std::set<std::string>{"a.db", "a.db-wal"});
     CHECK(names_in(dir.path()) == std::set<std::string>{"a.db", "copy.db", "left"});
     CHECK(open(dir.path() / "copy.db").execAndGet("SELECT count(*) FROM t").getInt() == 2);
+}
+
+// The copy there was is the only one: what a full disk cut short must not take its place.
+TEST_CASE("backup: on a full disk it says so, and the copy there was stays", "[store]") {
+    const lol::test::TempDir dir;
+    const auto file = dir.path() / "a.db";
+    const auto copy = dir.path() / "copy.db";
+    const auto make = [&file](const char* mode) {
+        open(file).exec(std::string("PRAGMA journal_mode=") + mode +
+                        "; CREATE TABLE t(v); INSERT INTO t VALUES(1)");
+    };
+    const auto grow = [&file] { open(file).exec("INSERT INTO t VALUES(zeroblob(900000))"); };
+    for (const auto* const mode : {"DELETE", "WAL"}) { // read through SQLite, and as plain files
+        INFO(mode);
+        fs::remove(file);
+        make(mode);
+        REQUIRE(back_up(file, copy, 50ms).has_value());
+        grow();
+        const auto names = names_in(dir.path());
+        {
+            const lol::test::ScopedSignal quiet(SIGXFSZ, SIG_IGN);
+            const lol::test::ScopedRlimit full(RLIMIT_FSIZE, 64UZ * 1024);
+            REQUIRE((quiet.ok() && full.ok()));
+            CHECK_FALSE(back_up(file, copy, 50ms).has_value());
+        }
+        CHECK(names_in(dir.path()) == names);
+        CHECK(open(copy).execAndGet("SELECT count(*) FROM t").getInt() == 1);
+        CHECK(back_up(file, copy, 50ms).has_value());
+        CHECK(open(copy).execAndGet("SELECT count(*) FROM t").getInt() == 2);
+    }
 }
 
 TEST_CASE("backup: a program that begins to write in the middle tears no copy",

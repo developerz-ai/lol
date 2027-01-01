@@ -453,9 +453,13 @@ describe('the command line', () => {
     expect((await exit('--al')).code).toBe(64);
     expect((await exit('-x')).code).toBe(64);
     expect((await exit('--preset')).code).toBe(64);
+    const absent = await exit('src/nope.cpp'); // as bin/check answers, not 75: nothing is missing here
+    expect(absent.code).toBe(64);
+    expect(absent.message).toContain('src/nope.cpp: no such file');
   });
 
   test('no compile database is 75, with the line that makes one', async () => {
+    put(join(root, 'src/a.cpp'), '');
     const got = await exit('--preset', 'asan', 'src/a.cpp');
     expect(got.code).toBe(75);
     expect(got.message).toContain('cmake --preset asan');
@@ -463,14 +467,13 @@ describe('the command line', () => {
 
   test('with a database: no files, or files and --all, is 64; a file it lacks is 75', async () => {
     put(join(root, 'build/debug/compile_commands.json'), '[]');
+    put(join(root, 'src/a.cpp'), '');
     expect((await exit()).code).toBe(64);
     expect((await exit('--all', 'src/a.cpp')).code).toBe(64);
     const got = await exit('src/a.cpp');
     expect(got.code).toBe(75);
     expect(got.message).toContain('src/a.cpp is not in build/debug/compile_commands.json');
-    expect(got.message).not.toContain('cmake'); // there is no such file
-    put(join(root, 'src/a.cpp'), '');
-    expect((await exit('src/a.cpp')).message).toContain('cmake --preset debug');
+    expect(got.message).toContain('cmake --preset debug');
   });
 
   test('the default build files are made when they are missing or lack a file, once', async () => {
