@@ -58,14 +58,9 @@ export function mount(el: HTMLElement, props: DiffProps): () => void {
               <DiffView
                 was={texts().was}
                 now={texts().now}
-                isNew={texts().isNew}
                 language="script"
                 label={props.label}
                 ref={(element) => lolDiff?.view(element)}
-                onRevert={(now) => {
-                  asked.push(['text', now]);
-                  to({ now });
-                }}
                 onLine={(line) => asked.push(['line', line])}
                 onEnd={(way) => asked.push(['end', way])}
               />

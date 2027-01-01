@@ -170,6 +170,38 @@ TEST_CASE("e2e: /clear starts a new session, /resume goes back to the old one", 
     CHECK(repl.quit());
 }
 
+TEST_CASE("e2e: a session taken up again shows how its last run ended", "[e2e]") {
+    ScriptedModel model{kModel};
+    model.main({{Say{report("**THE-END** of it")}}, {Say{"PLAIN-ANSWER"}}});
+    model.judge({ScriptedModel::met()});
+    Repl repl{model};
+    repl.start();
+    repl.type("/goal THE-GOAL");
+    REQUIRE(repl.done());
+    REQUIRE(repl.shows("done · "));
+    REQUIRE(repl.quit());
+
+    repl.start({"-c"});
+    CHECK(repl.shows("THE-END of it")); // drawn as it was
+    CHECK(repl.shows("done · "));
+    CHECK_FALSE(repl.since().contains("**THE-END**"));
+    repl.press("\x0f"); // Ctrl-O
+    CHECK(repl.shows("no tool call since this session was taken up again"));
+    // Of a message, what main said.
+    repl.type("and now?");
+    REQUIRE(repl.shows("PLAIN-ANSWER"));
+    REQUIRE(repl.done());
+    REQUIRE(repl.quit());
+    repl.start({"-c"});
+    CHECK(repl.shows("PLAIN-ANSWER"));
+    CHECK_FALSE(repl.since().contains("THE-END"));
+    // Not where a line is the next thing, nor in a new session.
+    REQUIRE(repl.quit());
+    repl.start();
+    CHECK_FALSE(repl.since().contains("PLAIN-ANSWER"));
+    CHECK(repl.quit());
+}
+
 TEST_CASE("e2e: the line after lol \"/clear\" runs in the new session", "[e2e]") {
     Repl repl{answers({"an answer"})};
     repl.start({"/clear"});

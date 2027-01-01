@@ -1,4 +1,5 @@
 // Paths on a server: there it is `/` between folders, whatever this browser runs on.
+import { asShown } from '../parts/from-relay';
 
 export const inFolder = (dir: string, name: string): string => `${dir === '/' ? '' : dir}/${name}`;
 
@@ -7,6 +8,9 @@ export const above = (path: string): string => path.slice(0, path.lastIndexOf('/
 
 /** Without its folder. */
 export const nameOf = (path: string): string => path.slice(path.lastIndexOf('/') + 1);
+
+/** The same as it is drawn. */
+export const shownName = (path: string): string => asShown(nameOf(path));
 
 /** `/` is not under itself either: a way up ends there. */
 export const isUnder = (dir: string, path: string): boolean =>

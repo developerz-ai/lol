@@ -35,6 +35,7 @@ const busy: Scenario = {
   providers,
   boxes: [
     box('shop', 11, {
+      country: 'DE',
       cores: 8,
       ram: 16,
       cpu: 64,
@@ -63,6 +64,7 @@ const busy: Scenario = {
       ],
     }),
     box('api', 12, {
+      country: 'FI',
       cores: 4,
       cpu: 48,
       sessions: [
@@ -79,6 +81,7 @@ const busy: Scenario = {
       ],
     }),
     box('mobile', 13, {
+      country: 'US',
       cpu: 6,
       sessions: [
         {
@@ -98,6 +101,7 @@ const busy: Scenario = {
       ],
     }),
     box('docs', 14, {
+      country: 'NL',
       cpu: 3,
       disk: 84,
       sessions: [
@@ -109,6 +113,7 @@ const busy: Scenario = {
       ],
     }),
     box('data', 15, {
+      country: 'JP',
       cores: 16,
       ram: 64,
       cpu: 71,
@@ -131,6 +136,7 @@ const busy: Scenario = {
       ],
     }),
     box('playground', 16, {
+      country: null,
       cpu: 2,
       sessions: [
         {
@@ -143,6 +149,7 @@ const busy: Scenario = {
       ],
     }),
     box('ci', 17, {
+      country: 'BR',
       cpu: 35,
       sessions: [
         {
@@ -155,8 +162,8 @@ const busy: Scenario = {
         },
       ],
     }),
-    box('staging', 18, { cpu: 1, mem: 22 }, 'deploy'),
-    box('backup', 19, { cores: 2, ram: 4, cpu: 1, disk: 72, gh: null, dirs: [] }),
+    box('staging', 18, { country: 'SG', cpu: 1, mem: 22 }, 'deploy'),
+    box('backup', 19, { country: 'FR', cores: 2, ram: 4, cpu: 1, disk: 72, gh: null, dirs: [] }),
   ],
 };
 

@@ -144,6 +144,17 @@ TEST_CASE("attach_files: only a file inside the root is attached", "[agent][comm
     CHECK_FALSE(out->contains("SECRET"));
 }
 
+TEST_CASE("attach_files: a picture is named, not poured into the prompt", "[agent][commands]") {
+    TempDir d;
+    d.write("shot.png",
+            std::string("\x89PNG\r\n\x1a\n\0\0\0\rIHDR", 16) + std::string(4000, '\xff'));
+    const auto out = attach_files("what is wrong in @shot.png?", d.path());
+    REQUIRE(out);
+    CHECK_FALSE(out->contains("IHDR"));
+    CHECK(out->ends_with(
+        "[@shot.png is a binary file of 4016 bytes, not included: `read` opens it]"));
+}
+
 TEST_CASE("attach_files: @path brings the file along, once", "[agent][commands]") {
     TempDir d;
     d.write("src/a.txt", "ALPHA");
@@ -209,6 +220,19 @@ TEST_CASE("prepare: built-in commands render, /feature and /goal are judged", "[
     CHECK(g->goal == "why is it slow?"); // the judge holds it to the words, not to the prompt
 }
 
+TEST_CASE("prepare: a run without a goal is refused, as the name of its command is none",
+          "[agent][commands]") {
+    FakeShell sh;
+    const TempDir d;
+    for (const std::string_view line : {"/goal", "/planx", "/planx  ", "/feature"}) {
+        INFO(line);
+        const auto p = prep(parse_input(line, {}), {}, sh, d.path());
+        REQUIRE_FALSE(p);
+        CHECK(p.error().starts_with("nothing to do: type a goal"));
+        CHECK(p.error().contains("this session wrote no plan") == (line == "/feature"));
+    }
+}
+
 TEST_CASE("prepare: lol's own runs and a repo's version of one are held, any other is a message",
           "[agent][commands]") {
     imports::CommandCatalog cat;
@@ -217,8 +241,14 @@ TEST_CASE("prepare: lol's own runs and a repo's version of one are held, any oth
     }
     FakeShell sh;
     const TempDir d;
-    for (const std::string_view run :
-         {"/goal x", "/feature x", "/planx x", "/lgoal", "/lfeature", "/lplanx", "/linit"}) {
+    for (const std::string_view run : {"/goal x",
+                                       "/feature x",
+                                       "/planx x",
+                                       "/init",
+                                       "/lgoal",
+                                       "/lfeature",
+                                       "/lplanx",
+                                       "/linit"}) {
         INFO(run);
         const auto p = prep(parse_input(run, cat), cat, sh, d.path());
         CHECK((p && p->run));

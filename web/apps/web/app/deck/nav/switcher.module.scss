@@ -68,6 +68,11 @@
     opacity: 1;
   }
 
+  // The browser's own cross would stand beside the one that closes.
+  &::-webkit-search-cancel-button {
+    display: none;
+  }
+
   // The one field of a dialog that opened for it: the caret is ring enough.
   &:focus-visible {
     outline: t.stroke(hairline) solid transparent;

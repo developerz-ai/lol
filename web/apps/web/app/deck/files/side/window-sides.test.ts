@@ -11,6 +11,13 @@ const globals = {
     setItem: (key: string, value: string) => void tab.set(key, value),
   },
   getComputedStyle: () => ({ fontSize: '16px', lineHeight: '20px', getPropertyValue: () => '' }),
+  // A key that the window hands on to the file.
+  KeyboardEvent: class extends Event {
+    constructor(type: string, { bubbles, cancelable, ...keys }: KeyboardEventInit = {}) {
+      super(type, { bubbles: bubbles === true, cancelable: cancelable === true });
+      Object.assign(this, keys);
+    }
+  },
 };
 
 const FILES = {
@@ -21,6 +28,11 @@ const FILES = {
   'notes.txt': 'the total of it',
 };
 
+const within = (one: Node | null, other: unknown): boolean => {
+  for (let up = one; up !== null; up = up.parentNode) if (up === other) return true;
+  return false;
+};
+
 const sides = (it: Driver): void => {
   const ID = 'home/9';
   let server: Server;
@@ -29,8 +41,11 @@ const sides = (it: Driver): void => {
   const all = (selector: string): readonly Element[] => it.page().all(selector);
   const text = (one: Element | undefined): string => one?.textContent.trim() ?? '';
   /** `a.ts*` is kept, `<a.ts>` is in front. */
+  /** The others are the three ways beside it. */
+  const isOfFile = (tab: Element): boolean => tab.getAttribute('title')?.startsWith('/') === true;
   const tabs = (): readonly string[] =>
-    all('dialog [title][role="tab"]').map((one) => {
+    all('dialog [title][role="tab"]').flatMap((one) => {
+      if (!isOfFile(one)) return [];
       const name = `${(one.getAttribute('title') ?? '').split('\n')[0]?.slice(server.root.length + 1)}`;
       const isKept = (one.parentNode as Element).getAttribute('data-kept') === 'true';
       const said = `${name}${isKept ? '*' : ''}`;
@@ -62,7 +77,7 @@ const sides = (it: Driver): void => {
   };
   const ways = (): readonly (readonly [string, boolean])[] =>
     all('dialog [role="tab"]')
-      .filter((one) => !one.hasAttribute('title'))
+      .filter((one) => !isOfFile(one))
       .map((one) => [text(one), one.getAttribute('aria-selected') === 'true']);
   const side = (): string | undefined => ways().find(([, isOn]) => isOn)?.[0];
   const window_ = (): Element | undefined =>
@@ -121,6 +136,13 @@ const sides = (it: Driver): void => {
     await it.type('dialog textarea', 'mine');
     await it.until(() => tabs()[1] === '<src/b.ts*>');
     expect((tabOf('src/b.ts').parentNode as Element).getAttribute('data-unsaved')).toBe('true');
+    // A list of tabs holds them and not their crosses, and the file is called by its own.
+    const [list] = all('dialog [role="tablist"][aria-owns]');
+    const ids = all('dialog [role="tab"]')
+      .filter(isOfFile)
+      .map((one) => one.getAttribute('id'));
+    expect([list?.getAttribute('aria-owns'), list?.children.length]).toEqual([ids.join(' '), 0]);
+    expect(it.page().find(`dialog [aria-labelledby="${ids[1]}"] [data-file]`) === null).toBe(false);
     // The arrows walk them, and the browser's middle button closes.
     await fire(tabOf('src/b.ts'), 'keydown', { key: 'ArrowLeft' });
     expect(tabs()).toEqual(['<src/a.ts*>', 'src/b.ts*']);
@@ -145,6 +167,34 @@ const sides = (it: Driver): void => {
     expect(tabs()).toEqual([]);
   });
 
+  test('what is closed gives the keys to the tab that comes to the front, the last one to the tree', async () => {
+    await open();
+    await it.press('src');
+    await it.until(() => it.button('index.ts') !== undefined);
+    for (const name of ['notes.txt', 'a.ts']) {
+      await it.press(name);
+      await fire(tabOf(name === 'a.ts' ? 'src/a.ts' : name), 'dblclick');
+    }
+    await it.press('index.ts');
+    expect(tabs()).toEqual(['notes.txt*', 'src/a.ts*', '<src/index.ts>']);
+    const keys = (): string | null =>
+      (document.activeElement as Element | null)?.getAttribute('title') ?? null;
+    (tabOf('src/index.ts') as unknown as HTMLElement).focus();
+    await fire(tabOf('src/index.ts'), 'keydown', { key: 'Delete' });
+    expect([tabs(), keys()]).toEqual([['notes.txt*', '<src/a.ts*>'], `${server.root}/src/a.ts`]);
+    // Whoever reads the file goes on with the next one.
+    const text_ = () => it.page().find('dialog section section') as unknown as HTMLElement | null;
+    await it.until(() => text_() !== null);
+    text_()?.focus();
+    expect(await press('KeyW', { altKey: true })).toBe(true);
+    await shows('notes.txt');
+    await it.until(() => document.activeElement === (text_() as never));
+    (tabOf('notes.txt') as unknown as HTMLElement).focus();
+    await fire(tabOf('notes.txt'), 'keydown', { key: 'Delete' });
+    expect(tabs()).toEqual([]);
+    expect(document.activeElement).toBe(it.page().find('dialog nav[data-keys]') as never);
+  });
+
   test('beside its tab, which has a dot, what is not saved is not listed once more', async () => {
     it.media.add('(min-width: 48rem)');
     await open();
@@ -166,10 +216,11 @@ const sides = (it: Driver): void => {
     await it.until(() => all('dialog [role="treeitem"]').length > 4);
     const rows = all('dialog [role="treeitem"]').filter((one) => text(one).endsWith('index.ts'));
     for (const row of rows) await fire(row, 'dblclick');
-    expect(all('dialog [title][role="tab"]').map((one) => text(one).replace(/^TS/, ''))).toEqual([
-      'index.ts src',
-      `index.ts side-${count}`,
-    ]);
+    expect(
+      all('dialog [role="tab"]')
+        .filter(isOfFile)
+        .map((one) => text(one).replace(/^TS/, '')),
+    ).toEqual(['index.ts src', `index.ts side-${count}`]);
     const before = tabs();
     await reopen();
     expect(tabs()).toEqual(before);
@@ -255,6 +306,29 @@ const sides = (it: Driver): void => {
     await step('Previous change');
     await step('Previous change');
     await shows('src/a.ts');
+  });
+
+  test('F7 in the list goes to the first change, and on from the file that is open', async () => {
+    await open((files) => {
+      files.set('src/a.ts', 'const total = 3;');
+      files.set('src/b.ts', 'return 1;');
+    });
+    await reopen({ side: 'changes' });
+    await it.until(() => all('dialog [data-row]').length === 2);
+    const isIn = (): boolean => {
+      const file = it.page().find('dialog [data-file]');
+      return file !== null && within(document.activeElement as never, file);
+    };
+    expect(await press('F7', { key: 'F7' })).toBe(true);
+    await shows('src/a.ts');
+    await it.until(() => it.button('Next change') !== undefined);
+    // Back in the list: the file gets the keys, and this one.
+    (all('dialog [data-row]')[1] as unknown as HTMLElement).focus();
+    const heard: string[] = [];
+    const file = it.page().find('dialog [data-file]') as unknown as HTMLElement;
+    file.dispatchEvent = (event) => heard.push((event as KeyboardEvent).key) > 0;
+    expect(await press('F7', { key: 'F7' })).toBe(true);
+    expect([isIn(), heard, tabs()]).toEqual([true, ['F7'], ['<src/a.ts>']]);
   });
 
   test('where the file lies over the list, the arrows walk the list alone', async () => {

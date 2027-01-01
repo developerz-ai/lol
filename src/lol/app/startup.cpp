@@ -3,6 +3,7 @@
 #include "lol/app/command.hpp"
 #include "lol/app/data_copies.hpp"
 #include "lol/app/log.hpp"
+#include "lol/app/thread.hpp"
 #include "lol/app/worktree.hpp"
 #include "lol/net/https_client.hpp"
 #include "lol/os/process.hpp"
@@ -32,6 +33,7 @@
 #include <filesystem>
 #include <format>
 #include <span>
+#include <system_error>
 #include <utility>
 
 namespace lol::app {
@@ -103,7 +105,7 @@ BackgroundTasks::~BackgroundTasks() {
 void BackgroundTasks::start(std::string name, Task task) {
     const std::scoped_lock lock(mutex_);
     threads_.push_back(
-        Running{.thread = std::jthread([this, name = std::move(name), task = std::move(task)](
+        Running{.thread = start_thread([this, name = std::move(name), task = std::move(task)](
                                            const std::stop_token& stop) {
                     const auto error = task(stop);
                     if (!error.empty()) {
@@ -119,7 +121,7 @@ void BackgroundTasks::start_periodic(std::string name,
                                      std::chrono::milliseconds first) {
     const std::scoped_lock lock(mutex_);
     threads_.push_back(Running{
-        .thread = std::jthread([this, every, first, name = std::move(name), task = std::move(task)](
+        .thread = start_thread([this, every, first, name = std::move(name), task = std::move(task)](
                                    const std::stop_token& stop) {
             std::mutex mutex;
             std::condition_variable_any wait;
@@ -170,10 +172,15 @@ namespace {
 
 // `job` goes last in line for the CPU and the disk.
 void quietly(const std::function<void()>& job) {
-    std::jthread([&job] {
-        (void)run_at_low_priority(); // a refusal only costs the user some CPU share
+    std::jthread apart;
+    try {
+        apart = std::jthread([&job] {
+            (void)run_at_low_priority(); // a refusal only costs the user some CPU share
+            job();
+        });
+    } catch (const std::system_error&) { // at the limit of processes: then here, at this priority
         job();
-    }).join();
+    }
 }
 
 } // namespace

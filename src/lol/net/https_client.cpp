@@ -90,6 +90,7 @@ constexpr std::chrono::seconds kBeforeItCloses{1};
 constexpr std::chrono::seconds kAsleep{1};
 constexpr std::size_t kMaxIdleTotal = 64;      // idle sockets across every origin
 constexpr std::size_t kMaxCachedSessions = 64; // TLS sessions, one per host
+constexpr int kMaxLoads = 10;                  // of CA files that change as they are read
 constexpr std::size_t kMaxDnsEntries = 256;
 constexpr std::size_t kMaxLookups = 32; // lookup threads alive in the process
 constexpr unsigned kMaxInterim = 8;     // 1xx heads before the final one
@@ -262,8 +263,10 @@ struct Connection {
         , transport(std::in_place_type<beast::tcp_stream>, std::move(socket)) {}
 
     std::string key;
-    asio::execution_context* owner; // the io_context whose services run this socket
-    std::string host;               // for the TLS session cache
+    asio::execution_context* owner;          // the io_context whose services run this socket
+    std::string host;                        // for the TLS session cache
+    std::shared_ptr<ssl::context> trusted{}; // what the transport below began with
+    std::size_t trust_age = 0;               // ClientCore::trust_age, then
     Transport transport;
     beast::flat_buffer buffer;
     std::unique_ptr<std::array<char, kReadBuffer>> body;    // allocated on first body read
@@ -324,9 +327,10 @@ struct Connection {
     }
 
     // Puts TLS over the plain socket; the handshake is the caller's.
-    void start_tls(ssl::context& context) {
-        auto tls = std::make_unique<TlsStream>(std::move(tcp()), context);
+    void start_tls(std::shared_ptr<ssl::context> context) {
+        auto tls = std::make_unique<TlsStream>(std::move(tcp()), *context);
         transport = std::move(tls);
+        trusted = std::move(context);
     }
 
     void close() {
@@ -603,8 +607,18 @@ struct ClientCore : std::enable_shared_from_this<ClientCore> {
     std::unordered_map<std::string, std::deque<std::unique_ptr<Connection>>> pool;
 
     std::map<std::string, SessionPtr, std::less<>> sessions;
-    // Each built when first asked, and never replaced: connections hold on to them.
-    std::array<std::optional<Context>, kRoots.size()> contexts;
+
+    // Each built when first asked, and again once its files changed: who waits for a server that
+    // nobody vouches for adds its CA meanwhile. Connections hold on to the one they began with.
+    struct Made {
+        std::shared_ptr<Context> context; // null until then
+        std::string files;                // bundle_files() before it was read
+    };
+
+    std::array<Made, kRoots.size()> contexts;
+    // One more each time the files were read again: what the ones before vouched for, a TLS session
+    // or a resting connection, goes with them. They may lack that CA on purpose now.
+    std::size_t trust_age = 0;
     std::shared_ptr<Answer<Keychain>> keychain; // asked once: null until then
     Clock::time_point keychain_until;           // what is vouched for waits no longer for it
     bool warned = false;                        // warn_once
@@ -616,7 +630,7 @@ struct ClientCore : std::enable_shared_from_this<ClientCore> {
     std::shared_ptr<DnsState> dns = std::make_shared<DnsState>();
 
     // nullptr: there is no such set here.
-    asio::awaitable<std::expected<ssl::context*, Error>> trust(Roots roots);
+    asio::awaitable<std::expected<std::shared_ptr<ssl::context>, Error>> trust(Roots roots);
     std::shared_ptr<Answer<Keychain>> ask_keychain();
     // Whether the chain of `conn` holds a certificate the keychain denies; nullopt: it has not
     // answered yet. Then the connection stays one to look at.
@@ -634,6 +648,11 @@ struct ClientCore : std::enable_shared_from_this<ClientCore> {
     void collect_stale(std::vector<std::unique_ptr<Connection>>& out);
     void discard(std::vector<std::unique_ptr<Connection>>& conns);
     void remember_session(Connection& conn);
+
+    // Whether what is trusted now vouches for `conn`, too. Under `mutex`.
+    [[nodiscard]] bool still_trusted(Connection& conn) const {
+        return conn.tls() == nullptr || conn.trust_age == trust_age;
+    }
 
     // Whether the end of a body is worth a wait (ClientOptions::end_wait) on connections of `key`.
     bool ends_bodies(const std::string& key) {
@@ -660,12 +679,14 @@ struct ClientCore : std::enable_shared_from_this<ClientCore> {
                  const std::optional<Url>& proxy,
                  std::string key,
                  asio::execution_context* owner,
-                 ssl::context* trusted,
+                 std::shared_ptr<ssl::context> trusted,
                  Chain& refused);
     asio::awaitable<std::expected<void, Error>>
     tunnel(Connection& conn, const Url& url, const Url& proxy) const;
-    asio::awaitable<std::expected<void, Error>>
-    handshake(Connection& conn, const Url& url, ssl::context& trusted, Chain& refused);
+    asio::awaitable<std::expected<void, Error>> handshake(Connection& conn,
+                                                          const Url& url,
+                                                          std::shared_ptr<ssl::context> trusted,
+                                                          Chain& refused);
     asio::awaitable<std::expected<Stream, Error>>
     open_once(std::shared_ptr<ClientCore> self, const Url& url, const Request& request);
 };
@@ -709,6 +730,29 @@ std::optional<ssl::context> make_directory_context(const ClientOptions& options)
     return ec ? std::nullopt : std::optional(std::move(ctx)); // the bundle still answers
 }
 
+// Which files the bundle is read from, and how they are: another text once one of them changed.
+std::string bundle_files(const std::string& ca_file) {
+    const auto source = find_ca_bundle(ca_file, std::getenv, path_exists);
+    if (!source) {
+        return {};
+    }
+    std::string out = source->path;
+    const auto add = [&out](const std::filesystem::path& path) {
+        std::error_code none; // not there: -1 and the earliest time, which is a state as well
+        out += std::format("|{}:{}",
+                           std::filesystem::last_write_time(path, none).time_since_epoch().count(),
+                           std::filesystem::file_size(path, none));
+    };
+    if (source->kind == CaSource::Kind::file) {
+        add(source->path);
+    } else {
+        for (const auto part : std::views::split(std::string_view(source->path), ':')) {
+            add(std::string(part.begin(), part.end()));
+        }
+    }
+    return out;
+}
+
 std::expected<ssl::context, Error> make_bundle_context(const std::string& ca_file) {
     auto ctx = client_context();
     boost::system::error_code ec;
@@ -733,7 +777,7 @@ std::expected<ssl::context, Error> make_bundle_context(const std::string& ca_fil
     if (ec) {
         const bool dirs = source && source->kind == CaSource::Kind::dir;
         return std::unexpected(
-            make_error(Code::trust, // kept: it is not read again
+            make_error(Code::trust, // kept until one of its files changes
                        std::format("cannot load CA certificates from '{}': {}",
                                    source ? source->path : "OpenSSL defaults",
                                    ec.message()),
@@ -962,6 +1006,9 @@ void ClientCore::remember_session(Connection& conn) {
         return; // out of memory: the next connect does a full handshake
     }
     const std::scoped_lock lock(mutex);
+    if (!still_trusted(conn)) {
+        return;
+    }
     if (sessions.size() >= kMaxCachedSessions && !sessions.contains(conn.host)) {
         sessions.erase(sessions.begin()); // bounded: a full handshake is the only cost
     }
@@ -1041,11 +1088,15 @@ void ClientCore::keep(std::unique_ptr<Connection> conn) {
     std::vector<std::unique_ptr<Connection>> stale;
     {
         const std::scoped_lock lock(mutex);
-        auto& idle = pool[conn->key];
-        idle.push_back(std::move(conn));
-        if (idle.size() > options.max_idle_per_host) {
-            stale.push_back(std::move(idle.front()));
-            idle.pop_front();
+        if (still_trusted(*conn)) {
+            auto& idle = pool[conn->key];
+            idle.push_back(std::move(conn));
+            if (idle.size() > options.max_idle_per_host) {
+                stale.push_back(std::move(idle.front()));
+                idle.pop_front();
+            }
+        } else {
+            stale.push_back(std::move(conn));
         }
         collect_stale(stale);
     }
@@ -1154,13 +1205,13 @@ await_lookup(std::shared_ptr<Lookup> lookup, std::string host, std::chrono::mill
         co_return std::unexpected(
             make_error(Code::timeout,
                        std::format("cannot resolve '{}': no answer in {}", host, timeout),
-                       "check the box's DNS"));
+                       "check this machine's DNS"));
     }
     if (!*result) {
         co_return std::unexpected(
             make_error(Code::resolve,
                        std::format("cannot resolve '{}': {}", host, result->error()),
-                       "check the host in base_url and the box's DNS"));
+                       "check the host's name in the url, and this machine's DNS"));
     }
     co_return std::move(**result);
 }
@@ -1203,7 +1254,7 @@ ClientCore::resolve(const std::string& host, std::uint16_t port) {
                                            "for an answer",
                                            host,
                                            kMaxLookups),
-                               "check the box's DNS"));
+                               "check this machine's DNS"));
             }
             running = std::make_shared<Lookup>();
             start = true;
@@ -1394,53 +1445,85 @@ void ClientCore::warn_once(const std::string& why) {
     }
 }
 
-asio::awaitable<std::expected<ssl::context*, Error>> ClientCore::trust(Roots roots) {
-    const auto stored = [](std::optional<Context>& made) -> std::expected<ssl::context*, Error> {
-        if (!*made) {
-            return std::unexpected(made->error());
+asio::awaitable<std::expected<std::shared_ptr<ssl::context>, Error>>
+ClientCore::trust(Roots roots) {
+    const auto stored =
+        [](const Made& made) -> std::expected<std::shared_ptr<ssl::context>, Error> {
+        auto& context = *made.context;
+        if (!context) {
+            return std::unexpected(context.error());
         }
-        auto& context = **made;
-        return context ? &*context : nullptr;
+        return *context ? std::shared_ptr<ssl::context>(made.context, &**context) : nullptr;
+    };
+    const auto files_now = [&] {
+        return roots == Roots::directory ? std::string{} : bundle_files(options.ca_file);
     };
     auto& made = contexts[std::to_underlying(roots)];
-    {
-        const std::scoped_lock lock(mutex);
-        if (made) {
-            co_return stored(made);
-        }
-    }
-    Keychain adds;
-    if (roots == Roots::keychain && options.trust_records) {
-        auto answer = co_await await_answer(ask_keychain(), options.connect_timeout);
-        if (!answer) {
-            if (is_cancelled(co_await asio::this_coro::cancellation_state)) {
-                co_return std::unexpected(make_error(Code::cancelled, "TLS handshake cancelled"));
+    std::optional<Keychain> adds;
+    for (int loads = 0; loads < kMaxLoads; ++loads) {
+        const auto files = files_now();
+        {
+            const std::scoped_lock lock(mutex);
+            if (made.context && made.files == files) {
+                co_return stored(made);
             }
-            answer = std::unexpected(std::format("no answer in {}", options.connect_timeout));
         }
-        if (!*answer) {
-            co_return std::unexpected(make_error(
-                Code::tls,
-                std::format("what the keychain trusts cannot be read: {}", answer->error()),
-                "set SSL_CERT_FILE to the CA that signed it"));
+        if (!adds && roots == Roots::keychain && options.trust_records) {
+            auto answer = co_await await_answer(ask_keychain(), options.connect_timeout);
+            if (!answer) {
+                if (is_cancelled(co_await asio::this_coro::cancellation_state)) {
+                    co_return std::unexpected(
+                        make_error(Code::cancelled, "TLS handshake cancelled"));
+                }
+                answer = std::unexpected(std::format("no answer in {}", options.connect_timeout));
+            }
+            if (!*answer) {
+                co_return std::unexpected(make_error(
+                    Code::tls,
+                    std::format("what the keychain trusts cannot be read: {}", answer->error()),
+                    "set SSL_CERT_FILE to the CA that signed it"));
+            }
+            adds = std::move(**answer);
         }
-        adds = std::move(**answer);
+        // Reading files and parsing them holds up nobody else either. Two that ask at once may both
+        // build it: the first one stored stays.
+        auto context = make_context(roots, options, adds.value_or(Keychain{}));
+        std::vector<std::unique_ptr<Connection>> stale;
+        std::expected<std::shared_ptr<ssl::context>, Error> out;
+        {
+            const std::scoped_lock lock(mutex);
+            if (files_now() != files) {
+                continue; // changed since: this may be what another load has replaced already
+            }
+            if (!made.context || made.files != files) {
+                // One that cannot be read now, half written perhaps, takes no trust away.
+                if (context || !made.context || !*made.context) {
+                    if (made.context) {
+                        ++trust_age;
+                        sessions.clear();
+                        for (auto& [key, idle] : pool) {
+                            std::ranges::move(idle, std::back_inserter(stale));
+                        }
+                        pool.clear();
+                    }
+                    made.context = std::make_shared<Context>(std::move(context));
+                }
+                made.files = files;
+            }
+            out = stored(made);
+        }
+        discard(stale);
+        co_return out;
     }
-    // Reading files and parsing them holds up nobody else either. Two that ask at once may both
-    // build it: the first one stored stays.
-    auto context = make_context(roots, options, adds);
-    const std::scoped_lock lock(mutex);
-    if (!made) {
-        made.emplace(std::move(context));
-    }
-    co_return stored(made);
+    co_return std::unexpected(
+        make_error(Code::tls, "the CA certificates changed each time they were read"));
 }
 
 // `refused` is the server's chain when `trusted` does not vouch for it. Another set may: that takes
 // a new connection.
-asio::awaitable<std::expected<void, Error>>
-ClientCore::handshake(Connection& conn, const Url& url, ssl::context& trusted, Chain& refused) {
-    conn.start_tls(trusted);
+asio::awaitable<std::expected<void, Error>> ClientCore::handshake(
+    Connection& conn, const Url& url, std::shared_ptr<ssl::context> trusted, Chain& refused) {
+    conn.start_tls(std::move(trusted));
     TlsStream& tls = *conn.tls();
     SSL* native = tls.native_handle();
     if (is_ip_literal(url.host)) {
@@ -1453,7 +1536,13 @@ ClientCore::handshake(Connection& conn, const Url& url, ssl::context& trusted, C
     }
     {
         const std::scoped_lock lock(mutex);
-        if (auto it = sessions.find(url.host); it != sessions.end()) {
+        // Read again since it was handed out: then it is none of this age.
+        const bool current = std::ranges::any_of(contexts, [&conn](const Made& made) {
+            return made.context && *made.context && **made.context &&
+                   &***made.context == conn.trusted.get();
+        });
+        conn.trust_age = current ? trust_age : trust_age - 1;
+        if (auto it = sessions.find(url.host); current && it != sessions.end()) {
             // A copy of its own: a handshake writes to the session it resumes, and other
             // connections may be resuming this one on other threads.
             if (const SessionPtr own(SSL_SESSION_dup(it->second.get())); own) {
@@ -1544,7 +1633,7 @@ ClientCore::connect_once(const Url& url,
                          const std::optional<Url>& proxy,
                          std::string key,
                          asio::execution_context* owner,
-                         ssl::context* trusted,
+                         std::shared_ptr<ssl::context> trusted,
                          Chain& refused) {
     const Url& hop = proxy ? *proxy : url;
     auto endpoints = co_await resolve(hop.host, hop.port);
@@ -1574,7 +1663,7 @@ ClientCore::connect_once(const Url& url,
                 co_return std::unexpected(std::move(ok.error()));
             }
         }
-        if (auto ok = co_await handshake(*conn, url, *trusted, refused); !ok) {
+        if (auto ok = co_await handshake(*conn, url, std::move(trusted), refused); !ok) {
             co_return std::unexpected(std::move(ok.error()));
         }
     }
@@ -2011,7 +2100,7 @@ asio::awaitable<std::expected<Stream, Error>> HttpsClient::open(Request request)
                             "GET or with a body from {} to {}",
                             url->origin(),
                             next->origin()),
-                "point base_url at the final address"));
+                "use the final address as the url"));
         }
         // 303, and 301/302 after a POST (what every client does): retry as GET.
         if ((status == 303 && request.method != Method::head) ||

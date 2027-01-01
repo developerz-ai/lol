@@ -176,6 +176,19 @@ std::string host_of(std::string_view url) {
     return out;
 }
 
+} // namespace
+
+std::string Remote::login() const {
+    // Enterprise hosts: github.<company>, <company>.ghe.com. By another name lol cannot know.
+    if (!host.contains("github") && !host.ends_with(".ghe.com")) {
+        return {};
+    }
+    const bool usual = host == "github.com" || !host.contains('.');
+    return usual ? "gh auth login" : "gh auth login --hostname " + host;
+}
+
+namespace {
+
 // One line of facts; what "done" is for each stands in goal.md (§ Until it is done).
 std::string remote_line(const Remote& remote, std::optional<bool> prs) {
     if (remote.name.empty()) {
@@ -193,14 +206,11 @@ std::string remote_line(const Remote& remote, std::optional<bool> prs) {
     if (*prs) {
         return where + ": PRs work";
     }
-    // Enterprise hosts: github.<company>, <company>.ghe.com. By another name lol cannot know.
-    if (remote.host.contains("github") || remote.host.ends_with(".ghe.com")) {
-        return std::format("{}, but no PRs from here: gh is missing or not logged in (`gh auth "
-                           "login{}` is the user's to run)",
+    if (const auto login = remote.login(); !login.empty()) {
+        return std::format("{}, but no PRs from here: gh is missing or not logged in (`{}` is the "
+                           "user's to run)",
                            where,
-                           remote.host == "github.com" || !remote.host.contains('.')
-                               ? ""
-                               : " --hostname " + remote.host);
+                           login);
     }
     return where + ": no GitHub that gh knows, so no PRs from here";
 }

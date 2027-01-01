@@ -21,22 +21,26 @@ const TOP =
  * between two releases. */
 const NOT_A_FILE = /[<>$…]|\.\.\.|^site\/dist\/|^\.claude\/worktrees\/|^docs\/changelog\/next\.md$/;
 
+/** In web/CLAUDE.md a path starts at web/; the files at its top stand bare. */
+const WEB_TOP =
+  /^(?:(?:\.\.|\.claude|apps|bin|docker|guards|packages|types)\/|\.[a-z][\w.-]*$|x\.[a-z]+\.json$)/;
+
 /** The repo paths a text names in backticks, globs too, without a line number. */
-function named(markdown: string): string[] {
+function named(markdown: string, top = TOP): string[] {
   const words = [...markdown.matchAll(/`([^`\n]+)`/g)].flatMap((m) => (m[1] ?? '').split(/\s+/));
   return [
     ...new Set(
       words
         .map((w) => w.replace(/[.,;:)]+$/, '').replace(/:\d+(-\d+)?$/, ''))
-        .filter((w) => TOP.test(w) && !NOT_A_FILE.test(w)),
+        .filter((w) => top.test(w) && !NOT_A_FILE.test(w)),
     ),
   ];
 }
 
-const there = (path: string): boolean =>
+const there = (path: string, base = root): boolean =>
   /[*{]/.test(path)
-    ? !new Bun.Glob(path).scanSync({ cwd: root, dot: true }).next().done
-    : existsSync(join(root, path));
+    ? !new Bun.Glob(path).scanSync({ cwd: base, dot: true }).next().done
+    : existsSync(join(base, path));
 
 test('named() finds paths, globs and scripts, and leaves out examples', () => {
   const md =
@@ -101,5 +105,30 @@ describe('.claude/', () => {
     expect(size(read('.claude/skills/verify-change/SKILL.md'))).toBeLessThanOrEqual(4000);
     // developerz.ai cuts it there.
     expect(read('.dz/maintainer/reviewer.md').length).toBeLessThan(12_000);
+  });
+});
+
+// Written by the framework's scaffold, and the app's own since: nothing else holds it to this app.
+describe('web/CLAUDE.md', () => {
+  const text = read('web/CLAUDE.md');
+  const web = join(root, 'web');
+
+  test('a path from web/ is found, bare at its top too, and code is none', () => {
+    const md =
+      'See `apps/web/no.ts`, `../bin/no`, `.bun-version`, `x.a.json`, not `.all()` or `app/x`.';
+    expect(named(md, WEB_TOP)).toEqual(['apps/web/no.ts', '../bin/no', '.bun-version', 'x.a.json']);
+  });
+
+  test('it names only what is there', () => {
+    expect(named(text, WEB_TOP).length).toBeGreaterThan(10);
+    expect(named(text, WEB_TOP).filter((p) => !there(p, web))).toEqual([]);
+  });
+
+  test('it names only packages that are installed', () => {
+    const { dependencies, devDependencies } = JSON.parse(read('web/package.json'));
+    const packages = new Set(text.match(/@ultimat3\/[a-z][a-z0-9-]*/g));
+    expect(packages.size).toBeGreaterThan(2);
+    const installed = { ...dependencies, ...devDependencies };
+    expect([...packages].filter((p) => !(p in installed))).toEqual([]);
   });
 });

@@ -13,6 +13,8 @@ import {
   Show,
   untrack,
 } from 'solid-js';
+import { asShown } from '../parts/from-relay';
+import { Keys } from '../parts/keys';
 import { PathText } from '../parts/path-text';
 import { useT } from '../parts/text';
 import { FileIcon } from './file-icon';
@@ -138,42 +140,49 @@ export function GoTo(props: {
 
   return (
     <div class={styles.find}>
-      <input
-        ref={(element) => {
-          field = element;
-          props.ref(element);
-        }}
-        class={styles.field}
-        type="text"
-        role="combobox"
-        aria-expanded={isOpen() ? 'true' : 'false'}
-        aria-controls={id}
-        aria-autocomplete="list"
-        aria-activedescendant={hits().length === 0 ? undefined : `${id}-${picked()}`}
-        aria-label={t('deck.files.find')}
-        placeholder={t('deck.files.find')}
-        autocomplete="off"
-        autocapitalize="none"
-        autocorrect="off"
-        spellcheck="false"
-        enterkeyhint="go"
-        value={typed() ?? ''}
-        onFocus={enter}
-        onBlur={leave}
-        onClick={() => {
-          // The press that led here has put the caret between the letters.
-          if (isFresh) selectAll();
-          isFresh = false;
-        }}
-        onInput={(event) => {
-          isFresh = false;
-          setTyped(event.currentTarget.value);
-          props.onTyped(event.currentTarget.value);
-          setAt(0);
-          setIsOpen(true);
-        }}
-        onKeyDown={keys}
-      />
+      <div class={styles.asked}>
+        <input
+          ref={(element) => {
+            field = element;
+            props.ref(element);
+          }}
+          class={styles.field}
+          type="text"
+          role="combobox"
+          aria-expanded={isOpen() ? 'true' : 'false'}
+          aria-controls={id}
+          aria-autocomplete="list"
+          aria-activedescendant={hits().length === 0 ? undefined : `${id}-${picked()}`}
+          aria-label={t('deck.files.find')}
+          placeholder={t('deck.files.find')}
+          autocomplete="off"
+          autocapitalize="none"
+          autocorrect="off"
+          spellcheck="false"
+          enterkeyhint="go"
+          value={typed() ?? ''}
+          onFocus={enter}
+          onBlur={leave}
+          onClick={() => {
+            // The press that led here has put the caret between the letters.
+            if (isFresh) selectAll();
+            isFresh = false;
+          }}
+          onInput={(event) => {
+            isFresh = false;
+            setTyped(event.currentTarget.value);
+            props.onTyped(event.currentTarget.value);
+            setAt(0);
+            setIsOpen(true);
+          }}
+          onKeyDown={keys}
+        />
+        <Show when={typed() === undefined}>
+          <span class={styles.key}>
+            <Keys of="goToFile" />
+          </span>
+        </Show>
+      </div>
       <Show when={isOpen()}>
         <div
           id={id}
@@ -202,7 +211,7 @@ export function GoTo(props: {
                   tabindex={-1}
                   class={styles.hit}
                   data-state={props.marks.get(inFolder(props.dir, name))?.state}
-                  title={name}
+                  title={asShown(name)}
                   aria-selected={row() === picked() ? 'true' : 'false'}
                   onPointerMove={() => setAt(row())}
                   onClick={() => go(hit())}
@@ -226,9 +235,9 @@ export function GoTo(props: {
 const marked = (name: string, marks: Hit['marks']): JSX.Element => {
   let end = 0;
   const parts = marks.flatMap(([from, to]) => {
-    const before = name.slice(end, from);
+    const before = asShown(name.slice(end, from));
     end = to;
-    return [before, <span class={styles.typed}>{name.slice(from, to)}</span>];
+    return [before, <span class={styles.typed}>{asShown(name.slice(from, to))}</span>];
   });
-  return [...parts, name.slice(end)];
+  return [...parts, asShown(name.slice(end))];
 };

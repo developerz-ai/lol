@@ -76,7 +76,7 @@ export function KeyBar(props: KeyBarProps): JSX.Element {
   return (
     <div class={styles.bar} role="toolbar" aria-label={t('deck.keys.title')}>
       <Key label={t('term.keys.esc')} class={styles.word} onPress={() => props.onKey('esc')}>
-        {t('term.keys.escShort')}
+        {t('term.keys.esc')}
       </Key>
       <Key label={t('term.keys.tab')} class={styles.word} onPress={() => props.onKey('tab')}>
         {t('term.keys.tab')}

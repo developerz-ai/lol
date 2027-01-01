@@ -57,7 +57,9 @@ constexpr std::array kKeys{
     Key{"Esc", "stop; a run waits for your next line"},
     Key{"Ctrl-C twice", "leave"},
     Key{"Up, Ctrl-R", "what you typed before, or search it"},
+    Key{"Ctrl-J, Ctrl-Z", "a new line in the prompt, or its last change undone"},
     Key{"Ctrl-O, Ctrl-T", "the last tool calls, or all agents"},
+    Key{"Ctrl-S", "how far the run is, in four lines"},
     Key{"@path", "attach a file; @agent text: write to one helper"},
     Key{"!command", "run a command yourself; the agent sees its output"},
 };

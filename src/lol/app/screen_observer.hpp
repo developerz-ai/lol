@@ -54,9 +54,12 @@ public:
     // unless it is what main said last.
     void end_run(std::string_view report = {});
 
-    void say(std::string line) { say_all({std::move(line)}); }
+    // A line of prose, or several, broken between words where the window is narrower.
+    void say(std::string_view line);
+    // The same for what a LOL_LINK is not told, as of show_all().
+    void show(std::string_view line);
 
-    // Printed together, with nothing of another thread between them.
+    // Rows made for this window, printed together, with nothing of another thread between them.
     void say_all(const std::vector<std::string>& lines);
     // The same for what a LOL_LINK is told in an event of its own, or not at all: a hint for the
     // person at the terminal.
@@ -74,8 +77,10 @@ private:
     void show_stopped(std::string_view agent);
     void show_open_locked();
     void flush_text();
-    // Prose of lol's own: broken between words, its later rows indented; a copy is one line.
     void say_line(std::string_view line);
+    // Prose of lol's own for this window: broken between words, the later rows of a line indented;
+    // a copy is one line.
+    [[nodiscard]] std::string in_rows(std::string_view text) const;
     // One row, whatever the width: only `rest`, plain text, is cut, with its `…`. A head that
     // leaves it no room is cut too, without its colours.
     void say_row(const std::string& head, std::string_view rest);

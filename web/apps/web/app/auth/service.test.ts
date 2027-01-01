@@ -13,9 +13,30 @@ const rowsOf = async (userId: string, personId: string): Promise<number> => {
     select (select count(*) from x_users where id = ${userId}::uuid)
          + (select count(*) from x_sessions where user_id = ${userId}::uuid)
          + (select count(*) from people where id = ${personId}::uuid)
-         + (select count(*) from relays where person_id = ${personId}::uuid) as n`);
+         + (select count(*) from relays where person_id = ${personId}::uuid)
+         + (select count(*) from x_push_subscriptions where actor_id = ${userId}) as n`);
   return Number(row?.n);
 };
+
+unitTest('an account goes whole or not at all', async () => {
+  const ada = await signedIn(githubPerson(3, 'ada'));
+  await api.actions.relayAdd.as(ada, { address: 'relay.example.com' });
+  // The last of the deletes is refused, as when the hub is killed before it.
+  await db().execute(sql`create table holds (user_id uuid references x_users (id))`);
+  await db().execute(sql`insert into holds values (${ada.id}::uuid)`);
+  try {
+    const gone = api.actions.accountDelete.as(ada, {}).then(
+      () => true,
+      () => false,
+    );
+    expect(await gone).toBe(false);
+    expect(await rowsOf(ada.id, ada.orgId ?? '')).toBe(3);
+  } finally {
+    await db().execute(sql`drop table holds`);
+  }
+  await api.actions.accountDelete.as(ada, {});
+  expect(await rowsOf(ada.id, ada.orgId ?? '')).toBe(0);
+});
 
 unitTest('deleting an account takes every row of it, and none of anybody else', async () => {
   const [ada, bob] = [
@@ -36,9 +57,13 @@ unitTest('deleting an account takes every row of it, and none of anybody else', 
       userAgent: null,
       mfaSatisfied: true,
     });
+    // One that was saved while the account went, when its sessions had taken the others along.
+    await db().execute(sql`
+      insert into x_push_subscriptions (endpoint, actor_id, p256dh, auth, locale, time_zone)
+      values (${`https://push.example.com/${actor.id}`}, ${actor.id}, '', '', 'en', 'UTC')`);
   }
-  expect(await rowsOf(ada.id, ada.orgId ?? '')).toBe(4);
+  expect(await rowsOf(ada.id, ada.orgId ?? '')).toBe(5);
   await api.actions.accountDelete.as(ada, {});
   expect(await rowsOf(ada.id, ada.orgId ?? '')).toBe(0);
-  expect(await rowsOf(bob.id, bob.orgId ?? '')).toBe(4);
+  expect(await rowsOf(bob.id, bob.orgId ?? '')).toBe(5);
 });

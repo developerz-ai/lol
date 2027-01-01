@@ -31,7 +31,7 @@ export interface Driver {
   readonly page: () => MountedIsland;
   /** What is written in the first element that fits, or on the whole page. */
   text(selector?: string): string;
-  /** The button, link or option that says this, or is labelled so. */
+  /** The button, link, option or row of a tree that says this, or is labelled so. */
   button(words: string): Element | undefined;
   /** Presses it once it is there, and waits until what it asked for is answered. */
   press(words: string): Promise<void>;
@@ -231,6 +231,8 @@ export const describeStage = (
     cancelIdleCallback: (id: ReturnType<typeof setImmediate>) => clearImmediate(id),
     innerWidth: 1000,
     innerHeight: 800,
+    // No keyboard comes up over it: a test that wants one brings its own.
+    visualViewport: null,
     ...begin.globals,
   };
   const island = { build: buildIslands, root, shell: '<p>…</p>', globals, timeoutMs: BUILD_MS };
@@ -274,7 +276,7 @@ export const describeStage = (
     const button = (words: string): Element | undefined => {
       // What lies under an open sheet cannot be reached.
       const sheet = mounted().all('dialog[open]').at(-1);
-      const all = ['button', 'a', 'label'].flatMap((tag) => [
+      const all = ['button', 'a', 'label', '[role="treeitem"]'].flatMap((tag) => [
         ...(sheet?.querySelectorAll(tag) ?? mounted().all(tag)),
       ]);
       return (
@@ -314,7 +316,10 @@ export const describeStage = (
       // A label presses what it stands for; the micro-DOM leaves that to us.
       const input = target.nodeName === 'LABEL' ? target.querySelector('input') : null;
       if (input === null) {
-        const event = { target, preventDefault: () => undefined };
+        const event = {
+          ...{ target, currentTarget: target },
+          ...{ preventDefault: () => undefined, stopPropagation: () => undefined },
+        };
         // A click on a link rises to the frame, which follows it; the micro-DOM leaves that to us.
         // What a component listens for comes after it: Solid hears that at the document.
         const frame = mounted().find('main')?.parentNode;

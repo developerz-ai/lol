@@ -5,6 +5,10 @@
   display: flex;
   flex-direction: column;
   min-block-size: 0;
+
+  @include t.low {
+    flex: 1 0 auto;
+  }
 }
 
 .where {

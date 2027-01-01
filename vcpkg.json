@@ -2,7 +2,7 @@
   "$schema": "https://raw.githubusercontent.com/microsoft/vcpkg-tool/main/docs/vcpkg.schema.json",
   "name": "lol",
   "version-semver": "0.1.0",
-  "builtin-baseline": "773a86e49d7871ac9fecb13203558f6ab02161e5",
+  "builtin-baseline": "e9adee4ffe1961b5fcb1376b7c330f996067612b",
   "dependencies": [
     { "name": "boost-asio", "features": ["ssl"] },
     "boost-beast",

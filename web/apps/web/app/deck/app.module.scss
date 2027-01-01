@@ -3,7 +3,12 @@
 .frame {
   display: grid;
   grid-template: minmax(0, 1fr) auto / minmax(0, 1fr);
-  block-size: 100dvh;
+  // As much as a phone's keyboard leaves to be seen, where it is (`keyboard.ts`): what stands at the
+  // lower edge stands on the keyboard, and the browser has nothing to move into sight.
+  block-size: var(--seen, 100dvh);
+  margin-block-start: var(--seen-from, 0rem);
+  // What stands at the lower edge keeps clear of the bar one swipes home with.
+  --edge-below: #{t.safe-area-inset(block-end)};
   background: t.role('bg');
   color: t.role('fg');
 
@@ -16,6 +21,18 @@
   // The sidebar says itself how wide it is.
   @include t.respond-to(md) {
     grid-template: minmax(0, 1fr) / auto minmax(0, 1fr);
+  }
+}
+
+// A keyboard lies over that bar.
+.typing {
+  --edge-below: 0rem;
+}
+
+// The phone's own bar stands between, and keeps clear of it.
+.barred {
+  @include t.respond-down(md) {
+    --edge-below: 0rem;
   }
 }
 

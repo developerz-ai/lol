@@ -5,6 +5,7 @@ import { iconX } from '@ultimat3/ui/icons/x';
 import type { Session } from '@web/protocol';
 import { createEffect, createMemo, Show } from 'solid-js';
 import { IconButton } from '../parts/button';
+import { asShown } from '../parts/from-relay';
 import { SessionWords } from '../parts/session-words';
 import { goalOf, terminalName } from '../parts/state';
 import { useT } from '../parts/text';
@@ -42,7 +43,7 @@ export function SessionLink(props: {
   );
   /** What may be cut, in full: what it does or how its tmux is called, what runs, its folder. */
   const about = (one: Session): string =>
-    [goalOf(one), one.runs, one.dir].filter(Boolean).join('\n');
+    [goalOf(one), one.runs, asShown(one.dir)].filter(Boolean).join('\n');
   const close = (): void => {
     const one = session();
     if (one !== undefined) closer.close(one.id, terminalName(one));

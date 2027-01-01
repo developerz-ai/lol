@@ -234,6 +234,7 @@
     "todo": "To do",
     "tokens": "Tokens"
   },
+  "said": "{name}: {state}",
   "say": {
     "feature": "feature",
     "goal": "goal",
@@ -256,5 +257,10 @@
     "starting": "lol starts on {box}",
     "startingWords": "Your line is on its way, this takes a few seconds.",
     "title": "Waits for a place on {box}"
+  },
+  "wide": {
+    "code": "Code",
+    "given": "What it was given",
+    "table": "Table"
   }
 }

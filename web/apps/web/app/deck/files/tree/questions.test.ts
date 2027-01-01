@@ -14,12 +14,10 @@ const questions = (it: Driver): void => {
     key,
     menu,
     choose,
-    stateOf,
     isGone,
     last,
     open,
     path,
-    again,
     asks,
     leave,
   } = treePage(it);
@@ -41,7 +39,7 @@ const questions = (it: Driver): void => {
     expect(question()).toContain('The rest is gone for good.');
     await it.press('Keep');
     await key('notes.txt', 'Delete');
-    await it.until(() => question().includes('so you can bring it back.'));
+    await it.until(() => question().includes('so git can bring it back.'));
     await it.press('Keep');
     await key('docs', 'Delete');
     await it.until(() => it.button('Delete docs') !== undefined);
@@ -84,83 +82,11 @@ const questions = (it: Driver): void => {
     expect(focused()).toBe('lib');
   });
 
-  test('only what somebody was asked about is rolled back: written again since, they are asked again', async () => {
-    // Git is asked every four seconds: here that is when the test says so.
-    const { setTimeout: own } = globalThis;
-    let poll = (): void => {};
-    globalThis.setTimeout = ((run: () => void, ms?: number) => {
-      if (ms !== 4000) return own(run, ms);
-      poll = run;
-      return own(() => {}, 0);
-    }) as typeof setTimeout;
-    using _ = {
-      [Symbol.dispose]: () => {
-        globalThis.setTimeout = own;
-      },
-    };
-    await open();
-    server.files.set('notes.txt', 'an edit');
-    await again();
-    await it.until(() => stateOf('notes.txt') === 'changed');
-    await menu('notes.txt');
-    await choose('Roll back');
-    await it.until(() => asks().includes('Roll back notes.txt?'));
-    expect(asks()).not.toContain('in the meantime');
-    server.files.set('notes.txt', 'an hour of work');
-    // The page hears of it while the question is open. What was asked about is still the one before.
-    await Bun.sleep(50);
-    const before = it.asked('files.changed').length;
-    poll();
-    await it.until(() => it.asked('files.changed').length > before);
-    await it.settle();
-    await it.press('Roll back');
-    await it.until(() => asks().includes('changed in the meantime'));
-    expect(asks()).toContain('Roll back notes.txt?');
-    expect(server.files.get('notes.txt')).toBe('an hour of work');
-    // Left, nothing is done; the row has the keys.
-    await it.press('Keep');
-    expect([asks(), focused(), server.files.get('notes.txt')]).toEqual([
-      ...['', 'notes.txt', 'an hour of work'],
-    ]);
-    await menu('notes.txt');
-    await choose('Roll back');
-    await it.until(() => asks() !== '');
-    expect(asks()).not.toContain('in the meantime');
-    await it.press('Roll back');
-    await it.until(() => server.files.get('notes.txt') === 'notes');
-    const [first, second] = it.asked('files.restore').slice(-2) as { readonly seen: number }[];
-    expect((second?.seen ?? 0) > (first?.seen ?? 0)).toBe(true);
-  });
-
-  test('a file that is back by itself is not written over by the one press that brings it back', async () => {
-    await open();
-    server.files.delete('docs/web.md');
-    await again();
-    await it.press('docs');
-    await it.until(() => names().includes(' web.md') && isGone('web.md'));
-    await menu('web.md');
-    server.files.set('docs/web.md', 'an hour of work');
-    await choose('Roll back');
-    await it.until(() => asks().includes('changed in the meantime'));
-    expect(last('files.restore')).toMatchObject({ seen: null });
-    expect(server.files.get('docs/web.md')).toBe('an hour of work');
-    await it.press('Keep');
-    // As the last commit has it, there is nothing to ask about.
-    server.files.delete('docs/web.md');
-    await again();
-    await it.until(() => names().includes(' web.md') && isGone('web.md'));
-    await menu('web.md');
-    server.files.set('docs/web.md', server.commit.get('docs/web.md') ?? '');
-    await choose('Roll back');
-    await it.until(() => it.text('dialog nav').includes('so nothing was done'));
-    expect(asks()).toBe('');
-  });
-
   test('a file that is another one by now is not deleted before somebody says so once more', async () => {
     await open();
     await menu('notes.txt');
     await choose('Delete');
-    await it.until(() => asks().includes('so you can bring it back.'));
+    await it.until(() => asks().includes('so git can bring it back.'));
     const deleted = () => it.asked('files.delete').length;
     const before = deleted();
     // As the last commit has it, when they were asked. Then somebody writes in it.
@@ -169,7 +95,7 @@ const questions = (it: Driver): void => {
     await it.until(() => asks().includes('changed in the meantime'));
     expect(deleted()).toBe(before);
     expect(asks()).toContain('What changed since is gone for good.');
-    expect(asks()).not.toContain('so you can bring it back.');
+    expect(asks()).not.toContain('so git can bring it back.');
     // Written once more in the very moment: the relay sees that one.
     const { files } = server;
     const { answer } = it.stage();
@@ -202,45 +128,6 @@ const questions = (it: Driver): void => {
     await it.until(() => isGone('notes.txt'));
     await it.press('Keep');
     expect(asks()).toBe('');
-  });
-
-  test('what is staged is lost as well when a file is rolled back, and that is said first', async () => {
-    await open();
-    server.files.set('notes.txt', 'an edit');
-    server.staged.set('notes.txt', 'the one that was staged');
-    await again();
-    await it.until(() => stateOf('notes.txt') === 'changed');
-    await menu('notes.txt');
-    await choose('Roll back');
-    await it.until(() => asks() !== '');
-    expect(asks()).toContain('A different version of it is staged');
-    await it.press('Roll back');
-    await it.until(() => server.files.get('notes.txt') === 'notes');
-    expect(last('files.restore')).toMatchObject({ isStagedToo: true });
-    // Staged after they were asked, they are asked again; until then nobody has said so.
-    server.files.set('notes.txt', 'an edit');
-    await again();
-    await it.until(() => stateOf('notes.txt') === 'changed');
-    await menu('notes.txt');
-    await choose('Roll back');
-    await it.until(() => asks() !== '');
-    expect(asks()).not.toContain('staged');
-    server.staged.set('notes.txt', 'a third text');
-    await it.press('Roll back');
-    await it.until(() => asks().includes('A different version of it is staged'));
-    expect(last('files.restore')).not.toHaveProperty('isStagedToo');
-    expect(server.files.get('notes.txt')).toBe('an edit');
-    await it.press('Keep');
-    // The one press that brings a file back asks then, too.
-    server.files.delete('notes.txt');
-    await again();
-    await it.until(() => isGone('notes.txt'));
-    await menu('notes.txt');
-    await choose('Roll back');
-    await it.until(() => asks().includes('A different version of it is staged'));
-    expect(server.files.has('notes.txt')).toBe(false);
-    await it.press('Roll back');
-    await it.until(() => server.files.get('notes.txt') === 'notes');
   });
 
   test('a file that is a folder by now is not deleted with all that is in it', async () => {

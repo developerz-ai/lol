@@ -93,7 +93,7 @@ std::vector<Pick> ladder(std::span<const Candidate> fit, const Pick& main, doubl
     if (std::ranges::none_of(steps, near)) {
         const auto up = std::ranges::find_if(fit, [&](const Candidate& c) {
             return near(c.pick) && (main_scored ? clearly_better(c.pick, main)
-                                                : c.pick.score.value >= top - kWorkerFloor);
+                                                : c.pick.score.value >= top - kChoiceFloor);
         });
         if (up != fit.end()) {
             steps.insert(std::ranges::upper_bound(steps, up->pick.price, {}, &Pick::price),
@@ -103,7 +103,48 @@ std::vector<Pick> ladder(std::span<const Candidate> fit, const Pick& main, doubl
     return steps;
 }
 
-// The same without a score for any of them: the cheapest, the one nearest to three times main's
+// Who plans, from `fit`, the cheapest first: as good as the best within kPlanPrice; of those main's
+// family, then the price. nullptr: main itself. A main without a score is as strong as it is dear.
+const Candidate* planner(std::span<const Candidate> fit, const Pick& main) {
+    const bool main_scored = main.score.value > 0;
+    const auto above_main = [&](const Pick& p) {
+        return main_scored ? clearly_better(p, main) : p.price > main.price;
+    };
+    const Candidate* best = nullptr;
+    for (const auto& c : fit) {
+        if (c.pick.price <= main.price * kPlanPrice &&
+            (best == nullptr || c.pick.score.value > best->pick.score.value)) {
+            best = &c;
+        }
+    }
+    if (best == nullptr || !above_main(best->pick)) {
+        return nullptr;
+    }
+    const Candidate* plan = nullptr;
+    for (const auto& c : fit) {
+        if (c.pick.price > main.price * kPlanPrice || !comparable(c.pick.score, best->pick.score) ||
+            (!main_scored && !above_main(c.pick))) {
+            continue;
+        }
+        if (c.pick.family == main.family) {
+            return &c;
+        }
+        plan = plan == nullptr ? &c : plan;
+    }
+    return plan;
+}
+
+// The dearest that is dearer than main, within kNearPrice; `fit` is the cheapest first.
+const Candidate* dearest_near(std::span<const Candidate> fit, const Pick& main) {
+    const auto above = std::ranges::upper_bound(
+        fit, main.price * kNearPrice, {}, [](const Candidate& c) { return c.pick.price; });
+    if (above == fit.begin() || std::prev(above)->pick.price <= main.price) {
+        return nullptr;
+    }
+    return &*std::prev(above);
+}
+
+// ladder() without a score for any of them: the cheapest, the one nearest to three times main's
 // price and the dearest within kNearPrice. Beyond that a price alone is no reason to pay it.
 std::vector<Pick> price_steps(std::span<const Candidate> fit, const Pick& main) {
     constexpr double kStep = 3;
@@ -131,11 +172,11 @@ std::vector<Pick> price_steps(std::span<const Candidate> fit, const Pick& main) 
     return steps;
 }
 
-// No score for main (no index, or one that does not list it): the price is the proxy for
-// strength. The dearest fit model plans, when it is dearer than main; the cheapest fit one in the
-// cheap tier works and explores, when it is cheaper than main. Judge and compactor stay on main.
-// Main without a price, or nothing fit beside it: everything on main. The short list goes by the
-// scores of those that have one.
+// No score for main (no index, or one that does not list it): the price is the proxy for its
+// strength. Where others have a score, planner() picks the plan and the cheapest good enough
+// works and explores, when it is cheaper than main; without any, the dearest fit model within
+// kNearPrice plans and the cheapest fit one in the cheap tier works. Judge and compactor stay on
+// main. Main without a price, or nothing fit beside it: everything on main.
 StaffPicks by_price(StaffPicks picks,
                     const ServedModel& main,
                     std::span<const ServedModel> served,
@@ -170,21 +211,6 @@ StaffPicks by_price(StaffPicks picks,
     picks.judges = {self};
     std::ranges::sort(
         fit, {}, [](const Candidate& c) { return std::tie(c.pick.price, c.pick.ref); });
-    if (const auto& dearest = fit.back(); dearest.pick.price > self.price) {
-        picks.plan = dearest.pick.ref;
-        picks.plan_price = dearest.pick.price;
-    }
-    // The cheapest in the cheap tier: a cache-cheap model over the input ceiling can rank first
-    // at the mix and must not hide one below it.
-    if (const auto cheapest = std::ranges::find_if(fit,
-                                                   [&](const Candidate& c) {
-                                                       return c.pick.price < self.price &&
-                                                              c.pricing.in < kCheapWorkerInput;
-                                                   });
-        cheapest != fit.end()) {
-        picks.worker = cheapest->pick.ref;
-        picks.explore = cheapest->pick.ref;
-    }
     std::vector<Candidate> scored;
     for (auto c : fit) {
         if (const auto score = scores.find(c.info->id)) {
@@ -192,7 +218,24 @@ StaffPicks by_price(StaffPicks picks,
             scored.push_back(std::move(c));
         }
     }
-    picks.choices = scored.empty() ? price_steps(fit, self) : ladder(scored, self, scores.top());
+    const double top = scores.top();
+    const auto works = [&](const Candidate& c) {
+        // The cheapest in the cheap tier: a cache-cheap model over the input ceiling can rank
+        // first at the mix and must not hide one below it.
+        return c.pick.price < self.price &&
+               (scored.empty() ? c.pricing.in < kCheapWorkerInput
+                               : c.pick.score.value >= top - kChoiceFloor);
+    };
+    const auto& known = scored.empty() ? fit : scored;
+    if (const auto worker = std::ranges::find_if(known, works); worker != known.end()) {
+        picks.worker = worker->pick.ref;
+        picks.explore = worker->pick.ref;
+    }
+    if (const auto* plan = scored.empty() ? dearest_near(fit, self) : planner(scored, self)) {
+        picks.plan = plan->pick.ref;
+        picks.plan_price = plan->pick.price;
+    }
+    picks.choices = scored.empty() ? price_steps(fit, self) : ladder(scored, self, top);
     return picks;
 }
 
@@ -279,34 +322,16 @@ StaffPicks pick_staff(std::string_view main_ref,
     std::ranges::sort(fit, cheaper);
     const double top = scores.top();
 
-    // Plan: as good as the best; then main, its family, the price.
-    const auto* best = &*main;
-    for (const auto& c : fit) {
-        if (c.pick.score.value > best->pick.score.value) {
-            best = &c;
-        }
-    }
-    if (!comparable(main->pick.score, best->pick.score)) {
-        const auto as_good = [&](const Candidate& c) {
-            return comparable(c.pick.score, best->pick.score);
-        };
-        auto plan = std::ranges::find_if(fit, [&](const Candidate& c) {
-            return as_good(c) && c.pick.family == main->pick.family;
-        });
-        if (plan == fit.end()) {
-            plan = std::ranges::find_if(fit, as_good); // `best` itself at the latest
-        }
-        if (plan != fit.end()) {
-            picks.plan = plan->pick.ref;
-            picks.plan_price = plan->pick.price;
-        }
+    if (const auto* plan = planner(fit, main->pick)) {
+        picks.plan = plan->pick.ref;
+        picks.plan_price = plan->pick.price;
     }
 
     // Code, reading, summaries: the cheapest that is good enough, and worth leaving main for.
-    const bool main_will_do = main->pick.score.value >= top - kWorkerFloor;
+    const bool main_will_do = main->pick.score.value >= top - kChoiceFloor;
     const double limit = main->pick.price * (main_will_do ? kWorthSwitching : 1.0);
     const auto good_cheap = [&](const Candidate& c) {
-        return c.pick.score.value >= top - kWorkerFloor && c.pick.price <= limit;
+        return c.pick.score.value >= top - kChoiceFloor && c.pick.price <= limit;
     };
     if (const auto c = std::ranges::find_if(fit, good_cheap); c != fit.end()) {
         picks.worker = c->pick.ref;

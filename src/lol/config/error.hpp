@@ -10,6 +10,7 @@ enum class Code : std::uint8_t {
     invalid,        // config.toml (or a key spec) is malformed; the message names file:line:col
     missing_key,    // a `$ENV` key names an unset or empty variable
     command_failed, // a `!command` key exited non-zero or printed nothing
+    timed_out,      // a `!command` key did not end in its time
     no_match,       // a model name matched nothing in the catalog
     not_a_repo,     // no git repository above the directory
 };

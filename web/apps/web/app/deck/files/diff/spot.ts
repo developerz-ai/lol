@@ -46,7 +46,7 @@ export const createSpot = (hunks: () => readonly Hunk[]): Spot => {
     return at === undefined ? -1 : hunks().findLastIndex(({ was }) => was[0] <= at);
   });
   const current = createMemo(() => {
-    // One that was rolled back is no more: then one is between two of them.
+    // One that was written back is no more: then one is between two of them.
     const hunk = hunks()[last()];
     return hunk !== undefined && (line() ?? -1) <= hunk.was[1] ? last() : undefined;
   });

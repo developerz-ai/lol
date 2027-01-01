@@ -2,6 +2,7 @@
 
 #include "lol/agent/judge.hpp"
 #include "lol/app/log.hpp"
+#include "lol/app/thread.hpp"
 #include "lol/config/private_dir.hpp"
 #include "lol/os/process.hpp"
 
@@ -233,7 +234,7 @@ Link::Link(Files files, const std::filesystem::path& cwd, Pace pace)
     , changed_at_(std::chrono::system_clock::now()) {
     now_.cwd = cwd.string();
     events_.hello(now_.cwd);
-    thread_ = std::jthread([this](const std::stop_token& stop) { work(stop); });
+    thread_ = start_thread([this](const std::stop_token& stop) { work(stop); });
 }
 
 Link::~Link() {

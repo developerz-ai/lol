@@ -47,7 +47,7 @@ export function KeySettings(props: { readonly relay: RelayLink }): JSX.Element {
               {key().source === 'made' ? t('setup.key.sourceMade') : t('setup.key.sourceBrought')}
             </p>
             <div class={form.part}>
-              <h3 class={styles.name}>{t('setup.key.publicIs')}</h3>
+              <h2 class={styles.name}>{t('setup.key.publicIs')}</h2>
               <KeyLine line={publicKeyLine(key().publicKey)} />
               <span class={styles.print}>
                 {t('setup.key.fingerprint')} <span class={styles.address}>{key().fingerprint}</span>

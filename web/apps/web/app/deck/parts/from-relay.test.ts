@@ -1,5 +1,5 @@
 import { expect, test } from 'bun:test';
-import { asSeen, copyAsSeen, deviceCode } from './from-relay';
+import { asSeen, asShown, copyAsSeen, deviceCode } from './from-relay';
 
 test('what is copied is what was seen, sign for sign', () => {
   // Ends the paste mode of a terminal, and `reboot` runs without anybody pressing Enter.
@@ -7,6 +7,24 @@ test('what is copied is what was seen, sign for sign', () => {
   expect(asSeen('rm \u202ecba\u202c a\u200bb\u2066c\ufeffd')).toBe('rm cba abcd');
   expect(asSeen(`ls${String.fromCodePoint(0xe0041)}`)).toBe('ls');
   expect(asSeen('\u009b31mred\u0007')).toBe('31mred');
+});
+
+test('a name has a sign for each that is not seen, and every script keeps its own', () => {
+  expect(asShown('invoice\u202efdp.exe')).toBe('invoice\ufffdfdp.exe');
+  expect(asShown('a\u2066b\u2069\u200b\ufeff\u00adc')).toBe('a\ufffdb\ufffd\ufffd\ufffd\ufffdc');
+  expect(asShown('two\nlines\t\u001b[31m')).toBe('two\ufffdlines\ufffd\ufffd[31m');
+  expect(asShown(`a${String.fromCodePoint(0xe0041)}\u3164b`)).toBe('a\ufffd\ufffdb');
+  // In a word of these letters a joiner does nothing but hide.
+  expect(asShown('pass\u200dword')).toBe('pass\ufffdword');
+  const names = [
+    'žluťoučký 日本.txt',
+    '👩\u200d💻.md',
+    'می\u200cخواهم',
+    'שלום.txt',
+    'a b.ts',
+    'e\u0301.md',
+  ];
+  expect(names.map(asShown)).toEqual(names);
 });
 
 test('lines, tabs and every script stay as they are', () => {

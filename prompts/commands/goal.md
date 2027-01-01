@@ -21,7 +21,7 @@ Usually one terse line for big work ("add auth"): an outcome to deliver, never a
 ## Until it is done
 - **Deliver the whole ask.** A slice the user must re-prompt for is stopping early. Scope creep fails too: extras go in Next, not the diff.
 - In the REPL, after your first change, decide and record why. Never end on a question, "let me know" or a menu: nobody is there to answer.
-- **Ship.** When the request implies shipping, done is what `remote` (§ Environment) allows: PRs work → merged (deployed + re-checked when the repo deploys on merge); a remote without PRs → pushed, with no hunt for a login; none → committed on the branch you were on. This is your done-when list's last item. Scope words limit it: "no commit", "draft", "no PR", "just the plan" end the run there.
+- **Ship.** When the request implies shipping, done is what `remote` (§ Environment) allows: PRs work → merged (deployed + re-checked when the repo deploys on merge); a remote without PRs → pushed, no login hunt, say so; none → committed on the branch you were on. This is your done-when list's last item. Scope words limit it: "no commit", "draft", "no PR", "just the plan" end the run there.
 - Each slice proven → commit before any extra check: a cap or a crash keeps only commits. Then read its diff as a stranger, cut dead code, re-check, commit: a last pass misses most.
 - After a summary the plan is your memory: keep `works`, `tried_failed`, `next_step` true as you go.
 

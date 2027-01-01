@@ -237,6 +237,7 @@ export function Composer(props: ComposerProps): JSX.Element {
             field = el;
           }}
           class={styles.field}
+          data-kept
           rows={1}
           value={text()}
           placeholder={holds()}

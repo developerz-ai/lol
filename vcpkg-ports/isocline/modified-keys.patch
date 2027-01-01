@@ -1,0 +1,26 @@
+isocline: xterm's way to send a key with a modifier. Applies after search.patch.
+
+Why: a terminal with xterm's modifyOtherKeys (tmux with `extended-keys`, xterm, mintty) sends
+Shift-Enter as ESC [ 27 ; 2 ; 13 ~. Stock isocline reads two numbers of it and leaves `13~` on the
+prompt. It knows the other way, ESC [ 13 ; 2 u.
+
+What: the third number is read, and the key is the one that the `u` form would give.
+
+diff --git a/src/tty_esc.c b/src/tty_esc.c
+index 3520999..52c5a2a 100644
+--- a/src/tty_esc.c
++++ b/src/tty_esc.c
+@@ -265,6 +265,13 @@ static code_t tty_read_csi(tty_t* tty, uint8_t c1, uint8_t peek, code_t mods0, l
+     if (!tty_readc_noblock(tty,&peek,esc_timeout)) return KEY_NONE;
+     tty_read_csi_num(tty,&peek,&num2,esc_timeout);
+   }
++  if (num1 == 27 && peek == ';') {
++    // lol: xterm's modifyOtherKeys, ESC [ 27 ; modifiers ; unicode ~: what others send as
++    // ESC [ unicode ; modifiers u
++    if (!tty_readc_noblock(tty,&peek,esc_timeout)) return KEY_NONE;
++    tty_read_csi_num(tty,&peek,&num1,esc_timeout);
++    if (peek == '~') peek = 'u';
++  }
+ 
+   // the final character (we do not allow 'intermediate characters')
+   uint8_t final = peek;

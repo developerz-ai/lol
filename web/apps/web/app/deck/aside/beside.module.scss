@@ -4,12 +4,20 @@
   flex: 1;
   display: flex;
   min-block-size: 0;
+
+  @include t.low {
+    flex: 1 0 auto;
+  }
 }
 
 .page {
   flex: 1 1 0;
   min-inline-size: 0;
   min-block-size: 0;
+
+  @include t.low {
+    display: grid;
+  }
 }
 
 // Nothing here may cut it: the line that is dragged lies half over the page.
@@ -21,6 +29,13 @@
   inline-size: min(var(--aside), 45%);
   min-block-size: 0;
   background: t.role('surface');
+
+  // It stays, as high as the window, while the page beside it goes by.
+  @include t.low {
+    position: sticky;
+    inset-block-start: 0;
+    block-size: 100dvh;
+  }
 }
 
 .unloaded {

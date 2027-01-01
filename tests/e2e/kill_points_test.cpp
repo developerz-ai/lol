@@ -6,16 +6,20 @@
 #include "support/fake_provider.hpp"
 #include "support/fixture_repo.hpp"
 #include "support/lol.hpp"
+#include "support/long_run.hpp"
 #include "support/scripted_model.hpp"
 
 #include <SQLiteCpp/SQLiteCpp.h>
 #include <catch2/catch_test_macros.hpp>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <csignal>
 #include <cstddef>
 #include <format>
+#include <fstream>
+#include <iterator>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -154,4 +158,44 @@ TEST_CASE("e2e: lol killed while any of its commands runs goes on with that comm
 
         check_goes_on(world, *repo, model, at);
     }
+}
+
+TEST_CASE("e2e: the command lol was killed in is named to the model that goes on", "[e2e]") {
+    // A step is stored once it is over: nothing said that `gh pr create` had run, and a model that
+    // sent it again had two PRs.
+    ScriptedModel model{"claude-e2e-1"};
+    model.main({{Call{"open-id",
+                      "bash",
+                      R"({"command":"mkdir killed 2>/dev/null && { gh pr create --title 'THE-PR' )"
+                      R"(--body 'x'; kill -9 $PPID; sleep 30; }; echo went on"})"}},
+                {kReport}});
+    model.judge({ScriptedModel::met()});
+    auto provider = FakeProvider::start(model.responder());
+    REQUIRE(provider.has_value());
+    auto repo = FixtureRepo::create("calc", {.with_origin = false});
+    REQUIRE(repo.has_value());
+    LolWorld world{(*provider)->base_url()};
+    const auto gh_log = with_fake_gh(world);
+    auto lol = world.start(repo->root(), {"-p", "open the PR"}, false);
+    REQUIRE(lol.has_value());
+    const auto ended = lol->wait(30s);
+    REQUIRE((ended.has_value() && ended->signal == SIGKILL));
+    constexpr std::string_view kLost = "These calls were under way and their results are lost";
+    REQUIRE((*provider)->posts_with(kLost) == 0);
+
+    const auto resumed = world.run(repo->root(), {"-c", "-p", "go on"});
+    REQUIRE(resumed.has_value());
+    INFO(show(*resumed) << model.misses_text());
+    CHECK(resumed->exit.code == 0);
+    const auto asked = (*provider)->requests();
+    CHECK(std::ranges::any_of(asked, [&](const HttpRequest& request) {
+        const auto at = request.body.find(kLost);
+        return at != std::string::npos &&
+               request.body.substr(at, 1000).contains("gh pr create --title 'THE-PR'");
+    }));
+    std::ifstream calls(gh_log);
+    CHECK(times(std::string{std::istreambuf_iterator<char>(calls), {}}, "pr create") == 1);
+    auto db = lol::store::Db::open(world.home() / ".lol" / "lol.db");
+    REQUIRE(db.has_value());
+    CHECK(count(*db, "SELECT COUNT(*) FROM sessions WHERE run_json LIKE '%under_way%'") == 0);
 }

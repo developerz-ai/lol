@@ -1,7 +1,10 @@
 import { expect, test } from 'bun:test';
+import { allowHost } from '@ultimat3/testing';
 import { MAX_UPLOAD_BYTES, UPLOAD_PART_BYTES } from '@web/protocol';
 import { refuse } from './problem';
 import { caught } from './testing/caught';
+import { HUB } from './testing/hub';
+import { makeWorld } from './testing/world';
 import { PARTS_EACH, type Part, UPLOAD_IDLE, UPLOADS_EACH, Uploads } from './uploads';
 
 const text = (value: string) => new TextEncoder().encode(value);
@@ -140,4 +143,25 @@ test('parts a member sends at once are read a few at a time, as each is a megaby
   resolve();
   for (const read of [...reads, other]) expect((await read).length).toBe(2);
   expect((await uploads.read('gh:1', slow())).length).toBe(2);
+});
+
+test('an upload needs the page of the hub, a good token, and a name', async () => {
+  await using world = await makeWorld();
+  allowHost(world.url);
+  await world.page(1);
+  const send = async (query: string, headers: Record<string, string>, method = 'POST') =>
+    fetch(`http://${world.url}/upload?${query}`, { method, headers });
+  const whole = 'session=x.1&name=a&size=1&at=0';
+  const bearer = { origin: HUB, authorization: `Bearer ${await world.token(1)}` };
+  expect((await send(whole, {})).status).toBe(403);
+  expect((await send(whole, { ...bearer, origin: 'https://evil.example.com' })).status).toBe(403);
+  expect((await send(whole, { origin: HUB })).status).toBe(401);
+  expect((await send(whole, { origin: HUB, authorization: 'Bearer x' })).status).toBe(401);
+  expect((await send('session=x.1&size=1&at=0', bearer)).status).toBe(400);
+  expect((await send('session=x.1&name=a&at=0', bearer)).status).toBe(400);
+  expect((await send(whole, bearer, 'PUT')).status).toBe(405);
+  const preflight = await send(whole, { origin: HUB }, 'OPTIONS');
+  expect(preflight.status).toBe(204);
+  expect(preflight.headers.get('access-control-allow-origin')).toBe(HUB);
+  expect(preflight.headers.get('access-control-allow-headers')).toContain('authorization');
 });

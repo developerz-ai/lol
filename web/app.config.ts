@@ -88,6 +88,9 @@ export const config = defineConfig({
   site: { favicon: 'assets/favicon.svg' },
   cache: { tiers: ['request-memo', 'lru'] },
   jobs: { queues: ['default'], concurrency: 1 },
+  // All pods share one Postgres. If its absence counted, the proxy would have no pod left while it
+  // fails over, though the front page, the deck and the keys the relays ask for need no database.
+  health: { readiness: 'process' },
   // The deck talks to relays, never to a live query here.
   realtime: { enabled: false },
   // Read by both replicas, so a page of one build finds its files at the other.

@@ -10,17 +10,22 @@ const Deck = island({ src: './deck.island.tsx', props: [] });
 
 export const config = defineRoute({
   render: 'ssr',
-  // It is the page: it starts as soon as it is there.
-  hydrate: 'visible',
+  // It is the page: it starts as soon as it is there, and what it is made of is named in the page's
+  // head (`front-door.ts`, and for what it shares the framework, which names that for `idle`).
+  hydrate: 'idle',
   offline: 'precache',
   // measured: 1192259 B (x build --target static) — why: the whole deck, and it counts what is
   // loaded later too: 503 kB of it is the terminal, 78 kB the kit, the owner’s wish. The files
   // window is 142 kB, loaded when it is opened: a tree one works in, tabs, search, what changed in
   // one column or two, and an editor in the colours of 40 languages with marks for what is new
   // (decision 033, which decided this number anew). What somebody waits for is the first
-  // picture, and `deck.test.ts` holds that: 100 kB gzip at most, nothing of the window in it. Room:
-  // 6.8 kB. What comes after that takes something away first, or this number is decided anew.
-  budget: { js: '1171kb' },
+  // picture, and `deck.test.ts` holds that: 100 kB gzip at most, nothing of the window in it.
+  // measured: 1208966 B (`bunx x build --target static`), 17 kB more than before: files that are
+  // dropped on a folder, and replace another only as it was seen; the page without its site, one
+  // list for every key that is shown, the empty pane, large trees and changes in groups; a phone's
+  // keyboard over the page; and the flag before a server's name, the owner’s wish. Room: 0.4 kB.
+  // What comes after that takes something away first, or this number is decided anew.
+  budget: { js: '1181kb' },
   meta: ({ t }) => ({
     title: t('shell.deck.title'),
     description: t('shell.deck.description'),

@@ -21,7 +21,7 @@ Behind the state: how far its todo list got, its tokens and, for an unfinished r
 
 - A goal that was cut off goes on by itself, from the last finished step. It first checks what has changed in the project since. After a plain line, lol waits for your next one.
 - A run that you paused with Esc, that reached a limit you set or that stopped to ask you something waits for your next line.
-- A finished one is a conversation you can go on with.
+- A finished one is a conversation you can go on with. lol shows its last report again, so you see where you left off.
 - The report at the end covers the whole run, however often it stopped: files, tokens, cost, checks and the time lol worked, without the hours in between. What nobody could keep stands under `unknown`, such as the last moments before a power cut.
 
 **lol keeps every session of the last 7 days, then the latest 4 per project.** A task that was cut off before it was done stays 14 days; a run of `/planx`, `/init` or a command file of your own counts like any other session. Opening lol and leaving without typing keeps nothing. Your code and commits are not touched by any of that.

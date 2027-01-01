@@ -72,8 +72,17 @@ std::expected<std::string, std::string> digest_of(std::string_view body) {
     return ScoreIndex::parse(body).transform([](const ScoreIndex& s) { return s.digest(); });
 }
 
+// What Epoch says of a model that only some can call; any other word, and none, is no such.
+constexpr std::string_view kLimited = "Limited access";
+
+bool for_all(std::string_view accessibility) {
+    return accessibility != kLimited && accessibility != "Unreleased" &&
+           accessibility != "Hosted access (no API)";
+}
+
+// v2: with who can call a model.
 constexpr PublicDoc kDoc{
-    .key = "epoch.eci:v1", .url = ScoreIndex::kUrl, .name = "epoch.ai", .digest = digest_of};
+    .key = "epoch.eci:v2", .url = ScoreIndex::kUrl, .name = "epoch.ai", .digest = digest_of};
 
 } // namespace
 
@@ -88,6 +97,7 @@ std::expected<ScoreIndex, std::string> ScoreIndex::parse(std::string_view csv) {
     };
     const std::array columns{
         column("Display name"), column("eci"), column("eci_ci_low"), column("eci_ci_high")};
+    const auto access = column("Model accessibility");
     const auto last = std::ranges::max(columns);
     if (last >= head.size()) {
         return std::unexpected("the score index has other columns than lol reads");
@@ -109,10 +119,11 @@ std::expected<ScoreIndex, std::string> ScoreIndex::parse(std::string_view csv) {
             *low > *value || *value > *high) {
             continue; // no score lol can compare: the picking rules rely on low <= value <= high
         }
-        const Score score{.value = *value, .low = *low, .high = *high};
-        if (const auto [at, fresh] = out.scores_.emplace(std::move(name), score);
-            !fresh && score.value < at->second.value) {
-            at->second = score; // two entries of one name: the one that promises less
+        const Entry entry{.score = {.value = *value, .low = *low, .high = *high},
+                          .for_all = access >= row.size() || for_all(row[access])};
+        if (const auto [at, fresh] = out.scores_.emplace(std::move(name), entry);
+            !fresh && entry.score.value < at->second.score.value) {
+            at->second = entry; // two entries of one name: the one that promises less
         }
     }
     if (out.scores_.empty()) {
@@ -122,9 +133,15 @@ std::expected<ScoreIndex, std::string> ScoreIndex::parse(std::string_view csv) {
 }
 
 std::string ScoreIndex::digest() const {
-    std::string out = "Display name,eci,eci_ci_low,eci_ci_high\n";
-    for (const auto& [name, s] : scores_) {
-        out += std::format("{},{},{},{}\n", name, s.value, s.low, s.high);
+    std::string out = "Display name,eci,eci_ci_low,eci_ci_high,Model accessibility\n";
+    for (const auto& [name, entry] : scores_) {
+        const auto& s = entry.score;
+        out += std::format("{},{},{},{},{}\n",
+                           name,
+                           s.value,
+                           s.low,
+                           s.high,
+                           entry.for_all ? std::string_view{} : kLimited);
     }
     return out;
 }
@@ -136,7 +153,7 @@ std::optional<Score> ScoreIndex::find(std::string_view model_id) const {
     const auto slash = model_id.rfind('/');
     const auto name = normalized(model_id.substr(slash == std::string_view::npos ? 0 : slash + 1));
     if (const auto it = scores_.find(name); it != scores_.end()) {
-        return it->second;
+        return it->second.score;
     }
     if (slash == std::string_view::npos) {
         return std::nullopt;
@@ -144,13 +161,13 @@ std::optional<Score> ScoreIndex::find(std::string_view model_id) const {
     const auto lab = model_id.substr(0, slash);
     const auto it =
         scores_.find(normalized(lab.substr(lab.rfind('/') + 1)) + "-" + name); // npos + 1 == 0
-    return it != scores_.end() ? std::optional{it->second} : std::nullopt;
+    return it != scores_.end() ? std::optional{it->second.score} : std::nullopt;
 }
 
 double ScoreIndex::top() const {
     double best = 0;
-    for (const auto& [name, s] : scores_) {
-        best = std::max(best, s.value);
+    for (const auto& [name, entry] : scores_) {
+        best = entry.for_all ? std::max(best, entry.score.value) : best;
     }
     return best;
 }

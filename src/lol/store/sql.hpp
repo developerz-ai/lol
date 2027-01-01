@@ -10,6 +10,7 @@
 #include <SQLiteCpp/Statement.h>
 
 #include <exception>
+#include <filesystem>
 #include <type_traits>
 
 // The time a session is used at, `now` a parameter (ms): the clock's, but never before another
@@ -27,6 +28,16 @@
 namespace lol::store::detail {
 
 [[nodiscard]] Error from_sqlite(const SQLite::Exception& e);
+
+// Why the system refused a file beside lol.db: an errno (0: it did not), and whether that was for
+// its lock.
+struct Refused {
+    int error = 0;
+    bool locks = false;
+};
+
+// What that means for who starts lol, and what to do.
+[[nodiscard]] Error cannot_open(const std::filesystem::path& path, Refused refused);
 
 template <typename T>
 struct IsResult : std::false_type {};

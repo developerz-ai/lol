@@ -181,7 +181,9 @@ std::optional<ModelRef> split_ref(std::string_view ref) {
 }
 
 Tier tier_of(const std::optional<provider::Pricing>& pricing) {
-    return pricing && pricing->in < kCheapInputUsdPerMtok ? Tier::cheap : Tier::smart;
+    return pricing && pricing->in < kCheapInputUsdPerMtok && pricing->out < kCheapOutputUsdPerMtok
+               ? Tier::cheap
+               : Tier::smart;
 }
 
 namespace {

@@ -333,7 +333,7 @@ TEST_CASE("e2e: a subagent compacts at its model's window too", "[e2e]") {
                             .event_gap = {}};
     });
     r.model.agent("WORKER-ONE", {{}, {Say{"Status: done"}}, {Say{"Status: done"}}});
-    const auto result = r.run({"-p", "go"});
+    const auto result = r.run({"-m", std::string{kModel}, "-p", "go"});
     INFO(show(result));
     INFO(r.model.misses_text());
     CHECK(result.exit.code == 0);

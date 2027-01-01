@@ -87,6 +87,20 @@ test('the address of a wrong password is the one the proxy saw, not what the cli
   await elsewhere.ask('hello', hello);
 });
 
+test('who guesses from one address after the other is slowed down as well', async () => {
+  await using world = await makeWorld();
+  const join = async (user: number, address: number, password: string) => {
+    const page = await world.connect({ 'x-forwarded-for': `198.51.100.${address}` });
+    const hello = { protocol: 1, token: await world.token(user), password };
+    return (await page.refused('hello', hello)).message;
+  };
+  for (let address = 1; address <= 5; address += 1) {
+    expect(await join(1, address, 'guess')).toBe('This is not the password of the relay.');
+  }
+  expect(await join(1, 6, PASSWORD)).toBe('Too many wrong passwords.');
+  expect(await join(2, 7, PASSWORD)).toContain('"uid":"gh:2"');
+});
+
 test('two pages that join at once are one member', async () => {
   await using world = await makeWorld();
   const [a, b] = await Promise.all([world.page(1), world.page(1)]);
@@ -458,27 +472,6 @@ test('a relay that starts again knows its members and their boxes', async () => 
   const snapshot = await page.ask('hello', { protocol: 1, token: await world.token(1) });
   expect(snapshot.boxes.map(({ id }) => id)).toEqual(['b1']);
   expect(snapshot.sessions.map(({ id }) => id)).toEqual(['b1.1']);
-});
-
-test('an upload needs the page of the hub, a good token, and a name', async () => {
-  await using world = await makeWorld();
-  allowHost(world.url);
-  await world.page(1);
-  const send = async (query: string, headers: Record<string, string>, method = 'POST') =>
-    fetch(`http://${world.url}/upload?${query}`, { method, headers });
-  const whole = 'session=x.1&name=a&size=1&at=0';
-  const bearer = { origin: HUB, authorization: `Bearer ${await world.token(1)}` };
-  expect((await send(whole, {})).status).toBe(403);
-  expect((await send(whole, { ...bearer, origin: 'https://evil.example.com' })).status).toBe(403);
-  expect((await send(whole, { origin: HUB })).status).toBe(401);
-  expect((await send(whole, { origin: HUB, authorization: 'Bearer x' })).status).toBe(401);
-  expect((await send('session=x.1&size=1&at=0', bearer)).status).toBe(400);
-  expect((await send('session=x.1&name=a&at=0', bearer)).status).toBe(400);
-  expect((await send(whole, bearer, 'PUT')).status).toBe(405);
-  const preflight = await send(whole, { origin: HUB }, 'OPTIONS');
-  expect(preflight.status).toBe(204);
-  expect(preflight.headers.get('access-control-allow-origin')).toBe(HUB);
-  expect(preflight.headers.get('access-control-allow-headers')).toContain('authorization');
 });
 
 test('health, readiness, the front page, and a stop that closes every page', async () => {

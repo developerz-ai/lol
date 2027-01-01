@@ -1158,7 +1158,10 @@ TEST_CASE("pins: the plan, what is done and the PRs, read again at every compact
                          dir.path(),
                          {.plan_dir = [&] { return plan; },
                           .start = [] { return std::string("abc123"); },
-                          .ledger = &ledger});
+                          .ledger = &ledger,
+                          .checks = []() -> asio::awaitable<std::vector<std::string>> {
+                              co_return std::vector<std::string>{"red: make check"};
+                          }});
     Pins pins{.goal = "g"};
     run_co([](RunProgress& rp, Pins& pn) -> asio::awaitable<void> { co_await rp.fill(pn); },
            progress,
@@ -1175,6 +1178,10 @@ TEST_CASE("pins: the plan, what is done and the PRs, read again at every compact
     CHECK(text.contains("Its status.yml now:\nprogress: 40\n"));
     CHECK(text.contains("What is done (git diff since the run started):\n- src/lol/agent/"));
     CHECK(text.contains("The run's PRs:\n- #12"));
+    // Failure first: a red gate was in the summary only when the summariser thought of it.
+    CHECK(text.contains("The run's checks, as lol saw them end (a green one is no proof of what "
+                        "changed after it):\n- red: make check\n"));
+    CHECK_FALSE(Pins{.checks = {"red: make check"}}.empty());
     // The next compaction reads it again; one past the cap is cut and says where the rest is.
     git.on("head -c 4097 -- 'docs/plans/x/status.yml'", 0, std::string(4097, 'p'));
     run_co([](RunProgress& rp, Pins& pn) -> asio::awaitable<void> { co_await rp.fill(pn); },

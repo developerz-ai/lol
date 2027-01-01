@@ -79,6 +79,21 @@ TEST_CASE("scores: Epoch's file, found by exact name only", "[provider][staff]")
     CHECK(again->find("glm-5.4") == index->find("glm-5.4"));
 }
 
+TEST_CASE("scores: the top is a model that anybody can call", "[provider][staff]") {
+    // Failure first: GPT-Ada, which its lab gives to a few, raised every floor of auto staff.
+    const auto index = ScoreIndex::parse(staff_fixture("eci-scores-2027-01-01.csv"));
+    REQUIRE(index.has_value());
+    CHECK(must(index->find("gpt-ada")).value == 177.67); // known, for who is served it
+    CHECK(index->top() == 176.46);
+    CHECK(ScoreIndex::parse(index->digest()).value().top() == index->top());
+    const auto few =
+        ScoreIndex::parse("Display name,eci,eci_ci_low,eci_ci_high,Model accessibility\n"
+                          "A,9,8,10,Unreleased\nB,8,7,9,Hosted access (no API)\n"
+                          "C,7,6,8,Unknown\nD,6,5,7,Open weights (restricted use)\n");
+    REQUIRE(few.has_value());
+    CHECK(few->top() == 7);
+}
+
 TEST_CASE("scores: comparable is mutual, not an overlap", "[provider][staff]") {
     const auto index = ScoreIndex::parse(staff_fixture("eci-scores-2026-12-16.csv"));
     REQUIRE(index.has_value());

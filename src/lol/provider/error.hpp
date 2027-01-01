@@ -158,6 +158,10 @@ struct Park {
 // it `Error::fix`, where there is one.
 [[nodiscard]] std::string describe(const Error& error);
 
+// One line that cannot move the cursor: control characters (C0, DEL, C1) become spaces, runs of
+// spaces one. For what a server said, before it goes into a message.
+[[nodiscard]] std::string one_line(std::string_view text);
+
 // Why in a word or two, for a line that names the model already: "503", "content refused",
 // "connect timed out".
 [[nodiscard]] std::string in_brief(const Error& error);

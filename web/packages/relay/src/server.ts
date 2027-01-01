@@ -62,6 +62,32 @@ const NOISE_PAUSE = 60_000;
 /** Past this a page does not read at all: its socket is closed, and it comes back. */
 const STUCK_BYTES = 16 * 1024 * 1024;
 
+/** Where a file goes, by what the address of its parts says; each of them names the same. */
+interface Goal {
+  readonly session: string;
+  readonly write: (body: ReadableStream<Uint8Array>) => Promise<{ readonly path: string }>;
+}
+
+const toSession = (member: Member, session: string, name: string, size: number): Goal => {
+  if (name === '' || name.length > 255) throw refuse('invalid', 'The file needs a name.');
+  const host = member.hostOf(session);
+  return { session, write: (body) => host.upload(session, name, body, size) };
+};
+/** `seen`: the file there that it takes the place of. */
+const toPath = (
+  member: Member,
+  box: string,
+  path: string,
+  size: number,
+  seen: string | undefined,
+): Goal => {
+  const { files } = member.host(box);
+  return {
+    session: `${box} ${path}`,
+    write: (body) => files.put(path, body, size, seen),
+  };
+};
+
 const front = (name: string, hub: string | null): Response => {
   const link =
     hub === null ? '' : `<p><a href="${Bun.escapeHTML(hub)}">${Bun.escapeHTML(hub)}</a></p>`;
@@ -219,17 +245,18 @@ export const startRelay = (options: RelayOptions): Relay => {
       const member = memberOf(me.uid);
       if (member === undefined) throw refuse('not_member', 'You have not joined this relay yet.');
       const read = (name: string) => url.searchParams.get(name) ?? '';
-      const session = read('session');
-      const name = read('name');
       const [size, at] = [Number(read('size') || Number.NaN), Number(read('at') || Number.NaN)];
       if (!Number.isSafeInteger(size) || !Number.isSafeInteger(at) || size < 0 || at < 0) {
         throw refuse('invalid', 'size and at are bytes.');
       }
-      if (name === '' || name.length > 255) throw refuse('invalid', 'The file needs a name.');
-      const host = member.hostOf(session);
+      // Only who says so replaces something, and says which file that is.
+      const seen = read('over') === '1' ? read('seen') : undefined;
+      const { session, write } = url.searchParams.has('box')
+        ? toPath(member, read('box'), read('path'), size, seen)
+        : toSession(member, read('session'), read('name'), size);
       const bytes = await uploads.read(me.uid, request);
       const part = { member: me.uid, session, size, at, id: url.searchParams.get('id'), bytes };
-      const taken = await uploads.take(part, (body) => host.upload(session, name, body, size));
+      const taken = await uploads.take(part, write);
       return Response.json(taken, { headers });
     } catch (thrown) {
       const problem = problemIn(thrown);

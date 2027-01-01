@@ -5,7 +5,7 @@
 import type { JSX } from '@solidjs/web';
 import { Icon } from '@ultimat3/ui';
 import { iconX } from '@ultimat3/ui/icons/x';
-import { createEffect, For, Show } from 'solid-js';
+import { createEffect, createUniqueId, For, Show } from 'solid-js';
 import { tabStep } from './tab-step';
 import styles from './tabs.module.scss';
 
@@ -27,6 +27,7 @@ export interface TabsProps<V extends string> {
 }
 
 export function Tabs<V extends string>(props: TabsProps<V>): JSX.Element {
+  const id = createUniqueId();
   let list: HTMLDivElement | undefined;
   const cells = (): readonly HTMLElement[] =>
     list === undefined ? [] : [...list.querySelectorAll<HTMLElement>('[role="tab"]')];
@@ -34,7 +35,13 @@ export function Tabs<V extends string>(props: TabsProps<V>): JSX.Element {
   createEffect(
     () => props.items.findIndex((item) => item.value === props.value),
     (at) => {
-      list?.children[at]?.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
+      const cell = cells()[at]?.parentNode as Element | undefined;
+      if (list === undefined || cell === undefined) return;
+      // Not `scrollIntoView`: in a low window the tabs scroll away with the page, which that would
+      // bring back to them from where somebody reads.
+      const [seen, its] = [list.getBoundingClientRect(), cell.getBoundingClientRect()];
+      const beyond = Math.min(0, its.left - seen.left) + Math.max(0, its.right - seen.right);
+      if (beyond !== 0) list.scrollLeft += beyond;
     },
   );
   const step = (event: KeyboardEvent): void => {
@@ -55,15 +62,21 @@ export function Tabs<V extends string>(props: TabsProps<V>): JSX.Element {
         list = el;
       }}
       class={styles.tabs}
-      role="tablist"
-      aria-label={props.label}
     >
+      {/* Its tabs, and not their crosses: a list of tabs holds nothing else for who hears it. */}
+      <span
+        class={styles.list}
+        role="tablist"
+        aria-label={props.label}
+        aria-owns={props.items.map((_, at) => `${id}-${at}`).join(' ')}
+      />
       <For each={props.items} keyed={(item) => item.value}>
-        {(item) => (
-          <span class={styles.cell} role="presentation">
+        {(item, at) => (
+          <span class={styles.cell}>
             <button
               type="button"
               role="tab"
+              id={`${id}-${at()}`}
               class={styles.tab}
               aria-selected={item().value === props.value ? 'true' : 'false'}
               tabindex={item().value === props.value ? 0 : -1}
@@ -80,7 +93,7 @@ export function Tabs<V extends string>(props: TabsProps<V>): JSX.Element {
             </button>
             <Show when={item().close}>
               {(label) => (
-                // For a hand: a keyboard walks the tabs alone, and has Delete on each.
+                // A keyboard walks the tabs alone, and has Delete on each.
                 <button
                   type="button"
                   class={styles.close}

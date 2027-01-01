@@ -5,10 +5,11 @@ import { Icon } from '@ultimat3/ui';
 import { iconChevronRight } from '@ultimat3/ui/icons/chevron-right';
 import type { FileList, Problem } from '@web/protocol';
 import { createMemo, createSignal, createUniqueId, onSettled, Show, untrack } from 'solid-js';
+import { asShown } from '../../parts/from-relay';
 import { useT } from '../../parts/text';
 import { problemOf } from '../../store/error';
 import { FileIcon } from '../file-icon';
-import { nameOf } from '../paths';
+import { above, from, inFolder, nameOf } from '../paths';
 import { usePlainWords } from '../words';
 import type { Naming } from './model';
 import { faultOf, stemOf, targetOf } from './name';
@@ -16,6 +17,8 @@ import styles from './tree.module.scss';
 
 export function NameField(props: {
   readonly naming: Naming;
+  /** The folder on top of the tree: where it will be is said from there. */
+  readonly top: string;
   readonly level: number;
   readonly list: (dir: string) => FileList | undefined;
   /** Rejects with why it can not be called so. */
@@ -39,6 +42,11 @@ export function NameField(props: {
     const problem = why();
     return problem === undefined ? undefined : words(problem);
   };
+  /** The folder it will be in, with those that are made on the way. */
+  const lands = (): string => {
+    const into = above(targetOf(dir, typed()) ?? inFolder(dir, '_'));
+    return asShown(into === props.top ? nameOf(into) || '/' : from(props.top, into));
+  };
   onSettled(() => {
     field.focus();
     field.setSelectionRange(0, stemOf(before, kind));
@@ -61,7 +69,14 @@ export function NameField(props: {
     }
   };
   return (
-    <div class={styles.naming} style={{ '--level': `${props.level}` }}>
+    // A tree holds rows alone.
+    // biome-ignore lint/a11y/useFocusableInteractive: the field in it has the keys
+    <div
+      class={styles.naming}
+      role="treeitem"
+      aria-level={props.level + 1}
+      style={{ '--level': `${props.level}` }}
+    >
       <Show when={kind === 'dir'} fallback={<FileIcon name={nameOf(typed()) || 'new'} />}>
         <span class={styles.fold} aria-hidden="true">
           <Icon glyph={iconChevronRight} />
@@ -77,7 +92,7 @@ export function NameField(props: {
           was !== undefined ? 'tree.rename' : kind === 'dir' ? 'tree.newFolder' : 'tree.newFile',
         )}
         aria-invalid={said() === undefined ? undefined : 'true'}
-        aria-describedby={said() === undefined ? undefined : id}
+        aria-describedby={id}
         autocomplete="off"
         autocapitalize="none"
         autocorrect="off"
@@ -103,7 +118,14 @@ export function NameField(props: {
           event.stopPropagation();
         }}
       />
-      <Show when={said()}>
+      <Show
+        when={said()}
+        fallback={
+          <p id={id} class={styles.lands}>
+            {t('tree.name.lands', { dir: lands() })}
+          </p>
+        }
+      >
         {(text) => (
           <p id={id} class={styles.fault} role="alert">
             {text()}

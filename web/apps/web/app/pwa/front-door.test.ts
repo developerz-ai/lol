@@ -9,7 +9,7 @@ import { expect, unitTest } from '@ultimat3/testing';
 import { config } from '../../../../app.config';
 import { useDatabase } from '../../test/database';
 import { ORIGIN, send } from '../../test/pipeline';
-import { asInstalled, deckFirst, frontDoor } from './front-door';
+import { asInstalled, atOnce, deckFirst, frontDoor } from './front-door';
 
 useDatabase();
 
@@ -105,6 +105,19 @@ unitTest('the deck goes up under the clock of an iPhone, and no other page', asy
   const tag = '<head><meta name="apple-mobile-web-app-status-bar-style"';
   expect(await (await request('/deck')).text()).toContain(tag);
   expect(await (await request('/offline')).text()).not.toContain('status-bar');
+});
+
+unitTest('the script that is the deck is asked for with the page', async () => {
+  const body = (script: string) =>
+    `<!doctype html><html><head><title>x</title></head><body><div data-x-island="deck-1" ${script}></div></body></html>`;
+  const named = body('data-x-entry="/islands/deck-1a2b.js"');
+  const request = send([page('/deck', named), page('/offline', named)], {
+    middleware: [frontDoor(() => 'none')],
+  });
+  const tag = '<link rel="modulepreload" href="/islands/deck-1a2b.js">';
+  expect((await (await request('/deck')).text()).split('<title>')[0]).toContain(tag);
+  expect(await (await request('/offline')).text()).not.toContain('modulepreload');
+  expect(atOnce(body(''))).not.toContain('modulepreload');
 });
 
 unitTest('each launcher gets an icon drawn for it, at an address that is served', async () => {

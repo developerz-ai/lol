@@ -1,5 +1,6 @@
 #include "lol/app/worktree.hpp"
 
+#include "lol/app/lock_dir.hpp"
 #include "lol/app/log.hpp"
 #include "lol/app/worktree_git.hpp"
 #include "lol/config/config.hpp"
@@ -335,22 +336,6 @@ namespace {
 // In the worktree's own git dir (.git/worktrees/<name>/): git never shows them in a status.
 constexpr std::string_view kSetupDone = "lol-setup-done";
 constexpr std::string_view kSubmodulesDone = "lol-submodules-done";
-
-// Waits for, then holds, the flock of `dir` until destroyed: two `lol -w` starts for one name take
-// turns. The directory itself is locked, so no lock file is left behind. A filesystem that cannot
-// lock a directory (NFS) is no reason to refuse the start: it goes on unserialised, and logs it.
-tools::UniqueFd lock_dir(const fs::path& dir) {
-    tools::UniqueFd fd(::open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC));
-    int locked = fd.get() < 0 ? -1 : ::flock(fd.get(), LOCK_EX);
-    while (locked != 0 && errno == EINTR) {
-        locked = ::flock(fd.get(), LOCK_EX);
-    }
-    if (locked != 0) {
-        log::warn(
-            "worktrees: cannot lock {}: {}", dir.string(), std::generic_category().message(errno));
-    }
-    return fd;
-}
 
 // An existing `.claude/worktrees/<name>` is reused only when it is a worktree of this repo
 // (same common git dir), checked out at its top level, on lol/<name>.

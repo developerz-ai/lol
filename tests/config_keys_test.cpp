@@ -14,16 +14,20 @@
 #include <cerrno>
 #include <chrono>
 #include <cstdlib>
+#include <expected>
 #include <filesystem>
 #include <format>
 #include <fstream>
 #include <semaphore>
 #include <stop_token>
+#include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
 using Catch::Matchers::ContainsSubstring;
 using lol::config::Code;
+using lol::config::Error;
 using lol::config::KeyResolver;
 using lol::config::test::FakeEnv;
 using lol::config::test::FakeRunner;
@@ -56,6 +60,8 @@ TEST_CASE("keys: a refused command key is fetched again, once for all who ask", 
     REQUIRE(keys.resolve("!token").value() == "first-token-1");
     runner.on("token", "second-token-2\n");
     CHECK(keys.renew("!token", "first-token-1").value() == "second-token-2");
+    // At once, not with the next resolve(): the scrubber reads it before the key is used anywhere.
+    CHECK(keys.resolved_values() == std::vector<std::string>{"first-token-1", "second-token-2"});
     CHECK(keys.renew("!token", "first-token-1").value() == "second-token-2");
     CHECK(runner.runs() == 2);
     CHECK(keys.resolve("!token").value() == "second-token-2");
@@ -317,6 +323,29 @@ TEST_CASE("keys: a failed command is retried by the next resolve", "[config][key
     CHECK(keys.resolve("!pass show mar").value() == "s3cret");
     CHECK(keys.resolve("!pass show mar").value() == "s3cret");
     CHECK(runner.runs() == 2);
+}
+
+TEST_CASE("keys: a command that took too long is not waited for twice in a row", "[config][keys]") {
+    std::atomic<int> runs{0};
+    const auto slow = [&runs](std::string_view) -> std::expected<std::string, Error> {
+        ++runs;
+        return std::unexpected(
+            Error{.code = Code::timed_out, .message = "did not finish", .fix = {}});
+    };
+    KeyResolver keys{FakeEnv{}.lookup(), slow};
+    CHECK(keys.runs_command("!op read x"));
+    CHECK_FALSE(keys.resolve("!op read x").has_value());
+    const auto again = keys.resolve("!op read x");
+    REQUIRE_FALSE(again.has_value());
+    CHECK(again.error().message == "did not finish");
+    CHECK_FALSE(keys.renew("!op read x", "").has_value());
+    CHECK(runs == 1);
+    CHECK_FALSE(keys.runs_command("!op read x"));
+    // Once it has rested it may have a chance: an agent was unlocked meanwhile.
+    KeyResolver soon{FakeEnv{}.lookup(), slow, std::chrono::milliseconds{0}};
+    CHECK_FALSE(soon.resolve("!op read x").has_value());
+    CHECK_FALSE(soon.resolve("!op read x").has_value());
+    CHECK(runs == 3);
 }
 
 TEST_CASE("env profile: nothing set means no providers", "[config][env]") {

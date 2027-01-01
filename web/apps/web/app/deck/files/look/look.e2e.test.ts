@@ -6,6 +6,8 @@ import { startFake } from '../../../../../../packages/relay/dev/fake-relay';
 type Page = Parameters<Parameters<typeof e2eTest>[1]>[0]['page'];
 
 /** What opens the files window, in the strip over a terminal. */
+/** What can be pressed in the window: its buttons, and the rows of the tree. */
+const PRESSED = `[...document.querySelectorAll('dialog button, dialog [role="treeitem"]')]`;
 const FILES = `[...document.querySelectorAll('main button')].find((one) => one.innerText.trim() === 'Files')`;
 const LOOK = `document.querySelector('dialog section section')`;
 
@@ -28,9 +30,7 @@ const opened = async (page: Page, address: string) => {
     }
   };
   const press = (words: string) =>
-    run(
-      `[...document.querySelectorAll('dialog button')].findLast((one) => one.textContent.trim().endsWith('${words}')).click()`,
-    );
+    run(`${PRESSED}.findLast((one) => one.textContent.trim().endsWith('${words}')).click()`);
   await page.goto('/auth/sso/github');
   await until(`location.pathname === '/deck'`);
   // As in production, where what the policy forbids is not only noted: a viewer can work without a
@@ -63,9 +63,7 @@ const opened = async (page: Page, address: string) => {
   await run(`${FILES}.click()`);
   await until(`document.querySelector('dialog nav [aria-expanded]')`);
   await press('assets');
-  await until(
-    `[...document.querySelectorAll('dialog button')].some((one) => one.textContent.trim().endsWith('hills.png'))`,
-  );
+  await until(`${PRESSED}.some((one) => one.textContent.trim().endsWith('hills.png'))`);
   return {
     run,
     until,
@@ -272,7 +270,7 @@ e2eTest('a file that means no good stays in its place, and the page goes on', ({
 
     // Text that is called a picture.
     await run(
-      `[...document.querySelectorAll('dialog button')].findLast((one) => one.textContent.trim().endsWith('pointer.png')).click()`,
+      `${PRESSED}.findLast((one) => one.textContent.trim().endsWith('pointer.png')).click()`,
     );
     await until(
       `document.querySelector('dialog section[aria-label$="/pointer.png"] pre')?.textContent.includes('git-lfs')`,

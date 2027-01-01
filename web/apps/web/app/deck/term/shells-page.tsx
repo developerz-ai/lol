@@ -10,6 +10,7 @@ import { useNav } from '../nav/nav';
 import { linkOf, type Place } from '../nav/place';
 import { hostBeside } from '../parts/address';
 import { LinkButton } from '../parts/button';
+import { asShown } from '../parts/from-relay';
 import { PageHeader } from '../parts/header';
 import { PathText } from '../parts/path-text';
 import { ServerNow } from '../parts/server-now';
@@ -52,7 +53,7 @@ export function ShellsPage(props: {
         sub={
           <Show when={front()}>
             {(shell) => (
-              <span class={styles.where} title={shell().dir}>
+              <span class={styles.where} title={asShown(shell().dir)}>
                 <Show when={hostBeside(deck.box(box))}>
                   {(host) => <span class={styles.host}>{host()} · </span>}
                 </Show>

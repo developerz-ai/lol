@@ -1,10 +1,15 @@
 #include "lol/net/dial.hpp"
 #include "lol/net/https_client.hpp"
 #include "lol/net/sse.hpp"
+#include "lol/os/fd.hpp"
 
 #include "support/compress.hpp"
 #include "support/net_fakes.hpp"
 #include "support/temp_dir.hpp"
+#include "support/tools_fakes.hpp"
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 #include <boost/asio/bind_cancellation_slot.hpp>
 #include <boost/asio/cancellation_signal.hpp>
@@ -26,10 +31,12 @@
 #include <fstream>
 #include <functional>
 #include <future>
+#include <iterator>
 #include <optional>
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -216,6 +223,119 @@ TEST_CASE("client: an untrusted certificate is Code::tls with a fix", "[net][cli
     CHECK(res.error().code == Code::tls);
     CHECK(res.error().message.find("rejected") != std::string::npos);
     CHECK_FALSE(res.error().fix.empty());
+}
+
+TEST_CASE("client: certificates that changed on the disk are read again", "[net][client][tls]") {
+    // Failure first: who added the missing CA to SSL_CERT_FILE while lol waited for its provider
+    // had to end lol, as each try went by what the file had held at the start.
+    const auto ca = TestCa::generate();
+    const auto other = TestCa::generate();
+    const FakeServer server([](const Received&) { return ok("ok", "Connection: close\r\n"); }, &ca);
+    const TempDir dir;
+    const auto holds = [](const std::filesystem::path& path) {
+        std::ifstream in(path);
+        return std::string{std::istreambuf_iterator<char>(in), {}};
+    };
+    const auto right = holds(ca.write_ca(dir.path()));
+    const auto wrong = holds(other.write_ca(dir.path())) + "\n"; // of another size, too
+    const auto file = dir.path() / "bundle.pem";
+    const auto becomes = [&file](std::string_view text) { std::ofstream(file) << text; };
+    asio::io_context ioc;
+    HttpsClient client(ClientOptions{.ca_file = file.string()});
+    const auto asks = [&] { return run(ioc, client.request({.url = server.url()})); };
+
+    const auto gone = asks();
+    REQUIRE_FALSE(gone.has_value());
+    CHECK(gone.error().code == Code::trust);
+
+    becomes(wrong);
+    const auto refused = asks();
+    REQUIRE_FALSE(refused.has_value());
+    CHECK(refused.error().code == Code::tls);
+
+    becomes(right);
+    CHECK(asks().has_value());
+
+    becomes("half wri"); // what was read before still holds
+    CHECK(asks().has_value());
+}
+
+TEST_CASE("client: a CA that is taken away takes its sessions and connections along",
+          "[net][client][tls]") {
+    // Failure first: the next connection resumed a session from before, which shows no certificate,
+    // and a resting one asked for none.
+    const auto ca = TestCa::generate();
+    const auto other = TestCa::generate();
+    const bool rests = GENERATE(false, true);
+    const bool in_use = GENERATE(false, true); // as the files change, and given back after it
+    CAPTURE(rests, in_use);
+    const std::string_view close = rests ? "" : "Connection: close\r\n";
+    const FakeServer server([close](const Received&) { return ok("ok", std::string{close}); }, &ca);
+    const FakeServer others([](const Received&) { return ok("ok", "Connection: close\r\n"); },
+                            &other);
+    const TempDir dir;
+    const auto file = dir.path() / "bundle.pem";
+    const auto becomes = [&file](const TestCa& trusted, std::string_view more = "") {
+        std::ofstream(file) << trusted.ca_pem << more;
+    };
+    becomes(ca);
+    asio::io_context ioc;
+    HttpsClient client(ClientOptions{.ca_file = file.string()});
+    REQUIRE(run(ioc, client.request({.url = server.url()})).has_value());
+    REQUIRE(run(ioc, client.request({.url = server.url()})).has_value());
+    CHECK(client.stats().tls_resumed == (rests ? 0 : 1)); // nothing changed: it is used
+    auto open = std::optional(run(ioc, client.open({.url = server.url()})));
+    REQUIRE(open->has_value());
+    const auto give_back = [&] {
+        CHECK(run(ioc, (*open)->read()).has_value());
+        CHECK(run(ioc, (*open)->read()).has_value()); // its end
+        open.reset();
+    };
+    if (!in_use) {
+        give_back();
+    }
+
+    becomes(other, "\n"); // of another size, too
+    // Reads the files again. Of another name, as a session is kept by the host's.
+    REQUIRE(run(ioc, client.request({.url = others.url("/", "localhost")})).has_value());
+    if (in_use) {
+        give_back();
+    }
+    const auto refused = run(ioc, client.request({.url = server.url()}));
+    REQUIRE_FALSE(refused.has_value());
+    CHECK(refused.error().code == Code::tls);
+}
+
+TEST_CASE("client: a CA bundle that was replaced while it was read is not put in force",
+          "[net][client][tls][concurrency]") {
+    // Failure first: the slower of two loads, with the old bundle in its hands, stored it over the
+    // new one, and its request went to a server that only the removed CA vouches for.
+    const auto removed = TestCa::generate();
+    const auto ca = TestCa::generate();
+    const FakeServer server([](const Received&) { return ok(); }, &removed);
+    const FakeServer others([](const Received&) { return ok(); }, &ca);
+    const TempDir dir;
+    const auto file = dir.path() / "bundle.pem";
+    REQUIRE(::mkfifo(file.c_str(), 0600) == 0); // its reader is done when the writer says so
+    HttpsClient client(ClientOptions{.ca_file = file.string()});
+    auto slow = std::async(std::launch::async, [&] {
+        asio::io_context ioc;
+        return run(ioc, client.request({.url = server.url()}));
+    });
+    lol::os::Fd old;
+    REQUIRE(lol::test::poll_until([&] { // there is a reader: it has seen how the files are
+        old = lol::os::Fd{::open(file.c_str(), O_WRONLY | O_NONBLOCK | O_CLOEXEC)};
+        return old.get() >= 0;
+    }));
+    REQUIRE(::write(old.get(), removed.ca_pem.data(), removed.ca_pem.size()) ==
+            static_cast<ssize_t>(removed.ca_pem.size()));
+    std::filesystem::rename(ca.write_ca(dir.path(), "new.pem"), file);
+    asio::io_context ioc;
+    CHECK(run(ioc, client.request({.url = others.url("/", "localhost")})).has_value());
+    old.reset();
+    const auto refused = slow.get();
+    REQUIRE_FALSE(refused.has_value());
+    CHECK(refused.error().code == Code::tls);
 }
 
 TEST_CASE("client: a trusted certificate for another host is rejected", "[net][client][tls]") {
@@ -416,6 +536,7 @@ TEST_CASE("client: an error says whether the whole request had been sent", "[net
         auto res = run(ioc, once.request({.method = Method::post, .url = url, .body = "{}"}));
         REQUIRE_FALSE(res.has_value());
         CHECK(res.error().code == Code::resolve);
+        CHECK(res.error().fix == "check the host's name in the url, and this machine's DNS");
         CHECK(res.error().sent);
     }
     SECTION("nobody listening: not sent") {
@@ -539,7 +660,8 @@ TEST_CASE("client: a non-GET is never redirected to another origin", "[net][clie
         run(ioc, client.request({.method = Method::post, .url = server.url(), .body = "{}"}));
     REQUIRE_FALSE(res.has_value());
     CHECK(res.error().code == Code::redirect_refused);
-    CHECK(res.error().sent); // to the first server
+    CHECK(res.error().sent);                           // to the first server
+    CHECK_FALSE(res.error().fix.contains("base_url")); // no setting of lol's has that name
     CHECK(target.requests().empty());
 }
 
@@ -1424,6 +1546,9 @@ TEST_CASE("client: TLS by host name through the DNS cache and happy eyeballs",
     }
     CHECK(client.stats().dns_lookups == 1);
     CHECK(client.stats().dns_hits == 1);
+    // Which certificate a shared address answers with goes by this name; an address is none.
+    REQUIRE(run(ioc, client.request({.url = server.url()})).has_value());
+    CHECK(server.names() == std::vector<std::string>{"localhost", "localhost", ""});
 }
 
 TEST_CASE("client: an SSE fixture streams through and parses", "[net][client][sse]") {

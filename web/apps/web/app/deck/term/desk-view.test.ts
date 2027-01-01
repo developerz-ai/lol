@@ -56,7 +56,6 @@ describeStage(
         'New terminal (Alt Shift T)',
         'Split to the right (Alt Shift R)',
         'Split down (Alt Shift D)',
-        'Keys',
         'Close the terminal (Alt Shift X)',
       ]);
       // lol's own terminal goes with its task: the cross has its place and does nothing.
@@ -119,6 +118,46 @@ describeStage(
       it.page().fire(LINE, 'dblclick');
       await it.settle();
       expect(share()).toBe('50');
+    });
+
+    test('beyond the last pane the arrow leaves the terminals, and any of them leads back', async () => {
+      await layOut();
+      const on = (name: string) =>
+        (document.activeElement as Element | null)?.getAttribute(name) ?? null;
+      const keys = () => task.fake.terminals[1]?.focused ?? 0;
+      // A terminal keeps Tab: without this a keyboard is caught in it.
+      expect(task.hold('ArrowUp').defaultPrevented).toBe(true);
+      expect([on('role'), on('aria-selected')]).toEqual(['tab', 'true']);
+      const before = keys();
+      task.hold('ArrowRight');
+      await it.settle();
+      expect([keys(), it.stage().nav.place()]).toEqual([
+        before + 1,
+        expect.objectContaining({ tab: SHELL }),
+      ]);
+      // What xterm itself would have: here it only counts.
+      const inIt = () =>
+        (it.page().find(`[data-pane="${SHELL}"]`) as unknown as HTMLElement | null)?.focus();
+      inIt();
+      // The small document of a test finds nothing.
+      const { querySelector } = document;
+      document.querySelector = ((each: string) => it.page().find(each)) as never;
+      task.hold('ArrowLeft');
+      document.querySelector = querySelector;
+      expect([on('aria-current'), on('href')]).toEqual([
+        'page',
+        expect.stringContaining(encodeURIComponent(SHELL.split('/')[1] ?? '')),
+      ]);
+      task.hold('ArrowLeft');
+      expect(keys()).toBe(before + 2);
+      inIt();
+      // There is nothing below, and the text that is written to lol has these keys of its own.
+      expect(task.hold('ArrowDown').defaultPrevented).toBe(false);
+      await choose('Agent');
+      expect(task.hold('ArrowLeft').defaultPrevented).toBe(false);
+      await choose('Shell | Shell 2');
+      task.hold('ArrowLeft');
+      await it.settle();
     });
 
     test('exit closes the pane at once, whatever the last command said', async () => {
@@ -213,10 +252,22 @@ describeStage(
 
     test('each tab has its cross, the agent and lol’s own terminal have none', async () => {
       const crosses = () =>
-        [...it.page().all('[role="tablist"] button')]
+        it
+          .page()
+          .all('[role="tab"]')
+          .flatMap((tab) => [...(tab.parentNode as unknown as Element).querySelectorAll('button')])
           .map((button) => button.getAttribute('aria-label'))
           .filter((label) => label !== null);
       expect(crosses()).toEqual(['Close Shell']);
+      // The list is of tabs alone: a cross in it would be counted and read out as one.
+      const list = it.page().find('[role="tablist"]');
+      const ids = it
+        .page()
+        .all('[role="tab"]')
+        .map((tab) => tab.getAttribute('id'));
+      expect(ids.length).toBe(tabs().length);
+      expect(list?.getAttribute('aria-owns')?.split(' ')).toEqual(ids as string[]);
+      expect(list?.querySelector('button') ?? null).toBeNull();
       const asked = it.asked('session.start').length;
       it.stage().answer('session.start', it.stage().usual('session.start'));
       task.hold('T');
@@ -377,21 +428,41 @@ describeStage(
       phone.hold('R');
       await it.settle();
       expect(it.asked('session.start')).toEqual([]);
-      const seen: (string | null)[] = [];
-      for (const tab of it.page().all('[role="tab"]')) {
-        // With its cross.
-        Object.assign(tab.parentNode ?? tab, { scrollIntoView: () => seen.push(tab.textContent) });
+      const moved: (string | null)[] = [];
+      for (const [at, tab] of it.page().all('[role="tab"]').entries()) {
+        const cell = tab.parentNode ?? tab;
+        // With its cross, each 100 wide, and the list shows 250 of them.
+        Object.assign(cell, {
+          getBoundingClientRect: () => ({ left: at * 100, right: at * 100 + 100 }),
+          scrollIntoView: () => moved.push(tab.textContent),
+        });
       }
+      const list = it.page().find('[role="tab"]')?.parentNode?.parentNode as unknown as HTMLElement;
+      Object.assign(list, {
+        scrollLeft: 0,
+        getBoundingClientRect: () => ({ left: 0, right: 250 }),
+      });
       await choose('Shell');
       expect(panes()).toEqual([SHELL]);
       expect(it.page().find(LINE)).toBeNull();
-      // Of many tabs the one in front may lie beyond the edge.
-      expect(seen).toEqual(['Shell']);
+      // Of many tabs the one in front may lie beyond the edge. In a low window the page scrolls them
+      // away, and must not be taken back from what somebody reads there: the list alone is moved.
+      expect([list.scrollLeft, moved]).toEqual([50, []]);
       expect(it.button('Close Shell')).toBeDefined();
       await it.press('Keys');
       // It is there once its part of the script is.
       await it.until(() => it.stage().nav.sheet() !== undefined);
       expect(it.stage().nav.sheet()).toEqual({ name: 'keys' });
+      // In a terminal the keys for its panes come first.
+      const titles = () =>
+        it
+          .page()
+          .all('dialog h3')
+          .map((one) => one.textContent);
+      await it.until(() => titles().length > 0);
+      expect(titles()).toEqual([
+        ...['Panes, also from inside a terminal', 'Everywhere', 'In the files window'],
+      ]);
       expect(it.asked('session.close')).toEqual([]);
     });
   },

@@ -5,6 +5,19 @@
   flex: 1;
   min-block-size: 0;
   overflow: hidden;
+
+  // Enough for a command and what it says. Above it the head and the tabs scroll away.
+  @include t.low {
+    min-block-size: t.rem(192px);
+  }
+
+  // The task alone is as high as what was said, and a part of the page that scrolls.
+  &:has(> [data-flows]:not([hidden])) {
+    @include t.low {
+      flex: 1 0 auto;
+      overflow: visible;
+    }
+  }
 }
 
 // Where and how large: four shares, from the tree.
@@ -18,6 +31,14 @@
 
   &[hidden] {
     display: none;
+  }
+
+  &[data-flows] {
+    @include t.low {
+      position: static;
+      block-size: auto;
+      overflow: visible;
+    }
   }
 }
 

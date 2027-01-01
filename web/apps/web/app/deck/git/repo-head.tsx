@@ -11,7 +11,7 @@ import { iconGitBranch } from '@ultimat3/ui/icons/git-branch';
 import type { Pr, Repo } from '@web/protocol';
 import { createEffect, createMemo, createSignal, onCleanup, Show } from 'solid-js';
 import { AwayLink } from '../nav/away-link';
-import { asSeen } from '../parts/from-relay';
+import { asSeen, asShown } from '../parts/from-relay';
 import { PathText } from '../parts/path-text';
 import { useT } from '../parts/text';
 import { useToast } from '../parts/toast';
@@ -101,7 +101,7 @@ function Branch(props: { readonly repo: Repo }): JSX.Element {
           <button
             type="button"
             class={styles.branch}
-            title={`${branch()}\n${t(copied() ? 'deck.copied' : 'git.copy')}`}
+            title={`${asShown(branch())}\n${t(copied() ? 'deck.copied' : 'git.copy')}`}
             onClick={() => void copy(branch())}
           >
             <Icon glyph={copied() ? iconCheck : iconGitBranch} class={styles.icon} />

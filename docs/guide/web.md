@@ -44,6 +44,8 @@ A piece of your ssh config works too. The relay signs in with an SSH key it made
 
 Tools and Memory need root, or `sudo` without a password. Without it, the page says what is missing and the command for it, and the rest goes on. Every step can run again.
 
+Before its name stands the flag of its country. For that the server asks Cloudflare once where it is (`https://www.cloudflare.com/cdn-cgi/trace`), and again after a week at the earliest. Without an answer there is no flag, and nothing else changes.
+
 **4. Add a provider**: a key, a router you sign in to, or any address that speaks one of the APIs lol knows, one on the server itself too. The relay checks it at once and gives it to all your servers. From then on the page shows only the end of a key.
 
 ## Give it work
@@ -62,7 +64,7 @@ A task's page shows what lol says and does, its questions as buttons, and at the
 
 On top stands how the server does: cpu, with the processor it has, memory and disk, in percent and in GB. Memory or a disk over 85 % is red. Press the red disk to have lol clean up: it opens a new task with the request written, and lol asks before it deletes anything.
 
-The keyboard button beside the tabs shows shortcuts. Every terminal has a cross, on its tab and on its row in the sidebar; the middle mouse button on a tab does the same. The one in the task header closes the whole task. A tmux session that was not started from here, by VS Code for one, can be closed too: that always asks, as somebody may still use it.
+`?`, or the keyboard button beside **Settings**, shows all shortcuts; in a menu and in the tooltip of a button you see the key for it. Every terminal has a cross, on its tab and on its row in the sidebar; the middle mouse button on a tab does the same. The one in the task header closes the whole task. A tmux session that was not started from here, by VS Code for one, can be closed too: that always asks, as somebody may still use it.
 
 On a slow line, a plane for one, the letters you type show at once and the server catches up. What a program asks for without showing it, a password for one, is not drawn.
 
@@ -78,7 +80,7 @@ Going to a terminal on another server and back is at once: the last six you left
 |---|---|
 | T, N | new terminal, new task |
 | R, D | split to the right, split down |
-| an arrow | go to the terminal on that side |
+| an arrow | go to the terminal on that side; from the top one up to the tabs, from the left one to the sidebar, and back |
 | +, - | larger, smaller |
 | X | close |
 | B | fold the left sidebar |
@@ -98,12 +100,14 @@ Press a file to see its changes. The button at the right end of the page's head,
 | To | Do |
 |---|---|
 | read a file | press it. It is read again when an agent writes it |
-| see what changed in it | **Changes** over the text, or a bar beside the line numbers: green is added, blue is changed, a wedge is where lines were removed. Press a bar for the old lines, and **Roll back** to have them again. **Roll back all** puts the whole file back to the last commit. What is staged of it is lost too, and the question says so when that is a third version |
-| go through all changes | `F7`, and `Shift+F7` to go back; after the last one in a file comes the next file of the list |
+| see what changed in it | **Changes** over the text, or a bar beside the line numbers: green is added, blue is changed, a wedge is where lines were removed. Press a blue bar or a wedge for the old lines. To have them back, tell lol |
+| go through all changes | `F7`, and `Shift+F7` to go back, also from the list of changes; after the last one in a file comes the next file of the list |
 | change a file | **Edit**, or `E`, then `Ctrl+S`. If an agent has written the file meanwhile, nothing is overwritten and you are told. What you typed and did not save is still there when you open the file again |
 | find a file | `Ctrl+P`, or `Alt+Shift+O` from a terminal, and a part of its name; `name:42` goes to the line |
 | find a word | `Ctrl+F` in this file, `Ctrl+Shift+F` in all of them |
-| make a file or folder | the buttons over the tree, or the menu of a row. `docs/notes/today.md` makes the folders too |
+| make a file or folder | the menu of the folder it belongs in (right mouse button, or the three dots), or `Alt+N`; for the top folder the buttons over the tree. The field says where it will be, and `docs/notes/today.md` makes the folders too |
+| bring a file from your computer | drop it on a folder, up to 25 MB. If a file of that name is there, you are asked first, and again if it has changed since |
+| go from files to changes to search | `Ctrl+Shift+E`, `Ctrl+Shift+G`, `Ctrl+Shift+F` |
 | rename or move | `F2`, or drag it onto a folder |
 | delete | `Delete`. It asks, as it is for good: only what the last commit has can be brought back |
 
@@ -125,7 +129,9 @@ A very large file shows its first part and says so. **Rendered | Source** switch
 ## On the phone
 **Switch** at the bottom opens the same list as the sidebar, with the one you are looking at marked: tap a row to go there. On the page of a task or a terminal, tap its name at the top. A yellow number beside the name says how many others wait for you. The field on top of the list searches tasks, servers and folders. Terminals that stand side by side are tabs.
 
-Open the page and add it to the home screen. Where you start a task, or in Settings under **This device**, switch on **Tell this device when a task needs you**: a question, a finished run or one that is stuck, and nothing else, also when the page is closed. A tap opens the task. A `lol` you started yourself in a terminal is told the same way, half a minute later at most, as `lol: done` with the name of the server. Two things are not told: a run that ends together with its lol, as `lol -p` does, and one that was over before your relay saw that terminal for the first time. On an iPhone or iPad this works only from the home screen.
+Open the page and add it to the home screen. Is the bar with Android's own buttons white? The app was added before lol was dark, and Android keeps its colours: it renews them about once a day when you open the app, or at once when you remove the app and add it again.
+
+Where you start a task, or in Settings under **This device**, switch on **Tell this device when a task needs you**: a question, a finished run or one that is stuck, and nothing else, also when the page is closed. A tap opens the task. A `lol` you started yourself in a terminal is told the same way, half a minute later at most, as `lol: done` with the name of the server. Two things are not told: a run that ends together with its lol, as `lol -p` does, and one that was over before your relay saw that terminal for the first time. On an iPhone or iPad this works only from the home screen.
 
 ## What it does for your servers
 | When | It |
@@ -151,10 +157,12 @@ Your ingress must pass WebSockets on. Every setting, and what a Kubernetes deplo
 - **Update the relay**: run the same `curl` line again. Your data and the password stay. If the new one does not work here, the one from before comes back by itself and the script says why.
 - **See the link again**: `docker exec lol-relay relay join`. Who is in: `docker exec lol-relay relay members`.
 - **A connection is bad**: `docker logs lol-relay` has a line each time a server is lost, with the reason and how long it had been there, when it is back, and when a page lost its connection.
+- **Back the relay up**, and put a copy back: two lines in [its README](../../web/packages/relay/README.md#install). Keep `/data/secret` with the copy.
 - **Take somebody out**: `docker exec lol-relay relay remove <github login>`, or the `gh:…` that `relay members` shows when two have the same login. Their keys and servers go from the relay at once. Change the password too, or the old link lets them back in: `curl -fsSL https://lol.developerz.ai/relay.sh | RELAY_PASSWORD=<new> sh`.
 - **Replace your SSH key**: Settings, **SSH key**, then **Make a new key** or one of your own. A connected server takes it at once and loses the old one. Where that fails (a full disk, an sshd that reads another file) the old key goes on working and the relay tries again every hour. A server that is switched off gets the new key when it is back: the relay keeps the old one for that, for 30 days at most. The page names the servers that still wait. After those days, or once you press **Delete the old key now**, such a server wants its password once, or the new key by hand. Both delete the old key on the relay, not on a server that is away: if somebody else may have it, take it out of `~/.ssh/authorized_keys` there. A key you brought yourself is taken off no server.
 - **Remove a server**: its menu, **Remove server**. The relay forgets it. Nothing is stopped or deleted there: tasks go on, and `tmux -L lol ls` shows them. The relay's key stays in `~/.ssh/authorized_keys`, in the line that ends in ` lol`, or in ` lol-relay` if you added it by hand; or it is your own key, if you brought one. Take it out there if nothing else needs it.
 - **Leave a relay**: Settings, **Leave relay**. It deletes your servers, providers and key there, and takes the key off your servers. One that is away or does not answer may keep it: the page names it with its address, and shows the key whose line to take out of `~/.ssh/authorized_keys` there. It also names one the relay never got into, as you may have put the key there yourself. If the connection is lost while you leave, the relay may show as *refused* afterwards: then all of yours is deleted there. **Leave relay** once more takes it off the list, and you look on your servers yourself for a line that ends in ` lol-relay` or ` lol`.
+- **You lost a phone or a laptop**: on any other device Settings, **Account**, **Sign out other devices**. It ends every sign-in but the one you press it in, and the messages to those devices. A page that is still open on the lost one keeps your servers for about an hour.
 - **Delete your account**: Settings, **Delete account**. The site forgets you. Your relay and your servers stay as they are.
 - **Remove the relay**: `curl -fsSL https://lol.developerz.ai/relay.sh | sh -s -- --uninstall`, and `docker volume rm lol-relay` for its data, your keys with it. What runs on your servers goes on.
 

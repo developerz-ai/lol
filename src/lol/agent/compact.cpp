@@ -821,6 +821,13 @@ std::string Pins::render() const {
             out += std::format("Its status.yml now:\n{}\n", plan_status);
         }
     }
+    if (!checks.empty()) {
+        out += "The run's checks, as lol saw them end (a green one is no proof of what changed "
+               "after it):\n";
+        for (const auto& line : checks) {
+            out += std::format("- {}\n", line);
+        }
+    }
     if (!done.empty()) {
         out += "What is done (git diff since the run started):\n" + done;
     }
@@ -1152,6 +1159,9 @@ boost::asio::awaitable<void> RunProgress::fill(Pins& pins) {
     }
     if (sources_.ledger != nullptr) {
         pins.ledger = sources_.ledger->lines();
+    }
+    if (sources_.checks) {
+        pins.checks = co_await sources_.checks();
     }
 }
 

@@ -9,7 +9,7 @@ import {
 import { mapBounded } from '@ultimat3/core';
 import { MEMBER } from '../../shared/roles';
 import { personOf } from './github';
-import { deletePerson, deleteUser, idleSessions, savePerson } from './repo';
+import { deletePerson, idleSessions, savePerson } from './repo';
 import { IDLE_MS } from './settings';
 
 /** Everybody GitHub knows may come in. Their own rows are their own tenant. */
@@ -41,6 +41,5 @@ export interface Account {
 /** Everything this hub knows of a person. Sessions first: with them go the push subscriptions. */
 export async function deleteAccount(auth: Auth, { userId, personId }: Account): Promise<void> {
   await revokeUserSessions(auth, userId, 'the account was deleted');
-  await deletePerson(personId);
-  await deleteUser(userId);
+  await deletePerson(userId, personId);
 }

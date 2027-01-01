@@ -37,3 +37,4 @@ One record per one-way door: what was decided, why, and what follows. A new argu
 | [031](031-openrouter-sort.md) | OpenRouter: `sort = "price"` by default, `throughput`, `latency` or `balanced` in `config.toml`, `cheapest` and `fastest` in words |
 | [032](032-updates-itself.md) | lol updates itself: the REPL's daily check installs the new release through `lol update`, within the major version; the next start has it |
 | [033](033-files-beside-the-work.md) | lol on the web has two sidebars, the right one with the repository of what is in front; the page itself compares files with the last commit; files are made, moved and deleted there; one theme, dark |
+| [034](034-who-can-release.md) | the signing key is readable by a `v*` tag's signing job alone; lol trusts a spare key too; rulesets hold `main`, `v1` and the tags; a release is immutable |

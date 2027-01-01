@@ -70,8 +70,103 @@ bool one_of(std::string_view w, std::initializer_list<std::string_view> set) {
     return std::ranges::find(set, w) != set.end();
 }
 
+bool is_shell(std::string_view name) {
+    return one_of(name, {"sh", "bash", "dash", "zsh"});
+}
+
+// What runs a program that it is handed as a file.
+bool interprets(std::string_view name) {
+    return is_shell(name) || name.starts_with("python") ||
+           one_of(name, {"node", "ruby", "php", "perl", "tsx", "ts-node"});
+}
+
+// The options of an interpreter that matter to where its program stands. Letters may stand together
+// (`bash -euo pipefail`, `python3 -Bm pytest`); every other one is a switch.
+struct Options {
+    std::string_view own{};    // brings the program itself (`perl -pe '…'`), or runs none
+    std::string_view value{};  // the next word is its value, where none is attached
+    std::string_view rest{};   // all behind it in the word is its value
+    std::string_view script{}; // the next word is the program (`python3 -m pytest`)
+    std::vector<std::string_view> own_words{};
+    std::vector<std::string_view> value_words{};
+};
+
+const Options& options_of(std::string_view interpreter) {
+    static const Options kShell{
+        .own = "cns", .value = "oO", .value_words = {"--rcfile", "--init-file"}};
+    static const Options kPython{
+        .own = "c", .value = "WX", .script = "m", .value_words = {"--check-hash-based-pycs"}};
+    static const Options kRuby{.own = "ec", .value = "IrCE", .rest = "WTFKxi"};
+    static const Options kPerl{.own = "eEc", .value = "I", .rest = "MmCiFxVD"};
+    static const Options kPhp{.own = "rBRESlim", .value = "cdzgt", .script = "f"};
+    static const Options kNode{.own = "epc",
+                               .value = "rCPO",
+                               .own_words = {"--eval", "--print", "--check", "--test"},
+                               .value_words = {"--require",
+                                               "--import",
+                                               "--loader",
+                                               "--experimental-loader",
+                                               "--conditions",
+                                               "--env-file",
+                                               "--tsconfig",
+                                               "--project"}};
+    static const Options kCoverage{.script = "m",
+                                   .value_words = {"--source",
+                                                   "--rcfile",
+                                                   "--omit",
+                                                   "--include",
+                                                   "--concurrency",
+                                                   "--context",
+                                                   "--data-file"}};
+    return is_shell(interpreter)               ? kShell
+           : interpreter.starts_with("python") ? kPython
+           : interpreter == "ruby"             ? kRuby
+           : interpreter == "perl"             ? kPerl
+           : interpreter == "php"              ? kPhp
+           : interpreter == "run"              ? kCoverage // of `coverage run`
+                                               : kNode;
+}
+
+// Where the program stands that the interpreter `w[at]` runs: `tests/run.py` of `python3 -W error
+// tests/run.py`, `pytest` of `python3 -m pytest`. `at` itself when it runs no file.
+std::size_t script_index(const Words& w, std::size_t at) {
+    const auto& known = options_of(base_of(w[at]));
+    const auto or_none = [&w, at](std::size_t i) { return i < w.size() ? i : at; };
+    for (auto i = at + 1; i < w.size(); ++i) {
+        const std::string_view word = w[i];
+        if (word == "-" || std::ranges::contains(known.own_words, word.substr(0, word.find('=')))) {
+            return at;
+        }
+        if (word == "--") {
+            return or_none(i + 1);
+        }
+        if (!word.starts_with('-')) {
+            return word.find_first_of("<>") == std::string_view::npos ? i : at;
+        }
+        if (word.starts_with("--")) {
+            i += std::ranges::contains(known.value_words, word) ? 1U : 0U;
+            continue;
+        }
+        for (std::size_t k = 1; k < word.size(); ++k) {
+            const char letter = word[k];
+            const bool last = k + 1 == word.size();
+            if (known.own.contains(letter)) {
+                return at;
+            }
+            if (known.script.contains(letter)) {
+                return last ? or_none(i + 1) : at;
+            }
+            if (known.value.contains(letter) || known.rest.contains(letter)) {
+                i += last && known.value.contains(letter) ? 1U : 0U;
+                break;
+            }
+        }
+    }
+    return at;
+}
+
 // Past the launchers in front of the program that runs: `timeout 5m`, `nice -n 5`,
-// `heavy --label x`, `npx`, `uv run`, `bundle exec`, `python -m` and the like.
+// `heavy --label x`, `npx`, `uv run`, `bundle exec`, `python -m`, `ruby -Itest` and the like.
 std::size_t program_index(const Words& w) {
     std::size_t i = 0;
     while (i < w.size()) {
@@ -111,10 +206,17 @@ std::size_t program_index(const Words& w) {
         }
         if (i + 1 < w.size() &&
             ((one_of(b, {"uv", "poetry", "pipenv", "pdm", "hatch", "rye"}) && w[i + 1] == "run") ||
-             (b == "bundle" && w[i + 1] == "exec") ||
-             (b.starts_with("python") && w[i + 1] == "-m"))) {
+             (b == "bundle" && w[i + 1] == "exec"))) {
             i += 2;
             continue;
+        }
+        const bool coverage = b == "coverage" && i + 1 < w.size() && w[i + 1] == "run";
+        if (coverage || interprets(b)) {
+            const auto from = i + (coverage ? 1 : 0);
+            if (const auto script = script_index(w, from); script != from) {
+                i = script;
+                continue;
+            }
         }
         break;
     }
@@ -131,11 +233,52 @@ std::string_view operand(const Words& w, std::size_t from) {
     return {};
 }
 
+// Where the words behind that one begin.
+std::size_t past_operand(const Words& w, std::size_t from) {
+    while (from < w.size() && w[from].starts_with('-')) {
+        ++from;
+    }
+    return std::min(from + 1, w.size());
+}
+
 // A program or script named for a suite: bin/check, run_tests.sh, build.sh, `npm run typecheck`.
 bool suite_name(std::string_view name) {
     static const boost::regex kWord(
-        R"((^|[-_./:])(test|tests|spec|check|verify|build|typecheck|tsc)([-_./:]|$))");
+        R"((^|[-_./:])(test|tests|runtests?|spec|check|verify|build|typecheck|tsc)([-_./:]|$))");
     return boost::regex_search(name.begin(), name.end(), kWord);
+}
+
+// What `path` is as a program of the repository's: `./manage.py`, `bin/dev`, `setup.py`.
+bool is_script(std::string_view path) {
+    return path.contains('/') ||
+           std::ranges::any_of(
+               std::to_array<std::string_view>({".py", ".rb", ".js", ".ts", ".php", ".pl", ".sh"}),
+               [path](std::string_view ending) { return path.ends_with(ending); });
+}
+
+// `name` without what stands behind its last dot.
+std::string_view stem_of(std::string_view name) {
+    return name.substr(0, name.rfind('.'));
+}
+
+// A file with tests in it, run by itself: `test_api.py`, `user_test.rb`, `login.spec.ts`. Not
+// `run_tests.py`, and no shell script: these run what others hold.
+bool is_test_file(std::string_view name) {
+    const auto stem = stem_of(name);
+    return stem != name && !name.ends_with(".sh") &&
+           (stem.starts_with("test_") ||
+            std::ranges::any_of(std::to_array<std::string_view>(
+                                    {"_test", "-test", ".test", "_spec", "-spec", ".spec"}),
+                                [stem](std::string_view end) { return stem.ends_with(end); }));
+}
+
+// What runs the whole of a folder of tests: `tests/run.py`, `test/all.rb`.
+bool runs_folder(std::string_view path) {
+    const auto slash = path.rfind('/');
+    return slash != std::string_view::npos &&
+           one_of(stem_of(path.substr(slash + 1)),
+                  {"run", "run_all", "all", "main", "runner", "index", "suite"}) &&
+           one_of(base_of(path.substr(0, slash)), {"test", "tests", "spec"});
 }
 
 bool names_tests(std::string_view name) {
@@ -221,6 +364,33 @@ bool only_answers(const Words& w) {
     return p < w.size() && only_answers(base_of(w[p]), std::span{w}.subspan(p + 1));
 }
 
+// A program that runs what it is told by name: `just test`, `rails test`, `./manage.py test`.
+Weight task_run(const Words& w, std::size_t p) {
+    const auto prog = base_of(w[p]);
+    auto name = operand(w, p + 1);
+    auto args = past_operand(w, p + 1);
+    if (!one_of(prog, {"just",  "task",  "rake",  "rails",  "artisan", "composer", "lein",
+                       "stack", "cabal", "dune",  "meson",  "ant",     "scons",    "invoke",
+                       "inv",   "nx",    "turbo", "moon",   "pants",   "rebar3",   "gleam",
+                       "gulp",  "grunt", "mage",  "crystal"})) {
+        // Of a script only the bare word: `./deploy.sh build-7` names what it deploys.
+        const bool asked =
+            is_script(w[p]) && one_of(name, {"test", "tests", "spec", "check", "verify", "build"});
+        return !asked ? Weight::light : names_tests(name) ? test_run(w, args) : Weight::heavy;
+    }
+    if (prog == "rake" && p + 1 == w.size()) {
+        return Weight::heavy; // its default task: the tests
+    }
+    if (one_of(name, {"run", "run-script", "run-many", "affected"})) {
+        name = operand(w, args);
+        args = past_operand(w, args);
+    }
+    if (!suite_name(name)) {
+        return name == "compile" ? Weight::heavy : Weight::light;
+    }
+    return names_tests(name) ? test_run(w, args) : Weight::heavy;
+}
+
 Weight weigh_one(const Words& w) {
     const auto p = program_index(w);
     if (p >= w.size()) {
@@ -250,10 +420,7 @@ Weight weigh_one(const Words& w) {
     }
     const auto sub = operand(w, p + 1);
     // Behind it: a launcher in front may have the same word (`uv run vitest run`).
-    const auto past_sub =
-        static_cast<std::size_t>(
-            std::find(w.begin() + static_cast<std::ptrdiff_t>(p) + 1, w.end(), sub) - w.begin()) +
-        1;
+    const auto past_sub = past_operand(w, p + 1);
     if (one_of(prog, {"playwright", "cypress", "vitest"})) {
         const bool runs = one_of(sub, {"test", "run"});
         if (!runs && prog != "vitest") {
@@ -261,9 +428,33 @@ Weight weigh_one(const Words& w) {
         }
         return test_run(w, runs ? past_sub : p + 1);
     }
-    if (one_of(
-            prog,
-            {"pytest", "py.test", "jest", "mocha", "rspec", "phpunit", "ava", "karma", "ctest"})) {
+    if (prog == "node") { // `node --test`; of `node a.js` the program is `a.js`
+        const auto tests = std::ranges::find(w, "--test");
+        return tests == w.end() ? Weight::light
+                                : test_run(w, static_cast<std::size_t>(tests - w.begin()) + 1);
+    }
+    if (prog == "unittest" && sub == "discover") {
+        return Weight::heavy;
+    }
+    if (one_of(prog,
+               {"pytest",
+                "py.test",
+                "unittest",
+                "nose2",
+                "nosetests",
+                "jest",
+                "mocha",
+                "ava",
+                "karma",
+                "rspec",
+                "pest",
+                "phpunit",
+                "bats",
+                "behave",
+                "cucumber",
+                "gotestsum",
+                "prove",
+                "ctest"})) {
         return test_run(w, p + 1);
     }
     if (one_of(prog,
@@ -291,8 +482,9 @@ Weight weigh_one(const Words& w) {
         if (sub == "test") {
             return test_run(w, past_sub);
         }
-        return one_of(sub, {"build", "check", "bench", "clippy", "vet", "compile"}) ? Weight::heavy
-                                                                                    : Weight::light;
+        return one_of(sub, {"build", "check", "bench", "clippy", "vet", "compile", "nextest"})
+                   ? Weight::heavy
+                   : Weight::light;
     }
     if (one_of(prog, {"npm", "pnpm", "yarn", "bun"})) {
         if (sub == "test" || sub == "t") {
@@ -302,10 +494,16 @@ Weight weigh_one(const Words& w) {
         const auto script = sub == "run" ? operand(w, past_sub) : sub;
         return suite_name(script) ? Weight::heavy : Weight::light;
     }
+    if (is_test_file(prog)) {
+        return Weight::small;
+    }
     if (suite_name(prog)) {
         return names_tests(prog) ? test_run(w, p + 1) : Weight::heavy;
     }
-    return Weight::light;
+    if (runs_folder(w[p])) {
+        return Weight::heavy;
+    }
+    return task_run(w, p);
 }
 
 } // namespace
@@ -608,7 +806,7 @@ stand_in_line(HeavyGate& gate, Weight weight, std::string line, const Ctx& ctx) 
     // Here, and by no destructor: one runs for a frame that lol's end throws away, too, and whoever
     // was told is gone by then.
     if (*told) {
-        tell(ctx.agent.name, line, {}, false);
+        tell(ctx.agent.name, line, {.gave_up = !got || !*got}, false);
     }
     if (failed) {
         std::rethrow_exception(failed);
@@ -781,6 +979,13 @@ asio::awaitable<ToolResult> run_bash(const Args& args, Ctx& ctx, std::int64_t st
         // its steps had run.
         co_return fail(why + not_known + "\nNothing of this call ran.");
     }
+    // Before anything is done for it: one past the cap ran for a second, and was ended in the
+    // middle of it. Only a look here: what waits in the heavy queue takes no place from others.
+    if (background) {
+        if (const auto free = svc.tasks.reserve(); !free) {
+            co_return fail(free.error());
+        }
+    }
     // A loss of the user's files that may happen: a copy first, named in the result.
     std::string kept;
     if (const auto* a = std::get_if<guards::Allow>(&verdict)) {
@@ -878,6 +1083,17 @@ asio::awaitable<ToolResult> run_bash(const Args& args, Ctx& ctx, std::int64_t st
         lease = std::move(**got);
     }
     argv.push_back(std::move(run));
+    std::optional<TaskTable::Place> place;
+    // What an external `heavy` lets go runs already: as many as it has slots can pass the cap.
+    if (background && !behind) { // one behind an external `heavy` counts once it has begun
+        auto reserved = svc.tasks.reserve();
+        if (!reserved) {
+            auto full = fail(std::move(reserved.error()));
+            full.waited = waited_in_queue;
+            co_return full;
+        }
+        place.emplace(std::move(*reserved));
+    }
 
     // A background command is a server or a watcher: quiet is fine unless the call says otherwise.
     auto silence = background ? milliseconds(0) : svc.bash.default_silence;
@@ -925,8 +1141,9 @@ asio::awaitable<ToolResult> run_bash(const Args& args, Ctx& ctx, std::int64_t st
             // Copies: it may wait on in the background when this call has returned.
             spec.on_queue = [tell = svc.on_heavy_wait,
                              agent = ctx.agent.name,
-                             line = name_of(config::scrubbed(command, known))](bool waits) {
-                tell(agent, line, {}, waits);
+                             line = name_of(config::scrubbed(command, known))](bool waits,
+                                                                               bool gave_up) {
+                tell(agent, line, {.gave_up = gave_up}, waits);
             };
         }
     }
@@ -967,7 +1184,9 @@ asio::awaitable<ToolResult> run_bash(const Args& args, Ctx& ctx, std::int64_t st
         if (start.settled) { // died at once: bad flag, port in use
             co_return with_kept(ended(finished(**job, ctx)));
         }
-        if (auto adopted = svc.tasks.adopt(id, *job, description, ctx.agent.reminders); !adopted) {
+        if (auto adopted =
+                svc.tasks.adopt(id, *job, description, ctx.agent.reminders, std::move(place));
+            !adopted) {
             co_return fail(adopted.error());
         }
         owner.release();
@@ -1006,9 +1225,7 @@ asio::awaitable<ToolResult> run_bash(const Args& args, Ctx& ctx, std::int64_t st
         co_return with_kept(ended(std::move(r)));
     }
     const auto bg = svc.tasks.next_id();
-    if (auto adopted =
-            svc.tasks.adopt(bg, *job, description, ctx.agent.reminders, TaskTable::Origin::moved);
-        !adopted) {
+    if (auto adopted = svc.tasks.adopt(bg, *job, description, ctx.agent.reminders); !adopted) {
         co_return fail(adopted.error()); // the lease kills it: nothing runs unowned
     }
     owner.release();

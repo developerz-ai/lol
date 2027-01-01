@@ -3,6 +3,7 @@
 #include "lol/agent/files.hpp"
 #include "lol/agent/frontmatter.hpp"
 #include "lol/prompt/render.hpp"
+#include "lol/tools/fs.hpp"
 
 #include <algorithm>
 #include <array>
@@ -68,6 +69,10 @@ file_block(const fs::path& root, std::string_view rel, std::size_t& budget, bool
             break;
         }
         return std::unexpected(head.error().message);
+    }
+    if (tools::looks_binary(head->text)) { // as text it is only dear: `read` shows a picture
+        return std::format(
+            "[@{} is a binary file of {} bytes, not included: `read` opens it]", rel, head->size);
     }
     budget -= head->text.size();
     std::string note;
@@ -636,12 +641,16 @@ prepare(const Invocation& inv,
         p.goal = inv.args;
         co_return p;
     case K::goal:
-        if (inv.args.empty()) {
-            co_return std::unexpected("nothing to do: type a goal");
-        }
-        [[fallthrough]];
     case K::feature:
     case K::planx:
+        if (inv.args.empty()) { // the plan the session wrote is `args` by now
+            co_return std::unexpected(std::format("nothing to do: type a goal{}",
+                                                  inv.kind == K::feature
+                                                      ? " (alone it builds the plan this session "
+                                                        "wrote, and this session wrote no plan)"
+                                                      : ""));
+        }
+        [[fallthrough]];
     case K::init: {
         p.goal = inv.args.empty() ? std::string("/") + inv.name : inv.args;
         p.run = true;

@@ -9,12 +9,14 @@ import { signInPolicy } from './app/auth/sign-in-policy';
 import { authRoutes } from './app/auth/wiring';
 import { jwksRoute } from './app/keys/routes';
 import { notifyRoute } from './app/push/notify';
+import { deviceStore } from './app/push/repo';
 import { frontDoor } from './app/pwa/front-door';
 import { joinRoute, relayScriptRoute } from './app/relays/routes';
 import { captchaKeys } from './shared/captcha';
 
 export const runtime = {
   storage: postgresDisk(),
+  pushSubscriptionStore: deviceStore(),
   middleware: [
     ...(captchaKeys() === undefined ? [] : [signInPolicy]),
     frontDoor(() => appAuth().sessions.policy.cookieName),

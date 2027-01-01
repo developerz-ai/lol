@@ -2,7 +2,7 @@
 // is here, so that its head, its report and its keys do the same.
 import type { JSX } from '@solidjs/web';
 import { iconX } from '@ultimat3/ui/icons/x';
-import type { Session } from '@web/protocol';
+import type { Session, SessionState } from '@web/protocol';
 import { createMemo, createSignal, onCleanup, onSettled, Show } from 'solid-js';
 import { AboutButton } from '../aside/about-button';
 import { Beside, useIsBeside } from '../aside/beside';
@@ -13,7 +13,7 @@ import { IconButton, LinkButton } from '../parts/button';
 import { Empty } from '../parts/empty';
 import { PageHeader } from '../parts/header';
 import { Menu, type MenuItem } from '../parts/menu';
-import { SessionStateView } from '../parts/session-state';
+import { SessionStateView, stateWord } from '../parts/session-state';
 import { Confirm } from '../parts/sheet';
 import { isRunning } from '../parts/state';
 import { useT } from '../parts/text';
@@ -53,6 +53,23 @@ const Facts = (props: { readonly session: Session }): JSX.Element => {
       <SessionStateView inline session={props.session} />
       <span class={styles.words}>{words()}</span>
     </span>
+  );
+};
+
+const NEEDS: ReadonlySet<SessionState> = new Set(['asking', 'blocked', 'done']);
+
+/**
+ * That it needs somebody, for who does not see it. What lol writes is a log and is read by who wants
+ * to: read out as it comes, nothing else could be heard.
+ */
+const Said = (props: { readonly session: Session }): JSX.Element => {
+  const t = useT();
+  return (
+    <p class={styles.said} role="status">
+      {NEEDS.has(props.session.state)
+        ? t('session.said', { name: props.session.name, state: stateWord(t, props.session) })
+        : ''}
+    </p>
   );
 };
 
@@ -187,6 +204,7 @@ export function SessionPage(props: SessionPageProps): JSX.Element {
                     </>
                   }
                 />
+                <Said session={one()} />
                 <Beside
                   front={shell() ?? last()}
                   title={t('session.rail.label')}

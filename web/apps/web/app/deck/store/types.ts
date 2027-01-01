@@ -91,11 +91,21 @@ export interface TermHandle {
   close(): void;
 }
 
+export interface Sending {
+  /** Bytes that arrived. */
+  readonly onProgress?: ((sent: number) => void) | undefined;
+  readonly signal?: AbortSignal | undefined;
+}
+
 export interface Deck {
   /** `undefined` until the hub or the browser's own copy said it. */
   me(): Me | undefined;
   /** The hub answered on this visit, or could not be reached: `relays()` is as true as it gets. */
   ready(): boolean;
+  /** Why it did not, as long as it has not on this visit. */
+  hubWhy(): Problem | undefined;
+  /** Asks it now, not at the next pause's end. */
+  askHub(): Promise<void>;
 
   relays(): readonly RelayLink[];
   /** The relay of a `DeckId`, or by its own id. */
@@ -165,14 +175,18 @@ export interface Deck {
    * Puts a file on the session's box; answers the path to name it by. One that was given up
    * rejects with the code `cancelled`.
    */
-  upload(
-    session: DeckId,
+  upload(session: DeckId, file: File, options?: Sending): Promise<string>;
+  /**
+   * Puts a file of this device at a path of a server, with the folders on the way; answers where it
+   * was written. Rejects with `exists` when something has that name. With `seen`, the stamp that
+   * `files.bytes` gave for the file there, it takes the place of that one, and rejects with `changed`
+   * once it is another.
+   */
+  put(
+    box: DeckId,
+    path: string,
     file: File,
-    options?: {
-      /** Bytes that arrived. */
-      readonly onProgress?: ((sent: number) => void) | undefined;
-      readonly signal?: AbortSignal | undefined;
-    },
+    options?: Sending & { readonly seen?: string | undefined },
   ): Promise<string>;
 
   /** Ticks every second while the page is visible: ages and countdowns read it. */

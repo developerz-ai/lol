@@ -137,8 +137,9 @@ test.each(calls)('%s reaches nothing of another member', async (call, attack) =>
 
   // And what happens on Ann's box is told to Ann alone.
   host.tell(1, 'asking');
-  host.events.box(host.box());
+  host.events.box({ ...host.box(), country: 'DE' });
   await ann.until(() => ann.pushes.length === 2);
+  expect(JSON.stringify(ann.pushes)).toContain('"country":"DE"');
   expect(JSON.stringify(mallory.pushes)).not.toContain(added.id);
 });
 
@@ -231,4 +232,47 @@ test('a file for a session of somebody else is refused, and so is a part of thei
   expect((await send(1, `size=4&at=2&id=${first.body.id}`)).body.path).toBe('up/a');
   expect((await send(3, 'size=4&at=0')).status).toBe(403);
   expect(world.ssh.at(id).calls.at(-1)).toBe(`upload "${session}" "a" 4 4`);
+});
+
+test('nor does a file go to a folder of somebody else’s server', async () => {
+  await using world = await makeWorld();
+  allowHost(world.url);
+  const ann = await world.page(1);
+  await world.page(2);
+  const { id } = await ann.ask('box.add', { host: '203.0.113.7', port: 22, user: 'root' });
+  const send = async (user: number, path: string, query: string) => {
+    const where = `box=${id}&path=${encodeURIComponent(path)}`;
+    const response = await fetch(`http://${world.url}/upload?${where}&size=4&${query}`, {
+      method: 'POST',
+      headers: {
+        origin: 'https://lol.example.com',
+        authorization: `Bearer ${await world.token(user)}`,
+      },
+      body: 'ab',
+    });
+    return response.json();
+  };
+  const before = world.ssh.at(id).calls.length;
+  expect((await send(2, '/w/a b', 'at=0')).error.code).toBe('not_found');
+  const first = await send(1, '/w/a b', 'at=0');
+  expect(first).toMatchObject({ at: 2, path: null });
+  expect((await send(2, '/w/a b', `at=2&id=${first.id}`)).error.code).toBe('not_found');
+  // The same file to the end: another path is another one.
+  expect((await send(1, '/w/c', `at=2&id=${first.id}`)).error.code).toBe('not_found');
+  expect((await send(1, '/w/a b', `at=2&id=${first.id}`)).path).toBe('/w/a b');
+  // It takes the place of a file only when it says so, and says of which.
+  for (const [at, more] of [
+    ['/w/c', 'over=1&seen=1-2-3'],
+    ['/w/d', 'over=0&seen=1-2-3'],
+    ['/w/e', 'seen=1-2-3'],
+  ] as const) {
+    const begun = await send(1, at, `at=0&${more}`);
+    expect((await send(1, at, `at=2&${more}&id=${begun.id}`)).path).toBe(at);
+  }
+  expect(world.ssh.at(id).calls.slice(before)).toEqual([
+    'files.put "/w/a b" 4 4',
+    'files.put "/w/c" 4 4 "1-2-3"',
+    'files.put "/w/d" 4 4',
+    'files.put "/w/e" 4 4',
+  ]);
 });

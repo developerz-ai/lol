@@ -1,18 +1,24 @@
 #include "lol/store/db.hpp"
 
 #include "lol/config/private_dir.hpp"
+#include "lol/os/fd.hpp"
 #include "lol/store/schema.hpp"
 #include "lol/store/sql.hpp"
 
+#include <fcntl.h>
 #include <sqlite3.h>
+#include <unistd.h>
 
 #include <SQLiteCpp/Transaction.h>
 
 #include <algorithm>
+#include <array>
+#include <cerrno>
 #include <chrono>
 #include <format>
 #include <functional>
 #include <string>
+#include <system_error>
 #include <thread>
 #include <unordered_map>
 #include <utility>
@@ -46,8 +52,46 @@ std::string quoted(const fs::path& path) {
     return out + "'";
 }
 
+// Asks the system what SQLite does not say: "unable to open database file" and "disk I/O error"
+// stand for any reason, and a file system without locks for another lol at work. In a file beside
+// `path`, never in it: to close that one would drop the locks that this process has on it. 0: all
+// of it works now.
+detail::Refused refused_beside(const fs::path& path) {
+    for (const auto* part : {"", "-wal", "-shm"}) {
+        if (::access((path.string() + part).c_str(), R_OK | W_OK) != 0 && errno != ENOENT) {
+            return {.error = errno};
+        }
+    }
+    std::string name = path.string() + ".probe-XXXXXX";
+    const os::Fd file{::mkostemp(name.data(), O_CLOEXEC)};
+    if (!file) {
+        return {.error = errno};
+    }
+    (void)::unlink(name.c_str());
+    constexpr std::array<char, std::size_t{64} * 1024> kAsMuch{}; // more than an empty lol.db takes
+    for (std::size_t written = 0; written < kAsMuch.size();) {
+        const auto n = ::write(file.get(), &kAsMuch.at(written), kAsMuch.size() - written);
+        if (n <= 0) {
+            return {.error = n < 0 ? errno : ENOSPC};
+        }
+        written += static_cast<std::size_t>(n);
+    }
+    struct flock lock{};
+    lock.l_type = F_WRLCK;
+    lock.l_whence = SEEK_SET;
+    if (::fcntl(file.get(), F_SETLK, &lock) != 0) {
+        return {.error = errno, .locks = true};
+    }
+    return {};
+}
+
 // An error of opening `path`: the message names the file, the fix is for that file.
 Error about(const fs::path& path, Error error) {
+    if (error.code == Code::sqlite || error.code == Code::busy) {
+        if (const auto refused = refused_beside(path); refused.error != 0) {
+            return detail::cannot_open(path, refused);
+        }
+    }
     if (!error.message.contains(path.string())) {
         error.message = std::format("{}: {}", path.string(), error.message);
     }
@@ -66,6 +110,47 @@ Error about(const fs::path& path, Error error) {
 } // namespace
 
 namespace detail {
+
+Error cannot_open(const fs::path& path, Refused refused) {
+    const auto why = std::error_code(refused.error, std::generic_category()).message();
+    const auto dir = quoted(path.parent_path());
+    if (refused.locks) {
+        return Error{.code = Code::io,
+                     .message = std::format("{} cannot be used: its file system has no file locks, "
+                                            "and two lols would damage it ({})",
+                                            path.string(),
+                                            why),
+                     .fix = std::format("keep it on a local disk: mv {0} /a/local/disk/lol && "
+                                        "ln -s /a/local/disk/lol {0}",
+                                        dir)};
+    }
+    Error out{.code = Code::io,
+              .message = std::format("{} cannot be written: {}", path.string(), why),
+              .fix = {}};
+    switch (refused.error) {
+    case ENOSPC:
+    case EDQUOT:
+        out.code = Code::full;
+        out.fix = full_fix(dir);
+        break;
+    case EMFILE:
+    case ENFILE:
+        out.fix = "raise the limit of open files: ulimit -n 4096";
+        break;
+    case EACCES:
+    case EPERM:
+        out.fix = std::format("sudo chown -R \"$(id -u)\" {0} && chmod -R u+rwX {0}", dir);
+        break;
+    case EROFS:
+        out.fix = std::format("HOME must be a directory you can write: export HOME=/path/to/one "
+                              "(now: {})",
+                              path.parent_path().parent_path().string());
+        break;
+    default:
+        break;
+    }
+    return out;
+}
 
 Error from_sqlite(const SQLite::Exception& e) {
     switch (e.getErrorCode()) {

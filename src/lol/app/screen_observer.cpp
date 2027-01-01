@@ -17,6 +17,7 @@
 #include <cstdint>
 #include <format>
 #include <iterator>
+#include <ranges>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -272,6 +273,17 @@ void ScreenObserver::end_run(std::string_view report) {
     ended_ = true;
 }
 
+void ScreenObserver::say(std::string_view line) {
+    const std::scoped_lock lock(mutex_);
+    print_all({in_rows(line)});
+    told(line);
+}
+
+void ScreenObserver::show(std::string_view line) {
+    const std::scoped_lock lock(mutex_);
+    print_all({in_rows(line)});
+}
+
 void ScreenObserver::show_all(const std::vector<std::string>& lines) {
     const std::scoped_lock lock(mutex_);
     print_all(lines);
@@ -307,8 +319,21 @@ void ScreenObserver::flush_text() {
 }
 
 void ScreenObserver::say_line(std::string_view line) {
+    print({in_rows(line)});
+}
+
+std::string ScreenObserver::in_rows(std::string_view text) const {
     const auto cols = screen_.size().cols;
-    print({ui::text::soft_rows(ui::text::wrap_line(line, cols - std::min(cols, 1UZ), 4), cols)});
+    std::string out;
+    for (const auto part : std::views::split(text, '\n')) {
+        const std::string_view line{part};
+        out += (line.data() == text.data() ? "" : "\n") +
+               (ui::text::width(line) < cols
+                    ? std::string{line}
+                    : ui::text::soft_rows(ui::text::wrap_line(line, cols - std::min(cols, 1UZ), 4),
+                                          cols));
+    }
+    return out;
 }
 
 void ScreenObserver::say_row(const std::string& head, std::string_view rest) {

@@ -20,10 +20,13 @@ FROM oven/bun:1.5-alpine@sha256:7e147893b5d516a55e86dddb9e2613c9ff255533f43d88ae
 WORKDIR /app
 COPY --from=manifests /app ./
 COPY bun.lock ./
+COPY docker/notices.ts docker/
 # The relay is an image of its own: only its installer is in here.
-# pdf.js brings a canvas of 35 MB for Node; here it only ever runs in a browser.
+# pdf.js brings a canvas of 35 MB for Node; here it only ever runs in a browser. Bun's cache has it
+# once more, with every other package: 68 MB that no build reads again.
 RUN bun install --frozen-lockfile --production --filter '!@web/relay' \
- && rm -rf node_modules/.bun/@napi-rs+canvas*
+ && rm -rf node_modules/.bun/@napi-rs+canvas* ~/.bun/install/cache \
+ && bun docker/notices.ts node_modules > /THIRD-PARTY-NOTICES
 COPY . .
 
 # Every script and stylesheet the pages use, made once here and not at each start. It has to run

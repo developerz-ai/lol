@@ -102,6 +102,37 @@ void ran(RunFacts& facts,
 
 } // namespace
 
+TEST_CASE("run facts: a check stopped while it waited for a slot never ran, and that is said",
+          "[app]") {
+    using namespace std::chrono_literals;
+    using Names = std::vector<std::string>;
+    app::test::FactsRig r;
+    (void)r.start("main", "bash", {{"command", "make test"}});
+    r.now += 3s;
+    r.facts->queued("main", "make test", true);
+    const Names never{"make test (never began: it waited for a heavy slot)"};
+    SECTION("it waits") {
+        CHECK(r.facts->check_rows().unknown == never);
+    }
+    SECTION("the stop takes it out of the queue first") {
+        r.now += 20s;
+        r.facts->queued("main", "make test", true);
+        CHECK(r.facts->check_rows().unknown == never);
+    }
+    SECTION("stopped as soon as it got its slot: it ran") {
+        r.now += 20s;
+        r.facts->queued("main", "make test", false);
+        r.now += 500ms;
+        CHECK(r.facts->check_rows().unknown == Names{"make test (stopped after 0s)"});
+    }
+    SECTION("it got its slot: the time it ran, not the time it waited") {
+        r.now += 20s;
+        r.facts->queued("main", "make test", false);
+        r.now += 47s;
+        CHECK(r.facts->check_rows().unknown == Names{"make test (stopped after 47s)"});
+    }
+}
+
 TEST_CASE("run facts: the run's PRs are in its ledger, with gate, head, merge and review",
           "[app][ledger]") {
     RunFacts facts{"/repo"};

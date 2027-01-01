@@ -35,7 +35,7 @@ const serverOf = (files: Record<string, readonly string[]>) => {
     return { dir, entries, more: false };
   };
   return {
-    box: `r/${count}`,
+    box: `folders/${count}`,
     deck: { call } as unknown as Pick<Deck, 'call'>,
     asked,
     late,

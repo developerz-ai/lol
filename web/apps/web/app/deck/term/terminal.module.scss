@@ -8,10 +8,7 @@
   min-block-size: 0;
   overflow: hidden;
   background: t.role('bg');
-  // A phone's keyboard lies over this much of it, or else the bar one swipes home with. Not both:
-  // the keyboard lies over that bar too.
-  --term-below: max(var(--term-covered, 0rem), #{t.safe-area-inset(block-end)});
-  padding-block-end: var(--term-below);
+  padding-block-end: var(--edge-below);
   // A pull down here scrolls the terminal, and never reloads the page.
   overscroll-behavior: contain;
 }

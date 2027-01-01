@@ -113,6 +113,9 @@ test("a shard's case count comes from Catch2's summary, either form; none is 0",
   expect(casesRun('...\nAll tests passed (1557 assertions in 203 test cases)\n')).toBe(203);
   expect(casesRun('test cases:  203 |  202 passed | 1 failed\n')).toBe(203);
   expect(casesRun('Segmentation fault')).toBe(0);
+  // A process that a test forked, and a signal ended, says how far the run was at that time.
+  const forked = 'SIGTERM\ntest cases:   64 |   63 passed | 1 failed\n';
+  expect(casesRun(`${forked}All tests passed (9 assertions in 109 test cases)\n`)).toBe(109);
 });
 
 describe('runShards', () => {

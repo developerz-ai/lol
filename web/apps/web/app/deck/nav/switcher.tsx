@@ -14,6 +14,9 @@ import {
   Show,
 } from 'solid-js';
 import { IconButton } from '../parts/button';
+import { Flag } from '../parts/flag';
+import { Keys } from '../parts/keys';
+import { comboOf, comboOfSession } from '../parts/keys-of';
 import { SessionStateView } from '../parts/session-state';
 import { goalOf, terminalName } from '../parts/state';
 import { useT } from '../parts/text';
@@ -92,6 +95,7 @@ export function Switcher(props: {
       return online().map((box) => ({
         ...terminalOn(box, boxName(box), ''),
         kind: 'box',
+        country: deck.box(box)?.country,
         more: worksOn(box),
       }));
     }
@@ -113,6 +117,7 @@ export function Switcher(props: {
             name,
             more: also === null || also === name ? '' : also,
             on: boxName(session.box),
+            keys: comboOfSession(deck.sessionIds().indexOf(one)),
             run: () => nav.go(isShell ? placeOfShell(session) : { at: 'session', session: one }),
           },
         ];
@@ -122,13 +127,20 @@ export function Switcher(props: {
           id: box,
           kind: 'box',
           name: boxName(box),
+          country: deck.box(box)?.country,
           more: deck.box(box)?.host ?? '',
           on: t('deck.switch.server'),
           run: () => nav.go({ at: 'box', box }),
         }),
       ),
-      action('new', t('deck.newTask'), () => nav.open(startHere(deck, nav.place()))),
-      action('terminal', t('deck.newTerminal'), () => opener.open()),
+      {
+        ...action('new', t('deck.newTask'), () => nav.open(startHere(deck, nav.place()))),
+        keys: comboOf('newTask'),
+      },
+      {
+        ...action('terminal', t('deck.newTerminal'), () => opener.open()),
+        keys: comboOf('newTerminal'),
+      },
       action('add', t('deck.addServer'), () => nav.open({ name: 'add-box' })),
       action('settings', t('deck.nav.settings'), () => nav.go({ at: 'settings' })),
       ...online().flatMap((box) => [
@@ -234,9 +246,13 @@ export function Switcher(props: {
               onPointerMove={() => setAt(row())}
               onClick={() => target().run()}
             >
-              <span class={styles.name}>{target().name}</span>
+              <span class={styles.name}>
+                <Flag of={target().country} />
+                {target().name}
+              </span>
               <span class={styles.more}>{target().more}</span>
               <span class={styles.on}>{target().on}</span>
+              <Show when={target().keys}>{(combo) => <Keys combo={combo()} />}</Show>
               <Show when={target().kind === 'session' ? deck.session(target().id) : undefined}>
                 {(session) => (
                   <span class={styles.state}>

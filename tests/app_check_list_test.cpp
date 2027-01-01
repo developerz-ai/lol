@@ -918,6 +918,63 @@ TEST_CASE("app checks: a red check is not forgotten for its next run, which the 
     CHECK(after("exit=0 (3 ms)") == Names{"make test (stopped after 2m)"});
 }
 
+TEST_CASE("app checks: what lol does not know as a check is told when it ended the run red",
+          "[app]") {
+    // Failure first: a red `./accept` was nowhere in the report, whatever main said of it.
+    const auto unknown_after = [](const std::vector<std::pair<std::string, std::string>>& lines) {
+        Rig r;
+        for (const auto& [line, result] : lines) {
+            r.end(r.start("bash", {{"command", line}}), result);
+        }
+        r.facts->look({});
+        const auto rows = r.facts->check_rows();
+        CHECK(rows.failed.empty());
+        return rows.unknown;
+    };
+    const std::string red = "exit=3 (3 ms)";
+    const std::string green = "exit=0 (3 ms)";
+    const Names told{"./accept (exit 3), which lol does not know as a check"};
+    CHECK(unknown_after({{"./accept", red}}) == told);
+    CHECK(unknown_after({{"./accept 2>&1", red}, {"git status", green}, {"grep x y", red}}) ==
+          told);
+    CHECK(unknown_after({{"make test", green}, {"./accept", red}}) == told);
+    CHECK(unknown_after({{"cd web && ./gen && hurl api.hurl", red}}) ==
+          Names{"cd web && ./gen && hurl api.hurl (exit 3), which lol does not know as a check"});
+    // A later run of it, another program or a check has the last word.
+    CHECK(unknown_after({{"./accept", red}, {"./accept", green}}).empty());
+    CHECK(unknown_after({{"./accept", red}, {"./other", green}}).empty());
+    CHECK(unknown_after({{"./accept", red}, {"make test", green}}).empty());
+    CHECK(unknown_after({{"./accept; make test", green}}).empty());
+    // What looks, moves or talks is no check, and a program that is not there did not run.
+    for (const auto* line :
+         {"grep -q x a", "git push", "curl -f localhost", "/bin/rm a", "cd no"}) {
+        INFO(line);
+        CHECK(unknown_after({{line, red}}).empty());
+    }
+    CHECK(unknown_after({{"./accept", "exit=127 (3 ms)"}}).empty());
+    CHECK(unknown_after({{"./accept | tee log", green}}).empty());
+    CHECK(unknown_after({{"for i in 1 2; do ./accept; done", red}}).empty());
+
+    // Neither the judge nor a PR's page has it, and a run that goes on remembers it.
+    Rig r;
+    r.end(r.start("bash", {{"command", "./accept"}}), red);
+    CHECK(r.facts->checks().empty());
+    CHECK(r.facts->so_far({}).checks == std::vector<PastCheck>{{.command = "./accept", .exit = 3}});
+}
+
+TEST_CASE("app checks: a compaction pins how they stand, the red ones first", "[app]") {
+    Rig r;
+    r.bash("make build");
+    r.end(r.start("bash", {{"command", "make check"}}), "exit=2 (3 ms)");
+    r.end(r.start("bash", {{"command", "./accept"}}), "exit=3 (3 ms)");
+    r.facts->look({});
+    CHECK(as_pins(r.facts->check_rows()) ==
+          Names{"red: make check (exit 2)",
+                "not known: ./accept (exit 3), which lol does not know as a check",
+                "green: make build"});
+    CHECK(as_pins({}).empty());
+}
+
 TEST_CASE("app checks: a command that is no check is not told when the stop cuts it off", "[app]") {
     Rig r;
     r.start("bash", {{"command", "sleep 100"}});

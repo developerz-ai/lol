@@ -12,9 +12,13 @@ Most errors come with a `fix:` line. Try that first. For the rest, find what lol
 | `another user can replace files in …; nothing was installed` (install.sh) | the installer works only where no other user can swap the file it just checked. If the directory it names is yours (0775 is what umask 002 makes; from v1.5 on that is fine below `$HOME` when the group is yours alone, as on Ubuntu), run the `chmod go-w …` in its `fix:` line and then the installer again: it names one directory at a time, the outermost first; else take another directory: `curl … \| TMPDIR=$HOME sh` |
 | `the downloaded binary does not run on this machine` (install.sh) | the installer runs it from `$TMPDIR`, the system temp dir by default; where that is mounted noexec, run it again with `TMPDIR` set to a directory of yours |
 
+| `your shell still starts …, as it comes before … on PATH` (install.sh) | there are two: remove the older one, the first path it names, or put the directory of the new one in front in your `PATH` |
+| `… is a directory` (install.sh) | something else is called `lol` where the program goes: move it away, or install elsewhere with `LOL_INSTALL_DIR` |
+
 ## The provider
 | lol says | Do this |
 |---|---|
+| `waiting for the key of …: its command in … has 30 s` | the `!command` that gets this key is slow, or waits for you: unlock your password manager. In a shell you see what it says. lol waits for the keys of all providers, as it has to know each one to keep it out of its report, its log and the saved session: take out a provider you no longer use (`lol init`) |
 | `no provider configured` | a script and `lol models` cannot ask for one, as `lol` in a terminal does. The `fix:` line says both ways: `export OPENROUTER_API_KEY=…` (or another provider's key) in the shell, or `lol init` ([which key](start.md#give-it-a-key)) |
 | `no provider answered: … 401 the key was refused` | the key is wrong, expired or revoked. Run the `lol connect <url>` of the `fix:` line: it signs you in again, or asks for a new key. If the key came from a variable, the line names it |
 | `key $WORK_KEY is not set` | export the variable in the shell that starts lol, or let lol keep a key of its own: `lol connect <url> <profile>`, as the `fix:` line has it |
@@ -39,7 +43,10 @@ Most errors come with a `fix:` line. Try that first. For the rest, find what lol
 | `session 1 is live in pid 768` | it is open in another window. Use that one, or start a new session with `lol` |
 | `git is not installed` | lol works, but makes no branches, commits or pull requests: install `git` |
 | `cannot create …/.lol` | lol keeps its state in your home directory, and cannot write there (common in containers): `export HOME=…` to a directory you can write |
-| `database or disk is full` | free some space where `~/.lol` is: `df -h ~/.lol` |
+| `database or disk is full` | free some space where `~/.lol` is: `df -h ~/.lol`. The system's own words for it, `No space left on device`, mean the same |
+| `its file system has no file locks` | `~/.lol` is on a network disk that cannot lock files: keep it on a local one, and link it |
+| `cannot start a thread` | your user or container is at its limit of processes: end some, or raise it (`ulimit -u`, docker's `--pids-limit`) |
+| `this session cannot be saved` | the work goes on, but a `lol -c` would begin at the last saved step. The line says why, mostly a full disk; lol tells you when it works again |
 | `lol.db has schema v8, this lol knows up to v7` | a newer lol has used your `~/.lol`. The `fix:` line says what to do: `lol update`, or, when lol was updated while this window was open, leave it and start lol again. The session in the window goes on until then; only `/clear` and `/resume` are refused, and they name the command that does it in the new lol |
 | `lol.db is damaged` | run the `fix:` line it prints: it moves `lol.db` with its `-wal` and `-shm` into a new `~/.lol/broken-lol.db.*` directory, and lol starts a fresh one. You lose your sessions and the usage history, not your code |
 

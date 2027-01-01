@@ -8,6 +8,10 @@
   scrollbar-width: none;
 }
 
+.list {
+  @include t.visually-hidden;
+}
+
 .cell {
   flex: none;
   display: inline-flex;

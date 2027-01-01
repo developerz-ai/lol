@@ -29,6 +29,9 @@ struct Remote {
 
     // From what `git remote -v` prints.
     [[nodiscard]] static Remote from(std::string_view listing);
+
+    // What the user runs for PRs to work there; empty where no login brings them.
+    [[nodiscard]] std::string login() const;
 };
 
 struct Environment {

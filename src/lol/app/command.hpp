@@ -50,12 +50,12 @@ struct CommandResult {
     bool stopped = false;   // a stop request ended it, within the owner's grace
 };
 
-// Runs argv[0] (PATH lookup) in `cwd` with stdin from /dev/null, the child in its own process
-// group, and waits for it, then kills what it left in that group (a background helper never
+// Runs argv[0] (PATH lookup) in `cwd` with stdin from /dev/null, the child in its own
+// session, and waits for it, then kills what it left in that session (a background helper never
 // outlives the call, nor delays it by holding the output open); stdout and stderr are captured
 // within kOutputCap / kErrorTail. Errors are spawn failures and timeouts only: a non-zero exit is a
 // result, for the caller to judge. `timeout` bounds the whole run, output and exit: past it the
-// group is asked to end (TERM), killed half a second later and reaped, and the run is an error. A
+// session is asked to end (TERM), killed half a second later and reaped, and the run is an error. A
 // stop request ends it the same way, within kStopPoll, when the owner gives no grace.
 using RunCommand = std::function<std::expected<CommandResult, std::string>(
     std::span<const std::string> argv, const std::filesystem::path& cwd)>;
