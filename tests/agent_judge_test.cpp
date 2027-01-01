@@ -737,8 +737,11 @@ TEST_CASE("run: a judge whose verdict cannot be read is told why, and that once"
     run_co(
         [](FakeProvider& m) -> asio::awaitable<void> {
             Judge judge(m, "judge-model", std::string(kJudgePrompt));
-            CHECK_FALSE(co_await judge.judge("goal", {"tests pass"}, Evidence{}));
-            CHECK(co_await judge.judge("another", {"tests pass"}, Evidence{}));
+            // Not inside CHECK: it names its expression twice, and GCC 14 awaits it each time.
+            const auto broken = co_await judge.judge("goal", {"tests pass"}, Evidence{});
+            CHECK_FALSE(broken);
+            const auto another = co_await judge.judge("another", {"tests pass"}, Evidence{});
+            CHECK(another);
         },
         model);
     CHECK(model.requests().back().messages.size() == 1);
