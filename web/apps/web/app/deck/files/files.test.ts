@@ -2,15 +2,17 @@
 import { afterEach, expect, test } from '@ultimat3/testing';
 import { type Driver, describeStage } from '../../../test/stage';
 import { draftOf, hasDrafts, keepDraft } from './drafts';
-import { readText, withEnds } from './line-ends';
+import { readText, writtenAs } from './line-ends';
 
 test('what is shown is saved with the ends its lines had, and one with both is only read', () => {
-  for (const text of ['', 'a', 'a\nb\n', 'a\r\nb\r\n', '\ufeffa\r\n']) {
-    const { text: shown, ends } = readText(text);
+  for (const text of ['', 'a', 'a\nb\n', 'a\r\nb\r\n', '\ufeffa\r\n', '\ufeff']) {
+    const { ends, ...shown } = readText(text);
     if (ends === null) expect.unreachable(`no ends in ${JSON.stringify(text)}`);
-    expect(shown).not.toContain('\r');
-    expect(withEnds(shown, ends)).toBe(text);
+    expect(shown.text).not.toMatch(/[\r\ufeff]/);
+    expect(writtenAs({ ...shown, ends })).toBe(text);
   }
+  // Only the first one is a mark.
+  expect(readText('\ufeff\ufeffa').text).toBe('\ufeffa');
   expect(readText('a\r\nb\n').ends).toBeNull();
   expect(readText('a\rb').ends).toBeNull();
 });
@@ -134,6 +136,21 @@ const files = (it: Driver): void => {
     await it.press('Save');
     await it.until(() => it.text('dialog').includes('Saved'));
     expect(kept).toBe('const b = 2;\n');
+  });
+
+  test('what is typed at the very top comes after the mark the file begins with', async () => {
+    await open();
+    kept = '\ufeffone\r\ntwo\r\n';
+    await change();
+    expect((text() as { value: string } | null)?.value).toBe('one\ntwo\n');
+    await it.type('dialog textarea', 'using x;\none\ntwo\n');
+    await it.press('Save');
+    await it.until(() => it.text('dialog').includes('Saved'));
+    expect(kept).toBe('\ufeffusing x;\r\none\r\ntwo\r\n');
+    // And the next one, which begins with what this one has written.
+    await it.type('dialog textarea', 'one\n');
+    await it.press('Save');
+    await it.until(() => kept === '\ufeffone\r\n');
   });
 
   test('a small change is saved with the ends of its lines, and Ctrl+S does it', async () => {

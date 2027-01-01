@@ -36,6 +36,25 @@ test('too many paths at once, or one without an end, are refused and go nowhere'
   );
 });
 
+test('a part of a text is asked for by a line or as its end, and by nothing else', async () => {
+  await using world = await makeWorld();
+  const page = await world.page();
+  const { id: box } = await page.ask('box.add', { host: '203.0.113.7', port: 22, user: 'root' });
+  const before = world.ssh.at(box).calls.length;
+  await page.ask('files.read', { box, path: '/w/a' });
+  for (const near of [1, 42, 'end'] as const)
+    await page.ask('files.read', { box, path: '/w/a', near });
+  expect(world.ssh.at(box).calls.slice(before)).toEqual([
+    ...['files.read "/w/a"', 'files.read "/w/a" 1', 'files.read "/w/a" 42'],
+    'files.read "/w/a" "end"',
+  ]);
+  for (const near of [0, 1.5, -3, 'begin', '$(id)']) {
+    const refused = await page.refused('files.read', { box, path: '/w/a', near } as never);
+    expect(refused.code).toBe('invalid');
+  }
+  expect(world.ssh.at(box).calls).toHaveLength(before + 4);
+});
+
 test('what is done to a file is done on the server that was named', async () => {
   await using world = await makeWorld();
   const page = await world.page();

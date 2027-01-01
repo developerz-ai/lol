@@ -34,6 +34,8 @@ export const KEYS = {
   previousChange: ['shift+f7'],
   edit: ['e'],
   save: ['mod+s'],
+  fileStart: ['mod+home'],
+  fileEnd: ['mod+end'],
   newFile: ['alt+n'],
   rename: ['f2'],
   delete: ['delete'],

@@ -1,6 +1,7 @@
 import { expect, test } from 'bun:test';
 import { FakeHost } from '../../../test/relay';
 import { keepDraft } from '../files/drafts';
+import { sayOn } from '../session/on-way';
 import { relayError } from '../store/error';
 import { upload } from '../store/upload';
 import { ASK_EVERY_MS, JUST_CAME_MS, nothingOpen, staysNewest, UNSEEN_MS } from './newest';
@@ -172,6 +173,28 @@ test('a sheet, a question, or a file that is not saved keeps the page as it is',
     field('ls', { class: 'xterm-helper-textarea' }),
   ];
   expect(nothingOpen(undefined, page(null, others))).toBe(true);
+});
+
+test('a line on its way to lol keeps the page, whatever becomes of it', async () => {
+  const page = { querySelector: () => null, querySelectorAll: () => [] } as never;
+  const told: (string | undefined)[] = [];
+  const [one, two] = [Promise.withResolvers<void>(), Promise.withResolvers<void>()];
+  const say = (answer: Promise<void>) =>
+    sayOn(
+      'home/1',
+      'go on',
+      () => answer,
+      (refused) => void told.push(refused),
+    );
+  const all = [say(one.promise), say(two.promise)];
+  expect(nothingOpen(undefined, page)).toBe(false);
+  one.resolve();
+  await all[0];
+  expect(nothingOpen(undefined, page)).toBe(false);
+  two.reject(relayError({ code: 'offline', message: 'Not now.' }));
+  await expect(all[1]).rejects.toThrow('Not now.');
+  expect(nothingOpen(undefined, page)).toBe(true);
+  expect(told).toEqual([undefined, 'go on']);
 });
 
 test('a file on its way to a task keeps the page too, until it is there or was refused', async () => {

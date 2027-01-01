@@ -8,7 +8,7 @@
 
   // Enough for a command and what it says. Above it the head and the tabs scroll away.
   @include t.low {
-    min-block-size: t.rem(192px);
+    min-block-size: var(--terminal-least, t.rem(192px));
   }
 
   // The task alone is as high as what was said, and a part of the page that scrolls.

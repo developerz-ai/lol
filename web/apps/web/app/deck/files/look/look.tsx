@@ -3,15 +3,12 @@
 
 import type { JSX } from '@solidjs/web';
 import { Portal } from '@solidjs/web';
-import { iconDownload } from '@ultimat3/ui/icons/download';
 import { iconMinus } from '@ultimat3/ui/icons/minus';
 import { iconPlus } from '@ultimat3/ui/icons/plus';
-import { iconX } from '@ultimat3/ui/icons/x';
 import type { Problem } from '@web/protocol';
 import { createSignal, For, onCleanup, onSettled, Show, untrack } from 'solid-js';
 import { Button, IconButton, LinkButton } from '../../parts/button';
 import { bytes, percent } from '../../parts/format';
-import { asSeen } from '../../parts/from-relay';
 import { useT } from '../../parts/text';
 import { Trouble } from '../../parts/trouble';
 import { webPage } from '../../parts/web-page';
@@ -20,10 +17,12 @@ import { createDownload } from './download';
 import { toldIn } from './errors';
 import { Lane } from './lane';
 import { lookOf } from './looks';
+import { problemIn } from './say';
 import { sniff } from './sniff';
 import { Source } from './source';
 import { stillIn } from './still';
 import { styles } from './styles.gen';
+import { Take } from './take';
 import type { Shown } from './viewer';
 import { VIEWERS } from './viewers';
 
@@ -73,7 +72,7 @@ const scrollOf = (key: string, page: HTMLElement): ScrollToOptions | undefined =
 
 export function Look(props: LookProps): JSX.Element {
   const t = useT();
-  const { path, tools, read, go, onText } = untrack(() => ({ ...props }));
+  const { path, tools, read, go, onText, tooLarge } = untrack(() => ({ ...props }));
   const kind = lookOf(path)?.name ?? 'other';
   const name = path.slice(path.lastIndexOf('/') + 1);
   const [state, setState] = createSignal<State>(START);
@@ -130,6 +129,7 @@ export function Look(props: LookProps): JSX.Element {
           signal,
           still,
           t,
+          tooLarge,
           percent: (share) => percent(t.locale, share * 100),
           facts: setFacts,
           fail,
@@ -209,11 +209,7 @@ export function Look(props: LookProps): JSX.Element {
     if (now.of === 0) return t('look.loading');
     return `${t('look.loading')}, ${percent(t.locale, (now.got / now.of) * 100)}`;
   };
-  const said = (error: unknown): Problem => {
-    const { problem, reason = 'broken', vars } = toldIn(error);
-    // A name in it can come from the file.
-    return problem ?? { code: reason, message: asSeen(t(`look.why.${reason}`, vars as never)) };
-  };
+  const said = (error: unknown): Problem => problemIn(t, error);
   const trouble = (): Problem | undefined => {
     const now = state();
     return now.is === 'failed' ? said(now.error) : undefined;
@@ -242,17 +238,7 @@ export function Look(props: LookProps): JSX.Element {
             />
           )}
         </For>
-        <Show
-          when={download.part() !== undefined}
-          fallback={
-            <IconButton small icon={iconDownload} label={t('look.download')} onClick={save} />
-          }
-        >
-          <span class={styles.about} role="status">
-            {percent(t.locale, (download.part() ?? 0) * 100)}
-          </span>
-          <IconButton small icon={iconX} label={t('look.stop')} onClick={() => download.stop()} />
-        </Show>
+        <Take download={download} onStart={save} />
       </Portal>
       {/* The keys of a viewer are its own, as an arrow scrolls a page. */}
       <section

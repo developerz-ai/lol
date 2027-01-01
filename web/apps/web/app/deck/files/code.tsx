@@ -42,8 +42,8 @@ export interface TextHand {
   /** Opens the search, with what is marked. */
   readonly find: () => void;
   readonly findNext: (way: 1 | -1) => void;
-  /** To the next change, or the one before; what stood there is shown. */
-  readonly toChange: (way: 1 | -1) => void;
+  /** To the next change, or the one before; what stood there is shown. Whether there is one. */
+  readonly toChange: (way: 1 | -1) => boolean;
 }
 
 export interface CodeProps {
@@ -54,7 +54,9 @@ export interface CodeProps {
   /** What a screen reader calls it. */
   readonly label: string;
   readonly ref: (hand: TextHand) => void;
-  /** Marked; past the end of the text it is the last one. */
+  /** The number its first line has in the file, where the text begins further down. */
+  readonly first?: number | undefined;
+  /** Marked, by the same numbers; past the end of the text it is the last one. */
   readonly line?: number | undefined;
   readonly onScroll?: ((event: { readonly currentTarget: HTMLElement }) => void) | undefined;
   /** Somebody types in it. */
@@ -89,8 +91,10 @@ export function Code(props: CodeProps): JSX.Element {
   const widest = createMemo(
     () => Math.ceil(Math.max(0, ...parts().map(({ lines }) => widthOf(lines))) / STEP) * STEP,
   );
+  /** So many lines of the file are above this text. */
+  const above = (): number => (props.first ?? 1) - 1;
   const marked = createMemo(() =>
-    props.line === undefined ? undefined : Math.min(props.line, total()) - 1,
+    props.line === undefined ? undefined : Math.min(props.line - above(), total()) - 1,
   );
   let view: HTMLElement | undefined;
   let all: HTMLElement | undefined;
@@ -222,7 +226,7 @@ export function Code(props: CodeProps): JSX.Element {
     const at = lineStart(hunk.now[0]);
     sight.reveal({ from: at, to: at }, true);
   };
-  const toChange = (way: 1 | -1): void => {
+  const toChange = (way: 1 | -1): boolean => {
     const { hunks } = props;
     const now = open();
     const line = lineAt(painted().starts, place().from);
@@ -230,11 +234,12 @@ export function Code(props: CodeProps): JSX.Element {
     const before = hunks.findLastIndex((one) => one.now[0] < line);
     const at = now === undefined ? (way > 0 ? near : before) : now + way;
     const hunk = hunks[at];
-    if (hunk === undefined) return;
+    if (hunk === undefined) return false;
     goTo(hunk);
     setAsked(hunk);
     // What was shown of the one before goes, and the keys with it.
     if (markOf(hunk).kind === 'added') focus();
+    return true;
   };
   /** Answers whether there was something to close. */
   const closeOne = (): boolean => {
@@ -274,7 +279,7 @@ export function Code(props: CodeProps): JSX.Element {
         class={styles.part}
         style={{ '--lines': `${part().lines.length}`, '--at': `${markedIn() ?? 0}` }}
         data-n={part()
-          .lines.map((_, n) => part().from + n + 1)
+          .lines.map((_, n) => above() + part().from + n + 1)
           .join('\n')}
         data-marked={markedIn() === undefined ? undefined : 'true'}
         ref={(own) => {
@@ -301,7 +306,7 @@ export function Code(props: CodeProps): JSX.Element {
       style={{
         '--across': `${room().across}px`,
         '--down': `${room().down}px`,
-        '--digits': `${String(total()).length}`,
+        '--digits': `${String(above() + total()).length}`,
         '--widest': `${widest()}`,
       }}
     >

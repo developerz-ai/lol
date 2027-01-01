@@ -64,6 +64,14 @@ describe('drafts', () => {
     expect(store.all.size).toBe(0);
   });
 
+  test('a line that was sent and not answered is kept beside what was typed since', () => {
+    const store = memory();
+    writeDraft(() => store, 'r/1', { text: '', sent: ['go on'] });
+    expect(readDraft(() => store, 'r/1')).toEqual({ text: '', as: undefined, sent: ['go on'] });
+    writeDraft(() => store, 'r/1', { text: '', sent: [] });
+    expect(store.all.size).toBe(0);
+  });
+
   test('what is broken or not allowed is no draft and no error', () => {
     const store = memory();
     store.setItem('lol.draft.a', '{"text":7}');

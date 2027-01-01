@@ -51,7 +51,10 @@ import {
   text,
 } from './fit';
 
-export const problem = row<Problem>({ code: text, message: text }, { fix: text, seen: text });
+export const problem = row<Problem>(
+  { code: text, message: text },
+  { fix: text, seen: text, keyType: oneOf('ED25519', 'ECDSA', 'RSA'), isFirst: flag },
+);
 const meter = row<Meter>({ used: amount, total: amount }, {});
 export const texts = list(text);
 

@@ -235,6 +235,27 @@ const panes = (it: Driver): void => {
     expect(it.button('Source')).toBeUndefined();
   });
 
+  test('a text that an older relay does not give is left to the viewers, with the relay’s words', async () => {
+    await open();
+    it.stage().answer('files.read', () => {
+      throw it.stage().refuse({ code: 'too_big', message: 'Files of up to 256 KB.' });
+    });
+    await it.press('main.ts');
+    await it.until(isDrawn('main.ts'));
+    expect(shown?.tooLarge).toBe('Files of up to 256 KB.');
+    // And so is one that has a picture of itself, whichever way one came to it.
+    await it.press('README.md');
+    await it.until(isDrawn('README.md'));
+    await it.press('Source');
+    await it.until(() => it.asked('files.read').length > 1 && isDrawn('README.md')());
+    it.stage().answer('files.read', () => {
+      throw it.stage().refuse({ code: 'not_text', message: 'No text.' });
+    });
+    await it.press('data.bin');
+    await it.until(isDrawn('data.bin'));
+    expect(shown?.tooLarge).toBeUndefined();
+  });
+
   test('text under the name of a picture is read as text, and asked for no more than once', async () => {
     await open();
     await it.press('lfs.png');

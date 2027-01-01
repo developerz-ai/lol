@@ -3,13 +3,11 @@
 // in this tab alone, and as long as there is some, the tab does not load itself anew.
 import { createSignal } from 'solid-js';
 import type { DeckId } from '../store/types';
-import type { Ends } from './line-ends';
+import type { Shown } from './line-ends';
 
-export interface Draft {
-  readonly text: string;
+export interface Draft extends Shown {
   /** Of the file it was made from: a save over another one is refused. */
   readonly stamp: string;
-  readonly ends: Ends;
 }
 
 const drafts = new Map<string, Draft>();

@@ -24,6 +24,8 @@ const path = t.string.min(1).max(4096);
 const stamp = t.string.pattern(/^[0-9a-f]{64}$/);
 /** When a file was last written, as `files.changed` gives it. */
 const time = t.number.int().min(0).max(Number.MAX_SAFE_INTEGER);
+/** A line of a text, or its end. */
+const near = t.union(t.number.int().min(1).max(Number.MAX_SAFE_INTEGER), t.enum(['end']));
 const ofBox = t.object({ box: id });
 const ofSession = t.object({ session: id });
 
@@ -84,7 +86,7 @@ const SHAPES: { readonly [C in Call]: unknown } = {
     paths: t.array(path, { max: MOST_FIND_PATHS }),
   }),
   'files.names': t.object({ box: id, dir: path }),
-  'files.read': t.object({ box: id, path }),
+  'files.read': t.object({ box: id, path, near: near.optional() }),
   'files.bytes': t.object({
     box: id,
     path,

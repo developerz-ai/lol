@@ -2,7 +2,7 @@
 // that comes late. In each of them it stays, or somebody is asked first.
 import { expect, test } from '@ultimat3/testing';
 import { MAX_FILE_BYTES } from '@web/protocol';
-import { browserOfFile, NOW, openFile } from '../../../../test/open-file';
+import { browserOfFile, NOW, openFile, PATH } from '../../../../test/open-file';
 import { type Driver, describeStage } from '../../../../test/stage';
 
 const keeping = (it: Driver): void => {
@@ -73,6 +73,71 @@ const keeping = (it: Driver): void => {
     expect(shown()).toContain('It is not there any more.');
     await it.press('Throw my text away');
     await it.until(() => !it.text('dialog').includes('Not saved'));
+  });
+
+  /** Typed in, and then deleted there. */
+  const loseIt = async (text: string): Promise<void> => {
+    file.change = state('changed');
+    await edit();
+    await it.type('dialog textarea', text);
+    await tell(state('gone'));
+    await it.until(() => shown().includes('It is not there any more.'));
+  };
+
+  test('what was typed in a file that is gone is saved as a new one, in its place', async () => {
+    await loseIt('mine\n');
+    await it.press('Save as a new file');
+    await it.until(() => file.now === 'mine\n' && !head().includes('Not saved'));
+    expect(it.asked('files.make').at(-1)).toMatchObject({ path: PATH, kind: 'file' });
+    // It is a file as before: no word of what it was, and the next save goes on from there.
+    expect(shown()).not.toContain('not there any more');
+    expect(shown()).not.toContain('Deleted');
+    await it.type('dialog textarea', 'mine\nmore\n');
+    await save();
+    await it.until(() => file.now === 'mine\nmore\n');
+  });
+
+  test('one that is found gone only by a save is saved as a new one as well', async () => {
+    await edit();
+    await it.type('dialog textarea', 'mine\n');
+    file.isGone = true;
+    await save();
+    await it.until(() => it.button('Save as a new file') !== undefined);
+    await it.press('Save as a new file');
+    await it.until(() => file.now === 'mine\n' && !head().includes('Not saved'));
+  });
+
+  test('a file that came back meanwhile is not written over, and somebody is asked', async () => {
+    await loseIt('mine\n');
+    // Git does not say so before the button is pressed.
+    [file.isBack, file.now] = [true, 'theirs\n'];
+    await it.press('Save as a new file');
+    await it.until(() => shown().includes('changed on the server since you started'));
+    expect([file.now, field()?.value]).toEqual(['theirs\n', 'mine\n']);
+    await it.press('Show the difference');
+    await it.press('Keep my text');
+    await save();
+    await it.until(() => file.now === 'mine\n');
+  });
+
+  test('where it cannot be saved nothing is left there, and the text is still here', async () => {
+    const large = 'a'.repeat(MAX_FILE_BYTES + 1);
+    const made = ask('files.make');
+    await loseIt(large);
+    await it.press('Save as a new file');
+    await it.until(() => shown().includes('at most 256 KB'));
+    expect([ask('files.make'), field()?.value.length]).toEqual([made, large.length]);
+    await it.type('dialog textarea', 'mine\n');
+    await save();
+    await it.until(() => it.button('Save as a new file') !== undefined);
+    // The name still fits on the disk, the text does not.
+    file.isFull = true;
+    await it.press('Save as a new file');
+    await it.until(() => shown().includes('disk of the server is full'));
+    expect([field()?.value, head().includes('Not saved')]).toEqual(['mine\n', true]);
+    file.isFull = false;
+    await save();
+    await it.until(() => file.now === 'mine\n' && !head().includes('Not saved'));
   });
 
   test('that a file is gone stays said when an older answer has its text', async () => {

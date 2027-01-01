@@ -80,18 +80,19 @@ export const failed = ({ code, out, err }: Ran): ReturnType<typeof refuse> => {
 export const noText = (): ReturnType<typeof refuse> =>
   refuse('not_text', 'This is no text, so it cannot be shown or saved here.');
 
-/** What a script has in base64, as text; throws for what is none. */
-export const textIn = (packed: string): string => {
+/** These bytes as text; throws for what is none. */
+export const textOf = (bytes: Uint8Array): string => {
   try {
-    const text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(
-      Buffer.from(packed, 'base64'),
-    );
+    const text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes);
     if (!text.includes('\0')) return text;
   } catch {
     // Bytes that are no text: said below, as for one with a NUL.
   }
   throw noText();
 };
+
+/** The same of what a script has in base64. */
+export const textIn = (packed: string): string => textOf(Buffer.from(packed, 'base64'));
 
 /** Nothing in it that ends an argument. */
 export const named = (path: string): string => {

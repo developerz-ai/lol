@@ -3,10 +3,10 @@
 // scrolled. Names and numbers, kept in this tab, over a reload too; `moves.ts` has what changes them.
 // What a file and a folder hold stays in memory: it stands there until the server has said what it
 // is by now.
-import type { FileList, FileNames } from '@web/protocol';
+import type { FileList, FileNames, TextPart } from '@web/protocol';
 import type { FilesAt, FilesSide } from '../nav/place';
 import type { DeckId } from '../store/types';
-import type { Ends } from './line-ends';
+import type { Ends, Shown } from './line-ends';
 import { freshPlace, openIn, type Place, shown, type Tab, unfold } from './moves';
 import { between, isIn, movedPath } from './paths';
 
@@ -127,11 +127,18 @@ const few = <T>(most: number) => {
 };
 
 /** A file as it is on the server, for all this page knows. */
-export interface Known {
-  readonly text: string;
+export interface Known extends Shown<Ends | null> {
   readonly stamp: string;
-  readonly ends: Ends | null;
+  /** It is too large to be here as a whole: which part of it this is. It can only be read. */
+  readonly part?: TextPart | undefined;
 }
+
+/** Whether the line of this number is here; past the end of the file it is the last one. */
+export const holds = ({ text, part }: Known, line: number): boolean => {
+  if (part === undefined) return true;
+  if (line < part.line) return false;
+  return part.to >= part.size || line - part.line < text.split('\n').length;
+};
 
 export const texts = few<Known>(8);
 export const lists = few<FileList>(200);

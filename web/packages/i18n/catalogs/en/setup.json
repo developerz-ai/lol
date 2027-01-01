@@ -19,15 +19,19 @@
   "box": {
     "byKey": "Or put the key there yourself, then try again.",
     "byPassword": "Sign in with password",
+    "check": "To check, run this on the server, from your provider's console or a terminal you already have there: it prints the same SHA256.",
+    "first": "Is this your server? The relay has not been there before.",
+    "firstYes": "Yes, connect",
     "password": "Password of {user}",
     "passwordHint": "Used once, to put the key there. It is not kept.",
+    "print": "{type} key fingerprint is {seen}",
     "ready": "Ready. {system}, {cores} cores, {ram}",
     "readyPlain": "Ready",
     "remove": "Take it off the list",
     "stranger": "This server shows another identity than before. Did you reinstall it?",
     "strangerNo": "No",
     "strangerSure": "The relay signs in to it with your key and gives it your provider keys. Only do this if you reinstalled it yourself.",
-    "strangerWords": "If not, something may stand between the relay and your server: do not go on. This is the fingerprint it shows now. On the server, ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub prints its own.",
+    "strangerWords": "If not, something may stand between the relay and your server: do not go on.",
     "strangerYes": "Yes, it is mine"
   },
   "done": {

@@ -90,6 +90,10 @@ describeStage('fleet', (it) => {
     await it.settle();
     expect(href('Give access')).toBe('#/box/home/box-4');
     expect(it.text('aside')).toMatch(/box-4 \S+ no access/);
+    // New, and waiting for a yes to its key: a question, no trouble.
+    it.stage().setBox('home/box-4', { state: 'refused', why: { ...OFFLINE, isFirst: true } });
+    await it.settle();
+    expect(it.text('aside')).toMatch(/box-4 \S+ is it yours\?/);
     it.stage().setBox('home/box-4', { state: 'connecting' });
     await it.settle();
     expect(main()).toContain('box-4connecting');

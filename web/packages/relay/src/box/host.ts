@@ -10,6 +10,7 @@ import { cloneRepo, listDirs, putFile } from './folders';
 import { Follows } from './follows';
 import { readToken } from './github';
 import { absolute } from './new-session';
+import { HeldPassword } from './password';
 import type {
   BoxEnv,
   BoxEvents,
@@ -76,6 +77,7 @@ export class Host implements BoxHost {
   #ready = Promise.withResolvers<void>();
   /** The key was put there with the password, and is tried now. */
   #trusted = false;
+  readonly #password = new HeldPassword();
   readonly #follows: Follows;
   readonly #recent: Recent;
   #lolAgain: ReturnType<typeof setTimeout> | undefined;
@@ -182,7 +184,7 @@ export class Host implements BoxHost {
   #become(state: BoxState, connect: Step['state'], why?: Problem): void {
     this.#state = state;
     this.#why = why;
-    this.#steps.set('connect', connect, why?.message);
+    this.#steps.set('connect', connect, connect === 'failed' ? why?.message : undefined);
   }
 
   open(given: OpenWith = {}): void {
@@ -191,7 +193,7 @@ export class Host implements BoxHost {
     this.#trusted = false;
     this.#steps.retry();
     this.#become('connecting', 'doing');
-    this.#line.open(given);
+    this.#line.open(this.#password.with(given));
   }
 
   #pin(hostKey: string): void {
@@ -217,12 +219,18 @@ export class Host implements BoxHost {
 
   #leave(why: Problem, refused: boolean): void {
     this.#over();
+    if (why.isFirst) {
+      this.#become('refused', 'todo', why); // and the password waits with it
+      return;
+    }
+    this.#password.drop();
     const told = this.#trusted && why.code === 'refused_key' ? STILL_REFUSED : why;
     this.#become(refused ? 'refused' : 'offline', 'failed', told);
   }
 
   async #arrive(by: 'key' | 'password'): Promise<void> {
     const turn = this.#turn;
+    this.#password.drop();
     if (by === 'password') {
       const why = await letIn(this.#line, this.#env.key());
       if (turn !== this.#turn) return;
@@ -338,6 +346,7 @@ export class Host implements BoxHost {
 
   async close(): Promise<void> {
     this.#closed = true;
+    this.#password.drop();
     this.#over();
     this.#follows.close();
     this.#line.close();

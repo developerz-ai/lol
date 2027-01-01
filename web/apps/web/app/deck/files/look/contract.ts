@@ -18,10 +18,20 @@ export interface LookProps {
   readonly go: (path: string, line?: number) => void;
   /** It is text, whatever its name says, and nothing here draws it. */
   readonly onText?: (() => void) | undefined;
+  /** As text it is too large for the relay, which says so in these words. */
+  readonly tooLarge?: string | undefined;
   /** Takes the keys at once: somebody asked for this very file. */
   readonly focus?: boolean | undefined;
 }
 
+/** A text that the deck shows itself, and of which it has only a part. */
+export interface RestProps extends Pick<LookProps, 'path' | 'read'> {
+  /** The download failed: the deck says so over the text. */
+  readonly fail: (why: Problem) => void;
+}
+
 export interface LookIsland {
   mount(el: HTMLElement, props: LookProps): () => void;
+  /** The download of all of it. Unset in the viewers of an older release. */
+  rest?(el: HTMLElement, props: RestProps): () => void;
 }

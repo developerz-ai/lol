@@ -1,5 +1,6 @@
-# The files of a folder, for the page: list <dir>, read <path> <most>, or write <path> <stamp> <bytes>
-# with the new text on stdin. Every answer begins with a line, or a NUL ends each part of it.
+# The files of a folder, for the page: list <dir>, read <path> <most> [<line or end> <largest>], or
+# write <path> <stamp> <bytes> with the new text on stdin. Every answer begins with a line, or a NUL
+# ends each part of it.
 # 3: not there. 4: not allowed. 6: too large. 11: it is not what was read before.
 export LC_ALL=C # the relay reads what went wrong
 rights() { stat -c %u-%g-%a -- "$1"; }
@@ -21,8 +22,21 @@ case $1 in
     # In one go: what is told is what the stamp is of, also while somebody writes.
     part=$(mktemp) && trap 'rm -f -- "$part"' EXIT || exit 1
     head -c "$(($3 + 1))" -- "$2" >"$part" || exit 1
-    (($(stat -c %s "$part") <= $3)) || exit 6
-    stamp "$part" && echo && base64 -w0 "$part"
+    place=
+    if (($(stat -c %s "$part") > $3)); then
+      [[ ${4-} ]] || exit 6
+      # Opened once: it may become another file meanwhile. One that grows is as it was when it began.
+      { exec 3<"$2"; } && size=$(stat -Lc %s /dev/fd/3) || exit 1
+      ((size <= $5)) || exit 6
+      if [[ $4 == end ]]; then from=$size; else from=$(head -n "$(($4 - 1))" /dev/fd/3 | wc -c); fi
+      # As much before that line as after it, as far as there is some.
+      from=$((from - $3 / 2)) last=$((size - $3))
+      from=$((from > last ? last : from)) from=$((from < 0 ? 0 : from))
+      # Where that is, and the lines before it.
+      place=" $from $(head -c "$from" /dev/fd/3 | wc -l) $size"
+      tail -c "+$((from + 1))" /dev/fd/3 | head -c "$3" >"$part" || exit 1
+    fi
+    stamp "$part" && printf '%s\n' "$place" && base64 -w0 "$part"
     ;;
   write)
     IFS= read -rd '' to < <(realpath -ez -- "$2" 2>/dev/null) && [[ -f $to ]] || exit 3

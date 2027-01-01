@@ -14,7 +14,7 @@
 
 .strip {
   flex: none;
-  display: flex;
+  display: var(--terminal-head, flex);
   align-items: center;
   gap: t.space(3);
   padding-inline: t.space(6) t.space(4);

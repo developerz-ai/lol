@@ -1,7 +1,8 @@
 // The files window with one file open, on a stage: what the server and git have of it is in `world`,
 // and the parts of the window that a person looks at, or presses, have their names here.
 import { afterAll, afterEach, beforeAll } from '@ultimat3/testing';
-import type { ChangedFile } from '@web/protocol';
+import { type ChangedFile, EMPTY_STAMP, MAX_FILE_BYTES } from '@web/protocol';
+import { partNear } from '../../../packages/relay/dev/part-near';
 import { type FakeField, fakeField } from './fake-field';
 import { FakeObserver } from './fake-observer';
 import type { Driver } from './stage';
@@ -36,6 +37,10 @@ interface World {
   change: ChangedFile | undefined;
   commit: string;
   isOldRelay: boolean;
+  /** It is there or not, whatever git said of it the last time. */
+  isGone: boolean;
+  isBack: boolean;
+  isFull: boolean;
   /** Until then nothing is read, or written. */
   late: Promise<void> | undefined;
   slow: Promise<void> | undefined;
@@ -50,6 +55,9 @@ const FRESH: World = {
     change: undefined,
     commit: 'c',
     isOldRelay: false,
+    isGone: false,
+    isBack: false,
+    isFull: false,
   },
   ...{ late: undefined, slow: undefined, hasCommands: true },
 };
@@ -100,7 +108,11 @@ export const openFile = (it: Driver) => {
     ...more,
   });
   /** Of what is on the disk, `null` for nothing. */
-  const stamp = (): string | null => (world.change?.state === 'gone' ? null : `of ${world.now}`);
+  const stamp = (): string | null => {
+    const isGone = world.isGone || (world.change?.state === 'gone' && !world.isBack);
+    if (isGone) return null;
+    return world.now === '' ? EMPTY_STAMP : `of ${world.now}`;
+  };
   const open = async (more: object = {}): Promise<void> => {
     await it.until(() => it.stage().deck.session('home/9') !== undefined);
     const box = it.stage().deck.session('home/9')?.box ?? '';
@@ -116,13 +128,24 @@ export const openFile = (it: Driver) => {
       more: false,
     }));
     it.stage().answer('files.names', () => ({ names: ['src/a.ts'], more: false }));
-    it.stage().answer('files.read', async () => {
-      const got = { text: world.now, stamp: `of ${world.now}` };
+    it.stage().answer('files.read', async ({ near }) => {
+      const got = { text: world.now, stamp: stamp() ?? '' };
       const isThere = stamp() !== null;
+      const all = new TextEncoder().encode(world.now);
       // It is of the moment it was asked for, however long it takes.
       await world.late;
       if (!isThere) {
         throw it.stage().refuse({ code: 'not_found', message: 'It is not there any more.' });
+      }
+      if (all.length > MAX_FILE_BYTES) {
+        if (near === undefined || world.isOldRelay) {
+          throw it
+            .stage()
+            .refuse({ code: 'too_big', message: 'This shows files of up to 256 KB.' });
+        }
+        const { bytes, part } = partNear(all, near);
+        const text = new TextDecoder().decode(bytes);
+        return { text, stamp: `of ${part.from} ${text}`, part };
       }
       return got;
     });
@@ -130,13 +153,29 @@ export const openFile = (it: Driver) => {
       if (world.isOldRelay) throw it.stage().refuse({ code: 'invalid', message: 'What is that?' });
       return { text: world.was };
     });
+    it.stage().answer('files.make', () => {
+      if (stamp() !== null) {
+        throw it.stage().refuse({ code: 'exists', message: 'Something of that name is there.' });
+      }
+      [world.now, world.isGone, world.isBack] = ['', false, true];
+      return null;
+    });
     it.stage().answer('files.write', async ({ text, stamp: from }) => {
       await world.slow;
+      if (stamp() === null) {
+        throw it.stage().refuse({ code: 'not_found', message: 'It is not there any more.' });
+      }
+      if (world.isFull) {
+        throw it.stage().refuse({ code: 'disk_full', message: 'The disk of the server is full.' });
+      }
       if (from !== stamp()) {
         throw it.stage().refuse({ code: 'changed', message: 'The file has changed meanwhile.' });
       }
       world.now = text;
-      return { stamp: `of ${world.now}` };
+      // Written by now: git says so when it is asked.
+      if (world.change?.state === 'gone')
+        world.change = { ...world.change, state: 'changed', at: 9 };
+      return { stamp: stamp() ?? '' };
     });
     const at = { path: PATH, kind: 'file', root: DIR, ...more } as const;
     it.stage().nav.open({ name: 'files', box, of: 'home/9', dir: DIR, at });

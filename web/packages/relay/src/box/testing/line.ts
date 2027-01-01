@@ -18,6 +18,8 @@ export const testLine = (
   options: LineOptions & {
     readonly key?: { privateKey: string; publicKey: string };
     readonly before?: string;
+    /** Nobody has said yes to its host key yet. */
+    readonly isNew?: boolean;
   } = {},
 ): TestLine => {
   const key = options.key ?? makeTestKey();
@@ -53,7 +55,7 @@ export const testLine = (
     line,
     told: [],
     problems: [],
-    pinned: null,
+    pinned: options.isNew ? null : sshd.hostKey,
     next: () => {
       const text = test.told[read];
       if (text !== undefined) {

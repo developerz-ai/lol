@@ -5,6 +5,7 @@
   "changes": "Changes",
   "count": "{added} lines added, {removed} removed",
   "difference": "Show the difference",
+  "end": "Go to the end",
   "find": {
     "at": "{at} of {all}",
     "before": "Previous match",
@@ -24,6 +25,13 @@
   },
   "marks": "Changes since the last commit",
   "mine": "{name}: your text compared with the server",
+  "part": {
+    "first": "Only the first {shown} of {all} are here. It is too large to edit or compare.",
+    "last": "Only the last {shown} of {all} are here. It is too large to edit or compare.",
+    "middle": "Only {shown} of {all} are here. It is too large to edit or compare."
+  },
+  "saveAnew": "Save as a new file",
+  "start": "Go to the start",
   "strip": "Go to a change",
   "text": "Text",
   "textOf": "Text of {name}",

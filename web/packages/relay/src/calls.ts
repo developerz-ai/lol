@@ -86,7 +86,7 @@ export const calls: Handlers = {
     const { files } = member.host(box);
     return page.large(() => files.names(dir));
   },
-  'files.read': ({ member }, { box, path }) => member.host(box).files.read(path),
+  'files.read': ({ member }, { box, path, near }) => member.host(box).files.read(path, near),
   'files.bytes': ({ member, page }, { box, path, ...part }) => {
     const { files } = member.host(box);
     return page.large(() => whenRead(page, () => files.bytes(path, part)));

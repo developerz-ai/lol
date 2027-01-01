@@ -1,12 +1,13 @@
 // The files of a box, for a look and a small change from the page: what a folder holds, and one file
 // of text. What git knows of them, what is looked for and what is made or deleted is beside this.
-import { type FileList, MAX_FILE_BYTES } from '@web/protocol';
+import { type FileList, MAX_FILE_BYTES, MAX_LOOK_BYTES, type Output } from '@web/protocol';
 import { bytesOf, type ReadBytes } from './bytes';
 import { type Edit, editOf } from './edit';
 import { type Find, findOf } from './find';
 import { type Git, gitOf } from './git';
-import { checked, failed, noText, type Runs, runner, textIn } from './refusal';
+import { checked, failed, noText, type Runs, runner, textIn, textOf } from './refusal';
 import script from './scripts/files.sh' with { type: 'text' };
+import { cutOf } from './text-part';
 
 /** Names shown at most. */
 const MOST = 2000;
@@ -15,7 +16,8 @@ const ANSWER = 1024 * 1024;
 
 export interface Files extends Edit, Find, Git {
   list(dir: string): Promise<FileList>;
-  read(path: string): Promise<{ readonly text: string; readonly stamp: string }>;
+  /** `near`: of a larger one the part with this line, or its end; without it that is refused. */
+  read(path: string, near?: number | 'end'): Promise<Output<'files.read'>>;
   /** A part of it as it is, whatever it is. */
   readonly bytes: ReadBytes;
   /** Refused with `changed` when the file is no more what `stamp` was given for. */
@@ -50,10 +52,16 @@ export const filesOf = (line: Runs, long: Runs = line): Files => {
         more: all.length > MOST,
       };
     },
-    async read(path) {
-      const out = await run(['read', checked(path), String(MAX_FILE_BYTES)]);
-      const [stamp = '', packed = ''] = out.split('\n');
-      return { text: textIn(packed), stamp };
+    async read(path, near) {
+      const more = near === undefined ? [] : [String(near), String(MAX_LOOK_BYTES)];
+      const out = await run(['read', checked(path), String(MAX_FILE_BYTES), ...more]);
+      const [head = '', packed = ''] = out.split('\n');
+      const [stamp = '', ...place] = head.split(' ');
+      if (place.length === 0) return { text: textIn(packed), stamp };
+      const [from = 0, above = 0, size = 0] = place.map(Number);
+      const all = Buffer.from(packed, 'base64');
+      const { bytes, part } = cutOf(all, { line: above + 1, from, size });
+      return { text: textOf(bytes), stamp, part };
     },
     async write(path, text, stamp) {
       const input = new TextEncoder().encode(text);

@@ -11,6 +11,8 @@ const ARROWS = {
   arrows: '← ↑ → ↓',
   plus: '+',
   minus: '−',
+  home: 'Home',
+  end: 'End',
 };
 const APPLE: Readonly<Record<string, string>> = {
   ...ARROWS,

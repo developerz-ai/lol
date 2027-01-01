@@ -24,14 +24,23 @@ curl -fsSL https://lol.developerz.ai/relay.sh | RELAY_HOST=relay.example.com sh
 
 **2. Open the link, sign in with GitHub, and press Join.** GitHub passes on your id, login, name and picture, no mail address and no repository. You stay signed in for 90 days after your last visit. A short hCaptcha check may come first. If it does not work, allow hcaptcha.com and press again.
 
-The link holds the relay's password. Who has the link can join, so give it to your team and to nobody else. You need it once; from then on your sign-in is enough. Each member sees only the servers they added themselves, and not the others' keys. **Whoever runs the relay could read them**, encrypted or not: join only one whose owner you trust.
+The link holds the relay's password. Who has the link can join, so give it to your team and to nobody else. You need it once; from then on your sign-in is enough. Each member sees only the servers they added themselves, and not the others' keys. **Whoever runs the relay could read them**, encrypted or not: join only one whose owner you trust. The page and the sign-in come from lol.developerz.ai, so you trust that too; [what it has and could do](../../SECURITY.md#on-the-web).
 
 **3. Add your servers**, by address, several lines at once:
 ```
 root@203.0.113.7
 dev@box-1.example.com
 ```
-A piece of your ssh config works too. The relay signs in with an SSH key it made for you, or one of your own. To let it in, give the server's password once (it puts the key there and forgets the password), or run the command the page shows on the server yourself. Then it sets the server up, and the page shows each step:
+A piece of your ssh config works too. The relay signs in with an SSH key it made for you, or one of your own. To let it in, give the server's password once (it puts the key there and forgets the password), or run the command the page shows on the server yourself.
+
+The first time, the relay stops before it sends anything and shows the server's key, as `ssh` does:
+```
+Is this your server? The relay has not been there before.
+ED25519 key fingerprint is SHA256:nmNSh3jQxRpDNS+aC0qkK7HF5QT1XZ6oe+TIhbgBaqY
+```
+The command under it prints the server's own key: run it on the server, from your provider's console or a terminal you already have there. If the two are the same, press **Yes, connect**. If not, the address is wrong or somebody stands in between: press **No**. You are asked once per server, and again only if its key changes, as after a new install. A password you gave waits ten minutes for your answer.
+
+Then the relay sets the server up, and the page shows each step:
 
 | Step | Does |
 |---|---|
@@ -53,7 +62,7 @@ Before its name stands the flag of its country. For that the server asks Cloudfl
 
 A server works on two tasks at a time. The next one waits in line and starts by itself. The limit is a setting of each server, but memory runs out long before your models do.
 
-A task's page shows what lol says and does, its questions as buttons, and at the end the report and the pull requests. **Terminal** shows the same lol as it looks in a terminal. Afterwards: **New task here** in the same folder, or **Close**.
+A task's page shows what lol says and does, its questions as buttons, and at the end the report and the pull requests. **Terminal** shows the same lol as it looks in a terminal. Afterwards: **New task here** in the same folder, or **Close**. If you load the page anew while a message still says "on its way to lol", the message is back in the field. Look above it first: it may have arrived.
 
 **Yellow means it needs you**: a question, a finished task you have not looked at, or something only you can fix. Nothing else is yellow.
 
@@ -101,10 +110,11 @@ Press a file to see its changes. The button at the right end of the page's head,
 |---|---|
 | read a file | press it. It is read again when an agent writes it |
 | see what changed in it | **Changes** over the text, or a bar beside the line numbers: green is added, blue is changed, a wedge is where lines were removed. Press a blue bar or a wedge for the old lines. To have them back, tell lol |
-| go through all changes | `F7`, and `Shift+F7` to go back, also from the list of changes; after the last one in a file comes the next file of the list |
-| change a file | **Edit**, or `E`, then `Ctrl+S`. If an agent has written the file meanwhile, nothing is overwritten and you are told. What you typed and did not save is still there when you open the file again |
+| go through all changes | `F7`, and `Shift+F7` to go back, also from the list of changes; after the last one in a file comes the next file of the list. A file without lines to compare, a picture for example, is one stop on the way |
+| change a file | **Edit**, or `E`, then `Ctrl+S`, wherever in the window you are. If an agent has written the file meanwhile, nothing is overwritten and you are told. If it was deleted or renamed, **Save as a new file** puts your text back in its place. What you typed and did not save is still there when you open the file again |
+| read a large file, a log | a text over 256 KB shows its first part and says so. **Go to the end**, or `Ctrl+End`, shows the last lines, and the newest ones when you press it again. `server.log:42` and a line from the search open the part around that line. Such a file can be read and downloaded, not changed |
 | find a file | `Ctrl+P`, or `Alt+Shift+O` from a terminal, and a part of its name; `name:42` goes to the line |
-| find a word | `Ctrl+F` in this file, `Ctrl+Shift+F` in all of them |
+| find a word | `Ctrl+F` in this file (of a large one, in the part you see), `Ctrl+Shift+F` in all of them |
 | make a file or folder | the menu of the folder it belongs in (right mouse button, or the three dots), or `Alt+N`; for the top folder the buttons over the tree. The field says where it will be, and `docs/notes/today.md` makes the folders too |
 | bring a file from your computer | drop it on a folder, up to 25 MB. If a file of that name is there, you are asked first, and again if it has changed since |
 | go from files to changes to search | `Ctrl+Shift+E`, `Ctrl+Shift+G`, `Ctrl+Shift+F` |
@@ -124,10 +134,10 @@ Pictures, PDFs, Word files, 3D models, video and sound open in the window, and s
 | `.ipynb` | the notebook with its outputs. Nothing in it is run |
 | `.ttf` `.otf` `.woff` `.woff2` | the font, with a field for your own words |
 
-A very large file shows its first part and says so. **Rendered | Source** switches a file that is text as well: Markdown, SVG, CSV, a notebook. A file that is not shown as plain text can be downloaded, up to 512 MB.
+A very large file shows its first part and says so. **Rendered | Source** switches a file that is text as well: Markdown, SVG, CSV, a notebook. A file that is not shown as plain text, or not all of it, can be downloaded, up to 512 MB.
 
 ## On the phone
-**Switch** at the bottom opens the same list as the sidebar, with the one you are looking at marked: tap a row to go there. On the page of a task or a terminal, tap its name at the top. A yellow number beside the name says how many others wait for you. The field on top of the list searches tasks, servers and folders. Terminals that stand side by side are tabs.
+**Switch** at the bottom opens the same list as the sidebar, with the one you are looking at marked: tap a row to go there. On the page of a task or a terminal, tap its name at the top. A yellow number beside the name says how many others wait for you. The field on top of the list searches tasks, servers and folders. Terminals that stand side by side are tabs. With the phone on its side, the name and the tabs are away while you type in a terminal, and come back with the keyboard gone.
 
 Open the page and add it to the home screen. Is the bar with Android's own buttons white? The app was added before lol was dark, and Android keeps its colours: it renews them about once a day when you open the app, or at once when you remove the app and add it again.
 

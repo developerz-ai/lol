@@ -162,3 +162,79 @@ e2eTest(
     await save();
   },
 );
+
+e2eTest('a line far into a large text is in sight, and its end is a key away', async ({ page }) => {
+  const { run, until, type } = await start(page);
+  /** The numbers of the lines on top and at the bottom of what is in sight. */
+  const sight = () =>
+    run<readonly number[]>(`(() => {
+      const view = ${VIEW};
+      const all = [...view.querySelectorAll('pre [data-n]')].flatMap((part) => part.dataset.n.split('\\n'));
+      const line = parseFloat(getComputedStyle(view).lineHeight);
+      const at = (pixels) => Number(all[Math.min(all.length - 1, Math.floor(pixels / line))]);
+      return [at(view.scrollTop), at(view.scrollTop + view.clientHeight)];
+    })()`);
+  const isShown = (words: string) =>
+    until(
+      `document.querySelector('dialog [data-file]').innerText.slice(0, 200).includes('${words}')`,
+    );
+  await pressKey(page, 'Control+p');
+  await until(`document.activeElement.getAttribute('role') === 'combobox'`);
+  await type('server.log:9100');
+  await until(`document.querySelector('dialog [role="option"]')?.title.endsWith('server.log')`);
+  await pressKey(page, 'Enter');
+  await isShown('Only 256kB of');
+  await until(`document.querySelector('dialog pre [data-marked]')`);
+  const [top = 0, bottom = 0] = await sight();
+  expect([top > 9000 && top < 9100, bottom > 9100 && bottom < 9200]).toEqual([true, true]);
+  await pressKey(page, 'Control+End');
+  await isShown('Only the last');
+  await until(
+    `(() => { const v = ${VIEW}; return v.scrollTop + v.clientHeight > v.scrollHeight - 2; })()`,
+  );
+  expect((await sight())[1]).toBe(12_001);
+  await pressKey(page, 'Control+Home');
+  await isShown('Only the first');
+  await until(`${VIEW}.scrollTop === 0`);
+  expect((await sight())[0]).toBe(1);
+  // All of it, by the download that the viewers' script puts into the head.
+  await run(`(() => {
+    const make = URL.createObjectURL;
+    URL.createObjectURL = (blob) => ((window.saved = blob), make.call(URL, blob));
+  })()`);
+  await until(`document.querySelector('dialog [data-file] header button[aria-label="Download"]')`);
+  await run(`document.querySelector('dialog [data-file] header [aria-label="Download"]').click()`);
+  await until(`window.saved !== undefined`);
+  expect(await run<number>(`window.saved.text().then((text) => text.split('\\n').length)`)).toBe(
+    12_001,
+  );
+});
+
+e2eTest('F7 and Ctrl+S are for the open file, also from the list beside it', async ({ page }) => {
+  const { run, until, type } = await start(page);
+  const open = (): Promise<string> =>
+    run<string>(`document.querySelector('dialog [data-file]').ariaLabel.split('/').at(-1)`);
+  /** A key the driver has no name for. Answers whether the page kept it from the browser. */
+  const walk = (isBack: boolean): Promise<boolean> =>
+    run<boolean>(`!document.activeElement.dispatchEvent(new KeyboardEvent('keydown', {
+      key: 'F7', shiftKey: ${isBack}, bubbles: true, cancelable: true }))`);
+  await pressKey(page, 'e');
+  await until(`document.activeElement === ${FIELD}`);
+  await type('mine ');
+  await pressKey(page, 'Control+Shift+g');
+  await until(`document.activeElement.closest('[data-row]')`);
+  await pressKey(page, 'Control+s');
+  await until(`document.querySelector('dialog [data-file] header').innerText.includes('Saved')`);
+  // On to the next file from the last change of this one. While its changes are on their way a press
+  // does nothing.
+  const walkTo = async (isBack: boolean, isThere: (name: string) => boolean): Promise<void> => {
+    for (let presses = 0; presses < 40 && !isThere(await open()); presses += 1) {
+      expect(await walk(isBack)).toBe(true);
+      await Bun.sleep(50);
+    }
+    expect(isThere(await open())).toBe(true);
+    await until(`document.activeElement.closest('[data-file]')`);
+  };
+  await walkTo(false, (name) => name !== 'policy.ts');
+  await walkTo(true, (name) => name === 'policy.ts');
+});

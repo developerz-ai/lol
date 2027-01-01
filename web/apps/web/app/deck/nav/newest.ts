@@ -3,6 +3,7 @@
 // brought to the front as it was left. So whoever comes back to it has it asked for a new release,
 // and gets that before they have touched anything; whoever is at work is told, and chooses when.
 import { hasDrafts } from '../files/drafts';
+import { isSaying } from '../session/on-way';
 import { isSending } from '../store/upload';
 
 /** So long nobody has looked. By then the page has let go of its terminals as well. */
@@ -106,7 +107,7 @@ const isWritten = (field: HTMLInputElement): boolean =>
   field.getAttribute('data-kept') === null &&
   field.getAttribute('class')?.includes('xterm-helper') !== true;
 
-/** No sheet, no question, no file on its way, and nothing written that is kept in this tab alone. */
+/** No sheet, no question, no file or line on its way, and nothing written that is kept in this tab alone. */
 export const nothingOpen = (
   sheet: unknown,
   page: Pick<Document, 'querySelector' | 'querySelectorAll'>,
@@ -114,5 +115,6 @@ export const nothingOpen = (
   sheet === undefined &&
   page.querySelector('dialog[open]') === null &&
   !isSending() &&
+  !isSaying() &&
   !hasDrafts() &&
   ![...page.querySelectorAll<HTMLInputElement>('input, textarea')].some(isWritten);

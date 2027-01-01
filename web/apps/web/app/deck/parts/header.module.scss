@@ -12,7 +12,7 @@
   }
 
   flex: none;
-  display: flex;
+  display: var(--terminal-head, flex);
   align-items: center;
   gap: t.space(3);
   min-block-size: t.space(12);

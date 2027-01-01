@@ -6,7 +6,7 @@ import { iconArrowUp } from '@ultimat3/ui/icons/arrow-up';
 import { iconPaperclip } from '@ultimat3/ui/icons/paperclip';
 import { iconSquare } from '@ultimat3/ui/icons/square';
 import { iconX } from '@ultimat3/ui/icons/x';
-import { createMemo, createSignal, createUniqueId, For, Show } from 'solid-js';
+import { createMemo, createSignal, createUniqueId, For, onCleanup, Show } from 'solid-js';
 import { IconButton } from '../parts/button';
 import { percent } from '../parts/format';
 import { useT } from '../parts/text';
@@ -18,6 +18,7 @@ import styles from './composer.module.scss';
 import { useSession } from './feed-context';
 import { OfferList, offerId } from './offer-list';
 import { type Model, meantBy, type Offer, offered, wantsModels } from './offers';
+import { fieldOf, onWay, sayOn } from './on-way';
 import { createUploads, type Upload } from './uploads';
 
 export interface ComposerHandle {
@@ -31,6 +32,8 @@ export interface ComposerProps {
   /** Rejects when the line did not reach lol; it is then back in the field. */
   readonly onSend: (line: string) => Promise<void>;
 }
+
+const joined = (...parts: readonly string[]): string => parts.filter(Boolean).join('\n');
 
 /** With a finger Enter is a new line and a button sends. */
 const byFinger = (): boolean => matchMedia('(pointer: coarse)').matches;
@@ -66,7 +69,9 @@ export function Composer(props: ComposerProps): JSX.Element {
   const { id, session } = useSession();
   const listId = createUniqueId();
   const kept = readDraft(() => localStorage, id);
-  const [text, setText] = createSignal(kept.text);
+  // What an earlier page has sent and had no answer to. Of a line of this one the answer comes yet.
+  const unsure = onWay(id).length === 0 ? (kept.sent ?? []) : [];
+  const [text, setText] = createSignal(joined(...unsure, kept.text));
   const [chosen, setChosen] = createSignal<As | undefined>(kept.as);
   const [at, setAt] = createSignal(0);
   const [shut, setShut] = createSignal(false);
@@ -80,7 +85,7 @@ export function Composer(props: ComposerProps): JSX.Element {
   const marked = (): Offer | undefined => offers()[Math.min(at(), offers().length - 1)];
 
   const keep = (next: string, nextAs: As | undefined): void =>
-    writeDraft(() => localStorage, id, { text: next, as: nextAs });
+    writeDraft(() => localStorage, id, { text: next, as: nextAs, sent: onWay(id) });
   const type = (next: string): void => {
     setText(next);
     setAt(0);
@@ -118,6 +123,21 @@ export function Composer(props: ComposerProps): JSX.Element {
     type(next);
   });
 
+  let isGone = false;
+  /** One that was refused goes before what was typed since: that is the reader's. */
+  const ended = (refused: string | undefined): void => {
+    const since = isGone ? readDraft(() => localStorage, id).text : (field?.value ?? '');
+    if (refused === undefined) {
+      setChosen(undefined);
+      keep(since, undefined);
+    } else type(joined(refused, since));
+  };
+  const leave = fieldOf(id, ended);
+  onCleanup(() => {
+    isGone = true;
+    leave();
+  });
+
   const send = async (): Promise<void> => {
     const line = lineOf(field?.value ?? '', as(), situation());
     if (line === '' || uploads.busy()) return;
@@ -126,7 +146,7 @@ export function Composer(props: ComposerProps): JSX.Element {
       write(`${line} `);
       return;
     }
-    const before = text();
+    const before = field?.value ?? '';
     type('');
     if (field !== undefined) field.value = '';
     if (meant === 'close') {
@@ -140,16 +160,9 @@ export function Composer(props: ComposerProps): JSX.Element {
       });
       return;
     }
-    try {
-      await props.onSend(line);
-      setChosen(undefined);
-      keep(field?.value ?? '', undefined);
-    } catch (error) {
-      toast.fail(error);
-      // What was typed since is the reader's: the refused line goes before it.
-      const since = field?.value ?? '';
-      type(since === '' ? before : `${before}\n${since}`);
-    }
+    const said = sayOn(id, before, () => props.onSend(line), ended);
+    keep('', chosen());
+    await said.catch(toast.fail);
   };
 
   const take = (offer: Offer | undefined): void => {

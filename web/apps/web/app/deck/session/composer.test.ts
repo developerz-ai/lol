@@ -1,11 +1,28 @@
 // The line to lol as a browser runs it: what is sent, what is kept, what is offered.
 import { expect, test } from '@ultimat3/testing';
-import { describeStage } from '../../../test/stage';
+import { type Driver, describeStage } from '../../../test/stage';
 import { at } from './sample';
 
 const FIELD = 'main textarea';
 const LIST = 'div[role="listbox"]';
 const later = 1_766_660_000_000;
+const fieldSays = (it: Driver): string =>
+  (it.page().find(FIELD) as unknown as HTMLTextAreaElement | null)?.value ?? 'no field';
+
+describeStage(
+  'task-works',
+  (it) => {
+    test('a line that was on its way when the page went stands in the field, and nothing sends it', async () => {
+      await it.until(() => it.page().find(FIELD) !== null);
+      expect(fieldSays(it)).toBe('also the docs\nand the tests');
+      await it.settle();
+      expect(it.asked('session.say')).toEqual([]);
+      await it.type(FIELD, '');
+      expect(it.kept.has('lol.draft.home/1')).toBe(false);
+    });
+  },
+  { kept: { 'lol.draft.home/1': '{"text":"and the tests","sent":["also the docs",7]}' } },
+);
 
 describeStage('task-works', (it) => {
   test('a line to a lol that works goes as it is, and stands there until lol wrote it down', async () => {
@@ -24,7 +41,15 @@ describeStage('task-works', (it) => {
     expect(await it.key(FIELD, 'Enter')).toBe(true);
     expect(it.asked('session.say')).toEqual([{ session: 'home/1', text: 'also the docs' }]);
     expect(it.text('main')).toContain('also the docson its way to lol');
+    // Loaded anew now, the page has only this to know it from.
+    expect(fieldSays(it)).toBe('');
+    expect(it.kept.get('lol.draft.home/1')).toContain('also the docs');
+    await it.type(FIELD, 'and the tests');
+    expect(it.kept.get('lol.draft.home/1')).toMatch(/and the tests.*also the docs/);
     arrive();
+    await it.settle();
+    expect(it.kept.get('lol.draft.home/1')).toBe('{"text":"and the tests"}');
+    await it.type(FIELD, '');
     it.stage().push('home/1', at([{ t: 'say', text: 'also the docs' }], later));
     await it.settle();
     expect(it.text('main')).not.toContain('on its way to lol');
@@ -39,6 +64,31 @@ describeStage('task-works', (it) => {
     await it.press('Send');
     expect(it.text()).toContain('box-1 does not answer.');
     expect(it.kept.get('lol.draft.home/1')).toContain('lost?');
+    it.stage().answer('session.say', () => null);
+    await it.type(FIELD, '');
+  });
+
+  test('a line that is refused after one went away and came back is in the field one sees', async () => {
+    let refuse = (): void => undefined;
+    it.stage().answer(
+      'session.say',
+      () =>
+        new Promise((_, fail) => {
+          refuse = () => fail(it.stage().refuse({ code: 'offline', message: 'Not now.' }));
+        }),
+    );
+    await it.type(FIELD, 'lost again?');
+    await it.press('Send');
+    it.stage().nav.go({ at: 'fleet' });
+    await it.until(() => it.page().find(FIELD) === null);
+    it.stage().nav.go({ at: 'session', session: 'home/1' });
+    await it.until(() => it.page().find(FIELD) !== null);
+    // It is on its way, and may arrive yet.
+    expect(fieldSays(it)).toBe('');
+    await it.type(FIELD, 'and this');
+    refuse();
+    await it.until(() => fieldSays(it) === 'lost again?\nand this');
+    expect(it.kept.get('lol.draft.home/1')).toBe('{"text":"lost again?\\nand this"}');
     it.stage().answer('session.say', () => null);
     await it.type(FIELD, '');
   });

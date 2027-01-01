@@ -1,6 +1,7 @@
 // A server with a few files behind the stage: what the window makes, moves and throws away there is
 // so, and git says of it what it would.
-import type { ChangedFile, FileList } from '@web/protocol';
+import { type ChangedFile, type FileList, MAX_FILE_BYTES } from '@web/protocol';
+import { partNear } from '../../../packages/relay/dev/part-near';
 import type { Driver } from './stage';
 
 export interface Server {
@@ -95,10 +96,20 @@ export const serve = (
       : { files: [], more: false };
   });
   answer('files.names', () => ({ names: [...files.keys()], more: false }));
-  answer('files.read', ({ path }) => {
+  answer('files.read', ({ path, near }) => {
     const text = files.get(nameOf(path));
     if (text === undefined) throw refuse({ code: 'not_found', message: 'It is not there.' });
-    return { text, stamp: `of ${text}` };
+    const all = new TextEncoder().encode(text);
+    if (near === undefined || all.length <= MAX_FILE_BYTES) return { text, stamp: `of ${text}` };
+    const { bytes, part } = partNear(all, near);
+    return { text: new TextDecoder().decode(bytes), stamp: `of a part ${part.from}`, part };
+  });
+  answer('files.write', ({ path, text, stamp }) => {
+    if (stamp !== `of ${files.get(nameOf(path))}`) {
+      throw refuse({ code: 'changed', message: 'The file has changed meanwhile.' });
+    }
+    files.set(nameOf(path), text);
+    return { stamp: `of ${text}` };
   });
   answer('files.before', ({ path }) => ({ text: commit.get(nameOf(path)) ?? null }));
   answer('files.make', ({ path, kind }) => {

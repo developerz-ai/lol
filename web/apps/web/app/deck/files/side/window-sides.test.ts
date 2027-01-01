@@ -326,7 +326,8 @@ const sides = (it: Driver): void => {
     (all('dialog [data-row]')[1] as unknown as HTMLElement).focus();
     const heard: string[] = [];
     const file = it.page().find('dialog [data-file]') as unknown as HTMLElement;
-    file.dispatchEvent = (event) => heard.push((event as KeyboardEvent).key) > 0;
+    // It goes on to another change in it, and says so.
+    file.dispatchEvent = (event) => heard.push((event as KeyboardEvent).key) === 0;
     expect(await press('F7', { key: 'F7' })).toBe(true);
     expect([isIn(), heard, tabs()]).toEqual([true, ['F7'], ['<src/a.ts>']]);
   });

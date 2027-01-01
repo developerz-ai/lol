@@ -13,6 +13,8 @@ export interface Changed {
   readonly count: () => Count | undefined;
   /** Whether there is something to look at. While nobody knows yet, git has said so. */
   readonly isAny: () => boolean;
+  /** Nobody knows yet, and is about to. */
+  readonly isComing: () => boolean;
 }
 
 const countOf = (hunks: readonly Hunk[]): Count => ({
@@ -24,6 +26,8 @@ export const createChanged = (file: {
   readonly before: Before;
   /** `undefined` until it is read. */
   readonly text: () => string | undefined;
+  /** Only a part of it is here: it is compared with nothing. */
+  readonly isPart: () => boolean;
   readonly change: () => ChangedFile | undefined;
   readonly root: () => string | undefined;
 }): Changed => {
@@ -31,11 +35,12 @@ export const createChanged = (file: {
   const was = createMemo((): string | undefined => before.text() ?? undefined);
   const hunks = createMemo((): readonly Hunk[] => {
     const [then, now] = [was(), file.text()];
-    return then === undefined || now === undefined ? [] : hunksOf(then, now);
+    return then === undefined || now === undefined || file.isPart() ? [] : hunksOf(then, now);
   });
   /** All of it: then no line has a mark, as each would. */
   const isNew = (): boolean => before.text() === null && file.change() !== undefined;
   const count = createMemo((): Count | undefined => {
+    if (file.isPart()) return undefined;
     const all = isNew()
       ? { added: linesOf(file.text() ?? '').length, removed: 0 }
       : countOf(hunks());
@@ -44,10 +49,12 @@ export const createChanged = (file: {
   return {
     ...{ was, hunks, count },
     isAny: createMemo((): boolean => {
-      if (before.isNever()) return false;
+      if (before.isNever() || file.isPart()) return false;
       if (before.text() !== undefined && file.text() !== undefined) return count() !== undefined;
       // An older relay does not say where the repository is, and has nothing to compare with.
       return file.change() !== undefined && file.root() !== undefined;
     }),
+    isComing: () =>
+      file.change() !== undefined && before.text() === undefined && before.why() === undefined,
   };
 };

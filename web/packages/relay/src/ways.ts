@@ -24,8 +24,8 @@ export const wayOf = (
   let since = now();
   return (box) => {
     const is = { online: 'up', offline: 'down', refused: 'down' }[box.state as string];
-    // Between the two: it is on its way, or is set up.
-    if (is !== 'up' && is !== 'down') return;
+    // Between the two: it is on its way, is set up, or is new and waits for a yes to its key.
+    if ((is !== 'up' && is !== 'down') || box.why?.isFirst) return;
     if (is === was && (is === 'up' || box.why?.code === why)) return;
     const lasted = span(now() - since);
     const who = `${login()}: ${box.name}`;

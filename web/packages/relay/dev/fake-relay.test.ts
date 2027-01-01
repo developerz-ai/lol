@@ -267,10 +267,15 @@ test('a shell moves, runs what is in front, is split, and ends with a code', asy
 test('servers: added through every step, refused, silent, signed in to GitHub', async () => {
   const { page, hello } = await open({ scenario: 'empty' });
   await hello();
-  const add = (host: string, more = {}) =>
-    page.ask('box.add', { host, port: 22, user: 'root', ...more });
-  const good = await add('203.0.113.9');
   const now = (id: string) => page.of('box').findLast(({ box }) => box.id === id)?.box;
+  const add = async (host: string, more = {}) => {
+    const box = await page.ask('box.add', { host, port: 22, user: 'root', ...more });
+    await page.until(() => now(box.id)?.why !== undefined);
+    const { isFirst, seen = '' } = now(box.id)?.why ?? {};
+    if (isFirst) await page.ask('box.reconnect', { box: box.id, accept: seen });
+    return box;
+  };
+  const good = await add('203.0.113.9');
   await page.until(() => now(good.id)?.state === 'online');
   expect(
     now(good.id)
@@ -300,11 +305,12 @@ test('servers: added through every step, refused, silent, signed in to GitHub', 
     'clone_failed',
   );
   const refused = await add('refused.example.com');
-  await page.until(() => now(refused.id)?.state === 'refused');
+  await page.until(() => now(refused.id)?.why?.code === 'refused');
   const silent = await add('offline.example.com');
   await page.until(() => now(silent.id)?.why?.code === 'offline');
   await page.ask('box.remove', { box: silent.id });
-  await add('refused.example.com', { port: 23, password: 'pw' });
+  const withPassword = await add('refused.example.com', { port: 23, password: 'pw' });
+  await page.until(() => now(withPassword.id)?.state === 'setup');
 });
 
 test('providers and keys answer as real ones would', async () => {

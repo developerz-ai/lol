@@ -281,6 +281,30 @@ describeStage(
       expect(main()).toContain('It does not take the password.');
     });
 
+    test('3: a new server shows its key as ssh does, and one press goes on', async () => {
+      const [, shop = ''] = boxes();
+      const first = {
+        code: 'host_key_changed',
+        message: 'Nobody has said yet that this is the right server.',
+        seen: 'SHA256:abc',
+        keyType: 'ECDSA',
+        isFirst: true,
+      } as const;
+      it.stage().setBox(shop, { state: 'refused', why: first });
+      await it.settle();
+      expect(main()).toContain('Is this your server?');
+      expect(main()).toContain('ECDSA key fingerprint is SHA256:abc');
+      expect(main()).toContain('ssh-keygen -lf /etc/ssh/ssh_host_ecdsa_key.pub');
+      expect(main()).not.toContain('reinstall');
+      expect(it.button('Sign in with password')).toBeUndefined();
+      it.stage().answer('box.reconnect', () => {
+        throw it.stage().refuse({ code: 'offline', message: 'The relay is away.' });
+      });
+      await it.press('Yes, connect');
+      expect(it.asked('box.reconnect').at(-1)).toEqual({ box: shop, accept: 'SHA256:abc' });
+      expect(main()).toContain('The relay is away.');
+    });
+
     test('3: a server with another identity gets no password before its owner knows it', async () => {
       const [, shop = ''] = boxes();
       const changed = {
@@ -294,8 +318,9 @@ describeStage(
       expect(main()).toContain('SHA256:abc');
       expect(it.button('Sign in with password')).toBeUndefined();
       it.stage().answer('box.reconnect', () => null);
+      const before = it.asked('box.reconnect').length;
       await it.press('Yes, it is mine');
-      expect(it.asked('box.reconnect').at(-1)).not.toHaveProperty('accept');
+      expect(it.asked('box.reconnect')).toHaveLength(before);
       await it.press('Trust it');
       expect(it.asked('box.reconnect').at(-1)).toEqual({ box: shop, accept: 'SHA256:abc' });
       await it.press('No');

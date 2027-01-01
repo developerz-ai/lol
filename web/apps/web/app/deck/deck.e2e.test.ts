@@ -16,6 +16,7 @@ import {
   type PageLike,
   pressKey,
   realClock,
+  setViewport,
 } from '@ultimat3/testing';
 import type { LinkEvent } from '@web/protocol';
 import { ssh } from '../../../../packages/relay/src/box';
@@ -241,12 +242,33 @@ e2eTest(
     await it.fill('Servers', `dev@${BOX}:${box.port}`);
     await it.fill('Password of the server', BOX_PASSWORD);
     await it.press('Add server');
+    // Nothing goes there before somebody has said yes to the key it shows; then the password does.
+    await it.says(`ED25519 key fingerprint is ${box.fingerprint}`);
+    expect(box.logins).toEqual([]);
+    await it.press('Yes, connect');
 
     // This button is there once the server is online and set up.
     await it.press(`New terminal on ${BOX}`);
     await it.enter('echo hello $((6 * 7))');
     await it.prints('hello 42');
     const terminal = await it.run<string>('location.hash');
+
+    // A phone on its side: the terminal stands on the keyboard, whatever little can be seen over it.
+    const [width, height] = await it.run<[number, number]>('[innerWidth, innerHeight]');
+    const ends = (bottom: number): string =>
+      `document.querySelector('[data-state="live"]').getBoundingClientRect().bottom === ${bottom}`;
+    const tabs = `document.querySelector('main [role="tablist"]').checkVisibility()`;
+    const covers = (left: string): Promise<boolean> =>
+      it.run(`${left} && visualViewport.dispatchEvent(new Event('resize'))`);
+    await setViewport(page, { width: 830, height: 412 });
+    await it.until(`${ends(412)} && ${tabs}`);
+    await covers(
+      `Object.defineProperty(visualViewport, 'height', { configurable: true, value: 192 })`,
+    );
+    await it.until(ends(192));
+    await covers('delete visualViewport.height');
+    await it.until(`${ends(412)} && ${tabs}`);
+    await setViewport(page, { width, height });
 
     // A path that was printed opens its file, with the tree beside it.
     await it.enter('clear; grep -Hn total workspace/shop/src/cart.ts');

@@ -133,11 +133,15 @@ export interface StartSession {
 }
 
 export interface OpenWith {
-  /** Used once, to put the member's key there, and never stored. */
+  /**
+   * Used once, to put the member's key there, and never stored. Given before anybody said yes to
+   * the host key it waits for that `accept`, in memory and for minutes.
+   */
   readonly password?: string;
   /**
-   * The fingerprint of the host key that may take the place of the pinned one: `Problem.seen` of a
-   * `host_key_changed`, after a person said yes. Any other key is refused as before.
+   * The fingerprint of the host key that is pinned, in the place of another or as the first one:
+   * `Problem.seen` of a `host_key_changed`, after a person said yes. Any other key is refused as
+   * before.
    */
   readonly accept?: string;
 }
