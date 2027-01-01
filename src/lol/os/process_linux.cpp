@@ -461,7 +461,8 @@ bool lower_thread_priority(int nice) noexcept {
     // 0 = the calling thread (Linux schedules threads, not processes). Not SCHED_IDLE nor the
     // idle I/O class: on a busy box those starve the thread for seconds.
     const sched_param param{};
-    const bool cpu = ::sched_setscheduler(0, SCHED_BATCH, &param) == 0 &&
+    // Not by libc's own function: musl's, in the binary that ships, only ever says ENOSYS.
+    const bool cpu = ::syscall(SYS_sched_setscheduler, 0, SCHED_BATCH, &param) == 0 &&
                      ::setpriority(PRIO_PROCESS, static_cast<id_t>(::gettid()), nice) == 0;
     // ioprio_set(IOPRIO_WHO_PROCESS, this thread, best effort, lowest level): no glibc wrapper.
     constexpr int kWhoProcess = 1;
