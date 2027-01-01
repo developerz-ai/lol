@@ -1,7 +1,7 @@
 // relay.db: who is a member, and through `MemberStore` what is theirs.
 import { Database, SQLiteError } from 'bun:sqlite';
 import {
-  existsSync,
+  lstatSync,
   mkdtempSync,
   readdirSync,
   realpathSync,
@@ -213,6 +213,9 @@ const relayOf = (path: string): string | null =>
         .get(PROBE)?.seal ?? null,
   );
 
+/** Also a link that leads nowhere. */
+const isThere = (path: string): boolean => lstatSync(path, { throwIfNoEntry: false }) !== undefined;
+
 /** What SQLite keeps beside a database in use. */
 const besides = (path: string): readonly string[] => [`${path}-wal`, `${path}-shm`];
 
@@ -237,7 +240,8 @@ const forgetHalves = (path: string): void => {
     if (!name.startsWith(half) || name.length !== half.length + 6) continue;
     const at = join(dirname(path), name);
     const isOurs =
-      statSync(at).isDirectory() && readdirSync(at).every((one) => /^copy\.db/.test(one));
+      statSync(at).isDirectory() &&
+      readdirSync(at).every((one) => /^copy\.db(-journal|-wal|-shm)?$/.test(one));
     if (isOurs) rmSync(at, { recursive: true, force: true });
   }
 };
@@ -252,7 +256,7 @@ export const backup = (from: string, to: string): void => {
     return relay !== null && relay === relayOf(from) && realpathSync(to) !== realpathSync(from);
   };
   // What stands beside a copy is the copy's; without one it is somebody else's.
-  const others = existsSync(to) ? [to].filter(() => !isCopy()) : besides(to).filter(existsSync);
+  const others = isThere(to) ? [to].filter(() => !isCopy()) : besides(to).filter(isThere);
   if (others[0] !== undefined) throw new NoCopy({ path: others[0] });
   const half = mkdtempSync(halfOf(to));
   try {

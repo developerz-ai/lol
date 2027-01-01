@@ -2,6 +2,7 @@ import { Database } from 'bun:sqlite';
 import { afterAll, expect, test } from 'bun:test';
 import {
   existsSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
@@ -332,6 +333,12 @@ test('a backup takes the place of the one before, and of nothing else', () => {
   expect([theirs, other].map((file) => readFileSync(file))).toEqual(whole);
   writeFileSync(join(home, 'daily-new.db-wal'), 'mine');
   expect(() => backup(path, join(home, 'daily-new.db'))).toThrow('daily-new.db-wal is there');
+  for (const nowhere of ['daily-gone.db', 'daily-alone.db-shm']) {
+    symlinkSync(join(home, 'nowhere'), join(home, nowhere));
+    const wanted = join(home, nowhere.replace('-shm', ''));
+    expect(() => backup(path, wanted)).toThrow(`${nowhere} is there`);
+    expect(lstatSync(join(home, nowhere)).isSymbolicLink()).toBe(true);
+  }
   expect(readFileSync(join(home, 'daily-new.db-wal'), 'utf8')).toBe('mine');
   // What only has such a name is not its to delete.
   mkdirSync(`${copy}.half-abc123`);
@@ -343,7 +350,7 @@ test('a backup takes the place of the one before, and of nothing else', () => {
   store.close();
   // Looking into another relay's leaves what SQLite keeps beside one in use.
   const ours = readdirSync(home).filter((name) => /^daily(?!-other.db-)/.test(name));
-  expect(ours).toHaveLength(8);
+  expect(ours).toHaveLength(10);
 });
 
 test('after an update that did not work the relay from before finds what it can read', () => {
@@ -399,7 +406,7 @@ test('half a copy never goes over data that is whole', () => {
   mkdirSync(`${path}.before.half-abc123`);
   writeFileSync(`${path}.before.half-abc123/copy.db`, 'SQLite format 3');
   mkdirSync(`${path}.before.half-theirs`);
-  writeFileSync(`${path}.before.half-theirs/notes`, 'mine');
+  writeFileSync(`${path}.before.half-theirs/copy.db.notes`, 'mine');
   keep(path);
   const left = readdirSync(home).filter((name) => name.startsWith('half.db.'));
   expect(left.toSorted()).toEqual(['half.db.before', 'half.db.before.half-theirs']);
