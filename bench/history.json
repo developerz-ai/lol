@@ -336,5 +336,18 @@
       "stream_rss_mb": 25.836,
       "first_token_ms": 7.241
     }
+  },
+  {
+    "release": "v1.17.0",
+    "date": "2027-01-01",
+    "machine": "AMD EPYC 7763 64-Core Processor, 4 cores, Ubuntu 24.04.5 LTS",
+    "source": "https://github.com/developerz-ai/lol/actions/runs/53091072432",
+    "metrics": {
+      "startup_ms": 0.933,
+      "binary_mb": 16.990,
+      "idle_rss_mb": 13.191,
+      "stream_rss_mb": 20.109,
+      "first_token_ms": 9.231
+    }
   }
 ]

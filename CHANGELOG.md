@@ -2,7 +2,7 @@
 
 What each version of lol changes for you, one file per version. How to update, and what never breaks in a 1.x: [Upgrading](docs/guide/upgrading.md).
 
-- [Unreleased](docs/changelog/next.md) · lol is 1.8 MiB smaller on Linux, and its daily upkeep runs last in line.
+- [1.17.1](docs/changelog/1.17.1.md) · 2027-01-01 · lol is 1.8 MiB smaller on Linux, and its daily upkeep runs last in line.
 - [1.17.0](docs/changelog/1.17.0.md) · 2027-01-01 · lol on the web shows what changed in your repository, and a session goes on after a switch of models.
 - [1.16.3](docs/changelog/1.16.3.md) · 2026-12-31 · What a program said is searched for keys before lol picks a line of it.
 - [1.16.2](docs/changelog/1.16.2.md) · 2026-12-31 · lol no longer writes `«redacted»` over a key it knows.
