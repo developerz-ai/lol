@@ -269,13 +269,13 @@ asio::awaitable<void> Job::await_begin() {
         }
         if (!told && spec_.on_queue && queued_.load() >= kInQueue) {
             told = true;
-            spec_.on_queue(true);
+            spec_.on_queue(true, false);
         }
         queue_timer_.expires_after(next_look(steady_clock::now() - put_in));
         co_await queue_timer_.async_wait(asio::as_tuple(asio::use_awaitable));
     }
     if (told) {
-        spec_.on_queue(false);
+        spec_.on_queue(false, !begun_);
     }
     spec_.begun = {}; // and the file it looks at goes
 }

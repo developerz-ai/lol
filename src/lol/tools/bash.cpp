@@ -806,7 +806,7 @@ stand_in_line(HeavyGate& gate, Weight weight, std::string line, const Ctx& ctx) 
     // Here, and by no destructor: one runs for a frame that lol's end throws away, too, and whoever
     // was told is gone by then.
     if (*told) {
-        tell(ctx.agent.name, line, {}, false);
+        tell(ctx.agent.name, line, {.gave_up = !got || !*got}, false);
     }
     if (failed) {
         std::rethrow_exception(failed);
@@ -1140,8 +1140,9 @@ asio::awaitable<ToolResult> run_bash(const Args& args, Ctx& ctx, std::int64_t st
             // Copies: it may wait on in the background when this call has returned.
             spec.on_queue = [tell = svc.on_heavy_wait,
                              agent = ctx.agent.name,
-                             line = name_of(config::scrubbed(command, known))](bool waits) {
-                tell(agent, line, {}, waits);
+                             line = name_of(config::scrubbed(command, known))](bool waits,
+                                                                               bool gave_up) {
+                tell(agent, line, {.gave_up = gave_up}, waits);
             };
         }
     }

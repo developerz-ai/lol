@@ -54,8 +54,9 @@ struct JobSpec {
     // command itself has begun. Until it has, no silence counts and no time of its own passes.
     // Empty: it begins at once.
     std::function<std::optional<std::chrono::milliseconds>()> begun{};
-    // That it waits there, two seconds after it was put in; then `false`, once that is over.
-    std::function<void(bool waits)> on_queue{};
+    // That it waits there, two seconds after it was put in; then `waits` false, once that is over,
+    // and whether it gave up: it ended and had not begun.
+    std::function<void(bool waits, bool gave_up)> on_queue{};
     std::function<const config::Scrubber*()> scrubber{}; // Services::scrubber, for its output
 };
 

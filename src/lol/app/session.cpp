@@ -724,7 +724,7 @@ std::expected<void, Error> Session::open_tools() {
                    std::string_view command,
                    const tools::HeavyWait& wait,
                    bool waits) {
-                facts_->queued(agent, command, waits);
+                facts_->queued(agent, command, waits || wait.gave_up);
                 fanout_.on_queue(agent, command, wait, waits);
             },
         .skills = nullptr, // these two need the project and the session: open_agent()

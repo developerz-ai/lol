@@ -115,9 +115,9 @@ public:
                std::string_view result,
                const std::stop_token& stop);
     void task_ended(const std::string& task, std::string result, const std::stop_token& stop);
-    // The command of `agent`'s that lol calls `name` waits for a heavy slot, or waits no more: it
-    // has one, or it was stopped.
-    void queued(std::string_view agent, std::string_view name, bool waits);
+    // The command of `agent`'s that lol calls `name` waits for a heavy slot, or was stopped there;
+    // with `not_begun` false it has one.
+    void queued(std::string_view agent, std::string_view name, bool not_begun);
     // agent::Toolbox::files_now(): a TreePrint of the checkout `cwd` is in, as text. From where
     // starts() is, for kLookBound at most.
     [[nodiscard]] std::string files_now(const std::filesystem::path& cwd,

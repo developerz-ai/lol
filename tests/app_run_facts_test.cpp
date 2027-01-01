@@ -116,8 +116,14 @@ TEST_CASE("run facts: a check stopped while it waited for a slot never ran, and 
     }
     SECTION("the stop takes it out of the queue first") {
         r.now += 20s;
-        r.facts->queued("main", "make test", false);
+        r.facts->queued("main", "make test", true);
         CHECK(r.facts->check_rows().unknown == never);
+    }
+    SECTION("stopped as soon as it got its slot: it ran") {
+        r.now += 20s;
+        r.facts->queued("main", "make test", false);
+        r.now += 500ms;
+        CHECK(r.facts->check_rows().unknown == Names{"make test (stopped after 0s)"});
     }
     SECTION("it got its slot: the time it ran, not the time it waited") {
         r.now += 20s;

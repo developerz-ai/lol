@@ -1165,7 +1165,9 @@ struct Told {
             lines.push_back(std::format(
                 "{} {} {}{}",
                 agent,
-                waits ? "waits:" : "is through:",
+                waits          ? "waits:"
+                : wait.gave_up ? "gave up:"
+                               : "is through:",
                 command,
                 wait.holder.empty()
                     ? ""
@@ -1286,10 +1288,12 @@ TEST_CASE("the user is told which command waits for a heavy slot, and when that 
           std::format("main waits: {} (make all of /src/other, 1 ahead)", line));
     CHECK_FALSE(
         lol::test::run_until(h.io, [&] { return told.lines.size() > 1; }, milliseconds(20)));
+    bool ran = false;
     SECTION("it gets the slot") {
         gate.holder.clear();
         REQUIRE(over(call));
         CHECK(call.get().content.starts_with("exit=0"));
+        ran = true;
     }
     SECTION("it gives up its place for a line of the user's") {
         user.type();
@@ -1307,7 +1311,7 @@ TEST_CASE("the user is told which command waits for a heavy slot, and when that 
         CHECK_THROWS_AS(call.get(), std::runtime_error);
     }
     REQUIRE(told.lines.size() == 2);
-    CHECK(told.lines.back() == std::format("main is through: {}", line));
+    CHECK(told.lines.back() == std::format("main {}: {}", ran ? "is through" : "gave up", line));
 }
 
 TEST_CASE("a server behind a build gives its heavy slot to the next build",
