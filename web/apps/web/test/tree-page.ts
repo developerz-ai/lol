@@ -43,13 +43,19 @@ export const treePage = (it: Driver) => {
     get commit() {
       return opened().commit;
     },
-    get staged() {
-      return opened().staged;
-    },
     refuse: (...of) => opened().refuse(...of),
+    hold: () => opened().hold(),
   };
   let count = 0;
-  const rows = (): readonly Element[] => it.page().all('dialog [role="treeitem"]');
+  const rows = (): readonly Element[] => it.page().all('dialog [role="treeitem"][tabindex]');
+  /** What a tree holds for who hears it, its groups and then what is in those: rows alone. */
+  const held = (): readonly (string | null)[] => {
+    const within = (one: Element | null) => [...((one?.children ?? []) as unknown as Element[])];
+    const groups = within(it.page().find('dialog [role="tree"]'));
+    return [...groups, ...groups.flatMap(within)]
+      .map((one) => one.getAttribute('role'))
+      .filter((role, at, all) => all.indexOf(role) === at);
+  };
   const nameOn = (row: Element | undefined): string =>
     (row?.children[1] as Element | undefined)?.textContent.trim() ?? '';
   const row = (name: string): Element => {
@@ -75,18 +81,21 @@ export const treePage = (it: Driver) => {
     count += 5000;
     await fire(row(name), 'keydown', { key: press, timeStamp: count, ...more });
   };
-  /** The menu of a row, by the button of the mouse. */
-  const menu = async (name: string): Promise<readonly string[]> => {
-    await fire(row(name), 'contextmenu', { clientX: 10, clientY: 20 });
-    return it
-      .page()
-      .all('dialog [role="menuitem"]')
-      .map((each) => each.textContent);
+  const items = (): readonly Element[] => it.page().all('dialog [role="menuitem"]');
+  /** What an entry of a menu is called, and the key beside it. */
+  const entry = (item: Element): readonly string[] =>
+    (item.children as unknown as readonly Element[])
+      .map((each) => each.textContent)
+      .filter((words) => words !== '');
+  /** The menu of a row, by the button of the mouse; without one that of the folder on top. */
+  const menu = async (name?: string): Promise<readonly string[]> => {
+    const on = name === undefined ? it.page().find('dialog [role="tree"]') : row(name);
+    await fire(on ?? 'none', 'contextmenu', { clientX: 10, clientY: 20 });
+    return items().map((each) => entry(each)[0] ?? '');
   };
   /** In the menu: the buttons over the tree have some of its words as well. */
   const choose = async (words: string): Promise<void> => {
-    const items = it.page().all('dialog [role="menuitem"]');
-    await fire(items.find((each) => each.textContent === words) ?? 'none', 'click');
+    await fire(items().find((each) => entry(each)[0] === words) ?? 'none', 'click');
   };
   const stateOf = (name: string): string | null | undefined =>
     rows()
@@ -102,6 +111,19 @@ export const treePage = (it: Driver) => {
   const enter = async (): Promise<void> => {
     await fire(field() as never, 'keydown', { key: 'Enter' });
   };
+  /** Under the name that is typed: where it will be. */
+  const lands = (): string => {
+    const id = field().getAttribute('aria-describedby');
+    const all = it.page().all('dialog [role="tree"] p');
+    return all.find((each) => each.getAttribute('id') === id)?.textContent ?? '';
+  };
+  /** The path of the first file that is open. */
+  const openTab = (): string | null | undefined =>
+    it
+      .page()
+      .all('dialog [role="tab"]')
+      .map((each) => each.getAttribute('title'))
+      .find((title) => title?.startsWith('/'));
   const fault = (): string => it.text('dialog [role="tree"] [role="alert"]');
   const last = (call: string): unknown => it.asked(call).at(-1);
 
@@ -135,7 +157,8 @@ export const treePage = (it: Driver) => {
     tab.clear();
   };
   return {
-    ...{ server, rows, nameOn, row, names, focused, fire, key, menu, choose, stateOf, isGone },
-    ...{ field, type, enter, fault, last, open, path, again, asks, leave },
+    ...{ server, rows, nameOn, row, names, focused, fire, key, menu, items, entry, choose },
+    ...{ stateOf, isGone, held },
+    ...{ field, type, enter, lands, openTab, fault, last, open, path, again, asks, leave },
   };
 };

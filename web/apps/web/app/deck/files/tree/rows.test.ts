@@ -3,7 +3,16 @@ import type { ChangedFile } from '@web/protocol';
 import { marksOf } from '../marks';
 import type { Folder } from './folders';
 import { createTyping, folderOf, type Press, treeKey } from './keys';
-import { type FieldAt, type Item, isItem, keyOf, shownIn, type TreeRow } from './rows';
+import {
+  type FieldAt,
+  groupsOf,
+  type Item,
+  isItem,
+  keyOf,
+  shownIn,
+  type TreeOf,
+  type TreeRow,
+} from './rows';
 
 /** `a/` is a folder. */
 type Files = Readonly<Record<string, readonly string[]>>;
@@ -62,43 +71,42 @@ const say = (row: TreeRow): string => {
 };
 const drawn = (...given: Parameters<typeof treeOf>) => treeOf(...given).rows.map(say);
 
-test('a chain of folders that hold nothing else is one row, and opens as one', () => {
-  expect(drawn([])).toEqual(['> deep/down/here', '> src', 'a.ts', 'b.ts']);
-  // Folded it is named by what is in them, so that they are read again as well.
-  expect(treeOf([]).dirs).toEqual(['/w', '/w/deep', '/w/deep/down']);
-  const open = treeOf(['/w/deep']);
-  expect(open.rows.map(say)).toEqual([
-    'v deep/down/here',
-    '  x.ts',
-    '  y.ts',
-    '> src',
-    'a.ts',
-    'b.ts',
+test('each folder has a row of its own, also where it is all there is in another one', () => {
+  expect(drawn([])).toEqual(['> deep', '> src', 'a.ts', 'b.ts']);
+  // Of one that is closed nobody has to know what is in it.
+  expect(treeOf([]).dirs).toEqual(['/w']);
+  const open = treeOf(['/w/deep', '/w/deep/down']);
+  expect(open.rows.map(say).slice(0, 4)).toEqual(['v deep', '  v down', '    > here', '> src']);
+  expect(open.dirs).toEqual(['/w', '/w/deep', '/w/deep/down']);
+});
+
+test('where a folder is all there is in another one that is said, so that both open at once', () => {
+  const open = ['/w/deep', '/w/deep/down', '/w/src'];
+  expect([...treeOf(open).alone]).toEqual([
+    ['/w/deep', '/w/deep/down'],
+    ['/w/deep/down', '/w/deep/down/here'],
   ]);
-  expect(open.dirs).toEqual(['/w', '/w/deep', '/w/deep/down', '/w/deep/down/here']);
-  // While nobody knows what is in it, it is one folder; the row stays the same one.
-  const files = { ...FILES, '/w/deep/down': undefined } as unknown as Files;
-  const early = treeOf(['/w/deep'], { files });
-  expect(early.rows.map(say)[0]).toBe('v deep/down');
-  expect(early.dirs.at(-1)).toBe('/w/deep/down');
-  expect(keyOf(early.rows[0] as Item)).toBe(keyOf(open.rows[0] as Item));
-  // What is gone from it still stands in it, so it is no chain.
-  expect(drawn([], { changed: [['/w/deep/old.ts', 'gone']] })[0]).toBe('> deep');
+  // What is gone from it still stands in it, and so does what is about to be made there.
+  const { alone } = treeOf(open, {
+    changed: [['/w/deep/old.ts', 'gone']],
+    field: { dir: '/w/deep/down' },
+  });
+  expect([...alone]).toEqual([]);
+  const list = {
+    dir: '/w/src',
+    more: true,
+    entries: [{ name: 'z', kind: 'dir', size: 1 }],
+  } as const;
+  expect(treeOf(['/w/src'], { folders: { '/w/src': { list } } }).alone.size).toBe(0);
 });
 
-test('the last folder of a chain gets another name in the place of the chain', () => {
+test('a name is typed in the row that gets it, a new one on top of its folder', () => {
+  const open = ['/w/deep', '/w/deep/down'];
   const field = { dir: '/w/deep/down', path: '/w/deep/down/here' };
-  expect(drawn([], { field })).toEqual(['[field]', '> src', 'a.ts', 'b.ts']);
-  expect(drawn(['/w/deep'], { field })[0]).toBe('[field]');
-  // A new one stands beside the only one, so it is no chain any more.
-  expect(
-    drawn(['/w/deep', '/w/deep/down'], { field: { dir: '/w/deep/down' } }).slice(0, 3),
-  ).toEqual(['v deep/down', '  [field]', '  > here']);
-});
-
-test('a link that leads back up makes no row without an end', () => {
-  const files = new Proxy({} as Files, { get: () => ['a/'] });
-  expect(drawn([], { files })).toEqual([`> ${Array(21).fill('a').join('/')}`]);
+  expect(drawn(open, { field }).slice(0, 3)).toEqual(['v deep', '  v down', '    [field]']);
+  expect(drawn(open, { field: { dir: '/w/deep' } }).slice(0, 3)).toEqual([
+    ...['v deep', '  [field]', '  v down'],
+  ]);
 });
 
 test('a folder that is gone has what git knows of it, and nobody asks the server', () => {
@@ -109,7 +117,7 @@ test('a folder that is gone has what git knows of it, and nobody asks the server
     ],
   });
   expect(all.rows.map(say).slice(1, 4)).toEqual(['v lost gone', '  > in gone', '  b.ts gone']);
-  expect([all.dirs, all.gone]).toEqual([['/w', '/w/deep', '/w/deep/down'], ['/w/lost']]);
+  expect([all.dirs, all.gone]).toEqual([['/w'], ['/w/lost']]);
   const [, lost] = all.rows;
   expect(lost).toMatchObject({ at: 2, of: 5, mark: { inside: 2 } });
 });
@@ -144,22 +152,58 @@ test('the field for a name is on top of its folder, or in place of the row that 
   const files = { ...FILES, '/w/src': [] };
   expect(drawn(['/w/src'], { files, field: { dir: '/w/src' } })[3]).toBe('a.ts');
   expect(drawn([], { field: { dir: '/w', path: '/w/a.ts' } })).toEqual([
-    '> deep/down/here',
+    '> deep',
     '> src',
     '[field]',
     'b.ts',
-  ]);
-  // A chain is taken apart where something is about to stand beside a part of it.
-  expect(drawn(['/w/deep'], { field: { dir: '/w/deep' } }).slice(0, 3)).toEqual([
-    'v deep',
-    '  [field]',
-    '  > down/here',
   ]);
 });
 
 const press = (key: string, more: Partial<Press> = {}): Press => ({
   ...{ key, altKey: false, ctrlKey: false, metaKey: false, shiftKey: false },
   ...more,
+});
+
+test('a row that is as it was is the same one, whatever git says once more', () => {
+  const file = { path: '/w/src/one.ts', name: 'src/one.ts', state: 'changed' } as const;
+  const tree = (added: number): TreeOf => ({
+    ...{ dir: '/w', unfolded: new Set(['/w/src']) },
+    // All of it anew with each answer, as it comes over the wire.
+    marks: marksOf([{ ...file }]),
+    files: new Map([[file.path, { ...file, added }]]),
+    folder: (dir) => ({
+      list: {
+        ...{ dir, more: false },
+        entries: (FILES[dir] ?? []).map((name) => ({
+          name: name.replace('/', ''),
+          kind: name.endsWith('/') ? ('dir' as const) : ('file' as const),
+          size: 1,
+        })),
+      },
+    }),
+  });
+  const first = shownIn(tree(1));
+  const again = shownIn(tree(1), first);
+  expect(again.rows.every((row, at) => row === first.rows[at])).toBe(true);
+  const next = shownIn(tree(2), again);
+  const others = next.rows.filter((row, at) => row !== again.rows[at]);
+  expect(others.map(say)).toEqual(['  one.ts']);
+});
+
+test('thousands of rows are laid out a hundred at a time, and a folder that opens moves few', () => {
+  const many = Array.from({ length: 2000 }, (_, n) => `f${String(n).padStart(4, '0')}.ts`);
+  const files = { '/w': ['a/', 'b/', 'c/'], '/w/a': many, '/w/b': many, '/w/c': ['x.ts'] };
+  const one = groupsOf(treeOf(['/w/a'], { files }).rows);
+  expect(one.flatMap(({ rows }) => rows).map(keyOf)).toEqual(
+    treeOf(['/w/a'], { files }).rows.map(keyOf),
+  );
+  expect(Math.max(...one.map(({ rows }) => rows.length))).toBe(100);
+  const two = groupsOf(treeOf(['/w/a', '/w/b'], { files }).rows);
+  const keys = (groups: typeof one) => groups.map(({ key }) => key);
+  expect(new Set(keys(two)).size).toBe(two.length);
+  // Those of the first are what they were, and so is the row that was pressed.
+  expect(keys(two).slice(0, one.length)).toEqual(keys(one));
+  expect(two[one.length - 1]?.rows.map(keyOf)).toEqual(['dir /w/b']);
 });
 
 test('the arrows walk the rows, open a folder and go in, and lead back up', () => {
@@ -175,23 +219,17 @@ test('the arrows walk the rows, open a folder and go in, and lead back up', () =
   };
   expect(after('src', 'ArrowDown')).toBe('one.ts');
   expect(after('a.ts', 'ArrowUp')).toBe('one.ts');
-  expect([after('b.ts', 'ArrowDown'), after('deep/down/here', 'ArrowUp')]).toEqual([
-    undefined,
-    undefined,
-  ]);
-  expect([after('src', 'Home'), after('src', 'End')]).toEqual(['deep/down/here', 'b.ts']);
-  expect([after('src', 'PageDown'), after('a.ts', 'PageUp')]).toEqual(['b.ts', 'deep/down/here']);
-  expect([after('deep/down/here', 'ArrowRight'), after('src', 'ArrowRight')]).toEqual([
-    'unfold',
-    'one.ts',
-  ]);
+  expect([after('b.ts', 'ArrowDown'), after('deep', 'ArrowUp')]).toEqual([undefined, undefined]);
+  expect([after('src', 'Home'), after('src', 'End')]).toEqual(['deep', 'b.ts']);
+  expect([after('src', 'PageDown'), after('a.ts', 'PageUp')]).toEqual(['b.ts', 'deep']);
+  expect([after('deep', 'ArrowRight'), after('src', 'ArrowRight')]).toEqual(['unfold', 'one.ts']);
   expect([
     after('src', 'ArrowLeft'),
     after('one.ts', 'ArrowLeft'),
     after('a.ts', 'ArrowLeft'),
   ]).toEqual(['fold', 'src', undefined]);
   expect(after('a.ts', 'ArrowRight')).toBeUndefined();
-  expect([after('src', 'Enter'), after('deep/down/here', ' '), after('a.ts', 'Enter')]).toEqual([
+  expect([after('src', 'Enter'), after('deep', ' '), after('a.ts', 'Enter')]).toEqual([
     'fold',
     'unfold',
     'show',

@@ -76,12 +76,16 @@ export const STEPS: readonly string[] = [
   `,
 ];
 
+const stepOf = (db: Database): number =>
+  db.query<{ user_version: number }, []>('PRAGMA user_version').get()?.user_version ?? 0;
+
 export const migrate = (db: Database, steps: readonly string[] = STEPS): void => {
-  const row = db.query<{ user_version: number }, []>('PRAGMA user_version').get();
-  const has = row?.user_version ?? 0;
+  const has = stepOf(db);
   if (has > steps.length) throw new TooNew({ has, knows: steps.length });
   for (let step = has; step < steps.length; step += 1) {
     db.transaction(() => {
+      // A command beside the relay may have taken it while this one waited for its turn.
+      if (stepOf(db) > step) return;
       db.run(steps[step] ?? '');
       db.run(`PRAGMA user_version = ${step + 1}`);
     }).immediate();

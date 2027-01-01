@@ -30,6 +30,8 @@ const STEPS: readonly StepId[] = [
 ];
 
 export interface BoxPlot {
+  /** Where it stands; `null`: it cannot find out. Told once it is connected. */
+  readonly country?: string | null;
   readonly cores?: number;
   readonly ram?: number;
   readonly cpu?: number;
@@ -124,6 +126,7 @@ export class ScriptedBox extends ScriptedSessions implements BoxHost {
 
   box(): Box {
     const { id, name, host, port, user, order, limit } = this.spec;
+    const { country = 'DE' } = this.plot ?? {};
     return {
       id,
       name,
@@ -135,7 +138,9 @@ export class ScriptedBox extends ScriptedSessions implements BoxHost {
       order,
       limit,
       recent: this.folderList(),
-      ...(this.facts === undefined ? {} : { facts: this.facts }),
+      ...(this.facts === undefined
+        ? {}
+        : { facts: this.facts, ...(country === null ? {} : { country }) }),
       ...(this.vitals === undefined ? {} : { vitals: this.vitals }),
       setup: this.steps,
       care: {

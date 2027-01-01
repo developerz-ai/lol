@@ -1,13 +1,13 @@
-// Where the tree begins: its repository and the folders down to it, each one press away, and what is
-// done with the tree as a whole. The buttons are there for a hand that is there.
+// Where the tree begins: its repository and the folders down to it, each one press away, and something
+// new in the folder on top, which has no row of its own.
 
 import type { JSX } from '@solidjs/web';
-import { iconCopyMinus } from '@ultimat3/ui/icons/copy-minus';
 import { iconCornerLeftUp } from '@ultimat3/ui/icons/corner-left-up';
 import { iconFilePlus } from '@ultimat3/ui/icons/file-plus';
 import { iconFolderPlus } from '@ultimat3/ui/icons/folder-plus';
 import { For, Show } from 'solid-js';
 import { IconButton } from '../../parts/button';
+import { asShown } from '../../parts/from-relay';
 import { useT } from '../../parts/text';
 import { above } from '../paths';
 import { crumbsOf } from './crumbs-of';
@@ -18,12 +18,11 @@ export function Crumbs(props: {
   readonly root: string | undefined;
   readonly onLead: (dir: string) => void;
   readonly onNew: (kind: 'dir' | 'file') => void;
-  readonly onFoldAll: () => void;
 }): JSX.Element {
   const t = useT();
   return (
     <div class={styles.top}>
-      <span class={styles.crumbs} title={props.dir}>
+      <span class={styles.crumbs} title={asShown(props.dir)}>
         <For each={crumbsOf(props.dir, props.root)} keyed={({ dir }) => dir}>
           {(crumb) => (
             <Show
@@ -43,6 +42,7 @@ export function Crumbs(props: {
           small
           icon={iconFilePlus}
           label={t('tree.newFile')}
+          keys="newFile"
           onClick={() => props.onNew('file')}
         />
         <IconButton
@@ -50,12 +50,6 @@ export function Crumbs(props: {
           icon={iconFolderPlus}
           label={t('tree.newFolder')}
           onClick={() => props.onNew('dir')}
-        />
-        <IconButton
-          small
-          icon={iconCopyMinus}
-          label={t('tree.foldAll')}
-          onClick={() => props.onFoldAll()}
         />
         <IconButton
           small

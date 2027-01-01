@@ -5,6 +5,12 @@
   flex: 1;
   display: grid;
   min-block-size: 0;
+
+  [data-flows] & {
+    @include t.low {
+      flex: 1 0 auto;
+    }
+  }
 }
 
 .box {
@@ -14,6 +20,13 @@
   overscroll-behavior: contain;
   // The reader is held still here, block by block; two that do it fight.
   overflow-anchor: none;
+
+  // `transcript-view.tsx` asks it whether it scrolls, or the page does.
+  [data-flows] & {
+    @include t.low {
+      overflow: visible;
+    }
+  }
 
   &:focus-visible {
     outline: t.stroke(thick) solid t.role('focus');
@@ -89,6 +102,19 @@
   @media (pointer: coarse) {
     min-block-size: t.touch(target);
     padding-inline: t.space(4);
+  }
+
+  // In sight wherever one is in the page, over the line one writes in.
+  [data-flows] & {
+    @include t.low {
+      position: sticky;
+      inset-block-end: t.rem(120px);
+      margin-block-start: calc(-1 * #{t.touch(target)});
+    }
+
+    @include t.low($even: true) {
+      inset-block-end: t.space(3);
+    }
   }
 
   &.asks {

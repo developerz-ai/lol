@@ -44,13 +44,26 @@ std::vector<ServedModel> served(std::string_view provider, std::string_view url)
     return out;
 }
 
-std::vector<ServedModel> openrouter() {
+std::vector<ServedModel> openrouter(std::string_view day = "2026-12-16") {
     std::vector<ServedModel> out;
-    auto models = parse_model_list(fixture_text("openrouter-2026-12-16.json")).value();
+    auto models = parse_model_list(fixture_text(std::format("openrouter-{}.json", day))).value();
     for (auto& m : models) {
         out.push_back({.ref = "openrouter/" + m.id, .info = std::move(m)});
     }
     return out;
+}
+
+// The lists of 2027-01-01, two weeks on: new scores on top, the cheap models where they were.
+const ScoreIndex& index_2027() {
+    static const auto scores = ScoreIndex::parse(fixture_text("eci-scores-2027-01-01.csv")).value();
+    return scores;
+}
+
+// What one vendor sells, at OpenRouter's prices: the vendors' own.
+std::vector<ServedModel> sold_by(std::string_view vendor) {
+    auto models = openrouter("2027-01-01");
+    std::erase_if(models, [&](const ServedModel& m) { return !m.info.id.starts_with(vendor); });
+    return models;
 }
 
 std::string judge(const StaffPicks& picks, std::vector<std::string> worked) {
@@ -134,7 +147,7 @@ TEST_CASE("auto staff: a meh main on OpenRouter plans high, codes cheap, checks 
     const auto picks = pick_staff("openrouter/z-ai/glm-5.4", openrouter(), index());
     CHECK(picks.any());
     CHECK(picks.plan == "openrouter/anthropic/claude-fable-5.2");
-    CHECK(picks.worker == "openrouter/meta/muse-ember-1.1");
+    CHECK(picks.worker == "openrouter/deepseek/deepseek-v4.1-flash-1017");
     CHECK(picks.explore == picks.worker);
     CHECK(picks.compact == picks.worker);
     CHECK(judge(picks, {picks.worker}) == "openrouter/openai/gpt-6.1-terra");
@@ -170,6 +183,88 @@ TEST_CASE("auto staff: a main on a subscription is never left for a bill", "[age
     CHECK(open.worker == "p/penny");
 }
 
+TEST_CASE("auto staff: a better model at the top takes no cheap model's work away",
+          "[agent][staff]") {
+    // Failure first: the floor for a worker was 15 points under the best, which rose by 2.6 in two
+    // weeks with a model that nobody can call. Haiku fell out, and Sonnet coded at 16 times its
+    // price.
+    const auto claude = sold_by("anthropic/");
+    const auto opus = pick_staff("openrouter/anthropic/claude-opus-5.6", claude, index_2027());
+    CHECK(opus.plan == "openrouter/anthropic/claude-opus-5.6");
+    CHECK(opus.worker == "openrouter/anthropic/claude-haiku-5.5");
+    CHECK(opus.explore == opus.worker);
+    const auto sonnet = pick_staff("openrouter/anthropic/claude-sonnet-5.6", claude, index_2027());
+    CHECK(sonnet.plan == "openrouter/anthropic/claude-opus-5.6");
+    CHECK(sonnet.worker == "openrouter/anthropic/claude-haiku-5.5");
+
+    const auto gpt =
+        pick_staff("openrouter/openai/gpt-6.3-astra", sold_by("openai/"), index_2027());
+    CHECK(gpt.worker == "openrouter/openai/gpt-6-luna");
+
+    const auto all =
+        pick_staff("openrouter/anthropic/claude-opus-5.6", openrouter("2027-01-01"), index_2027());
+    CHECK(all.worker == "openrouter/meta/muse-ember-1.1");
+    CHECK(judge(all, {all.worker}) == "openrouter/openai/gpt-6.1-terra");
+}
+
+TEST_CASE("auto staff: the scores of the others pick for a main that has none", "[agent][staff]") {
+    // Failure first: prices alone decided, and the dearest of the list planned: GPT-5.5 Pro, at
+    // 882 times the price of Kimi K3.2 Flash and no better than the workers.
+    const auto models = openrouter("2027-01-01");
+    const auto kimi = pick_staff("openrouter/moonshotai/kimi-k3.2-flash", models, index_2027());
+    REQUIRE(kimi.main.has_value());
+    CHECK(kimi.plan == "openrouter/anthropic/claude-opus-5.6");
+    CHECK(kimi.worker == "openrouter/meta/muse-ember-1.1");
+    CHECK(kimi.explore == kimi.worker);
+    CHECK(kimi.compact == "openrouter/moonshotai/kimi-k3.2-flash");
+    CHECK(judge(kimi, {kimi.worker}) == "openrouter/moonshotai/kimi-k3.2-flash");
+    CHECK(kimi.plan_price / must(kimi.main).price < kPlanPrice);
+    // Dearer than the best there is: its price says that it plans itself.
+    const auto max = pick_staff("openrouter/qwen/qwen3.8-max-prime", models, index_2027());
+    CHECK(max.plan == "openrouter/qwen/qwen3.8-max-prime");
+    CHECK(max.worker == "openrouter/meta/muse-ember-1.1");
+}
+
+namespace {
+
+ServedModel scored(std::string id, double in) {
+    auto m = priced("p/" + id, in, in);
+    m.info.id = std::move(id);
+    return m;
+}
+
+ScoreIndex some_scores() {
+    return ScoreIndex::parse("Display name,eci,eci_ci_low,eci_ci_high\nMain,157,155,159\n"
+                             "Tiny,150,148,152\nSmall,160,158,162\nSmaller twin,160,158,162\n"
+                             "Mid,161,159,163\nBig,168,165,171\nBig twin,169,166,172\n"
+                             "Huge,175,171,179\nHuge twin,175,171,179\n")
+        .value();
+}
+
+} // namespace
+
+TEST_CASE("auto staff: no planner at a price nobody asked for", "[agent][staff]") {
+    // Failure first: a main with a score had a planner at 62 times its price, one without at 882.
+    const auto luna = pick_staff("openrouter/openai/gpt-6-luna", sold_by("openai/"), index_2027());
+    CHECK(luna.plan == "openrouter/openai/gpt-6.1-terra");
+    // Any price is no multiple of nothing: a main that is free plans itself.
+    const std::vector<ServedModel> free{scored("main", 0), scored("huge", 40)};
+    CHECK(pick_staff("p/main", free, some_scores()).plan == "p/main");
+    for (const auto* day : {"2026-12-16", "2027-01-01"}) {
+        const auto models = openrouter(day);
+        const auto& scores = std::string_view{day} == "2026-12-16" ? index() : index_2027();
+        for (const auto& m : models) {
+            const auto picks = pick_staff(m.ref, models, scores);
+            INFO(day << ' ' << m.ref << " plans on " << picks.plan);
+            CHECK((!picks.main || picks.plan_price <= must(picks.main).price * kPlanPrice));
+            // No index at all: a price is the only word for strength, and worth ten times at most.
+            const auto blind = pick_staff(m.ref, models, ScoreIndex{});
+            INFO("without an index: " << blind.plan);
+            CHECK((!blind.main || blind.plan_price <= must(blind.main).price * kNearPrice));
+        }
+    }
+}
+
 TEST_CASE("auto staff: one family serves a plan and a worker, and main judges", "[agent][staff]") {
     const auto claude = served("anthropic", "https://api.anthropic.com");
     const auto picks = pick_staff("anthropic/claude-sonnet-5-5", claude, index());
@@ -186,7 +281,7 @@ TEST_CASE("auto staff: a worker never costs more than main, however weak main is
           "[agent][staff]") {
     const auto picks =
         pick_staff("openai/gpt-6-luna", served("openai", "https://api.openai.com/v1"), index());
-    CHECK(picks.plan == "openai/gpt-6.3-astra");
+    CHECK(picks.plan == "openai/gpt-6.1-terra"); // the best costs 62 times as much as main
     CHECK(picks.worker == "openai/gpt-6-luna");
     const auto zai =
         pick_staff("zai/glm-5.4", served("zai", "https://api.z.ai/api/paas/v4"), index());
@@ -218,7 +313,7 @@ TEST_CASE("auto staff: every pick is fit, scored, over its floor and within main
             continue;
         }
         if (picks.worker != m.ref) {
-            CHECK(must(index().find(info(picks.worker).id)).value >= index().top() - kWorkerFloor);
+            CHECK(must(index().find(info(picks.worker).id)).value >= index().top() - kChoiceFloor);
         }
         CHECK(must(index().find(info(picks.plan).id)).value >= must(picks.main).score.value);
         CHECK(picks.choices.size() <= kMaxChoices);
@@ -267,20 +362,6 @@ TEST_CASE("auto staff: the brief orders a review only where a slice is risky", "
 }
 
 namespace {
-
-ServedModel scored(std::string id, double in) {
-    auto m = priced("p/" + id, in, in);
-    m.info.id = std::move(id);
-    return m;
-}
-
-ScoreIndex some_scores() {
-    return ScoreIndex::parse("Display name,eci,eci_ci_low,eci_ci_high\nMain,157,155,159\n"
-                             "Tiny,150,148,152\nSmall,160,158,162\nSmaller twin,160,158,162\n"
-                             "Mid,161,159,163\nBig,168,165,171\nBig twin,169,166,172\n"
-                             "Huge,175,171,179\nHuge twin,175,171,179\n")
-        .value();
-}
 
 std::vector<std::string> refs_of(const std::vector<Pick>& picks) {
     std::vector<std::string> out;
@@ -347,7 +428,7 @@ TEST_CASE("auto staff: without scores the short list goes by price; with some, b
 
 TEST_CASE("auto staff: the brief has main staff each job, also when every role is main's",
           "[agent][staff]") {
-    const std::vector<ServedModel> served{scored("small", 1), scored("main", 0.5)};
+    const std::vector<ServedModel> served{scored("small", 1), scored("main", 0.7)};
     const auto picks = pick_staff("p/small", served, some_scores());
     REQUIRE_FALSE(picks.any());
     REQUIRE(refs_of(picks.choices) == std::vector<std::string>{"p/main"});
@@ -357,7 +438,7 @@ TEST_CASE("auto staff: the brief has main staff each job, also when every role i
     CHECK(brief.contains("Staff each job by what it needs, `task {model}`"));
     CHECK(brief.contains("a step up, the top only where a miss costs more than its price"));
     CHECK(brief.contains("(160; scores: Epoch AI, CC BY 4.0)"));
-    CHECK(brief.ends_with("- p/main: 157, 0.5x"));
+    CHECK(brief.ends_with("- p/main: 157, 0.7x"));
     CHECK_FALSE(brief.contains("say why")); // read as an exception that needs an excuse
 }
 

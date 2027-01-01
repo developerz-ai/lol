@@ -446,6 +446,9 @@ bool Session::reload_config() {
         kept(std::format("{} leaves no provider", config_path_.string()));
         return false;
     }
+    fetch_keys(providers, loaded.search);
+    // The resolver keeps every key it ever resolved: an old one stays scrubbed with the new.
+    learn_keys();
     std::string search_key;
     if (loaded.search && loaded.search->url.empty() && !loaded.search->brave.empty()) {
         auto key = keys_->resolve(loaded.search->brave);
@@ -455,13 +458,6 @@ bool Session::reload_config() {
         }
         search_key = std::move(*key);
     }
-    for (const auto& p : providers) {
-        if (auto key = keys_->resolve(p.key); !key) {
-            log::warn("provider {}: {}", p.name, key.error().message);
-        }
-    }
-    // The resolver keeps every key it ever resolved: an old one stays scrubbed with the new.
-    learn_keys();
     secret_env_.add(secret_env_names(providers, loaded.search));
     hub_->reconfigure(providers, loaded.fallbacks);
     providers_ = std::move(providers);

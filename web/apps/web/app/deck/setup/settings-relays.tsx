@@ -7,6 +7,7 @@ import { EditBox } from '../box/edit-box';
 import { useNav } from '../nav/nav';
 import { Button } from '../parts/button';
 import { TextField } from '../parts/field';
+import { Flag } from '../parts/flag';
 import { Menu, type MenuItem } from '../parts/menu';
 import { Confirm, Sheet } from '../parts/sheet';
 import { type DeckTranslator, useT } from '../parts/text';
@@ -41,7 +42,7 @@ export function RelaySettings(): JSX.Element {
             </div>
           }
         >
-          <h3 class={styles.name}>{t('setup.relay.add')}</h3>
+          <h2 class={styles.name}>{t('setup.relay.add')}</h2>
           <p class={form.words}>{t('setup.relay.is')}</p>
           <RelayForm onJoined={() => setAdding(false)} />
         </Show>
@@ -72,7 +73,7 @@ function Relay(props: { readonly relay: RelayLink }): JSX.Element {
     <section class={styles.group}>
       <div class={styles.head}>
         <div class={styles.words}>
-          <h3 class={styles.name}>{props.relay.name}</h3>
+          <h2 class={styles.name}>{props.relay.name}</h2>
           <span class={styles.sub}>
             <span class={styles.address}>{hostOf(props.relay.address)}</span>,{' '}
             {stateWord(t, props.relay.state())}
@@ -183,7 +184,10 @@ function Server(props: {
   return (
     <li class={styles.row}>
       <span class={styles.words}>
-        <span class={styles.name}>{props.box.name}</span>
+        <span class={styles.name}>
+          <Flag of={props.box.country} />
+          {props.box.name}
+        </span>
         <span class={[styles.sub, styles.address] as string[]}>{addressOf(props.box)}</span>
       </span>
       <Show when={props.online}>

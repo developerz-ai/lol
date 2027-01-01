@@ -23,6 +23,11 @@ constexpr std::size_t kNameLength = 80;
 // long.
 constexpr int kCutOff = -2;
 
+// The shell found no such program: `python`.
+bool no_program(int exit) {
+    return exit == 126 || exit == 127;
+}
+
 // Whether `line` runs `command`: `bin/check src` does run `bin/check`, `bin/check-it` does not.
 bool runs(std::string_view line, std::string_view command) {
     constexpr std::string_view kBetween = " \t;&|()";
@@ -183,6 +188,14 @@ bool CheckList::ran(const CheckFact& check, Ran ran) {
     return true;
 }
 
+void CheckList::other(const CheckFact& run, std::uint64_t started) {
+    if (run.exit && (!other_ || other_->started <= started)) {
+        other_ = {.run = {.command = std::string{agent::first_line(run.command, kNameLength)},
+                          .exit = *run.exit},
+                  .started = started};
+    }
+}
+
 void CheckList::stands(const Entry& entry, Standing standing, std::uint64_t as_of) {
     const auto it = std::ranges::find_if(entries_, [&entry](const Entry& e) {
         return e.ran.started == entry.ran.started && e.check.command == entry.check.command;
@@ -234,6 +247,11 @@ std::vector<PastCheck> CheckList::hidden() const {
                               });
     if (nothing_else && last != nullptr) {
         out.push_back(told(*last));
+    }
+    const auto later = [this](const Entry& e) { return e.ran.started > other_->started; };
+    if (other_ && other_->run.exit != 0 && !no_program(other_->run.exit) &&
+        std::ranges::none_of(entries_, later)) {
+        out.push_back(other_->run);
     }
     return out;
 }
@@ -386,7 +404,12 @@ CheckRows rows_of(std::span<const CheckList::Check> checks,
     const auto is_green = [&green](std::string_view command) {
         return std::ranges::find(green, what_runs(command)) != green.end();
     };
+    const PastCheck* other = nullptr; // CheckList::other()
     const auto not_told = [&](const PastCheck& check) {
+        if (check.hidden_by.empty()) {
+            other = &check;
+            return;
+        }
         if (is_green(check.command)) {
             return;
         }
@@ -414,7 +437,7 @@ CheckRows rows_of(std::span<const CheckList::Check> checks,
     const CheckList::Check* no_run = nullptr;
     for (const auto& check : checks) {
         const auto still = check.standing.still;
-        if (check.exit == 126 || check.exit == 127) { // the shell found no such program: `python`
+        if (no_program(check.exit)) {
             no_run = &check;
         } else if (still == Still::holds) {
             (check.exit == 0 ? out.verified : out.failed)
@@ -439,9 +462,26 @@ CheckRows rows_of(std::span<const CheckList::Check> checks,
         unknown.push_back(
             {.row = std::format("{} did not run (exit {})", shown(no_run->command), no_run->exit)});
     }
+    if (other != nullptr) {
+        unknown.push_back(
+            {.row = ended(*other), .was = Was::red, .why = ", which lol does not know as a check"});
+    }
     keep_last(out.failed);
     keep_last(out.verified);
     out.unknown = told_once(std::move(unknown));
+    return out;
+}
+
+std::vector<std::string> as_pins(const CheckRows& rows) {
+    std::vector<std::string> out;
+    const auto add = [&out](std::string_view word, const std::vector<std::string>& of) {
+        for (const auto& row : of) {
+            out.push_back(std::format("{}: {}", word, row));
+        }
+    };
+    add("red", rows.failed);
+    add("not known", rows.unknown);
+    add("green", rows.verified);
     return out;
 }
 

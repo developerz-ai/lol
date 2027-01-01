@@ -16,6 +16,22 @@ unitTest('importing shared/global registers the one global stylesheet', () => {
   expect(sheets[0]?.css).toContain('--color-bg:');
 });
 
+unitTest(
+  'in the colours a system forces, what is picked and what needs somebody is still told',
+  () => {
+    const css = registeredStylesheets().find((sheet) => sheet.global)?.css ?? '';
+    // Grounds and shadows are gone there, and with them every row in view and tab in front.
+    const forced = css.slice(css.lastIndexOf('@media(forced-colors: active){'));
+    for (const is of ['[aria-selected=true]', '[aria-current]', '[aria-pressed=true]']) {
+      expect(forced).toContain(is);
+    }
+    expect(forced).toMatch(/outline:[^;}]*Highlight/);
+    // The dab is its ground: it keeps it.
+    const dab = Bun.file(new URL('./tokens.scss', import.meta.url)).text();
+    return expect(dab).resolves.toMatch(/@mixin marked \{[^}]*forced-color-adjust: none/);
+  },
+);
+
 unitTest('the browser’s own controls are dark too, also where it has `light` stored', () => {
   const css = registeredStylesheets().find((sheet) => sheet.global)?.css ?? '';
   // It weighs as much as the framework's own word for `light`, so it has to stand after that.

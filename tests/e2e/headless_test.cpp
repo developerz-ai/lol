@@ -539,6 +539,52 @@ TEST_CASE("e2e: the search key is redacted like a provider's, and `done` ends --
     CHECK_FALSE(stored.contains(key));
 }
 
+TEST_CASE("e2e: a key of a provider that is not in use is redacted too, however late it comes",
+          "[e2e]") {
+    // Of each kind: as it stands in config.toml, from a variable, and from a command that takes its
+    // time. The agent reads all of them in a file of the repo.
+    const std::vector<std::string> keys{
+        "KEY-LITERAL-1234567", "KEY-VARIABLE-1234567", "KEY-COMMAND-1234567"};
+    const auto all = keys.at(0) + " " + keys.at(1) + " " + keys.at(2);
+    ScriptedModel model{kModel};
+    model.main({{Call{"t0", "read", R"({"path":"notes.txt"})"}},
+                {Call{"t1", "bash", R"({"command":"cat notes.txt"})"}},
+                {Say{"they are " + all +
+                     "\nChanged: nothing.\nVerified: nothing to run.\nDeferred: nothing.\n"
+                     "Next: nothing."}}});
+    model.judge({ScriptedModel::met()});
+    auto r = rig(std::move(model));
+    std::ofstream(r.repo.root() / "notes.txt") << "MARK-FILE " << all << "\n";
+    r.world.set("OTHER_KEY=" + keys.at(1));
+    std::filesystem::create_directories(r.world.home() / ".lol");
+    std::ofstream(r.world.home() / ".lol" / "config.toml")
+        << std::format("[a.router]\nurl = \"{0}\"\nkey = \"{1}\"\n[b.router]\nurl = \"{0}\"\nkey = "
+                       "\"$OTHER_KEY\"\n"
+                       "[c.router]\nurl = \"{0}\"\nkey = \"!sleep 3; echo {2}\"\n",
+                       r.provider->base_url(),
+                       keys.at(0),
+                       keys.at(2));
+    const auto ran =
+        r.world.run(r.repo.root(),
+                    {"-m", "env.anthropic/" + std::string{kModel}, "-p", "--json", "MARK-PROMPT"});
+    REQUIRE(ran.has_value());
+    INFO(show(*ran));
+    CHECK(ran->exit.code == 0);
+    CHECK(ran->err.contains("lol: waiting for the key of c.router: its command in "));
+    std::string stored;
+    for (const auto* name : {"lol.db", "lol.db-wal"}) {
+        std::ifstream in(r.world.home() / ".lol" / name, std::ios::binary);
+        stored.append(std::istreambuf_iterator<char>(in), {});
+    }
+    for (const auto& key : keys) {
+        INFO(key);
+        CHECK_FALSE(ran->out.contains(key));
+        CHECK_FALSE(ran->err.contains(key));
+        CHECK_FALSE(stored.contains(key));
+    }
+    CHECK(stored.contains("MARK-FILE «redacted» «redacted» «redacted»"));
+}
+
 TEST_CASE("e2e: --max-cost on a model with no known price refuses to start", "[e2e]") {
     ScriptedModel model{kModel}; // its /models list carries no pricing
     auto r = rig(std::move(model));
@@ -1354,7 +1400,8 @@ TEST_CASE("e2e: a run whose end lol.db did not take is not exit 0", "[e2e]") {
     INFO(show(*ran));
     CHECK(ran->exit.code == 1);
     CHECK(ran->out.contains("THE-END"));
-    CHECK(ran->err.contains("the end of this run could not be saved"));
+    CHECK(ran->err.contains("the end of this run could not be saved ("));
+    CHECK(ran->err.contains("disk full")); // the cause, and not where a log is
 }
 
 TEST_CASE("e2e: lol -p started with stdin closed runs, and does not wait on itself", "[e2e]") {

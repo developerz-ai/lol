@@ -5,7 +5,6 @@ import type { JSX } from '@solidjs/web';
 import type { IconGlyph } from '@ultimat3/ui';
 import { iconColumns2 } from '@ultimat3/ui/icons/columns-2';
 import { iconFolder } from '@ultimat3/ui/icons/folder';
-import { iconKeyboard } from '@ultimat3/ui/icons/keyboard';
 import { iconPlus } from '@ultimat3/ui/icons/plus';
 import { iconRows2 } from '@ultimat3/ui/icons/rows-2';
 import { iconX } from '@ultimat3/ui/icons/x';
@@ -15,8 +14,9 @@ import { useNav } from '../nav/nav';
 import { shellBy, useOpener } from '../nav/new-terminal';
 import { shortcutOf } from '../nav/shortcut-of';
 import { hearKeys } from '../nav/shortcuts';
+import { toSidebar } from '../nav/walk';
 import { Button, IconButton } from '../parts/button';
-import { isApple, keyNames } from '../parts/key-names';
+import type { KeyOf } from '../parts/keys-of';
 import { createMedia, ROOMY } from '../parts/media';
 import { terminalName } from '../parts/state';
 import { type TabItem, Tabs } from '../parts/tabs';
@@ -29,7 +29,7 @@ import styles from './desk.module.scss';
 import { createDesk } from './desk-state';
 import { EarlyKeys } from './early-keys';
 import { Panes } from './panes';
-import { panesOf, type Way } from './split';
+import { panesOf, type Side, type Way } from './split';
 import { useDesks } from './splits';
 import { Terminal } from './terminal';
 
@@ -225,12 +225,31 @@ export function Desk(props: DeskProps): JSX.Element {
         desk.grow(shortcut.by);
         return true;
       case 'move':
-        keys.get(desk.move(shortcut.to) ?? '')?.();
-        return true;
+        return move(shortcut.to);
       default:
         return false;
     }
   });
+
+  /**
+   * To the pane on that side, and beyond the last one out of the terminals: each keeps Tab for its
+   * shell. From out there any arrow leads back to the one in front.
+   */
+  const move = (to: Side): boolean => {
+    const on = document.activeElement;
+    const isOut = on !== null && on !== document.body && on.closest('[data-pane]') === null;
+    const pane = isOut ? desk.front() : desk.move(to);
+    if (pane !== undefined) {
+      keys.get(pane)?.();
+      return true;
+    }
+    // What is written to lol has these keys of its own, and is left with Tab.
+    if (desk.front() === 'agent') return false;
+    if (to === 'left') return toSidebar();
+    if (to === 'up')
+      root?.querySelector<HTMLElement>('[role="tab"][aria-selected="true"]')?.focus();
+    return to === 'up';
+  };
 
   /** Of the folder the one in front is in; answers whether there is one. */
   const files = (find = false): boolean => {
@@ -243,7 +262,7 @@ export function Desk(props: DeskProps): JSX.Element {
   const Split = (one: {
     readonly way: Way;
     readonly icon: IconGlyph;
-    readonly keys: string;
+    readonly keys: KeyOf;
     readonly label: string;
   }): JSX.Element => (
     <IconButton
@@ -275,7 +294,7 @@ export function Desk(props: DeskProps): JSX.Element {
           small
           icon={iconPlus}
           label={t('deck.newTerminal')}
-          keys="alt+shift+t"
+          keys="newTerminal"
           disabled={opener.opening() !== undefined}
           onClick={() => opener.open()}
         />
@@ -284,28 +303,23 @@ export function Desk(props: DeskProps): JSX.Element {
             small
             kind="quiet"
             icon={iconFolder}
-            title={keyNames('alt+shift+f', isApple(navigator.platform))}
+            title={t('deck.files.title')}
+            keys="files"
             onClick={() => files()}
           >
             {t('deck.files.title')}
           </Button>
           <Show when={roomy()}>
-            <Split way="row" icon={iconColumns2} keys="alt+shift+r" label={t('term.panes.right')} />
-            <Split way="column" icon={iconRows2} keys="alt+shift+d" label={t('term.panes.down')} />
+            <Split way="row" icon={iconColumns2} keys="splitRight" label={t('term.panes.right')} />
+            <Split way="column" icon={iconRows2} keys="splitDown" label={t('term.panes.down')} />
           </Show>
-          <IconButton
-            small
-            icon={iconKeyboard}
-            label={t('deck.keys.title')}
-            onClick={() => nav.open({ name: 'keys' })}
-          />
           {/* On a narrow window each pane is a tab, with a cross of its own. */}
           <Show when={roomy()}>
             <IconButton
               small
               icon={iconX}
               label={closeLabel()}
-              keys="alt+shift+x"
+              keys="closePane"
               // Where nothing can be closed it stays: the others would move from tab to tab.
               disabled={shell() === undefined}
               onClick={() => close(shell())}

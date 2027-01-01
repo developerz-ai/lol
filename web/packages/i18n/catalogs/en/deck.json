@@ -16,6 +16,10 @@
     "oomOwn": "{name} was ended {time} ago: it reached its own memory limit",
     "oomPlain": "A program was ended {time} ago: out of memory"
   },
+  "away": {
+    "known": "Your servers and tasks go on. What runs there shows again when one of your relays answers: {relays}.",
+    "unknown": "Your servers and tasks go on. Your browser gets the list of your relays from here, and has none kept yet."
+  },
   "back": "Back",
   "box": {
     "connecting": "connecting",
@@ -113,17 +117,23 @@
     "about": "Show or hide what changed",
     "change": "Next or previous change",
     "closeTab": "Close the tab",
+    "closeWindow": "Close the files window",
+    "copyPath": "Copy the path",
     "edit": "Edit, save",
+    "everywhere": "Everywhere",
     "files": "In the files window",
     "findFile": "Go to file",
     "grow": "Larger, smaller",
     "list": "Show or hide the file list",
     "move": "To the pane on that side",
+    "newFile": "New file",
+    "out": "Out of a terminal: up to its tabs, left to the sidebar",
     "panes": "Panes, also from inside a terminal",
     "removes": "Rename, delete",
     "session": "The first nine tasks and terminals",
     "side": "Fold or show the left sidebar",
     "title": "Keys",
+    "ways": "Files, changes",
     "words": "Search in the file, in all files"
   },
   "left": "{time} left",
@@ -151,6 +161,7 @@
   },
   "newTask": "New task",
   "newTerminal": "New terminal",
+  "newer": "There is a new version of lol.",
   "noGoal": "no task yet",
   "notices": "Notices",
   "ofSteps": "{done} of {total}",

@@ -32,7 +32,8 @@ public:
     static constexpr std::string_view kCredit = "scores: Epoch AI, CC BY 4.0";
     static constexpr std::string_view kUrl = "https://epoch.ai/data/eci_scores.csv";
 
-    // The CSV as Epoch publishes it, or digest()'s. An error when a column lol reads is gone.
+    // The CSV as Epoch publishes it, or digest()'s. An error when a column of the scores is gone;
+    // without the one that says who can call a model, anybody can call them all.
     [[nodiscard]] static std::expected<ScoreIndex, std::string> parse(std::string_view csv);
     // The same CSV with only the columns and rows lol reads.
     [[nodiscard]] std::string digest() const;
@@ -42,13 +43,19 @@ public:
     // another model: no score.
     [[nodiscard]] std::optional<Score> find(std::string_view model_id) const;
 
-    // The best score of all, 0 when empty.
+    // The best score of a model that anybody can call, 0 when there is none: what a lab gives to a
+    // few sets no floor for the others.
     [[nodiscard]] double top() const;
 
     [[nodiscard]] std::size_t size() const { return scores_.size(); }
 
 private:
-    std::map<std::string, Score, std::less<>> scores_; // by normalized name
+    struct Entry {
+        Score score;
+        bool for_all = true; // anybody can call it
+    };
+
+    std::map<std::string, Entry, std::less<>> scores_; // by normalized name
 };
 
 [[nodiscard]] const PublicDoc& score_doc();

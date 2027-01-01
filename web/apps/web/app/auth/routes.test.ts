@@ -250,6 +250,26 @@ unitTest('deleting the account signs this browser out and every other one of it'
   expect(after.status).toBe(401);
 });
 
+unitTest('a lost phone is signed out from any other device, which stays in', async () => {
+  const request = hub({ id: 124, login: 'loses' });
+  const other = await signIn(hub({ id: 125, login: 'other' }));
+  const [here, phone, laptop] = [
+    await signIn(request),
+    await signIn(request),
+    await signIn(request),
+  ];
+  const end = api.actions.sessionsEnd.describe();
+  expect((await call(request, end, '')).status).toBe(401);
+  const answer = await call(request, end, here.session);
+  expect(answer.status).toBe(200);
+  // This browser keeps its session and what the deck has kept in it.
+  expect(answer.headers.getSetCookie()).toEqual([]);
+  expect(answer.headers.get('clear-site-data')).toBeNull();
+  const status = async ({ session }: { readonly session: string }): Promise<number> =>
+    (await call(request, api.actions.deckStart.describe(), session)).status;
+  expect(await Promise.all([here, phone, laptop, other].map(status))).toEqual([200, 401, 401, 200]);
+});
+
 unitTest('the button on the page works without a script too', async () => {
   const request = hub({ id: 122, login: 'form' });
   const { session } = await signIn(request);

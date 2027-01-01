@@ -5,6 +5,7 @@ import type { JSX } from '@solidjs/web';
 import { iconChevronLeft } from '@ultimat3/ui/icons/chevron-left';
 import { Show } from 'solid-js';
 import { IconButton } from '../../parts/button';
+import { asShown } from '../../parts/from-relay';
 import { PathText } from '../../parts/path-text';
 import { useT } from '../../parts/text';
 import { FileIcon } from '../file-icon';
@@ -50,7 +51,7 @@ export function FileHead(props: {
         />
         <FileIcon name={name()} />
       </span>
-      <span class={styles.path} title={props.path}>
+      <span class={styles.path} title={asShown(props.path)}>
         <Show when={way()}>
           {(folders) => (
             <span class={styles.way}>
@@ -59,7 +60,7 @@ export function FileHead(props: {
             </span>
           )}
         </Show>
-        <span class={styles.name}>{name()}</span>
+        <span class={styles.name}>{asShown(name())}</span>
       </span>
       <Show when={props.count}>
         {(count) => (

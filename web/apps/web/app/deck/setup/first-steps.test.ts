@@ -38,6 +38,18 @@ describeStage(
 describeStage(
   'steps-empty',
   (it) => {
+    test('a site that does not answer is no empty list: it says so, and is asked again', async () => {
+      // Before the first drawing is looked at: nobody is sent to the first steps, and stays there.
+      it.stage().hubSays({ code: 'no_hub', message: 'This site does not answer.' });
+      await it.until(() => it.text('main').includes('This site does not answer.'));
+      expect(it.text('main')).not.toContain('Set up lol');
+      expect(it.text('main')).toContain('Your servers and tasks go on');
+      await it.press('Try again');
+      expect(it.asked('hub')).toHaveLength(1);
+      it.stage().hubSays(undefined);
+      await it.until(() => it.text('main').includes('Set up lol'));
+    });
+
     const main = () => it.text('main');
     const relay = () => it.stage().deck.relays()[0];
     const boxes = () => it.stage().deck.boxIds();

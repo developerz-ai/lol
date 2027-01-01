@@ -54,6 +54,11 @@ describeStage('side-phone', (it) => {
     expect(count()?.textContent.trim()).toBe('2');
     it.stage().nav.go({ at: 'session', session: HERE }, { replace: true });
     await it.settle();
+    // It is called by what stands on it, and then by what it does.
+    const head = it.page().find('main header h1')?.textContent ?? 'none';
+    const button = it.button('Switch to a task, server or folder');
+    expect(button?.getAttribute('aria-label') ?? null).toBeNull();
+    expect(button?.textContent.startsWith(head)).toBe(true);
     await it.press('Switch to a task, server or folder');
     expect(it.stage().nav.sheet()).toEqual({ name: 'side' });
     await it.until(() => rows().length > 0);
@@ -86,6 +91,13 @@ describeStage('side-phone', (it) => {
     await it.arrives({ at: 'box', box: 'home/box-1' });
     it.stage().nav.back();
     await it.arrives({ at: 'session', session: HERE });
+  });
+
+  test('a window that is narrow shows the keys from here, as there is no sidebar', async () => {
+    it.stage().nav.open({ name: 'side' });
+    await it.until(() => rows().length > 0);
+    await it.press('Keys');
+    await it.until(() => it.stage().nav.sheet()?.name === 'keys');
   });
 
   test('its field leads to the search, and a server starts work from here', async () => {

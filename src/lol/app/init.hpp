@@ -20,16 +20,6 @@ namespace lol::app {
 // remove providers (url + key), each key checked live against /v1/models before it is saved,
 // then pick the default model. Writes ~/.lol/config.toml 0600.
 
-struct Preset {
-    std::string_view name; // default provider name
-    std::string_view label;
-    std::string_view url;      // empty: asked ("other")
-    std::string_view key_hint; // the env var people usually have, offered as `$VAR`
-    std::string_view keys_at;  // the page where one gets a key
-};
-
-[[nodiscard]] std::span<const Preset> presets();
-
 // The terminal, injected so the flow is testable without one.
 struct InitIo {
     // One line of input after `prompt`; nullopt at end of input (Ctrl-D): init stops, unsaved.
@@ -59,7 +49,8 @@ struct SignIn {
 };
 
 // The model offered as the default: the newest of the strongest coding family listed, never a small
-// or special-purpose one (mini, embedding, audio, `:free`) while there is another; else the first.
+// or special-purpose one (mini, embedding, audio, `:free`) while there is another; of a list
+// without such a family the newest.
 [[nodiscard]] std::string suggest_default(std::span<const std::string> models);
 
 // Runs the flow against `config_file`. On success the config is saved and the default stored.

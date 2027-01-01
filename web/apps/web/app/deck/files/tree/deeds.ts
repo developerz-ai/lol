@@ -1,5 +1,5 @@
-// What somebody does with the files of a server here: makes one, calls it otherwise, throws it away,
-// puts it back. Whatever knew it by its name before follows: its tab, what was typed in it, the
+// What somebody does with the files of a server here: makes one, calls it otherwise, throws it away.
+// Whatever knew it by its name before follows: its tab, what was typed in it, the
 // folders that are unfolded.
 import type { ChangedFile } from '@web/protocol';
 import { untrack } from 'solid-js';
@@ -15,9 +15,9 @@ import type { FilesState } from '../window-state';
 import type { Folders } from './folders';
 
 export interface DeedsOf {
-  readonly deck: Pick<Deck, 'call'>;
+  readonly deck: Pick<Deck, 'call' | 'put'>;
   readonly box: DeckId;
-  readonly state: Pick<FilesState, 'moved' | 'gone' | 'anew'>;
+  readonly state: Pick<FilesState, 'moved' | 'gone'>;
   readonly folders: Folders;
   readonly names: Pick<Names, 'forget'>;
   readonly repos: Pick<Repos, 'touched'>;
@@ -68,6 +68,25 @@ export const createDeeds = (of: DeedsOf) => {
       await deck.call(box, 'files.make', { box, path, kind });
       await after([path]);
     },
+    /**
+     * Which file has this name now, for `put`; `undefined` where none has. What is on its way from here
+     * is waited for, or it would be another one a moment later.
+     */
+    seenAt: async (path: string): Promise<string | undefined> => {
+      await quiet(path);
+      try {
+        return (await deck.call(box, 'files.bytes', { box, path, at: 0, length: 0 })).stamp;
+      } catch (error) {
+        if (problemOf(error).code === 'not_found') return undefined;
+        throw error;
+      }
+    },
+    /** A file of this device, over one that is there only where somebody has said so of that one. */
+    put: async (path: string, file: File, options: Parameters<Deck['put']>[3]): Promise<void> => {
+      await quiet(path);
+      await deck.put(box, path, file, options);
+      await after([path]);
+    },
     move: async (from: string, to: string): Promise<void> => {
       // The server has none of that name any more, and this page has the only text of it.
       const [other] = drafts(to);
@@ -95,18 +114,6 @@ export const createDeeds = (of: DeedsOf) => {
       texts.move(box, path, undefined);
       folders.move(path, undefined);
       state.gone(path);
-      await after([path]);
-    },
-    /**
-     * `seen`: when it was written, of the one somebody was asked about; `null`: it was gone.
-     * `isStagedToo`: they were told that another text of it is staged, and is lost with it.
-     */
-    restore: async (path: string, seen: number | null, isStagedToo = false): Promise<void> => {
-      await quiet(path);
-      const asked = { box, path, seen, ...(isStagedToo && { isStagedToo }) };
-      await orLook(path, deck.call(box, 'files.restore', asked));
-      keepDraft(box, path, undefined);
-      state.anew(path);
       await after([path]);
     },
     /** What git says of this file now, and not a few seconds ago. */

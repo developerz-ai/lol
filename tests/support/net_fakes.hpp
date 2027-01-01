@@ -381,6 +381,12 @@ public:
 
     [[nodiscard]] std::size_t connections() const { return connections_.load(); }
 
+    // The host each TLS connection asked for (SNI), empty where it named none.
+    [[nodiscard]] std::vector<std::string> names() const {
+        const std::scoped_lock lock(mutex_);
+        return names_;
+    }
+
     [[nodiscard]] std::vector<std::chrono::steady_clock::time_point> peer_closes() const {
         const std::scoped_lock lock(mutex_);
         return peer_closes_;
@@ -409,6 +415,12 @@ private:
                                                        asio::as_tuple(asio::use_awaitable));
         auto& [ec] = awaited;
         if (!ec) {
+            {
+                const char* const name =
+                    SSL_get_servername(stream.native_handle(), TLSEXT_NAMETYPE_host_name);
+                const std::scoped_lock lock(mutex_);
+                names_.emplace_back(name == nullptr ? "" : name);
+            }
             co_await serve(stream);
         }
     }
@@ -478,6 +490,7 @@ private:
     std::thread thread_;
     mutable std::mutex mutex_;
     std::vector<Received> requests_;
+    std::vector<std::string> names_;
     std::vector<std::chrono::steady_clock::time_point> peer_closes_;
     std::atomic<std::size_t> connections_{0};
 };

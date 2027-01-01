@@ -49,10 +49,13 @@ afterEach(() => stop());
 /** `/w` with these files, by their paths. */
 const windowOn = async (...paths: readonly string[]) => {
   count += 1;
-  const box = `r/${count}`;
+  // What was read of a server stays in memory, for the next test file of this process as well.
+  const box = `model/${count}`;
   const files = new Set(paths);
   const dirs = new Set<string>();
   const asked: string[] = [];
+  /** Files on their way, each in the hand of the test. */
+  const sending: { sent(bytes: number): void; arrives(): void }[] = [];
   let refusal: string | undefined;
   let code = 'exists';
   const calls: Record<string, (input: Record<string, string>) => unknown> = {
@@ -84,7 +87,6 @@ const windowOn = async (...paths: readonly string[]) => {
         if (each === path || each.startsWith(`${path}/`)) files.delete(each);
       }
     },
-    'files.restore': ({ path = '' }) => void files.add(path),
   };
   const deck = {
     call: async (_: string, name: string, input: Record<string, string>) => {
@@ -94,7 +96,14 @@ const windowOn = async (...paths: readonly string[]) => {
       }
       return calls[name]?.(input) ?? null;
     },
-  } as unknown as Pick<Deck, 'call'>;
+    put: async (...[, path, , options]: Parameters<Deck['put']>) => {
+      const { promise, resolve } = Promise.withResolvers<void>();
+      sending.push({ sent: (bytes) => options?.onProgress?.(bytes), arrives: resolve });
+      await promise;
+      files.add(path);
+      return path;
+    },
+  } as unknown as Pick<Deck, 'call' | 'put'>;
   const touched: string[] = [];
   let forgotten = 0;
   const made = createRoot((dispose) => {
@@ -126,6 +135,7 @@ const windowOn = async (...paths: readonly string[]) => {
     ...made,
     box,
     asked,
+    sending,
     touched,
     files,
     dirs,
@@ -147,20 +157,76 @@ const windowOn = async (...paths: readonly string[]) => {
   };
 };
 
-test('a chain opens with all of its folders, so that it stays open when something comes beside one', async () => {
-  const it = await windowOn('/w/a/b/c/x', '/w/z');
+test('how far a file is on its way is told to its own row, and no other is drawn for it', async () => {
+  const it = await windowOn('/w/a/x', '/w/z');
+  const files = ['one', 'two'].map((name) => new File(['12345678'], name));
+  const all = files.map((file) => it.model.bring('/w/a', file, undefined));
+  await settled();
+  const before = it.model.shown();
+  const [first] = before.rows.flatMap((row) => (row.kind === 'arrival' ? [row.of] : []));
+  expect([it.rows(), first?.sent()]).toEqual([['a', 'arrival', 'arrival', ' x', 'z'], 0]);
+  it.sending[0]?.sent(4);
+  await settled();
+  expect(first?.sent()).toBe(4);
+  expect(it.model.shown()).toBe(before);
+  it.sending[0]?.arrives();
+  await settled();
+  expect(it.rows()).toEqual(['a', 'arrival', ' one', ' x', 'z']);
+  it.sending[1]?.arrives();
+  expect(await Promise.all(all)).toEqual([true, true]);
+});
+
+test('a folder opens down to where there is a choice, and closes with what opened with it', async () => {
+  const it = await windowOn('/w/a/b/c/x', '/w/a/b/c/d/y', '/w/z');
   expect(it.rows()).toEqual(['a', 'z']);
   it.model.toggle(it.item('/w/a'), true);
   await settled();
-  expect(it.rows()).toEqual(['a/b/c', ' x', 'z']);
-  expect(it.item('/w/a/b').path).toBe('/w/a/b/c');
-  it.files.add('/w/a/new');
-  await it.model.folders.again(['/w/a']);
+  expect(it.rows()).toEqual(['a', ' b', '  c', '   d', '   x', 'z']);
+  it.model.toggle(it.item('/w/a/b/c/d'), true);
   await settled();
-  expect(it.rows()).toEqual(['a', ' b/c', '  x', ' new', 'z']);
-  it.model.foldAll();
+  it.model.toggle(it.item('/w/a'), false);
   await settled();
   expect(it.rows()).toEqual(['a', 'z']);
+  expect([...it.state.unfolded()]).toEqual(['/w/a/b/c/d']);
+  // Something stands beside it by now: there is a choice, and that one is as it was left.
+  it.files.add('/w/a/new');
+  it.model.toggle(it.item('/w/a'), true);
+  await it.model.folders.again(['/w/a']);
+  await settled();
+  it.model.toggle(it.item('/w/a/b'), false);
+  await settled();
+  expect(it.rows()).toEqual(['a', ' b', ' new', 'z']);
+  it.model.foldAll();
+  await settled();
+  expect([it.rows(), it.state.unfolded().size]).toEqual([['a', 'z'], 0]);
+});
+
+test('closed before the server has said what is in it, nothing opens behind somebody', async () => {
+  const it = await windowOn('/w/a/b/c/x', '/w/z');
+  it.model.toggle(it.item('/w/a'), true);
+  flush();
+  it.model.toggle(it.item('/w/a'), false);
+  await settled();
+  expect([it.rows(), it.state.unfolded().size]).toEqual([['a', 'z'], 0]);
+});
+
+test('a link that leads back up opens so far and no further', async () => {
+  const it = await windowOn(`/w${'/a'.repeat(40)}/x`, '/w/z');
+  it.model.toggle(it.item('/w/a'), true);
+  for (let turn = 0; turn < 10; turn += 1) await settled();
+  // So many that were opened with it, the one after the last, and the other.
+  expect(it.rows()).toHaveLength(23);
+});
+
+test('something is made in a folder that holds one folder alone', async () => {
+  const it = await windowOn('/w/tmp/omglol/x', '/w/z');
+  it.model.begin('file', '/w/tmp');
+  await settled();
+  expect(it.rows()).toEqual(['tmp', 'field', ' omglol', 'z']);
+  await it.model.name({ kind: 'file', dir: '/w/tmp' }, '/w/tmp/new.ts');
+  await settled();
+  expect(it.asked).toEqual(['files.make /w/tmp/new.ts file']);
+  expect(it.rows()).toEqual(['tmp', ' omglol', ' new.ts', 'z']);
 });
 
 test('a new file makes the folders on the way, and is open; a folder is unfolded', async () => {
@@ -233,20 +299,6 @@ test('what is open in a folder that gets another name goes along, with what was 
   expect([it.rows(), it.model.stop()?.path]).toEqual([['b', ' 3'], '/w/b/3']);
 });
 
-test('the end of a chain that is folded goes from its name when it is deleted', async () => {
-  const it = await windowOn('/w/a/b/c/x', '/w/z');
-  it.model.toggle(it.item('/w/a'), true);
-  await settled();
-  it.model.toggle(it.item('/w/a'), false);
-  await settled();
-  expect(it.rows()).toEqual(['a/b/c', 'z']);
-  // What it was in stays, with nothing in it.
-  it.dirs.add('/w/a/b');
-  await it.model.deeds.remove('/w/a/b/c', 'dir');
-  await settled();
-  expect(it.rows()).toEqual(['a/b', 'z']);
-});
-
 test('the last row leaves the keys to the one before it', async () => {
   const it = await windowOn('/w/a', '/w/b');
   await it.model.deeds.remove('/w/b', 'file');
@@ -255,19 +307,6 @@ test('the last row leaves the keys to the one before it', async () => {
   await it.model.deeds.remove('/w/a', 'file');
   await settled();
   expect([it.rows(), it.model.stop()]).toEqual([['note'], undefined]);
-});
-
-test('rolled back, what was typed goes and the file is drawn from the start', async () => {
-  const it = await windowOn('/w/a');
-  it.state.show('/w/a');
-  flush();
-  const front = it.state.front();
-  keepDraft(it.box, '/w/a', { text: 'mine', stamp: 'x', ends: '\n' });
-  await it.model.deeds.restore('/w/a', 7);
-  await settled();
-  expect([unsavedOn(it.box), it.asked]).toEqual([[], ['files.restore /w/a 7']]);
-  expect(it.state.front()).not.toBe(front);
-  expect(it.state.front()?.path).toBe('/w/a');
 });
 
 test('refused as it is another one by now, nothing goes here, and folder and git are asked again', async () => {
@@ -284,8 +323,6 @@ test('refused as it is another one by now, nothing goes here, and folder and git
   expect(it.asked).toEqual(['files.delete /w/a file']);
   expect([it.tabs(), draftOf(it.box, '/w/a')]).toEqual([['/w/a'], draft]);
   expect([it.item('/w/a').kind, it.touched, it.forgotten()]).toEqual(['dir', ['/w/a'], 1]);
-  await expect(it.model.deeds.restore('/w/b', 7)).rejects.toThrow('another one');
-  expect([it.asked.at(-1), it.touched]).toEqual(['files.restore /w/b 7', ['/w/a', '/w/b']]);
   // Nor is the row left there of one that is gone altogether.
   it.refuse('not there', 'not_found');
   it.files.delete('/w/b');

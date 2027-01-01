@@ -8,14 +8,14 @@ import {
   createRenderEffect,
   createSignal,
   For,
-  flush,
   onCleanup,
   onSettled,
   Show,
   untrack,
 } from 'solid-js';
+import { useT } from '../parts/text';
 import styles from './code.module.scss';
-import { applied, type Hunk } from './diff/hunks';
+import { type Hunk, markOf } from './diff/hunks';
 import { createDrawn, type Drawing } from './edit/drawn';
 import { Field, type FieldHand } from './edit/field';
 import { samesOf, wordsFrom } from './edit/find';
@@ -67,6 +67,9 @@ export interface CodeProps {
   readonly hunks: readonly Hunk[];
 }
 
+/** In letters: so much further than its widest line, at most, a file can be scrolled. */
+const STEP = 40;
+
 const widths = new WeakMap<readonly PaintedLine[], number>();
 /** In columns, of the widest of them. Those of a part that did not change are not counted again. */
 const widthOf = (lines: readonly PaintedLine[]): number => {
@@ -78,9 +81,14 @@ const widthOf = (lines: readonly PaintedLine[]): number => {
 };
 
 export function Code(props: CodeProps): JSX.Element {
+  const t = useT();
   const painted = createMemo((before?: Painted) => repaint(props.text, props.language, before));
   const parts = createMemo((before?: readonly Part[]) => partsOf(painted().lines, before));
   const total = (): number => painted().lines.length;
+  /** In steps: with each new width the browser asks every word of the file for its style anew. */
+  const widest = createMemo(
+    () => Math.ceil(Math.max(0, ...parts().map(({ lines }) => widthOf(lines))) / STEP) * STEP,
+  );
   const marked = createMemo(() =>
     props.line === undefined ? undefined : Math.min(props.line, total()) - 1,
   );
@@ -225,12 +233,8 @@ export function Code(props: CodeProps): JSX.Element {
     if (hunk === undefined) return;
     goTo(hunk);
     setAsked(hunk);
-  };
-  const revert = (hunk: Hunk): void => {
-    const next = applied(props.was ?? '', props.text, hunk);
-    props.onEdit?.();
-    flush();
-    field?.put(next);
+    // What was shown of the one before goes, and the keys with it.
+    if (markOf(hunk).kind === 'added') focus();
   };
   /** Answers whether there was something to close. */
   const closeOne = (): boolean => {
@@ -298,7 +302,7 @@ export function Code(props: CodeProps): JSX.Element {
         '--across': `${room().across}px`,
         '--down': `${room().down}px`,
         '--digits': `${String(total()).length}`,
-        '--widest': `${parts().reduce((most, { lines }) => Math.max(most, widthOf(lines)), 0)}`,
+        '--widest': `${widest()}`,
       }}
     >
       {/* A key scrolls what has the focus; while somebody types that is the field. */}
@@ -319,7 +323,8 @@ export function Code(props: CodeProps): JSX.Element {
         }}
         class={styles.code}
         tabindex={props.isEdited ? -1 : 0}
-        aria-label={props.label}
+        // The whole file is called by its path: this is what is written in it.
+        aria-label={t('edit.textOf', { name: props.name })}
         onScroll={(event) => props.onScroll?.(event)}
         onPointerDown={() => setSame('')}
         onDblClick={() => {
@@ -362,7 +367,6 @@ export function Code(props: CodeProps): JSX.Element {
               language={props.language}
               open={open()}
               onOpen={(at) => setAsked(at === undefined ? undefined : props.hunks[at])}
-              onRevert={props.onEdit === undefined ? undefined : revert}
               onLeave={focus}
             />
           </Show>

@@ -117,6 +117,10 @@ const files = (it: Driver): void => {
     await pick();
     await it.until(() => code() !== '');
     expect([code(), text(), it.button('Save')]).toEqual(['const a = 1;\n', null, undefined]);
+    // Two parts of a page with one name are no help to whoever goes by them.
+    const parts = it.page().all('dialog section');
+    const called = parts.map((each) => each.getAttribute('aria-label'));
+    expect([called.length, new Set(called).size]).toEqual([2, 2]);
     const [part] = it.page().all('dialog pre [data-n]');
     expect(part?.getAttribute('data-n')).toBe('1\n2');
     const coloured = it.page().all('dialog pre [data-n] > span > span');
@@ -224,7 +228,11 @@ const files = (it: Driver): void => {
     await it.press('Files');
     await it.until(() => text() !== null);
     expect(it.text('dialog nav')).not.toContain('Not saved');
-    const tabs = () => it.page().all('dialog [title][role="tab"]').length;
+    const tabs = () =>
+      it
+        .page()
+        .all('dialog [role="tab"]')
+        .filter((tab) => tab.getAttribute('title')?.startsWith('/')).length;
     expect(tabs()).toBe(1);
     await it.until(() => it.button('Throw my text away') !== undefined);
     await it.press('Throw my text away');

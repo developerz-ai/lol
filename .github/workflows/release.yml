@@ -27,6 +27,7 @@ on:
       - .github/workflows/release.yml
       - ci/build-musl.sh
       - ci/build-macos.sh
+      - ci/third-party-notices.sh
       - ci/check-version.sh
       - ci/release-preflight.sh
       - ci/pull-image.sh
@@ -181,7 +182,9 @@ jobs:
         run: |
           name="lol-${{ matrix.target }}"
           mkdir -p "dist/$name"
-          cp build/dist-linux/lol LICENSE README.md "dist/$name/"
+          cp build/dist-linux/lol build/dist-linux/THIRD-PARTY-NOTICES LICENSE README.md "dist/$name/"
+          # Of its own as well: who takes the single file below has no archive.
+          cp build/dist-linux/THIRD-PARTY-NOTICES "dist/THIRD-PARTY-NOTICES-${name#lol-}.txt"
           # .gz is the single file install.sh and `lol update` fetch; .tar.gz is for humans.
           gzip -9n -c build/dist-linux/lol > "dist/$name.gz"
           tar -C dist -czf "dist/$name.tar.gz" "$name"
@@ -189,7 +192,9 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ matrix.target }}
-          path: dist/*.gz
+          path: |
+            dist/*.gz
+            dist/*.txt
           compression-level: 0 # it is gzip already
           if-no-files-found: error
       # The shipped binary's symbols, by build id (`file lol` prints it): never shipped, kept to
@@ -294,7 +299,8 @@ jobs:
         run: |
           name=lol-macos-aarch64
           mkdir -p "dist/$name"
-          cp build/dist-macos/lol LICENSE README.md "dist/$name/"
+          cp build/dist-macos/lol build/dist-macos/THIRD-PARTY-NOTICES LICENSE README.md "dist/$name/"
+          cp build/dist-macos/THIRD-PARTY-NOTICES "dist/THIRD-PARTY-NOTICES-${name#lol-}.txt" # as on Linux
           gzip -9n -c build/dist-macos/lol > "dist/$name.gz"
           # Without the ._ files and extended attributes macOS's tar adds.
           COPYFILE_DISABLE=1 tar --no-xattrs -C dist -czf "dist/$name.tar.gz" "$name"
@@ -302,7 +308,9 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: macos-aarch64
-          path: dist/*.gz
+          path: |
+            dist/*.gz
+            dist/*.txt
           compression-level: 0 # it is gzip already
           if-no-files-found: error
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -369,6 +377,7 @@ jobs:
     if: startsWith(github.ref, 'refs/tags/v') # the only job with the signing key
     needs: [build, build-macos]
     runs-on: ubuntu-24.04
+    environment: release # only a v* tag may enter it: no branch reads the key (docs/decisions/034-who-can-release.md)
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -391,8 +400,9 @@ jobs:
           cd dist
           for target in linux-x86_64 linux-aarch64 macos-aarch64; do
             for kind in gz tar.gz; do test -s "lol-$target.$kind"; done
+            test -s "THIRD-PARTY-NOTICES-$target.txt"
           done
-          sha256sum -- *.gz install.sh > SHA256SUMS
+          sha256sum -- *.gz *.txt install.sh > SHA256SUMS
           openssl pkeyutl -sign -rawin -inkey "$key" -in SHA256SUMS -out SHA256SUMS.sig
           openssl pkeyutl -verify -pubin -inkey "$RUNNER_TEMP/pub.pem" -rawin -in SHA256SUMS -sigfile SHA256SUMS.sig
           # The same key's SSH signature, for a Mac: its openssl checks no Ed25519 (install.sh).
@@ -507,14 +517,15 @@ jobs:
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with: { persist-credentials: false }
+        with: { fetch-depth: 0, persist-credentials: false } # the previous release's install.sh trusts the key it was signed with
       - name: install.sh + lol update on ${{ matrix.image }}, and from the previous release
         env:
           GITHUB_TOKEN: ${{ github.token }} # read-only; runners share IPs, so anonymous API calls hit the rate limit
           PREV: ${{ needs.preflight.outputs.latest }}
         run: |
           image=$(sh ci/pull-image.sh "${{ matrix.image }}")
-          docker run --rm -v "$PWD:/src:ro" -e TAG="$GITHUB_REF_NAME" -e PREV -e GITHUB_TOKEN "$image" sh -euc '
+          git show "$PREV:install.sh" > "$RUNNER_TEMP/previous.sh"
+          docker run --rm -v "$PWD:/src:ro" -v "$RUNNER_TEMP/previous.sh:/previous.sh:ro" -e TAG="$GITHUB_REF_NAME" -e PREV -e GITHUB_TOKEN "$image" sh -euc '
             # Minimal images: give each the downloader (alpine: busybox wget) and the OpenSSL 3
             # install.sh needs. Never LOL_SKIP_SIGNATURE: the signature is what this job proves.
             case "$(. /etc/os-release && echo "$ID")" in
@@ -531,7 +542,7 @@ jobs:
             # --pre: it is the newest release, and not yet the latest.
             "$lol" update --pre | tee /tmp/update.out
             grep -q "is up to date" /tmp/update.out
-            HOME=/tmp/prev LOL_VERSION="$PREV" sh /src/install.sh >/tmp/prev.out 2>&1 || { cat /tmp/prev.out; exit 1; }
+            HOME=/tmp/prev LOL_VERSION="$PREV" sh /previous.sh >/tmp/prev.out 2>&1 || { cat /tmp/prev.out; exit 1; }
             old=/tmp/prev/.local/bin/lol
             test "$("$old" -v)" = "lol ${PREV#v}"
             HOME=/tmp/prev "$old" update --pre
@@ -552,7 +563,7 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with: { persist-credentials: false }
+        with: { fetch-depth: 0, persist-credentials: false } # the previous release's install.sh trusts the key it was signed with
       - name: install.sh + lol update on ${{ matrix.runner }}, and from the previous release
         env:
           GITHUB_TOKEN: ${{ github.token }} # read-only; runners share IPs, so anonymous API calls hit the rate limit

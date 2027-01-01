@@ -39,8 +39,15 @@ const walked = (rows: readonly TreeRow[], on: Item, key: string): Item | undefin
 };
 
 /** `undefined`: it is none of the tree's, or there is nowhere to go. */
-export const treeKey = (rows: readonly TreeRow[], on: Item, press: Press): Does | undefined => {
-  const { key, altKey, ctrlKey, metaKey, shiftKey } = press;
+export const treeKey = (
+  rows: readonly TreeRow[],
+  on: Item,
+  press: Press,
+  /** What says "delete" on the keyboard of a Mac is `Backspace` to a page. */
+  isMac = false,
+): Does | undefined => {
+  const { altKey, ctrlKey, metaKey, shiftKey } = press;
+  const key = isMac && press.key === 'Backspace' ? 'Delete' : press.key;
   if (altKey || shiftKey) return undefined;
   if (ctrlKey || metaKey) return key.toLowerCase() === 'c' ? { does: 'copy', on } : undefined;
   const isDir = on.kind === 'dir';

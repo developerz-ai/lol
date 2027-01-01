@@ -7,6 +7,7 @@
 #include "lol/app/run_board.hpp"
 #include "lol/app/screen_observer.hpp"
 #include "lol/app/session.hpp"
+#include "lol/app/thread.hpp"
 #include "lol/ui/pastes.hpp"
 #include "lol/ui/screen.hpp"
 #include "lol/ui/style.hpp"
@@ -72,15 +73,14 @@ bool hung_up(int terminal) {
 // type, and, the first time in a repo without instructions, how to give it some.
 void greet(Window& w, Session& session, std::string_view what) {
     const auto& scrubber = session.scrubber();
-    w.out.show_all({scrubber.scrub(
-        std::format("lol · {} · {}{}", session.model(), session.cwd().string(), what))});
+    w.out.show(scrubber.scrub(
+        std::format("lol · {} · {}{}", session.model(), session.cwd().string(), what)));
     if (session.once("welcome")) {
-        w.out.show_all(
-            {"type what you want; /goal <what> works until it is done; / lists the commands"});
+        w.out.show("type what you want; /goal <what> works until it is done; / lists the commands");
     }
     const auto& where = session.repo_root().empty() ? session.cwd() : session.repo_root();
     if (!session.has_instructions() && session.once("init-hint:" + where.string())) {
-        w.out.show_all({"no CLAUDE.md or AGENTS.md here: /init writes one (lol works without it)"});
+        w.out.show("no CLAUDE.md or AGENTS.md here: /init writes one (lol works without it)");
     }
     if (session.stopped_unexpectedly()) {
         w.out.say("lol stopped unexpectedly last time: /bug makes a report");
@@ -124,16 +124,15 @@ std::expected<std::unique_ptr<ReplDesk::Next>, ui::Error>
 run_session(Window& w, Session& session, RunBoard& board, const std::string& prompt) {
     ui::Repl* editor = nullptr;
     const auto open = [&w, &session](std::optional<std::int64_t> id, cli::Run run) {
-        return Session::open(
-            Launch{.run = std::move(run),
-                   .cwd = w.cwd,
-                   .pick = {},
-                   .resume_id = id,
-                   .terminal = w.terminal,
-                   .link = w.link,
-                   .own_typed = session.own_typed(),
-                   .says = [&w](std::string_view line) { w.out.show_all({std::string{line}}); }},
-            &w.out);
+        return Session::open(Launch{.run = std::move(run),
+                                    .cwd = w.cwd,
+                                    .pick = {},
+                                    .resume_id = id,
+                                    .terminal = w.terminal,
+                                    .link = w.link,
+                                    .own_typed = session.own_typed(),
+                                    .says = [&w](std::string_view line) { w.out.show(line); }},
+                             &w.out);
     };
     ReplDesk desk(
         {.session = session,
@@ -166,7 +165,7 @@ run_session(Window& w, Session& session, RunBoard& board, const std::string& pro
     desk.begin(prompt);
     // `lol "/clear"` goes on in another session at once; `lol "/exit"` quits before the editor.
     if (!desk.leaving()) {
-        const std::jthread ticker([&w, &desk](const std::stop_token& stop) {
+        const auto ticker = start_thread([&w, &desk](const std::stop_token& stop) {
             while (!stop.stop_requested()) {
                 desk.tick();
                 w.out.show_open(); // main's open text, rendered once a frame
@@ -290,7 +289,7 @@ int run_repl(const cli::Run& run,
                                         .says =
                                             [&](std::string_view line) {
                                                 if (opened) {
-                                                    out.show_all({std::string{line}});
+                                                    out.show(line);
                                                 } else { // the screen would keep it until then
                                                     std::println(stderr, "lol: {}", line);
                                                 }
@@ -332,9 +331,9 @@ int run_repl(const cli::Run& run,
     // Off the REPL thread: the banner line arrives when the (cached, 24 h) check answers and what
     // it installs is in place. Its stop token cancels the request in flight and ends the update,
     // so exit never waits on the network.
-    std::jthread update_check([&out](const std::stop_token& stop) {
+    auto update_check = start_thread([&out](const std::stop_token& stop) {
         if (const auto line = update_line(stop)) {
-            out.show_all({*line});
+            out.show(*line);
         }
     });
 

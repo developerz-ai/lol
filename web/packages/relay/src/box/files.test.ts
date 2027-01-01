@@ -94,8 +94,8 @@ const here = async (setup: string) => {
 };
 
 test('a file whose owner cannot be given to another one is written itself, and stays theirs', async () => {
-  // As `cp` ends for somebody of the group who does not own the file.
-  await using at = await here(`printf '#!/bin/sh\\nexit 1\\n' >bin/cp && chmod 755 bin/cp
+  // For somebody of the group who does not own the file `cp` ends as if all went well.
+  await using at = await here(`printf '#!/bin/sh\\nexit 0\\n' >bin/cp && chmod 755 bin/cp
     printf 'old text' >config && chmod 660 config`);
   const inode = async (): Promise<number> => (await stat(join(at.dir, 'config'))).ino;
   const before = await inode();

@@ -3,7 +3,9 @@
 #include "lol/app/observers.hpp"
 #include "lol/app/run.hpp"
 #include "lol/app/startup.hpp"
+#include "lol/app/thread.hpp"
 #include "lol/cli.hpp"
+#include "lol/os/process.hpp"
 #include "lol/version.hpp"
 
 #include <cstdio>
@@ -51,6 +53,10 @@ int run(const lol::cli::Command& command,
 } // namespace
 
 int main(int argc, char** argv) {
+    // As the first process of a container: somebody there has to wait for what commands leave.
+    if (const auto status = lol::os::stand_in_for_init()) {
+        return *status;
+    }
     // First: a write to a dead MCP server or pipe must be an error, never a kill.
     lol::app::harden_process();
     // Whatever the command is: no program lol starts may take the variable for its own.
@@ -58,20 +64,22 @@ int main(int argc, char** argv) {
     const std::vector<std::string_view> args(argv + 1, argv + argc);
     const auto command = lol::cli::parse(args);
     if (!command) {
-        lol::app::tell_stderr(std::format("lol: {}\n", command.error().message));
-        return 2;
+        return lol::app::refuse(lol::app::setup_error(command.error().message),
+                                command.error().json);
     }
+    const auto* wanted = std::get_if<lol::cli::Run>(&*command);
+    const bool json = wanted != nullptr && wanted->json;
     std::error_code ec;
     const auto cwd = std::filesystem::current_path(ec);
     // A bug report is for when lol does not start, so it needs none.
     if (ec && !std::holds_alternative<lol::cli::Bug>(*command)) {
-        lol::app::tell_stderr(
-            std::format("lol: cannot read the working directory: {}\n", ec.message()));
-        return 2;
+        return lol::app::refuse(lol::app::setup_error(std::format(
+                                    "cannot read the working directory: {}", ec.message())),
+                                json);
     }
     const auto stopped = lol::app::code(lol::app::Exit::stopped);
-    if (const auto* r = std::get_if<lol::cli::Run>(&*command); r != nullptr && !r->notice.empty()) {
-        lol::app::tell_stderr(std::format("lol: {}\n", r->notice));
+    if (wanted != nullptr && !wanted->notice.empty()) {
+        lol::app::tell_stderr(std::format("lol: {}\n", wanted->notice));
     }
     try {
         const int status = run(*command, cwd, link);
@@ -94,6 +102,11 @@ int main(int argc, char** argv) {
         // Not std::println: it throws when stderr is full as well, and then nothing catches it.
         lol::app::tell_stderr(std::format("lol: {}\n", e.what()));
         return stopped;
+    } catch (const lol::app::NoThread& e) {
+        return lol::app::refuse({.exit = lol::app::Exit::stopped,
+                                 .message = e.what(),
+                                 .fix = std::string{lol::app::NoThread::kFix}},
+                                json);
     } catch (const std::exception& e) {
         // A bug: said with the way to report it, never an abort that leaves a core dump.
         lol::app::tell_stderr(std::format(

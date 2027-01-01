@@ -2,12 +2,16 @@
 // one has no button. It lies over the dialog as a popover, and answers the keys as a menu does.
 
 import type { JSX } from '@solidjs/web';
-import { For, flush, onSettled, untrack } from 'solid-js';
+import { For, flush, onSettled, Show, untrack } from 'solid-js';
+import { Keys } from '../../parts/keys';
+import type { KeyOf } from '../../parts/keys-of';
 import styles from './pop-menu.module.scss';
 
 export interface Entry {
   readonly label: string;
   readonly onSelect: () => void;
+  /** The key that does the same on the row itself. */
+  readonly keys?: KeyOf | undefined;
   readonly isDanger?: boolean | undefined;
 }
 
@@ -108,7 +112,8 @@ export function PopMenu(props: PopMenuProps): JSX.Element {
                     entry.onSelect();
                   }}
                 >
-                  {entry.label}
+                  <span class={styles.label}>{entry.label}</span>
+                  <Show when={entry.keys}>{(keys) => <Keys of={keys()} />}</Show>
                 </button>
               )}
             </For>

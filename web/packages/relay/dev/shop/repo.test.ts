@@ -71,6 +71,23 @@ test('all that can be done to a file changes what git says of it', async () => {
   expect(await saysOf(files)).toContain('gone src/orders/return-window.ts +0 -9');
 });
 
+test('a folder that holds an empty one alone is one, and a file that is brought has its own bytes', async () => {
+  const files = scripted();
+  await files.make(`${ROOT}/tmp/inner`, 'dir');
+  expect((await files.list(`${ROOT}/tmp`)).entries.map(({ name }) => name)).toEqual(['inner']);
+  const put = (text: string, seen?: string) =>
+    files.put(`${ROOT}/tmp/inner/a.txt`, new Blob([text]).stream(), text.length, seen);
+  const seen = async () =>
+    (await files.bytes(`${ROOT}/tmp/inner/a.txt`, { at: 0, length: 0 })).stamp;
+  await put('one');
+  expect(await code(put('two'))).toBe('exists');
+  const was = await seen();
+  await put('three', was);
+  expect((await files.read(`${ROOT}/tmp/inner/a.txt`)).text).toBe('three');
+  expect(await code(put('four', was))).toBe('changed');
+  expect(await code(files.put(`${ROOT}/src`, new Blob(['x']).stream(), 1, was))).toBe('exists');
+});
+
 test('it refuses what a server would, and nothing goes', async () => {
   const files = scripted();
   const [src, readme] = [`${ROOT}/src`, `${ROOT}/README.md`];

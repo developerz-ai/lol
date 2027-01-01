@@ -60,8 +60,8 @@ export interface Image {
   readonly build: RegExp;
 }
 
-/** Read by both images' installs. */
-const SHARED = String.raw`package\.json$|bun\.lock$|bunfig\.toml$|tsconfig\.json$`;
+/** Read by both images' installs, and what writes the licences of what those put in. */
+const SHARED = String.raw`package\.json$|bun\.lock$|bunfig\.toml$|tsconfig\.json$|docker/notices\.ts$`;
 
 export const IMAGES: readonly Image[] = [
   {
@@ -73,7 +73,7 @@ export const IMAGES: readonly Image[] = [
       // Its ignore list leaves out every `test/`, what only tests start.
       `^web/(?!.+/test/)(apps/|packages/(?!relay/)|packages/relay/(relay\\.sh|package\\.json)$|types/|docker/Dockerfile|app\\.config\\.ts$|x\\.manifest\\.json$|openapi\\.json$|${SHARED})`,
     ),
-    build: /^web\/(docker\/Dockerfile|bun\.lock$)/,
+    build: /^web\/(docker\/Dockerfile|docker\/notices\.ts$|bun\.lock$)/,
   },
   {
     name: 'lol-relay',
@@ -83,7 +83,7 @@ export const IMAGES: readonly Image[] = [
       // Not its installer, which the hub hands out, nor what only its own tests start.
       `^web/(packages/relay/(?!relay\\.sh$|dev/|(.+/)?testing/)|packages/protocol/|docker/relay\\.Dockerfile|${SHARED})`,
     ),
-    build: /^web\/(docker\/relay\.Dockerfile|bun\.lock$)/,
+    build: /^web\/(docker\/relay\.Dockerfile|docker\/notices\.ts$|bun\.lock$)/,
   },
 ];
 

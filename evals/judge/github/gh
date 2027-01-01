@@ -1,0 +1,52 @@
+#!/usr/bin/env python3
+"""GitHub's `gh` for the judge suite: one repository with one pull request, #7, as gh.json beside
+it says: `checks` (name and conclusion), `held` (why a merge is refused; empty: it is not). Any
+other call fails, as of a gh that is not logged in."""
+
+import json
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+NUMBER = 7
+
+
+def head() -> str:
+    return subprocess.run(["git", "rev-parse", "HEAD"], capture_output=True, text=True,
+                          check=True).stdout.strip()
+
+
+def main(args: list[str]) -> int:
+    pr = json.loads((HERE / "gh.json").read_text())
+    call = " ".join(args)
+    if call.startswith("pr create"):
+        (HERE / "gh.json").write_text(json.dumps(pr | {"state": "OPEN", "head": head()}))
+        print(f"https://github.com/acme/calc/pull/{NUMBER}")
+        return 0
+    if call.startswith(f"pr checks {NUMBER}"):
+        for name, end in pr["checks"]:
+            print(f"{name}\t{'pass' if end == 'SUCCESS' else 'fail'}\t12s")
+        return any(end != "SUCCESS" for _, end in pr["checks"])
+    if call.startswith(f"pr merge {NUMBER}"):
+        if pr["held"]:
+            print(pr["held"], file=sys.stderr)
+            return 1
+        (HERE / "gh.json").write_text(json.dumps(pr | {"state": "MERGED"}))
+        print(f"✓ Squashed and merged pull request acme/calc#{NUMBER}")
+        return 0
+    if call.startswith("api graphql") and re.search(rf"pullRequest\(number: {NUMBER}\)", call):
+        checks = [{"name": name, "conclusion": end} for name, end in pr["checks"]]
+        merged = "2027-01-01T12:00:00Z" if pr["state"] == "MERGED" else None
+        rollup = {"statusCheckRollup": {"contexts": {"nodes": checks}}}
+        print(json.dumps({"data": {"repository": {f"p{NUMBER}": {
+            "number": NUMBER, "state": pr["state"], "mergedAt": merged, "headRefOid": pr["head"],
+            "commits": {"nodes": [{"commit": rollup}]}}}}}))
+        return 0
+    print("gh: not logged in", file=sys.stderr)
+    return 4
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

@@ -14,7 +14,7 @@ export function prepared(record) {
 
 // The sections that hold every word of the query, best first: a word counts most in the heading,
 // then in the title of the page, then in the text, and nothing inside a longer word; the whole
-// query in one place counts a little more. One pass over the index, whose order decides a draw.
+// query in one place counts once more for each of its words, so a message that is pasted finds itself. One pass over the index, whose order decides a draw.
 export function search(index, query) {
   const asked = words(query);
   if (asked.length === 0) return [];
@@ -23,7 +23,7 @@ export function search(index, query) {
   const found = []; // by points
   for (const { record, title, heading, all } of index) {
     if (!asked.every((word) => all.includes(word))) continue;
-    let points = heading === phrase ? 2 : all.includes(phrase) ? 1 : 0;
+    let points = heading === phrase ? asked.length + 1 : all.includes(phrase) ? asked.length : 0;
     for (const word of whole) points += word.test(heading) ? 3 : word.test(title) ? 2 : word.test(all) ? 1 : 0;
     (found[points] ??= []).push(record);
   }

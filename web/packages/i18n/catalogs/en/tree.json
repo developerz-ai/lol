@@ -1,7 +1,7 @@
 {
   "ask": {
     "again": "It has changed in the meantime.",
-    "all": "The last commit still has it, so you can bring it back.",
+    "all": "The last commit still has it, so git can bring it back.",
     "delete": "Delete {name}?",
     "deleteIt": "Delete {name}",
     "draft_one": "Your unsaved text in it is lost too.",
@@ -14,11 +14,12 @@
     "moveIt": "Move {name}",
     "moveTo": "The folder and everything in it moves to {to}.",
     "none": "No commit has it, so it is gone for good.",
-    "older": "The last commit has an older version, which you can bring back. What changed since is gone for good.",
-    "restore": "Roll back {name}?",
-    "restored": "The changes since the last commit are lost.",
+    "older": "The last commit has an older version, which git can bring back. What changed since is gone for good.",
+    "replaceIt": "Replace",
+    "replace_one": "Replace {name}?",
+    "replace_other": "Replace {count} files in {name}?",
+    "replaced": "What is there now is gone for good, except for what the last commit has.",
     "some": "What the last commit has can be brought back. The rest is gone for good.",
-    "staged": "A different version of it is staged. That one is lost too.",
     "unknown": "Anything that is not committed is gone for good.",
     "whole": "The folder and everything in it."
   },
@@ -34,6 +35,7 @@
   "delete": "Delete",
   "empty": "Nothing in here",
   "foldAll": "Collapse all",
+  "giveUp": "Stop sending {name}",
   "gone": "deleted",
   "hide": "Hide the file list",
   "menu": "More for {name}",
@@ -42,6 +44,7 @@
   "name": {
     "bad": "This name is not allowed",
     "inside": "A folder cannot be moved into itself",
+    "lands": "In {dir}",
     "taken": "This name is taken",
     "unsaved": "There is unsaved text under the name {name}. Save it or throw it away first."
   },
@@ -50,18 +53,17 @@
   "newFolder": "New folder",
   "newInside_one": "1 new",
   "newInside_other": "{count} new",
+  "noFolders": "A folder cannot be dropped here. Drop the files in it, or pack it into one.",
   "noNames": "This relay is older than the page and cannot list names. Update it.",
   "none": "No file is called that",
   "oldRelay": "This relay is older than the page and cannot do this yet. Update it.",
   "open": "Open files",
   "other": {
-    "changed": "{name} has changed in the meantime, so nothing was done.",
     "dir": "{name} is no longer a folder, so nothing was deleted.",
     "file": "{name} is no longer a file, so nothing was deleted."
   },
   "pick": "Pick a file",
   "rename": "Rename",
-  "restore": "Roll back",
   "search": {
     "busy": "Searching",
     "cut": "The search took too long and stopped. Type more to narrow it down.",
@@ -77,6 +79,7 @@
     "none": "No line matches",
     "results": "Matching lines"
   },
+  "sent": "{part} %",
   "task": "New task about this",
   "terminal": "Open terminal here",
   "title": "Files",

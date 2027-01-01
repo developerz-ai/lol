@@ -99,4 +99,13 @@ check_facts(const provider::ToolCall& call,
             const std::function<std::string(const std::string&)>& shown = {},
             const Scripts& scripts = {});
 
+// The last thing the line ran that may be a check, when lol does not know it as one: `./accept`.
+// Not what only looks, moves files or talks to somebody. Nothing when a check came after it on the
+// line, or when nobody can tell how it ended.
+[[nodiscard]] std::optional<CheckFact>
+other_run(const provider::ToolCall& call,
+          const provider::ToolResult& result,
+          const std::function<std::string(const std::string&)>& shown = {},
+          const Scripts& scripts = {});
+
 } // namespace lol::app

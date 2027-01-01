@@ -1,6 +1,16 @@
 import { Database } from 'bun:sqlite';
 import { afterAll, expect, test } from 'bun:test';
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { BoxSpec, KeyPair } from '../box/port';
@@ -85,6 +95,31 @@ test('a file from before old keys were kept takes that step, and keeps one from 
   expect(() => migrate(later, STEPS.slice(0, 1))).toThrow('step 2, this relay knows 1');
   later.close();
 });
+
+test('programs that open a new file at once all get in, and are the same relay', async () => {
+  const script = `const { Store } = await import(process.argv[1]);
+    const store = Store.open(process.argv[2], process.argv[3]);
+    console.log(store.id());`;
+  const store = join(import.meta.dir, 'store.ts');
+  // Eight rounds: a single one goes well now and then, whatever the order.
+  for (let round = 0; round < 8; round += 1) {
+    const path = join(home, `new-${round}.db`);
+    const started = Array.from({ length: 3 }, () =>
+      Bun.spawn([process.execPath, '-e', script, store, path, SECRET], {
+        stdin: 'ignore',
+        stderr: 'pipe',
+      }),
+    );
+    const said = await Promise.all(
+      started.map(async (one) => [
+        await new Response(one.stdout).text(),
+        await new Response(one.stderr).text(),
+      ]),
+    );
+    expect(said.map(([, error]) => error)).toEqual(['', '', '']);
+    expect(new Set(said.map(([id]) => id)).size).toBe(1);
+  }
+}, 60_000);
 
 test('another secret is found when the store opens', () => {
   const path = join(home, 'secret.db');
@@ -212,6 +247,21 @@ test('who leaves takes everything along; the relay keeps its id', () => {
   expect(store.id()).toBe(id);
 });
 
+test('of who left nothing can be read in the files, while the relay runs on', () => {
+  const path = join(home, 'left.db');
+  const store = Store.open(path, SECRET);
+  store.join(me, key, 1);
+  store.join({ ...me, uid: 'gh:2', login: 'bob' }, key, 2);
+  store.of(me.uid).addBox(box);
+  store.of('gh:2').addBox({ ...box, id: 'b2', host: '203.0.113.8' });
+  const onDisk = (text: string): boolean =>
+    [path, `${path}-wal`].some((file) => existsSync(file) && readFileSync(file).includes(text));
+  expect(onDisk(box.host)).toBe(true);
+  store.leave(me.uid);
+  expect([onDisk(box.host), onDisk('203.0.113.8')]).toEqual([false, true]);
+  store.close();
+});
+
 test('who has left reaches no rows of who joined again, and a last note of a box goes nowhere', () => {
   const store = Store.open(':memory:', SECRET);
   store.join(me, key, 1);
@@ -249,7 +299,58 @@ test('a backup made in use is whole', () => {
   expect(restored.of(me.uid).key()).toEqual(key);
   restored.close();
   store.close();
-  expect(() => backup(path, copy)).toThrow(); // never over a file that is there
+});
+
+test('a backup takes the place of the one before, and of nothing else', () => {
+  const path = join(home, 'daily.db');
+  const store = Store.open(path, SECRET);
+  const copy = join(home, 'daily-copy.db');
+  backup(path, copy);
+  // Somebody looked into it and was cut off: what stands beside it is of the one before.
+  writeFileSync(`${copy}-wal`, 'of the one before');
+  store.join(me, key, 1);
+  backup(path, copy);
+  const restored = Store.open(copy, SECRET);
+  expect(restored.has(me.uid)).toBe(true);
+  restored.close();
+
+  const secret = join(home, 'daily-secret');
+  writeFileSync(secret, SECRET);
+  const link = join(home, 'daily-link.db');
+  symlinkSync(path, link);
+  // Another program's database, as far as ours; and a copy of another relay's.
+  const theirs = join(home, 'daily-theirs.db');
+  const notes = new Database(theirs, { create: true });
+  notes.run('CREATE TABLE notes (text TEXT)');
+  notes.run('PRAGMA user_version = 1');
+  notes.close();
+  const other = join(home, 'daily-other.db');
+  Store.open(other, SECRET).close();
+  const whole = [theirs, other].map((file) => readFileSync(file));
+  for (const wrong of [secret, path, link, theirs, other]) {
+    expect(() => backup(path, wrong)).toThrow('X_LOL_RELAY_COPY');
+  }
+  expect([theirs, other].map((file) => readFileSync(file))).toEqual(whole);
+  writeFileSync(join(home, 'daily-new.db-wal'), 'mine');
+  expect(() => backup(path, join(home, 'daily-new.db'))).toThrow('daily-new.db-wal is there');
+  for (const nowhere of ['daily-gone.db', 'daily-alone.db-shm']) {
+    symlinkSync(join(home, 'nowhere'), join(home, nowhere));
+    const wanted = join(home, nowhere.replace('-shm', ''));
+    expect(() => backup(path, wanted)).toThrow(`${nowhere} is there`);
+    expect(lstatSync(join(home, nowhere)).isSymbolicLink()).toBe(true);
+  }
+  expect(readFileSync(join(home, 'daily-new.db-wal'), 'utf8')).toBe('mine');
+  // What only has such a name is not its to delete.
+  mkdirSync(`${copy}.half-abc123`);
+  writeFileSync(`${copy}.half-abc123/notes`, 'mine');
+  backup(path, copy);
+  expect(readFileSync(`${copy}.half-abc123/notes`, 'utf8')).toBe('mine');
+  expect(readFileSync(secret, 'utf8')).toBe(SECRET);
+  expect(store.has(me.uid)).toBe(true);
+  store.close();
+  // Looking into another relay's leaves what SQLite keeps beside one in use.
+  const ours = readdirSync(home).filter((name) => /^daily(?!-other.db-)/.test(name));
+  expect(ours).toHaveLength(10);
 });
 
 test('after an update that did not work the relay from before finds what it can read', () => {
@@ -293,7 +394,8 @@ test('half a copy never goes over data that is whole', () => {
   store.join(me, key, 1);
   store.close();
   // The power went, or the disk was full, while it was written.
-  writeFileSync(`${path}.before.half`, 'SQLite format 3');
+  mkdirSync(`${path}.before.half-abc123`);
+  writeFileSync(`${path}.before.half-abc123/copy.db`, 'SQLite format 3');
   expect(goBack(path)).toBe(false);
   writeFileSync(`${path}.before`, 'SQLite format 3');
   expect(goBack(path)).toBe(false);
@@ -301,11 +403,13 @@ test('half a copy never goes over data that is whole', () => {
   const after = Store.open(path, SECRET);
   expect(after.has(me.uid)).toBe(true);
   after.close();
-  writeFileSync(`${path}.before.half`, 'SQLite format 3');
+  mkdirSync(`${path}.before.half-abc123`);
+  writeFileSync(`${path}.before.half-abc123/copy.db`, 'SQLite format 3');
+  mkdirSync(`${path}.before.half-theirs`);
+  writeFileSync(`${path}.before.half-theirs/copy.db.notes`, 'mine');
   keep(path);
-  expect(readdirSync(home).filter((name) => name.startsWith('half.db.'))).toEqual([
-    'half.db.before',
-  ]);
+  const left = readdirSync(home).filter((name) => name.startsWith('half.db.'));
+  expect(left.toSorted()).toEqual(['half.db.before', 'half.db.before.half-theirs']);
 });
 
 test('a copy is told from the next one, so that nobody deletes what is not theirs', async () => {

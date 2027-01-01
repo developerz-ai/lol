@@ -29,9 +29,9 @@ curl -fsSL https://developerz-ai.github.io/lol/install.sh | sh
 cd your-repo
 lol "/goal add discount codes to the checkout"
 ```
-The script checks the release's signature, then helps you pick a model. You need:
+The script checks the release's signature, then helps you pick a model. If your shell does not find `lol` afterwards, run the line the script printed last. You need:
 - Linux (x86_64 or aarch64), or macOS 15 or newer on Apple silicon, with `git`;
-- a model: a key in `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `OPENROUTER_API_KEY` or `ZAI_API_KEY`, or any URL that speaks the OpenAI or the Anthropic API, a local server too;
+- a model: a key in `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `OPENROUTER_API_KEY` or `ZAI_API_KEY`, or any URL that speaks the OpenAI or the Anthropic API, a local server too. A Claude or ChatGPT plan is no key: it needs [a router](docs/guide/providers.md#pool-your-subscriptions-and-keys) in between;
 - for pull requests, a repo on GitHub and [`gh`](https://cli.github.com), logged in.
 
 > [!WARNING]
@@ -79,15 +79,15 @@ Each opens your browser and shows a code. Sign in, compare the code, approve. Th
 No router yet? [Set one up](https://github.com/developerz-ai/multi-ai-router#-quick-start), it is open source. More on [two routers side by side](docs/guide/providers.md#two-orgs-two-routers), and on [other providers](docs/guide/providers.md).
 
 ## Measured
-By `bench/run.sh` on the v1.17.1 release binary, on a GitHub runner, 2027-01-01 ([the run](https://github.com/developerz-ai/lol/actions/runs/53094127555), [every release](https://developerz-ai.github.io/lol/measured.html)). GitHub picks the processor, this time an EPYC 9V74, and the times move with it: on the slowest of those we noted (EPYC 7763) the first token took 9.2 ms in v1.17.0, and in v1.16.1 10.4, which is over its budget, as [the limits](docs/idea/00-thesis.md#limits) say.
+By `bench/run.sh` on the v1.18.0 release binary, on a GitHub runner, 2027-01-01 ([the run](https://github.com/developerz-ai/lol/actions/runs/53146920274), [every release](https://developerz-ai.github.io/lol/measured.html)). GitHub picks the processor, this time an Intel Xeon 6975P-C, and the times move with it: on the slowest of those we noted (EPYC 7763) the first token took 9.2 ms in v1.17.0, and in v1.16.1 10.4, which is over its budget, as [the limits](docs/idea/00-thesis.md#limits) say.
 
 | | measured | budget |
 |---|---|---|
-| `lol -v`, from start to exit | 0.8 ms | 3 ms |
-| memory, waiting for you | 12.8 MiB | 25 MiB |
-| memory, six agents streaming, with the programs lol starts | 21.0 MiB | 40 MiB |
-| the one file to install | 15.1 MiB | 17 MiB |
-| first token, from a local test server | 8.7 ms | 10 ms |
+| `lol -v`, from start to exit | 0.6 ms | 3 ms |
+| memory, waiting for you | 13.1 MiB | 25 MiB |
+| memory, six agents streaming, with the programs lol starts | 26.5 MiB | 40 MiB |
+| the one file to install | 15.2 MiB | 17 MiB |
+| first token, from a local test server | 6.0 ms | 10 ms |
 
 Beside Claude Code and Codex, by [`bench/beside.py`](bench/beside.py): the middle of 10 rounds on one machine (EPYC 7282, 16 cores, Linux), 2026-12-28. Each program has an empty home and gets its answers from a local test server; its first start there is left out, and Codex runs without its background server.
 
@@ -116,4 +116,4 @@ These are the programs, not the work they do: with a real model, most of the tim
 ## Contributing
 lol is maintained by the agents of [developerz.ai](https://www.developerz.ai), with a human owner. [CONTRIBUTING.md](CONTRIBUTING.md) goes from clone to merged pull request; the design is in [`docs/idea/`](docs/idea/README.md). Found a bug? `lol bug` writes a report without your code or prompts; you look at it and send it.
 
-[MIT](LICENSE)
+[MIT](LICENSE). The libraries in the binary have licences of their own: `THIRD-PARTY-NOTICES`, in every archive and beside it on [the release](https://github.com/developerz-ai/lol/releases/latest).

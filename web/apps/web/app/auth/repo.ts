@@ -2,7 +2,7 @@
 // `x_sessions`) are not entities, so they are reached in SQL, here and nowhere else.
 import { userActor, withChildContext } from '@ultimat3/core';
 import { db as client, sql } from '@ultimat3/db';
-import { db, type Person, personIdOf } from '@web/db';
+import { db, type Person, personIdOf, withTransaction } from '@web/db';
 import { MEMBER } from '../../shared/roles';
 import type { GithubPerson } from './github';
 
@@ -21,12 +21,18 @@ export async function savePerson(person: GithubPerson): Promise<string> {
 
 export const personById = (id: string): Promise<Person | null> => db.people.where({ id }).one();
 
-/** The relays go with it. */
-export const deletePerson = (id: string): Promise<number> => db.people.where({ id }).deleteAll();
-
-/** The account the framework keeps: its sessions and its link to GitHub go with it. */
-export const deleteUser = (userId: string): Promise<number> =>
-  client().execute(sql`delete from x_users where id = ${userId}::uuid`);
+/**
+ * A person and the account the framework keeps, or neither. Their relays go with the first, their
+ * sessions and the link to GitHub with the second. The devices by hand: one may have been saved
+ * since the sessions took the others along.
+ */
+export const deletePerson = (userId: string, id: string): Promise<void> =>
+  withTransaction(async () => {
+    await db.people.where({ id }).deleteAll();
+    await client().execute(sql`
+      with devices as (delete from x_push_subscriptions where actor_id = ${userId})
+      delete from x_users where id = ${userId}::uuid`);
+  });
 
 /** Sessions not used since `before`, oldest first. The framework itself removes only those past their end. */
 export async function idleSessions(before: Date, limit: number): Promise<readonly string[]> {

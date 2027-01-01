@@ -44,7 +44,12 @@ if [[ ${#missing[@]} -gt 0 ]]; then
     exit 75
   fi
   echo "bin/setup: on Debian/Ubuntu: sudo apt-get install -y cmake ninja-build g++-14 git curl zip unzip tar pkg-config" >&2
-  echo "bin/setup: bun (the bin/ scripts' runtime): curl -fsSL https://bun.sh/install | bash" >&2
+  bun_bin=${BUN_INSTALL:-$HOME/.bun}/bin
+  if [[ -x $bun_bin/bun ]]; then
+    echo "bin/setup: bun is in $bun_bin, not on this shell's PATH: open a new shell, or: export PATH=\"$bun_bin:\$PATH\"" >&2
+  else
+    echo "bin/setup: bun (the bin/ scripts' runtime): curl -fsSL https://bun.sh/install | bash" >&2
+  fi
   exit 75
 fi
 
@@ -86,11 +91,21 @@ if [[ ! -d $vcpkg_root/.git ]]; then
   # its -T is GNU's.
   bun -e 'require("node:fs").renameSync(process.argv[1], process.argv[2])' "$stage/vcpkg" "$vcpkg_root"
 fi
-# The manifest's builtin-baseline must be reachable in the vcpkg clone.
+# The manifest's builtin-baseline must be reachable in the vcpkg clone, and the files there at least as
+# new: vcpkg looks up a version in the ones that are checked out, and "no version database entry for
+# <port>" is all that is said of a clone that only fetched.
 if ! git -C "$vcpkg_root" cat-file -e "$baseline^{commit}" 2>/dev/null; then
   tries "fetching vcpkg's baseline $baseline" git -C "$vcpkg_root" fetch --quiet origin
 fi
-if [[ ! -x $vcpkg_root/vcpkg ]]; then
+moved=
+if ! git -C "$vcpkg_root" merge-base --is-ancestor "$baseline" HEAD; then
+  git -C "$vcpkg_root" merge --quiet --ff-only "$baseline" >&2 || {
+    echo "bin/setup: $vcpkg_root is older than vcpkg.json's baseline and does not go forward to it: git -C $vcpkg_root checkout $baseline" >&2
+    exit 75
+  }
+  moved=1
+fi
+if [[ -n $moved || ! -x $vcpkg_root/vcpkg ]]; then
   "$vcpkg_root/bootstrap-vcpkg.sh" -disableMetrics >&2
 fi
 

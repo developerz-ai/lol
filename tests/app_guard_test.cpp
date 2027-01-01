@@ -1,11 +1,15 @@
 #include "lol/app/guard.hpp"
 #include "lol/config/fd.hpp"
+#include "lol/os/fd.hpp"
+#include "lol/os/process.hpp"
+#include "lol/ui/terminal.hpp"
 
 #include "support/children.hpp"
 #include "support/mount_ids.hpp"
 #include "support/process_state.hpp"
 #include "support/temp_dir.hpp"
 #include <fcntl.h>
+#include <poll.h>
 #include <spawn.h>
 #include <sys/wait.h>
 #include <termios.h>
@@ -31,6 +35,7 @@
 #include <filesystem>
 #include <fstream>
 #include <memory>
+#include <optional>
 #include <string>
 #include <system_error>
 #include <thread>
@@ -209,6 +214,88 @@ TEST_CASE("guard: closing it kills the groups still listed, not the unlisted one
     CHECK(dies_within(released, 3s));
 }
 
+TEST_CASE("guard: it ends what a listed command runs in a group of its own", "[app]") {
+    // `timeout 600 npm test`: after a kill -9 of lol the tests ran on, and no later start ended
+    // them.
+    std::array<int, 2> ends{-1, -1};
+    REQUIRE(lol::os::pipe2(ends.data(), O_CLOEXEC) == 0);
+    const lol::os::Fd told{ends[0]};
+    lol::os::Fd tell{ends[1]}; // held by the member as long as it runs
+    const pid_t leader = ::fork();
+    REQUIRE(leader >= 0);
+    if (leader == 0) {
+        ::setsid();
+        (void)::signal(SIGTERM, SIG_DFL); // Catch2's would tell of a red test
+        const pid_t member = ::fork();
+        ::setpgid(member, member); // in both, whichever runs first
+        if (member == 0) {
+            (void)!::write(tell.get(), "x", 1);
+            ::alarm(60); // should nobody end it
+        }
+        ::pause();
+        ::_exit(0);
+    }
+    tell.reset();
+    char word = 0;
+    REQUIRE(::read(told.get(), &word, 1) == 1);
+    {
+        auto guard = ProcessGuard::start(500ms);
+        REQUIRE(guard.has_value());
+        REQUIRE(guard->watch(leader));
+    }
+    CHECK(dies_within(leader, 3s));
+    pollfd ended{.fd = told.get(), .events = POLLIN, .revents = 0};
+    CHECK(::poll(&ended, 1, 3000) == 1);
+    (void)::kill(-leader, SIGKILL);
+}
+
+TEST_CASE("guard: a lol inside a command of lol keeps its guard until that is done", "[app]") {
+    // Failure first: the outer guard's SIGKILL reached the inner guard, a member of the command's
+    // session, while that one still waited for its own tool to end: the tool ran on.
+    std::array<int, 2> ends{-1, -1};
+    REQUIRE(lol::os::pipe2(ends.data(), O_CLOEXEC) == 0);
+    const lol::os::Fd told{ends[0]};
+    lol::os::Fd tell{ends[1]}; // held by the inner lol's tool as long as it runs
+    REQUIRE(lol::os::pipe2(ends.data(), O_CLOEXEC) == 0);
+    const lol::os::Fd is_ready{ends[0]};
+    lol::os::Fd ready{ends[1]};
+    const pid_t inner = ::fork();
+    REQUIRE(inner >= 0);
+    if (inner == 0) {
+        ::setsid();
+        (void)::signal(SIGTERM, SIG_DFL); // Catch2's would tell of a red test
+        const pid_t tool = ::fork();      // before the guard, whose pipe it would hold
+        if (tool == 0) {
+            ::setsid();
+            (void)::signal(SIGTERM, SIG_IGN);
+            ::alarm(60); // should nobody end it
+            for (;;) {
+                ::pause();
+            }
+        }
+        tell.reset();
+        auto guard = ProcessGuard::start(1s);
+        if (!guard || !guard->watch(tool) || ::write(ready.get(), "x", 1) != 1) {
+            ::kill(tool, SIGKILL);
+            ::_exit(1);
+        }
+        ::pause();
+        ::_exit(0);
+    }
+    tell.reset();
+    ready.reset();
+    char word = 0;
+    REQUIRE(::read(is_ready.get(), &word, 1) == 1);
+    {
+        auto guard = ProcessGuard::start(200ms);
+        REQUIRE(guard.has_value());
+        REQUIRE(guard->watch(inner));
+    }
+    CHECK(dies_within(inner, 3s));
+    pollfd ended{.fd = told.get(), .events = POLLIN, .revents = 0};
+    CHECK(::poll(&ended, 1, 10'000) == 1);
+}
+
 TEST_CASE("guard: a kill -9 of its owner still kills the owner's groups", "[app][slow]") {
     // Orphans come to this process, so the test can reap what the owner left. The flag goes back
     // on every exit: a shard runs many cases in this process.
@@ -379,21 +466,46 @@ TEST_CASE("guard: the terminal is left as lol found it", "[app]") {
     REQUIRE(::dup2(tty, 0) == 0);
     termios before{};
     REQUIRE(::tcgetattr(0, &before) == 0);
-    termios raw = before;
-    raw.c_lflag &= ~static_cast<tcflag_t>(ECHO | ICANON);
-    for (const bool given : {false, true}) {
-        CAPTURE(given);
-        // The REPL is raw before the guard starts: it hands over what it saved first.
-        REQUIRE(::tcsetattr(0, TCSANOW, given ? &raw : &before) == 0);
-        {
-            auto guard = given ? ProcessGuard::start(100ms, before) : ProcessGuard::start(100ms);
-            REQUIRE(guard.has_value());
-            REQUIRE(::tcsetattr(0, TCSANOW, &raw) == 0);
-        } // the pipe closes: the guard restores, then exits and is reaped
+    const auto mode_now = [] {
         termios now{};
         REQUIRE(::tcgetattr(0, &now) == 0);
-        CHECK((now.c_lflag & ECHO) == (before.c_lflag & ECHO));
-        CHECK((now.c_lflag & ICANON) == (before.c_lflag & ICANON));
+        return now;
+    };
+    for (const bool quiet : {false, true}) {
+        for (const bool given : {false, true}) {
+            CAPTURE(quiet, given);
+            // The REPL is raw before the guard starts: it hands over what it saved first.
+            auto guard = given ? std::optional<std::expected<ProcessGuard, std::string>>{}
+                               : ProcessGuard::start(100ms);
+            auto raw = quiet ? lol::ui::RawMode::quiet(0) : lol::ui::RawMode::enter(0);
+            REQUIRE(raw.has_value());
+            REQUIRE((mode_now().c_lflag & ECHO) == 0);
+            if (given) {
+                guard.emplace(ProcessGuard::start(100ms, before));
+            }
+            REQUIRE(guard->has_value());
+            guard.reset(); // the pipe closes: the guard restores, then exits and is reaped
+            CHECK((mode_now().c_lflag & ECHO) == (before.c_lflag & ECHO));
+            CHECK((mode_now().c_lflag & ICANON) == (before.c_lflag & ICANON));
+        }
+    }
+    for (const bool fish : {false, true}) {
+        CAPTURE(fish);
+        // The shell was there first: with its mode taken away, its prompt showed each key twice.
+        REQUIRE(::tcsetattr(0, TCSANOW, &before) == 0);
+        auto guard = ProcessGuard::start(100ms);
+        REQUIRE(guard.has_value());
+        termios shell = before; // as bash's line editor sets it
+        shell.c_lflag &= ~static_cast<tcflag_t>(ECHO | ICANON);
+        shell.c_iflag &= ~static_cast<tcflag_t>(ICRNL | INLCR);
+        if (fish) {
+            shell.c_lflag &= ~static_cast<tcflag_t>(IEXTEN);
+            shell.c_iflag &= ~static_cast<tcflag_t>(IXON | IXOFF);
+            shell.c_cc[VSUSP] = _POSIX_VDISABLE;
+        }
+        REQUIRE(::tcsetattr(0, TCSANOW, &shell) == 0);
+        guard = std::unexpected(std::string{}); // closed and reaped
+        CHECK((mode_now().c_lflag & (ECHO | ICANON)) == 0);
     }
     ::dup2(stdin_was, 0);
     ::close(stdin_was);

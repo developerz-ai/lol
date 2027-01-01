@@ -1,6 +1,20 @@
 import { expect, test } from 'bun:test';
 import { gen, property } from '@ultimat3/testing';
-import { applied, type Hunk, hunksOf, linesOf, markOf } from './hunks';
+import { type Hunk, hunksOf, linesOf, markOf } from './hunks';
+
+/** Where a line begins in a text; past the last one it is the end. */
+const placeOf = (text: string, line: number): number => {
+  let at = 0;
+  for (let n = 0; n < line && at < text.length; n += 1)
+    at = text.indexOf('\n', at) + 1 || text.length;
+  return at;
+};
+
+/** The text now with this one change taken out again: what the changes are right by. */
+const applied = (was: string, now: string, hunk: Hunk): string =>
+  now.slice(0, placeOf(now, hunk.now[0])) +
+  was.slice(placeOf(was, hunk.was[0]), placeOf(was, hunk.was[1])) +
+  now.slice(placeOf(now, hunk.now[1]));
 
 const text = (...lines: readonly string[]): string => lines.map((line) => `${line}\n`).join('');
 

@@ -36,6 +36,7 @@ struct HeavyWait {
         holder{};       // the command in the slot that is held longest, one line; empty: not known
     std::string repo{}; // where that runs; empty: not known
     int ahead = 0;      // commands that wait in front of this one
+    bool gave_up = false; // it waits no more, and has not begun: it was stopped in the line
 };
 
 using OnHeavyWait = std::function<void(const HeavyWait&)>;

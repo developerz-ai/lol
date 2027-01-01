@@ -204,8 +204,7 @@ bool group_alive(pid_t pgid, bool scan = true) noexcept {
 // group of zombies from a live one.
 constexpr int kScanEvery = 10;
 
-// The other process groups of the session `leader` leads: `timeout` and a shell with job control
-// make them, and a signal to the leader's never gets there.
+// The other process groups of the session `leader` leads (os::groups_of_session).
 std::vector<pid_t> other_groups(pid_t leader);
 
 bool any_alive(std::span<const pid_t> groups, bool scan) noexcept {
@@ -224,18 +223,6 @@ void signal_group(pid_t pid, int sig) noexcept {
 }
 
 } // namespace
-
-std::string_view to_string(KillOutcome k) noexcept {
-    switch (k) {
-    case KillOutcome::gone:
-        return "gone";
-    case KillOutcome::killed:
-        return "killed";
-    case KillOutcome::survived:
-        return "survived";
-    }
-    return "survived";
-}
 
 Child::Child(const asio::any_io_executor& executor, pid_t pid)
     : executor_(executor), pid_(pid), out_(executor) {
@@ -403,15 +390,8 @@ bool Child::try_reap() noexcept {
     if (exit_code_) {
         return true;
     }
-    siginfo_t info{};
-    if (::waitid(P_PID, static_cast<id_t>(pid_), &info, WEXITED | WNOHANG | WNOWAIT) == 0) {
-        if (info.si_signo == 0) {
-            return false; // it runs
-        }
-        others_ = other_groups(pid_); // until the leader is reaped, its number is nobody else's
-    }
     int status = 0;
-    const pid_t r = ::waitpid(pid_, &status, WNOHANG);
+    const pid_t r = ::waitpid(pid_, &status, WNOHANG); // 0: it runs
     if (r == pid_) {
         record_status(status);
         return true;
@@ -435,7 +415,15 @@ bool Child::group_gone(bool scan) noexcept {
     for (int i = 0; i < 100 && !try_reap(); ++i) {
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
-    if (any_alive(others_, scan)) { // known since the leader was found to have exited
+    if (any_alive(others_, scan)) {
+        return false;
+    }
+    // Who has left the group since somebody last looked: `timeout 60 cmd &` makes its own only once
+    // it runs, often after the shell that started it has exited. Anybody left holds the session's
+    // number; with nobody left it was let go a moment ago, and the kernel gives out tens of
+    // thousands of others first.
+    others_ = other_groups(pid_);
+    if (!others_.empty()) {
         return false;
     }
     group_done_ = exit_code_.has_value();
@@ -876,12 +864,8 @@ stream_command(SpawnSpec spec,
 namespace {
 
 std::vector<pid_t> other_groups(pid_t leader) {
-    std::set<pid_t> out;
-    for (const auto& [pid, process] : os::session_of(leader)) {
-        if (process.pgrp != leader) {
-            out.insert(process.pgrp);
-        }
-    }
+    auto out = os::groups_of_session(leader);
+    out.erase(leader);
     return {out.begin(), out.end()};
 }
 

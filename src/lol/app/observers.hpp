@@ -134,9 +134,6 @@ public:
 
     [[nodiscard]] bool over_budget() const { return tripped_; }
 
-    // Switches to a fallback in this run (decision 016); each was told on the screen as it came.
-    [[nodiscard]] std::size_t failovers() const;
-
 private:
     std::optional<double> max_cost_usd_;
     OverBudget over_budget_;

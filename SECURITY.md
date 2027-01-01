@@ -58,7 +58,7 @@ For a report, besides the action above: a way to a server, a key or a terminal o
 Every release is built from a tag on `main` by [release.yml](.github/workflows/release.yml), as static binaries for Linux x86_64 and aarch64 and a binary for macOS on Apple silicon, with:
 
 - `SHA256SUMS`: the SHA-256 of every asset and of `install.sh`;
-- `SHA256SUMS.sig`: an Ed25519 signature over `SHA256SUMS`, made by the release key, which lives only in the repository's secrets and reaches only the signing job;
+- `SHA256SUMS.sig`: an Ed25519 signature over `SHA256SUMS`, made by the release key, a secret that only the signing job of a `v*` tag can read ([decision 034](docs/decisions/034-who-can-release.md));
 - `SHA256SUMS.sshsig`: the same key's signature in OpenSSH's format, for the purpose `lol-release`, for machines without OpenSSL 3 (every Mac);
 - a GitHub build provenance attestation for the binaries (`gh attestation verify <file> --repo developerz-ai/lol`).
 
@@ -68,7 +68,7 @@ The public key is in the repo three times, and the release run checks they match
 
 **`install.sh`** downloads `SHA256SUMS` and `SHA256SUMS.sig`, verifies the signature with the embedded public key (`openssl pkeyutl -verify`, which needs OpenSSL 3; without it, `ssh-keygen -Y verify` over `SHA256SUMS.sshsig`), then checks the binary's SHA-256 against the signed list, runs it once to check its version, and only then moves it into place. A failed check installs nothing. Where neither can be had, `LOL_SKIP_SIGNATURE=1` installs on the checksum alone and says loudly that the signature was not verified: that proves the download arrived intact, not who made it.
 
-**`lol update`** verifies the same signature with the key compiled into it, checks the SHA-256, and replaces its own binary atomically (a `rename` in the same directory). Before a release is published, the previous release's own `lol update` must accept it, so a release can never strand the users of the last one. An interactive lol runs this command by itself, at most once a day, for a new release of the same major version ([decision 032](docs/decisions/032-updates-itself.md)).
+**`lol update`** verifies the same signature with the key compiled into it, or with the spare key beside it, which signs only once the first is lost or known to somebody. It checks the SHA-256, and replaces its own binary atomically (a `rename` in the same directory). Before a release is published, the previous release's own `lol update` must accept it, so a release can never strand the users of the last one. An interactive lol runs this command by itself, at most once a day, for a new release of the same major version ([decision 032](docs/decisions/032-updates-itself.md)).
 
 To verify a download by hand:
 

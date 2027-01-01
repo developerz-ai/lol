@@ -161,6 +161,9 @@ void restore_at_exit() {
 // What a RawMode turns off, and the line editor (isocline's tty_init_raw) as well.
 constexpr tcflag_t kRawInput = BRKINT | ICRNL | INPCK | ISTRIP | IXON;
 constexpr tcflag_t kRawLocal = ECHO | ICANON | IEXTEN | ISIG;
+// What RawMode::quiet does, which turns the suspend key off as well.
+constexpr tcflag_t kQuietInput = ICRNL | IXON;
+constexpr tcflag_t kQuietLocal = ECHO | ICANON;
 
 termios without(termios mode, tcflag_t input, tcflag_t local) noexcept {
     mode.c_iflag &= ~input;
@@ -323,8 +326,17 @@ std::expected<RawMode, Error> RawMode::enter(int fd) {
     return change(fd, kRawInput, kRawLocal);
 }
 
+bool set_by_lol(const termios& now) noexcept {
+    const auto off = [&now](tcflag_t input, tcflag_t local) {
+        return (now.c_iflag & input) == 0 && (now.c_lflag & local) == 0;
+    };
+    return off(kRawInput, kRawLocal) ||
+           (off(kQuietInput, kQuietLocal) && now.c_cc[VSUSP] == _POSIX_VDISABLE &&
+            (now.c_lflag & IEXTEN) != 0); // fish's prompt is like it, but for this
+}
+
 std::expected<RawMode, Error> RawMode::quiet(int fd) {
-    auto mode = change(fd, ICRNL | IXON, ECHO | ICANON);
+    auto mode = change(fd, kQuietInput, kQuietLocal);
     if (!mode) {
         return mode;
     }

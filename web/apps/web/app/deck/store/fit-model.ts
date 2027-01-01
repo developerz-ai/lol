@@ -36,6 +36,7 @@ import type {
 } from '@web/protocol';
 import {
   amount,
+  called,
   either,
   type Fit,
   flag,
@@ -56,7 +57,7 @@ export const texts = list(text);
 
 export const me = row<Me>({ uid: id, login: text, name: text, avatar: orNull(text) }, {});
 export const keptKeys = row<KeptKeys>(
-  { name: text, host: text, port: amount, user: text, keys: list(text) },
+  { name: called, host: text, port: amount, user: text, keys: list(text) },
   {},
 );
 export const relayInfo = row<RelayInfo>({ id, name: text, version: text }, { oldKeyDays: amount });
@@ -77,7 +78,7 @@ export const vitals = row<Vitals>(
     swap: meter,
     disk: meter,
     net: row<Vitals['net']>({ rx: amount, tx: amount }, {}),
-    top: list(row<Proc>({ pid: amount, name: text, cpu: percent, mem: amount }, {})),
+    top: list(row<Proc>({ pid: amount, name: called, cpu: percent, mem: amount }, {})),
   },
   {},
 );
@@ -104,6 +105,10 @@ const care = row<Care>(
   },
 );
 
+/** What is no such two letters would be drawn as something else than a flag. */
+const country: Fit<string> = (value) =>
+  typeof value === 'string' && /^[A-Z]{2}$/.test(value) ? value : undefined;
+
 const step = row<Step>(
   {
     id: oneOf('connect', 'system', 'memory', 'lol', 'providers', 'github', 'workspace'),
@@ -115,7 +120,7 @@ const step = row<Step>(
 export const box = row<Box>(
   {
     id,
-    name: text,
+    name: called,
     host: text,
     port: amount,
     user: text,
@@ -127,8 +132,9 @@ export const box = row<Box>(
   },
   {
     why: problem,
-    recent: list(row<Pick<Dir, 'path' | 'name'>>({ path: text, name: text }, {})),
+    recent: list(row<Pick<Dir, 'path' | 'name'>>({ path: text, name: called }, {})),
     oldKeyUntil: moment,
+    country,
     vitals,
     facts: row<Facts>(
       {
@@ -153,7 +159,7 @@ export const box = row<Box>(
 
 export const pr = row<Pr>(
   { number: amount, state: text },
-  { repo: text, title: text, url: text, checks: oneOf('passed', 'failed', 'running') },
+  { repo: called, title: called, url: text, checks: oneOf('passed', 'failed', 'running') },
 );
 export const question = row<Question>({ q: text, options: texts }, { why: text });
 const ask = row<Ask>({ questions: list(question), until: orNull(moment) }, {});
@@ -166,7 +172,7 @@ export const session = row<Session>(
     beside: orNull(id),
     external: flag,
     dir: text,
-    name: text,
+    name: called,
     state: oneOf(
       'queued',
       'starting',
@@ -194,7 +200,7 @@ export const session = row<Session>(
     ask: orNull(ask),
     unseen: flag,
   },
-  { reason: text, runs: orNull(text) },
+  { reason: text, runs: orNull(called) },
 );
 
 export const provider = row<Provider>(
@@ -217,7 +223,10 @@ export const sample = row<Sample>(
   { at: moment, cpu: percent, mem: percent, rx: amount, tx: amount },
   {},
 );
-export const dir = row<Dir>({ path: text, name: text, branch: orNull(text), usedAt: moment }, {});
+export const dir = row<Dir>(
+  { path: text, name: called, branch: orNull(called), usedAt: moment },
+  {},
+);
 
 export const fileList = row<FileList>(
   {
@@ -228,7 +237,7 @@ export const fileList = row<FileList>(
   {},
 );
 const changedFile = row<ChangedFile>(
-  { path: text, name: text, state: oneOf('new', 'changed', 'gone') },
+  { path: text, name: called, state: oneOf('new', 'changed', 'gone') },
   {
     isConflict: (value) => (value === true ? value : undefined),
     isStagedApart: (value) => (value === true ? value : undefined),
@@ -243,7 +252,7 @@ const repo = row<Repo>(
     root: text,
     branch: orNull(text),
     commit: orNull(text),
-    upstream: orNull(text),
+    upstream: orNull(called),
     ahead: amount,
     behind: amount,
   },

@@ -1,4 +1,4 @@
-// A file for a session, in parts: the proxy before a relay limits how long one request may take,
+// A file for a session, or for a folder of a server, in parts: the proxy before a relay limits how long one request may take,
 // and a phone sends slowly. The parts go on to the box as they come, nothing is kept here.
 import { MAX_UPLOAD_BYTES, type Millis, UPLOAD_PART_BYTES, type Uploaded } from '@web/protocol';
 import { refuse } from './problem';
@@ -20,6 +20,7 @@ interface Upload {
 
 export interface Part {
   readonly member: string;
+  /** What it is for, which every part names: a session, or a path on a server. */
   readonly session: string;
   readonly size: number;
   readonly at: number;

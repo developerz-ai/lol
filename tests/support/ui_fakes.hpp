@@ -303,6 +303,23 @@ private:
             line_feed();
             wrap_pending_ = false;
         }
+        // What goes on with the character just put is drawn in its place, as terminals draw a
+        // picture of several code points: ⚠ and the selector behind it take two columns.
+        if (row_ == put_.row && col_ == put_.end) {
+            auto& cells = grid_[row_].cells;
+            const auto before = cells[put_.col].text; // empty: erased since
+            const auto whole = before + std::string{glyph};
+            const auto cols = text::width(whole);
+            if (!before.empty() && (width == 0 || cols == put_.end - put_.col)) {
+                cells[put_.col].text = whole;
+                if (cols > put_.end - put_.col && put_.end < cols_) {
+                    cells[put_.end] = {.text = "", .look = look_};
+                    col_ = put_.end = put_.end + 1;
+                    grid_[row_].used = std::max(grid_[row_].used, col_);
+                }
+                return;
+            }
+        }
         if (width == 0) {
             const auto c = col_ > 0 ? col_ - 1 : 0;
             grid_[row_].cells[c].text += glyph;
@@ -319,6 +336,7 @@ private:
         if (width == 2 && col_ + 1 < cols_) {
             grid_[row_].cells[col_ + 1] = {.text = "", .look = look_};
         }
+        put_ = {.row = row_, .col = col_, .end = col_ + width};
         col_ += width;
         grid_[row_].used = std::max(grid_[row_].used, std::min(col_, cols_));
         if (col_ >= cols_) {
@@ -566,6 +584,14 @@ private:
     std::string look_;            // the same, as a cell keeps it
     std::size_t row_ = 0;
     std::size_t col_ = 0;
+
+    struct Put { // the last character: where it starts and ends
+        std::size_t row = 0;
+        std::size_t col = 0;
+        std::size_t end = 0;
+    };
+
+    Put put_{};
     bool wrap_pending_ = false;
     bool autowrap_ = true;
     bool cuts_ = false;

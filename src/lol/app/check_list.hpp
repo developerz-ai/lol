@@ -95,16 +95,26 @@ public:
     // How the check that began as `entry` did stands; nothing when a newer one took its place.
     void stands(const Entry& entry, Standing standing, std::uint64_t as_of);
 
+    // other_run() of a call that began as the `started`th.
+    void other(const CheckFact& run, std::uint64_t started);
+
     // In the order they ran, without those whose end nobody knows.
     [[nodiscard]] std::vector<Check> checks() const;
     // Those: whole suites and gates on the files as they are now. A single test, or an older one,
-    // only when nothing else was checked, the last of them.
+    // only when nothing else was checked, the last of them. Behind them a red other() when no check
+    // began after it, with its exit code and no `hidden_by`.
     [[nodiscard]] std::vector<PastCheck> hidden() const;
 
 private:
     [[nodiscard]] static bool overrules(const Entry& newer, const Entry& older);
 
+    struct Other {
+        PastCheck run;
+        std::uint64_t started = 0;
+    };
+
     std::vector<Entry> entries_;
+    std::optional<Other> other_{}; // the newest
 };
 
 // `since`: one for each look, or why there is none.
@@ -130,6 +140,10 @@ struct CheckRows {
 [[nodiscard]] CheckRows rows_of(std::span<const CheckList::Check> checks,
                                 std::span<const PastCheck> hidden,
                                 std::span<const PastCheck> earlier);
+
+// The same for main after a compaction (agent::Pins::checks): `red: make lint (exit 2)`, the red
+// ones first. What they said went with the conversation.
+[[nodiscard]] std::vector<std::string> as_pins(const CheckRows& rows);
 
 // For the judge: each call with a check, by its whole line; of several checks in it the worst. The
 // same line of two calls is two: each ran on its own files, maybe in another worktree.

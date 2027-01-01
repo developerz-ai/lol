@@ -48,7 +48,7 @@
 
   &:focus-visible {
     outline: none;
-    box-shadow: 0 calc(-1 * #{t.stroke(thick)}) 0 t.role('focus');
+    @include t.focus-line;
   }
 }
 
@@ -62,7 +62,7 @@
 }
 
 // What is out of sight is not laid out. A line that is wrapped makes it higher than it says here.
-.chunk {
+.group {
   content-visibility: auto;
   contain-intrinsic-block-size: auto calc(var(--lines) * 1.5em);
 }

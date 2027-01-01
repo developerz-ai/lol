@@ -103,19 +103,9 @@
   font-weight: t.weight(semibold);
 }
 
-// For a hand or keys that are here; a finger has no other way to know of them.
 .tools {
   flex: none;
   display: flex;
-
-  @media (hover: hover) and (pointer: fine) {
-    opacity: 0;
-
-    .side:hover &,
-    .side:focus-within & {
-      opacity: 1;
-    }
-  }
 }
 
 .tree {
@@ -125,6 +115,18 @@
 
   &[data-landing] {
     background: t.role('chart-1', 0.08);
+  }
+}
+
+// What is out of sight is not laid out: a folder can have thousands.
+.many {
+  --row: #{t.space(6)};
+
+  content-visibility: auto;
+  contain-intrinsic-block-size: auto calc(var(--rows) * var(--row));
+
+  @media (pointer: coarse) {
+    --row: #{t.touch(target)};
   }
 }
 
@@ -149,12 +151,11 @@
 
   border-radius: t.radius(md);
 
+  // As in every list of names: what is marked here would be copied in place of the path.
+  user-select: none;
+
   @media (pointer: coarse) {
     --dots: #{t.rem(36px)};
-  }
-
-  &[data-landing] {
-    background-color: t.role('chart-1', 0.16);
   }
 }
 
@@ -173,20 +174,25 @@
   padding-inline: var(--in, #{t.space(1)}) calc(var(--dots, 0px) + #{t.space(1)});
   border: 0;
   border-radius: t.radius(md);
-  background: none;
+  // The colour alone: a row of the tree has the lines of its folders under it.
+  background-color: transparent;
   color: t.role('fg');
   font-family: inherit;
   text-align: start;
   cursor: pointer;
 
   &:hover {
-    background: t.role('fg', 0.05);
+    background-color: t.role('fg', 0.05);
   }
 
   &[aria-selected='true'],
   &[aria-current] {
-    background: t.role('fg', 0.1);
+    background-color: t.role('fg', 0.1);
     color: t.role('fg-strong');
+  }
+
+  &[data-landing] {
+    background-color: t.role('chart-1', 0.16);
   }
 
   @media (pointer: coarse) {
@@ -298,6 +304,23 @@
   }
 }
 
+// Not there yet, so nothing to press but its cross, which stays in sight.
+.arrival {
+  color: t.role('fg-muted');
+  cursor: default;
+
+  > .dots {
+    opacity: 1;
+  }
+}
+
+.part {
+  @include t.type(micro);
+  @include t.figures;
+
+  flex: none;
+}
+
 .naming {
   display: flex;
   align-items: center;
@@ -331,7 +354,8 @@
   }
 }
 
-// Over the row below it: the tree does not jump with each letter.
+// Over the row below it: the tree does not jump with each letter. Where it will be, or why it cannot.
+.lands,
 .fault {
   @include t.type(small);
 
@@ -341,9 +365,15 @@
   inset-inline: calc(var(--in) + #{t.rem(28px)}) t.space(2);
   margin: 0;
   padding: t.space(1) t.space(2);
-  border: t.stroke(hairline) solid t.role('danger');
+  border: t.stroke(hairline) solid t.role('line');
   border-radius: t.radius(sm);
   background: t.role('surface-raised');
+  color: t.role('fg-muted');
+  overflow-wrap: anywhere;
+}
+
+.fault {
+  border-color: t.role('danger');
   color: t.role('fg');
 }
 

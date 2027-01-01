@@ -10,9 +10,9 @@
 #include "lol/config/refs.hpp"
 #include "lol/provider/catalog.hpp"
 
+#include <boost/asio/any_io_executor.hpp>
 #include <boost/asio/awaitable.hpp>
 #include <boost/asio/io_context.hpp>
-#include <boost/asio/thread_pool.hpp>
 #include <boost/json/object.hpp>
 
 #include <chrono>
@@ -90,7 +90,7 @@ struct ModelsDeps {
     const provider::Catalog& catalog;
     const LiveScrubber& scrubber;            // the one in use: a renewed key is in it
     boost::asio::io_context& io;             // runs the requests
-    boost::asio::thread_pool& blocking;      // waits for them
+    boost::asio::any_io_executor blocking;   // waits for them
     std::function<std::string()> main_model; // any thread; ties go to its profile
     bool priced_only = false;                // --max-cost
     // How long the screen waits for what is left on the accounts, however many are asked.
@@ -169,7 +169,7 @@ private:
     const provider::Catalog& catalog_;
     const LiveScrubber& scrubber_;
     boost::asio::io_context& io_;
-    boost::asio::thread_pool& blocking_;
+    boost::asio::any_io_executor blocking_;
     std::function<std::string()> main_model_;
     bool priced_only_;
     std::chrono::milliseconds accounts_wait_;

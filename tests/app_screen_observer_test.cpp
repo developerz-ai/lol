@@ -339,6 +339,23 @@ TEST_CASE("app screen: what lol says is told elsewhere, whole and without colour
     CHECK(s.shows("an event tells this"));
 }
 
+TEST_CASE("app screen: what lol says breaks between words in a narrow window", "[app]") {
+    ui::test::VtSink sink{24, 24};
+    const ui::Style style{.color = true};
+    ui::Screen screen{sink, {.size = {.rows = 24, .cols = 24}, .style = style, .sync = false}};
+    app::ScreenObserver out{screen, style, 24};
+    REQUIRE(screen.open());
+    out.show("type what you want; / lists the commands");
+    out.say("no model list from zai\nfix: lol connect it again");
+    auto rows = sink.vt().transcript();
+    rows.resize(5);
+    CHECK(rows == std::vector<std::string>{"type what you want; /",
+                                           "    lists the commands",
+                                           "no model list from zai",
+                                           "fix: lol connect it",
+                                           "    again"});
+}
+
 TEST_CASE("app screen: a mail whose names fill the row is still one row", "[app]") {
     ui::test::VtSink sink{24, 24};
     const ui::Style style{.color = true};

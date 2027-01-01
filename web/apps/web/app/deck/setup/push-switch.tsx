@@ -54,7 +54,7 @@ export function PushSwitch(props: {
         when={!impossible()}
         fallback={
           <>
-            <h3 class={styles.name}>{t('setup.look.notify')}</h3>
+            <h2 class={styles.name}>{t('setup.look.notify')}</h2>
             <p class={form.words}>{about(t, push() ?? 'off')}</p>
           </>
         }

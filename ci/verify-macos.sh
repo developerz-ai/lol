@@ -8,9 +8,9 @@ export PATH=/usr/bin:/bin:/usr/sbin:/sbin
 work=$(mktemp -d "${TMPDIR:-/tmp}/lol-verify.XXXXXX")
 trap 'rm -rf "$work"' EXIT
 
-install() { # $1 version, $2 home
+install() { # $1 version, $2 home, $3 its installer
     mkdir -p "$2"
-    HOME=$2 LOL_VERSION=$1 sh install.sh >"$work/install.out" 2>&1 || { cat "$work/install.out"; exit 1; }
+    HOME=$2 LOL_VERSION=$1 sh "$3" >"$work/install.out" 2>&1 || { cat "$work/install.out"; exit 1; }
     cat "$work/install.out"
     grep -q "signature ok" "$work/install.out"
     [ "$("$2/.local/bin/lol" -v)" = "lol ${1#v}" ]
@@ -20,10 +20,12 @@ up_to_date() { # $1 home; --pre: it is the newest release, and not yet the lates
     grep -q "is up to date" "$work/update.out"
 }
 
-install "$TAG" "$work/new"
+install "$TAG" "$work/new" install.sh
 codesign --verify --strict "$work/new/.local/bin/lol"
 up_to_date "$work/new"
-install "$PREV" "$work/old"
+# Its own: after a change of the key, the one of now refuses what the old key signed.
+git show "$PREV:install.sh" >"$work/previous.sh"
+install "$PREV" "$work/old" "$work/previous.sh"
 HOME=$work/old "$work/old/.local/bin/lol" update --pre
 [ "$("$work/old/.local/bin/lol" -v)" = "lol ${TAG#v}" ]
 up_to_date "$work/old"

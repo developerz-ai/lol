@@ -5,6 +5,12 @@
   display: flex;
   block-size: 100%;
   min-block-size: 0;
+
+  [data-flows] > & {
+    @include t.low {
+      block-size: auto;
+    }
+  }
 }
 
 .column {

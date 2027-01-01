@@ -3,7 +3,7 @@
 import { expect, test } from '@ultimat3/testing';
 import type { FakeField } from '../../../../test/fake-field';
 import { FakeObserver } from '../../../../test/fake-observer';
-import { browserOfFile, DIR, NOW, openFile, WAS } from '../../../../test/open-file';
+import { browserOfFile, DIR, NOW, openFile } from '../../../../test/open-file';
 import { type Driver, describeStage } from '../../../../test/stage';
 
 const editor = (it: Driver): void => {
@@ -59,6 +59,31 @@ const editor = (it: Driver): void => {
     expect(field()?.value).toBe(file.now);
   });
 
+  test('a letter in the widest line and one line more cost no other line its style', async () => {
+    // What is set around the lines each of them asks for anew: 0.35 s for a letter in 5,000 of them.
+    const wide = 'w'.repeat(100);
+    file.now = `${wide}\nend\n`;
+    await edit();
+    const around = (): string => {
+      let all = '';
+      for (let one = view() as unknown as Node | null; one !== null; one = one.parentNode) {
+        all += (one as Partial<Element>).getAttribute?.('style') ?? '';
+      }
+      return all;
+    };
+    const before = around();
+    expect(before).toContain('--widest');
+    await it.type('dialog textarea', `${wide}w\nend\n`);
+    expect(around()).toBe(before);
+    await it.type('dialog textarea', `${wide}w\n\nend\n`);
+    expect(around()).toBe(before);
+    // The field is as high as its lines, and hands on nothing to the text in it.
+    const own = it.page().find('dialog textarea')?.getAttribute('style');
+    expect(own).toContain('4 * var(--line)');
+    expect(own).not.toContain('--total');
+    await it.press('Save');
+  });
+
   test('a page up and down goes by what is in sight, and takes along what is marked', async () => {
     file.now = Array.from({ length: 100 }, (_, n) => `line ${n}`).join('\n');
     await edit();
@@ -81,7 +106,7 @@ const editor = (it: Driver): void => {
     await read();
     await it.until(() => marks().length === 3);
     expect(kinds()).toEqual(['changed', 'removed', 'added']);
-    expect(marks().map((one) => one.getAttribute('aria-label'))).toEqual([
+    expect(marks().map((one) => one.getAttribute('aria-label') ?? one.textContent)).toEqual([
       'Changed at line 2',
       'Removed above line 4',
       'New at line 5',
@@ -90,32 +115,24 @@ const editor = (it: Driver): void => {
     await it.press('Changed at line 2');
     expect(panel()?.querySelector('pre')?.textContent).toBe('old();');
     expect(document.activeElement).toBe(panel() as never);
-    // An addition took the place of nothing.
-    await it.press('New at line 5');
-    expect(panel()?.querySelector('pre')).toBeNull();
-    expect(panel()?.textContent).toContain('Nothing was here before');
-    await it.press('New at line 5');
+    await it.press('Changed at line 2');
     expect(panel()).toBeNull();
-    // By the arrows from one to the next.
+    // An addition took the place of nothing: its colour says all there is, and it is nothing to press.
+    expect(marks().map((one) => one.tagName)).toEqual(['button', 'button', 'span']);
+    // By the arrows from one to the next that can be pressed, and not beyond the last.
     it.page().fire(marks()[0] as never, 'keydown', {
       key: 'ArrowDown',
       preventDefault: () => undefined,
       stopPropagation: () => undefined,
     });
     expect(document.activeElement).toBe(marks()[1] as never);
-  });
-
-  test('rolled back it is a change like any other: one begins to edit, and saves it', async () => {
-    file.change = state('changed');
-    await read();
-    await it.until(() => marks().length === 3);
-    await it.press('Removed above line 4');
-    await it.press('Roll back');
-    expect(field()?.value).toBe(NOW.replace('const c', 'gone();\nconst c'));
-    expect([panel(), kinds()]).toEqual([null, ['changed', 'added']]);
-    expect(head()).toContain('Not saved');
-    await it.press('Save');
-    expect(file.now).toContain('gone();\n');
+    it.page().fire(marks()[1] as never, 'keydown', {
+      key: 'ArrowDown',
+      preventDefault: () => undefined,
+      stopPropagation: () => undefined,
+    });
+    expect(document.activeElement).toBe(marks()[1] as never);
+    expect(marks().map((one) => one.getAttribute('tabindex'))).toEqual(['-1', '0', null]);
   });
 
   test('F7 goes from change to change, and Escape gives the keys back to the text', async () => {
@@ -127,6 +144,12 @@ const editor = (it: Driver): void => {
     expect(await key('F7')).toBe(true);
     expect(panel()?.getAttribute('aria-label')).toBe('Changed at line 2');
     await key('F7');
+    expect(panel()?.getAttribute('aria-label')).toBe('Removed above line 4');
+    // It goes to what is only new as well, and shows nothing of it: the keys are with the text then.
+    await key('F7');
+    expect([panel(), marks()[2]?.hasAttribute('data-here')]).toEqual([null, true]);
+    expect(document.activeElement).toBe(view() as never);
+    await key('F7', { shiftKey: true });
     expect(panel()?.getAttribute('aria-label')).toBe('Removed above line 4');
     await key('F7', { shiftKey: true });
     expect(panel()?.getAttribute('aria-label')).toBe('Changed at line 2');
@@ -185,7 +208,7 @@ const editor = (it: Driver): void => {
     expect(it.page().find('dialog search')).toBeNull();
   });
 
-  test('the changes are one of the ways to look at it, and all of them can be rolled back', async () => {
+  test('the changes are one of the ways to look at it, and nothing there writes the file', async () => {
     file.change = state('changed');
     await open({ isChange: true });
     await it.until(() => it.text('dialog [data-file]').includes('old();'));
@@ -193,26 +216,20 @@ const editor = (it: Driver): void => {
       ...[true, true],
       ['Text', 'Changes'],
     ]);
-    await it.press('Roll back all');
-    await it.until(() => it.text('dialog[open]').length > 0 && it.button('Keep it') !== undefined);
-    expect(ask('files.restore')).toBe(0);
-    await it.press('Roll back');
-    await it.until(() => ask('files.restore') === 1);
-    await it.until(() => code() === WAS);
-    // As the last commit has it: there is one way left to look at it.
-    await it.until(() => it.button('Roll back all') === undefined && marks().length === 0);
+    const all = it.page().all('dialog [data-file] button');
+    expect(all.map((one) => one.getAttribute('aria-label') ?? one.textContent)).toEqual([
+      ...['Files', 'Text', 'Changes', 'Previous change (Shift F7)', 'Next change (F7)'],
+      ...['Go to line 2', 'Go to line 4', 'Go to line 5'],
+    ]);
   });
 
-  test('a file that is gone is shown as it was, and comes back', async () => {
+  test('a file that is gone is shown as it was', async () => {
     file.change = state('gone');
     await open();
     await it.until(() => it.text('dialog [data-file]').includes('old();'));
     expect(head()).toContain('Deleted');
     expect(it.text('dialog [data-file]')).not.toContain('It is not there any more.');
     expect([it.button('Edit') === undefined, ways()]).toEqual([true, []]);
-    await it.press('Bring it back');
-    await it.until(() => code() === WAS);
-    expect(it.button('Edit')).toBeDefined();
   });
 
   test('all of a new file is new: it is counted, and not marked line by line', async () => {
@@ -226,7 +243,6 @@ const editor = (it: Driver): void => {
       () => it.page().find('dialog [data-file] fieldset')?.textContent === 'TextChanges',
     );
     await it.until(() => it.button('Edit') === undefined);
-    expect(it.button('Roll back all')).toBeUndefined();
   });
 
   test('of one with another name now it is the old one that is compared', async () => {
@@ -280,7 +296,7 @@ const editor = (it: Driver): void => {
     expect([panel(), head().includes('+')]).toEqual([null, false]);
     // One that is taken away is shown as it was.
     await tell(state('gone', { at: 3 }));
-    await it.until(() => it.button('Bring it back') !== undefined);
+    await it.until(() => head().includes('Deleted'));
   });
 
   test('in an open field an agent writes around the caret', async () => {

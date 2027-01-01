@@ -55,9 +55,10 @@ inline constexpr std::int64_t kSummaryFloor = 1'000;
 // next turns would compact again at once, so tool output is elided harder.
 inline constexpr std::int64_t kAfterCompactPercent = 60;
 // Elision alone is enough only below this share of the threshold (in %). What it leaves is written
-// to the cache anew, at 1.25 of a fresh token. A summary reads the history at a tenth, and costs
-// about 15k tokens' worth of output and 1.25 of the 30k it leaves: 60k in all for a history of
-// 150k. Above 40 % elision costs more than that, and the next compaction is due sooner.
+// to the cache anew, at 1.25 of a fresh token. A summary reads the history at a tenth (the newest
+// Claude and GPT models: a twentieth), and costs about 15k tokens' worth of output and 1.25 of the
+// 30k it leaves: 60k in all at most for a history of 150k. Above 40 % elision costs more than that,
+// and the next compaction is due sooner.
 inline constexpr std::int64_t kElisionEnoughPercent = 40;
 // From this share of the threshold (in %), superseded and stale reads are elided early.
 inline constexpr std::int64_t kEarlyElidePercent = 50;
@@ -131,6 +132,7 @@ struct Pins {
     std::string brief{};               // at a hand-over: what the next phase starts from
     std::string plan_dir{};            // the run's plan, the memory of a long run; empty = none
     std::string plan_status{};         // its status.yml, read again at this compaction
+    std::vector<std::string> checks{}; // how the run's checks stand, a row each
     std::string done{};                // per-directory diffstat since the run started
     std::vector<std::string> ledger{}; // ledger_line() of each of the run's PRs
     // What the user typed while the run went on: part of the goal, and where they differ, it wins.
@@ -143,7 +145,7 @@ struct Pins {
     [[nodiscard]] bool empty() const {
         return rules.empty() && goal.empty() && message.empty() && user_lines.empty() &&
                decisions.empty() && todo.empty() && brief.empty() && plan_dir.empty() &&
-               done.empty() && ledger.empty();
+               checks.empty() && done.empty() && ledger.empty();
     }
 
     [[nodiscard]] std::string render() const;
@@ -169,7 +171,7 @@ public:
     Progress& operator=(Progress&&) = delete;
     virtual ~Progress() = default;
 
-    // Fills plan_dir, plan_status, done and ledger. A failing probe leaves its pin empty.
+    // Fills plan_dir, plan_status, checks, done and ledger. A failing probe leaves its pin empty.
     virtual boost::asio::awaitable<void> fill(Pins& pins) = 0;
 };
 
@@ -180,6 +182,7 @@ public:
         std::function<std::string()> plan_dir{}; // relative to the root; empty = no plan
         std::function<std::string()> start{};    // the commit the run started from; empty = unknown
         const PrLedger* ledger = nullptr;
+        std::function<boost::asio::awaitable<std::vector<std::string>>()> checks{}; // Pins::checks
     };
 
     RunProgress(Shell& shell, std::filesystem::path root, Sources sources)

@@ -248,6 +248,25 @@ TEST_CASE("e2e: lol -r and /resume say how far a run that stopped had got", "[e2
     REQUIRE(repl.quit());
 }
 
+TEST_CASE("e2e: lol -c shows how the last line ended, not the one before", "[e2e]") {
+    // Failure first: a line whose first request failed left the report before it as its own.
+    ScriptedModel model{"claude-e2e-1"};
+    model.main({{Say{"THE-FIRST-ANSWER"}}});
+    model.refuses_once(1, "REFUSED-FOR-GOOD");
+    Repl repl{model};
+    repl.start();
+    repl.type("first line");
+    REQUIRE(repl.done());
+    repl.mark();
+    repl.type("second line");
+    REQUIRE(repl.shows("REFUSED-FOR-GOOD"));
+    REQUIRE(repl.quit());
+    repl.start({"-c"});
+    CHECK(repl.shows("REFUSED-FOR-GOOD"));
+    CHECK_FALSE(repl.rows().contains("THE-FIRST-ANSWER"));
+    REQUIRE(repl.quit());
+}
+
 TEST_CASE("e2e: what follows a /compact is there after a resume", "[e2e]") {
     ScriptedModel model{"claude-e2e-1"};
     const ScriptedModel::Turn turn{Say{"an answer\nChanged: nothing.\nVerified: nothing to "

@@ -1,19 +1,16 @@
 // A relay's message to its owner's devices, through the real pipeline, database and encryption.
 // Only the push service is made up: it takes what a browser would be handed, and opens it.
+import { postgresAuthAdapter } from '@ultimat3/auth';
 import { type Actor, ctxOf, runWithContext } from '@ultimat3/core';
-import { dbExecutor } from '@ultimat3/db';
-import {
-  DEV_VAPID_KEYS,
-  decryptPushMessage,
-  installWebPush,
-  postgresPushSubscriptionStore,
-} from '@ultimat3/pwa';
+import { DEV_VAPID_KEYS, decryptPushMessage, installWebPush } from '@ultimat3/pwa';
 import { afterAll, beforeAll, expect, unitTest } from '@ultimat3/testing';
+import { NOTICE_AGAIN } from '@web/protocol';
 import { api } from '../../api';
 import { useDatabase } from '../../test/database';
 import { githubPerson, signedIn } from '../../test/people';
 import { send } from '../../test/pipeline';
 import { linkTo, notifyRoute } from './notify';
+import { DEVICES_MAX, deviceStore } from './repo';
 
 useDatabase();
 
@@ -24,7 +21,7 @@ let release = (): void => undefined;
 
 beforeAll(async () => {
   release = await installWebPush({
-    store: postgresPushSubscriptionStore({ executor: dbExecutor() }),
+    store: deviceStore(),
     keys: DEV_VAPID_KEYS,
     subject: 'https://hub.example.com',
     fetch: (async (url: string | URL | Request, init?: RequestInit) => {
@@ -73,10 +70,11 @@ async function device(actor: Actor) {
 }
 
 const request = send([notifyRoute]);
-const notify = (token: string | null, body: unknown): Promise<Response> =>
+const notify = (token: string | null, body: unknown, more = {}): Promise<Response> =>
   request('/api/notify', {
     method: 'POST',
     headers: {
+      ...more,
       'content-type': 'application/json',
       ...(token === null ? {} : { authorization: `Bearer ${token}` }),
     },
@@ -149,6 +147,66 @@ unitTest('a device that is gone is forgotten, one that was switched off too', as
   expect(await (await notify(access.notify, NOTICE)).json()).toEqual({ devices: 1 });
   await api.actions.pushOff.as(ada, { endpoint: laptop.endpoint });
   expect(await (await notify(access.notify, NOTICE)).json()).toEqual({ devices: 0 });
+});
+
+/** The same person at one of their browsers, which was last used so many days ago. */
+async function browserOf(actor: Actor, daysAgo: number): Promise<Actor> {
+  const sessionId = crypto.randomUUID();
+  await postgresAuthAdapter().createSession({
+    id: sessionId,
+    userId: actor.id,
+    tokenHash: 'hash',
+    createdAt: new Date(),
+    absoluteExpiresAt: new Date(Date.now() + 86_400_000),
+    lastSeenAt: new Date(Date.now() - daysAgo * 86_400_000),
+    ip: null,
+    userAgent: null,
+    mfaSatisfied: true,
+  });
+  return { ...actor, sessionId };
+}
+
+unitTest('one device too many takes the place of the one used least lately', async () => {
+  const ada = await person();
+  // The oldest of all, and in use today; then one that lies in a drawer.
+  const daily = await device(await browserOf(ada, 0));
+  const drawer = await device(await browserOf(ada, 80));
+  for (let n = 2; n < DEVICES_MAX; n += 1) await device(await browserOf(ada, n));
+  const { access } = await relayOf(ada);
+  expect(await (await notify(access.notify, NOTICE)).json()).toEqual({ devices: DEVICES_MAX });
+  // Whatever the others say, the one that asks is in.
+  const late = await device(await browserOf(ada, 89));
+  expect(await (await notify(access.notify, NOTICE)).json()).toEqual({ devices: DEVICES_MAX });
+  const counts = await Promise.all(
+    [daily, drawer, late].map(async (each) => (await each.shown()).length),
+  );
+  expect(counts).toEqual([2, 1, 1]);
+});
+
+unitTest('a device that is saved just after its sign-in ended does not stay', async () => {
+  const ada = await person();
+  const phone = await device({ ...ada, sessionId: 'signed out meanwhile' });
+  const { access } = await relayOf(ada);
+  expect(await (await notify(access.notify, NOTICE)).json()).toEqual({ devices: 0 });
+  expect(await phone.shown()).toEqual([]);
+});
+
+unitTest('a message that is sent once more rings no second time', async () => {
+  const ada = await person();
+  const phone = await device(ada);
+  const { access } = await relayOf(ada);
+  await notify(access.notify, NOTICE);
+  await notify(access.notify, NOTICE, { [NOTICE_AGAIN]: '1' });
+  const tag = expect.any(String);
+  expect(await phone.shown()).toMatchObject([
+    { tag, renotify: true },
+    { tag, renotify: false },
+  ]);
+});
+
+unitTest('a tmux session of one’s own is told of by any name a relay lets it have', async () => {
+  const { access } = await relayOf(await person());
+  expect((await notify(access.notify, { ...NOTICE, session: 'x'.repeat(200) })).status).toBe(200);
 });
 
 unitTest('one person’s relays share one allowance; another person has their own', async () => {

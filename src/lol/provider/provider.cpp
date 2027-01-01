@@ -325,10 +325,11 @@ void not_a_stream(std::string_view head,
         error.body = redact(std::string{head}, endpoint);
         return;
     }
-    const auto line = redact(std::string{head.substr(0, head.find_first_of("\r\n"))}, endpoint);
+    const auto line =
+        one_line(redact(std::string{head.substr(0, head.find_first_of("\r\n"))}, endpoint));
     error.kind = ErrorKind::broken;
     error.message = std::format("the reply is no event stream ({}): {}",
-                                redact(std::string{type}, endpoint),
+                                one_line(redact(std::string{type}, endpoint)),
                                 config::first_bytes(line, 200, nullptr));
 }
 

@@ -251,8 +251,8 @@ describe("changelog", () => {
     expect(shown(["v1.0.0", "v1.13.0"])).toEqual([out, first]);
     expect(shown(["v1.0.0", "v1.13.0", "v1.14.0-rc.1"])).toEqual([out, first]);
     expect(shown(["v1.0.0", "v1.13.0", "v1.14.0"])).toEqual([next, out, first]);
-    // The tag of a run that failed is taken back, and its file becomes the next version's.
-    expect(released([version("1.14.1"), out, first], ["v1.0.0", "v1.13.0"])).toEqual([out, first]);
+    // The tag of a run that failed stays (nobody can delete one), and its file becomes the next version's.
+    expect(released([version("1.14.1"), out, first], ["v1.0.0", "v1.13.0", "v1.14.0"])).toEqual([out, first]);
   });
   test("a checkout without the tags, or with a part of them, says so and shows every version", () => {
     const all = [version("1.14.0"), version("1.0.0")];

@@ -515,6 +515,67 @@ TEST_CASE("run_command: a background helper left by a successful child is killed
     }
 }
 
+TEST_CASE("run_command: what a command runs in a group of its own ends with it", "[app]") {
+    // Failure first: `timeout 600 npm run dev >log 2>&1 &` and what it ran lived on, and where the
+    // group did end, it was killed without being asked: a git leaves its .lock then. Bash's `set
+    // -m` makes the group here, as macOS has no `timeout`.
+    const lol::app::test::TempDir dir;
+    const auto pid_file = dir.path() / "up";
+    const auto away = dir.path() / "away";
+    const std::string helper = "set -m; sh -c 'trap \"touch away; exit\" TERM; echo $$ >up.new; mv "
+                               "up.new up; while :; do sleep 0.05; done' >/dev/null 2>&1 & ";
+    const auto line = [&helper](std::string_view then) {
+        return std::vector<std::string>{"bash", "-c", helper + std::string{then}};
+    };
+    const auto up = [&pid_file] { return std::filesystem::exists(pid_file); };
+    std::stop_source source;
+    std::jthread stopper;
+    const auto stop_when_up = [&] {
+        stopper = std::jthread([&](const std::stop_token& over) {
+            while (!up() && !over.stop_requested()) {
+                std::this_thread::sleep_for(5ms);
+            }
+            source.request_stop();
+        });
+    };
+    bool asked = true;
+    SECTION("when the shell is done") {
+        const auto ran = run_command(line("while [ ! -e up ]; do sleep 0.01; done"), dir.path());
+        REQUIRE(ran.has_value());
+        CHECK(ran->exit == 0);
+        asked = false; // as any other helper it leaves behind
+    }
+    SECTION("at a stop, with a grace") {
+        stop_when_up();
+        const auto ran =
+            run_command(line("wait"), dir.path(), 60s, {.stop = source.get_token(), .grace = 20s});
+        REQUIRE(ran.has_value());
+        CHECK(ran->stopped);
+    }
+    SECTION("at a stop") {
+        stop_when_up();
+        CHECK_FALSE(run_command(line("wait"), dir.path(), 60s, {.stop = source.get_token()}));
+    }
+    SECTION("at its timeout") {
+        for (auto limit = 500ms; !up() && limit < 60s; limit *= 2) { // as long as it takes
+            CHECK_FALSE(run_command(line("wait"), dir.path(), limit));
+        }
+    }
+    pid_t left = 0;
+    REQUIRE((std::ifstream{pid_file} >> left));
+    REQUIRE(left > 1);
+    const auto end = std::chrono::steady_clock::now() + 10s;
+    while (lol::os::start_time(left) && std::chrono::steady_clock::now() < end) {
+        std::this_thread::sleep_for(10ms);
+    }
+    const bool dead = !lol::os::start_time(left);
+    CHECK(dead);
+    if (!dead) {
+        ::kill(-left, SIGKILL);
+    }
+    CHECK((!asked || std::filesystem::exists(away)));
+}
+
 TEST_CASE("run_command: a stop with a grace lets the command end, and keeps its output", "[app]") {
     const lol::app::test::TempDir dir;
     std::stop_source source;

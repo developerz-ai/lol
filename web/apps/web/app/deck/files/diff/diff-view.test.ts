@@ -121,6 +121,7 @@ const open = async (
       lolDiff,
       HTMLElement: Object,
       getComputedStyle: () => ({ fontSize: '16px' }),
+      matchMedia: () => ({ matches: false }),
       localStorage: {
         getItem: (key: string) => kept.get(key) ?? null,
         setItem: (key: string, value: string) => void kept.set(key, value),
@@ -272,26 +273,16 @@ test('at the very end one is at the last change, however far down it is seen', a
   expect(it.asked.at(-1)).toEqual(['end', 1]);
 });
 
-test('a change is rolled back alone, and the next one is the one after it', async () => {
+test('a change that an agent writes back is gone, and the next one is the one after it', async () => {
   it = await open('default');
   it.key('F7');
-  it.press('Roll back', 1);
-  const [what, text] = it.asked[0] ?? [];
-  expect(what).toBe('text');
-  expect(text).not.toContain('function first');
-  expect(text).toContain("'USD'");
-  expect(text).toContain('0.19');
-  expect(it.hasKeys()).toBe(true);
+  const [first] = /export function first[\s\S]+?\n}\n\n/.exec(BASKET.now) ?? [];
+  it.to({ now: BASKET.now.replace(first ?? '?', '') });
   // It was the second one, and one is between the first and what was the third.
   expect(it.status()).toBe('3 changes');
   it.key('F7');
   expect([it.status(), it.lineAt(100)]).toEqual(['2 of 3', '−  // eslint-disable-next-line']);
-  it.press('Roll back', 1);
-  it.key('F7', { shiftKey: true });
-  expect(it.status()).toBe('1 of 2');
-  it.press('Roll back');
-  it.press('Roll back');
-  expect(it.asked.at(-1)).toEqual(['text', BASKET.was]);
+  it.to({ now: BASKET.was });
   expect(it.page.text('p')).toBe('No differences');
   expect(it.status()).toBe('');
   // The keys go on to the next file.
@@ -408,28 +399,18 @@ test('side by side, where there is room and somebody wants it', async () => {
   expect(pairs().length).toBeGreaterThan(10);
 });
 
-test('a new file is one column of new lines, and there is nothing to go back to', async () => {
+test('a new file is one column of new lines', async () => {
   it = await open('new', { width: 1000, kept: new Map([['lol.diff.sides', 'yes']]) });
   expect(it.lines().every((each) => each.getAttribute('data-is') === 'new')).toBe(true);
   expect(it.read()[0]).toBe("+  1 import { price } from './price';");
   expect([it.status(), it.current()]).toEqual(['1 of 1', undefined]);
   const buttons = it.page.all('button').map((each) => each.getAttribute('aria-label'));
   expect(buttons.some((label) => label?.startsWith('Side'))).toBe(false);
-  expect(it.page.all('button').some((each) => each.textContent === 'Roll back')).toBe(false);
 });
 
-test('what was written into an empty file can be rolled back, a file is left then', async () => {
-  it = await open('default');
-  it.to({ was: '', now: 'a\n' });
-  it.press('Roll back');
-  expect(it.asked).toEqual([['text', '']]);
-});
-
-test('a file that is gone is one column of lines that can come back', async () => {
+test('a file that is gone is one column of lines', async () => {
   it = await open('gone', { width: 1000 });
   expect(it.lines().every((each) => each.getAttribute('data-is') === 'gone')).toBe(true);
-  it.press('Roll back');
-  expect(it.asked).toEqual([['text', BASKET.was]]);
 });
 
 test('a last line that only lost its end says so', async () => {
@@ -446,16 +427,19 @@ test('of a large file only what is near is drawn, the rest is there as text', as
   expect(it.lines()).toEqual([]);
   const chunks = it.page.all('[data-chunk]');
   expect(chunks).toHaveLength(200);
+  // What is laid out together holds them: each on its own would be looked at with every frame.
+  expect(it.page.all('[data-group] [data-chunk]')).toHaveLength(200);
   expect(chunks[0]?.style.getPropertyValue('--lines')).toBe('80');
   expect(it.view().textContent).toContain('"item-7999": cost(');
   const [watch] = it.watches as [Seen];
   expect([watch.root, watch.targets.size]).toEqual([it.view(), 200]);
-  // The buttons of the change come with its first lines.
-  expect(it.page.all('button').some((each) => each.textContent === 'Roll back')).toBe(false);
+  // The button of the change comes with its first lines.
+  const go = () => it.page.all('button').find((each) => each.textContent.startsWith('Go to line'));
+  expect(go()).toBeUndefined();
   watch.come([chunks[0] as Element]);
   it.page.flush();
   expect([it.lines().length, watch.targets.size]).toEqual([80, 199]);
-  expect(it.button('Roll back')).toBeDefined();
+  expect(go()).toBeDefined();
   // Side by side the other chunks wait in both columns.
   it[Symbol.dispose]();
   it = await open('rewritten', {

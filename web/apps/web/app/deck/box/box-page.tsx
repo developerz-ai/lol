@@ -79,6 +79,7 @@ function Page(props: { readonly box: Box }): JSX.Element {
     <>
       <PageHeader
         title={props.box.name}
+        country={props.box.country}
         sub={<span class={styles.host}>{addressOf(props.box)}</span>}
         actions={
           <>

@@ -57,8 +57,6 @@ enum class KillOutcome : std::uint8_t {
     survived, // still present after SIGKILL: reported, never assumed dead
 };
 
-[[nodiscard]] std::string_view to_string(KillOutcome k) noexcept;
-
 class Child {
 public:
     [[nodiscard]] static std::expected<std::unique_ptr<Child>, std::string>
@@ -132,7 +130,7 @@ private:
     std::function<void(std::uint64_t)> on_exit_;
     std::optional<std::uint64_t> token_;
     bool group_done_ = false;
-    // The session's other groups (`timeout` makes one), as of the leader's exit or the last signal.
+    // The session's other groups (`timeout` makes one), as of the last look.
     std::vector<pid_t> others_;
 };
 

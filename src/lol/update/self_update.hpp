@@ -42,7 +42,7 @@ struct Options {
     bool pre = false;                 // consider pre-releases (`lol update --pre`)
     bool unasked = false;             // nobody typed it: another major version is refused
     std::string_view target = kTarget;
-    std::span<const unsigned char, 32> public_key = kReleasePublicKey;
+    std::span<const PublicKey> release_keys = kReleaseKeys; // one of them has signed it
     std::string_view api = kReleasesApi;
     std::chrono::milliseconds smoke_timeout{10'000};
     // Told once, before the download that takes the time: `downloading lol 1.4.0`.

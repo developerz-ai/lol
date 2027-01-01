@@ -64,13 +64,12 @@ const REWRITTEN = {
 export interface Scene {
   readonly was: string;
   readonly now: string;
-  readonly isNew?: boolean;
 }
 
 /** What a picture and a test ask for by name. */
 export const SCENES = {
   basket: BASKET,
-  fresh: { was: '', now: BASKET.now, isNew: true },
+  fresh: { was: '', now: BASKET.now },
   gone: { was: BASKET.was, now: '' },
   same: { was: BASKET.was, now: BASKET.was },
   rewritten: REWRITTEN,

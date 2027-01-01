@@ -150,6 +150,39 @@ test('a member has a bounded number of pages, and the next one is told', async (
   await (await world.connect()).ask('hello', hello);
 });
 
+test('a page that left while its token was looked at is not one of them', async () => {
+  await using world = await makeWorld();
+  const answer = Promise.withResolvers<void>();
+  world.hub.slow = answer.promise;
+  const hello = { protocol: 1, token: await world.token(1), password: PASSWORD };
+  const left = await Promise.all(Array.from({ length: 20 }, () => world.connect()));
+  for (const page of left) page.raw({ id: 1, t: 'hello', ...hello });
+  while (world.hub.asked === 0) await Bun.sleep(1);
+  for (const page of left) page.socket.close();
+  for (const page of left) await closing(page);
+  answer.resolve();
+  const page = await world.page(1);
+  expect((await page.ask('provider.models', {})).length).toBe(0);
+});
+
+test('a page has a bounded number of requests at once, and the next one is told', async () => {
+  const answer = Promise.withResolvers<void>();
+  await using world = await makeWorld({
+    async fetch() {
+      await answer.promise;
+      return Response.json({ data: [{ id: 'm1' }] });
+    },
+  });
+  const page = await world.page();
+  const asked = Array.from({ length: 64 }, () =>
+    page.ask('provider.set', { name: 'p', url: 'https://p.example.com/v1', key: 'k' }),
+  );
+  expect((await page.refused('provider.models', {})).code).toBe('too_many');
+  answer.resolve();
+  await Promise.all(asked);
+  expect((await page.ask('provider.models', {})).length).toBe(1);
+});
+
 test('a member has a bounded number of terminals over all pages', async () => {
   await using world = await makeWorld();
   const [page, other] = [await world.page(1), await world.page(1)];

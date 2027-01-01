@@ -1,6 +1,6 @@
 // The deck's interface over plain data, for tests and pictures: what is asked is written down, and
 // a call answers what a relay would, or what the test says it does.
-import type { Box, Call, LinkEvent, Sample, Session } from '@web/protocol';
+import type { Box, Call, LinkEvent, Problem, Sample, Session } from '@web/protocol';
 import { createSignal } from 'solid-js';
 import { byName } from '../store/by-name';
 import { relayError } from '../store/error';
@@ -10,11 +10,11 @@ import { changedIn, pullIn } from './repo';
 import { type Change, type Scene, type SceneRelay, session } from './scene';
 
 /** What the deck asks beside the calls of the protocol. */
-type Hubs = 'join' | 'rename' | 'leave';
+type Hubs = 'join' | 'rename' | 'leave' | 'hub';
 
 export interface Asked {
   readonly at: string;
-  readonly name: Call | Hubs | 'distrust';
+  readonly name: Call | Hubs | 'distrust' | 'put';
   readonly input: unknown;
 }
 
@@ -36,8 +36,12 @@ export interface Stage {
   answer<C extends Call>(name: C, run: Answer<C>): void;
   /** What a relay does by itself, for an answer that does it only now and then. */
   usual<C extends Call>(name: C): Answer<C>;
+  /** Takes the files that are brought to a server from now on, or refuses them. */
+  onPut(run: (path: string, file: File, options: Parameters<Deck['put']>[3]) => unknown): void;
   /** The hub or the relay says no from now on; `undefined`: it does as usual again. */
   refuseTo(name: Hubs, error: Error | undefined): void;
+  /** Why it has not answered on this visit; `undefined`: it has. */
+  hubSays(why: Problem | undefined): void;
   set(id: DeckId, next: Change<Session>): void;
   setBox(id: DeckId, next: Change<Box>): void;
   setRelay(id: string, next: Change<SceneRelay>): void;
@@ -58,6 +62,7 @@ export const fakeDeck = (scene: Scene): Stage => {
   const [sessions, setSessions] = createSignal<readonly Session[]>(scene.sessions);
   const [boxes, setBoxes] = createSignal<readonly Box[]>(scene.boxes);
   const [now, setNow] = createSignal(scene.now);
+  const [hubWhy, setHubWhy] = createSignal<Problem>();
   const asked: Asked[] = [];
   const typed: string[] = [];
   const sizes: { session: DeckId; cols: number; rows: number }[] = [];
@@ -163,9 +168,12 @@ export const fakeDeck = (scene: Scene): Stage => {
     return run();
   };
 
+  let put: Parameters<Stage['onPut']>[0] = () => undefined;
   const deck: Deck = {
     me: () => scene.me,
     ready: () => true,
+    hubWhy,
+    askHub: () => hub('hub', '', undefined, async () => undefined),
     ...relays.deck,
     join: (input) => {
       asked.push({ at: input.address, name: 'join', input });
@@ -245,6 +253,12 @@ export const fakeDeck = (scene: Scene): Stage => {
       options?.onProgress?.(file.size);
       return `.lol-uploads/${file.name}`;
     },
+    put: async (at, path, file, options) => {
+      const seen = options?.seen;
+      asked.push({ at, name: 'put', input: { path, ...(seen !== undefined && { seen }) } });
+      await put(path, file, options);
+      return path;
+    },
     now,
   };
 
@@ -257,9 +271,13 @@ export const fakeDeck = (scene: Scene): Stage => {
     refuseTo: (name, error) => {
       refusals[name] = error;
     },
+    hubSays: (why) => void setHubWhy(why),
     setRelay: relays.set,
     answer: (name, run) => {
       (answers as Record<string, unknown>)[name] = run;
+    },
+    onPut: (run) => {
+      put = run;
     },
     usual: (name) => {
       const run = relays.answers[name] ?? usual[name];

@@ -6,11 +6,13 @@ import { iconArrowDown } from '@ultimat3/ui/icons/arrow-down';
 import type { Problem } from '@web/protocol';
 import { createMemo, createSignal, For, onCleanup, onFlush, onSettled, Show } from 'solid-js';
 import { Button } from '../parts/button';
+import { LOW } from '../parts/media';
 import { useT } from '../parts/text';
 import { earlierOf } from './feed';
 import { useSession } from './feed-context';
 import { Row, Said } from './rows';
 import { createScroller, type Scroller, type ScrollRow } from './scroller';
+import { type Scrolls, scrollsOf } from './scrolls';
 import type { Change } from './transcript';
 import styles from './transcript-view.module.scss';
 import * as at from './window';
@@ -48,6 +50,7 @@ export function TranscriptView(props: TranscriptViewProps): JSX.Element {
   let box: HTMLDivElement | undefined;
   let list: HTMLOListElement | undefined;
   let scroller: Scroller | undefined;
+  let scrolls: Scrolls | undefined;
   /** What is drawn now, ahead of the signals: several changes may come before one is drawn. */
   let length = feed.transcript().order().length;
   let view = at.FIRST;
@@ -100,7 +103,7 @@ export function TranscriptView(props: TranscriptViewProps): JSX.Element {
   };
 
   const settle = (): void => {
-    if (scroller === undefined) return;
+    if (scroller === undefined || scrolls?.isAway() === true) return;
     scroller.settle(report());
     look(false);
     fill();
@@ -125,17 +128,36 @@ export function TranscriptView(props: TranscriptViewProps): JSX.Element {
     onFlush(settle);
   };
   onCleanup(feed.listen(onChange));
+  const scrolled = (): void => {
+    if (scrolls?.isAway() === true) return;
+    scroller?.moved();
+    look(false);
+    fill();
+  };
 
   onSettled(() => {
     if (box === undefined || list === undefined) return;
-    const rows = list;
-    scroller = createScroller(box, () => rows.children as unknown as ArrayLike<ScrollRow>);
+    const [own, rows] = [box, list];
+    const page = own.closest<HTMLElement>('main');
+    const low = matchMedia(LOW);
+    const by = scrollsOf(own, page, () => !low.matches || own.closest('[data-flows]') === null);
+    scrolls = by;
+    by.look();
+    scroller = createScroller(by, () => rows.children as unknown as ArrayLike<ScrollRow>);
     // The keyboard of a phone, a longer draft, a question: the box or what is in it changes size.
-    const sizes = new ResizeObserver(() => settle());
-    sizes.observe(box);
-    for (const child of box.children) sizes.observe(child);
+    const sizes = new ResizeObserver(() => {
+      if (by.look()) scroller?.returned();
+      settle();
+    });
+    sizes.observe(own);
+    for (const child of own.children) sizes.observe(child);
+    if (page !== null) sizes.observe(page);
+    page?.addEventListener('scroll', scrolled, { passive: true });
     settle();
-    return () => sizes.disconnect();
+    return () => {
+      sizes.disconnect();
+      page?.removeEventListener('scroll', scrolled);
+    };
   });
 
   props.ref({
@@ -170,11 +192,7 @@ export function TranscriptView(props: TranscriptViewProps): JSX.Element {
         class={styles.box}
         aria-label={t('session.log.label')}
         tabindex="0"
-        onScroll={() => {
-          scroller?.moved();
-          look(false);
-          fill();
-        }}
+        onScroll={scrolled}
       >
         <div class={styles.inside}>
           <div class={styles.top}>

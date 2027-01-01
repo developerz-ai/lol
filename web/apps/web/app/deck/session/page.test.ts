@@ -7,6 +7,30 @@ const FIELD = 'main textarea';
 const later = 1_766_660_000_000;
 
 describeStage('task-works', (it) => {
+  test('what needs somebody is said to who does not see it, and the log is not', async () => {
+    const said = () =>
+      it
+        .page()
+        .all('main p[role="status"]')
+        .map((each) => each.textContent)
+        .join();
+    await it.until(() => it.page().find('main p[role="status"]') !== null);
+    expect(said()).toBe('');
+    const name = it.stage().deck.session('home/1')?.name ?? '';
+    for (const [state, word] of [
+      ['asking', 'asks you'],
+      ['blocked', 'stuck'],
+      ['done', 'done'],
+    ] as const) {
+      it.stage().set('home/1', { state });
+      await it.settle();
+      expect(said()).toBe(`${name}: ${word}`);
+      it.stage().set('home/1', { state: 'working' });
+      await it.settle();
+      expect(said()).toBe('');
+    }
+  });
+
   test('shows what was asked, said and done, and what lol does now', async () => {
     await it.until(() => it.text('main').includes('Runs bunx tsc'));
     const text = it.text('main');
@@ -127,6 +151,21 @@ describeStage('task-works', (it) => {
     expect(columns()).not.toContain('main   29K');
     await it.press('6 more lines');
     expect(columns()).toContain('main   29K');
+  });
+
+  test('what is wider than the page is reached by the keys, and says what it is', async () => {
+    it.stage().push('home/1', at([words('\n\n```ts\nconst a = 1;\n```\n')], later));
+    await it.until(() => it.text('main').includes('const a = 1;'));
+    const reached = it
+      .page()
+      .all('main [tabindex="0"]')
+      .filter((one) => ['pre', 'div'].includes(one.tagName.toLowerCase()));
+    const said = reached.map(
+      (one) => `${one.getAttribute('role')} ${one.getAttribute('aria-label')}`,
+    );
+    expect(new Set(said)).toEqual(
+      new Set(['group Table', 'group Code', 'group What it was given']),
+    );
   });
 
   test('the task header offers close directly and cancelling leaves work running', async () => {

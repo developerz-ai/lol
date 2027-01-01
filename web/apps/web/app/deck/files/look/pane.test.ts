@@ -160,7 +160,7 @@ const panes = (it: Driver): void => {
     await it.settle();
     state = 'gone';
     await open({ path: `${DIR}/README.md` });
-    await it.until(() => it.button('Bring it back') !== undefined);
+    await it.until(() => it.text('dialog [data-file]').includes('text before'));
     expect([shown, it.page().find('dialog [data-file] fieldset')]).toEqual([undefined, null]);
   });
 

@@ -51,6 +51,17 @@ describeStage(
       await it.arrives({ at: 'settings' });
     });
 
+    test('each section is called by the page, and what is in it stands one step below', async () => {
+      const levels = () =>
+        ['h1', 'h2', 'h3', 'h4'].filter((tag) => it.page().all(`main ${tag}`).length > 0);
+      for (const section of ['relays', 'key'] as const) {
+        await go(section);
+        await it.until(() => levels().length > 1);
+        expect(levels()).toEqual(['h1', 'h2']);
+      }
+      await go('relays');
+    });
+
     test('a relay gets another name; one without a name is called by its address', async () => {
       const { refuse, refuseTo } = it.stage();
       refuseTo('rename', refuse({ code: 'offline', message: 'The hub does not answer.' }));
@@ -284,6 +295,15 @@ describeStage(
       await go('account');
       expect(main()).toContain('Signed in with GitHub as octo');
       expect(it.page().find('main form')?.getAttribute('action')).toBe('/auth/sign-out');
+      // Nothing is asked, as this device stays in; a refusal is said, and one can try again.
+      await it.press('Sign out other devices');
+      expect(wrong()).toHaveLength(1);
+      hub.refuses = false;
+      await it.press('Sign out other devices');
+      await it.until(() => main().includes('Your other devices are signed out.'));
+      expect([wrong(), went]).toEqual([[], []]);
+      expect(hub.calls.at(-1)).toContain('sessions');
+      hub.refuses = true;
       await it.press('Delete account');
       expect(it.text('dialog')).toContain('Delete your account here?');
       await it.press('Delete account');

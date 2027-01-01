@@ -35,6 +35,14 @@ export type Part =
       readonly chunks: readonly Chunk[];
     };
 
+/** Parts that are laid out together. */
+export interface Group {
+  readonly key: string;
+  readonly parts: readonly Part[];
+  /** About as many lines as they take. */
+  readonly lines: number;
+}
+
 export interface Given {
   /** The lines of both texts. */
   readonly was: readonly string[];
@@ -193,6 +201,39 @@ export const partsOf = (given: Given): readonly Part[] => {
   }
   parts.push(...sameOf(given, [a, given.was.length], b - a, told));
   return parts;
+};
+
+/** Of the text before. Fewer, and a browser looks at thousands of places with each frame. */
+const TOGETHER = 240;
+
+const beginOf = (part: Part): number => {
+  if (part.kind === 'hunk') return part.hunk.was[0];
+  return part.kind === 'fold' ? part.lines[0] : (part.rows[0]?.was ?? 0);
+};
+const linesIn = (part: Part): number => {
+  if (part.kind === 'fold') return 1;
+  return part.kind === 'same'
+    ? part.rows.length
+    : part.chunks.reduce((sum, { rows }) => sum + rows.length, 0);
+};
+
+/**
+ * By the lines of the text before, which stays what it is: a part is in the same group whatever was
+ * changed around it.
+ */
+export const groupsOf = (parts: readonly Part[]): readonly Group[] => {
+  const groups: { readonly key: string; readonly parts: Part[]; lines: number }[] = [];
+  for (const part of parts) {
+    const key = `${Math.floor(beginOf(part) / TOGETHER)}`;
+    let group = groups.at(-1);
+    if (group?.key !== key) {
+      group = { key, parts: [], lines: 0 };
+      groups.push(group);
+    }
+    group.parts.push(part);
+    group.lines += linesIn(part);
+  }
+  return groups;
 };
 
 /** Words of a line that are as they were, or others: in the pieces that have one colour each. */

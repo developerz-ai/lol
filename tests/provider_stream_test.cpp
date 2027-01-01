@@ -399,6 +399,18 @@ TEST_CASE("describe: a long message is cut through no key of a known kind", "[pr
     }
 }
 
+TEST_CASE("stream: what a page in place of a stream says cannot move the cursor",
+          "[provider][error]") {
+    // Failure first: a captive portal's `ESC[2J` cleared the terminal lol -p writes to.
+    FakeTransport transport;
+    transport.push(response(200, "\x1b[2J\x1b]0;title\x07Please\tlog in\xC2\x9B\x31m\n<p>"));
+    Provider p(chat_endpoint(), {.transport = transport});
+    RecordingSink sink;
+    const auto r = run(p.stream(hello(), sink));
+    REQUIRE_FALSE(r.has_value());
+    CHECK(r.error().message.ends_with(": [2J ]0;title Please log in 1m"));
+}
+
 TEST_CASE("stream: a page in place of a stream is quoted without a part of the key",
           "[provider][error]") {
     // Failure first: its first line was cut at 200 bytes before the key was looked for.

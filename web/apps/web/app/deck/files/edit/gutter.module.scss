@@ -32,11 +32,14 @@
   font: inherit;
   cursor: pointer;
 
+  // It took the place of nothing, so there is nothing to show.
   &[data-kind='added'] {
     color: t.role('chart-3');
+    pointer-events: none;
   }
 
   &:hover,
+  &[data-here],
   &[aria-expanded='true'] {
     background-size: t.rem(7px) 100%;
   }
@@ -78,6 +81,10 @@
       inset-inline: auto t.rem(4px);
     }
   }
+}
+
+.words {
+  @include t.visually-hidden;
 }
 
 .before {
