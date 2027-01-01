@@ -166,6 +166,10 @@ inline constexpr int kLastRound = 3; // from here on only what breaks normal use
 
 [[nodiscard]] Decision decide(const PrFacts& facts, TimePoint now);
 
+// The same without what the user let pass: what its checks say, or its reviews. Green: nothing else
+// is in the way of the merge but a rule of the branch.
+[[nodiscard]] Decision decide_past(PrFacts facts, TimePoint now, bool checks, bool reviews);
+
 // ISO 8601 UTC as GitHub prints it ("2026-12-14T10:00:00Z", fractional seconds allowed).
 [[nodiscard]] std::optional<TimePoint> parse_time(std::string_view iso);
 

@@ -16,6 +16,7 @@
 #include <filesystem>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -123,6 +124,9 @@ struct Services {
     std::function<boost::asio::awaitable<std::vector<std::string>>(
         std::string branch, std::string head, std::filesystem::path cwd)>
         unpushed{};
+    // What the user's own lines let pass for the merge of this PR ("merge #7 although it is red").
+    // Empty: nobody heard the user, and nothing may pass.
+    std::function<std::optional<guards::MergeAsked>(std::int64_t pr)> merge_asked{};
     // Where the news goes that is main's, whichever agent's call brought it. Empty: the caller's.
     std::function<std::shared_ptr<Reminders>()> main_news{};
     boost::asio::any_io_executor blocking{}; // the blocking pool (12-architecture): walks, index

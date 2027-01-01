@@ -4,17 +4,27 @@
 #include "lol/provider/json_util.hpp"
 #include "lol/simd/utf8.hpp"
 
+#include <boost/asio/co_spawn.hpp>
+#include <boost/asio/deferred.hpp>
+#include <boost/asio/experimental/concurrent_channel.hpp>
+#include <boost/asio/experimental/parallel_group.hpp>
+#include <boost/asio/this_coro.hpp>
+#include <boost/asio/use_awaitable.hpp>
 #include <boost/json/parse.hpp>
+#include <boost/system/error_code.hpp>
 
 #include <algorithm>
 #include <array>
 #include <cctype>
 #include <charconv>
 #include <cmath>
+#include <exception>
 #include <format>
 #include <utility>
 
 namespace lol::provider {
+
+namespace asio = boost::asio;
 
 namespace {
 
@@ -673,6 +683,57 @@ void FuelGauge::forget(std::string_view provider) {
         readings_.erase(it);
     }
     std::erase_if(spent_, [provider](const auto& s) { return s.first.first == provider; });
+}
+
+void FuelGauge::ask_again() {
+    std::vector<std::weak_ptr<std::function<void()>>> waiting;
+    {
+        const std::scoped_lock lock(mutex_);
+        spent_.clear();
+        for (auto& [_, reading] : readings_) {
+            reading.exhausted = false; // what was left is still what the screen shows
+        }
+        ++asked_again_;
+        waiting.swap(waiting_);
+    }
+    for (const auto& each : waiting) {
+        if (const auto ring = each.lock()) {
+            (*ring)();
+        }
+    }
+}
+
+std::uint64_t FuelGauge::asked_again() const {
+    const std::scoped_lock lock(mutex_);
+    return asked_again_;
+}
+
+asio::awaitable<bool> FuelGauge::wait_until(Clock& clock, SystemTime until, std::uint64_t seen) {
+    using Bell = asio::experimental::concurrent_channel<void(boost::system::error_code)>;
+    const auto ex = co_await asio::this_coro::executor;
+    const auto bell = std::make_shared<Bell>(ex, 1); // a ring before the wait is kept
+    const auto ring = std::make_shared<std::function<void()>>(
+        [bell] { (void)bell->try_send(boost::system::error_code{}); });
+    {
+        const std::scoped_lock lock(mutex_);
+        if (asked_again_ != seen) {
+            co_return true;
+        }
+        std::erase_if(waiting_, [](const auto& gone) { return gone.expired(); });
+        waiting_.push_back(ring);
+    }
+    auto awaited = co_await asio::experimental::make_parallel_group(
+                       asio::co_spawn(ex, sleep_until(clock, until), asio::deferred),
+                       bell->async_receive(asio::deferred))
+                       .async_wait(asio::experimental::wait_for_one(), asio::use_awaitable);
+    const auto& [order, failed, slept, no_ring] = awaited;
+    if (order[0] == 1 && !no_ring) {
+        co_return true;
+    }
+    if (failed) {
+        std::rethrow_exception(failed);
+    }
+    co_return slept; // false: an Esc ended both
 }
 
 std::optional<FuelReading> FuelGauge::reading(std::string_view provider) const {

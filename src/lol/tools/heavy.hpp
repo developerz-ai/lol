@@ -85,4 +85,9 @@ enum class Weight : std::uint8_t {
     return weigh(command, gate_commands) != Weight::light;
 }
 
+// A program, named without its directory, that only looks, moves files or talks to somebody, or a
+// word of the shell's own: how it ended says nothing of the code. Any other may be a check that
+// weigh() does not know.
+[[nodiscard]] bool proves_nothing(std::string_view program);
+
 } // namespace lol::tools

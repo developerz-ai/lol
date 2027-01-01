@@ -2380,6 +2380,9 @@ TEST_CASE("ledger: agents that park for the same reset say it once", "[app]") {
     ledger.on_park({.until = reset + std::chrono::hours{5}, .model = "zai/glm"});
     ledger.on_park({.until = reset, .model = "minimax/m4"}); // another model: news
     CHECK(parks.size() == 3);
+    ledger.unpark(); // the user had it asked again: they hear how that went
+    ledger.on_park({.until = reset, .model = "minimax/m4"});
+    CHECK(parks.size() == 4);
 }
 
 TEST_CASE("ledger: a reply of unknown cost blanks the total and still counts toward the cap",

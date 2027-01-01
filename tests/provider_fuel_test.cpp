@@ -596,6 +596,19 @@ TEST_CASE("fuel gauge", "[provider][fuel]") {
     CHECK_FALSE(g.reading("x").has_value());
     CHECK_FALSE(g.exhausted_until("x", "m", now).has_value());
     CHECK(g.exhausted_until("y", "m", now).has_value());
+
+    // The user wants to know: nobody is passed over, and what a pool had left is still shown.
+    g.update("x",
+             FuelReading{.label = "pool 0/2 ready",
+                         .reset_at = now + std::chrono::hours{1},
+                         .exhausted = true});
+    g.ask_again();
+    CHECK(g.asked_again() == 1);
+    CHECK_FALSE(g.exhausted_until("x", "m", now).has_value());
+    CHECK_FALSE(g.exhausted_until("y", "m", now).has_value());
+    CHECK(must(g.reading("x")).label == "pool 0/2 ready");
+    g.mark_exhausted("y", "m", now + std::chrono::hours{3}); // refused again: the new time
+    CHECK(g.exhausted_until("y", "m", now) == now + std::chrono::hours{3});
 }
 
 TEST_CASE("fuel fetches", "[provider][fuel]") {

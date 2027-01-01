@@ -20,6 +20,7 @@
 #include "lol/provider/router.hpp"
 #include "lol/tools/fs.hpp"
 #include "lol/ui/format.hpp"
+#include "lol/ui/markdown.hpp"
 #include "lol/ui/pulse.hpp"
 #include "lol/ui/repl.hpp"
 #include "lol/ui/report.hpp"
@@ -761,10 +762,10 @@ int run_headless(const cli::Run& run,
     outcome.report += (outcome.below.empty() ? "" : "\n\n") + outcome.below;
     for (const auto& command : (*session)->commands_at_work()) {
         outcome.report += std::format("\nStopped: {}. It was still running, and it ends with lol.",
-                                      agent::first_line(command));
+                                      ui::literal(agent::first_line(command)));
     }
     if (const auto where = work_elsewhere(**session, cwd); !where.empty()) {
-        outcome.report += "\n\n" + where;
+        outcome.report += "\n\n" + ui::literal(where);
     }
     (*session)->finish_background();
     const bool asks = !outcome.asked.empty();

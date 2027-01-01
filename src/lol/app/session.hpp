@@ -483,6 +483,9 @@ private:
     [[nodiscard]] Outcome run_input(const std::string& line,
                                     agent::Invocation invocation,
                                     const agent::imports::CommandCatalog& commands);
+    // The user wrote, or picked a model: what is out of fuel until a time is asked once more now
+    // (02 § Fuel). Any thread.
+    void ask_again_now();
     // The ref a command file's `model:` names, else the main model and a notice.
     [[nodiscard]] std::string command_model(const std::string& named);
     void set_unfinished(std::optional<Unfinished> run);
@@ -869,7 +872,8 @@ private:
     // Of the current request, kept between two, where background agents still work, and stored: the
     // next plain line goes on with it. Guarded by agent_mutex_.
     std::shared_ptr<const guards::UserWork> user_work_;
-    guards::RemovalAsked asked_to_remove_; // guarded by agent_mutex_; bash then refuses nothing
+    // Guarded by agent_mutex_; bash then refuses nothing. And what may pass for a merge.
+    guards::RemovalAsked asked_to_remove_;
     // A queued line and what it asks for come and go together. Taken before agent_mutex_.
     std::mutex queue_mutex_;
     std::string end_status_;           // what its status is to be, when it is not

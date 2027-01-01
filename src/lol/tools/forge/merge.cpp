@@ -10,7 +10,9 @@
 // its checks never ran on top of the new commits. What a person of the repository wrote on the PR
 // without an answer is shown once in place of the merge: GitHub keeps no state that says it was
 // read. So are commits of the PR's branch that were never pushed. What the merge starts on the base
-// branch is watched (wait.cpp).
+// branch is watched (wait.cpp). What is not green is merged on the user's own word alone, which
+// names it ("merge #7 although it is red"): Services::merge_asked reads their lines, no argument
+// says so.
 
 #include "lol/tools/builtin.hpp"
 #include "lol/tools/forge/common.hpp"
@@ -84,8 +86,10 @@ bool refuses_method(const config::Said& said) {
 
 // The PR as the gate saw it last.
 struct Look {
-    Status status;
+    Status status; // its decision is without what the user let pass
     std::string text;
+    std::string past{};  // what they let pass: "1 failed: test"; empty: it is green
+    std::string words{}; // their line
 };
 
 // One attempt to merge the head the gate just saw. A base with a merge queue then is left to the
@@ -241,6 +245,24 @@ merged_before(GhRunner& gh, std::int64_t pr, const PrFacts& f, const Ctx& ctx) {
                              watched));
 }
 
+// The line that lets pass what stands against the merge of `f`; empty where none can, or where
+// waiting is the answer.
+std::string line_to_type(const PrFacts& f, Verdict verdict, TimePoint now) {
+    const auto enough = [&](bool checks, bool reviews) {
+        return decide_past(f, now, checks, reviews).verdict == Verdict::green;
+    };
+    if (verdict == Verdict::pending || !enough(true, true)) {
+        return {};
+    }
+    return std::format(
+        "\nOnly the user lets that pass, in a line of their own: `merge #{} although "
+        "{}`. Name it in the report",
+        f.number,
+        enough(true, false)   ? "it is red"
+        : enough(false, true) ? "its review is open"
+                              : "it is red and its review is open");
+}
+
 // What every attempt to merge goes through, right before it: the PR as GitHub has it now is green,
 // still at the head of the look before (when there was one), holds the base's tip, and nobody's
 // words wait to be read. The result that ends the merge here; nullopt: try it. `refused`: what
@@ -261,6 +283,7 @@ gate(GhRunner& gh, std::int64_t pr, Look& look, const std::string& refused, cons
     look.status = std::move(*s);
     const auto& f = look.status.facts;
     const auto verdict = look.status.decision.verdict;
+    look.past.clear();
     if (f.state == "MERGED") {
         co_return co_await merged_before(gh, pr, f, ctx);
     }
@@ -268,7 +291,23 @@ gate(GhRunner& gh, std::int64_t pr, Look& look, const std::string& refused, cons
     const bool behind_only = verdict == Verdict::unmergeable && f.merge_state == "BEHIND" &&
                              !f.draft && f.mergeable == "MERGEABLE";
     if (f.state != "OPEN" || (verdict != Verdict::green && !behind_only)) {
-        co_return stop(std::format("not merged: PR #{} is not green\n{}", pr, look.text));
+        const auto now = gh.state().now();
+        const auto asked =
+            ctx.services.merge_asked ? ctx.services.merge_asked(f.number) : std::nullopt;
+        auto past = asked ? decide_past(f, now, asked->checks, asked->reviews) : Decision{};
+        if (!asked || past.verdict != Verdict::green) {
+            co_return stop(std::format("not merged: PR #{} is not green{}\n{}{}",
+                                       pr,
+                                       asked ? ", and what the user let pass (\"" + asked->words +
+                                                   "\") is not all: " + past.reason
+                                             : std::string(),
+                                       look.text,
+                                       line_to_type(f, verdict, now)));
+        }
+        const auto& why = look.status.decision.reason;
+        look.past = why.substr(0, why.find(". "));
+        look.words = asked->words;
+        look.status.decision = std::move(past);
     }
     if (!head.empty() && f.head_sha != head) {
         co_return stop(std::format("not merged: the head moved from {} to {} meanwhile\n{}",
@@ -290,8 +329,9 @@ gate(GhRunner& gh, std::int64_t pr, Look& look, const std::string& refused, cons
             unread));
     }
     // Green checks on a head the base moved past never ran on top of the base's new commits: two
-    // PRs green alone can break it together. A merge queue builds on the tip itself.
-    if (f.merge_queue) {
+    // PRs green alone can break it together. A merge queue builds on the tip itself, and a head
+    // that the user wants merged as it is has no green to lose.
+    if (f.merge_queue || !look.past.empty()) {
         co_return std::nullopt;
     }
     const auto behind = co_await behind_base(gh, f, ctx.cwd);
@@ -416,9 +456,10 @@ asio::awaitable<ToolResult> pr_merge_action(const Args& args, Ctx& ctx) {
         }
         if (role != "ADMIN") {
             co_return fail(std::format(
-                "blocked: needs admin: GitHub still holds {} against a green head ({}). Report the "
-                "block; nothing else to try\n{}",
+                "blocked: needs admin: GitHub still holds {} against {} ({}). Report the block; "
+                "nothing else to try\n{}",
                 rule,
+                look.past.empty() ? "a green head" : "the merge the user asked for",
                 !repo          ? "the permission could not be read: " + repo.error()
                 : role.empty() ? std::string("the gh login is of unknown role, not ADMIN")
                                : std::format("the gh login is {}, not ADMIN", role),
@@ -430,7 +471,14 @@ asio::awaitable<ToolResult> pr_merge_action(const Args& args, Ctx& ctx) {
         }
         admin = rule;
     }
-    const auto waived = admin.empty() ? std::string() : std::format(" (admin: {})", admin);
+    const auto waived =
+        (look.past.empty() ? std::string() : std::format(" (past: {})", look.past)) +
+        (admin.empty() ? std::string() : std::format(" (admin: {})", admin));
+    const auto asked_for =
+        look.past.empty() ? std::string()
+                          : std::format("\nthe user let that pass (\"{}\"): say in the report what "
+                                        "it was",
+                                        look.words);
     if (!view) {
         auto read = co_await read_back(*gh, *pr, ctx.cwd);
         if (!read) {
@@ -468,7 +516,7 @@ asio::awaitable<ToolResult> pr_merge_action(const Args& args, Ctx& ctx) {
     landed.merge_sha = merge_sha;
     landed.merged = parse_time(str_at(*view, {"mergedAt"}));
     const auto watched = watch_merge(landed, Watcher(ctx));
-    co_return ok(std::format("PR #{} merged{}: merge sha {} (head {} via {}); {}\n{}{}{}{}",
+    co_return ok(std::format("PR #{} merged{}: merge sha {} (head {} via {}); {}\n{}{}{}{}{}",
                              *pr,
                              waived,
                              merge_sha.empty() ? "pending" : merge_sha,
@@ -478,6 +526,7 @@ asio::awaitable<ToolResult> pr_merge_action(const Args& args, Ctx& ctx) {
                              str_at(*view, {"url"}),
                              after.empty() ? std::string()
                                            : std::format("\ngh failed after the merge: {}", after),
+                             asked_for,
                              receipt,
                              watched));
 }

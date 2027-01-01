@@ -23,6 +23,11 @@ namespace lol::ui {
 [[nodiscard]] std::vector<std::string>
 render_markdown(std::string_view markdown, std::size_t width, const Style& style);
 
+// Words of lol's own, with names in them, as markdown that shows them letter by letter: what it
+// would take for a mark (`__init__.py`, `src/*.ts`) stands in a code span, and what stands in one
+// already stays. For a line that goes where the model's text goes: the screen, a page, GitHub.
+[[nodiscard]] std::string literal(std::string_view text);
+
 // Finds where finished top-level blocks end in growing markdown, scanning each line once.
 // A block ends at a top-level code fence, opening or closing, after a top-level ATX heading, or at
 // a blank line once the next line shows the block cannot go on: it is not indented and does not

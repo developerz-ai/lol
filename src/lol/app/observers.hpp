@@ -46,6 +46,7 @@ public:
     void on_mail(std::string_view from, std::string_view to, std::string_view text) override;
     void on_compact(std::string_view agent, std::int64_t before, std::int64_t after) override;
     void on_park(const provider::Park& park) override;
+    void on_unpark() override;
     void on_wait(std::string_view provider,
                  std::chrono::system_clock::time_point since,
                  std::string_view why) override;
@@ -106,6 +107,9 @@ public:
     void on_usage(const provider::UsageRecord& record) override;
     void on_park(const provider::Park& park) override;
     void on_failover(const provider::Error& error, const provider::Target& next) override;
+
+    // A park for the same reset is told again: the user wants to know how their try went.
+    void unpark();
 
     // `heard` gets every record from now on, with what one call cost, besides `record`.
     void tell(Record heard);

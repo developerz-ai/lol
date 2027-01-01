@@ -286,6 +286,34 @@ struct ScriptChecks {
     std::string hidden_by{};
 };
 
+// The option that has the program of a check end with 0 when it failed: `-i` of `make -i test`.
+// Not make's `-k`, which goes on behind a failure and still ends with it. Empty: none.
+std::string drops_failures(std::span<const std::string> words) {
+    const auto program = program_of(words);
+    if (program.empty()) {
+        return {};
+    }
+    const auto name = std::string_view{program[0]}.substr(program[0].rfind('/') + 1);
+    const bool make = name == "make" || name == "gmake";
+    const auto drops = [make](std::string_view word) {
+        if (!make) {
+            return word == "-fn" || word == "--fail-never" ||
+                   (word.starts_with("-Dmaven.test.failure.ignore") && !word.ends_with("=false"));
+        }
+        if (!word.starts_with('-') || word.starts_with("--")) {
+            return word == "--ignore-errors";
+        }
+        // `-ki` too; behind a letter with a value all is that value: `-fci.mk`.
+        return word.substr(0, word.find_first_of("CEfIjlOoW")).contains('i');
+    };
+    if (!make && name != "mvn" && name != "mvnw") {
+        return {};
+    }
+    const auto options = program.subspan(1);
+    const auto found = std::ranges::find_if(options, drops);
+    return found == options.end() ? std::string{} : *found;
+}
+
 ScriptChecks checks_in_script(std::string_view text) {
     const auto commands = commands_of(text);
     const auto shebang = text.starts_with("#!") ? words_of(agent::first_line(text)) : Words{};
@@ -313,6 +341,10 @@ ScriptChecks checks_in_script(std::string_view text) {
             continue;
         }
         out.any = true;
+        if (!drops_failures(words[i]).empty()) {
+            out.hidden_by = as_written(commands, i, i);
+            continue;
+        }
         auto end = i; // of its pipe
         while (end + 1 < commands.size() && commands[end].then == Then::pipe) {
             ++end;
@@ -600,6 +632,9 @@ std::vector<CheckFact> check_facts(const provider::ToolCall& call,
                 continue;
             }
             auto script = checks_in_script(commands[i], where, scripts);
+            if (script.hidden_by.empty()) {
+                script.hidden_by = drops_failures(words);
+            }
             const auto weight = tools::weigh(commands[i].text, {});
             const bool suite = script.any || weight == tools::Weight::heavy;
             const bool heavy = suite || weight == tools::Weight::small;
@@ -651,16 +686,6 @@ std::optional<CheckFact> other_run(const provider::ToolCall& call,
                                    const provider::ToolResult& result,
                                    const std::function<std::string(const std::string&)>& shown,
                                    const Scripts& scripts) {
-    static constexpr auto kNoCheck = std::to_array<std::string_view>(
-        {"for",   "case",  "done",   "fi",     "esac",   "}",      "cd",      "set",  "exit",
-         "true",  "false", "echo",   "printf", "export", "source", ".",       "test", "[",
-         "[[",    "cat",   "head",   "tail",   "less",   "grep",   "egrep",   "rg",   "ls",
-         "tree",  "find",  "fd",     "sed",    "awk",    "sort",   "wc",      "diff", "cmp",
-         "stat",  "file",  "du",     "df",     "jq",     "yq",     "which",   "type", "git",
-         "gh",    "glab",  "mkdir",  "rmdir",  "rm",     "cp",     "mv",      "ln",   "touch",
-         "chmod", "chown", "ps",     "pgrep",  "pkill",  "kill",   "killall", "lsof", "ss",
-         "sleep", "wait",  "curl",   "wget",   "ssh",    "scp",    "rsync",   "nc",   "ping",
-         "dig",   "psql",  "docker", "podman", "kubectl"});
     const auto exit = agent::bash_exit_code(result.content);
     if (call.name != "bash" || !exit) {
         return std::nullopt;
@@ -676,12 +701,12 @@ std::optional<CheckFact> other_run(const provider::ToolCall& call,
         const auto words = words_of(commands[i].text);
         const auto program = program_of(words);
         if (program.empty() || exits.left_out(i) ||
-            std::ranges::contains(kNoCheck,
-                                  std::string_view{program[0]}.substr(program[0].rfind('/') + 1))) {
+            tools::proves_nothing(std::string_view{program[0]}.substr(program[0].rfind('/') + 1))) {
             continue;
         }
+        constexpr int kReaderLeft = 128 + 13; // SIGPIPE, of `./gen | head`: no word on its own end
         const auto ended = exits.of(i);
-        if (!ended) {
+        if (!ended || *ended == kReaderLeft) {
             return std::nullopt;
         }
         // Red, any command of its list may have been: all of them are its name.

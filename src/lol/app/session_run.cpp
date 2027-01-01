@@ -14,6 +14,7 @@
 #include "lol/guards/guards.hpp"
 #include "lol/tools/todo_list.hpp"
 #include "lol/ui/format.hpp"
+#include "lol/ui/markdown.hpp"
 
 #include <boost/asio/as_tuple.hpp>
 #include <boost/asio/bind_cancellation_slot.hpp>
@@ -346,6 +347,12 @@ bool Session::add_context(std::string text) {
     return save_history();
 }
 
+void Session::ask_again_now() {
+    ledger_->unpark(); // these first: who is refused at once parks anew
+    fanout_.on_unpark();
+    gauge_.ask_again();
+}
+
 void Session::queue(std::string text, std::string_view typed) {
     const std::scoped_lock queue(queue_mutex_);
     {
@@ -354,6 +361,9 @@ void Session::queue(std::string text, std::string_view typed) {
     }
     staff_board_->heard(typed);
     inbox_->post(agent::Mail{.from = "user", .text = std::move(text), .note = typed.empty()});
+    if (!typed.empty()) {
+        ask_again_now();
+    }
 }
 
 std::optional<std::string> Session::recall() {
@@ -688,6 +698,7 @@ Outcome Session::run_input(const std::string& line,
     if (auto refused = refuse_run()) {
         return std::move(*refused);
     }
+    ask_again_now();
     const auto root = repo_root_.empty() ? cwd_ : repo_root_;
     if (auto open = unfinished(); open && adds_to_open_run(invocation)) {
         if (agent::trim_chars(line, " \t\r\n").empty()) {
@@ -1605,6 +1616,7 @@ Outcome Session::run(Work work) {
             below += "\n\nGate loosened by this run:\n" +
                      by_file(rows, cut_short ? kLoosenedWhenCut : kLoosenedShown);
         }
+        below = ui::literal(below); // it is read as main's text is
         if (!below.empty()) {
             if (cut_short) {
                 out.below = below.substr(below.find_first_not_of('\n'));

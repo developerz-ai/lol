@@ -9,6 +9,7 @@
 #include <cctype>
 #include <charconv>
 #include <filesystem>
+#include <format>
 #include <functional>
 #include <initializer_list>
 #include <set>
@@ -570,6 +571,10 @@ bool LineExits::may_end_before_last(int code) const {
             return false;
         }
         const auto after = words.subspan(1);
+        if (words.front() == "trap") { // has the last word; `exit $code` is taken at its own
+            return std::ranges::contains(after, "EXIT") &&
+                   after.front().contains(std::format("exit {}", code));
+        }
         if (words.front() == "exit") { // with another code written, the line would have ended so
             return after.empty() || number(after.front()).value_or(code) == code;
         }

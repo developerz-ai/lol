@@ -823,6 +823,33 @@ Decision decide(const PrFacts& f, TimePoint now) {
     return {.verdict = Verdict::green, .reason = std::move(reason), .rule = std::move(rule)};
 }
 
+Decision decide_past(PrFacts f, TimePoint now, bool checks, bool reviews) {
+    if (checks) {
+        Check passed;
+        passed.name = "let pass";
+        passed.state = CheckState::success;
+        passed.run_id = 1;
+        f.checks.assign(1, passed);
+        f.open_runs.clear();
+        f.unapproved.clear();
+        f.required_checks.reset();
+        f.checks_incomplete = false;
+        f.no_ci = false;
+        f.workflow_seen = true;
+        if (f.merge_state == "BEHIND") { // updating it is for its checks alone
+            f.merge_state = "BLOCKED";
+        }
+    }
+    if (reviews) {
+        f.unresolved_threads = 0;
+        f.changes_by.clear();
+        if (f.review_decision == "CHANGES_REQUESTED") {
+            f.review_decision.clear();
+        }
+    }
+    return decide(f, now);
+}
+
 void read_commit(const json::value& commit, PrFacts& f) {
     f.head_committed = parse_time(str_at(commit, {"committedDate"}));
     const auto& rollup = at_or_null(commit, "statusCheckRollup");

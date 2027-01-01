@@ -508,7 +508,7 @@ RemovalAsked::Asked RemovalAsked::read(std::string_view words) {
     // cut. A name past the cut is not seen, and its file is refused, never lost.
     constexpr std::size_t kKept = std::size_t{16} * 1024;
     const bool asks = asks_to_remove(words);
-    Asked out{};
+    Asked out{.merge = merge_words(words)};
     const auto add = [](std::string& to, std::string_view part) {
         if (!part.empty() && to.size() < kKept) {
             to.append(part.substr(0, kKept - to.size())).push_back('\n');
@@ -572,6 +572,28 @@ RemovalAsked::applied_to(std::shared_ptr<const UserWork> work) const {
     add(goal_);
     std::ranges::for_each(lines_, add);
     return waived;
+}
+
+std::optional<MergeAsked> RemovalAsked::merge_past(std::int64_t pr) const {
+    std::optional<MergeAsked> out;
+    const auto hear = [&out, pr](const Asked& line) {
+        if (line.merge.forbids) {
+            out.reset();
+        }
+        for (const auto& asked : line.merge.asked) {
+            if (!asked.prs.empty() && !std::ranges::contains(asked.prs, pr)) {
+                continue;
+            }
+            const bool checks = asked.checks || (out && out->checks);
+            const bool reviews = asked.reviews || (out && out->reviews);
+            out = asked;
+            out->checks = checks;
+            out->reviews = reviews;
+        }
+    };
+    hear(goal_);
+    std::ranges::for_each(lines_, hear);
+    return out;
 }
 
 const UserFile* UserWork::find(std::string_view path) const {

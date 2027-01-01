@@ -886,6 +886,11 @@ void RunBoard::on_park(const provider::Park& park) {
     parked_.insert_or_assign(park.model, park.until);
 }
 
+void RunBoard::on_unpark() {
+    const std::scoped_lock lock(mutex_);
+    parked_.clear();
+}
+
 void RunBoard::on_wait(std::string_view provider,
                        std::chrono::system_clock::time_point since,
                        std::string_view /*why*/) {

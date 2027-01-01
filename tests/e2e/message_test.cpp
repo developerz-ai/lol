@@ -474,6 +474,23 @@ TEST_CASE("e2e: under a plain line stands no word of what is not committed or no
     CHECK(repl.quit());
 }
 
+TEST_CASE("e2e: a name in a line of lol's own comes out as it is", "[e2e]") {
+    // `Changed, not committed: init.py, pkg/main.py.`: the line goes through markdown, as main's
+    // text does.
+    ScriptedModel model{kModel};
+    model.main({{Call{"t0", "write", R"({"path":"__init__.py","content":"x = 1\n"})"},
+                 Call{"t1", "write", R"({"path":"pkg/__main__.py","content":"x = 1\n"})"}},
+                {Say{report("MADE")}}});
+    model.judge({ScriptedModel::met()});
+    Repl repl{model};
+    repl.start();
+    repl.type("/goal make both");
+    REQUIRE(repl.done());
+    INFO(repl.rows());
+    CHECK(repl.rows().contains("Changed, not committed: __init__.py, pkg/__main__.py."));
+    CHECK(repl.quit());
+}
+
 TEST_CASE("e2e: a run that is taken up again has its rules once", "[e2e]") {
     ScriptedModel model{kModel};
     const Gate gate{"", "step"};

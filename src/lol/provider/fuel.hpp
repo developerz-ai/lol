@@ -18,7 +18,9 @@
 #include <chrono>
 #include <cstdint>
 #include <expected>
+#include <functional>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <span>
@@ -134,6 +136,16 @@ public:
     // Another key or URL goes by this name now: what the old one had left, or had used up, is no
     // word on it.
     void forget(std::string_view provider);
+    // The user wrote, or picked a model: they may have topped up, and no reset says so. Every model
+    // is asked for real once more, by those in wait_until() at once; one that refuses again is
+    // mark_exhausted() until the time it says then.
+    void ask_again();
+    // How often that was called: what wait_until() goes by.
+    [[nodiscard]] std::uint64_t asked_again() const;
+    // Waits for `until`, or for an ask_again() after the first `seen` of them. False when the
+    // awaiting coroutine was cancelled.
+    [[nodiscard]] boost::asio::awaitable<bool>
+    wait_until(Clock& clock, SystemTime until, std::uint64_t seen);
 
     [[nodiscard]] std::optional<FuelReading> reading(std::string_view provider) const;
     // The reset time while the model, or all the provider has (a gateway without an account), is
@@ -153,6 +165,8 @@ private:
     };
 
     std::map<std::pair<std::string, std::string>, Spent> spent_{}; // {provider, model} →
+    std::uint64_t asked_again_ = 0;
+    std::vector<std::weak_ptr<std::function<void()>>> waiting_{}; // each ends a wait_until()
 };
 
 // --- fetches ------------------------------------------------------------------------------------

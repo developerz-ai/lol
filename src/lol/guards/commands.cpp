@@ -331,6 +331,109 @@ private:
     PublicText out_;
 };
 
+// The PR that a `gh` line merges, by its words behind `gh`: "7", or "" when only the shell or the
+// branch says which. nullopt: it merges none. `input`: the here-document it reads.
+std::optional<std::string_view> merged_by(std::span<const std::string> args,
+                                          std::string_view input) {
+    const auto has = [args](std::string_view word) { return std::ranges::contains(args, word); };
+    const auto digits = [](std::string_view text) {
+        text.remove_prefix(text.starts_with('#') ? 1 : 0);
+        text = text.substr(0, text.find('/'));
+        return text.find_first_not_of("0123456789") == std::string_view::npos ? text
+                                                                              : std::string_view();
+    };
+    static constexpr std::array<std::string_view, 10> kWithValue{"-R",
+                                                                 "--repo",
+                                                                 "-b",
+                                                                 "--body",
+                                                                 "-F",
+                                                                 "--body-file",
+                                                                 "-t",
+                                                                 "--subject",
+                                                                 "-A",
+                                                                 "--match-head-commit"};
+    std::vector<std::string_view> named; // the words that are no option, nor the value of one
+    for (std::size_t i = 0; i < args.size(); ++i) {
+        if (std::ranges::contains(kWithValue, args[i])) {
+            ++i;
+        } else if (!args[i].starts_with('-')) {
+            named.emplace_back(args[i]);
+        }
+    }
+    if (named.size() > 1 && named[0] == "pr" && named[1] == "merge") {
+        if (has("--disable-auto") || has("--help") || has("-h")) { // takes one back, or asks
+            return std::nullopt;
+        }
+        const auto which = named.size() > 2 ? named[2] : std::string_view();
+        const auto url = which.find("/pull/");
+        return digits(url == std::string_view::npos ? which : which.substr(url + 6));
+    }
+    if (named.empty() || named[0] != "api") {
+        return std::nullopt;
+    }
+    static constexpr std::array<std::string_view, 3> kMutations{
+        "mergePullRequest", "enablePullRequestAutoMerge", "enqueuePullRequest"};
+    const auto mutates = [](std::string_view text) {
+        return std::ranges::any_of(kMutations,
+                                   [text](std::string_view name) { return text.contains(name); });
+    };
+    if (mutates(input) || std::ranges::any_of(args, mutates)) {
+        return std::string_view();
+    }
+    // A GET asks whether it is merged.
+    bool puts = has("-XPUT") || has("-X=PUT") || has("--method=PUT");
+    for (std::size_t i = 0; i + 1 < args.size(); ++i) {
+        puts = puts || ((args[i] == "-X" || args[i] == "--method") && args[i + 1] == "PUT");
+    }
+    for (const std::string_view arg : args) {
+        const auto at = arg.find("pulls/");
+        if (puts && at != std::string_view::npos && arg.ends_with("/merge")) {
+            return digits(arg.substr(at + 6));
+        }
+    }
+    return std::nullopt;
+}
+
+// `gh pr merge` merges all the same past a red check, an open thread or changes requested, where no
+// rule of the branch stands against it.
+Redirect use_pr_write(std::string_view pr) {
+    return Redirect{std::format(
+        "not run: merge a PR with pr_write {{action: \"merge\", pr: {0}}}, not in the shell: it "
+        "looks at the checks, the review and the base first, then merges (squash; `method` for "
+        "another way). It takes the PR of the checkout you are in: for another, `cd` there in a "
+        "call of its own. Past a red check or an open thread only the user's own line takes it: "
+        "`merge #{0} although it is red`.",
+        pr.empty() ? "<number>" : pr)};
+}
+
+// A `gh` of command `at` that merges a PR, also one that `xargs` or a shell behind it runs.
+std::optional<Redirect> check_merge(const Parsed& parsed, std::size_t at) {
+    static constexpr std::array<std::string_view, 5> kRunners{
+        "xargs", "parallel", "find", "heavy", "watch"};
+    const auto& w = parsed.commands[at];
+    const auto i = command_index(w);
+    const bool runner = i < w.size() && std::ranges::contains(kRunners, basename(w[i]));
+    const auto* const input = here_document(parsed, at);
+    for (auto k = i; k < (runner ? w.size() : std::min(i + 1, w.size())); ++k) {
+        if (basename(w[k]) == "gh") {
+            if (const auto pr = merged_by(std::span(w).subspan(k + 1),
+                                          input == nullptr ? std::string_view() : input->body)) {
+                return use_pr_write(*pr);
+            }
+        }
+        if (k == i) {
+            continue; // a shell of its own is read as a line (inspect_one)
+        }
+        const auto inner = parse_commands(inner_line(parsed, at, k));
+        for (std::size_t n = 0; n < inner.commands.size(); ++n) {
+            if (auto r = check_merge(inner, n)) {
+                return r;
+            }
+        }
+    }
+    return std::nullopt;
+}
+
 // GitHub text written through a shell: `gh pr create --body "…$(…)…"` expands substitutions and
 // variables inside double quotes, so command output (local paths, env values) lands in a public
 // page. Text the shell leaves alone is read here first, like the text pr_write is given.
@@ -480,6 +583,9 @@ Verdict inspect_one(const Parsed& parsed, const Where& start, Line& whole, int d
             continue;
         }
         if (whole.rules != Rules::places) {
+            if (auto r = check_merge(parsed, at)) {
+                return *r;
+            }
             if (auto r = check_gh(parsed, at, wheres, known)) {
                 return *r;
             }

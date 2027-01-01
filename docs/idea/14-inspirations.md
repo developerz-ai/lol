@@ -51,7 +51,7 @@ Full distillation with file paths and quoted prompts: [../research/coding-agents
 | Hooks, plugins, settings UIs | Claude Code et al. | not building ([00](00-thesis.md)) |
 | A bundled headless browser | various | heavy; a browser MCP (Playwright, browser-use) is one entry in `.mcp.json` away when a site needs JS |
 | A separate orchestrator with Planner → Worker → Reviewer roles and per-PR branches it resets between groups | ai-task-master | lol is one agent that hives on demand; `/planx` + `/feature` cover the split |
-| Bash deny-rules (no `git push --force`, no `gh pr merge` for models) | ai-task-master | yolo; only the hygiene guards ([09](09-hygiene.md)) |
+| Bash deny-rules (no `git push --force`, no `gh pr merge` for models) | ai-task-master | yolo; only the hygiene guards ([09](09-hygiene.md)), which send a merge to the tool that looks at CI first |
 | Hard caps (`--max-prs`, `--max-sessions`, fix-attempt cap) | ai-task-master | no cap unless you pass one; being stuck climbs the escalation ladder ([03](03-agent-loop.md)) instead of hitting a cap |
 
 ## Limits

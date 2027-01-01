@@ -269,9 +269,13 @@ public:
     virtual void
     on_compact(std::string_view /*agent*/, std::int64_t /*before*/, std::int64_t /*after*/) {}
 
-    // Out of fuel: whoever asks this model waits. There is no end event; it is over once that time
-    // has passed or the run ended.
+    // Out of fuel: whoever asks this model waits. It is over once that time has passed, the run
+    // ended, or with on_unpark().
     virtual void on_park(const provider::Park& /*park*/) {}
+
+    // The user wrote, or picked a model: whoever waits for fuel asks again now, and who is refused
+    // once more says it in an on_park() of its own.
+    virtual void on_unpark() {}
 
     // The provider is down and the run waits for it, without an end: once per outage, however many
     // agents wait. `why`: "503", or what the connection said.

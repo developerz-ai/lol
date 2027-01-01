@@ -13,7 +13,7 @@ lol takes its pull requests to the merge by itself. This needs a GitHub remote a
 lol does not wait for a review that has not come. What reviewers wrote by the time it merges is fixed or answered first. A change it judges risky it may give to its own review agent.
 
 ## When it stops
-lol never merges past a red or pending check, an open thread or requested changes. It reports the pull request as blocked when:
+lol never merges past a red or pending check, an open thread or requested changes, also not with `gh` in its shell, unless [you say so](#merge-it-although-it-is-red). It reports the pull request as blocked when:
 
 - a person asked for changes;
 - a required check can't be fixed from the code;
@@ -22,6 +22,16 @@ lol never merges past a red or pending check, an open thread or requested change
 **With admin rights, lol merges past that last kind of rule** (`gh pr merge --admin`, pinned to the head it checked), and the report names the rule it merged past ([decision 007](../decisions/007-admin-merge-opt-in.md)). Where an approval must hold, run lol as a user without admin rights on the repo, or give it a token of one ([lol in CI](ci.md)).
 
 Approve or fix what it names, then type a line such as "go on".
+
+## Merge it although it is red
+Say it in a line of your own, with what stands against the merge:
+
+```
+merge #7 although it is red
+merge #7 although its review is open
+```
+
+lol then merges #7 past that and past nothing else, and the report says what it was. Other words work too ("merge it even though CI is failing", "ignore CI and merge it"). "Merge it" or "merge it anyway" is not enough, as it does not say what about, and text you pipe in does not count. Without a number the line counts for the pull requests of that request. A conflict or a draft stays in the way, and where a rule of the branch requires the check, you need admin rights on the repo.
 
 ## Keep it on a shorter lead
 Say it in the task: "draft PR", "open the PR but don't merge", "no PR". For every task, write the rule into your `CLAUDE.md` or `AGENTS.md`. What must never happen belongs in GitHub's branch protection: a rule in a file is only an instruction to the model.

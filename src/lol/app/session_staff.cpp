@@ -634,6 +634,7 @@ std::expected<void, Error> Session::switch_model(const std::string& ref) {
     }
     staff_board_->main_is(ref);
     install(std::move(*crew), std::move(staff));
+    ask_again_now();
     if (auto open = unfinished()) { // the user's pick also goes for a run that had its own
         open->model.clear();
         set_unfinished(std::move(open));

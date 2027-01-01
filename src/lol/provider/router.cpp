@@ -450,6 +450,7 @@ Router::stream_targets(Request request, EventSink& sink, NewKey new_key, Answers
     std::size_t looked_up = 0;
     bool all_answer = false; // others than this request: they were asked, and it is their last try
     while (true) {
+        const auto asked_again = deps_.gauge.asked_again(); // after it, nobody is passed over
         std::optional<Error> last{};
         std::optional<Error> why{}; // the last of those worth a switch: who is of no use is not
         // The last target that failed for a reason other than fuel, and not for good.
@@ -719,7 +720,7 @@ Router::stream_targets(Request request, EventSink& sink, NewKey new_key, Answers
                  .accounts = deps_.gauge.accounts_of(spent->provider->name(), spent->model),
                  .no_help = std::move(no_help)});
         }
-        if (!co_await sleep_until(deps_.clock, back)) {
+        if (!co_await deps_.gauge.wait_until(deps_.clock, back, asked_again)) {
             co_return std::unexpected(cancelled());
         }
     }

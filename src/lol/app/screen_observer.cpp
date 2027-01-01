@@ -194,11 +194,11 @@ void ScreenObserver::on_mail(std::string_view from, std::string_view to, std::st
 void ScreenObserver::on_park(const provider::Park& park) {
     const std::scoped_lock lock(mutex_);
     const auto now = std::chrono::system_clock::now();
-    say_line(std::format("⏸ {}. Goes on by itself{}",
+    say_line(std::format("⏸ {}. Goes on by itself; a line you type asks again now{}",
                          ui::text::sanitize(out_of_fuel(park, now)),
                          park.until - now < std::chrono::hours{1}
                              ? ""
-                             : "; now with another model: Esc, /model, then type on"));
+                             : ", and for another model: Esc, /model, then type on"));
 }
 
 void ScreenObserver::on_wait(std::string_view provider,

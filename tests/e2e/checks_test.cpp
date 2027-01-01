@@ -70,3 +70,14 @@ TEST_CASE("e2e: committing what a check ran on leaves it as it was", "[e2e]") {
     CHECK_FALSE(row.contains("before the last change"));
     CHECK_FALSE(row.contains("not known"));
 }
+
+TEST_CASE("e2e: a red run of a runner lol does not know is told when its output went elsewhere",
+          "[e2e]") {
+    // `dart test | tail -1`, `robot tests > out.txt; tail -3 out.txt`: nothing in the report.
+    const std::string runner =
+        R"(printf '#!/bin/sh\\necho 1 failed\\nexit 3\\n' > zspec && chmod +x zspec)";
+    CHECK(row_after("unknown", {runner, "./zspec | tail -1"})
+              .contains("./zspec | tail -1 (exit 3), which lol does not know as a check"));
+    CHECK(row_after("unknown", {runner, "./zspec > out.txt; tail -3 out.txt"})
+              .contains("./zspec (exit 3), which lol does not know as a check"));
+}

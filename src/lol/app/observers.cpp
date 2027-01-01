@@ -171,6 +171,12 @@ void Fanout::on_park(const provider::Park& park) {
     }
 }
 
+void Fanout::on_unpark() {
+    for (auto* s : sinks_) {
+        s->on_unpark();
+    }
+}
+
 void Fanout::on_wait(std::string_view provider,
                      std::chrono::system_clock::time_point since,
                      std::string_view why) {
@@ -347,6 +353,11 @@ void Ledger::on_park(const provider::Park& park) {
     if (parked_) {
         parked_(park);
     }
+}
+
+void Ledger::unpark() {
+    const std::scoped_lock lock(mutex_);
+    parked_until_.clear();
 }
 
 // The screen hears of it from the hub, which knows the screen; here it is counted for the run.

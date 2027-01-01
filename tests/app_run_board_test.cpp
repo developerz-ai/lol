@@ -548,6 +548,10 @@ TEST_CASE("app board: parked agents wait until the fuel is back", "[app]") {
     r.board.on_park({.until = std::chrono::system_clock::now() + 1h, .model = "m"});
     CHECK_FALSE(r.board.view({}, std::nullopt).resumes_at.empty());
     CHECK(r.board.rows()[0].state == ui::AgentState::waiting);
+    // The user topped up and wrote: a run at work again said "resumes 16:40" until that time.
+    r.board.on_unpark();
+    CHECK(r.board.view({}, std::nullopt).resumes_at.empty());
+    CHECK(r.board.rows()[0].state == ui::AgentState::working);
 }
 
 TEST_CASE("app board: each agent waits for its own model, and the line for none that nobody asks",

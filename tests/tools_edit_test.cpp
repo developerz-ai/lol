@@ -1898,3 +1898,114 @@ TEST_CASE("edit and write: a name as long as the file system takes", "[tools][ed
     CHECK_FALSE(r.is_error);
     CHECK(slurp(h.dir, name) == "two\n");
 }
+
+// ---- a file that is no UTF-8 -------------------------------------------------------------------
+
+TEST_CASE("edit: text goes into a file that is no UTF-8 in the file's own encoding",
+          "[tools][edit]") {
+    // Failure first: an é went in as UTF-8 beside one of Latin-1, and the file was valid in
+    // neither.
+    struct Row {
+        std::string was;
+        std::string old;
+        std::string with;
+        std::string is; // empty: refused
+    };
+
+    const std::string latin = "caf\xE9 a\nchange me\n\xFC\xDF\n";
+    const std::string pad(6UZ * 1024 * 1024, '.'); // edited through a mapping
+    const bool big = GENERATE(false, true);
+    for (const auto& row : std::vector<Row>{
+             {latin, "change me", "changed \u00e9", "caf\xE9 a\nchanged \xE9\n\xFC\xDF\n"},
+             {latin, "change me", "changed", "caf\xE9 a\nchanged\n\xFC\xDF\n"},
+             {latin, "caf\u00e9 a", "th\u00e9", "th\xE9\nchange me\n\xFC\xDF\n"},
+             {latin, "caf\u00e9 a", "cafe", "cafe\nchange me\n\xFC\xDF\n"},
+             {latin, "change me", "5 \u20ac", ""},
+             {latin, "change me", "\u0436", ""},
+             {latin, "change me", "a\uFFFD", ""}, // as read shows its é
+             // Windows-1252 has these, and the file has one of its own already.
+             {"caf\xE9 \x93x\x94\nchange me\n",
+              "change me",
+              "5 \u20ac \u2013 \u00e9",
+              "caf\xE9 \x93x\x94\n5 \x80 \x96 \xE9\n"},
+             {"\xAB\xA0\xC9t\xE9\xA0\xBB\nchange me\n",
+              "change me",
+              "\u00e9",
+              "\xAB\xA0\xC9t\xE9\xA0\xBB\n\xE9\n"},
+             // Another alphabet, in Windows-1251 and in Shift-JIS: no byte of it says which.
+             {"\xED\xE5\xF2\nchange me\n", "change me", "\u00e9", ""},
+             {"\xEF\xF0\xE8\xE2\xE5\xF2\nchange me\n", "change me", "\u00e9", ""},
+             {"\xEF\xF0\xE8\xE2\xE5\xF2\nchange me\n",
+              "change me",
+              "e",
+              "\xEF\xF0\xE8\xE2\xE5\xF2\ne\n"},
+             {"\x93\xFA\x96\x7B\x8C\xEA\nchange me\n", "change me", "\u00e9", ""},
+             // UTF-8, also with a byte of it broken.
+             {"caf\u00e9\nchange me\n", "change me", "\u20ac", "caf\u00e9\n\u20ac\n"},
+             {"caf\u00e9 \u00fc \xFF\nchange me\n",
+              "change me",
+              "\u00e9",
+              "caf\u00e9 \u00fc \xFF\n\u00e9\n"},
+             {"plain\nchange me\n", "change me", "\u00e9", "plain\n\u00e9\n"},
+         }) {
+        CAPTURE(big, row.old, row.with);
+        const auto tail = big ? pad + "\n" : std::string();
+        for (const bool replaces : {false, true}) {
+            CAPTURE(replaces);
+            ToolHarness h;
+            const auto p = put(h.dir, "a.txt", row.was + tail);
+            auto args = one_edit(p, row.old, row.with);
+            if (replaces) {
+                args.erase("path");
+                args["paths"] = "*.txt";
+            } else if (!big) {
+                read_it(h, p);
+            }
+            const auto r = h.call(lol::tools::edit_tool(), args);
+            INFO(r.content);
+            CHECK(r.is_error == row.is.empty());
+            CHECK((slurp(h.dir, "a.txt") == (row.is.empty() ? row.was : row.is) + tail));
+            if (row.is.empty()) {
+                CHECK(has(r.content, "a.txt"));
+                CHECK(has(r.content, "no UTF-8"));
+            }
+        }
+    }
+}
+
+TEST_CASE("edit: a refusal names the character, and a success the encoding", "[tools][edit]") {
+    ToolHarness h;
+    const auto p = put(h.dir, "a.txt", "caf\xE9\nchange me\n");
+    read_it(h, p);
+    const auto refused = h.call(lol::tools::edit_tool(), one_edit(p, "change me", "5 \u20ac"));
+    CHECK(has(refused.content, "edit 1: new has \u20ac, and "));
+    CHECK(has(refused.content, "is no UTF-8 but Latin-1"));
+    CHECK(has(refused.content, "iconv -f"));
+    const auto shown = h.call(lol::tools::edit_tool(), one_edit(p, "change me", "x\uFFFD"));
+    CHECK(has(shown.content, "stands for a byte of "));
+    CHECK(has(h.call(lol::tools::edit_tool(), one_edit(p, "change me", "\u00e9")).content,
+              "the file is Latin-1, and new went in as that"));
+    const auto regex = h.call(
+        lol::tools::edit_tool(),
+        {{"path", p.string()},
+         {"edits", json::array{{{"old", "(caf.)"}, {"new", "$1 \u00fc"}, {"regex", true}}}}});
+    INFO(regex.content);
+    CHECK_FALSE(regex.is_error);
+    CHECK(slurp(h.dir, "a.txt") == "caf\xE9 \xFC\n\xE9\n"); // the group keeps its own bytes
+}
+
+TEST_CASE("edit: of several files the one that cannot hold the text is left out and named",
+          "[tools][edit]") {
+    ToolHarness h;
+    put(h.dir, "a.txt", "price\n");
+    put(h.dir, "b.txt", "caf\xE9 price\n");
+    const auto r =
+        h.call(lol::tools::edit_tool(),
+               {{"paths", "*.txt"}, {"edits", json::array{{{"old", "price"}, {"new", "\u20ac"}}}}});
+    INFO(r.content);
+    CHECK_FALSE(r.is_error);
+    CHECK(has(r.content, "1 replacements in 1 files"));
+    CHECK(has(r.content, "left out, 1 matches: edit 1: new has \u20ac, and "));
+    CHECK(slurp(h.dir, "a.txt") == "\u20ac\n");
+    CHECK(slurp(h.dir, "b.txt") == "caf\xE9 price\n");
+}

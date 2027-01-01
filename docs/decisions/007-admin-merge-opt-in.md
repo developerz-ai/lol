@@ -23,4 +23,8 @@
 - Why: a dev hands the work over and leaves. Once lol's own gates have passed, a rule only a human can satisfy would end the run with finished work unmerged. A repo that must not be merged that way keeps the user without admin rights, or makes it a required check.
 - So the first consequence above now reads: a repo whose protection needs an approval is merged by an admin user's lol once the gates pass, and reported as such.
 
+**Changed 2027-01-01.** The same bar for the shell, and one way past it.
+- `gh pr merge` in bash merged a PR right after `pr` had said that a check failed, as no rule of the branch stood against it: the promise above was kept by one of two doors. The shell's is closed: the guard names `pr_write merge` ([09](../idea/09-hygiene.md)).
+- A user who wants a red PR merged says so in their own line, `merge #7 although it is red`. lol reads that line, never a model's account of it: an argument such as the `waiver` of the first version is filled in by whoever wants to be done.
+
 2026-12-15

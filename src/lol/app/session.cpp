@@ -748,6 +748,11 @@ std::expected<void, Error> Session::open_tools() {
             [this](std::string branch, std::string head, fs::path cwd) {
                 return only_here(*probe_shell_, std::move(cwd), std::move(branch), std::move(head));
             },
+        .merge_asked =
+            [this](std::int64_t pr) {
+                const std::scoped_lock lock(agent_mutex_);
+                return asked_to_remove_.merge_past(pr);
+            },
         .main_news = [this] { return main_tools_.toolbox->reminders("main"); },
         .blocking = blocking_.get_executor()});
 
@@ -1156,7 +1161,11 @@ std::expected<std::string, std::string> Session::mail(std::string_view to, std::
         const std::scoped_lock lock(agent_mutex_);
         asked_to_remove_.typed(text);
     }
-    return post_->send("user", to, text);
+    auto sent = post_->send("user", to, text);
+    if (sent) {
+        ask_again_now();
+    }
+    return sent;
 }
 
 void Session::pause() {
