@@ -6,28 +6,28 @@
       "name": "web",
       "dependencies": {
         "@solidjs/web": "2.0.6",
-        "@ultimat3/action": "33.4.0",
-        "@ultimat3/auth": "33.4.0",
-        "@ultimat3/cli": "33.4.0",
-        "@ultimat3/core": "33.4.0",
-        "@ultimat3/db": "33.4.0",
-        "@ultimat3/entity": "33.4.0",
-        "@ultimat3/http": "33.4.0",
-        "@ultimat3/i18n": "33.4.0",
-        "@ultimat3/policy": "33.4.0",
-        "@ultimat3/pwa": "33.4.0",
-        "@ultimat3/query": "33.4.0",
-        "@ultimat3/render": "33.4.0",
-        "@ultimat3/schema": "33.4.0",
-        "@ultimat3/storage": "33.4.0",
-        "@ultimat3/ui": "33.4.0",
+        "@ultimat3/action": "33.5.0",
+        "@ultimat3/auth": "33.5.0",
+        "@ultimat3/cli": "33.5.0",
+        "@ultimat3/core": "33.5.0",
+        "@ultimat3/db": "33.5.0",
+        "@ultimat3/entity": "33.5.0",
+        "@ultimat3/http": "33.5.0",
+        "@ultimat3/i18n": "33.5.0",
+        "@ultimat3/policy": "33.5.0",
+        "@ultimat3/pwa": "33.5.0",
+        "@ultimat3/query": "33.5.0",
+        "@ultimat3/render": "33.5.0",
+        "@ultimat3/schema": "33.5.0",
+        "@ultimat3/storage": "33.5.0",
+        "@ultimat3/ui": "33.5.0",
         "solid-js": "2.0.6",
       },
       "devDependencies": {
         "@biomejs/biome": "2.6.11",
         "@electric-sql/pglite": "^0.6.4",
         "@types/bun": "1.5.0",
-        "@ultimat3/testing": "33.4.0",
+        "@ultimat3/testing": "33.5.0",
         "typescript": "^7.0.2",
       },
     },
@@ -59,7 +59,7 @@
       "name": "@web/i18n",
       "version": "0.0.0",
       "dependencies": {
-        "@ultimat3/i18n": "33.4.0",
+        "@ultimat3/i18n": "33.5.0",
       },
     },
     "packages/protocol": {
@@ -70,8 +70,8 @@
       "name": "@web/relay",
       "version": "0.0.0",
       "dependencies": {
-        "@ultimat3/core": "33.4.0",
-        "@ultimat3/schema": "33.4.0",
+        "@ultimat3/core": "33.5.0",
+        "@ultimat3/schema": "33.5.0",
         "@web/protocol": "0.0.0",
         "ssh2": "^2.0.0",
       },
@@ -273,65 +273,65 @@
 
     "@typescript/typescript-win32-x64": ["@typescript/typescript-win32-x64@7.1.2", "", { "os": "win32", "cpu": "x64" }, "sha512-SNVdGaIOq1Ju3DwgbFp6ZgO3mLjR2Glav8VZkTVcfl3yrVVnU5XXKHLHzSNuuQzh/eB72A/+ekqeJ3vr8ofvgQ=="],
 
-    "@ultimat3/action": ["@ultimat3/action@33.4.0", "", { "dependencies": { "@ultimat3/cache": "33.4.0", "@ultimat3/core": "33.4.0", "@ultimat3/db": "33.4.0", "@ultimat3/entity": "33.4.0", "@ultimat3/http": "33.4.0", "@ultimat3/policy": "33.4.0", "@ultimat3/schema": "33.4.0", "@ultimat3/storage": "33.4.0" } }, "sha512-oE5gC4SbmWobyO4bD/b4jcDWr0F5F/H8SoT8WWtCHXWpnhBEuUtefvU2QwiENhYhR7KGjMs6BNvAhstBjRbKGw=="],
+    "@ultimat3/action": ["@ultimat3/action@33.5.0", "", { "dependencies": { "@ultimat3/cache": "33.5.0", "@ultimat3/core": "33.5.0", "@ultimat3/db": "33.5.0", "@ultimat3/entity": "33.5.0", "@ultimat3/http": "33.5.0", "@ultimat3/policy": "33.5.0", "@ultimat3/schema": "33.5.0", "@ultimat3/storage": "33.5.0" } }, "sha512-11NE087adV0KkFenmWGQ33XwaKBFRelxXBNW0SRw09MQO1pNnPBECxEKt3XH64elWQP9TS6A9Hv4D/blYDI1mw=="],
 
-    "@ultimat3/admin": ["@ultimat3/admin@33.4.0", "", { "dependencies": { "@ultimat3/action": "33.4.0", "@ultimat3/ai": "33.4.0", "@ultimat3/cache": "33.4.0", "@ultimat3/core": "33.4.0", "@ultimat3/db": "33.4.0", "@ultimat3/entity": "33.4.0", "@ultimat3/http": "33.4.0", "@ultimat3/i18n": "33.4.0", "@ultimat3/jobs": "33.4.0", "@ultimat3/mcp": "33.4.0", "@ultimat3/money": "33.4.0", "@ultimat3/policy": "33.4.0", "@ultimat3/query": "33.4.0", "@ultimat3/render": "33.4.0", "@ultimat3/schema": "33.4.0", "@ultimat3/ui": "33.4.0" }, "peerDependencies": { "@solidjs/web": "^2.0.5", "solid-js": "^2.0.5" } }, "sha512-K6yOsvy7BNm63dG69BUXSd/CDGC5bDXmU0mO1g0nuGNaa2XJXzdXo7b8TU7JR4ogcSu1OcrcA5z2035j3V5OPA=="],
+    "@ultimat3/admin": ["@ultimat3/admin@33.5.0", "", { "dependencies": { "@ultimat3/action": "33.5.0", "@ultimat3/ai": "33.5.0", "@ultimat3/cache": "33.5.0", "@ultimat3/core": "33.5.0", "@ultimat3/db": "33.5.0", "@ultimat3/entity": "33.5.0", "@ultimat3/http": "33.5.0", "@ultimat3/i18n": "33.5.0", "@ultimat3/jobs": "33.5.0", "@ultimat3/mcp": "33.5.0", "@ultimat3/money": "33.5.0", "@ultimat3/policy": "33.5.0", "@ultimat3/query": "33.5.0", "@ultimat3/render": "33.5.0", "@ultimat3/schema": "33.5.0", "@ultimat3/ui": "33.5.0" }, "peerDependencies": { "@solidjs/web": "^2.0.5", "solid-js": "^2.0.5" } }, "sha512-46Fr6oi5+CGY6bk7VL0fOSACE4accgzeCGbNpGgZPTG796z65z67yiKYyLTMcASV4VFex/phfgl754HRtytUHg=="],
 
-    "@ultimat3/ai": ["@ultimat3/ai@33.4.0", "", { "dependencies": { "@ultimat3/action": "33.4.0", "@ultimat3/cache": "33.4.0", "@ultimat3/core": "33.4.0", "@ultimat3/db": "33.4.0", "@ultimat3/http": "33.4.0", "@ultimat3/jobs": "33.4.0", "@ultimat3/money": "33.4.0", "@ultimat3/schema": "33.4.0", "@ultimat3/time": "33.4.0" } }, "sha512-P22oz4pijj+NRJEutx4QCXLdOkdCBXRQ3rWF81PcyYLWcoPqQDdPjK1gdJyhxgaUpy4F3enuRiLKCWZC7sKt+A=="],
+    "@ultimat3/ai": ["@ultimat3/ai@33.5.0", "", { "dependencies": { "@ultimat3/action": "33.5.0", "@ultimat3/cache": "33.5.0", "@ultimat3/core": "33.5.0", "@ultimat3/db": "33.5.0", "@ultimat3/http": "33.5.0", "@ultimat3/jobs": "33.5.0", "@ultimat3/money": "33.5.0", "@ultimat3/schema": "33.5.0", "@ultimat3/time": "33.5.0" } }, "sha512-WXLTwHL/EDQXXVXILIqJhfsDKgX5hjsFpBf13yTJ2HPFYXaIRwZehkeeoEkwUIoF6XAb8LPX4qQcfNFoMWF5fQ=="],
 
-    "@ultimat3/auth": ["@ultimat3/auth@33.4.0", "", { "dependencies": { "@ultimat3/core": "33.4.0", "@ultimat3/db": "33.4.0", "@ultimat3/schema": "33.4.0" } }, "sha512-2u44niGhiimdP8UJ2iAUTQw/0pM9oAxDHsOukzIjKfSYe96uO78bvh82zPwkW+YwGVEvvU8oTL1p/nG4M3/z7w=="],
+    "@ultimat3/auth": ["@ultimat3/auth@33.5.0", "", { "dependencies": { "@ultimat3/core": "33.5.0", "@ultimat3/db": "33.5.0", "@ultimat3/schema": "33.5.0" } }, "sha512-LEWgPozDWSMd3qHSned/2BA1dPF59oY18LltDpNADAHv/fpxusNpyWjeiYl8TE+VjsoZ41esbb53QVdxdALUaA=="],
 
-    "@ultimat3/cache": ["@ultimat3/cache@33.4.0", "", { "dependencies": { "@ultimat3/core": "33.4.0" } }, "sha512-Mxsq28KxAfZjxK4m7uSGqMNUyHdzyITOZlL800blZmQRl51XR1bktiml2WAm9DMvR2PqZKh3kgEbD3uBra8kfQ=="],
+    "@ultimat3/cache": ["@ultimat3/cache@33.5.0", "", { "dependencies": { "@ultimat3/core": "33.5.0" } }, "sha512-LM4HX5kSNd2YY10Vf/xHMf8lbDmFKywG9xhEZ91Od5JoQ/7+cWuZG8inSqO5DU6dFGKEK7n5ByKf/3nR77N3Eg=="],
 
-    "@ultimat3/cli": ["@ultimat3/cli@33.4.0", "", { "dependencies": { "@babel/core": "^8.1.7", "@solidjs/babel-plugin": "2.0.4", "@ultimat3/action": "33.4.0", "@ultimat3/admin": "33.4.0", "@ultimat3/ai": "33.4.0", "@ultimat3/auth": "33.4.0", "@ultimat3/cache": "33.4.0", "@ultimat3/core": "33.4.0", "@ultimat3/db": "33.4.0", "@ultimat3/entity": "33.4.0", "@ultimat3/flags": "33.4.0", "@ultimat3/http": "33.4.0", "@ultimat3/i18n": "33.4.0", "@ultimat3/jobs": "33.4.0", "@ultimat3/mail": "33.4.0", "@ultimat3/manifest": "33.4.0", "@ultimat3/mcp": "33.4.0", "@ultimat3/money": "33.4.0", "@ultimat3/notify": "33.4.0", "@ultimat3/policy": "33.4.0", "@ultimat3/pwa": "33.4.0", "@ultimat3/query": "33.4.0", "@ultimat3/realtime": "33.4.0", "@ultimat3/render": "33.4.0", "@ultimat3/schema": "33.4.0", "@ultimat3/scraping": "33.4.0", "@ultimat3/seo": "33.4.0", "@ultimat3/storage": "33.4.0", "@ultimat3/testing": "33.4.0", "@ultimat3/time": "33.4.0" }, "bin": { "x": "src/bin.ts" } }, "sha512-hhW1S6e6zNMMGI7CtiNM40ZcdVZzvR/ILxrHtskOEQUy5hfsis1kkMPoYHJBjFU7wT+jbz9zH3VGumV5jZqiIw=="],
+    "@ultimat3/cli": ["@ultimat3/cli@33.5.0", "", { "dependencies": { "@babel/core": "^8.1.7", "@solidjs/babel-plugin": "2.0.4", "@ultimat3/action": "33.5.0", "@ultimat3/admin": "33.5.0", "@ultimat3/ai": "33.5.0", "@ultimat3/auth": "33.5.0", "@ultimat3/cache": "33.5.0", "@ultimat3/core": "33.5.0", "@ultimat3/db": "33.5.0", "@ultimat3/entity": "33.5.0", "@ultimat3/flags": "33.5.0", "@ultimat3/http": "33.5.0", "@ultimat3/i18n": "33.5.0", "@ultimat3/jobs": "33.5.0", "@ultimat3/mail": "33.5.0", "@ultimat3/manifest": "33.5.0", "@ultimat3/mcp": "33.5.0", "@ultimat3/money": "33.5.0", "@ultimat3/notify": "33.5.0", "@ultimat3/policy": "33.5.0", "@ultimat3/pwa": "33.5.0", "@ultimat3/query": "33.5.0", "@ultimat3/realtime": "33.5.0", "@ultimat3/render": "33.5.0", "@ultimat3/schema": "33.5.0", "@ultimat3/scraping": "33.5.0", "@ultimat3/seo": "33.5.0", "@ultimat3/storage": "33.5.0", "@ultimat3/testing": "33.5.0", "@ultimat3/time": "33.5.0" }, "bin": { "x": "src/bin.ts" } }, "sha512-6QKfA3oerC3uRUCFeyNrTbzWCcIVdplCRnbTEUB3vUxxVjHOVB5v3j3Nc9tUuommrdHUUwqwpYLce3ocNgsuxA=="],
 
-    "@ultimat3/core": ["@ultimat3/core@33.4.0", "", { "dependencies": { "@ultimat3/schema": "33.4.0" } }, "sha512-+IUSt5HPNZ7ZPdiLGSOxLNNU3K0tQe5k6wcctuiAKWeFUSJPf7Q+lf5LKm/kkJ6aZQQrb5qEVNS1ehYq5Ylj9g=="],
+    "@ultimat3/core": ["@ultimat3/core@33.5.0", "", { "dependencies": { "@ultimat3/schema": "33.5.0" } }, "sha512-0C5zaco4Dnfz4M8F3Rj4AsOBfhoNXiRpKmQaFCAh4smWtoRDmiNOnbFYjkboVgYtNVOsuT8poqxt1w4K8UMtqQ=="],
 
-    "@ultimat3/db": ["@ultimat3/db@33.4.0", "", { "dependencies": { "@ultimat3/core": "33.4.0" }, "peerDependencies": { "@electric-sql/pglite": ">=0.5.0" }, "optionalPeers": ["@electric-sql/pglite"] }, "sha512-ALLQ1Hu/tIlPbQp0sf9+ecTlt78jmBsbe7nWXLmogplioCbZi0XFPw4EcfvwH2+TaTW6Jgb/T2SZ0PZrQqLfGw=="],
+    "@ultimat3/db": ["@ultimat3/db@33.5.0", "", { "dependencies": { "@ultimat3/core": "33.5.0" }, "peerDependencies": { "@electric-sql/pglite": ">=0.5.0" }, "optionalPeers": ["@electric-sql/pglite"] }, "sha512-Sdg3YwugejIXeTQyN/sSmfiRQrKO0iGxPPdbFUF8yoBk+8hoz3+iYaGimKg0xVkxgLbAr2+ZzN1BsjKSVVDAQA=="],
 
-    "@ultimat3/entity": ["@ultimat3/entity@33.4.0", "", { "dependencies": { "@ultimat3/core": "33.4.0", "@ultimat3/db": "33.4.0", "@ultimat3/money": "33.4.0", "@ultimat3/schema": "33.4.0", "@ultimat3/time": "33.4.0" } }, "sha512-s8Ixk5qx48Qt6Ytrd1re0H3FAiN7mmQM6nfMQo/sLYdQGLBtxPtjJHKeSkCgx0m49szD+zqR65osE+tWdTeFYQ=="],
+    "@ultimat3/entity": ["@ultimat3/entity@33.5.0", "", { "dependencies": { "@ultimat3/core": "33.5.0", "@ultimat3/db": "33.5.0", "@ultimat3/money": "33.5.0", "@ultimat3/schema": "33.5.0", "@ultimat3/time": "33.5.0" } }, "sha512-1DtJS82E11cxw99an52wKGgmfodAhpLblKCmZE9mO0D8qANM6AslzusbrcFiEx6YUEs1F5yfv+lyHC+fYhT/vw=="],
 
-    "@ultimat3/flags": ["@ultimat3/flags@33.4.0", "", { "dependencies": { "@ultimat3/core": "33.4.0" } }, "sha512-zbEupukukdRr4jFLsiryISj9blwsKpVl3PLsV2ybReI99+/WBy+TRLR5D8geLVUAxhRo+sDQcTKtKMS6w7b9WA=="],
+    "@ultimat3/flags": ["@ultimat3/flags@33.5.0", "", { "dependencies": { "@ultimat3/core": "33.5.0" } }, "sha512-Wj/D2wELZWZXK8roj9CcFfRi/hWTY8+dMUuoj0z+LkuqhYn42a0C/7MRFjeNqjcsRbjNHfqQIGZjrFVY7diIBg=="],
 
-    "@ultimat3/http": ["@ultimat3/http@33.4.0", "", { "dependencies": { "@ultimat3/core": "33.4.0", "@ultimat3/db": "33.4.0", "@ultimat3/i18n": "33.4.0", "@ultimat3/schema": "33.4.0", "@ultimat3/time": "33.4.0" } }, "sha512-b59LJrUMPkB1zZ9WolnaZzNwSTkdft19/a0RKd22eukMJkGqxvz3Y1n1VwSaQJ2qd9V1rzg3R3/rBK09Ca4cnA=="],
+    "@ultimat3/http": ["@ultimat3/http@33.5.0", "", { "dependencies": { "@ultimat3/core": "33.5.0", "@ultimat3/db": "33.5.0", "@ultimat3/i18n": "33.5.0", "@ultimat3/schema": "33.5.0", "@ultimat3/time": "33.5.0" } }, "sha512-K+AnH6tbfxHu7GJX3V9c4dCwZmo6FaXv2tL5NEAMBjiyBGonUBWCTrbBLaNqAFVtzrsgR8CPHXfm5M2E3qDgBw=="],
 
-    "@ultimat3/i18n": ["@ultimat3/i18n@33.4.0", "", { "dependencies": { "@ultimat3/core": "33.4.0" } }, "sha512-2L6mtmtRMqPe5SeePMNJgNzpAPWb2WBKQucvtbYQw4RvRWfAC5j8ENBlMAsGTY6dpAOlMUvezFPOYA3DllbhVg=="],
+    "@ultimat3/i18n": ["@ultimat3/i18n@33.5.0", "", { "dependencies": { "@ultimat3/core": "33.5.0" } }, "sha512-zc4Uv4pXkhQVicTgt7Af4WjLNiAZYcsph9iyMpDHarBb1jlrcjSpsR9SCDNORoY98ywzWmmgGlMXiEGtJj62bg=="],
 
-    "@ultimat3/jobs": ["@ultimat3/jobs@33.4.0", "", { "dependencies": { "@ultimat3/core": "33.4.0", "@ultimat3/db": "33.4.0", "@ultimat3/entity": "33.4.0", "@ultimat3/http": "33.4.0", "@ultimat3/schema": "33.4.0", "@ultimat3/time": "33.4.0" } }, "sha512-kx3mFpe1FbNPOUjat8FO8+aVxxre0P/mQtdxypWJmce4NxRIchw2QPMKlnNfRTixEQ7Kv/c5yD2X+7NZXGk6qQ=="],
+    "@ultimat3/jobs": ["@ultimat3/jobs@33.5.0", "", { "dependencies": { "@ultimat3/core": "33.5.0", "@ultimat3/db": "33.5.0", "@ultimat3/entity": "33.5.0", "@ultimat3/http": "33.5.0", "@ultimat3/schema": "33.5.0", "@ultimat3/time": "33.5.0" } }, "sha512-mTAvGe9uVL9g54LQ8c17p7huymXC0zPgWnherVGlSOBEvHNKTrPAhNRfnt2GcdozDajn6qtd0lIUinjzfo55AA=="],
 
-    "@ultimat3/mail": ["@ultimat3/mail@33.4.0", "", { "dependencies": { "@ultimat3/core": "33.4.0", "@ultimat3/i18n": "33.4.0", "@ultimat3/jobs": "33.4.0", "@ultimat3/schema": "33.4.0", "@ultimat3/storage": "33.4.0", "@ultimat3/time": "33.4.0" } }, "sha512-O9DhguMrCr/eL5joJTkzhPwwNTfgTh0vTWflu9+T0ml2+RMuZXXJllz/Zlg4yu+M7BIHx3Lio9/0nL61lt01JQ=="],
+    "@ultimat3/mail": ["@ultimat3/mail@33.5.0", "", { "dependencies": { "@ultimat3/core": "33.5.0", "@ultimat3/i18n": "33.5.0", "@ultimat3/jobs": "33.5.0", "@ultimat3/schema": "33.5.0", "@ultimat3/storage": "33.5.0", "@ultimat3/time": "33.5.0" } }, "sha512-IrBs/AippDYzds/woho3sYbLzc+cY0d4sdtDk2+T6CoaUsKFXoRqgr1j5AOBv8xFHmkGoBvlpk0Hn50ym8aKdQ=="],
 
-    "@ultimat3/manifest": ["@ultimat3/manifest@33.4.0", "", { "dependencies": { "@ultimat3/action": "33.4.0", "@ultimat3/core": "33.4.0", "@ultimat3/entity": "33.4.0", "@ultimat3/jobs": "33.4.0", "@ultimat3/query": "33.4.0", "@ultimat3/realtime": "33.4.0", "@ultimat3/schema": "33.4.0" } }, "sha512-vaRnYsC3AZi3ILN9AG6DKEWQ3ARAqkmsiG8AJ5GzNSm/paWNV3iPdGCJo6gl7bCnCzuMgvq4WrEBciNVw0zhEw=="],
+    "@ultimat3/manifest": ["@ultimat3/manifest@33.5.0", "", { "dependencies": { "@ultimat3/action": "33.5.0", "@ultimat3/core": "33.5.0", "@ultimat3/entity": "33.5.0", "@ultimat3/jobs": "33.5.0", "@ultimat3/query": "33.5.0", "@ultimat3/realtime": "33.5.0", "@ultimat3/schema": "33.5.0" } }, "sha512-1EzUlgLs1OOaB9Fhcw0DOMXjKGKQ2BxvEeZX/c2FzLXxrgwAj7+6Hqdv8/8Sf5JMqIdeRsgTrOQ4wA7Eu7fYYw=="],
 
-    "@ultimat3/mcp": ["@ultimat3/mcp@33.4.0", "", { "dependencies": { "@ultimat3/action": "33.4.0", "@ultimat3/auth": "33.4.0", "@ultimat3/core": "33.4.0", "@ultimat3/db": "33.4.0", "@ultimat3/entity": "33.4.0", "@ultimat3/http": "33.4.0", "@ultimat3/jobs": "33.4.0", "@ultimat3/policy": "33.4.0", "@ultimat3/query": "33.4.0", "@ultimat3/schema": "33.4.0" } }, "sha512-6sTWPWUHn8XtL4owbG6EdJNZ+jfFWblb3NWw4FfzAIy5cg5EFPPnIpyiuTPeUkGZxgoe5LuKdew5D19ZkwRi+Q=="],
+    "@ultimat3/mcp": ["@ultimat3/mcp@33.5.0", "", { "dependencies": { "@ultimat3/action": "33.5.0", "@ultimat3/auth": "33.5.0", "@ultimat3/core": "33.5.0", "@ultimat3/db": "33.5.0", "@ultimat3/entity": "33.5.0", "@ultimat3/http": "33.5.0", "@ultimat3/jobs": "33.5.0", "@ultimat3/policy": "33.5.0", "@ultimat3/query": "33.5.0", "@ultimat3/schema": "33.5.0" } }, "sha512-xCAyZHfZjbiFf6/xfvnVT1VQXU0Xxh0fMmhlA93rBWxObcxXEFDQvleDofyNuTtjJrU2muYylOD41UTpjAqdLA=="],
 
-    "@ultimat3/money": ["@ultimat3/money@33.4.0", "", { "dependencies": { "@ultimat3/core": "33.4.0", "@ultimat3/schema": "33.4.0" } }, "sha512-1l2l6el3IqTu2lc3eHjtRnsGERYGmZgI8ojfgWBkpqMw3WcGPrKrPQ8K1kiJfqlqw6p/QPvWoUU3IlQhjU96+g=="],
+    "@ultimat3/money": ["@ultimat3/money@33.5.0", "", { "dependencies": { "@ultimat3/core": "33.5.0", "@ultimat3/schema": "33.5.0" } }, "sha512-CZ7Ew7ST5iL0GJd6LlybwTwepxz7jgAV5OVAqYj3/c9MrqXd+tfRaA+/pFwNnB+jzO6nAgXhxGLd8KIdWX2Hwg=="],
 
-    "@ultimat3/notify": ["@ultimat3/notify@33.4.0", "", { "dependencies": { "@ultimat3/action": "33.4.0", "@ultimat3/core": "33.4.0", "@ultimat3/i18n": "33.4.0", "@ultimat3/jobs": "33.4.0", "@ultimat3/policy": "33.4.0", "@ultimat3/schema": "33.4.0", "@ultimat3/time": "33.4.0" } }, "sha512-QWtrw3ztHLeMjEVOtHCzyeYp5nWvxTi7+UOTbzp8+aoEGLmJCWvUFBfH8Ye/zhGY1XbNRYeJz6S5FXVaQsYM6w=="],
+    "@ultimat3/notify": ["@ultimat3/notify@33.5.0", "", { "dependencies": { "@ultimat3/action": "33.5.0", "@ultimat3/core": "33.5.0", "@ultimat3/i18n": "33.5.0", "@ultimat3/jobs": "33.5.0", "@ultimat3/policy": "33.5.0", "@ultimat3/schema": "33.5.0", "@ultimat3/time": "33.5.0" } }, "sha512-0Ajj32wHXp7DPYRu3teMNzCGiHLB41gYVqkGaRd2qxdl8toSowM5VCpXj4xof4u8GJZ2xdjqGqEBdjlSv+d0LQ=="],
 
-    "@ultimat3/policy": ["@ultimat3/policy@33.4.0", "", { "dependencies": { "@ultimat3/core": "33.4.0" } }, "sha512-v6eIsj7rmudpmk29ZPtdzDQTFOZ4O+PyLE5DwduFHik8VIic5FQwnb5//0xlxNkTGBEX57aoQStDtLaf45I2UA=="],
+    "@ultimat3/policy": ["@ultimat3/policy@33.5.0", "", { "dependencies": { "@ultimat3/core": "33.5.0" } }, "sha512-aZkT1kVlmdHMIxkjRw1uM4XZEUMbhuLQtxdAKiu+r2DmcSIYyyyZNAVe2eVz7HeBcrAgFv5Co2Y4/n+EJm1tSA=="],
 
-    "@ultimat3/pwa": ["@ultimat3/pwa@33.4.0", "", { "dependencies": { "@ultimat3/action": "33.4.0", "@ultimat3/auth": "33.4.0", "@ultimat3/core": "33.4.0", "@ultimat3/i18n": "33.4.0", "@ultimat3/policy": "33.4.0", "@ultimat3/schema": "33.4.0" } }, "sha512-mDZI5yX1DGfaC2Zyytsz0GwbS5hiYo/9TXopp8iLNu9RFU/YCZPzwGcm29ruKb9d4AREAN8fxmLAJkiHTe/k1g=="],
+    "@ultimat3/pwa": ["@ultimat3/pwa@33.5.0", "", { "dependencies": { "@ultimat3/action": "33.5.0", "@ultimat3/auth": "33.5.0", "@ultimat3/core": "33.5.0", "@ultimat3/i18n": "33.5.0", "@ultimat3/policy": "33.5.0", "@ultimat3/schema": "33.5.0" } }, "sha512-LZj8nGir7uA4kkN9nZAqAk9/7s0tUs+z4xwQnyWzQQPhaCJMn3QCeibhgiGsF/mb9Qkq9exqwWT+xKrYLVwQdQ=="],
 
-    "@ultimat3/query": ["@ultimat3/query@33.4.0", "", { "dependencies": { "@ultimat3/cache": "33.4.0", "@ultimat3/core": "33.4.0", "@ultimat3/db": "33.4.0", "@ultimat3/entity": "33.4.0", "@ultimat3/http": "33.4.0", "@ultimat3/policy": "33.4.0", "@ultimat3/schema": "33.4.0" } }, "sha512-480wrfHctMvdqplVsNFe5HZRVi0NYbPSss7fyCXS8JKjt/ExzNX3RsZsba50SEJfE/0pjBCg5uaiYSFJ6B5Stw=="],
+    "@ultimat3/query": ["@ultimat3/query@33.5.0", "", { "dependencies": { "@ultimat3/cache": "33.5.0", "@ultimat3/core": "33.5.0", "@ultimat3/db": "33.5.0", "@ultimat3/entity": "33.5.0", "@ultimat3/http": "33.5.0", "@ultimat3/policy": "33.5.0", "@ultimat3/schema": "33.5.0" } }, "sha512-jkfQNWi8D3ueQksWRS122/eE2H9IuLVOVDrARqhrwbGzSuY68D8ILONeT9x5hh/0ryuAkoUzHHdjU6aho+d52A=="],
 
-    "@ultimat3/realtime": ["@ultimat3/realtime@33.4.0", "", { "dependencies": { "@ultimat3/core": "33.4.0", "@ultimat3/entity": "33.4.0", "@ultimat3/policy": "33.4.0", "@ultimat3/query": "33.4.0", "nats": "2.29.3" } }, "sha512-fml3hwWIRu0MGyJXz69//8iVOvcLMi8P43C9KAH7xKIuVKKzTwus7KYZhB23b8tiaU3VquKR8Lzub1hKPT/HHQ=="],
+    "@ultimat3/realtime": ["@ultimat3/realtime@33.5.0", "", { "dependencies": { "@ultimat3/core": "33.5.0", "@ultimat3/entity": "33.5.0", "@ultimat3/policy": "33.5.0", "@ultimat3/query": "33.5.0", "nats": "2.29.3" } }, "sha512-iiwu4n3p3K31Rg7WneSGQuAa/RMWKZ0SYR+EsPTYv55K59f12Shn/1efPPQjOaEIX0H7geecnkN52OvY1p/A8A=="],
 
-    "@ultimat3/render": ["@ultimat3/render@33.4.0", "", { "dependencies": { "@ultimat3/cache": "33.4.0", "@ultimat3/core": "33.4.0", "@ultimat3/http": "33.4.0", "@ultimat3/i18n": "33.4.0", "@ultimat3/schema": "33.4.0", "@ultimat3/seo": "33.4.0", "sass": "1.109.0" } }, "sha512-czEOsHPTgQ6IROndoBKJxH/nYy8MBPY7GUvhvqvPbWX+HLxNxbpfJRG2zZjEtnctVdxPPh/YHazSWt2L/P1PyQ=="],
+    "@ultimat3/render": ["@ultimat3/render@33.5.0", "", { "dependencies": { "@ultimat3/cache": "33.5.0", "@ultimat3/core": "33.5.0", "@ultimat3/http": "33.5.0", "@ultimat3/i18n": "33.5.0", "@ultimat3/schema": "33.5.0", "@ultimat3/seo": "33.5.0", "sass": "1.109.0" } }, "sha512-o5uogFTycGz4RVzDWv+M7DX0+3nq80GYpZF2UMt1bPCQk1BpgA80ImPc8k8CcJxA8JQm2lUIl+8rjMoc59x51g=="],
 
-    "@ultimat3/schema": ["@ultimat3/schema@33.4.0", "", {}, "sha512-z2yncKzCQ4+XVSDyhFV+KbMhGpGfv+9EdG+zwLcy2qeoWp9fo3uLQRm0Nfx9t3jkOGU9G5KKynWCxVRqIm/EzQ=="],
+    "@ultimat3/schema": ["@ultimat3/schema@33.5.0", "", {}, "sha512-ED+Ut8IPxVkPiwol2eawj0F4s9tsVEoEdcGkgrgTYro0Y4//GNB7AQ6S7XqzXGrEwNaTfbotdWDEhkB7UjDNEw=="],
 
-    "@ultimat3/scraping": ["@ultimat3/scraping@33.4.0", "", { "dependencies": { "@ultimat3/action": "33.4.0", "@ultimat3/core": "33.4.0", "@ultimat3/jobs": "33.4.0", "@ultimat3/schema": "33.4.0", "@ultimat3/storage": "33.4.0", "@ultimat3/time": "33.4.0" } }, "sha512-KBiwsDcl3VIanB1mkd3RT0IkEuBwD8SzMj6G+oBsPuJGzF/nBr0NLCw9rTaew83yQHrWnAwYxHrS5ktagv7Srw=="],
+    "@ultimat3/scraping": ["@ultimat3/scraping@33.5.0", "", { "dependencies": { "@ultimat3/action": "33.5.0", "@ultimat3/core": "33.5.0", "@ultimat3/jobs": "33.5.0", "@ultimat3/schema": "33.5.0", "@ultimat3/storage": "33.5.0", "@ultimat3/time": "33.5.0" } }, "sha512-GtkSGQ6+GBHOTBt9HLnGsoBWLBwD2IYH7FsNWMX8F2vEseA8GTzMOmoNOop90Qes5TJ4w+wvdcQM+0Bwtq/Qsg=="],
 
-    "@ultimat3/seo": ["@ultimat3/seo@33.4.0", "", { "dependencies": { "@ultimat3/core": "33.4.0", "@ultimat3/schema": "33.4.0" } }, "sha512-/wJtahsl5hvvQ3AQzRlQ7TGQ2UgIYNp/5VhFiIoCnlC3DjhHuuJrVtNJCfymRSpkxh8uGkFtdM6nM3sGboKLCg=="],
+    "@ultimat3/seo": ["@ultimat3/seo@33.5.0", "", { "dependencies": { "@ultimat3/core": "33.5.0", "@ultimat3/schema": "33.5.0" } }, "sha512-xPdth6iA9Ai3bRkf8isyoHUtj57eDjN0Pdz9brbAaLPZHf5CMyI/chZjktVw1HYNwpF6ybRPMmtKawvnbb4gvA=="],
 
-    "@ultimat3/storage": ["@ultimat3/storage@33.4.0", "", { "dependencies": { "@ultimat3/core": "33.4.0" } }, "sha512-uPVTO5Bdb3DUoM5DAWKjx34AAePIQhJ0WylHSihg5Sy6VWUJUVPVweBB5AWWA/8uGW6jPD1k3E9t7FQq3Nrzjg=="],
+    "@ultimat3/storage": ["@ultimat3/storage@33.5.0", "", { "dependencies": { "@ultimat3/core": "33.5.0" } }, "sha512-5m7UwTaC/iv5axk0GCbZly4fWj+i0BKgY5+rD4QmaTiXsLVDwRozyoqgYdZCQMvFCH7gk/vZ4LrbK/ZCsdhUgw=="],
 
-    "@ultimat3/testing": ["@ultimat3/testing@33.4.0", "", { "dependencies": { "@ultimat3/action": "33.4.0", "@ultimat3/ai": "33.4.0", "@ultimat3/auth": "33.4.0", "@ultimat3/cache": "33.4.0", "@ultimat3/core": "33.4.0", "@ultimat3/db": "33.4.0", "@ultimat3/entity": "33.4.0", "@ultimat3/http": "33.4.0", "@ultimat3/i18n": "33.4.0", "@ultimat3/jobs": "33.4.0", "@ultimat3/mail": "33.4.0", "@ultimat3/notify": "33.4.0", "@ultimat3/policy": "33.4.0", "@ultimat3/pwa": "33.4.0", "@ultimat3/query": "33.4.0", "@ultimat3/realtime": "33.4.0", "@ultimat3/render": "33.4.0", "@ultimat3/schema": "33.4.0", "@ultimat3/scraping": "33.4.0", "@ultimat3/seo": "33.4.0", "@ultimat3/time": "33.4.0" }, "peerDependencies": { "@solidjs/web": "^2.0.5", "solid-js": "^2.0.5" } }, "sha512-wq86h0SOweITOyvqalDwHcBE/NHBhDiVYI+N5T5V/KSfCiuRPmOBnP/649sGJG6YYhid983EFJ8lTUf86okuyA=="],
+    "@ultimat3/testing": ["@ultimat3/testing@33.5.0", "", { "dependencies": { "@ultimat3/action": "33.5.0", "@ultimat3/ai": "33.5.0", "@ultimat3/auth": "33.5.0", "@ultimat3/cache": "33.5.0", "@ultimat3/core": "33.5.0", "@ultimat3/db": "33.5.0", "@ultimat3/entity": "33.5.0", "@ultimat3/http": "33.5.0", "@ultimat3/i18n": "33.5.0", "@ultimat3/jobs": "33.5.0", "@ultimat3/mail": "33.5.0", "@ultimat3/notify": "33.5.0", "@ultimat3/policy": "33.5.0", "@ultimat3/pwa": "33.5.0", "@ultimat3/query": "33.5.0", "@ultimat3/realtime": "33.5.0", "@ultimat3/render": "33.5.0", "@ultimat3/schema": "33.5.0", "@ultimat3/scraping": "33.5.0", "@ultimat3/seo": "33.5.0", "@ultimat3/time": "33.5.0" }, "peerDependencies": { "@solidjs/web": "^2.0.5", "solid-js": "^2.0.5" } }, "sha512-hvtvmbDo5BIqiijoB6LvQ27z2A01YnC2bBiUMIR51RDtnAqZnJUnIYGeZzpVpqCF1qdEtMh9a531wnizv2q3AQ=="],
 
-    "@ultimat3/time": ["@ultimat3/time@33.4.0", "", { "dependencies": { "@ultimat3/core": "33.4.0", "@ultimat3/schema": "33.4.0" } }, "sha512-IpF+pvVuY0ksl6qLt1bYrc/bHEHvdKpagJFBqB2Qu4Icg0A7jWAmcbBARK6At/z4LrubuA2k0Tj47rfWoDC+lw=="],
+    "@ultimat3/time": ["@ultimat3/time@33.5.0", "", { "dependencies": { "@ultimat3/core": "33.5.0", "@ultimat3/schema": "33.5.0" } }, "sha512-/x8zqueGfwWWqU3mr0sD/QAUMUWlver8flNxgRMuAasq0Z484KGWeDjZXfcEt5rDWO7e9j49nbiwxsmTonNWzA=="],
 
-    "@ultimat3/ui": ["@ultimat3/ui@33.4.0", "", { "dependencies": { "@ultimat3/core": "33.4.0", "@ultimat3/i18n": "33.4.0", "@ultimat3/money": "33.4.0", "@ultimat3/schema": "33.4.0", "@ultimat3/time": "33.4.0" }, "peerDependencies": { "@solidjs/web": "^2.0.5", "solid-js": "^2.0.5" } }, "sha512-0h4TKs8YDIq5Zz+zURjU8igX5QmbYeFAWM6qI5bBOUE5IwAvTcBuwqaVkVcGyelUx3GlHfbnZf8lI0kfHhiGkw=="],
+    "@ultimat3/ui": ["@ultimat3/ui@33.5.0", "", { "dependencies": { "@ultimat3/core": "33.5.0", "@ultimat3/i18n": "33.5.0", "@ultimat3/money": "33.5.0", "@ultimat3/schema": "33.5.0", "@ultimat3/time": "33.5.0" }, "peerDependencies": { "@solidjs/web": "^2.0.5", "solid-js": "^2.0.5" } }, "sha512-+bpD49chSj7aXOYi2dYHZDIh+W8QxoRHUj92lNSEwlJHg58iYjW2y1HfmXxgkX/M/rb29Klh0NaG/NEdN6KpJg=="],
 
     "@web/db": ["@web/db@workspace:packages/db"],
 
