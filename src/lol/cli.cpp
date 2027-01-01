@@ -280,11 +280,17 @@ std::expected<Command, ParseError> parse_subcommand(const Subcommand& sub,
             return Models{};
         }
         if (rest.size() == 1) { // `-work` is a profile name TOML allows too
+            if (rest.front().starts_with("--")) {
+                return usage_error(sub, std::format("has no flag {}", rest.front()));
+            }
             return Models{.profile = std::string{rest.front()}};
         }
         return usage_error(sub, "takes at most one profile name");
     }
     if (sub.name == "use") {
+        if (!rest.empty() && rest.front().starts_with("--")) {
+            return usage_error(sub, std::format("has no flag {}", rest.front()));
+        }
         return Use{.profile = std::string{rest.empty() ? std::string_view{} : rest.front()}};
     }
     if (sub.name == "connect") {
@@ -304,32 +310,28 @@ std::expected<Command, ParseError> parse_subcommand(const Subcommand& sub,
     return Init{.url = std::string{rest.empty() ? std::string_view{} : rest.front()}};
 }
 
-} // namespace
-
-std::expected<Command, ParseError> parse(std::span<const std::string_view> args) {
-    if (!args.empty()) {
-        // `lol use tabs in the Makefile` is the prompt it was before there was a `use`, and
-        // `lol connect the form to the API` the one it was before `connect`.
-        const bool prompt = (args.front() == "use" && args.size() > 2) ||
-                            (args.front() == "connect" && args.size() > 2 && !is_address(args[1]));
-        if (const auto* sub = subcommand(args.front()); sub != nullptr && !prompt) {
-            return parse_subcommand(*sub, args.subspan(1));
-        }
+// The one word of a command line, `modles` or `help`, is a command that lol does not have, not a
+// goal: sent to a model it would be a paid run. A second word makes it a prompt, and `/init` is the
+// REPL's. `flags`: some stand before it or behind it, where `models` is no command either.
+std::optional<ParseError> no_command(std::string_view word, bool flags) {
+    const auto command = word.empty() || !is_word(word) ? "" : meant(word, kCommands);
+    if (command.empty()) {
+        return std::nullopt;
     }
-    // Alone on the line, `modles` or `help` is a command that lol does not have, not a goal: sent
-    // to a model it would be a paid run. Any flag or second word makes it a prompt, and `/init` is
-    // the REPL's.
-    if (args.size() == 1 && is_word(args.front())) {
-        if (const auto command = meant(args.front(), kCommands); !command.empty()) {
-            return std::unexpected(
-                ParseError{std::format("no command {0}: did you mean {1}?\n"
-                                       "fix: {1}, or, when it is your prompt: lol -- {0}",
-                                       args.front(),
-                                       command)});
-        }
-    }
+    return ParseError{
+        flags ? std::format("{0} beside a flag is no command: did you mean {1}?\n"
+                            "fix: {1}, or, when it is your prompt, -- before it: -- {0}",
+                            word,
+                            command)
+              : std::format("no command {0}: did you mean {1}?\n"
+                            "fix: {1}, or, when it is your prompt: lol -- {0}",
+                            word,
+                            command)};
+}
 
+std::expected<Command, ParseError> parse_run(std::span<const std::string_view> args) {
     Run run;
+    bool words_only = false; // after a `--`
     for (std::size_t i = 0; i < args.size(); ++i) {
         // Not a structured binding: the lambda below captures both.
         const auto split = split_value(args[i]);
@@ -425,6 +427,7 @@ std::expected<Command, ParseError> parse(std::span<const std::string_view> args)
                 (arg == "--width" ? run.width : run.max_turns) = *n;
             }
         } else if (arg == "--") {
+            words_only = true;
             for (++i; i < args.size(); ++i) {
                 append_word(run.prompt, args[i]);
             }
@@ -437,8 +440,33 @@ std::expected<Command, ParseError> parse(std::span<const std::string_view> args)
     if (run.json && !run.headless) {
         return std::unexpected(ParseError{"--json needs -p"});
     }
+    // A script's prompt is never guessed at, and in a session taken up again a word is an answer.
+    if (!run.headless && !words_only && run.resume.empty()) {
+        if (auto wrong = no_command(run.prompt, args.size() > 1)) {
+            return std::unexpected(std::move(*wrong));
+        }
+    }
     run.prompt = valid_text(run.prompt, run.notice);
     return run;
+}
+
+} // namespace
+
+std::expected<Command, ParseError> parse(std::span<const std::string_view> args) {
+    if (!args.empty()) {
+        // `lol use tabs in the Makefile` is the prompt it was before there was a `use`, and
+        // `lol connect the form to the API` the one it was before `connect`.
+        const bool prompt = (args.front() == "use" && args.size() > 2) ||
+                            (args.front() == "connect" && args.size() > 2 && !is_address(args[1]));
+        if (const auto* sub = subcommand(args.front()); sub != nullptr && !prompt) {
+            return parse_subcommand(*sub, args.subspan(1));
+        }
+    }
+    return parse_run(args).transform_error([&args](ParseError wrong) {
+        const auto words = std::ranges::find(args, "--"); // what follows is the prompt's
+        wrong.json = std::find(args.begin(), words, "--json") != words;
+        return wrong;
+    });
 }
 
 std::string next_command(const Run& run, bool answers, std::int64_t session) {

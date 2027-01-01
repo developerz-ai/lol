@@ -85,6 +85,21 @@ TEST_CASE("e2e: the picks: after a goal typed at the prompt, the next line is an
     CHECK(repl.quit());
 }
 
+TEST_CASE("e2e: the picks: a slider that would hide them does not open, and says so", "[e2e]") {
+    const auto model = asks(kTwo);
+    Repl repl{model};
+    repl.start();
+    repl.type("/goal a bigger goal");
+    REQUIRE(repl.shows("2 picks"));
+    repl.type("/effort");
+    CHECK(repl.shows("answer the question first, or type the value with the command"));
+    repl.type("/effort high"); // which needs no slider
+    CHECK(repl.shows("thinking: high until you leave lol"));
+    repl.press("\r");
+    REQUIRE(repl.done());
+    CHECK(repl.quit());
+}
+
 TEST_CASE("e2e: the picks: nobody answers, and the run goes on with the defaults", "[e2e]") {
     const auto model = asks(kTwo);
     Repl repl{model};

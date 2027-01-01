@@ -79,6 +79,19 @@ TEST_CASE("e2e: without a key lol names the variables and lol init", "[e2e]") {
     CHECK(ran.err.contains("or run: lol init"));
 }
 
+TEST_CASE("e2e: a --json run with a flag lol does not have ends on its done event", "[e2e]") {
+    FirstHour first{answers().responder()};
+    const auto ran = first.run({"-p", "--json", "--nope", "hello"});
+    INFO(show(ran));
+    CHECK(ran.exit.code == 2);
+    CHECK(ran.out.starts_with(R"({"t":"done","exit":2,"report":"unknown flag --nope)"));
+    CHECK(ran.err.starts_with("lol: unknown flag --nope (lol -h)\n"));
+    const auto plain = first.run({"-p", "--nope", "hello"});
+    INFO(show(plain));
+    CHECK(plain.exit.code == 2);
+    CHECK(plain.out.empty());
+}
+
 TEST_CASE("e2e: lol init without a terminal does not send the user back to lol init", "[e2e]") {
     FirstHour first{answers().responder()};
     first.world.set("ANTHROPIC_API_KEY=");

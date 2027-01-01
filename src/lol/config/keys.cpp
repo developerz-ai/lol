@@ -166,8 +166,9 @@ std::expected<std::string, Error> run_shell(std::string_view command,
             return stopped();
         }
         if (std::chrono::steady_clock::now() >= deadline) {
-            return std::unexpected(
-                command_error(std::format("did not finish within {} ms", timeout.count())));
+            auto late = command_error(std::format("did not finish within {} ms", timeout.count()));
+            late.code = Code::timed_out;
+            return std::unexpected(std::move(late));
         }
         std::array<pollfd, 2> fds{pollfd{.fd = read_end.get(), .events = POLLIN, .revents = 0},
                                   pollfd{.fd = exited.get(), .events = POLLIN, .revents = 0}};
@@ -251,8 +252,12 @@ shell_runner(proc::GroupWatch watch, std::chrono::milliseconds timeout, std::sto
     };
 }
 
-KeyResolver::KeyResolver(EnvLookup env, CommandRunner run)
-    : env_{std::move(env)}, run_{std::move(run)} {
+KeyResolver::KeyResolver(EnvLookup env, CommandRunner run, std::chrono::milliseconds rest)
+    : env_{std::move(env)}, run_{std::move(run)}, rest_{rest} {
+}
+
+bool KeyResolver::rests(const Command& command) const {
+    return command.late && std::chrono::steady_clock::now() - command.late_at < rest_;
 }
 
 std::expected<std::string, Error> KeyResolver::resolve(std::string_view spec) {
@@ -288,7 +293,8 @@ bool KeyResolver::runs_command(std::string_view spec, std::string_view refused) 
     }
     const std::scoped_lock lock{mutex_};
     const auto it = commands_.find(trim(spec.substr(1)));
-    return it == commands_.end() || !it->second->value || *it->second->value == refused;
+    return it == commands_.end() ||
+           ((!it->second->value || *it->second->value == refused) && !rests(*it->second));
 }
 
 std::expected<std::string, Error> KeyResolver::run_once(const std::string& command,
@@ -314,11 +320,19 @@ std::expected<std::string, Error> KeyResolver::run_once(const std::string& comma
         if (entry->value && (*entry->value != refused || entry->runs != runs)) {
             return *entry->value;
         }
+        if (rests(*entry)) {
+            return std::unexpected(*entry->late);
+        }
     }
     auto output = run_(command);
     const std::scoped_lock lock{mutex_};
     ++entry->runs; // now, not before: who came while it ran takes this answer
+    entry->late.reset();
     if (!output) {
+        if (output.error().code == Code::timed_out) {
+            entry->late = output.error();
+            entry->late_at = std::chrono::steady_clock::now();
+        }
         return std::unexpected(std::move(output.error()));
     }
     auto value = trim(*output);

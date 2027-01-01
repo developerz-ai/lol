@@ -9,6 +9,7 @@
 #include "lol/app/new_release.hpp"
 #include "lol/app/plan_status.hpp"
 #include "lol/app/redact.hpp"
+#include "lol/app/thread.hpp"
 #include "lol/app/unfinished.hpp"
 #include "lol/app/work_elsewhere.hpp"
 #include "lol/store/paths.hpp"
@@ -263,6 +264,13 @@ void ReplDesk::begin(const std::string& prompt) {
         say("going on with: " + brief(unfinished->goal));
         const std::scoped_lock lock(mutex_);
         start_locked(Job{.kind = Job::Kind::go_on});
+    } else if (const auto last = session_.last_report()) {
+        out_.end_run(clean(last->report));
+        std::vector<std::string> rows;
+        for (const auto& row : last->rows) { // made for the window of that time
+            std::ranges::move(ui::text::wrap_line(row, width(), 2), std::back_inserter(rows));
+        }
+        out_.show_all(rows);
     }
 }
 
@@ -338,7 +346,7 @@ void ReplDesk::decided(const std::vector<agent::Decision>& decisions) {
     std::vector<std::string> lines;
     for (const auto& d : decisions) {
         lines.push_back(brief(agent::decision_line(d)));
-        out_.show_all({"decided: " + lines.back()});
+        out_.show("decided: " + lines.back());
     }
     if (link_ != nullptr) {
         link_->answered(decisions);
@@ -485,7 +493,8 @@ void ReplDesk::key(ui::ReplKey key) {
     case ui::ReplKey::expand_tool: {
         const auto tools = board_.recent();
         if (tools.empty()) {
-            say("no tool call yet");
+            say(session_.resuming() ? "no tool call since this session was taken up again"
+                                    : "no tool call yet");
             return;
         }
         std::vector<std::string> lines;
@@ -758,6 +767,7 @@ void ReplDesk::say_end(const Job& job, const Outcome& outcome) {
     for (const auto& pr : full.prs) { // of a run taken up again nothing else says where they are
         screen_.learn_link(std::format("{}#{}", pr.repo, pr.number), pr.url);
     }
+    session_.keep_report(outcome.report, full, width());
     // Before it is broken into rows: half a key on each of two is not seen as one.
     full = scrubbed(std::move(full),
                     [this](std::string_view text) { return session_.scrubber().scrub(text); });
@@ -1130,6 +1140,9 @@ std::optional<std::size_t> ReplDesk::choose(std::string title,
     }();
     if (!picked && picked.error().code != ui::Code::cancelled) {
         say(picked.error().message);
+    } else if (!picked && picks_.waiting() > 0) {
+        say("answer the question first, or type the value with the command: /effort high, "
+            "/autocompact 80%");
     }
     return picked ? std::optional{*picked} : std::nullopt;
 }
@@ -1480,7 +1493,7 @@ void ReplDesk::shell(const std::string& command) {
         }
     }
     shell_ =
-        std::jthread([this, command](const std::stop_token& stop) { run_shell(stop, command); });
+        start_thread([this, command](const std::stop_token& stop) { run_shell(stop, command); });
 }
 
 void ReplDesk::run_shell(const std::stop_token& stop, const std::string& command) {

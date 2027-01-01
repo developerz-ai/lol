@@ -72,8 +72,12 @@ if command -v curl >/dev/null 2>&1; then
         esac
     }
 elif command -v wget >/dev/null 2>&1; then
+    case $(wget --version 2>/dev/null) in # GNU's tries 20 times if nobody tells it, busybox's once
+    *GNU*) get() { wget -q -T 60 --connect-timeout=15 -t 3 -O "$2" "$1"; } ;;
+    *) get() { wget -q -T 60 -O "$2" "$1"; } ;;
+    esac
     fetch() {
-        wget -q -T 60 -O "$2" "$1" && return 0
+        get "$1" "$2" && return 0
         case $? in # GNU wget's; busybox ends with 1 whatever it was
         8) return 22 ;; # the server answered with an error
         3) return 23 ;;
@@ -253,6 +257,8 @@ target=$(trusted_dir "$install_dir") ||
     esac
     die "cannot write $target; fix: $fix, or $elsewhere"
 }
+# mv would put the file into it.
+[ ! -d "$target/lol" ] || die "$target/lol is a directory; fix: move it away, or $elsewhere"
 
 instead="or set TMPDIR to a directory of yours: $again TMPDIR=\$HOME sh"
 tmp=$(mktemp -d "$staging/lol-install.XXXXXX") || die "cannot write $staging; fix: make room there, $instead"
@@ -309,7 +315,7 @@ while read -r sum name; do
     fi
 done <"$tmp/SHA256SUMS"
 [ -n "$want" ] || die "SHA256SUMS does not list $asset"
-[ "$(sha256 "$tmp/$asset")" = "$want" ] || die "$asset checksum mismatch; nothing was installed"
+[ "$(sha256 "$tmp/$asset")" = "$want" ] || die "$asset checksum mismatch: it did not arrive whole; nothing was installed; run this again"
 
 # Decompressed, checked and run (the version, `lol init`) only in our own 0700 dir under a trusted TMPDIR:
 # nothing ever runs from the install dir, so what another user can do there cannot change what
@@ -321,13 +327,10 @@ chmod 0755 "$staged"
 installed=$(briefly "$staged" --version) ||
     die "the downloaded binary does not run on this machine; where $staging is mounted noexec, set TMPDIR to a directory of yours: $again TMPDIR=\$HOME sh"
 # A pinned tag must get exactly that version, not an older signed release replayed in its place.
-case $version in
-latest) want_version="lol *" ;;
-*) want_version="lol ${version#v}" ;;
-esac
-# shellcheck disable=SC2254 # want_version is a pattern on purpose ("lol *" for latest)
-case $installed in
-$want_version) ;;
+want_version="lol ${version#v}"
+[ "$version" != latest ] || want_version="lol <version>"
+case $version/$installed in # a pattern in a variable is none to zsh
+latest/"lol "* | "$version/$want_version") ;;
 *) die "the downloaded binary printed '$installed', want '$want_version'; nothing was installed" ;;
 esac
 
@@ -342,10 +345,16 @@ say "installed $installed to $install_dir/lol"
 # PATH gets the checked real dir, never the name it was given: a link to it in a dir others can
 # write could be pointed elsewhere later.
 case ":$PATH:" in
-*":$target:"*) ;;
+*":$target:"*)
+    # One of an earlier install, or of a package, may come before it there.
+    first=$(command -v lol) || first=$target/lol
+    # shellcheck disable=SC3013 # -ef: every sh there is has it, and POSIX since 2024
+    [ "$first" -ef "$target/lol" ] ||
+        todo="your shell still starts $first, as it comes before $target on PATH; fix: remove that one, or put $target first"
+    ;;
 *)
     case ${SHELL:-} in
-    */zsh) rc="$HOME/.zshrc" line="export PATH=\"$target:\$PATH\"" ;;
+    */zsh) rc="${ZDOTDIR:-$HOME}/.zshrc" line="export PATH=\"$target:\$PATH\"" ;;
     */bash)
         rc="$HOME/.bashrc"
         # Terminal opens login shells: the first of these there is, and no other, is read.

@@ -283,6 +283,7 @@ TEST_CASE("install.sh refuses a tampered release and installs nothing", "[update
             f.assets / binary_asset_name(kTarget), test::gzip(evil, crc32(evil)), 0644);
         CHECK(f.run() == 1);
         CHECK(f.output().find("checksum mismatch") != std::string::npos);
+        CHECK(f.output().contains("run this again"));
     }
     SECTION("binary does not run") {
         f.publish("#!/bin/sh\nexit 1\n");
@@ -986,4 +987,94 @@ TEST_CASE("install.sh ends on the line that makes lol run in this shell", "[upda
     // On PATH already: nothing to say.
     REQUIRE(f.run("/usr/bin:/bin:" + f.bin.string(), {"LOL_SKIP_SIGNATURE=1"}) == 0);
     CHECK_FALSE(f.output().contains("export PATH"));
+}
+
+TEST_CASE("install.sh says when another lol comes first on PATH", "[update][slow]") {
+    if (!have("curl")) {
+        SKIP("needs curl");
+    }
+    const Fixture f;
+    const auto older = f.tmp.path() / "older";
+    std::filesystem::create_directories(older);
+    test::write_file(older / "lol", test::fake_binary("0.1.0"), 0755);
+    const auto path = std::format("{}:/usr/bin:/bin:{}", older.string(), f.bin.string());
+    REQUIRE(f.run(path, {"LOL_SKIP_SIGNATURE=1"}) == 0);
+    INFO(f.output());
+    const auto last = f.output().substr(f.output().rfind('\n', f.output().size() - 2) + 1);
+    CHECK(last.contains(std::format("your shell still starts {}/lol", older.string())));
+    CHECK(last.contains(std::format("put {} first", f.bin.string())));
+    // A link to the one just installed is that one.
+    std::filesystem::remove(older / "lol");
+    std::filesystem::create_symlink(f.bin / "lol", older / "lol");
+    REQUIRE(f.run(path, {"LOL_SKIP_SIGNATURE=1"}) == 0);
+    CHECK_FALSE(f.output().contains("still starts"));
+}
+
+TEST_CASE("install.sh finds a directory in the binary's place before it downloads",
+          "[update][slow]") {
+    if (!have("curl")) {
+        SKIP("needs curl");
+    }
+    const Fixture f;
+    std::filesystem::create_directories(f.bin / "lol");
+    std::filesystem::permissions(f.home / ".local", std::filesystem::perms::owner_all);
+    std::filesystem::permissions(f.bin, std::filesystem::perms::owner_all);
+    CHECK(f.run("/usr/bin:/bin", {"LOL_SKIP_SIGNATURE=1"}) == 1);
+    INFO(f.output());
+    CHECK(f.output().contains(std::format("{}/lol is a directory; fix: move it", f.bin.string())));
+    CHECK_FALSE(f.output().contains("downloading"));
+    CHECK(test::listing(f.bin / "lol").empty());
+}
+
+TEST_CASE("install.sh writes the PATH line where zsh reads it", "[update][slow]") {
+    if (!have("curl")) {
+        SKIP("needs curl");
+    }
+    const Fixture f;
+    const auto dots = f.home / "dots";
+    REQUIRE(f.run("/usr/bin:/bin",
+                  {"LOL_SKIP_SIGNATURE=1", "SHELL=/bin/zsh", "ZDOTDIR=" + dots.string()}) == 0);
+    INFO(f.output());
+    CHECK(test::read_file(dots / ".zshrc").contains(f.bin.string()));
+    CHECK_FALSE(std::filesystem::exists(f.home / ".zshrc"));
+}
+
+TEST_CASE("install.sh run by zsh installs the latest version", "[update][slow]") {
+    if (!have("curl") || !have("zsh")) {
+        SKIP("needs curl and zsh");
+    }
+    const Fixture f;
+    const auto latest = f.tmp.path() / "releases" / "latest";
+    std::filesystem::create_directories(latest);
+    std::filesystem::rename(f.assets, latest / "download");
+    const auto code = spawn({"/usr/bin/env", "zsh", f.script.string()},
+                            {"PATH=/usr/bin:/bin",
+                             "HOME=" + f.home.string(),
+                             "SHELL=/bin/zsh",
+                             "LOL_SKIP_SIGNATURE=1",
+                             "LOL_RELEASES_URL=file://" + (f.tmp.path() / "releases").string()},
+                            f.log);
+    INFO(f.output());
+    CHECK(code == 0);
+    CHECK(f.output().contains("installed lol 0.2.0"));
+}
+
+TEST_CASE("install.sh with wget gives up after three tries where wget can count",
+          "[update][slow]") {
+    const Fixture f;
+    const auto path = f.box("", "");
+    std::filesystem::remove(std::filesystem::path{path} / "curl");
+    const auto asked = f.tmp.path() / "asked";
+    const auto version = GENERATE(std::string{"echo 'GNU Wget 1.25.0'; exit 0"}, // or busybox's
+                                  std::string{"exit 1"});
+    f.fake("wget",
+           std::format("[ \"$1\" != --version ] || {{ {}; }}\necho \"$*\" >>'{}'\nexit 4",
+                       version,
+                       asked.string()));
+    CHECK(f.run(path, {"LOL_SKIP_SIGNATURE=1"}) == 1);
+    INFO(f.output());
+    CHECK(f.output().contains("download failed"));
+    const auto words = test::read_file(asked);
+    CHECK(words.contains("-T 60"));
+    CHECK(words.contains("-t 3") == version.contains("GNU"));
 }

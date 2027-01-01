@@ -63,15 +63,14 @@
 #include "lol/tools/watch.hpp"
 #include "lol/tools/web/search.hpp"
 #include "lol/ui/pastes.hpp"
+#include "lol/ui/report.hpp"
 
 #include <termios.h>
 
 #include <boost/asio/co_spawn.hpp>
-#include <boost/asio/executor_work_guard.hpp>
 #include <boost/asio/experimental/concurrent_channel.hpp>
 #include <boost/asio/io_context.hpp>
 #include <boost/asio/strand.hpp>
-#include <boost/asio/thread_pool.hpp>
 #include <boost/asio/use_future.hpp>
 
 #include <algorithm>
@@ -180,6 +179,16 @@ public:
 
     // Goes on with it when nobody typed anything: after a resume, when it is not paused.
     [[nodiscard]] Outcome continue_run();
+
+    // Was this session taken up again (-c, -r, /resume)?
+    [[nodiscard]] bool resuming() const { return launch_.resume_id || !launch_.run.resume.empty(); }
+
+    // How a session that was taken up again had ended; nothing when its last run or message is not
+    // over. Any thread.
+    [[nodiscard]] std::optional<LastReport> last_report() const;
+    // Keeps that for the next lol: a run or a message is over, `measured` is what the screen shows
+    // below its report, `width` how wide.
+    void keep_report(std::string report, ui::Report measured, std::size_t width);
 
     // `waker` is called (any thread) when a background command, a `pr` wait or a subagent has
     // something for main and no run is in flight to hear it. run_wake() is the turn that hears
@@ -486,6 +495,10 @@ private:
     void begin_bill(SoFar& run);
     [[nodiscard]] Earlier earlier_of(const SoFar& run);
     void keep_plan_status();
+    // A run of `goal` is done: a plan it wrote and did not build is what /feature alone builds.
+    void note_plan(std::string_view goal);
+    // That plan's directory from the repo root, `docs/plans/…/101-x/`; empty without one.
+    [[nodiscard]] std::string plan_to_build() const;
     // Keeps what main's last request had before the conversation (sent_).
     void note_sent(const agent::Agent& main, const std::string& model);
     // A key that lol learned since main was last sent something goes out no more, whatever the
@@ -498,8 +511,6 @@ private:
     // Stores the lines typed since the last save (under db_mutex_), in a transaction of their own:
     // a full disk undoes a whole one, and a line must never cost what was saved before it.
     void store_typed();
-
-    [[nodiscard]] bool resuming() const { return launch_.resume_id || !launch_.run.resume.empty(); }
 
     // Called when something arrives for main; tells the waker unless a run hears it.
     void news();
@@ -618,6 +629,15 @@ private:
                        std::optional<WorkState> work = {},
                        std::string_view status = {});
 
+    // main begins `call`: kept until its step is saved (WorkState::under_way).
+    void note_under_way(const provider::ToolCall& call);
+    // That step is over, or the run is.
+    void none_under_way();
+    // What the user is told when saving begins to fail, and when it works again: hours of work that
+    // would be lost with lol went on without a word. Under db_mutex_; to be said without it.
+    [[nodiscard]] std::optional<std::string> saving_news(const store::Result<void>& saved,
+                                                         bool at_end = false);
+
     // lol.db is one thread at a time; usage arrives from io threads. Declared before everything
     // that locks it (spawned_, db_, the tools, the MCP servers), so it is destroyed after them: a
     // late on_exit never locks a dead mutex.
@@ -644,15 +664,15 @@ private:
 
     // Threads first in, last out of use: stopped in the destructor before members go.
     IoContext io_;
-    boost::asio::executor_work_guard<boost::asio::io_context::executor_type> work_;
+    Runners threads_{io_, std::clamp(std::thread::hardware_concurrency(), 2U, 4U)};
     // Disk, git, walks, index builds and scans (12-architecture): one thread a core, at least the
     // three processes repo_probe_ runs side by side at start, at most 8.
-    boost::asio::thread_pool blocking_{std::clamp(std::thread::hardware_concurrency(), 3U, 8U)};
+    boost::asio::io_context blocking_;
+    Runners blockers_{blocking_, std::clamp(std::thread::hardware_concurrency(), 3U, 8U)};
     // status.yml writes, in order and off the agents' threads: a later state never loses to an
     // earlier one.
-    boost::asio::strand<boost::asio::thread_pool::executor_type> plan_status_{
+    boost::asio::strand<boost::asio::io_context::executor_type> plan_status_{
         boost::asio::make_strand(blocking_)};
-    std::vector<std::jthread> threads_;
 
     store::Paths paths_{};
     std::unique_ptr<store::Db> db_; // opened in open_store()
@@ -679,6 +699,7 @@ private:
     std::vector<config::Provider> providers_;
     std::unique_ptr<config::KeyResolver> keys_;
     LiveScrubber scrubber_;
+
     std::mutex keys_mutex_; // two renewals publish their snapshots of the keys in order
     std::string search_key_;
     SecretEnv secret_env_; // the env names of all of them
@@ -736,8 +757,15 @@ private:
 
     // What `/compact` must not lose, with no run in flight.
     [[nodiscard]] agent::Pins pins_between_runs();
-    // A key renewed in the middle of a run is as secret as the first one.
+    // Tells whoever shows or writes text of the keys there are now. A key renewed in the middle of
+    // a run is as secret as the first one.
     void learn_keys();
+    // Resolves the key of every provider and of `search`, used or not, and returns once each is
+    // known or cannot be had: a file the agent reads can hold any of them, and until lol knows a
+    // key it cannot redact it. After a moment the user is told whose it waits for. learn_keys()
+    // comes next, before anything is written or sent.
+    void fetch_keys(const std::vector<config::Provider>& providers,
+                    const std::optional<config::Search>& search);
 
     struct PendingGate {
         explicit PendingGate(const boost::asio::any_io_executor& executor) : ready(executor, 1) {}
@@ -833,6 +861,9 @@ private:
     agent::Agent* agent_ = nullptr;
     std::optional<Unfinished> unfinished_; // guarded by agent_mutex_
     std::string message_;                  // set_message()'s; guarded by agent_mutex_
+    std::optional<LastReport> last_;       // guarded by agent_mutex_
+    std::string plan_;                     // note_plan()'s; guarded by agent_mutex_
+    std::vector<std::string> under_way_;   // WorkState's; guarded by agent_mutex_
     // Of the current request, kept between two, where background agents still work, and stored: the
     // next plain line goes on with it. Guarded by agent_mutex_.
     std::shared_ptr<const guards::UserWork> user_work_;
@@ -840,6 +871,7 @@ private:
     // A queued line and what it asks for come and go together. Taken before agent_mutex_.
     std::mutex queue_mutex_;
     std::string end_status_;           // what its status is to be, when it is not
+    std::string save_error_;           // why the last save did not fit; under db_mutex_
     agent::CompactPolicy autocompact_; // guarded by agent_mutex_
     std::function<void()> waker_;      // guarded by agent_mutex_
     // The goal of the run resumed from lol.db, while its provider is waited for from the start.
@@ -854,6 +886,7 @@ private:
     bool tool_settings_due_ = false;     // apply_tool_settings() still has to run
     bool end_saved_ = true;              // the last run's end is in lol.db
     bool saved_all_ = true;        // the last save fit: lol.db has main's messages; under db_mutex_
+    bool save_fails_ = false;      // no save fits, and the user was told; under db_mutex_
     bool resumed_ = false;         // unfinished_ came from lol.db: its run starts with a re-check
     bool cancelled_early_ = false; // cancel() came while the next run was still being prepared
     bool closing_ = false;         // stop_all() ran: no run starts any more

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "lol/app/error.hpp"
 #include "lol/cli.hpp"
 
 #include <filesystem>
@@ -15,6 +16,10 @@ namespace lol::app {
 [[nodiscard]] int run_headless(const cli::Run& run,
                                const std::filesystem::path& cwd,
                                const std::filesystem::path& link);
+
+// A command line that is none, or a start that failed before there was a run: `why` on stderr and,
+// for a run with --json, its `done` event on stdout. Returns its exit code.
+[[nodiscard]] int refuse(const Error& why, bool json);
 
 // `lol` with no -p: the REPL. `link`: the same.
 [[nodiscard]] int

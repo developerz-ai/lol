@@ -1,5 +1,6 @@
 #include "lol/app/data_copies.hpp"
 
+#include "lol/app/lock_dir.hpp"
 #include "lol/app/log.hpp"
 #include "lol/config/private_dir.hpp"
 #include "lol/store/backup.hpp"
@@ -7,8 +8,6 @@
 #include "lol/tools/fs.hpp"
 #include "lol/tools/workers.hpp"
 
-#include <fcntl.h>
-#include <sys/file.h>
 #include <unistd.h>
 
 #include <boost/asio/error.hpp>
@@ -16,7 +15,6 @@
 
 #include <algorithm>
 #include <atomic>
-#include <cerrno>
 #include <expected>
 #include <format>
 #include <fstream>
@@ -47,27 +45,6 @@ constexpr std::string_view kGoing = ".gone-";
 constexpr std::string_view kMaking = ".";
 constexpr std::chrono::minutes kMoment{5};
 
-// Waits for, then holds, the flock of `under` until destroyed: no lol takes a directory away while
-// another one makes it or goes on with its run. Held for a moment only, never while files are read
-// or deleted. The directory itself is locked, so no file is left behind. Where a filesystem cannot
-// do that (NFS), it goes on without, and logs it.
-tools::UniqueFd lock(const fs::path& under) {
-    tools::UniqueFd fd(::open(under.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC));
-    if (!fd && errno == ENOENT) {
-        return fd; // nor a directory in it
-    }
-    int locked = fd ? ::flock(fd.get(), LOCK_EX) : -1;
-    while (locked != 0 && errno == EINTR) {
-        locked = ::flock(fd.get(), LOCK_EX);
-    }
-    if (locked != 0) {
-        log::warn("data copies: cannot lock {}: {}",
-                  under.string(),
-                  std::generic_category().message(errno));
-    }
-    return fd;
-}
-
 // In the directory of a run: the lol that works on it, which need not be the one that made the
 // copies, by its pid and when it started, as another program may have the pid by now. (A lol before
 // v1.11 wrote the pid alone.) A run that is over has none.
@@ -93,7 +70,7 @@ std::expected<void, std::string> make_run(const fs::path& dir) {
     if (const auto error = config::create_private_dir(dir.parent_path())) {
         return std::unexpected(error.message());
     }
-    const auto locked = lock(dir.parent_path());
+    const auto locked = lock_dir(dir.parent_path());
     if (const auto error = config::create_private_dir(dir)) {
         return std::unexpected(error.message());
     }
@@ -278,7 +255,7 @@ void keep_copies(const fs::path& under, const std::vector<DataCopy>& copies) {
             runs.insert(std::move(*run));
         }
     }
-    const auto locked = lock(under);
+    const auto locked = lock_dir(under);
     for (const auto& run : runs) {
         std::error_code gone; // settle() tells it
         fs::last_write_time(run, fs::file_time_type::clock::now(), gone);
@@ -374,7 +351,7 @@ void prune_data_copies(const fs::path& under, fs::file_time_type now, std::uintm
         std::error_code gone;
         auto going = run.dir;
         if (run.whole) {
-            const auto locked = lock(under);
+            const auto locked = lock_dir(under);
             if (still_runs(run.dir) || fs::last_write_time(run.dir, gone) != run.at || gone) {
                 continue; // one went on with it since it was looked at, and may be through already
             }

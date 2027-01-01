@@ -1,4 +1,5 @@
 #include "lol/app/init.hpp"
+#include "lol/app/lock_dir.hpp"
 
 #include "support/app_fakes.hpp"
 #include "ui_pty.hpp"
@@ -8,6 +9,8 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <csignal>
 #include <deque>
 #include <expected>
@@ -17,6 +20,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -455,6 +459,27 @@ TEST_CASE("app: suggest_default goes by the version, and takes no small or speci
     CHECK(suggest_default(Ids{"gpt-4o-mini-tts", "llama-3"}) == "llama-3");
     CHECK(suggest_default(Ids{"gpt-4o-mini-tts", "whisper-2", "phi-5-mini"}) == "phi-5-mini");
     CHECK(suggest_default(Ids{"gemini-3-flash", "gemini-3-pro"}) == "gemini-3-pro");
+}
+
+TEST_CASE("app: suggest_default is the newest of a vendor whose family lol does not rank",
+          "[app]") {
+    using Ids = std::vector<std::string>;
+    // Failure first: the first listed. A Mistral key began on a picture model of 2025 that takes
+    // no tools, a Google key on gemini-helium.
+    CHECK(suggest_default(Ids{"pixtral-large-2502",
+                              "codestral-2508",
+                              "mistral-5-nano",
+                              "mistral-medium-latest",
+                              "mistral-large-4",
+                              "ministral-14b-2512"}) == "mistral-large-4");
+    CHECK(suggest_default(Ids{"gemini-helium",
+                              "gemini-3.1-pro-preview",
+                              "gemini-4-argon",
+                              "gemini-4-neon",
+                              "gemini-embedding-2",
+                              "gemini-3.8-flash"}) == "gemini-4-neon");
+    CHECK(suggest_default(Ids{"MiniMax-M2.1", "MiniMax-M4-Highspeed", "MiniMax-M4"}) ==
+          "MiniMax-M4");
 }
 
 TEST_CASE("app: suggest_default takes no part of a date for a version", "[app]") {
@@ -1090,6 +1115,31 @@ TEST_CASE("app: what was saved while a sign-in waited is kept", "[app][init]") {
                                    provider("router", "https://router.other.example", "k-theirs"),
                                    provider("router-2", "https://router.example.com", "good-key")});
     CHECK(r.saved_default == "router-2/claude-opus-5-5");
+}
+
+TEST_CASE("app: two lols that save at once take turns, and keep each other's provider",
+          "[app][init][concurrency]") {
+    ByUrl r;
+    const auto theirs = provider("mar", "https://mar.example", "k-theirs");
+    r.configured({});
+    r.router.keys = {"good-key"};
+    std::atomic<bool> over = false;
+    std::thread mine;
+    {
+        const auto turn = lol::app::lock_dir(r.dir.path()); // another lol is at it
+        mine = std::thread([&] {
+            (void)r.connect("router.example.com", "work");
+            over = true;
+        });
+        for (int i = 0; i < 30 && !over; ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds{10});
+        }
+        CHECK_FALSE(over);
+        r.configured({theirs});
+    }
+    mine.join();
+    CHECK(r.saved() ==
+          std::vector{theirs, provider("work.router", std::string{kRouter}, "good-key")});
 }
 
 TEST_CASE("app: a profile that became a provider's name while a sign-in waited is numbered",

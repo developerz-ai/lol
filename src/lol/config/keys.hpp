@@ -22,6 +22,9 @@ namespace lol::config {
 using CommandRunner = std::function<std::expected<std::string, Error>(std::string_view command)>;
 
 inline constexpr std::chrono::milliseconds kKeyCommandTimeout{30'000};
+// Before a command that did not end in its time is run again: whoever asks meanwhile, in the same
+// start, gets its error and waits no second time.
+inline constexpr std::chrono::milliseconds kKeyCommandRest{60'000};
 
 // `/bin/sh -c <command>` in its own process group: stdin and stderr are /dev/null (stderr would
 // corrupt the REPL), stdout is captured (capped at 64 KiB). One deadline covers reading and exit;
@@ -35,11 +38,12 @@ inline constexpr std::chrono::milliseconds kKeyCommandTimeout{30'000};
 
 // Turns key specs into key values: a literal as is, `$VAR` from the environment, `!command` by
 // running it once (the app holds one resolver per process). A successful command output is cached
-// in memory, never written anywhere; a failed one is not cached, so the next resolve retries it.
+// in memory, never written anywhere; a failed one is not cached, so the next resolve retries it
+// (one that took too long only after `rest`).
 // Thread-safe: a slow command blocks only who has no value of that same command yet.
 class KeyResolver {
 public:
-    KeyResolver(EnvLookup env, CommandRunner run);
+    KeyResolver(EnvLookup env, CommandRunner run, std::chrono::milliseconds rest = kKeyCommandRest);
 
     [[nodiscard]] std::expected<std::string, Error> resolve(std::string_view spec);
 
@@ -61,8 +65,13 @@ private:
     struct Command {
         std::mutex running; // held for a run; mutex_ guards the rest
         std::optional<std::string> value;
-        int runs = 0; // that ended
+        int runs = 0;              // that ended
+        std::optional<Error> late; // of the last one, when it took too long
+        std::chrono::steady_clock::time_point late_at;
     };
+
+    // With mutex_ held: that it is not to be run again yet.
+    [[nodiscard]] bool rests(const Command& command) const;
 
     [[nodiscard]] std::expected<std::string, Error> run_once(const std::string& command,
                                                              std::string_view refused = {});
@@ -70,6 +79,7 @@ private:
 
     EnvLookup env_;
     CommandRunner run_;
+    std::chrono::milliseconds rest_;
     mutable std::mutex mutex_; // guards commands_ and resolved_
     std::map<std::string, std::shared_ptr<Command>, std::less<>> commands_;
     std::vector<std::string> resolved_;

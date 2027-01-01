@@ -1,0 +1,114 @@
+isocline: a picture of several code points is one character of two columns. Applies after
+typing.patch.
+
+Why: stock isocline takes every code point for a character of its own. A sign with the selector that
+makes an emoji of it (U+26A0 U+FE0F), a skin tone and joined emoji were counted one column short or
+several too many: each key left a stale copy of the prompt row, the cursor stood two columns off, and
+Backspace took the picture apart.
+
+What: str_next_ofs and str_prev_ofs give such a picture as one character of width 2, by the rule of
+lol's own screen (src/lol/ui/text.cpp): U+FE0F behind a sign, a digit, # or *; U+1F3FB..1F3FF behind
+an emoji; U+200D between two. Everything else stays by code point, so Backspace still takes one mark
+of a Thai or Hindi letter.
+
+diff --git a/src/stringbuf.c b/src/stringbuf.c
+index f02f9e6..64ebfbe 100644
+--- a/src/stringbuf.c
++++ b/src/stringbuf.c
+@@ -95,6 +95,59 @@ static ssize_t char_column_width( const char* s, ssize_t n ) {
+   }
+ }
+ 
++// lol: the code point at `pos`, and its bytes. Bytes that are none stand for themselves.
++static int32_t str_code_at( const char* s, ssize_t len, ssize_t pos, ssize_t* n ) {
++  const uint8_t b = (uint8_t)s[pos];
++  const ssize_t want = (b < 0xC2 || b > 0xF4 ? 1 : (b < 0xE0 ? 2 : (b < 0xF0 ? 3 : 4)));
++  int32_t c = (want == 1 ? b : (b & (0x7F >> want)));
++  *n = 1;
++  while (*n < want && pos + *n < len && ((uint8_t)s[pos + *n] & 0xC0) == 0x80) {
++    c = (c << 6) | ((uint8_t)s[pos + *n] & 0x3F);
++    (*n)++;
++  }
++  return c;
++}
++
++static bool code_is_skin_tone( int32_t c ) {
++  return (c >= 0x1F3FB && c <= 0x1F3FF);
++}
++
++// Signs, dingbats, arrows and emoji: as in lol's src/lol/ui/text.cpp.
++static bool code_is_pictographic( int32_t c ) {
++  return ((c >= 0x2194 && c <= 0x2199) || (c >= 0x2600 && c <= 0x27BF) ||
++          (c >= 0x2B00 && c <= 0x2BFF) || (c >= 0x1F000 && c <= 0x1FAFF));
++}
++
++// lol: the bytes of the picture at `pos` that several code points make, two columns wide, else 0: a
++// sign with the selector that makes an emoji of it, an emoji with its skin tone, emoji that are joined.
++static ssize_t str_picture( const char* s, ssize_t len, ssize_t pos ) {
++  ssize_t n;
++  const int32_t base = str_code_at(s, len, pos, &n);
++  ssize_t end = pos + n;
++  if (end >= len || (uint8_t)s[end] < 0xE2) return 0;  // none of them follows
++  const bool emoji = (base >= 0xA9 || (base >= '0' && base <= '9') || base == '#' || base == '*');
++  const bool joins = code_is_pictographic(base);
++  bool wide = (joins && wcwidth(base) == 2);
++  bool several = false;
++  while (end < len) {
++    const int32_t c = str_code_at(s, len, end, &n);
++    if ((c == 0xFE0F && emoji) || (code_is_skin_tone(c) && joins)) {
++      wide = true;
++    }
++    else if (c == 0x200D && wide && joins && end + n < len) {
++      ssize_t m;
++      if (!code_is_pictographic(str_code_at(s, len, end + n, &m))) break;
++      n += m;
++    }
++    else if (c != 0x20E3 || !several) {  // the key around a digit
++      break;
++    }
++    several = true;
++    end += n;
++  }
++  return (several ? end - pos : 0);
++}
++
+ static ssize_t str_column_width_n( const char* s, ssize_t len ) {
+   if (s == NULL || len <= 0) return 0;
+   ssize_t pos = 0;
+@@ -157,6 +210,24 @@ ic_private ssize_t str_prev_ofs( const char* s, ssize_t pos, ssize_t* width ) {
+       ofs++;
+     }
+   }
++  // lol: a picture is one character from behind, too
++  if (ofs > 2) {
++    ssize_t n;
++    ssize_t from = pos - ofs;
++    while (from > 0) {
++      const int32_t c = str_code_at(s, pos, from, &n);
++      ssize_t before = from - 1;
++      while (before > 0 && ((uint8_t)s[before] & 0xC0) == 0x80) before--;
++      if (c != 0xFE0F && c != 0x20E3 && c != 0x200D && !code_is_skin_tone(c) &&
++          str_code_at(s, pos, before, &n) != 0x200D) break;
++      from = before;
++    }
++    while (from < pos - ofs) {
++      const ssize_t next = str_next_ofs(s, pos, from, width);
++      if (from + next >= pos) return pos - from;
++      from += next;
++    }
++  }
+   if (width != NULL) *width = char_column_width( s+(pos-ofs), ofs );
+   return ofs;
+ }
+@@ -207,6 +278,11 @@ ic_private ssize_t str_next_ofs( const char* s, ssize_t len, ssize_t pos, ssize_
+       // skip escape sequence      
+     }
+     else {
++      ofs = str_picture(s, len, pos);  // lol: several code points that are drawn as one
++      if (ofs > 0) {
++        if (cwidth != NULL) *cwidth = 2;
++        return ofs;
++      }
+       ofs = 1;
+       // utf8 extended character?
+       while(len > pos + ofs) {
